@@ -1147,8 +1147,10 @@ pub mod info {
             read,
             /// The bytes ever queued to the peer's end (by this end's writes).
             peer_written,
-            /// The bytes ever taken from the peer's end: `peer_written - peer_read` is what this end wrote and its peer has not yet read (`SIOCOUTQ`).
+            /// The bytes ever taken from the peer's end: `peer_written - peer_read` is what this end wrote and its peer has not yet read (`SIOCOUTQ` of a pipe or socket pair; a TCP socket adds what the stack holds unacknowledged, T408).
             peer_read,
+            /// This end's low-water mark in bytes (`socket_set_watermark`, T410; 1 until set): READABLE rises only once this many bytes are queued, or the stream has ended.
+            watermark,
         }
     }
 
@@ -1524,6 +1526,9 @@ pub mod limits {
     pub const MAX_BINDINGS_PER_OBJECT: usize = 65_536;
     /// The default capacity of a socket end's inbound data, in bytes (IPK2): a ceiling the end's holder may set (`socket_set_capacity`), not a reservation.
     pub const SOCKET_CAPACITY_DEFAULT: usize = 65536;
+    /// The most a writer may set the **peer's** inbound capacity to (`socket_set_capacity` with `PEER`, T406): Linux's `pipe-max-size`, 1 MiB. The holder of an end sets its own with no maximum (the pages are
+    /// its maker's); a writer spends somebody else's kernel bytes with a larger queue, so what it may ask for is bounded.
+    pub const SOCKET_PEER_CAPACITY_MAX: u64 = 1 << 20;
     /// The most bytes one `socket_write` or `socket_read` moves, whatever the capacity (IPK2): more is TOO_BIG.
     pub const SOCKET_IO_MAX: usize = 65536;
     /// The bytes of one page of socket data, the unit a socket's data is stored in, charged and sized in (IPK2): a block of the kernel heap.
@@ -1840,8 +1845,12 @@ pub mod syscall {
         SOCKET_WRITE = 71,
         SOCKET_READ = 72,
         SOCKET_SHUTDOWN = 73,
-        /// `socket_set_capacity(socket, bytes)` (IPK2, ABI 40.0): the capacity of this end's inbound data, rounded up to a whole page; needs READ.
+        /// `socket_set_capacity(socket, bytes, flags)` (IPK2, ABI 40.0; `flags` T406, ABI 41.0): the capacity of this end's inbound data, rounded up to a whole page; needs READ. With
+        /// [`crate::socket_capacity_flags::PEER`] it sets the **peer's** inbound capacity, as a writer sizes a pipe: needs WRITE, and at most `limits::SOCKET_PEER_CAPACITY_MAX`.
         SOCKET_SET_CAPACITY = 8,
+        /// `socket_set_watermark(socket, bytes)` (T410, ABI 41.0): this end's low-water mark (`SO_RCVLOWAT`): its READABLE rises only once `bytes` are queued or the stream has
+        /// ended (or the peer's writes can go no further). Needs READ. `bytes` at least 1.
+        SOCKET_SET_WATERMARK = 9,
         /// `socket_readv(socket, args, size)` (IPK3, ABI 40.0): `socket_read` into a vector, with the flag PEEK (`socket_read_flags`). `args` is the versioned record of [`crate::socket_vec`].
         SOCKET_READV = 15,
         /// `socket_writev(socket, args, size)` (IPK3, ABI 40.0): `socket_write` from a vector, with the flag ATOMIC (`socket_write_flags`). `args` is the versioned record of [`crate::socket_vec`].
@@ -2008,6 +2017,14 @@ pub mod socket_write_flags {
     pub const ATOMIC: u64 = 1;
     /// Every bit this version defines.
     pub const ALL: u64 = ATOMIC;
+}
+
+/// `socket_set_capacity`'s flags (the third argument, T406, ABI 41.0; SYSCALLS.md).
+pub mod socket_capacity_flags {
+    /// Set the capacity of the **peer's** inbound queue (the one this end's writes fill), as Linux lets either end of a pipe size it. Needs WRITE on the end, not READ.
+    pub const PEER: u64 = 1;
+    /// Every bit this version defines.
+    pub const ALL: u64 = PEER;
 }
 
 /// `socket_readv`'s flags (the record's `flags`, IPK3; SYSCALLS.md).

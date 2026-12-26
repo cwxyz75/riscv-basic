@@ -7,6 +7,10 @@
 #define TIOCGWINSZ 0x5413
 #define TIOCSWINSZ 0x5414
 #define FIONREAD 0x541B
+#define TIOCOUTQ 0x5411
+#define SIOCINQ FIONREAD
+#define SIOCOUTQ TIOCOUTQ
+#define SIOCOUTQNSD 0x894B
 struct winsize { unsigned short ws_row, ws_col, ws_xpixel, ws_ypixel; };
 int ioctl(int fd, unsigned long request, ...);
 #endif

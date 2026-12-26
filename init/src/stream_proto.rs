@@ -36,12 +36,35 @@ pub(crate) struct Reply {
 
 impl Hand {
     pub(crate) fn start(job: u64) -> Result<Hand, Detail> {
-        let (proc, ch) = launch_image_in(IMAGE.load(Ordering::Relaxed), 70, job)?;
+        Hand::start_as(job, 70)
+    }
+
+    /// A child running behaviour `arg` of `crash.rs` (70 is the socket hand, 174 the accepter), in `job`.
+    pub(crate) fn start_as(job: u64, arg: u64) -> Result<Hand, Detail> {
+        let (proc, ch) = launch_image_in(IMAGE.load(Ordering::Relaxed), arg, job)?;
         Ok(Hand { proc, ch })
     }
 
+    /// Send the command `cmd` followed by `data` (and a handle) without waiting for the answer.
+    pub(crate) fn send_data(&self, cmd: u8, data: &[u8], h: Option<u64>) -> Outcome {
+        let mut m = alloc::vec![cmd];
+        m.extend_from_slice(data);
+        let hs = [h.unwrap_or(0)];
+        ok(
+            sys::channel_write(
+                self.ch,
+                m.as_ptr(),
+                m.len(),
+                hs.as_ptr(),
+                usize::from(h.is_some()),
+            ),
+            "send a command",
+        )?;
+        Ok(())
+    }
+
     /// Send a command (`cmd`, `n`, and an optional handle) without waiting for the reply.
-    fn send(&self, cmd: u8, n: u8, h: Option<u64>) -> Outcome {
+    pub(crate) fn send(&self, cmd: u8, n: u8, h: Option<u64>) -> Outcome {
         let m = [cmd, n];
         let hs = [h.unwrap_or(0)];
         ok(
@@ -58,10 +81,15 @@ impl Hand {
     }
 
     fn reply(&self) -> Result<Reply, Detail> {
+        self.reply_within(5000)
+    }
+
+    /// The hand's answer, waiting `ms` for it.
+    pub(crate) fn reply_within(&self, ms: u64) -> Result<Reply, Detail> {
         let r = sys::object_wait(
             self.ch,
             sig::READABLE | sig::PEER_CLOSED,
-            sys::clock_get() + 5000,
+            sys::clock_get() + ms,
         );
         ensure_eq!(r.status, 0, "the hand answered in time");
         let mut b = [0u8; 13];
@@ -311,13 +339,13 @@ pub fn a_pair_at_the_jobs_limit_is_refused_at_creation() -> Outcome {
 }
 
 /// The writer of `a_writer_at_the_readers_quota_waits_for_its_read`: 48 KiB through `rt::io::write_all` into a 40 KiB quota. Exits 0 when it all went,
-/// 1 when it saw QUOTA, 2 on any other error.
+/// 1 when it saw QUOTA (a socket write never answers it now: IPK2), 2 on any other error.
 extern "C" fn worker_write_all_at_a_quota(arg: usize) -> ! {
     // (a static: the suite's thread stacks are small)
     static DATA: [u8; 48 * 1024] = [9u8; 48 * 1024];
     let code = match rt::io::write_all(arg as u64, &DATA) {
         Ok(()) => 0,
-        Err(rt::io::IoError::Quota) => 1,
+        Err(rt::io::IoError::Other(s)) if s == rt::abi::status::Status::Quota.code() => 1,
         Err(_) => 2,
     };
     sys::thread_exit(code)

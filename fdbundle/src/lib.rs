@@ -26,8 +26,9 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-/// The version of a message's header.
-pub const VERSION: u16 = 1;
+/// The version of a message's header. 2: the socket record (SKT3) and the unix
+/// record's options (SKT7: time-outs, buffer sizes, reuse) changed layout.
+pub const VERSION: u16 = 2;
 /// The most bytes of a message (`abi::limits::MAX_MSG_BYTES`) and the most handles (`MAX_MSG_HANDLES`).
 pub const MAX_MESSAGE_BYTES: usize = abi::limits::MAX_MSG_BYTES;
 pub const MAX_MESSAGE_HANDLES: usize = abi::limits::MAX_MSG_HANDLES;
@@ -62,9 +63,15 @@ pub mod flags {
     /// An eventfd counts like a semaphore.
     pub const EVENT_SEMAPHORE: u32 = 1 << 1;
     /// The flags the record's other bits give (`NONBLOCK`, `PIPE_SHUT_RD`) are shared with the other holders of the description (DSC3): the **last** handle of the
-    /// record is the description's event, whose user bits are the flags, and those bits, not these, are what the description's flags are. A pipe's end, an
+    /// record is the description's event, whose user bits are the flags, and those bits, not these, are what the description's flags are. A pipe's end, a network socket, an
     /// eventfd, a timerfd, a signalfd or a pidfd can have it; a record of another kind that has it is refused.
     pub const SHARED: u32 = 1 << 31;
+    /// A network socket (SKT3), the same bits as an AF_UNIX record's: its read half, its write half is shut (`shutdown`).
+    pub const SOCK_SHUT_RD: u32 = 1 << 3;
+    pub const SOCK_SHUT_WR: u32 = 1 << 4;
+    /// An AF_UNIX socket (SKT7): `O_NONBLOCK`, and the two halves shut.
+    pub const UNIX_SHUT_RD: u32 = 1 << 3;
+    pub const UNIX_SHUT_WR: u32 = 1 << 4;
     /// A pidfd whose process was known to be over when the record was made (no handle: it was not kept).
     pub const PID_ENDED: u32 = 1 << 1;
 }
@@ -76,6 +83,53 @@ pub enum Way {
     Write,
     Duplex,
 }
+
+/// What a network socket is (SKT3), and so which handles its record holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SockKind {
+    /// A stream socket with no endpoint yet (made, perhaps bound): no handle.
+    Stream,
+    /// A datagram socket with no endpoint yet: no handle.
+    Datagram,
+    /// A TCP connection (connecting, connected or over): its endpoint's channel and its socket, in that order (2 handles).
+    Connection,
+    /// A listening socket: the listener's channel (1 handle).
+    Listener,
+    /// A datagram endpoint: its channel (1 handle).
+    Udp,
+}
+
+impl SockKind {
+    /// How many handles the record holds beside the description event.
+    pub const fn handles(self) -> usize {
+        match self {
+            SockKind::Stream | SockKind::Datagram => 0,
+            SockKind::Listener | SockKind::Udp => 1,
+            SockKind::Connection => 2,
+        }
+    }
+}
+
+/// What a network socket carries across a started program (SKT3): what the stack's record does not hold (`Query` gives the rest: addresses, the pending error, the options it
+/// keeps). The time-outs and the time of a lingering close are copied: the receiving program's own, as after a `fork`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SocketBody {
+    pub kind: SockKind,
+    /// `SO_RCVTIMEO` and `SO_SNDTIMEO` in milliseconds (0: none).
+    pub rcv_ms: u64,
+    pub snd_ms: u64,
+    /// `SO_LINGER`: 0 off, 1 `{1, 0}` (the stack aborts at the last close), 2 a positive time, `linger_secs`.
+    pub linger: u8,
+    pub linger_secs: u32,
+    /// `SO_SNDBUF` and `SO_RCVBUF` as stored (0: never set) and `TCP_NODELAY`, which a socket with no endpoint still has to give to the one it makes.
+    pub snd_buf: u32,
+    pub rcv_buf: u32,
+    pub nodelay: bool,
+    /// The address it was bound to (a datagram endpoint's and a listener's port are in it).
+    pub bound: Option<([u8; 4], u16)>,
+}
+
+const SOCKET_BODY: usize = 38;
 
 /// One registration of an epoll set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,10 +198,21 @@ pub enum Body<'a> {
     Pid { pid: u32, koid: u64 },
     /// A memfd (DSC5): its VMO and its stream (2 handles, in that order). The seals are the VMO's own, whoever holds it.
     Memfd,
+    /// An AF_UNIX socket (SKT7): `ty` (1 stream, 2 datagram, 5 sequenced packet), `role` (what it is and so which handles it holds, see [`unix_role_handles`]), its own name and its peer's, as
+    /// `struct sockaddr_un` bytes (at most [`MAX_UNIX_ADDR`] each; the peer's only when `has_peer`).
+    Unix {
+        ty: u8,
+        role: u8,
+        local: &'a [u8],
+        peer: Option<&'a [u8]>,
+        opts: UnixOpts,
+    },
     /// An epoll set (no handle). Its registrations follow, in [`Body::EpollRegs`] records, which the receiver applies last.
     Epoll,
     /// Registrations of the epoll set at descriptor `set`.
     EpollRegs { set: u32, regs: Regs<'a> },
+    /// A network socket (SKT3): [`SockKind::handles`] handles.
+    Socket(SocketBody),
     /// More numbers for the description that has the number `of`.
     Alias { of: u32 },
     /// The working directory (1 handle: its connection) and its path from the root. No numbers.
@@ -165,6 +230,41 @@ const K_ALIAS: u16 = 8;
 const K_CWD: u16 = 9;
 const K_PID: u16 = 10;
 const K_MEMFD: u16 = 11;
+const K_UNIX: u16 = 12;
+
+/// The longest `struct sockaddr_un` a record carries (the family and 108 bytes of path).
+pub const MAX_UNIX_ADDR: usize = 110;
+
+/// The socket options of an AF_UNIX description that a started program keeps (`SO_RCVTIMEO` and `SO_SNDTIMEO` in milliseconds, the buffer sizes as set (0: never set), `SO_REUSEADDR`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnixOpts {
+    pub rcv_ms: u64,
+    pub snd_ms: u64,
+    pub rcvbuf: u32,
+    pub sndbuf: u32,
+    pub reuse: bool,
+}
+
+/// The bytes the options take in a record.
+const UNIX_OPTS_BYTES: usize = 25;
+
+/// How many handles an AF_UNIX record of `role` holds (the shared flags' event not counted), or `None` for a role that does not exist. The roles: 0 a socket that was only made, 1 bound, 2 listening
+/// (1 handle, the channel it reads), 3 a connected stream (its kernel socket and its side channel), 4 a message socket whose one channel end is both its reading and its writing end, 5 one
+/// that reads one channel and writes another (2), 6 one that only reads, 7 one that only writes (1), 8 neither. **Bit 7 of the role** ([`UNIX_RECORD`], D31): the description has a record in `unixd`,
+/// and its handle `R` is one more, the last of the role's.
+pub const fn unix_role_handles(role: u8) -> Option<usize> {
+    let more = (role >> 7) as usize;
+    match role & 0x7f {
+        0 | 8 => Some(more),
+        1 | 2 | 4 | 6 | 7 => Some(1 + more),
+        3 | 5 => Some(2 + more),
+        _ => None,
+    }
+}
+
+/// The bit of an AF_UNIX record's role that says the description has a record in `unixd` and holds `R`, the last of its handles (D31).
+pub const UNIX_RECORD: u8 = 0x80;
+const K_SOCKET: u16 = 13;
 
 /// Why a record or a message could not be written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -329,6 +429,65 @@ impl Writer {
                 K_PID
             }
             Body::Memfd => K_MEMFD,
+            Body::Unix {
+                ty,
+                role,
+                local,
+                peer,
+                opts,
+            } => {
+                let p = peer.unwrap_or(&[]);
+                if local.len() > MAX_UNIX_ADDR || p.len() > MAX_UNIX_ADDR {
+                    return Err(Error::TooBig);
+                }
+                put(
+                    &mut b,
+                    &[
+                        *ty,
+                        *role,
+                        local.len() as u8,
+                        u8::from(peer.is_some()),
+                        p.len() as u8,
+                    ],
+                )?;
+                put(&mut b, &opts.rcv_ms.to_le_bytes())?;
+                put(&mut b, &opts.snd_ms.to_le_bytes())?;
+                put(&mut b, &opts.rcvbuf.to_le_bytes())?;
+                put(&mut b, &opts.sndbuf.to_le_bytes())?;
+                put(&mut b, &[u8::from(opts.reuse)])?;
+                put(&mut b, local)?;
+                put(&mut b, p)?;
+                K_UNIX
+            }
+            Body::Socket(k) => {
+                if handles.len() != k.kind.handles() + usize::from(flags & flags::SHARED != 0) {
+                    return Err(Error::Invalid);
+                }
+                put(
+                    &mut b,
+                    &[
+                        match k.kind {
+                            SockKind::Stream => 0,
+                            SockKind::Datagram => 1,
+                            SockKind::Connection => 2,
+                            SockKind::Listener => 3,
+                            SockKind::Udp => 4,
+                        },
+                        k.linger,
+                        u8::from(k.nodelay),
+                        u8::from(k.bound.is_some()),
+                    ],
+                )?;
+                put(&mut b, &k.rcv_ms.to_le_bytes())?;
+                put(&mut b, &k.snd_ms.to_le_bytes())?;
+                put(&mut b, &k.linger_secs.to_le_bytes())?;
+                put(&mut b, &k.snd_buf.to_le_bytes())?;
+                put(&mut b, &k.rcv_buf.to_le_bytes())?;
+                let (a, p) = k.bound.unwrap_or(([0; 4], 0));
+                put(&mut b, &a)?;
+                put(&mut b, &p.to_le_bytes())?;
+                K_SOCKET
+            }
             Body::Epoll => K_EPOLL,
             Body::EpollRegs { .. } | Body::Alias { .. } | Body::Cwd { .. } => {
                 return Err(Error::Invalid)
@@ -516,15 +675,18 @@ impl Decoder {
         let numbers = Numbers(nums);
         // (the shared flags' event is a handle beyond the kind's own)
         let shared = flags & flags::SHARED != 0;
-        let (flags, handles, event) =
-            if shared && matches!(kind, K_PIPE | K_EVENT | K_TIMER | K_SIGNAL | K_PID) {
-                match handles.split_last() {
-                    Some((&ev, rest)) => (flags & !flags::SHARED, rest, Some(ev)),
-                    None => return false,
-                }
-            } else {
-                (flags, handles, None)
-            };
+        let (flags, handles, event) = if shared
+            && matches!(
+                kind,
+                K_PIPE | K_EVENT | K_TIMER | K_SIGNAL | K_PID | K_UNIX | K_SOCKET
+            ) {
+            match handles.split_last() {
+                Some((&ev, rest)) => (flags & !flags::SHARED, rest, Some(ev)),
+                None => return false,
+            }
+        } else {
+            (flags, handles, None)
+        };
         let (nh_ok, flag_mask, wants_numbers) = match kind {
             K_FILE => (
                 matches!(handles.len(), 1 | 2),
@@ -558,6 +720,20 @@ impl Decoder {
                 true,
             ),
             K_MEMFD => (handles.len() == 2, 0, true),
+            // (the role says how many handles; `body` checks the role itself, and here the count is made to agree)
+            K_UNIX => (
+                body.get(1)
+                    .and_then(|&r| unix_role_handles(r))
+                    .is_some_and(|n| n == handles.len()),
+                flags::NONBLOCK | flags::UNIX_SHUT_RD | flags::UNIX_SHUT_WR,
+                true,
+            ),
+            // (the handles it needs are checked with the body, which says the kind)
+            K_SOCKET => (
+                handles.len() <= 2,
+                flags::NONBLOCK | flags::SOCK_SHUT_RD | flags::SOCK_SHUT_WR,
+                true,
+            ),
             K_EPOLL => (handles.is_empty(), 0, true),
             K_ALIAS => (handles.is_empty(), 0, true),
             K_EPOLL_REGS => (handles.is_empty(), 0, false),
@@ -571,6 +747,11 @@ impl Decoder {
             Some(b) => b,
             None => return false,
         };
+        if let Body::Socket(k) = &body {
+            if handles.len() != k.kind.handles() {
+                return false;
+            }
+        }
         // the numbers: each below the limit, none twice (a sorted copy: linear in memory, n log n in time), none already given
         let mut sorted: Vec<u32> = Vec::new();
         if sorted.try_reserve_exact(numbers.len()).is_err() {
@@ -656,6 +837,38 @@ impl Decoder {
                     _ => Body::Epoll,
                 }
             }
+            K_UNIX => {
+                if b.len() < 5 {
+                    return None;
+                }
+                let (ty, role, ln, has, pn) = (b[0], b[1], b[2] as usize, b[3], b[4] as usize);
+                if !matches!(ty, 1 | 2 | 5)
+                    || unix_role_handles(role).is_none()
+                    || has > 1
+                    || (has == 0 && pn != 0)
+                    || ln > MAX_UNIX_ADDR
+                    || pn > MAX_UNIX_ADDR
+                    || b.len() != 5 + UNIX_OPTS_BYTES + ln + pn
+                    || b[5 + UNIX_OPTS_BYTES - 1] > 1
+                {
+                    return None;
+                }
+                let o = 5;
+                let at = 5 + UNIX_OPTS_BYTES;
+                Body::Unix {
+                    ty,
+                    role,
+                    local: &b[at..at + ln],
+                    peer: (has == 1).then(|| &b[at + ln..]),
+                    opts: UnixOpts {
+                        rcv_ms: rd_u64(b, o),
+                        snd_ms: rd_u64(b, o + 8),
+                        rcvbuf: rd_u32(b, o + 16),
+                        sndbuf: rd_u32(b, o + 20),
+                        reuse: b[o + 24] == 1,
+                    },
+                }
+            }
             K_PID => {
                 if b.len() != 12 {
                     return None;
@@ -678,6 +891,35 @@ impl Decoder {
                     return None;
                 }
                 Body::Signal { mask: rd_u64(b, 0) }
+            }
+            K_SOCKET => {
+                if b.len() != SOCKET_BODY {
+                    return None;
+                }
+                let kind = match b[0] {
+                    0 => SockKind::Stream,
+                    1 => SockKind::Datagram,
+                    2 => SockKind::Connection,
+                    3 => SockKind::Listener,
+                    4 => SockKind::Udp,
+                    _ => return None,
+                };
+                if b[1] > 2 || b[2] > 1 || b[3] > 1 {
+                    return None;
+                }
+                let mut a = [0u8; 4];
+                a.copy_from_slice(&b[32..36]);
+                Body::Socket(SocketBody {
+                    kind,
+                    rcv_ms: rd_u64(b, 4),
+                    snd_ms: rd_u64(b, 12),
+                    linger: b[1],
+                    linger_secs: rd_u32(b, 20),
+                    snd_buf: rd_u32(b, 24),
+                    rcv_buf: rd_u32(b, 28),
+                    nodelay: b[2] == 1,
+                    bound: (b[3] == 1).then(|| (a, rd_u16(b, 36))),
+                })
             }
             K_EPOLL_REGS => {
                 if b.len() < 4

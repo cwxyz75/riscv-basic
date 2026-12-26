@@ -64,6 +64,11 @@ pub mod status {
     /// The stack's own heap cannot grow by what the request needs (the stack's job is out of memory): nothing was changed. Not a
     /// quota (`QUOTA`: an account at a limit of its own) and not the stream pool being full (`NO_BUFFERS`).
     pub const NO_MEMORY: i32 = 17;
+    /// The connection failed and its error was already taken (by another holder's `SO_ERROR`, or an earlier call): Linux's `ECONNABORTED`.
+    pub const ABORTED: i32 = 18;
+    /// `Accept` found no connection waiting (another holder of the listener took it): the halves it carried are closed, the bit that says a connection
+    /// waits is down, and the caller waits for it to rise (SKT2). Linux's `EAGAIN` for a nonblocking `accept`.
+    pub const NONE_WAITING: i32 = 19;
 }
 
 pub mod kind {
@@ -364,7 +369,7 @@ pub mod netd_stat {
     pub const WAKES: u16 = 1000;
     /// The passes that found a timer due (a TCP or ARP timer of the core, or the end of a drain).
     pub const TIMER_WAKES: u16 = 1001;
-    /// Connections looked at: each stream pumped, each posted accept weighed, each connection the core ran a timer for or asked for segments.
+    /// Connections looked at: each stream pumped, each connection the core ran a timer for or asked for segments.
     pub const CONN_WORK: u16 = 1002;
     /// Gauges of the stream pool (NLIM2): its size `P`, what is charged to it now, whether pressure is on (0 or 1), the most orphans and
     /// TIME-WAIT records kept, and the largest receive buffer any connection has had.
@@ -581,12 +586,77 @@ pub mod ep {
     pub const ABORT: u8 = 17;
     pub const SET_OPTION: u8 = 18;
     pub const ACCEPT: u8 = 19;
+    /// A call on any endpoint channel (SKT1): the state, the addresses, the buffer sizes, the options and the pending error.
+    pub const QUERY: u8 = 20;
+    /// Raise `bits::DRAINED` on the client's socket once the peer has acknowledged every byte the socket holds (SKT1). Nothing is shut down.
+    pub const WATCH_DRAIN: u8 = 21;
+    /// A call on a UDP endpoint's channel (SKT5): connect to one address and port, or disconnect (`AF_UNSPEC`). Answered at once.
+    pub const CONNECT_UDP: u8 = 22;
     /// Stack to client.
     pub const RECV: u8 = 0x81;
     pub const ECHO_REPLY: u8 = 0x82;
     pub const NOTICE: u8 = 0x83;
-    /// `Connected` and `Accepted`: a notice that also carries the four-tuple.
-    pub const CONN_INFO: u8 = 0x84;
+    // (0x84, `ConnInfo`, is retired with posted accepts: `retired`)
+}
+
+/// The user bit the stack sets on a **listener's channel** (the client's end, with `object_signal_peer`) while a connection waits in its accept queue
+/// (SKT2, S9-SPEC 8.3 as amended on 2026-12-20): user bit 0. The stack sets it at **every** arrival (a level that is raised again, so that an
+/// edge-triggered watcher hears each one) and clears it, before it answers an `Accept`, when the queue is empty.
+pub const LISTENER_WAITING: u32 = 1 << 24;
+
+/// The user bits the stack sets on the **client's socket end** with `object_signal_peer` (SKT1, S9-SPEC 8.5 as amended on 2026-12-20). Bits 0 to 3
+/// are levels and are never cleared; the stack sets the bit **first** and then shuts or closes its end, so a holder that sees the shutdown or the close
+/// sees the bit too. A stack that dies closes its ends with neither `FIN` nor `RESET` up, which every holder reads as a reset (N18).
+pub mod bits {
+    /// The connection is established.
+    pub const CONNECTED: u32 = 1 << 24;
+    /// The connect failed; `Query` gives the reason.
+    pub const CONNECT_FAILED: u32 = 1 << 25;
+    /// A clean end: the peer's FIN, after every byte before it was written into the socket.
+    pub const FIN: u32 = 1 << 26;
+    /// The connection was reset; `Query` gives the reason.
+    pub const RESET: u32 = 1 << 27;
+    /// Every byte the socket holds has been acknowledged (`WatchDrain`).
+    pub const DRAINED: u32 = 1 << 28;
+    /// The bits that are levels of the connection's life.
+    pub const LEVELS: u32 = CONNECTED | CONNECT_FAILED | FIN | RESET;
+
+    /// Was the connection reset, given its socket's signals (S9-SPEC 8.5)? Bit 3, or the socket peer-closed with neither bit 2 nor bit 3: a stack that
+    /// died closes its ends without saying how, and every connection it held reads as reset (N18).
+    pub fn is_reset(signals: u32) -> bool {
+        signals & RESET != 0
+            || (signals & abi::signals::PEER_CLOSED != 0 && signals & (FIN | RESET) == 0)
+    }
+
+    /// Is the end of the byte stream a clean end-of-file: bit 2 is up, whether or not bit 3 is (S9-SPEC 2026-12-20 item 6 as amended 2026-12-26, T404)? The
+    /// stack sets bit 2 only when every byte before the peer's FIN is in the socket, and before it shuts its end, so a reader that sees the end sees the bit,
+    /// has read every byte before the FIN, and a reset that follows does not turn that into an error (Linux's `tcp_recvmsg` checks `SOCK_DONE` first). A reset
+    /// with no FIN, or the stack's death, is not a clean end.
+    pub fn is_clean_end(signals: u32) -> bool {
+        signals & FIN != 0
+    }
+}
+
+/// Op and notice numbers that are **retired, never reused** (OD442 (4), SKT1): the notices of a stream's state, which are bits now ([`bits`]). A golden test
+/// (`tests/wire.rs`) holds that no op or code takes these numbers. The notices of posted accepts (`CONNECT_FAILED` 17, `ACCEPTED` 20, `ACCEPT_STARVED` 21,
+/// `ROOM` 22, `QUEUED` 23) and the op `CONN_INFO` (0x84) that carried the accepted ones went with them (SKT2): `accept` is a call, and a connection that waits is a bit
+/// ([`LISTENER_WAITING`]).
+pub mod retired {
+    /// `Connected`: now `bits::CONNECTED`.
+    pub const NOTICE_CONNECTED: u16 = 16;
+    /// `PeerFin`: now `bits::FIN`.
+    pub const NOTICE_PEER_FIN: u16 = 18;
+    /// `Reset`: now `bits::RESET`.
+    pub const NOTICE_RESET: u16 = 19;
+    /// A refused posted accept.
+    pub const NOTICE_CONNECT_FAILED: u16 = 17;
+    /// A posted accept that became a connection.
+    pub const NOTICE_ACCEPTED: u16 = 20;
+    pub const NOTICE_ACCEPT_STARVED: u16 = 21;
+    pub const NOTICE_ROOM: u16 = 22;
+    pub const NOTICE_QUEUED: u16 = 23;
+    /// The op that carried `Accepted`.
+    pub const OP_CONN_INFO: u8 = 0x84;
 }
 
 /// `Notice` codes (a `netcore::notice` subset).
@@ -594,34 +664,7 @@ pub mod notice {
     pub const SEND_FAILED: u16 = 1;
     pub const LINK_DOWN: u16 = 2;
     pub const LINK_UP: u16 = 3;
-    // S9 (stream endpoints): the codes ride on `Notice` (detail below) or, for the two that name a tuple, on `CONN_INFO`
-    /// `CONN_INFO`: an active open completed.
-    pub const CONNECTED: u16 = 16;
-    /// `detail` is a status: `CONN_REFUSED`, `TIMED_OUT`, `HOST_UNREACHABLE`, ...
-    pub const CONNECT_FAILED: u16 = 17;
-    /// The peer closed its side; end-of-file on the socket after this is clean.
-    pub const PEER_FIN: u16 = 18;
-    /// `detail`: 1 the peer reset, 2 retransmission gave up, 3 aborted locally, 4 the link or configuration went away.
-    pub const RESET: u16 = 19;
-    /// `CONN_INFO` on a listener's channel: a posted accept became an established connection (`cookie` names it).
-    pub const ACCEPTED: u16 = 20;
-    /// SYNs are being dropped for want of posted accepts.
-    pub const ACCEPT_STARVED: u16 = 21;
-    /// On a listener's channel: memory has come back after a posted accept was refused for want of it (`NO_BUFFERS`, `NO_MEMORY`); post
-    /// again. Sent once for each refusal, never while the stack has no room.
-    pub const ROOM: u16 = 22;
-    /// On a listener's channel: a connection was established and waits in the stack's accept queue (no accept was posted for it). One
-    /// for each, for a client that watches the channel (an edge for each arrival); `accept` reads past it and the connection comes with
-    /// the next posted accept.
-    pub const QUEUED: u16 = 23;
-}
-
-/// `Reset` reasons (the `detail` of a `RESET` notice).
-pub mod reset_reason {
-    pub const PEER_RESET: u32 = 1;
-    pub const TIMED_OUT: u32 = 2;
-    pub const ABORTED: u32 = 3;
-    pub const LINK_LOST: u32 = 4;
+    // (16 to 23 are retired: `Connected`, `PeerFin` and `Reset` are bits on the client's socket, `bits`, and the notices of posted accepts went with them: `retired`)
 }
 
 /// Messages a client sends on an endpoint channel.
@@ -639,9 +682,10 @@ pub enum EpRequest<'a> {
         seq: u16,
         payload: &'a [u8],
     },
-    /// On a stream endpoint, with one handle (a socket end). Buffer sizes 0 mean the default.
+    /// A call on a stream endpoint, with one handle (a socket end), answered at once: started, or refused with a status. The outcome of a started connect
+    /// is `bits::CONNECTED` or `bits::CONNECT_FAILED` on the socket. Buffer sizes 0 mean the ones `SetOption` gave, else the default. It has no cookie: a
+    /// second `Connect` on a stream is `ALREADY_CONNECTED` (SKT1, S9-SPEC 8.2 as amended on 2026-12-20).
     Connect {
-        cookie: u32,
         dst: [u8; 4],
         port: u16,
         snd_buf: u32,
@@ -652,9 +696,20 @@ pub enum EpRequest<'a> {
         option: u16,
         value: u32,
     },
-    /// On a listener endpoint, with two handles (a new endpoint channel's client end, a socket end).
+    /// A call on any endpoint channel: answers a [`QueryReply`]. With `take_error` the pending error is taken (read and cleared) in the stack.
+    Query {
+        take_error: bool,
+    },
+    /// A call on a UDP endpoint: connect it to `peer`, or (`None`, `AF_UNSPEC`) disconnect it (NET-SPEC 7.2 as amended on 2026-12-20). The stack then drops
+    /// other senders' datagrams. Answered at once (`BAD_REQUEST` from an echo endpoint; on a stream endpoint it is a protocol violation).
+    ConnectUdp {
+        peer: Option<([u8; 4], u16)>,
+    },
+    /// Raise `bits::DRAINED` once every byte the socket holds has been acknowledged; nothing is shut down. A call, answered `OK` after the stack has cleared a `DRAINED` left by an earlier watch.
+    WatchDrain,
+    /// A call on a listener's channel, with two handles: the stack's halves of a fresh endpoint channel and a fresh socket pair, which the caller made (and
+    /// so pays for). Answered with the two addresses of the connection that waited, or `NONE_WAITING` with the halves closed (SKT2).
     Accept {
-        cookie: u32,
         snd_buf: u32,
         rcv_buf: u32,
     },
@@ -663,6 +718,12 @@ pub enum EpRequest<'a> {
 /// Stream options for `SetOption`.
 pub mod option {
     pub const NODELAY: u16 = 1;
+    /// `SO_SNDBUF`, the size as stored (`stored_buf`; 0 the default): kept for `Query`, and used by a `Connect` that carries 0.
+    pub const SND_BUF: u16 = 2;
+    /// `SO_RCVBUF`, as `SND_BUF`.
+    pub const RCV_BUF: u16 = 3;
+    /// At the last holder's close of the endpoint channel the connection is aborted (an RST) instead of drained (`SO_LINGER` with a zero time).
+    pub const LINGER_ABORT: u16 = 4;
 }
 
 /// `kind u8 | pad[3] | cookie u32 | dst_addr u32 | dst_port_or_seq u16 | pad u16 | payload`.
@@ -684,10 +745,9 @@ pub fn encode_send_echo(cookie: u32, dst: [u8; 4], seq: u16, payload: &[u8]) -> 
 
 pub const EP_SEND_HEADER: usize = 16;
 
-/// `Connect`: `op u8 | pad[3] | cookie u32 | dst u32 | port u16 | pad u16 | snd_buf u32 | rcv_buf u32` (24 bytes).
-pub fn encode_connect(cookie: u32, dst: [u8; 4], port: u16, snd_buf: u32, rcv_buf: u32) -> Vec<u8> {
+/// `Connect`: `op u8 | pad[3] | dst u32 | port u16 | pad u16 | snd_buf u32 | rcv_buf u32` (20 bytes).
+pub fn encode_connect(dst: [u8; 4], port: u16, snd_buf: u32, rcv_buf: u32) -> Vec<u8> {
     let mut b = alloc::vec![ep::CONNECT, 0, 0, 0];
-    b.extend_from_slice(&cookie.to_le_bytes());
     b.extend_from_slice(&dst);
     b.extend_from_slice(&port.to_le_bytes());
     b.extend_from_slice(&[0, 0]);
@@ -709,13 +769,157 @@ pub fn encode_set_option(option: u16, value: u32) -> Vec<u8> {
     b
 }
 
-/// `Accept`: `op u8 | pad[3] | cookie u32 | snd_buf u32 | rcv_buf u32` (16 bytes).
-pub fn encode_accept(cookie: u32, snd_buf: u32, rcv_buf: u32) -> Vec<u8> {
+/// `Query`: `op u8 | pad[3] | flags u32` (8 bytes); flag bit 0 takes the pending error.
+pub fn encode_query(take_error: bool) -> Vec<u8> {
+    let mut b = alloc::vec![ep::QUERY, 0, 0, 0];
+    b.extend_from_slice(&u32::from(take_error).to_le_bytes());
+    b
+}
+
+/// The user bit the stack sets on a **connected UDP endpoint's channel** (the client's end) when a port unreachable arrives for it (SKT5, NET-SPEC 7.2): the
+/// endpoint's pending error is `CONN_REFUSED`. A level: the stack lowers it when `Query` takes the error, as Linux clears `POLLERR` once `SO_ERROR` is read
+/// (OD442 (3)). `poll` gives it as `POLLERR`.
+pub mod udp_bits {
+    pub const ERROR: u32 = 1 << 24;
+}
+
+/// `ConnectUdp`: `op u8 | pad[3] | addr u32 | port u16 | flags u16` (12 bytes). `flags` bit 0 disconnects (`addr` and `port` are then 0).
+pub fn encode_connect_udp(peer: Option<([u8; 4], u16)>) -> Vec<u8> {
+    let mut b = alloc::vec![ep::CONNECT_UDP, 0, 0, 0];
+    let ((addr, port), flags) = match peer {
+        Some(p) => (p, 0u16),
+        None => (([0; 4], 0), 1),
+    };
+    b.extend_from_slice(&addr);
+    b.extend_from_slice(&port.to_le_bytes());
+    b.extend_from_slice(&flags.to_le_bytes());
+    b
+}
+
+/// `WatchDrain`: `op u8 | pad[3]` (4 bytes).
+pub fn encode_watch_drain() -> Vec<u8> {
+    alloc::vec![ep::WATCH_DRAIN, 0, 0, 0]
+}
+
+/// What `Query` answers about an endpoint (SKT1): the state of the stack's record of it, which is kept until its channel closes, the two addresses (zero
+/// until known), the options and buffer sizes as set (0: unset), and the pending error, a status, which the request took if it asked to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueryReply {
+    /// `query_state`: where the endpoint is in its life.
+    pub state: u8,
+    pub nodelay: bool,
+    pub linger_abort: bool,
+    pub local: ([u8; 4], u16),
+    pub remote: ([u8; 4], u16),
+    pub snd_buf: u32,
+    pub rcv_buf: u32,
+    /// A status (`status::*`), 0 for none. Taken once: the holder that asks first with `take_error` has it, and every holder reads 0 after.
+    pub error: i32,
+    /// A stream's bytes the stack holds that the peer has not acknowledged (the unsent and the in flight: `SIOCOUTQ`, T408); 0 for any other endpoint.
+    pub unacked: u32,
+    /// Of `unacked`, the bytes not yet sent (`SIOCOUTQNSD`); 0 for any other endpoint.
+    pub unsent: u32,
+}
+
+/// `QueryReply::state`.
+pub mod query_state {
+    /// Opened, no connect yet (a stream), or a datagram endpoint or a listener (which have no phases).
+    pub const FRESH: u8 = 0;
+    pub const CONNECTING: u8 = 1;
+    pub const ESTABLISHED: u8 = 2;
+    /// The connection ended (failed, reset or finished): the record stays, for its address and its error, until the channel closes.
+    pub const OVER: u8 = 3;
+    // (4 was a posted accept: retired with them, SKT2)
+    pub const LISTENING: u8 = 5;
+}
+
+pub const QUERY_REPLY_LEN: usize = 36;
+
+/// `state u8 | flags u8 (bit 0 nodelay, bit 1 linger_abort) | pad u16 | local_addr u32 | local_port u16 | remote_port u16 | remote_addr u32 |
+/// snd_buf u32 | rcv_buf u32 | error i32 | unacked u32 | unsent u32` (36 bytes).
+pub fn encode_query_reply(q: &QueryReply) -> Vec<u8> {
+    let mut b = Vec::with_capacity(QUERY_REPLY_LEN);
+    b.push(q.state);
+    b.push(u8::from(q.nodelay) | u8::from(q.linger_abort) << 1);
+    b.extend_from_slice(&[0, 0]);
+    b.extend_from_slice(&q.local.0);
+    b.extend_from_slice(&q.local.1.to_le_bytes());
+    b.extend_from_slice(&q.remote.1.to_le_bytes());
+    b.extend_from_slice(&q.remote.0);
+    b.extend_from_slice(&q.snd_buf.to_le_bytes());
+    b.extend_from_slice(&q.rcv_buf.to_le_bytes());
+    b.extend_from_slice(&q.error.to_le_bytes());
+    b.extend_from_slice(&q.unacked.to_le_bytes());
+    b.extend_from_slice(&q.unsent.to_le_bytes());
+    b
+}
+
+pub fn decode_query_reply(b: &[u8]) -> Option<QueryReply> {
+    if b.len() != QUERY_REPLY_LEN || b[1] & !3 != 0 || b[2..4] != [0, 0] {
+        return None;
+    }
+    if rd_u32(b, 32)? > rd_u32(b, 28)? {
+        return None;
+    }
+    Some(QueryReply {
+        state: b[0],
+        nodelay: b[1] & 1 != 0,
+        linger_abort: b[1] & 2 != 0,
+        local: (b.get(4..8)?.try_into().ok()?, rd_u16(b, 8)?),
+        remote: (b.get(12..16)?.try_into().ok()?, rd_u16(b, 10)?),
+        snd_buf: rd_u32(b, 16)?,
+        rcv_buf: rd_u32(b, 20)?,
+        error: rd_u32(b, 24)? as i32,
+        unacked: rd_u32(b, 28)?,
+        unsent: rd_u32(b, 32)?,
+    })
+}
+
+/// The answer to a call on an endpoint channel (`Connect`, `Query`, `Accept`'s successor): `status i32 | body`. The call's reply id is its identity, so
+/// there is no `txid`.
+pub fn encode_ep_reply(status: i32, body: &[u8]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(4 + body.len());
+    b.extend_from_slice(&status.to_le_bytes());
+    b.extend_from_slice(body);
+    b
+}
+
+/// `(status, body)`; `None` for anything shorter than the status.
+pub fn decode_ep_reply(b: &[u8]) -> Option<(i32, &[u8])> {
+    Some((rd_u32(b, 0)? as i32, b.get(4..)?))
+}
+
+/// `Accept`: `op u8 | pad[3] | snd_buf u32 | rcv_buf u32` (12 bytes).
+pub fn encode_accept(snd_buf: u32, rcv_buf: u32) -> Vec<u8> {
     let mut b = alloc::vec![ep::ACCEPT, 0, 0, 0];
-    b.extend_from_slice(&cookie.to_le_bytes());
     b.extend_from_slice(&snd_buf.to_le_bytes());
     b.extend_from_slice(&rcv_buf.to_le_bytes());
     b
+}
+
+pub const ACCEPT_REPLY_LEN: usize = 12;
+
+/// The body of an `Accept`'s `OK` answer: the connection's two addresses, `local_addr u32 | local_port u16 | remote_port u16 | remote_addr u32` (12 bytes).
+pub fn encode_accept_reply(local: ([u8; 4], u16), remote: ([u8; 4], u16)) -> Vec<u8> {
+    let mut b = Vec::with_capacity(ACCEPT_REPLY_LEN);
+    b.extend_from_slice(&local.0);
+    b.extend_from_slice(&local.1.to_le_bytes());
+    b.extend_from_slice(&remote.1.to_le_bytes());
+    b.extend_from_slice(&remote.0);
+    b
+}
+
+/// The two addresses of an accept's reply: the listener's side (local) and the peer's (remote).
+pub type AcceptAddrs = (([u8; 4], u16), ([u8; 4], u16));
+
+pub fn decode_accept_reply(b: &[u8]) -> Option<AcceptAddrs> {
+    if b.len() != ACCEPT_REPLY_LEN {
+        return None;
+    }
+    Some((
+        (b.get(0..4)?.try_into().ok()?, rd_u16(b, 4)?),
+        (b.get(8..12)?.try_into().ok()?, rd_u16(b, 6)?),
+    ))
 }
 
 /// Decode a client message on an endpoint channel. Total: anything malformed is `None`.
@@ -750,24 +954,76 @@ pub fn decode_ep_request(b: &[u8]) -> Option<EpRequest<'_>> {
                 _ => None,
             }
         }
-        ep::CONNECT if b.len() == 24 && b[14..16] == [0, 0] => Some(EpRequest::Connect {
-            cookie: rd_u32(b, 4)?,
-            dst: b.get(8..12)?.try_into().ok()?,
-            port: rd_u16(b, 12)?,
-            snd_buf: rd_u32(b, 16)?,
-            rcv_buf: rd_u32(b, 20)?,
+        ep::CONNECT if b.len() == 20 && b[10..12] == [0, 0] => Some(EpRequest::Connect {
+            dst: b.get(4..8)?.try_into().ok()?,
+            port: rd_u16(b, 8)?,
+            snd_buf: rd_u32(b, 12)?,
+            rcv_buf: rd_u32(b, 16)?,
         }),
         ep::ABORT if b.len() == 4 => Some(EpRequest::Abort),
+        ep::QUERY if b.len() == 8 && rd_u32(b, 4)? <= 1 => Some(EpRequest::Query {
+            take_error: rd_u32(b, 4)? == 1,
+        }),
+        ep::WATCH_DRAIN if b.len() == 4 => Some(EpRequest::WatchDrain),
+        ep::CONNECT_UDP if b.len() == 12 => {
+            let (addr, port): ([u8; 4], u16) = (b.get(4..8)?.try_into().ok()?, rd_u16(b, 8)?);
+            match rd_u16(b, 10)? {
+                0 => Some(EpRequest::ConnectUdp {
+                    peer: Some((addr, port)),
+                }),
+                1 if (addr, port) == ([0; 4], 0) => Some(EpRequest::ConnectUdp { peer: None }),
+                _ => None,
+            }
+        }
         ep::SET_OPTION if b.len() == 12 && b[6..8] == [0, 0] => Some(EpRequest::SetOption {
             option: rd_u16(b, 4)?,
             value: rd_u32(b, 8)?,
         }),
-        ep::ACCEPT if b.len() == 16 => Some(EpRequest::Accept {
-            cookie: rd_u32(b, 4)?,
-            snd_buf: rd_u32(b, 8)?,
-            rcv_buf: rd_u32(b, 12)?,
+        ep::ACCEPT if b.len() == 12 => Some(EpRequest::Accept {
+            snd_buf: rd_u32(b, 4)?,
+            rcv_buf: rd_u32(b, 8)?,
         }),
         _ => None,
+    }
+}
+
+/// What a datagram receive got out of one message of the endpoint channel (NET-SPEC 7.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taken {
+    /// A datagram: its payload is in the caller's buffer, as much as fitted; `len` is the real length (`MSG_TRUNC`).
+    Datagram {
+        dropped: u32,
+        src: [u8; 4],
+        port: u16,
+        len: usize,
+    },
+    /// A notice, which a receive passes over.
+    Notice,
+    /// Not a message of the stack's.
+    Garbled,
+}
+
+/// Parse one message of an endpoint channel in place and copy a datagram's payload into `buf`: **nothing is allocated** (a host test holds it with the
+/// failing allocator armed). What does not fit is left out.
+pub fn take_datagram(msg: &[u8], buf: &mut [u8]) -> Taken {
+    match decode_ep_event(msg) {
+        Some(EpEvent::Recv {
+            dropped,
+            src,
+            port,
+            payload,
+        }) => {
+            let n = payload.len().min(buf.len());
+            buf[..n].copy_from_slice(&payload[..n]);
+            Taken::Datagram {
+                dropped,
+                src,
+                port,
+                len: payload.len(),
+            }
+        }
+        Some(EpEvent::Notice { .. }) => Taken::Notice,
+        _ => Taken::Garbled,
     }
 }
 
@@ -791,13 +1047,6 @@ pub enum EpEvent<'a> {
         code: u16,
         cookie: u32,
         detail: u32,
-    },
-    /// `Connected` (on a stream's channel) or `Accepted` (on a listener's): the four-tuple of the connection.
-    ConnInfo {
-        code: u16,
-        cookie: u32,
-        local: ([u8; 4], u16),
-        remote: ([u8; 4], u16),
     },
 }
 
@@ -829,25 +1078,6 @@ pub fn encode_notice(code: u16, cookie: u32, detail: u32) -> Vec<u8> {
     b.extend_from_slice(&[0, 0]);
     b.extend_from_slice(&cookie.to_le_bytes());
     b.extend_from_slice(&detail.to_le_bytes());
-    b
-}
-
-/// `CONN_INFO`: `op u8 | pad[3] | code u16 | pad u16 | cookie u32 | local_addr u32 | local_port u16 | remote_port u16 |
-/// remote_addr u32` (24 bytes).
-pub fn encode_conn_info(
-    code: u16,
-    cookie: u32,
-    local: ([u8; 4], u16),
-    remote: ([u8; 4], u16),
-) -> Vec<u8> {
-    let mut b = alloc::vec![ep::CONN_INFO, 0, 0, 0];
-    b.extend_from_slice(&code.to_le_bytes());
-    b.extend_from_slice(&[0, 0]);
-    b.extend_from_slice(&cookie.to_le_bytes());
-    b.extend_from_slice(&local.0);
-    b.extend_from_slice(&local.1.to_le_bytes());
-    b.extend_from_slice(&remote.1.to_le_bytes());
-    b.extend_from_slice(&remote.0);
     b
 }
 
@@ -888,17 +1118,6 @@ pub fn decode_ep_event(b: &[u8]) -> Option<EpEvent<'_>> {
                 code: rd_u16(b, 4)?,
                 cookie: rd_u32(b, 8)?,
                 detail: rd_u32(b, 12)?,
-            })
-        }
-        ep::CONN_INFO => {
-            if b.len() != 24 || b[1..4] != [0, 0, 0] || b[6..8] != [0, 0] {
-                return None;
-            }
-            Some(EpEvent::ConnInfo {
-                code: rd_u16(b, 4)?,
-                cookie: rd_u32(b, 8)?,
-                local: (b.get(12..16)?.try_into().ok()?, rd_u16(b, 16)?),
-                remote: (b.get(20..24)?.try_into().ok()?, rd_u16(b, 18)?),
             })
         }
         _ => None,

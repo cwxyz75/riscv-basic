@@ -1,8 +1,8 @@
 //! Blocking helpers over sockets (S4-SPEC section 9): `read`/`write_all` that wait on the
 //! right signal. Stdio waits have no deadline (a slow pipe reader must not break a
-//! pipeline). A write the kernel refuses for `NO_MEMORY` (the shared IPC budget) or `QUOTA` (the job's own
-//! queued-data limit, OD188) fails **at once** with that error: no event says that room has come back, so
-//! nothing here waits for it (OD420, CONCURRENCY rule 4). A program that wants to try again decides so.
+//! pipeline). A write the kernel refuses for `NO_MEMORY` (the heap has no room for a page) fails **at once** with that error: no event says that
+//! room has come back, so nothing here waits for it (OD420, CONCURRENCY rule 4). A program that wants to try again decides so. A socket write is
+//! never refused for `QUOTA` (IPK2, SKT4): the pages are the maker's kernel bytes, and the end that has none left still takes `PIPE_BUF`.
 
 use crate::sys;
 use abi::limits::SOCKET_IO_MAX;
@@ -13,10 +13,8 @@ use abi::status::Status;
 pub enum IoError {
     /// The other end is gone (writing), or the stream is broken.
     PeerClosed,
-    /// The kernel's shared IPC budget had no room for the write.
+    /// The kernel had no room for the write.
     NoMemory,
-    /// The job's own queued-data limit had no room for the write (OD188).
-    Quota,
     Other(i32),
 }
 
@@ -51,7 +49,7 @@ pub fn read(h: u64, buf: &mut [u8]) -> Result<usize, IoError> {
     }
 }
 
-/// Write all of `data`, waiting for room (the peer's WRITABLE) as needed. A write refused for memory or quota while the reader holds unread bytes is SHOULD_WAIT (NR14), so it waits for the reader's read; with nothing unread the refusal ends the call with that error.
+/// Write all of `data`, waiting for room (the peer's WRITABLE) as needed. A write refused for memory or for the maker's limit while the reader holds unread bytes is SHOULD_WAIT (NR14), so it waits for the reader's read; with nothing unread the refusal ends the call with that error.
 pub fn write_all(h: u64, mut data: &[u8]) -> Result<(), IoError> {
     while !data.is_empty() {
         // The kernel refuses a single write larger than one socket buffer (TOO_BIG).
@@ -64,7 +62,6 @@ pub fn write_all(h: u64, mut data: &[u8]) -> Result<(), IoError> {
                 wait(h, signals::WRITABLE | signals::PEER_CLOSED, u64::MAX)?
             }
             Some(Status::NoMemory) => return Err(IoError::NoMemory),
-            Some(Status::Quota) => return Err(IoError::Quota),
             _ => return Err(IoError::Other(r.status)),
         }
     }

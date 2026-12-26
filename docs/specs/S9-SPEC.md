@@ -1683,3 +1683,33 @@ It changes sections 4.4, 6, 8.2 to 8.5 and 9.2 to 9.4, and the amendment of 2026
     - **12:** the row "Posted accepts per listener" reads "Accept queue per listener: the backlog, at most `SOMAXCONN` 4096".
 
 17. **Sections 13 to 16.** Where they speak of posted accepts, `PeerFin`, `Reset` or `AcceptStarved` notices, read the accept queue, bit 2, bit 3 and the counter `tcp_listen_overflow`. Risk 7 ("Pre-posted accepts are unusual") and the two risk rows on posted accepts no longer apply. N18 is unchanged and now rests on item 6.
+
+## Amendment 2026-12-26: a reset that follows the peer's FIN ends the stream cleanly (T404, OD457) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("I accept all your recommendations; please update the specs", on the recommendations for T404 and T407). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes the last-but-one bullet of item 6 of the amendment of 2026-12-20 (fourth), and the rule of section 8.5 and the errno table where they say that a reset is an error whenever it arrives. Linux's `tcp_recvmsg` stops at a FIN (`SOCK_DONE`) before it looks at the socket's error, and the program has by then read every byte before the FIN.
+
+1. End-of-stream on the data socket is a **clean end-of-file if bit 2 (FIN) is up**, whether or not bit 3 (RESET) is also up. With bit 3 up and bit 2 not, or the socket peer-closed with neither bit, it is `ECONNRESET`. Every byte before the FIN is read first, as before.
+2. A write after a reset still fails (`EPIPE`, or `ECONNRESET` as the errno table says); only the read side changes.
+3. `proto::net::bits::is_clean_end` and INVARIANTS NET18 follow in the ticket T404.
+
+## Amendment 2026-12-26 (second): text that the `ipc-kernel` and `sockets` epics made stale — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("Please update all those 'stale-specs' problems"). It makes the text say what the code does after the `ipc-kernel` and `sockets` epics; it changes no behaviour. The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+1. **Section 3.3, the row "`MAX_IPC_BYTES` is 2 MiB for the whole system; a launched program's job gets 192 KiB of IPC bytes and 256 objects".** The first clause no longer holds: the system-wide cap on queued bytes is gone (KERNEL-V1-SPEC, as amended on 2026-12-20, OD429; IPK4). A socket's pages are kernel bytes of the job that made it, and an unread byte is paid by the job that holds it. The job figures are the launcher's, set under KERNEL-V1-SPEC section 4.7 as amended.
+2. **Section 14, open point 3, "should `MAX_IPC_BYTES` (2 MiB) be raised or tied to RAM".** Answered: there is no such constant. What remains of the question is the per-job allowance of a program with a network view (6.4), which the launcher sets.
+3. **Section 11 (the benchmark list), `net_bkl_profile_tcp`.** No check by that name exists. The measurements of the list are the four named before it; the big-lock acquisition and wait counts are read from the kernel's own counters where a run wants them, and no check asserts them.
+4. **Section 5.15, the counter `client_write_wait`.** It counts a write into a client's socket that was **refused with SHOULD_WAIT or taken in part**: in both the stream then waits for the client's read (a one-shot binding on WRITABLE). A write taken whole is not counted. `client_quota_wait` is as the amendment of 2026-12-20 (third) says.
+
+## Amendment 2026-12-26 (third): `SIOCOUTQ` and `SIOCOUTQNSD` of a TCP socket, and what `Query` answers for a stream (T408, OD457) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("I accept all your recommendations; please update the specs", on the recommendation for T408: a `Query` of a stream answered by `netd`). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes item 13 of the amendment of 2026-12-20 (fourth), where `SIOCOUTQ` "answers from the SOCKET topic", and the list of what `Query` answers (item 3 of the same amendment).
+
+1. **`Query` of a stream** also answers two counts of the send buffer: `unacked`, the bytes the stack holds that the peer has not acknowledged (the send buffer), and `unsent`, those of them not yet sent (`unacked` less the bytes in flight; never more than `unacked`). The reply is 36 bytes. The numbers are `proto::net`'s, golden-tested.
+2. **`SIOCOUTQ` of a TCP socket** is the bytes the client's end holds that the stack has not yet taken, plus `unacked`: the bytes written and not yet acknowledged, as Linux's. A program that waits for it to reach 0 has had everything it wrote acknowledged. For a datagram socket it is the front message's size, as before.
+3. **`SIOCOUTQNSD`** is Linux's: the bytes not yet sent, so the bytes the client's end holds plus `unsent`. It is for TCP sockets only; on a datagram socket, a pipe, a `socketpair` end or an `AF_UNIX` socket it is `ENOTTY`; on a TCP listener or an unconnected TCP socket it is 0 or `EINVAL` as Linux's.
+4. **A difference from Linux that stands:** Linux counts a FIN that is not yet acknowledged in the send queue, so after `shutdown(SHUT_WR)` with the data acknowledged `SIOCOUTQ` is 1 until the FIN is. Here it is 0.

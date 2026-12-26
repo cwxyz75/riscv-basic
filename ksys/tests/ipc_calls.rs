@@ -1160,6 +1160,44 @@ fn a_socket_write_flags_and_set_capacity_rows() {
         w.err(nr::SOCKET_SET_CAPACITY, [0x999, 4096, 0, 0, 0, 0]),
         Status::BadHandle
     );
+    // T406: the third word is the flags: PEER needs WRITE (READ is the end's own), an unknown bit and a size over the writer's maximum are INVALID_ARGS
+    let peer = abi::socket_capacity_flags::PEER;
+    let wo = w.narrow(x, Rights::WRITE);
+    let rd = w.narrow(x, Rights::READ);
+    assert_eq!(
+        w.err(nr::SOCKET_SET_CAPACITY, [rd, 8192, peer, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    assert_eq!(
+        w.err(nr::SOCKET_SET_CAPACITY, [wo, 8192, 0, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    assert_eq!(
+        w.err(nr::SOCKET_SET_CAPACITY, [wo, 8192, peer | 2, 0, 0, 0]),
+        Status::InvalidArgs
+    );
+    assert_eq!(
+        w.err(
+            nr::SOCKET_SET_CAPACITY,
+            [wo, abi::limits::SOCKET_PEER_CAPACITY_MAX + 1, peer, 0, 0, 0]
+        ),
+        Status::InvalidArgs
+    );
+    w.ok(nr::SOCKET_SET_CAPACITY, [wo, 8192, peer, 0, 0, 0]);
+    // T410: set_watermark: the right, the floor
+    assert_eq!(
+        w.err(nr::SOCKET_SET_WATERMARK, [ro, 4, 0, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    assert_eq!(
+        w.err(nr::SOCKET_SET_WATERMARK, [y, 0, 0, 0, 0, 0]),
+        Status::InvalidArgs
+    );
+    assert_eq!(
+        w.err(nr::SOCKET_SET_WATERMARK, [0x999, 4, 0, 0, 0, 0]),
+        Status::BadHandle
+    );
+    w.ok(nr::SOCKET_SET_WATERMARK, [y, 4, 0, 0, 0, 0]);
 }
 
 /// STR22: the handle `pager_create_vmo` returns has no TRANSFER (the rights are `Rights::PAGER_FILE`), `handle_duplicate` cannot add it (ACCESS_DENIED), a duplicate has none either, and

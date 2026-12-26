@@ -625,6 +625,14 @@ pub fn start_stack(
             &[cd_mine, clock_pub.ch],
         )
         .ok()?;
+        // the AF_UNIX record service (D31): a socket description that several processes hold has its state here
+        let unix_pub = reg.clone_conn(proto::file::rights::ALL).ok()?;
+        start(
+            b"unixd",
+            alloc::vec![(Role::ServiceRegistry, 0)],
+            &[unix_pub.ch],
+        )
+        .ok()?;
         let vol_pub = reg.clone_conn(proto::file::rights::ALL).ok()?;
         start(
             b"volmgr",

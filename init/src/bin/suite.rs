@@ -20638,8 +20638,6 @@ struct FakeRing {
     cq_words: Mapping,
     sq: rt::ring::Consumer<Mapping>,
     cq: rt::ring::Producer<Mapping>,
-    sq_event: u64,
-    cq_event: u64,
     va: u64,
 }
 
@@ -20736,13 +20734,23 @@ impl FakeDisk {
                 return true;
             }
             blk::Op::Attach { data_bytes } => {
-                if r.a2 != blk::ATTACH_HANDLES {
+                // (an attach brings no handle: the doorbells are the channel's own bit)
+                if r.a2 != 0 {
                     return false;
                 }
-                let Some((new, theirs)) = FakeRing::make(hs[0], hs[1], data_bytes) else {
+                let Some((new, theirs)) = FakeRing::make(data_bytes) else {
                     return false;
                 };
-                if sys::port_bind(port, new.sq_event, rt::ring::DOORBELL, 3).status != 0 {
+                if sys::port_bind_flags(
+                    port,
+                    self.ch,
+                    rt::ring::DOORBELL,
+                    3,
+                    rt::abi::port_flags::EDGE,
+                )
+                .status
+                    != 0
+                {
                     return false;
                 }
                 *ring = Some(new);
@@ -20783,16 +20791,15 @@ impl FakeDisk {
             }
             (st, _) => st,
         };
-        let bell = rt::ring::EventBell::ringer(ring.cq_event);
+        let bell = rt::ring::ChannelBell::ringer(self.ch, rt::ring::DOORBELL);
         let _ = ring.cq.try_send(&blk::ring::completion(e.id, st), &bell);
     }
 
     fn submissions(&mut self, ring: &mut FakeRing, held: &mut Vec<FakeHeld>) -> bool {
-        let _ = sys::object_signal(ring.sq_event, rt::ring::DOORBELL, 0);
         ring.sq.awake();
         loop {
             let mut w = [0u32; blk::ring::REQ_WORDS];
-            let bell = rt::ring::EventBell::ringer(ring.cq_event);
+            let bell = rt::ring::ChannelBell::ringer(self.ch, rt::ring::DOORBELL);
             match ring.sq.try_recv(&mut w, &bell) {
                 Ok(true) => {}
                 Ok(false) if ring.sq.announce() => return true,
@@ -20873,8 +20880,6 @@ impl FakeDisk {
         }
         if let Some(r) = ring {
             let _ = sys::process_unmap(sys::process_self().a1 as u64, r.va);
-            sys::handle_close(r.sq_event);
-            sys::handle_close(r.cq_event);
         }
         sys::handle_close(port);
         sys::handle_close(self.ch);
@@ -20886,7 +20891,7 @@ const FAKE_DATA: u32 = rt::blk::DATA_BYTES;
 
 impl FakeRing {
     /// The ring's VMO made as `blkd` makes it, mapped here: the ring, and the handle the client gets.
-    fn make(sq_event: u64, cq_event: u64, data_bytes: u32) -> Option<(FakeRing, u64)> {
+    fn make(data_bytes: u32) -> Option<(FakeRing, u64)> {
         let bytes = blk::ring::DATA_OFFSET + data_bytes as usize;
         let v = sys::vmo_create((bytes / 4096) as u64);
         if v.status != 0 || data_bytes != FAKE_DATA {
@@ -20922,8 +20927,6 @@ impl FakeRing {
                 cq_words,
                 sq,
                 cq,
-                sq_event,
-                cq_event,
                 va,
             },
             theirs.a1 as u64,
@@ -21027,10 +21030,42 @@ fn fsd_on(blk: u64) -> Result<(u64, Fs, u64), Detail> {
     Ok((p, Fs::new(mine), fj))
 }
 
-/// OD380: a side asleep on a ring is woken when the other process (here: the server's end of the channel) goes. The fake server
-/// takes a read from the ring, waits until the reader sleeps, and closes its channel.
-fn a_ring_wait_ends_when_the_peer_dies() -> Outcome {
+/// SKT9, OD380, OD397: a ring's doorbell is the channel's own user bit, and the sleeper's one binding hears both the ring and the peer's death.
+/// First the bell alone: each ring is an edge even with the bit already up (nothing lowers it), a sleep with nothing rung times out, and the
+/// peer's end closing ends the sleep with `PeerClosed`, at every later sleep too. Then the whole: a side asleep on a ring is woken when the other
+/// process (here: the server's end of the channel) goes. The fake server takes a read from the ring, waits until the reader sleeps, and closes its channel.
+fn a_ring_peer_that_dies_wakes_the_sleeper_through_the_same_binding() -> Outcome {
     use fsfmt::Device;
+    {
+        use rt::ring::{ChannelBell, Wait, DOORBELL};
+        let (mine, theirs) = channel()?;
+        let bell = ChannelBell::bind(mine, DOORBELL).map_err(|_| msg_at(line!()))?;
+        let soon = |ms: u64| sys::clock_ns() + ms * 1_000_000;
+        for round in 0..2 {
+            ensure_eq!(
+                st(sys::object_signal_peer(theirs, 0, DOORBELL)),
+                Some(S::Ok),
+                "ring {round}"
+            );
+            ensure!(
+                matches!(bell.sleep(soon(5000)), Ok(Wait::Woken)),
+                "ring {round} is an edge, though the bit was up"
+            );
+        }
+        ensure!(
+            matches!(bell.sleep(soon(20)), Ok(Wait::TimedOut)),
+            "a sleep with nothing rung times out: nothing is left over"
+        );
+        sys::handle_close(theirs);
+        for round in 0..2 {
+            ensure!(
+                matches!(bell.sleep(soon(5000)), Err(S::PeerClosed)),
+                "the peer's death ends the sleep, sleep {round}"
+            );
+        }
+        drop(bell);
+        sys::handle_close(mine);
+    }
     let (fake, ch) = Fake::start(fsfmt::MemDevice::new(64))?;
     let mut dev = rt::blk::BlkDevice::open(ch).ok_or_else(|| msg_at(line!()))?;
     let mut buf = [0u8; fsfmt::BLOCK];
@@ -32801,6 +32836,232 @@ fn socket_set_capacity_checks_its_arguments() -> Outcome {
     Ok(())
 }
 
+/// T410: `socket_set_watermark` (the errors in order) and what the mark does to READABLE, through the syscalls: it rises once that many bytes are queued, a read below the mark lowers it
+/// (and still takes what is there), the end of the stream raises it, a queue that cannot hold the mark raises it (the writer is stuck), and the SOCKET topic reports it.
+fn socket_set_watermark_gates_readable_and_checks_its_arguments() -> Outcome {
+    let (a, b) = socket()?;
+    let e = event()?;
+    ensure_eq!(
+        st(sys::socket_set_watermark(BAD, 4)),
+        Some(S::BadHandle),
+        "no such handle"
+    );
+    ensure_eq!(
+        st(sys::socket_set_watermark(e, 4)),
+        Some(S::WrongType),
+        "an event"
+    );
+    let write_only = ok(sys::handle_duplicate(b, Rights::WRITE.0), "duplicate")?.a1 as u64;
+    ensure_eq!(
+        st(sys::socket_set_watermark(write_only, 0)),
+        Some(S::AccessDenied),
+        "the right before the figure"
+    );
+    ensure_eq!(
+        st(sys::socket_set_watermark(b, 0)),
+        Some(S::InvalidArgs),
+        "a mark of 0"
+    );
+    let readable = |h: u64| sys::object_signals(h).a1 as u32 & sig::READABLE != 0;
+    ensure_eq!(
+        sys::socket_record(b)
+            .map_err(|_| msg_at(line!()))?
+            .watermark,
+        1,
+        "the mark is 1 at first"
+    );
+    ensure_eq!(
+        st(sys::socket_set_watermark(b, 100)),
+        Some(S::Ok),
+        "a mark of 100"
+    );
+    ensure_eq!(
+        sys::socket_record(b)
+            .map_err(|_| msg_at(line!()))?
+            .watermark,
+        100,
+        "the SOCKET topic reports it"
+    );
+    ok(sys::socket_write(a, [1u8; 60].as_ptr(), 60), "60 bytes")?;
+    ensure!(!readable(b), "60 of 100: not readable");
+    ok(sys::socket_write(a, [1u8; 40].as_ptr(), 40), "40 more")?;
+    ensure!(readable(b), "100 of 100: readable");
+    // a read of part of it takes that part, and what is left is below the mark
+    let mut back = [0u8; 200];
+    ensure_eq!(
+        ok(sys::socket_read(b, back.as_mut_ptr(), 30), "a read of 30")?.a1,
+        30,
+        "a read takes what it asks for"
+    );
+    ensure!(!readable(b), "70 of 100: not readable");
+    ensure_eq!(
+        ok(
+            sys::socket_read(b, back.as_mut_ptr(), 200),
+            "a read below the mark"
+        )?
+        .a1,
+        70,
+        "and a read below the mark takes what is there"
+    );
+    // the end of the stream: what is queued is all there will be
+    ok(sys::socket_write(a, [2u8; 5].as_ptr(), 5), "5 bytes")?;
+    ensure!(!readable(b), "5 of 100: not readable");
+    ensure_eq!(st(sys::socket_shutdown(a)), Some(S::Ok), "the writer shuts");
+    ensure!(readable(b), "the stream has ended: readable");
+    // the wait for READABLE is answered at the mark (the write is made before the wait here; a waiter blocked in another thread and woken at the mark is `ctest msgs`)
+    let (c, d) = socket()?;
+    ensure_eq!(
+        st(sys::socket_set_watermark(d, 10)),
+        Some(S::Ok),
+        "a mark of 10"
+    );
+    ok(sys::socket_write(c, [3u8; 4].as_ptr(), 4), "4 bytes")?;
+    ensure_eq!(
+        sys::object_wait(d, sig::READABLE, sys::clock_get() + 50).status,
+        S::TimedOut.code(),
+        "4 of 10: the wait is not answered"
+    );
+    ok(sys::socket_write(c, [3u8; 6].as_ptr(), 6), "6 more")?;
+    ensure_eq!(
+        sys::object_wait(d, sig::READABLE, sys::clock_get() + 2000).status,
+        0,
+        "10 of 10: the wait is answered"
+    );
+    // a mark above what the queue can hold: the writer is stuck and the reader is told
+    let (f, g) = socket()?;
+    ok(sys::socket_set_capacity(g, 8192), "a capacity of two pages")?;
+    ensure_eq!(
+        st(sys::socket_set_watermark(g, 1 << 20)),
+        Some(S::Ok),
+        "a mark of 1 MiB"
+    );
+    let chunk = [4u8; 1024];
+    let mut sent = 0usize;
+    loop {
+        let w = sys::socket_write(f, chunk.as_ptr(), chunk.len());
+        if w.status != 0 {
+            ensure_eq!(st(w), Some(S::ShouldWait), "the queue is full");
+            break;
+        }
+        sent += w.a1;
+        ensure!(sent <= 1 << 20, "the queue took more than its capacity");
+        if sent <= 4096 {
+            ensure!(
+                !readable(g),
+                "{sent} of a mark of 1 MiB with room left: not readable"
+            );
+        }
+    }
+    ensure!(
+        readable(g),
+        "the queue is full: the reader is told, the mark cannot be reached"
+    );
+    for h in [a, b, c, d, f, g, e, write_only] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// T406: a writer sizes the queue its writes fill (`socket_set_capacity` with `PEER`, the right WRITE, at most `SOCKET_PEER_CAPACITY_MAX`), as either end of a pipe sizes it: the errors in
+/// order, the queue's new size is what the writer finds (the writes it is taken for, its WRITABLE), a reader's `PEER` is refused, and a pair whose reader is gone has no queue to size.
+fn a_writer_sizes_the_queue_its_writes_fill() -> Outcome {
+    use rt::abi::socket_capacity_flags::PEER;
+    let (a, b) = socket()?;
+    let e = event()?;
+    let wo = ok(sys::handle_duplicate(a, Rights::WRITE.0), "write-only")?.a1 as u64;
+    let ro = ok(sys::handle_duplicate(a, Rights::READ.0), "read-only")?.a1 as u64;
+    ensure_eq!(
+        st(sys::socket_set_capacity_flags(BAD, 8192, PEER)),
+        Some(S::BadHandle),
+        "no such handle"
+    );
+    ensure_eq!(
+        st(sys::socket_set_capacity_flags(e, 8192, PEER)),
+        Some(S::WrongType),
+        "an event"
+    );
+    ensure_eq!(
+        st(sys::socket_set_capacity_flags(ro, 8192, PEER)),
+        Some(S::AccessDenied),
+        "READ is not the right to size the peer's queue"
+    );
+    ensure_eq!(
+        st(sys::socket_set_capacity_flags(wo, 8192, 0)),
+        Some(S::AccessDenied),
+        "WRITE is not the right to size one's own"
+    );
+    ensure_eq!(
+        st(sys::socket_set_capacity_flags(wo, 8192, PEER | 2)),
+        Some(S::InvalidArgs),
+        "an unknown flag"
+    );
+    ensure_eq!(
+        st(sys::socket_set_capacity_flags(wo, 4095, PEER)),
+        Some(S::InvalidArgs),
+        "below a page"
+    );
+    ensure_eq!(
+        st(sys::socket_set_capacity_flags(
+            wo,
+            rt::abi::limits::SOCKET_PEER_CAPACITY_MAX + 1,
+            PEER
+        )),
+        Some(S::InvalidArgs),
+        "more than a writer may ask for"
+    );
+    ensure_eq!(
+        st(sys::socket_set_capacity_flags(wo, 8192, PEER)),
+        Some(S::Ok),
+        "a writer sizes the peer's queue"
+    );
+    ensure_eq!(
+        sys::socket_record(b).map_err(|_| msg_at(line!()))?.capacity,
+        8192,
+        "the reader's own end has the capacity"
+    );
+    ensure_eq!(
+        sys::socket_record(a).map_err(|_| msg_at(line!()))?.capacity,
+        rt::abi::limits::SOCKET_CAPACITY_DEFAULT as u64,
+        "the writer's own is as it was"
+    );
+    let chunk = [5u8; 1024];
+    let mut sent = 0usize;
+    loop {
+        let w = sys::socket_write(a, chunk.as_ptr(), chunk.len());
+        if w.status != 0 {
+            ensure_eq!(st(w), Some(S::ShouldWait), "the queue is full");
+            break;
+        }
+        sent += w.a1;
+        ensure!(sent <= 1 << 20, "the queue took more than its capacity");
+    }
+    ensure_eq!(sent, 8192, "the writes fill the size the writer set");
+    ensure_eq!(
+        sys::object_signals(a).a1 as u32 & sig::WRITABLE,
+        0,
+        "the writer is not writable"
+    );
+    ensure_eq!(
+        st(sys::socket_set_capacity_flags(wo, 16384, PEER)),
+        Some(S::Ok),
+        "a larger queue"
+    );
+    ensure!(
+        sys::object_signals(a).a1 as u32 & sig::WRITABLE != 0,
+        "the writer is writable in the same step"
+    );
+    sys::handle_close(b);
+    ensure_eq!(
+        st(sys::socket_set_capacity_flags(wo, 8192, PEER)),
+        Some(S::PeerClosed),
+        "the reader is gone: no queue to size"
+    );
+    for h in [a, e, wo, ro] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 fn socket_syscalls() -> Outcome {
     let (a, b) = socket()?;
     let mut buf = [0u8; 16];
@@ -37746,6 +38007,367 @@ fn names(es: &[rt::fs::DirEntry]) -> Vec<Vec<u8>> {
     es.iter().map(|e| e.name.to_vec()).collect()
 }
 
+// --- Socket nodes (SKT6, OD434) ----------------------------------------------------------------
+
+/// The right bits of a socket's channel end as a bind hands it out (what `CONNSOCK` answers with).
+const SOCK_NODE_BIND: u8 = proto::file::sock::STREAM;
+
+/// Whether `h`'s peer is closed now (a short wait for the bit, which is there at once or not at all).
+fn peer_is_closed(h: u64) -> bool {
+    sys::object_wait(h, signals::PEER_CLOSED, 0).status == 0
+}
+
+fn a_socket_node_outlives_its_owner_and_refuses() -> Outcome {
+    use proto::file::sock;
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    // a bind with no owner flag: the node is a node of the tree, and the owner going leaves it
+    let (owner, node_end) = channel()?;
+    ensure_eq!(
+        tmp.mksock(b"s", 0o640, SOCK_NODE_BIND, 0, node_end),
+        Ok(()),
+        "bind"
+    );
+    let (ty, conn) = tmp.connsock(b"s").map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(ty, SOCK_NODE_BIND, "the type of the socket");
+    ensure!(!peer_is_closed(conn), "the owner is there");
+    // the duplicate carries exactly the rights of a connect: it writes, waits, is inspected, signals its peer and passes on, and does not read
+    let basic = sys::handle_basic(conn).map_err(|_| msg_at(line!()))?;
+    let want = u64::from(
+        Rights::WRITE.0
+            | Rights::WAIT.0
+            | Rights::INSPECT.0
+            | Rights::SIGNAL_PEER.0
+            | Rights::TRANSFER.0
+            | Rights::DUPLICATE.0,
+    );
+    ensure_eq!(basic.rights & want, want, "the rights of the duplicate");
+    ensure_eq!(
+        basic.rights & u64::from(Rights::READ.0),
+        0,
+        "and it does not read"
+    );
+    // chmod reaches the node itself (OPEN_NODE), where an open for data is ENXIO
+    let mut node = tmp
+        .open_node_stop(b"s", 0, prt::READ | prt::WRITE)
+        .map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        node.attr_set(2, proto::file::ATTR_POSIX_MODE, &0o600u64.to_le_bytes()),
+        Ok(()),
+        "chmod of a socket node"
+    );
+    node.close();
+    // the duplicate reaches the owner: a message written through it arrives at the owner's end
+    ok(
+        sys::channel_write(conn, b"hi".as_ptr(), 2, core::ptr::null(), 0),
+        "write through the duplicate",
+    )?;
+    let mut buf = [0u8; 8];
+    let r = ok(
+        sys::channel_read(owner, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0),
+        "the owner reads",
+    )?;
+    ensure_eq!(r.a1, 2, "its length");
+    ensure_eq!(&buf[..2], b"hi", "what the connector wrote");
+    let top = tmp.read_dir().map_err(|e| msg_e(e, line!()))?;
+    ensure!(
+        top.iter().any(|e| e.name.as_slice() == b"s" && e.is_socket),
+        "the listing shows a socket"
+    );
+    ensure_eq!(
+        code(tmp.open(b"s", 0, prt::READ)),
+        Some(pst::IS_SOCKET),
+        "open of a socket node"
+    );
+    ensure_eq!(
+        code(tmp.mksock(b"s", 0o600, sock::STREAM, 0, channel()?.1)),
+        Some(pst::EXISTS),
+        "the name is taken"
+    );
+    // the owner goes: the node stays, and a connect finds the channel with its peer closed
+    sys::handle_close(owner);
+    ensure!(
+        peer_is_closed(conn),
+        "the owner's going shows on the duplicate"
+    );
+    sys::handle_close(conn);
+    let (ty2, conn2) = tmp.connsock(b"s").map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        ty2,
+        SOCK_NODE_BIND,
+        "a connect after the owner went still finds the node"
+    );
+    ensure!(peer_is_closed(conn2), "and its peer is closed");
+    ensure_eq!(
+        st(sys::channel_write(
+            conn2,
+            b"x".as_ptr(),
+            1,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::PeerClosed),
+        "a write to the gone owner is refused"
+    );
+    sys::handle_close(conn2);
+    ensure_eq!(
+        code(tmp.mksock(b"s", 0o600, sock::STREAM, 0, channel()?.1)),
+        Some(pst::EXISTS),
+        "the name stays taken until the node is unlinked"
+    );
+    // an unlink removes it, and the name is free again
+    ensure_eq!(tmp.unlink(b"s"), Ok(()), "unlink");
+    ensure_eq!(
+        code(tmp.connsock(b"s")),
+        Some(pst::NOT_FOUND),
+        "a connect finds nothing"
+    );
+    // with the owner flag the server removes the node when the owner goes
+    let (owner, node_end) = channel()?;
+    ensure_eq!(
+        tmp.mksock(b"o", 0o600, sock::STREAM, sock::WITH_OWNER, node_end),
+        Ok(()),
+        "bind with an owner"
+    );
+    ensure!(
+        tmp.connsock(b"o").is_ok_and(|(_, h)| {
+            sys::handle_close(h);
+            true
+        }),
+        "reachable while the owner is there"
+    );
+    sys::handle_close(owner);
+    let mut gone = false;
+    for _ in 0..200 {
+        if code(tmp.connsock(b"o")) == Some(pst::NOT_FOUND) {
+            gone = true;
+            break;
+        }
+        nap_ticks(10);
+    }
+    ensure!(gone, "the node went with its owner");
+    // a node that is not a socket is not connected to
+    let _f = tmp
+        .open(b"plain", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure!(
+        code(tmp.connsock(b"plain")).is_some(),
+        "a file is not a socket"
+    );
+    Ok(())
+}
+
+fn a_directory_without_create_refuses_a_bind() -> Outcome {
+    use proto::file::sock;
+    let (_p, mut root, _bi) = start_memfsd()?;
+    // the boot image's directories are read-only, and a directory opened without CREATE refuses at the rights
+    let mut ro = root
+        .open(b"tmp", pfl::DIRECTORY, RO_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (owner, node_end) = channel()?;
+    ensure_eq!(
+        code(ro.mksock(b"s", 0o600, sock::STREAM, 0, node_end)),
+        Some(DENIED),
+        "no CREATE"
+    );
+    // the handle the refused call carried was closed, so the owner's end sees its peer closed
+    ensure!(
+        peer_is_closed(owner),
+        "a refused bind closes the handle it was given"
+    );
+    sys::handle_close(owner);
+    // the image's directories take no CREATE at all (a read-only directory), so a bind there is refused before it starts
+    ensure_eq!(
+        code(root.open(b"bin", pfl::DIRECTORY, RW_DIR)),
+        Some(DENIED),
+        "the image is not writable"
+    );
+    // a connect needs WRITE
+    let mut rw = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (owner, node_end) = channel()?;
+    ensure_eq!(
+        rw.mksock(b"s", 0o600, sock::STREAM, 0, node_end),
+        Ok(()),
+        "bind"
+    );
+    let mut no_write = root
+        .open(b"tmp", pfl::DIRECTORY, prt::READ | prt::ENUMERATE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        code(no_write.connsock(b"s")),
+        Some(DENIED),
+        "a connect with no WRITE"
+    );
+    sys::handle_close(owner);
+    Ok(())
+}
+
+fn open_of_a_socket_node_is_enxio() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut run = root
+        .open(b"run", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (_owner, node_end) = channel()?;
+    ensure_eq!(
+        run.mksock(b"x.sock", 0o755, proto::file::sock::DATAGRAM, 0, node_end),
+        Ok(()),
+        "/run is writable and takes a bind"
+    );
+    // the file protocol answers IS_SOCKET, which the C library maps to ENXIO (errno 6; FILE-STATUS.md)
+    for fl in [0, pfl::DIRECTORY, pfl::CREATE] {
+        ensure_eq!(
+            code(run.open(b"x.sock", fl, prt::READ | prt::WRITE)),
+            Some(pst::IS_SOCKET),
+            "open of a socket node"
+        );
+    }
+    ensure_eq!(pst::IS_SOCKET, -123, "the status number is pinned");
+    let (ty, h) = run.connsock(b"x.sock").map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(ty, proto::file::sock::DATAGRAM, "a datagram socket");
+    sys::handle_close(h);
+    Ok(())
+}
+
+/// SKT6: run `script` in a shell on a fresh memfsd (the shell's `/run` is that server's), as the launcher rig starts programs; what the shell and its programs said, up to
+/// the line `DONE`, and the names `run` of the server holds when the script has ended.
+fn shell_script_output(script: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), Detail> {
+    let rig = start_launcher_rig()?;
+    let (_mp, mut root, bi) = start_memfsd()?;
+    // (the shell's own `/tmp`, which a new scope's `/run` is made in, and the server's own connection that outlives the shell's)
+    let tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut mine_root = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let (off, len) = image_entry(bi, b"bin/sh")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let rj = root_job()?;
+    let sj = job(rj, u64::MAX, u64::MAX, u64::MAX)?;
+    sys::handle_close(rj);
+    let (tty, tty_theirs) = socket()?;
+    let s = Startup::with(
+        &[b"sh"],
+        &[],
+        &[],
+        &[
+            (Role::Tty, 0),
+            (Role::ServiceFs, 1),
+            (Role::ServiceLaunch, 2),
+            (Role::TmpDir, 3),
+        ],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let root_ch = root.ch;
+    let shell = image
+        .spawn_in(&bytes, &[tty_theirs, root_ch, rig.ch, tmp.ch], sj)
+        .map(track)
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn sh: {e:?}"));
+            d
+        })?;
+    ensure_eq!(
+        sys::socket_write(tty, script.as_ptr(), script.len()).status,
+        0,
+        "the script"
+    );
+    ensure_eq!(sys::socket_shutdown(tty).status, 0, "the end of the input");
+    let mut said: Vec<u8> = Vec::new();
+    while !said.windows(5).any(|w| w == b"DONE\n") {
+        let w = sys::object_wait(tty, sig::READABLE, sys::clock_get() + 60_000);
+        ensure!(
+            w.status == 0,
+            "the shell speaks (heard {:?}; status {})",
+            core::str::from_utf8(&said).unwrap_or("?"),
+            w.status
+        );
+        let mut b = [0u8; 256];
+        let r = ok(sys::socket_read(tty, b.as_mut_ptr(), 256), "read")?;
+        said.extend_from_slice(&b[..r.a1]);
+    }
+    // (the server's own connection, which sees the session's `/run` as the shell left it)
+    let mut run = mine_root
+        .open(b"run", pfl::DIRECTORY, RO_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let names_in_run = names(&run.read_dir().map_err(|e| msg_e(e, line!()))?);
+    wait_ended(shell, 30_000)?;
+    sys::handle_close(shell);
+    job_settled(sj, R::Processes, 0)?;
+    sys::handle_close(sj);
+    sys::handle_close(tty);
+    sys::handle_close(rig.ch2);
+    sys::handle_close(rig.programs);
+    sys::handle_close(rig.own);
+    Ok((said, names_in_run))
+}
+
+fn count_of(hay: &[u8], needle: &[u8]) -> usize {
+    hay.windows(needle.len()).filter(|w| *w == needle).count()
+}
+
+/// SKT6 (OD442 (9)): a program started with a new scope (today: a `confine` block, until `NEW_SCOPE`, SGN6) has a `/run` of its own. It binds the name the session's `/run` already
+/// holds, and what it binds is not in the session's `/run`.
+fn a_program_in_a_new_scope_has_a_run_of_its_own() -> Outcome {
+    let (said, in_run) = shell_script_output(
+        b"probe sock /run a.sock\nconfine { \"/home\": \"r\" } do probe sock /run a.sock end\nconfine { \"/home\": \"r\" } do probe sock /run b.sock end\necho DONE\n",
+    )?;
+    let said = core::str::from_utf8(&said).unwrap_or("?");
+    // the session's program bound a.sock; the scope's two programs each had an empty /run of their own (the name was free in it, and a second scope does not see the first's)
+    ensure_eq!(
+        count_of(said.as_bytes(), b"mksock /run/a.sock: 0"),
+        2,
+        "a.sock is bound in the session's /run and again in the scope's own: {said}"
+    );
+    ensure_eq!(
+        count_of(said.as_bytes(), b"mksock /run/b.sock: 0"),
+        1,
+        "b.sock is bound in the second scope's: {said}"
+    );
+    ensure_eq!(
+        count_of(said.as_bytes(), b"mksock /run/a.sock: -101"),
+        0,
+        "no bind found a taken name: {said}"
+    );
+    ensure_eq!(
+        in_run,
+        vec![b"a.sock".to_vec()],
+        "only the session's own socket is in the session's /run, nothing of the scopes' (said: {said})"
+    );
+    Ok(())
+}
+
+/// SKT6 (OD442 (9)): a job in the default confined namespace (a program the shell starts with no `confine`) uses its session's `/run`: what one binds, the next finds taken, and it stays
+/// after the first has ended.
+fn a_job_in_the_default_confined_namespace_uses_the_sessions_run() -> Outcome {
+    let (said, in_run) =
+        shell_script_output(b"probe sock /run s.sock\nprobe sock /run s.sock\necho DONE\n")?;
+    let said = core::str::from_utf8(&said).unwrap_or("?");
+    ensure_eq!(
+        count_of(said.as_bytes(), b"mksock /run/s.sock: 0"),
+        1,
+        "the first program binds: {said}"
+    );
+    ensure_eq!(
+        count_of(said.as_bytes(), b"mksock /run/s.sock: -101"),
+        1,
+        "the second finds the name taken, in the same /run, which the first's end left alone: {said}"
+    );
+    ensure_eq!(
+        in_run,
+        vec![b"s.sock".to_vec()],
+        "and the session's /run holds it"
+    );
+    Ok(())
+}
+
 fn memfsd_serves_the_boot_image() -> Outcome {
     let (_p, mut root, _bi) = start_memfsd()?;
     let top = root.read_dir().map_err(|e| msg_e(e, line!()))?;
@@ -37759,6 +38381,7 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             b"include".to_vec(),
             b"lib".to_vec(),
             b"mnt".to_vec(),
+            b"run".to_vec(),
             b"share".to_vec(),
             b"svc".to_vec(),
             b"tmp".to_vec(),
@@ -37904,6 +38527,7 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             b"spin".to_vec(),
             b"sqlite3".to_vec(),
             b"udpecho".to_vec(),
+            b"unixd".to_vec(),
             b"volmgr".to_vec(),
         ],
         "the programs"
@@ -44735,26 +45359,20 @@ fn blk_attach_by_hand(ch: u64, txid: u32, hs: &[u64]) -> Result<(blk::Status, u6
 /// it gets cannot take a page from under the driver.
 fn blk_ring_by_hand(ch: u64) -> Outcome {
     let bytes = blk::ring::DATA_OFFSET + fsfmt::BLOCK;
-    let (sq_event, cq_event) = (event()?, event()?);
-    let event_rights = Rights::TRANSFER.0 | Rights::WAIT.0 | Rights::SIGNAL.0;
-    let dup = |of, rights| -> Result<u64, Detail> {
-        Ok(ok(sys::handle_duplicate(of, rights), "a handle for the driver")?.a1 as u64)
-    };
-    // an attach that brings a VMO of the client's own is refused
+    // an attach that brings a VMO of the client's own is refused (an attach brings no handle: the doorbells are the channel's own bit)
     let mine = vmo((bytes / 4096) as u64)?;
-    let hs = [
-        dup(mine, Rights::VMO.0)?,
-        dup(sq_event, event_rights)?,
-        dup(cq_event, event_rights)?,
-    ];
+    let lent = ok(
+        sys::handle_duplicate(mine, Rights::VMO.0),
+        "a handle for the driver",
+    )?
+    .a1 as u64;
     ensure_eq!(
-        blk_attach_by_hand(ch, 19, &hs)?,
+        blk_attach_by_hand(ch, 19, &[lent])?,
         (blk::Status::BadRequest, 0),
         "a client's VMO is not taken"
     );
     sys::handle_close(mine);
-    let hs = [dup(sq_event, event_rights)?, dup(cq_event, event_rights)?];
-    let (status, v) = blk_attach_by_hand(ch, 20, &hs)?;
+    let (status, v) = blk_attach_by_hand(ch, 20, &[])?;
     ensure_eq!(status, blk::Status::Ok, "the ring is made");
     ensure!(v != 0, "with its VMO");
     let rights = rt::sys::handle_basic(v)
@@ -44784,7 +45402,7 @@ fn blk_ring_by_hand(ch: u64) -> Outcome {
     let cq_shape = rt::blk::cq_shape().ok_or_else(|| msg_at(line!()))?;
     let mut sq = Producer::attach(sq_map, sq_shape).map_err(|_| msg_at(line!()))?;
     let mut cq = Consumer::attach(cq_map, cq_shape).map_err(|_| msg_at(line!()))?;
-    let bell = rt::ring::EventBell::ringer(sq_event);
+    let bell = rt::ring::ChannelBell::ringer(ch, rt::ring::DOORBELL);
 
     let data: [u8; fsfmt::BLOCK] = core::array::from_fn(|i| (i % 241) as u8);
     let at = (va as usize + blk::ring::DATA_OFFSET) as *mut u8;
@@ -44801,14 +45419,15 @@ fn blk_ring_by_hand(ch: u64) -> Outcome {
         ensure!(sq.try_send(&e.words(), &bell).is_ok(), "submit");
         let mut words = [0u32; blk::ring::CPL_WORDS];
         loop {
-            sys::object_signal(cq_event, rt::ring::DOORBELL, 0);
+            // (the driver's ring is a bit on our end of the channel: lowered before the look, as a level)
+            sys::object_signal(ch, rt::ring::DOORBELL, 0);
             if matches!(cq.try_recv(&mut words, &bell), Ok(true)) {
                 break;
             }
             if !cq.announce() {
                 continue;
             }
-            let w = sys::object_wait(cq_event, rt::ring::DOORBELL, sys::clock_get() + 5000);
+            let w = sys::object_wait(ch, rt::ring::DOORBELL, sys::clock_get() + 5000);
             cq.awake();
             ensure_eq!(st(w), Some(S::Ok), "the driver rings");
         }
@@ -44840,9 +45459,7 @@ fn blk_ring_by_hand(ch: u64) -> Outcome {
     )?;
     ensure_eq!(status, blk::Status::Ok, "read the block back");
     ensure!(body == data, "what the ring wrote");
-    for h in [v, sq_event, cq_event] {
-        sys::handle_close(h);
-    }
+    sys::handle_close(v);
     ensure_eq!(st(sys::process_unmap(me()?, va)), Some(S::Ok), "unmap");
     // a connection is given so many rings and no more (a client that kept them all would hold the driver's memory): three so far
     let mut attached = 3;
@@ -64650,6 +65267,9 @@ fn ctest_case_with(
     Ok(ctest_case_out(args, extra_pages, ipc_bytes, spawns, false)?.0)
 }
 
+/// Set by a test whose program leaves objects that only the collector can free: `ctest_case_bundle` then waits for the collector to settle before it reads the job.
+static CTEST_COLLECTED: AtomicBool = AtomicBool::new(false);
+
 /// [`ctest_case_with`], and with `capture` the program's standard output too (what it and the programs it started printed, read when they have all ended).
 fn ctest_case_out(
     args: &[&[u8]],
@@ -64659,6 +65279,57 @@ fn ctest_case_out(
     capture: bool,
 ) -> Result<(i64, Vec<u8>), Detail> {
     ctest_case_bundle(args, extra_pages, ipc_bytes, spawns, capture, None)
+}
+
+/// The record service of AF_UNIX descriptions (D31) behind a registry, for a C program that shares sockets across `fork` and `SCM_RIGHTS`: `(the view of /svc the program is given, the
+/// processes, a connection to the service the harness asks its counts of)`.
+fn start_unixd() -> Result<(Fs, Vec<u64>, u64), Detail> {
+    let (reg, mut root) = start_registry()?;
+    let publish = root.clone_conn(prt::ALL).map_err(|e| msg_e(e, line!()))?;
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/unixd")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let s = Startup::with(&[b"unixd"], &[], &[], &[(Role::ServiceRegistry, 0)]).unwrap();
+    let unixd = image
+        .spawn(
+            &s.encode_inline().map_err(|_| msg_at(line!()))?,
+            &[publish.ch],
+        )
+        .map(track)
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn unixd: {e:?}"));
+            d
+        })?;
+    let view = root
+        .view(&[b"unix"], prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut probe_view = root
+        .view(&[b"unix"], prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    let probe = probe_view
+        .open(b"unix", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    root.close();
+    Ok((view, vec![reg, unixd], probe.ch))
+}
+
+/// The service's counts `(records, claims held, claims waiting)`, asked on `conn`.
+fn unixd_counts(conn: u64) -> Result<(u32, u32, u32), Detail> {
+    use proto::unixrec as pu;
+    let req = pu::encode_info(7).map_err(|_| msg_at(line!()))?;
+    let mut rep = [0u8; 128];
+    let mut hs = [0u64; 3];
+    let (n, _) = rt::rpc::call(conn, &req, &[], &mut rep, &mut hs, sys::clock_get() + 5000)
+        .map_err(|_| msg_at(line!()))?;
+    let (_, st, rest) = pu::decode_reply(&rep[..n]).ok_or_else(|| msg_at(line!()))?;
+    ensure_eq!(st, pu::status::OK, "the service answered Info");
+    let i = pu::decode_info(rest).ok_or_else(|| msg_at(line!()))?;
+    Ok((i.records, i.claims, i.waiting))
 }
 
 /// [`ctest_case_out`], and a descriptor bundle (DSC2) for the program to start with: the end of a channel [`bundle_channel`] made, whose handles are the program's from then on (the
@@ -64704,6 +65375,24 @@ fn ctest_case_bundle(
     ensure!(spawns || !capture, "capture needs the spawn service");
     let (out_mine, out_theirs) = socket()?;
     let mut give = vec![slash.ch, dot.ch, tmp.ch];
+    // (`/run`, where an abstract AF_UNIX name's node is made: the program that binds one, SKT7, has it)
+    let mut names: Vec<(&[u8], u32)> = vec![(b"/", 0), (b".", 1), (b"/tmp", 2)];
+    if args.get(1) == Some(&b"unix".as_slice()) {
+        let run = fsroot
+            .open(b"run", pfl::DIRECTORY, RW_DIR)
+            .map_err(|e| msg_e(e, line!()))?;
+        names.push((b"/run", give.len() as u32));
+        give.push(run.ch);
+    }
+    // (`/svc/unix`, where a description that two processes hold has its record: D31; a program that shares no socket never asks)
+    let unix_svc = if matches!(args.get(1), Some(&b"unix") | Some(&b"scm")) {
+        let (view, procs, probe) = start_unixd()?;
+        names.push((b"/svc", give.len() as u32));
+        give.push(view.ch);
+        Some((procs, probe))
+    } else {
+        None
+    };
     let mut roles: Vec<(Role, u32)> = Vec::new();
     if spawns {
         roles.push((Role::ServiceSpawn, give.len() as u32));
@@ -64717,7 +65406,7 @@ fn ctest_case_bundle(
         roles.push((Role::Descriptors, give.len() as u32));
         give.push(b);
     }
-    let s = Startup::with(args, &[], &[(b"/", 0), (b".", 1), (b"/tmp", 2)], &roles).unwrap();
+    let s = Startup::with(args, &[], &names, &roles).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn_in(&bytes, &give, j).map_err(|e| {
         let mut d = Detail::new();
@@ -64756,6 +65445,34 @@ fn ctest_case_bundle(
         Vec::new()
     };
     sys::handle_close(out_mine);
+    // (a program that left objects holding each other (SKT8: a socket queued in itself) has them freed by the collector, not by its end: the collector's pass, which the end asked
+    // for, is waited for before the job is read)
+    if CTEST_COLLECTED.load(Ordering::SeqCst) {
+        settle_collector()?;
+    }
+    // (every record of a shared description is gone with the last holder: the program ended with no process of its own left, and the service has been told of each close; a bounded look,
+    // for the service sees the closes on its own hart)
+    if let Some((procs, probe)) = &unix_svc {
+        let mut counts = unixd_counts(*probe)?;
+        for _ in 0..50 {
+            if counts.0 == 0 {
+                break;
+            }
+            nap(100)?;
+            counts = unixd_counts(*probe)?;
+        }
+        ensure_eq!(
+            counts,
+            (0, 0, 0),
+            "the record service holds no record and no claim when the program has ended"
+        );
+        // (its connections, and with them every duplicate it held, are let go before the job's charges are read)
+        sys::handle_close(*probe);
+        for &p in procs.iter().rev() {
+            sys::process_kill(p, 0);
+            wait_ended(p, 20_000)?;
+        }
+    }
     // (a child that was left behind is ended with its parent: the job is empty, and every charge is back)
     job_settled(j, R::Processes, 0)?;
     job_is(j, R::Threads, 0)?;
@@ -64960,6 +65677,642 @@ fn a_pidfd_passed_to_a_started_program_works_there() -> Outcome {
 fn a_c_program_uses_memfd_and_its_seals_as_linux_does() -> Outcome {
     const WANT: &str = include_str!("../../../libc/tests/c/memfd.expected");
     children_run(&[b"ctest", b"memfd", b"run"], u64::MAX, WANT, 0)
+}
+
+/// SKT4, OD429: `ctest pipes run` (`libc/tests/c/pipes.c`): two writers of 4096-byte records into one pipe (one of them `writev`) never interleave, a nonblocking write of at most `PIPE_BUF`
+/// is all or `EAGAIN`, `readv` returns what is there, `FIONREAD`, and `F_SETPIPE_SZ` (a power of two of at least a page, up to a megabyte, `EBUSY` below what is queued) and `F_GETPIPE_SZ`.
+/// The transcript is a Linux host's (`pipes.expected`; `scripts/posix_tests.py --pipes-c`).
+fn a_nonblocking_pipe_write_is_all_or_eagain() -> Outcome {
+    let want = include_str!("../../../libc/tests/c/pipes.expected");
+    let (code, out) = ctest_case_out(&[b"ctest", b"pipes", b"run"], u64::MAX, None, true, true)?;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    if text != want || code != 0 {
+        for line in text.lines() {
+            let mut l = b"skt4: c|".to_vec();
+            l.extend_from_slice(&line.as_bytes()[..line.len().min(200)]);
+            sys::debug_write(&l);
+        }
+    }
+    ensure_eq!(text, want, "the transcript, line for line");
+    ensure_eq!(code, 0, "ctest pipes exits 0 (see pipes.c)");
+    Ok(())
+}
+
+/// SKT7, OD398, OD401: `ctest unix run` (`libc/tests/c/unix.c`): AF_UNIX streams, datagrams and sequenced packets as `socketpair`s, bound to a path and bound to an abstract name (the node of which is
+/// made in `/run`: the rig gives this program that directory), the names `getsockname` and `getpeername` give, `bind` then `chmod` then `listen`, a connect before the `listen`, to a stale name, to a name of
+/// another type, to a file and to nothing, a backlog of 0, 1 and 5, half-close, truncation, `MSG_PEEK`, `FIONREAD`, a sender with no name, a connected datagram socket, and two processes that
+/// `accept` from one listener. The transcript (`unix.expected`; `scripts/posix_tests.py --unix-c`) was written without a Linux host and is held to one by `--wait-self-test`. The rig then checks that the job holds nothing when the program ends (`ctest_case_bundle`:
+/// no handle, page or kernel byte of the sockets is left).
+fn a_c_program_uses_unix_sockets_as_linux_does() -> Outcome {
+    let want = include_str!("../../../libc/tests/c/unix.expected");
+    let (code, out) = ctest_case_out(&[b"ctest", b"unix", b"run"], u64::MAX, None, true, true)?;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    if text != want || code != 0 {
+        for line in text.lines() {
+            let mut l = b"skt7: c|".to_vec();
+            l.extend_from_slice(&line.as_bytes()[..line.len().min(200)]);
+            sys::debug_write(&l);
+        }
+    }
+    ensure_eq!(text, want, "the transcript, line for line");
+    ensure_eq!(code, 0, "ctest unix exits 0 (see unix.c)");
+    Ok(())
+}
+
+/// SKT8: a C program of this library passes every kind of descriptor over AF_UNIX as Linux does (`ctest scm run`; the transcript is `scm.expected`, held to a Linux host by `--wait-self-test`):
+/// a file, a pipe, a socket, a listener and a memfd, 253 at once and 254 refused, the bytes before rights read short, `MSG_PEEK` with rights pending, `FIONREAD`, `MSG_CTRUNC`, `MSG_CMSG_CLOEXEC`,
+/// datagrams and sequenced packets, and the differences the OS has (an epoll set, rights with no byte, `SO_PEERCRED`). The job holds nothing when the program ends.
+fn a_c_program_passes_descriptors_over_unix_sockets_as_linux_does() -> Outcome {
+    let want = include_str!("../../../libc/tests/c/scm.expected");
+    let (code, out) = ctest_case_out(&[b"ctest", b"scm", b"run"], u64::MAX, None, true, true)?;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    if text != want || code != 0 {
+        for line in text.lines() {
+            let mut l = b"skt8: c|".to_vec();
+            l.extend_from_slice(&line.as_bytes()[..line.len().min(200)]);
+            sys::debug_write(&l);
+        }
+    }
+    ensure_eq!(text, want, "the transcript, line for line");
+    ensure_eq!(code, 0, "ctest scm exits 0 (see scm.c)");
+    Ok(())
+}
+
+/// One run of `ctest scm <mode>` whose output must end `all ok` and whose exit code is 0 (the program's own checks), the job empty after it.
+fn scm_mode(mode: &[u8]) -> Outcome {
+    let (code, out) = ctest_case_out(&[b"ctest", b"scm", mode], u64::MAX, None, true, true)?;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    if code != 0 || text.contains("FAIL") {
+        for line in text.lines() {
+            let mut l = b"skt8: m|".to_vec();
+            l.extend_from_slice(&line.as_bytes()[..line.len().min(200)]);
+            sys::debug_write(&l);
+        }
+    }
+    ensure!(
+        !text.contains("FAIL") && text.ends_with("all ok\n"),
+        "ctest scm printed a failure"
+    );
+    ensure_eq!(code, 0, "ctest scm exits 0");
+    Ok(())
+}
+
+/// SKT8: a listener passed to a worker in a message (not by the fork) is accepted from there: the client connected to its name is served by the worker.
+fn a_listener_passed_to_a_worker_accepts() -> Outcome {
+    scm_mode(b"worker")
+}
+
+/// SKT8 (the ticket's "never received"): descriptors sent over a stream, a datagram pair and a sequenced-packet pair whose receivers never read them are closed when the sockets are (the pipe's
+/// write end the messages held has no holder, so its reader sees the end), and the job holds no handle, page or kernel byte when the program ends.
+fn handles_never_received_are_closed() -> Outcome {
+    scm_mode(b"never")
+}
+
+/// SKT8 (INVARIANTS IF1): an end sent over its own peer, a stream end over its own side channel, a listener and a connection's ends sent over the connection are objects queued in each other
+/// or in themselves; every descriptor is closed and the collector frees them (the rig settles the collector before it reads the job: no handle, page or kernel byte is left).
+fn a_socket_queued_in_itself_is_collected() -> Outcome {
+    CTEST_COLLECTED.store(true, Ordering::SeqCst);
+    let r = scm_mode(b"self");
+    CTEST_COLLECTED.store(false, Ordering::SeqCst);
+    r
+}
+
+/// SKT7 (OD398): a connect to a listener that is full waits for an accept (`ctest unix fullwait`): the blocking connect of a child does not return while the listener's one place is taken, and does when the
+/// parent accepts; a nonblocking connect and one with a send timeout are `EAGAIN`; each accept makes a place.
+fn a_connect_to_a_full_listener_waits_for_an_accept() -> Outcome {
+    let (code, out) = ctest_case_out(
+        &[b"ctest", b"unix", b"fullwait"],
+        u64::MAX,
+        None,
+        true,
+        true,
+    )?;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    if code != 0 {
+        for line in text.lines() {
+            let mut l = b"skt7: fullwait|".to_vec();
+            l.extend_from_slice(&line.as_bytes()[..line.len().min(200)]);
+            sys::debug_write(&l);
+        }
+    }
+    ensure!(
+        !text.contains("FAIL") && text.ends_with("all ok\n"),
+        "ctest unix fullwait printed a failure"
+    );
+    ensure_eq!(code, 0, "ctest unix fullwait exits 0");
+    Ok(())
+}
+
+/// D31, D33: what one holder of an AF_UNIX description does after `fork` is seen by the other (`ctest unix afterfork`, checked against a Linux host like the rest of unix.c): a bind and
+/// a listen by the child, a connect (a stream's and a datagram's), a `shutdown(SHUT_WR)`, a bind that ends the receive of a datagram socket that waited for a name, and what a read left of a
+/// message with a descriptor, read by the other holder (also when the end came to it by `SCM_RIGHTS`), and a poll that the child's bind ends. The rig then asks the record service that no record and no claim is left.
+fn what_a_holder_does_to_a_socket_after_fork_is_seen_by_the_other() -> Outcome {
+    let (code, out) = ctest_case_out(
+        &[b"ctest", b"unix", b"afterfork"],
+        u64::MAX,
+        None,
+        true,
+        true,
+    )?;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    if code != 0 || text.contains("FAIL") {
+        for line in text.lines() {
+            let mut l = b"d31: afterfork|".to_vec();
+            l.extend_from_slice(&line.as_bytes()[..line.len().min(200)]);
+            sys::debug_write(&l);
+        }
+    }
+    ensure!(
+        !text.contains("FAIL") && text.ends_with("all ok\n"),
+        "ctest unix afterfork printed a failure"
+    );
+    ensure_eq!(code, 0, "ctest unix afterfork exits 0");
+    Ok(())
+}
+
+/// One call to the record service: `(status, the reply after its header, the handles it carried)`.
+fn unixd_call(ch: u64, req: &[u8], send: &[u64]) -> Result<(i32, Vec<u8>, Vec<u64>), Detail> {
+    let mut rep = [0u8; 512];
+    let mut hs = [0u64; 3];
+    let (n, nh) = rt::rpc::call(ch, req, send, &mut rep, &mut hs, sys::clock_get() + 5000)
+        .map_err(|_| msg_at(line!()))?;
+    let (_, st, rest) = proto::unixrec::decode_reply(&rep[..n]).ok_or_else(|| msg_at(line!()))?;
+    Ok((st, rest.to_vec(), hs[..nh].to_vec()))
+}
+
+/// D31: the record service. A record is made, read, and claimed; a second claim waits for the first and is answered, with the state the first committed, when it commits; a claimant that
+/// dies lets the next have the claim with the state as it was; a claim of a version the record has is answered with no body; and the record goes with its last holder's handle.
+fn unixd_keeps_a_record_and_hands_its_claim_in_turn() -> Outcome {
+    use proto::unixrec as pu;
+    let (_view, procs, conn) = start_unixd()?;
+    // make: one record of two bytes and no handle
+    let req = pu::encode_make(1, 0, b"s1").map_err(|_| msg_at(line!()))?;
+    let (code, _, hs) = unixd_call(conn, &req, &[])?;
+    ensure_eq!(
+        (code, hs.len()),
+        (pu::status::OK, 1),
+        "a record is made, with its one handle"
+    );
+    let r = hs[0];
+    ensure_eq!(unixd_counts(conn)?, (1, 0, 0), "one record");
+    // an empty body is refused (it would mean `unchanged`)
+    let req = pu::encode_make(2, 0, b"").map_err(|_| msg_at(line!()))?;
+    let (code, _, _) = unixd_call(conn, &req, &[])?;
+    ensure_eq!(
+        code,
+        pu::status::BAD_REQUEST,
+        "a record with no state is refused"
+    );
+    // get: the state, then `unchanged` at its version
+    let req = pu::encode_get(3, 0).map_err(|_| msg_at(line!()))?;
+    let (code, rest, _) = unixd_call(r, &req, &[])?;
+    ensure_eq!(code, pu::status::OK, "get");
+    ensure_eq!(
+        pu::decode_state(&rest),
+        Some((1, &b"s1"[..])),
+        "version 1 holds the body"
+    );
+    let req = pu::encode_get(4, 1).map_err(|_| msg_at(line!()))?;
+    let (_, rest, _) = unixd_call(r, &req, &[])?;
+    ensure_eq!(
+        pu::decode_state(&rest),
+        Some((1, &b""[..])),
+        "at its own version, no body"
+    );
+    // the first claim
+    let (t1, t1_theirs) = channel()?;
+    let req = pu::encode_claim(5, 1).map_err(|_| msg_at(line!()))?;
+    let (code, rest, _) = unixd_call(r, &req, &[t1_theirs])?;
+    ensure_eq!(code, pu::status::OK, "the first claim is granted");
+    ensure_eq!(
+        pu::decode_state(&rest),
+        Some((1, &b""[..])),
+        "(the claimant had version 1)"
+    );
+    ensure_eq!(unixd_counts(conn)?, (1, 1, 0), "one claim held");
+    // a second claim waits (it is written, and its answer is not there)
+    let (t2, t2_theirs) = channel()?;
+    let req = pu::encode_claim(6, 0).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        st(sys::channel_write(
+            r,
+            req.as_ptr(),
+            req.len(),
+            &t2_theirs,
+            1
+        )),
+        Some(S::Ok),
+        "the second claim is written"
+    );
+    let w = sys::object_wait(r, sig::READABLE, sys::clock_get() + 300);
+    ensure!(
+        w.status != 0,
+        "the second claim is not answered while the first is held"
+    );
+    ensure_eq!(unixd_counts(conn)?, (1, 1, 1), "one claim waits");
+    // the first commits, with a new body; the second is answered with it
+    let req = pu::encode_commit(7, false, b"s2").map_err(|_| msg_at(line!()))?;
+    let (code, rest, _) = unixd_call(t1, &req, &[])?;
+    ensure_eq!(code, pu::status::OK, "commit");
+    ensure_eq!(
+        pu::decode_state(&rest).map(|x| x.0),
+        Some(2),
+        "the version rose"
+    );
+    let w = sys::object_wait(r, sig::READABLE, sys::clock_get() + 5000);
+    ensure_eq!(w.status, 0, "the second claim is answered");
+    let mut buf = [0u8; 256];
+    let mut hs = [0u64; 3];
+    let n = sys::channel_read(r, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), 3);
+    ensure_eq!(n.status, 0, "read the answer");
+    let (_, code, rest) = pu::decode_reply(&buf[..n.a1]).ok_or_else(|| msg_at(line!()))?;
+    ensure_eq!(code, pu::status::OK, "the second claim is granted");
+    ensure_eq!(
+        pu::decode_state(rest),
+        Some((2, &b"s2"[..])),
+        "with the state the first committed"
+    );
+    sys::handle_close(t1);
+    // a claim whose holder dies without a commit passes on with the state as it was
+    let (t3, t3_theirs) = channel()?;
+    let req = pu::encode_claim(8, 2).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        st(sys::channel_write(
+            r,
+            req.as_ptr(),
+            req.len(),
+            &t3_theirs,
+            1
+        )),
+        Some(S::Ok),
+        "the third claim is written"
+    );
+    sys::handle_close(t2);
+    let w = sys::object_wait(r, sig::READABLE, sys::clock_get() + 5000);
+    ensure_eq!(
+        w.status,
+        0,
+        "the third claim is answered when the second's holder is gone"
+    );
+    let n = sys::channel_read(r, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), 3);
+    let (_, code, rest) = pu::decode_reply(&buf[..n.a1]).ok_or_else(|| msg_at(line!()))?;
+    ensure_eq!(code, pu::status::OK, "the third claim is granted");
+    ensure_eq!(
+        pu::decode_state(rest),
+        Some((2, &b""[..])),
+        "at the version it had, nothing was lost"
+    );
+    sys::handle_close(t3);
+    // the record goes with its handle
+    sys::handle_close(r);
+    let mut counts = unixd_counts(conn)?;
+    for _ in 0..50 {
+        if counts.0 == 0 {
+            break;
+        }
+        nap(100)?;
+        counts = unixd_counts(conn)?;
+    }
+    ensure_eq!(
+        counts,
+        (0, 0, 0),
+        "the record and its claims are gone with the last holder"
+    );
+    sys::handle_close(conn);
+    for &p in procs.iter().rev() {
+        sys::process_kill(p, 0);
+        wait_ended(p, 20_000)?;
+    }
+    Ok(())
+}
+
+/// D31: what the record service does with handles, and what it refuses: a record keeps the handles it was made with and hands out duplicates; a commit that keeps them leaves them, one that does
+/// not replaces them; a commit that is none (keep and handles together), a commit or a release by one that holds no claim, a claim with no channel, and a claim over the limit are refused, and a
+/// release ends a claim with no change, so that the next is answered.
+fn unixd_keeps_handles_and_refuses_what_is_not_theirs() -> Outcome {
+    use proto::unixrec as pu;
+    let (_view, procs, conn) = start_unixd()?;
+    let e = sys::event_create();
+    ensure_eq!(e.status, 0, "an event to keep");
+    let req = pu::encode_make(1, 1, b"h1").map_err(|_| msg_at(line!()))?;
+    let (code, _, hs) = unixd_call(conn, &req, &[e.a1 as u64])?;
+    ensure_eq!(
+        (code, hs.len()),
+        (pu::status::OK, 1),
+        "a record with a handle"
+    );
+    let r = hs[0];
+    let get = |txid: u32, since: u64| -> Result<(i32, Vec<u8>, usize), Detail> {
+        let req = pu::encode_get(txid, since).map_err(|_| msg_at(line!()))?;
+        let (c, rest, hs) = unixd_call(r, &req, &[])?;
+        let n = hs.len();
+        for h in hs {
+            sys::handle_close(h);
+        }
+        Ok((c, rest, n))
+    };
+    let (_, rest, n) = get(2, 0)?;
+    ensure_eq!(
+        (pu::decode_state(&rest), n),
+        (Some((1, &b"h1"[..])), 1),
+        "the state, and a duplicate of the handle"
+    );
+    // a claim, and a commit that keeps the handle
+    let claim = |txid: u32| -> Result<(u64, i32), Detail> {
+        let (t, theirs) = channel()?;
+        let req = pu::encode_claim(txid, 0).map_err(|_| msg_at(line!()))?;
+        let (code, _, hs) = unixd_call(r, &req, &[theirs])?;
+        for h in hs {
+            sys::handle_close(h);
+        }
+        Ok((t, code))
+    };
+    let (t, code) = claim(3)?;
+    ensure_eq!(code, pu::status::OK, "a claim");
+    let req = pu::encode_commit(4, true, b"h2").map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        unixd_call(t, &req, &[])?.0,
+        pu::status::OK,
+        "a commit that keeps"
+    );
+    sys::handle_close(t);
+    let (_, rest, n) = get(5, 0)?;
+    ensure_eq!(
+        (pu::decode_state(&rest), n),
+        (Some((2, &b"h2"[..])), 1),
+        "the new body, and the handle kept"
+    );
+    // a commit that keeps and carries handles is no commit; the claim is still held, and a release ends it
+    let (t, code) = claim(6)?;
+    ensure_eq!(code, pu::status::OK, "a claim");
+    let e2 = sys::event_create();
+    ensure_eq!(e2.status, 0, "an event to send");
+    let req = pu::encode_commit(7, true, b"bad").map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        unixd_call(t, &req, &[e2.a1 as u64])?.0,
+        pu::status::BAD_REQUEST,
+        "keep with handles is refused"
+    );
+    let (t_next, theirs) = channel()?;
+    let req = pu::encode_claim(8, 0).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        st(sys::channel_write(r, req.as_ptr(), req.len(), &theirs, 1)),
+        Some(S::Ok),
+        "a claim waits"
+    );
+    let w = sys::object_wait(r, sig::READABLE, sys::clock_get() + 300);
+    ensure!(w.status != 0, "it is not answered while the first is held");
+    let req = pu::encode_release(9).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(unixd_call(t, &req, &[])?.0, pu::status::OK, "a release");
+    let w = sys::object_wait(r, sig::READABLE, sys::clock_get() + 5000);
+    ensure_eq!(
+        w.status,
+        0,
+        "the claim that waited is answered at the release"
+    );
+    let mut buf = [0u8; 256];
+    let mut got = [0u64; 3];
+    let n = sys::channel_read(r, buf.as_mut_ptr(), buf.len(), got.as_mut_ptr(), 3);
+    ensure_eq!(n.status, 0, "read the answer");
+    for &h in &got[..n.a2] {
+        sys::handle_close(h);
+    }
+    let (_, code, rest) = pu::decode_reply(&buf[..n.a1]).ok_or_else(|| msg_at(line!()))?;
+    ensure_eq!(
+        (code, pu::decode_state(rest).map(|x| x.0)),
+        (pu::status::OK, Some(2)),
+        "at the version the release left (no change)"
+    );
+    sys::handle_close(t);
+    // a commit that replaces the handles
+    let req = pu::encode_commit(10, false, b"h3").map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        unixd_call(t_next, &req, &[])?.0,
+        pu::status::OK,
+        "a commit that replaces"
+    );
+    sys::handle_close(t_next);
+    let (_, rest, n) = get(11, 0)?;
+    ensure_eq!(
+        (pu::decode_state(&rest), n),
+        (Some((3, &b"h3"[..])), 0),
+        "the handle is gone with the replaced state"
+    );
+    // what is not theirs: a commit and a release on the record's own connection, a claim with no channel, a get on a claim's
+    let req = pu::encode_commit(12, false, b"x").map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        unixd_call(r, &req, &[])?.0,
+        pu::status::NOT_YOURS,
+        "no commit on R"
+    );
+    let req = pu::encode_release(13).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        unixd_call(r, &req, &[])?.0,
+        pu::status::NOT_YOURS,
+        "no release on R"
+    );
+    let req = pu::encode_claim(14, 0).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        unixd_call(r, &req, &[])?.0,
+        pu::status::NOT_YOURS,
+        "a claim with no channel"
+    );
+    let req = pu::encode_claim(15, 0).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        unixd_call(conn, &req, &[])?.0,
+        pu::status::NOT_YOURS,
+        "no claim on the service"
+    );
+    let (t, code) = claim(16)?;
+    ensure_eq!(code, pu::status::OK, "a claim");
+    let req = pu::encode_get(17, 0).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        unixd_call(t, &req, &[])?.0,
+        pu::status::NOT_YOURS,
+        "no get on a claim"
+    );
+    // the limit of claims on one record: this one and thirty-one that wait are the most
+    let mut waiting: Vec<u64> = Vec::new();
+    for i in 0..31u32 {
+        let (mine, theirs) = channel()?;
+        let req = pu::encode_claim(100 + i, 0).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            st(sys::channel_write(r, req.as_ptr(), req.len(), &theirs, 1)),
+            Some(S::Ok),
+            "a claim waits"
+        );
+        waiting.push(mine);
+    }
+    let (extra, code) = claim(200)?;
+    ensure_eq!(code, pu::status::QUOTA, "a thirty-third claim is refused");
+    sys::handle_close(extra);
+    for h in waiting {
+        sys::handle_close(h);
+    }
+    sys::handle_close(t);
+    sys::handle_close(r);
+    let mut counts = unixd_counts(conn)?;
+    for _ in 0..50 {
+        if counts.0 == 0 {
+            break;
+        }
+        nap(100)?;
+        counts = unixd_counts(conn)?;
+    }
+    ensure_eq!(counts, (0, 0, 0), "everything is gone with the last holder");
+    sys::handle_close(conn);
+    for &p in procs.iter().rev() {
+        sys::process_kill(p, 0);
+        wait_ended(p, 20_000)?;
+    }
+    Ok(())
+}
+
+/// SKT7 (OD398): four processes that inherited one AF_UNIX listener each `accept` once, and four clients are each served by a different one of them (`ctest unix fouraccept`).
+fn four_processes_accept_from_one_unix_listener() -> Outcome {
+    let (code, out) = ctest_case_out(
+        &[b"ctest", b"unix", b"fouraccept"],
+        u64::MAX,
+        None,
+        true,
+        true,
+    )?;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    if code != 0 {
+        for line in text.lines() {
+            let mut l = b"skt7: fouraccept|".to_vec();
+            l.extend_from_slice(&line.as_bytes()[..line.len().min(200)]);
+            sys::debug_write(&l);
+        }
+    }
+    ensure!(
+        !text.contains("FAIL") && text.ends_with("all ok\n"),
+        "ctest unix fouraccept printed a failure"
+    );
+    ensure_eq!(code, 0, "ctest unix fouraccept exits 0");
+    Ok(())
+}
+
+/// SKT7's acceptance (OD398 "no server in the data path"): a mebibyte through a connected AF_UNIX stream socket (`ctest unix mebibyte`: 32 KiB written and read back 32 times, after the path's bind, listen, connect and
+/// accept, which the program has done and said it is ready) makes next to no `channel_call` and `channel_write` on the machine: the suite counts their entries between the program's two turns, as
+/// `a_cached_read_of_a_file_by_the_c_library_is_one_system_call` does. The bytes go through the kernel's socket pair.
+fn a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server() -> Outcome {
+    /// The entries of system call `number` so far, the whole machine's (`debug_stat` 353; `None`: the census is off).
+    fn entries(number: usize) -> Option<u64> {
+        let r = rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [rt::debug::handle() as usize, 353, number, 0, 0, 0],
+        );
+        (r.status == 0 && r.a1 as u64 != u64::MAX).then_some(r.a1 as u64)
+    }
+    let (call, write) = (
+        rt::abi::syscall::CHANNEL_CALL,
+        rt::abi::syscall::CHANNEL_WRITE,
+    );
+    let (fsd, mut fsroot, _bi) = start_memfsd()?;
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let dot = fsroot
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let tmp = fsroot
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (out_mine, out_theirs) = socket()?;
+    let (in_mine, in_theirs) = socket()?;
+    let s = Startup::with(
+        &[b"ctest", b"unix", b"mebibyte"],
+        &[],
+        &[(b"/", 0), (b".", 1), (b"/tmp", 2)],
+        &[(Role::Stdout, 3), (Role::Stdin, 4)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    // (a job of its own with the open limits, as `ctest_case_out` gives a program: the hello a listener's channel holds is charged to the receiving job's IPC bytes)
+    let j = job(root_job()?, u64::MAX, u64::MAX, u64::MAX)?;
+    let c = rt::spawn::spawn_from_vmo_in(
+        image.vmo,
+        image.offset,
+        image.len,
+        &bytes,
+        &[slash.ch, dot.ch, tmp.ch, out_theirs, in_theirs],
+        j,
+    )
+    .map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
+    // (the program's turns are waited for with a bound: a program that stops before its turn is killed, not waited for for ever)
+    let turn = || -> Outcome {
+        let w = sys::object_wait(
+            out_mine,
+            sig::READABLE | sig::PEER_CLOSED,
+            sys::clock_get() + 30_000,
+        );
+        ensure_eq!(w.status, 0, "ctest's turn comes");
+        let mut b = [0u8; 1];
+        match rt::io::read(out_mine, &mut b) {
+            Ok(1) => Ok(()),
+            _ => Err(msg_at(line!())),
+        }
+    };
+    let go = || -> Outcome {
+        let w = sys::socket_write(in_mine, b"g".as_ptr(), 1);
+        ensure_eq!((w.status, w.a1), (0, 1), "tell ctest to go on");
+        Ok(())
+    };
+    let run = || -> Result<Option<(u64, u64)>, Detail> {
+        if turn().is_ok() {
+            let before = entries(call).zip(entries(write));
+            go()?;
+            turn()?;
+            let after = entries(call).zip(entries(write));
+            go()?;
+            return Ok(before.zip(after).map(|((a, b), (c, d))| (c - a, d - b)));
+        }
+        Ok(None)
+    };
+    let ran = run();
+    if ran.is_err() {
+        sys::process_kill(c, 0);
+    }
+    let ended = wait_ended(c, 30_000);
+    let code = sys::process_exit_code(c).a1 as i64;
+    sys::handle_close(c);
+    sys::handle_close(out_mine);
+    sys::handle_close(in_mine);
+    sys::handle_close(j);
+    sys::process_kill(fsd, 0);
+    let fsd_ended = wait_ended(fsd, 20_000);
+    sys::handle_close(fsd);
+    let counted = ran?;
+    ended?;
+    fsd_ended?;
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    ensure_eq!(code, 0, "ctest unix mebibyte exits 0");
+    match counted {
+        Some((calls, writes)) => {
+            println!("a mebibyte through an AF_UNIX stream: {calls} channel_call and {writes} channel_write entries on the machine");
+            ensure!(
+                calls < 8 && writes < 8,
+                "a mebibyte made {calls} channel_call and {writes} channel_write entries"
+            );
+        }
+        None => println!(
+            "a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server: not counted, the census is off"
+        ),
+    }
+    Ok(())
 }
 
 /// DSC5: a memfd sealed against change and passed to a started program binds both: the parent keeps a handle that could write, and its write, its truncate and its shared writable mapping are
@@ -73964,6 +75317,26 @@ pub fn app_main() -> i32 {
         ),
         ("memfsd_serves_the_boot_image", memfsd_serves_the_boot_image),
         (
+            "a_socket_node_outlives_its_owner_and_refuses",
+            a_socket_node_outlives_its_owner_and_refuses,
+        ),
+        (
+            "a_directory_without_create_refuses_a_bind",
+            a_directory_without_create_refuses_a_bind,
+        ),
+        (
+            "open_of_a_socket_node_is_enxio",
+            open_of_a_socket_node_is_enxio,
+        ),
+        (
+            "a_program_in_a_new_scope_has_a_run_of_its_own",
+            a_program_in_a_new_scope_has_a_run_of_its_own,
+        ),
+        (
+            "a_job_in_the_default_confined_namespace_uses_the_sessions_run",
+            a_job_in_the_default_confined_namespace_uses_the_sessions_run,
+        ),
+        (
             "memfsd_tmp_is_the_only_writable_place",
             memfsd_tmp_is_the_only_writable_place,
         ),
@@ -74566,6 +75939,54 @@ pub fn app_main() -> i32 {
             a_c_program_uses_memfd_and_its_seals_as_linux_does,
         ),
         (
+            "a_nonblocking_pipe_write_is_all_or_eagain",
+            a_nonblocking_pipe_write_is_all_or_eagain,
+        ),
+        (
+            "unixd_keeps_a_record_and_hands_its_claim_in_turn",
+            unixd_keeps_a_record_and_hands_its_claim_in_turn,
+        ),
+        (
+            "unixd_keeps_handles_and_refuses_what_is_not_theirs",
+            unixd_keeps_handles_and_refuses_what_is_not_theirs,
+        ),
+        (
+            "what_a_holder_does_to_a_socket_after_fork_is_seen_by_the_other",
+            what_a_holder_does_to_a_socket_after_fork_is_seen_by_the_other,
+        ),
+        (
+            "a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server",
+            a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server,
+        ),
+        (
+            "a_c_program_passes_descriptors_over_unix_sockets_as_linux_does",
+            a_c_program_passes_descriptors_over_unix_sockets_as_linux_does,
+        ),
+        (
+            "a_listener_passed_to_a_worker_accepts",
+            a_listener_passed_to_a_worker_accepts,
+        ),
+        (
+            "handles_never_received_are_closed",
+            handles_never_received_are_closed,
+        ),
+        (
+            "a_socket_queued_in_itself_is_collected",
+            a_socket_queued_in_itself_is_collected,
+        ),
+        (
+            "a_connect_to_a_full_listener_waits_for_an_accept",
+            a_connect_to_a_full_listener_waits_for_an_accept,
+        ),
+        (
+            "four_processes_accept_from_one_unix_listener",
+            four_processes_accept_from_one_unix_listener,
+        ),
+        (
+            "a_c_program_uses_unix_sockets_as_linux_does",
+            a_c_program_uses_unix_sockets_as_linux_does,
+        ),
+        (
             "a_sealed_memfd_passed_to_a_child_cannot_be_changed_by_the_parent",
             a_sealed_memfd_passed_to_a_child_cannot_be_changed_by_the_parent,
         ),
@@ -74628,6 +76049,14 @@ pub fn app_main() -> i32 {
         (
             "socket_set_capacity_checks_its_arguments",
             socket_set_capacity_checks_its_arguments,
+        ),
+        (
+            "socket_set_watermark_gates_readable_and_checks_its_arguments",
+            socket_set_watermark_gates_readable_and_checks_its_arguments,
+        ),
+        (
+            "a_writer_sizes_the_queue_its_writes_fill",
+            a_writer_sizes_the_queue_its_writes_fill,
         ),
         (
             "a_write_all_refused_for_quota_fails_at_once_with_one_call",
@@ -74839,8 +76268,8 @@ pub fn app_main() -> i32 {
             a_cache_miss_does_not_stall_other_clients,
         ),
         (
-            "a_ring_wait_ends_when_the_peer_dies",
-            a_ring_wait_ends_when_the_peer_dies,
+            "a_ring_peer_that_dies_wakes_the_sleeper_through_the_same_binding",
+            a_ring_peer_that_dies_wakes_the_sleeper_through_the_same_binding,
         ),
         (
             "proc_meminfo_shows_commit_cache_and_swap",
@@ -75379,6 +76808,18 @@ pub fn app_main() -> i32 {
             net_tests::net_epoll_is_the_hosts_in_a_c_program,
         ),
         (
+            "net_udp_is_the_hosts_in_a_c_program",
+            net_tests::net_udp_is_the_hosts_in_a_c_program,
+        ),
+        (
+            "a_stranger_cannot_fill_a_connected_udp_socket",
+            net_tests::a_stranger_cannot_fill_a_connected_udp_socket,
+        ),
+        (
+            "a_send_to_a_closed_port_is_connection_refused_at_the_next_call",
+            net_tests::a_send_to_a_closed_port_is_connection_refused_at_the_next_call,
+        ),
+        (
             "net_fetch_from_a_host_server",
             net_tests::net_fetch_from_a_host_server,
         ),
@@ -75470,14 +76911,115 @@ pub fn app_main() -> i32 {
             "net_udp_echo_through_hostfwd",
             net_tests::net_udp_echo_through_hostfwd,
         ),
-        ("net_stream_cookies", net_tests::net_stream_cookies),
+        ("net_accept_is_a_call_and_the_bit_says_when", net_tests::net_accept_is_a_call_and_the_bit_says_when),
         (
-            "net_listener_is_told_when_room_returns",
-            net_tests::net_listener_is_told_when_room_returns,
+            "two_threads_and_two_handles_see_one_reset",
+            net_tests::two_threads_and_two_handles_see_one_reset,
         ),
         (
-            "net_queued_notices_never_crowd_out_an_answer",
-            net_tests::net_queued_notices_never_crowd_out_an_answer,
+            "a_clean_end_is_never_taken_for_a_reset",
+            net_tests::a_clean_end_is_never_taken_for_a_reset,
+        ),
+        ("so_error_is_taken_once", net_tests::so_error_is_taken_once),
+        (
+            "a_lingering_close_waits_for_the_peer_and_leaves_another_holder_alone",
+            net_tests::a_lingering_close_waits_for_the_peer_and_leaves_another_holder_alone,
+        ),
+        (
+            "a_stack_that_dies_resets_every_connection",
+            net_tests::a_stack_that_dies_resets_every_connection,
+        ),
+        (
+            "a_signal_ends_a_blocked_recv_accept_and_connect_with_eintr",
+            net_tests::a_signal_ends_a_blocked_recv_accept_and_connect_with_eintr,
+        ),
+        (
+            "a_large_receive_buffer_fills_past_64_kib",
+            net_tests::a_large_receive_buffer_fills_past_64_kib,
+        ),
+        (
+            "net_a_c_program_uses_vectors_messages_and_peek_as_linux_does",
+            net_tests::net_a_c_program_uses_vectors_messages_and_peek_as_linux_does,
+        ),
+        (
+            "a_lingering_close_after_a_clean_finish_does_not_wait",
+            net_tests::a_lingering_close_after_a_clean_finish_does_not_wait,
+        ),
+        (
+            "a_reset_after_the_fin_leaves_the_bytes_and_a_clean_end",
+            net_tests::a_reset_after_the_fin_leaves_the_bytes_and_a_clean_end,
+        ),
+        (
+            "a_fin_raised_after_the_shutdown_is_taken_for_a_reset",
+            net_tests::a_fin_raised_after_the_shutdown_is_taken_for_a_reset,
+        ),
+        (
+            "a_blocking_read_that_sleeps_makes_no_port",
+            net_tests::a_blocking_read_that_sleeps_makes_no_port,
+        ),
+        (
+            "a_listener_waits_for_the_bit_and_nothing_else",
+            net_tests::a_listener_waits_for_the_bit_and_nothing_else,
+        ),
+        (
+            "an_edge_triggered_listener_hears_every_arrival",
+            net_tests::an_edge_triggered_listener_hears_every_arrival,
+        ),
+        (
+            "four_processes_accept_from_one_listener_and_lose_none",
+            net_tests::four_processes_accept_from_one_listener_and_lose_none,
+        ),
+        (
+            "four_processes_accept_connections_whose_clients_wrote_and_closed",
+            net_tests::four_processes_accept_connections_whose_clients_wrote_and_closed,
+        ),
+        (
+            "a_child_finishes_its_parents_connection",
+            net_tests::a_child_finishes_its_parents_connection,
+        ),
+        (
+            "a_child_that_exits_leaves_the_parents_connection_alone",
+            net_tests::a_child_that_exits_leaves_the_parents_connection_alone,
+        ),
+        (
+            "an_exec_ed_program_serves_an_inherited_listener",
+            net_tests::an_exec_ed_program_serves_an_inherited_listener,
+        ),
+        (
+            "an_inetd_style_program_is_served_by_the_connection_at_0_1_and_2",
+            net_tests::an_inetd_style_program_is_served_by_the_connection_at_0_1_and_2,
+        ),
+        (
+            "a_pre_forked_echo_server_serves_every_client_once",
+            net_tests::a_pre_forked_echo_server_serves_every_client_once,
+        ),
+        (
+            "two_processes_receive_from_one_udp_socket_without_spinning",
+            net_tests::two_processes_receive_from_one_udp_socket_without_spinning,
+        ),
+        (
+            "a_connected_udp_socket_sends_to_the_peer_another_process_gave_it",
+            net_tests::a_connected_udp_socket_sends_to_the_peer_another_process_gave_it,
+        ),
+        (
+            "after_a_fork_a_call_that_finds_its_data_makes_no_more_system_calls",
+            net_tests::after_a_fork_a_call_that_finds_its_data_makes_no_more_system_calls,
+        ),
+        (
+            "a_receive_blocked_here_ends_when_another_process_shuts_the_read_half",
+            net_tests::a_receive_blocked_here_ends_when_another_process_shuts_the_read_half,
+        ),
+        (
+            "a_started_program_sends_on_a_connected_datagram_socket_with_no_address",
+            net_tests::a_started_program_sends_on_a_connected_datagram_socket_with_no_address,
+        ),
+        (
+            "an_accepter_that_dies_after_the_match_loses_no_connection",
+            net_tests::an_accepter_that_dies_after_the_match_loses_no_connection,
+        ),
+        (
+            "a_refused_accept_leaves_the_connection_waiting",
+            net_tests::a_refused_accept_leaves_the_connection_waiting,
         ),
         (
             "net_static_config_and_ping_the_gateway",
@@ -76302,7 +77844,8 @@ pub fn app_main() -> i32 {
     // Behind the lossy relay (`net=lossy`, S9-SPEC Q30) only the tests that move bulk TCP data in a way slirp copes with run: the others assume a clean link
     let lossy = sys::debug_stat(9) != 0;
     let suite_faults = sys::debug_stat(150);
-    const LOSSY_TESTS: [&str; 3] = [
+    const LOSSY_TESTS: [&str; 4] = [
+        "a_clean_end_is_never_taken_for_a_reset",
         "net_fetch_from_a_host_server",
         "net_httpd_for_the_host",
         "net_tcp_echo_for_the_host",
@@ -76537,6 +78080,38 @@ pub fn app_main() -> i32 {
         n.starts_with("net_")
             || n.starts_with("netd_")
             || n == "idle_netd_does_not_wake"
+            || [
+                "two_threads_and_two_handles_see_one_reset",
+                "a_clean_end_is_never_taken_for_a_reset",
+                "so_error_is_taken_once",
+                "a_lingering_close_waits_for_the_peer_and_leaves_another_holder_alone",
+                "a_stack_that_dies_resets_every_connection",
+                "a_blocking_read_that_sleeps_makes_no_port",
+                "a_fin_raised_after_the_shutdown_is_taken_for_a_reset",
+                "a_listener_waits_for_the_bit_and_nothing_else",
+                "an_edge_triggered_listener_hears_every_arrival",
+                "four_processes_accept_from_one_listener_and_lose_none",
+                "four_processes_accept_connections_whose_clients_wrote_and_closed",
+                "a_child_finishes_its_parents_connection",
+                "a_child_that_exits_leaves_the_parents_connection_alone",
+                "an_exec_ed_program_serves_an_inherited_listener",
+                "an_inetd_style_program_is_served_by_the_connection_at_0_1_and_2",
+                "a_pre_forked_echo_server_serves_every_client_once",
+                "two_processes_receive_from_one_udp_socket_without_spinning",
+                "a_connected_udp_socket_sends_to_the_peer_another_process_gave_it",
+                "after_a_fork_a_call_that_finds_its_data_makes_no_more_system_calls",
+                "a_receive_blocked_here_ends_when_another_process_shuts_the_read_half",
+                "a_started_program_sends_on_a_connected_datagram_socket_with_no_address",
+                "an_accepter_that_dies_after_the_match_loses_no_connection",
+                "a_refused_accept_leaves_the_connection_waiting",
+                "a_lingering_close_after_a_clean_finish_does_not_wait",
+                "a_reset_after_the_fin_leaves_the_bytes_and_a_clean_end",
+                "a_signal_ends_a_blocked_recv_accept_and_connect_with_eintr",
+                "a_large_receive_buffer_fills_past_64_kib",
+                "a_stranger_cannot_fill_a_connected_udp_socket",
+                "a_send_to_a_closed_port_is_connection_refused_at_the_next_call",
+            ]
+            .contains(&n)
             || [
                 "c_sockets_over_the_stack",
                 "ten_thousand_threads_leak_nothing",

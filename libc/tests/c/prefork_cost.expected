@@ -1,0 +1,11 @@
+ok: a connection over the loopback
+ok: a pipe to hold a child
+ok: receives that find their byte
+ok: a receive on a socket another process holds makes no more system calls than on one only this process holds
+ok: sends that find room
+ok: a send on a socket another process holds makes no more system calls
+ok: a connected datagram socket
+ok: address-less sends
+ok: an address-less send on a socket another process holds asks the stack no question
+ok: the children ended
+done

@@ -1,0 +1,5 @@
+ok: a datagram socket connected to A
+ok: a program started with the socket
+ok: its address-less send reached the peer
+ok: and ended with success
+done

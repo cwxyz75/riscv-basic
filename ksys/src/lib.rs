@@ -345,7 +345,8 @@ pub fn obj_call(n: usize, a: [u64; 6], c: &mut ObjCtx<'_>) -> Option<Reply> {
         | nr::OBJECT_SIGNAL_PEER
         | nr::OBJECT_SIGNALS
         | nr::CHANNEL_SET_CAPACITY
-        | nr::SOCKET_SET_CAPACITY => ipc_simple(n, a, c),
+        | nr::SOCKET_SET_CAPACITY
+        | nr::SOCKET_SET_WATERMARK => ipc_simple(n, a, c),
         nr::TIMER_CANCEL => status_reply(
             ipc::timer_cancel_in(&mut c.objs, &c.handles, h(a, 0)).map(|()| (None, None)),
         ),
@@ -656,7 +657,11 @@ fn ipc_simple(n: usize, a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
             .map(|()| (None, None))
             .map_err(|e| (e, None, None)),
         // (IPK2: this end's inbound data, in pages, READ; the figure is a full word)
-        nr::SOCKET_SET_CAPACITY => ipc::socket_set_capacity(objs, handles, h(a, 0), a[1])
+        nr::SOCKET_SET_CAPACITY => ipc::socket_set_capacity(objs, handles, h(a, 0), a[1], a[2])
+            .map(|()| (None, None))
+            .map_err(|e| (e, None, None)),
+        // (T410: this end's low-water mark, READ)
+        nr::SOCKET_SET_WATERMARK => ipc::socket_set_watermark(objs, handles, h(a, 0), a[1])
             .map(|()| (None, None))
             .map_err(|e| (e, None, None)),
         // (not reached: `obj_call` routes only these here)

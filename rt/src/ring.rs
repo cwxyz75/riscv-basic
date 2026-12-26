@@ -1,6 +1,6 @@
 //! `rt::ring` (OD278 D4, SIO1): a ring of fixed-size records in a VMO that two processes (or threads) map, with an event, a futex or a port
-//! packet as the doorbell. **Between processes the doorbell is an event** ([`EventBell`], OD380): a ring is a VMO plus a channel, and the
-//! side that sleeps has its event and the channel's `PEER_CLOSED` bound to one port. The futex doorbell is for the threads of one process
+//! packet as the doorbell. **Between processes the doorbell is the channel's own signal bit** ([`ChannelBell`], OD380, OD397): a ring is a VMO plus a channel, and the
+//! side that sleeps has its end of the channel bound, for the bit and `PEER_CLOSED`, to one port. The futex doorbell is for the threads of one process
 //! (its futexes are private), and the port packet for two sides that trust each other with their ports. The indices, the flag protocol and the blocking loops are `kshared::ring`, host-tested under loom and shuttle; here are the mapping (the
 //! thin unsafe layer) and the two doorbells.
 //!
@@ -12,7 +12,7 @@
 //! never publishes, stops the ring at that slot: the consumer finds it empty from then on, with nothing to report. Processes that do not trust each
 //! other get a ring each.
 //!
-//! **A ring lends no priority**, and only the channel says that the other process died ([`EventBell::bind`]).
+//! **A ring lends no priority**, and only the channel says that the other process died ([`ChannelBell::bind`]).
 
 use crate::{sys, Ret};
 use abi::status::Status;
@@ -141,74 +141,90 @@ impl Bell for PortBell {
     }
 }
 
-/// The signal an [`EventBell`] raises on an event.
+/// The user signal a [`ChannelBell`] raises on the other end of the channel: user bit 0 (bit 24).
 pub const DOORBELL: u32 = 1 << 24;
-/// The keys of an [`EventBell`]'s own port.
-const KEY_BELL: u64 = 1;
-const KEY_PEER: u64 = 2;
 
-/// The doorbell of a ring between processes (OD380): each side has an event of its own, which the other raises ([`DOORBELL`], a
-/// level: a ring before the sleep is not lost). The handles are the caller's; the port is this value's.
-pub struct EventBell {
-    peer: u64,
-    own: u64,
+/// The doorbell of a ring between processes (OD380, OD397, SKT9): **the channel's own user bit**. A ring is `object_signal_peer(channel, 0, bit)`,
+/// which sets the bit on the other end of the channel and is an edge even when the bit was already up (IPK1); the sleeper binds its own end of
+/// the channel to a port of this value's for `bit | PEER_CLOSED` with `EDGE`, so **one binding hears both the ring and the peer's death**, and it
+/// never clears the bit: every ring is an edge, and a ring between the bind and the sleep is an edge the sleep sees. The binding is made **before**
+/// the flag of `kshared::ring` is raised (cheap, and right even if a bit were ever lowered: the kernel also reports a bit already up once at the bind), and the ring is looked at again after the flag, as always.
+/// The channel is the caller's, and so are its other uses: a ring's channel may carry calls, whose signals are not in this bell's mask.
+pub struct ChannelBell {
+    channel: u64,
+    bit: u32,
     port: u64,
+    /// The peer has been seen to go: an edge reports it once, and a later sleep must still end.
+    closed: core::cell::Cell<bool>,
 }
 
-impl EventBell {
-    /// The half that only rings `peer`'s event (SIGNAL): a side whose own wake-ups come to a loop's port.
-    pub const fn ringer(peer: u64) -> EventBell {
-        EventBell {
-            peer,
-            own: 0,
+impl ChannelBell {
+    /// The half that only rings: the other end's `bit` (a side whose own wake-ups come to a loop's port, which binds `channel` itself, for
+    /// `bit` with `EDGE`).
+    pub const fn ringer(channel: u64, bit: u32) -> ChannelBell {
+        ChannelBell {
+            channel,
+            bit,
             port: 0,
+            closed: core::cell::Cell::new(false),
         }
     }
 
-    /// Both halves: ring `peer`, and sleep on a new port with `own` (WAIT and SIGNAL) and `channel`'s `PEER_CLOSED` bound, so that
-    /// the other process's death ends the sleep with `PeerClosed`.
-    pub fn bind(peer: u64, own: u64, channel: u64) -> Result<EventBell, Status> {
+    /// Both halves: ring `channel`'s other end with `bit`, and sleep on a new port with `channel` bound for `bit | PEER_CLOSED` (EDGE), so that
+    /// the other process's death ends the sleep with `PeerClosed`. `bit` is one of the user bits (24 to 31).
+    pub fn bind(channel: u64, bit: u32) -> Result<ChannelBell, Status> {
         let p = sys::port_create();
         status(p)?;
-        let bell = EventBell {
-            peer,
-            own,
+        let bell = ChannelBell {
+            channel,
+            bit,
             port: p.a1 as u64,
+            closed: core::cell::Cell::new(false),
         };
-        status(sys::port_bind(bell.port, own, DOORBELL, KEY_BELL))?;
-        status(sys::port_bind(
+        // (a failure drops `bell`, which closes the port)
+        status(sys::port_bind_flags(
             bell.port,
             channel,
-            abi::signals::PEER_CLOSED,
-            KEY_PEER,
+            bit | abi::signals::PEER_CLOSED,
+            KEY_BELL,
+            abi::port_flags::EDGE,
         ))?;
         Ok(bell)
     }
 
-    /// Lower this side's own signal: before it looks at the ring again.
-    pub fn clear(&self) {
-        let _ = sys::object_signal(self.own, DOORBELL, 0);
+    /// Whether this value has a port to sleep on ([`ChannelBell::bind`]), not only to ring ([`ChannelBell::ringer`]).
+    pub const fn sleeps(&self) -> bool {
+        self.port != 0
     }
 
-    /// Sleep until this side's event is raised (it is lowered again before the return) or the peer has gone.
+    /// Ring this side's **own** end: for a side that comes back to a ring with more in it (an edge for its own binding).
+    pub fn ring_self(&self) {
+        let _ = sys::object_signal(self.channel, 0, self.bit);
+    }
+
+    /// Sleep until the other end rings or goes. A ring that came since the binding was made is not lost; the peer's death is `Err(PeerClosed)`,
+    /// again at every later sleep.
     pub fn sleep(&self, deadline: u64) -> Result<Wait, Status> {
+        if self.closed.get() {
+            return Err(Status::PeerClosed);
+        }
         let mut p = [crate::PortPacket::default()];
         let r = sys::port_wait_many_ns(self.port, &mut p, deadline);
         match r.status() {
-            Some(Status::Ok) if p[0].key == KEY_PEER => Err(Status::PeerClosed),
+            Some(Status::Ok) if p[0].observed & abi::signals::PEER_CLOSED != 0 => {
+                self.closed.set(true);
+                Err(Status::PeerClosed)
+            }
             // (a peer that keeps ringing must not keep us past the deadline)
             Some(Status::Ok) if expired(deadline) => Ok(Wait::TimedOut),
-            Some(Status::Ok) => {
-                self.clear();
-                Ok(Wait::Woken)
-            }
+            Some(Status::Ok) => Ok(Wait::Woken),
             Some(Status::TimedOut) => Ok(Wait::TimedOut),
             s => Err(s.unwrap_or(Status::BadSyscall)),
         }
     }
 }
 
-impl Drop for EventBell {
+impl Drop for ChannelBell {
     fn drop(&mut self) {
         if self.port != 0 {
             sys::handle_close(self.port);
@@ -216,19 +232,22 @@ impl Drop for EventBell {
     }
 }
 
-impl Bell for EventBell {
+impl Bell for ChannelBell {
     type Error = Status;
-    // (one event per side: of two sleeping producers, one could lower the signal the other waits for)
+    // (one port, one binding: a wake reaches one sleeper)
     const ONE_SLEEPER: bool = true;
 
     fn wake(&self, _word: usize) -> Result<(), Status> {
-        status(sys::object_signal(self.peer, 0, DOORBELL))
+        status(sys::object_signal_peer(self.channel, 0, self.bit))
     }
 
     fn wait(&self, _word: usize, _seen: u32, deadline: u64) -> Result<Wait, Status> {
         self.sleep(deadline)
     }
 }
+
+/// The key of a [`ChannelBell`]'s own port's one binding.
+const KEY_BELL: u64 = 1;
 
 fn status(r: Ret) -> Result<(), Status> {
     match r.status() {

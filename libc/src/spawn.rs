@@ -1507,9 +1507,18 @@ pub fn pid_open(pid: c_int) -> Result<PidRef, c_int> {
 /// `pidfd_send_signal`: a signal to the process a pidfd names. A child of this process is signalled as `kill` does it (the one the pidfd's koid names, whatever pid another child may have); one
 /// that is not (a pidfd a parent passed on) is killed by its handle for SIGKILL and asked of the shell for the others; one that is over, and not a child waiting for its parent, is `ESRCH`.
 pub fn pid_signal(p: &PidRef, sig: c_int) -> c_int {
-    let child = p.koid != 0 && CHILDREN.lock().by_koid.contains_key(&p.koid);
-    if child {
-        return kill_sel(p.pid, sig, p.koid);
+    // (a pidfd that came over a socket has no pid, SKT8: the sender's number is not believed. A child of this process is found by its koid, which is the kernel's answer for the handle)
+    let child_pid = if p.koid != 0 {
+        let g = CHILDREN.lock();
+        g.by_koid
+            .get(&p.koid)
+            .and_then(|serial| g.all.get(serial))
+            .map(|c| c.pid)
+    } else {
+        None
+    };
+    if let Some(pid) = child_pid {
+        return kill_sel(pid, sig, p.koid);
     }
     let over = p.handle == 0 || sys::object_signals(p.handle).a1 as u32 & signals::TERMINATED != 0;
     if over {
@@ -1541,6 +1550,11 @@ pub fn pid_signal(p: &PidRef, sig: c_int) -> c_int {
             }
             return 0;
         }
+    }
+    if p.pid <= 0 {
+        // (a pidfd that came over a socket, of a process that is not this one's child: it has no pid to route a signal by, so the rest are refused)
+        errno::set(1);
+        return -1;
     }
     match signal_via_shell(p.pid, sig) {
         Ok(()) => 0,

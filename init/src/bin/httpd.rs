@@ -22,7 +22,6 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use http1::{
     content_type, parse_request, path_segments, response_head, AcceptPause, Deadlines, Method,
-    Refusal, Verdict,
 };
 use proto::file::rights;
 use rt::abi::{port_flags, signals};
@@ -42,6 +41,8 @@ const DRAIN: u64 = 1000;
 const PIECE: usize = 16 * 1024;
 /// The listener's key on the port; a connection's keys are `id << 1` (its socket readable) and `id << 1 | 1` (room to write).
 const KEY_LISTENER: u64 = 0;
+/// The edge binding of the listener's bit (the connections' keys are `id << 1 | write` with ids from 1: this one is the write key of id 0).
+const KEY_EDGE: u64 = 1;
 
 /// A file being sent. `Fs` is a bare handle and closes nothing when it is dropped: this closes the file's channel, whichever way the
 /// connection ends (a finished one, a reset, a timeout). A file left open for each connection used up the file server's connections
@@ -340,7 +341,7 @@ impl Server {
                                 continue;
                             }
                             // no room: wait for the socket to say there is, or for the exchange's end
-                            Err(NetError::TimedOut) => {
+                            Err(NetError::WouldBlock) => {
                                 if !arm(t.port, id, c, true) {
                                     return Step::Done;
                                 }
@@ -386,16 +387,12 @@ impl Server {
     /// Take every connection that is waiting (until the job has no room for one more, or the stack has none), serving each as it comes.
     /// `Err(code)`: the stack is gone, or nothing can be accepted and nothing is running to end and make room.
     fn accept_all(&mut self, listener: &Listener, now: u64) -> Result<(), i32> {
-        let mut verdict = Verdict::Wait;
-        let mut why = "";
-        let mut status = 0;
         while self.pause.may_accept() {
             if !self.room() {
-                why = "no heap room for one more connection's rows";
-                verdict = self.pause.refused(Refusal::Local, self.conns.len());
+                self.pause.refused();
                 break;
             }
-            match listener.accept(now) {
+            match listener.try_accept() {
                 Ok(s) => {
                     let id = self.next_id;
                     self.next_id += 1;
@@ -414,46 +411,30 @@ impl Server {
                     );
                     self.serve(id, now);
                 }
-                Err(NetError::TimedOut) => break,
+                // none waits (the bit is down): the port says when one does
+                Err(NetError::WouldBlock) => break,
                 Err(NetError::Closed) => return Err(6), // the stack died: the supervisor restarts us
-                // a refused post or accept: stop asking. The stack's refusal for want of its memory is followed by its `ROOM` notice on the
-                // listener when memory is back; our own (our handles, the account's quota) clears when a connection of ours ends
+                // a refused accept (the stack's pool, its heap, our account) is a plain failure of that call: stop asking until one of our connections
+                // ends, which gives back what we may have been refused for
                 Err(NetError::Stack(d)) => {
-                    // (only these two are followed by the stack's notice; any other refusal is ours to clear)
-                    let who = if d == proto::net::status::NO_BUFFERS
-                        || d == proto::net::status::NO_MEMORY
-                    {
-                        Refusal::Stack
-                    } else {
-                        Refusal::Local
-                    };
-                    if who == Refusal::Local {
-                        why = "the stack refused the accept for the account's own limit or a bad request";
-                        status = d;
-                    }
-                    verdict = self.pause.refused(who, self.conns.len());
+                    rt::println!("httpd: the stack refused an accept (status {d}): waiting for a connection of ours to end or the next to arrive");
+                    self.pause.refused();
                 }
                 Err(NetError::Sys(e)) => {
-                    why = "a channel or socket could not be made for the accept (job limit)";
-                    status = e;
-                    verdict = self.pause.refused(Refusal::Local, self.conns.len());
+                    rt::println!("httpd: a channel or socket could not be made for an accept (status {e}): waiting for a connection of ours to end or the next to arrive");
+                    self.pause.refused();
                 }
                 Err(_) => break,
             }
         }
-        if verdict == Verdict::Fail {
-            // nothing runs that could end and make room, and no notice will come (our handles and heap are given back by nothing but
-            // our own connections ending, and no connection runs): a refusal now is a failure now, and the log says which
-            rt::println!("httpd: refused with no connection running, and nothing can clear it: {why} (status {status})");
-            return Err(7);
-        }
-        // (armed while paused for the stack's refusal too: its notice that memory is back arrives on it; not for our own, which a message
-        // there does not clear)
+        // The stack's bit on the listener's channel, which it raises while a connection waits: watched by level while the server asks. While it is paused for a
+        // refusal the bit is up for the connection that was refused, so the level is not watched (it would wake the server at once, for nothing): the edge
+        // binding `KEY_EDGE` made at the start hears each arrival then.
         if !self.listener_armed && self.pause.watch_listener() {
             let r = sys::port_bind_flags(
                 self.t.port,
                 listener.channel(),
-                signals::READABLE | signals::PEER_CLOSED,
+                proto::net::LISTENER_WAITING | signals::PEER_CLOSED,
                 KEY_LISTENER,
                 port_flags::ONESHOT,
             );
@@ -533,6 +514,19 @@ pub fn app_main() -> i32 {
         pause: AcceptPause::new(),
         listener_armed: false,
     };
+    // The listener's bit by edge, for good: it is listed once for any number of arrivals until the port reports it, so no arrival is missed between a report
+    // and the next look, and it is heard only by a paused server (see `accept_all`).
+    let r = sys::port_bind_flags(
+        srv.t.port,
+        listener.channel(),
+        proto::net::LISTENER_WAITING | signals::PEER_CLOSED,
+        KEY_EDGE,
+        port_flags::EDGE,
+    );
+    if r.status != 0 {
+        rt::println!("httpd: cannot watch the listener (status {})", r.status);
+        return 8;
+    }
     // (connections that came before the binding existed are taken first)
     if let Err(code) = srv.accept_all(&listener, sys::clock_get()) {
         return code;
@@ -553,7 +547,12 @@ pub fn app_main() -> i32 {
             if pk.key == KEY_LISTENER {
                 srv.listener_armed = false;
                 listener_fired = true;
-                srv.pause.listener_readable();
+                continue;
+            }
+            if pk.key == KEY_EDGE {
+                // (an arrival, or the report the binding made when it was bound: heard by a paused server, and taken for nothing by one that is asking)
+                srv.pause.arrival();
+                listener_fired = true;
                 continue;
             }
             let (id, write) = (pk.key >> 1, pk.key & 1 == 1);

@@ -770,8 +770,52 @@ fn file_framing_errors() {
         );
     }
     assert_eq!(op::handles(op::LOCK_RIGHTS), Some(1));
-    assert_eq!(op::handles(39), None);
+    assert_eq!(op::handles(41), None);
     assert_eq!(file::op::handles(99), None);
+}
+
+#[test]
+fn the_socket_node_operations_status_and_operand_are_pinned() {
+    assert_eq!(
+        file::OPEN_NODE,
+        1,
+        "the b word of an OPEN for the node itself"
+    );
+    use file::{op, sock};
+    // (SKT6, OD434: S4-SPEC section 7, as amended 2026-12-20 (fourth); the numbers are `proto::file`'s)
+    assert_eq!((op::MKSOCK, op::CONNSOCK), (39, 40));
+    assert_eq!(file::status::IS_SOCKET, -123);
+    // a bind carries the write end of the socket's channel and a connect none; both are a directory's
+    assert_eq!(op::handles(op::MKSOCK), Some(1));
+    assert_eq!(op::handles(op::CONNSOCK), Some(0));
+    assert!(op::is_directory_op(op::MKSOCK) && op::is_directory_op(op::CONNSOCK));
+    assert!(!op::is_lock_op(op::MKSOCK) && !op::is_lock_op(op::CONNSOCK));
+    // the operand: the type in the low byte, the flags in the next, nothing above
+    assert_eq!((sock::STREAM, sock::DATAGRAM, sock::SEQPACKET), (1, 2, 3));
+    assert_eq!(sock::operand(sock::SEQPACKET, sock::WITH_OWNER), 0x0103);
+    assert_eq!(sock::decode_operand(0x0103), Some((3, sock::WITH_OWNER)));
+    assert_eq!(sock::decode_operand(1), Some((1, 0)));
+    for bad in [0, 4, 0x0201, 0x1_0001, u64::MAX] {
+        assert_eq!(sock::decode_operand(bad), None, "{bad:#x}");
+    }
+    // a directory entry of kind 4 packs and unpacks as a socket, and is neither a directory nor a link
+    let e = DirEntry {
+        id: 9,
+        is_dir: false,
+        is_link: false,
+        is_socket: true,
+        name: b"s",
+    };
+    let (bytes, n) = file::encode_entries(&[e], 100).unwrap();
+    assert_eq!(
+        (n, bytes.to_vec()),
+        (1, hex("04  09 00 00 00 00 00 00 00  01 00  73"))
+    );
+    assert_eq!(dec_entries(&bytes).unwrap(), vec![e]);
+    let mut out = FVec::new();
+    assert_eq!(file::push_entry_kind(&mut out, 100, 4, 9, b"s"), Ok(true));
+    assert_eq!(out.to_vec(), bytes.to_vec());
+    assert!(dec_entries(&hex("05  00 00 00 00 00 00 00 00  01 00  73")).is_err());
 }
 
 #[test]
@@ -816,18 +860,21 @@ fn directory_entries_pack_and_unpack() {
             id: 7,
             is_dir: true,
             is_link: false,
+            is_socket: false,
             name: b"sub",
         },
         DirEntry {
             id: 0x0102_0304_0506_0708,
             is_dir: false,
             is_link: false,
+            is_socket: false,
             name: b"a.txt",
         },
         DirEntry {
             id: 0,
             is_dir: false,
             is_link: true,
+            is_socket: false,
             name: b"l",
         },
     ];
@@ -845,8 +892,8 @@ fn directory_entries_pack_and_unpack() {
     assert_eq!(b2.len(), 14);
     let id = "00 00 00 00 00 00 00 00";
     assert!(
-        dec_entries(&hex(&format!("04 {id} 01 00 61"))).is_err(),
-        "unknown kind"
+        dec_entries(&hex(&format!("05 {id} 01 00 61"))).is_err(),
+        "unknown kind (4 is a socket node, SKT6)"
     );
     assert!(
         dec_entries(&hex(&format!("01 {id} 05 00 61"))).is_err(),
@@ -1069,17 +1116,21 @@ mod streams {
             ],
             [16, 17, 18, 19]
         );
+        // SKT2: the notices of posted accepts are retired, and the bit on the listener and the new status take their own numbers
+        assert_eq!(pn::LISTENER_WAITING, 1 << 24);
+        assert_eq!(pn::status::NONE_WAITING, 19);
+        // SKT1: a stream's state is five user bits of the client's socket end (S9-SPEC 8.5, as amended on 2026-12-20), and the two new ops follow `Accept`
         assert_eq!(
             [
-                pn::notice::CONNECTED,
-                pn::notice::CONNECT_FAILED,
-                pn::notice::PEER_FIN,
-                pn::notice::RESET,
-                pn::notice::ACCEPTED,
-                pn::notice::ACCEPT_STARVED
+                pn::bits::CONNECTED,
+                pn::bits::CONNECT_FAILED,
+                pn::bits::FIN,
+                pn::bits::RESET,
+                pn::bits::DRAINED
             ],
-            [16, 17, 18, 19, 20, 21]
+            [1 << 24, 1 << 25, 1 << 26, 1 << 27, 1 << 28]
         );
+        assert_eq!([pn::ep::QUERY, pn::ep::WATCH_DRAIN], [20, 21]);
         assert_eq!(pn::oflags::NODELAY, 4);
         // no S8 value was disturbed
         assert_eq!(
@@ -1094,20 +1145,189 @@ mod streams {
         );
     }
 
+    /// OD442 (4): the numbers of the retired notices and of the notice op that carried them are never taken again: no op of either direction, no
+    /// notice code and no bit of a stream takes one, and the live ones do not collide with the retired.
+    #[test]
+    fn retired_numbers_are_never_reused() {
+        let retired = [
+            pn::retired::NOTICE_CONNECTED,
+            pn::retired::NOTICE_CONNECT_FAILED,
+            pn::retired::NOTICE_PEER_FIN,
+            pn::retired::NOTICE_RESET,
+            pn::retired::NOTICE_ACCEPTED,
+            pn::retired::NOTICE_ACCEPT_STARVED,
+            pn::retired::NOTICE_ROOM,
+            pn::retired::NOTICE_QUEUED,
+        ];
+        assert_eq!(retired, [16, 17, 18, 19, 20, 21, 22, 23]);
+        assert_eq!(pn::retired::OP_CONN_INFO, 0x84);
+        let live_codes = [
+            pn::notice::SEND_FAILED,
+            pn::notice::LINK_DOWN,
+            pn::notice::LINK_UP,
+        ];
+        for r in retired {
+            assert!(!live_codes.contains(&r), "notice code {r} is retired");
+        }
+        // the ops a client sends: `CONNECT` is a call now and keeps its number; `Connected`'s old notice number (16) is not an op of the stack either
+        for op in [
+            pn::ep::SEND_UDP,
+            pn::ep::SEND_ECHO,
+            pn::ep::CONNECT,
+            pn::ep::ABORT,
+            pn::ep::SET_OPTION,
+            pn::ep::ACCEPT,
+            pn::ep::QUERY,
+            pn::ep::WATCH_DRAIN,
+        ] {
+            assert!(op != pn::retired::OP_CONN_INFO, "op {op:#x}");
+        }
+        // a notice message with a retired code is still a well-formed `Notice` on the wire (the decoder does not know codes), and a request never has one
+        for r in retired {
+            let n = pn::encode_notice(r, 0, 0);
+            assert!(pn::decode_ep_request(&n).is_none());
+        }
+    }
+
+    /// The retired codes are held against the source, not a list in the test: every constant of the `notice` module (and of every module that is a
+    /// numbering of the stack's messages: `ep`, `notice`, `kind`, `option`) is read out of `proto/src/net.rs`, and none but `retired`'s has a retired value, so a
+    /// new notice that takes 16, 18 or 19 fails here whoever adds it and whatever list they remember to update.
+    #[test]
+    fn no_constant_of_the_wire_takes_a_retired_notice_number() {
+        let src = include_str!("../src/net.rs");
+        let (mut module, mut depth) = (Vec::<(String, i32)>::new(), 0i32);
+        let mut seen = 0;
+        for line in src.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("pub mod ") {
+                if let Some(name) = rest.strip_suffix(" {") {
+                    module.push((name.to_string(), depth));
+                }
+            }
+            if let Some(rest) = t.strip_prefix("pub const ") {
+                let name = rest.split(':').next().unwrap_or("").trim();
+                let value = rest
+                    .split('=')
+                    .nth(1)
+                    .map(|v| v.trim().trim_end_matches(';').trim());
+                let in_mod = module.last().map(|m| m.0.as_str()).unwrap_or("");
+                if let Some(v) = value.and_then(|v| v.parse::<u32>().ok()) {
+                    if in_mod == "notice" {
+                        seen += 1;
+                        assert!(
+                            !(16..=23).contains(&v),
+                            "notice::{name} = {v} takes a retired number"
+                        );
+                    }
+                }
+            }
+            depth += t.matches('{').count() as i32 - t.matches('}').count() as i32;
+            while module.last().is_some_and(|m| depth <= m.1) {
+                module.pop();
+            }
+        }
+        assert!(seen >= 3, "the scan found the notice constants ({seen})");
+    }
+
+    #[test]
+    fn query_and_its_reply_match_their_goldens() {
+        assert_eq!(pn::encode_query(false), [20, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(pn::encode_query(true), [20, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(
+            pn::decode_ep_request(&pn::encode_query(true)),
+            Some(EpRequest::Query { take_error: true })
+        );
+        assert_eq!(
+            pn::decode_ep_request(&pn::encode_query(false)),
+            Some(EpRequest::Query { take_error: false })
+        );
+        // (any other flag is refused, never half-read)
+        assert_eq!(pn::decode_ep_request(&[20, 0, 0, 0, 2, 0, 0, 0]), None);
+        assert_eq!(pn::decode_ep_request(&[20, 0, 0, 0]), None);
+        // SKT5: `ConnectUdp` and the error bit of a UDP endpoint's channel
+        assert_eq!(pn::ep::CONNECT_UDP, 22);
+        assert_eq!(pn::udp_bits::ERROR, 1 << 24);
+        assert_eq!(
+            pn::encode_connect_udp(Some(([10, 0, 2, 2], 53))),
+            [22, 0, 0, 0, 10, 0, 2, 2, 53, 0, 0, 0]
+        );
+        assert_eq!(
+            pn::encode_connect_udp(None),
+            [22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]
+        );
+        for peer in [Some(([10, 0, 2, 2], 53)), Some(([0; 4], 0)), None] {
+            assert_eq!(
+                pn::decode_ep_request(&pn::encode_connect_udp(peer)),
+                Some(EpRequest::ConnectUdp { peer })
+            );
+        }
+        // (a disconnect names no address; an unknown flag, a short or a long message is refused, never half-read)
+        assert_eq!(
+            pn::decode_ep_request(&[22, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0]),
+            None
+        );
+        assert_eq!(
+            pn::decode_ep_request(&[22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0]),
+            None
+        );
+        assert_eq!(pn::decode_ep_request(&[22, 0, 0, 0, 0, 0, 0, 0]), None);
+        assert_eq!(
+            pn::decode_ep_request(&[22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            None
+        );
+        assert_eq!(pn::encode_watch_drain(), [21, 0, 0, 0]);
+        assert_eq!(
+            pn::decode_ep_request(&pn::encode_watch_drain()),
+            Some(EpRequest::WatchDrain)
+        );
+        let q = pn::QueryReply {
+            state: pn::query_state::ESTABLISHED,
+            nodelay: true,
+            linger_abort: false,
+            local: ([10, 0, 2, 15], 40000),
+            remote: ([10, 0, 2, 2], 80),
+            snd_buf: 4096,
+            rcv_buf: 8192,
+            error: pn::status::CONN_RESET,
+            unacked: 300,
+            unsent: 100,
+        };
+        let b = pn::encode_query_reply(&q);
+        assert_eq!(
+            b,
+            [
+                2, 1, 0, 0, 10, 0, 2, 15, 0x40, 0x9c, 80, 0, 10, 0, 2, 2, 0, 0x10, 0, 0, 0, 0x20,
+                0, 0, 12, 0, 0, 0, 0x2c, 1, 0, 0, 100, 0, 0, 0
+            ]
+        );
+        assert_eq!(pn::decode_query_reply(&b), Some(q));
+        // total over every truncation and bit flip: a wrong length or a stray flag is refused
+        for n in 0..b.len() {
+            assert_eq!(pn::decode_query_reply(&b[..n]), None);
+        }
+        let mut x = b.clone();
+        x[1] = 4;
+        assert_eq!(pn::decode_query_reply(&x), None);
+        // (the bytes not yet sent are part of the bytes not yet acknowledged)
+        let mut x = b.clone();
+        x[32] = 0x2d;
+        x[33] = 1;
+        assert_eq!(pn::decode_query_reply(&x), None);
+        let r = pn::encode_ep_reply(-3, &b);
+        assert_eq!(pn::decode_ep_reply(&r), Some((-3, &b[..])));
+        assert_eq!(pn::decode_ep_reply(&[1, 2]), None);
+    }
+
     #[test]
     fn requests_round_trip_and_match_their_goldens() {
-        let c = pn::encode_connect(7, [10, 0, 2, 2], 8080, 16384, 32768);
+        let c = pn::encode_connect([10, 0, 2, 2], 8080, 16384, 32768);
         assert_eq!(
             c,
-            [
-                16, 0, 0, 0, 7, 0, 0, 0, 10, 0, 2, 2, 0x90, 0x1f, 0, 0, 0, 0x40, 0, 0, 0, 0x80, 0,
-                0
-            ]
+            [16, 0, 0, 0, 10, 0, 2, 2, 0x90, 0x1f, 0, 0, 0, 0x40, 0, 0, 0, 0x80, 0, 0]
         );
         assert_eq!(
             pn::decode_ep_request(&c),
             Some(EpRequest::Connect {
-                cookie: 7,
                 dst: [10, 0, 2, 2],
                 port: 8080,
                 snd_buf: 16384,
@@ -1128,31 +1348,34 @@ mod streams {
                 value: 1
             })
         );
-        let a = pn::encode_accept(9, 0, 0);
-        assert_eq!(a, [19, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let a = pn::encode_accept(0, 0);
+        assert_eq!(a, [19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(
             pn::decode_ep_request(&a),
             Some(EpRequest::Accept {
-                cookie: 9,
                 snd_buf: 0,
                 rcv_buf: 0
             })
         );
+        // the reply to it: two addresses (local, then remote)
+        let body = pn::encode_accept_reply(([10, 0, 2, 15], 80), ([10, 0, 2, 2], 51234));
+        assert_eq!(body.len(), pn::ACCEPT_REPLY_LEN);
+        assert_eq!(
+            pn::decode_accept_reply(&body),
+            Some((([10, 0, 2, 15], 80), ([10, 0, 2, 2], 51234)))
+        );
+        assert_eq!(pn::decode_accept_reply(&body[..body.len() - 1]), None);
     }
 
     #[test]
     fn the_stream_messages_are_total_over_every_truncation_and_bit_flip() {
         let msgs = [
-            pn::encode_connect(1, [1, 2, 3, 4], 5, 6, 7),
+            pn::encode_connect([1, 2, 3, 4], 5, 6, 7),
             pn::encode_abort(),
             pn::encode_set_option(1, 1),
-            pn::encode_accept(1, 2, 3),
-            pn::encode_conn_info(
-                pn::notice::CONNECTED,
-                4,
-                ([10, 0, 2, 15], 40000),
-                ([10, 0, 2, 2], 80),
-            ),
+            pn::encode_query(true),
+            pn::encode_watch_drain(),
+            pn::encode_accept(2, 3),
         ];
         for m in &msgs {
             for n in 0..=m.len() {
@@ -1169,38 +1392,18 @@ mod streams {
             }
         }
         // a wrong length or a non-zero pad is refused, never half-read
-        let mut c = pn::encode_connect(1, [1, 2, 3, 4], 5, 6, 7);
+        let mut c = pn::encode_connect([1, 2, 3, 4], 5, 6, 7);
         c.push(0);
         assert_eq!(pn::decode_ep_request(&c), None);
-        let mut c = pn::encode_connect(1, [1, 2, 3, 4], 5, 6, 7);
+        let mut c = pn::encode_connect([1, 2, 3, 4], 5, 6, 7);
         c[2] = 1;
         assert_eq!(pn::decode_ep_request(&c), None);
         assert_eq!(pn::decode_ep_request(&[16, 0, 0, 0]), None);
     }
 
     #[test]
-    fn conn_info_round_trips() {
-        let b = pn::encode_conn_info(
-            pn::notice::ACCEPTED,
-            0xdead_beef,
-            ([10, 0, 2, 15], 80),
-            ([10, 0, 2, 2], 51234),
-        );
-        assert_eq!(b.len(), 24);
-        assert_eq!(
-            pn::decode_ep_event(&b),
-            Some(EpEvent::ConnInfo {
-                code: pn::notice::ACCEPTED,
-                cookie: 0xdead_beef,
-                local: ([10, 0, 2, 15], 80),
-                remote: ([10, 0, 2, 2], 51234)
-            })
-        );
-    }
-
-    #[test]
     fn notices_and_replies_with_stream_codes_decode() {
-        for code in 16..=21u16 {
+        for code in [1u16, 2, 3, 16, 17, 20] {
             let b = pn::encode_notice(code, 5, 6);
             assert_eq!(
                 pn::decode_ep_event(&b),
@@ -1232,6 +1435,7 @@ mod streams {
         assert_eq!(pn::limits::SOMAXCONN, 4096);
         // a memory refusal is its own status (the stack's heap), neither the pool being full nor an account's limit
         assert_eq!(pn::status::NO_MEMORY, 17);
+        assert_eq!(pn::status::ABORTED, 18);
         assert_eq!(
             pn::decode_reply(&pn::encode_reply(9, pn::status::NO_MEMORY, &[])),
             Some((9, 17, &[][..]))
@@ -1568,7 +1772,13 @@ fn the_new_operations_have_numbers_handle_counts_and_kinds() {
         })
     );
     assert!(file::room::Answer::decode(0, &p[..7]).is_err());
-    assert_eq!(op::handles(39), None, "39 is not defined");
+    assert_eq!(
+        op::handles(39),
+        Some(1),
+        "MKSOCK carries the owner's handle (SKT6)"
+    );
+    assert_eq!(op::handles(40), Some(0), "CONNSOCK carries none");
+    assert_eq!(op::handles(41), None, "41 is not defined");
     assert_eq!(
         [
             file::status::NO_ATTR,
@@ -1679,6 +1889,15 @@ fn stat_payload_goldens_and_the_advisory_attribute_helper() {
         )
     );
     assert_eq!(StatInfo::decode(27, &p), Ok(s));
+    // a socket node's kind byte is 4 (SKT6), and 5 is still no kind
+    let mut sock = p.clone();
+    sock[0] = 4;
+    assert_eq!(
+        StatInfo::decode(27, &sock).map(|i| i.kind),
+        Ok(file::KIND_SOCKET)
+    );
+    sock[0] = 5;
+    assert!(StatInfo::decode(27, &sock).is_err());
     // a wrong length or an unknown kind is an error, never a misread
     assert!(StatInfo::decode(0, &p[..36]).is_err());
     assert!(StatInfo::decode(

@@ -20,7 +20,10 @@
 //!   `room` reaches it (never on a read alone).
 //! * **`charge_refused`**: a write refused for a charge (the job's limit) or for the heap sets it, and a read that gives back a page, or empties the queue,
 //!   clears it: without it a job at its limit with a half-full buffer would see WRITABLE up and SHOULD_WAIT in turn.
-//! * **READABLE** is `queued > 0` and no read holds pages out: a second reader is told SHOULD_WAIT and woken again when the first one commits.
+//! * **READABLE** is `queued > 0` and no read holds pages out: a second reader is told SHOULD_WAIT and woken again when the first one commits. With a **low-water
+//!   mark** (`SO_RCVLOWAT`, T410) it also needs `queued >= watermark`, unless the stream has ended (the caller says: [`SockBuf::readable_with`]) or the peer's writes can
+//!   go no further (`!writable()`: a mark above what the queue can hold, or a queue of tiny pages that is full at fewer bytes, would otherwise leave a reader and a writer
+//!   each waiting for the other). A read is not changed by it: it takes what is there.
 
 use crate::fmap::{FMap, NoMem};
 use abi::limits::{SOCKET_IO_MAX, SOCKET_PAGE};
@@ -239,17 +242,45 @@ impl Stage {
 pub enum Payload<'a> {
     /// At most [`SMALL`] bytes on the caller's stack.
     Bytes(&'a [u8]),
-    /// Pages the caller filled before any lock: page `i` holds the bytes `[i * PAGE, (i + 1) * PAGE)` of the write that fall below `len` (every page but
-    /// the last is full), so the write's first `t` bytes, which the tail page takes, leave the first page's `start` at `t`. `reserve`: the first page is the
-    /// end's reserve, claimed by this writer ([`SockBuf::claim_reserve`]) and filled with no lock held: it costs no charge, and what is not used goes back.
+    /// Pages the caller filled before any lock. With no `head`, page `i` holds the bytes `[i * PAGE, (i + 1) * PAGE)` of the write that fall below `len` (every
+    /// page but the last is full), so the write's first `t` bytes, which the tail page takes, leave the first page's `start` at `t`: **a dead head of `t` bytes
+    /// in a page that is counted whole** (T409: the queue held 62 to 82 percent of its capacity under writes of 1,460 to 10,000 bytes). With a `head`, the write's
+    /// first `head.len()` bytes are the head's and page `i` holds the bytes `[head.len() + i * PAGE, ...)`: the caller staged the write for a tail page with
+    /// `head.len()` free bytes (the writer's guess, [`SockBuf::tail_free`] at its last write or at the read that last changed the tail), the tail takes the head, and
+    /// every page is linked whole. The guess is checked under the lock ([`WriteErr::Restage`]: nothing changed, stage again with no head). `reserve`: the first
+    /// page is the end's reserve, claimed by this writer ([`SockBuf::claim_reserve`]) and filled with no lock held: it costs no charge, and what is not used
+    /// goes back (never with a head).
     Pages {
         pages: &'a mut Stage,
         len: usize,
         reserve: bool,
+        head: &'a [u8],
     },
 }
 
 impl Payload<'_> {
+    /// The bytes staged apart for the tail page (0 for none).
+    fn head_len(&self) -> usize {
+        match self {
+            Payload::Bytes(_) => 0,
+            Payload::Pages { head, .. } => head.len(),
+        }
+    }
+
+    /// The bytes of the write that `link` pages carry, the tail having taken `t`: with no head, pages `0..link` cover the write's bytes `[0, link * PAGE)`, of which the
+    /// tail took the first `t`; with one, they cover `[head, head + link * PAGE)` and the tail took the head. (A `Bytes` write has the rest, `len - t`, in one page.)
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: t <= len, head < len, link <= MAX_PAGES
+    #[inline(never)]
+    fn linked_bytes(&self, link: usize, t: usize) -> usize {
+        match self {
+            Payload::Bytes(b) => b.len() - t,
+            Payload::Pages { len, head, .. } if !head.is_empty() => {
+                (link * PAGE).min(*len - head.len())
+            }
+            Payload::Pages { len, .. } => (link * PAGE).min(*len) - t,
+        }
+    }
+
     /// The bytes of the write.
     pub fn len(&self) -> usize {
         match self {
@@ -271,10 +302,21 @@ impl Payload<'_> {
                     dst.append(src);
                 }
             }
-            Payload::Pages { pages, .. } => {
+            Payload::Pages { pages, head, .. } => {
                 let (mut at, mut left) = (at, n);
+                let h = head.len();
+                if at < h {
+                    // (the head's bytes: the first of the write)
+                    let take = left.min(h - at);
+                    if let Some(src) = head.get(at..at + take) {
+                        dst.append(src);
+                    }
+                    left -= take;
+                    at += take;
+                }
                 while left > 0 {
-                    let (pi, po) = (at / PAGE, at % PAGE);
+                    let rel = at - h;
+                    let (pi, po) = (rel / PAGE, rel % PAGE);
                     let Some(pg) = pages.get(pi) else { return };
                     let take = left.min(PAGE - po);
                     let Some(src) = pg.block.get(po..po.saturating_add(take)) else {
@@ -321,6 +363,8 @@ pub enum WriteErr {
     NeedPage,
     /// The queue's map has no room for the pages and the caller may not allocate: the full path writes.
     Full,
+    /// The write was staged for a tail page with `head.len()` free bytes and the tail has not: nothing changed; the caller stages it again with no head (T409).
+    Restage,
     /// The queue's map could not be made (the heap).
     NoMemory,
 }
@@ -438,6 +482,8 @@ pub struct SockBuf {
     spare: Option<Vec<(u64, Page)>>,
     /// The most bytes the end holds (a whole number of pages, at least one).
     capacity: usize,
+    /// The low-water mark in bytes (T410, `SO_RCVLOWAT`): at least 1.
+    watermark: usize,
     charge_refused: bool,
     /// The heap refused a write (a page or a slab to stage with): the end's tail room is no room until a read gives pages back, or a writer would be told SHOULD_WAIT
     /// with WRITABLE up and spin. Cleared with `charge_refused`.
@@ -469,6 +515,7 @@ impl SockBuf {
             claimed: false,
             spare: Some(spare),
             capacity: abi::limits::SOCKET_CAPACITY_DEFAULT,
+            watermark: 1,
             charge_refused: false,
             heap_refused: false,
             need: 1,
@@ -516,6 +563,28 @@ impl SockBuf {
         self.queued > 0 && !self.reading
     }
 
+    /// READABLE with the low-water mark (T410): a read can take bytes now **and** the mark is reached, the stream has `ended` (the peer is gone or shut its write side: no more
+    /// bytes will come, so what is queued is all there will be), or the peer's writes can go no further (`!writable()`).
+    pub fn readable_with(&self, ended: bool) -> bool {
+        // (the negative control `fault-socket-watermark-strict`: the mark is passed, not reached)
+        let reached = if cfg!(feature = "fault-socket-watermark-strict") {
+            self.queued > self.watermark
+        } else {
+            self.queued >= self.watermark
+        };
+        self.readable() && (reached || ended || !self.writable())
+    }
+
+    /// The low-water mark in bytes (1 until set).
+    pub fn watermark(&self) -> usize {
+        self.watermark
+    }
+
+    /// Set the low-water mark (at least 1; the caller refuses 0).
+    pub fn set_watermark(&mut self, bytes: usize) {
+        self.watermark = bytes.max(1);
+    }
+
     /// The capacity in bytes.
     pub fn capacity(&self) -> usize {
         self.capacity
@@ -555,8 +624,9 @@ impl SockBuf {
         (self.capacity / PAGE).saturating_sub(taken)
     }
 
-    /// The free bytes of the queue's last page (0 with none).
-    fn tail_free(&self) -> usize {
+    /// The free bytes of the queue's last page (0 with none): what a write's first bytes fill before it takes a page, and the figure a writer stages its next write for
+    /// (`Payload::Pages::head`).
+    pub fn tail_free(&self) -> usize {
         self.q.last_key_value().map_or(0, |(_, p)| p.free())
     }
 
@@ -778,6 +848,10 @@ impl SockBuf {
     ) -> Result<usize, WriteErr> {
         let free_pages = self.free_pages(own);
         let t = len.min(self.tail_free());
+        // (a write staged for a tail of `head.len()` free bytes needs exactly that tail; nothing has changed yet)
+        if src.head_len() > 0 && (t != src.head_len() || len <= src.head_len()) {
+            return Err(WriteErr::Restage);
+        }
         let rest = len - t;
         let want_pages = match &*src {
             _ if rest == 0 => 0,
@@ -828,11 +902,10 @@ impl SockBuf {
                 }
             }
         }
-        let linked_bytes = match &*src {
-            _ if link == 0 => 0,
-            Payload::Bytes(_) => rest,
-            // (pages `0..link` cover the write's bytes `[0, link * PAGE)`, of which the tail took the first `t`)
-            Payload::Pages { len, .. } => (link * PAGE).min(*len) - t,
+        let linked_bytes = if link == 0 {
+            0
+        } else {
+            src.linked_bytes(link, t)
         };
         let n = t + linked_bytes;
         if n == 0 || (cx.atomic && n < len) {
@@ -883,10 +956,15 @@ impl SockBuf {
                 src.copy_into(t, src.len() - t, &mut pg);
                 self.push(pg);
             }
-            Payload::Pages { pages, reserve, .. } => {
+            Payload::Pages {
+                pages,
+                reserve,
+                head,
+                ..
+            } => {
                 let n = link.min(pages.len());
-                // (the linked pages leave the staged list in order: no allocation, at most MAX_PAGES moves)
-                let mut first = true;
+                // (the linked pages leave the staged list in order: no allocation, at most MAX_PAGES moves; with no head the first starts at byte `t` of the write)
+                let mut first = head.is_empty();
                 pages.drain_front(n, |mut pg| {
                     if first {
                         pg.skip(t);

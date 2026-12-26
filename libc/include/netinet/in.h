@@ -14,7 +14,8 @@ struct sockaddr_in {
 #define IPPROTO_TCP 6
 #define IPPROTO_UDP 17
 #define INADDR_ANY ((in_addr_t)0x00000000)
-#define INADDR_LOOPBACK ((in_addr_t)0x0100007f)
+/* (host byte order, as POSIX has it: `htonl(INADDR_LOOPBACK)` is 127.0.0.1) */
+#define INADDR_LOOPBACK ((in_addr_t)0x7f000001)
 #define INADDR_BROADCAST ((in_addr_t)0xffffffff)
 #define TCP_NODELAY 1
 static inline uint16_t htons(uint16_t v) { return (uint16_t)((v << 8) | (v >> 8)); }

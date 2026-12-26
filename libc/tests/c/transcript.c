@@ -792,6 +792,8 @@ static void searching(void) {
 #ifdef __riscv
 int sockets_test(void);
 #define RUN_SOCKETS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "sockets") == 0)
+int sockets_eintr_test(void);
+#define RUN_SOCKETS_EINTR(argc, argv) ((argc) > 1 && strcmp((argv)[1], "sockets-eintr") == 0)
 int mount_test(const char *mnt);
 #define RUN_MOUNT(argc, argv) ((argc) > 2 && strcmp((argv)[1], "mount") == 0)
 int signals_test(int argc, char **argv);
@@ -844,6 +846,8 @@ int args_test(int argc, char **argv);
 #define RUN_ARGS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "args") == 0)
 int children_test(int argc, char **argv);
 #define RUN_CHILDREN(argc, argv) ((argc) > 1 && strcmp((argv)[1], "children") == 0)
+int udp_test(int argc, char **argv);
+#define RUN_UDP(argc, argv) ((argc) > 1 && strcmp((argv)[1], "udp") == 0)
 int epoll_test(int argc, char **argv);
 #define RUN_EPOLL(argc, argv) ((argc) > 1 && strcmp((argv)[1], "epoll") == 0)
 int pollmany_test(int argc, char **argv);
@@ -858,13 +862,27 @@ int inherit_test(int argc, char **argv);
 #define RUN_INHERIT(argc, argv) ((argc) > 1 && strcmp((argv)[1], "inherit") == 0)
 int shareflags_test(int argc, char **argv);
 #define RUN_SHAREFLAGS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "shareflags") == 0)
+int prefork_test(int argc, char **argv);
+#define RUN_PREFORK(argc, argv) ((argc) > 1 && strcmp((argv)[1], "prefork") == 0)
 int pidfd_test(int argc, char **argv);
 #define RUN_PIDFD(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pidfd") == 0)
 int memfd_test(int argc, char **argv);
 #define RUN_MEMFD(argc, argv) ((argc) > 1 && strcmp((argv)[1], "memfd") == 0)
+int msgs_test(int argc, char **argv);
+#define RUN_MSGS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "msgs") == 0)
+int pipes_test(int argc, char **argv);
+#define RUN_PIPES(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pipes") == 0)
+int unix_test(int argc, char **argv);
+#define RUN_UNIX(argc, argv) ((argc) > 1 && strcmp((argv)[1], "unix") == 0)
+int scm_test(int argc, char **argv);
+#define RUN_SCM(argc, argv) ((argc) > 1 && strcmp((argv)[1], "scm") == 0)
+int iobench_test(int argc, char **argv);
+#define RUN_IOBENCH(argc, argv) ((argc) > 1 && strcmp((argv)[1], "iobench") == 0)
 #else
 static int sockets_test(void) { return 0; }
 #define RUN_SOCKETS(argc, argv) 0
+static int sockets_eintr_test(void) { return 0; }
+#define RUN_SOCKETS_EINTR(argc, argv) 0
 static int mount_test(const char *mnt) { (void)mnt; return 0; }
 #define RUN_MOUNT(argc, argv) 0
 static int signals_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
@@ -917,6 +935,8 @@ static int args_test(int argc, char **argv) { (void)argc; (void)argv; return 0; 
 #define RUN_ARGS(argc, argv) 0
 static int children_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_CHILDREN(argc, argv) 0
+static int udp_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_UDP(argc, argv) 0
 static int epoll_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_EPOLL(argc, argv) 0
 static int pollmany_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
@@ -930,10 +950,22 @@ static int inherit_test(int argc, char **argv) { (void)argc; (void)argv; return 
 #define RUN_INHERIT(argc, argv) 0
 static int shareflags_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_SHAREFLAGS(argc, argv) 0
+static int prefork_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_PREFORK(argc, argv) 0
 static int pidfd_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_PIDFD(argc, argv) 0
 static int memfd_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_MEMFD(argc, argv) 0
+static int msgs_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_MSGS(argc, argv) 0
+static int pipes_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_PIPES(argc, argv) 0
+static int unix_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_UNIX(argc, argv) 0
+static int scm_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_SCM(argc, argv) 0
+static int iobench_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_IOBENCH(argc, argv) 0
 #define RUN_PATHS(argc, argv) 0
 #endif
 
@@ -985,6 +1017,7 @@ static void rva23(void) {
 
 int main(int argc, char **argv) {
     if (RUN_SOCKETS(argc, argv)) return sockets_test();
+    if (RUN_SOCKETS_EINTR(argc, argv)) return sockets_eintr_test();
     if (RUN_MOUNT(argc, argv)) return mount_test(argv[2]);
     if (RUN_SIGNALS(argc, argv)) return signals_test(argc, argv);
     if (RUN_MMAP(argc, argv)) return mmap_test(argc, argv);
@@ -1011,14 +1044,21 @@ int main(int argc, char **argv) {
     if (RUN_ONECALL(argc, argv)) return onecall_test(argv[2]);
     if (RUN_ARGS(argc, argv)) return args_test(argc, argv);
     if (RUN_CHILDREN(argc, argv)) return children_test(argc, argv);
+    if (RUN_UDP(argc, argv)) return udp_test(argc, argv);
     if (RUN_EPOLL(argc, argv)) return epoll_test(argc, argv);
     if (RUN_POLLMANY(argc, argv)) return pollmany_test(argc, argv);
     if (RUN_FDKINDS(argc, argv)) return fdkinds_test(argc, argv);
     if (RUN_CLOEXEC(argc, argv)) return cloexec_test(argc, argv);
     if (RUN_INHERIT(argc, argv)) return inherit_test(argc, argv);
     if (RUN_SHAREFLAGS(argc, argv)) return shareflags_test(argc, argv);
+    if (RUN_PREFORK(argc, argv)) return prefork_test(argc, argv);
     if (RUN_PIDFD(argc, argv)) return pidfd_test(argc, argv);
     if (RUN_MEMFD(argc, argv)) return memfd_test(argc, argv);
+    if (RUN_MSGS(argc, argv)) return msgs_test(argc, argv);
+    if (RUN_PIPES(argc, argv)) return pipes_test(argc, argv);
+    if (RUN_UNIX(argc, argv)) return unix_test(argc, argv);
+    if (RUN_SCM(argc, argv)) return scm_test(argc, argv);
+    if (RUN_IOBENCH(argc, argv)) return iobench_test(argc, argv);
     /* (the suite serves a program's start with this program again: `popen` and `system` start `busybox hush -c CMD`, which here is `true`) */
     if (argc > 0 && strcmp(argv[0], "busybox") == 0) return 0;
     if (RUN_PATHS(argc, argv)) return paths_test(argc, argv);

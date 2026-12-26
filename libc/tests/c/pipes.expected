@@ -1,0 +1,32 @@
+ok: a pipe
+ok: both writers finished
+ok: every record arrived
+ok: no record has bytes of another's: writes of PIPE_BUF are never interleaved, a writev too
+ok: a nonblocking pipe
+ok: writes of 4096 bytes are taken whole until the pipe is full, then EAGAIN
+ok: read 100 bytes
+ok: a write of 4096 with room for less is whole or EAGAIN, never short
+ok: so is a writev of 4096
+ok: every byte that was accepted is there, and no other
+ok: a pipe
+ok: write 5 bytes
+ok: FIONREAD is 5
+ok: readv returns the 5 that were there and does not wait for more
+ok: FIONREAD is 0
+ok: a nonblocking pipe
+ok: a pipe is 64 KiB at first
+ok: and the write end says the same
+ok: F_SETPIPE_SZ of 100000 gives 131072, the next power of two
+ok: F_GETPIPE_SZ says so
+ok: a size below a page is one page
+ok: F_SETPIPE_SZ of 1 MiB gives 1 MiB
+ok: the write end sees it
+ok: a megabyte of 4096-byte writes fits before EAGAIN
+ok: write 10000 bytes
+ok: a size below what is queued is EBUSY
+ok: one that holds it is taken
+ok: the write end sizes the pipe too
+ok: and the read end sees it
+ok: a size below what is queued is EBUSY from the write end too
+ok: a socket is not a pipe: EBADF
+all ok

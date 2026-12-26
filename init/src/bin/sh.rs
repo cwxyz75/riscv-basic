@@ -2235,6 +2235,10 @@ impl Os {
         }
         let mut chain_tmp: Option<Vec<u8>> = parent.as_ref().and_then(|p| p.tmp.clone());
         let shared = chain_tmp.is_some();
+        // A program started with a new scope has a `/run` of its own (SKT6, OD442 (9)): a directory `run` of its private `/tmp` directory, made with it, so that it goes when
+        // that does. The sandboxing command that starts a new scope today is `confine`; `pidd`'s `NEW_SCOPE` (SGN6) will say it. Every other program uses its session's `/run`, below.
+        let new_scope = confined.is_some();
+        let mut own_run: Option<Fs> = None;
         if shared && may_pass_on(allow.as_deref(), b"/tmp", b"", true) {
             // a program started by a program shares its chain's directory (the root's)
             let name = chain_tmp.clone().unwrap_or_default();
@@ -2246,6 +2250,17 @@ impl Os {
                 Err(_) => None,
             };
             if let Some(c) = opened {
+                // (its chain's `/run`, if the chain has one of its own: made with the root's `/tmp`)
+                if new_scope {
+                    match self.tmp_conn(accts, &[&name[..], b"/run"].concat()) {
+                        Ok(r) => own_run = Some(r),
+                        Err(e) if shell_core::out_of_room(e) => {
+                            c.close();
+                            refuse_room!("a connection to the chain's /run", e)
+                        }
+                        Err(_) => {}
+                    }
+                }
                 if ns_push(
                     &mut startup,
                     &mut forward,
@@ -2257,6 +2272,9 @@ impl Os {
                 )
                 .is_err()
                 {
+                    if let Some(r) = own_run.take() {
+                        r.close();
+                    }
                     refuse_room!("a namespace entry", Status::NoMemory.code());
                 }
             }
@@ -2286,7 +2304,26 @@ impl Os {
             } else {
                 None
             };
-            if let Some(c) = opened {
+            if let Some(mut c) = opened {
+                // a new scope's own `/run`: a directory of this one (it goes with it), and a connection to it
+                if new_scope {
+                    let made_run = match c.mkdir(b"run") {
+                        Ok(()) => self.tmp_conn(accts, &[&name[..], b"/run"].concat()),
+                        Err(e) => Err(i32::from(e)),
+                    };
+                    match made_run {
+                        Ok(r) => own_run = Some(r),
+                        // (only a want of room refuses the start; any other refusal leaves the mount out, as for the program's `/tmp`)
+                        Err(e) if shell_core::out_of_room(e) => {
+                            c.close();
+                            if let Some(t) = self.tmp.as_mut() {
+                                remove_tree(t, &name, 0);
+                            }
+                            refuse_room!("making the program's /run", e)
+                        }
+                        Err(_) => {}
+                    }
+                }
                 if ns_push(
                     &mut startup,
                     &mut forward,
@@ -2298,14 +2335,48 @@ impl Os {
                 )
                 .is_err()
                 {
-                    // (the directory was made for this program: it goes too)
+                    // (the directory was made for this program: it goes too, and what is in it)
+                    if let Some(r) = own_run.take() {
+                        r.close();
+                    }
                     if let Some(t) = self.tmp.as_mut() {
-                        let _ = t.unlink(&name);
+                        remove_tree(t, &name, 0);
                     }
                     refuse_room!("a namespace entry", Status::NoMemory.code());
                 }
                 chain_tmp = Some(name.clone());
                 self.new_tmp = Some(name);
+            }
+        }
+        // `/run`: where programs bind the sockets they name (SKT6, OD434). A program started with a new scope has one of its own, made above; every other program, a program in the
+        // default confined namespace included, uses its session's (OD442 (9)).
+        {
+            let run = if new_scope {
+                own_run.take()
+            } else {
+                let want = rights::READ | rights::WRITE | rights::CREATE | rights::ENUMERATE;
+                match self.mem_conn(accts, b"run", want) {
+                    Ok(c) => Some(c),
+                    Err(e) if shell_core::out_of_room(e) => {
+                        refuse_room!("a connection to /run", e)
+                    }
+                    Err(_) => None,
+                }
+            };
+            if let Some(c) = run {
+                if ns_push(
+                    &mut startup,
+                    &mut forward,
+                    &mut mounts,
+                    allow.as_deref(),
+                    (b"/run", b""),
+                    c.ch,
+                    true,
+                )
+                .is_err()
+                {
+                    refuse_room!("a namespace entry", Status::NoMemory.code());
+                }
             }
         }
         // the volumes this program is granted, opened now from the registry (retrying while the volume manager brings a
@@ -2315,7 +2386,8 @@ impl Os {
             for (path, rw) in grants {
                 let writable = rw.contains('w');
                 // (`.` and `/tmp` are the program's own, never a grant by name)
-                if parent.is_some() && (path == "." || path == "/tmp") {
+                // (nor is `/run`: the scope's own is made above, and the session's is not the scope's to be granted)
+                if path == "/run" || (parent.is_some() && (path == "." || path == "/tmp")) {
                     continue;
                 }
                 if !may_pass_on(allow.as_deref(), path.as_bytes(), b"", writable) {
@@ -3155,6 +3227,10 @@ impl Host for Os {
             }
             if self.tmp.is_some() {
                 v.push((String::from("/tmp"), String::from("rw")));
+            }
+            // (the session's directory for what programs bind, or the program's own: SKT6)
+            if self.full_root.is_some() {
+                v.push((String::from("/run"), String::from("rw")));
             }
             if self.proc_root.is_some() {
                 v.push((String::from("/proc"), String::from("r")));

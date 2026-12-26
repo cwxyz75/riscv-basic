@@ -21,8 +21,7 @@ struct Net {
     ring: u64,
     rx: u64,
     tx: u64,
-    to_stack: u64,
-    to_driver: u64,
+    /// The driver's control channel: its user bit 0 is the doorbell both ways.
     ctl: u64,
     /// `netsup`, the device manager and the channel that keeps the manager's connection.
     sup: u64,
@@ -259,8 +258,8 @@ fn start_stack() -> Result<Option<Net>, Detail> {
     }
     ensure_eq!(
         (r.a1, r.a2),
-        (6, 6),
-        "netsup hands over six bytes and six handles"
+        (6, 4),
+        "netsup hands over six bytes and four handles"
     );
     let me = me()?;
     let ring = hs[0];
@@ -283,9 +282,7 @@ fn start_stack() -> Result<Option<Net>, Detail> {
         ring,
         rx: hs[1],
         tx: hs[2],
-        to_stack: hs[3],
-        to_driver: hs[4],
-        ctl: hs[5],
+        ctl: hs[3],
         sup,
         mgr,
         mgr_chan: mine,
@@ -326,8 +323,6 @@ impl Net {
             self.ring,
             self.rx,
             self.tx,
-            self.to_stack,
-            self.to_driver,
             self.ctl,
             self.sup,
             self.mgr,
@@ -459,7 +454,7 @@ pub fn net_driver_attaches_and_exchanges_a_frame() -> Outcome {
                 .is_ok(),
             "publish the frame"
         );
-        sys::object_signal(n.to_driver, 0, 1 << 24);
+        sys::object_signal_peer(n.ctl, 0, 1 << 24);
         // the answer: wait for an rx_used entry holding an ARP reply from the gateway
         let until = sys::clock_get() + 3000;
         let mut got: Option<Vec<u8>> = None;
@@ -511,7 +506,7 @@ pub fn net_driver_attaches_and_exchanges_a_frame() -> Outcome {
                 stack_rx
                     .mv(e.slot, Slot::StackHas, Slot::DeviceHas)
                     .map_err(|_| msg_at(line!()))?;
-                sys::object_signal(n.to_driver, 0, 1 << 24);
+                sys::object_signal_peer(n.ctl, 0, 1 << 24);
             } else {
                 sys::thread_yield();
             }
@@ -2388,34 +2383,16 @@ pub fn net_stream_quotas_and_bad_handles() -> Outcome {
             ensure_eq!(st, 0, "a stream endpoint opened");
             Ok(mine)
         };
-        // sends Connect with `h` and returns what the stack answered first: Ok(true) Connected, Ok(false) failed with `status`
+        // calls Connect with `h` and returns what the stack answered at once: Ok(()) the connect started, Err(status) it was refused (SKT1: a call)
         let try_connect = |mine: u64, h: u64| -> Result<Result<(), i32>, Detail> {
-            let msg = proto::net::encode_connect(1, [10, 0, 2, 15], 7102, 0, 0);
-            let w = sys::channel_write(mine, msg.as_ptr(), msg.len(), [h].as_ptr(), 1);
-            ensure_eq!(w.status, 0, "the connect request was sent");
-            let wait = sys::object_wait(mine, sig::READABLE | sig::PEER_CLOSED, t(10_000));
-            ensure_eq!(wait.status, 0, "an answer");
-            let mut b = [0u8; 64];
-            let r = sys::channel_read(mine, b.as_mut_ptr(), 64, core::ptr::null_mut(), 0);
-            ensure_eq!(r.status, 0, "the notice");
-            match proto::net::decode_ep_event(&b[..r.a1]) {
-                Some(proto::net::EpEvent::ConnInfo { code, .. })
-                    if code == proto::net::notice::CONNECTED =>
-                {
-                    Ok(Ok(()))
-                }
-                Some(proto::net::EpEvent::Notice { code, detail, .. })
-                    if code == proto::net::notice::CONNECT_FAILED =>
-                {
-                    Ok(Err(detail as i32))
-                }
-                other => {
-                    let mut d = Detail::new();
-                    let _ =
-                        core::fmt::Write::write_fmt(&mut d, format_args!("unexpected {other:?}"));
-                    Err(d)
-                }
-            }
+            let msg = proto::net::encode_connect([10, 0, 2, 15], 7102, 0, 0);
+            let mut rep = [0u8; 64];
+            let (n, _) = rt::rpc::call(mine, &msg, &[h], &mut rep, &mut [], t(10_000))
+                .map_err(|_| msg_at(line!()))?;
+            let Some((status, _)) = proto::net::decode_ep_reply(&rep[..n]) else {
+                return Err(msg_at(line!()));
+            };
+            Ok(if status == 0 { Ok(()) } else { Err(status) })
         };
         let bad = proto::net::status::BAD_HANDLE;
         // a channel
@@ -2439,6 +2416,14 @@ pub fn net_stream_quotas_and_bad_handles() -> Outcome {
             Ok(()),
             "the first use of a socket is fine"
         );
+        // (and the connection is made: the bit on the client's end, which `pb` is)
+        let up = sys::object_wait(
+            pb,
+            proto::net::bits::CONNECTED | proto::net::bits::CONNECT_FAILED,
+            t(10_000),
+        );
+        ensure_eq!(up.status, 0, "an outcome");
+        ensure!(up.a1 as u32 & proto::net::bits::CONNECTED != 0, "connected");
         let e3 = open_raw(&mut client)?;
         ensure_eq!(
             try_connect(e3, dup.a1 as u64)?,
@@ -2763,6 +2748,8 @@ pub fn net_tcp_churn() -> Outcome {
         let mut client2 = f.connect(b"net")?;
         let t0 = sys::clock_get();
         let pool_base = netd_counter(&mut cfg, proto::net::netd_stat::POOL_USED)?;
+        // (SKT9: the stack's counters before the churn, for the figures printed at its end)
+        let stats0 = cfg.stats(t(5000)).map_err(|_| msg_at(line!()))?;
         // ---- in sequence: one listener, N connections, four ways to end
         let n_seq = if full { 2000 } else { 100 };
         let l = sa
@@ -2885,6 +2872,19 @@ pub fn net_tcp_churn() -> Outcome {
             "s9: churn done ({n_seq} in sequence, {rounds} rounds of 32) in {secs} s\n"
         );
         sys::debug_write(msg.as_bytes());
+        // the stack's counters over the churn: every counter that moved, as `id:delta` (the stack's own are 1000 and up: WAKES 1000; the ring's
+        // frames and doorbells follow the core's counters)
+        if let Ok(stats1) = cfg.stats(t(5000)) {
+            let mut line = alloc::string::String::from("s9: churn counters:");
+            for (id, v) in stats1.iter().map(|s| (s.0, s.1)) {
+                let before = stats0.iter().find(|s| s.0 == id).map_or(0, |s| s.1);
+                if v != before {
+                    line.push_str(&alloc::format!(" {id}:{}", v.wrapping_sub(before)));
+                }
+            }
+            line.push('\n');
+            sys::debug_write(line.as_bytes());
+        }
         Ok(())
     })();
     f.close();
@@ -3152,6 +3152,90 @@ pub fn rng_seeds_through_the_iommu() -> Outcome {
     settled.into_iter().collect()
 }
 
+/// Run `ctest <mode>` (`mode` is one word, or words separated by a space; `libc/tests/c/transcript.c` dispatches on the first) against the stack `f` started: its output (`FAIL` lines fail it, and so does a
+/// nonzero exit) is returned for the caller's own checks.
+fn run_ctest_over_the_stack(f: &mut Full, mode: &[u8]) -> Result<Vec<u8>, Detail> {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let (out_mine, out_theirs) = socket()?;
+    let svc_view = f.view(b"net")?;
+    let s = crate::startup_of_vecs(
+        core::iter::once(b"ctest".to_vec())
+            .chain(mode.split(|&b| b == b' ').map(<[u8]>::to_vec))
+            .collect(),
+        // (the harness's scripted DNS server, when this boot has one: T195; without it `getaddrinfo` asks the configured server and the
+        // test takes its EAI_AGAIN branch)
+        host_fixture(1)
+            .map(|p| alloc::format!("RESOLVER=10.0.2.2:{p}").into_bytes())
+            .into_iter()
+            .collect(),
+        vec![(b"/svc".to_vec(), 1)],
+        vec![(Role::Stdout, 0)],
+    );
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image
+        .spawn(&bytes, &[out_theirs, svc_view.ch])
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+            d
+        })?;
+    let mut got = Vec::new();
+    let mut buf = [0u8; 2048];
+    let limit = sys::clock_get() + 40_000;
+    let mut timed_out = false;
+    loop {
+        if sys::clock_get() >= limit {
+            timed_out = true;
+            sys::process_kill(p, -1);
+            break;
+        }
+        let w = sys::object_wait(
+            out_mine,
+            sig::READABLE | sig::PEER_CLOSED,
+            sys::clock_get() + 500,
+        );
+        if w.status != 0 {
+            continue;
+        }
+        match rt::io::read(out_mine, &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+    wait_ended(p, 5000)?;
+    let code = if timed_out {
+        -9999
+    } else {
+        sys::process_exit_code(p).a1 as i64
+    };
+    sys::handle_close(p);
+    sys::handle_close(out_mine);
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    let mut failed = 0;
+    for line in got.split(|&b| b == b'\n') {
+        if line.starts_with(b"FAIL") {
+            failed += 1;
+        }
+        if code != 0 || line.starts_with(b"FAIL") || line.starts_with(b"sockets:") {
+            let mut l = b"s9: c|".to_vec();
+            l.extend_from_slice(&line[..line.len().min(300)]);
+            sys::debug_write(&l);
+        }
+    }
+    ensure_eq!(failed, 0, "no C socket check failed");
+    ensure_eq!(code, 0, "ctest exits 0");
+    Ok(got)
+}
+
 /// S9 step 6, Q28: a C program using BSD sockets (`ctest sockets`, `libc/tests/c/sockets.c`) over loopback and the stack:
 /// refusals with the right errno, TCP echo of 100,000 bytes through nonblocking calls and `poll`, `select`, a connect in
 /// progress and its `SO_ERROR`, a reset by `SO_LINGER {1,0}`, UDP, and `SO_RCVTIMEO`. Its output goes to the serial log; the
@@ -3166,82 +3250,7 @@ pub fn c_sockets_over_the_stack() -> Outcome {
         configure_static(&mut cfg)?;
         // wait until the stack serves `net`
         let _warm = f.connect(b"net")?;
-        let bi = boot_image_vmo()?;
-        let (off, len) = image_entry(bi, b"bin/ctest")?;
-        let image = rt::spawn::ImageRef {
-            vmo: bi,
-            offset: off,
-            len,
-        };
-        let (out_mine, out_theirs) = socket()?;
-        let svc_view = f.view(b"net")?;
-        let s = crate::startup_of_vecs(
-            vec![b"ctest".to_vec(), b"sockets".to_vec()],
-            // (the harness's scripted DNS server, when this boot has one: T195; without it `getaddrinfo` asks the configured server and the
-            // test takes its EAI_AGAIN branch)
-            host_fixture(1)
-                .map(|p| alloc::format!("RESOLVER=10.0.2.2:{p}").into_bytes())
-                .into_iter()
-                .collect(),
-            vec![(b"/svc".to_vec(), 1)],
-            vec![(Role::Stdout, 0)],
-        );
-        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-        let p = image
-            .spawn(&bytes, &[out_theirs, svc_view.ch])
-            .map_err(|e| {
-                let mut d = Detail::new();
-                let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
-                d
-            })?;
-        let mut got = Vec::new();
-        let mut buf = [0u8; 2048];
-        let limit = sys::clock_get() + 40_000;
-        let mut timed_out = false;
-        loop {
-            if sys::clock_get() >= limit {
-                timed_out = true;
-                sys::process_kill(p, -1);
-                break;
-            }
-            let w = sys::object_wait(
-                out_mine,
-                sig::READABLE | sig::PEER_CLOSED,
-                sys::clock_get() + 500,
-            );
-            if w.status != 0 {
-                continue;
-            }
-            match rt::io::read(out_mine, &mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => got.extend_from_slice(&buf[..n]),
-            }
-        }
-        wait_ended(p, 5000)?;
-        let code = if timed_out {
-            -9999
-        } else {
-            sys::process_exit_code(p).a1 as i64
-        };
-        sys::handle_close(p);
-        sys::handle_close(out_mine);
-        ensure!(
-            code != 99,
-            "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
-        );
-        let mut failed = 0;
-        for line in got.split(|&b| b == b'\n') {
-            if line.starts_with(b"FAIL") {
-                failed += 1;
-            }
-            if code != 0 || line.starts_with(b"FAIL") || line.starts_with(b"sockets:") {
-                let mut l = b"s9: c|".to_vec();
-                l.extend_from_slice(&line[..line.len().min(300)]);
-                sys::debug_write(&l);
-            }
-        }
-        ensure_eq!(failed, 0, "no C socket check failed");
-        ensure_eq!(code, 0, "ctest sockets exits 0");
+        let got = run_ctest_over_the_stack(&mut f, b"sockets")?;
         ensure!(got.windows(8).any(|w| w == b"ok: bind"), "the checks ran");
         // LSC4: the threaded part prints what the host's build of it prints
         let want: &[u8] = include_bytes!("../../libc/tests/c/sockets_threads.expected");
@@ -3299,6 +3308,391 @@ pub fn net_epoll_is_the_hosts_in_a_c_program() -> Outcome {
     })();
     f.close();
     r
+}
+
+/// SKT5 (NET-SPEC 6.6): a UDP endpoint connected to a peer takes only the peer's datagrams. 600 datagrams from a stranger, sent before one from the peer, never
+/// reach it: the peer's is the first it reads, nothing is queued behind it, its `dropped` count is 0 (the strangers were never queued or charged) and the stack
+/// counted them (`udp_filtered`). A datagram queued before the connect stays, and a disconnect hears everyone again.
+pub fn a_stranger_cannot_fill_a_connected_udp_socket() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        const ME: [u8; 4] = [10, 0, 2, 15];
+        let a = net
+            .open_udp(7410, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let b = net
+            .open_udp(7411, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let c = net
+            .open_udp(7412, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        a.connect(Some((ME, 7411))).map_err(|_| msg_at(line!()))?;
+        let q = a.query(false).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(q.remote, (ME, 7411), "Query says who it is connected to");
+        ensure_eq!(q.local.1, 7410, "and what it is bound to");
+        // (the loopback queue holds 1000 datagrams: these all get there)
+        for _ in 0..600 {
+            // (a full channel is waited out: its end is writable again when the stack has read some)
+            loop {
+                match c.send_to(ME, 7410, b"stranger") {
+                    Ok(()) => break,
+                    Err(NetError::Sys(s))
+                        if s == abi::status::Status::ShouldWait.code()
+                            || s == abi::status::Status::Quota.code() =>
+                    {
+                        ensure_eq!(
+                            sys::object_wait(c.channel(), sig::WRITABLE, t(10_000)).status,
+                            0,
+                            "the stack reads the strangers"
+                        );
+                    }
+                    Err(_) => return Err(msg_at(line!())),
+                }
+            }
+        }
+        // (the stack serves each endpoint's channel in its own time: a call on the strangers' channel is answered only after the stack has taken every send
+        // before it, and the loopback queue is in order, so the peer's datagram sent now is behind every stranger's)
+        c.query(false).map_err(|_| msg_at(line!()))?;
+        b.send_to(ME, 7410, b"peer").map_err(|_| msg_at(line!()))?;
+        let d = a.recv(t(10_000)).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            &d.payload[..],
+            b"peer",
+            "the first datagram it reads is the peer's"
+        );
+        ensure_eq!(
+            (d.port, d.dropped),
+            (7411, 0),
+            "nothing was dropped for want of room"
+        );
+        ensure!(
+            matches!(a.try_recv(), Err(NetError::WouldBlock)),
+            "and nothing is queued behind it"
+        );
+        let stats = cfg.stats(t(3000)).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            counter(&stats, "udp_filtered") + counter(&stats, "tcp_loopback_dropped"),
+            600,
+            "the stack counted every stranger's datagram"
+        );
+        ensure_eq!(
+            counter(&stats, "udp_filtered"),
+            600,
+            "none was lost on the way"
+        );
+        // a datagram queued before the connect stays; a disconnect hears everyone
+        a.connect(None).map_err(|_| msg_at(line!()))?;
+        c.send_to(ME, 7410, b"early").map_err(|_| msg_at(line!()))?;
+        let d = a.recv(t(5000)).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            &d.payload[..],
+            b"early",
+            "a disconnected endpoint hears a stranger"
+        );
+        c.send_to(ME, 7410, b"queued")
+            .map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            sys::object_wait(a.channel(), sig::READABLE, t(5000)).status,
+            0,
+            "the datagram is queued before the connect"
+        );
+        a.connect(Some((ME, 7411))).map_err(|_| msg_at(line!()))?;
+        let d = a.recv(t(5000)).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            (&d.payload[..], d.port),
+            (&b"queued"[..], 7412),
+            "a datagram queued before the connect stays"
+        );
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SKT5 (NET-SPEC 6.5, 7.2, OD442 (3)): a datagram to a closed port is refused with a port unreachable, loopback included; for a connected endpoint it is the
+/// endpoint's error. The error bit of its channel goes up, `Query` takes the error once (`CONN_REFUSED`) and lowers the bit, and another holder reads 0.
+/// (The errno at the next call is the C library's: `ctest udp`.)
+pub fn a_send_to_a_closed_port_is_connection_refused_at_the_next_call() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        const ME: [u8; 4] = [10, 0, 2, 15];
+        let a = net.open_udp(0, 0, t(3000)).map_err(|_| msg_at(line!()))?;
+        let bit = proto::net::udp_bits::ERROR;
+        ensure!(!a.error_pending(), "no error before anything is sent");
+        // not connected: the datagram to a closed port draws no error for the endpoint
+        a.send_to(ME, 7499, b"x").map_err(|_| msg_at(line!()))?;
+        let b = net
+            .open_udp(7498, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        b.send_to(
+            ME,
+            a.query(false).map_err(|_| msg_at(line!()))?.local.1,
+            b"marker",
+        )
+        .map_err(|_| msg_at(line!()))?;
+        a.recv(t(5000)).map_err(|_| msg_at(line!()))?;
+        ensure!(
+            !a.error_pending(),
+            "an endpoint that is not connected has no error"
+        );
+        // connected: the refusal is its error
+        a.connect(Some((ME, 7499))).map_err(|_| msg_at(line!()))?;
+        a.send_to(ME, 7499, b"knock").map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            sys::object_wait(a.channel(), bit, t(5000)).status,
+            0,
+            "the error bit comes up (an event, not a poll)"
+        );
+        let first = a.query(true).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            first.error,
+            proto::net::status::CONN_REFUSED,
+            "the error is a refusal"
+        );
+        ensure!(!a.error_pending(), "taking the error lowers the bit");
+        let second = a.query(true).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(second.error, 0, "it is taken once");
+        // a second refusal, left untaken, and a third on top of it: one error, taken once
+        a.send_to(ME, 7499, &[7u8; 1000])
+            .map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            sys::object_wait(a.channel(), bit, t(5000)).status,
+            0,
+            "the bit comes up again"
+        );
+        let third = a.query(true).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            third.error,
+            proto::net::status::CONN_REFUSED,
+            "refused again"
+        );
+        ensure!(
+            !a.error_pending(),
+            "nothing is left up once the error is taken"
+        );
+        let stats = cfg.stats(t(3000)).map_err(|_| msg_at(line!()))?;
+        ensure!(
+            counter(&stats, "icmp_unreachable_sent") >= 3,
+            "the stack sent the port unreachables (loopback included)"
+        );
+        // the datagram of a send is not the endpoint's: a blocked receive is woken by the bit (the wait of the C library)
+        let (obj, mask) = a.recv_wait_with_error();
+        ensure_eq!(obj, a.channel(), "the wait names the endpoint's channel");
+        ensure!(mask & bit != 0, "and the error bit");
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SKT5 (NET-SPEC 6.6, 7.2): `ctest udp` (`libc/tests/c/udp.c`): connected UDP over loopback (the peer's datagrams only, connect again, `AF_UNSPEC`, a datagram
+/// queued before a connect), `MSG_PEEK`, truncation and `MSG_TRUNC`, `ECONNREFUSED` at the next send or receive, `POLLERR` and `SO_ERROR` read once. It prints what a
+/// Linux host prints (`udp.expected`) and exits 0.
+pub fn net_udp_is_the_hosts_in_a_c_program() -> Outcome {
+    const WANT: &[u8] = include_bytes!("../../libc/tests/c/udp.expected");
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"skt5: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let _warm = f.connect(b"net")?;
+        let got = run_ctest_over_the_stack(&mut f, b"udp")?;
+        if got != WANT {
+            for line in got.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                let mut l = b"skt5: c|".to_vec();
+                l.extend_from_slice(&line[..line.len().min(200)]);
+                sys::debug_write(&l);
+            }
+        }
+        ensure!(
+            got == WANT,
+            "ctest udp printed something other than the host (the c| lines)"
+        );
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+// ---------------------------------------------------------------------------------------------------- SKT3
+
+/// `ctest prefork MODE` (`libc/tests/c/prefork.c`) with the network view as `/svc` and the spawn service the shell gives (every `posix_spawn` starts `ctest` again, with the
+/// descriptors the request names, in the program's own job, as `ctest_case_out` does): the program's standard output, which must be the transcript of a Linux host
+/// (`prefork_MODE.expected`) and the exit code 0. The program and everything it made end with the job, which is checked empty.
+fn prefork_over_the_stack(mode: &str, want: &str) -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"skt3: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let _warm = f.connect(b"net")?;
+        let bi = boot_image_vmo()?;
+        let (off, len) = image_entry(bi, b"bin/ctest")?;
+        let image = rt::spawn::ImageRef {
+            vmo: bi,
+            offset: off,
+            len,
+        };
+        let root = root_job()?;
+        let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        let (out_mine, out_theirs) = socket()?;
+        let (spawn_mine, spawn_theirs) = channel()?;
+        let svc_view = f.view(b"net")?;
+        let s = crate::startup_of_vecs(
+            vec![
+                b"ctest".to_vec(),
+                b"prefork".to_vec(),
+                mode.as_bytes().to_vec(),
+            ],
+            vec![],
+            vec![(b"/svc".to_vec(), 1)],
+            vec![(Role::Stdout, 0), (Role::ServiceSpawn, 2)],
+        );
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        let p = image
+            .spawn_in(&bytes, &[out_theirs, svc_view.ch, spawn_theirs], j)
+            .map_err(|e| {
+                let mut d = Detail::new();
+                let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+                d
+            })?;
+        serve_spawns(spawn_mine, image, j, None)?;
+        sys::handle_close(spawn_mine);
+        if let Err(e) = wait_ended(p, 60_000) {
+            sys::process_kill(p, 0);
+            let said = read_to_end(out_mine).unwrap_or_default();
+            return Err(detail(&alloc::format!(
+                "{}; the program had printed {:?}",
+                String::from_utf8_lossy(e.as_bytes()),
+                String::from_utf8_lossy(&said)
+            )));
+        }
+        let code = sys::process_exit_code(p).a1 as i64;
+        sys::handle_close(p);
+        let got = read_to_end(out_mine)?;
+        sys::handle_close(out_mine);
+        let text = String::from_utf8_lossy(&got).into_owned();
+        if text != want || code != 0 {
+            for line in text.lines() {
+                let mut l = b"skt3: c|".to_vec();
+                l.extend_from_slice(&line.as_bytes()[..line.len().min(200)]);
+                sys::debug_write(&l);
+            }
+        }
+        // (the children, the workers and the programs it started were all ended, or end with their job)
+        sys::job_kill(j, 0);
+        job_settled(j, R::Processes, 0)?;
+        sys::handle_close(j);
+        sys::handle_close(root);
+        ensure!(
+            code != 99,
+            "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+        );
+        ensure_eq!(text, want, "ctest prefork printed what the host prints");
+        ensure_eq!(code, 0, "ctest prefork exits 0");
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SKT3: a child finishes its parent's connection. The parent forks a child, writes, and exits first; the child's bytes follow the parent's and its close ends the stream cleanly.
+pub fn a_child_finishes_its_parents_connection() -> Outcome {
+    prefork_over_the_stack(
+        "finish",
+        include_str!("../../libc/tests/c/prefork_finish.expected"),
+    )
+}
+
+/// SKT3: a child that closes or exits leaves the parent's connection alone, with `SO_LINGER {1, 0}` set (only the last close is the reset), and sees the option.
+pub fn a_child_that_exits_leaves_the_parents_connection_alone() -> Outcome {
+    prefork_over_the_stack(
+        "leave",
+        include_str!("../../libc/tests/c/prefork_leave.expected"),
+    )
+}
+
+/// SKT3: a program started by `posix_spawn` serves the listener it inherited, after its starter closed its own copy (the program has no view of `/svc/net`: it makes no new socket).
+pub fn an_exec_ed_program_serves_an_inherited_listener() -> Outcome {
+    prefork_over_the_stack(
+        "serve",
+        include_str!("../../libc/tests/c/prefork_serve.expected"),
+    )
+}
+
+/// SKT3: a program started `inetd`-style, the connection as its 0, 1 and 2: reads, writes, stdio and error output go over it, and the time-outs and the lingering close came with it.
+pub fn an_inetd_style_program_is_served_by_the_connection_at_0_1_and_2() -> Outcome {
+    prefork_over_the_stack(
+        "inetd",
+        include_str!("../../libc/tests/c/prefork_inetd.expected"),
+    )
+}
+
+/// SKT3: a pre-forked echo server: four workers accept from one listener, every one of eight clients is served once.
+pub fn a_pre_forked_echo_server_serves_every_client_once() -> Outcome {
+    prefork_over_the_stack(
+        "echo",
+        include_str!("../../libc/tests/c/prefork_echo.expected"),
+    )
+}
+
+/// SKT3: two processes blocked in `recvfrom` on one datagram socket take one datagram each, and neither spins while the other holds the socket (each made a few system calls, counted
+/// by the C library: a channel end's READABLE counts only what a read can take, NR8).
+pub fn two_processes_receive_from_one_udp_socket_without_spinning() -> Outcome {
+    prefork_over_the_stack(
+        "udp",
+        include_str!("../../libc/tests/c/prefork_udp.expected"),
+    )
+}
+
+/// SKT3: a datagram socket another process connected elsewhere sends, with no address, to the peer it has now, in either direction.
+pub fn a_connected_udp_socket_sends_to_the_peer_another_process_gave_it() -> Outcome {
+    prefork_over_the_stack(
+        "udppeer",
+        include_str!("../../libc/tests/c/prefork_udppeer.expected"),
+    )
+}
+
+/// SKT3: a socket two processes hold costs a call that finds its data or its room no more system calls than a socket one holds (the flags of the shared description are asked only after a would-block).
+pub fn after_a_fork_a_call_that_finds_its_data_makes_no_more_system_calls() -> Outcome {
+    prefork_over_the_stack(
+        "cost",
+        include_str!("../../libc/tests/c/prefork_cost.expected"),
+    )
+}
+
+/// SKT3: a receive blocked here ends with the end of the stream when another process that holds the socket shuts its read half.
+pub fn a_receive_blocked_here_ends_when_another_process_shuts_the_read_half() -> Outcome {
+    prefork_over_the_stack(
+        "shutrd",
+        include_str!("../../libc/tests/c/prefork_shutrd.expected"),
+    )
+}
+
+/// SKT3: a connected datagram socket a started program holds sends with no address to the peer it was connected to (the stack fills it in).
+pub fn a_started_program_sends_on_a_connected_datagram_socket_with_no_address() -> Outcome {
+    prefork_over_the_stack(
+        "udpexec",
+        include_str!("../../libc/tests/c/prefork_udpexec.expected"),
+    )
 }
 
 // ---------------------------------------------------------------------------------------------------- S9 step 7b
@@ -3613,72 +4007,61 @@ fn counter_ns(cycles: u64) -> u64 {
     (u128::from(cycles) * 1_000_000_000 / u128::from(sys::debug_stat(105).max(1))) as u64
 }
 
-/// The next message on `ch`, as the bytes it came in.
-fn raw_message(ch: u64) -> Result<Vec<u8>, Detail> {
-    let w = sys::object_wait(
-        ch,
-        sig::READABLE | sig::PEER_CLOSED,
-        sys::clock_get() + 10_000,
-    );
-    ensure_eq!(w.status, 0, "an answer");
-    let mut buf = alloc::vec![0u8; proto::file::MAX_MESSAGE];
-    let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
-    ensure_eq!(r.status, 0, "read the answer");
-    buf.truncate(r.a1);
-    Ok(buf)
-}
-
-/// One `Accept` of cookie `cookie` posted by hand on a listener's channel: a fresh channel and socket pair whose far ends travel with
-/// the request. Returns the ends the client keeps.
-fn post_accept_by_hand(lch: u64, cookie: u32) -> Result<(u64, u64), Detail> {
+/// One `Accept` called by hand on a listener's channel (SKT2): a fresh channel and socket pair whose far ends travel with the call. Returns the ends the client
+/// keeps, the status the stack answered, and the reply's body.
+fn accept_by_hand(lch: u64) -> Result<(u64, u64, i32, Vec<u8>), Detail> {
     let (cmine, ctheirs) = channel()?;
     let pair = ok(sys::socket_create(), "socket_create")?;
     let (smine, stheirs) = (pair.a1 as u64, pair.a2 as u64);
-    raw_request(
+    let msg = proto::net::encode_accept(0, 0);
+    let mut rep = [0u8; 64];
+    let (n, _) = rt::rpc::call(
         lch,
-        &proto::net::encode_accept(cookie, 0, 0),
+        &msg,
         &[ctheirs, stheirs],
-    )?;
-    Ok((cmine, smine))
+        &mut rep,
+        &mut [],
+        sys::clock_get() + 10_000,
+    )
+    .map_err(|_| msg_at(line!()))?;
+    let Some((status, body)) = proto::net::decode_ep_reply(&rep[..n]) else {
+        return Err(msg_at(line!()));
+    };
+    Ok((cmine, smine, status, body.to_vec()))
 }
 
-/// OD207 (T300): `Connect` and `Accept` are idempotent by their cookie. A client posts an accept, then posts again with the same
-/// cookie (as one that lost the notice would): the stack posts one accept, a peer's connection makes one `Accepted`, the handles of
-/// the repeat are closed, and a repeat after the answer gets the same `Accepted` again without a second accept being posted. A fresh
-/// cookie is a second accept. A repeated `Connect` cookie gets the same `Connected` again, not `AlreadyConnected`.
-pub fn net_stream_cookies() -> Outcome {
-    // (the stack also says `AcceptStarved` on a listener whose peer found no room in the backlog, and `Queued` for each connection that
-    // waits for an accept: neither is what these checks are about)
-    let starved = |m: &[u8]| {
-        matches!(
-            pn::decode_ep_event(m),
-            Some(EpEvent::Notice {
-                code: pn::notice::ACCEPT_STARVED | pn::notice::QUEUED,
-                ..
-            })
-        )
+/// Is the listener's bit up on its channel?
+fn bit_up(lch: u64) -> bool {
+    sys::object_signals(lch).a1 as u32 & proto::net::LISTENER_WAITING != 0
+}
+
+/// A `Connect` called by hand on a stream's endpoint channel with a fresh socket pair: the end the client keeps, and the status the stack answered.
+fn connect_by_hand(ch: u64, dst: [u8; 4], port: u16) -> Result<(u64, i32), Detail> {
+    let sock = ok(sys::socket_create(), "socket_create")?;
+    let (mine, theirs) = (sock.a1 as u64, sock.a2 as u64);
+    let msg = proto::net::encode_connect(dst, port, 0, 0);
+    let mut rep = [0u8; 64];
+    let (n, _) = rt::rpc::call(
+        ch,
+        &msg,
+        &[theirs],
+        &mut rep,
+        &mut [],
+        sys::clock_get() + 10_000,
+    )
+    .map_err(|_| msg_at(line!()))?;
+    let Some((status, _)) = proto::net::decode_ep_reply(&rep[..n]) else {
+        return Err(msg_at(line!()));
     };
-    let message = |ch: u64| -> Result<Vec<u8>, Detail> {
-        loop {
-            let m = raw_message(ch)?;
-            if !starved(&m) {
-                return Ok(m);
-            }
-        }
-    };
-    let quiet = |ch: u64| -> Outcome {
-        loop {
-            let w = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 200);
-            if w.status != 0 {
-                return Ok(());
-            }
-            ensure!(
-                starved(&raw_message(ch)?),
-                "no second notice for one request"
-            );
-        }
-    };
-    use proto::net::{self as pn, EpEvent};
+    Ok((mine, status))
+}
+
+/// SKT2: `Accept` is a call on the listener's channel that carries a fresh channel and socket pair, and takes the oldest waiting connection. With none waiting the
+/// answer is `NONE_WAITING` and the stack closes the halves it was sent; the bit `LISTENER_WAITING` is up exactly while a connection waits (down before the answer that
+/// empties the queue); two callers for one connection get one connection and one `NONE_WAITING`. (`Connect` is a call too: a second one on an established stream or
+/// while connecting is `ALREADY_CONNECTED`, and the stack closes the socket it carried.)
+pub fn net_accept_is_a_call_and_the_bit_says_when() -> Outcome {
+    use proto::net as pn;
     let Some(mut f) = start_full()? else {
         sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
         return Ok(());
@@ -3688,177 +4071,533 @@ pub fn net_stream_cookies() -> Outcome {
         let mut cfg = f.connect(b"net-config")?;
         configure_static(&mut cfg)?;
         let net = f.connect(b"net")?;
-        // a listener with no accepts posted by the library: this test posts them by hand
         let l = net
-            .listen_stream(8100, 0, 0, t(3000))
+            .listen_stream(8100, 4, 0, t(3000))
             .map_err(|_| msg_at(line!()))?;
         let lch = l.channel();
-        let (c1, s1) = post_accept_by_hand(lch, 41)?;
-        // the repeat, while the first is still posted: its handles are closed, nothing is posted
-        let (c2, s2) = post_accept_by_hand(lch, 41)?;
-        for h in [c2, s2] {
+        ensure!(!bit_up(lch), "the bit is down with nothing waiting");
+        // nothing waits: NONE_WAITING, and the halves are closed by the stack
+        let (c0, s0, status, _) = accept_by_hand(lch)?;
+        ensure_eq!(status, pn::status::NONE_WAITING, "nothing waits");
+        for h in [c0, s0] {
             ensure_eq!(
                 sys::object_wait(h, sig::PEER_CLOSED, t(3000)).status,
                 0,
-                "the handles of a repeated accept are closed by the stack"
+                "the halves of an accept that took nothing are closed by the stack"
             );
+            sys::handle_close(h);
         }
-        // one connection from a peer takes the one accept
+        // two arrivals: the bit rises (an event the waiter is woken by) and stays up until the second is taken
         let a = net
             .begin_connect([10, 0, 2, 15], 8100, 0, 0, 0, t(5000))
             .map_err(|_| msg_at(line!()))?;
-        a.finish_connect(t(5000)).map_err(|_| msg_at(line!()))?;
-        let first = message(lch)?;
-        match pn::decode_ep_event(&first) {
-            Some(EpEvent::ConnInfo {
-                code: pn::notice::ACCEPTED,
-                cookie: 41,
-                ..
-            }) => {}
-            _ => return Err(detail("the first notice is Accepted for cookie 41")),
-        }
-        quiet(lch)?;
-        // a second peer finds no accept (the repeat did not post a second one): the stack queues its connection (backlog), and nothing
-        // is accepted for it
         let b = net
             .begin_connect([10, 0, 2, 15], 8100, 0, 0, 0, t(5000))
             .map_err(|_| msg_at(line!()))?;
+        a.finish_connect(t(5000)).map_err(|_| msg_at(line!()))?;
         b.finish_connect(t(5000)).map_err(|_| msg_at(line!()))?;
-        quiet(lch)?;
-        // a repeat after the answer gets the same Accepted again, and its handles are closed
-        let (c3, s3) = post_accept_by_hand(lch, 41)?;
         ensure_eq!(
-            message(lch)?,
-            first,
-            "the repeat after the answer: the same Accepted"
+            sys::object_wait(lch, pn::LISTENER_WAITING, t(5000)).status,
+            0,
+            "a waiting connection raises the bit"
         );
-        for h in [c3, s3] {
-            ensure_eq!(
-                sys::object_wait(h, sig::PEER_CLOSED, t(3000)).status,
-                0,
-                "the handles of the repeat after the answer are closed"
-            );
-        }
-        quiet(lch)?;
-        // control: a fresh cookie is a second accept, and its connection is Accepted once, for that cookie
-        let (c4, s4) = post_accept_by_hand(lch, 42)?;
+        let (c1, s1, status, body) = accept_by_hand(lch)?;
+        ensure_eq!(status, 0, "the first accept takes a connection");
+        let (local, remote) = pn::decode_accept_reply(&body).ok_or_else(|| msg_at(line!()))?;
+        ensure_eq!(local.1, 8100, "the reply names the listener's port");
+        ensure!(remote.1 != 0, "and the peer's");
+        ensure!(bit_up(lch), "one more waits: the bit stays up");
+        let (c2, s2, status, _) = accept_by_hand(lch)?;
+        ensure_eq!(status, 0, "the second accept takes the other");
+        ensure!(!bit_up(lch), "the bit is down once the queue is empty");
+        // two callers for one connection: the first gets it, the second NONE_WAITING
         let d = net
             .begin_connect([10, 0, 2, 15], 8100, 0, 0, 0, t(5000))
             .map_err(|_| msg_at(line!()))?;
-        d.finish_connect(t(8000)).map_err(|_| msg_at(line!()))?;
-        match pn::decode_ep_event(&message(lch)?) {
-            Some(EpEvent::ConnInfo {
-                code: pn::notice::ACCEPTED,
-                cookie: 42,
-                ..
-            }) => {}
-            _ => return Err(detail("control: a fresh cookie is a second accept")),
-        }
-        // (it took the connection that was waiting, `b`'s; `d`'s waits in its turn, and a third accept takes it, so that the cancel below
-        // finds the queue empty)
-        let (c7, s7) = post_accept_by_hand(lch, 43)?;
-        match pn::decode_ep_event(&message(lch)?) {
-            Some(EpEvent::ConnInfo {
-                code: pn::notice::ACCEPTED,
-                cookie: 43,
-                ..
-            }) => {}
-            _ => {
-                return Err(detail(
-                    "the connection that waited is taken by the next accept",
-                ))
-            }
-        }
-        quiet(lch)?;
-        // Connect: a repeated cookie on an established stream gets the same Connected, not AlreadyConnected. (The first Connected was
-        // read by `finish_connect`; the library fixes the cookie at 1.)
-        let sock = ok(sys::socket_create(), "socket_create")?;
-        let (smine, stheirs) = (sock.a1 as u64, sock.a2 as u64);
+        d.finish_connect(t(5000)).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            sys::object_wait(lch, pn::LISTENER_WAITING, t(5000)).status,
+            0,
+            "the bit rises again"
+        );
+        let (c3, s3, st3, _) = accept_by_hand(lch)?;
+        let (c4, s4, st4, _) = accept_by_hand(lch)?;
+        ensure_eq!(
+            (st3, st4),
+            (0, pn::status::NONE_WAITING),
+            "one connection, one taker"
+        );
+        ensure_eq!(
+            sys::object_wait(s4, sig::PEER_CLOSED, t(3000)).status,
+            0,
+            "the late caller's socket is closed by the stack"
+        );
+        // Connect is a call with no cookie: a second Connect on an established stream is ALREADY_CONNECTED, and the stack closes the socket it carried
         let stream_ch = a.channel();
-        let msg = pn::encode_connect(1, [10, 0, 2, 15], 8100, 0, 0);
-        raw_request(stream_ch, &msg, &[stheirs])?;
-        match pn::decode_ep_event(&message(stream_ch)?) {
-            Some(EpEvent::ConnInfo {
-                code: pn::notice::CONNECTED,
-                cookie: 1,
-                ..
-            }) => {}
-            _ => return Err(detail("a repeated Connect cookie: Connected again")),
-        }
+        let (smine, status) = connect_by_hand(stream_ch, [10, 0, 2, 15], 8100)?;
+        ensure_eq!(
+            status,
+            pn::status::ALREADY_CONNECTED,
+            "a second Connect on an established stream"
+        );
         ensure_eq!(
             sys::object_wait(smine, sig::PEER_CLOSED, t(3000)).status,
             0,
-            "the socket of the repeated Connect is closed by the stack"
+            "the socket of the second Connect is closed by the stack"
         );
-        quiet(stream_ch)?;
-        // Connect, repeated while the first is still Connecting (nothing answers at this address): one connection, and the handle of
-        // the repeat is closed; an Abort ends the attempt with exactly one ConnectFailed, and a repeat after that answer (a refused
-        // request, repeated) gets the same ConnectFailed again, not AlreadyConnected or a second attempt.
+        // Connect repeated while the first is still Connecting (nothing answers at this address): ALREADY_CONNECTED, the repeat's socket closed; an Abort ends the
+        // attempt with CONNECT_FAILED on the socket, and a repeat after that is still ALREADY_CONNECTED (the record stays)
         let pending = net
             .begin_connect([10, 0, 2, 77], 9, 0, 0, 0, t(5000))
             .map_err(|_| msg_at(line!()))?;
         let pch = pending.channel();
-        let again = |cookie: u32| -> Result<u64, Detail> {
-            let sock = ok(sys::socket_create(), "socket_create")?;
-            let (mine, theirs) = (sock.a1 as u64, sock.a2 as u64);
-            let msg = pn::encode_connect(cookie, [10, 0, 2, 77], 9, 0, 0);
-            raw_request(pch, &msg, &[theirs])?;
-            Ok(mine)
-        };
-        let m1 = again(1)?;
+        let (m1, status) = connect_by_hand(pch, [10, 0, 2, 77], 9)?;
+        ensure_eq!(
+            status,
+            pn::status::ALREADY_CONNECTED,
+            "a Connect repeated while Connecting"
+        );
         ensure_eq!(
             sys::object_wait(m1, sig::PEER_CLOSED, t(3000)).status,
             0,
             "the socket of a Connect repeated while Connecting is closed"
         );
         raw_request(pch, &pn::encode_abort(), &[])?;
-        let failed = message(pch)?;
-        match pn::decode_ep_event(&failed) {
-            Some(EpEvent::Notice {
-                code: pn::notice::CONNECT_FAILED,
-                cookie: 1,
-                ..
-            }) => {}
-            _ => return Err(detail("an aborted Connect ends with one ConnectFailed")),
-        }
-        quiet(pch)?;
-        let m2 = again(1)?;
         ensure_eq!(
-            message(pch)?,
-            failed,
-            "a repeat after the failure gets the same ConnectFailed again"
+            pending.finish_connect(t(5000)).is_err(),
+            true,
+            "an aborted Connect ends in the bit CONNECT_FAILED"
+        );
+        let (m2, status) = connect_by_hand(pch, [10, 0, 2, 77], 9)?;
+        ensure_eq!(
+            status,
+            pn::status::ALREADY_CONNECTED,
+            "a repeat after the failure"
         );
         ensure_eq!(
             sys::object_wait(m2, sig::PEER_CLOSED, t(3000)).status,
             0,
             "and its socket is closed"
         );
-        quiet(pch)?;
-        // forget-on-cancel: an accept the client cancels (closes its channel) is forgotten, and a new cookie works at once
-        let (c5, s5) = post_accept_by_hand(lch, 50)?;
-        sys::handle_close(c5);
-        sys::handle_close(s5);
-        nap(50)?;
-        let (c6, s6) = post_accept_by_hand(lch, 51)?;
-        let e = net
-            .begin_connect([10, 0, 2, 15], 8100, 0, 0, 0, t(5000))
-            .map_err(|_| msg_at(line!()))?;
-        e.finish_connect(t(8000)).map_err(|_| msg_at(line!()))?;
-        match pn::decode_ep_event(&message(lch)?) {
-            Some(EpEvent::ConnInfo {
-                code: pn::notice::ACCEPTED,
-                cookie: 51,
-                ..
-            }) => {}
-            _ => return Err(detail("after a cancel, a new cookie is accepted")),
-        }
-        for h in [c6, s6, m1, m2] {
-            sys::handle_close(h);
-        }
-        for h in [c1, s1, c4, s4, c7, s7, smine] {
+        for h in [c1, s1, c2, s2, c3, s3, c4, s4, smine, m1, m2] {
             sys::handle_close(h);
         }
         drop(l);
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SKT2: a listener waits for the bit and nothing else. With nothing waiting `try_accept` is `WouldBlock` and `accept_wait` is the bit (a wait on it times out
+/// and makes no call to the stack); a connection raises it and `accept` takes it; a connection arriving while the caller is not looking is still there. 300
+/// connections queued at once are each accepted exactly once, in turn (the remote ports are all distinct), and the bit is down at the end.
+pub fn a_listener_waits_for_the_bit_and_nothing_else() -> Outcome {
+    const N: usize = 300;
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        let l = net
+            .listen_stream_with(8101, N, 0, (4096, 4096), t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        ensure!(
+            matches!(l.try_accept(), Err(rt::net::NetError::WouldBlock)),
+            "nothing waits"
+        );
+        let (obj, mask) = l.accept_wait();
+        ensure!(
+            sys::object_wait(obj, mask, t(200)).status != 0,
+            "a wait on the bit times out with nothing waiting"
+        );
+        let mut peers = Vec::new();
+        for i in 0..N {
+            let p = net
+                .begin_connect([10, 0, 2, 15], 8101, 0, 4096, 4096, t(10_000))
+                .map_err(|e| detail(&alloc::format!("peer {i}: begin_connect {e:?}")))?;
+            peers.push(p);
+        }
+        for (i, p) in peers.iter().enumerate() {
+            p.finish_connect(t(30_000))
+                .map_err(|e| detail(&alloc::format!("peer {i}: finish_connect {e:?}")))?;
+        }
+        let mut seen = alloc::collections::BTreeSet::new();
+        let mut held = Vec::new();
+        for _ in 0..N {
+            let s = l.accept(t(10_000)).map_err(|_| msg_at(line!()))?;
+            let remote = s.remote().ok_or_else(|| msg_at(line!()))?;
+            ensure!(seen.insert(remote), "a connection was accepted twice");
+            held.push(s);
+        }
+        ensure_eq!(seen.len(), N, "every queued connection was accepted once");
+        ensure_eq!(
+            l.accept_calls() as usize,
+            N,
+            "one call for each connection: the bit is looked at first, and a call is made only when it is up and nobody else takes the connection"
+        );
+        ensure!(!l.is_waiting(), "the bit is down when the queue is empty");
+        ensure!(
+            matches!(l.try_accept(), Err(rt::net::NetError::WouldBlock)),
+            "and nothing more waits"
+        );
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SKT2: four processes block on one listener (each holds a duplicate of its channel) while a client makes 1,000 connections in waves of 50, each writing its own
+/// number. Every connection is accepted once and none is lost: the four processes' counts add up to 1,000 and their sums of the numbers to the sum of 0 to 999. One
+/// arrival raises a bit that every blocked process sees (the recorded exception to "no wake-all"), so a later one may make a pair and be told `NONE_WAITING`:
+/// the calls made are at most four for each connection.
+pub fn four_processes_accept_from_one_listener_and_lose_none() -> Outcome {
+    const N: u32 = 1000;
+    const WAVE: u32 = 50;
+    const ROUND: u32 = 200;
+    const PROCS: usize = 4;
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        let l = net
+            .listen_stream_with(8103, N as usize, 0, (4096, 4096), t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let mut hands = Vec::new();
+        for _ in 0..PROCS {
+            let h = stream_proto::Hand::start_as(0, 174)?;
+            let dup = ok(
+                sys::handle_duplicate(l.channel(), rt::abi::rights::Rights::SAME.0),
+                "duplicate the listener's channel",
+            )?
+            .a1 as u64;
+            h.send_data(b'L', &l.port.to_le_bytes(), Some(dup))?;
+            ensure_eq!(h.reply_within(5000)?.status, 0, "the holder was made");
+            hands.push(h);
+        }
+        // Five rounds of 200 connections: in each the four processes accept until 1.5 s pass with nothing to accept, while this process keeps its clients open
+        // (a client that closes the moment it has written is another matter: its connection was seen reset in the queue before anyone accepted it, under
+        // this load; the clients here close after the accepters have taken everything).
+        let (mut count, mut sum) = (0u32, 0u32);
+        let mut calls = 0i64;
+        let mut taken = [0u8; 128];
+        for round in 0..N / ROUND {
+            for h in &hands {
+                h.send_data(b'R', &1500u16.to_le_bytes(), None)?;
+            }
+            let mut clients = Vec::new();
+            let mut next = round * ROUND;
+            while next < (round + 1) * ROUND {
+                let mut wave = Vec::new();
+                for _ in 0..WAVE {
+                    let p = net
+                        .begin_connect([10, 0, 2, 15], 8103, 0, 4096, 4096, t(30_000))
+                        .map_err(|e| detail(&alloc::format!("begin_connect {e:?}")))?;
+                    wave.push((next, p));
+                    next += 1;
+                }
+                for (id, p) in &wave {
+                    p.finish_connect(t(30_000))
+                        .map_err(|e| detail(&alloc::format!("connection {id}: {e:?}")))?;
+                    p.write_all(&id.to_le_bytes(), t(30_000))
+                        .map_err(|e| detail(&alloc::format!("connection {id}: write {e:?}")))?;
+                }
+                clients.extend(wave);
+            }
+            calls = 0;
+            for (i, h) in hands.iter().enumerate() {
+                let rep = h.reply_within(60_000)?;
+                println!(
+                    "four accepters: round {round}: process {i} took {} connections, {} calls so far",
+                    rep.a & 0xffff,
+                    rep.status
+                );
+                ensure_eq!(rep.a >> 16, 0, "every connection taken was read");
+                count += rep.a & 0xffff;
+                calls += i64::from(rep.status);
+                sum = sum.wrapping_add(rep.c);
+                // (the numbers it took, as a bit for each: what is missing at the end is named)
+                let w = sys::object_wait(h.ch, sig::READABLE, t(10_000));
+                ensure_eq!(w.status, 0, "the holder's list of numbers");
+                let mut b = [0u8; 129];
+                let r = sys::channel_read(h.ch, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+                ensure_eq!((r.status, r.a1), (0, 129), "the list is 129 bytes");
+                for (k, byte) in b[1..].iter().enumerate() {
+                    taken[k] |= *byte;
+                }
+            }
+            drop(clients);
+        }
+        let missing: Vec<u32> = (0..N)
+            .filter(|&n| taken[n as usize / 8] & (1 << (n % 8)) == 0)
+            .collect();
+        println!("four accepters: missing {missing:?}");
+        ensure_eq!(count, N, "every connection was accepted, and none twice");
+        ensure_eq!(
+            sum,
+            (0..N).fold(0u32, |a, b| a.wrapping_add(b)),
+            "each connection was served once: the numbers add up"
+        );
+        ensure!(
+            calls <= 4 * i64::from(N),
+            "at most four calls for each connection"
+        );
+        for h in hands {
+            h.finish();
+        }
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SKT3 (a defect found in SKT2's review): the same four processes and one listener, but each of the 1,000 clients writes its number and closes at once (a wave of
+/// 50 is dropped as soon as the next is wanted). Every connection is taken once and its number read, with the client's FIN behind the number: none is reset in the
+/// queue. `netd_counter` 40 (`rst_sent`) and 43 (`orphan_reset`) are printed.
+pub fn four_processes_accept_connections_whose_clients_wrote_and_closed() -> Outcome {
+    const N: u32 = 1000;
+    const WAVE: u32 = 50;
+    const PROCS: usize = 4;
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        let l = net
+            .listen_stream_with(8106, N as usize, 0, (4096, 4096), t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let mut hands = Vec::new();
+        for _ in 0..PROCS {
+            let h = stream_proto::Hand::start_as(0, 174)?;
+            let dup = ok(
+                sys::handle_duplicate(l.channel(), rt::abi::rights::Rights::SAME.0),
+                "duplicate the listener's channel",
+            )?
+            .a1 as u64;
+            h.send_data(b'L', &l.port.to_le_bytes(), Some(dup))?;
+            ensure_eq!(h.reply_within(5000)?.status, 0, "the holder was made");
+            hands.push(h);
+        }
+        // (they run until 3 s pass with nothing to accept)
+        for h in &hands {
+            h.send_data(b'R', &3000u16.to_le_bytes(), None)?;
+        }
+        let mut next = 0u32;
+        while next < N {
+            let mut wave = Vec::new();
+            for _ in 0..WAVE.min(N - next) {
+                let p = net
+                    .begin_connect([10, 0, 2, 15], 8106, 0, 4096, 4096, t(30_000))
+                    .map_err(|e| detail(&alloc::format!("begin_connect {e:?}")))?;
+                wave.push((next, p));
+                next += 1;
+            }
+            for (id, p) in &wave {
+                p.finish_connect(t(30_000))
+                    .map_err(|e| detail(&alloc::format!("connection {id}: {e:?}")))?;
+                p.write_all(&id.to_le_bytes(), t(30_000))
+                    .map_err(|e| detail(&alloc::format!("connection {id}: write {e:?}")))?;
+            }
+            // (each client closes now, with its number sent: its FIN follows the data)
+            drop(wave);
+        }
+        let (mut count, mut unreadable, mut sum) = (0u32, 0u32, 0u32);
+        let mut taken = [0u8; 128];
+        for (i, h) in hands.iter().enumerate() {
+            let rep = h.reply_within(120_000)?;
+            println!(
+                "closing clients: process {i} took {} connections ({} accepted and then unreadable) in {} calls",
+                rep.a & 0xffff,
+                rep.a >> 16,
+                rep.status
+            );
+            count += rep.a & 0xffff;
+            unreadable += rep.a >> 16;
+            sum = sum.wrapping_add(rep.c);
+            let w = sys::object_wait(h.ch, sig::READABLE, t(10_000));
+            ensure_eq!(w.status, 0, "the holder's list of numbers");
+            let mut b = [0u8; 129];
+            let r = sys::channel_read(h.ch, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+            ensure_eq!((r.status, r.a1), (0, 129), "the list is 129 bytes");
+            for (k, byte) in b[1..].iter().enumerate() {
+                taken[k] |= *byte;
+            }
+        }
+        for (id, what) in [
+            (40u16, "rst_sent"),
+            (42, "listen_overflow"),
+            (43, "orphan_reset"),
+            (54, "no_memory"),
+        ] {
+            println!(
+                "closing clients: netd {what} = {}",
+                netd_counter(&mut cfg, id)?
+            );
+        }
+        let missing: Vec<u32> = (0..N)
+            .filter(|&n| taken[n as usize / 8] & (1 << (n % 8)) == 0)
+            .collect();
+        println!("closing clients: missing {missing:?}");
+        ensure_eq!(unreadable, 0, "no connection was reset in the queue");
+        ensure_eq!(count, N, "every connection was accepted, and none twice");
+        ensure_eq!(
+            sum,
+            (0..N).fold(0u32, |a, b| a.wrapping_add(b)),
+            "each connection was served once: the numbers add up"
+        );
+        for h in hands {
+            h.finish();
+        }
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SKT2 (OD442 (5)): a connection is matched with an accept whose caller is then found gone (the stack is started with `FAULT=caller-gone`, which takes the first
+/// answer to have found no caller; the call itself was answered, and its halves are closed by the stack). The connection is put back as it was: the bit is up, the
+/// pool's use is what it was before the match (the charges came back in the order that has room for them), and the next accept takes the connection and the data
+/// it had received.
+pub fn an_accepter_that_dies_after_the_match_loses_no_connection() -> Outcome {
+    gone_or_refused(b"caller-gone", 8104, 0)
+}
+
+/// SKT2 (OD442 (1)): an accept the stack refuses (`FAULT=refuse-accept` asks the first match to charge the caller more than any pool holds, so the ledger refuses it
+/// for real) is `NO_BUFFERS`, closes the halves it carried and leaves the connection waiting at the head with the bit up and the pool's use as it was; the next
+/// accept takes the connection and its data.
+pub fn a_refused_accept_leaves_the_connection_waiting() -> Outcome {
+    gone_or_refused(b"refuse-accept", 8105, proto::net::status::NO_BUFFERS)
+}
+
+/// The two tests above: `status` is what the first accept is answered (0: the call was answered and the stack found its caller gone after).
+fn gone_or_refused(fault: &[u8], port: u16, status: i32) -> Outcome {
+    use proto::net as pn;
+    let Some(mut f) = start_full_opts(false, Some(fault))? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        let l = net
+            .listen_stream(port, 4, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let lch = l.channel();
+        let c = net
+            .connect_stream([10, 0, 2, 15], port, 0, 0, 0, t(5000))
+            .map_err(|_| msg_at(line!()))?;
+        c.write_all(b"hello", t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            sys::object_wait(lch, pn::LISTENER_WAITING, t(5000)).status,
+            0,
+            "the connection waits"
+        );
+        // (what the data and its acknowledgement hold has settled, and the figure is read once before to settle the stack's own answer to the question)
+        let _ = netd_counter(&mut cfg, pn::netd_stat::POOL_USED)?;
+        nap(300)?;
+        let before = netd_counter(&mut cfg, pn::netd_stat::POOL_USED)?;
+        let (c1, s1, got, _) = accept_by_hand(lch)?;
+        ensure_eq!(got, status, "the first accept's answer");
+        for h in [c1, s1] {
+            ensure_eq!(
+                sys::object_wait(h, sig::PEER_CLOSED, t(3000)).status,
+                0,
+                "the halves the call carried are closed by the stack"
+            );
+            sys::handle_close(h);
+        }
+        ensure_eq!(
+            sys::object_wait(lch, pn::LISTENER_WAITING, t(5000)).status,
+            0,
+            "the bit is up: the connection still waits"
+        );
+        nap(300)?;
+        let after = netd_counter(&mut cfg, pn::netd_stat::POOL_USED)?;
+        println!("pool use before the match {before}, after the put-back {after}");
+        ensure_eq!(
+            after,
+            before,
+            "the pool's use is what it was before the match"
+        );
+        let s = l.accept(t(5000)).map_err(|_| msg_at(line!()))?;
+        let mut buf = [0u8; 5];
+        let mut n = 0;
+        while n < 5 {
+            n += s
+                .read(&mut buf[n..], t(5000))
+                .map_err(|_| msg_at(line!()))?;
+        }
+        ensure_eq!(
+            &buf,
+            b"hello",
+            "the next accept took the connection and its data"
+        );
+        ensure!(!l.is_waiting(), "and the bit is down after it");
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SKT2 (OD442): an edge-triggered binding on the listener hears every arrival, also one that comes while the bit is already up: each arrival sets the bit again.
+pub fn an_edge_triggered_listener_hears_every_arrival() -> Outcome {
+    use proto::net as pn;
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        let l = net
+            .listen_stream(8111, 4, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let port = ok(sys::port_create(), "port_create")?.a1 as u64;
+        let b = sys::port_bind_flags(
+            port,
+            l.channel(),
+            pn::LISTENER_WAITING,
+            5,
+            rt::abi::port_flags::EDGE,
+        );
+        ensure_eq!(b.status, 0, "bind the listener's bit, edge-triggered");
+        ensure!(
+            sys::port_wait(port, t(200)).status != 0,
+            "nothing is reported with nothing waiting"
+        );
+        let mut peers = Vec::new();
+        for _ in 0..3 {
+            let p = net
+                .begin_connect([10, 0, 2, 15], 8111, 0, 0, 0, t(5000))
+                .map_err(|_| msg_at(line!()))?;
+            p.finish_connect(t(5000)).map_err(|_| msg_at(line!()))?;
+            // (the first arrival raises the bit; each later one finds it up and must still be heard)
+            ensure_eq!(
+                sys::port_wait(port, t(5000)).status,
+                0,
+                "an arrival is reported, whether or not the bit was up"
+            );
+            peers.push(p);
+        }
+        sys::handle_close(port);
         Ok(())
     })();
     f.close();
@@ -4052,207 +4791,6 @@ pub fn net_dropped_streams_give_their_reservations_back() -> Outcome {
     r
 }
 
-/// The notices a test skips on a listener's channel: what the stack says about the queue, not about an accept.
-fn queue_notice(m: &[u8]) -> bool {
-    use proto::net::{self as pn, EpEvent};
-    matches!(
-        pn::decode_ep_event(m),
-        Some(EpEvent::Notice {
-            code: pn::notice::ACCEPT_STARVED | pn::notice::QUEUED,
-            ..
-        })
-    )
-}
-
-/// The next message on `ch` that is not a queue notice (it waits for one, with the test's own deadline as the only backstop).
-fn next_answer(ch: u64) -> Result<Vec<u8>, Detail> {
-    loop {
-        let m = raw_message(ch)?;
-        if !queue_notice(&m) {
-            return Ok(m);
-        }
-    }
-}
-
-/// NLIM3: the `ROOM` flow. With the pool full a posted accept is refused NO_BUFFERS and nothing more is said while it is full; when room
-/// comes back the listener is told once (`ROOM`), by an event the waiting client is woken for (no tick, no poll); a post made then is
-/// served and the connection is accepted.
-pub fn net_listener_is_told_when_room_returns() -> Outcome {
-    use proto::net::{self as pn, EpEvent};
-    let Some(mut f) = start_full_small(SMALL_NETD_PAGES)? else {
-        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
-        return Ok(());
-    };
-    let r = (|| -> Outcome {
-        let t = |n: u64| sys::clock_get() + n;
-        let mut cfg = f.connect(b"net-config")?;
-        configure_static(&mut cfg)?;
-        let net = f.connect(b"net")?;
-        let filler = f.connect(b"net")?;
-        // a listener with no accept posted by the library
-        let l = net
-            .listen_stream(8110, 0, 0, t(3000))
-            .map_err(|_| msg_at(line!()))?;
-        let lch = l.channel();
-        // the pool is filled with endpoints until a client is refused
-        let mut held = Vec::new();
-        loop {
-            match filler.open_udp(0, 0, t(3000)) {
-                Ok(u) => held.push(u),
-                Err(e) => {
-                    ensure_eq!(e, Stack(pn::status::NO_BUFFERS), "the pool is full");
-                    break;
-                }
-            }
-            ensure!(held.len() <= 6000, "no limit was enforced");
-        }
-        // an accept is refused for want of memory, and the refusal is the answer to its cookie
-        let (c1, s1) = post_accept_by_hand(lch, 51)?;
-        match pn::decode_ep_event(&next_answer(lch)?) {
-            Some(EpEvent::Notice {
-                code: pn::notice::CONNECT_FAILED,
-                cookie: 51,
-                detail,
-            }) => ensure_eq!(
-                detail,
-                pn::status::NO_BUFFERS as u32,
-                "refused for the pool"
-            ),
-            _ => return Err(detail("a refused post is answered CONNECT_FAILED")),
-        }
-        for h in [c1, s1] {
-            sys::handle_close(h);
-        }
-        // while the pool is full nothing is said (no ROOM): the channel stays empty after the refusal was read
-        ensure!(
-            sys::object_signals(lch).a1 as u32 & sig::READABLE == 0,
-            "no ROOM while the pool is full"
-        );
-        // room returns: the clients' endpoints close, and the waiter is woken by the one event
-        held.clear();
-        let w = sys::object_wait(lch, sig::READABLE, t(10_000));
-        ensure_eq!(w.status, 0, "ROOM wakes the waiting listener");
-        match pn::decode_ep_event(&raw_message(lch)?) {
-            Some(EpEvent::Notice {
-                code: pn::notice::ROOM,
-                ..
-            }) => {}
-            _ => return Err(detail("the wake is the ROOM notice")),
-        }
-        // (told once: nothing else follows)
-        ensure!(
-            sys::object_wait(lch, sig::READABLE, t(300)).status != 0,
-            "told exactly once"
-        );
-        // the post made now is served: a peer's connection is accepted for its cookie
-        let (c2, s2) = post_accept_by_hand(lch, 52)?;
-        let peer = net
-            .begin_connect([10, 0, 2, 15], 8110, 0, 0, 0, t(5000))
-            .map_err(|_| msg_at(line!()))?;
-        peer.finish_connect(t(8000)).map_err(|_| msg_at(line!()))?;
-        match pn::decode_ep_event(&next_answer(lch)?) {
-            Some(EpEvent::ConnInfo {
-                code: pn::notice::ACCEPTED,
-                cookie: 52,
-                ..
-            }) => {}
-            _ => return Err(detail("the post after ROOM is accepted")),
-        }
-        for h in [c2, s2] {
-            sys::handle_close(h);
-        }
-        Ok(())
-    })();
-    f.close();
-    r
-}
-
-/// NLIM3: more connections queue than the listener's channel has room for notices (`QUEUED` is a datagram: dropped when the channel is
-/// full, and a full channel is readable already). The channel is given the least capacity a channel may have, and `N` connections are
-/// queued with the least buffers; every one of them is then accepted, in turn, each answer arriving although the channel was full of
-/// notices when its post was made, and the listener is still open at the end.
-pub fn net_queued_notices_never_crowd_out_an_answer() -> Outcome {
-    use proto::net::{self as pn, EpEvent};
-    // (the capacity floor holds on the order of a hundred of these notices: well over it is queued)
-    const N: usize = 300;
-    let Some(mut f) = start_full()? else {
-        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
-        return Ok(());
-    };
-    let r = (|| -> Outcome {
-        let t = |n: u64| sys::clock_get() + n;
-        let mut cfg = f.connect(b"net-config")?;
-        configure_static(&mut cfg)?;
-        let net = f.connect(b"net")?;
-        let l = net
-            .listen_stream_with(8111, N, 0, (4096, 4096), t(3000))
-            .map_err(|_| msg_at(line!()))?;
-        let lch = l.channel();
-        // the channel the notices go to is made as small as it may be: the first capacity the kernel takes, going up from one message
-        let mut cap = rt::abi::limits::MAX_MSG_BYTES as u64;
-        while sys::channel_set_capacity(lch, cap).status != 0 {
-            cap += 256;
-            ensure!(cap <= 212_992, "the channel takes a capacity");
-        }
-        let mut peers = Vec::new();
-        for i in 0..N {
-            let p = net
-                .begin_connect([10, 0, 2, 15], 8111, 0, 4096, 4096, t(10_000))
-                .map_err(|e| detail(&alloc::format!("peer {i}: begin_connect {e:?}")))?;
-            peers.push(p);
-        }
-        for (i, p) in peers.iter().enumerate() {
-            p.finish_connect(t(30_000))
-                .map_err(|e| detail(&alloc::format!("peer {i}: finish_connect {e:?}")))?;
-        }
-        // every queued connection is accepted: the first by the post the library made when it listened, the others by the posts made now
-        let mut seen = alloc::collections::BTreeSet::new();
-        for k in 0..N as u32 {
-            let cookie = 1000 + k;
-            let hs = if k == 0 {
-                None
-            } else {
-                let (cmine, ctheirs) = channel()?;
-                let pair = ok(sys::socket_create(), "socket_create")?;
-                let (smine, stheirs) = (pair.a1 as u64, pair.a2 as u64);
-                raw_request(
-                    lch,
-                    &pn::encode_accept(cookie, 4096, 4096),
-                    &[ctheirs, stheirs],
-                )?;
-                Some((cmine, smine))
-            };
-            match pn::decode_ep_event(&next_answer(lch)?) {
-                Some(EpEvent::ConnInfo {
-                    code: pn::notice::ACCEPTED,
-                    cookie: got,
-                    ..
-                }) => {
-                    ensure!(
-                        k == 0 || got == cookie,
-                        "the answer is for the post just made"
-                    );
-                    seen.insert(got);
-                }
-                _ => return Err(detail("every post is answered ACCEPTED")),
-            }
-            if let Some((c, s)) = hs {
-                for h in [c, s] {
-                    sys::handle_close(h);
-                }
-            }
-        }
-        ensure_eq!(seen.len(), N, "every queued connection was accepted");
-        ensure!(
-            sys::object_signals(lch).a1 as u32 & sig::PEER_CLOSED == 0,
-            "the listener was not closed by a held answer"
-        );
-        Ok(())
-    })();
-    f.close();
-    r
-}
-
 /// NR15: a client of the stack whose socket pair was made by `hand` (a process of a job with a small IPC quota): the bytes queued toward the
 /// client are charged to the hand's job, whoever reads them, and the hand reads them when told (`'Q'`: it folds what it reads into a hash).
 /// `Connect` goes to `port` on this machine; the endpoint channel (its notices) is returned.
@@ -4279,11 +4817,22 @@ fn hand_connect(net: &rt::net::Net, hand: &stream_proto::Hand, port: u16) -> Res
         )
         .map_err(|_| msg_at(line!()))?;
     ensure_eq!(status, pn::status::OK, "the endpoint is opened");
-    raw_request(
+    let msg = pn::encode_connect([10, 0, 2, 15], port, 0, 0);
+    let mut rep = [0u8; 64];
+    let (n, _) = rt::rpc::call(
         mine,
-        &pn::encode_connect(1, [10, 0, 2, 15], port, 0, 0),
+        &msg,
         &[end],
-    )?;
+        &mut rep,
+        &mut [],
+        sys::clock_get() + 5000,
+    )
+    .map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        pn::decode_ep_reply(&rep[..n]).map(|r| r.0),
+        Some(pn::status::OK),
+        "the connect started"
+    );
     Ok(mine)
 }
 
@@ -4329,7 +4878,7 @@ pub fn net_a_stream_at_its_clients_quota_resumes_when_the_client_reads() -> Outc
         loop {
             match s.try_write(&data[sent..(sent + 4096).min(TOTAL)]) {
                 Ok(n) => sent += n,
-                Err(NetError::TimedOut) => {
+                Err(NetError::WouldBlock) => {
                     if sys::object_wait(s.socket(), sig::WRITABLE, t(500)).status != 0 {
                         break;
                     }
@@ -4362,7 +4911,7 @@ pub fn net_a_stream_at_its_clients_quota_resumes_when_the_client_reads() -> Outc
             if sent < TOTAL {
                 match s.try_write(&data[sent..(sent + 16384).min(TOTAL)]) {
                     Ok(n) => sent += n,
-                    Err(NetError::TimedOut) => {}
+                    Err(NetError::WouldBlock) => {}
                     Err(e) => return Err(detail(&format!("write after the reads: {e:?}"))),
                 }
             }
@@ -4453,6 +5002,647 @@ pub fn net_a_client_at_a_spent_limit_keeps_its_stream() -> Outcome {
         hand.finish();
         sys::handle_close(poor);
         sys::handle_close(root);
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+// ---- SKT1: a connection's state is bits on its socket and a record in the stack (S9-SPEC 2026-12-20, item 3 and following) ----
+
+/// A thread's own copy of a handle to a connection, for the tests below: the stream is boxed, the thread reads through the pointer and ends with the answer.
+static SKT_STREAM: AtomicU64 = AtomicU64::new(0);
+/// What the thread's read said: 0 not yet, 1 end of stream, 2 a reset (`Stack(CONN_RESET)`), 3 data, 4 anything else.
+static SKT_READ: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn skt_blocked_reader(_: usize) -> ! {
+    // SAFETY: the pointer is of a boxed `Stream` that the test frees only after this thread has ended.
+    let s = unsafe { &*(SKT_STREAM.load(Ordering::SeqCst) as *const rt::net::Stream) };
+    let mut b = [0u8; 16];
+    let said = match s.read(&mut b, u64::MAX) {
+        Ok(0) => 1,
+        Err(Stack(proto::net::status::CONN_RESET)) => 2,
+        Ok(_) => 3,
+        Err(_) => 4,
+    };
+    SKT_READ.store(said, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// A reset is a bit on the socket that every holder sees (SKT1): a thread blocked in a read on one handle, this thread on a second handle of the same
+/// connection, and a third look at the stack's record (`Query`) all say reset; none of them says end of file, and a read repeated after the first is the same
+/// (the bit is a level, never cleared).
+pub fn two_threads_and_two_handles_see_one_reset() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        let (c, s, _l) = pair(&mut net, 7300)?;
+        let c2 = c.duplicate().map_err(|_| msg_at(line!()))?;
+        let boxed = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(c2));
+        SKT_STREAM.store(boxed as u64, Ordering::SeqCst);
+        SKT_READ.store(0, Ordering::SeqCst);
+        let th = new_thread(skt_blocked_reader, 0)?;
+        nap_ticks(100);
+        ensure_eq!(
+            SKT_READ.load(Ordering::SeqCst),
+            0,
+            "the reader is blocked, with nothing to read"
+        );
+        ensure!(!c.was_reset(), "no reset yet");
+        s.abort();
+        let w = sys::object_wait(th, sig::TERMINATED, t(5000));
+        ensure_eq!(w.status, 0, "the blocked reader ended");
+        ensure_eq!(
+            SKT_READ.load(Ordering::SeqCst),
+            2,
+            "the other thread's read, on the other handle, ends with a reset"
+        );
+        let mut b = [0u8; 8];
+        for _ in 0..2 {
+            ensure_eq!(
+                c.read(&mut b, t(2000)).err(),
+                Some(Stack(proto::net::status::CONN_RESET)),
+                "this handle's read is a reset, and a read again is the same"
+            );
+        }
+        ensure!(c.was_reset(), "the RESET bit is up on this handle");
+        // SAFETY: the box made above; its reader has ended.
+        let c2 = unsafe { alloc::boxed::Box::from_raw(boxed) };
+        ensure!(c2.was_reset(), "and on the other handle");
+        let q = c.query(false).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            q.state,
+            proto::net::query_state::OVER,
+            "the stack's record says the connection is over"
+        );
+        sys::handle_close(th);
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// Read `s` until the stream ends: the bytes it gave, and whether the end was clean.
+fn read_to_the_end(s: &rt::net::Stream, deadline: u64) -> Result<(usize, bool), Detail> {
+    let mut got = 0;
+    let mut b = [0u8; 512];
+    loop {
+        match s.read(&mut b, deadline) {
+            Ok(0) => return Ok((got, true)),
+            Ok(n) => got += n,
+            Err(Stack(proto::net::status::CONN_RESET)) => return Ok((got, false)),
+            Err(_) => return Err(msg_at(line!())),
+        }
+    }
+}
+
+/// The clean end of a stream is never taken for a reset (SKT1: the stack sets the bit FIN before it shuts the socket, and the reader takes the end of
+/// the stream as clean only with the bit): 1,000 connections over loopback, each ending in a different way (a shutdown, a close, with the data written
+/// just before), every one read to a clean end; and, when the harness has its HTTP server, eight of the host's own, ended by the host (behind the lossy
+/// relay in a lossy boot: the FIN is retransmitted, reordered and duplicated, and is still never a reset).
+pub fn a_clean_end_is_never_taken_for_a_reset() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        let l = net
+            .listen_stream(7301, 4, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        for i in 0..1000usize {
+            let c = net
+                .connect_stream([10, 0, 2, 15], 7301, 0, 0, 0, t(10_000))
+                .map_err(|_| msg_at(line!()))?;
+            let s = l.accept(t(10_000)).map_err(|_| msg_at(line!()))?;
+            let data = [pattern(5, i); 256];
+            let n = 1 + (i % 7) * 37;
+            s.write_all(&data[..n], t(5000))
+                .map_err(|_| msg_at(line!()))?;
+            if i % 2 == 0 {
+                s.shutdown_write();
+                drop(s);
+            } else {
+                drop(s);
+            }
+            let (got, clean) = read_to_the_end(&c, t(10_000))?;
+            ensure!(
+                clean,
+                "connection {i}: the end of the stream was taken for a reset"
+            );
+            ensure_eq!(got, n, "connection {i}: every byte, then the end");
+            ensure!(!c.was_reset(), "connection {i}: no RESET bit");
+        }
+        drop(l);
+        if let Some(port) = host_fixture(2) {
+            for i in 0..8 {
+                let c = match net.connect_stream([10, 0, 2, 2], port, 0, 0, 0, t(15_000)) {
+                    Ok(c) => c,
+                    Err(_) => return Err(msg_at(line!())),
+                };
+                c.write_all(b"GET /nosuch HTTP/1.0\r\n\r\n", t(10_000))
+                    .map_err(|_| msg_at(line!()))?;
+                let (got, clean) = read_to_the_end(&c, t(30_000))?;
+                ensure!(got > 0, "host fetch {i}: an answer came");
+                ensure!(
+                    clean,
+                    "host fetch {i}: the host's FIN was taken for a reset"
+                );
+            }
+        }
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// `SO_ERROR` is taken once, in the stack, for every holder (SKT1): a connect to a closed port ends in the bit CONNECT_FAILED; the first holder to ask for the
+/// error (taking it) gets the stack's reason, the second holder gets none, and asking without taking changes nothing.
+pub fn so_error_is_taken_once() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        let c = net
+            .begin_connect([10, 0, 2, 15], 7399, 0, 0, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let c2 = c.duplicate().map_err(|_| msg_at(line!()))?;
+        let (obj, mask) = c.connect_wait();
+        ensure_eq!(
+            sys::object_wait(obj, mask, t(5000)).status,
+            0,
+            "the connect has an outcome"
+        );
+        ensure_eq!(c.link(), rt::net::Link::Failed, "the bit says it failed");
+        let peek = c.query(false).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            peek.error,
+            proto::net::status::CONN_REFUSED,
+            "looking at the error does not take it"
+        );
+        let first = c2.query(true).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            first.error,
+            proto::net::status::CONN_REFUSED,
+            "the first holder to take it gets the refusal"
+        );
+        let second = c.query(true).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            second.error,
+            0,
+            "the second holder gets none: it was taken once"
+        );
+        ensure_eq!(
+            c.link(),
+            rt::net::Link::Failed,
+            "the bit stays up (a level)"
+        );
+        // (a connect asked again after the error was taken: Linux's ECONNABORTED, not a reset nobody saw)
+        ensure_eq!(
+            c.connect_error(),
+            Stack(proto::net::status::ABORTED),
+            "the error was taken: what is left of it is an abort"
+        );
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// A close that lingers waits for the peer, and leaves another holder alone (SKT1, OD442(6)): `WatchDrain` raises DRAINED only when the peer has
+/// acknowledged every byte the socket holds. With the peer not reading and its window full the bit stays down; another holder of the connection keeps
+/// writing and reading meanwhile; the peer reads, the bit rises, and nothing was shut down (the peer sees no end of stream) .
+pub fn a_lingering_close_waits_for_the_peer_and_leaves_another_holder_alone() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        let (c, s, _l) = pair(&mut net, 7302)?;
+        let other = c.duplicate().map_err(|_| msg_at(line!()))?;
+        // fill the path with the peer not reading: until a write is refused for room and nothing moves
+        let block = [0x5au8; 4096];
+        let mut sent = 0usize;
+        loop {
+            match c.try_write(&block) {
+                Ok(n) => sent += n,
+                Err(NetError::WouldBlock) => {
+                    if sys::object_wait(c.socket(), sig::WRITABLE, t(400)).status != 0 {
+                        break;
+                    }
+                }
+                Err(_) => return Err(msg_at(line!())),
+            }
+            ensure!(sent < 8 << 20, "the path took 8 MiB with no reader");
+        }
+        c.watch_drain().map_err(|_| msg_at(line!()))?;
+        ensure!(
+            sys::object_wait(c.socket(), proto::net::bits::DRAINED, t(400)).status != 0,
+            "the socket is not drained while the peer holds the bytes unread"
+        );
+        // another holder is undisturbed: it can still look at the stack's record, and the connection is up
+        let q = other.query(false).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            q.state,
+            proto::net::query_state::ESTABLISHED,
+            "the other holder finds the connection still established"
+        );
+        ensure!(!other.was_reset(), "and not reset");
+        // the peer reads everything: the bit rises
+        let mut got = 0usize;
+        let mut b = [0u8; 8192];
+        let until = t(20_000);
+        while got < sent {
+            match s.try_read(&mut b) {
+                Ok(n) => got += n,
+                Err(NetError::WouldBlock) => {
+                    let (o, m) = s.read_wait();
+                    ensure_eq!(
+                        sys::object_wait(o, m, until).status,
+                        0,
+                        "the peer's reads got every byte"
+                    );
+                }
+                Err(_) => return Err(msg_at(line!())),
+            }
+        }
+        ensure_eq!(
+            sys::object_wait(c.socket(), proto::net::bits::DRAINED, t(10_000)).status,
+            0,
+            "DRAINED rises once the peer has acknowledged every byte"
+        );
+        // nothing was shut down: the peer has no end of stream, and the other holder can still write
+        ensure_eq!(
+            s.try_read(&mut b).err(),
+            Some(NetError::WouldBlock),
+            "no end of stream at the peer: the drain shut nothing down"
+        );
+        other
+            .write_all(b"still here", t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let mut ten = [0u8; 10];
+        read_exact(
+            &mut s.duplicate().map_err(|_| msg_at(line!()))?,
+            &mut ten,
+            t(3000),
+        )
+        .map_err(|_| msg_at(line!()))?;
+        ensure_eq!(&ten, b"still here", "the other holder's write arrives");
+        // a second drain, with the peer holding unread bytes again, is not answered by the bit the first one left (`WatchDrain` is a call that clears it)
+        let mut again = 0usize;
+        loop {
+            match c.try_write(&block) {
+                Ok(n) => again += n,
+                Err(NetError::WouldBlock) => {
+                    if sys::object_wait(c.socket(), sig::WRITABLE, t(400)).status != 0 {
+                        break;
+                    }
+                }
+                Err(_) => return Err(msg_at(line!())),
+            }
+            ensure!(again < 8 << 20, "the path took 8 MiB with no reader");
+        }
+        c.watch_drain().map_err(|_| msg_at(line!()))?;
+        ensure!(
+            !c.is_drained(),
+            "the second drain does not start drained: the bit of the first was cleared"
+        );
+        ensure!(
+            sys::object_wait(c.socket(), proto::net::bits::DRAINED, t(400)).status != 0,
+            "and it is not raised while the peer holds the new bytes unread"
+        );
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// A stack that dies resets every connection (SKT1: its death is the socket's PEER_CLOSED with neither FIN nor RESET): an established pair, a connection still
+/// connecting and an accepted one all read as a reset at once, none as an end of stream, and a connect that never completed has failed.
+pub fn a_stack_that_dies_resets_every_connection() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        let (c1, s1, _l1) = pair(&mut net, 7303)?;
+        let (c2, s2, _l2) = pair(&mut net, 7304)?;
+        let pending = net
+            .begin_connect([10, 0, 2, 77], 9, 0, 0, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            pending.link(),
+            rt::net::Link::Connecting,
+            "a connect to nowhere is still under way"
+        );
+        ensure!(sup_restart(&f, 1), "netsup answers the restart");
+        let mut b = [0u8; 8];
+        for (name, s) in [("c1", &c1), ("s1", &s1), ("c2", &c2), ("s2", &s2)] {
+            let r = s.read(&mut b, t(5000));
+            ensure_eq!(
+                r.err(),
+                Some(Stack(proto::net::status::CONN_RESET)),
+                "{name}: a reset when the stack dies, never end of file"
+            );
+            ensure!(s.was_reset(), "{name}: it reads as reset");
+        }
+        let (o, m) = pending.connect_wait();
+        ensure_eq!(
+            sys::object_wait(o, m, t(5000)).status,
+            0,
+            "the connect that was under way has an outcome"
+        );
+        ensure_eq!(pending.link(), rt::net::Link::Failed, "and it is a failure");
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SKT1 count: a blocking read that has to sleep makes no port. A thread blocked in `Stream::read` costs the job exactly what a thread blocked in a plain
+/// `object_wait` on the same socket costs (its own thread object and handle, and nothing else).
+pub fn a_blocking_read_that_sleeps_makes_no_port() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        let (c, s, _l) = pair(&mut net, 7305)?;
+        let root = root_job()?;
+        extern "C" fn plain_waiter(_: usize) -> ! {
+            // SAFETY: the pointer is of a boxed `Stream` that the test frees only after this thread has ended.
+            let s = unsafe { &*(SKT_STREAM.load(Ordering::SeqCst) as *const rt::net::Stream) };
+            sys::object_wait(
+                s.socket(),
+                signals::READABLE | signals::PEER_CLOSED,
+                u64::MAX,
+            );
+            sys::thread_exit(0)
+        }
+        let boxed = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(c));
+        SKT_STREAM.store(boxed as u64, Ordering::SeqCst);
+        let mut deltas = [0u64; 2];
+        for (k, body) in [
+            plain_waiter as extern "C" fn(usize) -> !,
+            skt_blocked_reader as extern "C" fn(usize) -> !,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            SKT_READ.store(0, Ordering::SeqCst);
+            let before = job_use(root, R::Objects)?.0;
+            let th = new_thread(body, 0)?;
+            nap_ticks(150);
+            deltas[k] = job_use(root, R::Objects)?.0 - before;
+            s.write_all(b"x", t(3000)).map_err(|_| msg_at(line!()))?;
+            ensure_eq!(
+                sys::object_wait(th, sig::TERMINATED, t(5000)).status,
+                0,
+                "the sleeper woke"
+            );
+            sys::handle_close(th);
+            // (the byte the reader took is gone; the plain waiter left it)
+            if k == 0 {
+                let mut b = [0u8; 4];
+                // SAFETY: the box made above; no thread uses it now.
+                let c = unsafe { &*boxed };
+                ensure_eq!(c.read(&mut b, t(2000)), Ok(1), "the byte is there");
+            }
+        }
+        ensure_eq!(
+            deltas[1],
+            deltas[0],
+            "a read that sleeps costs the job what a plain wait costs: no port"
+        );
+        // SAFETY: the box made above; its threads have ended.
+        drop(unsafe { alloc::boxed::Box::from_raw(boxed) });
+        sys::handle_close(root);
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SKT1: a signal ends a blocked `recv`, `accept` and `connect` with EINTR (`ctest sockets-eintr`, `libc/tests/c/sockets.c`: a SIGALRM handler without
+/// SA_RESTART, a timer 100 ms after each call blocks), a connect that was cut short is still under way (EALREADY), and the program's own `SO_RCVTIMEO` is the
+/// only EAGAIN. Every blocking socket call waits in one place (`wait_on`), so one test of the three is a test of the one.
+pub fn a_signal_ends_a_blocked_recv_accept_and_connect_with_eintr() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let _warm = f.connect(b"net")?;
+        let got = run_ctest_over_the_stack(&mut f, b"sockets-eintr")?;
+        for what in [
+            &b"ok: a signal ends a blocked accept with EINTR"[..],
+            b"ok: a signal ends a blocked recv with EINTR",
+            b"ok: a signal ends a blocked connect with EINTR",
+            b"ok: SO_RCVTIMEO is the deadline: EAGAIN",
+        ] {
+            ensure!(
+                got.windows(what.len()).any(|w| w == what),
+                "the C test printed its check"
+            );
+        }
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SKT4: a program that asks for a large receive buffer (`SO_RCVBUF`) holds more than the kernel socket's 64 KiB it has not read (`ctest msgs rcvbuf`, `libc/tests/c/msgs.c`): the stack keeps its own
+/// buffer at the size asked, and the library sets its own end's capacity (`socket_set_capacity`) to the figure `getsockopt` reports, so that a large window is not throttled by
+/// the default. The stack never grows the client's end (OD442 (2)); a program that wants a larger window sets `SO_RCVBUF`. **What is true (T409, OD457):** the program makes the pair
+/// (`rt::net`), so the pages of its end are charged to the program's job, not to the stack's, and what one program's buffer can reach does not depend on what the stack's other connections
+/// hold. The end holds **all of the capacity it was given**, to the page (the test requires 400,000 to 403,999 bytes): the fill was 62 to 79 percent of it until the kernel's cause was found
+/// (a write that began in the tail page and went on into new pages linked its first page with a dead head of the tail's free bytes, and the queue counts pages: `kcore/tests/socket_port_model.rs`,
+/// `a_queue_filled_by_writes_of_any_size_holds_its_whole_capacity`). It prints what a Linux host's build prints (`msgs_rcvbuf.expected`).
+pub fn a_large_receive_buffer_fills_past_64_kib() -> Outcome {
+    const WANT: &[u8] = include_bytes!("../../libc/tests/c/msgs_rcvbuf.expected");
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let _warm = f.connect(b"net")?;
+        let got = run_ctest_over_the_stack(&mut f, b"msgs rcvbuf")?;
+        ensure!(
+            got == WANT,
+            "ctest msgs rcvbuf prints the host's transcript"
+        );
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SKT4: `ctest msgs` (`libc/tests/c/msgs.c`): `readv`, `writev`, `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg`, `MSG_PEEK`, `MSG_WAITALL`, `MSG_TRUNC`, `FIONREAD` and `SHUT_RD` of a `socketpair`,
+/// on a `socketpair`, a UDP socket and a TCP stream over loopback. It prints what a Linux host's build prints (`msgs.expected`) and exits 0.
+pub fn net_a_c_program_uses_vectors_messages_and_peek_as_linux_does() -> Outcome {
+    const WANT: &[u8] = include_bytes!("../../libc/tests/c/msgs.expected");
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let _warm = f.connect(b"net")?;
+        let got = run_ctest_over_the_stack(&mut f, b"msgs")?;
+        if got != WANT {
+            // (the lines of the program's output that are not in the transcript, and the transcript's that are not in the output)
+            let (a, b): (Vec<&[u8]>, Vec<&[u8]>) = (
+                got.split(|&b| b == b'\n').collect(),
+                WANT.split(|&b| b == b'\n').collect(),
+            );
+            for (tag, these, others) in
+                [(&b"skt4: extra|"[..], &a, &b), (b"skt4: missing|", &b, &a)]
+            {
+                for line in these.iter().filter(|l| !others.contains(l)) {
+                    let mut l = tag.to_vec();
+                    l.extend_from_slice(&line[..line.len().min(200)]);
+                    sys::debug_write(&l);
+                }
+            }
+        }
+        ensure!(got == WANT, "ctest msgs prints the host's transcript");
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// A close that lingers after the connection has finished cleanly in both directions does not wait (review of SKT1): the core has dropped the connection,
+/// it holds nothing unacknowledged, and `WatchDrain` raises DRAINED at once.
+pub fn a_lingering_close_after_a_clean_finish_does_not_wait() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        let (c, s, _l) = pair(&mut net, 7306)?;
+        c.shutdown_write();
+        ensure_eq!(
+            read_to_the_end(&s, t(5000))?,
+            (0, true),
+            "the peer sees the end"
+        );
+        s.shutdown_write();
+        ensure_eq!(
+            read_to_the_end(&c, t(5000))?,
+            (0, true),
+            "and so does this end"
+        );
+        c.watch_drain().map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            sys::object_wait(
+                c.socket(),
+                proto::net::bits::DRAINED | sig::PEER_CLOSED,
+                t(3000)
+            )
+            .status,
+            0,
+            "a finished connection is drained at once"
+        );
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// A reset that follows the peer's FIN loses none of the bytes before it and does not spoil the end (S9-SPEC item 6 as amended 2026-12-26, T404; Linux's
+/// `SOCK_DONE` before the socket error): the reader gets every byte, and then a clean 0. The RESET bit is up all the same (a write would fail).
+pub fn a_reset_after_the_fin_leaves_the_bytes_and_a_clean_end() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        let (c, s, _l) = pair(&mut net, 7307)?;
+        s.write_all(&[7u8; 100], t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        s.shutdown_write();
+        ensure_eq!(
+            sys::object_wait(c.socket(), proto::net::bits::FIN, t(5000)).status,
+            0,
+            "the FIN arrives after the bytes"
+        );
+        s.abort();
+        ensure_eq!(
+            sys::object_wait(c.socket(), proto::net::bits::RESET, t(5000)).status,
+            0,
+            "and then a reset"
+        );
+        let (got, clean) = read_to_the_end(&c, t(3000))?;
+        ensure_eq!(got, 100, "every byte before the FIN is read");
+        ensure!(clean, "and then a clean end of the stream, not an error");
+        ensure!(c.was_reset(), "the RESET bit is up");
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// The negative control of `a_clean_end_is_never_taken_for_a_reset` (SKT1's mutation check): a stack started with `FAULT=late-fin` shuts the client's socket and
+/// only then raises the bit FIN, with a gap, and a reader that reads to the end takes the end for a reset. The check the other test makes must see it.
+pub fn a_fin_raised_after_the_shutdown_is_taken_for_a_reset() -> Outcome {
+    let Some(mut f) = start_full_opts(false, Some(b"late-fin"))? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        let (c, s, _l) = pair(&mut net, 7308)?;
+        s.write_all(b"data", t(3000)).map_err(|_| msg_at(line!()))?;
+        drop(s);
+        let (got, clean) = read_to_the_end(&c, t(5000))?;
+        ensure_eq!(got, 4, "the bytes arrive");
+        ensure!(
+            !clean,
+            "the order rule is what keeps a clean end from reading as a reset: with the bit raised late the end was taken for a reset"
+        );
         Ok(())
     })();
     f.close();

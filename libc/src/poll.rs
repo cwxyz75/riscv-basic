@@ -133,6 +133,7 @@ pub fn tell(sets: Vec<Weak<Set>>, uid: u64, news: bool) {
 enum Desc {
     Stream(Weak<Stream>),
     Socket(Weak<SockObj>),
+    Unix(Weak<crate::unix::UnixObj>),
     Special(Weak<Special>),
 }
 
@@ -140,6 +141,7 @@ enum Desc {
 enum Held {
     Stream(Arc<Stream>),
     Socket(SockRef),
+    Unix(crate::unix::UnixRef),
     Special(Arc<Special>),
 }
 
@@ -148,6 +150,7 @@ impl Desc {
         match self {
             Desc::Stream(s) => s.upgrade().map(Held::Stream),
             Desc::Socket(s) => s.upgrade().map(Held::Socket),
+            Desc::Unix(s) => s.upgrade().map(Held::Unix),
             Desc::Special(s) => s.upgrade().map(Held::Special),
         }
     }
@@ -158,6 +161,7 @@ impl Held {
         match self {
             Held::Stream(s) => Ok(s.look(want, edge)),
             Held::Socket(s) => crate::socket::look(s, want, edge),
+            Held::Unix(s) => crate::unix::look(s, want, edge),
             Held::Special(s) => Ok(s.look(want)),
         }
     }
@@ -166,6 +170,7 @@ impl Held {
         match self {
             Held::Stream(s) => s.watch(set),
             Held::Socket(s) => s.watch(set),
+            Held::Unix(s) => s.watch(set),
             Held::Special(s) => s.watch(set),
         }
     }
@@ -341,6 +346,7 @@ impl State {
             .filter(|(_, r)| match &r.desc {
                 Desc::Stream(s) => s.strong_count() == 0,
                 Desc::Socket(s) => s.strong_count() == 0,
+                Desc::Unix(s) => s.strong_count() == 0,
                 Desc::Special(s) => s.strong_count() == 0,
             })
             .map(|(&id, _)| id)
@@ -961,6 +967,16 @@ fn sort_out(list: &mut [PollFd]) -> Result<Sorted, c_int> {
                         })
                         .events |= p.events;
                 }
+                Some(Entry::Unix(s)) => {
+                    uid = s.uid();
+                    asks.entry(uid)
+                        .or_insert_with(|| Ask {
+                            desc: Desc::Unix(Arc::downgrade(&s)),
+                            held: Held::Unix(s),
+                            events: 0,
+                        })
+                        .events |= p.events;
+                }
                 Some(Entry::Special(s)) => {
                     uid = s.uid();
                     asks.entry(uid)
@@ -1223,6 +1239,7 @@ fn ctl(set: &Arc<Set>, op: c_int, fd: c_int, held: Held, ev: EpollEvent) -> Resu
     let (uid, desc) = match &held {
         Held::Stream(s) => (s.uid(), Desc::Stream(Arc::downgrade(s))),
         Held::Socket(s) => (s.uid(), Desc::Socket(Arc::downgrade(s))),
+        Held::Unix(s) => (s.uid(), Desc::Unix(Arc::downgrade(s))),
         Held::Special(s) => (s.uid(), Desc::Special(Arc::downgrade(s))),
     };
     let id = (uid, fd);
@@ -1326,6 +1343,7 @@ pub(crate) fn restore(
         Entry::Epoll(_) => return Err(EINVAL),
         Entry::Stream(s) => Held::Stream(s),
         Entry::Socket(s) => Held::Socket(s),
+        Entry::Unix(s) => Held::Unix(s),
         Entry::Special(s) => Held::Special(s),
     };
     ctl(set, EPOLL_CTL_ADD, fd, held, EpollEvent { events, data })
@@ -1354,6 +1372,7 @@ pub unsafe extern "C" fn epoll_ctl(
         Entry::Epoll(_) => return fail(EINVAL),
         Entry::Stream(s) => Held::Stream(s),
         Entry::Socket(s) => Held::Socket(s),
+        Entry::Unix(s) => Held::Unix(s),
         Entry::Special(s) => Held::Special(s),
     };
     let Entry::Epoll(set) = ep else {

@@ -153,7 +153,7 @@ impl Pair {
                     memfs::Kind::Symlink => {
                         assert_eq!(self.m.read_link(cm).unwrap(), self.d.read_link(cd).unwrap())
                     }
-                    memfs::Kind::Image => unreachable!(),
+                    memfs::Kind::Image | memfs::Kind::Socket => unreachable!(),
                 }
             }
         }

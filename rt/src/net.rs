@@ -4,17 +4,23 @@
 //! name (OD420), so nothing here retries or backs off.
 //!
 //! The threads of a process share these objects: the calls take `&self`. A request is one `channel_call`, so requests of several
-//! threads are under way at once on one connection, each getting its own reply. A stream's state from its notices is behind a lock
-//! that is held only while queued messages are read and applied, never across a wait (LSC4).
+//! threads are under way at once on one connection, each getting its own reply.
+//!
+//! **A stream's state is on its socket** (SKT1, S9-SPEC 8.5 as amended on 2026-12-20): `bits::CONNECTED`, `CONNECT_FAILED`, `FIN` and `RESET` are user
+//! bits the stack sets on the client's socket end, levels that every holder sees, and the rest (the addresses, the options, the pending error) is
+//! `Stream::query`, a call. Nothing is told once to whoever reads first, so the stream keeps no state of its own but the addresses it has learned. The
+//! calls here **try once** (`try_read`, `try_write`, `try_accept`, `try_recv`: `NetError::WouldBlock` is "not now") and say what to wait for
+//! (`Stream::read_wait` and its kin: an object and the signals); the C library waits there through the one wait that hears signals. A Rust program uses the
+//! thin waiting wrappers below (`read`, `write`, `accept`, `recv`), which are a try and an `object_wait` with the caller's deadline.
 
 use crate::fs::Fs;
 use crate::rpc;
-use crate::sync::{Mutex, MutexGuard};
+use crate::sync::Mutex;
 use crate::sys;
 use abi::signals;
 use abi::status::Status;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use falloc::{FVec, NoMemory, Reserved};
+use core::sync::atomic::{AtomicU32, Ordering};
+use falloc::{FVec, NoMemory};
 use proto::net::{self as pn, EpEvent, Info, Request};
 
 /// The largest reply of the stack's service channel: `GetArp` with a full neighbour table (16,388 bytes; `GetStats` is about 1,200 and cannot
@@ -39,6 +45,17 @@ impl From<NoMemory> for NetError {
 pub struct Net {
     ch: u64,
     txid: AtomicU32,
+}
+
+/// What a receive into the caller's buffer says of the datagram it took (or peeked at): the payload is in the buffer, as much of it as fitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Received {
+    pub src: [u8; 4],
+    pub port: u16,
+    /// The datagram's real length, which may be more than the buffer held (`MSG_TRUNC` gives it).
+    pub len: usize,
+    /// How many datagrams the stack dropped for this endpoint since the previous one.
+    pub dropped: u32,
 }
 
 /// What a datagram receive returns.
@@ -70,6 +87,8 @@ pub enum NetError {
     Interrupted,
     Closed,
     Garbled,
+    /// A `try_` call that would have to wait: nothing to take (or no room) now. The object and signals to wait for are the type's `*_wait`.
+    WouldBlock,
 }
 
 impl Net {
@@ -270,7 +289,6 @@ impl Net {
             ch,
             port,
             cookie: AtomicU32::new(0),
-            reading: Mutex::new(()),
         })
     }
 
@@ -302,6 +320,12 @@ fn try_event(ch: u64) -> Result<Option<FVec<u8>>, NetError> {
 }
 
 /// Wait until an endpoint's channel has something (or its peer is gone): whether the peer is gone.
+/// Whether the peer of the channel has gone (a handle that cannot be looked at counts as gone).
+fn peer_closed(ch: u64) -> bool {
+    let r = sys::object_signals(ch);
+    r.status != 0 || r.a1 as u32 & signals::PEER_CLOSED != 0
+}
+
 fn wait_event(ch: u64, deadline: u64) -> Result<bool, NetError> {
     let wait = sys::object_wait(ch, signals::READABLE | signals::PEER_CLOSED, deadline);
     if wait.status != 0 {
@@ -331,55 +355,183 @@ fn send_msg(ch: u64, b: &[u8]) -> Result<(), NetError> {
     }
 }
 
+/// What a failed `object_wait` is: the deadline, or the wait's own failure (an interrupt, no memory), which is not a deadline.
+fn wait_failed(status: i32) -> NetError {
+    if status == Status::TimedOut.code() {
+        NetError::TimedOut
+    } else if status == Status::Interrupted.code() {
+        NetError::Interrupted
+    } else {
+        NetError::Sys(status)
+    }
+}
+
 /// A UDP endpoint.
 pub struct Udp {
     ch: u64,
     pub port: u16,
     cookie: AtomicU32,
-    /// Held over one nonblocking read of the channel: a message another thread's read holds out leaves the channel readable, and
-    /// a second reader would go round between the wait and the read until that copy ends.
-    reading: Mutex<()>,
 }
 
 impl Udp {
+    /// A holder of a datagram endpoint another process opened: `ch` is a duplicate of its channel (the queue, the bits and the calls are the same object's). Two holders blocked in a read
+    /// do not spin: a channel end's READABLE counts only what a read can take now (NR8), so the one that is copying a message out leaves the other asleep.
+    pub fn from_channel(ch: u64, port: u16) -> Udp {
+        Udp {
+            ch,
+            port,
+            cookie: AtomicU32::new(0),
+        }
+    }
+
     /// Send a datagram. Fire and forget: a later failure (no route) arrives as a `Notice` from `recv`.
     pub fn send_to(&self, dst: [u8; 4], port: u16, payload: &[u8]) -> Result<(), NetError> {
         let cookie = self.cookie.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         send_msg(self.ch, &pn::encode_send_udp(cookie, dst, port, payload))
     }
 
-    /// The next datagram; notices are returned as `Err(Stack(code))` is not used: they are skipped here (`recv_event` sees them).
+    /// The next datagram, waiting until `deadline`: a try and an `object_wait` (the C library waits through its own wait instead, which hears signals).
     pub fn recv(&self, deadline: u64) -> Result<Datagram, NetError> {
         loop {
-            let closed = wait_event(self.ch, deadline)?;
-            let taken = {
-                let _one = self.reading.lock();
-                try_event(self.ch)?
-            };
-            let Some(b) = taken else {
-                if closed {
-                    return Err(NetError::Closed);
+            match self.try_recv() {
+                Err(NetError::WouldBlock) => {
+                    let (object, mask) = self.recv_wait();
+                    let w = sys::object_wait(object, mask, deadline);
+                    if w.status != 0 {
+                        return Err(wait_failed(w.status));
+                    }
                 }
-                continue;
+                r => return r,
+            }
+        }
+    }
+
+    /// The object and signals that say a datagram may be waiting, or that the stack has gone.
+    pub fn recv_wait(&self) -> (u64, u32) {
+        (self.ch, signals::READABLE | signals::PEER_CLOSED)
+    }
+
+    /// [`Udp::recv_wait`] and the endpoint's error bit too: for a socket that may be connected, whose blocked call ends with `ECONNREFUSED` when a port
+    /// unreachable comes back. A caller waits on this only after it has found the bit down (`error_pending`), or it would not wait at all.
+    pub fn recv_wait_with_error(&self) -> (u64, u32) {
+        (
+            self.ch,
+            signals::READABLE | signals::PEER_CLOSED | pn::udp_bits::ERROR,
+        )
+    }
+
+    /// The next datagram: `WouldBlock` if none is queued, `Closed` when the stack has gone and nothing is left. Notices are skipped.
+    pub fn try_recv(&self) -> Result<Datagram, NetError> {
+        let mut buf = FVec::try_with_capacity(proto::net::limits::UDP_MAX)?;
+        buf.try_resize(proto::net::limits::UDP_MAX, 0)?;
+        let r = self.try_recv_into(&mut buf, false)?;
+        buf.truncate(r.len.min(buf.len()));
+        Ok(Datagram {
+            src: r.src,
+            port: r.port,
+            payload: buf,
+            dropped: r.dropped,
+        })
+    }
+
+    /// The next datagram, read into `buf` (NET-SPEC 7.5): `WouldBlock` if none is queued, `Closed` when the stack has gone and nothing is left. The message is
+    /// read once, into a buffer on the stack (the header is parsed there), and its payload copied to `buf`: nothing is allocated. What does not fit is dropped,
+    /// and [`Received::len`] says how long the datagram was. With `peek` the datagram stays queued (`channel_read`'s PEEK, IPK3), so the next call sees it again.
+    /// Notices are skipped.
+    pub fn try_recv_into(&self, buf: &mut [u8], peek: bool) -> Result<Received, NetError> {
+        const MSG: usize = pn::EP_EVENT_HEADER + proto::net::limits::UDP_MAX;
+        let mut msg = [0u8; MSG];
+        loop {
+            // (looked at before the read: a close seen with nothing queued after it is the end)
+            let closed = peer_closed(self.ch);
+            let rd = if peek {
+                sys::channel_peek(self.ch, msg.as_mut_ptr(), msg.len())
+            } else {
+                sys::channel_read(
+                    self.ch,
+                    msg.as_mut_ptr(),
+                    msg.len(),
+                    core::ptr::null_mut(),
+                    0,
+                )
             };
-            match pn::decode_ep_event(&b) {
-                Some(EpEvent::Recv {
+            if rd.status == Status::ShouldWait.code() {
+                return Err(if closed {
+                    NetError::Closed
+                } else {
+                    NetError::WouldBlock
+                });
+            }
+            if rd.status != 0 {
+                return Err(NetError::Closed);
+            }
+            let got = rd.a1.min(msg.len());
+            match pn::take_datagram(&msg[..got], buf) {
+                pn::Taken::Datagram {
                     dropped,
                     src,
                     port,
-                    payload,
-                }) => {
-                    return Ok(Datagram {
+                    len,
+                } => {
+                    return Ok(Received {
                         src,
                         port,
-                        payload: FVec::try_from_slice(payload)?,
+                        len,
                         dropped,
                     })
                 }
-                Some(EpEvent::Notice { .. }) => continue,
-                _ => return Err(NetError::Garbled),
+                // a notice in front of the datagram is taken out of the way (a peek leaves it, so it is read for real here)
+                pn::Taken::Notice => {
+                    if peek {
+                        let _ = sys::channel_read(
+                            self.ch,
+                            msg.as_mut_ptr(),
+                            msg.len(),
+                            core::ptr::null_mut(),
+                            0,
+                        );
+                    }
+                }
+                // (a garbled message is taken out as well, a peek's too: it is never left to fail every later call)
+                pn::Taken::Garbled => {
+                    if peek {
+                        let _ = sys::channel_read(
+                            self.ch,
+                            msg.as_mut_ptr(),
+                            msg.len(),
+                            core::ptr::null_mut(),
+                            0,
+                        );
+                    }
+                    return Err(NetError::Garbled);
+                }
             }
         }
+    }
+
+    /// `Query`: the stack's record of the endpoint (a call, answered at once): the binding, the peer if connected and the pending error. With `take_error` the
+    /// error is taken, once for every holder of the endpoint, and the error bit goes down ([`Udp::error_pending`]).
+    pub fn query(&self, take_error: bool) -> Result<pn::QueryReply, NetError> {
+        let (status, body) = ep_call(self.ch, &pn::encode_query(take_error), &[], u64::MAX)?;
+        if status != 0 {
+            return Err(NetError::Stack(status));
+        }
+        pn::decode_query_reply(&body).ok_or(NetError::Garbled)
+    }
+
+    /// Connect to `peer`, or (`None`) disconnect (a call, answered at once): from then on the stack delivers only the peer's datagrams (NET-SPEC 6.6).
+    pub fn connect(&self, peer: Option<([u8; 4], u16)>) -> Result<(), NetError> {
+        let (status, _) = ep_call(self.ch, &pn::encode_connect_udp(peer), &[], u64::MAX)?;
+        match status {
+            0 => Ok(()),
+            s => Err(NetError::Stack(s)),
+        }
+    }
+
+    /// Whether the endpoint's error bit is up: a port unreachable came back from its peer and `Query` has not taken it.
+    pub fn error_pending(&self) -> bool {
+        let r = sys::object_signals(self.ch);
+        r.status == 0 && r.a1 as u32 & pn::udp_bits::ERROR != 0
     }
 
     pub fn channel(&self) -> u64 {
@@ -468,8 +620,9 @@ impl Net {
         Ok(s)
     }
 
-    /// Start a TCP connection without waiting for it: the stream exists, `Connect` has been sent, and `finish_connect` (or
-    /// `connect_outcome`, which never waits) says how it ended. `deadline` bounds the request to the stack only.
+    /// Start a TCP connection without waiting for it: the stream exists, the `Connect` call was answered (**started**: a refusal is this call's
+    /// `Err(Stack(status))`), and `finish_connect` (or `link`, which never waits) says how it ended: a bit of the socket. `deadline` bounds the call
+    /// to the stack only.
     pub fn begin_connect(
         &self,
         dst: [u8; 4],
@@ -486,20 +639,26 @@ impl Net {
             return Err(NetError::Sys(pair.status));
         }
         let (mine, theirs) = (pair.a1 as u64, pair.a2 as u64);
-        let msg = pn::encode_connect(1, dst, port, snd_buf, rcv_buf);
-        let w = sys::channel_write(ch, msg.as_ptr(), msg.len(), [theirs].as_ptr(), 1);
-        if w.status != 0 {
-            sys::handle_close(theirs);
-            sys::handle_close(mine);
-            sys::handle_close(ch);
-            return Err(NetError::Sys(w.status));
+        let msg = pn::encode_connect(dst, port, snd_buf, rcv_buf);
+        // (a call: on a failed send the handle is closed here, on a sent one the stack owns it, and says at once whether the connect started)
+        let started = ep_call(ch, &msg, &[theirs], deadline);
+        match started {
+            Ok((0, _)) => Ok(Stream::new(ch, mine)),
+            Ok((status, _)) => {
+                sys::handle_close(mine);
+                sys::handle_close(ch);
+                Err(NetError::Stack(status))
+            }
+            Err(e) => {
+                sys::handle_close(mine);
+                sys::handle_close(ch);
+                Err(e)
+            }
         }
-        Ok(Stream::new(ch, mine))
     }
 
-    /// Listen on `port` with a backlog of `backlog` connections (the stack clamps it to `[1, SOMAXCONN]`) and post **one** accept: the
-    /// connections that arrive wait in the stack's accept queue, and each `accept` posts the next. A `backlog` of 0 posts nothing (the
-    /// caller posts by hand with the sizes it wants); the stack's backlog is then 1. The connections are made with the default buffers.
+    /// Listen on `port` with a backlog of `backlog` connections (the stack clamps it to `[1, SOMAXCONN]`): the connections that arrive wait in the stack's
+    /// accept queue, and each `accept` is a call that takes one (SKT2). The connections are made with the default buffers.
     pub fn listen_stream(
         &self,
         port: u16,
@@ -529,56 +688,89 @@ impl Net {
             deadline,
         )?;
         let (port, _) = pn::decode_open_reply(&body).ok_or(NetError::Garbled)?;
-        let l = Listener {
+        Ok(Listener {
             ch,
             port,
             bufs: (snd_buf, rcv_buf),
-            posted: Mutex::new(Posted {
-                list: svc::PostedSet::new(),
-                owes_post: false,
-            }),
-        };
-        if backlog > 0 {
-            l.post(snd_buf, rcv_buf)?;
-        }
-        Ok(l)
+            calls: AtomicU32::new(0),
+        })
     }
 }
 
-/// A listening endpoint with its posted accepts.
+/// A listening endpoint. The stack keeps the connections that arrive in its accept queue, and raises `pn::LISTENER_WAITING` on the channel while one waits;
+/// `accept` is a call that takes the oldest.
 pub struct Listener {
     ch: u64,
     pub port: u16,
     /// The buffer sizes the listener's own accepts ask for (its `SO_SNDBUF` and `SO_RCVBUF`).
     bufs: (u32, u32),
-    /// Held while an accept is posted and while an event is taken and matched with its accept (so that no thread sees the answer to
-    /// an accept another has not yet noted); never across a wait.
-    posted: Mutex<Posted>,
-}
-
-struct Posted {
-    /// `(cookie, the new stream's channel, its socket end)` for each accept the stack holds.
-    list: svc::PostedSet<(u64, u64, u32, u32)>,
-    /// No accept is posted, and nothing the stack sends will say that a connection can be taken: the last post failed here (no handle for it,
-    /// the channel's refusal), or the stack refused it for a reason its `ROOM` does not cure. Cleared by a post that was made.
-    owes_post: bool,
+    /// The `Accept` calls this holder has made (a test counts them: SKT2 bounds the calls one connection costs).
+    calls: AtomicU32,
 }
 
 impl Listener {
-    /// Post one more accept: a fresh channel and socket pair, whose client ends stay here until a SYN takes them.
-    pub fn post(&self, snd_buf: u32, rcv_buf: u32) -> Result<(), NetError> {
-        self.post_in(&mut self.posted.lock(), snd_buf, rcv_buf)
+    /// A holder of a listener another process opened: `ch` is a duplicate of the listener's channel (its bit and its calls are the same object's).
+    /// The buffer sizes (send, receive) every connection this listener accepts is asked to have: taken at `listen`.
+    pub fn bufs(&self) -> (u32, u32) {
+        self.bufs
     }
 
-    fn post_in(&self, p: &mut Posted, snd_buf: u32, rcv_buf: u32) -> Result<(), NetError> {
-        // (the room for the accept's row is made before anything is posted: a post that was written cannot be unwritten)
-        if p.list.reserve().is_err() {
-            p.owes_post = true;
-            return Err(NetError::Sys(Status::NoMemory.code()));
+    pub fn from_channel(ch: u64, port: u16, bufs: (u32, u32)) -> Listener {
+        Listener {
+            ch,
+            port,
+            bufs,
+            calls: AtomicU32::new(0),
+        }
+    }
+
+    /// How many `Accept` calls this holder has made.
+    pub fn accept_calls(&self) -> u32 {
+        self.calls.load(Ordering::Relaxed)
+    }
+
+    /// Wait (until `deadline`) for a connection and take it: a try and an `object_wait` (the C library waits through its own wait instead, which hears signals).
+    pub fn accept(&self, deadline: u64) -> Result<Stream, NetError> {
+        loop {
+            match self.try_accept() {
+                Err(NetError::WouldBlock) => {
+                    let (object, mask) = self.accept_wait();
+                    let w = sys::object_wait(object, mask, deadline);
+                    if w.status != 0 {
+                        return Err(wait_failed(w.status));
+                    }
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// The object and signals that say a connection waits (the stack's bit), or that the stack has gone.
+    pub fn accept_wait(&self) -> (u64, u32) {
+        (self.ch, pn::LISTENER_WAITING | signals::PEER_CLOSED)
+    }
+
+    /// Does a connection wait (the bit is up)?
+    pub fn is_waiting(&self) -> bool {
+        let r = sys::object_signals(self.ch);
+        r.status == 0 && r.a1 as u32 & pn::LISTENER_WAITING != 0
+    }
+
+    /// Take the oldest waiting connection, never waiting: `WouldBlock` if none does. The bit is looked at first, and the fresh channel and socket pair (which
+    /// the caller pays for) are made only if it is up; the stack's answer to the call says the connection's addresses, or `NONE_WAITING` when another holder of
+    /// the listener took it first (the stack lowered the bit before it said so: the caller waits for it to rise, which is an event and not a retry).
+    pub fn try_accept(&self) -> Result<Stream, NetError> {
+        // (looked at before the bit: a close seen with nothing waiting after it is the end)
+        let closed = peer_closed(self.ch);
+        if !self.is_waiting() {
+            return Err(if closed {
+                NetError::Closed
+            } else {
+                NetError::WouldBlock
+            });
         }
         let chan = sys::channel_create();
         if chan.status != 0 {
-            p.owes_post = true;
             return Err(NetError::Sys(chan.status));
         }
         let (cmine, ctheirs) = (chan.a1 as u64, chan.a2 as u64);
@@ -586,92 +778,41 @@ impl Listener {
         if pair.status != 0 {
             sys::handle_close(cmine);
             sys::handle_close(ctheirs);
-            p.owes_post = true;
             return Err(NetError::Sys(pair.status));
         }
         let (smine, stheirs) = (pair.a1 as u64, pair.a2 as u64);
-        // (a cookie is never one of an accept the stack still holds, however many accepts have been posted: the counter wraps past 2^32)
-        let cookie = p.list.fresh_cookie();
-        let msg = pn::encode_accept(cookie, snd_buf, rcv_buf);
-        let hs = [ctheirs, stheirs];
-        let w = sys::channel_write(self.ch, msg.as_ptr(), msg.len(), hs.as_ptr(), 2);
-        if w.status != 0 {
-            for h in [cmine, ctheirs, smine, stheirs] {
-                sys::handle_close(h);
-            }
-            p.owes_post = true;
-            return Err(if w.status == Status::PeerClosed.code() {
-                NetError::Closed
-            } else {
-                NetError::Sys(w.status)
-            });
-        }
-        p.list
-            .insert(cookie, (cmine, smine, snd_buf, rcv_buf))
-            .reserved();
-        p.owes_post = false;
-        Ok(())
-    }
-
-    /// Wait for the next connection and post the accept after it (one accept is posted at a time; the stack queues the rest). With no
-    /// accept posted (the last one was refused), post one first: a refusal is this call's error, never a hang.
-    pub fn accept(&self, deadline: u64) -> Result<Stream, NetError> {
-        loop {
-            {
-                let mut p = self.posted.lock();
-                if p.list.is_empty() {
-                    self.post_in(&mut p, self.bufs.0, self.bufs.1)?;
-                }
-            }
-            let closed = wait_event(self.ch, deadline)?;
-            let mut p = self.posted.lock();
-            let Some(b) = try_event(self.ch)? else {
-                // (another thread took it)
-                if closed {
-                    return Err(NetError::Closed);
-                }
-                continue;
-            };
-            match pn::decode_ep_event(&b) {
-                Some(EpEvent::ConnInfo {
-                    code: pn::notice::ACCEPTED,
-                    cookie,
-                    local,
-                    remote,
-                }) => {
-                    let Some((ch, sock, snd, rcv)) = p.list.take(cookie) else {
-                        continue;
-                    };
-                    // (a replacement with the same buffers, so the backlog keeps its size in bytes)
-                    let _ = self.post_in(&mut p, snd, rcv);
-                    let s = Stream::new(ch, sock);
-                    s.set_connected(&mut s.notes.lock(), (local, remote));
-                    return Ok(s);
-                }
-                // a refused post (quota, a bad handle): forget that accept and give its handles back
-                Some(EpEvent::Notice {
-                    code: pn::notice::CONNECT_FAILED,
-                    cookie,
-                    detail,
-                }) => {
-                    if let Some((c, s, _, _)) = p.list.take(cookie) {
-                        sys::handle_close(c);
-                        sys::handle_close(s);
-                        // the last accept the stack held was refused (its account or its heap is full): nothing will ever come, so
-                        // say why now. A refusal is a plain failure of this call; the next `accept` posts again.
-                        if p.list.is_empty() {
-                            // (a refusal `ROOM` follows says so itself; any other is the listener's to try again, and says so by being readable)
-                            p.owes_post = detail as i32 != pn::status::NO_BUFFERS
-                                && detail as i32 != pn::status::NO_MEMORY;
-                            return Err(NetError::Stack(detail as i32));
-                        }
+        let msg = pn::encode_accept(self.bufs.0, self.bufs.1);
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        // (a call: the stack owns the two halves once it has read the request, and closes them if it takes no connection)
+        match ep_call_raw(self.ch, &msg, &[ctheirs, stheirs], u64::MAX, true) {
+            Ok((rep, len)) => match pn::decode_ep_reply(&rep[..len]) {
+                Some((0, body)) => match pn::decode_accept_reply(body) {
+                    Some(t) => Ok(Stream::accepted(cmine, smine, t)),
+                    None => {
+                        sys::handle_close(cmine);
+                        sys::handle_close(smine);
+                        Err(NetError::Garbled)
+                    }
+                },
+                Some((status, _)) => {
+                    sys::handle_close(cmine);
+                    sys::handle_close(smine);
+                    if status == pn::status::NONE_WAITING {
+                        Err(NetError::WouldBlock)
+                    } else {
+                        Err(NetError::Stack(status))
                     }
                 }
-                // (`QUEUED` and `ROOM` are hints for a client that watches the channel: a call reads past them. Nothing here waits for the answer to
-                // the accept it posted: a call that was not to wait returns what it has, and the answer is an event the next call or the
-                // watcher sees)
-                Some(EpEvent::Notice { .. }) => {}
-                _ => return Err(NetError::Garbled),
+                None => {
+                    sys::handle_close(cmine);
+                    sys::handle_close(smine);
+                    Err(NetError::Garbled)
+                }
+            },
+            Err(e) => {
+                sys::handle_close(cmine);
+                sys::handle_close(smine);
+                Err(e)
             }
         }
     }
@@ -679,21 +820,10 @@ impl Listener {
     pub fn channel(&self) -> u64 {
         self.ch
     }
-
-    /// No accept is posted and nothing will say that one can be (the replacement could not be made here, or the stack refused the last for
-    /// a reason that `ROOM` does not cure): a connection may wait in the stack's queue with nothing to bring it. A client that watches the listener counts that as a connection waiting (Linux's
-    /// listener is readable while its queue is not empty): its next `accept` posts, or fails plainly with the reason.
-    pub fn needs_post(&self) -> bool {
-        self.posted.lock().owes_post
-    }
 }
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        while let Some((c, s, _, _)) = self.posted.get_mut().list.pop_first() {
-            sys::handle_close(c);
-            sys::handle_close(s);
-        }
         sys::handle_close(self.ch);
     }
 }
@@ -701,250 +831,168 @@ impl Drop for Listener {
 /// (local address and port, remote address and port) of a connection.
 type Tuple4 = (([u8; 4], u16), ([u8; 4], u16));
 
-/// The signals of a stream's `event`: the outcome of the connect is known; the end of the byte stream is known. Both are facts that
-/// stay true, so neither is ever cleared.
-const CONNECT_KNOWN: u32 = 1 << 24;
-const END_KNOWN: u32 = 1 << 25;
+/// Where a stream's connect is, as its socket's bits say (`Stream::link`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Link {
+    /// The connect is under way (or the stream has not been told).
+    Connecting,
+    /// The connection was established (it may have ended since: `Stream::ended`).
+    Up,
+    /// The connect failed, or the stack went before it was established; `Stream::query` (taking the error) says why.
+    Failed,
+}
 
-/// A TCP connection: its endpoint channel (control and the end-of-file rule) and its socket (the bytes).
+/// A TCP connection: its endpoint channel (calls: `Query`, `Connect`) and its socket (the bytes, and the connection's state as user bits).
 pub struct Stream {
     ch: u64,
     sock: u64,
-    /// `notes.connected` is set (read without the lock by every data call).
-    up: AtomicBool,
-    /// What the channel's notices have said. Held while queued notices are read and applied (none of which blocks), never across a
-    /// wait.
-    notes: Mutex<Notes>,
-}
-
-#[derive(Default)]
-struct Notes {
-    connected: Option<Tuple4>,
-    connect_failed: Option<i32>,
-    peer_fin: bool,
-    reset: Option<u32>,
-    chan_closed: bool,
-    /// Made when a thread first has to wait for a notice (0: none): whoever reads a notice another waits for tells it there, the
-    /// message itself being gone.
-    event: u64,
-    /// The signals `event` has been given.
-    told: u32,
-}
-
-impl Notes {
-    fn known(&self) -> u32 {
-        let mut k = 0;
-        if self.connected.is_some() || self.connect_failed.is_some() || self.chan_closed {
-            k |= CONNECT_KNOWN;
-        }
-        if self.peer_fin || self.reset.is_some() || self.chan_closed {
-            k |= END_KNOWN;
-        }
-        k
-    }
-
-    fn tell(&mut self) {
-        let new = self.known() & !self.told;
-        if self.event != 0 && new != 0 {
-            sys::object_signal(self.event, 0, new);
-            self.told |= new;
-        }
-    }
-
-    /// The outcome of the connect, once known.
-    fn outcome(&self) -> Option<Result<(), i32>> {
-        if let Some(st) = self.connect_failed {
-            return Some(Err(st));
-        }
-        if self.connected.is_some() {
-            return Some(Ok(()));
-        }
-        if self.chan_closed {
-            return Some(Err(pn::status::CONN_RESET));
-        }
-        None
-    }
-
-    fn reset_seen(&self) -> bool {
-        self.reset.is_some() || (self.chan_closed && !self.peer_fin)
-    }
+    /// The two addresses of the connection, once known (they cannot change): given by an accept, else asked of the stack the first time a caller wants
+    /// them. Held only for a copy.
+    addrs: Mutex<Option<Tuple4>>,
 }
 
 impl Stream {
+    /// A holder of a connection another process made (a `fork`, a started program): duplicates of its channel and its socket. The addresses are asked of the stack when wanted.
+    pub fn from_handles(ch: u64, sock: u64) -> Stream {
+        Stream::new(ch, sock)
+    }
+
     fn new(ch: u64, sock: u64) -> Stream {
         Stream {
             ch,
             sock,
-            up: AtomicBool::new(false),
-            notes: Mutex::new(Notes::default()),
+            addrs: Mutex::new(None),
         }
     }
 
-    fn set_connected(&self, n: &mut Notes, t: Tuple4) {
-        n.connected = Some(t);
-        self.up.store(true, Ordering::Release);
-    }
-
-    fn apply(&self, n: &mut Notes, b: &[u8]) {
-        match pn::decode_ep_event(b) {
-            Some(EpEvent::ConnInfo {
-                code: pn::notice::CONNECTED,
-                local,
-                remote,
-                ..
-            }) => self.set_connected(n, (local, remote)),
-            Some(EpEvent::Notice {
-                code: pn::notice::CONNECT_FAILED,
-                detail,
-                ..
-            }) => n.connect_failed = Some(detail as i32),
-            Some(EpEvent::Notice {
-                code: pn::notice::PEER_FIN,
-                ..
-            }) => n.peer_fin = true,
-            Some(EpEvent::Notice {
-                code: pn::notice::RESET,
-                detail,
-                ..
-            }) => n.reset = Some(detail),
-            _ => {}
+    /// A stream the stack accepted for us: connected, with the addresses its notice carried.
+    fn accepted(ch: u64, sock: u64, t: Tuple4) -> Stream {
+        Stream {
+            ch,
+            sock,
+            addrs: Mutex::new(Some(t)),
         }
     }
 
-    /// Apply whatever is waiting on the channel, without blocking.
-    fn read_notices(&self) -> MutexGuard<'_, Notes> {
-        let mut n = self.notes.lock();
-        let mut buf = [0u8; 256];
-        let mut gone = false;
-        loop {
-            let rd = sys::channel_read(
-                self.ch,
-                buf.as_mut_ptr(),
-                buf.len(),
-                core::ptr::null_mut(),
-                0,
-            );
-            if rd.status == Status::ShouldWait.code() {
-                if !gone && sys::object_signals(self.ch).a1 as u32 & signals::PEER_CLOSED != 0 {
-                    // the peer may have written its last notice between the read and the look: read again
-                    gone = true;
-                    continue;
-                }
-                n.chan_closed |= gone;
-                break;
-            }
-            if rd.status != 0 {
-                n.chan_closed = true;
-                break;
-            }
-            self.apply(&mut n, &buf[..rd.a1]);
+    /// A second holder of the same connection: duplicates of both handles (a program that gave a handle to another thread or process, as a fork does).
+    /// Every holder sees the same bits and the same record in the stack.
+    pub fn duplicate(&self) -> Result<Stream, NetError> {
+        let rights = abi::rights::Rights::SAME.0;
+        let sock = sys::handle_duplicate(self.sock, rights);
+        if sock.status != 0 {
+            return Err(NetError::Sys(sock.status));
         }
-        n.tell();
-        n
+        let ch = sys::handle_duplicate(self.ch, rights);
+        if ch.status != 0 {
+            sys::handle_close(sock.a1 as u64);
+            return Err(NetError::Sys(ch.status));
+        }
+        let s = Stream::new(ch.a1 as u64, sock.a1 as u64);
+        *s.addrs.lock() = *self.addrs.lock();
+        Ok(s)
     }
 
-    /// The stream's event, made at the first need of it.
-    fn event_of(n: &mut Notes) -> Result<u64, NetError> {
-        if n.event == 0 {
-            let e = sys::event_create();
-            if e.status != 0 {
-                return Err(NetError::Sys(e.status));
-            }
-            n.event = e.a1 as u64;
-            n.tell();
-        }
-        Ok(n.event)
-    }
-
-    /// Wait (until `deadline`) until the notices have said `want`, holding no lock while waiting: the wait is for a message on the
-    /// channel or for the word of a thread that read it first.
-    fn wait_known(&self, want: u32, deadline: u64) -> Result<(), NetError> {
-        loop {
-            let event = {
-                let mut n = self.read_notices();
-                if n.known() & want != 0 {
-                    return Ok(());
-                }
-                Self::event_of(&mut n)?
-            };
-            let p = sys::port_create();
-            if p.status != 0 {
-                return Err(NetError::Sys(p.status));
-            }
-            let port = p.a1 as u64;
-            let mut st = 0;
-            for (key, object, mask) in [
-                (0, self.ch, signals::READABLE | signals::PEER_CLOSED),
-                (1, event, want),
-            ] {
-                let b = sys::port_bind_flags(port, object, mask, key, abi::port_flags::ONESHOT);
-                if b.status != 0 {
-                    st = b.status;
-                }
-            }
-            let w = if st == 0 {
-                sys::port_wait(port, deadline).status
-            } else {
-                st
-            };
-            sys::handle_close(port);
-            if st != 0 {
-                return Err(NetError::Sys(st));
-            }
-            if w != 0 {
-                return Err(NetError::TimedOut);
-            }
+    /// The socket's signals now (0 if it cannot be looked at).
+    fn signals(&self) -> u32 {
+        let r = sys::object_signals(self.sock);
+        if r.status == 0 {
+            r.a1 as u32
+        } else {
+            0
         }
     }
 
-    /// Whether the connection has been established (as far as the notices read so far say).
+    /// Where the connect is. A stack that went before the connection was established (the socket peer-closed with neither bit) is a failed connect.
+    pub fn link(&self) -> Link {
+        Self::link_of(self.signals())
+    }
+
+    /// `link` for signals already read.
+    pub fn link_of(sig: u32) -> Link {
+        if sig & pn::bits::CONNECTED != 0 {
+            Link::Up
+        } else if sig & (pn::bits::CONNECT_FAILED | signals::PEER_CLOSED) != 0 {
+            Link::Failed
+        } else {
+            Link::Connecting
+        }
+    }
+
+    /// Whether the connection has been established (it may have ended since).
     pub fn is_connected(&self) -> bool {
-        self.up.load(Ordering::Acquire)
+        self.link() == Link::Up
     }
 
-    /// While the outcome of the connect is unknown, the object and signal that say it has become known (for a `poll`, beside the
-    /// channel): another thread may read the notice that carries it.
-    pub fn connect_watch(&self) -> Result<Option<(u64, u32)>, NetError> {
-        let mut n = self.read_notices();
-        if n.known() & CONNECT_KNOWN != 0 {
-            return Ok(None);
-        }
-        Ok(Some((Self::event_of(&mut n)?, CONNECT_KNOWN)))
+    /// The object and signals that say the connect has an outcome (or the stack went).
+    pub fn connect_wait(&self) -> (u64, u32) {
+        (
+            self.sock,
+            pn::bits::CONNECTED | pn::bits::CONNECT_FAILED | signals::PEER_CLOSED,
+        )
     }
 
-    /// Wait (until `deadline`) for the outcome of `begin_connect`.
+    /// Wait (until `deadline`) for the outcome of `begin_connect`: a wait for a bit. A failed connect is `Err(Stack(status))` with the stack's reason,
+    /// which this call **takes** (as a blocking `connect` on Linux consumes `SO_ERROR`).
     pub fn finish_connect(&self, deadline: u64) -> Result<(), NetError> {
-        self.wait_known(CONNECT_KNOWN, deadline)?;
-        let n = self.notes.lock();
-        if let Some(st) = n.connect_failed {
-            return Err(NetError::Stack(st));
+        loop {
+            match self.link() {
+                Link::Up => return Ok(()),
+                Link::Failed => return Err(self.connect_error()),
+                Link::Connecting => {
+                    let (object, mask) = self.connect_wait();
+                    let w = sys::object_wait(object, mask, deadline);
+                    if w.status != 0 {
+                        return Err(wait_failed(w.status));
+                    }
+                }
+            }
         }
-        if n.connected.is_some() {
-            return Ok(());
+    }
+
+    /// Why the connect failed: the pending error of the stack, taken. A stack that is gone is a reset; an error already taken is `ABORTED`.
+    pub fn connect_error(&self) -> NetError {
+        match self.query(true) {
+            Ok(q) if q.error != 0 => NetError::Stack(q.error),
+            // (the error was taken before, by another holder or call)
+            Ok(_) => NetError::Stack(pn::status::ABORTED),
+            Err(NetError::Closed) => NetError::Stack(pn::status::CONN_RESET),
+            Err(e) => e,
         }
-        Err(NetError::Closed)
     }
 
-    /// The outcome of a connect in progress, without waiting: `None` while it is still going on.
-    pub fn connect_outcome(&self) -> Option<Result<(), i32>> {
-        self.read_notices().outcome()
+    /// `Query`: the stack's record of the connection (a call, answered at once). With `take_error` the pending error is taken in the stack, once for every
+    /// holder of the socket.
+    pub fn query(&self, take_error: bool) -> Result<pn::QueryReply, NetError> {
+        let (status, body) = ep_call(self.ch, &pn::encode_query(take_error), &[], u64::MAX)?;
+        if status != 0 {
+            return Err(NetError::Stack(status));
+        }
+        let q = pn::decode_query_reply(&body).ok_or(NetError::Garbled)?;
+        if (q.state == pn::query_state::ESTABLISHED || q.state == pn::query_state::OVER)
+            && q.remote.1 != 0
+        {
+            *self.addrs.lock() = Some((q.local, q.remote));
+        }
+        Ok(q)
     }
 
-    /// Has the connection failed (a reset arrived, or the channel closed without a clean end)?
-    pub fn failed(&self) -> bool {
-        self.read_notices().reset_seen()
-    }
-
-    /// Did a reset (not a clean close) end the connection?
-    pub fn was_reset(&self) -> bool {
-        self.notes.lock().reset_seen()
+    /// The two addresses of an established connection, asked of the stack the first time and kept (they cannot change). `None` while it is not up.
+    fn tuple(&self) -> Option<Tuple4> {
+        if let Some(t) = *self.addrs.lock() {
+            return Some(t);
+        }
+        if self.link() != Link::Up {
+            return None;
+        }
+        self.query(false).ok()?;
+        *self.addrs.lock()
     }
 
     pub fn local(&self) -> Option<([u8; 4], u16)> {
-        self.notes.lock().connected.map(|c| c.0)
+        self.tuple().map(|t| t.0)
     }
     pub fn remote(&self) -> Option<([u8; 4], u16)> {
-        self.notes.lock().connected.map(|c| c.1)
+        self.tuple().map(|t| t.1)
     }
     pub fn socket(&self) -> u64 {
         self.sock
@@ -953,37 +1001,99 @@ impl Stream {
         self.ch
     }
 
-    /// Read up to `buf.len()` bytes, waiting until `deadline`. `Ok(0)` is a **clean** end of the stream (the peer's FIN
-    /// arrived); a reset, a retransmission give-up or the stack's death is `Err(Stack(CONN_RESET))`, never end-of-file
-    /// (S9-SPEC 8.5).
+    /// Did a reset, not a clean close, end the connection? The `RESET` bit, or the stack's death (the socket peer-closed with neither `FIN` nor `RESET`).
+    pub fn was_reset(&self) -> bool {
+        Self::reset_of(self.signals())
+    }
+
+    /// `was_reset` for signals already read.
+    pub fn reset_of(sig: u32) -> bool {
+        pn::bits::is_reset(sig)
+    }
+
+    /// The object and signals to wait for before `try_read` can answer (data, or the end of the stream).
+    pub fn read_wait(&self) -> (u64, u32) {
+        (
+            self.sock,
+            signals::READABLE | signals::PEER_CLOSED | signals::WRITE_CLOSED,
+        )
+    }
+
+    /// The object and signals to wait for before `try_write` can take a byte (room, or the end).
+    pub fn write_wait(&self) -> (u64, u32) {
+        (self.sock, signals::WRITABLE | signals::PEER_CLOSED)
+    }
+
+    /// Read up to `buf.len()` bytes if any are there: `WouldBlock` if not. `Ok(0)` is a **clean** end of the stream (the peer's FIN arrived: its bit is up);
+    /// a reset, a retransmission give-up or the stack's death is `Err(Stack(CONN_RESET))`, never end-of-file (S9-SPEC 8.5).
+    pub fn try_read(&self, buf: &mut [u8]) -> Result<usize, NetError> {
+        let r = sys::socket_read(self.sock, buf.as_mut_ptr(), buf.len());
+        match r.status() {
+            Some(Status::Ok) => Ok(r.a1),
+            Some(Status::ShouldWait) => Err(NetError::WouldBlock),
+            // (the bit was set before the end of the stream, so it is seen with it: no wait, and no notice that another holder read first)
+            Some(Status::PeerClosed) => self.end_of_stream(),
+            _ => Err(NetError::Sys(r.status)),
+        }
+    }
+
+    /// `try_read` into a vector (`socket_readv`, IPK3): the bytes are scattered over `iov` (`(address, length)` pairs, at most `SOCKET_IO_MAX` bytes in all). With `peek` they are
+    /// copied and not taken (`MSG_PEEK`). The answers are `try_read`'s.
+    pub fn try_readv(&self, iov: &[[u64; 2]], peek: bool) -> Result<usize, NetError> {
+        let flags = if peek {
+            abi::socket_read_flags::PEEK
+        } else {
+            0
+        };
+        let r = sys::socket_xferv(self.sock, false, iov, flags);
+        match r.status() {
+            Some(Status::Ok) => Ok(r.a1),
+            Some(Status::ShouldWait) => Err(NetError::WouldBlock),
+            Some(Status::PeerClosed) => self.end_of_stream(),
+            _ => Err(NetError::Sys(r.status)),
+        }
+    }
+
+    /// `try_write` from a vector (`socket_writev`, IPK3): what fits of the gathered segments (at most `SOCKET_IO_MAX` bytes in all). The answers are `try_write`'s.
+    pub fn try_writev(&self, iov: &[[u64; 2]]) -> Result<usize, NetError> {
+        let w = sys::socket_xferv(self.sock, true, iov, 0);
+        match w.status() {
+            Some(Status::Ok) if w.a1 > 0 => Ok(w.a1),
+            Some(Status::Ok) | Some(Status::ShouldWait) => Err(NetError::WouldBlock),
+            Some(Status::PeerClosed) => Err(NetError::Stack(pn::status::CONN_RESET)),
+            _ => Err(NetError::Sys(w.status)),
+        }
+    }
+
+    /// The capacity of this end's inbound queue (`socket_set_capacity`, IPK2): what the stack may queue for the program before it reads. The stack never grows it itself (OD442).
+    pub fn set_capacity(&self, bytes: u64) -> Result<(), NetError> {
+        let r = sys::socket_set_capacity(self.sock, bytes);
+        if r.status == 0 {
+            Ok(())
+        } else {
+            Err(NetError::Sys(r.status))
+        }
+    }
+
+    /// Read up to `buf.len()` bytes, waiting until `deadline`: a try and an `object_wait`.
     pub fn read(&self, buf: &mut [u8], deadline: u64) -> Result<usize, NetError> {
         loop {
-            let r = sys::socket_read(self.sock, buf.as_mut_ptr(), buf.len());
-            match r.status() {
-                Some(Status::Ok) if r.a1 > 0 => return Ok(r.a1),
-                Some(Status::Ok) => return Ok(0),
-                Some(Status::ShouldWait) => {
-                    let w = sys::object_wait(
-                        self.sock,
-                        signals::READABLE | signals::PEER_CLOSED | signals::WRITE_CLOSED,
-                        deadline,
-                    );
+            match self.try_read(buf) {
+                Err(NetError::WouldBlock) => {
+                    let (object, mask) = self.read_wait();
+                    let w = sys::object_wait(object, mask, deadline);
                     if w.status != 0 {
-                        return Err(NetError::TimedOut);
+                        return Err(wait_failed(w.status));
                     }
                 }
-                Some(Status::PeerClosed) => return self.end_of_stream(deadline),
-                _ => return Err(NetError::Sys(r.status)),
+                r => return r,
             }
         }
     }
 
-    /// The socket ended: clean only if `PeerFin` arrived on the channel (the stack sends it before it shuts the socket).
-    fn end_of_stream(&self, deadline: u64) -> Result<usize, NetError> {
-        // (neither yet: the notice may still be on its way)
-        self.wait_known(END_KNOWN, deadline)?;
-        let n = self.notes.lock();
-        if n.reset.is_none() && n.peer_fin {
+    /// The socket ended: clean if the peer's FIN was seen (the stack sets its bit before it shuts down), whether or not a reset followed (T404).
+    fn end_of_stream(&self) -> Result<usize, NetError> {
+        if pn::bits::is_clean_end(self.signals()) {
             return Ok(0);
         }
         Err(NetError::Stack(pn::status::CONN_RESET))
@@ -996,43 +1106,29 @@ impl Stream {
             return Ok(0);
         }
         loop {
-            // (one call takes at most the socket's buffer size)
-            let n = data.len().min(abi::limits::SOCKET_IO_MAX);
-            let w = sys::socket_write(self.sock, data.as_ptr(), n);
-            match w.status() {
-                Some(Status::Ok) if w.a1 > 0 => return Ok(w.a1),
-                Some(Status::Ok) | Some(Status::ShouldWait) => {
-                    let o = sys::object_wait(
-                        self.sock,
-                        signals::WRITABLE | signals::PEER_CLOSED,
-                        deadline,
-                    );
-                    if o.status != 0 {
-                        return Err(NetError::TimedOut);
+            match self.try_write(data) {
+                Err(NetError::WouldBlock) => {
+                    let (object, mask) = self.write_wait();
+                    let w = sys::object_wait(object, mask, deadline);
+                    if w.status != 0 {
+                        return Err(wait_failed(w.status));
                     }
                 }
-                // (a write refused for quota or memory fails at once with the kernel's status, below: no event says that room is back, OD420)
-                Some(Status::PeerClosed) => {
-                    drop(self.read_notices());
-                    return Err(NetError::Stack(pn::status::CONN_RESET));
-                }
-                _ => return Err(NetError::Sys(w.status)),
+                r => return r,
             }
         }
     }
 
-    /// One write of what fits now, never waiting. No room is `TimedOut`; a refusal for memory or quota is the kernel's own status
-    /// (the socket stays writable, so a caller that took it for no room would wait for a rise that never comes).
+    /// One write of what fits now, never waiting. No room is `WouldBlock`; a refusal for memory or quota is the kernel's own status (the socket stays
+    /// writable, so a caller that took it for no room would wait for a rise that never comes). The end of the connection is `Stack(CONN_RESET)`.
     pub fn try_write(&self, data: &[u8]) -> Result<usize, NetError> {
+        // (one call takes at most the socket's buffer size)
         let n = data.len().min(abi::limits::SOCKET_IO_MAX);
         let w = sys::socket_write(self.sock, data.as_ptr(), n);
         match w.status() {
             Some(Status::Ok) if w.a1 > 0 => Ok(w.a1),
-            Some(Status::Ok) | Some(Status::ShouldWait) => Err(NetError::TimedOut),
-            Some(Status::PeerClosed) => {
-                drop(self.read_notices());
-                Err(NetError::Stack(pn::status::CONN_RESET))
-            }
+            Some(Status::Ok) | Some(Status::ShouldWait) => Err(NetError::WouldBlock),
+            Some(Status::PeerClosed) => Err(NetError::Stack(pn::status::CONN_RESET)),
             _ => Err(NetError::Sys(w.status)),
         }
     }
@@ -1055,15 +1151,109 @@ impl Stream {
     pub fn abort(&self) {
         let _ = send_msg(self.ch, &pn::encode_abort());
     }
+
+    /// `SetOption`: `NODELAY`, a buffer size or `LINGER_ABORT`, which the stack keeps for every holder.
+    pub fn set_option(&self, option: u16, value: u32) -> Result<(), NetError> {
+        send_msg(self.ch, &pn::encode_set_option(option, value))
+    }
+
+    /// `WatchDrain`: the stack raises `bits::DRAINED` on the socket once the peer has acknowledged every byte it holds. Nothing is shut down.
+    /// A call: the stack clears a bit left by an earlier drain before it answers, so the bit that rises next is this one's.
+    pub fn watch_drain(&self) -> Result<(), NetError> {
+        match ep_call(self.ch, &pn::encode_watch_drain(), &[], u64::MAX)? {
+            (0, _) => Ok(()),
+            (status, _) => Err(NetError::Stack(status)),
+        }
+    }
+
+    /// Has the drain the stack was asked to watch happened, or has the connection ended (so that it never will)?
+    pub fn is_drained(&self) -> bool {
+        self.signals() & (pn::bits::DRAINED | pn::bits::RESET | signals::PEER_CLOSED) != 0
+    }
+
+    /// The object and signals to wait for after `watch_drain`: the bit, or the end of the connection.
+    pub fn drain_wait(&self) -> (u64, u32) {
+        (
+            self.sock,
+            pn::bits::DRAINED | pn::bits::RESET | signals::PEER_CLOSED,
+        )
+    }
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
         sys::handle_close(self.sock);
         sys::handle_close(self.ch);
-        let event = self.notes.get_mut().event;
-        if event != 0 {
-            sys::handle_close(event);
+    }
+}
+
+/// One call on an endpoint channel (`Connect`, `Query`): the request and its handles, and the answer `(status, body)`. On a failed send every handle is
+/// closed here, on a sent request the stack owns them. One call, once (OD421): nothing is sent again.
+fn ep_call(ch: u64, req: &[u8], send: &[u64], deadline: u64) -> Result<(i32, FVec<u8>), NetError> {
+    ep_call_with(ch, req, send, deadline, false)
+}
+
+/// `ep_call`, waiting again for a call a signal interrupted after the stack read it when `resume_kept` (the call is never given up with its answer unread).
+fn ep_call_with(
+    ch: u64,
+    req: &[u8],
+    send: &[u64],
+    deadline: u64,
+    resume_kept: bool,
+) -> Result<(i32, FVec<u8>), NetError> {
+    let (rep, len) = ep_call_raw(ch, req, send, deadline, resume_kept)?;
+    let Some((status, body)) = pn::decode_ep_reply(&rep[..len]) else {
+        return Err(NetError::Garbled);
+    };
+    Ok((status, FVec::try_from_slice(body)?))
+}
+
+/// The call of `ep_call_with`, answering the reply's bytes as they came (the buffer and the length used): nothing is made after the answer has been read, so
+/// a caller that must not lose it (an accept) decodes it in place.
+fn ep_call_raw(
+    ch: u64,
+    req: &[u8],
+    send: &[u64],
+    deadline: u64,
+    resume_kept: bool,
+) -> Result<(FVec<u8>, usize), NetError> {
+    let Some(mut rep) = FVec::try_with_capacity(64)
+        .ok()
+        .and_then(|mut v: FVec<u8>| {
+            v.try_resize(64, 0).ok()?;
+            Some(v)
+        })
+    else {
+        for &h in send {
+            sys::handle_close(h);
+        }
+        return Err(NetError::Sys(Status::NoMemory.code()));
+    };
+    let mut r = rpc::call(ch, req, send, &mut rep, &mut [], deadline);
+    if resume_kept {
+        // (an accept whose request the stack has read is not given up on a signal: the stack answers at once, and the connection it matched to the call is the
+        // caller's from the answer on, so the call is waited for again until it ends)
+        // (only a signal's interrupt is waited out: a kept reply that could not be copied would fail the same way again, and is the plain failure it is)
+        while let Err(rpc::CallError::Interrupted(id)) = r {
+            r = rpc::resume(ch, id, &mut rep, &mut [], deadline);
+        }
+    }
+    match r {
+        Ok((len, _)) => Ok((rep, len)),
+        Err(e) => {
+            for &h in send {
+                sys::handle_close(h);
+            }
+            let s = e.status();
+            Err(if s == Status::Interrupted.code() {
+                NetError::Interrupted
+            } else if s == Status::TimedOut.code() {
+                NetError::TimedOut
+            } else if s == Status::PeerClosed.code() {
+                NetError::Closed
+            } else {
+                NetError::Sys(s)
+            })
         }
     }
 }

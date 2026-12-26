@@ -1663,11 +1663,24 @@ pub mod sys {
             [socket as usize, bytes as usize, len, flags as usize, 0, 0],
         )
     }
-    /// `socket_set_capacity(socket, bytes)` (IPK2): the capacity of this end's inbound data, rounded up to a whole page; needs READ on the end; at least one page
-    /// (`abi::limits::SOCKET_PAGE`), no maximum. The pages are charged to the socket's maker as they are taken, not when the capacity is set.
+    /// `socket_set_capacity(socket, bytes, 0)` (IPK2): the capacity of this end's inbound data, rounded up to a whole page; needs READ on the end; at least one page
+    /// (`abi::limits::SOCKET_PAGE`), no maximum. The pages are charged to the end's maker as they are taken, not when the capacity is set.
     pub fn socket_set_capacity(socket: u64, bytes: u64) -> Ret {
+        socket_set_capacity_flags(socket, bytes, 0)
+    }
+    /// `socket_set_capacity(socket, bytes, flags)` (T406): with `abi::socket_capacity_flags::PEER` the capacity of the **peer's** inbound queue, as a writer sizes a pipe: needs
+    /// WRITE on the end, at most `abi::limits::SOCKET_PEER_CAPACITY_MAX`; PEER_CLOSED with no peer.
+    pub fn socket_set_capacity_flags(socket: u64, bytes: u64, flags: u64) -> Ret {
         syscall(
             SOCKET_SET_CAPACITY,
+            [socket as usize, bytes as usize, flags as usize, 0, 0, 0],
+        )
+    }
+    /// `socket_set_watermark(socket, bytes)` (T410): this end's low-water mark (`SO_RCVLOWAT`): its READABLE rises only once `bytes` are queued, or the stream has ended,
+    /// or the peer can write no more. Needs READ; `bytes` at least 1.
+    pub fn socket_set_watermark(socket: u64, bytes: u64) -> Ret {
+        syscall(
+            SOCKET_SET_WATERMARK,
             [socket as usize, bytes as usize, 0, 0, 0, 0],
         )
     }

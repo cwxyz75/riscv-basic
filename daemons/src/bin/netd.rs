@@ -9,8 +9,8 @@
 //! stream waiting on the socket's WRITABLE (the kernel lowers it until the client's next read, NR14); one refused with nothing unread at the
 //! client (its quota is spent elsewhere, so no read of this socket can help) resets the stream, reason 3 (NR15, NET15).
 //!
-//! Handles (startup message): `NetRing`, `NetRxPool` (read-only, no DMA right), `NetTxPool`, the doorbell events
-//! `NetEventToStack` (wait) and `NetEventToDriver` (signal), `NetCtl` (the driver's control channel), `ServiceRegistry` (a
+//! Handles (startup message): `NetRing`, `NetRxPool` (read-only, no DMA right), `NetTxPool`, `NetCtl` (the driver's control
+//! channel, whose user bit 0 is the doorbell both ways), `ServiceRegistry` (a
 //! connection with `PUBLISH`, to publish `/svc/net`, `/svc/net-priv` and `/svc/net-config`) and `ServiceInit` (a channel
 //! from `netsup`, which sends a fresh control channel whenever it restarts the driver).
 #![no_std]
@@ -29,6 +29,7 @@ mod netshm;
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
+use netcore::{AcceptBit, BitAction};
 use netcore::{
     Admission, Admit, Config, ConnId, Core as Net, Device, EpId, Event, FailReason, ListenerId,
     ResetReason, TcpConfig, TcpEvent,
@@ -39,7 +40,7 @@ use netring::{
 };
 use netshm::Shm;
 use proto::net::{self as pn, Budget, Class, EpRequest, HeldSocks, Pressure, Request};
-use proto::netledger::{self as ledger, Charge, Ledger, Starved};
+use proto::netledger::{self as ledger, Charge, Ledger};
 use proto::startup::Role;
 use rt::abi::signals;
 use rt::abi::status::Status as Sys;
@@ -47,7 +48,7 @@ use rt::ring;
 use rt::service::{self, Core, Req, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
-use svc::{AccountId, CookieBegin, Limits};
+use svc::{AccountId, Limits};
 
 const RING_VA: u64 = 0x510_0000;
 const RX_VA: u64 = 0x520_0000;
@@ -70,6 +71,27 @@ const EXIT_NO_BUDGET: i32 = 9;
 /// Keys of events that are not connections (top bit set, so they never collide with a connection's).
 const KEY_DOORBELL: u64 = 1 << 63 | 1;
 const KEY_DRIVER: u64 = 1 << 63 | 2;
+/// The doorbell: user bit 0 of the control channel (what `netdrv` rings with `object_signal_peer`).
+const DOORBELL: u32 = 1 << 24;
+
+/// The doorbell's bits: 0 "a ring I consume became non-empty", 1 "state, generation or link changed" (NET-SPEC 5.5).
+const DOORBELL_BITS: u32 = DOORBELL | 1 << 25;
+
+/// Watch the driver's control channel (NET-SPEC 5.5 as amended 2026-12-20): **one EDGE binding hears the doorbell bits and the driver's death**
+/// (nothing lowers the bits: every ring wakes the stack, even with a bit already up), and a level binding on READABLE for the control messages.
+/// Both are made before the stack's flag is raised. A death is reported once; `poll_ctl` runs every pass and finds the closed channel.
+fn watch_driver(port: u64, ctl: u64) -> bool {
+    sys::port_bind_flags(
+        port,
+        ctl,
+        DOORBELL_BITS | signals::PEER_CLOSED,
+        KEY_DOORBELL,
+        rt::abi::port_flags::EDGE,
+    )
+    .status
+        == 0
+        && sys::port_bind(port, ctl, signals::READABLE, KEY_DRIVER).status == 0
+}
 const KEY_SUP: u64 = 1 << 63 | 3;
 /// Keys of a stream's socket bindings: bit 62 set, the stream's key above bit 1, which of the two in bit 0.
 const KEY_SOCK: u64 = 1 << 62;
@@ -94,27 +116,26 @@ enum Conn {
         ep: EpId,
         dropped: u32,
         account: AccountId,
+        /// The local port (for `Query`).
+        port: u16,
     },
     /// A TCP stream's endpoint channel (S9): control and notices; the bytes travel on the socket it names.
     Stream(Box<StreamState>),
-    /// A TCP listener's endpoint channel: posted accepts arrive here, `Accepted` notices leave. It charged `CONN_BYTES` to `account`.
-    /// `starved`: the listener is in the stack's queue of those to tell `ROOM` (once at a time).
+    /// A TCP listener's endpoint channel: `Accept` calls arrive here, and the bit that says a connection waits (`pn::LISTENER_WAITING`) is set on the
+    /// client's end of it. It charged `CONN_BYTES` to `account`.
     TcpListener {
         lid: ListenerId,
         account: AccountId,
-        starved: bool,
+        /// The bit on the client's end of the channel (the stack's record of it: up exactly while the accept queue is not empty).
+        bit: AcceptBit,
+        /// The local port (for `Query`).
+        port: u16,
     },
 }
 
-/// What a connection's `Connect` or `Accept` request keeps while its endpoint lives, in held bytes of its client's account and the pool (`svc::cookies`: the entry's share
-/// of the heap's chunks, as the maps hold it, and the reserve for its notice). The held-bytes limits below are counted in these, so that they bound the cookies a client may
-/// have at once (the connections it may have: a live endpoint keeps its one cookie) and not the price of one, which is the heap's and is what it is.
-const COOKIE_COST: u32 = svc::cookies::ENTRY_BYTES + svc::cookies::RESERVE;
-/// The cookies one client of the stack may keep at once (its held bytes were 64 KiB at the 96 bytes a cookie was charged once: 682, which the suite's 300 queued
-/// connections of one client are well within).
-const CLIENT_COOKIES: u32 = 682;
-/// The cookies all the clients together may keep at once (the pool's held bytes were 256 KiB at 96 bytes a cookie: 2,730).
-const POOL_COOKIES: u32 = 2730;
+/// What the stack may hold at once for its clients' replies, in held bytes: of one client's account, and of the pool.
+const CLIENT_HELD_BYTES: u32 = 64 * 1024;
+const POOL_HELD_BYTES: u32 = 256 * 1024;
 
 /// What the stack keeps for a stream, in bytes charged to its account when it is made and given back exactly when it goes (NET7, NET13): its
 /// state, the core's record of the connection and its index rows, netd's own rows of it (the tables below), a held socket's two index rows,
@@ -151,8 +172,6 @@ const ENDPOINT_BYTES: u64 = pn::round_charge(
 enum Phase {
     /// Opened; no `Connect` yet.
     Fresh,
-    /// A posted accept of a listener, waiting for a SYN.
-    Posted,
     /// `Connect` accepted, handshake in progress.
     Connecting,
     Established,
@@ -167,20 +186,13 @@ struct StreamState {
     core: Option<ConnId>,
     sock: Option<u64>,
     account: AccountId,
-    /// The client's cookie (for `Accepted`/`Connected` notices); and the core's accept cookie while posted.
-    cookie: u32,
-    accept_cookie: u32,
-    listener: Option<u64>,
+    /// Its record's charge was given back already (an accept whose caller was gone): closing it refunds nothing.
+    uncharged: bool,
     nodelay: bool,
     rd_bound: bool,
     rd_armed: bool,
     wr_bound: bool,
     wr_armed: bool,
-    /// The listener's id while posted.
-    lid: Option<ListenerId>,
-    /// Its accept was posted when the pool had no room for its record and a connection was already waiting: that connection's record is
-    /// its own (nothing was charged at the post).
-    prepaid: bool,
     /// The configuration or link went away: report any reset as such.
     lost: bool,
     /// The peer's FIN has arrived (in order) and was reported.
@@ -188,6 +200,19 @@ struct StreamState {
     /// The client shut its write side down and we told the core.
     client_eof: bool,
     sock_shut: bool,
+    /// The two addresses of the connection, once it is established (`Query`).
+    local: ([u8; 4], u16),
+    remote: ([u8; 4], u16),
+    /// The pending error, a status (0: none): why the connect failed or the connection was reset. `Query` takes it, once, for every holder of the
+    /// socket (SKT1). It stays, with the rest of the record, in `Phase::Over` until the endpoint channel closes.
+    error: i32,
+    /// `SO_SNDBUF` and `SO_RCVBUF` as set (0: unset); a `Connect` that carries 0 uses them.
+    snd_buf: u32,
+    rcv_buf: u32,
+    /// `SO_LINGER` with a zero time: the last holder's close aborts the connection (an RST) instead of draining it.
+    linger_abort: bool,
+    /// `WatchDrain` was asked and `bits::DRAINED` is not up yet.
+    watch_drain: bool,
 }
 
 impl StreamState {
@@ -198,20 +223,23 @@ impl StreamState {
             core: None,
             sock: None,
             account,
-            cookie: 0,
-            accept_cookie: 0,
-            listener: None,
+            uncharged: false,
             nodelay: false,
             rd_bound: false,
             rd_armed: false,
             wr_bound: false,
             wr_armed: false,
-            lid: None,
-            prepaid: false,
             lost: false,
             fin_seen: false,
             client_eof: false,
             sock_shut: false,
+            local: ([0; 4], 0),
+            remote: ([0; 4], 0),
+            error: 0,
+            snd_buf: 0,
+            rcv_buf: 0,
+            linger_abort: false,
+            watch_drain: false,
         }
     }
 }
@@ -314,8 +342,7 @@ struct Netd {
     core: Core<Conn>,
     net: Net,
     shm: Shm,
-    to_driver: u64,
-    to_stack: u64,
+    /// The driver's control channel: its user bit 0 is the doorbell both ways (NET-SPEC 5.5, OD397).
     ctl: Option<u64>,
     link: Link,
     last_generation: u64,
@@ -323,19 +350,13 @@ struct Netd {
     tx: Pool,
     tx_free: Vec<u32>,
     eps: BTreeMap<EpId, u64>,
-    /// Core connection id to the stream's key; listener id to its channel's key; core accept cookie to the stream's key.
+    /// Core connection id to the stream's key; listener id to its channel's key.
     streams: BTreeMap<ConnId, u64>,
     listeners: BTreeMap<ListenerId, u64>,
-    accepts: BTreeMap<u32, u64>,
-    next_accept: u32,
     /// The sockets the stack holds (a socket may serve one connection only: S9-SPEC 8.3), indexed.
     held: HeldSocks,
     /// What each live core connection holds against its account (given back when the connection leaves the table).
     charged: Ledger,
-    /// Listeners whose posted accept was refused for want of memory: told (`ROOM`) when it is back.
-    starved: Starved,
-    /// What the largest refusal waiting for `ROOM` needs of the pool (a connection's buffers, which a record's worth does not show).
-    starved_need: u64,
     /// The memory the stack's streams may use (read once at start), and whether the pool is under pressure.
     budget: Budget,
     pressure: Pressure,
@@ -369,6 +390,26 @@ struct Netd {
     /// Negative controls (`FAULT=` in the environment): never signal the driver; crash on a marked datagram.
     fault_no_doorbell: bool,
     fault_crash: bool,
+    /// The negative control of SKT1's order rule (`FAULT=late-fin`): the bit FIN is raised only after the socket is shut, with a gap a reader can win.
+    fault_late_fin: bool,
+    /// Negative controls of SKT2 (`FAULT=refuse-accept`, `FAULT=caller-gone`), each for the first `Accept` only: the first is charged more than any pool holds, so the ledger
+    /// refuses it for real; the answer to the first is taken to have found its caller gone, so the put-back runs for real.
+    fault_refuse_accept: bool,
+    fault_caller_gone: bool,
+}
+
+/// Tell the client the peer's FIN (the bit), then end its byte stream (the shutdown): in that order, so that a reader that sees the end sees the bit
+/// (the kernel's order rule, S9-SPEC 8.5). `late` is the negative control (`FAULT=late-fin`): the order reversed, with a gap, which the tests must catch.
+fn fin_then_shutdown(sock: u64, late: bool) {
+    if late {
+        sys::socket_shutdown(sock);
+        let until = sys::clock_ns() + 2_000_000;
+        while sys::clock_ns() < until {}
+        let _ = sys::object_signal_peer(sock, 0, pn::bits::FIN);
+    } else {
+        let _ = sys::object_signal_peer(sock, 0, pn::bits::FIN);
+        sys::socket_shutdown(sock);
+    }
 }
 
 fn now_ns() -> u64 {
@@ -518,14 +559,9 @@ impl Netd {
                     sys::handle_close(old);
                 }
                 self.detach();
-                let bound = sys::port_bind(
-                    self.core.port(),
-                    hs[0],
-                    signals::READABLE | signals::PEER_CLOSED,
-                    KEY_DRIVER,
-                );
+                let bound = watch_driver(self.core.port(), hs[0]);
                 // (nothing else would wake the stack for this driver: end, and be started again)
-                if bound.status != 0 {
+                if !bound {
                     rt::println!("netd: cannot watch the driver's channel");
                     self.core.exit_with(NO_WAKE);
                 }
@@ -555,14 +591,12 @@ impl Netd {
             let moved = self.pump_streams();
             self.drain_tcp();
             self.grant_growth();
-            self.wake_starved();
             // (loopback streams work with no driver: keep looping while bytes move)
             self.take_ready_conns();
             self.more = moved
                 || !self.ready.is_empty()
                 || self.net.tcp_has_wants()
-                || self.parked_grantable()
-                || self.starved_ready();
+                || self.parked_grantable();
             return;
         }
         ring::withdraw(&self.shm, ctl::NET_WAITING);
@@ -643,7 +677,6 @@ impl Netd {
         }
         // what the streams' buffers want (a grant opens a window the egress then tells the peer of)
         self.grant_growth();
-        self.wake_starved();
         // frames to send, at most M per pass
         let (published, ev) = {
             let mut dev = TxDev {
@@ -663,7 +696,9 @@ impl Netd {
         }
         if (published || returned) && must_signal(&self.shm, ctl::DRV_WAITING) {
             if !self.fault_no_doorbell {
-                let _ = sys::object_signal(self.to_driver, 0, 1 << 24);
+                if let Some(ch) = self.ctl {
+                    let _ = sys::object_signal_peer(ch, 0, DOORBELL);
+                }
             }
             self.shm.count(stat::DOORBELLS_SENT);
         } else if published || returned {
@@ -680,11 +715,8 @@ impl Netd {
         // (what the egress delivered over loopback)
         self.take_ready_conns();
         // (a want that arose in the egress itself, a loopback segment, is granted by the next pass)
-        self.more = again
-            || !self.ready.is_empty()
-            || self.net.tcp_has_wants()
-            || self.parked_grantable()
-            || self.starved_ready();
+        self.more =
+            again || !self.ready.is_empty() || self.net.tcp_has_wants() || self.parked_grantable();
     }
 
     fn violation(&mut self) {
@@ -715,6 +747,17 @@ impl Netd {
                     ttl,
                     payload,
                 } => self.deliver(ep, |d| pn::encode_echo_reply(d, src, seq, ttl, &payload)),
+                // a port unreachable for a connected UDP endpoint: its error bit goes up on the client's end of its channel (a level; `Query` lowers it),
+                // set again at each arrival so that a binding with EDGE hears every one
+                // (only while the error is still pending in the core: a `Query` that took it since leaves no bit with no error behind. The event and this
+                // raise are in one pass, with no request handled between, and this check keeps it so if that ever changes)
+                Event::UdpError { ep } => {
+                    let pending = self.net.udp_record(ep).is_some_and(|r| r.error);
+                    let ch = self.eps.get(&ep).and_then(|&key| self.core.channel_of(key));
+                    if let (true, Some(ch)) = (pending, ch) {
+                        let _ = sys::object_signal_peer(ch, 0, pn::udp_bits::ERROR);
+                    }
+                }
                 Event::Notice {
                     ep,
                     code,
@@ -762,6 +805,11 @@ impl Netd {
         let _ = self
             .core
             .reply(rq, pn::encode_reply(txid, status, body), None);
+    }
+
+    /// The answer to a call on an endpoint channel (`Connect`, `Query`): its status and body, under the call's reply id.
+    fn ep_reply(&mut self, rq: Req, status: i32, body: &[u8]) {
+        let _ = self.core.reply(rq, pn::encode_ep_reply(status, body), None);
     }
 
     fn open_conn(&mut self, rq: Req, class: Class, msg: &[u8], hs: &[u64]) {
@@ -869,6 +917,7 @@ impl Netd {
                         ep,
                         dropped: 0,
                         account,
+                        port,
                     },
                 ) {
                     Ok(k) => {
@@ -999,7 +1048,8 @@ impl Netd {
         }
     }
 
-    fn endpoint_request(&mut self, key: u64, ep: EpId, msg: &[u8], hs: &[u64]) {
+    fn endpoint_request(&mut self, rq: Req, ep: EpId, msg: &[u8], hs: &[u64]) {
+        let key = rq.key;
         for &h in hs {
             sys::handle_close(h);
         }
@@ -1031,6 +1081,43 @@ impl Netd {
                 cookie,
                 self.net.send_echo(ep, dst, seq, payload, cookie, now),
             ),
+            // a UDP endpoint's record: its binding, its peer if connected, and the pending error, which is taken once; the bit that says there is one goes
+            // down with it (OD442 (3)), before the answer, so the caller who has the error never sees the bit up for it
+            EpRequest::Query { take_error } => {
+                let rec = self.net.udp_record(ep);
+                let port = match self.core.conn(key) {
+                    Some(Conn::Endpoint { port, .. }) => *port,
+                    _ => 0,
+                };
+                let mut error = 0;
+                if take_error && self.net.take_udp_error(ep) {
+                    error = pn::status::CONN_REFUSED;
+                    if let Some(ch) = self.core.channel_of(key) {
+                        let _ = sys::object_signal_peer(ch, pn::udp_bits::ERROR, 0);
+                    }
+                }
+                let q = pn::QueryReply {
+                    state: pn::query_state::FRESH,
+                    nodelay: false,
+                    linger_abort: false,
+                    local: (rec.and_then(|r| r.addr).unwrap_or([0; 4]), port),
+                    remote: rec.and_then(|r| r.peer).unwrap_or(([0; 4], 0)),
+                    snd_buf: 0,
+                    rcv_buf: 0,
+                    error,
+                    unacked: 0,
+                    unsent: 0,
+                };
+                return self.ep_reply(rq, pn::status::OK, &pn::encode_query_reply(&q));
+            }
+            // connect to one peer, or disconnect: the stack drops the others' datagrams from now on
+            EpRequest::ConnectUdp { peer } => {
+                let status = match self.net.connect_udp(ep, peer) {
+                    Ok(()) => pn::status::OK,
+                    Err(_) => pn::status::BAD_REQUEST,
+                };
+                return self.ep_reply(rq, status, &[]);
+            }
             // stream operations on a datagram endpoint: a protocol violation
             _ => return self.core.violation(key),
         };
@@ -1111,70 +1198,6 @@ impl Netd {
         self.core.account_of(key).unwrap_or(svc::ROOT)
     }
 
-    fn notice(&mut self, key: u64, code: u16, cookie: u32, detail: u32) {
-        let _ = self
-            .core
-            .send(key, pn::encode_notice(code, cookie, detail), None);
-    }
-
-    /// The notice that answers a `Connect` or `Accept` cookie (OD207): remembered on the channel the request came on, then sent there.
-    fn cookie_notice(&mut self, key: u64, cookie: u32, bytes: Vec<u8>) {
-        let _ = self.core.send_cookie_notice(key, cookie, bytes);
-    }
-
-    /// A `Connect` or `Accept` with `cookie` arrived on `key` (OD207): `true` if it is new and is to be acted on. A cookie the channel
-    /// remembers is not acted on: the request's handles are closed, and the first notice is sent again if it has been sent (if it has
-    /// not, its one notice answers both). An account with no room for the cookie refuses the request.
-    fn cookie_new(&mut self, key: u64, cookie: u32, hs: &[u64]) -> bool {
-        match self.core.begin_cookie(key, cookie) {
-            CookieBegin::New => true,
-            CookieBegin::Replay(bytes) => {
-                for &h in hs {
-                    sys::handle_close(h);
-                }
-                match falloc::FVec::try_from_slice(&bytes) {
-                    Ok(copy) => {
-                        let _ = self.core.send(key, copy, None);
-                    }
-                    // (no heap for the copy of a 64-byte notice: the connection ends and the client asks again)
-                    Err(_) => self.core.close_conn(key),
-                }
-                false
-            }
-            CookieBegin::InFlight => {
-                for &h in hs {
-                    sys::handle_close(h);
-                }
-                false
-            }
-            CookieBegin::Quota => {
-                for &h in hs {
-                    sys::handle_close(h);
-                }
-                self.notice(
-                    key,
-                    pn::notice::CONNECT_FAILED,
-                    cookie,
-                    pn::status::QUOTA as u32,
-                );
-                false
-            }
-            // (the heap had no room for the cookie's entry: refused as an account with no room is)
-            CookieBegin::NoMemory => {
-                for &h in hs {
-                    sys::handle_close(h);
-                }
-                self.notice(
-                    key,
-                    pn::notice::CONNECT_FAILED,
-                    cookie,
-                    pn::status::NO_MEMORY as u32,
-                );
-                false
-            }
-        }
-    }
-
     /// Is `h` a socket we may serve (S9-SPEC 8.3)? A channel, a socket without READ, WRITE or WAIT, a socket we already hold
     /// and the peer of one we hold are refused; an admitted socket is recorded.
     fn admit_socket(&mut self, h: u64) -> bool {
@@ -1187,6 +1210,12 @@ impl Netd {
                 Some(Sys::Ok) | Some(Sys::ShouldWait) | Some(Sys::PeerClosed) => {}
                 _ => return false,
             }
+        }
+        // (the stack sets the client's bits through this end: without SIGNAL_PEER it could not say how the connection went. Setting nothing is the
+        // probe; a socket whose peer is already gone is admitted, as it is for the reads above)
+        match sys::object_signal_peer(h, 0, 0).status() {
+            Some(Sys::Ok) | Some(Sys::PeerClosed) => {}
+            _ => return false,
         }
         let port = sys::port_create();
         if port.status != 0 {
@@ -1322,28 +1351,14 @@ impl Netd {
                     sys::handle_close(ch);
                     return self.reply(rq, txid, status, &[]);
                 }
-                // (the room for this listener's place in the queue of those to tell `ROOM` is kept now, so that a refusal for want of memory
-                // can be recorded when the heap has none)
-                let kept = self.starved.reserve() && {
-                    let ok = self.core.reserve_delivery_slot();
-                    if !ok {
-                        self.starved.release();
-                    }
-                    ok
-                };
-                if !kept {
-                    self.refund(account, CONN_BYTES);
-                    self.net.tcp_close_listener(lid);
-                    sys::handle_close(ch);
-                    return self.reply(rq, txid, pn::status::NO_MEMORY, &[]);
-                }
                 match self.core.try_add_conn(
                     ch,
                     account,
                     Conn::TcpListener {
                         lid,
                         account,
-                        starved: false,
+                        bit: AcceptBit::new(),
+                        port: local_port,
                     },
                 ) {
                     Ok(k) => {
@@ -1356,8 +1371,6 @@ impl Netd {
                         );
                     }
                     Err(e) => {
-                        self.starved.release();
-                        self.core.release_delivery_slot();
                         self.refund(account, CONN_BYTES);
                         self.net.tcp_close_listener(lid);
                         sys::handle_close(ch);
@@ -1369,7 +1382,8 @@ impl Netd {
     }
 
     /// A message on a stream's endpoint channel.
-    fn stream_request(&mut self, key: u64, msg: &[u8], hs: &[u64]) {
+    fn stream_request(&mut self, rq: Req, msg: &[u8], hs: &[u64]) {
+        let key = rq.key;
         let close_all = |hs: &[u64]| {
             for &h in hs {
                 sys::handle_close(h);
@@ -1381,7 +1395,6 @@ impl Netd {
         };
         match req {
             EpRequest::Connect {
-                cookie,
                 dst,
                 port,
                 snd_buf,
@@ -1392,17 +1405,16 @@ impl Netd {
                     return self.core.violation(key);
                 }
                 let sock = hs[0];
-                if !self.cookie_new(key, cookie, hs) {
-                    return;
-                }
-                let (phase, nodelay, account) = match self.core.conn(key) {
-                    Some(Conn::Stream(st)) => (st.phase, st.nodelay, st.account),
+                let (phase, nodelay, account, set_bufs) = match self.core.conn(key) {
+                    Some(Conn::Stream(st)) => {
+                        (st.phase, st.nodelay, st.account, (st.snd_buf, st.rcv_buf))
+                    }
                     _ => return close_all(hs),
                 };
+                // (a call answered at once: started, or refused with a status; how a started one ends is a bit of the socket)
                 let fail = |d: &mut Netd, status: i32| {
                     sys::handle_close(sock);
-                    let n = pn::encode_notice(pn::notice::CONNECT_FAILED, cookie, status as u32);
-                    d.cookie_notice(key, cookie, n);
+                    d.ep_reply(rq, status, &[]);
                 };
                 if phase != Phase::Fresh {
                     return fail(self, pn::status::ALREADY_CONNECTED);
@@ -1412,7 +1424,11 @@ impl Netd {
                 }
                 // the buffers at their starting size are charged before the connection is made (the bound, which an active open meets
                 // exactly: both buffers and the window-scale slack), and the pool's answer is the refusal
-                let cfg = tcp_config(snd_buf, rcv_buf, nodelay);
+                let cfg = tcp_config(
+                    if snd_buf != 0 { snd_buf } else { set_bufs.0 },
+                    if rcv_buf != 0 { rcv_buf } else { set_bufs.1 },
+                    nodelay,
+                );
                 let bound = netcore::tcp_charge_bound(&cfg) as u64;
                 // (the heap must be able to give them, and leave what a request needs: the pool is a share of the job's room, and the room
                 // is a snapshot)
@@ -1444,8 +1460,8 @@ impl Netd {
                             st.phase = Phase::Connecting;
                             st.core = Some(id);
                             st.sock = Some(sock);
-                            st.cookie = cookie;
                         }
+                        self.ep_reply(rq, pn::status::OK, &[]);
                     }
                     Err(e) => {
                         self.refund(account, bound);
@@ -1464,19 +1480,98 @@ impl Netd {
             }
             EpRequest::SetOption { option, value } => {
                 close_all(hs);
-                if option == pn::option::NODELAY {
-                    if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
-                        st.nodelay = value != 0;
-                    }
-                    if let Some(id) = self.stream_core(key) {
-                        self.net.tcp_set_nodelay(id, value != 0);
+                let mut nodelay = None;
+                if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
+                    match option {
+                        pn::option::NODELAY => {
+                            st.nodelay = value != 0;
+                            nodelay = Some(value != 0);
+                        }
+                        // (a size is kept for `Query` and for a `Connect` that has none of its own: a connection that is up keeps the
+                        // buffers it was made with, which only the stack's autotuning changes)
+                        pn::option::SND_BUF => st.snd_buf = value,
+                        pn::option::RCV_BUF => st.rcv_buf = value,
+                        pn::option::LINGER_ABORT => st.linger_abort = value != 0,
+                        _ => {}
                     }
                 }
+                if let (Some(on), Some(id)) = (nodelay, self.stream_core(key)) {
+                    self.net.tcp_set_nodelay(id, on);
+                }
+            }
+            EpRequest::Query { take_error } => {
+                close_all(hs);
+                // (what the stack holds for the peer: the bytes of the send buffer, which leave it when acknowledged; those the client's end still holds are the
+                // library's to add)
+                let held = self.stream_core(key).and_then(|id| self.net.tcp_info(id));
+                let (unacked, unsent) = held.map_or((0, 0), |i| {
+                    let flight = (i.in_flight as usize).min(i.unacked);
+                    (i.unacked as u32, (i.unacked - flight) as u32)
+                });
+                let reply = match self.core.conn_mut(key) {
+                    Some(Conn::Stream(st)) => {
+                        let error = st.error;
+                        if take_error {
+                            st.error = 0;
+                        }
+                        Some(pn::QueryReply {
+                            state: match st.phase {
+                                Phase::Fresh => pn::query_state::FRESH,
+                                Phase::Connecting => pn::query_state::CONNECTING,
+                                Phase::Established => pn::query_state::ESTABLISHED,
+                                Phase::Over => pn::query_state::OVER,
+                            },
+                            nodelay: st.nodelay,
+                            linger_abort: st.linger_abort,
+                            local: st.local,
+                            remote: st.remote,
+                            snd_buf: st.snd_buf,
+                            rcv_buf: st.rcv_buf,
+                            error,
+                            unacked,
+                            unsent,
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(q) = reply {
+                    self.ep_reply(rq, pn::status::OK, &pn::encode_query_reply(&q));
+                }
+            }
+            EpRequest::WatchDrain => {
+                close_all(hs);
+                let mut sock = None;
+                if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
+                    sock = st.sock;
+                    if st.phase == Phase::Established {
+                        st.watch_drain = true;
+                    }
+                }
+                // (a bit left by an earlier drain, for another holder's close, is cleared before the answer: the next one to rise is this call's)
+                if let Some(sock) = sock {
+                    let _ = sys::object_signal_peer(sock, pn::bits::DRAINED, 0);
+                }
+                self.ep_reply(rq, pn::status::OK, &[]);
+                // (a stream that has nothing to send is drained now: the pass looks, and raises the bit)
+                self.ready_stream(key);
             }
             _ => {
                 close_all(hs);
                 self.core.violation(key);
             }
+        }
+    }
+
+    /// Set `bits` on the client's end of the stream's socket (`object_signal_peer`, SKT1), if the stack still holds its own end. Always **before** the
+    /// socket is shut or closed, so that a holder that sees the shutdown or the close sees the bit (the kernel's order rule). A client that has gone
+    /// (`PEER_CLOSED`) has no one to tell.
+    fn signal_client(&mut self, key: u64, bits: u32) {
+        let sock = match self.core.conn(key) {
+            Some(Conn::Stream(st)) => st.sock,
+            _ => None,
+        };
+        if let Some(sock) = sock {
+            let _ = sys::object_signal_peer(sock, 0, bits);
         }
     }
 
@@ -1487,149 +1582,213 @@ impl Netd {
         }
     }
 
-    /// A message on a listener's endpoint channel: `Accept` posts one accept (two handles: a channel end and a socket end).
-    fn listener_request(&mut self, key: u64, lid: ListenerId, msg: &[u8], hs: &[u64]) {
+    /// A call on a listener's endpoint channel: `Query`, or `Accept` (SKT2): two handles, the stack's halves of a fresh channel and socket pair that the
+    /// caller made and so pays for. The call is matched with the connection at the head of the accept queue, if there is one, and answered with its two
+    /// addresses; with none waiting it is answered `NONE_WAITING` and the halves are closed. Nothing waits: a caller that is told none waits for the bit.
+    fn listener_request(&mut self, rq: Req, lid: ListenerId, msg: &[u8], hs: &[u64]) {
+        let key = rq.key;
         let close_all = |hs: &[u64]| {
             for &h in hs {
                 sys::handle_close(h);
             }
         };
-        let Some(EpRequest::Accept {
-            cookie,
-            snd_buf,
-            rcv_buf,
-        }) = pn::decode_ep_request(msg)
-        else {
-            close_all(hs);
-            return self.core.violation(key);
+        let (snd_buf, rcv_buf) = match pn::decode_ep_request(msg) {
+            Some(EpRequest::Accept { snd_buf, rcv_buf }) if hs.len() == 2 && rq.rid != 0 => {
+                (snd_buf, rcv_buf)
+            }
+            // (a listener has no error to take and nothing to set: the call is answered with what it is)
+            Some(EpRequest::Query { .. }) if hs.is_empty() => {
+                let port = match self.core.conn(key) {
+                    Some(Conn::TcpListener { port, .. }) => *port,
+                    _ => 0,
+                };
+                let q = pn::QueryReply {
+                    state: pn::query_state::LISTENING,
+                    nodelay: false,
+                    linger_abort: false,
+                    local: ([0; 4], port),
+                    remote: ([0; 4], 0),
+                    snd_buf: 0,
+                    rcv_buf: 0,
+                    error: 0,
+                    unacked: 0,
+                    unsent: 0,
+                };
+                return self.ep_reply(rq, pn::status::OK, &pn::encode_query_reply(&q));
+            }
+            // (an `Accept` that was written and not called has no way to be answered with the connection: a violation)
+            _ => {
+                close_all(hs);
+                return self.core.violation(key);
+            }
         };
-        if hs.len() != 2 {
-            close_all(hs);
-            return self.core.violation(key);
-        }
         let (ch, sock) = (hs[0], hs[1]);
-        if !self.cookie_new(key, cookie, hs) {
-            return;
-        }
+        // (a refusal closes what the call carried, leaves the queue as it was, and keeps the bit as it was: the connection is still at the head)
         let refuse = |d: &mut Netd, status: i32| {
             close_all(&[ch, sock]);
-            // (a refusal for want of memory is told again when it is back: the client has no other event to wait for)
-            let n = pn::encode_notice(pn::notice::CONNECT_FAILED, cookie, status as u32);
-            if status == pn::status::NO_BUFFERS || status == pn::status::NO_MEMORY {
-                if status == pn::status::NO_MEMORY {
-                    d.give_back_a_queued_connection(lid);
-                }
-                d.refusal_then_starve(key, cookie, n);
-            } else {
-                d.cookie_notice(key, cookie, n);
-            }
+            d.ep_reply(rq, status, &[]);
+        };
+        let Some(conn) = self.net.tcp_queue_head(lid) else {
+            // (none waits: another holder of the listener took it. The bit was lowered before that answer was sent, and a caller that was told so waits for it
+            // to rise: an event, not a retry)
+            self.settle_bit(key, lid);
+            return refuse(self, pn::status::NONE_WAITING);
         };
         if !self.admit_socket(sock) {
             return refuse(self, pn::status::BAD_HANDLE);
         }
         let account = self.account_of_key(key);
-        // the accept is a stream: it is charged what a stream costs, and nothing else (it has no count). The buffers of the connection
-        // it takes were charged when that connection was established, to the listener, and move to the stream with it
-        let cfg = tcp_config(snd_buf, rcv_buf, false);
-        // (the core's cookie of an accept: never one that is posted, whatever the counter has wrapped to)
-        let mut acc = self.next_accept;
-        while self.accepts.contains_key(&acc) {
-            acc = acc.wrapping_add(1).max(1);
-        }
-        self.next_accept = acc.wrapping_add(1).max(1);
-        let mut st = StreamState::new(account);
-        st.phase = Phase::Posted;
-        st.sock = Some(sock);
-        st.cookie = cookie;
-        st.accept_cookie = acc;
-        st.listener = Some(key);
-        st.lid = Some(lid);
-        // (a connection already waiting in the queue holds a record the pool has been charged: if the pool is full of such records, this
-        // accept takes one and its record becomes the stream's own, so a full queue never keeps its own accepts out)
-        let mut charged_own = true;
-        if let Err(status) = self.charge(account, CONN_BYTES) {
-            if ledger::queue_prepays(
-                status == pn::status::NO_BUFFERS,
-                status == pn::status::QUOTA,
-                self.net.tcp_queued(lid),
-            ) {
-                charged_own = false;
-                st.prepaid = true;
+        // The accepted stream is charged to the caller, now: its own record, and the buffers the connection holds, which are its own from here (OD442 (1)). What
+        // the listener's account held for the connection while it queued is given back in the same step, so that a pool full of queued connections still has the
+        // room for the one that takes its place. A refusal leaves the connection where it is, the bit up, and the caller's `Accept` fails.
+        let moved = match self.charged.accepted(
+            self.core.accounts(),
+            &mut self.pressure,
+            conn,
+            account,
+            if core::mem::take(&mut self.fault_refuse_accept) {
+                1 << 40
             } else {
+                CONN_BYTES
+            },
+        ) {
+            Ok(m) => m,
+            Err(why) => {
                 self.forget_socket(sock);
-                return refuse(self, status);
+                return refuse(
+                    self,
+                    match why {
+                        ledger::Refused::Pool => pn::status::NO_BUFFERS,
+                        ledger::Refused::Quota => pn::status::QUOTA,
+                    },
+                );
             }
-        }
-        // (the stream's state and its row in the table of accepts are asked of the heap before either is made: a refusal, not an abort)
-        let boxed = if svc::tree_ask(&mut service::HeapRoom, 16, self.accepts.len()) {
-            try_box(st).ok()
-        } else {
-            None
         };
-        let Some(boxed) = boxed else {
-            if charged_own {
-                self.refund(account, CONN_BYTES);
-            }
-            self.forget_socket(sock);
+        self.note_pool();
+        // (what a refusal from here on gives back: the stream's record, and the connection to the listener)
+        let put_back = |d: &mut Netd| {
+            d.refund(account, CONN_BYTES);
+            d.charged
+                .unaccepted(d.core.accounts(), &mut d.pressure, conn, moved);
+            d.note_pool();
+            d.forget_socket(sock);
+        };
+        // (the stream's state is a block of the heap, asked for before anything else is made: a plain refusal)
+        let Ok(boxed) = try_box(StreamState::new(account)) else {
+            put_back(self);
             return refuse(self, pn::status::NO_MEMORY);
         };
         let skey = match self.core.try_add_conn(ch, account, Conn::Stream(boxed)) {
             Ok(k) => k,
             Err(e) => {
-                if charged_own {
-                    self.refund(account, CONN_BYTES);
-                }
-                self.forget_socket(sock);
+                put_back(self);
                 return refuse(self, status_of_refusal(e));
             }
         };
         if let Some(Conn::Stream(st)) = self.core.conn_mut(skey) {
             st.key = skey;
         }
-        // (the room for the row is asked again here, after the stream's own rows were made, which used some: the insert allocates then)
-        if !svc::tree_ask(&mut service::HeapRoom, 16, self.accepts.len()) {
-            // (closing the stream's connection runs `stream_closed`, which gives the reservation and the socket back)
-            self.core.close_conn(skey);
-            let n = pn::encode_notice(
-                pn::notice::CONNECT_FAILED,
-                cookie,
-                pn::status::NO_MEMORY as u32,
-            );
-            self.refusal_then_starve(key, cookie, n);
-            return;
+        // the socket is the caller's before the answer: the bit that says the stream is established is up on it when the call returns
+        let (local, remote) = match self.net.tcp_info(conn) {
+            Some(i) => (
+                (i.tuple.local, i.tuple.lport),
+                (i.tuple.remote, i.tuple.rport),
+            ),
+            None => (([0; 4], 0), ([0; 4], 0)),
+        };
+        let _ = sys::object_signal_peer(sock, 0, pn::bits::CONNECTED);
+        let body = pn::encode_accept_reply(local, remote);
+        // the bit comes down before the answer when this takes the last one: a caller that sees the answer and looks at the bit finds it down (a bit lowered after
+        // the answer would be seen up by the caller's next look, which would make a pair for nothing and wait for a rise that has already been). A caller that is gone
+        // puts it back up below.
+        if self.net.tcp_queued(lid) == 1 {
+            self.settle_bit_to(key, 0);
         }
-        // (the stream is known by its accept's cookie before the post: a connection waiting in the queue is handed over inside it)
-        self.accepts.insert(acc, skey);
-        match self.net.tcp_post_accept(lid, acc, cfg) {
-            Ok(()) => {
-                // (a queued connection was handed over inside the post: its `Accepted` is taken now, before anything else is read, so that
-                // the client's close of this accept cannot overtake it and find the connection already gone from the queue)
-                self.drain_tcp();
-                self.more = true;
-            }
-            Err(e) => {
-                self.accepts.remove(&acc);
-                // (closing the stream's connection runs `stream_closed`, which gives the reservation and the socket back)
-                self.core.close_conn(skey);
-                let status = match e {
-                    netcore::AcceptError::NoMemory => pn::status::NO_MEMORY,
-                    _ => pn::status::BAD_REQUEST,
-                };
-                let n = pn::encode_notice(pn::notice::CONNECT_FAILED, cookie, status as u32);
-                if status == pn::status::NO_MEMORY {
-                    self.refusal_then_starve(key, cookie, n);
-                } else {
-                    self.cookie_notice(key, cookie, n);
+        // The answer is written now, not kept back with the pass's other replies: whether the call was still there to hear it decides whether the connection is
+        // the caller's or still the queue's, and no data is moved into the carried socket before this is known (OD442 (5)).
+        let delivered = self
+            .core
+            .reply_now(rq, pn::encode_ep_reply(pn::status::OK, &body));
+        let delivered = if core::mem::take(&mut self.fault_caller_gone) {
+            service::Delivered::CallerGone
+        } else {
+            delivered
+        };
+        match delivered {
+            service::Delivered::Yes => {}
+            // The caller has gone, or the answer was refused: nothing was matched. The halves the call carried are closed, the charges go back, and the
+            // connection is at the head of the queue, as it was, with its bit up: the next `Accept` takes it.
+            service::Delivered::CallerGone | service::Delivered::No => {
+                // (the stream's record is refunded here, before the connection's charges go back to the listener's account, which needs that room; the close then
+                // refunds nothing)
+                self.refund(account, CONN_BYTES);
+                if let Some(Conn::Stream(st)) = self.core.conn_mut(skey) {
+                    st.uncharged = true;
                 }
+                self.core.close_conn(skey);
+                self.charged
+                    .unaccepted(self.core.accounts(), &mut self.pressure, conn, moved);
+                self.note_pool();
+                self.forget_socket(sock);
+                sys::handle_close(sock);
+                self.raise_bit(key);
+                self.more = true;
+                return;
             }
         }
+        // matched: the connection leaves the queue and is the stream's
+        let cfg = tcp_config(snd_buf, rcv_buf, false);
+        let taken = self.net.tcp_accept(lid, &cfg);
+        debug_assert!(taken.is_some_and(|(id, _, _)| id == conn));
+        self.streams.insert(conn, skey);
+        if let Some(Conn::Stream(st)) = self.core.conn_mut(skey) {
+            st.core = Some(conn);
+            st.sock = Some(sock);
+            st.local = local;
+            st.remote = remote;
+        }
+        // (the connection took what it needed from the listener's queue: the FIN that waited with it is reported now, with the stream known)
+        self.drain_tcp();
+        self.establish(skey);
+        self.more = true;
+    }
+
+    /// Raise the bit on a listener's channel: at every arrival (a level raised again is an edge for a watcher that wants each).
+    fn raise_bit(&mut self, key: u64) {
+        let Some(ch) = self.core.channel_of(key) else {
+            return;
+        };
+        if let Some(Conn::TcpListener { bit, .. }) = self.core.conn_mut(key) {
+            let BitAction::Set = bit.arrival() else {
+                return;
+            };
+            let _ = sys::object_signal_peer(ch, 0, pn::LISTENER_WAITING);
+        }
+    }
+
+    /// Lower the bit of the listener `key` if its queue holds `queued` (0) connections and the bit is up.
+    fn settle_bit_to(&mut self, key: u64, queued: usize) {
+        let Some(ch) = self.core.channel_of(key) else {
+            return;
+        };
+        if let Some(Conn::TcpListener { bit, .. }) = self.core.conn_mut(key) {
+            if bit.settle(queued) == Some(BitAction::Clear) {
+                let _ = sys::object_signal_peer(ch, pn::LISTENER_WAITING, 0);
+            }
+        }
+    }
+
+    /// Lower the bit of listener `lid` (channel `key`) if its queue is empty.
+    fn settle_bit(&mut self, key: u64, lid: ListenerId) {
+        let queued = self.net.tcp_queued(lid);
+        self.settle_bit_to(key, queued);
     }
 
     /// A stream's endpoint channel closed (the client let go, or died).
     fn stream_closed(&mut self, st: StreamState) {
         // What the stream cost goes back now, unless its connection outlives it (draining, or an orphan): the connection and its socket are
         // then still held, so the charge stays with the connection until it is released (`TcpEvent::Released`).
-        let mut cost = Some((st.account, CONN_BYTES));
+        let mut cost = (!st.uncharged).then_some((st.account, CONN_BYTES));
         if let Some(id) = st.core {
             if let Some(c) = self.charged.get_mut(id) {
                 c.held_over = CONN_BYTES;
@@ -1641,27 +1800,14 @@ impl Netd {
         }
         match st.phase {
             Phase::Fresh => {}
-            Phase::Posted => {
-                // the client let go of an accept still waiting: it will get no notice, so its cookie is no longer pending
-                if let Some(lkey) = st.listener {
-                    self.core.forget_cookie(lkey, st.cookie);
-                }
-                if let Some(lid) = st.lid {
-                    self.net.tcp_cancel_accept(lid, st.accept_cookie);
-                }
-                self.accepts.remove(&st.accept_cookie);
-                // (the cancel was two map removals: a connection waits in the listener's queue, not under an accept)
-                if let Some(sock) = st.sock {
-                    self.forget_socket(sock);
-                    sys::handle_close(sock);
-                }
-            }
             Phase::Connecting | Phase::Established | Phase::Over => {
                 match (st.core, st.sock) {
                     // an established stream: keep its socket and read what the client wrote into the connection as room
                     // appears (a program that writes 100 KiB and exits must not lose most of it); `pump_draining` releases
                     // the connection as an orphan when the socket is empty and the client's end gone
-                    (Some(id), Some(sock)) if st.phase == Phase::Established => {
+                    (Some(id), Some(sock))
+                        if st.phase == Phase::Established && !st.linger_abort =>
+                    {
                         let since = sys::clock_get();
                         self.draining.insert(
                             id,
@@ -1677,6 +1823,10 @@ impl Netd {
                     }
                     (core, sock) => {
                         if let Some(id) = core {
+                            // (the last holder's close with `LINGER_ABORT`: an RST, whatever the connection had left to send)
+                            if st.linger_abort {
+                                self.net.tcp_abort(id);
+                            }
                             self.net.tcp_release(id, now_ns());
                         }
                         if let Some(sock) = sock {
@@ -1689,13 +1839,8 @@ impl Netd {
         }
     }
 
-    /// A listener's endpoint channel closed: its posted accepts go with it.
-    fn listener_closed(&mut self, lid: ListenerId, account: AccountId, starved: bool) {
-        // (a listener in the queue of those to tell leaves its entry, and the room of it, until it is popped)
-        if !starved {
-            self.starved.release();
-        }
-        self.core.release_delivery_slot();
+    /// A listener's endpoint channel closed: the connections that waited are reset with it (the core's close), and its charge goes back.
+    fn listener_closed(&mut self, lid: ListenerId, account: AccountId) {
         // (what the core has admitted for this listener's connections is charged to it while it is known: the events say so)
         self.drain_tcp();
         self.net.tcp_close_listener(lid);
@@ -1769,95 +1914,6 @@ impl Netd {
 
     fn unpark(&mut self, id: ConnId) {
         self.parked.unpark(id);
-    }
-
-    /// Is memory back for the listeners whose accept was refused for want of it: the pool has room for a record and the heap has not
-    /// refused since something last went.
-    fn starved_ready(&mut self) -> bool {
-        let left = self.core.accounts().stream_left(svc::ROOT);
-        // (the heap is asked, not remembered: whatever freed memory, in this process or by a limit that rose, it is room now)
-        !self.starved.is_empty()
-            && self.starved.ready(
-                left,
-                CONN_BYTES.max(self.starved_need),
-                // (what `try_add_conn` asks for the accept's stream, and what its record needs: the refusal this ends)
-                self.core.room_for_conn()
-                    && svc::Room::room(&mut service::HeapRoom, CONN_BYTES as usize),
-            )
-    }
-
-    /// The post was refused for want of memory and the listener's own queued connections may be what holds it: reset the newest, so that the
-    /// memory comes back (its `Released` frees it) and the post made again can succeed. Without this a listener whose queue fills the heap would
-    /// wait for memory that only its own accepts could free.
-    fn give_back_a_queued_connection(&mut self, lid: ListenerId) {
-        self.net.tcp_drop_newest_queued(lid);
-    }
-
-    /// Send the refusal of a post that memory will cure, and have the listener told (`ROOM`) once memory is back. A refusal that is held for a
-    /// client with no room reaches it after any message sent now, so the listener is starved when the hold is delivered (`wake_unheld`), not
-    /// before: a `ROOM` read ahead of the refusal it answers would be ignored and the client would wait for another.
-    fn refusal_then_starve(&mut self, key: u64, cookie: u32, n: Vec<u8>) {
-        self.cookie_notice(key, cookie, n);
-        // (the reply a request produces is kept back until the loop waits: it is written now, so that it is either sent or held, and
-        // the `ROOM` that follows cannot be written ahead of it)
-        self.core.flush();
-        // (`NoRoom`: the heap cannot promise to say when it is delivered, and the listener is starved now: a `ROOM` could then reach a
-        // client with no room ahead of its refusal, which needs the heap empty and the channel full at once)
-        if self.core.notify_unheld(key) != service::Unheld::Watching {
-            self.starve_key(key);
-        }
-    }
-
-    /// Put the listener `key` in the queue of those to be told `ROOM` (once; a flag in its row, and the room was kept when it was made).
-    fn starve_key(&mut self, key: u64) {
-        if let Some(Conn::TcpListener { starved, .. }) = self.core.conn_mut(key) {
-            if !*starved {
-                *starved = true;
-                self.starved.push(key);
-            }
-        }
-    }
-
-    /// The refusals that were held have reached their clients: their listeners wait for memory now.
-    fn wake_unheld(&mut self) {
-        while let Some(key) = self.core.pop_unheld() {
-            // (a listener that ended since is not there to tell)
-            self.starve_key(key);
-        }
-    }
-
-    /// Tell the listeners waiting for memory that it is back (at most `GRANTS_PER_PASS` a pass; `more` asks for the rest).
-    fn wake_starved(&mut self) {
-        self.wake_unheld();
-        if !self.starved_ready() {
-            return;
-        }
-        for _ in 0..GRANTS_PER_PASS {
-            let Some(key) = self.starved.pop() else {
-                break;
-            };
-            if self.starved.is_empty() {
-                self.starved_need = 0;
-            }
-            match self.core.conn_mut(key) {
-                Some(Conn::TcpListener { starved, .. }) => {
-                    *starved = false;
-                    let room = pn::encode_notice(pn::notice::ROOM, 0, 0);
-                    // A reply held for the client reaches it before anything sent now (it waits for room that a notice does not need), so
-                    // while one is held the notice waits for its delivery, which puts the listener back (`wake_unheld`). With none held the
-                    // notice is held itself when the channel is full, and so is not lost to a client that has read the last of the channel.
-                    if self.core.is_held(key) {
-                        if self.core.notify_unheld(key) != service::Unheld::Watching {
-                            let _ = self.core.send_datagram(key, &room);
-                        }
-                    } else {
-                        let _ = self.core.send(key, room, None);
-                    }
-                }
-                // (the listener closed while it waited: its place goes)
-                _ => self.starved.release(),
-            }
-        }
     }
 
     /// Is a parked want worth a pass: the pool is not under pressure and the cheapest of them fits what the pool has left.
@@ -1936,104 +1992,24 @@ impl Netd {
                 let Some(&key) = self.streams.get(&conn) else {
                     return;
                 };
-                let cookie = self.establish(key);
-                self.cookie_notice(
-                    key,
-                    cookie,
-                    pn::encode_conn_info(pn::notice::CONNECTED, cookie, local, remote),
-                );
+                self.connected(key, local, remote);
             }
-            TcpEvent::Accepted {
-                cookie: acc,
-                conn,
-                local,
-                remote,
-                ..
-            } => {
-                let Some(skey) = self.accepts.remove(&acc) else {
-                    self.net.tcp_abort(conn);
-                    return;
-                };
-                self.streams.insert(conn, skey);
-                let (lkey, account, prepaid) = match self.core.conn_mut(skey) {
-                    Some(Conn::Stream(st)) => {
-                        st.core = Some(conn);
-                        (st.listener.take(), st.account, st.prepaid)
-                    }
-                    _ => {
-                        self.net.tcp_abort(conn);
-                        return;
-                    }
-                };
-                // The stream's own record was charged when the accept was posted, so the connection's (charged to the listener at its SYN)
-                // goes back; its buffers are the stream's now (the same account in practice: both are the listener's client's).
-                let buffers = self.charged.get(conn).map_or(0, |c| c.buffers);
-                if let Err(why) = self.charged.accepted(
-                    self.core.accounts(),
-                    &mut self.pressure,
-                    conn,
-                    account,
-                    prepaid,
-                ) {
-                    // (the accepting client is told, or it would wait for an accept that never comes)
-                    if let Some(lkey) = lkey {
-                        let cookie = match self.core.conn(skey) {
-                            Some(Conn::Stream(st)) => st.cookie,
-                            _ => 0,
-                        };
-                        // (the pool's: told ROOM when it has room for these buffers, not before. The stream's own account at its limit is a
-                        // refusal that room in the pool does not cure, so the listener is not told ROOM, which would send its client
-                        // round again to abort the next queued connection)
-                        let pool = why == ledger::Refused::Pool;
-                        if pool {
-                            self.starved_need = self.starved_need.max(buffers);
-                        }
-                        let status = if pool {
-                            pn::status::NO_BUFFERS
-                        } else {
-                            pn::status::QUOTA
-                        };
-                        let n =
-                            pn::encode_notice(pn::notice::CONNECT_FAILED, cookie, status as u32);
-                        if pool {
-                            self.refusal_then_starve(lkey, cookie, n);
-                        } else {
-                            self.cookie_notice(lkey, cookie, n);
-                        }
-                    }
-                    self.net.tcp_abort(conn);
-                    return;
-                }
-                self.note_pool();
-                let cookie = self.establish(skey);
-                if let Some(lkey) = lkey {
-                    self.cookie_notice(
-                        lkey,
-                        cookie,
-                        pn::encode_conn_info(pn::notice::ACCEPTED, cookie, local, remote),
-                    );
-                }
-                let _ = self.core.send(
-                    skey,
-                    pn::encode_conn_info(pn::notice::CONNECTED, cookie, local, remote),
-                    None,
-                );
-            }
+            // (the answer of `tcp_accept` said it: the stream was made and charged in the call, which is the only place a connection is taken)
+            TcpEvent::Accepted { .. } => {}
             TcpEvent::ConnectFailed { conn, reason } => {
                 let Some(&key) = self.streams.get(&conn) else {
                     return;
-                };
-                let cookie = match self.core.conn(key) {
-                    Some(Conn::Stream(st)) => st.cookie,
-                    _ => 0,
                 };
                 let status = match reason {
                     FailReason::Refused => pn::status::CONN_REFUSED,
                     FailReason::TimedOut => pn::status::TIMED_OUT,
                     FailReason::Unreachable => pn::status::HOST_UNREACHABLE,
                 };
-                let n = pn::encode_notice(pn::notice::CONNECT_FAILED, cookie, status as u32);
-                self.cookie_notice(key, cookie, n);
+                // (the reason is the pending error `Query` gives; the bit first, then the socket closes)
+                if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
+                    st.error = status;
+                }
+                self.signal_client(key, pn::bits::CONNECT_FAILED);
                 self.stream_over(key);
             }
             TcpEvent::PeerFin { conn } => {
@@ -2050,16 +2026,20 @@ impl Netd {
                     return;
                 };
                 let lost = matches!(self.core.conn(key), Some(Conn::Stream(st)) if st.lost);
-                let detail = if lost {
-                    pn::reset_reason::LINK_LOST
+                // (the reason of the reset is the pending error `Query` gives: the peer's RST and a local abort are a reset by peer, a
+                // retransmission that gave up a time-out, the link or configuration going away a network that is down)
+                let status = if lost {
+                    pn::status::NOT_CONFIGURED
                 } else {
                     match reason {
-                        ResetReason::PeerReset => pn::reset_reason::PEER_RESET,
-                        ResetReason::TimedOut => pn::reset_reason::TIMED_OUT,
-                        ResetReason::Aborted => pn::reset_reason::ABORTED,
+                        ResetReason::PeerReset | ResetReason::Aborted => pn::status::CONN_RESET,
+                        ResetReason::TimedOut => pn::status::TIMED_OUT,
                     }
                 };
-                self.notice(key, pn::notice::RESET, 0, detail);
+                if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
+                    st.error = status;
+                }
+                self.signal_client(key, pn::bits::RESET);
                 self.stream_over(key);
             }
             TcpEvent::Closed { conn } => {
@@ -2067,20 +2047,15 @@ impl Netd {
                 let _ = conn;
             }
             TcpEvent::Queued { listener } => {
-                // (a datagram: never held. A listener whose channel is full is readable already, and its next accept reads past all of
-                // these; holding one for each queued connection would charge the client's account for what it has not asked for)
+                // a connection waits: the bit goes up at every arrival, so that a watcher of the channel that wants each edge hears each one
                 if let Some(&lkey) = self.listeners.get(&listener) {
-                    let _ = self
-                        .core
-                        .send_datagram(lkey, &pn::encode_notice(pn::notice::QUEUED, 0, 0));
+                    self.raise_bit(lkey);
                 }
             }
-            TcpEvent::AcceptStarved { listener } => {
+            TcpEvent::Dequeued { listener } => {
+                // (the peer reset a connection that waited: if it was the last, the bit comes down)
                 if let Some(&lkey) = self.listeners.get(&listener) {
-                    // (a datagram, like QUEUED: a hint nothing waits for, never held)
-                    let _ = self
-                        .core
-                        .send_datagram(lkey, &pn::encode_notice(pn::notice::ACCEPT_STARVED, 0, 0));
+                    self.settle_bit(lkey, listener);
                 }
             }
             TcpEvent::Admitted {
@@ -2106,6 +2081,7 @@ impl Netd {
                 self.note_rcv_buf(conn);
             }
             TcpEvent::Released { conn, .. } => {
+                let late = self.fault_late_fin;
                 // (what the connection held, its record or its buffers, goes back to its account)
                 self.end_drain(conn);
                 self.unpark(conn);
@@ -2117,12 +2093,8 @@ impl Netd {
                         if st.phase == Phase::Established && st.fin_seen && !st.sock_shut {
                             if let Some(sock) = st.sock {
                                 st.sock_shut = true;
-                                let _ = self.core.send(
-                                    key,
-                                    pn::encode_notice(pn::notice::PEER_FIN, 0, 0),
-                                    None,
-                                );
-                                sys::socket_shutdown(sock);
+                                // (the bit first, then the end of the byte stream: a holder that sees one sees the other's cause)
+                                fin_then_shutdown(sock, late);
                             }
                         }
                     }
@@ -2138,14 +2110,24 @@ impl Netd {
         }
     }
 
-    /// A stream became established: start watching its socket. Returns the client's cookie.
-    fn establish(&mut self, key: u64) -> u32 {
+    /// A stream is connected (an active open completed): its addresses are kept for `Query`, its socket is watched, and the client's socket gets the bit.
+    fn connected(&mut self, key: u64, local: ([u8; 4], u16), remote: ([u8; 4], u16)) {
+        if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
+            st.local = local;
+            st.remote = remote;
+        }
+        self.establish(key);
+        self.signal_client(key, pn::bits::CONNECTED);
+    }
+
+    /// A stream became established: start watching its socket.
+    fn establish(&mut self, key: u64) {
         let port = self.core.port();
         let Some(Conn::Stream(st)) = self.core.conn_mut(key) else {
-            return 0;
+            return;
         };
         st.phase = Phase::Established;
-        let (cookie, id) = (st.cookie, st.core);
+        let id = st.core;
         let mut watched = true;
         if let Some(sock) = st.sock {
             // READABLE (data, or the client's end of stream) one-shot, armed now; the WRITABLE one is bound when needed
@@ -2165,7 +2147,6 @@ impl Netd {
             self.net.tcp_abort(id);
         }
         self.ready_stream(key);
-        cookie
     }
 
     /// Watch for room in the client's socket. `false`: it cannot be watched (no room for the binding), and the stream is to be reset.
@@ -2407,9 +2388,8 @@ impl Netd {
             if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
                 st.sock_shut = true;
             }
-            // PeerFin first (it queues behind nothing the client has not seen), then the end of the byte stream
-            self.notice(key, pn::notice::PEER_FIN, 0, 0);
-            sys::socket_shutdown(sock);
+            // the bit first, then the end of the byte stream (a holder that sees the shutdown sees the bit: S9-SPEC 8.5)
+            fin_then_shutdown(sock, self.fault_late_fin);
             moved = true;
         }
         // the send path: bytes the client wrote, from its socket into S (not while the socket is being waited for)
@@ -2445,8 +2425,17 @@ impl Netd {
                         // the client shut its write side down (or closed): a FIN follows what was written. A client that
                         // sends Abort on the endpoint channel and then closes its socket (SO_LINGER {1,0}) must be seen
                         // as a reset, not a FIN: serve whatever is queued on the channel before choosing
-                        while let service::Read::Msg(m, hs, _) = self.core.read(key) {
-                            self.stream_request(key, &m, &hs);
+                        while let service::Read::Msg(m, hs, rid) = self.core.read(key) {
+                            self.stream_request(Req { key, rid }, &m, &hs);
+                        }
+                        // `SO_LINGER` with a zero time (`LINGER_ABORT`): the descriptor's last close is an RST, not a FIN. A close is the
+                        // socket's PEER_CLOSED (a `shutdown(SHUT_WR)` is its WRITE_CLOSED, and a FIN as it always was)
+                        let aborting = matches!(self.core.conn(key), Some(Conn::Stream(st)) if st.linger_abort)
+                            && sys::object_signals(sock).a1 as u32 & signals::PEER_CLOSED != 0;
+                        if aborting {
+                            self.net.tcp_abort(id);
+                            moved = true;
+                            break;
                         }
                         self.net.tcp_shutdown_write(id);
                         if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
@@ -2462,6 +2451,17 @@ impl Netd {
                     }
                 }
             }
+        }
+        // `WatchDrain`: every byte the socket holds has been written into the connection and acknowledged (nothing is shut down by it)
+        let watching = matches!(self.core.conn(key), Some(Conn::Stream(st)) if st.watch_drain);
+        if watching
+            && sys::object_signals(sock).a1 as u32 & signals::READABLE == 0
+            && self.net.tcp_info(id).is_none_or(|i| i.unacked == 0)
+        {
+            if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
+                st.watch_drain = false;
+            }
+            let _ = sys::object_signal_peer(sock, 0, pn::bits::DRAINED);
         }
         if again {
             self.ready_stream(key);
@@ -2532,7 +2532,7 @@ impl Service for Netd {
                 // no limit of its own on connections or stream bytes: what the pool allows (NET7 as amended, OD411)
                 let limits = Limits {
                     conns: u32::MAX,
-                    held_bytes: CLIENT_COOKIES * COOKIE_COST,
+                    held_bytes: CLIENT_HELD_BYTES,
                     inflight: 16,
                     stream_bytes: u64::MAX,
                     file_bytes: u32::MAX,
@@ -2552,9 +2552,9 @@ impl Service for Netd {
                 }
             }
             K::Service(class) => self.open_conn(rq, class, msg, hs),
-            K::Endpoint(ep) => self.endpoint_request(key, ep, msg, hs),
-            K::Stream => self.stream_request(key, msg, hs),
-            K::TcpListener(lid) => self.listener_request(key, lid, msg, hs),
+            K::Endpoint(ep) => self.endpoint_request(rq, ep, msg, hs),
+            K::Stream => self.stream_request(rq, msg, hs),
+            K::TcpListener(lid) => self.listener_request(rq, lid, msg, hs),
         }
     }
 
@@ -2568,11 +2568,7 @@ impl Service for Netd {
                 self.refund(account, ENDPOINT_BYTES);
             }
             Conn::Stream(st) => self.stream_closed(*st),
-            Conn::TcpListener {
-                lid,
-                account,
-                starved,
-            } => self.listener_closed(lid, account, starved),
+            Conn::TcpListener { lid, account, .. } => self.listener_closed(lid, account),
             _ => {}
         }
     }
@@ -2580,7 +2576,7 @@ impl Service for Netd {
     fn other_event(&mut self, key: u64, _observed: u32) {
         match key {
             KEY_DOORBELL => {
-                let _ = sys::object_signal(self.to_stack, 1 << 24 | 1 << 25, 0);
+                // (an edge: nothing is lowered, and the pass that follows looks at the rings)
             }
             KEY_SUP => {
                 // handled in `tick` (the channel handle is not kept here)
@@ -2604,7 +2600,7 @@ impl Service for Netd {
 
     /// Now if there is work, else the first timer; with neither, only an event wakes the stack.
     fn next_deadline(&mut self) -> Option<u64> {
-        if self.more || !self.ready.is_empty() || self.core.has_unheld() {
+        if self.more || !self.ready.is_empty() {
             return Some(sys::clock_get());
         }
         // (the core also says when something of its own waits for a pass)
@@ -2625,26 +2621,14 @@ pub fn app_main() -> i32 {
         Err(startup::EnvError::NoMessage) => return EXIT_NO_STARTUP,
         Err(_) => return EXIT_BAD_STARTUP,
     };
-    let (
-        Some(ring),
-        Some(rxp),
-        Some(txp),
-        Some(to_stack),
-        Some(to_driver),
-        Some(ctl_ch),
-        Some(registry),
-        Some(sup),
-    ) = (
+    let (Some(ring), Some(rxp), Some(txp), Some(ctl_ch), Some(registry), Some(sup)) = (
         env.handle(Role::NetRing),
         env.handle(Role::NetRxPool),
         env.handle(Role::NetTxPool),
-        env.handle(Role::NetEventToStack),
-        env.handle(Role::NetEventToDriver),
         env.handle(Role::NetCtl),
         env.handle(Role::ServiceRegistry),
         env.handle(Role::ServiceInit),
-    )
-    else {
+    ) else {
         return 3;
     };
     let me = sys::process_self().a1 as u64;
@@ -2682,7 +2666,7 @@ pub fn app_main() -> i32 {
     // each charges (OD411, NET7).
     let pool = Limits {
         conns: u32::MAX,
-        held_bytes: POOL_COOKIES * COOKIE_COST,
+        held_bytes: POOL_HELD_BYTES,
         inflight: 64,
         stream_bytes: budget.pool,
         file_bytes: u32::MAX,
@@ -2699,8 +2683,6 @@ pub fn app_main() -> i32 {
         net: Net::new([0; 6]),
         // SAFETY: the ring VMO was mapped read-write at `RING_VA` above, and stays mapped while the process runs.
         shm: unsafe { Shm::at(RING_VA as usize) },
-        to_driver,
-        to_stack,
         ctl: Some(ctl_ch),
         link: Link::Detached,
         last_generation: 0,
@@ -2710,12 +2692,8 @@ pub fn app_main() -> i32 {
         eps: BTreeMap::new(),
         streams: BTreeMap::new(),
         listeners: BTreeMap::new(),
-        accepts: BTreeMap::new(),
-        next_accept: 1,
         held: HeldSocks::new(),
         charged: Ledger::new(),
-        starved: Starved::new(),
-        starved_need: 0,
         budget,
         pressure: budget.pressure(),
         parked: pn::Parked::default(),
@@ -2736,6 +2714,9 @@ pub fn app_main() -> i32 {
         blob: None,
         fault_no_doorbell: env.var(b"FAULT") == Some(&b"no-doorbell"[..]),
         fault_crash: env.var(b"FAULT") == Some(&b"crash-on-magic"[..]),
+        fault_late_fin: env.var(b"FAULT") == Some(&b"late-fin"[..]),
+        fault_refuse_accept: env.var(b"FAULT") == Some(&b"refuse-accept"[..]),
+        fault_caller_gone: env.var(b"FAULT") == Some(&b"caller-gone"[..]),
     };
     d.net.set_tcp_limits(netcore::TcpLimits {
         max_orphans: usize::try_from(budget.max_orphans).unwrap_or(usize::MAX),
@@ -2821,16 +2802,10 @@ pub fn app_main() -> i32 {
     let port = d.core.port();
     // (with no poll, a stack that cannot watch one of these would sleep through it)
     let watched = [
-        sys::port_bind(port, to_stack, 1 << 24, KEY_DOORBELL),
-        sys::port_bind(
-            port,
-            ctl_ch,
-            signals::READABLE | signals::PEER_CLOSED,
-            KEY_DRIVER,
-        ),
-        sys::port_bind(port, sup, signals::READABLE, KEY_SUP),
+        watch_driver(port, ctl_ch),
+        sys::port_bind(port, sup, signals::READABLE, KEY_SUP).status == 0,
     ];
-    if watched.iter().any(|r| r.status != 0) {
+    if watched.iter().any(|ok| !ok) {
         rt::println!("netd: cannot watch its driver and supervisor");
         return NO_WAKE;
     }

@@ -230,6 +230,7 @@ pub const CALLS: &[usize] = &[
     nr::SOCKET_READV,
     nr::SOCKET_SHUTDOWN,
     nr::SOCKET_SET_CAPACITY,
+    nr::SOCKET_SET_WATERMARK,
     nr::EVENT_CREATE,
     nr::OBJECT_SIGNAL,
     nr::OBJECT_SIGNAL_PEER,
@@ -283,7 +284,8 @@ fn wants(n: usize) -> Option<Kind> {
         | nr::SOCKET_WRITEV
         | nr::SOCKET_READV
         | nr::SOCKET_SHUTDOWN
-        | nr::SOCKET_SET_CAPACITY => Kind::Socket,
+        | nr::SOCKET_SET_CAPACITY
+        | nr::SOCKET_SET_WATERMARK => Kind::Socket,
         nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND | nr::PORT_QUEUE => Kind::Port,
         nr::VMO_READ
         | nr::VMO_WRITE
@@ -580,10 +582,22 @@ impl Gen {
                 c.pokes
                     .push((at, (0..len).map(|i| (i * 3) as u8).collect()));
             }
+            // (T406: the flags: none, PEER, or a bit the call does not know; a capacity of any size, now and then below the minimum or past the peer's maximum)
             nr::SOCKET_SET_CAPACITY => {
                 c.args = [
                     handle,
-                    [0, 1, 4096, 5000, 1 << 20][self.below(5) as usize],
+                    [0, 1, 4096, 5000, 1 << 20, (1 << 20) + 1][self.below(6) as usize],
+                    [0, 0, 1, 1, 2, 1 << 9][self.below(6) as usize],
+                    0,
+                    0,
+                    0,
+                ]
+            }
+            // (T410: a mark of 0 (refused), 1, a few pages, and one past any queue)
+            nr::SOCKET_SET_WATERMARK => {
+                c.args = [
+                    handle,
+                    [0, 1, 100, 4096, 70000, u64::MAX][self.below(6) as usize],
                     0,
                     0,
                     0,
