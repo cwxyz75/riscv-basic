@@ -31,6 +31,7 @@ mod fork;
 mod glob;
 mod math;
 mod misc;
+mod msg;
 mod netdb;
 mod poll;
 mod posix2;

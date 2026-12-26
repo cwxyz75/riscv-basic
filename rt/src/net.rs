@@ -996,6 +996,44 @@ impl Stream {
         }
     }
 
+    /// `try_read` into a vector (`socket_readv`, IPK3): the bytes are scattered over `iov` (`(address, length)` pairs, at most `SOCKET_IO_MAX` bytes in all). With `peek` they are
+    /// copied and not taken (`MSG_PEEK`). The answers are `try_read`'s.
+    pub fn try_readv(&self, iov: &[[u64; 2]], peek: bool) -> Result<usize, NetError> {
+        let flags = if peek {
+            abi::socket_read_flags::PEEK
+        } else {
+            0
+        };
+        let r = sys::socket_xferv(self.sock, false, iov, flags);
+        match r.status() {
+            Some(Status::Ok) => Ok(r.a1),
+            Some(Status::ShouldWait) => Err(NetError::WouldBlock),
+            Some(Status::PeerClosed) => self.end_of_stream(),
+            _ => Err(NetError::Sys(r.status)),
+        }
+    }
+
+    /// `try_write` from a vector (`socket_writev`, IPK3): what fits of the gathered segments (at most `SOCKET_IO_MAX` bytes in all). The answers are `try_write`'s.
+    pub fn try_writev(&self, iov: &[[u64; 2]]) -> Result<usize, NetError> {
+        let w = sys::socket_xferv(self.sock, true, iov, 0);
+        match w.status() {
+            Some(Status::Ok) if w.a1 > 0 => Ok(w.a1),
+            Some(Status::Ok) | Some(Status::ShouldWait) => Err(NetError::WouldBlock),
+            Some(Status::PeerClosed) => Err(NetError::Stack(pn::status::CONN_RESET)),
+            _ => Err(NetError::Sys(w.status)),
+        }
+    }
+
+    /// The capacity of this end's inbound queue (`socket_set_capacity`, IPK2): what the stack may queue for the program before it reads. The stack never grows it itself (OD442).
+    pub fn set_capacity(&self, bytes: u64) -> Result<(), NetError> {
+        let r = sys::socket_set_capacity(self.sock, bytes);
+        if r.status == 0 {
+            Ok(())
+        } else {
+            Err(NetError::Sys(r.status))
+        }
+    }
+
     /// Read up to `buf.len()` bytes, waiting until `deadline`: a try and an `object_wait`.
     pub fn read(&self, buf: &mut [u8], deadline: u64) -> Result<usize, NetError> {
         loop {

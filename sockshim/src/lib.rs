@@ -10,6 +10,7 @@ pub mod errno {
     pub const EAGAIN: i32 = 11;
     pub const ENOMEM: i32 = 12;
     pub const EACCES: i32 = 13;
+    pub const EFAULT: i32 = 14;
     pub const EINVAL: i32 = 22;
     pub const ENFILE: i32 = 23;
     pub const EMFILE: i32 = 24;
@@ -318,6 +319,11 @@ pub enum Kind {
     Process,
 }
 
+/// The user bit a `socketpair`'s end sets on its **peer's** end with `object_signal_peer` when `shutdown(SHUT_RD)` is made on it (SKT4, OD401 (2)): the peer's writes then
+/// fail with `EPIPE` (and `SIGPIPE`), as Linux's do, and its `poll` says `POLLOUT` (a write does not wait: it fails). A level; the peer's holders all see it. Bit 29 is a user bit
+/// (`abi::signals::USER_MASK`) that `proto::net`'s stream bits (24 to 28) do not use; no other user bit is set on a `Kind::Duplex` end of a pair.
+pub const PEER_SHUT_RD: u32 = 1 << 29;
+
 /// What the library knows that no signal says.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Local {
@@ -359,7 +365,10 @@ pub fn events(kind: Kind, signals: u32, local: Local) -> i16 {
                 ended || has(s::READABLE) || local.pending || local.shut_rd,
                 POLLIN,
             );
-            set(has(s::WRITABLE) || gone || local.shut_wr, POLLOUT);
+            set(
+                has(s::WRITABLE) || gone || local.shut_wr || has(PEER_SHUT_RD),
+                POLLOUT,
+            );
             set(ended || local.shut_rd, POLLRDHUP);
             set(gone || ((ended || local.shut_rd) && local.shut_wr), POLLHUP);
             set(local.failed, POLLERR | POLLHUP);
@@ -432,6 +441,7 @@ pub fn signals_to_watch(kind: Kind, want: i16, local: Local) -> u32 {
         s::PEER_CLOSED,
         s::WRITE_CLOSED,
         s::TERMINATED,
+        PEER_SHUT_RD,
         proto::net::udp_bits::ERROR,
         proto::net::LISTENER_WAITING,
     ]

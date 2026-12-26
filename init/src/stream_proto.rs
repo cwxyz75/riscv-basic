@@ -311,13 +311,13 @@ pub fn a_pair_at_the_jobs_limit_is_refused_at_creation() -> Outcome {
 }
 
 /// The writer of `a_writer_at_the_readers_quota_waits_for_its_read`: 48 KiB through `rt::io::write_all` into a 40 KiB quota. Exits 0 when it all went,
-/// 1 when it saw QUOTA, 2 on any other error.
+/// 1 when it saw QUOTA (a socket write never answers it now: IPK2), 2 on any other error.
 extern "C" fn worker_write_all_at_a_quota(arg: usize) -> ! {
     // (a static: the suite's thread stacks are small)
     static DATA: [u8; 48 * 1024] = [9u8; 48 * 1024];
     let code = match rt::io::write_all(arg as u64, &DATA) {
         Ok(()) => 0,
-        Err(rt::io::IoError::Quota) => 1,
+        Err(rt::io::IoError::Other(s)) if s == rt::abi::status::Status::Quota.code() => 1,
         Err(_) => 2,
     };
     sys::thread_exit(code)
