@@ -33,8 +33,10 @@ pub const REMNANT_BIT: u32 = bit(AUX_REMNANT);
 
 /// The description event's bit that a commit to the record pulses (D31): a poll that watches a state another holder may change (a socket not yet bound, listening or connected) is
 /// woken by it and looks again. Never left up: a level that was up would end every wait.
-const AUX_CHANGED: u32 = 32;
-const CHANGED_BIT: u32 = bit(AUX_CHANGED);
+/// Two bits, exactly one of them up once a commit has been made, and each commit flips them: a watcher reads which is up (before it looks at the state) and binds the other, so that a commit
+/// that comes after its read is a bit that rises after the binding, whenever the binding is made.
+const CHANGED_A: u32 = bit(32);
+const CHANGED_B: u32 = bit(64);
 
 /// The event's bit for a flag.
 const fn bit(flag: u32) -> u32 {
@@ -177,8 +179,12 @@ impl Shared {
     /// Wake whoever watches the description's state for a change (a raise and a lower of the "changed" bit), if the description has an event.
     pub fn pulse_changed(&self) {
         if let Some(ev) = self.event() {
-            sys::object_signal(ev, 0, CHANGED_BIT);
-            sys::object_signal(ev, CHANGED_BIT, 0);
+            // (the commits of one description are ordered by the record's claim, so the flips are)
+            if sys::object_signals(ev).a1 as u32 & CHANGED_A != 0 {
+                sys::object_signal(ev, CHANGED_A, CHANGED_B);
+            } else {
+                sys::object_signal(ev, CHANGED_B, CHANGED_A);
+            }
         }
     }
 
@@ -292,7 +298,18 @@ impl Gate {
 
     /// The binding that tells a poll of a commit to the record, if the description is shared.
     pub fn changed_binding(&self) -> Option<(u64, u32)> {
-        (self.ev != 0).then_some((self.ev, CHANGED_BIT))
+        if self.ev == 0 {
+            return None;
+        }
+        let up = sys::object_signals(self.ev).a1 as u32;
+        Some((
+            self.ev,
+            if up & CHANGED_A != 0 {
+                CHANGED_B
+            } else {
+                CHANGED_A
+            },
+        ))
     }
 
     /// Is the record's remnant bit up (D33)? One `object_signals`, and only for a description with an event.

@@ -381,7 +381,7 @@ impl Unixd {
         let cost = Self::cost(body.len());
         let Some((account, old)) = self.rec(id, gen).map(|r| (r.account, r.charged)) else {
             close(hs);
-            return;
+            return self.refuse(rq, txid, pu::status::GONE);
         };
         if cost > old {
             if self

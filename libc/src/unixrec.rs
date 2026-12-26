@@ -236,6 +236,12 @@ fn register(t: u64) {
     }
 }
 
+/// A claim channel that ended with no [`Claim`]: forgotten and closed.
+fn end(t: u64) {
+    unregister(t);
+    sys::handle_close(t);
+}
+
 fn unregister(t: u64) {
     for s in &CLAIMS {
         if s.compare_exchange(t, 0, Ordering::AcqRel, Ordering::Relaxed)
@@ -273,10 +279,12 @@ pub(crate) fn claim(r: u64, since: u64) -> Result<Claim, Error> {
         return Err(Error::Errno(24));
     }
     let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
+    // (registered before the call, which may wait behind other claims: a `fork` meanwhile gives its child a clone that the child closes)
+    register(mine);
     let req = match pu::encode_claim(txid(), since) {
         Ok(r) => r,
         Err(_) => {
-            sys::handle_close(mine);
+            end(mine);
             sys::handle_close(theirs);
             return Err(Error::Errno(12));
         }
@@ -284,25 +292,22 @@ pub(crate) fn claim(r: u64, since: u64) -> Result<Claim, Error> {
     let (st, rest, hs) = match call(r, &req, &[theirs]) {
         Ok(x) => x,
         Err(e) => {
-            sys::handle_close(mine);
+            end(mine);
             return Err(e);
         }
     };
     if st != pu::status::OK {
-        sys::handle_close(mine);
+        end(mine);
         return Err(status_error(st));
     }
     match state_of(&rest, hs) {
-        Ok(fetched) => {
-            register(mine);
-            Ok(Claim {
-                t: mine,
-                done: false,
-                fetched,
-            })
-        }
+        Ok(fetched) => Ok(Claim {
+            t: mine,
+            done: false,
+            fetched,
+        }),
         Err(e) => {
-            sys::handle_close(mine);
+            end(mine);
             Err(e)
         }
     }

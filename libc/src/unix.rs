@@ -150,6 +150,8 @@ pub struct UnixObj {
     /// The record of the description (D31): `R`, the one handle every holder of it holds (0: none, the description is held by one process or is a listener), and the version of the
     /// state this copy has.
     rec: AtomicU64,
+    /// The record's handle after a detach: not closed until the description goes (a thread that loaded the number may be using it).
+    rec_old: AtomicU64,
     rec_ver: AtomicU64,
 }
 
@@ -169,6 +171,7 @@ impl UnixObj {
             ctl: Mutex::new(()),
             scratch: Mutex::new(None),
             rec: AtomicU64::new(0),
+            rec_old: AtomicU64::new(0),
             rec_ver: AtomicU64::new(0),
             st: Mutex::new(Inner {
                 state,
@@ -282,9 +285,10 @@ impl Drop for UnixObj {
         }
         Scratch::discard(self.scratch.get_mut());
         // (this holder's handle of the record: the record goes with the last)
-        let r = *self.rec.get_mut();
-        if r != 0 {
-            rt::sys::handle_close(r);
+        for r in [*self.rec.get_mut(), *self.rec_old.get_mut()] {
+            if r != 0 {
+                rt::sys::handle_close(r);
+            }
         }
     }
 }
@@ -634,7 +638,8 @@ impl UnixObj {
     fn detach(&self) {
         let r = self.rec.swap(0, Ordering::SeqCst);
         if r != 0 {
-            rt::sys::handle_close(r);
+            // (kept open, not used again by a call that begins: a thread that has the number is using the handle still)
+            self.rec_old.store(r, Ordering::SeqCst);
         }
     }
 
@@ -668,12 +673,16 @@ impl UnixObj {
                 peer: d.peer,
                 held: base.held.clone(),
                 by_holders: base.by_holders,
-            })
-            .ok_or(ENOMEM)?;
-            b.claim.commit(true, &body, &[])
+            });
+            match body {
+                Some(body) => b.claim.commit(true, &body, &[]),
+                None => Err(unixrec::Error::Errno(ENOMEM)),
+            }
         } else {
-            let (body, hs) = self.record_of_local(Vec::new(), false)?;
-            b.claim.commit(false, &body, &hs)
+            match self.record_of_local(Vec::new(), false) {
+                Ok((body, hs)) => b.claim.commit(false, &body, &hs),
+                Err(e) => Err(unixrec::Error::Errno(e)),
+            }
         };
         match sent {
             Ok(v) => {
@@ -2081,12 +2090,13 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
             if let Err(e) = u.share() {
                 return failn(e);
             }
-            if !u.state().is_unbound() {
-                continue;
-            }
+            // (the binding is made before the state is looked at again: a bind between the two rings a bit that is down at this look, and is heard)
             let Some(b) = u.flags.gate().shut_rd_or_bound_binding() else {
                 return failn(EMFILE);
             };
+            if !u.state().is_unbound() {
+                continue;
+            }
             if let Err(e) = wait_items(&[b], deadline, ms) {
                 return failn(e);
             }
@@ -2315,19 +2325,21 @@ pub fn count(u: &UnixRef, outq: bool) -> Result<c_int, c_int> {
 
 /// What `poll` and epoll are told of the socket, asked for `want`.
 pub fn look(u: &UnixObj, want: i16, edge: bool) -> Result<Look, c_int> {
+    // (a state that another holder may change is watched on the description's event, which each commit flips: the event is made now, so that a holder that comes later is heard, and the
+    // binding is made **before** the state is looked at, so that a commit between the two is a bit that rises after it)
+    let changed = if u.st.lock().state.is_provisional(u.ty) {
+        u.share()?;
+        u.flags.gate().changed_binding()
+    } else {
+        None
+    };
     let st = u.state();
     let local = Local {
         shut_rd: u.flags.get(SHUT_RD),
         shut_wr: u.flags.get(SHUT_WR),
         ..Local::default()
     };
-    // (a state that another holder may change is watched on the description's event, which each commit pulses: made now, so that a holder that comes later is heard)
-    let changed = if st.is_provisional(u.ty) {
-        u.share()?;
-        u.flags.gate().changed_binding()
-    } else {
-        None
-    };
+    let changed = changed.filter(|_| st.is_provisional(u.ty));
     match st {
         State::Stream(e) => Ok(e.s.look(want, edge)),
         State::Fresh | State::Bound { .. } => {
@@ -2553,13 +2565,16 @@ pub(crate) fn from_record(
             s.shut_wr.store(shut_wr, Ordering::Relaxed);
             // (the record: this copy's, and its side's own duplicate, for the remnant)
             if let Some(r) = record {
-                u.rec.store(r, Ordering::SeqCst);
                 if let Some(sd) = &s.side {
                     let d = rt::sys::handle_duplicate(r, Rights::SAME.0);
-                    if d.status == 0 {
-                        sd.set_rec(d.a1 as u64);
+                    if d.status != 0 {
+                        // (a stream that would read without the record's remnant is no stream: it is not made)
+                        rt::sys::handle_close(r);
+                        return None;
                     }
+                    sd.set_rec(d.a1 as u64);
                 }
+                u.rec.store(r, Ordering::SeqCst);
             }
             u.st.lock().state = State::Stream(StreamEnd {
                 s,

@@ -148,10 +148,11 @@ impl Side {
         self.set_rec(d.a1 as u64);
         if taken {
             *g = None;
-            drop(g);
+            // (the bit goes up before the read lock is let go: a reader that finds the copy gone finds the bit up)
             if let Some(s) = self.stream.upgrade() {
                 s.flags.set_remnant(true);
             }
+            drop(g);
         }
         Ok(r)
     }
@@ -226,6 +227,7 @@ impl Side {
             }
             if let Some(c) = w.claim.as_mut() {
                 if let Some(h) = c.loaded.take() {
+                    c.key = Some(key_of(&h));
                     *held = Some(h);
                 }
             }
@@ -282,6 +284,11 @@ impl Side {
             bit(false);
             return Ok(false);
         }
+        if c.had && c.key.is_some() && c.key == held.as_ref().map(key_of) {
+            // (the remnant is as the record has it: nothing is committed, the claim ends with no change)
+            bit(true);
+            return Ok(true);
+        }
         let Some(stream) = stream else {
             return Ok(held.is_some());
         };
@@ -337,6 +344,7 @@ impl Side {
         let Some(body) = body else {
             return failed(&hs, held);
         };
+        // (lowered here, under the claim, and not after the commit: a lower after the claim has gone could undo another holder's raise. If the commit fails below, the bit is raised again)
         stream.flags.set_remnant(has);
         if c.claim.commit(false, &body, &hs).is_ok() {
             // (the record's now: this copy, and with it the bundle's handle here, goes)
@@ -417,6 +425,17 @@ struct Claimed {
     loaded: Option<Held<Bundle>>,
     /// The record held one.
     had: bool,
+    /// The remnant as the pass loaded it: offset, bytes left, bytes length, and the bundle's handle. A pass that leaves it so commits nothing.
+    key: Option<(u64, usize, usize, u64)>,
+}
+
+fn key_of(h: &Held<Bundle>) -> (u64, usize, usize, u64) {
+    (
+        h.offset,
+        h.at,
+        h.bytes.len(),
+        h.rights.as_ref().map_or(0, |b| b.0),
+    )
 }
 
 /// What `rights::recv` is made to return when the claim it took found a remnant it must read first.
@@ -493,6 +512,7 @@ impl RecvW<'_> {
             base,
             loaded,
             had,
+            key: None,
         });
         // (the bit is up from here to the claim's end, whether or not a remnant is left: a reader that finds the side channel empty and the bit up waits for this claim, so it
         // reads no bytes that are past a message this one took. `settle` sets it to what is true, before it commits, while the claim is held)
