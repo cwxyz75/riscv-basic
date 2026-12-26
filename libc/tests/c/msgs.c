@@ -312,7 +312,7 @@ static void datagram_test(void) {
 
 /* ---- a TCP stream over loopback ---- */
 
-#ifndef STANDALONE
+#if defined(__linux__) || !defined(STANDALONE)
 /* SIOCOUTQ and SIOCOUTQNSD of a TCP socket count what was written and not acknowledged (T408), not only what the stack has not yet taken from the program's end of the
  * connection (a kernel socket of 64 KiB). With the peer not reading, the writer fills the client's end, the stack's send buffer and the peer's receive path; the stack's send
  * buffer holds bytes the program's end no longer does, and they are counted. Once the peer reads every byte they are acknowledged and the figure is 0. */
@@ -346,10 +346,12 @@ static void outq_test(int c, int s) {
     /* the peer reads every byte: all are acknowledged, and the writer's figure falls to 0 */
     static char buf[16384];
     long got = 0;
+    int idle = 0;
     fcntl(s, F_SETFL, fls | O_NONBLOCK);
     while (got < sent) {
         ssize_t k = read(s, buf, sizeof buf);
         if (k > 0) got += k;
+        else if (k == 0 || errno != EAGAIN || ++idle > 1500) break;
         else msleep(20);
     }
     int after = -1;
@@ -402,7 +404,7 @@ static void tcp_test(void) {
     struct iovec w2[2] = {{"first ", 6}, {"second", 6}};
     CHECK(writev(s, w2, 2) == 12, "writev on a TCP stream");
     CHECK(recv(c, rest, 12, MSG_WAITALL) == 12 && memcmp(rest, "first second", 12) == 0, "all 12 arrive");
-#ifndef STANDALONE
+#if defined(__linux__) || !defined(STANDALONE)
     outq_test(c, s);
 #endif
     close(c);
