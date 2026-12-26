@@ -14,6 +14,16 @@
 //! message to one of them; a reader that takes bytes while another takes the message looks again from the counts. The one thing a second process can do is read bytes past a message
 //! another reads, between that one's counts and its read: the rights are then given a call late (never early, never twice, never lost). Two processes that write at once may
 //! likewise queue each other's bytes between the offset and the message, and the rights are given late.
+//! A plain `write` or the rest of a long `sendmsg` does not take `Side::send` (it would hold it over the wait for room), so a second **thread** of one process may do the same: the
+//! rights are given late, never early or twice or lost.
+//!
+//! **What a hostile peer can do.** It can queue junk or a well-formed message with an offset it never wrote: the receiver drops it with its rights, and no read waits for it. It
+//! can keep its end of a bundle open: a received bundle is read for at most `SCM_MAX_FD` + 8 messages and never waited for, and what it holds beyond 253 descriptions is closed.
+//! The records of a received bundle are not believed where they name this program's own namespace: a directory's path is dropped, and a pidfd's pid and koid are the kernel's answer
+//! for its handle. A blocked receive or send holds the handles and a `Weak` link, not the description, so a `longjmp` out of the wait leaves nothing open.
+//!
+//! **A limit (D32).** A side message is taken whole; when a call's buffer holds only part of its bytes, the rest are kept in this process (`Side::st`), where another holder of the
+//! description, or one the socket is passed to, does not see them. A buffer as large as the sender's (at most 32 KiB) never meets it.
 use crate::descflags::{Gate, SHUT_RD};
 use crate::errno;
 use crate::fd::{self, Entry, Passing, Stream};
@@ -26,7 +36,7 @@ use rt::abi::status::Status;
 use rt::sync::Mutex;
 use sockshim::errno::*;
 use unixshim::rights::{
-    self, Counts, Delivered, Got, Held, RecvWire, SendWire, Side as SideMsg, SCM_MAX_FD,
+    self, Counts, Delivered, Front, Got, Held, RecvWire, SendWire, Side as SideMsg, SCM_MAX_FD,
     SIDE_BYTES_MAX, SIDE_HEADER,
 };
 
@@ -87,6 +97,23 @@ impl Side {
     }
 }
 
+/// What a blocked receive holds of a side channel: not the channel's state (a signal's handler may `longjmp` out of the wait, which would leave the `Arc` held for good, the
+/// side channel open and every bundle queued in it never closed), but a weak link and the handle's number. Each pass upgrades it for the length of the pass, and the wait holds none.
+#[derive(Clone)]
+pub(crate) struct SideRef {
+    side: Weak<Side>,
+    h: u64,
+}
+
+impl Side {
+    pub(crate) fn reference(self: &Arc<Self>) -> SideRef {
+        SideRef {
+            side: Arc::downgrade(self),
+            h: self.h,
+        }
+    }
+}
+
 impl Drop for Side {
     fn drop(&mut self) {
         Scratch::discard(self.scratch.get_mut());
@@ -122,6 +149,61 @@ struct RecvW<'a> {
     total: usize,
 }
 
+/// What reading the side channel's front gave.
+enum Read {
+    Message(SideMsg<Bundle>),
+    /// Something that is no side message, read and dropped with its handles.
+    Dropped,
+    Empty,
+}
+
+impl RecvW<'_> {
+    fn read_front(&mut self) -> Result<Read, c_int> {
+        let mut buf: Vec<u8> = Vec::new();
+        buf.try_reserve_exact(SIDE_HEADER + SIDE_BYTES_MAX)
+            .map_err(|_| ENOMEM)?;
+        buf.resize(SIDE_HEADER + SIDE_BYTES_MAX, 0);
+        let mut hs = [0u64; 4];
+        let r = rt::sys::channel_read(
+            self.side.h,
+            buf.as_mut_ptr(),
+            buf.len(),
+            hs.as_mut_ptr(),
+            hs.len(),
+        );
+        match Status::from_code(r.status) {
+            Some(Status::Ok) => {
+                let nh = r.a2.min(hs.len());
+                let msg = rights::decode_side(&buf[..r.a1.min(buf.len())]).filter(|_| nh == 1);
+                match msg {
+                    Some((offset, bytes)) => Ok(Read::Message(SideMsg {
+                        offset,
+                        bytes: bytes.to_vec(),
+                        rights: Bundle(hs[0]),
+                    })),
+                    None => {
+                        for &h in &hs[..nh] {
+                            rt::sys::handle_close(h);
+                        }
+                        Ok(Read::Dropped)
+                    }
+                }
+            }
+            Some(Status::ShouldWait | Status::PeerClosed) => Ok(Read::Empty),
+            Some(Status::BufferTooSmall) => {
+                // (larger than a side message can be: read whole and dropped, or it would stay at the front for ever)
+                let mut all = [0u64; rt::abi::limits::MAX_MSG_HANDLES];
+                if crate::unix::take_record_whole(self.side.h, &mut all) {
+                    Ok(Read::Dropped)
+                } else {
+                    Err(ENOMEM)
+                }
+            }
+            _ => Err(EIO),
+        }
+    }
+}
+
 impl RecvWire for RecvW<'_> {
     type R = Bundle;
 
@@ -137,24 +219,28 @@ impl RecvWire for RecvW<'_> {
         })
     }
 
-    fn front(&mut self) -> Result<Option<u64>, c_int> {
+    fn front(&mut self) -> Result<Front<Bundle>, c_int> {
         loop {
             let mut head = [0u8; SIDE_HEADER];
             let r = rt::sys::channel_peek(self.side.h, head.as_mut_ptr(), head.len());
             match Status::from_code(r.status) {
                 Some(Status::Ok) => {
-                    // (a message that is no side message is junk: anything may be written to a channel one was given)
                     if let Some((offset, n)) =
                         rights::decode_side_header(&head[..r.a1.min(SIDE_HEADER)])
                     {
                         if r.a1 == SIDE_HEADER + n && r.a2 == 1 {
-                            return Ok(Some(offset));
+                            return Ok(Front::Offset(offset));
                         }
                     }
-                    let mut hs = [0u64; rt::abi::limits::MAX_MSG_HANDLES];
-                    crate::unix::take_record_whole(self.side.h, &mut hs);
+                    // (a message that is no side message is junk, since anything may be written to a channel one was given: it is read and dropped. Another reader may have dropped it
+                    // already, and what is at the front now is read instead: if that is a side message, it is not lost, it is what this look found)
+                    match self.read_front()? {
+                        Read::Message(m) => return Ok(Front::Taken(m)),
+                        Read::Dropped => {}
+                        Read::Empty => return Ok(Front::None),
+                    }
                 }
-                Some(Status::ShouldWait | Status::PeerClosed) => return Ok(None),
+                Some(Status::ShouldWait | Status::PeerClosed) => return Ok(Front::None),
                 _ => return Err(EIO),
             }
         }
@@ -175,44 +261,10 @@ impl RecvWire for RecvW<'_> {
 
     fn take(&mut self) -> Result<Option<SideMsg<Bundle>>, c_int> {
         loop {
-            let mut buf: Vec<u8> = Vec::new();
-            buf.try_reserve_exact(SIDE_HEADER + SIDE_BYTES_MAX)
-                .map_err(|_| ENOMEM)?;
-            buf.resize(SIDE_HEADER + SIDE_BYTES_MAX, 0);
-            let mut hs = [0u64; 4];
-            let r = rt::sys::channel_read(
-                self.side.h,
-                buf.as_mut_ptr(),
-                buf.len(),
-                hs.as_mut_ptr(),
-                hs.len(),
-            );
-            match Status::from_code(r.status) {
-                Some(Status::Ok) => {
-                    let nh = r.a2.min(hs.len());
-                    let msg = rights::decode_side(&buf[..r.a1.min(buf.len())]).filter(|_| nh == 1);
-                    match msg {
-                        Some((offset, bytes)) => {
-                            return Ok(Some(SideMsg {
-                                offset,
-                                bytes: bytes.to_vec(),
-                                rights: Bundle(hs[0]),
-                            }));
-                        }
-                        None => {
-                            for &h in &hs[..nh] {
-                                rt::sys::handle_close(h);
-                            }
-                        }
-                    }
-                }
-                Some(Status::ShouldWait | Status::PeerClosed) => return Ok(None),
-                Some(Status::BufferTooSmall) => {
-                    // (larger than a side message can be: read whole and dropped, or it would stay at the front for ever)
-                    let mut all = [0u64; rt::abi::limits::MAX_MSG_HANDLES];
-                    crate::unix::take_record_whole(self.side.h, &mut all);
-                }
-                _ => return Err(EIO),
+            match self.read_front()? {
+                Read::Message(m) => return Ok(Some(m)),
+                Read::Dropped => {}
+                Read::Empty => return Ok(None),
             }
         }
     }
@@ -260,7 +312,7 @@ impl RecvWire for RecvW<'_> {
 /// Read a connected AF_UNIX stream into `iov`, waiting as the description's flags say (`gate`): the bytes, 0 at the end of the stream, or the errno. What was due besides the bytes is
 /// in `got`. `waitall` (`MSG_WAITALL`) goes on until `iov` is full, the stream ends, or rights were given (a call that gives rights ends there, as Linux's does).
 pub(crate) fn recv(
-    side: &Arc<Side>,
+    side_ref: &SideRef,
     sock: u64,
     iov: &[[u64; 2]],
     peek: bool,
@@ -277,8 +329,12 @@ pub(crate) fn recv(
     let deadline = gate.rcv_deadline();
     let mut done = 0usize;
     loop {
+        // (the description was closed under the call: there is nothing to read)
+        let Some(side) = side_ref.side.upgrade() else {
+            return if done > 0 { Ok(done) } else { Err(EBADF) };
+        };
         let mut w = RecvW {
-            side,
+            side: &side,
             sock,
             iov,
             done,
@@ -290,16 +346,18 @@ pub(crate) fn recv(
             (r, held.is_some())
         };
         done = w.done;
+        if kept && matches!(r, Ok(Got::Data { .. })) {
+            // (what is left of a message is readable, and no signal says so)
+            side.notify();
+        }
+        // (nothing of the description is held from here: the wait below may be left by a `longjmp`)
+        drop(side);
         match r {
             Ok(Got::Data { n, rights }) => {
                 match rights {
                     Delivered::Taken(b) => got.rights = Some(b),
                     Delivered::Pending => got.cut = true,
                     Delivered::None => {}
-                }
-                if kept {
-                    // (what is left of a message is readable, and no signal says so)
-                    side.notify();
                 }
                 if n == 0 || done >= total || !waitall || peek || got.rights.is_some() || got.cut {
                     return Ok(done);
@@ -319,7 +377,7 @@ pub(crate) fn recv(
                 }
                 // (the socket's own signals, and the side channel's: a message may be all that wakes it)
                 let own = (sock, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED);
-                let sidew = (side.h, sg::READABLE);
+                let sidew = (side_ref.h, sg::READABLE);
                 let w = match gate.shut_rd_binding() {
                     Some(b) => {
                         crate::sig::wait_any(&[own, sidew, b], deadline, deadline == u64::MAX)
@@ -346,7 +404,7 @@ pub(crate) fn recv(
 
 /// `read`, `readv`, `recv` of a connected AF_UNIX stream whose caller has no use for rights: any that arrive are closed. `-1` and `errno`, or the count.
 pub(crate) fn read_into(
-    side: &Arc<Side>,
+    side: &SideRef,
     sock: u64,
     iov: &[[u64; 2]],
     peek: bool,
@@ -368,7 +426,7 @@ pub(crate) fn recvmsg(fd: c_int, iov: &[[u64; 2]], flags: c_int) -> Option<(isiz
     let Some(Entry::Stream(s)) = fd::lookup(fd) else {
         return None;
     };
-    let side = s.side.clone()?;
+    let side = s.side.as_ref()?.reference();
     let fl = match crate::socket::recv_flags(flags) {
         Ok(f) => f,
         Err(e) => {
@@ -451,14 +509,13 @@ impl SendWire for SendW<'_> {
 
 /// Send the first bytes of `iov` with `rights` on a connected AF_UNIX stream, then the rest as a write of the socket. The count of bytes sent, or the errno.
 fn send_stream(
-    s: &Stream,
+    side_ref: &SideRef,
+    sock: u64,
     iov: &[[u64; 2]],
     rights: Bundle,
     nosignal: bool,
     gate: Gate,
 ) -> Result<usize, c_int> {
-    let side = s.side.as_ref().ok_or(EINVAL)?.clone();
-    let sock = s.h;
     let Some(total) = crate::sig::iov_total(iov) else {
         return Err(EINVAL);
     };
@@ -471,15 +528,21 @@ fn send_stream(
     bytes.try_reserve_exact(first).map_err(|_| ENOMEM)?;
     bytes.resize(first, 0);
     let window = crate::sig::iov_window(iov, 0, first)?;
-    gather_via(&side.scratch, &window, &mut bytes)?;
+    {
+        let side = side_ref.side.upgrade().ok_or(EBADF)?;
+        gather_via(&side.scratch, &window, &mut bytes)?;
+    }
     let deadline = gate.snd_deadline();
     let mut rights = rights;
     loop {
-        // (the peer shut its read side: nothing is sent)
-        if rt::sys::object_signals(sock).a1 as u32 & sockshim::PEER_SHUT_RD != 0 {
+        // (the peer shut its read side, or is gone: nothing is sent, and no bundle is left in a channel nobody reads)
+        if rt::sys::object_signals(sock).a1 as u32 & (sockshim::PEER_SHUT_RD | sg::PEER_CLOSED) != 0
+        {
             return broken(nosignal);
         }
+        // (the description is held for the one pass, and not over the wait: a handler may `longjmp` out of it)
         let r = {
+            let side = side_ref.side.upgrade().ok_or(EBADF)?;
             let _lock = side.send.lock();
             rights::send(&mut SendW { side: &side, sock }, &bytes, rights)
         };
@@ -494,7 +557,7 @@ fn send_stream(
                             return Err(EAGAIN);
                         }
                         let w = crate::sig::wait_any(
-                            &[(side.h, sg::WRITABLE | sg::PEER_CLOSED)],
+                            &[(side_ref.h, sg::WRITABLE | sg::PEER_CLOSED)],
                             deadline,
                             deadline == u64::MAX,
                         );
@@ -515,7 +578,9 @@ fn send_stream(
         return Ok(first);
     }
     // the rest, as a write that follows: short if it cannot all go, and never an error once the rights are sent
-    let rest = crate::sig::iov_window(iov, first, total - first)?;
+    let Ok(rest) = crate::sig::iov_window(iov, first, total - first) else {
+        return Ok(first);
+    };
     match crate::sig::stream_writev(sock, &rest, nosignal, gate, true) {
         Ok(k) => Ok(first + k),
         Err(_) => Ok(first),
@@ -592,7 +657,14 @@ pub(crate) unsafe fn sendmsg(
             return fail(EPIPE);
         }
         let gate = s.flags.gate().dontwait(dontwait);
-        match send_stream(&s, iov, bundle, nosignal, gate) {
+        let (sock, side) = (s.h, s.side.as_ref().map(|x| x.reference()));
+        let Some(side) = side else {
+            return fail(EINVAL);
+        };
+        // (a blocked send holds the handles and the weak link, not the descriptions: as in `read`)
+        drop(s);
+        drop(u);
+        match send_stream(&side, sock, iov, bundle, nosignal, gate) {
             Ok(n) => n as isize,
             Err(e) => fail(e),
         }

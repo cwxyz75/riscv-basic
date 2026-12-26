@@ -200,8 +200,9 @@ pub trait RecvWire {
     type R;
     /// Signals first, then the SOCKET topic.
     fn counts(&mut self) -> Result<Counts, i32>;
-    /// The offset of the side channel's front message, left queued (`channel_read` with PEEK). Anything that is no side message is dropped from the queue and looked past.
-    fn front(&mut self) -> Result<Option<u64>, i32>;
+    /// The side channel's front message: its offset, left queued (`channel_read` with PEEK). Anything that is no side message is dropped from the queue and looked past; if that
+    /// meant reading what another reader had dropped first and the front was a side message by then, that message is given back (`Front::Taken`) and not lost.
+    fn front(&mut self) -> Result<Front<Self::R>, i32>;
     /// The bytes of the front message, left queued (for `MSG_PEEK`).
     fn front_bytes(&mut self) -> Result<Vec<u8>, i32>;
     /// Take the front message (`None`: another reader took it first).
@@ -212,6 +213,14 @@ pub trait RecvWire {
     fn room(&self) -> usize;
     /// Read at most `max` bytes of the socket into the caller's buffers (`peek`: leave them queued). `Ok(0)`: the stream is over; `Err(EAGAIN)`: none can be taken now.
     fn socket_read(&mut self, max: usize, peek: bool) -> Result<usize, i32>;
+}
+
+/// What looking at the side channel's front found.
+pub enum Front<R> {
+    None,
+    Offset(u64),
+    /// A side message that the look itself took out of the queue.
+    Taken(Side<R>),
 }
 
 /// A side message taken, and what of it was given: the description keeps it (in this process) until its bytes are all given.
@@ -265,7 +274,20 @@ pub fn recv<W: RecvWire>(
         // 2. the next message: a held one precedes the queue
         let next = match held.as_ref() {
             Some(h) => Some(h.offset),
-            None => w.front()?,
+            None => match w.front()? {
+                Front::None => None,
+                Front::Offset(o) => Some(o),
+                Front::Taken(s) => {
+                    // (it is kept as a message taken and not given: the next pass decides whether it is due)
+                    *held = Some(Held {
+                        offset: s.offset,
+                        bytes: s.bytes,
+                        at: 0,
+                        rights: Some(s.rights),
+                    });
+                    continue;
+                }
+            },
         };
         let Some(offset) = next else {
             // no message: the socket, up to what was written when its counts were read
@@ -278,6 +300,27 @@ pub fn recv<W: RecvWire>(
                 None => continue,
             }
         };
+        if offset > c.written {
+            // (an honest sender read its `peer_written` before it queued the message, and this peek came after the counts: the counts are read again, and an offset beyond what
+            // was ever written is a message no honest sender made: it is dropped with its rights, so that it blocks no read and keeps no poll set spinning)
+            let c2 = w.counts()?;
+            if offset > c2.written {
+                if held.as_ref().is_some_and(|h| h.offset == offset) {
+                    *held = None;
+                } else if let Some(s) = w.take()? {
+                    if s.offset != offset {
+                        // (another message was in front by now: it is kept)
+                        *held = Some(Held {
+                            offset: s.offset,
+                            bytes: s.bytes,
+                            at: 0,
+                            rights: Some(s.rights),
+                        });
+                    }
+                }
+                continue;
+            }
+        }
         if offset > c.read {
             // 4. not due: the socket, up to the message
             let limit = c.written.min(offset).saturating_sub(c.read);
@@ -330,7 +373,14 @@ pub fn recv<W: RecvWire>(
             *held = Some(m);
             continue;
         }
-        let n = w.put(&m.bytes[m.at..])?;
+        let n = match w.put(&m.bytes[m.at..]) {
+            Ok(n) => n,
+            Err(e) => {
+                // (a copy that failed gives nothing: the message stays, whole, for the next call)
+                *held = Some(m);
+                return Err(e);
+            }
+        };
         m.at += n;
         let rights = match m.rights.take() {
             Some(r) => Delivered::Taken(r),

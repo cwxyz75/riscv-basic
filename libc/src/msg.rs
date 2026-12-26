@@ -58,6 +58,10 @@ unsafe fn send_one(fd: c_int, m: &MsgHdr, flags: c_int) -> isize {
     };
     // (the control messages: `SCM_RIGHTS` of descriptors, which another kind of socket does not know)
     if !m.msg_control.is_null() && m.msg_controllen != 0 {
+        // (a length no slice can have is `EINVAL`, as Linux's `msg_controllen` bound is)
+        if m.msg_controllen > isize::MAX as usize {
+            return failn(EINVAL);
+        }
         let ctl = core::slice::from_raw_parts(m.msg_control as *const u8, m.msg_controllen);
         match unixshim::rights::parse_control(ctl) {
             Ok(fds) if !fds.is_empty() => {

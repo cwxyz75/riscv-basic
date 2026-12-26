@@ -270,12 +270,12 @@ impl RecvWire for RecvW<'_> {
             eof,
         })
     }
-    fn front(&mut self) -> Result<Option<u64>, i32> {
+    fn front(&mut self) -> Result<Front<Rt>, i32> {
         self.sh.chaos(self.who);
         let k = self.sh.k.borrow();
-        Ok(k.side
-            .front()
-            .map(|(b, _)| decode_side_header(b).expect("a side message").0))
+        Ok(k.side.front().map_or(Front::None, |(b, _)| {
+            Front::Offset(decode_side_header(b).expect("a side message").0)
+        }))
     }
     fn front_bytes(&mut self) -> Result<Vec<u8>, i32> {
         let k = self.sh.k.borrow();
@@ -630,4 +630,27 @@ fn a_side_message_is_read_only_whole_and_of_the_right_version() {
     let mut v = m.clone();
     v[0] = 9;
     assert_eq!(decode_side_header(&v), None);
+}
+
+/// A hostile sender queues a well-formed side message whose offset is beyond anything it ever wrote: it is dropped with its rights, the read goes on to the end of the stream (it is not
+/// an `EIO`, and not a wait for ever), with the junk in front of other messages too.
+#[test]
+fn a_message_at_an_offset_never_written_is_dropped_with_its_rights() {
+    for (i, off) in [u64::MAX, 1, 1 << 40].into_iter().enumerate() {
+        let sh = world(7 + i as u64, false, 3, 0, false);
+        {
+            let mut k = sh.k.borrow_mut();
+            let mut m = Vec::new();
+            encode_side(off, b"junk", &mut m);
+            let r = Rt::new(900, &sh.live);
+            k.side.push_back((m, r));
+            k.sender_closed = true;
+        }
+        run(&sh);
+        assert_eq!(sh.live.get(), 0, "its rights were closed");
+        assert!(
+            sh.readers[0].borrow().chunks.is_empty(),
+            "none of its bytes were given"
+        );
+    }
 }

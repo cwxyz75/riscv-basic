@@ -1393,7 +1393,7 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
             // would leave a held description open for good (a pipe whose end never closes).
             let (gate, pair) = (s.flags.gate(), s.pair);
             // (a connected AF_UNIX stream reads its side channel too, SKT8)
-            if let Some(side) = s.side.clone() {
+            if let Some(side) = s.side.as_ref().map(|x| x.reference()) {
                 drop(s);
                 let iov = [[buf as u64, n as u64]];
                 return crate::unixrights::read_into(&side, h, &iov, false, false, gate);
@@ -1576,7 +1576,7 @@ pub fn pair_recvv(
         return Some(-1);
     }
     let gate = s.flags.gate().dontwait(dontwait);
-    let side = s.side.clone();
+    let side = s.side.as_ref().map(|x| x.reference());
     drop(s); // (as in `read`)
     if let Some(side) = side {
         return Some(crate::unixrights::read_into(
@@ -1659,7 +1659,7 @@ pub(crate) fn readv_entry(fd: c_int, iov: &[[u64; 2]]) -> Option<isize> {
                 }
             }
             let gate = s.flags.gate();
-            let side = s.side.clone();
+            let side = s.side.as_ref().map(|x| x.reference());
             drop(s); // (as in `read`)
             if let Some(side) = side {
                 return Some(crate::unixrights::read_into(

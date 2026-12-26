@@ -456,10 +456,15 @@ impl Sink for Inherit {
     }
 }
 
-struct Collect(BTreeMap<u32, Entry>);
+/// The descriptions of a bundle that came over a socket, at most `SCM_MAX_FD` (what a sender may send): a further one is dropped (its handles close) and `over` says so.
+struct Collect(BTreeMap<u32, Entry>, bool);
 
 impl Sink for Collect {
     fn install(&mut self, n: u32, e: Entry) {
+        if self.0.len() >= unixshim::rights::SCM_MAX_FD && !self.0.contains_key(&n) {
+            self.1 = true;
+            return;
+        }
         self.0.insert(n, e);
     }
     fn find(&self, n: u32) -> Option<Entry> {
@@ -469,6 +474,9 @@ impl Sink for Collect {
         false
     }
 }
+
+/// The most messages a received bundle is read for (a description's record is one message at most, and a few more are the decoder's own).
+const RIGHTS_MAX_MESSAGES: usize = unixshim::rights::SCM_MAX_FD + 8;
 
 /// Read the bundle `h` to its end into `sink`. `rights`: the bundle came from another program over a socket, so it is not waited for (its sender may keep its end open; a bundle of
 /// ours is complete and closed before it is sent) and what cannot be read is the end of it. Closes `h`.
@@ -483,7 +491,16 @@ fn drain(h: u64, rights: bool, sink: &mut dyn Sink, later: &mut Vec<Later>, have
     }
     bytes.resize(fdbundle::MAX_MESSAGE_BYTES, 0);
     let mut dec = Decoder::new();
+    // (a bundle of ours is read to its end; one from another program, whose sender may go on writing, is read for as many messages as a bundle of `SCM_MAX_FD` descriptions
+    // takes, and the rest is closed unread)
+    let mut messages = 0usize;
     loop {
+        if rights {
+            messages += 1;
+            if messages > RIGHTS_MAX_MESSAGES {
+                break;
+            }
+        }
         let mut handles = [0u64; fdbundle::MAX_MESSAGE_HANDLES];
         let r = sys::channel_read(
             h,
@@ -558,7 +575,7 @@ pub(crate) fn receive(h: u64) -> bool {
 pub(crate) fn receive_rights(h: u64, room: usize, cloexec: bool) -> (Vec<c_int>, bool) {
     let mut later: Vec<Later> = Vec::new();
     let mut have_cwd = false;
-    let mut got = Collect(BTreeMap::new());
+    let mut got = Collect(BTreeMap::new(), false);
     drain(h, true, &mut got, &mut later, &mut have_cwd);
     let have = got.0.len();
     let plan = unixshim::rights::plan_control(room, have);
@@ -566,7 +583,7 @@ pub(crate) fn receive_rights(h: u64, room: usize, cloexec: bool) -> (Vec<c_int>,
     if fds.try_reserve_exact(plan.fit).is_err() {
         return (fds, true);
     }
-    let mut cut = plan.truncated;
+    let mut cut = plan.truncated || got.1;
     for (i, (_, e)) in core::mem::take(&mut got.0).into_iter().enumerate() {
         if i >= plan.fit {
             // (it is dropped, and its handles go with it)
@@ -635,7 +652,9 @@ fn take(
             let stream = e.handles.get(1).copied().unwrap_or(0);
             let file = fd::File::new(
                 e.handles[0],
-                path.map(pathres::parse_abs),
+                // (a directory's path names a place in the namespace of the program that wrote it, and `openat` resolves names from it in this one: a record from another program
+                // over a socket has none, so that a forged path gives its sender nothing of this program's authority. `openat` of a received directory is `EACCES`)
+                path.filter(|_| sink.inherits()).map(pathres::parse_abs),
                 *off,
                 e.flags & bf::FILE_APPEND != 0,
                 e.flags & bf::FILE_READ != 0,
@@ -666,16 +685,30 @@ fn take(
             e.event,
             e.handles,
         ),
-        Body::Pid { pid, koid } => special(
-            crate::fdkinds::from_pid(
-                e.handles.first().copied().unwrap_or(0),
-                *pid as c_int,
-                *koid,
-                nonblock,
-            ),
-            e.event,
-            e.handles,
-        ),
+        Body::Pid { pid, koid } => {
+            let (pid, koid) = if sink.inherits() {
+                (*pid as c_int, *koid)
+            } else {
+                // (a record from another program over a socket: its pid and koid are not believed. The process is the one the handle names, its koid is the kernel's answer for the
+                // handle, and no pid is kept, so that no signal or wait is routed to a process the sender chose by number. A handle that is not there, or names nothing, is refused)
+                let h = e.handles.first().copied().unwrap_or(0);
+                let k = if h == 0 { 0 } else { sys::koids(h).a1 as u64 };
+                if k == 0 {
+                    return Err(());
+                }
+                (0, k)
+            };
+            special(
+                crate::fdkinds::from_pid(
+                    e.handles.first().copied().unwrap_or(0),
+                    pid,
+                    koid,
+                    nonblock,
+                ),
+                e.event,
+                e.handles,
+            )
+        }
         Body::Memfd => Entry::File(Arc::new(fd::File::memfd(e.handles[0], e.handles[1]))),
         Body::Socket(k) => {
             let n = k.kind.handles();
