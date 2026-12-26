@@ -198,7 +198,7 @@ fn wait_to_read(
     own: (u64, u32),
     deadline: u64,
     ms: u64,
-    bytes: u32,
+    bytes: u64,
 ) -> Result<(), c_int> {
     let Some(shut) = sock.flags.gate().shut_rd_binding() else {
         return match crate::sig::wait_any_bytes(&[own], &[bytes], deadline, ms == 0) {
@@ -1098,7 +1098,6 @@ pub fn sock_recvv(
             // of `len`. The kernel's READABLE is the wait, so `poll` and the others agree)
             // (a wait that ends in an error with bytes queued below the mark still takes them, as Linux's does: the error is told only if the read finds nothing)
             let late = crate::lowat::wait_queued(
-                st.socket(),
                 total,
                 fl.peek && fl.waitall,
                 &mut || !nonblock(),
@@ -1153,7 +1152,6 @@ pub fn sock_recvv(
                         }
                         // (T410: the wait is for what is still needed, `total - done`, not for the end's whole mark: a `MSG_WAITALL` that has read part of it must hear the last bytes)
                         let waited = crate::lowat::wait_queued(
-                            st.socket(),
                             total - done,
                             fl.peek && fl.waitall,
                             &mut || true,

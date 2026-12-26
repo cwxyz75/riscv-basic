@@ -302,6 +302,65 @@ impl W {
 
 // ---- object_wait ----
 
+/// D32: `object_wait_bytes`' own checks, after `object_wait`'s: READ as well as WAIT, the count (1 to `u32::MAX`), READABLE in the mask and the flags word (`CAPPED` or none), and
+/// the count and the cap as the wait carries them.
+#[test]
+fn object_wait_bytes_checks_the_count_the_right_and_the_flags() {
+    let mut w = world();
+    // (a channel end carries READ and WAIT: the kind of the object is the kernel's look, WRONG_TYPE, not this check's)
+    let (e, _) = w.channel();
+    let rd = abi::signals::READABLE as u64;
+    let check = |us: &UserState, a: [u64; 6]| {
+        let p = us.shared.procs.get(&1).ok_or(Status::BadState)?;
+        ksys::object_wait_bytes_check(&p.handles, a)
+    };
+    let ok = check(&w.us, [e, rd, 5, 4, 0, 0]).unwrap();
+    assert_eq!((ok.mask, ok.deadline, ok.min), (rd as u32, 5, 4));
+    let capped = check(&w.us, [e, rd, 5, 4, abi::wait_flags::CAPPED, 0]).unwrap();
+    assert_eq!(capped.min, 4 | kcore::object::CAPPED);
+    for (a, want) in [
+        ([e, rd, 5, 0, 0, 0], "a count of 0"),
+        ([e, rd, 5, 1 << 32, 0, 0], "a count past u32::MAX"),
+        (
+            [e, abi::signals::PEER_CLOSED as u64, 5, 4, 0, 0],
+            "no READABLE",
+        ),
+        ([e, rd, 5, 4, 2, 0], "an unknown flag"),
+        (
+            [e, rd, 5, 4, abi::wait_flags::CAPPED | 2, 0],
+            "an unknown flag with a known one",
+        ),
+    ] {
+        assert_eq!(check(&w.us, a), Err(Status::InvalidArgs), "{want}");
+    }
+    assert_eq!(
+        check(&w.us, [e, rd, 5, u32::MAX as u64, 0, 0]).unwrap().min,
+        u64::from(u32::MAX)
+    );
+    let wait_only =
+        w.us.shared
+            .procs
+            .get(&1)
+            .unwrap()
+            .handles
+            .held_mut()
+            .duplicate(
+                &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+                abi::Handle(e),
+                Rights::WAIT,
+            )
+            .unwrap();
+    assert_eq!(
+        check(&w.us, [wait_only.0, rd, 5, 4, 0, 0]),
+        Err(Status::AccessDenied),
+        "WAIT without READ"
+    );
+    assert!(
+        check(&w.us, [wait_only.0, rd, 5, 0, 0, 0]).is_err(),
+        "the right is looked at before the count"
+    );
+}
+
 #[test]
 fn object_wait_checks_in_order_and_reports_by_what_was_seen() {
     let mut w = world();

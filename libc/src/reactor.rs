@@ -89,8 +89,20 @@ impl waitcore::Env for Libc {
         }
     }
 
-    fn bind_bytes(&self, key: u64, object: u64, mask: u32, bytes: u32) -> Bound {
-        let r = sys::port_bind_bytes(self.port, object, mask, key, port_flags::ONESHOT, bytes);
+    fn bind_bytes(&self, key: u64, object: u64, mask: u32, need: u64) -> Bound {
+        let cap = if need & waitcore::CAPPED != 0 {
+            port_flags::CAPPED
+        } else {
+            0
+        };
+        let r = sys::port_bind_bytes(
+            self.port,
+            object,
+            mask,
+            key,
+            port_flags::ONESHOT | cap,
+            need as u32,
+        );
         match r.status() {
             Some(Status::Ok) => Bound::Ok,
             Some(Status::NoMemory | Status::Quota) => Bound::NoRoom,
@@ -284,7 +296,7 @@ pub fn changed() {
 /// end's own READABLE). `None`: there is no port to wait on.
 pub fn wait_bytes(
     items: &[(u64, u32)],
-    bytes: &[u32],
+    bytes: &[u64],
     deadline: u64,
     seen: u64,
 ) -> Option<Outcome> {

@@ -171,7 +171,7 @@ const SLOT_BYTES: usize = 4 * core::mem::size_of::<PortSlot>();
 pub const BINDING_COST: usize = SLOT_BYTES
     + BINDS_FLOOR_BYTES
     + crate::fmap::entry_bytes(core::mem::size_of::<(u64, u32)>()) as usize
-    + crate::fmap::entry_bytes(core::mem::size_of::<((ObjId, u32), ())>()) as usize;
+    + crate::fmap::entry_bytes(core::mem::size_of::<((ObjId, u32), bool)>()) as usize;
 /// What one queued user packet is charged to the port's job (OF3, IPK4): a slot of the port (the key, the 32 bytes of payload and the links), as the slab
 /// holds it.
 pub const PACKET_COST: usize = SLOT_BYTES;
@@ -184,7 +184,7 @@ pub const KEYS_FLOOR_BYTES: u64 =
 /// What an object's list of bindings holds of the heap before any entry (IPK4): its first chunk and the lists of its chunks. The list is made with the object's first
 /// binding and kept until the object goes, so every binding is charged it, the worst case (an object bound once).
 const BINDS_FLOOR_BYTES: usize = (crate::job::charged_bytes(
-    (crate::fmap::CHUNK * core::mem::size_of::<((ObjId, u32), ())>()) as u64,
+    (crate::fmap::CHUNK * core::mem::size_of::<((ObjId, u32), bool)>()) as u64,
 ) + FMAP_FIXED_BYTES / 4) as usize;
 
 impl Message {
@@ -870,7 +870,7 @@ struct Binding {
     dead: bool,
     /// The byte count of the binding (D32; 0: none): its READABLE means "at least this many bytes are queued, or the stream has ended, or the peer can add no more", the end's own
     /// low-water mark playing no part. Fixed for the binding's life.
-    min: u32,
+    min: u64,
 }
 
 impl Binding {
@@ -6870,16 +6870,26 @@ pub fn bind_count(
     obj: ObjId,
     mask: u64,
     (flags, bytes): (u64, u64),
-) -> Result<u32, Status> {
+) -> Result<u64, Status> {
     if flags & abi::port_flags::BYTES == 0 {
-        return Ok(0);
+        // (the cap is a property of a count)
+        return if flags & abi::port_flags::CAPPED != 0 {
+            Err(Status::InvalidArgs)
+        } else {
+            Ok(0)
+        };
     }
     let min = u32::try_from(bytes).map_err(|_| Status::InvalidArgs)?;
     if min == 0 || mask & u64::from(signals::READABLE) == 0 {
         return Err(Status::InvalidArgs);
     }
     wait_count_check(reg.with_obj(obj, |o| matches!(o, KObj::Socket(_))))?;
-    Ok(min)
+    Ok(u64::from(min)
+        | if flags & abi::port_flags::CAPPED != 0 {
+            crate::object::CAPPED
+        } else {
+            0
+        })
 }
 
 /// A wait or a binding with a byte count names a stream socket end (D32): `is_socket` is what a look at the object found (`None`: it is gone). WRONG_TYPE for any other
@@ -6902,7 +6912,7 @@ pub fn signals_of_min(
     reg: &Registry<KObj>,
     table: &dyn Lookup,
     h: Handle,
-    min: u32,
+    min: u64,
 ) -> Result<u32, Status> {
     let r = resolve(reg, table, h, None, Rights::NONE)?;
     reg.derived_shown(r.id)
@@ -6966,7 +6976,7 @@ pub fn port_bind_core_min(
     jobs: &mut dyn JobsAt,
     route: &PairTo,
     via: (u64, u64),
-    (mask, min): (u64, u32),
+    (mask, min): (u64, u64),
     key: u64,
     flags: u64,
 ) -> Result<(), Status> {
@@ -6992,7 +7002,7 @@ fn port_bind_made(
     reg: &mut View<'_, KObj>,
     jobs: &mut dyn JobsAt,
     (port_obj, obj, via): (ObjId, ObjId, (u64, u64)),
-    (mask, min): (u32, u32),
+    (mask, min): (u32, u64),
     key: u64,
     flags: u64,
 ) -> Result<(), Status> {

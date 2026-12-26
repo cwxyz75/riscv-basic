@@ -134,9 +134,9 @@ pub trait Env {
     fn locked<R>(&self, f: impl FnOnce(&mut State<Self::Waker>) -> R) -> R;
     /// Bind `object` to the port under `key`, one-shot.
     fn bind(&self, key: u64, object: u64, mask: u32) -> Bound;
-    /// Bind a stream socket end to the port under `key`, one-shot, with the **binding's own byte count** (D32): its READABLE is "at least `bytes` queued, or the stream has ended,
-    /// or the peer can add no more", whatever the end's low-water mark. The count is the binding's, so it dies with it: nothing of the end is written.
-    fn bind_bytes(&self, key: u64, object: u64, mask: u32, bytes: u32) -> Bound;
+    /// Bind a stream socket end to the port under `key`, one-shot, with the **binding's own byte count** `need` (D32: the count in the low 32 bits, [`CAPPED`] to cap it at the end's
+    /// mark): its READABLE is "at least that many queued, or the stream has ended, or the peer can add no more". The count is the binding's, so it dies with it: nothing of the end is written.
+    fn bind_bytes(&self, key: u64, object: u64, mask: u32, need: u64) -> Bound;
     /// Bind it edge-triggered: a packet for every time a signal of `mask` comes up, for as long as the binding stays.
     fn bind_edge(&self, key: u64, object: u64, mask: u32) -> Bound;
     fn unbind(&self, key: u64);
@@ -297,13 +297,16 @@ pub fn wait<E: Env>(
     wait_bytes(env, waker, items, &[], deadline, seen)
 }
 
+/// The flag in a count of [`wait_bytes`] that caps it at the end's low-water mark: the count `n` is then `min(n, mark)` as the kernel judges it (`abi::wait_flags::CAPPED`).
+pub const CAPPED: u64 = 1 << 32;
+
 /// [`wait`], where item `i` waits for READABLE as **`bytes[i]` queued bytes** (D32; 0 or past the end of `bytes`: the object's own READABLE). The count is the wait's: it is
 /// carried by the binding made for it, so nothing of the object is changed, and nothing is left behind by a thread that is killed or leaves by `siglongjmp` in the wait.
 pub fn wait_bytes<E: Env>(
     env: &E,
     waker: E::Waker,
     items: &[(u64, u32)],
-    bytes: &[u32],
+    bytes: &[u64],
     deadline: u64,
     seen: u64,
 ) -> Outcome {

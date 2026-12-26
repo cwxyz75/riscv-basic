@@ -1523,6 +1523,7 @@ fn makes(call: &str) -> Option<Makes> {
         | "timer_take"
         | "object_signals"
         | "object_wait"
+        | "object_wait_bytes"
         | "object_get_info"
         | "object_set_name"
         | "vmo_read"

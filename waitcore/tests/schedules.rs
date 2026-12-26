@@ -112,7 +112,7 @@ impl Env for Sim {
         Bound::Ok
     }
 
-    fn bind_bytes(&self, key: u64, object: u64, mask: u32, _bytes: u32) -> Bound {
+    fn bind_bytes(&self, key: u64, object: u64, mask: u32, _need: u64) -> Bound {
         self.bind(key, object, mask)
     }
 

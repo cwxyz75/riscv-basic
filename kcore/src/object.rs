@@ -183,6 +183,10 @@ impl<T: Object> crate::portwait::PortGates for CellGates<T> {
     }
 }
 
+/// The flag in a wait's or binding's `need` (D32: the count in the low 32 bits) that caps the count at the end's own low-water mark: the threshold is `min(n, mark)`. The end's READABLE
+/// is `fill >= mark` (the word), so a capped count is reached when `fill >= n` or the word shows READABLE.
+pub const CAPPED: u64 = 1 << 32;
+
 /// What an object shows the waiters and bindings that watch it (D32): its **signal word** and its **fill**, derived in the same take of its lock (and its peer's) and stored
 /// together. A waiter or a binding with no byte count looks at the word alone; one with a count `min` looks at the word with its READABLE decided by the fill
 /// ([`Shown::for_min`]): "at least `min` bytes are queued, or the stream has ended, or the peer can add no more".
@@ -201,6 +205,8 @@ pub struct Asserted {
     pub bits: u32,
     pub raw: u32,
     pub prev_fill: u32,
+    /// The word the object showed before the mutation (a capped count: its READABLE before, the end's own, is part of what the count was before).
+    pub prev_word: u32,
 }
 
 impl Asserted {
@@ -209,6 +215,7 @@ impl Asserted {
         bits: 0,
         raw: 0,
         prev_fill: u32::MAX,
+        prev_word: u32::MAX,
     };
 
     /// Only `bits`, as the word shows them (the objects that carry no count).
@@ -217,6 +224,7 @@ impl Asserted {
             bits,
             raw: bits,
             prev_fill: u32::MAX,
+            prev_word: u32::MAX,
         }
     }
 
@@ -226,17 +234,22 @@ impl Asserted {
             bits: shown.word,
             raw: shown.word | abi::signals::READABLE,
             prev_fill: 0,
+            prev_word: 0,
         }
     }
 
     /// What an EDGE binding that asks for `min` bytes (0: none) hears of this mutation, given what the object shows now: the bits of the word, with READABLE decided by the
     /// count: asserted when the count is reached **and** a write asserted READABLE or the count was not reached before.
-    pub fn heard_with(self, shown: Shown, min: u32) -> u32 {
-        if min == 0 {
+    pub fn heard_with(self, shown: Shown, need: u64) -> u32 {
+        if need == 0 {
             return self.bits;
         }
-        let up = shown.for_min(min) & abi::signals::READABLE != 0;
-        let crossed = self.raw & abi::signals::READABLE != 0 || self.prev_fill < min;
+        let min = need as u32;
+        let up = shown.for_min(need) & abi::signals::READABLE != 0;
+        // (a capped count was already reached before when the end's own READABLE was up)
+        let was_up = self.prev_fill >= min
+            || (need & CAPPED != 0 && self.prev_word & abi::signals::READABLE != 0);
+        let crossed = self.raw & abi::signals::READABLE != 0 || !was_up;
         (self.bits & !abi::signals::READABLE)
             | if up && crossed {
                 abi::signals::READABLE
@@ -249,15 +262,18 @@ impl Asserted {
 impl Shown {
     /// The word as a waiter that asks for `min` bytes sees it (0: no count, the word as it is). Only READABLE depends on the count: the other bits are the object's.
     /// The negative control `fault-wait-threshold-strict` takes the count as passed, not reached.
-    pub fn for_min(self, min: u32) -> u32 {
-        if min == 0 {
+    pub fn for_min(self, need: u64) -> u32 {
+        if need == 0 {
             return self.word;
         }
+        let min = need as u32;
         let reached = if cfg!(feature = "fault-wait-threshold-strict") {
             self.fill > min
         } else {
             self.fill >= min
         };
+        // (capped: the count is `min(n, the end's mark)`; the fill reaches the mark exactly when the end's own READABLE is up, so no mark need be known here)
+        let reached = reached || (need & CAPPED != 0 && self.word & abi::signals::READABLE != 0);
         (self.word & !abi::signals::READABLE) | if reached { abi::signals::READABLE } else { 0 }
     }
 }

@@ -8,59 +8,41 @@
 //! lowered around it, there is nothing to put back, and a process killed in the wait, a handler that leaves by `siglongjmp` and a `SO_RCVLOWAT` set by another holder during the
 //! wait change nothing for anyone. Nothing sleeps and nothing polls: the wait is for READABLE, which the kernel raises in the same step as the write that makes the count.
 //!
-//! What still differs from Linux: the library reads the mark (`socket_record`) to know the target before it waits, so a `SO_RCVLOWAT` another holder sets between that look and the
-//! wait is not seen by this one wait (the next call sees it).
+//! The library reads neither the mark nor the queue: a count flagged `CAPPED` is `min(len, mark)` as the kernel judges it, so a `SO_RCVLOWAT` another holder sets during the wait is
+//! seen by it (the change re-judges every waiter).
 
 use core::ffi::c_int;
 
-/// Does the SOCKET topic say the stream has ended for this end's reader (the peer shut its write side or is gone)?
-fn ended(rec: &rt::abi::info::SocketInfo) -> bool {
-    rec.shutdown & rt::abi::info::socket_shutdown::READ != 0
-}
-
-/// Block until `target` bytes of end `h` are queued, or its stream has ended, or its writer can put no more in. `wait` is the caller's one wait for the end's READABLE,
-/// PEER_CLOSED or WRITE_CLOSED (its deadline, its handlers and its other bindings), **for READABLE as the byte count it is given** (D32: the wait carries the count, `object_wait_bytes`
-/// or a port binding with `BYTES`; the end's mark is not touched): `Err` is the errno the call fails with. `blocking` says whether the call may wait at all (`O_NONBLOCK`,
-/// `MSG_DONTWAIT`: a call that may not takes what is there, as Linux's does). With `target` at most 1 nothing waits.
+/// The wait of a blocking `recv` before it reads (and after a read that found nothing): `wait` is the caller's one wait for the end's READABLE, PEER_CLOSED or WRITE_CLOSED (its
+/// deadline, its handlers and its other bindings), **for READABLE as the count it is given** (D32: the count rides on the wait, `object_wait_bytes` or a port binding with `BYTES`;
+/// the end's mark is not touched): `Err` is the errno the call fails with. `blocking` says whether the call may wait at all (`O_NONBLOCK`, `MSG_DONTWAIT`: a call that may not takes what
+/// is there, as Linux's does). **The library needs neither the mark nor the bytes queued:** without `all` the count is `len` **capped by the kernel at the end's mark**
+/// (`waitcore::CAPPED`: the threshold is `min(len, mark)`, Linux's `sock_rcvlowat`, as the mark stands when the wait is looked at), and with `all` (`MSG_WAITALL` of a peek) it is
+/// the whole `len`, uncapped. A kernel that finds the threshold already met answers the wait at once.
 ///
-/// `Ok(true)`: it waited, or the target is queued (the caller reads next); `Ok(false)`: nothing to add (the target is queued, the stream ended, the call may not wait, or the mark is 1: the caller's own read and wait
-/// are right). Used for the wait before a read **and** for every wait after a read that found nothing (another reader may have taken the bytes, or a `MSG_WAITALL` is part way), so
-/// the wait is never for a mark higher than what the call needs.
-///
-/// `all` is `MSG_WAITALL` of a peek: the target is the whole `len`. Without it the target is `min(lowat, len)`, Linux's `sock_rcvlowat`.
+/// `Ok(true)`: it waited (the caller reads next); `Ok(false)`: nothing to add (a `len` of at most 1 needs only the end's own READABLE, which is the wait the caller makes, or the
+/// call may not wait). Used for the wait before a read **and** for every wait after a read that found nothing (another reader may have taken the bytes, or a `MSG_WAITALL` is part
+/// way), so the wait is never for a mark higher than what the call needs.
 pub(crate) fn wait_queued(
-    h: u64,
     len: usize,
     all: bool,
     blocking: &mut dyn FnMut() -> bool,
-    wait: &mut dyn FnMut(u32) -> Result<(), c_int>,
+    wait: &mut dyn FnMut(u64) -> Result<(), c_int>,
 ) -> Result<bool, c_int> {
-    if len == 0 {
-        return Ok(false);
-    }
-    // (the end's mark, and what is queued: one call, to know the target. The wait that follows carries the target itself)
-    let Ok(rec) = rt::sys::socket_record(h) else {
-        return Ok(false);
-    };
-    let mark = (rec.watermark.max(1)) as usize;
-    // (a mark of 1 and no `all`: the end's own READABLE is the wait the caller makes, with nothing to add)
-    if mark <= 1 && !all {
-        return Ok(false);
-    }
     let len = len.min(rt::abi::limits::SOCKET_IO_MAX);
-    let target = if all { len } else { len.min(mark) };
-    // (`blocking` is asked only now, when a wait is the question: for a description another process shares it costs a system call)
-    // (the target is queued already: `Ok(true)`, so a caller that came here after a read found nothing reads again and does not wait for a mark above what it needs)
-    if rec.queued as usize >= target {
-        return Ok(true);
-    }
-    if ended(&rec) || !blocking() {
+    // (at most 1 byte: the count is the end's own READABLE whatever the mark)
+    if len <= 1 {
         return Ok(false);
     }
-    // (one wait, not a loop: it ends on READABLE (the target queued, or the end, or a writer that is stuck), PEER_CLOSED, WRITE_CLOSED or a binding of the caller's own
+    // (`blocking` is asked only now, when a wait is the question: for a description another process shares it costs a system call)
+    if !blocking() {
+        return Ok(false);
+    }
+    // (one wait, not a loop: it ends on READABLE (the count queued, or the end, or a writer that is stuck), PEER_CLOSED, WRITE_CLOSED or a binding of the caller's own
     // (`SHUT_RD`); whatever ended it, the caller's read takes what is there and says what it finds. The count is the wait's: a process killed in it, or a handler that leaves
     // by `siglongjmp`, leaves nothing behind)
-    wait(target as u32).map(|()| true)
+    let need = len as u64 | if all { 0 } else { waitcore::CAPPED };
+    wait(need).map(|()| true)
 }
 
 /// `setsockopt(SO_RCVLOWAT)` on end `h`: Linux treats a value below 1 as 1.

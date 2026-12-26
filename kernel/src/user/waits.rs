@@ -124,7 +124,7 @@ fn sleep_on_object(
     cx: &mut super::call::CallCx,
     reg: &kcore::object::Registry<ipc::KObj>,
     (h, mask, deadline): (Handle, u32, u64),
-    min: u32,
+    min: u64,
 ) -> Result<Option<u32>, ReplyErr> {
     admit_caller(cx)?;
     let me = thread::current();
@@ -263,7 +263,7 @@ fn signals_now(
     cx: &super::call::CallCx,
     reg: &kcore::object::Registry<ipc::KObj>,
     h: Handle,
-    min: u32,
+    min: u64,
 ) -> Result<u32, Status> {
     ipc::signals_of_min(reg, &ksys::Handles::new(cx.ht()), h, min)
 }

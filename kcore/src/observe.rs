@@ -59,7 +59,7 @@ pub enum ObsKind {
     Mask(u32),
     /// Any of these signals on the object, **READABLE meaning at least this many bytes** (D32: `(mask, min)`; `min` at least 1; a stream socket end's fill, `Shown::for_min`): a
     /// wait that carries its own byte count, so no wait writes the end's mark.
-    Count(u32, u32),
+    Count(u32, u64),
     /// A `port_wait`: a thread that will take from the port when it wakes. It is filed in the port's buckets ([`PortWaiters`], IPF2), not on a list
     /// of observers, and woken by the port's rule ([`crate::portwait::wake_waiters`]; PW).
     Poller(u32),
@@ -1688,7 +1688,7 @@ impl<'a, T: Object> View<'a, T> {
     }
 
     /// [`View::derived_signals`] as a waiter that asks for `min` bytes sees it (D32; 0: as it is): the word and the fill derived in one take, READABLE decided by the count.
-    pub fn derived_signals_min(&self, id: ObjId, min: u32) -> Option<u32> {
+    pub fn derived_signals_min(&self, id: ObjId, min: u64) -> Option<u32> {
         derived_shown_in(self.cells(), id).map(|s| s.for_min(min))
     }
 
@@ -1815,6 +1815,7 @@ impl<'a, T: Object> View<'a, T> {
                             (true, Some(w)) => Asserted::all_up(w),
                             (_, Some(w)) => Asserted {
                                 prev_fill: w.fill,
+                                prev_word: w.word,
                                 ..Asserted::NONE
                             },
                             _ => Asserted::NONE,
@@ -2300,6 +2301,7 @@ fn settle_slot_in<T: Object>(
     let w = shown.word;
     let rose = w & !s.sig;
     let prev_fill = s.fill;
+    let prev_word = s.sig;
     // (IPF1: a binding is told when its object's word changed or a bit was asserted again, and not else: it has this word already, told under this
     // object's lock (the stored word is what the state derives whenever that lock is free, which `obs_audit` checks, so a bind or a rearm that told the
     // derived word told this one), so the take of a `channel_call`'s reply, which changes nothing of the server's end, takes no `PORTQ` for it)
@@ -2331,6 +2333,7 @@ fn settle_slot_in<T: Object>(
                 bits: (bits & w) | rose,
                 raw: bits,
                 prev_fill,
+                prev_word,
             },
         );
     }
