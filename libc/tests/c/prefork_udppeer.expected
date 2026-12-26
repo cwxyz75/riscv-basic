@@ -1,0 +1,11 @@
+ok: two datagram sockets, A and B
+ok: a datagram socket connected to A
+ok: a child connected the same socket to B
+ok: the parent sends with no address
+ok: it went to B, the peer the socket has now
+ok: and not to A, the peer this process remembers
+ok: getpeername says B
+ok: the parent connects it to A again
+ok: a child sends with no address
+ok: it went to A
+done

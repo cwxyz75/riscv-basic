@@ -890,6 +890,8 @@ pub fn fork_prepare() -> Result<(), c_int> {
         let r = match e {
             Entry::Stream(s) => s.share(),
             Entry::Special(s) => s.share(),
+            // (a socket's flags, and what each process remembers of it, are the description's from now on: the stack's record is asked where the memory may be stale)
+            Entry::Socket(s) => s.share(),
             Entry::Unix(u) => u.share(),
             _ => Ok(()),
         };
@@ -913,29 +915,6 @@ pub fn fork_release() {
 /// The child was not made: the lock owners are free.
 pub fn fork_abort() {
     locks::fork_release();
-}
-
-/// In a `fork` child: sockets are not inherited (their state is a connection to the stack with buffers of this process's own); the descriptors go and
-/// the child's handles to them are closed (dropping an endpoint only closes the closing process's handles, so the parent's connections go on).
-pub fn forget_sockets() {
-    let mut gone = Vec::new();
-    {
-        let mut t = FDS.lock();
-        let sockets: Vec<usize> = t
-            .iter()
-            .filter_map(|(i, e)| matches!(e, Entry::Socket(_)).then_some(i))
-            .collect();
-        for i in sockets {
-            gone.extend(t.take(i));
-        }
-    }
-    for e in &gone {
-        if let Entry::Socket(s) = e {
-            // (not an abort: that would tell the stack, over the parent's connection)
-            s.forget();
-        }
-    }
-    drop(gone);
 }
 
 /// In the child: its descriptor table is its own.

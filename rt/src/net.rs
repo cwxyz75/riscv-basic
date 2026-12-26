@@ -289,7 +289,6 @@ impl Net {
             ch,
             port,
             cookie: AtomicU32::new(0),
-            reading: Mutex::new(()),
         })
     }
 
@@ -372,12 +371,19 @@ pub struct Udp {
     ch: u64,
     pub port: u16,
     cookie: AtomicU32,
-    /// Held over one nonblocking read of the channel: a message another thread's read holds out leaves the channel readable, and
-    /// a second reader would go round between the wait and the read until that copy ends.
-    reading: Mutex<()>,
 }
 
 impl Udp {
+    /// A holder of a datagram endpoint another process opened: `ch` is a duplicate of its channel (the queue, the bits and the calls are the same object's). Two holders blocked in a read
+    /// do not spin: a channel end's READABLE counts only what a read can take now (NR8), so the one that is copying a message out leaves the other asleep.
+    pub fn from_channel(ch: u64, port: u16) -> Udp {
+        Udp {
+            ch,
+            port,
+            cookie: AtomicU32::new(0),
+        }
+    }
+
     /// Send a datagram. Fire and forget: a later failure (no route) arrives as a `Notice` from `recv`.
     pub fn send_to(&self, dst: [u8; 4], port: u16, payload: &[u8]) -> Result<(), NetError> {
         let cookie = self.cookie.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -438,7 +444,6 @@ impl Udp {
         loop {
             // (looked at before the read: a close seen with nothing queued after it is the end)
             let closed = peer_closed(self.ch);
-            let _one = self.reading.lock();
             let rd = if peek {
                 sys::channel_peek(self.ch, msg.as_mut_ptr(), msg.len())
             } else {
@@ -842,6 +847,11 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// A holder of a connection another process made (a `fork`, a started program): duplicates of its channel and its socket. The addresses are asked of the stack when wanted.
+    pub fn from_handles(ch: u64, sock: u64) -> Stream {
+        Stream::new(ch, sock)
+    }
+
     fn new(ch: u64, sock: u64) -> Stream {
         Stream {
             ch,
