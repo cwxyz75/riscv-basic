@@ -749,7 +749,9 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
         Ok(st) => {
             // (what the stack keeps for every holder of the connection: sent after the call, on the same channel, so it is in force before any byte)
             if linger == Linger::Abort {
-                let _ = st.set_option(proto::net::option::LINGER_ABORT, 1);
+                if let Err(e) = st.set_option(proto::net::option::LINGER_ABORT, 1) {
+                    return fail(errno_of_net(e));
+                }
             }
             size_receive_end(&st, rcv);
             apply_lowat(&st, sock.shared.lock().lowat);
@@ -1752,25 +1754,31 @@ pub unsafe extern "C" fn setsockopt(
         Some(Ep::Stream(_)) => sock.endpoint(),
         _ => None,
     };
-    let tell = |option: u16, value: u32| {
+    // (a call: the stack's own status. When it returns the option is in force, and one the stack refuses fails here, before the library keeps it)
+    let tell = |option: u16, value: u32| -> Result<(), c_int> {
         if let Some(ep) = stream() {
             if let Ep::Stream(st) = &*ep {
-                let _ = st.set_option(option, value);
+                return st.set_option(option, value).map_err(errno_of_net);
             }
         }
+        Ok(())
     };
     match set {
         SetOpt::Accept => {}
         // stored clamped to what the stack allows, and sent as the explicit, locked size at the next `connect` or `listen` (T100 (4))
         SetOpt::SndBuf(v) => {
             let v = proto::net::stored_buf(v);
+            if let Err(e) = tell(proto::net::option::SND_BUF, v) {
+                return fail(e);
+            }
             sock.shared.lock().snd_buf = v;
-            tell(proto::net::option::SND_BUF, v);
         }
         SetOpt::RcvBuf(v) => {
             let v = proto::net::stored_buf(v);
+            if let Err(e) = tell(proto::net::option::RCV_BUF, v) {
+                return fail(e);
+            }
             sock.shared.lock().rcv_buf = v;
-            tell(proto::net::option::RCV_BUF, v);
             if let Some(ep) = stream() {
                 if let Ep::Stream(st) = &*ep {
                     size_receive_end(st, v);
@@ -1792,10 +1800,18 @@ pub unsafe extern "C" fn setsockopt(
             }
         }
         SetOpt::NoDelay(on) => {
+            if let Err(e) = tell(proto::net::option::NODELAY, u32::from(on)) {
+                return fail(e);
+            }
             sock.shared.lock().nodelay = on;
-            tell(proto::net::option::NODELAY, u32::from(on));
         }
         SetOpt::Linger(l) => {
+            if let Err(e) = tell(
+                proto::net::option::LINGER_ABORT,
+                u32::from(l == Linger::Abort),
+            ) {
+                return fail(e);
+            }
             {
                 let mut sh = sock.shared.lock();
                 sh.linger = l;
@@ -1804,10 +1820,6 @@ pub unsafe extern "C" fn setsockopt(
                     _ => 0,
                 };
             }
-            tell(
-                proto::net::option::LINGER_ABORT,
-                u32::from(l == Linger::Abort),
-            );
         }
     }
     0

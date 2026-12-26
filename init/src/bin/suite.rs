@@ -77807,6 +77807,18 @@ pub fn app_main() -> i32 {
             net_tests::a_reset_after_the_fin_leaves_the_bytes_and_a_clean_end,
         ),
         (
+            "net_a_stream_option_the_stack_refuses_fails",
+            net_tests::net_a_stream_option_the_stack_refuses_fails,
+        ),
+        (
+            "net_a_linger_reset_needs_no_drain_of_the_endpoint_channel",
+            net_tests::net_a_linger_reset_needs_no_drain_of_the_endpoint_channel,
+        ),
+        (
+            "net_a_plain_write_on_a_stream_endpoint_channel_is_a_violation",
+            net_tests::net_a_plain_write_on_a_stream_endpoint_channel_is_a_violation,
+        ),
+        (
             "a_fin_raised_after_the_shutdown_is_taken_for_a_reset",
             net_tests::a_fin_raised_after_the_shutdown_is_taken_for_a_reset,
         ),

@@ -842,7 +842,7 @@ pub enum Link {
     Failed,
 }
 
-/// A TCP connection: its endpoint channel (calls: `Query`, `Connect`) and its socket (the bytes, and the connection's state as user bits).
+/// A TCP connection: its endpoint channel (calls only: `Query`, `Connect`, `Abort`, `SetOption`, `WatchDrain`) and its socket (the bytes, and the connection's state as user bits).
 pub struct Stream {
     ch: u64,
     sock: u64,
@@ -1147,14 +1147,27 @@ impl Stream {
         sys::socket_shutdown(self.sock);
     }
 
-    /// Reset the connection now.
-    pub fn abort(&self) {
-        let _ = send_msg(self.ch, &pn::encode_abort());
+    /// `Abort`: reset the connection now. A call, answered at once with a status: when it returns `Ok` the reset is in force in the stack (the RESET bit and the RST segment follow in its pass; it is idempotent, so
+    /// a connection already over answers `Ok` too). A stack that cannot be asked fails plainly, with nothing done.
+    pub fn abort(&self) -> Result<(), NetError> {
+        match ep_call(self.ch, &pn::encode_abort(), &[], u64::MAX)? {
+            (0, _) => Ok(()),
+            (status, _) => Err(NetError::Stack(status)),
+        }
     }
 
-    /// `SetOption`: `NODELAY`, a buffer size or `LINGER_ABORT`, which the stack keeps for every holder.
+    /// `SetOption`: `NODELAY`, a buffer size or `LINGER_ABORT`, which the stack keeps for every holder. A call, answered at once with a status: when it returns
+    /// `Ok` the option is in force in the stack, and one the stack refuses is `Stack(BAD_REQUEST)`. A stack that cannot be asked fails plainly, with nothing set.
     pub fn set_option(&self, option: u16, value: u32) -> Result<(), NetError> {
-        send_msg(self.ch, &pn::encode_set_option(option, value))
+        match ep_call(
+            self.ch,
+            &pn::encode_set_option(option, value),
+            &[],
+            u64::MAX,
+        )? {
+            (0, _) => Ok(()),
+            (status, _) => Err(NetError::Stack(status)),
+        }
     }
 
     /// `WatchDrain`: the stack raises `bits::DRAINED` on the socket once the peer has acknowledged every byte it holds. Nothing is shut down.
@@ -1187,7 +1200,7 @@ impl Drop for Stream {
     }
 }
 
-/// One call on an endpoint channel (`Connect`, `Query`): the request and its handles, and the answer `(status, body)`. On a failed send every handle is
+/// One call on an endpoint channel (`Connect`, `Query`, `Abort`, `SetOption`): the request and its handles, and the answer `(status, body)`. On a failed send every handle is
 /// closed here, on a sent request the stack owns them. One call, once (OD421): nothing is sent again.
 fn ep_call(ch: u64, req: &[u8], send: &[u64], deadline: u64) -> Result<(i32, FVec<u8>), NetError> {
     ep_call_with(ch, req, send, deadline, false)

@@ -1341,6 +1341,33 @@ mod streams {
         );
         let o = pn::encode_set_option(pn::option::NODELAY, 1);
         assert_eq!(o, [18, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+        // Abort and SetOption are calls (S9-SPEC 8.2, amendment 2026-12-26 (seventh)): answered at once with `status i32 | body`, and the body is empty. A stream's
+        // endpoint channel carries calls and answers and nothing else.
+        assert_eq!(pn::encode_ep_reply(pn::status::OK, &[]), [0, 0, 0, 0]);
+        assert_eq!(pn::decode_ep_reply(&[0, 0, 0, 0]), Some((0, &[][..])));
+        assert_eq!(
+            pn::encode_ep_reply(pn::status::BAD_REQUEST, &[]),
+            [1, 0, 0, 0]
+        );
+        assert_eq!(pn::decode_ep_reply(&[1, 0, 0, 0]), Some((1, &[][..])));
+        // the options the stack keeps, and the ones it refuses with BAD_REQUEST
+        for (opt, v, ok) in [
+            (pn::option::NODELAY, 0, true),
+            (pn::option::NODELAY, 1, true),
+            (pn::option::NODELAY, 2, false),
+            (pn::option::LINGER_ABORT, 1, true),
+            (pn::option::LINGER_ABORT, 7, false),
+            (pn::option::SND_BUF, 0, true),
+            (pn::option::SND_BUF, pn::limits::BUF_MIN, true),
+            (pn::option::RCV_BUF, pn::limits::BUF_SET_MAX, true),
+            (pn::option::SND_BUF, pn::limits::BUF_MIN - 1, false),
+            (pn::option::RCV_BUF, pn::limits::BUF_SET_MAX + 1, false),
+            (0, 0, false),
+            (5, 1, false),
+            (99, 1, false),
+        ] {
+            assert_eq!(pn::option_valid(opt, v), ok, "option {opt} value {v}");
+        }
         assert_eq!(
             pn::decode_ep_request(&o),
             Some(EpRequest::SetOption {
