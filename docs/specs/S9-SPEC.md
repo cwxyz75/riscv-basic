@@ -1754,3 +1754,13 @@ It changes items 1 and 5 of the amendment of 2026-12-26 (fourth).
 2. A holder reads them by **duplicating them from that queue without taking them** (`channel_read` with PEEK and DUP, KERNEL-V1-SPEC, amendment 2026-12-26). A holder that dies at any point loses nothing.
 3. So a description that is queued in a socket only it reaches is held by queues alone, and the kernel's collector frees it and its record.
 4. Item 5's second limit ("a record that holds a socket's ends closes after the last holder, so a peer's end-of-file may come late") is deleted. The first limit stands.
+
+## Amendment 2026-12-26 (seventh): a stream's endpoint channel carries calls only (SC1, OD467) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("yes", accepting the recommendations of the split-conduits audit, `docs/records/split-conduits-audit-2026-12-26.md`). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes 8.2's table and item 15 of the amendment of 2026-12-20.
+
+1. `Abort` (17) and `SetOption` (18) are calls, answered at once with a status. They stay idempotent.
+2. A stream's endpoint channel carries calls from the client and their answers, and nothing else. The stack sends no message of its own on it.
+3. `setsockopt` for an option the stack keeps fails with the stack's status.
