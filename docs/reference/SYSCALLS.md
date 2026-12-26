@@ -2142,7 +2142,7 @@ its token has the count delivered). `a1` is the bytes delivered, `a2` the handle
 told what is behind it, or SHOULD_WAIT); the commit puts the rest back in the same take of the pair's locks that gives back the charge of what left (the handles' block and the delivered
 bytes' share, to the receiving job and to the queue's cost, so a writer waiting for room and WRITABLE see the room), and asserts READABLE as a put-back does. What is left is made before the
 commit, outside every lock (NO_MEMORY, nothing changed, when the kernel has none), so the commit allocates and frees nothing under a lock and cannot fail once the handles have moved; a copy that
-fails, a destination that is not writable and a killed caller leave the message whole, as for any read. A flag bit no version defines, or a token with no PARTIAL, is INVALID_ARGS (after the handle's checks).
+fails, a destination that is not writable and a killed caller leave the message whole, as for any read. A flag bit no version defines, a token with no PARTIAL, or a token sent with PEEK (a peek names no message), is INVALID_ARGS (after the handle's checks).
 The token is not secret and not a capability: it names a message to its end's readers (a holder of READ on the end can read the message anyway). It is a comparand so that a reader that looked
 and then reads takes exactly what it saw, which a plain read cannot say; **a read of a prefix is not `channel_readv`** (T405 refused a vectored read, which moves bytes to several buffers of
 the caller's: this moves none of the message's bytes anywhere but the one buffer, and exists for the **message that stays**).
