@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -24,6 +25,12 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#ifdef STANDALONE
+static unsigned long __os_syscall_count(void) { return 0; }
+#else
+unsigned long __os_syscall_count(void);
+#endif
 
 static int failures;
 
@@ -495,6 +502,19 @@ static void packets_by_path(void) {
     unlink_leaf("u_sp.sock");
 }
 
+static struct sockaddr_un late_addr;
+static socklen_t late_len;
+static int late_sock;
+
+static void *late_binder(void *arg) {
+    usleep(200000);
+    bind(late_sock, (struct sockaddr *)&late_addr, late_len);
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0);
+    sendto(s, "late", 4, 0, (struct sockaddr *)&late_addr, late_len);
+    close(s);
+    return arg;
+}
+
 /* The answers that differ between kinds of socket (af_unix.c): a stream that is not connected reads EINVAL, a connected sequenced-packet socket ignores the address it is given,
  * a datagram socket whose peer is gone is ECONNREFUSED where a stream's is EPIPE, a datagram socket connected before it is bound can be bound, a bad buffer is EFAULT. */
 static void kinds_differ(void) {
@@ -524,6 +544,71 @@ static void kinds_differ(void) {
     close(d2);
     unlink_leaf("u_k.sock");
     unlink_leaf("u_k2.sock");
+    /* a receive that waits on a socket that has no name hears the socket bound and written to by another thread */
+    {
+        pthread_t t;
+        late_sock = socket(AF_UNIX, SOCK_DGRAM, 0);
+        late_len = path_addr(&late_addr, "u_late.sock");
+        unlink_leaf("u_late.sock");
+        pthread_create(&t, NULL, late_binder, NULL);
+        int n = (int)recv(late_sock, b, sizeof b, 0);
+        CHECK(n == 4 && memcmp(b, "late", 4) == 0, "a receive that waits on a socket with no name hears it bound and written to");
+        pthread_join(t, NULL);
+        close(late_sock);
+        unlink_leaf("u_late.sock");
+    }
+#ifndef STANDALONE
+    {
+        int sp[2];
+        char m[96];
+        if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sp) == 0) {
+            send(sp[0], "warm", 4, 0);
+            recv(sp[1], b, sizeof b, 0);
+            unsigned long c0 = __os_syscall_count();
+            send(sp[0], "0123456789", 10, 0);
+            unsigned long c1 = __os_syscall_count();
+            recv(sp[1], b, sizeof b, 0);
+            unsigned long c2 = __os_syscall_count();
+            snprintf(m, sizeof m, "a datagram send makes at most 6 system calls (made %lu)", c1 - c0);
+            CHECKQ(c1 - c0 <= 6, m);
+            snprintf(m, sizeof m, "a datagram receive makes at most 6 system calls (made %lu)", c2 - c1);
+            CHECKQ(c2 - c1 <= 6, m);
+            close(sp[0]);
+            close(sp[1]);
+        }
+    }
+#endif
+    /* a socket that has no name yet may be bound, whatever else it is */
+    {
+        int q[2];
+        CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, q) == 0 && bind_path(q[0], "u_k3.sock") == 0, "an end of a sequenced-packet pair can be bound");
+        struct sockaddr_un got;
+        socklen_t gl = sizeof got;
+        struct sockaddr_un want;
+        socklen_t wl = path_addr(&want, "u_k3.sock");
+        memset(&got, 0, sizeof got);
+        CHECK(getsockname(q[0], (struct sockaddr *)&got, &gl) == 0 && gl == wl && strcmp(got.sun_path, want.sun_path) == 0, "and has the name");
+        CHECK(send(q[0], "p", 1, 0) == 1 && recv(q[1], b, sizeof b, 0) == 1, "and still talks to its peer");
+        close(q[0]);
+        close(q[1]);
+        unlink_leaf("u_k3.sock");
+    }
+    /* a connected stream that is bound keeps the connection across a fork */
+    {
+        int q[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, q) == 0 && bind_path(q[0], "u_k4.sock") == 0, "an end of a stream pair can be bound");
+        pid_t kid = fork();
+        if (kid == 0) {
+            _exit(write(q[0], "kid", 3) == 3 ? 0 : 1);
+        }
+        int wst = 0;
+        char kb[8];
+        CHECK(kid > 0 && waitpid(kid, &wst, 0) == kid && WIFEXITED(wst) && WEXITSTATUS(wst) == 0, "a forked child writes to it");
+        CHECK(read(q[1], kb, sizeof kb) == 3 && memcmp(kb, "kid", 3) == 0, "and the peer reads it after the fork");
+        close(q[0]);
+        close(q[1]);
+        unlink_leaf("u_k4.sock");
+    }
     {
         struct timeval tv = {0, 100000};
         struct timeval got;
