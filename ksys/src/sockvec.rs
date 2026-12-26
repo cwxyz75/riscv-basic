@@ -36,7 +36,7 @@ fn read_vector<M: PhysMem>(
     }
     let rec = user_bytes(c, a[1], abi::socket_vec::ARGS_BYTES)?;
     let VecArgs { iov, count, flags } = parse_args(&rec, a[2])?;
-    // (an unknown flag is INVALID_ARGS before the vector is looked at, as the plain call's flags are; a read's AT count (D35) is bits of the flags: only with AT)
+    // (an unknown flag is INVALID_ARGS before the vector is looked at, as the plain call's flags are; a read's UPTO position (D35) is bits of the flags: only with AT)
     let well_formed = if write {
         flags & !known == 0
     } else {
@@ -221,7 +221,7 @@ pub(crate) fn read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>, vectored: bool)
         len: a[2],
     }];
     let segs: &[Iov] = if vectored { &iov } else { &one };
-    let at = abi::socket_read_flags::at_of(flags);
+    let at = abi::socket_read_flags::upto_of(flags);
     if flags & abi::socket_read_flags::PEEK != 0 {
         return peek(a, c, segs, max, at);
     }
@@ -301,7 +301,7 @@ fn read_copy<M: PhysMem>(
     (iov, max, at): (&[Iov], usize, Option<u64>),
     vectored: bool,
 ) -> Result<ReadCopied, Status> {
-    let claim = ipc::socket_claim_at(&mut c.objs, &c.handles, h(a, 0), max, at)?;
+    let claim = ipc::socket_claim_upto(&mut c.objs, &c.handles, h(a, 0), max, at)?;
     copy_claimed(c, claim, (iov, vectored))
 }
 
@@ -414,7 +414,7 @@ fn peek<M: PhysMem>(
         pos = pos.saturating_add(bytes.len() as u64);
         Ok(())
     };
-    match ipc::socket_peek_copy_at(objs, handles, h(a, 0), (max, at), &mut buf, &mut copy) {
+    match ipc::socket_peek_copy_upto(objs, handles, h(a, 0), (max, at), &mut buf, &mut copy) {
         Ok(n) => Ok((Some(n as u64), None)),
         Err(e) => fail(e),
     }

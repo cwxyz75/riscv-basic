@@ -250,73 +250,80 @@ fn a_bad_buffer_in_the_vector_moves_nothing() {
     assert_eq!(w.ok(nr::SOCKET_READV, a).0, Some(300));
 }
 
-/// D35 (ABI 41.4): a read AT the bytes the caller counted starts there or is BAD_STATE, with nothing taken, before SHOULD_WAIT and PEER_CLOSED; count bits with no AT are INVALID_ARGS;
-/// a peek AT is checked at its first slice.
+/// D35 (ABI 41.4): a read UP TO a stream position delivers at most the bytes before it, whoever has read since the caller counted: none, and a success of 0, when the end has read that
+/// far (before SHOULD_WAIT and PEER_CLOSED); position bits with no UPTO are INVALID_ARGS; a peek is bounded the same way.
 #[test]
-fn a_read_at_a_position_is_refused_when_the_end_has_read_since() {
-    use abi::socket_read_flags::{at, AT, PEEK};
+fn a_read_up_to_a_position_stops_there() {
+    use abi::socket_read_flags::{upto, PEEK};
     let mut w = world();
     let (x, y) = w.pair(nr::SOCKET_CREATE);
     let data = pattern(300, 7);
     w.poke(BASE, &data);
     w.ok(nr::SOCKET_WRITE, [x, BASE, 300, 0, 0, 0]);
     let dst = BASE + 0x2000;
-    // at the end's count (0 bytes read): taken
-    let a = vec_args(&mut w, y, at(0), &[(dst, 100)]);
+    // a buffer for 200, a bound at 100: the first 100
+    let a = vec_args(&mut w, y, upto(100), &[(dst, 200)]);
     assert_eq!(w.ok(nr::SOCKET_READV, a).0, Some(100));
     assert_eq!(w.peek(dst, 100), &data[..100]);
-    // the count is 100 now: a read that counted 0 takes nothing, and says so
-    let a = vec_args(&mut w, y, at(0), &[(dst, 100)]);
-    assert_eq!(w.err(nr::SOCKET_READV, a), Status::BadState);
-    assert_eq!(
-        socket_info(&mut w, y).read,
-        100,
-        "a stale read takes nothing"
-    );
-    let a = vec_args(&mut w, y, at(0) | PEEK, &[(dst, 100)]);
-    assert_eq!(
-        w.err(nr::SOCKET_READV, a),
-        Status::BadState,
-        "a stale peek too"
-    );
-    // a peek at the count copies, and takes nothing
-    let a = vec_args(&mut w, y, at(100) | PEEK, &[(dst + 0x400, 50)]);
-    assert_eq!(w.ok(nr::SOCKET_READV, a).0, Some(50));
-    assert_eq!(w.peek(dst + 0x400, 50), &data[100..150]);
     assert_eq!(socket_info(&mut w, y).read, 100);
-    let a = vec_args(&mut w, y, at(100), &[(dst, 200)]);
-    assert_eq!(w.ok(nr::SOCKET_READV, a).0, Some(200));
-    assert_eq!(w.peek(dst, 200), &data[100..]);
-    // empty: a stale count is BAD_STATE first (the caller counts again), the right one is the read's own answer
-    let a = vec_args(&mut w, y, at(100), &[(dst, 10)]);
-    assert_eq!(w.err(nr::SOCKET_READV, a), Status::BadState);
-    let a = vec_args(&mut w, y, at(300), &[(dst, 10)]);
+    // the end has read that far (or farther): no byte, and no error, nothing taken
+    for pos in [100u64, 50, 0] {
+        let a = vec_args(&mut w, y, upto(pos), &[(dst, 100)]);
+        assert_eq!(w.ok(nr::SOCKET_READV, a).0, Some(0), "up to {pos}");
+        let a = vec_args(&mut w, y, upto(pos) | PEEK, &[(dst, 100)]);
+        assert_eq!(w.ok(nr::SOCKET_READV, a).0, Some(0), "a peek up to {pos}");
+    }
+    assert_eq!(socket_info(&mut w, y).read, 100, "nothing was taken");
+    // a peek is bounded, and takes nothing; a read after another holder's read starts where the end is and still stops at the bound
+    let a = vec_args(&mut w, y, upto(160) | PEEK, &[(dst + 0x400, 500)]);
+    assert_eq!(w.ok(nr::SOCKET_READV, a).0, Some(60));
+    assert_eq!(w.peek(dst + 0x400, 60), &data[100..160]);
+    let a = vec_args(&mut w, y, 0, &[(dst, 20)]);
+    assert_eq!(w.ok(nr::SOCKET_READV, a).0, Some(20));
+    let a = vec_args(&mut w, y, upto(160), &[(dst, 500)]);
+    assert_eq!(
+        w.ok(nr::SOCKET_READV, a).0,
+        Some(40),
+        "from the end's count (120) to the bound"
+    );
+    assert_eq!(w.peek(dst, 40), &data[120..160]);
+    // a bound past what is queued is the read's own: all of it
+    let a = vec_args(&mut w, y, upto(1000), &[(dst, 500)]);
+    assert_eq!(w.ok(nr::SOCKET_READV, a).0, Some(140));
+    // empty: the bound is answered first, the right one is the read's own answer
+    let a = vec_args(&mut w, y, upto(300), &[(dst, 10)]);
+    assert_eq!(
+        w.ok(nr::SOCKET_READV, a).0,
+        Some(0),
+        "read up to 300 already"
+    );
+    let a = vec_args(&mut w, y, upto(301), &[(dst, 10)]);
     assert_eq!(w.err(nr::SOCKET_READV, a), Status::ShouldWait);
     w.ok(nr::SOCKET_SHUTDOWN, [x, 0, 0, 0, 0, 0]);
     // (a write on the shut end is BAD_STATE, as `socket_write`'s)
     let a = vec_args(&mut w, x, 0, &[(BASE, 4)]);
     assert_eq!(w.err(nr::SOCKET_WRITEV, a), Status::BadState);
-    let a = vec_args(&mut w, y, at(5), &[(dst, 10)]);
+    let a = vec_args(&mut w, y, upto(5), &[(dst, 10)]);
     assert_eq!(
-        w.err(nr::SOCKET_READV, a),
-        Status::BadState,
+        w.ok(nr::SOCKET_READV, a).0,
+        Some(0),
         "before PEER_CLOSED too"
     );
-    let a = vec_args(&mut w, y, at(300), &[(dst, 10)]);
+    let a = vec_args(&mut w, y, upto(301), &[(dst, 10)]);
     assert_eq!(w.err(nr::SOCKET_READV, a), Status::PeerClosed);
-    // the count's bits mean nothing without AT, and the count is compared modulo 2^56
+    // the position's bits mean nothing without UPTO, and the position is compared modulo 2^56
     let a = vec_args(
         &mut w,
         y,
-        5 << abi::socket_read_flags::AT_SHIFT,
+        5 << abi::socket_read_flags::UPTO_SHIFT,
         &[(dst, 10)],
     );
     assert_eq!(w.err(nr::SOCKET_READV, a), Status::InvalidArgs);
-    let a = vec_args(&mut w, y, AT | (1 << 62), &[(dst, 10)]);
+    let a = vec_args(&mut w, y, upto((1 << 56) + 301), &[(dst, 10)]);
     assert_eq!(
         w.err(nr::SOCKET_READV, a),
-        Status::BadState,
-        "bits above the count's width are not dropped silently into a match"
+        Status::PeerClosed,
+        "bits above the position's width are not part of it"
     );
 }
 

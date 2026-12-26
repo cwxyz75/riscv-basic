@@ -119,10 +119,9 @@ struct Shared {
     ignore_busy: Cell<bool>,
     /// How many times a reader found the end busy (the window of D34 was met).
     busy_seen: Cell<usize>,
-    /// The mutation of D35: the socket read is not AT the position the counts said (as it was before the fix): a reader that counted, and reads the socket after the other has read,
-    /// reads past what it counted.
+    /// The mutation of D35: the socket read has no bound (as it was before the fix): a reader that counted, and reads the socket after the other has read, reads past what it counted.
     ignore_at: Cell<bool>,
-    /// How many times a socket read was refused for its position (the window of D35 was met).
+    /// How many times the bound of a socket read shortened it (the window of D35 was met).
     stale_seen: Cell<usize>,
 }
 
@@ -453,15 +452,23 @@ impl RecvWire for RecvW<'_> {
     fn room(&self) -> usize {
         self.room - self.out.len()
     }
-    fn socket_read(&mut self, max: usize, peek: bool, at: u64) -> Result<usize, i32> {
+    fn socket_read(&mut self, max: usize, peek: bool, upto: u64) -> Result<usize, i32> {
         self.sh.chaos(self.who);
         let mut k = self.sh.k.borrow_mut();
-        // (D35: the read is AT the bytes the socket had read when the receiver counted: the other reader's read since makes this one take nothing, and the receiver counts again)
-        if k.read != at && !self.sh.ignore_at.get() {
+        // (D35: the read is UP TO the position the receiver meant to stop at: bytes the other reader has read since the counts are not this one's, and none at or after the position are)
+        let room = max.min(self.room - self.out.len());
+        let avail = if self.sh.ignore_at.get() {
+            usize::MAX
+        } else {
+            usize::try_from(upto.saturating_sub(k.read)).unwrap_or(usize::MAX)
+        };
+        if avail < room.min(k.queue.len()) {
             self.sh.stale_seen.set(self.sh.stale_seen.get() + 1);
+        }
+        if avail == 0 {
             return Ok(0);
         }
-        let n = max.min(self.room - self.out.len()).min(k.queue.len());
+        let n = room.min(avail).min(k.queue.len());
         if n == 0 {
             return if k.sender_closed && k.queue.is_empty() {
                 Ok(0)
@@ -709,9 +716,9 @@ fn a_reader_that_looks_past_a_held_message_is_caught() {
     assert!(caught.is_err(), "the check did not notice");
 }
 
-/// The mutation check of D35: a socket read that is not AT the position the counts said (it reads from wherever the stream is, and as far as its length) is caught by the order.
+/// The mutation check of D35: a socket read with no bound (it reads from wherever the stream is, and as far as its length) is caught by the order.
 #[test]
-fn a_read_that_is_not_at_its_counts_is_caught() {
+fn a_read_with_no_bound_is_caught() {
     let caught = std::panic::catch_unwind(|| {
         check_two(1..=3000, (false, true));
     });

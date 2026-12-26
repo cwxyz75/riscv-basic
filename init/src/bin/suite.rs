@@ -36096,46 +36096,38 @@ fn the_vectored_socket_calls_answer_in_the_documented_order() -> Outcome {
         Some(S::ShouldWait),
         "nothing queued"
     );
-    // D35 (ABI 41.4): a read AT the bytes the end has read (0 here) takes them; at another count it is BAD_STATE and takes nothing, before the answers of an empty queue; count bits
-    // with no AT are an unknown flag
+    // D35 (ABI 41.4): a read UP TO a stream position takes only the bytes before it, and none (with a success of 0) when the end has read that far, before the answers of an empty
+    // queue; position bits with no UPTO are an unknown flag
     {
-        use abi::socket_read_flags::{at, PEEK};
+        use abi::socket_read_flags::{upto, PEEK};
+        let r = sys::socket_readv(b, rec(&seg, upto(0)).as_ptr(), ARGS_BYTES);
         ensure_eq!(
-            st(sys::socket_readv(b, rec(&seg, at(3)).as_ptr(), ARGS_BYTES)),
-            Some(S::BadState),
-            "a read at another count, nothing queued"
+            (st(r), r.a1),
+            (Some(S::Ok), 0),
+            "nothing queued, up to 0: read that far"
         );
         ensure_eq!(
             st(sys::socket_write(a, b"abcdefgh".as_ptr(), 8)),
             Some(S::Ok),
             "eight bytes"
         );
+        let r = sys::socket_readv(b, rec(&seg, upto(3) | PEEK).as_ptr(), ARGS_BYTES);
         ensure_eq!(
-            st(sys::socket_readv(b, rec(&seg, at(3)).as_ptr(), ARGS_BYTES)),
-            Some(S::BadState),
-            "a read at another count"
-        );
-        ensure_eq!(
-            st(sys::socket_readv(
-                b,
-                rec(&seg, at(0) | PEEK).as_ptr(),
-                ARGS_BYTES
-            )),
-            Some(S::Ok),
-            "a peek at the count"
+            (st(r), r.a1),
+            (Some(S::Ok), 3),
+            "a peek up to 3 (the buffer holds 8)"
         );
         ensure_eq!(
             st(sys::socket_readv(b, rec(&seg, 5 << 8).as_ptr(), ARGS_BYTES)),
             Some(S::InvalidArgs),
-            "count bits with no AT"
+            "position bits with no UPTO"
         );
-        let r = sys::socket_readv(b, rec(&seg, at(0)).as_ptr(), ARGS_BYTES);
-        ensure_eq!((st(r), r.a1), (Some(S::Ok), 8), "a read at the count");
-        ensure_eq!(
-            st(sys::socket_readv(b, rec(&seg, at(0)).as_ptr(), ARGS_BYTES)),
-            Some(S::BadState),
-            "the count moved"
-        );
+        let r = sys::socket_readv(b, rec(&seg, upto(5)).as_ptr(), ARGS_BYTES);
+        ensure_eq!((st(r), r.a1), (Some(S::Ok), 5), "a read up to 5");
+        let r = sys::socket_readv(b, rec(&seg, upto(5)).as_ptr(), ARGS_BYTES);
+        ensure_eq!((st(r), r.a1), (Some(S::Ok), 0), "read up to 5 already");
+        let r = sys::socket_readv(b, rec(&seg, upto(100)).as_ptr(), ARGS_BYTES);
+        ensure_eq!((st(r), r.a1), (Some(S::Ok), 3), "the rest, from the count");
     }
     sys::handle_close(ro);
     sys::handle_close(wo);

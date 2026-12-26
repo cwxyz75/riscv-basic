@@ -1002,7 +1002,7 @@ static void partly_read_in_turn(void) {
 
 /* D34: two holders of one stream read it at once, a few bytes a call, while it holds side messages with descriptors: a partly read message's rest is read by whoever is next and no byte
  * is lost or doubled; a reader that finds the end busy with the other's read waits for it (it never reads the bytes that follow the message first), and each reader's own view of the
- * stream only goes forward (D35: a read of the socket is AT the bytes the receiver counted). (The order *between* the readers is the model's to check: no program of one process can see it.) */
+ * stream only goes forward (D35: a read of the socket is bounded by the position the receiver means to stop at). (The order *between* the readers is the model's to check: no program of one process can see it.) */
 #define TWO_SETS 5
 #define TWO_PER (40 + 8)
 static int read_stream_bits(int s, unsigned char *log, int cap, int step, int *fds) {

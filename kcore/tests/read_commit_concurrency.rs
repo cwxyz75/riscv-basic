@@ -524,10 +524,10 @@ fn stream_reads_lose_nothing_and_keep_the_order() {
     shuttle::check_pct(|| socket_model(Protocol::PeekCopyCommit), 5000, 3);
 }
 
-/// D35: two readers of one stream read AT the position they counted (the end's `read`), in a loop of count, yield, claim, yield, commit; the writer and the other reader run between
-/// the steps. A claim at a position the end has moved past is BAD_STATE and takes nothing, so every chunk a reader is given **begins at the position it counted** (the bytes are the
-/// stream's positions: a chunk that begins later is bytes past what the reader meant to stop at), and between them the readers are given the stream once.
-fn socket_at_model() {
+/// D35: two readers of one stream read UP TO the position they counted the stream's first message's worth at (here: the bytes written when they counted), in a loop of count, yield,
+/// claim, yield, commit (one of them fails its first copy and aborts); the writer and the other reader run between the steps. A claim takes only the bytes before its bound, from the
+/// end's own count: **no reader is ever given a byte at or after its bound** (the bytes are the stream's positions), and between them the readers are given the stream once.
+fn socket_upto_model() {
     let mut reg = kcore::ipc::KOwned::new();
     let mut table = HandleTable::new(64);
     let (s, t) = ipc::socket_create(&mut reg.cx(), &mut table).unwrap();
@@ -542,44 +542,51 @@ fn socket_at_model() {
         jobs: Jobs::new(),
         delivered: Vec::new(),
     }));
-    let readers: Vec<_> = (0..2)
-        .map(|_| {
+    let readers: Vec<_> = [true, false]
+        .into_iter()
+        .map(|fail_first| {
             let d = d.clone();
             thread::spawn(move || {
+                let mut fail = fail_first;
                 for _ in 0..8 {
-                    let count = {
+                    // (the counts: what was written, which the reader means to stop at; and what has been read, which only `claim` knows)
+                    let bound = {
                         let g = d.lock().unwrap();
                         let id = g.table.get(rt).unwrap().obj;
-                        ipc::socket_info(&g.reg.reg, id).unwrap().read
+                        ipc::socket_info(&g.reg.reg, id).unwrap().written
                     };
                     thread::yield_now();
                     let mut g = d.lock().unwrap();
-                    let Dom {
-                        reg, table, jobs, ..
-                    } = &mut *g;
-                    match ipc::socket_claim_at(&mut reg.cx(), table, rt, 5, Some(count)) {
+                    let Dom { reg, table, .. } = &mut *g;
+                    match ipc::socket_claim_upto(&mut reg.cx(), table, rt, 5, Some(bound)) {
                         Ok(mut c) => {
-                            let bytes: Vec<u8> = c.slices().flatten().copied().take(c.n()).collect();
-                            assert_eq!(
-                                bytes.first().copied().map(u64::from),
-                                Some(count),
-                                "a read AT its count begins at it (a read that begins later gives bytes past what it meant to stop at)"
+                            let bytes: Vec<u8> =
+                                c.slices().flatten().copied().take(c.n()).collect();
+                            assert!(
+                                bytes.iter().all(|&b| u64::from(b) < bound),
+                                "a read up to a position is given no byte at or after it ({bytes:?} up to {bound})"
                             );
                             drop(g);
                             thread::yield_now();
                             let mut g = d.lock().unwrap();
                             let Dom {
-                                reg, jobs, delivered, ..
+                                reg,
+                                jobs,
+                                delivered,
+                                ..
                             } = &mut *g;
-                            ipc::socket_commit(&mut reg.cx(), &mut c, jobs).unwrap();
-                            delivered.push(bytes);
+                            if std::mem::take(&mut fail) {
+                                ipc::socket_abort(&mut reg.cx(), &mut c);
+                            } else {
+                                ipc::socket_commit(&mut reg.cx(), &mut c, jobs).unwrap();
+                                delivered.push(bytes);
+                            }
                         }
-                        Err(Status::BadState | Status::ShouldWait) => {
-                            let _ = jobs;
+                        Err(Status::ShouldWait) => {
                             drop(g);
                             thread::yield_now();
                         }
-                        Err(_) => return,
+                        Err(e) => panic!("unexpected {e:?}"),
                     }
                 }
             })
@@ -610,7 +617,6 @@ fn socket_at_model() {
         delivered,
     } = &mut *g;
     let mut all: Vec<u8> = delivered.concat();
-    all.sort();
     let rest = ipc::socket_read_in(&mut reg.cx(), table, t, 64, jobs).unwrap_or_default();
     all.extend_from_slice(&rest);
     all.sort();
@@ -620,12 +626,12 @@ fn socket_at_model() {
     assert_eq!(reg.live(), 0);
 }
 
-/// D35. With `--features fault-socket-at-ignored` (a claim that does not check its position) shuttle must find a schedule where a reader is given bytes that begin after its count:
-/// the assertion `a read AT its count begins at it` (`make os-models`).
+/// D35. With `--features fault-socket-upto-ignored` (a claim that takes no notice of its bound) shuttle must find a schedule where a reader is given a byte at or after its bound:
+/// the assertion `a read up to a position is given no byte at or after it` (`make os-models`).
 #[test]
-fn reads_at_a_position_begin_there() {
-    shuttle::check_random(socket_at_model, 20000);
-    shuttle::check_pct(socket_at_model, 5000, 3);
+fn reads_up_to_a_position_stop_there() {
+    shuttle::check_random(socket_upto_model, 20000);
+    shuttle::check_pct(socket_upto_model, 5000, 3);
 }
 
 #[test]

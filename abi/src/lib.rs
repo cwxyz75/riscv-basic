@@ -2044,35 +2044,36 @@ pub mod socket_capacity_flags {
 pub mod socket_read_flags {
     /// Copy the bytes without taking them: the end, its counts and its signals are as they were, and a read that runs beside it is not told to wait or to start again.
     pub const PEEK: u64 = 1;
-    /// A read **at** a position of the stream (D35, ABI 41.4): the caller names the bytes this end has read so far (what the SOCKET topic's `read` said, modulo 2^[`AT_BITS`]) in
-    /// the bits from [`AT_SHIFT`] up; if the end has read another number of bytes the call is BAD_STATE and changes nothing (another holder's read made progress since the caller
-    /// counted: it counts again and looks again), so a read that is made starts exactly where the caller's counts say. Checked first, before SHOULD_WAIT and PEER_CLOSED. With
-    /// PEEK too (the check is made at the peek's first slice).
-    pub const AT: u64 = 2;
-    /// Where the count starts in the flags.
-    pub const AT_SHIFT: u32 = 8;
-    /// The count's width in bits (the stream's position modulo 2^56 is compared: 72 petabytes).
-    pub const AT_BITS: u32 = 56;
-    /// The bits of the count (before the shift).
-    pub const AT_MASK: u64 = (1 << AT_BITS) - 1;
-    /// Every flag bit this version defines (the bits from [`AT_SHIFT`] up are the count's, and only with [`AT`]).
-    pub const ALL: u64 = PEEK | AT;
-    /// The flag and count of a read at `taken` bytes read.
-    pub const fn at(taken: u64) -> u64 {
-        AT | ((taken & AT_MASK) << AT_SHIFT)
+    /// A read **up to** a position of the stream (D35, ABI 41.4): the call delivers at most the bytes of the stream before position `n`, which the caller names in the bits from
+    /// [`UPTO_SHIFT`] up, **counted from the first byte ever queued to this end** (the SOCKET topic's `written` of the peer and `read` of this end count in these positions): the
+    /// bytes it takes are those from the end's read count, as ever, to the least of that count plus the buffers' total and `n`. If the end has already read up to `n` (another
+    /// holder's read did) the call delivers **no byte and succeeds with 0** (not an error: nothing lies before the bound, and the caller goes on from its counts); the bound is
+    /// checked first, before SHOULD_WAIT and PEER_CLOSED. With PEEK too. The position is compared modulo 2^[`UPTO_BITS`].
+    pub const UPTO: u64 = 2;
+    /// Where the position starts in the flags.
+    pub const UPTO_SHIFT: u32 = 8;
+    /// The position's width in bits (the stream's positions modulo 2^56 are compared: 72 petabytes; a bound less than 2^55 bytes behind the end's count is "already read up to").
+    pub const UPTO_BITS: u32 = 56;
+    /// The bits of the position (before the shift).
+    pub const UPTO_MASK: u64 = (1 << UPTO_BITS) - 1;
+    /// Every flag bit this version defines (the bits from [`UPTO_SHIFT`] up are the position's, and only with [`UPTO`]).
+    pub const ALL: u64 = PEEK | UPTO;
+    /// The flag and position of a read up to `pos`.
+    pub const fn upto(pos: u64) -> u64 {
+        UPTO | ((pos & UPTO_MASK) << UPTO_SHIFT)
     }
-    /// The count a read names, if it names one (`None`: no AT, or count bits with no AT, which is INVALID_ARGS before this is asked).
-    pub const fn at_of(flags: u64) -> Option<u64> {
-        if flags & AT != 0 {
-            Some(flags >> AT_SHIFT)
+    /// The position a read names, if it names one.
+    pub const fn upto_of(flags: u64) -> Option<u64> {
+        if flags & UPTO != 0 {
+            Some(flags >> UPTO_SHIFT)
         } else {
             None
         }
     }
-    /// Whether `flags` is well formed: only the defined bits, and count bits only with [`AT`].
+    /// Whether `flags` is well formed: only the defined bits, and position bits only with [`UPTO`].
     pub const fn valid(flags: u64) -> bool {
-        flags & !(PEEK | AT | (AT_MASK << AT_SHIFT)) == 0
-            && (flags & AT != 0 || flags >> AT_SHIFT == 0)
+        flags & !(PEEK | UPTO | (UPTO_MASK << UPTO_SHIFT)) == 0
+            && (flags & UPTO != 0 || flags >> UPTO_SHIFT == 0)
     }
 }
 

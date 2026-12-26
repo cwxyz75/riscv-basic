@@ -5845,7 +5845,8 @@ fn socket_claim_make(
         obj: me,
         claim,
         n: u32::try_from(n).unwrap_or(u32::MAX),
-        held: true,
+        // (a read bounded to nothing (D35) took no page)
+        held: n > 0,
     })
 }
 
@@ -5882,9 +5883,10 @@ fn socket_claim_take(
         let Some(KObj::Socket(s)) = ms.obj.as_mut() else {
             return refused(Err(Status::BadHandle.into()));
         };
-        // (D35: a read AT the bytes the caller counted starts there or is told BAD_STATE, before anything else is answered: another holder's read made progress since the count)
-        if !at_holds(s, at) {
-            return refused(Err(Status::BadState.into()));
+        // (D35: a read up to a position delivers no byte, and succeeds, when the end has read that far already: answered before anything else)
+        let max = bounded(s, at, max);
+        if max == 0 {
+            return refused(Ok(0));
         }
         match s.buf.claim(max, claim) {
             Some(n) => {
@@ -5915,10 +5917,18 @@ fn socket_claim_take(
     .unwrap_or(Err(Status::BadHandle.into()))
 }
 
-/// Whether a read AT `at` bytes read (D35) finds the end where it was counted: no `at`, or the end's committed read count (`SockBuf::taken`) is `at` modulo 2^56. One load, under the end's lock.
-fn at_holds(s: &SocketEnd, at: Option<u64>) -> bool {
-    at.is_none_or(|n| s.buf.taken() & abi::socket_read_flags::AT_MASK == n)
-        || cfg!(feature = "fault-socket-at-ignored")
+/// The most bytes a read of up to `max` may deliver under its bound (D35): `max`, or the distance from the end's committed read count (`SockBuf::taken`) to the position the read
+/// names, if that is less (0 when the end has read that far: a position less than 2^55 behind the count is past). One load and a subtraction, under the end's lock.
+fn bounded(s: &SocketEnd, upto: Option<u64>, max: usize) -> usize {
+    let Some(pos) = upto else { return max };
+    if cfg!(feature = "fault-socket-upto-ignored") {
+        return max;
+    }
+    let ahead = pos.wrapping_sub(s.buf.taken()) & abi::socket_read_flags::UPTO_MASK;
+    if ahead >= 1 << (abi::socket_read_flags::UPTO_BITS - 1) {
+        return 0;
+    }
+    max.min(usize::try_from(ahead).unwrap_or(usize::MAX))
 }
 
 /// Take the bytes `claim` names (the commit of peek, copy, commit): the pages wholly read are given back and their charge credited, the rest put back at the
@@ -6018,11 +6028,11 @@ pub fn socket_claim(
     h: Handle,
     max: usize,
 ) -> Result<ReadClaim, Status> {
-    socket_claim_at(reg, table, h, max, None)
+    socket_claim_upto(reg, table, h, max, None)
 }
 
-/// `socket_claim` of a read AT the bytes the caller counted (D35): BAD_STATE, nothing taken, if the end has read another number.
-pub fn socket_claim_at(
+/// `socket_claim` of a read up to a position of the stream (D35): at most the bytes before it; none, and `Ok`, when the end has read that far.
+pub fn socket_claim_upto(
     reg: &mut Kobjs,
     table: &dyn Lookup,
     h: Handle,
@@ -6292,8 +6302,7 @@ fn socket_peek_rest(
     Ok(done)
 }
 
-/// A peek's first slice, or what a read would answer instead (a frame of its own: KT13): BAD_STATE when the end has read another number than the caller counted (D35), else the
-/// refusal of `socket_peek_refusal`.
+/// A peek's first slice, or what a read would answer instead (a frame of its own: KT13): the refusal of `socket_peek_refusal`.
 #[inline(never)]
 fn socket_peek_first(
     cells: &dyn SlotCells<KObj>,
@@ -6301,7 +6310,7 @@ fn socket_peek_first(
     ask: (usize, Option<u64>),
     buf: &mut [u8],
 ) -> Result<(u64, usize, usize), Status> {
-    match socket_peek_slice(cells, me, ask, buf)? {
+    match socket_peek_slice(cells, me, ask, buf) {
         Some(first) => Ok(first),
         None => Err(socket_peek_refusal(cells, me, peer)),
     }
@@ -6313,21 +6322,21 @@ fn socket_peek_first(
 fn socket_peek_slice(
     cells: &dyn SlotCells<KObj>,
     me: ObjId,
-    (max, at): (usize, Option<u64>),
+    (max, upto): (usize, Option<u64>),
     buf: &mut [u8],
-) -> Result<Option<(u64, usize, usize)>, Status> {
+) -> Option<(u64, usize, usize)> {
     socket_in(cells, me, |s| {
-        if !at_holds(s, at) {
-            return Err(Status::BadState);
+        // (D35: a peek up to a position copies at most the bytes before it, none when the end has read that far)
+        let max = bounded(s, upto, max);
+        if max == 0 {
+            return Some((0, 0, 0));
         }
-        let Some((pos, n)) = s.buf.peek_start(max) else {
-            return Ok(None);
-        };
+        let (pos, n) = s.buf.peek_start(max)?;
         let k = n.min(buf.len());
         let got = buf.get_mut(..k).map_or(0, |b| s.buf.peek_copy(pos, b));
-        Ok(Some((pos, n, got)))
+        Some((pos, n, got))
     })
-    .unwrap_or(Ok(None))
+    .flatten()
 }
 
 /// A later slice of a peek, from stream position `at` (a frame of its own: KT13): the bytes copied into `dst`; 0 when the end is gone or a read took them.
@@ -6367,11 +6376,11 @@ pub fn socket_peek_copy(
     buf: &mut [u8],
     copy: &mut dyn FnMut(&[u8]) -> Result<(), Status>,
 ) -> Result<usize, Status> {
-    socket_peek_copy_at(reg, table, h, (max, None), buf, copy)
+    socket_peek_copy_upto(reg, table, h, (max, None), buf, copy)
 }
 
-/// `socket_peek_copy` of a peek AT the bytes the caller counted (D35): BAD_STATE if the end has read another number at the peek's first slice.
-pub fn socket_peek_copy_at(
+/// `socket_peek_copy` of a peek up to a position of the stream (D35): at most the bytes before it, decided at the peek's first slice.
+pub fn socket_peek_copy_upto(
     reg: &mut Kobjs,
     table: &dyn Lookup,
     h: Handle,
