@@ -200,8 +200,8 @@ impl World {
             out: Vec::new(),
             room,
         };
-        match recv(&mut w, false) {
-            Ok(Got::Data { n, rights }) => {
+        if let Ok(Got::Data { n, rights }) = recv(&mut w, false) {
+            {
                 assert_eq!(n, w.out.len());
                 let mut k = self.k.borrow_mut();
                 let first = match rights {
@@ -213,7 +213,6 @@ impl World {
                 }
                 assert!(first.is_none() || n > 0, "rights with no byte");
             }
-            Ok(_) | Err(_) => {}
         }
     }
 }

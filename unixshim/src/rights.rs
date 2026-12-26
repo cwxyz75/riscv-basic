@@ -292,8 +292,6 @@ pub enum Got<R> {
     BlockSide,
 }
 
-/// The most times one call looks again from the start because another reader got there first (each is another reader's progress; the bound only keeps a bug from spinning).
-const PASSES: usize = 64;
 /// The most junk messages one call drops (a side channel holds far fewer: the bound only keeps a bug from spinning).
 const DROPS: usize = 1 << 16;
 
@@ -309,11 +307,15 @@ pub fn recv<W: RecvWire>(w: &mut W, peek: bool) -> Result<Got<W::R>, i32> {
             rights: Delivered::None,
         });
     }
-    // (a message dropped as junk is a pass that was made for nothing of another reader's: it is not counted, and what a hostile sender can queue is bounded by the channel)
-    let mut passes = 0usize;
+    // The loop looks again from the start only after (a) a read of the socket that took 0 bytes because the socket had been read as far as this call's bound (`Ok(0)`), (b) a take of
+    // the side channel's front that found it taken or changed by another reader, or (c) a junk message dropped. (a) and (b) each mean that **another holder's call advanced the shared
+    // state** (the socket's read count, or a message's token) since this call's counts: this call changes nothing before it looks again, so what it does is never a retry of its own
+    // that waits for something (CONCURRENCY rule 1: nothing is waited for, nothing is repeated for a time), and the loop ends as soon as the other holders stop advancing the same
+    // bytes (it is as lock-free as a compare-and-swap loop: it is held up only by another's progress, and each pass is a fresh look, so it takes the then-current state). (c) is bounded
+    // by `DROPS`: the only way this call ends in `EIO` other than a failure of the wire itself is a side channel that held more than `DROPS` junk messages, which no honest sender
+    // makes and a channel cannot hold.
     let mut drops = 0usize;
-    while passes < PASSES && drops < DROPS {
-        passes += 1;
+    while drops < DROPS {
         // 1. the counts
         let c = w.counts()?;
         // 2. the front
@@ -335,9 +337,7 @@ pub fn recv<W: RecvWire>(w: &mut W, peek: bool) -> Result<Got<W::R>, i32> {
                 size,
                 handles,
             } => {
-                if !w.discard(token, size, handles)? {
-                    passes -= 1;
-                }
+                w.discard(token, size, handles)?;
                 drops += 1;
                 continue;
             }
@@ -354,7 +354,6 @@ pub fn recv<W: RecvWire>(w: &mut W, peek: bool) -> Result<Got<W::R>, i32> {
             let c2 = w.counts()?;
             if offset > c2.written {
                 w.discard(token, size, 1)?;
-                passes -= 1;
                 drops += 1;
                 continue;
             }
