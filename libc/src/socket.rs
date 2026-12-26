@@ -18,6 +18,14 @@
 //! What a process remembers of a socket (the time-outs, a positive `SO_LINGER` time) is **copied, not shared** (Linux shares them: the one difference). An address-less
 //! `send` of a datagram socket another process holds asks the stack for the peer. A process started with a socket and no `/svc/net` view can use it and
 //! make no new one. Two processes blocked in `recvfrom` do not spin: the channel's READABLE counts only what a read can take (NR8), so no lock orders the readers.
+//! **What differs from Linux, by design** (recorded here and in TEST-TOOLS.md's SKT3 row, not as a decision number): the time-outs and a positive linger time are copied, not shared;
+//! a stream socket has its port at `listen`, not at `bind(0)` (a program that binds port 0 and asks `getsockname` before `listen` gets 0: the tests use fixed ports); a `SO_SNDBUF` or
+//! `SO_RCVBUF` set on a listener after `listen` reaches no accepted connection, in any holder (the stack takes the sizes at `listen`; Linux's accepted socket inherits the current ones).
+//! **Cost of sharing.** A call that finds its data or room asks no flag: the shared flags are an `object_signals` of the description event, asked after `WouldBlock` as a pipe's are
+//! (a receive on a socket another process holds still returns bytes queued before that process's `shutdown(SHUT_RD)`, as Linux's stream does; the end comes when the queue is empty).
+//! An address-less send of a datagram socket another process holds goes to "the connected peer" (0.0.0.0 port 0, which the stack fills in), so that no question is asked and a peer
+//! another process set is the one used; a socket thought unconnected is asked once (the answer is nearly always the error). The datagram is dropped, as with no route, if the stack finds
+//! it disconnected meanwhile.
 //! An epoll set is each process's own (OD400(7)): an edge is told to the set of every process that holds the description.
 //!
 //! **Threads (LSC4).** A blocking call holds no lock while it waits: it takes a reference to the socket's endpoint and waits on the
@@ -250,6 +258,8 @@ pub struct SockObj {
     flags: descflags::Shared,
     /// `shutdown(SHUT_WR)`: the stack ends the stream for every holder, so the mark here is each process's own, for `poll`.
     shut_wr: AtomicBool,
+    /// The socket came to this process in a bundle: another process holds it, whether or not the flags' event could be taken.
+    foreign: AtomicBool,
     /// Its number among the open descriptions ([`crate::poll::next_uid`]).
     uid: u64,
     ctl: Mutex<()>,
@@ -270,6 +280,7 @@ impl SockObj {
             stream,
             flags: descflags::Shared::new(if nonblock { NONBLOCK } else { 0 }),
             shut_wr: AtomicBool::new(false),
+            foreign: AtomicBool::new(false),
             uid: crate::poll::next_uid(),
             ctl: Mutex::new(()),
             rx: half(),
@@ -311,7 +322,7 @@ impl SockObj {
     /// Whether another process may hold this description (its flags are the event's): what a process remembers of the socket (the peer of a datagram socket) may then be stale,
     /// and the stack's record is asked.
     fn is_shared(&self) -> bool {
-        self.flags.event().is_some()
+        self.flags.event().is_some() || self.foreign.load(Ordering::Relaxed)
     }
 
     /// What the socket is now (`poll`, the names, the options).
@@ -408,6 +419,11 @@ impl SockObj {
                 s.linger_secs,
             )
         };
+        // (a listener's accepted connections have the sizes it was asked at `listen`: that is what the holder started gets, so that both accept alike, and what the record says)
+        let (snd_buf, rcv_buf) = match ep.as_deref() {
+            Some(Ep::Listener(l)) => l.bufs(),
+            _ => (snd_buf, rcv_buf),
+        };
         let (kind, handles) = match ep.as_deref() {
             None if self.stream => (SockKind::Stream, [0, 0]),
             None => (SockKind::Datagram, [0, 0]),
@@ -498,17 +514,24 @@ pub(crate) fn from_bundle(k: &fdbundle::SocketBody, flags: u32, handles: &[u64])
             2 => Linger::Wait(k.linger_secs),
             _ => Linger::Off,
         };
-        s.linger_secs = if k.linger == 2 {
-            i32::try_from(k.linger_secs).unwrap_or(i32::MAX)
-        } else {
-            0
-        };
+        // (`SO_LINGER {0, N}` keeps its N, as a program that set it reads it back)
+        s.linger_secs = i32::try_from(k.linger_secs).unwrap_or(i32::MAX);
     }
     // (a time-out the program set is a few days at most as `setsockopt` takes it; a record from elsewhere is held to the same bound so no deadline sum wraps)
     sock.rx.lock().ms = k.rcv_ms.min(1 << 40);
     sock.tx.lock().ms = k.snd_ms.min(1 << 40);
     sock.shut_wr
         .store(flags & bf::SOCK_SHUT_WR != 0, Ordering::Relaxed);
+    // (another process holds it: a datagram socket's peer is the stack's record, and this process asks once what it is now, so that an address-less send needs no question)
+    sock.foreign.store(true, Ordering::Relaxed);
+    if let Some(Ep::Udp(u)) = sock.endpoint().as_deref() {
+        if let Ok(q) = u.query(false) {
+            if q.remote != ([0; 4], 0) {
+                sock.rx.lock().peer = Some(q.remote);
+                sock.tx.lock().peer = Some(q.remote);
+            }
+        }
+    }
     sock
 }
 
@@ -861,7 +884,12 @@ pub unsafe extern "C" fn accept4(
 
 /// A data call on a stream whose connect may still be under way: a blocking call waits for its outcome (a bit of the socket), a nonblocking one does
 /// not. A connect that failed is its error, taken once (the call does not know a connection that never was).
-fn connected(st: &Stream, nonblock: bool, deadline: u64, ms: u64) -> Result<(), c_int> {
+fn connected(
+    st: &Stream,
+    nonblock: impl Fn() -> bool,
+    deadline: u64,
+    ms: u64,
+) -> Result<(), c_int> {
     loop {
         match st.link() {
             Link::Up => return Ok(()),
@@ -871,7 +899,7 @@ fn connected(st: &Stream, nonblock: bool, deadline: u64, ms: u64) -> Result<(), 
                     e => errno_of_stream(e),
                 })
             }
-            Link::Connecting if nonblock => return Err(ENOTCONN),
+            Link::Connecting if nonblock() => return Err(ENOTCONN),
             Link::Connecting => wait_on(st.connect_wait(), deadline, ms)?,
         }
     }
@@ -1010,11 +1038,18 @@ pub fn sock_recvv(
     let Some(total) = crate::sig::iov_total(iov) else {
         return failn(EINVAL);
     };
-    if sock.shut_rd() {
+    // (a socket only this process holds has its flags in a word: asking is free. One that another process holds has them in the description's event, an `object_signals`:
+    // asked only once a call has met `WouldBlock`, as a pipe's read does (DSC3). So a queued byte is read even after another process's `SHUT_RD`, as Linux's stream does)
+    if sock
+        .flags
+        .gate()
+        .local_flags()
+        .is_some_and(|f| f & SHUT_RD != 0)
+    {
         return 0;
     }
     let (ep, _, ms) = SockObj::half(&sock.rx);
-    let nonblock = sock.nonblocking() || fl.dontwait;
+    let nonblock = || sock.nonblocking() || fl.dontwait;
     let deadline = deadline_of(ms);
     match ep.as_deref() {
         Some(Ep::Stream(st)) => {
@@ -1056,7 +1091,7 @@ pub fn sock_recvv(
                         }
                     }
                     Err(NetError::WouldBlock) => {
-                        if nonblock {
+                        if nonblock() {
                             return if done > 0 {
                                 done as isize
                             } else {
@@ -1114,7 +1149,7 @@ pub fn sock_recvv(
                     };
                 }
                 Err(NetError::WouldBlock) => {
-                    if nonblock {
+                    if nonblock() {
                         return failn(EAGAIN);
                     }
                     if let Err(e) = wait_to_read(sock, u.recv_wait_with_error(), deadline, ms) {
@@ -1183,7 +1218,7 @@ pub fn sock_sendv(
         return failn(e);
     }
     let (ep, peer, ms) = SockObj::half(&sock.tx);
-    let nonblock = sock.nonblocking() || dontwait;
+    let nonblock = || sock.nonblocking() || dontwait;
     let deadline = deadline_of(ms);
     match ep.as_deref() {
         Some(Ep::Stream(st)) => {
@@ -1218,12 +1253,13 @@ pub fn sock_sendv(
                 match st.try_writev(part) {
                     Ok(n) => {
                         done += n;
-                        if nonblock {
+                        // (the mode is asked only when there is more to send: what a nonblocking send takes is what fits)
+                        if done < total && nonblock() {
                             break;
                         }
                     }
                     Err(NetError::WouldBlock) => {
-                        if nonblock {
+                        if nonblock() {
                             if done == 0 {
                                 return failn(EAGAIN);
                             }
@@ -1251,9 +1287,16 @@ pub fn sock_sendv(
             if let Err(e) = udp_take_error(u) {
                 return failn(e);
             }
-            // (the peer of a datagram socket another process may hold is the stack's record, not this process's copy: that one may have been connected elsewhere since, SKT3)
+            // (port 0 is not a destination, as on Linux: and 0.0.0.0 port 0 is what the stack takes for "the connected peer")
+            if matches!(to, Some((_, 0))) {
+                return failn(EINVAL);
+            }
+            // (the peer of a datagram socket another process may hold is the stack's record, not this process's copy: that one may have been connected elsewhere since, SKT3.
+            // A socket this process thinks connected is sent to "the peer" and the stack fills it in: no question asked. One this process thinks unconnected is asked, as it may
+            // have been connected elsewhere: it is rare, and the answer is the error nearly always)
             let peer = match to {
                 Some(_) => None,
+                None if sock.is_shared() && peer.is_some() => Some(([0; 4], 0)),
                 None if sock.is_shared() => match u.query(false) {
                     Ok(q) if q.remote != ([0; 4], 0) => Some(q.remote),
                     Ok(_) => None,

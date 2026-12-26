@@ -769,6 +769,16 @@ impl Core {
         if payload.len() > UDP_MAX {
             return Err(SendError::TooBig);
         }
+        // (a destination of 0.0.0.0 port 0 is "the peer this endpoint is connected to": a process that holds a socket another process may have connected elsewhere
+        // since asks no question to find out, SKT3; port 0 is not a destination a program can name, as Linux's `EINVAL` has it. None connected: refused)
+        let (dst, dst_port) = if dst == [0; 4] && dst_port == 0 {
+            match self.endpoint(ep).and_then(|e| e.remote) {
+                Some(peer) => peer,
+                None => return Err(SendError::Refused),
+            }
+        } else {
+            (dst, dst_port)
+        };
         let broadcast =
             dst == BROADCAST_IP || self.cfg.is_some_and(|c| dst == c.subnet_broadcast());
         if broadcast && !privileged {
