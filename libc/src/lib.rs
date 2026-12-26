@@ -52,6 +52,7 @@ mod term;
 mod thread;
 mod time;
 mod unix;
+mod unixrights;
 mod wchar;
 
 pub use start::run_main;

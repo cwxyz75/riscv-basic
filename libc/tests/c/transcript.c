@@ -874,6 +874,8 @@ int pipes_test(int argc, char **argv);
 #define RUN_PIPES(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pipes") == 0)
 int unix_test(int argc, char **argv);
 #define RUN_UNIX(argc, argv) ((argc) > 1 && strcmp((argv)[1], "unix") == 0)
+int scm_test(int argc, char **argv);
+#define RUN_SCM(argc, argv) ((argc) > 1 && strcmp((argv)[1], "scm") == 0)
 int iobench_test(int argc, char **argv);
 #define RUN_IOBENCH(argc, argv) ((argc) > 1 && strcmp((argv)[1], "iobench") == 0)
 #else
@@ -960,6 +962,8 @@ static int pipes_test(int argc, char **argv) { (void)argc; (void)argv; return 0;
 #define RUN_PIPES(argc, argv) 0
 static int unix_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_UNIX(argc, argv) 0
+static int scm_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_SCM(argc, argv) 0
 static int iobench_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_IOBENCH(argc, argv) 0
 #define RUN_PATHS(argc, argv) 0
@@ -1053,6 +1057,7 @@ int main(int argc, char **argv) {
     if (RUN_MSGS(argc, argv)) return msgs_test(argc, argv);
     if (RUN_PIPES(argc, argv)) return pipes_test(argc, argv);
     if (RUN_UNIX(argc, argv)) return unix_test(argc, argv);
+    if (RUN_SCM(argc, argv)) return scm_test(argc, argv);
     if (RUN_IOBENCH(argc, argv)) return iobench_test(argc, argv);
     /* (the suite serves a program's start with this program again: `popen` and `system` start `busybox hush -c CMD`, which here is `true`) */
     if (argc > 0 && strcmp(argv[0], "busybox") == 0) return 0;
