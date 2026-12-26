@@ -901,7 +901,7 @@ static void dgram_connected_by_the_child(void) {
     unlink_leaf("u_af5.sock");
 }
 
-/* A read that took part of a message with a descriptor leaves the rest to every holder (D33): the parent takes 3 of 6 bytes and the descriptor, and the child reads the other 3. */
+/* A read that took part of a message with a descriptor leaves the rest in the side channel's queue, for every holder (D33): the parent takes 3 of 6 bytes and the descriptor, and the child reads the other 3. */
 static void remnant_of_a_message(void) {
     int q[2], up[2], f[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, q) == 0 && pipe(up) == 0 && pipe(f) == 0, "a stream pair, and a pipe to send");
@@ -936,6 +936,57 @@ static void remnant_of_a_message(void) {
     r.msg_controllen = sizeof rc;
     CHECK(recvmsg(q[0], &r, 0) == 3 && memcmp(b, "abc", 3) == 0 && CMSG_FIRSTHDR(&r) != NULL, "the parent reads three bytes, and gets the descriptor");
     CHECK(write(up[1], "r", 1) == 1 && child_done(kid), "the child reads the other three, the parent's remnant");
+    close(q[0]);
+    close(q[1]);
+}
+
+/* D33: a message with a descriptor, read a byte or a few at a time by two holders in turn (the parent, the child, the parent...): every byte arrives once and in order, the descriptor with the
+ * first. The same with or without `unixd` (the rest of the message is in the kernel's queue, not in a process or a record). */
+static void partly_read_in_turn(void) {
+    int q[2], up[2], dn[2], f[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, q) == 0 && pipe(up) == 0 && pipe(dn) == 0 && pipe(f) == 0, "a stream pair, and pipes");
+    char data[24], ctl[CMSG_SPACE(sizeof(int))];
+    for (int i = 0; i < 24; i++) data[i] = (char)('a' + i);
+    struct iovec iov = {data, 24};
+    struct msghdr m;
+    memset(&m, 0, sizeof m);
+    memset(ctl, 0, sizeof ctl);
+    m.msg_iov = &iov;
+    m.msg_iovlen = 1;
+    m.msg_control = ctl;
+    m.msg_controllen = sizeof ctl;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &f[0], sizeof(int));
+    CHECK(sendmsg(q[1], &m, 0) == 24, "24 bytes and a descriptor are sent");
+    CHECK(write(q[1], "XYZ", 3) == 3, "and three more, with none");
+    pid_t kid = fork();
+    if (kid == 0) {
+        char b[8];
+        /* (the child reads 5, then 1 at a time for 4, after the parent's 1) */
+        if (!told(up[0], '1')) _exit(2);
+        if (read_exact(q[0], b, 5) != 5 || memcmp(b, "bcdef", 5) != 0) _exit(3);
+        for (int i = 0; i < 4; i++)
+            if (read_exact(q[0], b, 1) != 1 || b[0] != 'g' + i) _exit(4);
+        if (write(dn[1], "2", 1) != 1 || !told(up[0], '3')) _exit(5);
+        if (read_exact(q[0], b, 3) != 3 || memcmp(b, "stu", 3) != 0) _exit(6);
+        _exit(write(dn[1], "4", 1) == 1 ? 0 : 7);
+    }
+    char b[16], rc[CMSG_SPACE(sizeof(int))];
+    struct iovec riov = {b, 1};
+    struct msghdr r;
+    memset(&r, 0, sizeof r);
+    r.msg_iov = &riov;
+    r.msg_iovlen = 1;
+    r.msg_control = rc;
+    r.msg_controllen = sizeof rc;
+    CHECK(recvmsg(q[0], &r, 0) == 1 && b[0] == 'a' && CMSG_FIRSTHDR(&r) != NULL, "the parent reads one byte, and gets the descriptor");
+    CHECK(write(up[1], "1", 1) == 1 && told(dn[0], '2'), "the child reads nine of the rest");
+    CHECK(read_exact(q[0], b, 8) == 8 && memcmp(b, "klmnopqr", 8) == 0 && write(up[1], "3", 1) == 1, "the parent reads the next eight, one call");
+    CHECK(told(dn[0], '4') && read_exact(q[0], b, 6) == 6 && memcmp(b, "vwxXYZ", 6) == 0, "the parent reads what is left of the message, and the bytes after it follow in order");
+    CHECK(child_done(kid), "the child ends well");
     close(q[0]);
     close(q[1]);
 }
@@ -1040,6 +1091,7 @@ static int afterfork(void) {
     bound_while_it_waits();
     dgram_connected_by_the_child();
     remnant_of_a_message();
+    partly_read_in_turn();
     poll_hears_the_child();
     remnant_after_scm();
     printf(failures ? "FAILED: %d\n" : "all ok\n", failures);
@@ -1067,6 +1119,7 @@ int unix_test(int argc, char **argv) {
     packets_by_path();
     two_acceptors();
     kinds_differ();
+    partly_read_in_turn();
     printf(failures ? "FAILED: %d\n" : "all ok\n", failures);
     return failures ? 1 : 0;
 }

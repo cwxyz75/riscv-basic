@@ -189,7 +189,7 @@ impl Stream {
             object: self.h,
             mask: sockshim::signals_to_watch(self.kind, want, local),
         }];
-        // (a connected AF_UNIX stream: a side message, or what of one was not all given, is readable too)
+        // (a connected AF_UNIX stream: a side message, or what of one is left in the queue after a read of a part of it, is readable too)
         if let Some(side) = &self.side {
             if side.readable() {
                 signals |= rt::abi::signals::READABLE;
@@ -198,10 +198,6 @@ impl Stream {
                 object: side.h,
                 mask: rt::abi::signals::READABLE,
             });
-            // (the record's remnant, left by another holder (D33), is readable too)
-            if let Some((object, mask)) = side.remnant_watch() {
-                watch.push(Watch { object, mask });
-            }
         }
         // (a `shutdown(SHUT_RD)` made by another process that holds the end: its event says so. Not while it is up: a level that is up ends every wait)
         if self.pair && !local.shut_rd {
@@ -559,7 +555,7 @@ pub(crate) fn close_quietly(fd: c_int) {
 
 /// A kernel socket's end that is a connected AF_UNIX stream socket's (SKT7): a `socketpair`'s end, whose description number is the AF_UNIX socket's.
 pub(crate) fn pair_stream(h: u64, side: u64, nonblock: bool, uid: u64) -> Arc<Stream> {
-    let s = Arc::new_cyclic(|me| Stream {
+    let s = Arc::new(Stream {
         h,
         tty: false,
         kind: Kind::Duplex,
@@ -568,7 +564,7 @@ pub(crate) fn pair_stream(h: u64, side: u64, nonblock: bool, uid: u64) -> Arc<St
         flags: Shared::new(0),
         shut_wr: AtomicBool::new(false),
         watchers: Mutex::new(Watchers::new()),
-        side: Some(crate::unixrights::Side::new(side, me.clone())),
+        side: Some(crate::unixrights::Side::new(side)),
     });
     s.flags.set(NONBLOCK, nonblock);
     s

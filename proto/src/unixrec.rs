@@ -52,8 +52,8 @@ pub mod status {
 
 /// The most handles a record keeps.
 pub const MAX_HANDLES: usize = 3;
-/// The longest body (a socket's state is under 300 bytes; a stream's remnant of a side message is up to 32 KiB, D33).
-pub const MAX_BODY: usize = 40 * 1024;
+/// The longest body (a socket's state is under 300 bytes: the role, its name and its peer's).
+pub const MAX_BODY: usize = 1024;
 pub const REQUEST_HEADER: usize = 8;
 pub const REPLY_HEADER: usize = 8;
 

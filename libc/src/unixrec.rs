@@ -107,8 +107,8 @@ fn call(ch: u64, req: &[u8], send: &[u64]) -> Result<(i32, Vec<u8>, Vec<u64>), E
             sys::handle_close(h);
         }
     };
-    // (a socket's state is a few hundred bytes: the large buffer is for the reply that a call kept for want of room, D33's remnant)
-    let mut size = 512usize;
+    // (a reply is at most a header, a version and a body of `MAX_BODY`: it always fits)
+    let size = pu::REPLY_HEADER + 8 + pu::MAX_BODY;
     let mut rep: Vec<u8> = Vec::new();
     let mut got = [0u64; pu::MAX_HANDLES];
     let mut r;
@@ -125,10 +125,6 @@ fn call(ch: u64, req: &[u8], send: &[u64]) -> Result<(i32, Vec<u8>, Vec<u64>), E
         };
         match r {
             Err(rt::rpc::CallError::Interrupted(id)) => kept = Some(id),
-            Err(rt::rpc::CallError::Kept(_, id)) if size < pu::REPLY_HEADER + 8 + pu::MAX_BODY => {
-                kept = Some(id);
-                size = pu::REPLY_HEADER + 8 + pu::MAX_BODY;
-            }
             _ => break,
         }
     }
