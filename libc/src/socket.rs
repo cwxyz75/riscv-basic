@@ -1100,6 +1100,10 @@ pub fn sock_recvv(
             let mut late = crate::lowat::wait_queued_first(
                 total,
                 fl.peek && fl.waitall,
+                &mut |n| {
+                    let (h, m) = st.read_wait();
+                    crate::sig::probe_bytes(h, m, n)
+                },
                 &mut || !nonblock(),
                 &mut |n| wait_to_read(sock, st.read_wait(), deadline, ms, n),
             )

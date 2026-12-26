@@ -350,24 +350,6 @@ pub(crate) fn recv(
     // (T410, D32: one wait of the reader for READABLE as the count it is given (the socket's own signals, and the side channel's: a message may be all that wakes it), the count
     // the wait's own and the end's mark written by no one. The count is `len` capped by the kernel at the end's mark, or the whole `len` for `MSG_PEEK | MSG_WAITALL`)
     let wait_for = |need: u64| -> Result<(), c_int> {
-        // (a call that finds its bytes pays one probe of the socket alone, a poll of its own count (deadline 0), not the wait of the whole set: a read of a pipe takes one call)
-        if need != 0 {
-            let flags = if need & waitcore::CAPPED != 0 {
-                rt::abi::wait_flags::CAPPED
-            } else {
-                0
-            };
-            let r = rt::sys::object_wait_bytes(
-                sock,
-                sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED,
-                need as u32,
-                flags,
-                0,
-            );
-            if r.status() == Some(Status::Ok) {
-                return Ok(());
-            }
-        }
         let own = (sock, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED);
         let sidew = (side_ref.h, sg::READABLE);
         let mut items: Vec<(u64, u32)> = alloc::vec![own, sidew];
@@ -387,6 +369,9 @@ pub(crate) fn recv(
         late = crate::lowat::wait_queued_first(
             total,
             peek && waitall,
+            &mut |n| {
+                crate::sig::probe_bytes(sock, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED, n)
+            },
             &mut || {
                 gate.local_flags().unwrap_or_else(|| gate.flags()) & crate::descflags::NONBLOCK == 0
             },
