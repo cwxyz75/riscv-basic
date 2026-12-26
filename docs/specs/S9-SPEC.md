@@ -1702,3 +1702,14 @@ It changes the last-but-one bullet of item 6 of the amendment of 2026-12-20 (fou
 2. **Section 14, open point 3, "should `MAX_IPC_BYTES` (2 MiB) be raised or tied to RAM".** Answered: there is no such constant. What remains of the question is the per-job allowance of a program with a network view (6.4), which the launcher sets.
 3. **Section 11 (the benchmark list), `net_bkl_profile_tcp`.** No check by that name exists. The measurements of the list are the four named before it; the big-lock acquisition and wait counts are read from the kernel's own counters where a run wants them, and no check asserts them.
 4. **Section 5.15, the counter `client_write_wait`.** It counts a write into a client's socket that was **refused with SHOULD_WAIT or taken in part**: in both the stream then waits for the client's read (a one-shot binding on WRITABLE). A write taken whole is not counted. `client_quota_wait` is as the amendment of 2026-12-20 (third) says.
+
+## Amendment 2026-12-26 (third): `SIOCOUTQ` and `SIOCOUTQNSD` of a TCP socket, and what `Query` answers for a stream (T408, OD457) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("I accept all your recommendations; please update the specs", on the recommendation for T408: a `Query` of a stream answered by `netd`). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes item 13 of the amendment of 2026-12-20 (fourth), where `SIOCOUTQ` "answers from the SOCKET topic", and the list of what `Query` answers (item 3 of the same amendment).
+
+1. **`Query` of a stream** also answers two counts of the send buffer: `unacked`, the bytes the stack holds that the peer has not acknowledged (the send buffer), and `unsent`, those of them not yet sent (`unacked` less the bytes in flight; never more than `unacked`). The reply is 36 bytes. The numbers are `proto::net`'s, golden-tested.
+2. **`SIOCOUTQ` of a TCP socket** is the bytes the client's end holds that the stack has not yet taken, plus `unacked`: the bytes written and not yet acknowledged, as Linux's. A program that waits for it to reach 0 has had everything it wrote acknowledged. For a datagram socket it is the front message's size, as before.
+3. **`SIOCOUTQNSD`** is Linux's: the bytes not yet sent, so the bytes the client's end holds plus `unsent`. It is for TCP sockets only; on a datagram socket, a pipe, a `socketpair` end or an `AF_UNIX` socket it is `ENOTTY`; on a TCP listener or an unconnected TCP socket it is 0 or `EINVAL` as Linux's.
+4. **A difference from Linux that stands:** Linux counts a FIN that is not yet acknowledged in the send queue, so after `shutdown(SHUT_WR)` with the data acknowledged `SIOCOUTQ` is 1 until the FIN is. Here it is 0.
