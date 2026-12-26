@@ -1092,6 +1092,23 @@ fn open_bytes(path: &[u8], flags: c_int) -> c_int {
     }
 }
 
+/// A descriptor number made ready for a call that waits before it has what to put there (`accept`): `Err` is the `errno` of a full table. The number is not in use by anything until
+/// [`fill_reserved`] gives it its entry, and [`cancel_reserved`] gives it back.
+pub(crate) fn reserve_fd() -> Result<usize, c_int> {
+    FDS.lock().reserve(limit()).map_err(table_errno)
+}
+
+/// The entry of a number [`reserve_fd`] made.
+pub(crate) fn fill_reserved(slot: usize, e: Entry, cloexec: bool) -> c_int {
+    FDS.lock().fill_cx(slot, e, cloexec);
+    slot as c_int
+}
+
+/// A number [`reserve_fd`] made, given back.
+pub(crate) fn cancel_reserved(slot: usize) {
+    FDS.lock().cancel(slot);
+}
+
 /// `open`'s work without the descriptor: the open file description, or the `errno`. (`posix_spawn`'s `addopen` opens into a table of its own.)
 fn open_entry(table: Option<&pathres::Table>, path: &[u8], flags: c_int) -> Result<Entry, c_int> {
     let access = flags & 3;
@@ -2582,11 +2599,16 @@ pub(crate) fn bind_node(a: &unixshim::Addr, ty: u8, handle: u64) -> Result<(), c
     }
     let mode = 0o777 & !UMASK.load(Ordering::Relaxed);
     let taken = core::cell::Cell::new(false);
-    let r = with_parent(&path, rights::READ | rights::WRITE, |d, name| {
-        taken.set(true);
-        d.mksock(name, mode, ty, flags, handle)
-            .map_err(|e| e.status())
-    });
+    // (`MKSOCK` makes a node, so it needs CREATE of the directory, as `open` with `O_CREAT` does)
+    let r = with_parent(
+        &path,
+        rights::READ | rights::WRITE | rights::CREATE,
+        |d, name| {
+            taken.set(true);
+            d.mksock(name, mode, ty, flags, handle)
+                .map_err(|e| e.status())
+        },
+    );
     if !taken.get() {
         rt::sys::handle_close(handle);
     }

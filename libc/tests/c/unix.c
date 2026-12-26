@@ -495,6 +495,47 @@ static void packets_by_path(void) {
     unlink_leaf("u_sp.sock");
 }
 
+/* The answers that differ between kinds of socket (af_unix.c): a stream that is not connected reads EINVAL, a connected sequenced-packet socket ignores the address it is given,
+ * a datagram socket whose peer is gone is ECONNREFUSED where a stream's is EPIPE, a datagram socket connected before it is bound can be bound, a bad buffer is EFAULT. */
+static void kinds_differ(void) {
+    char b[8];
+    struct sockaddr_un a;
+    socklen_t al = path_addr(&a, "u_k.sock");
+    int st = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(recv(st, b, sizeof b, MSG_DONTWAIT) == -1 && errno == EINVAL, "a stream socket that is not connected reads EINVAL");
+    int sq = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    CHECK(recv(sq, b, sizeof b, MSG_DONTWAIT) == -1 && errno == ENOTCONN, "a sequenced-packet socket that is not connected reads ENOTCONN");
+    close(st);
+    close(sq);
+    int p[2];
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, p) == 0 && sendto(p[0], "x", 1, 0, (struct sockaddr *)&a, al) == 1 && recv(p[1], b, sizeof b, 0) == 1, "a connected sequenced-packet socket ignores the address it is given");
+    close(p[0]);
+    close(p[1]);
+    CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, p) == 0, "a datagram pair");
+    close(p[1]);
+    CHECK(send(p[0], "x", 1, MSG_NOSIGNAL) == -1 && errno == ECONNREFUSED, "a send to a datagram peer that is gone is ECONNREFUSED");
+    close(p[0]);
+    int d1 = socket(AF_UNIX, SOCK_DGRAM, 0), d2 = socket(AF_UNIX, SOCK_DGRAM, 0);
+    CHECK(bind_path(d1, "u_k.sock") == 0 && connect(d2, (struct sockaddr *)&a, al) == 0 && bind_path(d2, "u_k2.sock") == 0, "a datagram socket connected before it is bound can be bound");
+    CHECK(send(d2, "to", 2, 0) == 2 && recv(d1, b, sizeof b, 0) == 2, "and still sends to its peer");
+    CHECK(sendto(d2, (void *)1, 4, 0, (struct sockaddr *)&a, al) == -1 && errno == EFAULT, "a datagram from a bad address is EFAULT");
+    CHECK(send(d2, "to", 2, 0) == 2 && recv(d1, (void *)1, 4, 0) == -1 && errno == EFAULT, "a datagram read into a bad address is EFAULT");
+    close(d1);
+    close(d2);
+    unlink_leaf("u_k.sock");
+    unlink_leaf("u_k2.sock");
+    {
+        struct timeval tv = {0, 100000};
+        struct timeval got;
+        socklen_t gl = sizeof got;
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, p) == 0 && setsockopt(p[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0, "a receive timeout on a connected stream");
+        CHECK(getsockopt(p[0], SOL_SOCKET, SO_RCVTIMEO, &got, &gl) == 0 && got.tv_sec == 0 && got.tv_usec == 100000, "is read back");
+        CHECK(read(p[0], b, sizeof b) == -1 && errno == EAGAIN, "and ends a read that waits with EAGAIN");
+        close(p[0]);
+        close(p[1]);
+    }
+}
+
 static void two_acceptors(void) {
     int srv = socket(AF_UNIX, SOCK_STREAM, 0);
     pid_t kid[2];
@@ -663,6 +704,7 @@ int unix_test(int argc, char **argv) {
     datagrams();
     packets_by_path();
     two_acceptors();
+    kinds_differ();
     printf(failures ? "FAILED: %d\n" : "all ok\n", failures);
     return failures ? 1 : 0;
 }

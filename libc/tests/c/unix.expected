@@ -116,4 +116,16 @@ ok: a send to a closed peer is EPIPE
 ok: a listener two processes will share
 ok: each of two clients is served by one of the two
 ok: both acceptors exit 0
+ok: a stream socket that is not connected reads EINVAL
+ok: a sequenced-packet socket that is not connected reads ENOTCONN
+ok: a connected sequenced-packet socket ignores the address it is given
+ok: a datagram pair
+ok: a send to a datagram peer that is gone is ECONNREFUSED
+ok: a datagram socket connected before it is bound can be bound
+ok: and still sends to its peer
+ok: a datagram from a bad address is EFAULT
+ok: a datagram read into a bad address is EFAULT
+ok: a receive timeout on a connected stream
+ok: is read back
+ok: and ends a read that waits with EAGAIN
 all ok

@@ -684,6 +684,7 @@ pub fn stream_readv(
     } else {
         0
     };
+    let deadline = gate.rcv_deadline();
     loop {
         let r = sys::socket_xferv(h, false, iov, flags);
         match r.status() {
@@ -700,12 +701,14 @@ pub fn stream_readv(
                 let own = (h, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED);
                 let shut = if pair { gate.shut_rd_binding() } else { None };
                 let w = match shut {
-                    Some(b) => wait_any(&[own, b], u64::MAX, true),
-                    None => wait_any(&[own], u64::MAX, true),
+                    Some(b) => wait_any(&[own, b], deadline, deadline == u64::MAX),
+                    None => wait_any(&[own], deadline, deadline == u64::MAX),
                 };
                 match w {
                     Wait::Interrupted => return Err(EINTR),
                     Wait::NoRoom => return Err(12),
+                    // (the program's own `SO_RCVTIMEO` ran out)
+                    Wait::Timeout => return Err(EAGAIN),
                     _ => {}
                 }
             }
@@ -738,6 +741,7 @@ pub fn stream_writev(
         }
         Err(32)
     };
+    let deadline = gate.snd_deadline();
     let mut done = 0;
     while done < total {
         if pair && sys::object_signals(h).a1 as u32 & sockshim::PEER_SHUT_RD != 0 {
@@ -779,9 +783,10 @@ pub fn stream_writev(
                 }
                 let mask =
                     sg::WRITABLE | sg::PEER_CLOSED | if pair { sockshim::PEER_SHUT_RD } else { 0 };
-                let e = match wait_any(&[(h, mask)], u64::MAX, true) {
+                let e = match wait_any(&[(h, mask)], deadline, deadline == u64::MAX) {
                     Wait::Interrupted => EINTR,
                     Wait::NoRoom => 12,
+                    Wait::Timeout => EAGAIN,
                     _ => continue,
                 };
                 return if done > 0 { Ok(done) } else { Err(e) };

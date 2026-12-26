@@ -204,6 +204,7 @@ pub enum Body<'a> {
         role: u8,
         local: &'a [u8],
         peer: Option<&'a [u8]>,
+        opts: UnixOpts,
     },
     /// An epoll set (no handle). Its registrations follow, in [`Body::EpollRegs`] records, which the receiver applies last.
     Epoll,
@@ -232,6 +233,19 @@ const K_UNIX: u16 = 12;
 
 /// The longest `struct sockaddr_un` a record carries (the family and 108 bytes of path).
 pub const MAX_UNIX_ADDR: usize = 110;
+
+/// The socket options of an AF_UNIX description that a started program keeps (`SO_RCVTIMEO` and `SO_SNDTIMEO` in milliseconds, the buffer sizes as set (0: never set), `SO_REUSEADDR`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnixOpts {
+    pub rcv_ms: u64,
+    pub snd_ms: u64,
+    pub rcvbuf: u32,
+    pub sndbuf: u32,
+    pub reuse: bool,
+}
+
+/// The bytes the options take in a record.
+const UNIX_OPTS_BYTES: usize = 25;
 
 /// How many handles an AF_UNIX record of `role` holds (the shared flags' event not counted), or `None` for a role that does not exist. The roles: 0 a socket that was only made, 1 bound, 2 listening
 /// (1 handle, the channel it reads), 3 a connected stream (its kernel socket and its side channel), 4 a message socket whose one channel end is both its reading and its writing end, 5 one
@@ -414,6 +428,7 @@ impl Writer {
                 role,
                 local,
                 peer,
+                opts,
             } => {
                 let p = peer.unwrap_or(&[]);
                 if local.len() > MAX_UNIX_ADDR || p.len() > MAX_UNIX_ADDR {
@@ -429,6 +444,11 @@ impl Writer {
                         p.len() as u8,
                     ],
                 )?;
+                put(&mut b, &opts.rcv_ms.to_le_bytes())?;
+                put(&mut b, &opts.snd_ms.to_le_bytes())?;
+                put(&mut b, &opts.rcvbuf.to_le_bytes())?;
+                put(&mut b, &opts.sndbuf.to_le_bytes())?;
+                put(&mut b, &[u8::from(opts.reuse)])?;
                 put(&mut b, local)?;
                 put(&mut b, p)?;
                 K_UNIX
@@ -822,15 +842,25 @@ impl Decoder {
                     || (has == 0 && pn != 0)
                     || ln > MAX_UNIX_ADDR
                     || pn > MAX_UNIX_ADDR
-                    || b.len() != 5 + ln + pn
+                    || b.len() != 5 + UNIX_OPTS_BYTES + ln + pn
+                    || b[5 + UNIX_OPTS_BYTES - 1] > 1
                 {
                     return None;
                 }
+                let o = 5;
+                let at = 5 + UNIX_OPTS_BYTES;
                 Body::Unix {
                     ty,
                     role,
-                    local: &b[5..5 + ln],
-                    peer: (has == 1).then(|| &b[5 + ln..]),
+                    local: &b[at..at + ln],
+                    peer: (has == 1).then(|| &b[at + ln..]),
+                    opts: UnixOpts {
+                        rcv_ms: rd_u64(b, o),
+                        snd_ms: rd_u64(b, o + 8),
+                        rcvbuf: rd_u32(b, o + 16),
+                        sndbuf: rd_u32(b, o + 20),
+                        reuse: b[o + 24] == 1,
+                    },
                 }
             }
             K_PID => {
