@@ -1522,17 +1522,33 @@ pub unsafe extern "C" fn recvfrom(
 /// `ioctl(FIONREAD)` (`outq` false) and `ioctl(SIOCOUTQ)` (`outq` true) of a socket (SKT4): a stream's are the SOCKET topic of its end (the bytes the stack has queued for the program and
 /// not yet read; the bytes the program wrote and the stack has not yet taken), a datagram socket's `FIONREAD` is the size of the next datagram (a channel peek) and its `SIOCOUTQ` 0 (a send is
 /// one message to the stack). A listener or an unconnected socket is `EINVAL`, as Linux's is.
-pub(crate) fn sock_count(sock: &SockRef, outq: bool) -> Result<c_int, c_int> {
+///
+/// A stream's `SIOCOUTQ` (T408) is what the program wrote and the peer has not acknowledged, as Linux's: the bytes the stack has not yet taken from the client's end, and the bytes it holds
+/// (unsent or in flight), which only it knows and which a `Query` of the stream answers. `nsd` (`SIOCOUTQNSD`) leaves out those in flight: the bytes not yet sent. Only a TCP socket has it
+/// (`ENOTTY` for a datagram socket, as on Linux; a TCP listener is `EINVAL` and an unconnected one 0, as Linux's).
+pub(crate) fn sock_count(sock: &SockRef, outq: bool, nsd: bool) -> Result<c_int, c_int> {
     let clamp = |n: u64| n.min(c_int::MAX as u64) as c_int;
     match sock.endpoint().as_deref() {
         Some(Ep::Stream(st)) => {
+            // (the client's end is read first, then the stack: a byte the stack takes between the two is seen in both (the figure is at worst a little high), never in neither)
             let r = rt::sys::socket_record(st.socket()).map_err(|_| EBADF)?;
-            Ok(clamp(if outq {
-                r.peer_written.saturating_sub(r.peer_read)
-            } else {
-                r.queued
-            }))
+            if !outq {
+                return Ok(clamp(r.queued));
+            }
+            let held = match st.query(false) {
+                Ok(q) => u64::from(if nsd { q.unsent } else { q.unacked }),
+                // (a stack that answers no more has lost the connection: nothing is held for it; any other failure is the call's)
+                Err(NetError::Closed) => 0,
+                Err(e) => return Err(errno_of_net(e)),
+            };
+            Ok(clamp(
+                r.peer_written
+                    .saturating_sub(r.peer_read)
+                    .saturating_add(held),
+            ))
         }
+        // (ENOTTY: a datagram socket has no `SIOCOUTQNSD`)
+        _ if nsd && !sock.stream => Err(25),
         Some(Ep::Udp(u)) => {
             if outq {
                 return Ok(0);

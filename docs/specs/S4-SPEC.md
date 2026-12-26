@@ -733,3 +733,13 @@ It adds to section 7.
 2. The answer says how much was written back, and how many bytes from the start of the range are now allowed. A server with nothing waiting answers at once.
 3. A write that the server refuses for its own budget has a status of its own, listed in FILE-STATUS, so that a full disk and a busy one are told apart.
 4. The file library makes this request, not the program. It makes it only when the refusal said that it can help.
+
+## Amendment 2026-12-26: `Open` of a socket node with `OPEN_NODE` is the one open that is not refused (SKT6, OD434, OD442 (8)) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("Please update all those 'stale-specs' problems"). It makes the text say what the code does after the `ipc-kernel` and `sockets` epics; it changes no behaviour. The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes item 4 of the amendment of 2026-12-20 (fourth), where "`Open` of a socket node is refused with `IS_SOCKET`".
+
+1. **`Open` whose `b` word is `OPEN_NODE`** opens the **node itself**, to read or set its attributes (`chmod`, `chown`). A socket node is opened so, to a connection that answers `Stat`, the attribute operations and `Sync` only; anything else on it is `BAD_REQUEST`. It is refused if the flags mean data (`TRUNCATE`, `APPEND`, `DIRECTORY`) or the rights go beyond READ and WRITE. Like an open file, it keeps a node that is unlinked, and so its handle, until it is closed.
+2. **Every other `Open` of a socket node** is refused with `IS_SOCKET` (`ENXIO`) whatever its flags, as before; for a node that is not a socket the bit changes nothing.
+3. The bit's value is `proto::file::OPEN_NODE`, golden-tested. FILE-STATUS records the status's exception.
