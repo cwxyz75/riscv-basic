@@ -703,3 +703,14 @@ It changes section 5.3, which states the same doorbell rule as NET-SPEC 5.5.
 2. **"a producer signals only when the ring went from empty to non-empty and the consumer has set its `waiting` flag" is replaced.** A producer signals **whenever the consumer's `waiting` flag reads 1** after it published. The condition "went from empty to non-empty" loses a wake-up when the ring already held an entry the consumer had not seen (the S8 review of 2026-11-15, finding 4). The consumer's side stands: set the flag, re-check the ring, then sleep, with its binding made before the flag is set.
 
 3. Where sections 1, 12, 13 and 15 say that doorbells are events (in section 1, "This is our only cross-process *doorbell*"), read: a doorbell is the ring channel's own signal bit.
+
+## Amendment 2026-12-26: the endpoint channel's notices and the posted accept are retired (OD378, OD397, OD427, OD429, OD434) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("Please update all those 'stale-specs' problems"). It makes the text say what the code does after the `ipc-kernel` and `sockets` epics; it changes no behaviour. The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+The text is the earlier design; what is built is in S9-SPEC and NET-SPEC as amended on 2026-12-20.
+
+1. **Section 7.1, the endpoint channel's messages.** `Notice{state, error, dropped count}` is retired. A connected stream's state is signal bits on its data socket (connected, connect failed, FIN, RESET), set with `object_signal_peer` before the stack closes its end. A UDP endpoint's error is a user bit on its channel and `Query` answers the pending error, the binding, the connected peer and the drops. The codes of the retired notices are not reused.
+2. **Section 7.2, "reported in the next `Notice`" and "failures ... as `Notice` messages naming the cookie".** Read: a datagram that finds the endpoint's queue full is dropped and counted (`Query`, and the stack's counters); a send's failure is the endpoint's error bit and pending error.
+3. **Section 7.4, "the client creates the data socket and passes it in `Connect` or `Accept`".** `Connect` still carries the client's end of a socket pair. **`Accept` is a call** that brings a fresh socket pair and takes one waiting connection; nothing posts accepts ahead of time, and a listener's readiness is the bit `LISTENER_WAITING`. The kernel's socket pages are the client's job's (the pair is made for the program, OD442 (2); T409 completes the charge).
+4. **Section 7.2, "S8's endpoint kinds".** `TcpListener` is a listener channel whose accept queue the stack keeps (the backlog), not a set of posted requests.
