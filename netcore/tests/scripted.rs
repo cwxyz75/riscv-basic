@@ -840,28 +840,35 @@ fn connecting_again_and_disconnecting_change_the_filter() {
 
 #[test]
 fn the_cost_of_finding_an_endpoint_does_not_grow_with_their_number() {
+    // (the work itself is timed, as no counter of the code under test can tell a scan from a look: 2000 datagrams for the last of n endpoints, the best of
+    // five runs, the stranger's and the peer's alike. A scan of 5000 costs some fifty times a look of the map)
     let cost = |n: u16| {
         let mut c = up();
-        let mut target = 0;
         for i in 0..n {
             let (ep, _) = c.open_udp(20_000 + i, None, false).unwrap();
             if i == n - 1 {
-                target = ep;
                 c.connect_udp(ep, Some((PEER, 4000))).unwrap();
             }
         }
-        let before = c.udp_visits();
-        for _ in 0..100 {
-            c.ingress(&udp_frame(GW, MY_IP, 1, 20_000 + n - 1, b"x"), 0);
-            c.ingress(&udp_frame(PEER, MY_IP, 4000, 20_000 + n - 1, b"x"), 0);
-        }
-        assert!(target != 0);
-        (c.udp_visits() - before) / 200
+        let stranger = udp_frame(GW, MY_IP, 1, 20_000 + n - 1, b"x");
+        let peer = udp_frame(PEER, MY_IP, 4000, 20_000 + n - 1, b"x");
+        (0..5)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                for _ in 0..1000 {
+                    c.ingress(&stranger, 0);
+                    c.ingress(&peer, 0);
+                    c.poll(0);
+                }
+                t.elapsed()
+            })
+            .min()
+            .unwrap()
     };
-    assert_eq!(
-        cost(2),
-        cost(5000),
-        "one look per datagram, whatever the table holds"
+    let (few, many) = (cost(2), cost(5000));
+    assert!(
+        many < few * 4 + std::time::Duration::from_millis(5),
+        "{many:?} for 5000 endpoints against {few:?} for 2"
     );
 }
 
