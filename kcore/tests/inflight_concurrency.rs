@@ -312,6 +312,37 @@ fn read_rights(reg: &Mutex<kcore::ipc::KOwned>, table: &mut HandleTable, ch: Han
     h.expect("the read took the record")
 }
 
+/// The steps of a peek's duplicate (`socket_dup_entry`) after the entry was copied out of the ring, the lock let go between the reference and the insert: the pass may end between
+/// them, as it may in the kernel, where no one lock covers both. Under shuttle it waits for the pass to flood first, and the pass waits for it (the order that matters is forced:
+/// shuttle's schedules are random); under loom every order of the steps is explored, so no step waits for another, which would only add branches.
+fn peek_steps(
+    reg: &Mutex<kcore::ipc::KOwned>,
+    mut ptable: HandleTable,
+    e: kcore::handle::Entry,
+    (rooted, peeked): (&AtomicBool, &AtomicBool),
+) -> HandleTable {
+    #[cfg(shuttle)]
+    while !rooted.load(Ordering::SeqCst) {
+        thread::yield_now();
+    }
+    #[cfg(loom)]
+    let _ = rooted;
+    let took = {
+        let mut g = reg.lock().unwrap();
+        ptable.reserve(1).unwrap();
+        kcore::ipc::socket_dup_take(&mut g.cx(), e.obj)
+    };
+    peeked.store(true, Ordering::SeqCst);
+    // (the lock is let go: another thread's steps may come between the two takes of it; under loom a yield here adds branches and no schedule)
+    #[cfg(shuttle)]
+    thread::yield_now();
+    if took {
+        let mut g = reg.lock().unwrap();
+        ptable.insert(&mut g.cx(), e.obj, e.rights).unwrap();
+    }
+    ptable
+}
+
 fn socket_model() {
     use kcore::ipc::{socket_create_rights, socket_write_rights};
     let mut reg = kcore::ipc::KOwned::new();
@@ -421,7 +452,6 @@ fn socket_model() {
             }
         })
     };
-    #[cfg(shuttle)]
     let rooted_p = rooted.clone();
     let reader = {
         let reg = reg.clone();
@@ -443,35 +473,25 @@ fn socket_model() {
             let mut g = reg.lock().unwrap();
             socket_write_rights(&mut g.cx(), &mut wtable, wa, ev, b"e").unwrap();
             drop(g);
+            #[cfg(loom)]
+            {
+                let ptable = peek_steps(&reg, ptable, peeked_entry, (&rooted_p, &peeked));
+                (wtable, ptable)
+            }
+            #[cfg(shuttle)]
             wtable
         })
     };
-    // (the test's own thread is the peeker, beside the collector, the reader and the writer: a thread more makes loom's search longer than its branches allow)
-    let ptable = {
-        let mut ptable = ptable;
-        #[cfg(shuttle)]
-        while !rooted_p.load(Ordering::SeqCst) {
-            thread::yield_now();
-        }
-        let e = peeked_entry;
-        // (the call's steps, `socket_dup_entry`, with the lock let go between the reference and the insert: the pass may end between them, as it may in the kernel, where no one lock
-        // covers both)
-        let took = {
-            let mut g = reg.lock().unwrap();
-            ptable.reserve(1).unwrap();
-            kcore::ipc::socket_dup_take(&mut g.cx(), e.obj)
-        };
-        peeked.store(true, Ordering::SeqCst);
-        thread::yield_now();
-        if took {
-            let mut g = reg.lock().unwrap();
-            ptable.insert(&mut g.cx(), e.obj, e.rights).unwrap();
-        }
-        ptable
-    };
+    // (the peeker: under shuttle the test's own thread, beside the collector, the reader and the writer; under loom the writer's thread after its write, for a thread more makes
+    // loom's search longer than any run can bear)
+    #[cfg(shuttle)]
+    let ptable = peek_steps(&reg, ptable, peeked_entry, (&rooted_p, &peeked));
     collector.join().unwrap();
     let rtable = reader.join().unwrap();
+    #[cfg(shuttle)]
     let wtable = writer.join().unwrap();
+    #[cfg(loom)]
+    let (wtable, ptable) = writer.join().unwrap();
     let mut reg = reg.lock().unwrap();
     let mut n = 0;
     while !reg.release_step(kcore::object::RELEASE_UNITS) {
