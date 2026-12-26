@@ -954,3 +954,27 @@ fn a_socket_queued_in_itself_and_sockets_holding_each_other_are_freed() {
     w.audit("after the pass");
     assert_eq!(w.reg.cx().live(), before, "the cycles were not freed");
 }
+
+/// OQ2: self-queued sockets are the trigger's garbage: a few hundred of them, each alive only through its own ring, make the collector's trigger ask for a pass (the suite's
+/// `a_socket_queued_in_itself_through_its_own_rights_is_collected` waits for exactly that), and the pass frees them.
+#[test]
+fn self_queued_sockets_make_the_trigger_ask_and_the_pass_frees_them() {
+    let mut w = World::new();
+    w.tables[0] = HandleTable::new(4096);
+    let before = w.reg.cx().live();
+    let mut rounds = 0;
+    while !w.reg.cx().needs_sweep() {
+        assert!(rounds < 560, "no ask after {rounds} rounds");
+        let (x, y) = socket_create_rights(&mut w.reg.cx(), &mut w.tables[0]).unwrap();
+        socket_write_rights(&mut w.reg.cx(), &mut w.tables[0], x, y, b"s").unwrap();
+        w.tables[0].close(&mut w.reg.cx(), x).unwrap();
+        rounds += 1;
+    }
+    assert!(w.reg.cx().live() > before);
+    w.inflight_pass(64);
+    assert_eq!(
+        w.reg.cx().live(),
+        before,
+        "the pass left self-queued sockets"
+    );
+}

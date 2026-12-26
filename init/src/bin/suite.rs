@@ -36164,29 +36164,63 @@ fn a_socket_carries_a_handle_at_its_place_in_the_stream() -> Outcome {
         Some(S::BadHandle),
         "the handle left the sender's table with the write"
     );
-    ensure_eq!(send_with(x, b"cd", e2).status, 0, "a second write with a handle");
+    ensure_eq!(
+        send_with(x, b"cd", e2).status,
+        0,
+        "a second write with a handle"
+    );
     ensure_eq!(send_with(x, b"ef", 0).status, 0, "a plain write");
     // a peek: the bytes of the first write only, and a duplicate of its handle; nothing moves
     let (bytes, dup, _) = recv_with(y, 8, PEEK | RIGHTS)?;
-    ensure_eq!(&bytes[..], b"ab", "a peek ends at the end of the write's span");
-    ensure!(dup != 0 && dup != PEEK_REFUSED, "a peek returns a duplicate");
-    ensure_eq!(st(sys::handle_close(dup)), Some(S::Ok), "the duplicate is a handle");
+    ensure_eq!(
+        &bytes[..],
+        b"ab",
+        "a peek ends at the end of the write's span"
+    );
+    ensure!(
+        dup != 0 && dup != PEEK_REFUSED,
+        "a peek returns a duplicate"
+    );
+    ensure_eq!(
+        st(sys::handle_close(dup)),
+        Some(S::Ok),
+        "the duplicate is a handle"
+    );
     // the reads: one write each, the handle with its bytes
     let (bytes, h1, _) = recv_with(y, 8, RIGHTS)?;
-    ensure_eq!(&bytes[..], b"ab", "the first read ends at the end of the first write");
-    ensure!(h1 != 0 && h1 != PEEK_REFUSED, "the handle came with its bytes");
+    ensure_eq!(
+        &bytes[..],
+        b"ab",
+        "the first read ends at the end of the first write"
+    );
+    ensure!(
+        h1 != 0 && h1 != PEEK_REFUSED,
+        "the handle came with its bytes"
+    );
     let (bytes, h2, _) = recv_with(y, 8, RIGHTS)?;
     ensure_eq!(&bytes[..], b"cd", "the second read");
     ensure!(h2 != 0, "the second handle");
     let (bytes, none, _) = recv_with(y, 8, RIGHTS)?;
-    ensure_eq!((&bytes[..], none), (&b"ef"[..], 0), "a write with no handle: none");
+    ensure_eq!(
+        (&bytes[..], none),
+        (&b"ef"[..], 0),
+        "a write with no handle: none"
+    );
     ensure_eq!(
         sys::socket_xferv(y, false, &[[0, 0]], RIGHTS).status,
         sys::socket_xferv(y, false, &[[0, 0]], 0).status,
         "an empty read answers as a read without the flag"
     );
-    ensure_eq!(st(sys::handle_close(h1)), Some(S::Ok), "the first handle is usable");
-    ensure_eq!(st(sys::handle_close(h2)), Some(S::Ok), "the second handle is usable");
+    ensure_eq!(
+        st(sys::handle_close(h1)),
+        Some(S::Ok),
+        "the first handle is usable"
+    );
+    ensure_eq!(
+        st(sys::handle_close(h2)),
+        Some(S::Ok),
+        "the second handle is usable"
+    );
     // a read without RIGHTS closes the handle its bytes carried
     ensure_eq!(send_with(x, b"gh", e3).status, 0, "a third handle");
     let (bytes, _, _) = recv_with(y, 8, 0)?;
@@ -36206,8 +36240,15 @@ fn a_socket_carries_a_handle_at_its_place_in_the_stream() -> Outcome {
 fn a_plain_pair_refuses_rights() -> Outcome {
     let (x, y) = socket()?;
     let e = event()?;
+    let seg = [[b"ab".as_ptr() as u64, 2u64]];
+    let rec = [abi::socket_vec::ARGS_V1, seg.as_ptr() as u64, 1, 0];
     ensure_eq!(
-        st(send_with(x, b"ab", e)),
+        st(sys::socket_writev(
+            x,
+            rec.as_ptr(),
+            abi::socket_vec::ARGS_BYTES,
+            e
+        )),
         Some(S::NotSupported),
         "a plain pair carries no handle"
     );
@@ -36242,7 +36283,11 @@ fn a_plain_pair_refuses_rights() -> Outcome {
 fn rights_never_read_are_closed_with_the_end() -> Outcome {
     let (x, y) = rights_socket()?;
     let (c0, c1) = channel()?;
-    ensure_eq!(send_with(x, b"a", c1).status, 0, "the channel's end goes into the stream");
+    ensure_eq!(
+        send_with(x, b"a", c1).status,
+        0,
+        "the channel's end goes into the stream"
+    );
     ensure_eq!(
         sys::object_signals(c0).a1 as u32 & abi::signals::PEER_CLOSED,
         0,
@@ -36252,7 +36297,10 @@ fn rights_never_read_are_closed_with_the_end() -> Outcome {
     sys::handle_close(y);
     let mut waited = 0;
     while sys::object_signals(c0).a1 as u32 & abi::signals::PEER_CLOSED == 0 {
-        ensure!(waited < 30_000, "the record's handle was not closed with the socket end after {waited} ms");
+        ensure!(
+            waited < 30_000,
+            "the record's handle was not closed with the socket end after {waited} ms"
+        );
         nap(5)?;
         waited += 5;
     }
@@ -36267,7 +36315,7 @@ fn a_socket_queued_in_itself_through_its_own_rights_is_collected() -> Outcome {
     let old_cap = sys::debug_stat2(327, 0);
     let before = sys::debug_stat(325);
     ensure!(
-        sys::debug_stat2(327, before + 160) == old_cap,
+        sys::debug_stat2(327, before + 600) == old_cap,
         "the object cap was not lowered"
     );
     let r = self_queued_rounds(before);
@@ -36279,9 +36327,16 @@ fn self_queued_rounds(before: u64) -> Outcome {
     let (began, ended) = (sys::debug_stat(320), sys::debug_stat(324));
     let mut rounds = 0u64;
     while sys::debug_stat(367) == 0 && sys::debug_stat(320) == began {
-        ensure!(rounds < 150, "no pass was asked for after {rounds} rounds of garbage");
+        ensure!(
+            rounds < 560,
+            "no pass was asked for after {rounds} rounds of garbage"
+        );
         let (x, y) = rights_socket()?;
-        ensure_eq!(send_with(x, b"s", y).status, 0, "the reading end goes into its own ring");
+        ensure_eq!(
+            send_with(x, b"s", y).status,
+            0,
+            "the reading end goes into its own ring"
+        );
         ok(sys::handle_close(x), "close the writing end")?;
         rounds += 1;
     }
@@ -36429,9 +36484,18 @@ fn the_vectored_socket_calls_answer_in_the_documented_order() -> Outcome {
     // OQ2: the carried handle's place in the order: a plain pair is NOT_SUPPORTED after the handle's own BAD_HANDLE and ACCESS_DENIED, which come after the vector's
     {
         let e = event()?;
-        let weak = ok(sys::handle_duplicate(e, 0), "a handle with no rights")?.a1 as u64;
+        let weak = ok(
+            sys::handle_duplicate(e, Rights::EVENT.0 & !Rights::TRANSFER.0),
+            "a handle without TRANSFER",
+        )?
+        .a1 as u64;
         ensure_eq!(
-            st(sys::socket_writev(a, good.as_ptr(), ARGS_BYTES, 0x7fff_ffff)),
+            st(sys::socket_writev(
+                a,
+                good.as_ptr(),
+                ARGS_BYTES,
+                0x7fff_ffff
+            )),
             Some(S::BadHandle),
             "a carried handle that names nothing"
         );
