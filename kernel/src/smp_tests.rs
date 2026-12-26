@@ -116,10 +116,9 @@ static LIGHT_GO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool
 static LIGHT_WAIT_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 fn periodic_light(which: usize) {
-    // (T231, red epic gates 51857746018 and 51864581161: a thread is created on the creating hart, where a new thread's last hart is, and an idle hart pulls it away; a
-    // pair whose threads have each run and slept before one is pulled stays on the one hart for good, every wake going back to its last hart. So each spins where it runs,
-    // saying where, until the creator has seen the two on two harts: the pull then has all the time it needs, and the measurement starts from the placement it
-    // is about. The spin is a thread of its own priority, which a pull treats as it treats any running thread)
+    // (T231, red epic gates 51857746018 and 51864581161: spread sends a new thread to the lowest idle hart; a first thread that has run and gone to sleep before the
+    // second is placed leaves its hart looking idle, so the second joins it and every wake of both returns to that hart. So each spins where it runs, saying where, until
+    // the creator has seen the two on two harts, then both sleep)
     while !LIGHT_GO.load(Ordering::Acquire) && !SLEEPER_STOP.load(Ordering::Relaxed) {
         if let Some(slot) = LIGHT_AT.get(which) {
             slot.store(

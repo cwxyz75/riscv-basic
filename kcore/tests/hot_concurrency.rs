@@ -883,7 +883,7 @@ static REPLY_GONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 /// CALL2: a server's reply to a call (`hot::channel_reply`, carrying a handle), the caller's timeout and its kill (each `call_end` on the caller's end, with no
 /// registry lock) race. Whatever the order, the call has exactly one outcome: the reply was **delivered** (staged in the call's record in the take that woke
 /// the caller, which the call's end then freed with its handle) or answered **CALLER_GONE** (the call had ended: nothing staged, the handle closed);
-/// never both, never neither. After the three: the record is gone, the meter is as before the call, no wait is registered, and the handle left the server's
+/// never both, never neither. After the three: the record is gone, the job's IPC bytes are as before the call, no wait is registered, and the handle left the server's
 /// table.
 fn reply_race_model(interrupt: bool) {
     // (the ends are made in a job of their own, and every take is given its ledger: since IPK4 what a reply charged lives only there, the job's IPC bytes, and
@@ -1238,6 +1238,8 @@ fn explore(f: impl Fn() + Send + Sync + 'static) {
     {
         let mut b = loom::model::Builder::new();
         b.preemption_bound = Some(2);
+        // (the reply models' ends are in a job: its ledger's atomics are branch points too)
+        b.max_branches = 10_000;
         b.check(f);
     }
     #[cfg(shuttle)]
