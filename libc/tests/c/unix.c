@@ -593,6 +593,22 @@ static void kinds_differ(void) {
         close(q[1]);
         unlink_leaf("u_k3.sock");
     }
+    /* a connected stream that is bound keeps the connection across a fork */
+    {
+        int q[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, q) == 0 && bind_path(q[0], "u_k4.sock") == 0, "an end of a stream pair can be bound");
+        pid_t kid = fork();
+        if (kid == 0) {
+            _exit(write(q[0], "kid", 3) == 3 ? 0 : 1);
+        }
+        int wst = 0;
+        char kb[8];
+        CHECK(kid > 0 && waitpid(kid, &wst, 0) == kid && WIFEXITED(wst) && WEXITSTATUS(wst) == 0, "a forked child writes to it");
+        CHECK(read(q[1], kb, sizeof kb) == 3 && memcmp(kb, "kid", 3) == 0, "and the peer reads it after the fork");
+        close(q[0]);
+        close(q[1]);
+        unlink_leaf("u_k4.sock");
+    }
     {
         struct timeval tv = {0, 100000};
         struct timeval got;

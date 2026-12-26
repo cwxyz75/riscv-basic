@@ -129,6 +129,9 @@ ok: a receive that waits on a socket with no name hears it bound and written to
 ok: an end of a sequenced-packet pair can be bound
 ok: and has the name
 ok: and still talks to its peer
+ok: an end of a stream pair can be bound
+ok: a forked child writes to it
+ok: and the peer reads it after the fork
 ok: a receive timeout on a connected stream
 ok: is read back
 ok: and ends a read that waits with EAGAIN

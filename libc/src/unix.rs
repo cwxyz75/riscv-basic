@@ -130,6 +130,8 @@ pub struct UnixObj {
     st: Mutex<Inner>,
     /// The scratch socket pair of a datagram's copies ([`Scratch`]).
     scratch: Mutex<Option<Scratch>>,
+    /// An event of this process's own, raised when this copy of the socket is bound ([`UnixObj::bound_event`]); 0 until a thread waits for it.
+    bound_ev: AtomicU64,
 }
 
 impl UnixObj {
@@ -147,6 +149,7 @@ impl UnixObj {
             watchers: Mutex::new(Watchers::new()),
             ctl: Mutex::new(()),
             scratch: Mutex::new(None),
+            bound_ev: AtomicU64::new(0),
             st: Mutex::new(Inner {
                 state,
                 owned,
@@ -194,6 +197,37 @@ impl UnixObj {
     }
 
     /// Tell the sets that watch the socket to look again (its state or its half-closes changed).
+    /// The event of this copy's bind, made by the first receive that waits for one.
+    fn bound_event(&self) -> u64 {
+        let h = self.bound_ev.load(Ordering::SeqCst);
+        if h != 0 {
+            return h;
+        }
+        let e = rt::sys::event_create();
+        if e.status != 0 {
+            return 0;
+        }
+        let mine = e.a1 as u64;
+        match self
+            .bound_ev
+            .compare_exchange(0, mine, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            Ok(_) => mine,
+            Err(other) => {
+                rt::sys::handle_close(mine);
+                other
+            }
+        }
+    }
+
+    /// This copy was bound: wake the receives that wait for it (the state was written first).
+    fn tell_bound(&self) {
+        let h = self.bound_ev.load(Ordering::SeqCst);
+        if h != 0 {
+            rt::sys::object_signal(h, 0, BOUND_BIT);
+        }
+    }
+
     fn changed(&self) {
         let sets = self.watchers.lock().list();
         crate::poll::tell(sets, self.uid, true);
@@ -233,6 +267,10 @@ impl Drop for UnixObj {
             rt::sys::handle_close(h);
         }
         Scratch::discard(self.scratch.get_mut());
+        let h = *self.bound_ev.get_mut();
+        if h != 0 {
+            rt::sys::handle_close(h);
+        }
     }
 }
 
@@ -376,6 +414,9 @@ fn wait_items(items: &[(u64, u32)], deadline: u64, ms: u64) -> Result<(), c_int>
         crate::sig::Wait::NoRoom => Err(ENOMEM),
     }
 }
+
+/// The user bit of [`UnixObj::bound_event`].
+const BOUND_BIT: u32 = 1 << 24;
 
 fn signals_of(h: u64) -> u32 {
     rt::sys::object_signals(h).a1 as u32
@@ -556,7 +597,13 @@ fn make_bound(u: &UnixRef, a: &Addr) -> Result<(), c_int> {
         return Err(e);
     }
     let mut g = u.st.lock();
-    g.owned.push(rd);
+    // (the side channel of a connected stream stays the last of the owned handles: `describe` finds it there)
+    if matches!(g.state, State::Stream(_)) && !g.owned.is_empty() {
+        let at = g.owned.len() - 1;
+        g.owned.insert(at, rd);
+    } else {
+        g.owned.push(rd);
+    }
     // (a socket that is already connected keeps its connection and takes the name)
     match &mut g.state {
         State::Stream(e) => {
@@ -594,7 +641,7 @@ fn make_bound(u: &UnixRef, a: &Addr) -> Result<(), c_int> {
     };
     drop(g);
     // (a thread that waits in `recv` for the socket to have something to read hears that it has)
-    u.flags.set_aux(crate::descflags::AUX_BOUND);
+    u.tell_bound();
     u.changed();
     Ok(())
 }
@@ -1443,7 +1490,6 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
     let nonblock = flags & MSG_DONTWAIT != 0 || u.nonblocking();
     let ms = u.rcv_ms.load(Ordering::Relaxed);
     let deadline = deadline_of(ms);
-    let mut aux_ok = true;
     loop {
         // (the state is read each time round: another thread may bind or connect the socket meanwhile)
         let st = u.state();
@@ -1465,24 +1511,20 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
             if nonblock {
                 return failn(EAGAIN);
             }
-            if let Err(e) = u.share() {
-                return failn(e);
+            // (the wake is this process's own: only a thread of it can change this copy of the socket; the event is made before the state is looked at again, and `make_bound` writes the state before it looks for the event)
+            let bound_ev = u.bound_event();
+            if bound_ev == 0 {
+                return failn(EMFILE);
             }
-            // (looked at again now that the description is shared: a bind that ran before would raise no bit)
             if !u.state().is_unbound() {
                 continue;
             }
-            let gate = u.flags.gate();
-            // (the bit is a level: one that is up already, or that rose without this process's copy of the socket changing (another process bound its own), must not end the wait again)
-            let aux = gate
-                .aux_binding(crate::descflags::AUX_BOUND)
-                .filter(|&(ev, bit)| aux_ok && signals_of(ev) & bit == 0);
-            let items: Vec<(u64, u32)> = gate.shut_rd_binding().into_iter().chain(aux).collect();
+            let mut items: Vec<(u64, u32)> = alloc::vec![(bound_ev, BOUND_BIT)];
+            if u.share().is_ok() {
+                items.extend(u.flags.gate().shut_rd_binding());
+            }
             if let Err(e) = wait_items(&items, deadline, ms) {
                 return failn(e);
-            }
-            if aux.is_some() && u.state().is_unbound() {
-                aux_ok = false;
             }
             continue;
         }
