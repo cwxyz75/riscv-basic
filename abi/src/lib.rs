@@ -1147,7 +1147,7 @@ pub mod info {
             read,
             /// The bytes ever queued to the peer's end (by this end's writes).
             peer_written,
-            /// The bytes ever taken from the peer's end: `peer_written - peer_read` is what this end wrote and its peer has not yet read (`SIOCOUTQ`).
+            /// The bytes ever taken from the peer's end: `peer_written - peer_read` is what this end wrote and its peer has not yet read (`SIOCOUTQ` of a pipe or socket pair; a TCP socket adds what the stack holds unacknowledged, T408).
             peer_read,
         }
     }

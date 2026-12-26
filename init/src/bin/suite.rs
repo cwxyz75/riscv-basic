@@ -76169,8 +76169,8 @@ pub fn app_main() -> i32 {
             net_tests::a_lingering_close_after_a_clean_finish_does_not_wait,
         ),
         (
-            "a_reset_after_the_fin_leaves_the_bytes_and_then_the_reset",
-            net_tests::a_reset_after_the_fin_leaves_the_bytes_and_then_the_reset,
+            "a_reset_after_the_fin_leaves_the_bytes_and_a_clean_end",
+            net_tests::a_reset_after_the_fin_leaves_the_bytes_and_a_clean_end,
         ),
         (
             "a_fin_raised_after_the_shutdown_is_taken_for_a_reset",
@@ -77328,7 +77328,7 @@ pub fn app_main() -> i32 {
                 "an_accepter_that_dies_after_the_match_loses_no_connection",
                 "a_refused_accept_leaves_the_connection_waiting",
                 "a_lingering_close_after_a_clean_finish_does_not_wait",
-                "a_reset_after_the_fin_leaves_the_bytes_and_then_the_reset",
+                "a_reset_after_the_fin_leaves_the_bytes_and_a_clean_end",
                 "a_signal_ends_a_blocked_recv_accept_and_connect_with_eintr",
                 "a_large_receive_buffer_fills_past_64_kib",
                 "a_stranger_cannot_fill_a_connected_udp_socket",

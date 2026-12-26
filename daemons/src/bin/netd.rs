@@ -1105,6 +1105,8 @@ impl Netd {
                     snd_buf: 0,
                     rcv_buf: 0,
                     error,
+                    unacked: 0,
+                    unsent: 0,
                 };
                 return self.ep_reply(rq, pn::status::OK, &pn::encode_query_reply(&q));
             }
@@ -1499,6 +1501,13 @@ impl Netd {
             }
             EpRequest::Query { take_error } => {
                 close_all(hs);
+                // (what the stack holds for the peer: the bytes of the send buffer, which leave it when acknowledged; those the client's end still holds are the
+                // library's to add)
+                let held = self.stream_core(key).and_then(|id| self.net.tcp_info(id));
+                let (unacked, unsent) = held.map_or((0, 0), |i| {
+                    let flight = (i.in_flight as usize).min(i.unacked);
+                    (i.unacked as u32, (i.unacked - flight) as u32)
+                });
                 let reply = match self.core.conn_mut(key) {
                     Some(Conn::Stream(st)) => {
                         let error = st.error;
@@ -1519,6 +1528,8 @@ impl Netd {
                             snd_buf: st.snd_buf,
                             rcv_buf: st.rcv_buf,
                             error,
+                            unacked,
+                            unsent,
                         })
                     }
                     _ => None,
@@ -1600,6 +1611,8 @@ impl Netd {
                     snd_buf: 0,
                     rcv_buf: 0,
                     error: 0,
+                    unacked: 0,
+                    unsent: 0,
                 };
                 return self.ep_reply(rq, pn::status::OK, &pn::encode_query_reply(&q));
             }
