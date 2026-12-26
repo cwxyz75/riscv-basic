@@ -3929,6 +3929,18 @@ pub fn four_processes_accept_from_one_listener_and_lose_none() -> Outcome {
             calls += i64::from(rep.status);
             sum = sum.wrapping_add(rep.c);
         }
+        for (id, what) in [
+            (40u16, "rst_sent"),
+            (42, "listen_overflow"),
+            (43, "orphan_reset"),
+            (44, "loopback_dropped"),
+            (54, "no_memory"),
+        ] {
+            println!(
+                "four accepters: netd {what} = {}",
+                netd_counter(&mut cfg, id)?
+            );
+        }
         ensure_eq!(count, N, "every connection was accepted, and none twice");
         ensure_eq!(
             sum,
