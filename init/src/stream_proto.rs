@@ -36,12 +36,35 @@ pub(crate) struct Reply {
 
 impl Hand {
     pub(crate) fn start(job: u64) -> Result<Hand, Detail> {
-        let (proc, ch) = launch_image_in(IMAGE.load(Ordering::Relaxed), 70, job)?;
+        Hand::start_as(job, 70)
+    }
+
+    /// A child running behaviour `arg` of `crash.rs` (70 is the socket hand, 174 the accepter), in `job`.
+    pub(crate) fn start_as(job: u64, arg: u64) -> Result<Hand, Detail> {
+        let (proc, ch) = launch_image_in(IMAGE.load(Ordering::Relaxed), arg, job)?;
         Ok(Hand { proc, ch })
     }
 
+    /// Send the command `cmd` followed by `data` (and a handle) without waiting for the answer.
+    pub(crate) fn send_data(&self, cmd: u8, data: &[u8], h: Option<u64>) -> Outcome {
+        let mut m = alloc::vec![cmd];
+        m.extend_from_slice(data);
+        let hs = [h.unwrap_or(0)];
+        ok(
+            sys::channel_write(
+                self.ch,
+                m.as_ptr(),
+                m.len(),
+                hs.as_ptr(),
+                usize::from(h.is_some()),
+            ),
+            "send a command",
+        )?;
+        Ok(())
+    }
+
     /// Send a command (`cmd`, `n`, and an optional handle) without waiting for the reply.
-    fn send(&self, cmd: u8, n: u8, h: Option<u64>) -> Outcome {
+    pub(crate) fn send(&self, cmd: u8, n: u8, h: Option<u64>) -> Outcome {
         let m = [cmd, n];
         let hs = [h.unwrap_or(0)];
         ok(
@@ -58,10 +81,15 @@ impl Hand {
     }
 
     fn reply(&self) -> Result<Reply, Detail> {
+        self.reply_within(5000)
+    }
+
+    /// The hand's answer, waiting `ms` for it.
+    pub(crate) fn reply_within(&self, ms: u64) -> Result<Reply, Detail> {
         let r = sys::object_wait(
             self.ch,
             sig::READABLE | sig::PEER_CLOSED,
-            sys::clock_get() + 5000,
+            sys::clock_get() + ms,
         );
         ensure_eq!(r.status, 0, "the hand answered in time");
         let mut b = [0u8; 13];

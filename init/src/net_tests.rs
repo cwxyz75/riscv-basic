@@ -3357,8 +3357,10 @@ pub fn a_stranger_cannot_fill_a_connected_udp_socket() -> Outcome {
                 }
             }
         }
+        // (the stack serves each endpoint's channel in its own time: a call on the strangers' channel is answered only after the stack has taken every send
+        // before it, and the loopback queue is in order, so the peer's datagram sent now is behind every stranger's)
+        c.query(false).map_err(|_| msg_at(line!()))?;
         b.send_to(ME, 7410, b"peer").map_err(|_| msg_at(line!()))?;
-        // (what travels one way through the stack arrives in the order it was sent: the peer's is behind every stranger's)
         let d = a.recv(t(10_000)).map_err(|_| msg_at(line!()))?;
         ensure_eq!(
             &d.payload[..],
@@ -4068,11 +4070,213 @@ pub fn a_listener_waits_for_the_bit_and_nothing_else() -> Outcome {
             held.push(s);
         }
         ensure_eq!(seen.len(), N, "every queued connection was accepted once");
+        ensure_eq!(
+            l.accept_calls() as usize,
+            N,
+            "one call for each connection: the bit is looked at first, and a call is made only when it is up and nobody else takes the connection"
+        );
         ensure!(!l.is_waiting(), "the bit is down when the queue is empty");
         ensure!(
             matches!(l.try_accept(), Err(rt::net::NetError::WouldBlock)),
             "and nothing more waits"
         );
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SKT2: four processes block on one listener (each holds a duplicate of its channel) while a client makes 1,000 connections in waves of 50, each writing its own
+/// number. Every connection is accepted once and none is lost: the four processes' counts add up to 1,000 and their sums of the numbers to the sum of 0 to 999. One
+/// arrival raises a bit that every blocked process sees (the recorded exception to "no wake-all"), so a later one may make a pair and be told `NONE_WAITING`:
+/// the calls made are at most four for each connection.
+pub fn four_processes_accept_from_one_listener_and_lose_none() -> Outcome {
+    const N: u32 = 1000;
+    const WAVE: u32 = 50;
+    const ROUND: u32 = 200;
+    const PROCS: usize = 4;
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        let l = net
+            .listen_stream_with(8103, N as usize, 0, (4096, 4096), t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let mut hands = Vec::new();
+        for _ in 0..PROCS {
+            let h = stream_proto::Hand::start_as(0, 174)?;
+            let dup = ok(
+                sys::handle_duplicate(l.channel(), rt::abi::rights::Rights::SAME.0),
+                "duplicate the listener's channel",
+            )?
+            .a1 as u64;
+            h.send_data(b'L', &l.port.to_le_bytes(), Some(dup))?;
+            ensure_eq!(h.reply_within(5000)?.status, 0, "the holder was made");
+            hands.push(h);
+        }
+        // Five rounds of 200 connections: in each the four processes accept until 1.5 s pass with nothing to accept, while this process keeps its clients open
+        // (a client that closes the moment it has written is another matter: its connection was seen reset in the queue before anyone accepted it, under
+        // this load; the clients here close after the accepters have taken everything).
+        let (mut count, mut sum) = (0u32, 0u32);
+        let mut calls = 0i64;
+        let mut taken = [0u8; 128];
+        for round in 0..N / ROUND {
+            for h in &hands {
+                h.send_data(b'R', &1500u16.to_le_bytes(), None)?;
+            }
+            let mut clients = Vec::new();
+            let mut next = round * ROUND;
+            while next < (round + 1) * ROUND {
+                let mut wave = Vec::new();
+                for _ in 0..WAVE {
+                    let p = net
+                        .begin_connect([10, 0, 2, 15], 8103, 0, 4096, 4096, t(30_000))
+                        .map_err(|e| detail(&alloc::format!("begin_connect {e:?}")))?;
+                    wave.push((next, p));
+                    next += 1;
+                }
+                for (id, p) in &wave {
+                    p.finish_connect(t(30_000))
+                        .map_err(|e| detail(&alloc::format!("connection {id}: {e:?}")))?;
+                    p.write_all(&id.to_le_bytes(), t(30_000))
+                        .map_err(|e| detail(&alloc::format!("connection {id}: write {e:?}")))?;
+                }
+                clients.extend(wave);
+            }
+            calls = 0;
+            for (i, h) in hands.iter().enumerate() {
+                let rep = h.reply_within(60_000)?;
+                println!(
+                    "four accepters: round {round}: process {i} took {} connections, {} calls so far",
+                    rep.a & 0xffff,
+                    rep.status
+                );
+                ensure_eq!(rep.a >> 16, 0, "every connection taken was read");
+                count += rep.a & 0xffff;
+                calls += i64::from(rep.status);
+                sum = sum.wrapping_add(rep.c);
+                // (the numbers it took, as a bit for each: what is missing at the end is named)
+                let w = sys::object_wait(h.ch, sig::READABLE, t(10_000));
+                ensure_eq!(w.status, 0, "the holder's list of numbers");
+                let mut b = [0u8; 129];
+                let r = sys::channel_read(h.ch, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+                ensure_eq!((r.status, r.a1), (0, 129), "the list is 129 bytes");
+                for (k, byte) in b[1..].iter().enumerate() {
+                    taken[k] |= *byte;
+                }
+            }
+            drop(clients);
+        }
+        let missing: Vec<u32> = (0..N)
+            .filter(|&n| taken[n as usize / 8] & (1 << (n % 8)) == 0)
+            .collect();
+        println!("four accepters: missing {missing:?}");
+        ensure_eq!(count, N, "every connection was accepted, and none twice");
+        ensure_eq!(
+            sum,
+            (0..N).fold(0u32, |a, b| a.wrapping_add(b)),
+            "each connection was served once: the numbers add up"
+        );
+        ensure!(
+            calls <= 4 * i64::from(N),
+            "at most four calls for each connection"
+        );
+        for h in hands {
+            h.finish();
+        }
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SKT2 (OD442 (5)): a connection is matched with an accept whose caller is then found gone (the stack is started with `FAULT=caller-gone`, which takes the first
+/// answer to have found no caller; the call itself was answered, and its halves are closed by the stack). The connection is put back as it was: the bit is up, the
+/// pool's use is what it was before the match (the charges came back in the order that has room for them), and the next accept takes the connection and the data
+/// it had received.
+pub fn an_accepter_that_dies_after_the_match_loses_no_connection() -> Outcome {
+    gone_or_refused(b"caller-gone", 8104, 0)
+}
+
+/// SKT2 (OD442 (1)): an accept the stack refuses (`FAULT=refuse-accept` asks the first match to charge the caller more than any pool holds, so the ledger refuses it
+/// for real) is `NO_BUFFERS`, closes the halves it carried and leaves the connection waiting at the head with the bit up and the pool's use as it was; the next
+/// accept takes the connection and its data.
+pub fn a_refused_accept_leaves_the_connection_waiting() -> Outcome {
+    gone_or_refused(b"refuse-accept", 8105, proto::net::status::NO_BUFFERS)
+}
+
+/// The two tests above: `status` is what the first accept is answered (0: the call was answered and the stack found its caller gone after).
+fn gone_or_refused(fault: &[u8], port: u16, status: i32) -> Outcome {
+    use proto::net as pn;
+    let Some(mut f) = start_full_opts(false, Some(fault))? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        let l = net
+            .listen_stream(port, 4, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let lch = l.channel();
+        let c = net
+            .connect_stream([10, 0, 2, 15], port, 0, 0, 0, t(5000))
+            .map_err(|_| msg_at(line!()))?;
+        c.write_all(b"hello", t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            sys::object_wait(lch, pn::LISTENER_WAITING, t(5000)).status,
+            0,
+            "the connection waits"
+        );
+        // (what the data and its acknowledgement hold has settled, and the figure is read once before to settle the stack's own answer to the question)
+        let _ = netd_counter(&mut cfg, pn::netd_stat::POOL_USED)?;
+        nap(300)?;
+        let before = netd_counter(&mut cfg, pn::netd_stat::POOL_USED)?;
+        let (c1, s1, got, _) = accept_by_hand(lch)?;
+        ensure_eq!(got, status, "the first accept's answer");
+        for h in [c1, s1] {
+            ensure_eq!(
+                sys::object_wait(h, sig::PEER_CLOSED, t(3000)).status,
+                0,
+                "the halves the call carried are closed by the stack"
+            );
+            sys::handle_close(h);
+        }
+        ensure_eq!(
+            sys::object_wait(lch, pn::LISTENER_WAITING, t(5000)).status,
+            0,
+            "the bit is up: the connection still waits"
+        );
+        nap(300)?;
+        let after = netd_counter(&mut cfg, pn::netd_stat::POOL_USED)?;
+        println!("pool use before the match {before}, after the put-back {after}");
+        ensure_eq!(
+            after,
+            before,
+            "the pool's use is what it was before the match"
+        );
+        let s = l.accept(t(5000)).map_err(|_| msg_at(line!()))?;
+        let mut buf = [0u8; 5];
+        let mut n = 0;
+        while n < 5 {
+            n += s
+                .read(&mut buf[n..], t(5000))
+                .map_err(|_| msg_at(line!()))?;
+        }
+        ensure_eq!(
+            &buf,
+            b"hello",
+            "the next accept took the connection and its data"
+        );
+        ensure!(!l.is_waiting(), "and the bit is down after it");
         Ok(())
     })();
     f.close();

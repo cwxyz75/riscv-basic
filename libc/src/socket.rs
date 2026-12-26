@@ -746,23 +746,67 @@ pub struct RecvInfo {
     pub truncated: bool,
 }
 
-/// Copy `src` over the segments `iov`: how many bytes went (the segments' room or `src`, whichever is less).
-///
-/// # Safety
-/// The segments are the caller's memory (a bad address faults the program, as a `memcpy` into a bad buffer does).
-unsafe fn scatter(src: &[u8], iov: &[[u64; 2]]) -> usize {
-    let mut done = 0;
-    for v in iov {
-        if done == src.len() {
-            break;
-        }
-        let n = (v[1] as usize).min(src.len() - done);
-        if n > 0 {
-            core::ptr::copy_nonoverlapping(src[done..].as_ptr(), v[0] as *mut u8, n);
-            done += n;
-        }
+/// Copy `src` over the segments `iov`, by the kernel (a private socket pair: written whole at one end, read into the segments from the other), so that a bad address is
+/// `EFAULT` and not a fault of the program, as Linux has it. How many bytes went: the segments' room or `src`, whichever is less.
+fn scatter(src: &[u8], iov: &[[u64; 2]]) -> Result<usize, c_int> {
+    use rt::abi::status::Status;
+    let Some(room) = crate::sig::iov_total(iov) else {
+        return Err(EINVAL);
+    };
+    let n = src.len().min(room);
+    if n == 0 {
+        return Ok(0);
     }
-    done
+    let c = rt::sys::socket_create();
+    if c.status != 0 {
+        return Err(ENOMEM);
+    }
+    let (w, r) = (c.a1 as u64, c.a2 as u64);
+    let out = (|| {
+        let wr = rt::sys::socket_write(w, src.as_ptr(), n);
+        if wr.status != 0 || wr.a1 != n {
+            return Err(ENOMEM);
+        }
+        let got = rt::sys::socket_xferv(r, false, iov, 0);
+        match Status::from_code(got.status) {
+            Some(Status::Ok) => Ok(got.a1.min(n)),
+            Some(Status::InvalidArgs) => Err(EFAULT),
+            _ => Err(5),
+        }
+    })();
+    rt::sys::handle_close(w);
+    rt::sys::handle_close(r);
+    out
+}
+
+/// The segments `iov` joined into `out`, by the kernel (as [`scatter`]): `EFAULT` for a bad address. `out` is as long as the segments' sum.
+fn gather(iov: &[[u64; 2]], out: &mut [u8]) -> Result<(), c_int> {
+    use rt::abi::status::Status;
+    if out.is_empty() {
+        return Ok(());
+    }
+    let c = rt::sys::socket_create();
+    if c.status != 0 {
+        return Err(ENOMEM);
+    }
+    let (w, r) = (c.a1 as u64, c.a2 as u64);
+    let res = (|| {
+        let put = rt::sys::socket_xferv(w, true, iov, 0);
+        match Status::from_code(put.status) {
+            Some(Status::Ok) if put.a1 == out.len() => {}
+            Some(Status::InvalidArgs) => return Err(EFAULT),
+            _ => return Err(5),
+        }
+        let got = rt::sys::socket_read(r, out.as_mut_ptr(), out.len());
+        if got.status == 0 && got.a1 == out.len() {
+            Ok(())
+        } else {
+            Err(5)
+        }
+    })();
+    rt::sys::handle_close(w);
+    rt::sys::handle_close(r);
+    res
 }
 
 /// The pending error of a datagram endpoint, taken: `ECONNREFUSED` if a port unreachable came back from its peer, once for every holder (the stack takes
@@ -897,8 +941,10 @@ pub fn sock_recvv(
             match u.try_recv_into(&mut dg, fl.peek) {
                 Ok(d) => {
                     let have = d.len.min(dg.len());
-                    // SAFETY: the segments are the caller's buffers.
-                    let n = unsafe { scatter(&dg[..have], iov) };
+                    let n = match scatter(&dg[..have], iov) {
+                        Ok(n) => n,
+                        Err(e) => return failn(e),
+                    };
                     let truncated = d.len > n;
                     if let Some(i) = info.as_deref_mut() {
                         i.from = Some((d.src, d.port));
@@ -1053,20 +1099,8 @@ pub fn sock_sendv(
             }
             // (a datagram is one message: the segments are joined, and the sum is at most UDP_MAX)
             let mut joined = [0u8; proto::net::limits::UDP_MAX];
-            let mut at = 0;
-            for v in iov {
-                let n = v[1] as usize;
-                if n > 0 {
-                    // SAFETY: the segments are the caller's buffers.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            v[0] as *const u8,
-                            joined[at..].as_mut_ptr(),
-                            n,
-                        )
-                    };
-                    at += n;
-                }
+            if let Err(e) = gather(iov, &mut joined[..total]) {
+                return failn(e);
             }
             match u.send_to(a, p, &joined[..total]) {
                 Ok(()) => total as isize,
@@ -1369,7 +1403,11 @@ pub unsafe extern "C" fn getpeername(fd: c_int, addr: *mut c_void, len: *mut u32
     };
     let a = match sock.endpoint().as_deref() {
         Some(Ep::Stream(st)) => st.remote(),
-        Some(Ep::Udp(_)) => sock.tx.lock().peer,
+        // (the stack's record, not this process's copy: a descriptor shared across a `fork` may have been connected elsewhere since)
+        Some(Ep::Udp(u)) => match u.query(false) {
+            Ok(q) if q.remote != ([0; 4], 0) => Some(q.remote),
+            _ => None,
+        },
         _ => None,
     };
     match a {

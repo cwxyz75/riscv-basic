@@ -76161,6 +76161,18 @@ pub fn app_main() -> i32 {
             net_tests::an_edge_triggered_listener_hears_every_arrival,
         ),
         (
+            "four_processes_accept_from_one_listener_and_lose_none",
+            net_tests::four_processes_accept_from_one_listener_and_lose_none,
+        ),
+        (
+            "an_accepter_that_dies_after_the_match_loses_no_connection",
+            net_tests::an_accepter_that_dies_after_the_match_loses_no_connection,
+        ),
+        (
+            "a_refused_accept_leaves_the_connection_waiting",
+            net_tests::a_refused_accept_leaves_the_connection_waiting,
+        ),
+        (
             "net_static_config_and_ping_the_gateway",
             net_tests::net_static_config_and_ping_the_gateway,
         ),
@@ -77228,6 +77240,9 @@ pub fn app_main() -> i32 {
                 "a_fin_raised_after_the_shutdown_is_taken_for_a_reset",
                 "a_listener_waits_for_the_bit_and_nothing_else",
                 "an_edge_triggered_listener_hears_every_arrival",
+                "four_processes_accept_from_one_listener_and_lose_none",
+                "an_accepter_that_dies_after_the_match_loses_no_connection",
+                "a_refused_accept_leaves_the_connection_waiting",
                 "a_lingering_close_after_a_clean_finish_does_not_wait",
                 "a_reset_after_the_fin_leaves_the_bytes_and_then_the_reset",
                 "a_signal_ends_a_blocked_recv_accept_and_connect_with_eintr",

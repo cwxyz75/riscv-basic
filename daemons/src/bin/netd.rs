@@ -392,6 +392,10 @@ struct Netd {
     fault_crash: bool,
     /// The negative control of SKT1's order rule (`FAULT=late-fin`): the bit FIN is raised only after the socket is shut, with a gap a reader can win.
     fault_late_fin: bool,
+    /// Negative controls of SKT2 (`FAULT=refuse-accept`, `FAULT=caller-gone`), each for the first `Accept` only: the first is charged more than any pool holds, so the ledger
+    /// refuses it for real; the answer to the first is taken to have found its caller gone, so the put-back runs for real.
+    fault_refuse_accept: bool,
+    fault_caller_gone: bool,
 }
 
 /// Tell the client the peer's FIN (the bit), then end its byte stream (the shutdown): in that order, so that a reader that sees the end sees the bit
@@ -1629,7 +1633,11 @@ impl Netd {
             &mut self.pressure,
             conn,
             account,
-            CONN_BYTES,
+            if core::mem::take(&mut self.fault_refuse_accept) {
+                1 << 40
+            } else {
+                CONN_BYTES
+            },
         ) {
             Ok(m) => m,
             Err(why) => {
@@ -1685,10 +1693,15 @@ impl Netd {
         }
         // The answer is written now, not kept back with the pass's other replies: whether the call was still there to hear it decides whether the connection is
         // the caller's or still the queue's, and no data is moved into the carried socket before this is known (OD442 (5)).
-        match self
+        let delivered = self
             .core
-            .reply_now(rq, pn::encode_ep_reply(pn::status::OK, &body))
-        {
+            .reply_now(rq, pn::encode_ep_reply(pn::status::OK, &body));
+        let delivered = if core::mem::take(&mut self.fault_caller_gone) {
+            service::Delivered::CallerGone
+        } else {
+            delivered
+        };
+        match delivered {
             service::Delivered::Yes => {}
             // The caller has gone, or the answer was refused: nothing was matched. The halves the call carried are closed, the charges go back, and the
             // connection is at the head of the queue, as it was, with its bit up: the next `Accept` takes it.
@@ -2687,6 +2700,8 @@ pub fn app_main() -> i32 {
         fault_no_doorbell: env.var(b"FAULT") == Some(&b"no-doorbell"[..]),
         fault_crash: env.var(b"FAULT") == Some(&b"crash-on-magic"[..]),
         fault_late_fin: env.var(b"FAULT") == Some(&b"late-fin"[..]),
+        fault_refuse_accept: env.var(b"FAULT") == Some(&b"refuse-accept"[..]),
+        fault_caller_gone: env.var(b"FAULT") == Some(&b"caller-gone"[..]),
     };
     d.net.set_tcp_limits(netcore::TcpLimits {
         max_orphans: usize::try_from(budget.max_orphans).unwrap_or(usize::MAX),
