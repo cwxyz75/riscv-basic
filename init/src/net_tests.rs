@@ -2042,7 +2042,7 @@ pub fn net_streams_over_loopback() -> Outcome {
         drop((c, s));
         // ---- abort: the peer sees a reset, never a clean end
         let (mut c, s, _l2) = pair(&mut net, 7001)?;
-        c.abort();
+        c.abort().map_err(|_| msg_at(line!()))?;
         ensure_eq!(
             s.read(&mut one, t(5000)).err(),
             Some(Stack(proto::net::status::CONN_RESET)),
@@ -2106,7 +2106,7 @@ pub fn a_net_call_with_no_deadline_waits_for_the_stack() -> Outcome {
         let r = s.write_all(b"late", u64::MAX);
         if r.is_err() {
             // (the reader must not wait for ever for data that will not come: its read ends with the stream)
-            s.abort();
+            let _ = s.abort();
         }
         sys::thread_exit(i32::from(r.is_err()))
     }
@@ -2872,7 +2872,7 @@ pub fn net_tcp_churn() -> Outcome {
                     drop(c);
                 }
                 2 => {
-                    c.abort();
+                    c.abort().map_err(|_| msg_at(line!()))?;
                     drop((c, s));
                 }
                 _ => {
@@ -2927,7 +2927,7 @@ pub fn net_tcp_churn() -> Outcome {
                     1 => drop(s),
                     2 => {
                         let c = c;
-                        c.abort();
+                        c.abort().map_err(|_| msg_at(line!()))?;
                     }
                     _ => {}
                 }
@@ -4264,7 +4264,7 @@ pub fn net_accept_is_a_call_and_the_bit_says_when() -> Outcome {
             0,
             "the socket of a Connect repeated while Connecting is closed"
         );
-        raw_request(pch, &pn::encode_abort(), &[])?;
+        pending.abort().map_err(|_| msg_at(line!()))?;
         ensure_eq!(
             pending.finish_connect(t(5000)).is_err(),
             true,
@@ -5157,7 +5157,7 @@ pub fn two_threads_and_two_handles_see_one_reset() -> Outcome {
             "the reader is blocked, with nothing to read"
         );
         ensure!(!c.was_reset(), "no reset yet");
-        s.abort();
+        s.abort().map_err(|_| msg_at(line!()))?;
         let w = sys::object_wait(th, sig::TERMINATED, t(5000));
         ensure_eq!(w.status, 0, "the blocked reader ended");
         ensure_eq!(
@@ -5708,7 +5708,7 @@ pub fn a_reset_after_the_fin_leaves_the_bytes_and_a_clean_end() -> Outcome {
             0,
             "the FIN arrives after the bytes"
         );
-        s.abort();
+        s.abort().map_err(|_| msg_at(line!()))?;
         ensure_eq!(
             sys::object_wait(c.socket(), proto::net::bits::RESET, t(5000)).status,
             0,
@@ -5718,6 +5718,97 @@ pub fn a_reset_after_the_fin_leaves_the_bytes_and_a_clean_end() -> Outcome {
         ensure_eq!(got, 100, "every byte before the FIN is read");
         ensure!(clean, "and then a clean end of the stream, not an error");
         ensure!(c.was_reset(), "the RESET bit is up");
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SC1 (S9-SPEC 8.2, amendment 2026-12-26 (seventh)): `SetOption` and `Abort` are calls answered at once with the stack's status, so `set_option` returns the
+/// stack's refusal (it was `Ok` for an option the stack never took), a call that returned was applied (`Query` shows it), and `Abort` answers `OK`.
+pub fn net_a_stream_option_the_stack_refuses_fails() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        let (c, _s, _l) = pair(&mut net, 7401)?;
+        let refused = Some(Stack(proto::net::status::BAD_REQUEST));
+        ensure_eq!(
+            c.set_option(99, 1).err(),
+            refused,
+            "an option the stack does not keep"
+        );
+        ensure_eq!(
+            c.set_option(proto::net::option::NODELAY, 2).err(),
+            refused,
+            "a value the stack refuses"
+        );
+        ensure_eq!(
+            c.set_option(proto::net::option::SND_BUF, 1).err(),
+            refused,
+            "a buffer size below the least"
+        );
+        ensure!(
+            !c.query(false).map_err(|_| msg_at(line!()))?.linger_abort,
+            "a refused option is not set"
+        );
+        // (a call that returned was applied: the next call sees it)
+        c.set_option(proto::net::option::LINGER_ABORT, 1)
+            .map_err(|_| msg_at(line!()))?;
+        ensure!(
+            c.query(false).map_err(|_| msg_at(line!()))?.linger_abort,
+            "LINGER_ABORT is in force when its call returns"
+        );
+        c.set_option(proto::net::option::NODELAY, 1)
+            .map_err(|_| msg_at(line!()))?;
+        ensure!(
+            c.query(false).map_err(|_| msg_at(line!()))?.nodelay,
+            "NODELAY is in force when its call returns"
+        );
+        c.abort().map_err(|_| msg_at(line!()))?;
+        c.abort().map_err(|_| msg_at(line!()))?; // idempotent
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SC1: `SO_LINGER {1,0}` is a reset at the peer whatever is queued on the endpoint channel: the option was applied by its call, and netd no longer serves the
+/// channel's queue before it chooses between a FIN and an RST. The channel is filled to its capacity with messages the stack has not read before the last
+/// close.
+pub fn net_a_linger_reset_needs_no_drain_of_the_endpoint_channel() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        let (c, s, _l) = pair(&mut net, 7402)?;
+        c.set_option(proto::net::option::LINGER_ABORT, 1)
+            .map_err(|_| msg_at(line!()))?;
+        // (plain messages, not calls: the stack reads each and answers none. Filled until a write is refused for room, which a stack that reads one at a
+        // time cannot keep up with)
+        let q = proto::net::encode_query(false);
+        let mut full = false;
+        for _ in 0..200_000 {
+            let w = sys::channel_write(c.channel(), q.as_ptr(), q.len(), core::ptr::null(), 0);
+            if st(w) == Some(S::ShouldWait) {
+                full = true;
+                break;
+            }
+            ensure_eq!(st(w), Some(S::Ok), "a write to the endpoint channel");
+        }
+        ensure!(full, "the endpoint channel was filled");
+        drop(c);
+        let (_, clean) = read_to_the_end(&s, t(5000))?;
+        ensure!(!clean, "the peer sees a reset, not a clean end");
         Ok(())
     })();
     f.close();

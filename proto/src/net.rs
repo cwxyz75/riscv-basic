@@ -698,31 +698,29 @@ pub enum EpRequest<'a> {
         snd_buf: u32,
         rcv_buf: u32,
     },
+    /// A call on a stream endpoint, answered at once with a status (`OK`: the connection has been reset; idempotent). The stack has applied it when it answers.
     Abort,
-    SetOption {
-        option: u16,
-        value: u32,
-    },
+    /// A call on a stream endpoint, answered at once with a status: `OK` when the option is in force in the stack, `BAD_REQUEST` for an option or a value the
+    /// stack refuses ([`option_valid`]). The stack has applied it when it answers.
+    SetOption { option: u16, value: u32 },
     /// A call on any endpoint channel: answers a [`QueryReply`]. With `take_error` the pending error is taken (read and cleared) in the stack.
-    Query {
-        take_error: bool,
-    },
+    Query { take_error: bool },
     /// A call on a UDP endpoint: connect it to `peer`, or (`None`, `AF_UNSPEC`) disconnect it (NET-SPEC 7.2 as amended on 2026-12-20). The stack then drops
     /// other senders' datagrams. Answered at once (`BAD_REQUEST` from an echo endpoint; on a stream endpoint it is a protocol violation).
-    ConnectUdp {
-        peer: Option<([u8; 4], u16)>,
-    },
+    ConnectUdp { peer: Option<([u8; 4], u16)> },
     /// Raise `bits::DRAINED` once every byte the socket holds has been acknowledged; nothing is shut down. A call, answered `OK` after the stack has cleared a `DRAINED` left by an earlier watch.
     WatchDrain,
     /// A call on a listener's channel, with two handles: the stack's halves of a fresh endpoint channel and a fresh socket pair, which the caller made (and
     /// so pays for). Answered with the two addresses of the connection that waited, or `NONE_WAITING` with the halves closed (SKT2).
-    Accept {
-        snd_buf: u32,
-        rcv_buf: u32,
-    },
+    Accept { snd_buf: u32, rcv_buf: u32 },
 }
 
 /// Stream options for `SetOption`.
+///
+/// **A stream's endpoint channel carries calls and answers and nothing else** (S9-SPEC 8.2, the amendment of 2026-12-26 (seventh)): every request on it
+/// (`Connect`, `Query`, `Abort`, `SetOption`, `WatchDrain`, and `Accept` on a listener's) is a `channel_call` the stack answers with `status i32 | body`
+/// (`encode_ep_reply`), and the stack sends no message of its own on it; what it says on its own goes in bits on the socket. So a call that returned was
+/// applied, and nothing the client sent is still queued behind it.
 pub mod option {
     pub const NODELAY: u16 = 1;
     /// `SO_SNDBUF`, the size as stored (`stored_buf`; 0 the default): kept for `Query`, and used by a `Connect` that carries 0.
@@ -765,6 +763,18 @@ pub fn encode_connect(dst: [u8; 4], port: u16, snd_buf: u32, rcv_buf: u32) -> Ve
 
 pub fn encode_abort() -> Vec<u8> {
     alloc::vec![ep::ABORT, 0, 0, 0]
+}
+
+/// Whether the stack keeps `option` at `value`: `NODELAY` and `LINGER_ABORT` take 0 or 1, a buffer size 0 (the default) or one in `[BUF_MIN, BUF_SET_MAX]` (what
+/// `stored_buf` gives); any other option is unknown. The stack answers `BAD_REQUEST` to a `SetOption` for which this is false.
+pub fn option_valid(option: u16, value: u32) -> bool {
+    match option {
+        option::NODELAY | option::LINGER_ABORT => value <= 1,
+        option::SND_BUF | option::RCV_BUF => {
+            value == 0 || (limits::BUF_MIN..=limits::BUF_SET_MAX).contains(&value)
+        }
+        _ => false,
+    }
 }
 
 /// `SetOption`: `op u8 | pad[3] | option u16 | pad u16 | value u32` (12 bytes).

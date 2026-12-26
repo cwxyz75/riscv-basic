@@ -807,7 +807,7 @@ impl Netd {
             .reply(rq, pn::encode_reply(txid, status, body), None);
     }
 
-    /// The answer to a call on an endpoint channel (`Connect`, `Query`): its status and body, under the call's reply id.
+    /// The answer to a call on an endpoint channel (`Connect`, `Query`, `Abort`, `SetOption`, ...): its status and body, under the call's reply id.
     fn ep_reply(&mut self, rq: Req, status: i32, body: &[u8]) {
         let _ = self.core.reply(rq, pn::encode_ep_reply(status, body), None);
     }
@@ -1482,10 +1482,15 @@ impl Netd {
                 if let Some(id) = self.stream_core(key) {
                     self.net.tcp_abort(id);
                 }
+                // (a call: answered once it is applied, `OK` for a connection that is not up too)
+                self.ep_reply(rq, pn::status::OK, &[]);
                 self.more = true;
             }
             EpRequest::SetOption { option, value } => {
                 close_all(hs);
+                if !pn::option_valid(option, value) {
+                    return self.ep_reply(rq, pn::status::BAD_REQUEST, &[]);
+                }
                 let mut nodelay = None;
                 if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
                     match option {
@@ -1504,6 +1509,7 @@ impl Netd {
                 if let (Some(on), Some(id)) = (nodelay, self.stream_core(key)) {
                     self.net.tcp_set_nodelay(id, on);
                 }
+                self.ep_reply(rq, pn::status::OK, &[]);
             }
             EpRequest::Query { take_error } => {
                 close_all(hs);
@@ -2428,12 +2434,9 @@ impl Netd {
                         break;
                     }
                     Some(Sys::PeerClosed) => {
-                        // the client shut its write side down (or closed): a FIN follows what was written. A client that
-                        // sends Abort on the endpoint channel and then closes its socket (SO_LINGER {1,0}) must be seen
-                        // as a reset, not a FIN: serve whatever is queued on the channel before choosing
-                        while let service::Read::Msg(m, hs, rid) = self.core.read(key) {
-                            self.stream_request(Req { key, rid }, &m, &hs);
-                        }
+                        // the client shut its write side down (or closed): a FIN follows what was written, or an RST if the
+                        // client asked for one. What it asked is in force already: its `SetOption` and `Abort` are calls, and a
+                        // call that returned was applied, so nothing queued on the channel can change the choice
                         // `SO_LINGER` with a zero time (`LINGER_ABORT`): the descriptor's last close is an RST, not a FIN. A close is the
                         // socket's PEER_CLOSED (a `shutdown(SHUT_WR)` is its WRITE_CLOSED, and a FIN as it always was)
                         let aborting = matches!(self.core.conn(key), Some(Conn::Stream(st)) if st.linger_abort)

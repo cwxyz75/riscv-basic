@@ -328,7 +328,7 @@ impl Server {
                                 }
                                 _ => {
                                     // the file cannot be finished: a reset, so the body is never taken for complete
-                                    c.s.abort();
+                                    let _ = c.s.abort();
                                     return Step::Done;
                                 }
                             }
