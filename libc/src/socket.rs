@@ -1854,6 +1854,7 @@ pub fn look(sock: &SockObj, want: i16, edge: bool) -> Result<Look, c_int> {
                 object,
                 mask: sockshim::signals_to_watch(kind, want, local),
             }],
+            marks: None,
         }
     };
     match ep.as_deref() {
@@ -1868,6 +1869,7 @@ pub fn look(sock: &SockObj, want: i16, edge: bool) -> Result<Look, c_int> {
                     object: st.socket(),
                     mask: sockshim::stream_signals_to_watch(want, local, signals),
                 }],
+                marks: None,
             };
         }
         Some(Ep::Listener(l)) => {

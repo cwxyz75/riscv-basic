@@ -602,6 +602,19 @@ fn hot_run<R>(shared: &Shared<KObj>, f: impl FnOnce(&mut View<'_, KObj>, &mut Jo
     f(&mut view, &mut jobs)
 }
 
+/// `hot_run` with the caller's own ledger (a model whose ends are in a job, that the test then reads).
+fn hot_run_with<R>(
+    shared: &Shared<KObj>,
+    mut jobs: Jobs,
+    f: impl FnOnce(&mut View<'_, KObj>, &mut Jobs) -> R,
+) -> R {
+    let timers = TimerSet::new();
+    let mut ans = Answer::new();
+    ans.fit(shared).unwrap();
+    let mut view = View::new(shared, &timers, &mut ans);
+    f(&mut view, &mut jobs)
+}
+
 /// `f` on the full path (`OBJ0`), its answer taken as the kernel takes it at the end of the section.
 fn full_run<R>(reg: &Mutex<kcore::ipc::KOwned>, f: impl FnOnce(&mut Kobjs) -> R) -> R {
     let mut g = reg.lock().unwrap();
@@ -870,18 +883,59 @@ static REPLY_GONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 /// CALL2: a server's reply to a call (`hot::channel_reply`, carrying a handle), the caller's timeout and its kill (each `call_end` on the caller's end, with no
 /// registry lock) race. Whatever the order, the call has exactly one outcome: the reply was **delivered** (staged in the call's record in the take that woke
 /// the caller, which the call's end then freed with its handle) or answered **CALLER_GONE** (the call had ended: nothing staged, the handle closed);
-/// never both, never neither. After the three: the record is gone, the meter is as before the call, no wait is registered, and the handle left the server's
+/// never both, never neither. After the three: the record is gone, the job's IPC bytes are as before the call, no wait is registered, and the handle left the server's
 /// table.
 fn reply_race_model(interrupt: bool) {
-    let Bw {
-        reg,
-        shared,
-        btable: mut ctable,
-        r: a,
-        mut wtable,
-        w: b,
-        ..
-    } = bind_world();
+    // (the ends are made in a job of their own, and every take is given its ledger: since IPK4 what a reply charged lives only there, the job's IPC bytes, and
+    // the registry's meter that used to show a leak is gone)
+    let jobs = Jobs::new();
+    let job = jobs
+        .clone()
+        .create(
+            kcore::job::JobId::ROOT,
+            kcore::job::Limits {
+                ..kcore::job::Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    let used = {
+        let jobs = jobs.clone();
+        move || jobs.usage(job).unwrap().get(kcore::job::Resource::IpcBytes)
+    };
+    let mut owned = kcore::ipc::KOwned::new();
+    owned.cx().obs_enable().unwrap();
+    let mut ctable = HandleTable::new(8);
+    let (a, hb) = {
+        let mut j = jobs.clone();
+        let mut q = kcore::ipc::Quota::new(&mut j, kcore::job::Payer::unpoliced(job));
+        kcore::ipc::channel_create_in(&mut owned.cx(), &mut ctable, &mut q).unwrap()
+    };
+    let mut wtable = HandleTable::new(8);
+    let e = ctable.remove_for_transfer(&mut owned, hb).unwrap();
+    let b = wtable.insert(&mut owned, e.obj, e.rights).unwrap();
+    // (the floors made, as `floored_pair` does)
+    kcore::ipc::channel_write_in(
+        &mut owned.cx(),
+        &mut ctable,
+        a,
+        &[0],
+        &[],
+        &mut jobs.clone(),
+    )
+    .unwrap();
+    kcore::ipc::channel_read_in(&mut owned.cx(), &mut wtable, b, 8, 0, &mut jobs.clone()).unwrap();
+    kcore::ipc::channel_write_in(
+        &mut owned.cx(),
+        &mut wtable,
+        b,
+        &[0],
+        &[],
+        &mut jobs.clone(),
+    )
+    .unwrap();
+    kcore::ipc::channel_read_in(&mut owned.cx(), &mut ctable, a, 8, 0, &mut jobs.clone()).unwrap();
+    let shared = owned.shared().clone();
+    let reg = Arc::new(Mutex::new(owned));
     // (`a` is the caller's end in the caller's table `ctable`; `b` the server's in `wtable`)
     let end = ctable.get(a).unwrap().obj;
     let (id, base, ev, rec) = {
@@ -903,21 +957,24 @@ fn reply_race_model(interrupt: bool) {
             a,
             b"ask",
             &[],
-            &mut Jobs::new(),
+            &mut jobs.clone(),
             Some(start),
         )
         .unwrap();
         // (the server reads the request: only a call that was read is answered)
-        let got = channel_read(&mut g.cx(), &mut wtable, b, 64, 0).unwrap();
+        let got =
+            kcore::ipc::channel_read_in(&mut g.cx(), &mut wtable, b, 64, 0, &mut jobs.clone())
+                .unwrap();
         assert_eq!(got.lent.map(|t| t.id), Some(id));
         let ev = kcore::ipc::event_create(&mut g.cx(), &mut wtable).unwrap();
-        (id, g.cx().queued_bytes_scan(), ev, rec)
+        (id, used(), ev, rec)
     };
     let _ = rec;
     let (s1, s2, s3) = (shared.clone(), shared.clone(), shared.clone());
+    let (jobs_r, jobs_t, jobs_k) = (jobs.clone(), jobs.clone(), jobs.clone());
     let replier = thread::spawn(move || {
         let timers = TimerSet::new();
-        let mut jobs = Jobs::new();
+        let mut jobs = jobs_r;
         let mut ans = Answer::new();
         ans.fit(&s1).unwrap();
         let r = {
@@ -940,7 +997,7 @@ fn reply_race_model(interrupt: bool) {
     // ended; it never withdraws. The kill ends the call, whatever the interrupt did)
     let mut itable = HandleTable::new(8);
     let timeout = thread::spawn(move || {
-        hot_run(&s2, |v, jobs| {
+        hot_run_with(&s2, jobs_t, |v, jobs| {
             if interrupt {
                 kcore::ipc::call_interrupt(
                     v,
@@ -966,7 +1023,9 @@ fn reply_race_model(interrupt: bool) {
         })
     });
     let kill = thread::spawn(move || {
-        hot_run(&s3, |v, jobs| kcore::ipc::call_end(v, end, id, jobs));
+        hot_run_with(&s3, jobs_k, |v, jobs| {
+            kcore::ipc::call_end(v, end, id, jobs)
+        });
     });
     let (r, woke, wtable) = replier.join().unwrap();
     let fate = timeout.join().unwrap();
@@ -1002,11 +1061,7 @@ fn reply_race_model(interrupt: bool) {
         "no wait is registered for the ended call"
     );
     assert_eq!(g.obs_len(), 0, "the caller's wait ended and left its list");
-    assert_eq!(
-        g.queued_bytes_scan(),
-        base,
-        "what the reply charged was given back"
-    );
+    assert_eq!(used(), base, "what the reply charged was given back");
 }
 
 // --- an interrupted call: withdrawn or parked, never both (CALL3) ---
@@ -1111,6 +1166,10 @@ fn withdraw_model(held: bool, unread: kcore::ipc::Unread) {
     let (took, mut wtable) = server.join().unwrap();
     let mut g = reg.lock().unwrap();
     g.obs_audit().unwrap();
+    // (the channels' own books: a request withdrawn from under a read that holds it leaves the end's count of held messages one too many, so a closed peer's
+    // end is never told PEER_CLOSED. The meter this model used to compare, gone with IPK4, was what caught it)
+    audit_bound_index(&g)
+        .unwrap_or_else(|e| panic!("withdrawn, and the server read it: both: {e}"));
     match fate {
         kcore::ipc::Interrupt::Withdrawn => {
             // (a one-section read that began and ended with the message put back before the withdraw is no read: the request was in the queue again)
@@ -1179,6 +1238,8 @@ fn explore(f: impl Fn() + Send + Sync + 'static) {
     {
         let mut b = loom::model::Builder::new();
         b.preemption_bound = Some(2);
+        // (the reply models' ends are in a job: its ledger's atomics are branch points too)
+        b.max_branches = 10_000;
         b.check(f);
     }
     #[cfg(shuttle)]
@@ -1566,10 +1627,17 @@ const UNBIND_SEEDS: &[u64] = &[
     5427382933495152962,
 ];
 
+/// One-schedule seeds of shuttle's random scheduler on which `reply_race_model` ends with the reply **delivered**. The delivered outcome needs the whole reply to
+/// run before the timeout's or the kill's first take of the call's end, and a random walk gets there about once in 1,500 schedules (twelve runs of 3,000 gave 0 to 3
+/// each, and four of the twelve gave none: the coverage assertion below failed one CI run in three), so the seeds are run first, and the assertion holds on every run.
+/// A seed names a schedule of this model over today's code: when a change to the code it runs moves them and the assertion fails, take new seeds (run the model
+/// under `check_random_with_seed(.., seed, 1)` for a range of seeds and keep those that raise `REPLY_DELIVERED`).
+const REPLY_DELIVERED_SEEDS: &[u64] = &[858, 1480, 1998, 2473, 2753, 8795, 8851, 9241];
+
 #[test]
 fn a_reply_races_a_timeout_and_a_kill_with_exactly_one_outcome() {
-    explore(|| reply_race_model(false));
-    // (under shuttle's random schedules both outcomes occur; loom's exhaustive search sees both)
+    explore_seeded(|| reply_race_model(false), REPLY_DELIVERED_SEEDS);
+    // (loom's exhaustive search sees both outcomes; shuttle's random walk finds a delivered reply rarely, so its seeds above are run first)
     assert!(REPLY_DELIVERED.load(std::sync::atomic::Ordering::Relaxed) > 0);
     assert!(REPLY_GONE.load(std::sync::atomic::Ordering::Relaxed) > 0);
 }
