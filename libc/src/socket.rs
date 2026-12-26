@@ -948,7 +948,9 @@ fn scatter(src: &[u8], iov: &[[u64; 2]]) -> Result<usize, c_int> {
         if wr.status != 0 || wr.a1 != n {
             return Err(ENOMEM);
         }
-        let got = rt::sys::socket_xferv(r, false, iov, 0);
+        // (only as many segments as the bytes reach: a vector of more than `SOCKET_IO_MAX` in all is TOO_BIG to the kernel)
+        let window = crate::sig::iov_window(iov, 0, n)?;
+        let got = rt::sys::socket_xferv(r, false, &window[..], 0);
         match Status::from_code(got.status) {
             Some(Status::Ok) => Ok(got.a1.min(n)),
             Some(Status::InvalidArgs) => Err(EFAULT),

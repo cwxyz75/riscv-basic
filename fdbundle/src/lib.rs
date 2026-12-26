@@ -26,8 +26,9 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-/// The version of a message's header.
-pub const VERSION: u16 = 1;
+/// The version of a message's header. 2: the socket record (SKT3) and the unix
+/// record's options (SKT7: time-outs, buffer sizes, reuse) changed layout.
+pub const VERSION: u16 = 2;
 /// The most bytes of a message (`abi::limits::MAX_MSG_BYTES`) and the most handles (`MAX_MSG_HANDLES`).
 pub const MAX_MESSAGE_BYTES: usize = abi::limits::MAX_MSG_BYTES;
 pub const MAX_MESSAGE_HANDLES: usize = abi::limits::MAX_MSG_HANDLES;
