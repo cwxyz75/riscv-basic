@@ -128,6 +128,8 @@ pub struct UnixObj {
     watchers: Mutex<Watchers>,
     ctl: Mutex<()>,
     st: Mutex<Inner>,
+    /// The scratch socket pair of a datagram's copies ([`Scratch`]).
+    scratch: Mutex<Option<Scratch>>,
 }
 
 impl UnixObj {
@@ -144,6 +146,7 @@ impl UnixObj {
             reuse: AtomicBool::new(false),
             watchers: Mutex::new(Watchers::new()),
             ctl: Mutex::new(()),
+            scratch: Mutex::new(None),
             st: Mutex::new(Inner {
                 state,
                 owned,
@@ -229,6 +232,7 @@ impl Drop for UnixObj {
         for &h in g.owned.iter().chain(g.retired.iter()) {
             rt::sys::handle_close(h);
         }
+        Scratch::discard(self.scratch.get_mut());
     }
 }
 
@@ -490,10 +494,19 @@ pub unsafe fn bind(u: &UnixRef, addr: *const c_void, len: u32) -> c_int {
         Err(e) => return fail(e),
     };
     let _ctl = u.ctl.lock();
-    // (a datagram socket that was connected before it was bound may still be bound, as on Linux: it has no name yet)
+    // (a socket that has no name yet may be bound whatever else it is, as on Linux (`unix_bind` looks at the name alone): a datagram socket that was connected, a connected
+    // stream and a sequenced-packet or stream pair's end, which no one can then connect to, as they are not listening. A datagram pair's end is the one kind that is not: it would
+    // have to read two channels, its pair's and the name's)
     let bindable = match &u.st.lock().state {
         State::Fresh => true,
-        State::Msg(m) => u.ty == Ty::Dgram && m.rx == 0 && !m.pair,
+        State::Msg(m) => {
+            if u.ty == Ty::Dgram {
+                m.rx == 0 && !m.pair
+            } else {
+                m.local == Addr::Unnamed
+            }
+        }
+        State::Stream(e) => e.local == Addr::Unnamed,
         _ => false,
     };
     if !bindable {
@@ -544,6 +557,22 @@ fn make_bound(u: &UnixRef, a: &Addr) -> Result<(), c_int> {
     }
     let mut g = u.st.lock();
     g.owned.push(rd);
+    // (a socket that is already connected keeps its connection and takes the name)
+    match &mut g.state {
+        State::Stream(e) => {
+            e.local = a.clone();
+            drop(g);
+            u.changed();
+            return Ok(());
+        }
+        State::Msg(m) if u.ty != Ty::Dgram => {
+            m.local = a.clone();
+            drop(g);
+            u.changed();
+            return Ok(());
+        }
+        _ => {}
+    }
     g.state = if u.ty.is_message() && u.ty == Ty::Dgram {
         // (the peer it was connected to, if it was, stays)
         let (tx, peer) = match &g.state {
@@ -564,6 +593,8 @@ fn make_bound(u: &UnixRef, a: &Addr) -> Result<(), c_int> {
         }
     };
     drop(g);
+    // (a thread that waits in `recv` for the socket to have something to read hears that it has)
+    u.flags.set_aux(crate::descflags::AUX_BOUND);
     u.changed();
     Ok(())
 }
@@ -1288,7 +1319,7 @@ unsafe fn send_to_channel(
     // (the bytes are gathered by the kernel: a bad address is EFAULT, as on Linux)
     let head = msg.len();
     msg.resize(head + total, 0);
-    if let Err(e) = gather(iov, &mut msg[head..]) {
+    if let Err(e) = gather(u, iov, &mut msg[head..]) {
         return failn(e);
     }
     let ms = u.snd_ms.load(Ordering::Relaxed);
@@ -1412,6 +1443,7 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
     let nonblock = flags & MSG_DONTWAIT != 0 || u.nonblocking();
     let ms = u.rcv_ms.load(Ordering::Relaxed);
     let deadline = deadline_of(ms);
+    let mut aux_ok = true;
     loop {
         // (the state is read each time round: another thread may bind or connect the socket meanwhile)
         let st = u.state();
@@ -1436,9 +1468,21 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
             if let Err(e) = u.share() {
                 return failn(e);
             }
-            let items: Vec<(u64, u32)> = u.flags.gate().shut_rd_binding().into_iter().collect();
+            // (looked at again now that the description is shared: a bind that ran before would raise no bit)
+            if !u.state().is_unbound() {
+                continue;
+            }
+            let gate = u.flags.gate();
+            // (the bit is a level: one that is up already, or that rose without this process's copy of the socket changing (another process bound its own), must not end the wait again)
+            let aux = gate
+                .aux_binding(crate::descflags::AUX_BOUND)
+                .filter(|&(ev, bit)| aux_ok && signals_of(ev) & bit == 0);
+            let items: Vec<(u64, u32)> = gate.shut_rd_binding().into_iter().chain(aux).collect();
             if let Err(e) = wait_items(&items, deadline, ms) {
                 return failn(e);
+            }
+            if aux.is_some() && u.state().is_unbound() {
+                aux_ok = false;
             }
             continue;
         }
@@ -1449,7 +1493,7 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
         };
         match take_record(rx, peek) {
             Ok(Some((from, data))) => {
-                let n = match scatter(&data, iov) {
+                let n = match scatter(u, &data, iov) {
                     Ok(n) => n,
                     Err(e) => return failn(e),
                 };
@@ -1895,6 +1939,17 @@ pub(crate) fn from_record(
     Some(u)
 }
 
+impl State {
+    /// A socket with nothing to read from, now or until it is bound.
+    fn is_unbound(&self) -> bool {
+        match self {
+            State::Fresh => true,
+            State::Msg(m) => m.rx == 0,
+            _ => false,
+        }
+    }
+}
+
 impl UnixObj {
     /// Give a connected stream's own reads and writes the description's timeouts.
     fn sync_timeouts(&self) {
@@ -1926,58 +1981,49 @@ impl UnixObj {
     }
 }
 
-/// Write all of `buf` to the socket `w` (a write may take less than it is given: the rest is written again; a queue that has no room is a failure, the scratch
-/// socket of [`scatter`] and [`gather`] being made with room for the whole).
-fn socket_write_all(w: u64, ptr: *const u8, len: usize) -> Result<(), c_int> {
-    use rt::abi::status::Status;
-    let mut done = 0;
-    while done < len {
-        // SAFETY: `ptr` and `len` are the caller's; the kernel checks the address, so a bad one is INVALID_ARGS and not a fault (as `scatter` and `gather` need).
-        let r = rt::sys::socket_write(w, ptr.wrapping_add(done), len - done);
-        match Status::from_code(r.status) {
-            Some(Status::Ok) if r.a1 > 0 => done += r.a1,
-            Some(Status::InvalidArgs) => return Err(EFAULT),
-            _ => return Err(EIO),
+/// The kernel's moving of bytes between the program's buffers and the library's, for a datagram: a **scratch socket pair** of the description (made at the first datagram, closed with
+/// it), so that a buffer that is not the program's memory is `EFAULT` and not a fault of the program, as Linux has it. One `socket_writev` or `socket_readv` moves the segments (the kernel
+/// reads the vector once and checks every segment), so a datagram costs two calls here besides the channel's. The pair is the description's: one thread uses it at a time (the lock is held for
+/// the two calls, which never wait), another thread's datagram of the same socket takes the next turn; sockets are not slowed by one another.
+struct Scratch {
+    w: u64,
+    r: u64,
+}
+
+impl Scratch {
+    /// The pair, made if it is not (room for the largest datagram, and a page for each of its segments: bytes written in small pieces hold a page each).
+    fn pair(slot: &mut Option<Scratch>) -> Result<(u64, u64), c_int> {
+        if let Some(sc) = slot {
+            return Ok((sc.w, sc.r));
+        }
+        let c = rt::sys::socket_create();
+        if c.status != 0 {
+            return Err(ENOMEM);
+        }
+        let (w, r) = (c.a1 as u64, c.a2 as u64);
+        let room = rt::abi::limits::SOCKET_IO_MAX as u64
+            + (rt::abi::socket_vec::IOV_MAX + 1) * rt::abi::limits::SOCKET_PAGE as u64;
+        if rt::sys::socket_set_capacity(r, room).status != 0 {
+            rt::sys::handle_close(w);
+            rt::sys::handle_close(r);
+            return Err(ENOMEM);
+        }
+        *slot = Some(Scratch { w, r });
+        Ok((w, r))
+    }
+
+    /// Give the pair up (it may hold bytes a failed call left): the next datagram makes another.
+    fn discard(slot: &mut Option<Scratch>) {
+        if let Some(sc) = slot.take() {
+            rt::sys::handle_close(sc.w);
+            rt::sys::handle_close(sc.r);
         }
     }
-    Ok(())
 }
 
-/// Read exactly `len` bytes from the socket `r` into `ptr` (a read may return less than is queued: it is read again).
-fn socket_read_all(r: u64, ptr: *mut u8, len: usize) -> Result<(), c_int> {
+/// Copy `src` over the segments `iov` through the description's scratch pair. How many bytes went: the segments' room or `src`, whichever is less.
+fn scatter(u: &UnixRef, src: &[u8], iov: &[[u64; 2]]) -> Result<usize, c_int> {
     use rt::abi::status::Status;
-    let mut done = 0;
-    while done < len {
-        let g = rt::sys::socket_read(r, ptr.wrapping_add(done), len - done);
-        match Status::from_code(g.status) {
-            Some(Status::Ok) if g.a1 > 0 => done += g.a1,
-            Some(Status::InvalidArgs) => return Err(EFAULT),
-            _ => return Err(EIO),
-        }
-    }
-    Ok(())
-}
-
-/// A private socket pair with room in the reader's queue for `n` bytes (a page at least): `(writer, reader)`.
-fn scratch_pair(n: usize) -> Result<(u64, u64), c_int> {
-    let c = rt::sys::socket_create();
-    if c.status != 0 {
-        return Err(ENOMEM);
-    }
-    let (w, r) = (c.a1 as u64, c.a2 as u64);
-    // (a datagram can be larger than the queue's default room)
-    let room = (n as u64).max(rt::abi::limits::SOCKET_PAGE as u64);
-    if rt::sys::socket_set_capacity(r, room).status != 0 {
-        rt::sys::handle_close(w);
-        rt::sys::handle_close(r);
-        return Err(ENOMEM);
-    }
-    Ok((w, r))
-}
-
-/// Copy `src` over the segments `iov`, by the kernel (a private socket pair: written whole at one end, read into the segments from the other), so that a bad address is
-/// `EFAULT` and not a fault of the program, as Linux has it. How many bytes went: the segments' room or `src`, whichever is less.
-fn scatter(src: &[u8], iov: &[[u64; 2]]) -> Result<usize, c_int> {
     let Some(room) = crate::sig::iov_total(iov) else {
         return Err(EINVAL);
     };
@@ -1985,43 +2031,60 @@ fn scatter(src: &[u8], iov: &[[u64; 2]]) -> Result<usize, c_int> {
     if n == 0 {
         return Ok(0);
     }
-    let (w, r) = scratch_pair(n + rt::abi::limits::SOCKET_PAGE)?;
-    let out = (|| {
-        socket_write_all(w, src.as_ptr(), n)?;
-        let mut left = n;
-        for v in iov {
-            let take = (v[1] as usize).min(left);
-            if take > 0 {
-                socket_read_all(r, v[0] as *mut u8, take)?;
-                left -= take;
-            }
-            if left == 0 {
-                break;
-            }
+    let mut slot = u.scratch.lock();
+    let (w, r) = Scratch::pair(&mut slot)?;
+    let wr = rt::sys::socket_write(w, src.as_ptr(), n);
+    if wr.status != 0 || wr.a1 != n {
+        Scratch::discard(&mut slot);
+        return Err(EIO);
+    }
+    // (only as many segments as the bytes reach: a vector of more than `SOCKET_IO_MAX` in all is TOO_BIG to the kernel)
+    let window = match crate::sig::iov_window(iov, 0, n) {
+        Ok(w) => w,
+        Err(e) => {
+            Scratch::discard(&mut slot);
+            return Err(e);
         }
-        Ok(n)
-    })();
-    rt::sys::handle_close(w);
-    rt::sys::handle_close(r);
-    out
+    };
+    let got = rt::sys::socket_xferv(r, false, &window[..], 0);
+    match Status::from_code(got.status) {
+        Some(Status::Ok) if got.a1 >= n => Ok(n),
+        Some(Status::InvalidArgs) => {
+            Scratch::discard(&mut slot);
+            Err(EFAULT)
+        }
+        _ => {
+            Scratch::discard(&mut slot);
+            Err(EIO)
+        }
+    }
 }
 
-/// The segments `iov` joined into `out`, by the kernel (as [`scatter`]): `EFAULT` for a bad address. `out` is as long as the segments' sum.
-fn gather(iov: &[[u64; 2]], out: &mut [u8]) -> Result<(), c_int> {
+/// The segments `iov` joined into `out` through the description's scratch pair: `EFAULT` for a bad address. `out` is as long as the segments' sum.
+fn gather(u: &UnixRef, iov: &[[u64; 2]], out: &mut [u8]) -> Result<(), c_int> {
+    use rt::abi::status::Status;
     if out.is_empty() {
         return Ok(());
     }
-    // (bytes written in small pieces hold a page each: room for a page more than the bytes for each segment)
-    let (w, r) = scratch_pair(out.len() + (iov.len() + 1) * rt::abi::limits::SOCKET_PAGE)?;
-    let res = (|| {
-        for v in iov {
-            if v[1] > 0 {
-                socket_write_all(w, v[0] as *const u8, v[1] as usize)?;
-            }
+    let mut slot = u.scratch.lock();
+    let (w, r) = Scratch::pair(&mut slot)?;
+    let put = rt::sys::socket_xferv(w, true, iov, 0);
+    match Status::from_code(put.status) {
+        Some(Status::Ok) if put.a1 == out.len() => {}
+        Some(Status::InvalidArgs) => {
+            Scratch::discard(&mut slot);
+            return Err(EFAULT);
         }
-        socket_read_all(r, out.as_mut_ptr(), out.len())
-    })();
-    rt::sys::handle_close(w);
-    rt::sys::handle_close(r);
-    res
+        _ => {
+            Scratch::discard(&mut slot);
+            return Err(EIO);
+        }
+    }
+    let got = rt::sys::socket_read(r, out.as_mut_ptr(), out.len());
+    if got.status == 0 && got.a1 == out.len() {
+        Ok(())
+    } else {
+        Scratch::discard(&mut slot);
+        Err(EIO)
+    }
 }

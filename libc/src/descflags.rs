@@ -19,6 +19,9 @@ use waitcore::shared::{self, decode, Cell, Word};
 
 pub use waitcore::shared::{NONBLOCK, SHUT_RD};
 
+/// The event's bit that says an AF_UNIX datagram socket was bound or connected after a thread began to wait for it to have something to read (above the flags' bits).
+pub const AUX_BOUND: u32 = 1 << 26;
+
 /// The event's bit for a flag.
 const fn bit(flag: u32) -> u32 {
     // (`NONBLOCK` is `USER_0`, `SHUT_RD` is `USER_1`)
@@ -169,6 +172,15 @@ impl Shared {
         }
     }
 
+    /// Raise an extra bit of the description event (`aux`, a user bit above the flags), if the description is shared: for a sleeper of another thread or process that waits for
+    /// the description to change (an AF_UNIX datagram socket that was bound while another thread waited in `recv`). Nothing is done while the description is local: such a sleeper
+    /// makes it shared before it waits and looks again after.
+    pub fn set_aux(&self, aux: u32) {
+        if let Word::Shared(ev) = decode(self.0.load(Ordering::SeqCst)) {
+            sys::object_signal(ev, 0, aux);
+        }
+    }
+
     /// `SO_RCVTIMEO` and `SO_SNDTIMEO` of the description, in milliseconds (0: none), for the stream reads and writes that wait. They are this process's own: a
     /// description another process holds has its own copy of them, as the options of a descriptor that crossed `fork` are copies.
     pub fn set_timeouts(&self, rcv_ms: u64, snd_ms: u64) {
@@ -235,6 +247,11 @@ impl Gate {
     /// The flags if they are in the word (the description is local): free. None when the event holds them, which costs an `object_signals`.
     pub fn local_flags(&self) -> Option<u32> {
         (self.ev == 0).then_some(self.local | if self.dontwait { NONBLOCK } else { 0 })
+    }
+
+    /// The binding that ends a sleep when `aux` ([`Shared::set_aux`]) is raised: the event and the bit, if the description is shared.
+    pub fn aux_binding(&self, aux: u32) -> Option<(u64, u32)> {
+        (self.ev != 0).then_some((self.ev, aux))
     }
 
     /// The binding that ends a read's sleep when `SHUT_RD` is made: the event and the signal, if the description is shared.
