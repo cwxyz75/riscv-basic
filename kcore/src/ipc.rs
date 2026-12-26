@@ -2265,6 +2265,35 @@ impl<'a> Quota<'a> {
         reg.give_back(&mut self.tickets);
     }
 
+    /// The charge of one socket end to the payer (T409: the policy, then the count and the kernel bytes), with no slot taken: [`socket_create_split_in`] takes both
+    /// ends' slots once, after both charges.
+    fn pay_end(&mut self, reg: &mut Kobjs) -> Result<(), Status> {
+        let Some(p) = self.payer else { return Ok(()) };
+        payer_covers(p, abi::deny::SOCKET)?;
+        self.jobs
+            .at(|j| j.policy(p.job(), p.kinds()))
+            .map_err(|e| e.status())?;
+        if reg.ledger().is_none() {
+            self.jobs.at(|j| reg.bind_ledger_late(j));
+        }
+        let job = p.job();
+        let r = self
+            .jobs
+            .at(|j| charge_objects(j, job, 1, SOCKET_END_BYTES));
+        if r.is_err() {
+            reg.note_short();
+        }
+        r
+    }
+
+    /// [`Quota::pay_end`] given back, before the end was made.
+    fn unpay_end(&mut self, _reg: &mut Kobjs) {
+        if let Some(job) = self.job() {
+            self.jobs
+                .at(|j| uncharge_objects(j, job, 1, SOCKET_END_BYTES));
+        }
+    }
+
     /// The slots the call still holds (the tests' look).
     pub fn held(&self) -> usize {
         self.tickets.len()
@@ -4836,7 +4865,9 @@ fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
         }
         KObj::Socket(e) => {
             let mut s = e.user;
-            if e.buf.readable() {
+            // (T410: the low-water mark. The stream has ended for this reader when the peer is gone or has shut its write side: what is queued is all there will be)
+            let ended = e.peer_closed || matches!(peer, Some(KObj::Socket(p)) if p.shut);
+            if e.buf.readable_with(ended) {
                 s |= signals::READABLE;
             }
             // (NR8, IPK2: READABLE is what a read can take now: while a read holds the end's pages out another read is told SHOULD_WAIT, so the signal is down,
@@ -4936,6 +4967,48 @@ pub fn socket_create_in(
     q.objects_with(reg, 2, SOCKET_END_BYTES, abi::deny::SOCKET)?;
     let a = new_socket_end(reg, q, &mut data);
     let b = new_socket_end(reg, q, &mut data);
+    socket_join(reg, table, (a, b))
+}
+
+/// A connected pair of socket endpoints whose two ends are charged to **different jobs** (T409): the first end (the first handle) to `q`'s payer, the second to `second`.
+/// Each end's pages are paid for by the job that made *that end* (`PageCharge` uses the receiving end's own job), so the program that reads a queue pays for the
+/// queue it asked for, whoever made the pair. The two admissions are taken in turn, the first end's first, then the two slots together; a refusal of any of them gives
+/// back what the earlier ones took, and nothing is made. QUOTA, ACCESS_DENIED (a creation policy) and NO_MEMORY are as for [`socket_create_in`], of the end that was refused.
+#[allow(clippy::arithmetic_side_effects, clippy::expect_used)] // INVARIANT: live is below MAX_OBJECTS, so + 2 cannot overflow
+pub fn socket_create_split_in(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    q: &mut Quota,
+    second: Payer,
+) -> Result<(Handle, Handle), Status> {
+    create_room(reg, table, 2)?;
+    let mut data: Vec<SockBuf> = Vec::new();
+    data.try_reserve_exact(2).map_err(|_| Status::NoMemory)?;
+    socket_data(&mut data)?;
+    socket_data(&mut data)?;
+    let Some(first) = q.payer else {
+        // (nobody is charged: the tests' convenience, one payer or none)
+        return socket_create_in(reg, table, q);
+    };
+    q.pay_end(reg)?;
+    q.payer = Some(second);
+    if let Err(e) = q.pay_end(reg) {
+        q.payer = Some(first);
+        q.unpay_end(reg);
+        return Err(e);
+    }
+    if let Err(e) = reg.reserve_for(&mut q.tickets, 2) {
+        reg.note_short();
+        q.unpay_end(reg);
+        q.payer = Some(first);
+        q.unpay_end(reg);
+        return Err(e);
+    }
+    q.payer = Some(first);
+    let a = new_socket_end(reg, q, &mut data);
+    q.payer = Some(second);
+    let b = new_socket_end(reg, q, &mut data);
+    q.payer = Some(first);
     socket_join(reg, table, (a, b))
 }
 
@@ -5879,21 +5952,102 @@ pub(crate) fn socket_shutdown_in(
     Ok(())
 }
 
-/// `socket_set_capacity(socket, bytes)` (IPK2): the capacity of this end's own inbound data, rounded up to a whole page. Rights: READ (the reader owns the queue
-/// it is paid for with; SO_RCVBUF's meaning). The errors, in order: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED, INVALID_ARGS (below one page). There is no maximum:
-/// what bounds a queue is the maker's kernel bytes (a write that cannot charge a page is told SHOULD_WAIT), and setting a capacity charges nothing. Lowering it below
-/// what is queued is allowed: nothing is lost and the peer's WRITABLE stays low until the end drains, derived again in the same take.
+/// `socket_set_capacity(socket, bytes, flags)` (IPK2; `flags` T406): the capacity of an inbound queue, rounded up to a whole page. Without flags it is this end's own, and
+/// needs READ (the reader owns the queue it is paid for with; SO_RCVBUF's meaning). With [`abi::socket_capacity_flags::PEER`] it is the **peer's** (the queue this end's
+/// writes fill), and needs WRITE: the right to put bytes there is the right to say how many may wait, as Linux lets either end of a pipe size it. A writer spends the
+/// maker's kernel bytes, not its own, so what it may set is at most `SOCKET_PEER_CAPACITY_MAX` (INVALID_ARGS above), and it needs a peer (PEER_CLOSED). The errors, in
+/// order: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED, INVALID_ARGS (an unknown flag, below one page, a PEER capacity above the maximum), PEER_CLOSED (PEER with no peer).
+/// There is no maximum for an end's own: what bounds a queue is the maker's kernel bytes (a write that cannot charge a page is told SHOULD_WAIT), and setting a
+/// capacity charges nothing. Lowering it below what is queued is allowed: nothing is lost and the peer's WRITABLE stays low until the end drains, derived again in the
+/// same take.
 pub fn socket_set_capacity(
     reg: &mut Kobjs,
     table: &dyn Lookup,
     h: Handle,
     bytes: u64,
+    flags: u64,
 ) -> Result<(), Status> {
-    socket_set_capacity_in(&mut reg.view(), table, h, bytes)
+    socket_set_capacity_in(&mut reg.view(), table, h, bytes, flags)
 }
 
 /// `socket_set_capacity` over a view.
 pub(crate) fn socket_set_capacity_in(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    bytes: u64,
+    flags: u64,
+) -> Result<(), Status> {
+    let theirs = flags & abi::socket_capacity_flags::PEER != 0;
+    let (r, peer) = resolve_in(
+        v.cells(),
+        table,
+        h,
+        Some(abi::info::kind::SOCKET),
+        if theirs { Rights::WRITE } else { Rights::READ },
+        |o, _| match o {
+            KObj::Socket(s) => (s.peer, s.peer_closed),
+            _ => (None, true),
+        },
+    )?;
+    if flags & !abi::socket_capacity_flags::ALL != 0
+        || bytes < PAGE as u64
+        || (theirs && bytes > abi::limits::SOCKET_PEER_CAPACITY_MAX)
+    {
+        return Err(Status::InvalidArgs);
+    }
+    let (peer, closed) = peer;
+    if !theirs {
+        v.with_pair_settled(r.id, peer, |_, s, _| match s.obj.as_mut() {
+            Some(KObj::Socket(s)) => {
+                s.buf.set_capacity(bytes);
+                Settled {
+                    out: (),
+                    changed: true,
+                    asserted: 0,
+                    arrived: None,
+                }
+            }
+            _ => refused(()),
+        });
+        return Ok(());
+    }
+    let Some(peer) = peer.filter(|_| !closed) else {
+        return Err(Status::PeerClosed);
+    };
+    // (the peer's queue, in one take of the pair's locks, as a write to it is: its signals and this end's are derived again together)
+    v.with_pair_settled(peer, Some(r.id), |_, ps, _| match ps.obj.as_mut() {
+        Some(KObj::Socket(p)) if p.peer == Some(r.id) => {
+            p.buf.set_capacity(bytes);
+            Settled {
+                out: true,
+                changed: true,
+                asserted: 0,
+                arrived: None,
+            }
+        }
+        _ => refused(false),
+    })
+    .filter(|&done| done)
+    .map(|_| ())
+    .ok_or(Status::PeerClosed)
+}
+
+/// `socket_set_watermark(socket, bytes)` (T410): this end's low-water mark, `SO_RCVLOWAT`: its READABLE rises only once `bytes` are queued, or the stream has ended,
+/// or the peer's writes can go no further (`SockBuf::readable_with`); `socket_read`'s own rule is unchanged (it takes what is there). Rights: READ (the reader owns
+/// its queue). The errors, in order: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED, INVALID_ARGS (`bytes` is 0). The end's word is derived again in the same take (a mark
+/// that is already reached raises READABLE, one that is not lowers it). No maximum: a mark above what the queue can hold is the same as one that fills it.
+pub fn socket_set_watermark(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    bytes: u64,
+) -> Result<(), Status> {
+    socket_set_watermark_in(&mut reg.view(), table, h, bytes)
+}
+
+/// `socket_set_watermark` over a view.
+pub(crate) fn socket_set_watermark_in(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
     h: Handle,
@@ -5910,12 +6064,13 @@ pub(crate) fn socket_set_capacity_in(
             _ => None,
         },
     )?;
-    if bytes < PAGE as u64 {
+    if bytes == 0 {
         return Err(Status::InvalidArgs);
     }
+    let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
     v.with_pair_settled(r.id, peer, |_, s, _| match s.obj.as_mut() {
         Some(KObj::Socket(s)) => {
-            s.buf.set_capacity(bytes);
+            s.buf.set_watermark(bytes);
             Settled {
                 out: (),
                 changed: true,
@@ -6249,6 +6404,7 @@ pub fn socket_info(reg: &Registry<KObj>, id: ObjId) -> Option<abi::info::SocketI
         let mut rec = abi::info::SocketInfo {
             queued: me.buf.unread() as u64,
             capacity: me.buf.capacity() as u64,
+            watermark: me.buf.watermark() as u64,
             shutdown: if me.shut {
                 abi::info::socket_shutdown::WRITE
             } else {

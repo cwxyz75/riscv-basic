@@ -383,7 +383,7 @@ fn the_socket_topic_counts_every_byte_on_the_host() {
     let i = info(&reg, &t, b);
     assert_eq!((i.read, i.queued, i.written), (got, total - got, total));
     assert_eq!(info(&reg, &t, a).peer_read, got);
-    ipc::socket_set_capacity(&mut reg.cx(), &t, b, 1 << 20).unwrap();
+    ipc::socket_set_capacity(&mut reg.cx(), &t, b, 1 << 20, 0).unwrap();
     assert_eq!(info(&reg, &t, b).capacity, 1 << 20);
 }
 

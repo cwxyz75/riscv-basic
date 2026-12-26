@@ -182,6 +182,7 @@ pub mod opt {
     pub const SO_OOBINLINE: i32 = 10;
     pub const SO_LINGER: i32 = 13;
     pub const SO_REUSEPORT: i32 = 15;
+    pub const SO_RCVLOWAT: i32 = 18;
     pub const SO_RCVTIMEO: i32 = 20;
     pub const SO_SNDTIMEO: i32 = 21;
     pub const TCP_NODELAY: i32 = 1;
@@ -195,6 +196,8 @@ pub enum SetOpt {
     /// Becomes the send or receive buffer size (clamped 4 to 64 KiB) at the next `connect` or `listen`.
     SndBuf(u32),
     RcvBuf(u32),
+    /// `SO_RCVLOWAT` (T410): the receive end's low-water mark in bytes (a value below 1 is 1, as Linux's).
+    RcvLowat(i32),
     /// `SO_RCVTIMEO` / `SO_SNDTIMEO` in milliseconds (0: none).
     RcvTimeoutMs(u64),
     SndTimeoutMs(u64),
@@ -228,6 +231,7 @@ pub fn set_option(level: i32, name: i32, value: &[u8]) -> Result<SetOpt, i32> {
         (SOL_SOCKET, SO_REUSEADDR) => Ok(SetOpt::Accept),
         (SOL_SOCKET, SO_SNDBUF) => Ok(SetOpt::SndBuf(int()?.max(0) as u32)),
         (SOL_SOCKET, SO_RCVBUF) => Ok(SetOpt::RcvBuf(int()?.max(0) as u32)),
+        (SOL_SOCKET, SO_RCVLOWAT) => Ok(SetOpt::RcvLowat(int()?.max(1))),
         (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => {
             // struct timeval { long tv_sec; long tv_usec } on LP64: 16 bytes
             if value.len() < 16 {

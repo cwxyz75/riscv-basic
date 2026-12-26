@@ -22,7 +22,7 @@
 //! The records of a received bundle are not believed where they name this program's own namespace: a directory's path is dropped, and a pidfd's pid and koid are the kernel's answer
 //! for its handle. A blocked receive or send holds the handles and a `Weak` link, not the description, so a `longjmp` out of the wait leaves nothing open.
 //!
-//! **A limit (D32).** A side message is taken whole; when a call's buffer holds only part of its bytes, the rest are kept in this process (`Side::st`), where another holder of the
+//! **A limit (D33).** A side message is taken whole; when a call's buffer holds only part of its bytes, the rest are kept in this process (`Side::st`), where another holder of the
 //! description, or one the socket is passed to, does not see them. A buffer as large as the sender's (at most 32 KiB) never meets it.
 use crate::descflags::{Gate, SHUT_RD};
 use crate::errno;

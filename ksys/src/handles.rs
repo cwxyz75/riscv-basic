@@ -111,6 +111,7 @@ pub fn reads_handles_only(n: usize) -> bool {
         nr::OBJECT_SIGNALS
             | nr::CHANNEL_SET_CAPACITY
             | nr::SOCKET_SET_CAPACITY
+            | nr::SOCKET_SET_WATERMARK
             | nr::OBJECT_SIGNAL
             | nr::OBJECT_SIGNAL_PEER
             | nr::SOCKET_SHUTDOWN

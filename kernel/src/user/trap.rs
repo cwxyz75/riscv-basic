@@ -3077,6 +3077,8 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         | nr::CHANNEL_SET_CAPACITY
         // (IPK2: the same for a socket end, in pages)
         | nr::SOCKET_SET_CAPACITY
+        // (T410: this end's low-water mark: the same shape)
+        | nr::SOCKET_SET_WATERMARK
         | nr::EVENT_CREATE
         | nr::OBJECT_SIGNAL
         | nr::OBJECT_SIGNAL_PEER

@@ -20,7 +20,10 @@
 //!   `room` reaches it (never on a read alone).
 //! * **`charge_refused`**: a write refused for a charge (the job's limit) or for the heap sets it, and a read that gives back a page, or empties the queue,
 //!   clears it: without it a job at its limit with a half-full buffer would see WRITABLE up and SHOULD_WAIT in turn.
-//! * **READABLE** is `queued > 0` and no read holds pages out: a second reader is told SHOULD_WAIT and woken again when the first one commits.
+//! * **READABLE** is `queued > 0` and no read holds pages out: a second reader is told SHOULD_WAIT and woken again when the first one commits. With a **low-water
+//!   mark** (`SO_RCVLOWAT`, T410) it also needs `queued >= watermark`, unless the stream has ended (the caller says: [`SockBuf::readable_with`]) or the peer's writes can
+//!   go no further (`!writable()`: a mark above what the queue can hold, or a queue of tiny pages that is full at fewer bytes, would otherwise leave a reader and a writer
+//!   each waiting for the other). A read is not changed by it: it takes what is there.
 
 use crate::fmap::{FMap, NoMem};
 use abi::limits::{SOCKET_IO_MAX, SOCKET_PAGE};
@@ -438,6 +441,8 @@ pub struct SockBuf {
     spare: Option<Vec<(u64, Page)>>,
     /// The most bytes the end holds (a whole number of pages, at least one).
     capacity: usize,
+    /// The low-water mark in bytes (T410, `SO_RCVLOWAT`): at least 1.
+    watermark: usize,
     charge_refused: bool,
     /// The heap refused a write (a page or a slab to stage with): the end's tail room is no room until a read gives pages back, or a writer would be told SHOULD_WAIT
     /// with WRITABLE up and spin. Cleared with `charge_refused`.
@@ -469,6 +474,7 @@ impl SockBuf {
             claimed: false,
             spare: Some(spare),
             capacity: abi::limits::SOCKET_CAPACITY_DEFAULT,
+            watermark: 1,
             charge_refused: false,
             heap_refused: false,
             need: 1,
@@ -514,6 +520,28 @@ impl SockBuf {
     /// A read can take bytes now: the signal READABLE.
     pub fn readable(&self) -> bool {
         self.queued > 0 && !self.reading
+    }
+
+    /// READABLE with the low-water mark (T410): a read can take bytes now **and** the mark is reached, the stream has `ended` (the peer is gone or shut its write side: no more
+    /// bytes will come, so what is queued is all there will be), or the peer's writes can go no further (`!writable()`).
+    pub fn readable_with(&self, ended: bool) -> bool {
+        // (the negative control `fault-socket-watermark-strict`: the mark is passed, not reached)
+        let reached = if cfg!(feature = "fault-socket-watermark-strict") {
+            self.queued > self.watermark
+        } else {
+            self.queued >= self.watermark
+        };
+        self.readable() && (reached || ended || !self.writable())
+    }
+
+    /// The low-water mark in bytes (1 until set).
+    pub fn watermark(&self) -> usize {
+        self.watermark
+    }
+
+    /// Set the low-water mark (at least 1; the caller refuses 0).
+    pub fn set_watermark(&mut self, bytes: usize) {
+        self.watermark = bytes.max(1);
     }
 
     /// The capacity in bytes.

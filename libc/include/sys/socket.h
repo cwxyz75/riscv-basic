@@ -24,6 +24,7 @@ typedef unsigned short sa_family_t;
 #define SO_BROADCAST 6
 #define SO_SNDBUF 7
 #define SO_RCVBUF 8
+#define SO_RCVLOWAT 18
 #define SO_KEEPALIVE 9
 #define SO_OOBINLINE 10
 #define SO_LINGER 13
