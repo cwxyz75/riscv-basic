@@ -250,6 +250,12 @@ static void datagram_test(void) {
     CHECK((m.msg_flags & MSG_TRUNC) != 0, "and says the datagram was cut (MSG_TRUNC in msg_flags)");
     CHECK(m.msg_namelen == sizeof from && from.sin_family == AF_INET && from.sin_port == aa.sin_port, "its source is the sender's port");
     CHECK(nread(b) == 13, "a peek takes nothing");
+    errno = 0;
+    CHECK(recv(b, (void *)1, 4, MSG_PEEK) < 0 && errno == EFAULT, "a bad buffer is EFAULT for a datagram receive, not a fault of the program");
+    CHECK(nread(b) == 13, "and a peek that failed took nothing");
+    errno = 0;
+    CHECK(sendto(a, (void *)1, 4, 0, (struct sockaddr *)&ba, sizeof ba) < 0 && errno == EFAULT, "a bad buffer is EFAULT for a datagram send");
+    CHECK(nread(b) == 13, "and nothing was sent");
 #if defined(__linux__) || !defined(STANDALONE)
     memset(got, 0, sizeof got);
     n = recv(b, got, 4, MSG_PEEK | MSG_TRUNC);
@@ -350,6 +356,8 @@ static void tcp_test(void) {
 
 /* ---- SO_RCVBUF: a receiver that asked for a large buffer holds more than 64 KiB it has not read ---- */
 
+#define SEND_LIMIT 600000
+
 static void rcvbuf_test(void) {
     int l = bound_to(SOCK_STREAM, RCVBUF_PORT);
     struct sockaddr_in sa = loopback(RCVBUF_PORT);
@@ -366,17 +374,27 @@ static void rcvbuf_test(void) {
     static char block[16384];
     memset(block, 'r', sizeof block);
     long sent = 0;
-    /* the sender writes as much as the path takes, with the receiver not reading: twice, with a pause between, for what the first round left in the sender's buffers */
-    for (int round = 0; round < 2; round++) {
-        while (sent < 300000) {
+    /* the sender writes as much as the path takes, with the receiver not reading, until nothing moves for a second (the path is slow on the OS: a stream's bytes cross the stack in pieces) */
+    int queued = 0, still = 0;
+    for (int i = 0; i < 120 && still < 4; i++) {
+        long before = sent;
+        while (sent < SEND_LIMIT) {
             ssize_t n = write(s, block, sizeof block);
             if (n <= 0) break;
             sent += n;
         }
-        msleep(500);
+        msleep(250);
+        int q = nread(c);
+        still = (q == queued && sent == before) ? still + 1 : 0;
+        queued = q;
     }
-    int queued = nread(c);
     CHECK(sent > 65536 && queued > 65536 && queued <= sent, "with no reader, a receiver that asked for a large buffer holds more than 64 KiB");
+#ifndef STANDALONE
+    /* on the OS the receiver's own end is sized by the program (the reported 400,000), not the 64 KiB of a default end: it holds more than four times that */
+    CHECK(queued > 262144, "the receiver's end of the connection is as large as it asked for");
+#else
+    printf("ok: the receiver's end of the connection is as large as it asked for\n");
+#endif
     long total = 0;
     char buf[16384];
     ssize_t k;
@@ -385,7 +403,7 @@ static void rcvbuf_test(void) {
         if (k > 0) total += k;
         else msleep(20);
         if (total < sent) {
-            ssize_t n = sent < 300000 ? write(s, block, sizeof block) : -1;
+            ssize_t n = sent < SEND_LIMIT ? write(s, block, sizeof block) : -1;
             if (n > 0) sent += n;
         }
     }

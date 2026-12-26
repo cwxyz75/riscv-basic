@@ -1,4 +1,4 @@
-/* SKT4: throughput of a pipe and of a TCP stream over loopback, with the default buffers and with large ones (`ctest iobench`; not part of the suite: it prints figures, and
+/* SKT4: throughput of a pipe and of a TCP stream over loopback, with the default buffers and with large ones: SO_RCVBUF 64 KiB, 212,992 and 1 MiB (netd clamps what it keeps to 212,992; the program's own end is as large as the reported figure) (`ctest iobench`; not part of the suite: it prints figures, and
  * asserts nothing). A pipe is 64 KiB or, with `F_SETPIPE_SZ`, 1 MiB; a stream's receiver has the default or `SO_RCVBUF` at its largest (212,992, doubled by `getsockopt`).
  * The program is the same before and after SKT4 (`F_SETPIPE_SZ` is `n/a` where it is refused). Lines: `iobench: <what> <bytes per second>`. */
 #ifndef _GNU_SOURCE
@@ -112,7 +112,9 @@ int iobench_test(int argc, char **argv) {
     pipe_bench(0);
     pipe_bench(1 << 20);
     tcp_bench(0);
+    tcp_bench(65536);
     tcp_bench(212992);
+    tcp_bench(1 << 20);
     return 0;
 }
 
