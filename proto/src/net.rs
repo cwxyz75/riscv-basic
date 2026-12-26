@@ -244,6 +244,13 @@ impl HeldSocks {
     }
 }
 
+/// Is a passed socket's `shutdown` word (the SOCKET topic's [`abi::info::socket_shutdown`] bits) one the stack may serve (S9-SPEC 8.3, OD464)? A pair made to carry rights
+/// (`socket_shutdown::RIGHTS`) is refused, so the stack never meets a rights record: a read of a socket that holds one would deliver or close a handle the stack did not ask for.
+/// The two shutdown bits say nothing here (a socket shut before it was sent is judged by the other checks).
+pub fn socket_kind_ok(shutdown: u64) -> bool {
+    shutdown & abi::info::socket_shutdown::RIGHTS == 0
+}
+
 /// The buffer wants a pool had no room for, each with what it costs: `cheapest` is the one to try first, and when it does not fit nothing
 /// dearer does, so no want waits behind one it could pass. Every operation is one or two map steps.
 #[derive(Default, Debug)]
@@ -1190,6 +1197,23 @@ pub fn decode_stats(b: &[u8]) -> Option<Vec<(u16, u64)>> {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn a_socket_made_to_carry_rights_is_not_served() {
+        use abi::info::socket_shutdown::{READ, RIGHTS, WRITE};
+        for (shutdown, ok) in [
+            (0, true),
+            (WRITE, true),
+            (READ, true),
+            (WRITE | READ, true),
+            (RIGHTS, false),
+            (RIGHTS | WRITE, false),
+            (RIGHTS | READ, false),
+            (RIGHTS | WRITE | READ, false),
+        ] {
+            assert_eq!(socket_kind_ok(shutdown), ok, "shutdown word {shutdown:#x}");
+        }
+    }
 
     #[test]
     fn requests_round_trip_and_have_goldens() {

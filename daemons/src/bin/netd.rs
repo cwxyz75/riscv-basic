@@ -1198,7 +1198,7 @@ impl Netd {
         self.core.account_of(key).unwrap_or(svc::ROOT)
     }
 
-    /// Is `h` a socket we may serve (S9-SPEC 8.3)? A channel, a socket without READ, WRITE or WAIT, a socket we already hold
+    /// Is `h` a socket we may serve (S9-SPEC 8.3)? A channel, a socket without READ, WRITE or WAIT, a pair made to carry rights, a socket we already hold
     /// and the peer of one we hold are refused; an admitted socket is recorded.
     fn admit_socket(&mut self, h: u64) -> bool {
         let mut b = [0u8; 1];
@@ -1228,6 +1228,12 @@ impl Netd {
         sys::handle_close(p);
         if !bindable {
             return false;
+        }
+        // (a pair made to carry rights is refused (OD464): the stack never meets a rights record. A socket whose kind cannot be read, with no INSPECT, cannot be shown
+        // to be a plain pair, so it is refused too)
+        match sys::socket_record(h) {
+            Ok(rec) if pn::socket_kind_ok(rec.shutdown) => {}
+            _ => return false,
         }
         let info = sys::koids(h);
         if info.status != 0 {
