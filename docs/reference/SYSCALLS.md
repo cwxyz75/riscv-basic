@@ -1850,7 +1850,7 @@ about twice its bytes in pages, and the charge is for the pages**). The data is 
 owns **one reserved page**, made and charged with the socket (`socket_create`) and credited when the end is destroyed; the last page a read gives back is the reserve again.
 The capacity of an end's queue is `SOCKET_CAPACITY_DEFAULT` (65,536 bytes) until `socket_set_capacity`, always a whole number of pages; `SOCKET_IO_MAX` (65,536) is the most one call moves;
 `PIPE_BUF` is 4,096.
-Rights: DUPLICATE, TRANSFER, READ, WRITE, WAIT, INSPECT (IPK3, the SOCKET topic). Signals: READABLE (own queue not empty and no read holds pages out), WRITABLE (**exactly: a write of `need` bytes to the peer would be taken whole**:
+Rights: DUPLICATE, TRANSFER, READ, WRITE, WAIT, INSPECT (IPK3, the SOCKET topic). Signals: READABLE (own queue holds at least the end's low-water mark (`socket_set_watermark`, 1 until set) bytes, or the stream has ended for this reader, or the peer's writes can go no further (WR4); and no read holds pages out), WRITABLE (**exactly: a write of `need` bytes to the peer would be taken whole**:
 the peer exists and its room is at least `need`; `room` is the free bytes of the tail page, plus the reserve if it is free, plus (unless the last refusal was for the job's charge or the heap, and no read has given
 a page back since) the pages not yet taken up to the capacity; `need` is 1, or the size of the all-or-nothing write that was refused, and returns to 1 once the room reaches it, not on any read; the state belongs to the pair, not to the handle that wrote),
 PEER_CLOSED (the peer endpoint is gone; READABLE stays set while bytes remain, so a reader drains them and then sees the end). **While a read holds pages out** (the copy to the caller's buffer; a copy that meets a page a pager owes gives the pages back before the call waits) READABLE (and PEER_CLOSED when the pages out are all there is) are low and a second reader is told SHOULD_WAIT; the commit asserts them again, so an edge binding sees the
@@ -1910,7 +1910,7 @@ Set the capacity of an inbound queue (IPK2, OD429; SO_RCVBUF's meaning), rounded
 **With `PEER` it is the peer's queue, the one this end's writes fill**, as Linux lets either end of a pipe size it (`F_SETPIPE_SZ` on a write end): Rights: **WRITE** on the end (the right to put bytes in a queue is the right to say how many
 may wait there; READ is not enough, and WRITE is not enough for the end's own queue; SIGNAL_PEER is for the peer's user bits and every end holds it). A writer spends **another job's** kernel bytes with a larger queue, so what it may ask for is
 bounded: `bytes` at most `abi::limits::SOCKET_PEER_CAPACITY_MAX` (1 MiB, Linux's `pipe-max-size`; INVALID_ARGS above); it may also lower the queue, down to a page, which loses nothing (what is queued stays). The pages are charged to the
-peer end's job as they are taken, not when the capacity is set, and setting charges nothing. Both ends' signals are derived again in the same take of the pair's locks (a larger queue raises the writer's WRITABLE at once).
+peer end's job as they are taken, not when the capacity is set, and setting charges nothing. **The reader's own setting is not a bound on a writer's**: a pair split across two jobs (`socket_create`'s second word) lets the writer raise the reader's job's queue up to the maximum or lower it to a page, as either end of a Linux pipe may; what bounds the reader's job is its kernel-byte limit. Both ends' signals are derived again in the same take of the pair's locks (a larger queue raises the writer's WRITABLE at once).
 Errors, in order: BAD_HANDLE; WRONG_TYPE (not a socket); ACCESS_DENIED; INVALID_ARGS (a flag bit not defined, below one page, `PEER` above the maximum); PEER_CLOSED (`PEER` and the peer is gone). Work: const.
 Tests: `socket_set_capacity_checks_its_arguments`, `a_writer_sizes_the_queue_its_writes_fill`, `a_capacity_of_one_mebibyte_is_filled_and_drained`, `kcore/tests/sock_watermark_model.rs`, `kcore/tests/sockbuf_model.rs`, `ctest pipes`.
 
@@ -1949,7 +1949,7 @@ holds no reference: when the object is destroyed the binding disappears.
 |---|---|---|
 | channel end | a message arrives at it (`channel_write`, `channel_call`'s request, a reply written to it) | READABLE of the receiving end, for every message |
 | channel end | a held message is put back (a read whose copy failed) | READABLE of the end |
-| socket end | bytes arrive at it (`socket_write` that stores at least one byte) | READABLE of the receiving end, for every write |
+| socket end | bytes arrive at it (`socket_write` that stores at least one byte) | READABLE of the receiving end, for every write that brings the queue to the end's low-water mark (T410: a write below it asserts nothing; with the mark at 1, every write) |
 | event | `object_signal` | the bits of `set`, each time, whether or not they were up |
 | channel end, socket end | `object_signal` (the caller's own end), `object_signal_peer` (the other end) | the bits of `set` on the end they change, each time, whether or not they were up (IPK1) |
 | timer | an expiry that sets SIGNALED, a `timer_set` whose deadline is already reached (it fires in the call, up already or not), and the firing of a CPU clock's timer when its subject ends (a periodic timer's later periods are only counted while it is pending, not asserted) | SIGNALED |
@@ -2160,7 +2160,7 @@ an EDGE binding of it reports that rise once; a put-back raises READABLE. The ta
 (or the first held on a closed peer's end) and the commit, the put-back and the end of a one-section read each settle the end in their own take, so the stored word follows the state at every step. A
 `channel_call` whose reply another read of the caller's end holds waits for it (its reply is not there to take until that read puts it back), and
 its reply half never answers SHOULD_WAIT: nothing to take before the deadline is waited for again (review M1, m4), except by a caller whose
-process is killed or ending, whose call ends at once with TIMED_OUT (re-review A1). A socket end's READABLE is `buf` not empty and a read claims bytes without taking them from
+process is killed or ending, whose call ends at once with TIMED_OUT (re-review A1). A socket end's READABLE is `buf` holding at least the end's low-water mark (or the stream ended, or the peer's writes can go no further: WR4; the mark is 1 until `socket_set_watermark`) and a read claims bytes without taking them from
 `buf` until its commit (which starts again if another read took them first), so there is no state of a socket that READABLE counts and a read cannot take.
 
 ### channel_reply(channel, reply_id, bytes, nbytes, handles, nhandles) -> status
@@ -2326,7 +2326,7 @@ Tests: `cycles_are_swept`, `a_sweep_gives_back_the_references_doomed_objects_hel
 | job_create, job_set_limits, job_kill | specified and implemented (S4.5) |
 | object_get_info | specified and implemented (AC5): replaces `object_info`, `vmo_get_size`, `process_info`, `thread_info`, `job_info` and `thread_get_sched` |
 | object_set_name, the NAME topic | specified and implemented (OF6, ABI 20.1) |
-| socket_create, socket_write, socket_read, socket_set_capacity | specified and implemented (S3c-3, IPK2) |
+| socket_create, socket_write, socket_read, socket_set_capacity, socket_set_watermark | specified and implemented (S3c-3, IPK2, T406, T410) |
 | socket_shutdown | specified and implemented (tidy-up, T17) |
 | vmo_create_physical | specified and implemented (S6a) |
 | interrupt_create, interrupt_ack | specified and implemented (S6a-2) |

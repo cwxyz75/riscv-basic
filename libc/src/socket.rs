@@ -1083,15 +1083,15 @@ pub fn sock_recvv(
             }
             // (T410: a blocking call takes nothing before `min(SO_RCVLOWAT, len)` bytes are queued, or the stream has ended; with `MSG_PEEK | MSG_WAITALL` it waits for all
             // of `len`. The kernel's READABLE is the wait, so `poll` and the others agree)
-            if let Err(e) = crate::lowat::wait_queued(
+            // (a wait that ends in an error with bytes queued below the mark still takes them, as Linux's does: the error is told only if the read finds nothing)
+            let late = crate::lowat::wait_queued(
                 st.socket(),
                 total,
                 fl.peek && fl.waitall,
                 &mut || !nonblock(),
                 &mut || wait_to_read(sock, st.read_wait(), deadline, ms),
-            ) {
-                return failn(e);
-            }
+            )
+            .err();
             // (a peek ends at the first look: it takes nothing, so going on would see the same bytes)
             let all = fl.waitall && !fl.peek;
             let mut done = 0;
@@ -1135,7 +1135,23 @@ pub fn sock_recvv(
                                 failn(EAGAIN)
                             };
                         }
-                        if let Err(e) = wait_to_read(sock, st.read_wait(), deadline, ms) {
+                        if let Some(e) = late.filter(|_| done == 0) {
+                            return failn(e);
+                        }
+                        // (T410: the wait is for what is still needed, `total - done`, not for the end's whole mark: a `MSG_WAITALL` that has read part of it must hear the last bytes)
+                        let waited = crate::lowat::wait_queued(
+                            st.socket(),
+                            total - done,
+                            false,
+                            &mut || true,
+                            &mut || wait_to_read(sock, st.read_wait(), deadline, ms),
+                        );
+                        let waited = match waited {
+                            Ok(true) => Ok(()),
+                            Ok(false) => wait_to_read(sock, st.read_wait(), deadline, ms),
+                            Err(e) => Err(e),
+                        };
+                        if let Err(e) = waited {
                             return if done > 0 { done as isize } else { failn(e) };
                         }
                         // (a `shutdown(SHUT_RD)` by another holder ended the wait)

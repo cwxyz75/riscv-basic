@@ -155,6 +155,13 @@ static void *late_writer_5(void *arg) {
     return NULL;
 }
 
+static void *late_writer_1(void *arg) {
+    struct late *l = arg;
+    msleep(30);
+    send(l->fd, "q", 1, 0);
+    return NULL;
+}
+
 static void peek_waitall_and_lowat_test(int a, int b) {
     char buf[16];
     struct late l = {a};
@@ -177,6 +184,12 @@ static void peek_waitall_and_lowat_test(int a, int b) {
     pthread_create(&t, NULL, late_writer_5, &l);
     memset(buf, 0, sizeof buf);
     CHECK(recv(b, buf, 16, 0) == 5 && memcmp(buf, "abcde", 5) == 0, "a blocking recv waits for SO_RCVLOWAT bytes, and takes what is queued");
+    pthread_join(t, NULL);
+    /* a recv of fewer bytes than the mark waits for those, not for the mark (Linux: min(lowat, len)) */
+    struct late l1 = {a};
+    pthread_create(&t, NULL, late_writer_1, &l1);
+    memset(buf, 0, sizeof buf);
+    CHECK(recv(b, buf, 1, 0) == 1 && buf[0] == 'q', "with a mark of 5 a recv of 1 byte is satisfied by 1 byte");
     pthread_join(t, NULL);
     lw = 1;
     CHECK(setsockopt(b, SOL_SOCKET, SO_RCVLOWAT, &lw, sizeof lw) == 0, "SO_RCVLOWAT back to 1");
@@ -404,6 +417,13 @@ static void outq_test(int c, int s) {
 }
 #endif
 
+static void *late_writer_4(void *arg) {
+    struct late *l = arg;
+    msleep(100);
+    send(l->fd, "ijkl", 4, 0);
+    return NULL;
+}
+
 static void tcp_test(void) {
     int l = bound_to(SOCK_STREAM, TCP_PORT);
     struct sockaddr_in sa = loopback(TCP_PORT);
@@ -447,6 +467,15 @@ static void tcp_test(void) {
     CHECK(send(c, "678", 3, 0) == 3, "3 more are sent");
     CHECK(poll(&pl, 1, 5000) == 1 && (pl.revents & POLLIN), "poll: 8 bytes reach the mark");
     CHECK(recv(s, rest, 16, 0) == 8 && memcmp(rest, "12345678", 8) == 0, "and recv takes the 8");
+    /* MSG_WAITALL with a mark above what is left: 8 bytes are read, the last 4 arrive alone and are heard */
+    lw = 6;
+    setsockopt(s, SOL_SOCKET, SO_RCVLOWAT, &lw, sizeof lw);
+    CHECK(send(c, "abcdefgh", 8, 0) == 8, "8 bytes are sent with a mark of 6");
+    struct late l2 = {c};
+    pthread_t t2;
+    pthread_create(&t2, NULL, late_writer_4, &l2);
+    CHECK(recv(s, rest, 12, MSG_WAITALL) == 12 && memcmp(rest, "abcdefghijkl", 12) == 0, "MSG_WAITALL for 12 is satisfied by the last 4, below the mark");
+    pthread_join(t2, NULL);
     lw = 1;
     CHECK(setsockopt(s, SOL_SOCKET, SO_RCVLOWAT, &lw, sizeof lw) == 0, "SO_RCVLOWAT back to 1");
 

@@ -2467,11 +2467,13 @@ fn pipe_size(s: &Stream, cmd: c_int, arg: c_int) -> c_int {
         return efail(16); // EBUSY
     }
     let c = rt::sys::socket_set_capacity_flags(s.h, u64::from(size), flags);
+    // (the reader has closed: a write end of a pipe nobody reads has no queue to size, and Linux's `fcntl` still answers the size)
+    if c.status == Status::PeerClosed.code() {
+        return size as c_int;
+    }
     if c.status != 0 {
         return efail(match Status::from_code(c.status) {
             Some(Status::NoMemory | Status::Quota) => 12,
-            // (the reader has closed: a write end of a pipe nobody reads has no queue to size, as Linux's write to it is EPIPE; a size is still a size)
-            Some(Status::PeerClosed) => 32,
             _ => 22,
         });
     }

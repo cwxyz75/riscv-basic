@@ -170,7 +170,7 @@ fn the_mark_is_checked_and_reported() {
 }
 
 #[test]
-fn the_mark_is_met_by_writes_and_lost_by_reads_and_a_peek_changes_nothing() {
+fn the_mark_is_met_by_writes_and_lost_by_reads() {
     let mut w = World::new();
     w.mark(1, 100).unwrap();
     w.write(0, 60).unwrap();
@@ -360,5 +360,28 @@ fn a_socket_pair_can_be_charged_to_two_jobs_and_a_refusal_leaves_nothing() {
         (used(&jobs, a), used(&jobs, tiny)),
         before,
         "nothing charged to either"
+    );
+    // the first job that cannot pay: the same, and the second is charged nothing
+    let before = (used(&jobs, tiny), used(&jobs, b));
+    let mut q = ipc::Quota::new(&mut jobs, Payer::unpoliced(tiny));
+    let r = ipc::socket_create_split_in(&mut reg.cx(), &mut t, &mut q, Payer::unpoliced(b));
+    assert_eq!(r.err(), Some(Status::Quota));
+    assert_eq!(q.held(), 0);
+    assert_eq!(
+        (used(&jobs, tiny), used(&jobs, b)),
+        before,
+        "nothing charged to either, the first refusing"
+    );
+    // a handle table with room for one handle: both ends are charged, then the pair is given back whole (the third unwind)
+    let mut small = HandleTable::new(1);
+    let before = (used(&jobs, a), used(&jobs, b));
+    let mut q = ipc::Quota::new(&mut jobs, Payer::unpoliced(a));
+    let r = ipc::socket_create_split_in(&mut reg.cx(), &mut small, &mut q, Payer::unpoliced(b));
+    assert_eq!(r.err(), Some(Status::Quota));
+    assert_eq!(q.held(), 0);
+    assert_eq!(
+        (used(&jobs, a), used(&jobs, b)),
+        before,
+        "a full handle table gives both charges back"
     );
 }

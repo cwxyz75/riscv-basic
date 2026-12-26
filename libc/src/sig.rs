@@ -657,6 +657,21 @@ pub fn stream_read(
     )
 }
 
+/// One wait of a socketpair's reader: for READABLE, PEER_CLOSED or WRITE_CLOSED, or the end's `SHUT_RD`, with the program's deadline (`Err` is the errno the call fails with).
+fn pair_wait(h: u64, gate: &crate::descflags::Gate, deadline: u64) -> Result<(), c_int> {
+    let own = (h, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED);
+    let w = match gate.shut_rd_binding() {
+        Some(b) => wait_any(&[own, b], deadline, deadline == u64::MAX),
+        None => wait_any(&[own], deadline, deadline == u64::MAX),
+    };
+    match w {
+        Wait::Interrupted => Err(EINTR),
+        Wait::NoRoom => Err(12),
+        Wait::Timeout => Err(EAGAIN),
+        _ => Ok(()),
+    }
+}
+
 /// [`stream_read`] into a vector (`socket_readv`, IPK3): one call moves at most `SOCKET_IO_MAX` bytes, the first that many of the vector. With `peek` (`MSG_PEEK`) the bytes are
 /// copied and stay queued; a peek waits as a read does (for `SO_RCVLOWAT` bytes, T410), and with `waitall` (`MSG_PEEK | MSG_WAITALL`) for all of the vector.
 pub fn stream_readv(
@@ -689,27 +704,18 @@ pub fn stream_readv(
     let deadline = gate.rcv_deadline();
     // (T410: a blocking `recv` of a socket takes nothing before `min(SO_RCVLOWAT, len)` bytes are queued, or the stream has ended; `waitall` with a peek waits for all of
     // `total`. A pipe has no mark)
+    // (a wait that ends in an error with bytes queued below the mark still takes them, as Linux's does: the error is told only if the read finds nothing)
+    let mut late: Option<c_int> = None;
     if pair {
-        crate::lowat::wait_queued(
+        if let Err(e) = crate::lowat::wait_queued(
             h,
             total,
             peek && waitall,
             &mut || gate.flags() & NONBLOCK == 0,
-            &mut || {
-                let own = (h, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED);
-                let shut = gate.shut_rd_binding();
-                let w = match shut {
-                    Some(b) => wait_any(&[own, b], deadline, deadline == u64::MAX),
-                    None => wait_any(&[own], deadline, deadline == u64::MAX),
-                };
-                match w {
-                    Wait::Interrupted => Err(EINTR),
-                    Wait::NoRoom => Err(12),
-                    Wait::Timeout => Err(EAGAIN),
-                    _ => Ok(()),
-                }
-            },
-        )?;
+            &mut || pair_wait(h, &gate, deadline),
+        ) {
+            late = Some(e);
+        }
     }
     loop {
         let r = sys::socket_xferv(h, false, iov, flags);
@@ -723,6 +729,19 @@ pub fn stream_readv(
                 }
                 if flags & NONBLOCK != 0 {
                     return Err(EAGAIN);
+                }
+                if let Some(e) = late {
+                    return Err(e);
+                }
+                // (T410: the wait of a read that found nothing is for what this call needs, not for the end's whole mark)
+                if pair {
+                    match crate::lowat::wait_queued(h, total, false, &mut || true, &mut || {
+                        pair_wait(h, &gate, deadline)
+                    }) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(e) => return Err(e),
+                    }
                 }
                 let own = (h, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED);
                 let shut = if pair { gate.shut_rd_binding() } else { None };

@@ -32908,7 +32908,7 @@ fn socket_set_watermark_gates_readable_and_checks_its_arguments() -> Outcome {
     ensure!(!readable(b), "5 of 100: not readable");
     ensure_eq!(st(sys::socket_shutdown(a)), Some(S::Ok), "the writer shuts");
     ensure!(readable(b), "the stream has ended: readable");
-    // a wait for READABLE is answered when the mark is reached by a write in another thread
+    // the wait for READABLE is answered at the mark (the write is made before the wait here; a waiter blocked in another thread and woken at the mark is `ctest msgs`)
     let (c, d) = socket()?;
     ensure_eq!(
         st(sys::socket_set_watermark(d, 10)),
