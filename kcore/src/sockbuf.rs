@@ -244,7 +244,7 @@ pub enum Payload<'a> {
     Bytes(&'a [u8]),
     /// Pages the caller filled before any lock. With no `head`, page `i` holds the bytes `[i * PAGE, (i + 1) * PAGE)` of the write that fall below `len` (every
     /// page but the last is full), so the write's first `t` bytes, which the tail page takes, leave the first page's `start` at `t`: **a dead head of `t` bytes
-    /// in a page that is counted whole** (T409: the queue held 62 to 79 percent of its capacity under writes of 1,460 to 10,000 bytes). With a `head`, the write's
+    /// in a page that is counted whole** (T409: the queue held 62 to 82 percent of its capacity under writes of 1,460 to 10,000 bytes). With a `head`, the write's
     /// first `head.len()` bytes are the head's and page `i` holds the bytes `[head.len() + i * PAGE, ...)`: the caller staged the write for a tail page with
     /// `head.len()` free bytes (the writer's guess, [`SockBuf::tail_free`] at its last write or at the read that last changed the tail), the tail takes the head, and
     /// every page is linked whole. The guess is checked under the lock ([`WriteErr::Restage`]: nothing changed, stage again with no head). `reserve`: the first

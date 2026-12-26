@@ -943,7 +943,7 @@ fn an_edge_binding_reports_the_raise_once_and_a_close_replaces_writable() {
 
 /// T409: a queue is filled to its capacity whatever the sizes of the writes that fill it. The capacity is counted in pages, and a write that began in the tail
 /// page and went on into new pages used to leave the first of them with the bytes the tail had taken as a dead head (`start`), so a stream of writes of 1,460,
-/// 5,000 or 10,000 bytes (what a network stack delivers) held only 62 to 72 percent of the capacity and WRITABLE stayed low with room in bytes. A queue that one
+/// 5,000 or 10,000 bytes (what a network stack delivers) held only 62 to 82 percent of the capacity and WRITABLE stayed low with room in bytes. A queue that one
 /// writer fills holds every byte of its pages but those of a read's partial page.
 #[test]
 fn a_queue_filled_by_writes_of_any_size_holds_its_whole_capacity() {

@@ -23,7 +23,7 @@
 //! `SO_RCVBUF` set on a listener after `listen` reaches no accepted connection, in any holder (the stack takes the sizes at `listen`; Linux's accepted socket inherits the current ones);
 //! **`SO_RCVBUF`** (T409, OD457): `getsockopt` reports twice what was stored, as Linux does, and the library sets its end's capacity to that figure (`socket_set_capacity`, rounded up to a
 //! page); a receiver that does not read holds all of it, whatever sizes the stack delivers in (the kernel stages a write for the tail page it finds, so no page is left part empty: before
-//! T409's cause was found a queue filled by writes of 1,460 to 10,000 bytes held only 62 to 79 percent of its capacity). The pages of the end are the program's own (its job pays for them,
+//! T409's cause was found a queue filled by writes of 1,460 to 10,000 bytes held only 62 to 82 percent of its capacity). The pages of the end are the program's own (its job pays for them,
 //! not the stack's: the program makes the pair, `rt::net`), so what the figure can reach is the program's job's kernel-byte limit, not what the other connections of the stack use. The
 //! stack's own receive buffer holds more beyond it (Linux's `SO_RCVBUF` bounds a socket's memory, this one the bytes the end itself holds).
 //! **`SO_RCVLOWAT`** (T410) is the end's own, in the kernel, so every holder and every `poll` sees it: a stream is readable only once that many bytes are queued or the stream has ended
