@@ -1,5 +1,5 @@
 //! AF_UNIX sockets (SKT7, OD398, OD434; S9-SPEC 9.2 as amended on 2026-12-20). The decisions (addresses, message headers, the backlog, errno tables, poll masks) are in the host-tested
-//! `unixshim` crate; this file applies them to channels and kernel sockets. **No server is in the data path.**
+//! `unixshim` crate; this file applies them to channels and kernel sockets. **No server is in the data path** (a description two processes hold has a record in `unixd`, D31, which the calls that change its state ask and the data never does).
 //!
 //! * A **bound** socket is one channel: its read end is in the owner's description (`rd`), its write end in the file-tree node of its name (`fd::bind_node`, `MKSOCK`).
 //!   `connect` asks the node's server once (`CONNSOCK`) for a duplicate of that write end and goes on alone.
@@ -12,13 +12,23 @@
 //!   than `backlog + 1` hellos wait, so a connector waits for it (`unixshim::capacity_for`). Connectors that pass the check together may queue more: the backlog is exact to within the
 //!   number of processes connecting at that moment.
 //!
+//! **A description that more than one process holds has a record (D31).** `fork`, a started program's bundle and `SCM_RIGHTS` give a description to another process, and what `bind`, `listen`,
+//! `connect` or `shutdown` then do must be seen by every holder, as on Linux, where they share the one open file description. The state is kept in `unixd` (`/svc/unix`, `unixrec.rs`): a
+//! description is **given a record when it is about to cross** ([`UnixObj::cross`]) unless it can never change (a listener), and the one handle `R` of the record goes with every holder. Each
+//! holder keeps a copy of the state (`UnixObj::st`) at the record's version `rec_ver`; **a call that changes the state takes the record's claim** ([`UnixObj::begin`]), which brings the copy
+//! up to date, does its work and commits the new state ([`UnixObj::finish`]); **a call that reads it** asks again ([`UnixObj::sync`]) only while the copy can still change (a socket that
+//! was only made or only bound, a datagram socket with no channel of its own to read), so a connected stream's data path, a bound datagram socket's `sendto` and `recv`, and an accepting
+//! listener's calls never meet the server. A description that was never shared has no record, and no call asks anything of the server.
+//!
 //! **Locks.** `ctl` is held by `bind`, `listen` and `connect` over their requests (never over a wait for a connection); `st` (the state) is held only to read or replace it, never over a
-//! call. A description is held by every call that uses it, so a handle it owns is closed only when its last holder lets go (`Drop`).
+//! call. The record's claim is taken inside `ctl` (and is held over the node's server's `MKSOCK` of a bind, which waits for no other holder), and no lock of this file is held over a
+//! call that waits for another holder's claim but `ctl`. A description is held by every call that uses it, so a handle it owns is closed only when its last holder lets go (`Drop`).
 
-use crate::descflags::{Shared, NONBLOCK, SHUT_RD};
+use crate::descflags::{Shared, NONBLOCK, SHUT_RD, SHUT_WR};
 use crate::errno;
 use crate::fd::{self, Entry};
 use crate::poll::{Look, Watchers};
+use crate::unixrec;
 use crate::unixrights::Bundle;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -120,7 +130,6 @@ pub struct UnixObj {
     uid: u64,
     /// `O_NONBLOCK` and `SHUT_RD` of a socket that is not a connected stream (a connected stream's are its [`fd::Stream`]'s).
     flags: Shared,
-    shut_wr: AtomicBool,
     rcv_ms: AtomicU64,
     snd_ms: AtomicU64,
     rcvbuf: AtomicU32,
@@ -133,8 +142,10 @@ pub struct UnixObj {
     st: Mutex<Inner>,
     /// The scratch socket pair of a datagram's copies ([`Scratch`]).
     scratch: Mutex<Option<Scratch>>,
-    /// An event of this process's own, raised when this copy of the socket is bound ([`UnixObj::bound_event`]); 0 until a thread waits for it.
-    bound_ev: AtomicU64,
+    /// The record of the description (D31): `R`, the one handle every holder of it holds (0: none, the description is held by one process or is a listener), and the version of the
+    /// state this copy has.
+    rec: AtomicU64,
+    rec_ver: AtomicU64,
 }
 
 impl UnixObj {
@@ -143,7 +154,6 @@ impl UnixObj {
             ty,
             uid: crate::poll::next_uid(),
             flags: Shared::new(if nonblock { NONBLOCK } else { 0 }),
-            shut_wr: AtomicBool::new(false),
             rcv_ms: AtomicU64::new(0),
             snd_ms: AtomicU64::new(0),
             rcvbuf: AtomicU32::new(0),
@@ -153,7 +163,8 @@ impl UnixObj {
             watchers: Mutex::new(Watchers::new()),
             ctl: Mutex::new(()),
             scratch: Mutex::new(None),
-            bound_ev: AtomicU64::new(0),
+            rec: AtomicU64::new(0),
+            rec_ver: AtomicU64::new(0),
             st: Mutex::new(Inner {
                 state,
                 owned,
@@ -171,12 +182,20 @@ impl UnixObj {
         self.ty
     }
 
+    /// The state, as it is now: a copy that can still change is brought up to date from the record first (D31).
     fn state(&self) -> State {
+        self.sync();
+        self.st.lock().state.clone()
+    }
+
+    /// The state this copy has, with no look at the record (inside a claim, which has just made it current).
+    fn state_here(&self) -> State {
         self.st.lock().state.clone()
     }
 
     /// The description as the stream code sees it, when it is a connected stream.
     pub(crate) fn io_entry(&self) -> Option<Entry> {
+        self.sync();
         match &self.st.lock().state {
             State::Stream(e) => Some(Entry::Stream(e.s.clone())),
             _ => None,
@@ -185,6 +204,7 @@ impl UnixObj {
 
     /// Whether this is a stream socket whose connection is made (its calls are the stream code's).
     pub(crate) fn is_connected_stream(&self) -> bool {
+        self.sync();
         matches!(self.st.lock().state, State::Stream(_))
     }
 
@@ -201,48 +221,24 @@ impl UnixObj {
     }
 
     /// Tell the sets that watch the socket to look again (its state or its half-closes changed).
-    /// The event of this copy's bind, made by the first receive that waits for one.
-    fn bound_event(&self) -> u64 {
-        let h = self.bound_ev.load(Ordering::SeqCst);
-        if h != 0 {
-            return h;
-        }
-        let e = rt::sys::event_create();
-        if e.status != 0 {
-            return 0;
-        }
-        let mine = e.a1 as u64;
-        match self
-            .bound_ev
-            .compare_exchange(0, mine, Ordering::SeqCst, Ordering::SeqCst)
-        {
-            Ok(_) => mine,
-            Err(other) => {
-                rt::sys::handle_close(mine);
-                other
-            }
-        }
-    }
-
-    /// This copy was bound: wake the receives that wait for it (the state was written first).
-    fn tell_bound(&self) {
-        let h = self.bound_ev.load(Ordering::SeqCst);
-        if h != 0 {
-            rt::sys::object_signal(h, 0, BOUND_BIT);
-        }
-    }
-
     fn changed(&self) {
         let sets = self.watchers.lock().list();
         crate::poll::tell(sets, self.uid, true);
     }
 
-    /// Make the flags the description event's (a `fork` or a start is about to give the description to another process).
+    /// Make the flags the description event's (a wait is about to be told of a `shutdown` by another thread or process).
     pub fn share(&self) -> Result<(), c_int> {
         if let State::Stream(e) = &self.st.lock().state {
             return e.s.share();
         }
         self.flags.share(|| self.changed())
+    }
+
+    /// The description is about to cross to another process (a `fork`, a started program's bundle, `SCM_RIGHTS`): its flags are the description event's, and its state is given
+    /// a record in `unixd` if it can still change (D31). A program with no record service (no `/svc/unix` in its view) shares the flags alone.
+    pub fn cross(&self) -> Result<(), c_int> {
+        self.share()?;
+        self.give_record()
     }
 
     /// The event of the flags and what a bundle record needs (`bundle.rs`).
@@ -255,11 +251,20 @@ impl UnixObj {
 
     /// `(nonblock, shut_rd, shut_wr)` as they are now.
     pub(crate) fn flag_bits(&self) -> (bool, bool, bool) {
-        let (f, w) = match &self.st.lock().state {
-            State::Stream(e) => (e.s.flags.flags(), e.s.shut_wr.load(Ordering::Relaxed)),
-            _ => (self.flags.flags(), self.shut_wr.load(Ordering::Relaxed)),
-        };
-        (f & NONBLOCK != 0, f & SHUT_RD != 0, w)
+        match &self.st.lock().state {
+            State::Stream(e) => {
+                let f = e.s.flags.flags();
+                (
+                    f & NONBLOCK != 0,
+                    f & SHUT_RD != 0,
+                    e.s.shut_wr.load(Ordering::Relaxed),
+                )
+            }
+            _ => {
+                let f = self.flags.flags();
+                (f & NONBLOCK != 0, f & SHUT_RD != 0, f & SHUT_WR != 0)
+            }
+        }
     }
 }
 
@@ -271,9 +276,10 @@ impl Drop for UnixObj {
             rt::sys::handle_close(h);
         }
         Scratch::discard(self.scratch.get_mut());
-        let h = *self.bound_ev.get_mut();
-        if h != 0 {
-            rt::sys::handle_close(h);
+        // (this holder's handle of the record: the record goes with the last)
+        let r = *self.rec.get_mut();
+        if r != 0 {
+            rt::sys::handle_close(r);
         }
     }
 }
@@ -303,6 +309,400 @@ impl Inner {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------- the record (D31)
+
+fn koid_of(h: u64) -> u64 {
+    rt::sys::handle_basic(h).map_or(0, |b| b.koid)
+}
+
+impl State {
+    /// Whether another holder's `bind`, `listen` or `connect` can still change what this copy is, so that it asks the record before it is believed: a socket that was only made or only
+    /// bound, and a datagram socket with no channel of its own to read (waiting for a name). A listener, a connected stream, a message socket's end and a bound datagram socket do not.
+    fn is_provisional(&self, ty: Ty) -> bool {
+        match self {
+            State::Fresh | State::Bound { .. } => true,
+            State::Msg(m) => ty == Ty::Dgram && m.rx == 0,
+            _ => false,
+        }
+    }
+}
+
+impl UnixObj {
+    /// Bring a copy that can still change up to date from the record (nothing is asked of a description without one, or of a copy that cannot change).
+    fn sync(&self) {
+        if self.rec.load(Ordering::SeqCst) != 0 && self.st.lock().state.is_provisional(self.ty) {
+            self.refresh();
+        }
+    }
+
+    /// Ask the record whatever the copy is (`getsockname`, `getpeername`, a datagram `send` that uses the peer another holder may have changed).
+    fn sync_all(&self) {
+        if self.rec.load(Ordering::SeqCst) != 0 {
+            self.refresh();
+        }
+    }
+
+    fn refresh(&self) {
+        let r = self.rec.load(Ordering::SeqCst);
+        // (a service that is gone leaves the copy as it is: nothing is invented)
+        if let Ok(Some(f)) = unixrec::get(r, self.rec_ver.load(Ordering::SeqCst)) {
+            self.install(f);
+        }
+    }
+
+    /// The end of a connection made of the kernel socket `h` and the side channel `side`: the description's own flags go on being the description event's (the stream takes a duplicate of it,
+    /// so that `O_NONBLOCK` and `SHUT_RD` stay shared by every holder across the connect).
+    fn stream_end(&self, h: u64, side: u64, local: Addr, peer: Addr) -> StreamEnd {
+        let s = fd::pair_stream(h, side, self.flags.get(NONBLOCK), self.uid);
+        if let Some(ev) = self.flags.event() {
+            let d = rt::sys::handle_duplicate(ev, Rights::SAME.0);
+            if d.status == 0 && !s.flags.take_event(d.a1 as u64, &[h, side]) {
+                rt::sys::handle_close(d.a1 as u64);
+            }
+        }
+        s.flags.set_timeouts(
+            self.rcv_ms.load(Ordering::Relaxed),
+            self.snd_ms.load(Ordering::Relaxed),
+        );
+        // (T410: a mark set before `connect` is the new end's)
+        if let Some(v) = Some(self.lowat.load(Ordering::Relaxed)).filter(|v| *v > 1) {
+            let _ = crate::lowat::set(s.h, v as i32);
+        }
+        // (D33: the stream's remnant is the description's record's)
+        let r = self.rec.load(Ordering::SeqCst);
+        if let (true, Some(sd)) = (r != 0, &s.side) {
+            let d = rt::sys::handle_duplicate(r, Rights::SAME.0);
+            if d.status == 0 {
+                sd.set_rec(d.a1 as u64);
+            }
+        }
+        StreamEnd { s, local, peer }
+    }
+
+    /// Make this copy what the record says (a version newer than the copy's). The handles that came are duplicates for this process: one that is the same object as a handle the copy has
+    /// already is closed and the copy's own kept, so a call that is under way on it never meets a handle that went.
+    fn install(&self, mut f: unixrec::Fetched) {
+        let close_all = |hs: &[u64]| {
+            for &h in hs {
+                rt::sys::handle_close(h);
+            }
+        };
+        let Some(rs) = unixshim::record::decode(&f.body) else {
+            return close_all(&f.handles);
+        };
+        if rs.by_holders {
+            // (a record made when the description crossed: every holder has its handles. What the record says is the names, and (a stream's) the remnant of a side message, which are not
+            // this copy's state of handles)
+            return self.adopt_names(rs, f);
+        }
+        // (a stream's record may hold one more handle, the bundle of a remnant (D33): not this copy's)
+        if rs.role == role::STREAM && f.handles.len() == 3 {
+            rt::sys::handle_close(f.handles.remove(2));
+        }
+        if fdbundle::unix_role_handles(rs.role) != Some(f.handles.len()) {
+            return close_all(&f.handles);
+        }
+        let mut g = self.st.lock();
+        if f.ver <= self.rec_ver.load(Ordering::SeqCst) {
+            drop(g);
+            return close_all(&f.handles);
+        }
+        // (the objects this copy holds, by their kernel id)
+        let mut known: Vec<(u64, u64)> = Vec::new();
+        for &h in &g.owned {
+            known.push((koid_of(h), h));
+        }
+        if let State::Stream(e) = &g.state {
+            known.push((koid_of(e.s.h), e.s.h));
+            if let Some(sd) = &e.s.side {
+                known.push((koid_of(sd.h), sd.h));
+            }
+        }
+        let mut hs: Vec<u64> = Vec::new();
+        let mut fresh: Vec<u64> = Vec::new();
+        for &h in &f.handles {
+            let k = koid_of(h);
+            match known.iter().find(|(kk, _)| *kk == k && k != 0) {
+                Some(&(_, mine)) => {
+                    rt::sys::handle_close(h);
+                    hs.push(mine);
+                }
+                None => {
+                    hs.push(h);
+                    fresh.push(h);
+                }
+            }
+        }
+        let peer = rs.peer.clone();
+        if rs.role == role::STREAM {
+            let same = matches!(&g.state, State::Stream(e) if e.s.h == hs[0]);
+            if same {
+                if let State::Stream(e) = &mut g.state {
+                    e.local = rs.local;
+                    e.peer = peer.unwrap_or(Addr::Unnamed);
+                }
+            } else {
+                // (the halves are the stream's now: not in `owned`)
+                let end = self.stream_end(hs[0], hs[1], rs.local, peer.unwrap_or(Addr::Unnamed));
+                g.state = State::Stream(end);
+            }
+        } else {
+            let Some(new) = state_of(self.ty, rs.role, rs.local, peer, &hs) else {
+                drop(g);
+                return close_all(&fresh);
+            };
+            // (a datagram socket's write end that another holder replaced is let go once the sends that use it are over)
+            let old_tx = match &g.state {
+                State::Msg(m) if !m.pair => m.tx,
+                _ => 0,
+            };
+            if let State::Msg(m) = &new {
+                if old_tx != 0 && (m.tx != old_tx || m.pair) {
+                    g.retire(old_tx);
+                }
+            }
+            g.owned.extend(fresh);
+            g.state = new;
+        }
+        self.rec_ver.store(f.ver, Ordering::SeqCst);
+        drop(g);
+        self.changed();
+    }
+
+    /// A record made as the description crossed (no handles of its own) says what the names are now: the copy keeps its handles and takes the names. A remnant's bundle that came with it
+    /// is the record's, not this copy's.
+    fn adopt_names(&self, rs: unixshim::record::RecState, f: unixrec::Fetched) {
+        for &h in &f.handles {
+            rt::sys::handle_close(h);
+        }
+        let mut g = self.st.lock();
+        if f.ver <= self.rec_ver.load(Ordering::SeqCst) {
+            return;
+        }
+        match &mut g.state {
+            State::Bound { addr, .. } | State::Listening { addr, .. } => *addr = rs.local,
+            State::Stream(e) => {
+                e.local = rs.local;
+                e.peer = rs.peer.unwrap_or(Addr::Unnamed);
+            }
+            State::Msg(m) => m.local = rs.local,
+            State::Fresh => {}
+        }
+        self.rec_ver.store(f.ver, Ordering::SeqCst);
+        drop(g);
+        self.changed();
+    }
+
+    /// Give the description a record, if it can still change and has none (the caller is about to hand it to another process): the state and duplicates of its handles go to the
+    /// service, and the one handle of the record is this description's from then on. A program with no record service shares the flags alone.
+    fn give_record(&self) -> Result<(), c_int> {
+        if self.rec.load(Ordering::SeqCst) != 0 {
+            return Ok(());
+        }
+        let _ctl = self.ctl.lock();
+        if self.rec.load(Ordering::SeqCst) != 0
+            || matches!(self.state_here(), State::Listening { .. })
+        {
+            return Ok(());
+        }
+        // (a connected stream's remnant of a side message, D33, is the record's from the start)
+        let side = match self.state_here() {
+            State::Stream(e) => e.s.side.clone(),
+            _ => None,
+        };
+        let remnant = match &side {
+            Some(sd) => sd.remnant_for_record()?,
+            None => None,
+        };
+        let (field, bundle) = match remnant {
+            Some((f, b)) => (f, b),
+            None => (Vec::new(), None),
+        };
+        let (body, mut hs) = self.record_of_local(field, true)?;
+        hs.extend(bundle);
+        match unixrec::make(&body, &hs) {
+            Ok(r) => {
+                self.rec.store(r, Ordering::SeqCst);
+                self.rec_ver.store(1, Ordering::SeqCst);
+                if let Some(sd) = &side {
+                    let d = rt::sys::handle_duplicate(r, Rights::SAME.0);
+                    if d.status == 0 {
+                        sd.set_rec(d.a1 as u64);
+                    }
+                    if bundle.is_some() || !body_held_empty(&body) {
+                        sd.forget_remnant();
+                    }
+                }
+                Ok(())
+            }
+            Err(unixrec::Error::Unavailable) => Ok(()),
+            Err(e) => Err(e.errno()),
+        }
+    }
+
+    /// The record's body for this copy's state, and duplicates of the handles it names (the caller gives them to the service).
+    /// `by_holders`: the record is made as the description crosses, and holds none of its handles (every holder has them: a record that held a socket's own ends would keep it alive
+    /// beyond every program that uses it, and a socket queued in itself would never be collected, IF1).
+    fn record_of_local(
+        &self,
+        held: Vec<u8>,
+        by_holders: bool,
+    ) -> Result<(Vec<u8>, Vec<u64>), c_int> {
+        let d = self.describe_local();
+        let n = if by_holders {
+            0
+        } else {
+            fdbundle::unix_role_handles(d.role).unwrap_or(0)
+        };
+        let mut hs: Vec<u64> = Vec::new();
+        for &h in &d.handles[..n] {
+            let c = rt::sys::handle_duplicate(h, Rights::SAME.0);
+            if c.status != 0 {
+                for &x in &hs {
+                    rt::sys::handle_close(x);
+                }
+                return Err(EMFILE);
+            }
+            hs.push(c.a1 as u64);
+        }
+        let body = unixshim::record::encode(&unixshim::record::RecState {
+            role: d.role,
+            local: d.local,
+            peer: d.peer,
+            held,
+            by_holders,
+        });
+        match body {
+            Some(b) => Ok((b, hs)),
+            None => {
+                for &x in &hs {
+                    rt::sys::handle_close(x);
+                }
+                Err(ENOMEM)
+            }
+        }
+    }
+
+    /// Take the record's claim, if the description has a record, with the state it holds installed here: no other holder changes the state until the claim is committed or dropped
+    /// (a holder that asks meanwhile waits in the server, in order). The caller holds `ctl`.
+    fn begin(&self) -> Result<Option<Begun>, c_int> {
+        let r = self.rec.load(Ordering::SeqCst);
+        if r == 0 {
+            return Ok(None);
+        }
+        // (from version 0: the body is read whatever this copy has, for what a stream's record holds besides the state)
+        let mut c = unixrec::claim(r, 0).map_err(|e| e.errno())?;
+        let mut base = None;
+        if let Some(f) = c.fetched.take() {
+            base = unixshim::record::decode(&f.body);
+            if f.ver > self.rec_ver.load(Ordering::SeqCst) {
+                self.install(f);
+            } else {
+                for &h in &f.handles {
+                    rt::sys::handle_close(h);
+                }
+            }
+        }
+        Ok(Some(Begun { claim: c, base }))
+    }
+
+    /// Commit this copy's state, which the caller changed under the claim `begin` took, and end the claim.
+    fn finish(&self, begun: Option<Begun>) -> Result<(), c_int> {
+        let Some(b) = begun else {
+            return Ok(());
+        };
+        // (a record that was a connected stream's already changes only in its names: its handles, and the remnant of a side message in its body, stay (D33))
+        if let Some(base) = b.base.as_ref().filter(|r| r.role == role::STREAM) {
+            let d = self.describe_local();
+            let body = unixshim::record::encode(&unixshim::record::RecState {
+                role: role::STREAM,
+                local: d.local,
+                peer: d.peer,
+                held: base.held.clone(),
+                by_holders: base.by_holders,
+            })
+            .ok_or(ENOMEM)?;
+            return match b.claim.commit(true, &body, &[]) {
+                Ok(v) => {
+                    self.rec_ver.fetch_max(v, Ordering::SeqCst);
+                    Ok(())
+                }
+                Err(e) => Err(e.errno()),
+            };
+        }
+        let (body, hs) = self.record_of_local(Vec::new(), false)?;
+        match b.claim.commit(false, &body, &hs) {
+            Ok(v) => {
+                self.rec_ver.fetch_max(v, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(e) => Err(e.errno()),
+        }
+    }
+}
+
+/// The record's claim, and the body it found.
+struct Begun {
+    claim: unixrec::Claim,
+    base: Option<unixshim::record::RecState>,
+}
+
+fn body_held_empty(body: &[u8]) -> bool {
+    unixshim::record::decode(body).is_none_or(|r| r.held.is_empty())
+}
+
+/// The state of a record whose role is not a stream's: `hs` are the handles of the role, in its order.
+fn state_of(ty: Ty, role: u8, local: Addr, peer: Option<Addr>, hs: &[u64]) -> Option<State> {
+    let pair = peer.is_some() && ty != Ty::Dgram || peer == Some(Addr::Unnamed);
+    Some(match role {
+        role::FRESH => State::Fresh,
+        role::BOUND => State::Bound {
+            addr: local,
+            rd: *hs.first()?,
+        },
+        role::LISTENING => State::Listening {
+            addr: local,
+            rd: *hs.first()?,
+        },
+        role::MSG_PAIR => State::Msg(MsgEnd {
+            rx: *hs.first()?,
+            tx: hs[0],
+            pair,
+            local,
+            peer,
+        }),
+        role::MSG_SPLIT => State::Msg(MsgEnd {
+            rx: *hs.first()?,
+            tx: *hs.get(1)?,
+            pair: false,
+            local,
+            peer,
+        }),
+        role::MSG_RX => State::Msg(MsgEnd {
+            rx: *hs.first()?,
+            tx: 0,
+            pair: false,
+            local,
+            peer: None,
+        }),
+        role::MSG_TX => State::Msg(MsgEnd {
+            rx: 0,
+            tx: *hs.first()?,
+            pair: false,
+            local,
+            peer,
+        }),
+        role::MSG_NONE => State::Msg(MsgEnd {
+            rx: 0,
+            tx: 0,
+            pair: false,
+            local,
+            peer: None,
+        }),
+        _ => return None,
+    })
 }
 
 pub type UnixRef = Arc<UnixObj>;
@@ -418,9 +818,6 @@ fn wait_items(items: &[(u64, u32)], deadline: u64, ms: u64) -> Result<(), c_int>
         crate::sig::Wait::NoRoom => Err(ENOMEM),
     }
 }
-
-/// The user bit of [`UnixObj::bound_event`].
-const BOUND_BIT: u32 = 1 << 24;
 
 fn signals_of(h: u64) -> u32 {
     rt::sys::object_signals(h).a1 as u32
@@ -539,10 +936,15 @@ pub unsafe fn bind(u: &UnixRef, addr: *const c_void, len: u32) -> c_int {
         Err(e) => return fail(e),
     };
     let _ctl = u.ctl.lock();
+    // (the record's claim, if the description has one: no other holder binds, listens or connects it until this call has said what it did)
+    let claim = match u.begin() {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
     // (a socket that has no name yet may be bound whatever else it is, as on Linux (`unix_bind` looks at the name alone): a datagram socket that was connected, a connected
     // stream and a sequenced-packet or stream pair's end, which no one can then connect to, as they are not listening. A datagram pair's end is the one kind that is not: it would
     // have to read two channels, its pair's and the name's)
-    let bindable = match &u.st.lock().state {
+    let bindable = match &u.state_here() {
         State::Fresh => true,
         State::Msg(m) => {
             if u.ty == Ty::Dgram {
@@ -576,7 +978,14 @@ pub unsafe fn bind(u: &UnixRef, addr: *const c_void, len: u32) -> c_int {
         make_bound(u, &a).map(|_| ())
     };
     match made {
-        Ok(()) => 0,
+        Ok(()) => match u.finish(claim) {
+            Ok(()) => {
+                // (a receive that waits for the socket to have a name, in this process or another, hears that it has)
+                u.flags.ring_bound();
+                0
+            }
+            Err(e) => fail(e),
+        },
         Err(e) => fail(e),
     }
 }
@@ -644,8 +1053,6 @@ fn make_bound(u: &UnixRef, a: &Addr) -> Result<(), c_int> {
         }
     };
     drop(g);
-    // (a thread that waits in `recv` for the socket to have something to read hears that it has)
-    u.tell_bound();
     u.changed();
     Ok(())
 }
@@ -656,7 +1063,11 @@ pub fn listen(u: &UnixRef, backlog: c_int) -> c_int {
         return fail(EOPNOTSUPP);
     }
     let _ctl = u.ctl.lock();
-    let (addr, rd) = match u.state() {
+    let claim = match u.begin() {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    let (addr, rd) = match u.state_here() {
         State::Bound { addr, rd } | State::Listening { addr, rd } => (addr, rd),
         _ => return fail(EINVAL),
     };
@@ -682,6 +1093,9 @@ pub fn listen(u: &UnixRef, backlog: c_int) -> c_int {
         return fail(ENOBUFS);
     }
     u.st.lock().state = State::Listening { addr, rd };
+    if let Err(e) = u.finish(claim) {
+        return fail(e);
+    }
     u.changed();
     0
 }
@@ -743,6 +1157,10 @@ pub unsafe fn connect(u: &UnixRef, addr: *const c_void, len: u32) -> c_int {
 
 fn disconnect(u: &UnixRef) -> c_int {
     let _ctl = u.ctl.lock();
+    let claim = match u.begin() {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
     let mut g = u.st.lock();
     if let State::Msg(m) = &mut g.state {
         if !m.pair && m.tx != 0 {
@@ -752,7 +1170,11 @@ fn disconnect(u: &UnixRef) -> c_int {
             g.retire(old);
         }
     }
-    0
+    drop(g);
+    match u.finish(claim) {
+        Ok(()) => 0,
+        Err(e) => fail(e),
+    }
 }
 
 fn connect_dgram(u: &UnixRef, a: &Addr, w: u64) -> c_int {
@@ -760,6 +1182,14 @@ fn connect_dgram(u: &UnixRef, a: &Addr, w: u64) -> c_int {
         rt::sys::handle_close(w);
         return fail(ECONNREFUSED);
     }
+    // (the caller holds `ctl`)
+    let claim = match u.begin() {
+        Ok(c) => c,
+        Err(e) => {
+            rt::sys::handle_close(w);
+            return fail(e);
+        }
+    };
     let mut g = u.st.lock();
     g.owned.push(w);
     let (rx, local, old) = match &g.state {
@@ -775,6 +1205,9 @@ fn connect_dgram(u: &UnixRef, a: &Addr, w: u64) -> c_int {
         peer: Some(a.clone()),
     });
     drop(g);
+    if let Err(e) = u.finish(claim) {
+        return fail(e);
+    }
     u.changed();
     0
 }
@@ -842,7 +1275,18 @@ fn connect_stream(u: &UnixRef, a: &Addr, w: u64) -> Result<(), c_int> {
                 _ => return Err(unixshim::write_errno(r.status, true)),
             }
         }
-        // connected: the halves we kept are the socket's (unless another thread connected it meanwhile: this one's halves go, and its message with them)
+        // connected: the halves we kept are the socket's (unless another thread, or another holder, connected it meanwhile: this one's halves go, and its message with them)
+        let _ctl = u.ctl.lock();
+        let claim = match u.begin() {
+            Ok(c) => c,
+            Err(e) => {
+                rt::sys::handle_close(mine);
+                if theirs != 0 {
+                    rt::sys::handle_close(theirs);
+                }
+                return Err(e);
+            }
+        };
         let mut g = u.st.lock();
         if matches!(g.state, State::Stream(_) | State::Listening { .. })
             || matches!(&g.state, State::Msg(m) if m.pair)
@@ -854,25 +1298,10 @@ fn connect_stream(u: &UnixRef, a: &Addr, w: u64) -> Result<(), c_int> {
             }
             return Err(EISCONN);
         }
-        let nonblock_now = u.flags.get(NONBLOCK);
         match kind {
             HelloKind::Stream => {
-                let st = fd::pair_stream(mine, theirs, nonblock_now, u.uid);
-                g.state = State::Stream(StreamEnd {
-                    s: st,
-                    local,
-                    peer: a.clone(),
-                });
-                if let State::Stream(e) = &g.state {
-                    e.s.flags.set_timeouts(
-                        u.rcv_ms.load(Ordering::Relaxed),
-                        u.snd_ms.load(Ordering::Relaxed),
-                    );
-                    // (T410: a mark set before `connect` is the new end's)
-                    if let Some(v) = Some(u.lowat.load(Ordering::Relaxed)).filter(|v| *v > 1) {
-                        let _ = crate::lowat::set(e.s.h, v as i32);
-                    }
-                }
+                let end = u.stream_end(mine, theirs, local, a.clone());
+                g.state = State::Stream(end);
             }
             HelloKind::SeqPacket => {
                 g.owned.push(mine);
@@ -886,6 +1315,7 @@ fn connect_stream(u: &UnixRef, a: &Addr, w: u64) -> Result<(), c_int> {
             }
         }
         drop(g);
+        u.finish(claim)?;
         u.changed();
         return Ok(());
     }
@@ -1068,7 +1498,9 @@ pub(crate) unsafe fn put_addr(addr: *mut c_void, len: *mut u32, a: &Addr) {
 }
 
 pub unsafe fn getsockname(u: &UnixRef, addr: *mut c_void, len: *mut u32) -> c_int {
-    let a = match u.state() {
+    // (a bind by another holder of a connected socket changes its name too: the record is asked whatever the copy is)
+    u.sync_all();
+    let a = match u.state_here() {
         State::Fresh => Addr::Unnamed,
         State::Bound { addr, .. } | State::Listening { addr, .. } => addr,
         State::Stream(e) => e.local,
@@ -1079,6 +1511,7 @@ pub unsafe fn getsockname(u: &UnixRef, addr: *mut c_void, len: *mut u32) -> c_in
 }
 
 pub unsafe fn getpeername(u: &UnixRef, addr: *mut c_void, len: *mut u32) -> c_int {
+    u.sync_all();
     match u.peer_addr() {
         Some(p) => {
             put_addr(addr, len, &p);
@@ -1224,7 +1657,8 @@ pub fn shutdown(u: &UnixRef, how: c_int) -> c_int {
         }
     }
     if how >= 1 {
-        u.shut_wr.store(true, Ordering::Relaxed);
+        // (the description's flag: every holder's sends are `EPIPE` from now on)
+        u.flags.set(SHUT_WR, true);
         if m.pair {
             // (after the last message this end sent: the peer reads the end once its queue is empty)
             rt::sys::object_signal_peer(m.rx, 0, bits::PEER_SHUT_WR);
@@ -1393,7 +1827,7 @@ unsafe fn send_to_channel(
     if total > unixshim::DGRAM_MAX {
         return failn(EMSGSIZE);
     }
-    if u.shut_wr.load(Ordering::Relaxed) {
+    if u.flags.get(SHUT_WR) {
         return failn(EPIPE);
     }
     // the record: the sender's name, then the bytes (no lock is held while they are copied)
@@ -1583,23 +2017,22 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
             return 0;
         }
         if rx == 0 {
-            // an unbound datagram socket that is not connected has nothing to read from, until another thread binds it
+            // an unbound datagram socket that is not connected has nothing to read from, until a holder of it binds it (a thread of this process, or another process: the record says so)
             if nonblock {
                 return failn(EAGAIN);
             }
-            // (the wake is this process's own: only a thread of it can change this copy of the socket; the event is made before the state is looked at again, and `make_bound` writes the state before it looks for the event)
-            let bound_ev = u.bound_event();
-            if bound_ev == 0 {
-                return failn(EMFILE);
+            // (the description's event is made first, the state looked at again, and only then waited on: a bind that was not told of the event wrote the state before it looked for the event,
+            // and one that was is heard)
+            if let Err(e) = u.share() {
+                return failn(e);
             }
             if !u.state().is_unbound() {
                 continue;
             }
-            let mut items: Vec<(u64, u32)> = alloc::vec![(bound_ev, BOUND_BIT)];
-            if u.share().is_ok() {
-                items.extend(u.flags.gate().shut_rd_binding());
-            }
-            if let Err(e) = wait_items(&items, deadline, ms) {
+            let Some(b) = u.flags.gate().shut_rd_or_bound_binding() else {
+                return failn(EMFILE);
+            };
+            if let Err(e) = wait_items(&[b], deadline, ms) {
                 return failn(e);
             }
             continue;
@@ -1830,7 +2263,7 @@ pub fn look(u: &UnixObj, want: i16, edge: bool) -> Result<Look, c_int> {
     let st = u.state();
     let local = Local {
         shut_rd: u.flags.get(SHUT_RD),
-        shut_wr: u.shut_wr.load(Ordering::Relaxed),
+        shut_wr: u.flags.get(SHUT_WR),
         ..Local::default()
     };
     match st {
@@ -1933,8 +2366,25 @@ pub(crate) mod role {
 }
 
 impl UnixObj {
+    /// What the description is, for a bundle record: what the copy holds, as of now. A description with a record has the role's record bit ([`fdbundle::UNIX_RECORD`]) and its
+    /// [`Self::record_handle`] after the role's handles, so that the receiver holds it too.
     pub(crate) fn describe(&self) -> Described {
-        match self.state() {
+        self.sync();
+        let mut d = self.describe_local();
+        if self.rec.load(Ordering::SeqCst) != 0 {
+            d.role |= fdbundle::UNIX_RECORD;
+        }
+        d
+    }
+
+    /// The record's handle `R` (0 for none).
+    pub(crate) fn record_handle(&self) -> u64 {
+        self.rec.load(Ordering::SeqCst)
+    }
+
+    /// What this copy of the state is, in the record's terms.
+    fn describe_local(&self) -> Described {
+        match self.state_here() {
             State::Fresh => Described {
                 role: role::FRESH,
                 local: Addr::Unnamed,
@@ -1997,6 +2447,13 @@ pub(crate) fn from_record(
     shut_wr: bool,
     opts: fdbundle::UnixOpts,
 ) -> Option<UnixRef> {
+    // (a description with a record has `R` as the last of the role's handles)
+    let (role, handles, record) = if role & fdbundle::UNIX_RECORD != 0 {
+        let (r, rest) = handles.split_last()?;
+        (role & !fdbundle::UNIX_RECORD, rest, Some(*r))
+    } else {
+        (role, handles, None)
+    };
     let (state, owned): (State, Vec<u64>) = match role {
         role::FRESH => (State::Fresh, Vec::new()),
         role::BOUND => (
@@ -2094,8 +2551,12 @@ pub(crate) fn from_record(
         }
         u.flags.set(NONBLOCK, nonblock);
         u.flags.set(SHUT_RD, shut_rd);
+        u.flags.set(SHUT_WR, shut_wr);
     }
-    u.shut_wr.store(shut_wr, Ordering::Relaxed);
+    if let Some(r) = record {
+        u.rec.store(r, Ordering::SeqCst);
+        // (version 0: the first look at a state that can still change asks the record)
+    }
     u.set_opts(&opts);
     Some(u)
 }

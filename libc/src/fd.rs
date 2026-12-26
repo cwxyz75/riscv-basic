@@ -198,6 +198,10 @@ impl Stream {
                 object: side.h,
                 mask: rt::abi::signals::READABLE,
             });
+            // (the record's remnant, left by another holder (D33), is readable too)
+            if let Some((object, mask)) = side.remnant_watch() {
+                watch.push(Watch { object, mask });
+            }
         }
         // (a `shutdown(SHUT_RD)` made by another process that holds the end: its event says so. Not while it is up: a level that is up ends every wait)
         if self.pair && !local.shut_rd {
@@ -915,7 +919,7 @@ pub fn fork_prepare() -> Result<(), c_int> {
             Entry::Special(s) => s.share(),
             // (a socket's flags, and what each process remembers of it, are the description's from now on: the stack's record is asked where the memory may be stale)
             Entry::Socket(s) => s.share(),
-            Entry::Unix(u) => u.share(),
+            Entry::Unix(u) => u.cross(),
             _ => Ok(()),
         };
         if r.is_err() {
@@ -2064,6 +2068,7 @@ pub fn release_for_exec() {
         crate::file::release_for_exec();
     }
     crate::socket::release_for_exec();
+    crate::unixrec::release_for_exec();
 }
 
 /// What a program started now is given (DSC2): the descriptors that cross (every open one not marked close-on-exec, each with its number), and the

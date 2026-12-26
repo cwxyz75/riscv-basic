@@ -17,7 +17,19 @@ use rt::abi::signals::USER_MASK;
 use rt::sys;
 use waitcore::shared::{self, decode, Cell, Word};
 
-pub use waitcore::shared::{NONBLOCK, SHUT_RD};
+pub use waitcore::shared::{NONBLOCK, SHUT_RD, SHUT_WR};
+
+/// The description event's bit for "this description was bound" (D31): a flag of no state of its own, which the holder that binds a datagram socket raises for the receives that wait
+/// for a name, in this process or another. It is not in `shared::ALL`: nothing reads it as a flag.
+const AUX_BOUND: u32 = 8;
+/// [`AUX_BOUND`] as the event's signal bit.
+pub const BOUND_BIT: u32 = bit(AUX_BOUND);
+
+/// The description event's bit for "a stream's side message is held in the record, part given" (D33): up while the record holds a remnant, so that a reader in another process, or a
+/// poll, looks at the record. Not a flag: it is not in `shared::ALL`.
+const AUX_REMNANT: u32 = 16;
+/// [`AUX_REMNANT`] as the event's signal bit.
+pub const REMNANT_BIT: u32 = bit(AUX_REMNANT);
 
 /// The event's bit for a flag.
 const fn bit(flag: u32) -> u32 {
@@ -150,6 +162,24 @@ impl Shared {
         }
     }
 
+    /// Raise the "bound" bit of the description event, if it has one (a description that was never shared has no waiter in another process, and a waiter in this one makes the event before it looks again).
+    pub fn ring_bound(&self) {
+        if let Some(ev) = self.event() {
+            sys::object_signal(ev, 0, BOUND_BIT);
+        }
+    }
+
+    /// Raise or lower the "remnant" bit (D33), if the description has an event.
+    pub fn set_remnant(&self, on: bool) {
+        if let Some(ev) = self.event() {
+            if on {
+                sys::object_signal(ev, 0, REMNANT_BIT);
+            } else {
+                sys::object_signal(ev, REMNANT_BIT, 0);
+            }
+        }
+    }
+
     /// What a call takes at its start, for the flags it may need later.
     pub fn gate(&self) -> Gate {
         let timeouts = self.1.load(Ordering::Relaxed);
@@ -235,6 +265,21 @@ impl Gate {
     /// The flags if they are in the word (the description is local): free. None when the event holds them, which costs an `object_signals`.
     pub fn local_flags(&self) -> Option<u32> {
         (self.ev == 0).then_some(self.local | if self.dontwait { NONBLOCK } else { 0 })
+    }
+
+    /// The binding that ends the sleep of a receive that waits for a name: `SHUT_RD` or the "bound" bit, if the description is shared.
+    pub fn shut_rd_or_bound_binding(&self) -> Option<(u64, u32)> {
+        (self.ev != 0).then_some((self.ev, bit(SHUT_RD) | BOUND_BIT))
+    }
+
+    /// Is the record's remnant bit up (D33)? One `object_signals`, and only for a description with an event.
+    pub fn remnant_up(&self) -> bool {
+        self.ev != 0 && sys::object_signals(self.ev).a1 as u32 & REMNANT_BIT != 0
+    }
+
+    /// The binding that ends a read's sleep when the remnant bit rises (not while it is up: a level that is up ends every wait).
+    pub fn remnant_binding(&self) -> Option<(u64, u32)> {
+        (self.ev != 0).then_some((self.ev, REMNANT_BIT))
     }
 
     /// The binding that ends a read's sleep when `SHUT_RD` is made: the event and the signal, if the description is shared.

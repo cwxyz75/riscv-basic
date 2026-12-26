@@ -12,6 +12,7 @@
 
 extern crate alloc;
 
+pub mod record;
 pub mod rights;
 
 use alloc::vec::Vec;

@@ -38587,6 +38587,7 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             b"spin".to_vec(),
             b"sqlite3".to_vec(),
             b"udpecho".to_vec(),
+            b"unixd".to_vec(),
             b"volmgr".to_vec(),
         ],
         "the programs"
@@ -65340,6 +65341,57 @@ fn ctest_case_out(
     ctest_case_bundle(args, extra_pages, ipc_bytes, spawns, capture, None)
 }
 
+/// The record service of AF_UNIX descriptions (D31) behind a registry, for a C program that shares sockets across `fork` and `SCM_RIGHTS`: `(the view of /svc the program is given, the
+/// processes, a connection to the service the harness asks its counts of)`.
+fn start_unixd() -> Result<(Fs, Vec<u64>, u64), Detail> {
+    let (reg, mut root) = start_registry()?;
+    let publish = root.clone_conn(prt::ALL).map_err(|e| msg_e(e, line!()))?;
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/unixd")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let s = Startup::with(&[b"unixd"], &[], &[], &[(Role::ServiceRegistry, 0)]).unwrap();
+    let unixd = image
+        .spawn(
+            &s.encode_inline().map_err(|_| msg_at(line!()))?,
+            &[publish.ch],
+        )
+        .map(track)
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn unixd: {e:?}"));
+            d
+        })?;
+    let view = root
+        .view(&[b"unix"], prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut probe_view = root
+        .view(&[b"unix"], prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    let probe = probe_view
+        .open(b"unix", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    root.close();
+    Ok((view, vec![reg, unixd], probe.ch))
+}
+
+/// The service's counts `(records, claims held, claims waiting)`, asked on `conn`.
+fn unixd_counts(conn: u64) -> Result<(u32, u32, u32), Detail> {
+    use proto::unixrec as pu;
+    let req = pu::encode_info(7).map_err(|_| msg_at(line!()))?;
+    let mut rep = [0u8; 128];
+    let mut hs = [0u64; 3];
+    let (n, _) = rt::rpc::call(conn, &req, &[], &mut rep, &mut hs, sys::clock_get() + 5000)
+        .map_err(|_| msg_at(line!()))?;
+    let (_, st, rest) = pu::decode_reply(&rep[..n]).ok_or_else(|| msg_at(line!()))?;
+    ensure_eq!(st, pu::status::OK, "the service answered Info");
+    let i = pu::decode_info(rest).ok_or_else(|| msg_at(line!()))?;
+    Ok((i.records, i.claims, i.waiting))
+}
+
 /// [`ctest_case_out`], and a descriptor bundle (DSC2) for the program to start with: the end of a channel [`bundle_channel`] made, whose handles are the program's from then on (the
 /// role `Descriptors`, as a shell passes one on).
 fn ctest_case_bundle(
@@ -65392,6 +65444,15 @@ fn ctest_case_bundle(
         names.push((b"/run", give.len() as u32));
         give.push(run.ch);
     }
+    // (`/svc/unix`, where a description that two processes hold has its record: D31; a program that shares no socket never asks)
+    let unix_svc = if matches!(args.get(1), Some(&b"unix") | Some(&b"scm")) {
+        let (view, procs, probe) = start_unixd()?;
+        names.push((b"/svc", give.len() as u32));
+        give.push(view.ch);
+        Some((procs, probe))
+    } else {
+        None
+    };
     let mut roles: Vec<(Role, u32)> = Vec::new();
     if spawns {
         roles.push((Role::ServiceSpawn, give.len() as u32));
@@ -65448,6 +65509,29 @@ fn ctest_case_bundle(
     // for, is waited for before the job is read)
     if CTEST_COLLECTED.load(Ordering::SeqCst) {
         settle_collector()?;
+    }
+    // (every record of a shared description is gone with the last holder: the program ended with no process of its own left, and the service has been told of each close; a bounded look,
+    // for the service sees the closes on its own hart)
+    if let Some((procs, probe)) = &unix_svc {
+        let mut counts = unixd_counts(*probe)?;
+        for _ in 0..50 {
+            if counts.0 == 0 {
+                break;
+            }
+            nap(100)?;
+            counts = unixd_counts(*probe)?;
+        }
+        ensure_eq!(
+            counts,
+            (0, 0, 0),
+            "the record service holds no record and no claim when the program has ended"
+        );
+        // (its connections, and with them every duplicate it held, are let go before the job's charges are read)
+        sys::handle_close(*probe);
+        for &p in procs.iter().rev() {
+            sys::process_kill(p, 0);
+            wait_ended(p, 20_000)?;
+        }
     }
     // (a child that was left behind is ended with its parent: the job is empty, and every charge is back)
     job_settled(j, R::Processes, 0)?;
@@ -65776,6 +65860,190 @@ fn a_connect_to_a_full_listener_waits_for_an_accept() -> Outcome {
         "ctest unix fullwait printed a failure"
     );
     ensure_eq!(code, 0, "ctest unix fullwait exits 0");
+    Ok(())
+}
+
+/// D31, D33: what one holder of an AF_UNIX description does after `fork` is seen by the other (`ctest unix afterfork`, checked against a Linux host like the rest of unix.c): a bind and
+/// a listen by the child, a connect (a stream's and a datagram's), a `shutdown(SHUT_WR)`, a bind that ends the receive of a datagram socket that waited for a name, and what a read left of a
+/// message with a descriptor, read by the other holder. The rig then asks the record service that no record and no claim is left.
+fn what_a_holder_does_to_a_socket_after_fork_is_seen_by_the_other() -> Outcome {
+    let (code, out) = ctest_case_out(
+        &[b"ctest", b"unix", b"afterfork"],
+        u64::MAX,
+        None,
+        true,
+        true,
+    )?;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    if code != 0 || text.contains("FAIL") {
+        for line in text.lines() {
+            let mut l = b"d31: afterfork|".to_vec();
+            l.extend_from_slice(&line.as_bytes()[..line.len().min(200)]);
+            sys::debug_write(&l);
+        }
+    }
+    ensure!(
+        !text.contains("FAIL") && text.ends_with("all ok\n"),
+        "ctest unix afterfork printed a failure"
+    );
+    ensure_eq!(code, 0, "ctest unix afterfork exits 0");
+    Ok(())
+}
+
+/// One call to the record service: `(status, the reply after its header, the handles it carried)`.
+fn unixd_call(ch: u64, req: &[u8], send: &[u64]) -> Result<(i32, Vec<u8>, Vec<u64>), Detail> {
+    let mut rep = [0u8; 512];
+    let mut hs = [0u64; 3];
+    let (n, nh) = rt::rpc::call(ch, req, send, &mut rep, &mut hs, sys::clock_get() + 5000)
+        .map_err(|_| msg_at(line!()))?;
+    let (_, st, rest) = proto::unixrec::decode_reply(&rep[..n]).ok_or_else(|| msg_at(line!()))?;
+    Ok((st, rest.to_vec(), hs[..nh].to_vec()))
+}
+
+/// D31: the record service. A record is made, read, and claimed; a second claim waits for the first and is answered, with the state the first committed, when it commits; a claimant that
+/// dies lets the next have the claim with the state as it was; a claim of a version the record has is answered with no body; and the record goes with its last holder's handle.
+fn unixd_keeps_a_record_and_hands_its_claim_in_turn() -> Outcome {
+    use proto::unixrec as pu;
+    let (_view, procs, conn) = start_unixd()?;
+    // make: one record of two bytes and no handle
+    let req = pu::encode_make(1, 0, b"s1").map_err(|_| msg_at(line!()))?;
+    let (code, _, hs) = unixd_call(conn, &req, &[])?;
+    ensure_eq!(
+        (code, hs.len()),
+        (pu::status::OK, 1),
+        "a record is made, with its one handle"
+    );
+    let r = hs[0];
+    ensure_eq!(unixd_counts(conn)?, (1, 0, 0), "one record");
+    // an empty body is refused (it would mean `unchanged`)
+    let req = pu::encode_make(2, 0, b"").map_err(|_| msg_at(line!()))?;
+    let (code, _, _) = unixd_call(conn, &req, &[])?;
+    ensure_eq!(
+        code,
+        pu::status::BAD_REQUEST,
+        "a record with no state is refused"
+    );
+    // get: the state, then `unchanged` at its version
+    let req = pu::encode_get(3, 0).map_err(|_| msg_at(line!()))?;
+    let (code, rest, _) = unixd_call(r, &req, &[])?;
+    ensure_eq!(code, pu::status::OK, "get");
+    ensure_eq!(
+        pu::decode_state(&rest),
+        Some((1, &b"s1"[..])),
+        "version 1 holds the body"
+    );
+    let req = pu::encode_get(4, 1).map_err(|_| msg_at(line!()))?;
+    let (_, rest, _) = unixd_call(r, &req, &[])?;
+    ensure_eq!(
+        pu::decode_state(&rest),
+        Some((1, &b""[..])),
+        "at its own version, no body"
+    );
+    // the first claim
+    let (t1, t1_theirs) = channel()?;
+    let req = pu::encode_claim(5, 1).map_err(|_| msg_at(line!()))?;
+    let (code, rest, _) = unixd_call(r, &req, &[t1_theirs])?;
+    ensure_eq!(code, pu::status::OK, "the first claim is granted");
+    ensure_eq!(
+        pu::decode_state(&rest),
+        Some((1, &b""[..])),
+        "(the claimant had version 1)"
+    );
+    ensure_eq!(unixd_counts(conn)?, (1, 1, 0), "one claim held");
+    // a second claim waits (it is written, and its answer is not there)
+    let (t2, t2_theirs) = channel()?;
+    let req = pu::encode_claim(6, 0).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        st(sys::channel_write(
+            r,
+            req.as_ptr(),
+            req.len(),
+            &t2_theirs,
+            1
+        )),
+        Some(S::Ok),
+        "the second claim is written"
+    );
+    let w = sys::object_wait(r, sig::READABLE, sys::clock_get() + 300);
+    ensure!(
+        w.status != 0,
+        "the second claim is not answered while the first is held"
+    );
+    ensure_eq!(unixd_counts(conn)?, (1, 1, 1), "one claim waits");
+    // the first commits, with a new body; the second is answered with it
+    let req = pu::encode_commit(7, false, b"s2").map_err(|_| msg_at(line!()))?;
+    let (code, rest, _) = unixd_call(t1, &req, &[])?;
+    ensure_eq!(code, pu::status::OK, "commit");
+    ensure_eq!(
+        pu::decode_state(&rest).map(|x| x.0),
+        Some(2),
+        "the version rose"
+    );
+    let w = sys::object_wait(r, sig::READABLE, sys::clock_get() + 5000);
+    ensure_eq!(w.status, 0, "the second claim is answered");
+    let mut buf = [0u8; 256];
+    let mut hs = [0u64; 3];
+    let n = sys::channel_read(r, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), 3);
+    ensure_eq!(n.status, 0, "read the answer");
+    let (_, code, rest) = pu::decode_reply(&buf[..n.a1]).ok_or_else(|| msg_at(line!()))?;
+    ensure_eq!(code, pu::status::OK, "the second claim is granted");
+    ensure_eq!(
+        pu::decode_state(rest),
+        Some((2, &b"s2"[..])),
+        "with the state the first committed"
+    );
+    sys::handle_close(t1);
+    // a claim whose holder dies without a commit passes on with the state as it was
+    let (t3, t3_theirs) = channel()?;
+    let req = pu::encode_claim(8, 2).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        st(sys::channel_write(
+            r,
+            req.as_ptr(),
+            req.len(),
+            &t3_theirs,
+            1
+        )),
+        Some(S::Ok),
+        "the third claim is written"
+    );
+    sys::handle_close(t2);
+    let w = sys::object_wait(r, sig::READABLE, sys::clock_get() + 5000);
+    ensure_eq!(
+        w.status,
+        0,
+        "the third claim is answered when the second's holder is gone"
+    );
+    let n = sys::channel_read(r, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), 3);
+    let (_, code, rest) = pu::decode_reply(&buf[..n.a1]).ok_or_else(|| msg_at(line!()))?;
+    ensure_eq!(code, pu::status::OK, "the third claim is granted");
+    ensure_eq!(
+        pu::decode_state(rest),
+        Some((2, &b""[..])),
+        "at the version it had, nothing was lost"
+    );
+    sys::handle_close(t3);
+    // a commit by one that holds no claim: the connection of a claim that ended is closed (nothing to commit to)
+    // the record goes with its handle
+    sys::handle_close(r);
+    let mut counts = unixd_counts(conn)?;
+    for _ in 0..50 {
+        if counts.0 == 0 {
+            break;
+        }
+        nap(100)?;
+        counts = unixd_counts(conn)?;
+    }
+    ensure_eq!(
+        counts,
+        (0, 0, 0),
+        "the record and its claims are gone with the last holder"
+    );
+    sys::handle_close(conn);
+    for &p in procs.iter().rev() {
+        sys::process_kill(p, 0);
+        wait_ended(p, 20_000)?;
+    }
     Ok(())
 }
 
@@ -75552,6 +75820,14 @@ pub fn app_main() -> i32 {
         (
             "a_nonblocking_pipe_write_is_all_or_eagain",
             a_nonblocking_pipe_write_is_all_or_eagain,
+        ),
+        (
+            "unixd_keeps_a_record_and_hands_its_claim_in_turn",
+            unixd_keeps_a_record_and_hands_its_claim_in_turn,
+        ),
+        (
+            "what_a_holder_does_to_a_socket_after_fork_is_seen_by_the_other",
+            what_a_holder_does_to_a_socket_after_fork_is_seen_by_the_other,
         ),
         (
             "a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server",
