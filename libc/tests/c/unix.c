@@ -457,7 +457,7 @@ static void datagrams(void) {
     }
 #ifndef STANDALONE
     {
-        /* (on the heap, not static: a static buffer is in the data every `ctest` process owns, and a fork bomb of `ctest fork` pays it in every child) */
+        /* (on the heap, not static: a buffer this size is not a thing every `ctest` process should carry in its data) */
         enum { BIG = 70000 };
         char *big = calloc(BIG, 1);
         CHECKQ(big != NULL, "a buffer for the big datagrams");
@@ -659,7 +659,7 @@ static void two_acceptors(void) {
  * socket pair, and no server is asked for any of them). Prints nothing. */
 static int mebibyte(void) {
     enum { N = 32768 };
-    /* (on the heap, made before the first round: a static buffer is in the data every `ctest` process owns, and a fork bomb of `ctest fork` pays it in every child) */
+    /* (on the heap, made before the first round, so that nothing is made for the first time inside the window) */
     char *out = malloc(N), *in = malloc(N);
     char turn;
     if (out == NULL || in == NULL) return 9;

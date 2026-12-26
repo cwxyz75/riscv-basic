@@ -396,6 +396,13 @@ fn build_gzip(dir: &str) -> Option<PathBuf> {
     build_c_archive("gzip", &files, &flags)
 }
 
+/// `forkbomb`: one small C file of ours (`libc/tests/c/forkbomb.c`).
+fn build_forkbomb(dir: &str) -> Option<PathBuf> {
+    let src = Path::new(dir).join("../libc/tests/c/forkbomb.c");
+    println!("cargo:rerun-if-changed={}", src.display());
+    build_c_archive("forkbomb", &[src], &["-w".to_string(), "-O2".to_string()])
+}
+
 /// kilo (a 1300-line editor): the single file fetched by `make fetch-third-party`; without it `kilo` is a stub.
 fn build_kilo(dir: &str) -> Option<PathBuf> {
     let src = Path::new(dir).join("../third_party/fetched/kilo/src/kilo.c");
@@ -515,6 +522,9 @@ fn main() {
             println!("cargo:rustc-cfg=have_sqlite");
             println!("cargo:rustc-link-arg-bin=sqlite3={}", q.display());
             println!("cargo:rustc-link-arg-bin=sqlite3=--error-limit=0");
+        }
+        if let Some(f) = build_forkbomb(&dir) {
+            println!("cargo:rustc-link-arg-bin=forkbomb={}", f.display());
         }
         if let Some(g) = build_gzip(&dir) {
             println!("cargo:rustc-cfg=have_gzip");
