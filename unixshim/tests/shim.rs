@@ -376,7 +376,7 @@ fn the_signals_to_watch_are_those_that_change_the_answer() {
     assert_eq!(rx, rd | gone | bits::PEER_SHUT_WR);
     assert_eq!(tx, 0);
     let (rx, _) = signals_to_watch(Listener, POLLIN, false, l());
-    assert_eq!(rx, rd | gone);
+    assert_eq!(rx, rd, "a listener has no hang-up to tell");
 }
 
 #[test]
