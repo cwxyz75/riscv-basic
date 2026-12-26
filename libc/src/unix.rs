@@ -1115,6 +1115,14 @@ pub unsafe fn setsockopt(
                 _ => {}
             }
         }
+        // (T410: a stream's own end takes the mark, as a TCP socket's does; a message socket keeps none, as Linux's datagram sockets ignore it)
+        Ok(SetOpt::RcvLowat(v)) => {
+            if let State::Stream(e) = u.state() {
+                if let Err(e) = crate::lowat::set(e.s.h, v) {
+                    return fail(e);
+                }
+            }
+        }
         // (TCP's options and the linger have no meaning here, and are accepted as Linux accepts them on a socket that has none)
         Ok(_) => {}
         Err(e) => return fail(e),
@@ -1161,6 +1169,10 @@ pub unsafe fn getsockopt(
         SO_DOMAIN => i32::from(unixshim::AF_UNIX),
         SO_PROTOCOL => 0,
         SO_REUSEADDR => i32::from(u.reuse.load(Ordering::Relaxed)),
+        SO_RCVLOWAT => match u.state() {
+            State::Stream(e) => crate::lowat::get(e.s.h),
+            _ => 1,
+        },
         SO_RCVBUF => match u.rcvbuf.load(Ordering::Relaxed) {
             0 => BUF_DEFAULT,
             v => (v as i32).saturating_mul(2),

@@ -651,17 +651,19 @@ pub fn stream_read(
         h,
         &[[buf.as_mut_ptr() as u64, buf.len() as u64]],
         false,
+        false,
         gate,
         pair,
     )
 }
 
 /// [`stream_read`] into a vector (`socket_readv`, IPK3): one call moves at most `SOCKET_IO_MAX` bytes, the first that many of the vector. With `peek` (`MSG_PEEK`) the bytes are
-/// copied and stay queued; a peek waits as a read does, for the first byte or the end.
+/// copied and stay queued; a peek waits as a read does (for `SO_RCVLOWAT` bytes, T410), and with `waitall` (`MSG_PEEK | MSG_WAITALL`) for all of the vector.
 pub fn stream_readv(
     h: u64,
     iov: &[[u64; 2]],
     peek: bool,
+    waitall: bool,
     gate: crate::descflags::Gate,
     pair: bool,
 ) -> Result<usize, c_int> {
@@ -685,6 +687,30 @@ pub fn stream_readv(
         0
     };
     let deadline = gate.rcv_deadline();
+    // (T410: a blocking `recv` of a socket takes nothing before `min(SO_RCVLOWAT, len)` bytes are queued, or the stream has ended; `waitall` with a peek waits for all of
+    // `total`. A pipe has no mark)
+    if pair {
+        crate::lowat::wait_queued(
+            h,
+            total,
+            peek && waitall,
+            &mut || gate.flags() & NONBLOCK == 0,
+            &mut || {
+                let own = (h, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED);
+                let shut = gate.shut_rd_binding();
+                let w = match shut {
+                    Some(b) => wait_any(&[own, b], deadline, deadline == u64::MAX),
+                    None => wait_any(&[own], deadline, deadline == u64::MAX),
+                };
+                match w {
+                    Wait::Interrupted => Err(EINTR),
+                    Wait::NoRoom => Err(12),
+                    Wait::Timeout => Err(EAGAIN),
+                    _ => Ok(()),
+                }
+            },
+        )?;
+    }
     loop {
         let r = sys::socket_xferv(h, false, iov, flags);
         match r.status() {

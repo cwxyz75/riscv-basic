@@ -182,12 +182,19 @@ static void pipe_size(void) {
     errno = 0;
     CHECK(fcntl(p[0], F_SETPIPE_SZ, 4096) < 0 && errno == EBUSY, "a size below what is queued is EBUSY");
     CHECK(fcntl(p[0], F_SETPIPE_SZ, 16384) == 16384, "one that holds it is taken");
+    /* T406: either end sizes the pipe */
+    CHECK(fcntl(p[1], F_SETPIPE_SZ, 65536) == 65536, "the write end sizes the pipe too");
+    CHECK(fcntl(p[0], F_GETPIPE_SZ) == 65536, "and the read end sees it");
+    errno = 0;
+    CHECK(fcntl(p[1], F_SETPIPE_SZ, 4096) < 0 && errno == EBUSY, "a size below what is queued is EBUSY from the write end too");
 #ifndef STANDALONE
     /* (OS only, silent) a negative size is EINVAL; over 1 MiB is EPERM, as for a program without privilege */
     errno = 0;
     SILENT(fcntl(p[0], F_SETPIPE_SZ, -5) < 0 && errno == EINVAL, "a negative size is EINVAL");
     errno = 0;
     SILENT(fcntl(p[0], F_SETPIPE_SZ, (1 << 20) + 1) < 0 && errno == EPERM, "a size over 1 MiB is EPERM");
+    errno = 0;
+    SILENT(fcntl(p[1], F_SETPIPE_SZ, (1 << 20) + 1) < 0 && errno == EPERM, "and from the write end");
 #endif
     close(p[0]);
     close(p[1]);

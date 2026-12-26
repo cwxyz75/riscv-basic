@@ -145,6 +145,43 @@ static void *late_writer(void *arg) {
     return NULL;
 }
 
+/* T410: `MSG_PEEK | MSG_WAITALL` waits until all the bytes asked for are queued and takes none of them; `SO_RCVLOWAT` is the least a blocking `recv` waits for. */
+static void *late_writer_5(void *arg) {
+    struct late *l = arg;
+    msleep(30);
+    send(l->fd, "abc", 3, 0);
+    msleep(30);
+    send(l->fd, "de", 2, 0);
+    return NULL;
+}
+
+static void peek_waitall_and_lowat_test(int a, int b) {
+    char buf[16];
+    struct late l = {a};
+    pthread_t t;
+    pthread_create(&t, NULL, late_writer, &l);
+    memset(buf, 0, sizeof buf);
+    CHECK(recv(b, buf, 10, MSG_PEEK | MSG_WAITALL) == 10 && memcmp(buf, "0123456789", 10) == 0, "MSG_PEEK | MSG_WAITALL waits for all 10 bytes that two writes bring");
+    pthread_join(t, NULL);
+    CHECK(nread(b) == 10, "and takes none of them");
+    memset(buf, 0, sizeof buf);
+    CHECK(recv(b, buf, 10, 0) == 10 && memcmp(buf, "0123456789", 10) == 0, "a read then takes all 10");
+    int lw = 0;
+    socklen_t ll = sizeof lw;
+    CHECK(getsockopt(b, SOL_SOCKET, SO_RCVLOWAT, &lw, &ll) == 0 && lw == 1, "SO_RCVLOWAT is 1 at first");
+    lw = 5;
+    CHECK(setsockopt(b, SOL_SOCKET, SO_RCVLOWAT, &lw, sizeof lw) == 0, "SO_RCVLOWAT of 5");
+    lw = 0;
+    CHECK(getsockopt(b, SOL_SOCKET, SO_RCVLOWAT, &lw, &ll) == 0 && lw == 5, "getsockopt says 5");
+    l.fd = a;
+    pthread_create(&t, NULL, late_writer_5, &l);
+    memset(buf, 0, sizeof buf);
+    CHECK(recv(b, buf, 16, 0) == 5 && memcmp(buf, "abcde", 5) == 0, "a blocking recv waits for SO_RCVLOWAT bytes, and takes what is queued");
+    pthread_join(t, NULL);
+    lw = 1;
+    CHECK(setsockopt(b, SOL_SOCKET, SO_RCVLOWAT, &lw, sizeof lw) == 0, "SO_RCVLOWAT back to 1");
+}
+
 static void waitall_test(int a, int b) {
     struct late l = {a};
     pthread_t t;
@@ -345,6 +382,19 @@ static void tcp_test(void) {
     char rest[32];
     CHECK(recv(s, rest, 15, MSG_WAITALL) == 15 && memcmp(rest, "/index HTTP/1.0", 15) == 0, "MSG_WAITALL for the 15 that are left");
 
+    /* SO_RCVLOWAT: a TCP stream is readable (poll) only once that many bytes are queued */
+    int lw = 8;
+    CHECK(setsockopt(s, SOL_SOCKET, SO_RCVLOWAT, &lw, sizeof lw) == 0, "SO_RCVLOWAT of 8 on a TCP stream");
+    CHECK(send(c, "12345", 5, 0) == 5, "5 bytes are sent");
+    msleep(100);
+    struct pollfd pl = {s, POLLIN, 0};
+    CHECK(poll(&pl, 1, 300) == 0, "poll: 5 bytes are below the mark of 8: not readable");
+    CHECK(send(c, "678", 3, 0) == 3, "3 more are sent");
+    CHECK(poll(&pl, 1, 5000) == 1 && (pl.revents & POLLIN), "poll: 8 bytes reach the mark");
+    CHECK(recv(s, rest, 16, 0) == 8 && memcmp(rest, "12345678", 8) == 0, "and recv takes the 8");
+    lw = 1;
+    CHECK(setsockopt(s, SOL_SOCKET, SO_RCVLOWAT, &lw, sizeof lw) == 0, "SO_RCVLOWAT back to 1");
+
     /* writev, and a reader that takes it in two readv calls */
     struct iovec w2[2] = {{"first ", 6}, {"second", 6}};
     CHECK(writev(s, w2, 2) == 12, "writev on a TCP stream");
@@ -390,10 +440,11 @@ static void rcvbuf_test(void) {
     }
     CHECK(sent > 65536 && queued > 65536 && queued <= sent, "with no reader, a receiver that asked for a large buffer holds more than 64 KiB");
 #ifndef STANDALONE
-    /* on the OS the receiver's own end is sized by the program (the reported 400,000), not the 64 KiB of a default end: it holds more than four times that */
-    CHECK(queued > 262144, "the receiver's end of the connection is as large as it asked for");
+    /* on the OS the receiver's own end is sized by the program (the reported 400,000, T409: its pages are the program's job's, not the stack's): it holds more than four times the default 64 KiB,
+     * and the figure is a ceiling, as Linux's is, not a promise: the program may count on three quarters of what it asked for and no more than all of it */
+    CHECK(queued > 262144 && queued <= got, "the receiver's end holds most of what it asked for, and no more: the figure is a ceiling");
 #else
-    printf("ok: the receiver's end of the connection is as large as it asked for\n");
+    printf("ok: the receiver's end holds most of what it asked for, and no more: the figure is a ceiling\n");
 #endif
     long total = 0;
     char buf[16384];
@@ -429,6 +480,7 @@ int msgs_test(int argc, char **argv) {
     int sv[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "a socketpair");
     stream_vectors(sv[0], sv[1]);
+    peek_waitall_and_lowat_test(sv[0], sv[1]);
     waitall_test(sv[0], sv[1]);
     close(sv[0]);
     close(sv[1]);

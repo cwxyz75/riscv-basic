@@ -20,7 +20,15 @@
 //! make no new one. Two processes blocked in `recvfrom` do not spin: the channel's READABLE counts only what a read can take (NR8), so no lock orders the readers.
 //! **What differs from Linux, by design** (recorded here and in TEST-TOOLS.md's SKT3 row, not as a decision number): the time-outs and a positive linger time are copied, not shared;
 //! a stream socket has its port at `listen`, not at `bind(0)` (a program that binds port 0 and asks `getsockname` before `listen` gets 0: the tests use fixed ports); a `SO_SNDBUF` or
-//! `SO_RCVBUF` set on a listener after `listen` reaches no accepted connection, in any holder (the stack takes the sizes at `listen`; Linux's accepted socket inherits the current ones).
+//! `SO_RCVBUF` set on a listener after `listen` reaches no accepted connection, in any holder (the stack takes the sizes at `listen`; Linux's accepted socket inherits the current ones);
+//! **`SO_RCVBUF` is a ceiling, not a promise** (T409, OD457): `getsockopt` reports twice what was stored, as Linux does, and the library sets its end's capacity to that figure
+//! (`socket_set_capacity`), but what a receiver that does not read holds is about four fifths of it (a queue of pages: what the stack delivers in pieces fills the page it is in, and
+//! the stack's own buffer holds the rest), as Linux's `SO_RCVBUF` is not what is delivered either. The pages of the end are the program's own (its job pays for them, not the stack's),
+//! so what the figure can reach is the program's job's kernel-byte limit, not what the other connections of the stack use.
+//! **`SO_RCVLOWAT`** (T410) is the end's own, in the kernel, so every holder and every `poll` sees it: a stream is readable only once that many bytes are queued or the stream has ended
+//! (a datagram socket takes the option and ignores it, as Linux's UDP does); a blocking `recv` waits for `min(lowat, len)` bytes; `MSG_PEEK | MSG_WAITALL` waits for all of `len` by raising
+//! the mark for the length of the wait (another holder's `poll` sees the raised mark meanwhile). A mark above what the queue can hold, or a full queue of small pieces, is readable once
+//! the writer can put no more in.
 //! **Cost of sharing.** A call that finds its data or room asks no flag: the shared flags are an `object_signals` of the description event, asked after `WouldBlock` as a pipe's are
 //! (a receive on a socket another process holds still returns bytes queued before that process's `shutdown(SHUT_RD)`, as Linux's stream does; the end comes when the queue is empty).
 //! An address-less send of a datagram socket another process holds goes to "the connected peer" (0.0.0.0 port 0, which the stack fills in), so that no question is asked and a peer
@@ -236,6 +244,8 @@ struct Shared {
     snd_buf: u32,
     rcv_buf: u32,
     nodelay: bool,
+    /// `SO_RCVLOWAT` as set before there was an end to set it on (0: not set, the mark is 1): applied when the connection is made, and inherited by an accepted one.
+    lowat: i32,
     /// `SO_LINGER` as set (the stack keeps the abort, `LINGER_ABORT`; the time to wait is this process's).
     linger: Linger,
     /// `l_linger` as the program set it, for `getsockopt`.
@@ -729,6 +739,7 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
                 let _ = st.set_option(proto::net::option::LINGER_ABORT, 1);
             }
             size_receive_end(&st, rcv);
+            apply_lowat(&st, sock.shared.lock().lowat);
             Arc::new(Ep::Stream(st))
         }
         Err(e) => return fail(e),
@@ -770,6 +781,13 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
 /// `SO_RCVBUF`'s other half (SKT4, OD442 (2)): the stack keeps the size the program stored for its own receive buffer, and the library's end of the connection holds as many bytes
 /// as `getsockopt` reports (the stored size doubled, as Linux does), so that a large window is not throttled by the kernel socket's 64 KiB. The stack never grows this end itself.
 /// With nothing stored the end keeps its default.
+/// `SO_RCVLOWAT` stored before the end existed, applied to it (T410).
+fn apply_lowat(st: &Stream, stored: i32) {
+    if stored > 1 {
+        let _ = crate::lowat::set(st.socket(), stored);
+    }
+}
+
 fn size_receive_end(st: &Stream, stored: u32) {
     if stored != 0 {
         let _ = st.set_capacity(u64::from(stored) * 2);
@@ -864,6 +882,8 @@ pub unsafe extern "C" fn accept4(
     let remote = stream.remote();
     // (the listener's `SO_RCVBUF` is the accepted connection's)
     size_receive_end(&stream, sock.shared.lock().rcv_buf);
+    let lowat = sock.shared.lock().lowat;
+    apply_lowat(&stream, lowat);
     let new = SockObj::new(
         true,
         flags & sockshim::SOCK_NONBLOCK != 0,
@@ -1060,6 +1080,17 @@ pub fn sock_recvv(
             }
             if total == 0 {
                 return 0;
+            }
+            // (T410: a blocking call takes nothing before `min(SO_RCVLOWAT, len)` bytes are queued, or the stream has ended; with `MSG_PEEK | MSG_WAITALL` it waits for all
+            // of `len`. The kernel's READABLE is the wait, so `poll` and the others agree)
+            if let Err(e) = crate::lowat::wait_queued(
+                st.socket(),
+                total,
+                fl.peek && fl.waitall,
+                &mut || !nonblock(),
+                &mut || wait_to_read(sock, st.read_wait(), deadline, ms),
+            ) {
+                return failn(e);
             }
             // (a peek ends at the first look: it takes nothing, so going on would see the same bytes)
             let all = fl.waitall && !fl.peek;
@@ -1698,6 +1729,18 @@ pub unsafe extern "C" fn setsockopt(
         }
         SetOpt::RcvTimeoutMs(ms) => sock.rx.lock().ms = ms,
         SetOpt::SndTimeoutMs(ms) => sock.tx.lock().ms = ms,
+        // (T410: the kernel's, so every holder's. A datagram socket accepts it and keeps nothing, as Linux's UDP ignores it; a stream that is not connected yet has no end
+        // to set: Linux keeps the value for it, and so does `shared.lowat`, which `connect` and `accept` apply)
+        SetOpt::RcvLowat(v) => {
+            sock.shared.lock().lowat = v.max(1);
+            if let Some(ep) = stream() {
+                if let Ep::Stream(st) = &*ep {
+                    if let Err(e) = crate::lowat::set(st.socket(), v) {
+                        return fail(e);
+                    }
+                }
+            }
+        }
         SetOpt::NoDelay(on) => {
             sock.shared.lock().nodelay = on;
             tell(proto::net::option::NODELAY, u32::from(on));
@@ -1777,6 +1820,11 @@ pub unsafe extern "C" fn getsockopt(
         (opt::IPPROTO_TCP, opt::TCP_NODELAY) => {
             i32::from(stack_record(&sock).map_or(sock.shared.lock().nodelay, |q| q.nodelay))
         }
+        // (T410: the end's own mark when there is one, else what was stored for it)
+        (opt::SOL_SOCKET, opt::SO_RCVLOWAT) => match sock.endpoint().as_deref() {
+            Some(Ep::Stream(st)) => crate::lowat::get(st.socket()),
+            _ => sock.shared.lock().lowat.max(1),
+        },
         (opt::SOL_SOCKET, opt::SO_LINGER) => {
             // struct linger { int l_onoff; int l_linger }: eight bytes
             if (*len as usize) < 8 {

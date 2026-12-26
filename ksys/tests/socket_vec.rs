@@ -405,6 +405,7 @@ fn the_socket_topic_counts_every_byte() {
             queued: 0,
             capacity: abi::limits::SOCKET_CAPACITY_DEFAULT as u64,
             peer_room: abi::limits::SOCKET_CAPACITY_DEFAULT as u64,
+            watermark: 1,
             ..Default::default()
         }
     );
