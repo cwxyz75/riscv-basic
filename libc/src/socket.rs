@@ -398,6 +398,11 @@ unsafe fn addr_in(addr: *const c_void, len: u32) -> Result<([u8; 4], u16), c_int
     sockshim::parse_sockaddr_in(b)
 }
 
+/// Whether the address names the family `AF_UNSPEC` (a datagram socket's disconnect).
+unsafe fn family_is_unspec(addr: *const c_void, len: u32) -> bool {
+    !addr.is_null() && len >= 2 && core::ptr::read_unaligned(addr as *const u16) == 0
+}
+
 unsafe fn put_addr(addr: *mut c_void, len: *mut u32, a: ([u8; 4], u16)) {
     if addr.is_null() || len.is_null() {
         return;
@@ -461,16 +466,34 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
         Ok(s) => s,
         Err(e) => return fail(e),
     };
-    let (a, port) = match addr_in(addr, len) {
-        Ok(x) => x,
-        Err(e) => return fail(e),
+    // (`connect` of a datagram socket to `AF_UNSPEC` disconnects it: its address is not read)
+    let (a, port) = if !sock.stream && family_is_unspec(addr, len) {
+        ([0; 4], 0)
+    } else {
+        match addr_in(addr, len) {
+            Ok(x) => x,
+            Err(e) => return fail(e),
+        }
     };
     if !sock.stream {
         if let Err(e) = ensure_udp(&sock) {
             return fail(e);
         }
-        sock.rx.lock().peer = Some((a, port));
-        sock.tx.lock().peer = Some((a, port));
+        // the stack keeps the peer and drops the others' datagrams (NET-SPEC 6.6); the library keeps it only as the destination of a send
+        let ep = sock.endpoint();
+        let Some(Ep::Udp(u)) = ep.as_deref() else {
+            return fail(EINVAL);
+        };
+        let peer = if family_is_unspec(addr, len) {
+            None
+        } else {
+            Some((a, port))
+        };
+        if let Err(e) = u.connect(peer) {
+            return fail(errno_of_net(e));
+        }
+        sock.rx.lock().peer = peer;
+        sock.tx.lock().peer = peer;
         return 0;
     }
     let ctl = sock.ctl.lock();
@@ -674,6 +697,29 @@ fn connected(st: &Stream, nonblock: bool, deadline: u64, ms: u64) -> Result<(), 
     }
 }
 
+/// What a receive asks beyond a plain read.
+#[derive(Clone, Copy, Default)]
+pub struct RecvFlags {
+    pub dontwait: bool,
+    /// `MSG_PEEK` on a datagram socket: the datagram stays queued.
+    pub peek: bool,
+    /// `MSG_TRUNC` on a datagram socket: the result is the datagram's real length, not what fitted.
+    pub trunc: bool,
+}
+
+/// The pending error of a datagram endpoint, taken: `ECONNREFUSED` if a port unreachable came back from its peer, once for every holder (the stack takes
+/// it, and the endpoint's error bit goes down). Nothing if the bit is down or another holder took the error first.
+fn udp_take_error(u: &Udp) -> Result<(), c_int> {
+    if !u.error_pending() {
+        return Ok(());
+    }
+    match u.query(true) {
+        Ok(q) if q.error != 0 => Err(sockshim::errno_of_status(q.error)),
+        Ok(_) => Ok(()),
+        Err(e) => Err(errno_of_net(e)),
+    }
+}
+
 /// Receive on a socket descriptor (`read`, `recv`, `recvfrom`). `from` receives the datagram's source.
 pub fn sock_recv(
     sock: &SockRef,
@@ -681,11 +727,29 @@ pub fn sock_recv(
     dontwait: bool,
     from: Option<&mut Option<([u8; 4], u16)>>,
 ) -> isize {
+    sock_recv_flags(
+        sock,
+        buf,
+        RecvFlags {
+            dontwait,
+            ..RecvFlags::default()
+        },
+        from,
+    )
+}
+
+/// `sock_recv` with the flags of a datagram receive.
+pub fn sock_recv_flags(
+    sock: &SockRef,
+    buf: &mut [u8],
+    flags: RecvFlags,
+    from: Option<&mut Option<([u8; 4], u16)>>,
+) -> isize {
     if sock.shut_rd.load(Ordering::Relaxed) {
         return 0;
     }
     let (ep, _, ms) = SockObj::half(&sock.rx);
-    let nonblock = sock.nonblocking() || dontwait;
+    let nonblock = sock.nonblocking() || flags.dontwait;
     let deadline = deadline_of(ms);
     match ep.as_deref() {
         Some(Ep::Stream(st)) => {
@@ -707,26 +771,28 @@ pub fn sock_recv(
                 }
             }
         }
+        // (the stack filters a connected socket's datagrams: whatever arrives is for this socket)
         Some(Ep::Udp(u)) => loop {
-            match u.try_recv() {
+            // a socket whose peer sent a port unreachable (a pending error stays through a disconnect, as Linux's `sk_err` does) fails the call with `ECONNREFUSED` before it reads (Linux's `sk_err`, taken first)
+            if let Err(e) = udp_take_error(u) {
+                return failn(e);
+            }
+            match u.try_recv_into(buf, flags.peek) {
                 Ok(d) => {
-                    // (the peer as it is now: a `connect` of another thread may have set it while this one waited)
-                    let peer = sock.rx.lock().peer;
-                    if peer.is_some_and(|p| p != (d.src, d.port)) {
-                        continue; // a connected UDP socket sees only its peer's datagrams
-                    }
-                    let n = d.payload.len().min(buf.len());
-                    buf[..n].copy_from_slice(&d.payload[..n]);
                     if let Some(f) = from {
                         *f = Some((d.src, d.port));
                     }
-                    return n as isize;
+                    return if flags.trunc {
+                        d.len
+                    } else {
+                        d.len.min(buf.len())
+                    } as isize;
                 }
                 Err(NetError::WouldBlock) => {
                     if nonblock {
                         return failn(EAGAIN);
                     }
-                    if let Err(e) = wait_on(u.recv_wait(), deadline, ms) {
+                    if let Err(e) = wait_on(u.recv_wait_with_error(), deadline, ms) {
                         return failn(e);
                     }
                 }
@@ -814,6 +880,10 @@ pub fn sock_send(sock: &SockRef, data: &[u8], dontwait: bool, to: Option<([u8; 4
             done as isize
         }
         Some(Ep::Udp(u)) => {
+            // a socket whose peer sent a port unreachable (a pending error stays through a disconnect, as Linux's `sk_err` does) fails the next call with `ECONNREFUSED`, and the datagram is not sent
+            if let Err(e) = udp_take_error(u) {
+                return failn(e);
+            }
             let Some((a, p)) = to.or(peer) else {
                 return failn(EDESTADDRREQ);
             };
@@ -838,6 +908,7 @@ const MSG_DONTWAIT: c_int = 0x40;
 const MSG_NOSIGNAL: c_int = 0x4000;
 const MSG_OOB: c_int = 1;
 const MSG_PEEK: c_int = 2;
+const MSG_TRUNC: c_int = 0x20;
 
 #[no_mangle]
 pub unsafe extern "C" fn sendto(
@@ -937,15 +1008,29 @@ pub unsafe extern "C" fn recvfrom(
         Ok(s) => s,
         Err(e) => return failn(e),
     };
-    if flags & (MSG_OOB | MSG_PEEK) != 0 {
+    if flags & MSG_OOB != 0 || (sock.stream && flags & MSG_PEEK != 0) {
         return failn(EOPNOTSUPP);
     }
-    if n == 0 {
+    // (a datagram of any length is taken by a receive of none, as Linux does; a stream's read of none is 0)
+    if n == 0 && sock.stream {
         return 0;
     }
-    let out = core::slice::from_raw_parts_mut(buf as *mut u8, n);
+    let out: &mut [u8] = if n == 0 {
+        &mut []
+    } else {
+        core::slice::from_raw_parts_mut(buf as *mut u8, n)
+    };
     let mut src = None;
-    let r = sock_recv(&sock, out, flags & MSG_DONTWAIT != 0, Some(&mut src));
+    let r = sock_recv_flags(
+        &sock,
+        out,
+        RecvFlags {
+            dontwait: flags & MSG_DONTWAIT != 0,
+            peek: flags & MSG_PEEK != 0,
+            trunc: !sock.stream && flags & MSG_TRUNC != 0,
+        },
+        Some(&mut src),
+    );
     if r >= 0 {
         if let Some(a) = src {
             put_addr(from, fromlen, a);
@@ -1126,12 +1211,18 @@ pub unsafe extern "C" fn getsockopt(
         }
         (opt::SOL_SOCKET, opt::SO_ERROR) => {
             // the stack's pending error, taken once: the first holder of the socket to ask has it and the rest read 0 (a failed connect's reason, a
-            // reset's). A socket with no stream endpoint has none (a datagram endpoint's is SKT5's).
+            // reset's).
             match sock.endpoint().as_deref() {
                 Some(Ep::Stream(st)) => match st.query(true) {
                     Ok(q) if q.error != 0 => sockshim::errno_of_status(q.error),
                     Ok(_) => 0,
                     Err(e) => errno_of_stream(e),
+                },
+                // a datagram endpoint's: a port unreachable from its connected peer (`ECONNREFUSED`), taken once, as a stream's error is
+                Some(Ep::Udp(u)) => match u.query(true) {
+                    Ok(q) if q.error != 0 => sockshim::errno_of_status(q.error),
+                    Ok(_) => 0,
+                    Err(e) => errno_of_net(e),
                 },
                 _ => 0,
             }

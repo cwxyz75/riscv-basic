@@ -1244,6 +1244,37 @@ mod streams {
         // (any other flag is refused, never half-read)
         assert_eq!(pn::decode_ep_request(&[20, 0, 0, 0, 2, 0, 0, 0]), None);
         assert_eq!(pn::decode_ep_request(&[20, 0, 0, 0]), None);
+        // SKT5: `ConnectUdp` and the error bit of a UDP endpoint's channel
+        assert_eq!(pn::ep::CONNECT_UDP, 22);
+        assert_eq!(pn::udp_bits::ERROR, 1 << 24);
+        assert_eq!(
+            pn::encode_connect_udp(Some(([10, 0, 2, 2], 53))),
+            [22, 0, 0, 0, 10, 0, 2, 2, 53, 0, 0, 0]
+        );
+        assert_eq!(
+            pn::encode_connect_udp(None),
+            [22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]
+        );
+        for peer in [Some(([10, 0, 2, 2], 53)), Some(([0; 4], 0)), None] {
+            assert_eq!(
+                pn::decode_ep_request(&pn::encode_connect_udp(peer)),
+                Some(EpRequest::ConnectUdp { peer })
+            );
+        }
+        // (a disconnect names no address; an unknown flag, a short or a long message is refused, never half-read)
+        assert_eq!(
+            pn::decode_ep_request(&[22, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0]),
+            None
+        );
+        assert_eq!(
+            pn::decode_ep_request(&[22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0]),
+            None
+        );
+        assert_eq!(pn::decode_ep_request(&[22, 0, 0, 0, 0, 0, 0, 0]), None);
+        assert_eq!(
+            pn::decode_ep_request(&[22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            None
+        );
         assert_eq!(pn::encode_watch_drain(), [21, 0, 0, 0]);
         assert_eq!(
             pn::decode_ep_request(&pn::encode_watch_drain()),

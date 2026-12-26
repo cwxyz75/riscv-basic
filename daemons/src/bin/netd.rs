@@ -743,6 +743,17 @@ impl Netd {
                     ttl,
                     payload,
                 } => self.deliver(ep, |d| pn::encode_echo_reply(d, src, seq, ttl, &payload)),
+                // a port unreachable for a connected UDP endpoint: its error bit goes up on the client's end of its channel (a level; `Query` lowers it),
+                // set again at each arrival so that a binding with EDGE hears every one
+                // (only while the error is still pending in the core: a `Query` that took it since leaves no bit with no error behind. The event and this
+                // raise are in one pass, with no request handled between, and this check keeps it so if that ever changes)
+                Event::UdpError { ep } => {
+                    let pending = self.net.udp_record(ep).is_some_and(|r| r.error);
+                    let ch = self.eps.get(&ep).and_then(|&key| self.core.channel_of(key));
+                    if let (true, Some(ch)) = (pending, ch) {
+                        let _ = sys::object_signal_peer(ch, 0, pn::udp_bits::ERROR);
+                    }
+                }
                 Event::Notice {
                     ep,
                     code,
@@ -1066,23 +1077,40 @@ impl Netd {
                 cookie,
                 self.net.send_echo(ep, dst, seq, payload, cookie, now),
             ),
-            // (a datagram endpoint's record: its port; it has no error to take until SKT5)
-            EpRequest::Query { .. } => {
+            // a UDP endpoint's record: its binding, its peer if connected, and the pending error, which is taken once; the bit that says there is one goes
+            // down with it (OD442 (3)), before the answer, so the caller who has the error never sees the bit up for it
+            EpRequest::Query { take_error } => {
+                let rec = self.net.udp_record(ep);
                 let port = match self.core.conn(key) {
                     Some(Conn::Endpoint { port, .. }) => *port,
                     _ => 0,
                 };
+                let mut error = 0;
+                if take_error && self.net.take_udp_error(ep) {
+                    error = pn::status::CONN_REFUSED;
+                    if let Some(ch) = self.core.channel_of(key) {
+                        let _ = sys::object_signal_peer(ch, pn::udp_bits::ERROR, 0);
+                    }
+                }
                 let q = pn::QueryReply {
                     state: pn::query_state::FRESH,
                     nodelay: false,
                     linger_abort: false,
-                    local: ([0; 4], port),
-                    remote: ([0; 4], 0),
+                    local: (rec.and_then(|r| r.addr).unwrap_or([0; 4]), port),
+                    remote: rec.and_then(|r| r.peer).unwrap_or(([0; 4], 0)),
                     snd_buf: 0,
                     rcv_buf: 0,
-                    error: 0,
+                    error,
                 };
                 return self.ep_reply(rq, pn::status::OK, &pn::encode_query_reply(&q));
+            }
+            // connect to one peer, or disconnect: the stack drops the others' datagrams from now on
+            EpRequest::ConnectUdp { peer } => {
+                let status = match self.net.connect_udp(ep, peer) {
+                    Ok(()) => pn::status::OK,
+                    Err(_) => pn::status::BAD_REQUEST,
+                };
+                return self.ep_reply(rq, status, &[]);
             }
             // stream operations on a datagram endpoint: a protocol violation
             _ => return self.core.violation(key),
