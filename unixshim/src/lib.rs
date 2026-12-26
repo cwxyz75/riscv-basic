@@ -14,6 +14,7 @@ extern crate alloc;
 
 pub mod record;
 pub mod rights;
+pub mod streamrights;
 
 use alloc::vec::Vec;
 use sockshim::{reported, Local, POLLHUP, POLLIN, POLLOUT, POLLRDHUP};
@@ -218,6 +219,10 @@ pub fn abstract_node_path(name: &[u8]) -> Vec<u8> {
 /// The version byte of both messages.
 pub const WIRE_VERSION: u8 = 1;
 
+/// The version byte of a hello of the **one-queue design** (OQ3, OD464): a stream's hello carries one handle, its socket end, where [`WIRE_VERSION`]'s carries two (the socket end and the side
+/// channel). New beside the old: libc builds and reads version [`WIRE_VERSION`] until OQ4 moves it and the hello together (a datagram's header does not change and keeps its own byte).
+pub const HELLO_VERSION_ONE_QUEUE: u8 = 2;
+
 /// Which sort of connection a hello asks for (and so how many handles ride with it: a stream's socket end and side channel, a sequenced-packet's channel end).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HelloKind {
@@ -231,6 +236,14 @@ impl HelloKind {
         match self {
             HelloKind::Stream => 2,
             HelloKind::SeqPacket => 1,
+        }
+    }
+
+    /// The handles that travel with a hello of `version` ([`WIRE_VERSION`] or [`HELLO_VERSION_ONE_QUEUE`]): a stream's is one from the one-queue version on.
+    pub fn handles_at(self, version: u8) -> usize {
+        match self {
+            HelloKind::Stream if version >= HELLO_VERSION_ONE_QUEUE => 1,
+            _ => self.handles(),
         }
     }
 
@@ -249,12 +262,21 @@ const HELLO_HEADER: usize = 6;
 
 /// The hello a `connect` writes: `version, kind, name kind, 0, name length (u16 LE), name`, zero-padded to [`HELLO_BYTES`].
 pub fn encode_hello(kind: HelloKind, from: &Addr) -> Result<[u8; HELLO_BYTES], i32> {
+    encode_hello_at(WIRE_VERSION, kind, from)
+}
+
+/// [`encode_hello`] with the hello's `version` ([`WIRE_VERSION`] or [`HELLO_VERSION_ONE_QUEUE`]; the layout is the same).
+pub fn encode_hello_at(
+    version: u8,
+    kind: HelloKind,
+    from: &Addr,
+) -> Result<[u8; HELLO_BYTES], i32> {
     let name = from.bytes();
     if name.len() > SUN_PATH {
         return Err(EINVAL);
     }
     let mut b = [0u8; HELLO_BYTES];
-    b[0] = WIRE_VERSION;
+    b[0] = version;
     b[1] = match kind {
         HelloKind::Stream => 1,
         HelloKind::SeqPacket => 2,
@@ -268,7 +290,12 @@ pub fn encode_hello(kind: HelloKind, from: &Addr) -> Result<[u8; HELLO_BYTES], i
 /// A hello read back, or `None` for anything the writer would not have made: the wrong size or version, an unknown kind, a name that does not fit its kind, padding that is
 /// not zero. (A connector is any program that holds the node's handle: a listener trusts nothing in it.)
 pub fn decode_hello(b: &[u8]) -> Option<(HelloKind, Addr)> {
-    if b.len() != HELLO_BYTES || b[0] != WIRE_VERSION || b[3] != 0 {
+    decode_hello_at(WIRE_VERSION, b)
+}
+
+/// [`decode_hello`] for a hello of exactly `version`: any other is refused.
+pub fn decode_hello_at(version: u8, b: &[u8]) -> Option<(HelloKind, Addr)> {
+    if b.len() != HELLO_BYTES || b[0] != version || b[3] != 0 {
         return None;
     }
     let kind = match b[1] {

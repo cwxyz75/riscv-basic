@@ -10,4 +10,9 @@ proto = { path = "../proto" }
 sockshim = { path = "../sockshim" }
 
 [dev-dependencies]
+fdbundle = { path = "../fdbundle" }
 kcore = { path = "../kcore", features = ["std-cells"] }
+
+[features]
+# OQ3's negative control: a read that stops exactly short of a record's first byte delivers the record (rights before their byte)
+fault-rights-early = []
