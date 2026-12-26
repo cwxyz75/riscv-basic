@@ -3901,6 +3901,7 @@ pub fn four_processes_accept_from_one_listener_and_lose_none() -> Outcome {
             h.send_data(b'R', &3000u16.to_le_bytes(), None)?;
         }
         let mut next = 0u32;
+        let mut clients = Vec::new();
         while next < N {
             let mut wave = Vec::new();
             for _ in 0..WAVE.min(N - next) {
@@ -3916,17 +3917,20 @@ pub fn four_processes_accept_from_one_listener_and_lose_none() -> Outcome {
                 p.write_all(&id.to_le_bytes(), t(30_000))
                     .map_err(|e| detail(&alloc::format!("connection {id}: write {e:?}")))?;
             }
-            // (the clients close at the end of the wave: the data and the FIN are read by whoever accepted the connection)
+            // (the clients stay open until the accepters are done: a close is not what this test is about)
+            clients.extend(wave);
         }
         let (mut count, mut calls, mut sum) = (0u32, 0i64, 0u32);
         let mut taken = [0u8; 128];
         for (i, h) in hands.iter().enumerate() {
             let rep = h.reply_within(120_000)?;
             println!(
-                "four accepters: process {i} took {} connections in {} calls",
-                rep.a, rep.status
+                "four accepters: process {i} took {} connections ({} accepted and then unreadable) in {} calls",
+                rep.a & 0xffff,
+                rep.a >> 16,
+                rep.status
             );
-            count += rep.a;
+            count += rep.a & 0xffff;
             // (the numbers it took, as a bit for each: what is missing at the end is named)
             let w = sys::object_wait(h.ch, sig::READABLE, t(10_000));
             ensure_eq!(w.status, 0, "the holder's list of numbers");
