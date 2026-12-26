@@ -365,7 +365,8 @@ static void placement(void) {
     recv_fds(sv[1], buf, 2, CMSG_SPACE(sizeof(int)), 0, &g);
     CHECK(g.n == 2 && memcmp(buf, "ab", 2) == 0 && g.nfds == 0, "a buffer that ends where the rights begin reads the bytes before them, with no rights");
     recv_fds(sv[1], buf, 1, CMSG_SPACE(sizeof(int)), MSG_PEEK, &g);
-    CHECK(g.n == 1 && buf[0] == 'c', "a peek of the byte with the rights sees the byte");
+    CHECK(g.n == 1 && buf[0] == 'c' && g.nfds == 1, "a peek of the byte with the rights sees the byte and a descriptor");
+    CHECK(g.nfds == 1 && write(g.fds[0], "w", 1) == 1, "the peeked descriptor is the pipe's write end");
     close_all(&g);
     recv_fds(sv[1], buf, 1, CMSG_SPACE(sizeof(int)), 0, &g);
     CHECK(g.n == 1 && buf[0] == 'c' && g.nfds == 1, "the rights are still pending after the peek: the byte arrives with them");
@@ -398,6 +399,17 @@ static void placement(void) {
     close_all(&g);
     recv_fds(sv[1], buf, sizeof buf, CMSG_SPACE(sizeof(int)), 0, &g);
     CHECK(g.n == 2 && memcmp(buf, "yz", 2) == 0 && g.nfds == 0, "the rest follows with none");
+    close(p[0]);
+    close(p[1]);
+
+    /* MSG_WAITALL ends at a read that delivered rights (Linux breaks after a message that carried them): "ab" + "c" with a descriptor + "de" asked for 5 gives "abc" and the descriptor */
+    CHECK(pipe(p) == 0, "a pipe for a waiting receive");
+    CHECK(write(sv[0], "ab", 2) == 2 && send_fds(sv[0], &p[1], 1, "c", 1, 0) == 1 && write(sv[0], "de", 2) == 2, "bytes, a byte with a descriptor, bytes");
+    recv_fds(sv[1], buf, 5, CMSG_SPACE(sizeof(int)), MSG_WAITALL, &g);
+    CHECK(g.n == 3 && memcmp(buf, "abc", 3) == 0 && g.nfds == 1, "a receive that waits for all ends at the call that delivered rights");
+    close_all(&g);
+    recv_fds(sv[1], buf, 2, 0, MSG_WAITALL, &g);
+    CHECK(g.n == 2 && memcmp(buf, "de", 2) == 0, "and the rest follows");
     close(p[0]);
     close(p[1]);
 

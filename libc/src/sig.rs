@@ -879,7 +879,10 @@ pub fn stream_writev_rights(
                 *rights = 0;
             }
             // (`BadState`: this end was shut for writing, by another process that holds it: the flag here does not say)
-            Some(Status::PeerClosed | Status::BadState) => return broken(nosignal),
+            Some(Status::PeerClosed | Status::BadState) => {
+                // (what an earlier chunk queued, with its rights, is sent: the call says so)
+                return if done > 0 { Ok(done) } else { broken(nosignal) };
+            }
             Some(Status::ShouldWait) => {
                 // (the peer shut its read side while this waited for room: the bit says so, and the write ends)
                 if pair && sys::object_signals(h).a1 as u32 & sockshim::PEER_SHUT_RD != 0 {
@@ -903,7 +906,9 @@ pub fn stream_writev_rights(
             Some(Status::NoMemory) => return if done > 0 { Ok(done) } else { Err(12) },
             // (a buffer that is not the caller's memory)
             Some(Status::InvalidArgs) => return if done > 0 { Ok(done) } else { Err(14) },
-            _ => return Err(5),
+            // (a carried handle on a pair that was not made to carry rights)
+            Some(Status::NotSupported) if *rights != 0 => return Err(22),
+            _ => return if done > 0 { Ok(done) } else { Err(5) },
         }
     }
     Ok(done)

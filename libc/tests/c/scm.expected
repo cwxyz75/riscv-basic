@@ -55,7 +55,8 @@ ok: two plain bytes more
 ok: bytes are there
 ok: FIONREAD counts all five bytes
 ok: a buffer that ends where the rights begin reads the bytes before them, with no rights
-ok: a peek of the byte with the rights sees the byte
+ok: a peek of the byte with the rights sees the byte and a descriptor
+ok: the peeked descriptor is the pipe's write end
 ok: the rights are still pending after the peek: the byte arrives with them
 ok: the descriptor is the pipe's write end
 ok: the bytes after the rights come after them, with none
@@ -69,6 +70,10 @@ ok: a third pipe
 ok: four bytes with a descriptor
 ok: a buffer of two reads the first two with the rights
 ok: the rest follows with none
+ok: a pipe for a waiting receive
+ok: bytes, a byte with a descriptor, bytes
+ok: a receive that waits for all ends at the call that delivered rights
+ok: and the rest follows
 ok: a fourth pipe
 ok: two descriptors with a byte
 ok: room for one of two: one arrives and the call says the control was cut

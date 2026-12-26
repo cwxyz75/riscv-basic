@@ -216,9 +216,12 @@ pub fn abstract_node_path(name: &[u8]) -> Vec<u8> {
 
 // ---------------------------------------------------------------------------------------------------------- messages
 
-/// The version byte of both messages (the hello and a datagram's header). 2 since the one-queue design (OQ4, OD464): a stream's hello carries one handle, its socket end (the rights ride
+/// The version byte of a hello. 2 since the one-queue design (OQ4, OD464): a stream's hello carries one handle, its socket end (the rights ride
 /// in the socket; version 1 carried two, the socket end and a side channel).
 pub const WIRE_VERSION: u8 = HELLO_VERSION_ONE_QUEUE;
+
+/// The version byte of a datagram's header (it did not change with the hello: OQ3).
+pub const DGRAM_VERSION: u8 = 1;
 
 /// The first version byte of a hello of the **one-queue design** (OQ3, OD464): a stream's hello carries one handle, its socket end, where version 1's carried two (the socket end and the side
 /// channel).
@@ -325,7 +328,7 @@ pub fn encode_dgram_header(from: &Addr, out: &mut Vec<u8>) -> Result<(), i32> {
     if name.len() > SUN_PATH {
         return Err(EINVAL);
     }
-    out.extend_from_slice(&[WIRE_VERSION, from.kind_byte()]);
+    out.extend_from_slice(&[DGRAM_VERSION, from.kind_byte()]);
     out.extend_from_slice(&(name.len() as u16).to_le_bytes());
     out.extend_from_slice(name);
     Ok(())
@@ -334,7 +337,7 @@ pub fn encode_dgram_header(from: &Addr, out: &mut Vec<u8>) -> Result<(), i32> {
 /// A datagram message read back: the sender's address and where the bytes start, or `None` for a message no sender here would make (a holder of the node's handle may write
 /// anything: the receiver drops it).
 pub fn decode_dgram(b: &[u8]) -> Option<(Addr, usize)> {
-    if b.len() < 4 || b[0] != WIRE_VERSION {
+    if b.len() < 4 || b[0] != DGRAM_VERSION {
         return None;
     }
     let n = usize::from(u16::from_le_bytes([b[2], b[3]]));

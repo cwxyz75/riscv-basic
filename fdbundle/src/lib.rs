@@ -364,7 +364,11 @@ pub fn without_skipped(bytes: &[u8], handles: &[u64]) -> Option<Stripped> {
         }
     }
     // (handles the records did not name are the message's own and kept as they come: the decoder closes them)
-    out.message.handles.extend_from_slice(&handles[next..]);
+    let rest = &handles[next..];
+    out.message.handles.try_reserve(rest.len()).ok()?;
+    out.message
+        .handles
+        .extend(rest.iter().copied().filter(|&h| h != 0));
     out.message.bytes[4..8].copy_from_slice(&kept.to_le_bytes());
     Some(out)
 }
