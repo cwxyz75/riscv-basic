@@ -35424,7 +35424,7 @@ fn port_oneshot_rearm_and_many_bindings() -> Outcome {
         "a one-shot binding"
     );
     ensure_eq!(
-        st(sys::port_bind_flags(p, ev, m, 6, 4)),
+        st(sys::port_bind_flags(p, ev, m, 6, 16)),
         Some(S::InvalidArgs),
         "an unknown flag"
     );
