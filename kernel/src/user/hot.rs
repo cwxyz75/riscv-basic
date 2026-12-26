@@ -1222,6 +1222,10 @@ fn write_input(
     a: [u64; 6],
     vectored: bool,
 ) -> Option<(u64, Vec<kcore::iov::Iov>, usize)> {
+    // (OQ2: a write that carries a handle, `socket_writev`'s fourth argument, is the full path's: its record is queued with the bytes and the table's)
+    if vectored && a[3] != 0 {
+        return None;
+    }
     let (flags, iov, len) = if vectored {
         hot_vector(cx, a)?
     } else {

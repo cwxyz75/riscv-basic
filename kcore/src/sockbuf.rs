@@ -715,7 +715,7 @@ impl SockBuf {
     }
 
     /// The stream position of the first byte in the queue: what has been taken, and what a read holds out.
-    fn front_pos(&self) -> u64 {
+    pub fn front_pos(&self) -> u64 {
         self.taken.saturating_add(self.out_bytes as u64)
     }
 
@@ -1241,6 +1241,12 @@ impl<E> RightsQ<E> {
     fn slot(&self, i: usize) -> usize {
         // (`head` and `i` are below the ring's size, so the sum cannot overflow)
         (self.head.saturating_add(i)) % SOCKET_RIGHTS_MAX
+    }
+
+    /// A rights write was refused for a full ring (the caller found [`RightsQ::is_full`] before it queued any byte): remembered as [`RightsQ::push`] remembers it, so the
+    /// writer's WRITABLE is low until a record leaves.
+    pub fn note_refused(&mut self) {
+        self.wait = true;
     }
 
     /// Queue a record: `span` bytes (at least 1) written from stream position `pos`, in order after the last record's span. A full ring gives `e` back and sets [`RightsQ::wait`]; nothing else changes.
