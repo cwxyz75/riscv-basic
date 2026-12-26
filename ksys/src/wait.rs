@@ -31,7 +31,7 @@ pub struct ObjectWait {
     pub mask: u32,
     pub deadline: u64,
     /// The byte count the wait carries (D32, `object_wait_bytes`; 0: none, `object_wait`): READABLE in `mask` means at least this many bytes are queued.
-    pub min: u32,
+    pub min: u64,
 }
 
 /// `object_wait(handle, mask, deadline)`: the handle carries WAIT, and the mask is a non-empty set of waitable signals.
@@ -62,10 +62,18 @@ pub fn object_wait_bytes_check(
     // (a count says how many bytes are queued, which the SOCKET topic reports to INSPECT: READ as well as WAIT, as `socket_set_watermark` needs READ)
     ipc::resolve_entry(handles, w.handle, Rights::READ)?;
     let min = u32::try_from(a[3]).map_err(|_| Status::InvalidArgs)?;
-    if min == 0 || w.mask & abi::signals::READABLE == 0 {
+    if min == 0 || w.mask & abi::signals::READABLE == 0 || a[4] & !abi::wait_flags::ALL != 0 {
         return Err(Status::InvalidArgs);
     }
-    Ok(ObjectWait { min, ..w })
+    let capped = if a[4] & abi::wait_flags::CAPPED != 0 {
+        kcore::object::CAPPED
+    } else {
+        0
+    };
+    Ok(ObjectWait {
+        min: u64::from(min) | capped,
+        ..w
+    })
 }
 
 /// How `object_wait` reports once the sleep is over: the signals seen (an error if the handle went away), whether the thread was interrupted

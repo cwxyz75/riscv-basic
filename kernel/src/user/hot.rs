@@ -1439,7 +1439,7 @@ fn sleep_unlisted(cx: &mut Ctx, ans: &mut Answer, rec: u32, deadline: u64) {
 
 /// The signals the state of the object `h` names derives, in one pin (`None`: `h` names nothing live).
 #[inline(never)]
-fn signals_of(cx: &Ctx, ans: &mut Answer, h: Handle, min: u32) -> Option<u32> {
+fn signals_of(cx: &Ctx, ans: &mut Answer, h: Handle, min: u64) -> Option<u32> {
     let _pin = klock::kdomain::pin();
     let e = cx.ht.get(h).ok()?;
     // (the word the object's state derives, as the full path decides and reports by (`ksys::object_wait_report`), not the stored word, which may lag it
@@ -1592,7 +1592,7 @@ fn object_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6], bytes: bool) -> 
     let (mask, deadline) = (a[1] as u32, a[2]);
     // (D32: the count, READ as well as WAIT, and that the object is a stream socket end, as the full path checks them)
     let min = if bytes {
-        match count_checks(cx, ans, h, obj, (mask, a[3])) {
+        match count_checks(cx, ans, h, obj, (mask, a[3], a[4])) {
             Ok(n) => n,
             Err(Some(e)) => return Out::Done(fail(e)),
             // (closed under the call by a sibling: the full path says BAD_HANDLE)
@@ -1628,14 +1628,25 @@ fn count_checks(
     ans: &mut Answer,
     h: Handle,
     obj: kcore::object::ObjId,
-    (mask, bytes): (u32, u64),
-) -> Result<u32, Option<Status>> {
+    (mask, bytes, flags): (u32, u64, u64),
+) -> Result<u64, Option<Status>> {
     {
         let _pin = klock::kdomain::pin();
         ipc::resolve_entry(cx.ht, h, Rights::READ).map_err(Some)?;
     }
     let min = match u32::try_from(bytes) {
-        Ok(n) if n != 0 && mask & abi::signals::READABLE != 0 => n,
+        Ok(n)
+            if n != 0
+                && mask & abi::signals::READABLE != 0
+                && flags & !abi::wait_flags::ALL == 0 =>
+        {
+            u64::from(n)
+                | if flags & abi::wait_flags::CAPPED != 0 {
+                    kcore::object::CAPPED
+                } else {
+                    0
+                }
+        }
         _ => return Err(Some(Status::InvalidArgs)),
     };
     match is_socket(cx, ans, obj) {
@@ -1670,7 +1681,7 @@ fn interrupt_vector(
 fn object_wait_loop(
     cx: &mut Ctx,
     ans: &mut Answer,
-    (h, mask, deadline, min): (Handle, u32, u64, u32),
+    (h, mask, deadline, min): (Handle, u32, u64, u64),
     rec: Option<u32>,
 ) -> Out {
     // (registrations that found the predicate true while the derived word said it was not: the stored word ahead of the state, a full-path mutation
