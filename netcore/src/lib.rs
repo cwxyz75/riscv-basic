@@ -299,7 +299,6 @@ pub struct Core {
     peer_limits: BTreeMap<Ip, PeerLimit>,
     peer_order: BTreeSet<(Instant, Ip)>,
     /// Looks at the endpoint index (one for each datagram received), for the test that the cost does not grow with the endpoints.
-    udp_visits: u64,
     counters: Counters,
     tcp: tcp::Tcp,
 }
@@ -332,7 +331,6 @@ impl Core {
             unreach_bucket: Bucket::new(UNREACHABLES_PER_SEC),
             peer_limits: BTreeMap::new(),
             peer_order: BTreeSet::new(),
-            udp_visits: 0,
             counters: Counters::default(),
             tcp: tcp::Tcp::new(),
         }
@@ -625,11 +623,6 @@ impl Core {
         self.endpoints
             .get_mut(&ep)
             .is_some_and(|e| core::mem::take(&mut e.refused))
-    }
-
-    /// Looks at the endpoint index so far.
-    pub fn udp_visits(&self) -> u64 {
-        self.udp_visits
     }
 
     /// Peers whose port-unreachable allowance is held.
@@ -1439,7 +1432,6 @@ impl Core {
         if code != icmp::CODE_PORT_UNREACHABLE {
             return Vec::new();
         }
-        self.udp_visits += 1;
         let Some(&ep) = self.udp_ports.get(&src_port) else {
             return Vec::new();
         };
@@ -1534,7 +1526,6 @@ impl Core {
             }
         };
         // one look: the endpoint of the port (a port has one), then its own address and peer
-        self.udp_visits += 1;
         let ep = self.udp_ports.get(&u.dst_port).copied().filter(|&ep| {
             matches!(self.endpoint(ep).map(|e| e.kind), Some(Kind::Udp { addr, .. }) if addr.is_none_or(|a| a == h.dst))
         });

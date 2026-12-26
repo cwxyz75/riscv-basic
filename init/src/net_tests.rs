@@ -3355,8 +3355,10 @@ pub fn a_stranger_cannot_fill_a_connected_udp_socket() -> Outcome {
                 }
             }
         }
+        // (the stack serves each endpoint's channel in its own time: a call on the strangers' channel is answered only after the stack has taken every send
+        // before it, and the loopback queue is in order, so the peer's datagram sent now is behind every stranger's)
+        c.query(false).map_err(|_| msg_at(line!()))?;
         b.send_to(ME, 7410, b"peer").map_err(|_| msg_at(line!()))?;
-        // (what travels one way through the stack arrives in the order it was sent: the peer's is behind every stranger's)
         let d = a.recv(t(10_000)).map_err(|_| msg_at(line!()))?;
         ensure_eq!(
             &d.payload[..],
