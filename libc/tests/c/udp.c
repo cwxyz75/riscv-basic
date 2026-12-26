@@ -51,14 +51,23 @@ static struct sockaddr_in loop(unsigned short port) {
     return a;
 }
 
-/* a datagram socket bound to an ephemeral port of the loopback; its port in network order */
+/* a datagram socket bound to a port of the loopback that it keeps; its port in network order. The port is chosen first (a socket bound to port 0 and then disconnected gives its
+ * port up on Linux, which only keeps a port that `bind` was asked for by number: `connect` to `AF_UNSPEC` would unbind it) and then bound by number. */
 static int udp(unsigned short *port) {
-    int s = socket(AF_INET, SOCK_DGRAM, 0);
-    struct sockaddr_in a = loop(0);
-    socklen_t n = sizeof a;
-    if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof a) != 0 || getsockname(s, (struct sockaddr *)&a, &n) != 0) return -1;
-    *port = a.sin_port;
-    return s;
+    for (int tries = 0; tries < 50; tries++) {
+        int probe = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in a = loop(0);
+        socklen_t n = sizeof a;
+        if (probe < 0 || bind(probe, (struct sockaddr *)&a, sizeof a) != 0 || getsockname(probe, (struct sockaddr *)&a, &n) != 0) return -1;
+        close(probe);
+        int s = socket(AF_INET, SOCK_DGRAM, 0);
+        if (s >= 0 && bind(s, (struct sockaddr *)&a, sizeof a) == 0) {
+            *port = a.sin_port;
+            return s;
+        }
+        if (s >= 0) close(s);
+    }
+    return -1;
 }
 
 /* connect to AF_UNSPEC: Linux's disconnect */
@@ -92,7 +101,7 @@ static const char *next(int s, unsigned short *from) {
     socklen_t n = sizeof a;
     memset(buf, 0, sizeof buf);
     await(s, POLLIN);
-    ssize_t r = recvfrom(s, buf, sizeof buf - 1, 0, (struct sockaddr *)&a, &n);
+    ssize_t r = recvfrom(s, buf, sizeof buf - 1, MSG_DONTWAIT, (struct sockaddr *)&a, &n); /* (never blocks: a datagram that did not come is a failed check, not a hang) */
     if (r < 0) return "";
     buf[r] = 0;
     if (from) *from = a.sin_port;

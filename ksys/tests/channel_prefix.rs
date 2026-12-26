@@ -189,6 +189,41 @@ fn a_big_prefix_held_for_its_copy_is_skipped_and_leaves_the_rest_at_the_front() 
     let a = d.expect("a big read is left for the caller");
     assert_eq!((a.len(), a.handles()), (5000, 1));
     w.copy_out(&a).unwrap();
+    // D34: while A holds its prefix the end is busy: another reader of prefixes is told BAD_STATE for its peek and its read (it does not look past the message: the bytes that
+    // follow m1 in a stream must not be returned before its rest), and PREFIX_FREE is down; a plain reader is not held back
+    let sig = |w: &mut World| w.ok(nr::OBJECT_SIGNALS, [y, 0, 0, 0, 0, 0]).0.unwrap() as u32;
+    assert_eq!(
+        sig(&mut w) & abi::signals::PREFIX_FREE,
+        0,
+        "busy: PREFIX_FREE down"
+    );
+    // (the stored word, which wakes the observers, is the derived one while the prefix is held: a stale PREFIX_FREE would never wake the reader that waits for it, or never stop one)
+    w.objs
+        .obs_audit()
+        .expect("the stored words while a prefix is held");
+    // a reader that waits for the level (a port bound to it) is not woken while the end is busy, and is by the commit
+    let port = w.ok(nr::PORT_CREATE, [0; 6]).0.unwrap();
+    w.ok(
+        nr::PORT_BIND,
+        [port, y, abi::signals::PREFIX_FREE as u64, 7, 0, 0],
+    );
+    let readable = |w: &mut World| {
+        w.ok(nr::OBJECT_SIGNALS, [port, 0, 0, 0, 0, 0]).0.unwrap() as u32 & abi::signals::READABLE
+    };
+    assert_eq!(readable(&mut w), 0, "no packet while busy");
+    assert_eq!(
+        w.err(nr::CHANNEL_READ, [y, PEEKED, 0, 0, 0, PEEK | PARTIAL]),
+        Status::BadState,
+        "a peek of a prefix is refused while one is held"
+    );
+    assert_eq!(
+        w.err(
+            nr::CHANNEL_READ,
+            [y, DST, 65536, DST_HANDLES, 8, part_flags(t0)]
+        ),
+        Status::BadState,
+        "a read of a prefix is refused while one is held"
+    );
     // (B: a plain read under the lock; m2 fits)
     let (nb, _) = w.ok(
         nr::CHANNEL_READ,
@@ -197,6 +232,19 @@ fn a_big_prefix_held_for_its_copy_is_skipped_and_leaves_the_rest_at_the_front() 
     assert_eq!(nb, Some(2000));
     assert_eq!(w.peek(BASE + 0x2000, 2000), m2, "B skips the held message");
     assert_eq!(w.commit(a), Some(Ok((Some(5000), Some(1)))));
+    assert_ne!(
+        sig(&mut w) & abi::signals::PREFIX_FREE,
+        0,
+        "the commit raises PREFIX_FREE"
+    );
+    w.objs
+        .obs_audit()
+        .expect("the stored words after the commit");
+    assert_ne!(
+        readable(&mut w),
+        0,
+        "the commit wakes the reader that waits for PREFIX_FREE"
+    );
     assert_eq!(w.peek(DST, 5000), m1[..5000]);
     // the rest of m1 is queued, first
     let ((len, nh, t1), bytes) = peek(&mut w, y, 4096);
@@ -229,6 +277,11 @@ fn an_aborted_prefix_leaves_the_message_whole() {
     let a = d.unwrap();
     // the copy failed (or its caller was killed): nothing was taken, the message is whole, first, with its handle, and its token is the one it had
     w.abort(a);
+    assert_ne!(
+        w.ok(nr::OBJECT_SIGNALS, [y, 0, 0, 0, 0, 0]).0.unwrap() as u32 & abi::signals::PREFIX_FREE,
+        0,
+        "the abort raises PREFIX_FREE"
+    );
     let ((len, nh, t1), bytes) = peek(&mut w, y, 64);
     assert_eq!((len, nh, t1, &bytes[..]), (7000, 1, t0, &m1[..64]));
     let (bytes, hs) = read_part(&mut w, y, t1, 7000, 4);

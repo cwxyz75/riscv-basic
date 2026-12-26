@@ -737,14 +737,14 @@ pub mod port_flags {
     /// bytes are queued, or the stream has ended, or the peer can add no more", whatever the end's low-water mark (`SO_RCVLOWAT`, which only the end's own READABLE follows).
     /// The mask must name READABLE and the object must be a stream socket end. Without the flag the sixth word is not read.
     pub const BYTES: u64 = 4;
-    /// With `BYTES` (D32, ABI 41.2): the count is **capped at the end's low-water mark**, the threshold being `min(count, mark)` as the mark stands when the binding is looked at. A
+    /// With `BYTES` (D32, ABI 41.4): the count is **capped at the end's low-water mark**, the threshold being `min(count, mark)` as the mark stands when the binding is looked at. A
     /// blocking read shorter than the mark passes its length and the kernel caps it, so the caller need not know the mark. INVALID_ARGS without `BYTES`.
     pub const CAPPED: u64 = 8;
     /// Every flag defined.
     pub const ALL: u64 = ONESHOT | EDGE | BYTES | CAPPED;
 }
 
-/// The flags word of `object_wait_bytes` (its fifth argument, `a4`; D32, ABI 41.2).
+/// The flags word of `object_wait_bytes` (its fifth argument, `a4`; D32, ABI 41.4).
 pub mod wait_flags {
     /// The count is **capped at the end's low-water mark**: READABLE means "at least `min(bytes, mark)` bytes are queued" as the mark stands when the wait is looked at (a change of
     /// the mark re-judges the wait). Other bits are INVALID_ARGS.
@@ -1352,6 +1352,10 @@ pub mod signals {
     /// PRIVATE child or read request made from a File of the VMO is alive, and so up from the claim (`pager_create_vmo`, which claims at creation, or `vmo_create_maker`, STR15)
     /// until `file_create` makes the first File. Signal bits are per object kind: this one is a VMO object's.
     pub const NO_HOLDERS: u32 = 1 << 13;
+    /// A channel end's, **once a read of a prefix has held a message of it** (before, the word is as it always was): no read of a **prefix** (`channel_read` with PARTIAL, D33/D34) is between its take and its commit on this end (level: up always but while such a read holds a
+    /// message of this end, from its take to its commit or abort, which is one call and never waits for the reader). A read of a prefix, or a peek with PARTIAL, made while one is in progress
+    /// is BAD_STATE, and the caller waits for this bit, which is up at once when none is. Signal bits are per object kind: this one is a channel end's.
+    pub const PREFIX_FREE: u32 = 1 << 14;
     /// User signals: bits 24 to 31, changed only by `object_signal` (an object's own) and `object_signal_peer` (the other end's of a channel or socket).
     pub const USER_MASK: u32 = 0xff00_0000;
     /// Every signal a wait or a port binding may name.
@@ -1369,6 +1373,7 @@ pub mod signals {
         | PRESSURE_CRITICAL
         | SIGNALED
         | NO_HOLDERS
+        | PREFIX_FREE
         | USER_MASK;
 }
 

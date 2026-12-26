@@ -63,6 +63,12 @@ pub struct Message {
 pub struct Queue {
     msgs: FMap<u64, Message>,
     carriers: FMap<u64, ()>,
+    /// A read of a prefix (`channel_read` with PARTIAL, D33/D34) holds a message of this end, from its take to its commit or abort: the level PREFIX_FREE is down, and a read of a prefix or a
+    /// peek with PARTIAL is BAD_STATE, so that no such reader looks past the message (a reader of the stream's bytes would then return the bytes that follow it before the rest of it).
+    part_busy: bool,
+    /// A read of a prefix has held a message of this end (once): from then on the end's word shows PREFIX_FREE while none holds one. Before, the word is as it was always (no program that
+    /// never reads a prefix sees a new bit in its signals); a reader that waits for the level was told BAD_STATE by a read that held, so the end has it.
+    part_used: bool,
 }
 
 impl core::ops::Deref for Queue {
@@ -268,6 +274,9 @@ impl Channel {
     fn audit_takeable(&self) -> Result<(), alloc::string::String> {
         if self.held_msgs != self.queue.values().filter(|m| m.is_held()).count() {
             return Err("a channel's count of held messages is not the walk's".into());
+        }
+        if self.queue.part_busy && self.held_msgs == 0 {
+            return Err("a channel is busy with a read of a prefix that holds no message".into());
         }
         if self.takeable() != self.queue.values().filter(|m| !m.is_held()).count() {
             return Err("a channel's takeable count is not the walk's".into());
@@ -4900,6 +4909,9 @@ fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
             // read holds (`held_msgs`) or has out (`lent_hold`) is not takeable; it comes back, or it is taken for good, and the settle of either says so)
             // (the user bits, whatever the peer: a set before a close is in the word the close's settle stores, K1-ORDER)
             s |= c.user;
+            if c.queue.part_used && !c.queue.part_busy {
+                s |= signals::PREFIX_FREE;
+            }
             if c.takeable() > 0 {
                 s |= signals::READABLE;
             }
@@ -6321,12 +6333,12 @@ pub fn channel_peek_copy_in(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
     ch: Handle,
-    max_bytes: usize,
+    (max_bytes, part): (usize, bool),
     buf: &mut [u8],
     copy: &mut PeekSink<'_>,
 ) -> Result<(usize, usize, u64), HotError> {
     let me = channel_read_end(v, table, ch)?;
-    channel_peek_run(v, me, max_bytes, buf, copy)
+    channel_peek_run(v, me, (max_bytes, part), buf, copy)
 }
 
 /// The channel end a read names: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (a frame of its own: KT13).
@@ -6360,16 +6372,22 @@ const PEEK_RESTARTS: usize = 8;
 fn channel_peek_run(
     v: &mut View<'_, KObj>,
     me: ObjId,
-    max_bytes: usize,
+    ask: (usize, bool),
     buf: &mut [u8],
     copy: &mut PeekSink<'_>,
 ) -> Result<(usize, usize, u64), HotError> {
     for _ in 0..PEEK_RESTARTS {
-        if let Some(done) = channel_peek_once(v, me, max_bytes, buf, copy)? {
+        if let Some(done) = channel_peek_once(v, me, ask, buf, copy)? {
             return Ok(done);
         }
     }
-    Err(Status::ShouldWait.into())
+    // (D34: a peek for a read of a prefix that was overtaken every time is not "empty": the reader must not look past the queue's messages; BAD_STATE, look again)
+    Err(if ask.1 {
+        Status::BadState
+    } else {
+        Status::ShouldWait
+    }
+    .into())
 }
 
 /// One attempt of a channel peek: `Some((len, handles, token))`, or `None` when the message was taken or held between two slices (a frame of its own: KT13).
@@ -6377,11 +6395,11 @@ fn channel_peek_run(
 fn channel_peek_once(
     v: &mut View<'_, KObj>,
     me: ObjId,
-    max_bytes: usize,
+    (max_bytes, part): (usize, bool),
     buf: &mut [u8],
     copy: &mut PeekSink<'_>,
 ) -> Result<Option<(usize, usize, u64)>, HotError> {
-    let (key, len, nh, token, k) = channel_peek_first(v, me, max_bytes, buf)?;
+    let (key, len, nh, token, k) = channel_peek_first(v, me, (max_bytes, part), buf)?;
     let want = len.min(max_bytes);
     if let Some(b) = buf.get(..k) {
         copy(0, b)?;
@@ -6450,7 +6468,7 @@ fn peek_message(
 fn channel_peek_first(
     v: &mut View<'_, KObj>,
     me: ObjId,
-    max_bytes: usize,
+    (max_bytes, part): (usize, bool),
     buf: &mut [u8],
 ) -> Result<(u64, usize, usize, u64, usize), HotError> {
     let shared = v.shared();
@@ -6458,6 +6476,10 @@ fn channel_peek_first(
         let KObj::Channel(c) = o else {
             return Err(HotError::Status(Status::WrongType));
         };
+        // (D34: a peek with PARTIAL does not look past a message a read of a prefix holds: BAD_STATE, and the caller waits for PREFIX_FREE)
+        if part && c.queue.part_busy && !cfg!(feature = "fault-prefix-busy-ignored") {
+            return Err(Status::BadState.into());
+        }
         let src = hot::read_pick(
             c,
             None,
@@ -6498,11 +6520,11 @@ pub fn channel_peek_copy(
     reg: &mut Kobjs,
     table: &dyn Lookup,
     ch: Handle,
-    max_bytes: usize,
+    ask: (usize, bool),
     buf: &mut [u8],
     copy: &mut PeekSink<'_>,
 ) -> Result<(usize, usize, u64), Status> {
-    channel_peek_copy_in(&mut reg.view(), table, ch, max_bytes, buf, copy).map_err(HotError::own)
+    channel_peek_copy_in(&mut reg.view(), table, ch, ask, buf, copy).map_err(HotError::own)
 }
 
 /// The SOCKET topic of `object_get_info` (IPK3): the end `id` and its peer, read in **one take of the pair's locks**, so the figures are of one moment (`written -
@@ -10021,10 +10043,17 @@ pub fn channel_peek_part(
 ) -> Result<(PeekPart, Vec<u8>), Status> {
     let mut buf = alloc::vec![0u8; 4096];
     let mut out = alloc::vec![0u8; max_bytes];
-    let r = channel_peek_copy(reg, table, ch, max_bytes, &mut buf, &mut |off, b| {
-        out[off..off + b.len()].copy_from_slice(b);
-        Ok(())
-    })?;
+    let r = channel_peek_copy(
+        reg,
+        table,
+        ch,
+        (max_bytes, true),
+        &mut buf,
+        &mut |off, b| {
+            out[off..off + b.len()].copy_from_slice(b);
+            Ok(())
+        },
+    )?;
     out.truncate(r.0.min(max_bytes));
     Ok((r, out))
 }
