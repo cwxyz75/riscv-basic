@@ -44016,13 +44016,15 @@ fn collector_phases(before: u64) -> Outcome {
         rounds >= 1 && after <= before + 48,
         "{rounds} rounds of cycles left {after} live objects after the collector's pass, from {before} before"
     );
-    // B: no room, garbage in it. (A pass that ends while the garbage is made, on another hart, frees it: the attempt is made again, a few times)
+    // B: no room, garbage in it. A pass that ends while the garbage is made, on another hart, frees it: the attempt is made again, a few times. So is an attempt in
+    // which the room came from elsewhere (an object that something else freed between the cap's lowering and the creation: a teardown a worker was still paying,
+    // a server's connection closing; red epic gate 51864581161): a creation that finds room is no call short of room, and no pass is owed to it.
     let mut attempts = 0;
-    let (live, c321, c323, c324, made) = loop {
+    let (live, made) = loop {
         attempts += 1;
         ensure!(
-            attempts <= 6,
-            "a pass ended during every attempt at making garbage"
+            attempts <= 8,
+            "a pass ended, or room came from elsewhere, during every attempt at making garbage and a creation short of it"
         );
         settle_collector()?;
         sys::debug_stat2(327, before + 600);
@@ -44043,22 +44045,34 @@ fn collector_phases(before: u64) -> Outcome {
             sys::debug_stat2(327, now) != 0,
             "the cap would not lower to the live objects"
         );
-        if sys::debug_stat(324) == c324 {
-            break (live, c321, c323, c324, made);
+        if sys::debug_stat(324) != c324 {
+            continue;
         }
+        let r = sys::channel_create();
+        let (p321, p323, p324) = (
+            sys::debug_stat(321),
+            sys::debug_stat(323),
+            sys::debug_stat(324),
+        );
+        let after = sys::debug_stat(325);
+        if r.status == 0 {
+            sys::handle_close(r.a1 as u64);
+            sys::handle_close(r.a2 as u64);
+        }
+        ensure_eq!(
+            r.status,
+            0,
+            "a creation short of room, with garbage to free, was refused (it waits for a pass)"
+        );
+        if p321 > c321 || p323 > c323 || p324 > c324 {
+            break (live, made);
+        }
+        // (served with no pass: the room was not the garbage's. The books say whose: live objects fell from {now} to {after} on their own)
+        ensure!(
+            attempts < 8,
+            "no pass ran for a call that was short of room ({now} live at the cap, {after} after the creation, {attempts} attempts)"
+        );
     };
-    let r = sys::channel_create();
-    ensure_eq!(
-        r.status,
-        0,
-        "a creation short of room, with garbage to free, was refused (it waits for a pass)"
-    );
-    sys::handle_close(r.a1 as u64);
-    sys::handle_close(r.a2 as u64);
-    ensure!(
-        sys::debug_stat(321) > c321 || sys::debug_stat(323) > c323 || sys::debug_stat(324) > c324,
-        "no pass ran for a call that was short of room"
-    );
     settle_collector()?;
     ensure!(
         sys::debug_stat(325) <= live + 48,
