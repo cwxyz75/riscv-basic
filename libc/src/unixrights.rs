@@ -365,7 +365,7 @@ pub(crate) fn recv(
     // ends in an error with bytes queued below the mark still takes them, as Linux's does: the error is told only if the read finds nothing)
     let mut late: Option<c_int> = None;
     if gate.flags() & SHUT_RD == 0 {
-        late = crate::lowat::wait_queued(
+        late = crate::lowat::wait_queued_first(
             total,
             peek && waitall,
             &mut || gate.flags() & crate::descflags::NONBLOCK == 0,

@@ -44,6 +44,21 @@ pub(crate) fn wait_queued(
     wait(need).map(|()| true)
 }
 
+/// The wait **before** the first read ([`wait_queued`] when the call is for more than 1 byte). A call for 1 byte (or none) reads first: a byte queued is a byte taken whatever the
+/// mark (Linux's `min(SO_RCVLOWAT, 1)`), so a call that finds its byte makes no system call for a wait; one that finds nothing waits **with its count** through [`wait_queued`], as
+/// every wait after a read that found nothing does (the end's own READABLE would wait for the whole mark).
+pub(crate) fn wait_queued_first(
+    len: usize,
+    all: bool,
+    blocking: &mut dyn FnMut() -> bool,
+    wait: &mut dyn FnMut(u64) -> Result<(), c_int>,
+) -> Result<bool, c_int> {
+    if len <= 1 {
+        return Ok(false);
+    }
+    wait_queued(len, all, blocking, wait)
+}
+
 /// `setsockopt(SO_RCVLOWAT)` on end `h`: Linux treats a value below 1 as 1.
 pub(crate) fn set(h: u64, bytes: i32) -> Result<(), c_int> {
     let r = rt::sys::socket_set_watermark(h, u64::from(bytes.max(1) as u32));
