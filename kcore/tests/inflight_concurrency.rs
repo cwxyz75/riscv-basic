@@ -11,6 +11,11 @@
 //! After every interleaving, with the pass finished and its owed references paid: nothing a table names is freed, and every live object's in-flight
 //! count is the number of queued entries that name it.
 //!
+//! OQ2 (INVARIANTS IF1, SW1): the same graph through **socket rights**: `qb`'s ring holds `cb` (an end of a pair made with RIGHTS) and `cb`'s ring holds an event; the reader
+//! takes `cb` out of `qb`'s ring (a read with RIGHTS: the record leaves the ring in the commit, the count lowered and then the object shaded) and then the event out of `cb`'s, while the
+//! pass runs over the shared part alone, and a writer sends an event of its own through a ring (the count raised, then the shade). `fault-socket-rights-no-shade` (the take-out does not
+//! shade) must be caught by it.
+//!
 //! Negative control: `fault-copy-no-barrier` (the take-out, and a table's insert, do not shade what they move): some interleaving frees an object the
 //! reader holds, and the test fails (`scripts/neg_control.sh`).
 //!
@@ -298,4 +303,138 @@ fn explore(f: impl Fn() + Send + Sync + 'static) {
 #[test]
 fn a_pass_beside_reads_and_writes_frees_nothing_held() {
     explore(model);
+}
+
+/// A read with RIGHTS of `ch` in `table` (under the registry's lock: the pass beside it does not take it), the handle it took.
+fn read_rights(reg: &Mutex<kcore::ipc::KOwned>, table: &mut HandleTable, ch: Handle) -> Handle {
+    let mut g = reg.lock().unwrap();
+    let (_, h) = kcore::ipc::socket_read_rights(&mut g.cx(), table, ch, 8).unwrap();
+    h.expect("the read took the record")
+}
+
+fn socket_model() {
+    use kcore::ipc::{socket_create_rights, socket_write_rights};
+    let mut reg = kcore::ipc::KOwned::new();
+    reg.cx().obs_enable().unwrap();
+    let mut setup = HandleTable::new(16);
+    let (qa, qb) = socket_create_rights(&mut reg.cx(), &mut setup).unwrap();
+    let (ca, cb) = socket_create_rights(&mut reg.cx(), &mut setup).unwrap();
+    let xa = event_create(&mut reg.cx(), &mut setup).unwrap();
+    socket_write_rights(&mut reg.cx(), &mut setup, ca, xa, b"x").unwrap();
+    socket_write_rights(&mut reg.cx(), &mut setup, qa, cb, b"c").unwrap();
+    setup.close(&mut reg.cx(), ca).unwrap();
+    let mut rtable = HandleTable::new(16);
+    let e = setup.remove_for_transfer(&mut reg, qb).unwrap();
+    let qb = rtable.insert(&mut reg, e.obj, e.rights).unwrap();
+    let mut wtable = HandleTable::new(16);
+    let (wa, _wb) = socket_create_rights(&mut reg.cx(), &mut wtable).unwrap();
+    let ev = event_create(&mut reg.cx(), &mut wtable).unwrap();
+    let shared = reg.shared().clone();
+    let reg = Arc::new(Mutex::new(reg));
+    let rooted = Arc::new(AtomicBool::new(false));
+    let first = Arc::new(AtomicBool::new(false));
+
+    let collector = {
+        let shared = shared.clone();
+        let rooted = rooted.clone();
+        let first = first.clone();
+        thread::spawn(move || {
+            let timers = TimerSet::new();
+            let reach = Reach {
+                shared: &shared,
+                timers: &timers,
+                ledger: None,
+                bracket: None,
+            };
+            let mut dying = Dying::new();
+            let mut ans = Answer::new();
+            ans.fit(&shared).unwrap();
+            let mut cx = Cx {
+                reach: &reach,
+                dying: &mut dying,
+                ans: &mut ans,
+            };
+            let mut pass = Pass::new();
+            assert!(pass.begin(&mut cx));
+            let mut n = 0;
+            loop {
+                let done = matches!(pass.step(&mut cx, 1), SweepStep::Done(_));
+                if done || pass.flooding() {
+                    rooted.store(true, Ordering::SeqCst);
+                }
+                if pass.flooding() {
+                    while !first.load(Ordering::SeqCst) {
+                        thread::yield_now();
+                    }
+                }
+                if done {
+                    break;
+                }
+                n += 1;
+                assert!(n < 200, "a pass does not end");
+                thread::yield_now();
+            }
+            let mut m = 0;
+            while !cx.release_step(kcore::object::RELEASE_UNITS) {
+                m += 1;
+                assert!(m < 1000);
+            }
+        })
+    };
+    let reader = {
+        let reg = reg.clone();
+        let first = first.clone();
+        thread::spawn(move || {
+            while !rooted.load(Ordering::SeqCst) {
+                thread::yield_now();
+            }
+            let cb = read_rights(&reg, &mut rtable, qb);
+            first.store(true, Ordering::SeqCst);
+            let _xa = read_rights(&reg, &mut rtable, cb);
+            rtable
+        })
+    };
+    let writer = {
+        let reg = reg.clone();
+        thread::spawn(move || {
+            let mut g = reg.lock().unwrap();
+            socket_write_rights(&mut g.cx(), &mut wtable, wa, ev, b"e").unwrap();
+            drop(g);
+            wtable
+        })
+    };
+    collector.join().unwrap();
+    let rtable = reader.join().unwrap();
+    let wtable = writer.join().unwrap();
+    let mut reg = reg.lock().unwrap();
+    let mut n = 0;
+    while !reg.release_step(kcore::object::RELEASE_UNITS) {
+        n += 1;
+        assert!(n < 1000);
+    }
+    for t in [&setup, &rtable, &wtable] {
+        for o in t.objects() {
+            assert!(
+                reg.is_alive(o),
+                "SW1: a pass freed {o:?}, which a table names"
+            );
+        }
+    }
+    let q = queued(&reg);
+    let shared = reg.shared();
+    for &id in reg.live_ids().iter() {
+        assert_eq!(
+            shared.infl(id),
+            q.get(&id).copied().unwrap_or(0),
+            "IF1: the in-flight count of {id:?} is not its queued entries"
+        );
+    }
+    drop(reg);
+    let _ = (rtable, wtable, setup);
+}
+
+/// OQ2: the same pass beside reads of socket rights and a write of one (`fault-socket-rights-no-shade` must be caught by it).
+#[test]
+fn a_pass_beside_socket_rights_frees_nothing_held() {
+    explore(socket_model);
 }

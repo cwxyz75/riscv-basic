@@ -334,3 +334,15 @@ fn the_ring_costs_its_maker_what_the_abi_says() {
     // the kernel's entry is a handle's object and its rights: a few words
     assert!(RightsQ::<[u64; 3]>::cost() as u64 <= abi::limits::SOCKET_RIGHTS_BYTES);
 }
+
+/// OQ2: what a ring costs, with the kernel's own entry (`handle::Entry`: the object and the rights), is within what the maker is charged for it at creation (`SOCKET_RIGHTS_BYTES`,
+/// a figure of the ABI that user space and the quota both see).
+#[test]
+fn the_charge_for_a_ring_covers_the_kernels_own_entry() {
+    let cost = RightsQ::<kcore::handle::Entry>::cost() as u64;
+    assert!(
+        cost <= abi::limits::SOCKET_RIGHTS_BYTES,
+        "a ring of the kernel's entries costs {cost} bytes, the maker is charged {}",
+        abi::limits::SOCKET_RIGHTS_BYTES
+    );
+}

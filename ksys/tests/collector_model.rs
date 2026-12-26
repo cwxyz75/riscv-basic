@@ -1378,3 +1378,47 @@ fn a_refusal_of_each_of_the_five_calls_asks_and_lifts() {
         assert_eq!(asks(&mut m, n, status), yes, "a real refusal of call {n}");
     }
 }
+
+/// OQ2 (IF1): a socket's rights records are references the collector follows (`held`, `held_slice`) and lets go (`take_held`). A socket queued in itself (its reading end sent through
+/// its own ring) and two ends that hold each other's far ends are garbage the pass frees; a socket queued in itself that a table also names is not freed, and the garbage count is
+/// right after it.
+#[test]
+fn sockets_that_hold_themselves_or_each_other_are_garbage_and_one_a_table_names_is_kept() {
+    use kcore::ipc::{socket_create_rights, socket_write_rights};
+    let mut m = Model::new(100_000, 16);
+    let mut t = m.us.shared.ktable.lock();
+    let mut r = kcore::ipc::Kobjs::new(&m.us.shared.reg, &mut m.us.sec);
+    // (a socket queued in itself)
+    let (x, y) = socket_create_rights(&mut r, &mut t).unwrap();
+    let oy = t.get(y).unwrap().obj;
+    socket_write_rights(&mut r, &mut t, x, y, b"a").unwrap();
+    // (two ends that hold each other's far ends)
+    let (p, q) = socket_create_rights(&mut r, &mut t).unwrap();
+    let (s0, s1) = socket_create_rights(&mut r, &mut t).unwrap();
+    let (oq, os1) = (t.get(q).unwrap().obj, t.get(s1).unwrap().obj);
+    socket_write_rights(&mut r, &mut t, p, s1, b"a").unwrap();
+    socket_write_rights(&mut r, &mut t, s0, q, b"a").unwrap();
+    // (one queued in itself that a table also names: the duplicate stays)
+    let (u, v) = socket_create_rights(&mut r, &mut t).unwrap();
+    let keep = t.duplicate(&mut r, v, abi::rights::Rights::SOCKET).unwrap();
+    let kept = t.get(keep).unwrap().obj;
+    socket_write_rights(&mut r, &mut t, u, v, b"a").unwrap();
+    for h in [x, p, s0, u] {
+        t.close(&mut r, h).unwrap();
+    }
+    drop(t);
+    assert!(garbage(&m).len() >= 3, "the cycles are garbage");
+    m.us.reg.want_pass();
+    settle(&mut m);
+    assert!(
+        m.us.reg.is_alive(kept),
+        "a socket a table names was freed (SW1)"
+    );
+    for o in [oy, oq, os1] {
+        assert!(
+            !m.us.reg.is_alive(o),
+            "a socket that held itself or its peer's end was not freed"
+        );
+    }
+    assert_eq!(garbage(&m).len(), 0, "garbage is left");
+}
