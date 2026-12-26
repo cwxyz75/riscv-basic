@@ -498,13 +498,19 @@ static void udppeer_test(void) {
 /* ---------------------------------------------------------------------------------------------------- cost, shutrd, udpexec */
 
 /* the system calls of `n` receives of `len` (at most 4) bytes that find them at once, and of `n` sends of one byte */
+static unsigned long recv_calls_flags(int c, int peer, int n, int len, int flags);
+
 static unsigned long recv_calls_of(int c, int peer, int n, int len) {
+    return recv_calls_flags(c, peer, n, len, 0);
+}
+
+static unsigned long recv_calls_flags(int c, int peer, int n, int len, int flags) {
     char b[4];
     unsigned long total = 0;
     for (int i = 0; i < n; i++) {
         if (send(peer, "xxxx", len, 0) != len || !wait_readable(c, LIMIT)) return (unsigned long)-1;
         unsigned long before = os_syscalls();
-        if (recv(c, b, len, 0) != len) return (unsigned long)-1;
+        if (recv(c, b, len, flags) != len) return (unsigned long)-1;
         total += os_syscalls() - before;
     }
     return total;
@@ -531,6 +537,7 @@ static void cost_test(void) {
     unsigned long own_recv4 = recv_calls_of(c, s, 20, 4);
     int sv[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "a pair of AF_UNIX streams");
+    unsigned long own_nb1 = recv_calls_flags(sv[0], sv[1], 20, 1, MSG_DONTWAIT), own_nb4 = recv_calls_flags(sv[0], sv[1], 20, 4, MSG_DONTWAIT);
     unsigned long own_unix1 = recv_calls_of(sv[0], sv[1], 20, 1), own_unix4 = recv_calls_of(sv[0], sv[1], 20, 4);
     int gate[2];
     CHECK(pipe(gate) == 0, "a pipe to hold a child");
@@ -550,7 +557,8 @@ static void cost_test(void) {
     CHECK(shared_recv4 <= own_recv4, "a receive of 4 bytes on a socket another process holds makes no more system calls than on one only this process holds");
     CHECK(own_unix1 != (unsigned long)-1 && shared_unix1 != (unsigned long)-1 && own_unix4 != (unsigned long)-1 && shared_unix4 != (unsigned long)-1, "AF_UNIX receives that find their bytes");
     CHECK(shared_unix1 <= own_unix1 && shared_unix4 <= own_unix4, "an AF_UNIX receive on a stream another process holds makes no more system calls than on one only this process holds");
-    CHECK(own_unix4 <= own_unix1 + 20 * 2, "an AF_UNIX receive of 4 bytes that finds them costs at most two more system calls than one of 1 byte");
+    CHECK(own_unix4 <= own_unix1 + 20 && own_recv4 <= own_recv + 20, "a receive of 4 bytes that finds them costs at most one more system call than one of 1 byte (the probe of its count)");
+    CHECK(own_nb4 <= own_nb1, "a nonblocking receive of 4 bytes that finds them costs what one of 1 byte does: it asks nothing of the kernel before it reads");
     CHECK(own_send != (unsigned long)-1 && shared_send != (unsigned long)-1, "sends that find room");
     CHECK(shared_send <= own_send, "a send on a socket another process holds makes no more system calls");
     /* a datagram socket: connected, then shared: its address-less sends are one system call each, as before */
