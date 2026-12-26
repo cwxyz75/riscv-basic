@@ -581,6 +581,7 @@ static void shutrd_test(void) {
     CHECK(n == 0, "a receive blocked in this process ends with 0 when a child shuts the read half");
     CHECK(exit_of(k) == 0, "the child's shutdown succeeded");
     CHECK(recv(s, b, sizeof b, 0) == 0, "and the next receive finds the end at once");
+    CHECK(recv(s, b, sizeof b, MSG_DONTWAIT) == 0, "and so does one that must not wait, not EAGAIN");
     close(c);
     close(s);
 }

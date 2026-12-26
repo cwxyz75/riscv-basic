@@ -1049,7 +1049,7 @@ pub fn sock_recvv(
         return 0;
     }
     let (ep, _, ms) = SockObj::half(&sock.rx);
-    let nonblock = || sock.nonblocking() || fl.dontwait;
+    let nonblock = || fl.dontwait || sock.nonblocking();
     let deadline = deadline_of(ms);
     match ep.as_deref() {
         Some(Ep::Stream(st)) => {
@@ -1091,6 +1091,10 @@ pub fn sock_recvv(
                         }
                     }
                     Err(NetError::WouldBlock) => {
+                        // (nothing queued: the end, if the read half was shut by any holder, is what a nonblocking call must say too, not EAGAIN)
+                        if sock.shut_rd() {
+                            return done as isize;
+                        }
                         if nonblock() {
                             return if done > 0 {
                                 done as isize
@@ -1149,6 +1153,9 @@ pub fn sock_recvv(
                     };
                 }
                 Err(NetError::WouldBlock) => {
+                    if sock.shut_rd() {
+                        return 0;
+                    }
                     if nonblock() {
                         return failn(EAGAIN);
                     }
@@ -1218,7 +1225,7 @@ pub fn sock_sendv(
         return failn(e);
     }
     let (ep, peer, ms) = SockObj::half(&sock.tx);
-    let nonblock = || sock.nonblocking() || dontwait;
+    let nonblock = || dontwait || sock.nonblocking();
     let deadline = deadline_of(ms);
     match ep.as_deref() {
         Some(Ep::Stream(st)) => {
