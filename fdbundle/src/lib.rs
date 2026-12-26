@@ -29,6 +29,9 @@ use alloc::vec::Vec;
 /// The version of a message's header. 2: the socket record (SKT3) and the unix
 /// record's options (SKT7: time-outs, buffer sizes, reuse) changed layout.
 pub const VERSION: u16 = 2;
+/// The version of a header of the **one-queue design** (OQ3, OD464): a connected stream's record (role 3) holds one handle, its socket, where [`VERSION`]'s holds two (the socket and the
+/// side channel; [`unix_role_handles_at`]). New beside the old: the writer and the reader of messages keep [`VERSION`] until OQ4 moves libc, the hello and the bundle together.
+pub const VERSION_ONE_QUEUE: u16 = 3;
 /// The most bytes of a message (`abi::limits::MAX_MSG_BYTES`) and the most handles (`MAX_MSG_HANDLES`).
 pub const MAX_MESSAGE_BYTES: usize = abi::limits::MAX_MSG_BYTES;
 pub const MAX_MESSAGE_HANDLES: usize = abi::limits::MAX_MSG_HANDLES;
@@ -260,6 +263,14 @@ pub const fn unix_role_handles(role: u8) -> Option<usize> {
         3 | 5 => Some(2 + more),
         _ => None,
     }
+}
+
+/// [`unix_role_handles`] for a record of header `version` ([`VERSION`] or [`VERSION_ONE_QUEUE`]): from the one-queue version on a connected stream (role 3) holds one handle, its socket.
+pub const fn unix_role_handles_at(version: u16, role: u8) -> Option<usize> {
+    if version >= VERSION_ONE_QUEUE && role & 0x7f == 3 {
+        return Some(1 + (role >> 7) as usize);
+    }
+    unix_role_handles(role)
 }
 
 /// The bit of an AF_UNIX record's role that says the description has a record in `unixd` and holds `R`, the last of its handles (D31).
