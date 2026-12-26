@@ -1,7 +1,7 @@
 //! IPK2, the work of a socket call under the end's lock: the bytes copied and the pages moved (and the entries of the queue's map stepped over) by one write or one read do not
 //! depend on the capacity or on how long the queue is. The same calls are made on an end whose capacity is 64 KiB and on one of 16 MiB, each with its queue nearly full (15 pages,
 //! and 4,095): the counts are equal, and bounded by a page of bytes and `MAX_PAGES` moves. (The old queue copied up to 64 KiB under the lock for a read, and a write's
-//! check walked the length of what was queued.) One test in this binary: the counters are the process's.
+//! check walked the length of what was queued.) The work counters are the process's (one test reads them); the slot-take counts of the second test are the thread's.
 use kcore::sockbuf::{
     work, Charger, Claim, Page, Payload, SockBuf, Stage, WriteCx, MAX_PAGES, PAGE, SMALL,
 };
@@ -112,4 +112,65 @@ fn the_work_under_the_lock_does_not_depend_on_the_capacity() {
             "{m} pages moved under the lock"
         );
     }
+}
+
+/// OQ2: a pair made without RIGHTS pays nothing for the rights: a plain write and a plain read take the same slot locks (pinned: 3 and 6) as on a pair made with RIGHTS that holds no record (the
+/// ring's test is one `Option` and one length, under the lock the call already holds), and a write that carries a handle takes the same as a plain one (the record is queued in the
+/// take that queues the bytes: no lock of its own).
+#[test]
+fn a_plain_pair_takes_the_locks_it_took_before_rights() {
+    use kcore::handle::HandleTable;
+    use kcore::ipc::{
+        event_create, socket_create, socket_create_rights, socket_read, socket_write,
+        socket_write_rights,
+    };
+    use kcore::order::slot_takes;
+    fn takes<R>(f: impl FnOnce() -> R) -> (R, u64) {
+        let before = slot_takes();
+        let r = f();
+        (r, slot_takes() - before)
+    }
+    let mut own = kcore::ipc::KOwned::new();
+    let mut reg = own.cx();
+    reg.obs_enable().unwrap();
+    let mut t = HandleTable::new(64);
+    let (px, py) = socket_create(&mut reg, &mut t).unwrap();
+    let (rx, ry) = socket_create_rights(&mut reg, &mut t).unwrap();
+    assert!(slot_takes() > 0, "the host build counts no slot takes");
+    // (warm: the first write of an end makes its queue's first entries)
+    socket_write(&mut reg, &t, px, b"w").unwrap();
+    socket_write(&mut reg, &t, rx, b"w").unwrap();
+    socket_read(&mut reg, &t, py, 8).unwrap();
+    socket_read(&mut reg, &t, ry, 8).unwrap();
+    let (r, plain_write) = takes(|| socket_write(&mut reg, &t, px, b"abc"));
+    r.unwrap();
+    let (r, rights_write) = takes(|| socket_write(&mut reg, &t, rx, b"abc"));
+    r.unwrap();
+    let (r, plain_read) = takes(|| socket_read(&mut reg, &t, py, 8));
+    r.unwrap();
+    let (r, rights_read) = takes(|| socket_read(&mut reg, &t, ry, 8));
+    r.unwrap();
+    // (absolute counts, pinned: a comparison of the two pairs in one build cannot see both gain a take. The numbers are the ones observed on the pair's two ends before rights: a write is one
+    // take of the pair's locks and its settle, a read the claim's and the commit's)
+    assert_eq!(
+        (plain_write, rights_write),
+        (3, 3),
+        "a write's slot takes (plain pair, pair with RIGHTS)"
+    );
+    assert_eq!(
+        (plain_read, rights_read),
+        (6, 6),
+        "a read's slot takes (plain pair, pair with RIGHTS)"
+    );
+    let e = event_create(&mut reg, &mut t).unwrap();
+    let (r, carrying) = takes(|| socket_write_rights(&mut reg, &mut t, rx, e, b"abc"));
+    r.unwrap();
+    // (the handle's detach and finish are the table's: they look at the object as a channel write's handles do, so the count is the plain write's plus what they add: none of its own for the record)
+    assert_eq!(
+        carrying, 6,
+        "a write that carries a handle: the plain write's 3 and the table's detach and finish, none for the record"
+    );
+    eprintln!(
+        "slot takes: plain write {plain_write}, read {plain_read}, carrying write {carrying}"
+    );
 }

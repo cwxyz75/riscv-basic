@@ -504,6 +504,171 @@ fn socket_model(p: Protocol) {
     assert_eq!(reg.live(), 0);
 }
 
+/// What a RIGHTS reader delivered at one commit: the bytes it copied and the object of the record it took, if it took one.
+type RightsDelivery = (Vec<u8>, Option<kcore::object::ObjId>);
+
+/// OQ2: a reader of a stream whose end carries rights records (`socket_create_rights`): claim with RIGHTS (the pages and, when the bytes reach a record's first byte, the record),
+/// copy with the lock let go (the claim is **held across the yield**, a deferred commit: the other reader is told SHOULD_WAIT meanwhile), then commit (the record leaves the ring, its
+/// handle goes into the table) or abort (the first copy of one reader fails: the bytes and the record stay).
+fn rights_reader(
+    d: Arc<Mutex<Dom>>,
+    delivered: Arc<Mutex<Vec<RightsDelivery>>>,
+    t: Handle,
+    fail_first: bool,
+) {
+    let mut fail = fail_first;
+    for _ in 0..8 {
+        let (mut claim, copied) = {
+            let mut g = d.lock().unwrap();
+            let Dom { reg, table, .. } = &mut *g;
+            if table.reserve(1).is_err() {
+                return;
+            }
+            match ipc::socket_claim_rights(&mut reg.cx(), table, t, (7, None), Some(true)) {
+                Ok(c) => {
+                    let bytes: Vec<u8> = c.slices().flatten().copied().collect();
+                    (c, bytes)
+                }
+                Err(Status::ShouldWait) => {
+                    drop(g);
+                    thread::yield_now();
+                    continue;
+                }
+                Err(_) => return,
+            }
+        };
+        thread::yield_now();
+        let failed = std::mem::take(&mut fail);
+        let mut g = d.lock().unwrap();
+        let Dom {
+            reg, table, jobs, ..
+        } = &mut *g;
+        if failed {
+            ipc::socket_abort(&mut reg.cx(), &mut claim);
+            continue;
+        }
+        match ipc::socket_commit_rights(&mut reg.cx(), &mut claim, jobs) {
+            Ok(entry) => {
+                if let Some(e) = entry {
+                    table.insert(reg, e.obj, e.rights).unwrap();
+                }
+                delivered
+                    .lock()
+                    .unwrap()
+                    .push((copied, entry.map(|e| e.obj)));
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// Three writes of two bytes each, each carrying an event (the stream's bytes `2k`, `2k + 1` and the record whose first byte is `2k`): the first before the readers run, the others
+/// by a writer beside them. Whatever the interleaving, aborts and deferred commits included: every record is delivered **once**, by the read whose bytes include its first byte
+/// (never before the byte), no read takes two, and the stream is delivered once in order.
+fn rights_model() {
+    let mut reg = kcore::ipc::KOwned::new();
+    let mut table = HandleTable::new(64);
+    let (s, t) = ipc::socket_create_rights(&mut reg.cx(), &mut table).unwrap();
+    let rt = table
+        .duplicate(&mut reg.cx(), t, abi::rights::Rights::SOCKET)
+        .unwrap();
+    let events: Vec<Handle> = (0..3)
+        .map(|_| ipc::event_create(&mut reg.cx(), &mut table).unwrap())
+        .collect();
+    let objs: Vec<kcore::object::ObjId> =
+        events.iter().map(|&e| table.get(e).unwrap().obj).collect();
+    ipc::socket_write_rights(&mut reg.cx(), &mut table, s, events[0], &[0, 1]).unwrap();
+    let d = Arc::new(Mutex::new(Dom {
+        reg,
+        table,
+        jobs: Jobs::new(),
+        delivered: Vec::new(),
+    }));
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let readers: Vec<_> = [true, false]
+        .into_iter()
+        .map(|fail_first| {
+            let (d, out) = (d.clone(), delivered.clone());
+            thread::spawn(move || rights_reader(d, out, rt, fail_first))
+        })
+        .collect();
+    let writer = {
+        let d = d.clone();
+        let rest = events[1..].to_vec();
+        thread::spawn(move || {
+            for (i, e) in rest.into_iter().enumerate() {
+                let k = 1 + i as u8;
+                let mut g = d.lock().unwrap();
+                let Dom { reg, table, .. } = &mut *g;
+                ipc::socket_write_rights(&mut reg.cx(), table, s, e, &[2 * k, 2 * k + 1]).unwrap();
+                drop(g);
+                thread::yield_now();
+            }
+        })
+    };
+    for r in readers {
+        r.join().unwrap();
+    }
+    writer.join().unwrap();
+    let mut g = d.lock().unwrap();
+    let Dom {
+        reg, table, jobs, ..
+    } = &mut *g;
+    let mut got = delivered.lock().unwrap().clone();
+    // (what the readers left: read by the test, with room)
+    loop {
+        table.reserve(1).unwrap();
+        match ipc::socket_read_rights(&mut reg.cx(), table, t, 64) {
+            Ok((b, _)) if b.is_empty() => break,
+            Ok((b, h)) => {
+                let obj = h.map(|h| table.get(h).unwrap().obj);
+                got.push((b, obj));
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = jobs;
+    let stream: Vec<u8> = got.iter().flat_map(|(b, _)| b.iter().copied()).collect();
+    assert_eq!(
+        stream,
+        (0u8..6).collect::<Vec<_>>(),
+        "the stream delivered once, in order"
+    );
+    let mut seen = Vec::new();
+    for (bytes, rec) in &got {
+        if let Some(o) = rec {
+            let k = objs
+                .iter()
+                .position(|x| x == o)
+                .expect("a record of a sent event");
+            assert!(
+                bytes.contains(&(2 * k as u8)),
+                "a record delivered with a read that does not include its first byte"
+            );
+            assert!(!seen.contains(&k), "a record delivered twice");
+            seen.push(k);
+        }
+        // (a read ends at the end of the span of the record it takes: it takes the first byte of one at most)
+        let firsts = bytes.iter().filter(|b| **b % 2 == 0).count();
+        assert!(firsts <= 1, "a read took more than one record's span");
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, vec![0, 1, 2], "every record delivered once");
+    table.drain(&mut reg.cx());
+    while !reg.release_step(1 << 20) {}
+    assert_eq!(
+        reg.live(),
+        0,
+        "nothing left alive once every handle is closed"
+    );
+}
+
+#[test]
+fn rights_reads_deliver_every_record_once_with_its_byte() {
+    shuttle::check_random(rights_model, 20000);
+    shuttle::check_pct(rights_model, 5000, 3);
+}
+
 #[test]
 fn channel_reads_lose_nothing_and_deliver_once() {
     shuttle::check_random(|| channel_model(Protocol::PeekCopyCommit, 3, true), 20000);

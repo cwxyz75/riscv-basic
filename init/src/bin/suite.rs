@@ -35753,6 +35753,24 @@ fn an_empty_socket_takes_a_write_at_a_spent_quota() -> Outcome {
         Some(S::ShouldWait),
         "with a byte unread the next waits: not QUOTA"
     );
+    // (the vectored form is the same code: a byte unread, the next waits, never QUOTA)
+    let seg = [[block.as_ptr() as u64, 1u64]];
+    let rec = [
+        rt::abi::socket_vec::ARGS_V1,
+        seg.as_ptr() as u64,
+        seg.len() as u64,
+        0,
+    ];
+    ensure_eq!(
+        st(sys::socket_writev(
+            a,
+            rec.as_ptr(),
+            rt::abi::socket_vec::ARGS_BYTES,
+            0
+        )),
+        Some(S::ShouldWait),
+        "a vectored write waits the same way: not QUOTA"
+    );
     ensure_eq!(
         sys::object_signals(a).a1 as u32 & sig::WRITABLE,
         0,
@@ -36120,6 +36138,280 @@ fn the_socket_topic_counts_every_byte() -> Outcome {
     Ok(())
 }
 
+/// OQ2 (OD464): a socket pair made with RIGHTS.
+fn rights_socket() -> Result<(u64, u64), Detail> {
+    let r = ok(
+        sys::socket_create_flags(0, abi::socket_create_flags::RIGHTS),
+        "socket_create with RIGHTS",
+    )?;
+    Ok((r.a1 as u64, r.a2 as u64))
+}
+
+/// OQ2: `socket_writev` of `bytes` from `h` carrying the handle `carried` (0 for none).
+fn send_with(h: u64, bytes: &[u8], carried: u64) -> Ret {
+    let seg = [[bytes.as_ptr() as u64, bytes.len() as u64]];
+    let rec = [
+        abi::socket_vec::ARGS_V1,
+        seg.as_ptr() as u64,
+        seg.len() as u64,
+        0,
+    ];
+    sys::socket_writev(h, rec.as_ptr(), abi::socket_vec::ARGS_BYTES, carried)
+}
+
+/// OQ2: `socket_readv` of up to `max` bytes with `flags` (RIGHTS, PEEK): the bytes read and the call's third result, the handle.
+fn recv_with(h: u64, max: usize, flags: u64) -> Result<(Vec<u8>, u64, Ret), Detail> {
+    let mut buf = vec![0u8; max];
+    let r = sys::socket_xferv(h, false, &[[buf.as_mut_ptr() as u64, max as u64]], flags);
+    if r.status != 0 {
+        return Err(detail(&format!("socket_readv status {}", r.status)));
+    }
+    buf.truncate(r.a1);
+    Ok((buf, r.a2 as u64, r))
+}
+
+/// OQ2 (OD464, the one-queue plan 2.2): a handle sent with `socket_writev` rides in the stream at its place: it leaves the sender's table with the write, is returned by the read that
+/// takes the first byte of its write (and only that read: a read ends at the end of the write's span), a read without RIGHTS closes it, and a peek with RIGHTS gives a duplicate and moves nothing.
+fn a_socket_carries_a_handle_at_its_place_in_the_stream() -> Outcome {
+    use abi::socket_read_flags::{PEEK, PEEK_REFUSED, RIGHTS};
+    let (x, y) = rights_socket()?;
+    let (e1, e2, e3) = (event()?, event()?, event()?);
+    ensure_eq!(send_with(x, b"ab", e1).status, 0, "a write with a handle");
+    ensure_eq!(
+        st(sys::handle_close(e1)),
+        Some(S::BadHandle),
+        "the handle left the sender's table with the write"
+    );
+    ensure_eq!(
+        send_with(x, b"cd", e2).status,
+        0,
+        "a second write with a handle"
+    );
+    ensure_eq!(send_with(x, b"ef", 0).status, 0, "a plain write");
+    // a peek: the bytes of the first write only, and a duplicate of its handle; nothing moves
+    let (bytes, dup, _) = recv_with(y, 8, PEEK | RIGHTS)?;
+    ensure_eq!(
+        &bytes[..],
+        b"ab",
+        "a peek ends at the end of the write's span"
+    );
+    ensure!(
+        dup != 0 && dup != PEEK_REFUSED,
+        "a peek returns a duplicate"
+    );
+    ensure_eq!(
+        st(sys::handle_close(dup)),
+        Some(S::Ok),
+        "the duplicate is a handle"
+    );
+    // the reads: one write each, the handle with its bytes
+    let (bytes, h1, _) = recv_with(y, 8, RIGHTS)?;
+    ensure_eq!(
+        &bytes[..],
+        b"ab",
+        "the first read ends at the end of the first write"
+    );
+    ensure!(
+        h1 != 0 && h1 != PEEK_REFUSED,
+        "the handle came with its bytes"
+    );
+    let (bytes, h2, _) = recv_with(y, 8, RIGHTS)?;
+    ensure_eq!(&bytes[..], b"cd", "the second read");
+    ensure!(h2 != 0, "the second handle");
+    let (bytes, none, _) = recv_with(y, 8, RIGHTS)?;
+    ensure_eq!(
+        (&bytes[..], none),
+        (&b"ef"[..], 0),
+        "a write with no handle: none"
+    );
+    ensure_eq!(
+        sys::socket_xferv(y, false, &[[0, 0]], RIGHTS).status,
+        sys::socket_xferv(y, false, &[[0, 0]], 0).status,
+        "an empty read answers as a read without the flag"
+    );
+    ensure_eq!(
+        st(sys::handle_close(h1)),
+        Some(S::Ok),
+        "the first handle is usable"
+    );
+    ensure_eq!(
+        st(sys::handle_close(h2)),
+        Some(S::Ok),
+        "the second handle is usable"
+    );
+    // a read without RIGHTS closes the handle its bytes carried
+    ensure_eq!(send_with(x, b"gh", e3).status, 0, "a third handle");
+    let (bytes, _, _) = recv_with(y, 8, 0)?;
+    ensure_eq!(&bytes[..], b"gh", "a read without RIGHTS takes the bytes");
+    ensure_eq!(
+        st(sys::socket_read(y, [0u8; 1].as_mut_ptr(), 1)),
+        Some(S::ShouldWait),
+        "nothing left"
+    );
+    sys::handle_close(x);
+    sys::handle_close(y);
+    Ok(())
+}
+
+/// OQ2: a pair made without RIGHTS refuses a handle (NOT_SUPPORTED, the handle still the sender's), an empty write has no place to put one (INVALID_ARGS), and `socket_create`
+/// takes no flag but RIGHTS.
+fn a_plain_pair_refuses_rights() -> Outcome {
+    let (x, y) = socket()?;
+    let e = event()?;
+    let seg = [[b"ab".as_ptr() as u64, 2u64]];
+    let rec = [abi::socket_vec::ARGS_V1, seg.as_ptr() as u64, 1, 0];
+    ensure_eq!(
+        st(sys::socket_writev(
+            x,
+            rec.as_ptr(),
+            abi::socket_vec::ARGS_BYTES,
+            e
+        )),
+        Some(S::NotSupported),
+        "a plain pair carries no handle"
+    );
+    ensure_eq!(
+        st(sys::handle_duplicate(e, Rights::SAME.0)),
+        Some(S::Ok),
+        "the handle is still the sender's"
+    );
+    let (rx, ry) = rights_socket()?;
+    ensure_eq!(
+        st(send_with(rx, b"", e)),
+        Some(S::InvalidArgs),
+        "a handle needs a byte to ride at"
+    );
+    ensure_eq!(
+        st(send_with(rx, b"a", 0x7fff_ffff)),
+        Some(S::BadHandle),
+        "a handle that names nothing"
+    );
+    ensure_eq!(
+        st(sys::socket_create_flags(0, 1 << 9)),
+        Some(S::InvalidArgs),
+        "a flag the call does not know"
+    );
+    for h in [x, y, rx, ry, e] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// OQ2 (IF1): a handle never read is closed with the end its record was queued at: the peer of a channel end the socket held sees the end go.
+fn rights_never_read_are_closed_with_the_end() -> Outcome {
+    let (x, y) = rights_socket()?;
+    let (c0, c1) = channel()?;
+    ensure_eq!(
+        send_with(x, b"a", c1).status,
+        0,
+        "the channel's end goes into the stream"
+    );
+    ensure_eq!(
+        sys::object_signals(c0).a1 as u32 & abi::signals::PEER_CLOSED,
+        0,
+        "the end is held by the stream: its peer is not closed"
+    );
+    sys::handle_close(x);
+    sys::handle_close(y);
+    let mut waited = 0;
+    while sys::object_signals(c0).a1 as u32 & abi::signals::PEER_CLOSED == 0 {
+        ensure!(
+            waited < 30_000,
+            "the record's handle was not closed with the socket end after {waited} ms"
+        );
+        nap(5)?;
+        waited += 5;
+    }
+    sys::handle_close(c0);
+    Ok(())
+}
+
+/// OQ2 review: a pair's ring holds `SOCKET_RIGHTS_MAX` records. The write that would be the next is SHOULD_WAIT with nothing queued and **its handle still the sender's**; the
+/// writer's WRITABLE falls with that refusal (and only then), and **rises when a read takes a record** (the ring's wait clears: the writer needs no timer); the write then succeeds.
+fn a_full_ring_refuses_the_write_and_a_record_leaving_raises_writable() -> Outcome {
+    use abi::socket_read_flags::RIGHTS;
+    let (x, y) = rights_socket()?;
+    let writable = |h: u64| sys::object_signals(h).a1 as u32 & sig::WRITABLE != 0;
+    for i in 0..abi::limits::SOCKET_RIGHTS_MAX {
+        let e = event()?;
+        ensure_eq!(send_with(x, b"a", e).status, 0, "record {i} of the ring");
+    }
+    ensure!(writable(x), "a full ring alone does not lower WRITABLE");
+    let e = event()?;
+    ensure_eq!(
+        st(send_with(x, b"b", e)),
+        Some(S::ShouldWait),
+        "the 65th record is refused"
+    );
+    ensure!(!writable(x), "the refusal lowers WRITABLE");
+    ensure_eq!(
+        sys::object_signals(e).status,
+        0,
+        "the refused write's handle is still the sender's"
+    );
+    let (bytes, h, _) = recv_with(y, 8, RIGHTS)?;
+    ensure_eq!(
+        (bytes.as_slice(), h != 0),
+        (&b"a"[..], true),
+        "one record leaves"
+    );
+    sys::handle_close(h);
+    ensure!(writable(x), "a record leaving raises WRITABLE");
+    ensure_eq!(
+        send_with(x, b"b", e).status,
+        0,
+        "the write that was refused now succeeds"
+    );
+    sys::handle_close(x);
+    sys::handle_close(y);
+    Ok(())
+}
+
+/// OQ2 (IF1): a socket whose reading end is queued in its own ring (sent through its peer, which is then closed) is garbage nothing names; the collector frees it. Rounds of them
+/// are made with the object cap lowered until the collector has begun a pass, which then brings the live objects back.
+fn a_socket_queued_in_itself_through_its_own_rights_is_collected() -> Outcome {
+    settle_collector()?;
+    let old_cap = sys::debug_stat2(327, 0);
+    let before = sys::debug_stat(325);
+    ensure!(
+        sys::debug_stat2(327, before + 600) == old_cap,
+        "the object cap was not lowered"
+    );
+    let r = self_queued_rounds(before);
+    sys::debug_stat2(327, old_cap);
+    r
+}
+
+fn self_queued_rounds(before: u64) -> Outcome {
+    let (began, ended) = (sys::debug_stat(320), sys::debug_stat(324));
+    let mut rounds = 0u64;
+    while sys::debug_stat(367) == 0 && sys::debug_stat(320) == began {
+        ensure!(
+            rounds < 560,
+            "no pass was asked for after {rounds} rounds of garbage"
+        );
+        let (x, y) = rights_socket()?;
+        ensure_eq!(
+            send_with(x, b"s", y).status,
+            0,
+            "the reading end goes into its own ring"
+        );
+        ok(sys::handle_close(x), "close the writing end")?;
+        rounds += 1;
+    }
+    settle_collector()?;
+    let after = sys::debug_stat(325);
+    ensure!(
+        sys::debug_stat(320) > began && sys::debug_stat(324) > ended,
+        "the collector began no pass and ended none"
+    );
+    ensure!(
+        rounds >= 1 && after <= before + 48,
+        "{rounds} rounds of self-queued sockets left {after} live objects after the collector's pass, from {before} before"
+    );
+    Ok(())
+}
+
 /// IPK3: the errors of `socket_writev` and `socket_readv`, in the order SYSCALLS.md gives them: the handle, its kind and rights, then the record, the vector and the total, then the plain calls' own answers.
 fn the_vectored_socket_calls_answer_in_the_documented_order() -> Outcome {
     use abi::socket_vec::{ARGS_BYTES, ARGS_V1};
@@ -36247,6 +36539,42 @@ fn the_vectored_socket_calls_answer_in_the_documented_order() -> Outcome {
         ensure_eq!((st(r), r.a1), (Some(S::Ok), 0), "read up to 5 already");
         let r = sys::socket_readv(b, rec(&seg, upto(100)).as_ptr(), ARGS_BYTES);
         ensure_eq!((st(r), r.a1), (Some(S::Ok), 3), "the rest, from the count");
+    }
+    // OQ2: the carried handle's place in the order: a plain pair is NOT_SUPPORTED after the handle's own BAD_HANDLE and ACCESS_DENIED, which come after the vector's
+    {
+        let e = event()?;
+        let weak = ok(
+            sys::handle_duplicate(e, Rights::EVENT.0 & !Rights::TRANSFER.0),
+            "a handle without TRANSFER",
+        )?
+        .a1 as u64;
+        ensure_eq!(
+            st(sys::socket_writev(
+                a,
+                good.as_ptr(),
+                ARGS_BYTES,
+                0x7fff_ffff
+            )),
+            Some(S::BadHandle),
+            "a carried handle that names nothing"
+        );
+        ensure_eq!(
+            st(sys::socket_writev(a, good.as_ptr(), ARGS_BYTES, weak)),
+            Some(S::AccessDenied),
+            "a carried handle with no TRANSFER"
+        );
+        ensure_eq!(
+            st(sys::socket_writev(a, good.as_ptr(), ARGS_BYTES, e)),
+            Some(S::NotSupported),
+            "a pair made without RIGHTS"
+        );
+        ensure_eq!(
+            st(sys::socket_writev(a, bad.as_ptr(), ARGS_BYTES, e)),
+            Some(S::InvalidArgs),
+            "the record before the carried handle"
+        );
+        sys::handle_close(weak);
+        sys::handle_close(e);
     }
     sys::handle_close(ro);
     sys::handle_close(wo);
@@ -75641,6 +75969,26 @@ pub fn app_main() -> i32 {
         (
             "the_vectored_socket_calls_answer_in_the_documented_order",
             the_vectored_socket_calls_answer_in_the_documented_order,
+        ),
+        (
+            "a_socket_carries_a_handle_at_its_place_in_the_stream",
+            a_socket_carries_a_handle_at_its_place_in_the_stream,
+        ),
+        (
+            "a_plain_pair_refuses_rights",
+            a_plain_pair_refuses_rights,
+        ),
+        (
+            "rights_never_read_are_closed_with_the_end",
+            rights_never_read_are_closed_with_the_end,
+        ),
+        (
+            "a_full_ring_refuses_the_write_and_a_record_leaving_raises_writable",
+            a_full_ring_refuses_the_write_and_a_record_leaving_raises_writable,
+        ),
+        (
+            "a_socket_queued_in_itself_through_its_own_rights_is_collected",
+            a_socket_queued_in_itself_through_its_own_rights_is_collected,
         ),
         (
             "the_socket_topic_counts_every_byte",

@@ -533,6 +533,7 @@ os-models-objects-ttab:
 os-models-objects-inflight:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test inflight_concurrency --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-copy-no-barrier was not caught by inflight_concurrency (loom)' cargo test -p kcore --release --features fault-copy-no-barrier --test inflight_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-socket-rights-no-shade was not caught by inflight_concurrency (loom)' cargo test -p kcore --release --features fault-socket-rights-no-shade --test inflight_concurrency --target-dir target/neg-loom
 	
 # The second half of OSP6's checks, a CI job of its own (`models (objects, sweep)`) since the libc-limits epic's gate: `models (objects, in flight)` ran out of its
 # 10 minutes (five recompiles of kcore and a 223 s loom test came to 400 to 562 s on main, and kcore grew).
@@ -541,6 +542,8 @@ os-models-objects-sweep:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test inflight_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-copy-no-barrier was not caught by inflight_concurrency (shuttle)' cargo test -p kcore --release --features fault-copy-no-barrier --test inflight_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-takeout-no-shade was not caught by inflight_concurrency (shuttle)' cargo test -p kcore --release --features fault-takeout-no-shade --test inflight_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-rights-no-shade was not caught by inflight_concurrency (shuttle)' cargo test -p kcore --release --features fault-socket-rights-no-shade --test inflight_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-dup-plain-retain was not caught by inflight_concurrency (shuttle)' cargo test -p kcore --release --features fault-socket-dup-plain-retain --test inflight_concurrency --target-dir target/neg-shuttle
 # ORG3: the whole-graph sweep over the registry's shared part alone, beside readers and a writer: the barrier only greys; its control (a barrier that marks nothing)
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test sweep_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-shade-no-grey was not caught by sweep_concurrency (shuttle)' cargo test -p kcore --release --features fault-shade-no-grey --test sweep_concurrency --target-dir target/neg-shuttle
@@ -638,11 +641,17 @@ os-models-host-controls-rest:
 	# D33's negative controls: the commit of a read of a prefix that leaves the queue's cost as the whole message had it (`channel_prefix`'s model), and a read of a prefix that does not check its token (`read_commit_concurrency`'s prefix model, shuttle)
 	@scripts/neg_control.sh 'fault-prefix-keeps-charge was not caught by channel_prefix' cargo test -p kcore --features fault-prefix-keeps-charge --test channel_prefix --target-dir target/neg-prefix
 	@scripts/neg_control.sh 'fault-prefix-keeps-charge was not caught by job_ipc_quota' cargo test -p kcore --features fault-prefix-keeps-charge --test job_ipc_quota --target-dir target/neg-prefix
+	# OQ2 review (SW1): a duplicate made from a peeked record takes a plain reference, the shade left to the table's insert
+	@scripts/neg_control.sh 'fault-socket-dup-plain-retain was not caught by peek_dup_barrier' cargo test -p kcore --features fault-socket-dup-plain-retain --test peek_dup_barrier --target-dir target/neg-prefix
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-prefix-busy-ignored was not caught by read_commit_concurrency' cargo test -p kcore --release --features fault-prefix-busy-ignored --test read_commit_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-upto-ignored was not caught by read_commit_concurrency' cargo test -p kcore --release --features fault-socket-upto-ignored --test read_commit_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-prefix-no-token-check was not caught by read_commit_concurrency' cargo test -p kcore --release --features fault-prefix-no-token-check --test read_commit_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-rights-on-abort was not caught by read_commit_concurrency' cargo test -p kcore --release --features fault-socket-rights-on-abort --test read_commit_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-rights-unbounded was not caught by read_commit_concurrency' cargo test -p kcore --release --features fault-socket-rights-unbounded --test read_commit_concurrency --target-dir target/neg-shuttle
 	# OQ1's negative control: `RightsQ::bound` returns the read's whole size (a read goes on past a record's span and takes two records)
 	@scripts/neg_control.sh 'fault-rightsq-bound-max was not caught by sockrights_model' cargo test -p kcore --features fault-rightsq-bound-max --test sockrights_model --target-dir target/neg-prefix
+	@scripts/neg_control.sh 'fault-socket-rights-unbounded was not caught by socket_rights' cargo test -p ksys --features kcore/fault-socket-rights-unbounded --test socket_rights --target-dir target/neg-prefix
+	@scripts/neg_control.sh 'fault-socket-rights-on-abort was not caught by socket_rights' cargo test -p ksys --features kcore/fault-socket-rights-on-abort --test socket_rights --target-dir target/neg-prefix
 	# OQ3's negative control: a read that stops exactly short of a record's first byte delivers the record (rights before their byte; `unixshim::streamrights`'s model)
 	@scripts/neg_control.sh 'fault-rights-early was not caught by stream_rights' cargo test -p unixshim --features fault-rights-early --test stream_rights --target-dir target/neg-prefix
 	# OF3's negative controls: a taken user packet that stays queued, one that is not credited, a binding that is not moved behind the others, a touch of a bound object that wakes no port waiter, and WRITABLE for some room
@@ -832,7 +841,7 @@ os-models-shuttle-runs-hot:
 # minutes). Every file in ksys/tests/ and iommucore/tests/ is in exactly one MIRI_KSYS_n or MIRI_IOMMU_n (`make docs-check`
 # refuses a file in none or in two).
 MIRI_KSYS_1 := code_policy grant_calls trap_calls iodomain_calls create_calls exception_calls job_calls job_walk_cost family_walk_cost pager_calls pager_events swap_flush place_anywhere narrow_calls rights_table fence_lend spaceop_lend stale_ends tag_reuse
-MIRI_KSYS_2 := hold_node_balance fuzz proc_calls read_commit channel_prefix ipc_calls socket_vec spawn_calls start_calls vmo_calls wait_calls allocfail aread_calls aread_model
+MIRI_KSYS_2 := hold_node_balance fuzz proc_calls read_commit channel_prefix ipc_calls socket_vec socket_rights spawn_calls start_calls vmo_calls wait_calls allocfail aread_calls aread_model
 MIRI_KSYS_3 := iodomain_free_slices collector_model thread_set_model shootdown_model io_frames record_bytes family_calls reclaim_calls nonpaged_calls info_calls proc_table rounds aread_steps aread_concurrency
 MIRI_IOMMU_3 := msi_model vectors accessors sim_bringup store_order
 MIRI_IOMMU_4 := iopt_model queues ddt_model

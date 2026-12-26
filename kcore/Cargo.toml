@@ -30,6 +30,13 @@ fault-socket-need-cleared-on-read = []
 fault-socket-watermark-strict = []
 # OQ1's negative control (`sockrights_model` must fail with it): `RightsQ::bound` returns the read's whole size, so a read goes on past the end of a record's span and may take two records.
 fault-rightsq-bound-max = []
+# OQ2's negative controls (OD464): the kernel's use of the ring of rights records. `fault-socket-rights-unbounded`: a read of a RIGHTS end ignores the bound (it goes on past a
+# record's span and takes two); `fault-socket-rights-no-shade`: the take-out of a record skips the collector's barrier (SW1); `fault-socket-rights-on-abort`: an abort pops the record; `fault-socket-dup-plain-retain`: a duplicate made from a peeked record takes a plain
+# reference (the shade is left to the table's insert).
+fault-socket-rights-unbounded = []
+fault-socket-rights-no-shade = []
+fault-socket-rights-on-abort = []
+fault-socket-dup-plain-retain = []
 # D32's negative control (`wait_threshold_loom`, loom and shuttle, must fail with it): a waiter's byte count is *passed*, not reached (`Shown::for_min`), so a waiter that asks for exactly the bytes that
 # arrive is never told (every thread sleeps).
 fault-wait-threshold-strict = []

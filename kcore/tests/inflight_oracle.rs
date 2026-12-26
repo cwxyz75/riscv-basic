@@ -27,10 +27,15 @@ use kcore::collect::Pass;
 use kcore::handle::HandleTable;
 use kcore::ipc::{
     channel_create, channel_read, channel_reply_in, channel_write_from, event_create, hot,
+    socket_claim_rights, socket_commit_rights, socket_create_rights, socket_dup_entry,
+    socket_peek_rights, socket_read, socket_read_rights, socket_write_rights,
 };
 use kcore::job::Jobs;
 use kcore::object::{ObjId, Object, SweepStep};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Writes that carried a handle and went (OQ2): the test asserts the random operations reached the rights paths.
+static SENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Process tables in each world.
 const TABLES: usize = 3;
@@ -201,6 +206,38 @@ enum Op {
     Clone(usize, usize),
     Map(usize, Handle),
     Unmap(usize),
+    /// OQ2: a socket pair made with RIGHTS.
+    SockPair(usize),
+    /// OQ2: a write that carries `give` (a socket queued in a socket, a socket's own end in itself, a channel end, an event), usually refused: no ring room, a handle that names
+    /// nothing, a pair made without rights.
+    SockSend {
+        t: usize,
+        h: Handle,
+        give: Handle,
+    },
+    /// OQ2: a read of up to `max` bytes, with RIGHTS or without (the record's handle closed, or inserted).
+    SockRecv {
+        t: usize,
+        h: Handle,
+        max: usize,
+        want: bool,
+    },
+    /// OQ2: a peek with RIGHTS (a duplicate of the record's handle, nothing taken).
+    SockPeek {
+        t: usize,
+        h: Handle,
+    },
+}
+
+impl Op {
+    /// A socket operation: the sliced-pass model leaves them out (an end whose only holder is its own ring is garbage the pass frees while the sweep, which the model runs
+    /// after, has not: a write to its peer is then refused in one world and not the other, and the tables go apart). They have a model of their own below.
+    fn is_socket(&self) -> bool {
+        matches!(
+            self,
+            Op::SockPair(_) | Op::SockSend { .. } | Op::SockRecv { .. } | Op::SockPeek { .. }
+        )
+    }
 }
 
 fn pick(rng: &mut Rng, t: &HandleTable) -> Handle {
@@ -215,7 +252,7 @@ fn pick(rng: &mut Rng, t: &HandleTable) -> Handle {
 fn choose(rng: &mut Rng, a: &World) -> Op {
     let t = rng.below(TABLES as u64) as usize;
     let table = &a.tables[t];
-    match rng.below(16) {
+    match rng.below(21) {
         0 => Op::Channel(t),
         1 => {
             let n = rng.below(3) as usize;
@@ -262,7 +299,23 @@ fn choose(rng: &mut Rng, a: &World) -> Op {
             }
         }
         14 => Op::Map(t, pick(rng, table)),
-        _ => Op::Unmap(rng.below(8) as usize),
+        15 => Op::Unmap(rng.below(8) as usize),
+        16 => Op::SockPair(t),
+        17 | 18 => Op::SockSend {
+            t,
+            h: pick(rng, table),
+            give: pick(rng, table),
+        },
+        19 => Op::SockRecv {
+            t,
+            h: pick(rng, table),
+            max: 1 + rng.below(4) as usize,
+            want: rng.below(3) != 0,
+        },
+        _ => Op::SockPeek {
+            t,
+            h: pick(rng, table),
+        },
     }
 }
 
@@ -411,8 +464,49 @@ fn apply(w: &mut World, op: &Op) {
                 }
             }
         }
+        Op::SockPair(t) => {
+            // (and in table 0 the pair's reading end sent through its own ring: a socket queued in itself, which only a pass can free once the table lets go)
+            if let Ok((x, y)) = socket_create_rights(&mut w.reg.cx(), &mut w.tables[t]) {
+                if t == 0 {
+                    let sent = socket_write_rights(&mut w.reg.cx(), &mut w.tables[t], x, y, b"ab");
+                    assert_eq!(sent, Ok(2));
+                    SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        Op::SockSend { t, h, give } => {
+            if socket_write_rights(&mut w.reg.cx(), &mut w.tables[t], h, give, b"ab").is_ok() {
+                SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        Op::SockRecv { t, h, max, want } => {
+            if want {
+                let _ = socket_read_rights(&mut w.reg.cx(), &mut w.tables[t], h, max);
+            } else {
+                let _ = socket_read(&mut w.reg.cx(), &w.tables[t], h, max);
+            }
+        }
+        Op::SockPeek { t, h } => sock_peek(w, t, h),
     }
     w.pay();
+}
+
+/// A peek with RIGHTS: the duplicate of the front record's handle, made in the caller's table (the caller's own, as the call does).
+fn sock_peek(w: &mut World, t: usize, h: Handle) {
+    let mut buf = [0u8; 8];
+    let r = socket_peek_rights(
+        &mut w.reg.cx(),
+        &w.tables[t],
+        h,
+        (4, None),
+        &mut buf,
+        &mut |_: &[u8]| Ok(()),
+    );
+    if let Ok((_, Some(e))) = r {
+        if e.rights.contains(abi::rights::Rights::DUPLICATE) {
+            let _ = socket_dup_entry(&mut w.reg.cx(), &mut w.tables[t], e);
+        }
+    }
 }
 
 fn same_tables(a: &World, b: &World) {
@@ -461,6 +555,10 @@ fn a_pass_frees_exactly_what_the_sweep_frees() {
         freed_total > 500 || cfg!(miri),
         "the operations made little garbage ({freed_total} freed): the model means nothing"
     );
+    assert!(
+        SENT.load(std::sync::atomic::Ordering::Relaxed) > 40 || cfg!(miri),
+        "the operations sent no handle through a socket: the model means nothing for rights"
+    );
 }
 
 /// A pass a unit at a time with operations between its slices: nothing named is ever freed, A never frees what the sweep (after the same operations)
@@ -484,10 +582,12 @@ fn operations_between_a_passs_slices_lose_nothing() {
                 let what = format!("seed {seed} round {round} slice {slices}");
                 if rng.below(2) == 0 {
                     let op = choose(&mut rng, &a);
-                    apply(&mut a, &op);
-                    apply(&mut b, &op);
-                    if !a.pass.freeing() {
-                        a.audit(&what);
+                    if !op.is_socket() {
+                        apply(&mut a, &op);
+                        apply(&mut b, &op);
+                        if !a.pass.freeing() {
+                            a.audit(&what);
+                        }
                     }
                 }
                 a.safe(&what);
@@ -780,4 +880,101 @@ fn a_slot_used_again_during_a_pass_keeps_its_new_object() {
     w.safe("the objects made during the pass");
     w.audit("after the pass");
     assert_eq!(w.reg.cx().live(), 8);
+}
+
+/// OQ2, SW1: a handle read out of a socket's ring during a pass is not freed. The record's object is a candidate (in flight, reachable only through the ring); the reader takes it
+/// out of the ring into its table after the pass has traced the ring (the take-out lowered the count and shaded the object); the pass ends and the object is alive.
+#[test]
+fn a_handle_read_out_of_a_socket_during_a_pass_is_not_freed() {
+    let mut w = World::new();
+    let (sx, sy) = socket_create_rights(&mut w.reg.cx(), &mut w.tables[0]).unwrap();
+    let (ea, eb) = pair(&mut w, 0);
+    socket_write_rights(&mut w.reg.cx(), &mut w.tables[0], sx, ea, b"z").unwrap();
+    w.audit("after the write");
+    w.tables[0].close(&mut w.reg.cx(), eb).unwrap();
+    assert!(w.reg.collecting(|cx| w.pass.begin(cx)));
+    let mut n = 0;
+    while !w.pass.flooding() {
+        assert!(matches!(
+            w.reg.collecting(|cx| w.pass.step(cx, 1)),
+            SweepStep::More
+        ));
+        n += 1;
+        assert!(n < 100);
+    }
+    assert!(
+        w.pass.candidates() >= 1,
+        "the record's object is a candidate"
+    );
+    // (the read's commit takes the record out of the ring; the pass ends before the reader's table has the handle: the take-out shaded the object, so the pass keeps it)
+    let mut claim =
+        socket_claim_rights(&mut w.reg.cx(), &w.tables[0], sy, (8, None), Some(true)).unwrap();
+    assert_eq!(claim.n(), 1);
+    let e = socket_commit_rights(&mut w.reg.cx(), &mut claim, &mut w.jobs)
+        .unwrap()
+        .expect("the record came with the read");
+    while !matches!(
+        w.reg.collecting(|cx| w.pass.step(cx, 1)),
+        SweepStep::Done(_)
+    ) {}
+    w.pay();
+    assert!(
+        w.reg.cx().is_alive(e.obj),
+        "the pass freed the object between the ring's take-out and the reader's table"
+    );
+    let h = w.tables[0]
+        .insert(&mut w.reg.cx(), e.obj, e.rights)
+        .unwrap();
+    w.safe("the reader's handle after the pass");
+    let o = w.tables[0].get(h).unwrap().obj;
+    assert!(
+        w.reg.cx().is_alive(o),
+        "the pass freed the object the reader took out of a socket's ring"
+    );
+    w.audit("after the pass");
+}
+
+/// OQ2, IF1: a socket queued in itself (its reading end sent through its own ring), and two ends holding each other's far ends, are garbage once the tables let go: a pass frees them.
+#[test]
+fn a_socket_queued_in_itself_and_sockets_holding_each_other_are_freed() {
+    let mut w = World::new();
+    let before = w.reg.cx().live();
+    let (x, y) = socket_create_rights(&mut w.reg.cx(), &mut w.tables[0]).unwrap();
+    socket_write_rights(&mut w.reg.cx(), &mut w.tables[0], x, y, b"a").unwrap();
+    let (p, q) = socket_create_rights(&mut w.reg.cx(), &mut w.tables[0]).unwrap();
+    let (r, s) = socket_create_rights(&mut w.reg.cx(), &mut w.tables[0]).unwrap();
+    socket_write_rights(&mut w.reg.cx(), &mut w.tables[0], p, s, b"a").unwrap();
+    socket_write_rights(&mut w.reg.cx(), &mut w.tables[0], r, q, b"a").unwrap();
+    w.audit("after the writes");
+    for h in [x, p, r] {
+        w.tables[0].close(&mut w.reg.cx(), h).unwrap();
+    }
+    assert!(w.reg.cx().live() > before);
+    w.inflight_pass(64);
+    w.audit("after the pass");
+    assert_eq!(w.reg.cx().live(), before, "the cycles were not freed");
+}
+
+/// OQ2: self-queued sockets are the trigger's garbage: a few hundred of them, each alive only through its own ring, make the collector's trigger ask for a pass (the suite's
+/// `a_socket_queued_in_itself_through_its_own_rights_is_collected` waits for exactly that), and the pass frees them.
+#[test]
+fn self_queued_sockets_make_the_trigger_ask_and_the_pass_frees_them() {
+    let mut w = World::new();
+    w.tables[0] = HandleTable::new(4096);
+    let before = w.reg.cx().live();
+    let mut rounds = 0;
+    while !w.reg.cx().needs_sweep() {
+        assert!(rounds < 560, "no ask after {rounds} rounds");
+        let (x, y) = socket_create_rights(&mut w.reg.cx(), &mut w.tables[0]).unwrap();
+        socket_write_rights(&mut w.reg.cx(), &mut w.tables[0], x, y, b"s").unwrap();
+        w.tables[0].close(&mut w.reg.cx(), x).unwrap();
+        rounds += 1;
+    }
+    assert!(w.reg.cx().live() > before);
+    w.inflight_pass(64);
+    assert_eq!(
+        w.reg.cx().live(),
+        before,
+        "the pass left self-queued sockets"
+    );
 }

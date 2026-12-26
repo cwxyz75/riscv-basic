@@ -1413,3 +1413,57 @@ fn a_calls_request_is_not_read_in_part() {
         (&b"ask"[..], Some(id))
     );
 }
+
+/// OQ2 review: `channel_read` with PEEK and DUP **refuses** (BAD_STATE) a call's request that carries handles. The caller's slots for them are held for a withdraw, which gives the
+/// handles back: a duplicate the server kept would outlive "a withdrawn request never reached the server". A request with no handles, and a plain message with handles, are
+/// peeked with DUP as before; a peek without DUP reads the request as it always did.
+#[test]
+fn a_peek_with_dup_of_a_call_request_that_holds_the_callers_slots_is_refused() {
+    let mut w = world();
+    let ev = event_create(&mut w.reg.cx(), &mut w.caller).unwrap();
+    let id = w.call_with(1, &[ev]);
+    let mut buf = [0u8; 16];
+    let mut dup = Vec::with_capacity(abi::limits::MAX_MSG_HANDLES);
+    let r = channel_peek_dup(
+        &mut w.reg.cx(),
+        &w.server,
+        w.b,
+        (16, false),
+        &mut buf,
+        &mut |_, _| Ok(()),
+        &mut dup,
+    );
+    assert_eq!(
+        r,
+        Err(Status::BadState),
+        "no duplicate of a held request's handle"
+    );
+    assert!(dup.is_empty());
+    // (without DUP the request is peeked as before, and the withdraw still gives the handle back)
+    let (len, nh, _) = channel_peek_copy(
+        &mut w.reg.cx(),
+        &w.server,
+        w.b,
+        (16, false),
+        &mut buf,
+        &mut |_, _| Ok(()),
+    )
+    .unwrap();
+    assert_eq!((len, nh), (3, 1));
+    assert_eq!(w.interrupt(id, &[ev]), Interrupt::Withdrawn);
+    assert!(w.caller.get(ev).is_ok());
+    // (a request with no handle: DUP peeks it)
+    let id2 = w.call_with(2, &[]);
+    let (len, nh, _) = channel_peek_dup(
+        &mut w.reg.cx(),
+        &w.server,
+        w.b,
+        (16, false),
+        &mut buf,
+        &mut |_, _| Ok(()),
+        &mut dup,
+    )
+    .unwrap();
+    assert_eq!((len, nh), (3, 0));
+    let _ = id2;
+}

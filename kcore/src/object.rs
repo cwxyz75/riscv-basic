@@ -2809,6 +2809,18 @@ impl<T: Object> Registry<T> {
         self.with_slot(id, |slot| slot.refs += 1).is_some()
     }
 
+    /// Take another reference **and shade the object in the same hold of its slot's lock** (SW1): for a reference made from an entry copied out of a queue, where the
+    /// queue's own count no longer covers the object (a duplicate made from a peeked record). A pass dooms a candidate by compare-and-swap of its mark under this lock
+    /// ([`Cx::doom_candidate`]), so either the doom came first and the object is not live here (`false`), or this shade made it live for the pass. `false` if the id is not live.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: refs is bounded by the handle quota
+    pub fn retain_shaded(&self, id: ObjId) -> bool {
+        self.with_slot(id, |slot| {
+            slot.refs += 1;
+            self.shared.shade(id);
+        })
+        .is_some()
+    }
+
     /// Drop a reference; destroy the object, and whatever that frees in turn, when it was the last (ORG1: on the call's own **dying list**; a body that
     /// needs the owner's cleanup waits on it for its payer, `dying_step`). `&self`: the call's answer and list are its own (ORG4).
     pub(crate) fn release_with(&self, c: (&mut Answer, &mut crate::dying::Dying), id: ObjId) {

@@ -508,8 +508,16 @@ impl Gen {
                 c.args = [handle, self.below(4) * 4096, bytes, job, self.below(8), 0];
             }
             // (AC4: every creating call names the job it charges: a job the process holds now and then, else its own)
-            nr::CHANNEL_CREATE | nr::SOCKET_CREATE | nr::EVENT_CREATE => {
-                c.args = [self.job(m), 0, 0, 0, 0, 0]
+            nr::CHANNEL_CREATE | nr::EVENT_CREATE => c.args = [self.job(m), 0, 0, 0, 0, 0],
+            // (OQ2: a socket pair made with RIGHTS in two of three, else plain, now and then with a flag bit the call does not know)
+            nr::SOCKET_CREATE => {
+                let flags = [
+                    abi::socket_create_flags::RIGHTS,
+                    abi::socket_create_flags::RIGHTS,
+                    0,
+                    1 << 9,
+                ][self.below(4) as usize];
+                c.args = [self.job(m), flags, 0, 0, 0, 0]
             }
             // (IPF2: one port in four has a small concurrency limit, now and then 0, which is refused)
             nr::PORT_CREATE => {
@@ -568,7 +576,12 @@ impl Gen {
                             f::PARTIAL,
                             (token << f::TOKEN_SHIFT),
                             f::PEEK | f::PARTIAL | f::TOKEN_MASK << f::TOKEN_SHIFT,
-                        ][self.below(10) as usize]
+                            // (OQ2: a peek that duplicates the message's handles, and the DUP without a PEEK that is refused)
+                            f::PEEK | f::DUP,
+                            f::PEEK | f::DUP,
+                            f::DUP,
+                            f::PEEK | f::PARTIAL | f::DUP,
+                        ][self.below(14) as usize]
                     },
                 ]
             }
@@ -641,7 +654,12 @@ impl Gen {
                     abi::socket_read_flags::upto(upto_pos) | abi::socket_read_flags::PEEK,
                     abi::socket_read_flags::upto(0),
                     5 << abi::socket_read_flags::UPTO_SHIFT,
-                ][self.below(7) as usize];
+                    // (OQ2: a read that asks for the handle of a rights record, with and without PEEK and UPTO)
+                    abi::socket_read_flags::RIGHTS,
+                    abi::socket_read_flags::RIGHTS,
+                    abi::socket_read_flags::RIGHTS | abi::socket_read_flags::PEEK,
+                    abi::socket_read_flags::RIGHTS | abi::socket_read_flags::upto(upto_pos),
+                ][self.below(11) as usize];
                 // (now and then a malformed call: a record of the wrong size or version, a count over the limit, a buffer in no memory or past the address space, a total over one call's)
                 let (mut size, mut version, mut seg) = (32u64, 1u64, (b1, first, b2, len - first));
                 match self.below(12) {
@@ -672,7 +690,18 @@ impl Gen {
                     c.pokes
                         .push((b2, (0..len - first).map(|i| (i * 7) as u8).collect()));
                 }
-                c.args = [handle, rec, size, 0, 0, 0]
+                // (OQ2: a write that carries a handle, a live one now and then, else a number that names nothing)
+                let carried = if n == nr::SOCKET_WRITEV {
+                    match self.below(4) {
+                        0 => self.pick(&m.movable()).unwrap_or(0),
+                        1 => self.pick(m.live()).map_or(0, |(h, _)| h),
+                        2 => self.below(64),
+                        _ => 0,
+                    }
+                } else {
+                    0
+                };
+                c.args = [handle, rec, size, carried, 0, 0]
             }
             nr::OBJECT_SIGNAL | nr::OBJECT_SIGNAL_PEER => {
                 c.args = [

@@ -1143,7 +1143,7 @@ pub mod info {
         pub const WRITE: u64 = 1;
         /// The peer shut down its write side: this end reads the end of the stream once its queue is empty.
         pub const READ: u64 = 2;
-        /// The pair was made to carry rights ([`crate::socket_create_flags::RIGHTS`]; OQ1, OD464): this end holds a ring of rights records. **The kernel does not set it yet** (OQ2 does). A kind bit, not a shutdown: a test for "any shutdown" masks it off (`shutdown & (WRITE | READ)`).
+        /// The pair was made to carry rights ([`crate::socket_create_flags::RIGHTS`]; OQ1, OD464): this end holds a ring of rights records (set by the kernel since OQ2). A kind bit, not a shutdown: a test for "any shutdown" masks it off (`shutdown & (WRITE | READ)`).
         pub const RIGHTS: u64 = 4;
     }
 
@@ -1170,7 +1170,7 @@ pub mod info {
             /// This end's low-water mark in bytes (`socket_set_watermark`, T410; 1 until set): READABLE rises only once this many bytes are queued, or the stream has ended.
             watermark,
             /// The rights records queued for this end to read (OQ1, OD464; at most [`crate::limits::SOCKET_RIGHTS_MAX`]): each is one handle, delivered with the read that takes its first byte.
-            /// 0 for a pair made without [`crate::socket_create_flags::RIGHTS`]. **The kernel reports 0 until OQ2.**
+            /// 0 for a pair made without [`crate::socket_create_flags::RIGHTS`].
             rights,
         }
     }
@@ -2048,8 +2048,7 @@ pub mod user {
     pub const STACK_ARENA_END: u64 = crate::arch::USER_STACK_ARENA_END;
 }
 
-/// `socket_create`'s flags (the second argument, after the job; OQ1, OD464, the one-queue plan 2.2). **Not yet accepted by the kernel** (OQ2 makes it so, with the behaviour; until then
-/// the register is ignored, as it always was, and every caller passes 0).
+/// `socket_create`'s flags (the second argument, after the job; OQ1, OD464, the one-queue plan 2.2). Accepted by the kernel since OQ2 (another bit is INVALID_ARGS).
 pub mod socket_create_flags {
     /// Make a pair whose ends can hold **rights records**: `socket_writev` with a handle (its fourth argument) queues the handle in the peer's end at the position of the first byte
     /// written with it, and `socket_readv` with [`crate::socket_read_flags::RIGHTS`] returns it. The maker is charged [`crate::limits::SOCKET_RIGHTS_BYTES`] more for each end,
@@ -2091,12 +2090,15 @@ pub mod socket_read_flags {
     pub const UPTO_BITS: u32 = 56;
     /// The bits of the position (before the shift).
     pub const UPTO_MASK: u64 = (1 << UPTO_BITS) - 1;
-    /// Return the **handle of the rights record** whose first byte this read takes, as the call's third result (OQ1, OD464, the one-queue plan 2.2; bit 2, value 4). **Not yet accepted by
-    /// the kernel** (OQ2 makes it so, and adds it to [`ALL`] and [`valid`]; it is not in either until then, so a read that names it is INVALID_ARGS, as an unknown bit is). With PEEK it
-    /// returns a duplicate of the handle (OD466 (2)).
+    /// Return the **handle of the rights record** whose first byte this read takes, as the call's third result (OQ1, OQ2, OD464, the one-queue plan 2.2; bit 2, value 4): the handle
+    /// (never 0) or 0 when the bytes the read takes begin no record. With PEEK it returns a **duplicate** of the handle and moves nothing (OD466 (2)): the duplicate, or 0 for none, or
+    /// [`PEEK_REFUSED`] when a record's first byte is among the peeked bytes and its handle has no DUPLICATE right (nothing is returned for it: `MSG_CTRUNC`).
     pub const RIGHTS: u64 = 4;
+    /// A peek with [`RIGHTS`]'s third result when the record whose first byte the peeked bytes include carries a handle with no DUPLICATE right, so no duplicate was made (OQ2). Not a
+    /// handle value: a handle's low 24 bits name its slot plus one, and this has none (no value with them 0 names anything).
+    pub const PEEK_REFUSED: u64 = 1 << 24;
     /// Every flag bit this version defines (the bits from [`UPTO_SHIFT`] up are the position's, and only with [`UPTO`]).
-    pub const ALL: u64 = PEEK | UPTO;
+    pub const ALL: u64 = PEEK | UPTO | RIGHTS;
     /// The flag and position of a read up to `pos`.
     pub const fn upto(pos: u64) -> u64 {
         UPTO | ((pos & UPTO_MASK) << UPTO_SHIFT)
@@ -2111,7 +2113,7 @@ pub mod socket_read_flags {
     }
     /// Whether `flags` is well formed: only the defined bits, and position bits only with [`UPTO`].
     pub const fn valid(flags: u64) -> bool {
-        flags & !(PEEK | UPTO | (UPTO_MASK << UPTO_SHIFT)) == 0
+        flags & !(PEEK | UPTO | RIGHTS | (UPTO_MASK << UPTO_SHIFT)) == 0
             && (flags & UPTO != 0 || flags >> UPTO_SHIFT == 0)
     }
 }
@@ -2125,13 +2127,12 @@ pub mod channel_read_flags {
     /// [`TOKEN_SHIFT`] up (BAD_STATE, nothing changed, when the oldest message a read could take is another). With PEEK: the peek also returns the front message's token
     /// (`a2 = handles | token << TOKEN_SHIFT`), and copies the bytes the message still has.
     pub const PARTIAL: u64 = 2;
-    /// With PEEK: **duplicate the front message's handles into the caller's table** and return them as a read does, while the message stays queued with its own (OQ1, OD466 (2): what
-    /// `MSG_PEEK` of a descriptor needs, and what `unixd` reads the handles parked in its record's channel with; bit 2, value 4). A handle without DUPLICATE is skipped (its slot is
-    /// not returned, and the call says so: `MSG_CTRUNC`). **Not yet accepted by the kernel** (OQ2 builds it and adds it to [`ALL`]; it is not in it until then, so a read that names it
-    /// is INVALID_ARGS). Without PEEK it is INVALID_ARGS.
+    /// With PEEK: **duplicate the front message's handles into the caller's table** and write their numbers to the handle buffer as a read does, while the message stays queued with
+    /// its own (OQ1, OQ2, OD466 (2): what `MSG_PEEK` of a descriptor needs, and what `unixd` reads the handles parked in its record's channel with; bit 2, value 4). The buffer gets one
+    /// word for each handle of the message, in order: the duplicate, or **0 for a handle without the DUPLICATE right** (skipped: the caller sets `MSG_CTRUNC`). Without PEEK it is INVALID_ARGS.
     pub const DUP: u64 = 4;
     /// Every flag bit this version defines (the bits from [`TOKEN_SHIFT`] up are the token's).
-    pub const ALL: u64 = PEEK | PARTIAL;
+    pub const ALL: u64 = PEEK | PARTIAL | DUP;
     /// Where the token starts in `a5` (and in a PEEK with PARTIAL's `a2`).
     pub const TOKEN_SHIFT: u32 = 8;
     /// The token's width in bits.
