@@ -329,7 +329,7 @@ def wait_c_expected(name, *args, expected=None):
     return want
 
 
-PREFORK_MODES = ("finish", "leave", "serve", "inetd", "echo", "udp", "udppeer")
+PREFORK_MODES = ("finish", "leave", "serve", "inetd", "echo", "udp", "udppeer", "cost", "shutrd", "udpexec")
 
 
 def wait_self_test():

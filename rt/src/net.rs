@@ -710,6 +710,11 @@ pub struct Listener {
 
 impl Listener {
     /// A holder of a listener another process opened: `ch` is a duplicate of the listener's channel (its bit and its calls are the same object's).
+    /// The buffer sizes (send, receive) every connection this listener accepts is asked to have: taken at `listen`.
+    pub fn bufs(&self) -> (u32, u32) {
+        self.bufs
+    }
+
     pub fn from_channel(ch: u64, port: u16, bufs: (u32, u32)) -> Listener {
         Listener {
             ch,

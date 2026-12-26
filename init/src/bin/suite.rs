@@ -76215,6 +76215,18 @@ pub fn app_main() -> i32 {
             net_tests::a_connected_udp_socket_sends_to_the_peer_another_process_gave_it,
         ),
         (
+            "after_a_fork_a_call_that_finds_its_data_makes_no_more_system_calls",
+            net_tests::after_a_fork_a_call_that_finds_its_data_makes_no_more_system_calls,
+        ),
+        (
+            "a_receive_blocked_here_ends_when_another_process_shuts_the_read_half",
+            net_tests::a_receive_blocked_here_ends_when_another_process_shuts_the_read_half,
+        ),
+        (
+            "a_started_program_sends_on_a_connected_datagram_socket_with_no_address",
+            net_tests::a_started_program_sends_on_a_connected_datagram_socket_with_no_address,
+        ),
+        (
             "an_accepter_that_dies_after_the_match_loses_no_connection",
             net_tests::an_accepter_that_dies_after_the_match_loses_no_connection,
         ),
@@ -77299,6 +77311,9 @@ pub fn app_main() -> i32 {
                 "a_pre_forked_echo_server_serves_every_client_once",
                 "two_processes_receive_from_one_udp_socket_without_spinning",
                 "a_connected_udp_socket_sends_to_the_peer_another_process_gave_it",
+                "after_a_fork_a_call_that_finds_its_data_makes_no_more_system_calls",
+                "a_receive_blocked_here_ends_when_another_process_shuts_the_read_half",
+                "a_started_program_sends_on_a_connected_datagram_socket_with_no_address",
                 "an_accepter_that_dies_after_the_match_loses_no_connection",
                 "a_refused_accept_leaves_the_connection_waiting",
                 "a_lingering_close_after_a_clean_finish_does_not_wait",

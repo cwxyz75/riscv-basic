@@ -232,6 +232,11 @@ impl Gate {
         f | if self.dontwait { NONBLOCK } else { 0 }
     }
 
+    /// The flags if they are in the word (the description is local): free. None when the event holds them, which costs an `object_signals`.
+    pub fn local_flags(&self) -> Option<u32> {
+        (self.ev == 0).then_some(self.local | if self.dontwait { NONBLOCK } else { 0 })
+    }
+
     /// The binding that ends a read's sleep when `SHUT_RD` is made: the event and the signal, if the description is shared.
     pub fn shut_rd_binding(&self) -> Option<(u64, u32)> {
         (self.ev != 0).then_some((self.ev, bit(SHUT_RD)))

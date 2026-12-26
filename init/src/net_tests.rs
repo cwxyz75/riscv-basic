@@ -3671,6 +3671,30 @@ pub fn a_connected_udp_socket_sends_to_the_peer_another_process_gave_it() -> Out
     )
 }
 
+/// SKT3: a socket two processes hold costs a call that finds its data or its room no more system calls than a socket one holds (the flags of the shared description are asked only after a would-block).
+pub fn after_a_fork_a_call_that_finds_its_data_makes_no_more_system_calls() -> Outcome {
+    prefork_over_the_stack(
+        "cost",
+        include_str!("../../libc/tests/c/prefork_cost.expected"),
+    )
+}
+
+/// SKT3: a receive blocked here ends with the end of the stream when another process that holds the socket shuts its read half.
+pub fn a_receive_blocked_here_ends_when_another_process_shuts_the_read_half() -> Outcome {
+    prefork_over_the_stack(
+        "shutrd",
+        include_str!("../../libc/tests/c/prefork_shutrd.expected"),
+    )
+}
+
+/// SKT3: a connected datagram socket a started program holds sends with no address to the peer it was connected to (the stack fills it in).
+pub fn a_started_program_sends_on_a_connected_datagram_socket_with_no_address() -> Outcome {
+    prefork_over_the_stack(
+        "udpexec",
+        include_str!("../../libc/tests/c/prefork_udpexec.expected"),
+    )
+}
+
 // ---------------------------------------------------------------------------------------------------- S9 step 7b
 
 /// Run a program from the boot image with `/svc` = a view of `net` (and extra namespace entries), collect its standard output

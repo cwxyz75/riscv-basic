@@ -10,6 +10,9 @@
  *   prefork echo      a pre-forked echo server: four workers accept from one listener, and every client is served by one of them
  *   prefork udp       two processes blocked in `recvfrom` on one datagram socket each take one datagram, and neither spins (the OS counts its system calls)
  *   prefork udppeer   a datagram socket another process connected elsewhere sends, with no address, to the peer it has now (not to the one this process remembers)
+ *   prefork cost      a call that finds its data or its room on a socket two processes hold makes no more system calls than on one only this process holds (OS only: the host counts none)
+ *   prefork shutrd    a receive blocked here ends with 0 when another process shuts the read half
+ *   prefork udpexec   a connected datagram socket a started program holds sends with no address to its peer
  *   prefork child ... (the program the modes above start)
  *
  * Nothing is ordered by time but waits for events; every wait is a `poll` with a limit that only turns a hang into a failed check. */
@@ -492,12 +495,126 @@ static void udppeer_test(void) {
     close(s);
 }
 
+/* ---------------------------------------------------------------------------------------------------- cost, shutrd, udpexec */
+
+/* the system calls of `n` receives that find their byte at once, and of `n` sends of one byte */
+static unsigned long recv_calls(int c, int peer, int n) {
+    char b[4];
+    unsigned long total = 0;
+    for (int i = 0; i < n; i++) {
+        if (send(peer, "x", 1, 0) != 1 || !wait_readable(c, LIMIT)) return (unsigned long)-1;
+        unsigned long before = os_syscalls();
+        if (recv(c, b, 1, 0) != 1) return (unsigned long)-1;
+        total += os_syscalls() - before;
+    }
+    return total;
+}
+
+static unsigned long send_calls(int c, int n) {
+    unsigned long before = os_syscalls();
+    for (int i = 0; i < n; i++)
+        if (send(c, "y", 1, MSG_DONTWAIT) != 1) return (unsigned long)-1;
+    return os_syscalls() - before;
+}
+
+/* a call that finds its data (a receive) or its room (a send) asks for no flag: a socket two processes hold costs the system calls of one only this process holds. The numbers
+ * are not printed (the host makes none the OS counts): the checks compare the two */
+static void cost_test(void) {
+    int c, s;
+    CHECK(pair_of_tcp(&c, &s, NULL) == 0, "a connection over the loopback");
+    unsigned long own_recv = recv_calls(c, s, 20), own_send = send_calls(c, 20);
+    int gate[2];
+    CHECK(pipe(gate) == 0, "a pipe to hold a child");
+    pid_t k = fork();
+    if (k == 0) {
+        char b;
+        close(gate[1]);
+        read(gate[0], &b, 1);
+        _exit(0);
+    }
+    unsigned long shared_recv = recv_calls(c, s, 20), shared_send = send_calls(c, 20);
+    CHECK(own_recv != (unsigned long)-1 && shared_recv != (unsigned long)-1, "receives that find their byte");
+    CHECK(shared_recv <= own_recv, "a receive on a socket another process holds makes no more system calls than on one only this process holds");
+    CHECK(own_send != (unsigned long)-1 && shared_send != (unsigned long)-1, "sends that find room");
+    CHECK(shared_send <= own_send, "a send on a socket another process holds makes no more system calls");
+    /* a datagram socket: connected, then shared: its address-less sends are one system call each, as before */
+    unsigned short pa;
+    int a = bound(SOCK_DGRAM, &pa);
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in to = loop(pa);
+    CHECK(a >= 0 && connect(u, (struct sockaddr *)&to, sizeof to) == 0, "a connected datagram socket");
+    unsigned long own_udp = send_calls(u, 20);
+    pid_t k2 = fork();
+    if (k2 == 0) {
+        char b;
+        close(gate[1]);
+        read(gate[0], &b, 1);
+        _exit(0);
+    }
+    unsigned long shared_udp = send_calls(u, 20);
+    CHECK(own_udp != (unsigned long)-1 && shared_udp != (unsigned long)-1, "address-less sends");
+    CHECK(shared_udp <= own_udp, "an address-less send on a socket another process holds asks the stack no question");
+    close(gate[1]);
+    CHECK(exit_of(k) == 0 && exit_of(k2) == 0, "the children ended");
+    close(c);
+    close(s);
+    close(a);
+    close(u);
+}
+
+/* `shutdown(SHUT_RD)` by another process that holds the socket ends this process's blocked receive with the end of the stream, with no byte read */
+static void shutrd_test(void) {
+    int c, s;
+    CHECK(pair_of_tcp(&c, &s, NULL) == 0, "a connection over the loopback");
+    int up[2];
+    CHECK(pipe(up) == 0, "a pipe to say the parent is about to block");
+    pid_t k = fork();
+    if (k == 0) {
+        char b;
+        if (read(up[0], &b, 1) != 1) _exit(2);
+        nap(300);
+        _exit(shutdown(s, SHUT_RD) == 0 ? 0 : 1);
+    }
+    char b[4];
+    CHECK(write(up[1], "g", 1) == 1, "the child is told to go");
+    ssize_t n = recv(s, b, sizeof b, 0);
+    CHECK(n == 0, "a receive blocked in this process ends with 0 when a child shuts the read half");
+    CHECK(exit_of(k) == 0, "the child's shutdown succeeded");
+    CHECK(recv(s, b, sizeof b, 0) == 0, "and the next receive finds the end at once");
+    CHECK(recv(s, b, sizeof b, MSG_DONTWAIT) == 0, "and so does one that must not wait, not EAGAIN");
+    close(c);
+    close(s);
+}
+
+static int udpsend_child(int fd) {
+    return send(fd, "z", 1, 0) == 1 ? 0 : 1;
+}
+
+/* a connected datagram socket a started program holds sends with no address to the peer it was connected to */
+static void udpexec_test(void) {
+    unsigned short pa;
+    int a = bound(SOCK_DGRAM, &pa);
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in to = loop(pa);
+    CHECK(a >= 0 && connect(u, (struct sockaddr *)&to, sizeof to) == 0, "a datagram socket connected to A");
+    char arg[16];
+    snprintf(arg, sizeof arg, "%d", u);
+    pid_t k;
+    CHECK(spawn_self(&k, "udpsend", arg, NULL) == 0, "a program started with the socket");
+    char buf[4];
+    CHECK(wait_readable(a, LIMIT) && recv(a, buf, sizeof buf, 0) == 1 && buf[0] == 'z', "its address-less send reached the peer");
+    CHECK(exit_of(k) == 0, "and ended with success");
+    close(a);
+    close(u);
+}
+
 /* ---------------------------------------------------------------------------------------------------- dispatch */
 
 static int child_main(int argc, char **argv) {
     const char *mode = argc > 3 ? argv[3] : "";
     if (strcmp(mode, "serve") == 0) return serve_child(atoi(argc > 4 ? argv[4] : "3"));
     if (strcmp(mode, "inetd") == 0) return inetd_child();
+    if (strcmp(mode, "udpsend") == 0) return udpsend_child(atoi(argc > 4 ? argv[4] : "3"));
     return 99;
 }
 
@@ -513,6 +630,9 @@ int prefork_test(int argc, char **argv) {
     else if (strcmp(mode, "echo") == 0) echo_test();
     else if (strcmp(mode, "udp") == 0) udp_test();
     else if (strcmp(mode, "udppeer") == 0) udppeer_test();
+    else if (strcmp(mode, "cost") == 0) cost_test();
+    else if (strcmp(mode, "shutrd") == 0) shutrd_test();
+    else if (strcmp(mode, "udpexec") == 0) udpexec_test();
     else {
         printf("FAIL: no such mode\n");
         return 2;

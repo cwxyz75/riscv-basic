@@ -1512,3 +1512,36 @@ fn a_datagram_to_the_loopback_is_from_the_loopback() {
     c.send_udp(tx, MY_IP, rx_port, b"hi", 3, 0).unwrap();
     assert_eq!(c.poll(0).len(), 1);
 }
+
+/// SKT3: a datagram sent to 0.0.0.0 port 0 goes to the peer the endpoint is connected to now, whichever process connected it, so that a process whose own copy of the peer is
+/// stale needs no question; with none connected it is refused.
+#[test]
+fn a_send_to_the_unspecified_address_goes_to_the_connected_peer() {
+    let mut c = up();
+    let (ep, _) = c.open_udp(7777, None, false).unwrap();
+    assert_eq!(
+        c.send_udp(ep, [0; 4], 0, b"x", 1, 0),
+        Err(SendError::Refused),
+        "nothing connected"
+    );
+    c.connect_udp(ep, Some((PEER, 4000))).unwrap();
+    c.send_udp(ep, [0; 4], 0, b"one", 2, 0).unwrap();
+    let out = drain(&mut c, 0);
+    let req = arp::parse(eth::parse(&out[0]).unwrap().payload).unwrap();
+    assert_eq!(
+        req.tpa, PEER,
+        "the datagram is for the peer: it asks who has it"
+    );
+    // connected again elsewhere: the next send follows
+    c.connect_udp(ep, Some((GW, 53))).unwrap();
+    c.send_udp(ep, [0; 4], 0, b"two", 3, 0).unwrap();
+    let out = drain(&mut c, 0);
+    let req = arp::parse(eth::parse(&out[0]).unwrap().payload).unwrap();
+    assert_eq!(req.tpa, GW, "and not the peer it had");
+    // disconnected: refused again
+    c.connect_udp(ep, None).unwrap();
+    assert_eq!(
+        c.send_udp(ep, [0; 4], 0, b"x", 4, 0),
+        Err(SendError::Refused)
+    );
+}
