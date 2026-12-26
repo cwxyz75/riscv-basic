@@ -83,6 +83,12 @@ static int connect_path(int s, const char *leaf) {
     return connect(s, (struct sockaddr *)&a, n);
 }
 
+/* (a bound on a wait for a peer that may have died: the test's own, so that a failure is a failed check and not a stall) */
+static int ready(int fd) {
+    struct pollfd p = {fd, POLLIN, 0};
+    return poll(&p, 1, 20000) == 1;
+}
+
 static int read_exact(int s, char *buf, int n) {
     int got = 0;
     while (got < n) {
@@ -408,7 +414,7 @@ static void datagrams(void) {
     }
     CHECK(recv(d1, b, sizeof b, 0) == 5 && recv(d1, b, sizeof b, 0) == 6, "read in order");
     /* connected */
-    CHECK(send(d3, "x", 1, 0) == -1 && errno == EDESTADDRREQ, "send with no peer");
+    CHECK(send(d3, "x", 1, 0) == -1 && errno == ENOTCONN, "send with no peer");
     CHECK(connect(d3, (struct sockaddr *)&a1, l1) == 0 && send(d3, "c", 1, 0) == 1 && recv(d1, b, sizeof b, 0) == 1, "a connected datagram socket");
     fl = sizeof from;
     memset(&from, 0, sizeof from);
@@ -505,7 +511,7 @@ static void two_acceptors(void) {
     for (int i = 0; i < 2; i++) {
         char b[2];
         c[i] = socket(AF_UNIX, SOCK_STREAM, 0);
-        if (connect_path(c[i], "u_fork.sock") == 0 && read_exact(c[i], b, 1) == 1 && b[0] == 'k') got++;
+        if (connect_path(c[i], "u_fork.sock") == 0 && ready(c[i]) && read_exact(c[i], b, 1) == 1 && b[0] == 'k') got++;
     }
     CHECK(got == 2, "each of two clients is served by one of the two");
     int st, ok = 0;
@@ -584,7 +590,8 @@ static int fullwait(void) {
     int got = (int)read(p[0], b, 1);
     if (got != 1 || b[0] != 'c') printf("note: the child's connect said %d (errno), read gave %d\n", got == 1 ? b[0] : -1, got);
     CHECK(got == 1 && b[0] == 'c', "and the child's connect returns");
-    int a2 = accept(srv, NULL, NULL);
+    struct pollfd sp = {srv, POLLIN, 0};
+    int a2 = (got == 1 && b[0] == 'c' && poll(&sp, 1, 20000) == 1) ? accept(srv, NULL, NULL) : -1;
     CHECK(a2 >= 0 && read_exact(a2, b, 4) == 4 && memcmp(b, "late", 4) == 0, "its connection is the second, and carries its bytes");
     int st;
     CHECK(waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 0, "the child ended well");
@@ -620,7 +627,7 @@ static int fouraccept(void) {
     }
     for (int i = 0; i < 4; i++) {
         char b;
-        if (read(c[i], &b, 1) == 1 && b >= 'a' && b <= 'd' && !seen[b - 'a']) {
+        if (ready(c[i]) && read(c[i], &b, 1) == 1 && b >= 'a' && b <= 'd' && !seen[b - 'a']) {
             seen[b - 'a'] = 1;
             served++;
         }

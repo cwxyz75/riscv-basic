@@ -1632,6 +1632,11 @@ pub(crate) fn readv_entry(fd: c_int, iov: &[[u64; 2]]) -> Option<isize> {
             crate::socket::RecvFlags::default(),
             None,
         )),
+        Entry::Unix(u) => {
+            let mut info = crate::unix::UnixInfo::default();
+            // SAFETY: the caller's vectors, as for `readv`.
+            Some(unsafe { crate::unix::recvv(&u, iov, 0, &mut info) })
+        }
         _ => None,
     }
 }

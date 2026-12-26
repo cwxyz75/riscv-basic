@@ -355,7 +355,7 @@ fn a_message_end_is_polled_as_linux_polls_it() {
     // a listener: a connection waits
     assert_eq!(events(Listener, 0, None, l()), 0);
     assert_eq!(events(Listener, rd, None, l()), POLLIN);
-    assert_eq!(events(Listener, gone, None, l()), POLLHUP);
+    assert_eq!(events(Listener, gone, None, l()), 0);
 }
 
 /// A caller is woken by a signal exactly when its rising changes what it is told (the shim's own rule), on each of the two channels.

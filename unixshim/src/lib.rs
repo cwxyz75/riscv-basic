@@ -418,11 +418,9 @@ pub fn events(kind: MsgKind, rx: u32, tx: Option<u32>, local: Local) -> i16 {
     let mut r = 0;
     match kind {
         MsgKind::Listener => {
+            // (no hangup: the write end's other holders going away, an unlinked name, is not the listener's end, as on Linux)
             if has(s::READABLE) {
                 r |= POLLIN;
-            }
-            if has(s::PEER_CLOSED) {
-                r |= POLLHUP;
             }
         }
         MsgKind::Message => {

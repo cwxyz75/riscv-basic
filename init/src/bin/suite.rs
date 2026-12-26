@@ -65373,7 +65373,7 @@ fn a_nonblocking_pipe_write_is_all_or_eagain() -> Outcome {
 /// SKT7, OD398, OD401: `ctest unix run` (`libc/tests/c/unix.c`): AF_UNIX streams, datagrams and sequenced packets as `socketpair`s, bound to a path and bound to an abstract name (the node of which is
 /// made in `/run`: the rig gives this program that directory), the names `getsockname` and `getpeername` give, `bind` then `chmod` then `listen`, a connect before the `listen`, to a stale name, to a name of
 /// another type, to a file and to nothing, a backlog of 0, 1 and 5, half-close, truncation, `MSG_PEEK`, `FIONREAD`, a sender with no name, a connected datagram socket, and two processes that
-/// `accept` from one listener. The transcript is a Linux host's (`unix.expected`; `scripts/posix_tests.py --unix-c`). The rig then checks that the job holds nothing when the program ends (`ctest_case_bundle`:
+/// `accept` from one listener. The transcript (`unix.expected`; `scripts/posix_tests.py --unix-c`) was written without a Linux host and is held to one by `--wait-self-test`. The rig then checks that the job holds nothing when the program ends (`ctest_case_bundle`:
 /// no handle, page or kernel byte of the sockets is left).
 fn a_c_program_uses_unix_sockets_as_linux_does() -> Outcome {
     let want = include_str!("../../../libc/tests/c/unix.expected");
@@ -65498,7 +65498,14 @@ fn a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server() -> Outcome {
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
         d
     })?;
+    // (the program's turns are waited for with a bound: a program that stops before its turn is killed, not waited for for ever)
     let turn = || -> Outcome {
+        let w = sys::object_wait(
+            out_mine,
+            sig::READABLE | sig::PEER_CLOSED,
+            sys::clock_get() + 30_000,
+        );
+        ensure_eq!(w.status, 0, "ctest's turn comes");
         let mut b = [0u8; 1];
         match rt::io::read(out_mine, &mut b) {
             Ok(1) => Ok(()),
@@ -65510,22 +65517,33 @@ fn a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server() -> Outcome {
         ensure_eq!((w.status, w.a1), (0, 1), "tell ctest to go on");
         Ok(())
     };
-    let mut counted = None;
-    if turn().is_ok() {
-        let before = entries(call).zip(entries(write));
-        go()?;
-        turn()?;
-        let after = entries(call).zip(entries(write));
-        counted = before.zip(after).map(|((a, b), (c, d))| (c - a, d - b));
-        go()?;
+    let run = || -> Result<Option<(u64, u64)>, Detail> {
+        if turn().is_ok() {
+            let before = entries(call).zip(entries(write));
+            go()?;
+            turn()?;
+            let after = entries(call).zip(entries(write));
+            go()?;
+            return Ok(before.zip(after).map(|((a, b), (c, d))| (c - a, d - b)));
+        }
+        Ok(None)
+    };
+    let ran = run();
+    if ran.is_err() {
+        sys::process_kill(c, 0);
     }
-    wait_ended(c, 30_000)?;
+    let ended = wait_ended(c, 30_000);
     let code = sys::process_exit_code(c).a1 as i64;
     sys::handle_close(c);
     sys::handle_close(out_mine);
     sys::handle_close(in_mine);
+    sys::handle_close(j);
     sys::process_kill(fsd, 0);
-    wait_ended(fsd, 20_000)?;
+    let fsd_ended = wait_ended(fsd, 20_000);
+    sys::handle_close(fsd);
+    let counted = ran?;
+    ended?;
+    fsd_ended?;
     ensure!(
         code != 99,
         "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
@@ -77296,15 +77314,7 @@ pub fn app_main() -> i32 {
             || (shard == 2 && !in_b(name) && *name != PREREQ_OF_B)
             || (shard == 7 && !SHARD_C.contains(name) && *name != PREREQ_OF_B)
             || (shard == 8 && !SHARD_D.contains(name) && *name != PREREQ_OF_B)
-            || (shard == 9
-                && ![
-                    "a_c_program_uses_unix_sockets_as_linux_does",
-                    "a_connect_to_a_full_listener_waits_for_an_accept",
-                    "four_processes_accept_from_one_unix_listener",
-                    "a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server",
-                ]
-                .contains(name)
-                && *name != PREREQ_OF_B)
+            || (shard == 9 && !SHARD_F.contains(name) && *name != PREREQ_OF_B)
         {
             continue;
         }

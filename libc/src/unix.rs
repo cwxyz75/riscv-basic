@@ -107,6 +107,9 @@ struct Inner {
     state: State,
     /// Every handle this description owns that a [`fd::Stream`] does not: closed when it goes.
     owned: Vec<u64>,
+    /// Sends under way on the connected peer's write end (a datagram socket's `tx`), and the ends a reconnect replaced while some were: closed by the last of them.
+    users: usize,
+    retired: Vec<u64>,
 }
 
 /// A socket's description: what the descriptors that share it point to.
@@ -140,7 +143,12 @@ impl UnixObj {
             reuse: AtomicBool::new(false),
             watchers: Mutex::new(Watchers::new()),
             ctl: Mutex::new(()),
-            st: Mutex::new(Inner { state, owned }),
+            st: Mutex::new(Inner {
+                state,
+                owned,
+                users: 0,
+                retired: Vec::new(),
+            }),
         })
     }
 
@@ -216,8 +224,36 @@ impl UnixObj {
 impl Drop for UnixObj {
     fn drop(&mut self) {
         // (no call can be under way: each holds a reference)
-        for &h in &self.st.get_mut().owned {
+        let g = self.st.get_mut();
+        for &h in g.owned.iter().chain(g.retired.iter()) {
             rt::sys::handle_close(h);
+        }
+    }
+}
+
+impl Inner {
+    /// A connected datagram socket's write end is replaced or dropped: closed now, or by the last send that uses it.
+    fn retire(&mut self, h: u64) {
+        if h == 0 {
+            return;
+        }
+        if let Some(i) = self.owned.iter().position(|&x| x == h) {
+            self.owned.swap_remove(i);
+        }
+        if self.users == 0 {
+            rt::sys::handle_close(h);
+        } else {
+            self.retired.push(h);
+        }
+    }
+
+    /// A send that used the write end is over.
+    fn release(&mut self) {
+        self.users = self.users.saturating_sub(1);
+        if self.users == 0 {
+            for h in self.retired.drain(..) {
+                rt::sys::handle_close(h);
+            }
         }
     }
 }
@@ -428,6 +464,9 @@ fn addr_arg(addr: *const c_void, len: u32) -> Result<Addr, c_int> {
     if addr.is_null() {
         return Err(EFAULT);
     }
+    if len as usize > unixshim::SOCKADDR_UN_MAX {
+        return Err(EINVAL);
+    }
     // SAFETY: the caller's buffer of `len` bytes (a bad address faults the program).
     let b = unsafe { core::slice::from_raw_parts(addr as *const u8, len as usize) };
     unixshim::parse_sockaddr_un(b)
@@ -545,7 +584,9 @@ pub fn listen(u: &UnixRef, backlog: c_int) -> c_int {
         return fail(ENOBUFS);
     }
     // (the "listening" bit: for those who hold the write end)
-    rt::sys::object_signal_peer(rd, 0, bits::LISTENING);
+    if rt::sys::object_signal_peer(rd, 0, bits::LISTENING).status != 0 {
+        return fail(ENOBUFS);
+    }
     u.st.lock().state = State::Listening { addr, rd };
     u.changed();
     0
@@ -611,9 +652,10 @@ fn disconnect(u: &UnixRef) -> c_int {
     let mut g = u.st.lock();
     if let State::Msg(m) = &mut g.state {
         if !m.pair && m.tx != 0 {
-            // (a handle another thread may have copied is closed with the description, not now)
+            let old = m.tx;
             m.tx = 0;
             m.peer = None;
+            g.retire(old);
         }
     }
     0
@@ -626,10 +668,11 @@ fn connect_dgram(u: &UnixRef, a: &Addr, w: u64) -> c_int {
     }
     let mut g = u.st.lock();
     g.owned.push(w);
-    let (rx, local) = match &g.state {
-        State::Msg(m) => (m.rx, m.local.clone()),
-        _ => (0, Addr::Unnamed),
+    let (rx, local, old) = match &g.state {
+        State::Msg(m) => (m.rx, m.local.clone(), if m.pair { 0 } else { m.tx }),
+        _ => (0, Addr::Unnamed, 0),
     };
+    g.retire(old);
     g.state = State::Msg(MsgEnd {
         rx,
         tx: w,
@@ -824,7 +867,7 @@ fn take_hello(rd: u64) -> Result<Option<(HelloKind, Addr, [u64; 2])>, c_int> {
                 }
             }
             Some(Status::ShouldWait) => return Ok(None),
-            Some(Status::TooBig) => {
+            Some(Status::BufferTooSmall) => {
                 // a message larger than a hello: read it whole and drop it, or it would stay at the head of the queue for ever
                 let mut big: Vec<u8> = Vec::new();
                 if big.try_reserve_exact(r.a1.max(1)).is_err() {
@@ -944,6 +987,12 @@ pub unsafe fn setsockopt(
     };
     use sockshim::SetOpt;
     match sockshim::set_option(level, name, bytes) {
+        // (a connected stream's reads and writes are the descriptor code's, which has no timeout: refused, not accepted and ignored)
+        Ok(SetOpt::RcvTimeoutMs(_) | SetOpt::SndTimeoutMs(_))
+            if matches!(u.state(), State::Stream(_)) =>
+        {
+            return fail(ENOPROTOOPT)
+        }
         Ok(SetOpt::RcvTimeoutMs(ms)) => u.rcv_ms.store(ms, Ordering::Relaxed),
         Ok(SetOpt::SndTimeoutMs(ms)) => u.snd_ms.store(ms, Ordering::Relaxed),
         Ok(SetOpt::SndBuf(v)) => u.sndbuf.store(v, Ordering::Relaxed),
@@ -985,6 +1034,20 @@ pub unsafe fn getsockopt(
     }
     if level != SOL_SOCKET {
         return fail(ENOPROTOOPT);
+    }
+    if name == SO_RCVTIMEO || name == SO_SNDTIMEO {
+        if (*len as usize) < 16 {
+            return fail(EINVAL);
+        }
+        let ms = if name == SO_RCVTIMEO {
+            u.rcv_ms.load(Ordering::Relaxed)
+        } else {
+            u.snd_ms.load(Ordering::Relaxed)
+        };
+        let tv = [(ms / 1000) as i64, ((ms % 1000) * 1000) as i64];
+        core::ptr::copy_nonoverlapping(tv.as_ptr() as *const u8, val as *mut u8, 16);
+        *len = 16;
+        return 0;
     }
     let v: i32 = match name {
         SO_TYPE => u.ty.socket_type(),
@@ -1078,7 +1141,30 @@ unsafe fn send_inner(
     dontwait: bool,
     to: Option<Addr>,
 ) -> isize {
-    let st = u.state();
+    // (the state is copied and the use of its write end counted at one hold: a reconnect then keeps the end open until this send is over)
+    let (st, used) = {
+        let mut g = u.st.lock();
+        let used = matches!(&g.state, State::Msg(m) if !m.pair && m.tx != 0);
+        if used {
+            g.users += 1;
+        }
+        (g.state.clone(), used)
+    };
+    let r = send_inner_with(u, st, iov, total, dontwait, to);
+    if used {
+        u.st.lock().release();
+    }
+    r
+}
+
+unsafe fn send_inner_with(
+    u: &UnixRef,
+    st: State,
+    iov: &[[u64; 2]],
+    total: usize,
+    dontwait: bool,
+    to: Option<Addr>,
+) -> isize {
     let m = match &st {
         State::Msg(m) => Some(m),
         _ => None,
@@ -1104,11 +1190,8 @@ unsafe fn send_inner(
         },
         (None, Some(m)) if m.tx != 0 => (m.tx, false),
         (None, _) => {
-            return failn(if u.ty == Ty::Dgram {
-                EDESTADDRREQ
-            } else {
-                ENOTCONN
-            });
+            // (Linux's AF_UNIX answers ENOTCONN for a datagram socket too: `unix_dgram_sendmsg`)
+            return failn(ENOTCONN);
         }
     };
     let r = send_to_channel(
@@ -1247,7 +1330,7 @@ fn take_record(rx: u64, peek: bool) -> Result<Option<(Addr, Vec<u8>)>, c_int> {
                         }
                     }
                 }
-                Some(Status::TooBig) => {
+                Some(Status::BufferTooSmall) => {
                     size = r.a1.max(want * 2);
                     continue;
                 }
@@ -1284,11 +1367,11 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
         return failn(EINVAL);
     };
     let st = u.state();
-    let rx = match &st {
-        State::Msg(m) => m.rx,
+    let (rx, mend) = match &st {
+        State::Msg(m) => (m.rx, Some(m.clone())),
         State::Stream(_) => return failn(EINVAL), // (the stream code's)
         // (a datagram socket that was never bound or connected has nothing to read from: it waits, or is `EAGAIN`)
-        _ if u.ty == Ty::Dgram => 0,
+        _ if u.ty == Ty::Dgram => (0, None),
         _ => return failn(ENOTCONN),
     };
     let peek = flags & MSG_PEEK != 0;
@@ -1311,7 +1394,10 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
             continue;
         }
         // (the signals are read **before** the queue: the end that was marked before an empty look is the end of the messages)
-        let s = signals_of(rx);
+        let s = match &mend {
+            Some(m) => rx_trusted(m, u.ty, signals_of(rx)),
+            None => 0,
+        };
         match take_record(rx, peek) {
             Ok(Some((from, data))) => {
                 let n = scatter(&data, iov);
@@ -1334,9 +1420,19 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
                 if nonblock {
                     return failn(EAGAIN);
                 }
+                // (the description's flags are shared before the wait: a `shutdown(SHUT_RD)` by another thread rings the event)
+                if let Err(e) = u.share() {
+                    return failn(e);
+                }
                 let gate = u.flags.gate();
-                let mut items =
-                    alloc::vec![(rx, sig::READABLE | sig::PEER_CLOSED | bits::PEER_SHUT_WR)];
+                // (only what `rx_trusted` counts: a level that is not an end must not end the wait, or it would spin)
+                let mut items = alloc::vec![(
+                    rx,
+                    sig::READABLE
+                        | mend.as_ref().map_or(0, |m| {
+                            rx_trusted(m, u.ty, sig::PEER_CLOSED | bits::PEER_SHUT_WR)
+                        })
+                )];
                 if let Some(b) = gate.shut_rd_binding() {
                     items.push(b);
                 }
@@ -1346,6 +1442,19 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
             }
             Err(e) => return failn(e),
         }
+    }
+}
+
+/// The signals of a message socket's read end that mean something about its peer. On a socket that is not one of a pair (a bound datagram socket) the end's `PEER_CLOSED`
+/// is only the node's holders going away and its user bits are set by any connector, so neither is the end of the messages; on a datagram pair a closed peer is not an end
+/// either (Linux blocks), an explicit `shutdown` of the peer is.
+fn rx_trusted(m: &MsgEnd, ty: Ty, rx: u32) -> u32 {
+    if !m.pair {
+        rx & !(sig::PEER_CLOSED | bits::PEER_SHUT_WR)
+    } else if ty == Ty::Dgram {
+        rx & !sig::PEER_CLOSED
+    } else {
+        rx
     }
 }
 
@@ -1510,7 +1619,11 @@ pub fn look(u: &UnixObj, want: i16) -> Result<Look, c_int> {
         State::Msg(m) => {
             let has_tx = m.tx != 0;
             let (rxm, txm) = unixshim::signals_to_watch(MsgKind::Message, want, has_tx, local);
-            let rx = if m.rx != 0 { signals_of(m.rx) } else { 0 };
+            let rx = if m.rx != 0 {
+                rx_trusted(&m, u.ty, signals_of(m.rx))
+            } else {
+                0
+            };
             let tx = has_tx.then(|| signals_of(m.tx));
             let mut watch = Vec::new();
             if m.rx != 0 && m.rx == m.tx {
