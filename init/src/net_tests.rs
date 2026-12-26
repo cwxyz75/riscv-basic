@@ -3884,6 +3884,34 @@ pub fn four_processes_accept_from_one_listener_and_lose_none() -> Outcome {
         let l = net
             .listen_stream_with(8103, N as usize, 0, (4096, 4096), t(3000))
             .map_err(|_| msg_at(line!()))?;
+        // DIAGNOSTIC (temporary): 100 clients connect, write and close with nobody accepting; then everything is accepted and read.
+        {
+            let dl = net
+                .listen_stream_with(8199, 128, 0, (4096, 4096), t(3000))
+                .map_err(|_| msg_at(line!()))?;
+            for id in 0..100u32 {
+                let c = net
+                    .connect_stream([10, 0, 2, 15], 8199, 0, 4096, 4096, t(10_000))
+                    .map_err(|e| detail(&alloc::format!("diag connect {e:?}")))?;
+                c.write_all(&id.to_le_bytes(), t(10_000))
+                    .map_err(|e| detail(&alloc::format!("diag write {e:?}")))?;
+            }
+            nap(500)?;
+            let (mut got, mut bad) = (0, 0);
+            while let Ok(s) = dl.accept(t(1500)) {
+                let mut b = [0u8; 4];
+                match s.read(&mut b, t(3000)) {
+                    Ok(4) => got += 1,
+                    _ => bad += 1,
+                }
+            }
+            println!(
+                "diag: closed clients: accepted {got} readable, {bad} unreadable of 100; no_connection {} rst_sent {} orphan_reset {}",
+                netd_counter(&mut cfg, 39)?,
+                netd_counter(&mut cfg, 40)?,
+                netd_counter(&mut cfg, 43)?
+            );
+        }
         let mut hands = Vec::new();
         for _ in 0..PROCS {
             let h = stream_proto::Hand::start_as(0, 174)?;
@@ -3901,7 +3929,6 @@ pub fn four_processes_accept_from_one_listener_and_lose_none() -> Outcome {
             h.send_data(b'R', &3000u16.to_le_bytes(), None)?;
         }
         let mut next = 0u32;
-        let mut clients = Vec::new();
         while next < N {
             let mut wave = Vec::new();
             for _ in 0..WAVE.min(N - next) {
@@ -3918,7 +3945,7 @@ pub fn four_processes_accept_from_one_listener_and_lose_none() -> Outcome {
                     .map_err(|e| detail(&alloc::format!("connection {id}: write {e:?}")))?;
             }
             // (the clients stay open until the accepters are done: a close is not what this test is about)
-            clients.extend(wave);
+            drop(wave);
         }
         let (mut count, mut calls, mut sum) = (0u32, 0i64, 0u32);
         let mut taken = [0u8; 128];
