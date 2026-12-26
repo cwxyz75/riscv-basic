@@ -1,0 +1,119 @@
+ok: a stream pair
+ok: bytes cross a stream pair
+ok: SO_TYPE of a stream pair
+ok: a pair's end has a name of the family alone
+ok: and so has its peer
+ok: the peer's close is the end of the stream
+ok: a datagram pair
+ok: three datagrams, the last empty
+ok: SO_TYPE of a datagram pair
+ok: a datagram is one read
+ok: MSG_TRUNC says the whole length
+ok: an empty datagram reads as 0
+ok: nothing queued: EAGAIN
+ok: a sequenced-packet pair
+ok: two packets
+ok: SO_TYPE of a sequenced-packet pair
+ok: the boundaries stay
+ok: a packet and a half-close
+ok: the packet, then the end
+ok: the other way still goes
+ok: a closed peer is the end
+ok: two stream sockets
+ok: a new socket has no name
+ok: and does not accept
+ok: listen before bind is refused
+ok: bind to a path
+ok: a second bind of the socket is refused
+ok: getsockname is the path, with its NUL
+ok: the path is a socket in the file tree
+ok: chmod after bind
+ok: connect before listen is refused
+ok: listen
+ok: no connection waits: not readable
+ok: connect to the listener
+ok: a connection waits: readable
+ok: a connected socket cannot connect again
+ok: accept: the client never had a name
+ok: accepted: not readable again
+ok: the accepted socket has the listener's name
+ok: the client's peer is the path
+ok: the client has no name of its own
+ok: only the listener accepts
+ok: bytes to the server
+ok: bytes to the client
+ok: the client writes and shuts its write half
+ok: the server reads the bytes, then the end
+ok: the other half still goes
+ok: a write after SHUT_WR is EPIPE
+ok: the server's close is the end for the client
+ok: a second client
+ok: accepted again
+ok: a write to a closed peer is EPIPE
+ok: two waiting clients, each wrote a byte
+ok: accepted in the order they connected
+ok: a nonblocking accept with none waiting is EAGAIN
+ok: connect to nothing is ENOENT
+ok: bind another socket
+ok: bind to a taken name is EADDRINUSE
+ok: connect to a file that is no socket is refused
+ok: connect to a directory is refused
+ok: a datagram socket bound
+ok: a stream connect to a datagram name is EPROTOTYPE
+ok: a sequenced-packet connect to a stream name is EPROTOTYPE
+ok: a listener that will go
+ok: a stale name is refused
+ok: and bind can have it once the node is unlinked
+ok: backlog 0 holds one connection, then EAGAIN
+ok: backlog 1 holds two, then EAGAIN
+ok: backlog 5 holds six, then EAGAIN
+ok: a listener of backlog 1
+ok: two fit, the third does not
+ok: an accept makes room for the third
+ok: bind to an abstract name and listen
+ok: getsockname is the name, its length part of it
+ok: connect to the abstract name
+ok: bytes cross
+ok: the name is taken
+ok: an abstract name nobody holds is refused
+ok: a prefix of the name is another name
+ok: bind of the family alone chooses a name
+ok: an abstract name of five digits
+ok: two datagram sockets bound
+ok: a datagram socket does not listen
+ok: sendto a name
+ok: recvfrom gives the sender's name
+ok: a sender with no name
+ok: its datagram has no source
+ok: ten bytes
+ok: four of ten, with MSG_TRUNC in msg_flags
+ok: the rest was discarded
+ok: two more
+ok: peek and FIONREAD say five
+ok: read in order
+ok: send with no peer
+ok: a connected datagram socket
+ok: its peer is the name
+ok: a stream listener
+ok: a datagram connect to a stream name is EPROTOTYPE
+ok: a datagram sendto a stream name is EPROTOTYPE
+ok: sendto nothing is ENOENT
+ok: a datagram socket that will go
+ok: its stale name is refused
+ok: a sequenced-packet listener
+ok: connect
+ok: accept gives a sequenced-packet socket
+ok: the client's peer is the path
+ok: two packets
+ok: one read each
+ok: ten bytes
+ok: a short read is cut, with MSG_TRUNC
+ok: the rest was discarded
+ok: a reply and a half-close
+ok: the reply, then the end
+ok: the other half still goes
+ok: a send to a closed peer is EPIPE
+ok: a listener two processes will share
+ok: each of two clients is served by one of the two
+ok: both acceptors exit 0
+all ok

@@ -26,6 +26,17 @@ fn name(b: &Body<'_>) -> String {
         Body::Pid { pid, koid } => format!("pid {pid} {koid}"),
         Body::Memfd => "memfd".into(),
         Body::Socket(k) => format!("socket {k:?}"),
+        Body::Unix {
+            ty,
+            role,
+            local,
+            peer,
+        } => format!(
+            "unix {ty} {role} {} {}",
+            String::from_utf8_lossy(local),
+            peer.map_or(String::from("-"), |p| String::from_utf8_lossy(p)
+                .into_owned())
+        ),
         Body::Epoll => "epoll".into(),
         Body::EpollRegs { set, regs } => format!("regs {set} {}", regs.len()),
         Body::Alias { of } => format!("alias {of}"),
@@ -694,7 +705,7 @@ fn a_socket_with_the_wrong_handles_or_body_is_refused() {
     let bytes = raw(
         1,
         &[(
-            12,
+            13,
             2,
             4 + 38,
             0,
@@ -708,7 +719,7 @@ fn a_socket_with_the_wrong_handles_or_body_is_refused() {
     let bytes = raw(
         1,
         &[(
-            12,
+            13,
             1,
             4 + 38,
             0,
@@ -734,7 +745,7 @@ fn a_socket_with_the_wrong_handles_or_body_is_refused() {
     let bytes = raw(
         1,
         &[(
-            12,
+            13,
             1,
             4 + 37,
             0,
@@ -747,7 +758,7 @@ fn a_socket_with_the_wrong_handles_or_body_is_refused() {
     let bytes = raw(
         1,
         &[(
-            12,
+            13,
             1,
             4 + 38,
             flags::FILE_READ,
@@ -757,4 +768,92 @@ fn a_socket_with_the_wrong_handles_or_body_is_refused() {
     );
     let (s, _) = run(&bytes, &[1]);
     assert_eq!((s.accepted.len(), s.closed.clone()), (0, vec![1]));
+}
+#[test]
+fn an_af_unix_socket_round_trips_with_the_handles_its_role_has() {
+    let mut w = Writer::new();
+    // role 3, a connected stream: its socket and its side channel, and the flags' event after them
+    w.description(
+        flags::SHARED | flags::NONBLOCK | flags::UNIX_SHUT_WR,
+        &[4, 5],
+        &Body::Unix {
+            ty: 1,
+            role: 3,
+            local: b"\x01\x00/run/a",
+            peer: Some(b"\x01\x00/run/b"),
+        },
+        &[10, 11, 12],
+    )
+    .unwrap();
+    // role 1, bound, not shared
+    w.description(
+        0,
+        &[6],
+        &Body::Unix {
+            ty: 2,
+            role: 1,
+            local: b"\x01\x00/x",
+            peer: None,
+        },
+        &[13],
+    )
+    .unwrap();
+    // role 0, made only
+    w.description(
+        0,
+        &[7],
+        &Body::Unix {
+            ty: 5,
+            role: 0,
+            local: b"",
+            peer: None,
+        },
+        &[],
+    )
+    .unwrap();
+    let msgs = w.finish().unwrap();
+    let mut d = Decoder::new();
+    let mut s = Sink::default();
+    for m in &msgs {
+        s.read(&mut d, m);
+    }
+    assert!(s.closed.is_empty());
+    assert_eq!(s.accepted.len(), 3);
+    assert_eq!(s.accepted[0].2, "unix 1 3 \u{1}\0/run/a \u{1}\0/run/b");
+    // (the event is the entry's own field, not one of its handles)
+    assert_eq!(s.accepted[0].3, vec![10, 11]);
+    assert_eq!(s.accepted[1].3, vec![13]);
+}
+
+#[test]
+fn an_af_unix_record_with_the_wrong_number_of_handles_or_a_bad_role_is_refused_and_its_handles_closed(
+) {
+    for (role, handles, ty) in [
+        (3u8, vec![1u64], 1u8), // a stream needs two
+        (0, vec![1], 1),        // a fresh socket none
+        (9, vec![], 1),         // no such role
+        (1, vec![1], 3),        // no such type
+    ] {
+        let mut w = Writer::new();
+        w.description(
+            0,
+            &[3],
+            &Body::Unix {
+                ty,
+                role,
+                local: b"",
+                peer: None,
+            },
+            &handles,
+        )
+        .unwrap();
+        let msgs = w.finish().unwrap();
+        let mut d = Decoder::new();
+        let mut s = Sink::default();
+        s.read(&mut d, &msgs[0]);
+        assert!(s.accepted.is_empty(), "role {role} ty {ty}");
+        let mut closed = s.closed.clone();
+        closed.sort_unstable();
+        assert_eq!(closed, handles);
+    }
 }

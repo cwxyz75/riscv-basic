@@ -83,6 +83,7 @@ fn identity(e: &Entry) -> Option<usize> {
         Entry::Epoll(a) => Arc::as_ptr(a) as *const () as usize,
         Entry::Special(a) => Arc::as_ptr(a) as *const () as usize,
         Entry::Socket(a) => Arc::as_ptr(a) as *const () as usize,
+        Entry::Unix(a) => Arc::as_ptr(a) as *const () as usize,
     })
 }
 
@@ -264,6 +265,43 @@ fn describe(
             )
             .map_err(error)
         }
+        Entry::Unix(u) => {
+            u.share()?;
+            let d = u.describe();
+            let n = fdbundle::unix_role_handles(d.role).ok_or(22)?;
+            let mut hs: Vec<u64> = Vec::new();
+            hs.try_reserve(3).map_err(|_| 12)?;
+            for &h in &d.handles[..n] {
+                hs.push(made.dup(h, Rights::SAME.0)?);
+            }
+            let ev = made.dup(u.flag_event().ok_or(12)?, Rights::SAME.0)?;
+            hs.push(ev);
+            let (nb, srd, swr) = u.flag_bits();
+            let mut flags = bf::SHARED;
+            for (on, bit) in [
+                (nb, bf::NONBLOCK),
+                (srd, bf::UNIX_SHUT_RD),
+                (swr, bf::UNIX_SHUT_WR),
+            ] {
+                if on {
+                    flags |= bit;
+                }
+            }
+            let local = unixshim::format_sockaddr_un(&d.local);
+            let peer = d.peer.as_ref().map(unixshim::format_sockaddr_un);
+            w.description(
+                flags,
+                &g.numbers,
+                &Body::Unix {
+                    ty: u.ty().socket_type() as u8,
+                    role: d.role,
+                    local: &local,
+                    peer: peer.as_deref(),
+                },
+                &hs,
+            )
+            .map_err(error)
+        }
     }
 }
 
@@ -312,8 +350,13 @@ pub(crate) fn send(p: &mut Passing) -> Result<u64, c_int> {
                             .ok()
                             .is_some_and(|i| {
                                 let e = &p.entries[i].1;
-                                matches!(e, Entry::Stream(_) | Entry::Special(_) | Entry::Socket(_))
-                                    && e.uid() == uid
+                                matches!(
+                                    e,
+                                    Entry::Stream(_)
+                                        | Entry::Special(_)
+                                        | Entry::Socket(_)
+                                        | Entry::Unix(_)
+                                ) && e.uid() == uid
                             })
                 })
                 .map(|(fd, _, events, data)| Reg {
@@ -558,8 +601,35 @@ fn take(e: fdbundle::Entry<'_>, later: &mut Vec<Later>, have_cwd: &mut bool) -> 
             sock.take_flags(e.event, e.handles, e.flags);
             Entry::Socket(sock)
         }
+        Body::Unix {
+            ty,
+            role,
+            local,
+            peer,
+        } => {
+            let ty = unixshim::Ty::of_socket_type(i32::from(*ty)).ok_or(())?;
+            let local = unixshim::parse_sockaddr_un(local).map_err(|_| ())?;
+            let peer = match peer {
+                Some(p) => Some(unixshim::parse_sockaddr_un(p).map_err(|_| ())?),
+                None => None,
+            };
+            Entry::Unix(
+                crate::unix::from_record(
+                    ty,
+                    *role,
+                    local,
+                    peer,
+                    e.handles,
+                    e.event,
+                    nonblock,
+                    e.flags & bf::UNIX_SHUT_RD != 0,
+                    e.flags & bf::UNIX_SHUT_WR != 0,
+                )
+                .ok_or(())?,
+            )
+        }
         Body::Epoll => Entry::Epoll(crate::poll::new_set().map_err(|_| ())?),
-        Body::Alias { of } => fd::lookup(*of as c_int).ok_or(())?,
+        Body::Alias { of } => fd::lookup_raw(*of as c_int).ok_or(())?,
         Body::EpollRegs { set, regs } => {
             let mut v = Vec::new();
             v.try_reserve_exact(regs.len()).map_err(|_| ())?;

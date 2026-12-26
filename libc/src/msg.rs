@@ -59,6 +59,11 @@ unsafe fn send_one(fd: c_int, m: &MsgHdr, flags: c_int) -> isize {
     if !m.msg_control.is_null() && m.msg_controllen != 0 {
         return failn(EINVAL);
     }
+    if let Some(u) = crate::fd::unix_of(fd) {
+        if !u.is_connected_stream() {
+            return crate::unix::send_msg(&u, iov, flags, m.msg_name, m.msg_namelen);
+        }
+    }
     let to = if m.msg_name.is_null() || m.msg_namelen == 0 {
         None
     } else if crate::fd::is_pair(fd) {
@@ -78,6 +83,17 @@ unsafe fn recv_one(fd: c_int, m: &mut MsgHdr, flags: c_int) -> isize {
         Ok(v) => v,
         Err(e) => return failn(e),
     };
+    if let Some(u) = crate::fd::unix_of(fd) {
+        if !u.is_connected_stream() {
+            let (r, truncated) =
+                crate::unix::recv_msg(&u, iov, flags, m.msg_name, &mut m.msg_namelen);
+            if r >= 0 {
+                m.msg_flags = if truncated { MSG_TRUNC } else { 0 };
+                m.msg_controllen = 0;
+            }
+            return r;
+        }
+    }
     let mut info = RecvInfo::default();
     let r = recv_fd(fd, iov, flags, &mut info);
     if r < 0 {
