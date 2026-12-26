@@ -38,6 +38,10 @@ ok: MSG_PEEK scatters as much as the segments hold
 ok: and says the datagram was cut (MSG_TRUNC in msg_flags)
 ok: its source is the sender's port
 ok: a peek takes nothing
+ok: a bad buffer is EFAULT for a datagram receive, not a fault of the program
+ok: and a peek that failed took nothing
+ok: a bad buffer is EFAULT for a datagram send
+ok: and nothing was sent
 ok: MSG_TRUNC makes the result the datagram's real length, 13, though 4 were copied
 ok: a read takes the datagram, cut to the buffer
 ok: and the rest of it is gone
