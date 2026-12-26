@@ -1147,7 +1147,7 @@ impl Stream {
         sys::socket_shutdown(self.sock);
     }
 
-    /// `Abort`: reset the connection now. A call, answered at once with a status: when it returns `Ok` the stack has reset the connection (it is idempotent, so
+    /// `Abort`: reset the connection now. A call, answered at once with a status: when it returns `Ok` the reset is in force in the stack (the RESET bit and the RST segment follow in its pass; it is idempotent, so
     /// a connection already over answers `Ok` too). A stack that cannot be asked fails plainly, with nothing done.
     pub fn abort(&self) -> Result<(), NetError> {
         match ep_call(self.ch, &pn::encode_abort(), &[], u64::MAX)? {

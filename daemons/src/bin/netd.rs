@@ -1395,7 +1395,9 @@ impl Netd {
                 sys::handle_close(h);
             }
         };
-        let Some(req) = pn::decode_ep_request(msg) else {
+        // (a stream's endpoint channel carries calls and nothing else: a request written plainly, with no reply id, is a violation, so that nothing the
+        // client sent can sit unanswered behind a call that has returned)
+        let Some(req) = pn::decode_ep_request(msg).filter(|_| rq.rid != 0) else {
             close_all(hs);
             return self.core.violation(key);
         };

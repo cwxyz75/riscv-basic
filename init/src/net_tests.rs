@@ -5777,9 +5777,8 @@ pub fn net_a_stream_option_the_stack_refuses_fails() -> Outcome {
     r
 }
 
-/// SC1: `SO_LINGER {1,0}` is a reset at the peer whatever is queued on the endpoint channel: the option was applied by its call, and netd no longer serves the
-/// channel's queue before it chooses between a FIN and an RST. The channel is filled to its capacity with messages the stack has not read before the last
-/// close.
+/// SC1: `SO_LINGER {1,0}` set by its call is a reset at the peer when the descriptor closes: the option is in force when the call returns, and netd serves no
+/// queue before it chooses between a FIN and an RST.
 pub fn net_a_linger_reset_needs_no_drain_of_the_endpoint_channel() -> Outcome {
     let Some(mut f) = start_full()? else {
         sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
@@ -5793,22 +5792,35 @@ pub fn net_a_linger_reset_needs_no_drain_of_the_endpoint_channel() -> Outcome {
         let (c, s, _l) = pair(&mut net, 7402)?;
         c.set_option(proto::net::option::LINGER_ABORT, 1)
             .map_err(|_| msg_at(line!()))?;
-        // (plain messages, not calls: the stack reads each and answers none. Filled until a write is refused for room, which a stack that reads one at a
-        // time cannot keep up with)
-        let q = proto::net::encode_query(false);
-        let mut full = false;
-        for _ in 0..200_000 {
-            let w = sys::channel_write(c.channel(), q.as_ptr(), q.len(), core::ptr::null(), 0);
-            if st(w) == Some(S::ShouldWait) {
-                full = true;
-                break;
-            }
-            ensure_eq!(st(w), Some(S::Ok), "a write to the endpoint channel");
-        }
-        ensure!(full, "the endpoint channel was filled");
         drop(c);
         let (_, clean) = read_to_the_end(&s, t(5000))?;
         ensure!(!clean, "the peer sees a reset, not a clean end");
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SC1: a stream's endpoint channel carries calls and nothing else: a `SetOption` written plainly (no reply id) is a violation, and netd ends the channel.
+pub fn net_a_plain_write_on_a_stream_endpoint_channel_is_a_violation() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        let (c, _s, _l) = pair(&mut net, 7403)?;
+        let o = proto::net::encode_set_option(proto::net::option::LINGER_ABORT, 1);
+        let w = sys::channel_write(c.channel(), o.as_ptr(), o.len(), core::ptr::null(), 0);
+        ensure_eq!(st(w), Some(S::Ok), "the plain write");
+        ensure_eq!(
+            sys::object_wait(c.channel(), sig::PEER_CLOSED, t(5000)).status,
+            0,
+            "netd ends the channel"
+        );
         Ok(())
     })();
     f.close();

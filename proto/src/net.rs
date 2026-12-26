@@ -719,7 +719,7 @@ pub enum EpRequest<'a> {
 ///
 /// **A stream's endpoint channel carries calls and answers and nothing else** (S9-SPEC 8.2, the amendment of 2026-12-26 (seventh)): every request on it
 /// (`Connect`, `Query`, `Abort`, `SetOption`, `WatchDrain`, and `Accept` on a listener's) is a `channel_call` the stack answers with `status i32 | body`
-/// (`encode_ep_reply`), and the stack sends no message of its own on it; what it says on its own goes in bits on the socket. So a call that returned was
+/// (`encode_ep_reply`), and the stack sends no message of its own on it (a request written plainly, not as a call, is a protocol violation and ends the connection); what it says on its own goes in bits on the socket. So a call that returned was
 /// applied, and nothing the client sent is still queued behind it.
 pub mod option {
     pub const NODELAY: u16 = 1;
