@@ -525,7 +525,10 @@ static int mebibyte(void) {
     static char out[32768], in[32768];
     char turn;
     int srv = socket(AF_UNIX, SOCK_STREAM, 0), cli = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (srv < 0 || cli < 0 || bind_path(srv, "u_mib.sock") != 0 || listen(srv, 1) != 0 || connect_path(cli, "u_mib.sock") != 0) return 2;
+    if (srv < 0 || cli < 0) return 10;
+    if (bind_path(srv, "u_mib.sock") != 0) return 11;
+    if (listen(srv, 1) != 0) return 12;
+    if (connect_path(cli, "u_mib.sock") != 0) return 13;
     int acc = accept(srv, NULL, NULL);
     if (acc < 0) return 3;
     /* (the first round, so that nothing is made for the first time inside the window) */
@@ -564,16 +567,23 @@ static int fullwait(void) {
     pid_t kid = fork();
     if (kid == 0) {
         int c = socket(AF_UNIX, SOCK_STREAM, 0);
-        if (connect_path(c, "u_full.sock") != 0) _exit(2);
+        if (connect_path(c, "u_full.sock") != 0) {
+            char e = (char)errno; /* (told to the parent: a child that fails must not leave it waiting) */
+            if (write(p[1], &e, 1) != 1) _exit(5);
+            _exit(2);
+        }
         if (write(p[1], "c", 1) != 1) _exit(3);
         if (write(c, "late", 4) != 4) _exit(4);
         _exit(0);
     }
+    close(p[1]); /* (so that a child that ends without its byte is an end of file here, not a wait for ever) */
     struct pollfd pf = {p[0], POLLIN, 0};
     CHECK(poll(&pf, 1, 300) == 0, "the blocking connect has not returned in 300 ms");
     int a1 = accept(srv, NULL, NULL);
     CHECK(a1 >= 0, "the first connection is accepted");
-    CHECK(read(p[0], b, 1) == 1 && b[0] == 'c', "and the child's connect returns");
+    int got = (int)read(p[0], b, 1);
+    if (got != 1 || b[0] != 'c') printf("note: the child's connect said %d (errno), read gave %d\n", got == 1 ? b[0] : -1, got);
+    CHECK(got == 1 && b[0] == 'c', "and the child's connect returns");
     int a2 = accept(srv, NULL, NULL);
     CHECK(a2 >= 0 && read_exact(a2, b, 4) == 4 && memcmp(b, "late", 4) == 0, "its connection is the second, and carries its bytes");
     int st;

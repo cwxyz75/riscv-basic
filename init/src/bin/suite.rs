@@ -65483,13 +65483,21 @@ fn a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server() -> Outcome {
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let c = image
-        .spawn(&bytes, &[slash.ch, dot.ch, tmp.ch, out_theirs, in_theirs])
-        .map_err(|e| {
-            let mut d = Detail::new();
-            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
-            d
-        })?;
+    // (a job of its own with the open limits, as `ctest_case_out` gives a program: the hello a listener's channel holds is charged to the receiving job's IPC bytes)
+    let j = job(root_job()?, u64::MAX, u64::MAX, u64::MAX)?;
+    let c = rt::spawn::spawn_from_vmo_in(
+        image.vmo,
+        image.offset,
+        image.len,
+        &bytes,
+        &[slash.ch, dot.ch, tmp.ch, out_theirs, in_theirs],
+        j,
+    )
+    .map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
     let turn = || -> Outcome {
         let mut b = [0u8; 1];
         match rt::io::read(out_mine, &mut b) {
@@ -75166,8 +75174,8 @@ pub fn app_main() -> i32 {
             a_nonblocking_pipe_write_is_all_or_eagain,
         ),
         (
-            "a_c_program_uses_unix_sockets_as_linux_does",
-            a_c_program_uses_unix_sockets_as_linux_does,
+            "a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server",
+            a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server,
         ),
         (
             "a_connect_to_a_full_listener_waits_for_an_accept",
@@ -75178,8 +75186,8 @@ pub fn app_main() -> i32 {
             four_processes_accept_from_one_unix_listener,
         ),
         (
-            "a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server",
-            a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server,
+            "a_c_program_uses_unix_sockets_as_linux_does",
+            a_c_program_uses_unix_sockets_as_linux_does,
         ),
         (
             "a_sealed_memfd_passed_to_a_child_cannot_be_changed_by_the_parent",
@@ -77273,7 +77281,15 @@ pub fn app_main() -> i32 {
             || (shard == 2 && !in_b(name) && *name != PREREQ_OF_B)
             || (shard == 7 && !SHARD_C.contains(name) && *name != PREREQ_OF_B)
             || (shard == 8 && !SHARD_D.contains(name) && *name != PREREQ_OF_B)
-            || (shard == 9 && !SHARD_F.contains(name) && *name != PREREQ_OF_B)
+            || (shard == 9
+                && ![
+                    "a_c_program_uses_unix_sockets_as_linux_does",
+                    "a_connect_to_a_full_listener_waits_for_an_accept",
+                    "four_processes_accept_from_one_unix_listener",
+                    "a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server",
+                ]
+                .contains(name)
+                && *name != PREREQ_OF_B)
         {
             continue;
         }
