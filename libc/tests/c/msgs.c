@@ -369,7 +369,7 @@ static void datagram_test(void) {
 static void outq_test(int c, int s) {
     int fl = fcntl(c, F_GETFL), fls = fcntl(s, F_GETFL);
     fcntl(c, F_SETFL, fl | O_NONBLOCK);
-    char blk[16384]; /* (on the stack: a static is in the data of every `ctest` process, and `ctest fork bomb` pays it in each child) */
+    char blk[16384];
     memset(blk, 'q', sizeof blk);
     long sent = 0;
     int still = 0;
@@ -394,7 +394,7 @@ static void outq_test(int c, int s) {
     int one = 0;
     SILENT(ioctl(s, SIOCOUTQNSD, &one) == 0, "SIOCOUTQNSD of the accepted TCP socket is answered");
     /* the peer reads every byte: all are acknowledged, and the writer's figure falls to 0 */
-    char buf[16384]; /* (on the stack: a static is in the data of every `ctest` process, and `ctest fork bomb` pays it in each child) */
+    char buf[16384];
     long got = 0;
     int idle = 0;
     fcntl(s, F_SETFL, fls | O_NONBLOCK);
@@ -508,7 +508,7 @@ static void rcvbuf_test(void) {
     int s = accept(l, NULL, NULL);
     int fl = fcntl(s, F_GETFL);
     fcntl(s, F_SETFL, fl | O_NONBLOCK);
-    char block[16384]; /* (on the stack: a static is in the data of every `ctest` process, and `ctest fork bomb` pays it in each child) */
+    char block[16384];
     memset(block, 'r', sizeof block);
     long sent = 0;
     /* the sender writes as much as the path takes, with the receiver not reading, until nothing moves for a second (the path is slow on the OS: a stream's bytes cross the stack in pieces) */
