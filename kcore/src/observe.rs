@@ -1836,7 +1836,7 @@ impl<'a, T: Object> View<'a, T> {
                     // bug `told.short` reports, and then the binding is **not** counted: `watchers` rises only with the entry, so the two agree)
                     a.bind_reserved = a.bind_reserved.saturating_sub(1);
                     told.short = match a.binds.as_mut() {
-                        Some(m) => m.insert_reserved((port, slot), ()).is_err(),
+                        Some(m) => m.insert_reserved((port, slot), told.counted).is_err(),
                         None => true,
                     };
                     if !told.short {
@@ -2354,7 +2354,7 @@ fn settle_q_in<T: Object>(cells: &dyn SlotCells<T>, obs: &mut Obs<'_>, q: &mut T
 fn cascade_in<T: Object>(
     cells: &dyn SlotCells<T>,
     obs: &mut Obs<'_>,
-    binds: Option<&crate::fmap::FMap<(ObjId, u32), ()>>,
+    binds: Option<&crate::fmap::FMap<(ObjId, u32), bool>>,
     signals: Option<Shown>,
     asserted: Asserted,
 ) {
@@ -2386,7 +2386,7 @@ fn port_told<T: Object>(
     cells: &dyn SlotCells<T>,
     obs: &mut Obs<'_>,
     port: ObjId,
-    binds: &crate::fmap::FMap<(ObjId, u32), ()>,
+    binds: &crate::fmap::FMap<(ObjId, u32), bool>,
     group: Group,
     signals: Option<Shown>,
     asserted: Asserted,

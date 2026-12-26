@@ -478,3 +478,61 @@ fn two_waiters_with_different_counts_are_woken_one_at_a_time() {
     assert_eq!(woken(&mut w), vec![2], "8 bytes: the count of 8");
     assert_eq!(w.reported_mark(1), 4, "no wait touched the mark");
 }
+
+/// The arm "the peer's writes can go no further" for a count: a waiter whose count the queue can never hold is woken when the writer is stuck (a full queue), and a binding with the
+/// same count is ready then, whatever the end's mark (the review's gap of D32).
+#[test]
+fn a_count_above_what_the_queue_holds_is_met_when_the_writer_is_stuck() {
+    let mut w = World::new();
+    ipc::socket_set_capacity(&mut w.reg.cx(), &w.t, w.h[1], 4096, 0).unwrap();
+    let port = ipc::port_create(&mut w.reg.cx(), &mut w.t).unwrap();
+    ipc::port_bind_counted_in(
+        &mut w.reg.cx(),
+        &w.t,
+        port,
+        w.h[1],
+        u64::from(READABLE),
+        9,
+        (abi::port_flags::BYTES, 1 << 20),
+        &mut Jobs::new(),
+    )
+    .unwrap();
+    let v = w.via(1);
+    let obj = w.obj(1);
+    w.reg.cx().obs_admit(1).unwrap();
+    assert!(w
+        .reg
+        .cx()
+        .obs_register(1, obj, ObsKind::Count(READABLE, 1 << 20), v)
+        .unwrap());
+    let mut sent = 0usize;
+    loop {
+        match w.write(0, 1000) {
+            Ok(n) => sent += n,
+            Err(Status::ShouldWait) => break,
+            Err(e) => panic!("{e:?}"),
+        }
+        assert!(sent < 1 << 20, "the queue never filled");
+        let note = w.reg.cx().take_notify();
+        let woke = note.threads.iter().count();
+        w.reg.cx().recycle_notify(note);
+        if woke > 0 {
+            // woken by the write that left the writer stuck, never before
+            assert_eq!(w.write(0, 1000), Err(Status::ShouldWait), "{sent} queued");
+            break;
+        }
+        assert!(
+            ipc::port_poll_many(&mut w.reg.cx(), &w.t, port, 4)
+                .unwrap()
+                .is_empty(),
+            "{sent} queued: a count of 1 MiB is not met"
+        );
+    }
+    assert!(w.word(1) & READABLE != 0);
+    assert_eq!(
+        ipc::port_poll_many(&mut w.reg.cx(), &w.t, port, 4).unwrap(),
+        vec![(9, READABLE)],
+        "the stuck writer meets the count of the binding"
+    );
+    assert_eq!(w.reported_mark(1), 1);
+}

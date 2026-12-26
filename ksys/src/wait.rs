@@ -59,6 +59,8 @@ pub fn object_wait_bytes_check(
     a: [u64; 6],
 ) -> Result<ObjectWait, Status> {
     let w = object_wait_check(handles, a)?;
+    // (a count says how many bytes are queued, which the SOCKET topic reports to INSPECT: READ as well as WAIT, as `socket_set_watermark` needs READ)
+    ipc::resolve_entry(handles, w.handle, Rights::READ)?;
     let min = u32::try_from(a[3]).map_err(|_| Status::InvalidArgs)?;
     if min == 0 || w.mask & abi::signals::READABLE == 0 {
         return Err(Status::InvalidArgs);

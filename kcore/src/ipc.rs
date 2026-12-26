@@ -6891,6 +6891,10 @@ fn bind_checks(
     if !oe.rights.contains(Rights::WAIT) {
         return Err(Status::AccessDenied);
     }
+    // (D32: a count answers "at least this many are queued", which is the SOCKET topic's `queued`: READ as well, as `socket_set_watermark` needs it)
+    if flags & abi::port_flags::BYTES != 0 && !oe.rights.contains(Rights::READ) {
+        return Err(Status::AccessDenied);
+    }
     let _ = pe;
     if mask == 0 || mask > u64::from(u32::MAX) || (mask as u32) & !signals::WAITABLE != 0 || is_port
     {

@@ -1590,18 +1590,17 @@ fn object_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6], bytes: bool) -> 
         return Out::Done(fail(Status::InvalidArgs));
     }
     let (mask, deadline) = (a[1] as u32, a[2]);
-    // (D32: `object_wait_bytes`: the count, and that the object is a stream socket end, as the full path checks them)
+    // (D32: the count, READ as well as WAIT, and that the object is a stream socket end, as the full path checks them)
     let min = if bytes {
-        match u32::try_from(a[3]) {
-            Ok(n) if n != 0 && mask & abi::signals::READABLE != 0 => n,
-            _ => return Out::Done(fail(Status::InvalidArgs)),
+        match count_checks(cx, ans, h, obj, (mask, a[3])) {
+            Ok(n) => n,
+            Err(Some(e)) => return Out::Done(fail(e)),
+            // (closed under the call by a sibling: the full path says BAD_HANDLE)
+            Err(None) => return Out::Fallback,
         }
     } else {
         0
     };
-    if bytes && !is_socket(cx, ans, obj) {
-        return Out::Done(fail(Status::WrongType));
-    }
     // (IOMMU-SPEC 8.5: the first wait on a vector moves it to this hart, with no lock held, as the full path does. Only for an interrupt object: the
     // request is one look at the object and a compare-and-swap, and while any vector of the machine is unplaced every other wait would pay it (OSP4 part 3,
     // the pairs' boot); the device worker makes the placement, ODV2)
@@ -1621,12 +1620,37 @@ fn object_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6], bytes: bool) -> 
     object_wait_loop(cx, ans, (h, mask, deadline, min), rec)
 }
 
-/// Is `obj` a stream socket end, in one pin (a wait with a byte count, D32)? A gone object is not: the full path says BAD_HANDLE for it.
+/// The checks `object_wait_bytes` adds to `object_wait`'s (a frame of its own: KT13): READ as well as WAIT (ACCESS_DENIED), the count (INVALID_ARGS), a stream socket end
+/// (WRONG_TYPE). `Err(None)`: the object is gone, which the full path answers (BAD_HANDLE).
 #[inline(never)]
-fn is_socket(cx: &Ctx, ans: &mut Answer, obj: kcore::object::ObjId) -> bool {
+fn count_checks(
+    cx: &Ctx,
+    ans: &mut Answer,
+    h: Handle,
+    obj: kcore::object::ObjId,
+    (mask, bytes): (u32, u64),
+) -> Result<u32, Option<Status>> {
+    {
+        let _pin = klock::kdomain::pin();
+        ipc::resolve_entry(cx.ht, h, Rights::READ).map_err(Some)?;
+    }
+    let min = match u32::try_from(bytes) {
+        Ok(n) if n != 0 && mask & abi::signals::READABLE != 0 => n,
+        _ => return Err(Some(Status::InvalidArgs)),
+    };
+    match is_socket(cx, ans, obj) {
+        Some(true) => Ok(min),
+        Some(false) => Err(Some(Status::WrongType)),
+        None => Err(None),
+    }
+}
+
+/// Is `obj` a stream socket end, in one pin (a wait with a byte count, D32)? `None`: it is gone (the caller takes the full path, which says BAD_HANDLE).
+#[inline(never)]
+fn is_socket(cx: &Ctx, ans: &mut Answer, obj: kcore::object::ObjId) -> Option<bool> {
     let _pin = klock::kdomain::pin();
     let v = View::new(cx.shared, cx.timers, ans);
-    ipc::is_socket_in(&v, obj) == Some(true)
+    ipc::is_socket_in(&v, obj)
 }
 
 /// The vector route of `obj` when it is a live interrupt object routed by a vector (its look under its own lock, in one pin).

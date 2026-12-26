@@ -448,8 +448,8 @@ pub trait Object: Send + 'static {
     }
 }
 
-/// An object's list of the port bindings that name it (`Slot::binds`): (port, the binding's slot in the port), ordered.
-pub(crate) type Binds = crate::fbox::FBox<crate::fmap::FMap<(ObjId, u32), ()>>;
+/// An object's list of the port bindings that name it (`Slot::binds`): (port, the binding's slot in the port), ordered; the value is whether the binding carries a byte count (D32: `Slot::thr` counts those).
+pub(crate) type Binds = crate::fbox::FBox<crate::fmap::FMap<(ObjId, u32), bool>>;
 
 pub struct Slot<T> {
     pub(crate) gen: u64,
@@ -481,8 +481,8 @@ pub struct Slot<T> {
     pub(crate) sig: u32,
     /// The stored fill, kept equal to what `Object::fill` derives together with `sig` (D32): what a waiter's byte count is compared with under this lock.
     pub(crate) fill: u32,
-    /// How many bindings with a byte count were joined to `binds` and not seen leaving (D32): while it is not 0 a change of the fill alone is told to the bindings (a count's
-    /// threshold can be crossed with no bit changing). It can run high (a binding that left does not hand it back until the list is empty), never low, as `watchers` does.
+    /// How many bindings with a byte count are joined to `binds` (D32; exact: the value of each `binds` entry says whether it is one): while it is not 0 a change of the fill alone is
+    /// told to the bindings (a count's threshold can be crossed with no bit changing).
     pub(crate) thr: u32,
     pub(crate) ol: crate::obsrec::ObsList,
 }
@@ -890,15 +890,15 @@ impl<T: Object> Shared<T> {
                     out = f(q);
                 }
             });
-            if out.is_some()
-                && s.binds
-                    .as_mut()
-                    .and_then(|b| b.remove(&(port, slot)))
-                    .is_some()
-            {
-                s.watchers = s.watchers.saturating_sub(1);
-                if s.watchers == 0 {
-                    s.thr = 0;
+            if out.is_some() {
+                if let Some(counted) = s.binds.as_mut().and_then(|b| b.remove(&(port, slot))) {
+                    s.watchers = s.watchers.saturating_sub(1);
+                    if counted {
+                        s.thr = s.thr.saturating_sub(1);
+                    }
+                    if s.watchers == 0 {
+                        s.thr = 0;
+                    }
                 }
             }
         });
@@ -3590,12 +3590,12 @@ pub(crate) fn bound_remove_in<T: Object>(
     slot: u32,
 ) {
     with_binds_in(cells, obj, |s| {
-        if s.binds
-            .as_mut()
-            .and_then(|b| b.remove(&(port, slot)))
-            .is_some()
-        {
+        if let Some(counted) = s.binds.as_mut().and_then(|b| b.remove(&(port, slot))) {
             s.watchers = s.watchers.saturating_sub(1);
+            // (exact: a counted binding that leaves takes its unit of `thr`, so a long-lived uncounted binding is not cascaded for a count that is gone)
+            if counted {
+                s.thr = s.thr.saturating_sub(1);
+            }
             if s.watchers == 0 {
                 s.thr = 0;
             }
