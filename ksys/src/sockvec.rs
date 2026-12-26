@@ -36,8 +36,13 @@ fn read_vector<M: PhysMem>(
     }
     let rec = user_bytes(c, a[1], abi::socket_vec::ARGS_BYTES)?;
     let VecArgs { iov, count, flags } = parse_args(&rec, a[2])?;
-    // (an unknown flag is INVALID_ARGS before the vector is looked at, as the plain call's flags are)
-    if flags & !known != 0 {
+    // (an unknown flag is INVALID_ARGS before the vector is looked at, as the plain call's flags are; a read's UPTO position (D35) is bits of the flags: only with AT)
+    let well_formed = if write {
+        flags & !known == 0
+    } else {
+        abi::socket_read_flags::valid(flags)
+    };
+    if !well_formed {
         return Err(Status::InvalidArgs);
     }
     let (entries, total) = read_entries(c, (iov, count), flags, write)?;
@@ -216,10 +221,11 @@ pub(crate) fn read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>, vectored: bool)
         len: a[2],
     }];
     let segs: &[Iov] = if vectored { &iov } else { &one };
+    let at = abi::socket_read_flags::upto_of(flags);
     if flags & abi::socket_read_flags::PEEK != 0 {
-        return peek(a, c, segs, max);
+        return peek(a, c, segs, max, at);
     }
-    read_claimed(a, c, segs, max, vectored)
+    read_claimed(a, c, (segs, max, at), vectored)
 }
 
 /// The claim, the copy and the commit of a read that is not a peek (a frame of its own: KT13).
@@ -227,11 +233,10 @@ pub(crate) fn read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>, vectored: bool)
 fn read_claimed<M: PhysMem>(
     a: &[u64; 6],
     c: &mut Ctx<'_, M>,
-    iov: &[Iov],
-    max: usize,
+    (iov, max, at): (&[Iov], usize, Option<u64>),
     vectored: bool,
 ) -> Reply {
-    let mut claim = match read_copy(a, c, iov, max, vectored) {
+    let mut claim = match read_copy(a, c, (iov, max, at), vectored) {
         Ok(ReadCopied::Done(claim)) => claim,
         Ok(ReadCopied::Deferred(claim, iov)) => return defer(a, c, claim, iov, vectored),
         Err(e) => return fail(e),
@@ -293,11 +298,20 @@ enum ReadCopied {
 fn read_copy<M: PhysMem>(
     a: &[u64; 6],
     c: &mut Ctx<'_, M>,
-    iov: &[Iov],
-    max: usize,
+    (iov, max, at): (&[Iov], usize, Option<u64>),
     vectored: bool,
 ) -> Result<ReadCopied, Status> {
-    let mut claim = ipc::socket_claim(&mut c.objs, &c.handles, h(a, 0), max)?;
+    let claim = ipc::socket_claim_upto(&mut c.objs, &c.handles, h(a, 0), max, at)?;
+    copy_claimed(c, claim, (iov, vectored))
+}
+
+/// The copy of a read's claim (a frame of its own: KT13): see `read_copy`.
+#[inline(never)]
+fn copy_claimed<M: PhysMem>(
+    c: &mut Ctx<'_, M>,
+    mut claim: ipc::ReadClaim,
+    (iov, vectored): (&[Iov], bool),
+) -> Result<ReadCopied, Status> {
     let n = claim.n();
     if let Err(e) = verify_destinations(c, iov, n) {
         ipc::socket_abort(&mut c.objs, &mut claim);
@@ -375,7 +389,13 @@ fn copy_out<M: PhysMem>(
 
 /// A PEEK read: the end's bytes copied to the buffers, a page at a time with no lock held, and nothing taken. A frame of its own (KT13).
 #[inline(never)]
-fn peek<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>, iov: &[Iov], max: usize) -> Reply {
+fn peek<M: PhysMem>(
+    a: &[u64; 6],
+    c: &mut Ctx<'_, M>,
+    iov: &[Iov],
+    max: usize,
+    at: Option<u64>,
+) -> Reply {
     let mut buf: Vec<u8> = Vec::new();
     if buf.try_reserve_exact(PAGE).is_err() {
         return fail(Status::NoMemory);
@@ -394,7 +414,7 @@ fn peek<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>, iov: &[Iov], max: usize) -
         pos = pos.saturating_add(bytes.len() as u64);
         Ok(())
     };
-    match ipc::socket_peek_copy(objs, handles, h(a, 0), max, &mut buf, &mut copy) {
+    match ipc::socket_peek_copy_upto(objs, handles, h(a, 0), (max, at), &mut buf, &mut copy) {
         Ok(n) => Ok((Some(n as u64), None)),
         Err(e) => fail(e),
     }

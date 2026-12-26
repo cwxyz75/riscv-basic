@@ -5814,13 +5814,13 @@ pub fn socket_claim_in(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
     h: Handle,
-    max: usize,
+    (max, at): (usize, Option<u64>),
 ) -> Result<ReadClaim, HotError> {
     let (me, peer) = socket_read_end(v, table, h)?;
     if max > SOCKET_IO_MAX {
         return Err(Status::TooBig.into());
     }
-    socket_claim_make(v, (me, peer), max)
+    socket_claim_make(v, (me, peer), (max, at))
 }
 
 /// The claim of a read of `max` bytes at the end `me` (a frame of its own: KT13).
@@ -5828,7 +5828,7 @@ pub fn socket_claim_in(
 fn socket_claim_make(
     v: &mut View<'_, KObj>,
     (me, peer): (ObjId, Option<ObjId>),
-    max: usize,
+    (max, at): (usize, Option<u64>),
 ) -> Result<ReadClaim, HotError> {
     if max == 0 {
         return Ok(ReadClaim {
@@ -5840,12 +5840,13 @@ fn socket_claim_make(
     }
     // (the claim's room is made before any lock)
     let mut claim = Claim::new();
-    let n = socket_claim_take(v, (me, peer), max, &mut claim)?;
+    let n = socket_claim_take(v, (me, peer), (max, at), &mut claim)?;
     Ok(ReadClaim {
         obj: me,
         claim,
         n: u32::try_from(n).unwrap_or(u32::MAX),
-        held: true,
+        // (a read bounded to nothing (D35) took no page)
+        held: n > 0,
     })
 }
 
@@ -5875,13 +5876,18 @@ fn socket_read_end(
 fn socket_claim_take(
     v: &mut View<'_, KObj>,
     (me, peer): (ObjId, Option<ObjId>),
-    max: usize,
+    (max, at): (usize, Option<u64>),
     claim: &mut Claim,
 ) -> Result<usize, HotError> {
     v.with_pair_settled(me, peer, |_, ms, y| {
         let Some(KObj::Socket(s)) = ms.obj.as_mut() else {
             return refused(Err(Status::BadHandle.into()));
         };
+        // (D35: a read up to a position delivers no byte, and succeeds, when the end has read that far already: answered before anything else)
+        let max = bounded(s, at, max);
+        if max == 0 {
+            return refused(Ok(0));
+        }
         match s.buf.claim(max, claim) {
             Some(n) => {
                 // (the pages out are not the queue: the writer's next write finds the tail the queue has now)
@@ -5909,6 +5915,20 @@ fn socket_claim_take(
         }
     })
     .unwrap_or(Err(Status::BadHandle.into()))
+}
+
+/// The most bytes a read of up to `max` may deliver under its bound (D35): `max`, or the distance from the end's committed read count (`SockBuf::taken`) to the position the read
+/// names, if that is less (0 when the end has read that far: a position less than 2^55 behind the count is past). One load and a subtraction, under the end's lock.
+fn bounded(s: &SocketEnd, upto: Option<u64>, max: usize) -> usize {
+    let Some(pos) = upto else { return max };
+    if cfg!(feature = "fault-socket-upto-ignored") {
+        return max;
+    }
+    let ahead = pos.wrapping_sub(s.buf.taken()) & abi::socket_read_flags::UPTO_MASK;
+    if ahead >= 1 << (abi::socket_read_flags::UPTO_BITS - 1) {
+        return 0;
+    }
+    max.min(usize::try_from(ahead).unwrap_or(usize::MAX))
 }
 
 /// Take the bytes `claim` names (the commit of peek, copy, commit): the pages wholly read are given back and their charge credited, the rest put back at the
@@ -6008,7 +6028,18 @@ pub fn socket_claim(
     h: Handle,
     max: usize,
 ) -> Result<ReadClaim, Status> {
-    socket_claim_in(&mut reg.view(), table, h, max).map_err(HotError::own)
+    socket_claim_upto(reg, table, h, max, None)
+}
+
+/// `socket_claim` of a read up to a position of the stream (D35): at most the bytes before it; none, and `Ok`, when the end has read that far.
+pub fn socket_claim_upto(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    max: usize,
+    at: Option<u64>,
+) -> Result<ReadClaim, Status> {
+    socket_claim_in(&mut reg.view(), table, h, (max, at)).map_err(HotError::own)
 }
 
 /// Remove and return up to `max` bytes (see [`socket_peek`]).
@@ -6217,7 +6248,7 @@ pub fn socket_peek_copy_in(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
     h: Handle,
-    max: usize,
+    (max, at): (usize, Option<u64>),
     buf: &mut [u8],
     copy: &mut dyn FnMut(&[u8]) -> Result<(), Status>,
 ) -> Result<usize, HotError> {
@@ -6228,7 +6259,7 @@ pub fn socket_peek_copy_in(
     if max == 0 || buf.is_empty() {
         return Ok(0);
     }
-    socket_peek_run(v.cells(), (me, peer), max, buf, copy).map_err(HotError::Status)
+    socket_peek_run(v.cells(), (me, peer), (max, at), buf, copy).map_err(HotError::Status)
 }
 
 /// A peek's slices (a frame of its own: KT13): see `socket_peek_copy_in`.
@@ -6236,21 +6267,29 @@ pub fn socket_peek_copy_in(
 fn socket_peek_run(
     cells: &dyn SlotCells<KObj>,
     (me, peer): (ObjId, Option<ObjId>),
-    max: usize,
+    (max, at): (usize, Option<u64>),
     buf: &mut [u8],
     copy: &mut dyn FnMut(&[u8]) -> Result<(), Status>,
 ) -> Result<usize, Status> {
-    let Some((pos, n, got)) = socket_peek_slice(cells, me, max, buf) else {
-        return Err(socket_peek_refusal(cells, me, peer));
-    };
-    let mut done = got;
+    let (pos, n, got) = socket_peek_first(cells, (me, peer), (max, at), buf)?;
     if let Some(b) = buf.get(..got) {
         copy(b)?;
     }
+    socket_peek_rest(cells, me, (pos, n, got), buf, copy)
+}
+
+/// A peek's later slices from stream position `pos`, `done` of `n` bytes copied (a frame of its own: KT13): the end destroyed meanwhile, or the bytes taken by a read, end the peek with what it has.
+#[inline(never)]
+fn socket_peek_rest(
+    cells: &dyn SlotCells<KObj>,
+    me: ObjId,
+    (pos, n, mut done): (u64, usize, usize),
+    buf: &mut [u8],
+    copy: &mut dyn FnMut(&[u8]) -> Result<(), Status>,
+) -> Result<usize, Status> {
     while done < n {
         let k = n.saturating_sub(done).min(buf.len());
         let at = pos.saturating_add(done as u64);
-        // (the end destroyed meanwhile, or the bytes taken by a read: the peek ends with what it has)
         let got = socket_peek_again(cells, me, at, buf.get_mut(..k));
         if got == 0 {
             break;
@@ -6263,16 +6302,35 @@ fn socket_peek_run(
     Ok(done)
 }
 
+/// A peek's first slice, or what a read would answer instead (a frame of its own: KT13): the refusal of `socket_peek_refusal`.
+#[inline(never)]
+fn socket_peek_first(
+    cells: &dyn SlotCells<KObj>,
+    (me, peer): (ObjId, Option<ObjId>),
+    ask: (usize, Option<u64>),
+    buf: &mut [u8],
+) -> Result<(u64, usize, usize), Status> {
+    match socket_peek_slice(cells, me, ask, buf) {
+        Some(first) => Ok(first),
+        None => Err(socket_peek_refusal(cells, me, peer)),
+    }
+}
+
 /// A peek's first take of the end's lock (a frame of its own: KT13): the position of the front, the bytes a read of `max` would deliver, and the first slice copied into `buf`.
 /// `None`: nothing to peek (see `socket_peek_refusal`).
 #[inline(never)]
 fn socket_peek_slice(
     cells: &dyn SlotCells<KObj>,
     me: ObjId,
-    max: usize,
+    (max, upto): (usize, Option<u64>),
     buf: &mut [u8],
 ) -> Option<(u64, usize, usize)> {
     socket_in(cells, me, |s| {
+        // (D35: a peek up to a position copies at most the bytes before it, none when the end has read that far)
+        let max = bounded(s, upto, max);
+        if max == 0 {
+            return Some((0, 0, 0));
+        }
         let (pos, n) = s.buf.peek_start(max)?;
         let k = n.min(buf.len());
         let got = buf.get_mut(..k).map_or(0, |b| s.buf.peek_copy(pos, b));
@@ -6318,7 +6376,19 @@ pub fn socket_peek_copy(
     buf: &mut [u8],
     copy: &mut dyn FnMut(&[u8]) -> Result<(), Status>,
 ) -> Result<usize, Status> {
-    socket_peek_copy_in(&mut reg.view(), table, h, max, buf, copy).map_err(HotError::own)
+    socket_peek_copy_upto(reg, table, h, (max, None), buf, copy)
+}
+
+/// `socket_peek_copy` of a peek up to a position of the stream (D35): at most the bytes before it, decided at the peek's first slice.
+pub fn socket_peek_copy_upto(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    ask: (usize, Option<u64>),
+    buf: &mut [u8],
+    copy: &mut dyn FnMut(&[u8]) -> Result<(), Status>,
+) -> Result<usize, Status> {
+    socket_peek_copy_in(&mut reg.view(), table, h, ask, buf, copy).map_err(HotError::own)
 }
 
 /// `channel_read` with PEEK (IPK3): the front message a read would take (the oldest no read holds), its bytes copied without holding it: the sizes are the

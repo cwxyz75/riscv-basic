@@ -19,9 +19,7 @@
 //! message looks again from the counts. **While another process's read of a prefix of a side message is between its take and its commit
 //! (D34, ABI 41.3) the end is busy** (`PREFIX_FREE` is down, and a peek of a prefix is BAD_STATE): this receive does not look past the held message and does not read the socket, it
 //! waits for `PREFIX_FREE` (`Got::BlockSide`: the wait of one call of the kernel's, which waits for nothing; a non-blocking description waits for it too, as Linux's read waits for the
-//! socket's lock) and looks again, so the rest of a message is never given after the bytes that follow it. The one thing a second process can still do is read bytes past a message
-//! another reads **between that one's counts and its read of the socket** (the read has no bound but its length): the rights are then given a call late (never early, never twice, never
-//! lost), and the stream's bytes came out of order for that once (D35). Two processes that write at once may likewise queue each other's bytes between the offset and the message, and the rights
+//! socket's lock) and looks again, so the rest of a message is never given after the bytes that follow it. **The read of the socket is UP TO a position** (`socket_readv`'s UPTO, D35, ABI 41.4: the side message's offset, or what the counts say was written): whatever another holder has read since the counts, this read takes only bytes before it (none, and a success of 0 bytes, if the socket has been read that far: the counts are read again), so bytes are never read past the offset of a message the receiver meant to stop at, each holder's view of the stream only goes forward, and no lost race is an error or a retry. Two processes that write at once may likewise queue each other's bytes between the offset and the message, and the rights
 //! are given late. A plain `write` or the rest of a long `sendmsg` does not take `Side::send` (it would hold it over the wait for room), so a second **thread** of one process may do the
 //! same: the rights are given late, never early or twice or lost.
 //!
@@ -303,16 +301,18 @@ impl RecvWire for RecvW<'_> {
         self.total - self.done
     }
 
-    fn socket_read(&mut self, max: usize, peek: bool) -> Result<usize, c_int> {
+    fn socket_read(&mut self, max: usize, peek: bool, upto: u64) -> Result<usize, c_int> {
         let n = max
             .min(self.total - self.done)
             .min(rt::abi::limits::SOCKET_IO_MAX);
         let window = crate::sig::iov_window(self.iov, self.done, n)?;
-        let flags = if peek {
-            rt::abi::socket_read_flags::PEEK
-        } else {
-            0
-        };
+        // (UP TO the position the counts and the side message name: another holder's read since cannot carry this one past it, D35)
+        let flags = rt::abi::socket_read_flags::upto(upto)
+            | if peek {
+                rt::abi::socket_read_flags::PEEK
+            } else {
+                0
+            };
         let r = rt::sys::socket_xferv(self.sock, false, &window, flags);
         match r.status() {
             Some(Status::Ok) => {

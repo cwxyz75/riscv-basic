@@ -524,6 +524,116 @@ fn stream_reads_lose_nothing_and_keep_the_order() {
     shuttle::check_pct(|| socket_model(Protocol::PeekCopyCommit), 5000, 3);
 }
 
+/// D35: two readers of one stream read UP TO the position they counted the stream's first message's worth at (here: the bytes written when they counted), in a loop of count, yield,
+/// claim, yield, commit (one of them fails its first copy and aborts); the writer and the other reader run between the steps. A claim takes only the bytes before its bound, from the
+/// end's own count: **no reader is ever given a byte at or after its bound** (the bytes are the stream's positions), and between them the readers are given the stream once.
+fn socket_upto_model() {
+    let mut reg = kcore::ipc::KOwned::new();
+    let mut table = HandleTable::new(64);
+    let (s, t) = ipc::socket_create(&mut reg.cx(), &mut table).unwrap();
+    let rt = table
+        .duplicate(&mut reg.cx(), t, abi::rights::Rights::SOCKET)
+        .unwrap();
+    let data: Vec<u8> = (0..STREAM).collect();
+    ipc::socket_write(&mut reg.cx(), &table, s, &data[..12]).unwrap();
+    let d = Arc::new(Mutex::new(Dom {
+        reg,
+        table,
+        jobs: Jobs::new(),
+        delivered: Vec::new(),
+    }));
+    let readers: Vec<_> = [true, false]
+        .into_iter()
+        .map(|fail_first| {
+            let d = d.clone();
+            thread::spawn(move || {
+                let mut fail = fail_first;
+                for _ in 0..8 {
+                    // (the counts: what was written, which the reader means to stop at; and what has been read, which only `claim` knows)
+                    let bound = {
+                        let g = d.lock().unwrap();
+                        let id = g.table.get(rt).unwrap().obj;
+                        ipc::socket_info(&g.reg.reg, id).unwrap().written
+                    };
+                    thread::yield_now();
+                    let mut g = d.lock().unwrap();
+                    let Dom { reg, table, .. } = &mut *g;
+                    match ipc::socket_claim_upto(&mut reg.cx(), table, rt, 5, Some(bound)) {
+                        Ok(mut c) => {
+                            let bytes: Vec<u8> =
+                                c.slices().flatten().copied().take(c.n()).collect();
+                            assert!(
+                                bytes.iter().all(|&b| u64::from(b) < bound),
+                                "a read up to a position is given no byte at or after it ({bytes:?} up to {bound})"
+                            );
+                            drop(g);
+                            thread::yield_now();
+                            let mut g = d.lock().unwrap();
+                            let Dom {
+                                reg,
+                                jobs,
+                                delivered,
+                                ..
+                            } = &mut *g;
+                            if std::mem::take(&mut fail) {
+                                ipc::socket_abort(&mut reg.cx(), &mut c);
+                            } else {
+                                ipc::socket_commit(&mut reg.cx(), &mut c, jobs).unwrap();
+                                delivered.push(bytes);
+                            }
+                        }
+                        Err(Status::ShouldWait) => {
+                            drop(g);
+                            thread::yield_now();
+                        }
+                        Err(e) => panic!("unexpected {e:?}"),
+                    }
+                }
+            })
+        })
+        .collect();
+    let writer = {
+        let d = d.clone();
+        let rest = data[12..].to_vec();
+        thread::spawn(move || {
+            for chunk in rest.chunks(6) {
+                let mut g = d.lock().unwrap();
+                let Dom { reg, table, .. } = &mut *g;
+                ipc::socket_write(&mut reg.cx(), table, s, chunk).unwrap();
+                drop(g);
+                thread::yield_now();
+            }
+        })
+    };
+    for r in readers {
+        r.join().unwrap();
+    }
+    writer.join().unwrap();
+    let mut g = d.lock().unwrap();
+    let Dom {
+        reg,
+        table,
+        jobs,
+        delivered,
+    } = &mut *g;
+    let mut all: Vec<u8> = delivered.concat();
+    let rest = ipc::socket_read_in(&mut reg.cx(), table, t, 64, jobs).unwrap_or_default();
+    all.extend_from_slice(&rest);
+    all.sort();
+    assert_eq!(all, data, "every byte once");
+    table.drain(&mut reg.cx());
+    while !reg.release_step(1 << 20) {}
+    assert_eq!(reg.live(), 0);
+}
+
+/// D35. With `--features fault-socket-upto-ignored` (a claim that takes no notice of its bound) shuttle must find a schedule where a reader is given a byte at or after its bound:
+/// the assertion `a read up to a position is given no byte at or after it` (`make os-models`).
+#[test]
+fn reads_up_to_a_position_stop_there() {
+    shuttle::check_random(socket_upto_model, 20000);
+    shuttle::check_pct(socket_upto_model, 5000, 3);
+}
+
 #[test]
 #[should_panic(expected = "every message delivered once")]
 fn negative_control_take_then_copy_loses_a_message() {
