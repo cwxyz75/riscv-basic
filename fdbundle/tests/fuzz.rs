@@ -46,7 +46,7 @@ fn good(rng: &mut Rng) -> (Vec<Message>, u64) {
         } else {
             0
         };
-        match rng.below(10) {
+        match rng.below(11) {
             0 => w
                 .description(
                     flags::FILE_READ | nb,
@@ -112,6 +112,34 @@ fn good(rng: &mut Rng) -> (Vec<Message>, u64) {
                 )
                 .unwrap()
             }
+            9 => {
+                // (SKT3: a network socket of any kind, with the handles its kind needs and sometimes the shared flags' event)
+                let kind = [
+                    (fdbundle::SockKind::Stream, 0usize),
+                    (fdbundle::SockKind::Datagram, 0),
+                    (fdbundle::SockKind::Connection, 2),
+                    (fdbundle::SockKind::Listener, 1),
+                    (fdbundle::SockKind::Udp, 1),
+                ][rng.below(5)];
+                let shared = rng.below(2) == 0;
+                w.description(
+                    nb | if shared { flags::SHARED } else { 0 },
+                    &numbers,
+                    &Body::Socket(fdbundle::SocketBody {
+                        kind: kind.0,
+                        rcv_ms: rng.next() & 0xffff,
+                        snd_ms: 0,
+                        linger: rng.below(3) as u8,
+                        linger_secs: rng.below(100) as u32,
+                        snd_buf: 4096,
+                        rcv_buf: 8192,
+                        nodelay: rng.below(2) == 0,
+                        bound: Some(([127, 0, 0, 1], 80)),
+                    }),
+                    &take(kind.1 + usize::from(shared)),
+                )
+                .unwrap()
+            }
             _ => w.cwd(b"/x", take(1)[0]).unwrap(),
         }
     }
@@ -139,6 +167,8 @@ fn check(msgs: &[Message], seed: u64, refusals: &mut u64) {
                     return Err(());
                 }
                 handed.extend_from_slice(e.handles);
+                // (the shared flags' event is the consumer's too)
+                handed.extend(e.event);
                 // touch everything the entry offers, as a consumer would
                 let _ = e.numbers.iter().count();
                 if let Body::EpollRegs { regs, .. } = &e.body {
