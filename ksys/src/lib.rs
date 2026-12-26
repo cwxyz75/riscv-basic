@@ -833,8 +833,13 @@ fn channel_reply_staged(a: &[u64; 6], c: &mut JobCtx<'_>, st: Staged) -> Result<
 
 #[inline(never)]
 fn ipc_channel_read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
+    let mut part = None;
     if a[5] != 0 {
-        return channel_peek(a, c);
+        match read_flags(a, c) {
+            Err(e) => return fail(e),
+            Ok((true, _)) => return channel_peek(a, c),
+            Ok((false, token)) => part = token,
+        }
     }
     let (bytes_at, max_bytes, handles_at, max_handles) = (a[1], a[2] as usize, a[3], a[4] as usize);
     // A message never exceeds the limits, so larger declared buffers act as the limit.
@@ -848,7 +853,7 @@ fn ipc_channel_read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         c.aspace,
         &mut *c.mem,
         h(a, 0),
-        None,
+        (None, part),
         bytes_at,
         mb,
         handles_at,
@@ -858,17 +863,32 @@ fn ipc_channel_read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     )
 }
 
-/// `channel_read` with a flag in its sixth argument (IPK3): the handle first (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), then the flags (INVALID_ARGS for a bit but PEEK),
-/// then a PEEK: the front message's bytes copied to the buffer a slice at a time with no lock held, the message left where it is (`ipc::channel_peek_copy`).
-/// Returns the message's whole size and its handle count; the handle buffer is not touched. A frame of its own (KT13).
+/// `channel_read`'s flags (the sixth argument; IPK3, D33): the handle first (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), then the flags, INVALID_ARGS for a bit no version defines or
+/// a token with no PARTIAL. `(peek, token)`: whether the call peeks, and the token of a read of a prefix (`Some` exactly when PARTIAL is set). A frame of its own (KT13).
+#[inline(never)]
+fn read_flags<M: PhysMem>(a: &[u64; 6], c: &Ctx<'_, M>) -> Result<(bool, Option<u64>), Status> {
+    ipc::channel_of(&c.objs, &c.handles, h(a, 0), Rights::READ)?;
+    let f = a[5];
+    let low = f & ((1 << abi::channel_read_flags::TOKEN_SHIFT) - 1);
+    let token = f >> abi::channel_read_flags::TOKEN_SHIFT;
+    let part = low & abi::channel_read_flags::PARTIAL != 0;
+    let peek = low & abi::channel_read_flags::PEEK != 0;
+    // (a peek names no message: its token is what it returns, so one sent with it is refused, not ignored)
+    if low & !abi::channel_read_flags::ALL != 0 || (token != 0 && (!part || peek)) {
+        return Err(Status::InvalidArgs);
+    }
+    Ok((
+        low & abi::channel_read_flags::PEEK != 0,
+        part.then_some(token),
+    ))
+}
+
+/// `channel_read` with PEEK (IPK3; with PARTIAL, D33): the front message's bytes it still has, copied to the buffer a slice at a time with no lock held, the message left where it
+/// is (`ipc::channel_peek_copy`). Returns the length it has now and its handle count (`a2`; with PARTIAL the token in the bits from `TOKEN_SHIFT` up beside it); the handle
+/// buffer is not touched. The flags were checked by [`read_flags`]. A frame of its own (KT13).
 #[inline(never)]
 fn channel_peek<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
-    if let Err(e) = ipc::channel_of(&c.objs, &c.handles, h(a, 0), Rights::READ) {
-        return fail(e);
-    }
-    if a[5] & !abi::channel_read_flags::ALL != 0 {
-        return fail(Status::InvalidArgs);
-    }
+    let with_token = a[5] & abi::channel_read_flags::PARTIAL != 0;
     let mut buf: Vec<u8> = Vec::new();
     if buf.try_reserve_exact(kcore::sockbuf::PAGE).is_err() {
         return fail(Status::NoMemory);
@@ -881,7 +901,14 @@ fn channel_peek<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         copy_to_user_in(aspace, &mut *mem, base.wrapping_add(off as u64), bytes)
     };
     match ipc::channel_peek_copy(objs, handles, h(a, 0), a[2] as usize, &mut buf, &mut copy) {
-        Ok((bytes, nh)) => Ok((Some(bytes as u64), Some(nh as u64))),
+        Ok((bytes, nh, token)) => {
+            let a2 = if with_token {
+                nh as u64 | (token << abi::channel_read_flags::TOKEN_SHIFT)
+            } else {
+                nh as u64
+            };
+            Ok((Some(bytes as u64), Some(a2)))
+        }
         Err(e) => fail(e),
     }
 }
@@ -904,7 +931,7 @@ pub(crate) fn read_message<M: PhysMem>(
     aspace: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     ch: Handle,
-    reply: Option<u64>,
+    (reply, part): (Option<u64>, Option<u64>),
     bytes_at: u64,
     max_bytes: usize,
     handles_at: u64,
@@ -913,7 +940,7 @@ pub(crate) fn read_message<M: PhysMem>(
     (deferred, lent): (&mut Option<Deferred>, &mut Option<kcore::ipc::CallTag>),
 ) -> Reply {
     // (a match, not `?`: the frame keeps one copy of the held read, KT13)
-    match take_message(objs, handles, ch, reply, (max_bytes, max_handles)) {
+    match take_message(objs, handles, ch, reply, (max_bytes, max_handles), part) {
         Ok(held) => read_held(
             (objs, handles, aspace, mem),
             held,
@@ -985,8 +1012,9 @@ fn take_message(
     ch: Handle,
     reply: Option<u64>,
     (max_bytes, max_handles): (usize, usize),
+    part: Option<u64>,
 ) -> Result<ipc::hot::HeldRead, ReplyErr> {
-    match ipc::channel_take(objs, handles, ch, reply, max_bytes, max_handles) {
+    match ipc::channel_take_part(objs, handles, ch, reply, (max_bytes, max_handles), part) {
         Ok(held) => Ok(held),
         Err(ReadError::TooSmall { bytes, handles }) => Err((
             Status::BufferTooSmall,

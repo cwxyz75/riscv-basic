@@ -4,7 +4,8 @@
 //! * **Message sockets** (datagram, sequenced packet): the bundle's handle rides in the record's own message. Nothing here.
 //! * **Streams**: the bytes sent with rights travel **in the side channel's message, with the rights**: `{offset, bytes (at most [`SIDE_BYTES_MAX`]), bundle}`, where `offset` is
 //!   the bytes the sender had queued in the socket when it sent ([`send`]). One `channel_write` sends both or neither. [`recv`] is the receiver: it reads this end's counts, then
-//!   looks at the front of the side channel, and reads the socket only up to the front's offset, so a message queued meanwhile is never read past.
+//!   looks at the front of the side channel, and reads the socket only up to the front's offset, so a message queued meanwhile is never read past. A call whose buffer is smaller than
+//!   the message takes a **prefix** of it from the kernel's queue (D33) and the rest stays there, first, for whichever holder reads next.
 //! * **Control messages** (`struct cmsghdr`): [`parse_control`] reads the ones a `sendmsg` carries, [`plan_control`] and [`write_control`] make the one a `recvmsg` gives.
 //!
 //! The two directions are written against [`SendWire`] and [`RecvWire`], so that the library's calls and a model (`tests/rights.rs`) run the same code.
@@ -188,27 +189,33 @@ pub struct Counts {
     pub eof: bool,
 }
 
-/// A side message taken from the queue.
-pub struct Side<R> {
-    pub offset: u64,
-    pub bytes: Vec<u8>,
-    pub rights: R,
-}
-
 /// What the receiver needs of the machine: this end's socket, the side channel's queue, and the caller's buffers.
+///
+/// The side channel is the kernel's queue and **stays the only place a side message is** (D33): a read of a call's buffer takes a **prefix** of the front message (`channel_read` with
+/// PARTIAL) and the rest stays queued, first, with no rights, so every holder of the description sees one state. The kernel tells a front message that was partly read from one that was not
+/// by its **token** (the bytes already delivered are in it): the receiver never guesses it from the bytes.
 pub trait RecvWire {
     type R;
     /// Signals first, then the SOCKET topic.
     fn counts(&mut self) -> Result<Counts, i32>;
-    /// The side channel's front message: its offset, left queued (`channel_read` with PEEK). Anything that is no side message is dropped from the queue and looked past; if that
-    /// meant reading what another reader had dropped first and the front was a side message by then, that message is given back (`Front::Taken`) and not lost.
-    fn front(&mut self) -> Result<Front<Self::R>, i32>;
-    /// The bytes of the front message, left queued (for `MSG_PEEK`).
-    fn front_bytes(&mut self) -> Result<Vec<u8>, i32>;
-    /// Take the front message (`None`: another reader took it first).
-    fn take(&mut self) -> Result<Option<Side<Self::R>>, i32>;
+    /// The side channel's front message, left queued (`channel_read` with PEEK and PARTIAL, of [`SIDE_HEADER`] bytes), classified: see [`Front`].
+    fn front(&mut self) -> Result<Front, i32>;
+    /// The bytes of the front message after its first `skip`, at most `max`, left queued, if the front is still the message `token` names (`None`: another reader took it or a part of it).
+    fn front_bytes(&mut self, token: u64, skip: usize, max: usize) -> Result<Option<Vec<u8>>, i32>;
+    /// Take the first `upto` bytes of the front message `token` names (all of it, when it has no more), with its rights when `rights` (a side message the sender made: exactly one
+    /// bundle). `None`: it is not the front any more (nothing changed). What is left stays queued.
+    fn consume(
+        &mut self,
+        token: u64,
+        upto: usize,
+        rights: bool,
+    ) -> Result<Option<Option<Self::R>>, i32>;
+    /// Take the whole front message `token` names, which is no side message, and close what it carries. `false`: it is not the front any more.
+    fn discard(&mut self, token: u64, size: usize, handles: usize) -> Result<bool, i32>;
     /// Copy `bytes` into the caller's buffers after what is there: how many fit.
     fn put(&mut self, bytes: &[u8]) -> Result<usize, i32>;
+    /// The last `n` bytes [`put`](RecvWire::put) gave are not the call's (the message was taken by another reader first): they are forgotten.
+    fn rewind(&mut self, n: usize);
     /// Room left in the caller's buffers.
     fn room(&self) -> usize;
     /// Read at most `max` bytes of the socket into the caller's buffers (`peek`: leave them queued). `Ok(0)`: the stream is over; `Err(EAGAIN)`: none can be taken now.
@@ -216,19 +223,46 @@ pub trait RecvWire {
 }
 
 /// What looking at the side channel's front found.
-pub enum Front<R> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Front {
+    /// Nothing is queued (or nothing a read could take).
     None,
-    Offset(u64),
-    /// A side message that the look itself took out of the queue.
-    Taken(Side<R>),
+    /// What is left of a side message a read took the first part of: bytes only, and **due** (it was when its first part was taken).
+    Cont { token: u64 },
+    /// A side message no read has touched, well formed (the version, the length the header says, exactly one handle): its offset.
+    Fresh {
+        token: u64,
+        offset: u64,
+        size: usize,
+    },
+    /// Anything else, since anything may be written to a channel one was given: dropped with what it carries.
+    Junk {
+        token: u64,
+        size: usize,
+        handles: usize,
+    },
 }
 
-/// A side message taken, and what of it was given: the description keeps it (in this process) until its bytes are all given.
-pub struct Held<R> {
-    pub offset: u64,
-    pub bytes: Vec<u8>,
-    pub at: usize,
-    pub rights: Option<R>,
+/// What a peek of the side channel's front found, as the receiver classifies it: `head` is the first [`SIDE_HEADER`] bytes (or all there are), `size` the bytes the message still has,
+/// `handles` its handle count, `partly_read` what the kernel says of it (some of its bytes were taken by a read of a prefix: **only the kernel says so**, never the bytes).
+pub fn classify(head: &[u8], size: usize, handles: usize, partly_read: bool, token: u64) -> Front {
+    if partly_read {
+        return Front::Cont { token };
+    }
+    if let Some((offset, n)) = decode_side_header(&head[..head.len().min(size).min(SIDE_HEADER)]) {
+        if size == SIDE_HEADER + n && handles == 1 {
+            return Front::Fresh {
+                token,
+                offset,
+                size,
+            };
+        }
+    }
+    Front::Junk {
+        token,
+        size,
+        handles,
+    }
 }
 
 /// Where the rights of a receive are.
@@ -255,15 +289,12 @@ const PASSES: usize = 64;
 /// The most junk messages one call drops (a side channel holds far fewer: the bound only keeps a bug from spinning).
 const DROPS: usize = 1 << 16;
 
-/// One receive, without waiting. See the module's description and the ticket's step list: (1) the counts, (2) a peek of the side channel, (3) a message that is due (its offset
-/// at or before `read`) is taken and its bytes and rights given, (4) otherwise the socket is read, at most up to the message's offset (or, with none, to `written` as read in
-/// step 1), so a message queued between the steps is never read past. A call gives bytes **either** of the socket **or** of one side message, never both: a short read before
-/// the rights. `held` is what a message that was taken and not given out is (a remnant of its bytes, or a message another reader's take gave this one that is not due).
-pub fn recv<W: RecvWire>(
-    w: &mut W,
-    held: &mut Option<Held<W::R>>,
-    peek: bool,
-) -> Result<Got<W::R>, i32> {
+/// One receive, without waiting. (1) the counts, (2) a peek of the side channel's front, (3) a front that is due (a part of a message already taken, or one whose offset is at or before
+/// `read`) gives its bytes: they are copied to the caller's buffers **first** (a bad buffer leaves everything queued), then the first of them are taken from the queue, with the rights if
+/// they are the message's first, and another reader that took them meanwhile makes this call forget its copy and look again; (4) otherwise the socket is read, at most up to the
+/// message's offset (or, with none, to `written` as read in step 1), so a message queued between the steps is never read past. A call gives bytes **either** of the socket **or** of one
+/// side message, never both: a short read before the rights.
+pub fn recv<W: RecvWire>(w: &mut W, peek: bool) -> Result<Got<W::R>, i32> {
     if w.room() == 0 {
         return Ok(Got::Data {
             n: 0,
@@ -277,61 +308,49 @@ pub fn recv<W: RecvWire>(
         passes += 1;
         // 1. the counts
         let c = w.counts()?;
-        // 2. the next message: a held one precedes the queue
-        let next = match held.as_ref() {
-            Some(h) => Some(h.offset),
-            None => match w.front()? {
-                Front::None => None,
-                Front::Offset(o) => Some(o),
-                Front::Taken(s) => {
-                    // (it is kept as a message taken and not given: the next pass decides whether it is due)
-                    *held = Some(Held {
-                        offset: s.offset,
-                        bytes: s.bytes,
-                        at: 0,
-                        rights: Some(s.rights),
-                    });
-                    passes -= 1;
-                    drops += 1;
-                    continue;
+        // 2. the front
+        let (token, offset, size, fresh) = match w.front()? {
+            Front::None => {
+                // no message: the socket, up to what was written when its counts were read
+                let limit = c.written.saturating_sub(c.read);
+                if limit == 0 {
+                    return Ok(if c.eof { Got::Eof } else { Got::Block });
                 }
-            },
-        };
-        let Some(offset) = next else {
-            // no message: the socket, up to what was written when its counts were read
-            let limit = c.written.saturating_sub(c.read);
-            if limit == 0 {
-                return Ok(if c.eof { Got::Eof } else { Got::Block });
+                match socket(w, limit, peek)? {
+                    Some(got) => return Ok(got),
+                    None => continue,
+                }
             }
-            match socket(w, limit, peek)? {
-                Some(got) => return Ok(got),
-                None => continue,
+            Front::Junk {
+                token,
+                size,
+                handles,
+            } => {
+                if !w.discard(token, size, handles)? {
+                    passes -= 1;
+                }
+                drops += 1;
+                continue;
             }
+            Front::Cont { token } => (token, 0, 0, false),
+            Front::Fresh {
+                token,
+                offset,
+                size,
+            } => (token, offset, size, true),
         };
-        if offset > c.written {
+        if fresh && offset > c.written {
             // (an honest sender read its `peer_written` before it queued the message, and this peek came after the counts: the counts are read again, and an offset beyond what
             // was ever written is a message no honest sender made: it is dropped with its rights, so that it blocks no read and keeps no poll set spinning)
             let c2 = w.counts()?;
             if offset > c2.written {
-                if held.as_ref().is_some_and(|h| h.offset == offset) {
-                    *held = None;
-                } else if let Some(s) = w.take()? {
-                    if s.offset != offset {
-                        // (another message was in front by now: it is kept)
-                        *held = Some(Held {
-                            offset: s.offset,
-                            bytes: s.bytes,
-                            at: 0,
-                            rights: Some(s.rights),
-                        });
-                    }
-                }
+                w.discard(token, size, 1)?;
                 passes -= 1;
                 drops += 1;
                 continue;
             }
         }
-        if offset > c.read {
+        if fresh && offset > c.read {
             // 4. not due: the socket, up to the message
             let limit = c.written.min(offset).saturating_sub(c.read);
             if limit == 0 {
@@ -343,63 +362,45 @@ pub fn recv<W: RecvWire>(
                 None => continue,
             }
         }
-        // 3. due
+        // 3. due: its bytes, copied to the caller first
+        let skip = if fresh { SIDE_HEADER } else { 0 };
+        let want = w.room().min(SIDE_BYTES_MAX);
+        let Some(bytes) = w.front_bytes(token, skip, want)? else {
+            // (another reader took it or a part of it since the look: look again)
+            continue;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        let n = w.put(&bytes)?;
         if peek {
-            let (n, rights) = match held.as_ref() {
-                Some(h) => (w.put(&h.bytes[h.at..])?, h.rights.is_some()),
-                None => {
-                    let b = w.front_bytes()?;
-                    if b.is_empty() {
-                        // (taken by another reader since the look: look again)
-                        continue;
-                    }
-                    (w.put(&b)?, true)
-                }
-            };
             return Ok(Got::Data {
                 n,
-                rights: if rights {
+                rights: if fresh {
                     Delivered::Pending
                 } else {
                     Delivered::None
                 },
             });
         }
-        let mut m = match held.take() {
-            Some(h) => h,
-            None => match w.take()? {
-                Some(s) => Held {
-                    offset: s.offset,
-                    bytes: s.bytes,
-                    at: 0,
-                    rights: Some(s.rights),
-                },
-                // (another reader took it: look again)
-                None => continue,
-            },
-        };
-        if m.offset > c.read {
-            // (the front was another message by the time this one took it, and it is not due: it is kept, and the reads go up to it)
-            *held = Some(m);
+        if n == 0 {
             continue;
         }
-        let n = match w.put(&m.bytes[m.at..]) {
-            Ok(n) => n,
-            Err(e) => {
-                // (a copy that failed gives nothing: the message stays, whole, for the next call)
-                *held = Some(m);
-                return Err(e);
+        match w.consume(token, skip + n, fresh)? {
+            Some(rights) => {
+                return Ok(Got::Data {
+                    n,
+                    rights: match rights {
+                        Some(r) => Delivered::Taken(r),
+                        None => Delivered::None,
+                    },
+                })
             }
-        };
-        m.at += n;
-        let rights = match m.rights.take() {
-            Some(r) => Delivered::Taken(r),
-            None => Delivered::None,
-        };
-        if m.at < m.bytes.len() {
-            *held = Some(m);
+            None => {
+                // (another reader took the same bytes first: they are its, and this call's copy of them is forgotten)
+                w.rewind(n);
+            }
         }
-        return Ok(Got::Data { n, rights });
     }
     Err(EIO)
 }

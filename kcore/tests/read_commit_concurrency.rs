@@ -190,6 +190,187 @@ fn channel_model(p: Protocol, msgs: u8, closer: bool) {
     );
 }
 
+/// A message of the prefix model: eight bytes, the high nibble its id and the low its position, so that a part is told by its first byte and the whole by its bytes in order.
+fn prefix_payload(id: u8) -> Vec<u8> {
+    (0..8).map(|i| id << 4 | i).collect()
+}
+
+/// A reader of prefixes (D33, `channel_read` with PARTIAL): look (the front's token), take at most 3 bytes of it by that token (BAD_STATE: another reader got there first, look
+/// again), copy with the lock let go (a yield point, where the first reader's copy fails: the message goes back whole, first), commit. The part it took is the part it named.
+fn prefix_reader(
+    d: Arc<Mutex<Dom>>,
+    y: Handle,
+    fail_first: bool,
+    msgs: u8,
+    handles: Arc<Mutex<usize>>,
+) {
+    use abi::channel_read_flags::token_delivered;
+    let mut fail = fail_first;
+    for _ in 0..usize::from(msgs) * 4 + 2 {
+        let token = {
+            let mut g = d.lock().unwrap();
+            let Dom { reg, table, .. } = &mut *g;
+            match ipc::channel_peek_part(&mut reg.cx(), table, y, 0) {
+                Ok(((_, _, t), _)) => t,
+                Err(_) => return,
+            }
+        };
+        thread::yield_now();
+        let (held, chunk) = {
+            let mut g = d.lock().unwrap();
+            let Dom { reg, table, .. } = &mut *g;
+            match ipc::channel_take_part(&mut reg.cx(), table, y, None, (3, 4), Some(token)) {
+                Ok(h) => {
+                    let chunk = h.data().to_vec();
+                    assert_eq!(
+                        usize::from(chunk[0] & 0xF),
+                        token_delivered(token),
+                        "a read of a prefix took the part of the message it named"
+                    );
+                    (h, chunk)
+                }
+                Err(ipc::ReadError::Status(Status::BadState)) => continue,
+                Err(_) => return,
+            }
+        };
+        thread::yield_now();
+        let mut g = d.lock().unwrap();
+        let Dom {
+            reg,
+            table,
+            jobs,
+            delivered,
+        } = &mut *g;
+        if std::mem::take(&mut fail) {
+            ipc::channel_abort(&mut reg.cx(), held);
+            continue;
+        }
+        let jobs: &mut dyn JobsAt = jobs;
+        match ipc::channel_finish_with(
+            &mut reg.cx(),
+            table,
+            held,
+            jobs,
+            |_, _| Ok(()),
+            ipc::as_ledger,
+        ) {
+            Ok(r) => {
+                assert_eq!(
+                    r.data, chunk,
+                    "the commit delivered the bytes the reader copied"
+                );
+                *handles.lock().unwrap() += r.handles.len();
+                for h in r.handles {
+                    let _ = table.close(&mut reg.cx(), h);
+                }
+                delivered.push(chunk);
+            }
+            Err(Status::BadHandle) => return,
+            Err(e) => panic!("unexpected commit error {e:?}"),
+        }
+    }
+}
+
+/// `msgs` messages of eight bytes and one handle each, two readers of prefixes (the first copy of the first failing), the killer, a writer of the last message and the peer's close.
+/// Whatever the interleaving: every byte of every message is delivered once and in its order (the parts of one message, in the order they committed, are its bytes), every handle once
+/// (with the first part), and nothing is left alive.
+fn prefix_model(msgs: u8) {
+    let mut reg = kcore::ipc::KOwned::new();
+    let mut table = HandleTable::new(64);
+    let (x, y) = ipc::channel_create(&mut reg.cx(), &mut table).unwrap();
+    let ry = table
+        .duplicate(&mut reg.cx(), y, abi::rights::Rights::CHANNEL)
+        .unwrap();
+    for id in 0..msgs - 1 {
+        let e = ipc::event_create(&mut reg.cx(), &mut table).unwrap();
+        ipc::channel_write(&mut reg.cx(), &mut table, x, &prefix_payload(id), &[e]).unwrap();
+    }
+    let d = Arc::new(Mutex::new(Dom {
+        reg,
+        table,
+        jobs: Jobs::new(),
+        delivered: Vec::new(),
+    }));
+    let handles = Arc::new(Mutex::new(0usize));
+    let readers: Vec<_> = [true, false]
+        .into_iter()
+        .map(|fail_first| {
+            let (d, h) = (d.clone(), handles.clone());
+            thread::spawn(move || prefix_reader(d, ry, fail_first, msgs, h))
+        })
+        .collect();
+    let killer = {
+        let d = d.clone();
+        thread::spawn(move || {
+            thread::yield_now();
+            let mut g = d.lock().unwrap();
+            let Dom { reg, table, .. } = &mut *g;
+            let _ = table.close(&mut reg.cx(), ry);
+        })
+    };
+    let writer = {
+        let d = d.clone();
+        thread::spawn(move || {
+            {
+                let mut g = d.lock().unwrap();
+                let Dom { reg, table, .. } = &mut *g;
+                let e = ipc::event_create(&mut reg.cx(), table).unwrap();
+                ipc::channel_write(&mut reg.cx(), table, x, &prefix_payload(msgs - 1), &[e])
+                    .unwrap();
+            }
+            thread::yield_now();
+            let mut g = d.lock().unwrap();
+            let Dom { reg, table, .. } = &mut *g;
+            let _ = table.close(&mut reg.cx(), x);
+        })
+    };
+    for t in readers {
+        t.join().unwrap();
+    }
+    killer.join().unwrap();
+    writer.join().unwrap();
+    let mut g = d.lock().unwrap();
+    let Dom {
+        reg,
+        table,
+        jobs,
+        delivered,
+    } = &mut *g;
+    let mut taken = *handles.lock().unwrap();
+    // (what the readers left, in the queue's order: whole messages and rests)
+    while let Ok(r) = ipc::channel_read_in(&mut reg.cx(), table, y, 64, 4, jobs) {
+        taken += r.handles.len();
+        for h in r.handles {
+            let _ = table.close(&mut reg.cx(), h);
+        }
+        delivered.push(r.data);
+    }
+    for id in 0..msgs {
+        let bytes: Vec<u8> = delivered
+            .iter()
+            .flat_map(|c| c.iter().copied())
+            .filter(|b| b >> 4 == id)
+            .collect();
+        assert_eq!(
+            bytes,
+            prefix_payload(id),
+            "every byte of message {id} delivered once, in its order (a lost or doubled part shows here)"
+        );
+    }
+    assert_eq!(
+        taken,
+        usize::from(msgs),
+        "every handle delivered once, with the first part"
+    );
+    table.drain(&mut reg.cx());
+    while !reg.release_step(1 << 20) {}
+    assert_eq!(
+        reg.live(),
+        0,
+        "nothing left alive once every handle is closed"
+    );
+}
+
 const STREAM: u8 = 24;
 
 fn socket_reader(d: Arc<Mutex<Dom>>, t: Handle, fail_first: bool, p: Protocol) {
@@ -315,6 +496,14 @@ fn socket_model(p: Protocol) {
 fn channel_reads_lose_nothing_and_deliver_once() {
     shuttle::check_random(|| channel_model(Protocol::PeekCopyCommit, 3, true), 20000);
     shuttle::check_pct(|| channel_model(Protocol::PeekCopyCommit, 3, true), 5000, 3);
+}
+
+/// D33. With `--features fault-prefix-no-token-check` (a read of a prefix that does not check its token) shuttle must find a schedule where a reader takes the part of a message
+/// it did not name: the assertion `a read of a prefix took the part of the message it named` (`make os-models`).
+#[test]
+fn prefix_reads_deliver_every_byte_and_handle_once_in_order() {
+    shuttle::check_random(|| prefix_model(3), 20000);
+    shuttle::check_pct(|| prefix_model(3), 5000, 3);
 }
 
 #[test]

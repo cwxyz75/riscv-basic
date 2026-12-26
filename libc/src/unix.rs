@@ -22,9 +22,8 @@
 //!
 //! **Locks.** `ctl` is held by `bind`, `listen` and `connect` over their requests (never over a wait for a connection); `st` (the state) is held only to read or replace it, never over a
 //! call. The record's claim is taken inside `ctl` (and is held over the node's server's `MKSOCK` of a bind, which waits for no other holder), and no lock of this file is held over a
-//! call that waits for another holder's claim but `ctl` and, in a stream's receive pass (`unixrights.rs`), the side's read lock (`Side::st`, taken inside `ctl` by `give_record`, never the other
-//! way). The claim's wait is the server's answer and nothing else: a signal does not end it (a claim is held over a few calls and no wait for a peer), and a holder that is stopped while it holds one
-//! holds the others' `bind`, `listen`, `connect` and remnant reads. A claim is ended by its commit, by a release sent as it is dropped, and by the close of its channel when its holder dies (a
+//! call that waits for another holder's claim but `ctl`. The claim's wait is the server's answer and nothing else: a signal does not end it (a claim is held over a few calls and no wait for a peer), and a holder that is stopped while it holds one
+//! holds the others' `bind`, `listen` and `connect`. A claim is ended by its commit, by a release sent as it is dropped, and by the close of its channel when its holder dies (a
 //! `fork` child closes the copies of its parent's other threads' claim channels, `unixrec::fork_child`). A call whose commit the service fails is not undone: the description is detached from
 //! its record (this holder goes on as one with no record, the others see the last committed state), and a service that is gone when a call begins is the same. A description is held by every call
 //! that uses it, so a handle it owns is closed only when its last holder lets go (`Drop`).
@@ -379,20 +378,12 @@ impl UnixObj {
         if let Some(v) = Some(self.lowat.load(Ordering::Relaxed)).filter(|v| *v > 1) {
             let _ = crate::lowat::set(s.h, v as i32);
         }
-        // (D33: the stream's remnant is the description's record's)
-        let r = self.rec.load(Ordering::SeqCst);
-        if let (true, Some(sd)) = (r != 0, &s.side) {
-            let d = rt::sys::handle_duplicate(r, Rights::SAME.0);
-            if d.status == 0 {
-                sd.set_rec(d.a1 as u64);
-            }
-        }
         StreamEnd { s, local, peer }
     }
 
     /// Make this copy what the record says (a version newer than the copy's). The handles that came are duplicates for this process: one that is the same object as a handle the copy has
     /// already is closed and the copy's own kept, so a call that is under way on it never meets a handle that went.
-    fn install(&self, mut f: unixrec::Fetched) {
+    fn install(&self, f: unixrec::Fetched) {
         let close_all = |hs: &[u64]| {
             for &h in hs {
                 rt::sys::handle_close(h);
@@ -402,13 +393,8 @@ impl UnixObj {
             return close_all(&f.handles);
         };
         if rs.by_holders {
-            // (a record made when the description crossed: every holder has its handles. What the record says is the names, and (a stream's) the remnant of a side message, which are not
-            // this copy's state of handles)
+            // (a record made when the description crossed: every holder has its handles. What the record says is the names)
             return self.adopt_names(rs, f);
-        }
-        // (a stream's record may hold one more handle, the bundle of a remnant (D33): not this copy's)
-        if rs.role == role::STREAM && f.handles.len() == 3 {
-            rt::sys::handle_close(f.handles.remove(2));
         }
         if fdbundle::unix_role_handles(rs.role) != Some(f.handles.len()) {
             return close_all(&f.handles);
@@ -480,8 +466,7 @@ impl UnixObj {
         self.changed();
     }
 
-    /// A record made as the description crossed (no handles of its own) says what the names are now: the copy keeps its handles and takes the names. A remnant's bundle that came with it
-    /// is the record's, not this copy's.
+    /// A record made as the description crossed (no handles of its own) says what the names are now: the copy keeps its handles and takes the names.
     fn adopt_names(&self, rs: unixshim::record::RecState, f: unixrec::Fetched) {
         for &h in &f.handles {
             rt::sys::handle_close(h);
@@ -516,34 +501,13 @@ impl UnixObj {
         {
             return Ok(());
         }
-        // (a connected stream's remnant of a side message, D33, is the record's from the start: made while the side's read lock is held)
-        let side = match self.state_here() {
-            State::Stream(e) => e.s.side.clone(),
-            _ => None,
-        };
-        let make = |field: Vec<u8>, bundle: Option<u64>| -> Result<(u64, bool), c_int> {
-            let built = self.record_of_local(field, true);
-            let (body, mut hs) = match built {
-                Ok(x) => x,
-                Err(e) => {
-                    if let Some(b) = bundle {
-                        rt::sys::handle_close(b);
-                    }
-                    return Err(e);
-                }
-            };
-            hs.extend(bundle);
-            let held = bundle.is_some() || !body_held_empty(&body);
-            match unixrec::make(&body, &hs) {
-                Ok(r) => Ok((r, held)),
+        let r = self
+            .record_of_local(true)
+            .and_then(|(body, hs)| match unixrec::make(&body, &hs) {
+                Ok(r) => Ok(r),
                 Err(unixrec::Error::Unavailable) => Err(UNAVAILABLE),
                 Err(e) => Err(e.errno()),
-            }
-        };
-        let r = match &side {
-            Some(sd) => sd.hand_over(make),
-            None => make(Vec::new(), None).map(|(r, _)| r),
-        };
+            });
         match r {
             Ok(r) => {
                 self.rec.store(r, Ordering::SeqCst);
@@ -558,11 +522,7 @@ impl UnixObj {
     /// The record's body for this copy's state, and duplicates of the handles it names (the caller gives them to the service).
     /// `by_holders`: the record is made as the description crosses, and holds none of its handles (every holder has them: a record that held a socket's own ends would keep it alive
     /// beyond every program that uses it, and a socket queued in itself would never be collected, IF1).
-    fn record_of_local(
-        &self,
-        held: Vec<u8>,
-        by_holders: bool,
-    ) -> Result<(Vec<u8>, Vec<u64>), c_int> {
+    fn record_of_local(&self, by_holders: bool) -> Result<(Vec<u8>, Vec<u64>), c_int> {
         let d = self.describe_local();
         let n = if by_holders {
             0
@@ -584,7 +544,6 @@ impl UnixObj {
             role: d.role,
             local: d.local,
             peer: d.peer,
-            held,
             by_holders,
         });
         match body {
@@ -605,7 +564,7 @@ impl UnixObj {
         if r == 0 {
             return Ok(None);
         }
-        // (from version 0: the body is read whatever this copy has, for what a stream's record holds besides the state)
+        // (from version 0: the body is read whatever this copy has)
         let mut c = match unixrec::claim(r, 0) {
             Ok(c) => c,
             // (the service is gone: the description goes on as one with no record, shared by its flags alone; nothing was changed yet)
@@ -651,7 +610,7 @@ impl UnixObj {
     }
 
     /// Commit this copy's state, which the caller changed under the claim `begin` took, and end the claim. A change of the names alone (the handles are the same objects, as a
-    /// bind of a connected socket or a connected stream's names) keeps the record's handles and its remnant, so that a record made as the description crossed goes on holding none
+    /// bind of a connected socket or a connected stream's names) keeps the record's handles, so that a record made as the description crossed goes on holding none
     /// of them. A service that fails the commit leaves the call done (its work is not undone): the description is detached from the record, as one the service never knew.
     fn finish(&self, begun: Option<Begun>) -> Result<(), c_int> {
         let Some(b) = begun else {
@@ -671,7 +630,6 @@ impl UnixObj {
                 role: d.role,
                 local: d.local,
                 peer: d.peer,
-                held: base.held.clone(),
                 by_holders: base.by_holders,
             });
             match body {
@@ -679,7 +637,7 @@ impl UnixObj {
                 None => Err(unixrec::Error::Errno(ENOMEM)),
             }
         } else {
-            match self.record_of_local(Vec::new(), false) {
+            match self.record_of_local(false) {
                 Ok((body, hs)) => b.claim.commit(false, &body, &hs),
                 Err(e) => Err(unixrec::Error::Errno(e)),
             }
@@ -702,10 +660,6 @@ struct Begun {
     base: Option<unixshim::record::RecState>,
     /// The copy's shape when the claim was taken and the record installed (see `UnixObj::shape`).
     before: (u8, Vec<u64>),
-}
-
-fn body_held_empty(body: &[u8]) -> bool {
-    unixshim::record::decode(body).is_none_or(|r| r.held.is_empty())
 }
 
 /// The state of a record whose role is not a stream's: `hs` are the handles of the role, in its order.
@@ -2563,17 +2517,7 @@ pub(crate) fn from_record(
                 s.flags.set(SHUT_RD, shut_rd);
             }
             s.shut_wr.store(shut_wr, Ordering::Relaxed);
-            // (the record: this copy's, and its side's own duplicate, for the remnant)
             if let Some(r) = record {
-                if let Some(sd) = &s.side {
-                    let d = rt::sys::handle_duplicate(r, Rights::SAME.0);
-                    if d.status != 0 {
-                        // (a stream that would read without the record's remnant is no stream: it is not made)
-                        rt::sys::handle_close(r);
-                        return None;
-                    }
-                    sd.set_rec(d.a1 as u64);
-                }
                 u.rec.store(r, Ordering::SeqCst);
             }
             u.st.lock().state = State::Stream(StreamEnd {
