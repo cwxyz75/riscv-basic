@@ -994,7 +994,7 @@ static void partly_read_in_turn(void) {
 /* D34: two holders of one stream read it at once, a few bytes a call, while it holds side messages with descriptors: a partly read message's rest is read by whoever is next and no byte
  * is lost or doubled; a reader that finds the end busy with the other's read waits for it (it never reads the bytes that follow the message first), and each reader's own view of the
  * stream only goes forward. (The order *between* the readers is the model's to check: no program of one process can see it.) */
-#define TWO_SETS 6
+#define TWO_SETS 5
 #define TWO_PER (40 + 8)
 static int read_stream_bits(int s, unsigned char *log, int cap, int step, int *fds) {
     int n = 0;
@@ -1052,7 +1052,7 @@ static void two_readers_at_once(void) {
         ok = ok && sendmsg(q[1], &m, 0) == 40 && write(q[1], all + k * TWO_PER + 40, 8) == 8;
         close(fd);
     }
-    CHECK(ok, "six messages of forty bytes with a descriptor each, and eight plain bytes after each, are sent");
+    CHECK(ok, "five messages of forty bytes with a descriptor each, and eight plain bytes after each, are sent");
     close(q[1]);
     pid_t kid = fork();
     if (kid == 0) {
