@@ -275,6 +275,7 @@ fn the_watched_signals_are_neither_too_many_nor_too_few() {
         s::WRITE_CLOSED,
         s::TERMINATED,
         sockshim::PEER_SHUT_RD,
+        proto::net::LISTENER_WAITING,
     ];
     for kind in kinds {
         for a in 0..1 << asks.len() {
@@ -339,20 +340,31 @@ fn the_events_are_linuxs() {
     assert_eq!(of(Kind::Process, s::STOPPED, l), 0);
 }
 
-/// A listener with no accept posted is readable whatever its channel says (a connection may wait in the stack's queue with nothing to
-/// take it, and Linux's listener is readable while its queue is not empty), and one with an accept posted is readable as its channel is.
+/// SKT2: a listener is readable exactly while the stack's bit on its channel says a connection waits (Linux's listener is readable while its accept queue is
+/// not empty): the channel's own READABLE says nothing, and the bit is what a poll or an epoll watches.
 #[test]
-fn a_listener_with_no_accept_posted_is_readable() {
+fn a_listener_is_readable_while_its_bit_is_up_and_not_otherwise() {
     use abi::signals as s;
-    let none = Local {
-        pending: true,
-        ..Local::default()
-    };
-    assert_eq!(events(Kind::Listener, 0, none) & POLLIN, POLLIN);
-    assert_eq!(events(Kind::Listener, 0, Local::default()) & POLLIN, 0);
+    let l = Local::default();
+    assert_eq!(events(Kind::Listener, 0, l) & POLLIN, 0);
+    assert_eq!(events(Kind::Listener, s::READABLE, l) & POLLIN, 0);
     assert_eq!(
-        events(Kind::Listener, s::READABLE, Local::default()) & POLLIN,
+        events(Kind::Listener, proto::net::LISTENER_WAITING, l) & POLLIN,
         POLLIN
+    );
+    assert_eq!(
+        events(Kind::Listener, s::PEER_CLOSED, l) & POLLHUP,
+        POLLHUP,
+        "the stack's death is a hangup"
+    );
+    // (the bit is a thing to watch for a caller that asked to read, and for no other)
+    assert_eq!(
+        signals_to_watch(Kind::Listener, POLLIN, l) & proto::net::LISTENER_WAITING,
+        proto::net::LISTENER_WAITING
+    );
+    assert_eq!(
+        signals_to_watch(Kind::Listener, POLLOUT, l) & proto::net::LISTENER_WAITING,
+        0
     );
 }
 

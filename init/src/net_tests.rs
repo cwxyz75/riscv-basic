@@ -3622,33 +3622,32 @@ fn counter_ns(cycles: u64) -> u64 {
     (u128::from(cycles) * 1_000_000_000 / u128::from(sys::debug_stat(105).max(1))) as u64
 }
 
-/// The next message on `ch`, as the bytes it came in.
-fn raw_message(ch: u64) -> Result<Vec<u8>, Detail> {
-    let w = sys::object_wait(
-        ch,
-        sig::READABLE | sig::PEER_CLOSED,
-        sys::clock_get() + 10_000,
-    );
-    ensure_eq!(w.status, 0, "an answer");
-    let mut buf = alloc::vec![0u8; proto::file::MAX_MESSAGE];
-    let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
-    ensure_eq!(r.status, 0, "read the answer");
-    buf.truncate(r.a1);
-    Ok(buf)
-}
-
-/// One `Accept` of cookie `cookie` posted by hand on a listener's channel: a fresh channel and socket pair whose far ends travel with
-/// the request. Returns the ends the client keeps.
-fn post_accept_by_hand(lch: u64, cookie: u32) -> Result<(u64, u64), Detail> {
+/// One `Accept` called by hand on a listener's channel (SKT2): a fresh channel and socket pair whose far ends travel with the call. Returns the ends the client
+/// keeps, the status the stack answered, and the reply's body.
+fn accept_by_hand(lch: u64) -> Result<(u64, u64, i32, Vec<u8>), Detail> {
     let (cmine, ctheirs) = channel()?;
     let pair = ok(sys::socket_create(), "socket_create")?;
     let (smine, stheirs) = (pair.a1 as u64, pair.a2 as u64);
-    raw_request(
+    let msg = proto::net::encode_accept(0, 0);
+    let mut rep = [0u8; 64];
+    let (n, _) = rt::rpc::call(
         lch,
-        &proto::net::encode_accept(cookie, 0, 0),
+        &msg,
         &[ctheirs, stheirs],
-    )?;
-    Ok((cmine, smine))
+        &mut rep,
+        &mut [],
+        sys::clock_get() + 10_000,
+    )
+    .map_err(|_| msg_at(line!()))?;
+    let Some((status, body)) = proto::net::decode_ep_reply(&rep[..n]) else {
+        return Err(msg_at(line!()));
+    };
+    Ok((cmine, smine, status, body.to_vec()))
+}
+
+/// Is the listener's bit up on its channel?
+fn bit_up(lch: u64) -> bool {
+    sys::object_signals(lch).a1 as u32 & proto::net::LISTENER_WAITING != 0
 }
 
 /// A `Connect` called by hand on a stream's endpoint channel with a fresh socket pair: the end the client keeps, and the status the stack answered.
@@ -3672,43 +3671,12 @@ fn connect_by_hand(ch: u64, dst: [u8; 4], port: u16) -> Result<(u64, i32), Detai
     Ok((mine, status))
 }
 
-/// OD207 (T300): `Accept` is idempotent by its cookie (`Connect` has no cookie since SKT1: it is a call, and a second one is `ALREADY_CONNECTED`). A client posts an accept, then posts again with the same
-/// cookie (as one that lost the notice would): the stack posts one accept, a peer's connection makes one `Accepted`, the handles of
-/// the repeat are closed, and a repeat after the answer gets the same `Accepted` again without a second accept being posted. A fresh
-/// cookie is a second accept.
-pub fn net_stream_cookies() -> Outcome {
-    // (the stack also says `AcceptStarved` on a listener whose peer found no room in the backlog, and `Queued` for each connection that
-    // waits for an accept: neither is what these checks are about)
-    let starved = |m: &[u8]| {
-        matches!(
-            pn::decode_ep_event(m),
-            Some(EpEvent::Notice {
-                code: pn::notice::ACCEPT_STARVED | pn::notice::QUEUED,
-                ..
-            })
-        )
-    };
-    let message = |ch: u64| -> Result<Vec<u8>, Detail> {
-        loop {
-            let m = raw_message(ch)?;
-            if !starved(&m) {
-                return Ok(m);
-            }
-        }
-    };
-    let quiet = |ch: u64| -> Outcome {
-        loop {
-            let w = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 200);
-            if w.status != 0 {
-                return Ok(());
-            }
-            ensure!(
-                starved(&raw_message(ch)?),
-                "no second notice for one request"
-            );
-        }
-    };
-    use proto::net::{self as pn, EpEvent};
+/// SKT2: `Accept` is a call on the listener's channel that carries a fresh channel and socket pair, and takes the oldest waiting connection. With none waiting the
+/// answer is `NONE_WAITING` and the stack closes the halves it was sent; the bit `LISTENER_WAITING` is up exactly while a connection waits (down before the answer that
+/// empties the queue); two callers for one connection get one connection and one `NONE_WAITING`. (`Connect` is a call too: a second one on an established stream or
+/// while connecting is `ALREADY_CONNECTED`, and the stack closes the socket it carried.)
+pub fn net_accept_is_a_call_and_the_bit_says_when() -> Outcome {
+    use proto::net as pn;
     let Some(mut f) = start_full()? else {
         sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
         return Ok(());
@@ -3718,90 +3686,68 @@ pub fn net_stream_cookies() -> Outcome {
         let mut cfg = f.connect(b"net-config")?;
         configure_static(&mut cfg)?;
         let net = f.connect(b"net")?;
-        // a listener with no accepts posted by the library: this test posts them by hand
         let l = net
-            .listen_stream(8100, 0, 0, t(3000))
+            .listen_stream(8100, 4, 0, t(3000))
             .map_err(|_| msg_at(line!()))?;
         let lch = l.channel();
-        let (c1, s1) = post_accept_by_hand(lch, 41)?;
-        // the repeat, while the first is still posted: its handles are closed, nothing is posted
-        let (c2, s2) = post_accept_by_hand(lch, 41)?;
-        for h in [c2, s2] {
+        ensure!(!bit_up(lch), "the bit is down with nothing waiting");
+        // nothing waits: NONE_WAITING, and the halves are closed by the stack
+        let (c0, s0, status, _) = accept_by_hand(lch)?;
+        ensure_eq!(status, pn::status::NONE_WAITING, "nothing waits");
+        for h in [c0, s0] {
             ensure_eq!(
                 sys::object_wait(h, sig::PEER_CLOSED, t(3000)).status,
                 0,
-                "the handles of a repeated accept are closed by the stack"
+                "the halves of an accept that took nothing are closed by the stack"
             );
+            sys::handle_close(h);
         }
-        // one connection from a peer takes the one accept
+        // two arrivals: the bit rises (an event the waiter is woken by) and stays up until the second is taken
         let a = net
             .begin_connect([10, 0, 2, 15], 8100, 0, 0, 0, t(5000))
             .map_err(|_| msg_at(line!()))?;
-        a.finish_connect(t(5000)).map_err(|_| msg_at(line!()))?;
-        let first = message(lch)?;
-        match pn::decode_ep_event(&first) {
-            Some(EpEvent::ConnInfo {
-                code: pn::notice::ACCEPTED,
-                cookie: 41,
-                ..
-            }) => {}
-            _ => return Err(detail("the first notice is Accepted for cookie 41")),
-        }
-        quiet(lch)?;
-        // a second peer finds no accept (the repeat did not post a second one): the stack queues its connection (backlog), and nothing
-        // is accepted for it
         let b = net
             .begin_connect([10, 0, 2, 15], 8100, 0, 0, 0, t(5000))
             .map_err(|_| msg_at(line!()))?;
+        a.finish_connect(t(5000)).map_err(|_| msg_at(line!()))?;
         b.finish_connect(t(5000)).map_err(|_| msg_at(line!()))?;
-        quiet(lch)?;
-        // a repeat after the answer gets the same Accepted again, and its handles are closed
-        let (c3, s3) = post_accept_by_hand(lch, 41)?;
         ensure_eq!(
-            message(lch)?,
-            first,
-            "the repeat after the answer: the same Accepted"
+            sys::object_wait(lch, pn::LISTENER_WAITING, t(5000)).status,
+            0,
+            "a waiting connection raises the bit"
         );
-        for h in [c3, s3] {
-            ensure_eq!(
-                sys::object_wait(h, sig::PEER_CLOSED, t(3000)).status,
-                0,
-                "the handles of the repeat after the answer are closed"
-            );
-        }
-        quiet(lch)?;
-        // control: a fresh cookie is a second accept, and its connection is Accepted once, for that cookie
-        let (c4, s4) = post_accept_by_hand(lch, 42)?;
+        let (c1, s1, status, body) = accept_by_hand(lch)?;
+        ensure_eq!(status, 0, "the first accept takes a connection");
+        let (local, remote) = pn::decode_accept_reply(&body).ok_or_else(|| msg_at(line!()))?;
+        ensure_eq!(local.1, 8100, "the reply names the listener's port");
+        ensure!(remote.1 != 0, "and the peer's");
+        ensure!(bit_up(lch), "one more waits: the bit stays up");
+        let (c2, s2, status, _) = accept_by_hand(lch)?;
+        ensure_eq!(status, 0, "the second accept takes the other");
+        ensure!(!bit_up(lch), "the bit is down once the queue is empty");
+        // two callers for one connection: the first gets it, the second NONE_WAITING
         let d = net
             .begin_connect([10, 0, 2, 15], 8100, 0, 0, 0, t(5000))
             .map_err(|_| msg_at(line!()))?;
-        d.finish_connect(t(8000)).map_err(|_| msg_at(line!()))?;
-        match pn::decode_ep_event(&message(lch)?) {
-            Some(EpEvent::ConnInfo {
-                code: pn::notice::ACCEPTED,
-                cookie: 42,
-                ..
-            }) => {}
-            _ => return Err(detail("control: a fresh cookie is a second accept")),
-        }
-        // (it took the connection that was waiting, `b`'s; `d`'s waits in its turn, and a third accept takes it, so that the cancel below
-        // finds the queue empty)
-        let (c7, s7) = post_accept_by_hand(lch, 43)?;
-        match pn::decode_ep_event(&message(lch)?) {
-            Some(EpEvent::ConnInfo {
-                code: pn::notice::ACCEPTED,
-                cookie: 43,
-                ..
-            }) => {}
-            _ => {
-                return Err(detail(
-                    "the connection that waited is taken by the next accept",
-                ))
-            }
-        }
-        quiet(lch)?;
-        // Connect is a call with no cookie (SKT1): a second Connect on an established stream is ALREADY_CONNECTED, and the stack closes the socket it
-        // carried. (The first one was made by `begin_connect`.)
+        d.finish_connect(t(5000)).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            sys::object_wait(lch, pn::LISTENER_WAITING, t(5000)).status,
+            0,
+            "the bit rises again"
+        );
+        let (c3, s3, st3, _) = accept_by_hand(lch)?;
+        let (c4, s4, st4, _) = accept_by_hand(lch)?;
+        ensure_eq!(
+            (st3, st4),
+            (0, pn::status::NONE_WAITING),
+            "one connection, one taker"
+        );
+        ensure_eq!(
+            sys::object_wait(s4, sig::PEER_CLOSED, t(3000)).status,
+            0,
+            "the late caller's socket is closed by the stack"
+        );
+        // Connect is a call with no cookie: a second Connect on an established stream is ALREADY_CONNECTED, and the stack closes the socket it carried
         let stream_ch = a.channel();
         let (smine, status) = connect_by_hand(stream_ch, [10, 0, 2, 15], 8100)?;
         ensure_eq!(
@@ -3814,9 +3760,8 @@ pub fn net_stream_cookies() -> Outcome {
             0,
             "the socket of the second Connect is closed by the stack"
         );
-        // Connect, repeated while the first is still Connecting (nothing answers at this address): one connection, ALREADY_CONNECTED, and the
-        // handle of the repeat is closed; an Abort ends the attempt with the bit CONNECT_FAILED on the socket, and a repeat after that is still
-        // ALREADY_CONNECTED (the record stays), never a second attempt.
+        // Connect repeated while the first is still Connecting (nothing answers at this address): ALREADY_CONNECTED, the repeat's socket closed; an Abort ends the
+        // attempt with CONNECT_FAILED on the socket, and a repeat after that is still ALREADY_CONNECTED (the record stays)
         let pending = net
             .begin_connect([10, 0, 2, 77], 9, 0, 0, 0, t(5000))
             .map_err(|_| msg_at(line!()))?;
@@ -3849,31 +3794,116 @@ pub fn net_stream_cookies() -> Outcome {
             0,
             "and its socket is closed"
         );
-        // forget-on-cancel: an accept the client cancels (closes its channel) is forgotten, and a new cookie works at once
-        let (c5, s5) = post_accept_by_hand(lch, 50)?;
-        sys::handle_close(c5);
-        sys::handle_close(s5);
-        nap(50)?;
-        let (c6, s6) = post_accept_by_hand(lch, 51)?;
-        let e = net
-            .begin_connect([10, 0, 2, 15], 8100, 0, 0, 0, t(5000))
-            .map_err(|_| msg_at(line!()))?;
-        e.finish_connect(t(8000)).map_err(|_| msg_at(line!()))?;
-        match pn::decode_ep_event(&message(lch)?) {
-            Some(EpEvent::ConnInfo {
-                code: pn::notice::ACCEPTED,
-                cookie: 51,
-                ..
-            }) => {}
-            _ => return Err(detail("after a cancel, a new cookie is accepted")),
-        }
-        for h in [c6, s6, m1, m2] {
-            sys::handle_close(h);
-        }
-        for h in [c1, s1, c4, s4, c7, s7, smine] {
+        for h in [c1, s1, c2, s2, c3, s3, c4, s4, smine, m1, m2] {
             sys::handle_close(h);
         }
         drop(l);
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SKT2: a listener waits for the bit and nothing else. With nothing waiting `try_accept` is `WouldBlock` and `accept_wait` is the bit (a wait on it times out
+/// and makes no call to the stack); a connection raises it and `accept` takes it; a connection arriving while the caller is not looking is still there. 300
+/// connections queued at once are each accepted exactly once, in turn (the remote ports are all distinct), and the bit is down at the end.
+pub fn a_listener_waits_for_the_bit_and_nothing_else() -> Outcome {
+    const N: usize = 300;
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        let l = net
+            .listen_stream_with(8101, N, 0, (4096, 4096), t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        ensure!(
+            matches!(l.try_accept(), Err(rt::net::NetError::WouldBlock)),
+            "nothing waits"
+        );
+        let (obj, mask) = l.accept_wait();
+        ensure!(
+            sys::object_wait(obj, mask, t(200)).status != 0,
+            "a wait on the bit times out with nothing waiting"
+        );
+        let mut peers = Vec::new();
+        for i in 0..N {
+            let p = net
+                .begin_connect([10, 0, 2, 15], 8101, 0, 4096, 4096, t(10_000))
+                .map_err(|e| detail(&alloc::format!("peer {i}: begin_connect {e:?}")))?;
+            peers.push(p);
+        }
+        for (i, p) in peers.iter().enumerate() {
+            p.finish_connect(t(30_000))
+                .map_err(|e| detail(&alloc::format!("peer {i}: finish_connect {e:?}")))?;
+        }
+        let mut seen = alloc::collections::BTreeSet::new();
+        let mut held = Vec::new();
+        for _ in 0..N {
+            let s = l.accept(t(10_000)).map_err(|_| msg_at(line!()))?;
+            let remote = s.remote().ok_or_else(|| msg_at(line!()))?;
+            ensure!(seen.insert(remote), "a connection was accepted twice");
+            held.push(s);
+        }
+        ensure_eq!(seen.len(), N, "every queued connection was accepted once");
+        ensure!(!l.is_waiting(), "the bit is down when the queue is empty");
+        ensure!(
+            matches!(l.try_accept(), Err(rt::net::NetError::WouldBlock)),
+            "and nothing more waits"
+        );
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SKT2 (OD442): an edge-triggered binding on the listener hears every arrival, also one that comes while the bit is already up: each arrival sets the bit again.
+pub fn an_edge_triggered_listener_hears_every_arrival() -> Outcome {
+    use proto::net as pn;
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        let l = net
+            .listen_stream(8111, 4, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let port = ok(sys::port_create(), "port_create")?.a1 as u64;
+        let b = sys::port_bind_flags(
+            port,
+            l.channel(),
+            pn::LISTENER_WAITING,
+            5,
+            rt::abi::port_flags::EDGE,
+        );
+        ensure_eq!(b.status, 0, "bind the listener's bit, edge-triggered");
+        ensure!(
+            sys::port_wait(port, t(200)).status != 0,
+            "nothing is reported with nothing waiting"
+        );
+        let mut peers = Vec::new();
+        for _ in 0..3 {
+            let p = net
+                .begin_connect([10, 0, 2, 15], 8111, 0, 0, 0, t(5000))
+                .map_err(|_| msg_at(line!()))?;
+            p.finish_connect(t(5000)).map_err(|_| msg_at(line!()))?;
+            // (the first arrival raises the bit; each later one finds it up and must still be heard)
+            ensure_eq!(
+                sys::port_wait(port, t(5000)).status,
+                0,
+                "an arrival is reported, whether or not the bit was up"
+            );
+            peers.push(p);
+        }
+        sys::handle_close(port);
         Ok(())
     })();
     f.close();
@@ -4061,207 +4091,6 @@ pub fn net_dropped_streams_give_their_reservations_back() -> Outcome {
             drop(l);
             drop(held);
         }
-        Ok(())
-    })();
-    f.close();
-    r
-}
-
-/// The notices a test skips on a listener's channel: what the stack says about the queue, not about an accept.
-fn queue_notice(m: &[u8]) -> bool {
-    use proto::net::{self as pn, EpEvent};
-    matches!(
-        pn::decode_ep_event(m),
-        Some(EpEvent::Notice {
-            code: pn::notice::ACCEPT_STARVED | pn::notice::QUEUED,
-            ..
-        })
-    )
-}
-
-/// The next message on `ch` that is not a queue notice (it waits for one, with the test's own deadline as the only backstop).
-fn next_answer(ch: u64) -> Result<Vec<u8>, Detail> {
-    loop {
-        let m = raw_message(ch)?;
-        if !queue_notice(&m) {
-            return Ok(m);
-        }
-    }
-}
-
-/// NLIM3: the `ROOM` flow. With the pool full a posted accept is refused NO_BUFFERS and nothing more is said while it is full; when room
-/// comes back the listener is told once (`ROOM`), by an event the waiting client is woken for (no tick, no poll); a post made then is
-/// served and the connection is accepted.
-pub fn net_listener_is_told_when_room_returns() -> Outcome {
-    use proto::net::{self as pn, EpEvent};
-    let Some(mut f) = start_full_small(SMALL_NETD_PAGES)? else {
-        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
-        return Ok(());
-    };
-    let r = (|| -> Outcome {
-        let t = |n: u64| sys::clock_get() + n;
-        let mut cfg = f.connect(b"net-config")?;
-        configure_static(&mut cfg)?;
-        let net = f.connect(b"net")?;
-        let filler = f.connect(b"net")?;
-        // a listener with no accept posted by the library
-        let l = net
-            .listen_stream(8110, 0, 0, t(3000))
-            .map_err(|_| msg_at(line!()))?;
-        let lch = l.channel();
-        // the pool is filled with endpoints until a client is refused
-        let mut held = Vec::new();
-        loop {
-            match filler.open_udp(0, 0, t(3000)) {
-                Ok(u) => held.push(u),
-                Err(e) => {
-                    ensure_eq!(e, Stack(pn::status::NO_BUFFERS), "the pool is full");
-                    break;
-                }
-            }
-            ensure!(held.len() <= 6000, "no limit was enforced");
-        }
-        // an accept is refused for want of memory, and the refusal is the answer to its cookie
-        let (c1, s1) = post_accept_by_hand(lch, 51)?;
-        match pn::decode_ep_event(&next_answer(lch)?) {
-            Some(EpEvent::Notice {
-                code: pn::notice::CONNECT_FAILED,
-                cookie: 51,
-                detail,
-            }) => ensure_eq!(
-                detail,
-                pn::status::NO_BUFFERS as u32,
-                "refused for the pool"
-            ),
-            _ => return Err(detail("a refused post is answered CONNECT_FAILED")),
-        }
-        for h in [c1, s1] {
-            sys::handle_close(h);
-        }
-        // while the pool is full nothing is said (no ROOM): the channel stays empty after the refusal was read
-        ensure!(
-            sys::object_signals(lch).a1 as u32 & sig::READABLE == 0,
-            "no ROOM while the pool is full"
-        );
-        // room returns: the clients' endpoints close, and the waiter is woken by the one event
-        held.clear();
-        let w = sys::object_wait(lch, sig::READABLE, t(10_000));
-        ensure_eq!(w.status, 0, "ROOM wakes the waiting listener");
-        match pn::decode_ep_event(&raw_message(lch)?) {
-            Some(EpEvent::Notice {
-                code: pn::notice::ROOM,
-                ..
-            }) => {}
-            _ => return Err(detail("the wake is the ROOM notice")),
-        }
-        // (told once: nothing else follows)
-        ensure!(
-            sys::object_wait(lch, sig::READABLE, t(300)).status != 0,
-            "told exactly once"
-        );
-        // the post made now is served: a peer's connection is accepted for its cookie
-        let (c2, s2) = post_accept_by_hand(lch, 52)?;
-        let peer = net
-            .begin_connect([10, 0, 2, 15], 8110, 0, 0, 0, t(5000))
-            .map_err(|_| msg_at(line!()))?;
-        peer.finish_connect(t(8000)).map_err(|_| msg_at(line!()))?;
-        match pn::decode_ep_event(&next_answer(lch)?) {
-            Some(EpEvent::ConnInfo {
-                code: pn::notice::ACCEPTED,
-                cookie: 52,
-                ..
-            }) => {}
-            _ => return Err(detail("the post after ROOM is accepted")),
-        }
-        for h in [c2, s2] {
-            sys::handle_close(h);
-        }
-        Ok(())
-    })();
-    f.close();
-    r
-}
-
-/// NLIM3: more connections queue than the listener's channel has room for notices (`QUEUED` is a datagram: dropped when the channel is
-/// full, and a full channel is readable already). The channel is given the least capacity a channel may have, and `N` connections are
-/// queued with the least buffers; every one of them is then accepted, in turn, each answer arriving although the channel was full of
-/// notices when its post was made, and the listener is still open at the end.
-pub fn net_queued_notices_never_crowd_out_an_answer() -> Outcome {
-    use proto::net::{self as pn, EpEvent};
-    // (the capacity floor holds on the order of a hundred of these notices: well over it is queued)
-    const N: usize = 300;
-    let Some(mut f) = start_full()? else {
-        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
-        return Ok(());
-    };
-    let r = (|| -> Outcome {
-        let t = |n: u64| sys::clock_get() + n;
-        let mut cfg = f.connect(b"net-config")?;
-        configure_static(&mut cfg)?;
-        let net = f.connect(b"net")?;
-        let l = net
-            .listen_stream_with(8111, N, 0, (4096, 4096), t(3000))
-            .map_err(|_| msg_at(line!()))?;
-        let lch = l.channel();
-        // the channel the notices go to is made as small as it may be: the first capacity the kernel takes, going up from one message
-        let mut cap = rt::abi::limits::MAX_MSG_BYTES as u64;
-        while sys::channel_set_capacity(lch, cap).status != 0 {
-            cap += 256;
-            ensure!(cap <= 212_992, "the channel takes a capacity");
-        }
-        let mut peers = Vec::new();
-        for i in 0..N {
-            let p = net
-                .begin_connect([10, 0, 2, 15], 8111, 0, 4096, 4096, t(10_000))
-                .map_err(|e| detail(&alloc::format!("peer {i}: begin_connect {e:?}")))?;
-            peers.push(p);
-        }
-        for (i, p) in peers.iter().enumerate() {
-            p.finish_connect(t(30_000))
-                .map_err(|e| detail(&alloc::format!("peer {i}: finish_connect {e:?}")))?;
-        }
-        // every queued connection is accepted: the first by the post the library made when it listened, the others by the posts made now
-        let mut seen = alloc::collections::BTreeSet::new();
-        for k in 0..N as u32 {
-            let cookie = 1000 + k;
-            let hs = if k == 0 {
-                None
-            } else {
-                let (cmine, ctheirs) = channel()?;
-                let pair = ok(sys::socket_create(), "socket_create")?;
-                let (smine, stheirs) = (pair.a1 as u64, pair.a2 as u64);
-                raw_request(
-                    lch,
-                    &pn::encode_accept(cookie, 4096, 4096),
-                    &[ctheirs, stheirs],
-                )?;
-                Some((cmine, smine))
-            };
-            match pn::decode_ep_event(&next_answer(lch)?) {
-                Some(EpEvent::ConnInfo {
-                    code: pn::notice::ACCEPTED,
-                    cookie: got,
-                    ..
-                }) => {
-                    ensure!(
-                        k == 0 || got == cookie,
-                        "the answer is for the post just made"
-                    );
-                    seen.insert(got);
-                }
-                _ => return Err(detail("every post is answered ACCEPTED")),
-            }
-            if let Some((c, s)) = hs {
-                for h in [c, s] {
-                    sys::handle_close(h);
-                }
-            }
-        }
-        ensure_eq!(seen.len(), N, "every queued connection was accepted");
-        ensure!(
-            sys::object_signals(lch).a1 as u32 & sig::PEER_CLOSED == 0,
-            "the listener was not closed by a held answer"
-        );
         Ok(())
     })();
     f.close();

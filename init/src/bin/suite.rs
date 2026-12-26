@@ -75893,7 +75893,7 @@ pub fn app_main() -> i32 {
             "net_udp_echo_through_hostfwd",
             net_tests::net_udp_echo_through_hostfwd,
         ),
-        ("net_stream_cookies", net_tests::net_stream_cookies),
+        ("net_accept_is_a_call_and_the_bit_says_when", net_tests::net_accept_is_a_call_and_the_bit_says_when),
         (
             "two_threads_and_two_handles_see_one_reset",
             net_tests::two_threads_and_two_handles_see_one_reset,
@@ -75940,12 +75940,12 @@ pub fn app_main() -> i32 {
             net_tests::a_blocking_read_that_sleeps_makes_no_port,
         ),
         (
-            "net_listener_is_told_when_room_returns",
-            net_tests::net_listener_is_told_when_room_returns,
+            "a_listener_waits_for_the_bit_and_nothing_else",
+            net_tests::a_listener_waits_for_the_bit_and_nothing_else,
         ),
         (
-            "net_queued_notices_never_crowd_out_an_answer",
-            net_tests::net_queued_notices_never_crowd_out_an_answer,
+            "an_edge_triggered_listener_hears_every_arrival",
+            net_tests::an_edge_triggered_listener_hears_every_arrival,
         ),
         (
             "net_static_config_and_ping_the_gateway",
@@ -77013,6 +77013,8 @@ pub fn app_main() -> i32 {
                 "a_stack_that_dies_resets_every_connection",
                 "a_blocking_read_that_sleeps_makes_no_port",
                 "a_fin_raised_after_the_shutdown_is_taken_for_a_reset",
+                "a_listener_waits_for_the_bit_and_nothing_else",
+                "an_edge_triggered_listener_hears_every_arrival",
                 "a_lingering_close_after_a_clean_finish_does_not_wait",
                 "a_reset_after_the_fin_leaves_the_bytes_and_then_the_reset",
                 "a_signal_ends_a_blocked_recv_accept_and_connect_with_eintr",

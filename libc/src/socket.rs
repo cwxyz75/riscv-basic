@@ -586,7 +586,7 @@ pub extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
         return fail(EDESTADDRREQ);
     };
     // Linux: a backlog of 0 or less is 1, and a larger one than `net.core.somaxconn` is clamped to it. The connections wait in the
-    // stack's accept queue; one accept is posted, and each `accept` posts the next.
+    // stack's accept queue, and `accept` is a call that takes one.
     let n = (backlog.max(1) as usize).min(proto::net::limits::SOMAXCONN as usize);
     let made = with_net(|net| {
         net.listen_stream_with(
@@ -1501,7 +1501,7 @@ pub fn sock_fcntl(sock: &SockRef, cmd: c_int, arg: c_int) -> c_int {
 /// What `poll` and epoll are told of a socket, asked for `want`, and what to watch. It takes neither half's lock, so that no call in
 /// progress holds it up (LSC4).
 pub fn look(sock: &SockObj, want: i16, edge: bool) -> Result<Look, c_int> {
-    let mut local = Local {
+    let local = Local {
         shut_rd: sock.shut_rd.load(Ordering::Relaxed),
         shut_wr: sock.shut_wr.load(Ordering::Relaxed),
         ..Local::default()
@@ -1535,8 +1535,7 @@ pub fn look(sock: &SockObj, want: i16, edge: bool) -> Result<Look, c_int> {
             };
         }
         Some(Ep::Listener(l)) => {
-            // (with no accept posted a queued connection says nothing: the listener is readable, and `accept` posts or says why it cannot)
-            local.pending = l.needs_post();
+            // (the stack's bit on the listener's channel says that a connection waits)
             out = of(Kind::Listener, l.channel(), local);
         }
         Some(Ep::Udp(u)) => {
