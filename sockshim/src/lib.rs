@@ -320,9 +320,9 @@ pub enum Kind {
 }
 
 /// The user bit a `socketpair`'s end sets on its **peer's** end with `object_signal_peer` when `shutdown(SHUT_RD)` is made on it (SKT4, OD401 (2)): the peer's writes then
-/// fail with `EPIPE` (and `SIGPIPE`), as Linux's do, and its `poll` says `POLLOUT` (a write does not wait: it fails). A level; the peer's holders all see it. Bit 24 is
-/// `abi::signals::USER_MASK`'s lowest; no other user bit is set on a `Kind::Duplex` end of a pair.
-pub const PEER_SHUT_RD: u32 = 1 << 24;
+/// fail with `EPIPE` (and `SIGPIPE`), as Linux's do, and its `poll` says `POLLOUT` (a write does not wait: it fails). A level; the peer's holders all see it. Bit 29 is a user bit
+/// (`abi::signals::USER_MASK`) that `proto::net`'s stream bits (24 to 28) do not use; no other user bit is set on a `Kind::Duplex` end of a pair.
+pub const PEER_SHUT_RD: u32 = 1 << 29;
 
 /// What the library knows that no signal says.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
