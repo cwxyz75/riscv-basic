@@ -785,12 +785,12 @@ pub mod sys {
         )
     }
     /// `object_wait` of a stream socket end whose READABLE means **at least `bytes` queued** for this wait alone (D32, ABI 41.2; `deadline` in milliseconds as `object_wait`'s):
-    /// the end's low-water mark is neither read nor written. `mask` must name READABLE.
-    pub fn object_wait_bytes(h: u64, mask: u32, bytes: u32, deadline: u64) -> Ret {
-        object_wait_bytes_ns(h, mask, bytes, deadline_ns(deadline))
+    /// the end's low-water mark is neither read nor written. `mask` must name READABLE. `flags`: 0 or `abi::wait_flags::CAPPED` (the count is `min(bytes, the end's mark)`).
+    pub fn object_wait_bytes(h: u64, mask: u32, bytes: u32, flags: u64, deadline: u64) -> Ret {
+        object_wait_bytes_ns(h, mask, bytes, flags, deadline_ns(deadline))
     }
     /// `object_wait_bytes` with the deadline in nanoseconds.
-    pub fn object_wait_bytes_ns(h: u64, mask: u32, bytes: u32, deadline: u64) -> Ret {
+    pub fn object_wait_bytes_ns(h: u64, mask: u32, bytes: u32, flags: u64, deadline: u64) -> Ret {
         syscall(
             OBJECT_WAIT_BYTES,
             [
@@ -798,7 +798,7 @@ pub mod sys {
                 mask as usize,
                 deadline as usize,
                 bytes as usize,
-                0,
+                flags as usize,
                 0,
             ],
         )

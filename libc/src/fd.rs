@@ -1581,12 +1581,7 @@ pub fn pair_recvv(
     drop(s); // (as in `read`)
     if let Some(side) = side {
         return Some(crate::unixrights::read_into(
-            &side,
-            h,
-            iov,
-            peek,
-            waitall && !peek,
-            gate,
+            &side, h, iov, peek, waitall, gate,
         ));
     }
     Some(read_streamv(h, iov, peek, waitall, gate, true))

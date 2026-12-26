@@ -446,13 +446,13 @@ fn oneshot_bindings_deliver_once_until_rearmed() {
             .0,
         1
     );
-    // errors: unknown key, unknown flag bits (4: ONESHOT and EDGE are 1 and 2)
+    // errors: unknown key, unknown flag bits (16: ONESHOT, EDGE, BYTES and CAPPED are 1, 2, 4 and 8)
     assert_eq!(
         port_rearm_in(&mut reg.cx(), &t, port, 77, &mut jobs),
         Err(Status::InvalidArgs)
     );
     assert_eq!(
-        port_bind_flags_in(&mut reg.cx(), &t, port, e, u64::from(m), 3, 4, &mut jobs),
+        port_bind_flags_in(&mut reg.cx(), &t, port, e, u64::from(m), 3, 16, &mut jobs),
         Err(Status::InvalidArgs)
     );
 }

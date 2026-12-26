@@ -529,7 +529,7 @@ pub fn wait_any(items: &[(u64, u32)], deadline: u64, restart: bool) -> Wait {
 
 /// [`wait_any`], where item `i` waits for READABLE as **`bytes[i]` queued bytes** (D32; 0 or past the end of `bytes`: the object's own READABLE). The count is carried by the
 /// wait (`object_wait_bytes`, or the port binding the wait makes), never written to the object, so a thread that is killed or leaves by `siglongjmp` in the wait leaves nothing.
-pub fn wait_any_bytes(items: &[(u64, u32)], bytes: &[u32], deadline: u64, restart: bool) -> Wait {
+pub fn wait_any_bytes(items: &[(u64, u32)], bytes: &[u64], deadline: u64, restart: bool) -> Wait {
     wait_from(None, items, bytes, deadline, restart)
 }
 
@@ -542,7 +542,7 @@ pub fn wait_change(seen: u64, deadline: u64, restart: bool) -> Wait {
 fn wait_from(
     change: Option<u64>,
     items: &[(u64, u32)],
-    bytes: &[u32],
+    bytes: &[u64],
     deadline: u64,
     restart: bool,
 ) -> Wait {
@@ -603,11 +603,16 @@ fn wait_from(
 }
 
 /// Sleep on one object: `None` to look again (the deadline passed, or the sleep was interrupted).
-fn sleep_on(h: u64, mask: u32, bytes: u32, until: u64) -> Option<Wait> {
-    let r = if bytes == 0 {
+fn sleep_on(h: u64, mask: u32, need: u64, until: u64) -> Option<Wait> {
+    let r = if need == 0 {
         sys::object_wait(h, mask, until)
     } else {
-        sys::object_wait_bytes(h, mask, bytes, until)
+        let flags = if need & waitcore::CAPPED != 0 {
+            rt::abi::wait_flags::CAPPED
+        } else {
+            0
+        };
+        sys::object_wait_bytes(h, mask, need as u32, flags, until)
     };
     match r.status() {
         Some(Status::TimedOut | Status::Interrupted) => None,
@@ -681,7 +686,7 @@ fn pair_wait(
     h: u64,
     gate: &crate::descflags::Gate,
     deadline: u64,
-    bytes: u32,
+    bytes: u64,
 ) -> Result<(), c_int> {
     let own = (h, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED);
     let w = match gate.shut_rd_binding() {
@@ -732,7 +737,6 @@ pub fn stream_readv(
     let mut late: Option<c_int> = None;
     if pair {
         if let Err(e) = crate::lowat::wait_queued(
-            h,
             total,
             peek && waitall,
             &mut || gate.flags() & NONBLOCK == 0,
@@ -760,7 +764,6 @@ pub fn stream_readv(
                 // (T410: the wait of a read that found nothing is for what this call needs, not for the end's whole mark)
                 if pair {
                     match crate::lowat::wait_queued(
-                        h,
                         total,
                         peek && waitall,
                         &mut || true,

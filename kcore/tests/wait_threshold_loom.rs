@@ -1,12 +1,14 @@
-//! D32: two waiters with **different byte counts** on one socket end, while two writers send and one of them sets the end's low-water mark, under loom and shuttle. The real
-//! `kcore` registry (observers, the stored word and fill, `socket_write_in`, `socket_set_watermark`) sits under one mutex, the object lock; a condition variable stands for the
-//! scheduler. Waiter A waits for 100 bytes, waiter B for 300 (`ObsKind::Count`); writer 1 sends 150, writer 2 sets the mark to 250 and sends 150. Each waiter does what
-//! `object_wait_bytes` does: look at the object's state as its own count sees it, register in the same section, sleep, and look again when told.
+//! D32: two waiters with **different byte counts** on one socket end, one of them **capped at the end's mark**, while two writers send and one of them sets the end's low-water mark,
+//! under loom and shuttle. The real `kcore` registry (observers, the stored word and fill, `socket_write_in`, `socket_set_watermark`) sits under one mutex, the object lock; a
+//! condition variable stands for the scheduler. Waiter A waits for 300 bytes, waiter B for 1000 capped at the mark (`ObsKind::Count`, `CAPPED`: the threshold is `min(1000, mark)`
+//! as the mark stands, 1 until it is set); writer 1 sends 150, writer 2 sets the mark to 250 and sends 150. Each waiter does what `object_wait_bytes` does: look at the object's
+//! state as its own count sees it, register in the same section, sleep, and look again when told.
 //!
 //! **Whatever the interleaving: both are told (no thread is left asleep: the checkers find a state where every thread sleeps), neither is told before its own count is queued
-//! (a wake with 299 queued is a spurious wake of B), and the end's mark is 250 at the end whatever the waits did.**
+//! (a wake of A with 299 queued, or of B with fewer than `min(1000, mark)`, is a spurious wake, judged in the section that woke it), and the end's mark is 250 at the end
+//! whatever the waits did.**
 //!
-//! Negative control (must FAIL): feature `fault-wait-threshold-strict` (a count must be *passed*, not reached: with exactly 300 bytes sent, B sleeps for ever).
+//! Negative control (must FAIL): feature `fault-wait-threshold-strict` (a count must be *passed*, not reached: with exactly 300 bytes sent, A sleeps for ever).
 //!
 //!   RUSTFLAGS="--cfg loom"    cargo test -p kcore --release --test wait_threshold_loom --target-dir target/loom
 //!   RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test wait_threshold_loom --target-dir target/shuttle
@@ -45,12 +47,28 @@ struct World {
     told: Condvar,
 }
 
-const COUNTS: [usize; 2] = [100, 300];
+/// Waiter A: 300 bytes. Waiter B: 1000 bytes **capped at the end's mark** (`CAPPED`): its threshold is `min(1000, mark)`, the mark as it stands (1 until the mark thread sets 250).
+const COUNTS: [u64; 2] = [300, 1000 | kcore::object::CAPPED];
 
 /// What a thread of the walk is told of the step it took: the threads its section woke, delivered after it, as the kernel's commit does.
 fn deliver(w: &World, g: &mut Objects) {
     let n = g.reg.cx().take_notify();
+    let queued = ipc::socket_info(&g.reg.reg, g.reader).unwrap().queued as usize;
+    let mark = ipc::socket_info(&g.reg.reg, g.reader).unwrap().watermark as usize;
     for &t in n.threads.iter() {
+        // (the section that woke it is this one, under the same lock: its own count, capped at the mark as it stands, is queued; a wake below it is a spurious wake)
+        let need = COUNTS[t as usize - 1];
+        let min = need as u32 as usize;
+        let eff = if need & kcore::object::CAPPED != 0 {
+            min.min(mark)
+        } else {
+            min
+        };
+        assert!(
+            queued >= eff,
+            "thread {t} (count {min}, capped {}) was woken with {queued} queued, mark {mark}",
+            need & kcore::object::CAPPED != 0
+        );
         g.woken[t as usize - 1] = true;
     }
     g.reg.cx().recycle_notify(n);
@@ -68,7 +86,7 @@ fn waiter(w: Arc<World>, i: usize) {
     let mut g = w.objs.lock().unwrap();
     loop {
         // the look at the object as this waiter's own count sees it, and the registration, in one section (PK1)
-        let seen = ipc::signals_of_min(&g.reg.reg, &g.table, g.h[1], n as u32).unwrap();
+        let seen = ipc::signals_of_min(&g.reg.reg, &g.table, g.h[1], n).unwrap();
         if seen & READABLE != 0 {
             break;
         }
@@ -80,7 +98,7 @@ fn waiter(w: Arc<World>, i: usize) {
         assert!(g
             .reg
             .cx()
-            .obs_register(tid, obj, ObsKind::Count(READABLE, n as u32), via)
+            .obs_register(tid, obj, ObsKind::Count(READABLE, n), via)
             .unwrap());
         // (the lock is let go: the thread sleeps until a section names it)
         while !g.woken[i] {
@@ -88,11 +106,6 @@ fn waiter(w: Arc<World>, i: usize) {
         }
         g.woken[i] = false;
         // told: its own count is queued (a wake below it is a spurious wake)
-        let queued = ipc::socket_info(&g.reg.reg, g.reader).unwrap().queued as usize;
-        assert!(
-            queued >= n,
-            "waiter {i} (count {n}) was woken with {queued} queued"
-        );
     }
 }
 

@@ -691,8 +691,8 @@ impl Gen {
                     obj,
                     (self.next_u64() & 0xff00_001f) | 1, // any non-empty subset of the signals a port can watch (and a few it cannot)
                     self.below(8),
-                    // (the flags: ONESHOT, EDGE and, D32, BYTES, with the byte count in the sixth word: none, one, a few pages, the largest, one past it and a wild one)
-                    self.below(8),
+                    // (the flags: ONESHOT, EDGE and, D32, BYTES and CAPPED, with the byte count in the sixth word: none, one, a few pages, the largest, one past it and a wild one)
+                    self.below(16),
                     [
                         0,
                         1,

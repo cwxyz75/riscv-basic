@@ -80,6 +80,18 @@ impl World {
     }
 }
 
+const CAPPED: u64 = kcore::object::CAPPED;
+
+/// Does a waiter with the count `need` (the count in the low 32 bits, `CAPPED` to cap it at the end's `mark`) hold: its threshold is `min(n, mark)` if capped.
+fn want(need: u64, queued: usize, ended: bool, mark: usize) -> bool {
+    let n = (need as u32) as usize;
+    ready(
+        queued,
+        ended,
+        if need & CAPPED != 0 { n.min(mark) } else { n },
+    )
+}
+
 /// What a waiter with the count `n` is told for the reader `e`: bytes queued and a count met, or the stream ended with something queued.
 fn ready(queued: usize, ended: bool, n: usize) -> bool {
     queued > 0 && (queued >= n || ended)
@@ -95,8 +107,8 @@ fn each_waiter_is_woken_at_its_own_count() {
         let mut mark = [1usize; 2];
         let mut shut = [false; 2];
         let mut closed = [false; 2];
-        // thread -> (end, count: 0 is a waiter with none, which follows the end's mark)
-        let mut blocked: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
+        // thread -> (end, the count with `CAPPED` or not: 0 is a waiter with none, which follows the end's mark)
+        let mut blocked: BTreeMap<u64, (usize, u64)> = BTreeMap::new();
         for step in 0..STEPS {
             let e = (rng.next() % 2) as usize;
             let o = 1 - e;
@@ -128,12 +140,18 @@ fn each_waiter_is_woken_at_its_own_count() {
                 }
                 // a thread waits on a reader's end: with a count of its own, or with none
                 _ if !closed[e] => {
-                    let n = [0usize, 1, 2, 10, 100, 250, 1000, 5000][(rng.next() % 8) as usize];
+                    let n = [0u64, 1, 2, 10, 100, 250, 1000, 5000][(rng.next() % 8) as usize];
+                    // (half of the counts are capped at the end's mark: `min(n, mark)`, a kernel's judgement of the mark as it stands)
+                    let n = if n > 0 && rng.next().is_multiple_of(2) {
+                        n | CAPPED
+                    } else {
+                        n
+                    };
                     let ended = closed[o] || shut[o];
                     let holds = if n == 0 {
                         w.word(e) & READABLE != 0
                     } else {
-                        ready(queued[e], ended, n)
+                        want(n, queued[e], ended, mark[e])
                     };
                     let free = (1..=6u64).find(|t| !blocked.contains_key(t));
                     if let (false, Some(tid)) = (holds, free) {
@@ -141,7 +159,7 @@ fn each_waiter_is_woken_at_its_own_count() {
                         let kind = if n == 0 {
                             ObsKind::Mask(READABLE)
                         } else {
-                            ObsKind::Count(READABLE, n as u32)
+                            ObsKind::Count(READABLE, n)
                         };
                         let via = w.via(e);
                         let obj = w.obj(e);
@@ -168,7 +186,7 @@ fn each_waiter_is_woken_at_its_own_count() {
                             || ended
                             || w.word(we) & signals::PEER_CLOSED != 0
                     } else {
-                        ready(queued[we], ended, n)
+                        want(n, queued[we], ended, mark[we])
                     };
                     assert!(
                         ok,
@@ -191,7 +209,7 @@ fn each_waiter_is_woken_at_its_own_count() {
                 let holds = if n == 0 {
                     w.word(we) & READABLE != 0
                 } else {
-                    ready(queued[we], ended, n)
+                    want(n, queued[we], ended, mark[we])
                 };
                 assert!(
                     !holds,
@@ -247,8 +265,13 @@ fn a_binding_with_a_count_is_ready_as_its_own_predicate_says() {
                             abi::port_flags::BYTES
                         } else {
                             0
+                        }
+                        | if bytes & CAPPED != 0 {
+                            abi::port_flags::CAPPED
+                        } else {
+                            0
                         },
-                    bytes,
+                    bytes & 0xffff_ffff,
                 ),
                 &mut Jobs::new(),
             )
@@ -257,6 +280,12 @@ fn a_binding_with_a_count_is_ready_as_its_own_predicate_says() {
         bind(&mut w, 2, 0, n2).unwrap();
         bind(&mut w, 3, abi::port_flags::EDGE, n3).unwrap();
         bind(&mut w, 4, abi::port_flags::ONESHOT, n4).unwrap();
+        // (capped at the end's mark: a level one, key 5, and an EDGE one, key 6)
+        let n5 = [2u64, 30, 400][(rng.next() % 3) as usize];
+        let n6 = [2u64, 30, 400][(rng.next() % 3) as usize];
+        bind(&mut w, 5, 0, n5 | CAPPED).unwrap();
+        bind(&mut w, 6, abi::port_flags::EDGE, n6 | CAPPED).unwrap();
+        let mut edge6 = false;
         let mut queued = 0usize;
         let mut mark = 1usize;
         let mut shut = false;
@@ -265,6 +294,7 @@ fn a_binding_with_a_count_is_ready_as_its_own_predicate_says() {
         for step in 0..STEPS {
             let what = format!("seed {seed} step {step}");
             let was3 = ready(queued, shut, n3 as usize);
+            let was6 = want(n6 | CAPPED, queued, shut, mark);
             let mut wrote = false;
             // (a read that took bytes claims the queue and commits it: READABLE falls and rises again, so what is left is asserted again, as it is for a binding with no count)
             let mut took = false;
@@ -302,6 +332,10 @@ fn a_binding_with_a_count_is_ready_as_its_own_predicate_says() {
             if now3 && (wrote || took || !was3) {
                 edge_pending = true;
             }
+            let now6 = want(n6 | CAPPED, queued, shut, mark);
+            if now6 && (wrote || took || !was6) {
+                edge6 = true;
+            }
             // what the port reports now (a level binding is reported each poll, so the poll's list is made of distinct keys)
             let got: Vec<(u64, u32)> =
                 ipc::port_poll_many(&mut w.reg.cx(), &w.t, port, 16).unwrap();
@@ -323,6 +357,16 @@ fn a_binding_with_a_count_is_ready_as_its_own_predicate_says() {
                 edge_pending,
                 "{what}: edge count {n3} ({queued} queued)"
             );
+            assert_eq!(
+                keys.contains(&5),
+                want(n5 | CAPPED, queued, shut, mark),
+                "{what}: capped count {n5} at mark {mark} ({queued} queued)"
+            );
+            assert_eq!(
+                keys.contains(&6),
+                edge6,
+                "{what}: capped edge count {n6} at mark {mark} ({queued} queued)"
+            );
             let want4 = one_armed && ready(queued, shut, n4 as usize);
             assert_eq!(
                 keys.contains(&4),
@@ -335,6 +379,9 @@ fn a_binding_with_a_count_is_ready_as_its_own_predicate_says() {
                     0,
                     "{what}: key {k} observed {observed:#x}"
                 );
+            }
+            if keys.contains(&6) {
+                edge6 = false;
             }
             if keys.contains(&3) {
                 edge_pending = false;
@@ -405,7 +452,7 @@ fn a_count_is_checked_and_a_stray_sixth_word_is_not_read() {
         "a channel"
     );
     assert_eq!(
-        bind(&mut w, r, READABLE, 1, 8 | b, 4),
+        bind(&mut w, r, READABLE, 1, 16 | b, 4),
         Err(Status::InvalidArgs),
         "an unknown flag"
     );
@@ -413,6 +460,17 @@ fn a_count_is_checked_and_a_stray_sixth_word_is_not_read() {
     assert_eq!(bind(&mut w, r, READABLE, 1, 0, 0xdead_beef_dead), Ok(()));
     assert_eq!(bind(&mut w, r, READABLE, 2, b, u64::from(u32::MAX)), Ok(()));
     assert_eq!(w.reported_mark(1), 1);
+    // the cap is a property of a count
+    assert_eq!(
+        bind(&mut w, r, READABLE, 3, abi::port_flags::CAPPED, 0),
+        Err(Status::InvalidArgs),
+        "CAPPED without BYTES"
+    );
+    assert_eq!(
+        bind(&mut w, r, READABLE, 3, abi::port_flags::CAPPED, 7),
+        Err(Status::InvalidArgs),
+        "CAPPED with a stray count and no BYTES"
+    );
     // the largest count is met only by the end of the stream
     w.write(0, 10).unwrap();
     let keys = |w: &mut World| -> Vec<u64> {
@@ -448,6 +506,7 @@ fn two_waiters_with_different_counts_are_woken_one_at_a_time() {
         (1u64, ObsKind::Count(READABLE, 3)),
         (2, ObsKind::Count(READABLE, 8)),
         (3, ObsKind::Mask(READABLE)),
+        (4, ObsKind::Count(READABLE, 8 | CAPPED)),
     ] {
         w.reg.cx().obs_admit(tid).unwrap();
         let obj = w.obj(1);
@@ -471,8 +530,8 @@ fn two_waiters_with_different_counts_are_woken_one_at_a_time() {
     w.write(0, 1).unwrap();
     assert_eq!(
         woken(&mut w),
-        vec![3],
-        "4 bytes: the waiter with no count follows the mark"
+        vec![3, 4],
+        "4 bytes: the waiter with no count follows the mark, and a count of 8 capped at the mark is the mark's"
     );
     w.write(0, 4).unwrap();
     assert_eq!(woken(&mut w), vec![2], "8 bytes: the count of 8");
@@ -541,4 +600,43 @@ fn a_count_above_what_the_queue_holds_is_met_when_the_writer_is_stuck() {
         "the stuck writer meets the count of the binding"
     );
     assert_eq!(w.reported_mark(1), 1);
+}
+
+/// A capped count follows the end's mark as it stands: a mark lowered to what is queued ends the wait, and a mark above the count leaves the count alone.
+#[test]
+fn a_capped_count_is_judged_against_the_mark_as_it_stands() {
+    let mut w = World::new();
+    w.mark(1, 100);
+    let v = w.via(1);
+    let obj = w.obj(1);
+    for (tid, n) in [(1u64, 50u64), (2, 8)] {
+        w.reg.cx().obs_admit(tid).unwrap();
+        assert!(w
+            .reg
+            .cx()
+            .obs_register(tid, obj, ObsKind::Count(READABLE, n | CAPPED), v)
+            .unwrap());
+    }
+    let woken = |w: &mut World| {
+        let note = w.reg.cx().take_notify();
+        let mut t: Vec<u64> = note.threads.iter().copied().collect();
+        w.reg.cx().recycle_notify(note);
+        t.sort_unstable();
+        t
+    };
+    w.write(0, 7).unwrap();
+    assert_eq!(
+        woken(&mut w),
+        Vec::<u64>::new(),
+        "7 queued, mark 100: neither count (50, 8) is met"
+    );
+    w.write(0, 1).unwrap();
+    assert_eq!(woken(&mut w), vec![2], "8 queued: min(8, 100) = 8");
+    w.mark(1, 8);
+    assert_eq!(
+        woken(&mut w),
+        vec![1],
+        "the mark lowered to 8: min(50, 8) = 8 is queued"
+    );
+    assert_eq!(w.reported_mark(1), 8);
 }

@@ -347,6 +347,53 @@ pub(crate) fn recv(
     }
     let deadline = gate.rcv_deadline();
     let mut done = 0usize;
+    // (T410, D32: one wait of the reader for READABLE as the count it is given (the socket's own signals, and the side channel's: a message may be all that wakes it), the count
+    // the wait's own and the end's mark written by no one. The count is `len` capped by the kernel at the end's mark, or the whole `len` for `MSG_PEEK | MSG_WAITALL`)
+    let wait_for = |need: u64| -> Result<(), c_int> {
+        // (a call that finds its bytes pays one probe of the socket alone, a poll of its own count (deadline 0), not the wait of the whole set: a read of a pipe takes one call)
+        if need != 0 {
+            let flags = if need & waitcore::CAPPED != 0 {
+                rt::abi::wait_flags::CAPPED
+            } else {
+                0
+            };
+            let r = rt::sys::object_wait_bytes(
+                sock,
+                sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED,
+                need as u32,
+                flags,
+                0,
+            );
+            if r.status() == Some(Status::Ok) {
+                return Ok(());
+            }
+        }
+        let own = (sock, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED);
+        let sidew = (side_ref.h, sg::READABLE);
+        let mut items: Vec<(u64, u32)> = alloc::vec![own, sidew];
+        items.extend(gate.shut_rd_binding());
+        match crate::sig::wait_any_bytes(&items, &[need], deadline, deadline == u64::MAX) {
+            crate::sig::Wait::Interrupted => Err(EINTR),
+            crate::sig::Wait::NoRoom => Err(ENOMEM),
+            crate::sig::Wait::Timeout => Err(EAGAIN),
+            crate::sig::Wait::Ready(_) => Ok(()),
+        }
+    };
+    // (a blocking call takes nothing before `min(SO_RCVLOWAT, len)` bytes are queued, or the stream has ended; with `MSG_PEEK | MSG_WAITALL` it waits for all of `len`. A wait that
+    // ends in an error with bytes queued below the mark still takes them, as Linux's does: the error is told only if the read finds nothing)
+    // (a shared description's flags cost an `object_signals`: asked only once a call has met `Block`, as a pipe's read does (DSC3); a SHUT_RD already set ends the single wait at once)
+    let mut late: Option<c_int> = None;
+    if !gate.local_flags().is_some_and(|f| f & SHUT_RD != 0) {
+        late = crate::lowat::wait_queued_first(
+            total,
+            peek && waitall,
+            &mut || {
+                gate.local_flags().unwrap_or_else(|| gate.flags()) & crate::descflags::NONBLOCK == 0
+            },
+            &mut |n| wait_for(n),
+        )
+        .err();
+    }
     loop {
         // (the description was closed under the call: there is nothing to read)
         let Some(side) = side_ref.side.upgrade() else {
@@ -386,23 +433,24 @@ pub(crate) fn recv(
                 if flags & crate::descflags::NONBLOCK != 0 {
                     return if done > 0 { Ok(done) } else { Err(EAGAIN) };
                 }
-                // (the socket's own signals, and the side channel's: a message may be all that wakes it)
-                let own = (sock, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED);
-                let sidew = (side_ref.h, sg::READABLE);
-                let mut items: Vec<(u64, u32)> = alloc::vec![own, sidew];
-                items.extend(gate.shut_rd_binding());
-                let w = crate::sig::wait_any(&items, deadline, deadline == u64::MAX);
-                match w {
-                    crate::sig::Wait::Interrupted => {
-                        return if done > 0 { Ok(done) } else { Err(EINTR) }
-                    }
-                    crate::sig::Wait::NoRoom => {
-                        return if done > 0 { Ok(done) } else { Err(ENOMEM) }
-                    }
-                    crate::sig::Wait::Timeout => {
-                        return if done > 0 { Ok(done) } else { Err(EAGAIN) }
-                    }
-                    crate::sig::Wait::Ready(_) => {}
+                if let Some(e) = late {
+                    return if done > 0 { Ok(done) } else { Err(e) };
+                }
+                // (the wait is for what this call still needs, `total - done`, not for the end's whole mark: a `MSG_WAITALL` that has read part of it must hear the last bytes)
+                let waited = match crate::lowat::wait_queued(
+                    total - done,
+                    peek && waitall,
+                    &mut || true,
+                    &mut |n| wait_for(n),
+                ) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => wait_for(0),
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = waited {
+                    // (bytes queued below the count are still taken, as Linux's loop does: look once more, and the error is told only if the read finds nothing)
+                    late = Some(e);
+                    continue;
                 }
             }
             Ok(Got::BlockSide) => {
@@ -473,15 +521,7 @@ pub(crate) fn recvmsg(fd: c_int, iov: &[[u64; 2]], flags: c_int) -> Option<(isiz
     // (as in `read`: a blocked receive holds the handles and the description's own state, not the descriptor)
     drop(s);
     let mut got = Received::default();
-    let r = match recv(
-        &side,
-        sock,
-        iov,
-        fl.peek,
-        fl.waitall && !fl.peek,
-        gate,
-        &mut got,
-    ) {
+    let r = match recv(&side, sock, iov, fl.peek, fl.waitall, gate, &mut got) {
         Ok(n) => n as isize,
         Err(e) => {
             errno::set(e);
