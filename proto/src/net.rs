@@ -590,6 +590,8 @@ pub mod ep {
     pub const QUERY: u8 = 20;
     /// Raise `bits::DRAINED` on the client's socket once the peer has acknowledged every byte the socket holds (SKT1). Nothing is shut down.
     pub const WATCH_DRAIN: u8 = 21;
+    /// A call on a UDP endpoint's channel (SKT5): connect to one address and port, or disconnect (`AF_UNSPEC`). Answered at once.
+    pub const CONNECT_UDP: u8 = 22;
     /// Stack to client.
     pub const RECV: u8 = 0x81;
     pub const ECHO_REPLY: u8 = 0x82;
@@ -697,6 +699,11 @@ pub enum EpRequest<'a> {
     Query {
         take_error: bool,
     },
+    /// A call on a UDP endpoint: connect it to `peer`, or (`None`, `AF_UNSPEC`) disconnect it (NET-SPEC 7.2 as amended on 2026-12-20). The stack then drops
+    /// other senders' datagrams. Answered at once (`BAD_REQUEST` from an echo endpoint; on a stream endpoint it is a protocol violation).
+    ConnectUdp {
+        peer: Option<([u8; 4], u16)>,
+    },
     /// Raise `bits::DRAINED` once every byte the socket holds has been acknowledged; nothing is shut down. A call, answered `OK` after the stack has cleared a `DRAINED` left by an earlier watch.
     WatchDrain,
     /// A call on a listener's channel, with two handles: the stack's halves of a fresh endpoint channel and a fresh socket pair, which the caller made (and
@@ -765,6 +772,26 @@ pub fn encode_set_option(option: u16, value: u32) -> Vec<u8> {
 pub fn encode_query(take_error: bool) -> Vec<u8> {
     let mut b = alloc::vec![ep::QUERY, 0, 0, 0];
     b.extend_from_slice(&u32::from(take_error).to_le_bytes());
+    b
+}
+
+/// The user bit the stack sets on a **connected UDP endpoint's channel** (the client's end) when a port unreachable arrives for it (SKT5, NET-SPEC 7.2): the
+/// endpoint's pending error is `CONN_REFUSED`. A level: the stack lowers it when `Query` takes the error, as Linux clears `POLLERR` once `SO_ERROR` is read
+/// (OD442 (3)). `poll` gives it as `POLLERR`.
+pub mod udp_bits {
+    pub const ERROR: u32 = 1 << 24;
+}
+
+/// `ConnectUdp`: `op u8 | pad[3] | addr u32 | port u16 | flags u16` (12 bytes). `flags` bit 0 disconnects (`addr` and `port` are then 0).
+pub fn encode_connect_udp(peer: Option<([u8; 4], u16)>) -> Vec<u8> {
+    let mut b = alloc::vec![ep::CONNECT_UDP, 0, 0, 0];
+    let ((addr, port), flags) = match peer {
+        Some(p) => (p, 0u16),
+        None => (([0; 4], 0), 1),
+    };
+    b.extend_from_slice(&addr);
+    b.extend_from_slice(&port.to_le_bytes());
+    b.extend_from_slice(&flags.to_le_bytes());
     b
 }
 
@@ -926,6 +953,16 @@ pub fn decode_ep_request(b: &[u8]) -> Option<EpRequest<'_>> {
             take_error: rd_u32(b, 4)? == 1,
         }),
         ep::WATCH_DRAIN if b.len() == 4 => Some(EpRequest::WatchDrain),
+        ep::CONNECT_UDP if b.len() == 12 => {
+            let (addr, port): ([u8; 4], u16) = (b.get(4..8)?.try_into().ok()?, rd_u16(b, 8)?);
+            match rd_u16(b, 10)? {
+                0 => Some(EpRequest::ConnectUdp {
+                    peer: Some((addr, port)),
+                }),
+                1 if (addr, port) == ([0; 4], 0) => Some(EpRequest::ConnectUdp { peer: None }),
+                _ => None,
+            }
+        }
         ep::SET_OPTION if b.len() == 12 && b[6..8] == [0, 0] => Some(EpRequest::SetOption {
             option: rd_u16(b, 4)?,
             value: rd_u32(b, 8)?,
@@ -935,6 +972,46 @@ pub fn decode_ep_request(b: &[u8]) -> Option<EpRequest<'_>> {
             rcv_buf: rd_u32(b, 8)?,
         }),
         _ => None,
+    }
+}
+
+/// What a datagram receive got out of one message of the endpoint channel (NET-SPEC 7.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taken {
+    /// A datagram: its payload is in the caller's buffer, as much as fitted; `len` is the real length (`MSG_TRUNC`).
+    Datagram {
+        dropped: u32,
+        src: [u8; 4],
+        port: u16,
+        len: usize,
+    },
+    /// A notice, which a receive passes over.
+    Notice,
+    /// Not a message of the stack's.
+    Garbled,
+}
+
+/// Parse one message of an endpoint channel in place and copy a datagram's payload into `buf`: **nothing is allocated** (a host test holds it with the
+/// failing allocator armed). What does not fit is left out.
+pub fn take_datagram(msg: &[u8], buf: &mut [u8]) -> Taken {
+    match decode_ep_event(msg) {
+        Some(EpEvent::Recv {
+            dropped,
+            src,
+            port,
+            payload,
+        }) => {
+            let n = payload.len().min(buf.len());
+            buf[..n].copy_from_slice(&payload[..n]);
+            Taken::Datagram {
+                dropped,
+                src,
+                port,
+                len: payload.len(),
+            }
+        }
+        Some(EpEvent::Notice { .. }) => Taken::Notice,
+        _ => Taken::Garbled,
     }
 }
 

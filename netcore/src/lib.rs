@@ -48,7 +48,14 @@ pub const PENDING_OVERHEAD: usize = (core::mem::size_of::<Pending>()
 .next_multiple_of(64);
 pub const ARP_RETRY: [Instant; 3] = [SEC, SEC, SEC];
 pub const ECHO_REPLIES_PER_SEC: u32 = 100;
-pub const UNREACHABLES_PER_SEC: u32 = 10;
+/// Port unreachables sent as frames in a second, to all peers together (Linux's `icmp_msgs_per_sec`).
+pub const UNREACHABLES_PER_SEC: u32 = 1000;
+/// The source address of a datagram sent to the loopback network (127.0.0.0/8).
+pub const LOOPBACK: Ip = [127, 0, 0, 1];
+/// Port unreachables to one peer: a burst of six, then one a second (Linux's `icmp_ratelimit` per peer, NET-SPEC 6.5 as amended on 2026-12-20).
+pub const UNREACHABLE_BURST: u64 = 6;
+/// The peers whose port-unreachable allowance is remembered: past it the one least recently asked about is forgotten (it starts again with a burst).
+pub const PEER_LIMITS_MAX: usize = 1024;
 /// The first and last ephemeral ports.
 pub const EPHEMERAL: (u16, u16) = (49152, 65535);
 /// Frames waiting for transmit slots (Linux's `txqueuelen`, 1000; beyond this, new ones are dropped and counted).
@@ -119,6 +126,9 @@ pub enum Event {
         ttl: u8,
         payload: Vec<u8>,
     },
+    /// A port unreachable came back for the **connected** UDP endpoint `ep`: its pending error is `ConnRefused` (take it with [`Core::take_udp_error`]).
+    /// One event for each, also when the error is already pending, so a watcher bound to the endpoint's bit sees every arrival.
+    UdpError { ep: EpId },
     /// `code` is a [`notice`] constant; `cookie` names the send; `detail` is a [`status`] for `SEND_FAILED`.
     Notice {
         ep: EpId,
@@ -170,6 +180,27 @@ struct Endpoint {
     kind: Kind,
     /// May send the limited broadcast and (while unconfigured) from 0.0.0.0.
     privileged: bool,
+    /// A UDP endpoint's peer, once connected (`connect_udp`): only its datagrams are delivered.
+    remote: Option<(Ip, u16)>,
+    /// A port unreachable came back from the peer and `Query` has not taken it.
+    refused: bool,
+}
+
+/// What the stack knows of a UDP endpoint, for `Query` (NET-SPEC 7.2).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct UdpRecord {
+    pub port: u16,
+    pub addr: Option<Ip>,
+    pub peer: Option<(Ip, u16)>,
+    /// A port unreachable is pending (`ConnRefused`).
+    pub error: bool,
+}
+
+/// One peer's allowance of port unreachables: tokens in nanoseconds (a burst holds `UNREACHABLE_BURST` seconds, one message costs one), and when it was last
+/// worked out.
+struct PeerLimit {
+    tokens: u64,
+    stamp: Instant,
 }
 
 /// What a UDP or echo endpoint costs the heap: its record, and its row in the port (or identifier) index. The owner adds its own state.
@@ -262,7 +293,13 @@ pub struct Core {
     ip_id: u16,
     outq: VecDeque<Vec<u8>>,
     echo_bucket: Bucket,
+    /// All the port unreachables sent as frames, whoever the peer.
     unreach_bucket: Bucket,
+    /// The port-unreachable allowance of each peer, and the same by when each was last used (the front is the one to forget).
+    peer_limits: BTreeMap<Ip, PeerLimit>,
+    peer_order: BTreeSet<(Instant, Ip)>,
+    /// Looks at the endpoint index (one for each datagram received), for the test that the cost does not grow with the endpoints.
+    udp_visits: u64,
     counters: Counters,
     tcp: tcp::Tcp,
 }
@@ -293,6 +330,9 @@ impl Core {
             outq: VecDeque::new(),
             echo_bucket: Bucket::new(ECHO_REPLIES_PER_SEC),
             unreach_bucket: Bucket::new(UNREACHABLES_PER_SEC),
+            peer_limits: BTreeMap::new(),
+            peer_order: BTreeSet::new(),
+            udp_visits: 0,
             counters: Counters::default(),
             tcp: tcp::Tcp::new(),
         }
@@ -541,10 +581,93 @@ impl Core {
             Endpoint {
                 kind: Kind::Udp { port, addr },
                 privileged,
+                remote: None,
+                refused: false,
             },
         );
         self.udp_ports.insert(port, id);
         Ok((id, port))
+    }
+
+    /// Connect a UDP endpoint to one remote address and port, or (`None`) disconnect it (NET-SPEC 6.6). From then on only that peer's datagrams are
+    /// delivered; the others are dropped before they are queued and counted (`udp_filtered`). Datagrams already delivered stay with the owner. A pending
+    /// error is kept: it belongs to what was sent before.
+    pub fn connect_udp(&mut self, ep: EpId, peer: Option<(Ip, u16)>) -> Result<(), SendError> {
+        match self.endpoints.get_mut(&ep) {
+            Some(e) if matches!(e.kind, Kind::Udp { .. }) => {
+                e.remote = peer;
+                Ok(())
+            }
+            _ => Err(SendError::NoSuchEndpoint),
+        }
+    }
+
+    /// What `Query` answers about a UDP endpoint.
+    pub fn udp_record(&self, ep: EpId) -> Option<UdpRecord> {
+        match self.endpoints.get(&ep)? {
+            Endpoint {
+                kind: Kind::Udp { port, addr },
+                remote,
+                refused,
+                ..
+            } => Some(UdpRecord {
+                port: *port,
+                addr: *addr,
+                peer: *remote,
+                error: *refused,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Take a UDP endpoint's pending error (a port unreachable from its peer): whether there was one. Taken once.
+    pub fn take_udp_error(&mut self, ep: EpId) -> bool {
+        self.endpoints
+            .get_mut(&ep)
+            .is_some_and(|e| core::mem::take(&mut e.refused))
+    }
+
+    /// Looks at the endpoint index so far.
+    pub fn udp_visits(&self) -> u64 {
+        self.udp_visits
+    }
+
+    /// Peers whose port-unreachable allowance is held.
+    pub fn udp_peer_limits(&self) -> usize {
+        self.peer_limits.len()
+    }
+
+    /// May a port unreachable go to `peer` now (Linux's `inet_peer_xrlim_allow`: a token bucket per peer, a burst of `UNREACHABLE_BURST`, one token a
+    /// second)? The table is bounded: a new peer past `PEER_LIMITS_MAX` takes the place of the one used longest ago.
+    fn unreachable_allowed(&mut self, peer: Ip, now: Instant) -> bool {
+        let cap = UNREACHABLE_BURST * SEC;
+        let (mut tokens, old) = match self.peer_limits.get(&peer) {
+            Some(l) => (
+                (l.tokens + now.saturating_sub(l.stamp)).min(cap),
+                Some(l.stamp),
+            ),
+            None => (cap, None),
+        };
+        match old {
+            Some(stamp) => {
+                self.peer_order.remove(&(stamp, peer));
+            }
+            None if self.peer_limits.len() >= PEER_LIMITS_MAX => {
+                if let Some(&(stamp, oldest)) = self.peer_order.iter().next() {
+                    self.peer_order.remove(&(stamp, oldest));
+                    self.peer_limits.remove(&oldest);
+                }
+            }
+            None => {}
+        }
+        let allowed = tokens >= SEC;
+        if allowed {
+            tokens -= SEC;
+        }
+        self.peer_limits
+            .insert(peer, PeerLimit { tokens, stamp: now });
+        self.peer_order.insert((now, peer));
+        allowed
     }
 
     /// An ICMP echo endpoint. Returns its id and the ICMP identifier the core chose (unique among live endpoints).
@@ -565,6 +688,8 @@ impl Core {
             Endpoint {
                 kind: Kind::Echo { ident },
                 privileged,
+                remote: None,
+                refused: false,
             },
         );
         self.idents.insert(ident, id);
@@ -644,8 +769,8 @@ impl Core {
         cookie: u32,
         now: Instant,
     ) -> Result<(), SendError> {
-        let (port, privileged) = match self.endpoint(ep).map(|e| (e.kind, e.privileged)) {
-            Some((Kind::Udp { port, .. }, p)) => (port, p),
+        let (port, bound, privileged) = match self.endpoint(ep).map(|e| (e.kind, e.privileged)) {
+            Some((Kind::Udp { port, addr }, p)) => (port, addr, p),
             _ => return Err(SendError::NoSuchEndpoint),
         };
         if payload.len() > UDP_MAX {
@@ -657,6 +782,9 @@ impl Core {
             return Err(SendError::Refused);
         }
         let src = match self.cfg {
+            // a datagram to 127.x is from 127.0.0.1, as Linux routes it (the peer of a connected endpoint is the address it was sent to)
+            Some(_) if dst[0] == 127 && bound.is_none() => LOOPBACK,
+            Some(_) if dst[0] == 127 => bound.unwrap_or(LOOPBACK),
             Some(c) => c.addr,
             None if privileged && dst == BROADCAST_IP => [0; 4],
             None => return Err(SendError::NotConfigured),
@@ -1231,6 +1359,11 @@ impl Core {
             self.counters.rx_ttl += 1;
             return Vec::new();
         }
+        // a packet from the wire that says it is from the loopback is a lie (the loopback never reaches here: it enters at `rx_udp` from the poll)
+        if h.src[0] == 127 {
+            self.counters.rx_martian += 1;
+            return Vec::new();
+        }
         let accepted = match self.cfg {
             Some(c) => h.dst == c.addr || h.dst == BROADCAST_IP || h.dst == c.subnet_broadcast(),
             // no address yet: only DHCP traffic (UDP to port 68 sent to a broadcast address)
@@ -1277,7 +1410,7 @@ impl Core {
         let ours = quoted.first().is_some_and(|b| b >> 4 == 4)
             && ihl >= ipv4::HEADER
             && quoted.len() >= ihl + 4
-            && quoted[12..16] == cfg.addr;
+            && (quoted[12..16] == cfg.addr || quoted[12] == 127);
         if !ours {
             self.counters.icmp_error_malformed += 1;
             return Vec::new();
@@ -1299,9 +1432,24 @@ impl Core {
     }
 
     /// The UDP layer's hook: our datagram from `src_port` to `dst:dst_port` drew an unreachable of `code`.
-    fn udp_error(&mut self, _src_port: u16, _dst: Ip, _dst_port: u16, _code: u8) -> Vec<Event> {
+    /// Only a port unreachable for a **connected** endpoint whose peer is the quoted destination is an error of the endpoint (NET-SPEC 6.5); any other
+    /// is counted only.
+    fn udp_error(&mut self, src_port: u16, dst: Ip, dst_port: u16, code: u8) -> Vec<Event> {
         self.counters.icmp_error_udp += 1;
-        Vec::new()
+        if code != icmp::CODE_PORT_UNREACHABLE {
+            return Vec::new();
+        }
+        self.udp_visits += 1;
+        let Some(&ep) = self.udp_ports.get(&src_port) else {
+            return Vec::new();
+        };
+        match self.endpoints.get_mut(&ep) {
+            Some(e) if e.remote == Some((dst, dst_port)) => {
+                e.refused = true;
+                vec![Event::UdpError { ep }]
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// The TCP layer's hook (S9 fills it in).
@@ -1385,10 +1533,21 @@ impl Core {
                 return Vec::new();
             }
         };
+        // one look: the endpoint of the port (a port has one), then its own address and peer
+        self.udp_visits += 1;
         let ep = self.udp_ports.get(&u.dst_port).copied().filter(|&ep| {
             matches!(self.endpoint(ep).map(|e| e.kind), Some(Kind::Udp { addr, .. }) if addr.is_none_or(|a| a == h.dst))
         });
         if let Some(ep) = ep {
+            // a connected endpoint takes its peer's datagrams only: the others are dropped here, before they are queued or charged
+            if self
+                .endpoint(ep)
+                .and_then(|e| e.remote)
+                .is_some_and(|r| r != (h.src, u.src_port))
+            {
+                self.counters.udp_filtered += 1;
+                return Vec::new();
+            }
             if u.payload.len() > UDP_MAX {
                 self.counters.rx_udp_malformed += 1;
                 return Vec::new();
@@ -1410,11 +1569,18 @@ impl Core {
         if broadcast {
             return Vec::new();
         }
-        if !self.unreach_bucket.take(now) {
+        let quoted = whole.get(..whole.len().min(header_len + 8)).unwrap_or(&[]);
+        // a datagram we sent to ourselves (loopback, or our own address) is refused in the same breath: the error is the sender's, with no frame, so nothing
+        // is limited (Linux does not limit the loopback either: a client retrying against a dead local server is refused every time)
+        if src_mac == self.mac && (h.src[0] == 127 || cfg.addr == h.src) {
+            self.counters.icmp_unreachable_sent += 1;
+            return self.rx_icmp_error(icmp::CODE_PORT_UNREACHABLE, quoted);
+        }
+        // a frame: per peer, and in all (Linux's `icmp_msgs_per_sec`), so that a flood of spoofed sources is no reflector
+        if !self.unreach_bucket.take(now) || !self.unreachable_allowed(h.src, now) {
             self.counters.icmp_unreachable_rate_limited += 1;
             return Vec::new();
         }
-        let quoted = whole.get(..whole.len().min(header_len + 8)).unwrap_or(&[]);
         let mut m = [0u8; icmp::HEADER + 28];
         if let Ok(n) = icmp::write_unreachable(&mut m, icmp::CODE_PORT_UNREACHABLE, quoted) {
             let packet = self.ip_packet(cfg.addr, h.src, ipv4::PROTO_ICMP, 64, &m[..n]);

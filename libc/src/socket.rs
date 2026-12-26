@@ -398,6 +398,11 @@ pub(crate) unsafe fn addr_in(addr: *const c_void, len: u32) -> Result<([u8; 4], 
     sockshim::parse_sockaddr_in(b)
 }
 
+/// Whether the address names the family `AF_UNSPEC` (a datagram socket's disconnect).
+unsafe fn family_is_unspec(addr: *const c_void, len: u32) -> bool {
+    !addr.is_null() && len >= 2 && core::ptr::read_unaligned(addr as *const u16) == 0
+}
+
 pub(crate) unsafe fn put_addr(addr: *mut c_void, len: *mut u32, a: ([u8; 4], u16)) {
     if addr.is_null() || len.is_null() {
         return;
@@ -461,16 +466,34 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
         Ok(s) => s,
         Err(e) => return fail(e),
     };
-    let (a, port) = match addr_in(addr, len) {
-        Ok(x) => x,
-        Err(e) => return fail(e),
+    // (`connect` of a datagram socket to `AF_UNSPEC` disconnects it: its address is not read)
+    let (a, port) = if !sock.stream && family_is_unspec(addr, len) {
+        ([0; 4], 0)
+    } else {
+        match addr_in(addr, len) {
+            Ok(x) => x,
+            Err(e) => return fail(e),
+        }
     };
     if !sock.stream {
         if let Err(e) = ensure_udp(&sock) {
             return fail(e);
         }
-        sock.rx.lock().peer = Some((a, port));
-        sock.tx.lock().peer = Some((a, port));
+        // the stack keeps the peer and drops the others' datagrams (NET-SPEC 6.6); the library keeps it only as the destination of a send
+        let ep = sock.endpoint();
+        let Some(Ep::Udp(u)) = ep.as_deref() else {
+            return fail(EINVAL);
+        };
+        let peer = if family_is_unspec(addr, len) {
+            None
+        } else {
+            Some((a, port))
+        };
+        if let Err(e) = u.connect(peer) {
+            return fail(errno_of_net(e));
+        }
+        sock.rx.lock().peer = peer;
+        sock.tx.lock().peer = peer;
         return 0;
     }
     let ctl = sock.ctl.lock();
@@ -727,6 +750,19 @@ unsafe fn scatter(src: &[u8], iov: &[[u64; 2]]) -> usize {
     done
 }
 
+/// The pending error of a datagram endpoint, taken: `ECONNREFUSED` if a port unreachable came back from its peer, once for every holder (the stack takes
+/// it, and the endpoint's error bit goes down). Nothing if the bit is down or another holder took the error first.
+fn udp_take_error(u: &Udp) -> Result<(), c_int> {
+    if !u.error_pending() {
+        return Ok(());
+    }
+    match u.query(true) {
+        Ok(q) if q.error != 0 => Err(sockshim::errno_of_status(q.error)),
+        Ok(_) => Ok(()),
+        Err(e) => Err(errno_of_net(e)),
+    }
+}
+
 /// Receive on a socket descriptor (`read`, `recv`, `recvfrom`). `from` receives the datagram's source.
 pub fn sock_recv(
     sock: &SockRef,
@@ -836,28 +872,25 @@ pub fn sock_recvv(
                 }
             }
         }
+        // (the stack filters a connected socket's datagrams: whatever arrives is for this socket)
         Some(Ep::Udp(u)) => loop {
-            let got = if fl.peek { u.try_peek() } else { u.try_recv() };
-            match got {
+            // a socket whose peer sent a port unreachable (a pending error stays through a disconnect, as Linux's `sk_err` does) fails the call with `ECONNREFUSED` before it reads (Linux's `sk_err`, taken first)
+            if let Err(e) = udp_take_error(u) {
+                return failn(e);
+            }
+            let mut dg = [0u8; proto::net::limits::UDP_MAX];
+            match u.try_recv_into(&mut dg, fl.peek) {
                 Ok(d) => {
-                    // (the peer as it is now: a `connect` of another thread may have set it while this one waited)
-                    let peer = sock.rx.lock().peer;
-                    if peer.is_some_and(|p| p != (d.src, d.port)) {
-                        // (a connected UDP socket sees only its peer's datagrams: a stranger's is taken and dropped, a peek's too)
-                        if fl.peek {
-                            u.drop_front_from(d.src, d.port);
-                        }
-                        continue;
-                    }
+                    let have = d.len.min(dg.len());
                     // SAFETY: the segments are the caller's buffers.
-                    let n = unsafe { scatter(&d.payload, iov) };
-                    let truncated = d.payload.len() > n;
+                    let n = unsafe { scatter(&dg[..have], iov) };
+                    let truncated = d.len > n;
                     if let Some(i) = info.as_deref_mut() {
                         i.from = Some((d.src, d.port));
                         i.truncated = truncated;
                     }
                     return if fl.trunc && truncated {
-                        d.payload.len() as isize
+                        d.len as isize
                     } else {
                         n as isize
                     };
@@ -866,7 +899,7 @@ pub fn sock_recvv(
                     if nonblock {
                         return failn(EAGAIN);
                     }
-                    if let Err(e) = wait_on(u.recv_wait(), deadline, ms) {
+                    if let Err(e) = wait_on(u.recv_wait_with_error(), deadline, ms) {
                         return failn(e);
                     }
                 }
@@ -993,6 +1026,10 @@ pub fn sock_sendv(
             done as isize
         }
         Some(Ep::Udp(u)) => {
+            // a socket whose peer sent a port unreachable (a pending error stays through a disconnect, as Linux's `sk_err` does) fails the next call with `ECONNREFUSED`, and the datagram is not sent
+            if let Err(e) = udp_take_error(u) {
+                return failn(e);
+            }
             let Some((a, p)) = to.or(peer) else {
                 return failn(EDESTADDRREQ);
             };
@@ -1218,20 +1255,12 @@ pub(crate) fn sock_count(sock: &SockRef, outq: bool) -> Result<c_int, c_int> {
             if outq {
                 return Ok(0);
             }
-            // (a connected socket sees only its peer's datagrams: a stranger's at the front is dropped first, as Linux never queues one)
-            loop {
-                match u.try_peek() {
-                    Ok(d) => {
-                        let peer = sock.rx.lock().peer;
-                        if peer.is_some_and(|p| p != (d.src, d.port)) {
-                            u.drop_front_from(d.src, d.port);
-                            continue;
-                        }
-                        return Ok(clamp(d.payload.len() as u64));
-                    }
-                    Err(NetError::WouldBlock) => return Ok(0),
-                    Err(e) => return Err(errno_of_net(e)),
-                }
+            // (the stack filters a connected socket's datagrams: whatever is at the front is for this socket)
+            let mut none = [0u8; 0];
+            match u.try_recv_into(&mut none, true) {
+                Ok(d) => Ok(clamp(d.len as u64)),
+                Err(NetError::WouldBlock) => Ok(0),
+                Err(e) => Err(errno_of_net(e)),
             }
         }
         Some(Ep::Listener(_)) => Err(EINVAL),
@@ -1417,12 +1446,18 @@ pub unsafe extern "C" fn getsockopt(
         }
         (opt::SOL_SOCKET, opt::SO_ERROR) => {
             // the stack's pending error, taken once: the first holder of the socket to ask has it and the rest read 0 (a failed connect's reason, a
-            // reset's). A socket with no stream endpoint has none (a datagram endpoint's is SKT5's).
+            // reset's).
             match sock.endpoint().as_deref() {
                 Some(Ep::Stream(st)) => match st.query(true) {
                     Ok(q) if q.error != 0 => sockshim::errno_of_status(q.error),
                     Ok(_) => 0,
                     Err(e) => errno_of_stream(e),
+                },
+                // a datagram endpoint's: a port unreachable from its connected peer (`ECONNREFUSED`), taken once, as a stream's error is
+                Some(Ep::Udp(u)) => match u.query(true) {
+                    Ok(q) if q.error != 0 => sockshim::errno_of_status(q.error),
+                    Ok(_) => 0,
+                    Err(e) => errno_of_net(e),
                 },
                 _ => 0,
             }

@@ -275,6 +275,7 @@ fn the_watched_signals_are_neither_too_many_nor_too_few() {
         s::WRITE_CLOSED,
         s::TERMINATED,
         sockshim::PEER_SHUT_RD,
+        proto::net::udp_bits::ERROR,
         proto::net::LISTENER_WAITING,
     ];
     for kind in kinds {
@@ -574,4 +575,23 @@ fn a_pair_end_whose_peer_shut_its_read_side_reports_pollout() {
         events(Kind::PipeWrite, sockshim::PEER_SHUT_RD, l) & POLLOUT,
         0
     );
+}
+
+/// SKT5 (NET-SPEC 7.2): the error bit of a connected UDP endpoint's channel is `POLLERR`, whether it was asked for or not, and nothing else; it is a level the
+/// stack lowers when `Query` takes the error.
+#[test]
+fn a_udp_sockets_error_bit_is_pollerr() {
+    let l = Local::default();
+    let up = proto::net::udp_bits::ERROR;
+    assert_eq!(events(Kind::Udp, 0, l) & POLLERR, 0);
+    assert_eq!(events(Kind::Udp, up, l) & POLLERR, POLLERR);
+    assert_eq!(
+        reported(events(Kind::Udp, up, l), POLLIN) & POLLERR,
+        POLLERR
+    );
+    // the bit is watched for any request, so that a wait on a socket whose error arrives wakes
+    assert_eq!(signals_to_watch(Kind::Udp, POLLIN, l) & up, up);
+    assert_eq!(signals_to_watch(Kind::Udp, 0, l) & up, up);
+    // and no other kind answers to it
+    assert_eq!(events(Kind::Listener, up, l) & POLLERR, 0);
 }

@@ -75802,6 +75802,18 @@ pub fn app_main() -> i32 {
             net_tests::net_epoll_is_the_hosts_in_a_c_program,
         ),
         (
+            "net_udp_is_the_hosts_in_a_c_program",
+            net_tests::net_udp_is_the_hosts_in_a_c_program,
+        ),
+        (
+            "a_stranger_cannot_fill_a_connected_udp_socket",
+            net_tests::a_stranger_cannot_fill_a_connected_udp_socket,
+        ),
+        (
+            "a_send_to_a_closed_port_is_connection_refused_at_the_next_call",
+            net_tests::a_send_to_a_closed_port_is_connection_refused_at_the_next_call,
+        ),
+        (
             "net_fetch_from_a_host_server",
             net_tests::net_fetch_from_a_host_server,
         ),
@@ -77019,6 +77031,8 @@ pub fn app_main() -> i32 {
                 "a_reset_after_the_fin_leaves_the_bytes_and_then_the_reset",
                 "a_signal_ends_a_blocked_recv_accept_and_connect_with_eintr",
                 "a_large_receive_buffer_fills_past_64_kib",
+                "a_stranger_cannot_fill_a_connected_udp_socket",
+                "a_send_to_a_closed_port_is_connection_refused_at_the_next_call",
             ]
             .contains(&n)
             || [

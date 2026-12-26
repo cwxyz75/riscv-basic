@@ -400,6 +400,8 @@ pub fn events(kind: Kind, signals: u32, local: Local) -> i16 {
         Kind::Udp => {
             set(true, POLLOUT);
             set(has(s::READABLE), POLLIN);
+            // a port unreachable came back for a connected socket (`proto::net::udp_bits::ERROR`; NET-SPEC 7.2): it is read with the error
+            set(has(proto::net::udp_bits::ERROR), POLLERR);
             set(gone, POLLHUP);
         }
         Kind::Process => {
@@ -440,6 +442,7 @@ pub fn signals_to_watch(kind: Kind, want: i16, local: Local) -> u32 {
         s::WRITE_CLOSED,
         s::TERMINATED,
         PEER_SHUT_RD,
+        proto::net::udp_bits::ERROR,
         proto::net::LISTENER_WAITING,
     ]
     .into_iter()
