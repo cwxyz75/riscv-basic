@@ -1097,7 +1097,7 @@ pub fn sock_recvv(
             // (T410: a blocking call takes nothing before `min(SO_RCVLOWAT, len)` bytes are queued, or the stream has ended; with `MSG_PEEK | MSG_WAITALL` it waits for all
             // of `len`. The kernel's READABLE is the wait, so `poll` and the others agree)
             // (a wait that ends in an error with bytes queued below the mark still takes them, as Linux's does: the error is told only if the read finds nothing)
-            let late = crate::lowat::wait_queued_first(
+            let mut late = crate::lowat::wait_queued_first(
                 total,
                 fl.peek && fl.waitall,
                 &mut || !nonblock(),
@@ -1163,7 +1163,9 @@ pub fn sock_recvv(
                             Err(e) => Err(e),
                         };
                         if let Err(e) = waited {
-                            return if done > 0 { done as isize } else { failn(e) };
+                            // (bytes queued below the count are still taken, as Linux's loop does: look once more, and the error is told only if the read finds nothing)
+                            late = Some(e);
+                            continue;
                         }
                         // (a `shutdown(SHUT_RD)` by another holder ended the wait)
                         if sock.shut_rd() {
