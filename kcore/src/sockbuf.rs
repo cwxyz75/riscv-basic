@@ -26,7 +26,7 @@
 //!   each waiting for the other). A read is not changed by it: it takes what is there.
 
 use crate::fmap::{FMap, NoMem};
-use abi::limits::{SOCKET_IO_MAX, SOCKET_PAGE};
+use abi::limits::{SOCKET_IO_MAX, SOCKET_PAGE, SOCKET_RIGHTS_MAX};
 use alloc::vec::Vec;
 
 /// The bytes of one page.
@@ -1163,5 +1163,175 @@ impl SockBuf {
             return Err("an empty end with no reserve");
         }
         Ok(())
+    }
+}
+
+/// One rights record of a socket end (OD464): `span` bytes of the stream from position `pos` were written by the one call that also sent `e`, the object the record carries.
+#[derive(Debug)]
+pub struct RightsRec<E> {
+    /// The stream position of the first byte the call wrote: [`SockBuf::written`] at that write.
+    pub pos: u64,
+    /// The bytes that call wrote (at least 1).
+    pub span: u32,
+    /// The carried entry (the kernel's: a handle's object, counted as in flight).
+    pub e: E,
+}
+
+/// The rights records of one socket end (OD464, the one-queue plan 2.3): a **fixed ring of [`SOCKET_RIGHTS_MAX`] records**, made once with the end and never grown, so a write
+/// that carries a handle never allocates and never fails for the heap (the maker paid for the ring at creation). Records are in stream order: the first is the next one a read
+/// meets. Pure: it takes no lock, frees nothing (the entry a take hands back is the caller's to release after its locks) and never panics; `forbid(unsafe_code)`.
+///
+/// The rules a socket end relies on:
+///
+/// * **A read ends at the end of a record's span.** [`RightsQ::bound`] says how many bytes a read that starts at `front_pos` may take for it to take at most one record, and to end
+///   where that record's bytes end; whether the read takes the record's first byte.
+/// * **A record is delivered with the read that takes its first byte, once.** [`RightsQ::take_front_if_before`] at the commit, with the position the commit leaves the front at. A
+///   peek and an abort never call it.
+/// * **A full ring refuses a record**, and remembers that it did ([`RightsQ::wait`]): the end's WRITABLE is low until a record leaves the ring (any take or pop clears it).
+#[derive(Debug)]
+pub struct RightsQ<E> {
+    slots: Vec<Option<RightsRec<E>>>,
+    head: usize,
+    len: usize,
+    wait: bool,
+}
+
+impl<E> RightsQ<E> {
+    /// A ring of [`SOCKET_RIGHTS_MAX`] empty slots, in one allocation. `NoMem` if the heap refuses it (the caller answers NO_MEMORY and the pair is not made).
+    pub fn new() -> Result<RightsQ<E>, NoMem> {
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(SOCKET_RIGHTS_MAX)
+            .map_err(|_| NoMem)?;
+        slots.resize_with(SOCKET_RIGHTS_MAX, || None);
+        Ok(RightsQ {
+            slots,
+            head: 0,
+            len: 0,
+            wait: false,
+        })
+    }
+
+    /// The bytes the ring costs its maker for entries of type `E`: the slots and the header. The kernel charges [`abi::limits::SOCKET_RIGHTS_BYTES`] and holds it at least this.
+    pub const fn cost() -> usize {
+        SOCKET_RIGHTS_MAX * core::mem::size_of::<Option<RightsRec<E>>>()
+            + core::mem::size_of::<RightsQ<E>>()
+    }
+
+    /// The records queued.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether no record is queued.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Whether the ring holds [`SOCKET_RIGHTS_MAX`] records: the next [`RightsQ::push`] is refused.
+    pub fn is_full(&self) -> bool {
+        self.len == SOCKET_RIGHTS_MAX
+    }
+
+    /// Whether a push was refused for a full ring and no record has left since (the end's `rights_wait`): WRITABLE of the writer's end is low while it and [`RightsQ::is_full`] hold.
+    pub fn wait(&self) -> bool {
+        self.wait
+    }
+
+    fn slot(&self, i: usize) -> usize {
+        // (`head` and `i` are below the ring's size, so the sum cannot overflow)
+        (self.head.saturating_add(i)) % SOCKET_RIGHTS_MAX
+    }
+
+    /// Queue a record: `span` bytes (at least 1) written from stream position `pos`, in order after the last record's span. A full ring gives `e` back and sets [`RightsQ::wait`]; nothing else changes.
+    pub fn push(&mut self, pos: u64, span: u32, e: E) -> Result<(), E> {
+        if self.is_full() {
+            self.wait = true;
+            return Err(e);
+        }
+        debug_assert!(span > 0, "a record spans at least one byte");
+        debug_assert!(
+            self.last()
+                .is_none_or(|l| pos >= l.pos.saturating_add(u64::from(l.span))),
+            "records are in stream order and do not overlap"
+        );
+        let at = self.slot(self.len);
+        // (`at` is below the ring's size, so the slot is there: were it not, the entry goes back and nothing changes)
+        let Some(slot) = self.slots.get_mut(at) else {
+            return Err(e);
+        };
+        *slot = Some(RightsRec { pos, span, e });
+        self.len += 1;
+        Ok(())
+    }
+
+    fn last(&self) -> Option<&RightsRec<E>> {
+        self.at(self.len.checked_sub(1)?)
+    }
+
+    /// The first record, which the next read that reaches it takes.
+    pub fn front(&self) -> Option<&RightsRec<E>> {
+        self.at(0)
+    }
+
+    /// The `i`th record from the front.
+    fn at(&self, i: usize) -> Option<&RightsRec<E>> {
+        if i >= self.len {
+            return None;
+        }
+        self.slots.get(self.slot(i))?.as_ref()
+    }
+
+    /// How many bytes a read that starts at stream position `front_pos` and would take at most `max` bytes may take, and whether it takes a record's first byte: `(n, hit)`.
+    /// With the first record's first byte among the `max` (its position below `front_pos + max`) the read ends at the end of that record's span, or at `max` if that is sooner,
+    /// and `hit`; otherwise it takes `max` and no record. So one read takes at most one record and never goes on past the bytes written with it. A record is never before `front_pos`
+    /// (each commit takes the record its bytes pass: [`RightsQ::take_front_if_before`]); one that is (a defect) is met at the read's first byte and ends the read at once after it. `max` of 0 is `(0, false)`.
+    pub fn bound(&self, front_pos: u64, max: usize) -> (usize, bool) {
+        let Some(r) = self.front() else {
+            return (max, false);
+        };
+        let reach = front_pos.saturating_add(max as u64);
+        if r.pos >= reach {
+            return (max, false);
+        }
+        // (the record's first byte is among the read's)
+        if cfg!(feature = "fault-rightsq-bound-max") {
+            // (the negative control `fault-rightsq-bound-max`: the span's end is ignored, so a read goes on into later bytes)
+            return (max, true);
+        }
+        let to_end = r
+            .pos
+            .saturating_add(u64::from(r.span))
+            .saturating_sub(front_pos);
+        // (`min` with `max`, a `usize`, so the conversion cannot lose bits)
+        // (a record behind the front, a defect, is delivered with the read's first byte: never a read of 0 bytes, which a stream reader takes for the end)
+        let n = to_end.max(1).min(max as u64) as usize;
+        (n, true)
+    }
+
+    /// The commit of a read that leaves the stream's front at `new_front_pos`: the first record, if its first byte is before that position (the read took it), taken out. Clears
+    /// [`RightsQ::wait`] when a record leaves. At most one: [`RightsQ::bound`] ends a read at the first record's span.
+    pub fn take_front_if_before(&mut self, new_front_pos: u64) -> Option<E> {
+        if self.front()?.pos >= new_front_pos {
+            return None;
+        }
+        self.pop()
+    }
+
+    /// The first record's entry, taken out (the teardown of a destroyed end pays them one at a time). Clears [`RightsQ::wait`].
+    pub fn pop(&mut self) -> Option<E> {
+        if self.len == 0 {
+            return None;
+        }
+        let r = self.slots.get_mut(self.head)?.take()?;
+        self.head = self.slot(1);
+        self.len -= 1;
+        self.wait = false;
+        Some(r.e)
+    }
+
+    /// The records in stream order.
+    pub fn iter(&self) -> impl Iterator<Item = &RightsRec<E>> + '_ {
+        (0..self.len).filter_map(move |i| self.at(i))
     }
 }

@@ -499,9 +499,14 @@ pub mod sys {
     pub fn event_create_in(job: u64) -> Ret {
         syscall(EVENT_CREATE, [job as usize, 0, 0, 0, 0, 0])
     }
-    /// `socket_create` charged to `job`.
+    /// `socket_create` charged to `job`, with no flags (a plain pair: a pipe, a stream that never holds a rights record). The flags register is passed as 0 explicitly.
     pub fn socket_create_in(job: u64) -> Ret {
-        syscall(SOCKET_CREATE, [job as usize, 0, 0, 0, 0, 0])
+        socket_create_flags(job, 0)
+    }
+    /// `socket_create(job, flags)` (OQ1, OD464): `flags` is 0 or `abi::socket_create_flags::RIGHTS`, a pair whose ends hold rights records. **The kernel ignores `flags` until OQ2**; a
+    /// caller that wants the pair to carry rights must not use it before then.
+    pub fn socket_create_flags(job: u64, flags: u64) -> Ret {
+        syscall(SOCKET_CREATE, [job as usize, flags as usize, 0, 0, 0, 0])
     }
     /// `port_create` charged to `job`.
     pub fn port_create_in(job: u64) -> Ret {
@@ -1714,8 +1719,9 @@ pub mod sys {
     pub fn process_start_record(process: u64, ptr: usize, size: usize) -> Ret {
         syscall(PROCESS_START, [process as usize, ptr, size, 0, 0, 0])
     }
+    /// `socket_create` charged to the caller's own job, with no flags: `socket_create_in(0)`.
     pub fn socket_create() -> Ret {
-        syscall(SOCKET_CREATE, [0; 6])
+        socket_create_in(0)
     }
     /// `socket_write(socket, bytes, len, 0)`: as much of the bytes as fit (a short write), at most `abi::limits::SOCKET_IO_MAX`.
     pub fn socket_write(socket: u64, bytes: *const u8, len: usize) -> Ret {
@@ -1753,18 +1759,21 @@ pub mod sys {
         syscall(SOCKET_READ, [socket as usize, buf as usize, max, 0, 0, 0])
     }
     /// `socket_readv(socket, args, size)` (IPK3): `args` is the versioned record `abi::socket_vec::ARGS_BYTES` long (`version, iov, iov_count, flags`); `flags` may be
-    /// `abi::socket_read_flags::PEEK` and `UPTO` (`socket_read_flags::upto(pos)`: the bytes before a stream position only, D35).
+    /// `abi::socket_read_flags::PEEK` and `UPTO` (`socket_read_flags::upto(pos)`: the bytes before a stream position only, D35). The result is the bytes read in `a1`; **`a2` is the
+    /// rights handle** a read with `abi::socket_read_flags::RIGHTS` returns (OQ1, OD464: 0 for none), which the kernel does not write until OQ2 (`a2` holds whatever the register held, not 0), so a caller reads `a2` only of a
+    /// read that named the flag.
     pub fn socket_readv(socket: u64, args: *const u64, size: usize) -> Ret {
         syscall(
             SOCKET_READV,
             [socket as usize, args as usize, size, 0, 0, 0],
         )
     }
-    /// `socket_writev(socket, args, size)` (IPK3): as [`socket_readv`]; `flags` may be `abi::socket_write_flags::ATOMIC`.
-    pub fn socket_writev(socket: u64, args: *const u64, size: usize) -> Ret {
+    /// `socket_writev(socket, args, size, rights)` (IPK3, OQ1): as [`socket_readv`]; `flags` may be `abi::socket_write_flags::ATOMIC`. `rights` is 0 or a handle to queue as a rights
+    /// record with the bytes (OD464): **the kernel ignores it until OQ2**, and every caller that sends no handle passes 0 (the register is always written, never left over).
+    pub fn socket_writev(socket: u64, args: *const u64, size: usize, rights: u64) -> Ret {
         syscall(
             SOCKET_WRITEV,
-            [socket as usize, args as usize, size, 0, 0, 0],
+            [socket as usize, args as usize, size, rights as usize, 0, 0],
         )
     }
     /// One `socket_readv` or `socket_writev` over the buffers `iov` (`(pointer, length)` pairs) with `flags`: the bytes moved, or the status.
@@ -1776,7 +1785,7 @@ pub mod sys {
             flags,
         ];
         if write {
-            socket_writev(socket, args.as_ptr(), abi::socket_vec::ARGS_BYTES)
+            socket_writev(socket, args.as_ptr(), abi::socket_vec::ARGS_BYTES, 0)
         } else {
             socket_readv(socket, args.as_ptr(), abi::socket_vec::ARGS_BYTES)
         }

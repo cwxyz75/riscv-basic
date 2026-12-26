@@ -36131,7 +36131,12 @@ fn the_vectored_socket_calls_answer_in_the_documented_order() -> Outcome {
         |iov: &[[u64; 2]], flags: u64| [ARGS_V1, iov.as_ptr() as u64, iov.len() as u64, flags];
     let good = rec(&seg, 0);
     ensure_eq!(
-        st(sys::socket_writev(0x7fff_ffff, good.as_ptr(), ARGS_BYTES)),
+        st(sys::socket_writev(
+            0x7fff_ffff,
+            good.as_ptr(),
+            ARGS_BYTES,
+            0
+        )),
         Some(S::BadHandle),
         "no such handle (write)"
     );
@@ -36141,7 +36146,7 @@ fn the_vectored_socket_calls_answer_in_the_documented_order() -> Outcome {
         "no such handle (read)"
     );
     ensure_eq!(
-        st(sys::socket_writev(ch, good.as_ptr(), ARGS_BYTES)),
+        st(sys::socket_writev(ch, good.as_ptr(), ARGS_BYTES, 0)),
         Some(S::WrongType),
         "a channel (write)"
     );
@@ -36157,7 +36162,7 @@ fn the_vectored_socket_calls_answer_in_the_documented_order() -> Outcome {
     )?
     .a1 as u64;
     ensure_eq!(
-        st(sys::socket_writev(ro, good.as_ptr(), ARGS_BYTES)),
+        st(sys::socket_writev(ro, good.as_ptr(), ARGS_BYTES, 0)),
         Some(S::AccessDenied),
         "no WRITE"
     );
@@ -36168,7 +36173,7 @@ fn the_vectored_socket_calls_answer_in_the_documented_order() -> Outcome {
     );
     // the record: its size, its version, its flags
     ensure_eq!(
-        st(sys::socket_writev(a, good.as_ptr(), ARGS_BYTES - 8)),
+        st(sys::socket_writev(a, good.as_ptr(), ARGS_BYTES - 8, 0)),
         Some(S::InvalidArgs),
         "a short record"
     );
@@ -36183,7 +36188,8 @@ fn the_vectored_socket_calls_answer_in_the_documented_order() -> Outcome {
         st(sys::socket_writev(
             a,
             rec(&seg, 1 << 9).as_ptr(),
-            ARGS_BYTES
+            ARGS_BYTES,
+            0
         )),
         Some(S::InvalidArgs),
         "an unknown flag"
@@ -36194,7 +36200,7 @@ fn the_vectored_socket_calls_answer_in_the_documented_order() -> Outcome {
         [mem.as_mut_ptr() as u64, 1],
     ];
     ensure_eq!(
-        st(sys::socket_writev(a, rec(&big, 0).as_ptr(), ARGS_BYTES)),
+        st(sys::socket_writev(a, rec(&big, 0).as_ptr(), ARGS_BYTES, 0)),
         Some(S::TooBig),
         "past SOCKET_IO_MAX (write)"
     );
@@ -36246,7 +36252,7 @@ fn the_vectored_socket_calls_answer_in_the_documented_order() -> Outcome {
     sys::handle_close(wo);
     ensure_eq!(st(sys::socket_shutdown(a)), Some(S::Ok), "shut");
     ensure_eq!(
-        st(sys::socket_writev(a, good.as_ptr(), ARGS_BYTES)),
+        st(sys::socket_writev(a, good.as_ptr(), ARGS_BYTES, 0)),
         Some(S::BadState),
         "a write after the shutdown"
     );
@@ -36257,7 +36263,7 @@ fn the_vectored_socket_calls_answer_in_the_documented_order() -> Outcome {
         "the end of the stream"
     );
     ensure_eq!(
-        st(sys::socket_writev(b, good.as_ptr(), ARGS_BYTES)),
+        st(sys::socket_writev(b, good.as_ptr(), ARGS_BYTES, 0)),
         Some(S::PeerClosed),
         "a write to nobody"
     );
@@ -36276,7 +36282,7 @@ fn the_vectored_socket_calls_answer_in_the_documented_order() -> Outcome {
     }
     let one = [[fill.as_ptr() as u64, 1u64]];
     ensure_eq!(
-        st(sys::socket_writev(x, rec(&one, 0).as_ptr(), ARGS_BYTES)),
+        st(sys::socket_writev(x, rec(&one, 0).as_ptr(), ARGS_BYTES, 0)),
         Some(S::ShouldWait),
         "a vectored write to a full queue"
     );

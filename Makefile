@@ -641,6 +641,8 @@ os-models-host-controls-rest:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-prefix-busy-ignored was not caught by read_commit_concurrency' cargo test -p kcore --release --features fault-prefix-busy-ignored --test read_commit_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-upto-ignored was not caught by read_commit_concurrency' cargo test -p kcore --release --features fault-socket-upto-ignored --test read_commit_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-prefix-no-token-check was not caught by read_commit_concurrency' cargo test -p kcore --release --features fault-prefix-no-token-check --test read_commit_concurrency --target-dir target/neg-shuttle
+	# OQ1's negative control: `RightsQ::bound` returns the read's whole size (a read goes on past a record's span and takes two records)
+	@scripts/neg_control.sh 'fault-rightsq-bound-max was not caught by sockrights_model' cargo test -p kcore --features fault-rightsq-bound-max --test sockrights_model --target-dir target/neg-prefix
 	# OF3's negative controls: a taken user packet that stays queued, one that is not credited, a binding that is not moved behind the others, a touch of a bound object that wakes no port waiter, and WRITABLE for some room
 	@scripts/neg_control.sh 'fault-port-packet-twice was not caught by port_model' cargo test -p kcore --features fault-port-packet-twice --test port_model --target-dir target/neg-port
 	@scripts/neg_control.sh 'fault-port-no-credit was not caught by port_model' cargo test -p kcore --features fault-port-no-credit --test port_model --target-dir target/neg-port
