@@ -65805,7 +65805,7 @@ fn a_connect_to_a_full_listener_waits_for_an_accept() -> Outcome {
 
 /// D31, D33: what one holder of an AF_UNIX description does after `fork` is seen by the other (`ctest unix afterfork`, checked against a Linux host like the rest of unix.c): a bind and
 /// a listen by the child, a connect (a stream's and a datagram's), a `shutdown(SHUT_WR)`, a bind that ends the receive of a datagram socket that waited for a name, and what a read left of a
-/// message with a descriptor, read by the other holder. The rig then asks the record service that no record and no claim is left.
+/// message with a descriptor, read by the other holder (also when the end came to it by `SCM_RIGHTS`), and a poll that the child's bind ends. The rig then asks the record service that no record and no claim is left.
 fn what_a_holder_does_to_a_socket_after_fork_is_seen_by_the_other() -> Outcome {
     let (code, out) = ctest_case_out(
         &[b"ctest", b"unix", b"afterfork"],
@@ -65963,7 +65963,6 @@ fn unixd_keeps_a_record_and_hands_its_claim_in_turn() -> Outcome {
         "at the version it had, nothing was lost"
     );
     sys::handle_close(t3);
-    // a commit by one that holds no claim: the connection of a claim that ended is closed (nothing to commit to)
     // the record goes with its handle
     sys::handle_close(r);
     let mut counts = unixd_counts(conn)?;
@@ -65979,6 +65978,188 @@ fn unixd_keeps_a_record_and_hands_its_claim_in_turn() -> Outcome {
         (0, 0, 0),
         "the record and its claims are gone with the last holder"
     );
+    sys::handle_close(conn);
+    for &p in procs.iter().rev() {
+        sys::process_kill(p, 0);
+        wait_ended(p, 20_000)?;
+    }
+    Ok(())
+}
+
+/// D31: what the record service does with handles, and what it refuses: a record keeps the handles it was made with and hands out duplicates; a commit that keeps them leaves them, one that does
+/// not replaces them; a commit that is none (keep and handles together), a commit or a release by one that holds no claim, a claim with no channel, and a claim over the limit are refused, and a
+/// release ends a claim with no change, so that the next is answered.
+fn unixd_keeps_handles_and_refuses_what_is_not_theirs() -> Outcome {
+    use proto::unixrec as pu;
+    let (_view, procs, conn) = start_unixd()?;
+    let e = sys::event_create();
+    ensure_eq!(e.status, 0, "an event to keep");
+    let req = pu::encode_make(1, 1, b"h1").map_err(|_| msg_at(line!()))?;
+    let (code, _, hs) = unixd_call(conn, &req, &[e.a1 as u64])?;
+    ensure_eq!(
+        (code, hs.len()),
+        (pu::status::OK, 1),
+        "a record with a handle"
+    );
+    let r = hs[0];
+    let get = |txid: u32, since: u64| -> Result<(i32, Vec<u8>, usize), Detail> {
+        let req = pu::encode_get(txid, since).map_err(|_| msg_at(line!()))?;
+        let (c, rest, hs) = unixd_call(r, &req, &[])?;
+        let n = hs.len();
+        for h in hs {
+            sys::handle_close(h);
+        }
+        Ok((c, rest, n))
+    };
+    let (_, rest, n) = get(2, 0)?;
+    ensure_eq!(
+        (pu::decode_state(&rest), n),
+        (Some((1, &b"h1"[..])), 1),
+        "the state, and a duplicate of the handle"
+    );
+    // a claim, and a commit that keeps the handle
+    let claim = |txid: u32| -> Result<(u64, i32), Detail> {
+        let (t, theirs) = channel()?;
+        let req = pu::encode_claim(txid, 0).map_err(|_| msg_at(line!()))?;
+        let (code, _, hs) = unixd_call(r, &req, &[theirs])?;
+        for h in hs {
+            sys::handle_close(h);
+        }
+        Ok((t, code))
+    };
+    let (t, code) = claim(3)?;
+    ensure_eq!(code, pu::status::OK, "a claim");
+    let req = pu::encode_commit(4, true, b"h2").map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        unixd_call(t, &req, &[])?.0,
+        pu::status::OK,
+        "a commit that keeps"
+    );
+    sys::handle_close(t);
+    let (_, rest, n) = get(5, 0)?;
+    ensure_eq!(
+        (pu::decode_state(&rest), n),
+        (Some((2, &b"h2"[..])), 1),
+        "the new body, and the handle kept"
+    );
+    // a commit that keeps and carries handles is no commit; the claim is still held, and a release ends it
+    let (t, code) = claim(6)?;
+    ensure_eq!(code, pu::status::OK, "a claim");
+    let e2 = sys::event_create();
+    ensure_eq!(e2.status, 0, "an event to send");
+    let req = pu::encode_commit(7, true, b"bad").map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        unixd_call(t, &req, &[e2.a1 as u64])?.0,
+        pu::status::BAD_REQUEST,
+        "keep with handles is refused"
+    );
+    let (t_next, theirs) = channel()?;
+    let req = pu::encode_claim(8, 0).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        st(sys::channel_write(r, req.as_ptr(), req.len(), &theirs, 1)),
+        Some(S::Ok),
+        "a claim waits"
+    );
+    let w = sys::object_wait(r, sig::READABLE, sys::clock_get() + 300);
+    ensure!(w.status != 0, "it is not answered while the first is held");
+    let req = pu::encode_release(9).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(unixd_call(t, &req, &[])?.0, pu::status::OK, "a release");
+    let w = sys::object_wait(r, sig::READABLE, sys::clock_get() + 5000);
+    ensure_eq!(
+        w.status,
+        0,
+        "the claim that waited is answered at the release"
+    );
+    let mut buf = [0u8; 256];
+    let mut got = [0u64; 3];
+    let n = sys::channel_read(r, buf.as_mut_ptr(), buf.len(), got.as_mut_ptr(), 3);
+    ensure_eq!(n.status, 0, "read the answer");
+    for &h in &got[..n.a2] {
+        sys::handle_close(h);
+    }
+    let (_, code, rest) = pu::decode_reply(&buf[..n.a1]).ok_or_else(|| msg_at(line!()))?;
+    ensure_eq!(
+        (code, pu::decode_state(rest).map(|x| x.0)),
+        (pu::status::OK, Some(2)),
+        "at the version the release left (no change)"
+    );
+    sys::handle_close(t);
+    // a commit that replaces the handles
+    let req = pu::encode_commit(10, false, b"h3").map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        unixd_call(t_next, &req, &[])?.0,
+        pu::status::OK,
+        "a commit that replaces"
+    );
+    sys::handle_close(t_next);
+    let (_, rest, n) = get(11, 0)?;
+    ensure_eq!(
+        (pu::decode_state(&rest), n),
+        (Some((3, &b"h3"[..])), 0),
+        "the handle is gone with the replaced state"
+    );
+    // what is not theirs: a commit and a release on the record's own connection, a claim with no channel, a get on a claim's
+    let req = pu::encode_commit(12, false, b"x").map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        unixd_call(r, &req, &[])?.0,
+        pu::status::NOT_YOURS,
+        "no commit on R"
+    );
+    let req = pu::encode_release(13).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        unixd_call(r, &req, &[])?.0,
+        pu::status::NOT_YOURS,
+        "no release on R"
+    );
+    let req = pu::encode_claim(14, 0).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        unixd_call(r, &req, &[])?.0,
+        pu::status::NOT_YOURS,
+        "a claim with no channel"
+    );
+    let req = pu::encode_claim(15, 0).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        unixd_call(conn, &req, &[])?.0,
+        pu::status::NOT_YOURS,
+        "no claim on the service"
+    );
+    let (t, code) = claim(16)?;
+    ensure_eq!(code, pu::status::OK, "a claim");
+    let req = pu::encode_get(17, 0).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        unixd_call(t, &req, &[])?.0,
+        pu::status::NOT_YOURS,
+        "no get on a claim"
+    );
+    // the limit of claims on one record: this one and thirty-one that wait are the most
+    let mut waiting: Vec<u64> = Vec::new();
+    for i in 0..31u32 {
+        let (mine, theirs) = channel()?;
+        let req = pu::encode_claim(100 + i, 0).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            st(sys::channel_write(r, req.as_ptr(), req.len(), &theirs, 1)),
+            Some(S::Ok),
+            "a claim waits"
+        );
+        waiting.push(mine);
+    }
+    let (extra, code) = claim(200)?;
+    ensure_eq!(code, pu::status::QUOTA, "a thirty-third claim is refused");
+    sys::handle_close(extra);
+    for h in waiting {
+        sys::handle_close(h);
+    }
+    sys::handle_close(t);
+    sys::handle_close(r);
+    let mut counts = unixd_counts(conn)?;
+    for _ in 0..50 {
+        if counts.0 == 0 {
+            break;
+        }
+        nap(100)?;
+        counts = unixd_counts(conn)?;
+    }
+    ensure_eq!(counts, (0, 0, 0), "everything is gone with the last holder");
     sys::handle_close(conn);
     for &p in procs.iter().rev() {
         sys::process_kill(p, 0);
@@ -75764,6 +75945,10 @@ pub fn app_main() -> i32 {
         (
             "unixd_keeps_a_record_and_hands_its_claim_in_turn",
             unixd_keeps_a_record_and_hands_its_claim_in_turn,
+        ),
+        (
+            "unixd_keeps_handles_and_refuses_what_is_not_theirs",
+            unixd_keeps_handles_and_refuses_what_is_not_theirs,
         ),
         (
             "what_a_holder_does_to_a_socket_after_fork_is_seen_by_the_other",

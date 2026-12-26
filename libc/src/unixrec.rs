@@ -221,10 +221,47 @@ pub(crate) fn get(r: u64, since: u64) -> Result<Option<Fetched>, Error> {
     state_of(&rest, hs)
 }
 
+/// The claim channels this process holds (`T` of every [`Claim`] alive), so that a `fork` child closes the copies it was given: the server ends a claim when it hears the close of `T`
+/// or a release, and a clone of `T` in a child that never ends would keep the record claimed for good. A fixed table (no lock: a `fork` may copy it held); a claim with no slot
+/// ends by its release alone.
+static CLAIMS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+
+fn register(t: u64) {
+    for s in &CLAIMS {
+        if s.compare_exchange(0, t, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+fn unregister(t: u64) {
+    for s in &CLAIMS {
+        if s.compare_exchange(t, 0, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+/// In a `fork` child: the claims of the parent's other threads are not this process's: the copies of their channels are closed.
+pub(crate) fn fork_child() {
+    for s in &CLAIMS {
+        let t = s.swap(0, Ordering::AcqRel);
+        if t != 0 {
+            sys::handle_close(t);
+        }
+    }
+}
+
 /// The record's claim, held until [`Claim::commit`] or the drop.
 pub(crate) struct Claim {
     /// The caller's end of the claim's channel.
     t: u64,
+    /// The claim has ended by its commit.
+    done: bool,
     /// The state as the claim found it (`None`: at the version the caller had).
     pub fetched: Option<Fetched>,
 }
@@ -256,7 +293,14 @@ pub(crate) fn claim(r: u64, since: u64) -> Result<Claim, Error> {
         return Err(status_error(st));
     }
     match state_of(&rest, hs) {
-        Ok(fetched) => Ok(Claim { t: mine, fetched }),
+        Ok(fetched) => {
+            register(mine);
+            Ok(Claim {
+                t: mine,
+                done: false,
+                fetched,
+            })
+        }
         Err(e) => {
             sys::handle_close(mine);
             Err(e)
@@ -266,7 +310,7 @@ pub(crate) fn claim(r: u64, since: u64) -> Result<Claim, Error> {
 
 impl Claim {
     /// Write the new state (`keep`: the record's handles stay) and end the claim: the new version. `handles` are duplicates the service keeps (closed here on `Err`).
-    pub(crate) fn commit(self, keep: bool, body: &[u8], handles: &[u64]) -> Result<u64, Error> {
+    pub(crate) fn commit(mut self, keep: bool, body: &[u8], handles: &[u64]) -> Result<u64, Error> {
         let Ok(req) = pu::encode_commit(txid(), keep, body) else {
             for &h in handles {
                 sys::handle_close(h);
@@ -277,6 +321,7 @@ impl Claim {
         if st != pu::status::OK {
             return Err(status_error(st));
         }
+        self.done = true;
         pu::decode_state(&rest)
             .map(|(v, _)| v)
             .ok_or(Error::Errno(5))
@@ -285,6 +330,13 @@ impl Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
+        unregister(self.t);
+        if !self.done {
+            // (a clone of `T` in a `fork` child would keep the claim: it is ended by a request, and by the close for a holder that dies. A failure is the server's end)
+            if let Ok(req) = pu::encode_release(txid()) {
+                let _ = call(self.t, &req, &[]);
+            }
+        }
         // (the server hears the end of the channel and passes the record to the next claim)
         sys::handle_close(self.t);
     }

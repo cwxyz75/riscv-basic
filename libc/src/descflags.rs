@@ -31,6 +31,11 @@ const AUX_REMNANT: u32 = 16;
 /// [`AUX_REMNANT`] as the event's signal bit.
 pub const REMNANT_BIT: u32 = bit(AUX_REMNANT);
 
+/// The description event's bit that a commit to the record pulses (D31): a poll that watches a state another holder may change (a socket not yet bound, listening or connected) is
+/// woken by it and looks again. Never left up: a level that was up would end every wait.
+const AUX_CHANGED: u32 = 32;
+const CHANGED_BIT: u32 = bit(AUX_CHANGED);
+
 /// The event's bit for a flag.
 const fn bit(flag: u32) -> u32 {
     // (`NONBLOCK` is `USER_0`, `SHUT_RD` is `USER_1`)
@@ -169,6 +174,14 @@ impl Shared {
         }
     }
 
+    /// Wake whoever watches the description's state for a change (a raise and a lower of the "changed" bit), if the description has an event.
+    pub fn pulse_changed(&self) {
+        if let Some(ev) = self.event() {
+            sys::object_signal(ev, 0, CHANGED_BIT);
+            sys::object_signal(ev, CHANGED_BIT, 0);
+        }
+    }
+
     /// Raise or lower the "remnant" bit (D33), if the description has an event.
     pub fn set_remnant(&self, on: bool) {
         if let Some(ev) = self.event() {
@@ -267,9 +280,19 @@ impl Gate {
         (self.ev == 0).then_some(self.local | if self.dontwait { NONBLOCK } else { 0 })
     }
 
-    /// The binding that ends the sleep of a receive that waits for a name: `SHUT_RD` or the "bound" bit, if the description is shared.
+    /// The binding that ends the sleep of a receive that waits for a name: `SHUT_RD` or the "bound" bit, if the description is shared. The bit is a latch: once a bind has rung it, a
+    /// level on it is up for good, and a receive that still finds the socket unbound (a bind it cannot learn of: no record service) would spin on it, so it waits for `SHUT_RD` alone.
     pub fn shut_rd_or_bound_binding(&self) -> Option<(u64, u32)> {
-        (self.ev != 0).then_some((self.ev, bit(SHUT_RD) | BOUND_BIT))
+        if self.ev == 0 {
+            return None;
+        }
+        let up = sys::object_signals(self.ev).a1 as u32 & BOUND_BIT != 0;
+        Some((self.ev, bit(SHUT_RD) | if up { 0 } else { BOUND_BIT }))
+    }
+
+    /// The binding that tells a poll of a commit to the record, if the description is shared.
+    pub fn changed_binding(&self) -> Option<(u64, u32)> {
+        (self.ev != 0).then_some((self.ev, CHANGED_BIT))
     }
 
     /// Is the record's remnant bit up (D33)? One `object_signals`, and only for a description with an event.

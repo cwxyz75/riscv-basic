@@ -948,6 +948,7 @@ pub fn fork_abort() {
 pub fn fork_child() {
     // (the parent's lock owners are the parent's: the copies of their channels are closed, so that the parent's death still releases its locks)
     locks::fork_child();
+    crate::unixrec::fork_child();
     // (forked from inside a `vfork` child: its table is this process's only one. The other is forgotten and not dropped: its
     // descriptions were not passed to this process)
     let mut t = FDS.lock();

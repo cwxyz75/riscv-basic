@@ -940,6 +940,99 @@ static void remnant_of_a_message(void) {
     close(q[1]);
 }
 
+/* A poll in one holder is ended by what another holder does to the socket: here a datagram socket, not bound, that the child binds and sends to. */
+static void poll_hears_the_child(void) {
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0);
+    CHECK(s >= 0, "a datagram socket, not bound");
+    pid_t kid = fork();
+    if (kid == 0) {
+        struct pollfd none = {-1, 0, 0};
+        poll(&none, 0, 300); /* (the parent is polling by now) */
+        if (bind_path(s, "u_af7.sock") != 0) _exit(2);
+        int c = socket(AF_UNIX, SOCK_DGRAM, 0);
+        struct sockaddr_un a;
+        socklen_t n = path_addr(&a, "u_af7.sock");
+        _exit(c >= 0 && sendto(c, "go", 2, 0, (struct sockaddr *)&a, n) == 2 ? 0 : 3);
+    }
+    struct pollfd p = {s, POLLIN, 0};
+    char b[4];
+    CHECK(poll(&p, 1, 20000) == 1 && (p.revents & POLLIN), "a poll that waits on the socket is ended by the child's bind and send");
+    CHECK(recv(s, b, sizeof b, MSG_DONTWAIT) == 2 && memcmp(b, "go", 2) == 0, "and the parent reads what was sent");
+    CHECK(child_done(kid), "the child ends well");
+    close(s);
+    unlink_leaf("u_af7.sock");
+}
+
+/* A stream end that crossed to another process by SCM_RIGHTS is the same description there (D31, D33): the parent reads part of a message that came with a descriptor, and the process that was
+ * sent the end reads the rest. */
+static void remnant_after_scm(void) {
+    int q[2], cp[2], up[2], dn[2], f[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, q) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, cp) == 0 && pipe(up) == 0 && pipe(dn) == 0 && pipe(f) == 0,
+          "a stream pair, a pair to send it over, and pipes");
+    char data[] = "abcdef", ctl[CMSG_SPACE(sizeof(int))];
+    struct iovec iov = {data, 6};
+    struct msghdr m;
+    memset(&m, 0, sizeof m);
+    memset(ctl, 0, sizeof ctl);
+    m.msg_iov = &iov;
+    m.msg_iovlen = 1;
+    m.msg_control = ctl;
+    m.msg_controllen = sizeof ctl;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &f[0], sizeof(int));
+    CHECK(sendmsg(q[1], &m, 0) == 6, "six bytes and a descriptor are sent");
+    pid_t kid = fork();
+    if (kid == 0) {
+        char b[4], x, rc[CMSG_SPACE(sizeof(int))];
+        close(q[0]); /* (what comes by the message is the way to the description) */
+        close(q[1]);
+        struct iovec riov = {&x, 1};
+        struct msghdr r;
+        memset(&r, 0, sizeof r);
+        r.msg_iov = &riov;
+        r.msg_iovlen = 1;
+        r.msg_control = rc;
+        r.msg_controllen = sizeof rc;
+        if (!ready(cp[1]) || recvmsg(cp[1], &r, 0) != 1 || CMSG_FIRSTHDR(&r) == NULL) _exit(2);
+        int e;
+        memcpy(&e, CMSG_DATA(CMSG_FIRSTHDR(&r)), sizeof e);
+        if (write(dn[1], "g", 1) != 1 || !told(up[0], 'r')) _exit(3);
+        _exit(ready(e) && read_exact(e, b, 3) == 3 && memcmp(b, "def", 3) == 0 ? 0 : 4);
+    }
+    char one = 'x', cc[CMSG_SPACE(sizeof(int))];
+    struct iovec oiov = {&one, 1};
+    struct msghdr o;
+    memset(&o, 0, sizeof o);
+    memset(cc, 0, sizeof cc);
+    o.msg_iov = &oiov;
+    o.msg_iovlen = 1;
+    o.msg_control = cc;
+    o.msg_controllen = sizeof cc;
+    struct cmsghdr *oc = CMSG_FIRSTHDR(&o);
+    oc->cmsg_level = SOL_SOCKET;
+    oc->cmsg_type = SCM_RIGHTS;
+    oc->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(oc), &q[0], sizeof(int));
+    CHECK(sendmsg(cp[0], &o, 0) == 1 && told(dn[0], 'g'), "the stream's read end is sent to the child");
+    char b[4], rc[CMSG_SPACE(sizeof(int))];
+    struct iovec riov = {b, 3};
+    struct msghdr r;
+    memset(&r, 0, sizeof r);
+    r.msg_iov = &riov;
+    r.msg_iovlen = 1;
+    r.msg_control = rc;
+    r.msg_controllen = sizeof rc;
+    CHECK(recvmsg(q[0], &r, 0) == 3 && memcmp(b, "abc", 3) == 0 && CMSG_FIRSTHDR(&r) != NULL, "the parent reads three bytes, and gets the descriptor");
+    CHECK(write(up[1], "r", 1) == 1 && child_done(kid), "the process that was sent the end reads the other three");
+    close(q[0]);
+    close(q[1]);
+    close(cp[0]);
+    close(cp[1]);
+}
+
 static int afterfork(void) {
     bound_by_the_child();
     connected_by_the_child();
@@ -947,6 +1040,8 @@ static int afterfork(void) {
     bound_while_it_waits();
     dgram_connected_by_the_child();
     remnant_of_a_message();
+    poll_hears_the_child();
+    remnant_after_scm();
     printf(failures ? "FAILED: %d\n" : "all ok\n", failures);
     return failures ? 1 : 0;
 }

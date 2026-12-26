@@ -23,12 +23,15 @@ pub mod op {
     pub const MAKE: u16 = 1;
     /// On `R`: `since u64`. Answers the state, or `OK` with the version alone when it is `since`.
     pub const GET: u16 = 2;
-    /// On `R`: `since u64`, and one handle, the end `T` of a channel of the caller's. Answers as `GET` (always the whole state) once the claim is the caller's.
+    /// On `R`: `since u64`, and one handle, the end `T` of a channel of the caller's. Answers as `GET` (the version alone when it is `since`) once the claim is the caller's.
     pub const CLAIM: u16 = 3;
     /// On `T`: the new state (`arg` bit 0 [`KEEP`]: the handles stay as they are, none are sent). Ends the claim; answers the new version.
     pub const COMMIT: u16 = 4;
     /// On any connection: the server's counts, for the tests.
     pub const INFO: u16 = 5;
+    /// On `T`: end the claim with no change (a holder that is done with a claim it did not commit; closing `T` does the same, but a `fork` may have cloned `T`, and the
+    /// server then never hears the close). Answers `OK`.
+    pub const RELEASE: u16 = 6;
 }
 
 /// `Commit`'s `arg` bit 0: keep the record's handles (the request carries none).
@@ -62,6 +65,7 @@ pub enum Request<'a> {
     Claim { since: u64 },
     Commit { keep: bool, body: &'a [u8] },
     Info,
+    Release,
 }
 
 /// `txid` and the request of `b`; `Err(Some(txid))` for a malformed one that had a `txid`.
@@ -93,6 +97,7 @@ pub fn decode_request(b: &[u8]) -> Result<(u32, Request<'_>), Option<u32>> {
             }
         }
         op::INFO if arg == 0 && rest.is_empty() => Request::Info,
+        op::RELEASE if arg == 0 && rest.is_empty() => Request::Release,
         _ => return Err(txid),
     };
     Ok((t, r))
@@ -147,6 +152,10 @@ pub fn encode_commit(txid: u32, keep: bool, body: &[u8]) -> Result<FVec<u8>, NoM
         e.bytes(body);
         e.done()
     })
+}
+
+pub fn encode_release(txid: u32) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| header(out, txid, op::RELEASE, 0, 0)?.done())
 }
 
 pub fn encode_info(txid: u32) -> Result<FVec<u8>, NoMemory> {
@@ -247,6 +256,10 @@ mod tests {
         assert_eq!(
             decode_request(&encode_info(2).unwrap()),
             Ok((2, Request::Info))
+        );
+        assert_eq!(
+            decode_request(&encode_release(3).unwrap()),
+            Ok((3, Request::Release))
         );
     }
 

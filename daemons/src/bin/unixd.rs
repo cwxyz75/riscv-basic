@@ -6,7 +6,7 @@
 //! * **A record's life is its holders'.** `Make` answers one end `R` of a channel the server serves the other end of; every holder holds a handle to that one end (a `fork` clones
 //!   it, a bundle carries a duplicate), so the kernel's count of holders is the record's: the server hears `PEER_CLOSED` when the last lets go, and frees the record with its handles.
 //! * **A claim is the one writer.** `Claim` carries an end `T` of a channel the caller made; the server serves the other end. The caller holds the record's claim until it sends
-//!   `Commit` on `T` or closes `T` (a caller that dies releases it, and nothing changes). A claim that finds the record claimed is **answered when the claim before it ends**: the
+//!   `Commit` or `Release` on `T` or closes `T` (a caller that dies releases it, and nothing changes). A claim that finds the record claimed is **answered when the claim before it ends**: the
 //!   wait is the server's, in the order the claims came, ended by the claim's end and by nothing else (no timer, no retry).
 //! * **A read takes no claim.** `Get` answers the last committed state, or `OK` with the version alone when the caller has it already.
 //!
@@ -22,16 +22,32 @@ use rt::abi::rights::Rights;
 use rt::service::{self, Core, Req, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
-use svc::Limits;
+use svc::{AccountId, Limits};
 
-/// What one client (one process's connection) may have open at once: its records and its claims.
+/// What one client (one process's connection) may have open at once: its records and its claims, and the bytes its records keep (their bodies and a fixed cost each).
 const CLIENT: Limits = Limits {
     conns: 2048,
-    held_bytes: u32::MAX,
+    held_bytes: 2 * 1024 * 1024,
     inflight: u32::MAX,
     stream_bytes: u64::MAX,
     file_bytes: u32::MAX,
 };
+
+/// What all clients together may have: the server's own memory is the clients' to fill, and this is where it stops.
+const ROOT: Limits = Limits {
+    conns: 32 * 1024,
+    held_bytes: 64 * 1024 * 1024,
+    inflight: u32::MAX,
+    stream_bytes: u64::MAX,
+    file_bytes: u32::MAX,
+};
+
+/// What a record costs beside its body (its slot, its handles, its connection's state), charged as held bytes.
+const RECORD_COST: u32 = 256;
+
+/// The claims one record may have at once (held and waiting): the holders of one description are a few threads of a few processes. A hostile holder can make a record's other
+/// holders wait for its claim, and no more than this many connections of the maker's account.
+const MAX_CLAIMS: usize = 32;
 
 enum Conn {
     /// The listener the registry forwards opens to.
@@ -53,6 +69,9 @@ struct Waiter {
 }
 
 struct Rec {
+    /// The account that was charged for the record (its maker's) and what it was charged.
+    account: AccountId,
+    charged: u32,
     ver: u64,
     body: FVec<u8>,
     handles: [u64; pu::MAX_HANDLES],
@@ -104,9 +123,19 @@ fn dups(r: &Rec) -> Result<FVec<u64>, NoMemory> {
 
 impl Unixd {
     fn refuse(&mut self, rq: Req, txid: u32, status: i32) {
-        if let Ok(b) = pu::encode_status(txid, status) {
-            let _ = self.core.reply(rq, b, None);
+        let key = rq.key;
+        match pu::encode_status(txid, status) {
+            Ok(b) => {
+                let _ = self.core.reply(rq, b, None);
+            }
+            // (no room even for this: the call is not left unanswered, its connection ends and the caller hears that)
+            Err(_) => self.core.close_conn(key),
         }
+    }
+
+    /// The cost of a record of `body` bytes.
+    fn cost(body: usize) -> u32 {
+        (body as u32).saturating_add(RECORD_COST)
     }
 
     fn rec(&mut self, id: usize, gen: u32) -> Option<&mut Rec> {
@@ -155,9 +184,15 @@ impl Unixd {
             close(hs);
             return self.refuse(rq, txid, pu::status::NO_MEMORY);
         };
+        let charged = Self::cost(body.len());
+        if self.core.accounts().charge_held(account, charged).is_err() {
+            close(hs);
+            return self.refuse(rq, txid, pu::status::QUOTA);
+        }
         let c = sys::channel_create();
         if c.status != 0 {
             close(hs);
+            self.core.release_held(account, charged);
             return self.refuse(rq, txid, pu::status::NO_MEMORY);
         }
         let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
@@ -169,6 +204,7 @@ impl Unixd {
                     close(hs);
                     sys::handle_close(mine);
                     sys::handle_close(theirs);
+                    self.core.release_held(account, charged);
                     return self.refuse(rq, txid, pu::status::NO_MEMORY);
                 }
                 self.recs.len() - 1
@@ -184,6 +220,7 @@ impl Unixd {
                 close(hs);
                 sys::handle_close(mine);
                 sys::handle_close(theirs);
+                self.core.release_held(account, charged);
                 let st = match e {
                     svc::Refuse::Quota => pu::status::QUOTA,
                     _ => pu::status::NO_MEMORY,
@@ -197,6 +234,8 @@ impl Unixd {
         self.recs[id] = Slot {
             gen,
             rec: Some(Rec {
+                account,
+                charged,
                 ver: 1,
                 body: keep,
                 handles,
@@ -207,14 +246,14 @@ impl Unixd {
             }),
         };
         let Ok(b) = pu::encode_state(txid, 1, &[]) else {
-            // (the record's own end closing frees it: the caller never hears of it)
+            // (the record's own end closing frees it, with its handles: the caller is told)
             sys::handle_close(theirs);
-            return;
+            return self.refuse(rq, txid, pu::status::NO_MEMORY);
         };
         let mut out: FVec<u64> = FVec::new();
         if out.try_push(theirs).is_err() {
             sys::handle_close(theirs);
-            return;
+            return self.refuse(rq, txid, pu::status::NO_MEMORY);
         }
         let _ = self.core.reply_handles(rq, b, out);
     }
@@ -237,6 +276,13 @@ impl Unixd {
             return self.refuse(rq, txid, pu::status::GONE);
         }
         // (the room for the claim's key and its place in the line is taken before the connection is made)
+        if self
+            .rec(id, gen)
+            .is_some_and(|r| r.claims.len() >= MAX_CLAIMS)
+        {
+            sys::handle_close(hs[0]);
+            return self.refuse(rq, txid, pu::status::QUOTA);
+        }
         let reserved = match self.rec(id, gen) {
             Some(r) => r.claims.try_reserve(1).is_ok() && r.waiters.try_reserve(1).is_ok(),
             None => false,
@@ -331,7 +377,27 @@ impl Unixd {
             close(hs);
             return self.refuse(rq, txid, pu::status::NO_MEMORY);
         };
+        // (the record's charge follows its body)
+        let cost = Self::cost(body.len());
+        let Some((account, old)) = self.rec(id, gen).map(|r| (r.account, r.charged)) else {
+            close(hs);
+            return;
+        };
+        if cost > old {
+            if self
+                .core
+                .accounts()
+                .charge_held(account, cost - old)
+                .is_err()
+            {
+                close(hs);
+                return self.refuse(rq, txid, pu::status::QUOTA);
+            }
+        } else if cost < old {
+            self.core.release_held(account, old - cost);
+        }
         let Some(r) = self.rec(id, gen) else { return };
+        r.charged = cost;
         r.body = new_body;
         if !keep {
             r.drop_handles();
@@ -428,6 +494,18 @@ impl Service for Unixd {
             (pu::Request::Commit { keep, body }, Some(Conn::Claim { .. })) => {
                 self.commit(rq, txid, keep, body, hs)
             }
+            (pu::Request::Release, Some(&Conn::Claim { id, gen, .. })) if hs.is_empty() => {
+                // (the claim ends with no change; a release by a claim that is only waiting is refused: the caller's call for it is still unanswered)
+                let holds = self.rec(id, gen).is_some_and(|r| r.claim == Some(key));
+                if !holds {
+                    return self.refuse(rq, txid, pu::status::NOT_YOURS);
+                }
+                if let Ok(b) = pu::encode_state(txid, 0, &[]) {
+                    let _ = self.core.reply(rq, b, None);
+                }
+                self.core.close_conn(key);
+                self.pass_on(id, gen, key);
+            }
             (pu::Request::Info, Some(_)) if hs.is_empty() => self.info(rq, txid),
             _ => {
                 for &h in hs {
@@ -457,6 +535,7 @@ impl Service for Unixd {
                     return;
                 };
                 r.drop_handles();
+                self.core.release_held(r.account, r.charged);
                 for w in r.waiters.iter() {
                     self.refuse(w.req, w.txid, pu::status::GONE);
                 }
@@ -497,7 +576,7 @@ pub fn app_main() -> i32 {
     let mut d = Unixd {
         core: Core::new(
             p.a1 as u64,
-            Limits::NONE,
+            ROOT,
             rt::abi::limits::MAX_MSG_BYTES,
             rt::abi::limits::MAX_MSG_HANDLES,
             30_000,
