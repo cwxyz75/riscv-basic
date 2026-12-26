@@ -1693,3 +1693,12 @@ It changes the last-but-one bullet of item 6 of the amendment of 2026-12-20 (fou
 1. End-of-stream on the data socket is a **clean end-of-file if bit 2 (FIN) is up**, whether or not bit 3 (RESET) is also up. With bit 3 up and bit 2 not, or the socket peer-closed with neither bit, it is `ECONNRESET`. Every byte before the FIN is read first, as before.
 2. A write after a reset still fails (`EPIPE`, or `ECONNRESET` as the errno table says); only the read side changes.
 3. `proto::net::bits::is_clean_end` and INVARIANTS NET18 follow in the ticket T404.
+
+## Amendment 2026-12-26 (second): text that the `ipc-kernel` and `sockets` epics made stale — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("Please update all those 'stale-specs' problems"). It makes the text say what the code does after the `ipc-kernel` and `sockets` epics; it changes no behaviour. The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+1. **Section 3.3, the row "`MAX_IPC_BYTES` is 2 MiB for the whole system; a launched program's job gets 192 KiB of IPC bytes and 256 objects".** The first clause no longer holds: the system-wide cap on queued bytes is gone (KERNEL-V1-SPEC, as amended on 2026-12-20, OD429; IPK4). A socket's pages are kernel bytes of the job that made it, and an unread byte is paid by the job that holds it. The job figures are the launcher's, set under KERNEL-V1-SPEC section 4.7 as amended.
+2. **Section 14, open point 3, "should `MAX_IPC_BYTES` (2 MiB) be raised or tied to RAM".** Answered: there is no such constant. What remains of the question is the per-job allowance of a program with a network view (6.4), which the launcher sets.
+3. **Section 11 (the benchmark list), `net_bkl_profile_tcp`.** No check by that name exists. The measurements of the list are the four named before it; the big-lock acquisition and wait counts are read from the kernel's own counters where a run wants them, and no check asserts them.
+4. **Section 5.15, the counter `client_write_wait`.** It counts a write into a client's socket that was **refused with SHOULD_WAIT or taken in part**: in both the stream then waits for the client's read (a one-shot binding on WRITABLE). A write taken whole is not counted. `client_quota_wait` is as the amendment of 2026-12-20 (third) says.
