@@ -1109,10 +1109,21 @@ impl Core {
         let Some(e) = self.tcp.conns.get_mut(&id) else {
             return;
         };
+        // (a connection whose write side is shut already, its FIN acknowledged or not, still has the peer's FIN to wait for: the stack shuts the write side when the
+        // client's socket closes, and the owner's channel closes after, so the release often finds FIN-WAIT-2 with nothing unacknowledged. Resetting it
+        // would send the peer a RST that discards what it has not read, a connection it has not accepted yet included)
         let draining = e.established
             && e.conn.readable() == 0
             && (e.conn.unacked() > 0
-                || matches!(e.conn.state(), State::Established | State::CloseWait));
+                || matches!(
+                    e.conn.state(),
+                    State::Established
+                        | State::CloseWait
+                        | State::FinWait1
+                        | State::FinWait2
+                        | State::Closing
+                        | State::LastAck
+                ));
         if !draining {
             e.conn.abort();
             self.tcp_touch(id);

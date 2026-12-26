@@ -76183,6 +76183,38 @@ pub fn app_main() -> i32 {
             net_tests::four_processes_accept_from_one_listener_and_lose_none,
         ),
         (
+            "four_processes_accept_connections_whose_clients_wrote_and_closed",
+            net_tests::four_processes_accept_connections_whose_clients_wrote_and_closed,
+        ),
+        (
+            "a_child_finishes_its_parents_connection",
+            net_tests::a_child_finishes_its_parents_connection,
+        ),
+        (
+            "a_child_that_exits_leaves_the_parents_connection_alone",
+            net_tests::a_child_that_exits_leaves_the_parents_connection_alone,
+        ),
+        (
+            "an_exec_ed_program_serves_an_inherited_listener",
+            net_tests::an_exec_ed_program_serves_an_inherited_listener,
+        ),
+        (
+            "an_inetd_style_program_is_served_by_the_connection_at_0_1_and_2",
+            net_tests::an_inetd_style_program_is_served_by_the_connection_at_0_1_and_2,
+        ),
+        (
+            "a_pre_forked_echo_server_serves_every_client_once",
+            net_tests::a_pre_forked_echo_server_serves_every_client_once,
+        ),
+        (
+            "two_processes_receive_from_one_udp_socket_without_spinning",
+            net_tests::two_processes_receive_from_one_udp_socket_without_spinning,
+        ),
+        (
+            "a_connected_udp_socket_sends_to_the_peer_another_process_gave_it",
+            net_tests::a_connected_udp_socket_sends_to_the_peer_another_process_gave_it,
+        ),
+        (
             "an_accepter_that_dies_after_the_match_loses_no_connection",
             net_tests::an_accepter_that_dies_after_the_match_loses_no_connection,
         ),
@@ -77259,6 +77291,14 @@ pub fn app_main() -> i32 {
                 "a_listener_waits_for_the_bit_and_nothing_else",
                 "an_edge_triggered_listener_hears_every_arrival",
                 "four_processes_accept_from_one_listener_and_lose_none",
+                "four_processes_accept_connections_whose_clients_wrote_and_closed",
+                "a_child_finishes_its_parents_connection",
+                "a_child_that_exits_leaves_the_parents_connection_alone",
+                "an_exec_ed_program_serves_an_inherited_listener",
+                "an_inetd_style_program_is_served_by_the_connection_at_0_1_and_2",
+                "a_pre_forked_echo_server_serves_every_client_once",
+                "two_processes_receive_from_one_udp_socket_without_spinning",
+                "a_connected_udp_socket_sends_to_the_peer_another_process_gave_it",
                 "an_accepter_that_dies_after_the_match_loses_no_connection",
                 "a_refused_accept_leaves_the_connection_waiting",
                 "a_lingering_close_after_a_clean_finish_does_not_wait",

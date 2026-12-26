@@ -28,9 +28,7 @@
 //! **What is shared and what is not.** Handles are the same objects (a pipe or a connection to a file server is one for both; file requests are
 //! `channel_call`s that pick their own replies, `rt::fs`, `spawn.rs`), open files share their offsets (a file's stream is the same object in both, `fd.rs`), `MAP_SHARED` mappings are the same
 //! pages. Everything else is copied at the moment of the call: memory, the signal handlers and mask (pending signals and alarms are not), the
-//! environment, the buffers of standard I/O. **Sockets** (`socket()`) are not inherited: their state is a connection to the network stack with
-//! buffers of the library's own, which cannot be in two processes, so a child has no socket descriptors (`EBADF`) and its network connection is
-//! opened afresh at its first use; pipes and standard streams are handles and work. A child that outlives its parent is ended with it (the
+//! environment, the buffers of standard I/O. **Sockets** (`socket()`) are inherited like any descriptor (SKT3): a connection, a listener and a datagram endpoint are handles of the stack's own objects, the same for both processes, and the stack's record of them (addresses, error, options) is the same too. The flags (`O_NONBLOCK`, `shutdown(SHUT_RD)`) are the description's event, shared. What a process remembers of a socket (the time-outs, a positive `SO_LINGER` time) is copied: each side's own after the `fork`. The connection to the network stack is shared (the kernel gives each call its own reply); pipes and standard streams are handles and work. A child that outlives its parent is ended with it (the
 //! parent's process handle is the one whose closing ends a created process).
 
 use crate::errno;
@@ -471,8 +469,8 @@ unsafe extern "C" fn os_fork_child_main(ctx: *mut Ctx, _a1: usize, lib: usize) -
     crate::reactor::fork_child();
     crate::spawn::fork_child();
     crate::fd::fork_child();
-    crate::socket::fork_child();
-    // (after the sockets are gone: what an epoll set still has is bound to a port of the child's own)
+    // (the sockets are the parent's handles at the same values, as the pipes are; the connection to the stack is shared too, for the kernel gives each call its own reply)
+    // (what an epoll set still has is bound to a port of the child's own)
     crate::poll::fork_child();
     crate::fd::rebuild_sets();
     let hs = handlers();

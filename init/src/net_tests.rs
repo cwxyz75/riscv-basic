@@ -3530,6 +3530,147 @@ pub fn net_udp_is_the_hosts_in_a_c_program() -> Outcome {
     r
 }
 
+// ---------------------------------------------------------------------------------------------------- SKT3
+
+/// `ctest prefork MODE` (`libc/tests/c/prefork.c`) with the network view as `/svc` and the spawn service the shell gives (every `posix_spawn` starts `ctest` again, with the
+/// descriptors the request names, in the program's own job, as `ctest_case_out` does): the program's standard output, which must be the transcript of a Linux host
+/// (`prefork_MODE.expected`) and the exit code 0. The program and everything it made end with the job, which is checked empty.
+fn prefork_over_the_stack(mode: &str, want: &str) -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"skt3: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let _warm = f.connect(b"net")?;
+        let bi = boot_image_vmo()?;
+        let (off, len) = image_entry(bi, b"bin/ctest")?;
+        let image = rt::spawn::ImageRef {
+            vmo: bi,
+            offset: off,
+            len,
+        };
+        let root = root_job()?;
+        let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        let (out_mine, out_theirs) = socket()?;
+        let (spawn_mine, spawn_theirs) = channel()?;
+        let svc_view = f.view(b"net")?;
+        let s = crate::startup_of_vecs(
+            vec![
+                b"ctest".to_vec(),
+                b"prefork".to_vec(),
+                mode.as_bytes().to_vec(),
+            ],
+            vec![],
+            vec![(b"/svc".to_vec(), 1)],
+            vec![(Role::Stdout, 0), (Role::ServiceSpawn, 2)],
+        );
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        let p = image
+            .spawn_in(&bytes, &[out_theirs, svc_view.ch, spawn_theirs], j)
+            .map_err(|e| {
+                let mut d = Detail::new();
+                let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+                d
+            })?;
+        serve_spawns(spawn_mine, image, j, None)?;
+        sys::handle_close(spawn_mine);
+        if let Err(e) = wait_ended(p, 60_000) {
+            sys::process_kill(p, 0);
+            let said = read_to_end(out_mine).unwrap_or_default();
+            return Err(detail(&alloc::format!(
+                "{}; the program had printed {:?}",
+                String::from_utf8_lossy(e.as_bytes()),
+                String::from_utf8_lossy(&said)
+            )));
+        }
+        let code = sys::process_exit_code(p).a1 as i64;
+        sys::handle_close(p);
+        let got = read_to_end(out_mine)?;
+        sys::handle_close(out_mine);
+        let text = String::from_utf8_lossy(&got).into_owned();
+        if text != want || code != 0 {
+            for line in text.lines() {
+                let mut l = b"skt3: c|".to_vec();
+                l.extend_from_slice(&line.as_bytes()[..line.len().min(200)]);
+                sys::debug_write(&l);
+            }
+        }
+        // (the children, the workers and the programs it started were all ended, or end with their job)
+        sys::job_kill(j, 0);
+        job_settled(j, R::Processes, 0)?;
+        sys::handle_close(j);
+        sys::handle_close(root);
+        ensure!(
+            code != 99,
+            "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+        );
+        ensure_eq!(text, want, "ctest prefork printed what the host prints");
+        ensure_eq!(code, 0, "ctest prefork exits 0");
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SKT3: a child finishes its parent's connection. The parent forks a child, writes, and exits first; the child's bytes follow the parent's and its close ends the stream cleanly.
+pub fn a_child_finishes_its_parents_connection() -> Outcome {
+    prefork_over_the_stack(
+        "finish",
+        include_str!("../../libc/tests/c/prefork_finish.expected"),
+    )
+}
+
+/// SKT3: a child that closes or exits leaves the parent's connection alone, with `SO_LINGER {1, 0}` set (only the last close is the reset), and sees the option.
+pub fn a_child_that_exits_leaves_the_parents_connection_alone() -> Outcome {
+    prefork_over_the_stack(
+        "leave",
+        include_str!("../../libc/tests/c/prefork_leave.expected"),
+    )
+}
+
+/// SKT3: a program started by `posix_spawn` serves the listener it inherited, after its starter closed its own copy (the program has no view of `/svc/net`: it makes no new socket).
+pub fn an_exec_ed_program_serves_an_inherited_listener() -> Outcome {
+    prefork_over_the_stack(
+        "serve",
+        include_str!("../../libc/tests/c/prefork_serve.expected"),
+    )
+}
+
+/// SKT3: a program started `inetd`-style, the connection as its 0, 1 and 2: reads, writes, stdio and error output go over it, and the time-outs and the lingering close came with it.
+pub fn an_inetd_style_program_is_served_by_the_connection_at_0_1_and_2() -> Outcome {
+    prefork_over_the_stack(
+        "inetd",
+        include_str!("../../libc/tests/c/prefork_inetd.expected"),
+    )
+}
+
+/// SKT3: a pre-forked echo server: four workers accept from one listener, every one of eight clients is served once.
+pub fn a_pre_forked_echo_server_serves_every_client_once() -> Outcome {
+    prefork_over_the_stack(
+        "echo",
+        include_str!("../../libc/tests/c/prefork_echo.expected"),
+    )
+}
+
+/// SKT3: two processes blocked in `recvfrom` on one datagram socket take one datagram each, and neither spins while the other holds the socket (each made a few system calls, counted
+/// by the C library: a channel end's READABLE counts only what a read can take, NR8).
+pub fn two_processes_receive_from_one_udp_socket_without_spinning() -> Outcome {
+    prefork_over_the_stack(
+        "udp",
+        include_str!("../../libc/tests/c/prefork_udp.expected"),
+    )
+}
+
+/// SKT3: a datagram socket another process connected elsewhere sends, with no address, to the peer it has now, in either direction.
+pub fn a_connected_udp_socket_sends_to_the_peer_another_process_gave_it() -> Outcome {
+    prefork_over_the_stack(
+        "udppeer",
+        include_str!("../../libc/tests/c/prefork_udppeer.expected"),
+    )
+}
+
 // ---------------------------------------------------------------------------------------------------- S9 step 7b
 
 /// Run a program from the boot image with `/svc` = a view of `net` (and extra namespace entries), collect its standard output
@@ -4185,6 +4326,113 @@ pub fn four_processes_accept_from_one_listener_and_lose_none() -> Outcome {
         ensure!(
             calls <= 4 * i64::from(N),
             "at most four calls for each connection"
+        );
+        for h in hands {
+            h.finish();
+        }
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SKT3 (a defect found in SKT2's review): the same four processes and one listener, but each of the 1,000 clients writes its number and closes at once (a wave of
+/// 50 is dropped as soon as the next is wanted). Every connection is taken once and its number read, with the client's FIN behind the number: none is reset in the
+/// queue. `netd_counter` 40 (`rst_sent`) and 43 (`orphan_reset`) are printed.
+pub fn four_processes_accept_connections_whose_clients_wrote_and_closed() -> Outcome {
+    const N: u32 = 1000;
+    const WAVE: u32 = 50;
+    const PROCS: usize = 4;
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        let l = net
+            .listen_stream_with(8106, N as usize, 0, (4096, 4096), t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let mut hands = Vec::new();
+        for _ in 0..PROCS {
+            let h = stream_proto::Hand::start_as(0, 174)?;
+            let dup = ok(
+                sys::handle_duplicate(l.channel(), rt::abi::rights::Rights::SAME.0),
+                "duplicate the listener's channel",
+            )?
+            .a1 as u64;
+            h.send_data(b'L', &l.port.to_le_bytes(), Some(dup))?;
+            ensure_eq!(h.reply_within(5000)?.status, 0, "the holder was made");
+            hands.push(h);
+        }
+        // (they run until 3 s pass with nothing to accept)
+        for h in &hands {
+            h.send_data(b'R', &3000u16.to_le_bytes(), None)?;
+        }
+        let mut next = 0u32;
+        while next < N {
+            let mut wave = Vec::new();
+            for _ in 0..WAVE.min(N - next) {
+                let p = net
+                    .begin_connect([10, 0, 2, 15], 8106, 0, 4096, 4096, t(30_000))
+                    .map_err(|e| detail(&alloc::format!("begin_connect {e:?}")))?;
+                wave.push((next, p));
+                next += 1;
+            }
+            for (id, p) in &wave {
+                p.finish_connect(t(30_000))
+                    .map_err(|e| detail(&alloc::format!("connection {id}: {e:?}")))?;
+                p.write_all(&id.to_le_bytes(), t(30_000))
+                    .map_err(|e| detail(&alloc::format!("connection {id}: write {e:?}")))?;
+            }
+            // (each client closes now, with its number sent: its FIN follows the data)
+            drop(wave);
+        }
+        let (mut count, mut unreadable, mut sum) = (0u32, 0u32, 0u32);
+        let mut taken = [0u8; 128];
+        for (i, h) in hands.iter().enumerate() {
+            let rep = h.reply_within(120_000)?;
+            println!(
+                "closing clients: process {i} took {} connections ({} accepted and then unreadable) in {} calls",
+                rep.a & 0xffff,
+                rep.a >> 16,
+                rep.status
+            );
+            count += rep.a & 0xffff;
+            unreadable += rep.a >> 16;
+            sum = sum.wrapping_add(rep.c);
+            let w = sys::object_wait(h.ch, sig::READABLE, t(10_000));
+            ensure_eq!(w.status, 0, "the holder's list of numbers");
+            let mut b = [0u8; 129];
+            let r = sys::channel_read(h.ch, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+            ensure_eq!((r.status, r.a1), (0, 129), "the list is 129 bytes");
+            for (k, byte) in b[1..].iter().enumerate() {
+                taken[k] |= *byte;
+            }
+        }
+        for (id, what) in [
+            (40u16, "rst_sent"),
+            (42, "listen_overflow"),
+            (43, "orphan_reset"),
+            (54, "no_memory"),
+        ] {
+            println!(
+                "closing clients: netd {what} = {}",
+                netd_counter(&mut cfg, id)?
+            );
+        }
+        let missing: Vec<u32> = (0..N)
+            .filter(|&n| taken[n as usize / 8] & (1 << (n % 8)) == 0)
+            .collect();
+        println!("closing clients: missing {missing:?}");
+        ensure_eq!(unreadable, 0, "no connection was reset in the queue");
+        ensure_eq!(count, N, "every connection was accepted, and none twice");
+        ensure_eq!(
+            sum,
+            (0..N).fold(0u32, |a, b| a.wrapping_add(b)),
+            "each connection was served once: the numbers add up"
         );
         for h in hands {
             h.finish();

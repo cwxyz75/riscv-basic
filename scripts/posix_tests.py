@@ -22,6 +22,7 @@ every case with `main` renamed, runs it, and prints the transcript the OS's `cte
     posix_tests.py --pollmany-c       print the host's transcript of `libc/tests/c/pollmany.c` (`ctest pollmany`, a test of the suite; a Linux host's)
     posix_tests.py --fdkinds-c        print the host's transcript of `libc/tests/c/fdkinds.c` (`ctest fdkinds`, a test of the suite; a Linux host's)
     posix_tests.py --inherit-c        print the host's transcripts of `libc/tests/c/inherit.c` (`ctest inherit run` and `actions`, DSC2; a Linux host's)
+    posix_tests.py --prefork-c MODE   print the host's transcript of `libc/tests/c/prefork.c` MODE (SKT3: `finish`, `leave`, `serve`, `inetd`, `echo`, `udp`, `udppeer`)
     posix_tests.py --shareflags-c     print the host's transcript of `libc/tests/c/shareflags.c` (`ctest shareflags run`, DSC3; a Linux host's)
     posix_tests.py --pidfd-c          print the host's transcript of `libc/tests/c/pidfd.c` (`ctest pidfd run`, DSC5; a Linux host's: macOS has no `pidfd_open`)
     posix_tests.py --memfd-c          print the host's transcript of `libc/tests/c/memfd.c` (`ctest memfd run`, DSC5; a Linux host's: macOS has no `memfd_create`)
@@ -328,6 +329,9 @@ def wait_c_expected(name, *args, expected=None):
     return want
 
 
+PREFORK_MODES = ("finish", "leave", "serve", "inetd", "echo", "udp", "udppeer")
+
+
 def wait_self_test():
     """The C programs of the waiting calls (EPL1, EPL2), which a Linux host builds and runs in seconds: the feature gate's part of `--self-test`."""
     wait_c_expected("epoll")
@@ -342,6 +346,9 @@ def wait_self_test():
     wait_c_expected("inherit", "run", "/tmp")
     # DSC3: status flags shared between processes (the host is the oracle)
     wait_c_expected("shareflags", "run")
+    # SKT3: sockets across fork, exec and posix_spawn (the host is the oracle; the datagram receive counts system calls only on the OS)
+    for mode in PREFORK_MODES:
+        wait_c_expected("prefork", mode, expected=f"prefork_{mode}.expected")
     wait_c_expected("inherit", "actions", "/tmp", expected="inherit_actions.expected")
     # DSC5: pidfd_open, waitid and memfd with its seals (Linux is the oracle; the transcripts were written without a Linux host and this is where they meet one)
     wait_c_expected("pidfd", "run")
@@ -532,6 +539,8 @@ if __name__ == "__main__":
     elif "--inherit-c" in sys.argv:
         print("\n".join(host_wait_c_transcript("inherit", "run", "/tmp")))
         print("\n".join(host_wait_c_transcript("inherit", "actions", "/tmp")))
+    elif "--prefork-c" in sys.argv:
+        print("\n".join(host_wait_c_transcript("prefork", sys.argv[sys.argv.index("--prefork-c") + 1])))
     elif "--shareflags-c" in sys.argv:
         print("\n".join(host_wait_c_transcript("shareflags", "run")))
     elif "--pidfd-c" in sys.argv:

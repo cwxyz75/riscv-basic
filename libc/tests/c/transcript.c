@@ -862,6 +862,8 @@ int inherit_test(int argc, char **argv);
 #define RUN_INHERIT(argc, argv) ((argc) > 1 && strcmp((argv)[1], "inherit") == 0)
 int shareflags_test(int argc, char **argv);
 #define RUN_SHAREFLAGS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "shareflags") == 0)
+int prefork_test(int argc, char **argv);
+#define RUN_PREFORK(argc, argv) ((argc) > 1 && strcmp((argv)[1], "prefork") == 0)
 int pidfd_test(int argc, char **argv);
 #define RUN_PIDFD(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pidfd") == 0)
 int memfd_test(int argc, char **argv);
@@ -946,6 +948,8 @@ static int inherit_test(int argc, char **argv) { (void)argc; (void)argv; return 
 #define RUN_INHERIT(argc, argv) 0
 static int shareflags_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_SHAREFLAGS(argc, argv) 0
+static int prefork_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_PREFORK(argc, argv) 0
 static int pidfd_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_PIDFD(argc, argv) 0
 static int memfd_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
@@ -1043,6 +1047,7 @@ int main(int argc, char **argv) {
     if (RUN_CLOEXEC(argc, argv)) return cloexec_test(argc, argv);
     if (RUN_INHERIT(argc, argv)) return inherit_test(argc, argv);
     if (RUN_SHAREFLAGS(argc, argv)) return shareflags_test(argc, argv);
+    if (RUN_PREFORK(argc, argv)) return prefork_test(argc, argv);
     if (RUN_PIDFD(argc, argv)) return pidfd_test(argc, argv);
     if (RUN_MEMFD(argc, argv)) return memfd_test(argc, argv);
     if (RUN_MSGS(argc, argv)) return msgs_test(argc, argv);
