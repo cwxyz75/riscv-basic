@@ -499,13 +499,14 @@ pub(crate) fn from_bundle(k: &fdbundle::SocketBody, flags: u32, handles: &[u64])
             _ => Linger::Off,
         };
         s.linger_secs = if k.linger == 2 {
-            k.linger_secs as i32
+            i32::try_from(k.linger_secs).unwrap_or(i32::MAX)
         } else {
             0
         };
     }
-    sock.rx.lock().ms = k.rcv_ms;
-    sock.tx.lock().ms = k.snd_ms;
+    // (a time-out the program set is a few days at most as `setsockopt` takes it; a record from elsewhere is held to the same bound so no deadline sum wraps)
+    sock.rx.lock().ms = k.rcv_ms.min(1 << 40);
+    sock.tx.lock().ms = k.snd_ms.min(1 << 40);
     sock.shut_wr
         .store(flags & bf::SOCK_SHUT_WR != 0, Ordering::Relaxed);
     sock
