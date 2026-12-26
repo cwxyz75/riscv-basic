@@ -46,7 +46,7 @@ fn good(rng: &mut Rng) -> (Vec<Message>, u64) {
         } else {
             0
         };
-        match rng.below(9) {
+        match rng.below(10) {
             0 => w
                 .description(
                     flags::FILE_READ | nb,
@@ -97,6 +97,21 @@ fn good(rng: &mut Rng) -> (Vec<Message>, u64) {
                 )
                 .unwrap(),
             7 => w.description(0, &numbers, &Body::Memfd, &take(2)).unwrap(),
+            8 => {
+                let role = [(3u8, 2usize), (1, 1), (0, 0), (5, 2)][rng.below(4)];
+                w.description(
+                    nb,
+                    &numbers,
+                    &Body::Unix {
+                        ty: 1,
+                        role: role.0,
+                        local: b"\x01\x00/s",
+                        peer: Some(b"\x01\x00/p"),
+                    },
+                    &take(role.1),
+                )
+                .unwrap()
+            }
             _ => w.cwd(b"/x", take(1)[0]).unwrap(),
         }
     }

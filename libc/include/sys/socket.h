@@ -30,6 +30,9 @@ typedef unsigned short sa_family_t;
 #define SO_REUSEPORT 15
 #define SO_RCVTIMEO 20
 #define SO_SNDTIMEO 21
+#define SO_ACCEPTCONN 30
+#define SO_PROTOCOL 38
+#define SO_DOMAIN 39
 #define SHUT_RD 0
 #define SHUT_WR 1
 #define SHUT_RDWR 2

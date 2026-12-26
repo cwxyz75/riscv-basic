@@ -65084,6 +65084,15 @@ fn ctest_case_bundle(
     ensure!(spawns || !capture, "capture needs the spawn service");
     let (out_mine, out_theirs) = socket()?;
     let mut give = vec![slash.ch, dot.ch, tmp.ch];
+    // (`/run`, where an abstract AF_UNIX name's node is made: the program that binds one, SKT7, has it)
+    let mut names: Vec<(&[u8], u32)> = vec![(b"/", 0), (b".", 1), (b"/tmp", 2)];
+    if args.get(1) == Some(&b"unix".as_slice()) {
+        let run = fsroot
+            .open(b"run", pfl::DIRECTORY, RW_DIR)
+            .map_err(|e| msg_e(e, line!()))?;
+        names.push((b"/run", give.len() as u32));
+        give.push(run.ch);
+    }
     let mut roles: Vec<(Role, u32)> = Vec::new();
     if spawns {
         roles.push((Role::ServiceSpawn, give.len() as u32));
@@ -65097,7 +65106,7 @@ fn ctest_case_bundle(
         roles.push((Role::Descriptors, give.len() as u32));
         give.push(b);
     }
-    let s = Startup::with(args, &[], &[(b"/", 0), (b".", 1), (b"/tmp", 2)], &roles).unwrap();
+    let s = Startup::with(args, &[], &names, &roles).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn_in(&bytes, &give, j).map_err(|e| {
         let mut d = Detail::new();
@@ -65358,6 +65367,174 @@ fn a_nonblocking_pipe_write_is_all_or_eagain() -> Outcome {
     }
     ensure_eq!(text, want, "the transcript, line for line");
     ensure_eq!(code, 0, "ctest pipes exits 0 (see pipes.c)");
+    Ok(())
+}
+
+/// SKT7, OD398, OD401: `ctest unix run` (`libc/tests/c/unix.c`): AF_UNIX streams, datagrams and sequenced packets as `socketpair`s, bound to a path and bound to an abstract name (the node of which is
+/// made in `/run`: the rig gives this program that directory), the names `getsockname` and `getpeername` give, `bind` then `chmod` then `listen`, a connect before the `listen`, to a stale name, to a name of
+/// another type, to a file and to nothing, a backlog of 0, 1 and 5, half-close, truncation, `MSG_PEEK`, `FIONREAD`, a sender with no name, a connected datagram socket, and two processes that
+/// `accept` from one listener. The transcript is a Linux host's (`unix.expected`; `scripts/posix_tests.py --unix-c`). The rig then checks that the job holds nothing when the program ends (`ctest_case_bundle`:
+/// no handle, page or kernel byte of the sockets is left).
+fn a_c_program_uses_unix_sockets_as_linux_does() -> Outcome {
+    let want = include_str!("../../../libc/tests/c/unix.expected");
+    let (code, out) = ctest_case_out(&[b"ctest", b"unix", b"run"], u64::MAX, None, true, true)?;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    if text != want || code != 0 {
+        for line in text.lines() {
+            let mut l = b"skt7: c|".to_vec();
+            l.extend_from_slice(&line.as_bytes()[..line.len().min(200)]);
+            sys::debug_write(&l);
+        }
+    }
+    ensure_eq!(text, want, "the transcript, line for line");
+    ensure_eq!(code, 0, "ctest unix exits 0 (see unix.c)");
+    Ok(())
+}
+
+/// SKT7 (OD398): a connect to a listener that is full waits for an accept (`ctest unix fullwait`): the blocking connect of a child does not return while the listener's one place is taken, and does when the
+/// parent accepts; a nonblocking connect and one with a send timeout are `EAGAIN`; each accept makes a place.
+fn a_connect_to_a_full_listener_waits_for_an_accept() -> Outcome {
+    let (code, out) = ctest_case_out(
+        &[b"ctest", b"unix", b"fullwait"],
+        u64::MAX,
+        None,
+        true,
+        true,
+    )?;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    if code != 0 {
+        for line in text.lines() {
+            let mut l = b"skt7: fullwait|".to_vec();
+            l.extend_from_slice(&line.as_bytes()[..line.len().min(200)]);
+            sys::debug_write(&l);
+        }
+    }
+    ensure!(
+        !text.contains("FAIL") && text.ends_with("all ok\n"),
+        "ctest unix fullwait printed a failure"
+    );
+    ensure_eq!(code, 0, "ctest unix fullwait exits 0");
+    Ok(())
+}
+
+/// SKT7 (OD398): four processes that inherited one AF_UNIX listener each `accept` once, and four clients are each served by a different one of them (`ctest unix fouraccept`).
+fn four_processes_accept_from_one_unix_listener() -> Outcome {
+    let (code, out) = ctest_case_out(
+        &[b"ctest", b"unix", b"fouraccept"],
+        u64::MAX,
+        None,
+        true,
+        true,
+    )?;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    if code != 0 {
+        for line in text.lines() {
+            let mut l = b"skt7: fouraccept|".to_vec();
+            l.extend_from_slice(&line.as_bytes()[..line.len().min(200)]);
+            sys::debug_write(&l);
+        }
+    }
+    ensure!(
+        !text.contains("FAIL") && text.ends_with("all ok\n"),
+        "ctest unix fouraccept printed a failure"
+    );
+    ensure_eq!(code, 0, "ctest unix fouraccept exits 0");
+    Ok(())
+}
+
+/// SKT7's acceptance (OD398 "no server in the data path"): a mebibyte through a connected AF_UNIX stream socket (`ctest unix mebibyte`: 32 KiB written and read back 32 times, after the path's bind, listen, connect and
+/// accept, which the program has done and said it is ready) makes next to no `channel_call` and `channel_write` on the machine: the suite counts their entries between the program's two turns, as
+/// `a_cached_read_of_a_file_by_the_c_library_is_one_system_call` does. The bytes go through the kernel's socket pair.
+fn a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server() -> Outcome {
+    /// The entries of system call `number` so far, the whole machine's (`debug_stat` 353; `None`: the census is off).
+    fn entries(number: usize) -> Option<u64> {
+        let r = rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [rt::debug::handle() as usize, 353, number, 0, 0, 0],
+        );
+        (r.status == 0 && r.a1 as u64 != u64::MAX).then_some(r.a1 as u64)
+    }
+    let (call, write) = (
+        rt::abi::syscall::CHANNEL_CALL,
+        rt::abi::syscall::CHANNEL_WRITE,
+    );
+    let (fsd, mut fsroot, _bi) = start_memfsd()?;
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let dot = fsroot
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let tmp = fsroot
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (out_mine, out_theirs) = socket()?;
+    let (in_mine, in_theirs) = socket()?;
+    let s = Startup::with(
+        &[b"ctest", b"unix", b"mebibyte"],
+        &[],
+        &[(b"/", 0), (b".", 1), (b"/tmp", 2)],
+        &[(Role::Stdout, 3), (Role::Stdin, 4)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let c = image
+        .spawn(&bytes, &[slash.ch, dot.ch, tmp.ch, out_theirs, in_theirs])
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+            d
+        })?;
+    let turn = || -> Outcome {
+        let mut b = [0u8; 1];
+        match rt::io::read(out_mine, &mut b) {
+            Ok(1) => Ok(()),
+            _ => Err(msg_at(line!())),
+        }
+    };
+    let go = || -> Outcome {
+        let w = sys::socket_write(in_mine, b"g".as_ptr(), 1);
+        ensure_eq!((w.status, w.a1), (0, 1), "tell ctest to go on");
+        Ok(())
+    };
+    let mut counted = None;
+    if turn().is_ok() {
+        let before = entries(call).zip(entries(write));
+        go()?;
+        turn()?;
+        let after = entries(call).zip(entries(write));
+        counted = before.zip(after).map(|((a, b), (c, d))| (c - a, d - b));
+        go()?;
+    }
+    wait_ended(c, 30_000)?;
+    let code = sys::process_exit_code(c).a1 as i64;
+    sys::handle_close(c);
+    sys::handle_close(out_mine);
+    sys::handle_close(in_mine);
+    sys::process_kill(fsd, 0);
+    wait_ended(fsd, 20_000)?;
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    ensure_eq!(code, 0, "ctest unix mebibyte exits 0");
+    match counted {
+        Some((calls, writes)) => {
+            println!("a mebibyte through an AF_UNIX stream: {calls} channel_call and {writes} channel_write entries on the machine");
+            ensure!(
+                calls < 8 && writes < 8,
+                "a mebibyte made {calls} channel_call and {writes} channel_write entries"
+            );
+        }
+        None => println!(
+            "a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server: not counted, the census is off"
+        ),
+    }
     Ok(())
 }
 
@@ -74987,6 +75164,22 @@ pub fn app_main() -> i32 {
         (
             "a_nonblocking_pipe_write_is_all_or_eagain",
             a_nonblocking_pipe_write_is_all_or_eagain,
+        ),
+        (
+            "a_c_program_uses_unix_sockets_as_linux_does",
+            a_c_program_uses_unix_sockets_as_linux_does,
+        ),
+        (
+            "a_connect_to_a_full_listener_waits_for_an_accept",
+            a_connect_to_a_full_listener_waits_for_an_accept,
+        ),
+        (
+            "four_processes_accept_from_one_unix_listener",
+            four_processes_accept_from_one_unix_listener,
+        ),
+        (
+            "a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server",
+            a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server,
         ),
         (
             "a_sealed_memfd_passed_to_a_child_cannot_be_changed_by_the_parent",
