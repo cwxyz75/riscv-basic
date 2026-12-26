@@ -648,3 +648,9 @@ It changes sections 4, 8, 9, 10, 14, 15 and 16.
 **This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("The other spec changes you had are approved as well", on the list of amendments that `unixd` needs). The approval covers this amendment and no other. An agent may not amend a spec without it.
 
 Section 7's layout of `/svc` gains the name **`unix`**: the service that holds the state of local sockets that more than one process holds (S9-SPEC, amendment 2026-12-26 (fourth)). A program's view has it if the profile gives it, like any name (OD97). A program without the name still uses local sockets, and one that is given a socket by `fork`, `exec` or `SCM_RIGHTS` shares its state through the record the sender made; without the name it cannot make a new record, and the description is shared by its flags alone.
+
+## Amendment 2026-12-26 (second): `/svc/unix` keeps no handles (OD465) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("You may change the specs as you've described", on the one-queue plan whose amendment text is in `docs/records/onequeue-plan-2026-12-26.md`). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes the amendment of 2026-12-26: `/svc/unix` keeps the state of a shared local socket and none of its handles (S9-SPEC, amendment 2026-12-26 (sixth)).
