@@ -277,6 +277,7 @@ fn describe(
                     role: d.role,
                     local: &local,
                     peer: peer.as_deref(),
+                    opts: u.opts(),
                 },
                 &hs,
             )
@@ -576,6 +577,7 @@ fn take(e: fdbundle::Entry<'_>, later: &mut Vec<Later>, have_cwd: &mut bool) -> 
             role,
             local,
             peer,
+            opts,
         } => {
             let ty = unixshim::Ty::of_socket_type(i32::from(*ty)).ok_or(())?;
             let local = unixshim::parse_sockaddr_un(local).map_err(|_| ())?;
@@ -594,6 +596,7 @@ fn take(e: fdbundle::Entry<'_>, later: &mut Vec<Later>, have_cwd: &mut bool) -> 
                     nonblock,
                     e.flags & bf::UNIX_SHUT_RD != 0,
                     e.flags & bf::UNIX_SHUT_WR != 0,
+                    *opts,
                 )
                 .ok_or(())?,
             )

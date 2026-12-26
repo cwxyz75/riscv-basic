@@ -107,6 +107,7 @@ fn good(rng: &mut Rng) -> (Vec<Message>, u64) {
                         role: role.0,
                         local: b"\x01\x00/s",
                         peer: Some(b"\x01\x00/p"),
+                        opts: Default::default(),
                     },
                     &take(role.1),
                 )

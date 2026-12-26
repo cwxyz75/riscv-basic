@@ -30,8 +30,9 @@ fn name(b: &Body<'_>) -> String {
             role,
             local,
             peer,
+            opts,
         } => format!(
-            "unix {ty} {role} {} {}",
+            "unix {ty} {role} {opts:?} {} {}",
             String::from_utf8_lossy(local),
             peer.map_or(String::from("-"), |p| String::from_utf8_lossy(p)
                 .into_owned())
@@ -633,6 +634,13 @@ fn an_af_unix_socket_round_trips_with_the_handles_its_role_has() {
             role: 3,
             local: b"\x01\x00/run/a",
             peer: Some(b"\x01\x00/run/b"),
+            opts: fdbundle::UnixOpts {
+                rcv_ms: 1500,
+                snd_ms: 250,
+                rcvbuf: 65536,
+                sndbuf: 4096,
+                reuse: true,
+            },
         },
         &[10, 11, 12],
     )
@@ -646,6 +654,7 @@ fn an_af_unix_socket_round_trips_with_the_handles_its_role_has() {
             role: 1,
             local: b"\x01\x00/x",
             peer: None,
+            opts: Default::default(),
         },
         &[13],
     )
@@ -659,6 +668,7 @@ fn an_af_unix_socket_round_trips_with_the_handles_its_role_has() {
             role: 0,
             local: b"",
             peer: None,
+            opts: Default::default(),
         },
         &[],
     )
@@ -671,7 +681,10 @@ fn an_af_unix_socket_round_trips_with_the_handles_its_role_has() {
     }
     assert!(s.closed.is_empty());
     assert_eq!(s.accepted.len(), 3);
-    assert_eq!(s.accepted[0].2, "unix 1 3 \u{1}\0/run/a \u{1}\0/run/b");
+    assert_eq!(
+        s.accepted[0].2,
+        "unix 1 3 UnixOpts { rcv_ms: 1500, snd_ms: 250, rcvbuf: 65536, sndbuf: 4096, reuse: true } \u{1}\0/run/a \u{1}\0/run/b"
+    );
     // (the event is the entry's own field, not one of its handles)
     assert_eq!(s.accepted[0].3, vec![10, 11]);
     assert_eq!(s.accepted[1].3, vec![13]);
@@ -695,6 +708,7 @@ fn an_af_unix_record_with_the_wrong_number_of_handles_or_a_bad_role_is_refused_a
                 role,
                 local: b"",
                 peer: None,
+                opts: Default::default(),
             },
             &handles,
         )

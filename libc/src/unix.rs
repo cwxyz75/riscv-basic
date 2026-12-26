@@ -489,7 +489,13 @@ pub unsafe fn bind(u: &UnixRef, addr: *const c_void, len: u32) -> c_int {
         Err(e) => return fail(e),
     };
     let _ctl = u.ctl.lock();
-    if !matches!(u.st.lock().state, State::Fresh) {
+    // (a datagram socket that was connected before it was bound may still be bound, as on Linux: it has no name yet)
+    let bindable = match &u.st.lock().state {
+        State::Fresh => true,
+        State::Msg(m) => u.ty == Ty::Dgram && m.rx == 0 && !m.pair,
+        _ => false,
+    };
+    if !bindable {
         return fail(EINVAL);
     }
     let made = if a == Addr::Unnamed {
@@ -538,12 +544,17 @@ fn make_bound(u: &UnixRef, a: &Addr) -> Result<(), c_int> {
     let mut g = u.st.lock();
     g.owned.push(rd);
     g.state = if u.ty.is_message() && u.ty == Ty::Dgram {
+        // (the peer it was connected to, if it was, stays)
+        let (tx, peer) = match &g.state {
+            State::Msg(m) => (m.tx, m.peer.clone()),
+            _ => (0, None),
+        };
         State::Msg(MsgEnd {
             rx: rd,
-            tx: 0,
+            tx,
             pair: false,
             local: a.clone(),
-            peer: None,
+            peer,
         })
     } else {
         State::Bound {
@@ -790,7 +801,8 @@ fn connect_stream(u: &UnixRef, a: &Addr, w: u64) -> Result<(), c_int> {
 
 // ---------------------------------------------------------------------------------------------------------- accept
 
-/// `accept4(fd, addr, len, flags)`.
+/// `accept4(fd, addr, len, flags)`. The descriptor is made first, as Linux makes it (`__sys_accept4_file`): a program out of descriptors is `EMFILE` and the
+/// connection stays queued for the next `accept`.
 pub unsafe fn accept4(u: &UnixRef, addr: *mut c_void, len: *mut u32, flags: c_int) -> c_int {
     let (listener, rd) = match u.state() {
         State::Listening { addr, rd } => (addr, rd),
@@ -799,44 +811,50 @@ pub unsafe fn accept4(u: &UnixRef, addr: *mut c_void, len: *mut u32, flags: c_in
     let ms = u.rcv_ms.load(Ordering::Relaxed);
     let deadline = deadline_of(ms);
     let nonblock = u.nonblocking();
-    let new = loop {
+    // (a nonblocking accept with nothing waiting makes no descriptor to give it back)
+    if nonblock && signals_of(rd) & sig::READABLE == 0 {
+        return fail(EAGAIN);
+    }
+    let new = UnixObj::new(
+        u.ty,
+        flags & sockshim::SOCK_NONBLOCK != 0,
+        State::Fresh,
+        Vec::new(),
+    );
+    let n = match fd::install_cx(
+        Entry::Unix(new.clone()),
+        flags & sockshim::SOCK_CLOEXEC != 0,
+    ) {
+        Ok(n) => n,
+        Err(e) => return fail(e),
+    };
+    loop {
         match take_hello(rd) {
             Ok(Some((kind, from, hs))) => {
-                break build_accepted(
-                    u,
-                    kind,
-                    &listener,
-                    from,
-                    hs,
-                    flags & sockshim::SOCK_NONBLOCK != 0,
-                );
+                fill_accepted(&new, kind, &listener, from, hs);
+                break;
             }
             Ok(None) => {
                 if nonblock {
+                    fd::close_quietly(n);
                     return fail(EAGAIN);
                 }
                 // READABLE means exactly that a connection waits; any process that holds the listener may take it, and a loser comes back here
                 if let Err(e) = wait_items(&[(rd, sig::READABLE)], deadline, ms) {
+                    fd::close_quietly(n);
                     return fail(e);
                 }
             }
-            Err(e) => return fail(e),
-        }
-    };
-    let new = match new {
-        Ok(n) => n,
-        Err(e) => return fail(e),
-    };
-    let peer = new.peer_addr();
-    match fd::install_cx(Entry::Unix(new), flags & sockshim::SOCK_CLOEXEC != 0) {
-        Ok(n) => {
-            if let Some(p) = peer {
-                put_addr(addr, len, &p);
+            Err(e) => {
+                fd::close_quietly(n);
+                return fail(e);
             }
-            n
         }
-        Err(e) => fail(e),
     }
+    if let Some(p) = new.peer_addr() {
+        put_addr(addr, len, &p);
+    }
+    n
 }
 
 /// One hello from the listener's channel: `Ok(None)` when none waits. A message that is not a hello (anything may be written to the node) is dropped, its handles closed.
@@ -893,38 +911,33 @@ fn take_hello(rd: u64) -> Result<Option<(HelloKind, Addr, [u64; 2])>, c_int> {
     }
 }
 
-fn build_accepted(
-    l: &UnixRef,
-    kind: HelloKind,
-    listener: &Addr,
-    from: Addr,
-    hs: [u64; 2],
-    nonblock: bool,
-) -> Result<UnixRef, c_int> {
+/// The state of a socket `accept` made, from the hello it took: the halves it carried are its own.
+fn fill_accepted(new: &UnixRef, kind: HelloKind, listener: &Addr, from: Addr, hs: [u64; 2]) {
+    let nonblock = new.flags.get(NONBLOCK);
+    let mut g = new.st.lock();
     match kind {
         HelloKind::Stream => {
-            let u = UnixObj::new(Ty::Stream, nonblock, State::Fresh, alloc::vec![hs[1]]);
-            let s = fd::pair_stream(hs[0], nonblock, u.uid);
-            u.st.lock().state = State::Stream(StreamEnd {
+            g.owned.push(hs[1]);
+            let s = fd::pair_stream(hs[0], nonblock, new.uid);
+            g.state = State::Stream(StreamEnd {
                 s,
                 local: listener.clone(),
                 peer: from,
             });
-            Ok(u)
         }
-        HelloKind::SeqPacket => Ok(UnixObj::new(
-            l.ty,
-            nonblock,
-            State::Msg(MsgEnd {
+        HelloKind::SeqPacket => {
+            g.owned.push(hs[0]);
+            g.state = State::Msg(MsgEnd {
                 rx: hs[0],
                 tx: hs[0],
                 pair: true,
                 local: listener.clone(),
                 peer: Some(from),
-            }),
-            alloc::vec![hs[0]],
-        )),
+            });
+        }
     }
+    drop(g);
+    new.changed();
 }
 
 impl UnixObj {
@@ -1176,9 +1189,14 @@ unsafe fn send_inner_with(
         _ => {}
     }
     let local = m.map_or(Addr::Unnamed, |m| m.local.clone());
+    // (a connected sequenced-packet socket ignores the address it is given, `unix_seqpacket_sendmsg`; one that is not connected is ENOTCONN whatever it is given)
+    let to = if u.ty == Ty::SeqPacket && m.is_some_and(|m| m.pair) {
+        None
+    } else {
+        to
+    };
     // the destination: the name given, or the peer's channel
     let (tx, own_tx) = match (&to, m) {
-        (Some(_), Some(m)) if m.pair => return failn(EISCONN),
         (Some(_), None) if u.ty != Ty::Dgram => return failn(ENOTCONN),
         (Some(a), _) => match reach(a) {
             Ok((Ty::Dgram, w)) if u.ty == Ty::Dgram => (w, true),
@@ -1202,7 +1220,8 @@ unsafe fn send_inner_with(
         total,
         dontwait,
         u.ty == Ty::Dgram,
-        m.is_some_and(|m| m.pair),
+        // (the peer's `shutdown(SHUT_RD)` is told by the bit on the end of the connected peer, not on the end of another name)
+        m.is_some_and(|m| m.pair) && !own_tx,
     );
     if own_tx {
         rt::sys::handle_close(tx);
@@ -1238,13 +1257,11 @@ unsafe fn send_to_channel(
     if let Err(e) = unixshim::encode_dgram_header(local, &mut msg) {
         return failn(e);
     }
-    for v in iov {
-        if v[1] > 0 {
-            msg.extend_from_slice(core::slice::from_raw_parts(
-                v[0] as *const u8,
-                v[1] as usize,
-            ));
-        }
+    // (the bytes are gathered by the kernel: a bad address is EFAULT, as on Linux)
+    let head = msg.len();
+    msg.resize(head + total, 0);
+    if let Err(e) = gather(iov, &mut msg[head..]) {
+        return failn(e);
     }
     let ms = u.snd_ms.load(Ordering::Relaxed);
     let deadline = deadline_of(ms);
@@ -1271,11 +1288,8 @@ unsafe fn send_to_channel(
                 }
             }
             Some(Status::PeerClosed) => {
-                return failn(if datagram && !pair {
-                    ECONNREFUSED
-                } else {
-                    EPIPE
-                });
+                // (a datagram socket whose peer is gone: ECONNREFUSED, as `unix_dgram_sendmsg` answers; a sequenced-packet or stream one: EPIPE)
+                return failn(if datagram { ECONNREFUSED } else { EPIPE });
             }
             _ => return failn(unixshim::write_errno(r.status, false)),
         }
@@ -1372,6 +1386,8 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
         State::Stream(_) => return failn(EINVAL), // (the stream code's)
         // (a datagram socket that was never bound or connected has nothing to read from: it waits, or is `EAGAIN`)
         _ if u.ty == Ty::Dgram => (0, None),
+        // (`unix_stream_read_generic` answers EINVAL for a stream socket that is not connected, a listener too; `unix_seqpacket_recvmsg` ENOTCONN)
+        _ if u.ty == Ty::Stream => return failn(EINVAL),
         _ => return failn(ENOTCONN),
     };
     let peek = flags & MSG_PEEK != 0;
@@ -1400,7 +1416,10 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
         };
         match take_record(rx, peek) {
             Ok(Some((from, data))) => {
-                let n = scatter(&data, iov);
+                let n = match scatter(&data, iov) {
+                    Ok(n) => n,
+                    Err(e) => return failn(e),
+                };
                 info.from = if from == Addr::Unnamed {
                     Vec::new()
                 } else {
@@ -1456,21 +1475,6 @@ fn rx_trusted(m: &MsgEnd, ty: Ty, rx: u32) -> u32 {
     } else {
         rx
     }
-}
-
-unsafe fn scatter(src: &[u8], iov: &[[u64; 2]]) -> usize {
-    let mut done = 0;
-    for v in iov {
-        if done == src.len() {
-            break;
-        }
-        let n = (v[1] as usize).min(src.len() - done);
-        if n > 0 {
-            core::ptr::copy_nonoverlapping(src[done..].as_ptr(), v[0] as *mut u8, n);
-            done += n;
-        }
-    }
-    done
 }
 
 /// `sendto` and `sendmsg` of a socket that is not a connected stream: `name` is the destination (or none).
@@ -1748,6 +1752,7 @@ pub(crate) fn from_record(
     nonblock: bool,
     shut_rd: bool,
     shut_wr: bool,
+    opts: fdbundle::UnixOpts,
 ) -> Option<UnixRef> {
     let (state, owned): (State, Vec<u64>) = match role {
         role::FRESH => (State::Fresh, Vec::new()),
@@ -1787,6 +1792,7 @@ pub(crate) fn from_record(
                 local,
                 peer: peer.unwrap_or(Addr::Unnamed),
             });
+            u.set_opts(&opts);
             return Some(u);
         }
         role::MSG_PAIR => (
@@ -1850,5 +1856,126 @@ pub(crate) fn from_record(
         u.flags.set(SHUT_RD, shut_rd);
     }
     u.shut_wr.store(shut_wr, Ordering::Relaxed);
+    u.set_opts(&opts);
     Some(u)
+}
+
+impl UnixObj {
+    /// The options a started program keeps.
+    pub(crate) fn opts(&self) -> fdbundle::UnixOpts {
+        fdbundle::UnixOpts {
+            rcv_ms: self.rcv_ms.load(Ordering::Relaxed),
+            snd_ms: self.snd_ms.load(Ordering::Relaxed),
+            rcvbuf: self.rcvbuf.load(Ordering::Relaxed),
+            sndbuf: self.sndbuf.load(Ordering::Relaxed),
+            reuse: self.reuse.load(Ordering::Relaxed),
+        }
+    }
+
+    fn set_opts(&self, o: &fdbundle::UnixOpts) {
+        self.rcv_ms.store(o.rcv_ms, Ordering::Relaxed);
+        self.snd_ms.store(o.snd_ms, Ordering::Relaxed);
+        self.rcvbuf.store(o.rcvbuf, Ordering::Relaxed);
+        self.sndbuf.store(o.sndbuf, Ordering::Relaxed);
+        self.reuse.store(o.reuse, Ordering::Relaxed);
+    }
+}
+
+/// Write all of `buf` to the socket `w` (a write may take less than it is given: the rest is written again; a queue that has no room is a failure, the scratch
+/// socket of [`scatter`] and [`gather`] being made with room for the whole).
+fn socket_write_all(w: u64, ptr: *const u8, len: usize) -> Result<(), c_int> {
+    use rt::abi::status::Status;
+    let mut done = 0;
+    while done < len {
+        // SAFETY: `ptr` and `len` are the caller's; the kernel checks the address, so a bad one is INVALID_ARGS and not a fault (as `scatter` and `gather` need).
+        let r = rt::sys::socket_write(w, ptr.wrapping_add(done), len - done);
+        match Status::from_code(r.status) {
+            Some(Status::Ok) if r.a1 > 0 => done += r.a1,
+            Some(Status::InvalidArgs) => return Err(EFAULT),
+            _ => return Err(5),
+        }
+    }
+    Ok(())
+}
+
+/// Read exactly `len` bytes from the socket `r` into `ptr` (a read may return less than is queued: it is read again).
+fn socket_read_all(r: u64, ptr: *mut u8, len: usize) -> Result<(), c_int> {
+    use rt::abi::status::Status;
+    let mut done = 0;
+    while done < len {
+        let g = rt::sys::socket_read(r, ptr.wrapping_add(done), len - done);
+        match Status::from_code(g.status) {
+            Some(Status::Ok) if g.a1 > 0 => done += g.a1,
+            Some(Status::InvalidArgs) => return Err(EFAULT),
+            _ => return Err(5),
+        }
+    }
+    Ok(())
+}
+
+/// A private socket pair with room in the reader's queue for `n` bytes (a page at least): `(writer, reader)`.
+fn scratch_pair(n: usize) -> Result<(u64, u64), c_int> {
+    let c = rt::sys::socket_create();
+    if c.status != 0 {
+        return Err(ENOMEM);
+    }
+    let (w, r) = (c.a1 as u64, c.a2 as u64);
+    // (a datagram can be larger than the queue's default room)
+    let room = (n as u64).max(rt::abi::limits::SOCKET_PAGE as u64);
+    if rt::sys::socket_set_capacity(r, room).status != 0 {
+        rt::sys::handle_close(w);
+        rt::sys::handle_close(r);
+        return Err(ENOMEM);
+    }
+    Ok((w, r))
+}
+
+/// Copy `src` over the segments `iov`, by the kernel (a private socket pair: written whole at one end, read into the segments from the other), so that a bad address is
+/// `EFAULT` and not a fault of the program, as Linux has it. How many bytes went: the segments' room or `src`, whichever is less.
+fn scatter(src: &[u8], iov: &[[u64; 2]]) -> Result<usize, c_int> {
+    let Some(room) = crate::sig::iov_total(iov) else {
+        return Err(EINVAL);
+    };
+    let n = src.len().min(room);
+    if n == 0 {
+        return Ok(0);
+    }
+    let (w, r) = scratch_pair(n)?;
+    let out = (|| {
+        socket_write_all(w, src.as_ptr(), n)?;
+        let mut left = n;
+        for v in iov {
+            let take = (v[1] as usize).min(left);
+            if take > 0 {
+                socket_read_all(r, v[0] as *mut u8, take)?;
+                left -= take;
+            }
+            if left == 0 {
+                break;
+            }
+        }
+        Ok(n)
+    })();
+    rt::sys::handle_close(w);
+    rt::sys::handle_close(r);
+    out
+}
+
+/// The segments `iov` joined into `out`, by the kernel (as [`scatter`]): `EFAULT` for a bad address. `out` is as long as the segments' sum.
+fn gather(iov: &[[u64; 2]], out: &mut [u8]) -> Result<(), c_int> {
+    if out.is_empty() {
+        return Ok(());
+    }
+    let (w, r) = scratch_pair(out.len())?;
+    let res = (|| {
+        for v in iov {
+            if v[1] > 0 {
+                socket_write_all(w, v[0] as *const u8, v[1] as usize)?;
+            }
+        }
+        socket_read_all(r, out.as_mut_ptr(), out.len())
+    })();
+    rt::sys::handle_close(w);
+    rt::sys::handle_close(r);
+    res
 }
