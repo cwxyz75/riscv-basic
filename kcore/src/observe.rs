@@ -2526,6 +2526,14 @@ impl<T: Object> Registry<T> {
             .collect()
     }
 
+    /// How many threads wait on object `obj` now (registered in its observer list, so committed to sleep: the predicate was judged false in the registering take): for a
+    /// test that must know a thread is asleep on this object, not only that some thread slept (`debug_stat` 441).
+    pub fn obs_waiting_on(&self, obj: ObjId) -> usize {
+        self.used_recs()
+            .filter(|(_, r)| r.on.is_some_and(|on| on.obj == obj))
+            .count()
+    }
+
     /// The `wait-audit` check (W-SPEC amendment of 2026-12-04, item 5; WOB2): after a section, no observer that is still registered has a true predicate. A `Mask`
     /// observer's mask meets no bit of its object's stored word, and a `Call` has neither its peer gone nor its reply queued. (A `Poller` may: the port wakes one
     /// at a time and the poll passes the baton on, L21b.) An observer on a dead object is also a defect: its destruction wakes them all.
