@@ -3152,7 +3152,7 @@ pub fn rng_seeds_through_the_iommu() -> Outcome {
     settled.into_iter().collect()
 }
 
-/// Run `ctest <mode>` (`libc/tests/c/transcript.c` dispatches on it) against the stack `f` started: its output (`FAIL` lines fail it, and so does a
+/// Run `ctest <mode>` (`mode` is one word, or words separated by a space; `libc/tests/c/transcript.c` dispatches on the first) against the stack `f` started: its output (`FAIL` lines fail it, and so does a
 /// nonzero exit) is returned for the caller's own checks.
 fn run_ctest_over_the_stack(f: &mut Full, mode: &[u8]) -> Result<Vec<u8>, Detail> {
     let bi = boot_image_vmo()?;
@@ -3165,7 +3165,9 @@ fn run_ctest_over_the_stack(f: &mut Full, mode: &[u8]) -> Result<Vec<u8>, Detail
     let (out_mine, out_theirs) = socket()?;
     let svc_view = f.view(b"net")?;
     let s = crate::startup_of_vecs(
-        vec![b"ctest".to_vec(), mode.to_vec()],
+        core::iter::once(b"ctest".to_vec())
+            .chain(mode.split(|&b| b == b' ').map(<[u8]>::to_vec))
+            .collect(),
         // (the harness's scripted DNS server, when this boot has one: T195; without it `getaddrinfo` asks the configured server and the
         // test takes its EAI_AGAIN branch)
         host_fixture(1)
@@ -4995,6 +4997,67 @@ pub fn a_signal_ends_a_blocked_recv_accept_and_connect_with_eintr() -> Outcome {
                 "the C test printed its check"
             );
         }
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SKT4: a program that asks for a large receive buffer (`SO_RCVBUF`) holds more than the kernel socket's 64 KiB it has not read (`ctest msgs rcvbuf`, `libc/tests/c/msgs.c`): the stack keeps its own
+/// buffer at the size asked, and the library sets its own end's capacity (`socket_set_capacity`) to the figure `getsockopt` reports, so that a large window is not throttled by
+/// the default. The stack never grows the client's end (OD442 (2)); a program that wants a larger window sets `SO_RCVBUF`. It prints what a Linux host's build prints
+/// (`msgs_rcvbuf.expected`).
+pub fn a_large_receive_buffer_fills_past_64_kib() -> Outcome {
+    const WANT: &[u8] = include_bytes!("../../libc/tests/c/msgs_rcvbuf.expected");
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let _warm = f.connect(b"net")?;
+        let got = run_ctest_over_the_stack(&mut f, b"msgs rcvbuf")?;
+        ensure!(
+            got == WANT,
+            "ctest msgs rcvbuf prints the host's transcript"
+        );
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SKT4: `ctest msgs` (`libc/tests/c/msgs.c`): `readv`, `writev`, `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg`, `MSG_PEEK`, `MSG_WAITALL`, `MSG_TRUNC`, `FIONREAD` and `SHUT_RD` of a `socketpair`,
+/// on a `socketpair`, a UDP socket and a TCP stream over loopback. It prints what a Linux host's build prints (`msgs.expected`) and exits 0.
+pub fn net_a_c_program_uses_vectors_messages_and_peek_as_linux_does() -> Outcome {
+    const WANT: &[u8] = include_bytes!("../../libc/tests/c/msgs.expected");
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let _warm = f.connect(b"net")?;
+        let got = run_ctest_over_the_stack(&mut f, b"msgs")?;
+        if got != WANT {
+            // (the lines of the program's output that are not in the transcript, and the transcript's that are not in the output)
+            let (a, b): (Vec<&[u8]>, Vec<&[u8]>) = (
+                got.split(|&b| b == b'\n').collect(),
+                WANT.split(|&b| b == b'\n').collect(),
+            );
+            for (tag, these, others) in
+                [(&b"skt4: extra|"[..], &a, &b), (b"skt4: missing|", &b, &a)]
+            {
+                for line in these.iter().filter(|l| !others.contains(l)) {
+                    let mut l = tag.to_vec();
+                    l.extend_from_slice(&line[..line.len().min(200)]);
+                    sys::debug_write(&l);
+                }
+            }
+        }
+        ensure!(got == WANT, "ctest msgs prints the host's transcript");
         Ok(())
     })();
     f.close();

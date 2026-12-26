@@ -141,6 +141,8 @@ pub unsafe extern "C" fn ioctl(fd: c_int, request: c_ulong, arg: usize) -> c_int
                 }
             }
         }
+        // FIONREAD (`SIOCINQ`) and `SIOCOUTQ` (`TIOCOUTQ`): the bytes queued to read, and the bytes written and not yet taken (SKT4)
+        0x541B | 0x5411 => crate::fd::ioctl_count(fd, request == 0x5411, arg as *mut c_int),
         _ => {
             errno::set(25);
             -1
