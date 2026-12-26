@@ -312,29 +312,60 @@ fn read_rights(reg: &Mutex<kcore::ipc::KOwned>, table: &mut HandleTable, ch: Han
     h.expect("the read took the record")
 }
 
+/// The peeker's setup (OQ2 review, SW1; **shuttle only**: the loom run of this model takes 107 s without it and 260 s with it, in a job once cancelled at its 10 minutes; the
+/// deterministic `peek_dup_barrier` and the shuttle run, with control `fault-socket-dup-plain-retain`, hold the case): `sb` is held by its own ring alone, through a duplicate of its
+/// handle, once the one who read it out of `pb` has closed its handle: garbage a pass gathers. Returns the entry the peeker copied out of `pb`'s ring before that read.
+#[cfg(shuttle)]
+fn peek_setup(reg: &mut kcore::ipc::KOwned, setup: &mut HandleTable) -> kcore::handle::Entry {
+    use kcore::ipc::{socket_create_rights, socket_write_rights};
+    let (pa, pb) = socket_create_rights(&mut reg.cx(), setup).unwrap();
+    let (sa, sb) = socket_create_rights(&mut reg.cx(), setup).unwrap();
+    let sb2 = setup
+        .duplicate(&mut reg.cx(), sb, abi::rights::Rights::SAME)
+        .unwrap();
+    socket_write_rights(&mut reg.cx(), setup, sa, sb2, b"y").unwrap();
+    socket_write_rights(&mut reg.cx(), setup, pa, sb, b"z").unwrap();
+    setup.close(&mut reg.cx(), sa).unwrap();
+    let entry = {
+        let mut buf = [0u8; 8];
+        kcore::ipc::socket_peek_rights(
+            &mut reg.cx(),
+            setup,
+            pb,
+            (8, None),
+            &mut buf,
+            &mut |_: &[u8]| Ok(()),
+        )
+        .unwrap()
+        .1
+        .expect("the peek shows the record")
+    };
+    {
+        let (_, h) = kcore::ipc::socket_read_rights(&mut reg.cx(), setup, pb, 8).unwrap();
+        setup.close(&mut reg.cx(), h.unwrap()).unwrap();
+    }
+    entry
+}
+
 /// The steps of a peek's duplicate (`socket_dup_entry`) after the entry was copied out of the ring, the lock let go between the reference and the insert: the pass may end between
-/// them, as it may in the kernel, where no one lock covers both. Under shuttle it waits for the pass to flood first, and the pass waits for it (the order that matters is forced:
-/// shuttle's schedules are random); under loom every order of the steps is explored, so no step waits for another, which would only add branches.
+/// them, as it may in the kernel, where no one lock covers both. It waits for the pass to flood first, and the pass waits for it (the order that matters is forced: shuttle's schedules are random). Shuttle only (loom runs this model without a peeker).
+#[cfg(shuttle)]
 fn peek_steps(
     reg: &Mutex<kcore::ipc::KOwned>,
     mut ptable: HandleTable,
     e: kcore::handle::Entry,
     (rooted, peeked): (&AtomicBool, &AtomicBool),
 ) -> HandleTable {
-    #[cfg(shuttle)]
     while !rooted.load(Ordering::SeqCst) {
         thread::yield_now();
     }
-    #[cfg(loom)]
-    let _ = rooted;
     let took = {
         let mut g = reg.lock().unwrap();
         ptable.reserve(1).unwrap();
         kcore::ipc::socket_dup_take(&mut g.cx(), e.obj)
     };
     peeked.store(true, Ordering::SeqCst);
-    // (the lock is let go: another thread's steps may come between the two takes of it; under loom a yield here adds branches and no schedule)
-    #[cfg(shuttle)]
+    // (the lock is let go: another thread's steps may come between the two takes of it)
     thread::yield_now();
     if took {
         let mut g = reg.lock().unwrap();
@@ -357,36 +388,10 @@ fn socket_model() {
     let mut rtable = HandleTable::new(16);
     let e = setup.remove_for_transfer(&mut reg, qb).unwrap();
     let qb = rtable.insert(&mut reg, e.obj, e.rights).unwrap();
-    // (OQ2 review, SW1: `sb` is held by its own ring alone, through a duplicate of its handle, once the one who read it out of `pb` has closed its handle: garbage a pass gathers.
-    // The peeker copied its entry out of `pb`'s ring before that read, and takes its reference after the pass has gathered `sb`: the reference must shade it, or the pass
-    // dooms it first and the peeker's table names a dead object)
-    let (pa, pb) = socket_create_rights(&mut reg.cx(), &mut setup).unwrap();
-    let (sa, sb) = socket_create_rights(&mut reg.cx(), &mut setup).unwrap();
-    let sb2 = setup
-        .duplicate(&mut reg.cx(), sb, abi::rights::Rights::SAME)
-        .unwrap();
-    socket_write_rights(&mut reg.cx(), &mut setup, sa, sb2, b"y").unwrap();
-    socket_write_rights(&mut reg.cx(), &mut setup, pa, sb, b"z").unwrap();
-    setup.close(&mut reg.cx(), sa).unwrap();
-    let peeked_entry = {
-        let mut buf = [0u8; 8];
-        kcore::ipc::socket_peek_rights(
-            &mut reg.cx(),
-            &setup,
-            pb,
-            (8, None),
-            &mut buf,
-            &mut |_: &[u8]| Ok(()),
-        )
-        .unwrap()
-        .1
-        .expect("the peek shows the record")
-    };
+    #[cfg(shuttle)]
+    let peeked_entry = peek_setup(&mut reg, &mut setup);
+    #[cfg(shuttle)]
     let ptable = HandleTable::new(16);
-    {
-        let (_, h) = kcore::ipc::socket_read_rights(&mut reg.cx(), &mut setup, pb, 8).unwrap();
-        setup.close(&mut reg.cx(), h.unwrap()).unwrap();
-    }
     let mut wtable = HandleTable::new(16);
     let (wa, _wb) = socket_create_rights(&mut reg.cx(), &mut wtable).unwrap();
     let ev = event_create(&mut reg.cx(), &mut wtable).unwrap();
@@ -394,8 +399,8 @@ fn socket_model() {
     let reg = Arc::new(Mutex::new(reg));
     let rooted = Arc::new(AtomicBool::new(false));
     let first = Arc::new(AtomicBool::new(false));
-    // (the peeker takes its reference once the pass floods and the pass waits for it: shuttle's schedules are random, so the order that matters is forced; under loom every order of
-    // the steps is explored, so no step waits for another, which would only add branches)
+    // (the peeker takes its reference once the pass floods and the pass waits for it: shuttle's schedules are random, so the order that matters is forced; the loom run has no peeker)
+    #[cfg(shuttle)]
     let peeked = Arc::new(AtomicBool::new(false));
 
     let collector = {
@@ -403,6 +408,7 @@ fn socket_model() {
         let rooted = rooted.clone();
         let first = first.clone();
         #[cfg_attr(loom, allow(unused_variables))]
+        #[cfg(shuttle)]
         let peeked = peeked.clone();
         thread::spawn(move || {
             let timers = TimerSet::new();
@@ -452,6 +458,7 @@ fn socket_model() {
             }
         })
     };
+    #[cfg(shuttle)]
     let rooted_p = rooted.clone();
     let reader = {
         let reg = reg.clone();
@@ -473,32 +480,26 @@ fn socket_model() {
             let mut g = reg.lock().unwrap();
             socket_write_rights(&mut g.cx(), &mut wtable, wa, ev, b"e").unwrap();
             drop(g);
-            #[cfg(loom)]
-            {
-                let ptable = peek_steps(&reg, ptable, peeked_entry, (&rooted_p, &peeked));
-                (wtable, ptable)
-            }
-            #[cfg(shuttle)]
             wtable
         })
     };
-    // (the peeker: under shuttle the test's own thread, beside the collector, the reader and the writer; under loom the writer's thread after its write, for a thread more makes
-    // loom's search longer than any run can bear)
+    // (the peeker, under shuttle only: the test's own thread, beside the collector, the reader and the writer)
     #[cfg(shuttle)]
     let ptable = peek_steps(&reg, ptable, peeked_entry, (&rooted_p, &peeked));
     collector.join().unwrap();
     let rtable = reader.join().unwrap();
-    #[cfg(shuttle)]
     let wtable = writer.join().unwrap();
-    #[cfg(loom)]
-    let (wtable, ptable) = writer.join().unwrap();
     let mut reg = reg.lock().unwrap();
     let mut n = 0;
     while !reg.release_step(kcore::object::RELEASE_UNITS) {
         n += 1;
         assert!(n < 1000);
     }
-    for t in [&setup, &rtable, &wtable, &ptable] {
+    #[cfg(shuttle)]
+    let tables = [&setup, &rtable, &wtable, &ptable];
+    #[cfg(loom)]
+    let tables = [&setup, &rtable, &wtable];
+    for t in tables {
         for o in t.objects() {
             assert!(
                 reg.is_alive(o),
@@ -516,7 +517,7 @@ fn socket_model() {
         );
     }
     drop(reg);
-    let _ = (rtable, wtable, setup, ptable);
+    let _ = (rtable, wtable, setup);
 }
 
 /// OQ2: the same pass beside reads of socket rights and a write of one (`fault-socket-rights-no-shade` must be caught by it).

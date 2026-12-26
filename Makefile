@@ -641,6 +641,8 @@ os-models-host-controls-rest:
 	# D33's negative controls: the commit of a read of a prefix that leaves the queue's cost as the whole message had it (`channel_prefix`'s model), and a read of a prefix that does not check its token (`read_commit_concurrency`'s prefix model, shuttle)
 	@scripts/neg_control.sh 'fault-prefix-keeps-charge was not caught by channel_prefix' cargo test -p kcore --features fault-prefix-keeps-charge --test channel_prefix --target-dir target/neg-prefix
 	@scripts/neg_control.sh 'fault-prefix-keeps-charge was not caught by job_ipc_quota' cargo test -p kcore --features fault-prefix-keeps-charge --test job_ipc_quota --target-dir target/neg-prefix
+	# OQ2 review (SW1): a duplicate made from a peeked record takes a plain reference, the shade left to the table's insert
+	@scripts/neg_control.sh 'fault-socket-dup-plain-retain was not caught by peek_dup_barrier' cargo test -p kcore --features fault-socket-dup-plain-retain --test peek_dup_barrier --target-dir target/neg-prefix
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-prefix-busy-ignored was not caught by read_commit_concurrency' cargo test -p kcore --release --features fault-prefix-busy-ignored --test read_commit_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-upto-ignored was not caught by read_commit_concurrency' cargo test -p kcore --release --features fault-socket-upto-ignored --test read_commit_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-prefix-no-token-check was not caught by read_commit_concurrency' cargo test -p kcore --release --features fault-prefix-no-token-check --test read_commit_concurrency --target-dir target/neg-shuttle

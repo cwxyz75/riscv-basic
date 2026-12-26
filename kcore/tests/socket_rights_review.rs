@@ -58,6 +58,11 @@ fn after_a_refused_carrying_write(fail: bool) -> Result<usize, Status> {
 #[test]
 fn a_carrying_write_that_meets_a_full_ring_gives_the_reserve_back() {
     let control = after_a_refused_carrying_write(false);
+    assert_eq!(
+        control,
+        Ok(1),
+        "the control: the plain small write is taken"
+    );
     let refused = after_a_refused_carrying_write(true);
     assert_eq!(
         control, refused,
