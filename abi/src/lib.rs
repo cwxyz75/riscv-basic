@@ -1137,12 +1137,14 @@ pub mod info {
         }
     }
 
-    /// The bits of [`SocketInfo::shutdown`].
+    /// The bits of [`SocketInfo::shutdown`] (a word of this end's state bits: the two shutdowns and, since OQ1, the pair's kind).
     pub mod socket_shutdown {
         /// This end shut down its write side (`socket_shutdown`): its writes fail with BAD_STATE and its peer reads the end of the stream.
         pub const WRITE: u64 = 1;
         /// The peer shut down its write side: this end reads the end of the stream once its queue is empty.
         pub const READ: u64 = 2;
+        /// The pair was made to carry rights ([`crate::socket_create_flags::RIGHTS`]; OQ1, OD464): this end holds a ring of rights records. **The kernel does not set it yet** (OQ2 does).
+        pub const RIGHTS: u64 = 4;
     }
 
     record! {
@@ -1167,6 +1169,9 @@ pub mod info {
             peer_read,
             /// This end's low-water mark in bytes (`socket_set_watermark`, T410; 1 until set): READABLE rises only once this many bytes are queued, or the stream has ended.
             watermark,
+            /// The rights records queued for this end to read (OQ1, OD464; at most [`crate::limits::SOCKET_RIGHTS_MAX`]): each is one handle, delivered with the read that takes its first byte.
+            /// 0 for a pair made without [`crate::socket_create_flags::RIGHTS`]. **The kernel reports 0 until OQ2.**
+            rights,
         }
     }
 
@@ -1556,6 +1561,12 @@ pub mod limits {
     pub const SOCKET_PAGE: usize = 4096;
     /// The most bytes an all-or-nothing `socket_write` (`socket_write_flags::ATOMIC`) takes, and the most that is written without interleaving with another writer's (POSIX `PIPE_BUF`, IPK2).
     pub const PIPE_BUF: usize = 4096;
+    /// The most rights records one socket end holds at once (OQ1, OD464, OD466 (3); the one-queue plan): a write that carries a handle to a pair made with
+    /// [`crate::socket_create_flags::RIGHTS`] queues a record in the **peer's** ring, and past this many the write is SHOULD_WAIT and queues nothing. A count of records, each of one handle.
+    pub const SOCKET_RIGHTS_MAX: usize = 64;
+    /// What the ring of rights records of one socket end costs its maker in kernel bytes, charged for each end of a `RIGHTS` pair when the pair is made (OQ1, OD464): the ring's slots and
+    /// its header, with room over `kcore::sockbuf::RightsQ::cost` of the kernel's entry (the kernel holds the two together; a test pins it).
+    pub const SOCKET_RIGHTS_BYTES: u64 = 4096;
     /// What one page of a socket end costs its maker in kernel bytes (IPK2): the block's 4,096 bytes and the page's share of the end's queue map. `kcore::sockbuf::PAGE_COST` is the figure the kernel charges, held equal by `kcore/tests/sockbuf_model.rs`.
     pub const SOCKET_PAGE_COST: u64 = 4364;
     /// The most pages one `vmo_create_physical` may cover (KW1, AC7: the VMO's page index is built in the call, a page at a time): 64 MiB, more than
@@ -2037,6 +2048,17 @@ pub mod user {
     pub const STACK_ARENA_END: u64 = crate::arch::USER_STACK_ARENA_END;
 }
 
+/// `socket_create`'s flags (the second argument, after the job; OQ1, OD464, the one-queue plan 2.2). **Not yet accepted by the kernel** (OQ2 makes it so, with the behaviour; until then
+/// the register is ignored, as it always was, and every caller passes 0).
+pub mod socket_create_flags {
+    /// Make a pair whose ends can hold **rights records**: `socket_writev` with a handle (its fourth argument) queues the handle in the peer's end at the position of the first byte
+    /// written with it, and `socket_readv` with [`crate::socket_read_flags::RIGHTS`] returns it. The maker is charged [`crate::limits::SOCKET_RIGHTS_BYTES`] more for each end,
+    /// at creation. A pair made without the flag never holds one (a write that names a handle to it is NOT_SUPPORTED).
+    pub const RIGHTS: u64 = 1;
+    /// Every bit this version defines.
+    pub const ALL: u64 = RIGHTS;
+}
+
 /// `socket_write`'s flags (the fourth argument, IPK2; SYSCALLS.md).
 pub mod socket_write_flags {
     /// All or nothing: a write of at most `limits::PIPE_BUF` bytes is queued whole or answers SHOULD_WAIT and queues nothing; a longer one is INVALID_ARGS.
@@ -2069,6 +2091,10 @@ pub mod socket_read_flags {
     pub const UPTO_BITS: u32 = 56;
     /// The bits of the position (before the shift).
     pub const UPTO_MASK: u64 = (1 << UPTO_BITS) - 1;
+    /// Return the **handle of the rights record** whose first byte this read takes, as the call's third result (OQ1, OD464, the one-queue plan 2.2; bit 2, value 4). **Not yet accepted by
+    /// the kernel** (OQ2 makes it so, and adds it to [`ALL`] and [`valid`]; it is not in either until then, so a read that names it is INVALID_ARGS, as an unknown bit is). With PEEK it
+    /// returns a duplicate of the handle (OD466 (2)).
+    pub const RIGHTS: u64 = 4;
     /// Every flag bit this version defines (the bits from [`UPTO_SHIFT`] up are the position's, and only with [`UPTO`]).
     pub const ALL: u64 = PEEK | UPTO;
     /// The flag and position of a read up to `pos`.
@@ -2099,6 +2125,11 @@ pub mod channel_read_flags {
     /// [`TOKEN_SHIFT`] up (BAD_STATE, nothing changed, when the oldest message a read could take is another). With PEEK: the peek also returns the front message's token
     /// (`a2 = handles | token << TOKEN_SHIFT`), and copies the bytes the message still has.
     pub const PARTIAL: u64 = 2;
+    /// With PEEK: **duplicate the front message's handles into the caller's table** and return them as a read does, while the message stays queued with its own (OQ1, OD466 (2): what
+    /// `MSG_PEEK` of a descriptor needs, and what `unixd` reads the handles parked in its record's channel with; bit 2, value 4). A handle without DUPLICATE is skipped (its slot is
+    /// not returned, and the call says so: `MSG_CTRUNC`). **Not yet accepted by the kernel** (OQ2 builds it and adds it to [`ALL`]; it is not in it until then, so a read that names it
+    /// is INVALID_ARGS). Without PEEK it is INVALID_ARGS.
+    pub const DUP: u64 = 4;
     /// Every flag bit this version defines (the bits from [`TOKEN_SHIFT`] up are the token's).
     pub const ALL: u64 = PEEK | PARTIAL;
     /// Where the token starts in `a5` (and in a PEEK with PARTIAL's `a2`).
