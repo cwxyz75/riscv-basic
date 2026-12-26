@@ -2540,8 +2540,10 @@ impl<T: Object> Registry<T> {
             match on.kind {
                 ObsKind::Count(m, n) if (Shown { word: sig, fill }).for_min(n) & m != 0 => {
                     return Err(alloc::format!(
-                        "thread {} waits for {m:#x} with {n} bytes on {:?}, whose word is {:#x} and fill {fill}, and was not woken",
+                        "thread {} waits for {m:#x} with {} bytes{} on {:?}, whose word is {:#x} and fill {fill}, and was not woken",
                         r.thread,
+                        n as u32,
+                        if n & crate::object::CAPPED != 0 { " (capped)" } else { "" },
                         on.obj,
                         sig
                     ));

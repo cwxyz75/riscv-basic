@@ -20,8 +20,7 @@ use core::ffi::c_int;
 /// (`waitcore::CAPPED`: the threshold is `min(len, mark)`, Linux's `sock_rcvlowat`, as the mark stands when the wait is looked at), and with `all` (`MSG_WAITALL` of a peek) it is
 /// the whole `len`, uncapped. A kernel that finds the threshold already met answers the wait at once.
 ///
-/// `Ok(true)`: it waited (the caller reads next); `Ok(false)`: nothing to add (a `len` of at most 1 needs only the end's own READABLE, which is the wait the caller makes, or the
-/// call may not wait). Used for the wait before a read **and** for every wait after a read that found nothing (another reader may have taken the bytes, or a `MSG_WAITALL` is part
+/// `Ok(true)`: it waited (the caller reads next); `Ok(false)`: nothing to add (a `len` of 0, or the call may not wait). Used for the wait before a read **and** for every wait after a read that found nothing (another reader may have taken the bytes, or a `MSG_WAITALL` is part
 /// way), so the wait is never for a mark higher than what the call needs.
 pub(crate) fn wait_queued(
     len: usize,
@@ -30,8 +29,8 @@ pub(crate) fn wait_queued(
     wait: &mut dyn FnMut(u64) -> Result<(), c_int>,
 ) -> Result<bool, c_int> {
     let len = len.min(rt::abi::limits::SOCKET_IO_MAX);
-    // (at most 1 byte: the count is the end's own READABLE whatever the mark)
-    if len <= 1 {
+    // (nothing asked for: nothing to wait for. A `len` of 1 still waits with its count: the end's own READABLE is `fill >= mark`, which is more than `min(1, mark)` when the mark is above 1)
+    if len == 0 {
         return Ok(false);
     }
     // (`blocking` is asked only now, when a wait is the question: for a description another process shares it costs a system call)
