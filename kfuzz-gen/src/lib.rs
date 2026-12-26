@@ -665,8 +665,16 @@ impl Gen {
                     obj,
                     (self.next_u64() & 0xff00_001f) | 1, // any non-empty subset of the signals a port can watch (and a few it cannot)
                     self.below(8),
-                    self.below(2),
-                    0,
+                    // (the flags: ONESHOT, EDGE and, D32, BYTES, with the byte count in the sixth word: none, one, a few pages, the largest, one past it and a wild one)
+                    self.below(8),
+                    [
+                        0,
+                        1,
+                        100,
+                        4096,
+                        u64::from(u32::MAX),
+                        u64::from(u32::MAX) + 1,
+                    ][self.below(6) as usize],
                 ];
             }
             nr::PORT_REARM | nr::PORT_UNBIND => c.args[1] = self.below(8),

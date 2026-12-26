@@ -505,6 +505,9 @@ os-models-objects-ttab:
 	# (T410: a reader that sets its mark while writers send, and is told exactly when the mark is reached or the stream ends, and its control: a mark that must be passed)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test socket_watermark_loom --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-socket-watermark-strict was not caught by socket_watermark_loom' cargo test -p kcore --release --features fault-socket-watermark-strict --test socket_watermark_loom --target-dir target/neg-loom
+	# (D32: two waiters with different byte counts on one end while writers send and one sets the mark, each told at its own count; its control: a count that must be passed)
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test wait_threshold_loom --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-wait-threshold-strict was not caught by wait_threshold_loom' cargo test -p kcore --release --features fault-wait-threshold-strict --test wait_threshold_loom --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-socket-need-cleared-on-read was not caught by socket_need_loom' cargo test -p kcore --release --features fault-socket-need-cleared-on-read --test socket_need_loom --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-hold-node-stale-retarget was not caught by hold_prio_loom' cargo test -p kcore --release --features fault-hold-node-stale-retarget --test hold_prio_loom --target-dir target/neg-loom
 	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test holdtab_concurrency --target-dir target/shuttle
@@ -516,6 +519,8 @@ os-models-objects-ttab:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test socket_peek_loom --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test socket_watermark_loom --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-watermark-strict was not caught by socket_watermark_loom (shuttle)' cargo test -p kcore --release --features fault-socket-watermark-strict --test socket_watermark_loom --target-dir target/neg-shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test wait_threshold_loom --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-wait-threshold-strict was not caught by wait_threshold_loom (shuttle)' cargo test -p kcore --release --features fault-wait-threshold-strict --test wait_threshold_loom --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-need-cleared-on-read was not caught by socket_need_loom (shuttle)' cargo test -p kcore --release --features fault-socket-need-cleared-on-read --test socket_need_loom --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hold-node-stale-retarget was not caught by hold_prio_loom (shuttle)' cargo test -p kcore --release --features fault-hold-node-stale-retarget --test hold_prio_loom --target-dir target/neg-shuttle
 	# OSP5: creation and the last close with no OBJ0 on several harts (makers and a looker; a hot creation's payer against the close of its job's last handle and a

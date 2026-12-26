@@ -119,10 +119,11 @@ pub use wait::{
     futex_pi_word_poisoned, futex_pi_word_present, futex_requeue, futex_requeue_resolve,
     futex_wait_check, futex_wait_enqueue, futex_wait_report, futex_wait_resolve,
     futex_wait_resolve_in, futex_wake, futex_wake_args, futex_wake_in, futex_wake_key,
-    futex_wake_keyed, futex_wake_resolve, object_wait_check, object_wait_report, port_poll_many,
-    port_wait_many_check, port_wait_many_report, reply_wait_args, reply_wait_record, settle_need,
-    settle_step, settle_verdict, Call, FutexCheck, FutexFlags, FutexWord, HeldSlots, ObjectWait,
-    PiWord, ReplyWait, RequeueWord, SettleStep, WakeArgs,
+    futex_wake_keyed, futex_wake_resolve, object_wait_bytes_check, object_wait_check,
+    object_wait_report, port_poll_many, port_wait_many_check, port_wait_many_report,
+    reply_wait_args, reply_wait_record, settle_need, settle_step, settle_verdict, Call, FutexCheck,
+    FutexFlags, FutexWord, HeldSlots, ObjectWait, PiWord, ReplyWait, RequeueWord, SettleStep,
+    WakeArgs,
 };
 
 use abi::limits::{MAX_MSG_BYTES, MAX_MSG_HANDLES};
@@ -694,9 +695,16 @@ fn ipc_port_queue(
 fn ipc_port(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
     let (objs, handles, jobs) = (&mut c.o.objs, c.o.handles.table(), &mut *c.jobs);
     let r = match n {
-        nr::PORT_BIND => {
-            ipc::port_bind_flags_in(objs, handles, h(a, 0), h(a, 1), a[2], a[3], a[4], jobs)
-        }
+        nr::PORT_BIND => ipc::port_bind_counted_in(
+            objs,
+            handles,
+            h(a, 0),
+            h(a, 1),
+            a[2],
+            a[3],
+            (a[4], a[5]),
+            jobs,
+        ),
         nr::PORT_REARM => ipc::port_rearm_in(objs, handles, h(a, 0), a[1], jobs),
         nr::PORT_UNBIND => ipc::port_unbind_in(objs, handles, h(a, 0), a[1], jobs),
         nr::PORT_QUEUE => ipc_port_queue(a, objs, handles, jobs),

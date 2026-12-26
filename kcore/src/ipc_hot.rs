@@ -1881,7 +1881,7 @@ fn poll_head(p: &mut PortObj, user_ok: bool) -> Result<Head, Status> {
 fn poll_report(
     p: &mut PortObj,
     (slot, gen, obj): (u32, u32, ObjId),
-    signals: Option<u32>,
+    signals: Option<Shown>,
 ) -> Option<(PortItem, Undo)> {
     // (the head, and the same binding the look named: an unbind and a bind of another object landing in the slot meanwhile, with the port's lock let
     // go, would be reported with the signals of the object looked at)
@@ -1903,7 +1903,7 @@ fn poll_report(
     let observed = if b.edge {
         b.pending
     } else {
-        signals.map_or(0, |s| s & b.mask)
+        signals.map_or(0, |s| s.for_min(b.min) & b.mask)
     };
     let (key, oneshot, edge) = (b.key, b.oneshot, b.edge);
     if oneshot {
@@ -2101,10 +2101,10 @@ fn poll_put_back_per_entry(v: &mut View<'_, KObj>, port: ObjId, undo: &[Undo]) {
 /// take of `PORTQ`.
 fn poll_put_back_apart(v: &mut View<'_, KObj>, port: ObjId, undo: &[Undo]) {
     // (the bindings' objects' signals, each under its own lock, before `PORTQ`: an object's lock is never taken under a port's)
-    let now: Vec<Option<u32>> = undo
+    let now: Vec<Option<Shown>> = undo
         .iter()
         .map(|u| match *u {
-            Undo::Binding { obj, .. } => crate::observe::derived_word_in(v.cells(), obj),
+            Undo::Binding { obj, .. } => crate::observe::derived_shown_in(v.cells(), obj),
             Undo::Packet(_) => None,
         })
         .collect();
@@ -2196,7 +2196,10 @@ pub fn wait_register_at(
     }
     let entry = table.get(h)?;
     // (the right the call checked at its start, checked again at this look: the handle may have been replaced meanwhile, review n6)
-    if matches!(kind, ObsKind::Mask(_) | ObsKind::Poller(_)) && !entry.rights.contains(Rights::WAIT)
+    if matches!(
+        kind,
+        ObsKind::Mask(_) | ObsKind::Count(..) | ObsKind::Poller(_)
+    ) && !entry.rights.contains(Rights::WAIT)
     {
         return Err(Status::AccessDenied.into());
     }

@@ -32836,6 +32836,139 @@ fn socket_set_capacity_checks_its_arguments() -> Outcome {
     Ok(())
 }
 
+/// D32: `object_wait_bytes` (the errors in order) and a wait with a count of its own, through the syscalls: READABLE is the wait's, the count is met at exactly `bytes` queued or by the end of the stream,
+/// a binding (`port_bind` with `BYTES`) says the same, and no wait writes the end's mark, which `poll` and a plain wait still see. (Two waiters blocked in two threads and told each at its own
+/// count are the host model's: `kcore/tests/wait_threshold_model.rs`.)
+fn object_wait_bytes_checks_its_arguments_and_waits_at_its_own_count() -> Outcome {
+    let (a, b) = socket()?;
+    let e = event()?;
+    let readable = |h: u64| sys::object_signals(h).a1 as u32 & sig::READABLE != 0;
+    let later = |ms: u64| sys::clock_get() + ms;
+    ensure_eq!(
+        sys::object_wait_bytes(BAD, sig::READABLE, 4, later(10)).status,
+        S::BadHandle.code(),
+        "no such handle"
+    );
+    let no_wait = ok(sys::handle_duplicate(b, Rights::READ.0), "duplicate")?.a1 as u64;
+    ensure_eq!(
+        sys::object_wait_bytes(no_wait, sig::READABLE, 4, later(10)).status,
+        S::AccessDenied.code(),
+        "the right first"
+    );
+    ensure_eq!(
+        sys::object_wait_bytes(b, 0, 4, later(10)).status,
+        S::InvalidArgs.code(),
+        "an empty mask"
+    );
+    ensure_eq!(
+        sys::object_wait_bytes(b, sig::READABLE, 0, later(10)).status,
+        S::InvalidArgs.code(),
+        "a count of 0"
+    );
+    ensure_eq!(
+        sys::object_wait_bytes(b, sig::READABLE, u32::MAX, later(10)).status,
+        S::TimedOut.code(),
+        "the largest count is valid, and not met"
+    );
+    ensure_eq!(
+        sys::object_wait_bytes(b, sig::PEER_CLOSED, 4, later(10)).status,
+        S::InvalidArgs.code(),
+        "a mask without READABLE"
+    );
+    ensure_eq!(
+        sys::object_wait_bytes(e, sig::READABLE, 4, later(10)).status,
+        S::WrongType.code(),
+        "an event"
+    );
+    // the end's mark is 2; the waits' counts are their own
+    ensure_eq!(
+        st(sys::socket_set_watermark(b, 2)),
+        Some(S::Ok),
+        "a mark of 2"
+    );
+    ok(sys::socket_write(a, [1u8; 3].as_ptr(), 3), "3 bytes")?;
+    ensure!(readable(b), "3 of a mark of 2: readable to a plain wait");
+    ensure_eq!(
+        sys::object_wait_bytes(b, sig::READABLE, 4, later(30)).status,
+        S::TimedOut.code(),
+        "3 of a count of 4: this wait is not answered, whatever the mark"
+    );
+    ensure_eq!(
+        sys::object_wait_bytes(b, sig::READABLE, 3, later(2000)).status,
+        0,
+        "3 of a count of 3: answered"
+    );
+    ensure_eq!(
+        sys::object_wait_bytes(b, sig::READABLE | sig::PEER_CLOSED, 3, 0).status,
+        0,
+        "a condition that already holds returns at once, with deadline 0"
+    );
+    ensure_eq!(
+        sys::socket_record(b)
+            .map_err(|_| msg_at(line!()))?
+            .watermark,
+        2,
+        "no wait wrote the mark"
+    );
+    // a bound count: the port says the same, whatever the mark
+    let p = port()?;
+    ensure_eq!(
+        st(sys::port_bind_bytes(p, b, sig::READABLE, 7, 0, 0)),
+        Some(S::InvalidArgs),
+        "BYTES with a count of 0"
+    );
+    ensure_eq!(
+        st(sys::port_bind_bytes(p, e, sig::READABLE, 7, 0, 4)),
+        Some(S::WrongType),
+        "a count on an event"
+    );
+    ensure_eq!(
+        st(sys::port_bind_bytes(p, b, sig::READABLE, 7, 0, 5)),
+        Some(S::Ok),
+        "a count of 5"
+    );
+    ensure_eq!(
+        sys::port_wait(p, later(30)).status,
+        S::TimedOut.code(),
+        "3 of a count of 5: nothing for the port"
+    );
+    ok(sys::socket_write(a, [1u8; 2].as_ptr(), 2), "2 more")?;
+    ensure_eq!(
+        sys::port_wait(p, later(2000)).status,
+        0,
+        "5 of 5: the port is told"
+    );
+    // the end of the stream: what is queued is all there will be
+    let mut back = [0u8; 16];
+    ok(
+        sys::socket_read(b, back.as_mut_ptr(), 16),
+        "a read of the 5",
+    )?;
+    ok(sys::socket_write(a, [1u8; 1].as_ptr(), 1), "1 byte")?;
+    ensure_eq!(
+        sys::object_wait_bytes(b, sig::READABLE, 100, later(30)).status,
+        S::TimedOut.code(),
+        "1 of 100"
+    );
+    ensure_eq!(st(sys::socket_shutdown(a)), Some(S::Ok), "the writer shuts");
+    ensure_eq!(
+        sys::object_wait_bytes(b, sig::READABLE, 100, later(2000)).status,
+        0,
+        "the stream has ended: 1 queued is all there will be"
+    );
+    ensure_eq!(
+        sys::socket_record(b)
+            .map_err(|_| msg_at(line!()))?
+            .watermark,
+        2,
+        "still the mark that was set"
+    );
+    for h in [a, b, e, no_wait, p] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 /// T410: `socket_set_watermark` (the errors in order) and what the mark does to READABLE, through the syscalls: it rises once that many bytes are queued, a read below the mark lowers it
 /// (and still takes what is there), the end of the stream raises it, a queue that cannot hold the mark raises it (the writer is stuck), and the SOCKET topic reports it.
 fn socket_set_watermark_gates_readable_and_checks_its_arguments() -> Outcome {
@@ -76053,6 +76186,10 @@ pub fn app_main() -> i32 {
         (
             "socket_set_watermark_gates_readable_and_checks_its_arguments",
             socket_set_watermark_gates_readable_and_checks_its_arguments,
+        ),
+        (
+            "object_wait_bytes_checks_its_arguments_and_waits_at_its_own_count",
+            object_wait_bytes_checks_its_arguments_and_waits_at_its_own_count,
         ),
         (
             "a_writer_sizes_the_queue_its_writes_fill",

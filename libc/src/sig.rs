@@ -524,16 +524,28 @@ pub enum Wait {
 /// Wait until one of `items` (object, signal mask) is ready, `deadline` (absolute ms; `u64::MAX` for never) passes, or a
 /// signal's handler has run. With `restart`, a handler installed with `SA_RESTART` does not end the wait.
 pub fn wait_any(items: &[(u64, u32)], deadline: u64, restart: bool) -> Wait {
-    wait_from(None, items, deadline, restart)
+    wait_from(None, items, &[], deadline, restart)
+}
+
+/// [`wait_any`], where item `i` waits for READABLE as **`bytes[i]` queued bytes** (D32; 0 or past the end of `bytes`: the object's own READABLE). The count is carried by the
+/// wait (`object_wait_bytes`, or the port binding the wait makes), never written to the object, so a thread that is killed or leaves by `siglongjmp` in the wait leaves nothing.
+pub fn wait_any_bytes(items: &[(u64, u32)], bytes: &[u32], deadline: u64, restart: bool) -> Wait {
+    wait_from(None, items, bytes, deadline, restart)
 }
 
 /// Wait until something was recorded after the count `seen` (`reactor::changes`, read before the caller looked at its
 /// children): then `Wait::Ready(0)`. Otherwise as [`wait_any`].
 pub fn wait_change(seen: u64, deadline: u64, restart: bool) -> Wait {
-    wait_from(Some(seen), &[], deadline, restart)
+    wait_from(Some(seen), &[], &[], deadline, restart)
 }
 
-fn wait_from(change: Option<u64>, items: &[(u64, u32)], deadline: u64, restart: bool) -> Wait {
+fn wait_from(
+    change: Option<u64>,
+    items: &[(u64, u32)],
+    bytes: &[u32],
+    deadline: u64,
+    restart: bool,
+) -> Wait {
     let mut looked = false;
     loop {
         // (read before the signals are looked at: one recorded after this ends the sleep below)
@@ -557,13 +569,13 @@ fn wait_from(change: Option<u64>, items: &[(u64, u32)], deadline: u64, restart: 
             deadline
         };
         if let (&[(h, m)], true) = (items, crate::reactor::nothing_else(items)) {
-            if let Some(w) = sleep_on(h, m, until) {
+            if let Some(w) = sleep_on(h, m, bytes.first().copied().unwrap_or(0), until) {
                 return w;
             }
             looked = false;
             continue;
         }
-        match crate::reactor::wait(items, until, seen) {
+        match crate::reactor::wait_bytes(items, bytes, until, seen) {
             Some(Outcome::Ready(i)) => return Wait::Ready(i),
             Some(Outcome::Changed | Outcome::Timeout) => looked = true,
             Some(Outcome::NoRoom) | None => {
@@ -578,7 +590,8 @@ fn wait_from(change: Option<u64>, items: &[(u64, u32)], deadline: u64, restart: 
                         sys::futex_wait(never.as_ptr(), 0, until);
                     }
                     &[(h, m)] if ch == 0 && !crate::spawn::has_children() => {
-                        if let Some(w) = sleep_on(h, m, until) {
+                        if let Some(w) = sleep_on(h, m, bytes.first().copied().unwrap_or(0), until)
+                        {
                             return w;
                         }
                     }
@@ -590,8 +603,13 @@ fn wait_from(change: Option<u64>, items: &[(u64, u32)], deadline: u64, restart: 
 }
 
 /// Sleep on one object: `None` to look again (the deadline passed, or the sleep was interrupted).
-fn sleep_on(h: u64, mask: u32, until: u64) -> Option<Wait> {
-    match sys::object_wait(h, mask, until).status() {
+fn sleep_on(h: u64, mask: u32, bytes: u32, until: u64) -> Option<Wait> {
+    let r = if bytes == 0 {
+        sys::object_wait(h, mask, until)
+    } else {
+        sys::object_wait_bytes(h, mask, bytes, until)
+    };
+    match r.status() {
         Some(Status::TimedOut | Status::Interrupted) => None,
         Some(Status::NoMemory | Status::Quota) => Some(Wait::NoRoom),
         // (ready, or a handle that cannot be waited on: the caller's own call then says what is wrong with it)
@@ -657,12 +675,18 @@ pub fn stream_read(
     )
 }
 
-/// One wait of a socketpair's reader: for READABLE, PEER_CLOSED or WRITE_CLOSED, or the end's `SHUT_RD`, with the program's deadline (`Err` is the errno the call fails with).
-fn pair_wait(h: u64, gate: &crate::descflags::Gate, deadline: u64) -> Result<(), c_int> {
+/// One wait of a socketpair's reader: for READABLE (as `bytes` queued, D32; 0: the end's own), PEER_CLOSED or WRITE_CLOSED, or the end's `SHUT_RD`, with the program's deadline
+/// (`Err` is the errno the call fails with).
+fn pair_wait(
+    h: u64,
+    gate: &crate::descflags::Gate,
+    deadline: u64,
+    bytes: u32,
+) -> Result<(), c_int> {
     let own = (h, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED);
     let w = match gate.shut_rd_binding() {
-        Some(b) => wait_any(&[own, b], deadline, deadline == u64::MAX),
-        None => wait_any(&[own], deadline, deadline == u64::MAX),
+        Some(b) => wait_any_bytes(&[own, b], &[bytes], deadline, deadline == u64::MAX),
+        None => wait_any_bytes(&[own], &[bytes], deadline, deadline == u64::MAX),
     };
     match w {
         Wait::Interrupted => Err(EINTR),
@@ -712,7 +736,7 @@ pub fn stream_readv(
             total,
             peek && waitall,
             &mut || gate.flags() & NONBLOCK == 0,
-            &mut || pair_wait(h, &gate, deadline),
+            &mut |n| pair_wait(h, &gate, deadline, n),
         ) {
             late = Some(e);
         }
@@ -740,7 +764,7 @@ pub fn stream_readv(
                         total,
                         peek && waitall,
                         &mut || true,
-                        &mut || pair_wait(h, &gate, deadline),
+                        &mut |n| pair_wait(h, &gate, deadline, n),
                     ) {
                         Ok(true) => continue,
                         Ok(false) => {}

@@ -148,6 +148,7 @@ fn kind_word(k: ObsKind) -> u64 {
         ObsKind::Mask(m) => u64::from(m),
         ObsKind::Poller(m) => (1u64 << 32) | u64::from(m),
         ObsKind::Call(_) => 2u64 << 32,
+        ObsKind::Count(m, _) => (3u64 << 32) | u64::from(m),
     }
 }
 
@@ -156,6 +157,8 @@ fn kind_of(w: u64, call: u64) -> ObsKind {
     match w >> 32 {
         0 => ObsKind::Mask(arg),
         1 => ObsKind::Poller(arg),
+        // (D32: the count is in the `call` word, which a `Call` uses for its id and nothing else uses)
+        3 => ObsKind::Count(arg, call as u32),
         _ => ObsKind::Call(call),
     }
 }
@@ -351,8 +354,10 @@ impl RecArena {
             c.obj_index.store(on.obj.index(), Relaxed);
             c.obj_gen.store(on.obj.gen(), Relaxed);
             c.kind.store(kind_word(on.kind), Relaxed);
-            if let ObsKind::Call(id) = on.kind {
-                c.call.store(id, Relaxed);
+            match on.kind {
+                ObsKind::Call(id) => c.call.store(id, Relaxed),
+                ObsKind::Count(_, n) => c.call.store(u64::from(n), Relaxed),
+                _ => {}
             }
             c.via_table.store(on.via.table, Relaxed);
             c.via_handle.store(on.via.handle, Relaxed);
