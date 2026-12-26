@@ -78,6 +78,7 @@ fn write(
                         pages: &mut pages,
                         len,
                         reserve: false,
+                        head: &[],
                     },
                     &mut cx,
                 )
@@ -116,6 +117,7 @@ fn write(
                 pages: &mut pages,
                 len: n,
                 reserve: true,
+                head: &[],
             },
             &mut cx,
         );
@@ -130,6 +132,7 @@ fn write(
             pages: &mut pages,
             len: eff,
             reserve: false,
+            head: &[],
         },
         &mut cx,
     )
@@ -556,6 +559,7 @@ fn a_claimed_reserve_never_fails_for_the_maps_room() {
                 pages: &mut pages,
                 len: 100,
                 reserve: true,
+                head: &[],
             },
             &mut cx,
         );
@@ -647,4 +651,87 @@ fn a_heap_refusal_lowers_writable_even_with_room_in_the_tail() {
     let done = b.commit(&mut c, n);
     m.credit(done.freed);
     assert!(b.writable(), "a page given back: up again");
+}
+
+/// T409: a write staged for a tail of `head.len()` free bytes that finds another is `Restage` with nothing changed (flags, room, queue, charges); one staged for the tail
+/// it finds links every page whole and is taken byte for byte. A head that is not shorter than the write is `Restage` too.
+#[test]
+fn a_write_staged_for_another_tail_is_restaged_and_changes_nothing() {
+    let mut b = SockBuf::new().unwrap();
+    let mut m = Maker {
+        used: 0,
+        limit: 100,
+        charged: 0,
+        credited: 0,
+    };
+    let mut heap = usize::MAX;
+    assert_eq!(
+        write(&mut b, &mut m, &mut heap, &vec![1u8; 1000], false),
+        Ok(1000)
+    );
+    let free = b.tail_free();
+    assert_eq!(free, PAGE - 1000);
+    let data: Vec<u8> = (0..9000u32).map(|i| i as u8).collect();
+    let stage = |head_len: usize, len: usize| {
+        let mut pages = Stage::try_with_room(MAX_PAGES + 1).unwrap();
+        let mut at = head_len;
+        while at < len {
+            let mut pg = Page::new().unwrap();
+            pg.append(&data[at..(at + PAGE).min(len)]);
+            pages.push(pg);
+            at += PAGE;
+        }
+        pages
+    };
+    for (head_len, len) in [
+        (free - 1, 9000),
+        (free + 1, 9000),
+        (free, free),
+        (free, free - 1),
+    ] {
+        let before = (b.flags(), b.room(), b.queued(), b.queue_len(), m.charged);
+        let mut pages = stage(head_len.min(len), len);
+        let mut cx = WriteCx {
+            atomic: false,
+            short: false,
+            may_grow: true,
+            pay: &mut m,
+        };
+        let r = b.write(
+            Payload::Pages {
+                pages: &mut pages,
+                len,
+                reserve: false,
+                head: &data[..head_len.min(len)],
+            },
+            &mut cx,
+        );
+        assert_eq!(r, Err(WriteErr::Restage), "head {head_len} of {len}");
+        assert_eq!(
+            before,
+            (b.flags(), b.room(), b.queued(), b.queue_len(), m.charged),
+            "nothing changed"
+        );
+    }
+    // the head that is the tail's free bytes: every page linked whole, the bytes in order
+    let mut pages = stage(free, 9000);
+    let mut cx = WriteCx {
+        atomic: false,
+        short: false,
+        may_grow: true,
+        pay: &mut m,
+    };
+    let r = b.write(
+        Payload::Pages {
+            pages: &mut pages,
+            len: 9000,
+            reserve: false,
+            head: &data[..free],
+        },
+        &mut cx,
+    );
+    assert_eq!(r, Ok(9000));
+    assert_eq!(b.queued(), 10_000);
+    assert_eq!(b.queue_len(), 3, "10,000 bytes in three whole pages");
+    assert_eq!(b.tail_free(), 3 * PAGE - 10_000);
 }

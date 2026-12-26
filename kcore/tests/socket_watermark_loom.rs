@@ -83,6 +83,7 @@ fn send(w: &Arc<(Mutex<End>, Condvar)>, n: usize, then_end: bool) {
                 pages: &mut pages,
                 len: n,
                 reserve: false,
+                head: &[],
             },
             &mut cx,
         )

@@ -40,6 +40,7 @@ fn write(b: &mut SockBuf, data: &[u8]) -> usize {
             pages: &mut pages,
             len,
             reserve: false,
+            head: &[],
         },
         &mut cx,
     )

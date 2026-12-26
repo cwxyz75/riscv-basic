@@ -5481,11 +5481,11 @@ pub fn a_signal_ends_a_blocked_recv_accept_and_connect_with_eintr() -> Outcome {
 
 /// SKT4: a program that asks for a large receive buffer (`SO_RCVBUF`) holds more than the kernel socket's 64 KiB it has not read (`ctest msgs rcvbuf`, `libc/tests/c/msgs.c`): the stack keeps its own
 /// buffer at the size asked, and the library sets its own end's capacity (`socket_set_capacity`) to the figure `getsockopt` reports, so that a large window is not throttled by
-/// the default. The stack never grows the client's end (OD442 (2)); a program that wants a larger window sets `SO_RCVBUF`. **What is true (T409, OD457):** the pages of the program's
-/// end are charged to the program's job, not to the stack's (`socket_create` names the job of each end; the program that creates the pair charges its own end to itself), so what
-/// one program's buffer can reach does not depend on what the stack's other connections hold, and the figure `getsockopt` reports is a ceiling: the test requires the end to hold
-/// more than 256 KiB and no more than the 400,000 reported (the fill is about four fifths of it: the stack's own buffer holds the rest, as Linux's `SO_RCVBUF` is not what is
-/// delivered either; the C library's differences, `libc/src/socket.rs`). It prints what a Linux host's build prints (`msgs_rcvbuf.expected`).
+/// the default. The stack never grows the client's end (OD442 (2)); a program that wants a larger window sets `SO_RCVBUF`. **What is true (T409, OD457):** the program makes the pair
+/// (`rt::net`), so the pages of its end are charged to the program's job, not to the stack's, and what one program's buffer can reach does not depend on what the stack's other connections
+/// hold. The end holds **all of the capacity it was given**, to the page (the test requires 400,000 to 403,999 bytes): the fill was 62 to 79 percent of it until the kernel's cause was found
+/// (a write that began in the tail page and went on into new pages linked its first page with a dead head of the tail's free bytes, and the queue counts pages: `kcore/tests/socket_port_model.rs`,
+/// `a_queue_filled_by_writes_of_any_size_holds_its_whole_capacity`). It prints what a Linux host's build prints (`msgs_rcvbuf.expected`).
 pub fn a_large_receive_buffer_fills_past_64_kib() -> Outcome {
     const WANT: &[u8] = include_bytes!("../../libc/tests/c/msgs_rcvbuf.expected");
     let Some(mut f) = start_full()? else {

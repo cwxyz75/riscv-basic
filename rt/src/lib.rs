@@ -499,14 +499,9 @@ pub mod sys {
     pub fn event_create_in(job: u64) -> Ret {
         syscall(EVENT_CREATE, [job as usize, 0, 0, 0, 0, 0])
     }
-    /// `socket_create` with both ends charged to `job`.
+    /// `socket_create` charged to `job`.
     pub fn socket_create_in(job: u64) -> Ret {
         syscall(SOCKET_CREATE, [job as usize, 0, 0, 0, 0, 0])
-    }
-    /// `socket_create` with the first handle's end charged to the job `first` names (0: the caller's own) and the second's to `second` (0: the same job as the first's; T409):
-    /// each end's pages are paid for by the job of that end.
-    pub fn socket_create_split(first: u64, second: u64) -> Ret {
-        syscall(SOCKET_CREATE, [first as usize, second as usize, 0, 0, 0, 0])
     }
     /// `port_create` charged to `job`.
     pub fn port_create_in(job: u64) -> Ret {
