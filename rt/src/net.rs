@@ -20,7 +20,7 @@ use crate::sys;
 use abi::signals;
 use abi::status::Status;
 use core::sync::atomic::{AtomicU32, Ordering};
-use falloc::{FVec, NoMemory, Reserved};
+use falloc::{FVec, NoMemory};
 use proto::net::{self as pn, EpEvent, Info, Request};
 
 /// The largest reply of the stack's service channel: `GetArp` with a full neighbour table (16,388 bytes; `GetStats` is about 1,200 and cannot
@@ -652,9 +652,8 @@ impl Net {
         }
     }
 
-    /// Listen on `port` with a backlog of `backlog` connections (the stack clamps it to `[1, SOMAXCONN]`) and post **one** accept: the
-    /// connections that arrive wait in the stack's accept queue, and each `accept` posts the next. A `backlog` of 0 posts nothing (the
-    /// caller posts by hand with the sizes it wants); the stack's backlog is then 1. The connections are made with the default buffers.
+    /// Listen on `port` with a backlog of `backlog` connections (the stack clamps it to `[1, SOMAXCONN]`): the connections that arrive wait in the stack's
+    /// accept queue, and each `accept` is a call that takes one (SKT2). The connections are made with the default buffers.
     pub fn listen_stream(
         &self,
         port: u16,
@@ -684,92 +683,25 @@ impl Net {
             deadline,
         )?;
         let (port, _) = pn::decode_open_reply(&body).ok_or(NetError::Garbled)?;
-        let l = Listener {
+        Ok(Listener {
             ch,
             port,
             bufs: (snd_buf, rcv_buf),
-            posted: Mutex::new(Posted {
-                list: svc::PostedSet::new(),
-                owes_post: false,
-            }),
-        };
-        if backlog > 0 {
-            l.post(snd_buf, rcv_buf)?;
-        }
-        Ok(l)
+        })
     }
 }
 
-/// A listening endpoint with its posted accepts.
+/// A listening endpoint. The stack keeps the connections that arrive in its accept queue, and raises `pn::LISTENER_WAITING` on the channel while one waits;
+/// `accept` is a call that takes the oldest.
 pub struct Listener {
     ch: u64,
     pub port: u16,
     /// The buffer sizes the listener's own accepts ask for (its `SO_SNDBUF` and `SO_RCVBUF`).
     bufs: (u32, u32),
-    /// Held while an accept is posted and while an event is taken and matched with its accept (so that no thread sees the answer to
-    /// an accept another has not yet noted); never across a wait.
-    posted: Mutex<Posted>,
-}
-
-struct Posted {
-    /// `(cookie, the new stream's channel, its socket end)` for each accept the stack holds.
-    list: svc::PostedSet<(u64, u64, u32, u32)>,
-    /// No accept is posted, and nothing the stack sends will say that a connection can be taken: the last post failed here (no handle for it,
-    /// the channel's refusal), or the stack refused it for a reason its `ROOM` does not cure. Cleared by a post that was made.
-    owes_post: bool,
 }
 
 impl Listener {
-    /// Post one more accept: a fresh channel and socket pair, whose client ends stay here until a SYN takes them.
-    pub fn post(&self, snd_buf: u32, rcv_buf: u32) -> Result<(), NetError> {
-        self.post_in(&mut self.posted.lock(), snd_buf, rcv_buf)
-    }
-
-    fn post_in(&self, p: &mut Posted, snd_buf: u32, rcv_buf: u32) -> Result<(), NetError> {
-        // (the room for the accept's row is made before anything is posted: a post that was written cannot be unwritten)
-        if p.list.reserve().is_err() {
-            p.owes_post = true;
-            return Err(NetError::Sys(Status::NoMemory.code()));
-        }
-        let chan = sys::channel_create();
-        if chan.status != 0 {
-            p.owes_post = true;
-            return Err(NetError::Sys(chan.status));
-        }
-        let (cmine, ctheirs) = (chan.a1 as u64, chan.a2 as u64);
-        let pair = sys::socket_create();
-        if pair.status != 0 {
-            sys::handle_close(cmine);
-            sys::handle_close(ctheirs);
-            p.owes_post = true;
-            return Err(NetError::Sys(pair.status));
-        }
-        let (smine, stheirs) = (pair.a1 as u64, pair.a2 as u64);
-        // (a cookie is never one of an accept the stack still holds, however many accepts have been posted: the counter wraps past 2^32)
-        let cookie = p.list.fresh_cookie();
-        let msg = pn::encode_accept(cookie, snd_buf, rcv_buf);
-        let hs = [ctheirs, stheirs];
-        let w = sys::channel_write(self.ch, msg.as_ptr(), msg.len(), hs.as_ptr(), 2);
-        if w.status != 0 {
-            for h in [cmine, ctheirs, smine, stheirs] {
-                sys::handle_close(h);
-            }
-            p.owes_post = true;
-            return Err(if w.status == Status::PeerClosed.code() {
-                NetError::Closed
-            } else {
-                NetError::Sys(w.status)
-            });
-        }
-        p.list
-            .insert(cookie, (cmine, smine, snd_buf, rcv_buf))
-            .reserved();
-        p.owes_post = false;
-        Ok(())
-    }
-
-    /// Wait (until `deadline`) for the next connection and post the accept after it: a try and an `object_wait` (the C library waits through its own
-    /// wait instead, which hears signals).
+    /// Wait (until `deadline`) for a connection and take it: a try and an `object_wait` (the C library waits through its own wait instead, which hears signals).
     pub fn accept(&self, deadline: u64) -> Result<Stream, NetError> {
         loop {
             match self.try_accept() {
@@ -785,70 +717,66 @@ impl Listener {
         }
     }
 
-    /// The object and signals that say a connection may be waiting, or that the stack has gone.
+    /// The object and signals that say a connection waits (the stack's bit), or that the stack has gone.
     pub fn accept_wait(&self) -> (u64, u32) {
-        (self.ch, signals::READABLE | signals::PEER_CLOSED)
+        (self.ch, pn::LISTENER_WAITING | signals::PEER_CLOSED)
     }
 
-    /// The next connection if one has been accepted, posting the accept after it; `WouldBlock` if none has. With no accept posted (the last one was
-    /// refused), post one first: a refusal is this call's error, never a hang.
+    /// Does a connection wait (the bit is up)?
+    pub fn is_waiting(&self) -> bool {
+        let r = sys::object_signals(self.ch);
+        r.status == 0 && r.a1 as u32 & pn::LISTENER_WAITING != 0
+    }
+
+    /// Take the oldest waiting connection, never waiting: `WouldBlock` if none does. The bit is looked at first, and the fresh channel and socket pair (which
+    /// the caller pays for) are made only if it is up; the stack's answer to the call says the connection's addresses, or `NONE_WAITING` when another holder of
+    /// the listener took it first (the stack lowered the bit before it said so: the caller waits for it to rise, which is an event and not a retry).
     pub fn try_accept(&self) -> Result<Stream, NetError> {
-        loop {
-            {
-                let mut p = self.posted.lock();
-                if p.list.is_empty() {
-                    self.post_in(&mut p, self.bufs.0, self.bufs.1)?;
+        // (looked at before the bit: a close seen with nothing waiting after it is the end)
+        let closed = peer_closed(self.ch);
+        if !self.is_waiting() {
+            return Err(if closed {
+                NetError::Closed
+            } else {
+                NetError::WouldBlock
+            });
+        }
+        let chan = sys::channel_create();
+        if chan.status != 0 {
+            return Err(NetError::Sys(chan.status));
+        }
+        let (cmine, ctheirs) = (chan.a1 as u64, chan.a2 as u64);
+        let pair = sys::socket_create();
+        if pair.status != 0 {
+            sys::handle_close(cmine);
+            sys::handle_close(ctheirs);
+            return Err(NetError::Sys(pair.status));
+        }
+        let (smine, stheirs) = (pair.a1 as u64, pair.a2 as u64);
+        let msg = pn::encode_accept(self.bufs.0, self.bufs.1);
+        // (a call: the stack owns the two halves once it has read the request, and closes them if it takes no connection)
+        match ep_call_with(self.ch, &msg, &[ctheirs, stheirs], u64::MAX, true) {
+            Ok((0, body)) => match pn::decode_accept_reply(&body) {
+                Some(t) => Ok(Stream::accepted(cmine, smine, t)),
+                None => {
+                    sys::handle_close(cmine);
+                    sys::handle_close(smine);
+                    Err(NetError::Garbled)
+                }
+            },
+            Ok((status, _)) => {
+                sys::handle_close(cmine);
+                sys::handle_close(smine);
+                if status == pn::status::NONE_WAITING {
+                    Err(NetError::WouldBlock)
+                } else {
+                    Err(NetError::Stack(status))
                 }
             }
-            let mut p = self.posted.lock();
-            // (looked at before the read: a close seen with nothing queued after it is the end)
-            let closed = peer_closed(self.ch);
-            let Some(b) = try_event(self.ch)? else {
-                // (nothing, or another thread took it)
-                return Err(if closed {
-                    NetError::Closed
-                } else {
-                    NetError::WouldBlock
-                });
-            };
-            match pn::decode_ep_event(&b) {
-                Some(EpEvent::ConnInfo {
-                    code: pn::notice::ACCEPTED,
-                    cookie,
-                    local,
-                    remote,
-                }) => {
-                    let Some((ch, sock, snd, rcv)) = p.list.take(cookie) else {
-                        continue;
-                    };
-                    // (a replacement with the same buffers, so the backlog keeps its size in bytes)
-                    let _ = self.post_in(&mut p, snd, rcv);
-                    return Ok(Stream::accepted(ch, sock, (local, remote)));
-                }
-                // a refused post (quota, a bad handle): forget that accept and give its handles back
-                Some(EpEvent::Notice {
-                    code: pn::notice::CONNECT_FAILED,
-                    cookie,
-                    detail,
-                }) => {
-                    if let Some((c, s, _, _)) = p.list.take(cookie) {
-                        sys::handle_close(c);
-                        sys::handle_close(s);
-                        // the last accept the stack held was refused (its account or its heap is full): nothing will ever come, so
-                        // say why now. A refusal is a plain failure of this call; the next `accept` posts again.
-                        if p.list.is_empty() {
-                            // (a refusal `ROOM` follows says so itself; any other is the listener's to try again, and says so by being readable)
-                            p.owes_post = detail as i32 != pn::status::NO_BUFFERS
-                                && detail as i32 != pn::status::NO_MEMORY;
-                            return Err(NetError::Stack(detail as i32));
-                        }
-                    }
-                }
-                // (`QUEUED` and `ROOM` are hints for a client that watches the channel: a call reads past them. Nothing here waits for the answer to
-                // the accept it posted: a call that was not to wait returns what it has, and the answer is an event the next call or the
-                // watcher sees)
-                Some(EpEvent::Notice { .. }) => {}
-                _ => return Err(NetError::Garbled),
+            Err(e) => {
+                sys::handle_close(cmine);
+                sys::handle_close(smine);
+                Err(e)
             }
         }
     }
@@ -856,21 +784,10 @@ impl Listener {
     pub fn channel(&self) -> u64 {
         self.ch
     }
-
-    /// No accept is posted and nothing will say that one can be (the replacement could not be made here, or the stack refused the last for
-    /// a reason that `ROOM` does not cure): a connection may wait in the stack's queue with nothing to bring it. A client that watches the listener counts that as a connection waiting (Linux's
-    /// listener is readable while its queue is not empty): its next `accept` posts, or fails plainly with the reason.
-    pub fn needs_post(&self) -> bool {
-        self.posted.lock().owes_post
-    }
 }
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        while let Some((c, s, _, _)) = self.posted.get_mut().list.pop_first() {
-            sys::handle_close(c);
-            sys::handle_close(s);
-        }
         sys::handle_close(self.ch);
     }
 }
@@ -1194,6 +1111,17 @@ impl Drop for Stream {
 /// One call on an endpoint channel (`Connect`, `Query`): the request and its handles, and the answer `(status, body)`. On a failed send every handle is
 /// closed here, on a sent request the stack owns them. One call, once (OD421): nothing is sent again.
 fn ep_call(ch: u64, req: &[u8], send: &[u64], deadline: u64) -> Result<(i32, FVec<u8>), NetError> {
+    ep_call_with(ch, req, send, deadline, false)
+}
+
+/// `ep_call`, waiting again for a call a signal interrupted after the stack read it when `resume_kept` (the call is never given up with its answer unread).
+fn ep_call_with(
+    ch: u64,
+    req: &[u8],
+    send: &[u64],
+    deadline: u64,
+    resume_kept: bool,
+) -> Result<(i32, FVec<u8>), NetError> {
     let Some(mut rep) = FVec::try_with_capacity(64)
         .ok()
         .and_then(|mut v: FVec<u8>| {
@@ -1206,7 +1134,15 @@ fn ep_call(ch: u64, req: &[u8], send: &[u64], deadline: u64) -> Result<(i32, FVe
         }
         return Err(NetError::Sys(Status::NoMemory.code()));
     };
-    match rpc::call(ch, req, send, &mut rep, &mut [], deadline) {
+    let mut r = rpc::call(ch, req, send, &mut rep, &mut [], deadline);
+    if resume_kept {
+        // (an accept whose request the stack has read is not given up on a signal: the stack answers at once, and the connection it matched to the call is the
+        // caller's from the answer on, so the call is waited for again until it ends)
+        while let Err(rpc::CallError::Interrupted(id) | rpc::CallError::Kept(_, id)) = r {
+            r = rpc::resume(ch, id, &mut rep, &mut [], deadline);
+        }
+    }
+    match r {
         Ok((len, _)) => {
             let Some((status, body)) = pn::decode_ep_reply(&rep[..len]) else {
                 return Err(NetError::Garbled);
