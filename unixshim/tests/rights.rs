@@ -120,7 +120,7 @@ struct Shared {
     /// How many times a reader found the end busy (the window of D34 was met).
     busy_seen: Cell<usize>,
     /// The mutation of D35: the socket read has no bound (as it was before the fix): a reader that counted, and reads the socket after the other has read, reads past what it counted.
-    ignore_at: Cell<bool>,
+    ignore_upto: Cell<bool>,
     /// How many times the bound of a socket read shortened it (the window of D35 was met).
     stale_seen: Cell<usize>,
 }
@@ -457,7 +457,7 @@ impl RecvWire for RecvW<'_> {
         let mut k = self.sh.k.borrow_mut();
         // (D35: the read is UP TO the position the receiver meant to stop at: bytes the other reader has read since the counts are not this one's, and none at or after the position are)
         let room = max.min(self.room - self.out.len());
-        let avail = if self.sh.ignore_at.get() {
+        let avail = if self.sh.ignore_upto.get() {
             usize::MAX
         } else {
             usize::try_from(upto.saturating_sub(k.read)).unwrap_or(usize::MAX)
@@ -520,7 +520,7 @@ fn world(seed: u64, two: bool, side_cap: usize, max_ops: usize, apart: bool) -> 
         fail_put: Cell::new(false),
         ignore_busy: Cell::new(false),
         busy_seen: Cell::new(0),
-        ignore_at: Cell::new(false),
+        ignore_upto: Cell::new(false),
         stale_seen: Cell::new(0),
     }
 }
@@ -639,13 +639,13 @@ fn a_sender_that_writes_the_rights_apart_from_their_bytes_is_caught() {
 /// reader found the end busy.
 fn check_two(
     seeds: std::ops::RangeInclusive<u64>,
-    (ignore_busy, ignore_at): (bool, bool),
+    (ignore_busy, ignore_upto): (bool, bool),
 ) -> (usize, usize) {
     let (mut busy, mut stale) = (0, 0);
     for seed in seeds {
         let sh = world(seed, true, 3, 120, false);
         sh.ignore_busy.set(ignore_busy);
-        sh.ignore_at.set(ignore_at);
+        sh.ignore_upto.set(ignore_upto);
         run(&sh);
         busy += sh.busy_seen.get();
         stale += sh.stale_seen.get();

@@ -36,7 +36,7 @@ fn read_vector<M: PhysMem>(
     }
     let rec = user_bytes(c, a[1], abi::socket_vec::ARGS_BYTES)?;
     let VecArgs { iov, count, flags } = parse_args(&rec, a[2])?;
-    // (an unknown flag is INVALID_ARGS before the vector is looked at, as the plain call's flags are; a read's UPTO position (D35) is bits of the flags: only with AT)
+    // (an unknown flag is INVALID_ARGS before the vector is looked at, as the plain call's flags are; a read's UPTO position (D35) is bits of the flags: only with UPTO)
     let well_formed = if write {
         flags & !known == 0
     } else {
