@@ -1627,10 +1627,17 @@ const UNBIND_SEEDS: &[u64] = &[
     5427382933495152962,
 ];
 
+/// One-schedule seeds of shuttle's random scheduler on which `reply_race_model` ends with the reply **delivered**. The delivered outcome needs the whole reply to
+/// run before the timeout's or the kill's first take of the call's end, and a random walk gets there about once in 1,500 schedules (twelve runs of 3,000 gave 0 to 3
+/// each, and four of the twelve gave none: the coverage assertion below failed one CI run in three), so the seeds are run first, and the assertion holds on every run.
+/// A seed names a schedule of this model over today's code: when a change to the code it runs moves them and the assertion fails, take new seeds (run the model
+/// under `check_random_with_seed(.., seed, 1)` for a range of seeds and keep those that raise `REPLY_DELIVERED`).
+const REPLY_DELIVERED_SEEDS: &[u64] = &[858, 1480, 1998, 2473, 2753, 8795, 8851, 9241];
+
 #[test]
 fn a_reply_races_a_timeout_and_a_kill_with_exactly_one_outcome() {
-    explore(|| reply_race_model(false));
-    // (under shuttle's random schedules both outcomes occur; loom's exhaustive search sees both)
+    explore_seeded(|| reply_race_model(false), REPLY_DELIVERED_SEEDS);
+    // (loom's exhaustive search sees both outcomes; shuttle's random walk finds a delivered reply rarely, so its seeds above are run first)
     assert!(REPLY_DELIVERED.load(std::sync::atomic::Ordering::Relaxed) > 0);
     assert!(REPLY_GONE.load(std::sync::atomic::Ordering::Relaxed) > 0);
 }
