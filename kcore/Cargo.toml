@@ -25,6 +25,9 @@ fault-hold-release-wakes-nobody = []
 # IPK2's negative control (`socket_need_loom`, loom and shuttle, must fail with it): a read clears the all-or-nothing write's `need` (back to 1) whether or not the room has reached it, so the writer's WRITABLE is up
 # for a write that is refused again (a spurious wake that loops).
 fault-socket-need-cleared-on-read = []
+# T410's negative control (`socket_watermark_loom`, loom and shuttle, must fail with it): READABLE needs the queue to be *past* the mark, not at it, so a reader whose mark is exactly what the writers
+# send is never told (every thread sleeps).
+fault-socket-watermark-strict = []
 # STR14's negative control (`hold_prio_loom`, loom and shuttle, must fail with it): a hold node's edge is moved (ended and made again) without a new generation, so a walk in flight along the old edge writes into the old holder.
 fault-hold-node-stale-retarget = []
 # STR7's negative control (`holders_loom`, loom and shuttle, must fail with it): the memory worker's settle of NO_HOLDERS raises the level without reading the count again.

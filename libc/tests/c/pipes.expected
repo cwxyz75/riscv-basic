@@ -25,5 +25,8 @@ ok: a megabyte of 4096-byte writes fits before EAGAIN
 ok: write 10000 bytes
 ok: a size below what is queued is EBUSY
 ok: one that holds it is taken
+ok: the write end sizes the pipe too
+ok: and the read end sees it
+ok: a size below what is queued is EBUSY from the write end too
 ok: a socket is not a pipe: EBADF
 all ok

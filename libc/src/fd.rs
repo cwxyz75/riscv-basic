@@ -1557,10 +1557,10 @@ pub fn pair_recvv(
     }
     let gate = s.flags.gate().dontwait(dontwait);
     drop(s); // (as in `read`)
-    Some(read_streamv(h, iov, peek, waitall && !peek, gate, true))
+    Some(read_streamv(h, iov, peek, waitall, gate, true))
 }
 
-/// Read from a stream's handle into a vector (`readv`, `recvmsg`): one `socket_readv` for all the parts, and with `waitall` (`MSG_WAITALL`) as many as it takes to fill them, unless the
+/// Read from a stream's handle into a vector (`readv`, `recvmsg`): one `socket_readv` for all the parts, and with `waitall` (`MSG_WAITALL`) as many as it takes to fill them (with `peek`, a wait until all are queued, T410), unless the
 /// stream ends, a handler runs or an error comes after something was read. `pair` is a `socketpair`'s end (`SHUT_RD` ends a read).
 fn read_streamv(
     h: u64,
@@ -1593,10 +1593,11 @@ fn read_streamv(
                 }
             }
         };
-        match crate::sig::stream_readv(h, part, peek, gate, pair) {
+        // (`MSG_WAITALL` with `MSG_PEEK` is one wait for the whole count, then one peek: the bytes stay queued, so going round again would see the same ones)
+        match crate::sig::stream_readv(h, part, peek, waitall && peek, gate, pair) {
             Ok(n) => {
                 done += n;
-                if n == 0 || !waitall || done >= total {
+                if n == 0 || !waitall || peek || done >= total {
                     return done as isize;
                 }
             }
@@ -2416,9 +2417,10 @@ const F_GETPIPE_SZ: c_int = 1032;
 /// `/proc/sys/fs/pipe-max-size`: the largest a pipe can be made without privilege. There is no privilege here, so it is the largest there is.
 const PIPE_MAX_SIZE: c_int = 1 << 20;
 
-/// `F_SETPIPE_SZ` and `F_GETPIPE_SZ` (SKT4) on a pipe's end. The size is the capacity of the pipe's read end (`socket_set_capacity`, IPK2), which only a holder of the read end can set:
-/// a write end answers `F_GETPIPE_SZ` from what the other end could take, and `F_SETPIPE_SZ` with `EPERM` (the kernel gives a writer no way to size the reader's queue). Linux rounds a
-/// size up to a power of two (at least one page) and refuses more than the maximum (`EPERM`) and less than what is queued (`EBUSY`).
+/// `F_SETPIPE_SZ` and `F_GETPIPE_SZ` (SKT4, T406) on a pipe's end, either end, as Linux has it. The size is the capacity of the pipe's read end (`socket_set_capacity`, IPK2): the reader
+/// sets its own, a writer sets the reader's with the `PEER` flag (the right to write is the right to size what is written to, at most `SOCKET_PEER_CAPACITY_MAX`, which is the
+/// pipe's maximum here). A write end answers `F_GETPIPE_SZ` from what the other end could take. Linux rounds a size up to a power of two (at least one page) and refuses more
+/// than the maximum (`EPERM`) and less than what is queued (`EBUSY`).
 fn pipe_size(s: &Stream, cmd: c_int, arg: c_int) -> c_int {
     if !matches!(s.kind, Kind::PipeRead | Kind::PipeWrite) {
         return efail(9); // EBADF, as for any descriptor that is not a pipe
@@ -2449,16 +2451,26 @@ fn pipe_size(s: &Stream, cmd: c_int, arg: c_int) -> c_int {
     if arg > PIPE_MAX_SIZE {
         return efail(1); // EPERM
     }
-    if s.kind == Kind::PipeWrite {
-        return efail(1); // EPERM: see above
-    }
     let size = (arg as u32)
         .max(rt::abi::limits::SOCKET_PAGE as u32)
         .next_power_of_two();
-    if u64::from(size) < r.queued {
+    // (what is queued is in the read end's queue: this end's own, or the other end's, which this end's writes fill)
+    let (queued, flags) = if s.kind == Kind::PipeWrite {
+        (
+            r.peer_written.saturating_sub(r.peer_read),
+            rt::abi::socket_capacity_flags::PEER,
+        )
+    } else {
+        (r.queued, 0)
+    };
+    if u64::from(size) < queued {
         return efail(16); // EBUSY
     }
-    let c = rt::sys::socket_set_capacity(s.h, u64::from(size));
+    let c = rt::sys::socket_set_capacity_flags(s.h, u64::from(size), flags);
+    // (the reader has closed: a write end of a pipe nobody reads has no queue to size, and Linux's `fcntl` still answers the size)
+    if c.status == Status::PeerClosed.code() {
+        return size as c_int;
+    }
     if c.status != 0 {
         return efail(match Status::from_code(c.status) {
             Some(Status::NoMemory | Status::Quota) => 12,

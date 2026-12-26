@@ -600,7 +600,7 @@ fn socket_pages_are_kernel_bytes_of_the_maker_and_go_back() {
 fn an_end_destroyed_with_many_pages_credits_them_all() {
     const COST: u64 = abi::limits::SOCKET_PAGE_COST;
     let (mut w, a, b) = room::world(600);
-    kcore::ipc::socket_set_capacity(&mut w.reg.cx(), &w.t, b, 4 << 20).unwrap();
+    kcore::ipc::socket_set_capacity(&mut w.reg.cx(), &w.t, b, 4 << 20, 0).unwrap();
     let before = w.kernel();
     let mut put = 0usize;
     for _ in 0..300 {

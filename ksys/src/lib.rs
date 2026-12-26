@@ -345,7 +345,8 @@ pub fn obj_call(n: usize, a: [u64; 6], c: &mut ObjCtx<'_>) -> Option<Reply> {
         | nr::OBJECT_SIGNAL_PEER
         | nr::OBJECT_SIGNALS
         | nr::CHANNEL_SET_CAPACITY
-        | nr::SOCKET_SET_CAPACITY => ipc_simple(n, a, c),
+        | nr::SOCKET_SET_CAPACITY
+        | nr::SOCKET_SET_WATERMARK => ipc_simple(n, a, c),
         nr::TIMER_CANCEL => status_reply(
             ipc::timer_cancel_in(&mut c.objs, &c.handles, h(a, 0)).map(|()| (None, None)),
         ),
@@ -500,6 +501,12 @@ fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
         Ok(j) => j,
         Err(e) => return fail(e),
     };
+    // (T409: a socket's two ends are charged to the jobs `a[0]` (the first handle's end) and `a[1]` (the second's) name, each as the call's one job is: handle, MANAGE, policy.
+    // A `a[1]` of 0 (and the same word as `a[0]`) is the one job and the one charge: the old call's meaning, so a caller of one job needs nothing new. The two ends are
+    // alike but for what they are charged to, so any pair of jobs, the caller's own among them, is a choice of `a[0]` and `a[1]` and of which handle is used for what)
+    if n == nr::SOCKET_CREATE && a[1] != 0 && a[1] != a[0] {
+        return ipc_socket_split(a, c, payer);
+    }
     let mut quota = ipc::Quota::new(c.jobs, payer);
     let (objs, handles) = (&mut c.o.objs, c.o.handles.table());
     let r =
@@ -515,6 +522,28 @@ fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
             _ => ipc::event_create_in(objs, handles, &mut quota).map(|e| (Some(e.0), None)),
         };
     status_reply(r)
+}
+
+/// `socket_create(job0, job1)` with two different words (T409): the second end's payer admitted as the first's was (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), then the two
+/// charges in turn ([`ipc::socket_create_split_in`]: the first end's first; a refusal of the second leaves nothing made or charged).
+#[inline(never)]
+fn ipc_socket_split(a: &[u64; 6], c: &mut JobCtx<'_>, first: Payer) -> Reply {
+    let second = match payer_admit(
+        &c.o.objs,
+        &c.o.handles,
+        c.o.job,
+        c.jobs,
+        (a[1], abi::deny::SOCKET),
+    ) {
+        Ok(j) => j,
+        Err(e) => return fail(e),
+    };
+    let mut quota = ipc::Quota::new(c.jobs, first);
+    let (objs, handles) = (&mut c.o.objs, c.o.handles.table());
+    status_reply(
+        ipc::socket_create_split_in(objs, handles, &mut quota, second)
+            .map(|(x, y)| (Some(x.0), Some(y.0))),
+    )
 }
 
 /// `memory_pressure_create(resource, job)` (AC4, OD253; ORG4: over the caller's context with no `OBJ0`, as the other creations): the root resource's MANAGE right
@@ -656,7 +685,11 @@ fn ipc_simple(n: usize, a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
             .map(|()| (None, None))
             .map_err(|e| (e, None, None)),
         // (IPK2: this end's inbound data, in pages, READ; the figure is a full word)
-        nr::SOCKET_SET_CAPACITY => ipc::socket_set_capacity(objs, handles, h(a, 0), a[1])
+        nr::SOCKET_SET_CAPACITY => ipc::socket_set_capacity(objs, handles, h(a, 0), a[1], a[2])
+            .map(|()| (None, None))
+            .map_err(|e| (e, None, None)),
+        // (T410: this end's low-water mark, READ)
+        nr::SOCKET_SET_WATERMARK => ipc::socket_set_watermark(objs, handles, h(a, 0), a[1])
             .map(|()| (None, None))
             .map_err(|e| (e, None, None)),
         // (not reached: `obj_call` routes only these here)

@@ -21,6 +21,15 @@ ok: FIONREAD is 7 after a read of 5
 ok: and the rest is 7
 ok: MSG_DONTWAIT on an empty stream is EAGAIN
 ok: FIONREAD of an empty stream is 0
+ok: MSG_PEEK | MSG_WAITALL waits for all 10 bytes that two writes bring
+ok: and takes none of them
+ok: a read then takes all 10
+ok: SO_RCVLOWAT is 1 at first
+ok: SO_RCVLOWAT of 5
+ok: getsockopt says 5
+ok: a blocking recv waits for SO_RCVLOWAT bytes, and takes what is queued
+ok: with a mark of 5 a recv of 1 byte is satisfied by 1 byte
+ok: SO_RCVLOWAT back to 1
 ok: MSG_WAITALL waits for all 10 bytes that two writes bring
 ok: MSG_WAITALL returns what came when the stream ends
 ok: and then 0
@@ -59,6 +68,15 @@ ok: FIONREAD is 19
 ok: the peeked bytes are still there to read
 ok: FIONREAD is 15 after a read of 4
 ok: MSG_WAITALL for the 15 that are left
+ok: SO_RCVLOWAT of 8 on a TCP stream
+ok: 5 bytes are sent
+ok: poll: 5 bytes are below the mark of 8: not readable
+ok: 3 more are sent
+ok: poll: 8 bytes reach the mark
+ok: and recv takes the 8
+ok: 8 bytes are sent with a mark of 6
+ok: MSG_WAITALL for 12 is satisfied by the last 4, below the mark
+ok: SO_RCVLOWAT back to 1
 ok: writev on a TCP stream
 ok: all 12 arrive
 all ok

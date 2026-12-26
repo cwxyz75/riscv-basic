@@ -123,6 +123,8 @@ pub struct UnixObj {
     rcv_ms: AtomicU64,
     snd_ms: AtomicU64,
     rcvbuf: AtomicU32,
+    /// `SO_RCVLOWAT` as set (0: never set), kept so that a value set before `connect` reaches the stream end made by it, and an accepted socket inherits the listener's (T410).
+    lowat: AtomicU32,
     sndbuf: AtomicU32,
     reuse: AtomicBool,
     watchers: Mutex<Watchers>,
@@ -144,6 +146,7 @@ impl UnixObj {
             rcv_ms: AtomicU64::new(0),
             snd_ms: AtomicU64::new(0),
             rcvbuf: AtomicU32::new(0),
+            lowat: AtomicU32::new(0),
             sndbuf: AtomicU32::new(0),
             reuse: AtomicBool::new(false),
             watchers: Mutex::new(Watchers::new()),
@@ -865,6 +868,10 @@ fn connect_stream(u: &UnixRef, a: &Addr, w: u64) -> Result<(), c_int> {
                         u.rcv_ms.load(Ordering::Relaxed),
                         u.snd_ms.load(Ordering::Relaxed),
                     );
+                    // (T410: a mark set before `connect` is the new end's)
+                    if let Some(v) = Some(u.lowat.load(Ordering::Relaxed)).filter(|v| *v > 1) {
+                        let _ = crate::lowat::set(e.s.h, v as i32);
+                    }
                 }
             }
             HelloKind::SeqPacket => {
@@ -1009,6 +1016,12 @@ fn build_accepted(
         HelloKind::Stream => {
             let u = UnixObj::new(Ty::Stream, nonblock, State::Fresh, alloc::vec![hs[1]]);
             let s = fd::pair_stream(hs[0], nonblock, u.uid);
+            // (T410: an accepted socket inherits the listener's mark, as on Linux)
+            let lw = l.lowat.load(Ordering::Relaxed);
+            u.lowat.store(lw, Ordering::Relaxed);
+            if lw > 1 {
+                let _ = crate::lowat::set(s.h, lw as i32);
+            }
             u.st.lock().state = State::Stream(StreamEnd {
                 s,
                 local: listener.clone(),
@@ -1115,6 +1128,15 @@ pub unsafe fn setsockopt(
                 _ => {}
             }
         }
+        // (T410: a stream's own end takes the mark, as a TCP socket's does; a message socket keeps none, as Linux's datagram sockets ignore it)
+        Ok(SetOpt::RcvLowat(v)) => {
+            u.lowat.store(v.max(1) as u32, Ordering::Relaxed);
+            if let State::Stream(e) = u.state() {
+                if let Err(e) = crate::lowat::set(e.s.h, v) {
+                    return fail(e);
+                }
+            }
+        }
         // (TCP's options and the linger have no meaning here, and are accepted as Linux accepts them on a socket that has none)
         Ok(_) => {}
         Err(e) => return fail(e),
@@ -1161,6 +1183,10 @@ pub unsafe fn getsockopt(
         SO_DOMAIN => i32::from(unixshim::AF_UNIX),
         SO_PROTOCOL => 0,
         SO_REUSEADDR => i32::from(u.reuse.load(Ordering::Relaxed)),
+        SO_RCVLOWAT => match u.state() {
+            State::Stream(e) => crate::lowat::get(e.s.h),
+            _ => u.lowat.load(Ordering::Relaxed).max(1) as i32,
+        },
         SO_RCVBUF => match u.rcvbuf.load(Ordering::Relaxed) {
             0 => BUF_DEFAULT,
             v => (v as i32).saturating_mul(2),

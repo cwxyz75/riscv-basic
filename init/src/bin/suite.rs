@@ -32836,6 +32836,292 @@ fn socket_set_capacity_checks_its_arguments() -> Outcome {
     Ok(())
 }
 
+/// T410: `socket_set_watermark` (the errors in order) and what the mark does to READABLE, through the syscalls: it rises once that many bytes are queued, a read below the mark lowers it
+/// (and still takes what is there), the end of the stream raises it, a queue that cannot hold the mark raises it (the writer is stuck), and the SOCKET topic reports it.
+fn socket_set_watermark_gates_readable_and_checks_its_arguments() -> Outcome {
+    let (a, b) = socket()?;
+    let e = event()?;
+    ensure_eq!(
+        st(sys::socket_set_watermark(BAD, 4)),
+        Some(S::BadHandle),
+        "no such handle"
+    );
+    ensure_eq!(
+        st(sys::socket_set_watermark(e, 4)),
+        Some(S::WrongType),
+        "an event"
+    );
+    let write_only = ok(sys::handle_duplicate(b, Rights::WRITE.0), "duplicate")?.a1 as u64;
+    ensure_eq!(
+        st(sys::socket_set_watermark(write_only, 0)),
+        Some(S::AccessDenied),
+        "the right before the figure"
+    );
+    ensure_eq!(
+        st(sys::socket_set_watermark(b, 0)),
+        Some(S::InvalidArgs),
+        "a mark of 0"
+    );
+    let readable = |h: u64| sys::object_signals(h).a1 as u32 & sig::READABLE != 0;
+    ensure_eq!(
+        sys::socket_record(b)
+            .map_err(|_| msg_at(line!()))?
+            .watermark,
+        1,
+        "the mark is 1 at first"
+    );
+    ensure_eq!(
+        st(sys::socket_set_watermark(b, 100)),
+        Some(S::Ok),
+        "a mark of 100"
+    );
+    ensure_eq!(
+        sys::socket_record(b)
+            .map_err(|_| msg_at(line!()))?
+            .watermark,
+        100,
+        "the SOCKET topic reports it"
+    );
+    ok(sys::socket_write(a, [1u8; 60].as_ptr(), 60), "60 bytes")?;
+    ensure!(!readable(b), "60 of 100: not readable");
+    ok(sys::socket_write(a, [1u8; 40].as_ptr(), 40), "40 more")?;
+    ensure!(readable(b), "100 of 100: readable");
+    // a read of part of it takes that part, and what is left is below the mark
+    let mut back = [0u8; 200];
+    ensure_eq!(
+        ok(sys::socket_read(b, back.as_mut_ptr(), 30), "a read of 30")?.a1,
+        30,
+        "a read takes what it asks for"
+    );
+    ensure!(!readable(b), "70 of 100: not readable");
+    ensure_eq!(
+        ok(
+            sys::socket_read(b, back.as_mut_ptr(), 200),
+            "a read below the mark"
+        )?
+        .a1,
+        70,
+        "and a read below the mark takes what is there"
+    );
+    // the end of the stream: what is queued is all there will be
+    ok(sys::socket_write(a, [2u8; 5].as_ptr(), 5), "5 bytes")?;
+    ensure!(!readable(b), "5 of 100: not readable");
+    ensure_eq!(st(sys::socket_shutdown(a)), Some(S::Ok), "the writer shuts");
+    ensure!(readable(b), "the stream has ended: readable");
+    // the wait for READABLE is answered at the mark (the write is made before the wait here; a waiter blocked in another thread and woken at the mark is `ctest msgs`)
+    let (c, d) = socket()?;
+    ensure_eq!(
+        st(sys::socket_set_watermark(d, 10)),
+        Some(S::Ok),
+        "a mark of 10"
+    );
+    ok(sys::socket_write(c, [3u8; 4].as_ptr(), 4), "4 bytes")?;
+    ensure_eq!(
+        sys::object_wait(d, sig::READABLE, sys::clock_get() + 50).status,
+        S::TimedOut.code(),
+        "4 of 10: the wait is not answered"
+    );
+    ok(sys::socket_write(c, [3u8; 6].as_ptr(), 6), "6 more")?;
+    ensure_eq!(
+        sys::object_wait(d, sig::READABLE, sys::clock_get() + 2000).status,
+        0,
+        "10 of 10: the wait is answered"
+    );
+    // a mark above what the queue can hold: the writer is stuck and the reader is told
+    let (f, g) = socket()?;
+    ok(sys::socket_set_capacity(g, 8192), "a capacity of two pages")?;
+    ensure_eq!(
+        st(sys::socket_set_watermark(g, 1 << 20)),
+        Some(S::Ok),
+        "a mark of 1 MiB"
+    );
+    let chunk = [4u8; 1024];
+    let mut sent = 0usize;
+    loop {
+        let w = sys::socket_write(f, chunk.as_ptr(), chunk.len());
+        if w.status != 0 {
+            ensure_eq!(st(w), Some(S::ShouldWait), "the queue is full");
+            break;
+        }
+        sent += w.a1;
+        ensure!(sent <= 1 << 20, "the queue took more than its capacity");
+        if sent <= 4096 {
+            ensure!(
+                !readable(g),
+                "{sent} of a mark of 1 MiB with room left: not readable"
+            );
+        }
+    }
+    ensure!(
+        readable(g),
+        "the queue is full: the reader is told, the mark cannot be reached"
+    );
+    for h in [a, b, c, d, f, g, e, write_only] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// T406: a writer sizes the queue its writes fill (`socket_set_capacity` with `PEER`, the right WRITE, at most `SOCKET_PEER_CAPACITY_MAX`), as either end of a pipe sizes it: the errors in
+/// order, the queue's new size is what the writer finds (the writes it is taken for, its WRITABLE), a reader's `PEER` is refused, and a pair whose reader is gone has no queue to size.
+fn a_writer_sizes_the_queue_its_writes_fill() -> Outcome {
+    use rt::abi::socket_capacity_flags::PEER;
+    let (a, b) = socket()?;
+    let e = event()?;
+    let wo = ok(sys::handle_duplicate(a, Rights::WRITE.0), "write-only")?.a1 as u64;
+    let ro = ok(sys::handle_duplicate(a, Rights::READ.0), "read-only")?.a1 as u64;
+    ensure_eq!(
+        st(sys::socket_set_capacity_flags(BAD, 8192, PEER)),
+        Some(S::BadHandle),
+        "no such handle"
+    );
+    ensure_eq!(
+        st(sys::socket_set_capacity_flags(e, 8192, PEER)),
+        Some(S::WrongType),
+        "an event"
+    );
+    ensure_eq!(
+        st(sys::socket_set_capacity_flags(ro, 8192, PEER)),
+        Some(S::AccessDenied),
+        "READ is not the right to size the peer's queue"
+    );
+    ensure_eq!(
+        st(sys::socket_set_capacity_flags(wo, 8192, 0)),
+        Some(S::AccessDenied),
+        "WRITE is not the right to size one's own"
+    );
+    ensure_eq!(
+        st(sys::socket_set_capacity_flags(wo, 8192, PEER | 2)),
+        Some(S::InvalidArgs),
+        "an unknown flag"
+    );
+    ensure_eq!(
+        st(sys::socket_set_capacity_flags(wo, 4095, PEER)),
+        Some(S::InvalidArgs),
+        "below a page"
+    );
+    ensure_eq!(
+        st(sys::socket_set_capacity_flags(
+            wo,
+            rt::abi::limits::SOCKET_PEER_CAPACITY_MAX + 1,
+            PEER
+        )),
+        Some(S::InvalidArgs),
+        "more than a writer may ask for"
+    );
+    ensure_eq!(
+        st(sys::socket_set_capacity_flags(wo, 8192, PEER)),
+        Some(S::Ok),
+        "a writer sizes the peer's queue"
+    );
+    ensure_eq!(
+        sys::socket_record(b).map_err(|_| msg_at(line!()))?.capacity,
+        8192,
+        "the reader's own end has the capacity"
+    );
+    ensure_eq!(
+        sys::socket_record(a).map_err(|_| msg_at(line!()))?.capacity,
+        rt::abi::limits::SOCKET_CAPACITY_DEFAULT as u64,
+        "the writer's own is as it was"
+    );
+    let chunk = [5u8; 1024];
+    let mut sent = 0usize;
+    loop {
+        let w = sys::socket_write(a, chunk.as_ptr(), chunk.len());
+        if w.status != 0 {
+            ensure_eq!(st(w), Some(S::ShouldWait), "the queue is full");
+            break;
+        }
+        sent += w.a1;
+        ensure!(sent <= 1 << 20, "the queue took more than its capacity");
+    }
+    ensure_eq!(sent, 8192, "the writes fill the size the writer set");
+    ensure_eq!(
+        sys::object_signals(a).a1 as u32 & sig::WRITABLE,
+        0,
+        "the writer is not writable"
+    );
+    ensure_eq!(
+        st(sys::socket_set_capacity_flags(wo, 16384, PEER)),
+        Some(S::Ok),
+        "a larger queue"
+    );
+    ensure!(
+        sys::object_signals(a).a1 as u32 & sig::WRITABLE != 0,
+        "the writer is writable in the same step"
+    );
+    sys::handle_close(b);
+    ensure_eq!(
+        st(sys::socket_set_capacity_flags(wo, 8192, PEER)),
+        Some(S::PeerClosed),
+        "the reader is gone: no queue to size"
+    );
+    for h in [a, e, wo, ro] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// T409: `socket_create`'s second word names the job the second end is charged to. A pair made by one program for two jobs charges each end (its object, its reserved page and every page
+/// written to it) to the job of that end, so the program that reads a queue pays for the queue it asked for whoever made the pair: a writer that fills the first end's queue is the
+/// first job's cost, and the second job's kernel bytes do not move.
+fn a_sockets_two_ends_are_charged_to_the_jobs_their_words_name() -> Outcome {
+    let root = root_job()?;
+    let j1 = job_kb(root, u64::MAX, u64::MAX, u64::MAX, u64::MAX)?;
+    let j2 = job_kb(root, u64::MAX, u64::MAX, u64::MAX, u64::MAX)?;
+    let r = ok(sys::socket_create_split(j1, j2), "a pair across two jobs")?;
+    let (x, y) = (r.a1 as u64, r.a2 as u64);
+    ensure_eq!(job_use(j1, R::Objects)?.0, 1, "the first job has one end");
+    ensure_eq!(job_use(j2, R::Objects)?.0, 1, "and the second job has one");
+    let (k1, k2) = (
+        job_use(j1, R::KernelBytes)?.0,
+        job_use(j2, R::KernelBytes)?.0,
+    );
+    ensure_eq!(
+        k1,
+        k2,
+        "an end's body and its reserved page are the same in each"
+    );
+    // y writes into x's queue: the first job's pages
+    let block = [6u8; 4096];
+    for _ in 0..3 {
+        ok(
+            sys::socket_write(y, block.as_ptr(), block.len()),
+            "a page to the first end",
+        )?;
+    }
+    ensure!(
+        job_use(j1, R::KernelBytes)?.0 > k1,
+        "pages in the first end's queue are the first job's"
+    );
+    ensure_eq!(
+        job_use(j2, R::KernelBytes)?.0,
+        k2,
+        "and the second job's kernel bytes did not move"
+    );
+    // a second word of 0, or the same as the first, is the one job
+    let one = ok(sys::socket_create_split(j1, 0), "a pair in one job")?;
+    ensure_eq!(job_use(j1, R::Objects)?.0, 3, "both ends in the first job");
+    // a job that cannot pay for its end refuses the pair, and the other is charged nothing
+    let tiny = job_kb(root, u64::MAX, u64::MAX, u64::MAX, 1)?;
+    let before = job_use(j1, R::KernelBytes)?.0;
+    ensure_eq!(
+        st(sys::socket_create_split(j1, tiny)),
+        Some(S::Quota),
+        "the second job is at its limit"
+    );
+    ensure_eq!(
+        job_use(j1, R::KernelBytes)?.0,
+        before,
+        "the first job's charge was given back"
+    );
+    ensure_eq!(job_use(j1, R::Objects)?.0, 3, "and its count");
+    for h in [x, y, one.a1 as u64, one.a2 as u64, j1, j2, tiny] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 fn socket_syscalls() -> Outcome {
     let (a, b) = socket()?;
     let mut buf = [0u8; 16];
@@ -75280,6 +75566,18 @@ pub fn app_main() -> i32 {
         (
             "socket_set_capacity_checks_its_arguments",
             socket_set_capacity_checks_its_arguments,
+        ),
+        (
+            "socket_set_watermark_gates_readable_and_checks_its_arguments",
+            socket_set_watermark_gates_readable_and_checks_its_arguments,
+        ),
+        (
+            "a_writer_sizes_the_queue_its_writes_fill",
+            a_writer_sizes_the_queue_its_writes_fill,
+        ),
+        (
+            "a_sockets_two_ends_are_charged_to_the_jobs_their_words_name",
+            a_sockets_two_ends_are_charged_to_the_jobs_their_words_name,
         ),
         (
             "a_write_all_refused_for_quota_fails_at_once_with_one_call",
