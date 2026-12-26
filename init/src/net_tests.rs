@@ -3919,6 +3919,7 @@ pub fn four_processes_accept_from_one_listener_and_lose_none() -> Outcome {
             // (the clients close at the end of the wave: the data and the FIN are read by whoever accepted the connection)
         }
         let (mut count, mut calls, mut sum) = (0u32, 0i64, 0u32);
+        let mut taken = [0u8; 128];
         for (i, h) in hands.iter().enumerate() {
             let rep = h.reply_within(120_000)?;
             println!(
@@ -3926,6 +3927,15 @@ pub fn four_processes_accept_from_one_listener_and_lose_none() -> Outcome {
                 rep.a, rep.status
             );
             count += rep.a;
+            // (the numbers it took, as a bit for each: what is missing at the end is named)
+            let w = sys::object_wait(h.ch, sig::READABLE, t(10_000));
+            ensure_eq!(w.status, 0, "the holder's list of numbers");
+            let mut b = [0u8; 129];
+            let r = sys::channel_read(h.ch, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+            ensure_eq!((r.status, r.a1), (0, 129), "the list is 129 bytes");
+            for (k, byte) in b[1..].iter().enumerate() {
+                taken[k] |= *byte;
+            }
             calls += i64::from(rep.status);
             sum = sum.wrapping_add(rep.c);
         }
@@ -3941,6 +3951,10 @@ pub fn four_processes_accept_from_one_listener_and_lose_none() -> Outcome {
                 netd_counter(&mut cfg, id)?
             );
         }
+        let missing: Vec<u32> = (0..N)
+            .filter(|&n| taken[n as usize / 8] & (1 << (n % 8)) == 0)
+            .collect();
+        println!("four accepters: missing {missing:?}");
         ensure_eq!(count, N, "every connection was accepted, and none twice");
         ensure_eq!(
             sum,

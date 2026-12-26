@@ -3938,7 +3938,9 @@ fn accepter() -> i32 {
             }
             b'R' => {
                 let idle = u64::from(u16::from_le_bytes([m[1], m[2]]));
-                let (mut count, mut sum) = (0u32, 0u32);
+                let (mut count, mut sum, mut failed) = (0u32, 0u32, 0u32);
+                let mut seen = [0u8; 129]; // ('B', then one bit for each number below 1024: what the diagnostic of the test reads)
+                seen[0] = b'B';
                 if let Some(l) = &listener {
                     while let Ok(s) = l.accept(rt::sys::clock_get() + idle) {
                         let mut id = [0u8; 4];
@@ -3949,14 +3951,28 @@ fn accepter() -> i32 {
                                 _ => break,
                             }
                         }
+                        if got < 4 {
+                            failed += 1;
+                        }
                         if got == 4 {
                             count += 1;
                             sum = sum.wrapping_add(u32::from_le_bytes(id));
+                            let n = u32::from_le_bytes(id) as usize;
+                            if n < 1024 {
+                                seen[1 + n / 8] |= 1 << (n % 8);
+                            }
                         }
                     }
                 }
                 let calls = listener.as_ref().map_or(0, |l| l.accept_calls());
-                reply(b'R', count, calls as i32, sum);
+                reply(b'R', count | failed << 16, calls as i32, sum);
+                rt::sys::channel_write(
+                    rt::BOOTSTRAP,
+                    seen.as_ptr(),
+                    seen.len(),
+                    core::ptr::null(),
+                    0,
+                );
             }
             _ => reply(m[0], 0, -1, 0),
         }
