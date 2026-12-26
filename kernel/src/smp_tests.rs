@@ -105,7 +105,29 @@ fn short_sleeper(_: usize) {
     }
 }
 
-fn periodic_light(_: usize) {
+/// Where each of the pair is running while it waits for the go (`light_pair_harts`): hart index plus one, 0 before it first runs.
+static LIGHT_AT: [core::sync::atomic::AtomicUsize; 2] = [
+    core::sync::atomic::AtomicUsize::new(0),
+    core::sync::atomic::AtomicUsize::new(0),
+];
+/// Raised when the pair is on two harts (or the wait for that gave up).
+static LIGHT_GO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// How long the last pair waited to be on two harts, in microseconds (200 000 and over: it never was), for the failure messages.
+static LIGHT_WAIT_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn periodic_light(which: usize) {
+    // (T231, red epic gates 51857746018 and 51864581161: spread sends a new thread to the lowest idle hart; a first thread that has run and gone to sleep before the
+    // second is placed leaves its hart looking idle, so the second joins it and every wake of both returns to that hart. So each spins where it runs, saying where, until
+    // the creator has seen the two on two harts, then both sleep)
+    while !LIGHT_GO.load(Ordering::Acquire) && !SLEEPER_STOP.load(Ordering::Relaxed) {
+        if let Some(slot) = LIGHT_AT.get(which) {
+            slot.store(
+                percpu::this().index.load(Ordering::Relaxed) + 1,
+                Ordering::Relaxed,
+            );
+        }
+        core::hint::spin_loop();
+    }
     while !SLEEPER_STOP.load(Ordering::Relaxed) {
         thread::sleep_ns(500_000); // 500 microseconds
     }
@@ -138,11 +160,11 @@ fn pack_keeps_light_threads_on_few_harts() -> Result<(), String> {
     }
     let mut busy = [0usize; 2];
     thread::set_placement(1);
-    busy[0] = light_pair_harts(n);
+    busy[0] = light_pair_harts(n, false);
     // (spread puts two light threads on two harts unless the first had already slept when the second was placed: a timing the measurement does not control, so a few tries)
     thread::set_placement(0);
     for _ in 0..3 {
-        busy[1] = busy[1].max(light_pair_harts(n));
+        busy[1] = busy[1].max(light_pair_harts(n, true));
         if busy[1] >= 2 {
             break;
         }
@@ -156,23 +178,43 @@ fn pack_keeps_light_threads_on_few_harts() -> Result<(), String> {
     }
     if busy[1] < 2 {
         return Err(format!(
-            "under spread {} harts took wakes of two light threads, wanted two",
-            busy[1]
+            "under spread {} harts took wakes of two light threads, wanted two (the last pair was on two harts after {} us)",
+            busy[1],
+            LIGHT_WAIT_US.load(Ordering::Relaxed)
         ));
     }
     Ok(())
 }
 
-/// Two light periodic threads made together: how many harts take their wakes.
-fn light_pair_harts(n: usize) -> usize {
+/// Two light periodic threads made together: how many harts take their wakes. Under `spread` the pair is first waited for to be on two harts (under `pack` it is
+/// meant to stay on few, and nothing is waited for).
+fn light_pair_harts(n: usize, spread: bool) -> usize {
     SLEEPER_STOP.store(false, Ordering::Relaxed);
+    LIGHT_GO.store(false, Ordering::Relaxed);
+    for slot in &LIGHT_AT {
+        slot.store(0, Ordering::Relaxed);
+    }
     // (both are created with interrupts off, before either has run)
     let (a, b) = crate::irq::off(|| {
         (
             thread::spawn_free("light_a", 20, periodic_light, 0),
-            thread::spawn_free("light_b", 20, periodic_light, 0),
+            thread::spawn_free("light_b", 20, periodic_light, 1),
         )
     });
+    // (the pair on two harts before either sleeps: bounded, and the measurement says if it never was)
+    let from = thread::now_ns();
+    loop {
+        let (x, y) = (
+            LIGHT_AT[0].load(Ordering::Relaxed),
+            LIGHT_AT[1].load(Ordering::Relaxed),
+        );
+        if !spread || (x != 0 && y != 0 && x != y) || thread::now_ns() - from > 200 * MS {
+            break;
+        }
+        thread::yield_now();
+    }
+    LIGHT_WAIT_US.store((thread::now_ns() - from) / 1000, Ordering::Relaxed);
+    LIGHT_GO.store(true, Ordering::Release);
     thread::sleep_ns(20 * MS); // (let them settle in)
     let took = harts_with_wakes(n);
     SLEEPER_STOP.store(true, Ordering::Relaxed);
@@ -385,14 +427,15 @@ fn harts_go_offline_and_come_back() -> Result<(), String> {
     thread::set_placement(0);
     let mut took = 0;
     for _ in 0..3 {
-        took = took.max(light_pair_harts(n));
+        took = took.max(light_pair_harts(n, true));
         if took >= 2 {
             break;
         }
     }
     if took < 2 {
         return Err(format!(
-            "after the round only {took} harts took the wakes of two light threads"
+            "after the round only {took} harts took the wakes of two light threads (the last pair was on two harts after {} us)",
+            LIGHT_WAIT_US.load(Ordering::Relaxed)
         ));
     }
     Ok(())

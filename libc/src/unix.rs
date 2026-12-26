@@ -1620,7 +1620,7 @@ pub fn count(u: &UnixRef, outq: bool) -> Result<c_int, c_int> {
 // ---------------------------------------------------------------------------------------------------------- poll
 
 /// What `poll` and epoll are told of the socket, asked for `want`.
-pub fn look(u: &UnixObj, want: i16) -> Result<Look, c_int> {
+pub fn look(u: &UnixObj, want: i16, edge: bool) -> Result<Look, c_int> {
     let st = u.state();
     let local = Local {
         shut_rd: u.flags.get(SHUT_RD),
@@ -1628,7 +1628,7 @@ pub fn look(u: &UnixObj, want: i16) -> Result<Look, c_int> {
         ..Local::default()
     };
     match st {
-        State::Stream(e) => Ok(e.s.look(want)),
+        State::Stream(e) => Ok(e.s.look(want, edge)),
         State::Fresh | State::Bound { .. } => {
             // (a stream that was never connected is hung up; a datagram socket can always send)
             let now = if u.ty == Ty::Dgram {
@@ -1640,6 +1640,7 @@ pub fn look(u: &UnixObj, want: i16) -> Result<Look, c_int> {
                 now,
                 always: now,
                 watch: Vec::new(),
+                marks: None,
             })
         }
         State::Listening { rd, .. } => {
@@ -1652,6 +1653,7 @@ pub fn look(u: &UnixObj, want: i16) -> Result<Look, c_int> {
                     object: rd,
                     mask: rxm
                 }],
+                marks: None,
             })
         }
         State::Msg(m) => {
@@ -1696,6 +1698,7 @@ pub fn look(u: &UnixObj, want: i16) -> Result<Look, c_int> {
                 now: unixshim::events(MsgKind::Message, rx, tx, local),
                 always: unixshim::events(MsgKind::Message, 0, has_tx.then_some(0), local),
                 watch,
+                marks: None,
             })
         }
     }

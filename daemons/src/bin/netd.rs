@@ -381,7 +381,7 @@ struct Netd {
     /// The counters of `proto::net::netd_stat`.
     wakes: u64,
     timer_wakes: u64,
-    /// Writes into a client's socket refused with SHOULD_WAIT (`client_write_wait`), and refused for quota or memory with nothing unread
+    /// Writes into a client's socket refused with SHOULD_WAIT or taken in part, so that the stream waits for the client's read (`client_write_wait`), and refused for quota or memory with nothing unread
     /// there (`client_quota_wait`: the stream is reset).
     client_write_wait: u64,
     client_quota_wait: u64,
@@ -2335,6 +2335,8 @@ impl Netd {
                         self.net.tcp_consume(id, w.a1);
                         moved = true;
                         if w.a1 < n {
+                            // (a write is taken in part when the client's room ends inside it (IPK2): the rest waits for the client's read, as a refusal does)
+                            self.client_write_wait += 1;
                             if !self.arm_wr(key) {
                                 self.net.tcp_abort(id);
                             }

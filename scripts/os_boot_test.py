@@ -1239,7 +1239,7 @@ SHARD_C_PREREQ = "fetch_the_program_image"
 # (the same list is in `init/src/bin/suite.rs`). None of them is a test whose marker a boot of shard a looks for (the disks, the interrupt object, the transcripts), so the shard's checks are
 # the plain ones, as shard c's. The tests carry `fetch_the_program_image` with them like shard c does.
 SHARD_D_TESTS = [
-    "memfsd_tmp_is_sized_from_the_ram_of_the_machine", "a_c_program_passes_linux_sized_arguments", "a_server_out_of_memory_refuses_and_lives",
+    "a_c_program_passes_linux_sized_arguments", "a_server_out_of_memory_refuses_and_lives",
     "a_c_programs_mmap_rounds_leak_no_objects", "pi_lock_and_unlock_against_a_word_that_keeps_changing_finish_and_a_deadline_ends_the_lock",
     "fenced_writers_wake_at_the_walks_end_on_four_harts", "channel_call_takes_two_sections", "diagnostics_take_no_global_lock",
     "a_c_program_polls_1000_pipes_at_a_constant_cost", "memory_calls_take_no_global_lock", "a_fork_bomb_stops_at_the_allowance",
@@ -1297,7 +1297,10 @@ SHARD_F_TESTS = [
     "a_protect_held_off_by_a_replace_waits_and_succeeds", "a_thread_killed_before_it_ran_runs_no_user_code",
     "an_unlinked_disk_file_keeps_its_data_for_the_holder_of_its_vmo", "a_write_larger_than_one_grant_is_written_whole",
     "a_kernel_copy_into_a_range_being_replaced_waits_for_the_replace", "unrelated_families_do_not_contend",
-    "a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in_part"]
+    "a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in_part",
+    # (the red ipc-kernel epic gate, runs 51874585350 and 51879287360: smoke d was cut at its 10 minutes, 360 s into its boot, with the last test about to end: 200 of its guest seconds on the CI runner,
+    # 49 of them this test; smoke f had 106)
+    "memfsd_tmp_is_sized_from_the_ram_of_the_machine"]
 
 
 def is_shard_d_test(name):

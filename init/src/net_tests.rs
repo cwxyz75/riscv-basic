@@ -4845,7 +4845,7 @@ fn fnv1a(data: impl Iterator<Item = u8>) -> u32 {
 
 /// NR15, NET15: a stream whose client holds unread bytes at its limit waits for the client's read, with no timer in the stack. A client in a
 /// job whose kernel-byte limit leaves 40 KiB of pages beyond its socket (IPK2: the pages are the maker's kernel bytes) does not read while the peer sends a megabyte; the
-/// stack's write into its socket is refused for the limit with bytes unread (SHOULD_WAIT, NR14), it waits on the socket's WRITABLE, and the client's reads bring the rest, every
+/// stack's write into its socket is taken in part, then refused for the limit with bytes unread (SHOULD_WAIT, NR14), and it waits on the socket's WRITABLE, and the client's reads bring the rest, every
 /// byte in order (the hash). The stack's `client_write_wait` counter rose, and no write was refused with nothing unread (`client_quota_wait`, which resets the stream).
 pub fn net_a_stream_at_its_clients_quota_resumes_when_the_client_reads() -> Outcome {
     use proto::net::netd_stat::{CLIENT_QUOTA_WAIT, CLIENT_WRITE_WAIT};
@@ -4890,7 +4890,7 @@ pub fn net_a_stream_at_its_clients_quota_resumes_when_the_client_reads() -> Outc
         let waited = netd_counter(&mut cfg, CLIENT_WRITE_WAIT)? - wait0;
         ensure!(
             waited >= 1,
-            "the stack's write into the client's socket was refused for room and it waited ({waited})"
+            "the stack's write into the client's socket ran out of room (refused, or taken in part) and it waited ({waited})"
         );
         // (the stack waits for the client's read on the socket's WRITABLE: across a second of the stall no timer wakes it)
         let timers0 = netd_counter(&mut cfg, proto::net::netd_stat::TIMER_WAKES)?;
