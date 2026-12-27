@@ -6415,6 +6415,28 @@ impl Vmos {
         self.sweep(true, nonpaged)
     }
 
+    /// A hold of VMO `id` ended (a range call, a walk, a SNAPSHOT's pending copy): the family's sweeps are due again if the VMO is theirs to take pages of and
+    /// holds a frame. A sweep step that met the VMO held passed it over, and a round that found nothing else cleared the family's due bit and took it off the
+    /// sweep's queue; the end of the hold is the event that makes the pages candidates again (with nothing else to set the bit, a family whose only resident
+    /// VMO was held at a step was never swept again: a thread starved for a frame found no page to write out). The caller holds the family's lock; the
+    /// section's end queues the family. A VMO that went is passed over. A frame of its own (KT13).
+    #[inline(never)]
+    fn hold_ended(&mut self, id: u64) {
+        let (swap, reclaim) = match self.vmo(id) {
+            Some(v) if !v.committed.is_empty() => (
+                crate::swap::on() && Self::swappable(v),
+                Self::reclaimable(v),
+            ),
+            _ => return,
+        };
+        if swap {
+            self.set_bit(F_SWAP_DUE, true);
+        }
+        if reclaim {
+            self.set_bit(F_RECLAIM_DUE, true);
+        }
+    }
+
     /// May the swap-out sweep take pages of this VMO?
     fn swappable(v: &Vmo) -> bool {
         v.pager.is_none()
@@ -6891,6 +6913,11 @@ impl Vmos {
                 }
             }
         }
+        for r in [source, child] {
+            if self.vmo(r.id).is_some_and(|v| v.uid == r.uid) {
+                self.hold_ended(r.id);
+            }
+        }
         if held {
             // (the walk's reference on the source: the last one may be the walk's, and then the source goes now)
             let _ = self.release(mm, jobs, source.id);
@@ -7028,9 +7055,15 @@ impl Vmos {
 
     /// The end of the walk `protect_begin` started.
     pub fn protect_end(&mut self, id: u64) {
-        if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+        let ended = if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             v.holder.walk &= !WALK_PROTECT;
             v.ended = v.ended.wrapping_add(1);
+            true
+        } else {
+            false
+        };
+        if ended {
+            self.hold_ended(id);
         }
     }
 
@@ -7101,9 +7134,15 @@ impl Vmos {
     /// The end of a supply `supply_hold` started (on every path): the source's mark goes, and the threads a walk held off may look again
     /// (the end counter moves, `Vmo::ended`).
     pub fn supply_end(&mut self, src: u64) {
-        if let Some(mut v) = Self::vmo_in(&mut self.slots, src) {
+        let ended = if let Some(mut v) = Self::vmo_in(&mut self.slots, src) {
             v.holder.walk &= !WALK_SUPPLYING;
             v.ended = v.ended.wrapping_add(1);
+            true
+        } else {
+            false
+        };
+        if ended {
+            self.hold_ended(src);
         }
     }
 
@@ -7642,8 +7681,14 @@ impl Vmos {
                 let _ = mm.db.dec(pfn);
             }
         }
-        if let Some(mut c) = Self::vmo_in(&mut self.slots, child) {
+        let ended = if let Some(mut c) = Self::vmo_in(&mut self.slots, child) {
             c.pend = Pend::None;
+            true
+        } else {
+            false
+        };
+        if ended {
+            self.hold_ended(child);
         }
     }
 
@@ -11413,6 +11458,7 @@ impl Vmos {
             }
         }
         if held {
+            self.hold_ended(id);
             // (the reference `range_begin` took: if it was the last, the VMO goes now, its remaining frames in batches by `drain_dying`)
             let _ = self.release(mm, jobs, id);
         }
