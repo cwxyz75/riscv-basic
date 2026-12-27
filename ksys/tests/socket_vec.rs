@@ -313,7 +313,7 @@ fn a_socket_peek_copies_without_taking() {
     // a peek larger than a read takes: what is queued
     let a = vec_args(&mut w, y, peek, &[(BASE + 0x2000, 20000)]);
     assert_eq!(w.ok(nr::SOCKET_READV, a).0, Some(9000 - 5003));
-    w.ok(nr::SOCKET_SHUTDOWN, [x, 0, 0, 0, 0, 0]);
+    w.ok(nr::SOCKET_SHUTDOWN, [x, 1, 0, 0, 0, 0]);
     assert_eq!(
         socket_info(&mut w, y).shutdown,
         abi::info::socket_shutdown::READ

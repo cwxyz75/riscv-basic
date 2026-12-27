@@ -323,17 +323,14 @@ pub enum Kind {
     Process,
 }
 
-/// The user bit a `socketpair`'s end sets on its **peer's** end with `object_signal_peer` when `shutdown(SHUT_RD)` is made on it (SKT4, OD401 (2)): the peer's writes then
-/// fail with `EPIPE` (and `SIGPIPE`), as Linux's do, and its `poll` says `POLLOUT` (a write does not wait: it fails). A level; the peer's holders all see it. Bit 29 is a user bit
-/// (`abi::signals::USER_MASK`) that `proto::net`'s stream bits (24 to 28) do not use; no other user bit is set on a `Kind::Duplex` end of a pair.
-pub const PEER_SHUT_RD: u32 = 1 << 29;
-
-/// What the library knows that no signal says.
+/// What the library knows that no signal says. For a stream (a `socketpair`, a connected AF_UNIX stream, TCP) the shut halves are the kernel socket's (SC3, OD467: READ is the
+/// peer's write side shut, WRITE_SHUT and WRITE_CLOSED say so to every holder), so `shut_rd` and `shut_wr` are false there; they are a **message socket's** (AF_UNIX datagram
+/// and sequenced packet, which have no kernel shutdown): the description event's bits.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Local {
-    /// `shutdown(SHUT_RD)` was made here.
+    /// `shutdown(SHUT_RD)` was made on a message socket.
     pub shut_rd: bool,
-    /// `shutdown(SHUT_WR)` was made here.
+    /// `shutdown(SHUT_WR)` was made on a message socket.
     pub shut_wr: bool,
     /// A connection that was reset, or lost.
     pub failed: bool,
@@ -363,13 +360,12 @@ pub fn events(kind: Kind, signals: u32, local: Local) -> i16 {
             set(gone, POLLERR);
         }
         Kind::Duplex => {
+            // (SC3: WRITE_SHUT is this end's own write side shut, by its `SHUT_WR` or the peer's `SHUT_RD`: a write would fail at once, so it does not wait)
+            let shut_wr = local.shut_wr || has(s::WRITE_SHUT);
             set(ended || has(s::READABLE) || local.shut_rd, POLLIN);
-            set(
-                has(s::WRITABLE) || gone || local.shut_wr || has(PEER_SHUT_RD),
-                POLLOUT,
-            );
+            set(has(s::WRITABLE) || gone || shut_wr, POLLOUT);
             set(ended || local.shut_rd, POLLRDHUP);
-            set(gone || ((ended || local.shut_rd) && local.shut_wr), POLLHUP);
+            set(gone || ((ended || local.shut_rd) && shut_wr), POLLHUP);
             set(local.failed, POLLERR | POLLHUP);
         }
         Kind::Stream => {
@@ -384,10 +380,11 @@ pub fn events(kind: Kind, signals: u32, local: Local) -> i16 {
                 // the connect failed: the outcome is known, and it is an error
                 set(true, POLLOUT | POLLERR);
             } else {
+                let shut_wr = local.shut_wr || has(s::WRITE_SHUT);
                 set(ended || has(s::READABLE) || local.shut_rd, POLLIN);
-                set(has(s::WRITABLE) || gone || local.shut_wr, POLLOUT);
+                set(has(s::WRITABLE) || gone || shut_wr, POLLOUT);
                 set(ended || local.shut_rd, POLLRDHUP);
-                set(gone || ((ended || local.shut_rd) && local.shut_wr), POLLHUP);
+                set(gone || ((ended || local.shut_rd) && shut_wr), POLLHUP);
                 set(bit(RESET) || dead, POLLERR | POLLHUP);
             }
         }
@@ -426,21 +423,38 @@ pub fn reported(all: i16, want: i16) -> i16 {
 /// The signals to bind for a caller that asked for `want`: those that each, coming up, add something it is told. So a binding is never
 /// ready with nothing to report (which would make a wait spin), and nothing it would be told comes without one of them
 /// (`tests/shim.rs`, every case).
-pub fn signals_to_watch(kind: Kind, want: i16, local: Local) -> u32 {
+pub fn signals_to_watch(kind: Kind, want: i16, local: Local, now: u32) -> u32 {
     use abi::signals as s;
-    let now = reported(events(kind, 0, local), want);
+    // (a stream's hangup is two levels together, the other end's write side shut (WRITE_CLOSED, or PEER_CLOSED) and this end's (WRITE_SHUT), SC3, and one call can raise both (a
+    // shutdown of both halves): a level that is up is the baseline and is not watched (it cannot rise again), and each that is missing is watched when its rising changes what is
+    // reported with the others up as well as with them as they are, so neither is missed. The one that rises first, alone, makes one look and no more)
+    let linked = s::PEER_CLOSED | s::WRITE_CLOSED | s::WRITE_SHUT;
+    let up = if kind == Kind::Duplex {
+        now & linked
+    } else {
+        0
+    };
+    let all = if kind == Kind::Duplex {
+        s::WRITE_CLOSED | s::WRITE_SHUT
+    } else {
+        0
+    };
+    let shown = |bits: u32| reported(events(kind, bits, local), want);
     [
         s::READABLE,
         s::WRITABLE,
         s::PEER_CLOSED,
         s::WRITE_CLOSED,
         s::TERMINATED,
-        PEER_SHUT_RD,
+        s::WRITE_SHUT,
         proto::net::udp_bits::ERROR,
         proto::net::LISTENER_WAITING,
     ]
     .into_iter()
-    .filter(|&bit| reported(events(kind, bit, local), want) != now)
+    .filter(|&bit| {
+        up & bit == 0
+            && (shown(up | bit) != shown(up) || shown(up | all | bit) != shown(up | (all & !bit)))
+    })
     .fold(0, |m, bit| m | bit)
 }
 
@@ -460,7 +474,13 @@ pub fn stream_events_always(signals: u32, local: Local) -> i16 {
 pub fn stream_signals_to_watch(want: i16, local: Local, now: u32) -> u32 {
     use abi::signals as s;
     use proto::net::bits::{CONNECTED, CONNECT_FAILED, FIN, LEVELS, RESET};
-    let kernel_bits = [s::READABLE, s::WRITABLE, s::PEER_CLOSED, s::WRITE_CLOSED];
+    let kernel_bits = [
+        s::READABLE,
+        s::WRITABLE,
+        s::PEER_CLOSED,
+        s::WRITE_CLOSED,
+        s::WRITE_SHUT,
+    ];
     let all_kernel = kernel_bits.iter().fold(0, |m, b| m | b);
     let up = now & LEVELS;
     let base = reported(events(Kind::Stream, up, local), want);

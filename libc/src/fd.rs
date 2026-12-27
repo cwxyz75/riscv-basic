@@ -24,7 +24,7 @@
 
 pub(crate) mod locks;
 
-use crate::descflags::{Shared, NONBLOCK, SHUT_RD};
+use crate::descflags::{Shared, NONBLOCK};
 use crate::errno;
 use crate::poll::{Look, Watchers};
 use alloc::sync::{Arc, Weak};
@@ -132,10 +132,8 @@ pub struct Stream {
     pub(crate) pair: bool,
     /// Its number among the open descriptions ([`crate::poll::next_uid`]).
     uid: u64,
-    /// `O_NONBLOCK` and `shutdown(SHUT_RD)` of a `socketpair`'s end: shared by every process that holds the description (DSC3).
+    /// `O_NONBLOCK`: shared by every process that holds the description (DSC3). The shut halves of a stream are the kernel socket's (SC3), not a flag.
     pub(crate) flags: Shared,
-    /// `shutdown(SHUT_WR)`: the kernel's socket tells the other holders (`BadState`), so the mark is each process's own.
-    pub(crate) shut_wr: AtomicBool,
     /// The sets to tell of what no signal says (`shutdown`).
     watchers: Mutex<Watchers>,
     /// A connected AF_UNIX stream socket (SKT8, OD464): its kernel socket pair was made to carry rights (`socket_create` with `RIGHTS`), so a `recvmsg` and a `MSG_WAITALL` receive ask the
@@ -169,13 +167,8 @@ impl Stream {
 
     /// What `poll` and epoll are told of it, asked for `want`.
     pub fn look(&self, want: i16, edge: bool) -> Look {
-        // (`SHUT_RD` is a `socketpair` end's alone: no look at the event for the others)
-        let flags = if self.pair { self.flags.flags() } else { 0 };
-        let local = Local {
-            shut_rd: flags & SHUT_RD != 0,
-            shut_wr: self.shut_wr.load(Ordering::Relaxed),
-            failed: false,
-        };
+        // (the shut halves of a stream are the kernel socket's signals, WRITE_CLOSED and WRITE_SHUT: nothing here says them, SC3)
+        let local = Local::default();
         // (an edge look reads the counts first: the signals are then at least as new, and a rise is never taken for an old one)
         let marks = if edge {
             rt::sys::socket_record(self.h)
@@ -185,16 +178,10 @@ impl Stream {
             None
         };
         let signals = rt::sys::object_signals(self.h).a1 as u32;
-        let mut watch = alloc::vec![Watch {
+        let watch = alloc::vec![Watch {
             object: self.h,
-            mask: sockshim::signals_to_watch(self.kind, want, local),
+            mask: sockshim::signals_to_watch(self.kind, want, local, signals),
         }];
-        // (a `shutdown(SHUT_RD)` made by another process that holds the end: its event says so. Not while it is up: a level that is up ends every wait)
-        if self.pair && !local.shut_rd {
-            if let Some((object, mask)) = self.flags.gate().shut_rd_binding() {
-                watch.push(Watch { object, mask });
-            }
-        }
         Look {
             now: sockshim::events(self.kind, signals, local),
             always: sockshim::events(self.kind, 0, local),
@@ -552,7 +539,6 @@ pub(crate) fn pair_stream(h: u64, nonblock: bool, uid: u64) -> Arc<Stream> {
         pair: true,
         uid,
         flags: Shared::new(0),
-        shut_wr: AtomicBool::new(false),
         watchers: Mutex::new(Watchers::new()),
         rights: true,
     });
@@ -576,7 +562,6 @@ pub(crate) fn stream(h: u64, tty: bool, kind: Kind, pair: bool) -> Entry {
         pair,
         uid: crate::poll::next_uid(),
         flags: Shared::new(0),
-        shut_wr: AtomicBool::new(false),
         watchers: Mutex::new(Watchers::new()),
         rights: false,
     }))
@@ -778,16 +763,14 @@ pub fn pair_shutdown(fd: c_int, how: c_int) -> Option<c_int> {
         errno::set(22);
         return Some(-1);
     }
-    if how == 0 || how == 2 {
-        s.flags.set(SHUT_RD, true);
-        // (the peer's writes fail with `EPIPE` from now on, whoever holds it: a level on its end (SKT4, OD401 (2)))
-        rt::sys::object_signal_peer(s.h, 0, sockshim::PEER_SHUT_RD);
-    }
-    if how >= 1 {
-        rt::sys::socket_shutdown(s.h);
-        s.shut_wr.store(true, Ordering::Relaxed);
-    }
-    s.changed(true);
+    // (SC3, OD467: the shut halves are the kernel socket's, one call whichever they are: SHUT_RD shuts the peer's write side, SHUT_WR this end's, in one take of the pair's locks, so a
+    // process killed right after the call has told the peer, and every holder of either end sees it in the signals)
+    let way = match how {
+        0 => abi::socket_shutdown_how::READ,
+        1 => abi::socket_shutdown_how::WRITE,
+        _ => abi::socket_shutdown_how::BOTH,
+    };
+    rt::sys::socket_shutdown(s.h, way);
     Some(0)
 }
 
@@ -1373,13 +1356,6 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
                 return -1;
             }
             let h = s.h;
-            // (a `socketpair`'s end is shared before a read can sleep, so that a `shutdown(SHUT_RD)` by any holder ends the sleep)
-            if s.pair {
-                if let Err(e) = s.share() {
-                    errno::set(e);
-                    return -1;
-                }
-            }
             // A blocking stream read holds the handle, not the description: a signal's handler may `longjmp` out of it, which
             // would leave a held description open for good (a pipe whose end never closes).
             let (gate, pair) = (s.flags.gate(), s.pair);
@@ -1460,10 +1436,10 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
                 errno::set(9);
                 return -1;
             }
-            let (h, shut, pair) = (s.h, s.shut_wr.load(Ordering::Relaxed), s.pair);
+            let h = s.h;
             let gate = s.flags.gate();
             drop(s); // (as in `read`)
-            write_stream(h, shut, data, false, gate, pair)
+            write_stream(h, data, false, gate)
         }
         Entry::Socket(s) => crate::socket::send_signalling(s, data, false, None, false),
         Entry::Unix(u) => crate::unix::write(&u, buf, n),
@@ -1498,37 +1474,15 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
     }
 }
 
-/// Write to a stream's handle; `shut` is that `shutdown` was made here, `nosignal` is `MSG_NOSIGNAL`.
-fn write_stream(
-    h: u64,
-    shut: bool,
-    data: &[u8],
-    nosignal: bool,
-    gate: crate::descflags::Gate,
-    pair: bool,
-) -> isize {
+/// Write to a stream's handle; `nosignal` is `MSG_NOSIGNAL`.
+fn write_stream(h: u64, data: &[u8], nosignal: bool, gate: crate::descflags::Gate) -> isize {
     let iov = [[data.as_ptr() as u64, data.len() as u64]];
-    write_streamv(h, shut, &iov, nosignal, gate, pair)
+    write_streamv(h, &iov, nosignal, gate)
 }
 
 /// [`write_stream`] from a vector: one `socket_writev` for all the parts (a `writev`, a `sendmsg`).
-fn write_streamv(
-    h: u64,
-    shut: bool,
-    iov: &[[u64; 2]],
-    nosignal: bool,
-    gate: crate::descflags::Gate,
-    pair: bool,
-) -> isize {
-    let r = if shut {
-        if !nosignal {
-            crate::sig::sigpipe();
-        }
-        Err(32) // EPIPE
-    } else {
-        crate::sig::stream_writev(h, iov, nosignal, gate, pair)
-    };
-    match r {
+fn write_streamv(h: u64, iov: &[[u64; 2]], nosignal: bool, gate: crate::descflags::Gate) -> isize {
+    match crate::sig::stream_writev(h, iov, nosignal, gate) {
         Ok(w) => w as isize,
         Err(e) => {
             errno::set(e); // EPIPE, or EINTR when a signal's handler ran
@@ -1540,10 +1494,10 @@ fn write_streamv(
 /// `send` on a `socketpair`'s end, from a vector (`None`: `fd` is not one).
 pub fn pair_sendv(fd: c_int, iov: &[[u64; 2]], nosignal: bool, dontwait: bool) -> Option<isize> {
     let s = pair_of(fd)?;
-    let (h, shut, pair) = (s.h, s.shut_wr.load(Ordering::Relaxed), s.pair);
+    let h = s.h;
     let gate = s.flags.gate().dontwait(dontwait);
     drop(s); // (as in `read`)
-    Some(write_streamv(h, shut, iov, nosignal, gate, pair))
+    Some(write_streamv(h, iov, nosignal, gate))
 }
 
 /// `recv` on a `socketpair`'s end, into a vector (`None`: `fd` is not one). `peek` is `MSG_PEEK` and `waitall` `MSG_WAITALL`.
@@ -1556,10 +1510,6 @@ pub fn pair_recvv(
 ) -> Option<isize> {
     let s = pair_of(fd)?;
     let h = s.h;
-    if let Err(e) = s.share() {
-        errno::set(e);
-        return Some(-1);
-    }
     let gate = s.flags.gate().dontwait(dontwait);
     let rights = s.rights;
     drop(s); // (as in `read`)
@@ -1633,12 +1583,6 @@ pub(crate) fn readv_entry(fd: c_int, iov: &[[u64; 2]]) -> Option<isize> {
                 return Some(-1);
             }
             let (h, pair) = (s.h, s.pair);
-            if pair {
-                if let Err(e) = s.share() {
-                    errno::set(e);
-                    return Some(-1);
-                }
-            }
             let gate = s.flags.gate();
             drop(s); // (as in `read`)
             Some(read_streamv(h, iov, false, false, gate, pair))
@@ -1666,10 +1610,10 @@ pub(crate) fn writev_entry(fd: c_int, iov: &[[u64; 2]]) -> Option<isize> {
                 errno::set(9);
                 return Some(-1);
             }
-            let (h, shut, pair) = (s.h, s.shut_wr.load(Ordering::Relaxed), s.pair);
+            let h = s.h;
             let gate = s.flags.gate();
             drop(s); // (as in `read`)
-            Some(write_streamv(h, shut, iov, false, gate, pair))
+            Some(write_streamv(h, iov, false, gate))
         }
         Entry::Socket(s) => Some(crate::socket::send_signallingv(s, iov, false, None, false)),
         // SAFETY: the caller's vectors, as for `writev`.

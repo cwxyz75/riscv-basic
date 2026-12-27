@@ -110,7 +110,7 @@ fn handle_and_event_calls_run_with_no_memory_and_no_ledger() {
         .unwrap();
     // (a socket's shutdown: over the handles alone too)
     let (s0, _) = b.ledger_n(nr::SOCKET_CREATE, [0; 6]).unwrap();
-    b.obj(nr::SOCKET_SHUTDOWN, [s0.unwrap(), 0, 0, 0, 0, 0])
+    b.obj(nr::SOCKET_SHUTDOWN, [s0.unwrap(), 1, 0, 0, 0, 0])
         .unwrap()
         .unwrap();
 }

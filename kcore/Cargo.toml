@@ -36,6 +36,7 @@ fault-rightsq-bound-max = []
 fault-socket-rights-unbounded = []
 fault-socket-rights-no-shade = []
 fault-socket-rights-on-abort = []
+fault-socket-shutdown-read-lazy = []
 fault-socket-dup-plain-retain = []
 # D32's negative control (`wait_threshold_loom`, loom and shuttle, must fail with it): a waiter's byte count is *passed*, not reached (`Shown::for_min`), so a waiter that asks for exactly the bytes that
 # arrive is never told (every thread sleeps).

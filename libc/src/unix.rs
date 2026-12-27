@@ -256,16 +256,12 @@ impl UnixObj {
         }
     }
 
-    /// `(nonblock, shut_rd, shut_wr)` as they are now.
+    /// `(nonblock, shut_rd, shut_wr)` as they are now (a connected stream's shut halves are the kernel socket's, SC3: not flags).
     pub(crate) fn flag_bits(&self) -> (bool, bool, bool) {
         match &self.st.lock().state {
             State::Stream(e) => {
                 let f = e.s.flags.flags();
-                (
-                    f & NONBLOCK != 0,
-                    f & SHUT_RD != 0,
-                    e.s.shut_wr.load(Ordering::Relaxed),
-                )
+                (f & NONBLOCK != 0, false, false)
             }
             _ => {
                 let f = self.flags.flags();
@@ -2495,9 +2491,8 @@ pub(crate) fn from_record(
                     rt::sys::handle_close(e);
                 }
                 s.flags.set(NONBLOCK, nonblock);
-                s.flags.set(SHUT_RD, shut_rd);
             }
-            s.shut_wr.store(shut_wr, Ordering::Relaxed);
+            // (a stream's shut halves are the kernel socket's, SC3: the record's two bits are not read)
             if let Some(r) = record {
                 u.rec.store(r, Ordering::SeqCst);
             }

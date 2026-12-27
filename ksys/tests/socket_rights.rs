@@ -141,7 +141,7 @@ fn a_write_with_a_handle_answers_in_the_documented_order() {
     assert_eq!((i.written, i.queued, i.rights), (2, 2, 1));
     // BAD_STATE (this end shut), then PEER_CLOSED
     let e2 = event(&mut w);
-    w.ok(nr::SOCKET_SHUTDOWN, [x, 0, 0, 0, 0, 0]);
+    w.ok(nr::SOCKET_SHUTDOWN, [x, 1, 0, 0, 0, 0]);
     assert_eq!(send(&mut w, x, b"a", 0, e2), Err(Status::BadState));
     assert!(in_table(&mut w, e2));
     let (x2, y2) = rights_pair(&mut w);

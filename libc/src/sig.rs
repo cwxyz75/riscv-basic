@@ -539,6 +539,23 @@ pub fn wait_change(seen: u64, deadline: u64, restart: bool) -> Wait {
     wait_from(Some(seen), &[], &[], deadline, restart)
 }
 
+/// The sleeps a blocking call of this process went to (a wait that found its condition ready is not one), and the objects they named: what a test reads with `__os_sleeps` and
+/// `__os_sleep_objects` to say that a read of a stream waits on **one** object (SC3: the end's own signals, with no second object for a flag).
+static SLEEPS: AtomicU64 = AtomicU64::new(0);
+static SLEEP_OBJECTS: AtomicU64 = AtomicU64::new(0);
+
+/// The number of sleeps this process has gone to since it started.
+#[no_mangle]
+pub extern "C" fn __os_sleeps() -> u64 {
+    SLEEPS.load(Ordering::Relaxed)
+}
+
+/// The number of objects those sleeps named, in all.
+#[no_mangle]
+pub extern "C" fn __os_sleep_objects() -> u64 {
+    SLEEP_OBJECTS.load(Ordering::Relaxed)
+}
+
 fn wait_from(
     change: Option<u64>,
     items: &[(u64, u32)],
@@ -568,6 +585,8 @@ fn wait_from(
         } else {
             deadline
         };
+        SLEEPS.fetch_add(1, Ordering::Relaxed);
+        SLEEP_OBJECTS.fetch_add(items.len() as u64, Ordering::Relaxed);
         if let (&[(h, m)], true) = (items, crate::reactor::nothing_else(items)) {
             if let Some(w) = sleep_on(h, m, bytes.first().copied().unwrap_or(0), until) {
                 return w;
@@ -673,8 +692,8 @@ pub(crate) fn iov_window(
 }
 
 /// Read from a stream socket; `Ok(0)` is end of stream; `Err(errno)`. The flags of the description (`gate`, DSC3) are asked only when the kernel says nothing is
-/// there: `O_NONBLOCK` makes that `EAGAIN`. With `pair` (a `socketpair`'s end,
-/// whose `gate` is of a shared description) `SHUT_RD` ends the read with what was queued, and a sleep ends when it is made, by any holder.
+/// there: `O_NONBLOCK` makes that `EAGAIN`. With `pair` (a `socketpair`'s end) the wait is for the count the call needs (T410). A `SHUT_RD` of any holder is the kernel socket's (SC3): the
+/// read takes what was queued and then ends, and a sleep ends by the end's WRITE_CLOSED.
 pub fn stream_read(
     h: u64,
     buf: &mut [u8],
@@ -691,20 +710,11 @@ pub fn stream_read(
     )
 }
 
-/// One wait of a socketpair's reader: for READABLE (as `bytes` queued, D32; 0: the end's own), PEER_CLOSED or WRITE_CLOSED, or the end's `SHUT_RD`, with the program's deadline
-/// (`Err` is the errno the call fails with).
-fn pair_wait(
-    h: u64,
-    gate: &crate::descflags::Gate,
-    deadline: u64,
-    bytes: u64,
-) -> Result<(), c_int> {
+/// One wait of a socketpair's reader: for READABLE (as `bytes` queued, D32; 0: the end's own), PEER_CLOSED or WRITE_CLOSED (the peer's `shutdown(SHUT_WR)` or a holder's own
+/// `SHUT_RD`, SC3), with the program's deadline (`Err` is the errno the call fails with).
+fn pair_wait(h: u64, deadline: u64, bytes: u64) -> Result<(), c_int> {
     let own = (h, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED);
-    let w = match gate.shut_rd_binding() {
-        Some(b) => wait_any_bytes(&[own, b], &[bytes], deadline, deadline == u64::MAX),
-        None => wait_any_bytes(&[own], &[bytes], deadline, deadline == u64::MAX),
-    };
-    match w {
+    match wait_any_bytes(&[own], &[bytes], deadline, deadline == u64::MAX) {
         Wait::Interrupted => Err(EINTR),
         Wait::NoRoom => Err(12),
         Wait::Timeout => Err(EAGAIN),
@@ -722,7 +732,7 @@ pub fn stream_readv(
     gate: crate::descflags::Gate,
     pair: bool,
 ) -> Result<usize, c_int> {
-    use crate::descflags::{NONBLOCK, SHUT_RD};
+    use crate::descflags::NONBLOCK;
     let Some(total) = iov_total(iov) else {
         return Err(22);
     };
@@ -751,7 +761,7 @@ pub fn stream_readv(
             total,
             peek && waitall,
             &mut || gate.flags() & NONBLOCK == 0,
-            &mut |n| pair_wait(h, &gate, deadline, n),
+            &mut |n| pair_wait(h, deadline, n),
         ) {
             late = Some(e);
         }
@@ -762,11 +772,7 @@ pub fn stream_readv(
             Some(Status::Ok) => return Ok(r.a1),
             Some(Status::PeerClosed) => return Ok(0),
             Some(Status::ShouldWait) => {
-                let flags = gate.flags();
-                if pair && flags & SHUT_RD != 0 {
-                    return Ok(0);
-                }
-                if flags & NONBLOCK != 0 {
+                if gate.flags() & NONBLOCK != 0 {
                     return Err(EAGAIN);
                 }
                 if let Some(e) = late {
@@ -778,7 +784,7 @@ pub fn stream_readv(
                         total,
                         peek && waitall,
                         &mut || true,
-                        &mut |n| pair_wait(h, &gate, deadline, n),
+                        &mut |n| pair_wait(h, deadline, n),
                     ) {
                         Ok(true) => continue,
                         Ok(false) => {}
@@ -786,12 +792,7 @@ pub fn stream_readv(
                     }
                 }
                 let own = (h, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED);
-                let shut = if pair { gate.shut_rd_binding() } else { None };
-                let w = match shut {
-                    Some(b) => wait_any(&[own, b], deadline, deadline == u64::MAX),
-                    None => wait_any(&[own], deadline, deadline == u64::MAX),
-                };
-                match w {
+                match wait_any(&[own], deadline, deadline == u64::MAX) {
                     Wait::Interrupted => return Err(EINTR),
                     Wait::NoRoom => return Err(12),
                     // (the program's own `SO_RCVTIMEO` ran out)
@@ -810,16 +811,15 @@ pub fn stream_readv(
 /// interrupted after something was written (or, with `O_NONBLOCK` in the description's flags (`gate`, DSC3, asked only when there is no room), what did not fit is not waited for);
 /// `Err(EPIPE)` for a closed stream, `Err(EINTR)` if nothing was written, `Err(EAGAIN)` for a nonblocking write that took nothing.
 /// With `nosignal` (`MSG_NOSIGNAL`) a write that no one will read raises no `SIGPIPE`. A total of at most `PIPE_BUF` is queued whole or not at all (`ATOMIC`,
-/// OD429), so it is never interleaved with another writer's. With `pair` (a `socketpair`'s end) a peer that shut its read side (`SHUT_RD`, which sets
-/// [`sockshim::PEER_SHUT_RD`] on this end) fails the write with `EPIPE`, before any byte is queued.
+/// OD429), so it is never interleaved with another writer's. An end whose write side is shut, by its own `SHUT_WR` or by the peer's `SHUT_RD` (the kernel socket's state, SC3),
+/// fails the write with `EPIPE`, before any byte is queued.
 pub fn stream_writev(
     h: u64,
     iov: &[[u64; 2]],
     nosignal: bool,
     gate: crate::descflags::Gate,
-    pair: bool,
 ) -> Result<usize, c_int> {
-    stream_writev_rights(h, iov, nosignal, gate, pair, &mut 0)
+    stream_writev_rights(h, iov, nosignal, gate, &mut 0)
 }
 
 /// [`stream_writev`] that queues `*rights` (a handle, 0 for none: OD464) with the first bytes it writes, in the same `socket_writev` (one take of the pair's locks: the bytes and the
@@ -830,7 +830,6 @@ pub fn stream_writev_rights(
     iov: &[[u64; 2]],
     nosignal: bool,
     gate: crate::descflags::Gate,
-    pair: bool,
     rights: &mut u64,
 ) -> Result<usize, c_int> {
     let Some(total) = iov_total(iov) else {
@@ -845,9 +844,6 @@ pub fn stream_writev_rights(
     let deadline = gate.snd_deadline();
     let mut done = 0;
     while done < total {
-        if pair && sys::object_signals(h).a1 as u32 & sockshim::PEER_SHUT_RD != 0 {
-            return if done > 0 { Ok(done) } else { broken(nosignal) };
-        }
         let n = (total - done).min(rt::abi::limits::SOCKET_IO_MAX);
         // (IPK2, OD429: a write of at most PIPE_BUF bytes is queued whole or not at all, so that it is never interleaved with another's, as POSIX says of a pipe)
         let flags = if done == 0 && n <= rt::abi::limits::PIPE_BUF {
@@ -878,21 +874,17 @@ pub fn stream_writev_rights(
                 // (the record is queued with the bytes this call wrote: the handle is the socket's now)
                 *rights = 0;
             }
-            // (`BadState`: this end was shut for writing, by another process that holds it: the flag here does not say)
+            // (`BadState`: this end's write side is shut, by its own `shutdown(SHUT_WR)` (any holder's) or the peer's `SHUT_RD`: the kernel socket's state, SC3)
             Some(Status::PeerClosed | Status::BadState) => {
                 // (what an earlier chunk queued, with its rights, is sent: the call says so)
                 return if done > 0 { Ok(done) } else { broken(nosignal) };
             }
             Some(Status::ShouldWait) => {
-                // (the peer shut its read side while this waited for room: the bit says so, and the write ends)
-                if pair && sys::object_signals(h).a1 as u32 & sockshim::PEER_SHUT_RD != 0 {
-                    continue;
-                }
                 if gate.flags() & crate::descflags::NONBLOCK != 0 {
                     return if done > 0 { Ok(done) } else { Err(EAGAIN) };
                 }
-                let mask =
-                    sg::WRITABLE | sg::PEER_CLOSED | if pair { sockshim::PEER_SHUT_RD } else { 0 };
+                // (WRITE_SHUT: this end's write side was shut while this waited for room, by any holder or by the peer's `SHUT_RD`: the room never comes, and the write ends with EPIPE)
+                let mask = sg::WRITABLE | sg::PEER_CLOSED | sg::WRITE_SHUT;
                 let e = match wait_any(&[(h, mask)], deadline, deadline == u64::MAX) {
                     Wait::Interrupted => EINTR,
                     Wait::NoRoom => 12,

@@ -794,7 +794,7 @@ fn sessions_test(
             return 21;
         };
         let _ = io::write_all(mine, script.as_bytes());
-        sys::socket_shutdown(mine);
+        sys::socket_shutdown(mine, abi::socket_shutdown_how::WRITE);
         read_session_lines(mine, |l| {
             say(&alloc::format!("{name}| {l}\r\n"));
             true
@@ -821,7 +821,7 @@ fn sessions_test(
         return 23;
     };
     let _ = io::write_all(mine, b"print started\nspin\n");
-    sys::socket_shutdown(mine);
+    sys::socket_shutdown(mine, abi::socket_shutdown_how::WRITE);
     read_session_lines(mine, |l| {
         say(&alloc::format!("alice2| {l}\r\n"));
         l != "spinning"

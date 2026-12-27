@@ -317,7 +317,7 @@ fn a_peek_answers_as_a_read_does_for_nothing_a_closed_peer_and_a_read_in_progres
         "the read gave the bytes back"
     );
     // the peer shuts down: the bytes queued are still there to peek, then the end of the stream
-    ipc::socket_shutdown(&mut reg.cx(), &t, a).unwrap();
+    ipc::socket_shutdown(&mut reg.cx(), &t, a, abi::socket_shutdown_how::WRITE).unwrap();
     assert_eq!(peek(&mut reg, &t, b, 10), Ok(5));
     assert_eq!(
         ipc::socket_read_in(&mut reg.cx(), &t, b, 10, &mut jobs).unwrap(),

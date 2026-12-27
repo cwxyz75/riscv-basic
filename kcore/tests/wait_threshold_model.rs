@@ -131,7 +131,13 @@ fn each_waiter_is_woken_at_its_own_count() {
                     mark[e] = m as usize;
                 }
                 6 if !closed[e] && !shut[e] => {
-                    ipc::socket_shutdown(&mut w.reg.cx(), &w.t, w.h[e]).unwrap();
+                    ipc::socket_shutdown(
+                        &mut w.reg.cx(),
+                        &w.t,
+                        w.h[e],
+                        abi::socket_shutdown_how::WRITE,
+                    )
+                    .unwrap();
                     shut[e] = true;
                 }
                 7 if !closed[e] && rng.next().is_multiple_of(8) => {
@@ -322,7 +328,13 @@ fn a_binding_with_a_count_is_ready_as_its_own_predicate_says() {
                     mark = m as usize;
                 }
                 5 if !shut && rng.next().is_multiple_of(5) => {
-                    ipc::socket_shutdown(&mut w.reg.cx(), &w.t, w.h[0]).unwrap();
+                    ipc::socket_shutdown(
+                        &mut w.reg.cx(),
+                        &w.t,
+                        w.h[0],
+                        abi::socket_shutdown_how::WRITE,
+                    )
+                    .unwrap();
                     shut = true;
                 }
                 _ => {}
@@ -488,7 +500,13 @@ fn a_count_is_checked_and_a_stray_sixth_word_is_not_read() {
         vec![1],
         "10 bytes: the plain binding, not the count of u32::MAX"
     );
-    ipc::socket_shutdown(&mut w.reg.cx(), &w.t, w.h[0]).unwrap();
+    ipc::socket_shutdown(
+        &mut w.reg.cx(),
+        &w.t,
+        w.h[0],
+        abi::socket_shutdown_how::WRITE,
+    )
+    .unwrap();
     assert_eq!(
         keys(&mut w),
         vec![1, 2],

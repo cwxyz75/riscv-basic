@@ -39,6 +39,13 @@ ok: the peer's send fails with EPIPE
 ok: and the end that shut its read side reads 0
 ok: the peer's write fails with EPIPE too
 ok: the shut end can still write
+ok: a third socketpair
+ok: three bytes are queued for the end that shuts its read side
+ok: shutdown(SHUT_RD) with bytes queued
+ok: what was queued is read after SHUT_RD
+ok: and then the end of the stream
+ok: and the peer's send fails with EPIPE
+ok: a second SHUT_RD changes nothing
 ok: two UDP sockets on loopback
 ok: sendmsg of three segments is one datagram of 13 bytes
 ok: it arrives
@@ -79,4 +86,11 @@ ok: MSG_WAITALL for 12 is satisfied by the last 4, below the mark
 ok: SO_RCVLOWAT back to 1
 ok: writev on a TCP stream
 ok: all 12 arrive
+ok: the server queues 6 bytes
+ok: shutdown(SHUT_RD) on the client with bytes queued
+ok: what was queued is read after SHUT_RD
+ok: and then the end of the stream
+ok: the client can still write
+ok: and the server reads it
+ok: the server's write after the client's SHUT_RD is not refused
 all ok

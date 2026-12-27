@@ -171,7 +171,15 @@ fn apply(w: &mut World, op: &Op) -> String {
                 object_signal(&mut reg.cx(), &tables[*t], *h, *clear, *set)
             )
         }
-        Op::Shutdown(t, h) => format!("{:?}", socket_shutdown(&mut reg.cx(), &tables[*t], *h)),
+        Op::Shutdown(t, h) => format!(
+            "{:?}",
+            socket_shutdown(
+                &mut reg.cx(),
+                &tables[*t],
+                *h,
+                abi::socket_shutdown_how::WRITE
+            )
+        ),
         Op::Bind(t, p, o, mask, key, flags) => format!(
             "{:?}",
             port_bind_flags_in(
@@ -1025,7 +1033,12 @@ fn run_edge(seed: u64, cov: &mut Cov) {
             9 if !socks.is_empty() => {
                 let h = pick_pair(&mut rng, &socks);
                 if rng.chance(15) {
-                    let _ = socket_shutdown(&mut w.reg.cx(), &w.tables[t], h);
+                    let _ = socket_shutdown(
+                        &mut w.reg.cx(),
+                        &w.tables[t],
+                        h,
+                        abi::socket_shutdown_how::WRITE,
+                    );
                 } else if socket_read(&mut w.reg.cx(), &w.tables[t], h, 100).is_ok() {
                     // (IPK2, as NR8 for a channel: the read held the pages out, which took READABLE (and PEER_CLOSED of a closed peer's end, with nothing
                     // else queued) down, and its commit raised what is still true: asserted again)

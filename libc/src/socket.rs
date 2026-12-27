@@ -49,7 +49,7 @@
 //!   which change what the socket is: held over their requests to the stack (each waits for the answer) so that two of them do not
 //!   both open an endpoint, never over the wait for a connection, and by no call that only moves data or asks for readiness.
 
-use crate::descflags::{self, NONBLOCK, SHUT_RD};
+use crate::descflags::{self, NONBLOCK, SHUT_RD, SHUT_WR};
 use crate::errno;
 use crate::poll::{Look, Watchers};
 use alloc::boxed::Box;
@@ -191,24 +191,27 @@ fn wait_on((object, mask): (u64, u32), deadline: u64, ms: u64) -> Result<(), c_i
     }
 }
 
-/// [`wait_on`] for a receive: the wait also ends when another process that holds the socket calls `shutdown(SHUT_RD)` (the description event's bit, DSC3), as it does when this process does.
-/// With `bytes` (D32; 0: none) the wait is for READABLE as that many queued bytes, the wait's own count (the end's mark is not touched).
+/// [`wait_on`] for a receive. With `datagram` the wait also ends when another process that holds the socket calls `shutdown(SHUT_RD)` (the description event's bit, DSC3), as it does
+/// when this process does; a stream's `SHUT_RD` is the kernel socket's (SC3) and ends the wait by the socket's own WRITE_CLOSED. With `bytes` (D32; 0: none) the wait is for READABLE as
+/// that many queued bytes, the wait's own count (the end's mark is not touched).
 fn wait_to_read(
     sock: &SockObj,
     own: (u64, u32),
     deadline: u64,
     ms: u64,
     bytes: u64,
+    datagram: bool,
 ) -> Result<(), c_int> {
-    let Some(shut) = sock.flags.gate().shut_rd_binding() else {
-        return match crate::sig::wait_any_bytes(&[own], &[bytes], deadline, ms == 0) {
-            crate::sig::Wait::Ready(_) => Ok(()),
-            crate::sig::Wait::Timeout => Err(EAGAIN),
-            crate::sig::Wait::Interrupted => Err(EINTR),
-            crate::sig::Wait::NoRoom => Err(ENOMEM),
-        };
+    let shut = if datagram {
+        sock.flags.gate().shut_rd_binding()
+    } else {
+        None
     };
-    match crate::sig::wait_any_bytes(&[own, shut], &[bytes], deadline, ms == 0) {
+    let w = match shut {
+        Some(shut) => crate::sig::wait_any_bytes(&[own, shut], &[bytes], deadline, ms == 0),
+        None => crate::sig::wait_any_bytes(&[own], &[bytes], deadline, ms == 0),
+    };
+    match w {
         crate::sig::Wait::Ready(_) => Ok(()),
         crate::sig::Wait::Timeout => Err(EAGAIN),
         crate::sig::Wait::Interrupted => Err(EINTR),
@@ -379,11 +382,9 @@ impl Shared {
 /// A socket's description: what the descriptors that share it point to. The last reference closes it.
 pub struct SockObj {
     stream: bool,
-    /// `O_NONBLOCK` and `shutdown(SHUT_RD)`: the description's, so shared by every process that holds it (DSC3): the flags while only this process has the socket, the
-    /// description event once it has crossed to another (`fork`, a started program's bundle).
+    /// `O_NONBLOCK`, and a datagram socket's `shutdown(SHUT_RD)` and `shutdown(SHUT_WR)`: the description's, so shared by every process that holds it (DSC3): the flags while only this process
+    /// has the socket, the description event once it has crossed to another (`fork`, a started program's bundle). A stream's shut halves are the kernel socket's (SC3).
     flags: descflags::Shared,
-    /// `shutdown(SHUT_WR)`: the stack ends the stream for every holder, so the mark here is each process's own, for `poll`.
-    shut_wr: AtomicBool,
     /// The socket came to this process in a bundle: another process holds it, whether or not the flags' event could be taken.
     foreign: AtomicBool,
     /// Its number among the open descriptions ([`crate::poll::next_uid`]).
@@ -405,7 +406,6 @@ impl SockObj {
         Arc::new(SockObj {
             stream,
             flags: descflags::Shared::new(if nonblock { NONBLOCK } else { 0 }),
-            shut_wr: AtomicBool::new(false),
             foreign: AtomicBool::new(false),
             uid: crate::poll::next_uid(),
             ctl: Mutex::new(()),
@@ -438,6 +438,10 @@ impl SockObj {
 
     fn shut_rd(&self) -> bool {
         self.flags.get(SHUT_RD)
+    }
+
+    fn shut_wr(&self) -> bool {
+        self.flags.get(SHUT_WR)
     }
 
     /// Make the flags the description event's, if they are not yet (a `fork` or a started program is about to give the socket to another process).
@@ -562,7 +566,7 @@ impl SockObj {
         for (on, bit) in [
             (now & NONBLOCK != 0, bf::NONBLOCK),
             (now & SHUT_RD != 0, bf::SOCK_SHUT_RD),
-            (self.shut_wr.load(Ordering::Relaxed), bf::SOCK_SHUT_WR),
+            (now & SHUT_WR != 0, bf::SOCK_SHUT_WR),
         ] {
             if on {
                 flags |= bit;
@@ -608,6 +612,7 @@ impl SockObj {
         }
         self.flags.set(NONBLOCK, flags & bf::NONBLOCK != 0);
         self.flags.set(SHUT_RD, flags & bf::SOCK_SHUT_RD != 0);
+        self.flags.set(SHUT_WR, flags & bf::SOCK_SHUT_WR != 0);
     }
 }
 
@@ -646,8 +651,6 @@ pub(crate) fn from_bundle(k: &fdbundle::SocketBody, flags: u32, handles: &[u64])
     // (a time-out the program set is a few days at most as `setsockopt` takes it; a record from elsewhere is held to the same bound so no deadline sum wraps)
     sock.rx.lock().ms = k.rcv_ms.min(1 << 40);
     sock.tx.lock().ms = k.snd_ms.min(1 << 40);
-    sock.shut_wr
-        .store(flags & bf::SOCK_SHUT_WR != 0, Ordering::Relaxed);
     // (another process holds it: a datagram socket's peer is the stack's record, and this process asks once what it is now, so that an address-less send needs no question)
     sock.foreign.store(true, Ordering::Relaxed);
     if let Some(Ep::Udp(u)) = sock.endpoint().as_deref() {
@@ -1222,7 +1225,7 @@ pub fn sock_recvv(
                     crate::sig::probe_bytes(h, m, n)
                 },
                 &mut || !nonblock(),
-                &mut |n| wait_to_read(sock, st.read_wait(), deadline, ms, n),
+                &mut |n| wait_to_read(sock, st.read_wait(), deadline, ms, n, false),
             )
             .err();
             // (a peek ends at the first look: it takes nothing, so going on would see the same bytes)
@@ -1257,10 +1260,7 @@ pub fn sock_recvv(
                         }
                     }
                     Err(NetError::WouldBlock) => {
-                        // (nothing queued: the end, if the read half was shut by any holder, is what a nonblocking call must say too, not EAGAIN)
-                        if sock.shut_rd() {
-                            return done as isize;
-                        }
+                        // (nothing queued, and the read half shut by any holder (SC3: the kernel socket's), would have been the end, not WouldBlock)
                         if nonblock() {
                             return if done > 0 {
                                 done as isize
@@ -1276,21 +1276,17 @@ pub fn sock_recvv(
                             total - done,
                             fl.peek && fl.waitall,
                             &mut || true,
-                            &mut |n| wait_to_read(sock, st.read_wait(), deadline, ms, n),
+                            &mut |n| wait_to_read(sock, st.read_wait(), deadline, ms, n, false),
                         );
                         let waited = match waited {
                             Ok(true) => Ok(()),
-                            Ok(false) => wait_to_read(sock, st.read_wait(), deadline, ms, 0),
+                            Ok(false) => wait_to_read(sock, st.read_wait(), deadline, ms, 0, false),
                             Err(e) => Err(e),
                         };
                         if let Err(e) = waited {
                             // (bytes queued below the count are still taken, as Linux's loop does: look once more, and the error is told only if the read finds nothing)
                             late = Some(e);
                             continue;
-                        }
-                        // (a `shutdown(SHUT_RD)` by another holder ended the wait)
-                        if sock.shut_rd() {
-                            return done as isize;
                         }
                     }
                     Err(NetError::Sys(s)) if s == rt::abi::status::Status::InvalidArgs.code() => {
@@ -1342,7 +1338,9 @@ pub fn sock_recvv(
                     if nonblock() {
                         return failn(EAGAIN);
                     }
-                    if let Err(e) = wait_to_read(sock, u.recv_wait_with_error(), deadline, ms, 0) {
+                    if let Err(e) =
+                        wait_to_read(sock, u.recv_wait_with_error(), deadline, ms, 0, true)
+                    {
                         return failn(e);
                     }
                     if sock.shut_rd() {
@@ -1764,18 +1762,38 @@ pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
     if !(0..=2).contains(&how) {
         return fail(EINVAL);
     }
-    if how == 0 || how == 2 {
-        sock.flags.set(SHUT_RD, true);
-    }
-    if how >= 1 {
-        match sock.endpoint().as_deref() {
-            Some(Ep::Stream(st)) if st.link() == Link::Up => st.shutdown_write(),
-            Some(Ep::Udp(_)) => {}
-            _ => return fail(ENOTCONN),
+    match sock.endpoint().as_deref() {
+        // (SC3, OD467: a TCP stream's shut halves are the kernel socket's: SHUT_RD shuts the stack's write side, SHUT_WR ours, in one call, whichever holder makes it, and the stack discards
+        // what arrives after SHUT_RD and keeps the connection)
+        Some(Ep::Stream(st)) if st.link() == Link::Up => {
+            if how == 0 || how == 2 {
+                st.shutdown_read();
+            }
+            if how >= 1 {
+                st.shutdown_write();
+            }
         }
-        sock.shut_wr.store(true, Ordering::Relaxed);
+        Some(Ep::Udp(_)) => {
+            if how == 0 || how == 2 {
+                sock.flags.set(SHUT_RD, true);
+            }
+            if how >= 1 {
+                sock.flags.set(SHUT_WR, true);
+            }
+            sock.changed();
+        }
+        // (a listener's read half: no connection is read from it)
+        Some(Ep::Listener(_)) if how == 0 => {
+            sock.flags.set(SHUT_RD, true);
+            sock.changed();
+        }
+        // (a datagram socket with no endpoint yet: its read half, as it was)
+        None if !sock.stream && how == 0 => {
+            sock.flags.set(SHUT_RD, true);
+            sock.changed();
+        }
+        _ => return fail(ENOTCONN),
     }
-    sock.changed();
     0
 }
 
@@ -2040,9 +2058,10 @@ pub fn sock_fcntl(sock: &SockRef, cmd: c_int, arg: c_int) -> c_int {
 /// What `poll` and epoll are told of a socket, asked for `want`, and what to watch. It takes neither half's lock, so that no call in
 /// progress holds it up (LSC4).
 pub fn look(sock: &SockObj, want: i16, edge: bool) -> Result<Look, c_int> {
+    // (a datagram socket's shut halves are the description event's; a stream's are the kernel socket's signals, SC3)
     let local = Local {
         shut_rd: sock.shut_rd(),
-        shut_wr: sock.shut_wr.load(Ordering::Relaxed),
+        shut_wr: sock.shut_wr(),
         ..Local::default()
     };
     let mut out = Look::default();
@@ -2055,7 +2074,7 @@ pub fn look(sock: &SockObj, want: i16, edge: bool) -> Result<Look, c_int> {
             always: sockshim::events(kind, 0, local),
             watch: alloc::vec![Watch {
                 object,
-                mask: sockshim::signals_to_watch(kind, want, local),
+                mask: sockshim::signals_to_watch(kind, want, local, signals),
             }],
             marks: None,
         }
@@ -2091,8 +2110,8 @@ pub fn look(sock: &SockObj, want: i16, edge: bool) -> Result<Look, c_int> {
         }
         None => {}
     }
-    // (a `shutdown(SHUT_RD)` by another process that holds the socket: its event says so. Not while it is up: a level that is up ends every wait)
-    if !local.shut_rd {
+    // (a datagram socket's `shutdown(SHUT_RD)` by another process that holds the socket: its event says so. Not while it is up: a level that is up ends every wait)
+    if !local.shut_rd && !matches!(ep.as_deref(), Some(Ep::Stream(_))) {
         if let Some((object, mask)) = sock.flags.gate().shut_rd_binding() {
             out.watch.push(Watch { object, mask });
         }

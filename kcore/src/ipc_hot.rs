@@ -1565,13 +1565,14 @@ pub fn thread_of(
     thread_of_in(v.cells(), table, h, need)
 }
 
-/// `socket_shutdown(h)` (`ipc::socket_shutdown`'s code over the view).
+/// `socket_shutdown(h, how)` (`ipc::socket_shutdown`'s code over the view).
 pub fn socket_shutdown(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
     h: Handle,
+    how: u64,
 ) -> Result<(), HotError> {
-    Ok(socket_shutdown_in(v, table, h)?)
+    Ok(socket_shutdown_in(v, table, h, how)?)
 }
 
 /// `socket_write(h, bytes, len, flags)` (IPK2): the write's bytes are copied by `fill` (before any lock, a page's worth at a time), then queued in one take of the

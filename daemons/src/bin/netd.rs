@@ -402,13 +402,13 @@ struct Netd {
 /// (the kernel's order rule, S9-SPEC 8.5). `late` is the negative control (`FAULT=late-fin`): the order reversed, with a gap, which the tests must catch.
 fn fin_then_shutdown(sock: u64, late: bool) {
     if late {
-        sys::socket_shutdown(sock);
+        sys::socket_shutdown(sock, abi::socket_shutdown_how::WRITE);
         let until = sys::clock_ns() + 2_000_000;
         while sys::clock_ns() < until {}
         let _ = sys::object_signal_peer(sock, 0, pn::bits::FIN);
     } else {
         let _ = sys::object_signal_peer(sock, 0, pn::bits::FIN);
-        sys::socket_shutdown(sock);
+        sys::socket_shutdown(sock, abi::socket_shutdown_how::WRITE);
     }
 }
 
@@ -2180,7 +2180,8 @@ impl Netd {
             let r = sys::port_bind_flags(
                 port,
                 sock,
-                signals::WRITABLE | signals::PEER_CLOSED,
+                // (WRITE_SHUT: the client shut its read side while the stack waited for room: the room never comes, and the wake finds the write refused and discards)
+                signals::WRITABLE | signals::PEER_CLOSED | signals::WRITE_SHUT,
                 k,
                 rt::abi::port_flags::ONESHOT,
             );
@@ -2387,6 +2388,13 @@ impl Netd {
                         self.net.tcp_abort(id);
                         moved = true;
                         break;
+                    }
+                    // the client shut its read side (`shutdown(SHUT_RD)`: the kernel socket's, SC3, OD467): the kernel refuses a write into the end whose peer shut its
+                    // write side, and the bytes that arrive after the shutdown are discarded and the connection goes on, as BSD does (S9-SPEC, the amendment of 2026-12-26
+                    // (eighth), item 2): consumed from the receive buffer (so the window opens and the peer is not stalled), and not reset
+                    Some(Sys::BadState) => {
+                        self.net.tcp_consume(id, n);
+                        moved = true;
                     }
                     _ => {
                         // the client closed its socket end: nobody will read: reset

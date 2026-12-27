@@ -624,6 +624,17 @@ impl Gen {
                     0,
                 ]
             }
+            // (SC3: `how`: WRITE, READ, both, none (refused), or a bit the call does not know)
+            nr::SOCKET_SHUTDOWN => {
+                c.args = [
+                    handle,
+                    [1, 1, 2, 2, 3, 0, 4, 1 << 9][self.below(8) as usize],
+                    0,
+                    0,
+                    0,
+                    0,
+                ]
+            }
             // (T410: a mark of 0 (refused), 1, a few pages, and one past any queue)
             nr::SOCKET_SET_WATERMARK => {
                 c.args = [

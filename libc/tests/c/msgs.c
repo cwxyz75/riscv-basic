@@ -238,6 +238,23 @@ static void shut_rd_test(void) {
     close(sv[1]);
 }
 
+/* SC3 (OD467): what was queued before `shutdown(SHUT_RD)` is read, then the end of the stream; the peer's writes fail with EPIPE. A Linux host's behaviour; the OS keeps it in the kernel
+ * socket (one call: the peer's write side is shut where the reader's end shut its read side). */
+static void shut_rd_drain_test(void) {
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "a third socketpair");
+    CHECK(send(sv[1], "abc", 3, 0) == 3, "three bytes are queued for the end that shuts its read side");
+    CHECK(shutdown(sv[0], SHUT_RD) == 0, "shutdown(SHUT_RD) with bytes queued");
+    char b[8];
+    CHECK(recv(sv[0], b, sizeof b, 0) == 3 && memcmp(b, "abc", 3) == 0, "what was queued is read after SHUT_RD");
+    CHECK(recv(sv[0], b, sizeof b, 0) == 0, "and then the end of the stream");
+    errno = 0;
+    CHECK(send(sv[1], "x", 1, MSG_NOSIGNAL) < 0 && errno == EPIPE, "and the peer's send fails with EPIPE");
+    CHECK(shutdown(sv[0], SHUT_RD) == 0, "a second SHUT_RD changes nothing");
+    close(sv[0]);
+    close(sv[1]);
+}
+
 /* ---- a datagram socket ---- */
 
 /* A socket bound to every address at `port` (the stack's loopback serves a socket bound this way; the peers address it as 127.0.0.1). */
@@ -486,6 +503,34 @@ static void tcp_test(void) {
 #if defined(__linux__) || !defined(STANDALONE)
     outq_test(c, s);
 #endif
+    /* SC3 (OD467): SHUT_RD of a TCP stream: what was queued is read and then the end; the client can still write, and the server's write is not refused */
+    CHECK(send(s, "queued", 6, 0) == 6, "the server queues 6 bytes");
+    msleep(100);
+    CHECK(shutdown(c, SHUT_RD) == 0, "shutdown(SHUT_RD) on the client with bytes queued");
+    CHECK(recv(c, rest, 16, 0) == 6 && memcmp(rest, "queued", 6) == 0, "what was queued is read after SHUT_RD");
+    CHECK(recv(c, rest, 16, 0) == 0, "and then the end of the stream");
+    CHECK(send(c, "back", 4, 0) == 4, "the client can still write");
+    CHECK(recv(s, rest, 4, MSG_WAITALL) == 4 && memcmp(rest, "back", 4) == 0, "and the server reads it");
+    CHECK(send(s, "late", 4, 0) == 4, "the server's write after the client's SHUT_RD is not refused");
+#ifndef STANDALONE
+    /* the stack discards what arrives after SHUT_RD, as BSD does, and keeps the connection (S9-SPEC, the amendment of 2026-12-26 (eighth)): more than the buffers hold goes
+     * through with no stall, the client reads the end and not the discarded bytes, nothing is reset, and the connection still carries what the client writes (Linux queues
+     * the bytes instead: these are the OS's checks) */
+    char big[8192];
+    memset(big, 'z', sizeof big);
+    int sent_all = 1;
+    for (int i = 0; i < 64; i++) {
+        if (send(s, big, sizeof big, 0) != (ssize_t)sizeof big) sent_all = 0;
+    }
+    SILENT(sent_all, "512 KiB sent after the client's SHUT_RD all go through (they are discarded)");
+    msleep(200);
+    SILENT(recv(c, rest, 16, MSG_DONTWAIT) == 0, "the client reads the end, not the discarded bytes");
+    SILENT(send(c, "ping", 4, 0) == 4 && recv(s, rest, 4, MSG_WAITALL) == 4 && memcmp(rest, "ping", 4) == 0, "the connection still carries what the client writes");
+    int soerr = -1;
+    socklen_t soerr_len = sizeof soerr;
+    SILENT(getsockopt(s, SOL_SOCKET, SO_ERROR, &soerr, &soerr_len) == 0 && soerr == 0, "the server's socket has no error: it was not reset");
+    SILENT(send(s, "more", 4, 0) == 4, "and the server can still write");
+#endif
     close(c);
     close(s);
     close(l);
@@ -572,6 +617,7 @@ int msgs_test(int argc, char **argv) {
     close(sv[0]);
     close(sv[1]);
     shut_rd_test();
+    shut_rd_drain_test();
     datagram_test();
     tcp_test();
     printf(failures ? "FAILED: %d\n" : "all ok\n", failures);

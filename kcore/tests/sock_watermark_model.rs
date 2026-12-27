@@ -107,7 +107,13 @@ fn readable_follows_the_mark() {
                     mark[e] = m as usize;
                 }
                 6 if !closed[e] && !shut[e] => {
-                    ipc::socket_shutdown(&mut w.reg.cx(), &w.t, w.h[e]).unwrap();
+                    ipc::socket_shutdown(
+                        &mut w.reg.cx(),
+                        &w.t,
+                        w.h[e],
+                        abi::socket_shutdown_how::WRITE,
+                    )
+                    .unwrap();
                     shut[e] = true;
                 }
                 7 if !closed[e] && rng.next().is_multiple_of(6) => {
@@ -193,7 +199,13 @@ fn the_mark_is_met_by_writes_and_lost_by_reads() {
     // the peer's end of the stream: what is queued is all there will be
     w.write(0, 5).unwrap();
     assert_eq!(w.word(1) & READABLE, 0);
-    ipc::socket_shutdown(&mut w.reg.cx(), &w.t, w.h[0]).unwrap();
+    ipc::socket_shutdown(
+        &mut w.reg.cx(),
+        &w.t,
+        w.h[0],
+        abi::socket_shutdown_how::WRITE,
+    )
+    .unwrap();
     assert_ne!(
         w.word(1) & READABLE,
         0,

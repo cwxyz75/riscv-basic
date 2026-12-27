@@ -3,7 +3,7 @@
  * must print the same; the suite also holds the exit status to 0 (`a_c_program_shares_status_flags_between_processes`).
  *
  *   shareflags run                  a child sets and clears `O_NONBLOCK` on a pipe, a socketpair and an eventfd and the parent sees it, over `fork` and over `posix_spawn`;
- *                                   a child's `shutdown(SHUT_RD)` ends the parent's blocked read; a read that finds bytes makes one system call (the OS's count)
+  *                                   a child's `shutdown(SHUT_RD)` ends the parent's blocked read; a read that finds bytes makes one system call (the OS's count)
  *   shareflags child <fd> <what>    (the program `run` starts: does `what` to `fd`: `set`, `clear` or `shut`) */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -43,12 +43,28 @@ static const char *self_path;
         fflush(stdout);                                                                                               \
     } while (0)
 
+/* a check of the OS alone (a Linux host answers differently): it prints only when it fails */
+#define SILENT(cond, what)                                                                                            \
+    do {                                                                                                              \
+        if (!(cond)) {                                                                                                \
+            printf("FAIL: %s (errno %d)\n", what, errno);                                                             \
+            failures++;                                                                                               \
+            fflush(stdout);                                                                                           \
+        }                                                                                                             \
+    } while (0)
+
 #ifdef STANDALONE
 static unsigned long os_syscalls(void) { return 0; }
+static unsigned long os_sleeps(void) { return 0; }
+static unsigned long os_sleep_objects(void) { return 0; }
 #define COUNTED 1
 #else
 extern unsigned long long __os_syscall_count(void);
+extern unsigned long long __os_sleeps(void);
+extern unsigned long long __os_sleep_objects(void);
 static unsigned long os_syscalls(void) { return (unsigned long)__os_syscall_count(); }
+static unsigned long os_sleeps(void) { return (unsigned long)__os_sleeps(); }
+static unsigned long os_sleep_objects(void) { return (unsigned long)__os_sleep_objects(); }
 #define COUNTED 0
 #endif
 
@@ -162,6 +178,86 @@ static int child_main(int argc, char **argv) {
     return 0;
 }
 
+/* SC3 (OD467): `shutdown(SHUT_WR)` by one holder of a socketpair end is the kernel socket's state, so every holder's next send is `EPIPE`; and (the OS) another holder's `poll(POLLOUT)` of an end
+ * whose queue is full says what a write would now do, fail at once */
+static void other_holders_see_the_shut_halves(void) {
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "a socketpair for SHUT_WR");
+#ifndef STANDALONE
+    /* fill the end's queue: it is not writable now */
+    set_nonblock(sv[0], 1);
+    char junk[4096];
+    memset(junk, 'j', sizeof junk);
+    while (send(sv[0], junk, sizeof junk, 0) > 0) {}
+    set_nonblock(sv[0], 0);
+    struct pollfd full = {.fd = sv[0], .events = POLLOUT};
+    if (poll(&full, 1, 0) != 0) {
+        printf("FAIL: a full queue is not writable (setup)\n");
+        failures++;
+    }
+#endif
+    pid_t k = fork();
+    if (k == 0) _exit(shutdown(sv[0], SHUT_WR) == 0 ? 0 : 1);
+    int st = 0;
+    waitpid(k, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "a child shuts the write half");
+    errno = 0;
+    CHECK(send(sv[0], "x", 1, MSG_NOSIGNAL) < 0 && errno == EPIPE, "the parent's send is EPIPE: the shut half is the socket's, not the child's");
+#ifndef STANDALONE
+    struct pollfd po = {.fd = sv[0], .events = POLLOUT};
+    SILENT(poll(&po, 1, 0) == 1 && (po.revents & POLLOUT), "poll(POLLOUT) of another holder reports the write that now fails, though the queue is full");
+#endif
+    close(sv[0]);
+    close(sv[1]);
+}
+
+/* SC3 (OD467): a shutter killed at any point leaves nothing half done. A child shuts the read half of ends one after the other and is killed after it has done some; whichever end the parent
+ * finds at its end of stream, its peer's send fails with EPIPE (one act, in the socket: the old two writes, a flag and a bit on the peer, could be cut between them) */
+static void a_shutter_that_is_killed_leaves_no_half_done_shutdown(void) {
+    enum { PAIRS = 40, ROUNDS = 40 };
+    int bad = 0, seen = 0;
+    for (int round = 0; round < ROUNDS; round++) {
+        int sv[PAIRS][2], sync[2];
+        int ok = pipe(sync) == 0;
+        for (int i = 0; i < PAIRS && ok; i++) ok = socketpair(AF_UNIX, SOCK_STREAM, 0, sv[i]) == 0;
+        if (!ok) {
+            bad++;
+            break;
+        }
+        pid_t k = fork();
+        if (k == 0) {
+            for (int i = 0; i < PAIRS; i++) {
+                shutdown(sv[i][0], SHUT_RD);
+                if (write(sync[1], "s", 1) < 0) _exit(2);
+            }
+            _exit(0);
+        }
+        /* the child is killed after it has told of a few shutdowns, while it is making the next */
+        int told = 1 + (round * 7) % 30;
+        char b;
+        for (int i = 0; i < told; i++) {
+            if (read(sync[0], &b, 1) < 0) break;
+        }
+        kill(k, SIGKILL);
+        int st = 0;
+        waitpid(k, &st, 0);
+        for (int i = 0; i < PAIRS; i++) {
+            if (recv(sv[i][0], &b, 1, MSG_DONTWAIT) == 0) {
+                seen++;
+                errno = 0;
+                if (!(send(sv[i][1], "x", 1, MSG_NOSIGNAL | MSG_DONTWAIT) < 0 && errno == EPIPE)) bad++;
+            }
+        }
+        for (int i = 0; i < PAIRS; i++) {
+            close(sv[i][0]);
+            close(sv[i][1]);
+        }
+        close(sync[0]);
+        close(sync[1]);
+    }
+    CHECK(bad == 0 && seen > 0, "a shutter killed at any point leaves the peer's write failing wherever the reader sees the end");
+}
+
 static int run_test(void) {
     int p[2], sv[2];
     char c;
@@ -228,9 +324,12 @@ static int run_test(void) {
     /* SHUT_RD in the other process ends a blocked read: the child shuts once the parent's alarm (which runs inside the blocked call) has told it to */
     pid_t k = shut_when_told(sv[0]);
     alarm(1);
+    unsigned long sleeps0 = os_sleeps(), objects0 = os_sleep_objects();
     ssize_t r = read(sv[0], &c, 1);
+    unsigned long sleeps = os_sleeps() - sleeps0, objects = os_sleep_objects() - objects0;
     waited();
     CHECK(r == 0, "a child's shutdown(SHUT_RD) ends the parent's blocked read with 0");
+    CHECK(COUNTED || (sleeps >= 1 && objects == sleeps), "the blocked read of a shared socketpair end sleeps on one object (SC3: the end's own signals, no flag's event)");
     int st;
     waitpid(k, &st, 0);
     CHECK(read(sv[0], &c, 1) == 0, "and the end stays");
@@ -274,6 +373,9 @@ static int run_test(void) {
     close(sv[0]);
     close(sv[1]);
 #endif
+
+    other_holders_see_the_shut_halves();
+    a_shutter_that_is_killed_leaves_no_half_done_shutdown();
 
     printf(failures ? "FAILED\n" : "done\n");
     return failures ? 1 : 0;
