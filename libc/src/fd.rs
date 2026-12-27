@@ -200,6 +200,7 @@ impl Stream {
             always: sockshim::events(self.kind, 0, local),
             watch,
             marks,
+            recheck: None,
         }
     }
 }

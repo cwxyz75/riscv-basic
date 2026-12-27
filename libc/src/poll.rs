@@ -94,6 +94,9 @@ pub struct Look {
     /// READABLE or WRITABLE that these have not moved since the registration last told it is the end of a read's or a write's own claim (IPK2: READABLE is down while a
     /// read holds bytes out and rises at its commit), which is no new event, as Linux's is none.
     pub marks: Option<(u64, u64)>,
+    /// Asked **after** the bindings are made: `true` when the object has changed since the look in a way no binding made now would say (a level binding on a bit that an even number of
+    /// flips left as it was, OQ7): the look is made again.
+    pub recheck: Option<alloc::boxed::Box<dyn Fn() -> bool>>,
 }
 
 /// What a look of one registration found: what is true, whether a binding made by it will say so, and the stream's [`Look::marks`].
@@ -275,6 +278,10 @@ impl State {
     /// and whether a binding was made whose signal is already up (the port will say so); `None` if it is not armed or its
     /// descriptor is gone (then so is it).
     fn refresh(&mut self, port: u64, id: Id) -> Result<Option<Seen>, c_int> {
+        self.refresh_n(port, id, 0)
+    }
+
+    fn refresh_n(&mut self, port: u64, id: Id, again: u8) -> Result<Option<Seen>, c_int> {
         let Some(reg) = self.regs.get(&id) else {
             return Ok(None);
         };
@@ -316,6 +323,10 @@ impl State {
             } else {
                 self.always.remove(&id);
             }
+        }
+        // (a change that no binding just made can say: the look is made again, a few times at most)
+        if again < 4 && look.recheck.as_ref().is_some_and(|f| f()) {
+            return self.refresh_n(port, id, again + 1);
         }
         Ok(Some((look.now, up, look.marks)))
     }

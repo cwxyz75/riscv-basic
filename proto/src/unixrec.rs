@@ -27,6 +27,8 @@
 //! older consistent version); one that dies after it has changed the record and the flip is the server's, so no poller is left asleep on a change that happened. Nothing a holder does
 //! after `Commit` is part of it.
 //!
+//! **Trust.** The maker chooses the server's end of `R` (`Make` refuses one that is not a channel end with READ, WRITE and SIGNAL_PEER, a peer and an empty queue). A maker that kept a duplicate of that end can write into `R`'s queue (forge states, queue a message no walk can pass) and read what holders send the server, **for its own record only**: the holders of one description trust each other as the holders of a Linux open file description do. The queue is charged to the maker's job, which a holder in another job can fill by never taking old states out (the maker's other IPC then answers `QUOTA`). **A wait on the change bit is armed before the state is looked at** (an EDGE binding: every commit after it is kept), never a level taken after the look, which an even number of commits would leave as it was.
+//!
 //! **A state is an opaque body and up to three handles.** The server reads neither (the library's `unix.rs` makes them and reads them back); it keeps a version, which a
 //! `Commit` raises by one.
 //!

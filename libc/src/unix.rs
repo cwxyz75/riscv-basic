@@ -252,8 +252,9 @@ impl UnixObj {
         self.give_record()?;
         if !had && self.rec.load(Ordering::SeqCst) != 0 {
             // (a poll or a receive that is waiting for a change began before the record was made, so it is bound to nothing of it: it is told to look again, and binds `R`. The
-            // "bound" bit is a bind's alone, a latch: this is the "moved" flip, which no earlier one has used up)
-            self.flags.ring_moved();
+            // threads of this process hear it by the reactor's count, which a waiter reads before it looks and a change after it was made always moves: no bit, no latch, nothing
+            // to be flipped back by a second ringer. The description's "bound" bit is a bind's alone)
+            crate::reactor::changed();
             self.changed();
         }
         Ok(())
@@ -381,15 +382,35 @@ impl UnixObj {
         ))
     }
 
+    /// The watch of the record's change bit for one wait: an **edge** binding on a port of its own (made before the state is looked at, so every commit after it is a packet that stays
+    /// until the wait takes it, and one made before it is in the state the look finds). The port is the wait's item (READABLE) and goes with the guard. `None` for a description with
+    /// no record, or when there is no room for a port (the caller then binds the bit as a level).
+    fn arm_change(&self) -> Option<ChangeArm> {
+        let (r, bit) = self.change_binding()?;
+        let p = rt::sys::port_create();
+        if p.status != 0 {
+            return None;
+        }
+        let port = p.a1 as u64;
+        if rt::sys::port_bind_flags(port, r, bit, 1, rt::abi::port_flags::EDGE).status != 0 {
+            rt::sys::handle_close(port);
+            return None;
+        }
+        Some(ChangeArm { port })
+    }
+
     fn refresh(&self) {
         let r = self.rec.load(Ordering::SeqCst);
         // (the state is read from the queue of `R`, with no call to the service; a service that is gone leaves the copy as it is: nothing is invented)
         // (from the serial of the newest message this copy has seen: nothing parked since is `None`, and costs one call that makes no handle)
+        // (**the cursor moves after the state is installed, never before**: a thread that finds the cursor past a message must find its state in the copy, or it would sleep on a change it
+        // has not looked at. `install` and `adopt_names` store it with `rec_ver`, under the copy's lock)
         if let Ok(Some(f)) = unixrec::fetch_after(r, self.rec_serial.load(Ordering::SeqCst)) {
-            self.rec_serial.fetch_max(f.serial, Ordering::SeqCst);
             if f.ver > self.rec_ver.load(Ordering::SeqCst) {
                 self.install(f);
             } else {
+                // (`rec_ver` is stored after an install is done: a copy at this version has it)
+                self.rec_serial.fetch_max(f.serial, Ordering::SeqCst);
                 for &h in &f.handles {
                     rt::sys::handle_close(h);
                 }
@@ -438,6 +459,7 @@ impl UnixObj {
         }
         let mut g = self.st.lock();
         if f.ver <= self.rec_ver.load(Ordering::SeqCst) {
+            self.rec_serial.fetch_max(f.serial, Ordering::SeqCst);
             drop(g);
             return close_all(&f.handles);
         }
@@ -496,6 +518,7 @@ impl UnixObj {
             g.state = new;
         }
         self.rec_ver.store(f.ver, Ordering::SeqCst);
+        self.rec_serial.fetch_max(f.serial, Ordering::SeqCst);
         drop(g);
         self.changed();
     }
@@ -507,6 +530,7 @@ impl UnixObj {
         }
         let mut g = self.st.lock();
         if f.ver <= self.rec_ver.load(Ordering::SeqCst) {
+            self.rec_serial.fetch_max(f.serial, Ordering::SeqCst);
             return;
         }
         match &mut g.state {
@@ -519,6 +543,7 @@ impl UnixObj {
             State::Fresh => {}
         }
         self.rec_ver.store(f.ver, Ordering::SeqCst);
+        self.rec_serial.fetch_max(f.serial, Ordering::SeqCst);
         drop(g);
         self.changed();
     }
@@ -619,7 +644,6 @@ impl UnixObj {
             },
         );
         let base = unixshim::record::decode(&f.body);
-        self.rec_serial.fetch_max(f.serial, Ordering::SeqCst);
         if f.ver > self.rec_ver.load(Ordering::SeqCst) {
             self.install(f);
         } else {
@@ -642,7 +666,7 @@ impl UnixObj {
             // (kept open, not used again by a call that begins: a thread that has the number is using the handle still)
             self.rec_old.store(r, Ordering::SeqCst);
             // (a receive that waits for a name was bound to `R`'s change bit, which no commit will raise now: it is told to look again, and binds the event's bits alone)
-            self.flags.ring_moved();
+            crate::reactor::changed();
             self.changed();
         }
     }
@@ -795,6 +819,17 @@ pub extern "C" fn __os_unix_record_queue(fd: c_int) -> core::ffi::c_long {
 }
 
 pub type UnixRef = Arc<UnixObj>;
+
+/// The port of one wait's edge binding on a record's change bit ([`UnixObj::arm_change`]).
+struct ChangeArm {
+    port: u64,
+}
+
+impl Drop for ChangeArm {
+    fn drop(&mut self) {
+        rt::sys::handle_close(self.port);
+    }
+}
 
 /// What `give_record` passes up for a program with no record service (not an errno).
 const UNAVAILABLE: c_int = -0x756e;
@@ -2116,17 +2151,29 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
             if let Err(e) = u.share() {
                 return failn(e);
             }
-            // (the bindings are made before the state is looked at again: a bind between the two rings a bit that is down at this look, and is heard. The record's change bit is
-            // `unixd`'s, flipped in the commit of a bind by any holder; the event's "bound" bit is a bind's in a description with no record)
+            // (what can end the wait is armed before the state is looked at again: the reactor's count of changes (a record that came or went, in this process) is read first, and the
+            // record's change bit is bound **edge-triggered on a port of the wait's own**, which keeps every commit after it was made, so a number of commits that leaves the bit as it
+            // was is heard all the same. The event's "bound" bit is a bind's in a description with no record)
+            let seen = crate::reactor::changes();
+            let arm = u.arm_change();
             let Some(b) = u.flags.gate().shut_rd_or_bound_binding() else {
                 return failn(EMFILE);
             };
             let mut items = alloc::vec![b];
-            items.extend(u.change_binding());
+            match &arm {
+                Some(a) => items.push((a.port, sig::READABLE)),
+                None => items.extend(u.change_binding()),
+            }
             if !u.state().is_unbound() {
                 continue;
             }
-            let waited = wait_items(&items, deadline, ms);
+            let waited = match crate::sig::wait_any_since(seen, &items, deadline, ms == 0) {
+                crate::sig::Wait::Ready(_) => Ok(()),
+                crate::sig::Wait::Timeout => Err(EAGAIN),
+                crate::sig::Wait::Interrupted => Err(EINTR),
+                crate::sig::Wait::NoRoom => Err(ENOMEM),
+            };
+            drop(arm);
             NAME_WAKES.fetch_add(1, Ordering::SeqCst);
             if let Err(e) = waited {
                 return failn(e);
@@ -2365,6 +2412,8 @@ pub fn look(u: &UnixObj, want: i16, edge: bool) -> Result<Look, c_int> {
     } else {
         None
     };
+    // (the cursor is read before the state is looked at, which refreshes the copy and moves it: a message that the look itself saw is then "newer" once, and the look is made again)
+    let cursor = u.rec_serial.load(Ordering::SeqCst);
     let st = u.state();
     let local = Local {
         shut_rd: u.flags.get(SHUT_RD),
@@ -2372,6 +2421,12 @@ pub fn look(u: &UnixObj, want: i16, edge: bool) -> Result<Look, c_int> {
         ..Local::default()
     };
     let changed = changed.filter(|_| st.is_provisional(u.ty));
+    // (the binding on `R`'s change bit is made by the caller **after** this look: a bit that an even number of commits left as it was says nothing, so the caller asks again, after its
+    // bindings, whether a message came past what this copy had: the queue's serials only rise)
+    let recheck: Option<alloc::boxed::Box<dyn Fn() -> bool>> = changed.map(|(r, _)| {
+        alloc::boxed::Box::new(move || unixrec::has_newer(r, cursor))
+            as alloc::boxed::Box<dyn Fn() -> bool>
+    });
     match st {
         State::Stream(e) => Ok(e.s.look(want, edge)),
         State::Fresh | State::Bound { .. } => {
@@ -2389,6 +2444,7 @@ pub fn look(u: &UnixObj, want: i16, edge: bool) -> Result<Look, c_int> {
                     .into_iter()
                     .collect(),
                 marks: None,
+                recheck,
             })
         }
         State::Listening { rd, .. } => {
@@ -2402,6 +2458,7 @@ pub fn look(u: &UnixObj, want: i16, edge: bool) -> Result<Look, c_int> {
                     mask: rxm
                 }],
                 marks: None,
+                recheck,
             })
         }
         State::Msg(m) => {
@@ -2450,6 +2507,7 @@ pub fn look(u: &UnixObj, want: i16, edge: bool) -> Result<Look, c_int> {
                 always: unixshim::events(MsgKind::Message, 0, has_tx.then_some(0), local),
                 watch,
                 marks: None,
+                recheck,
             })
         }
     }

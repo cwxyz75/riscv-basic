@@ -67056,6 +67056,44 @@ fn unixd_keeps_a_record_and_hands_its_claim_in_turn() -> Outcome {
 fn unixd_keeps_handles_and_refuses_what_is_not_theirs() -> Outcome {
     use proto::unixrec as pu;
     let (_view, procs, conn) = start_unixd()?;
+    // what a maker may not hand the server as its end of `R`: an end that cannot be written or cannot signal its peer, an end with something queued already, and an event
+    let req = pu::encode_make(90, 0, b"x").map_err(|_| msg_at(line!()))?;
+    let (_keep, theirs) = channel()?;
+    let weak = ok(
+        sys::handle_duplicate(theirs, Rights::READ.0 | Rights::DUPLICATE.0),
+        "an end without WRITE and SIGNAL_PEER",
+    )?
+    .a1 as u64;
+    sys::handle_close(theirs);
+    ensure_eq!(
+        unixd_call(conn, &req, &[weak])?.0,
+        pu::status::BAD_REQUEST,
+        "an end that cannot be written is refused"
+    );
+    let (r_queued, theirs) = channel()?;
+    ensure_eq!(
+        st(sys::channel_write(
+            r_queued,
+            b"x".as_ptr(),
+            1,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "a message for the server's end"
+    );
+    ensure_eq!(
+        unixd_call(conn, &req, &[theirs])?.0,
+        pu::status::BAD_REQUEST,
+        "an end with a message queued already is refused"
+    );
+    let ev = event()?;
+    ensure_eq!(
+        unixd_call(conn, &req, &[ev])?.0,
+        pu::status::BAD_REQUEST,
+        "an event is no end of a record's channel"
+    );
+    ensure_eq!(unixd_counts(conn)?, (0, 0, 0), "none of them made a record");
     let (c1, c1_peer) = channel()?;
     let k1 = koid(c1);
     let (code, r) = unixd_make(conn, 1, b"h1", &[c1])?;

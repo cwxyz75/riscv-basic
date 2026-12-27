@@ -25,13 +25,6 @@ pub use waitcore::shared::{NONBLOCK, SHUT_RD, SHUT_WR};
 const AUX_BOUND: u32 = 8;
 /// [`AUX_BOUND`] as the event's signal bit.
 pub const BOUND_BIT: u32 = bit(AUX_BOUND);
-/// The event's two bits for "the description's record came or went" (`cross` made one, or a failed service detached it): **exactly one is up** once either has happened, and each
-/// event flips them, as `unixd` flips the change bits of a record's channel. A waiter binds the one that is down, so that a flip after its read is a bit that rises after the
-/// binding. Unlike [`BOUND_BIT`] they are no latch: a receive that waits for a name hears every one of them, however many came before it. Not in `shared::ALL`.
-const AUX_MOVED_A: u32 = 16;
-const AUX_MOVED_B: u32 = 32;
-pub const MOVED_A: u32 = bit(AUX_MOVED_A);
-pub const MOVED_B: u32 = bit(AUX_MOVED_B);
 
 /// The event's bit for a flag.
 const fn bit(flag: u32) -> u32 {
@@ -164,19 +157,6 @@ impl Shared {
         }
     }
 
-    /// Say that the description's record came or went: flip the two "moved" bits of the description event, if it has one (a waiter in this process makes the event before it looks
-    /// again, so a description with none has no waiter that began before). Never the "bound" bit, which is a bind's alone.
-    pub fn ring_moved(&self) {
-        if let Some(ev) = self.event() {
-            let up = sys::object_signals(ev).a1 as u32;
-            if up & MOVED_A != 0 {
-                sys::object_signal(ev, MOVED_A, MOVED_B);
-            } else {
-                sys::object_signal(ev, MOVED_B, MOVED_A);
-            }
-        }
-    }
-
     /// Raise the "bound" bit of the description event, if it has one (a description that was never shared has no waiter in another process, and a waiter in this one makes the event before it looks again).
     pub fn ring_bound(&self) {
         if let Some(ev) = self.event() {
@@ -281,18 +261,14 @@ impl Gate {
         (self.ev == 0).then_some(self.local | if self.dontwait { NONBLOCK } else { 0 })
     }
 
-    /// The binding that ends the sleep of a receive that waits for a name: `SHUT_RD`, the "bound" bit or the "moved" bit that is down (the record came or went), if the description is shared. The bit is a latch: once a bind has rung it, a
+    /// The binding that ends the sleep of a receive that waits for a name: `SHUT_RD` or the "bound" bit, if the description is shared. The bit is a latch: once a bind has rung it, a
     /// level on it is up for good, and a receive that still finds the socket unbound (a bind it cannot learn of: no record service) would spin on it, so it waits for `SHUT_RD` alone.
     pub fn shut_rd_or_bound_binding(&self) -> Option<(u64, u32)> {
         if self.ev == 0 {
             return None;
         }
-        let sig = sys::object_signals(self.ev).a1 as u32;
-        let moved = if sig & MOVED_A != 0 { MOVED_B } else { MOVED_A };
-        Some((
-            self.ev,
-            bit(SHUT_RD) | moved | if sig & BOUND_BIT != 0 { 0 } else { BOUND_BIT },
-        ))
+        let up = sys::object_signals(self.ev).a1 as u32 & BOUND_BIT != 0;
+        Some((self.ev, bit(SHUT_RD) | if up { 0 } else { BOUND_BIT }))
     }
 
     /// The binding that ends a read's sleep when `SHUT_RD` is made: the event and the signal, if the description is shared.

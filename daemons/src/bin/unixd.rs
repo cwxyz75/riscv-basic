@@ -15,6 +15,12 @@
 //! * **A commit is the server's one act**: park the new message, raise the version, flip `R`'s change bit, answer, end the claim. A committer that dies before the server reads the
 //!   `Commit` changed nothing; one that dies after it has changed the record, and the flip was not its step.
 //!
+//! * **Trust.** The maker of a record chooses the server's end of `R` (`Make` checks it is a channel end with READ, WRITE and SIGNAL_PEER, a peer, and nothing queued, and refuses
+//!   otherwise). A maker that kept a duplicate of that end can write into `R`'s queue (forge states, queue a message that no walk can pass, or a call request with handles), and read what
+//!   holders send the server (their claims' ends). **That is the maker's own record's trouble**, and the holders of one description trust each other as the holders of one open file
+//!   description do on Linux (it is theirs to change); no other record and no other job is touched, and the cost of a parked state is the maker's quota (a holder in another job can
+//!   fill the maker job's whole IPC-byte allowance by never taking old states out: the maker's other calls then answer QUOTA, as a memory cgroup charges the creator of a socket).
+//!
 //! Handles: `ServiceRegistry` (a connection with PUBLISH, to publish `unix`).
 #![no_std]
 #![no_main]
@@ -47,8 +53,10 @@ const ROOT: Limits = Limits {
     file_bytes: u32::MAX,
 };
 
-/// What a record costs (its slot and its connection's state), charged as held bytes.
-const RECORD_COST: u32 = 128;
+/// What a record costs, charged as held bytes: its slot in the table (`Slot`, with the `Rec` in it, and the room a claim's line and list start with is the claims' own, each a
+/// connection of the account). The connection `R` itself and every claim are charged by the core as connections, and the account's connection limit (`CLIENT.conns`) binds first: a
+/// record costs no more than this slot and its connection, whatever the holders do.
+const RECORD_COST: u32 = core::mem::size_of::<Slot>().next_multiple_of(16) as u32;
 
 /// The claims one record may have at once (held and waiting): the holders of one description are a few threads of a few processes. A hostile holder can make a record's other
 /// holders wait for its claim, and no more than this many connections of the maker's account.
@@ -98,6 +106,19 @@ struct Slot {
 struct Unixd {
     core: Core<Conn>,
     recs: FVec<Slot>,
+}
+
+/// Whether `h` is a channel end the server can serve as a record's: READ, WRITE and SIGNAL_PEER, a peer, and an empty inbound queue.
+fn usable_end(h: u64) -> bool {
+    use rt::abi::rights::Rights;
+    let need = (Rights::READ.0 | Rights::WRITE.0 | Rights::SIGNAL_PEER.0) as u64;
+    let Ok(b) = sys::handle_basic(h) else {
+        return false;
+    };
+    b.kind == rt::abi::info::kind::CHANNEL
+        && b.rights & need == need
+        && b.peer_koid != 0
+        && sys::channel_record(h).is_ok_and(|i| i.queued_messages == 0)
 }
 
 impl Unixd {
@@ -168,6 +189,13 @@ impl Unixd {
             close(hs);
             return;
         };
+        // (the end is the maker's to choose, so it is looked at: a channel end that this server may read, write and signal the peer of (a doorbell nobody could hear, or a state that
+        // cannot be parked, is no record), that has a peer, and that has nothing queued for the server already. What a maker who kept a duplicate of this end can do is the
+        // maker's own record's trouble: see the module's notes on trust)
+        if !usable_end(hs[n]) {
+            close(hs);
+            return self.refuse(rq, txid, pu::status::BAD_REQUEST);
+        }
         let charged = RECORD_COST;
         if self.core.accounts().charge_held(account, charged).is_err() {
             close(hs);
@@ -197,6 +225,8 @@ impl Unixd {
                 self.core.release_held(account, charged);
                 let st = match e {
                     svc::Refuse::Quota => pu::status::QUOTA,
+                    // (a handle that cannot be served, or the other end of one that is: the maker's mistake or doing)
+                    svc::Refuse::Invalid => pu::status::BAD_REQUEST,
                     _ => pu::status::NO_MEMORY,
                 };
                 return self.refuse(rq, txid, st);
@@ -429,6 +459,7 @@ impl Service for Unixd {
             }
             return;
         }
+        let on_record = matches!(self.core.conn(key), Some(Conn::Record { .. }));
         let (txid, r) = match pu::decode_request(msg) {
             Ok(x) => x,
             Err(Some(t)) => {
@@ -436,6 +467,14 @@ impl Service for Unixd {
                     sys::handle_close(h);
                 }
                 return self.refuse(rq, t, pu::status::BAD_REQUEST);
+            }
+            // (a malformed call on `R` is refused, not a violation: a violation ends the server's end of `R`, and with it the record of every other holder; the caller is answered, with no
+            // transaction number it could be matched by)
+            Err(None) if on_record => {
+                for &h in hs {
+                    sys::handle_close(h);
+                }
+                return self.refuse(rq, 0, pu::status::BAD_REQUEST);
             }
             Err(None) => {
                 for &h in hs {

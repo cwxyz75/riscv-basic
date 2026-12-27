@@ -179,6 +179,10 @@ pub(crate) fn make(body: &[u8], handles: &[u64]) -> Result<u64, Error> {
             return Err(e);
         }
     };
+    if handles.len() > pu::MAX_HANDLES {
+        close(handles);
+        return Err(Error::Errno(22));
+    }
     let Ok(req) = pu::encode_make(txid(), handles.len(), body) else {
         close(handles);
         return Err(Error::Errno(12));
@@ -190,7 +194,7 @@ pub(crate) fn make(body: &[u8], handles: &[u64]) -> Result<u64, Error> {
     }
     let (r, theirs) = (c.a1 as u64, c.a2 as u64);
     let mut sent = [0u64; pu::MAX_HANDLES + 1];
-    let n = handles.len().min(pu::MAX_HANDLES);
+    let n = handles.len();
     sent[..n].copy_from_slice(&handles[..n]);
     sent[n] = theirs;
     let st = match call(ch, &req, &sent[..n + 1]) {
@@ -306,6 +310,27 @@ pub(crate) fn fetch_after(r: u64, after: u64) -> Result<Option<Fetched>, Error> 
 /// The whole queue's newest state (a walk from the start).
 pub(crate) fn fetch(r: u64) -> Result<Fetched, Error> {
     fetch_after(r, 0).and_then(|f| f.ok_or(Error::Errno(5)))
+}
+
+/// Whether `R`'s queue holds a message past serial `after` (a copy that has looked at the newest serial `after` asks: one call, and no handle kept). The queue's serials only rise.
+pub(crate) fn has_newer(r: u64, after: u64) -> bool {
+    let mut buf = [0u8; pu::PARKED_MAX];
+    let mut hs = [0u64; pu::MAX_HANDLES];
+    let from = after.wrapping_add(u64::from(after != 0));
+    let ret = sys::channel_peek_dup_from(
+        r,
+        buf.as_mut_ptr(),
+        buf.len(),
+        hs.as_mut_ptr(),
+        hs.len(),
+        from,
+    );
+    if ret.status() == Some(Status::Ok) {
+        close_all(&hs[..(ret.a2 & 0xff).min(hs.len())]);
+        true
+    } else {
+        false
+    }
 }
 
 fn close_all(hs: &[u64]) {

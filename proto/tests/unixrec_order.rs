@@ -29,6 +29,9 @@ struct Cfg {
     flip: Flip,
 }
 
+/// The walks the library makes before it gives up (`libc::unixrec::WALKS`).
+const WALKS: u32 = 4;
+
 const GOOD: Cfg = Cfg {
     trim: trim_takes,
     skip_gone: true,
@@ -105,6 +108,8 @@ struct State {
     rd: Rd,
     start_ver: u64,
     last: Option<u64>,
+    /// The last message the walk looked at was one it could not use (its handle was gone).
+    bad_last: bool,
     from: u64,
     attempts: u32,
     result: Option<Result<u64, String>>,
@@ -174,6 +179,7 @@ fn step_reader(s: &mut State, c: Cfg) {
             }
             s.attempts += 1;
             s.last = None;
+            s.bad_last = false;
             s.rd = Rd::Select { from: 0 };
         }
         Rd::Select { from } => match s.w.queue.iter().find(|m| m.serial >= from) {
@@ -183,13 +189,14 @@ fn step_reader(s: &mut State, c: Cfg) {
                     ver: m.ver,
                 }
             }
+            // (the end of the walk: a last message that could not be used is not the answer, the whole walk is made again, as the library's does; its older message may be stale)
             None => match s.last {
-                Some(v) => {
+                Some(v) if !s.bad_last => {
                     s.result = Some(Ok(v));
                     s.rd = Rd::Done;
                 }
-                None if s.attempts < 3 => s.rd = Rd::Begin,
-                None => {
+                _ if s.attempts < WALKS => s.rd = Rd::Begin,
+                _ => {
                     s.result = Some(Err("no usable message".into()));
                     s.rd = Rd::Done;
                 }
@@ -259,6 +266,7 @@ fn explore(c: Cfg, leftover: bool, kills: [usize; 2]) -> Result<usize, String> {
         rd: Rd::Begin,
         start_ver: 0,
         last: None,
+        bad_last: false,
         from: 0,
         attempts: 0,
         result: None,
@@ -339,7 +347,11 @@ fn control_a_trim_that_takes_the_claims_own_version_loses_the_newest_state() {
         trim: |front, claim| front <= claim,
         ..GOOD
     };
-    assert!(all(bad).is_err());
+    let e = all(bad).unwrap_err();
+    assert!(
+        e.contains("is not last") || e.contains("the reader got"),
+        "{e}"
+    );
 }
 
 #[test]
@@ -358,7 +370,8 @@ fn control_a_reader_of_the_front_message_reads_an_older_state() {
         reader_front: true,
         ..GOOD
     };
-    assert!(all(bad).is_err());
+    let e = all(bad).unwrap_err();
+    assert!(e.contains("the reader got"), "{e}");
 }
 
 #[test]
@@ -369,4 +382,146 @@ fn control_a_flip_that_is_the_holders_step_leaves_a_watcher_asleep() {
     };
     let e = all(bad).unwrap_err();
     assert!(e.contains("not woken"), "{e}");
+}
+
+// ---------------------------------------------------------------------------------------------------------------- the copy's cursor
+//
+// Two threads of one process refresh the same copy of a description (`UnixObj::refresh`): each peeks the queue from the serial above the **copy's cursor** (a call that finds nothing
+// is "unchanged"), and installs what it found (the copy's version, and with it the cursor). A commit has been made that the copy has not seen. The property: when a thread's refresh
+// is over, **the copy shows the commit** (a thread that finds the queue unchanged and goes to sleep on the change bit must not be asleep on a state it has not looked at). The cursor
+// that moves **after** the install keeps it; one that moves at the peek lets the second thread see "unchanged" while the first has installed nothing.
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Copy2 {
+    ver: u64,
+    cursor: u64,
+    // per thread: 0 peek, 1 install (with what it found), 2 done
+    pc: [u8; 2],
+    found: [Option<(u64, u64)>; 2],
+    ended_stale: bool,
+}
+
+fn explore_copy(cursor_early: bool) -> Result<usize, String> {
+    // the queue: serial 1 is version 1 (what the copy has), serial 2 is version 2 (the commit)
+    let queue = [(1u64, 1u64), (2, 2)];
+    let init = Copy2 {
+        ver: 1,
+        cursor: 1,
+        pc: [0, 0],
+        found: [None, None],
+        ended_stale: false,
+    };
+    let mut seen: HashSet<Copy2> = HashSet::new();
+    let mut stack = vec![init];
+    while let Some(s) = stack.pop() {
+        if !seen.insert(s.clone()) {
+            continue;
+        }
+        if s.ended_stale {
+            return Err("a refresh ended with the copy older than the commit".into());
+        }
+        for t in 0..2 {
+            let mut n = s.clone();
+            match s.pc[t] {
+                0 => {
+                    n.found[t] = queue.iter().rev().find(|m| m.0 > s.cursor).copied();
+                    if cursor_early {
+                        if let Some(m) = n.found[t] {
+                            n.cursor = n.cursor.max(m.0);
+                        }
+                    }
+                    if n.found[t].is_some() {
+                        n.pc[t] = 1;
+                    } else {
+                        n.pc[t] = 2;
+                        // (unchanged: the thread is done; the copy must show the commit)
+                        n.ended_stale = n.ver < 2;
+                    }
+                }
+                1 => {
+                    let (serial, ver) = n.found[t].unwrap_or((0, 0));
+                    n.ver = n.ver.max(ver);
+                    n.cursor = n.cursor.max(serial);
+                    n.pc[t] = 2;
+                }
+                _ => continue,
+            }
+            stack.push(n);
+        }
+    }
+    Ok(seen.len())
+}
+
+#[test]
+fn a_cursor_that_moves_with_the_install_leaves_no_refresh_on_a_stale_copy() {
+    assert!(explore_copy(false).unwrap() > 5);
+}
+
+#[test]
+fn control_a_cursor_that_moves_at_the_peek_lets_a_second_thread_sleep_on_a_stale_copy() {
+    let e = explore_copy(true).unwrap_err();
+    assert!(e.contains("older than the commit"), "{e}");
+}
+
+// ---------------------------------------------------------------------------------------------------------------- the change bits and the wait
+//
+// `unixd` flips two bits: commit number k raises bit A when k is odd and bit B when k is even (and lowers the other). A watcher reads which is down (`c0` commits so far), looks at
+// the state (`c2` commits so far), and sleeps. **Level** (the first design): it registers on the bit it chose, after its look, at `c3` commits: the wait ends iff that bit is up then,
+// so an even number of commits between its read and its registration leaves it asleep on a change it never saw. **Armed** (the design): it arms an edge binding on the bit it chose
+// *before* it looks (at `c1` commits): a bit that is set then is reported once, and so is every commit that raises it after; the sleep ends iff a report is pending. Whatever the
+// counts of commits in each window, a commit after the look ends the wait in the armed design, and some count in the level design does not.
+
+fn bit_up(commits: u32, bit: u32) -> bool {
+    // bit 0 is A (up after an odd number of commits), bit 1 is B (up after an even, non-zero number)
+    if bit == 0 {
+        !commits.is_multiple_of(2)
+    } else {
+        commits != 0 && commits.is_multiple_of(2)
+    }
+}
+
+/// `Err` with the schedule when a commit after the look leaves the watcher asleep.
+fn watcher_sleeps_through(armed: bool) -> Result<u32, String> {
+    let mut schedules = 0;
+    for c0 in 0..3u32 {
+        for w1 in 0..5u32 {
+            for w2 in 0..5u32 {
+                for w3 in 0..5u32 {
+                    let (c1, c2, c3) = (c0 + w1, c0 + w1 + w2, c0 + w1 + w2 + w3);
+                    // (the bit that is down at the read)
+                    let chosen = if bit_up(c0, 0) { 1 } else { 0 };
+                    let wakes = if armed {
+                        // armed at c1: a set bit reports once; each later commit that raises it reports
+                        let mut pending = bit_up(c1, chosen);
+                        for k in c1 + 1..=c3 {
+                            pending |= bit_up(k, chosen);
+                        }
+                        pending
+                    } else {
+                        bit_up(c3, chosen)
+                    };
+                    schedules += 1;
+                    // (a commit after the look: it must end the sleep; a commit before it was seen by the look)
+                    if c3 > c2 && !wakes {
+                        return Err(format!(
+                            "read at {c0}, armed at {c1}, looked at {c2}, asleep at {c3}: the watcher sleeps through {} commits",
+                            c3 - c2
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(schedules)
+}
+
+#[test]
+fn a_binding_armed_before_the_look_is_woken_by_every_commit_after_it() {
+    assert!(watcher_sleeps_through(true).unwrap() > 100);
+}
+
+#[test]
+fn control_a_level_binding_made_after_the_look_sleeps_through_an_even_number_of_commits() {
+    let e = watcher_sleeps_through(false).unwrap_err();
+    assert!(e.contains("sleeps through"), "{e}");
 }
