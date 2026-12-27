@@ -7525,7 +7525,7 @@ pub fn port_bind_flags_in(
     port_bind_counted_in(reg, table, port, object, mask, key, (flags, 0), jobs)
 }
 
-/// `port_bind` with a byte count (D32, ABI 41.2): with [`abi::port_flags::BYTES`] in `flags`, `bytes` (the call's sixth word, 1 to `u32::MAX`) is the binding's own count: its
+/// `port_bind` with a byte count (D32, ABI 41.0): with [`abi::port_flags::BYTES`] in `flags`, `bytes` (the call's sixth word, 1 to `u32::MAX`) is the binding's own count: its
 /// READABLE means "at least `bytes` are queued, or the stream has ended, or the peer can add no more", whatever the end's low-water mark. Without the flag `bytes` is not read.
 /// The errors beyond `port_bind`'s, in order after its checks: INVALID_ARGS (`bytes` 0 or above `u32::MAX`, or a mask without READABLE), WRONG_TYPE (the object is not a stream
 /// socket end).
