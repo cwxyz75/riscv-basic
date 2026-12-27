@@ -654,3 +654,9 @@ Section 7's layout of `/svc` gains the name **`unix`**: the service that holds t
 **This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("You may change the specs as you've described", on the one-queue plan whose amendment text is in `docs/records/onequeue-plan-2026-12-26.md`). The approval covers this amendment and no other. An agent may not amend a spec without it.
 
 It changes the amendment of 2026-12-26: `/svc/unix` keeps the state of a shared local socket and none of its handles (S9-SPEC, amendment 2026-12-26 (sixth)).
+
+## Amendment 2026-12-26 (third): the read half's shut state of a stream is the socket's (SC3, OD467) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("yes", accepting the recommendations of the split-conduits audit, `docs/records/split-conduits-audit-2026-12-26.md`, including TCP `SHUT_RD` discarding what arrives and the change to the frozen kernel spec under the epic's one ABI bump). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes the sentence "`O_NONBLOCK` and the read half's shut state are bits of one kernel event": for a stream (TCP, `socketpair`, connected AF_UNIX) only `O_NONBLOCK` is a bit of the description's event; the read half's shut state is the socket's (S9-SPEC, amendment 2026-12-26 (eighth)). For message sockets both stay bits of the event.
