@@ -18053,10 +18053,42 @@ fn sw_pad(job: u64, pages: u64) -> Result<u64, Detail> {
     let mut at = 0;
     while at < pages {
         let n = (pages - at).min(256);
-        ok(sys::vmo_commit(v, at * 4096, n * 4096), "commit the pad")?;
+        if let Err(e) = ok(sys::vmo_commit(v, at * 4096, n * 4096), "commit the pad") {
+            // (a pad not returned is a pad nobody closes)
+            sys::handle_close(v);
+            return Err(e);
+        }
         at += n;
     }
     Ok(v)
+}
+
+/// Closes the handles it holds, last made first, when it goes out of scope: a rig that ends early (a precondition of the machine's state that did not hold, a call that
+/// was refused) gives back what it made, as the end of a rig that ran its body does. A pad left held by a rig that returned early kept the machine small for the rest of
+/// the boot: every swap test after it waited its three times 20 s for room and failed (gate run 52145414104, `kernel (smoke g)`, cut at its 10 minutes).
+/// `gone` takes a handle off the list when something else closed it or took it (a handle sent in a message).
+struct CloseOnDrop(Vec<u64>);
+
+impl CloseOnDrop {
+    fn gone(&mut self, h: u64) {
+        self.0.retain(|&q| q != h);
+    }
+}
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        for &h in self.0.iter().rev() {
+            sys::handle_close(h);
+        }
+    }
+}
+
+/// Test knob of `a_rig_that_ends_before_its_body_gives_back_what_it_made`: the rigs' check of the room the pad left fails.
+static RIG_FORCE_PRECOND: AtomicBool = AtomicBool::new(false);
+
+/// The room the pad left the hog is in `lo..hi` (and the knob of the test above is down).
+fn rig_room_ok(ceiling: u64, lo: u64, hi: u64) -> bool {
+    !RIG_FORCE_PRECOND.load(Ordering::SeqCst) && ceiling > lo && ceiling < hi
 }
 
 /// Run `body` with a swap area attached (see `SwapRig`): `slots` slots, the scope the rig's `hog` job.
@@ -18067,17 +18099,39 @@ fn swap_rig(body: impl FnOnce(&SwapRig) -> Outcome) -> Outcome {
 /// `swap_rig`; with `small` false the machine is not made small first (no pad: OMM4's `passes_take_no_global_lock` needs the area and its backend, not the pressure,
 /// which its forced refusals stand in for), and `ceiling` is the hog's room as it is.
 fn swap_rig_with(small: bool, body: impl FnOnce(&SwapRig) -> Outcome) -> Outcome {
+    // (as `av_rig_slots`: a precondition of the machine's state, not of what the test shows. The rig is made again, up to three times, once the deferred work is over, and
+    // a rig that ends early gives everything back first. The body is run once)
+    let mut body = Some(body);
+    let mut tries = 0;
+    loop {
+        AV_PRECOND.store(false, Ordering::SeqCst);
+        let r = swap_rig_once(small, &mut body);
+        tries += 1;
+        if r.is_ok() || !AV_PRECOND.load(Ordering::SeqCst) || body.is_none() || tries >= 3 {
+            return r;
+        }
+        println!("swap_rig: the machine was not in the state the test needs: again");
+        av_quiet();
+    }
+}
+
+fn swap_rig_once<F: FnOnce(&SwapRig) -> Outcome>(small: bool, body: &mut Option<F>) -> Outcome {
     let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let swap = ok(sys::resource_swap(res), "resource_swap")?.a1 as u64;
     let root = root_job()?;
     let hog = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let padjob = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let svc = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    // (the jobs are killed last, after the handles below are closed and the backend is gone)
     let _guards = (KillOnDrop(hog), KillOnDrop(padjob), KillOnDrop(svc));
+    let mut held = CloseOnDrop(Vec::new());
+    let mut procs = KillProcsOnDrop(Vec::new());
     ok(sys::job_set_nonpaged(swap, svc), "job_set_nonpaged")?;
     // (the boot image's copy, about 4,000 pages (16 MiB) now, is fetched once per boot and kept: a test that fetched it first inside the rig took it from the hog's room, which
     // the pad leaves at 5,000 pages, and the 4,000 slots the area adds beyond the pad were then not enough for `ceiling + SW_OVER`; it is taken before the room is measured)
     let _ = boot_image_vmo()?;
+    // (the deferred work of the tests before, by its events, as `av_rig_once`: a level that has not changed for a few naps may be a destruction waiting for its next slice)
+    av_quiet();
     reclaim_settle();
     // (the last test's pad and hog are still being given back: a close only starts the destruction of a VMO of tens of thousands of pages, which goes on in slices and at the tails
     // of calls, so a level that has not changed for a few naps may be a destruction waiting for its next slice: the room is waited for, up to 20 s)
@@ -18088,58 +18142,70 @@ fn swap_rig_with(small: bool, body: impl FnOnce(&SwapRig) -> Outcome) -> Outcome
     reclaim_settle();
     let ceiling0 = reclaim_ceiling(hog)?;
     reclaim_settle();
-    ensure!(ceiling0 > 12_000, "the machine has room: {ceiling0}");
+    ensure!(
+        av_precond(ceiling0 > 12_000),
+        "the machine has room: {ceiling0} ({})",
+        av_figs()
+    );
     // the machine, made small: the pad leaves the hog about 5000 pages (less what the service takes below)
     let pad = sw_pad(padjob, if small { ceiling0 - 5000 } else { 1 })?;
+    held.0.push(pad);
     let pager = ok(sys::pager_create(), "pager_create")?;
     let (pg, ch) = (pager.a1 as u64, pager.a2 as u64);
+    held.0.extend([pg, ch]);
     let window = ok(sys::vmo_create_in(SW_WIN, svc), "the window")?.a1 as u64;
+    held.0.push(window);
     ok(
         sys::vmo_commit(window, 0, SW_WIN * 4096),
         "commit the window",
     )?;
     let (backend, boot) = launch_image_in(IMAGE.load(Ordering::Relaxed), 148, svc)?;
+    held.0.push(boot);
+    procs.0.push(backend);
     reclaim_settle();
     let ceiling = reclaim_ceiling(hog)?;
     reclaim_settle();
     ensure!(
-        !small || (ceiling > 2000 && ceiling < 6000),
-        "the hog's room is what the pad left: {ceiling}"
+        av_precond(!small || rig_room_ok(ceiling, 2000, 6000)),
+        "the hog's room is what the pad left: {ceiling} ({})",
+        av_figs()
     );
     // (the commit the area adds is more than the frames the commit limit leaves over: what the limit does not count, the kernel's reserve and the slack of the
     // boot's promises, is a few thousand pages, and the pages beyond it have nowhere to be but swap)
     let slots = SW_SLOTS;
     let free0 = sys::debug_stat(332);
-    let r = (|| -> Outcome {
-        ok(
-            sys::swap_attach(swap, pg, window, SW_WIN, slots, hog),
-            "swap_attach",
-        )?;
-        let msg = slots.to_le_bytes();
-        let hs = [ch, pg, window];
-        ok(
-            sys::channel_write(boot, msg.as_ptr(), msg.len(), hs.as_ptr(), hs.len()),
-            "hand the backend its handles",
-        )?;
-        let rig = SwapRig {
-            hog,
-            ceiling,
-            slots,
-            backend,
-            free: free0,
-            held: core::cell::RefCell::new(Vec::new()),
-        };
-        let r = body(&rig);
-        for h in rig.held.borrow().iter() {
-            sys::handle_close(*h);
-        }
-        r
-    })();
-    sys::process_kill(backend, -1);
-    let _ = wait_ended(backend, 5000);
-    for h in [backend, boot, pad] {
-        sys::handle_close(h);
+    ok(
+        sys::swap_attach(swap, pg, window, SW_WIN, slots, hog),
+        "swap_attach",
+    )?;
+    let msg = slots.to_le_bytes();
+    let hs = [ch, pg, window];
+    ok(
+        sys::channel_write(boot, msg.as_ptr(), msg.len(), hs.as_ptr(), hs.len()),
+        "hand the backend its handles",
+    )?;
+    // (the backend has the three now)
+    for h in hs {
+        held.gone(h);
     }
+    let rig = SwapRig {
+        hog,
+        ceiling,
+        slots,
+        backend,
+        free: free0,
+        held: core::cell::RefCell::new(Vec::new()),
+    };
+    let Some(body) = body.take() else {
+        return Err(msg_at(line!()));
+    };
+    let r = body(&rig);
+    for h in rig.held.borrow().iter() {
+        sys::handle_close(*h);
+    }
+    // (the backend first, then the handles: its death ends the area)
+    drop(procs);
+    drop(held);
     r
 }
 
@@ -18538,7 +18604,10 @@ fn av_rig_once(
     let hog = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let padjob = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let svc = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    // (the jobs are killed last: after the handles below are closed, at every exit)
     let _guards = (KillOnDrop(hog), KillOnDrop(padjob), KillOnDrop(svc));
+    // (what the rig made and the body has not been given yet: closed when the rig ends before its body, a pad left held would keep the machine small for every later test)
+    let mut early = CloseOnDrop(Vec::new());
     ok(sys::job_set_nonpaged(swap, svc), "job_set_nonpaged")?;
     // (the previous test's teardown gives its frames and slots back by deferred work: the room measured below is the machine's when that is over)
     av_quiet();
@@ -18555,11 +18624,14 @@ fn av_rig_once(
         "the machine has room: {ceiling0}"
     );
     let pad = sw_pad(padjob, ceiling0 - 5000)?;
+    let pad_held = CloseOnDrop(vec![pad]);
     let me = me()?;
     let mut areas = Vec::new();
     for &win in windows {
         let pager = ok(sys::pager_create(), "pager_create")?;
+        early.0.extend([pager.a1 as u64, pager.a2 as u64]);
         let window = ok(sys::vmo_create_in(win, svc), "the window")?.a1 as u64;
+        early.0.push(window);
         ok(sys::vmo_commit(window, 0, win * 4096), "commit the window")?;
         let base = map_anywhere(me, window, win * 4096, PF_R | PF_W, "map the window")?;
         for p in 0..win {
@@ -18572,7 +18644,7 @@ fn av_rig_once(
     let ceiling = reclaim_ceiling(hog)?;
     reclaim_settle();
     ensure!(
-        av_precond(ceiling > 2000 && ceiling < 6000),
+        av_precond(rig_room_ok(ceiling, 2000, 6000)),
         "the hog's room is what the pad left: {ceiling}"
     );
     let mut ready = Vec::new();
@@ -18604,6 +18676,7 @@ fn av_rig_once(
         pad_pages: ceiling0 - 5000,
     };
     av_reset();
+    early.0.clear(); // (the areas' pagers and channels are the rig's from here: closed below, first)
     let r = body(&mut rig);
     AV_STOP.store(1, Ordering::SeqCst);
     // (every exit: the areas' pagers and channels go **first**, so that a pager's death undoes the I/O in flight (a write whose answer nobody will give holds its slot
@@ -18631,7 +18704,7 @@ fn av_rig_once(
     } else {
         r
     };
-    sys::handle_close(pad);
+    drop(pad_held);
     r
 }
 
@@ -65602,6 +65675,32 @@ fn a_swapped_out_strings_vmo_is_taken() -> Outcome {
     })
 }
 
+/// **A rig that ends before its body gives back everything it made** (gate run 52145414104, `kernel (smoke g)`: `a_swapped_out_strings_vmo_is_taken` found 6,100 pages of room
+/// where its check allows less than 6,000 (the deferred work of the tests before it had not all arrived when the room was measured), returned there, and left its 7,000-page
+/// pad held by the suite for the rest of the boot: every swap test after it found 6,300 pages of room, waited its three times 20 s and failed, and the job was cut at its 10
+/// minutes). Both rigs are made to fail their check of the room the pad left (`RIG_FORCE_PRECOND`), each ends in an error, and the room the machine has is what it was.
+fn a_rig_that_ends_before_its_body_gives_back_what_it_made() -> Outcome {
+    let room = || {
+        av_quiet();
+        reclaim_settle();
+        sys::debug_stat(332)
+    };
+    let before = room();
+    ensure!(before > 12_000, "the machine has room: {before}");
+    RIG_FORCE_PRECOND.store(true, Ordering::SeqCst);
+    let swap_end = swap_rig(|_| Ok(()));
+    let av_end = av_rig(&[2], |_| Ok(()));
+    RIG_FORCE_PRECOND.store(false, Ordering::SeqCst);
+    ensure!(swap_end.is_err(), "the swap rig ended on its check");
+    ensure!(av_end.is_err(), "the AVR6 rig ended on its check");
+    let after = room();
+    ensure!(
+        after + 2000 >= before,
+        "the rigs that ended early gave the room back: {before} before, {after} after"
+    );
+    Ok(())
+}
+
 /// EPL2: `ctest fdkinds` (`libc/tests/c/fdkinds.c`): `eventfd`, `timerfd` and `signalfd`, each alone and in an epoll set. Its
 /// transcript is a Linux host's (`fdkinds.expected`); its `fork` children's `kill` of it comes back on its signal channel.
 fn a_c_program_uses_eventfd_timerfd_and_signalfd() -> Outcome {
@@ -77762,6 +77861,10 @@ pub fn app_main() -> i32 {
             a_swapped_out_strings_vmo_is_taken,
         ),
         (
+            "a_rig_that_ends_before_its_body_gives_back_what_it_made",
+            a_rig_that_ends_before_its_body_gives_back_what_it_made,
+        ),
+        (
             "swapd_death_fails_only_the_pages_on_swap",
             swapd_death_fails_only_the_pages_on_swap,
         ),
@@ -79683,7 +79786,7 @@ pub fn app_main() -> i32 {
     // them swap tests that need no machine before them), and the two tests that need the fetched sources (`two_sqlite_writers_keep_the_database_whole` 19 to 22 s on the runner,
     // `open_posix_fork_cases_match_the_host`). The list is in `scripts/os_boot_test.py` too. None of them is a test whose marker the boot script looks for in shard `a`, a lock-census test,
     // a fresh-machine test, or a user of the hello, conformance and fuzzer images.
-    const SHARD_G: [&str; 55] = [
+    const SHARD_G: [&str; 56] = [
         "two_sqlite_writers_keep_the_database_whole",
         "open_posix_fork_cases_match_the_host",
         "what_a_holder_does_to_a_socket_after_fork_is_seen_by_the_other",
@@ -79739,6 +79842,7 @@ pub fn app_main() -> i32 {
         "a_supply_does_not_read_a_swapped_source_page_the_destination_has",
         "a_swapped_page_needs_no_flag",
         "a_swapped_out_strings_vmo_is_taken",
+        "a_rig_that_ends_before_its_body_gives_back_what_it_made",
     ];
     // Shard `h` (11) is half of what shard `c` ran (the same gate: `kernel (smoke c)` was cut at its 10 minutes in two of its last three runs; 305 s of guest time in 32 tests, 13 of them
     // here, by the runner's time). `a_fork_with_100000_handles_works` stays in `c`: it failed in `h`. The list is in `scripts/os_boot_test.py` too.
