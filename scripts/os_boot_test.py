@@ -1355,7 +1355,7 @@ SHARD_G_TESTS = [
     "memfsd_quotas_and_connection_limit", "kernel_stack_slots_are_trimmed_when_idle", "a_supply_from_a_swapped_source_waits_for_the_swap_read",
     "a_supply_from_a_swapped_source_fails_with_the_swap_reads_failure", "a_supply_from_a_swapped_source_ends_with_the_swap_areas_death",
     "a_supply_from_a_swapped_source_ends_when_the_supplier_is_interrupted", "a_supply_does_not_read_a_swapped_source_page_the_destination_has",
-    "a_swapped_page_needs_no_flag", "a_swapped_out_strings_vmo_is_taken"]
+    "a_swapped_page_needs_no_flag", "a_swapped_out_strings_vmo_is_taken", "a_rig_that_ends_before_its_body_gives_back_what_it_made"]
 # Shard h (the same gate: `kernel (smoke c)` was cut at its 10 minutes in two of its last three runs: 305 s of guest time in 32 tests, 31 s of them one wait for the clock): 13 of shard c's 30 tests,
 # the other half by the runner's time (`volmgr_retries_a_busy_device_and_publishes_only_mounted_volumes` stays in c with its check, and so does `a_fork_with_100000_handles_works`, which failed in h
 # on its first boot: it asks for a handle in a slot above 65,536 and found one below, in a table that had not been through `process_clone_handles_takes_windows_in_slices` first).
