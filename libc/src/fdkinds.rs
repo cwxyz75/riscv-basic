@@ -310,6 +310,7 @@ impl Special {
                     watch.push(Watch {
                         object: c.event,
                         mask,
+                        edge: false,
                     });
                 }
                 (if r { POLLIN } else { 0 }) | (if w { POLLOUT } else { 0 })
@@ -319,6 +320,7 @@ impl Special {
                     watch.push(Watch {
                         object: *h,
                         mask: sg::SIGNALED,
+                        edge: false,
                     });
                 }
                 if sys::object_signals(*h).a1 as u32 & sg::SIGNALED != 0 {
@@ -333,6 +335,7 @@ impl Special {
                     watch.push(Watch {
                         object: event,
                         mask: READABLE,
+                        edge: false,
                     });
                 }
                 if crate::sig::pending() & s.mask.load(Ordering::SeqCst) != 0 {
@@ -355,6 +358,7 @@ impl Special {
                         watch.push(Watch {
                             object: p.handle,
                             mask,
+                            edge: false,
                         });
                     }
                     sockshim::events(

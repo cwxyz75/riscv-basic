@@ -784,9 +784,11 @@ static int fouraccept(void) {
  * (the host's program is checked against a Linux host). Every wait is bounded, so that a failure is a failed check. */
 #ifdef STANDALONE
 static unsigned long wakes_stub;
+static long detaches_stub;
 static unsigned long __os_unix_name_wakes(void) { return wakes_stub; }
 static int __os_unix_detach(int fd) {
     (void)fd;
+    detaches_stub++;
     wakes_stub++; /* (the host: a receive that waits for a name has no record to lose; the check is the OS's) */
     return 0;
 }
@@ -798,7 +800,7 @@ int __os_unix_detach(int fd);             /* (end the description's record, as a
 #ifdef STANDALONE
 static long __os_unix_retired_records(int fd) {
     (void)fd;
-    return 2; /* (the host has no record) */
+    return detaches_stub; /* (the host has no record: one retired for each detach, which is what the OS keeps) */
 }
 #else
 long __os_unix_retired_records(int fd); /* (the record handles the description keeps after detaches: one for each) */
@@ -990,13 +992,14 @@ static void detach_wakes_a_receive_that_waits_for_a_name(void) {
 static void a_second_detach_keeps_the_first_record(void) {
     int s = socket(AF_UNIX, SOCK_DGRAM, 0), up[2];
     char cb[2];
+    long base = __os_unix_retired_records(s); /* (0 for a new socket; the host's stub counts every detach of the program) */
     CHECK(pipe(up) == 0, "a datagram socket, and a pipe");
     pid_t k1 = fork();
     if (k1 == 0) _exit(read(up[0], cb, 1) == 1 ? 0 : 2);
-    CHECK(__os_unix_detach(s) == 0 && __os_unix_retired_records(s) == 1, "the first detach keeps its record");
+    CHECK(__os_unix_detach(s) == 0 && __os_unix_retired_records(s) == base + 1, "the first detach keeps its record");
     pid_t k2 = fork();
     if (k2 == 0) _exit(read(up[0], cb, 1) == 1 ? 0 : 2);
-    CHECK(__os_unix_detach(s) == 0 && __os_unix_retired_records(s) == 2, "the second keeps its own as well, and the first is not let go under a call that has it");
+    CHECK(__os_unix_detach(s) == 0 && __os_unix_retired_records(s) == base + 2, "the second keeps its own as well, and the first is not let go under a call that has it");
     CHECK(write(up[1], "xx", 2) == 2 && child_done(k1) && child_done(k2), "the children end well");
     close(s);
     close(up[0]);

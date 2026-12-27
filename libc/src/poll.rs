@@ -68,8 +68,6 @@ const KEY_BELL: u64 = OWN_KEYS | 2;
 const KEY_EDGE: u64 = OWN_KEYS | 3;
 /// The keys of an [`EdgeWait::watching`]'s bindings (up to eight).
 const KEY_WATCH: u64 = OWN_KEYS | 16;
-/// The bits of a record's channel that its service flips at each commit.
-const CHANGE_BITS: u32 = proto::unixrec::CHANGED_A | proto::unixrec::CHANGED_B;
 /// A child's handle: the low bits are its number.
 const KEY_CHILD: u64 = 1 << 63;
 
@@ -301,9 +299,9 @@ impl State {
                 id,
                 &look.watch,
                 |key, w| {
-                    // (a record's change bits are bound EDGE whatever the registration: every commit raises one of them, so every commit after the bind is a packet, and one before it is
-                    // reported once, at the bind: a level binding on a bit says nothing of an even number of commits. See the arming protocol on `unix::UnixObj::change_binding`)
-                    let change = w.mask & !(CHANGE_BITS) == 0;
+                    // (a watch that says `edge` is bound EDGE whatever the registration is: a record's change bits, each commit a packet; see the arming protocol on
+                    // `unix::UnixObj::change_binding`. Never inferred from the bits: other objects use bits 24 and 25 for their own signals)
+                    let change = w.edge;
                     let flags = if change { port_flags::EDGE } else { flags };
                     let r = sys::port_bind_flags(port, w.object, w.mask, key, flags).status();
                     let made = bound(r);
@@ -817,7 +815,7 @@ impl Drop for Set {
 /// A sleep for the next edge of one object that a signal's handler can end: a port of its own, which hears what a set's does (a port
 /// cannot be bound to the process's port, so `sig::wait_any` cannot wait for it). Made before the caller looks at what the edge is
 /// about: an edge since then is not missed.
-pub struct EdgeWait(Arc<Set>);
+pub struct EdgeWait(Arc<Set>, Mutex<[Option<(u64, u32, bool)>; 8]>);
 
 impl EdgeWait {
     pub fn new(object: u64, mask: u32) -> Result<EdgeWait, c_int> {
@@ -825,25 +823,37 @@ impl EdgeWait {
         if sys::port_bind_flags(set.port(), object, mask, KEY_EDGE, port_flags::EDGE).status != 0 {
             return Err(ENOMEM);
         }
-        Ok(EdgeWait(set))
+        Ok(EdgeWait(set, Mutex::new([None; 8])))
     }
 
-    /// A sleep for several objects at once, made **before** the caller looks at what they are about: `(object, mask, edge)`, each bound edge-triggered (every assertion after it is a
-    /// packet that stays, whatever the level does meanwhile: a bit that an even number of changes left as it was is heard all the same) or as a level (ready while the bit is up).
-    pub fn watching(items: &[(u64, u32, bool)]) -> Result<EdgeWait, c_int> {
-        if items.len() > 8 {
-            return Err(ENOMEM);
+    /// A sleep with no binding yet, to be given them by [`EdgeWait::set`] (one port for a whole call that looks again and again: what is bound stays bound, and an EDGE binding reports
+    /// the bits that are up at its bind **once**, not at each look).
+    pub fn empty() -> Result<EdgeWait, c_int> {
+        Ok(EdgeWait(Set::new()?, Mutex::new([None; 8])))
+    }
+
+    /// Make slot `slot` (0 to 7) watch `item` (`(object, mask, edge)`; `None`: nothing): bound edge-triggered (every assertion after it is a packet that stays, whatever the level does
+    /// meanwhile) or as a level (ready while the bit is up). What the slot already has is left bound as it is; a different one is unbound first. The caller looks at what the slot
+    /// is about **after** this returns.
+    pub fn set(&self, slot: usize, item: Option<(u64, u32, bool)>) -> Result<(), c_int> {
+        let mut cur = self.1.lock();
+        if cur[slot] == item {
+            return Ok(());
         }
-        let set = Set::new()?;
-        for (i, &(object, mask, edge)) in items.iter().enumerate() {
+        if cur[slot].take().is_some() {
+            sys::port_unbind(self.0.port(), KEY_WATCH + slot as u64);
+        }
+        if let Some((object, mask, edge)) = item {
             let flags = if edge { port_flags::EDGE } else { 0 };
-            if sys::port_bind_flags(set.port(), object, mask, KEY_WATCH + i as u64, flags).status
+            if sys::port_bind_flags(self.0.port(), object, mask, KEY_WATCH + slot as u64, flags)
+                .status
                 != 0
             {
                 return Err(ENOMEM);
             }
+            cur[slot] = item;
         }
-        Ok(EdgeWait(set))
+        Ok(())
     }
 
     /// [`EdgeWait::next`] with the call's own deadline (`EAGAIN` when it passes) and whether a handler with `SA_RESTART` goes on with the wait.

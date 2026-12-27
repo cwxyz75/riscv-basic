@@ -188,11 +188,16 @@ impl Stream {
         let mut watch = alloc::vec![Watch {
             object: self.h,
             mask: sockshim::signals_to_watch(self.kind, want, local),
+            edge: false,
         }];
         // (a `shutdown(SHUT_RD)` made by another process that holds the end: its event says so. Not while it is up: a level that is up ends every wait)
         if self.pair && !local.shut_rd {
             if let Some((object, mask)) = self.flags.gate().shut_rd_binding() {
-                watch.push(Watch { object, mask });
+                watch.push(Watch {
+                    object,
+                    mask,
+                    edge: false,
+                });
             }
         }
         Look {

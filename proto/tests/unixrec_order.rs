@@ -465,31 +465,43 @@ fn control_a_cursor_that_moves_at_the_peek_lets_a_second_thread_sleep_on_a_stale
 
 // ---------------------------------------------------------------------------------------------------------------- the arming order of a waiter
 //
-// The protocol is the table on `UnixObj::change_binding` (libc/src/unix.rs). The world: a `cross` (X: stores `rec`, then asserts the description event's MOVED bit) and then `n`
-// commits by the child that binds (`unixd` raises bit A at an odd commit and bit B at an even one, and lowers the other). A waiter takes four steps in some order (a receive that waits
-// for a name: lower MOVED, read `rec`, bind, look), a commit or the cross may come between any two, and the waiter then sleeps. An EDGE binding reports once the bits of its mask that
-// are set when it is made, and every assertion after. Wanted: every commit after the look ends the sleep (a commit before it was seen by the look). Each ordering mistake has a control.
+// The protocol is the table on `UnixObj::change_binding` (libc/src/unix.rs). Rule 0: no waiter ever lowers anything; every wait binds first, reads second and looks third, on the
+// kernel's EDGE semantics (a write of 1 is an assertion whether or not the bit was up; a bind reports the bits that are up once; every later assertion is a packet).
+//
+// The world: the description's `rec` (0 or set) and its MOVED bit, and `R`'s two change bits. Environment events, in any order and any number: RINGS (a `cross` stores `rec` and
+// asserts MOVED; a `detach` clears `rec` and asserts MOVED; they alternate, the first is a cross) and COMMITS by a holder (commit k raises bit A when k is odd, B when even). A waiter
+// takes its steps in some order with the environment's events between any two, and then sleeps. Wanted: **any environment event after the waiter's look ends its sleep** (what was
+// before the look was seen by it). A second waiter in the old protocol lowers MOVED at any time (`Ev::Other`); in the protocol that is built nobody lowers, so a second waiter's binds
+// and looks change nothing that the first depends on (they are bindings on its own port), which is why `Other` does nothing there.
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Step {
-    /// Lower MOVED.
+    /// The old protocol: lower MOVED.
     Lower,
-    /// Read `rec` (and, for a single-bit watcher, the bit that is down).
+    /// Bind MOVED edge on the waiter's port.
+    BindMoved,
+    /// Read `rec` (and the change bit that is down).
     ReadRec,
-    /// Make the bindings (on MOVED, and on `R` if `rec` was read as set).
-    Bind,
+    /// Bind `R`'s change bit that was read (if `rec` was read as set).
+    BindR,
+    /// The old protocol: bind MOVED and R together.
+    BindOld,
+    /// A set: bind both of R's bits (if `rec` was read as set), kept.
+    BindBoth,
     /// Look at the state.
     Look,
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Watch {
-    /// The wait for a name: R's down bit, bound at the step (once per wait).
+enum Proto {
+    /// A wait for a name: the down bit.
     DownBit,
-    /// A set: both bits, bound at the step, and a set is marked by a cross.
-    BothBits,
-    /// (a control) a set that binds the down bit, as the wait for a name does.
+    /// A set: both bits; a ring marks a set that has read `rec`.
+    SetBothBits,
+    /// (a control) a set that binds the down bit.
     SetDownBit,
+    /// (a control) the protocol before this one: waiters lower MOVED; a second waiter does too.
+    Lowering,
 }
 
 fn bit_up(commits: u32, bit: u32) -> bool {
@@ -501,142 +513,209 @@ fn bit_up(commits: u32, bit: u32) -> bool {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Ev {
     A(Step),
-    X,
-    C,
+    /// A ring: a cross (rec set) or a detach (rec cleared).
+    Ring,
+    Commit,
+    /// A second waiter's lowering of MOVED (only the old protocol has one).
+    Other,
 }
 
-/// Run one interleaving; `Err` when a commit after the look leaves the waiter asleep.
-fn run(ev: &[Ev], watch: Watch) -> Result<(), String> {
-    let (mut commits, mut rec, mut moved) = (0u32, false, false);
-    let (mut seen_rec, mut chosen, mut bound, mut pending) = (false, 0u32, false, false);
-    let mut looked: Option<u32> = None;
-    let mut read_done = false;
+/// Run one interleaving; `Err` when something after the look leaves the waiter asleep.
+fn run(ev: &[Ev], proto: Proto, later: bool) -> Result<(), String> {
+    let (mut commits, mut rings, mut rec, mut moved_up) = (0u32, 0u32, false, false);
+    let (mut seen_rec, mut chosen, mut read_done) = (false, 0u32, false);
+    let (mut bound_moved, mut bound_r, mut pending) = (later, false, false);
+    // (what the look saw: `rec` then, which the copy follows; and the events after it that must end the sleep)
+    let (mut rec_at_look, mut looked, mut need) = (false, false, false);
+    let mut started = false;
     for &e in ev {
+        // (a later pass of the same call: the first pass's report of what was up at its bind is taken; this pass starts clean, with MOVED bound already)
+        if later && !started && matches!(e, Ev::A(_)) {
+            started = true;
+            pending = false;
+        }
         match e {
-            Ev::X => {
-                rec = true;
-                moved = true;
-                // (a set that has read `rec` is marked by a cross; a wait for a name hears MOVED if it is bound)
-                pending |= if watch == Watch::DownBit {
-                    bound
-                } else {
-                    read_done
-                };
+            Ev::Ring => {
+                need |= looked;
+                rings += 1;
+                rec = rings % 2 == 1;
+                moved_up = true;
+                pending |= bound_moved;
+                // (a set that has read `rec` is marked by a ring)
+                pending |= matches!(proto, Proto::SetBothBits | Proto::SetDownBit) && read_done;
             }
-            Ev::C => {
+            Ev::Commit => {
+                need |= looked && rec_at_look;
                 commits += 1;
                 let raised = if commits % 2 == 1 { 0 } else { 1 };
-                let mask_hit = match watch {
-                    Watch::DownBit | Watch::SetDownBit => raised == chosen,
-                    Watch::BothBits => true,
+                let hit = match proto {
+                    Proto::SetBothBits => true,
+                    _ => raised == chosen,
                 };
-                pending |= bound && seen_rec && mask_hit;
+                pending |= bound_r && seen_rec && hit;
             }
-            Ev::A(Step::Lower) => moved = false,
+            Ev::Other => {
+                if proto == Proto::Lowering {
+                    moved_up = false;
+                }
+            }
+            Ev::A(Step::Lower) => moved_up = false,
+            Ev::A(Step::BindMoved) => {
+                bound_moved = true;
+                pending |= moved_up;
+            }
             Ev::A(Step::ReadRec) => {
                 seen_rec = rec;
                 read_done = true;
                 chosen = if bit_up(commits, 0) { 1 } else { 0 };
             }
-            Ev::A(Step::Bind) => {
-                bound = true;
-                if watch == Watch::DownBit {
-                    pending |= moved;
-                }
-                if seen_rec {
-                    pending |= match watch {
-                        Watch::DownBit | Watch::SetDownBit => bit_up(commits, chosen),
-                        Watch::BothBits => commits > 0,
-                    };
-                }
+            Ev::A(Step::BindR) => {
+                bound_r = true;
+                pending |= seen_rec && bit_up(commits, chosen);
             }
-            Ev::A(Step::Look) => looked = Some(commits),
+            Ev::A(Step::BindOld) => {
+                bound_moved = true;
+                pending |= moved_up;
+                bound_r = true;
+                pending |= seen_rec && bit_up(commits, chosen);
+            }
+            Ev::A(Step::BindBoth) => {
+                bound_r = true;
+                pending |= seen_rec && commits > 0;
+            }
+            Ev::A(Step::Look) => {
+                looked = true;
+                rec_at_look = rec;
+            }
         }
     }
-    let looked = looked.unwrap();
-    if commits > looked && !pending {
+    if need && !pending {
         return Err(format!(
-            "{} commits, {} of them after the look, and the waiter sleeps: {:?}",
-            commits,
-            commits - looked,
-            ev.iter()
-                .map(|e| match e {
-                    Ev::A(s) => format!("{s:?}"),
-                    Ev::X => "cross".into(),
-                    Ev::C => "commit".into(),
-                })
-                .collect::<Vec<_>>()
+            "something after the look (a ring, or a commit of a record the look followed) and the waiter sleeps: {ev:?}"
         ));
     }
     Ok(())
 }
 
-/// Every interleaving of the waiter's steps (in `order`) with the cross and `n` commits (n up to 4), for the cross first or not at all before the waiter's steps.
-fn explore_order(order: &[Step], watch: Watch) -> Result<usize, String> {
+/// Every interleaving of the waiter's steps (in `order`), the environment's events (a first ring, then up to two more rings and up to four commits in any order) and, when the protocol
+/// has one, a second waiter's lowering at any place.
+fn explore_order(order: &[Step], proto: Proto, later: bool) -> Result<usize, String> {
+    let mut envs: Vec<Vec<Ev>> = Vec::new();
+    // (every sequence that starts with a ring, with at most 3 rings and 4 commits)
+    fn grow(cur: &mut Vec<Ev>, rings: u32, commits: u32, out: &mut Vec<Vec<Ev>>) {
+        out.push(cur.clone());
+        if rings < 3 {
+            cur.push(Ev::Ring);
+            grow(cur, rings + 1, commits, out);
+            cur.pop();
+        }
+        if commits < 4 {
+            cur.push(Ev::Commit);
+            grow(cur, rings, commits + 1, out);
+            cur.pop();
+        }
+    }
+    grow(&mut vec![Ev::Ring], 1, 0, &mut envs);
+    let others: &[usize] = if proto == Proto::Lowering {
+        &[0, 1]
+    } else {
+        &[0]
+    };
     let mut runs = 0;
-    for n in 1..=4usize {
-        let env: Vec<Ev> = core::iter::once(Ev::X)
-            .chain(core::iter::repeat_n(Ev::C, n))
-            .collect();
-        let total = order.len() + env.len();
-        // (choose which of the `total` slots are the waiter's)
-        for mask in 0u32..1 << total {
-            if mask.count_ones() as usize != order.len() {
-                continue;
-            }
-            let (mut ia, mut ie) = (0, 0);
-            let mut ev = Vec::new();
-            for i in 0..total {
-                if mask >> i & 1 == 1 {
-                    ev.push(Ev::A(order[ia]));
-                    ia += 1;
-                } else {
-                    ev.push(env[ie]);
-                    ie += 1;
+    for env in &envs {
+        for &o in others {
+            // (positions of the waiter's steps, of the environment's events and of `o` lowerings among them)
+            fn walk(
+                a: &[Step],
+                e: &[Ev],
+                o: usize,
+                cur: &mut Vec<Ev>,
+                proto: Proto,
+                later: bool,
+                runs: &mut usize,
+            ) -> Result<(), String> {
+                if a.is_empty() && e.is_empty() && o == 0 {
+                    *runs += 1;
+                    return run(cur, proto, later);
                 }
+                if let Some((&s, rest)) = a.split_first() {
+                    cur.push(Ev::A(s));
+                    let r = walk(rest, e, o, cur, proto, later, runs);
+                    cur.pop();
+                    r?;
+                }
+                if let Some((&x, rest)) = e.split_first() {
+                    cur.push(x);
+                    let r = walk(a, rest, o, cur, proto, later, runs);
+                    cur.pop();
+                    r?;
+                }
+                if o > 0 {
+                    cur.push(Ev::Other);
+                    let r = walk(a, e, o - 1, cur, proto, later, runs);
+                    cur.pop();
+                    r?;
+                }
+                Ok(())
             }
-            run(&ev, watch)?;
-            runs += 1;
+            walk(order, env, o, &mut Vec::new(), proto, later, &mut runs)?;
         }
     }
     Ok(runs)
 }
 
-use Step::{Bind, Look, Lower, ReadRec};
+use Step::{BindBoth, BindMoved, BindOld, BindR, Look, Lower, ReadRec};
 
 #[test]
-fn a_wait_for_a_name_that_lowers_moved_reads_rec_binds_and_then_looks_is_woken_by_every_change() {
-    assert!(explore_order(&[Lower, ReadRec, Bind, Look], Watch::DownBit).unwrap() > 200);
+fn a_wait_for_a_name_that_binds_moved_once_and_then_reads_rec_binds_r_and_looks_is_woken_by_every_change(
+) {
+    // (the first pass: MOVED is bound at its start, in front of everything; every later pass of the call: bound already, the pass reads, binds R's bit and looks)
+    assert!(
+        explore_order(&[BindMoved, ReadRec, BindR, Look], Proto::DownBit, false).unwrap() > 5_000
+    );
+    assert!(explore_order(&[ReadRec, BindR, Look], Proto::DownBit, true).unwrap() > 1_000);
 }
 
 #[test]
-fn control_rec_read_before_moved_is_lowered_loses_the_cross() {
-    let e = explore_order(&[ReadRec, Lower, Bind, Look], Watch::DownBit).unwrap_err();
+fn control_the_lowering_protocol_loses_a_cross_to_a_second_waiter_that_lowers() {
+    // (lower, read rec, bind, look: another waiter's lowering between this one's lower and its bind erases the ring)
+    let e = explore_order(&[Lower, ReadRec, BindOld, Look], Proto::Lowering, false).unwrap_err();
+    assert!(e.contains("sleeps"), "{e}");
+    // (and it was the second waiter that did it: alone, the order is sound)
+    assert!(
+        explore_order(&[Lower, ReadRec, BindOld, Look], Proto::DownBit, false).unwrap() > 1_000
+    );
+}
+
+#[test]
+fn control_r_bound_after_the_look_sleeps_through_the_events_between() {
+    let e = explore_order(&[ReadRec, Look, BindR], Proto::DownBit, true).unwrap_err();
     assert!(e.contains("sleeps"), "{e}");
 }
 
 #[test]
-fn control_a_look_before_the_bind_sleeps_through_the_commits_between() {
-    let e = explore_order(&[Lower, ReadRec, Look, Bind], Watch::DownBit).unwrap_err();
+fn control_a_look_before_rec_is_read_sleeps_through_the_events_between() {
+    let e = explore_order(&[Look, ReadRec, BindR], Proto::DownBit, true).unwrap_err();
     assert!(e.contains("sleeps"), "{e}");
 }
 
 #[test]
-fn control_a_look_before_rec_is_read_sleeps_through_the_commits_between() {
-    let e = explore_order(&[Lower, Look, ReadRec, Bind], Watch::DownBit).unwrap_err();
+fn control_a_wait_that_never_binds_moved_sleeps_through_a_cross_after_its_read() {
+    // (the read of `rec` as 0, a cross, the look: nothing bound for the ring)
+    let e = explore_order(&[ReadRec, BindR, Look], Proto::DownBit, false).unwrap_err();
     assert!(e.contains("sleeps"), "{e}");
 }
 
 #[test]
-fn a_set_that_binds_both_bits_edge_and_keeps_them_is_woken_by_every_commit_whenever_it_looked() {
-    assert!(explore_order(&[ReadRec, Look, Bind], Watch::BothBits).unwrap() > 100);
+fn a_set_that_binds_both_bits_edge_and_keeps_them_is_woken_by_every_change_whenever_it_looked() {
+    assert!(explore_order(&[ReadRec, Look, BindBoth], Proto::SetBothBits, false).unwrap() > 2_000);
 }
 
 #[test]
 fn control_a_set_that_binds_the_down_bit_after_its_look_sleeps_through_an_even_number_of_commits() {
-    let e = explore_order(&[ReadRec, Look, Bind], Watch::SetDownBit).unwrap_err();
+    let e = explore_order(&[ReadRec, Look, BindR], Proto::SetDownBit, false).unwrap_err();
     assert!(e.contains("sleeps"), "{e}");
 }

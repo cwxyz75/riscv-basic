@@ -150,7 +150,8 @@ pub struct UnixObj {
     /// state this copy has.
     rec: AtomicU64,
     /// The record handles after a detach, every one of them: not closed until the description goes (a thread that loaded a number may be using it). A description that is
-    /// given a record again after a detach (a fork) and detached again keeps both.
+    /// given a record again after a detach (a fork) and detached again keeps both. **Bounded**: one per record the description was given, which is one per successful `Make` of this
+    /// process (its job's IPC quota and its handle table), and a record is given only when the description crosses with none.
     rec_old: Mutex<Vec<u64>>,
     rec_ver: AtomicU64,
     /// The serial, in the queue of `R`, of the newest message this copy has looked at: the next look begins above it (one syscall when nothing was parked since).
@@ -365,28 +366,27 @@ impl UnixObj {
         }
     }
 
-    /// **The arming protocol: what every kind of waiter reads, binds and looks at, in which order, and why no count of flips or commits loses a wake** (OQ7; modelled, order by
-    /// order, in `proto/tests/unixrec_order.rs`, which has a control for each mistake in the order).
+    /// **The arming protocol: what every kind of waiter reads, binds and looks at, in which order, and why no count of flips, commits, crosses or detaches loses a wake** (OQ7;
+    /// modelled, order by order and with a second waiter, in `proto/tests/unixrec_order.rs`, which has a control for each mistake).
     ///
-    /// What can change under a waiter: (1) the record's state: a commit by any holder, which `unixd` announces by flipping `R`'s two change bits (commit k raises A when k is odd and
-    /// B when k is even, and lowers the other, so a bit is "asserted" by a commit only every second time); (2) the record coming (`cross`, which stores `rec` and then asserts the
-    /// description event's MOVED bit) or going (`detach`, which clears `rec` and asserts MOVED); (3) a bind of a description with no record (the event's BOUND bit) and `shutdown(SHUT_RD)`
-    /// (SHUT_RD), which are levels of the event that stay.
+    /// **Rule 0: no waiter ever lowers anything, and nothing is read as a level that a waiter, a commit or a ring can flip back.** A wait that lowers a shared bit erases what another waiter
+    /// (in this process or another) has armed on (the fourth lost wake of the review); a level read after a look misses an even number of flips (the first three). What a waiter relies on
+    /// instead is the kernel's EDGE semantics (SYSCALLS, port_bind): *a write of 1 to a bit is an assertion whether or not the bit was up*, *every assertion after the bind is a packet that
+    /// stays until a wait takes it*, and *a bind reports once the bits of its mask that are up when it is made*. So every wait is: **bind first, read second, look third**; whatever
+    /// happened before the bind is either reported once at the bind (a spurious pass) or is in what the reads and the look then see, and whatever happened after the bind is a packet.
     ///
-    /// | waiter | 1 | 2 | 3 | 4 | 5 |
-    /// |---|---|---|---|---|---|
-    /// | `recvv`'s wait for a name (no name yet) | **lower** MOVED (`moved_arm`) | read `rec`; bind R's *down* change bit EDGE (`change_binding`) | bind MOVED EDGE and the SHUT_RD/BOUND levels, all on one port made for the wait (`EdgeWait::watching`: a failure is ENOMEM, never a wait with less armed) | **look**: the state (`u.state()`), and go back to 1 if it is bound | sleep on the port |
-    /// | `poll`/epoll set, level or EDGE registration (`look`, then the set's bind) | read `rec` (`change_watch`: R's change mask **A and B**) | look: the state (this refreshes the copy) | the set binds R's change mask **EDGE** whatever the registration is (`poll::State::refresh_n`), once: the binding is kept while the watch is | a cross or detach marks the set (`changed`: the set looks again, and takes the record's new `R`) | sleep on the set's port |
+    /// What can change under a waiter: (1) the record's state: a commit by any holder, which `unixd` announces by raising one of `R`'s two change bits (commit k raises A when k is odd and
+    /// B when k is even, and lowers the other: each commit *asserts* one bit); (2) the record coming (`cross`: stores `rec`, then asserts the description event's MOVED bit) or going
+    /// (`detach`: clears `rec`, then asserts MOVED), any number of times, by any thread; (3) a bind of a description with no record (the event's BOUND bit) and `shutdown(SHUT_RD)` (SHUT_RD):
+    /// levels of the event that are only ever raised and stay (a wait that finds one up looks at a state that has it).
     ///
-    /// Why nothing is lost. *MOVED*: a `cross` before the lower stored `rec` before the lower, so the read of `rec` after the lower sees the record; a `cross` after the lower leaves MOVED up
-    /// at the bind (an EDGE binding reports the bits that are set when it is made) or asserts it after the bind (every assertion is a packet that stays): so for every `cross` either
-    /// `rec` is seen or MOVED is heard. Reading `rec` before the lower, or lowering after the bind, loses the ring (the first is the mistake of the review of `66c491f0`). *R's bits, in the
-    /// wait for a name*: the down bit read in step 2 is bound before the look: a commit after the read is the bit rising after the binding (the binding reports it) or, if the bit was
-    /// already up when the binding was made, it was reported at the bind; a count of commits that leaves the bit as it was between the read and the bind is a count the look sees (it comes
-    /// after the bind). *R's bits, in a set*: the look comes before the bind, so no single bit will do (two commits between the look and the bind leave it down, with no report);
-    /// the binding takes **both** bits, and is kept: every commit raises one of them, whatever the count, so every commit after the bind is a packet; commits before the bind have
-    /// raised one, which is up at the bind and is reported once (a spurious look, never a lost one). Nothing is read from `R` after the bind to find out whether it moved: there is no count
-    /// that is bounded.
+    /// | waiter | order | binds | why nothing is lost |
+    /// |---|---|---|---|
+    /// | `recvv`'s wait for a name | (once per call) **bind** MOVED EDGE on a port of the call's own; then each pass: **bind** the SHUT_RD/BOUND levels and R's *down* change bit EDGE (`change_binding`, which reads `rec` and the bits: **read**), **look** at the state (`u.state()`), then sleep on the port | one port for the whole call; slots keep what they have, so a bit up at the bind is reported once, not at each pass; a change of `rec` or of the down bit is rebound before the look | a cross or detach before the MOVED bind is reported at it; after it, a packet; either way the read of `rec` and the look come after the bind and see it. A commit after R's bind is a packet or, if the bit was up at the bind, was reported at it; a commit before it is in the look. |
+    /// | `poll`/epoll set (level, EDGE, ONESHOT; also rebuilt after a fork) | `look`: read `rec` (`change_watch`: R's change mask, **both bits**), look at the state (this refreshes the copy); then the set **binds** (`poll::State::refresh`) and keeps the binding | the watch says `edge: true` (never inferred from the bits), so R's bits are EDGE whatever the registration is | the look comes before the bind here, so no single bit would do (two commits between them leave it down); both bits: every commit raises one, so every commit after the bind is a packet and any before it is reported once at the bind. A cross or detach is `changed()`: it marks every set that watches the description (`watched_by`, before its look), which looks again and takes the new `R`. |
+    ///
+    /// Costs, all spurious and harmless: one extra pass of a wait for a name after the first cross or detach (MOVED is up at its bind); an extra look of a set per bind of its change watch; an
+    /// `EPOLLET` registration of a Fresh or Bound socket (which can only be told `POLLOUT`) is told it once more per commit of the record.
     ///
     /// The copy's cursor (`rec_serial`) is not part of any wait: it is only the start of the next peek, and moves with the install (or when the message is looked at and is unusable).
     ///
@@ -2143,6 +2143,8 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
     let nonblock = flags & MSG_DONTWAIT != 0 || u.nonblocking();
     let ms = u.rcv_ms.load(Ordering::Relaxed);
     let deadline = deadline_of(ms);
+    // (the wait for a name: one port for the whole call, made at the first pass that needs it)
+    let mut armed: Option<crate::poll::EdgeWait> = None;
     loop {
         // (the state is read each time round: another thread may bind or connect the socket meanwhile)
         let st = u.state();
@@ -2169,27 +2171,39 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
             if let Err(e) = u.share() {
                 return failn(e);
             }
-            // (the arming protocol, in the order its table says: MOVED is lowered **before** `rec` is read; everything is bound on a port of the wait's own **before** the state is looked
-            // at; a refusal of the port is a refusal of the call)
-            let moved = u.flags.moved_arm();
+            // (the arming protocol, in the order its table says. One port for the whole call, made before anything is read: **MOVED is bound first, and nobody lowers it**, so a cross
+            // or detach at any time after this is a packet (one before it is reported once, at the bind, as a spurious pass of the loop below, which then finds it bound already and
+            // does not report again); then each pass binds what the state it is about to read can change, and only then reads and looks)
+            if armed.is_none() {
+                match crate::poll::EdgeWait::empty() {
+                    Ok(w) => {
+                        let ok = match u.flags.moved_watch() {
+                            Some((ev, bit)) => w.set(2, Some((ev, bit, true))).is_ok(),
+                            None => true,
+                        };
+                        if !ok {
+                            return failn(ENOMEM);
+                        }
+                        armed = Some(w);
+                    }
+                    Err(e) => return failn(e),
+                }
+            }
+            let w = armed.as_ref().unwrap();
             let Some(b) = u.flags.gate().shut_rd_or_bound_binding() else {
                 return failn(EMFILE);
             };
-            let mut watch = alloc::vec![(b.0, b.1, false)];
-            if let Some((r, bit)) = u.change_binding() {
-                watch.push((r, bit, true));
-            }
-            if let Some((ev, bit)) = moved {
-                watch.push((ev, bit, true));
-            }
-            let Ok(armed) = crate::poll::EdgeWait::watching(&watch) else {
+            // (what the state can change, bound before the state is read: the event's levels, and R's down change bit, read now and bound EDGE)
+            if w.set(0, Some((b.0, b.1, false))).is_err()
+                || w.set(1, u.change_binding().map(|(r, bit)| (r, bit, true)))
+                    .is_err()
+            {
                 return failn(ENOMEM);
-            };
+            }
             if !u.state().is_unbound() {
                 continue;
             }
-            let waited = armed.next_until(deadline, ms == 0);
-            drop(armed);
+            let waited = w.next_until(deadline, ms == 0);
             NAME_WAKES.fetch_add(1, Ordering::SeqCst);
             if let Err(e) = waited {
                 return failn(e);
@@ -2448,7 +2462,11 @@ pub fn look(u: &UnixObj, want: i16, edge: bool) -> Result<Look, c_int> {
                 now,
                 always: now,
                 watch: changed
-                    .map(|(object, mask)| Watch { object, mask })
+                    .map(|(object, mask)| Watch {
+                        object,
+                        mask,
+                        edge: true,
+                    })
                     .into_iter()
                     .collect(),
                 marks: None,
@@ -2462,7 +2480,8 @@ pub fn look(u: &UnixObj, want: i16, edge: bool) -> Result<Look, c_int> {
                 always: 0,
                 watch: alloc::vec![Watch {
                     object: rd,
-                    mask: rxm
+                    mask: rxm,
+                    edge: false,
                 }],
                 marks: None,
             })
@@ -2483,6 +2502,7 @@ pub fn look(u: &UnixObj, want: i16, edge: bool) -> Result<Look, c_int> {
                     watch.push(Watch {
                         object: m.rx,
                         mask: rxm | txm,
+                        edge: false,
                     });
                 }
             } else {
@@ -2490,22 +2510,32 @@ pub fn look(u: &UnixObj, want: i16, edge: bool) -> Result<Look, c_int> {
                     watch.push(Watch {
                         object: m.rx,
                         mask: rxm,
+                        edge: false,
                     });
                 }
                 if has_tx && txm != 0 {
                     watch.push(Watch {
                         object: m.tx,
                         mask: txm,
+                        edge: false,
                     });
                 }
             }
             if let Some((object, mask)) = changed {
-                watch.push(Watch { object, mask });
+                watch.push(Watch {
+                    object,
+                    mask,
+                    edge: true,
+                });
             }
             // (a `shutdown(SHUT_RD)` by another process that holds the socket: its event says so)
             if !local.shut_rd {
                 if let Some((object, mask)) = u.flags.gate().shut_rd_binding() {
-                    watch.push(Watch { object, mask });
+                    watch.push(Watch {
+                        object,
+                        mask,
+                        edge: false,
+                    });
                 }
             }
             Ok(Look {
