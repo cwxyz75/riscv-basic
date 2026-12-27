@@ -471,8 +471,7 @@ impl SockObj {
     fn live_endpoint(&self) -> Option<Arc<Ep>> {
         let ep = self.endpoint()?;
         if matches!(&*ep, Ep::Listener(l) if l.is_shut()) {
-            self.give_up_connect(&ep);
-            self.shared.lock().listening_ended = true;
+            self.end_listening(&ep);
             return None;
         }
         Some(ep)
@@ -492,18 +491,27 @@ impl SockObj {
         self.changed();
     }
 
-    /// Give up the endpoint of a connect that failed, if it is still the socket's. The caller holds `ctl`.
-    fn give_up_connect(&self, ep: &Arc<Ep>) {
+    /// Give up the endpoint of a connect that failed, if it is still the socket's: whether it was given up. The caller holds `ctl`.
+    fn give_up_connect(&self, ep: &Arc<Ep>) -> bool {
         {
             let mut s = self.shared.lock();
             if !s.is_on(ep) {
-                return;
+                return false;
             }
             s.ep = None;
         }
         self.rx.lock().ep = None;
         self.tx.lock().ep = None;
         self.changed();
+        true
+    }
+
+    /// Give up a listener's endpoint because its listening ended, and mark the socket so (`connect` is `EINVAL` until it listens again) only if it was given up here: a `listen` by another
+    /// thread may have published a new listener since, which stays. The caller holds `ctl`.
+    fn end_listening(&self, ep: &Arc<Ep>) {
+        if self.give_up_connect(ep) {
+            self.shared.lock().listening_ended = true;
+        }
     }
 }
 
@@ -978,7 +986,10 @@ pub extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
     };
     let _ctl = sock.ctl.lock();
     // (a holder that ended the listening (`shutdown(SHUT_RD)`) ended it for every holder: this one finds its endpoint dead, and `listen` starts afresh, as Linux's does on the one socket)
-    let _ = sock.live_endpoint();
+    // (a socket that already listens: Linux only updates the backlog and says 0. The stack's accept queue keeps the size it was made with here)
+    if matches!(sock.live_endpoint().as_deref(), Some(Ep::Listener(_))) {
+        return 0;
+    }
     let (bound, snd, rcv, nodelay) = {
         let s = sock.shared.lock();
         if !sock.stream || s.ep.is_some() {
@@ -1060,9 +1071,8 @@ pub unsafe extern "C" fn accept4(
             Err(NetError::Stack(proto::net::status::NOT_LISTENING)) => {
                 let _ctl = sock.ctl.lock();
                 if let Some(ep) = &ep {
-                    sock.give_up_connect(ep);
+                    sock.end_listening(ep);
                 }
-                sock.shared.lock().listening_ended = true;
                 return fail(EINVAL);
             }
             Err(e) => return fail(errno_of_net(e)),
@@ -1890,9 +1900,8 @@ pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
             }
             let _ctl = sock.ctl.lock();
             if let Some(ep) = &ep {
-                sock.give_up_connect(ep);
+                sock.end_listening(ep);
             }
-            sock.shared.lock().listening_ended = true;
         }
         // (a datagram socket with no endpoint yet: its read half, as it was)
         None if !sock.stream && how == 0 => {

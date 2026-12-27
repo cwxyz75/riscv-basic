@@ -121,6 +121,7 @@ ok: a write of no bytes after SHUT_WR is EPIPE on a socketpair too
 ok: a fresh stream socket polled for POLLIN is POLLHUP
 ok: and for POLLIN | POLLOUT it is POLLOUT | POLLHUP
 ok: a listener for the blocked accept
+ok: listen of a socket that already listens is 0
 ok: shutdown(SHUT_RD) of the listener while a thread is blocked in accept
 ok: the blocked accept returns EINVAL
 ok: a connect to it is refused

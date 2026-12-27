@@ -3,11 +3,11 @@ use sockshim::*;
 
 #[test]
 fn the_errno_table_is_the_one_in_the_spec() {
-    // S9-SPEC 9.5: statuses 1 to 16
+    // S9-SPEC 9.5: statuses 1 to 16, then 17, 18 and (20: SC3, pending D37)
     let want = [
         (1, EINVAL),
         (18, ECONNABORTED),
-        // NOT_LISTENING (SC3): spelled out, since the fallback is EINVAL too and would hide a missing arm
+        // NOT_LISTENING (SC3): this row documents the value, and cannot tell the arm from the `_ => EINVAL` fallback (both give EINVAL); the number is pinned by proto/tests/wire.rs
         (20, EINVAL),
         (2, EACCES),
         (3, EADDRINUSE),

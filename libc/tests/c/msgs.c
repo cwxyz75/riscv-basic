@@ -706,6 +706,7 @@ static void tcp_listener_end_test(void) {
     int l = bound_to(SOCK_STREAM, STATE_PORT + 4);
     struct sockaddr_in la = loopback(STATE_PORT + 4);
     CHECK(l >= 0 && listen(l, 4) == 0, "a listener for the blocked accept");
+    CHECK(listen(l, 8) == 0, "listen of a socket that already listens is 0");
     struct blocked a = {.fd = l};
     pthread_t t;
     pthread_create(&t, NULL, accepter, &a);
