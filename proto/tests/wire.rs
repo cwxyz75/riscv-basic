@@ -1118,7 +1118,9 @@ mod streams {
         );
         // SKT2: the notices of posted accepts are retired, and the bit on the listener and the new status take their own numbers
         assert_eq!(pn::LISTENER_WAITING, 1 << 24);
+        assert_eq!(pn::LISTENER_SHUT, 1 << 25);
         assert_eq!(pn::status::NONE_WAITING, 19);
+        assert_eq!(pn::status::NOT_LISTENING, 20);
         // SKT1: a stream's state is five user bits of the client's socket end (S9-SPEC 8.5, as amended on 2026-12-20), and the two new ops follow `Accept`
         assert_eq!(
             [

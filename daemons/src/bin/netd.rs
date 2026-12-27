@@ -406,9 +406,9 @@ struct Netd {
 fn fin_then_shutdown(sock: u64, late: bool) {
     if late {
         sys::socket_shutdown(sock, abi::socket_shutdown_how::WRITE);
-        // (the gap is the test's to end: it sets the user bit on this end when it has seen the end with no FIN in the word that showed it, and the bit FIN follows; with no test the
-        // gap is 200 ms at most. A fixed spin was a race the reader had to win)
-        let _ = sys::object_wait(sock, 1 << 24, sys::clock_get() + 200);
+        // (the gap is the test's to end: it sets the user bit on this end when it has seen the end with no FIN in the word that showed it; the client's close or the stack's own
+        // teardown ends the wait too, so that nothing waits for a thing that cannot come)
+        let _ = sys::object_wait(sock, (1 << 24) | signals::PEER_CLOSED, u64::MAX);
         let _ = sys::object_signal_peer(sock, 0, pn::bits::FIN);
     } else {
         let _ = sys::object_signal_peer(sock, 0, pn::bits::FIN);
@@ -1636,18 +1636,27 @@ impl Netd {
                 return self.ep_reply(rq, pn::status::OK, &pn::encode_query_reply(&q));
             }
             // (SC3: a holder's `shutdown(SHUT_RD)` of the listening socket ends the listening for every holder: the connections that waited are reset, the port is free, and the
-            // bit goes up and stays up so that each holder's `Accept` (a blocked one wakes) is answered `BAD_REQUEST`. Idempotent)
-            Some(EpRequest::Abort) if hs.is_empty() => {
+            // bit goes up and stays up (it no longer says that a connection waits, NET25) so that each holder's `Accept` (a blocked one wakes) is answered `NOT_LISTENING`. A call, as the
+            // stream's `Abort` is: written plainly it is a violation. Idempotent)
+            Some(EpRequest::Abort) if hs.is_empty() && rq.rid != 0 => {
                 let first = match self.core.conn_mut(key) {
-                    Some(Conn::TcpListener { shut, .. }) => !core::mem::replace(shut, true),
-                    _ => false,
+                    Some(Conn::TcpListener { shut, account, .. }) if !*shut => {
+                        *shut = true;
+                        Some(*account)
+                    }
+                    _ => None,
                 };
-                if first {
-                    let account = self.account_of_key(key);
+                if let Some(account) = first {
+                    // (the charge the listener was admitted with, not the channel's account: the one the refund goes back to)
                     self.listener_closed(lid, account);
                     if let Some(ch) = self.core.channel_of(key) {
-                        let _ = sys::object_signal_peer(ch, 0, pn::LISTENER_WAITING);
+                        let _ = sys::object_signal_peer(
+                            ch,
+                            0,
+                            pn::LISTENER_WAITING | pn::LISTENER_SHUT,
+                        );
                     }
+                    self.more = true;
                 }
                 return self.ep_reply(rq, pn::status::OK, &[]);
             }
@@ -1664,7 +1673,7 @@ impl Netd {
             Some(Conn::TcpListener { shut: true, .. })
         ) {
             close_all(&[ch, sock]);
-            return self.ep_reply(rq, pn::status::BAD_REQUEST, &[]);
+            return self.ep_reply(rq, pn::status::NOT_LISTENING, &[]);
         }
         // (a refusal closes what the call carried, leaves the queue as it was, and keeps the bit as it was: the connection is still at the head)
         let refuse = |d: &mut Netd, status: i32| {

@@ -61,6 +61,7 @@ pub fn errno_of_status(s: i32) -> i32 {
         16 => EINVAL,       // BadHandle: a library bug
         17 => ENOBUFS,      // NoMemory: an allocation of the stack failed
         18 => ECONNABORTED, // Aborted: the failure was already reported
+        20 => EINVAL,       // NotListening: a holder ended the listening (`shutdown(SHUT_RD)`)
         -109 => ENETDOWN,   // the registry's UNAVAILABLE: the stack is gone
         _ => EINVAL,
     }
@@ -390,7 +391,12 @@ pub fn events(kind: Kind, signals: u32, local: Local) -> i16 {
         }
         Kind::Listener => {
             // (a connection waits: the stack's bit on the listener's channel, which it raises at every arrival and lowers when the queue is empty)
-            set(has(proto::net::LISTENER_WAITING), POLLIN);
+            // (a listener a holder ended (SC3, `shutdown(SHUT_RD)`) is what Linux's is: not readable, writable, hung up. The bit that says a connection waits stays up with it, for the accept that wakes)
+            if has(proto::net::LISTENER_SHUT) {
+                set(true, POLLOUT | POLLHUP);
+            } else {
+                set(has(proto::net::LISTENER_WAITING), POLLIN);
+            }
             set(gone, POLLHUP);
         }
         Kind::Udp => {
@@ -449,6 +455,7 @@ pub fn signals_to_watch(kind: Kind, want: i16, local: Local, now: u32) -> u32 {
         s::WRITE_SHUT,
         proto::net::udp_bits::ERROR,
         proto::net::LISTENER_WAITING,
+        proto::net::LISTENER_SHUT,
     ]
     .into_iter()
     .filter(|&bit| {

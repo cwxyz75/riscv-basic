@@ -2040,8 +2040,8 @@ fn shutdown_read_model(flags: u64) {
     let seen = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let seen2 = seen.clone();
     let writer = thread::spawn(move || {
-        // (one write: loom's exhaustive search of a second one cost a minute, and the take that matters is the first one that finds the shutdown)
-        for _ in 0..1 {
+        // (loom's exhaustive search of a second write cost a minute, so under loom there is one; shuttle samples schedules and keeps the second)
+        for _ in 0..if cfg!(loom) { 1 } else { 2 } {
             let after = done2.load(std::sync::atomic::Ordering::SeqCst);
             let r = hot_run(&sh2, |v, jobs| {
                 hot::socket_write(
@@ -2061,7 +2061,8 @@ fn shutdown_read_model(flags: u64) {
         }
     });
     let poller = thread::spawn(move || {
-        for _ in 0..1 {
+        // (one poll under loom for the same reason)
+        for _ in 0..if cfg!(loom) { 1 } else { 2 } {
             let items = full_run(&reg2, |g| {
                 port_poll_many_in(g, &btable, port, &mut Jobs::new(), 4, false).unwrap()
             });

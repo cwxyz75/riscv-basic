@@ -118,6 +118,8 @@ ok: a write of no bytes after it is EPIPE, as a write of one is
 ok: a write of one byte is EPIPE
 ok: a socketpair for the same
 ok: a write of no bytes after SHUT_WR is EPIPE on a socketpair too
+ok: a fresh stream socket polled for POLLIN is POLLHUP
+ok: and for POLLIN | POLLOUT it is POLLOUT | POLLHUP
 ok: a listener for the blocked accept
 ok: shutdown(SHUT_RD) of the listener while a thread is blocked in accept
 ok: the blocked accept returns EINVAL
@@ -129,6 +131,11 @@ ok: a listener for a forked holder
 ok: shutdown(SHUT_RD) of the listener the other process is blocked in accept on
 ok: its accept returns EINVAL: the listening ended for every holder
 ok: and a connect is refused
+ok: a listener for a holder that polls and listens
+ok: a gate for the holder
+ok: shutdown(SHUT_RD) of a listener another process holds
+ok: the process that ended it polls POLLOUT | POLLHUP
+ok: the other polls POLLOUT | POLLHUP, listens again and a connect to it works
 ok: a listener with no backlog, for a connect that waits
 ok: shutdown of a socket whose connect waits in another thread is 0
 ok: the waiting connect returns ECONNRESET
@@ -136,6 +143,12 @@ ok: and the connect took the error: SO_ERROR is clear
 ok: shutdown of a nonblocking connect that waits is 0
 ok: SO_ERROR of it is ECONNRESET
 ok: and once
+ok: an abandoned nonblocking connect whose error is not read
+ok: a connect of it to a port nobody listens on is ECONNREFUSED
+ok: and the stale ECONNRESET is gone: SO_ERROR is clear
+ok: a listener for the rounds
+ok: every round ends as a connect that connected or one that was reset, never a mixture
+ok: and every connect returned
 ok: a connected pair to reset
 ok: a write of no bytes on a reset connection is ECONNRESET
 ok: shutdown(SHUT_WR) of it is ENOTCONN

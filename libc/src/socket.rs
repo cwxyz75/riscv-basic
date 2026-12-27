@@ -868,6 +868,8 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
         }
         Err(e) => return fail(e),
     };
+    // (a new connect clears the error an abandoned one left, as Linux's `tcp_connect_init` clears `sk_err`)
+    sock.shared.lock().so_error = 0;
     sock.publish(Some(ep.clone()));
     drop(ctl);
     let Ep::Stream(st) = &*ep else {
@@ -894,7 +896,9 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
     loop {
         match st.link() {
             Link::Up => {
-                // (a `shutdown` of the socket abandoned this connect, and the handshake finished first: the socket has no endpoint, and the connect is as reset as Linux's)
+                // (a `shutdown` of the socket may abandon this connect as the handshake finishes: under `ctl`, as `shutdown`'s look is, so that the two linearise: either the connect is
+                // done and the shutdown finds the link up, or the shutdown abandoned it first and the connect is as reset as Linux's)
+                let _ctl = sock.ctl.lock();
                 if sock.shared.lock().is_on(&ep) {
                     return 0;
                 }
@@ -956,6 +960,12 @@ pub extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
         Err(e) => return fail(e),
     };
     let _ctl = sock.ctl.lock();
+    // (a holder that ended the listening (`shutdown(SHUT_RD)`) ended it for every holder: this one finds its endpoint dead, and `listen` starts afresh, as Linux's does on the one socket)
+    if let Some(ep) = sock.endpoint() {
+        if matches!(&*ep, Ep::Listener(l) if l.is_shut()) {
+            sock.give_up_connect(&ep);
+        }
+    }
     let (bound, snd, rcv, nodelay) = {
         let s = sock.shared.lock();
         if !sock.stream || s.ep.is_some() {
@@ -1030,7 +1040,7 @@ pub unsafe extern "C" fn accept4(
             }
             // (the listening was ended by a holder's `shutdown(SHUT_RD)`: for every holder, in the stack. This holder's socket is unlistened too, so a `listen` works again, and the
             // accept is `EINVAL`, as Linux's)
-            Err(NetError::Stack(proto::net::status::BAD_REQUEST)) => {
+            Err(NetError::Stack(proto::net::status::NOT_LISTENING)) => {
                 let _ctl = sock.ctl.lock();
                 if let Some(ep) = &ep {
                     sock.give_up_connect(ep);
@@ -1813,10 +1823,12 @@ pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
                     // (a connect under way: Linux disconnects it and says 0, whichever half is named, and `sk_err` is `ECONNRESET`: a `connect` that waits returns it at once, and
                     // `SO_ERROR` has it otherwise. The socket is as it was before the connect)
                     Link::Connecting => {
-                        if let Some(ep) = &ep {
-                            sock.shared.lock().so_error = ECONNRESET;
-                            sock.give_up_connect(ep);
-                        }
+                        // (the endpoint read before the lock may have been given up by another shutdown since: that one made the socket as it was, and this one finds no connection)
+                        let Some(ep) = ep.as_ref().filter(|ep| sock.shared.lock().is_on(ep)) else {
+                            return fail(ENOTCONN);
+                        };
+                        sock.shared.lock().so_error = ECONNRESET;
+                        sock.give_up_connect(ep);
                         true
                     }
                 }
@@ -2182,6 +2194,13 @@ pub fn look(sock: &SockObj, want: i16, edge: bool) -> Result<Look, c_int> {
                     w.mask |= sig::WRITABLE;
                 }
             }
+        }
+        // (a stream socket with no connection, never connected or ended by a `shutdown` of its listening: Linux's TCP_CLOSE, writable and hung up, which is what a poll of
+        // a listener another holder ended says too (SC3))
+        None if sock.stream => {
+            let now = sockshim::POLLOUT | sockshim::POLLHUP;
+            out.now = now;
+            out.always = now;
         }
         None => {}
     }

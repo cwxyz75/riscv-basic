@@ -5863,7 +5863,11 @@ pub fn net_a_client_that_shut_read_and_closed_resets_what_the_peer_sends_next() 
             !s.was_reset(),
             "bytes after SHUT_RD do not reset the connection"
         );
-        drop(c);
+        // (the client's socket closes and its channel stays open: the stack's own look at the socket is all there is to tell it that nobody will read: the kernel answers its write
+        // BAD_STATE before PEER_CLOSED, and only the look at PEER_CLOSED turns that into a reset. With the channel closed too the stream is draining and a release resets the
+        // data anyway, which is why this test does not close it)
+        let mut c = c;
+        c.close_socket_only();
         nap(50)?;
         // (the peer sends again: with the client gone nobody will read it, so the stack answers with a reset)
         let mut reset = false;

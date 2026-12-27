@@ -69,6 +69,9 @@ pub mod status {
     /// `Accept` found no connection waiting (another holder of the listener took it): the halves it carried are closed, the bit that says a connection
     /// waits is down, and the caller waits for it to rise (SKT2). Linux's `EAGAIN` for a nonblocking `accept`.
     pub const NONE_WAITING: i32 = 19;
+    /// The listener was ended by a holder's `shutdown(SHUT_RD)` (an `Abort` call on its channel, SC3): no connection will come, and every holder's `Accept` gets this, at once.
+    /// Linux's `EINVAL` for an `accept` of a socket that is not listening. It is the one status for which a library gives up its listening endpoint.
+    pub const NOT_LISTENING: i32 = 20;
 }
 
 pub mod kind {
@@ -606,10 +609,15 @@ pub mod ep {
     // (0x84, `ConnInfo`, is retired with posted accepts: `retired`)
 }
 
-/// The user bit the stack sets on a **listener's channel** (the client's end, with `object_signal_peer`) while a connection waits in its accept queue
+/// The user bit the stack sets on a **listener's channel** (the client's end, with `object_signal_peer`) while a connection waits in its accept queue, or for good once the listener is shut
 /// (SKT2, S9-SPEC 8.3 as amended on 2026-12-20): user bit 0. The stack sets it at **every** arrival (a level that is raised again, so that an
-/// edge-triggered watcher hears each one) and clears it, before it answers an `Accept`, when the queue is empty.
+/// edge-triggered watcher hears each one) and clears it, before it answers an `Accept`, when the queue is empty. Not while the listener is shut ([`LISTENER_SHUT`]): then it stays up.
 pub const LISTENER_WAITING: u32 = 1 << 24;
+
+/// The user bit the stack sets on a **listener's channel** for good when a holder ended the listening (`Abort` on the listener's channel, SC3: `shutdown(SHUT_RD)` of a listening socket):
+/// user bit 1. [`LISTENER_WAITING`] is raised with it and stays up, so that every blocked `accept` wakes, and each `Accept` is answered `NOT_LISTENING`; a library that polls the
+/// listener says what Linux says of a socket that is not listening (`POLLHUP`), and one that is asked to `listen` again starts afresh.
+pub const LISTENER_SHUT: u32 = 1 << 25;
 
 /// The user bits the stack sets on the **client's socket end** with `object_signal_peer` (SKT1, S9-SPEC 8.5 as amended on 2026-12-20). Bits 0 to 3
 /// are levels and are never cleared; the stack sets the bit **first** and then shuts or closes its end, so a holder that sees the shutdown or the close
@@ -699,6 +707,8 @@ pub enum EpRequest<'a> {
         rcv_buf: u32,
     },
     /// A call on a stream endpoint, answered at once with a status (`OK`: the connection has been reset; idempotent). The stack has applied it when it answers.
+    /// On a **listener's** channel (with no handle; SC3, the deviation recorded in the PR) it ends the listening for every holder: the queued connections are reset, the port is free, `LISTENER_WAITING` and
+    /// `LISTENER_SHUT` go up for good, and every `Accept` is answered `NOT_LISTENING`. Idempotent; written plainly (not a call) it is a violation, as on a stream.
     Abort,
     /// A call on a stream endpoint, answered at once with a status: `OK` when the option is in force in the stack, `BAD_REQUEST` for an option or a value the
     /// stack refuses ([`option_valid`]). The stack has applied it when it answers.

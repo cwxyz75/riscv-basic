@@ -693,6 +693,16 @@ static void *connecter(void *arg) {
 /* shutdown(SHUT_RD) of a listening socket ends the listening, for every holder and every thread: a blocked accept returns EINVAL at once, later connects are refused, a later accept is
  * EINVAL, and the socket can listen again. A process that forked from it sees the same. */
 static void tcp_listener_end_test(void) {
+    /* a stream socket with no connection is Linux's TCP_CLOSE: hung up whatever is asked, and writable when that is asked */
+    int fresh = socket(AF_INET, SOCK_STREAM, 0);
+    struct pollfd pf = {fresh, POLLIN, 0};
+    poll(&pf, 1, 0);
+    CHECK(pf.revents == POLLHUP, "a fresh stream socket polled for POLLIN is POLLHUP");
+    pf.events = POLLIN | POLLOUT;
+    pf.revents = 0;
+    poll(&pf, 1, 0);
+    CHECK(pf.revents == (POLLOUT | POLLHUP), "and for POLLIN | POLLOUT it is POLLOUT | POLLHUP");
+    close(fresh);
     int l = bound_to(SOCK_STREAM, STATE_PORT + 4);
     struct sockaddr_in la = loopback(STATE_PORT + 4);
     CHECK(l >= 0 && listen(l, 4) == 0, "a listener for the blocked accept");
@@ -733,6 +743,36 @@ static void tcp_listener_end_test(void) {
     CHECK(connect(c, (struct sockaddr *)&la, sizeof la) < 0 && errno == ECONNREFUSED, "and a connect is refused");
     close(c);
     close(l);
+
+    /* a holder that did not call accept sees it too: the socket polls as one that is not listening (POLLOUT | POLLHUP, not POLLIN) in the process that ended it and in the other, and the
+     * other can listen again (the socket is one) */
+    l = bound_to(SOCK_STREAM, STATE_PORT + 8);
+    la = loopback(STATE_PORT + 8);
+    CHECK(l >= 0 && listen(l, 4) == 0, "a listener for a holder that polls and listens");
+    int gate[2];
+    CHECK(pipe(gate) == 0, "a gate for the holder");
+    k = fork();
+    if (k == 0) {
+        char g;
+        read(gate[0], &g, 1);
+        struct pollfd p = {l, POLLIN | POLLOUT, 0};
+        poll(&p, 1, 0);
+        if (p.revents != (POLLOUT | POLLHUP)) _exit(1);
+        if (listen(l, 4) != 0) _exit(2);
+        int cc = socket(AF_INET, SOCK_STREAM, 0);
+        if (connect(cc, (struct sockaddr *)&la, sizeof la) != 0) _exit(3);
+        _exit(0);
+    }
+    CHECK(shutdown(l, SHUT_RD) == 0, "shutdown(SHUT_RD) of a listener another process holds");
+    struct pollfd pe = {l, POLLIN | POLLOUT, 0};
+    poll(&pe, 1, 0);
+    CHECK(pe.revents == (POLLOUT | POLLHUP), "the process that ended it polls POLLOUT | POLLHUP");
+    write(gate[1], "x", 1);
+    waitpid(k, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "the other polls POLLOUT | POLLHUP, listens again and a connect to it works");
+    close(gate[0]);
+    close(gate[1]);
+    close(l);
 }
 
 /* shutdown of a socket whose connect is waiting in another thread: the connect returns ECONNRESET at once, and SO_ERROR is then clear; a nonblocking connect that was abandoned leaves ECONNRESET
@@ -764,10 +804,62 @@ static void tcp_connect_abandoned_test(void) {
     CHECK(getsockopt(c4, SOL_SOCKET, SO_ERROR, &e, &el) == 0 && e == ECONNRESET, "SO_ERROR of it is ECONNRESET");
     e = -1;
     CHECK(getsockopt(c4, SOL_SOCKET, SO_ERROR, &e, &el) == 0 && e == 0, "and once");
+    /* the error an abandoned connect left and nobody read is gone when the socket connects again: a connect that is refused says its own error, and SO_ERROR is clear after it */
+    int c5 = socket(AF_INET, SOCK_STREAM, 0);
+    fcntl(c5, F_SETFL, O_NONBLOCK);
+    connect(c5, (struct sockaddr *)&ba, sizeof ba);
+    msleep(100);
+    CHECK(shutdown(c5, SHUT_RDWR) == 0, "an abandoned nonblocking connect whose error is not read");
+    fcntl(c5, F_SETFL, 0);
+    struct sockaddr_in none = loopback(STATE_PORT + 9);
+    errno = 0;
+    CHECK(connect(c5, (struct sockaddr *)&none, sizeof none) < 0 && errno == ECONNREFUSED, "a connect of it to a port nobody listens on is ECONNREFUSED");
+    e = -1;
+    CHECK(getsockopt(c5, SOL_SOCKET, SO_ERROR, &e, &el) == 0 && e == 0, "and the stale ECONNRESET is gone: SO_ERROR is clear");
+    close(c5);
     close(c1);
     close(b.fd);
     close(c4);
     close(bl);
+}
+
+/* a connect that waits in one thread and a shutdown of the socket in another, in many rounds with the shutdown at every delay: whichever comes first, the outcome is one of two. A connect that
+ * returned 0 is a connection (getpeername says so, SO_ERROR is clear, nothing reset it); one that failed is ECONNRESET and the socket is not connected. Never a connect that returned 0 and a
+ * socket with no connection. */
+static void tcp_connect_vs_shutdown_stress_test(void) {
+    int l = bound_to(SOCK_STREAM, STATE_PORT + 10);
+    struct sockaddr_in la = loopback(STATE_PORT + 10);
+    CHECK(l >= 0 && listen(l, 64) == 0, "a listener for the rounds");
+    fcntl(l, F_SETFL, O_NONBLOCK);
+    int bad = 0, won = 0, abandoned = 0;
+    for (int round = 0; round < 60; round++) {
+        struct blocked b = {.fd = socket(AF_INET, SOCK_STREAM, 0), .addr = la};
+        pthread_t t;
+        pthread_create(&t, NULL, connecter, &b);
+        for (volatile int spin = (round % 12) * 300; spin > 0; spin--) {}
+        if (round % 3 == 0) usleep((round % 7) * 150);
+        shutdown(b.fd, SHUT_WR);
+        pthread_join(t, NULL);
+        struct sockaddr_in peer;
+        socklen_t pl = sizeof peer;
+        int connected = getpeername(b.fd, (struct sockaddr *)&peer, &pl) == 0;
+        int e = -1;
+        socklen_t el = sizeof e;
+        getsockopt(b.fd, SOL_SOCKET, SO_ERROR, &e, &el);
+        if (b.result == 0) {
+            won++;
+            if (!connected || e != 0) bad++;
+        } else {
+            abandoned++;
+            if (b.err != ECONNRESET || connected || e != 0) bad++;
+        }
+        close(b.fd);
+        int a;
+        while ((a = accept4(l, NULL, NULL, SOCK_NONBLOCK)) >= 0) close(a);
+    }
+    CHECK(bad == 0, "every round ends as a connect that connected or one that was reset, never a mixture");
+    CHECK(won + abandoned == 60, "and every connect returned");
+    close(l);
 }
 
 /* a connection the peer reset: a write of no bytes says ECONNRESET, and shutdown says ENOTCONN, as a closed socket does */
@@ -875,6 +967,7 @@ int msgs_test(int argc, char **argv) {
     tcp_shutdown_states_test();
     tcp_listener_end_test();
     tcp_connect_abandoned_test();
+    tcp_connect_vs_shutdown_stress_test();
     tcp_reset_states_test();
     printf(failures ? "FAILED: %d\n" : "all ok\n", failures);
     return failures ? 1 : 0;

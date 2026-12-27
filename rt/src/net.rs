@@ -746,7 +746,7 @@ impl Listener {
     }
 
     /// End the listening for every holder (`shutdown(SHUT_RD)` of a listening socket, SC3): the stack resets the connections that waited and frees the port, and every holder's
-    /// `accept` (a blocked one wakes) fails with `Stack(BAD_REQUEST)`. A call, answered once it is in force; idempotent.
+    /// `accept` (a blocked one wakes) fails with `Stack(NOT_LISTENING)`. A call, answered once it is in force; idempotent.
     pub fn shutdown(&self) -> Result<(), NetError> {
         match ep_call_with(self.ch, &pn::encode_abort(), &[], u64::MAX, true)? {
             (0, _) => Ok(()),
@@ -757,6 +757,12 @@ impl Listener {
     /// The object and signals that say a connection waits (the stack's bit), or that the stack has gone.
     pub fn accept_wait(&self) -> (u64, u32) {
         (self.ch, pn::LISTENER_WAITING | signals::PEER_CLOSED)
+    }
+
+    /// Was the listening ended by a holder's `shutdown(SHUT_RD)` ([`Listener::shutdown`])?
+    pub fn is_shut(&self) -> bool {
+        let r = sys::object_signals(self.ch);
+        r.status == 0 && r.a1 as u32 & pn::LISTENER_SHUT != 0
     }
 
     /// Does a connection wait (the bit is up)?
@@ -1005,6 +1011,12 @@ impl Stream {
     }
     pub fn socket(&self) -> u64 {
         self.sock
+    }
+    /// Close the data socket and keep the channel: the client's end of the byte stream is gone and the endpoint is not (a test of the stack's own look at a socket whose peer closed before
+    /// the channel did). The handle is 0 after this, and every call on the socket fails.
+    pub fn close_socket_only(&mut self) {
+        sys::handle_close(self.sock);
+        self.sock = 0;
     }
     pub fn channel(&self) -> u64 {
         self.ch

@@ -277,6 +277,7 @@ fn the_watched_signals_are_neither_too_many_nor_too_few() {
         s::WRITE_SHUT,
         proto::net::udp_bits::ERROR,
         proto::net::LISTENER_WAITING,
+        proto::net::LISTENER_SHUT,
     ];
     for kind in kinds {
         for a in 0..1 << asks.len() {
@@ -391,6 +392,27 @@ fn a_listener_is_readable_while_its_bit_is_up_and_not_otherwise() {
         signals_to_watch(Kind::Listener, POLLOUT, l, 0) & proto::net::LISTENER_WAITING,
         0
     );
+}
+
+/// SC3: a listener a holder ended (`shutdown(SHUT_RD)`) is what Linux's is, `POLLOUT | POLLHUP` and not `POLLIN` (checked on a Linux VM), whatever else is up, and a poll that asks for any of
+/// them watches the bit.
+#[test]
+fn a_listener_that_was_ended_is_hung_up_and_not_readable() {
+    let l = Local::default();
+    let up = proto::net::LISTENER_WAITING | proto::net::LISTENER_SHUT;
+    let e = events(Kind::Listener, up, l);
+    assert_eq!(e & (POLLIN | POLLOUT | POLLHUP), POLLOUT | POLLHUP);
+    assert_eq!(
+        events(Kind::Listener, proto::net::LISTENER_SHUT, l) & POLLIN,
+        0
+    );
+    for want in [POLLIN, POLLOUT] {
+        assert_ne!(
+            signals_to_watch(Kind::Listener, want, l, 0) & proto::net::LISTENER_SHUT,
+            0,
+            "a poll for {want:#x} must hear the end of the listening"
+        );
+    }
 }
 
 /// NR13 (6): the stack's own TIMED_OUT (a TCP connect it gave up on) is ETIMEDOUT, and no status the stack answers is EAGAIN: only a timeout the program set
