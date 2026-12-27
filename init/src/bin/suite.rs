@@ -66621,6 +66621,16 @@ fn a_socket_queued_in_itself_is_collected() -> Outcome {
     r
 }
 
+/// OQ7 (OD465, OD467; acceptance): a description that two processes share (a fresh stream socket shared by `fork`), connected by one holder (a commit to its record that carries the connection's
+/// end), and sent over the connection into its own end's queue, is held by queues alone once every descriptor is closed: the record holds no handle of its own, so the collector frees the cycle
+/// and the record service has no record left (the rig asks it, with the collector settled). Before OQ7 the service's table held the connection's end, which no collector reaches.
+fn a_shared_description_sent_into_its_own_queue_is_collected() -> Outcome {
+    CTEST_COLLECTED.store(true, Ordering::SeqCst);
+    let r = scm_mode(b"cycle");
+    CTEST_COLLECTED.store(false, Ordering::SeqCst);
+    r
+}
+
 /// SKT7 (OD398): a connect to a listener that is full waits for an accept (`ctest unix fullwait`): the blocking connect of a child does not return while the listener's one place is taken, and does when the
 /// parent accepts; a nonblocking connect and one with a send timeout are `EAGAIN`; each accept makes a place.
 fn a_connect_to_a_full_listener_waits_for_an_accept() -> Outcome {
@@ -76849,6 +76859,10 @@ pub fn app_main() -> i32 {
         (
             "a_socket_queued_in_itself_is_collected",
             a_socket_queued_in_itself_is_collected,
+        ),
+        (
+            "a_shared_description_sent_into_its_own_queue_is_collected",
+            a_shared_description_sent_into_its_own_queue_is_collected,
         ),
         (
             "a_connect_to_a_full_listener_waits_for_an_accept",
