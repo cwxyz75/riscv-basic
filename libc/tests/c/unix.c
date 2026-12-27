@@ -1341,6 +1341,7 @@ static void fork_from_a_handler_in_a_name_wait(int flags, int timed) {
         CHECK(n < 0 && e == EINTR, "the parent's wait is EINTR");
     } else {
         if (in_child) _exit(n == 0 ? 0 : 3);
+        printf("note: the restart leg's receive gave %ld, errno %d, handler runs %d\n", n, e, (int)fork_runs);
         CHECK(n == 0, "the parent's wait goes on past the handler and ends when the read side is shut");
         CHECK(child_done(helper), "the helper ends well");
     }
@@ -1349,7 +1350,28 @@ static void fork_from_a_handler_in_a_name_wait(int flags, int timed) {
     close(s);
 }
 
+/* (no handler: a helper's `shutdown(SHUT_RD)` of the shared description ends a receive that waits for a name) */
+static void a_shut_read_side_by_another_holder_ends_a_name_wait(void) {
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0);
+    pid_t helper = -1;
+    CHECK(s >= 0 && (helper = fork()) >= 0, "a helper that will shut the read side");
+    if (helper == 0) {
+        struct pollfd none = {-1, 0, 0};
+        poll(&none, 0, 1000);
+        _exit(shutdown(s, SHUT_RD) == 0 ? 0 : 2);
+    }
+    char b[2];
+    alarm(6);
+    signal(SIGALRM, SIG_DFL);
+    long n = recv(s, b, sizeof b, 0);
+    alarm(0);
+    CHECK(n == 0, "the receive ends with 0 when another holder shuts the read side");
+    CHECK(child_done(helper), "the helper ends well");
+    close(s);
+}
+
 static void a_fork_from_a_handler_in_a_name_wait_is_safe(void) {
+    a_shut_read_side_by_another_holder_ends_a_name_wait();
     fork_from_a_handler_in_a_name_wait(SA_RESTART, 1);
     fork_from_a_handler_in_a_name_wait(0, 1);
     fork_from_a_handler_in_a_name_wait(SA_RESTART, 0);
