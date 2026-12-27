@@ -531,9 +531,10 @@ os-models-objects-ttab:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-stash-shared was not caught by hot_create_concurrency (shuttle)' cargo test -p kcore --release --features fault-stash-shared --test hot_create_concurrency --target-dir target/neg-shuttle lock_free_admission
 
 os-models-objects-inflight:
+# (each loom control runs only the test it must fail: `cargo test` runs the whole binary, and the other test, which passes, takes 53 s to 127 s on a laptop and about twice that on the runner, which the job's 10 minutes did not have; the sockets epic's gate)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test inflight_concurrency --target-dir target/loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-copy-no-barrier was not caught by inflight_concurrency (loom)' cargo test -p kcore --release --features fault-copy-no-barrier --test inflight_concurrency --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-socket-rights-no-shade was not caught by inflight_concurrency (loom)' cargo test -p kcore --release --features fault-socket-rights-no-shade --test inflight_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-copy-no-barrier was not caught by inflight_concurrency (loom)' cargo test -p kcore --release --features fault-copy-no-barrier --test inflight_concurrency --target-dir target/neg-loom -- --exact a_pass_beside_reads_and_writes_frees_nothing_held
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-socket-rights-no-shade was not caught by inflight_concurrency (loom)' cargo test -p kcore --release --features fault-socket-rights-no-shade --test inflight_concurrency --target-dir target/neg-loom -- --exact a_pass_beside_socket_rights_frees_nothing_held
 	
 # The second half of OSP6's checks, a CI job of its own (`models (objects, sweep)`) since the libc-limits epic's gate: `models (objects, in flight)` ran out of its
 # 10 minutes (five recompiles of kcore and a 223 s loom test came to 400 to 562 s on main, and kcore grew).
