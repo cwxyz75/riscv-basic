@@ -52399,6 +52399,14 @@ fn a_steady_writer_does_not_starve_another_of_room() -> Outcome {
         .map_err(|e| msg_e(e, line!()))?;
     let (w, mine) = launch(88)?;
     child_ready(w, mine)?;
+    // (the steady writer holds the whole budget, 64 pages, in dirty pages before the other writer starts, and keeps to those 256 KiB: nothing writes back before the other writer's first request comes and is
+    // refused for the budget, which is then the first request for room. Were the steady writer's own refusal first, its write-back would clear the other writer's pages as well, and the other writer
+    // might never be refused: the run would not show what it is for)
+    let chunk = fsd_pattern(64 * 1024);
+    for k in 0..4u64 {
+        a.write_all(k * 64 * 1024, &chunk)
+            .map_err(|e| msg_e(e, line!()))?;
+    }
     let hs = [
         ok(
             sys::handle_duplicate(b.ch, Rights::SAME.0),
@@ -52431,11 +52439,10 @@ fn a_steady_writer_does_not_starve_another_of_room() -> Outcome {
         Some(S::Ok),
         "ask for the other file"
     );
-    // (the steady writer: 64 KiB at a time over the first 512 KiB of its file, again and again, until the child has its answer)
-    let chunk = fsd_pattern(64 * 1024);
+    // (the steady writer: 64 KiB at a time over the first 256 KiB of its file, again and again, until the child has its answer)
     let (t0, mut i, mut answered) = (sys::clock_get(), 0u64, false);
     while sys::clock_get() < t0 + 30_000 {
-        a.write_all((i % 8) * 64 * 1024, &chunk)
+        a.write_all((i % 4) * 64 * 1024, &chunk)
             .map_err(|e| msg_e(e, line!()))?;
         i += 1;
         let mut probe = [0u8; 4];
