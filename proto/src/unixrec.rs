@@ -52,9 +52,10 @@ pub mod op {
     pub const RELEASE: u16 = 6;
 }
 
-/// The user bits of `R` that the server flips at each commit (`object_signal_peer` on its end, so every holder's end shows them): exactly one is up once a commit has been made, and each
-/// commit flips them. A watcher reads which is up (before it looks at the state) and binds the other, so that a commit that comes after its read is a bit that rises after the binding,
-/// whenever the binding is made. Never left up as a level that would end every wait: a watcher always binds the one that is down.
+/// The user bits of `R` that the server flips at each commit (`object_signal_peer` on its end, so every holder's end shows them): **each commit raises one of the two** (A at an odd
+/// commit, B at an even one) and lowers the other. A watcher binds **both, together with PEER_CLOSED** (a server that died after it parked a commit and before it flipped says so by
+/// PEER_CLOSED alone), edge-triggered and before it looks at the state: every commit after the bind is then a packet, whatever the count, and a bit that is up at the bind is
+/// reported once. Nobody binds the one that is down or reads which is up (that was an alternation a waiter did not need), and nobody lowers anything.
 pub const CHANGED_A: u32 = 1 << 24;
 pub const CHANGED_B: u32 = 1 << 25;
 

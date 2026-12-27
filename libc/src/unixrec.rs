@@ -57,6 +57,9 @@ fn kernel_error(s: i32) -> Error {
         Error::Unavailable
     } else if s == Status::NoMemory.code() {
         Error::Errno(12)
+    } else if s == Status::Quota.code() {
+        // (the handle table is full: the duplicates of a peek)
+        Error::Errno(24)
     } else {
         Error::Errno(5)
     }

@@ -64,8 +64,6 @@ const KEY_DIRTY: u64 = OWN_KEYS;
 const MARKED: u32 = 1 << 24;
 const KEY_CHANNEL: u64 = OWN_KEYS | 1;
 const KEY_BELL: u64 = OWN_KEYS | 2;
-/// An [`EdgeWait`]'s own.
-const KEY_EDGE: u64 = OWN_KEYS | 3;
 /// The keys of an [`EdgeWait::watching`]'s bindings (up to eight).
 const KEY_WATCH: u64 = OWN_KEYS | 16;
 /// A child's handle: the low bits are its number.
@@ -414,6 +412,8 @@ pub struct Set {
     state: Mutex<State>,
     /// The descriptions that changed with no signal to say so, and whether an edge registration is told.
     dirty: Mutex<BTreeMap<u64, bool>>,
+    /// What a sleep of [`EdgeWait`] or [`NameWait`] has bound on the port, by slot: `(object, mask, edge)`.
+    slots: Mutex<[Option<(u64, u32, bool)>; 8]>,
 }
 
 /// A port and the event bound in it for the marks.
@@ -446,11 +446,86 @@ impl Set {
             forks: AtomicU64::new(FORKS.load(Ordering::Relaxed)),
             state: Mutex::new(State::new()),
             dirty: Mutex::new(BTreeMap::new()),
+            slots: Mutex::new([None; 8]),
         }))
     }
 
     fn port(&self) -> u64 {
         self.port.load(Ordering::Acquire)
+    }
+
+    /// Make slot `slot` (0 to 7) of the port's sleep watch `item` (`(object, mask, edge)`; `None`: nothing): bound edge-triggered (every assertion after it is a packet that stays,
+    /// whatever the level does meanwhile) or as a level. What the slot already has is left bound as it is (no report is made again); a different one is unbound first.
+    fn slot_set(&self, slot: usize, item: Option<(u64, u32, bool)>) -> Result<(), c_int> {
+        let mut cur = self.slots.lock();
+        if cur[slot] == item {
+            return Ok(());
+        }
+        if cur[slot].take().is_some() {
+            sys::port_unbind(self.port(), KEY_WATCH + slot as u64);
+        }
+        if let Some((object, mask, edge)) = item {
+            let flags = if edge { port_flags::EDGE } else { 0 };
+            if sys::port_bind_flags(self.port(), object, mask, KEY_WATCH + slot as u64, flags)
+                .status
+                != 0
+            {
+                return Err(ENOMEM);
+            }
+            cur[slot] = item;
+        }
+        Ok(())
+    }
+
+    /// Unbind every slot (a sleep is over, or one that was left by a `longjmp` is found).
+    fn slots_reset(&self) {
+        let mut cur = self.slots.lock();
+        for (i, c) in cur.iter_mut().enumerate() {
+            if c.take().is_some() {
+                sys::port_unbind(self.port(), KEY_WATCH + i as u64);
+            }
+        }
+    }
+
+    /// Sleep until a packet of a slot, the deadline (`EAGAIN`), or a handler that ran (`EINTR` if it has no `SA_RESTART`, or the caller looks again: `Ok`; the handler may have used
+    /// this port and taken the packet that was ours).
+    fn slots_sleep(&self, deadline: u64, restart: bool) -> Result<(), c_int> {
+        loop {
+            self.bind_sources()?;
+            let delivered = crate::sig::deliver();
+            if delivered.ran {
+                return if restart && delivered.restart {
+                    Ok(())
+                } else {
+                    Err(EINTR)
+                };
+            }
+            let alarm = crate::sig::alarm_deadline();
+            let until = if alarm != 0 {
+                deadline.min(alarm)
+            } else {
+                deadline
+            };
+            let mut packets = [rt::PortPacket::default(); 8];
+            let r = sys::port_wait_many(self.port(), &mut packets, until);
+            match r.status() {
+                Some(Status::Ok) => {
+                    if packets[..r.a1]
+                        .iter()
+                        .any(|p| (KEY_WATCH..KEY_WATCH + 8).contains(&p.key))
+                    {
+                        return Ok(());
+                    }
+                }
+                Some(Status::TimedOut) => {
+                    if deadline != NEVER && sys::clock_get() >= deadline {
+                        return Err(EAGAIN);
+                    }
+                }
+                Some(Status::Interrupted) => {}
+                _ => return Err(ENOMEM),
+            }
+        }
     }
 
     fn mark(&self, uid: u64, news: bool) {
@@ -815,105 +890,48 @@ impl Drop for Set {
 /// A sleep for the next edge of one object that a signal's handler can end: a port of its own, which hears what a set's does (a port
 /// cannot be bound to the process's port, so `sig::wait_any` cannot wait for it). Made before the caller looks at what the edge is
 /// about: an edge since then is not missed.
-pub struct EdgeWait(Arc<Set>, Mutex<[Option<(u64, u32, bool)>; 8]>);
+pub struct EdgeWait(NameWait);
 
 impl EdgeWait {
+    /// On the calling thread's own port (see [`NameWait`]): a `longjmp` out of the sleep leaves nothing open.
     pub fn new(object: u64, mask: u32) -> Result<EdgeWait, c_int> {
-        let set = Set::new()?;
-        if sys::port_bind_flags(set.port(), object, mask, KEY_EDGE, port_flags::EDGE).status != 0 {
-            return Err(ENOMEM);
-        }
-        Ok(EdgeWait(set, Mutex::new([None; 8])))
+        let w = NameWait::new()?;
+        w.set(0, Some((object, mask, true)))?;
+        Ok(EdgeWait(w))
     }
 
-    /// A sleep with no binding yet, to be given them by [`EdgeWait::set`] (one port for a whole call that looks again and again: what is bound stays bound, and an EDGE binding reports
-    /// the bits that are up at its bind **once**, not at each look).
-    pub fn empty() -> Result<EdgeWait, c_int> {
-        Ok(EdgeWait(Set::new()?, Mutex::new([None; 8])))
-    }
-
-    /// Make slot `slot` (0 to 7) watch `item` (`(object, mask, edge)`; `None`: nothing): bound edge-triggered (every assertion after it is a packet that stays, whatever the level does
-    /// meanwhile) or as a level (ready while the bit is up). What the slot already has is left bound as it is; a different one is unbound first. The caller looks at what the slot
-    /// is about **after** this returns.
-    pub fn set(&self, slot: usize, item: Option<(u64, u32, bool)>) -> Result<(), c_int> {
-        let mut cur = self.1.lock();
-        if cur[slot] == item {
-            return Ok(());
-        }
-        if cur[slot].take().is_some() {
-            sys::port_unbind(self.0.port(), KEY_WATCH + slot as u64);
-        }
-        if let Some((object, mask, edge)) = item {
-            let flags = if edge { port_flags::EDGE } else { 0 };
-            if sys::port_bind_flags(self.0.port(), object, mask, KEY_WATCH + slot as u64, flags)
-                .status
-                != 0
-            {
-                return Err(ENOMEM);
-            }
-            cur[slot] = item;
-        }
-        Ok(())
-    }
-
-    /// [`EdgeWait::next`] with the call's own deadline (`EAGAIN` when it passes) and whether a handler with `SA_RESTART` goes on with the wait.
-    pub fn next_until(&self, deadline: u64, restart: bool) -> Result<(), c_int> {
-        loop {
-            self.0.bind_sources()?;
-            let delivered = crate::sig::deliver();
-            if delivered.ran && !(restart && delivered.restart) {
-                return Err(EINTR);
-            }
-            let alarm = crate::sig::alarm_deadline();
-            let until = if alarm != 0 {
-                deadline.min(alarm)
-            } else {
-                deadline
-            };
-            let mut packets = [rt::PortPacket::default(); 8];
-            let r = sys::port_wait_many(self.0.port(), &mut packets, until);
-            match r.status() {
-                Some(Status::Ok) => {
-                    if packets[..r.a1]
-                        .iter()
-                        .any(|p| (KEY_WATCH..KEY_WATCH + 8).contains(&p.key))
-                    {
-                        return Ok(());
-                    }
-                }
-                Some(Status::TimedOut) => {
-                    if deadline != NEVER && sys::clock_get() >= deadline {
-                        return Err(EAGAIN);
-                    }
-                }
-                Some(Status::Interrupted) => {}
-                _ => return Err(ENOMEM),
-            }
-        }
-    }
-
-    /// Sleep until an edge has come; `EINTR` if a handler without `SA_RESTART` ran first.
+    /// Sleep until an edge has come, or a handler that the call goes on after has run (`Ok`: the caller looks again); `EINTR` if a handler without `SA_RESTART` ran first.
     pub fn next(&self) -> Result<(), c_int> {
-        loop {
-            self.0.bind_sources()?;
-            let delivered = crate::sig::deliver();
-            if delivered.ran && !delivered.restart {
-                return Err(EINTR);
-            }
-            let alarm = crate::sig::alarm_deadline();
-            let until = if alarm != 0 { alarm } else { NEVER };
-            let mut packets = [rt::PortPacket::default(); 4];
-            let r = sys::port_wait_many(self.0.port(), &mut packets, until);
-            match r.status() {
-                Some(Status::Ok) => {
-                    if packets[..r.a1].iter().any(|p| p.key == KEY_EDGE) {
-                        return Ok(());
-                    }
-                }
-                Some(Status::TimedOut | Status::Interrupted) => {}
-                _ => return Err(ENOMEM),
-            }
-        }
+        self.0.sleep(NEVER, true)
+    }
+}
+
+/// The sleep of a receive that waits for a name, on **the calling thread's own port** (the thread's `poll` set's, kept in its control block, which a `longjmp` out of the wait leaves
+/// nothing of, and which a `fork` child gives up): its bindings are slots, kept from pass to pass of one call and unbound when the call is over (a thread that left by `longjmp` finds
+/// its slots unbound at its next sleep, and the thread's end closes the port). See the arming protocol on `unix::UnixObj::change_watch`.
+pub struct NameWait(ManuallyDrop<Arc<Set>>);
+
+impl NameWait {
+    pub fn new() -> Result<NameWait, c_int> {
+        let set = mine()?;
+        set.slots_reset();
+        Ok(NameWait(set))
+    }
+
+    /// Slot `slot` watches `item` from now (see [`Set::slot_set`]).
+    pub fn set(&self, slot: usize, item: Option<(u64, u32, bool)>) -> Result<(), c_int> {
+        self.0.slot_set(slot, item)
+    }
+
+    /// Sleep until a slot's packet (`Ok`), a handler ran that the call goes on after (`Ok`: the pass is made again), the deadline (`EAGAIN`) or a handler that ends the call (`EINTR`).
+    pub fn sleep(&self, deadline: u64, restart: bool) -> Result<(), c_int> {
+        self.0.slots_sleep(deadline, restart)
+    }
+}
+
+impl Drop for NameWait {
+    fn drop(&mut self) {
+        self.0.slots_reset();
     }
 }
 

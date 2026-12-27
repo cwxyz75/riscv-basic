@@ -798,6 +798,16 @@ int __os_unix_detach(int fd);             /* (end the description's record, as a
 #endif
 
 #ifdef STANDALONE
+static void __os_unix_fail_looks(int on) { (void)on; }
+static int __os_unix_test_record(int fd) { (void)fd; return 0; }
+static void __os_unix_test_record_gone(void) { wakes_stub++; /* (the host has no record: the check is the OS's) */ }
+#else
+void __os_unix_fail_looks(int on);    /* (while on, every look at a record fails with ENOMEM) */
+int __os_unix_test_record(int fd);    /* (give the description a record whose server end the test holds) */
+void __os_unix_test_record_gone(void); /* (close that end: the server died) */
+#endif
+
+#ifdef STANDALONE
 static long __os_unix_retired_records(int fd) {
     (void)fd;
     return detaches_stub; /* (the host has no record: one retired for each detach, which is what the OS keeps) */
@@ -985,6 +995,76 @@ static void detach_wakes_a_receive_that_waits_for_a_name(void) {
     unlink_leaf("u_af8.sock");
     close(up[0]);
     close(up[1]);
+}
+
+/* OQ7 (review of #1537, findings 1 and 2). (2) A receive that waits for a name hears the end of the record's server: a record of the test's own (the test holds the server's end),
+   a thread that waits on it, the server's end closed: the waiter must come out of its wait (a server that died after parking a commit and before flipping the change bit leaves
+   PEER_CLOSED alone to say so). (1) A receive whose look at the record fails (the handle table is full, here made to happen) fails with that error and does not sleep: the packet that
+   woke it is taken. */
+static void server_end_gone_wakes_a_receive_that_waits_for_a_name(void) {
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0);
+    struct timeval tv = {20, 0};
+    CHECK(setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0 && __os_unix_test_record(s) == 0, "a datagram socket with a record of the test's own, and a bounded receive");
+    wait_s = s;
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, name_waiter, NULL) == 0, "a thread receives on it");
+    struct pollfd none = {-1, 0, 0};
+    poll(&none, 0, 300);
+    unsigned long before = __os_unix_name_wakes();
+    __os_unix_test_record_gone();
+    int woke = 0;
+    for (int i = 0; i < 200 && !woke; i++) {
+        woke = __os_unix_name_wakes() > before;
+        if (!woke) poll(&none, 0, 10);
+    }
+    CHECK(woke, "the waiter came out of its wait when the server's end went");
+    CHECK(__os_unix_detach(s) == 0, "the record is let go");
+    struct sockaddr_un a;
+    socklen_t n = path_addr(&a, "u_af9.sock");
+    CHECK(bind(s, (struct sockaddr *)&a, n) == 0, "a bind of the description with no record");
+    int c = socket(AF_UNIX, SOCK_DGRAM, 0);
+    CHECK(sendto(c, "go", 2, 0, (struct sockaddr *)&a, n) == 2, "a datagram is sent to the name");
+    void *r = NULL;
+    CHECK(pthread_join(t, &r) == 0 && r == (void *)1L, "and the waiter gets it");
+    close(c);
+    close(s);
+    unlink_leaf("u_af9.sock");
+}
+
+static void *name_waiter_errno(void *arg) {
+    char b[4];
+    errno = 0;
+    long n = recv(wait_s, b, sizeof b, 0);
+    return (void *)(long)(n < 0 ? errno : -1);
+}
+
+static void a_failed_look_fails_a_receive_that_waits_for_a_name(void) {
+#ifndef STANDALONE
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0), up[2], down[2];
+    struct timeval tv = {20, 0};
+    CHECK(setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0 && pipe(up) == 0 && pipe(down) == 0, "a datagram socket, not bound, with a bounded receive");
+    pid_t kid = fork();
+    if (kid == 0) {
+        char b;
+        struct sockaddr_un a;
+        socklen_t n = path_addr(&a, "u_af10.sock");
+        if (read(up[0], &b, 1) != 1 || bind(s, (struct sockaddr *)&a, n) != 0) _exit(2);
+        _exit(read(down[0], &b, 1) == 1 ? 0 : 3);
+    }
+    wait_s = s;
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, name_waiter_errno, NULL) == 0, "a thread receives on it");
+    struct pollfd none = {-1, 0, 0};
+    poll(&none, 0, 300);
+    __os_unix_fail_looks(1);
+    CHECK(write(up[1], "b", 1) == 1, "the child binds it (a commit that wakes the waiter)");
+    void *r = NULL;
+    CHECK(pthread_join(t, &r) == 0 && (long)r == ENOMEM, "the receive fails with the look's error and does not sleep");
+    __os_unix_fail_looks(0);
+    CHECK(write(down[1], "d", 1) == 1 && child_done(kid), "the child ends well");
+    close(s);
+    unlink_leaf("u_af10.sock");
+#endif
 }
 
 /* OQ7: a description that is detached, given a record again (it crosses again) and detached again keeps the handle of each record until it goes (the second detach does not
@@ -1329,6 +1409,8 @@ static int afterfork(void) {
     many_commits_keep_the_queue_short();
     detach_wakes_a_receive_that_waits_for_a_name();
     a_second_detach_keeps_the_first_record();
+    server_end_gone_wakes_a_receive_that_waits_for_a_name();
+    a_failed_look_fails_a_receive_that_waits_for_a_name();
     remnant_of_a_message();
     partly_read_in_turn();
     two_readers_at_once();
