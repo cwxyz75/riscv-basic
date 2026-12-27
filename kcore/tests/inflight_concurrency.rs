@@ -312,6 +312,34 @@ fn read_rights(reg: &Mutex<kcore::ipc::KOwned>, table: &mut HandleTable, ch: Han
     h.expect("the read took the record")
 }
 
+/// A read with RIGHTS as the kernel makes it, in its steps (**shuttle only**, OQ2/SW1): the claim and the commit, which takes the record out of the ring (the count lowered, then the
+/// object shaded: the barrier `fault-socket-rights-no-shade` removes), under the registry's lock; then the lock is let go, `taken` is raised, the read waits for the pass to end (the
+/// order that matters is forced: shuttle's schedules are random, and without it the pass is almost never over a record's object in the window); then the handle is inserted
+/// in a second take of the lock, which shades as well. With the take-out's shade gone, a pass that gathered the object and finds no ring holding it frees it before the insert.
+#[cfg(shuttle)]
+fn read_rights_steps(
+    reg: &Mutex<kcore::ipc::KOwned>,
+    table: &mut HandleTable,
+    ch: Handle,
+    (taken, ended): (&AtomicBool, &AtomicBool),
+) -> Handle {
+    let e = {
+        let mut g = reg.lock().unwrap();
+        table.reserve(1).unwrap();
+        let mut claim =
+            kcore::ipc::socket_claim_rights(&mut g.cx(), &*table, ch, 8, Some(true)).unwrap();
+        kcore::ipc::socket_commit_rights(&mut g.cx(), &mut claim, &mut Jobs::new())
+            .unwrap()
+            .expect("the read took the record")
+    };
+    taken.store(true, Ordering::SeqCst);
+    while !ended.load(Ordering::SeqCst) {
+        thread::yield_now();
+    }
+    let mut g = reg.lock().unwrap();
+    table.insert(&mut g.cx(), e.obj, e.rights).unwrap()
+}
+
 /// The peeker's setup (OQ2 review, SW1; **shuttle only**: the loom run of this model takes 107 s without it and 260 s with it, in a job once cancelled at its 10 minutes; the
 /// deterministic `peek_dup_barrier` and the shuttle run, with control `fault-socket-dup-plain-retain`, hold the case): `sb` is held by its own ring alone, through a duplicate of its
 /// handle, once the one who read it out of `pb` has closed its handle: garbage a pass gathers. Returns the entry the peeker copied out of `pb`'s ring before that read.
@@ -354,7 +382,7 @@ fn peek_steps(
     reg: &Mutex<kcore::ipc::KOwned>,
     mut ptable: HandleTable,
     e: kcore::handle::Entry,
-    (rooted, peeked): (&AtomicBool, &AtomicBool),
+    (rooted, peeked, ended): (&AtomicBool, &AtomicBool, &AtomicBool),
 ) -> HandleTable {
     while !rooted.load(Ordering::SeqCst) {
         thread::yield_now();
@@ -365,9 +393,11 @@ fn peek_steps(
         kcore::ipc::socket_dup_take(&mut g.cx(), e.obj)
     };
     peeked.store(true, Ordering::SeqCst);
-    // (the lock is let go: another thread's steps may come between the two takes of it)
-    thread::yield_now();
+    // (the lock is let go: another thread's steps may come between the two takes of it; here the whole pass does, as the other reader's insert waits for it too)
     if took {
+        while !ended.load(Ordering::SeqCst) {
+            thread::yield_now();
+        }
         let mut g = reg.lock().unwrap();
         ptable.insert(&mut g.cx(), e.obj, e.rights).unwrap();
     }
@@ -402,6 +432,12 @@ fn socket_model() {
     // (the peeker takes its reference once the pass floods and the pass waits for it: shuttle's schedules are random, so the order that matters is forced; the loom run has no peeker)
     #[cfg(shuttle)]
     let peeked = Arc::new(AtomicBool::new(false));
+    // (the reader's second read has taken its record out and waits for the pass to end before it inserts the handle; shuttle only)
+    #[cfg(shuttle)]
+    let (taken, ended) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
 
     let collector = {
         let shared = shared.clone();
@@ -410,6 +446,8 @@ fn socket_model() {
         #[cfg_attr(loom, allow(unused_variables))]
         #[cfg(shuttle)]
         let peeked = peeked.clone();
+        #[cfg(shuttle)]
+        let (taken, ended) = (taken.clone(), ended.clone());
         thread::spawn(move || {
             let timers = TimerSet::new();
             let reach = Reach {
@@ -436,7 +474,10 @@ fn socket_model() {
                 }
                 if pass.flooding() {
                     #[cfg(shuttle)]
-                    while !(first.load(Ordering::SeqCst) && peeked.load(Ordering::SeqCst)) {
+                    while !(first.load(Ordering::SeqCst)
+                        && peeked.load(Ordering::SeqCst)
+                        && taken.load(Ordering::SeqCst))
+                    {
                         thread::yield_now();
                     }
                     #[cfg(loom)]
@@ -451,6 +492,8 @@ fn socket_model() {
                 assert!(n < 200, "a pass does not end");
                 thread::yield_now();
             }
+            #[cfg(shuttle)]
+            ended.store(true, Ordering::SeqCst);
             let mut m = 0;
             while !cx.release_step(kcore::object::RELEASE_UNITS) {
                 m += 1;
@@ -463,12 +506,17 @@ fn socket_model() {
     let reader = {
         let reg = reg.clone();
         let first = first.clone();
+        #[cfg(shuttle)]
+        let (taken, ended) = (taken.clone(), ended.clone());
         thread::spawn(move || {
             while !rooted.load(Ordering::SeqCst) {
                 thread::yield_now();
             }
             let cb = read_rights(&reg, &mut rtable, qb);
             first.store(true, Ordering::SeqCst);
+            #[cfg(shuttle)]
+            let _xa = read_rights_steps(&reg, &mut rtable, cb, (&taken, &ended));
+            #[cfg(loom)]
             let _xa = read_rights(&reg, &mut rtable, cb);
             rtable
         })
@@ -485,7 +533,7 @@ fn socket_model() {
     };
     // (the peeker, under shuttle only: the test's own thread, beside the collector, the reader and the writer)
     #[cfg(shuttle)]
-    let ptable = peek_steps(&reg, ptable, peeked_entry, (&rooted_p, &peeked));
+    let ptable = peek_steps(&reg, ptable, peeked_entry, (&rooted_p, &peeked, &ended));
     collector.join().unwrap();
     let rtable = reader.join().unwrap();
     let wtable = writer.join().unwrap();
