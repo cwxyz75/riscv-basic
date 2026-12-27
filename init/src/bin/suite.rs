@@ -11424,6 +11424,18 @@ fn channel_syscall_errors() -> Outcome {
     let e_no_transfer = ok(sys::handle_replace(event()?, Rights::SIGNAL.0), "replace")?.a1 as u64;
     let none8 = core::ptr::null::<u8>();
     let none32 = core::ptr::null::<u64>();
+    // OQ6: the retired flag bit 1 (PARTIAL until then), a serial with no FROM, and DUP without PEEK are INVALID_ARGS (after the handle's checks)
+    {
+        use rt::abi::channel_read_flags as f;
+        let mut scratch = [0u8; 8];
+        for flags in [2u64, f::PEEK | 2, 1 << f::SERIAL_SHIFT, f::DUP] {
+            ensure_eq!(
+                st(sys::channel_read_flags(b, scratch.as_mut_ptr(), 8, flags)),
+                Some(S::InvalidArgs),
+                "a flag no version defines or a flag without its partner"
+            );
+        }
+    }
     // order: TOO_BIG first (before any pointer or handle is looked at)
     ensure_eq!(
         st(sys::channel_write(
@@ -11580,99 +11592,82 @@ fn channel_syscall_errors() -> Outcome {
     Ok(())
 }
 
-/// D33 (ABI 41.1): `channel_read` with PARTIAL takes a prefix of a message and its handles, and leaves the rest queued, first, with no handles; a token that is not the front's is BAD_STATE.
-fn channel_read_prefix_keeps_the_rest_queued() -> Outcome {
-    use rt::abi::channel_read_flags as f;
+static PEEK_DUP_CH: AtomicU64 = AtomicU64::new(0);
+static PEEK_DUP_EV: AtomicU64 = AtomicU64::new(0);
+
+/// The caller of `a_peek_with_dup_of_a_call_request_that_carries_a_handle_is_bad_state`: a `channel_call` of channel end `PEEK_DUP_CH` carrying event `PEEK_DUP_EV`; exits 0 when it is answered.
+extern "C" fn peek_dup_caller(_: usize) -> ! {
+    let (ch, h) = (
+        PEEK_DUP_CH.load(Ordering::SeqCst),
+        PEEK_DUP_EV.load(Ordering::SeqCst),
+    );
+    let req = [1u8, 0, 0, 0, b'q'];
+    let send = [h];
+    let mut reply = [0u8; 8];
+    let args = CallArgs {
+        req_bytes: req.as_ptr() as u64,
+        req_handles: send.as_ptr() as u64,
+        req_nbytes: req.len() as u32,
+        req_nhandles: 1,
+        rep_bytes: reply.as_mut_ptr() as u64,
+        rep_handles: 0,
+        rep_max_bytes: 8,
+        rep_max_handles: 0,
+        deadline: sys::clock_get() + 5000,
+    };
+    let r = sys::channel_call(ch, &args);
+    sys::thread_exit(if r.status == 0 { 0 } else { 1 })
+}
+
+/// OQ2, OQ6: `channel_read` with PEEK and DUP of a call's request that carries a handle is BAD_STATE (the caller's slot for the handle is held for a withdraw, which gives it back, so a
+/// duplicate must not outlive it); a plain peek reads it, and a plain read still gets the request with its handle and reply id, and the reply ends the call.
+fn a_peek_with_dup_of_a_call_request_that_carries_a_handle_is_bad_state() -> Outcome {
     let (a, b) = channel()?;
     let e = event()?;
-    let list = [e];
+    PEEK_DUP_CH.store(a, Ordering::SeqCst);
+    PEEK_DUP_EV.store(e, Ordering::SeqCst);
+    let t = new_thread(peek_dup_caller, 0)?;
+    let mut buf = [0u8; 16];
+    let mut hs = [0u64; 4];
+    let mut tries = 0;
+    loop {
+        let r = sys::channel_peek(b, buf.as_mut_ptr(), 16);
+        if r.status == 0 {
+            ensure_eq!((r.a1, r.a2), (5, 1), "the request, whole, with its handle");
+            break;
+        }
+        tries += 1;
+        ensure!(tries < 2000, "the caller's request arrived");
+        sys::thread_yield();
+    }
+    let r = sys::channel_peek_dup(b, buf.as_mut_ptr(), 16, hs.as_mut_ptr(), 4);
     ensure_eq!(
-        st(sys::channel_write(
-            a,
-            b"abcdefgh".as_ptr(),
-            8,
-            list.as_ptr(),
-            1
-        )),
-        Some(S::Ok),
-        "write"
+        st(r),
+        Some(S::BadState),
+        "a peek with DUP of a request that carries a handle"
     );
+    let r = sys::channel_read(b, buf.as_mut_ptr(), 16, hs.as_mut_ptr(), 4);
     ensure_eq!(
-        st(sys::channel_write(
-            a,
-            b"next".as_ptr(),
-            4,
+        (r.status, r.a1, r.a2),
+        (0, 5, 1),
+        "a plain read still gets the request and its handle"
+    );
+    ensure!(r.a3 != 0, "with its reply id");
+    ensure_eq!(
+        st(sys::channel_reply(
+            b,
+            r.a3 as u64,
+            buf.as_ptr(),
+            0,
             core::ptr::null(),
             0
         )),
         Some(S::Ok),
-        "write the second"
+        "the reply"
     );
-    let mut buf = [0u8; 16];
-    let mut hs = [0u64; 2];
-    let r = sys::channel_peek_part(b, buf.as_mut_ptr(), 4);
-    ensure_eq!(
-        (
-            r.status,
-            r.a1,
-            r.a2 & 0xFF,
-            f::token_delivered(r.a2 as u64 >> f::TOKEN_SHIFT)
-        ),
-        (0, 8, 1, 0),
-        "the peek: the bytes the message has, its handle, nothing delivered"
-    );
-    ensure_eq!(&buf[..4], b"abcd", "the peek copies the bytes");
-    let t0 = r.a2 as u64 >> f::TOKEN_SHIFT;
-    let r = sys::channel_read_part(b, t0, buf.as_mut_ptr(), 3, hs.as_mut_ptr(), 0);
-    ensure_eq!(
-        (r.status, r.a1, r.a2),
-        (S::BufferTooSmall.code(), 8, 1),
-        "no room for the handle: the sizes, nothing taken"
-    );
-    let r = sys::channel_read_part(b, t0, buf.as_mut_ptr(), 3, hs.as_mut_ptr(), 2);
-    ensure_eq!(
-        (r.status, r.a1, r.a2),
-        (0, 3, 1),
-        "the prefix, with the handle"
-    );
-    ensure_eq!(&buf[..3], b"abc", "the prefix's bytes");
-    let r = sys::channel_peek_part(b, buf.as_mut_ptr(), 16);
-    let t1 = r.a2 as u64 >> f::TOKEN_SHIFT;
-    ensure_eq!(
-        (r.status, r.a1, r.a2 & 0xFF, f::token_delivered(t1)),
-        (0, 5, 0, 3),
-        "the rest is the front: no handle, three bytes delivered"
-    );
-    ensure_eq!(&buf[..5], b"defgh", "the rest's bytes");
-    let r = sys::channel_read_part(b, t0, buf.as_mut_ptr(), 16, hs.as_mut_ptr(), 2);
-    ensure_eq!(
-        r.status,
-        S::BadState.code(),
-        "the old token names nothing now"
-    );
-    let r = sys::channel_read(b, buf.as_mut_ptr(), 4, hs.as_mut_ptr(), 2);
-    ensure_eq!(
-        (r.status, r.a1, r.a2),
-        (S::BufferTooSmall.code(), 5, 0),
-        "a plain read of the rest is sized by what is left"
-    );
-    let r = sys::channel_read_part(b, t1, buf.as_mut_ptr(), 16, hs.as_mut_ptr(), 0);
-    ensure_eq!((r.status, r.a1, r.a2), (0, 5, 0), "the rest, whole");
-    ensure_eq!(&buf[..5], b"defgh", "the rest");
-    let r = sys::channel_read(b, buf.as_mut_ptr(), 16, hs.as_mut_ptr(), 2);
-    ensure_eq!(
-        (r.status, r.a1, r.a2),
-        (0, 4, 0),
-        "the message behind it was never touched"
-    );
-    // a token with no PARTIAL, and a bit no version defines
-    let r = sys::channel_read_flags(b, buf.as_mut_ptr(), 16, 1 << f::TOKEN_SHIFT);
-    ensure_eq!(r.status, S::InvalidArgs.code(), "a token with no PARTIAL");
-    ensure_eq!(
-        st(sys::handle_close(hs[0])),
-        Some(S::Ok),
-        "the handle that came with the prefix is the reader's"
-    );
+    sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5_000);
+    sys::handle_close(t);
+    sys::handle_close(hs[0]);
     Ok(())
 }
 
@@ -36538,38 +36533,13 @@ fn the_vectored_socket_calls_answer_in_the_documented_order() -> Outcome {
         Some(S::ShouldWait),
         "nothing queued"
     );
-    // D35 (ABI 41.4): a read UP TO a stream position takes only the bytes before it, and none (with a success of 0) when the end has read that far, before the answers of an empty
-    // queue; position bits with no UPTO are an unknown flag
-    {
-        use abi::socket_read_flags::{upto, PEEK};
-        let r = sys::socket_readv(b, rec(&seg, upto(0)).as_ptr(), ARGS_BYTES);
+    // OQ6: the bit that was UPTO (value 2) and the position bits it carried are unknown flags now, refused before the empty queue's answers
+    for flags in [2u64, 2 | (3 << 8), 5 << 8] {
         ensure_eq!(
-            (st(r), r.a1),
-            (Some(S::Ok), 0),
-            "nothing queued, up to 0: read that far"
-        );
-        ensure_eq!(
-            st(sys::socket_write(a, b"abcdefgh".as_ptr(), 8)),
-            Some(S::Ok),
-            "eight bytes"
-        );
-        let r = sys::socket_readv(b, rec(&seg, upto(3) | PEEK).as_ptr(), ARGS_BYTES);
-        ensure_eq!(
-            (st(r), r.a1),
-            (Some(S::Ok), 3),
-            "a peek up to 3 (the buffer holds 8)"
-        );
-        ensure_eq!(
-            st(sys::socket_readv(b, rec(&seg, 5 << 8).as_ptr(), ARGS_BYTES)),
+            st(sys::socket_readv(b, rec(&seg, flags).as_ptr(), ARGS_BYTES)),
             Some(S::InvalidArgs),
-            "position bits with no UPTO"
+            "a retired read flag"
         );
-        let r = sys::socket_readv(b, rec(&seg, upto(5)).as_ptr(), ARGS_BYTES);
-        ensure_eq!((st(r), r.a1), (Some(S::Ok), 5), "a read up to 5");
-        let r = sys::socket_readv(b, rec(&seg, upto(5)).as_ptr(), ARGS_BYTES);
-        ensure_eq!((st(r), r.a1), (Some(S::Ok), 0), "read up to 5 already");
-        let r = sys::socket_readv(b, rec(&seg, upto(100)).as_ptr(), ARGS_BYTES);
-        ensure_eq!((st(r), r.a1), (Some(S::Ok), 3), "the rest, from the count");
     }
     // OQ2: the carried handle's place in the order: a plain pair is NOT_SUPPORTED after the handle's own BAD_HANDLE and ACCESS_DENIED, which come after the vector's
     {
@@ -41980,6 +41950,61 @@ fn a_c_program_uses_the_streams_of_its_standard_files() -> Outcome {
         ensure_eq!(&got[..], want, "what the program wrote to its {name:?}");
         f.close();
     }
+    Ok(())
+}
+
+/// SC4 (OD467): a terminal read takes nothing past the end-of-file byte. The suite is the terminal: it writes `a\n`, the byte `0x04` and `b\nc\n` into the tty socket, then starts
+/// `ctest ttyeof first` (reads `a\n`, then end of file, and exits) and, once it has ended, `ctest ttyeof second` on the same terminal, which must read `b\nc\n`. The read-ahead
+/// that held `b\nc\n` in the first program's memory made the second wait for bytes that no longer were in the stream.
+fn the_next_program_on_a_terminal_reads_what_follows_the_end_of_file_byte() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let (tty, tty_theirs) = socket()?;
+    let script = b"a\n\x04b\nc\n";
+    ensure_eq!(
+        sys::socket_write(tty, script.as_ptr(), script.len()).status,
+        0,
+        "the typed bytes"
+    );
+    for which in [&b"first"[..], b"second"] {
+        let dup = ok(
+            sys::handle_duplicate(tty_theirs, Rights::SAME.0),
+            "duplicate the terminal",
+        )?
+        .a1 as u64;
+        let s = Startup::with(
+            &[b"ctest", b"ttyeof", which],
+            &[b"STDIN=tty"],
+            &[],
+            &[(Role::Stdin, 0)],
+        )
+        .unwrap();
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        let child = image
+            .spawn(&bytes, &[dup])
+            .map(track)
+            .map_err(|_| msg_at(line!()))?;
+        wait_ended(child, 30_000)?;
+        let code = sys::process_exit_code(child).a1 as i64;
+        sys::handle_close(child);
+        ensure!(
+            code != 99,
+            "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+        );
+        ensure_eq!(
+            code,
+            0,
+            "ctest ttyeof {} exits 0 (2: wrong bytes, 3: no end of file, 4: nothing to read)",
+            core::str::from_utf8(which).unwrap_or("?")
+        );
+    }
+    sys::handle_close(tty_theirs);
+    sys::handle_close(tty);
     Ok(())
 }
 
@@ -66612,7 +66637,7 @@ fn handles_never_received_are_closed() -> Outcome {
     scm_mode(b"never")
 }
 
-/// SKT8 (INVARIANTS IF1): an end sent over its own peer, a stream end over its own side channel, a listener and a connection's ends sent over the connection are objects queued in each other
+/// SKT8 (INVARIANTS IF1): an end sent over its own peer, a stream end over its own stream (a rights record), a listener and a connection's ends sent over the connection are objects queued in each other
 /// or in themselves; every descriptor is closed and the collector frees them (the rig settles the collector before it reads the job: no handle, page or kernel byte is left).
 fn a_socket_queued_in_itself_is_collected() -> Outcome {
     CTEST_COLLECTED.store(true, Ordering::SeqCst);
@@ -75764,8 +75789,8 @@ pub fn app_main() -> i32 {
             channel_buffer_too_small_keeps_message,
         ),
         (
-            "channel_read_prefix_keeps_the_rest_queued",
-            channel_read_prefix_keeps_the_rest_queued,
+            "a_peek_with_dup_of_a_call_request_that_carries_a_handle_is_bad_state",
+            a_peek_with_dup_of_a_call_request_that_carries_a_handle_is_bad_state,
         ),
         (
             "buffers_are_validated_before_a_read",
@@ -76787,6 +76812,10 @@ pub fn app_main() -> i32 {
         (
             "a_c_program_uses_the_streams_of_its_standard_files",
             a_c_program_uses_the_streams_of_its_standard_files,
+        ),
+        (
+            "the_next_program_on_a_terminal_reads_what_follows_the_end_of_file_byte",
+            the_next_program_on_a_terminal_reads_what_follows_the_end_of_file_byte,
         ),
         (
             "an_open_refused_for_room_takes_the_neighbours_spare",

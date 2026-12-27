@@ -498,7 +498,7 @@ fn sock_peek(w: &mut World, t: usize, h: Handle) {
         &mut w.reg.cx(),
         &w.tables[t],
         h,
-        (4, None),
+        4,
         &mut buf,
         &mut |_: &[u8]| Ok(()),
     );
@@ -907,8 +907,7 @@ fn a_handle_read_out_of_a_socket_during_a_pass_is_not_freed() {
         "the record's object is a candidate"
     );
     // (the read's commit takes the record out of the ring; the pass ends before the reader's table has the handle: the take-out shaded the object, so the pass keeps it)
-    let mut claim =
-        socket_claim_rights(&mut w.reg.cx(), &w.tables[0], sy, (8, None), Some(true)).unwrap();
+    let mut claim = socket_claim_rights(&mut w.reg.cx(), &w.tables[0], sy, 8, Some(true)).unwrap();
     assert_eq!(claim.n(), 1);
     let e = socket_commit_rights(&mut w.reg.cx(), &mut claim, &mut w.jobs)
         .unwrap()

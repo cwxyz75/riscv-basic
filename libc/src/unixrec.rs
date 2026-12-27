@@ -261,7 +261,7 @@ pub(crate) fn fetch_after(r: u64, after: u64) -> Result<Option<Fetched>, Error> 
             }
             let n = ret.a1.min(buf.len());
             let nh = ret.a2 & 0xff;
-            let serial = (ret.a2 >> rt::abi::channel_read_flags::TOKEN_SHIFT) as u64;
+            let serial = (ret.a2 >> rt::abi::channel_read_flags::SERIAL_SHIFT) as u64;
             from = serial.wrapping_add(1);
             let got = &hs[..nh.min(hs.len())];
             let msg = pu::decode_parked(&buf[..n])

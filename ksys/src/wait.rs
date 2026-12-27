@@ -1793,7 +1793,7 @@ fn call_reply_read<M: PhysMem>(
         pa,
         mem,
         c.ch,
-        (Some(c.id), None),
+        Some(c.id),
         c.rd_bytes,
         c.max_bytes(),
         c.rd_handles,

@@ -1364,3 +1364,14 @@ It adds to sections 3.6 and 4.7 and to item 5 of the amendment of 2026-12-20 (th
 6. **The collector** follows a socket end's records as it follows a channel's messages. A socket queued in itself is freed.
 7. **In the syscall table:** `socket_create` gains flags, `socket_writev` a fourth argument, `socket_readv` a third result. The ABI major is raised once for the epic.
 8. **Invariants.** A record is delivered once, with its first byte, never before it. A record in a queue is an in-flight reference.
+
+## Amendment 2026-12-26 (second): a socket end can shut its read side (SC3, OD467) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("yes", accepting the recommendations of the split-conduits audit, `docs/records/split-conduits-audit-2026-12-26.md`, including TCP `SHUT_RD` discarding what arrives and the change to the frozen kernel spec under the epic's one ABI bump). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It adds to sections 3.6 and 4.7.
+
+1. `socket_shutdown(socket, how)`: `how` is WRITE (this end writes no more, as before), READ (the other end writes no more), or both. READ needs READ; WRITE needs WRITE. Each is irreversible and idempotent.
+2. After READ, this end reads what is queued and then end of stream; the other end's writes are refused as after its own shutdown.
+3. An end whose write side is shut, by either call, shows a signal for it to every holder.
+4. The change and the pair's settle are one take of the pair's locks (K1-ORDER).

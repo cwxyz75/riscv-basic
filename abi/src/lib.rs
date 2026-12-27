@@ -1357,10 +1357,7 @@ pub mod signals {
     /// PRIVATE child or read request made from a File of the VMO is alive, and so up from the claim (`pager_create_vmo`, which claims at creation, or `vmo_create_maker`, STR15)
     /// until `file_create` makes the first File. Signal bits are per object kind: this one is a VMO object's.
     pub const NO_HOLDERS: u32 = 1 << 13;
-    /// A channel end's, **once a read of a prefix has held a message of it** (before, the word is as it always was): no read of a **prefix** (`channel_read` with PARTIAL, D33/D34) is between its take and its commit on this end (level: up always but while such a read holds a
-    /// message of this end, from its take to its commit or abort, which is one call and never waits for the reader). A read of a prefix, or a peek with PARTIAL, made while one is in progress
-    /// is BAD_STATE, and the caller waits for this bit, which is up at once when none is. Signal bits are per object kind: this one is a channel end's.
-    pub const PREFIX_FREE: u32 = 1 << 14;
+    // (bit 14 was PREFIX_FREE, a channel end's "no read of a prefix holds a message" level, until the one-queue sockets removed the side channel it served (OQ6, OD464): retired, never reused)
     /// User signals: bits 24 to 31, changed only by `object_signal` (an object's own) and `object_signal_peer` (the other end's of a channel or socket).
     pub const USER_MASK: u32 = 0xff00_0000;
     /// Every signal a wait or a port binding may name.
@@ -1378,7 +1375,6 @@ pub mod signals {
         | PRESSURE_CRITICAL
         | SIGNALED
         | NO_HOLDERS
-        | PREFIX_FREE
         | USER_MASK;
 }
 
@@ -2078,18 +2074,7 @@ pub mod socket_capacity_flags {
 pub mod socket_read_flags {
     /// Copy the bytes without taking them: the end, its counts and its signals are as they were, and a read that runs beside it is not told to wait or to start again.
     pub const PEEK: u64 = 1;
-    /// A read **up to** a position of the stream (D35, ABI 41.4): the call delivers at most the bytes of the stream before position `n`, which the caller names in the bits from
-    /// [`UPTO_SHIFT`] up, **counted from the first byte ever queued to this end** (the SOCKET topic's `written` of the peer and `read` of this end count in these positions): the
-    /// bytes it takes are those from the end's read count, as ever, to the least of that count plus the buffers' total and `n`. If the end has already read up to `n` (another
-    /// holder's read did) the call delivers **no byte and succeeds with 0** (not an error: nothing lies before the bound, and the caller goes on from its counts); the bound is
-    /// checked first, before SHOULD_WAIT and PEER_CLOSED. With PEEK too. The position is compared modulo 2^[`UPTO_BITS`].
-    pub const UPTO: u64 = 2;
-    /// Where the position starts in the flags.
-    pub const UPTO_SHIFT: u32 = 8;
-    /// The position's width in bits (the stream's positions modulo 2^56 are compared: 72 petabytes; a bound less than 2^55 bytes behind the end's count is "already read up to").
-    pub const UPTO_BITS: u32 = 56;
-    /// The bits of the position (before the shift).
-    pub const UPTO_MASK: u64 = (1 << UPTO_BITS) - 1;
+    // (bit 1, value 2, was UPTO, a read up to a stream position, with the position in the bits from 8 up (D35), until OQ6: retired, never reused)
     /// Return the **handle of the rights record** whose first byte this read takes, as the call's third result (OQ1, OQ2, OD464, the one-queue plan 2.2; bit 2, value 4): the handle
     /// (never 0) or 0 when the bytes the read takes begin no record. With PEEK it returns a **duplicate** of the handle and moves nothing (OD466 (2)): the duplicate, or 0 for none, or
     /// [`PEEK_REFUSED`] when a record's first byte is among the peeked bytes and its handle has no DUPLICATE right (nothing is returned for it: `MSG_CTRUNC`).
@@ -2097,66 +2082,34 @@ pub mod socket_read_flags {
     /// A peek with [`RIGHTS`]'s third result when the record whose first byte the peeked bytes include carries a handle with no DUPLICATE right, so no duplicate was made (OQ2). Not a
     /// handle value: a handle's low 24 bits name its slot plus one, and this has none (no value with them 0 names anything).
     pub const PEEK_REFUSED: u64 = 1 << 24;
-    /// Every flag bit this version defines (the bits from [`UPTO_SHIFT`] up are the position's, and only with [`UPTO`]).
-    pub const ALL: u64 = PEEK | UPTO | RIGHTS;
-    /// The flag and position of a read up to `pos`.
-    pub const fn upto(pos: u64) -> u64 {
-        UPTO | ((pos & UPTO_MASK) << UPTO_SHIFT)
-    }
-    /// The position a read names, if it names one.
-    pub const fn upto_of(flags: u64) -> Option<u64> {
-        if flags & UPTO != 0 {
-            Some(flags >> UPTO_SHIFT)
-        } else {
-            None
-        }
-    }
-    /// Whether `flags` is well formed: only the defined bits, and position bits only with [`UPTO`].
-    pub const fn valid(flags: u64) -> bool {
-        flags & !(PEEK | UPTO | RIGHTS | (UPTO_MASK << UPTO_SHIFT)) == 0
-            && (flags & UPTO != 0 || flags >> UPTO_SHIFT == 0)
-    }
+    /// Every flag bit this version defines.
+    pub const ALL: u64 = PEEK | RIGHTS;
 }
 
 /// `channel_read`'s flags (the sixth argument, IPK3; SYSCALLS.md).
 pub mod channel_read_flags {
     /// Copy the front message's bytes without taking it: nothing is held and no handle moves; the call returns the message's whole size and its handle count.
     pub const PEEK: u64 = 1;
-    /// A read of a **prefix** (D33, ABI 41.1): a message with more bytes than `max_bytes` is not BUFFER_TOO_SMALL; the call delivers its first `max_bytes` bytes (and all its
-    /// handles) and the rest stays queued, first, as a message of its own with no handles. The caller names the message it means by its [`token`] in the bits from
-    /// [`TOKEN_SHIFT`] up (BAD_STATE, nothing changed, when the oldest message a read could take is another). With PEEK: the peek also returns the front message's token
-    /// (`a2 = handles | token << TOKEN_SHIFT`), and copies the bytes the message still has.
-    pub const PARTIAL: u64 = 2;
+    // (bit 1, value 2, was PARTIAL, a read of a prefix named by a token (D33, D34), until OQ6: retired, never reused)
     /// With PEEK: **duplicate the front message's handles into the caller's table** and write their numbers to the handle buffer as a read does, while the message stays queued with
     /// its own (OQ1, OQ2, OD466 (2): what `MSG_PEEK` of a descriptor needs, and what `unixd` reads the handles parked in its record's channel with; bit 2, value 4). The buffer gets one
     /// word for each handle of the message, in order: the duplicate, or **0 for a handle without the DUPLICATE right** (skipped: the caller sets `MSG_CTRUNC`). Without PEEK it is INVALID_ARGS.
     pub const DUP: u64 = 4;
-    /// With PEEK and DUP, and not with PARTIAL: look at **the first message no read holds whose serial is at least `from`** instead of the front one (OQ4, OD466 (2): a bundle is a
-    /// channel of messages, and a `MSG_PEEK` of the descriptors in it must see all of them). `from` is in the bits of `a5` from [`TOKEN_SHIFT`] up (the bits a token uses with PARTIAL: serials are taken modulo 2^56 there, the field's width);
-    /// 0 is the front. The call returns the **serial of the message it looked at** in the bits of `a2` from [`TOKEN_SHIFT`] up (beside its handle count, where PARTIAL returns the token),
+    /// With PEEK and DUP: look at **the first message no read holds whose serial is at least `from`** instead of the front one (OQ4, OD466 (2): a bundle is a
+    /// channel of messages, and a `MSG_PEEK` of the descriptors in it must see all of them). `from` is in the bits of `a5` from [`SERIAL_SHIFT`] up (serials are taken modulo 2^56, the field's width);
+    /// 0 is the front. The call returns the **serial of the message it looked at** in the bits of `a2` from [`SERIAL_SHIFT`] up (beside its handle count),
     /// and a caller that walks a queue goes on with that serial plus one: the cursor rises, so no message is seen twice, whatever reads hold, take or put back meanwhile. The message's
     /// bytes, handle count and duplicates are that message's. An empty queue answers as a plain peek (SHOULD_WAIT, or PEER_CLOSED when the peer is gone); a queue with nothing at or above
     /// `from` is SHOULD_WAIT **even when the peer is gone**: it is the end of the walk, and the caller must not wait on it. A walk also ends where a refusal answers (BUFFER_TOO_SMALL, BAD_STATE for a call request that carries handles): those return no serial, so the caller cannot go on past that message. Bit 3, value 8.
     pub const FROM: u64 = 8;
-    /// Every flag bit this version defines (the bits from [`TOKEN_SHIFT`] up are the token's, or with FROM the serial).
-    pub const ALL: u64 = PEEK | PARTIAL | DUP | FROM;
-    /// Where the token starts in `a5` (and in a PEEK with PARTIAL's `a2`).
-    pub const TOKEN_SHIFT: u32 = 8;
-    /// The token's width in bits.
-    pub const TOKEN_BITS: u32 = 56;
-    /// The bits of the token.
-    pub const TOKEN_MASK: u64 = (1 << TOKEN_BITS) - 1;
-    /// The bits of a token that are the bytes already delivered (a message has at most `limits::MAX_MSG_BYTES`, 65,536, so a message partly read has delivered at most 65,535).
-    pub const DELIVERED_BITS: u32 = 16;
-    /// The token of a queued message: its number among those its end has queued (the low bits of it) and the bytes already delivered of it by reads of a prefix (0 for a message no
-    /// read has taken a part of). Two looks at the same message with no read between give the same token; any read that takes a message or a part of it changes the front's.
-    pub const fn token(serial: u64, delivered: usize) -> u64 {
-        ((serial << DELIVERED_BITS) | (delivered as u64 & ((1 << DELIVERED_BITS) - 1))) & TOKEN_MASK
-    }
-    /// The bytes already delivered, from a token.
-    pub const fn token_delivered(token: u64) -> usize {
-        (token & ((1 << DELIVERED_BITS) - 1)) as usize
-    }
+    /// Every flag bit this version defines (the bits from [`SERIAL_SHIFT`] up are FROM's serial).
+    pub const ALL: u64 = PEEK | DUP | FROM;
+    /// Where the serial starts in `a5` (FROM's `from`) and in a FROM peek's `a2`.
+    pub const SERIAL_SHIFT: u32 = 8;
+    /// The serial's width in bits.
+    pub const SERIAL_BITS: u32 = 56;
+    /// The bits of the serial.
+    pub const SERIAL_MASK: u64 = (1 << SERIAL_BITS) - 1;
 }
 
 /// The record `socket_readv` and `socket_writev` take (IPK3): `version`, `iov`, `iov_count`, `flags` (four words); its `size` argument is [`ARGS_BYTES`].

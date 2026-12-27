@@ -949,7 +949,7 @@ static void many_commits_keep_the_queue_short(void) {
     close(up[1]);
 }
 
-/* A read that took part of a message with a descriptor leaves the rest in the side channel's queue, for every holder (D33): the parent takes 3 of 6 bytes and the descriptor, and the child reads the other 3. */
+/* A read that took part of a message with a descriptor leaves the rest queued in the stream, for every holder: the parent takes 3 of 6 bytes and the descriptor, and the child reads the other 3. */
 static void remnant_of_a_message(void) {
     int q[2], up[2], f[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, q) == 0 && pipe(up) == 0 && pipe(f) == 0, "a stream pair, and a pipe to send");
@@ -988,8 +988,8 @@ static void remnant_of_a_message(void) {
     close(q[1]);
 }
 
-/* D33: a message with a descriptor, read a byte or a few at a time by two holders in turn (the parent, the child, the parent...): every byte arrives once and in order, the descriptor with the
- * first. The same with or without `unixd` (the rest of the message is in the kernel's queue, not in a process or a record). */
+/* A message with a descriptor, read a byte or a few at a time by two holders in turn (the parent, the child, the parent...): every byte arrives once and in order, the descriptor with the
+ * first. The same with or without `unixd` (the rest of the stream is in the kernel's queue, not in a process or a record). */
 static void partly_read_in_turn(void) {
     int q[2], up[2], dn[2], f[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, q) == 0 && pipe(up) == 0 && pipe(dn) == 0 && pipe(f) == 0, "a stream pair, and pipes");
@@ -1039,9 +1039,8 @@ static void partly_read_in_turn(void) {
     close(q[1]);
 }
 
-/* D34: two holders of one stream read it at once, a few bytes a call, while it holds side messages with descriptors: a partly read message's rest is read by whoever is next and no byte
- * is lost or doubled; a reader that finds the end busy with the other's read waits for it (it never reads the bytes that follow the message first), and each reader's own view of the
- * stream only goes forward (D35: a read of the socket is bounded by the position the receiver means to stop at). (The order *between* the readers is the model's to check: no program of one process can see it.) */
+/* Two holders of one stream read it at once, a few bytes a call, while it holds rights records with descriptors: the rest of a partly read message is read by whoever is next and no byte
+ * is lost or doubled, and each reader's own view of the stream only goes forward. (The order *between* the readers is the model's to check: no program of one process can see it.) */
 #define TWO_SETS 5
 #define TWO_PER (40 + 8)
 static int read_stream_bits(int s, unsigned char *log, int cap, int step, int *fds) {

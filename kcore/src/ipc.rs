@@ -43,10 +43,6 @@ pub struct Message {
     taken: usize,
     /// A hot read holds it (its bytes and handles are out: `taken` and `out` say how many), so every other read skips it, an empty message included.
     held: bool,
-    /// The bytes of this message that reads of a **prefix** (`channel_read` with PARTIAL, D33) have already delivered: `data` is what is left, so every other path sees an ordinary
-    /// message. 0 for a message no read has taken a part of; a message with a part delivered has no handles (they went with the first part). It is part of the message's
-    /// [`token`](Message::token) and nothing else: no count, charge or signal reads it.
-    delivered: usize,
     /// AVR1: the kernel's own request (`hot::kernel_write`: a pager's, a swap area's, a dirty notice), which an end that kept room for it (`channel_reserve_queue`)
     /// takes **with no charge**: its bytes and its place are paid for by that room, so no job's limit and no system budget can refuse it. Set by the writer; the
     /// admission clears it when the end kept no room (then the message is charged as any other).
@@ -63,12 +59,6 @@ pub struct Message {
 pub struct Queue {
     msgs: FMap<u64, Message>,
     carriers: FMap<u64, ()>,
-    /// A read of a prefix (`channel_read` with PARTIAL, D33/D34) holds a message of this end, from its take to its commit or abort: the level PREFIX_FREE is down, and a read of a prefix or a
-    /// peek with PARTIAL is BAD_STATE, so that no such reader looks past the message (a reader of the stream's bytes would then return the bytes that follow it before the rest of it).
-    part_busy: bool,
-    /// A read of a prefix has held a message of this end (once): from then on the end's word shows PREFIX_FREE while none holds one. Before, the word is as it was always (no program that
-    /// never reads a prefix sees a new bit in its signals); a reader that waits for the level was told BAD_STATE by a read that held, so the end has it.
-    part_used: bool,
 }
 
 impl core::ops::Deref for Queue {
@@ -204,7 +194,6 @@ impl Message {
             out: 0,
             taken: 0,
             held: false,
-            delivered: 0,
             free: false,
         }
     }
@@ -217,20 +206,7 @@ impl Message {
         self.out = 0;
         self.taken = 0;
         self.held = false;
-        self.delivered = 0;
         self.free = false;
-    }
-
-    /// What names this message to a read of a prefix (`abi::channel_read_flags::token`): its serial and the bytes already delivered of it. A read that takes the message or a
-    /// part of it makes the next look at the end's front give another token, so a reader that looked and then reads names exactly what it saw.
-    pub(crate) fn token(&self) -> u64 {
-        abi::channel_read_flags::token(self.serial, self.delivered)
-    }
-
-    /// May a read of a prefix take part of this message? Not a `channel_call`'s request (its reply id and the lent priority go with the whole message) and not the kernel's own
-    /// request (it is read whole by its one reader).
-    pub(crate) fn splittable(&self) -> bool {
-        self.caller.is_none() && !self.free
     }
 
     /// Its data bytes, those a hot read holds out included.
@@ -274,9 +250,6 @@ impl Channel {
     fn audit_takeable(&self) -> Result<(), alloc::string::String> {
         if self.held_msgs != self.queue.values().filter(|m| m.is_held()).count() {
             return Err("a channel's count of held messages is not the walk's".into());
-        }
-        if self.queue.part_busy && self.held_msgs == 0 {
-            return Err("a channel is busy with a read of a prefix that holds no message".into());
         }
         if self.takeable() != self.queue.values().filter(|m| !m.is_held()).count() {
             return Err("a channel's takeable count is not the walk's".into());
@@ -2717,7 +2690,6 @@ fn exception_queue(
         out: 0,
         taken: 0,
         held: false,
-        delivered: 0,
         free: false,
     });
     let put = reg.with_pair_settled(route.to(), Some(route.from()), |cx, ps, _| {
@@ -3261,7 +3233,6 @@ fn reply_message_of(bytes: Vec<u8>, entries: Vec<Entry>) -> Option<Message> {
         out: 0,
         taken: 0,
         held: false,
-        delivered: 0,
         free: false,
     })
 }
@@ -3904,7 +3875,6 @@ fn queue_or_restore(
         out: 0,
         taken: 0,
         held: false,
-        delivered: 0,
         free: false,
     });
     let r = enqueue_message(reg, jobs, route, &mut msg);
@@ -4279,27 +4249,13 @@ pub fn channel_take(
     max_bytes: usize,
     max_handles: usize,
 ) -> Result<hot::HeldRead, ReadError> {
-    channel_take_part(reg, table, ch, reply, (max_bytes, max_handles), None)
-}
-
-/// [`channel_take`], and `part`: a read of a **prefix** (`channel_read` with PARTIAL, D33), the token of the message the caller means. The oldest message a read could take
-/// must have it (BAD_STATE otherwise), and one with more than `max_bytes` bytes is held to be read in part (its first `max_bytes` bytes and all its handles; the rest is
-/// copied here, outside every lock, for the commit to put in its place: NO_MEMORY with nothing changed when there is none). Not for a call's reply.
-pub fn channel_take_part(
-    reg: &mut Kobjs,
-    table: &HandleTable,
-    ch: Handle,
-    reply: Option<u64>,
-    (max_bytes, max_handles): (usize, usize),
-    part: Option<u64>,
-) -> Result<hot::HeldRead, ReadError> {
-    hot::read_begin_part(
+    hot::read_begin(
         &mut reg.view(),
         table,
         ch,
         reply,
         (max_bytes, max_handles),
-        (table.room(), part),
+        table.room(),
     )
     .map_err(read_error)
 }
@@ -4956,9 +4912,6 @@ fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
             // read holds (`held_msgs`) or has out (`lent_hold`) is not takeable; it comes back, or it is taken for good, and the settle of either says so)
             // (the user bits, whatever the peer: a set before a close is in the word the close's settle stores, K1-ORDER)
             s |= c.user;
-            if c.queue.part_used && !c.queue.part_busy {
-                s |= signals::PREFIX_FREE;
-            }
             if c.takeable() > 0 {
                 s |= signals::READABLE;
             }
@@ -6148,9 +6101,9 @@ pub fn socket_claim_in(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
     h: Handle,
-    (max, at): (usize, Option<u64>),
+    max: usize,
 ) -> Result<ReadClaim, HotError> {
-    socket_claim_rights_in(v, table, h, (max, at), None)
+    socket_claim_rights_in(v, table, h, max, None)
 }
 
 /// [`socket_claim_in`] of a read that asked for RIGHTS when `room` is `Some` (OQ2, OD464): `room` is whether the caller's table has room for one handle (made before the call).
@@ -6161,14 +6114,14 @@ pub fn socket_claim_rights_in(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
     h: Handle,
-    (max, at): (usize, Option<u64>),
+    max: usize,
     room: Option<bool>,
 ) -> Result<ReadClaim, HotError> {
     let (me, peer) = socket_read_end(v, table, h)?;
     if max > SOCKET_IO_MAX {
         return Err(Status::TooBig.into());
     }
-    socket_claim_make(v, (me, peer), (max, at), room)
+    socket_claim_make(v, (me, peer), max, room)
 }
 
 /// The claim of a read of `max` bytes at the end `me` (a frame of its own: KT13).
@@ -6176,7 +6129,7 @@ pub fn socket_claim_rights_in(
 fn socket_claim_make(
     v: &mut View<'_, KObj>,
     (me, peer): (ObjId, Option<ObjId>),
-    (max, at): (usize, Option<u64>),
+    max: usize,
     room: Option<bool>,
 ) -> Result<ReadClaim, HotError> {
     if max == 0 {
@@ -6191,13 +6144,12 @@ fn socket_claim_make(
     }
     // (the claim's room is made before any lock)
     let mut claim = Claim::new();
-    let (n, hit) = socket_claim_take(v, (me, peer), (max, at), room, &mut claim)?;
+    let (n, hit) = socket_claim_take(v, (me, peer), max, room, &mut claim)?;
     Ok(ReadClaim {
         obj: me,
         claim,
         n: u32::try_from(n).unwrap_or(u32::MAX),
-        // (a read bounded to nothing (D35) took no page)
-        held: n > 0,
+        held: true,
         hit,
         want: room.is_some(),
     })
@@ -6229,7 +6181,7 @@ fn socket_read_end(
 fn socket_claim_take(
     v: &mut View<'_, KObj>,
     (me, peer): (ObjId, Option<ObjId>),
-    (max, at): (usize, Option<u64>),
+    max: usize,
     room: Option<bool>,
     claim: &mut Claim,
 ) -> Result<(usize, bool), HotError> {
@@ -6237,11 +6189,6 @@ fn socket_claim_take(
         let Some(KObj::Socket(s)) = ms.obj.as_mut() else {
             return refused(Err(Status::BadHandle.into()));
         };
-        // (D35: a read up to a position delivers no byte, and succeeds, when the end has read that far already: answered before anything else)
-        let max = bounded(s, at, max);
-        if max == 0 {
-            return refused(Ok((0, false)));
-        }
         let (max, hit) = match rights_bound(s, max, cx.may_grow) {
             Ok(b) => b,
             Err(e) => return refused(Err(e)),
@@ -6313,20 +6260,6 @@ fn record_reached(s: &SocketEnd, start: Option<(u64, usize)>) -> bool {
         .as_ref()
         .and_then(|q| q.front())
         .is_some_and(|r| r.pos < pos.saturating_add(n as u64))
-}
-
-/// The most bytes a read of up to `max` may deliver under its bound (D35): `max`, or the distance from the end's committed read count (`SockBuf::taken`) to the position the read
-/// names, if that is less (0 when the end has read that far: a position less than 2^55 behind the count is past). One load and a subtraction, under the end's lock.
-fn bounded(s: &SocketEnd, upto: Option<u64>, max: usize) -> usize {
-    let Some(pos) = upto else { return max };
-    if cfg!(feature = "fault-socket-upto-ignored") {
-        return max;
-    }
-    let ahead = pos.wrapping_sub(s.buf.taken()) & abi::socket_read_flags::UPTO_MASK;
-    if ahead >= 1 << (abi::socket_read_flags::UPTO_BITS - 1) {
-        return 0;
-    }
-    max.min(usize::try_from(ahead).unwrap_or(usize::MAX))
 }
 
 /// Take the bytes `claim` names (the commit of peek, copy, commit): the pages wholly read are given back and their charge credited, the rest put back at the
@@ -6473,18 +6406,7 @@ pub fn socket_claim(
     h: Handle,
     max: usize,
 ) -> Result<ReadClaim, Status> {
-    socket_claim_upto(reg, table, h, max, None)
-}
-
-/// `socket_claim` of a read up to a position of the stream (D35): at most the bytes before it; none, and `Ok`, when the end has read that far.
-pub fn socket_claim_upto(
-    reg: &mut Kobjs,
-    table: &dyn Lookup,
-    h: Handle,
-    max: usize,
-    at: Option<u64>,
-) -> Result<ReadClaim, Status> {
-    socket_claim_in(&mut reg.view(), table, h, (max, at)).map_err(HotError::own)
+    socket_claim_in(&mut reg.view(), table, h, max).map_err(HotError::own)
 }
 
 /// `socket_claim_rights_in` on the registry's own view (OQ2): the claim of a read that asked for RIGHTS when `room` is `Some`.
@@ -6492,10 +6414,10 @@ pub fn socket_claim_rights(
     reg: &mut Kobjs,
     table: &dyn Lookup,
     h: Handle,
-    (max, at): (usize, Option<u64>),
+    max: usize,
     room: Option<bool>,
 ) -> Result<ReadClaim, Status> {
-    socket_claim_rights_in(&mut reg.view(), table, h, (max, at), room).map_err(HotError::own)
+    socket_claim_rights_in(&mut reg.view(), table, h, max, room).map_err(HotError::own)
 }
 
 /// `socket_commit_take` on the registry's own view (OQ2): the commit, and the entry of the rights record the read took.
@@ -6514,11 +6436,11 @@ pub fn socket_peek_rights(
     reg: &mut Kobjs,
     table: &dyn Lookup,
     h: Handle,
-    ask: (usize, Option<u64>),
+    max: usize,
     buf: &mut [u8],
     copy: &mut dyn FnMut(&[u8]) -> Result<(), Status>,
 ) -> Result<(usize, Option<Entry>), Status> {
-    socket_peek_rights_in(&mut reg.view(), table, h, ask, buf, copy).map_err(HotError::own)
+    socket_peek_rights_in(&mut reg.view(), table, h, max, buf, copy).map_err(HotError::own)
 }
 
 /// Remove and return up to `max` bytes (see [`socket_peek`]).
@@ -6727,11 +6649,11 @@ pub fn socket_peek_copy_in(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
     h: Handle,
-    (max, at): (usize, Option<u64>),
+    max: usize,
     buf: &mut [u8],
     copy: &mut dyn FnMut(&[u8]) -> Result<(), Status>,
 ) -> Result<usize, HotError> {
-    socket_peek_rights_in(v, table, h, (max, at), buf, copy).map(|(n, _)| n)
+    socket_peek_rights_in(v, table, h, max, buf, copy).map(|(n, _)| n)
 }
 
 /// [`socket_peek_copy_in`] that also gives back the entry of the rights record whose first byte the peeked bytes include, copied out of the ring under the end's lock in
@@ -6743,7 +6665,7 @@ pub fn socket_peek_rights_in(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
     h: Handle,
-    (max, at): (usize, Option<u64>),
+    max: usize,
     buf: &mut [u8],
     copy: &mut dyn FnMut(&[u8]) -> Result<(), Status>,
 ) -> Result<(usize, Option<Entry>), HotError> {
@@ -6754,7 +6676,7 @@ pub fn socket_peek_rights_in(
     if max == 0 || buf.is_empty() {
         return Ok((0, None));
     }
-    socket_peek_run(v.cells(), (me, peer), (max, at), buf, copy).map_err(HotError::Status)
+    socket_peek_run(v.cells(), (me, peer), max, buf, copy).map_err(HotError::Status)
 }
 
 /// A peek's slices (a frame of its own: KT13): see `socket_peek_copy_in`.
@@ -6762,11 +6684,11 @@ pub fn socket_peek_rights_in(
 fn socket_peek_run(
     cells: &dyn SlotCells<KObj>,
     (me, peer): (ObjId, Option<ObjId>),
-    (max, at): (usize, Option<u64>),
+    max: usize,
     buf: &mut [u8],
     copy: &mut dyn FnMut(&[u8]) -> Result<(), Status>,
 ) -> Result<(usize, Option<Entry>), Status> {
-    let (pos, n, got, rec) = socket_peek_first(cells, (me, peer), (max, at), buf)?;
+    let (pos, n, got, rec) = socket_peek_first(cells, (me, peer), max, buf)?;
     if let Some(b) = buf.get(..got) {
         copy(b)?;
     }
@@ -6802,10 +6724,10 @@ fn socket_peek_rest(
 fn socket_peek_first(
     cells: &dyn SlotCells<KObj>,
     (me, peer): (ObjId, Option<ObjId>),
-    ask: (usize, Option<u64>),
+    max: usize,
     buf: &mut [u8],
 ) -> Result<(u64, usize, usize, Option<Entry>), Status> {
-    match socket_peek_slice(cells, me, ask, buf) {
+    match socket_peek_slice(cells, me, max, buf) {
         Some(first) => Ok(first),
         None => Err(socket_peek_refusal(cells, me, peer)),
     }
@@ -6817,15 +6739,10 @@ fn socket_peek_first(
 fn socket_peek_slice(
     cells: &dyn SlotCells<KObj>,
     me: ObjId,
-    (max, upto): (usize, Option<u64>),
+    max: usize,
     buf: &mut [u8],
 ) -> Option<(u64, usize, usize, Option<Entry>)> {
     socket_in(cells, me, |s| {
-        // (D35: a peek up to a position copies at most the bytes before it, none when the end has read that far)
-        let max = bounded(s, upto, max);
-        if max == 0 {
-            return Some((0, 0, 0, None));
-        }
         // (the registry's own view may allocate, and a peek allocates nothing under the lock: the bound and the copy of one entry)
         let (max, hit) = rights_bound(s, max, true).ok()?;
         let start = s.buf.peek_start(max);
@@ -6912,23 +6829,11 @@ pub fn socket_peek_copy(
     buf: &mut [u8],
     copy: &mut dyn FnMut(&[u8]) -> Result<(), Status>,
 ) -> Result<usize, Status> {
-    socket_peek_copy_upto(reg, table, h, (max, None), buf, copy)
-}
-
-/// `socket_peek_copy` of a peek up to a position of the stream (D35): at most the bytes before it, decided at the peek's first slice.
-pub fn socket_peek_copy_upto(
-    reg: &mut Kobjs,
-    table: &dyn Lookup,
-    h: Handle,
-    ask: (usize, Option<u64>),
-    buf: &mut [u8],
-    copy: &mut dyn FnMut(&[u8]) -> Result<(), Status>,
-) -> Result<usize, Status> {
-    socket_peek_copy_in(&mut reg.view(), table, h, ask, buf, copy).map_err(HotError::own)
+    socket_peek_copy_in(&mut reg.view(), table, h, max, buf, copy).map_err(HotError::own)
 }
 
 /// `channel_read` with PEEK (IPK3): the front message a read would take (the oldest no read holds), its bytes copied without holding it: the sizes are the
-/// message's (`(bytes, handles, token)`: the length it has now, its handle count and its token, which a read of a prefix names: D33), and at most `max_bytes` of its bytes go to `copy`, a slice of at most `buf.len()` at a
+/// message's (`(bytes, handles)`: its whole length and its handle count), and at most `max_bytes` of its bytes go to `copy`, a slice of at most `buf.len()` at a
 /// time with **no lock held** (the end's lock is taken for one slice's copy into `buf`, so no hold is as long as the message). Nothing is held, taken or
 /// counted, no handle moves, and the table's room is not asked: a message too big for the caller's buffer is not BUFFER_TOO_SMALL (the caller has the size).
 /// The errors are a read's before it has a message: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (no READ), PEER_CLOSED, SHOULD_WAIT (nothing a read could take,
@@ -6939,15 +6844,15 @@ pub fn channel_peek_copy_in(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
     ch: Handle,
-    (max_bytes, part): (usize, bool),
+    max_bytes: usize,
     buf: &mut [u8],
     copy: &mut PeekSink<'_>,
 ) -> Result<(usize, usize, u64), HotError> {
-    channel_peek_dup_in(v, table, ch, (max_bytes, part), buf, copy, None)
+    channel_peek_dup_in(v, table, ch, max_bytes, buf, copy, None)
 }
 
 /// [`channel_peek_dup_in`] that looks at **the first message no read holds whose serial is at least `from`** (OQ4, `channel_read` PEEK with FROM; `None`: the front, as a plain peek).
-/// The serial of the message it looked at is returned in the place of the token, so a caller that walks a queue goes on from the serial above it: a cursor that rises, which can never
+/// The serial of the message it looked at is returned (every peek returns it, as the third of its results), so a caller that walks a queue goes on from the serial above it: a cursor that rises, which can never
 /// give a message twice, whatever reads hold, take or put back meanwhile. A bundle's whole queue belongs to the bundle, so a walk sees all of it. An empty queue answers as a plain peek;
 /// a queue with no message at or above `from` is SHOULD_WAIT, **whether or not the peer is gone** (nothing more is to be waited for: the caller has the end of the walk).
 #[inline(never)]
@@ -6955,13 +6860,13 @@ pub fn channel_peek_dup_from_in(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
     ch: Handle,
-    (max_bytes, part, from): (usize, bool, Option<u64>),
+    (max_bytes, from): (usize, Option<u64>),
     buf: &mut [u8],
     copy: &mut PeekSink<'_>,
     mut dup: Option<&mut Vec<Entry>>,
 ) -> Result<(usize, usize, u64), HotError> {
     let me = channel_read_end(v, table, ch)?;
-    channel_peek_run(v, me, (max_bytes, part, from), buf, copy, &mut dup)
+    channel_peek_run(v, me, (max_bytes, from), buf, copy, &mut dup)
 }
 
 /// [`channel_peek_copy_in`] that also copies the front message's **entries** (its handles' objects and rights) into `dup`, which has room for `MAX_MSG_HANDLES` made before the
@@ -6972,13 +6877,13 @@ pub fn channel_peek_dup_in(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
     ch: Handle,
-    (max_bytes, part): (usize, bool),
+    max_bytes: usize,
     buf: &mut [u8],
     copy: &mut PeekSink<'_>,
     mut dup: Option<&mut Vec<Entry>>,
 ) -> Result<(usize, usize, u64), HotError> {
     let me = channel_read_end(v, table, ch)?;
-    channel_peek_run(v, me, (max_bytes, part, None), buf, copy, &mut dup)
+    channel_peek_run(v, me, (max_bytes, None), buf, copy, &mut dup)
 }
 
 /// The channel end a read names: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (a frame of its own: KT13).
@@ -7012,7 +6917,7 @@ const PEEK_RESTARTS: usize = 8;
 fn channel_peek_run(
     v: &mut View<'_, KObj>,
     me: ObjId,
-    ask: (usize, bool, Option<u64>),
+    ask: (usize, Option<u64>),
     buf: &mut [u8],
     copy: &mut PeekSink<'_>,
     dup: &mut Option<&mut Vec<Entry>>,
@@ -7022,35 +6927,29 @@ fn channel_peek_run(
             return Ok(done);
         }
     }
-    // (D34: a peek for a read of a prefix that was overtaken every time is not "empty": the reader must not look past the queue's messages; BAD_STATE, look again)
-    Err(if ask.1 {
-        Status::BadState
-    } else {
-        Status::ShouldWait
-    }
-    .into())
+    Err(Status::ShouldWait.into())
 }
 
-/// One attempt of a channel peek: `Some((len, handles, token))`, or `None` when the message was taken or held between two slices (a frame of its own: KT13).
+/// One attempt of a channel peek: `Some((len, handles, serial))`, or `None` when the message was taken or held between two slices (a frame of its own: KT13).
 #[inline(never)]
 fn channel_peek_once(
     v: &mut View<'_, KObj>,
     me: ObjId,
-    (max_bytes, part, from): (usize, bool, Option<u64>),
+    (max_bytes, from): (usize, Option<u64>),
     buf: &mut [u8],
     copy: &mut PeekSink<'_>,
     dup: &mut Option<&mut Vec<Entry>>,
 ) -> Result<Option<(usize, usize, u64)>, HotError> {
-    let (key, len, nh, token, k) = channel_peek_first(v, me, (max_bytes, part, from), buf, dup)?;
+    let (key, len, nh, k) = channel_peek_first(v, me, (max_bytes, from), buf, dup)?;
     let want = len.min(max_bytes);
     if let Some(b) = buf.get(..k) {
         copy(0, b)?;
     }
-    if !channel_peek_rest(v, me, (key, len, k, token), want, buf, copy)? {
+    if !channel_peek_rest(v, me, (key, len, k), want, buf, copy)? {
         return Ok(None);
     }
-    // (a peek with FROM names the message by its serial, for the caller's next `from`: it is returned where the token is)
-    Ok(Some((len, nh, if from.is_some() { key } else { token })))
+    // (the message's serial: a walk with FROM goes on from the serial above it)
+    Ok(Some((len, nh, key)))
 }
 
 /// The rest of a channel peek's message after its first `k` bytes (a frame of its own: KT13): `false` when the message was taken or held meanwhile.
@@ -7058,7 +6957,7 @@ fn channel_peek_once(
 fn channel_peek_rest(
     v: &mut View<'_, KObj>,
     me: ObjId,
-    (key, len, k, token): (u64, usize, usize, u64),
+    (key, len, k): (u64, usize, usize),
     want: usize,
     buf: &mut [u8],
     copy: &mut PeekSink<'_>,
@@ -7066,8 +6965,7 @@ fn channel_peek_rest(
     let mut done = k;
     while done < want {
         let n = want.saturating_sub(done).min(buf.len());
-        let Some(n) = channel_peek_again(v.cells(), me, (key, len, done, token), buf.get_mut(..n))
-        else {
+        let Some(n) = channel_peek_again(v.cells(), me, (key, len, done), buf.get_mut(..n)) else {
             return Ok(false);
         };
         if let Some(b) = buf.get(..n) {
@@ -7078,8 +6976,8 @@ fn channel_peek_rest(
     Ok(true)
 }
 
-/// The queued message `key` of `c` for a peek (a frame of its own: KT13): `(length it has now, handle count, bytes copied, token)`, with up to `max` bytes from byte `from` copied
-/// into `dst` (as many as fit `dst` and the message). `None`: no such message, or one a read holds now (a held message is not peeked after the first look: a read took it).
+/// The queued message `key` of `c` for a peek (a frame of its own: KT13): `(whole length, handle count, bytes copied)`, with up to `max` bytes from byte `from` copied into `dst`
+/// (as many as fit `dst` and the message). `None`: no such message, or one a read holds now (a held message is not peeked after the first look: a read took it).
 #[inline(never)]
 fn peek_message(
     c: &Channel,
@@ -7087,7 +6985,7 @@ fn peek_message(
     from: usize,
     dst: Option<&mut [u8]>,
     max: usize,
-) -> Option<(usize, usize, usize, u64)> {
+) -> Option<(usize, usize, usize)> {
     let m = c.queue.get(&key)?;
     if from > 0 && m.is_held() {
         return None;
@@ -7102,12 +7000,12 @@ fn peek_message(
             copied = k;
         }
     }
-    Some((len, m.handles.len(), copied, m.token()))
+    Some((len, m.handles.len(), copied))
 }
 
 /// The message a peek looks at, `from` naming the first serial it may have (`None`: the front one, `front`): the first message no read holds whose serial is at least `from`, so a
 /// message a read holds is passed over and one put back below `from` is not seen again (SHOULD_WAIT when there is none). Looked at: its key, length, handle count, first bytes copied
-/// into `buf` (their count) and token, and its entries copied into `dup` (OQ2: into the room the caller made, at most `MAX_MSG_HANDLES`, so the pushes allocate nothing under the
+/// into `buf` (their count), and its entries copied into `dup` (OQ2: into the room the caller made, at most `MAX_MSG_HANDLES`, so the pushes allocate nothing under the
 /// lock). A frame of its own (KT13).
 #[inline(never)]
 fn peek_place(
@@ -7116,7 +7014,7 @@ fn peek_place(
     from: Option<u64>,
     max_bytes: usize,
     (buf, dup): (&mut [u8], &mut Option<&mut Vec<Entry>>),
-) -> Result<(u64, usize, usize, u64, usize), HotError> {
+) -> Result<(u64, usize, usize, usize), HotError> {
     let key = match from {
         None => front,
         Some(f) => c
@@ -7126,33 +7024,28 @@ fn peek_place(
             .map(|(k, _)| *k)
             .ok_or(Status::ShouldWait)?,
     };
-    let (len, nh, k, token) =
-        peek_message(c, key, 0, Some(buf), max_bytes).ok_or(Status::BadState)?;
+    let (len, nh, k) = peek_message(c, key, 0, Some(buf), max_bytes).ok_or(Status::BadState)?;
     if !copy_entries(c, key, dup) {
         return Err(Status::BadState.into());
     }
-    Ok((key, len, nh, token, k))
+    Ok((key, len, nh, k))
 }
 
-/// A channel peek's take of the end's lock for the front message (a frame of its own: KT13): its key, the length it has, its handle count, its token and its first bytes
+/// A channel peek's take of the end's lock for the front message (a frame of its own: KT13): its key, the length it has, its handle count and its first bytes
 /// copied into `buf` (the count is the last).
 #[inline(never)]
 fn channel_peek_first(
     v: &mut View<'_, KObj>,
     me: ObjId,
-    (max_bytes, part, from): (usize, bool, Option<u64>),
+    (max_bytes, from): (usize, Option<u64>),
     buf: &mut [u8],
     dup: &mut Option<&mut Vec<Entry>>,
-) -> Result<(u64, usize, usize, u64, usize), HotError> {
+) -> Result<(u64, usize, usize, usize), HotError> {
     let shared = v.shared();
     crate::object::with_obj_in(v.cells(), me, |o| {
         let KObj::Channel(c) = o else {
             return Err(HotError::Status(Status::WrongType));
         };
-        // (D34: a peek with PARTIAL does not look past a message a read of a prefix holds: BAD_STATE, and the caller waits for PREFIX_FREE)
-        if part && c.queue.part_busy && !cfg!(feature = "fault-prefix-busy-ignored") {
-            return Err(Status::BadState.into());
-        }
         let src = hot::read_pick(
             c,
             None,
@@ -7172,16 +7065,15 @@ fn channel_peek_first(
 fn channel_peek_again(
     cells: &dyn SlotCells<KObj>,
     me: ObjId,
-    (key, len, done, token): (u64, usize, usize, u64),
+    (key, len, done): (u64, usize, usize),
     dst: Option<&mut [u8]>,
 ) -> Option<usize> {
     let dst = dst?;
     crate::object::with_obj_in(cells, me, |o| {
         let KObj::Channel(c) = o else { return None };
         let n = dst.len();
-        let (l, _, k, t) = peek_message(c, key, done, Some(dst), usize::MAX)?;
-        // (the token too: a read of a prefix between two slices leaves the message under its key with another token and fewer bytes)
-        (l == len && k == n && t == token).then_some(n)
+        let (l, _, k) = peek_message(c, key, done, Some(dst), usize::MAX)?;
+        (l == len && k == n).then_some(n)
     })
     .flatten()
 }
@@ -7191,11 +7083,11 @@ pub fn channel_peek_copy(
     reg: &mut Kobjs,
     table: &dyn Lookup,
     ch: Handle,
-    ask: (usize, bool),
+    max_bytes: usize,
     buf: &mut [u8],
     copy: &mut PeekSink<'_>,
 ) -> Result<(usize, usize, u64), Status> {
-    channel_peek_copy_in(&mut reg.view(), table, ch, ask, buf, copy).map_err(HotError::own)
+    channel_peek_copy_in(&mut reg.view(), table, ch, max_bytes, buf, copy).map_err(HotError::own)
 }
 
 /// The entries of the message `key` of `c` copied into `dup`, which was given room for them before the lock (a frame of its own: KT13). `false`: the message is a call's request
@@ -7220,7 +7112,7 @@ pub fn channel_peek_dup_from(
     reg: &mut Kobjs,
     table: &dyn Lookup,
     ch: Handle,
-    ask: (usize, bool, Option<u64>),
+    ask: (usize, Option<u64>),
     buf: &mut [u8],
     copy: &mut PeekSink<'_>,
     dup: &mut Vec<Entry>,
@@ -7234,12 +7126,12 @@ pub fn channel_peek_dup(
     reg: &mut Kobjs,
     table: &dyn Lookup,
     ch: Handle,
-    ask: (usize, bool),
+    max_bytes: usize,
     buf: &mut [u8],
     copy: &mut PeekSink<'_>,
     dup: &mut Vec<Entry>,
 ) -> Result<(usize, usize, u64), Status> {
-    channel_peek_dup_in(&mut reg.view(), table, ch, ask, buf, copy, Some(dup))
+    channel_peek_dup_in(&mut reg.view(), table, ch, max_bytes, buf, copy, Some(dup))
         .map_err(HotError::own)
 }
 
@@ -10743,48 +10635,6 @@ pub fn channel_read(
 ) -> Result<Received, ReadError> {
     channel_read_in(reg, table, ch, max_bytes, max_handles, &mut Jobs::new())
 }
-/// `channel_read` with PARTIAL (D33) for the tests: the message `token` names, or its first `max_bytes` bytes and its handles if it has more (what is left stays queued, first).
-#[cfg(feature = "std-cells")]
-pub fn channel_read_part(
-    reg: &mut Kobjs,
-    table: &mut HandleTable,
-    ch: Handle,
-    (max_bytes, max_handles): (usize, usize),
-    token: u64,
-) -> Result<Received, ReadError> {
-    let held = channel_take_part(reg, table, ch, None, (max_bytes, max_handles), Some(token))?;
-    let mut jobs = Jobs::new();
-    channel_finish_with(reg, table, held, &mut jobs, |_, _| Ok(()), |j| &mut *j)
-        .map_err(ReadError::from)
-}
-/// What a peek of a prefix says: the bytes the message has, its handles, its token.
-#[cfg(feature = "std-cells")]
-pub type PeekPart = (usize, usize, u64);
-/// `channel_read` with PEEK and PARTIAL for the tests: `(bytes it has, handles, token)` and its bytes (at most `max_bytes`).
-#[cfg(feature = "std-cells")]
-#[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)] // INVARIANT: a test helper: `out` is `max_bytes` long and the peek copies slices that end within it
-pub fn channel_peek_part(
-    reg: &mut Kobjs,
-    table: &dyn Lookup,
-    ch: Handle,
-    max_bytes: usize,
-) -> Result<(PeekPart, Vec<u8>), Status> {
-    let mut buf = alloc::vec![0u8; 4096];
-    let mut out = alloc::vec![0u8; max_bytes];
-    let r = channel_peek_copy(
-        reg,
-        table,
-        ch,
-        (max_bytes, true),
-        &mut buf,
-        &mut |off, b| {
-            out[off..off + b.len()].copy_from_slice(b);
-            Ok(())
-        },
-    )?;
-    out.truncate(r.0.min(max_bytes));
-    Ok((r, out))
-}
 /// A pair made with RIGHTS for the tests (`abi::socket_create_flags::RIGHTS`).
 #[cfg(feature = "std-cells")]
 pub fn socket_create_rights(
@@ -10831,7 +10681,7 @@ fn socket_read_rights_take(
     h: Handle,
     (max, room): (usize, bool),
 ) -> Result<(Vec<u8>, Option<Entry>), Status> {
-    let mut claim = socket_claim_rights(reg, table, h, (max, None), Some(room))?;
+    let mut claim = socket_claim_rights(reg, table, h, max, Some(room))?;
     let mut out: Vec<u8> = Vec::new();
     for sl in claim.slices() {
         out.extend_from_slice(sl);

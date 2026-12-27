@@ -35,10 +35,8 @@ fn a_peek_duplicate_made_while_a_pass_frees_its_object() {
 
     // the peeker's PEEK|RIGHTS: the entry copied out under the end's lock (step 1 of the call)
     let mut buf = [0u8; 8];
-    let (_, rec) = socket_peek_rights(&mut reg.cx(), &peeker, sb, (8, None), &mut buf, &mut |_| {
-        Ok(())
-    })
-    .unwrap();
+    let (_, rec) =
+        socket_peek_rights(&mut reg.cx(), &peeker, sb, 8, &mut buf, &mut |_| Ok(())).unwrap();
     let e = rec.expect("the record's entry");
 
     // meanwhile the other process reads the record with RIGHTS and closes the handle: X is held by its own ring alone (garbage)

@@ -728,7 +728,7 @@ static int never_mode(void) {
 }
 
 /* A socket queued in itself: one end of a sequenced-packet pair is sent over the other, so that the message holding it is in its own queue; the same with the two ends of a stream
- * (the side channel), and a listener queued with a connection's accepted end that was sent to itself. Every descriptor is then closed. The objects hold each other and nothing else
+ * (one end carried as a rights record of the other), and a listener queued with a connection's accepted end that was sent to itself. Every descriptor is then closed. The objects hold each other and nothing else
  * holds them: the kernel's collector must free them (INVARIANTS IF1; the suite checks that the job holds nothing, with the collector settled). `rounds` of each. */
 static int self_mode(void) {
     for (int i = 0; i < 40; i++) {

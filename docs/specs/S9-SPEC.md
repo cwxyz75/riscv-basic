@@ -1764,3 +1764,13 @@ It changes 8.2's table and item 15 of the amendment of 2026-12-20.
 1. `Abort` (17) and `SetOption` (18) are calls, answered at once with a status. They stay idempotent.
 2. A stream's endpoint channel carries calls from the client and their answers, and nothing else. The stack sends no message of its own on it.
 3. `setsockopt` for an option the stack keeps fails with the stack's status.
+
+## Amendment 2026-12-26 (eighth): `SHUT_RD` of a stream is the socket's (SC3, OD467) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("yes", accepting the recommendations of the split-conduits audit, `docs/records/split-conduits-audit-2026-12-26.md`, including TCP `SHUT_RD` discarding what arrives and the change to the frozen kernel spec under the epic's one ABI bump). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes item 2 of the amendment of 2026-12-20 (DSC3) and the `socketpair` line that sets a user bit on the peer's end.
+
+1. `shutdown(SHUT_RD)` on a TCP stream, a `socketpair` or a connected AF_UNIX stream is `socket_shutdown` with READ. Every holder of either end sees it in the socket's signals. No user bit and no flag of the description event is used.
+2. On a TCP stream the stack discards what arrives after it and keeps the connection (as BSD does).
+3. Message sockets are unchanged: their `SHUT_RD` and `SHUT_WR` are the description event's.

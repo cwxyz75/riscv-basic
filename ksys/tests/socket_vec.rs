@@ -250,81 +250,23 @@ fn a_bad_buffer_in_the_vector_moves_nothing() {
     assert_eq!(w.ok(nr::SOCKET_READV, a).0, Some(300));
 }
 
-/// D35 (ABI 41.4): a read UP TO a stream position delivers at most the bytes before it, whoever has read since the caller counted: none, and a success of 0, when the end has read that
-/// far (before SHOULD_WAIT and PEER_CLOSED); position bits with no UPTO are INVALID_ARGS; a peek is bounded the same way.
+/// OQ6: the bit that was UPTO (value 2) and the bits above 7 that carried its position mean nothing now: INVALID_ARGS, before anything is looked at (the retired bits are never reused).
 #[test]
-fn a_read_up_to_a_position_stops_there() {
-    use abi::socket_read_flags::{upto, PEEK};
+fn the_retired_read_flags_are_refused() {
     let mut w = world();
     let (x, y) = w.pair(nr::SOCKET_CREATE);
-    let data = pattern(300, 7);
-    w.poke(BASE, &data);
-    w.ok(nr::SOCKET_WRITE, [x, BASE, 300, 0, 0, 0]);
+    w.poke(BASE, &pattern(10, 3));
+    w.ok(nr::SOCKET_WRITE, [x, BASE, 10, 0, 0, 0]);
     let dst = BASE + 0x2000;
-    // a buffer for 200, a bound at 100: the first 100
-    let a = vec_args(&mut w, y, upto(100), &[(dst, 200)]);
-    assert_eq!(w.ok(nr::SOCKET_READV, a).0, Some(100));
-    assert_eq!(w.peek(dst, 100), &data[..100]);
-    assert_eq!(socket_info(&mut w, y).read, 100);
-    // the end has read that far (or farther): no byte, and no error, nothing taken
-    for pos in [100u64, 50, 0] {
-        let a = vec_args(&mut w, y, upto(pos), &[(dst, 100)]);
-        assert_eq!(w.ok(nr::SOCKET_READV, a).0, Some(0), "up to {pos}");
-        let a = vec_args(&mut w, y, upto(pos) | PEEK, &[(dst, 100)]);
-        assert_eq!(w.ok(nr::SOCKET_READV, a).0, Some(0), "a peek up to {pos}");
+    for flags in [2u64, 2 | (5 << 8), 5 << 8, 1 << 63] {
+        let a = vec_args(&mut w, y, flags, &[(dst, 10)]);
+        assert_eq!(
+            w.err(nr::SOCKET_READV, a),
+            Status::InvalidArgs,
+            "{flags:#x}"
+        );
     }
-    assert_eq!(socket_info(&mut w, y).read, 100, "nothing was taken");
-    // a peek is bounded, and takes nothing; a read after another holder's read starts where the end is and still stops at the bound
-    let a = vec_args(&mut w, y, upto(160) | PEEK, &[(dst + 0x400, 500)]);
-    assert_eq!(w.ok(nr::SOCKET_READV, a).0, Some(60));
-    assert_eq!(w.peek(dst + 0x400, 60), &data[100..160]);
-    let a = vec_args(&mut w, y, 0, &[(dst, 20)]);
-    assert_eq!(w.ok(nr::SOCKET_READV, a).0, Some(20));
-    let a = vec_args(&mut w, y, upto(160), &[(dst, 500)]);
-    assert_eq!(
-        w.ok(nr::SOCKET_READV, a).0,
-        Some(40),
-        "from the end's count (120) to the bound"
-    );
-    assert_eq!(w.peek(dst, 40), &data[120..160]);
-    // a bound past what is queued is the read's own: all of it
-    let a = vec_args(&mut w, y, upto(1000), &[(dst, 500)]);
-    assert_eq!(w.ok(nr::SOCKET_READV, a).0, Some(140));
-    // empty: the bound is answered first, the right one is the read's own answer
-    let a = vec_args(&mut w, y, upto(300), &[(dst, 10)]);
-    assert_eq!(
-        w.ok(nr::SOCKET_READV, a).0,
-        Some(0),
-        "read up to 300 already"
-    );
-    let a = vec_args(&mut w, y, upto(301), &[(dst, 10)]);
-    assert_eq!(w.err(nr::SOCKET_READV, a), Status::ShouldWait);
-    w.ok(nr::SOCKET_SHUTDOWN, [x, 0, 0, 0, 0, 0]);
-    // (a write on the shut end is BAD_STATE, as `socket_write`'s)
-    let a = vec_args(&mut w, x, 0, &[(BASE, 4)]);
-    assert_eq!(w.err(nr::SOCKET_WRITEV, a), Status::BadState);
-    let a = vec_args(&mut w, y, upto(5), &[(dst, 10)]);
-    assert_eq!(
-        w.ok(nr::SOCKET_READV, a).0,
-        Some(0),
-        "before PEER_CLOSED too"
-    );
-    let a = vec_args(&mut w, y, upto(301), &[(dst, 10)]);
-    assert_eq!(w.err(nr::SOCKET_READV, a), Status::PeerClosed);
-    // the position's bits mean nothing without UPTO, and the position is compared modulo 2^56
-    let a = vec_args(
-        &mut w,
-        y,
-        5 << abi::socket_read_flags::UPTO_SHIFT,
-        &[(dst, 10)],
-    );
-    assert_eq!(w.err(nr::SOCKET_READV, a), Status::InvalidArgs);
-    let a = vec_args(&mut w, y, upto((1 << 56) + 301), &[(dst, 10)]);
-    assert_eq!(
-        w.err(nr::SOCKET_READV, a),
-        Status::PeerClosed,
-        "bits above the position's width are not part of it"
-    );
+    assert_eq!(socket_info(&mut w, y).read, 0, "nothing was taken");
 }
 
 #[test]

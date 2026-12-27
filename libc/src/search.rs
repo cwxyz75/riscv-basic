@@ -413,6 +413,9 @@ pub unsafe extern "C" fn readv(fd: c_int, iov: *const IoVec, n: c_int) -> isize 
         if (r as usize) < v.len {
             break; // end of input or a short read
         }
+        if total > 0 && fd::is_tty(fd) {
+            break; // a terminal: a later part's read would take the end-of-file byte the data before it stopped at, and lose it
+        }
     }
     total
 }

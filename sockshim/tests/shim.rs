@@ -288,7 +288,6 @@ fn the_watched_signals_are_neither_too_many_nor_too_few() {
                     shut_rd: l & 1 != 0,
                     shut_wr: l & 2 != 0,
                     failed: l & 4 != 0,
-                    pending: false,
                 };
                 let mask = signals_to_watch(kind, want, local);
                 let base = reported(events(kind, 0, local), want);

@@ -136,7 +136,7 @@ pub struct Stream {
     pub(crate) flags: Shared,
     /// `shutdown(SHUT_WR)`: the kernel's socket tells the other holders (`BadState`), so the mark is each process's own.
     pub(crate) shut_wr: AtomicBool,
-    /// The sets to tell of what no signal says (the terminal's read-ahead, `shutdown`).
+    /// The sets to tell of what no signal says (`shutdown`).
     watchers: Mutex<Watchers>,
     /// A connected AF_UNIX stream socket (SKT8, OD464): its kernel socket pair was made to carry rights (`socket_create` with `RIGHTS`), so a `recvmsg` and a `MSG_WAITALL` receive ask the
     /// kernel for the handle of the record they take. A pipe and a standard stream never do.
@@ -175,7 +175,6 @@ impl Stream {
             shut_rd: flags & SHUT_RD != 0,
             shut_wr: self.shut_wr.load(Ordering::Relaxed),
             failed: false,
-            pending: self.tty && !PENDING.lock().is_empty(),
         };
         // (an edge look reads the counts first: the signals are then at least as new, and a rise is never taken for an old one)
         let marks = if edge {
@@ -3231,12 +3230,19 @@ pub fn scratch_name() -> Vec<u8> {
     alloc::format!("tmp{:x}-{n}", rt::sys::clock_get()).into_bytes()
 }
 
-/// Bytes read from the terminal that have not been handed out yet (standard input only).
-static PENDING: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+/// Held by a reader of the terminal from the look at the bytes that wait to the take of them (never across a wait): two threads of this process read the front of the stream
+/// one after the other, so that neither takes what the other's cut was made for.
+static TTY_READ: Mutex<()> = Mutex::new(());
 
-/// Read from a standard stream. On a terminal the end of input is the byte `0x04`, delivered in the
-/// stream like any other: the bytes before it come out first, then a read returns 0 (end of input),
-/// and what follows is kept for the read after that.
+/// Read from a standard stream. On a terminal the end of input is the byte `0x04`, delivered in the stream like any other (SC4, OD467): a read peeks at the bytes that wait,
+/// cuts at the first `0x04` (`proto::tty::eof_cut`) and takes exactly up to the cut. The bytes before it come out first, then a read takes the `0x04` alone and returns 0 (end of
+/// input), and the bytes after it stay in the stream, for the next read of anyone who holds the terminal, a program started later included: this library keeps nothing back.
+///
+/// The rule, exactly: a read takes at most `n` bytes, all of them before the first `0x04` that waits, or that `0x04` alone (the result 0). Reads by threads of one process are
+/// serialised from the look to the take. Readers in several processes are not (any holder of the terminal socket: a `fork`'s child, a duplicate given to a started program): if
+/// another holder takes bytes between this one's look and take, the take reaches further than the cut was made for. A `0x04` in what it got ends the read there, and then both the
+/// bytes after that `0x04` and the end of file itself are lost (the `0x04` is consumed, so the next read waits); only a kernel take-up-to-a-byte would be atomic. A line is only ever whole in the stream (the console server delivers a canonical line when it is finished), so no partial line
+/// is cut; a read shorter than the line takes its first `n` bytes and the rest stays.
 unsafe fn read_stream(
     fd: c_int,
     h: u64,
@@ -3247,7 +3253,7 @@ unsafe fn read_stream(
 ) -> isize {
     let tty = fd == 0 && is_tty(0);
     if !tty {
-        // (nothing to keep back: straight into the caller's buffer, so that a pipe read allocates nothing)
+        // (nothing to look at: straight into the caller's buffer, so that a pipe read allocates nothing)
         let out = core::slice::from_raw_parts_mut(buf, n.min(CHUNK));
         return match crate::sig::stream_read(h, out, gate, pair) {
             Err(e) if e == 4 || e == 11 || e == 12 => {
@@ -3258,25 +3264,31 @@ unsafe fn read_stream(
             Err(_) => 0,
         };
     }
-    let mut data: Vec<u8> = if tty {
-        core::mem::take(&mut *PENDING.lock())
-    } else {
-        Vec::new()
-    };
-    if data.is_empty() {
+    if n == 0 {
+        return 0;
+    }
+    let want = n.min(CHUNK);
+    let mut seen: Vec<u8> = Vec::new();
+    if seen.try_reserve_exact(want).is_err() {
+        errno::set(12);
+        return -1;
+    }
+    seen.resize(want, 0);
+    // (VTIME is counted from the call, not from each retry after a lost race)
+    let vtime_deadline =
+        rt::sys::clock_get() + u64::from(crate::term::TERM_VTIME.load(Ordering::Relaxed)) * 100;
+    loop {
         // a terminal in non-canonical mode with VMIN = 0: the read gives up after VTIME tenths of a second (at once for 0)
-        if tty
-            && crate::term::TERM_RAWISH.load(Ordering::Relaxed) != 0
+        if crate::term::TERM_RAWISH.load(Ordering::Relaxed) != 0
             && crate::term::TERM_VMIN.load(Ordering::Relaxed) == 0
             && gate.flags() & NONBLOCK == 0
         {
-            let wait = u64::from(crate::term::TERM_VTIME.load(Ordering::Relaxed)) * 100;
             match crate::sig::wait_any(
                 &[(
                     h,
                     rt::abi::signals::READABLE | rt::abi::signals::PEER_CLOSED,
                 )],
-                rt::sys::clock_get() + wait,
+                vtime_deadline,
                 true,
             ) {
                 crate::sig::Wait::Timeout => return 0,
@@ -3291,43 +3303,52 @@ unsafe fn read_stream(
                 crate::sig::Wait::Ready(_) => {}
             }
         }
-        let mut tmp = alloc::vec![0u8; n.min(CHUNK)];
-        match crate::sig::stream_read(h, &mut tmp, gate, false) {
+        // the wait: a peek that blocks as a read does (nothing is taken), for something to be there
+        let iov = [[seen.as_mut_ptr() as u64, want as u64]];
+        match crate::sig::stream_readv(h, &iov, true, false, gate, false) {
             Err(e) if e == 4 || e == 11 || e == 12 => {
                 errno::set(e); // EINTR, EAGAIN or ENOMEM
                 return -1;
             }
             Ok(0) | Err(_) => return 0,
-            Ok(got) => {
-                tmp.truncate(got);
-                data = tmp;
+            Ok(_) => {}
+        }
+        // the take: look again and take up to the cut, with no wait, one reader of this process at a time
+        let _one = TTY_READ.lock();
+        let looked = rt::sys::socket_xferv(h, false, &iov, rt::abi::socket_read_flags::PEEK);
+        let got = match looked.status() {
+            Some(Status::Ok) => looked.a1,
+            // (another reader took what the wait saw: wait again)
+            Some(Status::ShouldWait) => continue,
+            Some(Status::PeerClosed) => return 0,
+            Some(Status::InvalidArgs) => {
+                errno::set(14);
+                return -1;
             }
-        }
-    }
-    let mut give = data.len().min(n);
-    let mut eof = false;
-    if tty {
-        if let Some(i) = data.iter().position(|&b| b == 0x04) {
-            if i == 0 {
-                data.remove(0);
-                give = 0;
-                eof = true;
-            } else {
-                give = give.min(i);
+            _ => return 0,
+        };
+        let take = match proto::tty::eof_cut(&seen[..got]) {
+            proto::tty::Cut::Data(k) => k,
+            proto::tty::Cut::Eof => 1,
+        };
+        let into = [[buf as u64, take as u64]];
+        let r = rt::sys::socket_xferv(h, false, &into, 0);
+        let took = match r.status() {
+            Some(Status::Ok) => r.a1,
+            Some(Status::ShouldWait) => continue,
+            Some(Status::PeerClosed) => return 0,
+            Some(Status::InvalidArgs) => {
+                errno::set(14);
+                return -1;
             }
-        }
-    }
-    core::ptr::copy_nonoverlapping(data.as_ptr(), buf, give);
-    if tty && give < data.len() {
-        *PENDING.lock() = data.split_off(give);
-        // (no signal says that there is still something to read)
-        if let Some(Entry::Stream(s)) = lookup(fd) {
-            s.changed(false);
-        }
-    }
-    if eof {
-        0
-    } else {
-        give as isize
+            _ => return 0,
+        };
+        // (what was taken is what was cut for, unless a reader of another process took first: the end-of-file byte ends the read where it is)
+        let mine = core::slice::from_raw_parts(buf, took);
+        return match mine.iter().position(|&b| b == proto::tty::EOF_BYTE) {
+            Some(0) => 0,
+            Some(i) => i as isize,
+            None => took as isize,
+        };
     }
 }
