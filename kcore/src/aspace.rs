@@ -2626,9 +2626,11 @@ pub struct Vmos {
     /// space has been visited, so a takeover still waits and the family is not empty, OD285 (10)).
     /// **Three flags are kept in its low bits** (so that three bools do not make the record a word longer, OD285 (12)): `F_ZERO_PINNED` (the zero frame was
     /// made by `ensure_zero`, the kernel, at boot: it stays when the last VMO goes; a lazily made one goes with it), `F_RECLAIM_DUE` (a clean page of a
-    /// pager's VMO of this family may be there for the reclaim sweep, T321: set when pages are supplied or cleaned and while a sweep still finds clean
-    /// pages; the holder of the families keeps the family on a list while it is set) and `F_SWAP_DUE` (a resident anonymous page may be there for the
-    /// swap-out sweep, T324: set when a frame is made for a page or read back, and while a sweep still finds some; kept on a list as `F_RECLAIM_DUE`'s).
+    /// pager's VMO of this family may be there for the reclaim sweep, T321: set when pages are supplied or cleaned, when a hold of such a VMO ends
+    /// (`hold_ended`), and while a sweep still finds clean pages; the holder of the families keeps the family on a list while it is set) and `F_SWAP_DUE` (a resident anonymous page may be there for the
+    /// swap-out sweep, T324: set when a frame is made for a page or read back, when a hold of a VMO ends (`hold_ended`), when a write-out ends
+    /// with the page still resident (`swap_cancel`, a kernel write, a use: `touch_at`, a SNAPSHOT's move of the frames to its hidden node), and while a sweep
+    /// still finds some; kept on a list as `F_RECLAIM_DUE`'s).
     copy_state: u32,
     /// The frame a read of a page nobody has committed maps, read-only, in a VMO that inherits (nothing is committed for such a read).
     zero: Option<Pfn>,
@@ -6137,10 +6139,16 @@ impl Vmos {
     /// The write-out of page `page` of VMO `id` is given up (or its page was touched): the page is clean again if it is still in transit with frame `pfn`.
     /// Returns whether it was. Never allocates.
     pub fn swap_cancel(&mut self, id: u64, page: u64, pfn: Pfn) -> bool {
-        match Self::vmo_in(&mut self.slots, id) {
+        let ended = match Self::vmo_in(&mut self.slots, id) {
             Some(mut v) if v.committed.get(page) == Some(pfn) => v.committed.cancel_transit(page),
             _ => false,
+        };
+        // (the page is resident and clean again: a candidate of the swap-out sweep, which passed it over while it was in transit and may have cleared the bit
+        // on a round that found every page in transit)
+        if ended {
+            self.set_bit(F_SWAP_DUE, true);
         }
+        ended
     }
 
     /// The write of page `page` of VMO `id` (frame `pfn`) to swap slot `slot` was acknowledged and nothing touched the page since: its entry becomes the
@@ -6420,6 +6428,9 @@ impl Vmos {
     /// sweep's queue; the end of the hold is the event that makes the pages candidates again (with nothing else to set the bit, a family whose only resident
     /// VMO was held at a step was never swept again: a thread starved for a frame found no page to write out). The caller holds the family's lock; the
     /// section's end queues the family. A VMO that went is passed over. A frame of its own (KT13).
+    ///
+    /// The sweeps' own job filter (a NONPAGED job, or one no swap area covers: `ksys::swap::swap_pick`) is not consulted here, as `page_make`'s re-arm does
+    /// not: such a family costs one empty round per hold end, a bounded step that clears the bit again.
     #[inline(never)]
     fn hold_ended(&mut self, id: u64) {
         let (swap, reclaim) = match self.vmo(id) {
@@ -7681,14 +7692,9 @@ impl Vmos {
                 let _ = mm.db.dec(pfn);
             }
         }
-        let ended = if let Some(mut c) = Self::vmo_in(&mut self.slots, child) {
+        // (no re-arm of the sweeps: every entry of the child went above, so it holds no frame for them to take)
+        if let Some(mut c) = Self::vmo_in(&mut self.slots, child) {
             c.pend = Pend::None;
-            true
-        } else {
-            false
-        };
-        if ended {
-            self.hold_ended(child);
         }
     }
 
@@ -8441,9 +8447,15 @@ impl Vmos {
         let mut v = Self::vmo_in(&mut self.slots, source)?;
         let (job, pages, parent, inherit, seat) = (v.job, v.pages, v.parent, v.inherit, v.place);
         let mut committed = v.committed.take_all();
-        if v.pager.is_none() {
-            // (T324: a SNAPSHOT ends the write-out of every page of the source: the frames are the hidden node's now, which no write-out is for)
+        let anon = v.pager.is_none();
+        drop(v);
+        if anon {
+            // (T324: a SNAPSHOT ends the write-out of every page of the source: the frames are the hidden node's now, which no write-out is for. They are the
+            // swap-out sweep's in the hidden node (a round that found them all in transit may have cleared the bit))
             committed.cancel_all_transit();
+            if !committed.is_empty() && crate::swap::on() {
+                self.set_bit(F_SWAP_DUE, true);
+            }
         }
         Some((job, pages, parent, inherit, seat, committed))
     }
@@ -10195,9 +10207,14 @@ impl Vmos {
         for page in offset / PAGE_SIZE..=(offset + len - 1) / PAGE_SIZE {
             if pager {
                 self.mark_dirty(id, page);
-            } else if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
-                // (T324: a write to a page that is on its way to swap ends the transit: the copy written out is stale)
-                v.committed.cancel_transit(page);
+            } else {
+                // (T324: a write to a page that is on its way to swap ends the transit: the copy written out is stale. The page is resident and the
+                // swap-out sweep's again, as `swap_cancel` says)
+                let ended = Self::vmo_in(&mut self.slots, id)
+                    .is_some_and(|mut v| v.committed.cancel_transit(page));
+                if ended {
+                    self.set_bit(F_SWAP_DUE, true);
+                }
             }
         }
     }
