@@ -4,7 +4,7 @@
 //!
 //! `version u8 | role u8 | flags u8 | local_len u8 | peer_len u8 | local | peer`. `flags` bit 0: there is a peer (its address may be [`Addr::Unnamed`], a pair's); bit 1 (`BY_HOLDERS`): the record holds none of the
 //! description's own handles (the holders have them, as they were when the record was made); a record whose state a call changed holds the handles that call made.
-//! A record is never empty (the service refuses an empty body: it means "unchanged").
+//! A record is never empty (the service refuses an empty body: a parked state always has one).
 use crate::{format_sockaddr_un, parse_sockaddr_un, Addr, SOCKADDR_UN_MAX};
 use alloc::vec::Vec;
 

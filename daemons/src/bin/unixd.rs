@@ -1,30 +1,35 @@
-//! `unixd`: the AF_UNIX record service (D31, OD457), published as `/svc/unix` (`proto::unixrec`). It keeps the state of the socket descriptions that more than one process holds,
+//! `unixd`: the AF_UNIX record service (D31, OD457, OQ7), published as `/svc/unix` (`proto::unixrec`). It keeps the state of the socket descriptions that more than one process holds,
 //! so that what one holder does with one (`bind`, `listen`, `connect`, `shutdown`) is seen by every holder, as on Linux, where they share one open file description. The server
-//! reads no state: a record is a version, a body of bytes and up to three handles that the library's `unix.rs` makes and reads back; the server keeps them, hands out duplicates
-//! and orders the changes.
+//! reads no state: a state is a body of bytes and up to three handles that the library's `unix.rs` makes and reads back, and **the server keeps neither**: it parks each state as one
+//! message in the queue of the record's own channel `R` (the end every holder holds), and keeps a version, the claim and the line of claims.
 //!
 //! * **A record's life is its holders'.** `Make` answers one end `R` of a channel the server serves the other end of; every holder holds a handle to that one end (a `fork` clones
-//!   it, a bundle carries a duplicate), so the kernel's count of holders is the record's: the server hears `PEER_CLOSED` when the last lets go, and frees the record with its handles.
+//!   it, a bundle carries a duplicate), so the kernel's count of holders is the record's: the server hears `PEER_CLOSED` when the last lets go and frees the record. The handles of the
+//!   state sit in `R`'s queue, so a description that is sent into a queue only it reaches is held by queue entries alone, and the kernel's collector frees it (INVARIANTS IF1).
+//! * **The server only writes `R`'s queue.** It holds the other end, so it cannot read what it parked and keeps nothing of it. A holder reads the state by peeking the queue
+//!   (`channel_read` PEEK|DUP|FROM: duplicates, the message stays) and takes the newest message; the claim holder alone takes messages out, and only the ones older than its claim's
+//!   version. See `proto::unixrec` for the order.
 //! * **A claim is the one writer.** `Claim` carries an end `T` of a channel the caller made; the server serves the other end. The caller holds the record's claim until it sends
-//!   `Commit` or `Release` on `T` or closes `T` (a caller that dies releases it, and nothing changes). A claim that finds the record claimed is **answered when the claim before it ends**: the
-//!   wait is the server's, in the order the claims came, ended by the claim's end and by nothing else (no timer, no retry).
-//! * **A read takes no claim.** `Get` answers the last committed state, or `OK` with the version alone when the caller has it already.
+//!   `Commit` (which ends it) or `Release` on `T` or closes `T` (a caller that dies releases it, and nothing changes). A claim that finds the record claimed is **answered when the
+//!   claim before it ends**: the wait is the server's, in the order the claims came, ended by the claim's end and by nothing else (no timer, no retry).
+//! * **A commit is the server's one act**: park the new message, raise the version, flip `R`'s change bit, answer, end the claim. A committer that dies before the server reads the
+//!   `Commit` changed nothing; one that dies after it has changed the record, and the flip was not its step.
 //!
 //! Handles: `ServiceRegistry` (a connection with PUBLISH, to publish `unix`).
 #![no_std]
 #![no_main]
 
-use falloc::{FVec, NoMemory};
+use falloc::FVec;
 use proto::frame::Frame;
 use proto::startup::Role;
 use proto::unixrec as pu;
-use rt::abi::rights::Rights;
+use rt::abi::status::Status;
 use rt::service::{self, Core, Req, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 use svc::{AccountId, Limits};
 
-/// What one client (one process's connection) may have open at once: its records and its claims, and the bytes its records keep (their bodies and a fixed cost each).
+/// What one client (one process's connection) may have open at once: its records and its claims, and the bytes its records cost (a fixed cost each: the server keeps no body).
 const CLIENT: Limits = Limits {
     conns: 2048,
     held_bytes: 2 * 1024 * 1024,
@@ -42,7 +47,7 @@ const ROOT: Limits = Limits {
     file_bytes: u32::MAX,
 };
 
-/// What a record costs beside its body (its slot, its handles, its connection's state), charged as held bytes.
+/// What a record costs (its slot and its connection's state), charged as held bytes.
 const RECORD_COST: u32 = 256;
 
 /// The claims one record may have at once (held and waiting): the holders of one description are a few threads of a few processes. A hostile holder can make a record's other
@@ -64,7 +69,6 @@ enum Conn {
 struct Waiter {
     req: Req,
     txid: u32,
-    since: u64,
     key: u64,
 }
 
@@ -72,26 +76,18 @@ struct Rec {
     /// The account that was charged for the record (its maker's) and what it was charged.
     account: AccountId,
     charged: u32,
+    /// The connection `R` is served on: its channel is the server's end, which the states are written to and whose peer's change bit is flipped.
+    rkey: u64,
+    /// The version of the state last parked.
     ver: u64,
-    body: FVec<u8>,
-    handles: [u64; pu::MAX_HANDLES],
-    nh: usize,
+    /// Which of the change bits the last commit raised.
+    flip: bool,
     /// The key of the claim that holds the record.
     claim: Option<u64>,
     /// The claims that wait, in the order they came.
     waiters: FVec<Waiter>,
     /// Every claim connection of the record (held and waiting), closed with it.
     claims: FVec<u64>,
-}
-
-impl Rec {
-    fn drop_handles(&mut self) {
-        for h in &mut self.handles[..self.nh] {
-            sys::handle_close(*h);
-            *h = 0;
-        }
-        self.nh = 0;
-    }
 }
 
 struct Slot {
@@ -102,23 +98,6 @@ struct Slot {
 struct Unixd {
     core: Core<Conn>,
     recs: FVec<Slot>,
-}
-
-/// Duplicates of the record's handles, for a reply: all or none.
-fn dups(r: &Rec) -> Result<FVec<u64>, NoMemory> {
-    let mut out: FVec<u64> = FVec::try_with_capacity(r.nh)?;
-    for &h in &r.handles[..r.nh] {
-        let d = sys::handle_duplicate(h, Rights::SAME.0);
-        if d.status != 0 {
-            for &x in out.iter() {
-                sys::handle_close(x);
-            }
-            return Err(NoMemory);
-        }
-        // (room was reserved)
-        let _ = out.try_push(d.a1 as u64);
-    }
-    Ok(out)
 }
 
 impl Unixd {
@@ -133,11 +112,6 @@ impl Unixd {
         }
     }
 
-    /// The cost of a record of `body` bytes.
-    fn cost(body: usize) -> u32 {
-        (body as u32).saturating_add(RECORD_COST)
-    }
-
     fn rec(&mut self, id: usize, gen: u32) -> Option<&mut Rec> {
         match self.recs.get_mut(id) {
             Some(Slot {
@@ -148,22 +122,33 @@ impl Unixd {
         }
     }
 
-    /// The state as `Get` and `Claim` answer it: the version alone if the caller has it, else the body and duplicates of the handles.
-    fn answer_state(&mut self, rq: Req, txid: u32, since: u64, id: usize, gen: u32) {
+    /// What `Claim` answers: the record's version (the state is read from `R`'s queue).
+    fn answer_ver(&mut self, rq: Req, txid: u32, id: usize, gen: u32) {
         let Some(r) = self.rec(id, gen) else {
             return self.refuse(rq, txid, pu::status::GONE);
         };
-        if r.ver == since {
-            let Ok(b) = pu::encode_state(txid, r.ver, &[]) else {
-                return self.refuse(rq, txid, pu::status::NO_MEMORY);
-            };
-            let _ = self.core.reply(rq, b, None);
-            return;
-        }
-        let (Ok(b), Ok(hs)) = (pu::encode_state(txid, r.ver, &r.body), dups(r)) else {
+        let Ok(b) = pu::encode_ver(txid, r.ver) else {
             return self.refuse(rq, txid, pu::status::NO_MEMORY);
         };
-        let _ = self.core.reply_handles(rq, b, hs);
+        let _ = self.core.reply(rq, b, None);
+    }
+
+    /// Park a state as one message in the queue of `R`: `ver`, `body` and the handles `hs` (which the queue holds from then on). **On `Err` the handles are still the caller's.**
+    fn park(&mut self, rkey: u64, ver: u64, body: &[u8], hs: &[u64]) -> Result<(), i32> {
+        let Some(ch) = self.core.channel_of(rkey) else {
+            return Err(pu::status::GONE);
+        };
+        let Ok(m) = pu::encode_parked(ver, body) else {
+            return Err(pu::status::NO_MEMORY);
+        };
+        let w = sys::channel_write(ch, m.as_ptr(), m.len(), hs.as_ptr(), hs.len());
+        match w.status() {
+            Some(Status::Ok) => Ok(()),
+            // (every holder has let go: the record is on its way out)
+            Some(Status::PeerClosed) => Err(pu::status::GONE),
+            // (the queue is full or the machine has no room: nothing was parked)
+            _ => Err(pu::status::NO_MEMORY),
+        }
     }
 
     fn make(&mut self, rq: Req, txid: u32, n: usize, body: &[u8], hs: &[u64]) {
@@ -180,11 +165,7 @@ impl Unixd {
             close(hs);
             return;
         };
-        let Ok(keep) = FVec::try_from_slice(body) else {
-            close(hs);
-            return self.refuse(rq, txid, pu::status::NO_MEMORY);
-        };
-        let charged = Self::cost(body.len());
+        let charged = RECORD_COST;
         if self.core.accounts().charge_held(account, charged).is_err() {
             close(hs);
             return self.refuse(rq, txid, pu::status::QUOTA);
@@ -228,25 +209,29 @@ impl Unixd {
                 return self.refuse(rq, txid, st);
             }
         };
-        let _ = key;
-        let mut handles = [0u64; pu::MAX_HANDLES];
-        handles[..n].copy_from_slice(hs);
+        // (the first state is parked before the record exists: a refusal ends the connection, whose close finds no record of this generation)
+        if let Err(st) = self.park(key, 1, body, hs) {
+            close(hs);
+            sys::handle_close(theirs);
+            self.core.release_held(account, charged);
+            self.core.close_conn(key);
+            return self.refuse(rq, txid, st);
+        }
         self.recs[id] = Slot {
             gen,
             rec: Some(Rec {
                 account,
                 charged,
+                rkey: key,
                 ver: 1,
-                body: keep,
-                handles,
-                nh: n,
+                flip: false,
                 claim: None,
                 waiters: FVec::new(),
                 claims: FVec::new(),
             }),
         };
-        let Ok(b) = pu::encode_state(txid, 1, &[]) else {
-            // (the record's own end closing frees it, with its handles: the caller is told)
+        let Ok(b) = pu::encode_ver(txid, 1) else {
+            // (the record's own end closing frees it: the caller is told)
             sys::handle_close(theirs);
             return self.refuse(rq, txid, pu::status::NO_MEMORY);
         };
@@ -258,7 +243,7 @@ impl Unixd {
         let _ = self.core.reply_handles(rq, b, out);
     }
 
-    fn claim(&mut self, rq: Req, txid: u32, since: u64, hs: &[u64]) {
+    fn claim(&mut self, rq: Req, txid: u32, hs: &[u64]) {
         let key = rq.key;
         let (Some(Conn::Record { id, gen }), 1) = (self.core.conn(key), hs.len()) else {
             for &h in hs {
@@ -318,12 +303,11 @@ impl Unixd {
             let _ = r.waiters.try_push(Waiter {
                 req: rq,
                 txid,
-                since,
                 key: t,
             });
         }
         if free {
-            self.answer_state(rq, txid, since, id, gen);
+            self.answer_ver(rq, txid, id, gen);
         }
     }
 
@@ -348,12 +332,12 @@ impl Unixd {
             if let Some(r) = self.rec(id, gen) {
                 r.claim = Some(w.key);
             }
-            self.answer_state(w.req, w.txid, w.since, id, gen);
+            self.answer_ver(w.req, w.txid, id, gen);
             return;
         }
     }
 
-    fn commit(&mut self, rq: Req, txid: u32, keep: bool, body: &[u8], hs: &[u64]) {
+    fn commit(&mut self, rq: Req, txid: u32, body: &[u8], hs: &[u64]) {
         let key = rq.key;
         let close = |hs: &[u64]| {
             for &h in hs {
@@ -369,47 +353,35 @@ impl Unixd {
             close(hs);
             return self.refuse(rq, txid, pu::status::NOT_YOURS);
         }
-        if (keep && !hs.is_empty()) || hs.len() > pu::MAX_HANDLES {
+        if hs.len() > pu::MAX_HANDLES {
             close(hs);
             return self.refuse(rq, txid, pu::status::BAD_REQUEST);
         }
-        let Ok(new_body) = FVec::<u8>::try_from_slice(body) else {
-            close(hs);
-            return self.refuse(rq, txid, pu::status::NO_MEMORY);
-        };
-        // (the record's charge follows its body)
-        let cost = Self::cost(body.len());
-        let Some((account, old)) = self.rec(id, gen).map(|r| (r.account, r.charged)) else {
+        let Some((rkey, ver)) = self.rec(id, gen).map(|r| (r.rkey, r.ver + 1)) else {
             close(hs);
             return self.refuse(rq, txid, pu::status::GONE);
         };
-        if cost > old {
-            if self
-                .core
-                .accounts()
-                .charge_held(account, cost - old)
-                .is_err()
-            {
-                close(hs);
-                return self.refuse(rq, txid, pu::status::QUOTA);
-            }
-        } else if cost < old {
-            self.core.release_held(account, old - cost);
+        // (1. the new state is queued behind the old one: one message, so no reader pairs a body with the handles of another version. A refusal leaves the record as it was)
+        if let Err(st) = self.park(rkey, ver, body, hs) {
+            close(hs);
+            return self.refuse(rq, txid, st);
         }
+        // (2. the version rises, 3. the change bit flips: the server's, so that no holder's death between its commit and its flip leaves a poller asleep)
         let Some(r) = self.rec(id, gen) else { return };
-        r.charged = cost;
-        r.body = new_body;
-        if !keep {
-            r.drop_handles();
-            r.handles[..hs.len()].copy_from_slice(hs);
-            r.nh = hs.len();
+        r.ver = ver;
+        r.flip = !r.flip;
+        let (clear, set) = if r.flip {
+            (pu::CHANGED_B, pu::CHANGED_A)
+        } else {
+            (pu::CHANGED_A, pu::CHANGED_B)
+        };
+        if let Some(ch) = self.core.channel_of(rkey) {
+            let _ = sys::object_signal_peer(ch, clear, set);
         }
-        r.ver += 1;
-        let ver = r.ver;
-        if let Ok(b) = pu::encode_state(txid, ver, &[]) {
+        // (4. the answer goes out before the connection ends; the claim is over once it is committed. The older messages are taken out by the next claim)
+        if let Ok(b) = pu::encode_ver(txid, ver) {
             let _ = self.core.reply(rq, b, None);
         }
-        // (the answer goes out before the connection ends; the claim is over once it is committed)
         self.core.close_conn(key);
         self.pass_on(id, gen, key);
     }
@@ -485,14 +457,9 @@ impl Service for Unixd {
             (pu::Request::Make { handles, body }, Some(Conn::Service)) => {
                 self.make(rq, txid, handles, body, hs)
             }
-            (pu::Request::Get { since }, Some(&Conn::Record { id, gen })) if hs.is_empty() => {
-                self.answer_state(rq, txid, since, id, gen)
-            }
-            (pu::Request::Claim { since }, Some(Conn::Record { .. })) => {
-                self.claim(rq, txid, since, hs)
-            }
-            (pu::Request::Commit { keep, body }, Some(Conn::Claim { .. })) => {
-                self.commit(rq, txid, keep, body, hs)
+            (pu::Request::Claim, Some(Conn::Record { .. })) => self.claim(rq, txid, hs),
+            (pu::Request::Commit { body }, Some(Conn::Claim { .. })) => {
+                self.commit(rq, txid, body, hs)
             }
             (pu::Request::Release, Some(&Conn::Claim { id, gen, .. })) if hs.is_empty() => {
                 // (the claim ends with no change; a release by a claim that is only waiting is refused: the caller's call for it is still unanswered)
@@ -500,7 +467,7 @@ impl Service for Unixd {
                 if !holds {
                     return self.refuse(rq, txid, pu::status::NOT_YOURS);
                 }
-                if let Ok(b) = pu::encode_state(txid, 0, &[]) {
+                if let Ok(b) = pu::encode_status(txid, pu::status::OK) {
                     let _ = self.core.reply(rq, b, None);
                 }
                 self.core.close_conn(key);
@@ -519,9 +486,9 @@ impl Service for Unixd {
     fn closed(&mut self, conn: Conn) {
         match conn {
             Conn::Listener | Conn::Service => {}
-            // the last holder let go: the record and its handles go, and the claims on it end
+            // the last holder let go (R's queue, and the handles in it, went with it): the record goes, and the claims on it end
             Conn::Record { id, gen } => {
-                let Some(mut r) =
+                let Some(r) =
                     self.recs.get_mut(id).and_then(
                         |s| {
                             if s.gen == gen {
@@ -534,7 +501,6 @@ impl Service for Unixd {
                 else {
                     return;
                 };
-                r.drop_handles();
                 self.core.release_held(r.account, r.charged);
                 for w in r.waiters.iter() {
                     self.refuse(w.req, w.txid, pu::status::GONE);

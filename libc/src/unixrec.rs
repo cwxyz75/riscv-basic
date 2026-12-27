@@ -1,10 +1,15 @@
-//! The client of the AF_UNIX record service (`/svc/unix`, D31; `proto::unixrec`): what `unix.rs` asks of `unixd` for a socket description that more than one process holds.
+//! The client of the AF_UNIX record service (`/svc/unix`, D31, OQ7; `proto::unixrec`): what `unix.rs` asks of `unixd` for a socket description that more than one process holds.
 //!
 //! * [`make`] gives a description a record: the one handle `R` that every holder will hold (the library closes it with the description).
-//! * [`get`] reads the last committed state (nothing is sent back when the caller's version is current).
-//! * [`claim`] takes the record's exclusive claim and reads its state; [`Claim::commit`] writes the new state and ends it, and dropping a claim ends it with no change (a
-//!   process that dies in between ends it too: the server serves one end of the claim's channel). A claim waits while another holds the record: **the server answers when
-//!   the claim before it ends** (nothing here retries or times out), so a bind, a listen or a connect that races another holder's is ordered by the record.
+//! * [`fetch`] reads the record's state **with no call**: it walks the queue of `R` with `channel_read` PEEK|DUP|FROM and takes the newest message, which holds a version, a body and
+//!   the duplicates of the handles of one commit (nothing is taken out of the queue, and no server is asked).
+//! * [`claim`] takes the record's exclusive claim (the server's answer is its version), takes out of `R`'s queue every message older than that version (the one thing a claim holder
+//!   alone does to the queue), and reads the state; [`Claim::commit`] sends the new state with its handles, which the server parks in `R`'s queue, and ends the claim, and dropping a
+//!   claim ends it with no change (a process that dies in between ends it too: the server serves one end of the claim's channel). A claim waits while another holds the record: **the
+//!   server answers when the claim before it ends** (nothing here retries or times out), so a bind, a listen or a connect that races another holder's is ordered by the record.
+//!
+//! **The order** (see `proto::unixrec`): the server parks a commit's message behind the old one and flips `R`'s change bit; nothing a holder does after sending `Commit` is part of
+//! the commit. A holder killed at any point leaves the record at the last commit the server accepted, and a queue the next claim trims.
 //!
 //! The service connection is the process's own, opened on first use under `/svc` (`socket::SVC`). A program with no `/svc/unix` in its view has no record service: [`make`] says
 //! so (`Unavailable`) and the description is shared as it was before D31, by its flags alone.
@@ -107,8 +112,8 @@ fn call(ch: u64, req: &[u8], send: &[u64]) -> Result<(i32, Vec<u8>, Vec<u64>), E
             sys::handle_close(h);
         }
     };
-    // (a reply is at most a header, a version and a body of `MAX_BODY`: it always fits)
-    let size = pu::REPLY_HEADER + 8 + pu::MAX_BODY;
+    // (a reply is at most a header and a version: it always fits)
+    let size = pu::REPLY_HEADER + 8;
     let mut rep: Vec<u8> = Vec::new();
     let mut got = [0u64; pu::MAX_HANDLES];
     let mut r;
@@ -155,27 +160,6 @@ fn call(ch: u64, req: &[u8], send: &[u64]) -> Result<(i32, Vec<u8>, Vec<u64>), E
     }
 }
 
-fn state_of(rest: &[u8], hs: Vec<u64>) -> Result<Option<Fetched>, Error> {
-    let Some((ver, body)) = pu::decode_state(rest) else {
-        for &h in &hs {
-            sys::handle_close(h);
-        }
-        return Err(Error::Errno(5));
-    };
-    if body.is_empty() {
-        // (an unchanged answer: the version is the caller's)
-        for &h in &hs {
-            sys::handle_close(h);
-        }
-        return Ok(None);
-    }
-    Ok(Some(Fetched {
-        ver,
-        body: body.to_vec(),
-        handles: hs,
-    }))
-}
-
 /// Give a description a record holding `body` and `handles` (duplicates of the description's own: the service keeps them). The result is `R`, the one handle every holder
 /// holds. On `Err` the handles are closed.
 pub(crate) fn make(body: &[u8], handles: &[u64]) -> Result<u64, Error> {
@@ -207,14 +191,91 @@ pub(crate) fn make(body: &[u8], handles: &[u64]) -> Result<u64, Error> {
     Ok(hs.remove(0))
 }
 
-/// The record's last committed state, or `None` when it is at version `since`.
-pub(crate) fn get(r: u64, since: u64) -> Result<Option<Fetched>, Error> {
-    let req = pu::encode_get(txid(), since).map_err(|_| Error::Errno(12))?;
-    let (st, rest, hs) = call(r, &req, &[])?;
-    if st != pu::status::OK {
-        return Err(status_error(st));
+/// What the state of a record is as `R`'s queue shows it: the newest parked message, whole. **No call is made and nothing is taken out**: the walk peeks each message in turn (a
+/// duplicate of its handles, which the walk closes again for every message but the last) and goes on past the serial it saw. Messages are in version order (the server parks them
+/// one at a time), so the last is the last commit the server accepted; a commit parked after the walk passed it is a change the change bit tells of.
+pub(crate) fn fetch(r: u64) -> Result<Fetched, Error> {
+    let mut last: Option<Fetched> = None;
+    let mut from = 0u64;
+    loop {
+        let mut buf = [0u8; pu::PARKED_MAX];
+        let mut hs = [0u64; pu::MAX_HANDLES];
+        let ret = sys::channel_peek_dup_from(
+            r,
+            buf.as_mut_ptr(),
+            buf.len(),
+            hs.as_mut_ptr(),
+            hs.len(),
+            from,
+        );
+        match ret.status() {
+            Some(Status::Ok) => {}
+            // (the end of the walk, or an empty queue; PEER_CLOSED: the record service is gone and nothing is queued)
+            Some(Status::ShouldWait) => break,
+            Some(Status::PeerClosed) => {
+                if last.is_none() {
+                    return Err(Error::Unavailable);
+                }
+                break;
+            }
+            _ => {
+                if let Some(l) = last {
+                    close_all(&l.handles);
+                }
+                return Err(kernel_error(ret.status));
+            }
+        }
+        let n = ret.a1.min(buf.len());
+        let nh = ret.a2 & 0xff;
+        from = ((ret.a2 >> rt::abi::channel_read_flags::TOKEN_SHIFT) as u64).wrapping_add(1);
+        let got = &hs[..nh.min(hs.len())];
+        let msg = pu::decode_parked(&buf[..n])
+            .filter(|_| ret.a1 <= buf.len() && nh <= hs.len() && !got.contains(&0));
+        let Some((ver, body)) = msg else {
+            // (not a message the server parked, or a handle that cannot be duplicated: nothing here makes anything of it)
+            close_all(got);
+            if let Some(l) = last {
+                close_all(&l.handles);
+            }
+            return Err(Error::Errno(5));
+        };
+        if let Some(prev) = last.replace(Fetched {
+            ver,
+            body: body.to_vec(),
+            handles: got.to_vec(),
+        }) {
+            close_all(&prev.handles);
+        }
     }
-    state_of(&rest, hs)
+    last.ok_or(Error::Errno(5))
+}
+
+fn close_all(hs: &[u64]) {
+    for &h in hs {
+        sys::handle_close(h);
+    }
+}
+
+/// The claim holder's trim: every message at the front of `R`'s queue older than `claim_ver` is taken out (and its handles closed). Safe because the claim is exclusive and every
+/// other reader only peeks; it stops at the first message that is not older, which is the claim's own version.
+fn trim(r: u64, claim_ver: u64) {
+    loop {
+        let mut buf = [0u8; pu::PARKED_MAX];
+        let ret = sys::channel_peek(r, buf.as_mut_ptr(), buf.len());
+        if ret.status != 0 || ret.a1 > buf.len() {
+            return;
+        }
+        match pu::decode_parked(&buf[..ret.a1]) {
+            Some((v, _)) if pu::trim_takes(v, claim_ver) => {}
+            _ => return,
+        }
+        let mut hs = [0u64; pu::MAX_HANDLES];
+        let t = sys::channel_read(r, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), hs.len());
+        if t.status != 0 {
+            return;
+        }
+        close_all(&hs[..t.a2.min(hs.len())]);
+    }
 }
 
 /// The claim channels this process holds (`T` of every [`Claim`] alive), so that a `fork` child closes the copies it was given: the server ends a claim when it hears the close of `T`
@@ -264,12 +325,12 @@ pub(crate) struct Claim {
     t: u64,
     /// The claim has ended by its commit.
     done: bool,
-    /// The state as the claim found it (`None`: at the version the caller had).
-    pub fetched: Option<Fetched>,
+    /// The state as the claim found it: the newest message of `R`'s queue, after the older ones were taken out.
+    pub fetched: Fetched,
 }
 
-/// Take the record's exclusive claim (waiting while another holds it) and read its state.
-pub(crate) fn claim(r: u64, since: u64) -> Result<Claim, Error> {
+/// Take the record's exclusive claim (waiting while another holds it), trim `R`'s queue to the state the claim was granted at, and read it.
+pub(crate) fn claim(r: u64) -> Result<Claim, Error> {
     let c = sys::channel_create();
     if c.status != 0 {
         return Err(Error::Errno(24));
@@ -277,7 +338,7 @@ pub(crate) fn claim(r: u64, since: u64) -> Result<Claim, Error> {
     let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
     // (registered before the call, which may wait behind other claims: a `fork` meanwhile gives its child a clone that the child closes)
     register(mine);
-    let req = match pu::encode_claim(txid(), since) {
+    let req = match pu::encode_claim(txid()) {
         Ok(r) => r,
         Err(_) => {
             end(mine);
@@ -292,16 +353,30 @@ pub(crate) fn claim(r: u64, since: u64) -> Result<Claim, Error> {
             return Err(e);
         }
     };
-    if st != pu::status::OK {
+    close_all(&hs);
+    let ver = if st == pu::status::OK {
+        pu::decode_ver(&rest)
+    } else {
         end(mine);
         return Err(status_error(st));
-    }
-    match state_of(&rest, hs) {
-        Ok(fetched) => Ok(Claim {
+    };
+    let Some(ver) = ver else {
+        end(mine);
+        return Err(Error::Errno(5));
+    };
+    trim(r, ver);
+    match fetch(r) {
+        // (the claim is exclusive: what is newest in the queue is the version the server answered)
+        Ok(fetched) if fetched.ver == ver => Ok(Claim {
             t: mine,
             done: false,
             fetched,
         }),
+        Ok(fetched) => {
+            close_all(&fetched.handles);
+            end(mine);
+            Err(Error::Errno(5))
+        }
         Err(e) => {
             end(mine);
             Err(e)
@@ -310,22 +385,20 @@ pub(crate) fn claim(r: u64, since: u64) -> Result<Claim, Error> {
 }
 
 impl Claim {
-    /// Write the new state (`keep`: the record's handles stay) and end the claim: the new version. `handles` are duplicates the service keeps (closed here on `Err`).
-    pub(crate) fn commit(mut self, keep: bool, body: &[u8], handles: &[u64]) -> Result<u64, Error> {
-        let Ok(req) = pu::encode_commit(txid(), keep, body) else {
-            for &h in handles {
-                sys::handle_close(h);
-            }
+    /// Send the new state with `handles` (duplicates; the server parks them in `R`'s queue, and they are closed here on `Err`): the new version. The claim ends with the commit. The
+    /// older message stays in the queue until the next claim takes it out.
+    pub(crate) fn commit(mut self, body: &[u8], handles: &[u64]) -> Result<u64, Error> {
+        let Ok(req) = pu::encode_commit(txid(), body) else {
+            close_all(handles);
             return Err(Error::Errno(12));
         };
-        let (st, rest, _) = call(self.t, &req, handles)?;
+        let (st, rest, got) = call(self.t, &req, handles)?;
+        close_all(&got);
         if st != pu::status::OK {
             return Err(status_error(st));
         }
         self.done = true;
-        pu::decode_state(&rest)
-            .map(|(v, _)| v)
-            .ok_or(Error::Errno(5))
+        pu::decode_ver(&rest).ok_or(Error::Errno(5))
     }
 }
 

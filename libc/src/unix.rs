@@ -16,9 +16,9 @@
 //! `connect` or `shutdown` then do must be seen by every holder, as on Linux, where they share the one open file description. The state is kept in `unixd` (`/svc/unix`, `unixrec.rs`): a
 //! description is **given a record when it is about to cross** ([`UnixObj::cross`]) unless it can never change (a listener), and the one handle `R` of the record goes with every holder. Each
 //! holder keeps a copy of the state (`UnixObj::st`) at the record's version `rec_ver`; **a call that changes the state takes the record's claim** ([`UnixObj::begin`]), which brings the copy
-//! up to date, does its work and commits the new state ([`UnixObj::finish`]); **a call that reads it** asks again ([`UnixObj::sync`]) only while the copy can still change (a socket that
+//! up to date, does its work and commits the new state ([`UnixObj::finish`]); **a call that reads it** reads the record again ([`UnixObj::sync`]: a peek of the queue of `R`, which holds the state whole, with no call to the server) only while the copy can still change (a socket that
 //! was only made or only bound, a datagram socket with no channel of its own to read), so a connected stream's data path, a bound datagram socket's `sendto` and `recv`, and an accepting
-//! listener's calls never meet the server. A description that was never shared has no record, and no call asks anything of the server.
+//! listener's calls never meet the server. A description that was never shared has no record, and no call asks anything of the server. **The record holds no handle** (OQ7): the state and the handles it made are one message in `R`'s queue, so a description sent into a queue only it reaches is held by queue entries alone and the collector frees it. `unixd` flips a change bit of `R` in each commit, which is what a poll or a receive that waits for a change binds ([`UnixObj::change_binding`]).
 //!
 //! **Locks.** `ctl` is held by `bind`, `listen` and `connect` over their requests (never over a wait for a connection); `st` (the state) is held only to read or replace it, never over a
 //! call. The record's claim is taken inside `ctl` (and is held over the node's server's `MKSOCK` of a bind, which waits for no other holder), and no lock of this file is held over a
@@ -245,7 +245,14 @@ impl UnixObj {
     /// a record in `unixd` if it can still change (D31). A program with no record service (no `/svc/unix` in its view) shares the flags alone.
     pub fn cross(&self) -> Result<(), c_int> {
         self.share()?;
-        self.give_record()
+        let had = self.rec.load(Ordering::SeqCst) != 0;
+        self.give_record()?;
+        if !had && self.rec.load(Ordering::SeqCst) != 0 {
+            // (a poll or a receive that is waiting for a change began before the record was made, so it is bound to nothing of it: it is told to look again, and binds `R`)
+            self.flags.ring_bound();
+            self.changed();
+        }
+        Ok(())
     }
 
     /// The event of the flags and what a bundle record needs (`bundle.rs`).
@@ -352,11 +359,35 @@ impl UnixObj {
         }
     }
 
+    /// The binding that tells of a commit to the record by any holder: the record's channel `R` and the change bit `unixd` did not raise last (it flips two, so that a commit after this
+    /// read is a bit that rises after the binding, whenever the binding is made). `None` for a description with no record. Made **before** the state is looked at.
+    fn change_binding(&self) -> Option<(u64, u32)> {
+        let r = self.rec.load(Ordering::SeqCst);
+        if r == 0 {
+            return None;
+        }
+        let up = rt::sys::object_signals(r).a1 as u32;
+        Some((
+            r,
+            if up & proto::unixrec::CHANGED_A != 0 {
+                proto::unixrec::CHANGED_B
+            } else {
+                proto::unixrec::CHANGED_A
+            },
+        ))
+    }
+
     fn refresh(&self) {
         let r = self.rec.load(Ordering::SeqCst);
-        // (a service that is gone leaves the copy as it is: nothing is invented)
-        if let Ok(Some(f)) = unixrec::get(r, self.rec_ver.load(Ordering::SeqCst)) {
-            self.install(f);
+        // (the state is read from the queue of `R`, with no call to the service; a service that is gone leaves the copy as it is: nothing is invented)
+        if let Ok(f) = unixrec::fetch(r) {
+            if f.ver > self.rec_ver.load(Ordering::SeqCst) {
+                self.install(f);
+            } else {
+                for &h in &f.handles {
+                    rt::sys::handle_close(h);
+                }
+            }
         }
     }
 
@@ -561,8 +592,8 @@ impl UnixObj {
         if r == 0 {
             return Ok(None);
         }
-        // (from version 0: the body is read whatever this copy has)
-        let mut c = match unixrec::claim(r, 0) {
+        // (the claim brings the state it was granted at: the body is read whatever this copy has)
+        let mut c = match unixrec::claim(r) {
             Ok(c) => c,
             // (the service is gone: the description goes on as one with no record, shared by its flags alone; nothing was changed yet)
             Err(unixrec::Error::Unavailable) => {
@@ -571,15 +602,20 @@ impl UnixObj {
             }
             Err(e) => return Err(e.errno()),
         };
-        let mut base = None;
-        if let Some(f) = c.fetched.take() {
-            base = unixshim::record::decode(&f.body);
-            if f.ver > self.rec_ver.load(Ordering::SeqCst) {
-                self.install(f);
-            } else {
-                for &h in &f.handles {
-                    rt::sys::handle_close(h);
-                }
+        let f = core::mem::replace(
+            &mut c.fetched,
+            unixrec::Fetched {
+                ver: 0,
+                body: Vec::new(),
+                handles: Vec::new(),
+            },
+        );
+        let base = unixshim::record::decode(&f.body);
+        if f.ver > self.rec_ver.load(Ordering::SeqCst) {
+            self.install(f);
+        } else {
+            for &h in &f.handles {
+                rt::sys::handle_close(h);
             }
         }
         Ok(Some(Begun {
@@ -606,44 +642,44 @@ impl UnixObj {
         (d.role, d.handles[..n].iter().map(|&h| koid_of(h)).collect())
     }
 
-    /// Commit this copy's state, which the caller changed under the claim `begin` took, and end the claim. A change of the names alone (the handles are the same objects, as a
-    /// bind of a connected socket or a connected stream's names) keeps the record's handles, so that a record made as the description crossed goes on holding none
-    /// of them. A service that fails the commit leaves the call done (its work is not undone): the description is detached from the record, as one the service never knew.
+    /// Commit this copy's state, which the caller changed under the claim `begin` took, and end the claim. A change of the names alone on a record made as the description crossed
+    /// (the handles are the same objects, and the record holds none of them: every holder has them) sends no handle, so that record goes on holding none; any other commit sends
+    /// duplicates of the copy's handles, which the service parks in the queue of `R` together with the version and the body. A service that fails the commit leaves the call done (its
+    /// work is not undone): the description is detached from the record, as one the service never knew. **Nothing after the commit is part of it**: the service raises the change bit of
+    /// `R` itself, so a holder killed from here on leaves no poller asleep.
     fn finish(&self, begun: Option<Begun>) -> Result<(), c_int> {
         let Some(b) = begun else {
             return Ok(());
         };
         let d = self.describe_local();
-        let same = match &b.base {
-            Some(_) => {
+        let by_holders = match &b.base {
+            Some(base) if base.by_holders => {
                 let n = fdbundle::unix_role_handles(d.role).unwrap_or(0);
                 let now: Vec<u64> = d.handles[..n].iter().map(|&h| koid_of(h)).collect();
                 (d.role, now) == b.before
             }
-            None => false,
+            _ => false,
         };
-        let sent = if let (true, Some(base)) = (same, b.base.as_ref()) {
+        let sent = if by_holders {
             let body = unixshim::record::encode(&unixshim::record::RecState {
                 role: d.role,
                 local: d.local,
                 peer: d.peer,
-                by_holders: base.by_holders,
+                by_holders: true,
             });
             match body {
-                Some(body) => b.claim.commit(true, &body, &[]),
+                Some(body) => b.claim.commit(&body, &[]),
                 None => Err(unixrec::Error::Errno(ENOMEM)),
             }
         } else {
             match self.record_of_local(false) {
-                Ok((body, hs)) => b.claim.commit(false, &body, &hs),
+                Ok((body, hs)) => b.claim.commit(&body, &hs),
                 Err(e) => Err(unixrec::Error::Errno(e)),
             }
         };
         match sent {
             Ok(v) => {
                 self.rec_ver.fetch_max(v, Ordering::SeqCst);
-                // (a poll that watches a state that can change is told to look again)
-                self.flags.pulse_changed();
             }
             Err(_) => self.detach(),
         }
@@ -984,8 +1020,11 @@ pub unsafe fn bind(u: &UnixRef, addr: *const c_void, len: u32) -> c_int {
     match made {
         Ok(()) => match u.finish(claim) {
             Ok(()) => {
-                // (a receive that waits for the socket to have a name, in this process or another, hears that it has)
-                u.flags.ring_bound();
+                // (a receive that waits for the socket to have a name hears that it has: from `unixd`, which flips the change bit of the record's channel in the commit, when the
+                // description has a record, so that a holder killed from here on leaves no receive asleep; the "bound" bit of the event is the latch of a description with none)
+                if u.rec.load(Ordering::SeqCst) == 0 {
+                    u.flags.ring_bound();
+                }
                 0
             }
             Err(e) => fail(e),
@@ -2030,14 +2069,17 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
             if let Err(e) = u.share() {
                 return failn(e);
             }
-            // (the binding is made before the state is looked at again: a bind between the two rings a bit that is down at this look, and is heard)
+            // (the bindings are made before the state is looked at again: a bind between the two rings a bit that is down at this look, and is heard. The record's change bit is
+            // `unixd`'s, flipped in the commit of a bind by any holder; the event's "bound" bit is a bind's in a description with no record)
             let Some(b) = u.flags.gate().shut_rd_or_bound_binding() else {
                 return failn(EMFILE);
             };
+            let mut items = alloc::vec![b];
+            items.extend(u.change_binding());
             if !u.state().is_unbound() {
                 continue;
             }
-            if let Err(e) = wait_items(&[b], deadline, ms) {
+            if let Err(e) = wait_items(&items, deadline, ms) {
                 return failn(e);
             }
             continue;
@@ -2265,11 +2307,12 @@ pub fn count(u: &UnixRef, outq: bool) -> Result<c_int, c_int> {
 
 /// What `poll` and epoll are told of the socket, asked for `want`.
 pub fn look(u: &UnixObj, want: i16, edge: bool) -> Result<Look, c_int> {
-    // (a state that another holder may change is watched on the description's event, which each commit flips: the event is made now, so that a holder that comes later is heard, and the
-    // binding is made **before** the state is looked at, so that a commit between the two is a bit that rises after it)
+    // (a state that another holder may change is watched on the record's channel `R`, whose change bit `unixd` flips in each commit, whoever made it: the binding is made **before**
+    // the state is looked at, so that a commit between the two is a bit that rises after it. A description with no record yet is told of the one it is given: `cross` rings its
+    // watchers)
     let changed = if u.st.lock().state.is_provisional(u.ty) {
         u.share()?;
-        u.flags.gate().changed_binding()
+        u.change_binding()
     } else {
         None
     };
