@@ -1014,6 +1014,7 @@ impl Stream {
     }
     /// Close the data socket and keep the channel: the client's end of the byte stream is gone and the endpoint is not (a test of the stack's own look at a socket whose peer closed before
     /// the channel did). The handle is 0 after this, and every call on the socket fails.
+    #[doc(hidden)]
     pub fn close_socket_only(&mut self) {
         sys::handle_close(self.sock);
         self.sock = 0;

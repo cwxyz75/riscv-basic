@@ -7,6 +7,8 @@ fn the_errno_table_is_the_one_in_the_spec() {
     let want = [
         (1, EINVAL),
         (18, ECONNABORTED),
+        // NOT_LISTENING (SC3): spelled out, since the fallback is EINVAL too and would hide a missing arm
+        (20, EINVAL),
         (2, EACCES),
         (3, EADDRINUSE),
         (4, EMSGSIZE),

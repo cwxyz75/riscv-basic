@@ -271,6 +271,9 @@ struct Shared {
     /// A pending `SO_ERROR` the stack does not hold: `ECONNRESET` for a connect under way that a `shutdown` abandoned (Linux's `tcp_disconnect` sets `sk_err`); taken once, by the connect
     /// that was waiting for it or by the first `getsockopt(SO_ERROR)`.
     so_error: i32,
+    /// The socket was a listener whose listening a holder ended (`shutdown(SHUT_RD)`, SC3): Linux's socket is then closed with its receive side shut, and a `connect` of it is `EINVAL` until it
+    /// listens again.
+    listening_ended: bool,
     /// The sets to tell of what no signal says (another endpoint, a `shutdown`).
     watchers: Watchers,
 }
@@ -461,6 +464,18 @@ impl SockObj {
     /// What the socket is now (`poll`, the names, the options).
     fn endpoint(&self) -> Option<Arc<Ep>> {
         self.shared.lock().ep.clone()
+    }
+
+    /// The endpoint, with a listener that a holder ended (`shutdown(SHUT_RD)`, SC3) given up first: the listening is ended for every holder, so this one's socket is as one that is bound and
+    /// not listening, whichever call finds it first (`listen`, `connect`, `shutdown`). The caller holds `ctl`.
+    fn live_endpoint(&self) -> Option<Arc<Ep>> {
+        let ep = self.endpoint()?;
+        if matches!(&*ep, Ep::Listener(l) if l.is_shut()) {
+            self.give_up_connect(&ep);
+            self.shared.lock().listening_ended = true;
+            return None;
+        }
+        Some(ep)
     }
 
     /// A half's endpoint, peer and timeout as they are now; the lock is not held afterwards.
@@ -814,7 +829,9 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
         return 0;
     }
     let ctl = sock.ctl.lock();
-    match sock.endpoint() {
+    match sock.live_endpoint() {
+        // (a socket whose listening was ended: Linux's connect says EINVAL until it listens again)
+        None if sock.shared.lock().listening_ended => return fail(EINVAL),
         None => {}
         Some(ep) => {
             let Ep::Stream(st) = &*ep else {
@@ -961,11 +978,7 @@ pub extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
     };
     let _ctl = sock.ctl.lock();
     // (a holder that ended the listening (`shutdown(SHUT_RD)`) ended it for every holder: this one finds its endpoint dead, and `listen` starts afresh, as Linux's does on the one socket)
-    if let Some(ep) = sock.endpoint() {
-        if matches!(&*ep, Ep::Listener(l) if l.is_shut()) {
-            sock.give_up_connect(&ep);
-        }
-    }
+    let _ = sock.live_endpoint();
     let (bound, snd, rcv, nodelay) = {
         let s = sock.shared.lock();
         if !sock.stream || s.ep.is_some() {
@@ -994,7 +1007,11 @@ pub extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
     });
     match made {
         Ok(l) => {
-            sock.shared.lock().bound = Some((host, l.port));
+            {
+                let mut sh = sock.shared.lock();
+                sh.bound = Some((host, l.port));
+                sh.listening_ended = false;
+            }
             sock.publish(Some(Arc::new(Ep::Listener(l))));
             0
         }
@@ -1045,6 +1062,7 @@ pub unsafe extern "C" fn accept4(
                 if let Some(ep) = &ep {
                     sock.give_up_connect(ep);
                 }
+                sock.shared.lock().listening_ended = true;
                 return fail(EINVAL);
             }
             Err(e) => return fail(errno_of_net(e)),
@@ -1808,7 +1826,10 @@ pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
     if !(0..=2).contains(&how) {
         return fail(EINVAL);
     }
-    let ep = sock.endpoint();
+    let ep = {
+        let _ctl = sock.ctl.lock();
+        sock.live_endpoint()
+    };
     match ep.as_deref() {
         // (SC3, OD467: a TCP stream's shut halves are the kernel socket's: SHUT_RD shuts the stack's write side, SHUT_WR ours, in one call (SHUT_RDWR too: a kill between two calls would leave
         // one half done), whichever holder makes it, and the stack discards what arrives after SHUT_RD and keeps the connection)
@@ -1871,6 +1892,7 @@ pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
             if let Some(ep) = &ep {
                 sock.give_up_connect(ep);
             }
+            sock.shared.lock().listening_ended = true;
         }
         // (a datagram socket with no endpoint yet: its read half, as it was)
         None if !sock.stream && how == 0 => {
@@ -2198,7 +2220,13 @@ pub fn look(sock: &SockObj, want: i16, edge: bool) -> Result<Look, c_int> {
         // (a stream socket with no connection, never connected or ended by a `shutdown` of its listening: Linux's TCP_CLOSE, writable and hung up, which is what a poll of
         // a listener another holder ended says too (SC3))
         None if sock.stream => {
-            let now = sockshim::POLLOUT | sockshim::POLLHUP;
+            // (an error an abandoned connect left and nobody read is Linux's `sk_err`: `tcp_poll` adds `POLLERR`)
+            let err = if sock.shared.lock().so_error != 0 {
+                sockshim::POLLERR
+            } else {
+                0
+            };
+            let now = sockshim::POLLOUT | sockshim::POLLHUP | err;
             out.now = now;
             out.always = now;
         }

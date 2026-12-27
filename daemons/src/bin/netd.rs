@@ -406,8 +406,8 @@ struct Netd {
 fn fin_then_shutdown(sock: u64, late: bool) {
     if late {
         sys::socket_shutdown(sock, abi::socket_shutdown_how::WRITE);
-        // (the gap is the test's to end: it sets the user bit on this end when it has seen the end with no FIN in the word that showed it; the client's close or the stack's own
-        // teardown ends the wait too, so that nothing waits for a thing that cannot come)
+        // (the gap is the test's to end: only its user bit on this end (set when it has seen the end with no FIN in the word that showed it) or the client's PEER_CLOSED ends the wait;
+        // nothing else does, and the stack serves nothing else meanwhile: a control that is for one test)
         let _ = sys::object_wait(sock, (1 << 24) | signals::PEER_CLOSED, u64::MAX);
         let _ = sys::object_signal_peer(sock, 0, pn::bits::FIN);
     } else {

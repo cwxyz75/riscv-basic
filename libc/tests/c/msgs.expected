@@ -136,11 +136,17 @@ ok: a gate for the holder
 ok: shutdown(SHUT_RD) of a listener another process holds
 ok: the process that ended it polls POLLOUT | POLLHUP
 ok: the other polls POLLOUT | POLLHUP, listens again and a connect to it works
+ok: two listeners, one to be ended and one to connect to
+ok: a gate for the connecting holder
+ok: shutdown(SHUT_RD) of the listener the other process will connect
+ok: a connect of it by the process that ended it is EINVAL
+ok: and by the other holder
 ok: a listener with no backlog, for a connect that waits
 ok: shutdown of a socket whose connect waits in another thread is 0
 ok: the waiting connect returns ECONNRESET
 ok: and the connect took the error: SO_ERROR is clear
 ok: shutdown of a nonblocking connect that waits is 0
+ok: it polls POLLOUT | POLLERR | POLLHUP while its error is unread
 ok: SO_ERROR of it is ECONNRESET
 ok: and once
 ok: an abandoned nonblocking connect whose error is not read
