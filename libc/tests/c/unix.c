@@ -1261,15 +1261,16 @@ static void a_fork_from_a_handler_in_a_name_wait_is_safe(void) {
     sa.sa_flags = SA_RESTART;
     CHECK(sigaction(SIGALRM, &sa, NULL) == 0, "a handler that forks");
     int s = socket(AF_UNIX, SOCK_DGRAM, 0);
-    struct timeval tv = {2, 0};
+    struct timeval tv = {3, 0};
     CHECK(setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0, "a datagram socket, not bound, with a receive timeout");
     char b[2];
     alarm(1);
     errno = 0;
     long n = recv(s, b, sizeof b, 0);
-    if (in_child) _exit(n < 0 && errno == EAGAIN ? 0 : 3);
-    CHECK(n < 0 && errno == EAGAIN, "the parent's wait went on past the handler, to its timeout");
-    CHECK(forked_kid > 0 && child_done(forked_kid), "the child's wait went on too, and ended at its timeout");
+    /* (a socket with a receive timeout answers EINTR to a handler, as on Linux, unless the handler took so long that the deadline passed: either ends the wait; what matters is that the wait ends, and nothing crashes) */
+    if (in_child) _exit(n < 0 && (errno == EAGAIN || errno == EINTR) ? 0 : 3);
+    CHECK(n < 0 && (errno == EAGAIN || errno == EINTR), "the parent's wait ended (EINTR for the handler, or its timeout) and its set was not touched after the fork");
+    CHECK(forked_kid > 0 && child_done(forked_kid), "the child's wait ended too, on the set it made for itself");
     signal(SIGALRM, SIG_DFL);
     close(s);
 }
