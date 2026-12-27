@@ -1,0 +1,23 @@
+---
+id: D32
+kind: slice
+title: "A waiter's own byte count instead of the end's shared mark (`SO_RCVLOWAT` waits): part 1 built (ABI 41.2); part 2 stays as decided"
+area: kernel
+horizon: long
+refs: [T409, T410, OD457]
+epic: sockets
+---
+
+**Asked by the T406/T409/T410 PR (Fable review, findings 3 and 4). The owner decides.**
+
+**1. The mark a wait changes is the end's, seen by every holder.** T410 was decided as "set around the call by libc". A blocking `recv` shorter than the mark lowers the kernel mark for its wait, and `MSG_PEEK | MSG_WAITALL` raises it; a guard puts it back. A process killed during the wait, a handler that leaves by `siglongjmp`, or another holder's `setsockopt(SO_RCVLOWAT)` during the wait leaves the mark changed (or puts back a stale one), and other holders' `poll` meanwhile sees the changed figure. The library's differences document it. Options: (a) accept and document (done); (b) a per-waiter threshold that dies with the waiter (an `object_wait` or binding that carries a byte count, so the mark is the end's setting only and a wait is never a write to it); (c) a second per-end "wait mark" with a kernel swap-and-restore-if-unchanged (fixes the clobber, not the kill). **Recommended:** (b), the real-OS shape (a waiter's condition is the waiter's).
+
+**2. T409's premise did not hold.** `rt::net` (`begin_connect`, `try_accept`) makes the TCP pair in the client with `socket_create()`, so both ends were already charged to the program's job before T409, and a client cannot name netd's job (it needs MANAGE). The PR built what the ticket decided (`socket_create`'s second word, each end charged to the job it names; 0 or equal means one job), tested in the model, `ksys` and the suite, but no production caller needs the split, and the cause of the 321,516-byte fill (the 80 percent figure, the client end's WRITABLE not returning below capacity) is not explained by the job charge. Options: (a) keep the second word (a general facility: a program can make a pair for another job); (b) remove it and the ABI bump for it (T406 and T410 still need 41.0); (c) find the real cause of the fill first. **Recommended:** (c) then (a) or (b) by what it finds; the smoke of the epic shows whether the figure moved.
+
+**Answered by the T409 follow-up (2. (c) then (b)):** the cause of the fill was in the kernel's socket queue (a write's tail-page bytes left a dead head in its first page; see T409), fixed there; `socket_create`'s second word had no production caller and is removed with its tests (ABI 41.0 stays, for T406 and T410). Part 1 (the per-waiter mark) is still the owner's.
+
+**Owner decision, 2026-12-26 (part 1): (b).** The correct design is a threshold the waiter carries, not a mark on the end. `socket_set_watermark` stays a persistent setting written only by `setsockopt(SO_RCVLOWAT)` and gates poll readiness. A wait (`object_wait_bytes`, syscall 5) or a port binding (`port_bind` with `port_flags::BYTES` and the count in the sixth word) carries its own byte count; each waiter is woken exactly at its own count (`ObsKind::Count`, `Slot.fill`/`thr`, `Shown`/`Asserted` in `kcore/src/object.rs`). libc's `MSG_WAITALL`, `MSG_PEEK | MSG_WAITALL` and a blocking `recv` shorter than the mark use per-wait counts and never write the end's mark: the guard and the raise-and-lower code in `libc/src/lowat.rs` are gone, and with them the D32 text about races. Built as ABI 41.2 (the follow-up, ABI 41.5, added the cap: `CAPPED` on `object_wait_bytes` and `port_bind`, the threshold `min(n, mark)` judged by the kernel, so libc's blocking read makes no `socket_record` call; the scope is stream socket ends only, WRONG_TYPE otherwise, as Linux ignores `SO_RCVLOWAT` for datagrams) (SYSCALLS.md, INVARIANTS WR4/WR5, `kcore/tests/wait_threshold_{model,loom}.rs`, the suite's `object_wait_bytes_checks_its_arguments_and_waits_at_its_own_count`).
+
+**Part 2 (the writer's `PEER` raise of the reader's capacity, bounded by the reader's setting): stays as decided and documented** (T406); no hole was found while building part 1: the count a wait carries changes no queue and no capacity.
+
+**Answered by the owner:** (Q1) libc's blocking read makes no `socket_record` call: the cap is a kernel-side flag (`CAPPED`). (Q2) stream socket ends only, WRONG_TYPE otherwise.

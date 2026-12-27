@@ -798,7 +798,7 @@ pub mod sys {
             [h as usize, mask as usize, deadline as usize, 0, 0, 0],
         )
     }
-    /// `object_wait` of a stream socket end whose READABLE means **at least `bytes` queued** for this wait alone (D32, ABI 41.2; `deadline` in milliseconds as `object_wait`'s):
+    /// `object_wait` of a stream socket end whose READABLE means **at least `bytes` queued** for this wait alone (D32, ABI 41.0; `deadline` in milliseconds as `object_wait`'s):
     /// the end's low-water mark is neither read nor written. `mask` must name READABLE. `flags`: 0 or `abi::wait_flags::CAPPED` (the count is `min(bytes, the end's mark)`).
     pub fn object_wait_bytes(h: u64, mask: u32, bytes: u32, flags: u64, deadline: u64) -> Ret {
         object_wait_bytes_ns(h, mask, bytes, flags, deadline_ns(deadline))
@@ -1867,7 +1867,7 @@ pub mod sys {
             ],
         )
     }
-    /// `port_bind` of a stream socket end with the binding's own byte count (`abi::port_flags::BYTES`, D32, ABI 41.2): its READABLE means at least `bytes` are queued (or the stream
+    /// `port_bind` of a stream socket end with the binding's own byte count (`abi::port_flags::BYTES`, D32, ABI 41.0): its READABLE means at least `bytes` are queued (or the stream
     /// has ended, or the peer can add no more), whatever the end's low-water mark. `flags` is the other flags (`ONESHOT`, `EDGE`).
     pub fn port_bind_bytes(
         port: u64,

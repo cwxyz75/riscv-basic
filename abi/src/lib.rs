@@ -733,18 +733,18 @@ pub mod port_flags {
     /// the last report and the binding is then quiet until the next such mutation, whatever the level. With `ONESHOT` it is reported once and disarmed until
     /// `port_rearm`, which does not report the level. A binding made EDGE reports the bits of its mask that are set when it is made, once.
     pub const EDGE: u64 = 2;
-    /// The binding carries its own **byte count** (D32, ABI 41.2): the call's sixth word, 1 to `u32::MAX`, is the count, and the binding's READABLE means "at least that many
+    /// The binding carries its own **byte count** (D32, ABI 41.0): the call's sixth word, 1 to `u32::MAX`, is the count, and the binding's READABLE means "at least that many
     /// bytes are queued, or the stream has ended, or the peer can add no more", whatever the end's low-water mark (`SO_RCVLOWAT`, which only the end's own READABLE follows).
     /// The mask must name READABLE and the object must be a stream socket end. Without the flag the sixth word is not read.
     pub const BYTES: u64 = 4;
-    /// With `BYTES` (D32, ABI 41.5): the count is **capped at the end's low-water mark**, the threshold being `min(count, mark)` as the mark stands when the binding is looked at. A
+    /// With `BYTES` (D32, ABI 41.0): the count is **capped at the end's low-water mark**, the threshold being `min(count, mark)` as the mark stands when the binding is looked at. A
     /// blocking read shorter than the mark passes its length and the kernel caps it, so the caller need not know the mark. INVALID_ARGS without `BYTES`.
     pub const CAPPED: u64 = 8;
     /// Every flag defined.
     pub const ALL: u64 = ONESHOT | EDGE | BYTES | CAPPED;
 }
 
-/// The flags word of `object_wait_bytes` (its fifth argument, `a4`; D32, ABI 41.5).
+/// The flags word of `object_wait_bytes` (its fifth argument, `a4`; D32, ABI 41.0).
 pub mod wait_flags {
     /// The count is **capped at the end's low-water mark**: READABLE means "at least `min(bytes, mark)` bytes are queued" as the mark stands when the wait is looked at (a change of
     /// the mark re-judges the wait). Other bits are INVALID_ARGS.
@@ -1756,7 +1756,7 @@ pub mod syscall {
         /// A bit set before the caller closes its end (or shuts the socket down) is seen no later than PEER_CLOSED (WRITE_CLOSED): INVARIANTS K1-ORDER.
         OBJECT_SIGNAL_PEER = 19,
         OBJECT_WAIT = 33,
-        /// `object_wait_bytes(handle, mask, deadline, bytes)` (D32, ABI 41.2): `object_wait` of a stream socket end whose READABLE means **at least `bytes` queued** (1 to `u32::MAX`; or
+        /// `object_wait_bytes(handle, mask, deadline, bytes)` (D32, ABI 41.0): `object_wait` of a stream socket end whose READABLE means **at least `bytes` queued** (1 to `u32::MAX`; or
         /// the stream has ended, or the peer can add no more) for this wait alone: the end's low-water mark (`socket_set_watermark`) is neither read nor written, so a wait is never a
         /// write to the end, and a waiter killed in it leaves nothing behind. `mask` must name READABLE (INVALID_ARGS); WRONG_TYPE for an object that is not a stream socket end. The fifth word
         /// is `wait_flags` (`CAPPED`: the count is `min(bytes, the end's mark)`); the call needs READ as well as WAIT.
