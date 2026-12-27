@@ -4353,12 +4353,13 @@ pub fn a_listener_waits_for_the_bit_and_nothing_else() -> Outcome {
     r
 }
 
-/// SKT2: four processes block on one listener (each holds a duplicate of its channel) while a client makes 1,000 connections in waves of 50, each writing its own
-/// number. Every connection is accepted once and none is lost: the four processes' counts add up to 1,000 and their sums of the numbers to the sum of 0 to 999. One
+/// SKT2: four processes block on one listener (each holds a duplicate of its channel) while a client makes 400 connections in waves of 50, each writing its own
+/// number (1,000 until the sockets epic's gate of 2026-12-27, where the two tests of this kind were 46 of shard b's 320 s of guest time on a developer's machine: 400 are two rounds, and
+/// every round has the four accepters racing for each arrival). Every connection is accepted once and none is lost: the four processes' counts add up to 400 and their sums of the numbers to the sum of 0 to 399. One
 /// arrival raises a bit that every blocked process sees (the recorded exception to "no wake-all"), so a later one may make a pair and be told `NONE_WAITING`:
 /// the calls made are at most four for each connection.
 pub fn four_processes_accept_from_one_listener_and_lose_none() -> Outcome {
-    const N: u32 = 1000;
+    const N: u32 = 400;
     const WAVE: u32 = 50;
     const ROUND: u32 = 200;
     const PROCS: usize = 4;
@@ -4462,11 +4463,11 @@ pub fn four_processes_accept_from_one_listener_and_lose_none() -> Outcome {
     r
 }
 
-/// SKT3 (a defect found in SKT2's review): the same four processes and one listener, but each of the 1,000 clients writes its number and closes at once (a wave of
+/// SKT3 (a defect found in SKT2's review): the same four processes and one listener, but each of the 400 clients (1,000 until 2026-12-27) writes its number and closes at once (a wave of
 /// 50 is dropped as soon as the next is wanted). Every connection is taken once and its number read, with the client's FIN behind the number: none is reset in the
 /// queue. `netd_counter` 40 (`rst_sent`) and 43 (`orphan_reset`) are printed.
 pub fn four_processes_accept_connections_whose_clients_wrote_and_closed() -> Outcome {
-    const N: u32 = 1000;
+    const N: u32 = 400;
     const WAVE: u32 = 50;
     const PROCS: usize = 4;
     let Some(mut f) = start_full()? else {
@@ -5214,7 +5215,7 @@ fn word_at_the_end(s: &rt::net::Stream, deadline: u64) -> Result<u32, Detail> {
 }
 
 /// The clean end of a stream is never taken for a reset (SKT1: the stack sets the bit FIN before it shuts the socket, and the reader takes the end of
-/// the stream as clean only with the bit): 1,000 connections over loopback, each ending in a different way (a shutdown, a close, with the data written
+/// the stream as clean only with the bit): 280 connections over loopback (1,000 until 2026-12-27: the seven lengths and the two ways of ending meet every 14, so 280 is twenty of each pair), each ending in a different way (a shutdown, a close, with the data written
 /// just before), every one read to a clean end; and, when the harness has its HTTP server, eight of the host's own, ended by the host (behind the lossy
 /// relay in a lossy boot: the FIN is retransmitted, reordered and duplicated, and is still never a reset).
 pub fn a_clean_end_is_never_taken_for_a_reset() -> Outcome {
@@ -5230,7 +5231,7 @@ pub fn a_clean_end_is_never_taken_for_a_reset() -> Outcome {
         let l = net
             .listen_stream(7301, 4, 0, t(3000))
             .map_err(|_| msg_at(line!()))?;
-        for i in 0..1000usize {
+        for i in 0..280usize {
             let c = net
                 .connect_stream([10, 0, 2, 15], 7301, 0, 0, 0, t(10_000))
                 .map_err(|_| msg_at(line!()))?;

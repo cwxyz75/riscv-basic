@@ -79532,7 +79532,7 @@ pub fn app_main() -> i32 {
     let kpart = sys::debug_stat(340);
     // Shard `c` (7) is the slowest tests of what was shard `a` (the one job outgrew its 10 minutes on a slow runner with the wake-observers epic's smoke:
     // 577 of 607 tests in 450 s of host time; TESTING.md, Budgets). Together about 126 s of the 265 s a took on a developer's machine, and then five more (the kernel-limits epic's gate: smoke a was at 9 m 08 s, then cancelled at its 10 minutes). The list is in `scripts/os_boot_test.py` too.
-    const SHARD_C: [&str; 26] = [
+    const SHARD_C: [&str; 30] = [
         "map_fixed_replace_is_atomic",
         "volmgr_retries_a_busy_device_and_publishes_only_mounted_volumes",
         "cost_does_not_grow_with_the_number_of_objects",
@@ -79560,10 +79560,16 @@ pub fn app_main() -> i32 {
         "a_writer_is_measured_while_another_reads_uncached_data",
         "two_writers_over_the_limit_and_the_volume_both_finish",
         "a_holder_of_a_range_runs_at_its_waiters_priority",
+        // (the sockets epic's gate, 2026-12-27: these four left shard b, whose net tests the epic made 150 s dearer on a developer's machine; `ten_thousand_threads_leak_nothing` and the
+        // hog are 38 and 9 s of the CI runner's, the two lifecycle ones about 30 and 10)
+        "ten_thousand_threads_leak_nothing",
+        "a_thread_hog_cannot_exhaust_the_kernel",
+        "lifecycle_calls_take_no_global_lock",
+        "process_calls_take_no_global_lock",
     ];
     // Shard `d` (8) is the next slowest of what was left of shard `a` (the epic gate of run 50431842414: smoke a took 570 of its 600 seconds, 405 of them the boot). The list is in
     // `scripts/os_boot_test.py` too. None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts).
-    const SHARD_D: [&str; 25] = [
+    const SHARD_D: [&str; 29] = [
         "a_c_program_passes_linux_sized_arguments",
         "a_server_out_of_memory_refuses_and_lives",
         "a_c_programs_mmap_rounds_leak_no_objects",
@@ -79591,10 +79597,15 @@ pub fn app_main() -> i32 {
         "a_full_disk_is_enospc_at_the_write_never_after_it",
         "a_mapped_store_on_a_full_disk_is_sigbus",
         "record_locks_through_fsd_match_the_host",
+        // (the sockets epic's gate, 2026-12-27: from shard b, as shard c's four: 19 and 22 s of the CI runner's, and the two lifecycle ones 17 and 14)
+        "cycles_do_not_grow_memory",
+        "committed_memory_beyond_ram_survives_on_swap",
+        "a_thread_runs_only_after_its_record_is_complete",
+        "a_spawn_racing_the_last_thread_exit_is_refused_or_counted",
     ];
     // Shard `f` (9) is 86 mid-sized tests of what was left of shard `a` (the streams epic's gate, run 51744664572: smoke a was cancelled at its 10 minutes; 91 of a's 249 s on a developer's machine).
     // The list is in `scripts/os_boot_test.py` too. None of them is a test whose marker the boot script looks for in shard `a`.
-    const SHARD_F: [&str; 87] = [
+    const SHARD_F: [&str; 88] = [
         "proc_meminfo_shows_commit_cache_and_swap",
         "a_net_request_lends_its_priority_to_the_stack",
         "a_writer_at_its_jobs_limit_copies_a_file_larger_than_the_limit",
@@ -79683,6 +79694,8 @@ pub fn app_main() -> i32 {
         "a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in_part",
         // (from shard d: the red ipc-kernel epic gate, runs 51874585350 and 51879287360: `smoke d` was cut at its 10 minutes, 360 s into its boot, with its last test about to end)
         "memfsd_tmp_is_sized_from_the_ram_of_the_machine",
+        // (from shard b, with the nine of shards c and d: the sockets epic's gate, 2026-12-27)
+        "a_thread_made_suspended_and_resumed_at_once_is_never_left_parked",
     ];
     /// The names of the Kernel tests, one per line (comments start with `#`); the harness reads the same file.
     const KERNEL_TESTS: &str = include_str!("../../ktests.txt");
@@ -79722,15 +79735,7 @@ pub fn app_main() -> i32 {
                 "a_send_to_a_closed_port_is_connection_refused_at_the_next_call",
             ]
             .contains(&n)
-            || [
-                "c_sockets_over_the_stack",
-                "ten_thousand_threads_leak_nothing",
-                "a_thread_hog_cannot_exhaust_the_kernel",
-                "cycles_do_not_grow_memory",
-                "committed_memory_beyond_ram_survives_on_swap",
-            ]
-            .contains(&n)
-            || LIFECYCLE_HEAVY.contains(&n)
+            || n == "c_sockets_over_the_stack"
     };
     // A slice of the run (`kslice=<i>/<n>` on the kernel line, `debug_stat` 440: `n << 8 | i`, 0 for none; TESTING.md, Budgets): the boot runs the tests whose name hashes (32-bit FNV-1a)
     // to `i` of `n`, and every test that fetches an image the others use (`fetch_...`). The union of the slices is the whole run, which the harness checks (it applies the same rule
