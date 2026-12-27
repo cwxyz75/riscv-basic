@@ -130,9 +130,20 @@ fn each_waiter_is_woken_at_its_own_count() {
                     w.mark(e, m);
                     mark[e] = m as usize;
                 }
-                6 if !closed[e] && !shut[e] => {
-                    ipc::socket_shutdown(&mut w.reg.cx(), &w.t, w.h[e]).unwrap();
-                    shut[e] = true;
+                6 if !closed[e] => {
+                    // (SC3: WRITE shuts this end's write side, READ the peer's, BOTH both; a READ with the peer closed changes nothing)
+                    let how = [
+                        abi::socket_shutdown_how::WRITE,
+                        abi::socket_shutdown_how::READ,
+                        abi::socket_shutdown_how::BOTH,
+                    ][(rng.next() % 3) as usize];
+                    ipc::socket_shutdown(&mut w.reg.cx(), &w.t, w.h[e], how).unwrap();
+                    if how & abi::socket_shutdown_how::WRITE != 0 {
+                        shut[e] = true;
+                    }
+                    if how & abi::socket_shutdown_how::READ != 0 && !closed[o] {
+                        shut[o] = true;
+                    }
                 }
                 7 if !closed[e] && rng.next().is_multiple_of(8) => {
                     w.t.close(&mut w.reg.cx(), w.h[e]).unwrap();
@@ -216,6 +227,21 @@ fn each_waiter_is_woken_at_its_own_count() {
                     "{what}: thread {t} (end {we}, count {n}) was left asleep with {} queued, mark {}, ended {ended}",
                     queued[we], mark[we]
                 );
+            }
+            // (SC3: the shut halves are in the word whichever call made them: WRITE or the peer's READ)
+            for e in 0..2 {
+                if !closed[e] {
+                    let word = w.word(e);
+                    assert_eq!(
+                        word & signals::WRITE_SHUT != 0,
+                        shut[e],
+                        "{what}: end {e}: WRITE_SHUT"
+                    );
+                    assert!(
+                        !shut[e] || word & signals::WRITABLE == 0,
+                        "{what}: end {e}: a shut end is writable"
+                    );
+                }
             }
             // no wait wrote the end
             for e in 0..2 {
@@ -322,7 +348,13 @@ fn a_binding_with_a_count_is_ready_as_its_own_predicate_says() {
                     mark = m as usize;
                 }
                 5 if !shut && rng.next().is_multiple_of(5) => {
-                    ipc::socket_shutdown(&mut w.reg.cx(), &w.t, w.h[0]).unwrap();
+                    ipc::socket_shutdown(
+                        &mut w.reg.cx(),
+                        &w.t,
+                        w.h[0],
+                        abi::socket_shutdown_how::WRITE,
+                    )
+                    .unwrap();
                     shut = true;
                 }
                 _ => {}
@@ -488,7 +520,13 @@ fn a_count_is_checked_and_a_stray_sixth_word_is_not_read() {
         vec![1],
         "10 bytes: the plain binding, not the count of u32::MAX"
     );
-    ipc::socket_shutdown(&mut w.reg.cx(), &w.t, w.h[0]).unwrap();
+    ipc::socket_shutdown(
+        &mut w.reg.cx(),
+        &w.t,
+        w.h[0],
+        abi::socket_shutdown_how::WRITE,
+    )
+    .unwrap();
     assert_eq!(
         keys(&mut w),
         vec![1, 2],

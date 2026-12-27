@@ -11185,7 +11185,10 @@ fn the_peers_bits_outlive_the_signaller() -> Outcome {
         "port_bind",
     )?;
     ok(sys::object_signal_peer(sa, 0, BIT), "ring")?;
-    ok(sys::socket_shutdown(sa), "socket_shutdown")?;
+    ok(
+        sys::socket_shutdown(sa, abi::socket_shutdown_how::WRITE),
+        "socket_shutdown",
+    )?;
     let w = ok(sys::port_wait(p, sys::clock_get() + 2000), "port_wait")?;
     ensure_eq!(
         (w.a1, w.a2 as u32 & (BIT | signals::WRITE_CLOSED)),
@@ -11952,7 +11955,7 @@ fn wait_arguments_are_checked() -> Outcome {
         "an empty mask"
     );
     ensure_eq!(
-        st(sys::object_wait(e, 1 << 15, 0)),
+        st(sys::object_wait(e, 1 << 16, 0)),
         Some(S::InvalidArgs),
         "a bit that is no signal"
     );
@@ -33079,7 +33082,11 @@ fn object_wait_bytes_checks_its_arguments_and_waits_at_its_own_count() -> Outcom
         S::TimedOut.code(),
         "1 of 100"
     );
-    ensure_eq!(st(sys::socket_shutdown(a)), Some(S::Ok), "the writer shuts");
+    ensure_eq!(
+        st(sys::socket_shutdown(a, abi::socket_shutdown_how::WRITE)),
+        Some(S::Ok),
+        "the writer shuts"
+    );
     ensure_eq!(
         sys::object_wait_bytes(b, sig::READABLE, 100, 0, later(2000)).status,
         0,
@@ -33346,7 +33353,11 @@ fn socket_set_watermark_gates_readable_and_checks_its_arguments() -> Outcome {
     // the end of the stream: what is queued is all there will be
     ok(sys::socket_write(a, [2u8; 5].as_ptr(), 5), "5 bytes")?;
     ensure!(!readable(b), "5 of 100: not readable");
-    ensure_eq!(st(sys::socket_shutdown(a)), Some(S::Ok), "the writer shuts");
+    ensure_eq!(
+        st(sys::socket_shutdown(a, abi::socket_shutdown_how::WRITE)),
+        Some(S::Ok),
+        "the writer shuts"
+    );
     ensure!(readable(b), "the stream has ended: readable");
     // the wait for READABLE is answered at the mark (the write is made before the wait here; a waiter blocked in another thread and woken at the mark is `ctest msgs`)
     let (c, d) = socket()?;
@@ -33645,7 +33656,7 @@ fn socket_syscalls() -> Outcome {
         Some(S::Ok),
         "a zero-length write on a live socket"
     );
-    sys::socket_shutdown(c);
+    sys::socket_shutdown(c, abi::socket_shutdown_how::WRITE);
     ensure_eq!(
         st(sys::socket_write(c, big.as_ptr(), 0)),
         Some(S::BadState),
@@ -33697,26 +33708,136 @@ fn socket_end_of_stream() -> Outcome {
     Ok(())
 }
 
+/// SC3 (OD467): `socket_shutdown` with READ shuts the **peer's** write side, in the kernel: the peer's writes fail with BAD_STATE, this end reads what was queued and then the end of the
+/// stream, the peer's end shows WRITE_SHUT (its own write side is shut) and this end WRITE_CLOSED, and a call again changes nothing. This end's own writes are not touched.
+fn socket_shutdown_read_half() -> Outcome {
+    let (a, b) = socket()?;
+    let mut buf = [0u8; 8];
+    // a waiter on b's write side (what a writer that waits for room waits for: WRITE_SHUT with WRITABLE) is woken by a's READ: a port bound on b
+    let port = ok(sys::port_create(), "port_create")?.a1 as u64;
+    ok(sys::port_bind(port, b, sig::WRITE_SHUT, 5), "port_bind")?;
+    ensure_eq!(
+        st(sys::port_wait(port, 0)),
+        Some(S::TimedOut),
+        "nothing is shut: the binding says nothing"
+    );
+    ensure_eq!(
+        st(sys::socket_write(b, b"abc".as_ptr(), 3)),
+        Some(S::Ok),
+        "b queues 3 bytes for a"
+    );
+    ensure_eq!(
+        sys::object_signals(a).a1 as u32 & (sig::WRITE_CLOSED | sig::WRITE_SHUT),
+        0,
+        "no half is shut"
+    );
+    ensure_eq!(
+        st(sys::socket_shutdown(a, abi::socket_shutdown_how::READ)),
+        Some(S::Ok),
+        "a shuts its read side"
+    );
+    ensure_eq!(
+        st(sys::socket_shutdown(a, abi::socket_shutdown_how::READ)),
+        Some(S::Ok),
+        "and again: idempotent"
+    );
+    let w = sys::port_wait(port, sys::clock_get() + 2000);
+    ensure_eq!(
+        st(w),
+        Some(S::Ok),
+        "a's READ woke the waiter on b's WRITE_SHUT"
+    );
+    ensure!(
+        w.a1 != 0 || sys::object_signals(b).a1 as u32 & sig::WRITE_SHUT != 0,
+        "and b says why"
+    );
+    ensure_eq!(
+        st(sys::socket_write(b, b"x".as_ptr(), 1)),
+        Some(S::BadState),
+        "b's write is refused as after its own shutdown"
+    );
+    let (sa, sb) = (
+        sys::object_signals(a).a1 as u32,
+        sys::object_signals(b).a1 as u32,
+    );
+    ensure_eq!(
+        sa & (sig::WRITE_CLOSED | sig::WRITE_SHUT),
+        sig::WRITE_CLOSED,
+        "a sees the other side's write shut, and its own is not"
+    );
+    ensure_eq!(
+        sb & (sig::WRITE_CLOSED | sig::WRITE_SHUT),
+        sig::WRITE_SHUT,
+        "b's own write side is shut, for every holder to see"
+    );
+    ensure_eq!(sb & sig::WRITABLE, 0, "b is not writable: a write fails");
+    let r = sys::socket_read(a, buf.as_mut_ptr(), 8);
+    ensure_eq!(
+        (r.status, r.a1, &buf[..3]),
+        (0, 3, &b"abc"[..]),
+        "a reads what was queued"
+    );
+    ensure_eq!(
+        st(sys::socket_read(a, buf.as_mut_ptr(), 8)),
+        Some(S::PeerClosed),
+        "and then the end of the stream"
+    );
+    ensure_eq!(
+        st(sys::socket_write(a, b"back".as_ptr(), 4)),
+        Some(S::Ok),
+        "a's own writes are untouched"
+    );
+    let r = sys::socket_read(b, buf.as_mut_ptr(), 8);
+    ensure_eq!(
+        (r.status, r.a1, &buf[..4]),
+        (0, 4, &b"back"[..]),
+        "b reads them"
+    );
+    sys::handle_close(port);
+    sys::handle_close(a);
+    sys::handle_close(b);
+    Ok(())
+}
+
 fn socket_half_close() -> Outcome {
     let (a, b) = socket()?;
     let mut buf = [0u8; 8];
     // argument checks
     ensure_eq!(
-        st(sys::socket_shutdown(0xdead)),
+        st(sys::socket_shutdown(
+            0xdead,
+            abi::socket_shutdown_how::WRITE
+        )),
         Some(S::BadHandle),
         "a bad handle"
     );
     let (c, _d) = channel()?;
     ensure_eq!(
-        st(sys::socket_shutdown(c)),
+        st(sys::socket_shutdown(c, abi::socket_shutdown_how::WRITE)),
         Some(S::WrongType),
         "a channel is not a socket"
     );
     let ro = ok(sys::handle_duplicate(b, Rights::READ.0), "dup read-only")?.a1 as u64;
     ensure_eq!(
-        st(sys::socket_shutdown(ro)),
+        st(sys::socket_shutdown(ro, abi::socket_shutdown_how::WRITE)),
         Some(S::AccessDenied),
         "no WRITE right"
+    );
+    // (SC3: the `how` word: the rights it names, then its value)
+    ensure_eq!(
+        st(sys::socket_shutdown(b, 0)),
+        Some(S::InvalidArgs),
+        "how 0 shuts nothing and is refused"
+    );
+    ensure_eq!(
+        st(sys::socket_shutdown(b, 4)),
+        Some(S::InvalidArgs),
+        "an unknown bit of how"
+    );
+    ensure_eq!(
+        st(sys::socket_shutdown(ro, abi::socket_shutdown_how::BOTH)),
+        Some(S::AccessDenied),
+        "BOTH needs WRITE as well"
     );
     // nothing is closed yet: a wait for WRITE_CLOSED times out
     let t0 = sys::clock_get();
@@ -33726,9 +33847,13 @@ fn socket_half_close() -> Outcome {
         "no half-close yet"
     );
     sys::socket_write(a, b"req".as_ptr(), 3);
-    ensure_eq!(st(sys::socket_shutdown(a)), Some(S::Ok), "shutdown");
     ensure_eq!(
-        st(sys::socket_shutdown(a)),
+        st(sys::socket_shutdown(a, abi::socket_shutdown_how::WRITE)),
+        Some(S::Ok),
+        "shutdown"
+    );
+    ensure_eq!(
+        st(sys::socket_shutdown(a, abi::socket_shutdown_how::WRITE)),
         Some(S::Ok),
         "shutdown is idempotent"
     );
@@ -33910,7 +34035,7 @@ fn port_argument_checks() -> Outcome {
         "empty mask"
     );
     ensure_eq!(
-        st(sys::port_bind(p, e, 1 << 15, 1)),
+        st(sys::port_bind(p, e, 1 << 16, 1)),
         Some(S::InvalidArgs),
         "not a signal"
     );
@@ -36116,7 +36241,11 @@ fn the_socket_topic_counts_every_byte() -> Outcome {
         rb.queued,
         "written less read is queued"
     );
-    ensure_eq!(st(sys::socket_shutdown(a)), Some(S::Ok), "a shutdown");
+    ensure_eq!(
+        st(sys::socket_shutdown(a, abi::socket_shutdown_how::WRITE)),
+        Some(S::Ok),
+        "a shutdown"
+    );
     ensure_eq!(
         rec(b)?.shutdown,
         abi::info::socket_shutdown::READ,
@@ -36579,7 +36708,11 @@ fn the_vectored_socket_calls_answer_in_the_documented_order() -> Outcome {
     }
     sys::handle_close(ro);
     sys::handle_close(wo);
-    ensure_eq!(st(sys::socket_shutdown(a)), Some(S::Ok), "shut");
+    ensure_eq!(
+        st(sys::socket_shutdown(a, abi::socket_shutdown_how::WRITE)),
+        Some(S::Ok),
+        "shut"
+    );
     ensure_eq!(
         st(sys::socket_writev(a, good.as_ptr(), ARGS_BYTES, 0)),
         Some(S::BadState),
@@ -39092,7 +39225,11 @@ fn shell_script_output(script: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), Detail>
         0,
         "the script"
     );
-    ensure_eq!(sys::socket_shutdown(tty).status, 0, "the end of the input");
+    ensure_eq!(
+        sys::socket_shutdown(tty, abi::socket_shutdown_how::WRITE).status,
+        0,
+        "the end of the input"
+    );
     let mut said: Vec<u8> = Vec::new();
     while !said.windows(5).any(|w| w == b"DONE\n") {
         let w = sys::object_wait(tty, sig::READABLE, sys::clock_get() + 60_000);
@@ -42747,7 +42884,11 @@ fn two_shells_append_to_one_log() -> Outcome {
             0,
             "the script"
         );
-        ensure_eq!(sys::socket_shutdown(tty).status, 0, "the end of the input");
+        ensure_eq!(
+            sys::socket_shutdown(tty, abi::socket_shutdown_how::WRITE).status,
+            0,
+            "the end of the input"
+        );
         shells.push((shell, tty));
     }
     for (shell, tty) in shells {
@@ -65073,7 +65214,11 @@ fn the_shell_charges_the_program_that_asked() -> Outcome {
         0,
         "the script"
     );
-    ensure_eq!(sys::socket_shutdown(tty).status, 0, "the end of the input");
+    ensure_eq!(
+        sys::socket_shutdown(tty, abi::socket_shutdown_how::WRITE).status,
+        0,
+        "the end of the input"
+    );
     // what the shell and the program say, until `want` has been said
     let mut said: Vec<u8> = Vec::new();
     let mut hear = |want: &[u8]| -> Outcome {
@@ -65235,7 +65380,11 @@ fn sh_reports_no_memory_when_it_cannot_watch_a_pipe() -> Outcome {
         0,
         "the script"
     );
-    ensure_eq!(sys::socket_shutdown(tty).status, 0, "the end of the input");
+    ensure_eq!(
+        sys::socket_shutdown(tty, abi::socket_shutdown_how::WRITE).status,
+        0,
+        "the end of the input"
+    );
     // the program is running: the shell has read its line and waits on the pipe
     let until = sys::clock_get() + 20_000;
     while job_use(rig.programs, R::Processes)?.0 < 1 {
@@ -67821,6 +67970,13 @@ fn a_c_program_shares_status_flags_between_processes() -> Outcome {
         true,
     )?;
     let text = String::from_utf8_lossy(&out).into_owned();
+    if text != want || code != 0 {
+        for line in text.lines() {
+            let mut l = b"dsc3: c|".to_vec();
+            l.extend_from_slice(&line.as_bytes()[..line.len().min(200)]);
+            sys::debug_write(&l);
+        }
+    }
     ensure_eq!(text, want, "the transcript, line for line");
     ensure_eq!(code, 0, "ctest shareflags exits 0 (see shareflags.c)");
     Ok(())
@@ -76228,6 +76384,7 @@ pub fn app_main() -> i32 {
         ),
         ("socket_syscalls", socket_syscalls),
         ("socket_end_of_stream", socket_end_of_stream),
+        ("socket_shutdown_read_half", socket_shutdown_read_half),
         ("socket_half_close", socket_half_close),
         (
             "no_dma_device_outside_the_iommu",
@@ -78397,6 +78554,10 @@ pub fn app_main() -> i32 {
         (
             "net_a_plain_write_on_a_stream_endpoint_channel_is_a_violation",
             net_tests::net_a_plain_write_on_a_stream_endpoint_channel_is_a_violation,
+        ),
+        (
+            "net_a_client_that_shut_read_and_closed_resets_what_the_peer_sends_next",
+            net_tests::net_a_client_that_shut_read_and_closed_resets_what_the_peer_sends_next,
         ),
         (
             "a_fin_raised_after_the_shutdown_is_taken_for_a_reset",

@@ -106,9 +106,20 @@ fn readable_follows_the_mark() {
                     w.mark(e, m).unwrap();
                     mark[e] = m as usize;
                 }
-                6 if !closed[e] && !shut[e] => {
-                    ipc::socket_shutdown(&mut w.reg.cx(), &w.t, w.h[e]).unwrap();
-                    shut[e] = true;
+                6 if !closed[e] => {
+                    // (SC3: WRITE shuts this end's write side, READ the peer's, BOTH both; a READ with the peer closed changes nothing)
+                    let how = [
+                        abi::socket_shutdown_how::WRITE,
+                        abi::socket_shutdown_how::READ,
+                        abi::socket_shutdown_how::BOTH,
+                    ][(rng.next() % 3) as usize];
+                    ipc::socket_shutdown(&mut w.reg.cx(), &w.t, w.h[e], how).unwrap();
+                    if how & abi::socket_shutdown_how::WRITE != 0 {
+                        shut[e] = true;
+                    }
+                    if how & abi::socket_shutdown_how::READ != 0 && !closed[o] {
+                        shut[o] = true;
+                    }
                 }
                 7 if !closed[e] && rng.next().is_multiple_of(6) => {
                     w.t.close(&mut w.reg.cx(), w.h[e]).unwrap();
@@ -121,6 +132,24 @@ fn readable_follows_the_mark() {
                     continue;
                 }
                 let ended = closed[1 - e] || shut[1 - e];
+                // (SC3: the shut halves are in the word whichever call made them: this end's own write side (WRITE_SHUT, no WRITABLE) and, with the peer open, the peer's (WRITE_CLOSED))
+                let word = w.word(e);
+                assert_eq!(
+                    word & signals::WRITE_SHUT != 0,
+                    shut[e],
+                    "seed {seed} step {step}: end {e}: WRITE_SHUT"
+                );
+                assert!(
+                    !shut[e] || word & signals::WRITABLE == 0,
+                    "seed {seed} step {step}: end {e}: a shut end is writable"
+                );
+                if !closed[1 - e] {
+                    assert_eq!(
+                        word & signals::WRITE_CLOSED != 0,
+                        shut[1 - e],
+                        "seed {seed} step {step}: end {e}: WRITE_CLOSED"
+                    );
+                }
                 let want = queued[e] > 0 && (queued[e] >= mark[e] || ended);
                 assert_eq!(
                     w.word(e) & READABLE != 0,
@@ -193,7 +222,13 @@ fn the_mark_is_met_by_writes_and_lost_by_reads() {
     // the peer's end of the stream: what is queued is all there will be
     w.write(0, 5).unwrap();
     assert_eq!(w.word(1) & READABLE, 0);
-    ipc::socket_shutdown(&mut w.reg.cx(), &w.t, w.h[0]).unwrap();
+    ipc::socket_shutdown(
+        &mut w.reg.cx(),
+        &w.t,
+        w.h[0],
+        abi::socket_shutdown_how::WRITE,
+    )
+    .unwrap();
     assert_ne!(
         w.word(1) & READABLE,
         0,

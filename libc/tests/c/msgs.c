@@ -12,6 +12,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/epoll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +21,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -234,6 +236,23 @@ static void shut_rd_test(void) {
     close(sw[0]);
     close(sw[1]);
 #endif
+    close(sv[0]);
+    close(sv[1]);
+}
+
+/* SC3 (OD467): what was queued before `shutdown(SHUT_RD)` is read, then the end of the stream; the peer's writes fail with EPIPE. A Linux host's behaviour; the OS keeps it in the kernel
+ * socket (one call: the peer's write side is shut where the reader's end shut its read side). */
+static void shut_rd_drain_test(void) {
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "a third socketpair");
+    CHECK(send(sv[1], "abc", 3, 0) == 3, "three bytes are queued for the end that shuts its read side");
+    CHECK(shutdown(sv[0], SHUT_RD) == 0, "shutdown(SHUT_RD) with bytes queued");
+    char b[8];
+    CHECK(recv(sv[0], b, sizeof b, 0) == 3 && memcmp(b, "abc", 3) == 0, "what was queued is read after SHUT_RD");
+    CHECK(recv(sv[0], b, sizeof b, 0) == 0, "and then the end of the stream");
+    errno = 0;
+    CHECK(send(sv[1], "x", 1, MSG_NOSIGNAL) < 0 && errno == EPIPE, "and the peer's send fails with EPIPE");
+    CHECK(shutdown(sv[0], SHUT_RD) == 0, "a second SHUT_RD changes nothing");
     close(sv[0]);
     close(sv[1]);
 }
@@ -486,9 +505,408 @@ static void tcp_test(void) {
 #if defined(__linux__) || !defined(STANDALONE)
     outq_test(c, s);
 #endif
+    /* SC3 (OD467): SHUT_RD of a TCP stream: what was queued is read and then the end; the client can still write, and the server's write is not refused */
+    CHECK(send(s, "queued", 6, 0) == 6, "the server queues 6 bytes");
+    msleep(100);
+    CHECK(shutdown(c, SHUT_RD) == 0, "shutdown(SHUT_RD) on the client with bytes queued");
+    CHECK(recv(c, rest, 16, 0) == 6 && memcmp(rest, "queued", 6) == 0, "what was queued is read after SHUT_RD");
+    CHECK(recv(c, rest, 16, 0) == 0, "and then the end of the stream");
+    CHECK(send(c, "back", 4, 0) == 4, "the client can still write");
+    CHECK(recv(s, rest, 4, MSG_WAITALL) == 4 && memcmp(rest, "back", 4) == 0, "and the server reads it");
+    CHECK(send(s, "late", 4, 0) == 4, "the server's write after the client's SHUT_RD is not refused");
+#ifndef STANDALONE
+    /* the stack discards what arrives after SHUT_RD, as BSD does, and keeps the connection (S9-SPEC, the amendment of 2026-12-26 (eighth)): more than the buffers hold goes
+     * through with no stall, the client reads the end and not the discarded bytes, nothing is reset, and the connection still carries what the client writes (Linux queues
+     * the bytes instead: these are the OS's checks) */
+    char big[8192];
+    memset(big, 'z', sizeof big);
+    int sent_all = 1;
+    for (int i = 0; i < 64; i++) {
+        if (send(s, big, sizeof big, 0) != (ssize_t)sizeof big) sent_all = 0;
+    }
+    SILENT(sent_all, "512 KiB sent after the client's SHUT_RD all go through (they are discarded)");
+    msleep(200);
+    SILENT(recv(c, rest, 16, MSG_DONTWAIT) == 0, "the client reads the end, not the discarded bytes");
+    SILENT(send(c, "ping", 4, 0) == 4 && recv(s, rest, 4, MSG_WAITALL) == 4 && memcmp(rest, "ping", 4) == 0, "the connection still carries what the client writes");
+    int soerr = -1;
+    socklen_t soerr_len = sizeof soerr;
+    SILENT(getsockopt(s, SOL_SOCKET, SO_ERROR, &soerr, &soerr_len) == 0 && soerr == 0, "the server's socket has no error: it was not reset");
+    SILENT(send(s, "more", 4, 0) == 4, "and the server can still write");
+#endif
     close(c);
     close(s);
     close(l);
+}
+
+/* ---- shutdown of a TCP socket in each of its states, and the hangup (SC3, OD467) ---- */
+
+#define STATE_PORT 7421
+
+static int connected_pair(int port, int *client) {
+    int l = bound_to(SOCK_STREAM, port);
+    struct sockaddr_in sa = loopback(port);
+    int c = -1, s = -1;
+    if (l >= 0 && listen(l, 2) == 0) {
+        c = socket(AF_INET, SOCK_STREAM, 0);
+        if (connect(c, (struct sockaddr *)&sa, sizeof sa) == 0) s = accept(l, NULL, NULL);
+    }
+    close(l);
+    *client = c;
+    return s;
+}
+
+struct hangup {
+    int fd;
+};
+
+static void *shutter(void *arg) {
+    struct hangup *h = arg;
+    msleep(150);
+    shutdown(h->fd, SHUT_WR);
+    return NULL;
+}
+
+/* A hangup is both halves shut: the peer's FIN and one's own SHUT_WR. It is reported to a poll that asks for nothing and to an edge-triggered epoll that asked for input, however the halves
+ * came (the signals for the direction that rose are watched whatever was asked). */
+static void tcp_hangup_test(void) {
+    int c, s = connected_pair(STATE_PORT, &c);
+    CHECK(s >= 0 && c >= 0, "a connected pair for the hangup");
+    shutdown(s, SHUT_WR);
+    msleep(100);
+    struct hangup h = {c};
+    pthread_t t;
+    pthread_create(&t, NULL, shutter, &h);
+    struct pollfd pf = {c, 0, 0};
+    int n = poll(&pf, 1, 3000);
+    CHECK(n == 1 && (pf.revents & POLLHUP), "poll with no events asked is told the hangup when the second half is shut");
+    pthread_join(t, NULL);
+    close(c);
+    close(s);
+
+    s = connected_pair(STATE_PORT, &c);
+    CHECK(s >= 0 && c >= 0, "a second connected pair");
+    int ep = epoll_create1(0);
+    struct epoll_event ev = {.events = EPOLLIN | EPOLLET, .data.fd = c};
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, c, &ev) == 0, "an edge-triggered epoll set asking for input");
+    shutdown(s, SHUT_WR);
+    struct epoll_event out;
+    CHECK(epoll_wait(ep, &out, 1, 3000) == 1 && (out.events & EPOLLIN), "the peer's FIN is an edge of input");
+    CHECK(epoll_wait(ep, &out, 1, 0) == 0, "and is told once");
+    CHECK(shutdown(c, SHUT_WR) == 0, "the client's own shutdown(SHUT_WR) after the FIN");
+    CHECK(epoll_wait(ep, &out, 1, 3000) == 1 && (out.events & EPOLLHUP), "is the edge of the hangup, though input was all that was asked for");
+    close(ep);
+    close(c);
+    close(s);
+}
+
+/* shutdown in each state of a TCP socket, as Linux answers it: an unconnected socket is ENOTCONN; a listener's write half is nothing (0), its read half ends the listening (0, and a connect is
+ * refused); a connect under way is abandoned (0, the first time, whichever half), then the socket is unconnected; a connected socket's halves are 0, and a write of no bytes after SHUT_WR is EPIPE
+ * as one of bytes is. */
+static void tcp_shutdown_states_test(void) {
+    int u = socket(AF_INET, SOCK_STREAM, 0);
+    errno = 0;
+    CHECK(shutdown(u, SHUT_RD) < 0 && errno == ENOTCONN, "shutdown(SHUT_RD) of an unconnected TCP socket is ENOTCONN");
+    errno = 0;
+    CHECK(shutdown(u, SHUT_WR) < 0 && errno == ENOTCONN, "and SHUT_WR");
+    errno = 0;
+    CHECK(shutdown(u, SHUT_RDWR) < 0 && errno == ENOTCONN, "and SHUT_RDWR");
+    close(u);
+
+    int l = bound_to(SOCK_STREAM, STATE_PORT + 1);
+    struct sockaddr_in la = loopback(STATE_PORT + 1);
+    CHECK(l >= 0 && listen(l, 4) == 0, "a listener");
+    CHECK(shutdown(l, SHUT_WR) == 0, "shutdown(SHUT_WR) of a listener is 0");
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(connect(c, (struct sockaddr *)&la, sizeof la) == 0, "and it still listens");
+    close(c);
+    CHECK(shutdown(l, SHUT_RD) == 0, "shutdown(SHUT_RD) of a listener is 0");
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    errno = 0;
+    CHECK(connect(c, (struct sockaddr *)&la, sizeof la) < 0 && errno == ECONNREFUSED, "and ends the listening: a connect is refused");
+    close(c);
+    close(l);
+
+    /* a connect under way (the listener's queue is full, so the second SYN waits) is abandoned by the first shutdown, whichever half, and the socket is then unconnected */
+    int bl = bound_to(SOCK_STREAM, STATE_PORT + 3);
+    struct sockaddr_in ba = loopback(STATE_PORT + 3);
+    CHECK(bl >= 0 && listen(bl, 0) == 0, "a listener with no backlog");
+    int c1 = socket(AF_INET, SOCK_STREAM, 0), c2 = socket(AF_INET, SOCK_STREAM, 0), c3 = socket(AF_INET, SOCK_STREAM, 0);
+    fcntl(c1, F_SETFL, O_NONBLOCK);
+    fcntl(c2, F_SETFL, O_NONBLOCK);
+    fcntl(c3, F_SETFL, O_NONBLOCK);
+    connect(c1, (struct sockaddr *)&ba, sizeof ba);
+    msleep(100);
+    connect(c2, (struct sockaddr *)&ba, sizeof ba);
+    connect(c3, (struct sockaddr *)&ba, sizeof ba);
+    msleep(100);
+    CHECK(shutdown(c3, SHUT_RD) == 0, "shutdown(SHUT_RD) of a socket whose connect is under way is 0");
+    errno = 0;
+    CHECK(shutdown(c3, SHUT_WR) < 0 && errno == ENOTCONN, "and the socket is then unconnected: ENOTCONN");
+    CHECK(shutdown(c2, SHUT_RDWR) == 0, "SHUT_RDWR of another connect under way is 0");
+    close(c1);
+    close(c2);
+    close(c3);
+    close(bl);
+
+    int s, k;
+    s = connected_pair(STATE_PORT + 2, &k);
+    CHECK(shutdown(k, SHUT_WR) == 0, "shutdown(SHUT_WR) of a connected socket");
+    errno = 0;
+    CHECK(write(k, "x", 0) < 0 && errno == EPIPE, "a write of no bytes after it is EPIPE, as a write of one is");
+    errno = 0;
+    CHECK(send(k, "x", 1, MSG_NOSIGNAL) < 0 && errno == EPIPE, "a write of one byte is EPIPE");
+    close(k);
+    close(s);
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "a socketpair for the same");
+    shutdown(sv[0], SHUT_WR);
+    errno = 0;
+    CHECK(write(sv[0], "x", 0) < 0 && errno == EPIPE, "a write of no bytes after SHUT_WR is EPIPE on a socketpair too");
+    close(sv[0]);
+    close(sv[1]);
+}
+
+
+/* ---- a thread blocked in accept or connect, and the shutdown that ends it (SC3, OD467) ---- */
+
+struct blocked {
+    int fd;
+    struct sockaddr_in addr;
+    int result;
+    int err;
+};
+
+static void *accepter(void *arg) {
+    struct blocked *b = arg;
+    b->result = accept(b->fd, NULL, NULL);
+    b->err = errno;
+    return NULL;
+}
+
+static void *connecter(void *arg) {
+    struct blocked *b = arg;
+    b->result = connect(b->fd, (struct sockaddr *)&b->addr, sizeof b->addr);
+    b->err = errno;
+    return NULL;
+}
+
+/* shutdown(SHUT_RD) of a listening socket ends the listening, for every holder and every thread: a blocked accept returns EINVAL at once, later connects are refused, a later accept is
+ * EINVAL, and the socket can listen again. A process that forked from it sees the same. */
+static void tcp_listener_end_test(void) {
+    /* a stream socket with no connection is Linux's TCP_CLOSE: hung up whatever is asked, and writable when that is asked */
+    int fresh = socket(AF_INET, SOCK_STREAM, 0);
+    struct pollfd pf = {fresh, POLLIN, 0};
+    poll(&pf, 1, 0);
+    CHECK(pf.revents == POLLHUP, "a fresh stream socket polled for POLLIN is POLLHUP");
+    pf.events = POLLIN | POLLOUT;
+    pf.revents = 0;
+    poll(&pf, 1, 0);
+    CHECK(pf.revents == (POLLOUT | POLLHUP), "and for POLLIN | POLLOUT it is POLLOUT | POLLHUP");
+    close(fresh);
+    int l = bound_to(SOCK_STREAM, STATE_PORT + 4);
+    struct sockaddr_in la = loopback(STATE_PORT + 4);
+    CHECK(l >= 0 && listen(l, 4) == 0, "a listener for the blocked accept");
+    CHECK(listen(l, 8) == 0, "listen of a socket that already listens is 0");
+    struct blocked a = {.fd = l};
+    pthread_t t;
+    pthread_create(&t, NULL, accepter, &a);
+    msleep(200);
+    CHECK(shutdown(l, SHUT_RD) == 0, "shutdown(SHUT_RD) of the listener while a thread is blocked in accept");
+    pthread_join(t, NULL);
+    CHECK(a.result < 0 && a.err == EINVAL, "the blocked accept returns EINVAL");
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    errno = 0;
+    CHECK(connect(c, (struct sockaddr *)&la, sizeof la) < 0 && errno == ECONNREFUSED, "a connect to it is refused");
+    close(c);
+    errno = 0;
+    CHECK(accept(l, NULL, NULL) < 0 && errno == EINVAL, "a later accept is EINVAL");
+    CHECK(listen(l, 4) == 0, "the socket listens again");
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(connect(c, (struct sockaddr *)&la, sizeof la) == 0, "and a connect to it works");
+    close(c);
+    close(l);
+
+    l = bound_to(SOCK_STREAM, STATE_PORT + 5);
+    la = loopback(STATE_PORT + 5);
+    CHECK(l >= 0 && listen(l, 4) == 0, "a listener for a forked holder");
+    pid_t k = fork();
+    if (k == 0) {
+        int s = accept(l, NULL, NULL);
+        _exit(s < 0 ? errno : 0);
+    }
+    msleep(300);
+    CHECK(shutdown(l, SHUT_RD) == 0, "shutdown(SHUT_RD) of the listener the other process is blocked in accept on");
+    int st = 0;
+    waitpid(k, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == EINVAL, "its accept returns EINVAL: the listening ended for every holder");
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    errno = 0;
+    CHECK(connect(c, (struct sockaddr *)&la, sizeof la) < 0 && errno == ECONNREFUSED, "and a connect is refused");
+    close(c);
+    close(l);
+
+    /* a holder that did not call accept sees it too: the socket polls as one that is not listening (POLLOUT | POLLHUP, not POLLIN) in the process that ended it and in the other, and the
+     * other can listen again (Linux's socket is one, so it is not listening for every holder at once; here each process holds its own endpoint of it and finds the end at its next call or poll: a per-process limit) */
+    l = bound_to(SOCK_STREAM, STATE_PORT + 8);
+    la = loopback(STATE_PORT + 8);
+    CHECK(l >= 0 && listen(l, 4) == 0, "a listener for a holder that polls and listens");
+    int gate[2];
+    CHECK(pipe(gate) == 0, "a gate for the holder");
+    k = fork();
+    if (k == 0) {
+        char g;
+        read(gate[0], &g, 1);
+        struct pollfd p = {l, POLLIN | POLLOUT, 0};
+        poll(&p, 1, 0);
+        if (p.revents != (POLLOUT | POLLHUP)) _exit(1);
+        errno = 0;
+        if (shutdown(l, SHUT_RD) == 0 || errno != ENOTCONN) _exit(4);
+        if (listen(l, 4) != 0) _exit(2);
+        int cc = socket(AF_INET, SOCK_STREAM, 0);
+        if (connect(cc, (struct sockaddr *)&la, sizeof la) != 0) _exit(3);
+        _exit(0);
+    }
+    CHECK(shutdown(l, SHUT_RD) == 0, "shutdown(SHUT_RD) of a listener another process holds");
+    struct pollfd pe = {l, POLLIN | POLLOUT, 0};
+    poll(&pe, 1, 0);
+    CHECK(pe.revents == (POLLOUT | POLLHUP), "the process that ended it polls POLLOUT | POLLHUP");
+    write(gate[1], "x", 1);
+    waitpid(k, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "the other polls POLLOUT | POLLHUP, listens again and a connect to it works");
+    close(gate[0]);
+    close(gate[1]);
+    close(l);
+
+    /* and a connect of a socket whose listening was ended is EINVAL, in the process that ended it and in another (checked on Linux), until it listens again */
+    int lb = bound_to(SOCK_STREAM, STATE_PORT + 11);
+    struct sockaddr_in ba2 = loopback(STATE_PORT + 11);
+    l = bound_to(SOCK_STREAM, STATE_PORT + 12);
+    CHECK(lb >= 0 && listen(lb, 4) == 0 && l >= 0 && listen(l, 4) == 0, "two listeners, one to be ended and one to connect to");
+    CHECK(pipe(gate) == 0, "a gate for the connecting holder");
+    k = fork();
+    if (k == 0) {
+        char g;
+        read(gate[0], &g, 1);
+        errno = 0;
+        _exit(connect(l, (struct sockaddr *)&ba2, sizeof ba2) < 0 && errno == EINVAL ? 0 : 1);
+    }
+    CHECK(shutdown(l, SHUT_RD) == 0, "shutdown(SHUT_RD) of the listener the other process will connect");
+    errno = 0;
+    CHECK(connect(l, (struct sockaddr *)&ba2, sizeof ba2) < 0 && errno == EINVAL, "a connect of it by the process that ended it is EINVAL");
+    write(gate[1], "x", 1);
+    waitpid(k, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "and by the other holder");
+    close(gate[0]);
+    close(gate[1]);
+    close(l);
+    close(lb);
+}
+
+/* shutdown of a socket whose connect is waiting in another thread: the connect returns ECONNRESET at once, and SO_ERROR is then clear; a nonblocking connect that was abandoned leaves ECONNRESET
+ * in SO_ERROR, once. */
+static void tcp_connect_abandoned_test(void) {
+    int bl = bound_to(SOCK_STREAM, STATE_PORT + 6);
+    struct sockaddr_in ba = loopback(STATE_PORT + 6);
+    CHECK(bl >= 0 && listen(bl, 0) == 0, "a listener with no backlog, for a connect that waits");
+    int c1 = socket(AF_INET, SOCK_STREAM, 0);
+    fcntl(c1, F_SETFL, O_NONBLOCK);
+    connect(c1, (struct sockaddr *)&ba, sizeof ba);
+    msleep(100);
+    struct blocked b = {.fd = socket(AF_INET, SOCK_STREAM, 0), .addr = ba};
+    pthread_t t;
+    pthread_create(&t, NULL, connecter, &b);
+    msleep(300);
+    CHECK(shutdown(b.fd, SHUT_WR) == 0, "shutdown of a socket whose connect waits in another thread is 0");
+    pthread_join(t, NULL);
+    CHECK(b.result < 0 && b.err == ECONNRESET, "the waiting connect returns ECONNRESET");
+    int e = -1;
+    socklen_t el = sizeof e;
+    CHECK(getsockopt(b.fd, SOL_SOCKET, SO_ERROR, &e, &el) == 0 && e == 0, "and the connect took the error: SO_ERROR is clear");
+    int c4 = socket(AF_INET, SOCK_STREAM, 0);
+    fcntl(c4, F_SETFL, O_NONBLOCK);
+    connect(c4, (struct sockaddr *)&ba, sizeof ba);
+    msleep(100);
+    CHECK(shutdown(c4, SHUT_RDWR) == 0, "shutdown of a nonblocking connect that waits is 0");
+    struct pollfd p4 = {c4, POLLIN | POLLOUT, 0};
+    poll(&p4, 1, 0);
+    CHECK(p4.revents == (POLLOUT | POLLERR | POLLHUP), "it polls POLLOUT | POLLERR | POLLHUP while its error is unread");
+    e = -1;
+    CHECK(getsockopt(c4, SOL_SOCKET, SO_ERROR, &e, &el) == 0 && e == ECONNRESET, "SO_ERROR of it is ECONNRESET");
+    e = -1;
+    CHECK(getsockopt(c4, SOL_SOCKET, SO_ERROR, &e, &el) == 0 && e == 0, "and once");
+    /* the error an abandoned connect left and nobody read is gone when the socket connects again: a connect that is refused says its own error, and SO_ERROR is clear after it */
+    int c5 = socket(AF_INET, SOCK_STREAM, 0);
+    fcntl(c5, F_SETFL, O_NONBLOCK);
+    connect(c5, (struct sockaddr *)&ba, sizeof ba);
+    msleep(100);
+    CHECK(shutdown(c5, SHUT_RDWR) == 0, "an abandoned nonblocking connect whose error is not read");
+    fcntl(c5, F_SETFL, 0);
+    struct sockaddr_in none = loopback(STATE_PORT + 9);
+    errno = 0;
+    CHECK(connect(c5, (struct sockaddr *)&none, sizeof none) < 0 && errno == ECONNREFUSED, "a connect of it to a port nobody listens on is ECONNREFUSED");
+    e = -1;
+    CHECK(getsockopt(c5, SOL_SOCKET, SO_ERROR, &e, &el) == 0 && e == 0, "and the stale ECONNRESET is gone: SO_ERROR is clear");
+    close(c5);
+    close(c1);
+    close(b.fd);
+    close(c4);
+    close(bl);
+}
+
+/* a connect that waits in one thread and a shutdown of the socket in another, in many rounds with the shutdown at every delay: whichever comes first, the outcome is one of two. A connect that
+ * returned 0 is a connection (getpeername says so, SO_ERROR is clear, nothing reset it); one that failed is ECONNRESET and the socket is not connected. Never a connect that returned 0 and a
+ * socket with no connection. */
+static void tcp_connect_vs_shutdown_stress_test(void) {
+    int l = bound_to(SOCK_STREAM, STATE_PORT + 10);
+    struct sockaddr_in la = loopback(STATE_PORT + 10);
+    CHECK(l >= 0 && listen(l, 64) == 0, "a listener for the rounds");
+    fcntl(l, F_SETFL, O_NONBLOCK);
+    int bad = 0, won = 0, abandoned = 0;
+    for (int round = 0; round < 60; round++) {
+        struct blocked b = {.fd = socket(AF_INET, SOCK_STREAM, 0), .addr = la};
+        pthread_t t;
+        pthread_create(&t, NULL, connecter, &b);
+        for (volatile int spin = (round % 12) * 300; spin > 0; spin--) {}
+        if (round % 3 == 0) usleep((round % 7) * 150);
+        shutdown(b.fd, SHUT_WR);
+        pthread_join(t, NULL);
+        struct sockaddr_in peer;
+        socklen_t pl = sizeof peer;
+        int connected = getpeername(b.fd, (struct sockaddr *)&peer, &pl) == 0;
+        int e = -1;
+        socklen_t el = sizeof e;
+        getsockopt(b.fd, SOL_SOCKET, SO_ERROR, &e, &el);
+        if (b.result == 0) {
+            won++;
+            if (!connected || e != 0) bad++;
+        } else {
+            abandoned++;
+            if (b.err != ECONNRESET || connected || e != 0) bad++;
+        }
+        close(b.fd);
+        int a;
+        while ((a = accept4(l, NULL, NULL, SOCK_NONBLOCK)) >= 0) close(a);
+    }
+    CHECK(bad == 0, "every round ends as a connect that connected or one that was reset, never a mixture");
+    CHECK(won + abandoned == 60, "and every connect returned");
+    close(l);
+}
+
+/* a connection the peer reset: a write of no bytes says ECONNRESET, and shutdown says ENOTCONN, as a closed socket does */
+static void tcp_reset_states_test(void) {
+    int c, s = connected_pair(STATE_PORT + 7, &c);
+    CHECK(s >= 0 && c >= 0, "a connected pair to reset");
+    struct linger lg = {1, 0};
+    setsockopt(s, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+    close(s);
+    msleep(200);
+    errno = 0;
+    CHECK(write(c, "x", 0) < 0 && errno == ECONNRESET, "a write of no bytes on a reset connection is ECONNRESET");
+    errno = 0;
+    CHECK(shutdown(c, SHUT_WR) < 0 && errno == ENOTCONN, "shutdown(SHUT_WR) of it is ENOTCONN");
+    errno = 0;
+    CHECK(shutdown(c, SHUT_RD) < 0 && errno == ENOTCONN, "and SHUT_RD");
+    close(c);
 }
 
 /* ---- SO_RCVBUF: a receiver that asked for a large buffer holds more than 64 KiB it has not read ---- */
@@ -572,8 +990,15 @@ int msgs_test(int argc, char **argv) {
     close(sv[0]);
     close(sv[1]);
     shut_rd_test();
+    shut_rd_drain_test();
     datagram_test();
     tcp_test();
+    tcp_hangup_test();
+    tcp_shutdown_states_test();
+    tcp_listener_end_test();
+    tcp_connect_abandoned_test();
+    tcp_connect_vs_shutdown_stress_test();
+    tcp_reset_states_test();
     printf(failures ? "FAILED: %d\n" : "all ok\n", failures);
     return failures ? 1 : 0;
 }

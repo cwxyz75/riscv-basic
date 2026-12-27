@@ -568,7 +568,7 @@ fn an_alias_of_an_unknown_number_is_refused_though_well_formed() {
 fn the_shared_flags_event_is_the_last_handle() {
     let mut w = Writer::new();
     w.description(
-        flags::SHARED | flags::PIPE_PAIR | flags::PIPE_SHUT_RD,
+        flags::SHARED | flags::PIPE_PAIR | flags::NONBLOCK,
         &[3],
         &Body::Pipe { way: Way::Duplex },
         &[200, 201],
@@ -586,6 +586,14 @@ fn the_shared_flags_event_is_the_last_handle() {
     .unwrap();
     w.description(flags::SHARED, &[6], &Body::Pipe { way: Way::Read }, &[])
         .unwrap();
+    // (SC3: bits 3 and 4 of a stream's record were its shut halves; they are the kernel socket's now, and a record that has one is refused)
+    w.description(
+        flags::SHARED | flags::PIPE_PAIR | (1 << 3),
+        &[7],
+        &Body::Pipe { way: Way::Duplex },
+        &[207, 208],
+    )
+    .unwrap();
     let msgs = w.finish().unwrap();
     let mut d = Decoder::new();
     type Got = (u32, Vec<u32>, Vec<u64>, Option<u64>);
@@ -611,7 +619,7 @@ fn the_shared_flags_event_is_the_last_handle() {
         got,
         vec![
             (
-                flags::PIPE_PAIR | flags::PIPE_SHUT_RD,
+                flags::PIPE_PAIR | flags::NONBLOCK,
                 vec![3],
                 vec![200],
                 Some(201)
@@ -620,7 +628,11 @@ fn the_shared_flags_event_is_the_last_handle() {
         ]
     );
     closed.sort();
-    assert_eq!(closed, vec![205, 206], "the file's two handles are closed");
+    assert_eq!(
+        closed,
+        vec![205, 206, 207, 208],
+        "the file's two handles, and a stream's with a retired flag, are closed"
+    );
 }
 
 fn sock(kind: SockKind) -> SocketBody {

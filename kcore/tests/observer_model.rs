@@ -67,7 +67,8 @@ enum Op {
     SockWrite(usize, Handle),
     SockRead(usize, Handle),
     Signal(usize, Handle, u32, u32),
-    Shutdown(usize, Handle),
+    /// `socket_shutdown` with `how` (SC3: WRITE, READ or BOTH, and sometimes a `how` that is refused).
+    Shutdown(usize, Handle, u64),
     Bind(usize, Handle, Handle, u32, u64, u64),
     Unbind(usize, Handle, u64),
     Rearm(usize, Handle, u64),
@@ -171,7 +172,10 @@ fn apply(w: &mut World, op: &Op) -> String {
                 object_signal(&mut reg.cx(), &tables[*t], *h, *clear, *set)
             )
         }
-        Op::Shutdown(t, h) => format!("{:?}", socket_shutdown(&mut reg.cx(), &tables[*t], *h)),
+        Op::Shutdown(t, h, how) => format!(
+            "{:?}",
+            socket_shutdown(&mut reg.cx(), &tables[*t], *h, *how)
+        ),
         Op::Bind(t, p, o, mask, key, flags) => format!(
             "{:?}",
             port_bind_flags_in(
@@ -403,7 +407,8 @@ fn run(seed: u64, cov: &mut Cov) {
             14 => pick(&mut rng, &nw.tables[ti]).map(|p| Op::Poll(ti, p)),
             15 => pick(&mut rng, &nw.tables[ti]).map(|p| Op::Rearm(ti, p, rng.below(6))),
             16 => pick(&mut rng, &nw.tables[ti]).map(|p| Op::Queue(ti, p, rng.below(6))),
-            17 => pick(&mut rng, &nw.tables[ti]).map(|h| Op::Shutdown(ti, h)),
+            17 => pick(&mut rng, &nw.tables[ti])
+                .map(|h| Op::Shutdown(ti, h, [1, 2, 3, 2, 0, 4][rng.below(6) as usize])),
             18 | 29 | 30 => {
                 // a call: a thread writes a request numbered `txid` on one end of a pair and waits for the reply on that end
                 let free: Vec<u64> = (1..=6u64)
@@ -1025,7 +1030,16 @@ fn run_edge(seed: u64, cov: &mut Cov) {
             9 if !socks.is_empty() => {
                 let h = pick_pair(&mut rng, &socks);
                 if rng.chance(15) {
-                    let _ = socket_shutdown(&mut w.reg.cx(), &w.tables[t], h);
+                    let _ = socket_shutdown(
+                        &mut w.reg.cx(),
+                        &w.tables[t],
+                        h,
+                        [
+                            abi::socket_shutdown_how::WRITE,
+                            abi::socket_shutdown_how::READ,
+                            abi::socket_shutdown_how::BOTH,
+                        ][rng.below(3) as usize],
+                    );
                 } else if socket_read(&mut w.reg.cx(), &w.tables[t], h, 100).is_ok() {
                     // (IPK2, as NR8 for a channel: the read held the pages out, which took READABLE (and PEER_CLOSED of a closed peer's end, with nothing
                     // else queued) down, and its commit raised what is still true: asserted again)

@@ -4951,6 +4951,10 @@ fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
                     s |= signals::WRITE_CLOSED;
                 }
             }
+            // (SC3: this end's own write side is shut, by its WRITE or the peer's READ: a level every holder sees)
+            if e.shut {
+                s |= signals::WRITE_SHUT;
+            }
             s
         }
         // (a port's word is its ready list's, under its second lock: `Object::q_word`)
@@ -5613,7 +5617,10 @@ fn socket_append_take(
     };
     // (a refusal before the queue's write gives back the reserve the write claimed, as the queue's write does: `SockBuf::give_back`)
     // (the writer shut its write side after the call's own check: a byte queued now would come after the end of the stream its reader was told)
-    if matches!(y.as_ref().and_then(|y| y.obj.as_ref()), Some(KObj::Socket(w)) if w.shut) {
+    // (the negative control `fault-socket-write-shut-unchecked`: no look in this take, so a write that passed the call's own check before the shutdown queues its byte after it)
+    if !cfg!(feature = "fault-socket-write-shut-unchecked")
+        && matches!(y.as_ref().and_then(|y| y.obj.as_ref()), Some(KObj::Socket(w)) if w.shut)
+    {
         return refused_back(p, &mut payload, Status::BadState, false);
     }
     if carry.is_some() {
@@ -6466,11 +6473,20 @@ pub fn socket_read_in(
     Ok(out)
 }
 
-/// Close this end's write side (half-close): the peer drains what is queued and then reads
-/// end-of-stream; this end can still read; its own writes now fail with BAD_STATE. Idempotent.
-/// Rights: WRITE.
-pub fn socket_shutdown(reg: &mut Kobjs, table: &dyn Lookup, h: Handle) -> Result<(), Status> {
-    socket_shutdown_in(&mut reg.view(), table, h)
+/// `socket_shutdown(socket, how)` (SC3, OD467): shut a half of the stream. WRITE (right WRITE): this end writes no more, its peer drains what is queued and then reads
+/// end-of-stream, and this end's own writes fail with BAD_STATE. READ (right READ): the **other** end writes no more (its writes fail with BAD_STATE, as after its own WRITE
+/// shutdown), and this end reads what is queued and then end-of-stream. Both: both. Each is irreversible and idempotent, and the change and the pair's settle are one take
+/// of the pair's locks (K1-ORDER), so a write of the other end is wholly before the shutdown (its bytes are queued, and this end reads them) or refused, never taken after
+/// it. An end whose write side is shut, by either call, shows [`abi::signals::WRITE_SHUT`]; the other end of a WRITE shows WRITE_CLOSED. The errors, in order: BAD_HANDLE,
+/// WRONG_TYPE, ACCESS_DENIED (a right the named halves need), INVALID_ARGS (`how` is 0 or has an unknown bit). READ with no peer (closed) changes nothing: the end of the
+/// stream is the close's already.
+pub fn socket_shutdown(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    how: u64,
+) -> Result<(), Status> {
+    socket_shutdown_in(&mut reg.view(), table, h, how)
 }
 
 /// `socket_shutdown` over a view (the registry's own, or a hot call's: `hot::socket_shutdown`).
@@ -6478,31 +6494,69 @@ pub(crate) fn socket_shutdown_in(
     reg: &mut View<'_, KObj>,
     table: &dyn Lookup,
     h: Handle,
+    how: u64,
 ) -> Result<(), Status> {
+    use abi::socket_shutdown_how as how_bits;
+    let mut need = Rights::NONE;
+    if how & how_bits::WRITE != 0 {
+        need = Rights(need.0 | Rights::WRITE.0);
+    }
+    if how & how_bits::READ != 0 {
+        need = Rights(need.0 | Rights::READ.0);
+    }
     let (r, peer) = resolve_in(
         reg.cells(),
         table,
         h,
         Some(abi::info::kind::SOCKET),
-        Rights::WRITE,
+        need,
         |o, _| match o {
             KObj::Socket(s) => s.peer,
             _ => None,
         },
     )?;
-    // (the change and the pair's settle in one take: OSP4 review finding 4)
-    reg.with_pair_settled(r.id, peer, |_, s, _| match s.obj.as_mut() {
-        Some(KObj::Socket(s)) => {
-            s.shut = true;
+    if how == 0 || how & !how_bits::BOTH != 0 {
+        return Err(Status::InvalidArgs);
+    }
+    // (the change and the pair's settle in one take: OSP4 review finding 4. READ is the peer's `shut`: the same state its own WRITE sets, so what a reader sees and
+    // what the writer is refused with are one fact of the pair, in one take)
+    reg.with_pair_settled(r.id, peer, |_, s, p| {
+        if how & how_bits::WRITE != 0 {
+            if let Some(KObj::Socket(s)) = s.obj.as_mut() {
+                s.shut = true;
+            }
+        }
+        // (the negative control `fault-socket-shutdown-read-lazy`: READ answers Ok and shuts nothing, so the other end's write after the call is accepted)
+        if how & how_bits::READ != 0
+            && !cfg!(feature = "fault-socket-shutdown-read-lazy")
+            && !cfg!(feature = "fault-socket-shutdown-read-second-take")
+        {
+            if let Some(KObj::Socket(p)) = p.and_then(|p| p.obj.as_mut()) {
+                p.shut = true;
+            }
+        }
+        Settled {
+            out: (),
+            changed: true,
+            asserted: 0,
+            arrived: None,
+        }
+    });
+    // (the negative control `fault-socket-shutdown-read-second-take`: the peer's flag is set in a second take that settles nothing, so the call returns with the peer's word and
+    // its bindings as they were, and a waiter on WRITE_SHUT is not told)
+    if cfg!(feature = "fault-socket-shutdown-read-second-take") && how & how_bits::READ != 0 {
+        reg.with_pair_settled(r.id, peer, |_, _, p| {
+            if let Some(KObj::Socket(p)) = p.and_then(|p| p.obj.as_mut()) {
+                p.shut = true;
+            }
             Settled {
                 out: (),
-                changed: true,
+                changed: false,
                 asserted: 0,
                 arrived: None,
             }
-        }
-        _ => refused(()),
-    });
+        });
+    }
     Ok(())
 }
 

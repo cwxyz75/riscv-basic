@@ -238,13 +238,13 @@ fn socket_round_trip_and_errors() {
         w.err(nr::SOCKET_READ, [c, BASE, 1, 0, 0, 0]),
         Status::WrongType
     );
-    w.ok(nr::SOCKET_SHUTDOWN, [x, 0, 0, 0, 0, 0]);
+    w.ok(nr::SOCKET_SHUTDOWN, [x, 1, 0, 0, 0, 0]);
     assert_eq!(
         w.err(nr::SOCKET_WRITE, [x, BASE, 1, 0, 0, 0]),
         Status::BadState
     );
     assert_eq!(
-        w.err(nr::SOCKET_SHUTDOWN, [0x55, 0, 0, 0, 0, 0]),
+        w.err(nr::SOCKET_SHUTDOWN, [0x55, 1, 0, 0, 0, 0]),
         Status::BadHandle
     );
 }
@@ -701,7 +701,7 @@ fn socket_rows() {
         assert_eq!(w.err(n, [ev, BASE, 1, 0, 0, 0]), Status::WrongType);
     }
     assert_eq!(
-        w.err(nr::SOCKET_SHUTDOWN, [ev, 0, 0, 0, 0, 0]),
+        w.err(nr::SOCKET_SHUTDOWN, [ev, 1, 0, 0, 0, 0]),
         Status::WrongType
     );
     let read_only = w.narrow(x, Rights::READ);
@@ -715,7 +715,7 @@ fn socket_rows() {
         Status::AccessDenied
     );
     assert_eq!(
-        w.err(nr::SOCKET_SHUTDOWN, [read_only, 0, 0, 0, 0, 0]),
+        w.err(nr::SOCKET_SHUTDOWN, [read_only, 1, 0, 0, 0, 0]),
         Status::AccessDenied
     );
     assert_eq!(
@@ -734,8 +734,8 @@ fn socket_rows() {
     );
     assert_eq!(w.ok(nr::SOCKET_WRITE, [x, BASE, 0, 0, 0, 0]).0, Some(0));
     // shutdown is idempotent; the reader sees the end after the data is gone, the writer's peer is gone when closed
-    w.ok(nr::SOCKET_SHUTDOWN, [x, 0, 0, 0, 0, 0]);
-    w.ok(nr::SOCKET_SHUTDOWN, [x, 0, 0, 0, 0, 0]);
+    w.ok(nr::SOCKET_SHUTDOWN, [x, 1, 0, 0, 0, 0]);
+    w.ok(nr::SOCKET_SHUTDOWN, [x, 1, 0, 0, 0, 0]);
     assert_eq!(
         w.err(nr::SOCKET_READ, [y, BASE, 8, 0, 0, 0]),
         Status::PeerClosed
@@ -752,6 +752,144 @@ fn socket_rows() {
         w.err(nr::SOCKET_WRITE, [a, BASE, 0, 0, 0, 0]),
         Status::PeerClosed,
         "the zero-length probe reports a closed peer"
+    );
+}
+
+/// SC3 (OD467): `socket_shutdown(socket, how)`. The errors, in order: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (a right the named halves need), INVALID_ARGS (`how` is 0 or has
+/// an unknown bit). READ shuts the **peer's** write side: the peer's writes fail with BAD_STATE, this end reads what is queued and then the end of the stream, and each end
+/// shows WRITE_SHUT for its own shut write side.
+#[test]
+fn socket_shutdown_how_errors_and_read() {
+    use abi::signals::{WRITE_CLOSED, WRITE_SHUT};
+    use abi::socket_shutdown_how::{BOTH, READ, WRITE};
+    let mut w = world();
+    let (x, y) = w.pair(nr::SOCKET_CREATE);
+    let ev = w.ok(nr::EVENT_CREATE, [0; 6]).0.unwrap();
+    // the error order
+    assert_eq!(
+        w.err(nr::SOCKET_SHUTDOWN, [0x999, 0, 0, 0, 0, 0]),
+        Status::BadHandle,
+        "a bad handle before a bad how"
+    );
+    assert_eq!(
+        w.err(nr::SOCKET_SHUTDOWN, [ev, 0, 0, 0, 0, 0]),
+        Status::WrongType,
+        "a wrong type before a bad how"
+    );
+    let read_only = w.narrow(x, Rights::READ);
+    let write_only = w.narrow(y, Rights::WRITE);
+    assert_eq!(
+        w.err(nr::SOCKET_SHUTDOWN, [read_only, 0, 0, 0, 0, 0]),
+        Status::InvalidArgs,
+        "no right is asked for how = 0, so the how is what is refused"
+    );
+    assert_eq!(
+        w.err(nr::SOCKET_SHUTDOWN, [read_only, WRITE, 0, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    assert_eq!(
+        w.err(nr::SOCKET_SHUTDOWN, [write_only, READ, 0, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    assert_eq!(
+        w.err(nr::SOCKET_SHUTDOWN, [read_only, BOTH, 0, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    assert_eq!(
+        w.err(nr::SOCKET_SHUTDOWN, [read_only, READ | 8, 0, 0, 0, 0]),
+        Status::InvalidArgs,
+        "rights first for the bits it knows, then the unknown bit"
+    );
+    assert_eq!(
+        w.err(nr::SOCKET_SHUTDOWN, [x, 0, 0, 0, 0, 0]),
+        Status::InvalidArgs
+    );
+    assert_eq!(
+        w.err(nr::SOCKET_SHUTDOWN, [x, 4, 0, 0, 0, 0]),
+        Status::InvalidArgs
+    );
+    assert_eq!(
+        w.err(nr::SOCKET_SHUTDOWN, [x, WRITE | 1 << 40, 0, 0, 0, 0]),
+        Status::InvalidArgs
+    );
+    // a refused call changed nothing
+    w.poke(BASE, b"abc");
+    assert_eq!(w.ok(nr::SOCKET_WRITE, [y, BASE, 3, 0, 0, 0]).0, Some(3));
+    assert_eq!(w.ok(nr::SOCKET_WRITE, [x, BASE, 3, 0, 0, 0]).0, Some(3));
+    let sig =
+        |w: &mut World, h: u64| w.ok(nr::OBJECT_SIGNALS, [h, 0, 0, 0, 0, 0]).0.unwrap() as u32;
+    assert_eq!(sig(&mut w, x) & (WRITE_SHUT | WRITE_CLOSED), 0);
+    assert_eq!(sig(&mut w, y) & (WRITE_SHUT | WRITE_CLOSED), 0);
+    // x shuts READ (twice: idempotent): y's writes fail, x reads what y wrote and then the end, y reads what x wrote
+    w.ok(nr::SOCKET_SHUTDOWN, [x, READ, 0, 0, 0, 0]);
+    w.ok(nr::SOCKET_SHUTDOWN, [x, READ, 0, 0, 0, 0]);
+    assert_eq!(
+        w.err(nr::SOCKET_WRITE, [y, BASE, 1, 0, 0, 0]),
+        Status::BadState,
+        "after the other end's READ, a write is refused as after its own shutdown"
+    );
+    assert_eq!(
+        w.ok(nr::SOCKET_WRITE, [x, BASE, 1, 0, 0, 0]).0,
+        Some(1),
+        "this end's own writes are untouched"
+    );
+    assert_eq!(
+        sig(&mut w, y) & (WRITE_SHUT | WRITE_CLOSED),
+        WRITE_SHUT,
+        "y's write side is shut: y shows it"
+    );
+    assert_eq!(
+        sig(&mut w, x) & (WRITE_SHUT | WRITE_CLOSED),
+        WRITE_CLOSED,
+        "x sees the other end's write side shut, and its own is not"
+    );
+    assert_eq!(
+        w.ok(nr::SOCKET_READ, [x, BASE + 0x100, 8, 0, 0, 0]).0,
+        Some(3),
+        "x reads what was queued before the shutdown"
+    );
+    assert_eq!(
+        w.err(nr::SOCKET_READ, [x, BASE + 0x100, 8, 0, 0, 0]),
+        Status::PeerClosed,
+        "and then the end of the stream"
+    );
+    assert_eq!(
+        w.ok(nr::SOCKET_READ, [y, BASE + 0x100, 8, 0, 0, 0]).0,
+        Some(4),
+        "y still reads what x wrote (3 and 1)"
+    );
+    // WRITE after READ: x's write side is shut too, and y sees the stream end
+    w.ok(nr::SOCKET_SHUTDOWN, [x, WRITE, 0, 0, 0, 0]);
+    assert_eq!(
+        w.err(nr::SOCKET_WRITE, [x, BASE, 1, 0, 0, 0]),
+        Status::BadState
+    );
+    assert_eq!(sig(&mut w, x) & WRITE_SHUT, WRITE_SHUT);
+    assert_eq!(
+        w.err(nr::SOCKET_READ, [y, BASE + 0x100, 8, 0, 0, 0]),
+        Status::PeerClosed
+    );
+    // the two halves in one call
+    let (a, b) = w.pair(nr::SOCKET_CREATE);
+    w.ok(nr::SOCKET_SHUTDOWN, [a, BOTH, 0, 0, 0, 0]);
+    for h in [a, b] {
+        assert_eq!(
+            w.err(nr::SOCKET_WRITE, [h, BASE, 1, 0, 0, 0]),
+            Status::BadState
+        );
+        assert_eq!(
+            w.err(nr::SOCKET_READ, [h, BASE + 0x100, 8, 0, 0, 0]),
+            Status::PeerClosed
+        );
+        assert_eq!(sig(&mut w, h) & WRITE_SHUT, WRITE_SHUT);
+    }
+    // READ with the peer closed changes nothing and is not an error (the end of the stream is the close's)
+    let (c, d) = w.pair(nr::SOCKET_CREATE);
+    w.ok(nr::HANDLE_CLOSE, [d, 0, 0, 0, 0, 0]);
+    w.ok(nr::SOCKET_SHUTDOWN, [c, READ, 0, 0, 0, 0]);
+    assert_eq!(
+        w.err(nr::SOCKET_READ, [c, BASE + 0x100, 8, 0, 0, 0]),
+        Status::PeerClosed
     );
 }
 

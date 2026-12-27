@@ -628,9 +628,9 @@ fn half_close_ends_the_stream_one_way_only() {
     let (mut reg, mut t) = world();
     let (a, b) = socket_create(&mut reg.cx(), &mut t).unwrap();
     assert_eq!(socket_write(&mut reg.cx(), &t, a, b"req"), Ok(3));
-    socket_shutdown(&mut reg.cx(), &t, a).unwrap();
-    socket_shutdown(&mut reg.cx(), &t, a).unwrap(); // idempotent
-                                                    // the peer sees WRITE_CLOSED (not PEER_CLOSED), drains the data, then end of stream
+    socket_shutdown(&mut reg.cx(), &t, a, abi::socket_shutdown_how::WRITE).unwrap();
+    socket_shutdown(&mut reg.cx(), &t, a, abi::socket_shutdown_how::WRITE).unwrap(); // idempotent
+                                                                                     // the peer sees WRITE_CLOSED (not PEER_CLOSED), drains the data, then end of stream
     let s = signals_of(&reg.reg, &t, b).unwrap();
     assert_eq!(s & signals::WRITE_CLOSED, signals::WRITE_CLOSED);
     assert_eq!(s & signals::PEER_CLOSED, 0);
@@ -661,7 +661,7 @@ fn half_close_ends_the_stream_one_way_only() {
     // rights and types
     let ro = weaker(&mut reg.cx(), &mut t, b, Rights::READ);
     assert_eq!(
-        socket_shutdown(&mut reg.cx(), &t, ro),
+        socket_shutdown(&mut reg.cx(), &t, ro, abi::socket_shutdown_how::WRITE),
         Err(Status::AccessDenied)
     );
 }

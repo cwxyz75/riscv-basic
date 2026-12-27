@@ -657,7 +657,7 @@ fn ipc_simple(n: usize, a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
     // (these calls only look handles up: `reads_handles_only`, no `HT` is held)
     let (objs, handles) = (&mut c.objs, &c.handles);
     match n {
-        nr::SOCKET_SHUTDOWN => ipc::socket_shutdown(objs, handles, h(a, 0))
+        nr::SOCKET_SHUTDOWN => ipc::socket_shutdown(objs, handles, h(a, 0), a[1])
             .map(|()| (None, None))
             .map_err(|e| (e, None, None)),
         nr::OBJECT_SIGNAL => ipc::object_signal(objs, handles, h(a, 0), a[1] as u32, a[2] as u32)

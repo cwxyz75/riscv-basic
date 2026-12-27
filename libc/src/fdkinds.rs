@@ -353,6 +353,7 @@ impl Special {
                         sockshim::Kind::Process,
                         want,
                         sockshim::Local::default(),
+                        0,
                     );
                     if mask != 0 {
                         watch.push(Watch {

@@ -745,9 +745,24 @@ impl Listener {
         }
     }
 
+    /// End the listening for every holder (`shutdown(SHUT_RD)` of a listening socket, SC3): the stack resets the connections that waited and frees the port, and every holder's
+    /// `accept` (a blocked one wakes) fails with `Stack(NOT_LISTENING)`. A call, answered once it is in force; idempotent.
+    pub fn shutdown(&self) -> Result<(), NetError> {
+        match ep_call_with(self.ch, &pn::encode_abort(), &[], u64::MAX, true)? {
+            (0, _) => Ok(()),
+            (status, _) => Err(NetError::Stack(status)),
+        }
+    }
+
     /// The object and signals that say a connection waits (the stack's bit), or that the stack has gone.
     pub fn accept_wait(&self) -> (u64, u32) {
         (self.ch, pn::LISTENER_WAITING | signals::PEER_CLOSED)
+    }
+
+    /// Was the listening ended by a holder's `shutdown(SHUT_RD)` ([`Listener::shutdown`])?
+    pub fn is_shut(&self) -> bool {
+        let r = sys::object_signals(self.ch);
+        r.status == 0 && r.a1 as u32 & pn::LISTENER_SHUT != 0
     }
 
     /// Does a connection wait (the bit is up)?
@@ -997,6 +1012,13 @@ impl Stream {
     pub fn socket(&self) -> u64 {
         self.sock
     }
+    /// Close the data socket and keep the channel: the client's end of the byte stream is gone and the endpoint is not (a test of the stack's own look at a socket whose peer closed before
+    /// the channel did). The handle is 0 after this, and every call on the socket fails.
+    #[doc(hidden)]
+    pub fn close_socket_only(&mut self) {
+        sys::handle_close(self.sock);
+        self.sock = 0;
+    }
     pub fn channel(&self) -> u64 {
         self.ch
     }
@@ -1021,7 +1043,11 @@ impl Stream {
 
     /// The object and signals to wait for before `try_write` can take a byte (room, or the end).
     pub fn write_wait(&self) -> (u64, u32) {
-        (self.sock, signals::WRITABLE | signals::PEER_CLOSED)
+        // (WRITE_SHUT: this end's write side was shut, by any holder's `shutdown(SHUT_WR)`: the room never comes, and the write ends with the error)
+        (
+            self.sock,
+            signals::WRITABLE | signals::PEER_CLOSED | signals::WRITE_SHUT,
+        )
     }
 
     /// Read up to `buf.len()` bytes if any are there: `WouldBlock` if not. `Ok(0)` is a **clean** end of the stream (the peer's FIN arrived: its bit is up);
@@ -1060,7 +1086,9 @@ impl Stream {
         match w.status() {
             Some(Status::Ok) if w.a1 > 0 => Ok(w.a1),
             Some(Status::Ok) | Some(Status::ShouldWait) => Err(NetError::WouldBlock),
-            Some(Status::PeerClosed) => Err(NetError::Stack(pn::status::CONN_RESET)),
+            Some(Status::PeerClosed | Status::BadState) => {
+                Err(NetError::Stack(pn::status::CONN_RESET))
+            }
             _ => Err(NetError::Sys(w.status)),
         }
     }
@@ -1093,7 +1121,13 @@ impl Stream {
 
     /// The socket ended: clean if the peer's FIN was seen (the stack sets its bit before it shuts down), whether or not a reset followed (T404).
     fn end_of_stream(&self) -> Result<usize, NetError> {
-        if pn::bits::is_clean_end(self.signals()) {
+        let sig = self.signals();
+        if pn::bits::is_clean_end(sig) {
+            return Ok(0);
+        }
+        // (SC3: the peer's write side shut with the peer's end still open and no FIN is this end's own `shutdown(SHUT_RD)`, which the kernel socket holds: what was queued is read, then the
+        // end. The socket peer-closed with neither FIN nor RESET is the stack's death, and a reset sets its own bit)
+        if sig & signals::PEER_CLOSED == 0 {
             return Ok(0);
         }
         Err(NetError::Stack(pn::status::CONN_RESET))
@@ -1128,7 +1162,10 @@ impl Stream {
         match w.status() {
             Some(Status::Ok) if w.a1 > 0 => Ok(w.a1),
             Some(Status::Ok) | Some(Status::ShouldWait) => Err(NetError::WouldBlock),
-            Some(Status::PeerClosed) => Err(NetError::Stack(pn::status::CONN_RESET)),
+            // (BadState: this end's write side is shut, by a holder's `shutdown(SHUT_WR)`: the kernel socket's state, SC3. A shut write side is a closed stream to the writer, EPIPE)
+            Some(Status::PeerClosed | Status::BadState) => {
+                Err(NetError::Stack(pn::status::CONN_RESET))
+            }
             _ => Err(NetError::Sys(w.status)),
         }
     }
@@ -1144,7 +1181,23 @@ impl Stream {
 
     /// Half-close: we send no more; the stack sends a FIN after the data.
     pub fn shutdown_write(&self) {
-        sys::socket_shutdown(self.sock);
+        sys::socket_shutdown(self.sock, abi::socket_shutdown_how::WRITE);
+    }
+
+    /// `shutdown(SHUT_RD)` (SC3, OD467): the stack writes no more into this end, one call, whichever holder makes it. What is queued is read, then the end of the stream; what arrives
+    /// after it is discarded by the stack and the connection goes on (S9-SPEC, the amendment of 2026-12-26 (eighth)). Every holder of the end sees it in the socket's signals.
+    pub fn shutdown_read(&self) {
+        sys::socket_shutdown(self.sock, abi::socket_shutdown_how::READ);
+    }
+
+    /// `shutdown` of the halves `how` names (`abi::socket_shutdown_how`: WRITE, READ or BOTH) in one call, so that a process killed between two halves cannot leave one done (SC3).
+    pub fn shutdown(&self, how: u64) -> Result<(), NetError> {
+        let r = sys::socket_shutdown(self.sock, how);
+        if r.status == 0 {
+            Ok(())
+        } else {
+            Err(NetError::Sys(r.status))
+        }
     }
 
     /// `Abort`: reset the connection now. A call, answered at once with a status: when it returns `Ok` the reset is in force in the stack (the RESET bit and the RST segment follow in its pass; it is idempotent, so

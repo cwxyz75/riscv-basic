@@ -1,4 +1,4 @@
-//! The flags of an open description that every process holding it shares (DSC3, OD401, OD428): `O_NONBLOCK` and `SHUT_RD`. The protocol is
+//! The flags of an open description that every process holding it shares (DSC3, OD401, OD428): `O_NONBLOCK` and (for message sockets and UDP only: SC3, OD467, a stream socket's halves are the kernel socket's own state and signals) `SHUT_RD`/`SHUT_WR`. The protocol is
 //! `waitcore::shared`'s (checked under loom); this is the machine under it.
 //!
 //! A [`Shared`] is one word: the flags while only this process has the description, and the **description event** once it has crossed to another process
