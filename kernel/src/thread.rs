@@ -3449,6 +3449,10 @@ fn shard_arg() -> u64 {
         8
     } else if crate::dtb::boot_arg_present("shard=f") {
         9
+    } else if crate::dtb::boot_arg_present("shard=g") {
+        10
+    } else if crate::dtb::boot_arg_present("shard=h") {
+        11
     } else if crate::dtb::boot_arg_present("shard=x") {
         5 // (the exhaustion boot, T255: the suite runs its one test that fills the machine's commit)
     } else if crate::dtb::boot_arg_present("shard=e") {
@@ -3551,7 +3555,7 @@ pub fn wake_stat(which: u64) -> u64 {
         // Budgets): `n << 8 | i`, 0 for a boot that runs every slice (`n` is at least 2 and at most 255, `i` below it; anything else reads as 0, and the harness refuses it)
         440 => kslice_arg(),
         // 13: which part of the suite the kernel line asks for: 0 all of it, 1 `shard=a` (the larger part), 2
-        // `shard=b` (the network tests and the heaviest stress tests; the list is in the suite), 3 `shard=k` (the kernel-only boot: the Kernel tests, `init/ktests.txt`), 5 `shard=x` (the exhaustion boot, T255: one test), 6 `shard=e` (the end-of-range counter boot, T261 A5: one test), 7 `shard=c` (the slowest tests of what was `a`; the list is in the suite), 8 `shard=d` and 9 `shard=f` (more of them: the lists are in the suite); CI runs a, b, c, d and f as parallel jobs (TESTING.md, OD121, Budgets)
+        // `shard=b` (the network tests and the heaviest stress tests; the list is in the suite), 3 `shard=k` (the kernel-only boot: the Kernel tests, `init/ktests.txt`), 5 `shard=x` (the exhaustion boot, T255: one test), 6 `shard=e` (the end-of-range counter boot, T261 A5: one test), 7 `shard=c` (the slowest tests of what was `a`; the list is in the suite), 8 `shard=d`, 9 `shard=f`, 10 `shard=g` and 11 `shard=h` (more of them: the lists are in the suite); CI runs a, b, c, d, f, g and h as parallel jobs (TESTING.md, OD121, Budgets)
         13 => shard_arg(),
         // 100 and 101: the lowest byte address of RAM and the address after the highest (from the device tree, PL4); 102 and 103: the
         // frames of RAM the tree describes and the frames the allocator manages; 104: where the kernel image starts

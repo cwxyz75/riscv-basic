@@ -79533,40 +79533,26 @@ pub fn app_main() -> i32 {
     let kpart = sys::debug_stat(340);
     // Shard `c` (7) is the slowest tests of what was shard `a` (the one job outgrew its 10 minutes on a slow runner with the wake-observers epic's smoke:
     // 577 of 607 tests in 450 s of host time; TESTING.md, Budgets). Together about 126 s of the 265 s a took on a developer's machine, and then five more (the kernel-limits epic's gate: smoke a was at 9 m 08 s, then cancelled at its 10 minutes). The list is in `scripts/os_boot_test.py` too.
-    const SHARD_C: [&str; 30] = [
+    // (the streams epic's gate, 2026-12-25: smoke a was cancelled at its 10 minutes with 788 of 959 tests done; the list is in `scripts/os_boot_test.py` too. The sockets epic's gate, 2026-12-27:
+    // `process_calls_take_no_global_lock` came from shard `b`, and 13 of the 30 tests went to shard `h`)
+    const SHARD_C: [&str; 17] = [
         "map_fixed_replace_is_atomic",
         "volmgr_retries_a_busy_device_and_publishes_only_mounted_volumes",
         "cost_does_not_grow_with_the_number_of_objects",
         "queued_handles_are_charged_to_the_budget",
         "symlinks_are_followed_by_the_client_not_the_server",
         "basic_golden_corpus_on_the_target",
-        "launcher_gives_each_program_its_own_account_on_fsd",
         "a_kill_storm_on_a_stream_loses_no_range",
         "two_thousand_threads_live",
-        "a_store_through_a_shared_mapping_reaches_the_disk",
         "benchmarks_run_and_report",
-        "memfsd_survives_memory_pressure_from_quota_legal_clients",
-        "fsd_a_full_volume_is_no_space_and_the_space_comes_back",
         "the_object_cap_is_reached_without_a_kernel_panic",
         "kernel_records_are_charged_for_what_they_hold",
-        "a_c_program_uses_eventfd_timerfd_and_signalfd",
-        "mappings_per_process_are_bounded",
         "a_c_program_waits_for_200_children_by_events",
-        "process_clone_handles_takes_windows_in_slices",
-        "a_fork_with_100000_handles_works",
-        // (the streams epic's gate, 2026-12-25: smoke a was cancelled at its 10 minutes with 788 of 959 tests done; the list is in `scripts/os_boot_test.py` too)
         "a_shell_call_waits_past_30_seconds_for_its_reply",
-        "a_replace_over_a_killed_unmappers_regions_takes_them_over",
         "a_shared_pi_lock_passed_among_three_processes_never_refuses",
-        "a_writer_is_measured_while_another_reads_uncached_data",
         "two_writers_over_the_limit_and_the_volume_both_finish",
-        "a_holder_of_a_range_runs_at_its_waiters_priority",
-        // (the sockets epic's gate, 2026-12-27: these four left shard b, whose net tests the epic made 150 s dearer on a developer's machine; `ten_thousand_threads_leak_nothing` and the
-        // hog are 38 and 9 s of the CI runner's, the two lifecycle ones about 30 and 10)
-        "ten_thousand_threads_leak_nothing",
-        "a_thread_hog_cannot_exhaust_the_kernel",
-        "lifecycle_calls_take_no_global_lock",
         "process_calls_take_no_global_lock",
+        "a_fork_with_100000_handles_works",
     ];
     // Shard `d` (8) is the next slowest of what was left of shard `a` (the epic gate of run 50431842414: smoke a took 570 of its 600 seconds, 405 of them the boot). The list is in
     // `scripts/os_boot_test.py` too. None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts).
@@ -79698,6 +79684,85 @@ pub fn app_main() -> i32 {
         // (from shard b, with the nine of shards c and d: the sockets epic's gate, 2026-12-27)
         "a_thread_made_suspended_and_resumed_at_once_is_never_left_parked",
     ];
+    // Shard `g` (10) is 55 of the heavier tests of what was left of shard `a` (the sockets epic's gate, 2026-12-27, runs 52096017343 to 52105621746: `kernel (smoke a)` was cut at its 10 minutes
+    // in one of the three and took 9 m 8 s to 9 m 22 s in the others: 303 to 308 s of guest time, a boot of 330 s after a build of 215 to 260 s). 75 of a's 199 s on a developer's machine (seven of
+    // them swap tests that need no machine before them), and the two tests that need the fetched sources (`two_sqlite_writers_keep_the_database_whole` 19 to 22 s on the runner,
+    // `open_posix_fork_cases_match_the_host`). The list is in `scripts/os_boot_test.py` too. None of them is a test whose marker the boot script looks for in shard `a`, a lock-census test,
+    // a fresh-machine test, or a user of the hello, conformance and fuzzer images.
+    const SHARD_G: [&str; 55] = [
+        "two_sqlite_writers_keep_the_database_whole",
+        "open_posix_fork_cases_match_the_host",
+        "what_a_holder_does_to_a_socket_after_fork_is_seen_by_the_other",
+        "a_started_program_uses_every_descriptor_it_inherits",
+        "a_c_program_shares_status_flags_between_processes",
+        "unixd_keeps_handles_and_refuses_what_is_not_theirs",
+        "a_start_refused_for_the_bundle_leaks_no_handle",
+        "random_service_gives_seeded_distinct_bytes",
+        "a_c_program_uses_unix_sockets_as_linux_does",
+        "a_c_program_passes_descriptors_over_unix_sockets_as_linux_does",
+        "a_memfd_mapped_by_another_job_is_not_shrunk",
+        "a_socket_queued_in_itself_is_collected",
+        "unixd_keeps_a_record_and_hands_its_claim_in_turn",
+        "a_connect_to_a_full_listener_waits_for_an_accept",
+        "a_shared_description_sent_into_its_own_queue_is_collected",
+        "large_messages_and_spawns_take_pools_only_per_batch",
+        "a_c_program_sets_close_on_exec_on_every_call_that_makes_a_descriptor",
+        "a_program_in_a_new_scope_has_a_run_of_its_own",
+        "a_job_in_the_default_confined_namespace_uses_the_sessions_run",
+        "a_reader_sees_the_end_when_an_exec_ed_writer_exits",
+        "a_listener_passed_to_a_worker_accepts",
+        "collector_is_not_starved",
+        "four_processes_accept_from_one_unix_listener",
+        "handles_never_received_are_closed",
+        "killing_a_fork_child_leaks_nothing",
+        "closing_the_channel_of_the_last_of_many_jobs_reaps_that_jobs_end",
+        "a_job_tree_of_thousands_is_made_and_freed",
+        "port_wait_sees_socket_data_and_object_wait_works_on_a_port",
+        "a_blocked_reader_wakes_when_data_arrives",
+        "an_unmap_held_off_by_a_replace_waits_and_succeeds",
+        "threads_created_but_not_run_when_the_process_ends",
+        "a_fault_on_a_range_being_replaced_waits_and_sees_the_new_mapping",
+        "a_memory_pressure_drop_holds_off_the_calls_that_would_race_it",
+        "a_map_into_a_range_being_replaced_waits_for_the_replace",
+        "a_forked_private_mapping_over_a_pagers_file_lets_it_go",
+        "memfsd_frees_an_unlinked_file_after_a_forked_private_mapping",
+        "memfsd_refuses_both_ends_of_one_channel",
+        "a_write_all_refused_for_quota_fails_at_once_with_one_call",
+        "a_stack_longer_than_a_slice_is_built_and_freed_in_slices",
+        "a_full_listener_holds_the_open",
+        "a_full_machine_drops_cache_before_refusing",
+        "a_file_is_mapped_only_with_may_wait",
+        "cat_of_an_image_file_sends_no_read_message",
+        "a_sealed_memfd_passed_to_a_child_cannot_be_changed_by_the_parent",
+        "unixd_parked_states_are_charged_to_the_maker_not_the_server",
+        "a_port_limit_keeps_n_running",
+        "memfsd_quotas_and_connection_limit",
+        "kernel_stack_slots_are_trimmed_when_idle",
+        "a_supply_from_a_swapped_source_waits_for_the_swap_read",
+        "a_supply_from_a_swapped_source_fails_with_the_swap_reads_failure",
+        "a_supply_from_a_swapped_source_ends_with_the_swap_areas_death",
+        "a_supply_from_a_swapped_source_ends_when_the_supplier_is_interrupted",
+        "a_supply_does_not_read_a_swapped_source_page_the_destination_has",
+        "a_swapped_page_needs_no_flag",
+        "a_swapped_out_strings_vmo_is_taken",
+    ];
+    // Shard `h` (11) is half of what shard `c` ran (the same gate: `kernel (smoke c)` was cut at its 10 minutes in two of its last three runs; 305 s of guest time in 32 tests, 13 of them
+    // here, by the runner's time). `a_fork_with_100000_handles_works` stays in `c`: it failed in `h`. The list is in `scripts/os_boot_test.py` too.
+    const SHARD_H: [&str; 13] = [
+        "launcher_gives_each_program_its_own_account_on_fsd",
+        "a_store_through_a_shared_mapping_reaches_the_disk",
+        "memfsd_survives_memory_pressure_from_quota_legal_clients",
+        "fsd_a_full_volume_is_no_space_and_the_space_comes_back",
+        "a_c_program_uses_eventfd_timerfd_and_signalfd",
+        "mappings_per_process_are_bounded",
+        "process_clone_handles_takes_windows_in_slices",
+        "a_replace_over_a_killed_unmappers_regions_takes_them_over",
+        "a_writer_is_measured_while_another_reads_uncached_data",
+        "a_holder_of_a_range_runs_at_its_waiters_priority",
+        "ten_thousand_threads_leak_nothing",
+        "a_thread_hog_cannot_exhaust_the_kernel",
+        "lifecycle_calls_take_no_global_lock",
+    ];
     /// The names of the Kernel tests, one per line (comments start with `#`); the harness reads the same file.
     const KERNEL_TESTS: &str = include_str!("../../ktests.txt");
     let in_b = |n: &str| {
@@ -79769,11 +79834,15 @@ pub fn app_main() -> i32 {
             && (in_b(name)
                 || SHARD_C.contains(name)
                 || SHARD_D.contains(name)
-                || SHARD_F.contains(name)))
+                || SHARD_F.contains(name)
+                || SHARD_G.contains(name)
+                || SHARD_H.contains(name)))
             || (shard == 2 && !in_b(name) && *name != PREREQ_OF_B)
             || (shard == 7 && !SHARD_C.contains(name) && *name != PREREQ_OF_B)
             || (shard == 8 && !SHARD_D.contains(name) && *name != PREREQ_OF_B)
             || (shard == 9 && !SHARD_F.contains(name) && *name != PREREQ_OF_B)
+            || (shard == 10 && !SHARD_G.contains(name) && *name != PREREQ_OF_B)
+            || (shard == 11 && !SHARD_H.contains(name) && *name != PREREQ_OF_B)
         {
             continue;
         }
