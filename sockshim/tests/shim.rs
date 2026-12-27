@@ -519,6 +519,7 @@ fn a_streams_watched_signals_are_neither_too_many_nor_too_few() {
         s::WRITABLE,
         s::PEER_CLOSED,
         s::WRITE_CLOSED,
+        s::WRITE_SHUT,
     ];
     let asks = [POLLIN, POLLOUT, POLLRDHUP];
     let sig_of = |set: usize| {
@@ -593,6 +594,7 @@ fn a_stream_with_something_to_report_is_told_by_a_binding_or_the_look() {
         s::WRITABLE,
         s::PEER_CLOSED,
         s::WRITE_CLOSED,
+        s::WRITE_SHUT,
     ];
     let mut seen_refused = false;
     for set in 0..1usize << bits.len() {
@@ -602,7 +604,7 @@ fn a_stream_with_something_to_report_is_told_by_a_binding_or_the_look() {
         if !physical(now) {
             continue;
         }
-        for want in [POLLIN, POLLOUT, POLLIN | POLLOUT, POLLRDHUP] {
+        for want in [0, POLLIN, POLLOUT, POLLIN | POLLOUT, POLLRDHUP] {
             for lo in 0..4 {
                 let local = Local {
                     shut_rd: lo & 1 != 0,

@@ -462,7 +462,13 @@ pub fn signals_to_watch(kind: Kind, want: i16, local: Local, now: u32) -> u32 {
 /// so a failed connect or a reset is ready with no rise to wait for. A registration told nothing by a binding (a level whose watched signals are all down, or
 /// none: `stream_signals_to_watch` leaves out what cannot change what is reported) is still told this by its look.
 pub fn stream_events_always(signals: u32, local: Local) -> i16 {
-    events(Kind::Stream, signals & proto::net::bits::LEVELS, local)
+    // (the shut halves never come down, and one that is up is not watched (`stream_signals_to_watch`): what they say is told here, SC3)
+    let linked = abi::signals::PEER_CLOSED | abi::signals::WRITE_CLOSED | abi::signals::WRITE_SHUT;
+    events(
+        Kind::Stream,
+        signals & (proto::net::bits::LEVELS | linked),
+        local,
+    )
 }
 
 /// `signals_to_watch` for a TCP stream, given the signals of its data socket now (SKT1): its answer depends on which of the stream's bits are up, so the
@@ -482,11 +488,25 @@ pub fn stream_signals_to_watch(want: i16, local: Local, now: u32) -> u32 {
         s::WRITE_SHUT,
     ];
     let all_kernel = kernel_bits.iter().fold(0, |m, b| m | b);
-    let up = now & LEVELS;
-    let base = reported(events(Kind::Stream, up, local), want);
+    // (SC3: the hangup of a stream is two levels together, the other side's write shut (WRITE_CLOSED, or PEER_CLOSED) and this end's (WRITE_SHUT), and each never comes down: the ones that
+    // are up are part of the baseline and are not watched (a level that is up fires at the bind, and the look that tells it is `stream_events_always`'s), and each that is missing is
+    // watched when its rising changes what is reported with the other up as well as with it as it is, whichever request `want` is: a hangup is reported for any)
+    let linked = s::PEER_CLOSED | s::WRITE_CLOSED | s::WRITE_SHUT;
+    let both = s::WRITE_CLOSED | s::WRITE_SHUT;
+    let up = (now & LEVELS) | (now & linked);
+    let shown = |bits: u32| reported(events(Kind::Stream, bits, local), want);
+    let base = shown(up);
     let mut mask = kernel_bits
         .into_iter()
-        .filter(|&bit| reported(events(Kind::Stream, up | bit, local), want) != base)
+        .filter(|&bit| {
+            if bit & linked == 0 {
+                shown(up | bit) != base
+            } else {
+                up & bit == 0
+                    && (shown(up | bit) != base
+                        || shown(up | both | bit) != shown(up | (both & !bit)))
+            }
+        })
         .fold(0, |m, bit| m | bit);
     for bit in [CONNECTED, CONNECT_FAILED, FIN, RESET] {
         if up & bit != 0 {

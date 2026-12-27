@@ -642,8 +642,10 @@ os-models-host-controls-rest:
 	@scripts/neg_control.sh 'fault-socket-dup-plain-retain was not caught by peek_dup_barrier' cargo test -p kcore --features fault-socket-dup-plain-retain --test peek_dup_barrier --target-dir target/neg-prefix
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-rights-on-abort was not caught by read_commit_concurrency' cargo test -p kcore --release --features fault-socket-rights-on-abort --test read_commit_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-rights-unbounded was not caught by read_commit_concurrency' cargo test -p kcore --release --features fault-socket-rights-unbounded --test read_commit_concurrency --target-dir target/neg-shuttle
-	# SC3's negative control: READ answers Ok and shuts nothing (the other end's write after the call is accepted)
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-shutdown-read-lazy was not caught by socket_shutdown_concurrency' cargo test -p kcore --release --features fault-socket-shutdown-read-lazy --test socket_shutdown_concurrency --target-dir target/neg-shuttle
+	# SC3's negative controls (hot_concurrency `shutdown_read_model`): READ answers Ok and shuts nothing; the peer's flag is set in a second take that settles nothing
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-shutdown-read-lazy was not caught by hot_concurrency control_socket_shutdown_read_lazy' cargo test -p kcore --release --features fault-socket-shutdown-read-lazy --test hot_concurrency --target-dir target/neg-shuttle -- --exact control_socket_shutdown_read_lazy
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-shutdown-read-second-take was not caught by hot_concurrency control_socket_shutdown_read_second_take_level' cargo test -p kcore --release --features fault-socket-shutdown-read-second-take --test hot_concurrency --target-dir target/neg-shuttle -- --exact control_socket_shutdown_read_second_take_level
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-shutdown-read-second-take was not caught by hot_concurrency control_socket_shutdown_read_second_take_edge' cargo test -p kcore --release --features fault-socket-shutdown-read-second-take --test hot_concurrency --target-dir target/neg-shuttle -- --exact control_socket_shutdown_read_second_take_edge
 	# OQ1's negative control: `RightsQ::bound` returns the read's whole size (a read goes on past a record's span and takes two records)
 	@scripts/neg_control.sh 'fault-rightsq-bound-max was not caught by sockrights_model' cargo test -p kcore --features fault-rightsq-bound-max --test sockrights_model --target-dir target/neg-prefix
 	@scripts/neg_control.sh 'fault-socket-rights-unbounded was not caught by socket_rights' cargo test -p ksys --features kcore/fault-socket-rights-unbounded --test socket_rights --target-dir target/neg-prefix
@@ -793,7 +795,6 @@ os-models-shuttle-runs:
 os-models-shuttle-runs-hot:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test fcache_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test read_commit_concurrency --target-dir target/shuttle
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test socket_shutdown_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test vmofamily_concurrency --test vmofam_locks_concurrency --test cow_sync_concurrency --target-dir target/shuttle
 	# OMM1: a pager's waiters under its lock (`pager_waitlist`: a page's waiters, a supply, a cancel and flushers; one write per page, no lost wake) and the
 	# dead-pager scan of the memory worker (`dead_pager_scan`: every pager whose reader died is found once)

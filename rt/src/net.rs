@@ -1168,6 +1168,11 @@ impl Stream {
         sys::socket_shutdown(self.sock, abi::socket_shutdown_how::READ);
     }
 
+    /// `shutdown` of the halves `how` names (`abi::socket_shutdown_how`: WRITE, READ or BOTH) in one call, so that a process killed between two halves cannot leave one done (SC3).
+    pub fn shutdown(&self, how: u64) {
+        sys::socket_shutdown(self.sock, how);
+    }
+
     /// `Abort`: reset the connection now. A call, answered at once with a status: when it returns `Ok` the reset is in force in the stack (the RESET bit and the RST segment follow in its pass; it is idempotent, so
     /// a connection already over answers `Ok` too). A stack that cannot be asked fails plainly, with nothing done.
     pub fn abort(&self) -> Result<(), NetError> {

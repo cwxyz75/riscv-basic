@@ -3,7 +3,7 @@
  * must print the same; the suite also holds the exit status to 0 (`a_c_program_shares_status_flags_between_processes`).
  *
  *   shareflags run                  a child sets and clears `O_NONBLOCK` on a pipe, a socketpair and an eventfd and the parent sees it, over `fork` and over `posix_spawn`;
-  *                                   a child's `shutdown(SHUT_RD)` ends the parent's blocked read; a read that finds bytes makes one system call (the OS's count)
+ *                                   a child's `shutdown(SHUT_RD)` ends the parent's blocked read; a read that finds bytes makes one system call (the OS's count)
  *   shareflags child <fd> <what>    (the program `run` starts: does `what` to `fd`: `set`, `clear` or `shut`) */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE

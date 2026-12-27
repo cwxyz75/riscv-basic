@@ -12,6 +12,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/epoll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -536,6 +537,134 @@ static void tcp_test(void) {
     close(l);
 }
 
+/* ---- shutdown of a TCP socket in each of its states, and the hangup (SC3, OD467) ---- */
+
+#define STATE_PORT 7421
+
+static int connected_pair(int port, int *client) {
+    int l = bound_to(SOCK_STREAM, port);
+    struct sockaddr_in sa = loopback(port);
+    int c = -1, s = -1;
+    if (l >= 0 && listen(l, 2) == 0) {
+        c = socket(AF_INET, SOCK_STREAM, 0);
+        if (connect(c, (struct sockaddr *)&sa, sizeof sa) == 0) s = accept(l, NULL, NULL);
+    }
+    close(l);
+    *client = c;
+    return s;
+}
+
+struct hangup {
+    int fd;
+};
+
+static void *shutter(void *arg) {
+    struct hangup *h = arg;
+    msleep(150);
+    shutdown(h->fd, SHUT_WR);
+    return NULL;
+}
+
+/* A hangup is both halves shut: the peer's FIN and one's own SHUT_WR. It is reported to a poll that asks for nothing and to an edge-triggered epoll that asked for input, however the halves
+ * came (the signals for the direction that rose are watched whatever was asked). */
+static void tcp_hangup_test(void) {
+    int c, s = connected_pair(STATE_PORT, &c);
+    CHECK(s >= 0 && c >= 0, "a connected pair for the hangup");
+    shutdown(s, SHUT_WR);
+    msleep(100);
+    struct hangup h = {c};
+    pthread_t t;
+    pthread_create(&t, NULL, shutter, &h);
+    struct pollfd pf = {c, 0, 0};
+    int n = poll(&pf, 1, 3000);
+    CHECK(n == 1 && (pf.revents & POLLHUP), "poll with no events asked is told the hangup when the second half is shut");
+    pthread_join(t, NULL);
+    close(c);
+    close(s);
+
+    s = connected_pair(STATE_PORT, &c);
+    CHECK(s >= 0 && c >= 0, "a second connected pair");
+    int ep = epoll_create1(0);
+    struct epoll_event ev = {.events = EPOLLIN | EPOLLET, .data.fd = c};
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, c, &ev) == 0, "an edge-triggered epoll set asking for input");
+    shutdown(s, SHUT_WR);
+    struct epoll_event out;
+    CHECK(epoll_wait(ep, &out, 1, 3000) == 1 && (out.events & EPOLLIN), "the peer's FIN is an edge of input");
+    CHECK(epoll_wait(ep, &out, 1, 0) == 0, "and is told once");
+    CHECK(shutdown(c, SHUT_WR) == 0, "the client's own shutdown(SHUT_WR) after the FIN");
+    CHECK(epoll_wait(ep, &out, 1, 3000) == 1 && (out.events & EPOLLHUP), "is the edge of the hangup, though input was all that was asked for");
+    close(ep);
+    close(c);
+    close(s);
+}
+
+/* shutdown in each state of a TCP socket, as Linux answers it: an unconnected socket is ENOTCONN; a listener's write half is nothing (0), its read half ends the listening (0, and a connect is
+ * refused); a connect under way is abandoned (0, the first time, whichever half), then the socket is unconnected; a connected socket's halves are 0, and a write of no bytes after SHUT_WR is EPIPE
+ * as one of bytes is. */
+static void tcp_shutdown_states_test(void) {
+    int u = socket(AF_INET, SOCK_STREAM, 0);
+    errno = 0;
+    CHECK(shutdown(u, SHUT_RD) < 0 && errno == ENOTCONN, "shutdown(SHUT_RD) of an unconnected TCP socket is ENOTCONN");
+    errno = 0;
+    CHECK(shutdown(u, SHUT_WR) < 0 && errno == ENOTCONN, "and SHUT_WR");
+    errno = 0;
+    CHECK(shutdown(u, SHUT_RDWR) < 0 && errno == ENOTCONN, "and SHUT_RDWR");
+    close(u);
+
+    int l = bound_to(SOCK_STREAM, STATE_PORT + 1);
+    struct sockaddr_in la = loopback(STATE_PORT + 1);
+    CHECK(l >= 0 && listen(l, 4) == 0, "a listener");
+    CHECK(shutdown(l, SHUT_WR) == 0, "shutdown(SHUT_WR) of a listener is 0");
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(connect(c, (struct sockaddr *)&la, sizeof la) == 0, "and it still listens");
+    close(c);
+    CHECK(shutdown(l, SHUT_RD) == 0, "shutdown(SHUT_RD) of a listener is 0");
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    errno = 0;
+    CHECK(connect(c, (struct sockaddr *)&la, sizeof la) < 0 && errno == ECONNREFUSED, "and ends the listening: a connect is refused");
+    close(c);
+    close(l);
+
+    /* a connect under way (the listener's queue is full, so the second SYN waits) is abandoned by the first shutdown, whichever half, and the socket is then unconnected */
+    int bl = bound_to(SOCK_STREAM, STATE_PORT + 3);
+    struct sockaddr_in ba = loopback(STATE_PORT + 3);
+    CHECK(bl >= 0 && listen(bl, 0) == 0, "a listener with no backlog");
+    int c1 = socket(AF_INET, SOCK_STREAM, 0), c2 = socket(AF_INET, SOCK_STREAM, 0), c3 = socket(AF_INET, SOCK_STREAM, 0);
+    fcntl(c1, F_SETFL, O_NONBLOCK);
+    fcntl(c2, F_SETFL, O_NONBLOCK);
+    fcntl(c3, F_SETFL, O_NONBLOCK);
+    connect(c1, (struct sockaddr *)&ba, sizeof ba);
+    msleep(100);
+    connect(c2, (struct sockaddr *)&ba, sizeof ba);
+    connect(c3, (struct sockaddr *)&ba, sizeof ba);
+    msleep(100);
+    CHECK(shutdown(c3, SHUT_RD) == 0, "shutdown(SHUT_RD) of a socket whose connect is under way is 0");
+    errno = 0;
+    CHECK(shutdown(c3, SHUT_WR) < 0 && errno == ENOTCONN, "and the socket is then unconnected: ENOTCONN");
+    CHECK(shutdown(c2, SHUT_RDWR) == 0, "SHUT_RDWR of another connect under way is 0");
+    close(c1);
+    close(c2);
+    close(c3);
+    close(bl);
+
+    int s, k;
+    s = connected_pair(STATE_PORT + 2, &k);
+    CHECK(shutdown(k, SHUT_WR) == 0, "shutdown(SHUT_WR) of a connected socket");
+    errno = 0;
+    CHECK(write(k, "x", 0) < 0 && errno == EPIPE, "a write of no bytes after it is EPIPE, as a write of one is");
+    errno = 0;
+    CHECK(send(k, "x", 1, MSG_NOSIGNAL) < 0 && errno == EPIPE, "a write of one byte is EPIPE");
+    close(k);
+    close(s);
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "a socketpair for the same");
+    shutdown(sv[0], SHUT_WR);
+    errno = 0;
+    CHECK(write(sv[0], "x", 0) < 0 && errno == EPIPE, "a write of no bytes after SHUT_WR is EPIPE on a socketpair too");
+    close(sv[0]);
+    close(sv[1]);
+}
+
 /* ---- SO_RCVBUF: a receiver that asked for a large buffer holds more than 64 KiB it has not read ---- */
 
 #define SEND_LIMIT 600000
@@ -620,6 +749,8 @@ int msgs_test(int argc, char **argv) {
     shut_rd_drain_test();
     datagram_test();
     tcp_test();
+    tcp_hangup_test();
+    tcp_shutdown_states_test();
     printf(failures ? "FAILED: %d\n" : "all ok\n", failures);
     return failures ? 1 : 0;
 }

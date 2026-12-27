@@ -2397,7 +2397,7 @@ impl Netd {
                         moved = true;
                     }
                     _ => {
-                        // the client closed its socket end: nobody will read: reset
+                        // (the kernel answers BAD_STATE before PEER_CLOSED, so the case above is a shut end and this one is the client's closed end, or any other refusal) the client closed its socket end: nobody will read: reset
                         self.net.tcp_abort(id);
                         moved = true;
                         break;

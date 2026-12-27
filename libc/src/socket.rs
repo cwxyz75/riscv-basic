@@ -1414,7 +1414,13 @@ pub fn sock_sendv(
                 return failn(e);
             }
             if total == 0 {
-                return 0;
+                // (a write of no bytes asks the kernel once: a shut write side (SC3) or a gone peer is EPIPE for it too, as on Linux)
+                return match rt::sys::socket_write(st.socket(), [].as_ptr(), 0).status() {
+                    Some(
+                        rt::abi::status::Status::PeerClosed | rt::abi::status::Status::BadState,
+                    ) => failn(EPIPE),
+                    _ => 0,
+                };
             }
             // the errno of a write that failed: a reset is ECONNRESET, a stack that closed after a clean end EPIPE
             let errno_of = |e: NetError| match e {
@@ -1762,15 +1768,22 @@ pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
     if !(0..=2).contains(&how) {
         return fail(EINVAL);
     }
-    match sock.endpoint().as_deref() {
-        // (SC3, OD467: a TCP stream's shut halves are the kernel socket's: SHUT_RD shuts the stack's write side, SHUT_WR ours, in one call, whichever holder makes it, and the stack discards
-        // what arrives after SHUT_RD and keeps the connection)
+    let ep = sock.endpoint();
+    match ep.as_deref() {
+        // (SC3, OD467: a TCP stream's shut halves are the kernel socket's: SHUT_RD shuts the stack's write side, SHUT_WR ours, in one call (SHUT_RDWR too: a kill between two calls would leave
+        // one half done), whichever holder makes it, and the stack discards what arrives after SHUT_RD and keeps the connection)
         Some(Ep::Stream(st)) if st.link() == Link::Up => {
-            if how == 0 || how == 2 {
-                st.shutdown_read();
-            }
-            if how >= 1 {
-                st.shutdown_write();
+            st.shutdown(match how {
+                0 => rt::abi::socket_shutdown_how::READ,
+                1 => rt::abi::socket_shutdown_how::WRITE,
+                _ => rt::abi::socket_shutdown_how::BOTH,
+            });
+        }
+        // (a connect under way: Linux disconnects it, and says 0, whichever half is named; the socket is as it was before the connect)
+        Some(Ep::Stream(st)) if st.link() == Link::Connecting => {
+            let _ctl = sock.ctl.lock();
+            if let Some(ep) = &ep {
+                sock.give_up_connect(ep);
             }
         }
         Some(Ep::Udp(_)) => {
@@ -1782,10 +1795,14 @@ pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
             }
             sock.changed();
         }
-        // (a listener's read half: no connection is read from it)
-        Some(Ep::Listener(_)) if how == 0 => {
-            sock.flags.set(SHUT_RD, true);
-            sock.changed();
+        // (a listener: its write half is nothing, 0, as on Linux; its read half ends the listening (the socket is closed, a connect to the port is refused), and the socket is as one that
+        // is bound and not listening)
+        Some(Ep::Listener(_)) if how == 1 => {}
+        Some(Ep::Listener(_)) => {
+            let _ctl = sock.ctl.lock();
+            if let Some(ep) = &ep {
+                sock.give_up_connect(ep);
+            }
         }
         // (a datagram socket with no endpoint yet: its read half, as it was)
         None if !sock.stream && how == 0 => {

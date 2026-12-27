@@ -841,6 +841,13 @@ pub fn stream_writev_rights(
         }
         Err(32)
     };
+    // (a write of no bytes asks the kernel once: a shut write side or a gone peer is EPIPE for it too, as on Linux (SC3), and a live socket is 0)
+    if total == 0 {
+        return match sys::socket_write(h, [].as_ptr(), 0).status() {
+            Some(Status::PeerClosed | Status::BadState) => broken(nosignal),
+            _ => Ok(0),
+        };
+    }
     let deadline = gate.snd_deadline();
     let mut done = 0;
     while done < total {

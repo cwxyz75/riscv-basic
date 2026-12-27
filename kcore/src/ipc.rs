@@ -6524,7 +6524,10 @@ pub(crate) fn socket_shutdown_in(
             }
         }
         // (the negative control `fault-socket-shutdown-read-lazy`: READ answers Ok and shuts nothing, so the other end's write after the call is accepted)
-        if how & how_bits::READ != 0 && !cfg!(feature = "fault-socket-shutdown-read-lazy") {
+        if how & how_bits::READ != 0
+            && !cfg!(feature = "fault-socket-shutdown-read-lazy")
+            && !cfg!(feature = "fault-socket-shutdown-read-second-take")
+        {
             if let Some(KObj::Socket(p)) = p.and_then(|p| p.obj.as_mut()) {
                 p.shut = true;
             }
@@ -6536,6 +6539,21 @@ pub(crate) fn socket_shutdown_in(
             arrived: None,
         }
     });
+    // (the negative control `fault-socket-shutdown-read-second-take`: the peer's flag is set in a second take that settles nothing, so the call returns with the peer's word and
+    // its bindings as they were, and a waiter on WRITE_SHUT is not told)
+    if cfg!(feature = "fault-socket-shutdown-read-second-take") && how & how_bits::READ != 0 {
+        reg.with_pair_settled(r.id, peer, |_, _, p| {
+            if let Some(KObj::Socket(p)) = p.and_then(|p| p.obj.as_mut()) {
+                p.shut = true;
+            }
+            Settled {
+                out: (),
+                changed: false,
+                asserted: 0,
+                arrived: None,
+            }
+        });
+    }
     Ok(())
 }
 

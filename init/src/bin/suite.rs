@@ -33713,6 +33713,14 @@ fn socket_end_of_stream() -> Outcome {
 fn socket_shutdown_read_half() -> Outcome {
     let (a, b) = socket()?;
     let mut buf = [0u8; 8];
+    // a waiter on b's write side (what a writer that waits for room waits for: WRITE_SHUT with WRITABLE) is woken by a's READ: a port bound on b
+    let port = ok(sys::port_create(), "port_create")?.a1 as u64;
+    ok(sys::port_bind(port, b, sig::WRITE_SHUT, 5), "port_bind")?;
+    ensure_eq!(
+        st(sys::port_wait(port, 0)),
+        Some(S::TimedOut),
+        "nothing is shut: the binding says nothing"
+    );
     ensure_eq!(
         st(sys::socket_write(b, b"abc".as_ptr(), 3)),
         Some(S::Ok),
@@ -33732,6 +33740,16 @@ fn socket_shutdown_read_half() -> Outcome {
         st(sys::socket_shutdown(a, abi::socket_shutdown_how::READ)),
         Some(S::Ok),
         "and again: idempotent"
+    );
+    let w = sys::port_wait(port, sys::clock_get() + 2000);
+    ensure_eq!(
+        st(w),
+        Some(S::Ok),
+        "a's READ woke the waiter on b's WRITE_SHUT"
+    );
+    ensure!(
+        w.a1 != 0 || sys::object_signals(b).a1 as u32 & sig::WRITE_SHUT != 0,
+        "and b says why"
     );
     ensure_eq!(
         st(sys::socket_write(b, b"x".as_ptr(), 1)),
@@ -33775,6 +33793,7 @@ fn socket_shutdown_read_half() -> Outcome {
         (0, 4, &b"back"[..]),
         "b reads them"
     );
+    sys::handle_close(port);
     sys::handle_close(a);
     sys::handle_close(b);
     Ok(())
