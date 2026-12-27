@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <setjmp.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -782,6 +783,49 @@ static int fouraccept(void) {
 
 /* `ctest unix afterfork` (D31, D33): what one holder of a description does after `fork` is seen by the other. The description is the one open file description both processes hold, as on Linux
  * (the host's program is checked against a Linux host). Every wait is bounded, so that a failure is a failed check. */
+#ifdef STANDALONE
+static unsigned long wakes_stub;
+static long detaches_stub;
+static unsigned long __os_unix_name_wakes(void) { return wakes_stub; }
+static int __os_unix_detach(int fd) {
+    (void)fd;
+    detaches_stub++;
+    wakes_stub++; /* (the host: a receive that waits for a name has no record to lose; the check is the OS's) */
+    return 0;
+}
+#else
+unsigned long __os_unix_name_wakes(void); /* (how often a receive that waits for a name came out of its wait) */
+int __os_unix_detach(int fd);             /* (end the description's record, as a service that failed does) */
+#endif
+
+#ifdef STANDALONE
+static void __os_unix_fail_looks(int on) { (void)on; }
+static int __os_unix_test_record(int fd) { (void)fd; return 0; }
+static void __os_unix_test_record_gone(void) { wakes_stub++; /* (the host has no record: the check is the OS's) */ }
+#else
+void __os_unix_fail_looks(int on);    /* (while on, every look at a record fails with ENOMEM) */
+int __os_unix_test_record(int fd);    /* (give the description a record whose server end the test holds) */
+void __os_unix_test_record_gone(void); /* (close that end: the server died) */
+#endif
+
+#ifdef STANDALONE
+static long __os_unix_retired_records(int fd) {
+    (void)fd;
+    return detaches_stub; /* (the host has no record: one retired for each detach, which is what the OS keeps) */
+}
+#else
+long __os_unix_retired_records(int fd); /* (the record handles the description keeps after detaches: one for each) */
+#endif
+
+#ifdef STANDALONE
+static long __os_unix_record_queue(int fd) {
+    (void)fd;
+    return 0; /* (the host has no record) */
+}
+#else
+long __os_unix_record_queue(int fd); /* (the messages the description's record channel holds: -1 for none) */
+#endif
+
 static int child_done(pid_t kid) {
     int st = 0;
     int ok = waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 0;
@@ -908,6 +952,480 @@ static void dgram_connected_by_the_child(void) {
     close(s);
     close(r);
     unlink_leaf("u_af5.sock");
+}
+
+/* OQ7 (review of #1537, finding 3): a receive that waits for a name is ended by the record's going, not only by a bind. A datagram socket both hold (so it has a record) is received on by
+   a thread that waits for a name; the record is detached (what a service that failed a call does), and the waiter must come out of its wait (to look again and bind again: it finds no name
+   and waits on), however many times the record came or went before. Then a bind (with no record, a bind of this description alone) ends it, with the datagram sent to the name. */
+static int wait_s;
+static void *name_waiter(void *arg) {
+    char b[4];
+    long n = recv(wait_s, b, sizeof b, 0);
+    return (void *)(n == 2 && memcmp(b, "go", 2) == 0 ? 1L : 0L);
+}
+
+static void detach_wakes_a_receive_that_waits_for_a_name(void) {
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0), up[2];
+    struct timeval tv = {20, 0};
+    CHECK(setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0 && pipe(up) == 0, "a datagram socket, not bound, with a bounded receive");
+    pid_t kid = fork();
+    if (kid == 0) _exit(read(up[0], &tv, 1) == 1 ? 0 : 2); /* (the record is made as the socket crosses, and the child holds it) */
+    wait_s = s;
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, name_waiter, NULL) == 0, "a thread receives on it");
+    struct pollfd none = {-1, 0, 0};
+    poll(&none, 0, 300); /* (the waiter waits by now) */
+    unsigned long before = __os_unix_name_wakes();
+    CHECK(__os_unix_detach(s) == 0, "the record is detached");
+    int woke = 0;
+    for (int i = 0; i < 200 && !woke; i++) {
+        woke = __os_unix_name_wakes() > before;
+        if (!woke) poll(&none, 0, 10);
+    }
+    CHECK(woke, "the waiter came out of its wait when the record went");
+    struct sockaddr_un a;
+    socklen_t n = path_addr(&a, "u_af8.sock");
+    CHECK(bind(s, (struct sockaddr *)&a, n) == 0, "a bind of the description with no record");
+    int c = socket(AF_UNIX, SOCK_DGRAM, 0);
+    CHECK(sendto(c, "go", 2, 0, (struct sockaddr *)&a, n) == 2, "a datagram is sent to the name");
+    void *r = NULL;
+    CHECK(pthread_join(t, &r) == 0 && r == (void *)1L, "and the waiter gets it");
+    CHECK(write(up[1], "x", 1) == 1 && child_done(kid), "the child ends well");
+    close(c);
+    close(s);
+    unlink_leaf("u_af8.sock");
+    close(up[0]);
+    close(up[1]);
+}
+
+/* OQ7 (review of #1537, findings 1 and 2). (2) A receive that waits for a name hears the end of the record's server: a record of the test's own (the test holds the server's end),
+   a thread that waits on it, the server's end closed: the waiter must come out of its wait (a server that died after parking a commit and before flipping the change bit leaves
+   PEER_CLOSED alone to say so). (1) A receive whose look at the record fails (the handle table is full, here made to happen) fails with that error and does not sleep: the packet that
+   woke it is taken. */
+static void server_end_gone_wakes_a_receive_that_waits_for_a_name(void) {
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0);
+    struct timeval tv = {20, 0};
+    CHECK(setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0 && __os_unix_test_record(s) == 0, "a datagram socket with a record of the test's own, and a bounded receive");
+    wait_s = s;
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, name_waiter, NULL) == 0, "a thread receives on it");
+    struct pollfd none = {-1, 0, 0};
+    poll(&none, 0, 300);
+    unsigned long before = __os_unix_name_wakes();
+    __os_unix_test_record_gone();
+    int woke = 0;
+    for (int i = 0; i < 200 && !woke; i++) {
+        woke = __os_unix_name_wakes() > before;
+        if (!woke) poll(&none, 0, 10);
+    }
+    CHECK(woke, "the waiter came out of its wait when the server's end went");
+    CHECK(__os_unix_detach(s) == 0, "the record is let go");
+    struct sockaddr_un a;
+    socklen_t n = path_addr(&a, "u_af9.sock");
+    CHECK(bind(s, (struct sockaddr *)&a, n) == 0, "a bind of the description with no record");
+    int c = socket(AF_UNIX, SOCK_DGRAM, 0);
+    CHECK(sendto(c, "go", 2, 0, (struct sockaddr *)&a, n) == 2, "a datagram is sent to the name");
+    void *r = NULL;
+    CHECK(pthread_join(t, &r) == 0 && r == (void *)1L, "and the waiter gets it");
+    close(c);
+    close(s);
+    unlink_leaf("u_af9.sock");
+}
+
+static void *name_waiter_errno(void *arg) {
+    char b[4];
+    errno = 0;
+    long n = recv(wait_s, b, sizeof b, 0);
+    return (void *)(long)(n < 0 ? errno : -1);
+}
+
+static void a_failed_look_fails_a_receive_that_waits_for_a_name(void) {
+#ifndef STANDALONE
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0), up[2], down[2];
+    struct timeval tv = {20, 0};
+    CHECK(setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0 && pipe(up) == 0 && pipe(down) == 0, "a datagram socket, not bound, with a bounded receive");
+    pid_t kid = fork();
+    if (kid == 0) {
+        char b;
+        struct sockaddr_un a;
+        socklen_t n = path_addr(&a, "u_af10.sock");
+        if (read(up[0], &b, 1) != 1 || bind(s, (struct sockaddr *)&a, n) != 0) _exit(2);
+        _exit(read(down[0], &b, 1) == 1 ? 0 : 3);
+    }
+    wait_s = s;
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, name_waiter_errno, NULL) == 0, "a thread receives on it");
+    struct pollfd none = {-1, 0, 0};
+    poll(&none, 0, 300);
+    __os_unix_fail_looks(1);
+    CHECK(write(up[1], "b", 1) == 1, "the child binds it (a commit that wakes the waiter)");
+    void *r = NULL;
+    CHECK(pthread_join(t, &r) == 0 && (long)r == ENOMEM, "the receive fails with the look's error and does not sleep");
+    __os_unix_fail_looks(0);
+    CHECK(write(down[1], "d", 1) == 1 && child_done(kid), "the child ends well");
+    close(s);
+    unlink_leaf("u_af10.sock");
+#endif
+}
+
+
+/* OQ7 (review of #1537, the sleep port): a wait that is not a `poll` (a receive that waits for a name, an eventfd write that waits for room) sleeps on a port of its own, which holds
+   nothing of `poll`'s registrations. (a) A `poll` that registered a writable descriptor does not make the waits that follow spin (a level packet of the registration, taken and
+   not slept on); (b) a registration of a shared socket keeps its edges through such a wait (the packet of a holder's commit is not thrown away); (c) a handler that runs in an eventfd
+   write's sleep and waits for a name of its own does not take the outer wait's binding; (d) a `siglongjmp` out of a name wait leaves nothing that makes a later `poll` spin;
+   (e) a `fork` from a handler in a name wait: the child does not crash, and the parent's wait goes on. Every wait has an end of its own (a `fork` is refused in a process with a second thread, so there is no watchdog thread: the suite's own deadline ends a hang). */
+#ifndef STANDALONE
+#include <sys/eventfd.h>
+static unsigned long long calls_now(void) { return __os_syscall_count(); }
+
+static int drain_fd;
+static void *drain_later(void *arg) {
+    struct pollfd none = {-1, 0, 0};
+    long ms = (long)arg;
+    poll(&none, 0, (int)ms);
+    unsigned long long v;
+    (void)!read(drain_fd, &v, sizeof v);
+    return NULL;
+}
+
+static long elapsed_ms(struct timeval *from) {
+    struct timeval now;
+    gettimeofday(&now, NULL);
+    return (now.tv_sec - from->tv_sec) * 1000 + (now.tv_usec - from->tv_usec) / 1000;
+}
+
+static void a_wait_does_not_share_a_port_with_poll(void) {
+    struct timeval t0;
+    struct pollfd none = {-1, 0, 0};
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0), p[2];
+    struct timeval tv = {0, 600000};
+    CHECK(setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0 && pipe(p) == 0, "a datagram socket with a short receive timeout, and a pipe");
+    /* (a) a registration that stays on the thread's set, writable all the time */
+    struct pollfd w = {p[1], POLLOUT, 0};
+    CHECK(poll(&w, 1, 0) == 1 && (w.revents & POLLOUT), "a poll of a writable pipe end registers it");
+    char b[4];
+    unsigned long long c0 = calls_now();
+    gettimeofday(&t0, NULL);
+    CHECK(recv(s, b, sizeof b, 0) < 0 && errno == EAGAIN, "a receive that waits for a name times out");
+    long took = elapsed_ms(&t0);
+    unsigned long long used = calls_now() - c0;
+    int slept = took >= 500 && used < 300;
+    CHECK(slept, "and it slept (few system calls) while the registration stood");
+    if (!slept) { /* (the eventfd wait below has no deadline: on a port that spins it would not end) */
+        close(s);
+        close(p[0]);
+        close(p[1]);
+        return;
+    }
+    /* an eventfd write that waits for room, drained later */
+    int efd = eventfd(0, 0);
+    unsigned long long full = 0xfffffffffffffffeULL, one = 1;
+    CHECK(efd >= 0 && write(efd, &full, sizeof full) == sizeof full, "an eventfd that is full");
+    drain_fd = efd;
+    pthread_t d;
+    CHECK(pthread_create(&d, NULL, drain_later, (void *)600L) == 0, "a thread that reads it in 600 ms");
+    c0 = calls_now();
+    gettimeofday(&t0, NULL);
+    CHECK(write(efd, &one, sizeof one) == sizeof one, "a write that waits for room is let through by the read");
+    took = elapsed_ms(&t0);
+    used = calls_now() - c0;
+    CHECK(took >= 400 && used < 300, "and slept while the registration stood");
+    pthread_join(d, NULL);
+    CHECK(poll(&w, 1, 0) == 1, "the registration still reports");
+    close(efd);
+    close(s);
+    close(p[0]);
+    close(p[1]);
+    (void)none;
+}
+
+static void a_registration_of_a_shared_socket_keeps_its_edges_through_another_wait(void) {
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0), up[2], dn[2];
+    CHECK(pipe(up) == 0 && pipe(dn) == 0, "a datagram socket, and two pipes");
+    pid_t kid = fork();
+    if (kid == 0) {
+        char x;
+        struct sockaddr_un a;
+        socklen_t n = path_addr(&a, "u_af11.sock");
+        if (read(up[0], &x, 1) != 1 || bind(s, (struct sockaddr *)&a, n) != 0 || write(dn[1], "b", 1) != 1) _exit(2);
+        _exit(read(up[0], &x, 1) == 1 ? 0 : 3);
+    }
+    struct pollfd r = {s, POLLIN, 0};
+    CHECK(poll(&r, 1, 0) == 0, "a poll of the socket registers it: nothing to read");
+    int efd = eventfd(0, 0);
+    unsigned long long full = 0xfffffffffffffffeULL, one = 1;
+    CHECK(efd >= 0 && write(efd, &full, sizeof full) == sizeof full, "an eventfd that is full");
+    drain_fd = efd;
+    pthread_t d;
+    CHECK(pthread_create(&d, NULL, drain_later, (void *)2500L) == 0, "a thread that reads it in 2.5 s (long after the other holder has bound)");
+    CHECK(write(up[1], "g", 1) == 1, "the other holder is told to bind (a commit) while this one blocks");
+    CHECK(write(efd, &one, sizeof one) == sizeof one, "a write that waits for room");
+    pthread_join(d, NULL);
+    CHECK(told(dn[0], 'b'), "the other holder has bound the socket");
+    int c = socket(AF_UNIX, SOCK_DGRAM, 0);
+    struct sockaddr_un a;
+    socklen_t n = path_addr(&a, "u_af11.sock");
+    CHECK(sendto(c, "zz", 2, 0, (struct sockaddr *)&a, n) == 2, "a datagram is sent to its name");
+    r.revents = 0;
+    CHECK(poll(&r, 1, 3000) == 1 && (r.revents & POLLIN), "the poll reports it: the registration did not lose the change");
+    CHECK(write(up[1], "e", 1) == 1 && child_done(kid), "the other holder ends well");
+    close(c);
+    close(efd);
+    close(s);
+    unlink_leaf("u_af11.sock");
+}
+
+static volatile int nested_runs, nested_done;
+static int nested_s;
+static jmp_buf nested_jb;
+static void nested_handler(int sig) {
+    char b[2];
+    (void)sig;
+    if (++nested_runs > 1) {
+        /* the guard: the outer wait was not woken by the read (a lost wake), so the test fails here and not at the suite's deadline */
+        longjmp(nested_jb, 1);
+    }
+    errno = 0;
+    long n = recv(nested_s, b, sizeof b, 0);
+    nested_done = (n < 0 && errno == EAGAIN) ? 1 : -1;
+    alarm(5);
+}
+
+/* (c) One thread only (a signal's mask and alarm are the process's, so a second thread could run the handler and the outer wait would never be disturbed): the reader is a forked
+   child, which shares the eventfd's counter. */
+static void a_nested_wait_in_a_handler_does_not_take_the_outer_wait(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = nested_handler;
+    sa.sa_flags = SA_RESTART;
+    CHECK(sigaction(SIGALRM, &sa, NULL) == 0, "a handler that restarts");
+    nested_s = socket(AF_UNIX, SOCK_DGRAM, 0);
+    struct timeval tv = {0, 200000};
+    CHECK(setsockopt(nested_s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0, "a socket whose receive times out, for the handler");
+    int efd = eventfd(0, 0);
+    unsigned long long full = 0xfffffffffffffffeULL, one = 1, v;
+    CHECK(efd >= 0 && write(efd, &full, sizeof full) == sizeof full, "an eventfd that is full");
+    pid_t kid = fork();
+    if (kid == 0) {
+        struct pollfd none = {-1, 0, 0};
+        poll(&none, 0, 3000);
+        _exit(read(efd, &v, sizeof v) == sizeof v ? 0 : 2);
+    }
+    CHECK(kid > 0, "a child that reads it in 3 s (the alarm is at 1 s)");
+    int woke = 0;
+    nested_runs = 0;
+    nested_done = 0;
+    if (setjmp(nested_jb) == 0) {
+        alarm(1);
+        woke = write(efd, &one, sizeof one) == sizeof one;
+    }
+    alarm(0);
+    sigset_t unblock;
+    sigemptyset(&unblock);
+    sigaddset(&unblock, SIGALRM);
+    sigprocmask(SIG_UNBLOCK, &unblock, NULL);
+    CHECK(nested_done == 1, "the handler's own wait ended by its timeout");
+    CHECK(woke, "a write that waits for room, and a handler that waited for a name in its sleep, is let through by the later read (the guard did not fire)");
+    CHECK(child_done(kid), "the reader ends well");
+    signal(SIGALRM, SIG_DFL);
+    close(efd);
+    close(nested_s);
+}
+
+static jmp_buf out_buf;
+static void out_handler(int sig) {
+    (void)sig;
+    longjmp(out_buf, 1);
+}
+
+static void a_longjmp_out_of_a_name_wait_leaves_nothing_that_spins_a_poll(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = out_handler;
+    CHECK(sigaction(SIGALRM, &sa, NULL) == 0, "a handler that leaves by longjmp");
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0), p[2];
+    CHECK(pipe(p) == 0, "a datagram socket, and a pipe");
+    char b[2];
+    if (setjmp(out_buf) == 0) {
+        alarm(1);
+        (void)!recv(s, b, sizeof b, 0);
+        CHECK(0, "the receive that waits for a name was left");
+    } else {
+        CHECK(1, "the receive that waits for a name was left by the longjmp");
+    }
+    /* (a handler that is left by `longjmp` leaves its signal blocked, as `setjmp` does not keep the mask) */
+    sigset_t unblock;
+    sigemptyset(&unblock);
+    sigaddset(&unblock, SIGALRM);
+    sigprocmask(SIG_UNBLOCK, &unblock, NULL);
+    /* the wait's slots stay bound if the port was shared with `poll`: raise their levels now (another holder binds the socket: the BOUND bit and the MOVED edge), and a `poll` that spins on a
+       packet that no registration owns shows it. (`poll` also unbinds a stray slot key it finds, so this guards the two defences together: a mutation must take away both the sleep port
+       and that unbind.) A `shutdown` would not do: it is a no-op on a socket that is not connected. */
+    pid_t binder = fork();
+    if (binder == 0) {
+        struct sockaddr_un a;
+        socklen_t al = path_addr(&a, "u_af14.sock");
+        _exit(bind(s, (struct sockaddr *)&a, al) == 0 ? 0 : 2);
+    }
+    CHECK(binder > 0 && child_done(binder), "another holder binds the socket (the levels the left wait bound are up)");
+    unlink_leaf("u_af14.sock");
+    struct pollfd r = {p[0], POLLIN, 0};
+    struct timeval t0;
+    unsigned long long c0 = calls_now();
+    gettimeofday(&t0, NULL);
+    CHECK(poll(&r, 1, 400) == 0, "a poll of a pipe with nothing in it times out");
+    long took = elapsed_ms(&t0);
+    unsigned long long used = calls_now() - c0;
+    CHECK(took >= 350 && took < 2000 && used < 300, "at its deadline, asleep (few system calls)");
+    /* a socket may wait again */
+    int s2 = socket(AF_UNIX, SOCK_DGRAM, 0);
+    struct timeval tv = {0, 200000};
+    CHECK(setsockopt(s2, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0 && recv(s2, b, sizeof b, 0) < 0 && errno == EAGAIN, "and a receive that waits for a name works again");
+    signal(SIGALRM, SIG_DFL);
+    close(s);
+    close(s2);
+    close(p[0]);
+    close(p[1]);
+}
+
+static volatile pid_t forked_kid;
+static volatile int in_child;
+static volatile int fork_runs;
+static jmp_buf fork_jb;
+static void fork_handler(int sig) {
+    (void)sig;
+    if (++fork_runs > 1) longjmp(fork_jb, 1); /* the guard (set below): a wait that did not end fails here, in bounded time */
+    pid_t k = fork();
+    if (k == 0) in_child = 1;
+    else forked_kid = k;
+    alarm(8);
+}
+
+/* (e) A `fork` from a handler during a name wait. A socket with a receive timeout answers a handler with EINTR whatever `SA_RESTART` says (as on Linux): the parent's and the child's
+   receive are both EINTR, strictly (a child that went on waiting silently, or used the freed set, shows here). Without a timeout and with `SA_RESTART` the wait goes on: a helper
+   binds the shared socket later and sends it two datagrams, and the parent's receive and the child's (on the set it made for itself) each get one. (On the code before the sleep
+   port the first case failed by luck, by a bad handle in the child; the point is that nothing of the old set is used after the fork.) */
+static void fork_from_a_handler_in_a_name_wait(int flags, int timed) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = fork_handler;
+    sa.sa_flags = flags;
+    forked_kid = 0;
+    in_child = 0;
+    CHECK(sigaction(SIGALRM, &sa, NULL) == 0, "a handler that forks");
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0);
+    struct timeval tv = {5, 0};
+    CHECK(!timed || setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0, "a datagram socket, not bound");
+    pid_t helper = -1;
+    if (!timed) {
+        CHECK(s >= 0 && (helper = fork()) >= 0, "a helper that will bind the socket and send it two datagrams");
+        if (helper == 0) {
+            struct pollfd none = {-1, 0, 0};
+            poll(&none, 0, 2500);
+            int c = socket(AF_UNIX, SOCK_DGRAM, 0);
+            struct sockaddr_un a;
+            socklen_t al = path_addr(&a, "u_af13.sock");
+            if (bind(s, (struct sockaddr *)&a, al) != 0) _exit(2);
+            if (sendto(c, "zz", 2, 0, (struct sockaddr *)&a, al) != 2 || sendto(c, "zz", 2, 0, (struct sockaddr *)&a, al) != 2) _exit(3);
+            _exit(0);
+        }
+    }
+    char b[2];
+    long n;
+    int e;
+    fork_runs = 0;
+    if (setjmp(fork_jb) == 0) {
+        alarm(1);
+        errno = 0;
+        n = recv(s, b, sizeof b, 0);
+        e = errno;
+    } else {
+        n = -2; /* the guard fired */
+        e = 0;
+        alarm(0);
+        sigset_t unblock;
+        sigemptyset(&unblock);
+        sigaddset(&unblock, SIGALRM);
+        sigprocmask(SIG_UNBLOCK, &unblock, NULL);
+    }
+    alarm(0);
+    if (timed) {
+        if (in_child) _exit(n < 0 && e == EINTR ? 0 : 3);
+        CHECK(n < 0 && e == EINTR, "the parent's wait is EINTR");
+    } else {
+        if (in_child) _exit(n == 2 ? 0 : 3);
+        printf("note: the restart leg's receive gave %ld, errno %d, handler runs %d\n", n, e, (int)fork_runs);
+        CHECK(n == 2, "the parent's wait goes on past the handler and ends when a holder binds the socket and sends to it");
+        CHECK(child_done(helper), "the helper ends well");
+        unlink_leaf("u_af13.sock");
+    }
+    CHECK(forked_kid > 0 && child_done(forked_kid), "the child's wait ended too, as the parent's did");
+    signal(SIGALRM, SIG_DFL);
+    close(s);
+}
+
+static void a_fork_from_a_handler_in_a_name_wait_is_safe(void) {
+    fork_from_a_handler_in_a_name_wait(SA_RESTART, 1);
+    fork_from_a_handler_in_a_name_wait(0, 1);
+    fork_from_a_handler_in_a_name_wait(SA_RESTART, 0);
+}
+
+static void waits_have_a_port_of_their_own(void) {
+    a_wait_does_not_share_a_port_with_poll();
+    a_registration_of_a_shared_socket_keeps_its_edges_through_another_wait();
+    a_nested_wait_in_a_handler_does_not_take_the_outer_wait();
+    a_longjmp_out_of_a_name_wait_leaves_nothing_that_spins_a_poll();
+    a_fork_from_a_handler_in_a_name_wait_is_safe();
+}
+#endif /* (OS only: the host's eventfd and system-call count differ) */
+
+/* OQ7: a description that is detached, given a record again (it crosses again) and detached again keeps the handle of each record until it goes (the second detach does not
+   overwrite, and so leak, the first). */
+static void a_second_detach_keeps_the_first_record(void) {
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0), up[2];
+    char cb[2];
+    long base = __os_unix_retired_records(s); /* (0 for a new socket; the host's stub counts every detach of the program) */
+    CHECK(pipe(up) == 0, "a datagram socket, and a pipe");
+    pid_t k1 = fork();
+    if (k1 == 0) _exit(read(up[0], cb, 1) == 1 ? 0 : 2);
+    CHECK(__os_unix_detach(s) == 0 && __os_unix_retired_records(s) == base + 1, "the first detach keeps its record");
+    pid_t k2 = fork();
+    if (k2 == 0) _exit(read(up[0], cb, 1) == 1 ? 0 : 2);
+    CHECK(__os_unix_detach(s) == 0 && __os_unix_retired_records(s) == base + 2, "the second keeps its own as well, and the first is not let go under a call that has it");
+    CHECK(write(up[1], "xx", 2) == 2 && child_done(k1) && child_done(k2), "the children end well");
+    close(s);
+    close(up[0]);
+    close(up[1]);
+}
+
+/* OQ7: a few hundred commits of one shared description by one holder (a datagram socket both hold, connected again and again), and the other sees the last state. Each commit parks a
+   message in the record's channel and the next claim takes the older out, so the queue holds at most the newest state and one before it, however many commits there were. */
+static void many_commits_keep_the_queue_short(void) {
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0), a = socket(AF_UNIX, SOCK_DGRAM, 0), b = socket(AF_UNIX, SOCK_DGRAM, 0), up[2];
+    CHECK(bind_path(a, "u_af7a.sock") == 0 && bind_path(b, "u_af7b.sock") == 0 && pipe(up) == 0, "two receivers, and a datagram socket");
+    pid_t kid = fork();
+    if (kid == 0) {
+        for (int i = 0; i < 300; i++) {
+            if (connect_path(s, i % 2 ? "u_af7b.sock" : "u_af7a.sock") != 0) _exit(2);
+            if (__os_unix_record_queue(s) > 2) _exit(3);
+        }
+        _exit(write(up[1], "c", 1) == 1 ? 0 : 4);
+    }
+    CHECK(told(up[0], 'c'), "a child connects the socket three hundred times");
+    CHECK(child_done(kid), "and the queue of the record never held more than two states");
+    struct sockaddr_un want, got;
+    socklen_t wn = path_addr(&want, "u_af7b.sock"), gn = sizeof got;
+    CHECK(getpeername(s, (struct sockaddr *)&got, &gn) == 0 && gn == wn && memcmp(&got, &want, wn) == 0, "the other holder sees the last peer");
+    CHECK(__os_unix_record_queue(s) <= 2, "and the queue is short in the parent");
+    char x[4];
+    CHECK(send(s, "yy", 2, 0) == 2 && ready(b) && recv(b, x, sizeof x, 0) == 2, "a send with no address goes to it");
+    close(s);
+    close(a);
+    close(b);
+    unlink_leaf("u_af7a.sock");
+    unlink_leaf("u_af7b.sock");
+    close(up[0]);
+    close(up[1]);
 }
 
 /* A read that took part of a message with a descriptor leaves the rest queued in the stream, for every holder: the parent takes 3 of 6 bytes and the descriptor, and the child reads the other 3. */
@@ -1200,6 +1718,14 @@ static int afterfork(void) {
     shut_by_the_child();
     bound_while_it_waits();
     dgram_connected_by_the_child();
+    many_commits_keep_the_queue_short();
+    detach_wakes_a_receive_that_waits_for_a_name();
+    a_second_detach_keeps_the_first_record();
+    server_end_gone_wakes_a_receive_that_waits_for_a_name();
+    a_failed_look_fails_a_receive_that_waits_for_a_name();
+#ifndef STANDALONE
+    waits_have_a_port_of_their_own();
+#endif
     remnant_of_a_message();
     partly_read_in_turn();
     two_readers_at_once();

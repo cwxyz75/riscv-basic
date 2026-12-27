@@ -2193,6 +2193,7 @@ pub fn look(sock: &SockObj, want: i16, edge: bool) -> Result<Look, c_int> {
             watch: alloc::vec![Watch {
                 object,
                 mask: sockshim::signals_to_watch(kind, want, local, signals),
+                edge: false,
             }],
             marks: None,
         }
@@ -2209,6 +2210,7 @@ pub fn look(sock: &SockObj, want: i16, edge: bool) -> Result<Look, c_int> {
                 watch: alloc::vec![Watch {
                     object: st.socket(),
                     mask: sockshim::stream_signals_to_watch(want, local, signals),
+                    edge: false,
                 }],
                 marks: None,
             };
@@ -2244,7 +2246,11 @@ pub fn look(sock: &SockObj, want: i16, edge: bool) -> Result<Look, c_int> {
     // (a datagram socket's `shutdown(SHUT_RD)` by another process that holds the socket: its event says so. Not while it is up: a level that is up ends every wait)
     if !local.shut_rd && !matches!(ep.as_deref(), Some(Ep::Stream(_))) {
         if let Some((object, mask)) = sock.flags.gate().shut_rd_binding() {
-            out.watch.push(Watch { object, mask });
+            out.watch.push(Watch {
+                object,
+                mask,
+                edge: false,
+            });
         }
     }
     Ok(out)

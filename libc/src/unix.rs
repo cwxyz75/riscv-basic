@@ -16,9 +16,9 @@
 //! `connect` or `shutdown` then do must be seen by every holder, as on Linux, where they share the one open file description. The state is kept in `unixd` (`/svc/unix`, `unixrec.rs`): a
 //! description is **given a record when it is about to cross** ([`UnixObj::cross`]) unless it can never change (a listener), and the one handle `R` of the record goes with every holder. Each
 //! holder keeps a copy of the state (`UnixObj::st`) at the record's version `rec_ver`; **a call that changes the state takes the record's claim** ([`UnixObj::begin`]), which brings the copy
-//! up to date, does its work and commits the new state ([`UnixObj::finish`]); **a call that reads it** asks again ([`UnixObj::sync`]) only while the copy can still change (a socket that
+//! up to date, does its work and commits the new state ([`UnixObj::finish`]); **a call that reads it** reads the record again ([`UnixObj::sync`]: a peek of the queue of `R`, which holds the state whole, with no call to the server) only while the copy can still change (a socket that
 //! was only made or only bound, a datagram socket with no channel of its own to read), so a connected stream's data path, a bound datagram socket's `sendto` and `recv`, and an accepting
-//! listener's calls never meet the server. A description that was never shared has no record, and no call asks anything of the server.
+//! listener's calls never meet the server. A description that was never shared has no record, and no call asks anything of the server. **The record holds no handle** (OQ7): the state and the handles it made are one message in `R`'s queue, so a description sent into a queue only it reaches is held by queue entries alone and the collector frees it. `unixd` flips a change bit of `R` in each commit, which is what a poll or a receive that waits for a change binds ([`UnixObj::change_binding`]).
 //!
 //! **Locks.** `ctl` is held by `bind`, `listen` and `connect` over their requests (never over a wait for a connection); `st` (the state) is held only to read or replace it, never over a
 //! call. The record's claim is taken inside `ctl` (and is held over the node's server's `MKSOCK` of a bind, which waits for no other holder), and no lock of this file is held over a
@@ -149,9 +149,13 @@ pub struct UnixObj {
     /// The record of the description (D31): `R`, the one handle every holder of it holds (0: none, the description is held by one process or is a listener), and the version of the
     /// state this copy has.
     rec: AtomicU64,
-    /// The record's handle after a detach: not closed until the description goes (a thread that loaded the number may be using it).
-    rec_old: AtomicU64,
+    /// The record handles after a detach, every one of them: not closed until the description goes (a thread that loaded a number may be using it). A description that is
+    /// given a record again after a detach (a fork) and detached again keeps both. **Bounded**: one per record the description was given, which is one per successful `Make` of this
+    /// process (its job's IPC quota and its handle table), and a record is given only when the description crosses with none.
+    rec_old: Mutex<Vec<u64>>,
     rec_ver: AtomicU64,
+    /// The serial, in the queue of `R`, of the newest message this copy has looked at: the next look begins above it (one syscall when nothing was parked since).
+    rec_serial: AtomicU64,
 }
 
 impl UnixObj {
@@ -170,8 +174,9 @@ impl UnixObj {
             ctl: Mutex::new(()),
             scratch: Mutex::new(None),
             rec: AtomicU64::new(0),
-            rec_old: AtomicU64::new(0),
+            rec_old: Mutex::new(Vec::new()),
             rec_ver: AtomicU64::new(0),
+            rec_serial: AtomicU64::new(0),
             st: Mutex::new(Inner {
                 state,
                 owned,
@@ -245,7 +250,15 @@ impl UnixObj {
     /// a record in `unixd` if it can still change (D31). A program with no record service (no `/svc/unix` in its view) shares the flags alone.
     pub fn cross(&self) -> Result<(), c_int> {
         self.share()?;
-        self.give_record()
+        let had = self.rec.load(Ordering::SeqCst) != 0;
+        self.give_record()?;
+        if !had && self.rec.load(Ordering::SeqCst) != 0 {
+            // (a poll or a receive that is waiting for a change began before the record was made, so it is bound to nothing of it: it is told to look again, and binds `R`. The
+            // waiters hear it by the event's "moved" bit, which they arm an edge binding on before they look: asserted, never a level. The "bound" bit is a bind's alone)
+            self.flags.ring_moved();
+            self.changed();
+        }
+        Ok(())
     }
 
     /// The event of the flags and what a bundle record needs (`bundle.rs`).
@@ -280,7 +293,8 @@ impl Drop for UnixObj {
         }
         Scratch::discard(self.scratch.get_mut());
         // (this holder's handle of the record: the record goes with the last)
-        for r in [*self.rec.get_mut(), *self.rec_old.get_mut()] {
+        let r = *self.rec.get_mut();
+        for &r in self.rec_old.get_mut().iter().chain(core::iter::once(&r)) {
             if r != 0 {
                 rt::sys::handle_close(r);
             }
@@ -337,23 +351,100 @@ impl UnixObj {
     /// Bring a copy that can still change up to date from the record (nothing is asked of a description without one, or of a copy that cannot change).
     fn sync(&self) {
         if self.rec.load(Ordering::SeqCst) != 0 && self.st.lock().state.is_provisional(self.ty) {
-            self.refresh();
+            let _ = self.refresh();
         }
     }
 
     /// Ask the record whatever the copy is (`getsockname`, `getpeername`, a datagram `send` that uses the peer another holder may have changed).
     fn sync_all(&self) {
         if self.rec.load(Ordering::SeqCst) != 0 {
-            self.refresh();
+            let _ = self.refresh();
         }
     }
 
-    fn refresh(&self) {
+    /// **The arming protocol: what every kind of waiter reads, binds and looks at, in which order, and why no count of flips, commits, crosses or detaches loses a wake** (OQ7;
+    /// modelled, order by order and with a second waiter, in `proto/tests/unixrec_order.rs`, which has a control for each mistake).
+    ///
+    /// **Rule 0: no waiter ever lowers anything, and nothing is read as a level that a waiter, a commit or a ring can flip back.** A wait that lowers a shared bit erases what another waiter
+    /// (in this process or another) has armed on (the fourth lost wake of the review); a level read after a look misses an even number of flips (the first three). What a waiter relies on
+    /// instead is the kernel's EDGE semantics (SYSCALLS, port_bind): *a write of 1 to a bit is an assertion whether or not the bit was up*, *every assertion after the bind is a packet that
+    /// stays until a wait takes it*, and *a bind reports once the bits of its mask that are up when it is made*. So every wait is: **bind first, read second, look third**; whatever
+    /// happened before the bind is either reported once at the bind (a spurious pass) or is in what the reads and the look then see, and whatever happened after the bind is a packet.
+    ///
+    /// What can change under a waiter: (1) the record's state: a commit by any holder, which `unixd` announces by raising one of `R`'s two change bits (commit k raises A when k is odd and
+    /// B when k is even, and lowers the other: each commit *asserts* one bit); (2) the record coming (`cross`: stores `rec`, then asserts the description event's MOVED bit) or going
+    /// (`detach`: clears `rec`, then asserts MOVED), any number of times, by any thread; (3) a bind of a description with no record (the event's BOUND bit) and `shutdown(SHUT_RD)` (SHUT_RD):
+    /// levels of the event that are only ever raised and stay (a wait that finds one up looks at a state that has it).
+    ///
+    /// | waiter | order | binds | why nothing is lost |
+    /// |---|---|---|---|
+    /// | `recvv`'s wait for a name | (a pass) **bind** on the thread's sleep port (`poll::NameWait`, slots; a port of its own, not the `poll` set's): MOVED EDGE (slot 2, kept for the call), the SHUT_RD/BOUND levels (slot 0) and R's change bits **A, B and PEER_CLOSED**, EDGE (slot 1, `change_watch`, which **reads** `rec`); then **look** (`state_strict`: a look that fails fails the call); then sleep | slots keep what they have within one wait, so a bit up at a bind is reported once, not at each pass; a nested wait in a handler resets the slots, so **every pass binds again** (a bit up at the fresh bind is reported once: a spurious pass at worst); a change of `rec` is rebound (unbind, bind) before the look | a cross or detach before the MOVED bind is reported at it (the bit is up); after it, a packet; either way the look comes after the bind and sees it. A commit after R's bind is a packet (every commit raises one of A, B); one before it is in the look, and a bit up at the bind is reported once. The server's end of `R` closed (a commit parked and never flipped: the committer's `unixd` died between the write and the flip) is PEER_CLOSED on `R`, up at the bind or asserted after it. |
+    /// | `poll`/epoll set (level, EDGE, ONESHOT; also rebuilt after a fork) | `look`: read `rec` (`change_watch`), look at the state (`state_strict`; this refreshes the copy); then the set **binds** (`poll::State::refresh`) and keeps the binding | the watch says `edge: true` (never inferred from the bits), so R's bits are EDGE whatever the registration is | the look comes before the bind here, which is why both bits are bound (and PEER_CLOSED): every commit raises one, so every commit after the bind is a packet and any before it is reported once at the bind. A cross or detach is `changed()`: it marks every set that watches the description (`watched_by`, before its look), which looks again and takes the new `R`. |
+    ///
+    /// **PEER_CLOSED cannot make a set or a wait spin**: it is up for good once the server's end is gone, and an EDGE binding reports a bit that is up once, at the bind, then only an assertion
+    /// (a close asserts it once; a peek does not hold a message out, so does not assert it again). Slots and set bindings are kept, so a bind is made again only for a different `R`.
+    ///
+    /// Costs, all spurious and harmless: one extra pass of a wait for a name after the first cross or detach (MOVED is up at its bind); an extra look of a set per bind of its change watch; an
+    /// `EPOLLET` registration of a Fresh or Bound socket (which can only be told `POLLOUT`) is told it once more per commit of the record.
+    ///
+    /// The copy's cursor (`rec_serial`) is not part of any wait: it is only the start of the next peek, and moves with the install (or when the message is looked at and is unusable).
+    ///
+    /// What tells of a commit to the record by any holder, or of its server's end going: the record's channel `R` and **both change bits and PEER_CLOSED**, bound EDGE by a set and by a
+    /// wait for a name (see the protocol above; `unixd` raises one of the two bits in each commit, and a server that dies after it parked a commit and before it flipped leaves only
+    /// PEER_CLOSED to say so). `None` for a description with no record. Read **before** the state is looked at.
+    fn change_watch(&self) -> Option<(u64, u32)> {
         let r = self.rec.load(Ordering::SeqCst);
-        // (a service that is gone leaves the copy as it is: nothing is invented)
-        if let Ok(Some(f)) = unixrec::get(r, self.rec_ver.load(Ordering::SeqCst)) {
-            self.install(f);
+        (r != 0).then_some((
+            r,
+            proto::unixrec::CHANGED_A | proto::unixrec::CHANGED_B | rt::abi::signals::PEER_CLOSED,
+        ))
+    }
+
+    /// Bring the copy up to date from `R`'s queue. `Err` when the look **failed** (the handle table is full, no memory, a queue that cannot be used): the cursor has not moved, and a
+    /// waiter must not take it for "nothing new" (the packet that woke it is taken: it would sleep forever); a caller that does not wait may ignore it. A record whose server is gone
+    /// (`Unavailable`) has nothing newer: `Ok`.
+    fn refresh(&self) -> Result<(), c_int> {
+        let r = self.rec.load(Ordering::SeqCst);
+        if r == 0 {
+            return Ok(());
         }
+        if FAIL_LOOKS.load(Ordering::SeqCst) {
+            return Err(ENOMEM);
+        }
+        // (the state is read from the queue of `R`, with no call to the service; a service that is gone leaves the copy as it is: nothing is invented)
+        // (from the serial of the newest message this copy has seen: nothing parked since is `None`, and costs one call that makes no handle)
+        // (**the cursor moves after the state is installed, never before**: a thread that finds the cursor past a message must find its state in the copy, or it would sleep on a change it
+        // has not looked at. `install` and `adopt_names` store it with `rec_ver`, under the copy's lock, **and only while `rec` is still `r`**: a message of a record the description has
+        // left since is not this copy's)
+        match unixrec::fetch_after(r, self.rec_serial.load(Ordering::SeqCst)) {
+            Ok(Some(f)) => {
+                if f.ver > self.rec_ver.load(Ordering::SeqCst) {
+                    self.install(r, f);
+                } else {
+                    // (`rec_ver` is stored after an install is done: a copy at this version has it)
+                    {
+                        let _g = self.st.lock();
+                        if self.rec.load(Ordering::SeqCst) == r {
+                            self.rec_serial.fetch_max(f.serial, Ordering::SeqCst);
+                        }
+                    }
+                    for &h in &f.handles {
+                        rt::sys::handle_close(h);
+                    }
+                }
+                Ok(())
+            }
+            Ok(None) | Err(unixrec::Error::Unavailable) => Ok(()),
+            Err(unixrec::Error::Errno(e)) => Err(e),
+        }
+    }
+
+    /// [`UnixObj::state`] for a caller that waits on what it sees: a look that failed is its error.
+    fn state_strict(&self) -> Result<State, c_int> {
+        if self.rec.load(Ordering::SeqCst) != 0 && self.st.lock().state.is_provisional(self.ty) {
+            self.refresh()?;
+        }
+        Ok(self.st.lock().state.clone())
     }
 
     /// The end of a connection made of the kernel socket `h`: the description's own flags go on being the description event's (the stream takes a duplicate of it,
@@ -379,24 +470,39 @@ impl UnixObj {
 
     /// Make this copy what the record says (a version newer than the copy's). The handles that came are duplicates for this process: one that is the same object as a handle the copy has
     /// already is closed and the copy's own kept, so a call that is under way on it never meets a handle that went.
-    fn install(&self, f: unixrec::Fetched) {
+    fn install(&self, r: u64, f: unixrec::Fetched) {
         let close_all = |hs: &[u64]| {
             for &h in hs {
                 rt::sys::handle_close(h);
             }
         };
+        // (**a message that cannot be installed has been looked at**: the cursor moves past it under the copy's lock, as for one that is, so that the next peek begins above it. The copy
+        // has no state to be stale on: nothing of the message is in it, and a reader that finds the cursor past it finds the state as the older messages left it)
+        let unusable = |r: u64, hs: &[u64]| {
+            let _g = self.st.lock();
+            if self.rec.load(Ordering::SeqCst) == r {
+                self.rec_serial.fetch_max(f.serial, Ordering::SeqCst);
+            }
+            close_all(hs);
+        };
         let Some(rs) = unixshim::record::decode(&f.body) else {
-            return close_all(&f.handles);
+            return unusable(r, &f.handles);
         };
         if rs.by_holders {
             // (a record made when the description crossed: every holder has its handles. What the record says is the names)
-            return self.adopt_names(rs, f);
+            return self.adopt_names(r, rs, f);
         }
         if fdbundle::unix_role_handles(rs.role) != Some(f.handles.len()) {
-            return close_all(&f.handles);
+            return unusable(r, &f.handles);
         }
         let mut g = self.st.lock();
+        // (**the message is `r`'s: if the description has left `r` since the fetch (a detach, a cross again), it is dropped: the version and the cursor are the new record's own)
+        if self.rec.load(Ordering::SeqCst) != r {
+            drop(g);
+            return close_all(&f.handles);
+        }
         if f.ver <= self.rec_ver.load(Ordering::SeqCst) {
+            self.rec_serial.fetch_max(f.serial, Ordering::SeqCst);
             drop(g);
             return close_all(&f.handles);
         }
@@ -438,6 +544,8 @@ impl UnixObj {
             }
         } else {
             let Some(new) = state_of(self.ty, rs.role, rs.local, peer, &hs) else {
+                // (`rec` is `r`: checked above, under the same lock)
+                self.rec_serial.fetch_max(f.serial, Ordering::SeqCst);
                 drop(g);
                 return close_all(&fresh);
             };
@@ -455,17 +563,23 @@ impl UnixObj {
             g.state = new;
         }
         self.rec_ver.store(f.ver, Ordering::SeqCst);
+        self.rec_serial.fetch_max(f.serial, Ordering::SeqCst);
         drop(g);
         self.changed();
     }
 
     /// A record made as the description crossed (no handles of its own) says what the names are now: the copy keeps its handles and takes the names.
-    fn adopt_names(&self, rs: unixshim::record::RecState, f: unixrec::Fetched) {
+    fn adopt_names(&self, r: u64, rs: unixshim::record::RecState, f: unixrec::Fetched) {
         for &h in &f.handles {
             rt::sys::handle_close(h);
         }
         let mut g = self.st.lock();
+        // (the record `rs` came from: the description may have left it since the fetch)
+        if self.rec.load(Ordering::SeqCst) != r {
+            return;
+        }
         if f.ver <= self.rec_ver.load(Ordering::SeqCst) {
+            self.rec_serial.fetch_max(f.serial, Ordering::SeqCst);
             return;
         }
         match &mut g.state {
@@ -478,6 +592,7 @@ impl UnixObj {
             State::Fresh => {}
         }
         self.rec_ver.store(f.ver, Ordering::SeqCst);
+        self.rec_serial.fetch_max(f.serial, Ordering::SeqCst);
         drop(g);
         self.changed();
     }
@@ -503,8 +618,12 @@ impl UnixObj {
             });
         match r {
             Ok(r) => {
+                // (the three stores are one step to an install, which looks at `rec` under this lock: a message fetched from the record the description had before is dropped, and one from
+                // this record sees its version and cursor whole)
+                let _g = self.st.lock();
                 self.rec.store(r, Ordering::SeqCst);
                 self.rec_ver.store(1, Ordering::SeqCst);
+                self.rec_serial.store(0, Ordering::SeqCst);
                 Ok(())
             }
             Err(e) if e == UNAVAILABLE => Ok(()),
@@ -557,8 +676,8 @@ impl UnixObj {
         if r == 0 {
             return Ok(None);
         }
-        // (from version 0: the body is read whatever this copy has)
-        let mut c = match unixrec::claim(r, 0) {
+        // (the claim brings the state it was granted at: the body is read whatever this copy has)
+        let mut c = match unixrec::claim(r) {
             Ok(c) => c,
             // (the service is gone: the description goes on as one with no record, shared by its flags alone; nothing was changed yet)
             Err(unixrec::Error::Unavailable) => {
@@ -567,15 +686,21 @@ impl UnixObj {
             }
             Err(e) => return Err(e.errno()),
         };
-        let mut base = None;
-        if let Some(f) = c.fetched.take() {
-            base = unixshim::record::decode(&f.body);
-            if f.ver > self.rec_ver.load(Ordering::SeqCst) {
-                self.install(f);
-            } else {
-                for &h in &f.handles {
-                    rt::sys::handle_close(h);
-                }
+        let f = core::mem::replace(
+            &mut c.fetched,
+            unixrec::Fetched {
+                ver: 0,
+                serial: 0,
+                body: Vec::new(),
+                handles: Vec::new(),
+            },
+        );
+        let base = unixshim::record::decode(&f.body);
+        if f.ver > self.rec_ver.load(Ordering::SeqCst) {
+            self.install(r, f);
+        } else {
+            for &h in &f.handles {
+                rt::sys::handle_close(h);
             }
         }
         Ok(Some(Begun {
@@ -588,10 +713,17 @@ impl UnixObj {
     /// The description is no longer given a record by this holder: the call that failed to say what it did to it (the service is gone or refused) is not undone, and the other
     /// holders see the state as of the last commit, as they would of a description with no record.
     fn detach(&self) {
-        let r = self.rec.swap(0, Ordering::SeqCst);
+        // (under the copy's lock, which an install looks at `rec` under)
+        let r = {
+            let _g = self.st.lock();
+            self.rec.swap(0, Ordering::SeqCst)
+        };
         if r != 0 {
             // (kept open, not used again by a call that begins: a thread that has the number is using the handle still)
-            self.rec_old.store(r, Ordering::SeqCst);
+            self.rec_old.lock().push(r);
+            // (a receive that waits for a name was bound to `R`'s change bit, which no commit will raise now: it is told to look again, and binds the event's bits alone)
+            self.flags.ring_moved();
+            self.changed();
         }
     }
 
@@ -602,44 +734,44 @@ impl UnixObj {
         (d.role, d.handles[..n].iter().map(|&h| koid_of(h)).collect())
     }
 
-    /// Commit this copy's state, which the caller changed under the claim `begin` took, and end the claim. A change of the names alone (the handles are the same objects, as a
-    /// bind of a connected socket or a connected stream's names) keeps the record's handles, so that a record made as the description crossed goes on holding none
-    /// of them. A service that fails the commit leaves the call done (its work is not undone): the description is detached from the record, as one the service never knew.
+    /// Commit this copy's state, which the caller changed under the claim `begin` took, and end the claim. A change of the names alone on a record made as the description crossed
+    /// (the handles are the same objects, and the record holds none of them: every holder has them) sends no handle, so that record goes on holding none; any other commit sends
+    /// duplicates of the copy's handles, which the service parks in the queue of `R` together with the version and the body. A service that fails the commit leaves the call done (its
+    /// work is not undone): the description is detached from the record, as one the service never knew. **Nothing after the commit is part of it**: the service raises the change bit of
+    /// `R` itself, so a holder killed from here on leaves no poller asleep.
     fn finish(&self, begun: Option<Begun>) -> Result<(), c_int> {
         let Some(b) = begun else {
             return Ok(());
         };
         let d = self.describe_local();
-        let same = match &b.base {
-            Some(_) => {
+        let by_holders = match &b.base {
+            Some(base) if base.by_holders => {
                 let n = fdbundle::unix_role_handles(d.role).unwrap_or(0);
                 let now: Vec<u64> = d.handles[..n].iter().map(|&h| koid_of(h)).collect();
                 (d.role, now) == b.before
             }
-            None => false,
+            _ => false,
         };
-        let sent = if let (true, Some(base)) = (same, b.base.as_ref()) {
+        let sent = if by_holders {
             let body = unixshim::record::encode(&unixshim::record::RecState {
                 role: d.role,
                 local: d.local,
                 peer: d.peer,
-                by_holders: base.by_holders,
+                by_holders: true,
             });
             match body {
-                Some(body) => b.claim.commit(true, &body, &[]),
+                Some(body) => b.claim.commit(&body, &[]),
                 None => Err(unixrec::Error::Errno(ENOMEM)),
             }
         } else {
             match self.record_of_local(false) {
-                Ok((body, hs)) => b.claim.commit(false, &body, &hs),
+                Ok((body, hs)) => b.claim.commit(&body, &hs),
                 Err(e) => Err(unixrec::Error::Errno(e)),
             }
         };
         match sent {
             Ok(v) => {
                 self.rec_ver.fetch_max(v, Ordering::SeqCst);
-                // (a poll that watches a state that can change is told to look again)
-                self.flags.pulse_changed();
             }
             Err(_) => self.detach(),
         }
@@ -705,6 +837,124 @@ fn state_of(ty: Ty, role: u8, local: Addr, peer: Option<Addr>, hs: &[u64]) -> Op
         }),
         _ => return None,
     })
+}
+
+/// While set, every look at a record fails with ENOMEM (a test makes the handle table "full": a waiter's look must fail its call, not sleep).
+static FAIL_LOOKS: AtomicBool = AtomicBool::new(false);
+
+/// Make the looks at records fail (`on` non-zero) or work again (a test).
+#[no_mangle]
+pub extern "C" fn __os_unix_fail_looks(on: c_int) {
+    FAIL_LOOKS.store(on != 0, Ordering::SeqCst);
+}
+
+/// How often a receive that waits for a name has come out of its wait (a test reads it: a detach must end the wait, so that the receive binds again).
+static NAME_WAKES: AtomicU64 = AtomicU64::new(0);
+
+/// The waits for a name that have ended (a test reads it).
+#[no_mangle]
+pub extern "C" fn __os_unix_name_wakes() -> core::ffi::c_ulong {
+    NAME_WAKES.load(Ordering::SeqCst) as core::ffi::c_ulong
+}
+
+/// Detach the description of `fd` from its record, as a service that failed a call does (a test makes it happen on demand). `0`, or `-1` for a descriptor that is not a Unix socket.
+#[no_mangle]
+pub extern "C" fn __os_unix_detach(fd: c_int) -> c_int {
+    match crate::fd::unix_of(fd) {
+        Some(u) => {
+            u.detach();
+            0
+        }
+        None => -1,
+    }
+}
+
+/// The server's end of the record `__os_unix_test_record` made (0: none).
+static TEST_SERVER: AtomicU64 = AtomicU64::new(0);
+
+/// Give the description of `fd` a record of the test's own: a channel whose server end the test holds (a test closes it with `__os_unix_test_record_gone`, as a server that died).
+/// `0`, or `-1` for a descriptor that is not a Unix socket, one that has a record already, or no room.
+#[no_mangle]
+pub extern "C" fn __os_unix_test_record(fd: c_int) -> c_int {
+    let Some(u) = crate::fd::unix_of(fd) else {
+        return -1;
+    };
+    if u.share().is_err() || u.rec.load(Ordering::SeqCst) != 0 {
+        return -1;
+    }
+    let c = rt::sys::channel_create();
+    if c.status != 0 {
+        return -1;
+    }
+    // (version 1 of the record, parked as the service does: a record whose queue is empty is unusable)
+    let parked = u
+        .record_of_local(true)
+        .ok()
+        .and_then(|(body, _)| proto::unixrec::encode_parked(1, &body).ok());
+    let Some(parked) = parked else {
+        rt::sys::handle_close(c.a1 as u64);
+        rt::sys::handle_close(c.a2 as u64);
+        return -1;
+    };
+    if rt::sys::channel_write(
+        c.a2 as u64,
+        parked.as_ptr(),
+        parked.len(),
+        core::ptr::null(),
+        0,
+    )
+    .status
+        != 0
+    {
+        rt::sys::handle_close(c.a1 as u64);
+        rt::sys::handle_close(c.a2 as u64);
+        return -1;
+    }
+    {
+        let _g = u.st.lock();
+        u.rec.store(c.a1 as u64, Ordering::SeqCst);
+        u.rec_ver.store(1, Ordering::SeqCst);
+        u.rec_serial.store(0, Ordering::SeqCst);
+    }
+    // (a second call closes the server's end the first call kept: a description that still holds that first record (a second call on another descriptor) sees PEER_CLOSED on it; tests
+    // use one at a time)
+    let old = TEST_SERVER.swap(c.a2 as u64, Ordering::SeqCst);
+    if old != 0 {
+        rt::sys::handle_close(old);
+    }
+    // (a receive that waits is told the record came, as `cross` tells it)
+    u.flags.ring_moved();
+    u.changed();
+    0
+}
+
+/// Close the server's end of the record `__os_unix_test_record` made.
+#[no_mangle]
+pub extern "C" fn __os_unix_test_record_gone() {
+    let h = TEST_SERVER.swap(0, Ordering::SeqCst);
+    if h != 0 {
+        rt::sys::handle_close(h);
+    }
+}
+
+/// How many record handles the description keeps after detaches (a test reads it: each detach keeps its own). `-1` for a descriptor that is not a Unix socket.
+#[no_mangle]
+pub extern "C" fn __os_unix_retired_records(fd: c_int) -> core::ffi::c_long {
+    crate::fd::unix_of(fd).map_or(-1, |u| u.rec_old.lock().len() as core::ffi::c_long)
+}
+
+/// How many messages the queue of the record's channel `R` holds (a test reads it: the trim keeps it to the newest state and at most one older). `-1` for a descriptor that is not a
+/// Unix socket or whose description has no record.
+#[no_mangle]
+pub extern "C" fn __os_unix_record_queue(fd: c_int) -> core::ffi::c_long {
+    let Some(u) = crate::fd::unix_of(fd) else {
+        return -1;
+    };
+    let r = u.rec.load(Ordering::SeqCst);
+    if r == 0 {
+        return -1;
+    }
+    rt::sys::channel_record(r).map_or(-1, |i| i.queued_messages as core::ffi::c_long)
 }
 
 pub type UnixRef = Arc<UnixObj>;
@@ -980,8 +1230,11 @@ pub unsafe fn bind(u: &UnixRef, addr: *const c_void, len: u32) -> c_int {
     match made {
         Ok(()) => match u.finish(claim) {
             Ok(()) => {
-                // (a receive that waits for the socket to have a name, in this process or another, hears that it has)
-                u.flags.ring_bound();
+                // (a receive that waits for the socket to have a name hears that it has: from `unixd`, which flips the change bit of the record's channel in the commit, when the
+                // description has a record, so that a holder killed from here on leaves no receive asleep; the "bound" bit of the event is the latch of a description with none)
+                if u.rec.load(Ordering::SeqCst) == 0 {
+                    u.flags.ring_bound();
+                }
                 0
             }
             Err(e) => fail(e),
@@ -2000,6 +2253,8 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
     let nonblock = flags & MSG_DONTWAIT != 0 || u.nonblocking();
     let ms = u.rcv_ms.load(Ordering::Relaxed);
     let deadline = deadline_of(ms);
+    // (the wait for a name: one port for the whole call, made at the first pass that needs it)
+    let mut armed: Option<crate::poll::NameWait> = None;
     loop {
         // (the state is read each time round: another thread may bind or connect the socket meanwhile)
         let st = u.state();
@@ -2026,14 +2281,34 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
             if let Err(e) = u.share() {
                 return failn(e);
             }
-            // (the binding is made before the state is looked at again: a bind between the two rings a bit that is down at this look, and is heard)
+            // (the arming protocol, in the order its table says: on the thread's sleep port, **bind** MOVED (and never lower it), the event's levels and what `R` says; then **look**, and a look
+            // that fails fails the call: its error is not "nothing new", the packet that woke this pass is taken)
+            if armed.is_none() {
+                match crate::poll::NameWait::new() {
+                    Ok(w) => armed = Some(w),
+                    Err(e) => return failn(e),
+                }
+            }
+            let w = armed.as_ref().unwrap();
             let Some(b) = u.flags.gate().shut_rd_or_bound_binding() else {
                 return failn(EMFILE);
             };
-            if !u.state().is_unbound() {
-                continue;
+            if w.set(2, u.flags.moved_watch().map(|(ev, bit)| (ev, bit, true)))
+                .is_err()
+                || w.set(0, Some((b.0, b.1, false))).is_err()
+                || w.set(1, u.change_watch().map(|(r, m)| (r, m, true)))
+                    .is_err()
+            {
+                return failn(ENOMEM);
             }
-            if let Err(e) = wait_items(&[b], deadline, ms) {
+            match u.state_strict() {
+                Ok(st) if !st.is_unbound() => continue,
+                Ok(_) => {}
+                Err(e) => return failn(e),
+            }
+            let waited = w.sleep(deadline, ms == 0);
+            NAME_WAKES.fetch_add(1, Ordering::SeqCst);
+            if let Err(e) = waited {
                 return failn(e);
             }
             continue;
@@ -2261,15 +2536,18 @@ pub fn count(u: &UnixRef, outq: bool) -> Result<c_int, c_int> {
 
 /// What `poll` and epoll are told of the socket, asked for `want`.
 pub fn look(u: &UnixObj, want: i16, edge: bool) -> Result<Look, c_int> {
-    // (a state that another holder may change is watched on the description's event, which each commit flips: the event is made now, so that a holder that comes later is heard, and the
-    // binding is made **before** the state is looked at, so that a commit between the two is a bit that rises after it)
+    // (a state that another holder may change is watched on the record's channel `R`, whose change bits `unixd` raises in each commit, whoever made it: the set binds both EDGE and keeps the
+    // binding (see the arming protocol on `change_binding`), so that every commit after its first bind is a packet, whenever the look was. A description with no record yet is told of the one it is given: `cross` rings its
+    // watchers)
     let changed = if u.st.lock().state.is_provisional(u.ty) {
         u.share()?;
-        u.flags.gate().changed_binding()
+        u.change_watch()
     } else {
         None
     };
-    let st = u.state();
+    // (a look that fails is ENOMEM to a poll or an epoll set, whatever its cause: Linux answers nothing else from them. A bad queue, which only a maker that keeps a duplicate of the
+    // server's end can make (OD468), is EIO to a receive, and a look that failed here is looked at again by the next)
+    let st = u.state_strict().map_err(|_| ENOMEM)?;
     let local = Local {
         shut_rd: u.flags.get(SHUT_RD),
         shut_wr: u.flags.get(SHUT_WR),
@@ -2289,7 +2567,11 @@ pub fn look(u: &UnixObj, want: i16, edge: bool) -> Result<Look, c_int> {
                 now,
                 always: now,
                 watch: changed
-                    .map(|(object, mask)| Watch { object, mask })
+                    .map(|(object, mask)| Watch {
+                        object,
+                        mask,
+                        edge: true,
+                    })
                     .into_iter()
                     .collect(),
                 marks: None,
@@ -2303,7 +2585,8 @@ pub fn look(u: &UnixObj, want: i16, edge: bool) -> Result<Look, c_int> {
                 always: 0,
                 watch: alloc::vec![Watch {
                     object: rd,
-                    mask: rxm
+                    mask: rxm,
+                    edge: false,
                 }],
                 marks: None,
             })
@@ -2324,6 +2607,7 @@ pub fn look(u: &UnixObj, want: i16, edge: bool) -> Result<Look, c_int> {
                     watch.push(Watch {
                         object: m.rx,
                         mask: rxm | txm,
+                        edge: false,
                     });
                 }
             } else {
@@ -2331,22 +2615,32 @@ pub fn look(u: &UnixObj, want: i16, edge: bool) -> Result<Look, c_int> {
                     watch.push(Watch {
                         object: m.rx,
                         mask: rxm,
+                        edge: false,
                     });
                 }
                 if has_tx && txm != 0 {
                     watch.push(Watch {
                         object: m.tx,
                         mask: txm,
+                        edge: false,
                     });
                 }
             }
             if let Some((object, mask)) = changed {
-                watch.push(Watch { object, mask });
+                watch.push(Watch {
+                    object,
+                    mask,
+                    edge: true,
+                });
             }
             // (a `shutdown(SHUT_RD)` by another process that holds the socket: its event says so)
             if !local.shut_rd {
                 if let Some((object, mask)) = u.flags.gate().shut_rd_binding() {
-                    watch.push(Watch { object, mask });
+                    watch.push(Watch {
+                        object,
+                        mask,
+                        edge: false,
+                    });
                 }
             }
             Ok(Look {

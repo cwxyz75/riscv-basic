@@ -19,18 +19,19 @@ use waitcore::shared::{self, decode, Cell, Word};
 
 pub use waitcore::shared::{NONBLOCK, SHUT_RD, SHUT_WR};
 
-/// The description event's bit for "this description was bound" (D31): a flag of no state of its own, which the holder that binds a datagram socket raises for the receives that wait
-/// for a name, in this process or another. It is not in `shared::ALL`: nothing reads it as a flag.
+/// The description event's bit for "this description was bound" (D31): a flag of no state of its own, which a bind raises, **only for a description that has no record** (a record's
+/// holders hear a commit on the record's channel `R`, where `unixd` flips a change bit itself, OQ7), for the receives that wait for a name in this process or another that shares it by flags alone. It is not in `shared::ALL`:
+/// nothing reads it as a flag. The change bits that a commit to the record used to pulse here (`CHANGED_A`, `CHANGED_B`) are `unixd`'s, on `R`.
 const AUX_BOUND: u32 = 8;
 /// [`AUX_BOUND`] as the event's signal bit.
 pub const BOUND_BIT: u32 = bit(AUX_BOUND);
 
-/// The description event's bit that a commit to the record pulses (D31): a poll that watches a state another holder may change (a socket not yet bound, listening or connected) is
-/// woken by it and looks again. Never left up: a level that was up would end every wait.
-/// Two bits, exactly one of them up once a commit has been made, and each commit flips them: a watcher reads which is up (before it looks at the state) and binds the other, so that a commit
-/// that comes after its read is a bit that rises after the binding, whenever the binding is made.
-const CHANGED_A: u32 = bit(32);
-const CHANGED_B: u32 = bit(64);
+/// The event's bit for "the description's record came or went" (`cross` made one, or a failed service detached it): **asserted** by each, **never lowered by anyone** and never read as a
+/// level. A receive that waits for a name binds it EDGE **before it reads `rec` or looks at the state**: a ring before the bind is reported once at the bind (the bit is up), a ring
+/// after it is a packet that stays, however many there are and whoever makes them or binds meanwhile: nothing can be missed, nothing flips back, and no waiter can erase what another
+/// needs. Not in `shared::ALL`.
+const AUX_MOVED: u32 = 16;
+pub const MOVED_BIT: u32 = bit(AUX_MOVED);
 
 /// The event's bit for a flag.
 const fn bit(flag: u32) -> u32 {
@@ -163,22 +164,23 @@ impl Shared {
         }
     }
 
+    /// Say that the description's record came or went: assert (write 1 to) the "moved" bit of the description event, if it has one (a waiter makes the event before it looks).
+    pub fn ring_moved(&self) {
+        if let Some(ev) = self.event() {
+            sys::object_signal(ev, 0, MOVED_BIT);
+        }
+    }
+
+    /// The event and the bit a waiter binds EDGE to be told of a record coming or going: `None` when the description is not shared. **Nobody ever lowers the bit**: a ring is a write of 1,
+    /// which an EDGE binding reports whether or not the bit was up, and a binding made while it is up reports it once at the bind.
+    pub fn moved_watch(&self) -> Option<(u64, u32)> {
+        Some((self.event()?, MOVED_BIT))
+    }
+
     /// Raise the "bound" bit of the description event, if it has one (a description that was never shared has no waiter in another process, and a waiter in this one makes the event before it looks again).
     pub fn ring_bound(&self) {
         if let Some(ev) = self.event() {
             sys::object_signal(ev, 0, BOUND_BIT);
-        }
-    }
-
-    /// Wake whoever watches the description's state for a change (a raise and a lower of the "changed" bit), if the description has an event.
-    pub fn pulse_changed(&self) {
-        if let Some(ev) = self.event() {
-            // (the commits of one description are ordered by the record's claim, so the flips are)
-            if sys::object_signals(ev).a1 as u32 & CHANGED_A != 0 {
-                sys::object_signal(ev, CHANGED_A, CHANGED_B);
-            } else {
-                sys::object_signal(ev, CHANGED_B, CHANGED_A);
-            }
         }
     }
 
@@ -287,22 +289,6 @@ impl Gate {
         }
         let up = sys::object_signals(self.ev).a1 as u32 & BOUND_BIT != 0;
         Some((self.ev, bit(SHUT_RD) | if up { 0 } else { BOUND_BIT }))
-    }
-
-    /// The binding that tells a poll of a commit to the record, if the description is shared.
-    pub fn changed_binding(&self) -> Option<(u64, u32)> {
-        if self.ev == 0 {
-            return None;
-        }
-        let up = sys::object_signals(self.ev).a1 as u32;
-        Some((
-            self.ev,
-            if up & CHANGED_A != 0 {
-                CHANGED_B
-            } else {
-                CHANGED_A
-            },
-        ))
     }
 
     /// The binding that ends a read's sleep when `SHUT_RD` is made: the event and the signal, if the description is shared.

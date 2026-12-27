@@ -181,6 +181,7 @@ impl Stream {
         let watch = alloc::vec![Watch {
             object: self.h,
             mask: sockshim::signals_to_watch(self.kind, want, local, signals),
+            edge: false,
         }];
         Look {
             now: sockshim::events(self.kind, signals, local),

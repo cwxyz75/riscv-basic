@@ -590,3 +590,221 @@ fn negative_control_take_then_copy_loses_a_message() {
 fn negative_control_a_failed_copy_that_commits_loses_stream_bytes() {
     shuttle::check_random(|| socket_model(Protocol::CommitAfterFailedCopy), 20000);
 }
+
+/// How the record service's order is run in [`unixrec_model`] (OQ7, OD465/OD467).
+#[derive(Clone, Copy, PartialEq)]
+enum Unixrec {
+    /// The library's order: a claimant takes the messages older than its claim, then the server parks the next state; a reader walks the queue with a cursor, skips a message whose
+    /// handle is gone, takes the last, and walks again when the last it saw was not usable.
+    Whole,
+    /// A trim that takes the newest too (`front <= claim`): a reader finds nothing when it looks between the trim and the next park.
+    TrimsNewest,
+    /// A reader that ends its walk on a handle that is gone (the first draft of `fetch`).
+    NoSkip,
+    /// A reader that takes the first message and not the last (the older state).
+    ReadsFront,
+}
+
+/// OQ7 over the real queue: `R`'s channel holds one message per state (the version in its byte, one event as its handle); one thread is the claimants (each: take every message older than
+/// the version it was granted at, then the server parks the next state and the version rises), two are readers (a look at the version first; then the walk with `from`: a peek that copies the
+/// entry, and, with the lock let go, the duplicate of the entry, which is none when a claimant's take has closed the last reference). Whatever the schedule, **a reader gets a state whose
+/// version is not older than the version it saw at its start, and the handle it duplicated is the object of that very state** (never one version's body with another's handle), and no reader
+/// ends in an error. Controls: a trim of the newest, a reader that ends on a gone handle, a reader of the front message.
+fn unixrec_model(p: Unixrec) {
+    let mut reg = kcore::ipc::KOwned::new();
+    let mut table = HandleTable::new(64);
+    let (x, y) = ipc::channel_create(&mut reg.cx(), &mut table).unwrap();
+    // the objects of the states, by version (index = version - 1)
+    let mut objs = Vec::new();
+    let e = ipc::event_create(&mut reg.cx(), &mut table).unwrap();
+    objs.push(table.get(e).unwrap().obj);
+    ipc::channel_write(&mut reg.cx(), &mut table, x, &[1], &[e]).unwrap();
+    struct U {
+        dom: Dom,
+        objs: Vec<kcore::object::ObjId>,
+        ver: u8,
+    }
+    let u = Arc::new(Mutex::new(U {
+        dom: Dom {
+            reg,
+            table,
+            jobs: Jobs::new(),
+            delivered: Vec::new(),
+        },
+        objs,
+        ver: 1,
+    }));
+    // the claimants: two commits in turn (the claim is exclusive: one thread)
+    let claimants = {
+        let u = u.clone();
+        thread::spawn(move || {
+            for _ in 0..2 {
+                let claim = u.lock().unwrap().ver;
+                // the trim: take the front message while it is older than the claim (or, with the control, not newer)
+                loop {
+                    let mut g = u.lock().unwrap();
+                    let U { dom, .. } = &mut *g;
+                    let Dom {
+                        reg, table, jobs, ..
+                    } = dom;
+                    let mut buf = [0u8; 4];
+                    let mut front = 0u8;
+                    if ipc::channel_peek_copy(&mut reg.cx(), table, y, 4, &mut buf, &mut |_, b| {
+                        front = b[0];
+                        Ok(())
+                    })
+                    .is_err()
+                    {
+                        break;
+                    }
+                    let takes = if p == Unixrec::TrimsNewest {
+                        front <= claim
+                    } else {
+                        front < claim
+                    };
+                    if !takes {
+                        break;
+                    }
+                    match ipc::channel_read_in(&mut reg.cx(), table, y, 4, 4, jobs) {
+                        Ok(r) => {
+                            for h in r.handles {
+                                let _ = table.close(&mut reg.cx(), h);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                    drop(g);
+                    thread::yield_now();
+                }
+                thread::yield_now();
+                // the server parks the next state, then the version rises
+                let mut g = u.lock().unwrap();
+                let U { dom, objs, ver } = &mut *g;
+                let Dom { reg, table, .. } = dom;
+                let e = ipc::event_create(&mut reg.cx(), table).unwrap();
+                objs.push(table.get(e).unwrap().obj);
+                *ver += 1;
+                ipc::channel_write(&mut reg.cx(), table, x, &[*ver], &[e]).unwrap();
+            }
+        })
+    };
+    let readers: Vec<_> = (0..2)
+        .map(|_| {
+            let u = u.clone();
+            thread::spawn(move || {
+                let began = u.lock().unwrap().ver;
+                for _walk in 0..4 {
+                    let mut from = 0u64;
+                    // (the last state this walk could use: its version and the object its handle is)
+                    let mut last: Option<(u8, kcore::object::ObjId)> = None;
+                    let mut bad_last = false;
+                    loop {
+                        let r = {
+                            let mut g = u.lock().unwrap();
+                            let Dom { reg, table, .. } = &mut g.dom;
+                            let mut buf = [0u8; 4];
+                            let mut dup = Vec::with_capacity(abi::limits::MAX_MSG_HANDLES);
+                            let mut got = [0u8; 4];
+                            ipc::channel_peek_dup_from(
+                                &mut reg.cx(),
+                                table,
+                                y,
+                                (4, Some(from)),
+                                &mut buf,
+                                &mut |off, b| {
+                                    got[off..off + b.len()].copy_from_slice(b);
+                                    Ok(())
+                                },
+                                &mut dup,
+                            )
+                            .map(|(_, _, serial)| (serial, got[0], dup.clone()))
+                        };
+                        // (the lock is let go between the look and the duplicate: a claimant's take may close the last reference)
+                        thread::yield_now();
+                        let Ok((serial, ver, entries)) = r else { break };
+                        from = serial + 1;
+                        let mut g = u.lock().unwrap();
+                        let U { dom, objs, .. } = &mut *g;
+                        let Dom { reg, table, .. } = dom;
+                        let mut dup_obj = None;
+                        for en in entries {
+                            if let Ok(Some(h)) = ipc::socket_dup_entry(&mut reg.cx(), table, en) {
+                                dup_obj = Some(table.get(h).unwrap().obj);
+                                let _ = table.close(&mut reg.cx(), h);
+                            }
+                        }
+                        match dup_obj {
+                            Some(o) => {
+                                assert_eq!(
+                                    o,
+                                    objs[ver as usize - 1],
+                                    "a state's body is paired with the handle of another state"
+                                );
+                                bad_last = false;
+                                if p == Unixrec::ReadsFront {
+                                    last = last.or(Some((ver, o)));
+                                } else {
+                                    last = Some((ver, o));
+                                }
+                            }
+                            None => {
+                                assert!(
+                                    p != Unixrec::NoSkip,
+                                    "a gone handle ended the walk"
+                                );
+                                bad_last = true;
+                            }
+                        }
+                    }
+                    if !bad_last {
+                        if let Some((v, _)) = last {
+                            assert!(
+                                v >= began,
+                                "a reader got version {v}, older than the {began} it saw at its start"
+                            );
+                            return;
+                        }
+                    }
+                }
+                panic!("a reader found no usable state");
+            })
+        })
+        .collect();
+    for t in readers {
+        t.join().unwrap();
+    }
+    claimants.join().unwrap();
+    let mut g = u.lock().unwrap();
+    let Dom { reg, table, .. } = &mut g.dom;
+    table.drain(&mut reg.cx());
+    while !reg.release_step(1 << 20) {}
+    assert_eq!(
+        reg.live(),
+        0,
+        "nothing left alive once every handle is closed"
+    );
+}
+
+#[test]
+fn a_record_reader_gets_a_whole_current_state_under_commits_and_trims() {
+    shuttle::check_random(|| unixrec_model(Unixrec::Whole), 20000);
+    shuttle::check_pct(|| unixrec_model(Unixrec::Whole), 5000, 3);
+}
+
+#[test]
+#[should_panic(expected = "found no usable state")]
+fn negative_control_a_trim_of_the_newest_state_leaves_a_reader_nothing() {
+    shuttle::check_random(|| unixrec_model(Unixrec::TrimsNewest), 20000);
+}
+
+#[test]
+#[should_panic(expected = "a gone handle ended the walk")]
+fn negative_control_a_reader_that_ends_on_a_gone_handle_fails() {
+    shuttle::check_random(|| unixrec_model(Unixrec::NoSkip), 20000);
+}
+
+#[test]
+#[should_panic(expected = "older than the")]
+fn negative_control_a_reader_of_the_front_message_gets_an_older_state() {
+    shuttle::check_random(|| unixrec_model(Unixrec::ReadsFront), 20000);
+}

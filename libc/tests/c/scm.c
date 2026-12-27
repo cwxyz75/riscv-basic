@@ -773,6 +773,46 @@ static int self_mode(void) {
     return failures ? 1 : 0;
 }
 
+/* OQ7: a description that two processes share (a fresh stream socket, shared by `fork`), connected by one holder (a commit to the description's record that carries the connection's
+ * handle), and then sent over the connection to the other end, so that it is queued in its own end's queue. Every descriptor is then closed. The record holds the connection's end in the
+ * queue of its own channel (nothing in the record service holds it), the description is held by that queue alone, and the collector frees all of it, so that the record service has no record
+ * left (the suite asks it when the program ends, with the collector settled). */
+static int cycle_mode(void) {
+    for (int i = 0; i < 12; i++) {
+        char path[160];
+        snprintf(path, sizeof path, "%s/scm-cycle-%d-%d", dir, (int)getpid(), i);
+        unlink(path);
+        struct sockaddr_un a;
+        memset(&a, 0, sizeof a);
+        a.sun_family = AF_UNIX;
+        strcpy(a.sun_path, path);
+        int l = socket(AF_UNIX, SOCK_STREAM, 0);
+        int c = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (l < 0 || c < 0 || bind(l, (struct sockaddr *)&a, sizeof a) != 0 || listen(l, 2) != 0) {
+            CHECK(0, "a listener and a fresh socket for the cycle");
+            break;
+        }
+        pid_t pid = fork();
+        if (pid == 0) {
+            /* (the child is the holder that connects: the commit that carries the connection's end) */
+            _exit(connect(c, (struct sockaddr *)&a, sizeof a) == 0 ? 0 : 1);
+        }
+        int status = -1;
+        CHECKQ(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, "the other holder connects the shared socket");
+        int s = accept(l, NULL, NULL);
+        CHECKQ(s >= 0, "the listener accepts it");
+        /* (the connected description, whose state the other holder made, is sent over the connection to the end that is its own peer: it is queued in its own queue) */
+        CHECKQ(s >= 0 && send_fds(s, &c, 1, "c", 1, 0) == 1, "the shared description is sent into its own queue");
+        if (s >= 0)
+            close(s);
+        close(c);
+        close(l);
+        unlink(path);
+    }
+    printf(failures ? "FAILED: %d\n" : "all ok\n", failures);
+    return failures ? 1 : 0;
+}
+
 int scm_test(int argc, char **argv) {
     const char *mode = argc > 2 ? argv[2] : "run";
     if (argc > 3) dir = argv[3];
@@ -781,8 +821,9 @@ int scm_test(int argc, char **argv) {
     if (strcmp(mode, "worker") == 0) return worker_mode();
     if (strcmp(mode, "never") == 0) return never_mode();
     if (strcmp(mode, "self") == 0) return self_mode();
+    if (strcmp(mode, "cycle") == 0) return cycle_mode();
     if (strcmp(mode, "run") != 0) {
-        printf("usage: ctest scm run|worker|never|self [DIR]\n");
+        printf("usage: ctest scm run|worker|never|self|cycle [DIR]\n");
         return 2;
     }
     kinds();

@@ -66795,6 +66795,16 @@ fn a_socket_queued_in_itself_is_collected() -> Outcome {
     r
 }
 
+/// OQ7 (OD465, OD467; acceptance): a description that two processes share (a fresh stream socket shared by `fork`), connected by one holder (a commit to its record that carries the connection's
+/// end), and sent over the connection into its own end's queue, is held by queues alone once every descriptor is closed: the record holds no handle of its own, so the collector frees the cycle
+/// and the record service has no record left (the rig asks it, with the collector settled). Before OQ7 the service's table held the connection's end, which no collector reaches.
+fn a_shared_description_sent_into_its_own_queue_is_collected() -> Outcome {
+    CTEST_COLLECTED.store(true, Ordering::SeqCst);
+    let r = scm_mode(b"cycle");
+    CTEST_COLLECTED.store(false, Ordering::SeqCst);
+    r
+}
+
 /// SKT7 (OD398): a connect to a listener that is full waits for an accept (`ctest unix fullwait`): the blocking connect of a child does not return while the listener's one place is taken, and does when the
 /// parent accepts; a nonblocking connect and one with a send timeout are `EAGAIN`; each accept makes a place.
 fn a_connect_to_a_full_listener_waits_for_an_accept() -> Outcome {
@@ -66858,127 +66868,312 @@ fn unixd_call(ch: u64, req: &[u8], send: &[u64]) -> Result<(i32, Vec<u8>, Vec<u6
     Ok((st, rest.to_vec(), hs[..nh].to_vec()))
 }
 
-/// D31: the record service. A record is made, read, and claimed; a second claim waits for the first and is answered, with the state the first committed, when it commits; a claimant that
-/// dies lets the next have the claim with the state as it was; a claim of a version the record has is answered with no body; and the record goes with its last holder's handle.
+/// A `Make` as the library makes it (OQ7, finding 1 of the review): **the caller makes the record's channel** and sends the server's end after the state's handles, so that the caller's job
+/// pays for the queue. `(status, R)`: `R` is the caller's end (closed when the service refused).
+fn unixd_make(conn: u64, txid: u32, body: &[u8], hs: &[u64]) -> Result<(i32, u64), Detail> {
+    use proto::unixrec as pu;
+    let (r, theirs) = channel()?;
+    let req = pu::encode_make(txid, hs.len(), body).map_err(|_| msg_at(line!()))?;
+    let mut send = hs.to_vec();
+    send.push(theirs);
+    let (code, _, got) = unixd_call(conn, &req, &send)?;
+    for h in got {
+        sys::handle_close(h);
+    }
+    if code != pu::status::OK {
+        sys::handle_close(r);
+    }
+    Ok((code, r))
+}
+
+/// A claim that is **called** and waits (the record is claimed): the call's short deadline passes with the request read and not answered, so the server holds the claim in its line and
+/// the answer, when it comes, finds no caller. Returns the caller's end `T` of the claim. (A claim that is written, not called, is dropped on `R`: see the test that says so.)
+fn unixd_claim_waits(r: u64, txid: u32) -> Result<u64, Detail> {
+    use proto::unixrec as pu;
+    let (t, theirs) = channel()?;
+    let req = pu::encode_claim(txid).map_err(|_| msg_at(line!()))?;
+    let mut rep = [0u8; 64];
+    let mut got = [0u64; 3];
+    // (a call whose request the server had not read when the deadline passed is taken back with its handle in its slot, and is made again)
+    for _ in 0..20 {
+        let e = rt::rpc::call(
+            r,
+            &req,
+            &[theirs],
+            &mut rep,
+            &mut got,
+            sys::clock_get() + 100,
+        );
+        match e.err() {
+            Some(rt::rpc::CallError::TimedOut { delivered: true }) => return Ok(t),
+            Some(rt::rpc::CallError::TimedOut { delivered: false }) => {}
+            _ => break,
+        }
+    }
+    Err(msg_at(line!()))
+}
+
+/// The record service's counts once `records` and `claims` are what they are (a bounded wait: the server answers on its own hart).
+fn unixd_counts_are(conn: u64, want: (u32, u32, u32)) -> Outcome {
+    let mut c = unixd_counts(conn)?;
+    for _ in 0..50 {
+        if c == want {
+            break;
+        }
+        nap(100)?;
+        c = unixd_counts(conn)?;
+    }
+    ensure_eq!(
+        c,
+        want,
+        "the service's counts (records, claims held, claims waiting)"
+    );
+    Ok(())
+}
+
+/// One message of a record's channel `R` as a reader sees it: the version and body of a parked state with the kernel ids of its handles, or (`ver` None) a message that is no state (a
+/// reply the server wrote for a request that was written, not called).
+struct Queued {
+    ver: Option<u64>,
+    body: Vec<u8>,
+    koids: Vec<u64>,
+}
+
+/// What `R`'s queue holds, in order: a walk of `channel_read` PEEK|DUP|FROM, as the library's `fetch` makes it (the duplicates are closed again, and nothing is taken out).
+fn unixd_queue(r: u64) -> Result<Vec<Queued>, Detail> {
+    use proto::unixrec as pu;
+    let mut out = Vec::new();
+    let mut from = 0u64;
+    loop {
+        let mut buf = [0u8; 1100];
+        let mut hs = [0u64; 3];
+        let x = sys::channel_peek_dup_from(
+            r,
+            buf.as_mut_ptr(),
+            buf.len(),
+            hs.as_mut_ptr(),
+            hs.len(),
+            from,
+        );
+        if st(x) == Some(S::ShouldWait) {
+            break;
+        }
+        ensure_eq!(st(x), Some(S::Ok), "a peek of the record's queue");
+        let nh = x.a2 & 0xff;
+        from = (x.a2 >> 8) as u64 + 1;
+        let koids: Vec<u64> = hs[..nh]
+            .iter()
+            .map(|&h| sys::handle_basic(h).map_or(0, |b| b.koid))
+            .collect();
+        for &h in &hs[..nh] {
+            sys::handle_close(h);
+        }
+        let n = x.a1.min(buf.len());
+        out.push(match pu::decode_parked(&buf[..n]) {
+            Some((v, b)) => Queued {
+                ver: Some(v),
+                body: b.to_vec(),
+                koids,
+            },
+            None => Queued {
+                ver: None,
+                body: buf[..n].to_vec(),
+                koids,
+            },
+        });
+    }
+    Ok(out)
+}
+
+/// The kernel id of a handle.
+fn koid(h: u64) -> u64 {
+    sys::handle_basic(h).map_or(0, |b| b.koid)
+}
+
+/// The queue once it holds `want` messages (a bounded wait: the server writes on its own hart).
+fn unixd_queue_of(r: u64, want: usize) -> Result<Vec<Queued>, Detail> {
+    let mut q = unixd_queue(r)?;
+    for _ in 0..50 {
+        if q.len() >= want {
+            break;
+        }
+        nap(100)?;
+        q = unixd_queue(r)?;
+    }
+    ensure_eq!(q.len(), want, "the messages R's queue holds");
+    Ok(q)
+}
+
+/// A claim's trim, as the library makes it: every message at the front older than `claim_ver` is taken out (with the rule of `proto::unixrec`), its handles closed.
+fn unixd_trim(r: u64, claim_ver: u64) -> Outcome {
+    use proto::unixrec as pu;
+    loop {
+        let mut buf = [0u8; 1100];
+        let p = sys::channel_peek(r, buf.as_mut_ptr(), buf.len());
+        if p.status != 0 {
+            return Ok(());
+        }
+        match pu::decode_parked(&buf[..p.a1.min(buf.len())]) {
+            Some((v, _)) if pu::trim_takes(v, claim_ver) => {}
+            _ => return Ok(()),
+        }
+        let mut hs = [0u64; 3];
+        let t = sys::channel_read(r, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), hs.len());
+        ensure_eq!(t.status, 0, "a trim takes the front message");
+        for &h in &hs[..t.a2] {
+            sys::handle_close(h);
+        }
+    }
+}
+
+/// Take `n` messages out of `R`'s queue (a request that was written and not called has its answer there too), closing their handles.
+fn unixd_take(r: u64, n: usize) -> Outcome {
+    for _ in 0..n {
+        let mut buf = [0u8; 1100];
+        let mut hs = [0u64; 3];
+        let t = sys::channel_read(r, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), hs.len());
+        ensure_eq!(t.status, 0, "a message to take");
+        for &h in &hs[..t.a2] {
+            sys::handle_close(h);
+        }
+    }
+    Ok(())
+}
+
+/// The change bits of `R` that are up.
+fn unixd_bits(r: u64) -> u32 {
+    use proto::unixrec as pu;
+    sys::object_signals(r).a1 as u32 & (pu::CHANGED_A | pu::CHANGED_B)
+}
+
+/// D31: the record service. A record is made, claimed and committed; the state is parked in `R`'s queue as one message each (the version, the body and the handles of one commit), the
+/// server answers a claim with the version alone, a second claim waits for the first and is answered, with the version the first committed, when it commits; a claimant that dies lets
+/// the next have the claim with the state as it was; the change bit of `R` flips at each commit; and the record goes with its last holder's handle.
 fn unixd_keeps_a_record_and_hands_its_claim_in_turn() -> Outcome {
     use proto::unixrec as pu;
     let (_view, procs, conn) = start_unixd()?;
     // make: one record of two bytes and no handle
-    let req = pu::encode_make(1, 0, b"s1").map_err(|_| msg_at(line!()))?;
-    let (code, _, hs) = unixd_call(conn, &req, &[])?;
+    let (code, r) = unixd_make(conn, 1, b"s1", &[])?;
     ensure_eq!(
-        (code, hs.len()),
-        (pu::status::OK, 1),
-        "a record is made, with its one handle"
+        code,
+        pu::status::OK,
+        "a record is made, on the maker's channel"
     );
-    let r = hs[0];
     ensure_eq!(unixd_counts(conn)?, (1, 0, 0), "one record");
-    // an empty body is refused (it would mean `unchanged`)
-    let req = pu::encode_make(2, 0, b"").map_err(|_| msg_at(line!()))?;
-    let (code, _, _) = unixd_call(conn, &req, &[])?;
+    // an empty body is refused (a state is never empty), and so is a Make that does not carry the server's end
+    let (code, _) = unixd_make(conn, 2, b"", &[])?;
     ensure_eq!(
         code,
         pu::status::BAD_REQUEST,
         "a record with no state is refused"
     );
-    // get: the state, then `unchanged` at its version
-    let req = pu::encode_get(3, 0).map_err(|_| msg_at(line!()))?;
-    let (code, rest, _) = unixd_call(r, &req, &[])?;
-    ensure_eq!(code, pu::status::OK, "get");
+    let req = pu::encode_make(3, 0, b"x").map_err(|_| msg_at(line!()))?;
     ensure_eq!(
-        pu::decode_state(&rest),
-        Some((1, &b"s1"[..])),
+        unixd_call(conn, &req, &[])?.0,
+        pu::status::BAD_REQUEST,
+        "a Make with no channel is refused"
+    );
+    // the state is one message in R's queue, version 1, and no change bit is up before a commit
+    let q = unixd_queue(r)?;
+    ensure_eq!(q.len(), 1, "the state is one message");
+    ensure_eq!(
+        (q[0].ver, &q[0].body[..], q[0].koids.len()),
+        (Some(1), &b"s1"[..], 0),
         "version 1 holds the body"
     );
-    let req = pu::encode_get(4, 1).map_err(|_| msg_at(line!()))?;
-    let (_, rest, _) = unixd_call(r, &req, &[])?;
+    ensure_eq!(unixd_bits(r), 0, "no change bit before a commit");
+    // `Get` is retired: a read is a peek of the queue
+    let retired = [3u8, 0, 0, 0, 2, 0, 0, 0];
     ensure_eq!(
-        pu::decode_state(&rest),
-        Some((1, &b""[..])),
-        "at its own version, no body"
+        unixd_call(r, &retired, &[])?.0,
+        pu::status::BAD_REQUEST,
+        "op 2 is gone"
     );
-    // the first claim
+    // a request that is written, not called, has no answer: it is dropped, so that R's queue carries states and nothing else
+    let (tw, tw_theirs) = channel()?;
+    let req = pu::encode_claim(4).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        st(sys::channel_write(
+            r,
+            req.as_ptr(),
+            req.len(),
+            &tw_theirs,
+            1
+        )),
+        Some(S::Ok),
+        "a claim is written"
+    );
+    nap(300)?;
+    ensure!(
+        unixd_queue(r)?.iter().all(|m| m.ver.is_some()),
+        "R's queue holds states only"
+    );
+    ensure_eq!(
+        unixd_counts(conn)?,
+        (1, 0, 0),
+        "and the written claim made no claim"
+    );
+    sys::handle_close(tw);
+    // the first claim: the answer is the version
     let (t1, t1_theirs) = channel()?;
-    let req = pu::encode_claim(5, 1).map_err(|_| msg_at(line!()))?;
+    let req = pu::encode_claim(5).map_err(|_| msg_at(line!()))?;
     let (code, rest, _) = unixd_call(r, &req, &[t1_theirs])?;
     ensure_eq!(code, pu::status::OK, "the first claim is granted");
-    ensure_eq!(
-        pu::decode_state(&rest),
-        Some((1, &b""[..])),
-        "(the claimant had version 1)"
-    );
+    ensure_eq!(pu::decode_ver(&rest), Some(1), "at version 1");
     ensure_eq!(unixd_counts(conn)?, (1, 1, 0), "one claim held");
-    // a second claim waits (it is written, and its answer is not there)
-    let (t2, t2_theirs) = channel()?;
-    let req = pu::encode_claim(6, 0).map_err(|_| msg_at(line!()))?;
-    ensure_eq!(
-        st(sys::channel_write(
-            r,
-            req.as_ptr(),
-            req.len(),
-            &t2_theirs,
-            1
-        )),
-        Some(S::Ok),
-        "the second claim is written"
-    );
-    let w = sys::object_wait(r, sig::READABLE, sys::clock_get() + 300);
-    ensure!(
-        w.status != 0,
-        "the second claim is not answered while the first is held"
-    );
-    ensure_eq!(unixd_counts(conn)?, (1, 1, 1), "one claim waits");
-    // the first commits, with a new body; the second is answered with it
-    let req = pu::encode_commit(7, false, b"s2").map_err(|_| msg_at(line!()))?;
+    // a second claim waits (called; its answer is not there)
+    let t2 = unixd_claim_waits(r, 6)?;
+    unixd_counts_are(conn, (1, 1, 1))?;
+    // the first commits, with a new body; the new state is queued behind the old, the version rose, a change bit flipped; the second claim now holds the record
+    let req = pu::encode_commit(7, b"s2").map_err(|_| msg_at(line!()))?;
     let (code, rest, _) = unixd_call(t1, &req, &[])?;
     ensure_eq!(code, pu::status::OK, "commit");
+    ensure_eq!(pu::decode_ver(&rest), Some(2), "the version rose");
+    unixd_counts_are(conn, (1, 1, 0))?;
+    let q = unixd_queue(r)?;
+    ensure_eq!(q.len(), 2, "the old state and the new one");
     ensure_eq!(
-        pu::decode_state(&rest).map(|x| x.0),
-        Some(2),
-        "the version rose"
+        (q[0].ver, &q[0].body[..], q[1].ver, &q[1].body[..]),
+        (Some(1), &b"s1"[..], Some(2), &b"s2"[..]),
+        "the new state is queued behind the old: one message each, in order"
     );
-    let w = sys::object_wait(r, sig::READABLE, sys::clock_get() + 5000);
-    ensure_eq!(w.status, 0, "the second claim is answered");
-    let mut buf = [0u8; 256];
-    let mut hs = [0u64; 3];
-    let n = sys::channel_read(r, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), 3);
-    ensure_eq!(n.status, 0, "read the answer");
-    let (_, code, rest) = pu::decode_reply(&buf[..n.a1]).ok_or_else(|| msg_at(line!()))?;
-    ensure_eq!(code, pu::status::OK, "the second claim is granted");
     ensure_eq!(
-        pu::decode_state(rest),
-        Some((2, &b"s2"[..])),
-        "with the state the first committed"
+        unixd_bits(r),
+        proto::unixrec::CHANGED_A,
+        "the first commit raised bit A"
+    );
+    // (the second claimant takes out what is older than its claim)
+    unixd_trim(r, 2)?;
+    let q = unixd_queue(r)?;
+    ensure_eq!(
+        (q.len(), q[0].ver, &q[0].body[..]),
+        (1, Some(2), &b"s2"[..]),
+        "the trim took the older state out and left the newest"
     );
     sys::handle_close(t1);
-    // a claim whose holder dies without a commit passes on with the state as it was
-    let (t3, t3_theirs) = channel()?;
-    let req = pu::encode_claim(8, 2).map_err(|_| msg_at(line!()))?;
-    ensure_eq!(
-        st(sys::channel_write(
-            r,
-            req.as_ptr(),
-            req.len(),
-            &t3_theirs,
-            1
-        )),
-        Some(S::Ok),
-        "the third claim is written"
-    );
+    // a third claim waits behind the second; the second's holder dies without a commit, and the third has the record with the state as it was
+    let t3 = unixd_claim_waits(r, 8)?;
+    unixd_counts_are(conn, (1, 1, 1))?;
     sys::handle_close(t2);
-    let w = sys::object_wait(r, sig::READABLE, sys::clock_get() + 5000);
+    unixd_counts_are(conn, (1, 1, 0))?;
+    // the third commits: the other bit is the one that is up, and the version is the one after the state it was granted at (nothing was lost)
+    let req = pu::encode_commit(9, b"s3").map_err(|_| msg_at(line!()))?;
+    let (code, rest, _) = unixd_call(t3, &req, &[])?;
     ensure_eq!(
-        w.status,
-        0,
-        "the third claim is answered when the second's holder is gone"
+        (code, pu::decode_ver(&rest)),
+        (pu::status::OK, Some(3)),
+        "the third commit"
     );
-    let n = sys::channel_read(r, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), 3);
-    let (_, code, rest) = pu::decode_reply(&buf[..n.a1]).ok_or_else(|| msg_at(line!()))?;
-    ensure_eq!(code, pu::status::OK, "the third claim is granted");
     ensure_eq!(
-        pu::decode_state(rest),
-        Some((2, &b""[..])),
-        "at the version it had, nothing was lost"
+        unixd_bits(r),
+        proto::unixrec::CHANGED_B,
+        "the second commit flipped the bits"
+    );
+    let q = unixd_queue(r)?;
+    ensure_eq!(
+        (q.len(), q[1].ver, &q[1].body[..]),
+        (2, Some(3), &b"s3"[..]),
+        "the newest state is the last message"
     );
     sys::handle_close(t3);
     // the record goes with its handle
@@ -67004,120 +67199,140 @@ fn unixd_keeps_a_record_and_hands_its_claim_in_turn() -> Outcome {
     Ok(())
 }
 
-/// D31: what the record service does with handles, and what it refuses: a record keeps the handles it was made with and hands out duplicates; a commit that keeps them leaves them, one that does
-/// not replaces them; a commit that is none (keep and handles together), a commit or a release by one that holds no claim, a claim with no channel, and a claim over the limit are refused, and a
-/// release ends a claim with no change, so that the next is answered.
+/// OQ7 (OD465): the record service holds no handle. A record made with a handle and a commit that replaces it park the handles in `R`'s queue (one message each, with the version and the
+/// body), and nothing in the server's table: with the server killed the handles are still held, by the queue, and they go with `R`. What is not a connection's to do, a commit that
+/// carries too many handles, and a record's claims over the limit are refused, and a release ends a claim with no change, so that the next is answered.
 fn unixd_keeps_handles_and_refuses_what_is_not_theirs() -> Outcome {
     use proto::unixrec as pu;
     let (_view, procs, conn) = start_unixd()?;
-    let e = sys::event_create();
-    ensure_eq!(e.status, 0, "an event to keep");
-    let req = pu::encode_make(1, 1, b"h1").map_err(|_| msg_at(line!()))?;
-    let (code, _, hs) = unixd_call(conn, &req, &[e.a1 as u64])?;
+    // what a maker may not hand the server as its end of `R`: an end that cannot be written or cannot signal its peer, an end with something queued already, and an event
+    let req = pu::encode_make(90, 0, b"x").map_err(|_| msg_at(line!()))?;
+    let (_keep, theirs) = channel()?;
+    let weak = ok(
+        sys::handle_duplicate(theirs, Rights::READ.0 | Rights::TRANSFER.0),
+        "an end without WRITE and SIGNAL_PEER (it can still be sent)",
+    )?
+    .a1 as u64;
+    sys::handle_close(theirs);
     ensure_eq!(
-        (code, hs.len()),
-        (pu::status::OK, 1),
-        "a record with a handle"
+        unixd_call(conn, &req, &[weak])?.0,
+        pu::status::BAD_REQUEST,
+        "an end that cannot be written is refused"
     );
-    let r = hs[0];
-    let get = |txid: u32, since: u64| -> Result<(i32, Vec<u8>, usize), Detail> {
-        let req = pu::encode_get(txid, since).map_err(|_| msg_at(line!()))?;
-        let (c, rest, hs) = unixd_call(r, &req, &[])?;
-        let n = hs.len();
-        for h in hs {
-            sys::handle_close(h);
-        }
-        Ok((c, rest, n))
-    };
-    let (_, rest, n) = get(2, 0)?;
+    let (r_queued, theirs) = channel()?;
     ensure_eq!(
-        (pu::decode_state(&rest), n),
-        (Some((1, &b"h1"[..])), 1),
-        "the state, and a duplicate of the handle"
+        st(sys::channel_write(
+            r_queued,
+            b"x".as_ptr(),
+            1,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "a message for the server's end"
     );
-    // a claim, and a commit that keeps the handle
-    let claim = |txid: u32| -> Result<(u64, i32), Detail> {
+    ensure_eq!(
+        unixd_call(conn, &req, &[theirs])?.0,
+        pu::status::BAD_REQUEST,
+        "an end with a message queued already is refused"
+    );
+    let ev = event()?;
+    ensure_eq!(
+        unixd_call(conn, &req, &[ev])?.0,
+        pu::status::BAD_REQUEST,
+        "an event is no end of a record's channel"
+    );
+    ensure_eq!(unixd_counts(conn)?, (0, 0, 0), "none of them made a record");
+    let (c1, c1_peer) = channel()?;
+    let k1 = koid(c1);
+    let (code, r) = unixd_make(conn, 1, b"h1", &[c1])?;
+    ensure_eq!(code, pu::status::OK, "a record with a handle");
+    let q = unixd_queue(r)?;
+    ensure_eq!(
+        (q.len(), q[0].ver, &q[0].body[..], &q[0].koids[..]),
+        (1, Some(1), &b"h1"[..], &[k1][..]),
+        "the state and the handle are one message in R's queue"
+    );
+    let claim = |txid: u32| -> Result<(u64, i32, Option<u64>), Detail> {
         let (t, theirs) = channel()?;
-        let req = pu::encode_claim(txid, 0).map_err(|_| msg_at(line!()))?;
-        let (code, _, hs) = unixd_call(r, &req, &[theirs])?;
+        let req = pu::encode_claim(txid).map_err(|_| msg_at(line!()))?;
+        let (code, rest, hs) = unixd_call(r, &req, &[theirs])?;
         for h in hs {
             sys::handle_close(h);
         }
-        Ok((t, code))
+        Ok((t, code, pu::decode_ver(&rest)))
     };
-    let (t, code) = claim(3)?;
-    ensure_eq!(code, pu::status::OK, "a claim");
-    let req = pu::encode_commit(4, true, b"h2").map_err(|_| msg_at(line!()))?;
+    // a claim, and a commit that replaces the handle: the new message is queued behind the old and carries the new handle alone
+    let (t, code, v) = claim(3)?;
+    ensure_eq!((code, v), (pu::status::OK, Some(1)), "a claim");
+    let (c3, c3_peer) = channel()?;
+    let k3 = koid(c3);
+    let req = pu::encode_commit(4, b"h2").map_err(|_| msg_at(line!()))?;
     ensure_eq!(
-        unixd_call(t, &req, &[])?.0,
+        unixd_call(t, &req, &[c3])?.0,
         pu::status::OK,
-        "a commit that keeps"
+        "a commit that replaces the handle"
     );
     sys::handle_close(t);
-    let (_, rest, n) = get(5, 0)?;
+    let q = unixd_queue(r)?;
+    ensure_eq!(q.len(), 2, "the old state and the new one");
     ensure_eq!(
-        (pu::decode_state(&rest), n),
-        (Some((2, &b"h2"[..])), 1),
-        "the new body, and the handle kept"
+        (q[1].ver, &q[1].body[..], &q[1].koids[..]),
+        (Some(2), &b"h2"[..], &[k3][..]),
+        "the newest message holds its own body with its own handle"
     );
-    // a commit that keeps and carries handles is no commit; the claim is still held, and a release ends it
-    let (t, code) = claim(6)?;
-    ensure_eq!(code, pu::status::OK, "a claim");
-    let e2 = sys::event_create();
-    ensure_eq!(e2.status, 0, "an event to send");
-    let req = pu::encode_commit(7, true, b"bad").map_err(|_| msg_at(line!()))?;
     ensure_eq!(
-        unixd_call(t, &req, &[e2.a1 as u64])?.0,
+        (q[0].ver, &q[0].koids[..]),
+        (Some(1), &[k1][..]),
+        "the old message still holds the old state's handle until a claim takes it out"
+    );
+    // a commit that carries more handles than a state may is refused; the claim is still held, and a release ends it
+    let (t, code, v) = claim(6)?;
+    ensure_eq!((code, v), (pu::status::OK, Some(2)), "a claim");
+    let mut four = Vec::new();
+    for _ in 0..4 {
+        four.push(event()?);
+    }
+    let req = pu::encode_commit(7, b"bad").map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        unixd_call(t, &req, &four)?.0,
         pu::status::BAD_REQUEST,
-        "keep with handles is refused"
+        "four handles are refused"
     );
-    let (t_next, theirs) = channel()?;
-    let req = pu::encode_claim(8, 0).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(unixd_queue(r)?.len(), 2, "a refused commit parks nothing");
     ensure_eq!(
-        st(sys::channel_write(r, req.as_ptr(), req.len(), &theirs, 1)),
-        Some(S::Ok),
-        "a claim waits"
+        unixd_bits(r),
+        proto::unixrec::CHANGED_A,
+        "and flips nothing"
     );
-    let w = sys::object_wait(r, sig::READABLE, sys::clock_get() + 300);
-    ensure!(w.status != 0, "it is not answered while the first is held");
+    let t_next = unixd_claim_waits(r, 8)?;
+    unixd_counts_are(conn, (1, 1, 1))?;
     let req = pu::encode_release(9).map_err(|_| msg_at(line!()))?;
     ensure_eq!(unixd_call(t, &req, &[])?.0, pu::status::OK, "a release");
-    let w = sys::object_wait(r, sig::READABLE, sys::clock_get() + 5000);
-    ensure_eq!(
-        w.status,
-        0,
-        "the claim that waited is answered at the release"
-    );
-    let mut buf = [0u8; 256];
-    let mut got = [0u64; 3];
-    let n = sys::channel_read(r, buf.as_mut_ptr(), buf.len(), got.as_mut_ptr(), 3);
-    ensure_eq!(n.status, 0, "read the answer");
-    for &h in &got[..n.a2] {
-        sys::handle_close(h);
-    }
-    let (_, code, rest) = pu::decode_reply(&buf[..n.a1]).ok_or_else(|| msg_at(line!()))?;
-    ensure_eq!(
-        (code, pu::decode_state(rest).map(|x| x.0)),
-        (pu::status::OK, Some(2)),
-        "at the version the release left (no change)"
-    );
+    unixd_counts_are(conn, (1, 1, 0))?;
     sys::handle_close(t);
-    // a commit that replaces the handles
-    let req = pu::encode_commit(10, false, b"h3").map_err(|_| msg_at(line!()))?;
+    // a commit with no handle: the newest message holds none
+    let req = pu::encode_commit(10, b"h3").map_err(|_| msg_at(line!()))?;
     ensure_eq!(
         unixd_call(t_next, &req, &[])?.0,
         pu::status::OK,
-        "a commit that replaces"
+        "a commit with no handle"
     );
     sys::handle_close(t_next);
-    let (_, rest, n) = get(11, 0)?;
+    let q = unixd_queue(r)?;
     ensure_eq!(
-        (pu::decode_state(&rest), n),
-        (Some((3, &b"h3"[..])), 0),
-        "the handle is gone with the replaced state"
+        (q.len(), q[2].ver, &q[2].body[..], q[2].koids.len()),
+        (3, Some(3), &b"h3"[..], 0),
+        "the state holds no handle (the older two stay until a claim takes them out: the release was not a commit)"
     );
-    // what is not theirs: a commit and a release on the record's own connection, a claim with no channel, a get on a claim's
-    let req = pu::encode_commit(12, false, b"x").map_err(|_| msg_at(line!()))?;
+    unixd_trim(r, 3)?;
+    ensure_eq!(
+        unixd_queue(r)?.len(),
+        1,
+        "a claim at version 3 leaves the newest alone"
+    );
+    // what is not theirs: a commit and a release on the record's own connection, a claim with no channel, a commit on the service's
+    let req = pu::encode_commit(12, b"x").map_err(|_| msg_at(line!()))?;
     ensure_eq!(
         unixd_call(r, &req, &[])?.0,
         pu::status::NOT_YOURS,
@@ -67129,39 +67344,26 @@ fn unixd_keeps_handles_and_refuses_what_is_not_theirs() -> Outcome {
         pu::status::NOT_YOURS,
         "no release on R"
     );
-    let req = pu::encode_claim(14, 0).map_err(|_| msg_at(line!()))?;
+    let req = pu::encode_claim(14).map_err(|_| msg_at(line!()))?;
     ensure_eq!(
         unixd_call(r, &req, &[])?.0,
         pu::status::NOT_YOURS,
         "a claim with no channel"
     );
-    let req = pu::encode_claim(15, 0).map_err(|_| msg_at(line!()))?;
+    let req = pu::encode_claim(15).map_err(|_| msg_at(line!()))?;
     ensure_eq!(
         unixd_call(conn, &req, &[])?.0,
         pu::status::NOT_YOURS,
         "no claim on the service"
     );
-    let (t, code) = claim(16)?;
+    let (t, code, _) = claim(16)?;
     ensure_eq!(code, pu::status::OK, "a claim");
-    let req = pu::encode_get(17, 0).map_err(|_| msg_at(line!()))?;
-    ensure_eq!(
-        unixd_call(t, &req, &[])?.0,
-        pu::status::NOT_YOURS,
-        "no get on a claim"
-    );
     // the limit of claims on one record: this one and thirty-one that wait are the most
     let mut waiting: Vec<u64> = Vec::new();
     for i in 0..31u32 {
-        let (mine, theirs) = channel()?;
-        let req = pu::encode_claim(100 + i, 0).map_err(|_| msg_at(line!()))?;
-        ensure_eq!(
-            st(sys::channel_write(r, req.as_ptr(), req.len(), &theirs, 1)),
-            Some(S::Ok),
-            "a claim waits"
-        );
-        waiting.push(mine);
+        waiting.push(unixd_claim_waits(r, 100 + i)?);
     }
-    let (extra, code) = claim(200)?;
+    let (extra, code, _) = claim(200)?;
     ensure_eq!(code, pu::status::QUOTA, "a thirty-third claim is refused");
     sys::handle_close(extra);
     for h in waiting {
@@ -67169,6 +67371,7 @@ fn unixd_keeps_handles_and_refuses_what_is_not_theirs() -> Outcome {
     }
     sys::handle_close(t);
     sys::handle_close(r);
+    // the server's own table holds no handle: with the record's holder gone, the handles it parked are gone with R's queue, and the peers see the end
     let mut counts = unixd_counts(conn)?;
     for _ in 0..50 {
         if counts.0 == 0 {
@@ -67178,10 +67381,315 @@ fn unixd_keeps_handles_and_refuses_what_is_not_theirs() -> Outcome {
         counts = unixd_counts(conn)?;
     }
     ensure_eq!(counts, (0, 0, 0), "everything is gone with the last holder");
+    for p in [c1_peer, c3_peer] {
+        wait_signal(
+            p,
+            sig::PEER_CLOSED,
+            5000,
+            "a parked handle goes with R's queue",
+        )?;
+    }
     sys::handle_close(conn);
     for &p in procs.iter().rev() {
         sys::process_kill(p, 0);
         wait_ended(p, 20_000)?;
+    }
+    Ok(())
+}
+
+/// OQ7 (finding 1 of the review of #1537): the states parked in `R`'s queue are **the maker's to pay for**. The record's channel is made by the maker (here: in a job with a small
+/// IPC-byte limit, which stands for the maker's job) and its other end is the server's; a message queued at `R` is charged to the job `R` was made in, so a holder that sets `R`'s
+/// capacity as large as it likes and never takes an old state out fills **that job's quota** and no more: the server answers `QUOTA`, the job's usage never passes its limit, a
+/// holder that takes the old states out has room again, and a record whose maker's job is killed is still served (a job is an account, not the owner of the objects: the channel lives
+/// with its holders) until its last holder lets go, when the job's usage is back to nothing.
+fn unixd_parked_states_are_charged_to_the_maker_not_the_server() -> Outcome {
+    use proto::unixrec as pu;
+    const L: u64 = 64 * 1024;
+    let (_view, procs, conn) = start_unixd()?;
+    let (_root, j) = ipc_limited_job(L)?;
+    let rr = ok(sys::channel_create_in(j), "R made in the maker's job")?;
+    let (r, theirs) = (rr.a1 as u64, rr.a2 as u64);
+    let req = pu::encode_make(1, 0, b"m1").map_err(|_| msg_at(line!()))?;
+    let (code, _, got) = unixd_call(conn, &req, &[theirs])?;
+    for h in got {
+        sys::handle_close(h);
+    }
+    ensure_eq!(code, pu::status::OK, "a record on the maker's channel");
+    // (a holder asks for as much queue as it likes: the limit that bounds it is the job's)
+    ensure_eq!(
+        st(sys::channel_set_capacity(r, 1 << 30)),
+        Some(S::Ok),
+        "a holder sets the capacity as large as it likes (it needs READ only)"
+    );
+    let body = [7u8; 900];
+    // one claim and commit: the answer's status (a commit that finds no room is refused, and the record stays as it was)
+    let commit_once = |txid: u32| -> Result<i32, Detail> {
+        let (t, t_theirs) = channel()?;
+        let req = pu::encode_claim(txid).map_err(|_| msg_at(line!()))?;
+        let (code, _, got) = unixd_call(r, &req, &[t_theirs])?;
+        for h in got {
+            sys::handle_close(h);
+        }
+        ensure_eq!(code, pu::status::OK, "a claim");
+        let req = pu::encode_commit(txid + 1, &body).map_err(|_| msg_at(line!()))?;
+        let (code, _, _) = unixd_call(t, &req, &[])?;
+        sys::handle_close(t);
+        Ok(code)
+    };
+    let mut refused = None;
+    let mut parked = 1;
+    for i in 0..200u32 {
+        let code = commit_once(10 + 2 * i)?;
+        ensure!(
+            job_use(j, R::IpcBytes)?.0 <= L,
+            "the maker's job is never charged past its limit"
+        );
+        if code != pu::status::OK {
+            refused = Some(code);
+            break;
+        }
+        parked += 1;
+    }
+    ensure_eq!(
+        refused,
+        Some(pu::status::QUOTA),
+        "a record whose states are never taken out fills the maker's quota and is refused with QUOTA (after {parked} states)"
+    );
+    ensure_eq!(
+        unixd_queue(r)?.len(),
+        parked,
+        "a refused commit parks nothing"
+    );
+    // a holder that takes the old states out has room again
+    unixd_take(r, parked - 1)?;
+    ensure_eq!(
+        commit_once(1000)?,
+        pu::status::OK,
+        "room again after the old states are taken out"
+    );
+    // the maker's job is killed: the channel is not its to end; the record is served until its last holder lets go
+    sys::job_kill(j, 0);
+    // (a job is an account: `job_kill` ends its processes and threads, and leaves its limit and its charges, so a state parks as before while there is room: the queue holds the
+    // newest two, and one more fits)
+    ensure_eq!(
+        commit_once(2000)?,
+        pu::status::OK,
+        "a commit after the maker's job was killed is parked: the record is still the maker's account, with room"
+    );
+    ensure_eq!(unixd_counts(conn)?.0, 1, "the record is still served");
+    sys::handle_close(r);
+    unixd_counts_are(conn, (0, 0, 0))?;
+    usage_settles(j, R::IpcBytes, 0, 5000)?;
+    sys::handle_close(conn);
+    for &p in procs.iter().rev() {
+        sys::process_kill(p, 0);
+        wait_ended(p, 20_000)?;
+    }
+    Ok(())
+}
+
+/// OQ7 (OD465, OD467; audit findings 1 and 2): what a holder that is killed mid-commit leaves. A committer killed right after it sent `Commit` (the request written, `T` closed, no look
+/// at the answer) has changed the record: the state is queued behind the old one, whole (the version, the body and the handle of the same commit, so a reader never pairs one version's
+/// body with another's handle), and a poller bound before it is woken by the bit the server flipped; the next claim is granted at the new version and takes out what is older. A
+/// committer killed before the server read its `Commit` changed nothing. Commits that were never trimmed (and a claimant that died halfway through its trim) leave a queue whose last
+/// message is the newest state. The server holds no handle: killed, it leaves the handles of the newest state in `R`'s queue, and they go with `R`.
+fn unixd_commits_whole_and_a_killed_holder_leaves_a_consistent_record() -> Outcome {
+    use proto::unixrec as pu;
+    let (_view, procs, conn) = start_unixd()?;
+    let (e1, e1_peer) = channel()?;
+    let k1 = koid(e1);
+    let (code, r) = unixd_make(conn, 1, b"v1", &[e1])?;
+    ensure_eq!(code, pu::status::OK, "a record with a handle");
+    let claim = |txid: u32| -> Result<(u64, Option<u64>), Detail> {
+        let (t, theirs) = channel()?;
+        let req = pu::encode_claim(txid).map_err(|_| msg_at(line!()))?;
+        let (code, rest, hs) = unixd_call(r, &req, &[theirs])?;
+        for h in hs {
+            sys::handle_close(h);
+        }
+        ensure_eq!(code, pu::status::OK, "a claim");
+        Ok((t, pu::decode_ver(&rest)))
+    };
+    let commit = |t: u64, txid: u32, body: &[u8], hs: &[u64]| -> Result<Option<u64>, Detail> {
+        let req = pu::encode_commit(txid, body).map_err(|_| msg_at(line!()))?;
+        let (code, rest, _) = unixd_call(t, &req, hs)?;
+        ensure_eq!(code, pu::status::OK, "a commit");
+        Ok(pu::decode_ver(&rest))
+    };
+    let shape = |q: &[Queued]| -> Vec<(Option<u64>, Vec<u8>, Vec<u64>)> {
+        q.iter()
+            .map(|m| (m.ver, m.body.clone(), m.koids.clone()))
+            .collect()
+    };
+    // 1. a committer killed right after it sent `Commit`: nothing after that is its step
+    let (ta, v) = claim(2)?;
+    ensure_eq!(v, Some(1), "the first claim is granted at version 1");
+    let (e2, e2_peer) = channel()?;
+    let k2 = koid(e2);
+    let down = if unixd_bits(r) & pu::CHANGED_A != 0 {
+        pu::CHANGED_B
+    } else {
+        pu::CHANGED_A
+    };
+    let req = pu::encode_commit(3, b"v2").map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        st(sys::channel_write(ta, req.as_ptr(), req.len(), &e2, 1)),
+        Some(S::Ok),
+        "the commit is written"
+    );
+    // (the committer is killed: its end of the claim's channel closes, and its answer is never read)
+    sys::handle_close(ta);
+    let w = sys::object_wait(r, down, sys::clock_get() + 5000);
+    ensure_eq!(
+        w.status,
+        0,
+        "a poller bound to the bit that was down before the commit is woken though the committer is gone"
+    );
+    let q = unixd_queue_of(r, 2)?;
+    ensure_eq!(
+        shape(&q),
+        alloc::vec![
+            (Some(1), b"v1".to_vec(), alloc::vec![k1]),
+            (Some(2), b"v2".to_vec(), alloc::vec![k2])
+        ],
+        "the new state is queued behind the old, whole: its body with its own handle"
+    );
+    // 2. the next claim is granted at the new version, and takes out what is older
+    let (tb, v) = claim(4)?;
+    ensure_eq!(v, Some(2), "the next claim is granted at version 2");
+    unixd_trim(r, 2)?;
+    let q = unixd_queue(r)?;
+    ensure_eq!(
+        shape(&q),
+        alloc::vec![(Some(2), b"v2".to_vec(), alloc::vec![k2])],
+        "the trim leaves the newest state alone"
+    );
+    wait_signal(
+        e1_peer,
+        sig::PEER_CLOSED,
+        5000,
+        "the old state's handle was closed by the trim",
+    )?;
+    // 3. a claimant that died without a `Commit` (its `T` closed) changed nothing
+    sys::handle_close(tb);
+    let bits = unixd_bits(r);
+    let (tc, v) = claim(5)?;
+    ensure_eq!(v, Some(2), "the record is at version 2 still");
+    ensure_eq!(unixd_bits(r), bits, "and no bit flipped");
+    ensure_eq!(
+        shape(&unixd_queue(r)?),
+        alloc::vec![(Some(2), b"v2".to_vec(), alloc::vec![k2])],
+        "the queue is as it was"
+    );
+    // 4. commits that were never trimmed: the last message is the newest state, whatever the queue holds before it; a claimant that dies halfway through its trim leaves it so
+    let (e3, e3_peer) = channel()?;
+    let k3 = koid(e3);
+    // (3b. a committer killed after it wrote `Commit` and **before the server read it**: the server is suspended, the request is written and `T` closed, and the server is resumed. The
+    // server finds the `Commit` and then the close: the write was the act, so the state is parked whole and the bit is flipped, with no committer left to do anything)
+    let down3 = if unixd_bits(r) & pu::CHANGED_A != 0 {
+        pu::CHANGED_B
+    } else {
+        pu::CHANGED_A
+    };
+    let server = procs[1];
+    ensure_eq!(
+        st(sys::process_suspend(server)),
+        Some(S::Ok),
+        "the server is suspended"
+    );
+    let req = pu::encode_commit(6, b"v3").map_err(|_| msg_at(line!()))?;
+    let wrote = sys::channel_write(tc, req.as_ptr(), req.len(), &e3, 1);
+    sys::handle_close(tc);
+    ensure_eq!(
+        st(wrote),
+        Some(S::Ok),
+        "the commit is written to a server that does not read it"
+    );
+    ensure_eq!(
+        shape(&unixd_queue(r)?),
+        alloc::vec![(Some(2), b"v2".to_vec(), alloc::vec![k2])],
+        "nothing is parked while the server is suspended"
+    );
+    ensure_eq!(
+        st(sys::process_resume(server)),
+        Some(S::Ok),
+        "the server is resumed"
+    );
+    ensure_eq!(
+        sys::object_wait(r, down3, sys::clock_get() + 5000).status,
+        0,
+        "the bit that was down is raised by the server, the committer being dead"
+    );
+    ensure_eq!(
+        shape(&unixd_queue_of(r, 2)?),
+        alloc::vec![
+            (Some(2), b"v2".to_vec(), alloc::vec![k2]),
+            (Some(3), b"v3".to_vec(), alloc::vec![k3])
+        ],
+        "the commit of a dead committer is parked whole"
+    );
+    let (td, v) = claim(7)?;
+    ensure_eq!(v, Some(3), "a claim at version 3");
+    let (e4, e4_peer) = channel()?;
+    let k4 = koid(e4);
+    ensure_eq!(commit(td, 8, b"v4", &[e4])?, Some(4), "version 4");
+    let q = unixd_queue_of(r, 3)?;
+    ensure_eq!(
+        shape(&q),
+        alloc::vec![
+            (Some(2), b"v2".to_vec(), alloc::vec![k2]),
+            (Some(3), b"v3".to_vec(), alloc::vec![k3]),
+            (Some(4), b"v4".to_vec(), alloc::vec![k4])
+        ],
+        "three states, in version order"
+    );
+    let (te, v) = claim(9)?;
+    ensure_eq!(v, Some(4), "a claim at version 4");
+    // (it takes the oldest out and is killed)
+    unixd_take(r, 1)?;
+    sys::handle_close(te);
+    ensure_eq!(
+        shape(&unixd_queue(r)?),
+        alloc::vec![
+            (Some(3), b"v3".to_vec(), alloc::vec![k3]),
+            (Some(4), b"v4".to_vec(), alloc::vec![k4])
+        ],
+        "the newest state is the last whatever was left"
+    );
+    let (tf, v) = claim(10)?;
+    ensure_eq!(v, Some(4), "the next claim is at version 4");
+    unixd_trim(r, 4)?;
+    ensure_eq!(
+        shape(&unixd_queue(r)?),
+        alloc::vec![(Some(4), b"v4".to_vec(), alloc::vec![k4])],
+        "its trim leaves the newest alone"
+    );
+    wait_signal(
+        e3_peer,
+        sig::PEER_CLOSED,
+        5000,
+        "the older handle went with its message",
+    )?;
+    sys::handle_close(tf);
+    // 5. the server holds no handle: killed, it leaves the newest state's handle in R's queue, and it goes with R
+    for &p in procs.iter().rev() {
+        sys::process_kill(p, 0);
+        wait_ended(p, 20_000)?;
+    }
+    ensure_eq!(
+        shape(&unixd_queue(r)?),
+        alloc::vec![(Some(4), b"v4".to_vec(), alloc::vec![k4])],
+        "R's queue is its holders' alone: it outlives the server"
+    );
+    ensure_eq!(
+        sys::object_signals(e4_peer).a1 as u32 & sig::PEER_CLOSED,
+        0,
+        "the handle the state holds is held by the queue, not by the server"
+    );
+    sys::handle_close(r);
+    wait_signal(e4_peer, sig::PEER_CLOSED, 5000, "the handle goes with R")?;
+    for h in [e2_peer, e4_peer, conn] {
+        sys::handle_close(h);
     }
     Ok(())
 }
@@ -77013,6 +77521,14 @@ pub fn app_main() -> i32 {
             unixd_keeps_handles_and_refuses_what_is_not_theirs,
         ),
         (
+            "unixd_parked_states_are_charged_to_the_maker_not_the_server",
+            unixd_parked_states_are_charged_to_the_maker_not_the_server,
+        ),
+        (
+            "unixd_commits_whole_and_a_killed_holder_leaves_a_consistent_record",
+            unixd_commits_whole_and_a_killed_holder_leaves_a_consistent_record,
+        ),
+        (
             "what_a_holder_does_to_a_socket_after_fork_is_seen_by_the_other",
             what_a_holder_does_to_a_socket_after_fork_is_seen_by_the_other,
         ),
@@ -77035,6 +77551,10 @@ pub fn app_main() -> i32 {
         (
             "a_socket_queued_in_itself_is_collected",
             a_socket_queued_in_itself_is_collected,
+        ),
+        (
+            "a_shared_description_sent_into_its_own_queue_is_collected",
+            a_shared_description_sent_into_its_own_queue_is_collected,
         ),
         (
             "a_connect_to_a_full_listener_waits_for_an_accept",

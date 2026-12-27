@@ -12,6 +12,9 @@ use alloc::vec::Vec;
 pub struct Watch {
     pub object: u64,
     pub mask: u32,
+    /// Bind it edge-triggered **whatever the registration is** (the owner of the watch says so: a record's change bits, whose commits must each be a packet). Never inferred from the
+    /// mask: bits 24 to 31 are the user signals, which other objects use for other things, and those stay as the registration has them.
+    pub edge: bool,
 }
 
 /// No room for a binding.
