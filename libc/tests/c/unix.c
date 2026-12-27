@@ -1073,20 +1073,10 @@ static void a_failed_look_fails_a_receive_that_waits_for_a_name(void) {
    nothing of `poll`'s registrations. (a) A `poll` that registered a writable descriptor does not make the waits that follow spin (a level packet of the registration, taken and
    not slept on); (b) a registration of a shared socket keeps its edges through such a wait (the packet of a holder's commit is not thrown away); (c) a handler that runs in an eventfd
    write's sleep and waits for a name of its own does not take the outer wait's binding; (d) a `siglongjmp` out of a name wait leaves nothing that makes a later `poll` spin;
-   (e) a `fork` from a handler in a name wait: the child does not crash, and the parent's wait goes on. Every wait has an end of its own; a watchdog ends the program if one hangs. */
+   (e) a `fork` from a handler in a name wait: the child does not crash, and the parent's wait goes on. Every wait has an end of its own (a `fork` is refused in a process with a second thread, so there is no watchdog thread: the suite's own deadline ends a hang). */
 #ifndef STANDALONE
 #include <sys/eventfd.h>
 static unsigned long long calls_now(void) { return __os_syscall_count(); }
-
-static void *sleep_watchdog(void *arg) {
-    struct pollfd none = {-1, 0, 0};
-    (void)arg;
-    poll(&none, 0, 90000);
-    printf("FAIL: a wait hung (the watchdog)\n");
-    fflush(stdout);
-    _exit(1);
-    return NULL;
-}
 
 static int drain_fd;
 static void *drain_later(void *arg) {
@@ -1280,9 +1270,6 @@ static void a_fork_from_a_handler_in_a_name_wait_is_safe(void) {
 }
 
 static void waits_have_a_port_of_their_own(void) {
-    pthread_t w;
-    pthread_create(&w, NULL, sleep_watchdog, NULL);
-    pthread_detach(w);
     a_wait_does_not_share_a_port_with_poll();
     a_registration_of_a_shared_socket_keeps_its_edges_through_another_wait();
     a_nested_wait_in_a_handler_does_not_take_the_outer_wait();
