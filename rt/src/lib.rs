@@ -656,20 +656,21 @@ pub mod sys {
             ],
         )
     }
-    /// [`channel_peek_dup`] of the message `at` places behind the front one (OQ4: `channel_read_flags::INDEX`, the place in the bits from `TOKEN_SHIFT`): the queued messages no read
-    /// holds, in the order a read takes them. SHOULD_WAIT when the queue has none there.
-    pub fn channel_peek_dup_at(
+    /// [`channel_peek_dup`] of **the first message no read holds whose serial is at least `from`** (OQ4: `channel_read_flags::FROM`, the serial in the bits of the flags from
+    /// `TOKEN_SHIFT`; 0 is the front). `a2` is the message's handle count in the low bits and its serial from `TOKEN_SHIFT` up: the next call's `from` is that serial plus one.
+    /// SHOULD_WAIT when the queue has no message at or above `from`, whether or not the peer is gone.
+    pub fn channel_peek_dup_from(
         ch: u64,
         bytes: *mut u8,
         max_bytes: usize,
         handles: *mut u64,
         max_handles: usize,
-        at: u64,
+        from: u64,
     ) -> Ret {
         let f = abi::channel_read_flags::PEEK
             | abi::channel_read_flags::DUP
-            | abi::channel_read_flags::INDEX
-            | (at << abi::channel_read_flags::TOKEN_SHIFT);
+            | abi::channel_read_flags::FROM
+            | (from << abi::channel_read_flags::TOKEN_SHIFT);
         syscall(
             CHANNEL_READ,
             [

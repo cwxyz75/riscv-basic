@@ -9,8 +9,8 @@
 //!   `MSG_CTRUNC` when it has no room); a plain `read` or `recv` asks nothing, and the kernel closes the handle of the record it takes (Linux's `read()` drops descriptors). A call
 //!   ends at the end of the bytes written with a record, so it takes at most one.
 //! * **`MSG_PEEK`** returns the bytes and a **duplicate** of the record's bundle handle, which shares the bundle's queue; [`Bundle::duplicate`] makes it independent: it peeks the front
-//!   messages of the bundle with `channel_read` PEEK|DUP|INDEX, which duplicates each handle of the message into this process's table (a handle without DUPLICATE is skipped, and its record
-//!   left out: `MSG_CTRUNC`), and writes the messages to a new bundle. Every message of the bundle is peeked, each by its place in the queue (`channel_read` PEEK|DUP|INDEX), so a
+//!   messages of the bundle with `channel_read` PEEK|DUP|FROM, which duplicates each handle of the message into this process's table (a handle without DUPLICATE is skipped, and its record
+//!   left out: `MSG_CTRUNC`), and writes the messages to a new bundle. Every message of the bundle is peeked, each from the serial above the one before (`channel_read` PEEK|DUP|FROM), so a
 //!   peek of any number of descriptors up to 253 gets them all, as Linux's does.
 //!
 //! **Locks.** None of this file's own: the kernel's read claim orders two readers, and a write queues its bytes and its record in one take of the pair's locks, so two writers' rights are
@@ -57,13 +57,13 @@ impl BundleRule for Bundle {
     }
 
     fn duplicate(&self) -> Option<(Bundle, bool)> {
-        // (OQ4: every message of the bundle, each peeked by its place in the queue with PEEK|DUP|INDEX: the bundle's queue is its own, so what it holds now is the whole of it. A bundle
-        // that holds more messages than a received one is read for is a sender's own doing: the rest is not copied, and the call says `MSG_CTRUNC`)
+        // (OQ4: every message of the bundle, each peeked with PEEK|DUP|FROM from the serial above the one before: the cursor only rises, so no message is copied twice, whatever another
+        // holder of the bundle reads or puts back meanwhile. The bundle's queue is its own, so what it holds when the walk begins is the whole of it. A message that left before the walk
+        // reached it, or a bundle with more messages than a received one is read for, is a cut: `MSG_CTRUNC`)
         let count = rt::sys::channel_record(self.0).map_or(0, |i| i.queued_messages as usize);
-        let kept = count.min(crate::bundle::RIGHTS_MAX_MESSAGES);
         let mut msgs: Vec<fdbundle::Message> = Vec::new();
-        msgs.try_reserve_exact(kept).ok()?;
-        let mut dropped = count > kept;
+        msgs.try_reserve_exact(count.min(crate::bundle::RIGHTS_MAX_MESSAGES))
+            .ok()?;
         let close_all = |hs: &[u64]| {
             for &h in hs.iter().filter(|&&h| h != 0) {
                 rt::sys::handle_close(h);
@@ -77,22 +77,35 @@ impl BundleRule for Bundle {
         let mut bytes: Vec<u8> = Vec::new();
         bytes.try_reserve_exact(fdbundle::MAX_MESSAGE_BYTES).ok()?;
         bytes.resize(fdbundle::MAX_MESSAGE_BYTES, 0);
-        for at in 0..kept {
+        let (mut from, mut dropped) = (0u64, false);
+        loop {
+            if msgs.len() == crate::bundle::RIGHTS_MAX_MESSAGES {
+                dropped = true;
+                break;
+            }
             let mut hs = [0u64; fdbundle::MAX_MESSAGE_HANDLES];
-            let r = rt::sys::channel_peek_dup_at(
+            let r = rt::sys::channel_peek_dup_from(
                 self.0,
                 bytes.as_mut_ptr(),
                 bytes.len(),
                 hs.as_mut_ptr(),
                 hs.len(),
-                at as u64,
+                from,
             );
-            if r.status != 0 {
-                // (a table with no room, or a message another reader took meanwhile: nothing is delivered, and the call says it cut the control)
-                give_up(&msgs);
-                return None;
+            match r.status() {
+                Some(Status::Ok) => {}
+                // (nothing at or above the serial: the end of the walk, whether or not the peer is gone)
+                Some(Status::ShouldWait | Status::PeerClosed) if !msgs.is_empty() => break,
+                _ => {
+                    // (a table with no room, or nothing to look at: nothing is delivered, and the call says it cut the control)
+                    give_up(&msgs);
+                    return None;
+                }
             }
-            let (nb, nh) = (r.a1.min(bytes.len()), r.a2.min(hs.len()));
+            let nh = (r.a2 & ((1 << rt::abi::channel_read_flags::TOKEN_SHIFT) - 1)).min(hs.len());
+            let serial = r.a2 >> rt::abi::channel_read_flags::TOKEN_SHIFT;
+            from = (serial as u64).saturating_add(1);
+            let nb = r.a1.min(bytes.len());
             let Some(st) = fdbundle::without_skipped(&bytes[..nb], &hs[..nh]) else {
                 close_all(&hs[..nh]);
                 give_up(&msgs);
@@ -102,9 +115,8 @@ impl BundleRule for Bundle {
             dropped |= st.dropped;
             msgs.push(st.message);
         }
-        if msgs.is_empty() {
-            return None;
-        }
+        // (a message the count had that the walk never met was taken, or held by a reader, before the walk reached it)
+        dropped |= msgs.len() < count;
         // (the handles of the copy are the new bundle's now, or closed)
         let b = crate::bundle::seal(&msgs).ok()?;
         Some((Bundle(b), dropped))

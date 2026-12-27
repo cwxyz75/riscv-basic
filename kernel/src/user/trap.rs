@@ -567,14 +567,13 @@ fn stage_vec_in(a: [u64; 6]) -> Option<(u64, usize, ksys::Staged)> {
     }) {
         return None;
     }
-    Some((
-        flags,
-        total,
-        ksys::Staged {
-            data,
-            handles: Vec::new(),
-        },
-    ))
+    // (OQ2: a write that carries a handle (`a3`) is staged with it: the handle word rides in `handles` (a plain write's are none), and the staged write queues it with the bytes)
+    let mut handles: Vec<u8> = Vec::new();
+    if a[3] != 0 {
+        handles.try_reserve_exact(8).ok()?;
+        handles.extend_from_slice(&a[3].to_le_bytes());
+    }
+    Some((flags, total, ksys::Staged { data, handles }))
 }
 
 /// The record and the vector of a `socket_writev`, copied in once and checked: the flags, the buffers and their total (`None`: anything the call itself reports in its order).
@@ -3279,8 +3278,7 @@ fn sleeping_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Option<
 #[inline(never)]
 fn stage_call(n: usize, a: [u64; 6]) -> (usize, [u64; 6], Option<ksys::Staged>) {
     match n {
-        // (a write that carries a handle (`a3`) is not staged: the plain write has no place for it, and the handle would be dropped from the call with the bytes sent)
-        nr::SOCKET_WRITEV if a[3] == 0 => match stage_vec_in(a) {
+        nr::SOCKET_WRITEV => match stage_vec_in(a) {
             Some((flags, total, st)) => (
                 nr::SOCKET_WRITE,
                 [a[0], 0, total as u64, flags, 0, 0],
@@ -3288,7 +3286,6 @@ fn stage_call(n: usize, a: [u64; 6]) -> (usize, [u64; 6], Option<ksys::Staged>) 
             ),
             None => (n, a, None),
         },
-        nr::SOCKET_WRITEV => (n, a, None),
         _ => (n, a, stage_in(n, a)),
     }
 }

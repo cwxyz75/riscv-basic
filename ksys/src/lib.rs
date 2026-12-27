@@ -630,6 +630,17 @@ fn status_reply(r: Result<(Option<u64>, Option<u64>), Status>) -> Reply {
 fn socket_write_staged(a: &[u64; 6], c: &mut JobCtx<'_>, st: Staged) -> Result<usize, Status> {
     let flags = a[3];
     ipc::socket_write_check(&c.o.objs, &c.o.handles, h(a, 0), a[2] as usize, flags)?;
+    // (OQ2: a staged `socket_writev` that carries a handle keeps it in `st.handles`, one word: the write queues it with the bytes, in one take of the pair's locks, as the unstaged one does;
+    // the bytes are at least `OUTSIDE_COPY_MIN`, so the write has a place for it. A plain `socket_write` stages none)
+    if let Some(w) = st.handles.first_chunk::<8>() {
+        return ipc::socket_write_rights_in(
+            &mut c.o.objs,
+            c.o.handles.table(),
+            (h(a, 0), Handle(u64::from_le_bytes(*w))),
+            (&st.data, flags),
+            c.jobs,
+        );
+    }
     ipc::socket_write_in(
         &mut c.o.objs,
         &c.o.handles,
@@ -891,12 +902,12 @@ fn read_flags<M: PhysMem>(a: &[u64; 6], c: &Ctx<'_, M>) -> Result<(bool, Option<
     // (a peek names no message: its token is what it returns, so one sent with it is refused, not ignored)
     // (OQ2: DUP duplicates the handles of the message a peek looks at: without PEEK there is nothing to leave queued, so it is refused)
     let dup = low & abi::channel_read_flags::DUP != 0;
-    // (OQ4: INDEX looks at the message `token` places behind the front one: with PEEK and DUP, not with PARTIAL, and the place is at most INDEX_MAX)
-    let index = low & abi::channel_read_flags::INDEX != 0;
+    // (OQ4: FROM looks at the first message no read holds whose serial is at least `token`: with PEEK and DUP, not with PARTIAL)
+    let from = low & abi::channel_read_flags::FROM != 0;
     if low & !abi::channel_read_flags::ALL != 0
-        || (token != 0 && ((!part && !index) || (peek && !index)))
+        || (token != 0 && ((!part && !from) || (peek && !from)))
         || (dup && !peek)
-        || (index && (!peek || !dup || part || token > abi::channel_read_flags::INDEX_MAX))
+        || (from && (!peek || !dup || part))
     {
         return Err(Status::InvalidArgs);
     }
@@ -933,7 +944,8 @@ fn channel_peek<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
             return fail(st);
         }
     }
-    let a2 = if with_token {
+    // (with FROM the serial of the message looked at rides where PARTIAL's token does)
+    let a2 = if with_token || a[5] & abi::channel_read_flags::FROM != 0 {
         nh as u64 | (token << abi::channel_read_flags::TOKEN_SHIFT)
     } else {
         nh as u64
@@ -960,24 +972,20 @@ fn peek_message_copy<M: PhysMem>(
     let mut copy = |off: usize, bytes: &[u8]| {
         copy_to_user_in(aspace, &mut *mem, base.wrapping_add(off as u64), bytes)
     };
-    // (OQ4: INDEX names the message by its place in the queue, in the bits a token uses with PARTIAL)
-    let at = if a[5] & abi::channel_read_flags::INDEX != 0 {
-        (a[5] >> abi::channel_read_flags::TOKEN_SHIFT) as usize
-    } else {
-        0
-    };
+    // (OQ4: FROM names the first serial the peek may look at, in the bits a token uses with PARTIAL)
+    let from = (a[5] & abi::channel_read_flags::FROM != 0)
+        .then_some(a[5] >> abi::channel_read_flags::TOKEN_SHIFT);
     let ask = (a[2] as usize, with_token);
     match dup {
-        Some(d) if at != 0 => ipc::channel_peek_dup_at(
+        Some(d) => ipc::channel_peek_dup_from(
             objs,
             handles,
             h(a, 0),
-            (ask.0, ask.1, at),
+            (ask.0, ask.1, from),
             &mut buf,
             &mut copy,
             d,
         ),
-        Some(d) => ipc::channel_peek_dup(objs, handles, h(a, 0), ask, &mut buf, &mut copy, d),
         None => ipc::channel_peek_copy(objs, handles, h(a, 0), ask, &mut buf, &mut copy),
     }
 }
