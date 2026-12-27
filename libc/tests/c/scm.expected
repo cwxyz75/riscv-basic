@@ -47,6 +47,9 @@ ok: each pair of received ends is a working pipe
 ok: the second set arrives too
 ok: a stream pair and a pipe for many sets of rights
 ok: 65 one-byte messages each with a descriptor are all received, each with its own byte
+ok: a pair and a pipe for a big send with a descriptor
+ok: the whole send is one call's answer
+ok: the reader had every byte and the descriptor once, with the first bytes
 ok: a stream pair for the placement of rights
 ok: a pipe to send
 ok: two plain bytes

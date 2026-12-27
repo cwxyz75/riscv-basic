@@ -348,6 +348,43 @@ static void many_sets(void) {
     close(sv[1]);
 }
 
+/* ---- rights with more bytes than one kernel write takes ---- */
+
+/* A send of 70,000 bytes with a descriptor, to a reader that reads it all (a child: the send blocks until the bytes have room): the call sends every byte, and the descriptor arrives once, in the
+ * first read that has bytes. (Here a send over 64 KiB is more than one kernel write: the rights ride in the first.) */
+static void big_with_rights(void) {
+    enum { N = 70000 };
+    int sv[2], p[2];
+    CHECK(pair(SOCK_STREAM, sv) == 0 && pipe(p) == 0, "a pair and a pipe for a big send with a descriptor");
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(sv[0]);
+        static char buf[N];
+        size_t total = 0;
+        int fds = 0, first = -1;
+        while (total < N) {
+            struct got g;
+            recv_fds(sv[1], buf, N - total, CMSG_SPACE(sizeof(int)), 0, &g);
+            if (g.n <= 0) _exit(10);
+            if (first < 0) first = g.nfds;
+            fds += g.nfds;
+            total += (size_t)g.n;
+            close_all(&g);
+        }
+        _exit(total == N && fds == 1 && first == 1 ? 0 : 11);
+    }
+    close(sv[1]);
+    static char data[N];
+    memset(data, 'z', N);
+    ssize_t r = send_fds(sv[0], &p[0], 1, data, N, 0);
+    CHECK(r == N, "the whole send is one call's answer");
+    int st = 0;
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0, "the reader had every byte and the descriptor once, with the first bytes");
+    close(p[0]);
+    close(p[1]);
+    close(sv[0]);
+}
+
 /* ---- where the rights are in the stream ---- */
 
 static void placement(void) {
@@ -714,6 +751,7 @@ int scm_test(int argc, char **argv) {
     kinds();
     many();
     many_sets();
+    big_with_rights();
     placement();
     unwanted();
 #ifndef STANDALONE

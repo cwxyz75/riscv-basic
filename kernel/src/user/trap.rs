@@ -3279,7 +3279,8 @@ fn sleeping_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Option<
 #[inline(never)]
 fn stage_call(n: usize, a: [u64; 6]) -> (usize, [u64; 6], Option<ksys::Staged>) {
     match n {
-        nr::SOCKET_WRITEV => match stage_vec_in(a) {
+        // (a write that carries a handle (`a3`) is not staged: the plain write has no place for it, and the handle would be dropped from the call with the bytes sent)
+        nr::SOCKET_WRITEV if a[3] == 0 => match stage_vec_in(a) {
             Some((flags, total, st)) => (
                 nr::SOCKET_WRITE,
                 [a[0], 0, total as u64, flags, 0, 0],
@@ -3287,6 +3288,7 @@ fn stage_call(n: usize, a: [u64; 6]) -> (usize, [u64; 6], Option<ksys::Staged>) 
             ),
             None => (n, a, None),
         },
+        nr::SOCKET_WRITEV => (n, a, None),
         _ => (n, a, stage_in(n, a)),
     }
 }
