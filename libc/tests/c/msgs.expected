@@ -39,6 +39,13 @@ ok: the peer's send fails with EPIPE
 ok: and the end that shut its read side reads 0
 ok: the peer's write fails with EPIPE too
 ok: the shut end can still write
+ok: a third socketpair
+ok: three bytes are queued for the end that shuts its read side
+ok: shutdown(SHUT_RD) with bytes queued
+ok: what was queued is read after SHUT_RD
+ok: and then the end of the stream
+ok: and the peer's send fails with EPIPE
+ok: a second SHUT_RD changes nothing
 ok: two UDP sockets on loopback
 ok: sendmsg of three segments is one datagram of 13 bytes
 ok: it arrives
@@ -79,4 +86,78 @@ ok: MSG_WAITALL for 12 is satisfied by the last 4, below the mark
 ok: SO_RCVLOWAT back to 1
 ok: writev on a TCP stream
 ok: all 12 arrive
+ok: the server queues 6 bytes
+ok: shutdown(SHUT_RD) on the client with bytes queued
+ok: what was queued is read after SHUT_RD
+ok: and then the end of the stream
+ok: the client can still write
+ok: and the server reads it
+ok: the server's write after the client's SHUT_RD is not refused
+ok: a connected pair for the hangup
+ok: poll with no events asked is told the hangup when the second half is shut
+ok: a second connected pair
+ok: an edge-triggered epoll set asking for input
+ok: the peer's FIN is an edge of input
+ok: and is told once
+ok: the client's own shutdown(SHUT_WR) after the FIN
+ok: is the edge of the hangup, though input was all that was asked for
+ok: shutdown(SHUT_RD) of an unconnected TCP socket is ENOTCONN
+ok: and SHUT_WR
+ok: and SHUT_RDWR
+ok: a listener
+ok: shutdown(SHUT_WR) of a listener is 0
+ok: and it still listens
+ok: shutdown(SHUT_RD) of a listener is 0
+ok: and ends the listening: a connect is refused
+ok: a listener with no backlog
+ok: shutdown(SHUT_RD) of a socket whose connect is under way is 0
+ok: and the socket is then unconnected: ENOTCONN
+ok: SHUT_RDWR of another connect under way is 0
+ok: shutdown(SHUT_WR) of a connected socket
+ok: a write of no bytes after it is EPIPE, as a write of one is
+ok: a write of one byte is EPIPE
+ok: a socketpair for the same
+ok: a write of no bytes after SHUT_WR is EPIPE on a socketpair too
+ok: a fresh stream socket polled for POLLIN is POLLHUP
+ok: and for POLLIN | POLLOUT it is POLLOUT | POLLHUP
+ok: a listener for the blocked accept
+ok: listen of a socket that already listens is 0
+ok: shutdown(SHUT_RD) of the listener while a thread is blocked in accept
+ok: the blocked accept returns EINVAL
+ok: a connect to it is refused
+ok: a later accept is EINVAL
+ok: the socket listens again
+ok: and a connect to it works
+ok: a listener for a forked holder
+ok: shutdown(SHUT_RD) of the listener the other process is blocked in accept on
+ok: its accept returns EINVAL: the listening ended for every holder
+ok: and a connect is refused
+ok: a listener for a holder that polls and listens
+ok: a gate for the holder
+ok: shutdown(SHUT_RD) of a listener another process holds
+ok: the process that ended it polls POLLOUT | POLLHUP
+ok: the other polls POLLOUT | POLLHUP, listens again and a connect to it works
+ok: two listeners, one to be ended and one to connect to
+ok: a gate for the connecting holder
+ok: shutdown(SHUT_RD) of the listener the other process will connect
+ok: a connect of it by the process that ended it is EINVAL
+ok: and by the other holder
+ok: a listener with no backlog, for a connect that waits
+ok: shutdown of a socket whose connect waits in another thread is 0
+ok: the waiting connect returns ECONNRESET
+ok: and the connect took the error: SO_ERROR is clear
+ok: shutdown of a nonblocking connect that waits is 0
+ok: it polls POLLOUT | POLLERR | POLLHUP while its error is unread
+ok: SO_ERROR of it is ECONNRESET
+ok: and once
+ok: an abandoned nonblocking connect whose error is not read
+ok: a connect of it to a port nobody listens on is ECONNREFUSED
+ok: and the stale ECONNRESET is gone: SO_ERROR is clear
+ok: a listener for the rounds
+ok: every round ends as a connect that connected or one that was reset, never a mixture
+ok: and every connect returned
+ok: a connected pair to reset
+ok: a write of no bytes on a reset connection is ECONNRESET
+ok: shutdown(SHUT_WR) of it is ENOTCONN
+ok: and SHUT_RD
 all ok

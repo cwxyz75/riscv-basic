@@ -1819,8 +1819,9 @@ pub mod sys {
             abi::socket_read_flags::PEEK,
         )
     }
-    pub fn socket_shutdown(socket: u64) -> Ret {
-        syscall(SOCKET_SHUTDOWN, [socket as usize, 0, 0, 0, 0, 0])
+    /// `socket_shutdown(socket, how)` (SC3): `how` is [`abi::socket_shutdown_how`]'s WRITE, READ or both.
+    pub fn socket_shutdown(socket: u64, how: u64) -> Ret {
+        syscall(SOCKET_SHUTDOWN, [socket as usize, how as usize, 0, 0, 0, 0])
     }
     pub fn port_create() -> Ret {
         syscall(PORT_CREATE, [0; 6])

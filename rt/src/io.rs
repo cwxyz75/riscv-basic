@@ -59,7 +59,12 @@ pub fn write_all(h: u64, mut data: &[u8]) -> Result<(), IoError> {
             Some(Status::Ok) => data = &data[r.a1..],
             Some(Status::PeerClosed) => return Err(IoError::PeerClosed),
             Some(Status::ShouldWait) => {
-                wait(h, signals::WRITABLE | signals::PEER_CLOSED, u64::MAX)?
+                // (WRITE_SHUT: the end's write side is shut, and the room never comes: the next write says BAD_STATE)
+                wait(
+                    h,
+                    signals::WRITABLE | signals::PEER_CLOSED | signals::WRITE_SHUT,
+                    u64::MAX,
+                )?
             }
             Some(Status::NoMemory) => return Err(IoError::NoMemory),
             _ => return Err(IoError::Other(r.status)),

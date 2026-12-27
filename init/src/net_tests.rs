@@ -5204,6 +5204,15 @@ fn read_to_the_end(s: &rt::net::Stream, deadline: u64) -> Result<(usize, bool), 
     }
 }
 
+/// The signal word of a stream's data socket at the moment its end first shows (WRITE_CLOSED or PEER_CLOSED): `object_wait` answers the word that ended the wait, so what is in it
+/// is what a reader that sees the end sees. SKT1's order rule (SC3: the signals, not `Stream::read`, which cannot tell a holder's own `shutdown(SHUT_RD)` from the stack's end): the bit
+/// FIN is in that very word.
+fn word_at_the_end(s: &rt::net::Stream, deadline: u64) -> Result<u32, Detail> {
+    let w = sys::object_wait(s.socket(), sig::WRITE_CLOSED | sig::PEER_CLOSED, deadline);
+    ensure_eq!(w.status, 0, "the end shows");
+    Ok(w.a1 as u32)
+}
+
 /// The clean end of a stream is never taken for a reset (SKT1: the stack sets the bit FIN before it shuts the socket, and the reader takes the end of
 /// the stream as clean only with the bit): 1,000 connections over loopback, each ending in a different way (a shutdown, a close, with the data written
 /// just before), every one read to a clean end; and, when the harness has its HTTP server, eight of the host's own, ended by the host (behind the lossy
@@ -5236,6 +5245,11 @@ pub fn a_clean_end_is_never_taken_for_a_reset() -> Outcome {
             } else {
                 drop(s);
             }
+            let word = word_at_the_end(&c, t(10_000))?;
+            ensure!(
+                proto::net::bits::is_clean_end(word),
+                "connection {i}: the end showed without the bit FIN in the same word (taken for a reset)"
+            );
             let (got, clean) = read_to_the_end(&c, t(10_000))?;
             ensure!(
                 clean,
@@ -5827,8 +5841,55 @@ pub fn net_a_plain_write_on_a_stream_endpoint_channel_is_a_violation() -> Outcom
     r
 }
 
+/// SC3 (item 3 of the review): a client that shut its read side and then closed is gone, and what the peer sends after is reset, as Linux resets data for an orphaned socket that shut its
+/// receive side. (The kernel answers a write into the shut end BAD_STATE before PEER_CLOSED, so the close has to be looked at.) Before the close the peer's bytes are discarded and nothing is reset.
+pub fn net_a_client_that_shut_read_and_closed_resets_what_the_peer_sends_next() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        let (c, s, _l) = pair(&mut net, 7404)?;
+        c.shutdown_read();
+        // (the connection goes on, and what comes is discarded: nothing is reset while the client's end is open)
+        s.write_all(&[7u8; 4096], t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        nap(50)?;
+        ensure!(
+            !s.was_reset(),
+            "bytes after SHUT_RD do not reset the connection"
+        );
+        // (the client's socket closes and its channel stays open: the stack's own look at the socket is all there is to tell it that nobody will read: the kernel answers its write
+        // BAD_STATE before PEER_CLOSED, and only the look at PEER_CLOSED turns that into a reset. With the channel closed too the stream is draining and a release resets the
+        // data anyway, which is why this test does not close it)
+        let mut c = c;
+        c.close_socket_only();
+        nap(50)?;
+        // (the peer sends again: with the client gone nobody will read it, so the stack answers with a reset)
+        let mut reset = false;
+        for _ in 0..200 {
+            if s.write(&[9u8; 512], t(3000)).is_err() || s.was_reset() {
+                reset = true;
+                break;
+            }
+            nap(10)?;
+        }
+        ensure!(
+            reset,
+            "what the peer sends after the client shut read and closed was not reset"
+        );
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
 /// The negative control of `a_clean_end_is_never_taken_for_a_reset` (SKT1's mutation check): a stack started with `FAULT=late-fin` shuts the client's socket and
-/// only then raises the bit FIN, with a gap, and a reader that reads to the end takes the end for a reset. The check the other test makes must see it.
+/// only then raises the bit FIN, with a gap, and the end shows with no FIN in the word that shows it (SC3: at the signal level, since `Stream::read` cannot tell it from a holder's own `SHUT_RD`). The check the other test makes must see it.
 pub fn a_fin_raised_after_the_shutdown_is_taken_for_a_reset() -> Outcome {
     let Some(mut f) = start_full_opts(false, Some(b"late-fin"))? else {
         sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
@@ -5842,11 +5903,12 @@ pub fn a_fin_raised_after_the_shutdown_is_taken_for_a_reset() -> Outcome {
         let (c, s, _l) = pair(&mut net, 7308)?;
         s.write_all(b"data", t(3000)).map_err(|_| msg_at(line!()))?;
         drop(s);
-        let (got, clean) = read_to_the_end(&c, t(5000))?;
-        ensure_eq!(got, 4, "the bytes arrive");
+        let word = word_at_the_end(&c, t(5000))?;
+        // (the stack holds the bit FIN back until this bit is set on its end of the socket: the gap is the test's, not a spin the reader has to win)
+        let _ = sys::object_signal_peer(c.socket(), 0, 1 << 24);
         ensure!(
-            !clean,
-            "the order rule is what keeps a clean end from reading as a reset: with the bit raised late the end was taken for a reset"
+            !proto::net::bits::is_clean_end(word),
+            "the order rule is what keeps a clean end from reading as a reset: with the bit raised late the end showed with no FIN in its word"
         );
         Ok(())
     })();

@@ -3,10 +3,12 @@ use sockshim::*;
 
 #[test]
 fn the_errno_table_is_the_one_in_the_spec() {
-    // S9-SPEC 9.5: statuses 1 to 16
+    // S9-SPEC 9.5: statuses 1 to 16, then 17, 18 and (20: SC3, pending D37)
     let want = [
         (1, EINVAL),
         (18, ECONNABORTED),
+        // NOT_LISTENING (SC3): this row documents the value, and cannot tell the arm from the `_ => EINVAL` fallback (both give EINVAL); the number is pinned by proto/tests/wire.rs
+        (20, EINVAL),
         (2, EACCES),
         (3, EADDRINUSE),
         (4, EMSGSIZE),
@@ -274,9 +276,10 @@ fn the_watched_signals_are_neither_too_many_nor_too_few() {
         s::PEER_CLOSED,
         s::WRITE_CLOSED,
         s::TERMINATED,
-        sockshim::PEER_SHUT_RD,
+        s::WRITE_SHUT,
         proto::net::udp_bits::ERROR,
         proto::net::LISTENER_WAITING,
+        proto::net::LISTENER_SHUT,
     ];
     for kind in kinds {
         for a in 0..1 << asks.len() {
@@ -289,19 +292,44 @@ fn the_watched_signals_are_neither_too_many_nor_too_few() {
                     shut_wr: l & 2 != 0,
                     failed: l & 4 != 0,
                 };
-                let mask = signals_to_watch(kind, want, local);
-                let base = reported(events(kind, 0, local), want);
-                for set in 0..1 << bits.len() {
-                    let sig = (0..bits.len())
-                        .filter(|i| set >> i & 1 != 0)
-                        .fold(0, |m, i| m | bits[i]);
-                    let got = reported(events(kind, sig, local), want);
-                    assert_eq!(got & base, base, "signals only add");
-                    assert_eq!(
-                        got != base,
-                        sig & mask != 0,
-                        "{kind:?} want {want:#x} {local:?} signals {sig:#x} mask {mask:#x}"
-                    );
+                // (SC3: a stream's hangup is two levels together, so the levels that are up are the baseline, and only the others can rise)
+                for upset in 0..8u32 {
+                    let up = [s::PEER_CLOSED, s::WRITE_CLOSED, s::WRITE_SHUT]
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| upset >> i & 1 != 0)
+                        .fold(0, |m, (_, b)| m | b);
+                    if kind != Kind::Duplex && up != 0 {
+                        continue;
+                    }
+                    let mask = signals_to_watch(kind, want, local, up);
+                    let base = reported(events(kind, up, local), want);
+                    for set in 0..1 << bits.len() {
+                        let rise = (0..bits.len())
+                            .filter(|i| set >> i & 1 != 0)
+                            .fold(0, |m, i| m | bits[i]);
+                        if rise & up != 0 {
+                            continue;
+                        }
+                        let sig = up | rise;
+                        let got = reported(events(kind, sig, local), want);
+                        assert_eq!(got & base, base, "signals only add");
+                        // (never too few; and too many only for the two levels of a stream's hangup, which one call can raise together)
+                        let linked = s::PEER_CLOSED | s::WRITE_CLOSED | s::WRITE_SHUT;
+                        let slack = if kind == Kind::Duplex { linked } else { 0 };
+                        if got != base {
+                            assert!(
+                                rise & mask != 0,
+                                "too few: {kind:?} want {want:#x} {local:?} up {up:#x} signals {sig:#x} mask {mask:#x}"
+                            );
+                        } else {
+                            assert_eq!(
+                                rise & mask & !slack,
+                                0,
+                                "too many: {kind:?} want {want:#x} {local:?} up {up:#x} signals {sig:#x} mask {mask:#x}"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -359,13 +387,34 @@ fn a_listener_is_readable_while_its_bit_is_up_and_not_otherwise() {
     );
     // (the bit is a thing to watch for a caller that asked to read, and for no other)
     assert_eq!(
-        signals_to_watch(Kind::Listener, POLLIN, l) & proto::net::LISTENER_WAITING,
+        signals_to_watch(Kind::Listener, POLLIN, l, 0) & proto::net::LISTENER_WAITING,
         proto::net::LISTENER_WAITING
     );
     assert_eq!(
-        signals_to_watch(Kind::Listener, POLLOUT, l) & proto::net::LISTENER_WAITING,
+        signals_to_watch(Kind::Listener, POLLOUT, l, 0) & proto::net::LISTENER_WAITING,
         0
     );
+}
+
+/// SC3: a listener a holder ended (`shutdown(SHUT_RD)`) is what Linux's is, `POLLOUT | POLLHUP` and not `POLLIN` (checked on a Linux VM), whatever else is up, and a poll that asks for any of
+/// them watches the bit.
+#[test]
+fn a_listener_that_was_ended_is_hung_up_and_not_readable() {
+    let l = Local::default();
+    let up = proto::net::LISTENER_WAITING | proto::net::LISTENER_SHUT;
+    let e = events(Kind::Listener, up, l);
+    assert_eq!(e & (POLLIN | POLLOUT | POLLHUP), POLLOUT | POLLHUP);
+    assert_eq!(
+        events(Kind::Listener, proto::net::LISTENER_SHUT, l) & POLLIN,
+        0
+    );
+    for want in [POLLIN, POLLOUT] {
+        assert_ne!(
+            signals_to_watch(Kind::Listener, want, l, 0) & proto::net::LISTENER_SHUT,
+            0,
+            "a poll for {want:#x} must hear the end of the listening"
+        );
+    }
 }
 
 /// NR13 (6): the stack's own TIMED_OUT (a TCP connect it gave up on) is ETIMEDOUT, and no status the stack answers is EAGAIN: only a timeout the program set
@@ -494,6 +543,7 @@ fn a_streams_watched_signals_are_neither_too_many_nor_too_few() {
         s::WRITABLE,
         s::PEER_CLOSED,
         s::WRITE_CLOSED,
+        s::WRITE_SHUT,
     ];
     let asks = [POLLIN, POLLOUT, POLLRDHUP];
     let sig_of = |set: usize| {
@@ -568,6 +618,7 @@ fn a_stream_with_something_to_report_is_told_by_a_binding_or_the_look() {
         s::WRITABLE,
         s::PEER_CLOSED,
         s::WRITE_CLOSED,
+        s::WRITE_SHUT,
     ];
     let mut seen_refused = false;
     for set in 0..1usize << bits.len() {
@@ -577,7 +628,7 @@ fn a_stream_with_something_to_report_is_told_by_a_binding_or_the_look() {
         if !physical(now) {
             continue;
         }
-        for want in [POLLIN, POLLOUT, POLLIN | POLLOUT, POLLRDHUP] {
+        for want in [0, POLLIN, POLLOUT, POLLIN | POLLOUT, POLLRDHUP] {
             for lo in 0..4 {
                 let local = Local {
                     shut_rd: lo & 1 != 0,
@@ -604,29 +655,43 @@ fn a_stream_with_something_to_report_is_told_by_a_binding_or_the_look() {
     assert!(seen_refused);
 }
 
-/// SKT4 (OD401 (2)): a `socketpair` end whose peer shut its read side is writable (a write does not wait: it fails with `EPIPE`), and the bit is one of the signals to watch.
+/// SC3 (OD467): a stream end whose own write side is shut (by its `SHUT_WR`, or by the peer's `SHUT_RD`: the kernel signal WRITE_SHUT) is writable (a write does not wait: it fails with `EPIPE`)
+/// and hangs up once the peer's write side is shut too; the signal is one of those to watch for `POLLOUT`, and not for `POLLIN`.
 #[test]
-fn a_pair_end_whose_peer_shut_its_read_side_reports_pollout() {
+fn a_stream_end_with_its_write_side_shut_reports_pollout() {
+    use abi::signals as s;
     let l = Local::default();
-    assert_eq!(
-        events(Kind::Duplex, 0, l) & POLLOUT,
-        0,
-        "no room, no shut: not writable"
-    );
-    assert_ne!(events(Kind::Duplex, sockshim::PEER_SHUT_RD, l) & POLLOUT, 0);
-    assert_ne!(
-        signals_to_watch(Kind::Duplex, POLLOUT, l) & sockshim::PEER_SHUT_RD,
-        0
-    );
-    assert_eq!(
-        signals_to_watch(Kind::Duplex, POLLIN, l) & sockshim::PEER_SHUT_RD,
-        0
-    );
+    {
+        let kind = Kind::Duplex;
+        assert_eq!(
+            events(kind, 0, l) & POLLOUT,
+            0,
+            "no room, no shut: not writable"
+        );
+        assert_ne!(events(kind, s::WRITE_SHUT, l) & POLLOUT, 0);
+        assert_eq!(
+            events(kind, s::WRITE_SHUT, l) & POLLHUP,
+            0,
+            "the read half is open"
+        );
+        assert_ne!(
+            events(kind, s::WRITE_SHUT | s::WRITE_CLOSED, l) & POLLHUP,
+            0,
+            "both halves shut: a hangup, as on Linux"
+        );
+        assert_ne!(signals_to_watch(kind, POLLOUT, l, 0) & s::WRITE_SHUT, 0);
+        // the hangup is two levels: the one that is missing is watched, whichever it is, and the one that is up is not
+        assert_eq!(
+            signals_to_watch(kind, 0, l, s::WRITE_SHUT) & (s::WRITE_SHUT | s::WRITE_CLOSED),
+            s::WRITE_CLOSED
+        );
+        assert_eq!(
+            signals_to_watch(kind, 0, l, s::WRITE_CLOSED) & (s::WRITE_SHUT | s::WRITE_CLOSED),
+            s::WRITE_SHUT
+        );
+    }
     // (a pipe's end has no such bit)
-    assert_eq!(
-        events(Kind::PipeWrite, sockshim::PEER_SHUT_RD, l) & POLLOUT,
-        0
-    );
+    assert_eq!(events(Kind::PipeWrite, s::WRITE_SHUT, l) & POLLOUT, 0);
 }
 
 /// SKT5 (NET-SPEC 7.2): the error bit of a connected UDP endpoint's channel is `POLLERR`, whether it was asked for or not, and nothing else; it is a level the
@@ -642,8 +707,8 @@ fn a_udp_sockets_error_bit_is_pollerr() {
         POLLERR
     );
     // the bit is watched for any request, so that a wait on a socket whose error arrives wakes
-    assert_eq!(signals_to_watch(Kind::Udp, POLLIN, l) & up, up);
-    assert_eq!(signals_to_watch(Kind::Udp, 0, l) & up, up);
+    assert_eq!(signals_to_watch(Kind::Udp, POLLIN, l, 0) & up, up);
+    assert_eq!(signals_to_watch(Kind::Udp, 0, l, 0) & up, up);
     // and no other kind answers to it
     assert_eq!(events(Kind::Listener, up, l) & POLLERR, 0);
 }

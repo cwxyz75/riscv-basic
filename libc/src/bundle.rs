@@ -12,13 +12,12 @@
 //! cannot be used) loses its handles and nothing else. Epoll registrations are made last, when the descriptors they name are there; one whose descriptor did
 //! not come is dropped, as its close would have dropped it.
 
-use crate::descflags::{NONBLOCK, SHUT_RD};
+use crate::descflags::NONBLOCK;
 use crate::fd::{self, Entry, Passing};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_int;
-use core::sync::atomic::Ordering;
 use fdbundle::{flags as bf, Body, Decoder, Reg, Way, Writer};
 use rt::abi::rights::Rights;
 use rt::abi::signals;
@@ -121,8 +120,6 @@ fn describe(
                 (s.tty, bf::PIPE_TTY),
                 (s.pair, bf::PIPE_PAIR),
                 (now & NONBLOCK != 0, bf::NONBLOCK),
-                (now & SHUT_RD != 0, bf::PIPE_SHUT_RD),
-                (s.shut_wr.load(Ordering::Relaxed), bf::PIPE_SHUT_WR),
             ] {
                 if on {
                     flags |= bit;
@@ -694,10 +691,7 @@ fn take(
                         sys::handle_close(ev);
                     }
                     s.flags.set(NONBLOCK, nonblock);
-                    s.flags.set(SHUT_RD, e.flags & bf::PIPE_SHUT_RD != 0);
                 }
-                s.shut_wr
-                    .store(e.flags & bf::PIPE_SHUT_WR != 0, Ordering::Relaxed);
             }
             made
         }

@@ -413,7 +413,13 @@ fn a_bit_set_before_a_shutdown_is_seen_no_later_than_write_closed() {
     )
     .unwrap();
     ipc::object_signal_peer(&mut w.reg.cx(), &w.t, w.h[0], 0, 1 << 24).unwrap();
-    ipc::socket_shutdown(&mut w.reg.cx(), &w.t, w.h[0]).unwrap();
+    ipc::socket_shutdown(
+        &mut w.reg.cx(),
+        &w.t,
+        w.h[0],
+        abi::socket_shutdown_how::WRITE,
+    )
+    .unwrap();
     let got = ipc::port_poll(&mut w.reg.cx(), &w.t, port)
         .unwrap()
         .unwrap();

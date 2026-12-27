@@ -59,21 +59,20 @@ pub mod flags {
     pub const FILE_APPEND: u32 = 1 << 3;
     /// The file is a directory opened with `O_DIRECTORY` (its connection keeps the right to enumerate).
     pub const FILE_DIRECTORY: u32 = 1 << 5;
-    /// A pipe's end or a standard stream: it is the terminal; it is an end of a `socketpair`; its read half, its write half is shut.
+    /// A pipe's end or a standard stream: it is the terminal; it is an end of a `socketpair`. (Bits 3 and 4 were the read half's and write half's shut state: since SC3 a stream's
+    /// shut halves are the kernel socket's, so those bits are not defined and a record that has them is refused.)
     pub const PIPE_TTY: u32 = 1 << 1;
     pub const PIPE_PAIR: u32 = 1 << 2;
-    pub const PIPE_SHUT_RD: u32 = 1 << 3;
-    pub const PIPE_SHUT_WR: u32 = 1 << 4;
     /// An eventfd counts like a semaphore.
     pub const EVENT_SEMAPHORE: u32 = 1 << 1;
-    /// The flags the record's other bits give (`NONBLOCK`, `PIPE_SHUT_RD`) are shared with the other holders of the description (DSC3): the **last** handle of the
+    /// The flags the record's other bits give (`NONBLOCK`) are shared with the other holders of the description (DSC3): the **last** handle of the
     /// record is the description's event, whose user bits are the flags, and those bits, not these, are what the description's flags are. A pipe's end, a network socket, an
     /// eventfd, a timerfd, a signalfd or a pidfd can have it; a record of another kind that has it is refused.
     pub const SHARED: u32 = 1 << 31;
-    /// A network socket (SKT3), the same bits as an AF_UNIX record's: its read half, its write half is shut (`shutdown`).
+    /// A network socket (SKT3), the same bits as an AF_UNIX record's: its read half, its write half is shut (`shutdown`): a datagram socket's; a TCP stream's are the kernel socket's (SC3) and never set.
     pub const SOCK_SHUT_RD: u32 = 1 << 3;
     pub const SOCK_SHUT_WR: u32 = 1 << 4;
-    /// An AF_UNIX socket (SKT7): `O_NONBLOCK`, and the two halves shut.
+    /// An AF_UNIX socket (SKT7): `O_NONBLOCK`, and the two halves shut (a message socket's: a connected stream's are the kernel socket's, SC3).
     pub const UNIX_SHUT_RD: u32 = 1 << 3;
     pub const UNIX_SHUT_WR: u32 = 1 << 4;
     /// A pidfd whose process was known to be over when the record was made (no handle: it was not kept).
@@ -769,11 +768,7 @@ impl Decoder {
             ),
             K_PIPE => (
                 handles.len() == 1,
-                flags::NONBLOCK
-                    | flags::PIPE_TTY
-                    | flags::PIPE_PAIR
-                    | flags::PIPE_SHUT_RD
-                    | flags::PIPE_SHUT_WR,
+                flags::NONBLOCK | flags::PIPE_TTY | flags::PIPE_PAIR,
                 true,
             ),
             K_EVENT => (

@@ -19,7 +19,7 @@
 //! **What a hostile peer can do.** It can send a handle that is no bundle (a received bundle is read for at most `SCM_MAX_FD` + 8 messages and never waited for, and what holds beyond 253
 //! descriptions is closed), or keep its end of a bundle open (the same bound). The records of a received bundle are not believed where they name this program's own namespace: a
 //! directory's path is dropped, and a pidfd's pid and koid are the kernel's answer for its handle.
-use crate::descflags::{Gate, SHUT_RD};
+use crate::descflags::Gate;
 use crate::errno;
 use crate::fd::{self, Entry, Passing};
 use alloc::sync::Arc;
@@ -230,9 +230,7 @@ pub(crate) fn recv(
     // the end's mark, or the whole `len` for `MSG_PEEK | MSG_WAITALL`)
     let wait_for = |need: u64| -> Result<(), c_int> {
         let own = (sock, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED);
-        let mut items: Vec<(u64, u32)> = alloc::vec![own];
-        items.extend(gate.shut_rd_binding());
-        match crate::sig::wait_any_bytes(&items, &[need], deadline, deadline == u64::MAX) {
+        match crate::sig::wait_any_bytes(&[own], &[need], deadline, deadline == u64::MAX) {
             crate::sig::Wait::Interrupted => Err(EINTR),
             crate::sig::Wait::NoRoom => Err(ENOMEM),
             crate::sig::Wait::Timeout => Err(EAGAIN),
@@ -241,23 +239,21 @@ pub(crate) fn recv(
     };
     // (a blocking call takes nothing before `min(SO_RCVLOWAT, len)` bytes are queued, or the stream has ended; with `MSG_PEEK | MSG_WAITALL` it waits for all of `len`. A wait that
     // ends in an error with bytes queued below the mark still takes them, as Linux's does: the error is told only if the read finds nothing)
-    // (a shared description's flags cost an `object_signals`: asked only once a call has met `Block`, as a pipe's read does (DSC3); a SHUT_RD already set ends the single wait at once)
-    let mut late: Option<c_int> = None;
-    if !gate.local_flags().is_some_and(|f| f & SHUT_RD != 0) {
-        late = crate::lowat::wait_queued_first(
-            total,
-            peek && waitall,
-            gate.may_wait(),
-            &mut |n| {
-                crate::sig::probe_bytes(sock, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED, n)
-            },
-            &mut || {
-                gate.local_flags().unwrap_or_else(|| gate.flags()) & crate::descflags::NONBLOCK == 0
-            },
-            &mut |n| wait_for(n),
-        )
-        .err();
-    }
+    // (a shared description's flags cost an `object_signals`: asked only once a call has met `Block`, as a pipe's read does (DSC3). A `SHUT_RD` of any holder is the kernel socket's, SC3: the
+    // end's WRITE_CLOSED is up, so the probe finds the end of the stream and the wait is not entered)
+    let mut late: Option<c_int> = crate::lowat::wait_queued_first(
+        total,
+        peek && waitall,
+        gate.may_wait(),
+        &mut |n| {
+            crate::sig::probe_bytes(sock, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED, n)
+        },
+        &mut || {
+            gate.local_flags().unwrap_or_else(|| gate.flags()) & crate::descflags::NONBLOCK == 0
+        },
+        &mut |n| wait_for(n),
+    )
+    .err();
     loop {
         let mut window = crate::sig::iov_window(
             iov,
@@ -281,11 +277,7 @@ pub(crate) fn recv(
                 if done > 0 && !waitall {
                     return Ok(done);
                 }
-                let flags = gate.flags();
-                if flags & SHUT_RD != 0 {
-                    return Ok(done);
-                }
-                if flags & crate::descflags::NONBLOCK != 0 {
+                if gate.flags() & crate::descflags::NONBLOCK != 0 {
                     return if done > 0 { Ok(done) } else { Err(EAGAIN) };
                 }
                 if let Some(e) = late {
@@ -356,10 +348,6 @@ pub(crate) fn recvmsg(
             return Some((-1, Received::default()));
         }
     };
-    if let Err(e) = s.share() {
-        errno::set(e);
-        return Some((-1, Received::default()));
-    }
     let gate = s.flags.gate().dontwait(fl.dontwait);
     let sock = s.h;
     // (as in `read`: a blocked receive holds the handles and the description's own state, not the descriptor)
@@ -398,7 +386,7 @@ fn send_stream(
         Some(_) => {}
     }
     let mut h = rights.into_raw();
-    let r = crate::sig::stream_writev_rights(sock, iov, nosignal, gate, true, &mut h);
+    let r = crate::sig::stream_writev_rights(sock, iov, nosignal, gate, &mut h);
     if h != 0 {
         // (the kernel did not take it: nothing was queued with it, and the handle is still ours to close)
         rt::sys::handle_close(h);
@@ -461,12 +449,6 @@ pub(crate) unsafe fn sendmsg(
     let r = if let Some(crate::fd::Entry::Stream(s)) = u.io_entry() {
         if !name.is_null() && namelen != 0 {
             return fail(EISCONN);
-        }
-        if s.shut_wr.load(core::sync::atomic::Ordering::Relaxed) {
-            if !nosignal {
-                crate::sig::sigpipe();
-            }
-            return fail(EPIPE);
         }
         if !s.rights {
             return fail(EINVAL);

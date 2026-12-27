@@ -378,7 +378,7 @@ fn run_socket(cx: &mut Ctx, ans: &mut Answer, n: usize, a: [u64; 6]) -> Out {
         nr::SOCKET_READ => socket_read_hot(cx, ans, a, false),
         nr::SOCKET_READV => socket_read_hot(cx, ans, a, true),
         _ => simple_hot(cx, ans, |v, t| {
-            hot::socket_shutdown(v, t, Handle(a[0])).map(|()| (None, None))
+            hot::socket_shutdown(v, t, Handle(a[0]), a[1]).map(|()| (None, None))
         }),
     }
 }

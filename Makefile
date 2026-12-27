@@ -419,7 +419,7 @@ os-models-fence-hview:
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ledger-transfer-stock-leaks was not caught by ledger_concurrency (loom)' cargo test -p kcore --release --features fault-ledger-transfer-stock-leaks --test ledger_concurrency --target-dir target/neg-loom
 	@scripts/neg_control.sh 'fault-ledger-transfer-stock-leaks was not caught by ledger_model' cargo test -p kcore --release --features fault-ledger-transfer-stock-leaks --test ledger_model --target-dir target/neg-ledger
 
-# `models (loom, observers)`: the observer lists (2.6 to 3.5 minutes on CI alone), the hot creation and copy-on-write sync (about 4.5 minutes)
+# `models (loom, observers)`: the observer lists (2.6 to 3.5 minutes on CI alone), the hot creation and copy-on-write sync (about 4.5 minutes); SC3's `shutdown_read_model` is one level run under loom (about 4 s: a second write or poll, and the EDGE variant, cost a minute each, so they are shuttle's)
 os-models-loom-observers:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test observer_concurrency --test hot_concurrency --test cow_sync_concurrency --target-dir target/loom
 
@@ -642,6 +642,11 @@ os-models-host-controls-rest:
 	@scripts/neg_control.sh 'fault-socket-dup-plain-retain was not caught by peek_dup_barrier' cargo test -p kcore --features fault-socket-dup-plain-retain --test peek_dup_barrier --target-dir target/neg-prefix
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-rights-on-abort was not caught by read_commit_concurrency' cargo test -p kcore --release --features fault-socket-rights-on-abort --test read_commit_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-rights-unbounded was not caught by read_commit_concurrency' cargo test -p kcore --release --features fault-socket-rights-unbounded --test read_commit_concurrency --target-dir target/neg-shuttle
+	# SC3's negative controls (hot_concurrency `shutdown_read_model`): READ answers Ok and shuts nothing; the peer's flag is set in a second take that settles nothing
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-write-shut-unchecked was not caught by hot_concurrency control_socket_write_shut_unchecked' cargo test -p kcore --release --features fault-socket-write-shut-unchecked --test hot_concurrency --target-dir target/neg-shuttle -- --exact control_socket_write_shut_unchecked
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-shutdown-read-lazy was not caught by hot_concurrency control_socket_shutdown_read_lazy' cargo test -p kcore --release --features fault-socket-shutdown-read-lazy --test hot_concurrency --target-dir target/neg-shuttle -- --exact control_socket_shutdown_read_lazy
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-shutdown-read-second-take was not caught by hot_concurrency control_socket_shutdown_read_second_take_level' cargo test -p kcore --release --features fault-socket-shutdown-read-second-take --test hot_concurrency --target-dir target/neg-shuttle -- --exact control_socket_shutdown_read_second_take_level
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-shutdown-read-second-take was not caught by hot_concurrency control_socket_shutdown_read_second_take_edge' cargo test -p kcore --release --features fault-socket-shutdown-read-second-take --test hot_concurrency --target-dir target/neg-shuttle -- --exact control_socket_shutdown_read_second_take_edge
 	# OQ1's negative control: `RightsQ::bound` returns the read's whole size (a read goes on past a record's span and takes two records)
 	@scripts/neg_control.sh 'fault-rightsq-bound-max was not caught by sockrights_model' cargo test -p kcore --features fault-rightsq-bound-max --test sockrights_model --target-dir target/neg-prefix
 	@scripts/neg_control.sh 'fault-socket-rights-unbounded was not caught by socket_rights' cargo test -p ksys --features kcore/fault-socket-rights-unbounded --test socket_rights --target-dir target/neg-prefix

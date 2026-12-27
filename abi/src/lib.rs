@@ -1357,6 +1357,10 @@ pub mod signals {
     /// PRIVATE child or read request made from a File of the VMO is alive, and so up from the claim (`pager_create_vmo`, which claims at creation, or `vmo_create_maker`, STR15)
     /// until `file_create` makes the first File. Signal bits are per object kind: this one is a VMO object's.
     pub const NO_HOLDERS: u32 = 1 << 13;
+    /// A socket end's own write side is shut (SC3, OD467; bit 15, a socket end's, level): this end called `socket_shutdown` with WRITE, or its peer called it with READ. Its writes fail with
+    /// BAD_STATE. Every holder of the end sees it, so a `poll(POLLOUT)` of another holder reports the write that would now fail. The peer's view of the same fact is WRITE_CLOSED. Signal
+    /// bits are per object kind (the bit is a free one of a socket's; bit 14 and the other bits OQ6 retired stay unused).
+    pub const WRITE_SHUT: u32 = 1 << 15;
     // (bit 14 was PREFIX_FREE, a channel end's "no read of a prefix holds a message" level, until the one-queue sockets removed the side channel it served (OQ6, OD464): retired, never reused)
     /// User signals: bits 24 to 31, changed only by `object_signal` (an object's own) and `object_signal_peer` (the other end's of a channel or socket).
     pub const USER_MASK: u32 = 0xff00_0000;
@@ -1375,6 +1379,7 @@ pub mod signals {
         | PRESSURE_CRITICAL
         | SIGNALED
         | NO_HOLDERS
+        | WRITE_SHUT
         | USER_MASK;
 }
 
@@ -2060,6 +2065,16 @@ pub mod socket_write_flags {
     pub const ATOMIC: u64 = 1;
     /// Every bit this version defines.
     pub const ALL: u64 = ATOMIC;
+}
+
+/// `socket_shutdown`'s `how` (the second argument, SC3, OD467, ABI 41.0; SYSCALLS.md): which half to shut. WRITE or READ or both; 0 or any other bit is INVALID_ARGS.
+pub mod socket_shutdown_how {
+    /// This end writes no more (its peer reads what is queued, then the end of the stream). Needs WRITE.
+    pub const WRITE: u64 = 1;
+    /// The **other** end writes no more (this end reads what is queued, then the end of the stream; the other end's writes fail with BAD_STATE). Needs READ.
+    pub const READ: u64 = 2;
+    /// Both halves.
+    pub const BOTH: u64 = WRITE | READ;
 }
 
 /// `socket_set_capacity`'s flags (the third argument, T406, ABI 41.0; SYSCALLS.md).
