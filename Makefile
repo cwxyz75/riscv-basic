@@ -1023,9 +1023,11 @@ os-boot-avr45:
 # SFU6 (red smoke 47539347817): the negative control of #836. A kernel whose `irq::window` reads the hart's lock record with the caller's interrupts on
 # (`fault-window-irq-on`: the order before the fix, where a tick between the hart read and the record read can resume the thread on another hart) must
 # stop at its first window taken by a kernel thread, on `HeldCell::with`'s assertion, not only on the rare boot where the record read is a wrong one.
-OS_WINDOW_ELF := target/os-fault-window/$(KERNEL_TARGET)/debug/kernel
+# (built into the 4 GiB boot's target directory (`os-kbig`): the feature reaches no dependency, so their crates are not compiled a second time, 30 to 40 s on the runner; it
+# runs after `os-ktest-big-threads` in the same job, which has used that kernel by then, and every target that boots `os-kbig` builds it again first)
+OS_WINDOW_ELF := $(OS_KBIG_ELF)
 os-ktest-window-neg: os-user
-	cd kernel && cargo build --features fault-window-irq-on --target-dir ../target/os-fault-window
+	cd kernel && cargo build --features fault-window-irq-on --target-dir ../target/os-kbig
 	OS_SHARD=k OS_SMP=2 python3 scripts/os_boot_test.py --expect-panic "read with interrupts on" $(OS_WINDOW_ELF)
 
 # The negative control of `the_frame_ledger_is_exact_while_the_boot_loader_builds_a_program` (ODL1's red smoke): a kernel whose boot loader builds with
