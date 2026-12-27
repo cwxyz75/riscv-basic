@@ -67060,8 +67060,8 @@ fn unixd_keeps_handles_and_refuses_what_is_not_theirs() -> Outcome {
     let req = pu::encode_make(90, 0, b"x").map_err(|_| msg_at(line!()))?;
     let (_keep, theirs) = channel()?;
     let weak = ok(
-        sys::handle_duplicate(theirs, Rights::READ.0 | Rights::DUPLICATE.0),
-        "an end without WRITE and SIGNAL_PEER",
+        sys::handle_duplicate(theirs, Rights::READ.0 | Rights::TRANSFER.0),
+        "an end without WRITE and SIGNAL_PEER (it can still be sent)",
     )?
     .a1 as u64;
     sys::handle_close(theirs);

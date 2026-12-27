@@ -26,6 +26,12 @@ const AUX_BOUND: u32 = 8;
 /// [`AUX_BOUND`] as the event's signal bit.
 pub const BOUND_BIT: u32 = bit(AUX_BOUND);
 
+/// The event's bit for "the description's record came or went" (`cross` made one, or a failed service detached it): **asserted** by each, never read as a level. A receive that waits for a
+/// name arms an EDGE binding on it **before it looks at the state** (after clearing it, so that the binding reports only what is asserted after it): every assertion after the arm is a
+/// packet that stays, however many there are and whoever makes them, so nothing can be missed and nothing flips back. Not in `shared::ALL`.
+const AUX_MOVED: u32 = 16;
+pub const MOVED_BIT: u32 = bit(AUX_MOVED);
+
 /// The event's bit for a flag.
 const fn bit(flag: u32) -> u32 {
     // (`NONBLOCK` is `USER_0`, `SHUT_RD` is `USER_1`)
@@ -155,6 +161,21 @@ impl Shared {
             Word::Shared(ev) => Some(ev),
             Word::Local(_) => None,
         }
+    }
+
+    /// Say that the description's record came or went: assert the "moved" bit of the description event, if it has one (a waiter makes the event before it looks).
+    pub fn ring_moved(&self) {
+        if let Some(ev) = self.event() {
+            sys::object_signal(ev, 0, MOVED_BIT);
+        }
+    }
+
+    /// For a waiter that is about to arm an edge binding on [`MOVED_BIT`]: the event and the bit, lowered first (what was asserted before is in the state the waiter then looks at). `None` when
+    /// the description is not shared.
+    pub fn moved_arm(&self) -> Option<(u64, u32)> {
+        let ev = self.event()?;
+        sys::object_signal(ev, MOVED_BIT, 0);
+        Some((ev, MOVED_BIT))
     }
 
     /// Raise the "bound" bit of the description event, if it has one (a description that was never shared has no waiter in another process, and a waiter in this one makes the event before it looks again).

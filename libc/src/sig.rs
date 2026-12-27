@@ -533,12 +533,6 @@ pub fn wait_any_bytes(items: &[(u64, u32)], bytes: &[u64], deadline: u64, restar
     wait_from(None, items, bytes, deadline, restart)
 }
 
-/// [`wait_any`] that also ends when something was recorded after the count `seen` (`reactor::changes`, read **before** the caller looked at what the change would alter): a change the
-/// caller made itself (a thread of this process, `reactor::changed`) is never missed, whenever it lands between the caller's look and its sleep.
-pub fn wait_any_since(seen: u64, items: &[(u64, u32)], deadline: u64, restart: bool) -> Wait {
-    wait_from(Some(seen), items, &[], deadline, restart)
-}
-
 /// Wait until something was recorded after the count `seen` (`reactor::changes`, read before the caller looked at its
 /// children): then `Wait::Ready(0)`. Otherwise as [`wait_any`].
 pub fn wait_change(seen: u64, deadline: u64, restart: bool) -> Wait {

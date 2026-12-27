@@ -252,9 +252,8 @@ impl UnixObj {
         self.give_record()?;
         if !had && self.rec.load(Ordering::SeqCst) != 0 {
             // (a poll or a receive that is waiting for a change began before the record was made, so it is bound to nothing of it: it is told to look again, and binds `R`. The
-            // threads of this process hear it by the reactor's count, which a waiter reads before it looks and a change after it was made always moves: no bit, no latch, nothing
-            // to be flipped back by a second ringer. The description's "bound" bit is a bind's alone)
-            crate::reactor::changed();
+            // waiters hear it by the event's "moved" bit, which they arm an edge binding on before they look: asserted, never a level. The "bound" bit is a bind's alone)
+            self.flags.ring_moved();
             self.changed();
         }
         Ok(())
@@ -386,13 +385,20 @@ impl UnixObj {
     /// until the wait takes it, and one made before it is in the state the look finds). The port is the wait's item (READABLE) and goes with the guard. `None` for a description with
     /// no record, or when there is no room for a port (the caller then binds the bit as a level).
     fn arm_change(&self) -> Option<ChangeArm> {
-        let (r, bit) = self.change_binding()?;
         let p = rt::sys::port_create();
         if p.status != 0 {
             return None;
         }
         let port = p.a1 as u64;
-        if rt::sys::port_bind_flags(port, r, bit, 1, rt::abi::port_flags::EDGE).status != 0 {
+        let edge = rt::abi::port_flags::EDGE;
+        // (the record's bit, when there is a record; and the event's "moved" bit, lowered before it is bound: a record that comes or goes after is a packet)
+        let ok = self
+            .change_binding()
+            .is_none_or(|(r, bit)| rt::sys::port_bind_flags(port, r, bit, 1, edge).status == 0)
+            && self.flags.moved_arm().is_none_or(|(ev, bit)| {
+                rt::sys::port_bind_flags(port, ev, bit, 2, edge).status == 0
+            });
+        if !ok {
             rt::sys::handle_close(port);
             return None;
         }
@@ -666,7 +672,7 @@ impl UnixObj {
             // (kept open, not used again by a call that begins: a thread that has the number is using the handle still)
             self.rec_old.store(r, Ordering::SeqCst);
             // (a receive that waits for a name was bound to `R`'s change bit, which no commit will raise now: it is told to look again, and binds the event's bits alone)
-            crate::reactor::changed();
+            self.flags.ring_moved();
             self.changed();
         }
     }
@@ -2151,10 +2157,9 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
             if let Err(e) = u.share() {
                 return failn(e);
             }
-            // (what can end the wait is armed before the state is looked at again: the reactor's count of changes (a record that came or went, in this process) is read first, and the
-            // record's change bit is bound **edge-triggered on a port of the wait's own**, which keeps every commit after it was made, so a number of commits that leaves the bit as it
-            // was is heard all the same. The event's "bound" bit is a bind's in a description with no record)
-            let seen = crate::reactor::changes();
+            // (what can end the wait is armed before the state is looked at again: the record's change bit and the event's "moved" bit are bound **edge-triggered on a port of the wait's
+            // own**, which keeps every commit and every coming or going after it was made, so a number of them that leaves a bit as it was is heard all the same. The event's "bound" bit
+            // is a bind's in a description with no record)
             let arm = u.arm_change();
             let Some(b) = u.flags.gate().shut_rd_or_bound_binding() else {
                 return failn(EMFILE);
@@ -2167,12 +2172,7 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
             if !u.state().is_unbound() {
                 continue;
             }
-            let waited = match crate::sig::wait_any_since(seen, &items, deadline, ms == 0) {
-                crate::sig::Wait::Ready(_) => Ok(()),
-                crate::sig::Wait::Timeout => Err(EAGAIN),
-                crate::sig::Wait::Interrupted => Err(EINTR),
-                crate::sig::Wait::NoRoom => Err(ENOMEM),
-            };
+            let waited = wait_items(&items, deadline, ms);
             drop(arm);
             NAME_WAKES.fetch_add(1, Ordering::SeqCst);
             if let Err(e) = waited {
