@@ -6946,6 +6946,23 @@ pub fn channel_peek_copy_in(
     channel_peek_dup_in(v, table, ch, (max_bytes, part), buf, copy, None)
 }
 
+/// [`channel_peek_dup_in`] that looks at the message `at` places behind the front one (OQ4, `channel_read` PEEK with INDEX): the queued messages no read holds, in the order a read
+/// would take them; `at` 0 is the front. SHOULD_WAIT when the queue has no message there. A bundle's whole queue belongs to the bundle, so a peek that names each message in turn
+/// sees all of it.
+#[inline(never)]
+pub fn channel_peek_dup_at_in(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    ch: Handle,
+    (max_bytes, part, at): (usize, bool, usize),
+    buf: &mut [u8],
+    copy: &mut PeekSink<'_>,
+    mut dup: Option<&mut Vec<Entry>>,
+) -> Result<(usize, usize, u64), HotError> {
+    let me = channel_read_end(v, table, ch)?;
+    channel_peek_run(v, me, (max_bytes, part, at), buf, copy, &mut dup)
+}
+
 /// [`channel_peek_copy_in`] that also copies the front message's **entries** (its handles' objects and rights) into `dup`, which has room for `MAX_MSG_HANDLES` made before the
 /// call (OQ2, OD466 (2): `channel_read` with PEEK and DUP; nothing is allocated under the end's lock), in the take of the end's lock that finds the message. A peek that begins
 /// again on another message clears and fills it again. The caller makes the duplicates ([`socket_dup_entry`]), after every lock.
@@ -6960,7 +6977,7 @@ pub fn channel_peek_dup_in(
     mut dup: Option<&mut Vec<Entry>>,
 ) -> Result<(usize, usize, u64), HotError> {
     let me = channel_read_end(v, table, ch)?;
-    channel_peek_run(v, me, (max_bytes, part), buf, copy, &mut dup)
+    channel_peek_run(v, me, (max_bytes, part, 0), buf, copy, &mut dup)
 }
 
 /// The channel end a read names: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (a frame of its own: KT13).
@@ -6994,7 +7011,7 @@ const PEEK_RESTARTS: usize = 8;
 fn channel_peek_run(
     v: &mut View<'_, KObj>,
     me: ObjId,
-    ask: (usize, bool),
+    ask: (usize, bool, usize),
     buf: &mut [u8],
     copy: &mut PeekSink<'_>,
     dup: &mut Option<&mut Vec<Entry>>,
@@ -7018,12 +7035,12 @@ fn channel_peek_run(
 fn channel_peek_once(
     v: &mut View<'_, KObj>,
     me: ObjId,
-    (max_bytes, part): (usize, bool),
+    (max_bytes, part, at): (usize, bool, usize),
     buf: &mut [u8],
     copy: &mut PeekSink<'_>,
     dup: &mut Option<&mut Vec<Entry>>,
 ) -> Result<Option<(usize, usize, u64)>, HotError> {
-    let (key, len, nh, token, k) = channel_peek_first(v, me, (max_bytes, part), buf, dup)?;
+    let (key, len, nh, token, k) = channel_peek_first(v, me, (max_bytes, part, at), buf, dup)?;
     let want = len.min(max_bytes);
     if let Some(b) = buf.get(..k) {
         copy(0, b)?;
@@ -7086,13 +7103,42 @@ fn peek_message(
     Some((len, m.handles.len(), copied, m.token()))
 }
 
+/// The message `at` places behind the front one `front` (the queued messages no read holds, in a read's order; SHOULD_WAIT when there is none), looked at: its key, length, handle
+/// count, first bytes copied into `buf` (their count) and token, and its entries copied into `dup` (OQ2: into the room the caller made, at most `MAX_MSG_HANDLES`, so the pushes
+/// allocate nothing under the lock). A frame of its own (KT13).
+#[inline(never)]
+fn peek_place(
+    c: &Channel,
+    front: u64,
+    at: usize,
+    max_bytes: usize,
+    (buf, dup): (&mut [u8], &mut Option<&mut Vec<Entry>>),
+) -> Result<(u64, usize, usize, u64, usize), HotError> {
+    let key = if at == 0 {
+        front
+    } else {
+        c.queue
+            .iter()
+            .filter(|(_, m)| !m.is_held())
+            .nth(at)
+            .map(|(k, _)| *k)
+            .ok_or(Status::ShouldWait)?
+    };
+    let (len, nh, k, token) =
+        peek_message(c, key, 0, Some(buf), max_bytes).ok_or(Status::BadState)?;
+    if !copy_entries(c, key, dup) {
+        return Err(Status::BadState.into());
+    }
+    Ok((key, len, nh, token, k))
+}
+
 /// A channel peek's take of the end's lock for the front message (a frame of its own: KT13): its key, the length it has, its handle count, its token and its first bytes
 /// copied into `buf` (the count is the last).
 #[inline(never)]
 fn channel_peek_first(
     v: &mut View<'_, KObj>,
     me: ObjId,
-    (max_bytes, part): (usize, bool),
+    (max_bytes, part, at): (usize, bool, usize),
     buf: &mut [u8],
     dup: &mut Option<&mut Vec<Entry>>,
 ) -> Result<(u64, usize, usize, u64, usize), HotError> {
@@ -7111,16 +7157,11 @@ fn channel_peek_first(
             (usize::MAX, usize::MAX),
             (usize::MAX, &|| shared.lent_wanted(me)),
         )?;
-        let Src::Queue(key) = src else {
+        let Src::Queue(front) = src else {
             return Err(Status::BadState.into());
         };
-        let (len, nh, k, token) =
-            peek_message(c, key, 0, Some(buf), max_bytes).ok_or(Status::BadState)?;
-        // (OQ2: the message's entries, copied into the room the caller made: at most `MAX_MSG_HANDLES`, so the pushes allocate nothing under the lock)
-        if !copy_entries(c, key, dup) {
-            return Err(Status::BadState.into());
-        }
-        Ok((key, len, nh, token, k))
+        // (OQ4: the message `at` places behind the front one, among those no read holds: the walk is bounded by `at`, which the call caps at `abi::channel_read_flags::INDEX_MAX`)
+        peek_place(c, front, at, max_bytes, (buf, dup))
     })
     .ok_or(Status::BadHandle)?
 }
@@ -7171,6 +7212,20 @@ fn copy_entries(c: &Channel, key: u64, dup: &mut Option<&mut Vec<Entry>>) -> boo
         }
     }
     true
+}
+
+/// [`channel_peek_dup_at_in`] on the registry's own view.
+pub fn channel_peek_dup_at(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    ch: Handle,
+    ask: (usize, bool, usize),
+    buf: &mut [u8],
+    copy: &mut PeekSink<'_>,
+    dup: &mut Vec<Entry>,
+) -> Result<(usize, usize, u64), Status> {
+    channel_peek_dup_at_in(&mut reg.view(), table, ch, ask, buf, copy, Some(dup))
+        .map_err(HotError::own)
 }
 
 /// `channel_peek_dup_in` on the registry's own view.

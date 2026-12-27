@@ -581,7 +581,13 @@ impl Gen {
                             f::PEEK | f::DUP,
                             f::DUP,
                             f::PEEK | f::PARTIAL | f::DUP,
-                        ][self.below(14) as usize]
+                            // (OQ4: a peek of the message n places behind the front one: a place in the queue, one past INDEX_MAX, and the INDEX without PEEK, DUP or with PARTIAL)
+                            f::PEEK | f::DUP | f::INDEX | (self.below(4) << f::TOKEN_SHIFT),
+                            f::PEEK | f::DUP | f::INDEX | (self.below(4) << f::TOKEN_SHIFT),
+                            f::PEEK | f::DUP | f::INDEX | ((f::INDEX_MAX + 1) << f::TOKEN_SHIFT),
+                            f::PEEK | f::INDEX | (1 << f::TOKEN_SHIFT),
+                            f::PEEK | f::PARTIAL | f::DUP | f::INDEX,
+                        ][self.below(19) as usize]
                     },
                 ]
             }

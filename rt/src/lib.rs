@@ -656,6 +656,32 @@ pub mod sys {
             ],
         )
     }
+    /// [`channel_peek_dup`] of the message `at` places behind the front one (OQ4: `channel_read_flags::INDEX`, the place in the bits from `TOKEN_SHIFT`): the queued messages no read
+    /// holds, in the order a read takes them. SHOULD_WAIT when the queue has none there.
+    pub fn channel_peek_dup_at(
+        ch: u64,
+        bytes: *mut u8,
+        max_bytes: usize,
+        handles: *mut u64,
+        max_handles: usize,
+        at: u64,
+    ) -> Ret {
+        let f = abi::channel_read_flags::PEEK
+            | abi::channel_read_flags::DUP
+            | abi::channel_read_flags::INDEX
+            | (at << abi::channel_read_flags::TOKEN_SHIFT);
+        syscall(
+            CHANNEL_READ,
+            [
+                ch as usize,
+                bytes as usize,
+                max_bytes,
+                handles as usize,
+                max_handles,
+                f as usize,
+            ],
+        )
+    }
     /// `channel_read` with raw flags (the sixth argument), for the tests of its errors.
     pub fn channel_read_flags(ch: u64, bytes: *mut u8, max_bytes: usize, flags: u64) -> Ret {
         syscall(

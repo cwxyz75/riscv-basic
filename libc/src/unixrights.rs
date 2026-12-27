@@ -9,8 +9,9 @@
 //!   `MSG_CTRUNC` when it has no room); a plain `read` or `recv` asks nothing, and the kernel closes the handle of the record it takes (Linux's `read()` drops descriptors). A call
 //!   ends at the end of the bytes written with a record, so it takes at most one.
 //! * **`MSG_PEEK`** returns the bytes and a **duplicate** of the record's bundle handle, which shares the bundle's queue; [`Bundle::duplicate`] makes it independent: it peeks the front
-//!   message of the bundle with `channel_read` PEEK|DUP, which duplicates each handle of the message into this process's table (a handle without DUPLICATE is skipped, and its record
-//!   left out: `MSG_CTRUNC`), and writes the message to a new bundle. A bundle of more than one message is copied for its first message only (`MSG_CTRUNC` for the rest).
+//!   messages of the bundle with `channel_read` PEEK|DUP|INDEX, which duplicates each handle of the message into this process's table (a handle without DUPLICATE is skipped, and its record
+//!   left out: `MSG_CTRUNC`), and writes the messages to a new bundle. Every message of the bundle is peeked, each by its place in the queue (`channel_read` PEEK|DUP|INDEX), so a
+//!   peek of any number of descriptors up to 253 gets them all, as Linux's does.
 //!
 //! **Locks.** None of this file's own: the kernel's read claim orders two readers, and a write queues its bytes and its record in one take of the pair's locks, so two writers' rights are
 //! never early, late, lost or doubled. A blocked receive or send holds the handles and the description's state, not the descriptor, so a `longjmp` out of the wait leaves nothing open.
@@ -56,36 +57,57 @@ impl BundleRule for Bundle {
     }
 
     fn duplicate(&self) -> Option<(Bundle, bool)> {
-        let mut bytes: Vec<u8> = Vec::new();
-        bytes.try_reserve_exact(fdbundle::MAX_MESSAGE_BYTES).ok()?;
-        bytes.resize(fdbundle::MAX_MESSAGE_BYTES, 0);
-        let mut hs = [0u64; fdbundle::MAX_MESSAGE_HANDLES];
-        let r = rt::sys::channel_peek_dup(
-            self.0,
-            bytes.as_mut_ptr(),
-            bytes.len(),
-            hs.as_mut_ptr(),
-            hs.len(),
-        );
-        if r.status != 0 {
-            return None;
-        }
-        let (nb, nh) = (r.a1.min(bytes.len()), r.a2.min(hs.len()));
-        // (a bundle is read for its first message only: what a bundle holds after it is not copied, and the call says `MSG_CTRUNC`)
-        let more = rt::sys::channel_record(self.0).map_or(true, |i| i.queued_messages > 1);
+        // (OQ4: every message of the bundle, each peeked by its place in the queue with PEEK|DUP|INDEX: the bundle's queue is its own, so what it holds now is the whole of it. A bundle
+        // that holds more messages than a received one is read for is a sender's own doing: the rest is not copied, and the call says `MSG_CTRUNC`)
+        let count = rt::sys::channel_record(self.0).map_or(0, |i| i.queued_messages as usize);
+        let kept = count.min(crate::bundle::RIGHTS_MAX_MESSAGES);
+        let mut msgs: Vec<fdbundle::Message> = Vec::new();
+        msgs.try_reserve_exact(kept).ok()?;
+        let mut dropped = count > kept;
         let close_all = |hs: &[u64]| {
             for &h in hs.iter().filter(|&&h| h != 0) {
                 rt::sys::handle_close(h);
             }
         };
-        let Some(st) = fdbundle::without_skipped(&bytes[..nb], &hs[..nh]) else {
-            close_all(&hs[..nh]);
-            return None;
+        let give_up = |msgs: &[fdbundle::Message]| {
+            for m in msgs {
+                close_all(&m.handles);
+            }
         };
-        close_all(&st.unused);
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.try_reserve_exact(fdbundle::MAX_MESSAGE_BYTES).ok()?;
+        bytes.resize(fdbundle::MAX_MESSAGE_BYTES, 0);
+        for at in 0..kept {
+            let mut hs = [0u64; fdbundle::MAX_MESSAGE_HANDLES];
+            let r = rt::sys::channel_peek_dup_at(
+                self.0,
+                bytes.as_mut_ptr(),
+                bytes.len(),
+                hs.as_mut_ptr(),
+                hs.len(),
+                at as u64,
+            );
+            if r.status != 0 {
+                // (a table with no room, or a message another reader took meanwhile: nothing is delivered, and the call says it cut the control)
+                give_up(&msgs);
+                return None;
+            }
+            let (nb, nh) = (r.a1.min(bytes.len()), r.a2.min(hs.len()));
+            let Some(st) = fdbundle::without_skipped(&bytes[..nb], &hs[..nh]) else {
+                close_all(&hs[..nh]);
+                give_up(&msgs);
+                return None;
+            };
+            close_all(&st.unused);
+            dropped |= st.dropped;
+            msgs.push(st.message);
+        }
+        if msgs.is_empty() {
+            return None;
+        }
         // (the handles of the copy are the new bundle's now, or closed)
-        let b = crate::bundle::seal(&st.message).ok()?;
-        Some((Bundle(b), st.dropped || more))
+        let b = crate::bundle::seal(&msgs).ok()?;
+        Some((Bundle(b), dropped))
     }
 }
 

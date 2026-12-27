@@ -1467,3 +1467,38 @@ fn a_peek_with_dup_of_a_call_request_that_holds_the_callers_slots_is_refused() {
     assert_eq!((len, nh), (3, 0));
     let _ = id2;
 }
+
+/// OQ4: a peek with an index looks at the message n places behind the front one (the queued messages no read holds), with the same refusal of a request that holds the caller's slots;
+/// a place past the queue is SHOULD_WAIT.
+#[test]
+fn a_peek_at_a_place_looks_at_the_message_there() {
+    let mut w = world();
+    let ev = event_create(&mut w.reg.cx(), &mut w.caller).unwrap();
+    w.call_with(1, &[]);
+    w.call_with(2, &[ev]);
+    w.call_with(3, &[]);
+    let mut buf = [0u8; 16];
+    let mut dup = Vec::with_capacity(abi::limits::MAX_MSG_HANDLES);
+    let mut at = |w: &mut _, n: usize, dup: &mut Vec<_>| {
+        let w: &mut World = w;
+        channel_peek_dup_at(
+            &mut w.reg.cx(),
+            &w.server,
+            w.b,
+            (16, false, n),
+            &mut buf,
+            &mut |_, _| Ok(()),
+            dup,
+        )
+    };
+    let (len, nh, tok0) = at(&mut w, 0, &mut dup).unwrap();
+    assert_eq!((len, nh), (3, 0));
+    let (_, _, tok2) = at(&mut w, 2, &mut dup).unwrap();
+    assert_ne!(tok0, tok2, "another message, another token");
+    assert_eq!(
+        at(&mut w, 1, &mut dup),
+        Err(Status::BadState),
+        "the request that holds the caller's slots is not duplicated, at any place"
+    );
+    assert_eq!(at(&mut w, 3, &mut dup), Err(Status::ShouldWait));
+}

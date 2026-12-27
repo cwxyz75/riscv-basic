@@ -13,9 +13,11 @@
 #include <poll.h>
 #include <signal.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -344,6 +346,41 @@ static void many_sets(void) {
     CHECK(!bad && sent == 65 && got == 65, "65 one-byte messages each with a descriptor are all received, each with its own byte");
     close(p[0]);
     close(p[1]);
+    close(sv[0]);
+    close(sv[1]);
+}
+
+/* ---- a peek of many descriptors ---- */
+
+/* 130 eventfds sent in one message and peeked: Linux's peek gives all of them (the same open descriptions, so a write through a peeked one is read through the original), and the receive
+ * after it gives them again. (Here an eventfd is two handles, so the 130 are more than one message of the descriptor bundle: the peek sees every message.) */
+static void peek_many(void) {
+    enum { N = 130 };
+    int sv[2], efd[N];
+    struct got g;
+    char buf[4];
+    CHECK(pair(SOCK_STREAM, sv) == 0, "a stream pair for a peek of many descriptors");
+    int made = 0;
+    for (int i = 0; i < N; i++) {
+        efd[i] = eventfd(0, 0);
+        made += efd[i] >= 0;
+    }
+    CHECK(made == N, "130 eventfds");
+    CHECK(send_fds(sv[0], efd, N, "m", 1, 0) == 1, "sent in one message");
+    CHECK(ready(sv[1]), "the byte is there");
+    recv_fds(sv[1], buf, sizeof buf, CMSG_SPACE(sizeof(int) * N), MSG_PEEK, &g);
+    CHECK(g.n == 1 && g.nfds == N && !(g.flags & MSG_CTRUNC), "a peek gives all 130, none cut");
+    int same = 1;
+    for (int i = 0; i < g.nfds && i < N; i++) {
+        uint64_t v = (uint64_t)i + 1, back = 0;
+        if (write(g.fds[i], &v, 8) != 8 || read(efd[i], &back, 8) != 8 || back != v) same = 0;
+    }
+    CHECK(same, "each peeked descriptor is the same open file as the one sent");
+    close_all(&g);
+    recv_fds(sv[1], buf, sizeof buf, CMSG_SPACE(sizeof(int) * N), 0, &g);
+    CHECK(g.n == 1 && g.nfds == N && !(g.flags & MSG_CTRUNC), "the receive after it gives all 130 again");
+    close_all(&g);
+    for (int i = 0; i < N; i++) close(efd[i]);
     close(sv[0]);
     close(sv[1]);
 }
@@ -752,6 +789,7 @@ int scm_test(int argc, char **argv) {
     many();
     many_sets();
     big_with_rights();
+    peek_many();
     placement();
     unwanted();
 #ifndef STANDALONE

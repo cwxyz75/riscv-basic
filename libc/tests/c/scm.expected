@@ -50,6 +50,13 @@ ok: 65 one-byte messages each with a descriptor are all received, each with its 
 ok: a pair and a pipe for a big send with a descriptor
 ok: the whole send is one call's answer
 ok: the reader had every byte and the descriptor once, with the first bytes
+ok: a stream pair for a peek of many descriptors
+ok: 130 eventfds
+ok: sent in one message
+ok: the byte is there
+ok: a peek gives all 130, none cut
+ok: each peeked descriptor is the same open file as the one sent
+ok: the receive after it gives all 130 again
 ok: a stream pair for the placement of rights
 ok: a pipe to send
 ok: two plain bytes

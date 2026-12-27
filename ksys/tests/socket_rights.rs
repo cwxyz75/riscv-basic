@@ -532,3 +532,103 @@ fn a_deferred_read_whose_table_filled_meanwhile_is_quota_and_takes_nothing() {
     assert_eq!(bytes, data);
     assert_ne!(h, 0);
 }
+
+/// OQ4 (OD466 (2)): `channel_read` with PEEK, DUP and INDEX looks at the message n places behind the front one (a bundle's queue belongs to the bundle, and a `MSG_PEEK` of
+/// its descriptors must see them all): its bytes, its handle count and its duplicates, the queue untouched. The places count the messages no read holds; a place past the
+/// queue is SHOULD_WAIT, INDEX needs PEEK and DUP, never PARTIAL, and is at most INDEX_MAX; a handle without DUPLICATE is skipped (0) and a full table is QUOTA, nothing duplicated.
+#[test]
+fn channel_read_peek_dup_index_looks_at_the_message_n_places_behind_the_front() {
+    use abi::channel_read_flags as cf;
+    let mut w = world();
+    let (x, y) = w.pair(nr::CHANNEL_CREATE);
+    let evs: Vec<u64> = (0..3).map(|_| event(&mut w)).collect();
+    let no_dup = w.narrow(evs[2], Rights(Rights::EVENT.0 & !Rights::DUPLICATE.0));
+    for (i, e) in evs.iter().enumerate() {
+        w.poke(BASE, &[b'a' + i as u8; 3]);
+        w.poke(BASE + 0x100, &e.to_le_bytes());
+        w.poke(BASE + 0x108, &no_dup.to_le_bytes());
+        let n = if i == 2 { 2 } else { 1 };
+        w.ok(nr::CHANNEL_WRITE, [x, BASE, 3, BASE + 0x100, n, 0]);
+    }
+    let at = |n: u64| cf::PEEK | cf::DUP | cf::INDEX | (n << cf::TOKEN_SHIFT);
+    let live = w.handles.len();
+    for n in 0..3u64 {
+        let (nb, nh) = w.ok(
+            nr::CHANNEL_READ,
+            [y, BASE + 0x200, 64, BASE + 0x300, 4, at(n)],
+        );
+        assert_eq!((nb, nh), (Some(3), Some(if n == 2 { 2 } else { 1 })));
+        assert_eq!(
+            w.peek(BASE + 0x200, 3),
+            vec![b'a' + n as u8; 3],
+            "message {n}"
+        );
+        let words = w.peek(BASE + 0x300, 16);
+        let d0 = u64::from_le_bytes(words[..8].try_into().unwrap());
+        assert!(
+            d0 != 0 && !evs.contains(&d0),
+            "a duplicate of message {n}'s handle"
+        );
+        if n == 2 {
+            let d1 = u64::from_le_bytes(words[8..].try_into().unwrap());
+            assert_eq!(d1, 0, "the handle without DUPLICATE is skipped");
+        }
+    }
+    assert_eq!(
+        w.handles.len(),
+        live + 3,
+        "one duplicate for each message that has one"
+    );
+    // (a place past the queue)
+    assert_eq!(
+        w.err(
+            nr::CHANNEL_READ,
+            [y, BASE + 0x200, 64, BASE + 0x300, 4, at(3)]
+        ),
+        Status::ShouldWait
+    );
+    // (the flags' rules)
+    for f in [
+        cf::PEEK | cf::INDEX,
+        cf::INDEX | cf::DUP,
+        cf::PEEK | cf::DUP | cf::INDEX | cf::PARTIAL,
+        at(cf::INDEX_MAX + 1),
+        cf::PEEK | cf::DUP | (1 << cf::TOKEN_SHIFT),
+    ] {
+        assert_eq!(
+            w.err(nr::CHANNEL_READ, [y, BASE + 0x200, 64, BASE + 0x300, 4, f]),
+            Status::InvalidArgs,
+            "flags {f:#x}"
+        );
+    }
+    // (the queue is as it was: a read takes the front message, then the next)
+    let (nb, nh) = w.ok(nr::CHANNEL_READ, [y, BASE + 0x400, 64, BASE + 0x500, 4, 0]);
+    assert_eq!((nb, nh), (Some(3), Some(1)));
+    assert_eq!(w.peek(BASE + 0x400, 3), b"aaa");
+    // (after it, place 0 is the second message and place 2 is none)
+    w.ok(
+        nr::CHANNEL_READ,
+        [y, BASE + 0x200, 64, BASE + 0x300, 4, at(0)],
+    );
+    assert_eq!(w.peek(BASE + 0x200, 3), b"bbb");
+    assert_eq!(
+        w.err(
+            nr::CHANNEL_READ,
+            [y, BASE + 0x200, 64, BASE + 0x300, 4, at(2)]
+        ),
+        Status::ShouldWait
+    );
+    // a full table: QUOTA, nothing duplicated
+    while w.handles.room() > 0 {
+        w.ok(nr::EVENT_CREATE, [0; 6]);
+    }
+    let live = w.handles.len();
+    assert_eq!(
+        w.err(
+            nr::CHANNEL_READ,
+            [y, BASE + 0x200, 64, BASE + 0x300, 4, at(1)]
+        ),
+        Status::Quota
+    );
+    assert_eq!(w.handles.len(), live);
+}

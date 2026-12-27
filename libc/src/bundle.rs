@@ -431,12 +431,14 @@ pub(crate) fn send(p: &mut Passing) -> Result<u64, c_int> {
     Ok(theirs)
 }
 
-/// A bundle of the one message `msg`: the end of a new channel that holds it, for a receiver (the copy a `MSG_PEEK` of rights makes of the front message of a bundle, whose queue its own
-/// is, OD466 (2)). The handles of `msg` are the channel's once this returns `Ok`; on an error they are closed here.
-pub(crate) fn seal(msg: &fdbundle::Message) -> Result<u64, c_int> {
+/// A bundle of the messages `msgs`, in order: the end of a new channel that holds them, for a receiver (the copy a `MSG_PEEK` of rights makes of a bundle, whose queue is its own,
+/// OD466 (2)). The handles of `msgs` are the channel's once this returns `Ok`; on an error they are closed here.
+pub(crate) fn seal(msgs: &[fdbundle::Message]) -> Result<u64, c_int> {
     let fail = |e: c_int| {
-        for &h in &msg.handles {
-            sys::handle_close(h);
+        for m in msgs {
+            for &h in &m.handles {
+                sys::handle_close(h);
+            }
         }
         Err(e)
     };
@@ -445,24 +447,36 @@ pub(crate) fn seal(msg: &fdbundle::Message) -> Result<u64, c_int> {
         return fail(24);
     }
     let (ours, theirs) = (c.a1 as u64, c.a2 as u64);
-    let cost = msg.bytes.len() + MSG_COST + HANDLE_COST * msg.handles.len();
+    let cost: usize = msgs
+        .iter()
+        .map(|m| m.bytes.len() + MSG_COST + HANDLE_COST * m.handles.len())
+        .sum();
     if sys::channel_set_capacity(theirs, cost.max(CAPACITY_FLOOR) as u64).status != 0 {
         sys::handle_close(ours);
         sys::handle_close(theirs);
         return fail(12);
     }
-    let r = sys::channel_write(
-        ours,
-        msg.bytes.as_ptr(),
-        msg.bytes.len(),
-        msg.handles.as_ptr(),
-        msg.handles.len(),
-    );
-    sys::handle_close(ours);
-    if r.status != 0 {
-        sys::handle_close(theirs);
-        return fail(12);
+    for (i, m) in msgs.iter().enumerate() {
+        let r = sys::channel_write(
+            ours,
+            m.bytes.as_ptr(),
+            m.bytes.len(),
+            m.handles.as_ptr(),
+            m.handles.len(),
+        );
+        if r.status != 0 {
+            // (the messages before this one were written: their handles are the channel's, and close with it)
+            sys::handle_close(ours);
+            sys::handle_close(theirs);
+            for later in &msgs[i..] {
+                for &h in &later.handles {
+                    sys::handle_close(h);
+                }
+            }
+            return Err(12);
+        }
     }
+    sys::handle_close(ours);
     Ok(theirs)
 }
 
@@ -515,7 +529,7 @@ impl Sink for Collect {
 }
 
 /// The most messages a received bundle is read for (a description's record is one message at most, and a few more are the decoder's own).
-const RIGHTS_MAX_MESSAGES: usize = unixshim::rights::SCM_MAX_FD + 8;
+pub(crate) const RIGHTS_MAX_MESSAGES: usize = unixshim::rights::SCM_MAX_FD + 8;
 
 /// Read the bundle `h` to its end into `sink`. `rights`: the bundle came from another program over a socket, so it is not waited for (its sender may keep its end open; a bundle of
 /// ours is complete and closed before it is sent) and what cannot be read is the end of it. Closes `h`.

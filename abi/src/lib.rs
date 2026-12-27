@@ -2131,8 +2131,15 @@ pub mod channel_read_flags {
     /// its own (OQ1, OQ2, OD466 (2): what `MSG_PEEK` of a descriptor needs, and what `unixd` reads the handles parked in its record's channel with; bit 2, value 4). The buffer gets one
     /// word for each handle of the message, in order: the duplicate, or **0 for a handle without the DUPLICATE right** (skipped: the caller sets `MSG_CTRUNC`). Without PEEK it is INVALID_ARGS.
     pub const DUP: u64 = 4;
-    /// Every flag bit this version defines (the bits from [`TOKEN_SHIFT`] up are the token's).
-    pub const ALL: u64 = PEEK | PARTIAL | DUP;
+    /// With PEEK and DUP, and not with PARTIAL: look at the message **n places behind the front one** instead of the front (OQ4, OD466 (2): a bundle is a channel of messages, and a `MSG_PEEK` of
+    /// the descriptors in it must see all of them). The number n is in the bits from [`TOKEN_SHIFT`] up (the bits a token uses with PARTIAL); the places count the queued messages no
+    /// read holds, in the order a read takes them, so n = 0 is the message a plain peek looks at. At most [`INDEX_MAX`]: more is INVALID_ARGS; a queue with no message there is
+    /// SHOULD_WAIT. The peek's bytes, its handle count (`a2`) and its duplicates are those of that message. Bit 3, value 8.
+    pub const INDEX: u64 = 8;
+    /// The largest n of [`INDEX`] (the walk to the message is made under the end's lock, so it is bounded).
+    pub const INDEX_MAX: u64 = 1023;
+    /// Every flag bit this version defines (the bits from [`TOKEN_SHIFT`] up are the token's, or with INDEX the place).
+    pub const ALL: u64 = PEEK | PARTIAL | DUP | INDEX;
     /// Where the token starts in `a5` (and in a PEEK with PARTIAL's `a2`).
     pub const TOKEN_SHIFT: u32 = 8;
     /// The token's width in bits.
