@@ -374,8 +374,10 @@ int stdstreams_test(void) {
 int ttyeof_test(const char *which) {
     char b[64];
     if (strcmp(which, "first") == 0) {
-        ssize_t n = read(0, b, sizeof b);
-        if (n != 2 || memcmp(b, "a\n", 2) != 0) return 2;
+        if (read(0, b, 1) != 1 || b[0] != 'a') return 2; /* n shorter than the data before the boundary */
+        if (read(0, b, sizeof b) != 1 || b[0] != '\n') return 2;
+        struct pollfd q = {.fd = 0, .events = POLLIN};
+        if (poll(&q, 1, 0) != 1 || !(q.revents & POLLIN)) return 4; /* the boundary alone at the front is readable */
         if (read(0, b, sizeof b) != 0) return 3;
         return 0;
     }

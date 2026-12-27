@@ -3239,9 +3239,9 @@ static TTY_READ: Mutex<()> = Mutex::new(());
 /// input), and the bytes after it stay in the stream, for the next read of anyone who holds the terminal, a program started later included: this library keeps nothing back.
 ///
 /// The rule, exactly: a read takes at most `n` bytes, all of them before the first `0x04` that waits, or that `0x04` alone (the result 0). Reads by threads of one process are
-/// serialised from the look to the take. Readers in several processes of one description (a `fork` shares it) are not: if another process takes bytes between this one's look and
-/// take, the take reaches further than the cut was made for, and a `0x04` in what it got ends the read there (the bytes after it, the other reader's race, are lost, as bytes
-/// an unlucky reader lost on any shared stream). A line is only ever whole in the stream (the console server delivers a canonical line when it is finished), so no partial line
+/// serialised from the look to the take. Readers in several processes are not (any holder of the terminal socket: a `fork`'s child, a duplicate given to a started program): if
+/// another holder takes bytes between this one's look and take, the take reaches further than the cut was made for. A `0x04` in what it got ends the read there, and then both the
+/// bytes after that `0x04` and the end of file itself are lost (the `0x04` is consumed, so the next read waits); only a kernel take-up-to-a-byte would be atomic. A line is only ever whole in the stream (the console server delivers a canonical line when it is finished), so no partial line
 /// is cut; a read shorter than the line takes its first `n` bytes and the rest stays.
 unsafe fn read_stream(
     fd: c_int,
@@ -3274,19 +3274,21 @@ unsafe fn read_stream(
         return -1;
     }
     seen.resize(want, 0);
+    // (VTIME is counted from the call, not from each retry after a lost race)
+    let vtime_deadline =
+        rt::sys::clock_get() + u64::from(crate::term::TERM_VTIME.load(Ordering::Relaxed)) * 100;
     loop {
         // a terminal in non-canonical mode with VMIN = 0: the read gives up after VTIME tenths of a second (at once for 0)
         if crate::term::TERM_RAWISH.load(Ordering::Relaxed) != 0
             && crate::term::TERM_VMIN.load(Ordering::Relaxed) == 0
             && gate.flags() & NONBLOCK == 0
         {
-            let wait = u64::from(crate::term::TERM_VTIME.load(Ordering::Relaxed)) * 100;
             match crate::sig::wait_any(
                 &[(
                     h,
                     rt::abi::signals::READABLE | rt::abi::signals::PEER_CLOSED,
                 )],
-                rt::sys::clock_get() + wait,
+                vtime_deadline,
                 true,
             ) {
                 crate::sig::Wait::Timeout => return 0,
