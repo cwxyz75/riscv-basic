@@ -41983,6 +41983,61 @@ fn a_c_program_uses_the_streams_of_its_standard_files() -> Outcome {
     Ok(())
 }
 
+/// SC4 (OD467): a terminal read takes nothing past the end-of-file byte. The suite is the terminal: it writes `a\n`, the byte `0x04` and `b\nc\n` into the tty socket, then starts
+/// `ctest ttyeof first` (reads `a\n`, then end of file, and exits) and, once it has ended, `ctest ttyeof second` on the same terminal, which must read `b\nc\n`. The read-ahead
+/// that held `b\nc\n` in the first program's memory made the second wait for bytes that no longer were in the stream.
+fn the_next_program_on_a_terminal_reads_what_follows_the_end_of_file_byte() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let (tty, tty_theirs) = socket()?;
+    let script = b"a\n\x04b\nc\n";
+    ensure_eq!(
+        sys::socket_write(tty, script.as_ptr(), script.len()).status,
+        0,
+        "the typed bytes"
+    );
+    for which in [&b"first"[..], b"second"] {
+        let dup = ok(
+            sys::handle_duplicate(tty_theirs, Rights::SAME.0),
+            "duplicate the terminal",
+        )?
+        .a1 as u64;
+        let s = Startup::with(
+            &[b"ctest", b"ttyeof", which],
+            &[b"STDIN=tty"],
+            &[],
+            &[(Role::Stdin, 0)],
+        )
+        .unwrap();
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        let child = image
+            .spawn(&bytes, &[dup])
+            .map(track)
+            .map_err(|_| msg_at(line!()))?;
+        wait_ended(child, 30_000)?;
+        let code = sys::process_exit_code(child).a1 as i64;
+        sys::handle_close(child);
+        ensure!(
+            code != 99,
+            "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+        );
+        ensure_eq!(
+            code,
+            0,
+            "ctest ttyeof {} exits 0 (2: wrong bytes, 3: no end of file, 4: nothing to read)",
+            core::str::from_utf8(which).unwrap_or("?")
+        );
+    }
+    sys::handle_close(tty_theirs);
+    sys::handle_close(tty);
+    Ok(())
+}
+
 /// The client's half of an open for the tests of STR17 (the child process `probe opens`): started in the job `job`, it has said `ready` and waits for a byte.
 struct OpensProbe {
     proc: u64,
@@ -76323,6 +76378,10 @@ pub fn app_main() -> i32 {
         (
             "a_c_program_uses_the_streams_of_its_standard_files",
             a_c_program_uses_the_streams_of_its_standard_files,
+        ),
+        (
+            "the_next_program_on_a_terminal_reads_what_follows_the_end_of_file_byte",
+            the_next_program_on_a_terminal_reads_what_follows_the_end_of_file_byte,
         ),
         (
             "an_open_refused_for_room_takes_the_neighbours_spare",
