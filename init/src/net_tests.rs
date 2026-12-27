@@ -2042,7 +2042,7 @@ pub fn net_streams_over_loopback() -> Outcome {
         drop((c, s));
         // ---- abort: the peer sees a reset, never a clean end
         let (mut c, s, _l2) = pair(&mut net, 7001)?;
-        c.abort();
+        c.abort().map_err(|_| msg_at(line!()))?;
         ensure_eq!(
             s.read(&mut one, t(5000)).err(),
             Some(Stack(proto::net::status::CONN_RESET)),
@@ -2106,7 +2106,7 @@ pub fn a_net_call_with_no_deadline_waits_for_the_stack() -> Outcome {
         let r = s.write_all(b"late", u64::MAX);
         if r.is_err() {
             // (the reader must not wait for ever for data that will not come: its read ends with the stream)
-            s.abort();
+            let _ = s.abort();
         }
         sys::thread_exit(i32::from(r.is_err()))
     }
@@ -2434,6 +2434,108 @@ pub fn net_stream_quotas_and_bad_handles() -> Outcome {
         let e4 = open_raw(&mut client)?;
         ensure_eq!(try_connect(e4, pb)?, Err(bad), "both ends of one pair");
         for h in [e1, e2, e3, e4] {
+            sys::handle_close(h);
+        }
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// OQ5 (S9-SPEC 8.3, OD464): the stack refuses a socket pair made to carry rights (`BadHandle`, the handle closed), so it never meets a rights record; a plain pair
+/// is still served.
+pub fn netd_refuses_a_socket_pair_that_carries_rights() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let server = f.connect(b"net")?;
+        let mut client = f.connect(b"net")?;
+        let _l = server
+            .listen_stream(7104, 2, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let open_raw = |net: &mut rt::net::Net| -> Result<u64, Detail> {
+            let c = sys::channel_create();
+            ensure_eq!(c.status, 0, "an endpoint channel");
+            let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
+            let req = proto::net::Request::Open {
+                kind: 3,
+                local_port: 0,
+                local_addr: [0; 4],
+                oflags: 0,
+                backlog: 0,
+                snd_buf: 0,
+                rcv_buf: 0,
+            };
+            let (st, _) = net
+                .call_with(&req, &[theirs], t(3000))
+                .map_err(|_| msg_at(line!()))?;
+            ensure_eq!(st, 0, "a stream endpoint opened");
+            Ok(mine)
+        };
+        let try_connect = |mine: u64, h: u64| -> Result<Result<(), i32>, Detail> {
+            let msg = proto::net::encode_connect([10, 0, 2, 15], 7104, 0, 0);
+            let mut rep = [0u8; 64];
+            let (n, _) = rt::rpc::call(mine, &msg, &[h], &mut rep, &mut [], t(10_000))
+                .map_err(|_| msg_at(line!()))?;
+            let Some((status, _)) = proto::net::decode_ep_reply(&rep[..n]) else {
+                return Err(msg_at(line!()));
+            };
+            Ok(if status == 0 { Ok(()) } else { Err(status) })
+        };
+        let bad = proto::net::status::BAD_HANDLE;
+        // a pair made to carry rights: refused, and the stack's end of it is closed (its peer reads PEER_CLOSED)
+        let pr = sys::socket_create_flags(0, rt::abi::socket_create_flags::RIGHTS);
+        ensure_eq!(pr.status, 0, "a pair made to carry rights");
+        let (ra, rb) = (pr.a1 as u64, pr.a2 as u64);
+        let e1 = open_raw(&mut client)?;
+        ensure_eq!(
+            try_connect(e1, ra)?,
+            Err(bad),
+            "a socket pair made to carry rights"
+        );
+        let w = sys::object_wait(rb, sig::PEER_CLOSED, t(3000));
+        ensure_eq!(w.status, 0, "the stack closed the handle it refused");
+        ensure!(
+            w.a1 as u32 & sig::PEER_CLOSED != 0,
+            "the peer end saw PEER_CLOSED"
+        );
+        // the other end of such a pair is refused as well
+        let pr2 = sys::socket_create_flags(0, rt::abi::socket_create_flags::RIGHTS);
+        ensure_eq!(pr2.status, 0, "another pair made to carry rights");
+        let e2 = open_raw(&mut client)?;
+        ensure_eq!(
+            try_connect(e2, pr2.a2 as u64)?,
+            Err(bad),
+            "either end of a rights pair"
+        );
+        let w2 = sys::object_wait(pr2.a1 as u64, sig::PEER_CLOSED, t(3000));
+        ensure_eq!(
+            w2.status,
+            0,
+            "the stack closed the other end it refused too"
+        );
+        // a plain pair is served as before
+        let plain = sys::socket_create();
+        ensure_eq!(plain.status, 0, "a plain pair");
+        let e3 = open_raw(&mut client)?;
+        ensure_eq!(
+            try_connect(e3, plain.a1 as u64)?,
+            Ok(()),
+            "a plain pair is served"
+        );
+        let up = sys::object_wait(
+            plain.a2 as u64,
+            proto::net::bits::CONNECTED | proto::net::bits::CONNECT_FAILED,
+            t(10_000),
+        );
+        ensure_eq!(up.status, 0, "an outcome");
+        ensure!(up.a1 as u32 & proto::net::bits::CONNECTED != 0, "connected");
+        for h in [e1, e2, e3, rb, pr2.a1 as u64, plain.a2 as u64] {
             sys::handle_close(h);
         }
         Ok(())
@@ -2770,7 +2872,7 @@ pub fn net_tcp_churn() -> Outcome {
                     drop(c);
                 }
                 2 => {
-                    c.abort();
+                    c.abort().map_err(|_| msg_at(line!()))?;
                     drop((c, s));
                 }
                 _ => {
@@ -2825,7 +2927,7 @@ pub fn net_tcp_churn() -> Outcome {
                     1 => drop(s),
                     2 => {
                         let c = c;
-                        c.abort();
+                        c.abort().map_err(|_| msg_at(line!()))?;
                     }
                     _ => {}
                 }
@@ -4162,7 +4264,7 @@ pub fn net_accept_is_a_call_and_the_bit_says_when() -> Outcome {
             0,
             "the socket of a Connect repeated while Connecting is closed"
         );
-        raw_request(pch, &pn::encode_abort(), &[])?;
+        pending.abort().map_err(|_| msg_at(line!()))?;
         ensure_eq!(
             pending.finish_connect(t(5000)).is_err(),
             true,
@@ -5055,7 +5157,7 @@ pub fn two_threads_and_two_handles_see_one_reset() -> Outcome {
             "the reader is blocked, with nothing to read"
         );
         ensure!(!c.was_reset(), "no reset yet");
-        s.abort();
+        s.abort().map_err(|_| msg_at(line!()))?;
         let w = sys::object_wait(th, sig::TERMINATED, t(5000));
         ensure_eq!(w.status, 0, "the blocked reader ended");
         ensure_eq!(
@@ -5606,7 +5708,7 @@ pub fn a_reset_after_the_fin_leaves_the_bytes_and_a_clean_end() -> Outcome {
             0,
             "the FIN arrives after the bytes"
         );
-        s.abort();
+        s.abort().map_err(|_| msg_at(line!()))?;
         ensure_eq!(
             sys::object_wait(c.socket(), proto::net::bits::RESET, t(5000)).status,
             0,
@@ -5616,6 +5718,109 @@ pub fn a_reset_after_the_fin_leaves_the_bytes_and_a_clean_end() -> Outcome {
         ensure_eq!(got, 100, "every byte before the FIN is read");
         ensure!(clean, "and then a clean end of the stream, not an error");
         ensure!(c.was_reset(), "the RESET bit is up");
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SC1 (S9-SPEC 8.2, amendment 2026-12-26 (seventh)): `SetOption` and `Abort` are calls answered at once with the stack's status, so `set_option` returns the
+/// stack's refusal (it was `Ok` for an option the stack never took), a call that returned was applied (`Query` shows it), and `Abort` answers `OK`.
+pub fn net_a_stream_option_the_stack_refuses_fails() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        let (c, _s, _l) = pair(&mut net, 7401)?;
+        let refused = Some(Stack(proto::net::status::BAD_REQUEST));
+        ensure_eq!(
+            c.set_option(99, 1).err(),
+            refused,
+            "an option the stack does not keep"
+        );
+        ensure_eq!(
+            c.set_option(proto::net::option::NODELAY, 2).err(),
+            refused,
+            "a value the stack refuses"
+        );
+        ensure_eq!(
+            c.set_option(proto::net::option::SND_BUF, 1).err(),
+            refused,
+            "a buffer size below the least"
+        );
+        ensure!(
+            !c.query(false).map_err(|_| msg_at(line!()))?.linger_abort,
+            "a refused option is not set"
+        );
+        // (a call that returned was applied: the next call sees it)
+        c.set_option(proto::net::option::LINGER_ABORT, 1)
+            .map_err(|_| msg_at(line!()))?;
+        ensure!(
+            c.query(false).map_err(|_| msg_at(line!()))?.linger_abort,
+            "LINGER_ABORT is in force when its call returns"
+        );
+        c.set_option(proto::net::option::NODELAY, 1)
+            .map_err(|_| msg_at(line!()))?;
+        ensure!(
+            c.query(false).map_err(|_| msg_at(line!()))?.nodelay,
+            "NODELAY is in force when its call returns"
+        );
+        c.abort().map_err(|_| msg_at(line!()))?;
+        c.abort().map_err(|_| msg_at(line!()))?; // idempotent
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SC1: `SO_LINGER {1,0}` set by its call is a reset at the peer when the descriptor closes: the option is in force when the call returns, and netd serves no
+/// queue before it chooses between a FIN and an RST.
+pub fn net_a_linger_reset_needs_no_drain_of_the_endpoint_channel() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        let (c, s, _l) = pair(&mut net, 7402)?;
+        c.set_option(proto::net::option::LINGER_ABORT, 1)
+            .map_err(|_| msg_at(line!()))?;
+        drop(c);
+        let (_, clean) = read_to_the_end(&s, t(5000))?;
+        ensure!(!clean, "the peer sees a reset, not a clean end");
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SC1: a stream's endpoint channel carries calls and nothing else: a `SetOption` written plainly (no reply id) is a violation, and netd ends the channel.
+pub fn net_a_plain_write_on_a_stream_endpoint_channel_is_a_violation() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        let (c, _s, _l) = pair(&mut net, 7403)?;
+        let o = proto::net::encode_set_option(proto::net::option::LINGER_ABORT, 1);
+        let w = sys::channel_write(c.channel(), o.as_ptr(), o.len(), core::ptr::null(), 0);
+        ensure_eq!(st(w), Some(S::Ok), "the plain write");
+        ensure_eq!(
+            sys::object_wait(c.channel(), sig::PEER_CLOSED, t(5000)).status,
+            0,
+            "netd ends the channel"
+        );
         Ok(())
     })();
     f.close();
