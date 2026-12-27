@@ -39447,6 +39447,7 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             b"dhcpc".to_vec(),
             b"echo".to_vec(),
             b"fetch".to_vec(),
+            b"forkbomb".to_vec(),
             b"free".to_vec(),
             b"fsd".to_vec(),
             b"gzip".to_vec(),
