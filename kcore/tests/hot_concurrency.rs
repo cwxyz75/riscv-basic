@@ -2040,7 +2040,8 @@ fn shutdown_read_model(flags: u64) {
     let seen = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let seen2 = seen.clone();
     let writer = thread::spawn(move || {
-        for _ in 0..2 {
+        // (one write: loom's exhaustive search of a second one cost a minute, and the take that matters is the first one that finds the shutdown)
+        for _ in 0..1 {
             let after = done2.load(std::sync::atomic::Ordering::SeqCst);
             let r = hot_run(&sh2, |v, jobs| {
                 hot::socket_write(
@@ -2060,7 +2061,7 @@ fn shutdown_read_model(flags: u64) {
         }
     });
     let poller = thread::spawn(move || {
-        for _ in 0..2 {
+        for _ in 0..1 {
             let items = full_run(&reg2, |g| {
                 port_poll_many_in(g, &btable, port, &mut Jobs::new(), 4, false).unwrap()
             });
@@ -2092,10 +2093,22 @@ fn shutdown_read_model(flags: u64) {
             signals_of(&g, &qtable, own_port).unwrap() & signals::READABLE != 0,
             "the call's own effect is not there when it returns: a binding on the peer was not told"
         );
+        drop(g);
+        // (after the checks, which a read would settle: the end of the stream its reader is told: what was queued is read, then PEER_CLOSED. A write that passed its own check before the shutdown and queues its byte after it
+        // is a byte after the end, which the reader below would not have read: the join's last read finds it)
+        {
+            let mut g = reg3.lock().unwrap();
+            while kcore::ipc::socket_read(&mut g.cx(), &stable, b, 8).is_ok() {}
+        }
+        stable
     });
     writer.join().unwrap();
     let btable = poller.join().unwrap();
-    shutter.join().unwrap();
+    let stable = shutter.join().unwrap();
+    assert!(
+        kcore::ipc::socket_read(&mut reg.lock().unwrap().cx(), &stable, b, 8).is_err(),
+        "a write was accepted after the shutdown returned: its byte came after the end of the stream"
+    );
     // (the binder's port holds what it was told: an EDGE binding's rise was taken by the poller or is still there)
     let items = full_run(&reg, |g| {
         port_poll_many_in(g, &btable, port, &mut Jobs::new(), 4, false).unwrap()
@@ -2117,9 +2130,21 @@ fn a_read_shutdown_is_the_peers_write_shut_in_one_take_level() {
     explore(|| shutdown_read_model(0));
 }
 
+// (shuttle only: the EDGE binding is the same take, and loom's search of it cost as much again as the level one's)
+#[cfg(shuttle)]
 #[test]
 fn a_read_shutdown_is_the_peers_write_shut_in_one_take_edge() {
     explore(|| shutdown_read_model(port_flags::EDGE));
+}
+
+#[cfg(feature = "fault-socket-write-shut-unchecked")]
+#[test]
+fn control_socket_write_shut_unchecked() {
+    control(
+        || shutdown_read_model(0),
+        &[],
+        "a write was accepted after the shutdown returned",
+    );
 }
 
 #[cfg(feature = "fault-socket-shutdown-read-lazy")]
@@ -2142,7 +2167,7 @@ fn control_socket_shutdown_read_second_take_level() {
     );
 }
 
-#[cfg(feature = "fault-socket-shutdown-read-second-take")]
+#[cfg(all(shuttle, feature = "fault-socket-shutdown-read-second-take"))]
 #[test]
 fn control_socket_shutdown_read_second_take_edge() {
     control(

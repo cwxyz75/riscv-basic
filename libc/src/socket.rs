@@ -268,6 +268,9 @@ struct Shared {
     linger_secs: i32,
     /// The count of changes of the options above that the stack keeps (SC1b, `sockshim::optsync`).
     opt_gen: u64,
+    /// A pending `SO_ERROR` the stack does not hold: `ECONNRESET` for a connect under way that a `shutdown` abandoned (Linux's `tcp_disconnect` sets `sk_err`); taken once, by the connect
+    /// that was waiting for it or by the first `getsockopt(SO_ERROR)`.
+    so_error: i32,
     /// The sets to tell of what no signal says (another endpoint, a `shutdown`).
     watchers: Watchers,
 }
@@ -890,7 +893,13 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
     // EAGAIN, POSIX's)
     loop {
         match st.link() {
-            Link::Up => return 0,
+            Link::Up => {
+                // (a `shutdown` of the socket abandoned this connect, and the handshake finished first: the socket has no endpoint, and the connect is as reset as Linux's)
+                if sock.shared.lock().is_on(&ep) {
+                    return 0;
+                }
+                return fail(abandoned_error(&sock));
+            }
             Link::Failed => {
                 // the socket is as it was before the call
                 let e = match st.connect_error() {
@@ -898,8 +907,10 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
                     e => errno_of_net(e),
                 };
                 let _ctl = sock.ctl.lock();
+                let on = sock.shared.lock().is_on(&ep);
                 sock.give_up_connect(&ep);
-                return fail(e);
+                // (abandoned by a `shutdown` of the socket from another thread: Linux's blocked `connect` returns `ECONNRESET`)
+                return fail(if on { e } else { abandoned_error(&sock) });
             }
             Link::Connecting => {
                 if let Err(e) = wait_on(st.connect_wait(), deadline, ms) {
@@ -907,6 +918,15 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
                 }
             }
         }
+    }
+}
+
+/// The error of a connect that a `shutdown` abandoned while it waited: the pending `SO_ERROR` the shutdown left (taken here, as Linux's blocked `connect` consumes `sk_err`), and
+/// `ECONNRESET` if another holder took it.
+fn abandoned_error(sock: &SockObj) -> c_int {
+    match core::mem::take(&mut sock.shared.lock().so_error) {
+        0 => ECONNRESET,
+        e => e,
     }
 }
 
@@ -1007,6 +1027,15 @@ pub unsafe extern "C" fn accept4(
                 if let Err(e) = wait_on(l.accept_wait(), deadline, ms) {
                     return fail(e);
                 }
+            }
+            // (the listening was ended by a holder's `shutdown(SHUT_RD)`: for every holder, in the stack. This holder's socket is unlistened too, so a `listen` works again, and the
+            // accept is `EINVAL`, as Linux's)
+            Err(NetError::Stack(proto::net::status::BAD_REQUEST)) => {
+                let _ctl = sock.ctl.lock();
+                if let Some(ep) = &ep {
+                    sock.give_up_connect(ep);
+                }
+                return fail(EINVAL);
             }
             Err(e) => return fail(errno_of_net(e)),
         }
@@ -1416,9 +1445,10 @@ pub fn sock_sendv(
             if total == 0 {
                 // (a write of no bytes asks the kernel once: a shut write side (SC3) or a gone peer is EPIPE for it too, as on Linux)
                 return match rt::sys::socket_write(st.socket(), [].as_ptr(), 0).status() {
+                    // (a reset connection first: Linux says its error before the broken pipe)
                     Some(
                         rt::abi::status::Status::PeerClosed | rt::abi::status::Status::BadState,
-                    ) => failn(EPIPE),
+                    ) => failn(if st.was_reset() { ECONNRESET } else { EPIPE }),
                     _ => 0,
                 };
             }
@@ -1772,18 +1802,40 @@ pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
     match ep.as_deref() {
         // (SC3, OD467: a TCP stream's shut halves are the kernel socket's: SHUT_RD shuts the stack's write side, SHUT_WR ours, in one call (SHUT_RDWR too: a kill between two calls would leave
         // one half done), whichever holder makes it, and the stack discards what arrives after SHUT_RD and keeps the connection)
-        Some(Ep::Stream(st)) if st.link() == Link::Up => {
-            st.shutdown(match how {
+        Some(Ep::Stream(st)) => {
+            let abandon = {
+                // (the link is looked at again under the lock: the handshake may have finished since the endpoint was read, and an established connection is not torn down)
+                let _ctl = sock.ctl.lock();
+                match st.link() {
+                    Link::Up => false,
+                    // (a connect that failed and was not asked about: Linux's socket is closed)
+                    Link::Failed => return fail(ENOTCONN),
+                    // (a connect under way: Linux disconnects it and says 0, whichever half is named, and `sk_err` is `ECONNRESET`: a `connect` that waits returns it at once, and
+                    // `SO_ERROR` has it otherwise. The socket is as it was before the connect)
+                    Link::Connecting => {
+                        if let Some(ep) = &ep {
+                            sock.shared.lock().so_error = ECONNRESET;
+                            sock.give_up_connect(ep);
+                        }
+                        true
+                    }
+                }
+            };
+            if abandon {
+                // (the stack ends the connect: the waiting `connect`'s wake)
+                let _ = st.abort();
+                return 0;
+            }
+            // (a reset or finished connection is closed on Linux: ENOTCONN)
+            if st.was_reset() {
+                return fail(ENOTCONN);
+            }
+            if let Err(e) = st.shutdown(match how {
                 0 => rt::abi::socket_shutdown_how::READ,
                 1 => rt::abi::socket_shutdown_how::WRITE,
                 _ => rt::abi::socket_shutdown_how::BOTH,
-            });
-        }
-        // (a connect under way: Linux disconnects it, and says 0, whichever half is named; the socket is as it was before the connect)
-        Some(Ep::Stream(st)) if st.link() == Link::Connecting => {
-            let _ctl = sock.ctl.lock();
-            if let Some(ep) = &ep {
-                sock.give_up_connect(ep);
+            }) {
+                return fail(errno_of_net(e));
             }
         }
         Some(Ep::Udp(_)) => {
@@ -1798,7 +1850,11 @@ pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
         // (a listener: its write half is nothing, 0, as on Linux; its read half ends the listening (the socket is closed, a connect to the port is refused), and the socket is as one that
         // is bound and not listening)
         Some(Ep::Listener(_)) if how == 1 => {}
-        Some(Ep::Listener(_)) => {
+        Some(Ep::Listener(l)) => {
+            // (in the stack, for every holder: the connections that waited are reset, the port is free, every holder's `accept` (a blocked one wakes) is `EINVAL`)
+            if let Err(e) = l.shutdown() {
+                return fail(errno_of_net(e));
+            }
             let _ctl = sock.ctl.lock();
             if let Some(ep) = &ep {
                 sock.give_up_connect(ep);
@@ -1809,6 +1865,8 @@ pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
             sock.flags.set(SHUT_RD, true);
             sock.changed();
         }
+        // (a stream socket with no connection: ENOTCONN. Linux also keeps the half named, so that a later `connect` and `write` is EPIPE; the library holds no such mark (the marks of a stream's halves
+        // are the kernel socket's, which a connection makes), and the one error that a program learns from is this call's)
         _ => return fail(ENOTCONN),
     }
     0
@@ -1994,7 +2052,7 @@ pub unsafe extern "C" fn getsockopt(
                     Ok(_) => 0,
                     Err(e) => errno_of_net(e),
                 },
-                _ => 0,
+                _ => core::mem::take(&mut sock.shared.lock().so_error),
             }
         }
         (opt::SOL_SOCKET, opt::SO_REUSEADDR) => 1,

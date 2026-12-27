@@ -5617,7 +5617,10 @@ fn socket_append_take(
     };
     // (a refusal before the queue's write gives back the reserve the write claimed, as the queue's write does: `SockBuf::give_back`)
     // (the writer shut its write side after the call's own check: a byte queued now would come after the end of the stream its reader was told)
-    if matches!(y.as_ref().and_then(|y| y.obj.as_ref()), Some(KObj::Socket(w)) if w.shut) {
+    // (the negative control `fault-socket-write-shut-unchecked`: no look in this take, so a write that passed the call's own check before the shutdown queues its byte after it)
+    if !cfg!(feature = "fault-socket-write-shut-unchecked")
+        && matches!(y.as_ref().and_then(|y| y.obj.as_ref()), Some(KObj::Socket(w)) if w.shut)
+    {
         return refused_back(p, &mut payload, Status::BadState, false);
     }
     if carry.is_some() {

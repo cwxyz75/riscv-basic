@@ -78036,6 +78036,10 @@ pub fn app_main() -> i32 {
             net_tests::net_a_plain_write_on_a_stream_endpoint_channel_is_a_violation,
         ),
         (
+            "net_a_client_that_shut_read_and_closed_resets_what_the_peer_sends_next",
+            net_tests::net_a_client_that_shut_read_and_closed_resets_what_the_peer_sends_next,
+        ),
+        (
             "a_fin_raised_after_the_shutdown_is_taken_for_a_reset",
             net_tests::a_fin_raised_after_the_shutdown_is_taken_for_a_reset,
         ),

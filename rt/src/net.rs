@@ -745,6 +745,15 @@ impl Listener {
         }
     }
 
+    /// End the listening for every holder (`shutdown(SHUT_RD)` of a listening socket, SC3): the stack resets the connections that waited and frees the port, and every holder's
+    /// `accept` (a blocked one wakes) fails with `Stack(BAD_REQUEST)`. A call, answered once it is in force; idempotent.
+    pub fn shutdown(&self) -> Result<(), NetError> {
+        match ep_call_with(self.ch, &pn::encode_abort(), &[], u64::MAX, true)? {
+            (0, _) => Ok(()),
+            (status, _) => Err(NetError::Stack(status)),
+        }
+    }
+
     /// The object and signals that say a connection waits (the stack's bit), or that the stack has gone.
     pub fn accept_wait(&self) -> (u64, u32) {
         (self.ch, pn::LISTENER_WAITING | signals::PEER_CLOSED)
@@ -1169,8 +1178,13 @@ impl Stream {
     }
 
     /// `shutdown` of the halves `how` names (`abi::socket_shutdown_how`: WRITE, READ or BOTH) in one call, so that a process killed between two halves cannot leave one done (SC3).
-    pub fn shutdown(&self, how: u64) {
-        sys::socket_shutdown(self.sock, how);
+    pub fn shutdown(&self, how: u64) -> Result<(), NetError> {
+        let r = sys::socket_shutdown(self.sock, how);
+        if r.status == 0 {
+            Ok(())
+        } else {
+            Err(NetError::Sys(r.status))
+        }
     }
 
     /// `Abort`: reset the connection now. A call, answered at once with a status: when it returns `Ok` the reset is in force in the stack (the RESET bit and the RST segment follow in its pass; it is idempotent, so

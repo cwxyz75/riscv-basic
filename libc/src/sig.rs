@@ -757,9 +757,13 @@ pub fn stream_readv(
     // (a wait that ends in an error with bytes queued below the mark still takes them, as Linux's does: the error is told only if the read finds nothing)
     let mut late: Option<c_int> = None;
     if pair {
-        if let Err(e) = crate::lowat::wait_queued(
+        // (a call for one byte reads first, and one that finds its count queued pays one probe: the description's flags, a system call when another process holds it, are asked only when
+        // the call has to wait. Before SC3 the read shared the description first, which hid what a shared one costs)
+        if let Err(e) = crate::lowat::wait_queued_first(
             total,
             peek && waitall,
+            gate.may_wait(),
+            &mut |n| probe_bytes(h, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED, n),
             &mut || gate.flags() & NONBLOCK == 0,
             &mut |n| pair_wait(h, deadline, n),
         ) {
