@@ -890,6 +890,30 @@ pub extern "C" fn __os_unix_test_record(fd: c_int) -> c_int {
     if c.status != 0 {
         return -1;
     }
+    // (version 1 of the record, parked as the service does: a record whose queue is empty is unusable)
+    let parked = u
+        .record_of_local(true)
+        .ok()
+        .and_then(|(body, _)| proto::unixrec::encode_parked(1, &body).ok());
+    let Some(parked) = parked else {
+        rt::sys::handle_close(c.a1 as u64);
+        rt::sys::handle_close(c.a2 as u64);
+        return -1;
+    };
+    if rt::sys::channel_write(
+        c.a2 as u64,
+        parked.as_ptr(),
+        parked.len(),
+        core::ptr::null(),
+        0,
+    )
+    .status
+        != 0
+    {
+        rt::sys::handle_close(c.a1 as u64);
+        rt::sys::handle_close(c.a2 as u64);
+        return -1;
+    }
     {
         let _g = u.st.lock();
         u.rec.store(c.a1 as u64, Ordering::SeqCst);
