@@ -489,11 +489,15 @@ impl Set {
 
     /// Sleep until a packet of a slot, the deadline (`EAGAIN`), or a handler that ran (`EINTR` if it has no `SA_RESTART`, or the caller looks again: `Ok`; the handler may have used
     /// this port and taken the packet that was ours).
-    fn slots_sleep(&self, deadline: u64, restart: bool) -> Result<(), c_int> {
+    fn slots_sleep(&self, gen: u64, deadline: u64, restart: bool) -> Result<(), c_int> {
         loop {
             self.bind_sources()?;
             let delivered = crate::sig::deliver();
             if delivered.ran {
+                // (a handler that forked: in the child this set is gone, and nothing of `self` is used again; the pass is made again on the child's own)
+                if FORKS.load(Ordering::Relaxed) != gen {
+                    return Ok(());
+                }
                 return if restart && delivered.restart {
                     Ok(())
                 } else {
@@ -647,6 +651,10 @@ impl Set {
                 match p.key {
                     KEY_DIRTY | KEY_BELL => {}
                     KEY_CHANNEL => signals = true,
+                    // (never bound on this port; one that is found is let go of, so that it cannot keep the port ready)
+                    k if (KEY_WATCH..KEY_WATCH + 8).contains(&k) => {
+                        sys::port_unbind(port, k);
+                    }
                     k if k & KEY_CHILD != 0 => {
                         let kind = if p.observed & sg::TERMINATED != 0 {
                             waitcore::KIND_CHILD_END
@@ -887,51 +895,87 @@ impl Drop for Set {
     }
 }
 
-/// A sleep for the next edge of one object that a signal's handler can end: a port of its own, which hears what a set's does (a port
-/// cannot be bound to the process's port, so `sig::wait_any` cannot wait for it). Made before the caller looks at what the edge is
-/// about: an edge since then is not missed.
-pub struct EdgeWait(NameWait);
+/// A sleep for the next edge of one object that a signal's handler can end: slot 0 of a [`NameWait`]. Made before the caller looks at what the edge is about: an edge since then is not
+/// missed.
+pub struct EdgeWait {
+    wait: NameWait,
+    item: (u64, u32, bool),
+}
 
 impl EdgeWait {
-    /// On the calling thread's own port (see [`NameWait`]): a `longjmp` out of the sleep leaves nothing open.
     pub fn new(object: u64, mask: u32) -> Result<EdgeWait, c_int> {
-        let w = NameWait::new()?;
-        w.set(0, Some((object, mask, true)))?;
-        Ok(EdgeWait(w))
+        let wait = NameWait::new()?;
+        let item = (object, mask, true);
+        wait.set(0, Some(item))?;
+        Ok(EdgeWait { wait, item })
     }
 
-    /// Sleep until an edge has come, or a handler that the call goes on after has run (`Ok`: the caller looks again); `EINTR` if a handler without `SA_RESTART` ran first.
+    /// Sleep until an edge has come, or a handler that the call goes on after has run (`Ok`: the caller looks again); `EINTR` if a handler without `SA_RESTART` ran first. The slot is
+    /// bound again first: a handler may have made a wait of its own, which takes the thread's slots (a bit that is up at the bind is reported once, so nothing is missed).
     pub fn next(&self) -> Result<(), c_int> {
-        self.0.sleep(NEVER, true)
+        self.wait.set(0, Some(self.item))?;
+        self.wait.sleep(NEVER, true)
     }
 }
 
-/// The sleep of a receive that waits for a name, on **the calling thread's own port** (the thread's `poll` set's, kept in its control block, which a `longjmp` out of the wait leaves
-/// nothing of, and which a `fork` child gives up): its bindings are slots, kept from pass to pass of one call and unbound when the call is over (a thread that left by `longjmp` finds
-/// its slots unbound at its next sleep, and the thread's end closes the port). See the arming protocol on `unix::UnixObj::change_watch`.
-pub struct NameWait(ManuallyDrop<Arc<Set>>);
+/// The sleep of a receive that waits for a name (and of an eventfd write that waits for room), on **the calling thread's sleep port** (kept in its control block: a `longjmp` out of the
+/// wait leaves nothing open, and a `fork` child gives it up), which holds nothing of `poll`'s registrations. Its bindings are slots, kept from pass to pass of one call and unbound when
+/// the call is over; a thread that left by `longjmp` finds the slots unbound at its next wait.
+///
+/// **Nesting**: a handler that runs during a sleep may make a wait of its own, which takes the slots (it unbinds the outer wait's, and its drop unbinds its own). So every wait **binds its
+/// slots again before each pass that looks and sleeps** (`set` is a no-op for a slot that has what is wanted, and a bit that is up at a fresh bind is reported once: a spurious pass at
+/// worst), and a sleep that a handler interrupted returns, so that the pass is made again. See the arming protocol on `unix::UnixObj::change_watch`.
+///
+/// **A `fork` from a handler**: the child gives up the thread's set (`fork_child`), so the reference this holds (uncounted, as [`mine`]'s) is dangling there: the wait notes
+/// [`FORKS`] when it begins and, if it has moved, never uses the old set again (a sleep returns at once, a drop does nothing, and the next use takes the child's own set).
+pub struct NameWait {
+    /// The thread's sleep set, kept by its control block (no count of this wait's own).
+    set: core::cell::Cell<*const Set>,
+    gen: core::cell::Cell<u64>,
+}
 
 impl NameWait {
     pub fn new() -> Result<NameWait, c_int> {
-        let set = mine()?;
+        let gen = FORKS.load(Ordering::Relaxed);
+        let set = mine_sleep()?;
         set.slots_reset();
-        Ok(NameWait(set))
+        Ok(NameWait {
+            set: core::cell::Cell::new(Arc::as_ptr(&set)),
+            gen: core::cell::Cell::new(gen),
+        })
+    }
+
+    /// The set to use now: the one this wait began with, or (after a `fork` from a handler, in the child) the child's own.
+    fn cur(&self) -> Result<&Set, c_int> {
+        let gen = FORKS.load(Ordering::Relaxed);
+        if self.gen.get() != gen {
+            let set = mine_sleep()?;
+            self.set.set(Arc::as_ptr(&set));
+            self.gen.set(gen);
+        }
+        // SAFETY: the thread's sleep set, which its control block keeps until the thread ends or a `fork` child gives it up; the second case moves `FORKS`, which is looked at just above.
+        Ok(unsafe { &*self.set.get() })
     }
 
     /// Slot `slot` watches `item` from now (see [`Set::slot_set`]).
     pub fn set(&self, slot: usize, item: Option<(u64, u32, bool)>) -> Result<(), c_int> {
-        self.0.slot_set(slot, item)
+        self.cur()?.slot_set(slot, item)
     }
 
     /// Sleep until a slot's packet (`Ok`), a handler ran that the call goes on after (`Ok`: the pass is made again), the deadline (`EAGAIN`) or a handler that ends the call (`EINTR`).
     pub fn sleep(&self, deadline: u64, restart: bool) -> Result<(), c_int> {
-        self.0.slots_sleep(deadline, restart)
+        let gen = self.gen.get();
+        self.cur()?.slots_sleep(gen, deadline, restart)
     }
 }
 
 impl Drop for NameWait {
     fn drop(&mut self) {
-        self.0.slots_reset();
+        // (a fork child has given up the set this wait began with)
+        if self.gen.get() == FORKS.load(Ordering::Relaxed) {
+            // SAFETY: as in `cur`.
+            unsafe { &*self.set.get() }.slots_reset();
+        }
     }
 }
 
@@ -976,16 +1020,31 @@ fn mine() -> Result<ManuallyDrop<Arc<Set>>, c_int> {
     }
 }
 
-/// The calling thread ends: its set goes.
+/// The calling thread's sleep set: its port holds the slots of [`NameWait`] and nothing of `poll`'s, made at the first wait, kept in the control block until the thread ends (or a `fork`
+/// child gives it up). `ManuallyDrop`, as [`mine`]: a `longjmp` out of a wait leaks nothing of it.
+fn mine_sleep() -> Result<ManuallyDrop<Arc<Set>>, c_int> {
+    let slot = crate::thread::sleep_slot().ok_or(ENOMEM)?;
+    // SAFETY: the calling thread's own word, holding 0 or what `Arc::into_raw` gave here.
+    unsafe {
+        if *slot == 0 {
+            *slot = Arc::into_raw(Set::new()?) as usize;
+        }
+        Ok(ManuallyDrop::new(Arc::from_raw(*slot as *const Set)))
+    }
+}
+
+/// The calling thread ends: its sets go.
 pub fn retire_thread() {
-    let Some(slot) = crate::thread::poll_slot() else {
-        return;
-    };
-    // SAFETY: the calling thread's own word, holding 0 or what `Arc::into_raw` gave.
-    let p = unsafe { core::mem::take(&mut *slot) };
-    if p != 0 {
-        // SAFETY: the control block's reference.
-        drop(unsafe { Arc::from_raw(p as *const Set) });
+    for slot in [crate::thread::poll_slot(), crate::thread::sleep_slot()] {
+        let Some(slot) = slot else {
+            continue;
+        };
+        // SAFETY: the calling thread's own word, holding 0 or what `Arc::into_raw` gave.
+        let p = unsafe { core::mem::take(&mut *slot) };
+        if p != 0 {
+            // SAFETY: the control block's reference.
+            drop(unsafe { Arc::from_raw(p as *const Set) });
+        }
     }
 }
 

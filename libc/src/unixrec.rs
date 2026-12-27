@@ -57,11 +57,18 @@ fn kernel_error(s: i32) -> Error {
         Error::Unavailable
     } else if s == Status::NoMemory.code() {
         Error::Errno(12)
-    } else if s == Status::Quota.code() {
-        // (the handle table is full: the duplicates of a peek)
-        Error::Errno(24)
     } else {
         Error::Errno(5)
+    }
+}
+
+/// A kernel status of a **peek** (`fetch_after`): the same, but QUOTA (the handle table has no room for the duplicates) is `EMFILE`, which a call to the service never answers this way
+/// (its QUOTA is the service's own reply: `status_error`).
+fn peek_error(s: i32) -> Error {
+    if s == Status::Quota.code() {
+        Error::Errno(24)
+    } else {
+        kernel_error(s)
     }
 }
 
@@ -263,7 +270,7 @@ pub(crate) fn fetch_after(r: u64, after: u64) -> Result<Option<Fetched>, Error> 
                     if let Some(l) = last {
                         close_all(&l.handles);
                     }
-                    return Err(kernel_error(ret.status));
+                    return Err(peek_error(ret.status));
                 }
             }
             let n = ret.a1.min(buf.len());

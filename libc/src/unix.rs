@@ -2544,7 +2544,9 @@ pub fn look(u: &UnixObj, want: i16, edge: bool) -> Result<Look, c_int> {
     } else {
         None
     };
-    let st = u.state_strict()?;
+    // (a look that fails is ENOMEM to a poll or an epoll set, whatever its cause: Linux answers nothing else from them. A bad queue, which only a maker that keeps a duplicate of the
+    // server's end can make (OD468), is EIO to a receive, and a look that failed here is looked at again by the next)
+    let st = u.state_strict().map_err(|_| ENOMEM)?;
     let local = Local {
         shut_rd: u.flags.get(SHUT_RD),
         shut_wr: u.flags.get(SHUT_WR),
