@@ -19,6 +19,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -168,10 +169,11 @@ static void peek_waitall_and_lowat_test(int a, int b) {
     char buf[16];
     struct late l = {a};
     pthread_t t;
+    /* (Linux's AF_UNIX stream peeks one queued chunk and returns what it holds when MSG_PEEK | MSG_WAITALL finds less than asked for; only TCP waits: that is checked in tcp_test) */
     pthread_create(&t, NULL, late_writer, &l);
-    memset(buf, 0, sizeof buf);
-    CHECK(recv(b, buf, 10, MSG_PEEK | MSG_WAITALL) == 10 && memcmp(buf, "0123456789", 10) == 0, "MSG_PEEK | MSG_WAITALL waits for all 10 bytes that two writes bring");
     pthread_join(t, NULL);
+    memset(buf, 0, sizeof buf);
+    CHECK(recv(b, buf, 10, MSG_PEEK | MSG_WAITALL) == 10 && memcmp(buf, "0123456789", 10) == 0, "MSG_PEEK | MSG_WAITALL of the 10 bytes that two writes brought");
     CHECK(nread(b) == 10, "and takes none of them");
     memset(buf, 0, sizeof buf);
     CHECK(recv(b, buf, 10, 0) == 10 && memcmp(buf, "0123456789", 10) == 0, "a read then takes all 10");
@@ -439,7 +441,7 @@ static void outq_test(int c, int s) {
 static void *late_writer_4(void *arg) {
     struct late *l = arg;
     msleep(100);
-    send(l->fd, "ijkl", 4, 0);
+    send(l->fd, "ijklmn", 6, 0);
     return NULL;
 }
 
@@ -476,6 +478,21 @@ static void tcp_test(void) {
     char rest[32];
     CHECK(recv(s, rest, 15, MSG_WAITALL) == 15 && memcmp(rest, "/index HTTP/1.0", 15) == 0, "MSG_WAITALL for the 15 that are left");
 
+    /* T410: MSG_PEEK | MSG_WAITALL on a TCP stream waits until all the bytes asked for are queued, and takes none (a receive timeout makes a hang a failure) */
+    struct timeval pt = {5, 0};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &pt, sizeof pt);
+    struct late lp = {c};
+    pthread_t tp;
+    pthread_create(&tp, NULL, late_writer, &lp);
+    char pk[16];
+    memset(pk, 0, sizeof pk);
+    CHECK(recv(s, pk, 10, MSG_PEEK | MSG_WAITALL) == 10 && memcmp(pk, "0123456789", 10) == 0, "TCP: MSG_PEEK | MSG_WAITALL waits for all 10 bytes that two writes bring");
+    pthread_join(tp, NULL);
+    CHECK(nread(s) == 10, "TCP: and takes none of them");
+    CHECK(recv(s, pk, 10, MSG_WAITALL) == 10 && memcmp(pk, "0123456789", 10) == 0, "TCP: a read then takes all 10");
+    pt.tv_sec = 0;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &pt, sizeof pt);
+
     /* SO_RCVLOWAT: a TCP stream is readable (poll) only once that many bytes are queued */
     int lw = 8;
     CHECK(setsockopt(s, SOL_SOCKET, SO_RCVLOWAT, &lw, sizeof lw) == 0, "SO_RCVLOWAT of 8 on a TCP stream");
@@ -486,15 +503,20 @@ static void tcp_test(void) {
     CHECK(send(c, "678", 3, 0) == 3, "3 more are sent");
     CHECK(poll(&pl, 1, 5000) == 1 && (pl.revents & POLLIN), "poll: 8 bytes reach the mark");
     CHECK(recv(s, rest, 16, 0) == 8 && memcmp(rest, "12345678", 8) == 0, "and recv takes the 8");
-    /* MSG_WAITALL with a mark above what is left: 8 bytes are read, the last 4 arrive alone and are heard */
+    /* MSG_WAITALL with a mark above what is left: 8 bytes are read, the last 6 arrive alone and reach the mark, so they are heard (Linux wakes a blocked reader only once the mark's
+     * worth is queued: 4 bytes alone would not wake it, and the recv would block for good; a receive timeout makes a different Linux fail the check and not hang) */
+    struct timeval to = {5, 0};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof to);
     lw = 6;
     setsockopt(s, SOL_SOCKET, SO_RCVLOWAT, &lw, sizeof lw);
     CHECK(send(c, "abcdefgh", 8, 0) == 8, "8 bytes are sent with a mark of 6");
     struct late l2 = {c};
     pthread_t t2;
     pthread_create(&t2, NULL, late_writer_4, &l2);
-    CHECK(recv(s, rest, 12, MSG_WAITALL) == 12 && memcmp(rest, "abcdefghijkl", 12) == 0, "MSG_WAITALL for 12 is satisfied by the last 4, below the mark");
+    CHECK(recv(s, rest, 14, MSG_WAITALL) == 14 && memcmp(rest, "abcdefghijklmn", 14) == 0, "MSG_WAITALL for 14 is satisfied by the last 6, which reach the mark");
     pthread_join(t2, NULL);
+    to.tv_sec = 0;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof to);
     lw = 1;
     CHECK(setsockopt(s, SOL_SOCKET, SO_RCVLOWAT, &lw, sizeof lw) == 0, "SO_RCVLOWAT back to 1");
 
