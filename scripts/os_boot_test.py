@@ -1244,12 +1244,17 @@ def is_system_test(name):
     return name.startswith("lua_upstream_") or (name in SUITE_TESTS and name not in KERNEL_TESTS)
 
 
-SHARD_B_STRESS = ["ten_thousand_threads_leak_nothing", "a_thread_hog_cannot_exhaust_the_kernel", "cycles_do_not_grow_memory",
-                  "committed_memory_beyond_ram_survives_on_swap"]
+# (the stress tests and the five heavy lifecycle tests left shard b for c, d and f on 2026-12-27: the sockets epic's net tests made b dearer by 150 s on a developer's machine; `MOVED_FROM_B`
+# names them, and the shard lists below hold them)
+MOVED_FROM_B = {
+    "c": ["ten_thousand_threads_leak_nothing", "a_thread_hog_cannot_exhaust_the_kernel", "lifecycle_calls_take_no_global_lock", "process_calls_take_no_global_lock"],
+    "d": ["cycles_do_not_grow_memory", "committed_memory_beyond_ram_survives_on_swap", "a_thread_runs_only_after_its_record_is_complete",
+          "a_spawn_racing_the_last_thread_exit_is_refused_or_counted"],
+    "f": ["a_thread_made_suspended_and_resumed_at_once_is_never_left_parked"]}
 
 
 def is_shard_b_test(name):
-    return is_net_test(name) or name in SHARD_B_STRESS or name in LIFECYCLE_HEAVY
+    return is_net_test(name)
 
 
 # Shard c (red smoke 47630980214 on the wake-observers epic: smoke a was cancelled at its 10 minutes with 577 of 607 tests done): the slowest tests of what was shard a,
@@ -1269,7 +1274,7 @@ SHARD_C_TESTS = [
     "a_shared_pi_lock_passed_among_three_processes_never_refuses",
     "a_writer_is_measured_while_another_reads_uncached_data",
     "two_writers_over_the_limit_and_the_volume_both_finish",
-    "a_holder_of_a_range_runs_at_its_waiters_priority"]
+    "a_holder_of_a_range_runs_at_its_waiters_priority"] + MOVED_FROM_B["c"]
 SHARD_C_PREREQ = "fetch_the_program_image"
 # Shard d (the epic gate of run 50431842414: smoke a took 570 of its 600 seconds, 405 of them the boot): the next slowest tests of what was left of shard a, 135 of its 294 s of guest time
 # (the same list is in `init/src/bin/suite.rs`). None of them is a test whose marker a boot of shard a looks for (the disks, the interrupt object, the transcripts), so the shard's checks are
@@ -1289,7 +1294,7 @@ SHARD_D_TESTS = [
     "record_locks_and_flock_between_processes_match_the_host",
     "a_full_disk_is_enospc_at_the_write_never_after_it",
     "a_mapped_store_on_a_full_disk_is_sigbus",
-    "record_locks_through_fsd_match_the_host"]
+    "record_locks_through_fsd_match_the_host"] + MOVED_FROM_B["d"]
 
 # Shard f (the streams epic's gate, run 51744664572: smoke a was cancelled at its 10 minutes with 720 of about 950 tests done at 360 s of boot; the job's build takes 3.6 minutes, the boot of
 # a would have taken about 450 s): 86 mid-sized tests of what was left of shard a, 91 of its 249 s on a developer's machine (the same list is in `init/src/bin/suite.rs`). Shards b, c and d had no room
@@ -1336,7 +1341,7 @@ SHARD_F_TESTS = [
     "a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in_part",
     # (the red ipc-kernel epic gate, runs 51874585350 and 51879287360: smoke d was cut at its 10 minutes, 360 s into its boot, with the last test about to end: 200 of its guest seconds on the CI runner,
     # 49 of them this test; smoke f had 106)
-    "memfsd_tmp_is_sized_from_the_ram_of_the_machine"]
+    "memfsd_tmp_is_sized_from_the_ram_of_the_machine"] + MOVED_FROM_B["f"]
 
 
 def is_shard_d_test(name):
@@ -1374,13 +1379,13 @@ def shard_required_of_boot(required):
     if SHARD == "a":
         return [n for n in names if not is_shard_b_test(n) and not is_shard_c_test(n) and not is_shard_d_test(n) and not is_shard_f_test(n)]
     if SHARD == "f":
-        return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_") or is_shard_f_test(n) or n == SHARD_C_PREREQ]
+        return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_") or is_shard_f_test(n) or n == SHARD_C_PREREQ] + [n for n in MOVED_FROM_B["f"] if n not in names]  # (named: a moved test that does not run is reported)
     if SHARD == "d":
-        return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_") or is_shard_d_test(n) or n == SHARD_C_PREREQ]
+        return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_") or is_shard_d_test(n) or n == SHARD_C_PREREQ] + [n for n in MOVED_FROM_B["d"] if n not in names]  # (named: a moved test that does not run is reported)
     if SHARD == "c":
-        return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_") or is_shard_c_test(n) or n == SHARD_C_PREREQ]
+        return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_") or is_shard_c_test(n) or n == SHARD_C_PREREQ] + [n for n in MOVED_FROM_B["c"] if n not in names]  # (named: a moved test that does not run is reported)
     if SHARD == "b":
-        return [n for n in names if is_shard_b_test(n)] + [n for n in LIFECYCLE_HEAVY if n not in names]  # (named: a moved test that does not run is reported)
+        return [n for n in names if is_shard_b_test(n)]
     if SHARD == "k" and KPART == "threads":
         return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_")] + [SWAP_PREREQ] + BIG_SECOND_HALF
     if SHARD == "k" and KPART == "swap":
