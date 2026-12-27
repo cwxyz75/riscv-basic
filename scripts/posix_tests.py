@@ -319,7 +319,8 @@ def host_wait_c_transcript(name, *args):
             out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
             raise SystemExit(f"the host {name} program did not end in 60 s; it had printed:\n{out[-1500:]}")
         if run.returncode != 0:
-            raise SystemExit(f"the host {name} program exited {run.returncode}: {run.stdout[-600:]}")
+            bad = "\n".join(l for l in run.stdout.splitlines() if l.startswith("FAIL"))
+            raise SystemExit(f"the host {name} program exited {run.returncode}: {bad}\n{run.stdout[-600:]}")
         return run.stdout.splitlines()
 
 
