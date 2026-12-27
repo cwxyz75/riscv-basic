@@ -64,7 +64,7 @@ const KEY_DIRTY: u64 = OWN_KEYS;
 const MARKED: u32 = 1 << 24;
 const KEY_CHANNEL: u64 = OWN_KEYS | 1;
 const KEY_BELL: u64 = OWN_KEYS | 2;
-/// The keys of an [`EdgeWait::watching`]'s bindings (up to eight).
+/// The keys of a [`NameWait`]'s slots (up to eight), on the thread's sleep port.
 const KEY_WATCH: u64 = OWN_KEYS | 16;
 /// A child's handle: the low bits are its number.
 const KEY_CHILD: u64 = 1 << 63;
@@ -489,21 +489,26 @@ impl Set {
 
     /// Sleep until a packet of a slot, the deadline (`EAGAIN`), or a handler that ran (`EINTR` if it has no `SA_RESTART`, or the caller looks again: `Ok`; the handler may have used
     /// this port and taken the packet that was ours).
-    fn slots_sleep(&self, gen: u64, deadline: u64, restart: bool) -> Result<(), c_int> {
+    ///
+    /// Takes the set by pointer, not by reference: a handler that forks leaves the **child** with this set given up (`fork_child`), so no reference to it is held across `deliver`, and
+    /// after a handler has run nothing of it is used (the return value is all the caller gets, and its `NameWait` knows the set has gone by [`FORKS`]).
+    ///
+    /// # Safety
+    /// `this` is the thread's sleep set, alive at the call.
+    unsafe fn slots_sleep(this: *const Set, deadline: u64, restart: bool) -> Result<(), c_int> {
         loop {
-            self.bind_sources()?;
+            // SAFETY: alive here (see above); the reference ends before `deliver`.
+            unsafe { &*this }.bind_sources()?;
             let delivered = crate::sig::deliver();
             if delivered.ran {
-                // (a handler that forked: in the child this set is gone, and nothing of `self` is used again; the pass is made again on the child's own)
-                if FORKS.load(Ordering::Relaxed) != gen {
-                    return Ok(());
-                }
                 return if restart && delivered.restart {
                     Ok(())
                 } else {
                     Err(EINTR)
                 };
             }
+            // SAFETY: no handler ran, so no fork gave the set up.
+            let this = unsafe { &*this };
             let alarm = crate::sig::alarm_deadline();
             let until = if alarm != 0 {
                 deadline.min(alarm)
@@ -511,7 +516,7 @@ impl Set {
                 deadline
             };
             let mut packets = [rt::PortPacket::default(); 8];
-            let r = sys::port_wait_many(self.port(), &mut packets, until);
+            let r = sys::port_wait_many(this.port(), &mut packets, until);
             match r.status() {
                 Some(Status::Ok) => {
                     if packets[..r.a1]
@@ -927,7 +932,10 @@ impl EdgeWait {
 /// worst), and a sleep that a handler interrupted returns, so that the pass is made again. See the arming protocol on `unix::UnixObj::change_watch`.
 ///
 /// **A `fork` from a handler**: the child gives up the thread's set (`fork_child`), so the reference this holds (uncounted, as [`mine`]'s) is dangling there: the wait notes
-/// [`FORKS`] when it begins and, if it has moved, never uses the old set again (a sleep returns at once, a drop does nothing, and the next use takes the child's own set).
+/// [`FORKS`] when it begins and, if it has moved, never uses the old set again (the sleep that the handler interrupted answers as it would anywhere, `EINTR` or `Ok`, without touching the set; a drop does nothing; a later `set` or `sleep` takes the child's own set).
+///
+/// **Cost**: the sleep set is a whole [`Set`], made at a thread's first such wait: a port, an event and its binding that this use does not need (one handle and two system calls), and the
+/// signal channel and the running children bound a second time on its port (as the `poll` set's are). Paid once per waiting thread, not per wait.
 pub struct NameWait {
     /// The thread's sleep set, kept by its control block (no count of this wait's own).
     set: core::cell::Cell<*const Set>,
@@ -964,8 +972,9 @@ impl NameWait {
 
     /// Sleep until a slot's packet (`Ok`), a handler ran that the call goes on after (`Ok`: the pass is made again), the deadline (`EAGAIN`) or a handler that ends the call (`EINTR`).
     pub fn sleep(&self, deadline: u64, restart: bool) -> Result<(), c_int> {
-        let gen = self.gen.get();
-        self.cur()?.slots_sleep(gen, deadline, restart)
+        let set = self.cur()? as *const Set;
+        // SAFETY: the thread's sleep set, alive (`cur`).
+        unsafe { Set::slots_sleep(set, deadline, restart) }
     }
 }
 

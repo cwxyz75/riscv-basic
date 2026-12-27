@@ -382,7 +382,7 @@ impl UnixObj {
     ///
     /// | waiter | order | binds | why nothing is lost |
     /// |---|---|---|---|
-    /// | `recvv`'s wait for a name | (a pass) **bind** on the thread's own port (`poll::NameWait`, slots): MOVED EDGE (slot 2, kept for the call), the SHUT_RD/BOUND levels (slot 0) and R's change bits **A, B and PEER_CLOSED**, EDGE (slot 1, `change_watch`, which **reads** `rec`); then **look** (`state_strict`: a look that fails fails the call); then sleep | slots keep what they have, so a bit up at a bind is reported once, not at each pass; a change of `rec` is rebound (unbind, bind) before the look | a cross or detach before the MOVED bind is reported at it (the bit is up); after it, a packet; either way the look comes after the bind and sees it. A commit after R's bind is a packet (every commit raises one of A, B); one before it is in the look, and a bit up at the bind is reported once. The server's end of `R` closed (a commit parked and never flipped: the committer's `unixd` died between the write and the flip) is PEER_CLOSED on `R`, up at the bind or asserted after it. |
+    /// | `recvv`'s wait for a name | (a pass) **bind** on the thread's sleep port (`poll::NameWait`, slots; a port of its own, not the `poll` set's): MOVED EDGE (slot 2, kept for the call), the SHUT_RD/BOUND levels (slot 0) and R's change bits **A, B and PEER_CLOSED**, EDGE (slot 1, `change_watch`, which **reads** `rec`); then **look** (`state_strict`: a look that fails fails the call); then sleep | slots keep what they have within one wait, so a bit up at a bind is reported once, not at each pass; a nested wait in a handler resets the slots, so **every pass binds again** (a bit up at the fresh bind is reported once: a spurious pass at worst); a change of `rec` is rebound (unbind, bind) before the look | a cross or detach before the MOVED bind is reported at it (the bit is up); after it, a packet; either way the look comes after the bind and sees it. A commit after R's bind is a packet (every commit raises one of A, B); one before it is in the look, and a bit up at the bind is reported once. The server's end of `R` closed (a commit parked and never flipped: the committer's `unixd` died between the write and the flip) is PEER_CLOSED on `R`, up at the bind or asserted after it. |
     /// | `poll`/epoll set (level, EDGE, ONESHOT; also rebuilt after a fork) | `look`: read `rec` (`change_watch`), look at the state (`state_strict`; this refreshes the copy); then the set **binds** (`poll::State::refresh`) and keeps the binding | the watch says `edge: true` (never inferred from the bits), so R's bits are EDGE whatever the registration is | the look comes before the bind here, which is why both bits are bound (and PEER_CLOSED): every commit raises one, so every commit after the bind is a packet and any before it is reported once at the bind. A cross or detach is `changed()`: it marks every set that watches the description (`watched_by`, before its look), which looks again and takes the new `R`. |
     ///
     /// **PEER_CLOSED cannot make a set or a wait spin**: it is up for good once the server's end is gone, and an EDGE binding reports a bit that is up once, at the bind, then only an assertion
@@ -920,7 +920,11 @@ pub extern "C" fn __os_unix_test_record(fd: c_int) -> c_int {
         u.rec_ver.store(1, Ordering::SeqCst);
         u.rec_serial.store(0, Ordering::SeqCst);
     }
-    TEST_SERVER.store(c.a2 as u64, Ordering::SeqCst);
+    // (a second call closes the server's end of the first record, which the description has let go)
+    let old = TEST_SERVER.swap(c.a2 as u64, Ordering::SeqCst);
+    if old != 0 {
+        rt::sys::handle_close(old);
+    }
     // (a receive that waits is told the record came, as `cross` tells it)
     u.flags.ring_moved();
     u.changed();
@@ -2280,7 +2284,7 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
             if let Err(e) = u.share() {
                 return failn(e);
             }
-            // (the arming protocol, in the order its table says: on the thread's own port, **bind** MOVED (and never lower it), the event's levels and what `R` says; then **look**, and a look
+            // (the arming protocol, in the order its table says: on the thread's sleep port, **bind** MOVED (and never lower it), the event's levels and what `R` says; then **look**, and a look
             // that fails fails the call: its error is not "nothing new", the packet that woke this pass is taken)
             if armed.is_none() {
                 match crate::poll::NameWait::new() {
