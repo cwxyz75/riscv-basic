@@ -216,14 +216,18 @@ pub fn abstract_node_path(name: &[u8]) -> Vec<u8> {
 
 // ---------------------------------------------------------------------------------------------------------- messages
 
-/// The version byte of both messages.
-pub const WIRE_VERSION: u8 = 1;
+/// The version byte of a hello. 2 since the one-queue design (OQ4, OD464): a stream's hello carries one handle, its socket end (the rights ride
+/// in the socket; version 1 carried two, the socket end and a side channel).
+pub const WIRE_VERSION: u8 = HELLO_VERSION_ONE_QUEUE;
 
-/// The version byte of a hello of the **one-queue design** (OQ3, OD464): a stream's hello carries one handle, its socket end, where [`WIRE_VERSION`]'s carries two (the socket end and the side
-/// channel). New beside the old: libc builds and reads version [`WIRE_VERSION`] until OQ4 moves it and the hello together (a datagram's header does not change and keeps its own byte).
+/// The version byte of a datagram's header (it did not change with the hello: OQ3).
+pub const DGRAM_VERSION: u8 = 1;
+
+/// The first version byte of a hello of the **one-queue design** (OQ3, OD464): a stream's hello carries one handle, its socket end, where version 1's carried two (the socket end and the side
+/// channel).
 pub const HELLO_VERSION_ONE_QUEUE: u8 = 2;
 
-/// Which sort of connection a hello asks for (and so how many handles ride with it: a stream's socket end and side channel, a sequenced-packet's channel end).
+/// Which sort of connection a hello asks for (and so how many handles ride with it: a stream's socket end, a sequenced-packet's channel end).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HelloKind {
     Stream,
@@ -231,19 +235,16 @@ pub enum HelloKind {
 }
 
 impl HelloKind {
-    /// The handles that travel with the hello.
+    /// The handles that travel with the hello of this build's [`WIRE_VERSION`].
     pub fn handles(self) -> usize {
-        match self {
-            HelloKind::Stream => 2,
-            HelloKind::SeqPacket => 1,
-        }
+        self.handles_at(WIRE_VERSION)
     }
 
-    /// The handles that travel with a hello of `version` ([`WIRE_VERSION`] or [`HELLO_VERSION_ONE_QUEUE`]): a stream's is one from the one-queue version on.
+    /// The handles that travel with a hello of `version`: a stream's is one from the one-queue version ([`HELLO_VERSION_ONE_QUEUE`]) on, two before it (the socket end and the side channel).
     pub fn handles_at(self, version: u8) -> usize {
         match self {
-            HelloKind::Stream if version >= HELLO_VERSION_ONE_QUEUE => 1,
-            _ => self.handles(),
+            HelloKind::Stream if version < HELLO_VERSION_ONE_QUEUE => 2,
+            _ => 1,
         }
     }
 
@@ -327,7 +328,7 @@ pub fn encode_dgram_header(from: &Addr, out: &mut Vec<u8>) -> Result<(), i32> {
     if name.len() > SUN_PATH {
         return Err(EINVAL);
     }
-    out.extend_from_slice(&[WIRE_VERSION, from.kind_byte()]);
+    out.extend_from_slice(&[DGRAM_VERSION, from.kind_byte()]);
     out.extend_from_slice(&(name.len() as u16).to_le_bytes());
     out.extend_from_slice(name);
     Ok(())
@@ -336,7 +337,7 @@ pub fn encode_dgram_header(from: &Addr, out: &mut Vec<u8>) -> Result<(), i32> {
 /// A datagram message read back: the sender's address and where the bytes start, or `None` for a message no sender here would make (a holder of the node's handle may write
 /// anything: the receiver drops it).
 pub fn decode_dgram(b: &[u8]) -> Option<(Addr, usize)> {
-    if b.len() < 4 || b[0] != WIRE_VERSION {
+    if b.len() < 4 || b[0] != DGRAM_VERSION {
         return None;
     }
     let n = usize::from(u16::from_le_bytes([b[2], b[3]]));

@@ -819,6 +819,20 @@ pub fn stream_writev(
     gate: crate::descflags::Gate,
     pair: bool,
 ) -> Result<usize, c_int> {
+    stream_writev_rights(h, iov, nosignal, gate, pair, &mut 0)
+}
+
+/// [`stream_writev`] that queues `*rights` (a handle, 0 for none: OD464) with the first bytes it writes, in the same `socket_writev` (one take of the pair's locks: the bytes and the
+/// record, or neither). `*rights` is set to 0 once the kernel took the handle (the caller's no longer); a write that fails leaves it, and the caller closes it. A ring of rights that is
+/// full is SHOULD_WAIT as a full queue is: a blocking call waits for WRITABLE, a non-blocking one is `EAGAIN` with nothing sent.
+pub fn stream_writev_rights(
+    h: u64,
+    iov: &[[u64; 2]],
+    nosignal: bool,
+    gate: crate::descflags::Gate,
+    pair: bool,
+    rights: &mut u64,
+) -> Result<usize, c_int> {
     let Some(total) = iov_total(iov) else {
         return Err(22);
     };
@@ -853,13 +867,22 @@ pub fn stream_writev(
                 Err(e) => return if done > 0 { Ok(done) } else { Err(e) },
             }
         };
-        let r = sys::socket_xferv(h, true, part, flags);
+        let r = if *rights != 0 {
+            sys::socket_writev_rights(h, part, flags, *rights)
+        } else {
+            sys::socket_xferv(h, true, part, flags)
+        };
         match r.status() {
             Some(Status::Ok) => {
                 done += r.a1;
+                // (the record is queued with the bytes this call wrote: the handle is the socket's now)
+                *rights = 0;
             }
             // (`BadState`: this end was shut for writing, by another process that holds it: the flag here does not say)
-            Some(Status::PeerClosed | Status::BadState) => return broken(nosignal),
+            Some(Status::PeerClosed | Status::BadState) => {
+                // (what an earlier chunk queued, with its rights, is sent: the call says so)
+                return if done > 0 { Ok(done) } else { broken(nosignal) };
+            }
             Some(Status::ShouldWait) => {
                 // (the peer shut its read side while this waited for room: the bit says so, and the write ends)
                 if pair && sys::object_signals(h).a1 as u32 & sockshim::PEER_SHUT_RD != 0 {
@@ -883,7 +906,9 @@ pub fn stream_writev(
             Some(Status::NoMemory) => return if done > 0 { Ok(done) } else { Err(12) },
             // (a buffer that is not the caller's memory)
             Some(Status::InvalidArgs) => return if done > 0 { Ok(done) } else { Err(14) },
-            _ => return Err(5),
+            // (a carried handle on a pair that was not made to carry rights)
+            Some(Status::NotSupported) if *rights != 0 => return Err(22),
+            _ => return if done > 0 { Ok(done) } else { Err(5) },
         }
     }
     Ok(done)

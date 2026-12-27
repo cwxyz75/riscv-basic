@@ -1,5 +1,5 @@
 //! A stream's rights in its socket, the one-queue rule (OQ3, OD464, OD466; S9-SPEC amendment 2026-12-26 (fifth)): what a sender and a receiver of an AF_UNIX stream do with
-//! rights, with no machine under them. It sits **beside** [`crate::rights`]'s side-channel code, which OQ4 removes with the move of libc.
+//! rights, with no machine under them.
 //!
 //! The kernel's socket end holds, beside its bytes, a ring of **rights records** `{position, span, one handle}`. This module is that rule twice:
 //!
@@ -9,7 +9,7 @@
 //!   * a **receive** takes the record with the read that takes its first byte, **ends at the end of that record's span** (so it takes one record and never goes into later bytes), and
 //!     a read that ends before a record's first byte does not take the record;
 //!   * a **peek** moves nothing and returns a duplicate of the record's handle where the handle allows it ([`Bundle::duplicate`]), or says it could not ([`RightsOut::Cut`]).
-//! * [`send`] and [`recv`] are what libc decides on top of the kernel's two calls ([`Wire`]): when to ask for the handle, what the control buffer's room makes of it
+//! * [`send`] and [`recv`] are what libc decides on top of the kernel's two calls ([`Wire`], and [`ReadWire`] for the read: libc's reads into a vector of segments, so it implements that alone and sends with `socket_writev`'s own vector): when to ask for the handle, what the control buffer's room makes of it
 //!   ([`crate::rights::plan_control`]), `MSG_CTRUNC`, and the end of `MSG_WAITALL` ([`waitall_continues`]).
 //!
 //! A receive that asks for no rights (`read`, `recv` with no control and no `MSG_WAITALL`) leaves the kernel to close them, as Linux's `read()` drops descriptors.
@@ -49,17 +49,25 @@ pub struct ReadOut<H> {
     pub rights: RightsOut<H>,
 }
 
-/// The kernel's two calls on a stream end that holds rights records.
-pub trait Wire {
+/// The kernel's read of a stream end that holds rights records: one `socket_readv`.
+pub trait ReadWire {
     type H: Bundle;
+    /// Where a read puts its bytes: a byte slice for a model, a vector of the caller's segments for libc (the kernel scatters the read over them).
+    type Out: ?Sized;
+    /// `socket_readv` into `out`; `ask` is the flag RIGHTS. `Ok` with `n == 0` is the end of the stream; `Err(EAGAIN)` nothing now; `Err(EMFILE)` the caller's table has no room for the handle
+    /// (QUOTA, nothing taken).
+    fn read(&mut self, out: &mut Self::Out, peek: bool, ask: bool)
+        -> Result<ReadOut<Self::H>, i32>;
+}
+
+/// The kernel's two calls on a stream end that holds rights records.
+pub trait Wire: ReadWire<Out = [u8]> {
     /// `socket_writev` with `rights`: how many bytes were queued (at least 1; the record is with them), or `Err((errno, rights))` with nothing queued and the handle returned.
     fn write(
         &mut self,
         bytes: &[u8],
         rights: Option<Self::H>,
     ) -> Result<usize, (i32, Option<Self::H>)>;
-    /// `socket_readv` into `out`; `ask` is the flag RIGHTS. `Ok` with `n == 0` is the end of the stream; `Err(EAGAIN)` nothing now.
-    fn read(&mut self, out: &mut [u8], peek: bool, ask: bool) -> Result<ReadOut<Self::H>, i32>;
 }
 
 // ---------------------------------------------------------------------------------------------------------- the model
@@ -201,15 +209,18 @@ impl<H: Bundle> Model<H> {
     }
 }
 
-impl<H: Bundle> Wire for Model<H> {
+impl<H: Bundle> ReadWire for Model<H> {
     type H = H;
-
-    fn write(&mut self, bytes: &[u8], rights: Option<H>) -> Result<usize, (i32, Option<H>)> {
-        self.put(bytes, rights)
-    }
+    type Out = [u8];
 
     fn read(&mut self, out: &mut [u8], peek: bool, ask: bool) -> Result<ReadOut<H>, i32> {
         self.take(out, peek, ask)
+    }
+}
+
+impl<H: Bundle> Wire for Model<H> {
+    fn write(&mut self, bytes: &[u8], rights: Option<H>) -> Result<usize, (i32, Option<H>)> {
+        self.put(bytes, rights)
     }
 }
 
@@ -263,7 +274,7 @@ pub struct Got<H> {
 }
 
 /// One receive, without waiting: one `socket_readv`, and what its answer means for the control buffer.
-pub fn recv<W: Wire>(w: &mut W, out: &mut [u8], ask: Ask) -> Result<Got<W::H>, i32> {
+pub fn recv<W: ReadWire>(w: &mut W, out: &mut W::Out, ask: Ask) -> Result<Got<W::H>, i32> {
     let r = match w.read(out, ask.peek, ask.wants_handle()) {
         Ok(r) => r,
         // The handle table has no room for the handle (QUOTA, nothing taken): as Linux with a full descriptor table, the bytes are returned and the rights are cut. The read is made again

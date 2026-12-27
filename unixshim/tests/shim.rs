@@ -129,7 +129,7 @@ fn a_hello_round_trips_and_is_one_size() {
         encode_hello(HelloKind::Stream, &Addr::Path(vec![b'p'; SUN_PATH + 1])),
         Err(EINVAL)
     );
-    assert_eq!(HelloKind::Stream.handles(), 2);
+    assert_eq!(HelloKind::Stream.handles(), 1);
     assert_eq!(HelloKind::SeqPacket.handles(), 1);
     assert_eq!(HelloKind::of_ty(Ty::Dgram), None);
 }
@@ -141,7 +141,8 @@ fn a_hello_that_the_writer_would_not_make_is_refused() {
     let mut b;
     // each byte of the header, set wrong
     for (at, v) in [
-        (0, 2),
+        (0, WIRE_VERSION + 1),
+        (0, 1),
         (0, 0),
         (1, 0),
         (1, 3),
@@ -208,22 +209,34 @@ fn a_datagram_round_trips_with_its_sender() {
 #[test]
 fn a_datagram_message_that_no_sender_would_make_is_refused() {
     assert_eq!(decode_dgram(&[]), None);
-    assert_eq!(decode_dgram(&[1, 0, 0]), None);
-    assert_eq!(decode_dgram(&[2, 0, 0, 0]), None, "version");
-    assert_eq!(decode_dgram(&[1, 9, 0, 0]), None, "kind");
-    assert_eq!(decode_dgram(&[1, 1, 5, 0, b'a']), None, "name past the end");
-    assert_eq!(decode_dgram(&[1, 1, 1, 0, 0]), None, "a path with a NUL");
+    assert_eq!(decode_dgram(&[DGRAM_VERSION, 0, 0]), None);
+    assert_eq!(decode_dgram(&[DGRAM_VERSION + 1, 0, 0, 0]), None, "version");
+    assert_eq!(decode_dgram(&[DGRAM_VERSION, 9, 0, 0]), None, "kind");
     assert_eq!(
-        decode_dgram(&[1, 0, 1, 0, b'a']),
+        decode_dgram(&[DGRAM_VERSION, 1, 5, 0, b'a']),
+        None,
+        "name past the end"
+    );
+    assert_eq!(
+        decode_dgram(&[DGRAM_VERSION, 1, 1, 0, 0]),
+        None,
+        "a path with a NUL"
+    );
+    assert_eq!(
+        decode_dgram(&[DGRAM_VERSION, 0, 1, 0, b'a']),
         None,
         "unnamed with a name"
     );
     assert_eq!(
-        decode_dgram(&[1, 2, 1, 0, b'a']),
+        decode_dgram(&[DGRAM_VERSION, 2, 1, 0, b'a']),
         None,
         "abstract with no leading NUL"
     );
-    assert_eq!(decode_dgram(&[1, 1, 200, 0]), None, "a name over 108");
+    assert_eq!(
+        decode_dgram(&[DGRAM_VERSION, 1, 200, 0]),
+        None,
+        "a name over 108"
+    );
 }
 
 #[test]

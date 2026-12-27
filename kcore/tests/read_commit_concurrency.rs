@@ -669,6 +669,97 @@ fn rights_reads_deliver_every_record_once_with_its_byte() {
     shuttle::check_pct(rights_model, 5000, 3);
 }
 
+/// OQ4: a peek that walks a queue with a rising `from` cursor (`channel_read` PEEK|DUP|FROM) against two readers that take, fail a copy (the message goes back) and commit. The
+/// peeker's buffer is 3 bytes for 8-byte messages, so `channel_peek_rest` copies the message in slices with the end's lock let go between them, and a reader may take or hold the
+/// message in between (the peek then begins again on the front message of its `from`). Whatever the schedule, each look returns a serial at or above the cursor, **the bytes it copied are
+/// those of the message of that serial** (every slice, whole: a restart never leaves slices of two messages), and the entries it copied are that message's own (one event each). The
+/// serials seen rise by construction of the cursor; what the model checks is that a look under readers' take, hold and put-back answers a message that is really there with its own bytes.
+fn peek_from_model() {
+    let mut reg = kcore::ipc::KOwned::new();
+    let mut table = HandleTable::new(64);
+    let (x, y) = ipc::channel_create(&mut reg.cx(), &mut table).unwrap();
+    for id in 0..3u8 {
+        let e = ipc::event_create(&mut reg.cx(), &mut table).unwrap();
+        ipc::channel_write(&mut reg.cx(), &mut table, x, &[id; 8], &[e]).unwrap();
+    }
+    let d = Arc::new(Mutex::new(Dom {
+        reg,
+        table,
+        jobs: Jobs::new(),
+        delivered: Vec::new(),
+    }));
+    let readers: Vec<_> = [true, false]
+        .into_iter()
+        .map(|fail_first| {
+            let d = d.clone();
+            thread::spawn(move || channel_reader(d, y, fail_first, Protocol::PeekCopyCommit, 3))
+        })
+        .collect();
+    let peeker = {
+        let d = d.clone();
+        thread::spawn(move || {
+            let mut from = 0u64;
+            let mut seen: Vec<u64> = Vec::new();
+            for _ in 0..4 {
+                let r = {
+                    let mut g = d.lock().unwrap();
+                    let Dom { reg, table, .. } = &mut *g;
+                    let mut buf = [0u8; 3];
+                    let mut dup = Vec::with_capacity(abi::limits::MAX_MSG_HANDLES);
+                    let mut got = [0u8; 8];
+                    let r = ipc::channel_peek_dup_from(
+                        &mut reg.cx(),
+                        table,
+                        y,
+                        (8, false, Some(from)),
+                        &mut buf,
+                        &mut |off, b| {
+                            got[off..off + b.len()].copy_from_slice(b);
+                            Ok(())
+                        },
+                        &mut dup,
+                    );
+                    r.map(|(_, nh, serial)| (nh, serial, got, dup.len()))
+                };
+                thread::yield_now();
+                match r {
+                    Ok((nh, serial, got, ndup)) => {
+                        assert!(serial >= from, "the serial is at or above the cursor");
+                        assert!(!seen.contains(&serial), "no message is seen twice");
+                        assert_eq!(
+                            got[0] as u64, serial,
+                            "the bytes are the message of that serial's"
+                        );
+                        assert_eq!((nh, ndup), (1, 1), "its own entry");
+                        seen.push(serial);
+                        from = serial + 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+    };
+    for t in readers {
+        t.join().unwrap();
+    }
+    peeker.join().unwrap();
+    let mut g = d.lock().unwrap();
+    let Dom { reg, table, .. } = &mut *g;
+    table.drain(&mut reg.cx());
+    while !reg.release_step(1 << 20) {}
+    assert_eq!(
+        reg.live(),
+        0,
+        "nothing left alive once every handle is closed"
+    );
+}
+
+#[test]
+fn a_peek_with_a_rising_cursor_sees_no_message_twice() {
+    shuttle::check_random(peek_from_model, 20000);
+    shuttle::check_pct(peek_from_model, 5000, 3);
+}
+
 #[test]
 fn channel_reads_lose_nothing_and_deliver_once() {
     shuttle::check_random(|| channel_model(Protocol::PeekCopyCommit, 3, true), 20000);

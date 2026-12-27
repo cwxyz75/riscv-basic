@@ -36243,6 +36243,30 @@ fn a_socket_carries_a_handle_at_its_place_in_the_stream() -> Outcome {
     ensure_eq!(send_with(x, b"gh", e3).status, 0, "a third handle");
     let (bytes, _, _) = recv_with(y, 8, 0)?;
     ensure_eq!(&bytes[..], b"gh", "a read without RIGHTS takes the bytes");
+    // a big write with a handle (bytes that are gathered before the call's locks: the handle rides with it all the same) and a big read with RIGHTS (the copy is outside the locks: the
+    // handle still comes back, as the call's third result)
+    let e4 = event()?;
+    let big = vec![7u8; 5000];
+    ensure_eq!(
+        send_with(x, &big, e4).status,
+        0,
+        "a write of 5000 bytes with a handle"
+    );
+    ensure_eq!(
+        st(sys::handle_close(e4)),
+        Some(S::BadHandle),
+        "the handle left the sender's table with the big write"
+    );
+    let (bytes, h4, _) = recv_with(y, 6000, RIGHTS)?;
+    ensure!(
+        bytes == big && h4 != 0 && h4 != PEEK_REFUSED,
+        "the big read has the bytes and the handle"
+    );
+    ensure_eq!(
+        st(sys::handle_close(h4)),
+        Some(S::Ok),
+        "the handle is usable"
+    );
     ensure_eq!(
         st(sys::socket_read(y, [0u8; 1].as_mut_ptr(), 1)),
         Some(S::ShouldWait),
@@ -36274,6 +36298,13 @@ fn a_plain_pair_refuses_rights() -> Outcome {
         st(sys::handle_duplicate(e, Rights::SAME.0)),
         Some(S::Ok),
         "the handle is still the sender's"
+    );
+    // (a read with RIGHTS of a pair made without them is a plain read: the third result is 0, never an error; libc's streams that ask are all pairs made with them)
+    ensure_eq!(st(send_with(x, b"ab", 0)), Some(S::Ok), "a plain write");
+    let (bytes, third, r) = recv_with(y, 8, abi::socket_read_flags::RIGHTS)?;
+    ensure!(
+        r.status == 0 && bytes == b"ab" && third == 0,
+        "a read that asks for rights of a plain pair is the plain read, with 0"
     );
     let (rx, ry) = rights_socket()?;
     ensure_eq!(

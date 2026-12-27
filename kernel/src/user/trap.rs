@@ -551,7 +551,8 @@ fn stage_in(n: usize, a: [u64; 6]) -> Option<ksys::Staged> {
 /// The copy-in of a big `socket_writev` (IPK3), before any object's lock is taken: the record and the vector are read (once), and the joined bytes are gathered
 /// from the buffers as `stage_in` copies a plain write's. `Some((flags, total, bytes))` when the vector is well formed and holds `OUTSIDE_COPY_MIN` bytes or more;
 /// anything else (a bad record or vector, a copy that fails, a small write) is `None`, and the call does its own gathering in the order SYSCALLS.md gives its
-/// errors. A staged vector is then the plain write of the joined bytes (`dispatch_free`).
+/// errors. A staged vector is then the ledger's `socket_write` of the joined bytes, with the handle it carries (a3, one word in `Staged::handles`) kept beside them for the write to queue
+/// (`dispatch_free`, `stage_call`).
 #[inline(never)]
 fn stage_vec_in(a: [u64; 6]) -> Option<(u64, usize, ksys::Staged)> {
     let cell = current_space()?;
@@ -567,14 +568,13 @@ fn stage_vec_in(a: [u64; 6]) -> Option<(u64, usize, ksys::Staged)> {
     }) {
         return None;
     }
-    Some((
-        flags,
-        total,
-        ksys::Staged {
-            data,
-            handles: Vec::new(),
-        },
-    ))
+    // (OQ2: a write that carries a handle (`a3`) is staged with it: the handle word rides in `handles` (a plain write's are none), and the staged write queues it with the bytes)
+    let mut handles: Vec<u8> = Vec::new();
+    if a[3] != 0 {
+        crate::heap::transient(|| handles.try_reserve_exact(8)).ok()?;
+        handles.extend_from_slice(&a[3].to_le_bytes());
+    }
+    Some((flags, total, ksys::Staged { data, handles }))
 }
 
 /// The record and the vector of a `socket_writev`, copied in once and checked: the flags, the buffers and their total (`None`: anything the call itself reports in its order).

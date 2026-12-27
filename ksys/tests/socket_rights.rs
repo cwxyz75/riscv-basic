@@ -532,3 +532,208 @@ fn a_deferred_read_whose_table_filled_meanwhile_is_quota_and_takes_nothing() {
     assert_eq!(bytes, data);
     assert_ne!(h, 0);
 }
+
+/// OQ4 (OD466 (2)): `channel_read` with PEEK, DUP and FROM looks at **the first message no read holds whose serial is at least `from`** (a bundle's queue belongs to the bundle, and a
+/// `MSG_PEEK` of its descriptors must see them all, once each): its bytes, its handle count and its duplicates (of **that** message's objects, the words of a handle without
+/// DUPLICATE written as 0 over a buffer that held something else), the queue untouched, and its serial in `a2` beside the count, for the caller's next `from`. A held message is passed
+/// over; when the read that held it puts it back, a cursor that has gone past it does not see it again and never sees another message twice. Nothing at or above `from` is
+/// SHOULD_WAIT even when the peer is gone; FROM needs PEEK and DUP and no PARTIAL.
+#[test]
+fn channel_read_peek_dup_from_walks_the_queue_with_a_rising_cursor() {
+    use abi::channel_read_flags as cf;
+    let mut w = world();
+    let (x, y) = w.pair(nr::CHANNEL_CREATE);
+    let evs: Vec<u64> = (0..3).map(|_| event(&mut w)).collect();
+    let no_dup = w.narrow(evs[2], Rights(Rights::EVENT.0 & !Rights::DUPLICATE.0));
+    // (the writes move the handles away: the objects they name are kept to compare the duplicates with)
+    let objs: Vec<_> = evs
+        .iter()
+        .map(|&e| w.handles.get(abi::Handle(e)).unwrap().obj)
+        .collect();
+    // (message 0 is big, so that a read of it is left to its caller to copy and holds it)
+    for (i, e) in evs.iter().enumerate() {
+        let len = if i == 0 { 2000 } else { 3 };
+        w.poke(BASE, &vec![b'a' + i as u8; len]);
+        w.poke(BASE + 0x1000, &e.to_le_bytes());
+        w.poke(BASE + 0x1008, &no_dup.to_le_bytes());
+        let n = if i == 2 { 2 } else { 1 };
+        w.ok(
+            nr::CHANNEL_WRITE,
+            [x, BASE, len as u64, BASE + 0x1000, n, 0],
+        );
+    }
+    let from = |n: u64| cf::PEEK | cf::DUP | cf::FROM | (n << cf::TOKEN_SHIFT);
+    let same_object =
+        |w: &mut World, d: u64, o| w.handles.get(abi::Handle(d)).is_ok_and(|e| e.obj == o);
+    let words = |w: &mut World| -> Vec<u64> {
+        w.peek(BASE + 0x300, 16)
+            .chunks(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    };
+    let peek_from = |w: &mut World, n: u64| {
+        // (a buffer that holds something else: a word that is "0" was written)
+        w.poke(BASE + 0x300, &[0xAAu8; 16]);
+        w.call(
+            nr::CHANNEL_READ,
+            [y, BASE + 0x2000, 4096, BASE + 0x300, 4, from(n)],
+        )
+        .expect("handled")
+    };
+    let live = w.handles.len();
+    // (the walk: each message once, its own objects, its serial for the next from)
+    let mut next = 0;
+    for n in 0..3u64 {
+        let (nb, a2) = peek_from(&mut w, next).unwrap();
+        assert_eq!(nb, Some(if n == 0 { 2000 } else { 3 }));
+        let a2 = a2.unwrap();
+        assert_eq!(a2 >> cf::TOKEN_SHIFT, n, "the serial of message {n}");
+        assert_eq!(a2 & 0xff, if n == 2 { 2 } else { 1 }, "its handle count");
+        assert_eq!(
+            w.peek(BASE + 0x2000, 3),
+            vec![b'a' + n as u8; 3],
+            "message {n}"
+        );
+        let ws = words(&mut w);
+        assert!(
+            same_object(&mut w, ws[0], objs[n as usize]),
+            "message {n}'s own object"
+        );
+        if n == 2 {
+            assert_eq!(ws[1], 0, "the handle without DUPLICATE is written as 0");
+        } else {
+            assert_eq!(
+                ws[1], 0xAAAA_AAAA_AAAA_AAAA,
+                "only the message's words are written"
+            );
+        }
+        next = (a2 >> cf::TOKEN_SHIFT) + 1;
+    }
+    assert_eq!(
+        w.handles.len(),
+        live + 3,
+        "one duplicate for each message that has one"
+    );
+    // (nothing at or above: the end of the walk, also when the peer is gone)
+    assert_eq!(peek_from(&mut w, next).unwrap_err().0, Status::ShouldWait);
+    w.ok(nr::HANDLE_CLOSE, [x, 0, 0, 0, 0, 0]);
+    assert_eq!(peek_from(&mut w, next).unwrap_err().0, Status::ShouldWait);
+    // (the flags' rules)
+    for f in [
+        cf::PEEK | cf::FROM,
+        cf::FROM | cf::DUP,
+        cf::PEEK | cf::DUP | cf::FROM | cf::PARTIAL,
+        cf::PEEK | cf::DUP | (1 << cf::TOKEN_SHIFT),
+    ] {
+        assert_eq!(
+            w.err(nr::CHANNEL_READ, [y, BASE + 0x2000, 64, BASE + 0x300, 4, f]),
+            Status::InvalidArgs,
+            "flags {f:#x}"
+        );
+    }
+    // (a read that holds message 0: the walk from 0 passes over it, to message 1)
+    let (r, held) = w.call_split(
+        nr::CHANNEL_READ,
+        [y, BASE + 0x3000, 4096, BASE + 0x500, 4, 0],
+        None,
+        true,
+    );
+    r.expect("handled").expect("claimed");
+    let held = held.expect("a big message is left for the caller to copy");
+    let (_, a2) = peek_from(&mut w, 0).unwrap();
+    assert_eq!(
+        a2.unwrap() >> cf::TOKEN_SHIFT,
+        1,
+        "the held message is passed over"
+    );
+    // (the read ends with nothing taken: message 0 is back. A cursor that went past it does not see it again, and does not see message 1 twice)
+    w.abort(held);
+    let (_, a2) = peek_from(&mut w, 2).unwrap();
+    assert_eq!(
+        a2.unwrap() >> cf::TOKEN_SHIFT,
+        2,
+        "from the serial above message 1: message 2, not message 1 again"
+    );
+    let (_, a2) = peek_from(&mut w, 0).unwrap();
+    assert_eq!(
+        a2.unwrap() >> cf::TOKEN_SHIFT,
+        0,
+        "from 0 it is the front again, as a plain peek's"
+    );
+    // a full table: QUOTA, nothing duplicated
+    while w.handles.room() > 0 {
+        w.ok(nr::EVENT_CREATE, [0; 6]);
+    }
+    let live = w.handles.len();
+    assert_eq!(peek_from(&mut w, 1).unwrap_err().0, Status::Quota);
+    assert_eq!(w.handles.len(), live);
+}
+
+/// OQ4 review: a big `socket_writev` is staged (its bytes gathered before the call's locks, T215) and **keeps the handle it carries**: the staged write is the ledger's
+/// `socket_write` of the joined bytes with the handle word in `Staged::handles`, and it queues the record with the bytes, as the unstaged one does. The handle leaves the sender's table
+/// only when the write succeeds (a refusal leaves it), and a plain staged `socket_write` carries nothing whatever the registers hold.
+#[test]
+fn a_staged_write_carries_its_handle() {
+    let mut w = world();
+    let (x, y) = rights_pair(&mut w);
+    let e = event(&mut w);
+    let bytes = vec![5u8; 3000];
+    let staged = |carried: Option<u64>| ksys::Staged {
+        data: bytes.clone(),
+        handles: carried
+            .map(|c| c.to_le_bytes().to_vec())
+            .unwrap_or_default(),
+    };
+    // (the kernel's mapping of a staged `socket_writev`: `socket_write` with the joined length, and the flags in a3)
+    let a = [x, 0, 3000, 0, 0, 0];
+    let (r, d) = w.call_split(nr::SOCKET_WRITE, a, Some(staged(Some(e))), false);
+    assert_eq!(r.expect("handled").unwrap().0, Some(3000));
+    assert!(d.is_none());
+    assert!(
+        !in_table(&mut w, e),
+        "the handle left the table with the write"
+    );
+    assert_eq!(
+        socket_info(&mut w, y).rights,
+        1,
+        "a record is queued with the bytes"
+    );
+    let (got, third) = recv(&mut w, y, 4000, rf::RIGHTS).unwrap();
+    assert_eq!(got, bytes);
+    assert!(
+        third != 0 && in_table(&mut w, third),
+        "and the read has the handle"
+    );
+    // (a refusal after the handle was taken out leaves it: the peer's ring of records is full, SHOULD_WAIT, so the handle is put back and no byte goes)
+    let (x3, y3) = rights_pair(&mut w);
+    for i in 0..abi::limits::SOCKET_RIGHTS_MAX as u64 {
+        let f = event(&mut w);
+        assert_eq!(send(&mut w, x3, b"z", 0, f), Ok(1), "record {i}");
+    }
+    let e2 = event(&mut w);
+    let written = socket_info(&mut w, y3).written;
+    let (r, _) = w.call_split(
+        nr::SOCKET_WRITE,
+        [x3, 0, 3000, 0, 0, 0],
+        Some(staged(Some(e2))),
+        false,
+    );
+    assert_eq!(r.expect("handled").unwrap_err().0, Status::ShouldWait);
+    assert!(
+        in_table(&mut w, e2),
+        "a refused write leaves the handle with the sender"
+    );
+    assert_eq!(socket_info(&mut w, y3).written, written, "no byte went");
+    // (a plain staged write carries nothing, whatever a4 holds)
+    let (x2, y2) = rights_pair(&mut w);
+    let e3 = event(&mut w);
+    let (r, _) = w.call_split(
+        nr::SOCKET_WRITE,
+        [x2, 0, 3000, 0, e3, 0],
+        Some(staged(None)),
+        false,
+    );
+    assert_eq!(r.expect("handled").unwrap().0, Some(3000));
+    assert!(in_table(&mut w, e3));
+    assert_eq!(socket_info(&mut w, y2).rights, 0);
+}

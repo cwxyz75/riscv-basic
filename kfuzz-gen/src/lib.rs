@@ -581,7 +581,13 @@ impl Gen {
                             f::PEEK | f::DUP,
                             f::DUP,
                             f::PEEK | f::PARTIAL | f::DUP,
-                        ][self.below(14) as usize]
+                            // (OQ4: a peek from a serial: the front (0), one a little above it, and a serial far above, and FROM without PEEK, DUP or with PARTIAL)
+                            f::PEEK | f::DUP | f::FROM | (self.below(4) << f::TOKEN_SHIFT),
+                            f::PEEK | f::DUP | f::FROM | (self.below(4) << f::TOKEN_SHIFT),
+                            f::PEEK | f::DUP | f::FROM | (f::TOKEN_MASK << f::TOKEN_SHIFT),
+                            f::PEEK | f::FROM | (1 << f::TOKEN_SHIFT),
+                            f::PEEK | f::PARTIAL | f::DUP | f::FROM,
+                        ][self.below(19) as usize]
                     },
                 ]
             }

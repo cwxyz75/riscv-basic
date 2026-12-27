@@ -2131,8 +2131,15 @@ pub mod channel_read_flags {
     /// its own (OQ1, OQ2, OD466 (2): what `MSG_PEEK` of a descriptor needs, and what `unixd` reads the handles parked in its record's channel with; bit 2, value 4). The buffer gets one
     /// word for each handle of the message, in order: the duplicate, or **0 for a handle without the DUPLICATE right** (skipped: the caller sets `MSG_CTRUNC`). Without PEEK it is INVALID_ARGS.
     pub const DUP: u64 = 4;
-    /// Every flag bit this version defines (the bits from [`TOKEN_SHIFT`] up are the token's).
-    pub const ALL: u64 = PEEK | PARTIAL | DUP;
+    /// With PEEK and DUP, and not with PARTIAL: look at **the first message no read holds whose serial is at least `from`** instead of the front one (OQ4, OD466 (2): a bundle is a
+    /// channel of messages, and a `MSG_PEEK` of the descriptors in it must see all of them). `from` is in the bits of `a5` from [`TOKEN_SHIFT`] up (the bits a token uses with PARTIAL: serials are taken modulo 2^56 there, the field's width);
+    /// 0 is the front. The call returns the **serial of the message it looked at** in the bits of `a2` from [`TOKEN_SHIFT`] up (beside its handle count, where PARTIAL returns the token),
+    /// and a caller that walks a queue goes on with that serial plus one: the cursor rises, so no message is seen twice, whatever reads hold, take or put back meanwhile. The message's
+    /// bytes, handle count and duplicates are that message's. An empty queue answers as a plain peek (SHOULD_WAIT, or PEER_CLOSED when the peer is gone); a queue with nothing at or above
+    /// `from` is SHOULD_WAIT **even when the peer is gone**: it is the end of the walk, and the caller must not wait on it. A walk also ends where a refusal answers (BUFFER_TOO_SMALL, BAD_STATE for a call request that carries handles): those return no serial, so the caller cannot go on past that message. Bit 3, value 8.
+    pub const FROM: u64 = 8;
+    /// Every flag bit this version defines (the bits from [`TOKEN_SHIFT`] up are the token's, or with FROM the serial).
+    pub const ALL: u64 = PEEK | PARTIAL | DUP | FROM;
     /// Where the token starts in `a5` (and in a PEEK with PARTIAL's `a2`).
     pub const TOKEN_SHIFT: u32 = 8;
     /// The token's width in bits.

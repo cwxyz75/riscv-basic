@@ -536,28 +536,25 @@ fn waitall_ends_at_a_read_that_delivered_rights() {
 #[test]
 fn a_streams_hello_carries_one_handle_from_the_one_queue_version() {
     use unixshim::*;
-    // the side-channel version still two, and nothing libc builds today changed
-    assert_eq!(WIRE_VERSION, 1);
-    assert_eq!(HelloKind::Stream.handles(), 2);
-    assert_eq!(HelloKind::Stream.handles_at(WIRE_VERSION), 2);
+    // the build's hello is the one-queue version: a stream's carries one handle (version 1's carried two: the socket end and the side channel)
+    assert_eq!(WIRE_VERSION, HELLO_VERSION_ONE_QUEUE);
+    assert_eq!(HelloKind::Stream.handles(), 1);
+    assert_eq!(HelloKind::Stream.handles_at(1), 2);
     assert_eq!(HelloKind::Stream.handles_at(HELLO_VERSION_ONE_QUEUE), 1);
-    assert_eq!(HelloKind::SeqPacket.handles_at(WIRE_VERSION), 1);
+    assert_eq!(HelloKind::SeqPacket.handles(), 1);
+    assert_eq!(HelloKind::SeqPacket.handles_at(1), 1);
     assert_eq!(HelloKind::SeqPacket.handles_at(HELLO_VERSION_ONE_QUEUE), 1);
     let a = Addr::Path(b"/run/x".to_vec());
     for kind in [HelloKind::Stream, HelloKind::SeqPacket] {
-        let b = encode_hello_at(HELLO_VERSION_ONE_QUEUE, kind, &a).unwrap();
+        let b = encode_hello(kind, &a).unwrap();
         assert_eq!(b[0], HELLO_VERSION_ONE_QUEUE);
-        assert_eq!(
-            decode_hello_at(HELLO_VERSION_ONE_QUEUE, &b),
-            Some((kind, a.clone()))
-        );
-        // a reader of one version refuses the other's hello
-        assert_eq!(decode_hello(&b), None);
-        let old = encode_hello(kind, &a).unwrap();
-        assert_eq!(old[0], WIRE_VERSION);
+        assert_eq!(decode_hello(&b), Some((kind, a.clone())));
+        // a reader of this version refuses a side-channel hello (a program of the old build), and the version byte is the only difference in layout
+        let mut old = b;
+        old[0] = 1;
+        assert_eq!(decode_hello(&old), None);
+        assert_eq!(decode_hello_at(1, &old), Some((kind, a.clone())));
         assert_eq!(decode_hello_at(HELLO_VERSION_ONE_QUEUE, &old), None);
-        assert_eq!(decode_hello(&old), Some((kind, a.clone())));
-        // the layouts differ in the version byte alone
         assert_eq!(b[1..], old[1..]);
     }
 }
@@ -565,11 +562,11 @@ fn a_streams_hello_carries_one_handle_from_the_one_queue_version() {
 #[test]
 fn a_connected_streams_bundle_record_holds_one_handle_from_the_one_queue_version() {
     use fdbundle::*;
-    assert_eq!(VERSION, 2);
+    assert_eq!(VERSION, VERSION_ONE_QUEUE);
     for more in [0u8, UNIX_RECORD] {
         let extra = usize::from(more != 0);
-        // role 3, the connected stream: two before, one after
-        assert_eq!(unix_role_handles_at(VERSION, 3 | more), Some(2 + extra));
+        // role 3, the connected stream: two at the side-channel version (2), one from the one-queue version on
+        assert_eq!(unix_role_handles_at(2, 3 | more), Some(2 + extra));
         assert_eq!(
             unix_role_handles_at(VERSION_ONE_QUEUE, 3 | more),
             Some(1 + extra)
@@ -577,16 +574,13 @@ fn a_connected_streams_bundle_record_holds_one_handle_from_the_one_queue_version
         // every other role is as it was, at both versions
         for role in (0u8..16).filter(|r| *r != 3) {
             assert_eq!(
-                unix_role_handles_at(VERSION, role | more),
-                unix_role_handles(role | more)
-            );
-            assert_eq!(
-                unix_role_handles_at(VERSION_ONE_QUEUE, role | more),
-                unix_role_handles(role | more)
+                unix_role_handles_at(2, role | more),
+                unix_role_handles_at(VERSION_ONE_QUEUE, role | more)
             );
         }
+        // and this build's count is the one-queue one
+        assert_eq!(unix_role_handles(3 | more), Some(1 + extra));
     }
-    assert_eq!(unix_role_handles(3), Some(2), "what libc builds today");
 }
 
 #[test]

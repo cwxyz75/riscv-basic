@@ -26,11 +26,12 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-/// The version of a message's header. 2: the socket record (SKT3) and the unix
-/// record's options (SKT7: time-outs, buffer sizes, reuse) changed layout.
-pub const VERSION: u16 = 2;
-/// The version of a header of the **one-queue design** (OQ3, OD464): a connected stream's record (role 3) holds one handle, its socket, where [`VERSION`]'s holds two (the socket and the
-/// side channel; [`unix_role_handles_at`]). New beside the old: the writer and the reader of messages keep [`VERSION`] until OQ4 moves libc, the hello and the bundle together.
+/// The version of a message's header. 3 (OQ4, OD464): a connected AF_UNIX stream's record (role 3) holds one handle, its socket (the one-queue design: its rights ride in the socket,
+/// there is no side channel); 2 was the record with two (the socket and the side channel), and 2 before it changed the socket record (SKT3) and the unix record's options (SKT7:
+/// time-outs, buffer sizes, reuse). A reader refuses any other version.
+pub const VERSION: u16 = VERSION_ONE_QUEUE;
+/// The first version of a header of the **one-queue design** (OQ3, OD464): a connected stream's record (role 3) holds one handle, its socket, where version 2's held two (the socket and the
+/// side channel; [`unix_role_handles_at`]).
 pub const VERSION_ONE_QUEUE: u16 = 3;
 /// The most bytes of a message (`abi::limits::MAX_MSG_BYTES`) and the most handles (`MAX_MSG_HANDLES`).
 pub const MAX_MESSAGE_BYTES: usize = abi::limits::MAX_MSG_BYTES;
@@ -251,26 +252,26 @@ pub struct UnixOpts {
 /// The bytes the options take in a record.
 const UNIX_OPTS_BYTES: usize = 25;
 
-/// How many handles an AF_UNIX record of `role` holds (the shared flags' event not counted), or `None` for a role that does not exist. The roles: 0 a socket that was only made, 1 bound, 2 listening
-/// (1 handle, the channel it reads), 3 a connected stream (its kernel socket and its side channel), 4 a message socket whose one channel end is both its reading and its writing end, 5 one
+/// How many handles an AF_UNIX record of `role` holds (the shared flags' event not counted), or `None` for a role that does not exist, in a record of this build's header [`VERSION`]
+/// ([`unix_role_handles_at`]). The roles: 0 a socket that was only made, 1 bound, 2 listening
+/// (1 handle, the channel it reads), 3 a connected stream (its kernel socket: one handle, its rights ride in it), 4 a message socket whose one channel end is both its reading and its writing end, 5 one
 /// that reads one channel and writes another (2), 6 one that only reads, 7 one that only writes (1), 8 neither. **Bit 7 of the role** ([`UNIX_RECORD`], D31): the description has a record in `unixd`,
 /// and its handle `R` is one more, the last of the role's.
 pub const fn unix_role_handles(role: u8) -> Option<usize> {
+    unix_role_handles_at(VERSION, role)
+}
+
+/// [`unix_role_handles`] for a record of header `version`: from the one-queue version ([`VERSION_ONE_QUEUE`], 3) on a connected stream (role 3) holds one handle, its socket; before it, two (the
+/// socket and its side channel).
+pub const fn unix_role_handles_at(version: u16, role: u8) -> Option<usize> {
     let more = (role >> 7) as usize;
     match role & 0x7f {
         0 | 8 => Some(more),
         1 | 2 | 4 | 6 | 7 => Some(1 + more),
+        3 if version >= VERSION_ONE_QUEUE => Some(1 + more),
         3 | 5 => Some(2 + more),
         _ => None,
     }
-}
-
-/// [`unix_role_handles`] for a record of header `version` ([`VERSION`] or [`VERSION_ONE_QUEUE`]): from the one-queue version on a connected stream (role 3) holds one handle, its socket.
-pub const fn unix_role_handles_at(version: u16, role: u8) -> Option<usize> {
-    if version >= VERSION_ONE_QUEUE && role & 0x7f == 3 {
-        return Some(1 + (role >> 7) as usize);
-    }
-    unix_role_handles(role)
 }
 
 /// The bit of an AF_UNIX record's role that says the description has a record in `unixd` and holds `R`, the last of its handles (D31).
@@ -312,6 +313,64 @@ fn put(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
 pub struct Message {
     pub bytes: Vec<u8>,
     pub handles: Vec<u64>,
+}
+
+/// What [`without_skipped`] made of a message.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Stripped {
+    /// The message with only the records whose handles all came.
+    pub message: Message,
+    /// Handles that belonged to a record that was left out (their record had a handle that was skipped): the caller closes them.
+    pub unused: Vec<u64>,
+    /// At least one record was left out.
+    pub dropped: bool,
+}
+
+/// A message `bytes` of a bundle and `handles`, the duplicates of the message's handles in order, in which **0 stands for a handle that was skipped** (a `channel_read` PEEK|DUP
+/// does not duplicate a handle without DUPLICATE): the message without the records that name a skipped handle, so that the handles it still has are the ones its records say (a
+/// record's handles follow one another in the message's list). `None` for a message that is not a well-formed one of this [`VERSION`] (the caller closes every handle).
+pub fn without_skipped(bytes: &[u8], handles: &[u64]) -> Option<Stripped> {
+    if bytes.len() < MSG_HEADER || rd_u16(bytes, 0) != VERSION || rd_u16(bytes, 2) != 0 {
+        return None;
+    }
+    let count = rd_u32(bytes, 4);
+    let mut out = Stripped::default();
+    out.message.bytes.try_reserve(bytes.len()).ok()?;
+    out.message.bytes.extend_from_slice(&bytes[..MSG_HEADER]);
+    let (mut at, mut next, mut kept) = (MSG_HEADER, 0usize, 0u32);
+    for _ in 0..count {
+        if bytes.len() - at < REC_HEADER {
+            return None;
+        }
+        let nh = rd_u16(bytes, at + 2) as usize;
+        let len = rd_u32(bytes, at + 4) as usize;
+        if len > bytes.len() - at - REC_HEADER || nh > handles.len() - next {
+            return None;
+        }
+        let rec = &bytes[at..at + REC_HEADER + len];
+        let mine = &handles[next..next + nh];
+        at += REC_HEADER + len;
+        next += nh;
+        if mine.contains(&0) {
+            out.unused.try_reserve(nh).ok()?;
+            out.unused.extend(mine.iter().copied().filter(|&h| h != 0));
+            out.dropped = true;
+        } else {
+            out.message.bytes.try_reserve(rec.len()).ok()?;
+            out.message.bytes.extend_from_slice(rec);
+            out.message.handles.try_reserve(nh).ok()?;
+            out.message.handles.extend_from_slice(mine);
+            kept += 1;
+        }
+    }
+    // (handles the records did not name are the message's own and kept as they come: the decoder closes them)
+    let rest = &handles[next..];
+    out.message.handles.try_reserve(rest.len()).ok()?;
+    out.message
+        .handles
+        .extend(rest.iter().copied().filter(|&h| h != 0));
+    out.message.bytes[4..8].copy_from_slice(&kept.to_le_bytes());
+    Some(out)
 }
 
 /// Makes the messages of a bundle.
@@ -734,7 +793,7 @@ impl Decoder {
             // (the role says how many handles; `body` checks the role itself, and here the count is made to agree)
             K_UNIX => (
                 body.get(1)
-                    .and_then(|&r| unix_role_handles(r))
+                    .and_then(|&r| unix_role_handles_at(VERSION, r))
                     .is_some_and(|n| n == handles.len()),
                 flags::NONBLOCK | flags::UNIX_SHUT_RD | flags::UNIX_SHUT_WR,
                 true,
@@ -854,7 +913,7 @@ impl Decoder {
                 }
                 let (ty, role, ln, has, pn) = (b[0], b[1], b[2] as usize, b[3], b[4] as usize);
                 if !matches!(ty, 1 | 2 | 5)
-                    || unix_role_handles(role).is_none()
+                    || unix_role_handles_at(VERSION, role).is_none()
                     || has > 1
                     || (has == 0 && pn != 0)
                     || ln > MAX_UNIX_ADDR
