@@ -704,15 +704,26 @@ fn a_staged_write_carries_its_handle() {
         third != 0 && in_table(&mut w, third),
         "and the read has the handle"
     );
-    // (a refusal leaves the handle: this end is shut)
+    // (a refusal after the handle was taken out leaves it: the peer's ring of records is full, SHOULD_WAIT, so the handle is put back and no byte goes)
+    let (x3, y3) = rights_pair(&mut w);
+    for i in 0..abi::limits::SOCKET_RIGHTS_MAX as u64 {
+        let f = event(&mut w);
+        assert_eq!(send(&mut w, x3, b"z", 0, f), Ok(1), "record {i}");
+    }
     let e2 = event(&mut w);
-    w.ok(nr::SOCKET_SHUTDOWN, [x, 0, 0, 0, 0, 0]);
-    let (r, _) = w.call_split(nr::SOCKET_WRITE, a, Some(staged(Some(e2))), false);
-    assert!(r.expect("handled").is_err());
+    let written = socket_info(&mut w, y3).written;
+    let (r, _) = w.call_split(
+        nr::SOCKET_WRITE,
+        [x3, 0, 3000, 0, 0, 0],
+        Some(staged(Some(e2))),
+        false,
+    );
+    assert_eq!(r.expect("handled").unwrap_err().0, Status::ShouldWait);
     assert!(
         in_table(&mut w, e2),
         "a refused write leaves the handle with the sender"
     );
+    assert_eq!(socket_info(&mut w, y3).written, written, "no byte went");
     // (a plain staged write carries nothing, whatever a4 holds)
     let (x2, y2) = rights_pair(&mut w);
     let e3 = event(&mut w);

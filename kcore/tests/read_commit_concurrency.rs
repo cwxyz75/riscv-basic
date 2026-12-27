@@ -669,9 +669,11 @@ fn rights_reads_deliver_every_record_once_with_its_byte() {
     shuttle::check_pct(rights_model, 5000, 3);
 }
 
-/// OQ4: a peek that walks a queue with a rising `from` cursor (`channel_read` PEEK|DUP|FROM) against two readers that take, fail a copy (the message goes back) and commit: whatever the
-/// schedule, each serial the peeker sees is above the one before and names the message it looked at (the payload says its id), so no message is seen twice, and the entries it
-/// copied are that message's own (one event each).
+/// OQ4: a peek that walks a queue with a rising `from` cursor (`channel_read` PEEK|DUP|FROM) against two readers that take, fail a copy (the message goes back) and commit. The
+/// peeker's buffer is 3 bytes for 8-byte messages, so `channel_peek_rest` copies the message in slices with the end's lock let go between them, and a reader may take or hold the
+/// message in between (the peek then begins again on the front message of its `from`). Whatever the schedule, each look returns a serial at or above the cursor, **the bytes it copied are
+/// those of the message of that serial** (every slice, whole: a restart never leaves slices of two messages), and the entries it copied are that message's own (one event each). The
+/// serials seen rise by construction of the cursor; what the model checks is that a look under readers' take, hold and put-back answers a message that is really there with its own bytes.
 fn peek_from_model() {
     let mut reg = kcore::ipc::KOwned::new();
     let mut table = HandleTable::new(64);
@@ -702,7 +704,7 @@ fn peek_from_model() {
                 let r = {
                     let mut g = d.lock().unwrap();
                     let Dom { reg, table, .. } = &mut *g;
-                    let mut buf = [0u8; 8];
+                    let mut buf = [0u8; 3];
                     let mut dup = Vec::with_capacity(abi::limits::MAX_MSG_HANDLES);
                     let mut got = [0u8; 8];
                     let r = ipc::channel_peek_dup_from(

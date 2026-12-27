@@ -62,8 +62,6 @@ impl BundleRule for Bundle {
         // reached it, or a bundle with more messages than a received one is read for, is a cut: `MSG_CTRUNC`)
         let count = rt::sys::channel_record(self.0).map_or(0, |i| i.queued_messages as usize);
         let mut msgs: Vec<fdbundle::Message> = Vec::new();
-        msgs.try_reserve_exact(count.min(crate::bundle::RIGHTS_MAX_MESSAGES))
-            .ok()?;
         let close_all = |hs: &[u64]| {
             for &h in hs.iter().filter(|&&h| h != 0) {
                 rt::sys::handle_close(h);
@@ -79,9 +77,12 @@ impl BundleRule for Bundle {
         bytes.resize(fdbundle::MAX_MESSAGE_BYTES, 0);
         let (mut from, mut dropped) = (0u64, false);
         loop {
-            if msgs.len() == crate::bundle::RIGHTS_MAX_MESSAGES {
-                dropped = true;
-                break;
+            // (at the cap of what a received bundle is read for, one more look says whether anything is left: the duplicates it makes are closed, and the walk ends. The room for each
+            // message is made before its look, so a failure to make it gives the walk up with nothing delivered)
+            let at_cap = msgs.len() == crate::bundle::RIGHTS_MAX_MESSAGES;
+            if !at_cap && msgs.try_reserve(1).is_err() {
+                give_up(&msgs);
+                return None;
             }
             let mut hs = [0u64; fdbundle::MAX_MESSAGE_HANDLES];
             let r = rt::sys::channel_peek_dup_from(
@@ -92,6 +93,16 @@ impl BundleRule for Bundle {
                 hs.len(),
                 from,
             );
+            if at_cap {
+                if r.status() == Some(Status::Ok) {
+                    close_all(
+                        &hs[..(r.a2 & ((1 << rt::abi::channel_read_flags::TOKEN_SHIFT) - 1))
+                            .min(hs.len())],
+                    );
+                    dropped = true;
+                }
+                break;
+            }
             match r.status() {
                 Some(Status::Ok) => {}
                 // (nothing at or above the serial: the end of the walk, whether or not the peer is gone)
