@@ -1,4 +1,4 @@
-# Checks that the harness (os_boot_test.py) and the suite (init/src/bin/suite.rs) assign every required suite test to the same shard (a,b,c,d,f); exit 1 on a mismatch.
+# Checks that the harness (os_boot_test.py) and the suite (init/src/bin/suite.rs) assign every required suite test to the same shard (a,b,c,d,f,g,h); exit 1 on a mismatch.
 import re,sys
 sys.path.insert(0,'scripts')
 import os_boot_test as t
@@ -12,11 +12,18 @@ inb=set(re.findall(r'"([^"]+)"',m.group(1)))
 extra=re.search(r'\.contains\(&n\)\s*\|\|\s*n == "([^"]+)"',src[m.start():m.start()+20000])
 if extra: inb.add(extra.group(1))
 def rust_in_b(n): return n.startswith(("net_","netd_")) or n=="idle_netd_does_not_wake" or n in inb
-C,D,F=arr('SHARD_C'),arr('SHARD_D'),arr('SHARD_F')
+C,D,F,G,Hh=arr('SHARD_C'),arr('SHARD_D'),arr('SHARD_F'),arr('SHARD_G'),arr('SHARD_H')
 bad=0
-for n in sorted(set(t.REQUIRED)&set(t.SUITE_TESTS)):
-    r=("b" if rust_in_b(n) else "c" if n in C else "d" if n in D else "f" if n in F else "a")
-    p=("b" if t.is_shard_b_test(n) else "c" if t.is_shard_c_test(n) else "d" if t.is_shard_d_test(n) else "f" if t.is_shard_f_test(n) else "a")
+# every test of the suite (not only the required ones), each in exactly one shard on both sides
+for n in sorted(t.SUITE_TESTS):
+    r=("b" if rust_in_b(n) else "c" if n in C else "d" if n in D else "f" if n in F else "g" if n in G else "h" if n in Hh else "a")
+    p=("b" if t.is_shard_b_test(n) else "c" if t.is_shard_c_test(n) else "d" if t.is_shard_d_test(n) else "f" if t.is_shard_f_test(n) else "g" if t.is_shard_g_test(n) else "h" if t.is_shard_h_test(n) else "a")
     if r!=p: print("MISMATCH",n,"suite",r,"harness",p); bad+=1
-print("bad",bad,"checked",len(set(t.REQUIRED)&set(t.SUITE_TESTS)))
+# the lists name tests of the suite, and no list holds a test twice or shares one with another list
+lists={"C":C,"D":D,"F":F,"G":G,"H":Hh}
+for k,v in lists.items():
+    for n in sorted(v-set(t.SUITE_TESTS)): print("NOT A TEST",k,n); bad+=1
+names=[n for v in lists.values() for n in v]
+for n in sorted({n for n in names if names.count(n)>1}): print("IN TWO LISTS",n); bad+=1
+print("bad",bad,"checked",len(t.SUITE_TESTS))
 sys.exit(1 if bad else 0)
