@@ -1223,6 +1223,11 @@ static void a_longjmp_out_of_a_name_wait_leaves_nothing_that_spins_a_poll(void) 
     } else {
         CHECK(1, "the receive that waits for a name was left by the longjmp");
     }
+    /* (a handler that is left by `longjmp` leaves its signal blocked, as `setjmp` does not keep the mask) */
+    sigset_t unblock;
+    sigemptyset(&unblock);
+    sigaddset(&unblock, SIGALRM);
+    sigprocmask(SIG_UNBLOCK, &unblock, NULL);
     struct pollfd r = {p[0], POLLIN, 0};
     struct timeval t0;
     unsigned long long c0 = calls_now();
