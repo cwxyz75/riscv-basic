@@ -6,7 +6,7 @@ This reads what CI runs (`.github/workflows/ci.yml`: the jobs and their `make` t
 `OS_SHARD`, `OS_KPART`, `OS_KSLICE`, `OS_KFAST`, `OS_SMP`, `OS_RAM`, `OS_RELEASE_SUITE` and the kernel it boots), and asks the harness
 (`scripts/os_boot_test.py`, in a process of its own per boot: it reads its environment at import) which tests of the suite that boot runs. Then:
 
-  * suite shards (`OS_SHARD` a to h, no slice): every test of the suite is in exactly one shard job, except that the image fetches (`fetch_*`)
+  * suite shards (`OS_SHARD` a to l but k, no slice): every test of the suite is in exactly one shard job, except that the image fetches (`fetch_*`)
     go with every shard that needs them, and the two soak-only boots' tests (`x`, `e`) run in none of the gate's jobs;
   * kernel-only boots (`OS_SHARD=k`): the jobs of one kernel and machine (the same kernel binary, harts, RAM, `kfast`, release content) are the
     parts of one boot (its `OS_KPART` halves and `OS_KSLICE` slices): together they run every Kernel test that boot runs, each in exactly one of them.
@@ -93,7 +93,7 @@ def main():
         for n in tests:
             who[n].append(job)
     # suite shards: every test in exactly one job (the fetches go with each shard that needs them)
-    shards = [r for r in runs if r[2].get("OS_SHARD") in tuple("abcdfgh") and not r[2].get("OS_KSLICE")]
+    shards = [r for r in runs if r[2].get("OS_SHARD") in tuple("abcdfghijl") and not r[2].get("OS_KSLICE")]
     names = sorted({r[0] for r in shards})
     # (the nine tests of `SWAP_HALF_ONLY` run in the swap half of the four-hart kernel-only boot and in no shard: the kernel-only check below holds them)
     for n in sorted(suite - soak_only - set(t.SWAP_HALF_ONLY)):
