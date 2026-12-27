@@ -478,6 +478,15 @@ os-models-objects-ptab:
 	# (two more of ODV2's shuttle controls, from `os-models-host-controls`, the same day)
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-wants-set-first was not caught by wants_concurrency' cargo test -p kcore --release --features fault-wants-set-first --test wants_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-wants-check-outside was not caught by wants_concurrency' cargo test -p kcore --release --features fault-wants-check-outside --test wants_concurrency --target-dir target/neg-shuttle
+	# (STR/IPK shuttle runs of the socket models and their controls, moved here from `os-models-objects-ttab` on 2026-12-27, the sockets epic's gate: that job ran 401 to 494 s and met its 10 minutes in 4 of 8 runs; this one ran 231 to 373 s)
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test socket_need_loom --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test socket_peek_loom --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test socket_watermark_loom --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-watermark-strict was not caught by socket_watermark_loom (shuttle)' cargo test -p kcore --release --features fault-socket-watermark-strict --test socket_watermark_loom --target-dir target/neg-shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test wait_threshold_loom --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-wait-threshold-strict was not caught by wait_threshold_loom (shuttle)' cargo test -p kcore --release --features fault-wait-threshold-strict --test wait_threshold_loom --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-need-cleared-on-read was not caught by socket_need_loom (shuttle)' cargo test -p kcore --release --features fault-socket-need-cleared-on-read --test socket_need_loom --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hold-node-stale-retarget was not caught by hold_prio_loom (shuttle)' cargo test -p kcore --release --features fault-hold-node-stale-retarget --test hold_prio_loom --target-dir target/neg-shuttle
 
 # STR14's `holdtab_concurrency` under loom and its three loom controls, moved out of `os-models-objects-ttab` (2026-12-25, the streams epic's gate: that job ran 8 m 22 s and was cancelled at 10, the loom run alone 161 s on the runner), a CI job of its own (`models (objects, holds)`)
 os-models-objects-holds:
@@ -489,10 +498,11 @@ os-models-objects-holds:
 
 # TTB1's thread table (`ttab_concurrency` under loom and its two controls), from `os-models-objects-ptab`, a CI job of its own (`models (objects, thread table)`) since 2026-12-18, the io-vmo-async epic's gate (`models (objects, process table)` ran 9 m 7 s; TESTING.md, Budgets).
 os-models-objects-ttab:
+	# (each ttab control runs only the test it must fail: the whole binary's remove test passes under `fault-ttab-publish-relaxed` and took 45 s of the job's 494 on the runner)
 	# TTB1's thread table: a lookup racing a remove and a retire never reads a freed record; its two controls (a record freed without the epoch, a Relaxed publish)
 	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test ttab_concurrency --target-dir target/loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ttab-free-early was not caught by ttab_concurrency' cargo test -p klock --release --features fault-ttab-free-early --test ttab_concurrency --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ttab-publish-relaxed was not caught by ttab_concurrency' cargo test -p klock --release --features fault-ttab-publish-relaxed --test ttab_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ttab-free-early was not caught by ttab_concurrency' cargo test -p klock --release --features fault-ttab-free-early --test ttab_concurrency --target-dir target/neg-loom -- --exact a_lookup_concurrent_with_a_remove_never_sees_a_freed_record
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ttab-publish-relaxed was not caught by ttab_concurrency' cargo test -p klock --release --features fault-ttab-publish-relaxed --test ttab_concurrency --target-dir target/neg-loom -- --exact a_lookup_concurrent_with_an_insert_sees_nothing_or_the_whole_record
 	# STR14: the table of hold nodes (`holdtab_concurrency`: a lookup racing a retire, a slot's reuse by its owner after a remote free; its loom run and loom controls are in `os-models-objects-holds`) and what a hold lends with walks in flight
 	# (`hold_loom`, `hold_prio_loom`), each under loom and shuttle, with its controls (a node given back without the epoch, a slot reused with the same generation, a release that
 	# wakes nobody, a hold node's edge ended and made again with no new generation)
@@ -515,14 +525,6 @@ os-models-objects-ttab:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-holdtab-reuse-same-generation was not caught by holdtab_concurrency (shuttle)' cargo test -p klock --release --features fault-holdtab-reuse-same-generation --test holdtab_concurrency --target-dir target/neg-shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test hold_loom --test hold_prio_loom --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hold-release-wakes-nobody was not caught by hold_loom (shuttle)' cargo test -p kcore --release --features fault-hold-release-wakes-nobody --test hold_loom --target-dir target/neg-shuttle
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test socket_need_loom --target-dir target/shuttle
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test socket_peek_loom --target-dir target/shuttle
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test socket_watermark_loom --target-dir target/shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-watermark-strict was not caught by socket_watermark_loom (shuttle)' cargo test -p kcore --release --features fault-socket-watermark-strict --test socket_watermark_loom --target-dir target/neg-shuttle
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test wait_threshold_loom --target-dir target/shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-wait-threshold-strict was not caught by wait_threshold_loom (shuttle)' cargo test -p kcore --release --features fault-wait-threshold-strict --test wait_threshold_loom --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-need-cleared-on-read was not caught by socket_need_loom (shuttle)' cargo test -p kcore --release --features fault-socket-need-cleared-on-read --test socket_need_loom --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hold-node-stale-retarget was not caught by hold_prio_loom (shuttle)' cargo test -p kcore --release --features fault-hold-node-stale-retarget --test hold_prio_loom --target-dir target/neg-shuttle
 	# OSP5: creation and the last close with no OBJ0 on several harts (makers and a looker; a hot creation's payer against the close of its job's last handle and a
 	# job_create; lock-free admission beside the full path's admission, creation and promise; a hot creation racing a sweep's start), and its two negative controls
 	# (the payer resolved with no use of the job kept; no room kept for the full path's admissions)
