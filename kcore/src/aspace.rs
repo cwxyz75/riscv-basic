@@ -2629,7 +2629,8 @@ pub struct Vmos {
     /// pager's VMO of this family may be there for the reclaim sweep, T321: set when pages are supplied or cleaned, when a hold of such a VMO ends
     /// (`hold_ended`), and while a sweep still finds clean pages; the holder of the families keeps the family on a list while it is set) and `F_SWAP_DUE` (a resident anonymous page may be there for the
     /// swap-out sweep, T324: set when a frame is made for a page or read back, when a hold of a VMO ends (`hold_ended`), when a write-out ends
-    /// with the page still resident (`swap_cancel`, a kernel write, a use: `touch_at`, a SNAPSHOT's move of the frames to its hidden node), and while a sweep
+    /// with the page still resident (`swap_cancel`, a kernel write, a use: `touch_at`, a SNAPSHOT's move of the frames to its hidden node, a hidden node's merge into its
+    /// child: `merge_page`, a takeover of the node's frame: `take_over_from`), and while a sweep
     /// still finds some; kept on a list as `F_RECLAIM_DUE`'s).
     copy_state: u32,
     /// The frame a read of a page nobody has committed maps, read-only, in a VMO that inherits (nothing is committed for such a read).
@@ -8557,6 +8558,7 @@ impl Vmos {
     ) -> bool {
         let q = pg.checked_sub(off_c).filter(|&q| q < c_inherit);
         let mut transferred = false;
+        let mut frame_moved = false;
         let Some(hold) = self.merge_holds_back(c, q, entry) else {
             return false;
         };
@@ -8578,6 +8580,7 @@ impl Vmos {
                     if moved.is_err() {
                         return false;
                     }
+                    frame_moved = matches!(entry, Entry::Frame(_));
                     // (a frame that moves into a hidden node takes its page with it: that node is charged for the frames it holds; so is a
                     // read-only child, which paid nothing for its size, OD213 (9))
                     if (cvm.hidden || cvm.read_only)
@@ -8589,6 +8592,11 @@ impl Vmos {
                 }
             }
             None => self.merge_drop(mm, jobs, entry, hold),
+        }
+        // (the frame is the child's, resident and clean: the move leaves no transit (`PageMap::put` forgets it), and a write-out of it under way ends at its answer
+        // with the hidden node gone, which `swap_cancel` does not see. The swap-out sweep may have cleared the bit on a round that found the node's pages in transit)
+        if frame_moved && crate::swap::on() {
+            self.set_bit(F_SWAP_DUE, true);
         }
         if let Some(mut g_pvm) = Self::vmo_in(&mut self.slots, p) {
             let pvm = &mut *g_pvm;
@@ -12040,13 +12048,20 @@ impl Vmos {
     ) -> bool {
         let inserted = Self::vmo_in(&mut self.slots, id)
             .is_some_and(|mut v| v.put(jobs, page, Some(pfn)).is_ok());
+        let mut was_transit = false;
         if inserted {
             if let Some(mut o) = Self::vmo_in(&mut self.slots, node) {
+                was_transit = o.committed.state(op) == Some(PageState::Transit);
                 o.take_frame(jobs, op);
                 // (the hidden node is charged a page for each frame it holds, and the VMO that has it now is charged its whole size already)
                 o.charge = o.charge.saturating_sub(1);
                 jobs.ledger().credit(o.job, Resource::Pages, 1);
             }
+        }
+        // (a frame taken over from a page in transit is resident and no write-out's now (its answer finds the node's page gone, which `swap_cancel` does not see): the
+        // swap-out sweep may have cleared the bit on a round that found the node's pages in transit)
+        if was_transit {
+            self.set_bit(F_SWAP_DUE, true);
         }
         inserted
     }

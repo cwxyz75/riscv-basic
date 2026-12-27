@@ -10,7 +10,9 @@
 //! `a_decommit_s_end_makes_the_swap_sweep_due_again`; `protect_end`'s fails `a_writeback_walk_s_end_makes_the_reclaim_sweep_due_again`; `supply_end`'s fails
 //! `a_supply_s_end_makes_the_source_s_swap_sweep_due_again`; `snapshot_unfence`'s fails `a_shallow_snapshot_s_fence_end_makes_the_swap_sweep_due_again`;
 //! `swap_cancel`'s fails `a_failed_write_makes_the_swap_sweep_due_again` and `an_abandoned_write_out_makes_the_swap_sweep_due_again`; `mark_written`'s fails
-//! `a_kernel_write_to_a_page_in_transit_makes_the_swap_sweep_due_again`; `hidden_take`'s fails `a_snapshot_of_pages_in_transit_makes_the_swap_sweep_due_again`.
+//! `a_kernel_write_to_a_page_in_transit_makes_the_swap_sweep_due_again`; `hidden_take`'s fails `a_snapshot_of_pages_in_transit_makes_the_swap_sweep_due_again`;
+//! `merge_page`'s fails `a_merge_of_pages_in_transit_makes_the_swap_sweep_due_again`; `take_over_from`'s fails
+//! `a_takeover_of_a_page_in_transit_makes_the_swap_sweep_due_again`.
 //!
 //! Every loop is bounded by a constant.
 mod common;
@@ -439,4 +441,82 @@ fn a_shallow_snapshot_s_fence_end_makes_the_swap_sweep_due_again() {
     }
     assert!(src_named, "the sweep names the source's own pages");
     assert!(child_named, "the sweep names the child's copies");
+}
+
+#[test]
+fn a_merge_of_pages_in_transit_makes_the_swap_sweep_due_again() {
+    let mut w = world();
+    // a fork: a deep SNAPSHOT puts the source's pages in a hidden node with two children, the source and the snapshot
+    let v = w.vmo(2, 70);
+    w.vmos.reserve_n(2).unwrap();
+    let child = w
+        .vmos
+        .child_prepare(
+            &mut w.jobs,
+            v.id,
+            0,
+            2,
+            w.job,
+            ChildMode::Snapshot,
+            w.vmos.host_uids(2),
+        )
+        .unwrap();
+    w.vmos
+        .child_attach(&mut w.jobs, child.id, v.id, 0, 2, ChildMode::Snapshot);
+    let hidden = w.vmos.vr(w.vmos.parent_of(v.id).expect("a hidden node"));
+    // the hidden node's pages are on their way out; the children have none of their own
+    let idx: Vec<usize> = (0..2).map(|p| w.stage(hidden, p)).collect();
+    w.swept_dry();
+    // the snapshot goes: the hidden node merges into the source, its frames move there resident and clean
+    w.vmos.release(&mut w.mm, &mut w.jobs, child.id).unwrap();
+    assert!(w.vmos.parent_of(v.id).is_none(), "the hidden node merged");
+    assert!(
+        w.vmos.has_swap(),
+        "the pages a merge moved, no longer in transit, make the family due again"
+    );
+    // (the writes' answers find the hidden node gone and change nothing)
+    for i in idx {
+        let mut one = Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        let _ = kcore::swap::out_done(&mut one, &mut w.area, i, true);
+    }
+    assert!(w.names(v), "the sweep names the merged pages");
+}
+
+#[test]
+fn a_takeover_of_a_page_in_transit_makes_the_swap_sweep_due_again() {
+    let mut w = world();
+    // a SNAPSHOT of the source's first page only: the hidden node holds both pages, and only the source sees the second
+    let v = w.vmo(2, 80);
+    w.vmos.reserve_n(2).unwrap();
+    let child = w
+        .vmos
+        .child_prepare(
+            &mut w.jobs,
+            v.id,
+            0,
+            1,
+            w.job,
+            ChildMode::Snapshot,
+            w.vmos.host_uids(2),
+        )
+        .unwrap();
+    w.vmos
+        .child_attach(&mut w.jobs, child.id, v.id, 0, 1, ChildMode::Snapshot);
+    let hidden = w.vmos.vr(w.vmos.parent_of(v.id).expect("a hidden node"));
+    let _idx: Vec<usize> = (0..2).map(|p| w.stage(hidden, p)).collect();
+    w.swept_dry();
+    // a write to the source's second page takes the hidden node's frame over (no other node sees it): the frame is the source's, resident
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, v.id, 4096, &[0x99])
+        .unwrap();
+    assert_eq!(
+        w.vmos.committed_pages(v.id),
+        Some(1),
+        "the write took the frame over"
+    );
+    assert!(
+        w.vmos.has_swap(),
+        "a frame taken over from a page in transit makes the family due again"
+    );
+    assert!(w.names(v), "the sweep names the page taken over");
 }
