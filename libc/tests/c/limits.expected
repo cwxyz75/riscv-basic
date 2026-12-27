@@ -8,6 +8,10 @@ ok: three pipes whose read ends are descriptors 1050, 1300 and 1500
 ok: select(1501) reports exactly the ready ones, written one at a time
 ok: select(FD_SETSIZE + 1) is accepted
 ok: n over the soft limit is EINVAL
+ok: the first 50 popen streams are open
+ok: 100 popen streams are open at once
+ok: 150 popen streams are open at once
+ok: 200 popen streams are open at once
 ok: popen streams at once, each pclose returns its child's status
 ok: pclose of a stream popen did not make is -1 with EINVAL
 ok: _SC_ATEXIT_MAX is positive
