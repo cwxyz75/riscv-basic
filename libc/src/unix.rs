@@ -381,30 +381,6 @@ impl UnixObj {
         ))
     }
 
-    /// The watch of the record's change bit for one wait: an **edge** binding on a port of its own (made before the state is looked at, so every commit after it is a packet that stays
-    /// until the wait takes it, and one made before it is in the state the look finds). The port is the wait's item (READABLE) and goes with the guard. `None` for a description with
-    /// no record, or when there is no room for a port (the caller then binds the bit as a level).
-    fn arm_change(&self) -> Option<ChangeArm> {
-        let p = rt::sys::port_create();
-        if p.status != 0 {
-            return None;
-        }
-        let port = p.a1 as u64;
-        let edge = rt::abi::port_flags::EDGE;
-        // (the record's bit, when there is a record; and the event's "moved" bit, lowered before it is bound: a record that comes or goes after is a packet)
-        let ok = self
-            .change_binding()
-            .is_none_or(|(r, bit)| rt::sys::port_bind_flags(port, r, bit, 1, edge).status == 0)
-            && self.flags.moved_arm().is_none_or(|(ev, bit)| {
-                rt::sys::port_bind_flags(port, ev, bit, 2, edge).status == 0
-            });
-        if !ok {
-            rt::sys::handle_close(port);
-            return None;
-        }
-        Some(ChangeArm { port })
-    }
-
     fn refresh(&self) {
         let r = self.rec.load(Ordering::SeqCst);
         // (the state is read from the queue of `R`, with no call to the service; a service that is gone leaves the copy as it is: nothing is invented)
@@ -825,17 +801,6 @@ pub extern "C" fn __os_unix_record_queue(fd: c_int) -> core::ffi::c_long {
 }
 
 pub type UnixRef = Arc<UnixObj>;
-
-/// The port of one wait's edge binding on a record's change bit ([`UnixObj::arm_change`]).
-struct ChangeArm {
-    port: u64,
-}
-
-impl Drop for ChangeArm {
-    fn drop(&mut self) {
-        rt::sys::handle_close(self.port);
-    }
-}
 
 /// What `give_record` passes up for a program with no record service (not an errno).
 const UNAVAILABLE: c_int = -0x756e;
@@ -2157,23 +2122,33 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
             if let Err(e) = u.share() {
                 return failn(e);
             }
-            // (what can end the wait is armed before the state is looked at again: the record's change bit and the event's "moved" bit are bound **edge-triggered on a port of the wait's
-            // own**, which keeps every commit and every coming or going after it was made, so a number of them that leaves a bit as it was is heard all the same. The event's "bound" bit
-            // is a bind's in a description with no record)
-            let arm = u.arm_change();
+            // (what can end the wait is armed before the state is looked at again, on a port of the wait's own: the record's change bit and the event's "moved" bit **edge-triggered**
+            // (every commit and every coming or going after the arm is a packet that stays, so a number of them that leaves a bit as it was is heard all the same), and the event's
+            // `SHUT_RD` and "bound" bits as levels. The "bound" bit is a bind's in a description with no record)
             let Some(b) = u.flags.gate().shut_rd_or_bound_binding() else {
                 return failn(EMFILE);
             };
-            let mut items = alloc::vec![b];
-            match &arm {
-                Some(a) => items.push((a.port, sig::READABLE)),
-                None => items.extend(u.change_binding()),
+            let mut watch = alloc::vec![(b.0, b.1, false)];
+            if let Some((r, bit)) = u.change_binding() {
+                watch.push((r, bit, true));
             }
+            if let Some((ev, bit)) = u.flags.moved_arm() {
+                watch.push((ev, bit, true));
+            }
+            let armed = crate::poll::EdgeWait::watching(&watch).ok();
             if !u.state().is_unbound() {
                 continue;
             }
-            let waited = wait_items(&items, deadline, ms);
-            drop(arm);
+            let waited = match &armed {
+                Some(w) => w.next_until(deadline, ms == 0),
+                None => {
+                    // (no room for a port: the level bindings, as a wait with no record has them)
+                    let mut items = alloc::vec![b];
+                    items.extend(u.change_binding());
+                    wait_items(&items, deadline, ms)
+                }
+            };
+            drop(armed);
             NAME_WAKES.fetch_add(1, Ordering::SeqCst);
             if let Err(e) = waited {
                 return failn(e);

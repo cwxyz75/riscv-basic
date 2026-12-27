@@ -66,6 +66,8 @@ const KEY_CHANNEL: u64 = OWN_KEYS | 1;
 const KEY_BELL: u64 = OWN_KEYS | 2;
 /// An [`EdgeWait`]'s own.
 const KEY_EDGE: u64 = OWN_KEYS | 3;
+/// The keys of an [`EdgeWait::watching`]'s bindings (up to eight).
+const KEY_WATCH: u64 = OWN_KEYS | 16;
 /// A child's handle: the low bits are its number.
 const KEY_CHILD: u64 = 1 << 63;
 
@@ -829,6 +831,60 @@ impl EdgeWait {
             return Err(ENOMEM);
         }
         Ok(EdgeWait(set))
+    }
+
+    /// A sleep for several objects at once, made **before** the caller looks at what they are about: `(object, mask, edge)`, each bound edge-triggered (every assertion after it is a
+    /// packet that stays, whatever the level does meanwhile: a bit that an even number of changes left as it was is heard all the same) or as a level (ready while the bit is up).
+    pub fn watching(items: &[(u64, u32, bool)]) -> Result<EdgeWait, c_int> {
+        if items.len() > 8 {
+            return Err(ENOMEM);
+        }
+        let set = Set::new()?;
+        for (i, &(object, mask, edge)) in items.iter().enumerate() {
+            let flags = if edge { port_flags::EDGE } else { 0 };
+            if sys::port_bind_flags(set.port(), object, mask, KEY_WATCH + i as u64, flags).status
+                != 0
+            {
+                return Err(ENOMEM);
+            }
+        }
+        Ok(EdgeWait(set))
+    }
+
+    /// [`EdgeWait::next`] with the call's own deadline (`EAGAIN` when it passes) and whether a handler with `SA_RESTART` goes on with the wait.
+    pub fn next_until(&self, deadline: u64, restart: bool) -> Result<(), c_int> {
+        loop {
+            self.0.bind_sources()?;
+            let delivered = crate::sig::deliver();
+            if delivered.ran && !(restart && delivered.restart) {
+                return Err(EINTR);
+            }
+            let alarm = crate::sig::alarm_deadline();
+            let until = if alarm != 0 {
+                deadline.min(alarm)
+            } else {
+                deadline
+            };
+            let mut packets = [rt::PortPacket::default(); 8];
+            let r = sys::port_wait_many(self.0.port(), &mut packets, until);
+            match r.status() {
+                Some(Status::Ok) => {
+                    if packets[..r.a1]
+                        .iter()
+                        .any(|p| (KEY_WATCH..KEY_WATCH + 8).contains(&p.key))
+                    {
+                        return Ok(());
+                    }
+                }
+                Some(Status::TimedOut) => {
+                    if deadline != NEVER && sys::clock_get() >= deadline {
+                        return Err(EAGAIN);
+                    }
+                }
+                Some(Status::Interrupted) => {}
+                _ => return Err(ENOMEM),
+            }
+        }
     }
 
     /// Sleep until an edge has come; `EINTR` if a handler without `SA_RESTART` ran first.
