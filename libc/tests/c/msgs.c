@@ -169,11 +169,14 @@ static void peek_waitall_and_lowat_test(int a, int b) {
     char buf[16];
     struct late l = {a};
     pthread_t t;
-    /* (Linux's AF_UNIX stream peeks one queued chunk and returns what it holds when MSG_PEEK | MSG_WAITALL finds less than asked for; only TCP waits: that is checked in tcp_test) */
+    /* Linux's AF_UNIX stream peeks one chunk and returns what is queued when MSG_PEEK | MSG_WAITALL finds less than asked for: it does not wait for all (only TCP does: tcp_test) */
     pthread_create(&t, NULL, late_writer, &l);
+    memset(buf, 0, sizeof buf);
+    int pr = (int)recv(b, buf, 10, MSG_PEEK | MSG_WAITALL);
+    CHECK(pr >= 1 && pr <= 10 && memcmp(buf, "0123456789", pr) == 0, "MSG_PEEK | MSG_WAITALL on an AF_UNIX stream returns what is queued, without waiting for all 10");
     pthread_join(t, NULL);
     memset(buf, 0, sizeof buf);
-    CHECK(recv(b, buf, 10, MSG_PEEK | MSG_WAITALL) == 10 && memcmp(buf, "0123456789", 10) == 0, "MSG_PEEK | MSG_WAITALL of the 10 bytes that two writes brought");
+    CHECK(recv(b, buf, 10, MSG_PEEK | MSG_WAITALL) == 10 && memcmp(buf, "0123456789", 10) == 0, "and with all 10 queued it peeks all 10");
     CHECK(nread(b) == 10, "and takes none of them");
     memset(buf, 0, sizeof buf);
     CHECK(recv(b, buf, 10, 0) == 10 && memcmp(buf, "0123456789", 10) == 0, "a read then takes all 10");

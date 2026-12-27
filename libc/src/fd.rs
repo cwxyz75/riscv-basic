@@ -1527,7 +1527,11 @@ pub fn pair_recvv(
     if rights && waitall && !peek {
         return Some(crate::unixrights::read_into(h, iov, peek, waitall, gate));
     }
-    Some(read_streamv(h, iov, peek, waitall, gate, true))
+    // (Linux's AF_UNIX stream peeks one chunk and returns what is queued: `unix_stream_read_generic` breaks out of its loop after a peek, so `MSG_PEEK | MSG_WAITALL` does not wait for
+    // all of `len` as TCP's does (a peek still waits for its first bytes: `min(SO_RCVLOWAT, len)`).
+    // Known deviation, kept: `MSG_WAITALL` of a TCP stream with `SO_RCVLOWAT` above the bytes that come waits on Linux for a mark's worth to wake the reader, and blocks for good when less
+    // arrives; ours is satisfied by the bytes (the wait is the kernel's READABLE at the count asked). No program relies on a hang, so this is not matched)
+    Some(read_streamv(h, iov, peek, waitall && !peek, gate, true))
 }
 
 /// Read from a stream's handle into a vector (`readv`, `recvmsg`): one `socket_readv` for all the parts, and with `waitall` (`MSG_WAITALL`) as many as it takes to fill them (with `peek`, a wait until all are queued, T410), unless the

@@ -21,7 +21,8 @@ ok: FIONREAD is 7 after a read of 5
 ok: and the rest is 7
 ok: MSG_DONTWAIT on an empty stream is EAGAIN
 ok: FIONREAD of an empty stream is 0
-ok: MSG_PEEK | MSG_WAITALL of the 10 bytes that two writes brought
+ok: MSG_PEEK | MSG_WAITALL on an AF_UNIX stream returns what is queued, without waiting for all 10
+ok: and with all 10 queued it peeks all 10
 ok: and takes none of them
 ok: a read then takes all 10
 ok: SO_RCVLOWAT is 1 at first
