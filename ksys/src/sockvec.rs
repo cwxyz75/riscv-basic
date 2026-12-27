@@ -36,13 +36,8 @@ fn read_vector<M: PhysMem>(
     }
     let rec = user_bytes(c, a[1], abi::socket_vec::ARGS_BYTES)?;
     let VecArgs { iov, count, flags } = parse_args(&rec, a[2])?;
-    // (an unknown flag is INVALID_ARGS before the vector is looked at, as the plain call's flags are; a read's UPTO position (D35) is bits of the flags: only with UPTO)
-    let well_formed = if write {
-        flags & !known == 0
-    } else {
-        abi::socket_read_flags::valid(flags)
-    };
-    if !well_formed {
+    // (an unknown flag is INVALID_ARGS before the vector is looked at, as the plain call's flags are)
+    if flags & !known != 0 {
         return Err(Status::InvalidArgs);
     }
     let (entries, total) = read_entries(c, (iov, count), flags, write)?;
@@ -252,13 +247,12 @@ pub(crate) fn read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>, vectored: bool)
         len: a[2],
     }];
     let segs: &[Iov] = if vectored { &iov } else { &one };
-    let at = abi::socket_read_flags::upto_of(flags);
     // (OQ2: RIGHTS asks for the handle of the record the read takes, as the call's third result)
     let want = flags & abi::socket_read_flags::RIGHTS != 0;
     if flags & abi::socket_read_flags::PEEK != 0 {
-        return peek(a, c, segs, (max, at), want);
+        return peek(a, c, segs, max, want);
     }
-    read_claimed(a, c, (segs, max, at), (vectored, want))
+    read_claimed(a, c, (segs, max), (vectored, want))
 }
 
 /// Room for the handle a read with RIGHTS may take, made before anything is claimed (OQ2, H7): `Some(true)` when the table has a free slot and the memory for it. A
@@ -278,14 +272,14 @@ fn rights_room<M: PhysMem>(c: &mut Ctx<'_, M>, want: bool) -> Result<Option<bool
 fn read_claimed<M: PhysMem>(
     a: &[u64; 6],
     c: &mut Ctx<'_, M>,
-    (iov, max, at): (&[Iov], usize, Option<u64>),
+    (iov, max): (&[Iov], usize),
     (vectored, want): (bool, bool),
 ) -> Reply {
     let room = match rights_room(c, want) {
         Ok(r) => r,
         Err(e) => return fail(e),
     };
-    let mut claim = match read_copy(a, c, (iov, max, at), (vectored, room)) {
+    let mut claim = match read_copy(a, c, (iov, max), (vectored, room)) {
         Ok(ReadCopied::Done(claim)) => claim,
         Ok(ReadCopied::Deferred(claim, iov)) => return defer(a, c, claim, iov, vectored),
         Err(e) => return fail(e),
@@ -382,10 +376,10 @@ enum ReadCopied {
 fn read_copy<M: PhysMem>(
     a: &[u64; 6],
     c: &mut Ctx<'_, M>,
-    (iov, max, at): (&[Iov], usize, Option<u64>),
+    (iov, max): (&[Iov], usize),
     (vectored, room): (bool, Option<bool>),
 ) -> Result<ReadCopied, Status> {
-    let claim = ipc::socket_claim_rights(&mut c.objs, &c.handles, h(a, 0), (max, at), room)?;
+    let claim = ipc::socket_claim_rights(&mut c.objs, &c.handles, h(a, 0), max, room)?;
     copy_claimed(c, claim, (iov, vectored))
 }
 
@@ -480,10 +474,10 @@ fn peek<M: PhysMem>(
     a: &[u64; 6],
     c: &mut Ctx<'_, M>,
     iov: &[Iov],
-    (max, at): (usize, Option<u64>),
+    max: usize,
     want: bool,
 ) -> Reply {
-    match peek_run(a, c, iov, (max, at)) {
+    match peek_run(a, c, iov, max) {
         Ok((n, rec)) if want => match peek_duplicate(c, rec) {
             Ok(third) => Ok((Some(n as u64), Some(third))),
             Err(e) => fail(e),
@@ -499,7 +493,7 @@ fn peek_run<M: PhysMem>(
     a: &[u64; 6],
     c: &mut Ctx<'_, M>,
     iov: &[Iov],
-    (max, at): (usize, Option<u64>),
+    max: usize,
 ) -> Result<(usize, Option<kcore::handle::Entry>), Status> {
     let mut buf: Vec<u8> = Vec::new();
     if buf.try_reserve_exact(PAGE).is_err() {
@@ -519,7 +513,7 @@ fn peek_run<M: PhysMem>(
         pos = pos.saturating_add(bytes.len() as u64);
         Ok(())
     };
-    ipc::socket_peek_rights(objs, handles, h(a, 0), (max, at), &mut buf, &mut copy)
+    ipc::socket_peek_rights(objs, handles, h(a, 0), max, &mut buf, &mut copy)
 }
 
 /// The third result of a peek with RIGHTS: the duplicate of the record's handle, 0, or `PEEK_REFUSED`. A frame of its own (KT13).

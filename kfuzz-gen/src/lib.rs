@@ -560,34 +560,30 @@ impl Gen {
                     max,
                     self.ptr2(16),
                     self.below(5),
-                    // (IPK3: the flags of a read: none, PEEK, or a bit the call does not know; D33: PEEK and PARTIAL (the peek that gives the token), and a read of a prefix
-                    // with a token that is a guess (a message's number among the first few, and a count of bytes delivered of 0 to 2), so that it is sometimes the front's)
+                    // (IPK3: the flags of a read: none, PEEK, or a bit the call does not know; OQ6: the retired bit 1 (PARTIAL until then), alone and with PEEK, and a serial with
+                    // no FROM, are refused too)
                     {
                         use abi::channel_read_flags as f;
-                        let token = f::token(self.below(5), self.below(3) as usize);
                         [
                             0,
                             0,
                             1,
                             1 << 9,
-                            f::PEEK | f::PARTIAL,
-                            f::PARTIAL | (token << f::TOKEN_SHIFT),
-                            f::PARTIAL | (token << f::TOKEN_SHIFT),
-                            f::PARTIAL,
-                            (token << f::TOKEN_SHIFT),
-                            f::PEEK | f::PARTIAL | f::TOKEN_MASK << f::TOKEN_SHIFT,
+                            2,
+                            f::PEEK | 2,
+                            self.below(5) << f::SERIAL_SHIFT,
                             // (OQ2: a peek that duplicates the message's handles, and the DUP without a PEEK that is refused)
                             f::PEEK | f::DUP,
                             f::PEEK | f::DUP,
                             f::DUP,
-                            f::PEEK | f::PARTIAL | f::DUP,
-                            // (OQ4: a peek from a serial: the front (0), one a little above it, and a serial far above, and FROM without PEEK, DUP or with PARTIAL)
-                            f::PEEK | f::DUP | f::FROM | (self.below(4) << f::TOKEN_SHIFT),
-                            f::PEEK | f::DUP | f::FROM | (self.below(4) << f::TOKEN_SHIFT),
-                            f::PEEK | f::DUP | f::FROM | (f::TOKEN_MASK << f::TOKEN_SHIFT),
-                            f::PEEK | f::FROM | (1 << f::TOKEN_SHIFT),
-                            f::PEEK | f::PARTIAL | f::DUP | f::FROM,
-                        ][self.below(19) as usize]
+                            f::PEEK | 2 | f::DUP,
+                            // (OQ4: a peek from a serial: the front (0), one a little above it, and a serial far above, and FROM without PEEK or DUP)
+                            f::PEEK | f::DUP | f::FROM | (self.below(4) << f::SERIAL_SHIFT),
+                            f::PEEK | f::DUP | f::FROM | (self.below(4) << f::SERIAL_SHIFT),
+                            f::PEEK | f::DUP | f::FROM | (f::SERIAL_MASK << f::SERIAL_SHIFT),
+                            f::PEEK | f::FROM | (1 << f::SERIAL_SHIFT),
+                            f::DUP | f::FROM,
+                        ][self.below(16) as usize]
                     },
                 ]
             }
@@ -650,22 +646,20 @@ impl Gen {
                 let rec = self.ptr(64);
                 let (b1, b2) = (self.ptr(len.max(1)), self.ptr2(len.max(1)));
                 let mut count = [2u64, 2, 2, 1, 0][self.below(5) as usize];
-                // (D35: a read UP TO a position: 0, a small one, with PEEK too, and position bits with no UPTO)
-                let upto_pos = self.below(200) * u64::from(self.below(2) == 0);
+                // (OQ6: the retired bit 1 (UPTO until then), and the position bits it carried, are refused)
                 let flags = [
                     0,
                     1,
                     1 << 9,
-                    abi::socket_read_flags::upto(upto_pos),
-                    abi::socket_read_flags::upto(upto_pos) | abi::socket_read_flags::PEEK,
-                    abi::socket_read_flags::upto(0),
-                    5 << abi::socket_read_flags::UPTO_SHIFT,
-                    // (OQ2: a read that asks for the handle of a rights record, with and without PEEK and UPTO)
+                    2,
+                    2 | (5 << 8),
+                    5 << 8,
+                    // (OQ2: a read that asks for the handle of a rights record, with and without PEEK)
                     abi::socket_read_flags::RIGHTS,
                     abi::socket_read_flags::RIGHTS,
                     abi::socket_read_flags::RIGHTS | abi::socket_read_flags::PEEK,
-                    abi::socket_read_flags::RIGHTS | abi::socket_read_flags::upto(upto_pos),
-                ][self.below(11) as usize];
+                    abi::socket_read_flags::RIGHTS | 2,
+                ][self.below(10) as usize];
                 // (now and then a malformed call: a record of the wrong size or version, a count over the limit, a buffer in no memory or past the address space, a total over one call's)
                 let (mut size, mut version, mut seg) = (32u64, 1u64, (b1, first, b2, len - first));
                 match self.below(12) {

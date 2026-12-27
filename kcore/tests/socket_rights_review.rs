@@ -99,10 +99,8 @@ fn a_peek_reports_no_record_its_bytes_do_not_reach() {
     );
     let pos = 1 + 9 * 4097;
     let mut buf = vec![0u8; 4096];
-    let (n, rec) = socket_peek_rights(&mut reg.cx(), &t, b, (65536, None), &mut buf, &mut |_| {
-        Ok(())
-    })
-    .unwrap();
+    let (n, rec) =
+        socket_peek_rights(&mut reg.cx(), &t, b, 65536, &mut buf, &mut |_| Ok(())).unwrap();
     assert!(
         n <= pos,
         "the case needs a peek that stops short of the record ({n})"
@@ -112,7 +110,7 @@ fn a_peek_reports_no_record_its_bytes_do_not_reach() {
         "the peek named a record its {n} bytes do not reach"
     );
     // (a read of it: no record taken, whatever the room: no QUOTA)
-    let claim = socket_claim_rights(&mut reg.cx(), &t, b, (65536, None), Some(false));
+    let claim = socket_claim_rights(&mut reg.cx(), &t, b, 65536, Some(false));
     let mut claim = claim.expect("a read that takes no record is not QUOTA");
     let taken = socket_commit_rights(&mut reg.cx(), &mut claim, &mut jobs).unwrap();
     assert!(
@@ -133,8 +131,8 @@ fn a_read_that_waits_for_the_claim_is_not_quota() {
         socket_write_rights_in(&mut reg.cx(), &mut t, (a, e), (b"R", 0), &mut jobs),
         Ok(1)
     );
-    let mut first = socket_claim_rights(&mut reg.cx(), &t, b, (8, None), Some(true)).unwrap();
-    let second = socket_claim_rights(&mut reg.cx(), &t, b, (8, None), Some(false));
+    let mut first = socket_claim_rights(&mut reg.cx(), &t, b, 8, Some(true)).unwrap();
+    let second = socket_claim_rights(&mut reg.cx(), &t, b, 8, Some(false));
     assert_eq!(second.err(), Some(Status::ShouldWait));
     // (the first read goes on and takes its record)
     let taken = socket_commit_rights(&mut reg.cx(), &mut first, &mut jobs).unwrap();

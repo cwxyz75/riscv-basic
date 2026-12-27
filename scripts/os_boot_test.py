@@ -79,7 +79,7 @@ REQUIRED = [
     "hart_calls_need_the_resource_and_take_harts_offline_and_back",
     "system_suspend_is_gated_and_not_supported_without_the_firmware",
     "system_set_placement_needs_the_resource_and_changes_the_policy",
-    "channel_buffer_too_small_keeps_message", "channel_read_prefix_keeps_the_rest_queued", "buffers_are_validated_before_a_read",
+    "channel_buffer_too_small_keeps_message", "a_peek_with_dup_of_a_call_request_that_carries_a_handle_is_bad_state", "buffers_are_validated_before_a_read",
     "a_plain_message_with_a_txid_wakes_no_call", "channel_peer_closed", "user_cannot_forge_kernel_lines",
     "rights_cannot_be_widened", "stack_grows_lazily", "syscall_layer_bounds",
     "cycles_do_not_grow_memory",

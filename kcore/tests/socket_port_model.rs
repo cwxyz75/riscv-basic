@@ -282,6 +282,11 @@ fn port_unbind_destroyed_objects_and_errors() {
         "not a signal"
     );
     assert_eq!(
+        port_bind(&mut reg.cx(), &t, port, e, 1 << 14, 1),
+        Err(Status::InvalidArgs),
+        "bit 14 (PREFIX_FREE until OQ6) is retired"
+    );
+    assert_eq!(
         port_bind(&mut reg.cx(), &t, port, port, signals::READABLE, 1),
         Err(Status::InvalidArgs),
         "a port in a port"

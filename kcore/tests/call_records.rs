@@ -1392,28 +1392,6 @@ fn a_call_resumed_through_another_handle_is_abandoned_with_that_handle() {
     }
 }
 
-/// D33: a call's request is never read in part (a reply id is read with it, whole): a read of a prefix with a smaller buffer is BUFFER_TOO_SMALL with the sizes, the request
-/// stays queued whole, and the read that fits takes it with its reply id. Mutation: `Message::splittable` always true fails this.
-#[test]
-fn a_calls_request_is_not_read_in_part() {
-    let mut w = world();
-    let id = w.call(1, true);
-    let ((len, _, token), _) = channel_peek_part(&mut w.reg.cx(), &w.server, w.b, 0).unwrap();
-    assert_eq!(len, 3);
-    assert_eq!(
-        channel_read_part(&mut w.reg.cx(), &mut w.server, w.b, (1, 4), token).err(),
-        Some(ReadError::TooSmall {
-            bytes: 3,
-            handles: 0
-        })
-    );
-    let got = channel_read_part(&mut w.reg.cx(), &mut w.server, w.b, (3, 4), token).unwrap();
-    assert_eq!(
-        (&got.data[..], got.lent.map(|t| t.id)),
-        (&b"ask"[..], Some(id))
-    );
-}
-
 /// OQ2 review: `channel_read` with PEEK and DUP **refuses** (BAD_STATE) a call's request that carries handles. The caller's slots for them are held for a withdraw, which gives the
 /// handles back: a duplicate the server kept would outlive "a withdrawn request never reached the server". A request with no handles, and a plain message with handles, are
 /// peeked with DUP as before; a peek without DUP reads the request as it always did.
@@ -1428,7 +1406,7 @@ fn a_peek_with_dup_of_a_call_request_that_holds_the_callers_slots_is_refused() {
         &mut w.reg.cx(),
         &w.server,
         w.b,
-        (16, false),
+        16,
         &mut buf,
         &mut |_, _| Ok(()),
         &mut dup,
@@ -1444,7 +1422,7 @@ fn a_peek_with_dup_of_a_call_request_that_holds_the_callers_slots_is_refused() {
         &mut w.reg.cx(),
         &w.server,
         w.b,
-        (16, false),
+        16,
         &mut buf,
         &mut |_, _| Ok(()),
     )
@@ -1458,7 +1436,7 @@ fn a_peek_with_dup_of_a_call_request_that_holds_the_callers_slots_is_refused() {
         &mut w.reg.cx(),
         &w.server,
         w.b,
-        (16, false),
+        16,
         &mut buf,
         &mut |_, _| Ok(()),
         &mut dup,
@@ -1469,7 +1447,7 @@ fn a_peek_with_dup_of_a_call_request_that_holds_the_callers_slots_is_refused() {
 }
 
 /// OQ4: a peek from a serial looks at the first message no read holds whose serial is at least `from`, with the duplicates' entries of **that** message (its own objects) and its
-/// serial in the token's place; a message a read holds is passed over, and when the read puts it back a cursor that went past it does not see it again and never sees a message twice.
+/// serial returned; a message a read holds is passed over, and when the read puts it back a cursor that went past it does not see it again and never sees a message twice.
 /// A call request that carries handles is refused (BAD_STATE) at any place, and nothing at or above `from` is SHOULD_WAIT.
 #[test]
 fn a_peek_from_a_serial_looks_at_the_message_there_and_passes_over_a_held_one() {
@@ -1490,13 +1468,13 @@ fn a_peek_from_a_serial_looks_at_the_message_there_and_passes_over_a_held_one() 
             &mut w.reg.cx(),
             &w.server,
             w.b,
-            (16, false, Some(f)),
+            (16, Some(f)),
             &mut buf,
             &mut |_, _| Ok(()),
             dup,
         )
     };
-    // (the walk: each message once, its own objects, its serial where the token is)
+    // (the walk: each message once, its own objects, its serial returned)
     let (len, nh, k0) = from(&mut w, 0, &mut dup).unwrap();
     assert_eq!((len, nh, k0), (2, 1, 0));
     assert_eq!(dup.iter().map(|e| e.obj).collect::<Vec<_>>(), vec![o0]);
@@ -1541,7 +1519,7 @@ fn a_peek_from_a_serial_of_a_call_request_that_holds_slots_is_refused() {
             &mut w.reg.cx(),
             &w.server,
             w.b,
-            (16, false, Some(f)),
+            (16, Some(f)),
             &mut buf,
             &mut |_, _| Ok(()),
             &mut dup,
