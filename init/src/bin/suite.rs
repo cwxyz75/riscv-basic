@@ -11424,6 +11424,18 @@ fn channel_syscall_errors() -> Outcome {
     let e_no_transfer = ok(sys::handle_replace(event()?, Rights::SIGNAL.0), "replace")?.a1 as u64;
     let none8 = core::ptr::null::<u8>();
     let none32 = core::ptr::null::<u64>();
+    // OQ6: the retired flag bit 1 (PARTIAL until then), a serial with no FROM, and DUP without PEEK are INVALID_ARGS (after the handle's checks)
+    {
+        use rt::abi::channel_read_flags as f;
+        let mut scratch = [0u8; 8];
+        for flags in [2u64, f::PEEK | 2, 1 << f::SERIAL_SHIFT, f::DUP] {
+            ensure_eq!(
+                st(sys::channel_read_flags(b, scratch.as_mut_ptr(), 8, flags)),
+                Some(S::InvalidArgs),
+                "a flag no version defines or a flag without its partner"
+            );
+        }
+    }
     // order: TOO_BIG first (before any pointer or handle is looked at)
     ensure_eq!(
         st(sys::channel_write(
@@ -11577,6 +11589,85 @@ fn channel_syscall_errors() -> Outcome {
         Some(S::AccessDenied),
         "read: no READ"
     );
+    Ok(())
+}
+
+static PEEK_DUP_CH: AtomicU64 = AtomicU64::new(0);
+static PEEK_DUP_EV: AtomicU64 = AtomicU64::new(0);
+
+/// The caller of `a_peek_with_dup_of_a_call_request_that_carries_a_handle_is_bad_state`: a `channel_call` of channel end `PEEK_DUP_CH` carrying event `PEEK_DUP_EV`; exits 0 when it is answered.
+extern "C" fn peek_dup_caller(_: usize) -> ! {
+    let (ch, h) = (
+        PEEK_DUP_CH.load(Ordering::SeqCst),
+        PEEK_DUP_EV.load(Ordering::SeqCst),
+    );
+    let req = [1u8, 0, 0, 0, b'q'];
+    let send = [h];
+    let mut reply = [0u8; 8];
+    let args = CallArgs {
+        req_bytes: req.as_ptr() as u64,
+        req_handles: send.as_ptr() as u64,
+        req_nbytes: req.len() as u32,
+        req_nhandles: 1,
+        rep_bytes: reply.as_mut_ptr() as u64,
+        rep_handles: 0,
+        rep_max_bytes: 8,
+        rep_max_handles: 0,
+        deadline: sys::clock_get() + 5000,
+    };
+    let r = sys::channel_call(ch, &args);
+    sys::thread_exit(if r.status == 0 { 0 } else { 1 })
+}
+
+/// OQ2, OQ6: `channel_read` with PEEK and DUP of a call's request that carries a handle is BAD_STATE (the caller's slot for the handle is held for a withdraw, which gives it back, so a
+/// duplicate must not outlive it); a plain peek reads it, and a plain read still gets the request with its handle and reply id, and the reply ends the call.
+fn a_peek_with_dup_of_a_call_request_that_carries_a_handle_is_bad_state() -> Outcome {
+    let (a, b) = channel()?;
+    let e = event()?;
+    PEEK_DUP_CH.store(a, Ordering::SeqCst);
+    PEEK_DUP_EV.store(e, Ordering::SeqCst);
+    let t = new_thread(peek_dup_caller, 0)?;
+    let mut buf = [0u8; 16];
+    let mut hs = [0u64; 4];
+    let mut tries = 0;
+    loop {
+        let r = sys::channel_peek(b, buf.as_mut_ptr(), 16);
+        if r.status == 0 {
+            ensure_eq!((r.a1, r.a2), (5, 1), "the request, whole, with its handle");
+            break;
+        }
+        tries += 1;
+        ensure!(tries < 2000, "the caller's request arrived");
+        sys::thread_yield();
+    }
+    let r = sys::channel_peek_dup(b, buf.as_mut_ptr(), 16, hs.as_mut_ptr(), 4);
+    ensure_eq!(
+        st(r),
+        Some(S::BadState),
+        "a peek with DUP of a request that carries a handle"
+    );
+    let r = sys::channel_read(b, buf.as_mut_ptr(), 16, hs.as_mut_ptr(), 4);
+    ensure_eq!(
+        (r.status, r.a1, r.a2),
+        (0, 5, 1),
+        "a plain read still gets the request and its handle"
+    );
+    ensure!(r.a3 != 0, "with its reply id");
+    ensure_eq!(
+        st(sys::channel_reply(
+            b,
+            r.a3 as u64,
+            buf.as_ptr(),
+            0,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "the reply"
+    );
+    sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5_000);
+    sys::handle_close(t);
+    sys::handle_close(hs[0]);
     Ok(())
 }
 
@@ -66491,7 +66582,7 @@ fn handles_never_received_are_closed() -> Outcome {
     scm_mode(b"never")
 }
 
-/// SKT8 (INVARIANTS IF1): an end sent over its own peer, a stream end over its own side channel, a listener and a connection's ends sent over the connection are objects queued in each other
+/// SKT8 (INVARIANTS IF1): an end sent over its own peer, a stream end over its own stream (a rights record), a listener and a connection's ends sent over the connection are objects queued in each other
 /// or in themselves; every descriptor is closed and the collector frees them (the rig settles the collector before it reads the job: no handle, page or kernel byte is left).
 fn a_socket_queued_in_itself_is_collected() -> Outcome {
     CTEST_COLLECTED.store(true, Ordering::SeqCst);
@@ -75177,6 +75268,10 @@ pub fn app_main() -> i32 {
         (
             "channel_buffer_too_small_keeps_message",
             channel_buffer_too_small_keeps_message,
+        ),
+        (
+            "a_peek_with_dup_of_a_call_request_that_carries_a_handle_is_bad_state",
+            a_peek_with_dup_of_a_call_request_that_carries_a_handle_is_bad_state,
         ),
         (
             "buffers_are_validated_before_a_read",

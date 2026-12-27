@@ -19,8 +19,6 @@ DOC = os.path.join(ROOT, "docs/reference/SYSCALLS.md")
 TSV = os.path.join(ROOT, "docs/reference/syscall-tests.tsv")
 SUITES = ["init/src/bin/suite.rs", "init/src/net_tests.rs", "init/src/stream_tests.rs"]
 HOST_COVERS = {
-    # OQ2, OQ6: the BAD_STATE of a peek with DUP of a call request that carries handles (its caller's slots are held for a withdraw): the host's model makes the held request; the suite has no test of it
-    ("channel_read", "BAD_STATE"): "host:kcore/tests/call_records.rs::a_peek_with_dup_of_a_call_request_that_holds_the_callers_slots_is_refused",
     # AVR2: the machine cannot make the kernel run out of room for an object or for the room of a result; the host's tests make exactly that (the registry's cap, a failing allocation in turn)
     ("vmo_read_async", "NO_MEMORY"): "host:ksys/tests/aread_calls.rs::vmo_read_async_errors_in_order_and_makes_nothing",
     # STR2: the note room of a grant is one allocation; the host's failing allocator refuses it (`kcore/tests/grant_alloc.rs`)

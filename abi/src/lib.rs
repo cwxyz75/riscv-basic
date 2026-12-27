@@ -2084,10 +2084,6 @@ pub mod socket_read_flags {
     pub const PEEK_REFUSED: u64 = 1 << 24;
     /// Every flag bit this version defines.
     pub const ALL: u64 = PEEK | RIGHTS;
-    /// Whether `flags` is well formed: only the defined bits.
-    pub const fn valid(flags: u64) -> bool {
-        flags & !ALL == 0
-    }
 }
 
 /// `channel_read`'s flags (the sixth argument, IPK3; SYSCALLS.md).
