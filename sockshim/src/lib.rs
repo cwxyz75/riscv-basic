@@ -337,8 +337,6 @@ pub struct Local {
     pub shut_wr: bool,
     /// A connection that was reset, or lost.
     pub failed: bool,
-    /// Bytes read ahead and not handed out yet (the terminal).
-    pub pending: bool,
 }
 
 /// Every event that is true of a `kind` with these signals (`abi::signals`), asked for or not.
@@ -356,7 +354,7 @@ pub fn events(kind: Kind, signals: u32, local: Local) -> i16 {
     };
     match kind {
         Kind::PipeRead => {
-            set(has(s::READABLE) || local.pending, POLLIN);
+            set(has(s::READABLE), POLLIN);
             set(ended, POLLHUP);
         }
         Kind::PipeWrite => {
@@ -365,10 +363,7 @@ pub fn events(kind: Kind, signals: u32, local: Local) -> i16 {
             set(gone, POLLERR);
         }
         Kind::Duplex => {
-            set(
-                ended || has(s::READABLE) || local.pending || local.shut_rd,
-                POLLIN,
-            );
+            set(ended || has(s::READABLE) || local.shut_rd, POLLIN);
             set(
                 has(s::WRITABLE) || gone || local.shut_wr || has(PEER_SHUT_RD),
                 POLLOUT,
@@ -433,11 +428,6 @@ pub fn reported(all: i16, want: i16) -> i16 {
 /// (`tests/shim.rs`, every case).
 pub fn signals_to_watch(kind: Kind, want: i16, local: Local) -> u32 {
     use abi::signals as s;
-    // (bytes read ahead go away when they are handed out: the signal is watched whether there are some now or not)
-    let local = Local {
-        pending: false,
-        ..local
-    };
     let now = reported(events(kind, 0, local), want);
     [
         s::READABLE,
@@ -470,10 +460,6 @@ pub fn stream_events_always(signals: u32, local: Local) -> i16 {
 pub fn stream_signals_to_watch(want: i16, local: Local, now: u32) -> u32 {
     use abi::signals as s;
     use proto::net::bits::{CONNECTED, CONNECT_FAILED, FIN, LEVELS, RESET};
-    let local = Local {
-        pending: false,
-        ..local
-    };
     let kernel_bits = [s::READABLE, s::WRITABLE, s::PEER_CLOSED, s::WRITE_CLOSED];
     let all_kernel = kernel_bits.iter().fold(0, |m, b| m | b);
     let up = now & LEVELS;

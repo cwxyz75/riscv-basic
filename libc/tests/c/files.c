@@ -6,6 +6,7 @@
  * The two processes take turns by pipes: no line of it depends on time, but the one that asks for a newer modification time waits for the clock. */
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -364,6 +365,26 @@ int stdstreams_test(void) {
     printf("in %s\n", in);
     printf("B\n");
     fprintf(stderr, "C\n");
+    return 0;
+}
+
+/* SC4 (OD467): a read of a terminal takes nothing past the end-of-file byte (0x04). The suite types "a\n", 0x04, "b\nc\n" and starts this program twice on the same terminal.
+   `first` reads "a\n", then end of file, and exits; `second` must then read "b\nc\n": the bytes after the 0x04 were never this process's to keep. Exit 2: wrong bytes,
+   3: no end of file, 4: nothing to read. */
+int ttyeof_test(const char *which) {
+    char b[64];
+    if (strcmp(which, "first") == 0) {
+        if (read(0, b, 1) != 1 || b[0] != 'a') return 2; /* n shorter than the data before the boundary */
+        if (read(0, b, sizeof b) != 1 || b[0] != '\n') return 2;
+        struct pollfd q = {.fd = 0, .events = POLLIN};
+        if (poll(&q, 1, 0) != 1 || !(q.revents & POLLIN)) return 4; /* the boundary alone at the front is readable */
+        if (read(0, b, sizeof b) != 0) return 3;
+        return 0;
+    }
+    struct pollfd p = {.fd = 0, .events = POLLIN};
+    if (poll(&p, 1, 3000) != 1) return 4;
+    ssize_t n = read(0, b, sizeof b);
+    if (n != 4 || memcmp(b, "b\nc\n", 4) != 0) return 2;
     return 0;
 }
 
