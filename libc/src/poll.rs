@@ -6,7 +6,7 @@
 //! `port_wait_many`, whatever the number registered. `poll` binds and unbinds only the difference from its last call ([`waitcore::bindset`]). Which signals are bound and what they mean
 //! is `sockshim`'s: never one that would be ready with nothing to report.
 //!
-//! **What no signal tells** (a socket gets or gives up its endpoint, `shutdown`, the terminal's read-ahead) is told by the object to
+//! **What no signal tells** (a socket gets or gives up its endpoint, `shutdown`) is told by the object to
 //! the sets that watch it ([`Watchers`]): a mark in the set and a ring of the set's own event, which its port binds (no memory is
 //! needed to ring it, so a change is never lost for want of some). What is true with no signal at all (a reset
 //! connection, a datagram socket's room) is kept in `State::always` and reported without one.
@@ -27,8 +27,8 @@
 //! port would ([`crate::reactor::hear_child`]) and runs the handler.
 //!
 //! **Locks.** `Set::state`, one per set: the registrations and bindings; held over binds and looks, never over a wait, a handler or a
-//! request to a server. Taken before it: nothing. Taken while it is held: a socket's `shared` lock and its stream's notes, the
-//! terminal's read-ahead, `spawn`'s `CHILDREN` (to bind a new child), `Set::dirty`. `Set::dirty`, one per set, a leaf: the marks, taken
+//! request to a server. Taken before it: nothing. Taken while it is held: a socket's `shared` lock and its stream's notes,
+//! `spawn`'s `CHILDREN` (to bind a new child), `Set::dirty`. `Set::dirty`, one per set, a leaf: the marks, taken
 //! by whoever changes a watched object.
 
 use crate::errno;
@@ -121,8 +121,7 @@ impl Watchers {
     }
 }
 
-/// Tell each of `sets` that the object `uid` changed; `news`: it is a change an `EPOLLET` registration is told of (not the terminal's
-/// read-ahead, which only keeps true what was).
+/// Tell each of `sets` that the object `uid` changed; `news`: it is a change an `EPOLLET` registration is told of (not a description's flags being shared, which only keeps true what was).
 pub fn tell(sets: Vec<Weak<Set>>, uid: u64, news: bool) {
     for s in sets.iter().filter_map(Weak::upgrade) {
         s.mark(uid, news);

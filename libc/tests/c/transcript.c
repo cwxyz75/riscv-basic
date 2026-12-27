@@ -838,6 +838,8 @@ int files_test(const char *dir);
 #define RUN_FILES(argc, argv) ((argc) > 1 && strcmp((argv)[1], "files") == 0)
 int locks_test(const char *which, const char *dir);
 #define RUN_LOCKS(argc, argv) ((argc) > 2 && strcmp((argv)[1], "locks") == 0)
+int ttyeof_test(const char *which);
+#define RUN_TTYEOF(argc, argv) ((argc) > 2 && strcmp((argv)[1], "ttyeof") == 0)
 int stdstreams_test(void);
 #define RUN_STDSTREAMS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "stdstreams") == 0)
 int onecall_test(const char *dir);
@@ -927,6 +929,8 @@ static int files_test(const char *dir) { (void)dir; return 0; }
 #define RUN_FILES(argc, argv) 0
 static int locks_test(const char *which, const char *dir) { (void)which; (void)dir; return 0; }
 #define RUN_LOCKS(argc, argv) 0
+static int ttyeof_test(const char *which) { (void)which; return 0; }
+#define RUN_TTYEOF(argc, argv) 0
 static int stdstreams_test(void) { return 0; }
 #define RUN_STDSTREAMS(argc, argv) 0
 static int onecall_test(const char *dir) { (void)dir; return 0; }
@@ -1027,6 +1031,7 @@ int main(int argc, char **argv) {
     if (RUN_BIGWRITE(argc, argv)) return bigwrite_test();
     if (RUN_BIGWRITE2(argc, argv)) return bigwrite2_test();
     if (RUN_STDSTREAMS(argc, argv)) return stdstreams_test();
+    if (RUN_TTYEOF(argc, argv)) return ttyeof_test(argv[2]);
     if (RUN_MEMLIMIT(argc, argv)) return memlimit_test();
     if (RUN_MAPFULL(argc, argv)) return mapfull_test();
     if (RUN_NAMES(argc, argv)) return names_test();
