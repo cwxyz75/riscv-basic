@@ -11580,102 +11580,6 @@ fn channel_syscall_errors() -> Outcome {
     Ok(())
 }
 
-/// D33 (ABI 41.1): `channel_read` with PARTIAL takes a prefix of a message and its handles, and leaves the rest queued, first, with no handles; a token that is not the front's is BAD_STATE.
-fn channel_read_prefix_keeps_the_rest_queued() -> Outcome {
-    use rt::abi::channel_read_flags as f;
-    let (a, b) = channel()?;
-    let e = event()?;
-    let list = [e];
-    ensure_eq!(
-        st(sys::channel_write(
-            a,
-            b"abcdefgh".as_ptr(),
-            8,
-            list.as_ptr(),
-            1
-        )),
-        Some(S::Ok),
-        "write"
-    );
-    ensure_eq!(
-        st(sys::channel_write(
-            a,
-            b"next".as_ptr(),
-            4,
-            core::ptr::null(),
-            0
-        )),
-        Some(S::Ok),
-        "write the second"
-    );
-    let mut buf = [0u8; 16];
-    let mut hs = [0u64; 2];
-    let r = sys::channel_peek_part(b, buf.as_mut_ptr(), 4);
-    ensure_eq!(
-        (
-            r.status,
-            r.a1,
-            r.a2 & 0xFF,
-            f::token_delivered(r.a2 as u64 >> f::TOKEN_SHIFT)
-        ),
-        (0, 8, 1, 0),
-        "the peek: the bytes the message has, its handle, nothing delivered"
-    );
-    ensure_eq!(&buf[..4], b"abcd", "the peek copies the bytes");
-    let t0 = r.a2 as u64 >> f::TOKEN_SHIFT;
-    let r = sys::channel_read_part(b, t0, buf.as_mut_ptr(), 3, hs.as_mut_ptr(), 0);
-    ensure_eq!(
-        (r.status, r.a1, r.a2),
-        (S::BufferTooSmall.code(), 8, 1),
-        "no room for the handle: the sizes, nothing taken"
-    );
-    let r = sys::channel_read_part(b, t0, buf.as_mut_ptr(), 3, hs.as_mut_ptr(), 2);
-    ensure_eq!(
-        (r.status, r.a1, r.a2),
-        (0, 3, 1),
-        "the prefix, with the handle"
-    );
-    ensure_eq!(&buf[..3], b"abc", "the prefix's bytes");
-    let r = sys::channel_peek_part(b, buf.as_mut_ptr(), 16);
-    let t1 = r.a2 as u64 >> f::TOKEN_SHIFT;
-    ensure_eq!(
-        (r.status, r.a1, r.a2 & 0xFF, f::token_delivered(t1)),
-        (0, 5, 0, 3),
-        "the rest is the front: no handle, three bytes delivered"
-    );
-    ensure_eq!(&buf[..5], b"defgh", "the rest's bytes");
-    let r = sys::channel_read_part(b, t0, buf.as_mut_ptr(), 16, hs.as_mut_ptr(), 2);
-    ensure_eq!(
-        r.status,
-        S::BadState.code(),
-        "the old token names nothing now"
-    );
-    let r = sys::channel_read(b, buf.as_mut_ptr(), 4, hs.as_mut_ptr(), 2);
-    ensure_eq!(
-        (r.status, r.a1, r.a2),
-        (S::BufferTooSmall.code(), 5, 0),
-        "a plain read of the rest is sized by what is left"
-    );
-    let r = sys::channel_read_part(b, t1, buf.as_mut_ptr(), 16, hs.as_mut_ptr(), 0);
-    ensure_eq!((r.status, r.a1, r.a2), (0, 5, 0), "the rest, whole");
-    ensure_eq!(&buf[..5], b"defgh", "the rest");
-    let r = sys::channel_read(b, buf.as_mut_ptr(), 16, hs.as_mut_ptr(), 2);
-    ensure_eq!(
-        (r.status, r.a1, r.a2),
-        (0, 4, 0),
-        "the message behind it was never touched"
-    );
-    // a token with no PARTIAL, and a bit no version defines
-    let r = sys::channel_read_flags(b, buf.as_mut_ptr(), 16, 1 << f::TOKEN_SHIFT);
-    ensure_eq!(r.status, S::InvalidArgs.code(), "a token with no PARTIAL");
-    ensure_eq!(
-        st(sys::handle_close(hs[0])),
-        Some(S::Ok),
-        "the handle that came with the prefix is the reader's"
-    );
-    Ok(())
-}
-
 fn channel_buffer_too_small_keeps_message() -> Outcome {
     let (a, b) = channel()?;
     let e = event()?;
@@ -36538,38 +36442,13 @@ fn the_vectored_socket_calls_answer_in_the_documented_order() -> Outcome {
         Some(S::ShouldWait),
         "nothing queued"
     );
-    // D35 (ABI 41.4): a read UP TO a stream position takes only the bytes before it, and none (with a success of 0) when the end has read that far, before the answers of an empty
-    // queue; position bits with no UPTO are an unknown flag
-    {
-        use abi::socket_read_flags::{upto, PEEK};
-        let r = sys::socket_readv(b, rec(&seg, upto(0)).as_ptr(), ARGS_BYTES);
+    // OQ6: the bit that was UPTO (value 2) and the position bits it carried are unknown flags now, refused before the empty queue's answers
+    for flags in [2u64, 2 | (3 << 8), 5 << 8] {
         ensure_eq!(
-            (st(r), r.a1),
-            (Some(S::Ok), 0),
-            "nothing queued, up to 0: read that far"
-        );
-        ensure_eq!(
-            st(sys::socket_write(a, b"abcdefgh".as_ptr(), 8)),
-            Some(S::Ok),
-            "eight bytes"
-        );
-        let r = sys::socket_readv(b, rec(&seg, upto(3) | PEEK).as_ptr(), ARGS_BYTES);
-        ensure_eq!(
-            (st(r), r.a1),
-            (Some(S::Ok), 3),
-            "a peek up to 3 (the buffer holds 8)"
-        );
-        ensure_eq!(
-            st(sys::socket_readv(b, rec(&seg, 5 << 8).as_ptr(), ARGS_BYTES)),
+            st(sys::socket_readv(b, rec(&seg, flags).as_ptr(), ARGS_BYTES)),
             Some(S::InvalidArgs),
-            "position bits with no UPTO"
+            "a retired read flag"
         );
-        let r = sys::socket_readv(b, rec(&seg, upto(5)).as_ptr(), ARGS_BYTES);
-        ensure_eq!((st(r), r.a1), (Some(S::Ok), 5), "a read up to 5");
-        let r = sys::socket_readv(b, rec(&seg, upto(5)).as_ptr(), ARGS_BYTES);
-        ensure_eq!((st(r), r.a1), (Some(S::Ok), 0), "read up to 5 already");
-        let r = sys::socket_readv(b, rec(&seg, upto(100)).as_ptr(), ARGS_BYTES);
-        ensure_eq!((st(r), r.a1), (Some(S::Ok), 3), "the rest, from the count");
     }
     // OQ2: the carried handle's place in the order: a plain pair is NOT_SUPPORTED after the handle's own BAD_HANDLE and ACCESS_DENIED, which come after the vector's
     {
@@ -75298,10 +75177,6 @@ pub fn app_main() -> i32 {
         (
             "channel_buffer_too_small_keeps_message",
             channel_buffer_too_small_keeps_message,
-        ),
-        (
-            "channel_read_prefix_keeps_the_rest_queued",
-            channel_read_prefix_keeps_the_rest_queued,
         ),
         (
             "buffers_are_validated_before_a_read",

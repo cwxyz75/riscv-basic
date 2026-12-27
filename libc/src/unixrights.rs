@@ -96,7 +96,7 @@ impl BundleRule for Bundle {
             if at_cap {
                 if r.status() == Some(Status::Ok) {
                     close_all(
-                        &hs[..(r.a2 & ((1 << rt::abi::channel_read_flags::TOKEN_SHIFT) - 1))
+                        &hs[..(r.a2 & ((1 << rt::abi::channel_read_flags::SERIAL_SHIFT) - 1))
                             .min(hs.len())],
                     );
                     dropped = true;
@@ -113,8 +113,8 @@ impl BundleRule for Bundle {
                     return None;
                 }
             }
-            let nh = (r.a2 & ((1 << rt::abi::channel_read_flags::TOKEN_SHIFT) - 1)).min(hs.len());
-            let serial = r.a2 >> rt::abi::channel_read_flags::TOKEN_SHIFT;
+            let nh = (r.a2 & ((1 << rt::abi::channel_read_flags::SERIAL_SHIFT) - 1)).min(hs.len());
+            let serial = r.a2 >> rt::abi::channel_read_flags::SERIAL_SHIFT;
             from = (serial as u64).saturating_add(1);
             let nb = r.a1.min(bytes.len());
             let Some(st) = fdbundle::without_skipped(&bytes[..nb], &hs[..nh]) else {

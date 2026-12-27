@@ -332,7 +332,7 @@ fn peek_setup(reg: &mut kcore::ipc::KOwned, setup: &mut HandleTable) -> kcore::h
             &mut reg.cx(),
             setup,
             pb,
-            (8, None),
+            8,
             &mut buf,
             &mut |_: &[u8]| Ok(()),
         )

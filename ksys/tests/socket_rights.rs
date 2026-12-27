@@ -537,7 +537,7 @@ fn a_deferred_read_whose_table_filled_meanwhile_is_quota_and_takes_nothing() {
 /// `MSG_PEEK` of its descriptors must see them all, once each): its bytes, its handle count and its duplicates (of **that** message's objects, the words of a handle without
 /// DUPLICATE written as 0 over a buffer that held something else), the queue untouched, and its serial in `a2` beside the count, for the caller's next `from`. A held message is passed
 /// over; when the read that held it puts it back, a cursor that has gone past it does not see it again and never sees another message twice. Nothing at or above `from` is
-/// SHOULD_WAIT even when the peer is gone; FROM needs PEEK and DUP and no PARTIAL.
+/// SHOULD_WAIT even when the peer is gone; FROM needs PEEK and DUP.
 #[test]
 fn channel_read_peek_dup_from_walks_the_queue_with_a_rising_cursor() {
     use abi::channel_read_flags as cf;
@@ -562,7 +562,7 @@ fn channel_read_peek_dup_from_walks_the_queue_with_a_rising_cursor() {
             [x, BASE, len as u64, BASE + 0x1000, n, 0],
         );
     }
-    let from = |n: u64| cf::PEEK | cf::DUP | cf::FROM | (n << cf::TOKEN_SHIFT);
+    let from = |n: u64| cf::PEEK | cf::DUP | cf::FROM | (n << cf::SERIAL_SHIFT);
     let same_object =
         |w: &mut World, d: u64, o| w.handles.get(abi::Handle(d)).is_ok_and(|e| e.obj == o);
     let words = |w: &mut World| -> Vec<u64> {
@@ -587,7 +587,7 @@ fn channel_read_peek_dup_from_walks_the_queue_with_a_rising_cursor() {
         let (nb, a2) = peek_from(&mut w, next).unwrap();
         assert_eq!(nb, Some(if n == 0 { 2000 } else { 3 }));
         let a2 = a2.unwrap();
-        assert_eq!(a2 >> cf::TOKEN_SHIFT, n, "the serial of message {n}");
+        assert_eq!(a2 >> cf::SERIAL_SHIFT, n, "the serial of message {n}");
         assert_eq!(a2 & 0xff, if n == 2 { 2 } else { 1 }, "its handle count");
         assert_eq!(
             w.peek(BASE + 0x2000, 3),
@@ -607,7 +607,7 @@ fn channel_read_peek_dup_from_walks_the_queue_with_a_rising_cursor() {
                 "only the message's words are written"
             );
         }
-        next = (a2 >> cf::TOKEN_SHIFT) + 1;
+        next = (a2 >> cf::SERIAL_SHIFT) + 1;
     }
     assert_eq!(
         w.handles.len(),
@@ -622,8 +622,10 @@ fn channel_read_peek_dup_from_walks_the_queue_with_a_rising_cursor() {
     for f in [
         cf::PEEK | cf::FROM,
         cf::FROM | cf::DUP,
-        cf::PEEK | cf::DUP | cf::FROM | cf::PARTIAL,
-        cf::PEEK | cf::DUP | (1 << cf::TOKEN_SHIFT),
+        // (bit 1 was PARTIAL: retired, refused)
+        cf::PEEK | cf::DUP | cf::FROM | 2,
+        cf::PEEK | 2,
+        cf::PEEK | cf::DUP | (1 << cf::SERIAL_SHIFT),
     ] {
         assert_eq!(
             w.err(nr::CHANNEL_READ, [y, BASE + 0x2000, 64, BASE + 0x300, 4, f]),
@@ -642,7 +644,7 @@ fn channel_read_peek_dup_from_walks_the_queue_with_a_rising_cursor() {
     let held = held.expect("a big message is left for the caller to copy");
     let (_, a2) = peek_from(&mut w, 0).unwrap();
     assert_eq!(
-        a2.unwrap() >> cf::TOKEN_SHIFT,
+        a2.unwrap() >> cf::SERIAL_SHIFT,
         1,
         "the held message is passed over"
     );
@@ -650,13 +652,13 @@ fn channel_read_peek_dup_from_walks_the_queue_with_a_rising_cursor() {
     w.abort(held);
     let (_, a2) = peek_from(&mut w, 2).unwrap();
     assert_eq!(
-        a2.unwrap() >> cf::TOKEN_SHIFT,
+        a2.unwrap() >> cf::SERIAL_SHIFT,
         2,
         "from the serial above message 1: message 2, not message 1 again"
     );
     let (_, a2) = peek_from(&mut w, 0).unwrap();
     assert_eq!(
-        a2.unwrap() >> cf::TOKEN_SHIFT,
+        a2.unwrap() >> cf::SERIAL_SHIFT,
         0,
         "from 0 it is the front again, as a plain peek's"
     );

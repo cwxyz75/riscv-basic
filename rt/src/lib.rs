@@ -657,7 +657,7 @@ pub mod sys {
         )
     }
     /// [`channel_peek_dup`] of **the first message no read holds whose serial is at least `from`** (OQ4: `channel_read_flags::FROM`, the serial in the bits of the flags from
-    /// `TOKEN_SHIFT`; 0 is the front). `a2` is the message's handle count in the low bits and its serial from `TOKEN_SHIFT` up: the next call's `from` is that serial plus one.
+    /// `SERIAL_SHIFT`; 0 is the front). `a2` is the message's handle count in the low bits and its serial from `SERIAL_SHIFT` up: the next call's `from` is that serial plus one.
     /// SHOULD_WAIT when the queue has no message at or above `from`, whether or not the peer is gone.
     pub fn channel_peek_dup_from(
         ch: u64,
@@ -670,7 +670,7 @@ pub mod sys {
         let f = abi::channel_read_flags::PEEK
             | abi::channel_read_flags::DUP
             | abi::channel_read_flags::FROM
-            | (from << abi::channel_read_flags::TOKEN_SHIFT);
+            | (from << abi::channel_read_flags::SERIAL_SHIFT);
         syscall(
             CHANNEL_READ,
             [
@@ -688,45 +688,6 @@ pub mod sys {
         syscall(
             CHANNEL_READ,
             [ch as usize, bytes as usize, max_bytes, 0, 0, flags as usize],
-        )
-    }
-    /// `channel_read` with PEEK and PARTIAL (D33, ABI 41.1): the front message's bytes it still has (at most `max_bytes`) copied, nothing taken. `a1` is the number of bytes the
-    /// message still has, `a2` its handle count in the low bits and its **token** from `abi::channel_read_flags::TOKEN_SHIFT` up (see [`channel_read_part`]).
-    pub fn channel_peek_part(ch: u64, bytes: *mut u8, max_bytes: usize) -> Ret {
-        syscall(
-            CHANNEL_READ,
-            [
-                ch as usize,
-                bytes as usize,
-                max_bytes,
-                0,
-                0,
-                (abi::channel_read_flags::PEEK | abi::channel_read_flags::PARTIAL) as usize,
-            ],
-        )
-    }
-    /// `channel_read` with PARTIAL (D33, ABI 41.1): the first `max_bytes` bytes of the message the peek gave `token` for, and all its handles, if it is still the oldest
-    /// message a read could take (BAD_STATE, nothing changed, when it is not); a message with no more than `max_bytes` bytes is taken whole. What is left stays queued, first.
-    /// `a1` is the bytes delivered, `a2` the handles.
-    pub fn channel_read_part(
-        ch: u64,
-        token: u64,
-        bytes: *mut u8,
-        max_bytes: usize,
-        handles: *mut u64,
-        max_handles: usize,
-    ) -> Ret {
-        syscall(
-            CHANNEL_READ,
-            [
-                ch as usize,
-                bytes as usize,
-                max_bytes,
-                handles as usize,
-                max_handles,
-                (abi::channel_read_flags::PARTIAL | (token << abi::channel_read_flags::TOKEN_SHIFT))
-                    as usize,
-            ],
         )
     }
     /// `channel_reply(ch, reply_id, bytes, nbytes, handles, nhandles)` (CALL2): the reply to the call `reply_id` (what `channel_read` returned in `a3` for its
@@ -1807,7 +1768,7 @@ pub mod sys {
         syscall(SOCKET_READ, [socket as usize, buf as usize, max, 0, 0, 0])
     }
     /// `socket_readv(socket, args, size)` (IPK3): `args` is the versioned record `abi::socket_vec::ARGS_BYTES` long (`version, iov, iov_count, flags`); `flags` may be
-    /// `abi::socket_read_flags::PEEK` and `UPTO` (`socket_read_flags::upto(pos)`: the bytes before a stream position only, D35). The result is the bytes read in `a1`; **`a2` is the
+    /// `abi::socket_read_flags::PEEK` and `RIGHTS`. The result is the bytes read in `a1`; **`a2` is the
     /// rights handle** a read with `abi::socket_read_flags::RIGHTS` returns (OQ1, OD464: 0 for none), which the kernel writes only for a read that named the flag (OQ2): the handle of the record the read took, 0 for none, and for a PEEK a duplicate of it,
     /// or `abi::socket_read_flags::PEEK_REFUSED` when the record's handle may not be duplicated; a caller reads `a2` only of a read that named the flag.
     pub fn socket_readv(socket: u64, args: *const u64, size: usize) -> Ret {

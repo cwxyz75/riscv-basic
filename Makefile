@@ -638,14 +638,8 @@ os-models-jobs-swap:
 # Host negative controls that the `host (controls)` job runs (no model checker, so no job of the models is needed; a job of their own since 2026-12-19: as a step of `host (rest)` they met its 10 minutes, run 50483247698): the ones `os-models-objects-slots` and
 # `os-models-loom-observers` gave up at their 10 minutes (2026-12-13; TESTING.md, Budgets).
 os-models-host-controls-rest:
-	# D33's negative controls: the commit of a read of a prefix that leaves the queue's cost as the whole message had it (`channel_prefix`'s model), and a read of a prefix that does not check its token (`read_commit_concurrency`'s prefix model, shuttle)
-	@scripts/neg_control.sh 'fault-prefix-keeps-charge was not caught by channel_prefix' cargo test -p kcore --features fault-prefix-keeps-charge --test channel_prefix --target-dir target/neg-prefix
-	@scripts/neg_control.sh 'fault-prefix-keeps-charge was not caught by job_ipc_quota' cargo test -p kcore --features fault-prefix-keeps-charge --test job_ipc_quota --target-dir target/neg-prefix
 	# OQ2 review (SW1): a duplicate made from a peeked record takes a plain reference, the shade left to the table's insert
 	@scripts/neg_control.sh 'fault-socket-dup-plain-retain was not caught by peek_dup_barrier' cargo test -p kcore --features fault-socket-dup-plain-retain --test peek_dup_barrier --target-dir target/neg-prefix
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-prefix-busy-ignored was not caught by read_commit_concurrency' cargo test -p kcore --release --features fault-prefix-busy-ignored --test read_commit_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-upto-ignored was not caught by read_commit_concurrency' cargo test -p kcore --release --features fault-socket-upto-ignored --test read_commit_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-prefix-no-token-check was not caught by read_commit_concurrency' cargo test -p kcore --release --features fault-prefix-no-token-check --test read_commit_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-rights-on-abort was not caught by read_commit_concurrency' cargo test -p kcore --release --features fault-socket-rights-on-abort --test read_commit_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-rights-unbounded was not caught by read_commit_concurrency' cargo test -p kcore --release --features fault-socket-rights-unbounded --test read_commit_concurrency --target-dir target/neg-shuttle
 	# OQ1's negative control: `RightsQ::bound` returns the read's whole size (a read goes on past a record's span and takes two records)
@@ -841,7 +835,7 @@ os-models-shuttle-runs-hot:
 # minutes). Every file in ksys/tests/ and iommucore/tests/ is in exactly one MIRI_KSYS_n or MIRI_IOMMU_n (`make docs-check`
 # refuses a file in none or in two).
 MIRI_KSYS_1 := code_policy grant_calls trap_calls iodomain_calls create_calls exception_calls job_calls job_walk_cost family_walk_cost pager_calls pager_events swap_flush place_anywhere narrow_calls rights_table fence_lend spaceop_lend stale_ends tag_reuse
-MIRI_KSYS_2 := hold_node_balance fuzz proc_calls read_commit channel_prefix ipc_calls socket_vec socket_rights spawn_calls start_calls vmo_calls wait_calls allocfail aread_calls aread_model
+MIRI_KSYS_2 := hold_node_balance fuzz proc_calls read_commit ipc_calls socket_vec socket_rights spawn_calls start_calls vmo_calls wait_calls allocfail aread_calls aread_model
 MIRI_KSYS_3 := iodomain_free_slices collector_model thread_set_model shootdown_model io_frames record_bytes family_calls reclaim_calls nonpaged_calls info_calls proc_table rounds aread_steps aread_concurrency
 MIRI_IOMMU_3 := msi_model vectors accessors sim_bringup store_order
 MIRI_IOMMU_4 := iopt_model queues ddt_model
