@@ -22,21 +22,6 @@ use loom::{sync::Arc, thread};
 #[cfg(shuttle)]
 use shuttle::{sync::Arc, thread};
 
-/// T346 (OD160): schedules known to show a planted fault, run before the random search so that the fault's negative control is caught on every run,
-/// not on most (a random search alone missed `fault-cpu-alarm-no-retry` and `fault-takeout-no-shade` about one run in thirty). Each seed is one
-/// schedule of shuttle's random scheduler: the one it prints as "failing seed" when a run catches the fault, replayed with
-/// `check_random_with_seed(.., seed, 1)`. Without the fault they are a few more schedules of the search. A seed names a schedule of this model over
-/// this code: when a change moves the schedules and a control is no longer caught (`scripts/neg_control.sh` says so), run the control's command
-/// with the fault, take the new "failing seed" lines from its output and put them here.
-#[cfg(shuttle)]
-fn known_schedules(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
-    let f = std::sync::Arc::new(f);
-    for &seed in seeds {
-        let f = f.clone();
-        shuttle::check_random_with_seed(move || f(), seed, 1);
-    }
-}
-
 fn explore(f: impl Fn() + Send + Sync + 'static) {
     #[cfg(loom)]
     loom::model(f);
@@ -358,16 +343,10 @@ mod sched {
     #[test]
     fn an_alarm_cleared_while_the_thread_is_pulled_stays_cleared() {
         let _t = TURN.lock().unwrap_or_else(|e| e.into_inner());
-        // (`fault-cpu-alarm-no-retry`)
-        known_schedules(
-            || model(true, false),
-            &[
-                12058957631532105674,
-                12203135304308433625,
-                11350902253896402055,
-            ],
-        );
-        shuttle::check_random(|| model(true, false), 3000);
+        // (`fault-cpu-alarm-no-retry`) The pinned schedules that stood here went stale as the scheduler code moved, and a 3000-schedule search caught
+        // the fault about 98 runs in 100 (6 misses in 300 local runs: one red gate). One schedule in about 750 shows it, so 50,000 schedules miss it
+        // with a probability of about e^-66 (about 3 s with the fault absent, 0.04 s when it is caught).
+        shuttle::check_random(|| model(true, false), 50_000);
     }
 
     #[test]
