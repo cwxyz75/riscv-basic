@@ -1150,7 +1150,7 @@ impl Stream {
     /// `Abort`: reset the connection now. A call, answered at once with a status: when it returns `Ok` the reset is in force in the stack (the RESET bit and the RST segment follow in its pass; it is idempotent, so
     /// a connection already over answers `Ok` too). A stack that cannot be asked fails plainly, with nothing done.
     pub fn abort(&self) -> Result<(), NetError> {
-        match ep_call(self.ch, &pn::encode_abort(), &[], u64::MAX)? {
+        match ep_call_with(self.ch, &pn::encode_abort(), &[], u64::MAX, true)? {
             (0, _) => Ok(()),
             (status, _) => Err(NetError::Stack(status)),
         }
@@ -1159,11 +1159,13 @@ impl Stream {
     /// `SetOption`: `NODELAY`, a buffer size or `LINGER_ABORT`, which the stack keeps for every holder. A call, answered at once with a status: when it returns
     /// `Ok` the option is in force in the stack, and one the stack refuses is `Stack(BAD_REQUEST)`. A stack that cannot be asked fails plainly, with nothing set.
     pub fn set_option(&self, option: u16, value: u32) -> Result<(), NetError> {
-        match ep_call(
+        // (an interrupt after the stack read the call is waited out: the answer comes at once, and a caller that gave up on it could not know whether the option is in force)
+        match ep_call_with(
             self.ch,
             &pn::encode_set_option(option, value),
             &[],
             u64::MAX,
+            true,
         )? {
             (0, _) => Ok(()),
             (status, _) => Err(NetError::Stack(status)),

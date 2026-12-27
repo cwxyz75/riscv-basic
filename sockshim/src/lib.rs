@@ -496,3 +496,69 @@ pub fn stream_signals_to_watch(want: i16, local: Local, now: u32) -> u32 {
     }
     mask
 }
+
+/// How a stream's options reach the stack when `setsockopt` and `connect` race on one descriptor (SC1b). The invariant: **once every `setsockopt` and a
+/// `connect` have returned, the stack's value of each option the stack keeps equals the last value a `setsockopt` accepted** (the library's own copy, under its
+/// lock). The library never holds a lock across a call to the stack (CONCURRENCY rule 4), so the copy and the stack are two places and this protocol keeps
+/// them together (the loop of step 2 is lock-free, not wait-free: it runs again only when a store landed during a call, so it ends once stores stop):
+///
+/// 1. A `setsockopt` changes the copy and calls [`bump`] in **one** hold of the lock that also says whether the socket has an endpoint, so it is wholly
+///    before or wholly after the endpoint becomes the socket's.
+/// 2. With an endpoint, it then calls the stack with the value [`read`] gives and, when the call returns, asks [`unchanged`]; if another `setsockopt` changed the
+///    copy meanwhile, it calls again with the new value (the loop ends when no one changed it during a call: it runs once more only for each concurrent store).
+/// 3. Without an endpoint it does nothing more; a `connect` records the generation when it reads the options for `begin_connect`, and after the endpoint is
+///    the socket's it sends the options again if [`unchanged`] says the generation moved.
+pub mod optsync {
+    /// The options the stack keeps for every holder of a stream.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Opt {
+        NoDelay,
+        SndBuf,
+        RcvBuf,
+        LingerAbort,
+    }
+
+    /// Every option, in the order a `connect` sends them.
+    pub const ALL: [Opt; 4] = [Opt::NoDelay, Opt::SndBuf, Opt::RcvBuf, Opt::LingerAbort];
+
+    /// The library's copy of the options and the count of its changes.
+    pub trait Stored {
+        /// The copy's value of `o`, as the stack takes it (`proto::net::option`).
+        fn value(&self, o: Opt) -> u32;
+        fn generation(&self) -> u64;
+        fn set_generation(&mut self, g: u64);
+    }
+
+    /// The copy was changed: its generation moves. Returns the new one.
+    pub fn bump<S: Stored>(s: &mut S) -> u64 {
+        let g = s.generation().wrapping_add(1);
+        s.set_generation(g);
+        g
+    }
+
+    /// The generation and the value of `o` together (one hold of the lock).
+    pub fn read<S: Stored>(s: &S, o: Opt) -> (u64, u32) {
+        (s.generation(), s.value(o))
+    }
+
+    /// Whether the copy is still as it was at generation `g`.
+    pub fn unchanged<S: Stored>(s: &S, g: u64) -> bool {
+        s.generation() == g
+    }
+
+    /// The call to the stack until no change of the copy overlaps it. `read` takes the generation and the value together (under the library's lock),
+    /// `unchanged` asks whether the generation is still current (under it too), `tell` is the call to the stack. A failed call ends it with its error.
+    pub fn converge<E>(
+        mut read: impl FnMut() -> (u64, u32),
+        mut unchanged: impl FnMut(u64) -> bool,
+        mut tell: impl FnMut(u32) -> Result<(), E>,
+    ) -> Result<(), E> {
+        loop {
+            let (g, v) = read();
+            tell(v)?;
+            if unchanged(g) {
+                return Ok(());
+            }
+        }
+    }
+}
