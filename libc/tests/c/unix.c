@@ -796,6 +796,15 @@ int __os_unix_detach(int fd);             /* (end the description's record, as a
 #endif
 
 #ifdef STANDALONE
+static long __os_unix_retired_records(int fd) {
+    (void)fd;
+    return 2; /* (the host has no record) */
+}
+#else
+long __os_unix_retired_records(int fd); /* (the record handles the description keeps after detaches: one for each) */
+#endif
+
+#ifdef STANDALONE
 static long __os_unix_record_queue(int fd) {
     (void)fd;
     return 0; /* (the host has no record) */
@@ -972,6 +981,24 @@ static void detach_wakes_a_receive_that_waits_for_a_name(void) {
     close(c);
     close(s);
     unlink_leaf("u_af8.sock");
+    close(up[0]);
+    close(up[1]);
+}
+
+/* OQ7: a description that is detached, given a record again (it crosses again) and detached again keeps the handle of each record until it goes (the second detach does not
+   overwrite, and so leak, the first). */
+static void a_second_detach_keeps_the_first_record(void) {
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0), up[2];
+    char cb[2];
+    CHECK(pipe(up) == 0, "a datagram socket, and a pipe");
+    pid_t k1 = fork();
+    if (k1 == 0) _exit(read(up[0], cb, 1) == 1 ? 0 : 2);
+    CHECK(__os_unix_detach(s) == 0 && __os_unix_retired_records(s) == 1, "the first detach keeps its record");
+    pid_t k2 = fork();
+    if (k2 == 0) _exit(read(up[0], cb, 1) == 1 ? 0 : 2);
+    CHECK(__os_unix_detach(s) == 0 && __os_unix_retired_records(s) == 2, "the second keeps its own as well, and the first is not let go under a call that has it");
+    CHECK(write(up[1], "xx", 2) == 2 && child_done(k1) && child_done(k2), "the children end well");
+    close(s);
     close(up[0]);
     close(up[1]);
 }
@@ -1298,6 +1325,7 @@ static int afterfork(void) {
     dgram_connected_by_the_child();
     many_commits_keep_the_queue_short();
     detach_wakes_a_receive_that_waits_for_a_name();
+    a_second_detach_keeps_the_first_record();
     remnant_of_a_message();
     partly_read_in_turn();
     two_readers_at_once();

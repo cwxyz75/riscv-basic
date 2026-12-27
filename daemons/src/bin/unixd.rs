@@ -15,8 +15,8 @@
 //! * **A commit is the server's one act**: park the new message, raise the version, flip `R`'s change bit, answer, end the claim. A committer that dies before the server reads the
 //!   `Commit` changed nothing; one that dies after it has changed the record, and the flip was not its step.
 //!
-//! * **Trust.** The maker of a record chooses the server's end of `R` (`Make` checks it is a channel end with READ, WRITE and SIGNAL_PEER, a peer, and nothing queued, and refuses
-//!   otherwise). A maker that kept a duplicate of that end can write into `R`'s queue (forge states, queue a message that no walk can pass, or a call request with handles), and read what
+//! * **Trust.** The maker of a record chooses the server's end of `R` (`Make` checks it is a channel end with READ, WRITE, SIGNAL_PEER and INSPECT, a peer, and nothing in
+//!   its own inbound queue, and refuses otherwise; what the maker wrote toward the other end through a duplicate is not visible to the server). A maker that kept a duplicate of that end can write into `R`'s queue (forge states, queue a message that no walk can pass, or a call request with handles), and read what
 //!   holders send the server (their claims' ends). **That is the maker's own record's trouble**, and the holders of one description trust each other as the holders of one open file
 //!   description do on Linux (it is theirs to change); no other record and no other job is touched, and the cost of a parked state is the maker's quota (a holder in another job can
 //!   fill the maker job's whole IPC-byte allowance by never taking old states out: the maker's other calls then answer QUOTA, as a memory cgroup charges the creator of a socket).
@@ -108,7 +108,10 @@ struct Unixd {
     recs: FVec<Slot>,
 }
 
-/// Whether `h` is a channel end the server can serve as a record's: READ, WRITE and SIGNAL_PEER, a peer, and an empty inbound queue.
+/// Whether `h` is a channel end the server can serve as a record's. Checked, exactly: a channel (kind), with READ, WRITE and SIGNAL_PEER (the rights the server uses), a peer
+/// (`peer_koid != 0`), and **INSPECT** (`channel_record` needs it: an end without it is refused, whatever its queue), and nothing in **this end's own inbound queue** (what a holder
+/// wrote toward the server). **Not looked at**: what the maker already wrote toward the holders' end through a duplicate of this one, which the server cannot see (it holds no handle
+/// of the other end); those are states the maker forged for its own record, which the trust paragraph of the module note covers.
 fn usable_end(h: u64) -> bool {
     use rt::abi::rights::Rights;
     let need = (Rights::READ.0 | Rights::WRITE.0 | Rights::SIGNAL_PEER.0) as u64;

@@ -370,7 +370,6 @@ impl Special {
             always: 0,
             watch,
             marks: None,
-            recheck: None,
         }
     }
 

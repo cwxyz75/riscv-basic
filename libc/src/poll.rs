@@ -68,6 +68,8 @@ const KEY_BELL: u64 = OWN_KEYS | 2;
 const KEY_EDGE: u64 = OWN_KEYS | 3;
 /// The keys of an [`EdgeWait::watching`]'s bindings (up to eight).
 const KEY_WATCH: u64 = OWN_KEYS | 16;
+/// The bits of a record's channel that its service flips at each commit.
+const CHANGE_BITS: u32 = proto::unixrec::CHANGED_A | proto::unixrec::CHANGED_B;
 /// A child's handle: the low bits are its number.
 const KEY_CHILD: u64 = 1 << 63;
 
@@ -96,9 +98,6 @@ pub struct Look {
     /// READABLE or WRITABLE that these have not moved since the registration last told it is the end of a read's or a write's own claim (IPK2: READABLE is down while a
     /// read holds bytes out and rises at its commit), which is no new event, as Linux's is none.
     pub marks: Option<(u64, u64)>,
-    /// Asked **after** the bindings are made: `true` when the object has changed since the look in a way no binding made now would say (a level binding on a bit that an even number of
-    /// flips left as it was, OQ7): the look is made again.
-    pub recheck: Option<alloc::boxed::Box<dyn Fn() -> bool>>,
 }
 
 /// What a look of one registration found: what is true, whether a binding made by it will say so, and the stream's [`Look::marks`].
@@ -280,10 +279,6 @@ impl State {
     /// and whether a binding was made whose signal is already up (the port will say so); `None` if it is not armed or its
     /// descriptor is gone (then so is it).
     fn refresh(&mut self, port: u64, id: Id) -> Result<Option<Seen>, c_int> {
-        self.refresh_n(port, id, 0)
-    }
-
-    fn refresh_n(&mut self, port: u64, id: Id, again: u8) -> Result<Option<Seen>, c_int> {
         let Some(reg) = self.regs.get(&id) else {
             return Ok(None);
         };
@@ -306,10 +301,14 @@ impl State {
                 id,
                 &look.watch,
                 |key, w| {
+                    // (a record's change bits are bound EDGE whatever the registration: every commit raises one of them, so every commit after the bind is a packet, and one before it is
+                    // reported once, at the bind: a level binding on a bit says nothing of an even number of commits. See the arming protocol on `unix::UnixObj::change_binding`)
+                    let change = w.mask & !(CHANGE_BITS) == 0;
+                    let flags = if change { port_flags::EDGE } else { flags };
                     let r = sys::port_bind_flags(port, w.object, w.mask, key, flags).status();
                     let made = bound(r);
                     // (read after the bind: a signal up now was up at it or has risen since, and either way the binding lists it)
-                    if edge && matches!(made, Bound::Ok) {
+                    if (edge || change) && matches!(made, Bound::Ok) {
                         up |= sys::object_signals(w.object).a1 as u32 & w.mask != 0;
                     }
                     made
@@ -325,10 +324,6 @@ impl State {
             } else {
                 self.always.remove(&id);
             }
-        }
-        // (a change that no binding just made can say: the look is made again, a few times at most)
-        if again < 4 && look.recheck.as_ref().is_some_and(|f| f()) {
-            return self.refresh_n(port, id, again + 1);
         }
         Ok(Some((look.now, up, look.marks)))
     }
