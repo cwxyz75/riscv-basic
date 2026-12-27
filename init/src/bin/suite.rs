@@ -67229,7 +67229,11 @@ fn unixd_parked_states_are_charged_to_the_maker_not_the_server() -> Outcome {
     }
     ensure_eq!(code, pu::status::OK, "a record on the maker's channel");
     // (a holder asks for as much queue as it likes: the limit that bounds it is the job's)
-    let _ = sys::channel_set_capacity(r, 1 << 30);
+    ensure_eq!(
+        st(sys::channel_set_capacity(r, 1 << 30)),
+        Some(S::Ok),
+        "a holder sets the capacity as large as it likes (it needs READ only)"
+    );
     let body = [7u8; 900];
     // one claim and commit: the answer's status (a commit that finds no room is refused, and the record stays as it was)
     let commit_once = |txid: u32| -> Result<i32, Detail> {
@@ -67278,10 +67282,12 @@ fn unixd_parked_states_are_charged_to_the_maker_not_the_server() -> Outcome {
     );
     // the maker's job is killed: the channel is not its to end; the record is served until its last holder lets go
     sys::job_kill(j, 0);
-    let after = commit_once(2000)?;
-    ensure!(
-        [pu::status::OK, pu::status::QUOTA, pu::status::NO_MEMORY].contains(&after),
-        "a commit after the maker's job was killed is answered (status {after})"
+    // (a job is an account: `job_kill` ends its processes and threads, and leaves its limit and its charges, so a state parks as before while there is room: the queue holds the
+    // newest two, and one more fits)
+    ensure_eq!(
+        commit_once(2000)?,
+        pu::status::OK,
+        "a commit after the maker's job was killed is parked: the record is still the maker's account, with room"
     );
     ensure_eq!(unixd_counts(conn)?.0, 1, "the record is still served");
     sys::handle_close(r);

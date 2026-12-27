@@ -783,6 +783,19 @@ static int fouraccept(void) {
 /* `ctest unix afterfork` (D31, D33): what one holder of a description does after `fork` is seen by the other. The description is the one open file description both processes hold, as on Linux
  * (the host's program is checked against a Linux host). Every wait is bounded, so that a failure is a failed check. */
 #ifdef STANDALONE
+static unsigned long wakes_stub;
+static unsigned long __os_unix_name_wakes(void) { return wakes_stub; }
+static int __os_unix_detach(int fd) {
+    (void)fd;
+    wakes_stub++; /* (the host: a receive that waits for a name has no record to lose; the check is the OS's) */
+    return 0;
+}
+#else
+unsigned long __os_unix_name_wakes(void); /* (how often a receive that waits for a name came out of its wait) */
+int __os_unix_detach(int fd);             /* (end the description's record, as a service that failed does) */
+#endif
+
+#ifdef STANDALONE
 static long __os_unix_record_queue(int fd) {
     (void)fd;
     return 0; /* (the host has no record) */
@@ -917,6 +930,50 @@ static void dgram_connected_by_the_child(void) {
     close(s);
     close(r);
     unlink_leaf("u_af5.sock");
+}
+
+/* OQ7 (review of #1537, finding 3): a receive that waits for a name is ended by the record's going, not only by a bind. A datagram socket both hold (so it has a record) is received on by
+   a thread that waits for a name; the record is detached (what a service that failed a call does), and the waiter must come out of its wait (to look again and bind again: it finds no name
+   and waits on), however many times the record came or went before. Then a bind (with no record, a bind of this description alone) ends it, with the datagram sent to the name. */
+static int wait_s;
+static void *name_waiter(void *arg) {
+    char b[4];
+    long n = recv(wait_s, b, sizeof b, 0);
+    return (void *)(n == 2 && memcmp(b, "go", 2) == 0 ? 1L : 0L);
+}
+
+static void detach_wakes_a_receive_that_waits_for_a_name(void) {
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0), up[2];
+    struct timeval tv = {20, 0};
+    CHECK(setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0 && pipe(up) == 0, "a datagram socket, not bound, with a bounded receive");
+    pid_t kid = fork();
+    if (kid == 0) _exit(read(up[0], &tv, 1) == 1 ? 0 : 2); /* (the record is made as the socket crosses, and the child holds it) */
+    wait_s = s;
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, name_waiter, NULL) == 0, "a thread receives on it");
+    struct pollfd none = {-1, 0, 0};
+    poll(&none, 0, 300); /* (the waiter waits by now) */
+    unsigned long before = __os_unix_name_wakes();
+    CHECK(__os_unix_detach(s) == 0, "the record is detached");
+    int woke = 0;
+    for (int i = 0; i < 200 && !woke; i++) {
+        woke = __os_unix_name_wakes() > before;
+        if (!woke) poll(&none, 0, 10);
+    }
+    CHECK(woke, "the waiter came out of its wait when the record went");
+    struct sockaddr_un a;
+    socklen_t n = path_addr(&a, "u_af8.sock");
+    CHECK(bind(s, (struct sockaddr *)&a, n) == 0, "a bind of the description with no record");
+    int c = socket(AF_UNIX, SOCK_DGRAM, 0);
+    CHECK(sendto(c, "go", 2, 0, (struct sockaddr *)&a, n) == 2, "a datagram is sent to the name");
+    void *r = NULL;
+    CHECK(pthread_join(t, &r) == 0 && r == (void *)1L, "and the waiter gets it");
+    CHECK(write(up[1], "x", 1) == 1 && child_done(kid), "the child ends well");
+    close(c);
+    close(s);
+    unlink_leaf("u_af8.sock");
+    close(up[0]);
+    close(up[1]);
 }
 
 /* OQ7: a few hundred commits of one shared description by one holder (a datagram socket both hold, connected again and again), and the other sees the last state. Each commit parks a
@@ -1240,6 +1297,7 @@ static int afterfork(void) {
     bound_while_it_waits();
     dgram_connected_by_the_child();
     many_commits_keep_the_queue_short();
+    detach_wakes_a_receive_that_waits_for_a_name();
     remnant_of_a_message();
     partly_read_in_turn();
     two_readers_at_once();

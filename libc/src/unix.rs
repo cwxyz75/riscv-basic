@@ -759,6 +759,27 @@ fn state_of(ty: Ty, role: u8, local: Addr, peer: Option<Addr>, hs: &[u64]) -> Op
     })
 }
 
+/// How often a receive that waits for a name has come out of its wait (a test reads it: a detach must end the wait, so that the receive binds again).
+static NAME_WAKES: AtomicU64 = AtomicU64::new(0);
+
+/// The waits for a name that have ended (a test reads it).
+#[no_mangle]
+pub extern "C" fn __os_unix_name_wakes() -> core::ffi::c_ulong {
+    NAME_WAKES.load(Ordering::SeqCst) as core::ffi::c_ulong
+}
+
+/// Detach the description of `fd` from its record, as a service that failed a call does (a test makes it happen on demand). `0`, or `-1` for a descriptor that is not a Unix socket.
+#[no_mangle]
+pub extern "C" fn __os_unix_detach(fd: c_int) -> c_int {
+    match crate::fd::unix_of(fd) {
+        Some(u) => {
+            u.detach();
+            0
+        }
+        None => -1,
+    }
+}
+
 /// How many messages the queue of the record's channel `R` holds (a test reads it: the trim keeps it to the newest state and at most one older). `-1` for a descriptor that is not a
 /// Unix socket or whose description has no record.
 #[no_mangle]
@@ -2105,7 +2126,9 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
             if !u.state().is_unbound() {
                 continue;
             }
-            if let Err(e) = wait_items(&items, deadline, ms) {
+            let waited = wait_items(&items, deadline, ms);
+            NAME_WAKES.fetch_add(1, Ordering::SeqCst);
+            if let Err(e) = waited {
                 return failn(e);
             }
             continue;
