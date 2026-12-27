@@ -1109,7 +1109,14 @@ static void a_wait_does_not_share_a_port_with_poll(void) {
     CHECK(recv(s, b, sizeof b, 0) < 0 && errno == EAGAIN, "a receive that waits for a name times out");
     long took = elapsed_ms(&t0);
     unsigned long long used = calls_now() - c0;
-    CHECK(took >= 500 && used < 300, "and it slept (few system calls) while the registration stood");
+    int slept = took >= 500 && used < 300;
+    CHECK(slept, "and it slept (few system calls) while the registration stood");
+    if (!slept) { /* (the eventfd wait below has no deadline: on a port that spins it would not end) */
+        close(s);
+        close(p[0]);
+        close(p[1]);
+        return;
+    }
     /* an eventfd write that waits for room, drained later */
     int efd = eventfd(0, 0);
     unsigned long long full = 0xfffffffffffffffeULL, one = 1;
@@ -1201,10 +1208,10 @@ static void a_nested_wait_in_a_handler_does_not_take_the_outer_wait(void) {
     pid_t kid = fork();
     if (kid == 0) {
         struct pollfd none = {-1, 0, 0};
-        poll(&none, 0, 1800);
+        poll(&none, 0, 3000);
         _exit(read(efd, &v, sizeof v) == sizeof v ? 0 : 2);
     }
-    CHECK(kid > 0, "a child that reads it in 1.8 s");
+    CHECK(kid > 0, "a child that reads it in 3 s (the alarm is at 1 s)");
     int woke = 0;
     nested_runs = 0;
     nested_done = 0;
@@ -1251,7 +1258,8 @@ static void a_longjmp_out_of_a_name_wait_leaves_nothing_that_spins_a_poll(void) 
     sigemptyset(&unblock);
     sigaddset(&unblock, SIGALRM);
     sigprocmask(SIG_UNBLOCK, &unblock, NULL);
-    /* the wait's slot for the SHUT_RD level stays bound if the port was shared with `poll`: raise it now, and a `poll` that spins on a level that no registration owns shows it */
+    /* the wait's slot for the SHUT_RD level stays bound if the port was shared with `poll`: raise it now, and a `poll` that spins on a level that no registration owns shows it. (`poll`
+       also unbinds a stray slot key it finds, so this guards the two defences together: a mutation must take away both the sleep port and that unbind.) */
     CHECK(shutdown(s, SHUT_RD) == 0, "the socket's read side is shut (the level the left wait bound is up)");
     struct pollfd r = {p[0], POLLIN, 0};
     struct timeval t0;
@@ -1281,9 +1289,11 @@ static void fork_handler(int sig) {
     else forked_kid = k;
 }
 
-/* (e) With `SA_RESTART` a handler that forks leaves the receive to go on (or time out); without it both the parent's and the child's receive are EINTR, as on Linux. (On the code before the
-   sleep port this case failed by luck, by a bad handle in the child: the point here is that nothing is used after the fork.) */
-static void fork_from_a_handler_in_a_name_wait(int flags) {
+/* (e) A `fork` from a handler during a name wait. A socket with a receive timeout answers a handler with EINTR whatever `SA_RESTART` says (as on Linux): the parent's and the child's
+   receive are both EINTR, strictly (a child that went on waiting silently, or used the freed set, shows here). Without a timeout and with `SA_RESTART` the wait goes on: a helper
+   shuts the read side later (`shutdown` of the shared description), and both the parent's receive and the child's (on the set it made for itself) end with 0. (On the code before the sleep
+   port the first case failed by luck, by a bad handle in the child; the point is that nothing of the old set is used after the fork.) */
+static void fork_from_a_handler_in_a_name_wait(int flags, int timed) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = fork_handler;
@@ -1292,20 +1302,29 @@ static void fork_from_a_handler_in_a_name_wait(int flags) {
     in_child = 0;
     CHECK(sigaction(SIGALRM, &sa, NULL) == 0, "a handler that forks");
     int s = socket(AF_UNIX, SOCK_DGRAM, 0);
-    struct timeval tv = {3, 0};
-    CHECK(setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0, "a datagram socket, not bound, with a receive timeout");
+    struct timeval tv = {5, 0};
+    CHECK(!timed || setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0, "a datagram socket, not bound");
+    pid_t helper = -1;
+    if (!timed) {
+        CHECK(s >= 0 && shutdown(s, SHUT_WR) == 0 && (helper = fork()) >= 0, "a helper that will shut the read side");
+        if (helper == 0) {
+            struct pollfd none = {-1, 0, 0};
+            poll(&none, 0, 2500);
+            _exit(shutdown(s, SHUT_RD) == 0 ? 0 : 2);
+        }
+    }
     char b[2];
     alarm(1);
     errno = 0;
     long n = recv(s, b, sizeof b, 0);
     int e = errno;
-    if (flags & SA_RESTART) {
-        /* (a socket with a receive timeout answers EINTR to a handler, as on Linux, unless the handler took so long that the deadline passed: either ends the wait) */
-        if (in_child) _exit(n < 0 && (e == EAGAIN || e == EINTR) ? 0 : 3);
-        CHECK(n < 0 && (e == EAGAIN || e == EINTR), "the parent's wait ended (EINTR for the handler, or its timeout)");
-    } else {
+    if (timed) {
         if (in_child) _exit(n < 0 && e == EINTR ? 0 : 3);
         CHECK(n < 0 && e == EINTR, "the parent's wait is EINTR");
+    } else {
+        if (in_child) _exit(n == 0 ? 0 : 3);
+        CHECK(n == 0, "the parent's wait goes on past the handler and ends when the read side is shut");
+        CHECK(child_done(helper), "the helper ends well");
     }
     CHECK(forked_kid > 0 && child_done(forked_kid), "the child's wait ended too, as the parent's did");
     signal(SIGALRM, SIG_DFL);
@@ -1313,8 +1332,9 @@ static void fork_from_a_handler_in_a_name_wait(int flags) {
 }
 
 static void a_fork_from_a_handler_in_a_name_wait_is_safe(void) {
-    fork_from_a_handler_in_a_name_wait(SA_RESTART);
-    fork_from_a_handler_in_a_name_wait(0);
+    fork_from_a_handler_in_a_name_wait(SA_RESTART, 1);
+    fork_from_a_handler_in_a_name_wait(0, 1);
+    fork_from_a_handler_in_a_name_wait(SA_RESTART, 0);
 }
 
 static void waits_have_a_port_of_their_own(void) {

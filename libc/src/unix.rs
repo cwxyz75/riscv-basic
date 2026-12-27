@@ -920,7 +920,8 @@ pub extern "C" fn __os_unix_test_record(fd: c_int) -> c_int {
         u.rec_ver.store(1, Ordering::SeqCst);
         u.rec_serial.store(0, Ordering::SeqCst);
     }
-    // (a second call closes the server's end of the first record, which the description has let go)
+    // (a second call closes the server's end the first call kept: a description that still holds that first record (a second call on another descriptor) sees PEER_CLOSED on it; tests
+    // use one at a time)
     let old = TEST_SERVER.swap(c.a2 as u64, Ordering::SeqCst);
     if old != 0 {
         rt::sys::handle_close(old);

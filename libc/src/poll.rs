@@ -525,6 +525,10 @@ impl Set {
                     {
                         return Ok(());
                     }
+                    // (a packet that is not a slot's is not ours to take, and the deadline is the call's whatever else the port says)
+                    if deadline != NEVER && sys::clock_get() >= deadline {
+                        return Err(EAGAIN);
+                    }
                 }
                 Some(Status::TimedOut) => {
                     if deadline != NEVER && sys::clock_get() >= deadline {
@@ -837,25 +841,34 @@ impl Set {
 
     /// Wait until something is to be told, a handler has run (`EINTR`) or `deadline` passes (0: look once). `interest` is run before
     /// each look, after the signals' handlers (which may use this set themselves).
-    fn wait(
-        &self,
+    ///
+    /// Takes the set by pointer: a handler that forks leaves the **child** with the thread's set given up (`fork_child`), so no reference to it is held across `deliver`, and after a
+    /// handler has run (`EINTR`) nothing of it is used.
+    ///
+    /// # Safety
+    /// `this` is a set that is alive at the call.
+    unsafe fn wait(
+        this: *const Set,
         deadline: u64,
         max: usize,
         mut interest: impl FnMut(&Set) -> Result<(), c_int>,
     ) -> Result<Vec<(u64, i16)>, c_int> {
         loop {
-            self.bind_sources()?;
+            // SAFETY: alive here (see above); the reference ends before `deliver`.
+            unsafe { &*this }.bind_sources()?;
             if crate::sig::deliver().ran {
                 return Err(EINTR);
             }
-            interest(self)?;
+            // SAFETY: no handler ran, so no fork gave the set up.
+            let this = unsafe { &*this };
+            interest(this)?;
             let alarm = crate::sig::alarm_deadline();
             let until = if alarm != 0 {
                 deadline.min(alarm)
             } else {
                 deadline
             };
-            let (found, again) = self.collect(until, max)?;
+            let (found, again) = this.collect(until, max)?;
             if !found.is_empty()
                 || (!again
                     && (deadline == 0 || (deadline != NEVER && sys::clock_get() >= deadline)))
@@ -1233,15 +1246,19 @@ fn poll_list(list: &mut [PollFd], timeout_ms: c_int) -> Result<c_int, c_int> {
     let found = {
         let list = &mut *list;
         let uids = &mut uids;
-        set.wait(
-            if at_once > 0 { 0 } else { deadline },
-            usize::MAX,
-            move |set| {
-                let sorted = sort_out(list)?;
-                *uids = sorted.uids;
-                ask(set, &weak, &sorted.asks)
-            },
-        )?
+        // SAFETY: the thread's set, alive (`mine`).
+        unsafe {
+            Set::wait(
+                Arc::as_ptr(&set),
+                if at_once > 0 { 0 } else { deadline },
+                usize::MAX,
+                move |set| {
+                    let sorted = sort_out(list)?;
+                    *uids = sorted.uids;
+                    ask(set, &weak, &sorted.asks)
+                },
+            )?
+        }
     };
     let found: BTreeMap<u64, i16> = found.into_iter().collect();
     for (p, uid) in list.iter_mut().zip(uids) {
@@ -1565,7 +1582,15 @@ pub unsafe extern "C" fn epoll_wait(
         None => return fail(EBADF),
     };
     // (held for the call, as Linux holds the file: a `longjmp` out of a handler leaks this reference, and the set with it)
-    let found = set.wait(deadline_of(timeout_ms), maxevents as usize, |_| Ok(()));
+    // SAFETY: a counted reference, held for the call.
+    let found = unsafe {
+        Set::wait(
+            Arc::as_ptr(&set),
+            deadline_of(timeout_ms),
+            maxevents as usize,
+            |_| Ok(()),
+        )
+    };
     match found {
         Ok(found) => {
             for (i, &(data, told)) in found.iter().enumerate() {
