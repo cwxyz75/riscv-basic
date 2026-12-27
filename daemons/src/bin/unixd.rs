@@ -3,7 +3,7 @@
 //! reads no state: a state is a body of bytes and up to three handles that the library's `unix.rs` makes and reads back, and **the server keeps neither**: it parks each state as one
 //! message in the queue of the record's own channel `R` (the end every holder holds), and keeps a version, the claim and the line of claims.
 //!
-//! * **A record's life is its holders'.** `Make` answers one end `R` of a channel the server serves the other end of; every holder holds a handle to that one end (a `fork` clones
+//! * **A record's life is its holders'.** `Make` carries the server's end of a channel **the maker made** (the maker's job pays for both ends and for every message parked in `R`'s queue, whatever capacity a holder sets), and the maker's end is `R`; every holder holds a handle to that one end (a `fork` clones
 //!   it, a bundle carries a duplicate), so the kernel's count of holders is the record's: the server hears `PEER_CLOSED` when the last lets go and frees the record. The handles of the
 //!   state sit in `R`'s queue, so a description that is sent into a queue only it reaches is held by queue entries alone, and the kernel's collector frees it (INVARIANTS IF1).
 //! * **The server only writes `R`'s queue.** It holds the other end, so it cannot read what it parked and keeps nothing of it. A holder reads the state by peeking the queue
@@ -48,7 +48,7 @@ const ROOT: Limits = Limits {
 };
 
 /// What a record costs (its slot and its connection's state), charged as held bytes.
-const RECORD_COST: u32 = 256;
+const RECORD_COST: u32 = 128;
 
 /// The claims one record may have at once (held and waiting): the holders of one description are a few threads of a few processes. A hostile holder can make a record's other
 /// holders wait for its claim, and no more than this many connections of the maker's account.
@@ -146,7 +146,8 @@ impl Unixd {
             Some(Status::Ok) => Ok(()),
             // (every holder has let go: the record is on its way out)
             Some(Status::PeerClosed) => Err(pu::status::GONE),
-            // (the queue is full or the machine has no room: nothing was parked)
+            // (the queue is full, or the maker's job is at its quota: nothing was parked, and the one who pays is the maker's job, never the server's)
+            Some(Status::ShouldWait) | Some(Status::Quota) => Err(pu::status::QUOTA),
             _ => Err(pu::status::NO_MEMORY),
         }
     }
@@ -157,7 +158,9 @@ impl Unixd {
                 sys::handle_close(h);
             }
         };
-        if hs.len() != n {
+        // (the state's handles, and **the server's end of the record's channel, which the maker made**: the maker's job is charged for both ends and for every message parked, so
+        // a holder that sets the queue's capacity as large as it likes can fill only the quota of the job that made the record)
+        if hs.len() != n + 1 {
             close(hs);
             return self.refuse(rq, txid, pu::status::BAD_REQUEST);
         }
@@ -170,21 +173,13 @@ impl Unixd {
             close(hs);
             return self.refuse(rq, txid, pu::status::QUOTA);
         }
-        let c = sys::channel_create();
-        if c.status != 0 {
-            close(hs);
-            self.core.release_held(account, charged);
-            return self.refuse(rq, txid, pu::status::NO_MEMORY);
-        }
-        let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
+        let (state, mine) = (&hs[..n], hs[n]);
         // (a free slot, or a new one: room is made before the connection is, so that a refusal has nothing to undo)
         let id = match self.recs.iter().position(|s| s.rec.is_none()) {
             Some(i) => i,
             None => {
                 if self.recs.try_push(Slot { gen: 0, rec: None }).is_err() {
                     close(hs);
-                    sys::handle_close(mine);
-                    sys::handle_close(theirs);
                     self.core.release_held(account, charged);
                     return self.refuse(rq, txid, pu::status::NO_MEMORY);
                 }
@@ -199,8 +194,6 @@ impl Unixd {
             Ok(k) => k,
             Err(e) => {
                 close(hs);
-                sys::handle_close(mine);
-                sys::handle_close(theirs);
                 self.core.release_held(account, charged);
                 let st = match e {
                     svc::Refuse::Quota => pu::status::QUOTA,
@@ -210,9 +203,8 @@ impl Unixd {
             }
         };
         // (the first state is parked before the record exists: a refusal ends the connection, whose close finds no record of this generation)
-        if let Err(st) = self.park(key, 1, body, hs) {
-            close(hs);
-            sys::handle_close(theirs);
+        if let Err(st) = self.park(key, 1, body, state) {
+            close(state);
             self.core.release_held(account, charged);
             self.core.close_conn(key);
             return self.refuse(rq, txid, st);
@@ -230,17 +222,8 @@ impl Unixd {
                 claims: FVec::new(),
             }),
         };
-        let Ok(b) = pu::encode_ver(txid, 1) else {
-            // (the record's own end closing frees it: the caller is told)
-            sys::handle_close(theirs);
-            return self.refuse(rq, txid, pu::status::NO_MEMORY);
-        };
-        let mut out: FVec<u64> = FVec::new();
-        if out.try_push(theirs).is_err() {
-            sys::handle_close(theirs);
-            return self.refuse(rq, txid, pu::status::NO_MEMORY);
-        }
-        let _ = self.core.reply_handles(rq, b, out);
+        // (a failure here leaves a record whose maker was told no: its end of `R` closes with the maker's error path, and the record is freed with it)
+        self.answer_ver(rq, txid, id, gen);
     }
 
     fn claim(&mut self, rq: Req, txid: u32, hs: &[u64]) {
@@ -435,6 +418,14 @@ impl Service for Unixd {
             if self.core.add_conn(hs[0], account, Conn::Service).is_none() {
                 sys::handle_close(hs[0]);
                 self.core.reap_account(account);
+            }
+            return;
+        }
+        // (`R`'s queue carries the states and nothing else: an answer to a request that was written, not called, is written (rid 0), and on `R` it would be queued among the states, so
+        // a request that is not a call on a record connection is dropped, unanswered; any holder can write to `R`, and a violation would end the record for all the others)
+        if rq.rid == 0 && matches!(self.core.conn(key), Some(Conn::Record { .. })) {
+            for &h in hs {
+                sys::handle_close(h);
             }
             return;
         }

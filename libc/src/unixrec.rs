@@ -100,6 +100,8 @@ pub(crate) fn release_for_exec() {
 /// What a state reply holds.
 pub(crate) struct Fetched {
     pub ver: u64,
+    /// The serial of the message in `R`'s queue (the cursor of the next walk).
+    pub serial: u64,
     pub body: Vec<u8>,
     pub handles: Vec<u64>,
 }
@@ -160,94 +162,150 @@ fn call(ch: u64, req: &[u8], send: &[u64]) -> Result<(i32, Vec<u8>, Vec<u64>), E
     }
 }
 
-/// Give a description a record holding `body` and `handles` (duplicates of the description's own: the service keeps them). The result is `R`, the one handle every holder
-/// holds. On `Err` the handles are closed.
+/// Give a description a record holding `body` and `handles` (duplicates of the description's own: the service keeps them in `R`'s queue). **The caller makes the record's channel**
+/// and sends the service its one end after the state's handles, so that this process's job is charged for both ends and for every message parked (a holder can set the queue's
+/// capacity as large as it likes, and only the quota of the job that made the record is what it can fill). The result is `R`, the caller's end, the one handle every holder holds.
+/// On `Err` the handles are closed.
 pub(crate) fn make(body: &[u8], handles: &[u64]) -> Result<u64, Error> {
+    let close = |hs: &[u64]| {
+        for &h in hs {
+            sys::handle_close(h);
+        }
+    };
     let ch = match service() {
         Ok(c) => c,
         Err(e) => {
-            for &h in handles {
-                sys::handle_close(h);
-            }
+            close(handles);
             return Err(e);
         }
     };
     let Ok(req) = pu::encode_make(txid(), handles.len(), body) else {
-        for &h in handles {
-            sys::handle_close(h);
-        }
+        close(handles);
         return Err(Error::Errno(12));
     };
-    let (st, _, mut hs) = call(ch, &req, handles)?;
+    let c = sys::channel_create();
+    if c.status != 0 {
+        close(handles);
+        return Err(Error::Errno(12));
+    }
+    let (r, theirs) = (c.a1 as u64, c.a2 as u64);
+    let mut sent = [0u64; pu::MAX_HANDLES + 1];
+    let n = handles.len().min(pu::MAX_HANDLES);
+    sent[..n].copy_from_slice(&handles[..n]);
+    sent[n] = theirs;
+    let st = match call(ch, &req, &sent[..n + 1]) {
+        Ok((st, _, hs)) => {
+            close(&hs);
+            st
+        }
+        Err(e) => {
+            // (the handles went with the call, or were closed by it; the end that stayed is closed here)
+            sys::handle_close(r);
+            return Err(e);
+        }
+    };
     if st != pu::status::OK {
+        sys::handle_close(r);
         return Err(status_error(st));
     }
-    if hs.len() != 1 {
-        for &h in &hs {
-            sys::handle_close(h);
-        }
-        return Err(Error::Errno(5));
-    }
-    Ok(hs.remove(0))
+    Ok(r)
 }
+
+/// How many times a walk that ended on a message it could not use begins again before it is an error: a message whose handle vanished under a claimant's trim has a newer message
+/// behind it, which the next walk finds; a queue that stays unusable is not the server's.
+const WALKS: usize = 4;
 
 /// What the state of a record is as `R`'s queue shows it: the newest parked message, whole. **No call is made and nothing is taken out**: the walk peeks each message in turn (a
 /// duplicate of its handles, which the walk closes again for every message but the last) and goes on past the serial it saw. Messages are in version order (the server parks them
 /// one at a time), so the last is the last commit the server accepted; a commit parked after the walk passed it is a change the change bit tells of.
-pub(crate) fn fetch(r: u64) -> Result<Fetched, Error> {
-    let mut last: Option<Fetched> = None;
-    let mut from = 0u64;
-    loop {
-        let mut buf = [0u8; pu::PARKED_MAX];
-        let mut hs = [0u64; pu::MAX_HANDLES];
-        let ret = sys::channel_peek_dup_from(
-            r,
-            buf.as_mut_ptr(),
-            buf.len(),
-            hs.as_mut_ptr(),
-            hs.len(),
-            from,
-        );
-        match ret.status() {
-            Some(Status::Ok) => {}
-            // (the end of the walk, or an empty queue; PEER_CLOSED: the record service is gone and nothing is queued)
-            Some(Status::ShouldWait) => break,
-            Some(Status::PeerClosed) => {
-                if last.is_none() {
-                    return Err(Error::Unavailable);
+///
+/// `after` is the serial of the newest message the caller has seen (0: none): the walk begins above it, and `Ok(None)` says the queue has nothing newer (**one syscall and no handle
+/// made**, for a copy that is up to date).
+///
+/// A message that does not decode, or whose handle is gone (a claimant's trim took the message between the peek's pick of it and its duplicates: the kernel then answers 0 for the
+/// handle), is **skipped**: the duplicates that were made are closed and the walk goes on from the next serial. Only a bad *last* message is an error, and the walk begins again
+/// from the start of what it was asked ([`WALKS`] times). Messages are at most [`pu::PARKED_MAX`] bytes, far under a page, so a peek is one slice and is never overtaken (the kernel's
+/// restarts, whose exhaustion would answer SHOULD_WAIT as the end of a walk, cannot happen).
+pub(crate) fn fetch_after(r: u64, after: u64) -> Result<Option<Fetched>, Error> {
+    for _ in 0..WALKS {
+        let mut last: Option<Fetched> = None;
+        let mut bad_last = false;
+        let mut from = after.wrapping_add(u64::from(after != 0));
+        loop {
+            let mut buf = [0u8; pu::PARKED_MAX];
+            let mut hs = [0u64; pu::MAX_HANDLES];
+            let ret = sys::channel_peek_dup_from(
+                r,
+                buf.as_mut_ptr(),
+                buf.len(),
+                hs.as_mut_ptr(),
+                hs.len(),
+                from,
+            );
+            match ret.status() {
+                Some(Status::Ok) => {}
+                // (the end of the walk, or an empty queue; PEER_CLOSED: the record service is gone and nothing is queued)
+                Some(Status::ShouldWait) => break,
+                Some(Status::PeerClosed) => {
+                    if last.is_none() {
+                        return Err(Error::Unavailable);
+                    }
+                    break;
                 }
-                break;
+                _ => {
+                    if let Some(l) = last {
+                        close_all(&l.handles);
+                    }
+                    return Err(kernel_error(ret.status));
+                }
             }
-            _ => {
-                if let Some(l) = last {
-                    close_all(&l.handles);
+            let n = ret.a1.min(buf.len());
+            let nh = ret.a2 & 0xff;
+            let serial = (ret.a2 >> rt::abi::channel_read_flags::TOKEN_SHIFT) as u64;
+            from = serial.wrapping_add(1);
+            let got = &hs[..nh.min(hs.len())];
+            let msg = pu::decode_parked(&buf[..n])
+                .filter(|_| ret.a1 <= buf.len() && nh <= hs.len() && !got.contains(&0));
+            let Some((ver, body)) = msg else {
+                // (not a message that can be used now: whatever was duplicated is closed, and the walk goes on)
+                for &h in got {
+                    if h != 0 {
+                        sys::handle_close(h);
+                    }
                 }
-                return Err(kernel_error(ret.status));
+                bad_last = true;
+                continue;
+            };
+            bad_last = false;
+            if let Some(prev) = last.replace(Fetched {
+                ver,
+                serial,
+                body: body.to_vec(),
+                handles: got.to_vec(),
+            }) {
+                close_all(&prev.handles);
             }
         }
-        let n = ret.a1.min(buf.len());
-        let nh = ret.a2 & 0xff;
-        from = ((ret.a2 >> rt::abi::channel_read_flags::TOKEN_SHIFT) as u64).wrapping_add(1);
-        let got = &hs[..nh.min(hs.len())];
-        let msg = pu::decode_parked(&buf[..n])
-            .filter(|_| ret.a1 <= buf.len() && nh <= hs.len() && !got.contains(&0));
-        let Some((ver, body)) = msg else {
-            // (not a message the server parked, or a handle that cannot be duplicated: nothing here makes anything of it)
-            close_all(got);
-            if let Some(l) = last {
-                close_all(&l.handles);
-            }
-            return Err(Error::Errno(5));
-        };
-        if let Some(prev) = last.replace(Fetched {
-            ver,
-            body: body.to_vec(),
-            handles: got.to_vec(),
-        }) {
-            close_all(&prev.handles);
+        if !bad_last {
+            return Ok(last).and_then(|l| {
+                // (a walk from a cursor that finds nothing: nothing newer; a walk from the start that finds nothing is an unusable queue)
+                if l.is_none() && after == 0 {
+                    Err(Error::Errno(5))
+                } else {
+                    Ok(l)
+                }
+            });
+        }
+        if let Some(l) = last {
+            close_all(&l.handles);
         }
     }
-    last.ok_or(Error::Errno(5))
+    Err(Error::Errno(5))
+}
+
+/// The whole queue's newest state (a walk from the start).
+pub(crate) fn fetch(r: u64) -> Result<Fetched, Error> {
+    fetch_after(r, 0).and_then(|f| f.ok_or(Error::Errno(5)))
 }
 
 fn close_all(hs: &[u64]) {
@@ -360,8 +418,9 @@ pub(crate) fn claim(r: u64) -> Result<Claim, Error> {
         end(mine);
         return Err(status_error(st));
     };
+    // (from here the claim is **granted**: it is given back with a `Release`, as a dropped claim does, so that a clone of `T` a `fork` made does not keep the record claimed)
     let Some(ver) = ver else {
-        end(mine);
+        give_back(mine);
         return Err(Error::Errno(5));
     };
     trim(r, ver);
@@ -374,14 +433,22 @@ pub(crate) fn claim(r: u64) -> Result<Claim, Error> {
         }),
         Ok(fetched) => {
             close_all(&fetched.handles);
-            end(mine);
+            give_back(mine);
             Err(Error::Errno(5))
         }
         Err(e) => {
-            end(mine);
+            give_back(mine);
             Err(e)
         }
     }
+}
+
+/// End a granted claim that is not committed: a `Release` on `T`, then the end is forgotten and closed.
+fn give_back(t: u64) {
+    if let Ok(req) = pu::encode_release(txid()) {
+        let _ = call(t, &req, &[]);
+    }
+    end(t);
 }
 
 impl Claim {
@@ -404,14 +471,10 @@ impl Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        unregister(self.t);
-        if !self.done {
-            // (a clone of `T` in a `fork` child would keep the claim: it is ended by a request, and by the close for a holder that dies. A failure is the server's end)
-            if let Ok(req) = pu::encode_release(txid()) {
-                let _ = call(self.t, &req, &[]);
-            }
+        if self.done {
+            end(self.t);
+        } else {
+            give_back(self.t);
         }
-        // (the server hears the end of the channel and passes the record to the next claim)
-        sys::handle_close(self.t);
     }
 }

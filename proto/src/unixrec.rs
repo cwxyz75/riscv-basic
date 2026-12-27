@@ -8,8 +8,9 @@
 //! queue only it reaches is held by queue entries alone, and the kernel's collector frees it (INVARIANTS IF1); when `R` closes the server hears `PEER_CLOSED` and drops its slot.
 //! The server keeps the version, the claim and the line of waiting claims, and nothing else.
 //!
-//! **Three kinds of connection.** The *service* connection is what the registry's `Open` of `unix` gives. `Make` on it makes a record and answers one end of a new channel,
-//! the *record* connection `R`: **every holder holds a handle to that one end** (a `fork` clones the handle, a bundle or a message carries a duplicate), so the kernel
+//! **Three kinds of connection.** The *service* connection is what the registry's `Open` of `unix` gives. `Make` on it makes a record: **the maker makes a channel** and sends the server's end after the state's handles, keeping the other
+//! end as `R`, the *record* connection (the maker's job pays for both ends and for every message parked, whatever queue capacity a holder sets: a holder that never trims fills the
+//! maker's quota and gets `QUOTA`, and no one else's): **every holder holds a handle to that one end** (a `fork` clones the handle, a bundle or a message carries a duplicate), so the kernel
 //! counts the holders. `Claim` on `R` carries one end `T` of a channel the caller made: the server serves the other end, and the caller **holds the record's exclusive claim**
 //! until it sends `Commit` on `T` (the new state; the claim ends with it) or `Release`, or closes `T` (a caller that dies releases it, nothing changes). A `Claim` that finds the
 //! record claimed is answered when the claim ends, not before: the wait is the server's, ended by the claim's end and nothing else.
@@ -35,7 +36,7 @@ use crate::{new_buf, rd_u16, rd_u32, rd_u64, Enc};
 use falloc::{FVec, NoMemory};
 
 pub mod op {
-    /// On the service connection: make a record from the body and the handles (`arg` is their number); answers `R` as the one handle. The state is parked in `R`'s queue as version 1.
+    /// On the service connection: make a record from the body and the state's handles (`arg` is their number), **and one more handle after them: the server's end of the channel the maker made**. Answers version 1 (the maker's own end is `R`). The state is parked in `R`'s queue as version 1.
     pub const MAKE: u16 = 1;
     /// (2 was `Get`: a read is a peek of `R`'s queue, no call; the number is not reused.)
     /// On `R`: one handle, the end `T` of a channel of the caller's. Answers the record's version once the claim is the caller's.
@@ -58,7 +59,7 @@ pub const CHANGED_B: u32 = 1 << 25;
 pub mod status {
     pub const OK: i32 = 0;
     pub const BAD_REQUEST: i32 = 1;
-    /// A `Commit` or a `Get` on a connection that is not of that kind, or a claim that is not the record's now.
+    /// A `Commit` on a connection that is not of that kind, or a claim that is not the record's now.
     pub const NOT_YOURS: i32 = 2;
     /// The server's heap could not hold the request (the server keeps running).
     pub const NO_MEMORY: i32 = 3;

@@ -1,233 +1,372 @@
-//! OQ7 (OD465, OD467; audit findings 1 and 2): the commit and repair order of `unixd`'s record, as a model checked over every interleaving of a few committers, each killed at
-//! every step it can be killed at.
+//! OQ7 (OD465, OD467; audit findings 1 and 2; Fable's review of #1537): the commit, trim and read order of `unixd`'s record, as a model whose actors take **one step at a time** in every
+//! order: the claimants (granted in turn, each killed before any one of its steps), a reader that walks `R`'s queue with a serial cursor in separate calls (a select, then the duplicate of
+//! its handle, which a trim may have taken meanwhile: the kernel then answers 0 for the handle), and a watcher that reads the change bit, binds the one that is down and looks at the
+//! state. The state graph is explored exhaustively (visited states are not repeated).
 //!
-//! The model is the protocol of `proto::unixrec`: the server **parks** a commit's message at the back of `R`'s queue, raises its version and flips the change bit as one act (it
-//! never reads the queue); a claimant, once granted at the server's version `V`, **trims** (takes messages off the front one at a time, with the rule `trim_takes`), then commits; a holder
-//! killed before a step does not make it, and the claim passes to the next. A reader peeks the queue and takes the **last** message, which is a whole state (`ver`, body and handle of one
-//! commit).
+//! The protocol is `proto::unixrec`'s: the **server's commit is one act** (park the message behind the old one, raise the version, flip the change bit); a claimant trims (look at the
+//! front, take it if `trim_takes`) and then commits; a message taken closes its handle; the reader takes the **last** message it can use, **skips** a message whose handle is gone, and
+//! walks again when it found none.
 //!
-//! Checked after every step: the queue's versions rise and its last is the server's version (the newest state is never taken out and never hidden), a reader gets that state whole (its
-//! body and its handle are the version's own), the queue never holds more than two messages when a claim is granted, and the change bit has flipped exactly as often as the server
-//! committed (a killed committer cannot lose a flip: it is the server's). Negative controls: a trim that takes the claim's own version, a reader that takes the front message, and a
-//! reader that pairs the server's version with the front message's handle each fail somewhere.
+//! Checked at every state: the queue's versions rise and its last is the server's version (the newest state is never taken out), and at the end of every run: the reader returned a
+//! state no older than the server's version when it began and never failed, and a watcher that looked before a commit was woken by a bit that rose after it bound. One negative control
+//! for each property: a trim that takes the claim's own version, a reader that does not skip a gone handle, a reader of the front message, and a flip that is the holder's step.
 use proto::unixrec::trim_takes;
+use std::collections::HashSet;
 
-/// One parked message: the state of a commit, whole.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Msg {
-    ver: u64,
-    body: u64,
-    handle: u64,
-}
-
-#[derive(Clone, Debug)]
-struct World {
-    ver: u64,
-    queue: Vec<Msg>,
-    /// Commits the server accepted, and bit flips it made.
-    commits: u64,
-    flips: u64,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flip {
+    /// The flip is the server's, in the commit.
+    Server,
+    /// The flip is a step of the committing holder, after its commit (the design of the first draft: a holder killed between the two loses it).
+    Holder,
 }
 
 #[derive(Clone, Copy)]
-struct Rules {
-    /// The trim rule: whether the front message (its version) is taken at a claim granted at the second.
+struct Cfg {
     trim: fn(u64, u64) -> bool,
+    skip_gone: bool,
+    reader_front: bool,
+    flip: Flip,
 }
 
-fn wrong_trim(front: u64, claim: u64) -> bool {
-    front <= claim
+const GOOD: Cfg = Cfg {
+    trim: trim_takes,
+    skip_gone: true,
+    reader_front: false,
+    flip: Flip::Server,
+};
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Msg {
+    serial: u64,
+    ver: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct World {
+    ver: u64,
+    next_serial: u64,
+    bit_a: bool,
+    queue: Vec<Msg>,
 }
 
 impl World {
-    fn new() -> World {
-        let m = Msg {
+    fn new(leftover: bool) -> World {
+        let mut w = World {
             ver: 1,
-            body: 1,
-            handle: 1,
+            next_serial: 1,
+            bit_a: false,
+            queue: vec![],
         };
-        World {
-            ver: 1,
-            queue: vec![m],
-            commits: 0,
-            flips: 0,
+        w.park();
+        if leftover {
+            w.park();
         }
+        w
     }
-
-    /// The server's commit: park, raise, flip: one act.
-    fn commit(&mut self) {
-        self.ver += 1;
+    fn park(&mut self) {
+        // (the first message is version 1; a commit raises the version)
+        if self.next_serial > 1 {
+            self.ver += 1;
+        }
         self.queue.push(Msg {
+            serial: self.next_serial,
             ver: self.ver,
-            body: self.ver,
-            handle: self.ver,
         });
-        self.commits += 1;
-        self.flips += 1;
+        self.next_serial += 1;
     }
 }
 
-/// What a reader makes of the queue: the last message.
-fn read_last(w: &World) -> Msg {
-    *w.queue.last().unwrap()
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Cl {
+    Start,
+    Look(u64),
+    Take(u64),
+    Commit,
+    Flip,
+    Done,
 }
 
-/// A reader that takes the front message (the older state, after a committer died with the old one still queued).
-fn read_front(w: &World) -> Msg {
-    w.queue[0]
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Rd {
+    Begin,
+    Select { from: u64 },
+    Dup { serial: u64, ver: u64 },
+    Done,
 }
 
-/// A reader that asks the server for the version and takes the handle from the front message (the two places OD467 (a) closed): body of one version, handle of another.
-fn read_two_places(w: &World) -> Msg {
-    Msg {
-        ver: w.ver,
-        body: w.ver,
-        handle: w.queue[0].handle,
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct State {
+    w: World,
+    cur: usize,
+    cl: Cl,
+    steps: usize,
+    kills: [usize; 2],
+    rd: Rd,
+    start_ver: u64,
+    last: Option<u64>,
+    from: u64,
+    attempts: u32,
+    result: Option<Result<u64, String>>,
+    // the watcher: 0 not begun, 1 bound, 2 looked
+    wt: u8,
+    bound_a: bool,
+    seen: u64,
+    woken: bool,
+}
+
+fn toggle(s: &mut State) {
+    s.w.bit_a = !s.w.bit_a;
+    if s.wt >= 1 && s.w.bit_a == s.bound_a {
+        s.woken = true;
     }
 }
 
-/// The invariants that hold at every instant. `Err` names the one that does not.
-fn check(w: &World, reader: fn(&World) -> Msg) -> Result<(), String> {
-    if !w.queue.windows(2).all(|p| p[0].ver < p[1].ver) {
-        return Err(format!("versions do not rise: {:?}", w.queue));
+fn step_claimant(s: &mut State, c: Cfg) {
+    if s.cl != Cl::Start && s.cl != Cl::Done {
+        // (killed before this step?)
+        if s.steps == s.kills[s.cur] {
+            s.cl = Cl::Done;
+        }
     }
-    if w.queue.last().map(|m| m.ver) != Some(w.ver) {
+    match s.cl.clone() {
+        Cl::Start => s.cl = Cl::Look(s.w.ver),
+        Cl::Look(v) => {
+            s.steps += 1;
+            s.cl = match s.w.queue.first() {
+                Some(m) if (c.trim)(m.ver, v) => Cl::Take(v),
+                _ => Cl::Commit,
+            };
+        }
+        Cl::Take(v) => {
+            s.steps += 1;
+            s.w.queue.remove(0);
+            s.cl = Cl::Look(v);
+        }
+        Cl::Commit => {
+            s.steps += 1;
+            s.w.park();
+            if c.flip == Flip::Server {
+                toggle(s);
+                s.cl = Cl::Done;
+            } else {
+                s.cl = Cl::Flip;
+            }
+        }
+        Cl::Flip => {
+            s.steps += 1;
+            toggle(s);
+            s.cl = Cl::Done;
+        }
+        Cl::Done => {
+            s.cur += 1;
+            s.cl = Cl::Start;
+            s.steps = 0;
+        }
+    }
+}
+
+fn step_reader(s: &mut State, c: Cfg) {
+    match s.rd.clone() {
+        Rd::Begin => {
+            if s.attempts == 0 {
+                s.start_ver = s.w.ver;
+            }
+            s.attempts += 1;
+            s.last = None;
+            s.rd = Rd::Select { from: 0 };
+        }
+        Rd::Select { from } => match s.w.queue.iter().find(|m| m.serial >= from) {
+            Some(m) => {
+                s.rd = Rd::Dup {
+                    serial: m.serial,
+                    ver: m.ver,
+                }
+            }
+            None => match s.last {
+                Some(v) => {
+                    s.result = Some(Ok(v));
+                    s.rd = Rd::Done;
+                }
+                None if s.attempts < 3 => s.rd = Rd::Begin,
+                None => {
+                    s.result = Some(Err("no usable message".into()));
+                    s.rd = Rd::Done;
+                }
+            },
+        },
+        Rd::Dup { serial, ver } => {
+            // (the message may have been taken since the select: its handle is gone)
+            let there = s.w.queue.iter().any(|m| m.serial == serial);
+            if !there && !c.skip_gone {
+                s.result = Some(Err(format!(
+                    "a gone handle of version {ver} ended the walk"
+                )));
+                s.rd = Rd::Done;
+            } else {
+                if there {
+                    s.last = Some(ver);
+                    if c.reader_front {
+                        s.result = Some(Ok(ver));
+                        s.rd = Rd::Done;
+                        return;
+                    }
+                }
+                s.rd = Rd::Select { from: serial + 1 };
+            }
+        }
+        Rd::Done => {}
+    }
+}
+
+fn step_watcher(s: &mut State) {
+    if s.wt == 0 {
+        s.bound_a = s.w.bit_a; // (the bit that is down: if A is up it binds B)
+        s.bound_a = !s.bound_a;
+        s.wt = 1;
+    } else {
+        s.seen = s.w.ver;
+        s.wt = 2;
+    }
+}
+
+fn check(s: &State) -> Result<(), String> {
+    if !s
+        .w
+        .queue
+        .windows(2)
+        .all(|p| p[0].ver < p[1].ver && p[0].serial < p[1].serial)
+    {
+        return Err("the queue does not rise".into());
+    }
+    if s.w.queue.last().map(|m| m.ver) != Some(s.w.ver) {
         return Err(format!(
-            "the newest state is not last (server at {}): {:?}",
-            w.ver, w.queue
+            "the newest state (version {}) is not last",
+            s.w.ver
         ));
-    }
-    let m = reader(w);
-    if m.ver != w.ver || m.body != m.ver || m.handle != m.ver {
-        return Err(format!(
-            "a reader got {m:?}, not the whole state of version {}",
-            w.ver
-        ));
-    }
-    if w.flips != w.commits {
-        return Err(format!("{} flips for {} commits", w.flips, w.commits));
     }
     Ok(())
 }
 
-/// Run `actors` claimants in turn, the i-th killed before its step `kills[i]` (a step is one take of the trim, then the commit; `usize::MAX`: never killed), checking after every
-/// step. `Err` is the first violation.
-fn run(rules: Rules, reader: fn(&World) -> Msg, kills: &[usize]) -> Result<(), String> {
-    let mut w = World::new();
-    check(&w, reader)?;
-    for (i, &kill) in kills.iter().enumerate() {
-        let granted_at = w.ver;
-        let mut step = 0;
-        // the trim
-        while !w.queue.is_empty() && (rules.trim)(w.queue[0].ver, granted_at) {
-            if step == kill {
-                break;
+/// Explore every order of the actors' steps: the states reached, or the first violation.
+fn explore(c: Cfg, leftover: bool, kills: [usize; 2]) -> Result<usize, String> {
+    let init = State {
+        w: World::new(leftover),
+        cur: 0,
+        cl: Cl::Start,
+        steps: 0,
+        kills,
+        rd: Rd::Begin,
+        start_ver: 0,
+        last: None,
+        from: 0,
+        attempts: 0,
+        result: None,
+        wt: 0,
+        bound_a: false,
+        seen: 0,
+        woken: false,
+    };
+    let mut seen: HashSet<State> = HashSet::new();
+    let mut stack = vec![init];
+    while let Some(s) = stack.pop() {
+        if !seen.insert(s.clone()) {
+            continue;
+        }
+        check(&s)?;
+        let mut any = false;
+        if s.cur < 2 {
+            let mut n = s.clone();
+            step_claimant(&mut n, c);
+            stack.push(n);
+            any = true;
+        }
+        if s.rd != Rd::Done {
+            let mut n = s.clone();
+            step_reader(&mut n, c);
+            stack.push(n);
+            any = true;
+        }
+        if s.wt < 2 {
+            let mut n = s.clone();
+            step_watcher(&mut n);
+            stack.push(n);
+            any = true;
+        }
+        if !any {
+            match &s.result {
+                Some(Ok(v)) if *v >= s.start_ver => {}
+                other => {
+                    return Err(format!(
+                        "the reader got {other:?} (it began at version {})",
+                        s.start_ver
+                    ))
+                }
             }
-            w.queue.remove(0);
-            step += 1;
-            check(&w, reader).map_err(|e| format!("actor {i} after trim step {step}: {e}"))?;
-        }
-        if step == kill {
-            continue; // killed in the trim
-        }
-        if w.queue.len() > 2 {
-            return Err(format!("actor {i}: a trim left {} messages", w.queue.len()));
-        }
-        // the commit (the last step)
-        w.commit();
-        check(&w, reader).map_err(|e| format!("actor {i} after its commit: {e}"))?;
-    }
-    Ok(())
-}
-
-/// Every choice of kill points for `n` actors, from 0 (killed before its first step) to `max` steps and one that is never killed.
-fn all_kills(n: usize, max: usize) -> Vec<Vec<usize>> {
-    let mut out = vec![vec![]];
-    for _ in 0..n {
-        let mut next = Vec::new();
-        for k in &out {
-            for at in (0..=max).chain([usize::MAX]) {
-                let mut v = k.clone();
-                v.push(at);
-                next.push(v);
+            if s.w.ver > s.seen && !s.woken {
+                return Err(format!(
+                    "a watcher that looked at version {} was not woken by the commit to {}",
+                    s.seen, s.w.ver
+                ));
             }
         }
-        out = next;
     }
-    out
+    Ok(seen.len())
 }
 
-const RULES: Rules = Rules { trim: trim_takes };
-
-#[test]
-fn the_newest_state_is_always_last_and_whole_whoever_is_killed_when() {
-    let mut runs = 0;
-    for kills in all_kills(5, 3) {
-        run(RULES, read_last, &kills).unwrap_or_else(|e| panic!("{kills:?}: {e}"));
-        runs += 1;
+fn all(c: Cfg) -> Result<usize, String> {
+    let mut total = 0;
+    for leftover in [false, true] {
+        for k0 in [0, 1, 2, 3, usize::MAX] {
+            for k1 in [0, 1, 2, 3, usize::MAX] {
+                total += explore(c, leftover, [k0, k1])
+                    .map_err(|e| format!("leftover {leftover}, kills {k0}/{k1}: {e}"))?;
+            }
+        }
     }
-    assert_eq!(runs, 5usize.pow(5));
+    Ok(total)
 }
 
-/// A committer killed after `Commit` (its next step would have been nothing) leaves old and new queued; the next claim's trim takes the old out and the queue is the newest alone.
 #[test]
-fn a_dead_committers_leftover_is_taken_out_by_the_next_claim() {
-    let mut w = World::new();
-    w.commit(); // (killed after: nothing else of its)
-    assert_eq!(w.queue.len(), 2);
-    assert_eq!(read_last(&w).ver, 2);
-    let granted_at = w.ver;
-    while (RULES.trim)(w.queue[0].ver, granted_at) {
-        w.queue.remove(0);
-    }
-    assert_eq!(w.queue, vec![read_last(&w)]);
-    assert_eq!(w.queue[0].ver, 2);
+fn every_order_of_claimants_a_reader_and_a_watcher_keeps_the_newest_state_whole_and_heard() {
+    let n = all(GOOD).unwrap_or_else(|e| panic!("{e}"));
+    assert!(n > 5000, "the exploration reached {n} states");
 }
 
-/// Negative control: a trim that takes the claim's own version (`<=`) empties the queue of the newest state: some interleaving fails.
 #[test]
-fn control_a_trim_that_takes_the_claims_own_version_loses_the_state() {
-    let bad = Rules { trim: wrong_trim };
-    let failed = all_kills(3, 3)
-        .iter()
-        .any(|k| run(bad, read_last, k).is_err());
-    assert!(
-        failed,
-        "the check must see a trim that takes the newest state"
-    );
+fn control_a_trim_that_takes_the_claims_own_version_loses_the_newest_state() {
+    let bad = Cfg {
+        trim: |front, claim| front <= claim,
+        ..GOOD
+    };
+    assert!(all(bad).is_err());
 }
 
-/// Negative control: a reader that takes the front message reads the older state when a committer died after its commit (the stale read of the audit's finding 2).
 #[test]
-fn control_a_reader_of_the_front_message_sees_the_older_state() {
-    let failed = all_kills(3, 3)
-        .iter()
-        .any(|k| run(RULES, read_front, k).is_err());
-    assert!(
-        failed,
-        "the check must see a front reader read an older state"
-    );
+fn control_a_reader_that_does_not_skip_a_gone_handle_fails() {
+    let bad = Cfg {
+        skip_gone: false,
+        ..GOOD
+    };
+    let e = all(bad).unwrap_err();
+    assert!(e.contains("gone handle"), "{e}");
 }
 
-/// Negative control: a reader that pairs the server's version with the front message's handle (two places, OD467 (a)) tears.
 #[test]
-fn control_a_reader_of_two_places_pairs_a_body_with_another_versions_handle() {
-    let failed = all_kills(3, 3)
-        .iter()
-        .any(|k| run(RULES, read_two_places, k).is_err());
-    assert!(failed, "the check must see a torn read");
+fn control_a_reader_of_the_front_message_reads_an_older_state() {
+    let bad = Cfg {
+        reader_front: true,
+        ..GOOD
+    };
+    assert!(all(bad).is_err());
 }
 
-/// Negative control: a flip that is the holder's step (made after the commit, lost when it is killed) is a flip fewer than commits.
 #[test]
-fn control_a_flip_that_is_the_holders_is_lost_with_it() {
-    let mut w = World::new();
-    w.ver += 1;
-    w.queue.push(Msg {
-        ver: 2,
-        body: 2,
-        handle: 2,
-    });
-    w.commits += 1; // the commit, and the holder is killed before its flip
-    assert!(check(&w, read_last).is_err());
+fn control_a_flip_that_is_the_holders_step_leaves_a_watcher_asleep() {
+    let bad = Cfg {
+        flip: Flip::Holder,
+        ..GOOD
+    };
+    let e = all(bad).unwrap_err();
+    assert!(e.contains("not woken"), "{e}");
 }

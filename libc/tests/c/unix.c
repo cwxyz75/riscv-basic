@@ -782,6 +782,15 @@ static int fouraccept(void) {
 
 /* `ctest unix afterfork` (D31, D33): what one holder of a description does after `fork` is seen by the other. The description is the one open file description both processes hold, as on Linux
  * (the host's program is checked against a Linux host). Every wait is bounded, so that a failure is a failed check. */
+#ifdef STANDALONE
+static long __os_unix_record_queue(int fd) {
+    (void)fd;
+    return 0; /* (the host has no record) */
+}
+#else
+long __os_unix_record_queue(int fd); /* (the messages the description's record channel holds: -1 for none) */
+#endif
+
 static int child_done(pid_t kid) {
     int st = 0;
     int ok = waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 0;
@@ -908,6 +917,36 @@ static void dgram_connected_by_the_child(void) {
     close(s);
     close(r);
     unlink_leaf("u_af5.sock");
+}
+
+/* OQ7: a few hundred commits of one shared description by one holder (a datagram socket both hold, connected again and again), and the other sees the last state. Each commit parks a
+   message in the record's channel and the next claim takes the older out, so the queue holds at most the newest state and one before it, however many commits there were. */
+static void many_commits_keep_the_queue_short(void) {
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0), a = socket(AF_UNIX, SOCK_DGRAM, 0), b = socket(AF_UNIX, SOCK_DGRAM, 0), up[2];
+    CHECK(bind_path(a, "u_af7a.sock") == 0 && bind_path(b, "u_af7b.sock") == 0 && pipe(up) == 0, "two receivers, and a datagram socket");
+    pid_t kid = fork();
+    if (kid == 0) {
+        for (int i = 0; i < 300; i++) {
+            if (connect_path(s, i % 2 ? "u_af7b.sock" : "u_af7a.sock") != 0) _exit(2);
+            if (__os_unix_record_queue(s) > 2) _exit(3);
+        }
+        _exit(write(up[1], "c", 1) == 1 ? 0 : 4);
+    }
+    CHECK(told(up[0], 'c'), "a child connects the socket three hundred times");
+    CHECK(child_done(kid), "and the queue of the record never held more than two states");
+    struct sockaddr_un want, got;
+    socklen_t wn = path_addr(&want, "u_af7b.sock"), gn = sizeof got;
+    CHECK(getpeername(s, (struct sockaddr *)&got, &gn) == 0 && gn == wn && memcmp(&got, &want, wn) == 0, "the other holder sees the last peer");
+    CHECK(__os_unix_record_queue(s) <= 2, "and the queue is short in the parent");
+    char x[4];
+    CHECK(send(s, "yy", 2, 0) == 2 && ready(b) && recv(b, x, sizeof x, 0) == 2, "a send with no address goes to it");
+    close(s);
+    close(a);
+    close(b);
+    unlink_leaf("u_af7a.sock");
+    unlink_leaf("u_af7b.sock");
+    close(up[0]);
+    close(up[1]);
 }
 
 /* A read that took part of a message with a descriptor leaves the rest in the side channel's queue, for every holder (D33): the parent takes 3 of 6 bytes and the descriptor, and the child reads the other 3. */
@@ -1201,6 +1240,7 @@ static int afterfork(void) {
     shut_by_the_child();
     bound_while_it_waits();
     dgram_connected_by_the_child();
+    many_commits_keep_the_queue_short();
     remnant_of_a_message();
     partly_read_in_turn();
     two_readers_at_once();

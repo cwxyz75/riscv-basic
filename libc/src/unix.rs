@@ -152,6 +152,8 @@ pub struct UnixObj {
     /// The record's handle after a detach: not closed until the description goes (a thread that loaded the number may be using it).
     rec_old: AtomicU64,
     rec_ver: AtomicU64,
+    /// The serial, in the queue of `R`, of the newest message this copy has looked at: the next look begins above it (one syscall when nothing was parked since).
+    rec_serial: AtomicU64,
 }
 
 impl UnixObj {
@@ -172,6 +174,7 @@ impl UnixObj {
             rec: AtomicU64::new(0),
             rec_old: AtomicU64::new(0),
             rec_ver: AtomicU64::new(0),
+            rec_serial: AtomicU64::new(0),
             st: Mutex::new(Inner {
                 state,
                 owned,
@@ -248,8 +251,9 @@ impl UnixObj {
         let had = self.rec.load(Ordering::SeqCst) != 0;
         self.give_record()?;
         if !had && self.rec.load(Ordering::SeqCst) != 0 {
-            // (a poll or a receive that is waiting for a change began before the record was made, so it is bound to nothing of it: it is told to look again, and binds `R`)
-            self.flags.ring_bound();
+            // (a poll or a receive that is waiting for a change began before the record was made, so it is bound to nothing of it: it is told to look again, and binds `R`. The
+            // "bound" bit is a bind's alone, a latch: this is the "moved" flip, which no earlier one has used up)
+            self.flags.ring_moved();
             self.changed();
         }
         Ok(())
@@ -380,7 +384,9 @@ impl UnixObj {
     fn refresh(&self) {
         let r = self.rec.load(Ordering::SeqCst);
         // (the state is read from the queue of `R`, with no call to the service; a service that is gone leaves the copy as it is: nothing is invented)
-        if let Ok(f) = unixrec::fetch(r) {
+        // (from the serial of the newest message this copy has seen: nothing parked since is `None`, and costs one call that makes no handle)
+        if let Ok(Some(f)) = unixrec::fetch_after(r, self.rec_serial.load(Ordering::SeqCst)) {
+            self.rec_serial.fetch_max(f.serial, Ordering::SeqCst);
             if f.ver > self.rec_ver.load(Ordering::SeqCst) {
                 self.install(f);
             } else {
@@ -540,6 +546,7 @@ impl UnixObj {
             Ok(r) => {
                 self.rec.store(r, Ordering::SeqCst);
                 self.rec_ver.store(1, Ordering::SeqCst);
+                self.rec_serial.store(0, Ordering::SeqCst);
                 Ok(())
             }
             Err(e) if e == UNAVAILABLE => Ok(()),
@@ -606,11 +613,13 @@ impl UnixObj {
             &mut c.fetched,
             unixrec::Fetched {
                 ver: 0,
+                serial: 0,
                 body: Vec::new(),
                 handles: Vec::new(),
             },
         );
         let base = unixshim::record::decode(&f.body);
+        self.rec_serial.fetch_max(f.serial, Ordering::SeqCst);
         if f.ver > self.rec_ver.load(Ordering::SeqCst) {
             self.install(f);
         } else {
@@ -632,6 +641,9 @@ impl UnixObj {
         if r != 0 {
             // (kept open, not used again by a call that begins: a thread that has the number is using the handle still)
             self.rec_old.store(r, Ordering::SeqCst);
+            // (a receive that waits for a name was bound to `R`'s change bit, which no commit will raise now: it is told to look again, and binds the event's bits alone)
+            self.flags.ring_moved();
+            self.changed();
         }
     }
 
@@ -745,6 +757,20 @@ fn state_of(ty: Ty, role: u8, local: Addr, peer: Option<Addr>, hs: &[u64]) -> Op
         }),
         _ => return None,
     })
+}
+
+/// How many messages the queue of the record's channel `R` holds (a test reads it: the trim keeps it to the newest state and at most one older). `-1` for a descriptor that is not a
+/// Unix socket or whose description has no record.
+#[no_mangle]
+pub extern "C" fn __os_unix_record_queue(fd: c_int) -> core::ffi::c_long {
+    let Some(u) = crate::fd::unix_of(fd) else {
+        return -1;
+    };
+    let r = u.rec.load(Ordering::SeqCst);
+    if r == 0 {
+        return -1;
+    }
+    rt::sys::channel_record(r).map_or(-1, |i| i.queued_messages as core::ffi::c_long)
 }
 
 pub type UnixRef = Arc<UnixObj>;
