@@ -184,7 +184,15 @@ impl Stream {
         }];
         Look {
             now: sockshim::events(self.kind, signals, local),
-            always: sockshim::events(self.kind, 0, local),
+            // (the shut halves never come down, and a level that is up is not watched (`signals_to_watch`): what they say is true whatever a binding tells, so it is always told)
+            always: sockshim::events(
+                self.kind,
+                signals
+                    & (rt::abi::signals::PEER_CLOSED
+                        | rt::abi::signals::WRITE_CLOSED
+                        | rt::abi::signals::WRITE_SHUT),
+                local,
+            ),
             watch,
             marks,
         }

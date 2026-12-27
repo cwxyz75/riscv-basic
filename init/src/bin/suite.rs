@@ -11955,7 +11955,7 @@ fn wait_arguments_are_checked() -> Outcome {
         "an empty mask"
     );
     ensure_eq!(
-        st(sys::object_wait(e, 1 << 15, 0)),
+        st(sys::object_wait(e, 1 << 16, 0)),
         Some(S::InvalidArgs),
         "a bit that is no signal"
     );
@@ -34016,7 +34016,7 @@ fn port_argument_checks() -> Outcome {
         "empty mask"
     );
     ensure_eq!(
-        st(sys::port_bind(p, e, 1 << 15, 1)),
+        st(sys::port_bind(p, e, 1 << 16, 1)),
         Some(S::InvalidArgs),
         "not a signal"
     );
@@ -67443,6 +67443,13 @@ fn a_c_program_shares_status_flags_between_processes() -> Outcome {
         true,
     )?;
     let text = String::from_utf8_lossy(&out).into_owned();
+    if text != want || code != 0 {
+        for line in text.lines() {
+            let mut l = b"dsc3: c|".to_vec();
+            l.extend_from_slice(&line.as_bytes()[..line.len().min(200)]);
+            sys::debug_write(&l);
+        }
+    }
     ensure_eq!(text, want, "the transcript, line for line");
     ensure_eq!(code, 0, "ctest shareflags exits 0 (see shareflags.c)");
     Ok(())
