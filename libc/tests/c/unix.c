@@ -1282,11 +1282,15 @@ static void a_longjmp_out_of_a_name_wait_leaves_nothing_that_spins_a_poll(void) 
 
 static volatile pid_t forked_kid;
 static volatile int in_child;
+static volatile int fork_runs;
+static jmp_buf fork_jb;
 static void fork_handler(int sig) {
     (void)sig;
+    if (++fork_runs > 1) longjmp(fork_jb, 1); /* the guard (set below): a wait that did not end fails here, in bounded time */
     pid_t k = fork();
     if (k == 0) in_child = 1;
     else forked_kid = k;
+    alarm(8);
 }
 
 /* (e) A `fork` from a handler during a name wait. A socket with a receive timeout answers a handler with EINTR whatever `SA_RESTART` says (as on Linux): the parent's and the child's
@@ -1306,7 +1310,7 @@ static void fork_from_a_handler_in_a_name_wait(int flags, int timed) {
     CHECK(!timed || setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0, "a datagram socket, not bound");
     pid_t helper = -1;
     if (!timed) {
-        CHECK(s >= 0 && shutdown(s, SHUT_WR) == 0 && (helper = fork()) >= 0, "a helper that will shut the read side");
+        CHECK(s >= 0 && (helper = fork()) >= 0, "a helper that will shut the read side");
         if (helper == 0) {
             struct pollfd none = {-1, 0, 0};
             poll(&none, 0, 2500);
@@ -1314,10 +1318,24 @@ static void fork_from_a_handler_in_a_name_wait(int flags, int timed) {
         }
     }
     char b[2];
-    alarm(1);
-    errno = 0;
-    long n = recv(s, b, sizeof b, 0);
-    int e = errno;
+    long n;
+    int e;
+    fork_runs = 0;
+    if (setjmp(fork_jb) == 0) {
+        alarm(1);
+        errno = 0;
+        n = recv(s, b, sizeof b, 0);
+        e = errno;
+    } else {
+        n = -2; /* the guard fired */
+        e = 0;
+        alarm(0);
+        sigset_t unblock;
+        sigemptyset(&unblock);
+        sigaddset(&unblock, SIGALRM);
+        sigprocmask(SIG_UNBLOCK, &unblock, NULL);
+    }
+    alarm(0);
     if (timed) {
         if (in_child) _exit(n < 0 && e == EINTR ? 0 : 3);
         CHECK(n < 0 && e == EINTR, "the parent's wait is EINTR");
