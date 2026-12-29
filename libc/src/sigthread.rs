@@ -599,6 +599,9 @@ fn push(
     if !sigframe::write(frame, base, info, &context, g, f, v, vlenb(), &trailer) {
         return None;
     }
+    if table.flags[sig as usize] & crate::sig::SA_RESETHAND != 0 {
+        crate::sig::reset_by_delivery(target, sig);
+    }
     target.mask.store(blocked, Ordering::Relaxed);
     target.depth.store(0, Ordering::Relaxed);
     target.effect.store(0, Ordering::Relaxed);

@@ -233,6 +233,9 @@ impl Drop for Entry {
         if me.depth.fetch_sub(1, Ordering::Relaxed) != 1 || me.held.load(Ordering::Relaxed) != 0 {
             return;
         }
+        if OWED.load(Ordering::Relaxed) && OWED.swap(false, Ordering::Relaxed) {
+            crate::pids::publish();
+        }
         let open = (PENDING.load(Ordering::SeqCst) | me.pending.load(Ordering::SeqCst))
             & !me.mask.load(Ordering::Relaxed);
         if open != 0 {
@@ -301,13 +304,20 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
     // SAFETY: as in [`__os_setjmp_mark`].
     let (word, depth) = unsafe { (env.add(26).read(), env.add(27).read() as u32) };
     let (parked, frames) = (word as u32, (word >> 32) as u32);
-    if frames < me.frames.load(Ordering::Relaxed) {
+    let dropped = frames < me.frames.load(Ordering::Relaxed);
+    if dropped {
         me.frames.store(frames, Ordering::Relaxed);
     }
     if parked < me.nparked.load(Ordering::Relaxed) {
         me.nparked.store(parked, Ordering::Relaxed);
     }
     me.depth.store(depth, Ordering::Relaxed);
+    // (a jump out of a handler leaves its mask in force where the frame saved none, and a fault's handler that is jumped out of does not
+    // return: the server is told what is so)
+    let mask = me.mask.load(Ordering::Relaxed);
+    if dropped || (is_initial(me) && BLOCKED.load(Ordering::Relaxed) != mask) {
+        frame_returns(mask);
+    }
 }
 
 /// `sigsetjmp`'s half before the registers are saved: the mask, if asked, in words 28 and 29. Returns `env` (the macro names it once).
@@ -416,10 +426,9 @@ fn block_on(
 /// (the signals that arrived meanwhile stay pending).
 static VFORK_SAVED: Mutex<Option<Table>> = Mutex::new(None);
 
-/// The dispositions the `vfork` child has set (a bit a signal), and whether it has set the mask: only those are put back, so that
-/// what another thread sets meanwhile stays.
+/// The dispositions the `vfork` child has set (a bit a signal): only those are put back, so that what another thread sets meanwhile
+/// stays. (Its mask is the calling thread's, and is always put back.)
 static CHILD_SET: AtomicU64 = AtomicU64::new(0);
-static CHILD_MASKED: AtomicBool = AtomicBool::new(false);
 
 fn child_sets(sig: c_int) {
     if crate::spawn::in_vfork_child() {
@@ -427,9 +436,13 @@ fn child_sets(sig: c_int) {
     }
 }
 
-fn child_masks() {
-    if crate::spawn::in_vfork_child() {
-        CHILD_MASKED.store(true, Ordering::Relaxed);
+/// The signal state of the thread that is a `vfork` child now (0: none), for a delivery made by another thread.
+static VFORK_THREAD: AtomicUsize = AtomicUsize::new(0);
+
+/// The signal thread has reset `sig` to its default as it delivered it to `target` (`SA_RESETHAND`): a `vfork` child's reset is put back.
+pub(crate) fn reset_by_delivery(target: &SignalState, sig: c_int) {
+    if target as *const SignalState as usize == VFORK_THREAD.load(Ordering::Relaxed) {
+        CHILD_SET.fetch_or(bit(sig), Ordering::Relaxed);
     }
 }
 
@@ -440,7 +453,7 @@ static VFORK_ALTSTACK: (AtomicUsize, AtomicUsize) = (AtomicUsize::new(0), Atomic
 
 pub fn vfork_save() {
     CHILD_SET.store(0, Ordering::Relaxed);
-    CHILD_MASKED.store(false, Ordering::Relaxed);
+    VFORK_THREAD.store(me() as *const SignalState as usize, Ordering::Relaxed);
     VFORK_MASK.store(me().mask.load(Ordering::Relaxed), Ordering::Relaxed);
     VFORK_ALTSTACK
         .0
@@ -469,10 +482,10 @@ pub fn vfork_restore() {
                 t.flags[s] = saved.flags[s];
             }
         }
-        if CHILD_MASKED.swap(false, Ordering::Relaxed) {
-            me().mask
-                .store(VFORK_MASK.load(Ordering::Relaxed), Ordering::Relaxed);
-        }
+        // (whatever changed it: `sigprocmask`, or a handler the child ended in)
+        me().mask
+            .store(VFORK_MASK.load(Ordering::Relaxed), Ordering::Relaxed);
+        VFORK_THREAD.store(0, Ordering::Relaxed);
         let handled = t.handler[2] != SIG_DFL;
         drop(t);
         // (only now: until the table is the parent's again, `sigchld_action` reads what was saved)
@@ -554,18 +567,22 @@ fn handler_returned(t: &SignalState, kept: u64) {
 }
 
 /// A fault's handler is returning, and the signal thread is to put `mask` back: the server is told now, on this thread, as of then (and
-/// of a disposition that was reset when the handler was entered). Not with a library lock held: the fault was inside the library, and the
-/// lock may be the one this takes.
+/// of a disposition that was reset when the handler was entered). With a library lock held, the fault was inside the library and the
+/// lock may be the one this takes: it is told as the library is left.
 pub(crate) fn frame_returns(mask: u64) {
     let me = me();
-    if me.held.load(Ordering::Relaxed) != 0 {
-        return;
-    }
     if is_initial(me) {
         BLOCKED.store(mask & !(bit(SIGKILL) | bit(SIGSTOP)), Ordering::Relaxed);
     }
+    if me.held.load(Ordering::Relaxed) != 0 {
+        OWED.store(true, Ordering::Relaxed);
+        return;
+    }
     crate::pids::publish();
 }
+
+/// The server has not been told of a change made where no lock could be taken: it is told as the outermost entry is left.
+static OWED: AtomicBool = AtomicBool::new(false);
 
 /// Put back the mask [`swap_blocked`] answered.
 pub fn restore_blocked(old: u64) {
@@ -851,7 +868,6 @@ pub fn alarm_deadline() -> u64 {
 
 /// Block exactly `mask` (`SIGKILL` and `SIGSTOP` never): the mask that was.
 pub fn swap_blocked(mask: u64) -> u64 {
-    child_masks();
     me().mask
         .swap(mask & !(bit(SIGKILL) | bit(SIGSTOP)), Ordering::Relaxed)
 }
@@ -957,8 +973,6 @@ fn deliver_from(mut look: bool) -> Delivered {
         else {
             return out;
         };
-        // (a `vfork` child that takes a signal has changed the mask, and its handler may `_exit` before the mask is put back)
-        child_masks();
         if flags & SA_RESETHAND != 0 {
             child_sets(sig); // (a `vfork` child that took it has reset the disposition)
             crate::pids::publish(); // (it is not caught any more, from before the handler runs)
@@ -1691,7 +1705,6 @@ impl SigInfo {
 /// `abort`: raise SIGABRT with it unblocked, so a handler runs; if that returns (or the signal was ignored) the disposition goes
 /// back to the default and the program ends as killed by SIGABRT (POSIX `abort`).
 pub fn abort_signal() -> ! {
-    child_masks();
     me().mask.fetch_and(!bit(6), Ordering::Relaxed);
     post_thread(6, SI_TKILL);
     deliver();
@@ -1841,7 +1854,6 @@ pub unsafe extern "C" fn sigprocmask(how: c_int, set: *const u64, old: *mut u64)
     }
     if !set.is_null() {
         let s = *set & !(bit(SIGKILL) | bit(SIGSTOP));
-        child_masks();
         match how {
             SIG_BLOCK => mask |= s,
             SIG_UNBLOCK => mask &= !s,
