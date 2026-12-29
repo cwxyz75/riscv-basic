@@ -2,6 +2,8 @@
 use super::*;
 use crate::slab::NONE;
 
+use crate::{FRAME_SLOT_BYTES, UNRES_QLEN_BYTES};
+
 impl Core {
     /// The frame counts against a walk of every queue, and the indices of the neighbour table against what they index.
     #[doc(hidden)]
@@ -29,20 +31,18 @@ impl Core {
             if !self.resolve_timers.contains(&(r.next, *ip)) {
                 return Err("a neighbour has no timer row");
             }
-            let mut sum = 0;
             let mut i = r.queue.front().unwrap_or(NONE);
             while i != NONE {
                 let s = self.slab.get(i);
                 if s.hop != *ip {
                     return Err("a queued packet names another neighbour");
                 }
-                sum += usize::from(s.len) - slab::ETH;
                 frames += 1;
                 owned += usize::from(s.owner.is_some());
                 i = self.slab.next(i);
             }
-            if sum != r.bytes {
-                return Err("a neighbour's byte count is wrong");
+            if r.queue.len() * FRAME_SLOT_BYTES > UNRES_QLEN_BYTES {
+                return Err("a neighbour's queue holds more than it may");
             }
         }
         held += frames;

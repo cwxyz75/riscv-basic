@@ -7,6 +7,7 @@
 //! and holds its transport bytes at `ETH + IP`.
 
 use crate::{EpId, Ip};
+use core::mem::size_of;
 use falloc::{ChunkVec, NoMemory};
 use netwire::{eth, ipv4};
 
@@ -61,6 +62,31 @@ impl Queue {
     pub fn front(&self) -> Option<u32> {
         (self.head != NONE).then_some(self.head)
     }
+}
+
+/// What the directories of the slot list past one leaf are charged: a page, as `nettcp` charges its lists'.
+const DIRECTORY: usize = 4096;
+
+/// How many slots `bytes` of heap pays for, at most `max`, and what they cost it (NET13: what the heap commits, not the slots' sum). The slots
+/// are a `ChunkVec`: one vector up to a leaf, then whole leaves and a directory.
+pub(crate) fn plan(bytes: usize, max: usize) -> (usize, usize) {
+    use nettcp::footprint::heap_footprint;
+    let leaf = ChunkVec::<Slot>::LEAF;
+    let leaf_cost = heap_footprint(leaf * size_of::<Slot>());
+    if bytes >= leaf_cost {
+        let mut leaves = (bytes / leaf_cost).min(max / leaf);
+        // (past one leaf there are directories, a page)
+        if leaves > 1 && leaves * leaf_cost + DIRECTORY > bytes {
+            leaves -= 1;
+        }
+        let dir = if leaves > 1 { DIRECTORY } else { 0 };
+        return (leaves * leaf, leaves * leaf_cost + dir);
+    }
+    let mut n = (bytes / size_of::<Slot>()).min(max).min(leaf);
+    while n > 0 && heap_footprint(n * size_of::<Slot>()) > bytes {
+        n -= 1;
+    }
+    (n, heap_footprint(n * size_of::<Slot>()))
 }
 
 pub(crate) struct Slab {

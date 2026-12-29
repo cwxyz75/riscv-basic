@@ -293,10 +293,9 @@ fn an_unresolved_neighbour_queues_212992_bytes_and_drops_the_oldest() {
     assert_eq!(UNRES_QLEN_BYTES, 212_992);
     let mut c = up();
     let (ep, port) = c.open_udp(0, None, false).unwrap();
-    // each datagram is 20 + 8 + 1000 bytes of IP packet: 207 of them fit in 212,992
-    let per = 20 + 8 + 1000;
-    let fit = UNRES_QLEN_BYTES / per;
-    assert_eq!(fit, 207);
+    // each waiting packet holds a whole slot, whatever its length: the bound is on the slots' bytes
+    let fit = UNRES_QLEN_BYTES / FRAME_SLOT_BYTES;
+    assert_eq!(fit, 137);
     for i in 0..300u16 {
         let mut payload = vec![7u8; 1000];
         payload[..2].copy_from_slice(&i.to_be_bytes());
@@ -328,6 +327,21 @@ fn an_unresolved_neighbour_queues_212992_bytes_and_drops_the_oldest() {
     assert_eq!(sent, (300 - fit as u16..300).collect::<Vec<_>>());
     assert_eq!(c.pending_len(), 0);
     assert_eq!(c.frames_held(), 0);
+    c.check_frame_bytes().unwrap();
+}
+
+#[test]
+fn one_neighbour_that_does_not_answer_cannot_take_the_whole_slab() {
+    let mut c = up();
+    c.set_frame_budget(400 * FRAME_SLOT_BYTES);
+    let (ep, _) = c.open_udp(0, None, false).unwrap();
+    for i in 0..1000u32 {
+        c.send_udp(ep, PEER, 9, b"x", i, 0).unwrap();
+    }
+    assert_eq!(c.pending_len(), UNRES_QLEN_BYTES / FRAME_SLOT_BYTES);
+    assert_eq!(c.frames_held(), c.pending_len() + 1, "and its ARP request");
+    let (_, port) = c.open_udp(0, None, false).unwrap();
+    c.send_udp(ep, MY_IP, port, b"me", 0, 0).unwrap();
     c.check_frame_bytes().unwrap();
 }
 

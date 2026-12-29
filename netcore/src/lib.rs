@@ -39,7 +39,8 @@ pub const ECHO_MAX: usize = MTU - 20 - 8;
 /// The neighbour table's size, resolved and resolving entries together (Linux's `gc_thresh3`, which counts the incomplete ones too; NLIM4).
 pub const NEIGH_MAX: usize = 1024;
 pub const ARP_ENTRY_LIFE: Instant = 60 * SEC;
-/// What an unresolved neighbour may hold of queued packets, in bytes (Linux's `unres_qlen_bytes`, 212,992): past it the oldest is dropped.
+/// What an unresolved neighbour may hold of queued packets, in bytes of their slots (Linux's `unres_qlen_bytes`, 212,992, counts a packet's
+/// `truesize` too): past it the oldest is dropped.
 pub const UNRES_QLEN_BYTES: usize = 212_992;
 pub const ARP_RETRY: [Instant; 3] = [SEC, SEC, SEC];
 pub const ECHO_REPLIES_PER_SEC: u32 = 100;
@@ -55,7 +56,9 @@ pub const PEER_LIMITS_MAX: usize = 1024;
 pub const EPHEMERAL: (u16, u16) = (49152, 65535);
 /// Frames waiting for transmit slots (Linux's `txqueuelen`, 1000; beyond this, new ones are dropped and counted).
 pub const TX_QUEUE_MAX: usize = 1000;
-/// The most slots the frame slab is made with: a full transmit queue, both loopback queues and as much again waiting for neighbours.
+
+/// The most slots netd's slab has ([`Core::reserve_frames`]): as many as a full transmit queue, both loopback queues and as much again waiting for
+/// neighbours.
 pub const FRAME_SLOTS_MAX: usize = 4 * TX_QUEUE_MAX;
 
 /// Status codes shared with `proto::net` (NET-SPEC 7.1).
@@ -243,7 +246,6 @@ struct Resolving {
     requests: u8,
     next: Instant,
     queue: Queue,
-    bytes: usize,
 }
 
 struct Bucket {
@@ -390,11 +392,11 @@ impl Core {
         self.slab.limit(bytes / FRAME_SLOT_BYTES);
     }
     /// Make the frame slab now: as many slots as `bytes` pays for, at most [`FRAME_SLOTS_MAX`], so that no frame ever allocates. Returns what they
-    /// cost (what the owner charges).
+    /// cost the heap (what the owner charges; never more than `bytes`; 0: no slot, a stack that can send nothing).
     pub fn reserve_frames(&mut self, bytes: usize) -> Result<usize, NoMemory> {
-        let slots = (bytes / FRAME_SLOT_BYTES).min(FRAME_SLOTS_MAX);
+        let (slots, cost) = slab::plan(bytes, FRAME_SLOTS_MAX);
         self.slab.reserve(slots)?;
-        Ok(slots * FRAME_SLOT_BYTES)
+        Ok(cost)
     }
     /// The frames built so far (a test's count: a frame is built once, in its slot, and moved between queues without a copy).
     #[cfg(any(test, feature = "oracle"))]
@@ -622,17 +624,17 @@ impl Core {
                 self.peer_order.remove(&(stamp, peer));
             }
             None => {
+                // (a peer that cannot be remembered is told nothing: a limit that forgets is no limit; asked before one is forgotten)
+                if self.peer_limits.reserve(1).is_err()
+                    || self.peer_order.fit_for(self.peer_limits.len() + 1).is_err()
+                {
+                    return false;
+                }
                 if self.peer_limits.len() >= PEER_LIMITS_MAX {
                     if let Some((stamp, oldest)) = first(&self.peer_order) {
                         self.peer_order.remove(&(stamp, oldest));
                         self.peer_limits.remove(&oldest);
                     }
-                }
-                // (a peer that cannot be remembered is told nothing: a limit that forgets is no limit)
-                if self.peer_limits.reserve(1).is_err()
-                    || self.peer_order.fit_for(self.peer_limits.len() + 1).is_err()
-                {
-                    return false;
                 }
             }
         }
@@ -711,7 +713,6 @@ impl Core {
         let Some(r) = self.resolving.get_mut(&ip) else {
             return;
         };
-        r.bytes -= usize::from(self.slab.get(i).len) - ETH;
         self.slab.unlink(&mut r.queue, i);
         let (empty, next) = (r.queue.is_empty(), r.next);
         self.account_pending_gone(i);
@@ -996,7 +997,6 @@ impl Core {
                 Err(SendError::NoBuffers)
             };
         }
-        let packet_len = ipv4::HEADER + len;
         let new = !self.resolving.contains_key(&next_hop);
         // a neighbour being resolved counts toward the table as a resolved one does (Linux counts the incomplete ones): a full table gives
         // up the resolved entry that expires soonest, and with none left refuses the new neighbour
@@ -1015,11 +1015,11 @@ impl Core {
             self.counters.arp_no_memory += 1;
             return Err(SendError::NoMemory);
         }
-        // the queue holds at most `UNRES_QLEN_BYTES`: the oldest packets are dropped to make room for this one
+        // a neighbour's queue holds at most `UNRES_QLEN_BYTES` of slots: the oldest packets are dropped to make room for this one
         while let Some(i) = self
             .resolving
             .get(&next_hop)
-            .filter(|r| r.bytes + packet_len > UNRES_QLEN_BYTES)
+            .filter(|r| (r.queue.len() + 1) * FRAME_SLOT_BYTES > UNRES_QLEN_BYTES)
             .and_then(|r| r.queue.front())
         {
             self.remove_pending(next_hop, i, false);
@@ -1041,7 +1041,6 @@ impl Core {
                         requests: 0,
                         next: now,
                         queue: Queue::new(),
-                        bytes: 0,
                     },
                 )
                 .reserved();
@@ -1053,7 +1052,6 @@ impl Core {
             self.slab.release(i);
             return Ok(()); // (cannot happen: the neighbour is there, made above)
         };
-        r.bytes += packet_len;
         let first = r.requests == 0;
         self.slab.push_back(&mut r.queue, i);
         let s = self.slab.get_mut(i);

@@ -154,9 +154,32 @@ const OPS: &[&str] = &[
     "udp_loopback",
 ];
 
+/// `n` rows already in each table an operation inserts into (an `FMap`'s chunk is 16: the sweeps at 15, 16, 32 split one under refusal).
+fn prefill(w: &mut World, n: usize) {
+    met(w);
+    for i in 0..n {
+        w.a.open_udp(0, None, false).unwrap();
+        w.b.tcp_listen(None, 1000 + i as u16).unwrap();
+        w.a.tcp_connect(IP_B, PORT, None, TcpConfig::default(), w.now)
+            .unwrap();
+        if i % 8 == 7 || i + 1 == n {
+            settle(w);
+            while w.b.tcp_accept(w.l, &TcpConfig::default()).is_some() {}
+        }
+    }
+    settle(w);
+}
+
 fn setup(name: &str) -> World {
+    setup_with(name, 0)
+}
+
+fn setup_with(name: &str, rows: usize) -> World {
     let mut w = world();
-    let now = 0;
+    if rows > 0 {
+        prefill(&mut w, rows);
+    }
+    let now = w.now;
     match name {
         "open_udp" | "open_echo" | "listen" => {}
         "connect" => met(&mut w),
@@ -240,6 +263,8 @@ fn setup(name: &str) -> World {
             w.frames = vec![f];
         }
         "unreachable" => {
+            // (B hears the first datagram on a bound port, so it remembers no peer yet)
+            w.b.open_udp(9, None, false).unwrap();
             met(&mut w);
             let ep = w.a.open_udp(0, None, false).unwrap().0;
             w.a.send_udp(ep, IP_B, 4, b"nobody", 0, w.now).unwrap();
@@ -389,7 +414,6 @@ fn all_or_nothing(name: &str) -> bool {
 #[test]
 fn every_operation_refuses_cleanly_at_every_allocation() {
     for &name in OPS {
-        let mut refused = 0;
         let stats = failalloc::sweep(
             || setup(name),
             |w| {
@@ -400,16 +424,177 @@ fn every_operation_refuses_cleanly_at_every_allocation() {
             },
             snapshot,
             |n, before, after, _| {
-                refused += 1;
                 if all_or_nothing(name) {
                     assert_eq!(before, after, "{name}: allocation {n}");
                 }
             },
         );
-        eprintln!(
-            "{name}: {} points, {} refusals",
-            stats.points, stats.refusals
+        assert_eq!(
+            stats.points == 0,
+            ROOM_MADE.contains(&name),
+            "{name}: {} allocation points (a sweep with none proves nothing)",
+            stats.points
         );
+    }
+}
+
+/// The operations that find their room made already: no allocation in them at all.
+const ROOM_MADE: &[&str] = &[
+    "accept",
+    "data",
+    "out_of_order",
+    "tcp_send",
+    "release",
+    "send_udp",
+    "send_echo",
+    "arp_refresh",
+];
+
+#[test]
+fn every_operation_refuses_cleanly_in_a_table_that_is_about_to_split() {
+    for rows in [15, 16, 32] {
+        for name in [
+            "open_udp",
+            "listen",
+            "connect",
+            "syn",
+            "last_ack",
+            "time_wait",
+        ] {
+            failalloc::sweep(
+                || setup_with(name, rows),
+                |w| {
+                    let r = op(name, w);
+                    failalloc::disarm();
+                    oracles(w);
+                    r
+                },
+                snapshot,
+                |n, before, after, _| {
+                    if all_or_nothing(name) {
+                        assert_eq!(before, after, "{name} with {rows} rows: allocation {n}");
+                    }
+                },
+            );
+        }
+    }
+}
+
+/// A gate that counts.
+#[derive(Default)]
+struct Counting {
+    asked: usize,
+}
+impl EventSink for Counting {
+    fn event(&mut self, _: Event<'_>) {}
+}
+impl Admission for Counting {
+    fn admit(&mut self, _: ListenerId, _: usize, _: Admit) -> bool {
+        self.asked += 1;
+        true
+    }
+    fn refund(&mut self, _: ListenerId, _: usize) {}
+}
+
+#[test]
+fn a_syn_refused_room_asks_the_owner_nothing_and_its_retransmission_is_taken() {
+    let mut refused = 0;
+    for n in 1.. {
+        let mut w = setup("syn");
+        let mut gate = Counting::default();
+        failalloc::start(n);
+        failalloc::arm();
+        for f in &w.frames {
+            w.b.ingress_with(f, w.now, &mut gate);
+        }
+        if failalloc::disarm() < n {
+            break;
+        }
+        if w.b.tcp_half_open(w.l) == 0 {
+            refused += 1;
+            assert_eq!(gate.asked, 0, "allocation {n}");
+            for f in &w.frames {
+                w.b.ingress_with(f, w.now, &mut gate);
+            }
+            assert_eq!(w.b.tcp_half_open(w.l), 1, "allocation {n}");
+            assert!(gate.asked > 0);
+        }
+    }
+    assert!(refused > 0);
+}
+
+#[test]
+fn an_answer_refused_room_leaves_the_packet_waiting_for_the_next_one() {
+    let mut refused = 0;
+    for n in 1.. {
+        let mut w = setup("arp_learn");
+        failalloc::start(n);
+        failalloc::arm();
+        for f in &w.frames {
+            w.a.ingress_with(f, w.now, &mut Quiet::default());
+        }
+        if failalloc::disarm() < n {
+            break;
+        }
+        if w.a.pending_len() > 0 {
+            refused += 1;
+            for f in &w.frames {
+                w.a.ingress_with(f, w.now, &mut Quiet::default());
+            }
+        }
+        assert_eq!(w.a.pending_len(), 0, "allocation {n}");
+        assert!(
+            out(&mut w.a, w.now)
+                .iter()
+                .any(|f| eth::parse(f).unwrap().ethertype == eth::ETHERTYPE_IPV4),
+            "allocation {n}: the packet leaves"
+        );
+    }
+    assert!(refused > 0);
+}
+
+/// A connection's whole life with no event taken: every report fits the room made with the connection (a debug build stops at one that does
+/// not).
+#[test]
+fn a_connections_reports_fit_the_room_made_for_them() {
+    let mut w = world();
+    connected(&mut w);
+    w.a.tcp_write(w.ca, &[1; 100]);
+    w.a.tcp_shutdown_write(w.ca);
+    settle(&mut w);
+    w.b.tcp_shutdown_write(w.cb);
+    settle(&mut w);
+    let mut buf = [0u8; 200];
+    w.b.tcp_read(w.cb, &mut buf);
+    w.b.tcp_release(w.cb, w.now);
+    w.a.tcp_release(w.ca, w.now);
+    w.now += 120 * SEC;
+    w.a.poll_with(w.now, &mut Quiet::default());
+    w.b.poll_with(w.now, &mut Quiet::default());
+    let mut n = 0;
+    while w.b.next_tcp_event().is_some() {
+        n += 1;
+    }
+    assert!(n >= 6, "{n} reports");
+    oracles(&w);
+}
+
+#[test]
+fn the_slab_costs_no_more_than_it_was_given() {
+    for bytes in [
+        0,
+        1000,
+        50_000,
+        87_382,
+        100_000,
+        1 << 20,
+        3 << 20,
+        usize::MAX,
+    ] {
+        let mut c = Core::new(MAC_A);
+        let cost = c.reserve_frames(bytes).unwrap();
+        assert!(cost <= bytes, "{bytes}: {cost}");
+        assert_eq!(cost > 0, bytes >= 50_000, "{bytes}: {cost}");
     }
 }
 

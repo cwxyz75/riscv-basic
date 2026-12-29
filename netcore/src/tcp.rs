@@ -112,6 +112,11 @@ pub const fn listener_record_bytes() -> usize {
         + falloc::fmap::chunk_block_bytes(size_of::<(ConnId, ())>())
 }
 
+/// Say what happened, in the room made with the connection ([`EVENTS_PER_CONN`]): finding none is a bug (a debug build stops at it).
+fn report(events: &mut FDeque<TcpEvent>, e: TcpEvent) {
+    let _ = events.push_back_reserved(e);
+}
+
 pub const ORPHAN_LIFE: Instant = 20 * SEC;
 pub const LOOPBACK_QUEUE: usize = 1000;
 /// Segments one connection may emit per `poll`, so a bulk sender cannot take every transmit slot.
@@ -525,7 +530,12 @@ impl Core {
 
     /// The next thing that happened to a connection, oldest first (`None`: nothing more).
     pub fn next_tcp_event(&mut self) -> Option<TcpEvent> {
-        self.tcp.events.pop_front()
+        let e = self.tcp.events.pop_front();
+        // (with no connection left the room made for their reports goes back)
+        if self.tcp.conns.is_empty() {
+            self.tcp.events.release_if_empty();
+        }
+        e
     }
 
     /// The next connection a segment has arrived for since it was last told: its bytes, room or end of stream may be new to the application.
@@ -544,7 +554,7 @@ impl Core {
 
     /// Report `e`: the room was made with the connection ([`EVENTS_PER_CONN`]).
     fn tcp_report(&mut self, e: TcpEvent) {
-        self.tcp.events.try_push_back(e).reserved();
+        report(&mut self.tcp.events, e);
     }
 
     /// A segment has arrived for `id`: the owner will be told on its next `take_tcp_ready`.
@@ -1036,10 +1046,7 @@ impl Core {
                     l.half_open.remove(&id);
                     if e.in_queue {
                         l.queue.remove(&e.qseq);
-                        self.tcp
-                            .events
-                            .try_push_back(TcpEvent::Dequeued { listener: lid })
-                            .reserved();
+                        report(&mut self.tcp.events, TcpEvent::Dequeued { listener: lid });
                     }
                 }
             }
@@ -1137,14 +1144,14 @@ impl Core {
                         return;
                     }
                     e.admitted += bytes;
-                    self.tcp
-                        .events
-                        .try_push_back(TcpEvent::Admitted {
+                    report(
+                        &mut self.tcp.events,
+                        TcpEvent::Admitted {
                             listener: lid,
                             conn: id,
                             bytes,
-                        })
-                        .reserved();
+                        },
+                    );
                 }
                 if let Some(e) = self.tcp.conns.get_mut(&id) {
                     e.conn.on_segment(seg, now, &mut self.tcp.challenge_limiter);
@@ -1418,10 +1425,7 @@ impl Core {
                                 l.next_qseq += 1;
                                 e.qseq = q;
                                 e.in_queue = true;
-                                self.tcp
-                                    .events
-                                    .try_push_back(TcpEvent::Queued { listener })
-                                    .reserved();
+                                report(&mut self.tcp.events, TcpEvent::Queued { listener });
                             } else {
                                 self.counters.tcp_no_memory += 1;
                                 e.conn.abort();
@@ -1431,24 +1435,20 @@ impl Core {
                                 }
                             }
                         }
-                        None => self
-                            .tcp
-                            .events
-                            .try_push_back(TcpEvent::Connected {
+                        None => report(
+                            &mut self.tcp.events,
+                            TcpEvent::Connected {
                                 conn: id,
                                 local,
                                 remote,
-                            })
-                            .reserved(),
+                            },
+                        ),
                     }
                 }
                 CEvent::PeerFin => {
                     // (a connection no accept has taken keeps its FIN for after the accept)
                     if e.orphan_since.is_none() && e.from.is_none() {
-                        self.tcp
-                            .events
-                            .try_push_back(TcpEvent::PeerFin { conn: id })
-                            .reserved();
+                        report(&mut self.tcp.events, TcpEvent::PeerFin { conn: id });
                     }
                 }
                 CEvent::Reset(why) => {
@@ -1479,7 +1479,7 @@ impl Core {
                         })
                     };
                     if let Some(ev) = ev {
-                        self.tcp.events.try_push_back(ev).reserved();
+                        report(&mut self.tcp.events, ev);
                     }
                     gone = true;
                 }
@@ -1489,10 +1489,7 @@ impl Core {
                         e.closed_pending = true;
                     } else {
                         if e.orphan_since.is_none() {
-                            self.tcp
-                                .events
-                                .try_push_back(TcpEvent::Closed { conn: id })
-                                .reserved();
+                            report(&mut self.tcp.events, TcpEvent::Closed { conn: id });
                         }
                         gone = true;
                     }

@@ -2876,6 +2876,9 @@ pub fn app_main() -> i32 {
     else {
         return EXIT_NO_BUDGET;
     };
+    if frames == 0 {
+        return EXIT_NO_BUDGET;
+    }
     if d.core
         .accounts()
         .charge_stream(svc::ROOT, frames as u64)
