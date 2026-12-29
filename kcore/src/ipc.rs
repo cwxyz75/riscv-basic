@@ -948,6 +948,11 @@ pub struct PortObj {
     dead: u32,
     /// Whether the port's job has paid for the index of keys (`KEYS_FLOOR_BYTES`, with the port's first binding): the index is kept until the port goes (IPK4).
     keys_paid: bool,
+    /// The job the port is charged to (the port object's own, set when the port is made and never moved), kept here so that a binding or a packet is charged
+    /// and credited **in the take of `PORTQ` that makes or ends it**. A destruction takes this state out under `PORTQ`, then credits what it still holds
+    /// ([`PortQ::charge`]) and only then gives up the job's use, so every charge is credited exactly once. The object slot's copy is no use for that: a
+    /// destruction empties it before it takes this state (a credit looked up there after the removal was lost: `port_concurrency`).
+    pub(crate) job: Option<crate::job::JobId>,
     /// The concurrency limit (IPF2; 0: none), fixed for the port's life. The hook's copy is in the slot's words (`portwait::PortGate`).
     limit: u32,
     /// The threads waiting to take from the port, by priority (IPF2).
@@ -988,12 +993,7 @@ impl PortObj {
     /// bindings (IPK4, OD406 (3): the bound of the work of the calls that walk its list), there is room for the slot and the index entry, and the port's job
     /// can be charged the binding's cost, a queued-data cost like a message's (a frame of its own: KT13).
     #[inline(never)]
-    fn bind_admit(
-        &mut self,
-        key: u64,
-        job: Option<crate::job::JobId>,
-        jobs: &mut dyn JobsAt,
-    ) -> Result<(), Status> {
+    fn bind_admit(&mut self, key: u64, jobs: &mut dyn JobsAt) -> Result<(), Status> {
         if !cfg!(feature = "fault-bind-check-apart") {
             if self.find_key(key).is_some() {
                 return Err(Status::InvalidArgs);
@@ -1004,14 +1004,9 @@ impl PortObj {
         }
         // (the charge comes before the room: the index of keys is allocated, and kept for the life of the port, only for a bind the job has paid for)
         let cost = self.bind_charge();
-        if let Some(j) = job {
-            jobs.at(|jl| jl.charge(j, Resource::IpcBytes, cost))
-                .map_err(|e| e.status())?;
-        }
+        self.charge_ipc(cost, jobs)?;
         if !cfg!(feature = "fault-bind-check-apart") && self.room(true).is_err() {
-            if let Some(j) = job {
-                jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost));
-            }
+            self.credit_ipc(cost, jobs);
             // (the index made for it, if this was the first, is not paid for: it goes)
             if !self.keys_paid && self.bindings == 0 {
                 self.keys = None;
@@ -1019,6 +1014,23 @@ impl PortObj {
             return Err(Status::NoMemory);
         }
         Ok(())
+    }
+
+    /// `cost` bytes of queued data charged to the port's job (the port's `PORTQ` held).
+    fn charge_ipc(&self, cost: u64, jobs: &mut dyn JobsAt) -> Result<(), Status> {
+        match self.job {
+            Some(j) => jobs
+                .at(|jl| jl.charge(j, Resource::IpcBytes, cost))
+                .map_err(|e| e.status()),
+            None => Ok(()),
+        }
+    }
+
+    /// `cost` bytes of queued data given back to the port's job, in the take of `PORTQ` that ended what they paid for.
+    pub(crate) fn credit_ipc(&self, cost: u64, jobs: &mut dyn JobsAt) {
+        if let Some(j) = self.job {
+            jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost));
+        }
     }
 
     /// What the next binding is charged: its own cost, and the index of keys if the port has not paid for it yet.
@@ -1035,6 +1047,7 @@ impl PortObj {
             slots: crate::chunkvec::ChunkVec::new(),
             keys: None,
             keys_paid: false,
+            job: None,
             free: NIL,
             head: NIL,
             tail: NIL,
@@ -2518,44 +2531,49 @@ pub fn channel_reserve_queue(
     // (and the floor's, if the end has none yet: the room kept makes it, KLIM15; given back below if a write made it meanwhile)
     let floor = if floored { 0 } else { CHANNEL_FLOOR_BYTES };
     let charge = bytes.saturating_add(floor);
-    if let Some(job) = job {
-        jobs.at(|jl| jl.charge(job, Resource::KernelBytes, charge))
-            .map_err(|e| e.status())?;
-    }
-    // (the look at `reserved` is made again in the take that keeps the room: a keeper that came between the first look and this one has kept it, and
-    // this charge goes back; OSP4 review finding 5)
-    let shared = reg.shared();
-    // (what of the charge goes back: `None` for a refusal, which is all of it)
+    let shared = reg.shared().clone();
+    // (charge, room and what goes back in **one take** of the end: the end lives, so its use holds the job's record; a charge or a credit outside it could
+    // meet a job another thread's close had freed. The look at `reserved` is made again: a keeper that came between the first look and this one has kept
+    // it, and nothing is charged; OSP4 review finding 5)
     let kept = with_channel(reg, me, |c| {
         if c.reserved != 0 {
-            return Some(charge);
+            return Ok(());
+        }
+        if let Some(job) = job {
+            jobs.at(|jl| jl.charge(job, Resource::KernelBytes, charge))
+                .map_err(|e| e.status())?;
         }
         // (read in the take that uses it: a read that lends a place meanwhile is counted)
         let lent = shared.lent(me) as usize;
         // (the room of the maps is made first, for the kept messages and those the reads in progress have out; `entries_for` counts the room once it is kept)
         let (was, had_floor) = (c.reserved, c.floored);
         c.reserved = bytes;
-        if c.fit_maps(lent).is_err() {
+        let fitted = c.fit_maps(lent).is_ok();
+        let back = if fitted {
+            c.floored = true;
+            if had_floor {
+                floor
+            } else {
+                0
+            }
+        } else {
             c.reserved = was;
             if !had_floor {
                 c.release_floor();
             }
-            return None;
-        }
-        c.floored = true;
-        Some(if had_floor { floor } else { 0 })
-    })
-    .flatten();
-    if let Some(job) = job {
-        let back = kept.unwrap_or(charge);
-        if back != 0 {
+            charge
+        };
+        if let (Some(job), true) = (job, back != 0) {
             jobs.at(|j| j.credit(job, Resource::KernelBytes, back));
         }
-    }
-    if kept.is_none() {
-        return Err(Status::NoMemory);
-    }
-    Ok(())
+        if fitted {
+            Ok(())
+        } else {
+            Err(Status::NoMemory)
+        }
+    });
+    // (no channel end any more: nothing was charged)
+    kept.unwrap_or(Err(Status::NoMemory))
 }
 
 /// What `exception_send` writes: the message's 40 bytes, the thread it is about, and the exception object (made by the send).
@@ -3417,14 +3435,17 @@ fn call_end_if(
 ) {
     let mut ended = crate::observe::CallEnded::new();
     ended.parked_only = parked_only;
-    if !v.call_remove(end, id, &mut ended) {
+    let found = v.call_remove(end, id, &mut ended, &mut |j, cost| {
+        // (the negative control `fault-call-end-leaks-reply`: the staged reply's charge is not given back)
+        if !cfg!(feature = "fault-call-end-leaks-reply") {
+            jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost as u64));
+        }
+    });
+    if !found {
         return;
     }
     if ended.cost != 0 {
         let shared = v.shared();
-        if let (Some(j), false) = (ended.job, cfg!(feature = "fault-call-end-leaks-reply")) {
-            jobs.at(|jl| jl.credit(j, Resource::IpcBytes, ended.cost as u64));
-        }
         for e in &ended.reply.handles {
             shared.infl_out(e.obj);
             shared.shade(e.obj);
@@ -7336,7 +7357,8 @@ fn port_of(
 
 /// The port object of a charged creation, with its state in place (its own function: `port_create_in`'s frame stays under the stack bound).
 #[inline(never)]
-fn make_port(reg: &mut Kobjs, q: &mut Quota, port: crate::fbox::FBox<PortObj>) -> ObjId {
+fn make_port(reg: &mut Kobjs, q: &mut Quota, mut port: crate::fbox::FBox<PortObj>) -> ObjId {
+    port.job = q.job();
     let obj = q.make(reg, KObj::Port(crate::name::DisplayName::EMPTY));
     reg.port_gate_reset(obj, port.limit);
     // (the port's state under its second lock, stamped as this port's: whatever the slot's last port left there is dropped, OSP4 review finding 3)
@@ -7422,12 +7444,11 @@ fn prune_key(v: &mut View<'_, KObj>, jobs: &mut dyn JobsAt, port_obj: ObjId, key
     let Some((slot, gen, obj)) = found else {
         return;
     };
-    let ended = remove_binding(v, port_obj, slot, obj, |p| {
+    let ended = remove_binding(v, jobs, (port_obj, slot, obj), |p| {
         p.slot_gen(slot) == Some(gen) && p.binding(slot).is_some_and(|b| b.dead && b.obj == obj)
     });
     if ended {
         v.shared().port_units_add(1);
-        credit_bytes_v(v, jobs, port_obj, BINDING_COST);
     }
 }
 
@@ -7473,7 +7494,7 @@ fn prune_port_steps(
             }
             Some(Some(found)) => found,
         };
-        let ended = remove_binding(v, port_obj, slot, obj, |p| {
+        let ended = remove_binding(v, jobs, (port_obj, slot, obj), |p| {
             p.slot_gen(slot) == Some(gen) && p.binding(slot).is_some_and(|b| b.dead && b.obj == obj)
         });
         if ended {
@@ -7481,20 +7502,12 @@ fn prune_port_steps(
         }
     }
     v.shared().port_units_add(removed as u64);
-    credit_bytes_v(v, jobs, port_obj, removed.saturating_mul(BINDING_COST));
     with_port_v(v, port_obj, |p| p.dead != NIL).unwrap_or(false)
 }
 
 /// `f` on the port `id` under its second lock, over a view (`None`: not a live port).
 fn with_port_v<R>(v: &View<'_, KObj>, id: ObjId, f: impl FnOnce(&mut PortObj) -> R) -> Option<R> {
     v.with_q(id, |q| q.port.as_mut().map(|p| f(p))).flatten()
-}
-
-/// `credit_bytes` over a view.
-fn credit_bytes_v(v: &View<'_, KObj>, jobs: &mut dyn JobsAt, obj: ObjId, n: usize) {
-    if let Some(job) = v.shared().job_of(obj) {
-        jobs.at(|j| j.credit(job, Resource::IpcBytes, n as u64));
-    }
 }
 
 pub fn port_bind_in(
@@ -7722,13 +7735,12 @@ fn port_bind_made(
     } else {
         None
     };
-    let job = reg.shared().job_of(port_obj);
     // (the binding is charged, made and the port's waiters told in one take of its second lock: a port that died since charges nothing, OSP4 re-review.
     // A QUOTA refusal inside the take runs the port's settle with its word unchanged: harmless, and a second take to look first would cost every bind)
     let slot = reg
         .with_port_settled(port_obj, |q| {
             let p = q.port.as_mut()?;
-            if let Err(e) = p.bind_admit(key, job, jobs) {
+            if let Err(e) = p.bind_admit(key, jobs) {
                 return Some(Err(e));
             }
             p.keys_paid = true;
@@ -7834,13 +7846,12 @@ fn end_object_bindings(
             continue;
         }
         // (looked at again where it is ended: another call may have ended it, and a bind may have taken its slot, since the read)
-        let ended = remove_binding(reg, port, slot, obj, |p| {
+        let ended = remove_binding(reg, jobs, (port, slot, obj), |p| {
             p.slot_gen(slot) == Some(gen)
                 && p.binding(slot)
                     .is_some_and(|b| b.obj == obj && b.via == via)
         });
         if ended {
-            credit_bytes_v(reg, jobs, port, BINDING_COST);
             reg.settle_port(port);
         }
     }
@@ -7849,7 +7860,8 @@ fn end_object_bindings(
 /// Binding `slot` of `port`, which names `obj`, is ended **if `still` says it is the binding the caller read** (checked under the port's lock: its slot's
 /// generation, its key or its object): out of the ready list and the dead chain, its slot freed and its index entry gone, and its entry out of `obj`'s list
 /// and its count of watchers, all in one take of `obj`'s lock with the port's second lock under it ([`Registry::with_bound_pair`], ORG2 P2c). Whether it
-/// was ended (the caller settles the charge only then). A call that read the binding in an earlier take and finds it ended or its slot taken
+/// was ended. Its charge is given back **in the same take** (`PortObj::job`): the port's last handle may be closed by another thread at any moment, and a
+/// destruction credits what the port's state still holds when it takes it, so a credit made after the take was lost. A call that read the binding in an earlier take and finds it ended or its slot taken
 /// by another binding meanwhile ends nothing.
 ///
 /// One take, because a hot cascade of `obj` tells exactly the slots its list names and runs under `obj`'s lock: with the list and the slot let go of
@@ -7857,9 +7869,8 @@ fn end_object_bindings(
 /// object's list in another, as before (with `note`'s guard off).
 fn remove_binding(
     v: &View<'_, KObj>,
-    port: ObjId,
-    slot: u32,
-    obj: ObjId,
+    jobs: &mut dyn JobsAt,
+    (port, slot, obj): (ObjId, u32, ObjId),
     still: impl FnOnce(&PortObj) -> bool,
 ) -> bool {
     if cfg!(feature = "fault-unbind-frees-first") {
@@ -7873,6 +7884,7 @@ fn remove_binding(
             p.list_remove(slot);
             p.free_slot(slot);
             p.bindings = p.bindings.saturating_sub(1);
+            p.credit_ipc(BINDING_COST as u64, jobs);
             true
         })
         .unwrap_or(false);
@@ -7893,6 +7905,7 @@ fn remove_binding(
             p.list_remove(slot);
             p.free_slot(slot);
             p.bindings = p.bindings.saturating_sub(1);
+            p.credit_ipc(BINDING_COST as u64, jobs);
             Some(())
         })
         .is_some()
@@ -7928,13 +7941,12 @@ pub fn port_unbind_core(
         })
         .ok_or(Status::BadHandle)?
         .ok_or(Status::InvalidArgs)?;
-        let ended = remove_binding(v, port_obj, at, gone_obj, |p| {
+        let ended = remove_binding(v, jobs, (port_obj, at, gone_obj), |p| {
             p.slot_gen(at) == Some(gen)
                 && p.binding(at)
                     .is_some_and(|b| b.key == key && b.obj == gone_obj)
         });
         if ended {
-            credit_bytes_v(v, jobs, port_obj, BINDING_COST);
             v.settle_port(port_obj);
             return Ok(());
         }
@@ -8060,7 +8072,6 @@ pub(crate) fn port_queue_in_view(
     key: u64,
     payload: [u8; abi::port_packet::PAYLOAD_BYTES],
 ) -> Result<(), HotError> {
-    let job = v.with_slot(port_obj, |s| s.job()).flatten();
     let may_grow = v.may_grow();
     v.with_port_settled(port_obj, |q| {
         q.port.as_mut().map(|p| {
@@ -8070,10 +8081,8 @@ pub(crate) fn port_queue_in_view(
                 }
                 p.room(false).map_err(|_| Status::NoMemory)?;
             }
-            if let Some(j) = job {
-                jobs.at(|jl| jl.charge(j, Resource::IpcBytes, PACKET_COST as u64))
-                    .map_err(|e| HotError::Status(e.status()))?;
-            }
+            p.charge_ipc(PACKET_COST as u64, jobs)
+                .map_err(HotError::Status)?;
             let slot = p.take_slot(Item::Packet(Packet { key, payload }));
             p.packets = p.packets.saturating_add(1);
             p.list_push(slot);

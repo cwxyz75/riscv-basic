@@ -1931,29 +1931,24 @@ fn poll_commit(v: &mut View<'_, KObj>, port: ObjId, undo: &[Undo], jobs: &mut dy
     if cfg!(feature = "fault-port-packet-twice") {
         return;
     }
-    let job = v.with_slot(port, |s| s.job()).flatten();
-    let freed = v
-        .with_q(port, |q| {
-            let p = q.port.as_mut()?;
-            let mut k = 0usize;
-            for u in undo {
-                if let Undo::Packet(slot) = *u {
-                    p.free_slot(slot);
-                    p.packets = p.packets.saturating_sub(1);
-                    k = k.saturating_add(1);
-                }
+    v.with_q(port, |q| {
+        let Some(p) = q.port.as_mut() else {
+            return;
+        };
+        let mut freed = 0usize;
+        for u in undo {
+            if let Undo::Packet(slot) = *u {
+                p.free_slot(slot);
+                p.packets = p.packets.saturating_sub(1);
+                freed = freed.saturating_add(1);
             }
-            Some(k)
-        })
-        .flatten()
-        .unwrap_or(0);
-    if freed > 0 {
-        let bytes = freed.saturating_mul(PACKET_COST);
-        // (the negative control `fault-port-no-credit`: the charge is not given back)
-        if let Some(j) = job.filter(|_| !cfg!(feature = "fault-port-no-credit")) {
-            jobs.at(|jl| jl.credit(j, Resource::IpcBytes, bytes as u64));
         }
-    }
+        // (in the take that freed them: a destruction after it credits only what it finds; the negative control `fault-port-no-credit`: the charge is
+        // not given back)
+        if freed > 0 && !cfg!(feature = "fault-port-no-credit") {
+            p.credit_ipc(freed.saturating_mul(PACKET_COST) as u64, jobs);
+        }
+    });
 }
 
 /// The poll's put-back, after a failed copy. A binding is put back only if its slot still holds **that** binding (the slot's generation, its object and
@@ -2770,7 +2765,7 @@ pub fn port_create(
             |_| Some(KObj::Port(crate::name::DisplayName::EMPTY)),
             Rights::PORT,
         ),
-        |v, id| open_port(v, id, &mut port),
+        |v, id| open_port(v, id, payer.job(), &mut port),
     );
     if r.is_err() {
         v.shared().obs_counters().port_gone();
@@ -2781,7 +2776,15 @@ pub fn port_create(
 /// A new port's state under its second lock, stamped as this port's (whatever the slot's last port left there is dropped, OSP4 review finding 3),
 /// with the room's slab. A frame of its own (KT13).
 #[inline(never)]
-fn open_port(v: &View<'_, KObj>, id: ObjId, port: &mut Option<crate::fbox::FBox<PortObj>>) {
+fn open_port(
+    v: &View<'_, KObj>,
+    id: ObjId,
+    job: JobId,
+    port: &mut Option<crate::fbox::FBox<PortObj>>,
+) {
+    if let Some(p) = port.as_mut() {
+        p.job = Some(job);
+    }
     v.shared()
         .port_gate_reset(id, port.as_ref().map_or(0, |p| p.limit));
     v.shared().q_open(
