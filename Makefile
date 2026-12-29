@@ -852,6 +852,8 @@ os-models-shuttle-runs-hot:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-bind-check-apart was not caught by port_concurrency' cargo test -p kcore --release --features fault-bind-check-apart --test port_concurrency --target-dir target/neg-shuttle -- two_binds_of_one_key
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-cpu-sync-outside-obj was not caught by cpu_list_model' cargo test -p kcore --release --features fault-cpu-sync-outside-obj --test cpu_list_model --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-obs-stack-no-tag was not caught by observer_concurrency' cargo test -p kcore --release --features fault-obs-stack-no-tag --test observer_concurrency --target-dir target/neg-shuttle
+	# WN1: an append to an answer's wake chain that does not claim the record cuts the chain another answer is draining
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-wake-chain-no-flag was not caught by observer_concurrency' cargo test -p kcore --release --features fault-wake-chain-no-flag --test observer_concurrency --target-dir target/neg-shuttle -- a_record_matched_again_while_its_chain_drains
 	@scripts/neg_control.sh 'fault-cpu-tick-thread-only was not caught by cpu_list_concurrency' cargo test -p kcore --release --features fault-cpu-tick-thread-only --test cpu_list_concurrency
 
 # Miri needs a nightly toolchain with the miri component: the pin of `init/rust-toolchain.toml` (DL2: one nightly for user space and Miri; `rustup toolchain

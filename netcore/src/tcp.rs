@@ -365,6 +365,8 @@ struct TimeWaitRec {
     snd_nxt: u32,
     rcv_nxt: u32,
     until: Instant,
+    /// The connection's reply limit, which the record goes on with.
+    replies: RateLimit,
 }
 
 pub struct Tcp {
@@ -393,7 +395,6 @@ pub struct Tcp {
     secret: [u8; 16],
     next_id: u32,
     rst_limiter: RateLimit,
-    challenge_limiter: RateLimit,
     /// What has happened and the owner has not taken: room for [`EVENTS_PER_CONN`] of every live connection.
     events: FDeque<TcpEvent>,
     /// Segments to ourselves.
@@ -428,7 +429,6 @@ impl Tcp {
             secret: [0; 16],
             next_id: 1,
             rst_limiter: RateLimit::new(AMOUNT_RST_PER_SEC),
-            challenge_limiter: RateLimit::new(AMOUNT_RST_PER_SEC),
             events: FDeque::new(),
             loopback: Queue::new(),
             udp_loop: Queue::new(),
@@ -1008,8 +1008,11 @@ impl Core {
             return;
         }
         e.conn.shutdown_write();
-        if let Some(t) = e.orphan_since.replace(now) {
-            self.tcp.orphans.remove(&(t, id));
+        match e.orphan_since.replace(now) {
+            Some(t) => {
+                self.tcp.orphans.remove(&(t, id));
+            }
+            None => self.counters.tcp_orphans += 1,
         }
         // (an orphan that has been reset is over: it stays out of the set)
         if !e.orphan_reset {
@@ -1116,6 +1119,7 @@ impl Core {
         adm: &mut dyn Owner,
     ) {
         use netwire::tcp::{ACK, RST, SYN};
+        self.counters.tcp_segs_in += 1;
         let key = (dst, seg.dst_port, src, seg.src_port);
         if let Some(&id) = self.tcp.by_tuple.get(&key) {
             if let Some(e) = self.tcp.conns.get_mut(&id) {
@@ -1160,16 +1164,13 @@ impl Core {
                 }
                 if let Some(e) = self.tcp.conns.get_mut(&id) {
                     let owed = e.conn.owes_rst_reply();
-                    e.conn.on_segment(seg, now, &mut self.tcp.challenge_limiter);
-                    // (a reset for a bad ACK is under the limit of the resets for no connection)
+                    let limited = e.conn.stats.rst_limited;
+                    e.conn.on_segment(seg, now);
+                    // (a reset for a bad ACK is under the connection's own reply limit)
                     if !owed && e.conn.owes_rst_reply() {
-                        if self.tcp.rst_limiter.allow(now) {
-                            self.counters.tcp_rst_sent += 1;
-                        } else {
-                            e.conn.drop_rst_reply();
-                            self.counters.tcp_rst_rate_limited += 1;
-                        }
+                        self.counters.tcp_rst_sent += 1;
                     }
+                    self.counters.tcp_rst_rate_limited += e.conn.stats.rst_limited - limited;
                 }
                 self.tcp_arrived(id);
             }
@@ -1186,10 +1187,11 @@ impl Core {
                 if seg.has(RST) {
                     // RFC 5961 (S9-SPEC 5.2): only a reset at exactly RCV.NXT is acted on; the record's window is empty
                     if seg.seq == rec_rcv {
+                        self.counters.tcp_reset_received += 1;
                         self.tcp_forget_time_wait(&key);
                     }
                 } else {
-                    let (t, snd, rcv) = {
+                    let (t, snd, rcv, answer) = {
                         let r = self.tcp.time_wait.get_mut(&key).expect("looked up above");
                         // a retransmitted FIN starts the wait again (RFC 9293 3.10.7.4, S9-SPEC 5.8)
                         if seg.has(netwire::tcp::FIN) {
@@ -1202,15 +1204,19 @@ impl Core {
                                 .insert_reserved((r.until, key))
                                 .reserved();
                         }
-                        (r.tuple, r.snd_nxt, r.rcv_nxt)
-                    };
-                    // What takes sequence space (that FIN, a probe's byte) is answered. A pure ACK where one is expected is
-                    // not: two records, after a close from both ends at once, would answer each other for ever. A SYN, and
-                    // an ACK that is somewhere else, are answered a limited number of times (the challenge ACK).
-                    let answer = if seg.has(SYN) || (seg.seg_len() == 0 && seg.seq != rcv) {
-                        self.tcp.challenge_limiter.allow(now)
-                    } else {
-                        seg.seg_len() > 0
+                        // What takes sequence space (that FIN, a probe's byte) is answered. A pure ACK where one is expected is
+                        // not: two records, after a close from both ends at once, would answer each other for ever. A SYN, and
+                        // an ACK that is somewhere else, are answered a limited number of times (the challenge ACK), under the
+                        // record's limit.
+                        let answer = if seg.has(SYN) || (seg.seg_len() == 0 && seg.seq != r.rcv_nxt)
+                        {
+                            let allowed = r.replies.allow(now);
+                            self.counters.tcp_challenge_ack += u64::from(allowed);
+                            allowed
+                        } else {
+                            seg.seg_len() > 0
+                        };
+                        (r.tuple, r.snd_nxt, r.rcv_nxt, answer)
                     };
                     if answer {
                         self.tcp_send_raw(t.local, t.remote, t.lport, t.rport, snd, rcv, ACK, now);
@@ -1307,6 +1313,7 @@ impl Core {
         let mut e = entry(conn, Some(lid));
         e.admitted = bytes;
         self.tcp.conns.insert_reserved(id, e).reserved();
+        self.tcp_take_notes(id);
         self.tcp_touch(id);
         self.tcp_report(TcpEvent::Admitted {
             listener: lid,
@@ -1362,6 +1369,8 @@ impl Core {
     /// Wrap TCP bytes in IP in a frame slot and route it: to the loopback queue, or toward the next hop. One copy, of `bytes` into the slot.
     fn tcp_emit(&mut self, src: Ip, dst: Ip, bytes: &[u8], now: Instant) {
         let Some(c) = self.cfg else { return };
+        // (every segment handed to IP, one a full queue or a missing route then drops included: those have counters of their own)
+        self.counters.tcp_segs_out += 1;
         if is_loopback(dst) || dst == c.addr {
             if self.tcp.loopback.len() >= LOOPBACK_QUEUE {
                 self.counters.tcp_loopback_dropped += 1;
@@ -1396,15 +1405,30 @@ impl Core {
         );
     }
 
+    /// Add what connection `id` noted since it was last asked to the stack's counters.
+    fn tcp_take_notes(&mut self, id: ConnId) {
+        let Some(e) = self.tcp.conns.get_mut(&id) else {
+            return;
+        };
+        let notes = e.conn.take_notes();
+        let k = &mut self.counters;
+        k.tcp_wscale_on += notes.wscale_on;
+        k.tcp_wscale_clamped += notes.wscale_clamped;
+        k.tcp_ooo_pruned += notes.ooo_pruned;
+        k.tcp_ooo_dropped += notes.ooo_dropped;
+        k.tcp_challenge_ack += notes.challenge_acks;
+        k.tcp_retransmit_timeout += notes.retransmit_timeouts;
+        k.tcp_fast_retransmit += notes.fast_retransmits;
+        k.tcp_partial_ack += notes.partial_acks;
+        k.tcp_persist_probe += notes.persist_probes;
+        k.tcp_delayed_ack += notes.delayed_acks;
+        k.tcp_reset_received += notes.rst_received;
+        k.tcp_options_seen += notes.options_seen;
+    }
+
     /// Translate what a connection reported into events for the application, and free it if it is over.
     fn tcp_collect(&mut self, id: ConnId, now: Instant) {
-        if let Some(e) = self.tcp.conns.get_mut(&id) {
-            let notes = e.conn.take_notes();
-            self.counters.tcp_wscale_on += notes.wscale_on;
-            self.counters.tcp_wscale_clamped += notes.wscale_clamped;
-            self.counters.tcp_ooo_pruned += notes.ooo_pruned;
-            self.counters.tcp_ooo_dropped += notes.ooo_dropped;
-        }
+        self.tcp_take_notes(id);
         if let Some(e) = self.tcp.conns.get(&id) {
             // an abort's reset not yet taken: the connection stays until it is (the pass that takes it comes back here)
             if e.conn.owes_reset() {
@@ -1471,6 +1495,7 @@ impl Core {
                     }
                 }
                 CEvent::Reset(why) => {
+                    self.counters.tcp_timed_out += u64::from(why == Reason::TimedOut);
                     let ev = if !e.established {
                         if e.from.is_some() {
                             None // a half-open passive connection timing out: the listener never knew it
@@ -1529,6 +1554,7 @@ impl Core {
                     snd_nxt: e.conn.snd_nxt(),
                     rcv_nxt: e.conn.rcv_nxt(),
                     until: now + nettcp::conn::TIME_WAIT,
+                    replies: e.conn.reply_limit(),
                 };
                 let announce = e.orphan_since.is_none();
                 // the ACK of the peer's FIN is still owed: send it now, the record answers any later retransmission
@@ -1650,6 +1676,7 @@ impl Core {
             if let Some(e) = self.tcp.conns.get_mut(&id) {
                 e.conn.on_timer(now);
             }
+            self.tcp_take_notes(id);
             self.tcp_touch(id);
         }
         self.tcp.due.clear();

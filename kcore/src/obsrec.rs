@@ -104,8 +104,6 @@ struct Cell {
     prev: AtomicU32,
     /// The call a `Call` registration waits for (CALL2: the call's reply id, 64 bits; the kind word holds only its tag).
     call: AtomicU64,
-    /// A wake of this record found no room in a caller's answer (`Shared::take_owed`).
-    owed: AtomicBool,
     /// The signal word that matched the record's `Mask` and removed it (OLF5; 0: none). Written by the mutation that unlinks the record, under the
     /// object's lock, before it unlinks it; cleared at registration; taken by the record's own thread when its wait ends.
     matched: latch::Word,
@@ -115,6 +113,11 @@ struct Cell {
     /// The record's place on a hart's list of port waiters whose thread's priority changed (`portwait::PortHooks`), and whether it is on one.
     refile_next: AtomicU32,
     refile_queued: AtomicBool,
+    /// The record's place on the chain of an answer whose wake vector had no room (`observe::Answer`), and whether it is on one. Not part of [`Rec`]: a
+    /// registration or a retirement never touches them.
+    /// (The model checkers' atomics, so that they interleave a claim with the owner's drain.)
+    wake_next: crate::sync::AtomicU32,
+    wake_queued: crate::sync::AtomicBool,
     /// The next free record while this one is on the free stack ([`RecArena::pop_free`]; meaningless otherwise).
     free_next: AtomicU32,
 }
@@ -133,11 +136,12 @@ impl Cell {
             next: AtomicU32::new(NIL),
             prev: AtomicU32::new(NIL),
             call: AtomicU64::new(0),
-            owed: AtomicBool::new(false),
             matched: latch::Word::new(0),
             bucket: AtomicU32::new(0),
             refile_next: AtomicU32::new(NIL),
             refile_queued: AtomicBool::new(false),
+            wake_next: crate::sync::AtomicU32::new(NIL),
+            wake_queued: crate::sync::AtomicBool::new(false),
             free_next: AtomicU32::new(NIL),
         }
     }
@@ -458,21 +462,50 @@ impl RecArena {
         }
     }
 
-    /// Flag record `i` owed (a wake that found no room in a caller's answer). Whether it already was.
-    pub fn set_owed(&self, i: u32) -> bool {
-        self.cell(i as usize)
-            .is_some_and(|c| c.owed.swap(true, Relaxed))
+    /// Claim record `i` for the chain of an answer whose wake vector is full: true when the caller owns it now, and then it must link it and drain it
+    /// ([`RecArena::wake_unchain`]); false when it is on some answer's chain already, whose owner wakes it after its delivery clears the flag, so after
+    /// the caller's match wrote its word and unlinked the record.
+    pub(crate) fn wake_chain_claim(&self, i: u32) -> bool {
+        let Some(c) = self.cell(i as usize) else {
+            debug_assert!(false, "a record off a list is past the table");
+            return false;
+        };
+        // (a `swap` and not a compare-exchange: a claim that loses must still write, so that the owner's clear reads from it and takes in what the
+        // loser wrote before it)
+        // (the negative control `fault-wake-chain-no-flag`: the append takes a record that is on another answer's chain, and rewrites its link)
+        if cfg!(feature = "fault-wake-chain-no-flag") {
+            c.wake_queued.store(true, crate::sync::Ordering::Release);
+        } else if c.wake_queued.swap(true, crate::sync::Ordering::AcqRel) {
+            return false;
+        }
+        c.wake_next.store(NIL, crate::sync::Ordering::Relaxed);
+        true
     }
 
-    /// Take record `i`'s owed flag: whether it was set.
-    pub fn take_owed(&self, i: u32) -> bool {
-        self.cell(i as usize)
-            .is_some_and(|c| c.owed.swap(false, Relaxed))
+    /// Link record `next` after record `i` on a chain the caller owns both records of.
+    pub(crate) fn set_wake_next(&self, i: u32, next: u32) {
+        if let Some(c) = self.cell(i as usize) {
+            c.wake_next.store(next, crate::sync::Ordering::Relaxed);
+        }
     }
 
-    /// Is record `i` flagged owed?
-    pub fn is_owed(&self, i: u32) -> bool {
-        self.cell(i as usize).is_some_and(|c| c.owed.load(Relaxed))
+    /// Take record `i` off the chain the caller owns: the next record on it, and `i` is free to be chained again. The link is read **before** the flag
+    /// is cleared, so a collector that claims the record afterwards cannot change what the owner follows. The clear is a swap (`AcqRel`), not a store:
+    /// it takes in what a collector that lost the claim wrote before it (its match, a new thread's admission), which the thread's read and the wake that
+    /// follow must see.
+    pub(crate) fn wake_unchain(&self, i: u32) -> u32 {
+        let Some(c) = self.cell(i as usize) else {
+            return NIL;
+        };
+        let next = c.wake_next.load(crate::sync::Ordering::Relaxed);
+        c.wake_queued.swap(false, crate::sync::Ordering::AcqRel);
+        next
+    }
+
+    /// Is record `i` on the chain of some answer?
+    pub fn wake_queued(&self, i: u32) -> bool {
+        self.cell(i as usize)
+            .is_some_and(|c| c.wake_queued.load(crate::sync::Ordering::Relaxed))
     }
 
     /// A table of `cap` records holding this one's first records (growth, while the registry is the table's only owner).
@@ -483,9 +516,8 @@ impl RecArena {
             if let Some(r) = self.get(i) {
                 a.set(i, r);
             }
-            if self.is_owed(i) {
-                a.set_owed(i);
-            }
+            // (only while the registry is the table's only owner: no section is between its wakes and their delivery)
+            debug_assert!(!self.wake_queued(i), "a table grown with a wake on a chain");
             a.set_matched(i, self.matched(i));
         }
         a.rebuild_free();
