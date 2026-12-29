@@ -5,8 +5,7 @@
 //! `PagedStore` is written against the narrow `Vmos` trait (the few calls it needs on a RESIZABLE **RESERVE** VMO, KERNEL-V1-SPEC 4.3,
 //! SYSCALLS `vmo_create`, `vmo_commit`, `vmo_set_size`), so the host tests run its arithmetic against a fake that enforces the kernel's rules.
 
-use alloc::boxed::Box;
-use alloc::vec::Vec;
+use falloc::{FVec, Reserved};
 
 /// Why a store could not do what the tree asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,7 +23,7 @@ pub trait Store {
     fn new_file(&mut self) -> Self::File;
 
     /// Up to `n` bytes at `offset` of a file of length `len` (fewer at the end, none past it). `None`: no memory for the answer.
-    fn read(&self, f: &Self::File, len: usize, offset: usize, n: usize) -> Option<Vec<u8>>;
+    fn read(&self, f: &Self::File, len: usize, offset: usize, n: usize) -> Option<FVec<u8>>;
 
     /// Copy `data` in at `offset`; the tree has made the file long enough (`resize`) first.
     fn write(
@@ -55,20 +54,19 @@ pub const CHUNK: usize = 16 * 1024;
 /// (twice the counted memory) or, grown exactly, copied the whole file on every append and needed old plus new at once.
 pub struct Blob {
     len: usize,
-    chunks: Vec<Box<[u8]>>,
+    chunks: FVec<FVec<u8>>,
 }
 
 impl Blob {
-    fn read(&self, offset: usize, len: usize) -> Option<Vec<u8>> {
+    fn read(&self, offset: usize, len: usize) -> Option<FVec<u8>> {
         let start = offset.min(self.len);
         let end = start.saturating_add(len).min(self.len);
-        let mut out = Vec::new();
-        out.try_reserve_exact(end - start).ok()?;
+        let mut out = FVec::try_with_capacity(end - start).ok()?;
         let mut at = start;
         while at < end {
             let (c, o) = (at / CHUNK, at % CHUNK);
             let n = (CHUNK - o).min(end - at);
-            out.extend_from_slice(&self.chunks[c][o..o + n]);
+            out.try_extend_from_slice(&self.chunks[c][o..o + n]).ok()?;
             at += n;
         }
         Some(out)
@@ -95,18 +93,16 @@ impl Blob {
             self.chunks
                 .try_reserve_exact(missing)
                 .map_err(|_| StoreError::NoMemory)?;
-            let mut fresh: Vec<Box<[u8]>> = Vec::new();
-            fresh
-                .try_reserve_exact(missing)
-                .map_err(|_| StoreError::NoMemory)?;
+            let mut fresh: FVec<FVec<u8>> =
+                FVec::try_with_capacity(missing).map_err(|_| StoreError::NoMemory)?;
             for _ in 0..missing {
-                let mut c: Vec<u8> = Vec::new();
-                c.try_reserve_exact(CHUNK)
-                    .map_err(|_| StoreError::NoMemory)?;
-                c.resize(CHUNK, 0);
-                fresh.push(c.into_boxed_slice());
+                let mut c: FVec<u8> =
+                    FVec::try_with_capacity(CHUNK).map_err(|_| StoreError::NoMemory)?;
+                c.try_resize(CHUNK, 0).map_err(|_| StoreError::NoMemory)?;
+                fresh.try_push(c).reserved();
             }
-            self.chunks.extend(fresh);
+            // (room made above: this cannot refuse)
+            self.chunks.try_extend(fresh).reserved();
         } else {
             self.chunks.truncate(need);
             // the unused tail of the last chunk must read as zeros if the file grows again
@@ -131,11 +127,11 @@ impl Store for ChunkStore {
     fn new_file(&mut self) -> Blob {
         Blob {
             len: 0,
-            chunks: Vec::new(),
+            chunks: FVec::new(),
         }
     }
 
-    fn read(&self, f: &Blob, _len: usize, offset: usize, n: usize) -> Option<Vec<u8>> {
+    fn read(&self, f: &Blob, _len: usize, offset: usize, n: usize) -> Option<FVec<u8>> {
         f.read(offset, n)
     }
 
@@ -425,12 +421,11 @@ impl<V: Vmos> Store for PagedStore<V> {
         }
     }
 
-    fn read(&self, f: &PagedFile<V::Vmo>, len: usize, offset: usize, n: usize) -> Option<Vec<u8>> {
+    fn read(&self, f: &PagedFile<V::Vmo>, len: usize, offset: usize, n: usize) -> Option<FVec<u8>> {
         let start = offset.min(len);
         let end = start.saturating_add(n).min(len);
-        let mut out = Vec::new();
-        out.try_reserve_exact(end - start).ok()?;
-        out.resize(end - start, 0);
+        let mut out = FVec::try_with_capacity(end - start).ok()?;
+        out.try_resize(end - start, 0).ok()?;
         if end > start {
             let v = f.vmo.as_ref()?;
             self.vmos.read(v, start, &mut out).ok()?;

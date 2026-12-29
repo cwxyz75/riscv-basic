@@ -1888,8 +1888,9 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         }
         // A clone (or an open of an empty path) names the node it is on: no flag applies.
         let fl = if path.is_empty() { 0 } else { fl };
-        let (target, created_new) = if path.is_empty() {
-            (dir, false)
+        // (`made`: the directory and name of a node this open created, for `undo`, which must not need memory to find it again)
+        let (target, made) = if path.is_empty() {
+            (dir, None)
         } else {
             let comps = components(path)?;
             let (last, parents) = split_last(&comps)?;
@@ -1903,13 +1904,16 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                     if fl & flags::CREATE != 0 && fl & flags::EXCLUSIVE != 0 {
                         return Err(status::EXISTS.into());
                     }
-                    (id, false)
+                    (id, None)
                 }
                 Err(st) if st == status::NOT_FOUND && fl & flags::CREATE != 0 => {
                     if dir_rights & pr::CREATE == 0 {
                         return Err(denied.into());
                     }
-                    (self.backend.create_file(parent, last)?, true)
+                    (
+                        self.backend.create_file(parent, last)?,
+                        Some((parent, *last)),
+                    )
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -1924,28 +1928,28 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
             && (want & (pr::READ | pr::WRITE) != want
                 || fl & (flags::TRUNCATE | flags::APPEND | flags::DIRECTORY) != 0)
         {
-            return Err(self.undo(dir, path, created_new, status::BAD_REQUEST));
+            return Err(self.undo(made, status::BAD_REQUEST));
         }
         if fl & flags::DIRECTORY != 0 && !is_dir {
-            return Err(self.undo(dir, path, created_new, status::NOT_DIRECTORY));
+            return Err(self.undo(made, status::NOT_DIRECTORY));
         }
         if is_dir && fl & flags::DIRECTORY == 0 && !path.is_empty() {
-            return Err(self.undo(dir, path, created_new, status::IS_DIRECTORY));
+            return Err(self.undo(made, status::IS_DIRECTORY));
         }
         // Asking to write something read-only is refused (rights only shrink, and a read-only node never grants WRITE or CREATE).
         let readonly = self.backend.is_readonly(target);
         if !same_rights && readonly && want & (pr::WRITE | pr::CREATE) != 0 {
-            return Err(self.undo(dir, path, created_new, denied));
+            return Err(self.undo(made, denied));
         }
         if !same_rights && !is_dir && want & (pr::ENUMERATE | pr::CREATE) != 0 {
-            return Err(self.undo(dir, path, created_new, status::BAD_REQUEST));
+            return Err(self.undo(made, status::BAD_REQUEST));
         }
         if fl & flags::TRUNCATE != 0 && (is_dir || want & pr::WRITE == 0) {
-            return Err(self.undo(dir, path, created_new, status::BAD_REQUEST));
+            return Err(self.undo(made, status::BAD_REQUEST));
         }
         // APPEND is a flag of the stream and means writing (STR9)
         if fl & flags::APPEND != 0 && (is_dir || want & pr::WRITE == 0) {
-            return Err(self.undo(dir, path, created_new, status::BAD_REQUEST));
+            return Err(self.undo(made, status::BAD_REQUEST));
         }
         // The handle the client makes its stream from (STR17), answered before the connection so that a refusal leaves nothing to end; the effects of an open that must not be
         // done twice come after this check, as the connection's does. A lender counted for it is given back if the connection is not made.
@@ -1958,7 +1962,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
             {
                 Ok(Some((h, l))) => (stream, lent) = (Some(h), l),
                 Ok(None) => {}
-                Err(st) => return Err(self.undo(dir, path, created_new, st)),
+                Err(st) => return Err(self.undo(made, st)),
             }
         }
         let key = match self.add_conn_lent(account, endpoint, target, want, is_dir, ext, lent) {
@@ -1969,10 +1973,10 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 }
                 self.backend.unlend(target, lent);
                 return Err(match e {
-                    Refuse::NoMemory => self.undo(dir, path, created_new, no_memory()),
-                    Refuse::Quota => self.undo(dir, path, created_new, status::QUOTA),
+                    Refuse::NoMemory => self.undo(made, no_memory()),
+                    Refuse::Quota => self.undo(made, status::QUOTA),
                     // not something the port can watch (an event or a VMO passed as the "endpoint")
-                    _ => self.undo(dir, path, created_new, status::BAD_REQUEST),
+                    _ => self.undo(made, status::BAD_REQUEST),
                 });
             }
         };
@@ -1994,16 +1998,10 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         Ok((kind_byte(kind), stream))
     }
 
-    /// A node made for an open that is refused must not linger.
-    fn undo(&mut self, dir: B::Node, path: &[u8], created: bool, st: i32) -> OpenErr {
-        if created {
-            if let Ok(comps) = components(path) {
-                if let Some((last, parents)) = comps.split_last() {
-                    if let Ok(p) = self.backend.walk(dir, parents) {
-                        let _ = self.backend.unlink(p, last);
-                    }
-                }
-            }
+    /// A node made for an open that is refused must not linger. Allocates nothing: it is called when memory is what ran out.
+    fn undo(&mut self, made: Option<(B::Node, &[u8])>, st: i32) -> OpenErr {
+        if let Some((parent, name)) = made {
+            let _ = self.backend.unlink(parent, name);
         }
         OpenErr::Before(st)
     }

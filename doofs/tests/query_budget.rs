@@ -19,8 +19,8 @@ fn fs(blocks: u64) -> Fs<MemDevice> {
 }
 
 /// Every file has the size 0, so every file is in the built-in `size` index under the key 0: "tagged" nodes are the files.
-fn zero() -> Term {
-    Term::Eq(0u64.to_le_bytes().to_vec())
+fn zero() -> Term<'static> {
+    Term::Eq(&[0; 8])
 }
 
 /// Page to the end from `dir` (at most `max` hits a page), following the resume cursor or the last hit; the hits' ids, the number of

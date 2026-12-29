@@ -7,18 +7,27 @@
 //! Step 0 of the disk filesystem (FS-SPEC section 9.1) adds, as the reference every other implementation must match:
 //! a parent link and a modification time on every node, typed **attributes**, volume-wide **indexes** with back-fill,
 //! **queries** filtered to a subtree, and **symlinks** that are never followed here.
+//!
+//! **Memory (FA6, OD422).** Nothing here allocates except through `falloc`, and a refused allocation is `Error::NoMemory` with the tree as it was: every
+//! operation that changes the tree makes all the room its worst case needs before the first change. The paths that release (`release`, `unlink`,
+//! `attr_remove`, `owner_release`) and the ones the server runs where it cannot refuse (`observe`, `set_mtime`) allocate nothing at all: the room they
+//! need was kept by the operation that made the thing (the free list holds every node slot; the built-in indexes hold an entry for every live node).
 
 #![no_std]
 #![forbid(unsafe_code)]
 
-extern crate alloc;
-
+mod attrs;
+mod key;
 mod store;
 
-use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::vec::Vec;
+use attrs::Attrs;
 #[cfg(any(test, feature = "model"))]
 use core::cell::Cell;
+use core::ops::Bound;
+use falloc::{FMap, FSet, FVec, NoMemory, Reserved};
+use key::{Entry, Probe};
+
+pub use key::IndexKey;
 
 pub use store::{ChunkStore, Lenders, PagedFile, PagedStore, Store, StoreError, Vmos, CHUNK, PAGE};
 
@@ -71,7 +80,7 @@ struct Owner {
 /// so an id is never reused while the slot is (a file's owner is never mistaken for a later one) and every operation is O(1). Its growth is `try_reserve`,
 /// so a heap that refuses leaves the table as it was and the caller answers `NoMemory`.
 struct OwnerTable {
-    slots: Vec<OwnerSlot>,
+    slots: FVec<OwnerSlot>,
     /// The first free slot, `NO_SLOT` for none.
     free: u32,
     live: usize,
@@ -91,7 +100,7 @@ const NO_SLOT: u32 = u32::MAX;
 impl OwnerTable {
     fn new() -> OwnerTable {
         OwnerTable {
-            slots: Vec::new(),
+            slots: FVec::new(),
             free: NO_SLOT,
             live: 0,
             #[cfg(any(test, feature = "model"))]
@@ -146,11 +155,10 @@ impl OwnerTable {
         if self.refuse_growth {
             return Err(Error::NoMemory);
         }
-        self.slots.try_reserve(1).map_err(|_| Error::NoMemory)?;
-        self.slots.push(OwnerSlot {
+        self.slots.try_push(OwnerSlot {
             gen: 0,
             state: Ok(o),
-        });
+        })?;
         self.live += 1;
         Ok(u64::from(i))
     }
@@ -232,22 +240,22 @@ impl AttrType {
     }
 
     /// Check `value` against the type and return its **index key**: `U64` big-endian, `I64` big-endian with the sign bit
-    /// flipped (so signed order is bytewise order), `Bytes` and `Text` as they are.
-    pub fn key(self, value: &[u8]) -> Result<Vec<u8>, Error> {
+    /// flipped (so signed order is bytewise order), `Bytes` and `Text` as they are. The key borrows the value or holds its eight bytes: nothing is allocated.
+    pub fn key(self, value: &[u8]) -> Result<IndexKey<'_>, Error> {
         match self {
-            AttrType::Bytes => Ok(value.to_vec()),
+            AttrType::Bytes => Ok(IndexKey::Bytes(value)),
             AttrType::Text => core::str::from_utf8(value)
-                .map(|_| value.to_vec())
+                .map(|_| IndexKey::Bytes(value))
                 .map_err(|_| Error::BadValue),
             AttrType::U64 => {
                 let b: [u8; 8] = value.try_into().map_err(|_| Error::BadValue)?;
-                Ok(u64::from_le_bytes(b).to_be_bytes().to_vec())
+                Ok(IndexKey::Num(u64::from_le_bytes(b).to_be_bytes()))
             }
             AttrType::I64 => {
                 let b: [u8; 8] = value.try_into().map_err(|_| Error::BadValue)?;
-                Ok((i64::from_le_bytes(b) as u64 ^ (1 << 63))
-                    .to_be_bytes()
-                    .to_vec())
+                Ok(IndexKey::Num(
+                    (i64::from_le_bytes(b) as u64 ^ (1 << 63)).to_be_bytes(),
+                ))
             }
         }
     }
@@ -256,34 +264,36 @@ impl AttrType {
 /// A query's term on an index key (FS-SPEC 9.1): equality, or a range with the lower bound inclusive and the upper
 /// bound exclusive, either optional. The values are given as raw attribute values of the index's type.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Term {
-    Eq(Vec<u8>),
+pub enum Term<'a> {
+    Eq(&'a [u8]),
     Range {
-        lo: Option<Vec<u8>>,
-        hi: Option<Vec<u8>>,
+        lo: Option<&'a [u8]>,
+        hi: Option<&'a [u8]>,
     },
 }
 
 /// One query result: the node, its key, and its path relative to the directory queried.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Hit {
     pub id: NodeId,
-    pub key: Vec<u8>,
-    pub path: Vec<u8>,
+    pub key: FVec<u8>,
+    pub path: FVec<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct QueryResult {
-    pub hits: Vec<Hit>,
+    pub hits: FVec<Hit>,
     /// There were more matches than `max`, or the call's work budget ran out.
     pub more: bool,
     /// Set only when the budget stopped the call: the `(key, id)` of the last index entry examined, to ask again `after`. (When `max` stopped it,
     /// the last hit is the cursor.)
-    pub resume: Option<(Vec<u8>, NodeId)>,
+    pub resume: Option<(FVec<u8>, NodeId)>,
 }
 
-/// One entry of an index: the node's key and its id, in `(key, id)` order.
-type Entry = (Vec<u8>, NodeId);
+/// A user index or the names: an entry for each node, in `(key, id)` order.
+type Names = FMap<Entry<FVec<u8>>, ()>;
+/// The sizes and the modification times: their keys are eight bytes, so an entry is made without allocating.
+type Numbers = FMap<Entry<[u8; 8]>, ()>;
 
 /// How one parent walk of a query ended.
 enum Walk {
@@ -292,7 +302,7 @@ enum Walk {
     /// The call's budget ran out before the walk ended.
     OutOfBudget,
     /// The path relative to the directory.
-    Below(Vec<u8>),
+    Below(FVec<u8>),
 }
 
 impl Limits {
@@ -399,12 +409,12 @@ enum Data<F> {
         len: usize,
         file: F,
     },
-    Dir(BTreeMap<Vec<u8>, NodeId>),
+    Dir(FMap<FVec<u8>, NodeId>),
     Image {
         offset: u64,
         len: u64,
     },
-    Symlink(Vec<u8>),
+    Symlink(FVec<u8>),
     /// A socket node: its type (`proto::file::sock`), the handle the server keeps (taken when the node goes: `Fs::take_dead_handle`) and the tag the server watches
     /// it by when the owner's end closing is to remove the node.
     Socket {
@@ -430,11 +440,11 @@ struct Node<F> {
     parent: NodeId,
     /// The name of the entry in `parent` that names this node (empty for the root), so that a node's name is one read and not a search of its
     /// parent's entries (a query asks for it of every node: T192).
-    name: Vec<u8>,
+    name: FVec<u8>,
     /// Wall-clock time of the last content change (FS-SPEC 9.1).
     mtime: u64,
     /// Attributes: name to (type, value).
-    attrs: BTreeMap<Vec<u8>, (AttrType, Vec<u8>)>,
+    attrs: Attrs,
     /// Bytes of attributes charged to `max_meta`.
     attr_cost: usize,
     /// Who pays for this file's bytes (the acting owner when it was made).
@@ -462,27 +472,29 @@ struct Node<F> {
 pub struct Fs<S: Store = ChunkStore> {
     limits: Limits,
     store: S,
-    nodes: Vec<Option<Node<S::File>>>,
-    free: Vec<NodeId>,
+    nodes: FVec<Option<Node<S::File>>>,
+    /// The slots of `nodes` that are empty. Its capacity is at least `nodes.len()`, so freeing a node never allocates.
+    free: FVec<NodeId>,
     live: usize,
     bytes: usize,
     meta: usize,
     /// The wall clock the server last gave (`set_time`).
     now: u64,
     /// User indexes: attribute name to type.
-    indexes: BTreeMap<Vec<u8>, AttrType>,
+    indexes: FMap<FVec<u8>, AttrType>,
     /// The owners of file bytes, the root owner (the pool) among them.
     owners: OwnerTable,
     /// The built-in indexes, `(key, node)` of every node but the root: the node's name, its size and its modification time (the last two
     /// as 8 bytes, big-endian), and the user indexes, by attribute name. `query` is a range of one of them.
-    name_set: BTreeSet<Entry>,
-    size_set: BTreeSet<Entry>,
-    mtime_set: BTreeSet<Entry>,
-    index_sets: BTreeMap<Vec<u8>, BTreeSet<Entry>>,
+    /// (The three are kept with room for an entry of every live node, so that their entries can be taken out and put back with no allocation.)
+    name_set: Names,
+    size_set: Numbers,
+    mtime_set: Numbers,
+    index_sets: FMap<FVec<u8>, Names>,
     /// Bytes of `meta` that are the user-index entries (`entry_cost`): memory of this tree's own structures.
     entry_meta: usize,
     /// The nodes that have an attribute of each name: a `make_index` visits those and no others.
-    attr_nodes: BTreeMap<Vec<u8>, BTreeSet<NodeId>>,
+    attr_nodes: FMap<FVec<u8>, FSet<NodeId>>,
     /// Work counted for the tests of the step bounds: nodes visited by `owner_release`, entries and parent steps visited by `query`.
     #[cfg(any(test, feature = "model"))]
     steps: Cell<u64>,
@@ -491,12 +503,37 @@ pub struct Fs<S: Store = ChunkStore> {
     /// How many socket nodes are live, and the handles of those that are gone, not yet taken (`take_dead_handle`). The vector's room is made when a socket node is,
     /// for every live one, so that a node's removal never needs memory.
     sockets: usize,
-    dead: Vec<u64>,
+    dead: FVec<u64>,
+    /// Directories that were to be freed with entries in them: it cannot happen (a dying directory is empty), and if it does they are kept, not walked.
+    leaked: u64,
+}
+
+/// What a new node's first attribute needs, made before the node is.
+struct Initial {
+    attrs: Attrs,
+    cost: usize,
+    entry_cost: usize,
+    sets: AttrSets,
+    name: &'static [u8],
+}
+
+/// The room, and the parts, that putting one attribute into the volume's structures (`attr_nodes`, its index) needs.
+struct AttrSets {
+    /// The entry of `attr_nodes` for a name no node had: the key and the set, with room for the node.
+    holder: Option<(FVec<u8>, FSet<NodeId>)>,
+    /// The key of the index entry, when an index covers the attribute.
+    entry: Option<FVec<u8>>,
 }
 
 /// What an index entry of `key` costs: the key, the node's id and the set's own overhead.
 fn entry_cost(key: &[u8]) -> usize {
     key.len() + 8 + INDEX_ENTRY_OVERHEAD
+}
+
+/// The set an index is kept in.
+enum IndexSet<'a> {
+    Names(&'a Names),
+    Numbers(&'a Numbers),
 }
 
 /// The size a node reports (and the built-in `size` index keys): a file's length, a directory's entry count, an image's extent, a link's target.
@@ -507,6 +544,16 @@ fn node_size<F>(n: &Node<F>) -> u64 {
         Data::Image { len, .. } => *len,
         Data::Symlink(t) => t.len() as u64,
         Data::Socket { .. } => 0,
+    }
+}
+
+fn copy(b: &[u8]) -> Result<FVec<u8>, NoMemory> {
+    FVec::try_from_slice(b)
+}
+
+impl From<NoMemory> for Error {
+    fn from(_: NoMemory) -> Error {
+        Error::NoMemory
     }
 }
 
@@ -529,23 +576,24 @@ fn check_name(n: &[u8]) -> Result<(), Error> {
 }
 
 impl Fs<ChunkStore> {
-    pub fn new(limits: Limits) -> Fs {
+    /// An empty tree (`NoMemory` if even the root cannot be had).
+    pub fn new(limits: Limits) -> Result<Fs, NoMemory> {
         Fs::with_store(limits, ChunkStore)
     }
 }
 
 impl<S: Store> Fs<S> {
-    pub fn with_store(limits: Limits, store: S) -> Fs<S> {
+    pub fn with_store(limits: Limits, store: S) -> Result<Fs<S>, NoMemory> {
         let root = Node {
-            data: Data::Dir(BTreeMap::new()),
+            data: Data::Dir(FMap::new()),
             links: 1,
             refs: 0,
             readonly: false,
             cost: 0,
             parent: ROOT,
-            name: Vec::new(),
+            name: FVec::new(),
             mtime: 0,
-            attrs: BTreeMap::new(),
+            attrs: Attrs::new(),
             attr_cost: 0,
             owner: ROOT_OWNER,
             owner_prev: NO_NODE,
@@ -559,38 +607,45 @@ impl<S: Store> Fs<S> {
         };
         let mut owners = OwnerTable::new();
         // (the first slot: the root owner's id is 0)
-        let _ = owners.insert(Owner {
-            parent: None,
-            limit: usize::MAX,
-            used: 0,
-            conns: 1,
-            kids: 0,
-            first: ROOT,
-            spare_first: NO_NODE,
-        });
-        Fs {
+        owners
+            .insert(Owner {
+                parent: None,
+                limit: usize::MAX,
+                used: 0,
+                conns: 1,
+                kids: 0,
+                first: ROOT,
+                spare_first: NO_NODE,
+            })
+            .map_err(|_| NoMemory)?;
+        let mut nodes = FVec::try_with_capacity(1)?;
+        nodes.try_push(Some(root))?;
+        let mut free = FVec::new();
+        free.try_reserve(1)?;
+        Ok(Fs {
             limits,
             store,
-            nodes: alloc::vec![Some(root)],
-            free: Vec::new(),
+            nodes,
+            free,
             live: 1,
             bytes: 0,
             meta: 0,
             now: 0,
-            indexes: BTreeMap::new(),
+            indexes: FMap::new(),
             owners,
-            name_set: BTreeSet::new(),
-            size_set: BTreeSet::new(),
-            mtime_set: BTreeSet::new(),
-            index_sets: BTreeMap::new(),
+            name_set: FMap::new(),
+            size_set: FMap::new(),
+            mtime_set: FMap::new(),
+            index_sets: FMap::new(),
             entry_meta: 0,
-            attr_nodes: BTreeMap::new(),
+            attr_nodes: FMap::new(),
             #[cfg(any(test, feature = "model"))]
             steps: Cell::new(0),
             actor: ROOT_OWNER,
             sockets: 0,
-            dead: Vec::new(),
-        }
+            dead: FVec::new(),
+            leaked: 0,
+        })
     }
 
     // ------------------------------------------------------------------------------------------------ owners of file bytes (T294)
@@ -989,12 +1044,29 @@ impl<S: Store> Fs<S> {
         Ok(at)
     }
 
+    /// Room in the three built-in indexes for `entries` entries, kept: they are changed afterwards with no allocation.
+    fn reserve_built_ins(&mut self, entries: usize) -> Result<(), NoMemory> {
+        self.name_set.fit_for(entries)?;
+        self.size_set.fit_for(entries)?;
+        self.mtime_set.fit_for(entries)
+    }
+
+    fn dir_mut(&mut self, dir: NodeId) -> Result<&mut FMap<FVec<u8>, NodeId>, Error> {
+        match &mut self.node_mut(dir)?.data {
+            Data::Dir(m) => Ok(m),
+            _ => Err(Error::NotDirectory),
+        }
+    }
+
+    /// Make a node named `name` in `dir`. All the room is made first (the slot, its place on the free list, the name's two copies and the directory's
+    /// entry, the built-in indexes, the first attribute's); then nothing can fail.
     fn insert(
         &mut self,
         dir: NodeId,
         name: &[u8],
         data: Data<S::File>,
         extra: usize,
+        first: Option<Initial>,
     ) -> Result<NodeId, Error> {
         check_name(name)?;
         {
@@ -1017,9 +1089,26 @@ impl<S: Store> Fs<S> {
             }
         }
         let cost = name.len() + NODE_OVERHEAD + extra;
-        if self.live >= self.limits.max_nodes || self.meta + cost > self.limits.max_meta {
+        let attr_cost = first.as_ref().map_or(0, |a| a.cost);
+        if self.live >= self.limits.max_nodes || self.meta + cost + attr_cost > self.limits.max_meta
+        {
             return Err(Error::Quota);
         }
+        // (the room, all of it, before the first change)
+        let (entry_name, node_name, set_name) = (copy(name)?, copy(name)?, copy(name)?);
+        if self.free.is_empty() {
+            self.nodes.try_reserve(1)?;
+            // (a slot more means room on the free list for one more: a node's removal must not need memory)
+            let all = self.nodes.len() + 1;
+            self.free.try_reserve(all)?;
+        }
+        self.reserve_built_ins(self.live + 1)?;
+        self.dir_mut(dir)?.reserve(1)?;
+
+        let (attrs, attr_entry, initial) = match first {
+            Some(a) => (a.attrs, a.entry_cost, Some((a.name, a.sets))),
+            None => (Attrs::new(), 0, None),
+        };
         let node = Node {
             cost,
             data,
@@ -1027,10 +1116,10 @@ impl<S: Store> Fs<S> {
             refs: 0,
             readonly: false,
             parent: dir,
-            name: name.to_vec(),
+            name: node_name,
             mtime: self.now,
-            attrs: BTreeMap::new(),
-            attr_cost: 0,
+            attrs,
+            attr_cost,
             owner: self.actor,
             owner_prev: NO_NODE,
             owner_next: NO_NODE,
@@ -1045,22 +1134,25 @@ impl<S: Store> Fs<S> {
             self.nodes[id as usize] = Some(node);
             id
         } else {
-            self.nodes.try_reserve(1).map_err(|_| Error::NoMemory)?;
-            self.nodes.push(Some(node));
+            self.nodes.try_push(Some(node)).reserved();
             (self.nodes.len() - 1) as NodeId
         };
         self.live += 1;
-        self.meta += cost;
+        self.meta += cost + attr_cost;
+        self.entry_meta += attr_entry;
         let actor = self.actor;
         self.list_link(id, actor);
-        self.name_in(id);
+        self.name_in(id, set_name);
         self.sm_in(id);
+        if let Some((name, sets)) = initial {
+            self.attr_apply(id, name, sets);
+        }
         let now = self.now;
         self.sm_out(dir);
         let d = self.node_mut(dir)?;
         d.mtime = now;
         if let Data::Dir(m) = &mut d.data {
-            m.insert(name.to_vec(), id);
+            m.insert_reserved(entry_name, id).reserved();
         }
         self.sm_in(dir);
         Ok(id)
@@ -1068,11 +1160,11 @@ impl<S: Store> Fs<S> {
 
     pub fn create_file(&mut self, dir: NodeId, name: &[u8]) -> Result<NodeId, Error> {
         let file = self.store.new_file();
-        self.insert(dir, name, Data::File { len: 0, file }, 0)
+        self.insert(dir, name, Data::File { len: 0, file }, 0, None)
     }
 
     pub fn mkdir(&mut self, dir: NodeId, name: &[u8]) -> Result<NodeId, Error> {
-        self.insert(dir, name, Data::Dir(BTreeMap::new()), 0)
+        self.insert(dir, name, Data::Dir(FMap::new()), 0, None)
     }
 
     /// A read-only file whose contents are `len` bytes at `offset` of the boot image.
@@ -1084,7 +1176,7 @@ impl<S: Store> Fs<S> {
         len: u64,
     ) -> Result<NodeId, Error> {
         offset.checked_add(len).ok_or(Error::BadRange)?;
-        self.insert(dir, name, Data::Image { offset, len }, 0)
+        self.insert(dir, name, Data::Image { offset, len }, 0, None)
     }
 
     /// The `(offset, length)` of an image file.
@@ -1112,28 +1204,15 @@ impl<S: Store> Fs<S> {
             return Err(Error::Quota);
         }
         // (room for the handle of every live socket node, this one too, to wait to be taken: the removal of a node must not fail)
-        self.dead
-            .try_reserve(self.sockets + 1)
-            .map_err(|_| Error::NoMemory)?;
-        let id = self.insert(dir, name, Data::Socket { ty, handle, tag }, 0)?;
-        let owner = self.actor;
-        // (the node is the handle's until the mode is set: an attribute that cannot be had takes the node out again, without giving the handle back to the queue)
-        if let Err(e) = self.attr_set(
-            id,
+        self.dead.try_reserve(self.sockets + 1)?;
+        // (the mode is the node's first attribute, made with it: an attribute that cannot be had leaves no node)
+        let first = self.initial_attr(
             proto::file::ATTR_POSIX_MODE,
             AttrType::U64,
             &u64::from(mode).to_le_bytes(),
-        ) {
-            if let Ok(Node {
-                data: Data::Socket { handle: h, .. },
-                ..
-            }) = self.node_mut(id)
-            {
-                *h = NO_HANDLE;
-            }
-            let _ = self.unlink(dir, name);
-            return Err(e);
-        }
+        )?;
+        let owner = self.actor;
+        let id = self.insert(dir, name, Data::Socket { ty, handle, tag }, 0, Some(first))?;
         self.sockets += 1;
         self.owner_charge(owner, SOCKET_COST);
         self.node_mut(id)?.hold_cost = SOCKET_COST;
@@ -1147,8 +1226,14 @@ impl<S: Store> Fs<S> {
         if !matches!(n.data, Data::Socket { .. }) {
             return Err(Error::Invalid);
         }
-        let (parent, name) = (n.parent, n.name.clone());
-        self.unlink(parent, &name)
+        // (the name is read into the frame: removing a node allocates nothing; a name is at most `MAX_COMPONENT` bytes, checked when it was made)
+        let (parent, len) = (n.parent, n.name.len());
+        let mut name = [0u8; proto::file::MAX_COMPONENT];
+        let Some(dst) = name.get_mut(..len) else {
+            return Err(Error::BadName);
+        };
+        dst.copy_from_slice(&n.name);
+        self.unlink(parent, &name[..len])
     }
 
     /// [`Fs::remove_socket`] for a node whose handle the caller keeps (the server could not finish making it): the handle is not queued to be closed.
@@ -1294,6 +1379,9 @@ impl<S: Store> Fs<S> {
         {
             return Err(Error::Quota);
         }
+        // (the room, all of it, before the target is removed: the new name three times over and its place in the destination)
+        let (entry_name, node_name, set_name) = (copy(to_name)?, copy(to_name)?, copy(to_name)?);
+        self.dir_mut(to_dir)?.reserve(1)?;
         // (the built-in index entries of what changes: the two directories' sizes and times, and the moved node's name)
         self.sm_out(from_dir);
         self.sm_out(to_dir);
@@ -1314,14 +1402,14 @@ impl<S: Store> Fs<S> {
         let t = self.node_mut(to_dir)?;
         t.mtime = now;
         if let Data::Dir(m) = &mut t.data {
-            m.insert(to_name.to_vec(), src);
+            m.insert_reserved(entry_name, src).reserved();
         }
         self.meta = self.meta - old_cost + new_cost;
         let moved = self.node_mut(src)?;
         moved.cost = new_cost;
         moved.parent = to_dir;
-        moved.name = to_name.to_vec();
-        self.name_in(src);
+        moved.name = node_name;
+        self.name_in(src, set_name);
         self.sm_in(from_dir);
         self.sm_in(to_dir);
         Ok(())
@@ -1376,55 +1464,62 @@ impl<S: Store> Fs<S> {
         self.collect(id);
     }
 
+    /// Free node `id` if nothing names or holds it. Allocates nothing: the slot goes on a free list that has room for every slot. A dying directory is
+    /// empty (`unlink` and `rename` refuse a full one, and an unlinked directory takes no entries), so there is nothing to walk; one that were not is
+    /// kept, counted (`leaked`), not freed.
     fn collect(&mut self, id: NodeId) {
-        let mut work = alloc::vec![id];
-        while let Some(id) = work.pop() {
-            let dead = matches!(self.nodes.get(id as usize), Some(Some(n)) if n.links == 0 && n.refs == 0)
-                && id != ROOT;
-            if !dead {
-                continue;
-            }
-            if let Some(Some(n)) = self.nodes.get_mut(id as usize).map(|s| s.take()) {
-                self.list_unlink(n.owner, n.owner_prev, n.owner_next);
-                if n.spared {
-                    self.spare_unlink(n.owner, n.spare_prev, n.spare_next);
-                }
-                self.entry_meta -= self.index_remove(id, &n);
-                self.meta -= n.cost + n.attr_cost;
-                match n.data {
-                    Data::File { len, file } => {
-                        let e = eff(len, n.grant);
-                        self.owner_credit(n.owner, held_of(e, n.pinned) + n.hold_cost);
-                        self.bytes -= e;
-                        self.store.discard(file, len);
-                    }
-                    // Defence in depth: whatever a dying directory still names dies with it.
-                    Data::Dir(m) => {
-                        for &child in m.values() {
-                            if let Some(Some(c)) = self.nodes.get_mut(child as usize) {
-                                c.links = 0;
-                            }
-                            work.push(child);
-                        }
-                    }
-                    Data::Image { .. } | Data::Symlink(_) => {}
-                    Data::Socket { handle, .. } => {
-                        // (what the account paid for the node's handle comes back, and the handle goes to the server to close: the room for it was made with the node)
-                        self.owner_credit(n.owner, n.hold_cost);
-                        self.sockets = self.sockets.saturating_sub(1);
-                        if handle != NO_HANDLE {
-                            self.dead.push(handle);
-                        }
-                    }
-                }
-            }
-            self.free.push(id);
-            self.live -= 1;
+        let Some(Some(n)) = self.nodes.get(id as usize) else {
+            return;
+        };
+        if n.links != 0 || n.refs != 0 || id == ROOT {
+            return;
         }
+        if matches!(&n.data, Data::Dir(m) if !m.is_empty()) {
+            debug_assert!(false, "a dying directory that is not empty");
+            self.leaked = self.leaked.saturating_add(1);
+            return;
+        }
+        let Some(n) = self.nodes.get_mut(id as usize).and_then(Option::take) else {
+            return;
+        };
+        self.list_unlink(n.owner, n.owner_prev, n.owner_next);
+        if n.spared {
+            self.spare_unlink(n.owner, n.spare_prev, n.spare_next);
+        }
+        self.entry_meta -= self.index_remove(id, &n);
+        self.meta -= n.cost + n.attr_cost;
+        match n.data {
+            Data::File { len, file } => {
+                let e = eff(len, n.grant);
+                self.owner_credit(n.owner, held_of(e, n.pinned) + n.hold_cost);
+                self.bytes -= e;
+                self.store.discard(file, len);
+            }
+            Data::Dir(_) | Data::Image { .. } | Data::Symlink(_) => {}
+            Data::Socket { handle, .. } => {
+                // (what the account paid for the node's handle comes back, and the handle goes to the server to close: the room for it was made with the node)
+                self.owner_credit(n.owner, n.hold_cost);
+                self.sockets = self.sockets.saturating_sub(1);
+                if handle != NO_HANDLE {
+                    self.dead.try_push(handle).reserved();
+                }
+            }
+        }
+        self.free.try_push(id).reserved();
+        self.live -= 1;
+        // (the indexes keep room for the live nodes, not for the most there ever were)
+        self.name_set.lower_for(self.live);
+        self.size_set.lower_for(self.live);
+        self.mtime_set.lower_for(self.live);
+    }
+
+    /// Directories found non-empty when they were to be freed (always 0: a test and the server's log read it).
+    pub fn leaked(&self) -> u64 {
+        self.leaked
     }
 
     /// Up to `len` bytes of a file at `offset` (fewer at the end; empty past it).
-    pub fn read(&self, id: NodeId, offset: u64, len: usize) -> Result<Vec<u8>, Error> {
+    pub fn read(&self, id: NodeId, offset: u64, len: usize) -> Result<FVec<u8>, Error> {
         match &self.node(id)?.data {
             Data::File { len: flen, file } => self
                 .store
@@ -1921,43 +2016,54 @@ impl<S: Store> Fs<S> {
     }
 
     /// The name of `id` in its parent (none for the root).
-    fn name_of(&self, id: NodeId) -> Option<Vec<u8>> {
+    fn name_of(&self, id: NodeId) -> Option<&[u8]> {
         if id == ROOT {
             return None;
         }
         let n = self.node(id).ok()?;
-        (n.links != 0).then(|| n.name.clone())
+        (n.links != 0).then_some(&n.name[..])
     }
 
     /// The path of `id` relative to `below` (components joined by `/`), if `id` is strictly below it and linked. `left` is the call's remaining
     /// budget of steps: a walk that would spend more than it gives up (`OutOfBudget`), except when `first` (a call always finishes its first
-    /// walk, so that it makes progress). Steps taken are subtracted and counted.
-    fn path_below(&self, id: NodeId, below: NodeId, left: &mut usize, first: bool) -> Walk {
-        let mut parts: Vec<Vec<u8>> = Vec::new();
+    /// walk, so that it makes progress). Steps taken are subtracted and counted. `NoMemory` when the path cannot be held.
+    fn path_below(
+        &self,
+        id: NodeId,
+        below: NodeId,
+        left: &mut usize,
+        first: bool,
+    ) -> Result<Walk, NoMemory> {
+        // (the path is gathered backwards, each name's bytes reversed, and turned round at the end: one buffer, built root-last)
+        let mut path: FVec<u8> = FVec::new();
         let mut at = id;
         while at != below {
             if !first && *left == 0 {
-                return Walk::OutOfBudget;
+                return Ok(Walk::OutOfBudget);
             }
             *left = left.saturating_sub(1);
             self.step();
             let Ok(n) = self.node(at) else {
-                return Walk::Outside;
+                return Ok(Walk::Outside);
             };
             if n.links == 0 || at == ROOT {
-                return Walk::Outside;
+                return Ok(Walk::Outside);
             }
             let Some(name) = self.name_of(at) else {
-                return Walk::Outside;
+                return Ok(Walk::Outside);
             };
-            parts.push(name);
+            path.try_reserve(name.len() + 1)?;
+            if !path.is_empty() {
+                path.try_push(b'/').reserved();
+            }
+            path.try_extend(name.iter().rev().copied()).reserved();
             at = n.parent;
         }
-        if parts.is_empty() {
-            return Walk::Outside;
+        if path.is_empty() {
+            return Ok(Walk::Outside);
         }
-        parts.reverse();
-        Walk::Below(parts.join(&b'/'))
+        path.reverse();
+        Ok(Walk::Below(path))
     }
 
     /// How many directories below `root` `dir` is (0 for `root` itself); `Invalid` if `dir` is not at or below it.
@@ -1988,6 +2094,86 @@ impl<S: Store> Fs<S> {
         proto::file::valid_text(name).map_err(name_error)
     }
 
+    /// The room that putting attribute `name` (type `ty`, value `value`) into the volume's structures needs, for a node that does not have to exist
+    /// yet (`root`: it is the root, which no index holds). Nothing observable changes.
+    fn attr_reserve(
+        &mut self,
+        name: &[u8],
+        ty: AttrType,
+        value: &[u8],
+        root: bool,
+    ) -> Result<AttrSets, Error> {
+        let holder = match self.attr_nodes.get_mut(name) {
+            Some(set) => {
+                set.reserve(1)?;
+                None
+            }
+            None => {
+                self.attr_nodes.reserve(1)?;
+                let mut set = FSet::new();
+                set.reserve(1)?;
+                Some((copy(name)?, set))
+            }
+        };
+        let entry = match self.index_key(name, ty, value) {
+            Some(k) if !root => {
+                let k = copy(&k)?;
+                if let Some(set) = self.index_sets.get_mut(name) {
+                    set.reserve(1)?;
+                }
+                Some(k)
+            }
+            _ => None,
+        };
+        Ok(AttrSets { holder, entry })
+    }
+
+    /// Put node `id` into the holders of `name` and its index entry into the index, in the room `attr_reserve` made.
+    fn attr_apply(&mut self, id: NodeId, name: &[u8], sets: AttrSets) {
+        if let Some((key, mut set)) = sets.holder {
+            set.insert_reserved(id).map(drop).reserved();
+            self.attr_nodes
+                .insert_reserved(key, set)
+                .map(drop)
+                .reserved();
+        } else if let Some(set) = self.attr_nodes.get_mut(name) {
+            set.insert_reserved(id).map(drop).reserved();
+        }
+        if let Some(key) = sets.entry {
+            if let Some(set) = self.index_sets.get_mut(name) {
+                set.insert_reserved(Entry::new(key, id), ())
+                    .map(drop)
+                    .reserved();
+            }
+        }
+    }
+
+    /// The first attribute of a node about to be made: its own map, its cost and the volume's room.
+    fn initial_attr(
+        &mut self,
+        name: &'static [u8],
+        ty: AttrType,
+        value: &[u8],
+    ) -> Result<Initial, Error> {
+        Self::check_attr_name(name)?;
+        ty.key(value)?;
+        let entry_cost = self
+            .index_key(name, ty, value)
+            .map_or(0, |k| entry_cost(&k));
+        let cost = name.len() + value.len() + ATTR_OVERHEAD + entry_cost;
+        let mut attrs = Attrs::new();
+        attrs.reserve()?;
+        attrs.insert_reserved(copy(name)?, (ty, copy(value)?));
+        let sets = self.attr_reserve(name, ty, value, false)?;
+        Ok(Initial {
+            attrs,
+            cost,
+            entry_cost,
+            sets,
+            name,
+        })
+    }
+
     /// Set (replace) attribute `name` of `id`.
     pub fn attr_set(
         &mut self,
@@ -2011,44 +2197,69 @@ impl<S: Store> Fs<S> {
             }
         }
         // (an attribute that an index covers costs its index entry as well: the entry is the node's memory too)
-        let new_entry = self.entry_for(id, name, ty, value);
-        let new_cost = name.len()
-            + value.len()
-            + ATTR_OVERHEAD
-            + new_entry.as_ref().map_or(0, |k| entry_cost(k));
-        let old_entry = n
-            .attrs
-            .get(name)
-            .and_then(|(t, v)| self.entry_for(id, name, *t, v));
-        let old_cost = n.attrs.get(name).map_or(0, |(_, v)| {
-            name.len() + v.len() + ATTR_OVERHEAD + old_entry.as_ref().map_or(0, |k| entry_cost(k))
-        });
+        let new_entry = match self.index_key(name, ty, value) {
+            Some(k) if id != ROOT => entry_cost(&k),
+            _ => 0,
+        };
+        let new_cost = name.len() + value.len() + ATTR_OVERHEAD + new_entry;
+        let old = n.attrs.get(name);
+        let old_entry = match old {
+            Some((t, v)) if id != ROOT => self.index_key(name, *t, v).map_or(0, |k| entry_cost(&k)),
+            _ => 0,
+        };
+        let old_cost = old.map_or(0, |(_, v)| name.len() + v.len() + ATTR_OVERHEAD + old_entry);
         if new_cost > old_cost && self.meta + (new_cost - old_cost) > self.limits.max_meta {
             return Err(Error::Quota);
         }
-        if let Some(k) = old_entry {
-            self.entry_meta -= entry_cost(&k);
-            if let Some(set) = self.index_sets.get_mut(name) {
-                set.remove(&(k, id));
-            }
-        }
-        if let Some(k) = new_entry {
-            self.entry_meta += entry_cost(&k);
-            if let Some(set) = self.index_sets.get_mut(name) {
-                set.insert((k, id));
-            }
-        }
-        self.attr_nodes.entry(name.to_vec()).or_default().insert(id);
+        // (the room, all of it, before the first change)
+        let had = old.is_some();
+        let value_copy = copy(value)?;
+        let name_copy = if had {
+            None
+        } else {
+            self.node_mut(id)?.attrs.reserve()?;
+            Some(copy(name)?)
+        };
+        let sets = self.attr_reserve(name, ty, value, id == ROOT)?;
+        self.entry_remove(id, name);
+        self.entry_meta = self.entry_meta - old_entry + new_entry;
+        self.attr_apply(id, name, sets);
         let node = self.node_mut(id)?;
-        node.attrs.insert(name.to_vec(), (ty, value.to_vec()));
+        match name_copy {
+            Some(key) => node.attrs.insert_reserved(key, (ty, value_copy)),
+            None => node.attrs.replace(name, (ty, value_copy)),
+        }
         node.attr_cost = node.attr_cost - old_cost + new_cost;
         self.meta = self.meta - old_cost + new_cost;
         Ok(())
     }
 
-    pub fn attr_get(&self, id: NodeId, name: &[u8]) -> Result<(AttrType, Vec<u8>), Error> {
+    /// Take the index entry of node `id`'s present value of `name` out, if it has one (no allocation).
+    fn entry_remove(&mut self, id: NodeId, name: &[u8]) {
+        let Some(Some(n)) = self.nodes.get(id as usize) else {
+            return;
+        };
+        let Some((ty, v)) = n.attrs.get(name) else {
+            return;
+        };
+        if self.indexes.get(name) != Some(ty) || id == ROOT {
+            return;
+        }
+        let (Ok(k), Some(set)) = (ty.key(v), self.index_sets.get_mut(name)) else {
+            return;
+        };
+        let probe = (&k[..], id);
+        set.discard(&probe as &dyn Probe);
+    }
+
+    /// The type and value of attribute `name` of `id` (borrowed: nothing is allocated).
+    pub fn attr_get(&self, id: NodeId, name: &[u8]) -> Result<(AttrType, &[u8]), Error> {
         Self::check_attr_name(name)?;
-        self.node(id)?.attrs.get(name).cloned().ok_or(Error::NoAttr)
+        self.node(id)?
+            .attrs
+            .get(name)
+            .map(|(t, v)| (*t, &v[..]))
+            .ok_or(Error::NoAttr)
     }
 
     pub fn attr_remove(&mut self, id: NodeId, name: &[u8]) -> Result<(), Error> {
@@ -2057,32 +2268,32 @@ impl<S: Store> Fs<S> {
         if n.readonly || matches!(n.data, Data::Image { .. }) {
             return Err(Error::ReadOnly);
         }
-        let node = self.node_mut(id)?;
-        let (ty, v) = node.attrs.remove(name).ok_or(Error::NoAttr)?;
+        let Some((ty, v)) = n.attrs.get(name) else {
+            return Err(Error::NoAttr);
+        };
+        let entry = match self.index_key(name, *ty, v) {
+            Some(k) if id != ROOT => entry_cost(&k),
+            _ => 0,
+        };
+        let cost = name.len() + v.len() + ATTR_OVERHEAD + entry;
+        self.entry_remove(id, name);
         if let Some(set) = self.attr_nodes.get_mut(name) {
             set.remove(&id);
             if set.is_empty() {
                 self.attr_nodes.remove(name);
             }
         }
-        let entry = self.entry_for(id, name, ty, &v);
-        let mut cost = name.len() + v.len() + ATTR_OVERHEAD;
-        if let Some(k) = entry {
-            cost += entry_cost(&k);
-            self.entry_meta -= entry_cost(&k);
-            if let Some(set) = self.index_sets.get_mut(name) {
-                set.remove(&(k, id));
-            }
-        }
         let node = self.node_mut(id)?;
+        node.attrs.remove(name);
         node.attr_cost -= cost;
         self.meta -= cost;
+        self.entry_meta -= entry;
         Ok(())
     }
 
-    /// The attribute names of `id` in bytewise order.
-    pub fn attr_list(&self, id: NodeId) -> Result<Vec<Vec<u8>>, Error> {
-        Ok(self.node(id)?.attrs.keys().cloned().collect())
+    /// The attribute names of `id` in bytewise order (borrowed: nothing is allocated).
+    pub fn attr_list(&self, id: NodeId) -> Result<impl Iterator<Item = &[u8]>, Error> {
+        Ok(self.node(id)?.attrs.iter().map(|(n, _)| n))
     }
 
     /// Create an index on attribute `name` of type `ty` and back-fill it. Nothing changes on error.
@@ -2093,13 +2304,8 @@ impl<S: Store> Fs<S> {
         }
         // the back-fill: every value of that type must be indexable, and its entries are charged. Only the nodes that have the attribute are visited
         // (`attr_nodes`), twice: the work follows the attributes of that name, not the nodes of the tree
-        let ids: Vec<NodeId> = self
-            .attr_nodes
-            .get(name)
-            .map(|s| s.iter().copied().collect())
-            .unwrap_or_default();
         let mut entries = 0usize;
-        for &i in &ids {
+        for &i in self.attr_nodes.get(name).into_iter().flat_map(FSet::iter) {
             self.step();
             let Some((t, v)) = self.node(i).ok().and_then(|n| n.attrs.get(name)) else {
                 continue;
@@ -2118,56 +2324,72 @@ impl<S: Store> Fs<S> {
         if self.meta + cost + entries > self.limits.max_meta {
             return Err(Error::Quota);
         }
-        let mut set = BTreeSet::new();
-        for &i in &ids {
+        // the new index is built aside, and the room for it in the two maps made, before anything changes
+        let mut set: Names = FMap::new();
+        for &i in self.attr_nodes.get(name).into_iter().flat_map(FSet::iter) {
             self.step();
             if i == ROOT {
                 continue;
             }
-            let Some(Some(n)) = self.nodes.get_mut(i as usize) else {
+            let Some((t, v)) = self.node(i).ok().and_then(|n| n.attrs.get(name)) else {
                 continue;
             };
-            if let Some((t, v)) = n.attrs.get(name) {
-                if *t == ty {
-                    if let Ok(k) = ty.key(v) {
-                        n.attr_cost += entry_cost(&k);
-                        set.insert((k, i));
-                    }
+            if *t == ty {
+                if let Ok(k) = ty.key(v) {
+                    set.try_insert(Entry::new(copy(&k)?, i), ())?;
                 }
+            }
+        }
+        let (index_name, set_name) = (copy(name)?, copy(name)?);
+        self.indexes.reserve(1)?;
+        self.index_sets.reserve(1)?;
+        for e in set.keys() {
+            if let Some(Some(n)) = self.nodes.get_mut(e.id() as usize) {
+                n.attr_cost += entry_cost(e.key());
             }
         }
         self.meta += cost + entries;
         self.entry_meta += entries;
-        self.indexes.insert(name.to_vec(), ty);
-        self.index_sets.insert(name.to_vec(), set);
+        self.indexes
+            .insert_reserved(index_name, ty)
+            .map(drop)
+            .reserved();
+        self.index_sets
+            .insert_reserved(set_name, set)
+            .map(drop)
+            .reserved();
         Ok(())
     }
 
     /// The user indexes (name, type) in bytewise order. The built-in ones are not listed.
-    pub fn indexes(&self) -> Vec<(Vec<u8>, AttrType)> {
-        self.indexes.iter().map(|(n, t)| (n.clone(), *t)).collect()
+    pub fn indexes(&self) -> impl Iterator<Item = (&[u8], AttrType)> {
+        self.indexes.iter().map(|(n, t)| (&n[..], *t))
     }
 
     // ------------------------------------------------------------------------------------------------ the index sets (IOL7)
 
-    /// The user-index entry that attribute `name` (of type `ty`, value `value`) of node `id` makes, if an index of that name and type exists and the
-    /// node is not the root (which no query returns): its key.
-    fn entry_for(&self, id: NodeId, name: &[u8], ty: AttrType, value: &[u8]) -> Option<Vec<u8>> {
-        if id == ROOT || self.indexes.get(name) != Some(&ty) {
+    /// The key of the user-index entry that a value `value` of type `ty` for attribute `name` makes, if an index of that name and type exists.
+    fn index_key<'v>(&self, name: &[u8], ty: AttrType, value: &'v [u8]) -> Option<IndexKey<'v>> {
+        if self.indexes.get(name) != Some(&ty) {
             return None;
         }
         ty.key(value).ok()
     }
 
-    /// Put the node's `size` and `mtime` entries in the built-in sets.
+    /// Put the node's `size` and `mtime` entries in the built-in sets (in the room `reserve_built_ins` keeps: no allocation).
     fn sm_in(&mut self, id: NodeId) {
         if id == ROOT {
             return;
         }
         if let Some(Some(n)) = self.nodes.get(id as usize) {
             self.size_set
-                .insert((node_size(n).to_be_bytes().to_vec(), id));
-            self.mtime_set.insert((n.mtime.to_be_bytes().to_vec(), id));
+                .insert_reserved(Entry::new(node_size(n).to_be_bytes(), id), ())
+                .map(drop)
+                .reserved();
+            self.mtime_set
+                .insert_reserved(Entry::new(n.mtime.to_be_bytes(), id), ())
+                .map(drop)
+                .reserved();
         }
     }
 
@@ -2177,52 +2399,51 @@ impl<S: Store> Fs<S> {
             return;
         }
         if let Some(Some(n)) = self.nodes.get(id as usize) {
-            self.size_set
-                .remove(&(node_size(n).to_be_bytes().to_vec(), id));
-            self.mtime_set.remove(&(n.mtime.to_be_bytes().to_vec(), id));
+            let (size, mtime) = (node_size(n).to_be_bytes(), n.mtime.to_be_bytes());
+            self.size_set.discard(&(&size[..], id) as &dyn Probe);
+            self.mtime_set.discard(&(&mtime[..], id) as &dyn Probe);
         }
     }
 
-    fn name_in(&mut self, id: NodeId) {
+    fn name_in(&mut self, id: NodeId, name: FVec<u8>) {
         if id != ROOT {
-            if let Some(Some(n)) = self.nodes.get(id as usize) {
-                self.name_set.insert((n.name.clone(), id));
-            }
+            self.name_set
+                .insert_reserved(Entry::new(name, id), ())
+                .map(drop)
+                .reserved();
         }
     }
 
     fn name_out(&mut self, id: NodeId) {
         if id != ROOT {
             if let Some(Some(n)) = self.nodes.get(id as usize) {
-                self.name_set.remove(&(n.name.clone(), id));
+                self.name_set.discard(&(&n.name[..], id) as &dyn Probe);
             }
         }
     }
 
     /// A node that has been taken from `self.nodes` leaves every index: its name, size and time, and an entry for each attribute an index covers.
-    /// Returns the bytes of its entries in the user indexes (they were part of its `attr_cost`).
+    /// Returns the bytes of its entries in the user indexes (they were part of its `attr_cost`). Allocates nothing.
     fn index_remove(&mut self, id: NodeId, n: &Node<S::File>) -> usize {
         let mut freed = 0;
         if id == ROOT {
             return freed;
         }
-        self.name_set.remove(&(n.name.clone(), id));
-        self.size_set
-            .remove(&(node_size(n).to_be_bytes().to_vec(), id));
-        self.mtime_set.remove(&(n.mtime.to_be_bytes().to_vec(), id));
-        for name in n.attrs.keys() {
+        let (size, mtime) = (node_size(n).to_be_bytes(), n.mtime.to_be_bytes());
+        self.name_set.discard(&(&n.name[..], id) as &dyn Probe);
+        self.size_set.discard(&(&size[..], id) as &dyn Probe);
+        self.mtime_set.discard(&(&mtime[..], id) as &dyn Probe);
+        for (name, (ty, v)) in n.attrs.iter() {
             if let Some(set) = self.attr_nodes.get_mut(name) {
                 set.remove(&id);
                 if set.is_empty() {
                     self.attr_nodes.remove(name);
                 }
             }
-        }
-        for (name, (ty, v)) in &n.attrs {
             if self.indexes.get(name) == Some(ty) {
                 if let (Ok(k), Some(set)) = (ty.key(v), self.index_sets.get_mut(name)) {
                     freed += entry_cost(&k);
-                    set.remove(&(k, id));
+                    set.discard(&(&k[..], id) as &dyn Probe);
                 }
             }
         }
@@ -2230,30 +2451,40 @@ impl<S: Store> Fs<S> {
     }
 
     /// The type of an index and its set, for `query`.
-    fn index_set(&self, index: &[u8]) -> Result<(AttrType, &BTreeSet<Entry>), Error> {
+    fn index_set(&self, index: &[u8]) -> Result<(AttrType, IndexSet<'_>), Error> {
         Ok(if index == BUILTIN_NAME {
-            (AttrType::Bytes, &self.name_set)
+            (AttrType::Bytes, IndexSet::Names(&self.name_set))
         } else if index == BUILTIN_SIZE {
-            (AttrType::U64, &self.size_set)
+            (AttrType::U64, IndexSet::Numbers(&self.size_set))
         } else if index == BUILTIN_MTIME {
-            (AttrType::U64, &self.mtime_set)
+            (AttrType::U64, IndexSet::Numbers(&self.mtime_set))
         } else {
             let ty = *self.indexes.get(index).ok_or(Error::NoIndex)?;
-            (ty, self.index_sets.get(index).ok_or(Error::NoIndex)?)
+            (
+                ty,
+                IndexSet::Names(self.index_sets.get(index).ok_or(Error::NoIndex)?),
+            )
         })
     }
 
     /// A term's values as keys of the index's type: `(lo, hi, eq)`.
     #[allow(clippy::type_complexity)]
-    fn term_keys(
+    fn term_keys<'a>(
         ty: AttrType,
-        term: &Term,
-    ) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>), Error> {
+        term: &Term<'a>,
+    ) -> Result<
+        (
+            Option<IndexKey<'a>>,
+            Option<IndexKey<'a>>,
+            Option<IndexKey<'a>>,
+        ),
+        Error,
+    > {
         Ok(match term {
             Term::Eq(v) => (None, None, Some(ty.key(v)?)),
             Term::Range { lo, hi } => (
-                lo.as_deref().map(|v| ty.key(v)).transpose()?,
-                hi.as_deref().map(|v| ty.key(v)).transpose()?,
+                lo.map(|v| ty.key(v)).transpose()?,
+                hi.map(|v| ty.key(v)).transpose()?,
                 None,
             ),
         })
@@ -2267,23 +2498,36 @@ impl<S: Store> Fs<S> {
         &self,
         dir: NodeId,
         index: &[u8],
-        term: &Term,
+        term: &Term<'_>,
         after: Option<(&[u8], NodeId)>,
         max: usize,
     ) -> Result<QueryResult, Error> {
-        use core::ops::Bound;
         if !matches!(self.node(dir)?.data, Data::Dir(_)) {
             return Err(Error::NotDirectory);
         }
         let (ty, set) = self.index_set(index)?;
+        match set {
+            IndexSet::Names(set) => self.query_set(dir, ty, set, term, after, max),
+            IndexSet::Numbers(set) => self.query_set(dir, ty, set, term, after, max),
+        }
+    }
+
+    fn query_set<K: AsRef<[u8]> + 'static>(
+        &self,
+        dir: NodeId,
+        ty: AttrType,
+        set: &FMap<Entry<K>, ()>,
+        term: &Term<'_>,
+        after: Option<(&[u8], NodeId)>,
+        max: usize,
+    ) -> Result<QueryResult, Error> {
         let (lo, hi, eq) = Self::term_keys(ty, term)?;
         // the first entry that can match, and the first that is past the term
-        let mut start: Bound<Entry> = match (&eq, &lo) {
-            (Some(k), _) | (None, Some(k)) => Bound::Included((k.clone(), 0)),
+        let mut start: Bound<(&[u8], NodeId)> = match (&eq, &lo) {
+            (Some(k), _) | (None, Some(k)) => Bound::Included((&k[..], 0)),
             (None, None) => Bound::Unbounded,
         };
-        if let Some((ak, aid)) = after {
-            let past = (ak.to_vec(), aid);
+        if let Some(past) = after {
             let later = match &start {
                 Bound::Included(s) => past >= *s,
                 _ => true,
@@ -2293,17 +2537,30 @@ impl<S: Store> Fs<S> {
             }
         }
         let in_term = |key: &[u8]| match (&eq, &hi) {
-            (Some(e), _) => key == e.as_slice(),
-            (None, Some(h)) => key < h.as_slice(),
+            (Some(e), _) => key == &e[..],
+            (None, Some(h)) => key < &h[..],
             (None, None) => true,
         };
         let max = max.min(MAX_QUERY);
-        let mut hits: Vec<Hit> = Vec::new();
+        let mut hits: FVec<Hit> = FVec::new();
         let (mut more, mut spent) = (false, false);
-        let mut resume: Option<(Vec<u8>, NodeId)> = None;
+        let mut resume: Option<(&[u8], NodeId)> = None;
         let mut left = QUERY_BUDGET;
         let mut examined = false;
-        for (key, id) in set.range((start, Bound::Unbounded)) {
+        let probe: (&[u8], NodeId);
+        let from: Bound<&dyn Probe> = match start {
+            Bound::Included(s) => {
+                probe = s;
+                Bound::Included(&probe)
+            }
+            Bound::Excluded(s) => {
+                probe = s;
+                Bound::Excluded(&probe)
+            }
+            Bound::Unbounded => Bound::Unbounded,
+        };
+        for (entry, _) in set.range_from::<dyn Probe>(from) {
+            let (key, id) = (entry.key(), entry.id());
             if !in_term(key) {
                 break;
             }
@@ -2315,12 +2572,12 @@ impl<S: Store> Fs<S> {
             }
             left -= 1;
             self.step();
-            if *id == dir {
-                resume = Some((key.clone(), *id));
+            if id == dir {
+                resume = Some((key, id));
                 examined = true;
                 continue;
             }
-            match self.path_below(*id, dir, &mut left, !examined) {
+            match self.path_below(id, dir, &mut left, !examined)? {
                 Walk::OutOfBudget => {
                     // not examined: the cursor stays at the entry before it
                     more = true;
@@ -2333,25 +2590,33 @@ impl<S: Store> Fs<S> {
                         more = true;
                         break;
                     }
-                    hits.push(Hit {
-                        id: *id,
-                        key: key.clone(),
+                    hits.try_push(Hit {
+                        id,
+                        key: copy(key)?,
                         path,
-                    });
+                    })?;
                 }
             }
-            resume = Some((key.clone(), *id));
+            resume = Some((key, id));
             examined = true;
         }
         // (`resume` is for the budget only: when `max` stopped the call, the last hit is the cursor)
-        let resume = if spent { resume } else { None };
+        let resume = match resume.filter(|_| spent) {
+            Some((k, id)) => Some((copy(k)?, id)),
+            None => None,
+        };
         Ok(QueryResult { hits, more, resume })
     }
 
     /// The independent reading of `query`: every node of the tree looked at (its key rebuilt from the node itself), no index set, no budget. Every
     /// match, ordered by `(key, id)`. The model tests check `query`, paged to the end, against it.
     #[cfg(any(test, feature = "model"))]
-    pub fn query_by_scan(&self, dir: NodeId, index: &[u8], term: &Term) -> Result<Vec<Hit>, Error> {
+    pub fn query_by_scan(
+        &self,
+        dir: NodeId,
+        index: &[u8],
+        term: &Term<'_>,
+    ) -> Result<FVec<Hit>, Error> {
         if !matches!(self.node(dir)?.data, Data::Dir(_)) {
             return Err(Error::NotDirectory);
         }
@@ -2363,61 +2628,56 @@ impl<S: Store> Fs<S> {
             *self.indexes.get(index).ok_or(Error::NoIndex)?
         };
         let (lo, hi, eq) = Self::term_keys(ty, term)?;
-        let mut found: Vec<(Vec<u8>, NodeId)> = Vec::new();
+        let mut found: FVec<Hit> = FVec::new();
         for (i, slot) in self.nodes.iter().enumerate() {
             let id = i as NodeId;
             if slot.is_none() || id == ROOT || id == dir {
                 continue;
             }
-            let Some(key) = self.key_of(id, index, ty) else {
+            let Some(key) = self.key_of(id, index, ty)? else {
                 continue;
             };
             let hit = match (&eq, &lo, &hi) {
-                (Some(e), _, _) => &key == e,
+                (Some(e), _, _) => key[..] == e[..],
                 (None, l, h) => {
-                    l.as_ref().is_none_or(|l| key >= *l) && h.as_ref().is_none_or(|h| key < *h)
+                    l.as_ref().is_none_or(|l| key[..] >= l[..])
+                        && h.as_ref().is_none_or(|h| key[..] < h[..])
                 }
             };
             if !hit {
                 continue;
             }
             let mut left = usize::MAX;
-            if let Walk::Below(_) = self.path_below(id, dir, &mut left, true) {
-                found.push((key, id));
+            if let Walk::Below(path) = self.path_below(id, dir, &mut left, true)? {
+                found.try_push(Hit { id, key, path })?;
             }
         }
-        found.sort();
-        Ok(found
-            .into_iter()
-            .map(|(key, id)| {
-                let mut left = usize::MAX;
-                let path = match self.path_below(id, dir, &mut left, true) {
-                    Walk::Below(p) => p,
-                    _ => Vec::new(),
-                };
-                Hit { id, key, path }
-            })
-            .collect())
+        found.sort_unstable_by(|a, b| (&a.key, a.id).cmp(&(&b.key, b.id)));
+        Ok(found)
     }
 
     /// The index key of `id` for index `index`, if it has one.
     #[cfg(any(test, feature = "model"))]
-    fn key_of(&self, id: NodeId, index: &[u8], ty: AttrType) -> Option<Vec<u8>> {
-        let n = self.node(id).ok()?;
+    fn key_of(&self, id: NodeId, index: &[u8], ty: AttrType) -> Result<Option<FVec<u8>>, NoMemory> {
+        let Ok(n) = self.node(id) else {
+            return Ok(None);
+        };
         if index == BUILTIN_NAME {
-            return self.name_of(id);
+            return self.name_of(id).map(copy).transpose();
         }
         if index == BUILTIN_SIZE {
-            return Some(self.size(id).ok()?.to_be_bytes().to_vec());
+            return copy(&node_size(n).to_be_bytes()).map(Some);
         }
         if index == BUILTIN_MTIME {
-            return Some(n.mtime.to_be_bytes().to_vec());
+            return copy(&n.mtime.to_be_bytes()).map(Some);
         }
-        let (t, v) = n.attrs.get(index)?;
-        if *t != ty {
-            return None;
+        match n.attrs.get(index) {
+            Some((t, v)) if *t == ty => match ty.key(v) {
+                Ok(k) => copy(&k).map(Some),
+                Err(_) => Ok(None),
+            },
+            _ => Ok(None),
         }
-        ty.key(v).ok()
     }
 
     /// Create the symlink `name` in `dir` with `target`. `root` is the connection root the link is created through
@@ -2432,13 +2692,13 @@ impl<S: Store> Fs<S> {
         let depth = self.depth_below(dir, root)?;
         proto::file::check_link_target(target, depth).map_err(|_| Error::BadTarget)?;
         // (the target's bytes are charged like a name, in the same check as the rest of the cost: nothing changes on error)
-        self.insert(dir, name, Data::Symlink(target.to_vec()), target.len())
+        self.insert(dir, name, Data::Symlink(copy(target)?), target.len(), None)
     }
 
     /// The target of a symlink.
-    pub fn read_link(&self, id: NodeId) -> Result<Vec<u8>, Error> {
+    pub fn read_link(&self, id: NodeId) -> Result<&[u8], Error> {
         match &self.node(id)?.data {
-            Data::Symlink(t) => Ok(t.clone()),
+            Data::Symlink(t) => Ok(t),
             Data::Dir(_) => Err(Error::IsDirectory),
             _ => Err(Error::Invalid),
         }
@@ -2451,20 +2711,14 @@ impl<S: Store> Fs<S> {
         dir: NodeId,
         after: Option<&[u8]>,
         max: usize,
-    ) -> Result<Vec<(Vec<u8>, Kind)>, Error> {
+    ) -> Result<FVec<(FVec<u8>, Kind)>, Error> {
         let Data::Dir(m) = &self.node(dir)?.data else {
             return Err(Error::NotDirectory);
         };
         // (a heap that cannot hold the page, or a name of it, is `NoMemory` and nothing is kept)
-        let mut out: Vec<(Vec<u8>, Kind)> = Vec::new();
-        out.try_reserve_exact(max.min(m.len()))
-            .map_err(|_| Error::NoMemory)?;
+        let mut out: FVec<(FVec<u8>, Kind)> = FVec::try_with_capacity(max.min(m.len()))?;
         self.read_dir_visit(dir, after, max, |name, kind| {
-            let mut copy = Vec::new();
-            copy.try_reserve_exact(name.len())
-                .map_err(|_| Error::NoMemory)?;
-            copy.extend_from_slice(name);
-            out.push((copy, kind)); // (room: reserved above)
+            out.try_push((copy(name)?, kind)).reserved(); // (room: reserved above)
             Ok(())
         })?;
         Ok(out)
@@ -2495,8 +2749,7 @@ impl<S: Store> Fs<S> {
         };
         match after {
             Some(a) => {
-                let range = m
-                    .range::<[u8], _>((core::ops::Bound::Excluded(a), core::ops::Bound::Unbounded));
+                let range = m.range_from::<[u8]>(Bound::Excluded(a));
                 for (name, id) in range.take(max) {
                     visit(name, self.kind(*id)?, *id)?;
                 }
