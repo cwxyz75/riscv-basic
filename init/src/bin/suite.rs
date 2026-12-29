@@ -69350,8 +69350,8 @@ fn a_handler_runs_while_its_write_waits_for_room() -> Outcome {
     let Some(mut rig) = DiskRig::start("sigroom")? else {
         return Ok(());
     };
-    // (the volume is the 6 MiB disk: a budget of 16 pages (a limit of 32) keeps the promises small and MAKE_ROOM is asked many times)
-    let (fsd, mut root, fj) = rig.fsd(&["DIRTY_PAGES=16", "LAZY_WRITEBACK=1"])?;
+    // (a budget of 64 pages, a limit of 128: the file is more than twice that, so MAKE_ROOM is asked many times, and the signalled write's requests asked again promise nothing twice on the 6 MiB volume)
+    let (fsd, mut root, fj) = rig.fsd(&["DIRTY_PAGES=64", "LAZY_WRITEBACK=1"])?;
     root.mkdir(b"t").map_err(|e| msg_e(e, line!()))?;
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
