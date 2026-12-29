@@ -251,3 +251,31 @@ fn a_refused_create_open_leaves_no_file() {
         }
     }
 }
+
+/// A `CREATE | TRUNCATE` open that is refused leaves no file behind: a file just made is empty, and is not truncated.
+#[test]
+fn a_create_open_with_truncate_leaves_no_file_when_refused() {
+    let mut f = world();
+    f.srv.backend.set_size_refusal = Some(proto::file::status::NO_SPACE);
+    let flags = proto::file::flags::CREATE | proto::file::flags::TRUNCATE;
+    let msg = encode(op::OPEN, flags, pr::READ | pr::WRITE, "new");
+    let ch = f.channel();
+    f.srv.link.replies.clear();
+    f.srv.request(
+        Req {
+            key: f.root,
+            rid: 0,
+        },
+        &msg,
+        Some(ch),
+    );
+    let status = proto::file::decode_reply(&f.srv.link.replies[0].1)
+        .unwrap()
+        .status;
+    let there = f.open(f.root, "new", 0, pr::READ);
+    assert_eq!(
+        there.is_ok(),
+        status == 0,
+        "the open answered {status}, and the name is {there:?}"
+    );
+}

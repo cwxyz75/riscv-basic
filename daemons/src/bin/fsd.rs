@@ -1442,8 +1442,12 @@ impl FileBackend for Volume {
     }
 
     fn lookup(&mut self, dir: NodeId, name: &[u8]) -> Result<NodeId, i32> {
-        self.unmade
-            .admit(&mut self.fs, dir, name)
+        let listed = self.unmade.len();
+        let admitted = self.unmade.admit(&mut self.fs, dir, name);
+        if self.unmade.len() != listed {
+            self.changed();
+        }
+        admitted
             .and_then(|()| self.fs.lookup(dir, name))
             .map_err(|e| fstat(e, name.len()))
     }
@@ -1486,6 +1490,14 @@ impl FileBackend for Volume {
         to_name: &[u8],
         exclusive: bool,
     ) -> Result<(), i32> {
+        let listed = self.unmade.len();
+        let admitted = self
+            .unmade
+            .admit_rename(&mut self.fs, (from, from_name), (to, to_name));
+        if self.unmade.len() != listed {
+            self.changed();
+        }
+        admitted.map_err(|e| fstat(e, to_name.len().max(from_name.len())))?;
         self.after_writeback(
             |s| {
                 // a symlink must not end up where its target would climb above this connection's root (T117 8)

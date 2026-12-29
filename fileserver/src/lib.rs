@@ -2087,7 +2087,8 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
             }
         }
         // Truncate last: nothing destructive happens unless the open succeeds.
-        if fl & flags::TRUNCATE != 0 {
+        // (a file this open made is empty: truncating it could only refuse an open that has made a file)
+        if fl & flags::TRUNCATE != 0 && made.is_none() {
             if let Err(st) = self.backend.set_size(target, 0) {
                 if let Some(h) = stream {
                     self.link.close_handle(h);

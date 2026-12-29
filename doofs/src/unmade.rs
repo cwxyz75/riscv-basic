@@ -50,6 +50,27 @@ impl Unmade {
         }
     }
 
+    /// Before `from_name` of `from` is renamed to `to_name` of `to`.
+    pub fn admit_rename<D: Device>(
+        &mut self,
+        fs: &mut Fs<D>,
+        from: (NodeId, &[u8]),
+        to: (NodeId, &[u8]),
+    ) -> Result<(), FsError> {
+        // (a file renamed away from the name it is listed under could be written and renamed back)
+        self.admit(fs, from.0, from.1)?;
+        self.admit(fs, to.0, to.1)
+    }
+
+    /// How many are still listed (one that left the list changed the volume, or had been by someone else).
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
     /// Try again, each at most once and no more after a refusal for memory. `true`: the volume changed.
     pub fn retry<D: Device>(&mut self, fs: &mut Fs<D>) -> bool {
         let mut changed = false;
@@ -64,23 +85,20 @@ impl Unmade {
     }
 }
 
-/// Unlink entry `at`, if its name is still the file the open made, and forget it. `Err`: no memory, and it stays listed.
+/// Unlink entry `at`, if its name is still the file the open made, and forget it. `Err`: that could not be found out or done (no memory, a block not
+/// there yet, the device), and it stays listed.
 fn take_back<D: Device>(
     list: &mut FVec<(NodeId, FVec<u8>, NodeId)>,
     fs: &mut Fs<D>,
     at: usize,
 ) -> Result<(), FsError> {
     let (dir, name, node) = &list[at];
-    let r = match fs.lookup(*dir, name) {
-        Ok(id) if id == *node => fs.unlink(*dir, name),
-        Ok(_) => Ok(()),
-        Err(e) => Err(e),
-    };
-    match r {
-        Err(e @ FsError::Fs(Error::NoMemory)) => Err(e),
-        _ => {
-            list.swap_remove(at);
-            Ok(())
-        }
+    match fs.lookup(*dir, name) {
+        Ok(id) if id == *node => fs.unlink(*dir, name)?,
+        // (the name is another's, or nobody's: there is nothing to take back)
+        Ok(_) | Err(FsError::Fs(Error::NotFound)) => {}
+        Err(e) => return Err(e),
     }
+    list.swap_remove(at);
+    Ok(())
 }
