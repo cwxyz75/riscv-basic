@@ -29,26 +29,32 @@ extern "C" {
 
 #[no_mangle]
 pub unsafe extern "C" fn getc_unlocked(f: *mut c_void) -> c_int {
+    let _entry = crate::sig::enter();
     getc(f)
 }
 #[no_mangle]
 pub unsafe extern "C" fn getchar_unlocked() -> c_int {
+    let _entry = crate::sig::enter();
     getchar()
 }
 #[no_mangle]
 pub unsafe extern "C" fn putc_unlocked(c: c_int, f: *mut c_void) -> c_int {
+    let _entry = crate::sig::enter();
     putc(c, f)
 }
 #[no_mangle]
 pub unsafe extern "C" fn putchar_unlocked(c: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     putchar(c)
 }
 #[no_mangle]
 pub unsafe extern "C" fn fputs_unlocked(s: *const c_char, f: *mut c_void) -> c_int {
+    let _entry = crate::sig::enter();
     fputs(s, f)
 }
 #[no_mangle]
 pub unsafe extern "C" fn fgets_unlocked(s: *mut c_char, n: c_int, f: *mut c_void) -> *mut c_char {
+    let _entry = crate::sig::enter();
     fgets(s, n, f)
 }
 #[no_mangle]
@@ -71,6 +77,7 @@ pub unsafe extern "C" fn vasprintf(
     fmt: *const c_char,
     ap: *mut c_void,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     // (a `va_list` is passed on as it came: the size pass uses a copy, which the C ABI of this target makes a plain pointer)
     let n = vsnprintf(core::ptr::null_mut(), 0, fmt, ap);
     if n < 0 {
@@ -88,6 +95,7 @@ pub unsafe extern "C" fn vasprintf(
 /// `vdprintf` (`dprintf` is the variadic entry in `stdio.rs`): format and write to a descriptor.
 #[no_mangle]
 pub unsafe extern "C" fn vdprintf(fd: c_int, fmt: *const c_char, ap: *mut c_void) -> c_int {
+    let _entry = crate::sig::enter();
     let mut s: *mut c_char = core::ptr::null_mut();
     let n = vasprintf(&mut s, fmt, ap);
     if n < 0 {
@@ -224,8 +232,8 @@ pub static mut optind: c_int = 1;
 pub static mut opterr: c_int = 1;
 #[no_mangle]
 pub static mut optopt: c_int = 0;
-static GETOPT: rt::sync::Mutex<cfmt::getopt::GetOpt> =
-    rt::sync::Mutex::new(cfmt::getopt::GetOpt::new());
+static GETOPT: crate::sync::Mutex<cfmt::getopt::GetOpt> =
+    crate::sync::Mutex::new(cfmt::getopt::GetOpt::new());
 
 /// POSIX `getopt` (the core is `cfmt::getopt`): options end at the first argument that does not start with `-` (no permutation),
 /// `--` ends them, and a leading `:` in `optstring` makes a missing argument return `:` instead of `?`.
@@ -235,6 +243,7 @@ pub unsafe extern "C" fn getopt(
     argv: *const *mut c_char,
     optstring: *const c_char,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     optarg = core::ptr::null_mut();
     let mut st = GETOPT.lock();
     if optind == 0 {
@@ -291,8 +300,8 @@ pub struct COption {
     val: c_int,
 }
 
-static GETOPT_LONG: rt::sync::Mutex<cfmt::getopt_long::GetOptLong> =
-    rt::sync::Mutex::new(cfmt::getopt_long::GetOptLong::new());
+static GETOPT_LONG: crate::sync::Mutex<cfmt::getopt_long::GetOptLong> =
+    crate::sync::Mutex::new(cfmt::getopt_long::GetOptLong::new());
 
 /// GNU `getopt_long` (the core is `cfmt::getopt_long`, tested against the host's): options may follow operands (the vector is
 /// permuted so that the options come first) unless the option string starts with `+` or `POSIXLY_CORRECT` is set.
@@ -304,6 +313,7 @@ pub unsafe extern "C" fn getopt_long(
     longopts: *const COption,
     longind: *mut c_int,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     use cfmt::getopt_long::{Fault, LongOpt};
     optarg = core::ptr::null_mut();
     let mut st = GETOPT_LONG.lock();
@@ -475,6 +485,7 @@ pub extern "C" fn sysconf(name: c_int) -> core::ffi::c_long {
 
 #[no_mangle]
 pub unsafe extern "C" fn strndup(s: *const c_char, n: usize) -> *mut c_char {
+    let _entry = crate::sig::enter();
     let mut len = 0;
     while len < n && *s.add(len) != 0 {
         len += 1;
@@ -490,6 +501,7 @@ pub unsafe extern "C" fn strndup(s: *const c_char, n: usize) -> *mut c_char {
 
 #[no_mangle]
 pub unsafe extern "C" fn fseeko(f: *mut c_void, off: i64, whence: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     fseek(f, off, whence)
 }
 
@@ -598,7 +610,7 @@ fn mem_errno(status: i32) -> c_int {
 
 /// The pieces of the mappings `mmap` made (`mapcore`, which holds the logic and its host tests). A thread that changes the mappings holds the
 /// lock across its kernel calls, so the table and the address space agree whenever it is free.
-static MAPS: rt::sync::Mutex<mapcore::Table> = rt::sync::Mutex::new(mapcore::Table::new());
+static MAPS: crate::sync::Mutex<mapcore::Table> = crate::sync::Mutex::new(mapcore::Table::new());
 
 /// Commit `[off, off + len)` of `vmo`, in chunks the kernel takes; on a refusal the chunks committed are given back. The status, 0 when done.
 fn commit(vmo: u64, off: u64, len: u64) -> i32 {
@@ -697,6 +709,7 @@ pub extern "C" fn mmap(
     fd: c_int,
     off: i64,
 ) -> *mut c_void {
+    let _entry = crate::sig::enter();
     let failed = usize::MAX as *mut c_void;
     // (exactly one of private and shared)
     if flags & 0x3 == 0x3 || flags & 0x3 == 0 {
@@ -1189,6 +1202,7 @@ fn replace(me: u64, vmo: u64, at: usize, off: usize, len: usize, pf: u64) -> (us
 
 #[no_mangle]
 pub extern "C" fn munmap(addr: *mut c_void, len: usize) -> c_int {
+    let _entry = crate::sig::enter();
     let Some(size) = len.checked_add(PAGE - 1).map(|n| n / PAGE * PAGE) else {
         crate::errno::set(22);
         return -1;
@@ -1280,6 +1294,7 @@ fn make_writable(maps: &mut Table, me: u64, lo: usize, hi: usize) -> Result<(), 
 
 #[no_mangle]
 pub extern "C" fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     let Some(size) = len.checked_add(PAGE - 1).map(|n| n / PAGE * PAGE) else {
         crate::errno::set(22);
         return -1;
@@ -1385,6 +1400,7 @@ fn undo_commits(maps: &mut Table, fresh: &[Piece]) {
 /// `MS_ASYNC`). `MS_INVALIDATE` is accepted and does nothing: a mapping here is never a stale copy of the file.
 #[no_mangle]
 pub extern "C" fn msync(addr: *mut c_void, len: usize, flags: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     const MS_ASYNC: c_int = 1;
     const MS_INVALIDATE: c_int = 2;
     const MS_SYNC: c_int = 4;
@@ -1473,6 +1489,7 @@ pub struct Dir {
 
 #[no_mangle]
 pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut Dir {
+    let _entry = crate::sig::enter();
     let bytes = core::ffi::CStr::from_ptr(path).to_bytes();
     match crate::fd::dir_entries(bytes) {
         Ok(entries) => alloc::boxed::Box::into_raw(alloc::boxed::Box::new(Dir {
@@ -1520,6 +1537,7 @@ pub unsafe extern "C" fn readdir(d: *mut Dir) -> *mut Dirent {
 
 #[no_mangle]
 pub unsafe extern "C" fn closedir(d: *mut Dir) -> c_int {
+    let _entry = crate::sig::enter();
     drop(alloc::boxed::Box::from_raw(d));
     0
 }
@@ -1552,12 +1570,14 @@ pub unsafe extern "C" fn fnmatch(
 /// `dup2`: `to` shares `from`'s open file description.
 #[no_mangle]
 pub extern "C" fn dup2(from: c_int, to: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     crate::fd::dup_to(from, to, false, false)
 }
 
 /// `dup3`: `dup2` with `O_CLOEXEC` for the new descriptor, and `EINVAL` for the same number twice or any other flag.
 #[no_mangle]
 pub extern "C" fn dup3(from: c_int, to: c_int, flags: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     if flags & !crate::fd::O_CLOEXEC != 0 {
         crate::errno::set(22);
         return -1;
@@ -1567,11 +1587,13 @@ pub extern "C" fn dup3(from: c_int, to: c_int, flags: c_int) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn dup(fd: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     crate::fd::dup_from(fd, 0, false)
 }
 
 #[no_mangle]
 pub extern "C" fn _exit(code: c_int) -> ! {
+    let _entry = crate::sig::enter();
     crate::spawn::vfork_child_exit(code);
     rt::sys::exit(code)
 }
@@ -1614,6 +1636,7 @@ pub unsafe extern "C" fn regcomp(
     pattern: *const c_char,
     cflags: c_int,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     let pat = core::ffi::CStr::from_ptr(pattern).to_bytes();
     let flags = pregex::Flags {
         extended: cflags & 1 != 0,
@@ -1661,6 +1684,7 @@ pub unsafe extern "C" fn regexec(
 
 #[no_mangle]
 pub unsafe extern "C" fn regfree(preg: *mut RegexT) {
+    let _entry = crate::sig::enter();
     if !(*preg).private.is_null() {
         drop(alloc::boxed::Box::from_raw(
             (*preg).private as *mut pregex::Regex,
@@ -1704,6 +1728,7 @@ pub unsafe extern "C" fn regerror(
 /// The processors, counted from `/proc/cpuinfo` (UV6); one if there is no `/proc`.
 #[no_mangle]
 pub unsafe extern "C" fn sched_getaffinity(_pid: c_int, size: usize, set: *mut u64) -> c_int {
+    let _entry = crate::sig::enter();
     let mut n = 1usize;
     let fd = open(c"/proc/cpuinfo".as_ptr(), 0, 0);
     if fd >= 0 {
@@ -1788,7 +1813,7 @@ unsafe impl Send for EnvArray {}
 
 /// The lock of [`EnvArray`]: taken by the four editing calls only (`getenv` walks `environ` with no lock, as POSIX lets a program edit `environ` itself).
 /// A leaf: nothing is taken while it is held but the heap's own lock.
-static ENV: rt::sync::Mutex<EnvArray> = rt::sync::Mutex::new(EnvArray {
+static ENV: crate::sync::Mutex<EnvArray> = crate::sync::Mutex::new(EnvArray {
     v: alloc::vec::Vec::new(),
 });
 
@@ -1851,6 +1876,7 @@ impl EnvArray {
 
 #[no_mangle]
 pub unsafe extern "C" fn putenv(s: *mut c_char) -> c_int {
+    let _entry = crate::sig::enter();
     let b = core::ffi::CStr::from_ptr(s).to_bytes();
     let Some(eq) = b.iter().position(|&c| c == b'=') else {
         return unsetenv(s);
@@ -1877,6 +1903,7 @@ pub unsafe extern "C" fn setenv(
     value: *const c_char,
     overwrite: c_int,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     let n = core::ffi::CStr::from_ptr(name).to_bytes();
     if n.is_empty() || n.contains(&b'=') {
         crate::errno::set(22);
@@ -1923,6 +1950,7 @@ pub unsafe extern "C" fn setenv(
 
 #[no_mangle]
 pub unsafe extern "C" fn unsetenv(name: *const c_char) -> c_int {
+    let _entry = crate::sig::enter();
     let n = core::ffi::CStr::from_ptr(name).to_bytes();
     if n.is_empty() || n.contains(&b'=') {
         crate::errno::set(22);
@@ -1943,6 +1971,7 @@ pub unsafe extern "C" fn unsetenv(name: *const c_char) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn clearenv() -> c_int {
+    let _entry = crate::sig::enter();
     let mut g = ENV.lock();
     g.v.clear();
     if g.v.try_reserve(1).is_err() {
@@ -1982,6 +2011,7 @@ pub unsafe extern "C" fn strcasestr(h: *const c_char, n: *const c_char) -> *mut 
 /// `getline`: read up to and including a newline into a growing buffer.
 #[no_mangle]
 pub unsafe extern "C" fn getline(line: *mut *mut c_char, cap: *mut usize, f: *mut c_void) -> isize {
+    let _entry = crate::sig::enter();
     if (*line).is_null() || *cap == 0 {
         *cap = 128;
         *line = realloc(*line as *mut c_void, *cap) as *mut c_char;
@@ -2051,6 +2081,7 @@ pub unsafe extern "C" fn uname(u: *mut c_char) -> c_int {
 /// A path made absolute and cleaned of `.`, `..` and repeated slashes, and checked to exist (symlinks are not resolved).
 #[no_mangle]
 pub unsafe extern "C" fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char {
+    let _entry = crate::sig::enter();
     let p = core::ffi::CStr::from_ptr(path).to_bytes();
     let mut full: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
     if p.first() != Some(&b'/') {
@@ -2125,6 +2156,7 @@ unsafe fn temp_fill(tmpl: *mut c_char) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn mkstemp(tmpl: *mut c_char) -> c_int {
+    let _entry = crate::sig::enter();
     mkostemp_flags(tmpl, 0)
 }
 
@@ -2144,6 +2176,7 @@ pub(crate) unsafe fn mkostemp_flags(tmpl: *mut c_char, flags: c_int) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn mkdtemp(tmpl: *mut c_char) -> *mut c_char {
+    let _entry = crate::sig::enter();
     for _ in 0..100 {
         if !temp_fill(tmpl) {
             return core::ptr::null_mut();
@@ -2170,6 +2203,7 @@ pub unsafe extern "C" fn mktemp(tmpl: *mut c_char) -> *mut c_char {
 
 #[no_mangle]
 pub unsafe extern "C" fn lchown(path: *const c_char, uid: c_int, gid: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     chown(path, uid, gid)
 }
 
@@ -2485,6 +2519,7 @@ static mut CTIME_BUF: [u8; 32] = [0; 32];
 /// `asctime`: `Sun Jan  1 00:00:00 1970\n`, from a broken-down time (`struct tm`'s first nine ints).
 #[no_mangle]
 pub unsafe extern "C" fn asctime(tm: *const [i32; 9]) -> *mut c_char {
+    let _entry = crate::sig::enter();
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -2510,5 +2545,6 @@ pub unsafe extern "C" fn asctime(tm: *const [i32; 9]) -> *mut c_char {
 
 #[no_mangle]
 pub unsafe extern "C" fn ctime(t: *const i64) -> *mut c_char {
+    let _entry = crate::sig::enter();
     asctime(localtime(t))
 }

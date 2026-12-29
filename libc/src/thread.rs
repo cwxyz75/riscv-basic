@@ -7,11 +7,11 @@
 //! process-wide state (a single static `errno`).
 
 use crate::errno::ERANGE;
+use crate::sync::Mutex;
 use core::ffi::{c_char, c_int, c_long, c_void};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use rt::abi::signals;
 use rt::abi::status::Status;
-use rt::sync::Mutex;
 use rt::tls::{Tcb, KEYS};
 
 pub const EAGAIN: c_int = 11;
@@ -125,6 +125,8 @@ extern "C" fn thread_main(tcb_addr: usize, tid: usize) -> ! {
 /// End the calling thread. Whoever sets the second of EXITED and DETACHED owns the TCB's memory: the thread (if it was
 /// already detached) or `pthread_detach` (if the thread had already exited). The kernel frees the stack.
 unsafe fn exit_thread(t: *mut Tcb, ret: *mut c_void) -> ! {
+    // (never left: the thread ends)
+    let _entry = crate::sig::enter();
     crate::poll::retire_thread();
     // The thread leaves the list and gives back its slots of added modules (DL5), its cached blocks go back (LSC1), and `tp` lets go of the block before
     // anyone else may free it (a detacher or a joiner, once EXITED is set).
@@ -187,6 +189,7 @@ pub unsafe extern "C" fn pthread_create(
     start: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     arg: *mut c_void,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     let (detached, size) = if attr.is_null() {
         (false, STACK_BYTES)
     } else {
@@ -211,6 +214,11 @@ pub unsafe extern "C" fn pthread_create(
     };
     (*t).posix.start = Some(start);
     (*t).posix.arg = arg;
+    // (a new thread inherits its creator's signal mask; nothing is pending for it)
+    (*t).signal.mask.store(
+        crate::sig::me().mask.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
     if detached {
         (*t).posix.state.store(DETACHED, Ordering::SeqCst);
     }
@@ -305,6 +313,7 @@ unsafe fn handle_of(t: *mut Tcb) -> u64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_join(th: PthreadT, retval: *mut *mut c_void) -> c_int {
+    let _entry = crate::sig::enter();
     let t = th as *mut Tcb;
     if t == tcb() {
         return EDEADLK;
@@ -318,12 +327,12 @@ pub unsafe extern "C" fn pthread_join(th: PthreadT, retval: *mut *mut c_void) ->
             break;
         }
         // (`pthread_join` has no ENOMEM in POSIX either: a refused wait ends the process naming the status, as `pthread_once`'s)
-        expect_wait(rt::sys::futex_wait((*t).posix.state.as_ptr(), s, u64::MAX));
+        expect_wait(wait_on(&(*t).posix.state, s, u64::MAX, 0));
     }
     // it announced its exit; wait until the thread object is really finished (its stack is freed by the kernel then)
     let handle = handle_of(t);
     loop {
-        let w = rt::sys::object_wait(handle, signals::TERMINATED, u64::MAX);
+        let w = heard(rt::sys::object_wait(handle, signals::TERMINATED, u64::MAX));
         if w.status == 0 && w.a1 as u32 & signals::TERMINATED != 0 {
             break;
         }
@@ -356,6 +365,7 @@ pub unsafe extern "C" fn pthread_detach(th: PthreadT) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_exit(ret: *mut c_void) -> ! {
+    let _entry = crate::sig::enter();
     let t = tcb();
     if t.is_null() || (*t).posix.main {
         crate::stdlib::exit(0); // the last thread out ends the process
@@ -415,6 +425,7 @@ pub unsafe extern "C" fn pthread_setname_np(th: PthreadT, name: *const c_char) -
 /// compare (NM1).**
 #[no_mangle]
 pub unsafe extern "C" fn pthread_getname_np(th: PthreadT, buf: *mut c_char, len: usize) -> c_int {
+    let _entry = crate::sig::enter();
     if buf.is_null() {
         return EINVAL;
     }
@@ -561,7 +572,8 @@ pub(crate) fn expect_wait(r: rt::Ret) -> Status {
     }
 }
 
-/// `wait_on` with a bitset (`bits` 0: none).
+/// `wait_on` with a bitset (`bits` 0: none). An interrupt is a signal's: its handlers run here, and the caller looks at its word again (a lock's wait
+/// goes on, a condition wait may return).
 pub(crate) fn wait_flags(
     w: &AtomicU32,
     expected: u32,
@@ -576,12 +588,26 @@ pub(crate) fn wait_flags(
         0
     };
     if flags == 0 && bits == 0 {
-        return rt::sys::futex_wait(w.as_ptr(), expected, deadline);
+        return heard(rt::sys::futex_wait(w.as_ptr(), expected, deadline));
     }
     let r = rt::sys::futex_wait_ext(w.as_ptr(), expected, deadline, flags | bitset, bits);
     if shared && r.status() == Some(Status::BadState) {
         SHARED_REFUSED.store(true, Ordering::SeqCst);
-        return rt::sys::futex_wait_ext(w.as_ptr(), expected, deadline, bitset, bits);
+        return heard(rt::sys::futex_wait_ext(
+            w.as_ptr(),
+            expected,
+            deadline,
+            bitset,
+            bits,
+        ));
+    }
+    heard(r)
+}
+
+/// Run the handlers a `thread_interrupt` that ended the wait `r` was for.
+fn heard(r: rt::Ret) -> rt::Ret {
+    if r.status() == Some(Status::Interrupted) {
+        crate::sig::deliver();
     }
     r
 }
@@ -854,9 +880,9 @@ unsafe fn pi_lock(m: *mut Mutex_, wait: Wait) -> c_int {
                 }
                 return EINVAL;
             }
-            // (woken to look again)
+            // (a signal's interrupt: the handlers run, and the lock's wait goes on)
             Some(Status::Interrupted) => {
-                rt::sys::thread_yield();
+                crate::sig::deliver();
             }
             // (the kernel could not make the word's page: the call fails, and nothing was queued)
             Some(Status::NoMemory) => return 12,
@@ -889,15 +915,14 @@ unsafe fn pi_release(m: *mut Mutex_, kind: u32, tid: u64) {
         .is_err()
     {
         // (INTERRUPTED: a `thread_interrupt` ended the call before it handed over, with nothing changed; the interrupt is taken, so the call is made again, or
-        // the waiters are never woken)
+        // the waiters are never woken; the handlers run once the lock has been handed over)
+        let mut interrupted = false;
         loop {
             let s = Status::from_code(
                 rt::sys::futex_unlock_pi_flags(w.as_ptr(), futex_flags_of(kind)).status,
             );
             match s {
-                Some(Status::Interrupted) => {
-                    rt::sys::thread_yield();
-                }
+                Some(Status::Interrupted) => interrupted = true,
                 // (the word's page could not be made: the lock is not handed over, and the caller has let go of its mutex already; there is no way back, and the waiters
                 // would never be woken: the process ends naming the status)
                 Some(Status::NoMemory) | Some(Status::Quota) => {
@@ -906,6 +931,9 @@ unsafe fn pi_release(m: *mut Mutex_, kind: u32, tid: u64) {
                 }
                 _ => break,
             }
+        }
+        if interrupted {
+            crate::sig::deliver();
         }
     }
 }
@@ -1325,7 +1353,7 @@ pub unsafe extern "C" fn pthread_once(once: *mut AtomicU32, f: extern "C" fn()) 
             Err(_) => {
                 // (POSIX gives `pthread_once` no error to return, and a caller that ignores one would carry on before `f` had run: a wait the
                 // kernel refused for want of the word's page ends the process naming the status, `expect_wait`)
-                expect_wait(rt::sys::futex_wait((*once).as_ptr(), 1, u64::MAX));
+                expect_wait(wait_on(&*once, 1, u64::MAX, 0));
             }
         }
     }
@@ -1339,6 +1367,7 @@ static KEYS_MADE: AtomicU32 = AtomicU32::new(0);
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_key_create(key: *mut u32, _destructor: *const c_void) -> c_int {
+    let _entry = crate::sig::enter();
     // no count (OD406): the lowest freed key or a new one; refused (EAGAIN, POSIX's code) only when memory is
     let i = {
         let mut ids = KEY_USED.lock();
@@ -1367,6 +1396,7 @@ pub unsafe extern "C" fn pthread_key_create(key: *mut u32, _destructor: *const c
 
 #[no_mangle]
 pub extern "C" fn pthread_key_delete(key: u32) -> c_int {
+    let _entry = crate::sig::enter();
     if KEY_USED.lock().give(key) {
         0
     } else {
@@ -1481,6 +1511,7 @@ fn sleep_until(deadline: u64) -> u64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn nanosleep(req: *const Timespec, rem: *mut Timespec) -> c_int {
+    let _entry = crate::sig::enter();
     let ms = (*req)
         .tv_sec
         .saturating_mul(1000)
@@ -1503,11 +1534,13 @@ pub unsafe extern "C" fn nanosleep(req: *const Timespec, rem: *mut Timespec) -> 
 
 #[no_mangle]
 pub extern "C" fn sleep(s: u32) -> u32 {
+    let _entry = crate::sig::enter();
     sleep_until(rt::sys::clock_get() + u64::from(s) * 1000 + 1).div_ceil(1000) as u32
 }
 
 #[no_mangle]
 pub extern "C" fn usleep(us: u32) -> c_int {
+    let _entry = crate::sig::enter();
     if sleep_until(rt::sys::clock_get() + u64::from(us).div_ceil(1000) + 1) > 0 {
         crate::errno::set(4);
         return -1;

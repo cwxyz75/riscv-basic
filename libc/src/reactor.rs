@@ -8,11 +8,11 @@
 //! `sig`'s `VFORK_SAVED`, then `sig`'s `TABLE` (each may be taken with those before it held, none with one after it). Nothing that
 //! holds `CHILDREN` or `TABLE` calls into this module.
 
+use crate::sync::Mutex;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use rt::abi::port_flags;
 use rt::abi::signals as sg;
 use rt::abi::status::Status;
-use rt::sync::Mutex;
 use rt::sys;
 use waitcore::{Bound, Outcome, State, BATCH};
 
@@ -28,18 +28,33 @@ static TAKING: AtomicBool = AtomicBool::new(false);
 
 struct Libc {
     port: u64,
+    /// A sleep of this wait ended for `thread_interrupt`.
+    hit: core::cell::Cell<bool>,
+}
+
+impl Libc {
+    fn new(port: u64) -> Self {
+        Libc {
+            port,
+            hit: core::cell::Cell::new(false),
+        }
+    }
+
+    fn slept(&self, r: rt::Ret) {
+        self.hit.set(r.status() == Some(Status::Interrupted));
+    }
 }
 
 /// Make the port, if it is not there: false when the process may not or cannot have one.
 fn open() -> Option<Libc> {
     let port = PORT.load(Ordering::Acquire);
     if port != 0 {
-        return Some(Libc { port });
+        return Some(Libc::new(port));
     }
     let _g = OPENING.lock();
     let port = PORT.load(Ordering::Acquire);
     if port != 0 {
-        return Some(Libc { port });
+        return Some(Libc::new(port));
     }
     let p = sys::port_create();
     if p.status != 0 {
@@ -63,13 +78,13 @@ fn open() -> Option<Libc> {
     }
     KICK.store(kick, Ordering::Relaxed);
     PORT.store(port, Ordering::Release);
-    Some(Libc { port })
+    Some(Libc::new(port))
 }
 
 /// The port, if it is made.
 fn made() -> Option<Libc> {
     let port = PORT.load(Ordering::Acquire);
-    (port != 0).then_some(Libc { port })
+    (port != 0).then(|| Libc::new(port))
 }
 
 impl waitcore::Env for Libc {
@@ -174,7 +189,11 @@ impl waitcore::Env for Libc {
     }
 
     fn wait_port(&self, deadline: u64) {
-        sys::object_wait(self.port, sg::READABLE, deadline);
+        self.slept(sys::object_wait(self.port, sg::READABLE, deadline));
+    }
+
+    fn interrupted(&self) -> bool {
+        self.hit.take()
     }
 
     fn prepare_park(&self, w: usize) {
@@ -182,7 +201,7 @@ impl waitcore::Env for Libc {
     }
 
     fn park(&self, w: usize, deadline: u64) {
-        sys::futex_wait(word(w).as_ptr(), 0, deadline);
+        self.slept(sys::futex_wait(word(w).as_ptr(), 0, deadline));
     }
 
     fn unpark(&self, w: usize) {

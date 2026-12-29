@@ -1,5 +1,6 @@
 //! The signal table of a program: the dispositions, the masks and the flags set by `sigaction`, the blocked set and the pending set,
-//! and the one step that decides what is delivered next. Pure (no handler is called here); the C library runs the handler and puts
+//! and the one step that decides what is delivered next. The table and the process-wide pending set are the process's; the mask and the
+//! pending set of one thread are the caller's to keep and are passed in (SGN2). Pure (no handler is called here); the C library runs the handler and puts
 //! the blocked set back. Tested on the host against the host's own `sigaction` and `sigprocmask` (nesting, masks, `SA_NODEFER`,
 //! `SA_RESETHAND`).
 
@@ -11,7 +12,7 @@ pub struct SigTable {
     pub handler: [usize; 65],
     pub mask: [u64; 65],
     pub flags: [i32; 65],
-    pub blocked: u64,
+    /// The signals sent to the process and not yet taken by a thread.
     pub pending: u64,
 }
 
@@ -35,49 +36,60 @@ impl SigTable {
             handler: [SIG_DFL; 65],
             mask: [0; 65],
             flags: [0; 65],
-            blocked: 0,
             pending: 0,
         }
     }
 
-    /// Before `sig`'s disposition changes: a signal that is pending, not blocked and ignored (by `SIG_IGN` or by its default) was
+    /// Before `sig`'s disposition changes: a signal that is pending, not blocked (`blocked`: the caller's mask) and ignored (by `SIG_IGN` or by its default) was
     /// discarded when it came, and a handler installed now does not get it. A blocked one stays.
-    pub fn discard_ignored(&mut self, sig: i32) {
+    pub fn discard_ignored(&mut self, sig: i32, own: &mut u64, blocked: u64) {
         let ignored = match self.handler[sig as usize] {
             SIG_IGN => true,
             SIG_DFL => matches!(default_action(sig), Action::Ignore),
             _ => false,
         };
         let bit = 1u64 << (sig - 1);
-        if ignored && self.blocked & bit == 0 {
+        if ignored && blocked & bit == 0 {
             self.pending &= !bit;
+            *own &= !bit;
         }
     }
 
-    /// The pending signals that are not blocked.
-    pub fn open(&self) -> u64 {
-        self.pending & !self.blocked
+    /// The signals a thread with the pending set `own` and the mask `blocked` could be given now.
+    pub fn open(&self, own: u64, blocked: u64) -> u64 {
+        (self.pending | own) & !blocked
     }
 
-    /// Take the lowest-numbered pending signal that is not blocked, if any. When it has a handler (neither default nor ignored),
-    /// the blocked set grows by the handler's mask and, unless `nodefer` is set in its flags, the signal itself, and `resethand`
-    /// makes the disposition the default again, as `sigaction` says; the caller runs the handler and then sets `blocked` back to
-    /// `old_blocked`. The flag values are the caller's (they differ between systems).
-    pub fn take_ready(&mut self, nodefer: i32, resethand: i32) -> Option<Ready> {
-        let ready = self.pending & !self.blocked;
+    /// Take the lowest-numbered signal that is pending for the thread (`own`) or the process and is not in `blocked`, if any; one pending
+    /// for both is taken from the thread's set first. When it has a handler (neither default nor ignored), `blocked` grows by the
+    /// handler's mask and, unless `nodefer` is set in its flags, the signal itself, and `resethand` makes the disposition the default
+    /// again, as `sigaction` says; the caller runs the handler and then sets the mask back to `old_blocked`. The flag values are the
+    /// caller's (they differ between systems).
+    pub fn take_ready(
+        &mut self,
+        own: &mut u64,
+        blocked: &mut u64,
+        nodefer: i32,
+        resethand: i32,
+    ) -> Option<Ready> {
+        let ready = self.open(*own, *blocked);
         if ready == 0 {
             return None;
         }
         let sig = ready.trailing_zeros() as i32 + 1;
-        self.pending &= !bit(sig);
+        if *own & bit(sig) != 0 {
+            *own &= !bit(sig);
+        } else {
+            self.pending &= !bit(sig);
+        }
         let (handler, mask, flags) = (
             self.handler[sig as usize],
             self.mask[sig as usize],
             self.flags[sig as usize],
         );
-        let old_blocked = self.blocked;
+        let old_blocked = *blocked;
         if handler > SIG_IGN {
-            self.blocked |= mask | if flags & nodefer == 0 { bit(sig) } else { 0 };
+            *blocked |= mask | if flags & nodefer == 0 { bit(sig) } else { 0 };
             if flags & resethand != 0 {
                 self.handler[sig as usize] = SIG_DFL;
             }
@@ -191,24 +203,43 @@ mod tests {
         // ignored by its default, and by SIG_IGN: discarded
         t.pending = bit(chld) | bit(term);
         t.handler[term as usize] = SIG_IGN;
-        t.discard_ignored(chld);
-        t.discard_ignored(term);
-        assert_eq!(t.pending, 0);
+        let mut own = bit(chld);
+        t.discard_ignored(chld, &mut own, 0);
+        t.discard_ignored(term, &mut own, 0);
+        assert_eq!((t.pending, own), (0, 0));
         // blocked: it stays
         t.pending = bit(chld);
-        t.blocked = bit(chld);
-        t.discard_ignored(chld);
+        t.discard_ignored(chld, &mut own, bit(chld));
         assert_eq!(t.pending, bit(chld));
-        assert_eq!(t.open(), 0);
+        assert_eq!(t.open(0, bit(chld)), 0);
         // a default that acts, and a handler: it stays
-        t.blocked = 0;
         t.handler[term as usize] = SIG_DFL;
         t.pending = bit(term);
-        t.discard_ignored(term);
+        t.discard_ignored(term, &mut own, 0);
         t.handler[chld as usize] = 2;
         t.pending |= bit(chld);
-        t.discard_ignored(chld);
-        assert_eq!(t.open(), bit(term) | bit(chld));
+        t.discard_ignored(chld, &mut own, 0);
+        assert_eq!(t.open(0, 0), bit(term) | bit(chld));
+    }
+
+    /// SGN2: the lowest number of both pending sets; one in both is the thread's first, and the process's stays for the next.
+    #[test]
+    fn a_thread_takes_from_its_own_set_and_the_processs() {
+        let (mut t, mut own, mut blocked) = (SigTable::new(), bit(15), 0);
+        t.pending = bit(10) | bit(15);
+        t.handler[10] = 2;
+        t.handler[15] = 2;
+        let r = t.take_ready(&mut own, &mut blocked, 0, 0).unwrap();
+        assert_eq!(
+            (r.sig, t.pending, own, blocked),
+            (10, bit(15), bit(15), bit(10))
+        );
+        let r = t.take_ready(&mut own, &mut blocked, 0, 0).unwrap();
+        assert_eq!(
+            (r.sig, t.pending, own, r.old_blocked),
+            (15, bit(15), 0, bit(10))
+        );
+        assert!(t.take_ready(&mut own, &mut blocked, 0, 0).is_none());
     }
 
     #[test]

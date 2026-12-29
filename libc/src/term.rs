@@ -52,6 +52,7 @@ fn need_tty(fd: c_int) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn tcgetattr(fd: c_int, t: *mut Termios) -> c_int {
+    let _entry = crate::sig::enter();
     if !need_tty(fd) {
         return -1;
     }
@@ -90,6 +91,7 @@ pub unsafe extern "C" fn tcgetattr(fd: c_int, t: *mut Termios) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn tcsetattr(fd: c_int, _actions: c_int, t: *const Termios) -> c_int {
+    let _entry = crate::sig::enter();
     if !need_tty(fd) {
         return -1;
     }
@@ -109,6 +111,7 @@ pub unsafe extern "C" fn tcsetattr(fd: c_int, _actions: c_int, t: *const Termios
 
 #[no_mangle]
 pub extern "C" fn tcflush(fd: c_int, _queue: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     if !need_tty(fd) {
         return -1;
     }
@@ -118,6 +121,7 @@ pub extern "C" fn tcflush(fd: c_int, _queue: c_int) -> c_int {
 /// `ioctl`: the terminal requests; any other is `ENOTTY`. The third argument is a pointer for every request handled here.
 #[no_mangle]
 pub unsafe extern "C" fn ioctl(fd: c_int, request: c_ulong, arg: usize) -> c_int {
+    let _entry = crate::sig::enter();
     match request {
         0x5401 => tcgetattr(fd, arg as *mut Termios),
         0x5402..=0x5404 => tcsetattr(fd, 0, arg as *const Termios),
