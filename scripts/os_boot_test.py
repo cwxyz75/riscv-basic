@@ -2504,18 +2504,31 @@ def selftest_k() -> int:
     return 0 if all(results.values()) else 1
 
 
-def one_test(kernel, test):
+def one_test(kernel, test, must_fail=False):
     """One suite test alone (the kernel's suite built with OS_SUITE_ONLY=TEST, `scripts/netd_oom_boot.sh`): 0 when it ran, passed, and nothing
-    else failed or panicked."""
-    lines, status, timed_out, _ = run(kernel)
+    else failed or panicked. With `must_fail` (a negative control): 0 only when the test itself reported FAIL; a stall, a panic or a boot
+    that never reached it is not a detection."""
+    lines, status, timed_out, text = run(kernel)
     _, tests, done, panics, _ = parse(lines)
     mine = [(ok, detail) for n, ok, detail in tests if n == test]
-    if len(mine) == 1 and mine[0][0] and done is not None and not timed_out and not panics and all(ok for _, ok, _ in tests):
-        print(f"{test}: PASS ({kernel})")
+    if must_fail:
+        good = len(mine) == 1 and not mine[0][0]
+    else:
+        good = len(mine) == 1 and mine[0][0] and done is not None and not timed_out and not panics and all(ok for _, ok, _ in tests)
+    if good:
+        print(f"{test}: {'FAILED, as the negative control requires' if must_fail else 'PASS'} ({kernel})")
         return 0
     for l in lines[-60:]:
         print(l)
-    print(f"{test}: FAIL ({kernel}; ran {mine}, status {status}, timed out {timed_out}, panics {panics[:1]})", file=sys.stderr)
+    what = "negative control not caught" if must_fail else "FAIL"
+    summary = f"{test}: {what} ({kernel}; ran {mine}, status {status}, timed out {timed_out}, panics {panics[:1]})"
+    try:
+        os.makedirs("target/fail-logs", exist_ok=True)
+        with open(f"target/fail-logs/one-{test}-{int(time.time())}.log", "w") as lf:
+            lf.write(summary + "\n--- serial output ---\n" + text)
+    except OSError:
+        pass
+    print(summary, file=sys.stderr)
     return 1
 
 
@@ -2528,6 +2541,9 @@ def main() -> int:
     # `--one KERNEL TEST`: a suite built for one test, which must pass
     if len(sys.argv) == 4 and sys.argv[1] == "--one":
         return one_test(sys.argv[2], sys.argv[3])
+    # `--one-fails KERNEL TEST`: the same suite against a mutant, where the test must report FAIL
+    if len(sys.argv) == 4 and sys.argv[1] == "--one-fails":
+        return one_test(sys.argv[2], sys.argv[3], must_fail=True)
     # `--neg KERNEL TEST`: a fault-injection kernel that must be caught
     if len(sys.argv) == 4 and sys.argv[1] == "--neg":
         return negative_control(sys.argv[2], sys.argv[3])
