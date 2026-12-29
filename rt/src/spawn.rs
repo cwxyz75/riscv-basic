@@ -618,7 +618,8 @@ impl ImageRef {
         spawn_from_vmo_in(self.vmo, self.offset, self.len, startup, handles, job)
     }
 
-    /// [`spawn_in_gated`] of this image (streamed from the VMO).
+    /// [`ImageRef::spawn_in`] (the caller's debug resource handed on: a trusted service that a supervisor starts) of a process that is bound
+    /// to the process server through `gate` before it starts.
     pub fn spawn_gated(
         &self,
         startup: &[u8],
@@ -632,8 +633,9 @@ impl ImageRef {
             }
             return Err(SpawnError::BadElf);
         };
+        let (bytes, hs) = with_debug(startup, handles)?;
         let mut env = SysEnv { gate: Some(gate) };
-        aload::spawn_sync(&mut env, &src, startup, handles, job)
+        aload::spawn_sync(&mut env, &src, &bytes, &hs, job)
     }
 
     /// [`spawn_from_vmo_exact`] of this image.
