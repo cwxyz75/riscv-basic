@@ -3459,6 +3459,8 @@ fn shard_arg() -> u64 {
         13
     } else if crate::dtb::boot_arg_present("shard=l") {
         14
+    } else if crate::dtb::boot_arg_present("shard=m") {
+        15
     } else if crate::dtb::boot_arg_present("shard=x") {
         5 // (the exhaustion boot, T255: the suite runs its one test that fills the machine's commit)
     } else if crate::dtb::boot_arg_present("shard=e") {

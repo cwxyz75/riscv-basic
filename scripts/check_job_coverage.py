@@ -6,13 +6,14 @@ This reads what CI runs (`.github/workflows/ci.yml`: the jobs and their `make` t
 `OS_SHARD`, `OS_KPART`, `OS_KSLICE`, `OS_KFAST`, `OS_SMP`, `OS_RAM`, `OS_RELEASE_SUITE` and the kernel it boots), and asks the harness
 (`scripts/os_boot_test.py`, in a process of its own per boot: it reads its environment at import) which tests of the suite that boot runs. Then:
 
-  * suite shards (`OS_SHARD` a to l but k, no slice): every test of the suite is in exactly one shard job, except that the image fetches (`fetch_*`)
+  * suite shards (`OS_SHARD` a to m but k, no slice): every test of the suite is in exactly one shard job, except that the image fetches (`fetch_*`)
     go with every shard that needs them, and the two soak-only boots' tests (`x`, `e`) run in none of the gate's jobs;
   * kernel-only boots (`OS_SHARD=k`): the jobs of one kernel and machine (the same kernel binary, harts, RAM, `kfast`, release content) are the
     parts of one boot (its `OS_KPART` halves and `OS_KSLICE` slices): together they run every Kernel test that boot runs, each in exactly one of them.
 
 `--list` prints every test of the suite with the jobs that run it. Exit status 1 on any violation.
 """
+import fnmatch
 import json
 import os
 import re
@@ -74,6 +75,20 @@ def tests_of_boot(env):
     return set(json.loads(r.stdout))
 
 
+def kcore_test_files():
+    """kcore's integration tests are in two jobs (`host` and `host (kcore, part 2)`, by the file name's first letter): every file is in exactly one."""
+    text = open(os.path.join(ROOT, ".github/workflows/ci.yml")).read()
+    patterns = re.findall(r"cargo test -p kcore\b[^\n]*?--test '([^']+)'", text)
+    bad = []
+    for f in sorted(os.listdir(os.path.join(ROOT, "kcore/tests"))):
+        if not f.endswith(".rs"):
+            continue
+        hits = [p for p in patterns if fnmatch.fnmatchcase(f[:-3], p)]
+        if len(hits) != 1:
+            bad.append(f"kcore/tests/{f}: matched by {len(hits)} of the patterns of kcore's jobs {patterns}, not exactly one")
+    return bad
+
+
 def main():
     sys.path.insert(0, os.path.join(ROOT, "scripts"))
     os.environ["OS_SHARD"] = ""
@@ -87,13 +102,13 @@ def main():
         for target in targets:
             for env, elf in boots_of(target, makefile, variables):
                 runs.append((job, target, env, elf, tests_of_boot(env)))
-    bad = []
+    bad = kcore_test_files()
     who = {n: [] for n in suite}
     for job, _, _, _, tests in runs:
         for n in tests:
             who[n].append(job)
     # suite shards: every test in exactly one job (the fetches go with each shard that needs them)
-    shards = [r for r in runs if r[2].get("OS_SHARD") in tuple("abcdfghijl") and not r[2].get("OS_KSLICE")]
+    shards = [r for r in runs if r[2].get("OS_SHARD") in tuple("abcdfghijlm") and not r[2].get("OS_KSLICE")]
     names = sorted({r[0] for r in shards})
     # (the nine tests of `SWAP_HALF_ONLY` run in the swap half of the four-hart kernel-only boot and in no shard: the kernel-only check below holds them)
     for n in sorted(suite - soak_only - set(t.SWAP_HALF_ONLY)):

@@ -359,6 +359,26 @@ Every test still runs, and runs once: `scripts/check_job_coverage.py` (999 tests
 
 **Two new jobs are checks a ruleset must name, boot jobs, so the main gate and not the epic gate** (the owner adds them after the epic merges into `main`): `kernel (ktest 4 harts, swap, part 3)` and `kernel (ktest 4 harts, swap, part 4)`. The names of the other jobs are unchanged. Not measured on the runner yet: the first run of the split is the proof.
 
+The models, host, count, shuffle and fail-demo jobs that sat at the 10 minutes were split (2026-12-28; the owner's decision as before: split what sits at the 10 minutes, no timeout changed, no test dropped or weakened). The sockets epic's gate (run 52178649271) cancelled `models (pager, swap)` at 614 s (407 to 551 s in the four runs before), and in those five runs other jobs ran over 480 s (models) or 540 s (the others). The worst run of each, and what was made of it (the figures after the split are estimates from the per-command times of the worst run's log; the first run of the split is the proof):
+
+| job (worst of five runs) | split into | the new part's make target | about, each |
+|---|---|---|---|
+| `models (pager, swap)` 614 s (cancelled) | it and `models (pager, swap, 2)` | `os-models-pager-swap-2` (from the area's controls on) | 350 s |
+| `models (objects, slots)` 516 s | it and `models (objects, slots, 2)` | `os-models-objects-slots-2` (the drain's control, famtab, work queue) | 340 s |
+| `models (loom, waits)` 515 s | it and `models (loom, waits, 2)` | `os-models-loom-waits-2` (from the FP claim's controls on) | 320 s |
+| `models (objects, holds)` 494 s | it and `models (objects, holds, 2)` | `os-models-objects-holds-2` (the push-order control) | 280 s |
+| `models (objects, process table)` 485 s | it and `models (objects, process table, 2)` | `os-models-objects-ptab-2` (the shuttle runs and controls) | 300 s |
+| `models (loom, observers)` 489 s | no new job: the hot creation and COW sync runs moved to `models (loom, observers, controls)` (158 s) | | 460 s and 200 s |
+| `kernel (abi)` 564 s, `(abi, part 2)` 584 s | the shuffled boot in four slices: these two and `(abi, part 3)`, `(abi, part 4)` | `os-ktest-shuffle-3`, `-4` | 400 s |
+| `kernel (counts)` 575 s | it (slice 1 of 2, which holds `instruction_counts_report` and compares) and `kernel (counts, part 2)` | `os-count-2` | 420 s |
+| `harness (fail-demo)` 566 s | it and `harness (fail-demo, part 2)` (two slices; the deliberate failure is a kernel test, so each must detect it) | `os-boot-test-fail-demo-2` | 390 s |
+| `host` 593 s | it (the library, the documentation tests, `kcore/tests/[a-o]*`) and `host (kcore, part 2)` (`[p-z]*`) | none: `cargo test` lines in `ci.yml` | 330 s |
+| `kernel (smoke f)` 587 s | it and `kernel (smoke m)` (`SHARD_M_TESTS`) | `os-boot-test-smoke-m` | 400 s |
+
+Not split under 420 s, and why: `models (loom, observers)` is one loom model, `register_mutate_and_close_lose_no_wake` (412 s of the worst run), which a job cannot cut; only bounding its exploration would, and that weakens it. `kernel (smoke g)` ran 618 s once (run 52145414104) through the defect #1558 fixed, and 372 to 456 s otherwise. `scripts/check_job_coverage.py` also fails if a file of `kcore/tests` is in neither or both of `host`'s two patterns.
+
+**Eleven new jobs are checks a ruleset must name** (the owner adds them after the epic merges into `main`): the model and host jobs (`models (pager, swap, 2)`, `models (objects, slots, 2)`, `models (loom, waits, 2)`, `models (objects, holds, 2)`, `models (objects, process table, 2)`, `host (kcore, part 2)`) and the boot jobs (`kernel (abi, part 3)`, `kernel (abi, part 4)`, `kernel (counts, part 2)`, `harness (fail-demo, part 2)`, `kernel (smoke m)`). The names of the other jobs are unchanged.
+
 ## What enforces this
 
 `scripts/check_docs.py` (part of the commit hook and of tier 0) refuses:
