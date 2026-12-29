@@ -10,7 +10,9 @@ use std::cell::Cell;
 thread_local! {
     /// Allocations of this thread left before one is refused (0: none is).
     static FAIL_AT: Cell<usize> = const { Cell::new(0) };
-    /// The footprint of this thread's live blocks.
+    /// The footprint of the blocks this thread has allocated less that of those it has freed, modulo 2^N: a thread also frees blocks
+    /// another made (the harness's, at a test thread's start), so this can be "below zero". Only a difference of two readings
+    /// ([`since`]) means anything, and it is taken wrapping.
     static LIVE: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -43,6 +45,12 @@ fn live() -> usize {
     LIVE.with(Cell::get)
 }
 
+/// What has been allocated and not freed since `base = live()` was read. A net free since then is a huge number, which fails every
+/// bound a test puts on what is held.
+fn since(base: usize) -> usize {
+    live().wrapping_sub(base)
+}
+
 /// The tree, and what was live before it was made (every temporary of the test is dropped before a look, or made before this).
 struct Held {
     fs: Fs,
@@ -64,7 +72,7 @@ impl Held {
     }
 
     fn check(&self, what: &str) {
-        let held = live() - self.base;
+        let held = since(self.base);
         let said = self.fs.meta_used();
         assert!(
             said >= held,
@@ -82,6 +90,17 @@ impl Held {
 
 fn name(i: u32) -> String {
     format!("n{i:05}")
+}
+
+/// The counter starts just "below zero", as a thread's does that has freed a block it did not make (seen on Linux): the measure
+/// is the same.
+#[test]
+fn a_count_that_starts_below_zero_measures_the_same() {
+    LIVE.with(|b| b.set(0usize.wrapping_sub(64)));
+    let mut h = Held::new();
+    h.check("an empty tree");
+    h.fs.create_file(ROOT, b"a").unwrap();
+    h.check("a create");
 }
 
 #[test]
@@ -110,7 +129,7 @@ fn the_first_files_of_many_directories_are_charged_what_they_hold() {
     // (the list of them is the test's: it is made before anything is measured against the base)
     let before = live();
     let mut dirs: Vec<NodeId> = Vec::with_capacity(200);
-    h.base += live() - before;
+    h.base = h.base.wrapping_add(since(before));
     for i in 0..200u32 {
         let d = h.fs.mkdir(ROOT, name(i).as_bytes()).unwrap();
         dirs.push(d);
@@ -191,7 +210,7 @@ fn the_limit_is_on_what_is_held() {
         made += 1;
     }
     assert!(made > 50, "{made}");
-    let held = live() - base;
+    let held = since(base);
     assert!(
         held <= limits.max_meta + 4096,
         "{held} held of {}",
@@ -254,7 +273,7 @@ fn random_operations_with_refusals_stay_charged_and_within_the_limit() {
                 _ => fs.release(target),
             }
             FAIL_AT.with(|f| f.set(0));
-            let held = live() - base;
+            let held = since(base);
             assert!(
                 fs.meta_used() >= held,
                 "seed {seed} step {step} op {what}: {} charged, {held} held",
@@ -300,7 +319,7 @@ fn an_index_is_charged_and_refused_at_the_limit() {
             let _ = fs.attr_set(f, &[b'i', b'a' + i], AttrType::U64, &[1; 8]);
         }
     }
-    let held = live() - base;
+    let held = since(base);
     assert!(fs.meta_used() >= held);
     assert!(held <= max_meta + max_meta / 8, "{held} of {max_meta}");
     // (an index over values that are already there)
@@ -318,5 +337,5 @@ fn an_index_is_charged_and_refused_at_the_limit() {
     let before = live();
     let said = fs2.meta_used();
     fs2.make_index(b"late", AttrType::Bytes).unwrap();
-    assert!(fs2.meta_used() - said >= live() - before);
+    assert!(fs2.meta_used() - said >= since(before));
 }
