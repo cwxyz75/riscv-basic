@@ -1742,6 +1742,7 @@ fn round_loop<E>(
     Ok(got)
 }
 
+/// How a poll's take is undone.
 #[derive(Clone, Copy)]
 enum Undo {
     /// A packet unlinked from the ready list (its slot kept, not freed or credited until the commit).
