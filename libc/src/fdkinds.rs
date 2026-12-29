@@ -18,8 +18,8 @@ use alloc::vec::Vec;
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::sync::Mutex;
 use rt::abi::signals as sg;
-use rt::sync::Mutex;
 use rt::sys;
 use waitcore::bindset::Watch;
 use waitcore::{evcount, sigfd};
@@ -130,6 +130,8 @@ pub struct SignalSet {
     /// This process's event (a `fork` child is given another); 0: there was no room for one.
     event: AtomicU64,
     mask: AtomicU64,
+    /// When the mask was last changed, in the count of signals sent to threads: what is pending under the new one is told again from then (0: never).
+    since: AtomicU64,
     /// The signals of the mask that were pending when the event was last told.
     told: AtomicU64,
 }
@@ -294,6 +296,17 @@ impl Special {
         self.watchers.lock().add(set);
     }
 
+    /// The signals a signalfd reads and when that was last changed ([`SignalSet`]); `None` for anything else.
+    pub(crate) fn signal_mask(&self) -> Option<(u64, u64)> {
+        match &self.kind {
+            Kind::Signal(s) => Some((
+                s.mask.load(Ordering::SeqCst),
+                s.since.load(Ordering::SeqCst),
+            )),
+            _ => None,
+        }
+    }
+
     /// What `poll` and epoll are told of it, asked for `want`.
     pub fn look(&self, want: i16) -> Look {
         let mut watch = Vec::new();
@@ -392,7 +405,11 @@ impl Special {
 
     /// Sleep until `object` has one of `mask`; `Err(errno)`.
     fn sleep(object: u64, mask: u32) -> Result<(), c_int> {
-        match crate::sig::wait_any(&[(object, mask)], u64::MAX, true) {
+        Self::slept(crate::sig::wait_any(&[(object, mask)], u64::MAX, true))
+    }
+
+    fn slept(w: Wait) -> Result<(), c_int> {
+        match w {
             Wait::Interrupted => Err(EINTR),
             Wait::NoRoom => Err(ENOMEM),
             _ => Ok(()),
@@ -538,7 +555,10 @@ unsafe fn read_signals(s: &SignalSet, out: *mut u8, n: usize, flags: &Shared) ->
         if event == 0 {
             return fail(ENOMEM); // (no room for one in this `fork` child)
         }
-        if let Err(e) = Special::sleep(event, READABLE) {
+        if let Err(e) = Special::slept(crate::sig::wait_signalfd(
+            &[(event, READABLE)],
+            s.mask.load(Ordering::SeqCst),
+        )) {
             return fail(e);
         }
     }
@@ -591,6 +611,7 @@ pub(crate) fn from_signal(mask: u64, nonblock: bool) -> Result<Arc<Special>, c_i
     let set = Arc::new(SignalSet {
         event: AtomicU64::new(e.a1 as u64),
         mask: AtomicU64::new(mask),
+        since: AtomicU64::new(0),
         told: AtomicU64::new(0),
     });
     crate::sig::watch_signals(set.clone());
@@ -601,6 +622,7 @@ pub(crate) fn from_signal(mask: u64, nonblock: bool) -> Result<Arc<Special>, c_i
 
 #[no_mangle]
 pub extern "C" fn eventfd(initval: u32, flags: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     if flags & !(EFD_SEMAPHORE | O_NONBLOCK | O_CLOEXEC) != 0 {
         return fail(EINVAL) as c_int;
     }
@@ -626,6 +648,7 @@ pub extern "C" fn eventfd(initval: u32, flags: c_int) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn eventfd_read(fd: c_int, value: *mut u64) -> c_int {
+    let _entry = crate::sig::enter();
     if crate::fd::read(fd, value as *mut c_void, 8) == 8 {
         0
     } else {
@@ -635,6 +658,7 @@ pub unsafe extern "C" fn eventfd_read(fd: c_int, value: *mut u64) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn eventfd_write(fd: c_int, value: u64) -> c_int {
+    let _entry = crate::sig::enter();
     // SAFETY: 8 bytes of a local.
     let n = unsafe { crate::fd::write(fd, core::ptr::addr_of!(value) as *const c_void, 8) };
     if n == 8 {
@@ -714,6 +738,7 @@ fn setting(h: u64) -> Itimerspec {
 
 #[no_mangle]
 pub extern "C" fn timerfd_create(clockid: c_int, flags: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     if !matches!(clockid, CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME)
         || flags & !(O_NONBLOCK | O_CLOEXEC) != 0
     {
@@ -736,6 +761,7 @@ pub unsafe extern "C" fn timerfd_settime(
     value: *const Itimerspec,
     old: *mut Itimerspec,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     // (`TFD_TIMER_CANCEL_ON_SET` is refused: nothing tells of a step of the wall clock)
     if flags & !TFD_TIMER_ABSTIME != 0 {
         return fail(EINVAL) as c_int;
@@ -773,6 +799,7 @@ pub unsafe extern "C" fn timerfd_settime(
 
 #[no_mangle]
 pub unsafe extern "C" fn timerfd_gettime(fd: c_int, value: *mut Itimerspec) -> c_int {
+    let _entry = crate::sig::enter();
     let (_f, h) = match timer_of(fd) {
         Ok(x) => x,
         Err(e) => return fail(e) as c_int,
@@ -786,6 +813,7 @@ pub unsafe extern "C" fn timerfd_gettime(fd: c_int, value: *mut Itimerspec) -> c
 
 #[no_mangle]
 pub unsafe extern "C" fn signalfd(fd: c_int, mask: *const u64, flags: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
         return fail(EINVAL) as c_int;
     }
@@ -803,7 +831,11 @@ pub unsafe extern "C" fn signalfd(fd: c_int, mask: *const u64, flags: c_int) -> 
         s.mask.store(mask, Ordering::SeqCst);
         // (a new mask tells of what is pending in it again, as Linux wakes the descriptor)
         s.told.store(0, Ordering::SeqCst);
+        s.since.store(crate::sig::sent_now(), Ordering::SeqCst);
         crate::sig::publish_signals();
+        // (a signal sent to one thread alone is on no event: the sets that hold this look at it again)
+        let sets = f.watchers.lock().list();
+        crate::poll::tell(sets, f.uid, true);
         return fd;
     }
     match from_signal(mask, flags & O_NONBLOCK != 0) {
@@ -847,6 +879,7 @@ pub(crate) fn pidfd_of(fd: c_int) -> Result<PidView, c_int> {
 /// is none to hold, SGN7). `PIDFD_NONBLOCK` is the one flag; the descriptor is close-on-exec, as Linux's is.
 #[no_mangle]
 pub extern "C" fn pidfd_open(pid: c_int, flags: u32) -> c_int {
+    let _entry = crate::sig::enter();
     if flags & !(PIDFD_NONBLOCK as u32) != 0 || pid <= 0 {
         return fail(EINVAL) as c_int;
     }
@@ -867,6 +900,7 @@ pub extern "C" fn pidfd_send_signal(
     info: *const c_void,
     flags: u32,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     if flags != 0 || !info.is_null() {
         return fail(EINVAL) as c_int;
     }
@@ -898,6 +932,7 @@ pub unsafe extern "C" fn syscall(
     _e: usize,
     _f: usize,
 ) -> i64 {
+    let _entry = crate::sig::enter();
     match number {
         434 => pidfd_open(a as c_int, b as u32) as i64,
         424 => pidfd_send_signal(a as c_int, b as c_int, c as *const c_void, d as u32) as i64,
@@ -980,6 +1015,7 @@ fn seals_of(vmo: u64) -> Result<u64, c_int> {
 /// are the kernel's and the offset is shared by every holder of the stream. Without `MFD_ALLOW_SEALING` it starts sealed against more seals (`F_SEAL_SEAL`), as Linux's does.
 #[no_mangle]
 pub unsafe extern "C" fn memfd_create(name: *const core::ffi::c_char, flags: u32) -> c_int {
+    let _entry = crate::sig::enter();
     if name.is_null() {
         return fail(14) as c_int; // EFAULT
     }

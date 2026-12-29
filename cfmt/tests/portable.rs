@@ -578,15 +578,17 @@ fn model_run(cfgs: &[SigCfg], initial: usize, blocked_first: bool) -> (Vec<(u8, 
     use cfmt::sigtab::{bit, SigTable, SIG_DFL};
     struct M<'a> {
         t: SigTable,
+        blocked: u64,
+        own: u64,
         cfgs: &'a [SigCfg],
         log: Vec<(u8, usize, u8)>,
         seen: [bool; 3],
         ambiguous: bool,
     }
-    fn blocked_bits(t: &SigTable) -> u8 {
+    fn blocked_bits(blocked: u64) -> u8 {
         let mut b = 0;
         for (k, s) in host_sig::SIGS.iter().enumerate() {
-            if t.blocked & bit(*s) != 0 {
+            if blocked & bit(*s) != 0 {
                 b |= 1 << k;
             }
         }
@@ -608,16 +610,21 @@ fn model_run(cfgs: &[SigCfg], initial: usize, blocked_first: bool) -> (Vec<(u8, 
     }
     fn deliver(m: &mut M) {
         loop {
-            if (m.t.pending & !m.t.blocked).count_ones() > 1 {
+            if m.t.open(m.own, m.blocked).count_ones() > 1 {
                 m.ambiguous = true;
             }
-            let Some(r) = m.t.take_ready(host_sig::NODEFER, host_sig::RESETHAND) else {
+            let Some(r) = m.t.take_ready(
+                &mut m.own,
+                &mut m.blocked,
+                host_sig::NODEFER,
+                host_sig::RESETHAND,
+            ) else {
                 break;
             };
             let k = host_sig::SIGS.iter().position(|s| *s == r.sig).unwrap();
             assert!(r.handler > 1);
             let was_default = m.t.handler[r.sig as usize] == SIG_DFL;
-            let b = blocked_bits(&m.t) | if was_default { 8 } else { 0 };
+            let b = blocked_bits(m.blocked) | if was_default { 8 } else { 0 };
             m.log.push((b'e', k, b));
             if was_default {
                 install(m, k);
@@ -630,11 +637,13 @@ fn model_run(cfgs: &[SigCfg], initial: usize, blocked_first: bool) -> (Vec<(u8, 
                 }
             }
             m.log.push((b'x', k, 0));
-            m.t.blocked = r.old_blocked;
+            m.blocked = r.old_blocked;
         }
     }
     let mut m = M {
         t: SigTable::new(),
+        blocked: 0,
+        own: 0,
         cfgs,
         log: Vec::new(),
         seen: [false; 3],
@@ -645,13 +654,13 @@ fn model_run(cfgs: &[SigCfg], initial: usize, blocked_first: bool) -> (Vec<(u8, 
     }
     if blocked_first {
         for s in host_sig::SIGS {
-            m.t.blocked |= bit(s);
+            m.blocked |= bit(s);
         }
     }
     m.t.pending |= bit(host_sig::SIGS[initial]);
     deliver(&mut m);
     if blocked_first {
-        m.t.blocked = 0;
+        m.blocked = 0;
         deliver(&mut m);
     }
     (m.log, m.ambiguous)

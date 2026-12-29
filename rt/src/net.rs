@@ -802,7 +802,8 @@ impl Listener {
         let (smine, stheirs) = (pair.a1 as u64, pair.a2 as u64);
         self.calls.fetch_add(1, Ordering::Relaxed);
         // (a call: the stack owns the two halves once it has read the request, and closes them if it takes no connection)
-        match ep_call_raw(self.ch, &msg, &[ctheirs, stheirs], u64::MAX, true) {
+        // (not `whole`: an accept the stack never read is given up for a signal, with no connection moved)
+        match ep_call_raw(self.ch, &msg, &[ctheirs, stheirs], u64::MAX, true, false) {
             Ok((rep, len)) => match pn::decode_ep_reply(&rep[..len]) {
                 Some((0, body)) => match pn::decode_accept_reply(body) {
                     Some(t) => Ok(Stream::accepted(cmine, smine, t)),
@@ -1272,7 +1273,8 @@ fn ep_call_with(
     deadline: u64,
     resume_kept: bool,
 ) -> Result<(i32, FVec<u8>), NetError> {
-    let (rep, len) = ep_call_raw(ch, req, send, deadline, resume_kept)?;
+    // (what is waited out once the stack has it is also sent again when the stack never read it: a clean-up or an option, never given up for a signal)
+    let (rep, len) = ep_call_raw(ch, req, send, deadline, resume_kept, resume_kept)?;
     let Some((status, body)) = pn::decode_ep_reply(&rep[..len]) else {
         return Err(NetError::Garbled);
     };
@@ -1287,6 +1289,7 @@ fn ep_call_raw(
     send: &[u64],
     deadline: u64,
     resume_kept: bool,
+    whole: bool,
 ) -> Result<(FVec<u8>, usize), NetError> {
     let Some(mut rep) = FVec::try_with_capacity(64)
         .ok()
@@ -1300,7 +1303,11 @@ fn ep_call_raw(
         }
         return Err(NetError::Sys(Status::NoMemory.code()));
     };
-    let mut r = rpc::call(ch, req, send, &mut rep, &mut [], deadline);
+    let mut r = if whole {
+        rpc::call_whole(ch, req, send, &mut rep, &mut [], deadline)
+    } else {
+        rpc::call(ch, req, send, &mut rep, &mut [], deadline)
+    };
     if resume_kept {
         // (an accept whose request the stack has read is not given up on a signal: the stack answers at once, and the connection it matched to the call is the
         // caller's from the answer on, so the call is waited for again until it ends)

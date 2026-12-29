@@ -139,6 +139,7 @@ pub unsafe extern "C" fn strftime(
     fmt: *const c_char,
     tm: *const Tm,
 ) -> usize {
+    let _entry = crate::sig::enter();
     let mut out = alloc::vec::Vec::new();
     let f = core::ffi::CStr::from_ptr(fmt).to_bytes();
     if cfmt::time::strftime(f, &from_c(&*tm), &mut out).is_err() || out.len() + 1 > max {

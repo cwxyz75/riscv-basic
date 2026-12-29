@@ -504,12 +504,12 @@ static int pipefill(void) {
     return 0;
 }
 
-/* NR13 (4): `sigwait` returns on a `raise` from another thread, and waits for it with no 10 ms tick: the other thread raises after 300 ms, and the wait costs a
+/* NR13 (4): `sigwait` returns on a `kill` of the process from another thread, and waits for it with no 10 ms tick: the other thread raises after 300 ms, and the wait costs a
  * handful of system calls, where a tick would cost some for each of thirty. */
 static void *raiser(void *a) {
     struct timespec ts = {0, 300000000};
     nanosleep(&ts, NULL);
-    raise(SIGUSR1);
+    kill(getpid(), SIGUSR1); // (the process's: a raise is the raising thread's own, SGN2)
     return a;
 }
 /* NR13: a blocked SIGALRM from `alarm` is what `sigwait` waits for, with nothing else to wake it; and a raise before the program's first wait is not lost. */

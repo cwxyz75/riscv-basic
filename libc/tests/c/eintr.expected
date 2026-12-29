@@ -1,0 +1,33 @@
+read plain: ret=-1 errno=EINTR handled=1
+write plain: ret=-1 errno=EINTR handled=1
+write plain: the reader got what was written
+waitpid plain: ret=-1 errno=EINTR handled=1
+poll plain: ret=-1 errno=EINTR handled=1
+select plain: ret=-1 errno=EINTR handled=1
+nanosleep plain: ret=-1 errno=EINTR handled=1
+nanosleep plain: time is left 1
+pause plain: ret=-1 errno=EINTR handled=1
+sigsuspend plain: ret=-1 errno=EINTR handled=1
+setlkw plain: ret=-1 errno=EINTR handled=1
+flock plain: ret=-1 errno=EINTR handled=1
+sleep plain: time is left 1 handled=1
+usleep plain: ret=-1 errno=EINTR handled=1
+recv plain: ret=-1 errno=EINTR handled=1
+file plain: 300 writes, 300 bytes
+read restart: ret=1 errno=- handled=1
+write restart: ret=4096 errno=- handled=1
+write restart: the reader got what was written
+waitpid restart: ret=0 errno=- handled=1
+poll restart: ret=-1 errno=EINTR handled=1
+select restart: ret=-1 errno=EINTR handled=1
+nanosleep restart: ret=-1 errno=EINTR handled=1
+nanosleep restart: time is left 1
+pause restart: ret=-1 errno=EINTR handled=1
+sigsuspend restart: ret=-1 errno=EINTR handled=1
+setlkw restart: ret=0 errno=- handled=1
+flock restart: ret=0 errno=- handled=1
+sleep restart: time is left 1 handled=1
+usleep restart: ret=-1 errno=EINTR handled=1
+recv restart: ret=1 errno=- handled=1
+file restart: 300 writes, 300 bytes
+eintr: done
