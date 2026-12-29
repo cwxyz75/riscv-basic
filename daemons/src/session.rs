@@ -733,6 +733,10 @@ pub fn start_stack(
     // the volumes (FS-SPEC 5d, 5e): the device manager, the registry, the clock and the volume manager, best effort: a machine
     // with no disk, or a service that does not start, leaves the session without volumes and nothing else changed
     let with_volumes = matches!(term, Term::Serial(_) | Term::Backend(_));
+    if with_volumes {
+        // (`stop_stack` syncs the volumes and must not be refused room: it is taken now, and a login it is refused for fails)
+        rt::fs::reserve_buffers().map_err(fs_failed)?;
+    }
     let volumes = optional((|| -> Result<(rt::fs::Fs, rt::fs::Fs), StartError> {
         if !with_volumes {
             return Err(WITHOUT);
@@ -931,28 +935,50 @@ pub fn start_stack(
     })
 }
 
+/// The volumes as [`proto::volsync`] walks them.
+struct Registry<'a>(&'a mut rt::fs::Fs);
+
+impl proto::volsync::Volumes for Registry<'_> {
+    type Error = rt::fs::FsError;
+
+    fn page(&mut self, after: &[u8], name: &mut dyn FnMut(&[u8])) -> Result<(), Self::Error> {
+        self.0.read_dir_names(after, name)
+    }
+
+    fn sync(&mut self, name: &[u8]) {
+        use proto::file::status;
+        let done = self
+            .0
+            .open(
+                name,
+                proto::file::flags::DIRECTORY,
+                proto::file::rights::READ | proto::file::rights::WRITE,
+            )
+            .and_then(|mut v| {
+                let done = v.sync();
+                v.close();
+                done
+            });
+        match done {
+            Ok(()) => {}
+            // (listed, and its server is gone: nothing to make durable; the open is not made to wait)
+            Err(e)
+                if [status::NOT_FOUND, status::UNAVAILABLE].contains(&e.status())
+                    || e.status() == rt::abi::status::Status::PeerClosed.code() => {}
+            Err(e) => rt::println!("sessiond: {} was not synced: {e}", Lossy(name)),
+        }
+    }
+}
+
 /// End a session: stop the shell first (which closes the terminal and so ends the console server
 /// once it has flushed the serial line), then the rest.
 pub fn stop_stack(mut s: Stack) {
     use rt::sys;
     // make every volume durable before the session's processes are killed (a volume server commits a couple of seconds
-    // after a change; ending the session would lose that)
+    // after a change; ending the session would lose that). No room is taken here: `start_stack` took it.
     if let Some(mut r) = s.registry.take() {
-        match r.read_dir() {
-            Ok(names) => {
-                for e in names.iter().filter(|e| e.name.starts_with(b"vol-uuid-")) {
-                    // (a volume that is listed and whose server is gone has nothing to make durable: the open is not made to wait)
-                    if let Ok(mut v) = r.open(
-                        &e.name,
-                        proto::file::flags::DIRECTORY,
-                        proto::file::rights::READ | proto::file::rights::WRITE,
-                    ) {
-                        let _ = v.sync();
-                        v.close();
-                    }
-                }
-            }
-            Err(e) => rt::println!("sessiond: the volumes could not be listed to sync them: {e:?}"),
+        if let Err(e) = proto::volsync::sync_volumes(&mut Registry(&mut r)) {
+            rt::println!("sessiond: the volumes could not be listed to sync them: {e}");
         }
         r.close();
     }
