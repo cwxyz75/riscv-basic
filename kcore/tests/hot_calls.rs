@@ -322,8 +322,8 @@ fn a_poll_whose_copy_fails_puts_every_packet_back_in_order() {
     audit_bound_index(&reg.reg).unwrap();
 }
 
-/// WN4: two pollers whose rounds interleave (each round taken while the other's copies, or between its rounds) each see the packets oldest first, and
-/// between them every packet once.
+/// WN4: another poller's whole call runs during the first round's copy: each sees the packets oldest
+/// first, and between them every packet once.
 #[test]
 fn two_pollers_interleaving_rounds_each_see_the_oldest_first() {
     let (mut reg, mut t, mut jobs) = world();
@@ -332,42 +332,102 @@ fn two_pollers_interleaving_rounds_each_see_the_oldest_first() {
         let payload = [0; abi::port_packet::PAYLOAD_BYTES];
         port_queue_in(&mut reg.cx(), &t, port, k, payload, &mut jobs).unwrap();
     }
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    let mut jobs_b = Jobs::new();
     let mut ans = Answer::new();
-    let keys = |items: &[PortItem]| -> Vec<u64> {
-        items
-            .iter()
-            .filter_map(|i| match i {
-                PortItem::User { key, .. } => Some(*key),
-                PortItem::Signal { .. } => None,
-            })
-            .collect()
-    };
-    let mut seen: [Vec<u64>; 2] = Default::default();
-    let mut rounds = [hot::PollRound::EMPTY, hot::PollRound::EMPTY];
-    // (poller 0, 1, 1, 0, 0, 1: each takes a round of up to eight)
-    for who in [0usize, 1, 1, 0, 0, 1] {
+    let got = hot::poll_rounds(24, |done, want, round| {
         let mut v = view(&reg.reg, &mut ans);
         hot::port_poll(
             &mut v,
             &t,
             port,
-            (hot::POLL_ROUND, true),
-            &mut rounds[who],
+            (want, true),
+            round,
             &mut jobs,
             |items, _| {
-                seen[who].extend(keys(items));
+                a.extend(keys_of(items));
+                // (the other poller takes two rounds while the first's copy is in flight, once)
+                if done == 0 {
+                    let mut ans = Answer::new();
+                    hot::poll_rounds(16, |_, want, round| {
+                        let mut v = view(&reg.reg, &mut ans);
+                        hot::port_poll(
+                            &mut v,
+                            &t,
+                            port,
+                            (want, true),
+                            round,
+                            &mut jobs_b,
+                            |items, _| {
+                                b.extend(keys_of(items));
+                                Ok(())
+                            },
+                            ledger,
+                        )
+                    })
+                    .unwrap();
+                }
                 Ok(())
             },
             ledger,
         )
-        .unwrap();
+    });
+    assert_eq!(got, Ok(24));
+    assert_eq!(b, (8..24).collect::<Vec<u64>>());
+    assert_eq!(a, (0..8).chain(24..40).collect::<Vec<u64>>());
+}
+
+/// WN4: a level binding goes to the back as it is reported; when the ready set shrinks between two rounds, the call ends at the binding it reported
+/// already, not reporting it again.
+#[test]
+fn a_later_round_stops_at_a_binding_the_call_reported() {
+    let (mut reg, mut t, mut jobs) = world();
+    let port = port_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    const BIT: u32 = 1 << 24;
+    for key in 0..9u64 {
+        let ev = event_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+        port_bind_in(&mut reg.cx(), &t, port, ev, u64::from(BIT), key, &mut jobs).unwrap();
+        object_signal(&mut reg.cx(), &t, ev, 0, BIT).unwrap();
     }
-    for s in &seen {
-        assert!(s.windows(2).all(|w| w[0] < w[1]), "oldest first: {s:?}");
-    }
-    let mut all = seen.concat();
-    all.sort_unstable();
-    assert_eq!(all, (0..40).collect::<Vec<u64>>());
+    let mut seen = Vec::new();
+    let got = hot::poll_rounds(64, |done, want, round| {
+        if done > 0 {
+            // (another thread: the ninth goes before the call reaches it)
+            port_unbind_in(&mut reg.cx(), &t, port, 8, &mut jobs).unwrap();
+        }
+        let mut ans = Answer::new();
+        ans.fit(reg.cx().shared()).unwrap();
+        let mut v = view(&reg.reg, &mut ans);
+        hot::port_poll(
+            &mut v,
+            &t,
+            port,
+            (want, true),
+            round,
+            &mut jobs,
+            |items, _| {
+                seen.extend(keys_of(items));
+                Ok(())
+            },
+            ledger,
+        )
+    });
+    assert_eq!(got, Ok(8));
+    assert_eq!(seen, (0..8).collect::<Vec<u64>>());
+    // the next call reports them again
+    let next = port_poll_many_in(&mut reg.cx(), &t, port, &mut jobs, 64, true).unwrap();
+    assert_eq!(keys_of(&next), (0..8).collect::<Vec<u64>>());
+}
+
+fn keys_of(items: &[PortItem]) -> Vec<u64> {
+    items
+        .iter()
+        .map(|i| match i {
+            PortItem::User { key, .. } => *key,
+            PortItem::Signal { key, .. } => *key,
+        })
+        .collect()
 }
 
 #[test]

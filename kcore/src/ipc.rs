@@ -860,6 +860,8 @@ struct Binding {
     /// The byte count of the binding (D32; 0: none): its READABLE means "at least this many bytes are queued, or the stream has ended, or the peer can add no more", the end's own
     /// low-water mark playing no part. Fixed for the binding's life.
     min: u64,
+    /// The last poll call that reported it (`PortObj::polls`): a call's later rounds stop at a binding they reported already (WN4). It fills padding.
+    seen: u32,
 }
 
 impl Binding {
@@ -944,6 +946,8 @@ pub struct PortObj {
     head: u32,
     tail: u32,
     listed: usize,
+    /// The number of the last poll call that began (never 0 once one has; WN4).
+    polls: u32,
     /// How many slots hold a binding and how many a packet.
     bindings: usize,
     packets: usize,
@@ -1055,6 +1059,7 @@ impl PortObj {
             head: NIL,
             tail: NIL,
             listed: 0,
+            polls: 0,
             bindings: 0,
             packets: 0,
             dead: NIL,
@@ -7768,6 +7773,7 @@ fn port_bind_made(
                 armed: true,
                 dead: false,
                 min,
+                seen: 0,
             }));
             p.bindings = p.bindings.saturating_add(1);
             if let Some(signals) = early {

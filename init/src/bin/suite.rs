@@ -34701,9 +34701,17 @@ fn port_wait_takes_packets_with_the_heap_refusing() -> Outcome {
                 sweep_stat(208, 1);
             }
             r = sys::port_wait_many(p, &mut buf, 0);
-            if refusing {
+            let allocated = if refusing {
                 sweep_stat(201, 0);
-            }
+                sweep_stat(202, 0)
+            } else {
+                0
+            };
+            // (the hot path allocates nothing at all: not its copy either, so it does not leave for the full path for want of memory)
+            ensure!(
+                full || allocated == 0,
+                "the hot poll allocated {allocated} times"
+            );
             if r.status == 0 {
                 break;
             }

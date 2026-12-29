@@ -2485,3 +2485,24 @@ fn a_port_poll_with_packets_queued_takes_no_memory() {
         assert_eq!(made, 0, "allocations of the poll, failing allocation {n}");
     }
 }
+
+/// WN4: a copy of a page or less, across a page boundary, allocates nothing (the hot `port_wait_many`'s copy of a round's records).
+#[test]
+fn a_copy_of_a_page_or_less_takes_no_memory() {
+    let mut w = world();
+    let data = vec![7u8; 4096];
+    w.poke(BASE, &[0; 3 * 4096]);
+    failalloc::set_persist(true);
+    start(1);
+    arm();
+    let r = kcore::usercopy::copy_to_user_in(
+        &mut w.aspace,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        BASE + 100,
+        &data,
+    );
+    let made = disarm();
+    failalloc::set_persist(false);
+    assert_eq!((r, made), (Ok(()), 0));
+    assert_eq!(w.peek(BASE + 100, 4096), data);
+}

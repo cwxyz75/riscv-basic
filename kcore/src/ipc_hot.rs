@@ -1667,6 +1667,8 @@ pub struct PollRound {
     n: usize,
     /// How many items the ready list held when the round began.
     listed: usize,
+    /// This call's number on the port (`PortObj::polls`, 0 until its first round): kept from round to round.
+    stamp: u32,
 }
 
 impl PollRound {
@@ -1679,6 +1681,7 @@ impl PollRound {
         undo: [Undo::Packet(NIL); POLL_ROUND],
         n: 0,
         listed: 0,
+        stamp: 0,
     };
 
     /// The items of the round, oldest first.
@@ -1701,18 +1704,28 @@ impl PollRound {
 
 /// The rounds of a poll of up to `cap` items (`port_wait_many`): `one(got, want, round)` delivers up to `want` items into `round` after the `got`
 /// already delivered, and answers how many. The first round's error is the call's (nothing is taken); a later round's ends the call with the count
-/// delivered, which is committed. The call delivers at most what was listed when it began (a level binding stays ready behind the others when it is
-/// reported: without the bound a later round would report it again). The one `PollRound` of the call is here: a frame of its own, for its items (KT13).
+/// delivered, which is committed. The call delivers at most what was listed when it began, and stops at a binding it reported already (a level binding
+/// stays ready behind the others when it is reported; `PortObj::polls`). The one `PollRound` of the call is here: a frame of its own, for its items (KT13).
 #[inline(never)]
 pub fn poll_rounds<E>(
     cap: usize,
     mut one: impl FnMut(usize, usize, &mut PollRound) -> Result<usize, E>,
 ) -> Result<usize, E> {
     let mut round = PollRound::EMPTY;
+    round_loop(cap, &mut round, &mut one)
+}
+
+/// [`poll_rounds`]'s loop (a frame apart from the round's items: KT13).
+#[inline(never)]
+fn round_loop<E>(
+    cap: usize,
+    round: &mut PollRound,
+    one: &mut impl FnMut(usize, usize, &mut PollRound) -> Result<usize, E>,
+) -> Result<usize, E> {
     let (mut got, mut most) = (0usize, cap);
     while got < most {
         let want = most.saturating_sub(got).min(POLL_ROUND);
-        match one(got, want, &mut round) {
+        match one(got, want, round) {
             Ok(n) => {
                 if got == 0 {
                     most = cap.min(round.listed);
@@ -1729,7 +1742,6 @@ pub fn poll_rounds<E>(
     Ok(got)
 }
 
-/// How a poll's take is undone.
 #[derive(Clone, Copy)]
 enum Undo {
     /// A packet unlinked from the ready list (its slot kept, not freed or credited until the commit).
@@ -1793,11 +1805,21 @@ fn poll_prepare(
     round: &mut PollRound,
 ) -> Result<(ObjId, usize), HotError> {
     let port_obj = port_hot(v, table, port, Rights::WAIT)?;
-    let listed = v
-        .with_q(port_obj, |q| q.port.as_ref().map(|p| p.listed))
+    let stamp = round.stamp;
+    let (listed, stamp) = v
+        .with_q(port_obj, |q| {
+            q.port.as_mut().map(|p| {
+                // (the call's number on the port, taken by its first round; never 0, which no binding has been reported under)
+                if stamp != 0 {
+                    return (p.listed, stamp);
+                }
+                p.polls = p.polls.wrapping_add(1).max(1);
+                (p.listed, p.polls)
+            })
+        })
         .flatten()
         .ok_or(Status::BadHandle)?;
-    (round.n, round.listed) = (0, listed);
+    (round.n, round.listed, round.stamp) = (0, listed, stamp);
     Ok((port_obj, listed.min(max).min(POLL_ROUND)))
 }
 
@@ -1846,11 +1868,12 @@ fn poll_take(
             Err(e) => return Err(e),
         };
         match poll_report_in(v, port, (slot, gen, obj), round) {
-            Ok(true) => {
+            Ok(Looked::Took) => {
                 v.shared().port_units_add(1);
                 return Ok(true);
             }
-            Ok(false) => {}
+            Ok(Looked::Moved) => {}
+            Ok(Looked::Again) => return Ok(false),
             Err(e) => return Err(e),
         }
     }
@@ -1867,7 +1890,17 @@ fn poll_head_in(v: &View<'_, KObj>, port: ObjId, user_ok: bool) -> Result<Head, 
     .ok_or(Status::BadHandle)?
 }
 
-/// A binding at the head, reported in a second take of `PORTQ` if it is still the head (`None`: another poll took it), that take under the lock of
+/// What a look at the binding at the head came to.
+enum Looked {
+    /// Reported: in the round.
+    Took,
+    /// Another poll took it meanwhile: the step starts again.
+    Moved,
+    /// This call reported it already (a level binding, gone to the back and come round): the call ends here.
+    Again,
+}
+
+/// A binding at the head, reported in a second take of `PORTQ` if it is still the head (`Looked::Moved`: another poll took it), that take under the lock of
 /// the binding's object (and its peer's), so the observed bits are its word as it is when the binding is reported (`View::with_word_q`; the order
 /// of a cascade, which tells the port under the object's lock). It costs no lock the look of before did not: that look took the object's lock in a
 /// take of its own, then the port's. A frame of its own (KT13).
@@ -1877,27 +1910,28 @@ fn poll_report_in(
     port: ObjId,
     (slot, gen, obj): (u32, u32, ObjId),
     round: &mut PollRound,
-) -> Result<bool, Status> {
+) -> Result<Looked, Status> {
+    let stamp = round.stamp;
     let r = v
         .with_word_q(obj, port, |signals, q| {
             q.port
                 .as_mut()
-                .map(|p| poll_report(p, (slot, gen, obj), signals))
+                .map(|p| poll_report(p, (slot, gen, obj), signals, stamp))
         })
         .flatten()
         .ok_or(Status::BadHandle)?;
     Ok(push_taken(round, r))
 }
 
-/// A reported item and its undo into the round; false for none. A frame of its own (KT13).
+/// A reported item and its undo into the round. A frame of its own (KT13).
 #[inline(never)]
-fn push_taken(round: &mut PollRound, r: Option<(PortItem, Undo)>) -> bool {
+fn push_taken(round: &mut PollRound, r: Result<(PortItem, Undo), Looked>) -> Looked {
     match r {
-        Some((item, u)) => {
+        Ok((item, u)) => {
             round.push(item, u);
-            true
+            Looked::Took
         }
-        None => false,
+        Err(l) => l,
     }
 }
 
@@ -1940,23 +1974,27 @@ fn poll_head(p: &mut PortObj, user_ok: bool) -> Result<Head, Status> {
     }
 }
 
-/// The binding in `slot` reported under `PORTQ` (as `report_binding`), if it is still the head; `None` if another poll took it meanwhile. A frame of
-/// its own (KT13).
+/// The binding in `slot` reported under `PORTQ` (as `report_binding`), if it is still the head (else `Looked::Moved`) and the call of number `stamp`
+/// has not reported it (else `Looked::Again`). A frame of its own (KT13).
 #[inline(never)]
 fn poll_report(
     p: &mut PortObj,
     (slot, gen, obj): (u32, u32, ObjId),
     signals: Option<Shown>,
-) -> Option<(PortItem, Undo)> {
+    stamp: u32,
+) -> Result<(PortItem, Undo), Looked> {
     // (the head, and the same binding the look named: an unbind and a bind of another object landing in the slot meanwhile, with the port's lock let
     // go, would be reported with the signals of the object looked at)
-    if p.head != slot || p.slots.get(slot as usize)?.gen != gen {
-        return None;
+    if p.head != slot || p.slots.get(slot as usize).is_none_or(|s| s.gen != gen) {
+        return Err(Looked::Moved);
     }
-    let b = p.binding_mut(slot)?;
-    if b.obj != obj {
-        return None;
+    let Some(b) = p.binding_mut(slot).filter(|b| b.obj == obj) else {
+        return Err(Looked::Moved);
+    };
+    if b.seen == stamp {
+        return Err(Looked::Again);
     }
+    b.seen = stamp;
     let undo = Undo::Binding {
         slot,
         gen,
@@ -1984,7 +2022,7 @@ fn poll_report(
         p.list_push(slot);
     }
     // (the negative control `fault-port-binding-starves`: a level binding stays at the head, so the bindings behind it are never reported)
-    Some((PortItem::Signal { key, observed }, undo))
+    Ok((PortItem::Signal { key, observed }, undo))
 }
 
 /// The poll's commit: the taken packets' slots freed (one take of `PORTQ`), their charge credited. A port destroyed since

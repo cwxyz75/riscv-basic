@@ -222,7 +222,7 @@ pub type Put<'a> = dyn FnMut(usize, &[u8]) -> Result<(), Status> + 'a;
 
 /// One round of a poll's records, from the stack (WN4): each `rec` bytes, the 48 the kernel knows and zeros after (or the first `rec` of them, for a
 /// record below 48: only signal packets are written to one, and their payload is zero). Records of up to 48 bytes go in one piece; a longer one is its
-/// 48 bytes and then its zeros in pieces. A round holds at most `POLL_ROUND` items. Public for the kernel's hot `port_wait`.
+/// 48 bytes and then its zeros. A round holds at most `POLL_ROUND` items. Public for the kernel's hot `port_wait`.
 pub fn write_records(items: &[ipc::PortItem], rec: usize, put: &mut Put<'_>) -> Result<(), Status> {
     if rec <= abi::limits::PORT_PACKET_BYTES {
         write_short(items, rec, put)
@@ -255,22 +255,20 @@ fn fill_short(items: &[ipc::PortItem], rec: usize, bytes: &mut [u8]) -> usize {
     len
 }
 
+/// The zeros of a long record's tail.
+static ZEROS: [u8; abi::limits::PORT_PACKET_MAX_RECORD] = [0; abi::limits::PORT_PACKET_MAX_RECORD];
+
 /// [`write_records`] of records above 48 bytes (a frame of its own: KT13).
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: at most POLL_ROUND records of at most PORT_PACKET_MAX_RECORD bytes; done <= rec
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: at most POLL_ROUND records of at most PORT_PACKET_MAX_RECORD bytes, above 48
 #[inline(never)]
 fn write_long(items: &[ipc::PortItem], rec: usize, put: &mut Put<'_>) -> Result<(), Status> {
-    let zeros = [0u8; 64];
     for (i, item) in items.iter().enumerate() {
         let mut one = [0u8; abi::limits::PORT_PACKET_BYTES];
         encode_record(&mut one, item);
         let at = i * rec;
         put(at, &one)?;
-        let mut done = one.len();
-        while done < rec {
-            let n = (rec - done).min(zeros.len());
-            put(at + done, zeros.get(..n).unwrap_or(&zeros))?;
-            done += n;
-        }
+        let tail = rec - one.len();
+        put(at + one.len(), ZEROS.get(..tail).unwrap_or(&ZEROS))?;
     }
     Ok(())
 }
