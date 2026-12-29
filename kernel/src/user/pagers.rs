@@ -303,12 +303,15 @@ fn close_kernel_end(h: Handle) {
             Err(_) => thread::sleep_ns(1_000_000),
         }
     };
-    {
-        let mut objs = cx.objs();
-        let mut t = ktable().lock();
-        let _ = t.close(&mut objs, h);
-    }
-    super::call::call_end(cx);
+    // (no preemption point between the close and the delivery of its wakes, on a kernel thread either: `Answer::drain_wakes`)
+    irq::off(|| {
+        {
+            let mut objs = cx.objs();
+            let mut t = ktable().lock();
+            let _ = t.close(&mut objs, h);
+        }
+        super::call::call_end(cx);
+    });
 }
 
 /// A thread's wait for a page out on swap, counted while it lasts (`kcore::swap::waiting`: the call that takes a page's slot away asks, after it did, whether any

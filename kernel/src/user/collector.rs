@@ -386,6 +386,14 @@ fn unit_answer(
     None
 }
 
+/// The threads an answer of the collector's names, woken: the vector's, then the chain's. Interrupts off.
+fn wake_collected(shared: &kcore::object::Shared<ipc::KObj>, ans: &mut kcore::observe::Answer) {
+    crate::heap::nofail(|| {
+        ans.threads().slices().for_each(thread::wake_many);
+        ans.drain_wakes(shared.recs(), &mut |t| thread::wake_many(&[t]));
+    });
+}
+
 /// The wakes a unit's answer collected, made with the collector's lock let go (no object lock held), and the answer given back for the next unit.
 /// Interrupts off, since before the answer collected: it may own wakes on its chain.
 fn deliver(
@@ -393,10 +401,7 @@ fn deliver(
     mut ans: kcore::fbox::FBox<kcore::observe::Answer>,
 ) {
     if !ans.is_empty() {
-        crate::heap::nofail(|| {
-            ans.threads().slices().for_each(thread::wake_many);
-            ans.drain_wakes(shared.recs(), &mut |t| thread::wake_many(&[t]));
-        });
+        wake_collected(shared, &mut ans);
         debug_assert!(
             !ans.needs_full_after(),
             "a destruction left bindings or references for the full path"
@@ -526,7 +531,12 @@ fn sync_pressure() -> bool {
     crate::irq::off(|| {
         {
             let mut v = kcore::observe::View::new(shared, timers, &mut ans);
-            ipc::sync_pressure_view(&mut v, &mut kmem::lazy_jobs(), level);
+            ipc::sync_pressure_view(&mut v, &mut kmem::lazy_jobs(), level, &mut |a| {
+                if !a.is_empty() {
+                    wake_collected(shared, a);
+                    a.clear_threads();
+                }
+            });
         }
         cell.set_shown(level);
         let ask = shared.on_pressure(level);
