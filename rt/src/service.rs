@@ -584,11 +584,16 @@ impl<C> Core<C> {
                 held_answers: false,
             },
         )?;
-        if sys::port_bind(self.port, ch, signals::READABLE | signals::PEER_CLOSED, key).status != 0
-        {
+        let bound = sys::port_bind(self.port, ch, signals::READABLE | signals::PEER_CLOSED, key);
+        if bound.status != 0 {
             // (the state is dropped with the slot; the caller never got a key)
             self.conns.remove(&mut self.accounts, key);
-            return Err(svc::Refuse::Invalid);
+            // (the kernel's refusal of memory or quota for the binding is not a bad handle)
+            return Err(match bound.status() {
+                Some(Status::NoMemory) => svc::Refuse::NoMemory,
+                Some(Status::Quota) => svc::Refuse::Quota,
+                _ => svc::Refuse::Invalid,
+            });
         }
         // (room was made above: this cannot refuse)
         self.own.insert_reserved(koid).reserved();

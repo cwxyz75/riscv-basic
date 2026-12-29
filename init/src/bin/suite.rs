@@ -41557,7 +41557,8 @@ fn server_job() -> Result<u64, Detail> {
 fn cap_pages(j: u64, more: u64) -> Outcome {
     nap(20)?;
     let pages = job_use(j, R::Pages)?.0 + more;
-    let mut words = OPEN_LIMITS;
+    // (kernel bytes have no limit of their own here: derived from the pages limit they would be what is refused first, not the server's heap)
+    let mut words = [u64::MAX; 8];
     words[2] = pages;
     ensure_eq!(
         st(sys::job_set_limits(j, &words)),
@@ -42084,11 +42085,14 @@ fn program_with_long_notes() -> Result<(u64, u64), Detail> {
     let (off, len) = image_entry(bi, b"bin/hello")?;
     let at = (len as usize).next_multiple_of(8);
     let mut b = vec![0u8; at + NOTES];
-    ensure_eq!(
-        sys::vmo_read(bi, off, b.as_mut_ptr(), len as usize).status,
-        0,
-        "read hello"
-    );
+    for (i, piece) in b[..len as usize].chunks_mut(32 * 1024).enumerate() {
+        let from = off + (i * 32 * 1024) as u64;
+        ensure_eq!(
+            sys::vmo_read(bi, from, piece.as_mut_ptr(), piece.len()).status,
+            0,
+            "read hello"
+        );
+    }
     let word =
         |b: &[u8], i: usize, n: usize| (0..n).rev().fold(0u64, |v, k| v << 8 | b[i + k] as u64);
     let (table, count) = (word(&b, 32, 8) as usize, word(&b, 56, 2) as usize);
@@ -42101,11 +42105,13 @@ fn program_with_long_notes() -> Result<(u64, u64), Detail> {
     b[stack + 8..stack + 16].copy_from_slice(&(at as u64).to_le_bytes());
     b[stack + 32..stack + 40].copy_from_slice(&(NOTES as u64).to_le_bytes());
     let v = vmo(b.len().div_ceil(4096) as u64)?;
-    ensure_eq!(
-        sys::vmo_write(v, 0, b.as_ptr(), b.len()).status,
-        0,
-        "write the program"
-    );
+    for (i, piece) in b.chunks(32 * 1024).enumerate() {
+        ensure_eq!(
+            sys::vmo_write(v, (i * 32 * 1024) as u64, piece.as_ptr(), piece.len()).status,
+            0,
+            "write the program"
+        );
+    }
     Ok((v, b.len() as u64))
 }
 
