@@ -735,7 +735,8 @@ fn kill_sel(pid: c_int, sig: c_int, koid: u64) -> c_int {
         errno::set(3); // process groups are not emulated
         return -1;
     }
-    if koid == 0 && crate::sig::own_pid() != 0 && pid as u32 == crate::sig::own_pid() {
+    // (`getpid`, not the server's PID alone: a process with no process server reads as 1, and `kill(getpid(), sig)` is still itself)
+    if koid == 0 && pid == crate::sig::getpid() {
         return crate::sig::kill_self(sig);
     }
     let find = |g: &Children| {
