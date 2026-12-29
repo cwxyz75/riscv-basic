@@ -330,6 +330,9 @@ impl Special {
                 }
             }
             Kind::Signal(s) => {
+                // (the event says what the last thread to publish saw, a signal sent to it alone included: said again as this thread
+                // sees it, or a wait here would not sleep on another's)
+                crate::sig::publish_signals();
                 let event = s.event.load(Ordering::Acquire);
                 if want & POLLIN != 0 && event != 0 {
                     watch.push(Watch {

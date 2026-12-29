@@ -138,6 +138,8 @@ static PARENT_PID: AtomicU32 = AtomicU32::new(0);
 static REMAP_PTR: AtomicUsize = AtomicUsize::new(0);
 static REMAP_LEN: AtomicUsize = AtomicUsize::new(0);
 /// A `fork` is being made (a handler that forks again would deadlock on the plan: refused with `EAGAIN`).
+/// The library depth of `fork`'s caller, for the child.
+static FORK_DEPTH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static IN_FORK: AtomicBool = AtomicBool::new(false);
 
 type Handler = Option<unsafe extern "C" fn()>;
@@ -250,6 +252,8 @@ fn pid_of(h: u64) -> Option<u32> {
 
 #[no_mangle]
 unsafe extern "C" fn os_fork_parent(ctx: *mut Ctx) -> c_int {
+    // (before the entry: the child returns to `fork`'s caller without unwinding this frame, and takes this depth)
+    let outer = crate::sig::depth();
     let _entry = crate::sig::enter();
     if !crate::thread::single_threaded() {
         errno::set(38); // ENOSYS: not in a process with a second thread
@@ -264,6 +268,7 @@ unsafe extern "C" fn os_fork_parent(ctx: *mut Ctx) -> c_int {
     // (a thread that has just ended may still have its stack in the list of regions: each is waited for until the kernel has ended it, so the list
     // is the one that will be there when the regions are cloned)
     crate::thread::wait_exited();
+    FORK_DEPTH.store(outer, Ordering::SeqCst);
     let r = fork_inner(ctx);
     run(hs.iter().map(|h| h.1));
     IN_FORK.store(false, Ordering::SeqCst);
@@ -480,5 +485,7 @@ unsafe extern "C" fn os_fork_child_main(ctx: *mut Ctx, _a1: usize, lib: usize) -
     crate::fd::rebuild_sets();
     let hs = handlers();
     run(hs.iter().map(|h| h.2));
+    drop(_entry);
+    crate::sig::fork_child_depth(FORK_DEPTH.load(Ordering::SeqCst));
     ctx
 }

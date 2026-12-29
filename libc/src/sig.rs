@@ -191,6 +191,19 @@ pub(crate) fn callback<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// The calling thread's library depth.
+pub(crate) fn depth() -> u32 {
+    me().depth.load(Ordering::Relaxed)
+}
+
+/// In a `fork` child, as it goes back to `fork`'s caller: the frames of the parent's entries are not unwound here, so the depth is the caller's.
+pub(crate) fn fork_child_depth(depth: u32) {
+    let me = me();
+    me.depth.store(depth, Ordering::Relaxed);
+    me.effect.store(0, Ordering::Relaxed);
+    me.ran.store(0, Ordering::Relaxed);
+}
+
 // ---- jumps ----
 
 /// What `setjmp` records beside the registers: the parked calls older than the frame, and the depth.
@@ -258,6 +271,8 @@ fn block_on(
 ) -> Result<(usize, usize), CallError> {
     let me = me();
     let _depth = Depth::raise();
+    // (a call made by a handler leaves what the call it interrupted has heard as it was)
+    let outer = me.ran.load(Ordering::Relaxed);
     let mut kept = first;
     // the place of this call's id among the parked ones
     let mut slot: Option<usize> = None;
@@ -304,6 +319,7 @@ fn block_on(
     if let Some(i) = slot {
         me.nparked.store(i as u32, Ordering::Relaxed);
     }
+    me.ran.store(outer, Ordering::Relaxed);
     r
 }
 

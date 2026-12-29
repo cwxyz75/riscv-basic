@@ -47,6 +47,8 @@ extern "C" fn call_main(arg: usize) -> c_int {
 /// Start the C program: the exit status of `main`, after the `atexit` handlers have run (the
 /// runtime's entry then exits with it).
 pub fn run_main() -> i32 {
+    // (first: the depth is in the thread's block, which this makes if the starter gave none)
+    crate::thread::init_main_thread();
     // (the library's own start is an entry: it takes its locks)
     let entry = crate::sig::enter();
     let env = match rt::startup::read() {
@@ -149,7 +151,6 @@ pub fn run_main() -> i32 {
             .collect();
         crate::compat::env_init(shown.iter().map(|s| leak_c_string(s)).collect())
     };
-    crate::thread::init_main_thread();
     drop(entry);
     // main runs on the main stack the spawner made (8 MiB, grow-down: KLIM4)
     let code = call_main(&(env.startup.args.len() as c_int, argv) as *const _ as usize);

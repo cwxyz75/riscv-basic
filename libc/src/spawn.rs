@@ -943,7 +943,11 @@ unsafe fn exec_with(
                     crate::sig::Wait::Ready(_) => break,
                     // (the program is this process now: without room to hear signals meanwhile, its end is all that is waited for)
                     crate::sig::Wait::NoRoom => {
-                        sys::object_wait(h, signals::TERMINATED, u64::MAX);
+                        while sys::object_wait(h, signals::TERMINATED, u64::MAX).status
+                            == rt::abi::status::Status::Interrupted.code()
+                        {
+                            crate::sig::deliver();
+                        }
                         break;
                     }
                     _ => {}

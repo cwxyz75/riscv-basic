@@ -9,6 +9,8 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/socket.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -175,6 +177,54 @@ static void locks(int flags, const char *path) {
     close(told[1]);
 }
 
+static void sleeps(int flags) {
+    arm(flags);
+    unsigned left = sleep(2);
+    printf("sleep %s: time is left %d handled=%d\n", flags ? "restart" : "plain", left > 0, (int)hits);
+    arm(flags);
+    long n = usleep(500000);
+    say("usleep", flags, n, errno);
+}
+
+static void receives(int flags) {
+    int fd[2];
+    char c;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd)) return;
+    pid_t p = fork();
+    if (p == 0) {
+        sleep_ms(500);
+        _exit(send(fd[1], "x", 1, 0) == 1 ? 0 : 1);
+    }
+    arm(flags);
+    long n = recv(fd[0], &c, 1, 0);
+    say("recv", flags, n, errno);
+    reap(p);
+    close(fd[0]);
+    close(fd[1]);
+}
+
+static void flocks(int flags, const char *path) {
+    int fd = open(path, O_RDWR | O_CREAT, 0600);
+    int told[2];
+    char c;
+    if (fd < 0 || pipe(told)) return;
+    pid_t p = fork();
+    if (p == 0) {
+        int own = open(path, O_RDWR);
+        if (flock(own, LOCK_EX) != 0 || write(told[1], "l", 1) != 1) _exit(1);
+        sleep_ms(500);
+        _exit(0);
+    }
+    if (read(told[0], &c, 1) != 1) printf("FAIL the child has no lock\n");
+    arm(flags);
+    long n = flock(fd, LOCK_EX);
+    say("flock", flags, n, errno);
+    reap(p);
+    close(fd);
+    close(told[0]);
+    close(told[1]);
+}
+
 /* A write to a file, with a timer going off all the time: each byte lands once. */
 static void once(int flags, const char *path) {
     unlink(path);
@@ -207,6 +257,9 @@ int eintr_test(int argc, char **argv) {
         waits(both[i]);
         never(both[i]);
         locks(both[i], lock_path);
+        flocks(both[i], lock_path);
+        sleeps(both[i]);
+        receives(both[i]);
         once(both[i], once_path);
     }
     printf("eintr: done\n");

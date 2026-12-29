@@ -4,16 +4,21 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 int __os_signal_thread(pthread_t t, int sig);
+void __os_post_thread(pthread_t t, int sig);
+int __os_test_depth(void);
 int __os_test_channel(uint64_t ends[2]);
 long long __os_test_call(uint64_t ch);
 long long __os_test_write(uint64_t ch, const void *buf, size_t len);
@@ -111,6 +116,96 @@ static void interrupted(int what, int flags, int after) {
     }
     CHECK(__os_test_read(ends[1], 100, &tx) == 0); /* never sent twice */
     CHECK(hits == 1);
+}
+
+/* A handler without SA_RESTART, then one with it that asks a server itself, both due for one unread call: it is EINTR, whatever the second one did. */
+static void asks(int sig) {
+    struct stat st;
+    (void)sig;
+    stat("/tmp", &st);
+    __atomic_add_fetch(&hits, 1, __ATOMIC_SEQ_CST);
+}
+
+static void two(void) {
+    struct call c = {0, 0, 0, 0};
+    struct sigaction sa;
+    pthread_t t;
+    uint32_t tx;
+    CHECK(__os_test_channel(ends) == 0);
+    hits = 0;
+    install(count, 0);
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = asks;
+    sa.sa_flags = SA_RESTART;
+    CHECK(sigaction(SIGUSR2, &sa, NULL) == 0);
+    CHECK(pthread_create(&t, NULL, caller, &c) == 0);
+    sleep_ms(100);
+    __os_post_thread(t, SIGUSR2);
+    CHECK(__os_signal_thread(t, SIGUSR1) == 0);
+    CHECK(heard(2));
+    for (int i = 0; i < 1000 && !c.done; i++) sleep_ms(5);
+    CHECK(c.done && c.ret == -1 && c.err == EINTR);
+    CHECK(pthread_join(t, NULL) == 0);
+    CHECK(__os_test_read(ends[1], 100, &tx) == 0);
+}
+
+/* The waits on a futex: a handler runs in each, then the mutex is still waited for, the condition wait returns with the mutex held, and `sem_wait`
+ * is EINTR whatever the handler's flags. */
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+static sem_t sem;
+static volatile int stage, woke;
+
+static void *futexes(void *a) {
+    stage = 1;
+    CHECK(pthread_mutex_lock(&mu) == 0);
+    stage = 2;
+    while (!woke) CHECK(pthread_cond_wait(&cv, &mu) == 0);
+    CHECK(pthread_mutex_unlock(&mu) == 0);
+    stage = 3;
+    errno = 0;
+    CHECK(sem_wait(&sem) == -1 && errno == EINTR);
+    return a;
+}
+
+static void futex_waits(void) {
+    pthread_t t;
+    void *r = NULL;
+    for (int flags = 0; flags <= SA_RESTART; flags += SA_RESTART) {
+        hits = 0;
+        stage = 0;
+        woke = 0;
+        CHECK(sem_init(&sem, 0, 0) == 0);
+        install(count, flags);
+        CHECK(pthread_mutex_lock(&mu) == 0);
+        CHECK(pthread_create(&t, NULL, futexes, &t) == 0);
+        sleep_ms(50);
+        CHECK(__os_signal_thread(t, SIGUSR1) == 0);
+        CHECK(heard(1));
+        CHECK(stage == 1); /* still waiting for the mutex */
+        CHECK(pthread_mutex_unlock(&mu) == 0);
+        sleep_ms(50);
+        CHECK(__os_signal_thread(t, SIGUSR1) == 0);
+        CHECK(heard(2));
+        CHECK(pthread_mutex_lock(&mu) == 0);
+        woke = 1;
+        CHECK(pthread_cond_signal(&cv) == 0);
+        CHECK(pthread_mutex_unlock(&mu) == 0);
+        sleep_ms(50);
+        CHECK(stage == 3);
+        CHECK(__os_signal_thread(t, SIGUSR1) == 0);
+        CHECK(pthread_join(t, &r) == 0);
+        CHECK(r == &t && hits == 3);
+    }
+}
+
+/* A child of `fork` is in the program's code, outside the library, as its parent was. */
+static void forked(void) {
+    int status = -1;
+    pid_t p = fork();
+    CHECK(p >= 0);
+    if (p == 0) _exit(__os_test_depth() == 0 ? 0 : 1);
+    CHECK(waitpid(p, &status, 0) == p && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 static void write_once(void) {
@@ -335,6 +430,8 @@ int sigrestart_test(const char *which, const char *dir) {
         real_room(dir);
     } else if (!strcmp(which, "writeonce")) {
         write_once();
+        two();
+        futex_waits();
     } else if (!strcmp(which, "nested")) {
         nested();
     } else if (!strcmp(which, "jumps")) {
@@ -342,6 +439,7 @@ int sigrestart_test(const char *which, const char *dir) {
     } else if (!strcmp(which, "accept")) {
         accepted();
     } else if (!strcmp(which, "heap")) {
+        forked();
         heap();
     } else {
         return 2;

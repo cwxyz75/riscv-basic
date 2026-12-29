@@ -69,6 +69,7 @@ pub extern "C" fn calloc(count: usize, size: usize) -> *mut c_void {
 
 #[no_mangle]
 pub unsafe extern "C" fn free(p: *mut c_void) {
+    let _entry = crate::sig::enter();
     if p.is_null() {
         return;
     }

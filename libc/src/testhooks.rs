@@ -24,6 +24,27 @@ pub unsafe extern "C" fn __os_signal_thread(t: usize, sig: c_int) -> c_int {
     sys::thread_interrupt((*t).posix.handle.load(Ordering::SeqCst)).status
 }
 
+/// Make `sig` pending for the thread `t` without ending its wait: it is due with the next one that does.
+///
+/// # Safety
+/// As [`__os_signal_thread`].
+#[no_mangle]
+pub unsafe extern "C" fn __os_post_thread(t: usize, sig: c_int) {
+    (*(t as *mut Tcb))
+        .signal
+        .pending
+        .fetch_or(1 << (sig - 1), Ordering::SeqCst);
+}
+
+/// The calling thread's library depth: 0 in the program's own code.
+#[no_mangle]
+pub extern "C" fn __os_test_depth() -> c_int {
+    rt::tls::current().map_or(0, |t| {
+        // SAFETY: the calling thread's own block.
+        unsafe { (*t.as_ptr()).signal.depth.load(Ordering::Relaxed) as c_int }
+    })
+}
+
 /// A channel: `fds[0]` for [`__os_test_call`] and the like, `fds[1]` for the server's end.
 ///
 /// # Safety
