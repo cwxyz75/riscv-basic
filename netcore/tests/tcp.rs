@@ -1555,18 +1555,61 @@ fn a_segment_waits_while_the_neighbour_share_is_full() {
         Some(0),
         "and no pass is asked for"
     );
-    // the silent neighbour is given up after three requests: the connection is asked for, and its segments wait for ARP
+    // the silent neighbour is given up after three requests: in that same pass the connection is asked for, and its segments wait for ARP
     for s in 1..=3 {
         n.a.core.poll(now + s * 1000 * MS);
     }
-    assert_eq!(
-        n.a.core.next_deadline(),
-        Some(0),
-        "room: a pass is asked for"
-    );
-    n.a.core.poll(now + 3000 * MS);
     assert!(n.a.core.pending_len() > 0);
     assert_eq!(n.a.core.counters().frame_budget_drops, 0);
+    n.a.core.check_frame_bytes().unwrap();
+}
+
+/// D38: a connection that waits for the share is asked before anyone else can take the slots a given-up neighbour frees, so a sender that
+/// refills the share before every pass cannot starve it (a connect that waits has no timer of its own).
+#[test]
+fn a_waiting_connection_gets_the_slots_a_given_up_neighbour_frees() {
+    let mut n = Net::clean();
+    let pairs = many_connected(&mut n, 1);
+    let a = pairs[0].0;
+    let now = n.now + 120_000 * MS;
+    n.a.core.poll(now);
+    n.a.core.set_frame_budget(20 * FRAME_SLOT_BYTES);
+    let (ep, _) = n.a.core.open_udp(0, None, false).unwrap();
+    assert_eq!(n.a.core.tcp_write(a, &[7; 4096]), 4096);
+    let v0 = n.a.core.tcp_visits();
+    for s in 0..8u64 {
+        let mut silent = IP_B;
+        silent[3] = 200 + s as u8;
+        for i in 0..10 {
+            let _ =
+                n.a.core
+                    .send_udp(ep, silent, 9, b"x", i, now + s * 1000 * MS);
+        }
+        n.a.core.poll(now + s * 1000 * MS);
+    }
+    assert!(n.a.core.tcp_visits() > v0, "it was never asked");
+    n.a.core.check_frame_bytes().unwrap();
+}
+
+/// D38: a reset is not waited for (the connection goes at once, as it does when a segment is dropped for any other reason): with the share
+/// full it is dropped and counted, never lost in silence.
+#[test]
+fn an_abort_while_the_neighbour_share_is_full_counts_its_reset() {
+    let mut n = Net::clean();
+    let pairs = many_connected(&mut n, 1);
+    let a = pairs[0].0;
+    let now = n.now + 120_000 * MS;
+    n.a.core.poll(now);
+    n.a.core.set_frame_budget(20 * FRAME_SLOT_BYTES);
+    let (ep, _) = n.a.core.open_udp(0, None, false).unwrap();
+    let mut silent = IP_B;
+    silent[3] = 200;
+    for i in 0..10 {
+        n.a.core.send_udp(ep, silent, 9, b"x", i, now).unwrap();
+    }
+    n.a.core.tcp_abort(a);
+    n.a.core.poll(now);
+    assert_eq!(n.a.core.counters().frame_budget_drops, 1);
     n.a.core.check_frame_bytes().unwrap();
 }
 

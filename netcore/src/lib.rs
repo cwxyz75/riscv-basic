@@ -1262,7 +1262,6 @@ impl Core {
     /// Run the timers due at `now` (ARP retries; after the third unanswered request the queue is dropped and each
     /// cookie-tagged send gets a `NoRoute` notice), with the owner's admission of passive connections (loopback segments are delivered here).
     pub fn poll_with(&mut self, now: Instant, owner: &mut dyn Owner) {
-        self.tcp_poll(now, owner);
         // the neighbours whose request is due: another request, or after the last the packets are given up
         while let Some((t, ip)) = first(&self.resolve_timers) {
             if t > now {
@@ -1296,6 +1295,8 @@ impl Core {
                 self.slab.release(i);
             }
         }
+        // (after the neighbours: a connection that waits for the share has first pick of the slots a given-up one frees, before any client can)
+        self.tcp_poll(now, owner);
     }
 
     /// Push at most `max` built frames into the device, running the timers first. Returns how many went out.

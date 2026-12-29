@@ -1661,7 +1661,8 @@ impl Core {
             e.queued = false;
             self.tcp.work.flagged -= 1;
             let remote = e.conn.tuple.remote;
-            let mut waits = self.waits_for_share(remote, now);
+            // (a reset is not waited for: its connection goes now, and a reset there is no room for is dropped and counted)
+            let mut waits = !e.conn.owes_reset() && self.waits_for_share(remote, now);
             if !waits {
                 self.tcp.visits += 1;
             }
@@ -1679,13 +1680,14 @@ impl Core {
                     break;
                 }
                 // (the share may have filled with this connection's own segments)
-                waits = self.waits_for_share(remote, now);
-                if waits {
-                    break;
-                }
+                let full = self.waits_for_share(remote, now);
                 let Some(e) = self.tcp.conns.get_mut(&id) else {
                     break;
                 };
+                waits = full && !e.conn.owes_reset();
+                if waits {
+                    break;
+                }
                 let mut buf = [0u8; 1500];
                 let Some(n) = e.conn.poll(now, &mut buf) else {
                     more = false;
