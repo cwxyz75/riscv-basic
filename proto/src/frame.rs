@@ -23,7 +23,7 @@ pub enum Frame {
     Random,
     /// `proto::memd`: `txid, status, len:u32 = 0` (12 bytes); `NO_ROOM` (3) for either refusal.
     Memd,
-    /// `proto::launch`: `txid, status, version:u32` (12 bytes), kernel status codes.
+    /// `proto::launch`: `txid, status, version:u32, pid:u32` (16 bytes), kernel status codes.
     Launch,
     /// `proto::clock`: `txid, status`, and the time and its quality zero (24 bytes), kernel status codes (the client reads a negative status as the kernel's).
     Clock,
@@ -87,7 +87,7 @@ impl Frame {
             | Frame::Unix => 8,
             Frame::Memd => 12,
             Frame::Launch => {
-                out[8..12].copy_from_slice(&crate::launch::reply_bytes(txid, status)[8..12]);
+                out[8..16].copy_from_slice(&crate::launch::reply_bytes(txid, status)[8..16]);
                 crate::launch::REPLY_LEN
             }
             Frame::Clock => crate::clock::REPLY_LEN,

@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-use nettcp::conn::{Config, Conn, Event, RateLimit, Tuple};
+use nettcp::conn::{Config, Conn, Event, Tuple};
 use netwire::tcp::{self, Header, Tcp};
 
 pub const MS: u64 = 1_000_000;
@@ -103,31 +103,26 @@ pub fn out_segs(c: &mut Conn, now: u64) -> Vec<S> {
     drain(c, now).iter().map(|b| decode(b, f, t)).collect()
 }
 
-pub fn feed(c: &mut Conn, s: &S, now: u64, limiter: &mut RateLimit) {
+pub fn feed(c: &mut Conn, s: &S, now: u64) {
     let (f, t) = (c.tuple.remote, c.tuple.local);
     let (sp, dp) = (c.tuple.rport, c.tuple.lport);
     let bytes = encode(s, f, t, sp, dp);
     let parsed: Tcp = tcp::parse(&bytes, f, t).unwrap();
-    c.on_segment(&parsed, now, limiter);
-}
-
-pub fn limiter() -> RateLimit {
-    RateLimit::new(100)
+    c.on_segment(&parsed, now);
 }
 
 /// Make a connected pair on a lossless, zero-delay wire: client `a` to listener-made `b`.
 pub fn established(cfg: Config, iss_a: u32, iss_b: u32) -> (Conn, Conn) {
-    let mut lim = limiter();
     let mut a = Conn::connect(tuple_a(), iss_a, cfg, 0);
     let syn = out_segs(&mut a, 0).remove(0);
     let bytes = encode(&syn, A, B, 40000, 80);
     let parsed = tcp::parse(&bytes, A, B).unwrap();
     let mut b = Conn::accept(tuple_b(), &parsed, iss_b, cfg, 0);
     let synack = out_segs(&mut b, 0).remove(0);
-    feed(&mut a, &synack, 0, &mut lim);
+    feed(&mut a, &synack, 0);
     let ack = out_segs(&mut a, 0);
     assert_eq!(ack.len(), 1);
-    feed(&mut b, &ack[0], 0, &mut lim);
+    feed(&mut b, &ack[0], 0);
     assert!(a.take_events().contains(&Event::Connected));
     assert!(b.take_events().contains(&Event::Connected));
     (a, b)

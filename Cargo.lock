@@ -164,6 +164,7 @@ dependencies = [
  "netring",
  "netwire",
  "pcicore",
+ "pidtable",
  "profile",
  "proto",
  "rngcore",
@@ -778,6 +779,14 @@ dependencies = [
 
 [[package]]
 name = "pcicore"
+version = "0.1.0"
+dependencies = [
+ "failalloc",
+ "falloc",
+]
+
+[[package]]
+name = "pidtable"
 version = "0.1.0"
 dependencies = [
  "failalloc",

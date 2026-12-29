@@ -315,8 +315,8 @@ static void room(void) {
 }
 
 /* The real write, on a server that has a budget of unwritten data (`DIRTY_PAGES`): signals all the time, every byte written once, no EINTR. */
-/* (past the server's limit of 32 dirty pages several times over, and small enough for the 6 MiB volume beside the blocks the grants promise) */
-#define BIG (96 * 4096 + 77)
+/* (past the server's limit of 128 dirty pages twice over, and past what one request is granted, 256 pages) */
+#define BIG (260 * 4096 + 77)
 static char big[BIG], back[BIG];
 static volatile long wrote;
 static volatile int wrote_err, wrote_done;

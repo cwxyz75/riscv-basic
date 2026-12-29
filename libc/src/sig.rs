@@ -17,7 +17,7 @@
 
 use crate::errno;
 use core::ffi::{c_int, c_long};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use rt::abi::signals as sg;
 use rt::abi::status::Status;
 use rt::rpc::CallError;
@@ -50,8 +50,6 @@ const EINTR: c_int = 4;
 pub const SIGNALED_BASE: i32 = -2000;
 
 static CHAN: AtomicU64 = AtomicU64::new(0);
-static OWN_PID: AtomicU32 = AtomicU32::new(0);
-static PARENT_PID: AtomicU32 = AtomicU32::new(0);
 /// The absolute time (ms) the pending `alarm` fires, 0 for none, and its repeat interval (0 for none).
 static ALARM_AT: AtomicU64 = AtomicU64::new(0);
 static ALARM_EVERY: AtomicU64 = AtomicU64::new(0);
@@ -403,26 +401,52 @@ fn bit(sig: c_int) -> u64 {
     1u64 << (sig - 1)
 }
 
-/// Install the signal channel and the pids (start-up); 0 means none.
-pub fn init(chan: u64, pid: u32, ppid: u32) {
+/// Install the signal channel (start-up, on the initial thread); 0 means none.
+pub fn init(chan: u64) {
     rt::rpc::set_blocking(block_on);
     rt::rpc::set_interrupted(|| {
         deliver();
     });
+    initial_is_me();
     CHAN.store(chan, Ordering::Relaxed);
-    OWN_PID.store(pid, Ordering::Relaxed);
-    PARENT_PID.store(ppid, Ordering::Relaxed);
+}
+
+/// The initial thread's signal state and the mask it last set: what the process server is told is blocked. Masks are per thread, and
+/// the server keeps one set a process; the initial thread's is the one that the threads it starts inherit (the `sigwait` pattern).
+static INITIAL: AtomicUsize = AtomicUsize::new(0);
+static BLOCKED: AtomicU64 = AtomicU64::new(0);
+
+fn initial_is_me() {
+    let me = me();
+    INITIAL.store(me as *const SignalState as usize, Ordering::Relaxed);
+    BLOCKED.store(me.mask.load(Ordering::Relaxed), Ordering::Relaxed);
+}
+
+fn is_initial(t: &SignalState) -> bool {
+    t as *const SignalState as usize == INITIAL.load(Ordering::Relaxed)
+}
+
+/// The signals that are caught, ignored and blocked (bit `n - 1` for signal `n`), as the process server is told them.
+pub fn sets() -> (u64, u64, u64) {
+    let t = TABLE.lock();
+    let (mut caught, mut ignored) = (0, 0);
+    for s in 1..=64 {
+        match t.handler[s as usize] {
+            h if h == SIG_DFL => {}
+            h if h == SIG_IGN => ignored |= bit(s),
+            _ => caught |= bit(s),
+        }
+    }
+    (caught, ignored, BLOCKED.load(Ordering::Relaxed))
 }
 
 /// In a `fork` child: the signals of the shell's channel are not its (the parent reads that channel), nothing is pending, no `alarm` runs (POSIX), and
-/// the pids are its own and its parent's. The handler table and the mask are the parent's, as they must be.
-pub fn fork_child(pid: u32, ppid: u32) {
+/// its pids are [`crate::pids::fork_child`]'s. The handler table and the mask are the parent's, as they must be.
+pub fn fork_child() {
     let ch = CHAN.swap(0, Ordering::Relaxed);
     if ch != 0 {
         sys::handle_close(ch);
     }
-    OWN_PID.store(pid, Ordering::Relaxed);
-    PARENT_PID.store(ppid, Ordering::Relaxed);
     ALARM_AT.store(0, Ordering::Relaxed);
     ALARM_EVERY.store(0, Ordering::Relaxed);
     let me = me();
@@ -430,10 +454,12 @@ pub fn fork_child(pid: u32, ppid: u32) {
     me.nparked.store(0, Ordering::Relaxed);
     TABLE.lock().pending = 0;
     *VFORK_SAVED.lock() = None;
+    // (the thread that forked is the child's initial thread)
+    initial_is_me();
 }
 
 pub fn own_pid() -> u32 {
-    OWN_PID.load(Ordering::Relaxed)
+    crate::pids::pid()
 }
 
 /// The signal channel's handle, for a wait that wants to be woken by a signal (0 if there is none).
@@ -1410,6 +1436,9 @@ pub unsafe extern "C" fn sigaction(
     }
     let int_handled = t.handler[2] != SIG_DFL;
     drop(t);
+    if !act.is_null() {
+        crate::pids::publish();
+    }
     if sig == 2 {
         notify_int(int_handled);
     }
@@ -1432,6 +1461,7 @@ pub extern "C" fn signal(sig: c_int, h: Handler) -> Handler {
     t.mask[sig as usize] = 0;
     t.flags[sig as usize] = SA_RESTART;
     drop(t);
+    crate::pids::publish();
     if sig == 2 {
         notify_int(h != SIG_DFL);
     }
@@ -1477,6 +1507,10 @@ pub unsafe extern "C" fn sigprocmask(how: c_int, set: *const u64, old: *mut u64)
             }
         }
         me.mask.store(mask, Ordering::Relaxed);
+    }
+    if !set.is_null() && is_initial(me) {
+        BLOCKED.store(mask, Ordering::Relaxed);
+        crate::pids::publish();
     }
     deliver();
     0
@@ -1652,14 +1686,23 @@ pub extern "C" fn getpid() -> c_int {
     }
 }
 
-/// The pid of the program that started this one (the shell's own command line reads as 1). In a `vfork` child it is the pid of
+/// The pid of the process that made this one (1 where there is no process server). In a `vfork` child it is the pid of
 /// the process the child is running in, as it is for a real one.
 #[no_mangle]
 pub extern "C" fn getppid() -> c_int {
     if crate::spawn::in_vfork_child() {
         return getpid();
     }
-    match PARENT_PID.load(Ordering::Relaxed) {
+    match crate::pids::ppid() {
+        0 => 1,
+        p => p as c_int,
+    }
+}
+
+/// The process group: the session leader's until `setpgid` (SGN7) makes others.
+#[no_mangle]
+pub extern "C" fn getpgrp() -> c_int {
+    match crate::pids::pgrp() {
         0 => 1,
         p => p as c_int,
     }

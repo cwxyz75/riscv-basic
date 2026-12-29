@@ -18,8 +18,7 @@ fn big() -> Config {
 
 /// Feed the peer's pure ACK (window 65535, which is what its SYN-ACK offered: no window change).
 fn ack(c: &mut Conn, n: u32, now: u64) {
-    let mut lim = limiter();
-    feed(c, &seg(ACK, 301, n, 65535, b""), now, &mut lim);
+    feed(c, &seg(ACK, 301, n, 65535, b""), now);
 }
 
 #[test]
@@ -41,10 +40,9 @@ fn the_initial_window_is_three_segments_four_for_a_small_mss_and_one_after_a_ret
     out_segs(&mut a, 0);
     a.on_timer(1000 * MS);
     out_segs(&mut a, 1000 * MS);
-    let mut lim = limiter();
     let mut sa = seg(SYN | ACK, 300, 101, 60000, b"");
     sa.mss = Some(1460);
-    feed(&mut a, &sa, 1001 * MS, &mut lim);
+    feed(&mut a, &sa, 1001 * MS);
     assert_eq!(a.state(), State::Established);
     assert_eq!(
         a.cwnd(),
@@ -121,12 +119,10 @@ fn slow_start_above_a_hundred_segments_is_limited_to_fifty_a_round_trip() {
         let before = a.cwnd();
         for s in &sent {
             // the peer's window is wide open: window 65535 scaled by what was negotiated is far above cwnd
-            let mut lim = limiter();
             feed(
                 &mut a,
                 &seg(ACK, 301, s.seq + s.data.len() as u32, 65535, b""),
                 now,
-                &mut lim,
             );
         }
         sent = out_segs(&mut a, now);
@@ -468,7 +464,6 @@ fn bottleneck_transfers(scaled: bool) {
             rcv_buf_max: if scaled { 6 << 20 } else { 65535 },
             ..Config::default()
         };
-        let mut lim = limiter();
         let mut a = Conn::connect(tuple_a(), 1000, cfg, 0);
         let mut b: Option<Conn> = None;
         let want: Vec<u8> = (0..200_000u32)
@@ -490,10 +485,10 @@ fn bottleneck_transfers(scaled: bool) {
                         continue;
                     }
                     if let Ok(p) = tcp::parse(&bytes, A, B) {
-                        b.as_mut().unwrap().on_segment(&p, now, &mut lim);
+                        b.as_mut().unwrap().on_segment(&p, now);
                     }
                 } else if let Ok(p) = tcp::parse(&bytes, B, A) {
-                    a.on_segment(&p, now, &mut lim);
+                    a.on_segment(&p, now);
                 }
             }
             a.on_timer(now);

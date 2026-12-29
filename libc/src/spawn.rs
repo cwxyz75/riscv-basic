@@ -23,10 +23,11 @@ use rt::sys;
 use waitcore::stops::{Report, Stops};
 
 static SPAWN_CH: AtomicU64 = AtomicU64::new(0);
-/// Transaction numbers for requests, and pids for the children that ended before they began (a failed `exec` in a `vfork`
-/// child); a started program's pid is the shell's.
+/// Transaction numbers for requests.
 static NEXT_TX: AtomicU32 = AtomicU32::new(1);
-static NEXT_PSEUDO: AtomicU32 = AtomicU32::new(1_000_000);
+/// Where there is no process server (the kernel tests' programs): numbers for the children that ended before they began, above every
+/// PID a server gives.
+static NEXT_PSEUDO: AtomicU32 = AtomicU32::new(proto::pid::PID_LIMIT);
 
 /// Install the spawn channel (start-up); 0 means the program holds no grant.
 pub fn init(ch: u64) {
@@ -41,6 +42,9 @@ struct Child {
     /// The koid of the process (0 for one that ended before it began): what a `pidfd` names it by (DSC5).
     koid: u64,
     done: Option<i32>,
+    /// The bind token of a made-up number's reservation (SGN6; 0: none): held while the child is known, so that the process server
+    /// gives the number to no other process meanwhile.
+    held: u64,
     /// Its stops, as the ports told and `waitpid` was told.
     stops: Stops,
 }
@@ -80,12 +84,29 @@ impl Children {
                 h,
                 koid,
                 done,
+                held: 0,
                 stops: Stops::default(),
             },
         );
         self.by_pid.insert((pid, serial));
         if koid != 0 {
             self.by_koid.insert(koid, serial);
+        }
+        serial
+    }
+
+    /// [`Children::insert`] of a child whose number is held by the reservation `held` (0: none).
+    fn insert_holding(
+        &mut self,
+        pid: c_int,
+        h: u64,
+        koid: u64,
+        done: Option<i32>,
+        held: u64,
+    ) -> u64 {
+        let serial = self.insert(pid, h, koid, done);
+        if let Some(c) = self.all.get_mut(&serial) {
+            c.held = held;
         }
         serial
     }
@@ -122,6 +143,9 @@ impl Children {
         }
         self.done.remove(&serial);
         self.release(serial);
+        if c.held != 0 {
+            sys::handle_close(c.held);
+        }
         Some(c)
     }
 
@@ -138,8 +162,8 @@ impl Children {
         });
         if crate::sig::child_ended(from) {
             self.done.insert(serial);
-        } else {
-            self.remove(serial);
+        } else if let Some(c) = self.remove(serial) {
+            forget_pid(c.pid);
         }
     }
 }
@@ -240,17 +264,20 @@ fn adopt(pid: c_int, h: u64) -> Result<(c_int, u64), c_int> {
     adopt_child(pid, h).inspect_err(|_| {
         sys::process_kill(h, -1);
         sys::handle_close(h);
+        if pid != 0 {
+            forget_pid(pid);
+        }
     })
 }
 
 /// A `fork` parent holds its child like a program it started: `waitpid`, `kill` and SIGCHLD see it by its process handle `h` and
 /// pid `pid`. On an error the handle is still the caller's.
 pub fn adopt_child(pid: c_int, h: u64) -> Result<(c_int, u64), c_int> {
-    let pid = if pid != 0 { pid } else { pseudo_pid() };
+    let (pid, held) = if pid != 0 { (pid, 0) } else { pseudo_pid() };
     // (in the table before it is bound: what the port then says of it finds it)
     // (the koid is asked before the lock is taken: a system call is not made under it for this)
     let koid = sys::koids(h).a1 as u64;
-    let serial = CHILDREN.lock().insert(pid, h, koid, None);
+    let serial = CHILDREN.lock().insert_holding(pid, h, koid, None, held);
     if !crate::reactor::watch_child(h, serial) {
         CHILDREN.lock().remove(serial);
         return Err(11); // EAGAIN
@@ -265,16 +292,44 @@ pub fn forget_child(serial: u64) {
     CHILDREN.lock().remove(serial);
 }
 
-fn pseudo_pid() -> c_int {
-    NEXT_PSEUDO.fetch_add(1, Ordering::Relaxed) as c_int
+/// A child has been waited for (or will not be): the process server lets go of its entry.
+fn forget_pid(pid: c_int) {
+    let pidd = crate::pids::conn();
+    if pidd != 0 {
+        rt::pid::reap(pidd, pid as u32);
+    }
+}
+
+/// Whether signal `sig` ends child `pid`, which the shell cannot reach: the process server says what the child catches and ignores. It
+/// keeps a signal that is caught or blocked (delivered to the process when there is a way to, SGN7). Without the server: it does.
+fn ends_child(pid: c_int, sig: c_int) -> bool {
+    let pidd = crate::pids::conn();
+    let default = !matches!(sig, 17..=23 | 28);
+    match (pidd != 0).then(|| rt::pid::signal(pidd, pid as u32, sig as u32)) {
+        Some(Ok(d)) => d == proto::pid::disposition::DEFAULT && default,
+        _ => default,
+    }
+}
+
+/// The number of a child that never ran, and what holds it (0: nothing): a reservation of the process server's, so that no other
+/// process has it while the child is known.
+fn pseudo_pid() -> (c_int, u64) {
+    let pidd = crate::pids::conn();
+    if pidd != 0 {
+        // (a server that cannot give one now: a number made up here, as without a server)
+        if let Ok(mut r) = rt::pid::reserve(pidd, 0) {
+            return (r.pid as c_int, r.take_token());
+        }
+    }
+    (NEXT_PSEUDO.fetch_add(1, Ordering::Relaxed) as c_int, 0)
 }
 
 /// A child that was over before it began (a `vfork` child that ended without starting a program): its pid.
 fn ended_child(code: i32) -> c_int {
-    let pid = pseudo_pid();
+    let (pid, held) = pseudo_pid();
     {
         let mut g = CHILDREN.lock();
-        let serial = g.insert(pid, 0, 0, Some(code));
+        let serial = g.insert_holding(pid, 0, 0, Some(code), held);
         g.over(serial);
     }
     crate::reactor::changed();
@@ -287,8 +342,10 @@ pub fn fork_child() {
     HELD.store(0, Ordering::Release);
     let old = core::mem::replace(&mut *CHILDREN.lock(), Children::new());
     for c in old.all.values() {
-        if c.h != 0 {
-            sys::handle_close(c.h);
+        for h in [c.h, c.held] {
+            if h != 0 {
+                sys::handle_close(h);
+            }
         }
     }
     VFORK_ACTIVE.store(0, Ordering::Relaxed);
@@ -546,8 +603,32 @@ fn start(
         }
     };
     hs.push(bundle);
+    // (SGN6: the program's PID and its connection to the process server, which the shell's launcher binds before the program starts. It
+    // inherits the signal sets the server has of this process)
+    let pidd = crate::pids::conn();
+    let mut reserved = 0;
+    if pidd != 0 {
+        crate::pids::publish();
+        match rt::pid::reserve(pidd, 0) {
+            Ok(mut r) => {
+                reserved = r.pid;
+                hs.push(r.take_conn());
+                hs.push(r.take_token());
+            }
+            Err(e) => {
+                close_made(&hs);
+                return Err(mapcore::fork::mem_errno(rt::pid::kernel_status(e)));
+            }
+        }
+    }
+    // (a program that does not start leaves no entry: one never bound goes when its token closes, one bound and ended is reaped here)
+    let gone = move || {
+        if reserved != 0 {
+            rt::pid::reap(pidd, reserved);
+        }
+    };
     let e: Vec<&[u8]> = env2.iter().map(|v| v.as_slice()).collect();
-    let req = match proto::spawn::encode_with(txid, prog, &a, &e, true) {
+    let req = match proto::spawn::encode_registered(txid, prog, &a, &e, true, pidd != 0) {
         Ok(r) => r,
         Err(_) => {
             // E2BIG: the duplicated handles were not sent
@@ -577,18 +658,23 @@ fn start(
                 for f in &passing.appends {
                     f.set_append();
                 }
-                Ok((h.unwrap_or(0), pid as c_int))
+                Ok((
+                    h.unwrap_or(0),
+                    if reserved != 0 { reserved } else { pid } as c_int,
+                ))
             }
             Some((_, st, _)) => {
                 if let Some(x) = h {
                     sys::handle_close(x);
                 }
+                gone();
                 Err(status_errno(st))
             }
             _ => {
                 if let Some(x) = h {
                     sys::handle_close(x);
                 }
+                gone();
                 Err(5)
             }
         },
@@ -597,6 +683,7 @@ fn start(
                 // E2BIG-like refusals before anything left: the duplicated handles were not sent
                 close_made(&hs);
             }
+            gone();
             Err(e.errno)
         }
     }
@@ -704,8 +791,8 @@ fn kill_sel(pid: c_int, sig: c_int, koid: u64) -> c_int {
     match signal_via_shell(pid, sig) {
         Ok(()) => 0,
         Err(3) if held => {
-            // the shell has no channel to it: a signal that would end it ends it (the others have nowhere to go)
-            if !matches!(sig, 17..=23 | 28) {
+            // the shell has no channel to it: a signal whose action for it is to end it ends it
+            if ends_child(pid, sig) {
                 let g = CHILDREN.lock();
                 if let Some(c) = find(&g).and_then(|serial| g.all.get(&serial)) {
                     if c.h != 0 {
@@ -1271,6 +1358,8 @@ fn look_for(ask: Ask) -> Look {
                 return Look::Found(c.pid, wait_status(c.done.unwrap_or(0)));
             }
         } else if let Some(c) = g.remove(serial) {
+            drop(g);
+            forget_pid(c.pid);
             return Look::Found(c.pid, wait_status(c.done.unwrap_or(0)));
         }
     }

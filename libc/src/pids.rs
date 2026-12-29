@@ -1,0 +1,78 @@
+//! This process and the process server (SGN6, `pidd`): the connection the starter gave it (`Role::Process`), its PID, its parent's and its
+//! process group, answered once at start and cached, and what the server is told of its signals.
+//!
+//! A process with no such connection (the kernel tests start programs so) has no PID but what it makes up: it reads as 1, a `fork` child is
+//! numbered by its process koid, and nothing is told anyone.
+
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use rt::sync::Mutex;
+use rt::sys;
+
+static CONN: AtomicU64 = AtomicU64::new(0);
+static PID: AtomicU32 = AtomicU32::new(0);
+static PPID: AtomicU32 = AtomicU32::new(0);
+static PGRP: AtomicU32 = AtomicU32::new(0);
+/// The caught, ignored and blocked sets the server was last told. Held while they are read from the signal table and sent, so that two
+/// threads' changes arrive in the order they were made (the order is this lock, then the table's).
+static TOLD: Mutex<(u64, u64, u64)> = Mutex::new((u64::MAX, u64::MAX, u64::MAX));
+
+/// Start-up: who the server says this process is (0: there is none).
+pub fn init(conn: u64) {
+    let Ok(h) = (if conn == 0 {
+        Err(0)
+    } else {
+        rt::pid::hello(conn)
+    }) else {
+        return;
+    };
+    CONN.store(conn, Ordering::Relaxed);
+    PID.store(h.pid, Ordering::Relaxed);
+    PPID.store(h.ppid, Ordering::Relaxed);
+    PGRP.store(h.pgid, Ordering::Relaxed);
+    // (this library starts every program with all dispositions default and nothing blocked, whatever its starter ignored: the server
+    // is told what is so)
+    publish();
+}
+
+/// The connection to the server (0: none).
+pub fn conn() -> u64 {
+    CONN.load(Ordering::Relaxed)
+}
+
+/// This process's PID, its parent's and its group's (0: not known).
+pub fn pid() -> u32 {
+    PID.load(Ordering::Relaxed)
+}
+
+pub fn ppid() -> u32 {
+    PPID.load(Ordering::Relaxed)
+}
+
+pub fn pgrp() -> u32 {
+    PGRP.load(Ordering::Relaxed)
+}
+
+/// Tell the server what this process catches, ignores and blocks, if it has changed. (A server that cannot take it now is told at the next
+/// change or `fork`.)
+pub fn publish() {
+    let c = conn();
+    // (a `vfork` child's changes are undone when it goes: they are the program's it starts, not this process's)
+    if c == 0 || crate::spawn::in_vfork_child() {
+        return;
+    }
+    let mut told = TOLD.lock();
+    let now = crate::sig::sets();
+    if *told != now && rt::pid::sets(c, now.0, now.1, now.2).is_ok() {
+        *told = now;
+    }
+}
+
+/// A `fork` child: the connection that was reserved for it in place of its parent's, which it closes (its copy), and its numbers.
+pub fn fork_child(conn: u64, pid: u32, ppid: u32) {
+    let old = CONN.swap(conn, Ordering::Relaxed);
+    if old != 0 && old != conn {
+        sys::handle_close(old);
+    }
+    PID.store(pid, Ordering::Relaxed);
+    PPID.store(ppid, Ordering::Relaxed);
+}

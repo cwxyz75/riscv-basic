@@ -61,7 +61,6 @@ fn the_shift_is_the_smallest_that_covers_the_largest_buffer() {
 
 #[test]
 fn an_active_open_offers_shift_7_and_scales_only_when_the_peer_agrees() {
-    let mut lim = limiter();
     // the SYN: MSS 1460, no-op, window scale 7, and a window that is not scaled
     let mut a = Conn::connect(tuple_a(), 100, big(), 0);
     let syn = syn_of(&mut a);
@@ -71,10 +70,10 @@ fn an_active_open_offers_shift_7_and_scales_only_when_the_peer_agrees() {
     // a SYN-ACK without the option: nothing is scaled, either way
     let mut sa = seg(SYN | ACK, 300, 101, 65535, b"");
     sa.mss = Some(1460);
-    feed(&mut a, &sa, 0, &mut lim);
+    feed(&mut a, &sa, 0);
     assert_eq!(a.state(), State::Established);
     assert_eq!((a.snd_wscale(), a.rcv_wscale()), (0, 0));
-    feed(&mut a, &seg(ACK, 301, 101, 1000, b""), 0, &mut lim);
+    feed(&mut a, &seg(ACK, 301, 101, 1000, b""), 0);
     assert_eq!(a.snd_wnd(), 1000, "unscaled");
     for s in out_segs(&mut a, 0) {
         // (a field is 16 bits; unscaled it is the window itself, and R's 128 KiB is more than it can say)
@@ -87,10 +86,10 @@ fn an_active_open_offers_shift_7_and_scales_only_when_the_peer_agrees() {
     let mut sa = seg(SYN | ACK, 300, 101, 65535, b"");
     sa.mss = Some(1460);
     sa.ws = Some(3);
-    feed(&mut a, &sa, 0, &mut lim);
+    feed(&mut a, &sa, 0);
     assert_eq!((a.snd_wscale(), a.rcv_wscale()), (3, 7));
     assert_eq!(a.snd_wnd(), 65535, "the SYN-ACK's own window is not scaled");
-    feed(&mut a, &seg(ACK, 301, 101, 1000, b""), 0, &mut lim);
+    feed(&mut a, &seg(ACK, 301, 101, 1000, b""), 0);
     assert_eq!(a.snd_wnd(), 8000);
     assert_eq!(a.take_notes().wscale_on, 1);
 }
@@ -145,15 +144,14 @@ fn a_passive_open_answers_ws_only_to_ws() {
 
 #[test]
 fn a_shift_above_14_is_used_as_14() {
-    let mut lim = limiter();
     let mut a = Conn::connect(tuple_a(), 100, big(), 0);
     syn_of(&mut a);
     let mut sa = seg(SYN | ACK, 300, 101, 65535, b"");
     sa.mss = Some(1460);
     sa.ws = Some(15);
-    feed(&mut a, &sa, 0, &mut lim);
+    feed(&mut a, &sa, 0);
     assert_eq!(a.snd_wscale(), 14);
-    feed(&mut a, &seg(ACK, 301, 101, 100, b""), 0, &mut lim);
+    feed(&mut a, &seg(ACK, 301, 101, 100, b""), 0);
     assert_eq!(a.snd_wnd(), 100 << 14);
     let n = a.take_notes();
     assert_eq!((n.wscale_on, n.wscale_clamped), (1, 1));
@@ -161,7 +159,7 @@ fn a_shift_above_14_is_used_as_14() {
     let mut a = Conn::connect(tuple_a(), 100, big(), 0);
     syn_of(&mut a);
     sa.ws = Some(14);
-    feed(&mut a, &sa, 0, &mut lim);
+    feed(&mut a, &sa, 0);
     assert_eq!(a.snd_wscale(), 14);
     assert_eq!(a.take_notes().wscale_clamped, 0);
     // the passive side reads it the same way
@@ -174,14 +172,13 @@ fn a_shift_above_14_is_used_as_14() {
 
 #[test]
 fn syn_windows_are_never_scaled() {
-    let mut lim = limiter();
     // in: a SYN-ACK with the largest shift and a window of 65535 is 65535, not 65535 << 14
     let mut a = Conn::connect(tuple_a(), 100, big(), 0);
     syn_of(&mut a);
     let mut sa = seg(SYN | ACK, 300, 101, 65535, b"");
     sa.mss = Some(1460);
     sa.ws = Some(14);
-    feed(&mut a, &sa, 0, &mut lim);
+    feed(&mut a, &sa, 0);
     assert_eq!(a.snd_wnd(), 65535);
     // a passive open: the SYN's window is read as it is
     let mut s = seg(SYN, 100, 0, 1234, b"");
@@ -206,14 +203,13 @@ fn syn_windows_are_never_scaled() {
 
 #[test]
 fn a_simultaneous_open_reads_both_syn_windows_unscaled() {
-    let mut lim = limiter();
     let mut a = Conn::connect(tuple_a(), 100, big(), 0);
     syn_of(&mut a);
     // their SYN crosses ours
     let mut s = seg(SYN, 300, 0, 40000, b"");
     s.mss = Some(1460);
     s.ws = Some(4);
-    feed(&mut a, &s, 0, &mut lim);
+    feed(&mut a, &s, 0);
     assert_eq!(a.state(), State::SynReceived);
     assert_eq!((a.snd_wscale(), a.rcv_wscale()), (4, 7));
     assert_eq!(a.snd_wnd(), 40000);
@@ -225,24 +221,23 @@ fn a_simultaneous_open_reads_both_syn_windows_unscaled() {
     let mut s = seg(SYN | ACK, 300, 101, 30000, b"");
     s.mss = Some(1460);
     s.ws = Some(4);
-    feed(&mut a, &s, 0, &mut lim);
+    feed(&mut a, &s, 0);
     assert_eq!(a.state(), State::Established);
     assert_eq!(a.snd_wnd(), 30000);
-    feed(&mut a, &seg(ACK, 301, 101, 30000, b""), 0, &mut lim);
+    feed(&mut a, &seg(ACK, 301, 101, 30000, b""), 0);
     assert_eq!(a.snd_wnd(), 30000 << 4, "an ACK's is");
 }
 
 #[test]
 fn a_window_above_65535_carries_a_whole_buffer_between_two_connections() {
     let (mut a, mut b) = established(big(), 100, 300);
-    let mut lim = limiter();
     a.write(&vec![5u8; 16 * 1024]);
     // b's window is 128 KiB: the sender is limited by its own buffer and cwnd, not by 65535
     let data = out_segs(&mut a, 0);
     assert!(!data.is_empty());
     assert!(b.snd_wnd() >= 128 * 1024 - 127, "{}", b.snd_wnd());
     for s in &data {
-        feed(&mut b, s, 0, &mut lim);
+        feed(&mut b, s, 0);
     }
     assert_eq!(
         b.readable(),
@@ -250,7 +245,7 @@ fn a_window_above_65535_carries_a_whole_buffer_between_two_connections() {
     );
     // and b's window, read as a's snd_wnd, is what R has free, rounded up to 128
     let ack = out_segs(&mut b, 0);
-    feed(&mut a, ack.last().unwrap(), 0, &mut lim);
+    feed(&mut a, ack.last().unwrap(), 0);
     let free = 128 * 1024 - b.readable();
     assert!(
         a.snd_wnd() as usize >= free && (a.snd_wnd() as usize) < free + 128 + 1460,
@@ -295,7 +290,6 @@ fn the_edge_r_accepts_never_moves_left_and_holds_everything_advertised_under_rou
         };
         let (mut a, _b) = established(cfg, 100, 300);
         assert_eq!(a.rcv_wscale(), 7, "seed {seed}");
-        let mut lim = limiter();
         let mut next_seq = 301u32;
         let mut max_wire_edge = a.rcv_nxt();
         // what the first segment out says
@@ -328,12 +322,7 @@ fn the_edge_r_accepts_never_moves_left_and_holds_everything_advertised_under_rou
                     } else {
                         (1 + r.below(room as u64) as usize).min(1 + r.below(3000) as usize)
                     };
-                    feed(
-                        &mut a,
-                        &seg(ACK, next_seq, 101, 8000, &vec![9u8; len]),
-                        now,
-                        &mut lim,
-                    );
+                    feed(&mut a, &seg(ACK, next_seq, 101, 8000, &vec![9u8; len]), now);
                     let took = a.rcv_nxt().wrapping_sub(before_nxt) as usize;
                     assert_eq!(
                         took, len,

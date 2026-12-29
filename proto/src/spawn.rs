@@ -33,12 +33,16 @@ pub const HEADER: usize = 24;
 pub const HANDLES: usize = 3;
 /// `flags` bit 1: the request carries the descriptor bundle (DSC2), one handle after the three standard ones and before the strings' VMO.
 pub const FLAG_BUNDLE: u32 = 2;
-/// The most handles a request carries: the three, the bundle and the strings' VMO.
-pub const MAX_HANDLES: usize = HANDLES + 1 + 1;
+/// `flags` bit 2 (SGN6): the request carries the new program's registration with the process server, two handles after the bundle and before
+/// the strings' VMO: its connection to `pidd` and the bind token, both from the requester's own `RESERVE`. A shell with a process server starts
+/// no program without them.
+pub const FLAG_PID: u32 = 4;
+/// The most handles a request carries: the three, the bundle, the registration's two and the strings' VMO.
+pub const MAX_HANDLES: usize = HANDLES + 1 + 2 + 1;
 
-/// How many handles a request carries: the three, the bundle if `bundle`, and the strings' VMO if `in_vmo`.
-pub const fn handle_count(bundle: bool, in_vmo: bool) -> usize {
-    HANDLES + bundle as usize + in_vmo as usize
+/// How many handles a request carries: the three, the bundle if `bundle`, the registration's two if `pid`, and the strings' VMO if `in_vmo`.
+pub const fn handle_count(bundle: bool, pid: bool, in_vmo: bool) -> usize {
+    HANDLES + bundle as usize + 2 * pid as usize + in_vmo as usize
 }
 /// `flags` bit 0: the strings are in a VMO, the request's fourth handle (read with `vmo_read`, `strings_len` bytes), not inline.
 pub const FLAG_STRINGS_VMO: u32 = 1;
@@ -52,6 +56,8 @@ pub struct Request<'a> {
     pub txid: u32,
     /// The request carries the descriptor bundle ([`FLAG_BUNDLE`]).
     pub bundle: bool,
+    /// The request carries a registration ([`FLAG_PID`]).
+    pub pid: bool,
     /// The program, by the name the shell knows commands by.
     pub prog: &'a [u8],
     pub args: Strings<'a>,
@@ -104,6 +110,8 @@ pub struct Head<'a> {
     pub txid: u32,
     /// The request carries the descriptor bundle (see [`Request::bundle`]).
     pub bundle: bool,
+    /// The request carries a registration (see [`Request::pid`]).
+    pub pid: bool,
     pub prog: &'a [u8],
     pub nargs: usize,
     pub nenv: usize,
@@ -194,6 +202,18 @@ pub fn encode_with(
     env: &[&[u8]],
     bundle: bool,
 ) -> Result<Encoded, SpawnError> {
+    encode_registered(txid, prog, args, env, bundle, false)
+}
+
+/// [`encode_with`] for a request that may carry a registration with the process server ([`FLAG_PID`]).
+pub fn encode_registered(
+    txid: u32,
+    prog: &[u8],
+    args: &[&[u8]],
+    env: &[&[u8]],
+    bundle: bool,
+    pid: bool,
+) -> Result<Encoded, SpawnError> {
     if prog.is_empty() {
         return Err(SpawnError::BadLength);
     }
@@ -216,7 +236,11 @@ pub fn encode_with(
             .u32(args.len() as u32)
             .u32(env.len() as u32)
             .u32(strings_len as u32)
-            .u32(if bundle { FLAG_BUNDLE } else { 0 } | if in_vmo { FLAG_STRINGS_VMO } else { 0 })
+            .u32(
+                if bundle { FLAG_BUNDLE } else { 0 }
+                    | if pid { FLAG_PID } else { 0 }
+                    | if in_vmo { FLAG_STRINGS_VMO } else { 0 },
+            )
             .u32(prog.len() as u32)
             .bytes(prog);
     };
@@ -272,10 +296,11 @@ pub fn decode_head(b: &[u8]) -> Result<Head<'_>, SpawnError> {
     let nenv = rd_u32(b, 12).ok_or(SpawnError::TooShort)? as usize;
     let strings_len = rd_u32(b, 16).ok_or(SpawnError::TooShort)? as usize;
     let flags = rd_u32(b, 20).ok_or(SpawnError::TooShort)?;
-    if flags & !(FLAG_STRINGS_VMO | FLAG_BUNDLE) != 0 {
+    if flags & !(FLAG_STRINGS_VMO | FLAG_BUNDLE | FLAG_PID) != 0 {
         return Err(SpawnError::BadOp);
     }
     let bundle = flags & FLAG_BUNDLE != 0;
+    let pid = flags & FLAG_PID != 0;
     let in_vmo = flags & FLAG_STRINGS_VMO != 0;
     if strings_len > startup::BLOCK_MAX {
         return Err(SpawnError::TooBig);
@@ -317,6 +342,7 @@ pub fn decode_head(b: &[u8]) -> Result<Head<'_>, SpawnError> {
     Ok(Head {
         txid: rd_u32(b, 0).ok_or(SpawnError::TooShort)?,
         bundle,
+        pid,
         prog,
         nargs,
         nenv,
@@ -329,14 +355,14 @@ pub fn decode_head(b: &[u8]) -> Result<Head<'_>, SpawnError> {
 impl Head<'_> {
     /// How many handles the request carries (see [`handle_count`]).
     pub fn handle_count(&self) -> usize {
-        handle_count(self.bundle, self.in_vmo)
+        handle_count(self.bundle, self.pid, self.in_vmo)
     }
 }
 
 impl Request<'_> {
     /// How many handles the request carries (its strings are inline).
     pub fn handle_count(&self) -> usize {
-        handle_count(self.bundle, false)
+        handle_count(self.bundle, self.pid, false)
     }
 }
 
@@ -379,6 +405,7 @@ impl<'a> Head<'a> {
         Ok(Request {
             txid: self.txid,
             bundle: self.bundle,
+            pid: self.pid,
             prog: self.prog,
             args: Strings {
                 rest: &block[args_at..],
@@ -559,8 +586,17 @@ mod tests {
         let r = decode(&b).unwrap();
         assert!(r.bundle);
         assert_eq!(r.handle_count(), 4);
-        assert_eq!(handle_count(false, true), HANDLES_WITH_VMO);
-        assert_eq!(handle_count(true, true), MAX_HANDLES);
+        assert_eq!(handle_count(false, false, true), HANDLES_WITH_VMO);
+        assert_eq!(handle_count(true, true, true), MAX_HANDLES);
+        // a registration: the flag, and two more handles
+        let Encoded::Inline(p) = encode_registered(7, b"ls", &[b"ls"], &[], true, true).unwrap()
+        else {
+            panic!("split")
+        };
+        assert_eq!(p[20..24], 6u32.to_le_bytes());
+        let r = decode(&p).unwrap();
+        assert!(r.pid);
+        assert_eq!(r.handle_count(), 6);
         // with the strings in a VMO both the bundle bit and the VMO flag are in the head
         let big: Vec<Vec<u8>> = (0..5000u32)
             .map(|i| std::format!("argument-{i}").into_bytes())
@@ -573,8 +609,8 @@ mod tests {
             panic!("not split")
         };
         assert_eq!((h.bundle, h.in_vmo, h.handle_count()), (true, true, 5));
-        // the streams' bits of STR9 (4, 8, 16) are gone: refused like any unknown bit
-        for bit in [4u8, 8, 16] {
+        // the streams' bits of STR9 (8, 16; 4 is the registration's now) are gone: refused like any unknown bit
+        for bit in [8u8, 16] {
             let mut f = b.clone();
             f[20] = bit | FLAG_BUNDLE as u8;
             assert_eq!(decode(&f), Err(SpawnError::BadOp));

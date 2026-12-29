@@ -100,20 +100,37 @@ fn spawn_child(p: &prog::Prog) -> i32 {
     let Some(out) = p.stdout else {
         return -2;
     };
-    let msg = match proto::spawn::encode_inline(1, b"probe", &[b"probe", b"accounts", b"once"], &[])
-    {
-        Ok(m) => m,
-        Err(_) => return -3,
+    // (SGN6) the child is registered before the shell is asked: the shell starts nothing that has no PID
+    let Ok(mut registration) = rt::pid::register(p.env.handle(proto::startup::Role::Process))
+    else {
+        return -4;
     };
-    let mut hs = [0u64; 3];
-    for h in hs.iter_mut() {
+    let msg = match proto::spawn::encode_registered(
+        1,
+        b"probe",
+        &[b"probe", b"accounts", b"once"],
+        &[],
+        false,
+        registration.is_some(),
+    ) {
+        Ok(proto::spawn::Encoded::Inline(m)) => m,
+        _ => return -3,
+    };
+    let mut hs = [0u64; 5];
+    let mut n = 3;
+    for h in hs.iter_mut().take(3) {
         let d = sys::handle_duplicate(out, Rights::SAME.0);
         if d.status != 0 {
             return d.status;
         }
         *h = d.a1 as u64;
     }
-    let w = sys::channel_write(ch, msg.as_ptr(), msg.len(), hs.as_ptr(), hs.len());
+    if let Some(r) = registration.as_mut() {
+        hs[3] = r.take_conn();
+        hs[4] = r.take_token();
+        n = 5;
+    }
+    let w = sys::channel_write(ch, msg.as_ptr(), msg.len(), hs.as_ptr(), n);
     if w.status != 0 {
         return w.status;
     }
