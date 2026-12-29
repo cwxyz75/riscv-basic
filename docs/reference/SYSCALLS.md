@@ -2435,6 +2435,22 @@ for the table's growth (detached threads take no handle; the job's thread limit 
 (OD157 (2)): there is no separate limit on joinable threads. Tests: `thread_spawn_*`, `the_spawn_record_is_a_versioned_ptr_size_record` (`ksys/tests/spawn_calls.rs`), `versioned_records_accept_short_and_refuse_unknown_tails` (suite),
 `two_thousand_threads_live`, `ten_thousand_threads_leak_nothing`, `find_gap_agrees_with_a_scan` (host).
 
+**The thread block (DL5; the C library's and the runtime's ABI, not the kernel's, which keeps `tp` opaque).** ELF thread-local storage is RISC-V's variant I. One allocation per thread,
+`[TCB][static TLS][blocks of modules added since][DTV]`: `tp` points at the start of the static TLS and the thread control block (`rt::tls::Tcb`) is the `size_of::<Tcb>()` bytes below it
+(16-aligned, a fixed size per build). A creator that gives a thread a `tp` of its own, with no block below it, gets no `errno`, no thread-local variables and no per-thread cache, and its thread
+must not call into the runtime or the C library's allocator.
+
+| in the TCB, in order | |
+|---|---|
+| word 0 | the DTV pointer: `[generation, block of module 1, ...]` (the generation is the number of modules; they are never unloaded) |
+| word 1 | a magic word that says the memory below `tp` is a TCB |
+| then | the start argument (T244), where the allocation is, the list of the process's threads and this thread's slots of added modules, the heap cache and file buffers, the C library's state (tid, `errno`, join state, keys) and the signal state (mask, pending set, depth, alternate stack, restart mark, parked calls: SGN2) |
+
+The static modules are the executable's `PT_TLS` (and, with the dynamic loader, its initial libraries'), each at an offset from `tp` congruent to its `p_vaddr` modulo `p_align`, `.tdata` copied
+and `.tbss` zeroed. A thread that enters at the program's entry carves its block from its own stack (one of more than 64 KiB is the heap's) and lets go of it in `thread_exit`; one that cannot have the memory its thread-local storage needs (no heap for a large block, or for the modules added since) ends by itself with code 101; `pthread_create` and `rt::tls::spawn` allocate it from the heap (a refusal is EAGAIN, NO_MEMORY)
+and it holds a block for every module loaded at that moment. `rt::tls::add_module` (what `dlopen` calls) gives every thread a block and a new DTV out of one allocation, or changes nothing
+(NO_MEMORY); `__tls_get_addr` takes the psABI's `{module, offset}` pair (its `DTPREL` bias is 0x800), allocates nothing and cannot fail. A `fork` child keeps the calling thread's block.
+
 ### thread_set_sched(thread, priority, flags, slack) -> status
 
 Set a thread's base priority (1 to 63), flags (bit 0, `abi::sched_flags::ROUND_ROBIN`: round robin within its level; bit 1, `SLACK`: set the timer slack; other bits reserved, zero)

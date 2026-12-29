@@ -37,6 +37,7 @@ every case with `main` renamed, runs it, and prints the transcript the OS's `cte
     posix_tests.py --paths-c          print the host's transcript of `libc/tests/c/paths.c` (`ctest paths`, a Linux host's: `paths.expected`)
     posix_tests.py --limits-c         print the host's transcript of `libc/tests/c/limits.c` (`ctest limits`, a Linux host's: `limits.expected`)
     posix_tests.py --rwlock-c         print the host's transcript of `libc/tests/c/rwlock.c` (`ctest rwlock`; a Linux host's: `rwlock.expected`)
+    posix_tests.py --tls-c            print the host's transcript of `libc/tests/c/tls.c` (`ctest tls`, DL5; a Linux host's or macOS's: `tls.expected`)
     posix_tests.py --self-test
 """
 import os
@@ -404,6 +405,29 @@ def rwlock_c_expected():
     return want
 
 
+def host_tls_c_transcript():
+    """`libc/tests/c/tls.c` built and run on the host: the transcript `ctest tls` must print (DL5)."""
+    with tempfile.TemporaryDirectory() as d:
+        exe = os.path.join(d, "tls_host")
+        cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "tls.c"), "-lpthread"], capture_output=True, text=True)
+        if cc.returncode != 0:
+            raise SystemExit("could not build the host tls program: " + cc.stderr[-600:])
+        run = subprocess.run([exe], capture_output=True, text=True, timeout=60, cwd=d)
+        if run.returncode != 0:
+            raise SystemExit(f"the host tls program exited {run.returncode}: {run.stdout[-600:]}")
+        return run.stdout.splitlines()
+
+
+def tls_c_expected():
+    """`tls.expected`, which the suite compares `ctest tls` with and which a Linux host's run (CI) must still agree with."""
+    want = committed("tls.expected")
+    if linux():
+        live = host_tls_c_transcript()
+        if live != want:
+            raise SystemExit("tls.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
+    return want
+
+
 def host_children_c_transcript():
     """`libc/tests/c/children.c` built and run on the host: the transcript `ctest children` must print (LSC5)."""
     with tempfile.TemporaryDirectory() as d:
@@ -484,6 +508,7 @@ def self_test():
     files_c_expected()
     sockets_c_expected()
     rwlock_c_expected()
+    tls_c_expected()
     wait_self_test()
     if linux():
         pshared_c_expected()
@@ -562,6 +587,8 @@ if __name__ == "__main__":
         print("\n".join(host_wait_c_transcript("cloexec", "flags", ".")))
     elif "--rwlock-c" in sys.argv:
         print("\n".join(host_rwlock_c_transcript()))
+    elif "--tls-c" in sys.argv:
+        print("\n".join(host_tls_c_transcript()))
     elif "--children-c" in sys.argv:
         print("\n".join(host_children_c_transcript()))
     elif "--files-c" in sys.argv:
