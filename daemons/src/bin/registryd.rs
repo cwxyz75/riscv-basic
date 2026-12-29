@@ -93,15 +93,18 @@ fn encode_reply(txid: u32, status: i32, a: u64, payload: &[u8]) -> Option<falloc
 
 impl Registry {
     fn send(&mut self, rq: Req, txid: u32, status: i32, a: u64, payload: &[u8]) {
+        // (a header alone is built on the stack: what was done is what is answered, memory or none)
+        if payload.is_empty() {
+            let header = file::reply_header(txid, status, a);
+            let _ = self.core.reply_copy(rq, &header, None);
+            return;
+        }
         match encode_reply(txid, status, a, payload) {
             Some(bytes) => {
                 let _ = self.core.reply(rq, bytes, None);
             }
             // (out of memory for a reply: a short NO_MEMORY, a header alone, and the connection lives)
-            None if !payload.is_empty() => {
-                self.send(rq, txid, rt::abi::status::Status::NoMemory.code(), 0, &[])
-            }
-            None => self.core.close_conn(rq.key),
+            None => self.send(rq, txid, rt::abi::status::Status::NoMemory.code(), 0, &[]),
         }
     }
 
@@ -589,17 +592,26 @@ impl Service for Registry {
                 if matches!(
                     probe.status(),
                     Some(Status::WrongType) | Some(Status::AccessDenied) | Some(Status::BadHandle)
-                ) || sys::port_bind(
+                ) {
+                    sys::handle_close(ep);
+                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
+                }
+                let bound = sys::port_bind(
                     self.core.port(),
                     ep,
                     signals::PEER_CLOSED,
                     LISTENER_KEY | ep,
-                )
-                .status
-                    != 0
-                {
+                );
+                if bound.status != 0 {
                     sys::handle_close(ep);
-                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
+                    let st = if bound.status == Status::Quota.code() {
+                        status::QUOTA
+                    } else if bound.status == Status::NoMemory.code() {
+                        Status::NoMemory.code()
+                    } else {
+                        status::BAD_REQUEST
+                    };
+                    return self.send(rq, txid, st, 0, &[]);
                 }
                 let payer = self
                     .core

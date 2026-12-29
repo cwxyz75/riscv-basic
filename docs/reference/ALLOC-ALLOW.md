@@ -91,10 +91,12 @@ the word `or_abort` in its files (comments and strings left out). A daemon's cou
 | netsup | 6 |
 | procd | 1 |
 | registryd | 2 |
-| rngd | 0 |
+| rngd | 1 |
 | sessiond | 6 |
 | unixd | 0 |
 | volmgr | 16 |
+
+`rngd` (1): the buffer a read's reply is built in, made before the name is published.
 
 The supervisors' sites (FA9), and why each may abort (all before the daemon serves or waits for anyone):
 

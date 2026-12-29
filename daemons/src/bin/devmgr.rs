@@ -1139,7 +1139,7 @@ impl DevMgr {
                     .map(|c| (i, c))
             });
         sys::handle_close(job);
-        self.send_claim(rq, txid, r);
+        self.send_claim(rq, txid, r, false);
     }
 
     /// Answer a claim: the reply with its handles, then (step 6) bus mastering on and the second message that says the device may
@@ -1149,6 +1149,7 @@ impl DevMgr {
         rq: Req,
         txid: u32,
         r: Result<(usize, (devmgr::PciClaim, FVec<u64>)), Status>,
+        reclaim: bool,
     ) {
         match r {
             Err(st) => self.reply(rq, txid, st, None),
@@ -1163,17 +1164,14 @@ impl DevMgr {
                         for &h in handles.iter() {
                             sys::handle_close(h);
                         }
-                        let res = self.res;
-                        if let Some(p) = self.pci.as_mut() {
-                            p.release(i, res);
-                        }
+                        self.undo_claim(i, reclaim);
                         return self.reply(rq, txid, status_of(e), None);
                     }
                 };
                 let sent = self.core.reply_handles(rq, reply, handles);
                 if sent == rt::service::Sent::Refused {
-                    // (the claimant was told QUOTA or NO_MEMORY and holds nothing: its connection ends, and `closed` releases the claim)
-                    self.core.close_conn(rq.key);
+                    // (the claimant was told QUOTA or NO_MEMORY and holds nothing: the claim is undone and the connection stays)
+                    self.undo_claim(i, reclaim);
                 } else if sent == rt::service::Sent::Sent {
                     // 6. bus mastering last, then the claimant is told the device may start
                     // (a notice after the reply, not a second reply: the call is answered, so this goes through the claimant's queue)
@@ -1233,7 +1231,30 @@ impl DevMgr {
                 .map(|c| (i, c))
         })();
         sys::handle_close(job);
-        self.send_claim(rq, txid, r);
+        self.send_claim(rq, txid, r, what == ByClass::ReclaimNet);
+    }
+
+    /// Undo the claim of function `i`, whose answer could not be delivered: the claimant holds nothing of it. After a re-claim the function is left
+    /// lapsed for that connection and job, so that `ReclaimNet` can be asked again, as after a re-claim that could not be made.
+    fn undo_claim(&mut self, i: usize, reclaim: bool) {
+        let res = self.res;
+        let Some(p) = self.pci.as_mut() else {
+            return;
+        };
+        let held = p
+            .devs
+            .get(i)
+            .and_then(|d| d.claim.as_ref())
+            .and_then(|c| match c.owner {
+                Owner::Conn(k) => Some((k, c.job)),
+                _ => None,
+            });
+        p.release(i, res);
+        if reclaim {
+            if let Some(d) = p.devs.get_mut(i) {
+                d.lapsed = held;
+            }
+        }
     }
 
     /// Turn bus mastering on for function `i` (step 6 of the claim), INTx staying disabled.
