@@ -17,10 +17,12 @@
 #![forbid(unsafe_code)]
 
 mod attrs;
+mod charge;
 mod key;
 mod store;
 
 use attrs::Attrs;
+use charge::{price, price_u64};
 #[cfg(any(test, feature = "model"))]
 use core::cell::Cell;
 use core::ops::Bound;
@@ -447,6 +449,8 @@ struct Node<F> {
     attrs: Attrs,
     /// Bytes of attributes charged to `max_meta`.
     attr_cost: usize,
+    /// The heap the node holds beside its slot (`node_held`), as last counted into `Fs::items`.
+    held: usize,
     /// Who pays for this file's bytes (the acting owner when it was made).
     owner: OwnerId,
     /// The neighbours on the owner's list of nodes (`NO_NODE` at an end, and for a node of no owner).
@@ -490,11 +494,14 @@ pub struct Fs<S: Store = ChunkStore> {
     name_set: Names,
     size_set: Numbers,
     mtime_set: Numbers,
-    index_sets: FMap<FVec<u8>, Names>,
+    index_sets: FMap<FVec<u8>, Index>,
     /// Bytes of `meta` that are the user-index entries (`entry_cost`): memory of this tree's own structures.
     entry_meta: usize,
     /// The nodes that have an attribute of each name: a `make_index` visits those and no others.
-    attr_nodes: FMap<FVec<u8>, FSet<NodeId>>,
+    attr_nodes: FMap<FVec<u8>, Holders>,
+    /// The heap held by the nodes (`Node::held`), by the holders of each attribute name and by each index's set and keys: what
+    /// the collections of this tree hold is added to it as it is read (`held_bytes`).
+    items: usize,
     /// Work counted for the tests of the step bounds: nodes visited by `owner_release`, entries and parent steps visited by `query`.
     #[cfg(any(test, feature = "model"))]
     steps: Cell<u64>,
@@ -506,6 +513,19 @@ pub struct Fs<S: Store = ChunkStore> {
     dead: FVec<u64>,
     /// Directories that were to be freed with entries in them: it cannot happen (a dying directory is empty), and if it does they are kept, not walked.
     leaked: u64,
+}
+
+/// The nodes that have an attribute of one name, and the heap this and its name hold.
+struct Holders {
+    set: FSet<NodeId>,
+    held: usize,
+}
+
+/// One user index: its set, the heap its keys hold, and the heap all of it and its name hold.
+struct Index {
+    set: Names,
+    keys: usize,
+    held: usize,
 }
 
 /// What a new node's first attribute needs, made before the node is.
@@ -595,6 +615,7 @@ impl<S: Store> Fs<S> {
             mtime: 0,
             attrs: Attrs::new(),
             attr_cost: 0,
+            held: 0,
             owner: ROOT_OWNER,
             owner_prev: NO_NODE,
             owner_next: NO_NODE,
@@ -639,6 +660,7 @@ impl<S: Store> Fs<S> {
             index_sets: FMap::new(),
             entry_meta: 0,
             attr_nodes: FMap::new(),
+            items: 0,
             #[cfg(any(test, feature = "model"))]
             steps: Cell::new(0),
             actor: ROOT_OWNER,
@@ -663,6 +685,7 @@ impl<S: Store> Fs<S> {
     /// no ceiling of its own (a living owner is held by a connection, which the accounts bound): `NotFound` for an owner that is gone, `NoMemory` when
     /// the table cannot grow (nothing changed).
     pub fn owner_open(&mut self, parent: OwnerId, cap: usize) -> Result<OwnerId, Error> {
+        // (an owner is made for a connection, which the accounts bound: the table is counted, not refused here)
         self.ow(parent).ok_or(Error::NotFound)?;
         let limit = if cap == 0 { usize::MAX } else { cap };
         // (the table grows by a reservation that can fail: nothing is changed then, and the answer is `NoMemory`)
@@ -961,15 +984,130 @@ impl<S: Store> Fs<S> {
         self.bytes
     }
 
-    /// Bytes of name and node bookkeeping charged so far.
+    /// What `max_meta` limits: the bytes of names, nodes, attributes and index entries, and never less than the heap this tree holds
+    /// for them (`held_bytes`: its vectors and collections with their spare room, and every name, value and key).
     pub fn meta_used(&self) -> usize {
+        self.meta.max(self.held_bytes())
+    }
+
+    /// The part of `meta_used` that a doofs volume keeps too: names, nodes, attributes and index entries, as counted (not the heap).
+    pub fn meta_counted(&self) -> usize {
         self.meta
     }
 
-    /// The part of `meta_used` that is memory of this tree's own structures, which a doofs volume's count does not have (its lists and entries are on the
-    /// disk): the two links of each node's owner list, and the entries of the user indexes. The differential against doofs compares the rest.
+    /// The part of `meta_used` that is memory of this tree's own structures, which a doofs volume's count does not have (its lists and
+    /// entries are on the disk). The differential against doofs compares the rest.
     pub fn structure_meta(&self) -> usize {
-        (self.live - 1) * OWNER_LINK_BYTES + self.entry_meta // (the root costs nothing)
+        // (beside the two links of each node's owner list and the entries of the user indexes, which `meta` counts for the node and
+        // its attributes, the heap beyond the count)
+        self.meta_used() - self.meta + (self.live - 1) * OWNER_LINK_BYTES + self.entry_meta
+    }
+
+    /// The heap the tree holds for everything but the files' data. The work is bounded: every part is kept counted.
+    pub fn held_bytes(&self) -> usize {
+        let p = price_u64;
+        let collections = self.name_set.heap_bytes_with(p)
+            + self.size_set.heap_bytes_with(p)
+            + self.mtime_set.heap_bytes_with(p)
+            + self.indexes.heap_bytes_with(p)
+            + self.index_sets.heap_bytes_with(p)
+            + self.attr_nodes.heap_bytes_with(p);
+        self.items
+            + usize::try_from(collections).unwrap_or(usize::MAX)
+            + price(self.nodes.capacity() * core::mem::size_of::<Option<Node<S::File>>>())
+            + price(self.free.capacity() * core::mem::size_of::<NodeId>())
+            + price(self.dead.capacity() * core::mem::size_of::<u64>())
+            + price(self.owners.slots.capacity() * core::mem::size_of::<OwnerSlot>())
+    }
+
+    /// May the tree grow by about `growth` bytes of heap?
+    fn room(&self, growth: usize) -> Result<(), Error> {
+        if growth > 0 && self.meta_used().saturating_add(growth) > self.limits.max_meta {
+            return Err(Error::Quota);
+        }
+        Ok(())
+    }
+
+    /// What making a node named by `name` bytes adds to the heap, about: its three copies of the name, and the blocks the vectors
+    /// and the built-in indexes are about to need.
+    fn node_growth(&self, dir: NodeId, name: usize) -> usize {
+        let mut g = 3 * price(name);
+        if self.free.is_empty() && self.nodes.len() == self.nodes.capacity() {
+            let slot = core::mem::size_of::<Option<Node<S::File>>>();
+            let cap = self.nodes.capacity();
+            g += price(2 * cap * slot) - price(cap * slot);
+            g += price((cap + 1).max(2 * self.free.capacity()) * core::mem::size_of::<NodeId>());
+        }
+        if !self.name_set.fits(self.live + 1) {
+            g += price(falloc::fmap::CHUNK * core::mem::size_of::<(Entry<FVec<u8>>, ())>())
+                + 2 * price(falloc::fmap::CHUNK * core::mem::size_of::<(Entry<[u8; 8]>, ())>());
+        }
+        g + self.dir_growth(dir)
+    }
+
+    /// What one more entry in directory `dir` adds, about.
+    fn dir_growth(&self, dir: NodeId) -> usize {
+        match self.node(dir).map(|n| &n.data) {
+            Ok(Data::Dir(m)) if !m.has_room(1) => {
+                price(falloc::fmap::CHUNK * core::mem::size_of::<(FVec<u8>, NodeId)>())
+            }
+            _ => 0,
+        }
+    }
+
+    /// Count again what node `id` holds (after a change to its name, attributes, entries or target).
+    fn recount(&mut self, id: NodeId) {
+        if let Some(Some(n)) = self.nodes.get_mut(id as usize) {
+            let data = match &n.data {
+                Data::Dir(m) => usize::try_from(m.heap_bytes_with(price_u64)).unwrap_or(usize::MAX),
+                Data::Symlink(t) => price(t.capacity()),
+                _ => 0,
+            };
+            // (the name three times: the node's, its directory entry's key and the name index's key)
+            let now = 3 * price(n.name.capacity()) + n.attrs.held() + data;
+            self.items = self.items - n.held + now;
+            n.held = now;
+        }
+    }
+
+    /// Count again what the holders of attribute `name` and its index hold.
+    fn recount_attr(&mut self, name: &[u8]) {
+        if let Some(h) = self.attr_nodes.get_mut(name) {
+            let set = usize::try_from(h.set.heap_bytes_with(price_u64)).unwrap_or(usize::MAX);
+            let now = set + price(name.len());
+            self.items = self.items - h.held + now;
+            h.held = now;
+        }
+        if let Some(x) = self.index_sets.get_mut(name) {
+            let set = usize::try_from(x.set.heap_bytes_with(price_u64)).unwrap_or(usize::MAX);
+            // (the index's name is a key of two maps)
+            let now = set + x.keys + 2 * price(name.len());
+            self.items = self.items - x.held + now;
+            x.held = now;
+        }
+    }
+
+    /// Node `id` no longer holds attribute `name`.
+    fn unhold(&mut self, name: &[u8], id: NodeId) {
+        if let Some(h) = self.attr_nodes.get_mut(name) {
+            h.set.remove(&id);
+            if h.set.is_empty() {
+                self.items -= h.held;
+                self.attr_nodes.remove(name);
+            } else {
+                self.recount_attr(name);
+            }
+        }
+    }
+
+    /// Take the entry `(key, id)` out of the index of `name`, if it is there.
+    fn index_discard(&mut self, name: &[u8], key: &[u8], id: NodeId) {
+        if let Some(x) = self.index_sets.get_mut(name) {
+            if x.set.remove(&(key, id) as &dyn Probe).is_some() {
+                x.keys -= price(key.len());
+            }
+        }
+        self.recount_attr(name);
     }
 
     /// Heap bytes the file data really occupies (capacity, not length): what the server's own
@@ -1094,6 +1232,10 @@ impl<S: Store> Fs<S> {
         {
             return Err(Error::Quota);
         }
+        // (`extra`: a symlink's target; the first attribute's count stands for its blocks)
+        self.room(
+            self.node_growth(dir, name.len()) + price(extra) + first.as_ref().map_or(0, |a| a.cost),
+        )?;
         // (the room, all of it, before the first change)
         let (entry_name, node_name, set_name) = (copy(name)?, copy(name)?, copy(name)?);
         if self.free.is_empty() {
@@ -1103,7 +1245,10 @@ impl<S: Store> Fs<S> {
             self.free.try_reserve(all)?;
         }
         self.reserve_built_ins(self.live + 1)?;
-        self.dir_mut(dir)?.reserve(1)?;
+        let reserved = self.dir_mut(dir)?.reserve(1);
+        // (counted whether or not it was had: a reservation refused part way keeps what it made)
+        self.recount(dir);
+        reserved?;
 
         let (attrs, attr_entry, initial) = match first {
             Some(a) => (a.attrs, a.entry_cost, Some((a.name, a.sets))),
@@ -1120,6 +1265,7 @@ impl<S: Store> Fs<S> {
             mtime: self.now,
             attrs,
             attr_cost,
+            held: 0,
             owner: self.actor,
             owner_prev: NO_NODE,
             owner_next: NO_NODE,
@@ -1155,6 +1301,8 @@ impl<S: Store> Fs<S> {
             m.insert_reserved(entry_name, id).reserved();
         }
         self.sm_in(dir);
+        self.recount(dir);
+        self.recount(id);
         Ok(id)
     }
 
@@ -1204,6 +1352,10 @@ impl<S: Store> Fs<S> {
             return Err(Error::Quota);
         }
         // (room for the handle of every live socket node, this one too, to wait to be taken: the removal of a node must not fail)
+        self.room(
+            price((self.sockets + 1) * core::mem::size_of::<u64>())
+                .saturating_sub(price(self.dead.capacity() * core::mem::size_of::<u64>())),
+        )?;
         self.dead.try_reserve(self.sockets + 1)?;
         // (the mode is the node's first attribute, made with it: an attribute that cannot be had leaves no node)
         let first = self.initial_attr(
@@ -1308,6 +1460,7 @@ impl<S: Store> Fs<S> {
             m.remove(name);
         }
         self.sm_in(dir);
+        self.recount(dir);
         self.node_mut(target)?.links = 0;
         self.collect(target);
         Ok(())
@@ -1379,9 +1532,13 @@ impl<S: Store> Fs<S> {
         {
             return Err(Error::Quota);
         }
+        let grows = 3 * price(to_name.len()).saturating_sub(price(from_name.len()));
+        self.room(grows + self.dir_growth(to_dir))?;
         // (the room, all of it, before the target is removed: the new name three times over and its place in the destination)
         let (entry_name, node_name, set_name) = (copy(to_name)?, copy(to_name)?, copy(to_name)?);
-        self.dir_mut(to_dir)?.reserve(1)?;
+        let reserved = self.dir_mut(to_dir)?.reserve(1);
+        self.recount(to_dir);
+        reserved?;
         // (the built-in index entries of what changes: the two directories' sizes and times, and the moved node's name)
         self.sm_out(from_dir);
         self.sm_out(to_dir);
@@ -1412,6 +1569,9 @@ impl<S: Store> Fs<S> {
         self.name_in(src, set_name);
         self.sm_in(from_dir);
         self.sm_in(to_dir);
+        self.recount(from_dir);
+        self.recount(to_dir);
+        self.recount(src);
         Ok(())
     }
 
@@ -1486,6 +1646,7 @@ impl<S: Store> Fs<S> {
         if n.spared {
             self.spare_unlink(n.owner, n.spare_prev, n.spare_next);
         }
+        self.items -= n.held;
         self.entry_meta -= self.index_remove(id, &n);
         self.meta -= n.cost + n.attr_cost;
         match n.data {
@@ -2104,8 +2265,10 @@ impl<S: Store> Fs<S> {
         root: bool,
     ) -> Result<AttrSets, Error> {
         let holder = match self.attr_nodes.get_mut(name) {
-            Some(set) => {
-                set.reserve(1)?;
+            Some(h) => {
+                let reserved = h.set.reserve(1);
+                self.recount_attr(name);
+                reserved?;
                 None
             }
             None => {
@@ -2118,8 +2281,10 @@ impl<S: Store> Fs<S> {
         let entry = match self.index_key(name, ty, value) {
             Some(k) if !root => {
                 let k = copy(&k)?;
-                if let Some(set) = self.index_sets.get_mut(name) {
-                    set.reserve(1)?;
+                if let Some(x) = self.index_sets.get_mut(name) {
+                    let reserved = x.set.reserve(1);
+                    self.recount_attr(name);
+                    reserved?;
                 }
                 Some(k)
             }
@@ -2133,19 +2298,22 @@ impl<S: Store> Fs<S> {
         if let Some((key, mut set)) = sets.holder {
             set.insert_reserved(id).map(drop).reserved();
             self.attr_nodes
-                .insert_reserved(key, set)
+                .insert_reserved(key, Holders { set, held: 0 })
                 .map(drop)
                 .reserved();
-        } else if let Some(set) = self.attr_nodes.get_mut(name) {
-            set.insert_reserved(id).map(drop).reserved();
+        } else if let Some(h) = self.attr_nodes.get_mut(name) {
+            h.set.insert_reserved(id).map(drop).reserved();
         }
         if let Some(key) = sets.entry {
-            if let Some(set) = self.index_sets.get_mut(name) {
-                set.insert_reserved(Entry::new(key, id), ())
+            if let Some(x) = self.index_sets.get_mut(name) {
+                x.keys += price(key.capacity());
+                x.set
+                    .insert_reserved(Entry::new(key, id), ())
                     .map(drop)
                     .reserved();
             }
         }
+        self.recount_attr(name);
     }
 
     /// The first attribute of a node about to be made: its own map, its cost and the volume's room.
@@ -2211,13 +2379,17 @@ impl<S: Store> Fs<S> {
         if new_cost > old_cost && self.meta + (new_cost - old_cost) > self.limits.max_meta {
             return Err(Error::Quota);
         }
+        let held = old.map_or(0, |(_, v)| price(name.len()) + price(v.len()));
+        self.room((price(name.len()) + price(value.len())).saturating_sub(held))?;
         // (the room, all of it, before the first change)
         let had = old.is_some();
         let value_copy = copy(value)?;
         let name_copy = if had {
             None
         } else {
-            self.node_mut(id)?.attrs.reserve()?;
+            let reserved = self.node_mut(id)?.attrs.reserve();
+            self.recount(id);
+            reserved?;
             Some(copy(name)?)
         };
         let sets = self.attr_reserve(name, ty, value, id == ROOT)?;
@@ -2231,6 +2403,7 @@ impl<S: Store> Fs<S> {
         }
         node.attr_cost = node.attr_cost - old_cost + new_cost;
         self.meta = self.meta - old_cost + new_cost;
+        self.recount(id);
         Ok(())
     }
 
@@ -2245,11 +2418,16 @@ impl<S: Store> Fs<S> {
         if self.indexes.get(name) != Some(ty) || id == ROOT {
             return;
         }
-        let (Ok(k), Some(set)) = (ty.key(v), self.index_sets.get_mut(name)) else {
+        let Ok(k) = ty.key(v) else {
             return;
         };
-        let probe = (&k[..], id);
-        set.discard(&probe as &dyn Probe);
+        // (the value is in the node while its key is looked at: a key of a number is its own array, a text's is the value)
+        if let Some(x) = self.index_sets.get_mut(name) {
+            if x.set.remove(&(&k[..], id) as &dyn Probe).is_some() {
+                x.keys -= price(k.len());
+            }
+        }
+        self.recount_attr(name);
     }
 
     /// The type and value of attribute `name` of `id` (borrowed: nothing is allocated).
@@ -2277,17 +2455,13 @@ impl<S: Store> Fs<S> {
         };
         let cost = name.len() + v.len() + ATTR_OVERHEAD + entry;
         self.entry_remove(id, name);
-        if let Some(set) = self.attr_nodes.get_mut(name) {
-            set.remove(&id);
-            if set.is_empty() {
-                self.attr_nodes.remove(name);
-            }
-        }
+        self.unhold(name, id);
         let node = self.node_mut(id)?;
         node.attrs.remove(name);
         node.attr_cost -= cost;
         self.meta -= cost;
         self.entry_meta -= entry;
+        self.recount(id);
         Ok(())
     }
 
@@ -2305,7 +2479,12 @@ impl<S: Store> Fs<S> {
         // the back-fill: every value of that type must be indexable, and its entries are charged. Only the nodes that have the attribute are visited
         // (`attr_nodes`), twice: the work follows the attributes of that name, not the nodes of the tree
         let mut entries = 0usize;
-        for &i in self.attr_nodes.get(name).into_iter().flat_map(FSet::iter) {
+        for &i in self
+            .attr_nodes
+            .get(name)
+            .into_iter()
+            .flat_map(|h| h.set.iter())
+        {
             self.step();
             let Some((t, v)) = self.node(i).ok().and_then(|n| n.attrs.get(name)) else {
                 continue;
@@ -2326,7 +2505,12 @@ impl<S: Store> Fs<S> {
         }
         // the new index is built aside, and the room for it in the two maps made, before anything changes
         let mut set: Names = FMap::new();
-        for &i in self.attr_nodes.get(name).into_iter().flat_map(FSet::iter) {
+        for &i in self
+            .attr_nodes
+            .get(name)
+            .into_iter()
+            .flat_map(|h| h.set.iter())
+        {
             self.step();
             if i == ROOT {
                 continue;
@@ -2340,6 +2524,9 @@ impl<S: Store> Fs<S> {
                 }
             }
         }
+        let keys: usize = set.keys().map(|e| price(e.key().len())).sum();
+        let blocks = usize::try_from(set.heap_bytes_with(price_u64)).unwrap_or(usize::MAX);
+        self.room(keys + blocks + 2 * price(name.len()))?;
         let (index_name, set_name) = (copy(name)?, copy(name)?);
         self.indexes.reserve(1)?;
         self.index_sets.reserve(1)?;
@@ -2355,9 +2542,10 @@ impl<S: Store> Fs<S> {
             .map(drop)
             .reserved();
         self.index_sets
-            .insert_reserved(set_name, set)
+            .insert_reserved(set_name, Index { set, keys, held: 0 })
             .map(drop)
             .reserved();
+        self.recount_attr(name);
         Ok(())
     }
 
@@ -2434,16 +2622,11 @@ impl<S: Store> Fs<S> {
         self.size_set.discard(&(&size[..], id) as &dyn Probe);
         self.mtime_set.discard(&(&mtime[..], id) as &dyn Probe);
         for (name, (ty, v)) in n.attrs.iter() {
-            if let Some(set) = self.attr_nodes.get_mut(name) {
-                set.remove(&id);
-                if set.is_empty() {
-                    self.attr_nodes.remove(name);
-                }
-            }
+            self.unhold(name, id);
             if self.indexes.get(name) == Some(ty) {
-                if let (Ok(k), Some(set)) = (ty.key(v), self.index_sets.get_mut(name)) {
+                if let Ok(k) = ty.key(v) {
                     freed += entry_cost(&k);
-                    set.discard(&(&k[..], id) as &dyn Probe);
+                    self.index_discard(name, &k, id);
                 }
             }
         }
@@ -2462,7 +2645,7 @@ impl<S: Store> Fs<S> {
             let ty = *self.indexes.get(index).ok_or(Error::NoIndex)?;
             (
                 ty,
-                IndexSet::Names(self.index_sets.get(index).ok_or(Error::NoIndex)?),
+                IndexSet::Names(&self.index_sets.get(index).ok_or(Error::NoIndex)?.set),
             )
         })
     }

@@ -643,7 +643,9 @@ version = "0.1.0"
 dependencies = [
  "failalloc",
  "falloc",
+ "heapcore",
  "memfs",
+ "nettcp",
  "proto",
 ]
 

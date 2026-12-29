@@ -1,6 +1,7 @@
 //! The attributes of one node: a vector sorted by name. A node has few of them, so it takes no more memory than they need (an `FMap`
 //! keeps a spare chunk of 16 entries on every node that has any room reserved), and an insert shifts only those few.
 
+use crate::charge::price;
 use crate::AttrType;
 use falloc::{FVec, NoMemory, Reserved};
 
@@ -45,6 +46,16 @@ impl Attrs {
         if let Ok(i) = self.find(name) {
             self.0.remove(i);
         }
+    }
+
+    /// What it holds of the heap: the vector and every name and value.
+    pub fn held(&self) -> usize {
+        let block = price(self.0.capacity() * core::mem::size_of::<(FVec<u8>, Value)>());
+        self.0
+            .iter()
+            .map(|(n, (_, v))| price(n.capacity()) + price(v.capacity()))
+            .sum::<usize>()
+            + block
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], &Value)> {
