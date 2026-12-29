@@ -277,7 +277,7 @@ fn port_unbind_destroyed_objects_and_errors() {
         "empty mask"
     );
     assert_eq!(
-        port_bind(&mut reg.cx(), &t, port, e, 1 << 16, 1),
+        port_bind(&mut reg.cx(), &t, port, e, 1 << 17, 1),
         Err(Status::InvalidArgs),
         "not a signal"
     );

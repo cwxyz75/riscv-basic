@@ -14,6 +14,7 @@ use crate::observe::{Arrival, CallRec, CallStart, CallState, Settled, View};
 use crate::sockbuf::{
     Claim, Page, Payload, SockBuf, Stage, WriteCx, WriteErr, PAGE, PAGE_COST, SMALL,
 };
+use crate::suspend::Words;
 use abi::limits::{CHANNEL_CAPACITY_DEFAULT, MAX_MSG_BYTES, MAX_MSG_HANDLES, SOCKET_IO_MAX};
 use abi::rights::{kind, Need, Rights};
 use abi::signals;
@@ -614,6 +615,8 @@ pub struct ThreadObj {
     pub terminated: bool,
     /// Stopped by `thread_suspend` (EX1): raises SUSPENDED.
     pub suspended: bool,
+    /// Parked at the return to user mode by a suspend (SGN1): raises STOPPED_AT_USER.
+    pub stopped_at_user: bool,
     pub exit_code: i32,
     /// CPU nanoseconds the thread ran, final once it has ended (the THREAD topic's CPU time, AB6).
     pub cpu_ns: u64,
@@ -4921,10 +4924,13 @@ fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
         KObj::Thread(t) => {
             if t.terminated {
                 signals::TERMINATED
-            } else if t.suspended {
-                signals::SUSPENDED
             } else {
-                0
+                (if t.suspended { signals::SUSPENDED } else { 0 })
+                    | (if t.stopped_at_user {
+                        signals::STOPPED_AT_USER
+                    } else {
+                        0
+                    })
             }
         }
         KObj::Channel(c) => {
@@ -10317,7 +10323,6 @@ pub fn process_set_stopped(reg: &mut Kobjs, obj: ObjId, stopped: bool, mark: &dy
     });
 }
 
-/// Record that the thread behind `obj` has stopped for `thread_suspend` or runs again (raises or clears SUSPENDED).
 /// Record the kernel thread a thread object stands for.
 /// The thread behind `obj` ended with its process (OF2): a timer set on its CPU clock now finds its subject gone.
 pub fn thread_set_gone(reg: &mut Kobjs, obj: ObjId) {
@@ -10339,16 +10344,19 @@ pub fn thread_set_tid(reg: &mut Kobjs, obj: ObjId, tid: u64) {
     });
 }
 
-pub fn thread_set_suspended(reg: &mut Kobjs, obj: ObjId, suspended: bool) {
-    thread_set_suspended_in(&mut reg.view(), obj, suspended);
+/// Record how the thread behind `obj` stands for `thread_suspend`: stopped or not (SUSPENDED), and parked at its return to user code or not
+/// (STOPPED_AT_USER).
+pub fn thread_set_stop(reg: &mut Kobjs, obj: ObjId, words: Words) {
+    thread_set_stop_in(&mut reg.view(), obj, words);
 }
 
-/// [`thread_set_suspended`] over a view (the registry's own, or a lock-free call's: `hot::thread_set_suspended`, TTB3): the thread object's word stored and
+/// [`thread_set_stop`] over a view (the registry's own, or a lock-free call's: `hot::thread_set_stop`, TTB3): the thread object's words stored and
 /// its observers told in one take of its lock.
-pub(crate) fn thread_set_suspended_in(reg: &mut View<'_, KObj>, obj: ObjId, suspended: bool) {
+pub(crate) fn thread_set_stop_in(reg: &mut View<'_, KObj>, obj: ObjId, words: Words) {
     reg.with_pair_settled(obj, None, |_, s, _| match s.obj.as_mut() {
         Some(KObj::Thread(t)) => {
-            t.suspended = suspended && !t.terminated;
+            t.suspended = words.suspended && !t.terminated;
+            t.stopped_at_user = words.at_user && !t.terminated;
             Settled {
                 out: (),
                 changed: true,
@@ -10491,6 +10499,7 @@ pub fn thread_object_create_in(
             tid: None,
             terminated: false,
             suspended: false,
+            stopped_at_user: false,
             exit_code: 0,
             cpu_ns: 0,
             gone: false,
@@ -10520,6 +10529,7 @@ pub fn thread_object_promised(
             tid: Some(tid),
             terminated: false,
             suspended: false,
+            stopped_at_user: false,
             exit_code: 0,
             cpu_ns: 0,
             gone: false,

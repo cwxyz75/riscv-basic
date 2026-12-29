@@ -240,7 +240,14 @@ fn apply(w: &mut World, op: &Op) -> String {
         }
         Op::ThrSusp(t, h, b) => {
             if let Ok(e) = tables[*t].get(*h) {
-                thread_set_suspended(&mut reg.cx(), e.obj, *b);
+                thread_set_stop(
+                    &mut reg.cx(),
+                    e.obj,
+                    kcore::suspend::Words {
+                        suspended: *b,
+                        at_user: false,
+                    },
+                );
             }
             String::new()
         }
