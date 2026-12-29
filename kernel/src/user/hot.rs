@@ -1873,11 +1873,15 @@ fn port_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
         Ok(x) => x,
         Err(e) => return Out::Done(fail(e)),
     };
-    // (no port named: not one, or out of the table in a sibling's refused write: the full path looks again under `HT` and says which)
-    if port_named(cx, h).is_none() || !writable(cx, buf, cap.saturating_mul(rec_size)) {
+    if !writable(cx, buf, cap.saturating_mul(rec_size)) {
         return Out::Fallback;
     }
-    port_wait_loop(cx, ans, (h, buf, cap, deadline, rec_size))
+    // (one look for the whole call, so that the admission and the polls agree. No port named: not one, or out of the table in a sibling's refused write:
+    // the full path looks again under `HT` and says which)
+    let Some(port) = port_named(cx, h) else {
+        return Out::Fallback;
+    };
+    port_wait_loop(cx, ans, port, (h, buf, cap, deadline, rec_size))
 }
 
 /// What a refused poll answers. BAD_HANDLE may be a sibling's refused write that has the handle out for a moment: the full path looks again under `HT`. (A
@@ -1895,14 +1899,13 @@ fn poll_failed(e: HotError) -> Out {
 fn port_wait_loop(
     cx: &mut Ctx,
     ans: &mut Answer,
+    named: kcore::object::ObjId,
     (h, buf, cap, deadline, rec_size): (Handle, u64, usize, u64, usize),
 ) -> Out {
     let user_ok = rec_size >= abi::limits::PORT_PACKET_BYTES;
     let mut out: Vec<ipc::PortItem> = Vec::new();
-    let port = port_named(cx, h);
-    if let Some(p) = port {
-        leave_port(cx, ans, p);
-    }
+    leave_port(cx, ans, named);
+    let port = Some(named);
     // (woken by the port: its rule reserved a unit and counts the caller among the woken until it polls)
     let mut granted = false;
     loop {
