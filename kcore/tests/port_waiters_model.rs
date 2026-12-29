@@ -672,15 +672,13 @@ fn a_failed_copy_gives_its_unit_to_a_waiter() {
     assert!(w.reg.cx().view().port_admit(id, false, &w.assoc[1]));
     w.file(2, h, id);
     assert!(w.woken.is_empty(), "woken past the limit");
-    let mut out = Vec::new();
     let r = ipc::port_poll_with(
         &mut w.reg.cx(),
         &w.table,
         h,
         (1, true),
-        &mut out,
         &mut w.jobs,
-        |_, _| Err(abi::status::Status::InvalidArgs),
+        |_, _, _| Err(abi::status::Status::InvalidArgs),
         |r| r,
     );
     assert!(r.is_err(), "the copy failed");

@@ -34669,6 +34669,77 @@ fn port_argument_checks() -> Outcome {
     Ok(())
 }
 
+/// WN4: `port_wait_many` delivers from the stack: with the heap refusing every allocation of this thread (a `fault-alloc` kernel; without one the same
+/// calls run unarmed), a poll of twenty packets delivers all of them, in three rounds, on the hot path and on the full one. An interrupt pending on the
+/// thread is what sends the call to the full path (a hot call never begins with one).
+fn port_wait_takes_packets_with_the_heap_refusing() -> Outcome {
+    use rt::PortPacket;
+    let refusing = sweep_stat(203, 0) != 0;
+    let (p, empty) = (port()?, port()?);
+    let me = ok(sys::thread_self(), "thread_self")?.a1 as u64;
+    let mut buf = [PortPacket::default(); 64];
+    for full in [false, true] {
+        let path = if full { "full" } else { "hot" };
+        for key in 0..20 {
+            ok(sys::port_queue(p, key, [key; 4]), "port_queue")?;
+        }
+        if full {
+            ok(sys::thread_interrupt(me), "interrupt this thread")?;
+        }
+        let fallbacks = sweep_stat(339, 0);
+        let mut r = sys::port_wait_many(empty, &mut buf, 0);
+        ensure_eq!(
+            st(r),
+            Some(S::TimedOut),
+            "nothing on the empty port ({path})"
+        );
+        // (on the full path the call's entry may still be refused for its own room, until WN3: nothing is taken then, so the call is made again,
+        // after one that makes the room; a refusal of the poll itself would come every time)
+        for _ in 0..4 {
+            let _ = sys::port_wait_many(empty, &mut buf, 0);
+            if refusing {
+                sweep_stat(208, 1);
+            }
+            r = sys::port_wait_many(p, &mut buf, 0);
+            let allocated = if refusing {
+                sweep_stat(201, 0);
+                sweep_stat(202, 0)
+            } else {
+                0
+            };
+            // (the hot path allocates nothing at all: not its copy either, so it does not leave for the full path for want of memory)
+            ensure!(
+                full || allocated == 0,
+                "the hot poll allocated {allocated} times"
+            );
+            if r.status == 0 {
+                break;
+            }
+        }
+        ensure_eq!((r.status, r.a1), (0, 20), "twenty packets ({path})");
+        for (i, rec) in buf.iter().take(20).enumerate() {
+            ensure_eq!(
+                (rec.key, rec.payload),
+                (i as u64, [i as u64; 4]),
+                "record {i} ({path})"
+            );
+        }
+        if full {
+            ensure!(sweep_stat(339, 0) > fallbacks, "no call left the hot path");
+            // (the interrupt, still pending, ends the next wait)
+            let r = sys::port_wait_many(empty, &mut buf, sys::clock_get() + 1_000);
+            ensure_eq!(st(r), Some(S::Interrupted), "the pending interrupt");
+        }
+    }
+    if refusing {
+        println!("suite: port polls ran with the heap refusing");
+    }
+    sys::handle_close(me);
+    sys::handle_close(p);
+    sys::handle_close(empty);
+    Ok(())
+}
+
 fn port_wait_many_takes_a_batch_in_order() -> Outcome {
     use rt::PortPacket;
     let p = port()?;
@@ -79352,6 +79423,10 @@ pub fn app_main() -> i32 {
             a_port_with_no_limit_wakes_one_per_item,
         ),
         ("a_port_limit_keeps_n_running", a_port_limit_keeps_n_running),
+        (
+            "port_wait_takes_packets_with_the_heap_refusing",
+            port_wait_takes_packets_with_the_heap_refusing,
+        ),
         (
             "port_wait_many_takes_a_batch_in_order",
             port_wait_many_takes_a_batch_in_order,

@@ -1444,6 +1444,8 @@ jobs:
       # (the SFU6 negative control, a step of `kernel (ktest release content)` and then of `kernel (ktest 4 GiB, threads)`: a job of its own since 2026-12-27, when the
       # threads job's two steps were 563 s of its 600 on the sockets epic's gate; TESTING.md, Budgets. It uses the 4 GiB boot's cache and target directory)
       - run: make os-ktest-window-neg
+      # (WN4: the suite's heap-refusal test of `port_wait_many`, a `fault-alloc` kernel at two and four harts)
+      - run: make os-ktest-heap-refusal
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
