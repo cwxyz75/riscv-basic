@@ -727,3 +727,90 @@ fn a_poll_racing_the_ports_death_credits_once() {
         3000,
     );
 }
+
+// ---- A channel end destroyed while its call ends: the staged reply's charge is credited while the end still holds its job ----
+
+/// A call from an end charged to a job that nothing else holds, its reply staged and not read. One thread ends the call (a deadline's, a kill's) while
+/// another closes the end's last handle. The job is freed with the end: a credit made after the end's lock let go met a freed record and left the reply's
+/// charge on every ancestor for good.
+fn a_call_ends_as_its_end_dies() {
+    let mut jobs = Jobs::new();
+    let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let before = jobs.usage(JobId::ROOT).unwrap().get(Resource::IpcBytes);
+    let mut reg = kcore::ipc::KOwned::new();
+    reg.cx().obs_enable().unwrap();
+    let (mut caller, mut server) = (HandleTable::new(8), HandleTable::new(8));
+    let (a, hb) = {
+        let mut q = ipc::Quota::new(&mut jobs, Payer::unpoliced(job));
+        ipc::channel_create_in(&mut reg.cx(), &mut caller, &mut q).unwrap()
+    };
+    let e = caller.remove_for_transfer(&mut reg, hb).unwrap();
+    let b = server.insert(&mut reg, e.obj, e.rights).unwrap();
+    reg.cx().obs_admit(1).unwrap();
+    let start = kcore::observe::CallStart {
+        tid: 1,
+        call_no: 1,
+        rec: reg.cx().obs_rec_of(1),
+        via: Via {
+            table: Lookup::id(&caller),
+            handle: a.0,
+        },
+    };
+    let id = ipc::channel_write_from(
+        &mut reg.cx(),
+        &mut caller,
+        a,
+        b"ask",
+        &[],
+        &mut jobs,
+        Some(start),
+    )
+    .unwrap();
+    ipc::channel_read_in(&mut reg.cx(), &mut server, b, 64, 0, &mut jobs).unwrap();
+    ipc::channel_reply_in(
+        &mut reg.cx(),
+        &mut server,
+        b,
+        id,
+        b"reply",
+        &[],
+        &mut jobs,
+        &mut |_, _| {},
+    )
+    .unwrap();
+    server.close(&mut reg.cx(), b).unwrap();
+    // (the creator's own use: the objects alone hold the job from here)
+    jobs.release(job);
+    let end = caller.get(a).unwrap().obj;
+    let shared = reg.shared().clone();
+    let reg = Arc::new(Mutex::new((reg, caller)));
+    let ender = {
+        let (shared, mut jobs) = (shared.clone(), jobs.clone());
+        thread::spawn(move || {
+            let timers = TimerSet::new();
+            let mut ans = Answer::new();
+            ans.fit(&shared).unwrap();
+            let mut view = View::new(&shared, &timers, &mut ans);
+            ipc::call_end(&mut view, end, id, &mut jobs);
+        })
+    };
+    let closer = {
+        let reg = reg.clone();
+        thread::spawn(move || {
+            let mut g = reg.lock().unwrap();
+            let (reg, table) = &mut *g;
+            table.close(&mut reg.cx(), a).unwrap();
+        })
+    };
+    ender.join().unwrap();
+    closer.join().unwrap();
+    let after = jobs.usage(JobId::ROOT).unwrap().get(Resource::IpcBytes);
+    assert_eq!(after, before, "the queued-data charge left on the root");
+}
+
+#[test]
+fn a_call_ending_as_its_end_dies_credits_once() {
+    // (PCT, not a random walk: the closer's whole destruction must fit between two steps of the ender, which a walk that picks a thread anew at
+    // every step all but never does)
+    shuttle::check_pct(a_call_ends_as_its_end_dies, 3000, 3);
+}

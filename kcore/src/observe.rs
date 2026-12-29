@@ -1961,7 +1961,15 @@ impl<'a, T: Object> View<'a, T> {
     /// What a reply staged in it was charged, the reply itself (**moved out whole**: its bytes are freed and its handles given back by the caller, after the lock,
     /// not under it) and the end's job; `None` when the call has no record on this end (its end went with it, or it ended already: every path that ends a call
     /// comes here, so ending twice is harmless).
-    pub fn call_remove(&mut self, end: ObjId, id: u64, out: &mut CallEnded) -> bool {
+    /// A staged reply's charge is handed to `credit` (the end's job, the cost) **in that take**: with the end locked it lives, so its use of the job holds
+    /// the record; after it, another thread's close may free the job with the charge still on it.
+    pub fn call_remove(
+        &mut self,
+        end: ObjId,
+        id: u64,
+        out: &mut CallEnded,
+        credit: &mut dyn FnMut(crate::job::JobId, usize),
+    ) -> bool {
         let cells = self.cells();
         let observing = self.observing();
         let mut obs = self.obs();
@@ -1971,6 +1979,9 @@ impl<'a, T: Object> View<'a, T> {
                 return;
             }
             found = remove_call_in(&mut obs, s, (end, id), observing, out);
+            if let (true, Some(j)) = (found && out.cost != 0, out.job) {
+                credit(j, out.cost);
+            }
         });
         found
     }
@@ -3424,6 +3435,8 @@ impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
     /// `View::call_remove`.
     pub fn obs_call_remove(&mut self, end: ObjId, id: u64) -> Option<CallEnded> {
         let mut out = CallEnded::new();
-        self.view().call_remove(end, id, &mut out).then_some(out)
+        self.view()
+            .call_remove(end, id, &mut out, &mut |_, _| {})
+            .then_some(out)
     }
 }

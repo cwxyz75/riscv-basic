@@ -2531,44 +2531,49 @@ pub fn channel_reserve_queue(
     // (and the floor's, if the end has none yet: the room kept makes it, KLIM15; given back below if a write made it meanwhile)
     let floor = if floored { 0 } else { CHANNEL_FLOOR_BYTES };
     let charge = bytes.saturating_add(floor);
-    if let Some(job) = job {
-        jobs.at(|jl| jl.charge(job, Resource::KernelBytes, charge))
-            .map_err(|e| e.status())?;
-    }
-    // (the look at `reserved` is made again in the take that keeps the room: a keeper that came between the first look and this one has kept it, and
-    // this charge goes back; OSP4 review finding 5)
-    let shared = reg.shared();
-    // (what of the charge goes back: `None` for a refusal, which is all of it)
+    let shared = reg.shared().clone();
+    // (charge, room and what goes back in **one take** of the end: the end lives, so its use holds the job's record; a charge or a credit outside it could
+    // meet a job another thread's close had freed. The look at `reserved` is made again: a keeper that came between the first look and this one has kept
+    // it, and nothing is charged; OSP4 review finding 5)
     let kept = with_channel(reg, me, |c| {
         if c.reserved != 0 {
-            return Some(charge);
+            return Ok(());
+        }
+        if let Some(job) = job {
+            jobs.at(|jl| jl.charge(job, Resource::KernelBytes, charge))
+                .map_err(|e| e.status())?;
         }
         // (read in the take that uses it: a read that lends a place meanwhile is counted)
         let lent = shared.lent(me) as usize;
         // (the room of the maps is made first, for the kept messages and those the reads in progress have out; `entries_for` counts the room once it is kept)
         let (was, had_floor) = (c.reserved, c.floored);
         c.reserved = bytes;
-        if c.fit_maps(lent).is_err() {
+        let fitted = c.fit_maps(lent).is_ok();
+        let back = if fitted {
+            c.floored = true;
+            if had_floor {
+                floor
+            } else {
+                0
+            }
+        } else {
             c.reserved = was;
             if !had_floor {
                 c.release_floor();
             }
-            return None;
-        }
-        c.floored = true;
-        Some(if had_floor { floor } else { 0 })
-    })
-    .flatten();
-    if let Some(job) = job {
-        let back = kept.unwrap_or(charge);
-        if back != 0 {
+            charge
+        };
+        if let (Some(job), true) = (job, back != 0) {
             jobs.at(|j| j.credit(job, Resource::KernelBytes, back));
         }
-    }
-    if kept.is_none() {
-        return Err(Status::NoMemory);
-    }
-    Ok(())
+        if fitted {
+            Ok(())
+        } else {
+            Err(Status::NoMemory)
+        }
+    });
+    // (no channel end any more: nothing was charged)
+    kept.unwrap_or(Err(Status::NoMemory))
 }
 
 /// What `exception_send` writes: the message's 40 bytes, the thread it is about, and the exception object (made by the send).
@@ -3430,14 +3435,17 @@ fn call_end_if(
 ) {
     let mut ended = crate::observe::CallEnded::new();
     ended.parked_only = parked_only;
-    if !v.call_remove(end, id, &mut ended) {
+    let found = v.call_remove(end, id, &mut ended, &mut |j, cost| {
+        // (the negative control `fault-call-end-leaks-reply`: the staged reply's charge is not given back)
+        if !cfg!(feature = "fault-call-end-leaks-reply") {
+            jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost as u64));
+        }
+    });
+    if !found {
         return;
     }
     if ended.cost != 0 {
         let shared = v.shared();
-        if let (Some(j), false) = (ended.job, cfg!(feature = "fault-call-end-leaks-reply")) {
-            jobs.at(|jl| jl.credit(j, Resource::IpcBytes, ended.cost as u64));
-        }
         for e in &ended.reply.handles {
             shared.infl_out(e.obj);
             shared.shade(e.obj);
