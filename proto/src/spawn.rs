@@ -507,7 +507,7 @@ pub fn decode_message(b: &[u8]) -> Result<Message<'_>, SpawnError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec::Vec;
+    use std::vec::Vec;
 
     fn inline(e: Encoded) -> Vec<u8> {
         match e {
@@ -563,7 +563,7 @@ mod tests {
         assert_eq!(handle_count(true, true), MAX_HANDLES);
         // with the strings in a VMO both the bundle bit and the VMO flag are in the head
         let big: Vec<Vec<u8>> = (0..5000u32)
-            .map(|i| alloc::format!("argument-{i}").into_bytes())
+            .map(|i| std::format!("argument-{i}").into_bytes())
             .collect();
         let a: Vec<&[u8]> = big.iter().map(|v| &v[..]).collect();
         let Encoded::Split { head, .. } = encode_with(1, b"p", &a, &[], true).unwrap() else {
@@ -605,9 +605,9 @@ mod tests {
         let mut noname = good.clone();
         noname[HEADER..HEADER + 4].copy_from_slice(&[0; 4]);
         assert!(decode(&noname).is_err());
-        let big = alloc::vec![0u8; startup::ARG_STRLEN_MAX];
+        let big = std::vec![0u8; startup::ARG_STRLEN_MAX];
         assert_eq!(encode(1, b"x", &[&big], &[]), Err(SpawnError::TooBig));
-        let ok = alloc::vec![b'a'; startup::ARG_STRLEN_MAX - 1];
+        let ok = std::vec![b'a'; startup::ARG_STRLEN_MAX - 1];
         assert!(encode(1, b"x", &[&ok], &[]).is_ok());
         // unknown flag bits (1 is the strings' VMO, 2 the bundle's)
         let mut flags = good.clone();
@@ -626,10 +626,10 @@ mod tests {
     #[test]
     fn spawn_request_carries_100000_arguments_in_a_vmo() {
         let args: Vec<Vec<u8>> = (0..100_000u32)
-            .map(|i| alloc::format!("a{i}").into_bytes())
+            .map(|i| std::format!("a{i}").into_bytes())
             .collect();
         let env: Vec<Vec<u8>> = (0..1000u32)
-            .map(|i| alloc::format!("E{i}={}", "v".repeat(500)).into_bytes())
+            .map(|i| std::format!("E{i}={}", "v".repeat(500)).into_bytes())
             .collect();
         let a: Vec<&[u8]> = args.iter().map(|v| &v[..]).collect();
         let e: Vec<&[u8]> = env.iter().map(|v| &v[..]).collect();
@@ -660,7 +660,7 @@ mod tests {
         while left > 0 {
             let cost = left.min(131_000 + 9);
             assert!(cost >= 9);
-            v.push(alloc::vec![b'a'; cost - 9]);
+            v.push(std::vec![b'a'; cost - 9]);
             left -= cost;
         }
         (v, total)

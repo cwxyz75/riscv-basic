@@ -17,26 +17,28 @@
 //! read here, never by the manager) and the cost from the manifest (`etc/boot`, line `cost=test` for development images).
 //! Salts are unique, not random, until the session stack has the random service (work item T130).
 //!
+//! Everything a request needs is reserved at startup, the hash's working memory included (`auth::service::Authd`): no memory there ends the
+//! process with what it could not get, and a request allocates only to remember a new name (`no memory`).
+//!
 //! Handles: `ServiceAuth` (the channel), `BootImage`. Environment: `RECOVERY=1` when the console asked for recovery.
 #![no_std]
 #![no_main]
 
-extern crate alloc;
-
-use alloc::vec::Vec;
 use auth::service::Authd;
-use auth::{Params, Store};
+use auth::{Error, Params, Store};
+use falloc::{FVec, NoMemory, OrAbort};
 use proto::startup::Role;
 use rt::abi::signals;
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 
-fn read_image(vmo: u64) -> Option<Vec<u8>> {
+fn read_image(vmo: u64) -> Option<FVec<u8>> {
     let size = sys::vmo_size(vmo);
     if size.status != 0 {
         return None;
     }
-    let mut img = alloc::vec![0u8; size.a1];
+    let mut img = FVec::try_with_capacity(size.a1).or_abort("the boot image's copy");
+    img.try_resize(size.a1, 0).or_abort("the boot image's copy");
     for (i, chunk) in img.chunks_mut(32 * 1024).enumerate() {
         if sys::vmo_read(vmo, (i * 32 * 1024) as u64, chunk.as_mut_ptr(), chunk.len()).status != 0 {
             return None;
@@ -69,8 +71,12 @@ pub fn app_main() -> i32 {
     let Some(img) = read_image(image_vmo) else {
         return 4;
     };
-    let Ok(entries) = proto::bootimg::parse(&img) else {
-        return 5;
+    let entries = match proto::bootimg::parse(&img) {
+        Ok(e) => e,
+        Err(proto::bootimg::BootImageError::NoMemory) => {
+            Err(NoMemory).or_abort("the boot image's table")
+        }
+        Err(_) => return 5,
     };
     let manifest = entry(&img, &entries, b"etc/boot").unwrap_or(b"");
     let manifest = core::str::from_utf8(manifest).unwrap_or("");
@@ -81,18 +87,17 @@ pub fn app_main() -> i32 {
     };
     let store = match entry(&img, &entries, b"etc/credentials") {
         None => Store::default(),
-        Some(b) => match core::str::from_utf8(b)
-            .ok()
-            .and_then(|t| Store::parse(t).ok())
-        {
-            Some(s) => s,
-            None => {
+        Some(b) => match core::str::from_utf8(b).map(Store::parse) {
+            Ok(Ok(s)) => s,
+            Ok(Err(Error::NoMemory)) => Err(NoMemory).or_abort("the credential store"),
+            _ => {
                 sys::debug_write(b"authd: etc/credentials does not parse\n");
                 return 6;
             }
         },
     };
-    let mut st = Authd::new(store, params, env.var(b"RECOVERY") == Some(b"1"));
+    let mut st = Authd::new(store, params, env.var(b"RECOVERY") == Some(b"1"))
+        .or_abort("the password hash's working memory");
     loop {
         let w = sys::object_wait(ch, signals::READABLE | signals::PEER_CLOSED, u64::MAX);
         if w.status != 0 {
@@ -109,6 +114,6 @@ pub fn app_main() -> i32 {
         }
         let req = core::str::from_utf8(&buf[..r.a1]).unwrap_or("");
         let out = st.handle(sys::clock_get(), req);
-        reply(ch, r.a3 as u64, &out);
+        reply(ch, r.a3 as u64, out.as_str());
     }
 }

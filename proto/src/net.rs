@@ -1467,8 +1467,8 @@ pub fn decode_stats(b: &[u8]) -> Option<impl Iterator<Item = (u16, u64)> + '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
-    use alloc::vec::Vec;
+    use std::vec;
+    use std::vec::Vec;
 
     #[test]
     fn a_socket_made_to_carry_rights_is_not_served() {

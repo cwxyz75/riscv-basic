@@ -477,7 +477,7 @@ impl Load {
             falloc::FVec::try_from_slice(startup),
             falloc::FVec::try_from_slice(handles),
         ) else {
-            return early(SpawnError::TooBig);
+            return early(SpawnError::Sys(abi::status::Status::NoMemory.code()));
         };
         let mut load = Load {
             machine: aload::Machine::new(image.len, job, st, hs),
@@ -555,11 +555,7 @@ impl Load {
                     Err(c) => {
                         // (a refusal of the request, or of the room for the bytes: the load ends, and releases what it made)
                         self.machine.abort(&mut SysEnv);
-                        Some(Err(if c == abi::status::Status::NoMemory.code() {
-                            SpawnError::TooBig
-                        } else {
-                            SpawnError::Sys(c)
-                        }))
+                        Some(Err(SpawnError::Sys(c)))
                     }
                 }
             }
