@@ -569,6 +569,11 @@ fn a_time_wait_record_answers_a_retransmitted_fin_and_waits_again() {
 
 /// The segment `f` (b to a) again with another sequence number and other flags, and no payload.
 fn forged(f: &[u8], seq: u32, flags: u8) -> Vec<u8> {
+    forged_ack(f, seq, None, flags)
+}
+
+/// `f` rewritten as a bare segment with these numbers and flags (`ack`: `None` keeps the frame's).
+fn forged_ack(f: &[u8], seq: u32, ack: Option<u32>, flags: u8) -> Vec<u8> {
     use netwire::{eth, ipv4, tcp};
     let e = eth::parse(f).unwrap();
     let ip = ipv4::parse(e.payload).unwrap();
@@ -577,7 +582,7 @@ fn forged(f: &[u8], seq: u32, flags: u8) -> Vec<u8> {
         src_port: t.src_port,
         dst_port: t.dst_port,
         seq,
-        ack: t.ack,
+        ack: ack.unwrap_or(t.ack),
         flags,
         window: 0,
     };
@@ -2425,4 +2430,91 @@ fn the_listeners_bit_is_up_exactly_while_a_connection_waits() {
             "seed {seed}: the run did nothing ({arrivals}, {takes})"
         );
     }
+}
+
+/// RFC 9293 3.10.7.3 and 3.10.7.4: a SYN-ACK (at the client) or a last ACK (at the server) that acknowledges the wrong number is
+/// reset and changes nothing: the connect does not vanish and the half-open record stays, and both real segments still finish it.
+#[test]
+fn a_bad_ack_during_the_handshake_loses_neither_end() {
+    use netwire::tcp::ACK;
+    let mut n = Net::clean();
+    met(&mut n);
+    let l = n.b.core.tcp_listen_with(None, 80, 4, cfg()).unwrap();
+    let a = n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+    let syn = frames(&mut n.a, n.now);
+    deliver(&mut n.b, &syn, n.now);
+    let synack = frames(&mut n.b, n.now).pop().expect("the SYN-ACK");
+    let parse = |f: &[u8]| {
+        let e = netwire::eth::parse(f).unwrap();
+        let ip = netwire::ipv4::parse(e.payload).unwrap();
+        let t = netwire::tcp::parse(ip.payload, ip.header.src, ip.header.dst).unwrap();
+        (t.seq, t.ack, t.flags)
+    };
+    let (seq, ack, flags) = parse(&synack);
+    let bad = forged_ack(&synack, seq, Some(ack.wrapping_add(7)), flags);
+    deliver(&mut n.a, &[bad], n.now);
+    let rst = frames(&mut n.a, n.now);
+    assert_eq!(rst.len(), 1, "one reset");
+    assert_eq!(parse(&rst[0]).0, ack.wrapping_add(7));
+    assert!(n.a.events.is_empty(), "no event, not even Released");
+    assert!(n.a.core.tcp_info(a).is_some());
+    deliver(&mut n.a, &[synack], n.now);
+    assert!(has_event(&n.a, |e| matches!(e, TcpEvent::Connected { .. })));
+    let last = frames(&mut n.a, n.now)
+        .pop()
+        .expect("the handshake's last ACK");
+    let (seq, ack, _) = parse(&last);
+    let bad = forged_ack(&last, seq, Some(ack.wrapping_add(7)), ACK);
+    deliver(&mut n.b, &[bad], n.now);
+    assert_eq!(frames(&mut n.b, n.now).len(), 1, "one reset");
+    assert_eq!(n.b.core.tcp_half_open(l), 1, "still half-open");
+    deliver(&mut n.b, &[last], n.now);
+    assert_eq!(n.b.core.tcp_queued(l), 1);
+    n.b.core.tcp_check_indices().unwrap();
+}
+
+/// S9-SPEC 12: the resets a bad ACK draws during a handshake are under the same 100 a second as those for no connection.
+#[test]
+fn the_resets_for_bad_acks_in_a_handshake_are_limited_and_counted() {
+    use netwire::tcp::ACK;
+    let mut n = Net::clean();
+    met(&mut n);
+    let l = n.b.core.tcp_listen_with(None, 80, 4, cfg()).unwrap();
+    n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+    let syn = frames(&mut n.a, n.now);
+    deliver(&mut n.b, &syn, n.now);
+    let synack = frames(&mut n.b, n.now);
+    deliver(&mut n.a, &synack, n.now);
+    let ack = frames(&mut n.a, n.now).pop().expect("the last ACK");
+    let e = netwire::eth::parse(&ack).unwrap();
+    let ip = netwire::ipv4::parse(e.payload).unwrap();
+    let t = netwire::tcp::parse(ip.payload, ip.header.src, ip.header.dst).unwrap();
+    let bad = forged_ack(&ack, t.seq, Some(t.ack.wrapping_add(7)), ACK);
+    let mut sent = 0;
+    for _ in 0..300 {
+        deliver(&mut n.b, std::slice::from_ref(&bad), n.now);
+        sent += frames(&mut n.b, n.now).len();
+    }
+    assert_eq!(sent, 100);
+    let c = n.b.core.counters();
+    assert_eq!((c.tcp_rst_sent, c.tcp_rst_rate_limited), (100, 200));
+    assert_eq!(n.b.core.tcp_half_open(l), 1);
+}
+
+/// An abort's reset is not lost to a segment that arrives before the next poll.
+#[test]
+fn a_segment_heard_after_an_abort_does_not_lose_its_reset() {
+    let mut n = Net::clean();
+    let (a, b) = connected(&mut n);
+    n.b.core.tcp_write(b, b"late");
+    let data = frames(&mut n.b, n.now);
+    assert!(!data.is_empty());
+    n.a.core.tcp_abort(a);
+    deliver(&mut n.a, &data, n.now);
+    let out = frames(&mut n.a, n.now);
+    assert_eq!(out.len(), 1, "the reset");
+    deliver(&mut n.b, &out, n.now);
+    assert!(has_event(&n.b, |e| matches!(e, TcpEvent::Reset { .. })));
+    assert!(n.a.core.tcp_info(a).is_none());
+    n.a.core.tcp_check_indices().unwrap();
 }
