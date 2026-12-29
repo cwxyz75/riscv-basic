@@ -326,7 +326,7 @@ pub fn check_fs<D: Device>(fs: &mut Fs<D>) -> Vec<String> {
                 // (an indexed value is at most `MAX_INDEX_VALUE`: it is all in the first part)
                 if let Some(t) = memfs::AttrType::from_code(*ty) {
                     if let Ok(key) = t.key(first) {
-                        want.push((*idx, key, *id));
+                        want.push((*idx, key.to_vec(), *id));
                     }
                 }
             }

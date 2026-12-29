@@ -196,6 +196,7 @@ pub fn paged_fs_with(limits: Limits, budget_pages: usize) -> PagedFs {
             ..Fake::default()
         }),
     )
+    .unwrap()
 }
 
 fn round_up(n: usize) -> usize {

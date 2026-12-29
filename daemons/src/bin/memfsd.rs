@@ -7,16 +7,15 @@
 #![no_std]
 #![no_main]
 
-extern crate alloc;
-
-use alloc::vec::Vec;
-use falloc::{FMap, FSet, FVec, Reserved};
+use core::ops::Bound;
+use falloc::{FMap, FSet, FVec, NoMemory, OrAbort, Reserved};
 use fileserver::{Backend, Kind, Lent};
 use memfs::{AttrType, Error, Limits, NodeId, PagedStore, StoreError, Vmos, ROOT};
 use proto::file::{self, rights as pr, status};
 use proto::startup::Role;
 use rt::abi::rights::{Rights, VmoRights};
 use rt::abi::status::Status;
+use rt::println;
 use rt::service::{self, Core, Req, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
@@ -231,12 +230,15 @@ struct Tree {
     /// pager key meaningful while a writer may ask for a grant. Taken off, with the file's unused grant revoked, when the last holder goes.
     held: FSet<NodeId>,
     /// The held /tmp files whose connection has closed since the last refusal for want of room: the only files whose last holder may have gone with the report
-    /// of it (NO_HOLDERS) not yet taken, so a refusal looks at these, once each, and at no other file.
-    closing: FSet<NodeId>,
+    /// of it (NO_HOLDERS) not yet taken, so a refusal looks at these, once each, and at no other file. (A subset of `held`, with room kept for all of it,
+    /// so that a connection's close, which adds to it, allocates nothing.)
+    closing: FMap<NodeId, ()>,
     /// What `stat` says is the volume (`st_dev`): the koid of this server's pager, which no other object of the boot shares and which is the same for every client.
     volume: u64,
     /// The tag the next watched socket node gets.
     sock_tag: u64,
+    /// What the tree's `leaked` count was when last said.
+    leaked: u64,
 }
 
 struct Server {
@@ -372,11 +374,17 @@ impl Backend for Tree {
     fn conn_closed(&mut self, conn: FConn) {
         // (the lender's count falls first: the lender is closed at its last connection, and the node is looked at for NO_HOLDERS after)
         self.unlend(conn.node, conn.lent);
-        if self.held.contains(&conn.node) && self.closing.reserve(1).is_ok() {
-            let _ = self.closing.insert_reserved(conn.node);
-        }
+        self.note_closing(conn.node);
         self.fs.release(conn.node);
         self.fs.owner_release(conn.ext.owner);
+        // (a directory that was to be freed with entries in it is kept and counted: the tree never makes one)
+        if self.fs.leaked() != self.leaked {
+            self.leaked = self.fs.leaked();
+            println!(
+                "memfsd: {} non-empty directories kept, not freed",
+                self.leaked
+            );
+        }
     }
 
     fn kind(&mut self, node: NodeId) -> Result<Kind, i32> {
@@ -398,7 +406,7 @@ impl Backend for Tree {
 
     fn read_link(&mut self, node: NodeId, out: &mut FVec<u8>) -> Result<(), i32> {
         let t = self.fs.read_link(node).map_err(|e| err_status(e, 0))?;
-        out.try_extend_from_slice(&t).map_err(no_memory)
+        out.try_extend_from_slice(t).map_err(no_memory)
     }
 
     fn create_file(&mut self, dir: NodeId, name: &[u8]) -> Result<NodeId, i32> {
@@ -538,7 +546,7 @@ impl Backend for Tree {
         self.sync(id);
         let kind = self.fs.kind(id).map_err(e)?;
         let attr = |name: &[u8]| self.fs.attr_get(id, name).ok().map(|(_, v)| v);
-        let mut mode = file::attr_u32(attr(file::ATTR_POSIX_MODE).as_deref());
+        let mut mode = file::attr_u32(attr(file::ATTR_POSIX_MODE));
         if mode == file::ABSENT && kind == memfs::Kind::Image {
             let in_bin = self
                 .fs
@@ -551,8 +559,8 @@ impl Backend for Tree {
             size: self.fs.size(id).map_err(e)?,
             mtime: self.fs.mtime(id).map_err(e)?,
             mode,
-            uid: file::attr_u32(attr(file::ATTR_POSIX_UID).as_deref()),
-            gid: file::attr_u32(attr(file::ATTR_POSIX_GID).as_deref()),
+            uid: file::attr_u32(attr(file::ATTR_POSIX_UID)),
+            gid: file::attr_u32(attr(file::ATTR_POSIX_GID)),
             ino: u64::from(id) + 1,
             dev: self.volume,
         })
@@ -636,9 +644,7 @@ impl Backend for Tree {
         if let Some(h) = gone {
             // (a client that still holds a duplicate keeps the File alive: the file stays held, and its writer counted, until the client lets go)
             sys::handle_close(h);
-            if self.held.contains(&node) && self.closing.reserve(1).is_ok() {
-                let _ = self.closing.insert_reserved(node);
-            }
+            self.note_closing(node);
         }
     }
 
@@ -656,9 +662,8 @@ impl Backend for Tree {
                 let start = offset.min(total);
                 let n = (total - start).min(len as u64) as usize;
                 let at = out.len();
-                if out.try_reserve_exact(n).is_err() || out.try_resize(at + n, 0).is_err() {
-                    return Err(status::QUOTA);
-                }
+                out.try_reserve_exact(n).map_err(no_memory)?;
+                out.try_resize(at + n, 0).map_err(no_memory)?;
                 if n > 0 {
                     let r = sys::vmo_read(self.image_vmo, off + start, out[at..].as_mut_ptr(), n);
                     if r.status != 0 {
@@ -746,7 +751,7 @@ impl Backend for Tree {
             .fs
             .attr_get(node, name)
             .map_err(|e| err_status(e, name.len()))?;
-        out.try_extend_from_slice(&v).map_err(no_memory)?;
+        out.try_extend_from_slice(v).map_err(no_memory)?;
         Ok(ty as u8)
     }
 
@@ -918,6 +923,9 @@ impl Tree {
             return Ok(());
         }
         self.held.reserve(1).map_err(no_memory)?;
+        self.closing
+            .fit_for(self.held.len() + 1)
+            .map_err(no_memory)?;
         self.fs.retain(node).map_err(|e| err_status(e, 0))?;
         // (room was made above: this cannot refuse)
         let _ = self.held.insert_reserved(node);
@@ -1102,24 +1110,32 @@ impl Tree {
         let _ = self.fs.set_hold_cost(node, 0);
         self.closing.remove(&node);
         self.held.remove(&node);
+        self.closing.lower_for(self.held.len());
         self.fs.release(node);
+    }
+
+    /// A connection to `node` has ended: if the file is held, its last holder may be gone. Allocates nothing (`hold` made the room).
+    fn note_closing(&mut self, node: NodeId) {
+        if self.held.contains(&node) {
+            self.closing.insert_reserved(node, ()).map(drop).reserved();
+        }
     }
 
     /// Let go of the /tmp files whose connection closed since the last time and that nobody outside holds any more, whether or not the report of the last holder
     /// going has been taken (the memory worker settles it a little after the close): a refusal for want of room looks here first, so that what a client closed
     /// and removed is the account's again by the time it is refused. Each file is looked at once for each close of a connection to it, and no other is. `true` if
-    /// one was let go.
+    /// one was let go. Allocates nothing.
     fn reap_closing(&mut self) -> bool {
         let mut any = false;
         // (a file that something outside still holds stays on the list, for the refusal after its last holder goes before the report of it is taken; these are the files
-        // closed while held, no others)
-        let mut keep: FVec<NodeId> = FVec::new();
-        loop {
-            let first = self.closing.iter().next().copied();
-            let Some(n) = first else {
-                break;
-            };
-            self.closing.remove(&n);
+        // closed while held, no others. The walk is by key, so that the list may change under it)
+        let mut next = self.closing.keys().next().copied();
+        while let Some(n) = next {
+            next = self
+                .closing
+                .range_from(Bound::Excluded(&n))
+                .next()
+                .map(|(k, _)| *k);
             let unheld = self.vmo_of(n).is_some_and(|v| {
                 let mut buf = [0u8; rt::abi::info::VmoInfo::BYTES];
                 sys::object_get_info(v, rt::abi::info::VMO, &mut buf).status == 0
@@ -1128,13 +1144,6 @@ impl Tree {
             if unheld && self.held.contains(&n) {
                 self.no_holders(n);
                 any = true;
-            } else if self.held.contains(&n) {
-                let _ = keep.try_push(n);
-            }
-        }
-        for n in keep.iter().copied() {
-            if self.closing.reserve(1).is_ok() {
-                let _ = self.closing.insert_reserved(n);
             }
         }
         any
@@ -1144,12 +1153,16 @@ impl Tree {
 /// The image names a session's root is built from, and where each appears: `home_src` (a directory of the image, `home` by
 /// default) is `/home`; the image's `homes/` (every user's own directory) and `etc/profiles/` (the profiles) are never part of
 /// a session's root, so no session can reach another's home or read the profiles (USER-VIEW-SPEC section 10, step UV5).
-fn session_name(name: &[u8], home_src: &[u8]) -> Option<Vec<u8>> {
+fn session_name(name: &[u8], home_src: &[u8]) -> Option<FVec<u8>> {
     let under =
         |dir: &[u8]| name.len() > dir.len() && name.starts_with(dir) && name[dir.len()] == b'/';
     // the session's own home first (it may be a directory below `homes/`)
     if home_src != b"home" && under(home_src) {
-        return Some([&b"home"[..], &name[home_src.len()..]].concat());
+        let mut at_home = copy(b"home");
+        at_home
+            .try_extend_from_slice(&name[home_src.len()..])
+            .or_abort("a name of the boot image");
+        return Some(at_home);
     }
     if under(b"homes") || under(b"etc/profiles") {
         return None;
@@ -1157,39 +1170,54 @@ fn session_name(name: &[u8], home_src: &[u8]) -> Option<Vec<u8>> {
     if home_src != b"home" && under(b"home") {
         return None;
     }
-    Some(name.to_vec())
+    Some(copy(name))
+}
+
+/// A copy of `bytes`, for startup only (no client has been served: a heap that cannot hold it ends the server).
+fn copy(bytes: &[u8]) -> FVec<u8> {
+    FVec::try_from_slice(bytes).or_abort("a copy of a name")
+}
+
+/// What a startup call on the tree answered: `None` for a refusal of the tree (a bad image), an abort for want of memory.
+fn started<T>(r: Result<T, Error>) -> Option<T> {
+    match r {
+        Err(Error::NoMemory) => Err(NoMemory).or_abort("the tree of the boot image"),
+        other => other.ok(),
+    }
 }
 
 fn build_tree(fs: &mut Fs, entries: &[proto::bootimg::Entry], home_src: &[u8]) -> Option<()> {
-    let tmp = fs.mkdir(ROOT, b"tmp").ok()?;
-    let _ = tmp;
+    started(fs.mkdir(ROOT, b"tmp"))?;
     // `/run`: the session's directory for what programs bind (SKT6, OD434), writable like `/tmp`
-    fs.mkdir(ROOT, b"run").ok()?;
+    started(fs.mkdir(ROOT, b"run"))?;
     // `/home` exists even when the profile's home has nothing in it
     match fs.mkdir(ROOT, b"home") {
-        Ok(_) | Err(Error::Exists) => {}
-        Err(_) => return None,
+        Err(Error::Exists) => {}
+        other => drop(started(other)?),
     }
     for e in entries {
         let Some(name) = session_name(e.name, home_src) else {
             continue;
         };
-        let comps = rt::paths::components(&name).ok()?;
+        let mut comps = file::split_path(&name).ok()?;
         // `tmp` and `run` are the writable directories and are made above: an image name may not use them
-        if comps[0] == b"tmp" || comps[0] == b"run" {
+        if comps
+            .clone()
+            .next()
+            .is_some_and(|c| c == b"tmp" || c == b"run")
+        {
             return None;
         }
-        let (last, parents) = comps.split_last()?;
+        let last = comps.next_back()?;
         let mut at = ROOT;
-        for c in parents {
+        for c in comps {
             at = match fs.lookup(at, c) {
                 Ok(id) => id,
-                Err(Error::NotFound) => fs.mkdir(at, c).ok()?,
+                Err(Error::NotFound) => started(fs.mkdir(at, c))?,
                 Err(_) => return None,
             };
         }
-        fs.add_image_file(at, last, u64::from(e.offset), u64::from(e.size))
-            .ok()?;
+        started(fs.add_image_file(at, last, u64::from(e.offset), u64::from(e.size)))?;
     }
     // The skeleton (USER-VIEW-SPEC section 7, UV2): the directories a session's namespace hangs things on, empty here (`/dev`,
     // `/mnt` and `/svc` are mount points other servers are bound over in a program's table; `/lib`, `/include` and `/share`
@@ -1197,28 +1225,29 @@ fn build_tree(fs: &mut Fs, entries: &[proto::bootimg::Entry], home_src: &[u8]) -
     // hardcodes `/usr/bin/env`, `/usr/lib`, ...; nothing is installed under it).
     for name in [&b"dev"[..], b"mnt", b"svc", b"lib", b"include", b"share"] {
         match fs.mkdir(ROOT, name) {
-            Ok(_) | Err(Error::Exists) => {}
-            Err(_) => return None,
+            Err(Error::Exists) => {}
+            other => drop(started(other)?),
         }
     }
-    let usr = fs.mkdir(ROOT, b"usr").ok()?;
+    let usr = started(fs.mkdir(ROOT, b"usr"))?;
     for (name, target) in [
         (&b"bin"[..], &b"../bin"[..]),
         (b"lib", b"../lib"),
         (b"include", b"../include"),
         (b"share", b"../share"),
     ] {
-        fs.symlink(usr, name, target, ROOT).ok()?;
+        started(fs.symlink(usr, name, target, ROOT))?;
     }
     // Everything that came from the boot image is read-only; so is the root (no new top-level
     // names); `/tmp` stays writable.
     fn lock(fs: &mut Fs, dir: NodeId) {
-        let names: Vec<(Vec<u8>, memfs::Kind)> =
-            fs.read_dir(dir, None, usize::MAX).unwrap_or_default();
-        for (name, k) in names {
-            if let Ok(id) = fs.lookup(dir, &name) {
-                if !(name == b"tmp" || name == b"run") || dir != ROOT {
-                    if k == memfs::Kind::Dir {
+        let Some(names) = started(fs.read_dir(dir, None, usize::MAX)) else {
+            return;
+        };
+        for (name, k) in &names {
+            if let Ok(id) = fs.lookup(dir, name) {
+                if !(*name == b"tmp" || *name == b"run") || dir != ROOT {
+                    if *k == memfs::Kind::Dir {
                         lock(fs, id);
                     }
                     let _ = fs.set_readonly(id);
@@ -1286,11 +1315,12 @@ pub fn app_main() -> i32 {
             pager,
             port: p.a1 as u64,
         }),
-    );
+    )
+    .or_abort("the tree's root");
     // the whole pool is the root owner's room, in the whole chunks the server holds (OD197)
     fs.set_held_limit(POOL.file_bytes as usize);
     // the profile's home: a directory of the image that is `/home` in this session (default `home`)
-    let home_src = env.var(b"HOME_SRC").unwrap_or(b"home").to_vec();
+    let home_src = copy(env.var(b"HOME_SRC").unwrap_or(b"home"));
     if build_tree(&mut fs, &entries, &home_src).is_none() {
         return 6;
     }
@@ -1312,9 +1342,10 @@ pub fn app_main() -> i32 {
                 requests,
                 port: p.a1 as u64,
                 held: FSet::new(),
-                closing: FSet::new(),
+                closing: FMap::new(),
                 volume: sys::koids(pager).a1 as u64,
                 sock_tag: 0,
+                leaked: 0,
             },
             core,
         ),

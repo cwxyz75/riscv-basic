@@ -3,6 +3,9 @@
 //! pay, a shrink under a stranger's mapping) leaving the file as it was, and the pages given back. The fake VMOs enforce the kernel's rules.
 
 mod common;
+#[path = "common/owned.rs"]
+mod owned;
+use owned::Owned;
 
 use common::{check_paged_invariants, paged_fs, paged_fs_with, PagedFs};
 use memfs::{Error, Fs, Limits, ROOT, ROOT_OWNER};
@@ -25,7 +28,7 @@ fn a_new_file_holds_no_memory_and_the_first_byte_makes_its_vmo() {
     fs.write(f, 0, b"x").unwrap();
     assert_eq!(fs.store().vmos.live(), 1);
     assert_eq!(fs.store().vmos.committed_pages(), 1);
-    assert_eq!(fs.read(f, 0, 10), Ok(b"x".to_vec()));
+    assert_eq!(fs.read_v(f, 0, 10), Ok(b"x".to_vec()));
     check_paged_invariants(&fs, "one byte");
 }
 
@@ -55,7 +58,7 @@ fn quota_counts_whole_chunks_across_write_truncate_and_unlink() {
     // a hole counts, and is zeros
     fs.write(f, 5 * CHUNK as u64, b"end").unwrap();
     assert_eq!(fs.owner_usage(ROOT_OWNER).unwrap().0, 6 * CHUNK);
-    assert!(fs.read(f, 0, 5 * CHUNK).unwrap().iter().all(|&b| b == 0));
+    assert!(fs.read_v(f, 0, 5 * CHUNK).unwrap().iter().all(|&b| b == 0));
     // a refused write past the limit changes nothing
     let g = file(&mut fs, b"g");
     let before = fs.store().vmos.committed_pages();
@@ -78,7 +81,7 @@ fn an_unlinked_file_keeps_its_vmo_while_a_connection_holds_it() {
     fs.write(f, 0, b"data").unwrap();
     fs.unlink(ROOT, b"f").unwrap();
     assert_eq!(fs.store().vmos.live(), 1, "the open file is still its VMO");
-    assert_eq!(fs.read(f, 0, 4), Ok(b"data".to_vec()));
+    assert_eq!(fs.read_v(f, 0, 4), Ok(b"data".to_vec()));
     fs.release(f);
     assert_eq!(fs.store().vmos.live(), 0);
 }
@@ -107,7 +110,7 @@ fn a_shared_file_keeps_its_vmo_through_truncation_and_has_a_page_to_map() {
     assert_eq!(&seen, &[9, 9, 9, 9, 9, 0, 0, 0]);
     fs.store_mut().vmos.write(&h, 0, b"mapped").unwrap();
     assert_eq!(
-        fs.read(f, 0, 6),
+        fs.read_v(f, 0, 6),
         Ok(b"mapped".to_vec()),
         "a store through the mapping is a read"
     );
@@ -182,10 +185,10 @@ fn growing_a_file_clears_what_a_mapping_stored_past_its_end() {
     // a store through a mapping, past the end of the file but inside its page
     fs.store_mut().vmos.write(&h, 100, b"stale").unwrap();
     fs.set_size(f, 200).unwrap();
-    assert!(fs.read(f, 3, 200).unwrap().iter().all(|&b| b == 0));
+    assert!(fs.read_v(f, 3, 200).unwrap().iter().all(|&b| b == 0));
     fs.store_mut().vmos.write(&h, 300, b"stale").unwrap();
     fs.write(f, 400, b"x").unwrap();
-    assert!(fs.read(f, 200, 200).unwrap().iter().all(|&b| b == 0));
+    assert!(fs.read_v(f, 200, 200).unwrap().iter().all(|&b| b == 0));
 }
 
 #[test]
@@ -255,7 +258,7 @@ fn a_truncate_is_one_cut_of_the_content_size_and_is_never_refused() {
     check_paged_invariants(&fs, "after the cut");
     // a growth afterwards reads zeros over everything cut, in the last page too
     fs.set_size(f, pages(4) as u64).unwrap();
-    let all = fs.read(f, 0, pages(4)).unwrap();
+    let all = fs.read_v(f, 0, pages(4)).unwrap();
     assert!(all[..10].iter().all(|&b| b == 7));
     assert!(all[10..].iter().all(|&b| b == 0));
     check_paged_invariants(&fs, "after the growth");
@@ -268,7 +271,7 @@ fn a_shrink_inside_the_last_page_zeroes_what_it_leaves_behind() {
     fs.write(f, 0, &vec![0xAAu8; 4096]).unwrap();
     fs.set_size(f, 100).unwrap();
     fs.set_size(f, 4096).unwrap();
-    let all = fs.read(f, 0, 4096).unwrap();
+    let all = fs.read_v(f, 0, 4096).unwrap();
     assert!(all[..100].iter().all(|&b| b == 0xAA));
     assert!(
         all[100..].iter().all(|&b| b == 0),
@@ -279,7 +282,7 @@ fn a_shrink_inside_the_last_page_zeroes_what_it_leaves_behind() {
 #[test]
 fn the_vmo_store_and_the_heap_store_count_alike() {
     // the same writes and truncations leave the same usage, whichever store holds the bytes
-    let mut a: Fs = Fs::new(Limits::default());
+    let mut a: Fs = Fs::new(Limits::default()).unwrap();
     let mut b = paged_fs();
     let (fa, fb) = (
         a.create_file(ROOT, b"f").unwrap(),
@@ -294,7 +297,7 @@ fn the_vmo_store_and_the_heap_store_count_alike() {
     for size in [50_000u64, 1, 70_000, 0] {
         assert_eq!(a.set_size(fa, size), b.set_size(fb, size));
         assert_eq!(a.owner_usage(ROOT_OWNER), b.owner_usage(ROOT_OWNER));
-        assert_eq!(a.read(fa, 0, 100_000), b.read(fb, 0, 100_000));
+        assert_eq!(a.read_v(fa, 0, 100_000), b.read_v(fb, 0, 100_000));
     }
 }
 
@@ -310,7 +313,7 @@ fn a_file_whose_vmo_has_a_child_still_grows_when_the_vmo_is_larger_than_it_needs
     fs.store_mut().vmos.has_child = true;
     fs.set_size(f, 0).unwrap();
     fs.write(f, 0, &vec![6u8; pages(1)]).unwrap();
-    assert_eq!(fs.read(f, 0, pages(1)), Ok(vec![6u8; pages(1)]));
+    assert_eq!(fs.read_v(f, 0, pages(1)), Ok(vec![6u8; pages(1)]));
     fs.write(f, pages(1) as u64, b"x").unwrap();
     fs.set_size(f, pages(5) as u64).unwrap();
     check_paged_invariants(&fs, "grown under a child");
