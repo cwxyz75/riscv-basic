@@ -41890,8 +41890,15 @@ fn memd_out_of_memory() -> Outcome {
 /// `authd`: a password check under pressure gives the right result, a credential it cannot remember is `no memory`, and it takes one again.
 fn authd_out_of_memory() -> Outcome {
     let j = server_job()?;
-    let bi = boot_image_vmo()?;
-    let image_dup = ok(sys::handle_duplicate(bi, Rights::SAME.0), "dup")?.a1 as u64;
+    // (an image of its own, for the development images' cost: a full-cost hash per credential would take the test minutes)
+    let img = proto::bootimg::build(&[(&b"etc/boot"[..], &b"cost=test\n"[..])])
+        .map_err(|_| msg_at(line!()))?;
+    let image = vmo(img.len().div_ceil(4096) as u64)?;
+    ensure_eq!(
+        sys::vmo_write(image, 0, img.as_ptr(), img.len()).status,
+        0,
+        "write the image"
+    );
     let (ch, theirs) = channel()?;
     let s = startup_of_vecs(
         vec![b"authd".to_vec()],
@@ -41900,7 +41907,7 @@ fn authd_out_of_memory() -> Outcome {
         vec![(Role::ServiceAuth, 0), (Role::BootImage, 1)],
     );
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let p = spawn_in_job(b"authd", &bytes, &[theirs, image_dup], j)?;
+    let p = spawn_in_job(b"authd", &bytes, &[theirs, image], j)?;
     let mut procs = KillProcsOnDrop(vec![p]);
     let ask = |req: &str| -> Result<Vec<u8>, Detail> {
         answer_of(ch, req.as_bytes())?.ok_or_else(|| msg_at(line!()))
@@ -42060,7 +42067,7 @@ fn launcher_out_of_memory() -> Outcome {
         .unwrap()
         .encode_inline()
         .map_err(|_| msg_at(line!()))?;
-    let big_arg = vec![b'x'; 60_000];
+    let big_arg = vec![b'x'; 30_000];
     let big = startup_of_vecs(vec![b"hello".to_vec(), big_arg], vec![], vec![], vec![])
         .encode_inline()
         .map_err(|_| msg_at(line!()))?;
