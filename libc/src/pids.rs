@@ -16,22 +16,22 @@ static PGRP: AtomicU32 = AtomicU32::new(0);
 /// threads' changes arrive in the order they were made (the order is this lock, then the table's).
 static TOLD: Mutex<(u64, u64, u64)> = Mutex::new((u64::MAX, u64::MAX, u64::MAX));
 
-/// Start-up: who the server says this process is (0: there is none).
+/// Start-up: who the server says this process is (0: there is none). The same call tells it what is so of the signal sets: this library
+/// starts every program with all dispositions default and nothing blocked, whatever its starter ignored.
 pub fn init(conn: u64) {
-    let Ok(h) = (if conn == 0 {
-        Err(0)
-    } else {
-        rt::pid::hello(conn)
-    }) else {
+    if conn == 0 {
+        return;
+    }
+    let mut told = TOLD.lock();
+    let now = crate::sig::sets();
+    let Ok(h) = rt::pid::hello_with_sets(conn, now.0, now.1, now.2) else {
         return;
     };
+    *told = now;
     CONN.store(conn, Ordering::Relaxed);
     PID.store(h.pid, Ordering::Relaxed);
     PPID.store(h.ppid, Ordering::Relaxed);
     PGRP.store(h.pgid, Ordering::Relaxed);
-    // (this library starts every program with all dispositions default and nothing blocked, whatever its starter ignored: the server
-    // is told what is so)
-    publish();
 }
 
 /// The connection to the server (0: none).

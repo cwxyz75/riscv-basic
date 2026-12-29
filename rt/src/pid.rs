@@ -186,7 +186,21 @@ pub struct Hello {
 }
 
 pub fn hello(ch: u64) -> Result<Hello, i32> {
-    let r = plain(ch, &Request::new(op::HELLO), &[])?;
+    greet(ch, &Request::new(op::HELLO))
+}
+
+/// [`hello`] that also tells what this process catches, ignores and blocks (as [`sets`]), in the one call.
+pub fn hello_with_sets(ch: u64, caught: u64, ignored: u64, blocked: u64) -> Result<Hello, i32> {
+    let req = Request {
+        flags: pid::hello::SETS,
+        x: [caught, ignored, blocked],
+        ..Request::new(op::HELLO)
+    };
+    greet(ch, &req)
+}
+
+fn greet(ch: u64, req: &Request) -> Result<Hello, i32> {
+    let r = plain(ch, req, &[])?;
     Ok(Hello {
         pid: r.a,
         ppid: r.b,

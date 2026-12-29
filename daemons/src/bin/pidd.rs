@@ -571,6 +571,11 @@ impl Pidd {
                 );
             }
             op::HELLO => {
+                if r.flags & pid::hello::SETS != 0 {
+                    if let Err(e) = self.table.set_sets(me, r.x[0], r.x[1], r.x[2]) {
+                        return done(self, Err(status_of(e)));
+                    }
+                }
                 let ans = self
                     .table
                     .info(me)
