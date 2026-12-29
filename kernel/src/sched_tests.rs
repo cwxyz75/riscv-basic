@@ -1203,7 +1203,7 @@ mod priority {
         ensure(LATE_DONE.load(SeqCst), "the probe did not finish")?;
         if let Some((h, us)) = kcore::pause::decode(GAVE_UP.load(SeqCst)) {
             return Err(format!(
-                "host pause: three windows in a row were covered by a pause (the last: a timer interrupt {us} us late on hart {h}), so \
+                "host pause: three windows in a row were covered by a pause (the last: {us} us on hart {h}), so \
                  the probe could not measure the scheduler"
             ));
         }
