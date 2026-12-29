@@ -379,3 +379,55 @@ fn a_ledger_under_failing_allocations_matches_the_model() {
     }
     assert!(refused > 0);
 }
+
+/// A want is reported once, so it must not be lost for memory: with room made for every live connection (`Parked::fit`, as netd does when it
+/// makes a connection's ledger row), no park, re-park or unpark allocates, whatever the history.
+#[test]
+fn parked_wants_with_room_made_for_them_never_refuse() {
+    for seed in 1..20u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut p = Parked::default();
+        // the live connections: each had room made for it when it was made
+        let mut live: Vec<u32> = vec![];
+        let mut next = 0u32;
+        for step in 0..4000 {
+            // (grow for a while, shrink for a while, so that chunks split and merge)
+            let growing = (step / 500) % 2 == 0;
+            match rng.below(4) {
+                0 if growing || live.is_empty() => {
+                    p.fit(live.len() + 1).unwrap();
+                    live.push(next);
+                    next += 1;
+                }
+                0 => {
+                    let id = live.swap_remove(rng.below(live.len() as u64) as usize);
+                    failing(1, || p.unpark(id));
+                }
+                _ if !live.is_empty() => {
+                    let id = live[rng.below(live.len() as u64) as usize];
+                    let cost = rng.below(1000);
+                    assert_eq!(
+                        failing(1, || p.park(id, cost)),
+                        Ok(()),
+                        "seed {seed} step {step}: {} live, {} parked",
+                        live.len(),
+                        p.len()
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[test]
+fn making_room_for_parked_wants_is_all_or_nothing() {
+    let mut p = Parked::default();
+    for i in 0..40 {
+        p.park(i, u64::from(i)).unwrap();
+    }
+    assert_eq!(failing(1, || p.fit(4000)), Err(NoMemory));
+    assert_eq!(p.len(), 40);
+    assert_eq!(p.cheapest(), Some((0, 0)));
+    p.fit(4000).unwrap();
+}

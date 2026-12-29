@@ -270,6 +270,7 @@ struct Gate<'a> {
     core: &'a mut Core<Conn>,
     listeners: &'a BTreeMap<ListenerId, u64>,
     charged: &'a mut Ledger,
+    parked: &'a mut pn::Parked,
     pressure: &'a mut Pressure,
 }
 
@@ -283,6 +284,10 @@ impl Admission for Gate<'_> {
         };
         let account = *account;
         let room = what != Admit::Buffers || svc::Room::room(&mut service::HeapRoom, bytes);
+        // (room for the connection's buffer want first: the core says a want once, so it must not be lost for memory later)
+        if self.parked.fit(self.charged.rows_after_next()).is_err() {
+            return false;
+        }
         // (the ledger keeps room for the row first: the `Admitted` event records it without allocating)
         self.charged.admit(
             self.core.accounts(),
@@ -336,6 +341,7 @@ macro_rules! gate {
             core: &mut $d.core,
             listeners: &$d.listeners,
             charged: &mut $d.charged,
+            parked: &mut $d.parked,
             pressure: &mut $d.pressure,
         }
     };
@@ -825,6 +831,26 @@ impl Netd {
         }
     }
 
+    /// The room for an `Open`'s `OK` reply, taken before anything is made, so that an open that is refused for memory made nothing (no port
+    /// stays bound). With none, the handles are closed, the answer is `NO_MEMORY`, and `None`.
+    fn open_reply_room(&mut self, rq: Req, txid: u32, hs: &[u64]) -> Option<FVec<u8>> {
+        let room = FVec::try_with_capacity(pn::REPLY_HEADER + pn::OPEN_REPLY_LEN).ok();
+        if room.is_none() {
+            for &h in hs {
+                sys::handle_close(h);
+            }
+            self.reply(rq, txid, pn::status::NO_MEMORY, &[]);
+        }
+        room
+    }
+
+    /// The `OK` answer to an `Open`, into the room [`Netd::open_reply_room`] made: it cannot fail.
+    fn opened(&mut self, rq: Req, txid: u32, mut out: FVec<u8>, port: u16) {
+        let body = pn::open_reply_bytes(port, [0; 4]);
+        pn::encode_reply_into(&mut out, txid, pn::status::OK, &body).reserved();
+        let _ = self.core.reply(rq, out, None);
+    }
+
     /// `reply` with a body that had to be made: `NO_MEMORY` if it could not be.
     fn reply_body(&mut self, rq: Req, txid: u32, body: Result<FVec<u8>, NoMemory>) {
         match body {
@@ -922,6 +948,9 @@ impl Netd {
                     close_all(hs);
                     return self.reply(rq, txid, pn::status::REFUSED, &[]);
                 }
+                let Some(out) = self.open_reply_room(rq, txid, hs) else {
+                    return;
+                };
                 let addr = (local_addr != [0; 4]).then_some(local_addr);
                 let made = if kind == pn::kind::UDP {
                     self.net.open_udp(local_port, addr, oflags != 0)
@@ -958,7 +987,7 @@ impl Netd {
                 ) {
                     Ok(k) => {
                         self.eps.insert(ep, k);
-                        self.reply_body(rq, txid, pn::encode_open_reply(port, [0; 4]));
+                        self.opened(rq, txid, out, port);
                     }
                     Err(e) => {
                         self.refund(account, ENDPOINT_BYTES);
@@ -1344,6 +1373,9 @@ impl Netd {
                     sys::handle_close(ch);
                     return self.reply(rq, txid, pn::status::BAD_REQUEST, &[]);
                 }
+                let Some(out) = self.open_reply_room(rq, txid, &[ch]) else {
+                    return;
+                };
                 let mut st = StreamState::new(account);
                 st.nodelay = oflags & pn::oflags::NODELAY != 0;
                 if let Err(status) = self.charge(account, CONN_BYTES) {
@@ -1361,7 +1393,7 @@ impl Netd {
                         if let Some(Conn::Stream(st)) = self.core.conn_mut(k) {
                             st.key = k;
                         }
-                        self.reply_body(rq, txid, pn::encode_open_reply(0, [0; 4]))
+                        self.opened(rq, txid, out, 0)
                     }
                     Err(e) => {
                         self.refund(account, CONN_BYTES);
@@ -1380,6 +1412,9 @@ impl Netd {
                     return self.reply(rq, txid, pn::status::REFUSED, &[]);
                 }
                 let addr = (local_addr != [0; 4]).then_some(local_addr);
+                let Some(out) = self.open_reply_room(rq, txid, &[ch]) else {
+                    return;
+                };
                 // Linux: a backlog of 0 is 1, and one past `somaxconn` is `somaxconn`. The listener's connections are made with its
                 // own buffer sizes (0: the defaults, autotuned) and the nodelay it was opened with.
                 let backlog = backlog.clamp(1, pn::limits::SOMAXCONN) as usize;
@@ -1413,7 +1448,7 @@ impl Netd {
                 ) {
                     Ok(k) => {
                         self.listeners.insert(lid, k);
-                        self.reply_body(rq, txid, pn::encode_open_reply(local_port, [0; 4]));
+                        self.opened(rq, txid, out, local_port);
                     }
                     Err(e) => {
                         self.refund(account, CONN_BYTES);
@@ -1483,8 +1518,10 @@ impl Netd {
                     self.forget_socket(sock);
                     return fail(self, pn::status::NO_MEMORY);
                 }
-                // (the ledger's row is made room for before anything is charged or connected)
-                if self.charged.reserve().is_err() {
+                // (room for the ledger's row, and for the buffer want the core will say once, before anything is charged or connected)
+                if self.charged.reserve().is_err()
+                    || self.parked.fit(self.charged.rows_after_next()).is_err()
+                {
                     self.forget_socket(sock);
                     return fail(self, pn::status::NO_MEMORY);
                 }
@@ -2016,11 +2053,8 @@ impl Netd {
     }
 
     fn park(&mut self, id: ConnId, cost: u64) {
-        // (no memory to remember the want: it is dropped, and the connection goes on with the buffers it has. An older, cheaper want of its
-        // is dropped too, or the pass would try it again and again)
-        if self.parked.park(id, cost).is_err() {
-            self.parked.unpark(id);
-        }
+        // (into the room made when the connection was: it cannot fail)
+        self.parked.park(id, cost).reserved();
     }
 
     fn unpark(&mut self, id: ConnId) {

@@ -72,6 +72,12 @@ impl Ledger {
         self.charged.iter().map(|(&i, c)| (i, c))
     }
 
+    /// The rows there are and are promised, and one more: what a table with at most one entry a connection (`netd`'s parked wants) makes room
+    /// for before the next connection is charged.
+    pub fn rows_after_next(&self) -> usize {
+        self.charged.len() + self.owed + 1
+    }
+
     /// Keep room for one row more than the admissions still owed theirs: a following [`Ledger::insert`] cannot fail. `NoMemory` changes nothing.
     pub fn reserve(&mut self) -> Result<(), NoMemory> {
         self.charged.reserve(self.owed + 1)

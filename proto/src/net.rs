@@ -272,6 +272,14 @@ pub struct Parked {
 }
 
 impl Parked {
+    /// Make room for `n` wants in all, kept until a smaller `n` is asked for: while no more than `n` connections are parked, `park` and
+    /// `unpark` allocate nothing, so a want cannot be lost for memory. The owner asks when it makes a connection (the core says a want once).
+    /// `NoMemory` changes no want.
+    pub fn fit(&mut self, n: usize) -> Result<(), NoMemory> {
+        self.by_id.fit_for(n)?;
+        self.by_cost.fit_for(n)
+    }
+
     /// `id` waits for `cost` bytes (replacing what it waited for). `NoMemory` (nothing changes, an earlier want of `id` included) if the
     /// indexes cannot grow.
     pub fn park(&mut self, id: u32, cost: u64) -> Result<(), NoMemory> {
@@ -622,6 +630,15 @@ pub fn decode_info(b: &[u8]) -> Option<Info> {
 }
 
 /// The reply to `Open`: the binding made.
+pub const OPEN_REPLY_LEN: usize = 8;
+
+/// The [`OPEN_REPLY_LEN`] bytes of an `Open` reply's body, for a server that reserved its reply before it made the endpoint.
+pub fn open_reply_bytes(port: u16, addr: [u8; 4]) -> [u8; OPEN_REPLY_LEN] {
+    let [p0, p1] = port.to_le_bytes();
+    let [a, b, c, d] = addr;
+    [p0, p1, 0, 0, a, b, c, d]
+}
+
 pub fn encode_open_reply(port: u16, addr: [u8; 4]) -> Result<FVec<u8>, NoMemory> {
     new_buf(|out| encode_open_reply_into(out, port, addr))
 }
@@ -632,8 +649,8 @@ pub fn encode_open_reply_into(
     port: u16,
     addr: [u8; 4],
 ) -> Result<(), NoMemory> {
-    let mut e = Enc::new(out, 8)?;
-    e.u16(port).u16(0).bytes(&addr);
+    let mut e = Enc::new(out, OPEN_REPLY_LEN)?;
+    e.bytes(&open_reply_bytes(port, addr));
     e.done()
 }
 
