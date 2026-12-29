@@ -1151,8 +1151,8 @@ impl Conn {
         }
         if !reopen && !self.acceptable(s) {
             // (N17: rate-limited, except for data and FIN, as Linux's `tcp_oow_rate_limited`)
-            // (a SYN on a synchronised connection is a challenge ACK wherever its number is, RFC 5961 section 4)
-            if s.has(tcp::SYN) && !s.has(tcp::RST) && !reopen {
+            // (a SYN on a synchronised connection, or a second one in SYN-RECEIVED, is a challenge ACK wherever its number is, RFC 5961 section 4)
+            if s.has(tcp::SYN) && !s.has(tcp::RST) {
                 self.challenge(now);
             } else if !s.has(tcp::RST)
                 && ((s.seg_len() > 0 && !s.has(tcp::SYN)) || self.replies.allow(now))

@@ -1369,6 +1369,7 @@ impl Core {
     /// Wrap TCP bytes in IP in a frame slot and route it: to the loopback queue, or toward the next hop. One copy, of `bytes` into the slot.
     fn tcp_emit(&mut self, src: Ip, dst: Ip, bytes: &[u8], now: Instant) {
         let Some(c) = self.cfg else { return };
+        // (every segment handed to IP, one a full queue or a missing route then drops included: those have counters of their own)
         self.counters.tcp_segs_out += 1;
         if is_loopback(dst) || dst == c.addr {
             if self.tcp.loopback.len() >= LOOPBACK_QUEUE {
