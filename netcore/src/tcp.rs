@@ -333,6 +333,9 @@ struct Marked {
     items: FDeque<ConnId>,
     /// How many live connections are in it (their flag is set).
     flagged: usize,
+    /// Every connection left in it by the last pass waits for room in the neighbour queues' share (`Core::waits_for_share`): nothing put in
+    /// since. Only the work queue's is read.
+    parked: bool,
 }
 
 impl Marked {
@@ -340,6 +343,7 @@ impl Marked {
         Marked {
             items: FDeque::new(),
             flagged: 0,
+            parked: false,
         }
     }
     /// Room for every one of `live` connections not in the queue to be put in. `false`, and nothing changed, when the heap has none.
@@ -352,6 +356,7 @@ impl Marked {
         let pushed = self.items.push_back_reserved(id);
         debug_assert!(pushed.is_ok(), "no room was made for a connection");
         self.flagged += 1;
+        self.parked = false;
     }
 }
 
@@ -1636,7 +1641,9 @@ impl Core {
         self.tcp.due.clear();
         // each connection that was touched, while there is room for what it sends: up to 8 segments; one with more to send goes to the back.
         // The room is looked for before a connection is taken: with none, the rest stay queued, in order, unvisited.
+        // (one whose neighbour is unresolved while the neighbour queues' share is full is not polled: it goes to the back and waits)
         let mut left = self.tcp.work.items.len();
+        let mut waiting = 0;
         while left > 0 {
             if !self.tcp_room() {
                 break;
@@ -1653,7 +1660,15 @@ impl Core {
             }
             e.queued = false;
             self.tcp.work.flagged -= 1;
-            self.tcp.visits += 1;
+            let remote = e.conn.tuple.remote;
+            // (a reset is not waited for: its connection goes now, and a reset there is no room for is dropped and counted)
+            let mut waits = !e.conn.owes_reset() && self.waits_for_share(remote, now);
+            if !waits {
+                self.tcp.visits += 1;
+            }
+            let Some(e) = self.tcp.conns.get_mut(&id) else {
+                continue;
+            };
             // an orphan holding data nobody will read
             if !e.orphan_reset && e.orphan_since.is_some() && e.conn.readable() > 0 {
                 self.tcp_reset_orphan(id);
@@ -1664,9 +1679,15 @@ impl Core {
                     self.counters.tx_queue_full += 1;
                     break;
                 }
+                // (the share may have filled with this connection's own segments)
+                let full = self.waits_for_share(remote, now);
                 let Some(e) = self.tcp.conns.get_mut(&id) else {
                     break;
                 };
+                waits = full && !e.conn.owes_reset();
+                if waits {
+                    break;
+                }
                 let mut buf = [0u8; 1500];
                 let Some(n) = e.conn.poll(now, &mut buf) else {
                     more = false;
@@ -1678,10 +1699,32 @@ impl Core {
             self.tcp_collect(id, now);
             if more {
                 self.tcp_touch(id);
+                waiting += usize::from(waits && self.tcp.conns.contains_key(&id));
             } else {
                 self.tcp_reindex(id);
             }
         }
+        self.tcp.work.parked = waiting > 0 && waiting == self.tcp.work.flagged;
+    }
+
+    /// Would a segment to `dst` be refused for the neighbour queues' share (D38): its next hop unresolved, the share full, and its own queue not
+    /// at its bound (one that is drops its oldest and takes the segment)? Such a connection is not asked for segments, so that none is sent into
+    /// a drop.
+    fn waits_for_share(&self, dst: Ip, now: Instant) -> bool {
+        if !self.share_full() {
+            return false;
+        }
+        let Some(c) = self.cfg else { return false };
+        if is_loopback(dst) || dst == c.addr {
+            return false;
+        }
+        let hop = if c.on_link(dst) { dst } else { c.gateway };
+        hop != [0; 4]
+            && !self.arp.get(&hop).is_some_and(|e| e.expires > now)
+            && self
+                .resolving
+                .get(&hop)
+                .is_none_or(|r| (r.queue.len() + 1) * FRAME_SLOT_BYTES <= UNRES_QLEN_BYTES)
     }
 
     /// Copy a loopback frame's bytes out and free its slot: its length and the two addresses.
@@ -1711,11 +1754,14 @@ impl Core {
     }
 
     /// The earliest TCP deadline (connection timers, TIME-WAIT, orphans), or `now` when something waits for a pass that can act on it:
-    /// a loopback packet, or a queued connection while the transmit queue has room (with no room, the next pass is the one that finds some).
+    /// a loopback packet, or a queued connection while the transmit queue has room (with no room, the next pass is the one that finds some)
+    /// and not every one waits for the neighbour queues' share.
     pub(crate) fn tcp_next_deadline(&self) -> Option<Instant> {
         if !self.tcp.loopback.is_empty()
             || !self.tcp.udp_loop.is_empty()
-            || (self.tcp.work.flagged > 0 && self.tcp_room())
+            || (self.tcp.work.flagged > 0
+                && self.tcp_room()
+                && !(self.tcp.work.parked && self.share_full()))
         {
             return Some(0);
         }

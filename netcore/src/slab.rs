@@ -112,6 +112,11 @@ impl Slab {
         self.used
     }
 
+    /// The most slots there may be.
+    pub fn limit_slots(&self) -> usize {
+        self.limit
+    }
+
     pub fn limit(&mut self, slots: usize) {
         self.limit = slots.min(NONE as usize);
     }
