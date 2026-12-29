@@ -269,14 +269,14 @@ fn deadline_steps(n: u64) -> (u64, i64) {
     let check = |d: &Deadlines, truth: &std::collections::BTreeMap<u64, u64>| {
         let want: std::collections::BTreeSet<(u64, u64)> =
             truth.iter().map(|(&k, &v)| (v, k)).collect();
-        assert_eq!(d.rows(), &want, "the set is what the per-key deadlines say");
+        assert_eq!(d.rows(), want, "the set is what the per-key deadlines say");
         assert_eq!(d.recomputed(), want);
         assert_eq!(d.next(), want.first().map(|x| x.0));
     };
     for key in 0..n {
         let dl = 1_000 + r.next() % 1_000_000;
         let before = d.ops();
-        d.set(key, dl);
+        d.set(key, dl).unwrap();
         worst_set = worst_set.max(d.ops() - before);
         truth.insert(key, dl);
     }
@@ -288,7 +288,7 @@ fn deadline_steps(n: u64) -> (u64, i64) {
         if truth.contains_key(&key) {
             let dl = now + r.next() % 500_000;
             let before = d.ops();
-            d.set(key, dl);
+            d.set(key, dl).unwrap();
             worst_set = worst_set.max(d.ops() - before);
             truth.insert(key, dl);
         }
@@ -303,7 +303,7 @@ fn deadline_steps(n: u64) -> (u64, i64) {
         // time passes and what is due is served (and each given a later deadline)
         now += r.next() % 2_000;
         let before = d.ops();
-        let due = d.pop_due(now);
+        let due: Vec<u64> = std::iter::from_fn(|| d.pop_due(now)).collect();
         let spent = (d.ops() - before) as i64;
         worst_pop = worst_pop.max(spent - 1 - 2 * due.len() as i64);
         let expect: Vec<u64> = {
@@ -320,7 +320,7 @@ fn deadline_steps(n: u64) -> (u64, i64) {
             truth.remove(&k);
             if step % 3 != 0 {
                 let dl = now + 1 + r.next() % 400_000;
-                d.set(k, dl);
+                d.set(k, dl).unwrap();
                 truth.insert(k, dl);
             }
         }

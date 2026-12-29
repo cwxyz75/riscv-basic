@@ -7,12 +7,10 @@
 #![no_std]
 #![no_main]
 
-extern crate alloc;
-
 #[path = "../netblob.rs"]
 mod netblob;
 
-use alloc::format;
+use core::fmt;
 use dhcp::{Action, Actions, Client, Lease};
 use proto::startup::Role;
 use rt::fs::Fs;
@@ -26,8 +24,14 @@ fn now_ns() -> u64 {
     sys::clock_ns()
 }
 
-fn dotted(a: [u8; 4]) -> alloc::string::String {
-    format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3])
+/// An address as a dotted quad, formatted straight into the line that prints it (no buffer).
+struct Dotted([u8; 4]);
+
+impl fmt::Display for Dotted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let a = self.0;
+        write!(f, "{}.{}.{}.{}", a[0], a[1], a[2], a[3])
+    }
 }
 
 fn apply(
@@ -59,10 +63,10 @@ fn apply(
                 }));
                 rt::println!(
                     "dhcpc: bound {} mask {} router {} dns {} lease {} s",
-                    dotted(l.addr),
-                    dotted(l.mask),
-                    dotted(l.router),
-                    dotted(l.dns),
+                    Dotted(l.addr),
+                    Dotted(l.mask),
+                    Dotted(l.router),
+                    Dotted(l.dns),
                     l.lease_s
                 );
             }
@@ -71,6 +75,23 @@ fn apply(
                 blob.write_lease(None);
                 rt::println!("dhcpc: lease lost");
             }
+        }
+    }
+}
+
+/// The next datagram, read into `buf` (nothing is allocated), waiting until `deadline`.
+fn recv_into(udp: &Udp, buf: &mut [u8], deadline: u64) -> Result<usize, NetError> {
+    loop {
+        match udp.try_recv_into(buf, false) {
+            Err(NetError::WouldBlock) => {
+                let (object, mask) = udp.recv_wait();
+                match sys::object_wait(object, mask, deadline).status {
+                    0 => {}
+                    _ => return Err(NetError::TimedOut),
+                }
+            }
+            Ok(r) => return Ok(r.len.min(buf.len())),
+            Err(e) => return Err(e),
         }
     }
 }
@@ -137,7 +158,7 @@ pub fn app_main() -> i32 {
                 t1_s: l.t1_s,
                 t2_s: l.t2_s,
             };
-            rt::println!("dhcpc: resuming a lease for {}", dotted(l.addr));
+            rt::println!("dhcpc: resuming a lease for {}", Dotted(l.addr));
             client.resume(lease, l.acquired_ns, now_ns(), &mut acts);
         }
         None => {
@@ -152,14 +173,16 @@ pub fn app_main() -> i32 {
         &blob,
         acquired_ns,
     );
+    // (start-up: the datagrams are read into one buffer, so a heap with no room later loses nothing)
+    let mut rx = [0u8; proto::net::limits::UDP_MAX];
     loop {
         let now_t = sys::clock_get();
         let deadline = client
             .next_deadline()
             .map_or(now_t + 1000, |ns| ns.div_ceil(1_000_000).max(now_t));
-        match udp.recv(deadline.min(now_t + 1000)) {
-            Ok(d) => {
-                client.on_packet(&d.payload, now_ns(), &mut acts);
+        match recv_into(&udp, &mut rx, deadline.min(now_t + 1000)) {
+            Ok(len) => {
+                client.on_packet(&rx[..len], now_ns(), &mut acts);
                 if acts.iter().any(|a| matches!(a, Action::Configure(_))) {
                     acquired_ns = now_ns();
                 }

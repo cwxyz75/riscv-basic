@@ -263,6 +263,18 @@ pub fn socket_kind_ok(shutdown: u64) -> bool {
     shutdown & abi::info::socket_shutdown::RIGHTS == 0
 }
 
+/// The heap one connection's place in [`Parked`] takes: the room `Parked::fit` keeps for it in both indexes. The stack keeps it from the moment it admits
+/// the connection, queued on a listener or not, so it is part of what the connection's record is charged (FA13).
+pub const PARKED_BYTES_PER_CONN: usize = fit_entry_bytes(core::mem::size_of::<(u32, u64)>())
+    + fit_entry_bytes(core::mem::size_of::<(u64, u32)>());
+
+/// The share one entry of `entry` bytes has of the room `FMap::fit_for` keeps: `svc::fmap_entry_bytes`, and the slot the list of chunks and the list
+/// of spares may each have grown to beyond what they need (they double).
+pub const fn fit_entry_bytes(entry: usize) -> usize {
+    let per_chunk = falloc::fmap::chunk_block_bytes(entry) + 2 * falloc::fmap::OUTER_SLOT_BYTES;
+    per_chunk.div_ceil(falloc::fmap::CHUNK_SHARE)
+}
+
 /// The buffer wants a pool had no room for, each with what it costs: `cheapest` is the one to try first, and when it does not fit nothing
 /// dearer does, so no want waits behind one it could pass. Every operation is one or two map steps.
 #[derive(Default, Debug)]

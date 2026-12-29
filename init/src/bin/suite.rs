@@ -79705,6 +79705,10 @@ pub fn app_main() -> i32 {
         ),
         ("net_httpd_for_the_host", net_tests::net_httpd_for_the_host),
         (
+            "netd_out_of_memory_refuses_and_lives",
+            net_tests::netd_out_of_memory_refuses_and_lives,
+        ),
+        (
             "consoled_holds_a_stalled_clients_lines_until_it_reads",
             consoled_holds_a_stalled_clients_lines_until_it_reads,
         ),
@@ -81502,6 +81506,10 @@ pub fn app_main() -> i32 {
             continue;
         }
         if !in_slice(name) {
+            continue;
+        }
+        // (one test alone, for a negative control: `scripts/one_boot_test.sh` builds with this set)
+        if option_env!("OS_SUITE_ONLY").is_some_and(|only| only != *name) {
             continue;
         }
         if (shard == 1

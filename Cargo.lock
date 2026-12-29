@@ -408,6 +408,9 @@ dependencies = [
 [[package]]
 name = "http1"
 version = "0.1.0"
+dependencies = [
+ "falloc",
+]
 
 [[package]]
 name = "init"

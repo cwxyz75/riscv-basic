@@ -7,6 +7,12 @@ description = "OS track: the system's daemons (init, sessiond, registryd, launch
 # FA2: only what the daemons use. `scripts/alloc_check.py` computes this package's closure from the manifests and `Cargo.lock` and refuses a crate that
 # links `alloc` (unless `docs/reference/ALLOC-ALLOW.md` lists it as not yet converted) and a third-party crate that file does not whitelist.
 # `kcore` is not here (FA3): a daemon that needs the loaders' or the tree's code takes it from `kshared`.
+[features]
+# FA13's negative control (`make os-netd-oom-neg`, TEST-TOOLS.md): netd refuses every allocation between two datagrams of its out-of-memory test, and the
+# mutant beside it aborts on the refusal of a reservation. Never in a shipped image.
+fault-alloc-refuse-every = ["rt/fault-alloc-refuse-every"]
+fault-netd-abort-on-refusal = []
+
 [dependencies]
 abi = { path = "../abi" }
 proto = { path = "../proto" }

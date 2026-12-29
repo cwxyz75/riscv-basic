@@ -52,8 +52,8 @@ A crate a workspace manifest in the closure asks for directly carries `[direct: 
 - `subtle 2.6.1` — no alloc; under the hashes
 - `cfg-if 1.0.5` — no alloc (a macro); under the hashes
 - `cpufeatures 0.2.17` — no alloc; under the hashes. It reads CPU features on x86 and AArch64 only: nothing on the RISC-V user target
-- `libc 0.2.191` — not linked on the user target: `cpufeatures` asks for it on other targets, and `Cargo.lock` lists it
-- `version_check 0.9.5` — a build script's crate of `generic-array` and `typenum`: nothing of it is in a program
+- `libc 0.2.191` — no alloc: not linked on the user target, `cpufeatures` asks for it on other targets, and `Cargo.lock` lists it
+- `version_check 0.9.5` — no alloc in any program: a build script's crate of `generic-array` and `typenum`: nothing of it is in a program
 
 ## Not yet converted
 
@@ -63,9 +63,6 @@ because it left the closure, FA3; `kshared` is alloc-free). A row comes off in t
 - crate `doofs` — FA7
 - crate `fsfmt` — FA7
 - daemon `fsd` — FA7
-- daemon `netd` — FA13
-- daemon `netdrv` — FA13
-- daemon `dhcpc` — FA13
 
 ## or_abort sites
 
@@ -86,8 +83,8 @@ the word `or_abort` in its files (comments and strings left out). A daemon's cou
 | launcher | 0 |
 | memd | 0 |
 | memfsd | 4 |
-| netd | 0 |
-| netdrv | 0 |
+| netd | 5 |
+| netdrv | 2 |
 | netsup | 6 |
 | procd | 1 |
 | registryd | 2 |
@@ -95,6 +92,8 @@ the word `or_abort` in its files (comments and strings left out). A daemon's cou
 | sessiond | 6 |
 | unixd | 0 |
 | volmgr | 16 |
+
+The network daemons' sites (FA13): `netd` (5): the buffers built at start-up (the piece buffer, the reply buffer, the datagram buffer, the ARP rows), and the one site of the negative control `fault-netd-abort-on-refusal`, which no shipped build compiles (`reservation`). `netdrv` (2): the free descriptors and the queues of slots that wait, made once at start-up.
 
 The supervisors' sites (FA9), and why each may abort (all before the daemon serves or waits for anyone):
 

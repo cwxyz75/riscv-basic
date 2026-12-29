@@ -21,7 +21,6 @@ pub mod closing;
 pub mod conns;
 pub mod directory;
 pub mod pipeline;
-pub mod room;
 pub mod waitq;
 
 pub use accounts::{
@@ -30,9 +29,6 @@ pub use accounts::{
 pub use closing::Closing;
 pub use conns::{conn_bytes, fmap_entry_bytes, ConnTable, Held};
 pub use directory::{Directory, Gone, Lookup, Pass, Pending, Route, Sent, View};
-#[allow(deprecated)]
-pub use room::{tree_ask, Always, Budget, Room};
-
 /// Why the runtime refused something. Never a client's fault to retry blindly: it is a policy answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refuse {
