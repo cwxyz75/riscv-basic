@@ -235,6 +235,8 @@ pub struct MemBackend {
     /// The model of the lenders (STR17): per node, the connections counted at its read and its write lender, the lenders made and closed (a lender is made when its
     /// count rises from 0 and closed when it falls to 0), and the handles that were answered.
     pub lent: BTreeMap<u32, [u32; 2]>,
+    /// What `conn_added` answers, instead of holding the node.
+    pub hold_refusal: Option<i32>,
     pub lenders_made: u32,
     pub lenders_closed: u32,
     /// Refuse an `open_data` that would make a new lender with this status (the server's job at its limit).
@@ -269,6 +271,7 @@ impl MemBackend {
             closed_conns: 0,
             streams: false,
             stream_refusal: None,
+            hold_refusal: None,
             stream_log: Vec::new(),
             lent: BTreeMap::new(),
             lenders_made: 0,
@@ -369,6 +372,9 @@ impl Backend for MemBackend {
     }
 
     fn conn_added(&mut self, node: u32) -> Result<(), i32> {
+        if let Some(st) = self.hold_refusal {
+            return Err(st);
+        }
         self.fs.retain(node).map_err(|e| err_status(e, 0))
     }
 

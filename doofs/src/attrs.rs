@@ -599,6 +599,14 @@ impl<D: Device> Fs<D> {
                             return Ok(false);
                         }
                         Walk::Outside => {}
+                        // a hit whose path is longer than a reply ends the page before it, and is an error at the head of one
+                        Walk::TooLong => {
+                            if hits == 0 {
+                                return Err(FsError::Fs(Error::TooBig));
+                            }
+                            more = true;
+                            return Ok(false);
+                        }
                         Walk::Below(at) => {
                             if hits == max || !sink.hit(id, &cur[..len], &path[at..]) {
                                 more = true;
@@ -649,6 +657,7 @@ impl Walker {
         let mut start = path.len();
         let mut at = id;
         let mut steps = 0u64;
+        let mut over = false;
         while at != self.below {
             steps += 1;
             if steps > self.bound.saturating_add(1) {
@@ -666,16 +675,22 @@ impl Walker {
             let Some(name) = Tree::get_at(pool, self.root, &k_id(K_NAMEOF, at))? else {
                 return Ok(Walk::Outside);
             };
+            // (a name that does not fit: the climb goes on, since only a node below the directory has a path to be too long)
             let slash = usize::from(start != path.len());
-            let from = start
-                .checked_sub(name.len() + slash)
-                .ok_or(FsError::Fs(Error::TooBig))?;
-            path[from..from + name.len()].copy_from_slice(&name);
-            if slash != 0 {
-                path[from + name.len()] = b'/';
+            match start.checked_sub(name.len() + slash) {
+                Some(from) if !over => {
+                    path[from..from + name.len()].copy_from_slice(&name);
+                    if slash != 0 {
+                        path[from + name.len()] = b'/';
+                    }
+                    start = from;
+                }
+                _ => over = true,
             }
-            start = from;
             at = n.parent;
+        }
+        if over {
+            return Ok(Walk::TooLong);
         }
         if start == path.len() {
             return Ok(Walk::Outside);
@@ -702,6 +717,8 @@ enum Walk {
     Outside,
     /// The call's budget ran out before the walk did.
     OutOfBudget,
+    /// It is below, and its path does not fit the buffer.
+    TooLong,
 }
 
 /// The value of an index definition: the type and the 32-bit number.

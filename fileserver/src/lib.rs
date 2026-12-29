@@ -646,18 +646,30 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         is_dir: bool,
         ext: B::Ext,
     ) -> Result<u64, Refuse> {
+        self.try_conn(account, ch, node, rights, is_dir, ext)
+            .map_err(|st| match st {
+                st if st == no_memory() => Refuse::NoMemory,
+                status::QUOTA => Refuse::Quota,
+                _ => Refuse::Invalid,
+            })
+    }
+
+    /// [`Server::add_conn`], refused with the status a reply would carry.
+    fn try_conn(
+        &mut self,
+        account: AccountId,
+        ch: u64,
+        node: B::Node,
+        rights: u32,
+        is_dir: bool,
+        ext: B::Ext,
+    ) -> Result<u64, i32> {
         // (a connection made is not made again)
         if self.backend.before_reply() == Outcome::Suspend {
-            return Err(Refuse::Invalid);
+            return Err(status::BAD_REQUEST);
         }
         // (held first: a connection that is made has its node)
-        if let Err(st) = self.backend.conn_added(node) {
-            return Err(if st == no_memory() {
-                Refuse::NoMemory
-            } else {
-                Refuse::Invalid
-            });
-        }
+        self.backend.conn_added(node)?;
         self.next_lid += 1;
         let added = self.link.try_add_conn(
             ch,
@@ -673,10 +685,15 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 lent: Lent::None,
             },
         );
-        if added.is_err() {
+        added.map_err(|e| {
             self.backend.conn_unadded(node);
-        }
-        added
+            match e {
+                Refuse::NoMemory => no_memory(),
+                Refuse::Quota => status::QUOTA,
+                // not something the port can watch (an event or a VMO passed as the "endpoint")
+                _ => status::BAD_REQUEST,
+            }
+        })
     }
 
     /// `add_conn` for a connection counted at `lent` (an open that `open_data` answered): the connection keeps it for `conn_closed`.
@@ -690,8 +707,8 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         is_dir: bool,
         ext: B::Ext,
         lent: Lent,
-    ) -> Result<u64, Refuse> {
-        let key = self.add_conn(account, ch, node, rights, is_dir, ext)?;
+    ) -> Result<u64, i32> {
+        let key = self.try_conn(account, ch, node, rights, is_dir, ext)?;
         if let Some(c) = self.link.conn_mut(key) {
             c.lent = lent;
         }
@@ -946,6 +963,14 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
     /// A reply buffer with its header's room made (to be filled in by `finish`).
     fn reply_buf() -> Result<FVec<u8>, i32> {
         let mut out = FVec::new();
+        out.try_resize(file::REPLY_HEADER, 0).map_err(nm)?;
+        Ok(out)
+    }
+
+    /// [`Server::reply_buf`] with the room for a whole page had before the listing starts: nothing is found that cannot be said.
+    fn page_buf(page: usize) -> Result<FVec<u8>, i32> {
+        let mut out = FVec::new();
+        out.try_reserve(file::REPLY_HEADER + page).map_err(nm)?;
         out.try_resize(file::REPLY_HEADER, 0).map_err(nm)?;
         Ok(out)
     }
@@ -1560,7 +1585,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                     return refuse(self, no_memory());
                 }
                 // (the owner keeps the file connection's right to read and to write: what it may lock)
-                match self.add_conn(
+                match self.try_conn(
                     account,
                     ep,
                     node,
@@ -1585,13 +1610,8 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                         }
                         self.send(rq, txid, 0, 0, &[], None);
                     }
-                    Err(e) => {
+                    Err(st) => {
                         self.backend.drop_ext(ext);
-                        let st = match e {
-                            Refuse::NoMemory => no_memory(),
-                            Refuse::Quota => status::QUOTA,
-                            _ => status::BAD_REQUEST,
-                        };
                         refuse(self, st);
                     }
                 }
@@ -1809,7 +1829,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         // (a page is at most this many entries: what is gathered at once)
         const PAGE_ENTRIES: usize = 128;
         let max = file::REPLY_HEADER + file::dir_page(b);
-        let mut out = match Self::reply_buf() {
+        let mut out = match Self::page_buf(file::dir_page(b)) {
             Ok(o) => o,
             Err(e) => return self.fail(rq, txid, e),
         };
@@ -1850,7 +1870,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
 
     /// `ATTR_LIST`: the names after the cookie that fit one reply; `a` says whether more remain.
     fn attr_list(&mut self, rq: Req, txid: u32, node: B::Node, after: &[u8]) {
-        let mut out = match Self::reply_buf() {
+        let mut out = match Self::page_buf(file::MAX_IO) {
             Ok(o) => o,
             Err(e) => return self.fail(rq, txid, e),
         };
@@ -1881,7 +1901,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
 
     /// `QUERY`: the backend searches and fills the reply as it goes.
     fn query(&mut self, rq: Req, txid: u32, node: B::Node, q: &file::Query<'_>) {
-        let out = match Self::reply_buf() {
+        let out = match Self::page_buf(file::MAX_IO) {
             Ok(o) => o,
             Err(e) => return self.fail(rq, txid, e),
         };
@@ -2061,17 +2081,12 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         }
         let key = match self.add_conn_lent(account, endpoint, target, want, is_dir, ext, lent) {
             Ok(key) => key,
-            Err(e) => {
+            Err(st) => {
                 if let Some(h) = stream {
                     self.link.close_handle(h);
                 }
                 self.backend.unlend(target, lent);
-                return Err(match e {
-                    Refuse::NoMemory => self.undo(made, no_memory()),
-                    Refuse::Quota => self.undo(made, status::QUOTA),
-                    // not something the port can watch (an event or a VMO passed as the "endpoint")
-                    _ => self.undo(made, status::BAD_REQUEST),
-                });
+                return Err(self.undo(made, st));
             }
         };
         if kind == Kind::Socket {

@@ -55,6 +55,7 @@ use core::ops::Bound;
 use doofs::bcache::{CachedDevice, Disk, Sink, Suspended, Wait};
 use doofs::cache::{Cache, Cleaned, DirtyList, OpError, PagerError, Pages, PAGE};
 use doofs::grants::{Answer, Grants, RoomError, Step, Why};
+use doofs::unmade::Unmade;
 use doofs::{AttrType, Fs, FsError, HitSink, NodeId, Term, ROOT};
 use falloc::{try_format, FMap, FSet, FString, FVec, NoMemory, OrAbort};
 use fileserver::Backend as FileBackend;
@@ -446,10 +447,8 @@ struct Volume {
     /// Nodes let go whose freeing was refused for memory (FA7): tried again at the next request and at the next turn of the loop. It has room for every
     /// hold, had when the hold is taken, so that letting go needs none.
     unfreed: FVec<NodeId>,
-    /// Files an open made and then refused, whose unlink was refused for memory: `(directory, name, node)`, tried again as `unfreed` is. The name's copy
-    /// is made before the file is (`made_name`).
-    unmade: FVec<(NodeId, FVec<u8>, NodeId)>,
-    made_name: FVec<u8>,
+    /// Files an open made and then refused, whose unlink was refused for memory: tried again as `unfreed` is, and before a request is handed one.
+    unmade: Unmade,
     /// Where a query builds each hit's path (a reply's size, had at startup).
     query_path: FVec<u8>,
     next_wall_sync: u64,
@@ -710,7 +709,13 @@ impl Volume {
             let parked =
                 self.suspended
                     .push(self.fs.device_mut(), wait, Work::Page { node, page, count });
-            debug_assert!(parked.is_ok(), "the place was made before the attempt");
+            // (the place was made before the attempt; were there none, the page is served where it stands, never dropped)
+            if parked.is_err() {
+                self.fs.device_mut().begin(fileserver::NEVER_MISS);
+                self.cache
+                    .serve_run(&mut self.kernel, &mut self.fs, node, page, count);
+                let _ = self.fs.device_mut().end(fileserver::NEVER_MISS);
+            }
         }
     }
 
@@ -754,18 +759,7 @@ impl Volume {
             self.unfreed.pop();
             self.changed();
         }
-        while let Some((dir, name, node)) = self.unmade.last() {
-            let (dir, node) = (*dir, *node);
-            // (only while the name is still the file the open made)
-            let r = match self.fs.lookup(dir, name) {
-                Ok(id) if id == node => self.fs.unlink(dir, name),
-                Ok(_) => Ok(()),
-                Err(e) => Err(e),
-            };
-            if r == short {
-                return;
-            }
-            self.unmade.pop();
+        if self.unmade.retry(&mut self.fs) {
             self.changed();
         }
     }
@@ -1448,7 +1442,10 @@ impl FileBackend for Volume {
     }
 
     fn lookup(&mut self, dir: NodeId, name: &[u8]) -> Result<NodeId, i32> {
-        self.fs.lookup(dir, name).map_err(|e| fstat(e, name.len()))
+        self.unmade
+            .admit(&mut self.fs, dir, name)
+            .and_then(|()| self.fs.lookup(dir, name))
+            .map_err(|e| fstat(e, name.len()))
     }
 
     fn walk(&mut self, root: NodeId, comps: &[&[u8]]) -> Result<NodeId, i32> {
@@ -1462,17 +1459,13 @@ impl FileBackend for Volume {
 
     fn create_file(&mut self, dir: NodeId, name: &[u8]) -> Result<NodeId, i32> {
         // (what taking the file back would need, before it is made)
-        self.unmade.try_reserve(1).map_err(no_memory)?;
-        self.made_name = FVec::try_from_slice(name).map_err(no_memory)?;
+        self.unmade.prepare(name).map_err(no_memory)?;
         self.after_writeback(|s| s.fs.create_file(dir, name), name.len())
     }
 
     fn uncreate(&mut self, dir: NodeId, name: &[u8], node: NodeId) {
         if self.unlink(dir, name) == Err(Status::NoMemory.code()) {
-            let name = core::mem::take(&mut self.made_name);
-            // (into the room made at the create)
-            let listed = self.unmade.try_push((dir, name, node));
-            debug_assert!(listed.is_ok());
+            self.unmade.keep(dir, node);
         }
     }
 
@@ -2011,8 +2004,7 @@ pub fn app_main() -> i32 {
         next_room: 0,
         holds: 0,
         unfreed: FVec::new(),
-        unmade: FVec::new(),
-        made_name: FVec::new(),
+        unmade: Unmade::new(),
         query_path: FVec::new(),
         next_wall_sync: 0,
         memd: None,

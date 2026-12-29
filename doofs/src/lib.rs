@@ -39,6 +39,7 @@ pub mod bcache;
 pub mod cache;
 pub mod fsck;
 pub mod grants;
+pub mod unmade;
 
 pub type NodeId = u64;
 pub const ROOT: NodeId = 0;
