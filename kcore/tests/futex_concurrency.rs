@@ -308,7 +308,9 @@ fn shuttle_prepare_first_never_loses_a_wake() {
 fn shuttle_look_then_prepare_loses_a_wake() {
     // (a wake that runs between the look and the prepare is many steps now that a sleeper is nodes and not a locked list: random scheduling meets it too rarely, and
     // PCT, which puts a few changes of thread at random places in a long run of steps, does)
-    shuttle::check_pct(|| prepared_waiter_is_never_left_blocked(false), 3000, 3);
+    // (about 1 schedule in 400 loses the wake, fewer in the first ones of a search: 3,000 schedules missed it in 1 to 2 runs in 100, so it searches 50,000; a run that
+    // finds it stops there)
+    shuttle::check_pct(|| prepared_waiter_is_never_left_blocked(false), 50_000, 3);
 }
 #[cfg(shuttle)]
 #[test]
