@@ -13,6 +13,7 @@ mod netblob;
 use core::fmt;
 use dhcp::{Action, Actions, Client, Lease};
 use proto::startup::Role;
+use rt::abi::status::Status;
 use rt::fs::Fs;
 use rt::net::{Net, NetError, Udp};
 use rt::startup;
@@ -85,9 +86,11 @@ fn recv_into(udp: &Udp, buf: &mut [u8], deadline: u64) -> Result<usize, NetError
         match udp.try_recv_into(buf, false) {
             Err(NetError::WouldBlock) => {
                 let (object, mask) = udp.recv_wait();
-                match sys::object_wait(object, mask, deadline).status {
-                    0 => {}
-                    _ => return Err(NetError::TimedOut),
+                let w = sys::object_wait(object, mask, deadline);
+                match w.status() {
+                    Some(Status::Ok) => {}
+                    Some(Status::TimedOut) => return Err(NetError::TimedOut),
+                    _ => return Err(NetError::Sys(w.status as i32)),
                 }
             }
             Ok(r) => return Ok(r.len.min(buf.len())),

@@ -2020,8 +2020,17 @@ pub fn netd_out_of_memory_refuses_and_lives() -> Outcome {
         let mut net = f.connect(b"net")?;
         // what is there before the memory runs short: a stream, a connection queued on its listener, two datagram endpoints
         let (mut c, mut s, l) = pair(&mut net, 7300)?;
+        // (on a listener of its own: an accept queue is served oldest first, and the loop below accepts from `l`)
+        let lq = net
+            .listen_stream(7303, 4, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
         let mut queued = net
-            .connect_stream(ME, 7300, 0, 0, 0, t(5000))
+            .connect_stream(ME, 7303, 0, 0, 0, t(5000))
+            .map_err(|_| msg_at(line!()))?;
+        // and what is closed while memory is short: a stream with bytes still to go out, a listener, an endpoint
+        let (c_spare, s_spare, l_spare) = pair(&mut net, 7304)?;
+        let e_spare = net
+            .open_udp(7305, 0, t(3000))
             .map_err(|_| msg_at(line!()))?;
         let a = net
             .open_udp(7301, 0, t(3000))
@@ -2048,10 +2057,27 @@ pub fn netd_out_of_memory_refuses_and_lives() -> Outcome {
         let mut listeners = Vec::new();
         let mut endpoints = Vec::new();
         let mut refused = Vec::new();
+        // (clients whose other end netd dropped for memory: a refusal at the last ACK of the handshake is a dropped segment, which no status
+        // says; the client's side stands, and nothing comes to be accepted)
+        let mut unanswered = Vec::new();
+        let dropped = |cfg: &rt::net::Net| -> Result<u64, Detail> {
+            let stats = cfg.stats(t(3000)).map_err(|_| msg_at(line!()))?;
+            Ok(counter(&stats, "tcp_no_memory"))
+        };
+        let mut seen = dropped(&cfg)?;
         for i in 0..1000u16 {
             match net.connect_stream(ME, 7300, 0, 0, 0, t(5000)) {
-                Ok(x) => match l.accept(t(5000)) {
+                Ok(x) => match l.accept(t(1000)) {
                     Ok(y) => streams.push((x, y)),
+                    Err(NetError::TimedOut) => {
+                        let now = dropped(&cfg)?;
+                        ensure!(
+                            now > seen,
+                            "a connection not accepted was dropped for memory"
+                        );
+                        seen = now;
+                        unanswered.push(x);
+                    }
                     Err(e) => refused.push(e),
                 },
                 Err(e) => refused.push(e),
@@ -2072,6 +2098,12 @@ pub fn netd_out_of_memory_refuses_and_lives() -> Outcome {
         for e in &refused {
             ensure_eq!(*e, NO_MEMORY, "a refusal for memory");
         }
+        // closes while memory is short: the stream drains, the listener and the endpoint go
+        let _ = c_spare.try_write(&[0xa5u8; 4096]);
+        drop(c_spare);
+        drop(s_spare);
+        drop(l_spare);
+        drop(e_spare);
         // it lives: what it has still works
         let carries = |c: &mut rt::net::Stream, s: &mut rt::net::Stream| -> Outcome {
             let mut got = [0u8; 3000];
@@ -2094,7 +2126,7 @@ pub fn netd_out_of_memory_refuses_and_lives() -> Outcome {
         c.query(false).map_err(|_| msg_at(line!()))?;
         ensure!(net.info(t(3000)).is_ok(), "Info answers");
         // the queued connection: served, or refused for memory and still queued
-        let early = match l.accept(t(5000)) {
+        let early = match lq.accept(t(5000)) {
             Ok(x) => Some(x),
             Err(e) => {
                 ensure_eq!(e, NO_MEMORY, "an Accept refused for memory");
@@ -2103,6 +2135,7 @@ pub fn netd_out_of_memory_refuses_and_lives() -> Outcome {
         };
         // everything comes back
         drop(streams);
+        drop(unanswered);
         drop(listeners);
         drop(endpoints);
         switch(b"##allow-alloc")?;
@@ -2110,7 +2143,7 @@ pub fn netd_out_of_memory_refuses_and_lives() -> Outcome {
         let served = loop {
             match early.is_some() {
                 true => break None,
-                false => match l.accept(t(2000)) {
+                false => match lq.accept(t(2000)) {
                     Ok(x) => break Some(x),
                     Err(e) => ensure!(sys::clock_get() < until, "the queued connection: {e:?}"),
                 },

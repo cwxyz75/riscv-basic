@@ -81508,7 +81508,7 @@ pub fn app_main() -> i32 {
         if !in_slice(name) {
             continue;
         }
-        // (one test alone, for a negative control: `scripts/one_boot_test.sh` builds with this set)
+        // (one test alone, for a negative control: `scripts/netd_oom_boot.sh` builds with this set)
         if option_env!("OS_SUITE_ONLY").is_some_and(|only| only != *name) {
             continue;
         }
