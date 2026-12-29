@@ -62219,16 +62219,18 @@ extern "C" fn cd_server(_: usize) -> ! {
                 link: true,
                 configured: true,
             };
-            let body = proto::net::encode_info(&info);
-            let reply = proto::net::encode_reply(txid, 0, &body);
-            sys::channel_reply(
-                b,
-                r.a3 as u64,
-                reply.as_ptr(),
-                reply.len(),
-                core::ptr::null(),
-                0,
-            );
+            let reply = proto::net::encode_info(&info)
+                .and_then(|body| proto::net::encode_reply(txid, 0, &body));
+            if let Ok(reply) = reply {
+                sys::channel_reply(
+                    b,
+                    r.a3 as u64,
+                    reply.as_ptr(),
+                    reply.len(),
+                    core::ptr::null(),
+                    0,
+                );
+            }
         } else {
             sys::channel_reply(b, r.a3 as u64, req.as_ptr(), 4, core::ptr::null(), 0);
         }

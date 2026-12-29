@@ -1,18 +1,16 @@
 //! What the stack's listeners' connections cost, and who pays (NLIM3, NET7, NET13): the decisions `netd` makes when the core asks its
 //! owner to admit a connection's record at a SYN and its buffers at the handshake's last ACK, and when the core says the bytes were
 //! admitted, the connection was accepted by a stream, or it was released. Pure functions and a table over `svc::Accounts` and the pool's
-//! [`Pressure`], so that every charge and every refund is tested on the host; `netd` only supplies the heap's answer.
-
-// (`alloc` is named in this module only: FA10 and FA8 convert it, and the crate root no longer declares it)
-extern crate alloc;
+//! [`Pressure`], so that every charge and every refund is tested on the host; `netd` only supplies the heap's answer. The tables are on `falloc`
+//! (FA10): a refused allocation changes nothing.
 
 use crate::net::Pressure;
-use alloc::collections::BTreeMap;
+use falloc::{FMap, NoMemory, Reserved};
 use svc::{AccountId, Accounts};
 
 /// Charge `bytes` to `account` for a listener's connection: a record (`buffers` false) whatever the pool's pressure, buffers only when the
 /// pool is not under pressure and the heap has room (`room`). A refusal changes nothing.
-pub fn admit(
+fn admit(
     accounts: &mut Accounts,
     pressure: &mut Pressure,
     account: AccountId,
@@ -46,9 +44,14 @@ pub struct Charge {
 }
 
 /// The charges of the connections the core has admitted, by connection id.
+///
+/// **No allocation can fail between a charge and its row** (FA10): the core admits bytes first and says which connection they are for later
+/// (its `Admitted` event), so [`Ledger::admit`] keeps room for every admission still to be recorded before it charges anything.
 #[derive(Default)]
 pub struct Ledger {
-    charged: BTreeMap<u32, Charge>,
+    charged: FMap<u32, Charge>,
+    /// Admissions charged and not yet recorded ([`Ledger::admitted`]) or given back ([`Ledger::refund`]).
+    owed: usize,
 }
 
 impl Ledger {
@@ -64,8 +67,20 @@ impl Ledger {
         self.charged.get_mut(&conn)
     }
 
-    pub fn insert(&mut self, conn: u32, c: Charge) {
-        self.charged.insert(conn, c);
+    /// The rows, by connection id.
+    pub fn iter(&self) -> impl Iterator<Item = (u32, &Charge)> {
+        self.charged.iter().map(|(&i, c)| (i, c))
+    }
+
+    /// Keep room for one row more than the admissions still owed theirs: a following [`Ledger::insert`] cannot fail. `NoMemory` changes nothing.
+    pub fn reserve(&mut self) -> Result<(), NoMemory> {
+        self.charged.reserve(self.owed + 1)
+    }
+
+    /// The row of a connection the owner made itself (an active open). `NoMemory` changes nothing.
+    pub fn insert(&mut self, conn: u32, c: Charge) -> Result<(), NoMemory> {
+        self.reserve()?;
+        self.charged.insert_reserved(conn, c).map(drop)
     }
 
     pub fn len(&self) -> usize {
@@ -76,20 +91,55 @@ impl Ledger {
         self.charged.is_empty()
     }
 
+    /// The core asks to admit `bytes` for a connection of the listener whose account is `account`: room for its row first, then [`admit`]. A
+    /// refusal (no memory for the row, or what [`admit`] refuses) changes nothing. A `true` is followed by one [`Ledger::admitted`] or one
+    /// [`Ledger::refund`].
+    pub fn admit(
+        &mut self,
+        accounts: &mut Accounts,
+        pressure: &mut Pressure,
+        account: AccountId,
+        bytes: u64,
+        buffers: bool,
+        room: bool,
+    ) -> bool {
+        if self.reserve().is_err() || !admit(accounts, pressure, account, bytes, buffers, room) {
+            return false;
+        }
+        self.owed += 1;
+        true
+    }
+
+    /// The core gives back `bytes` it was just admitted (it could not make the connection): [`release`].
+    pub fn refund(
+        &mut self,
+        accounts: &mut Accounts,
+        pressure: &mut Pressure,
+        account: AccountId,
+        bytes: u64,
+    ) {
+        release(accounts, pressure, account, bytes);
+        self.owed = self.owed.saturating_sub(1);
+    }
+
     /// The core admitted `bytes` for a connection of the listener whose account is `account`: its record first (held over), then its buffers.
+    /// Never allocates: [`Ledger::admit`] kept the room.
     pub fn admitted(&mut self, conn: u32, account: AccountId, bytes: u64) {
+        self.owed = self.owed.saturating_sub(1);
         match self.charged.get_mut(&conn) {
             Some(c) => c.buffers += bytes,
-            None => {
-                self.charged.insert(
+            None => self
+                .charged
+                .insert_reserved(
                     conn,
                     Charge {
                         account,
                         buffers: 0,
                         held_over: bytes,
                     },
-                );
-            }
+                )
+                .map(drop)
+                .reserved(),
         }
     }
 

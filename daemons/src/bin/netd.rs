@@ -29,6 +29,7 @@ mod netshm;
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
+use falloc::{FVec, NoMemory, Reserved};
 use netcore::{AcceptBit, BitAction};
 use netcore::{
     Admission, Admit, Config, ConnId, Core as Net, Device, EpId, Event, FailReason, ListenerId,
@@ -146,13 +147,14 @@ const POOL_HELD_BYTES: u32 = 256 * 1024;
 const CONN_BYTES: u64 = {
     use core::mem::size_of;
     let own = pn::btree_slot_bytes(size_of::<ConnId>() + size_of::<u64>()) // streams
-        + pn::btree_slot_bytes(size_of::<ConnId>() + size_of::<Charge>()) // charged
+        + svc::fmap_entry_bytes(size_of::<(ConnId, Charge)>()) // charged
         + pn::btree_slot_bytes(size_of::<ConnId>() + size_of::<Draining>()) // draining
         + 2 * pn::btree_slot_bytes(size_of::<u64>() + size_of::<ConnId>()) // drain_keys, drain_due
         + pn::btree_slot_bytes(size_of::<u32>() + size_of::<u64>()) // accepts
         + pn::btree_slot_bytes(size_of::<u64>() + size_of::<u64>()) // queued
         + size_of::<u64>() // ready
-        + pn::btree_slot_bytes(size_of::<ConnId>()); // parked
+        + svc::fmap_entry_bytes(size_of::<(ConnId, u64)>()) // parked, by id
+        + svc::fmap_entry_bytes(size_of::<(u64, ConnId)>()); // parked, by cost
     pn::round_charge(
         size_of::<StreamState>()
             + netcore::tcp_record_bytes()
@@ -267,6 +269,7 @@ fn sock_key(key: u64, which: u64) -> u64 {
 struct Gate<'a> {
     core: &'a mut Core<Conn>,
     listeners: &'a BTreeMap<ListenerId, u64>,
+    charged: &'a mut Ledger,
     pressure: &'a mut Pressure,
 }
 
@@ -280,7 +283,8 @@ impl Admission for Gate<'_> {
         };
         let account = *account;
         let room = what != Admit::Buffers || svc::Room::room(&mut service::HeapRoom, bytes);
-        ledger::admit(
+        // (the ledger keeps room for the row first: the `Admitted` event records it without allocating)
+        self.charged.admit(
             self.core.accounts(),
             self.pressure,
             account,
@@ -296,7 +300,8 @@ impl Admission for Gate<'_> {
         };
         if let Some(Conn::TcpListener { account, .. }) = self.core.conn(key) {
             let account = *account;
-            ledger::release(self.core.accounts(), self.pressure, account, bytes as u64);
+            self.charged
+                .refund(self.core.accounts(), self.pressure, account, bytes as u64);
         }
     }
 }
@@ -330,6 +335,7 @@ macro_rules! gate {
         Gate {
             core: &mut $d.core,
             listeners: &$d.listeners,
+            charged: &mut $d.charged,
             pressure: &mut $d.pressure,
         }
     };
@@ -769,9 +775,9 @@ impl Netd {
                     detail,
                 } => {
                     if let Some(&key) = self.eps.get(&ep) {
-                        let _ = self
-                            .core
-                            .send_datagram(key, &pn::encode_notice(code, cookie, detail));
+                        if let Ok(n) = pn::encode_notice(code, cookie, detail) {
+                            let _ = self.core.send_datagram(key, &n);
+                        }
                     }
                 }
             }
@@ -779,7 +785,7 @@ impl Netd {
     }
 
     /// One datagram to an endpoint's channel: if the client has no room it is dropped and counted, never waited for.
-    fn deliver(&mut self, ep: EpId, encode: impl FnOnce(u32) -> Vec<u8>) {
+    fn deliver(&mut self, ep: EpId, encode: impl FnOnce(u32) -> Result<FVec<u8>, NoMemory>) {
         let Some(&key) = self.eps.get(&ep) else {
             return;
         };
@@ -787,8 +793,12 @@ impl Netd {
             Some(Conn::Endpoint { dropped, .. }) => *dropped,
             _ => return,
         };
-        let bytes = encode(dropped);
-        match self.core.send_datagram(key, &bytes) {
+        // (no memory for the message is a datagram dropped, counted as one the client had no room for)
+        let sent = match encode(dropped) {
+            Ok(bytes) => self.core.send_datagram(key, &bytes),
+            Err(NoMemory) => Sent::Held,
+        };
+        match sent {
             Sent::Sent => {
                 if let Some(Conn::Endpoint { dropped, .. }) = self.core.conn_mut(key) {
                     *dropped = 0;
@@ -805,15 +815,37 @@ impl Netd {
 
     // ---- clients ----
 
+    /// The reply, or the header alone with `NO_MEMORY`; if not even that can be made the connection ends.
     fn reply(&mut self, rq: Req, txid: u32, status: i32, body: &[u8]) {
-        let _ = self
-            .core
-            .reply(rq, pn::encode_reply(txid, status, body), None);
+        match pn::try_encode_reply(txid, status, body) {
+            Some(b) => {
+                let _ = self.core.reply(rq, b, None);
+            }
+            None => self.core.close_conn(rq.key),
+        }
+    }
+
+    /// `reply` with a body that had to be made: `NO_MEMORY` if it could not be.
+    fn reply_body(&mut self, rq: Req, txid: u32, body: Result<FVec<u8>, NoMemory>) {
+        match body {
+            Ok(b) => self.reply(rq, txid, pn::status::OK, &b),
+            Err(NoMemory) => self.reply(rq, txid, pn::status::NO_MEMORY, &[]),
+        }
     }
 
     /// The answer to a call on an endpoint channel (`Connect`, `Query`, `Abort`, `SetOption`, ...): its status and body, under the call's reply id.
     fn ep_reply(&mut self, rq: Req, status: i32, body: &[u8]) {
-        let _ = self.core.reply(rq, pn::encode_ep_reply(status, body), None);
+        match pn::try_encode_ep_reply(status, body) {
+            Some(b) => {
+                let _ = self.core.reply(rq, b, None);
+            }
+            None => self.core.close_conn(rq.key),
+        }
+    }
+
+    /// The `OK` answer to a `Query`.
+    fn ep_query_reply(&mut self, rq: Req, q: &pn::QueryReply) {
+        self.ep_reply(rq, pn::status::OK, &pn::query_reply_bytes(q));
     }
 
     fn open_conn(&mut self, rq: Req, class: Class, msg: &[u8], hs: &[u64]) {
@@ -838,7 +870,7 @@ impl Netd {
             return self.reply(rq, txid, pn::status::BAD_REQUEST, &[]);
         }
         match req {
-            Request::Info => self.reply(rq, txid, pn::status::OK, &pn::encode_info(&self.info())),
+            Request::Info => self.reply_body(rq, txid, pn::encode_info(&self.info())),
             Request::Open {
                 kind,
                 local_port,
@@ -926,12 +958,7 @@ impl Netd {
                 ) {
                     Ok(k) => {
                         self.eps.insert(ep, k);
-                        self.reply(
-                            rq,
-                            txid,
-                            pn::status::OK,
-                            &pn::encode_open_reply(port, [0; 4]),
-                        );
+                        self.reply_body(rq, txid, pn::encode_open_reply(port, [0; 4]));
                     }
                     Err(e) => {
                         self.refund(account, ENDPOINT_BYTES);
@@ -996,7 +1023,7 @@ impl Netd {
                     return self.reply(rq, txid, pn::status::NO_MEMORY, &[]);
                 }
                 let t = self.net.arp_table(now_ns());
-                self.reply(rq, txid, pn::status::OK, &pn::encode_arp(&t));
+                self.reply_body(rq, txid, pn::encode_arp(&t));
             }
             Request::GetStats => {
                 if class != Class::Config {
@@ -1047,7 +1074,7 @@ impl Netd {
                 {
                     pairs.push((base + i as u16, self.shm.load64(ctl::STATS + 8 * s)));
                 }
-                self.reply(rq, txid, pn::status::OK, &pn::encode_stats(&pairs));
+                self.reply_body(rq, txid, pn::encode_stats(&pairs));
             }
         }
     }
@@ -1093,6 +1120,10 @@ impl Netd {
                     Some(Conn::Endpoint { port, .. }) => *port,
                     _ => 0,
                 };
+                // (room for the answer before the error is taken: a refusal leaves it pending)
+                let Ok(mut out) = FVec::try_with_capacity(4 + pn::QUERY_REPLY_LEN) else {
+                    return self.ep_reply(rq, pn::status::NO_MEMORY, &[]);
+                };
                 let mut error = 0;
                 if take_error && self.net.take_udp_error(ep) {
                     error = pn::status::CONN_REFUSED;
@@ -1112,7 +1143,11 @@ impl Netd {
                     unacked: 0,
                     unsent: 0,
                 };
-                return self.ep_reply(rq, pn::status::OK, &pn::encode_query_reply(&q));
+                // (into the room made above: it cannot fail)
+                pn::encode_ep_reply_into(&mut out, pn::status::OK, &pn::query_reply_bytes(&q))
+                    .reserved();
+                let _ = self.core.reply(rq, out, None);
+                return;
             }
             // connect to one peer, or disconnect: the stack drops the others' datagrams from now on
             EpRequest::ConnectUdp { peer } => {
@@ -1126,10 +1161,10 @@ impl Netd {
             _ => return self.core.violation(key),
         };
         if let Err(e) = r {
-            let _ = self.core.send_datagram(
-                key,
-                &pn::encode_notice(pn::notice::SEND_FAILED, cookie, e.status() as u32),
-            );
+            // (a notice is advisory: with no memory for it, it is not sent)
+            if let Ok(n) = pn::encode_notice(pn::notice::SEND_FAILED, cookie, e.status() as u32) {
+                let _ = self.core.send_datagram(key, &n);
+            }
         }
         self.more = true;
     }
@@ -1204,7 +1239,7 @@ impl Netd {
 
     /// Is `h` a socket we may serve (S9-SPEC 8.3)? A channel, a socket without READ, WRITE or WAIT, a pair made to carry rights, a socket we already hold
     /// and the peer of one we hold are refused; an admitted socket is recorded.
-    fn admit_socket(&mut self, h: u64) -> bool {
+    fn admit_socket(&mut self, h: u64) -> Result<(), i32> {
         let mut b = [0u8; 1];
         for x in [
             sys::socket_read(h, b.as_mut_ptr(), 0),
@@ -1212,18 +1247,18 @@ impl Netd {
         ] {
             match x.status() {
                 Some(Sys::Ok) | Some(Sys::ShouldWait) | Some(Sys::PeerClosed) => {}
-                _ => return false,
+                _ => return Err(pn::status::BAD_HANDLE),
             }
         }
         // (the stack sets the client's bits through this end: without SIGNAL_PEER it could not say how the connection went. Setting nothing is the
         // probe; a socket whose peer is already gone is admitted, as it is for the reads above)
         match sys::object_signal_peer(h, 0, 0).status() {
             Some(Sys::Ok) | Some(Sys::PeerClosed) => {}
-            _ => return false,
+            _ => return Err(pn::status::BAD_HANDLE),
         }
         let port = sys::port_create();
         if port.status != 0 {
-            return false;
+            return Err(pn::status::BAD_HANDLE);
         }
         let p = port.a1 as u64;
         let bindable =
@@ -1231,20 +1266,24 @@ impl Netd {
                 == 0;
         sys::handle_close(p);
         if !bindable {
-            return false;
+            return Err(pn::status::BAD_HANDLE);
         }
         // (a pair made to carry rights is refused (OD464): the stack never meets a rights record. A socket whose kind cannot be read, with no INSPECT, cannot be shown
         // to be a plain pair, so it is refused too)
         match sys::socket_record(h) {
             Ok(rec) if pn::socket_kind_ok(rec.shutdown) => {}
-            _ => return false,
+            _ => return Err(pn::status::BAD_HANDLE),
         }
         let info = sys::koids(h);
         if info.status != 0 {
-            return false;
+            return Err(pn::status::BAD_HANDLE);
         }
         // (the same socket, the peer of one held, a socket whose peer is held: a few map operations, whatever is held)
-        self.held.admit(info.a1 as u64, info.a2 as u64)
+        match self.held.admit(info.a1 as u64, info.a2 as u64) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(pn::status::BAD_HANDLE),
+            Err(NoMemory) => Err(pn::status::NO_MEMORY),
+        }
     }
 
     fn forget_socket(&mut self, h: u64) {
@@ -1322,7 +1361,7 @@ impl Netd {
                         if let Some(Conn::Stream(st)) = self.core.conn_mut(k) {
                             st.key = k;
                         }
-                        self.reply(rq, txid, pn::status::OK, &pn::encode_open_reply(0, [0; 4]))
+                        self.reply_body(rq, txid, pn::encode_open_reply(0, [0; 4]))
                     }
                     Err(e) => {
                         self.refund(account, CONN_BYTES);
@@ -1374,12 +1413,7 @@ impl Netd {
                 ) {
                     Ok(k) => {
                         self.listeners.insert(lid, k);
-                        self.reply(
-                            rq,
-                            txid,
-                            pn::status::OK,
-                            &pn::encode_open_reply(local_port, [0; 4]),
-                        );
+                        self.reply_body(rq, txid, pn::encode_open_reply(local_port, [0; 4]));
                     }
                     Err(e) => {
                         self.refund(account, CONN_BYTES);
@@ -1432,8 +1466,8 @@ impl Netd {
                 if phase != Phase::Fresh {
                     return fail(self, pn::status::ALREADY_CONNECTED);
                 }
-                if !self.admit_socket(sock) {
-                    return fail(self, pn::status::BAD_HANDLE);
+                if let Err(status) = self.admit_socket(sock) {
+                    return fail(self, status);
                 }
                 // the buffers at their starting size are charged before the connection is made (the bound, which an active open meets
                 // exactly: both buffers and the window-scale slack), and the pool's answer is the refusal
@@ -1449,6 +1483,11 @@ impl Netd {
                     self.forget_socket(sock);
                     return fail(self, pn::status::NO_MEMORY);
                 }
+                // (the ledger's row is made room for before anything is charged or connected)
+                if self.charged.reserve().is_err() {
+                    self.forget_socket(sock);
+                    return fail(self, pn::status::NO_MEMORY);
+                }
                 if let Err(status) = self.charge(account, bound) {
                     self.forget_socket(sock);
                     return fail(self, status);
@@ -1459,14 +1498,13 @@ impl Netd {
                         if held < bound {
                             self.refund(account, bound - held);
                         }
-                        self.charged.insert(
-                            id,
-                            Charge {
-                                account,
-                                buffers: held.min(bound),
-                                held_over: 0,
-                            },
-                        );
+                        let row = Charge {
+                            account,
+                            buffers: held.min(bound),
+                            held_over: 0,
+                        };
+                        // (into the room made above: it cannot fail)
+                        self.charged.insert(id, row).reserved();
                         self.streams.insert(id, key);
                         self.note_rcv_buf(id);
                         if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
@@ -1523,6 +1561,10 @@ impl Netd {
                 // (what the stack holds for the peer: the bytes of the send buffer, which leave it when acknowledged; those the client's end still holds are the
                 // library's to add)
                 let held = self.stream_core(key).and_then(|id| self.net.tcp_info(id));
+                // (room for the answer before the error is taken: a refusal leaves it pending)
+                let Ok(mut out) = FVec::try_with_capacity(4 + pn::QUERY_REPLY_LEN) else {
+                    return self.ep_reply(rq, pn::status::NO_MEMORY, &[]);
+                };
                 let (unacked, unsent) = held.map_or((0, 0), |i| {
                     let flight = (i.in_flight as usize).min(i.unacked);
                     (i.unacked as u32, (i.unacked - flight) as u32)
@@ -1554,7 +1596,10 @@ impl Netd {
                     _ => None,
                 };
                 if let Some(q) = reply {
-                    self.ep_reply(rq, pn::status::OK, &pn::encode_query_reply(&q));
+                    // (into the room made above: it cannot fail)
+                    pn::encode_ep_reply_into(&mut out, pn::status::OK, &pn::query_reply_bytes(&q))
+                        .reserved();
+                    let _ = self.core.reply(rq, out, None);
                 }
             }
             EpRequest::WatchDrain => {
@@ -1633,7 +1678,7 @@ impl Netd {
                     unacked: 0,
                     unsent: 0,
                 };
-                return self.ep_reply(rq, pn::status::OK, &pn::encode_query_reply(&q));
+                return self.ep_query_reply(rq, &q);
             }
             // (SC3: a holder's `shutdown(SHUT_RD)` of the listening socket ends the listening for every holder: the connections that waited are reset, the port is free, and the
             // bit goes up and stays up (it no longer says that a connection waits, NET25) so that each holder's `Accept` (a blocked one wakes) is answered `NOT_LISTENING`. A call, as the
@@ -1686,8 +1731,8 @@ impl Netd {
             self.settle_bit(key, lid);
             return refuse(self, pn::status::NONE_WAITING);
         };
-        if !self.admit_socket(sock) {
-            return refuse(self, pn::status::BAD_HANDLE);
+        if let Err(status) = self.admit_socket(sock) {
+            return refuse(self, status);
         }
         let account = self.account_of_key(key);
         // The accepted stream is charged to the caller, now: its own record, and the buffers the connection holds, which are its own from here (OD442 (1)). What
@@ -1725,6 +1770,20 @@ impl Netd {
             d.note_pool();
             d.forget_socket(sock);
         };
+        let (local, remote) = match self.net.tcp_info(conn) {
+            Some(i) => (
+                (i.tuple.local, i.tuple.lport),
+                (i.tuple.remote, i.tuple.rport),
+            ),
+            None => (([0; 4], 0), ([0; 4], 0)),
+        };
+        // (the answer is made before anything else is: a refusal leaves the connection at the head of the queue)
+        let Ok(answer) = pn::encode_accept_reply(local, remote)
+            .and_then(|body| pn::encode_ep_reply(pn::status::OK, &body))
+        else {
+            put_back(self);
+            return refuse(self, pn::status::NO_MEMORY);
+        };
         // (the stream's state is a block of the heap, asked for before anything else is made: a plain refusal)
         let Ok(boxed) = try_box(StreamState::new(account)) else {
             put_back(self);
@@ -1741,15 +1800,7 @@ impl Netd {
             st.key = skey;
         }
         // the socket is the caller's before the answer: the bit that says the stream is established is up on it when the call returns
-        let (local, remote) = match self.net.tcp_info(conn) {
-            Some(i) => (
-                (i.tuple.local, i.tuple.lport),
-                (i.tuple.remote, i.tuple.rport),
-            ),
-            None => (([0; 4], 0), ([0; 4], 0)),
-        };
         let _ = sys::object_signal_peer(sock, 0, pn::bits::CONNECTED);
-        let body = pn::encode_accept_reply(local, remote);
         // the bit comes down before the answer when this takes the last one: a caller that sees the answer and looks at the bit finds it down (a bit lowered after
         // the answer would be seen up by the caller's next look, which would make a pair for nothing and wait for a rise that has already been). A caller that is gone
         // puts it back up below.
@@ -1758,9 +1809,7 @@ impl Netd {
         }
         // The answer is written now, not kept back with the pass's other replies: whether the call was still there to hear it decides whether the connection is
         // the caller's or still the queue's, and no data is moved into the carried socket before this is known (OD442 (5)).
-        let delivered = self
-            .core
-            .reply_now(rq, pn::encode_ep_reply(pn::status::OK, &body));
+        let delivered = self.core.reply_now(rq, answer);
         let delivered = if core::mem::take(&mut self.fault_caller_gone) {
             service::Delivered::CallerGone
         } else {
@@ -1967,7 +2016,11 @@ impl Netd {
     }
 
     fn park(&mut self, id: ConnId, cost: u64) {
-        self.parked.park(id, cost);
+        // (no memory to remember the want: it is dropped, and the connection goes on with the buffers it has. An older, cheaper want of its
+        // is dropped too, or the pass would try it again and again)
+        if self.parked.park(id, cost).is_err() {
+            self.parked.unpark(id);
+        }
     }
 
     fn unpark(&mut self, id: ConnId) {
