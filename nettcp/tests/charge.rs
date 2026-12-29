@@ -33,6 +33,13 @@ fn live() -> usize {
     LIVE.with(|b| b.get())
 }
 
+/// What has been allocated and not freed since `base = live()` was read. `LIVE` is a count modulo 2^N, "below zero" on a thread
+/// that has freed blocks another made (the harness's, at its start), so the difference is taken wrapping; a net free since `base`
+/// is a huge number, which no comparison below passes.
+fn since(base: usize) -> usize {
+    live().wrapping_sub(base)
+}
+
 /// Fill the buffer with as many ranges as it keeps, then some past the bound and nearer ones, without an allocation.
 fn fill(r: &mut Reasm, cap: usize) {
     let n = max_ranges(cap);
@@ -70,7 +77,7 @@ fn a_buffer_charges_what_the_heap_commits_for_it_and_no_segment_changes_that() {
     for cap in [16 * 1024, 64 * 1024, 128 * 1024, 1 << 20, 6 << 20, 16 << 20] {
         let before = live();
         let mut r = Reasm::try_with_slack(cap, 0).unwrap();
-        let held = live() - before;
+        let held = since(before);
         holds(held, cap);
         assert_eq!(
             r.charged(),
@@ -78,13 +85,24 @@ fn a_buffer_charges_what_the_heap_commits_for_it_and_no_segment_changes_that() {
         );
         assert!(r.charged() >= held, "{cap}");
         fill(&mut r, cap);
-        assert_eq!(live() - before, held, "{cap}: filled");
+        assert_eq!(since(before), held, "{cap}: filled");
         // grown: the charge is the larger buffer's, and nothing of the smaller one is kept
         assert!(r.grow(cap * 2));
-        holds(live() - before, cap * 2);
+        holds(since(before), cap * 2);
         drop(r);
         assert_eq!(live(), before, "{cap}: freed");
     }
+}
+
+/// The counter starts just "below zero", as a thread's does that has freed a block it did not make: the measure is the same.
+#[test]
+fn a_count_that_starts_below_zero_measures_the_same() {
+    LIVE.with(|b| b.set(0usize.wrapping_sub(64)));
+    let before = live();
+    let r = Reasm::try_with_slack(16 * 1024, 0).unwrap();
+    holds(since(before), 16 * 1024);
+    drop(r);
+    assert_eq!(since(before), 0);
 }
 
 #[test]
@@ -92,7 +110,7 @@ fn a_buffer_of_nothing_holds_nothing() {
     let before = live();
     let r = Reasm::try_with_slack(0, 0).unwrap();
     assert_eq!(
-        (live() - before, r.charged(), Reasm::charge_of(0, 0)),
+        (since(before), r.charged(), Reasm::charge_of(0, 0)),
         (0, 0, 0)
     );
 }
