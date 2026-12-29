@@ -959,6 +959,76 @@ fn a_request_after_the_store_leaves_the_dirty_pages_their_promise() {
     assert_eq!((g.dirty_pages(), f.reserved(), f.overruns()), (0, 0, 0));
 }
 
+/// A file's own promises for ranges nothing is stored under and no call is writing (a write interrupted and not made again) do not refuse the file's next write: on a nearly full volume the call is refused
+/// for the budget, asks `MakeRoom`, and that takes them back.
+#[test]
+fn a_files_abandoned_ranges_are_taken_back_by_its_make_room() {
+    for (blocks, budget) in [(5000, 10_000), (4000, 64)] {
+        let mut f = fs(blocks);
+        let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(budget));
+        g.set_lazy(true);
+        let id = open_file(&mut c, &mut k, &mut f, "a");
+        // (two writes are interrupted and dropped)
+        for at in [0, 1000] {
+            let _ = g.request(&mut k, &mut c, &mut f, 0, id, at * PAGE, 128 * PAGE, false);
+        }
+        let mut got = 0;
+        let want = 128;
+        for round in 0.. {
+            assert!(
+                round < 16,
+                "blocks {blocks}: {got} pages after {round} rounds"
+            );
+            let at = (2000 + got) * PAGE;
+            let rest = (want - got) * PAGE;
+            match g.request(&mut k, &mut c, &mut f, 0, id, at, rest, false) {
+                Answer::Granted(n) => {
+                    got += n.min(want - got);
+                }
+                Answer::Refused(status::BUDGET) => {
+                    g.make_room(
+                        &mut k,
+                        &mut c,
+                        &mut f,
+                        0,
+                        1,
+                        id,
+                        (Some(at), rest),
+                        Why::Budget,
+                    )
+                    .unwrap();
+                    let done = g.done_for(1).expect("answered at once");
+                    let (allowed, _) = done.result.expect("room");
+                    assert!(allowed > 0, "blocks {blocks}: nothing allowed");
+                    got += (allowed / PAGE).min(want - got);
+                }
+                a => panic!("blocks {blocks}: {a:?}"),
+            }
+            if got >= want {
+                break;
+            }
+        }
+    }
+}
+
+/// A retried write of more than one request is granted is all there already: no other file's leave is taken for it.
+#[test]
+fn a_long_write_asked_again_takes_no_other_files_leave() {
+    let mut f = fs(6000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(160));
+    g.set_lazy(true);
+    let a = open_file(&mut c, &mut k, &mut f, "a");
+    let b = open_file(&mut c, &mut k, &mut f, "b");
+    let _ = g.request(&mut k, &mut c, &mut f, 0, a, 0, 261 * PAGE, false);
+    let _ = g.request(&mut k, &mut c, &mut f, 0, b, 0, PAGE, false);
+    assert_eq!((k.granted(a), k.granted(b)), (256, 64));
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, a, 0, 261 * PAGE, false),
+        Answer::Granted(256)
+    );
+    assert_eq!(k.granted(b), 64);
+}
+
 /// The failure that was seen (SGN2): a writer signalled all the time on a volume with little room. Each retry asked again, and the promises piled up until the write ended with NO_SPACE.
 #[test]
 fn a_writer_retried_again_and_again_on_a_small_volume_is_not_refused_for_space() {
