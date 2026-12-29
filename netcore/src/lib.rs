@@ -240,8 +240,7 @@ struct ArpEntry {
     expires: Instant,
 }
 
-/// A neighbour being resolved: its requests so far, when the next is due, and the packets waiting for it, oldest first, with their
-/// lengths summed in `bytes`.
+/// A neighbour being resolved: its requests so far, when the next is due, and the packets waiting for it, oldest first.
 struct Resolving {
     requests: u8,
     next: Instant,
@@ -706,7 +705,7 @@ impl Core {
         }
     }
 
-    /// Take slot `i` out of the queue of the neighbour `ip`, with its bytes and its place in the counts, and free it. With `forget`, a neighbour
+    /// Take slot `i` out of the queue of the neighbour `ip`, with its place in the counts, and free it. With `forget`, a neighbour
     /// left with nothing queued is forgotten.
     fn remove_pending(&mut self, ip: Ip, i: u32, forget: bool) {
         self.neigh_visits += 1;
