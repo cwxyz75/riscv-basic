@@ -7,11 +7,11 @@ horizon: long
 complexity: H
 change_risk: H
 epic: signals
-blocked_by: [WN3, Q-WN6]
+blocked_by: [WN3]
 refs: [Q-FA9, Q-WN6, SGN0, SGN2, CALL2, CALL3, OD421, OD451, T354]
 ---
 
-**Written for answer (a) of Q-WN6.** If the owner answers otherwise, this ticket is rewritten before it starts.
+**Q-WN6 is answered (a)** (OD474).
 
 ## Today
 
