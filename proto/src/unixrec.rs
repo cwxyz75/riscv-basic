@@ -180,6 +180,14 @@ pub fn encode_status(txid: u32, status: i32) -> Result<FVec<u8>, NoMemory> {
     })
 }
 
+/// The bytes of [`encode_ver`], with no allocation.
+pub fn ver_bytes(txid: u32, ver: u64) -> [u8; REPLY_HEADER + 8] {
+    let mut out = [0u8; REPLY_HEADER + 8];
+    out[0..REPLY_HEADER].copy_from_slice(&status_bytes(txid, status::OK));
+    out[REPLY_HEADER..].copy_from_slice(&ver.to_le_bytes());
+    out
+}
+
 /// An `OK` reply with the record's version (`Claim`, `Commit`, and `Make`'s version 1).
 pub fn encode_ver(txid: u32, ver: u64) -> Result<FVec<u8>, NoMemory> {
     new_buf(|out| {

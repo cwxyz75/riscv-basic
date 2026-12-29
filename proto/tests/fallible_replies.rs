@@ -138,6 +138,10 @@ fn a_listing_entry_by_entry_and_in_one_go_fails_cleanly() {
 #[test]
 fn the_array_replies_are_the_vector_replies() {
     assert_eq!(
+        proto::unixrec::ver_bytes(2, 9).to_vec(),
+        proto::unixrec::encode_ver(2, 9).unwrap().to_vec()
+    );
+    assert_eq!(
         proto::unixrec::status_bytes(2, 3).to_vec(),
         proto::unixrec::encode_status(2, 3).unwrap().to_vec()
     );

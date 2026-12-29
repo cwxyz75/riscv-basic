@@ -147,10 +147,9 @@ impl Unixd {
         let Some(r) = self.rec(id, gen) else {
             return self.refuse(rq, txid, pu::status::GONE);
         };
-        let Ok(b) = pu::encode_ver(txid, r.ver) else {
-            return self.refuse(rq, txid, pu::status::NO_MEMORY);
-        };
-        let _ = self.core.reply(rq, b, None);
+        // (on the stack: what was done is what is answered, memory or none)
+        let b = pu::ver_bytes(txid, r.ver);
+        let _ = self.core.reply_copy(rq, &b, None);
     }
 
     /// Park a state as one message in the queue of `R`: `ver`, `body` and the handles `hs` (which the queue holds from then on). **On `Err` the handles are still the caller's.**
@@ -391,9 +390,7 @@ impl Unixd {
             let _ = sys::object_signal_peer(ch, clear, set);
         }
         // (4. the answer goes out before the connection ends; the claim is over once it is committed. The older messages are taken out by the next claim)
-        if let Ok(b) = pu::encode_ver(txid, ver) {
-            let _ = self.core.reply(rq, b, None);
-        }
+        let _ = self.core.reply_copy(rq, &pu::ver_bytes(txid, ver), None);
         self.core.close_conn(key);
         self.pass_on(id, gen, key);
     }
@@ -496,9 +493,8 @@ impl Service for Unixd {
                 if !holds {
                     return self.refuse(rq, txid, pu::status::NOT_YOURS);
                 }
-                if let Ok(b) = pu::encode_status(txid, pu::status::OK) {
-                    let _ = self.core.reply(rq, b, None);
-                }
+                let b = pu::status_bytes(txid, pu::status::OK);
+                let _ = self.core.reply_copy(rq, &b, None);
                 self.core.close_conn(key);
                 self.pass_on(id, gen, key);
             }

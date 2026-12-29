@@ -786,10 +786,19 @@ impl BlkServer {
                 return Err(Status::NoMemory);
             }
         };
-        conn.ring = None; // (unbinds the old ring's key first)
-        if !ring.bind() {
-            sys::handle_close(theirs);
-            return Err(Status::NoMemory);
+        match conn.ring.as_mut() {
+            // (the new ring takes over the old one's binding, which is the same port, channel and key: nothing that can be refused is left)
+            Some(old) if old.bound => {
+                old.bound = false;
+                ring.bound = true;
+                let _ = ring.sq.announce();
+            }
+            _ => {
+                if !ring.bind() {
+                    sys::handle_close(theirs);
+                    return Err(Status::NoMemory);
+                }
+            }
         }
         conn.attaches += 1;
         conn.ring = Some(ring);
