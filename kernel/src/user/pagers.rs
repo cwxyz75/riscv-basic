@@ -180,7 +180,7 @@ fn with_answer(f: impl FnOnce(&mut kcore::observe::View<'_, ipc::KObj>)) {
     let (Some(shared), Some(timers)) = (obj_shared(), super::hot::hot_timers()) else {
         return;
     };
-    // (the answer's room is the kernel's own, as `kernel_write`'s: a wake past it is owed on its record and made by `take_owed` below)
+    // (the answer's room is the kernel's own, as `kernel_write`'s: a wake past it goes on the answer's chain and is made by `drain_wakes` below)
     let Ok(mut ans) = crate::heap::nofail(|| {
         kcore::fbox::FBox::try_new_with(kcore::observe::Answer::new).map_err(|_| Status::NoMemory)
     }) else {
@@ -189,17 +189,23 @@ fn with_answer(f: impl FnOnce(&mut kcore::observe::View<'_, ipc::KObj>)) {
     let _ = ans.fit(shared);
     // (an epoch read section is entered with preemption disabled, which is interrupts off here: a caller that runs a process's teardown or a pager's death on a kernel thread (`user::finish`, the
     // teardown worker) has them on, red epic gate 51705648662)
+    // (the wakes in the same section: an answer with wakes on its chain owns them, so nothing may preempt it between the match and the delivery)
     irq::off(|| {
-        let _pin = klock::kdomain::pin();
-        let mut v = kcore::observe::View::new(shared, timers, &mut ans);
-        f(&mut v);
+        {
+            let _pin = klock::kdomain::pin();
+            let mut v = kcore::observe::View::new(shared, timers, &mut ans);
+            f(&mut v);
+        }
+        deliver_wakes(shared, &mut ans);
     });
+}
+
+/// The wakes a kernel write's or a pager's answer collected, and the answer emptied. Interrupts off, no object lock held.
+fn deliver_wakes(shared: &kcore::object::Shared<ipc::KObj>, ans: &mut kcore::observe::Answer) {
     if !ans.is_empty() {
         crate::heap::nofail(|| {
             ans.threads().slices().for_each(super::wake::wake_ids);
-            if ans.owed() {
-                shared.take_owed(&mut |t| super::wake::wake_ids(&[t]));
-            }
+            ans.drain_wakes(shared.recs(), &mut |t| super::wake::wake_ids(&[t]));
         });
         ans.clear();
     }
@@ -253,7 +259,7 @@ fn kernel_write(end: ObjId, msg: &[u8]) -> Result<(), Status> {
     };
     // (AVR1: the request's staging is the kernel's own, from the class-N reserve (KT9): a refusal of the write is for a full queue or a closed peer only, so a
     // request is never left unsent for want of 40 bytes of heap, with no tick to try it again. The answer's room for wakes is best effort: a wake past it
-    // is owed on its record and made by `take_owed` below, none is lost)
+    // goes on the answer's chain and is made by `drain_wakes` below, none is lost)
     let (data, mut ans) = crate::heap::nofail(|| -> Result<_, Status> {
         let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         data.try_reserve_exact(msg.len())
@@ -264,21 +270,16 @@ fn kernel_write(end: ObjId, msg: &[u8]) -> Result<(), Status> {
         Ok((data, ans))
     })?;
     let _ = ans.fit(shared);
-    // (interrupts off for the section, as `with_answer`)
+    // (interrupts off for the section and its wakes, as `with_answer`)
     let r = irq::off(|| {
-        let _pin = klock::kdomain::pin();
-        let mut v = kcore::observe::View::new(shared, timers, &mut ans);
-        ipc::hot::kernel_write(&mut v, end, data, &mut kmem::lazy_jobs())
+        let r = {
+            let _pin = klock::kdomain::pin();
+            let mut v = kcore::observe::View::new(shared, timers, &mut ans);
+            ipc::hot::kernel_write(&mut v, end, data, &mut kmem::lazy_jobs())
+        };
+        deliver_wakes(shared, &mut ans);
+        r
     });
-    if !ans.is_empty() {
-        crate::heap::nofail(|| {
-            ans.threads().slices().for_each(super::wake::wake_ids);
-            if ans.owed() {
-                shared.take_owed(&mut |t| super::wake::wake_ids(&[t]));
-            }
-        });
-        ans.clear();
-    }
     r.map_err(|e| match e {
         ipc::HotError::Status(s) => s,
         ipc::HotError::Full(_) | ipc::HotError::TooSmall { .. } => Status::ShouldWait,
@@ -302,12 +303,15 @@ fn close_kernel_end(h: Handle) {
             Err(_) => thread::sleep_ns(1_000_000),
         }
     };
-    {
-        let mut objs = cx.objs();
-        let mut t = ktable().lock();
-        let _ = t.close(&mut objs, h);
-    }
-    super::call::call_end(cx);
+    // (no preemption point between the close and the delivery of its wakes, on a kernel thread either: `Answer::drain_wakes`)
+    irq::off(|| {
+        {
+            let mut objs = cx.objs();
+            let mut t = ktable().lock();
+            let _ = t.close(&mut objs, h);
+        }
+        super::call::call_end(cx);
+    });
 }
 
 /// A thread's wait for a page out on swap, counted while it lasts (`kcore::swap::waiting`: the call that takes a page's slot away asks, after it did, whether any

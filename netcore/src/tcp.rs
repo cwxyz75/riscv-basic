@@ -1008,8 +1008,11 @@ impl Core {
             return;
         }
         e.conn.shutdown_write();
-        if let Some(t) = e.orphan_since.replace(now) {
-            self.tcp.orphans.remove(&(t, id));
+        match e.orphan_since.replace(now) {
+            Some(t) => {
+                self.tcp.orphans.remove(&(t, id));
+            }
+            None => self.counters.tcp_orphans += 1,
         }
         // (an orphan that has been reset is over: it stays out of the set)
         if !e.orphan_reset {
@@ -1116,6 +1119,7 @@ impl Core {
         adm: &mut dyn Owner,
     ) {
         use netwire::tcp::{ACK, RST, SYN};
+        self.counters.tcp_segs_in += 1;
         let key = (dst, seg.dst_port, src, seg.src_port);
         if let Some(&id) = self.tcp.by_tuple.get(&key) {
             if let Some(e) = self.tcp.conns.get_mut(&id) {
@@ -1183,6 +1187,7 @@ impl Core {
                 if seg.has(RST) {
                     // RFC 5961 (S9-SPEC 5.2): only a reset at exactly RCV.NXT is acted on; the record's window is empty
                     if seg.seq == rec_rcv {
+                        self.counters.tcp_reset_received += 1;
                         self.tcp_forget_time_wait(&key);
                     }
                 } else {
@@ -1205,7 +1210,9 @@ impl Core {
                         // record's limit.
                         let answer = if seg.has(SYN) || (seg.seg_len() == 0 && seg.seq != r.rcv_nxt)
                         {
-                            r.replies.allow(now)
+                            let allowed = r.replies.allow(now);
+                            self.counters.tcp_challenge_ack += u64::from(allowed);
+                            allowed
                         } else {
                             seg.seg_len() > 0
                         };
@@ -1306,6 +1313,7 @@ impl Core {
         let mut e = entry(conn, Some(lid));
         e.admitted = bytes;
         self.tcp.conns.insert_reserved(id, e).reserved();
+        self.tcp_take_notes(id);
         self.tcp_touch(id);
         self.tcp_report(TcpEvent::Admitted {
             listener: lid,
@@ -1361,6 +1369,8 @@ impl Core {
     /// Wrap TCP bytes in IP in a frame slot and route it: to the loopback queue, or toward the next hop. One copy, of `bytes` into the slot.
     fn tcp_emit(&mut self, src: Ip, dst: Ip, bytes: &[u8], now: Instant) {
         let Some(c) = self.cfg else { return };
+        // (every segment handed to IP, one a full queue or a missing route then drops included: those have counters of their own)
+        self.counters.tcp_segs_out += 1;
         if is_loopback(dst) || dst == c.addr {
             if self.tcp.loopback.len() >= LOOPBACK_QUEUE {
                 self.counters.tcp_loopback_dropped += 1;
@@ -1395,15 +1405,30 @@ impl Core {
         );
     }
 
+    /// Add what connection `id` noted since it was last asked to the stack's counters.
+    fn tcp_take_notes(&mut self, id: ConnId) {
+        let Some(e) = self.tcp.conns.get_mut(&id) else {
+            return;
+        };
+        let notes = e.conn.take_notes();
+        let k = &mut self.counters;
+        k.tcp_wscale_on += notes.wscale_on;
+        k.tcp_wscale_clamped += notes.wscale_clamped;
+        k.tcp_ooo_pruned += notes.ooo_pruned;
+        k.tcp_ooo_dropped += notes.ooo_dropped;
+        k.tcp_challenge_ack += notes.challenge_acks;
+        k.tcp_retransmit_timeout += notes.retransmit_timeouts;
+        k.tcp_fast_retransmit += notes.fast_retransmits;
+        k.tcp_partial_ack += notes.partial_acks;
+        k.tcp_persist_probe += notes.persist_probes;
+        k.tcp_delayed_ack += notes.delayed_acks;
+        k.tcp_reset_received += notes.rst_received;
+        k.tcp_options_seen += notes.options_seen;
+    }
+
     /// Translate what a connection reported into events for the application, and free it if it is over.
     fn tcp_collect(&mut self, id: ConnId, now: Instant) {
-        if let Some(e) = self.tcp.conns.get_mut(&id) {
-            let notes = e.conn.take_notes();
-            self.counters.tcp_wscale_on += notes.wscale_on;
-            self.counters.tcp_wscale_clamped += notes.wscale_clamped;
-            self.counters.tcp_ooo_pruned += notes.ooo_pruned;
-            self.counters.tcp_ooo_dropped += notes.ooo_dropped;
-        }
+        self.tcp_take_notes(id);
         if let Some(e) = self.tcp.conns.get(&id) {
             // an abort's reset not yet taken: the connection stays until it is (the pass that takes it comes back here)
             if e.conn.owes_reset() {
@@ -1470,6 +1495,7 @@ impl Core {
                     }
                 }
                 CEvent::Reset(why) => {
+                    self.counters.tcp_timed_out += u64::from(why == Reason::TimedOut);
                     let ev = if !e.established {
                         if e.from.is_some() {
                             None // a half-open passive connection timing out: the listener never knew it
@@ -1650,6 +1676,7 @@ impl Core {
             if let Some(e) = self.tcp.conns.get_mut(&id) {
                 e.conn.on_timer(now);
             }
+            self.tcp_take_notes(id);
             self.tcp_touch(id);
         }
         self.tcp.due.clear();

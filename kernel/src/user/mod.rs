@@ -135,8 +135,8 @@ pub(crate) fn irq_owners() -> Option<&'static kcore::irqown::IrqOwners> {
 }
 
 /// The room of each hart's interrupt answer (`PerHart::irq_ans`): the wakes one external interrupt's fires collect before they are made. A device's
-/// interrupt object is waited on by its driver's thread or bound to one port, so a fire wakes one or two threads; past this room a wake flags its record
-/// owed and is made all the same (`Shared::take_owed`), so the bound costs only speed.
+/// interrupt object is waited on by its driver's thread or bound to one port, so a fire wakes one or two threads; past this room a wake goes on the
+/// answer's chain and is made all the same (`Answer::drain_wakes`), so the bound costs only speed.
 const IRQ_WAKES: usize = 32;
 /// The ports one external interrupt's fires may name (a hint).
 const IRQ_PORTS: usize = 8;

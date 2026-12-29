@@ -23,14 +23,15 @@
 //! own path reserves its map entry under the lock (cold); on a view over a caller's answer it never allocates and answers [`Refused::Full`] when the map
 //! has no room made (the full path then makes it).
 //!
-//! **The room of a caller's answer, and the bound (OSP4 part 3, the engineer's choice).** A per-call answer is sized for the admitted threads and the
-//! live ports as they are when the caller fits it, before any lock. A wake that still finds no room (a thread admitted on another hart since, or a
-//! thread woken, re-registered and woken again within one call) is **never dropped**: its record is flagged *owed* under the lock that unlinked it
-//! (`RecArena::set_owed`), the answer says so ([`Answer::owed`]), and the caller, after its locks, takes the flagged records
-//! ([`crate::object::Shared::take_owed`]) and wakes their threads. That walk is O(records), and only for a call whose answer overflowed. A port named
-//! in an answer is a hint (the kernel wakes threads, not ports): one that finds no room is not named, which loses no wake. The handles a call removed
-//! from tables whose bindings must end (`gone`) are at most [`MAX_MSG_HANDLES`] per hot call (a write's moved handles, or a failed read's handles taken
-//! back), and that room is prepaid too.
+//! **The room of a caller's answer, and the bound.** A per-call answer is sized for the admitted threads and the live ports as they are when the caller
+//! fits it, before any lock. A wake that still finds no room (a thread admitted on another hart since, or a thread woken, re-registered and woken again
+//! within one call) is **never dropped**: its record goes on the answer's own **chain** ([`Answer::drain_wakes`]), linked through the record itself
+//! (`obsrec::Cell`), so it takes no memory and no lock. A record is on one chain at most (a flag claims it); a second match before the delivery adds
+//! nothing, and the thread is woken once, after both matches. The caller drains the chain after its locks, with the vector's wakes, reading each record's
+//! thread then: a record retired and admitted again meanwhile gets a spurious wake, which every waiter tolerates. A port named in an answer is a hint
+//! (the kernel wakes threads, not ports): one that finds no room is not named, which loses no wake. The handles a call removed from tables whose bindings
+//! must end (`gone`) are at most [`MAX_MSG_HANDLES`] per hot call (a write's moved handles, or a failed read's handles taken back), and that room is
+//! prepaid too.
 //!
 //! **Handle removal** (`View::handle_gone`) returns only the observers registered *through that handle*; a destroyed object returns all of its.
 //!
@@ -605,8 +606,6 @@ pub struct ObsCounters {
     threads: AtomicUsize,
     /// Live ports (the room a caller's answer makes for ports).
     ports: AtomicUsize,
-    /// Records flagged owed (a wake that found no room in a caller's answer, `Shared::take_owed`).
-    owed: AtomicUsize,
     /// The live ports the registry's own answer and every spare have room to name (OSP5): a port made with no `OBJ0` counts itself only below it
     /// ([`ObsCounters::port_made`]); the full path makes more room (`Registry::obs_port_made`).
     port_room: AtomicUsize,
@@ -652,14 +651,12 @@ impl<T: Object> Shared<T> {
         Some(ObsHold { shared: self, rec })
     }
 
-    /// Retire the thread of record `rec` (not registered: `ObjsCx::obs_retire_rec` forgets first): its owed flag goes with it (a wake of a thread that ended
-    /// is nothing), the record is fresh and free, the count down, and the index goes back on the stack. A record that is free already is left alone.
+    /// Retire the thread of record `rec` (not registered: `ObjsCx::obs_retire_rec` forgets first): the record is fresh and free, the count down, and the
+    /// index goes back on the stack. A record that is free already is left alone. One that is on an answer's chain stays on it (its flag and link are
+    /// not part of the record's state): the drain wakes whoever has the record then, or nobody.
     pub fn obs_retire(&self, rec: u32) {
         if self.recs.thread(rec).is_none_or(|t| t == u64::MAX) {
             return;
-        }
-        if self.recs.take_owed(rec) {
-            self.obs_counters().take_owed_one();
         }
         self.recs.set(rec, Rec::fresh(u64::MAX));
         sat_dec(&self.obs_counters().threads);
@@ -698,7 +695,6 @@ impl ObsCounters {
             lost: AtomicU32::new(self.lost.load(Relaxed)),
             threads: AtomicUsize::new(self.threads.load(Relaxed)),
             ports: AtomicUsize::new(self.ports.load(Relaxed)),
-            owed: AtomicUsize::new(self.owed.load(Relaxed)),
             port_room: AtomicUsize::new(self.port_room.load(Relaxed)),
         }
     }
@@ -716,15 +712,6 @@ impl ObsCounters {
     /// Threads admitted and live ports: the room a caller's answer makes ([`Answer::fit`]).
     pub fn room(&self) -> (usize, usize) {
         (self.threads.load(Relaxed), self.ports.load(Relaxed))
-    }
-
-    /// Records flagged owed and not yet taken.
-    pub fn owed(&self) -> usize {
-        self.owed.load(Relaxed)
-    }
-
-    pub(crate) fn take_owed_one(&self) {
-        sat_dec(&self.owed);
     }
 
     /// A port made with no `&mut Registry` (OSP5): the live ports go up by one if the registry's answers already have room to name one more
@@ -761,10 +748,12 @@ impl ObsCounters {
 pub struct Answer {
     pub(crate) notify: Notify,
     gone: ChunkVec<(ObjId, u64, u64)>,
-    /// The registry's own answer: a `Call` entry may be reserved under the lock, and a wake with no room is flagged owed, whoever's answer it is.
+    /// The registry's own answer: a `Call` entry may be reserved under the lock, and the wake vector grows by one before a wake goes on the chain.
     own: bool,
-    /// A wake found no room and its record was flagged owed (`Shared::take_owed`).
-    owed: bool,
+    /// The chain of the records whose wakes found no room in `notify.threads`, in arrival order, linked through the records (NIL: none). This answer's
+    /// own until [`Answer::drain_wakes`].
+    wake_head: u32,
+    wake_tail: u32,
     /// A removed handle's binding note found no room (a defect: the room is prepaid).
     gone_short: u32,
     /// A `channel_call`'s request to queue (CALL2): the calling thread and its number for the call, and the observer record that waits for the reply with the
@@ -800,7 +789,8 @@ impl Answer {
             notify: Notify::default(),
             gone: ChunkVec::new(),
             own: false,
-            owed: false,
+            wake_head: NIL,
+            wake_tail: NIL,
             gone_short: 0,
             call: None,
             call_registered: false,
@@ -822,7 +812,7 @@ impl Answer {
     }
 
     /// An answer with a fixed room, made once and never fitted again: `threads` wakes, and `ports` ports named (the external-interrupt
-    /// path's, one per hart, made at boot: OSP5 item 4). A wake past the room flags its observer's record owed (`Shared::take_owed`), so none is lost
+    /// path's, one per hart, made at boot: OSP5 item 4). A wake past the room puts its observer's record on the answer's chain, so none is lost
     /// and nothing is allocated where an interrupt runs (X8). No room for removed handles or releases: a fire removes no handle.
     pub fn with_room(threads: usize, ports: usize) -> Result<Answer, NoMem> {
         let mut a = Answer::new();
@@ -922,14 +912,23 @@ impl Answer {
         self.gone.clear();
     }
 
-    /// A wake found no room: the caller takes the owed records after its locks (`Shared::take_owed`).
-    pub fn owed(&self) -> bool {
-        self.owed
-    }
-
-    /// The owed records have been taken (`Shared::take_owed`): the flag goes.
-    pub fn clear_owed(&mut self) {
-        self.owed = false;
+    /// The wakes that found no room in the vector: each chained record's thread is given to `f`, in arrival order, and the chain is empty afterwards.
+    /// Called after the caller's locks, after the vector's wakes. The record's thread is read here, not at the match, and its flag is cleared first, so
+    /// a match made from now on is chained anew. A record with no thread (retired since) wakes nobody.
+    ///
+    /// **A chain is its answer's alone**: a later match of one of its records, by any section, leaves the wake to this drain. So an answer with a
+    /// non-empty chain crosses no preemption point, window or sleep (a preempted owner would hold another thread's wake with nobody to inherit its
+    /// priority): a caller whose section runs with interrupts on turns them off from the collection to the end of the drain.
+    pub fn drain_wakes(&mut self, recs: &RecArena, f: &mut dyn FnMut(Tid)) {
+        let mut i = core::mem::replace(&mut self.wake_head, NIL);
+        self.wake_tail = NIL;
+        while i != NIL {
+            let next = recs.wake_unchain(i);
+            if let Some(t) = recs.thread(i).filter(|&t| t != u64::MAX) {
+                f(t);
+            }
+            i = next;
+        }
     }
 
     /// The threads named so far are forgotten (they were woken: what the answer collects next is the next wakes').
@@ -963,12 +962,16 @@ impl Answer {
         self.notify.ports.clear();
         self.gone.clear();
         self.release.clear();
-        self.owed = false;
+        // (the chain is not reset: its records would stay claimed, and no later wake of theirs could be chained)
+        debug_assert!(
+            self.wake_head == NIL,
+            "an answer cleared with wakes on its chain"
+        );
     }
 
     /// Anything to act on?
     pub fn is_empty(&self) -> bool {
-        self.notify.is_empty() && self.gone.is_empty() && !self.owed && self.flush == 0
+        self.notify.is_empty() && self.gone.is_empty() && self.wake_head == NIL && self.flush == 0
     }
 }
 
@@ -3178,8 +3181,9 @@ impl Obs<'_> {
         }
     }
 
-    /// Record `rec`'s thread is to be woken: into the answer, or, with no room there, the record flagged owed (a caller's answer: the caller takes it
-    /// after its locks) or the wake counted lost (never: the record is flagged owed when the answer's room is short and cannot grow).
+    /// Record `rec`'s thread is to be woken: into the answer's vector, or, with no room there, the record onto the answer's chain (the caller drains it
+    /// after its locks, [`Answer::drain_wakes`]). The record is off its object's list, so the wake must not be dropped: a call's section is fitted at its
+    /// start and a thread admitted after it has no room there. Allocates nothing on the chain and takes no lock (legal in an interrupt, X8).
     fn collect(&mut self, rec: u32, thread: Tid) {
         let t = &mut self.ans.notify.threads;
         if t.len() < t.capacity() {
@@ -3187,13 +3191,12 @@ impl Obs<'_> {
         } else if self.ans.own && t.try_reserve(1).is_ok() {
             // (ORG4: an admission made in a call's own section made its room there, not here: the registry's own answer grows by one)
             t.try_push(thread).reserved();
-        } else {
-            // (no room, and none to be had: the record is flagged owed and the caller takes it after its locks, `Shared::take_owed`; the record is off its list, so
-            // the wake must not be dropped: a call's section is fitted at its start and a thread admitted after it has no room there)
-            if !self.recs.set_owed(rec) {
-                self.oc.owed.fetch_add(1, Relaxed);
+        } else if self.recs.wake_chain_claim(rec) {
+            match self.ans.wake_tail {
+                NIL => self.ans.wake_head = rec,
+                tail => self.recs.set_wake_next(tail, rec),
             }
-            self.ans.owed = true;
+            self.ans.wake_tail = rec;
         }
     }
 

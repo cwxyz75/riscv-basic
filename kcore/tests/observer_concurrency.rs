@@ -18,9 +18,9 @@
 use abi::rights::Rights;
 use abi::Handle;
 use kcore::handle::HandleTable;
-use kcore::ipc::{event_create, object_signal, Kobjs};
+use kcore::ipc::{event_create, hot, object_signal, Kobjs};
 use kcore::object::ObjId;
-use kcore::observe::{Notify, ObsKind, Via};
+use kcore::observe::{Answer, Notify, ObsKind, Via, View};
 use kcore::park::Park;
 use kcore::sync::{AtomicU32, Ordering};
 
@@ -401,4 +401,104 @@ fn admit_model() {
 #[test]
 fn admission_hands_out_no_record_twice() {
     shuttle::check_random(admit_model, 5000);
+}
+
+// ---- WN1: two answers and one record; the chain of a wake past an answer's room ----
+
+/// Threads 1 and 2 wait for a bit of an event, and a first section matches both into an answer with no room: both records on its chain. Then, side by
+/// side, that answer's owner drains it, while a second section registers thread 1 again and matches it into an answer of its own. Whatever the order:
+/// thread 2 is woken exactly once (the chain is not cut), and a wake of thread 1 is made that sees what the second section wrote before its match (the
+/// wake of the record's chain owner comes after its clear of the flag, so after a match that found the flag set). The negative control
+/// `fault-wake-chain-no-flag` (the second append takes the record off the first chain's link) loses thread 2.
+fn chain_model() {
+    let mut reg = kcore::ipc::KOwned::new();
+    reg.cx().obs_enable().unwrap();
+    let mut table = HandleTable::new(8);
+    let h = event_create(&mut reg.cx(), &mut table).unwrap();
+    let event = table.get(h).unwrap().obj;
+    let via = Via {
+        table: table.id(),
+        handle: h.0,
+    };
+    for t in [1, 2] {
+        reg.cx().obs_admit(t).unwrap();
+        assert!(reg
+            .cx()
+            .obs_register(t, event, ObsKind::Mask(BIT_SET), via)
+            .unwrap());
+    }
+    let shared = reg.shared().clone();
+    let mut first = Answer::with_room(0, 0).unwrap();
+    {
+        let mut v = View::new(&shared, &reg.reg.timers, &mut first);
+        hot::object_signal(&mut v, &table, h, 0, BIT_SET).unwrap();
+    }
+    let objs = Arc::new(Mutex::new((reg, table)));
+    // (written in the second section before its match: a wake that follows the match must see it)
+    let second_matched = Arc::new(AtomicU32::new(0));
+    // (per thread: the wakes made, and the wakes that saw the second section's word)
+    let woken: Arc<[[AtomicU32; 2]; 2]> = Arc::default();
+
+    let deliver = |ans: &mut Answer,
+                   shared: &kcore::object::Shared<kcore::ipc::KObj>,
+                   seen: &AtomicU32,
+                   woken: &[[AtomicU32; 2]; 2]| {
+        ans.drain_wakes(shared.recs(), &mut |t| {
+            let w = &woken[t as usize - 1];
+            w[0].fetch_add(1, Ordering::Relaxed);
+            w[1].fetch_add(seen.load(Ordering::Relaxed), Ordering::Relaxed);
+        });
+    };
+
+    let drainer = {
+        let (shared, seen, woken) = (shared.clone(), second_matched.clone(), woken.clone());
+        thread::spawn(move || deliver(&mut first, &shared, &seen, &woken))
+    };
+    let signaller = {
+        let (shared, seen, woken) = (shared.clone(), second_matched.clone(), woken.clone());
+        thread::spawn(move || {
+            let mut second = Answer::with_room(0, 0).unwrap();
+            {
+                let mut g = objs.lock().unwrap();
+                let (reg, table) = &mut *g;
+                {
+                    let mut v = View::new(&shared, &reg.reg.timers, &mut second);
+                    hot::object_signal(&mut v, table, h, BIT_SET, 0).unwrap();
+                }
+                assert!(reg
+                    .cx()
+                    .obs_register(1, event, ObsKind::Mask(BIT_SET), via)
+                    .unwrap());
+                seen.store(1, Ordering::Relaxed);
+                let mut v = View::new(&shared, &reg.reg.timers, &mut second);
+                hot::object_signal(&mut v, table, h, 0, BIT_SET).unwrap();
+            }
+            deliver(&mut second, &shared, &seen, &woken);
+        })
+    };
+    drainer.join().unwrap();
+    signaller.join().unwrap();
+    assert_eq!(
+        woken[1][0].load(Ordering::Relaxed),
+        1,
+        "the chain lost or repeated thread 2's wake"
+    );
+    assert!(
+        woken[0][1].load(Ordering::Relaxed) >= 1,
+        "no wake of thread 1 follows its second match"
+    );
+    let rec = |t| shared.recs().wake_queued(t);
+    assert!(
+        (0..shared.recs().capacity() as u32).all(|i| !rec(i)),
+        "a record was left on a chain"
+    );
+}
+
+#[test]
+fn a_record_matched_again_while_its_chain_drains_loses_no_wake() {
+    #[cfg(loom)]
+    loom::model(chain_model);
+    #[cfg(shuttle)]
+    // (PCT: the fault needs the drain held back for the whole of the second section, which a uniform choice of the next step almost never does)
+    shuttle::check_pct(chain_model, 3000, 3);
 }

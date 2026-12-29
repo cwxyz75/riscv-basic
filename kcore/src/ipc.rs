@@ -9192,7 +9192,7 @@ pub fn sync_pressure_signals(
     jobs: &mut dyn JobsAt,
     level: crate::pressure::Level,
 ) {
-    sync_pressure_view(&mut reg.view(), jobs, level);
+    sync_pressure_view(&mut reg.view(), jobs, level, &mut |_| {});
 }
 
 /// [`sync_pressure_signals`] over a view of the registry's shared part and an answer of the caller's (ORG3: the collector thread's walk, which holds no
@@ -9201,6 +9201,7 @@ pub fn sync_pressure_view(
     v: &mut crate::observe::View<'_, KObj>,
     jobs: &mut dyn JobsAt,
     level: crate::pressure::Level,
+    before_step: &mut dyn FnMut(&mut crate::observe::Answer),
 ) {
     let mut cursor = crate::job::PressureCursor::start();
     loop {
@@ -9223,7 +9224,9 @@ pub fn sync_pressure_view(
                 _ => refused(None),
             });
         }
-        // (KLIM1, KW1: a preemption point between two steps of 256 looks and takes)
+        // (KLIM1, KW1: a preemption point between two steps of 256 looks and takes; the caller makes the wakes so far before it, since a chain of
+        // wakes must not cross one, `Answer::drain_wakes`)
+        before_step(v.answer());
         jobs.step_point();
     }
 }
