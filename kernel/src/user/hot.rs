@@ -228,6 +228,11 @@ fn hot_syscall_inner(frame: &mut crate::trap::TrapFrame) -> bool {
     if ksys::wide_argument_error(n, &a).is_some() {
         return false;
     }
+    // (WN3, test kernels: the suite sends every hot call to the full path, `debug_stat` 444)
+    #[cfg(feature = "fault-alloc")]
+    if crate::heap::faultalloc::full_path() {
+        return false;
+    }
     // (T239: a hot call begins holding nothing: no lock of the order, no epoch section)
     debug_assert!(
         !klock::kdomain::pinned(),
@@ -311,7 +316,8 @@ fn wait_cold_end(
     wait: [u64; 6],
     growth: Option<&kcore::handle::Growth>,
 ) {
-    let r = match super::call::CallCx::new_patient() {
+    // (WN3: the wait runs on the thread's own section, which nothing can refuse; `new_patient` only should the thread have none)
+    let r = match super::call::CallCx::own().map_or_else(super::call::CallCx::new_patient, Ok) {
         Ok(mut cx) => {
             let r = super::waits::reply_wait_wait(&mut cx, wait);
             super::call::call_end(cx);
@@ -776,6 +782,8 @@ fn reply_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
 /// `channel_reply_wait`'s wait, its message sent. A frame of its own (KT13).
 #[inline(never)]
 fn reply_wait_then(cx: &mut Ctx, ans: &mut Answer, wait: [u64; 6]) -> Out {
+    #[cfg(feature = "fault-alloc")]
+    crate::heap::faultalloc::at_wait_half();
     match port_wait_hot(cx, ans, wait) {
         Out::Done(r) => {
             // (the thread the message woke was placed here for a hand-off: if this call did not block, the other harts are offered it, L24)
