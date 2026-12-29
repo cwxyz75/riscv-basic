@@ -710,13 +710,13 @@ fn a_poll_racing_the_ports_death_credits_once() {
     shuttle::check_random(
         || {
             a_port_dies_under(false, |v, jobs, table, _| {
-                let mut out = Vec::new();
+                let mut round = ipc::hot::PollRound::EMPTY;
                 let r = ipc::hot::port_poll(
                     v,
                     table,
                     table.handle,
                     (4, true),
-                    &mut out,
+                    &mut round,
                     jobs,
                     |_, _| Ok(()),
                     |j| j,

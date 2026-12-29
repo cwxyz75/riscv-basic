@@ -2511,10 +2511,13 @@ def one_test(kernel, test, must_fail=False):
     lines, status, timed_out, text = run(kernel)
     _, tests, done, panics, _ = parse(lines)
     mine = [(ok, detail) for n, ok, detail in tests if n == test]
+    # (WN4) a test that passes without the build feature it is for must say that it ran with it
+    want = os.environ.get("OS_REQUIRE_LINE")
     if must_fail:
         good = len(mine) == 1 and not mine[0][0]
     else:
         good = len(mine) == 1 and mine[0][0] and done is not None and not timed_out and not panics and all(ok for _, ok, _ in tests)
+        good = good and (not want or want in text)
     if good:
         print(f"{test}: {'FAILED, as the negative control requires' if must_fail else 'PASS'} ({kernel})")
         return 0

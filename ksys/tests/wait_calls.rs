@@ -1972,3 +1972,178 @@ fn a_call_that_ends_takes_its_unread_request_back_and_says_so() {
     server_replies(&mut w, server, call.id, b"ok").unwrap();
     assert!(call_reply_ends(&mut w, &call, false, true).is_ok());
 }
+
+// ---- WN4: `port_wait_many` delivers in rounds of eight records ----
+
+/// A port of process 1 (with room in the ledger), `n` user packets queued on it with keys `0..n`.
+fn port_with_packets(w: &mut W, n: u64) -> abi::Handle {
+    let p = w.us.shared.procs.get(&1).unwrap();
+    let port = ipc::port_create_in(
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        p.handles.held_mut(),
+        &mut W::q(&mut w.jobs),
+    )
+    .unwrap();
+    for key in 0..n {
+        let p = w.us.shared.procs.get(&1).unwrap();
+        ipc::port_queue_in(
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            &p.handles,
+            port,
+            key,
+            [key as u8; 32],
+            &mut w.jobs,
+        )
+        .unwrap();
+    }
+    port
+}
+
+fn poll_port(w: &mut W, port: abi::Handle, cap: usize, rec: usize) -> Result<usize, Status> {
+    let mut own = ksys::Spaces::one(&w.us.shared.procs, 1);
+    port_poll_many(
+        &mut w.us,
+        &mut own.of(1),
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        1,
+        port,
+        MEM,
+        cap,
+        rec,
+    )
+}
+
+fn key_at(w: &mut W, i: usize, rec: usize) -> u64 {
+    u64::from_le_bytes(w.peek(MEM + (i * rec) as u64, 8).try_into().unwrap())
+}
+
+#[test]
+fn a_poll_of_twenty_packets_delivers_them_in_order() {
+    for cap in [20usize, 64, 1] {
+        let mut w = world();
+        let port = port_with_packets(&mut w, 20);
+        let mut next = 0u64;
+        while next < 20 {
+            let n = poll_port(&mut w, port, cap, 48).unwrap();
+            assert_eq!(n, cap.min(20), "cap {cap}");
+            for i in 0..n {
+                assert_eq!(key_at(&mut w, i, 48), next, "cap {cap}");
+                next += 1;
+            }
+        }
+        assert_eq!(poll_port(&mut w, port, cap, 48), Ok(0), "all taken");
+    }
+}
+
+/// A level binding stays ready and goes behind the others when it is reported: the rounds of one call still report each at most once.
+#[test]
+fn a_poll_reports_each_level_binding_once_across_rounds() {
+    let mut w = world();
+    let port = port_with_packets(&mut w, 0);
+    for key in 0..10u64 {
+        let e = w.event();
+        let p = w.us.shared.procs.get(&1).unwrap();
+        ipc::port_bind_in(
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            &p.handles,
+            port,
+            abi::Handle(e),
+            1 << 24,
+            key,
+            &mut w.jobs,
+        )
+        .unwrap();
+        ipc::object_signal(
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            &w.us.shared.procs[&1].handles,
+            abi::Handle(e),
+            0,
+            1 << 24,
+        )
+        .unwrap();
+    }
+    for _ in 0..2 {
+        assert_eq!(poll_port(&mut w, port, 64, 48), Ok(10));
+        for i in 0..10 {
+            assert_eq!(key_at(&mut w, i, 48), i as u64);
+        }
+    }
+}
+
+/// The caller's space, which is `after` once the first use of it (the check of the whole buffer) has ended: what a sibling's unmap between the check
+/// and a later round's copy leaves.
+struct Unmapping<'a> {
+    before: &'a mut AddressSpace,
+    after: &'a mut AddressSpace,
+    checked: bool,
+}
+
+impl kcore::usercopy::SpaceAt for Unmapping<'_> {
+    fn space(&mut self) -> &mut AddressSpace {
+        if self.checked {
+            self.after
+        } else {
+            self.before
+        }
+    }
+    fn let_go(&mut self) {
+        self.checked = true;
+    }
+}
+
+#[test]
+fn a_copy_that_fails_in_the_third_round_answers_sixteen_and_leaves_the_rest() {
+    let mut w = world();
+    let port = port_with_packets(&mut w, 20);
+    // the same buffer with its first page only
+    let kernel = PageTable::new(&mut w.mm).unwrap();
+    let mut short = AddressSpace::new(PageTable::new_with_kernel_half(&mut w.mm, &kernel).unwrap());
+    let vr = w.vmos.vr(w.vmo);
+    short
+        .map_region(&mut w.vmos, MEM, 1, vr, 0, Perms::RW.user())
+        .unwrap();
+    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+    kcore::usercopy::verify_writable_in(&mut short, &mut mem, MEM, 4096).unwrap();
+    // (records of 256 bytes: a round is 2 KiB, so the third begins on the second page)
+    let shared = w.us.shared.clone();
+    let got = {
+        let ksys::Shared { reg, procs, .. } = &*shared;
+        let objs = &mut kcore::ipc::Kobjs::new(reg, &mut w.us.sec);
+        let p = procs.get(&1).unwrap();
+        let mut space = Unmapping {
+            before: p.aspace.held_mut(),
+            after: &mut short,
+            checked: false,
+        };
+        ksys::port_poll_many(objs, &p.handles, &mut space, &mut mem, port, MEM, 20, 256)
+    };
+    drop(mem);
+    assert_eq!(got, Ok(16), "two rounds delivered, the third's copy failed");
+    for i in 0..16 {
+        assert_eq!(key_at(&mut w, i, 256), i as u64);
+    }
+    // the four left are still queued, in order
+    assert_eq!(poll_port(&mut w, port, 20, 48), Ok(4));
+    for i in 0..4 {
+        assert_eq!(key_at(&mut w, i, 48), 16 + i as u64);
+    }
+}
+
+#[test]
+fn a_record_size_above_48_is_zero_filled() {
+    for rec in [49usize, 64, 100, 113, 1024] {
+        let mut w = world();
+        let port = port_with_packets(&mut w, 10);
+        let len = 10 * rec;
+        assert!(len + 8 <= 4 * 4096);
+        w.poke(MEM, &vec![0xee; len + 8]);
+        assert_eq!(poll_port(&mut w, port, 10, rec), Ok(10), "record {rec}");
+        let got = w.peek(MEM, len + 8);
+        for (i, r) in got[..len].chunks(rec).enumerate() {
+            assert_eq!(u64::from_le_bytes(r[..8].try_into().unwrap()), i as u64);
+            assert_eq!(&r[16..48], &[i as u8; 32]);
+            assert!(r[48..].iter().all(|&b| b == 0), "record {i} of {rec}");
+        }
+        assert_eq!(&got[len..], &[0xee; 8], "nothing past the records");
+    }
+}

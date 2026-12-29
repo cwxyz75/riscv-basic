@@ -1396,7 +1396,7 @@ fn put_back_model() {
             let timers = TimerSet::new();
             let mut ans = Answer::new();
             ans.fit(&shared2).unwrap();
-            let mut out = Vec::new();
+            let mut round = hot::PollRound::EMPTY;
             let mut cx = Cx {
                 shared: &shared2,
                 table: &mut rtable,
@@ -1409,7 +1409,7 @@ fn put_back_model() {
                 &btable,
                 port,
                 (4, true),
-                &mut out,
+                &mut round,
                 &mut cx,
                 |items, cx: &mut Cx<'_>| {
                     assert_eq!(items.len(), 1, "the one-shot binding is reported");
@@ -1484,14 +1484,14 @@ fn put_back_order_model() {
         ok: bool,
     ) -> Vec<u64> {
         hot_run(shared, |v, jobs| {
-            let mut out = Vec::new();
+            let mut round = hot::PollRound::EMPTY;
             let mut keys = Vec::new();
             let _ = hot::port_poll(
                 v,
                 table,
                 port,
                 (max, true),
-                &mut out,
+                &mut round,
                 jobs,
                 |items, _: &mut Jobs| {
                     for it in items {

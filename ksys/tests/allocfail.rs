@@ -2442,3 +2442,67 @@ fn a_failed_copy_with_the_heap_out_gives_the_reserve_back() {
     assert!(bad.is_err(), "a bad pointer: {bad:?}");
     assert_eq!(good.map(|(n, _)| n), Ok(Some(5)), "the reserve came back");
 }
+
+/// WN4: a `port_wait_many` with packets queued allocates nothing: with the N-th allocation and every one after it failing, for every N, it delivers
+/// them all.
+#[test]
+fn a_port_poll_with_packets_queued_takes_no_memory() {
+    for n in 1..=8usize {
+        let mut w = world();
+        let port = w.ok(nr::PORT_CREATE, [0; 6]).0.unwrap();
+        for key in 0..20u64 {
+            w.ok(nr::PORT_QUEUE, [port, key, 0, 0, 0, 0]);
+        }
+        // (the buffer's pages are there: supplying one is not the poll's allocation)
+        w.poke(BASE, &[0; 64 * 48]);
+        failalloc::set_persist(true);
+        start(n);
+        arm();
+        let r = {
+            let World {
+                objs,
+                handles,
+                aspace,
+                mm,
+                vmos,
+                jobs,
+                ..
+            } = &mut w;
+            ksys::port_poll_many(
+                &mut objs.cx(),
+                handles,
+                aspace,
+                &mut kcore::vmofam::Single::new(mm, vmos, jobs),
+                abi::Handle(port),
+                BASE,
+                64,
+                48,
+            )
+        };
+        let made = disarm();
+        failalloc::set_persist(false);
+        assert_eq!(r, Ok(20), "failing allocation {n}");
+        assert_eq!(made, 0, "allocations of the poll, failing allocation {n}");
+    }
+}
+
+/// WN4: a copy of a page or less, across a page boundary, allocates nothing (the hot `port_wait_many`'s copy of a round's records).
+#[test]
+fn a_copy_of_a_page_or_less_takes_no_memory() {
+    let mut w = world();
+    let data = vec![7u8; 4096];
+    w.poke(BASE, &[0; 3 * 4096]);
+    failalloc::set_persist(true);
+    start(1);
+    arm();
+    let r = kcore::usercopy::copy_to_user_in(
+        &mut w.aspace,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        BASE + 100,
+        &data,
+    );
+    let made = disarm();
+    failalloc::set_persist(false);
+    assert_eq!((r, made), (Ok(()), 0));
+    assert_eq!(w.peek(BASE + 100, 4096), data);
+}
