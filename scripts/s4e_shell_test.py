@@ -93,7 +93,7 @@ class Session(base.Session):
 BANNER = b"riscv-os S4 ready"
 LINES_TXT_LINES = 3  # bootfs/home/lines.txt: one, two, three
 LINES_HEAD2 = [b"one", b"two"]
-BIN = [b"authd", b"basic", b"blkd", b"bomb", b"busybox", b"cat", b"clockd", b"consoled", b"crash", b"ctest", b"devd", b"devmgr", b"dhcpc", b"echo", b"fetch", b"forkbomb", b"free", b"fsd", b"gzip", b"hello", b"hog", b"httpd", b"init", b"ipchog", b"kilo", b"launcher", b"ls", b"lua", b"memd", b"memfsd", b"netd", b"netdrv", b"netinfo", b"netsup", b"nproc", b"ping", b"probe", b"procd", b"ps", b"registryd", b"rngd", b"sessiond", b"sh", b"spin", b"sqlite3", b"udpecho", b"unixd", b"volmgr"]
+BIN = [b"authd", b"basic", b"blkd", b"bomb", b"busybox", b"cat", b"clockd", b"consoled", b"crash", b"ctest", b"devd", b"devmgr", b"dhcpc", b"echo", b"fetch", b"forkbomb", b"free", b"fsd", b"gzip", b"hello", b"hog", b"httpd", b"init", b"ipchog", b"kilo", b"launcher", b"ls", b"lua", b"memd", b"memfsd", b"netd", b"netdrv", b"netinfo", b"netsup", b"nproc", b"pidd", b"ping", b"probe", b"procd", b"ps", b"registryd", b"rngd", b"sessiond", b"sh", b"spin", b"sqlite3", b"udpecho", b"unixd", b"volmgr"]
 
 
 UUID = "6673642d73756974652d766f6c756d65"  # the volume etc/mounts calls `store`
@@ -769,7 +769,7 @@ def sec_busybox(s):
     s.wait_for_prompt = False
     step(b"\x03", [b"^C"] + [b"[exit -130]"] * 20, "Ctrl-C ends every one of the twenty stages")
     s.wait_for_prompt = True
-    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R ps")], "none of the twenty is left")
+    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R ps")], "none of the twenty is left")
     # a 1000-byte line typed to a program in canonical mode comes back whole
     step(b"cat\n", [b"$ cat"], "cat reads the terminal")
     s.wait_for_prompt = False
@@ -1066,17 +1066,17 @@ def sec_env_proc(s):
     time.sleep(0.5)
     step(b"\x03", [b"^C", b"[exit -130]"], "Ctrl-C ends it")
     s.wait_for_prompt = True
-    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R ps")], "nothing it started is left running")
+    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R ps")], "nothing it started is left running")
     # a background job asks for a program while the shell sits at its prompt: it is served, and the job ends
     step(b'bg = spawn { "out": "discard" } busybox env busybox echo hi\n', [b'$ bg = spawn { "out": "discard" } busybox env busybox echo hi'], "a background job that starts a program")
     time.sleep(1.0)
-    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ Z busybox env busybox echo hi"), re.compile(rb"\d+ R ps")], "it was served while the shell was idle")
+    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ Z busybox env busybox echo hi"), re.compile(rb"\d+ R ps")], "it was served while the shell was idle")
     step(b"set r = wait $bg\n", [b"$ set r = wait $bg"], "wait for it")
     # a program may signal only the programs of its own chain: a job the shell started on its own is out of reach
     step(b'j2 = spawn { "out": "discard" } spin\n', [b'$ j2 = spawn { "out": "discard" } spin'], "another background job")
     time.sleep(0.5)
-    rows = step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R spin"), re.compile(rb"\d+ R ps")], "its pid")
-    spid = rows[2].split()[0]
+    rows = step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R spin"), re.compile(rb"\d+ R ps")], "its pid")
+    spid = rows[3].split()[0]
     step_re(b"busybox kill -TERM " + spid + b"\n", [b"$ busybox kill -TERM " + spid, re.compile(rb"kill: can't kill pid \d+: No such process"), b"[exit 1]"], "a program cannot signal one outside its chain")
     step(b"kill $j2\n", [b"$ kill $j2"], "end it")
     step(b"set r = wait $j2\n", [b"$ set r = wait $j2"], "wait for it")
@@ -1096,30 +1096,30 @@ def sec_env_proc(s):
     if mem_total != commit_limit or not 131072 <= mem_total <= 524288 or total != mem_total:
         fail(s, f"meminfo: MemTotal {mem_total} kB, CommitLimit {commit_limit} kB and free's {total}: wanted all three equal, between 131072 and 524288 kB on the 512 MiB machine")
     step_re(b"cat /proc/uptime\n", [b"$ cat /proc/uptime", re.compile(rb"\d+\.\d\d 0\.00")], "uptime")
-    step_re(b"cat /proc/loadavg\n", [b"$ cat /proc/loadavg", re.compile(rb"0\.00 0\.00 0\.00 1/\d+ \d+")], "loadavg: only cat is running")
+    step_re(b"cat /proc/loadavg\n", [b"$ cat /proc/loadavg", re.compile(rb"0\.00 0\.00 0\.00 2/\d+ \d+")], "loadavg: the shell and cat are running")
     # a program sees itself and nothing else: not the services, not other sessions
-    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R ps")], "ps lists itself and nothing outside the session")
+    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R ps")], "ps lists itself and nothing outside the session")
     step(b'j = spawn { "out": "discard" } spin\n', [b'$ j = spawn { "out": "discard" } spin'], "a background program")
     time.sleep(0.5)
-    rows = step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R spin"), re.compile(rb"\d+ R ps")], "ps lists a background job, in pid order")
-    pid = rows[2].split()[0]
-    if int(pid) >= int(rows[3].split()[0]):
+    rows = step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R spin"), re.compile(rb"\d+ R ps")], "ps lists a background job, in pid order")
+    pid = rows[3].split()[0]
+    if not int(rows[2].split()[0]) < int(pid) < int(rows[4].split()[0]):
         fail(s, "ps rows are not in pid order")
-    step(b"cat /proc/" + pid + b"/status\n", [b"$ cat /proc/" + pid + b"/status", b"Name:\tspin", b"State:\tR", b"Pid:\t" + pid], "a program's status")
+    step_re(b"cat /proc/" + pid + b"/status\n", [b"$ cat /proc/" + pid + b"/status", b"Name:\tspin", b"State:\tR", b"Pid:\t" + pid, re.compile(rb"PPid:\t\d+")], "a program's status")
     step(b"cat /proc/" + pid + b"/stat\n", [b"$ cat /proc/" + pid + b"/stat", pid + b" (spin) R"], "a program's stat")
-    step(b"ls /proc/" + pid + b"\n", [b"$ ls /proc/" + pid, b"cmdline", b"stat", b"status"], "a program's directory")
+    step(b"ls /proc/" + pid + b"\n", [b"$ ls /proc/" + pid, b"cmdline", b"environ", b"stat", b"status"], "a program's directory")
     step(b"kill $j\n", [b"$ kill $j"], "end the background program")
     step(b"set r = wait $j\n", [b"$ set r = wait $j"], "wait for it")
     step(b"cat /proc/" + pid + b"/status\n", [b"$ cat /proc/" + pid + b"/status", b"cat: /proc/" + pid + b"/status: not found", b"[exit 1]"], "a waited-for program is gone from /proc")
-    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R ps")], "ps after the job is gone")
+    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R ps")], "ps after the job is gone")
     # an ended program that has not been waited for is shown as Z, with its exit code, until it is
     step(b'e = spawn { "out": "discard" } echo hi\n', [b'$ e = spawn { "out": "discard" } echo hi'], "a program that ends at once")
     time.sleep(0.5)
-    rows = step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ Z echo hi"), re.compile(rb"\d+ R ps")], "ps shows an ended program as Z")
-    zpid = rows[2].split()[0]
-    step(b"cat /proc/" + zpid + b"/status\n", [b"$ cat /proc/" + zpid + b"/status", b"Name:\techo", b"State:\tZ", b"Pid:\t" + zpid, b"ExitCode:\t0"], "a Z program's status")
+    rows = step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ Z echo hi"), re.compile(rb"\d+ R ps")], "ps shows an ended program as Z")
+    zpid = rows[3].split()[0]
+    step_re(b"cat /proc/" + zpid + b"/status\n", [b"$ cat /proc/" + zpid + b"/status", b"Name:\techo", b"State:\tZ", b"Pid:\t" + zpid, re.compile(rb"PPid:\t\d+"), b"ExitCode:\t0"], "a Z program's status")
     step(b"set r = wait $e\n", [b"$ set r = wait $e"], "wait for it")
-    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R ps")], "ps once it is waited for")
+    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R ps")], "ps once it is waited for")
 
     # a program's arguments and environment at Linux's size (LLIM3, OD408): the startup message and the spawn request carry strings in a VMO. ish sets 40 variables (its `$env`
     # binding: they end with this session) and a program started by it is given all of them; and `busybox sh -c` makes one command line of 131,072 words (262,143 bytes: the strings
