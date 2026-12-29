@@ -1058,11 +1058,11 @@ pub fn choose_profile(
                     let Some(pw) = console.line("password: ", true) else {
                         return Err(47);
                     };
-                    if authd.set(&name, &pw) != "ok" {
+                    if authd.set(name, &pw) != "ok" {
                         console.say("the credential could not be set\r\n");
                         return Err(48);
                     }
-                    let Some(l) = setup_profile(&name) else {
+                    let Some(l) = setup_profile(name) else {
                         return Err(49);
                     };
                     profiles.push(l.clone());

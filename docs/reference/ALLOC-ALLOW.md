@@ -38,50 +38,37 @@ allocates infallibly later. The check finds the three names as words in a file. 
 One line per crate: name, version (the line is stale when `Cargo.lock` moves), and why a daemon may link it: "no alloc", or what it allocates and why that is acceptable.
 A crate a workspace manifest in the closure asks for directly carries `[direct: default-features=on|off features=a,b|none]`, the request its reason was written for (a manifest that asks for more fails the check). `Cargo.lock` lists a crate's dependencies for every target, so a crate that only another target needs (here `libc`, through `cpufeatures`) is listed too.
 
-- `scrypt 0.11.0` — [direct: default-features=off features=none] allocates: about 16 MiB, infallibly, on every password check, whatever its features. Not acceptable in the end; it is the password check of the `auth` crate (authd's, and the login's through `session.rs`), and FA8 replaces it with our own ROMix over a buffer authd reserves at startup. FA8 takes it and its tree off this list
-- `pbkdf2 0.12.2` — no alloc (default features off); scrypt's tree, leaves with it (FA8)
-- `hmac 0.12.1` — no alloc; scrypt's tree (FA8)
-- `sha2 0.10.9` — no alloc; scrypt's tree (FA8)
-- `salsa20 0.10.2` — no alloc; scrypt's tree (FA8)
-- `cipher 0.4.4` — no alloc (default features off); scrypt's tree (FA8)
-- `digest 0.10.7` — no alloc (default features off); scrypt's tree (FA8)
-- `crypto-common 0.1.7` — no alloc; scrypt's tree (FA8)
-- `generic-array 0.14.7` — no alloc (arrays on the stack); scrypt's tree (FA8)
-- `typenum 1.20.1` — no alloc (types only); scrypt's tree (FA8)
-- `block-buffer 0.10.4` — no alloc; scrypt's tree (FA8)
-- `inout 0.1.4` — no alloc; scrypt's tree (FA8)
-- `subtle 2.6.1` — no alloc; scrypt's tree (FA8)
-- `cfg-if 1.0.5` — no alloc (a macro); scrypt's tree (FA8)
-- `cpufeatures 0.2.17` — no alloc; scrypt's tree (FA8). It reads CPU features on x86 and AArch64 only: nothing on the RISC-V user target
-- `libc 0.2.191` — not linked on the user target: `cpufeatures` asks for it on other targets, and `Cargo.lock` lists it (FA8)
-- `version_check 0.9.5` — a build script's crate of `generic-array` and `typenum`: nothing of it is in a program (FA8)
+- `pbkdf2 0.12.2` — [direct: default-features=off features=hmac] no alloc: PBKDF2-HMAC writes into the caller's slice (`auth::romix`, FA8)
+- `hmac 0.12.1` — no alloc; under pbkdf2
+- `sha2 0.10.9` — [direct: default-features=off features=none] no alloc; the password hash (`auth::romix`)
+- `salsa20 0.10.2` — [direct: default-features=off features=none] no alloc; the Salsa20/8 core of `auth::romix`
+- `cipher 0.4.4` — no alloc (default features off); under the hashes
+- `digest 0.10.7` — no alloc (default features off); under the hashes
+- `crypto-common 0.1.7` — no alloc; under the hashes
+- `generic-array 0.14.7` — no alloc (arrays on the stack); under the hashes
+- `typenum 1.20.1` — no alloc (types only); under the hashes
+- `block-buffer 0.10.4` — no alloc; under the hashes
+- `inout 0.1.4` — no alloc; under the hashes
+- `subtle 2.6.1` — no alloc; under the hashes
+- `cfg-if 1.0.5` — no alloc (a macro); under the hashes
+- `cpufeatures 0.2.17` — no alloc; under the hashes. It reads CPU features on x86 and AArch64 only: nothing on the RISC-V user target
+- `libc 0.2.191` — not linked on the user target: `cpufeatures` asks for it on other targets, and `Cargo.lock` lists it
+- `version_check 0.9.5` — a build script's crate of `generic-array` and `typenum`: nothing of it is in a program
 
 ## Not yet converted
 
 A crate or a daemon that links alloc today, with the ticket that converts it. The list is the state of the tree when FA2 merged (after FA1 and FA3: `kcore` is not here
 because it left the closure, FA3; `kshared` is alloc-free). A row comes off in the change that converts its crate.
 
-- crate `proto` — FA8 (`proto::tty`), FA10 (`proto::net`, `netledger`)
+- crate `proto` — FA10 (`proto::net`, `netledger`)
 - crate `data` — FA9 (sessiond serves it)
 - crate `profile` — FA9
 - crate `memfs` — FA6
 - crate `doofs` — FA7
 - crate `fsfmt` — FA7
-- crate `auth` — FA8 (with its own ROMix)
 - crate `dhcp` — FA10
 - crate `nettcp` — FA11
 - crate `netcore` — FA12
-- daemon `consoled` — FA8
-- daemon `launcher` — FA8
-- daemon `devmgr` — FA8
-- daemon `authd` — FA8
-- daemon `registryd` — FA8
-- daemon `procd` — FA8
-- daemon `memd` — FA8
-- daemon `devd` — FA8
-- daemon `clockd` — FA8
-- daemon `rngd` — FA8
-- daemon `blkd` — FA8
 - daemon `memfsd` — FA6
 - daemon `fsd` — FA7
 - daemon `init` — FA9
@@ -99,12 +86,12 @@ the word `or_abort` in its files (comments and strings left out). A daemon's cou
 
 | Daemon | Sites |
 |---|---|
-| authd | 0 |
-| blkd | 0 |
+| authd | 5 |
+| blkd | 2 |
 | clockd | 0 |
-| consoled | 0 |
+| consoled | 4 |
 | devd | 1 |
-| devmgr | 0 |
+| devmgr | 8 |
 | dhcpc | 0 |
 | fsd | 2 |
 | init | 5 |

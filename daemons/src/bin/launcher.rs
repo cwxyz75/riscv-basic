@@ -15,17 +15,12 @@
 //! (MANAGE and TRANSFER only), for the asker to name as the payer of what it reads on the program's behalf.
 #![no_std]
 #![no_main]
-// (the heap-probe API is deprecated by FA4 (OD422); this server converts in its own ticket, FA6-FA13, and keeps the probes until then)
-#![allow(deprecated)]
 
-extern crate alloc;
-
-use alloc::collections::BTreeMap;
-use alloc::vec::Vec;
 use core::task::Poll;
+use falloc::{FMap, FVec, Reserved};
 use proto::file::status;
 use proto::launch;
-use proto::startup::{Head, Role, Startup};
+use proto::startup::{Head, Role, Startup, StartupError};
 use rt::abi;
 use rt::abi::signals;
 use rt::aread::{Reader, Sink};
@@ -92,7 +87,7 @@ const HOLD_TIMEOUT: u64 = 30_000;
 struct Launcher {
     core: Core<()>,
     /// The starts being served, by the number their keys carry.
-    pending: BTreeMap<u64, Start>,
+    pending: FMap<u64, Start>,
     next: u64,
     /// The job each program's job is made under.
     jobs: u64,
@@ -190,9 +185,9 @@ struct Start {
     image_vmo: u64,
     image: spawn::ImageRef,
     /// The startup message, for the load (it is delivered to the program).
-    startup: falloc::FVec<u8>,
+    startup: FVec<u8>,
     /// The handles the program is given, the request's after the image's; consumed by the load.
-    fwd: Vec<u64>,
+    fwd: FVec<u64>,
     strings: Option<Strings>,
 }
 
@@ -222,12 +217,10 @@ impl Start {
     fn begin(jobs: u64, rq: Req, txid: u32, msg: &[u8], hs: &[u64]) -> Result<(Start, Next), i32> {
         let no_memory = abi::status::Status::NoMemory.code();
         // (the copies the start owns are asked of the heap before anything is made: a refusal is NO_MEMORY and the connection lives)
-        let mut fwd: Vec<u64> = Vec::new();
-        if fwd.try_reserve_exact(hs.len().saturating_sub(1)).is_err() {
+        let Ok(fwd) = FVec::try_from_slice(hs.get(1..).unwrap_or(&[])) else {
             close_all(hs);
             return Err(no_memory);
-        }
-        fwd.extend_from_slice(hs.get(1..).unwrap_or(&[]));
+        };
         let mut st = Start {
             rq,
             txid,
@@ -239,7 +232,7 @@ impl Start {
                 offset: 0,
                 len: 0,
             },
-            startup: falloc::FVec::new(),
+            startup: FVec::new(),
             fwd,
             strings: None,
         };
@@ -247,14 +240,21 @@ impl Start {
         let req = launch::decode_spawn(msg).map_err(|_| status::BAD_REQUEST)?;
         // Element 0 is the image VMO; the rest are forwarded and must all be named by the
         // startup message (an unnamed handle would be authority handed over by mistake).
-        let startup = (!hs.is_empty())
-            .then(|| Startup::decode_head(req.startup, hs.len() - 1))
-            .and_then(Result::ok)
-            // (an inline message's strings are checked here too; a split one's are in a VMO the program checks the copy of)
-            .filter(|h| {
-                h.strings_handle.is_some() || h.with_strings(&req.startup[h.head_len..]).is_ok()
-            })
-            .ok_or(status::BAD_REQUEST)?;
+        // (a refusal of memory is not a bad message)
+        let startup_status = |e| match e {
+            StartupError::NoMemory => no_memory,
+            _ => status::BAD_REQUEST,
+        };
+        if hs.is_empty() {
+            return Err(status::BAD_REQUEST);
+        }
+        let startup = Startup::decode_head(req.startup, hs.len() - 1).map_err(startup_status)?;
+        // (an inline message's strings are checked here too; a split one's are in a VMO the program checks the copy of)
+        if startup.strings_handle.is_none() {
+            startup
+                .with_strings(&req.startup[startup.head_len..])
+                .map_err(startup_status)?;
+        }
         // (KLIM4: the image is streamed from its VMO as the program is made, never copied whole into this heap: a request that names bytes past the VMO's
         // end is BAD_REQUEST, and what the program's job cannot hold is refused where its memory is made. The handle stays open until the start is over)
         if spawn::VmoSource::new(st.image_vmo, req.image_offset, req.image_len).is_none() {
@@ -405,12 +405,8 @@ impl Launcher {
     fn spawn_for(&mut self, rq: Req, msg: &[u8], hs: &[u64]) {
         let key = rq.key;
         let txid = proto::file::peek_txid(msg).unwrap_or(0);
-        // (the map's node is asked of the heap before anything is made)
-        if !svc::tree_ask(
-            &mut service::HeapRoom,
-            8 + core::mem::size_of::<Start>(),
-            self.pending.len(),
-        ) {
+        // (the map's room is made before anything else is: the insert below cannot fail)
+        if self.pending.reserve(1).is_err() {
             close_all(hs);
             return self.reply(rq, txid, abi::status::Status::NoMemory.code());
         }
@@ -423,7 +419,7 @@ impl Launcher {
         match next {
             Next::Answer(res) => self.answer(start, res),
             Next::Waiting { .. } => {
-                self.pending.insert(id, start);
+                self.pending.insert_reserved(id, start).map(drop).reserved();
                 let port = self.core.port();
                 // (the client's end, for its closing: the parked connection is not watched by the loop)
                 let gone = self.core.channel_of(key).is_some_and(|ch| {
@@ -512,12 +508,9 @@ impl Launcher {
         );
         // (the program holds its job now; ours, and the image's handle, are closed with the start)
         drop(st);
-        let mut hv: Vec<u64> = Vec::new();
         let bytes = service::try_copy(&launch::reply_bytes(txid, 0));
-        if job.status != 0
-            || bytes.is_none()
-            || hv.try_reserve_exact(launch::REPLY_HANDLES).is_err()
-        {
+        let hv = FVec::try_with_capacity(launch::REPLY_HANDLES);
+        let (0, Some(bytes), Ok(mut hv)) = (job.status, bytes, hv) else {
             // (the program is ended with its last handle, and its job with it)
             sys::handle_close(proc);
             if job.status == 0 {
@@ -529,10 +522,10 @@ impl Launcher {
                 no_memory
             };
             return self.reply(rq, txid, s);
-        }
-        hv.push(proc);
-        hv.push(job.a1 as u64);
-        let _ = self.core.reply_handles(rq, bytes.unwrap_or_default(), hv);
+        };
+        hv.try_push(proc).reserved();
+        hv.try_push(job.a1 as u64).reserved();
+        let _ = self.core.reply_handles(rq, bytes, hv);
     }
 }
 
@@ -564,7 +557,7 @@ pub fn app_main() -> i32 {
             HOLD_TIMEOUT,
             rt::service::Frame::Launch,
         ),
-        pending: BTreeMap::new(),
+        pending: FMap::new(),
         next: 1,
         jobs,
     };

@@ -13,10 +13,6 @@
 //! Every decision is logged as one structured line (`memd: ...`) unless the parent asked for quiet (`QUIET=1`).
 #![no_std]
 #![no_main]
-// (the heap-probe API is deprecated by FA4 (OD422); this server converts in its own ticket, FA6-FA13, and keeps the probes until then)
-#![allow(deprecated)]
-
-extern crate alloc;
 
 use proto::memd::{self as pm, Act, Job, Level, Reactor, Stat};
 use proto::startup::Role;
@@ -25,7 +21,7 @@ use rt::abi::signals;
 use rt::service::{self, Core, Req, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
-use svc::{AccountId, Limits, Room};
+use svc::{AccountId, Limits};
 
 static QUIET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 macro_rules! say {
@@ -41,8 +37,6 @@ const PRESSURE_KEY: u64 = 1 << 63;
 const LEVELS: u32 = signals::PRESSURE_NORMAL | signals::PRESSURE_LOW | signals::PRESSURE_CRITICAL;
 // (There is no count of marks, scopes, clients or pagers: scopes and marks come only from trusted callers, a client is one connection of an account
 // of its own, and each insert asks the heap for room first; a pager is a registered client, so there are never more than there are clients.)
-/// What a scope costs the heap, a mark and a pager's entry in the set (a share of the nodes of the maps, and the key).
-const SCOPE_BYTES: usize = 256;
 /// The exit code a job ended by `memd` is given.
 const OOM_EXIT: i32 = -137;
 
@@ -259,15 +253,6 @@ impl Memd {
     /// Mark `job` (a handle this function owns). `false` if the heap has no room for the mark: the handle is closed and nothing changed.
     fn add_mark(&mut self, job: u64, scope: Option<u32>) -> bool {
         let koid = sys::koids(job).a1 as u64;
-        let nodes = svc::tree_ask(
-            &mut service::HeapRoom,
-            pm::Book::MARK_ENTRY,
-            self.book.marks_len(),
-        ) && svc::tree_ask(&mut service::HeapRoom, 8, self.book.scope_marks_len(scope));
-        if !nodes {
-            sys::handle_close(job);
-            return false;
-        }
         match self.book.add_mark(koid, job, scope) {
             Ok(true) => {}
             Ok(false) => {
@@ -446,12 +431,7 @@ impl Service for Memd {
                 Some(pages) => {
                     let Class::Client(scope) = class else { return };
                     let old = self.core.conn(key).and_then(|c| c.pager);
-                    // (a pager is a registered client, so there are at most as many as clients; its entry asks the heap)
-                    if old.is_none()
-                        && !svc::tree_ask(&mut service::HeapRoom, 8, self.book.pagers_len())
-                    {
-                        return self.reply(rq, txid, pm::status::NO_ROOM, &[]);
-                    }
+                    // (a pager is a registered client, so there are at most as many as clients; `pager_set` takes its entry's room first)
                     if let Some(c) = self.core.conn_mut(key) {
                         c.pager = Some(pages);
                     }
@@ -584,18 +564,8 @@ impl Memd {
             }
         };
         let listener = hs[0];
-        // (the scope's room first: its record, and its account, which `open_account` asks the heap for)
-        let account = if service::HeapRoom.room(SCOPE_BYTES)
-            && svc::tree_ask(
-                &mut service::HeapRoom,
-                pm::Book::SCOPE_ENTRY,
-                self.book.scopes_len(),
-            ) {
-            self.core.open_account(svc::ROOT, Limits::NONE).ok()
-        } else {
-            None
-        };
-        let Some(account) = account else {
+        // (the scope's account first; its record's room is taken by `Book::open_scope` below, and what was made before is undone if there is none)
+        let Ok(account) = self.core.open_account(svc::ROOT, Limits::NONE) else {
             for &h in hs {
                 sys::handle_close(h);
             }
@@ -636,7 +606,7 @@ impl Memd {
             }
         };
         let Ok(opened) = self.book.open_scope(job, account.0) else {
-            // (the probes above said there was room: the heap changed since; the listener's connection and its account go)
+            // (no room for the record: the job's handle, the listener's connection and its account go)
             sys::handle_close(job);
             if offered {
                 sys::handle_close(hs[2]);

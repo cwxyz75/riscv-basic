@@ -17,8 +17,6 @@ macro_rules! say {
     };
 }
 
-extern crate alloc;
-
 use clockmodel::{ClockModel, Quality};
 use proto::clock as pc;
 use proto::devmgr;

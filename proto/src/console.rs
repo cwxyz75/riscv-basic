@@ -242,6 +242,11 @@ pub fn encode_event(e: Event) -> Result<FVec<u8>, NoMemory> {
 
 /// [`encode_event`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
 pub fn encode_event_into(out: &mut FVec<u8>, e: Event) -> Result<(), NoMemory> {
+    out.try_extend_from_slice(&event_bytes(e))
+}
+
+/// The bytes of [`encode_event`], with no allocation.
+pub fn event_bytes(e: Event) -> [u8; 10] {
     let (kind, a, b) = match e {
         Event::Resize { cols, rows } => (1u16, cols, rows),
         Event::Interrupt => (2, 0, 0),
@@ -250,9 +255,12 @@ pub fn encode_event_into(out: &mut FVec<u8>, e: Event) -> Result<(), NoMemory> {
         Event::JobQuit => (5, 0, 0),
         Event::JobStop => (6, 0, 0),
     };
-    let mut w = Enc::new(out, 10)?;
-    w.u32(EVENT_TXID).u16(kind).u16(a).u16(b);
-    w.done()
+    let mut m = [0u8; 10];
+    m[0..4].copy_from_slice(&EVENT_TXID.to_le_bytes());
+    m[4..6].copy_from_slice(&kind.to_le_bytes());
+    m[6..8].copy_from_slice(&a.to_le_bytes());
+    m[8..10].copy_from_slice(&b.to_le_bytes());
+    m
 }
 
 /// `None` for anything that is not an event (a reply, a malformed message).
