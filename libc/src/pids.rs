@@ -4,8 +4,8 @@
 //! A process with no such connection (the kernel tests start programs so) has no PID but what it makes up: it reads as 1, a `fork` child is
 //! numbered by its process koid, and nothing is told anyone.
 
+use crate::sync::Mutex;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use rt::sync::Mutex;
 use rt::sys;
 
 static CONN: AtomicU64 = AtomicU64::new(0);
@@ -13,7 +13,8 @@ static PID: AtomicU32 = AtomicU32::new(0);
 static PPID: AtomicU32 = AtomicU32::new(0);
 static PGRP: AtomicU32 = AtomicU32::new(0);
 /// The caught, ignored and blocked sets the server was last told. Held while they are read from the signal table and sent, so that two
-/// threads' changes arrive in the order they were made (the order is this lock, then the table's).
+/// threads' changes arrive in the order they were made (the order is this lock, then the table's). A library lock, so no handler runs under
+/// it (one that changed a disposition would wait for itself).
 static TOLD: Mutex<(u64, u64, u64)> = Mutex::new((u64::MAX, u64::MAX, u64::MAX));
 
 /// Start-up: who the server says this process is (0: there is none). The same call tells it what is so of the signal sets: this library
@@ -22,16 +23,18 @@ pub fn init(conn: u64) {
     if conn == 0 {
         return;
     }
-    let mut told = TOLD.lock();
-    let now = crate::sig::sets();
-    let Ok(h) = rt::pid::hello_with_sets(conn, now.0, now.1, now.2) else {
-        return;
-    };
-    *told = now;
-    CONN.store(conn, Ordering::Relaxed);
-    PID.store(h.pid, Ordering::Relaxed);
-    PPID.store(h.ppid, Ordering::Relaxed);
-    PGRP.store(h.pgid, Ordering::Relaxed);
+    crate::sig::quietly(|| {
+        let mut told = TOLD.lock();
+        let now = crate::sig::sets();
+        let Ok(h) = rt::pid::hello_with_sets(conn, now.0, now.1, now.2) else {
+            return;
+        };
+        *told = now;
+        CONN.store(conn, Ordering::Relaxed);
+        PID.store(h.pid, Ordering::Relaxed);
+        PPID.store(h.ppid, Ordering::Relaxed);
+        PGRP.store(h.pgid, Ordering::Relaxed);
+    });
 }
 
 /// The connection to the server (0: none).
@@ -60,11 +63,13 @@ pub fn publish() {
     if c == 0 || crate::spawn::in_vfork_child() {
         return;
     }
-    let mut told = TOLD.lock();
-    let now = crate::sig::sets();
-    if *told != now && rt::pid::sets(c, now.0, now.1, now.2).is_ok() {
-        *told = now;
-    }
+    crate::sig::quietly(|| {
+        let mut told = TOLD.lock();
+        let now = crate::sig::sets();
+        if *told != now && rt::pid::sets(c, now.0, now.1, now.2).is_ok() {
+            *told = now;
+        }
+    });
 }
 
 /// A `fork` child: the connection that was reserved for it in place of its parent's, which it closes (its copy), and its numbers.

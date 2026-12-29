@@ -508,6 +508,8 @@ unsafe extern "C" fn os_fork_child_main(ctx: *mut Ctx, _a1: usize, lib: usize) -
     crate::sig::renew_signalfds();
     crate::sig::fork_child();
     crate::pids::fork_child(CHILD_CONN.load(Ordering::SeqCst), pid, ppid);
+    // (the server gave this process what it had been told of its parent; a fork from a handler has another mask)
+    crate::pids::publish();
     crate::reactor::fork_child();
     crate::spawn::fork_child();
     crate::fd::fork_child();

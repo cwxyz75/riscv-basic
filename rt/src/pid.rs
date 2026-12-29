@@ -38,8 +38,9 @@ fn call(
     got: &mut [u64],
     rep: &mut [u8],
 ) -> Result<(Reply, usize, usize), i32> {
+    // (never given up for a signal: `pidd` never waits for a client, and a call given up would leave it untold)
     let (len, n) =
-        crate::rpc::call(ch, &req.to_bytes(), send, rep, got, u64::MAX).map_err(|e| {
+        crate::rpc::call_whole(ch, &req.to_bytes(), send, rep, got, u64::MAX).map_err(|e| {
             // (closing is right whether the handles went or not: a value that went names nothing)
             for &h in send {
                 sys::handle_close(h);

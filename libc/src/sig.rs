@@ -375,6 +375,11 @@ pub fn vfork_restore() {
         CHILD_SET.store(0, Ordering::Release);
         notify_int(handled);
     }
+    // (the child ran on this thread: what it said of its mask is not the parent's. The server is told by `vfork_return`)
+    let me = me();
+    if is_initial(me) {
+        BLOCKED.store(me.mask.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
 }
 
 /// Whether the shell has been told that this program handles SIGINT (so that Ctrl-C is passed to it as a signal, not an end).
@@ -424,6 +429,34 @@ fn initial_is_me() {
 
 fn is_initial(t: &SignalState) -> bool {
     t as *const SignalState as usize == INITIAL.load(Ordering::Relaxed)
+}
+
+/// A thread's mask was put back (a handler returned, a wait's temporary mask ended): the server's copy of the initial thread's follows it,
+/// whatever was said of the temporary one meanwhile.
+fn mask_restored(t: &SignalState) {
+    if is_initial(t) {
+        let mask = t.mask.load(Ordering::Relaxed);
+        if BLOCKED.swap(mask, Ordering::Relaxed) != mask {
+            crate::pids::publish();
+        }
+    }
+}
+
+/// Put back the mask [`swap_blocked`] answered.
+pub fn restore_blocked(old: u64) {
+    swap_blocked(old);
+    mask_restored(me());
+}
+
+/// Run `f`, a call of the library's own inside another (or at its edge): signals are not delivered as it is left, and it is no effect of
+/// the call around it.
+pub(crate) fn quietly<R>(f: impl FnOnce() -> R) -> R {
+    let _depth = Depth::raise();
+    let me = me();
+    let effect = me.effect.load(Ordering::Relaxed);
+    let r = f();
+    me.effect.store(effect, Ordering::Relaxed);
+    r
 }
 
 /// The signals that are caught, ignored and blocked (bit `n - 1` for signal `n`), as the process server is told them.
@@ -834,6 +867,7 @@ fn deliver_from(mut look: bool) -> Delivered {
                     }
                 });
                 me.mask.store(mask, Ordering::Relaxed);
+                mask_restored(me);
                 out.ran = true;
                 if flags & SA_RESTART == 0 {
                     out.restart = false;
@@ -1531,6 +1565,7 @@ pub unsafe extern "C" fn sigsuspend(mask: *const u64) -> c_int {
     let old = swap_blocked(*mask);
     while !matches!(wait_any(&[], u64::MAX, false), Wait::Interrupted) {}
     me().mask.store(old, Ordering::Relaxed);
+    mask_restored(me());
     errno::set(EINTR);
     -1
 }

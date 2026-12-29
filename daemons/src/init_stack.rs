@@ -2,7 +2,7 @@
 //! dies (OD476). `init` is this alone; `initdemo` compiles it too (by `#[path]`, as it does `session.rs`), so that the restart can be tried on a
 //! machine with a process server that is made to die. Both must have taken the root job and resource (`rt::roots::take_from`).
 
-use falloc::OrAbort;
+use falloc::{OrAbort, Reserved};
 use proto::startup::Role;
 
 /// The most times the process server is started.
@@ -56,6 +56,13 @@ fn start_memd(
     let ctl = sys::channel_create();
     let att = sys::channel_create();
     if ctl.status != 0 || att.status != 0 {
+        sys::handle_close(res);
+        for c in [&ctl, &att] {
+            if c.status == 0 {
+                sys::handle_close(c.a1 as u64);
+                sys::handle_close(c.a2 as u64);
+            }
+        }
         return None;
     }
     let (ctl_mine, ctl_theirs) = (ctl.a1 as u64, ctl.a2 as u64);
@@ -71,16 +78,27 @@ fn start_memd(
         ],
     )
     .or_abort("startup message");
-    let bytes = startup.encode_inline().ok()?;
+    // (the two ends kept are closed on any refusal from here)
+    let refuse = |hs: &[u64]| {
+        for &h in hs {
+            sys::handle_close(h);
+        }
+        None
+    };
+    let Ok(bytes) = startup.encode_inline() else {
+        return refuse(&[res, ctl_mine, ctl_theirs, att_memd, att_sessiond]);
+    };
     let handles = [res, ctl_theirs, att_memd];
-    let p = spawn_registered(pidd, bin, b"memd", &bytes, &handles, false, services)?;
+    let Some(p) = spawn_registered(pidd, bin, b"memd", &bytes, &handles, false, services) else {
+        return refuse(&[ctl_mine, att_sessiond]);
+    };
     sys::handle_close(p);
     // the policy first, and its answer, so that it is in force before any session opens its scope
     let flags = if honor { proto::memd::HONOR_OFFERS } else { 0 };
     if !proto::memd::encode_request(1, proto::memd::OP_POLICY, &[flags]).is_ok_and(|req| {
         sys::channel_write(ctl_mine, req.as_ptr(), req.len(), core::ptr::null(), 0).status == 0
     }) {
-        return None;
+        return refuse(&[ctl_mine, att_sessiond]);
     }
     let w = sys::object_wait(
         ctl_mine,
@@ -88,7 +106,7 @@ fn start_memd(
         sys::clock_get() + 3000,
     );
     if w.status != 0 {
-        return None;
+        return refuse(&[ctl_mine, att_sessiond]);
     }
     let mut buf = [0u8; 32];
     sys::channel_read(
@@ -114,11 +132,26 @@ fn spawn_registered(
     connected: bool,
     job: u64,
 ) -> Option<u64> {
-    let mut r = rt::pid::reserve(pidd, proto::pid::reserve::AUTOREAP).ok()?;
-    let mut hs = falloc::FVec::try_from_slice(handles).ok()?;
+    // (the handles are consumed, whatever comes of it)
+    let refuse = |hs: &[u64]| {
+        for &h in hs {
+            rt::sys::handle_close(h);
+        }
+        None
+    };
+    let Ok(mut r) = rt::pid::reserve(pidd, proto::pid::reserve::AUTOREAP) else {
+        return refuse(handles);
+    };
+    let mut hs = falloc::FVec::new();
+    if hs
+        .try_reserve(handles.len() + 1)
+        .and_then(|()| hs.try_extend_from_slice(handles))
+        .is_err()
+    {
+        return refuse(handles);
+    }
     if connected {
-        hs.try_reserve(1).ok()?;
-        hs.try_push(r.take_conn()).ok()?;
+        hs.try_push(r.take_conn()).reserved();
     }
     let gate = rt::pid::Gate::new(pidd, r.take_token(), rt::pid::name_strings(name, job), 0);
     bin.spawn_gated(bytes, &hs, job, gate).ok()

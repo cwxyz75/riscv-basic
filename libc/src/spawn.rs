@@ -960,6 +960,8 @@ extern "C" {
 fn vfork_return(end: Result<c_int, i32>) -> ! {
     VFORK_ACTIVE.store(0, Ordering::Relaxed);
     crate::sig::vfork_restore();
+    // (another thread may have told the server of the child's dispositions meanwhile)
+    crate::pids::publish();
     crate::fd::vfork_leave();
     // (after the parent's signal state is back: a child that is over is a SIGCHLD of the parent's)
     let pid = end.unwrap_or_else(ended_child);

@@ -7,7 +7,7 @@ and kills `pidd` once twelve processes run, which the script brings about with a
   * the first session works, and its programs have PIDs;
   * when `pidd` dies the session and everything in it ends, and `init` says that it starts again;
   * the new session works as the first did: its table is new (the shell has the PID the first one had), a program can be started, waited for and
-    listed, and nothing of the old session is there;
+    listed, and its `ps` lists the shell and itself alone;
   * `halt` still powers the machine off, and the kernel finds nothing left over.
 
 A disk is attached, and each session mounts its volume: the second one's `devmgr`, `volmgr` and `fsd` claim what the first one's held.
@@ -99,11 +99,17 @@ def use(s, what, broken):
     """What a working session does: the shell's PID, and a program listed beside it."""
     s.type(b"ps")
     s.find(rb"PID STATE COMMAND", f"{what}: ps")
-    sh = int(s.find(rb"^(\d+) R sh$", f"{what}: the shell in ps").group(1))
-    ps = int(s.find(rb"^(\d+) R ps$", f"{what}: ps in ps").group(1))
+    rows = [s.next_line(f"{what}: a row of ps") for _ in range(2)]
+    matched = [re.fullmatch(rb"(\d+) R " + name, row) for name, row in zip([b"sh", b"ps"], rows)]
+    if not all(matched):
+        fail(s, f"{what}: ps does not list the shell and itself: {rows}")
+    sh, ps = (int(m.group(1)) for m in matched)
     if ps <= sh:
         fail(s, f"{what}: ps has PID {ps}, not above the shell's {sh}")
     s.type(b"busybox echo " + what.encode() + b" | busybox cat")
+    # (the echo of the command comes at once: `ps` had no third row)
+    if (line := s.next_line(f"{what}: the next command")) != b"$ busybox echo " + what.encode() + b" | busybox cat":
+        fail(s, f"{what}: after the rows of ps came {line!r}")
     s.find(rb"^" + (b"nothing" if broken else what.encode()) + rb"$", f"{what}: a pipeline")
     return sh
 
