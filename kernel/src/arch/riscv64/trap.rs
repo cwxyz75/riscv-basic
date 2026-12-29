@@ -772,6 +772,7 @@ fn window_trap(frame: &mut TrapFrame, cause: u64) {
         // (ODV1: a wake the hart still owes, from a queue made where no wake could be: one load when nothing is owed)
         crate::deferred::kick_owed();
     } else {
+        crate::pause::interrupted();
         let (ipi, devices) = claim_file();
         let reasons = if ipi { crate::smp::ipi_interrupt() } else { 0 };
         let mut ask = reasons & crate::percpu::IPI_RESCHED != 0 && crate::thread::reschedule_fast();

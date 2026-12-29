@@ -6,7 +6,7 @@
 
 use kcore::pause::{
     covering, covering_with, covering_witnessed, covers, decode, encode, overlap, pack,
-    parse_stall_arg, paused_total, rearm, unpack, was_not_run, worst_of, Cover, HartRing,
+    parse_stall_arg, paused_total, rearm, stopped_for, unpack, worst_of, Cover, HartRing,
     Resampler, Verdict, FLOOR_US, MAX_COVERED_IN_A_ROW, RING,
 };
 
@@ -436,20 +436,18 @@ fn harts_overdue_now_count_as_late_inside_the_window() {
 }
 
 /// A hart starved by the host is one hart late, which `covering` cannot tell from a kernel that held interrupts off. A thread that
-/// spins on the hart can: the late interrupt is the first since its stamp, and the stamp is no younger than the deadline.
+/// spins on the hart can: at the first interrupt since its stamp, the time since the stamp is time in which the hart ran nothing.
 #[test]
-fn a_hart_is_shown_not_to_have_run_only_by_its_first_interrupt_after_a_stamp_taken_before_the_deadline(
-) {
-    // (stamp at 100, due at 1_000, slack 10, stamped with 7 interrupts taken)
-    assert!(was_not_run(100, 7, 8, 1_000, 10));
-    assert!(was_not_run(1_010, 7, 8, 1_000, 10), "within the slack");
-    // the thread went on running past the deadline: the interrupt was not armed for then, the kernel's fault
-    assert!(!was_not_run(1_011, 7, 8, 1_000, 10));
+fn a_hart_is_shown_stopped_only_by_its_first_interrupt_since_a_stamp() {
+    // (stamp at 100, taken with 7 interrupts)
+    assert_eq!(stopped_for(100, 7, 8, 30_100), 30_000);
     // another interrupt came in between (an inter-hart one, or a switch's timer): the kernel ran, and may have held the hart
-    assert!(!was_not_run(100, 7, 9, 1_000, 10));
-    assert!(!was_not_run(100, 7, 7, 1_000, 10));
+    assert_eq!(stopped_for(100, 7, 9, 30_100), 0);
+    assert_eq!(stopped_for(100, 7, 7, 30_100), 0);
     // the count wraps
-    assert!(was_not_run(100, u64::MAX, 0, 1_000, 10));
+    assert_eq!(stopped_for(100, u64::MAX, 0, 130), 30);
+    // a thread that went on spinning until just before the interrupt: no stop, however late the interrupt was
+    assert_eq!(stopped_for(30_099, 7, 8, 30_100), 1);
 }
 
 #[test]

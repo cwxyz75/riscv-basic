@@ -1438,7 +1438,8 @@ fn debug_stat_value(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> u64 {
     }
     // 216 to 218 (T284, test kernels and the release-suite kernel; a release kernel answers 0 and does nothing). 216: whether a pause of
     // the host covered the window from `a2` (nanoseconds on the clock `clock_ns` reads) to now for a test whose bound is `a3`
-    // microseconds (two harts took a timer interrupt more than `a3` late inside it, `kcore::pause::covering`), as (hart << 48) |
+    // microseconds (two harts took a timer interrupt more than `a3` late inside it, `kcore::pause::covering`, or one hart was shown not to
+    // have run that long, OD469), as (hart << 48) |
     // microseconds late of the worst, 0 for none. 217: how long the harts were not taking their timer interrupts inside that window,
     // summed over the harts, counting samples at least 2 ms late (microseconds). 218 (the one selector with an effect, bounded: the
     // debug resource is the trusted suite's, HD4): for the next `a2` milliseconds (at most 60 s, so a test that dies with it on does

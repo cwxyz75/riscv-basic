@@ -617,7 +617,7 @@ a release kernel answers all ones (the translate path is not compiled into it), 
 selector it needs the debug resource with INSPECT.
 
 `which` 216 to 218 (T284) are the **pause detector**, answered by test kernels and the release-suite kernel (a release kernel answers 0
-and does nothing; the recording itself runs in every kernel: a `time` read and a few relaxed atomics per arm of the timer). Each hart
+and does nothing; the recording itself runs in every kernel: a `time` read and a few relaxed atomics per arm of the timer, and a count per interrupt). Each hart
 records how late it took its own timer interrupt against what it programmed into `stimecmp` (`kcore::pause::rearm`: a value already
 past is due from the moment it was written, unless an interrupt still pending was due earlier; a re-arm that cancels an interrupt
 already due counts as that interrupt, late by as much), keeping the newest 128 that were at least 200 us late; after taking a timer
@@ -627,7 +627,9 @@ interrupt it arms a sentinel 1 ms ahead until the handler arms its next event.
   microseconds. It returns whether a **pause of the host** covered the window: at least two harts (the one hart, on a one-hart machine)
   took a timer interrupt more than `a3` late whose late span (from its due time to when it was taken) meets the window, as (hart << 48) |
   microseconds late of the worst, or 0. One hart late alone is not a pause: a hart that ran with interrupts off or waited for a lock in
-  its timer handler looks the same, and a pause of the emulator stops every vCPU at once. A hart that is late **now** counts too (T287):
+  its timer handler looks the same, and a pause of the emulator stops every vCPU at once. The exception (OD469) is a hart shown not
+  to have run for more than `a3`, which needs a thread of the kernel's own tests stamping it; no user thread does, so it does not
+  arise for a window a program asks about. A hart that is late **now** counts too (T287):
   an online hart other than the caller's whose armed interrupt fell due more than `a3` ago and has not been taken (the window ends now,
   so its span meets it), since a hart the host still has stopped when the window is judged has taken nothing that would record it. Like a
   late sample, an overdue hart may instead be one running with interrupts off (a lock holder and a hart spinning for it): two such

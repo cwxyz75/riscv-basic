@@ -128,9 +128,9 @@ to say nothing about whether that happened. Two tools now say it:
   the test's bound inside it (the one hart on a one-hart machine): a pause of the host stops every vCPU at once, while a kernel that
   holds interrupts off or waits for a lock in its timer handler does it on one hart. The host can also leave one vCPU thread off its
   CPUs and run the others (OD469): that covers a window only where it is shown. The latency test's three hogs (pinned to hart 0 with the
-  probe) stamp the hart as they spin (`pause::ran`), and a late timer interrupt that is the first interrupt since a stamp taken before it
-  was due means the hart executed nothing in between (`kcore::pause::was_not_run`). A failure that names "a timer interrupt ... late on
-  hart N alone (not taken for a pause of the host ...)" is therefore one with no such proof. While a test measures, every hart keeps a deadline
+  probe) stamp the hart as they spin (`pause::ran`), and at the first interrupt since a stamp the time since it is time in which the hart
+  executed nothing (`kcore::pause::stopped_for`). A failure that names "a timer interrupt ... late on hart N alone (not taken for a pause
+  of the host ...)" is one whose lateness no such stop explains. While a test measures, every hart keeps a deadline
   at most 1 ms ahead (the heartbeat, `pause::watch`, `debug_stat` 218), and after taking a timer interrupt a hart arms a 1 ms sentinel
   until its handler arms the next event, so a stopped hart is late for something wherever the stop lands (without these, stalls were
   seen to land between a taken interrupt and the re-arm, unseen). A hart that is late **now**, its armed interrupt overdue and not taken
