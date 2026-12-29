@@ -123,29 +123,38 @@ fn a_read_only_node_refuses_attribute_changes_but_reads_them() {
 
 #[test]
 fn attributes_are_charged_to_the_metadata_quota_and_come_back() {
+    // (the limit is what the tree holds after the first attribute and 150 bytes: the same steps on an unlimited tree say what that is)
+    let max_meta = {
+        let mut probe = Fs::new(Limits::default()).unwrap();
+        let f = probe.create_file(ROOT, b"f").unwrap();
+        probe
+            .attr_set(f, b"k", AttrType::Bytes, &[0u8; 100])
+            .unwrap();
+        probe.meta_used() + 150
+    };
     let mut fs = Fs::new(Limits {
-        max_meta: 400,
+        max_meta,
         ..Limits::default()
     })
     .unwrap();
     let f = fs.create_file(ROOT, b"f").unwrap(); // 97
-    let base = fs.meta_used();
+    let base = fs.meta_counted();
     fs.attr_set(f, b"k", AttrType::Bytes, &[0u8; 100]).unwrap(); // 1 + 100 + 32
-    assert_eq!(fs.meta_used(), base + 133);
+    assert_eq!(fs.meta_counted(), base + 133);
     assert_eq!(
         fs.attr_set(f, b"k2", AttrType::Bytes, &[0u8; 200]),
         Err(Error::Quota),
         "over the quota, nothing changes"
     );
-    assert_eq!(fs.meta_used(), base + 133);
+    assert_eq!(fs.meta_counted(), base + 133);
     fs.attr_set(f, b"k", AttrType::Bytes, &[0u8; 10]).unwrap(); // replacing credits the old value
-    assert_eq!(fs.meta_used(), base + 43);
+    assert_eq!(fs.meta_counted(), base + 43);
     fs.attr_remove(f, b"k").unwrap();
-    assert_eq!(fs.meta_used(), base);
+    assert_eq!(fs.meta_counted(), base);
     fs.attr_set(f, b"k", AttrType::Bytes, b"v").unwrap();
     fs.unlink(ROOT, b"f").unwrap();
     assert_eq!(
-        fs.meta_used(),
+        fs.meta_counted(),
         0,
         "a freed node returns its attributes' cost"
     );
@@ -1106,9 +1115,9 @@ fn a_value_of_four_kib_sets_and_reads_back_and_one_more_byte_is_too_big() {
         4096,
         "a refused set changes nothing"
     );
-    let used = fs.meta_used();
+    let used = fs.meta_counted();
     fs.attr_set(f, b"big", AttrType::Bytes, b"short").unwrap();
-    assert_eq!(fs.meta_used(), used - 4096 + 5);
+    assert_eq!(fs.meta_counted(), used - 4096 + 5);
 }
 
 /// IOL2: there is no count of indexes (the 17th was `Quota`); what bounds them is the metadata quota each pays.
@@ -1131,8 +1140,9 @@ fn twenty_indexes_are_made_and_the_quota_is_what_bounds_them() {
         assert_eq!(r.hits.len(), 1, "{name}");
     }
     // a small quota refuses the index it cannot pay for, with `Quota`
+    // (an index costs the heap too: its chunk and the two maps' first chunks)
     let mut fs = Fs::new(Limits {
-        max_meta: 600,
+        max_meta: 8 * 1024,
         ..Limits::default()
     })
     .unwrap();
