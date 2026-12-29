@@ -1140,8 +1140,9 @@ fn twenty_indexes_are_made_and_the_quota_is_what_bounds_them() {
         assert_eq!(r.hits.len(), 1, "{name}");
     }
     // a small quota refuses the index it cannot pay for, with `Quota`
+    // (an index costs the heap too: its chunk and the two maps' first chunks)
     let mut fs = Fs::new(Limits {
-        max_meta: 600,
+        max_meta: 8 * 1024,
         ..Limits::default()
     })
     .unwrap();

@@ -8,6 +8,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 thread_local! {
+    /// Allocations of this thread left before one is refused (0: none is).
+    static FAIL_AT: Cell<usize> = const { Cell::new(0) };
     /// The footprint of this thread's live blocks.
     static LIVE: Cell<usize> = const { Cell::new(0) };
 }
@@ -17,6 +19,14 @@ struct Counting;
 // SAFETY: every call is the system allocator's; only a thread-local counter is added.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        let refuse = FAIL_AT.try_with(|f| {
+            let n = f.get();
+            f.set(n.saturating_sub(1));
+            n == 1
+        });
+        if refuse == Ok(true) {
+            return std::ptr::null_mut();
+        }
         let _ = LIVE.try_with(|b| b.set(b.get().wrapping_add(block_footprint(l.size()))));
         System.alloc(l)
     }
@@ -187,4 +197,126 @@ fn the_limit_is_on_what_is_held() {
         "{held} held of {}",
         limits.max_meta
     );
+}
+
+/// Random operations, some with an allocation refused, at a limit that binds and at one that does not: after every step the charge
+/// covers what is held, and the limit is not passed by more than a vector's doubling.
+#[test]
+fn random_operations_with_refusals_stay_charged_and_within_the_limit() {
+    for seed in 1..=12u64 {
+        let max_meta = if seed % 2 == 0 { 96 * 1024 } else { 1 << 30 };
+        let base = live();
+        let mut fs = Fs::new(Limits {
+            max_nodes: 1 << 20,
+            max_meta,
+            ..Limits::default()
+        })
+        .unwrap();
+        let mut x = seed;
+        let mut r = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for step in 0..1500u32 {
+            let what = r(12);
+            let (a, b) = (r(60) as u32, r(60) as u32);
+            let mut name_a = [b'n'; 120];
+            name_a[0] = b'a' + (a % 26) as u8;
+            name_a[1] = b'a' + (a / 26) as u8;
+            let na = &name_a[..2 + (a as usize % 3) * 59];
+            let mut name_b = [b'n'; 120];
+            name_b[0] = b'a' + (b % 26) as u8;
+            name_b[1] = b'a' + (b / 26) as u8;
+            let nb = &name_b[..2 + (b as usize % 3) * 59];
+            let attr = [b'k', b'0' + (r(8) as u8)];
+            let value = [b'v'; 64];
+            let value = &value[..8 + 8 * r(8) as usize];
+            let ty = if r(2) == 0 {
+                AttrType::Bytes
+            } else {
+                AttrType::Text
+            };
+            let target = fs.lookup(ROOT, na).unwrap_or(ROOT);
+            FAIL_AT.with(|f| f.set(if r(4) == 0 { 1 + r(5) as usize } else { 0 }));
+            match what {
+                0 => drop(fs.create_file(ROOT, na)),
+                1 => drop(fs.mkdir(ROOT, na)),
+                2 => drop(fs.symlink(ROOT, na, value, ROOT)),
+                3 => drop(fs.mksock(ROOT, na, 0o600, 1, u64::from(step) + 1, None)),
+                4 => drop(fs.unlink(ROOT, na)),
+                5 => drop(fs.rename(ROOT, na, ROOT, nb)),
+                6 | 7 => drop(fs.attr_set(target, &attr, ty, value)),
+                8 => drop(fs.attr_remove(target, &attr)),
+                9 => drop(fs.make_index(&attr, ty)),
+                10 => drop(fs.retain(target)),
+                _ => fs.release(target),
+            }
+            FAIL_AT.with(|f| f.set(0));
+            let held = live() - base;
+            assert!(
+                fs.meta_used() >= held,
+                "seed {seed} step {step} op {what}: {} charged, {held} held",
+                fs.meta_used()
+            );
+            assert!(
+                held <= max_meta + max_meta / 8,
+                "seed {seed} step {step} op {what}: {held} of {max_meta}"
+            );
+        }
+    }
+}
+
+/// The back-fill of an index, and a change of an attribute's type under an index, at the limit.
+#[test]
+fn an_index_is_charged_and_refused_at_the_limit() {
+    let max_meta = 256 * 1024;
+    let base = live();
+    let mut fs = Fs::new(Limits {
+        max_nodes: 1 << 20,
+        max_meta,
+        ..Limits::default()
+    })
+    .unwrap();
+    for i in 0..16u8 {
+        fs.make_index(&[b'i', b'a' + i], AttrType::U64).unwrap();
+    }
+    let mut files = 0u32;
+    'fill: while let Ok(f) = fs.create_file(ROOT, name(files).as_bytes()) {
+        files += 1;
+        for i in 0..16u8 {
+            if fs
+                .attr_set(f, &[b'i', b'a' + i], AttrType::Bytes, &[1; 8])
+                .is_err()
+            {
+                break 'fill;
+            }
+        }
+    }
+    for k in 0..files {
+        let f = fs.lookup(ROOT, name(k).as_bytes()).unwrap();
+        for i in 0..16u8 {
+            let _ = fs.attr_set(f, &[b'i', b'a' + i], AttrType::U64, &[1; 8]);
+        }
+    }
+    let held = live() - base;
+    assert!(fs.meta_used() >= held);
+    assert!(held <= max_meta + max_meta / 8, "{held} of {max_meta}");
+    // (an index over values that are already there)
+    let _ = fs.make_index(b"ix", AttrType::Bytes);
+    let mut fs2 = Fs::new(Limits {
+        max_meta: 1 << 30,
+        max_nodes: 1 << 20,
+        ..Limits::default()
+    })
+    .unwrap();
+    for k in 0..500u32 {
+        let f = fs2.create_file(ROOT, name(k).as_bytes()).unwrap();
+        fs2.attr_set(f, b"late", AttrType::Bytes, &[7; 40]).unwrap();
+    }
+    let before = live();
+    let said = fs2.meta_used();
+    fs2.make_index(b"late", AttrType::Bytes).unwrap();
+    assert!(fs2.meta_used() - said >= live() - before);
 }

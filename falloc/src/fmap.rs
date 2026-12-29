@@ -598,6 +598,11 @@ impl<K, V> DoubleEndedIterator for Range<'_, K, V> {
 pub struct FSet<K>(FMap<K, ()>);
 
 impl<K: Ord> FSet<K> {
+    /// See [`FMap::has_room`].
+    pub fn has_room(&self, n: usize) -> bool {
+        self.0.has_room(n)
+    }
+
     /// See [`FMap::heap_bytes_with`].
     pub fn heap_bytes_with(&self, charge: impl Fn(u64) -> u64) -> u64 {
         self.0.heap_bytes_with(charge)

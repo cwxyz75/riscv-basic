@@ -449,7 +449,7 @@ struct Node<F> {
     attrs: Attrs,
     /// Bytes of attributes charged to `max_meta`.
     attr_cost: usize,
-    /// The heap the node holds beside its slot (`node_held`), as last counted into `Fs::items`.
+    /// The heap the node holds beside its slot, as last counted into `Fs::items` (`recount`).
     held: usize,
     /// Who pays for this file's bytes (the acting owner when it was made).
     owner: OwnerId,
@@ -1055,6 +1055,48 @@ impl<S: Store> Fs<S> {
         }
     }
 
+    /// What setting attribute `name` of `id` to `value` adds to the heap, about: the name and value, the node's vector, the
+    /// holders of the name and the index entry.
+    fn attr_growth(&self, id: NodeId, name: &[u8], ty: AttrType, value: &[u8]) -> usize {
+        let Ok(n) = self.node(id) else {
+            return 0;
+        };
+        let chunk = |entry: usize| price(falloc::fmap::CHUNK * entry);
+        let holder = chunk(core::mem::size_of::<(NodeId, ())>());
+        let old = n.attrs.get(name);
+        let mut g = match old {
+            Some((_, v)) => price(value.len()).saturating_sub(price(v.len())),
+            None => price(name.len()) + price(value.len()) + n.attrs.growth(),
+        };
+        if old.is_none() {
+            g += match self.attr_nodes.get(name) {
+                Some(h) if h.set.has_room(1) => 0,
+                Some(_) => holder,
+                None => {
+                    let map = if self.attr_nodes.has_room(1) {
+                        0
+                    } else {
+                        chunk(core::mem::size_of::<(FVec<u8>, Holders)>())
+                    };
+                    price(name.len()) + holder + map
+                }
+            };
+        }
+        if let (Some(k), Some(x)) = (self.index_key(name, ty, value), self.index_sets.get(name)) {
+            if id != ROOT {
+                let was = old
+                    .and_then(|(t, v)| self.index_key(name, *t, v))
+                    .map(|k| price(k.len()));
+                g += match was {
+                    Some(was) => price(k.len()).saturating_sub(was),
+                    None if x.set.has_room(1) => price(k.len()),
+                    None => price(k.len()) + chunk(core::mem::size_of::<(Entry<FVec<u8>>, ())>()),
+                };
+            }
+        }
+        g
+    }
+
     /// Count again what node `id` holds (after a change to its name, attributes, entries or target).
     fn recount(&mut self, id: NodeId) {
         if let Some(Some(n)) = self.nodes.get_mut(id as usize) {
@@ -1532,8 +1574,18 @@ impl<S: Store> Fs<S> {
         {
             return Err(Error::Quota);
         }
-        let grows = 3 * price(to_name.len()).saturating_sub(price(from_name.len()));
-        self.room(grows + self.dir_growth(to_dir))?;
+        // (a target freed at once gives back what it holds; its entry is the one the new name takes)
+        let back = match dst {
+            Some(d) if self.node(d)?.refs == 0 => self.node(d)?.held,
+            _ => 0,
+        };
+        let room = match dst {
+            Some(_) => 0,
+            None => self.dir_growth(to_dir),
+        };
+        self.room(
+            (3 * price(to_name.len()) + room).saturating_sub(3 * price(from_name.len()) + back),
+        )?;
         // (the room, all of it, before the target is removed: the new name three times over and its place in the destination)
         let (entry_name, node_name, set_name) = (copy(to_name)?, copy(to_name)?, copy(to_name)?);
         let reserved = self.dir_mut(to_dir)?.reserve(1);
@@ -2379,8 +2431,7 @@ impl<S: Store> Fs<S> {
         if new_cost > old_cost && self.meta + (new_cost - old_cost) > self.limits.max_meta {
             return Err(Error::Quota);
         }
-        let held = old.map_or(0, |(_, v)| price(name.len()) + price(v.len()));
-        self.room((price(name.len()) + price(value.len())).saturating_sub(held))?;
+        self.room(self.attr_growth(id, name, ty, value))?;
         // (the room, all of it, before the first change)
         let had = old.is_some();
         let value_copy = copy(value)?;
@@ -2479,6 +2530,7 @@ impl<S: Store> Fs<S> {
         // the back-fill: every value of that type must be indexable, and its entries are charged. Only the nodes that have the attribute are visited
         // (`attr_nodes`), twice: the work follows the attributes of that name, not the nodes of the tree
         let mut entries = 0usize;
+        let (mut keys_held, mut count) = (0usize, 0usize);
         for &i in self
             .attr_nodes
             .get(name)
@@ -2496,6 +2548,8 @@ impl<S: Store> Fs<S> {
                 if i != ROOT {
                     // (a key is as long as its value: the numbers are 8 bytes either way)
                     entries += v.len() + 8 + INDEX_ENTRY_OVERHEAD;
+                    keys_held += price(ty.key(v).map_or(0, |k| k.len()));
+                    count += 1;
                 }
             }
         }
@@ -2503,6 +2557,18 @@ impl<S: Store> Fs<S> {
         if self.meta + cost + entries > self.limits.max_meta {
             return Err(Error::Quota);
         }
+        // (the heap: the keys, the set's chunks, which entries that arrive in no order leave half full, and the two maps' entries)
+        let chunk = |entry: usize| price(falloc::fmap::CHUNK * entry);
+        let chunks = (count.div_ceil(falloc::fmap::CHUNK / 2) + 1)
+            * chunk(core::mem::size_of::<(Entry<FVec<u8>>, ())>());
+        let mut maps = 2 * price(name.len());
+        if !self.indexes.has_room(1) {
+            maps += chunk(core::mem::size_of::<(FVec<u8>, AttrType)>());
+        }
+        if !self.index_sets.has_room(1) {
+            maps += chunk(core::mem::size_of::<(FVec<u8>, Index)>());
+        }
+        self.room(keys_held + chunks + maps)?;
         // the new index is built aside, and the room for it in the two maps made, before anything changes
         let mut set: Names = FMap::new();
         for &i in self
@@ -2525,8 +2591,6 @@ impl<S: Store> Fs<S> {
             }
         }
         let keys: usize = set.keys().map(|e| price(e.key().len())).sum();
-        let blocks = usize::try_from(set.heap_bytes_with(price_u64)).unwrap_or(usize::MAX);
-        self.room(keys + blocks + 2 * price(name.len()))?;
         let (index_name, set_name) = (copy(name)?, copy(name)?);
         self.indexes.reserve(1)?;
         self.index_sets.reserve(1)?;
