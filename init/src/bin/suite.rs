@@ -41471,7 +41471,12 @@ fn memfsd_renames_under_memory_pressure_lose_nothing() -> Outcome {
     ensure!(moved > 0, "no rename was done before the first refusal");
     // (and replacements, with a little room given back first: the target goes only if the rename is done)
     for gone in files.split_off(files.len() - 20) {
-        ensure_eq!(tmp.unlink(&gone), Ok(()), "an unlink needs no memory");
+        // (`unlink` takes one name, in the directory it is asked of)
+        let r = match gone.strip_prefix(b"d/") {
+            Some(name) => d.unlink(name),
+            None => tmp.unlink(&gone),
+        };
+        ensure_eq!(r, Ok(()), "an unlink needs no memory");
     }
     let mut replaced = 0;
     for i in (0..40).step_by(2) {
@@ -41489,6 +41494,12 @@ fn memfsd_renames_under_memory_pressure_lose_nothing() -> Outcome {
     ensure!(
         sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 1).status != 0,
         "memfsd did not end"
+    );
+    // (the limit is lifted to look: what is checked is what the refusals left behind, and a listing needs memory of its own)
+    ensure_eq!(
+        st(sys::job_set_limits(mj, &[u64::MAX; 8])),
+        Some(S::Ok),
+        "the limit is lifted"
     );
     let mut listed: Vec<Vec<u8>> = Vec::new();
     let top = tmp.read_dir().map_err(|e| msg_e(e, line!()))?;
