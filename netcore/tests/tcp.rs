@@ -632,7 +632,10 @@ fn a_time_wait_record_is_silent_for_the_ack_it_expects_and_limits_the_others() {
             deliver(&mut n.a, std::slice::from_ref(&f), n.now);
             answered += frames(&mut n.a, n.now).len();
         }
-        assert!(answered < 100, "{what}: {answered} answers in one instant");
+        assert_eq!(
+            answered, 9,
+            "{what}: the record's 10 a second, one used above"
+        );
     }
     // a reset anywhere but at RCV.NXT does nothing
     deliver(&mut n.a, &[forged(&fin, next.wrapping_add(7), RST)], n.now);
@@ -2473,7 +2476,8 @@ fn a_bad_ack_during_the_handshake_loses_neither_end() {
     n.b.core.tcp_check_indices().unwrap();
 }
 
-/// S9-SPEC 12: the resets a bad ACK draws during a handshake are under the same 100 a second as those for no connection.
+/// S9-SPEC (amendment 2026-12-29): the resets a bad ACK draws during a handshake are under the connection's own 10 a second, and
+/// not under the limit of the resets for no connection.
 #[test]
 fn the_resets_for_bad_acks_in_a_handshake_are_limited_and_counted() {
     use netwire::tcp::ACK;
@@ -2495,10 +2499,92 @@ fn the_resets_for_bad_acks_in_a_handshake_are_limited_and_counted() {
         deliver(&mut n.b, std::slice::from_ref(&bad), n.now);
         sent += frames(&mut n.b, n.now).len();
     }
-    assert_eq!(sent, 100);
+    assert_eq!(sent, 10);
     let c = n.b.core.counters();
-    assert_eq!((c.tcp_rst_sent, c.tcp_rst_rate_limited), (100, 200));
+    assert_eq!((c.tcp_rst_sent, c.tcp_rst_rate_limited), (10, 290));
     assert_eq!(n.b.core.tcp_half_open(l), 1);
+}
+
+/// The sequence number and the window edge of the frame `f`.
+fn seq_of(f: &[u8]) -> u32 {
+    let e = netwire::eth::parse(f).unwrap();
+    let ip = netwire::ipv4::parse(e.payload).unwrap();
+    netwire::tcp::parse(ip.payload, ip.header.src, ip.header.dst)
+        .unwrap()
+        .seq
+}
+
+/// S9-SPEC (amendment 2026-12-29, T412): a connection's limited replies are its own, 10 a second. A flood at one connection does not
+/// use up the challenge ACK or the keep-alive answer of another.
+#[test]
+fn a_flood_at_one_connection_leaves_another_its_challenge_ack_and_keep_alive_answer() {
+    use netwire::tcp::{ACK, RST, SYN};
+    let mut n = Net::clean();
+    met(&mut n);
+    let l = n.b.core.tcp_listen_with(None, 80, 4, cfg()).unwrap();
+    n.b.post(l, 1, cfg()).unwrap();
+    n.b.post(l, 2, cfg()).unwrap();
+    // what b sends on each connection, to forge segments to a from, and the sequence number a expects next
+    let mut peers = Vec::new();
+    for _ in 0..2 {
+        let a = n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+        n.run_for(5 * MS);
+        let b = n.b.taken.last().unwrap().1;
+        n.b.core.tcp_write(b, b"hi");
+        let data = frames(&mut n.b, n.now).pop().expect("b's data");
+        deliver(&mut n.a, std::slice::from_ref(&data), n.now);
+        n.run_for(500 * MS);
+        assert_eq!(n.a.core.tcp_readable(a), 2);
+        peers.push((data.clone(), seq_of(&data).wrapping_add(2)));
+    }
+    n.run_for(2_000 * MS);
+    let (one, next) = &peers[0];
+    // a dataless segment outside the window, a SYN and a reset in the window but not at RCV.NXT
+    let bad = [
+        forged(one, next.wrapping_add(200_000), ACK),
+        forged(one, *next, SYN),
+        forged(one, next.wrapping_add(5), RST),
+    ];
+    let start = n.now;
+    let mut answered = 0;
+    for i in 0..1000u64 {
+        let now = start + i * MS * 9 / 10;
+        deliver(&mut n.a, std::slice::from_ref(&bad[(i % 3) as usize]), now);
+        answered += frames(&mut n.a, now).len();
+    }
+    assert_eq!(answered, 10, "one connection's replies in a second");
+    let now = start + 900 * MS;
+    let (two, next) = &peers[1];
+    deliver(&mut n.a, &[forged(two, *next, SYN)], now);
+    assert_eq!(frames(&mut n.a, now).len(), 1, "the other's challenge ACK");
+    deliver(&mut n.a, &[forged(two, next.wrapping_sub(1), ACK)], now);
+    assert_eq!(frames(&mut n.a, now).len(), 1, "its keep-alive answer");
+}
+
+/// The same for the SYN-ACK a repeated SYN draws from a half-open record.
+#[test]
+fn a_repeated_syn_uses_up_only_its_own_half_open_connections_syn_acks() {
+    let mut n = Net::clean();
+    met(&mut n);
+    let l = n.b.core.tcp_listen_with(None, 80, 4, cfg()).unwrap();
+    let mut syns = Vec::new();
+    for _ in 0..2 {
+        n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+        syns.push(frames(&mut n.a, n.now).pop().expect("a SYN"));
+    }
+    deliver(&mut n.b, &syns[..1], n.now);
+    assert_eq!(frames(&mut n.b, n.now).len(), 1, "the SYN-ACK");
+    let mut repeated = 0;
+    for _ in 0..1000 {
+        deliver(&mut n.b, &syns[..1], n.now);
+        repeated += frames(&mut n.b, n.now).len();
+    }
+    assert_eq!(repeated, 10);
+    deliver(&mut n.b, &syns[1..], n.now);
+    assert_eq!(frames(&mut n.b, n.now).len(), 1, "the other's SYN-ACK");
+    deliver(&mut n.b, &syns[1..], n.now);
+    assert_eq!(frames(&mut n.b, n.now).len(), 1, "and its repeat");
+    assert_eq!(n.b.core.tcp_half_open(l), 2);
 }
 
 /// An abort's reset is not lost to a segment that arrives before the next poll.
