@@ -132,6 +132,15 @@ pub fn reserve(ch: u64, flags: u16) -> Result<Reservation, i32> {
     Ok(made)
 }
 
+/// The registration a spawn request to a shell carries (`proto::spawn::FLAG_PID`): a child of this program, which `process` (its
+/// `Role::Process` connection) makes, reaped by the server itself (the requester does not wait for it through the server). `None` when
+/// there is no process server (no connection), and then the request carries none.
+pub fn register(process: Option<u64>) -> Result<Option<Reservation>, i32> {
+    process
+        .map(|ch| reserve(ch, pid::reserve::AUTOREAP))
+        .transpose()
+}
+
 /// The strings `/proc` shows of a process: a VMO of the block (each string a `u32` length and its bytes).
 #[derive(Debug, Clone, Copy)]
 pub struct Strings {

@@ -626,7 +626,8 @@ impl Launcher {
         let bytes = service::try_copy(&launch::reply_pid_bytes(txid, pid));
         let hv = FVec::try_with_capacity(launch::REPLY_HANDLES);
         let (0, Some(bytes), Ok(mut hv)) = (job.status, bytes, hv) else {
-            // (the program is ended with its last handle, and its job with it)
+            // (nobody will have its handle: it is ended, not only closed, as the process server holds one too; its job goes with it)
+            sys::process_kill(proc, -1);
             sys::handle_close(proc);
             if job.status == 0 {
                 sys::handle_close(job.a1 as u64);

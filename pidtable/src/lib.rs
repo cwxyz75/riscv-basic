@@ -98,6 +98,8 @@ struct Entry<T> {
     sid: Pid,
     scope: ScopeId,
     state: State,
+    /// Which entry this is of all that ever had its number.
+    serial: u64,
     caught: u64,
     ignored: u64,
     blocked: u64,
@@ -126,8 +128,10 @@ struct Group {
 
 struct Session {
     group_head: Pid,
-    /// Who the orphans of the session go to: the parent its leader had when the session was made.
+    /// Who the orphans of the session go to: the parent its leader had when the session was made, and which entry that was
+    /// ([`Entry::serial`]: a number let go and given again is another process).
     starter: Pid,
+    starter_serial: u64,
 }
 
 struct Scope {
@@ -170,6 +174,8 @@ pub struct Table<T> {
     next_scope: ScopeId,
     orphaning: Pid,
     orphaning_tail: Pid,
+    /// The next [`Entry::serial`].
+    next_serial: u64,
     work: Cell<u64>,
 }
 
@@ -206,6 +212,7 @@ impl<T> Table<T> {
             next_scope: ROOT_SCOPE + 1,
             orphaning: 0,
             orphaning_tail: 0,
+            next_serial: 1,
             work: Cell::new(0),
         };
         t.entries.reserve(1)?;
@@ -235,6 +242,7 @@ impl<T> Table<T> {
             Session {
                 group_head: INIT,
                 starter: INIT,
+                starter_serial: 0,
             },
         );
         let _ = t.groups.insert_reserved(
@@ -253,6 +261,7 @@ impl<T> Table<T> {
                 sid: INIT,
                 scope: ROOT_SCOPE,
                 state: State::Running,
+                serial: 0,
                 caught: 0,
                 ignored: 0,
                 blocked: 0,
@@ -450,13 +459,17 @@ impl<T> Table<T> {
                 let _ = s.subtree.insert_reserved(pid);
             }
         }
+        let serial = self.next_serial;
+        self.next_serial += 1;
         if fl & flags::NEW_SESSION != 0 {
             (pgid, sid) = (pid, pid);
+            let starter_serial = self.entry(parent).map_or(0, |e| e.serial);
             let _ = self.sessions.insert_reserved(
                 pid,
                 Session {
                     group_head: pid,
                     starter: parent,
+                    starter_serial,
                 },
             );
             let _ = self.groups.insert_reserved(
@@ -476,6 +489,7 @@ impl<T> Table<T> {
                 sid,
                 scope,
                 state: State::Reserved,
+                serial,
                 caught,
                 ignored,
                 blocked,
@@ -783,9 +797,12 @@ impl<T> Table<T> {
 
     /// The starter of the leader of `dead`'s session, or `init`.
     fn heir(&self, sid: Pid, dead: Pid) -> Pid {
-        let h = self.sessions.get(&sid).map_or(INIT, |s| s.starter);
+        let (h, serial) = self
+            .sessions
+            .get(&sid)
+            .map_or((INIT, 0), |s| (s.starter, s.starter_serial));
         match self.entry(h) {
-            Some(e) if h != dead && !matches!(e.state, State::Exited(_)) => h,
+            Some(e) if h != dead && e.serial == serial && !matches!(e.state, State::Exited(_)) => h,
             _ => INIT,
         }
     }
@@ -819,6 +836,11 @@ impl<T> Table<T> {
             return Ok(Disposition::Exists);
         }
         let b = bit(sig);
+        // (not bound yet: nothing is there to act on, so whatever is not ignored is kept for it, SIGKILL too)
+        if e.state == State::Reserved && e.ignored & b == 0 {
+            e.pending |= b;
+            return Ok(Disposition::Kept);
+        }
         Ok(
             if sig == SIGKILL || sig == SIGSTOP || matches!(e.state, State::Exited(_)) {
                 Disposition::Default

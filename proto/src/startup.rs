@@ -121,8 +121,6 @@ pub enum Role {
     Ready = 36,
     /// The channel `authd` serves (UV5a): one request, one reply, in text.
     ServiceAuth = 37,
-    /// The channel the shell tells `procd` about its programs on (UV6): both ends hold this role.
-    ServiceProc = 38,
     /// A connection to `procd`'s root, the shell's `/proc` (UV6).
     ProcDir = 39,
     /// The channel a terminal backend provider uses to attach, detach and hang up (UV7): `proto::console::term`.
@@ -240,7 +238,6 @@ impl Role {
             Role::DevDir => 35,
             Role::Ready => 36,
             Role::ServiceAuth => 37,
-            Role::ServiceProc => 38,
             Role::ProcDir => 39,
             Role::ServiceTerm => 40,
             Role::ServiceSpawn => 41,
@@ -305,7 +302,6 @@ impl Role {
             35 => Role::DevDir,
             36 => Role::Ready,
             37 => Role::ServiceAuth,
-            38 => Role::ServiceProc,
             39 => Role::ProcDir,
             40 => Role::ServiceTerm,
             41 => Role::ServiceSpawn,

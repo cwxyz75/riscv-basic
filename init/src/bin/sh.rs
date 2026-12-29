@@ -1409,13 +1409,7 @@ impl Os {
             0
         };
         let root = self.chains.broker(asker).map_or(0, |b| b.root);
-        // (SGN6: the asker's own reservation of the new program's PID: its connection to the process server and the bind token)
-        let registration = req.pid.then(|| rt::pid::Reservation {
-            pid: 0,
-            conn: extra.next().unwrap_or(0),
-            token: extra.next().unwrap_or(0),
-        });
-        if self.pidd != 0 && registration.is_none() {
+        if self.pidd != 0 && !req.pid {
             close_all(hs);
             reply(proto::file::status::BAD_REQUEST, 0, None);
             return true;
@@ -1443,6 +1437,13 @@ impl Os {
             return false;
         };
         self.new_tmp = None;
+        // (SGN6: the asker's own reservation of the new program's PID: its connection to the process server and the bind token. Made after
+        // the last refusal that closes the handles itself, as it closes them when dropped)
+        let registration = req.pid.then(|| rt::pid::Reservation {
+            pid: 0,
+            conn: extra.next().unwrap_or(0),
+            token: extra.next().unwrap_or(0),
+        });
         let started = self.start_with(
             &prog,
             &argv,
@@ -2519,6 +2520,8 @@ impl Os {
         {
             refuse_room!("the program's roles", Status::NoMemory.code());
         }
+        // (the shell's own reservation: a requester's says 0, and its entry is the requester's to let go)
+        let own_pid = registration.pid;
         forward.push(registration.take_conn());
         self.txid = self.txid.wrapping_add(1);
         let r = rt::launch::spawn_via(
@@ -2549,6 +2552,10 @@ impl Os {
                     b.close();
                 }
                 close_all(&forward);
+                // (the launcher may have bound it before it failed: that entry is let go)
+                if own_pid != 0 && self.pidd != 0 {
+                    rt::pid::reap(self.pidd, own_pid);
+                }
                 if e == proto::file::status::ABI_MISMATCH {
                     // (the requester's `posix_spawn` says ENOEXEC, AC1b)
                     return Err(HostError::Refused(
@@ -2606,6 +2613,9 @@ impl Host for Os {
         {
             sys::process_kill(h, -1);
             sys::handle_close(h);
+            if self.pidd != 0 {
+                rt::pid::reap(self.pidd, id);
+            }
             if let Some(b) = self.pending_broker.take() {
                 b.close();
             }

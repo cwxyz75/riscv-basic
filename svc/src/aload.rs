@@ -395,7 +395,8 @@ pub fn spawn_sync<E: Env, S: Source + ?Sized>(
     match built {
         Ok(()) => narrow(env, proc),
         Err(e) => {
-            // Closing the last handle to a process that never ran ends it, and frees it with everything mapped into it.
+            // Killed, not only closed: a process server may hold a handle by now (SGN6: `before_start`), so ours need not be the last.
+            env.process_kill(proc);
             env.close(proc);
             if !moved {
                 close_all(env, handles);
@@ -605,6 +606,8 @@ impl Machine {
             env.close(vmo);
         }
         if self.proc != 0 {
+            // (killed, not only closed: a process server may hold a handle by now, SGN6)
+            env.process_kill(self.proc);
             env.close(core::mem::take(&mut self.proc));
         }
         if !self.moved {

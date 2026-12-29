@@ -70,6 +70,12 @@ impl Model {
 
     fn remove(&mut self, pid: Pid) {
         self.procs.remove(&pid);
+        // (a number let go names nobody's starter: the next to have it is another process)
+        for s in self.starter.values_mut() {
+            if *s == pid {
+                *s = INIT;
+            }
+        }
     }
 
     fn end(&mut self, pid: Pid, code: Option<i32>) {
@@ -348,12 +354,19 @@ fn signals_follow_the_sets() {
     t.set_sets(a, term, 1 << 1, 1 << 9).unwrap();
     let child = t.reserve(a, flags::FORK, ()).unwrap();
     let started = t.reserve(a, 0, ()).unwrap();
+    // (not bound yet: all but an ignored signal is kept, whatever the default)
+    assert_eq!(t.signal(a, started, 15), Ok(Disposition::Kept));
+    assert_eq!(t.signal(a, started, 9), Ok(Disposition::Kept));
+    assert_eq!(t.signal(a, started, 2), Ok(Disposition::Ignored));
+    assert_eq!(t.info(started).unwrap().pending, term | 1 << 8);
+    t.bind(started).unwrap();
     // (kept before the bind)
     assert_eq!(t.signal(a, child, 15), Ok(Disposition::Kept));
     assert_eq!(t.info(child).unwrap().pending, term);
     assert_eq!(t.signal(a, started, 15), Ok(Disposition::Default));
     assert_eq!(t.signal(a, started, 2), Ok(Disposition::Ignored));
     assert_eq!(t.signal(a, started, 10), Ok(Disposition::Kept));
+    t.bind(child).unwrap();
     assert_eq!(t.signal(a, child, 9), Ok(Disposition::Default));
 }
 
@@ -412,4 +425,26 @@ fn a_refused_allocation_leaves_the_table_as_it_was() {
         }
     }
     panic!("never succeeded");
+}
+
+#[test]
+fn a_reused_number_is_not_the_old_starter() {
+    let mut t = Table::new(()).unwrap();
+    let mut released = |_, ()| {};
+    let starter = t.reserve(INIT, 0, ()).unwrap();
+    t.bind(starter).unwrap();
+    let leader = t.reserve(starter, flags::NEW_SESSION, ()).unwrap();
+    t.bind(leader).unwrap();
+    let child = t.reserve(leader, 0, ()).unwrap();
+    t.bind(child).unwrap();
+    t.exit(starter, 0, &mut released);
+    while t.step(16, &mut released) {}
+    t.reap(INIT, starter, &mut released);
+    t.set_next_pid(starter);
+    let other = t.reserve(INIT, 0, ()).unwrap();
+    assert_eq!(other, starter);
+    t.bind(other).unwrap();
+    t.exit(leader, 0, &mut released);
+    while t.step(16, &mut released) {}
+    assert_eq!(t.info(child).unwrap().ppid, INIT);
 }

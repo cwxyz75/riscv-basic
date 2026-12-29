@@ -265,6 +265,11 @@ fn run_once(serial: u64, image_vmo: u64, recovery: bool) -> Option<i32> {
     if sys::process_exit_code(pidd_proc).status == 0 {
         sys::job_kill(sessions, -1);
         sys::job_kill(services.a1 as u64, -1);
+        // (the kill is under way when the call returns: nothing is started again beside what has not yet gone, which may hold the
+        // disk or the serial line)
+        for job in [sessions, services.a1 as u64] {
+            let _ = sys::object_wait(job, rt::abi::signals::NO_PROCESSES, u64::MAX);
+        }
         let held = [
             p,
             pidd_proc,

@@ -17,7 +17,7 @@
 #![no_std]
 #![no_main]
 
-use falloc::{FMap, FVec, OrAbort, Reserved};
+use falloc::{FMap, FSet, FVec, OrAbort, Reserved};
 use pidtable::{flags, Disposition, Error, Pid, ScopeId, State, Table, INIT, ROOT_SCOPE};
 use proto::pid::{self, disposition, op, status, Reply, Request};
 use proto::startup::Role;
@@ -55,6 +55,8 @@ struct Data {
     /// Our end of the channel whose other end is the bind token (0 once used), and the token's koid.
     token: u64,
     token_koid: u64,
+    /// The koid of our end.
+    token_end: u64,
     /// The VMO of its strings (0: none).
     strings: u64,
     argc: u32,
@@ -67,6 +69,9 @@ struct Pidd {
     table: Table<Data>,
     /// The bind tokens in use, by the koid of the end the client holds.
     tokens: FMap<u64, Pid>,
+    /// Our ends of those channels, by koid. Together with the ends of the connections they are the channel ends held here: **no channel has
+    /// both its ends among them**, for it would never say `PEER_CLOSED`, and what hangs on that (a reservation, a connection) would stay.
+    ends: FSet<u64>,
     /// The processes bound, by koid: no process has two entries.
     procs: FMap<u64, Pid>,
 }
@@ -75,6 +80,7 @@ struct Pidd {
 struct Gone<'a> {
     core: &'a mut Core<Conn>,
     tokens: &'a mut FMap<u64, Pid>,
+    ends: &'a mut FSet<u64>,
     procs: &'a mut FMap<u64, Pid>,
 }
 
@@ -85,6 +91,7 @@ impl Gone<'_> {
             sys::port_unbind(port, TOKEN_KEY | u64::from(pid));
             sys::handle_close(d.token);
             self.tokens.remove(&d.token_koid);
+            self.ends.remove(&d.token_end);
         }
         if d.proc != 0 {
             sys::port_unbind(port, PROC_KEY | u64::from(pid));
@@ -108,6 +115,7 @@ fn with_table<R>(
     let mut gone = Gone {
         core: &mut s.core,
         tokens: &mut s.tokens,
+        ends: &mut s.ends,
         procs: &mut s.procs,
     };
     f(&mut s.table, &mut |pid, d| gone.drop_entry(pid, d))
@@ -210,18 +218,34 @@ impl Pidd {
         }
     }
 
+    /// The channel end `ch`, which is to be held: its koid and its peer's, unless its peer is held here already.
+    fn free_end(&self, ch: u64) -> Option<(u64, u64)> {
+        let ids = sys::koids(ch);
+        let (own, peer) = (ids.a1 as u64, ids.a2 as u64);
+        (ids.status == 0 && !self.core.serves(peer) && !self.ends.contains(&peer))
+            .then_some((own, peer))
+    }
+
     /// `RESERVE`: a child of `parent`. The handles are consumed.
     fn reserve(&mut self, parent: Pid, fl: u16, conn: u64, token: u64) -> Result<Pid, i32> {
         let fail = |e: i32| {
             close_all(&[conn, token]);
             Err(e)
         };
-        let ids = sys::koids(token);
-        if ids.status != 0 || ids.a2 == 0 || self.tokens.contains_key(&(ids.a2 as u64)) {
+        // (neither end's peer may be held here, the other one's included)
+        let (Some((conn_end, conn_peer)), Some((token_end, token_koid))) =
+            (self.free_end(conn), self.free_end(token))
+        else {
+            return fail(status::BAD_REQUEST);
+        };
+        if conn_peer == token_end
+            || token_koid == conn_end
+            || token_koid == 0
+            || self.tokens.contains_key(&token_koid)
+        {
             return fail(status::BAD_REQUEST);
         }
-        let token_koid = ids.a2 as u64;
-        if self.tokens.reserve(1).is_err() {
+        if self.tokens.reserve(1).is_err() || self.ends.try_insert(token_end).is_err() {
             return fail(status::NO_MEMORY);
         }
         // (a forked child shows its parent's strings)
@@ -230,6 +254,7 @@ impl Pidd {
             if let Some(p) = self.table.data(parent).filter(|p| p.strings != 0) {
                 let d = sys::handle_duplicate(p.strings, Rights::SAME.0);
                 if d.status != 0 {
+                    self.ends.remove(&token_end);
                     return fail(status::NO_MEMORY);
                 }
                 (data.strings, data.argc, data.envc, data.len) =
@@ -240,6 +265,7 @@ impl Pidd {
         let pid = match self.table.reserve(parent, fl, data) {
             Ok(p) => p,
             Err(e) => {
+                self.ends.remove(&token_end);
                 if strings != 0 {
                     sys::handle_close(strings);
                 }
@@ -247,6 +273,7 @@ impl Pidd {
             }
         };
         let Ok(key) = self.core.try_add_conn(conn, svc::ROOT, Conn::Process(pid)) else {
+            self.ends.remove(&token_end);
             with_table(self, |t, gone| t.cancel(pid, gone));
             return fail(status::NO_MEMORY);
         };
@@ -261,11 +288,12 @@ impl Pidd {
         );
         if b.status != 0 {
             sys::handle_close(token);
+            self.ends.remove(&token_end);
             with_table(self, |t, gone| t.cancel(pid, gone));
             return Err(status::NO_MEMORY);
         }
         if let Some(d) = self.table.data_mut(pid) {
-            (d.token, d.token_koid) = (token, token_koid);
+            (d.token, d.token_koid, d.token_end) = (token, token_koid, token_end);
         }
         self.tokens
             .insert_reserved(token_koid, pid)
@@ -289,12 +317,20 @@ impl Pidd {
         let Some(pid) = found else {
             return fail(status::DENIED);
         };
-        // (a process handle that may end it: a handle that only looks cannot say which process a PID is)
+        // (a process handle that may end it: a handle that only looks cannot say which process a PID is; and one that can be waited on,
+        // looked at and passed on, which is what is done with it)
+        let needed = u64::from(
+            Rights::WAIT.0
+                | Rights::INSPECT.0
+                | Rights::DUPLICATE.0
+                | Rights::TRANSFER.0
+                | ProcessRights::KILL.bits(),
+        );
         let Ok(basic) = sys::handle_basic(proc) else {
             return fail(status::DENIED);
         };
         if basic.kind != kind::PROCESS
-            || basic.rights & u64::from(ProcessRights::KILL.bits()) == 0
+            || basic.rights & needed != needed
             || self.procs.contains_key(&basic.koid)
         {
             return fail(status::DENIED);
@@ -303,7 +339,12 @@ impl Pidd {
             return fail(status::BAD_REQUEST);
         };
         // (`/proc` reads the strings: a VMO whose pages a pager supplies could hold its reader for ever)
-        if strings != 0 && !plain_memory(strings, r.x[0]) {
+        // (and it is duplicated for each viewer)
+        let readable = u64::from(Rights::READ.0 | Rights::DUPLICATE.0);
+        if strings != 0
+            && !(sys::handle_basic(strings).is_ok_and(|b| b.rights & readable == readable)
+                && plain_memory(strings, r.x[0]))
+        {
             return fail(status::DENIED);
         }
         if self.procs.reserve(1).is_err() {
@@ -316,7 +357,13 @@ impl Pidd {
             PROC_KEY | u64::from(pid),
         );
         if w.status != 0 {
-            return fail(status::DENIED);
+            use rt::abi::status::Status;
+            let short = w.status == Status::NoMemory.code() || w.status == Status::Quota.code();
+            return fail(if short {
+                status::NO_MEMORY
+            } else {
+                status::DENIED
+            });
         }
         if self.table.bind(pid).is_err() {
             sys::port_unbind(self.core.port(), PROC_KEY | u64::from(pid));
@@ -328,6 +375,7 @@ impl Pidd {
             .reserved();
         sys::handle_close(token);
         let port = self.core.port();
+        // (the binding of our end of the token goes before that end does)
         if let Some(d) = self.table.data_mut(pid) {
             (d.proc, d.koid) = (proc, basic.koid);
             if strings != 0 {
@@ -339,6 +387,7 @@ impl Pidd {
             sys::port_unbind(port, TOKEN_KEY | u64::from(pid));
             sys::handle_close(d.token);
             self.tokens.remove(&d.token_koid);
+            self.ends.remove(&d.token_end);
             d.token = 0;
         }
         Ok(pid)
@@ -351,7 +400,7 @@ impl Pidd {
             sys::handle_close(ch);
             return Err(status::DENIED);
         }
-        if self.core.try_add_conn(ch, svc::ROOT, conn).is_err() {
+        if self.free_end(ch).is_none() || self.core.try_add_conn(ch, svc::ROOT, conn).is_err() {
             sys::handle_close(ch);
             return Err(status::NO_MEMORY);
         }
@@ -427,10 +476,16 @@ impl Pidd {
             State::Exited(c) => (pid::state::EXITED, c as u32),
             _ => (pid::state::RUNNING, 0),
         };
+        // (a parent the view does not see has no number in it)
+        let ppid = if self.table.in_view(view, i.ppid) {
+            i.ppid
+        } else {
+            0
+        };
         let mut ans = Answer {
             a: state,
             b: code,
-            x: [i.ppid, d.argc, d.envc, 0],
+            x: [ppid, d.argc, d.envc, 0],
         };
         // (handles go to a viewer alone: what it shows of them is `/proc`)
         let (mut hs, mut n) = ([0u64; 2], 0);
@@ -521,7 +576,11 @@ impl Pidd {
                     .info(me)
                     .map_or_else(Answer::default, |i| Answer {
                         a: i.pid,
-                        b: i.ppid,
+                        b: if self.table.in_view(scope, i.ppid) {
+                            i.ppid
+                        } else {
+                            0
+                        },
                         x: [i.pgid, i.sid, u32::from(i.depth), 0],
                     });
                 self.reply(rq, txid, status::OK, ans);
@@ -671,6 +730,7 @@ pub fn app_main() -> i32 {
             .map_err(|_| falloc::NoMemory)
             .or_abort("the process table"),
         tokens: FMap::new(),
+        ends: FSet::new(),
         procs: FMap::new(),
     };
     let Some(key) = d.core.add_conn(root, svc::ROOT, Conn::Process(INIT)) else {

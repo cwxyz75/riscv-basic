@@ -35,6 +35,8 @@ pub const REQUEST_BYTES: usize = 40;
 pub const REPLY_BYTES: usize = 32;
 /// The most PIDs one `PAGE` answers.
 pub const PAGE_PIDS: usize = 128;
+/// PIDs are below this (the server's `pidtable::PID_LIMIT`).
+pub const PID_LIMIT: u32 = 1 << 22;
 pub const MAX_REPLY_BYTES: usize = REPLY_BYTES + 4 * PAGE_PIDS;
 /// The most handles a request carries (`BIND`).
 pub const MAX_HANDLES: usize = 3;

@@ -215,7 +215,10 @@ impl Procd {
             return false;
         };
         let target = match req.op {
-            op::OPEN => self.resolve((c.me, c.scope), c.node, req.payload),
+            // (only a path that can name it is walked twice)
+            op::OPEN if req.payload.ends_with(b"meminfo") => {
+                self.resolve((c.me, c.scope), c.node, req.payload)
+            }
             op::CLONE => Some(c.node),
             _ => None,
         };
@@ -343,6 +346,20 @@ impl Procd {
         Some(block)
     }
 
+    /// The first string of a process's block, which is its name: read by itself, not with the arguments after it.
+    fn first_string(i: &Info) -> Option<FVec<u8>> {
+        let mut first = FVec::new();
+        let mut n = [0u8; 4];
+        if i.strings != 0 && i.argc > 0 && sys::vmo_read_all(i.strings, 0, &mut n) == 0 {
+            let n = u32::from_le_bytes(n).min(i.len.saturating_sub(4));
+            first.try_resize(n as usize, 0).ok()?;
+            if sys::vmo_read_all(i.strings, 4, &mut first) != 0 {
+                first.clear();
+            }
+        }
+        Some(first)
+    }
+
     /// `cmdline` (`env` false) or `environ`: each string of the block with a NUL after it.
     fn write_strings(block: &[u8], skip: u32, take: u32, out: &mut Out) -> core::fmt::Result {
         for s in block_strings(block).skip(skip as usize).take(take as usize) {
@@ -364,11 +381,14 @@ impl Procd {
         };
         let exited = i.state == proto::pid::state::EXITED;
         let state = if exited { "Z" } else { "R" };
-        let block = Self::strings(&i).ok_or(core::fmt::Error)?;
-        let first = block_strings(&block)
-            .next()
-            .filter(|_| i.argc > 0)
-            .unwrap_or(b"");
+        let whole = matches!(f, PidFile::Cmdline | PidFile::Environ);
+        let block = if whole {
+            Self::strings(&i)
+        } else {
+            Self::first_string(&i)
+        }
+        .ok_or(core::fmt::Error)?;
+        let first: &[u8] = if whole { b"" } else { &block };
         match f {
             PidFile::Status => {
                 out.write_str("Name:\t")?;
@@ -847,6 +867,10 @@ impl Procd {
             let st = self.tag(key, req.a);
             if rq.rid != 0 {
                 self.send(rq, txid, st, 0, &[]);
+            }
+            // (a tag that did not take leaves the connection with its starter's view, which is not the program's to have)
+            if st != 0 {
+                self.core.close_conn(key);
             }
             return;
         }

@@ -535,6 +535,12 @@ impl<C> Core<C> {
         Ok(key)
     }
 
+    /// Whether `koid` is the end of a connection this server serves (a server that holds other channel ends of its clients' keeps both
+    /// ends of no channel).
+    pub fn serves(&self, koid: u64) -> bool {
+        self.own.contains(&koid)
+    }
+
     /// The replies of the connection `key` begin with the status and carry no `txid`: a refusal the runtime answers for it is the status alone.
     pub fn bare_replies(&mut self, key: u64) {
         if let Some(slot) = self.conns.get_mut(key) {
