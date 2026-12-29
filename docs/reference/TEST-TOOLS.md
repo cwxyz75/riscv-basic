@@ -126,7 +126,11 @@ to say nothing about whether that happened. Two tools now say it:
 - *The pause detector* (`kernel/src/pause.rs`, the rule in `kcore::pause`, `debug_stat` 216 to 218): per hart, how late its own timer
   interrupts came against what it programmed. A window of a timing test is covered by a pause only when **two harts** were later than
   the test's bound inside it (the one hart on a one-hart machine): a pause of the host stops every vCPU at once, while a kernel that
-  holds interrupts off or waits for a lock in its timer handler does it on one hart. While a test measures, every hart keeps a deadline
+  holds interrupts off or waits for a lock in its timer handler does it on one hart. The host can also leave one vCPU thread off its
+  CPUs and run the others (OD469): that covers a window only where it is shown. The latency test's three hogs (pinned to hart 0 with the
+  probe) stamp the hart as they spin (`pause::ran`), and at the first interrupt since a stamp the time since it is time in which the hart
+  executed nothing (`kcore::pause::stopped_for`). A failure that names "a timer interrupt ... late on hart N alone (not taken for a pause
+  of the host ...)" is one whose lateness no such stop explains. While a test measures, every hart keeps a deadline
   at most 1 ms ahead (the heartbeat, `pause::watch`, `debug_stat` 218), and after taking a timer interrupt a hart arms a 1 ms sentinel
   until its handler arms the next event, so a stopped hart is late for something wherever the stop lands (without these, stalls were
   seen to land between a taken interrupt and the re-arm, unseen). A hart that is late **now**, its armed interrupt overdue and not taken

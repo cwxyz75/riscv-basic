@@ -1062,7 +1062,7 @@ mod priority {
     static RETAKEN: AtomicU64 = AtomicU64::new(0);
     static WORST_PAUSE: AtomicU64 = AtomicU64::new(0);
     static GAVE_UP: AtomicU64 = AtomicU64::new(0);
-    /// The worst lateness seen on one hart only inside a window (not excused: `kcore::pause::Cover::OneHart`), for a failure message.
+    /// The worst lateness seen on one hart only inside a window, with no proof that the hart had not run (not excused: `kcore::pause::Cover::OneHart`), for a failure message.
     static ONE_HART: AtomicU64 = AtomicU64::new(0);
     /// Which test the probe is measuring for: its `##PAUSE` lines name it, and a window is covered by a pause later than that test's
     /// own bound (the real-time bound, 4 ms; the control's, the lateness it must exceed, 6 ms). (Before the heartbeat, the development
@@ -1159,7 +1159,7 @@ mod priority {
         };
         if let Some((h, us)) = kcore::pause::decode(ONE_HART.load(SeqCst)) {
             said.push_str(&format!(
-                "; a timer interrupt {us} us late on hart {h} alone (not a pause of the host: no other hart saw it)"
+                "; a timer interrupt {us} us late on hart {h} alone (not taken for a pause of the host: no other hart saw it, and the hart was not shown to be stopped)"
             ));
         }
         said
@@ -1182,6 +1182,8 @@ mod priority {
                     NORMAL,
                     |_| {
                         while !STOP.load(SeqCst) {
+                            // (pinned to hart 0 with the probe: its stamp shows when the host did not run that hart)
+                            crate::pause::ran();
                             core::hint::spin_loop();
                         }
                     },
@@ -1201,7 +1203,7 @@ mod priority {
         ensure(LATE_DONE.load(SeqCst), "the probe did not finish")?;
         if let Some((h, us)) = kcore::pause::decode(GAVE_UP.load(SeqCst)) {
             return Err(format!(
-                "host pause: three windows in a row were covered by a pause (the last: a timer interrupt {us} us late on hart {h}), so \
+                "host pause: three windows in a row were covered by a pause (the last: {us} us on hart {h}), so \
                  the probe could not measure the scheduler"
             ));
         }

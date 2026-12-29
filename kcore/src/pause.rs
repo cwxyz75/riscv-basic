@@ -152,11 +152,11 @@ pub fn paused_total<'a>(
 pub enum Cover {
     /// No hart took an interrupt more than the bound late inside the window.
     None,
-    /// Only one hart of several did (hart, microseconds late): a hart that ran with interrupts off for that long looks the same, so
-    /// it does not excuse the window (a failure message names it, so a single-vCPU stall of the host is still diagnosable).
+    /// Only one hart of several did (hart, microseconds late), and it was not shown to have been stopped ([`covering_witnessed`]): a
+    /// hart that ran with interrupts off for that long looks the same, so it does not excuse the window (a failure message names it, so a single-vCPU stall of the host is still diagnosable).
     OneHart { hart: usize, late_us: u64 },
-    /// The emulator stopped (at least two harts were that late inside the window, or the only hart of a one-hart machine): the worst
-    /// (hart, microseconds late). The window says nothing about the kernel.
+    /// The host did not run it (at least two harts were that late inside the window, or the only hart of a one-hart machine, or one
+    /// hart was shown to have executed nothing for that long): the worst (hart, microseconds). The window says nothing about the kernel.
     Pause { hart: usize, late_us: u64 },
 }
 
@@ -201,6 +201,39 @@ pub fn covering_with<'a>(
         None => Cover::None,
         Some(&(hart, late_us)) if late.len() >= need => Cover::Pause { hart, late_us },
         Some(&(hart, late_us)) => Cover::OneHart { hart, late_us },
+    }
+}
+
+/// How long (counter cycles) an interrupt taken at `now` shows its hart to have executed nothing, or 0: a thread spinning on the
+/// hart stamped `stamp_at` when `stamp_irqs` interrupts had been taken, and this is the `irqs`th. It must be the first since the
+/// stamp: the kernel runs on a spinning thread's hart only by an interrupt, so none of its code ran in between, and a thread that
+/// spins stamps again within microseconds, so what lies between is time the hart was not run. A thread pinned to its hart, which
+/// never blocks while it stamps, is meant.
+pub fn stopped_for(stamp_at: u64, stamp_irqs: u64, irqs: u64, now: u64) -> u64 {
+    if irqs == stamp_irqs.wrapping_add(1) {
+        now.saturating_sub(stamp_at)
+    } else {
+        0
+    }
+}
+
+/// [`covering_with`], with the harts shown not to have run ([`stopped_for`], kept in `stopped`): such a stop is a pause of the
+/// host on one hart alone too (the host runs each emulated hart on its own thread, and can leave one of them off its CPUs).
+pub fn covering_witnessed<'a>(
+    rings: impl IntoIterator<Item = &'a HartRing>,
+    overdue: &[u64],
+    stopped: impl IntoIterator<Item = &'a HartRing>,
+    start_us: u64,
+    end_us: u64,
+    bound_us: u64,
+) -> Cover {
+    let seen = covering_with(rings, overdue, start_us, end_us, bound_us);
+    if matches!(seen, Cover::Pause { .. }) {
+        return seen;
+    }
+    match worst_of(stopped, start_us, end_us) {
+        Some((hart, late_us)) if late_us > bound_us => Cover::Pause { hart, late_us },
+        _ => seen,
     }
 }
 
