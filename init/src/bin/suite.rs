@@ -21775,7 +21775,8 @@ fn proc_meminfo_shows_commit_cache_and_swap() -> Outcome {
         len,
     };
     let (root_mine, root_theirs) = channel()?;
-    let (ctl_mine, ctl_theirs) = channel()?;
+    let pids = PidRig::start()?;
+    let viewer = pids.viewer(1)?;
     let jh = ok(
         sys::handle_duplicate(
             sess,
@@ -21791,14 +21792,14 @@ fn proc_meminfo_shows_commit_cache_and_swap() -> Outcome {
         &[
             (Role::ServiceFs, 0),
             (Role::Job, 1),
-            (Role::ServiceProc, 2),
+            (Role::ServicePid, 2),
             (Role::ServiceMemd, 3),
         ],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let pd = image
-        .spawn_in(&bytes, &[root_theirs, jh, ctl_theirs, for_procd], sess)
+        .spawn_in(&bytes, &[root_theirs, jh, viewer, for_procd], sess)
         .map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn procd: {e:?}"));
@@ -21872,7 +21873,6 @@ fn proc_meminfo_shows_commit_cache_and_swap() -> Outcome {
         fs.ch,
         v,
         proc_root.ch,
-        ctl_mine,
         scope.listener,
         sess,
         root,
@@ -21882,66 +21882,19 @@ fn proc_meminfo_shows_commit_cache_and_swap() -> Outcome {
     rig.finish()
 }
 
-/// QDEF3: `procd` has no limit of 256 entries. It keys its entries by pid, so 300 entries need one process, not 300: the test hands it 300 `A`
-/// messages (pids 1000 to 1299), each with its own duplicate of **one** child's handle, and reads `/proc`. The running count is kept from the
-/// processes' TERMINATED events (`/proc/loadavg` makes no system call per entry): `300/300` while the child lives and `0/300` once it is ended
-/// and `procd` has seen it; the shell's `D`s then take the entries away. Runs on any boot (the 256 MiB suite's process backstop is 256).
-fn procd_lists_more_than_256_programs() -> Outcome {
-    let bi = boot_image_vmo()?;
-    let start = |name: &[u8], roles: Vec<(Role, u32)>, hs: &[u64]| -> Result<u64, Detail> {
-        let mut path = b"bin/".to_vec();
-        path.extend_from_slice(name);
-        let (off, len) = image_entry(bi, &path)?;
-        let image = rt::spawn::ImageRef {
-            vmo: bi,
-            offset: off,
-            len,
-        };
-        let s = Startup::with(&[name], &[], &[], &roles).unwrap();
-        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-        image.spawn(&bytes, hs).map_err(|e| {
-            let mut d = Detail::new();
-            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn: {e:?}"));
-            d
-        })
-    };
-    let mut procs = KillProcsOnDrop(Vec::new());
-    let child = start(b"spin", vec![], &[])?;
-    procs.0.push(child);
-    let (root_mine, root_theirs) = channel()?;
-    let (ctl_mine, ctl_theirs) = channel()?;
-    let pd = start(
-        b"procd",
-        vec![(Role::ServiceFs, 0), (Role::ServiceProc, 1)],
-        &[root_theirs, ctl_theirs],
-    )?;
-    procs.0.push(pd);
-    // the shell's announcements: the process handle with INSPECT, TRANSFER and WAIT (procd watches it for TERMINATED)
-    let pids: Vec<u32> = (1000..1300).collect();
-    for &pid in &pids {
-        let h = weaker(
-            child,
-            Rights::INSPECT.0 | Rights::TRANSFER.0 | Rights::WAIT.0,
-        )?;
-        let mut msg = vec![b'A'];
-        msg.extend_from_slice(&pid.to_le_bytes());
-        msg.extend_from_slice(b"sleep");
-        ensure_eq!(
-            st(sys::channel_write(
-                ctl_mine,
-                msg.as_ptr(),
-                msg.len(),
-                [h].as_ptr(),
-                1
-            )),
-            Some(S::Ok),
-            "an announcement"
-        );
+/// QDEF3: `/proc` has no limit of entries. 200 processes, more than one page of the server's (`PAGE_PIDS`): each is listed, the running count is
+/// the server's (`/proc/loadavg` makes no call per entry), an ended one is Z until its parent has waited for it.
+fn procd_lists_more_than_a_page_of_programs() -> Outcome {
+    const N: usize = 200;
+    let mut rig = start_procd(false)?;
+    let mut programs = Vec::new();
+    for _ in 0..N {
+        programs.push(rig.pids.child(rig.pids.conn, 0, Some(b"sleep"))?);
     }
-    let mut root = Fs::new(root_mine);
-    let want: Vec<Vec<u8>> = pids
-        .iter()
-        .map(|p| format!("{p}").into_bytes())
+    // (PID 1 is the server's root, the suite here)
+    let want: Vec<Vec<u8>> = core::iter::once(1)
+        .chain(programs.iter().map(|p| p.pid))
+        .map(|pid| format!("{pid}").into_bytes())
         .chain(proto::procfs::SYS_NAMES.iter().map(|n| n.to_vec()))
         .collect();
     let names = |root: &mut Fs| -> Result<Vec<Vec<u8>>, Detail> {
@@ -21952,99 +21905,598 @@ fn procd_lists_more_than_256_programs() -> Outcome {
             .map(|e| e.name.to_vec())
             .collect())
     };
-    ensure!(
-        memd_until(5000, || Ok(names(&mut root)? == want))?,
-        "300 pid entries and the fixed files (it was 256 entries)"
-    );
-    let loadavg = |root: &mut Fs| -> Result<String, Detail> {
-        let mut f = root
-            .open(b"loadavg", 0, prt::READ)
-            .map_err(|e| msg_e(e, line!()))?;
-        let text = f.read_all().map_err(|e| msg_e(e, line!()))?;
-        f.close();
-        Ok(String::from_utf8_lossy(&text).into_owned())
-    };
+    ensure_eq!(names(&mut rig.root)?, want, "every PID and the fixed files");
+    let last = programs.last().map_or(0, |p| p.pid);
     ensure_eq!(
-        loadavg(&mut root)?,
-        "0.00 0.00 0.00 300/300 1299\n",
+        procd_text(&mut rig.root, b"loadavg")?,
+        format!("0.00 0.00 0.00 {0}/{0} {last}\n", N + 1).into_bytes(),
         "every entry is running"
     );
-    // the child ends: procd sees the 300 ends and counts them out, with no call per entry
-    sys::process_kill(child, -1);
-    wait_ended(child, 5000)?;
+    for p in &programs {
+        sys::process_kill(p.process, -1);
+    }
+    let none = format!("0.00 0.00 0.00 1/{} {last}\n", N + 1).into_bytes();
     ensure!(
-        memd_until(5000, || Ok(
-            loadavg(&mut root)? == "0.00 0.00 0.00 0/300 1299\n"
-        ))?,
-        "none is running and 300 are known: {}",
-        loadavg(&mut root)?
+        memd_until(5000, || Ok(procd_text(&mut rig.root, b"loadavg")? == none))?,
+        "none is running and all are known"
     );
-    let mut status = root
-        .open(b"1000/status", 0, prt::READ)
-        .map_err(|e| msg_e(e, line!()))?;
-    let text = status.read_all().map_err(|e| msg_e(e, line!()))?;
-    status.close();
+    let status = format!("{last}/status").into_bytes();
     ensure!(
-        String::from_utf8_lossy(&text).contains("State:\tZ"),
+        String::from_utf8_lossy(&procd_text(&mut rig.root, &status)?).contains("State:\tZ"),
         "an ended program is Z"
     );
-    // the shell has waited for them all: `D` takes each entry away
-    for &pid in &pids {
-        let mut msg = vec![b'D'];
-        msg.extend_from_slice(&pid.to_le_bytes());
-        ensure_eq!(
-            st(sys::channel_write(
-                ctl_mine,
-                msg.as_ptr(),
-                msg.len(),
-                core::ptr::null(),
-                0
-            )),
-            Some(S::Ok),
-            "a forget"
-        );
+    for p in &programs {
+        rt::pid::reap(rig.pids.conn, p.pid);
     }
-    let fixed: Vec<Vec<u8>> = proto::procfs::SYS_NAMES
-        .iter()
-        .map(|n| n.to_vec())
+    let fixed: Vec<Vec<u8>> = core::iter::once(b"1".to_vec())
+        .chain(proto::procfs::SYS_NAMES.iter().map(|n| n.to_vec()))
         .collect();
     ensure!(
-        memd_until(5000, || Ok(names(&mut root)? == fixed))?,
-        "/proc lists none of them once they are forgotten"
+        memd_until(5000, || Ok(names(&mut rig.root)? == fixed))?,
+        "/proc lists none of them once they are waited for"
     );
-    ensure_eq!(
-        loadavg(&mut root)?,
-        "0.00 0.00 0.00 0/0 0\n",
-        "and none is known"
-    );
-    for h in [root.ch, ctl_mine] {
-        sys::handle_close(h);
-    }
     Ok(())
 }
 
-/// STR12: a `procd` of its own on the test's channels, for the tests of how `/proc` files are read: the root connection, the shell's control channel, and (with
-/// `fake_memd`) a channel the test answers as `memd`.
+// ---- the process server, `pidd` (SGN6) ----
+
+/// A `pidd` of the test's own. The suite holds the root connection, so it is PID 1 and sees every process.
+struct PidRig {
+    _procs: KillProcsOnDrop,
+    conn: u64,
+}
+
+impl Drop for PidRig {
+    fn drop(&mut self) {
+        sys::handle_close(self.conn);
+    }
+}
+
+/// A process registered with a `PidRig`: its PID, the connection that is its own, and the process (never started: the server asks only what it is).
+struct Registered {
+    pid: u32,
+    conn: u64,
+    process: u64,
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        sys::process_kill(self.process, -1);
+        sys::handle_close(self.process);
+        sys::handle_close(self.conn);
+    }
+}
+
+fn pid_err(e: i32, line: u32) -> Detail {
+    detail(&format!("pidd says {e} (line {line})"))
+}
+
+fn never_started() -> Result<u64, Detail> {
+    Ok(ok(sys::process_create(), "process_create")?.a1 as u64)
+}
+
+impl PidRig {
+    fn start() -> Result<PidRig, Detail> {
+        let bi = boot_image_vmo()?;
+        let (off, len) = image_entry(bi, b"bin/pidd")?;
+        let image = rt::spawn::ImageRef {
+            vmo: bi,
+            offset: off,
+            len,
+        };
+        let job = root_job()?;
+        let started = rt::pid::start_server(image, job);
+        sys::handle_close(job);
+        let (p, conn) = started.map_err(|e| pid_err(e, line!()))?;
+        Ok(PidRig {
+            _procs: KillProcsOnDrop(vec![p]),
+            conn,
+        })
+    }
+
+    /// `RESERVE` on `parent` and `BIND` of a new process, which `/proc` would show as `name`.
+    fn child(&self, parent: u64, flags: u16, name: Option<&[u8]>) -> Result<Registered, Detail> {
+        let process = never_started()?;
+        self.register(parent, flags, name, process)
+    }
+
+    fn register(
+        &self,
+        parent: u64,
+        flags: u16,
+        name: Option<&[u8]>,
+        process: u64,
+    ) -> Result<Registered, Detail> {
+        let mut r = rt::pid::reserve(parent, flags).map_err(|e| pid_err(e, line!()))?;
+        let strings = match name {
+            Some(n) => Some(rt::pid::name_strings(n, 0).ok_or_else(|| detail("the strings' VMO"))?),
+            None => None,
+        };
+        rt::pid::bind(parent, r.take_token(), process, strings).map_err(|e| pid_err(e, line!()))?;
+        Ok(Registered {
+            pid: r.pid,
+            conn: r.take_conn(),
+            process,
+        })
+    }
+
+    fn viewer(&self, of: u32) -> Result<u64, Detail> {
+        rt::pid::viewer(self.conn, of).map_err(|e| pid_err(e, line!()))
+    }
+
+    /// Waits until the server has heard the event (a handle closed, a process ended) that leaves `pid` out of the root's view.
+    fn gone(&self, pid: u32) -> Result<bool, Detail> {
+        memd_until(5000, || {
+            Ok(rt::pid::signal(self.conn, pid, 0) == Err(proto::pid::status::NO_PROCESS))
+        })
+    }
+}
+
+/// What signalling `pid` from the connection `from` comes to.
+fn pid_signal(from: u64, pid: u32, sig: u32) -> Result<u32, i32> {
+    rt::pid::signal(from, pid, sig)
+}
+
+/// SGN6: the programs a program starts (a shell's jobs) see and signal each other and it, by the PIDs the server gave; what the signal comes to
+/// is the target's own sets.
+fn a_program_can_signal_what_it_started() -> Outcome {
+    use proto::pid::disposition as d;
+    let pids = PidRig::start()?;
+    let shell = pids.child(pids.conn, 0, None)?;
+    let a = pids.child(shell.conn, 0, None)?;
+    let b = pids.child(shell.conn, 0, None)?;
+    let c = pids.child(a.conn, 0, None)?;
+    ensure!(
+        shell.pid > 1 && a.pid > shell.pid && b.pid > a.pid && c.pid > b.pid,
+        "PIDs rise"
+    );
+    for (from, to) in [
+        (&shell, &a),
+        (&a, &b),
+        (&b, &a),
+        (&a, &c),
+        (&b, &c),
+        (&c, &shell),
+    ] {
+        ensure_eq!(
+            pid_signal(from.conn, to.pid, 15),
+            Ok(d::DEFAULT),
+            "a signal between programs of one scope"
+        );
+    }
+    rt::pid::sets(c.conn, 1 << 14, 0, 0).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(pid_signal(shell.conn, c.pid, 15), Ok(d::KEPT), "caught");
+    rt::pid::sets(c.conn, 0, 1 << 14, 0).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(pid_signal(shell.conn, c.pid, 15), Ok(d::IGNORED), "ignored");
+    ensure_eq!(pid_signal(shell.conn, c.pid, 0), Ok(d::EXISTS), "asked");
+    ensure_eq!(
+        pid_signal(shell.conn, 4000, 0),
+        Err(proto::pid::status::NO_PROCESS),
+        "no such process"
+    );
+    let hello = rt::pid::hello(c.conn).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!((hello.pid, hello.ppid), (c.pid, a.pid), "who c is");
+    Ok(())
+}
+
+/// SGN6 (OD435): a program in a new scope sees itself and what it starts, and neither its starter nor the shell.
+fn a_confined_program_sees_only_its_own() -> Outcome {
+    let pids = PidRig::start()?;
+    let shell = pids.child(pids.conn, 0, None)?;
+    let starter = pids.child(shell.conn, 0, None)?;
+    let confined = pids.child(starter.conn, proto::pid::reserve::NEW_SCOPE, None)?;
+    let own = pids.child(confined.conn, 0, None)?;
+    for out in [1, shell.pid, starter.pid] {
+        ensure_eq!(
+            pid_signal(confined.conn, out, 0),
+            Err(proto::pid::status::NO_PROCESS),
+            "out of its view"
+        );
+        ensure_eq!(
+            pid_signal(own.conn, out, 0),
+            Err(proto::pid::status::NO_PROCESS),
+            "out of its child's view"
+        );
+    }
+    ensure!(
+        pid_signal(confined.conn, own.pid, 0).is_ok(),
+        "what it started"
+    );
+    ensure!(pid_signal(own.conn, confined.pid, 0).is_ok(), "and back");
+    let mut page = [0u32; proto::pid::PAGE_PIDS];
+    let (n, _) = rt::pid::page(confined.conn, 0, 0, &mut page).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(&page[..n], &[confined.pid, own.pid], "the listing");
+    Ok(())
+}
+
+/// SGN6: the scope a starter made is nested in its own: it sees and signals into it.
+fn a_starter_sees_and_signals_into_the_scope_it_made() -> Outcome {
+    let pids = PidRig::start()?;
+    let starter = pids.child(pids.conn, 0, None)?;
+    let confined = pids.child(starter.conn, proto::pid::reserve::NEW_SCOPE, None)?;
+    let own = pids.child(confined.conn, 0, None)?;
+    for target in [confined.pid, own.pid] {
+        ensure_eq!(
+            pid_signal(starter.conn, target, 15),
+            Ok(proto::pid::disposition::DEFAULT),
+            "into the scope"
+        );
+    }
+    let inner = rt::pid::scope_of(starter.conn, 0, own.pid).map_err(|e| pid_err(e, line!()))?;
+    let outer = rt::pid::scope_of(starter.conn, 0, starter.pid).map_err(|e| pid_err(e, line!()))?;
+    ensure!(inner != outer, "it is a scope of its own");
+    Ok(())
+}
+
+/// SGN6: what a shell starts in its default confined namespace (no `confine` block) is in the shell's scope. The shell is a real one, the job
+/// the process the server has as its child.
+fn a_job_in_the_default_confined_namespace_is_in_the_shells_scope() -> Outcome {
+    let rig = start_launcher_rig()?;
+    let (_mp, root, bi) = start_memfsd()?;
+    let (off, len) = image_entry(bi, b"bin/sh")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let rj = root_job()?;
+    let sj = job(rj, u64::MAX, u64::MAX, u64::MAX)?;
+    sys::handle_close(rj);
+    let _jobs = (KillOnDrop(sj), KillOnDrop(rig.programs));
+    let (tty, tty_theirs) = socket()?;
+    let mut shell = rig.shell_pid()?;
+    let s = Startup::with(
+        &[b"sh"],
+        &[],
+        &[],
+        &[
+            (Role::Tty, 0),
+            (Role::ServiceFs, 1),
+            (Role::ServiceLaunch, 2),
+            (Role::Process, 3),
+        ],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image
+        .spawn_in(
+            &bytes,
+            &[tty_theirs, root.ch, rig.ch, shell.take_conn()],
+            sj,
+        )
+        .map(track)
+        .map_err(|_| detail("spawn sh"))?;
+    let shell_pid = shell.pid;
+    rig.bind(shell, p)?;
+    // (the shell reads its whole input before it runs it; the program spins, so it is there to be looked at)
+    let script = b"spin\n";
+    ensure_eq!(
+        sys::socket_write(tty, script.as_ptr(), script.len()).status,
+        0,
+        "the script"
+    );
+    ensure_eq!(
+        sys::socket_shutdown(tty, abi::socket_shutdown_how::WRITE).status,
+        0,
+        "the end of the input"
+    );
+    // the job is the process whose parent is the shell
+    let child_of_shell = || -> Result<Option<u32>, Detail> {
+        let mut page = [0u32; proto::pid::PAGE_PIDS];
+        let (n, _) = rt::pid::page(rig.pids.conn, 0, shell_pid, &mut page)
+            .map_err(|e| pid_err(e, line!()))?;
+        Ok(page[..n]
+            .iter()
+            .copied()
+            .find(|&pid| rt::pid::info(rig.pids.conn, 0, pid).is_ok_and(|i| i.ppid == shell_pid)))
+    };
+    let mut job_pid = None;
+    ensure!(
+        memd_until(60_000, || {
+            job_pid = child_of_shell()?;
+            Ok(job_pid.is_some())
+        })?,
+        "the shell's job is registered with the shell as its parent"
+    );
+    let job_pid = job_pid.unwrap_or(0);
+    let scope_of = |pid| rt::pid::scope_of(rig.pids.conn, 0, pid).map_err(|e| pid_err(e, line!()));
+    ensure_eq!(scope_of(job_pid)?, scope_of(shell_pid)?, "one scope");
+    Ok(())
+}
+
+/// SGN6 (OD441): 32 scopes nest, a 33rd is refused and leaves nothing.
+fn a_new_scope_past_depth_32_is_refused() -> Outcome {
+    let pids = PidRig::start()?;
+    let mut chain = Vec::new();
+    let mut at = pids.conn;
+    for depth in 1..=32 {
+        let next = pids.child(at, proto::pid::reserve::NEW_SCOPE, None)?;
+        let h = rt::pid::hello(next.conn).map_err(|e| pid_err(e, line!()))?;
+        ensure_eq!(h.depth, depth, "the depth");
+        at = next.conn;
+        chain.push(next);
+    }
+    let before = rt::pid::summary(pids.conn, 0).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(
+        rt::pid::reserve(at, proto::pid::reserve::NEW_SCOPE).map(|r| r.pid),
+        Err(proto::pid::status::TOO_DEEP),
+        "a 33rd"
+    );
+    ensure_eq!(
+        rt::pid::summary(pids.conn, 0).map_err(|e| pid_err(e, line!()))?,
+        before,
+        "nothing registered"
+    );
+    ensure!(
+        rt::pid::reserve(at, 0).is_ok(),
+        "a process in the 32nd scope is still made"
+    );
+    let deepest = chain.last().map_or(0, |r| r.pid);
+    ensure!(
+        pid_signal(chain[0].conn, deepest, 0).is_ok(),
+        "the first scope sees the last"
+    );
+    Ok(())
+}
+
+/// SGN6: `/proc/<pid>/environ` and `cmdline` are shown to any reader whose view holds the process; to one in a scope that does not, there is no
+/// such process.
+fn proc_environ_is_shown_to_a_reader_whose_scope_sees_the_process_and_refused_out_of_it() -> Outcome
+{
+    let mut rig = start_procd(false)?;
+    let pids = &rig.pids;
+    let shown = pids.child(pids.conn, 0, None)?;
+    // (its strings: one argument, one environment string)
+    let process = never_started()?;
+    let mut r = rt::pid::reserve(shown.conn, 0).map_err(|e| pid_err(e, line!()))?;
+    let block = b"\x01\0\0\0p\x08\0\0\0SECRET=1";
+    let v = ok(sys::vmo_create_bytes(block.len() as u64, 0, 0), "vmo")?.a1 as u64;
+    ensure_eq!(
+        sys::vmo_write(v, 0, block.as_ptr(), block.len()).status,
+        0,
+        "write"
+    );
+    let strings = rt::pid::Strings {
+        vmo: v,
+        argc: 1,
+        envc: 1,
+        len: block.len() as u64,
+    };
+    rt::pid::bind(shown.conn, r.take_token(), process, Some(strings))
+        .map_err(|e| pid_err(e, line!()))?;
+    let target = Registered {
+        pid: r.pid,
+        conn: r.take_conn(),
+        process,
+    };
+    let outside = pids.child(shown.conn, proto::pid::reserve::NEW_SCOPE, None)?;
+    let environ = format!("{}/environ", target.pid).into_bytes();
+    ensure_eq!(
+        procd_text(&mut rig.root, &environ)?,
+        b"SECRET=1\0".to_vec(),
+        "a reader whose scope sees it, which holds no handle on it"
+    );
+    // a connection tagged as the confined process
+    let mut confined = rig
+        .root
+        .clone_conn(prt::READ | prt::ENUMERATE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(rt::pid::tag(confined.ch, outside.pid), 0, "the tag");
+    for file in ["environ", "cmdline", "status"] {
+        let path = format!("{}/{file}", target.pid).into_bytes();
+        match confined.open(&path, 0, prt::READ) {
+            Err(e) if e == proto::file::status::NOT_FOUND => {}
+            Err(e) => return Err(msg_e(e, line!())),
+            Ok(_) => return Err(detail(&format!("{file} is shown out of its scope"))),
+        }
+    }
+    let own = procd_text(&mut confined, b"self/status")?;
+    ensure!(
+        String::from_utf8_lossy(&own).contains(&format!("Pid:\t{}\n", outside.pid)),
+        "self is the tagged process"
+    );
+    confined.close();
+    Ok(())
+}
+
+/// A `ctest pids <case>` program (`libc/tests/c/pids.c`), started as a launcher starts one: registered with a `pidd` of the test's own, `/proc`
+/// a `procd`'s that reads it. It must end 0.
+fn pids_program(case: &[u8]) -> Outcome {
+    let mut rig = start_procd(false)?;
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    sys::handle_close(root);
+    let _guard = KillOnDrop(j);
+    let mut reserved = rt::pid::reserve(rig.pids.conn, 0).map_err(|e| pid_err(e, line!()))?;
+    let pid = reserved.pid;
+    let fsroot = rig
+        .root
+        .clone_conn(prt::READ | prt::ENUMERATE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (out_mine, out_theirs) = socket()?;
+    let number = format!("{pid}");
+    let args: [&[u8]; 4] = [b"ctest", b"pids", case, number.as_bytes()];
+    let s = Startup::with(
+        &args,
+        &[],
+        &[(b"/proc", 0)],
+        &[(Role::Process, 1), (Role::Stdout, 2)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let gate = rt::pid::Gate::new(rig.pids.conn, reserved.take_token(), None, fsroot.ch);
+    let p = image
+        .spawn_gated(
+            &bytes,
+            &[fsroot.ch, reserved.take_conn(), out_theirs],
+            j,
+            gate,
+        )
+        .map_err(|_| detail("spawn ctest"))?;
+    wait_ended(p, 60_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    let said = read_to_end(out_mine)?;
+    sys::handle_close(out_mine);
+    ensure!(
+        code == 0,
+        "ctest pids {} exits 0: got {code}: {}",
+        String::from_utf8_lossy(case),
+        String::from_utf8_lossy(&said)
+    );
+    Ok(())
+}
+
+/// SGN6: a program's `getpid` is the PID its starter was given, a `fork` child's `getppid` is it, and the child's `getpid` what `fork` answered.
+fn a_pid_is_the_same_to_parent_child_and_shell() -> Outcome {
+    pids_program(b"same")
+}
+
+/// SGN6: a `fork` child's child is listed in `/proc` with its parent, and `/proc/self` is each process's own.
+fn a_forked_childs_child_is_listed_in_proc() -> Outcome {
+    pids_program(b"proc")
+}
+
+/// SGN6: the server knows a `fork` child starts with its parent's handler, so `kill` leaves it alive; one that set the default is ended.
+fn a_forked_child_with_its_parents_handler_survives_sigterm() -> Outcome {
+    pids_program(b"sigterm")
+}
+
+/// SGN6: `BIND` takes a process the binder holds with the right to end it, one that has no PID yet, and a token of a reservation.
+fn a_program_cannot_bind_a_process_it_does_not_hold() -> Outcome {
+    use proto::pid::status;
+    let pids = PidRig::start()?;
+    let other = pids.child(pids.conn, 0, None)?;
+    let asker = pids.child(pids.conn, 0, None)?;
+    let bind = |process: u64| -> Result<Result<u32, i32>, Detail> {
+        let mut r = rt::pid::reserve(asker.conn, 0).map_err(|e| pid_err(e, line!()))?;
+        Ok(rt::pid::bind(asker.conn, r.take_token(), process, None))
+    };
+    ensure_eq!(
+        bind(other.process)?,
+        Err(status::DENIED),
+        "a process that has a PID"
+    );
+    // (the message a client would write by hand, with a handle that only looks)
+    let target = never_started()?;
+    let weak = weaker(
+        target,
+        Rights::INSPECT.0 | Rights::WAIT.0 | Rights::TRANSFER.0,
+    )?;
+    let mut r = rt::pid::reserve(asker.conn, 0).map_err(|e| pid_err(e, line!()))?;
+    let req = proto::pid::Request::new(proto::pid::op::BIND).to_bytes();
+    let mut rep = [0u8; proto::pid::REPLY_BYTES];
+    let mut hs = [0u64; 1];
+    let call = |token: u64, process: u64, rep: &mut [u8], hs: &mut [u64]| {
+        rt::rpc::call(
+            asker.conn,
+            &req,
+            &[token, process],
+            rep,
+            hs,
+            sys::clock_get() + 5000,
+        )
+        .map_err(|_| msg_at(line!()))
+    };
+    let (n, _) = call(r.take_token(), weak, &mut rep, &mut hs)?;
+    ensure_eq!(
+        proto::pid::Reply::decode(&rep[..n]).map(|r| r.status),
+        Some(status::DENIED),
+        "a handle without the right to end it"
+    );
+    // a token that is no reservation's
+    let (a, b) = channel()?;
+    let (n, _) = call(a, dup_of(target)?, &mut rep, &mut hs)?;
+    ensure_eq!(
+        proto::pid::Reply::decode(&rep[..n]).map(|r| r.status),
+        Some(status::DENIED),
+        "a channel of the client's own"
+    );
+    sys::handle_close(b);
+    ensure!(bind(target)?.is_ok(), "the process it holds, once");
+    ensure_eq!(bind(target)?, Err(status::DENIED), "and not twice");
+    sys::process_kill(target, -1);
+    sys::handle_close(target);
+    Ok(())
+}
+
+fn dup_of(h: u64) -> Result<u64, Detail> {
+    Ok(ok(sys::handle_duplicate(h, Rights::SAME.0), "dup")?.a1 as u64)
+}
+
+/// SGN6: a reservation whose token is closed unused goes.
+fn an_unused_reservation_goes() -> Outcome {
+    let pids = PidRig::start()?;
+    let parent = pids.child(pids.conn, 0, None)?;
+    let r = rt::pid::reserve(parent.conn, 0).map_err(|e| pid_err(e, line!()))?;
+    let pid = r.pid;
+    ensure!(pid_signal(parent.conn, pid, 0).is_ok(), "it is there");
+    drop(r);
+    ensure!(pids.gone(pid)?, "and goes with its token");
+    Ok(())
+}
+
+/// SGN6: the asker dies after the launcher has its request: the program still has its PID, an orphan, which its own connection speaks for.
+fn an_asker_that_dies_midway_leaves_no_program_without_a_pid() -> Outcome {
+    let pids = PidRig::start()?;
+    let asker = pids.child(pids.conn, 0, None)?;
+    let asker_pid = asker.pid;
+    let mut r = rt::pid::reserve(asker.conn, 0).map_err(|e| pid_err(e, line!()))?;
+    let (token, conn, pid) = (r.take_token(), r.take_conn(), r.pid);
+    // the asker ends, and its connection with it
+    drop(asker);
+    ensure!(
+        memd_until(5000, || Ok(
+            rt::pid::hello(conn).is_ok_and(|h| h.ppid != asker_pid)
+        ))?,
+        "the reservation is another's child now"
+    );
+    // the launcher binds it all the same
+    let program = never_started()?;
+    ensure_eq!(
+        rt::pid::bind(pids.conn, token, program, None),
+        Ok(pid),
+        "the launcher's BIND"
+    );
+    let program = Registered {
+        pid,
+        conn,
+        process: program,
+    };
+    let h = rt::pid::hello(program.conn).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!((h.pid, h.ppid), (pid, 1), "an orphan, with its PID");
+    Ok(())
+}
+
+/// STR12: a `procd` of its own on the test's channels, for the tests of how `/proc` files are read: the root connection, the process server it
+/// reads (SGN6), and (with `fake_memd`) a channel the test answers as `memd`.
 struct ProcdRig {
     procs: KillProcsOnDrop,
     root: Fs,
-    ctl: u64,
+    pids: PidRig,
     memd: Option<u64>,
 }
 
 impl Drop for ProcdRig {
     fn drop(&mut self) {
-        for h in [self.root.ch, self.ctl].into_iter().chain(self.memd) {
+        for h in [self.root.ch].into_iter().chain(self.memd) {
             sys::handle_close(h);
         }
     }
 }
 
 fn start_procd(fake_memd: bool) -> Result<ProcdRig, Detail> {
+    let pids = PidRig::start()?;
     let (root_mine, root_theirs) = channel()?;
-    let (ctl_mine, ctl_theirs) = channel()?;
-    let mut roles = vec![(Role::ServiceFs, 0), (Role::ServiceProc, 1)];
-    let mut hs = vec![root_theirs, ctl_theirs];
+    let mut roles = vec![(Role::ServiceFs, 0), (Role::ServicePid, 1)];
+    let mut hs = vec![root_theirs, pids.viewer(1)?];
     let mut memd = None;
     if fake_memd {
         let (mine, theirs) = channel()?;
@@ -22056,32 +22508,9 @@ fn start_procd(fake_memd: bool) -> Result<ProcdRig, Detail> {
     Ok(ProcdRig {
         procs: KillProcsOnDrop(vec![pd]),
         root: Fs::new(root_mine),
-        ctl: ctl_mine,
+        pids,
         memd,
     })
-}
-
-/// The shell's announcement of program `pid` (named `sleep`), with a duplicate of `child`'s handle.
-fn announce_to_procd(ctl: u64, child: u64, pid: u32) -> Result<(), Detail> {
-    let h = weaker(
-        child,
-        Rights::INSPECT.0 | Rights::TRANSFER.0 | Rights::WAIT.0,
-    )?;
-    let mut msg = vec![b'A'];
-    msg.extend_from_slice(&pid.to_le_bytes());
-    msg.extend_from_slice(b"sleep");
-    ensure_eq!(
-        st(sys::channel_write(
-            ctl,
-            msg.as_ptr(),
-            msg.len(),
-            [h].as_ptr(),
-            1
-        )),
-        Some(S::Ok),
-        "an announcement"
-    );
-    Ok(())
 }
 
 /// One open of `name` under the root, read whole, and closed.
@@ -22105,8 +22534,8 @@ fn a_proc_file_read_a_byte_at_a_time_is_one_rendering() -> Outcome {
     let before = procd_text(&mut rig.root, b"loadavg")?;
     ensure_eq!(
         before.as_slice(),
-        &b"0.00 0.00 0.00 0/0 0\n"[..],
-        "no program is known"
+        &b"0.00 0.00 0.00 1/1 1\n"[..],
+        "only PID 1 (the suite, the root of this server) is known"
     );
     let mut f = rig
         .root
@@ -22114,12 +22543,12 @@ fn a_proc_file_read_a_byte_at_a_time_is_one_rendering() -> Outcome {
         .map_err(|e| msg_e(e, line!()))?;
     let mut got = f.read(0, 1).map_err(|e| msg_e(e, line!()))?.to_vec();
     ensure_eq!(got.len(), 1, "the first byte");
-    announce_to_procd(rig.ctl, child, 7)?;
-    // (the announcement is read from the control channel with the next request, or by the port: a new open shows it)
-    ensure!(
-        memd_until(5000, || Ok(
-            procd_text(&mut rig.root, b"loadavg")? == b"0.00 0.00 0.00 1/1 7\n"
-        ))?,
+    let _program = rig
+        .pids
+        .register(rig.pids.conn, 0, Some(b"sleep"), dup_of(child)?)?;
+    ensure_eq!(
+        procd_text(&mut rig.root, b"loadavg")?,
+        b"0.00 0.00 0.00 2/2 2\n".to_vec(),
         "a new open of the file shows the program"
     );
     loop {
@@ -22159,7 +22588,7 @@ fn a_proc_file_read_a_byte_at_a_time_is_one_rendering() -> Outcome {
     let mut g = f.clone_conn(prt::READ).map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
         g.read_all().map_err(|e| msg_e(e, line!()))?.to_vec(),
-        b"0.00 0.00 0.00 1/1 7\n".to_vec(),
+        b"0.00 0.00 0.00 2/2 2\n".to_vec(),
         "a clone is rendered when it is made"
     );
     g.close();
@@ -34669,6 +35098,77 @@ fn port_argument_checks() -> Outcome {
     Ok(())
 }
 
+/// WN4: `port_wait_many` delivers from the stack: with the heap refusing every allocation of this thread (a `fault-alloc` kernel; without one the same
+/// calls run unarmed), a poll of twenty packets delivers all of them, in three rounds, on the hot path and on the full one. An interrupt pending on the
+/// thread is what sends the call to the full path (a hot call never begins with one).
+fn port_wait_takes_packets_with_the_heap_refusing() -> Outcome {
+    use rt::PortPacket;
+    let refusing = sweep_stat(203, 0) != 0;
+    let (p, empty) = (port()?, port()?);
+    let me = ok(sys::thread_self(), "thread_self")?.a1 as u64;
+    let mut buf = [PortPacket::default(); 64];
+    for full in [false, true] {
+        let path = if full { "full" } else { "hot" };
+        for key in 0..20 {
+            ok(sys::port_queue(p, key, [key; 4]), "port_queue")?;
+        }
+        if full {
+            ok(sys::thread_interrupt(me), "interrupt this thread")?;
+        }
+        let fallbacks = sweep_stat(339, 0);
+        let mut r = sys::port_wait_many(empty, &mut buf, 0);
+        ensure_eq!(
+            st(r),
+            Some(S::TimedOut),
+            "nothing on the empty port ({path})"
+        );
+        // (on the full path the call's entry may still be refused for its own room, until WN3: nothing is taken then, so the call is made again,
+        // after one that makes the room; a refusal of the poll itself would come every time)
+        for _ in 0..4 {
+            let _ = sys::port_wait_many(empty, &mut buf, 0);
+            if refusing {
+                sweep_stat(208, 1);
+            }
+            r = sys::port_wait_many(p, &mut buf, 0);
+            let allocated = if refusing {
+                sweep_stat(201, 0);
+                sweep_stat(202, 0)
+            } else {
+                0
+            };
+            // (the hot path allocates nothing at all: not its copy either, so it does not leave for the full path for want of memory)
+            ensure!(
+                full || allocated == 0,
+                "the hot poll allocated {allocated} times"
+            );
+            if r.status == 0 {
+                break;
+            }
+        }
+        ensure_eq!((r.status, r.a1), (0, 20), "twenty packets ({path})");
+        for (i, rec) in buf.iter().take(20).enumerate() {
+            ensure_eq!(
+                (rec.key, rec.payload),
+                (i as u64, [i as u64; 4]),
+                "record {i} ({path})"
+            );
+        }
+        if full {
+            ensure!(sweep_stat(339, 0) > fallbacks, "no call left the hot path");
+            // (the interrupt, still pending, ends the next wait)
+            let r = sys::port_wait_many(empty, &mut buf, sys::clock_get() + 1_000);
+            ensure_eq!(st(r), Some(S::Interrupted), "the pending interrupt");
+        }
+    }
+    if refusing {
+        println!("suite: port polls ran with the heap refusing");
+    }
+    sys::handle_close(me);
+    sys::handle_close(p);
+    sys::handle_close(empty);
+    Ok(())
+}
+
 fn port_wait_many_takes_a_batch_in_order() -> Outcome {
     use rt::PortPacket;
     let p = port()?;
@@ -38963,14 +39463,32 @@ fn start_launcher_with_jobs_limited(
 }
 
 /// A launcher in a job of its own, with two client connections, to read **its own ledger** (AVR4): the launcher's process, our end of its first and second
-/// connections, the boot image VMO, the job the programs' jobs are made under, and the job the launcher itself runs in.
+/// connections, the boot image VMO, the job the programs' jobs are made under, the job the launcher itself runs in, and the process server it
+/// binds programs with (SGN6).
 struct LauncherRig {
+    pids: PidRig,
     lp: u64,
     ch: u64,
     ch2: u64,
     bi: u64,
     programs: u64,
     own: u64,
+}
+
+impl LauncherRig {
+    /// A shell's registration (SGN6), as `sessiond` makes it: the PID, the connection that is the shell's `Role::Process` (to be taken into its
+    /// startup) and the token [`LauncherRig::bind`] takes.
+    fn shell_pid(&self) -> Result<rt::pid::Reservation, Detail> {
+        rt::pid::reserve(self.pids.conn, proto::pid::reserve::NEW_SESSION)
+            .map_err(|e| pid_err(e, line!()))
+    }
+
+    /// The started shell is the process of its registration.
+    fn bind(&self, mut r: rt::pid::Reservation, shell: u64) -> Result<(), Detail> {
+        rt::pid::bind(self.pids.conn, r.take_token(), shell, None)
+            .map_err(|e| pid_err(e, line!()))?;
+        Ok(())
+    }
 }
 
 fn start_launcher_rig() -> Result<LauncherRig, Detail> {
@@ -38992,6 +39510,8 @@ fn start_launcher_rig() -> Result<LauncherRig, Detail> {
         "dup the programs' job",
     )?
     .a1 as u64;
+    let pids = PidRig::start()?;
+    let binder = rt::pid::binder(pids.conn).map_err(|e| pid_err(e, line!()))?;
     let s = Startup::with(
         &[b"launcher"],
         &[],
@@ -39000,12 +39520,13 @@ fn start_launcher_rig() -> Result<LauncherRig, Detail> {
             (Role::ServiceLaunch, 0),
             (Role::Job, 1),
             (Role::ServiceLaunchSecond, 2),
+            (Role::ServicePid, 3),
         ],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let lp = image
-        .spawn_in(&bytes, &[theirs, theirs_jobs, theirs2], own)
+        .spawn_in(&bytes, &[theirs, theirs_jobs, theirs2, binder], own)
         .map(track)
         .map_err(|e| {
             let mut d = Detail::new();
@@ -39013,6 +39534,7 @@ fn start_launcher_rig() -> Result<LauncherRig, Detail> {
             d
         })?;
     Ok(LauncherRig {
+        pids,
         lp,
         ch: mine,
         ch2: mine2,
@@ -39756,6 +40278,7 @@ fn shell_script_output(script: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), Detail>
     let sj = job(rj, u64::MAX, u64::MAX, u64::MAX)?;
     sys::handle_close(rj);
     let (tty, tty_theirs) = socket()?;
+    let mut registered = rig.shell_pid()?;
     let s = Startup::with(
         &[b"sh"],
         &[],
@@ -39765,19 +40288,25 @@ fn shell_script_output(script: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), Detail>
             (Role::ServiceFs, 1),
             (Role::ServiceLaunch, 2),
             (Role::TmpDir, 3),
+            (Role::Process, 4),
         ],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let root_ch = root.ch;
     let shell = image
-        .spawn_in(&bytes, &[tty_theirs, root_ch, rig.ch, tmp.ch], sj)
+        .spawn_in(
+            &bytes,
+            &[tty_theirs, root_ch, rig.ch, tmp.ch, registered.take_conn()],
+            sj,
+        )
         .map(track)
         .map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn sh: {e:?}"));
             d
         })?;
+    rig.bind(registered, shell)?;
     ensure_eq!(
         sys::socket_write(tty, script.as_ptr(), script.len()).status,
         0,
@@ -39821,7 +40350,7 @@ fn count_of(hay: &[u8], needle: &[u8]) -> usize {
     hay.windows(needle.len()).filter(|w| *w == needle).count()
 }
 
-/// SKT6 (OD442 (9)): a program started with a new scope (today: a `confine` block, until `NEW_SCOPE`, SGN6) has a `/run` of its own. It binds the name the session's `/run` already
+/// SKT6 (OD442 (9)): a program started with a new scope (a `confine` block, whose programs are reserved with `NEW_SCOPE`, SGN6) has a `/run` of its own. It binds the name the session's `/run` already
 /// holds, and what it binds is not in the session's `/run`.
 fn a_program_in_a_new_scope_has_a_run_of_its_own() -> Outcome {
     let (said, in_run) = shell_script_output(
@@ -40025,6 +40554,7 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             b"netinfo".to_vec(),
             b"netsup".to_vec(),
             b"nproc".to_vec(),
+            b"pidd".to_vec(),
             b"ping".to_vec(),
             b"probe".to_vec(),
             b"procd".to_vec(),
@@ -42224,15 +42754,13 @@ fn devd_and_procd_out_of_memory() -> Outcome {
     for name in [&b"devd"[..], b"procd"] {
         let j = server_job()?;
         let (mine, theirs) = channel()?;
-        // (procd has a control channel, on which nothing is said)
-        let (ctl, ctl_theirs) = channel()?;
+        // (procd reads a process server, of the test's own)
+        let pids = PidRig::start()?;
         let mut hs = vec![theirs];
         let mut roles = vec![(Role::ServiceFs, 0)];
         if name == b"procd" {
-            hs.push(ctl_theirs);
-            roles.push((Role::ServiceProc, 1));
-        } else {
-            sys::handle_close(ctl_theirs);
+            hs.push(pids.viewer(1)?);
+            roles.push((Role::ServicePid, 1));
         }
         let s = Startup::with(&[name], &[], &[], &roles).unwrap();
         let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
@@ -42246,7 +42774,6 @@ fn devd_and_procd_out_of_memory() -> Outcome {
         kill_process_and_wait(p, -1);
         sys::handle_close(p);
         root.close();
-        sys::handle_close(ctl);
         sys::handle_close(j);
     }
     Ok(())
@@ -44630,6 +45157,7 @@ fn two_shells_append_to_one_log() -> Outcome {
             .open(b"tmp", pfl::DIRECTORY, RW_DIR)
             .map_err(|e| msg_e(e, line!()))?;
         let (tty, tty_theirs) = socket()?;
+        let mut registered = rig.shell_pid()?;
         let s = Startup::with(
             &[b"sh"],
             &[],
@@ -44639,14 +45167,19 @@ fn two_shells_append_to_one_log() -> Outcome {
                 (Role::ServiceFs, 1),
                 (Role::ServiceLaunch, 2),
                 (Role::TmpDir, 3),
+                (Role::Process, 4),
             ],
         )
         .unwrap();
         let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         let shell = image
-            .spawn(&bytes, &[tty_theirs, fs.ch, launch, tmp.ch])
+            .spawn(
+                &bytes,
+                &[tty_theirs, fs.ch, launch, tmp.ch, registered.take_conn()],
+            )
             .map(track)
             .map_err(|_| msg_at(line!()))?;
+        rig.bind(registered, shell)?;
         let mut script = Vec::new();
         for i in 0..20 {
             script.extend_from_slice(
@@ -55919,7 +56452,15 @@ fn a_login_refused_for_memory_leaves_sessiond_running() -> Outcome {
     let s = ok(sys::socket_create(), "socket_create")?;
     let (mine, theirs) = (s.a1 as u64, s.a2 as u64);
     let dup = |h: u64| ok(sys::handle_duplicate(h, Rights::SAME.0), "dup").map(|r| r.a1 as u64);
-    let hs = [dup(bi)?, theirs, dup(sessions)?, dup(res)?];
+    let pids = PidRig::start()?;
+    let mut registered = rt::pid::reserve(pids.conn, 0).map_err(|e| pid_err(e, line!()))?;
+    let hs = [
+        dup(bi)?,
+        theirs,
+        dup(sessions)?,
+        dup(res)?,
+        registered.take_conn(),
+    ];
     let (off, len) = image_entry(bi, b"bin/sessiond")?;
     let image = rt::spawn::ImageRef {
         vmo: bi,
@@ -55935,6 +56476,7 @@ fn a_login_refused_for_memory_leaves_sessiond_running() -> Outcome {
             (Role::Serial, 1),
             (Role::Job, 2),
             (Role::Resource, 3),
+            (Role::Process, 4),
         ],
     )
     .unwrap();
@@ -55945,6 +56487,7 @@ fn a_login_refused_for_memory_leaves_sessiond_running() -> Outcome {
             own,
         )
         .map_err(|_| msg_at(line!()))?;
+    rt::pid::bind(pids.conn, registered.take_token(), p, None).map_err(|e| pid_err(e, line!()))?;
     let mut seen = Vec::new();
     let refused: &[u8] = b"press Enter to try again";
     let prompt: &[u8] = b"$ ";
@@ -67408,6 +67951,7 @@ fn the_shell_charges_the_program_that_asked() -> Outcome {
     let sj = job(rj, u64::MAX, u64::MAX, u64::MAX)?;
     sys::handle_close(rj);
     let (tty, tty_theirs) = socket()?;
+    let mut registered = rig.shell_pid()?;
     let s = Startup::with(
         &[b"sh"],
         &[],
@@ -67416,18 +67960,24 @@ fn the_shell_charges_the_program_that_asked() -> Outcome {
             (Role::Tty, 0),
             (Role::ServiceFs, 1),
             (Role::ServiceLaunch, 2),
+            (Role::Process, 3),
         ],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let shell = image
-        .spawn_in(&bytes, &[tty_theirs, root.ch, rig.ch], sj)
+        .spawn_in(
+            &bytes,
+            &[tty_theirs, root.ch, rig.ch, registered.take_conn()],
+            sj,
+        )
         .map(track)
         .map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn sh: {e:?}"));
             d
         })?;
+    rig.bind(registered, shell)?;
     // (the script, and the end of the input: the shell runs it then)
     let script = b"echo ready\nhello shellpager hold wait\n";
     ensure_eq!(
@@ -67575,6 +68125,7 @@ fn sh_reports_no_memory_when_it_cannot_watch_a_pipe() -> Outcome {
     let sj = stream_proto::ipc_job(rj, 256 * 1024)?;
     sys::handle_close(rj);
     let (tty, tty_theirs) = socket()?;
+    let mut registered = rig.shell_pid()?;
     let s = Startup::with(
         &[b"sh"],
         &[],
@@ -67583,18 +68134,24 @@ fn sh_reports_no_memory_when_it_cannot_watch_a_pipe() -> Outcome {
             (Role::Tty, 0),
             (Role::ServiceFs, 1),
             (Role::ServiceLaunch, 2),
+            (Role::Process, 3),
         ],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let shell = image
-        .spawn_in(&bytes, &[tty_theirs, root.ch, rig.ch], sj)
+        .spawn_in(
+            &bytes,
+            &[tty_theirs, root.ch, rig.ch, registered.take_conn()],
+            sj,
+        )
         .map(track)
         .map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn sh: {e:?}"));
             d
         })?;
+    rig.bind(registered, shell)?;
     let script = b"spin tick | each @ l do print got $l end\n";
     ensure_eq!(
         sys::socket_write(tty, script.as_ptr(), script.len()).status,
@@ -68826,8 +69383,8 @@ fn a_handler_runs_while_its_write_waits_for_room() -> Outcome {
     let Some(mut rig) = DiskRig::start("sigroom")? else {
         return Ok(());
     };
-    // (the volume is the 6 MiB disk: a budget of 16 pages (a limit of 32) keeps the promises small and MAKE_ROOM is asked many times)
-    let (fsd, mut root, fj) = rig.fsd(&["DIRTY_PAGES=16", "LAZY_WRITEBACK=1"])?;
+    // (a budget of 64 pages, a limit of 128: the file is more than twice that, so MAKE_ROOM is asked many times, and the signalled write's requests asked again promise nothing twice on the 6 MiB volume)
+    let (fsd, mut root, fj) = rig.fsd(&["DIRTY_PAGES=64", "LAZY_WRITEBACK=1"])?;
     root.mkdir(b"t").map_err(|e| msg_e(e, line!()))?;
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
@@ -79453,6 +80010,10 @@ pub fn app_main() -> i32 {
         ),
         ("a_port_limit_keeps_n_running", a_port_limit_keeps_n_running),
         (
+            "port_wait_takes_packets_with_the_heap_refusing",
+            port_wait_takes_packets_with_the_heap_refusing,
+        ),
+        (
             "port_wait_many_takes_a_batch_in_order",
             port_wait_many_takes_a_batch_in_order,
         ),
@@ -80666,8 +81227,56 @@ pub fn app_main() -> i32 {
             proc_meminfo_shows_commit_cache_and_swap,
         ),
         (
-            "procd_lists_more_than_256_programs",
-            procd_lists_more_than_256_programs,
+            "a_program_can_signal_what_it_started",
+            a_program_can_signal_what_it_started,
+        ),
+        (
+            "a_confined_program_sees_only_its_own",
+            a_confined_program_sees_only_its_own,
+        ),
+        (
+            "a_starter_sees_and_signals_into_the_scope_it_made",
+            a_starter_sees_and_signals_into_the_scope_it_made,
+        ),
+        (
+            "a_job_in_the_default_confined_namespace_is_in_the_shells_scope",
+            a_job_in_the_default_confined_namespace_is_in_the_shells_scope,
+        ),
+        (
+            "a_new_scope_past_depth_32_is_refused",
+            a_new_scope_past_depth_32_is_refused,
+        ),
+        (
+            "proc_environ_is_shown_to_a_reader_whose_scope_sees_the_process_and_refused_out_of_it",
+            proc_environ_is_shown_to_a_reader_whose_scope_sees_the_process_and_refused_out_of_it,
+        ),
+        (
+            "a_pid_is_the_same_to_parent_child_and_shell",
+            a_pid_is_the_same_to_parent_child_and_shell,
+        ),
+        (
+            "a_forked_childs_child_is_listed_in_proc",
+            a_forked_childs_child_is_listed_in_proc,
+        ),
+        (
+            "a_program_cannot_bind_a_process_it_does_not_hold",
+            a_program_cannot_bind_a_process_it_does_not_hold,
+        ),
+        (
+            "an_unused_reservation_goes",
+            an_unused_reservation_goes,
+        ),
+        (
+            "an_asker_that_dies_midway_leaves_no_program_without_a_pid",
+            an_asker_that_dies_midway_leaves_no_program_without_a_pid,
+        ),
+        (
+            "a_forked_child_with_its_parents_handler_survives_sigterm",
+            a_forked_child_with_its_parents_handler_survives_sigterm,
+        ),
+        (
+            "procd_lists_more_than_a_page_of_programs",
+            procd_lists_more_than_a_page_of_programs,
         ),
         (
             "a_proc_file_read_a_byte_at_a_time_is_one_rendering",
@@ -82762,7 +83371,7 @@ pub fn app_main() -> i32 {
         "memd_connection_classes_are_enforced",
         "a_cached_read_of_a_file_is_one_stream_readv",
         "a_ring_peer_that_dies_wakes_the_sleeper_through_the_same_binding",
-        "procd_lists_more_than_256_programs",
+        "procd_lists_more_than_a_page_of_programs",
         "a_proc_file_read_a_byte_at_a_time_is_one_rendering",
         "stat_of_proc_renders_nothing",
         "many_open_proc_files_meet_the_openers_account",
@@ -83796,10 +84405,12 @@ fn a_load_reads_a_clients_image_as_requests_and_a_dropped_load_leaves_nothing() 
         offset: 0,
         len: size,
     };
-    let mut a =
-        Some(Load::start(img, b"x", &[], ja).map_err(|e| ar_err(&format!("start A {e:?}"), 0))?);
-    let mut b =
-        Some(Load::start(img, b"x", &[], jb).map_err(|e| ar_err(&format!("start B {e:?}"), 0))?);
+    let mut a = Some(
+        Load::start(img, b"x", &[], ja, None).map_err(|e| ar_err(&format!("start A {e:?}"), 0))?,
+    );
+    let mut b = Some(
+        Load::start(img, b"x", &[], jb, None).map_err(|e| ar_err(&format!("start B {e:?}"), 0))?,
+    );
     ensure!(
         a.as_ref().is_some_and(|l| core.bind_load(l, AR_KEY_A)),
         "bind A"

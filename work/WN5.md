@@ -11,8 +11,7 @@ blocked_by: [WN3]
 refs: [Q-FA9, SGN0, SGN3, SGN4, OD422, OD451, KERNEL-V1-SPEC, KT9]
 ---
 
-**Needs the owner's approval of the spec text** (the amendment drafted for Q-FA9: KERNEL-V1-SPEC 3.6 and 4.2). No spec file is
-edited before that approval; the amendment goes in this PR, word for word.
+**The owner approved the spec text (OD474)** (the amendment drafted for Q-FA9: KERNEL-V1-SPEC 3.6 and 4.2). The amendment goes in this PR, word for word.
 
 ## The rule
 

@@ -876,6 +876,8 @@ int prefork_test(int argc, char **argv);
 #define RUN_PREFORK(argc, argv) ((argc) > 1 && strcmp((argv)[1], "prefork") == 0)
 int pidfd_test(int argc, char **argv);
 #define RUN_PIDFD(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pidfd") == 0)
+int pids_test(int argc, char **argv);
+#define RUN_PIDS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pids") == 0)
 int memfd_test(int argc, char **argv);
 #define RUN_MEMFD(argc, argv) ((argc) > 1 && strcmp((argv)[1], "memfd") == 0)
 int msgs_test(int argc, char **argv);
@@ -974,6 +976,8 @@ static int prefork_test(int argc, char **argv) { (void)argc; (void)argv; return 
 #define RUN_PREFORK(argc, argv) 0
 static int pidfd_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_PIDFD(argc, argv) 0
+static int pids_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_PIDS(argc, argv) 0
 static int memfd_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_MEMFD(argc, argv) 0
 static int msgs_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
@@ -1078,6 +1082,7 @@ int main(int argc, char **argv) {
     if (RUN_SHAREFLAGS(argc, argv)) return shareflags_test(argc, argv);
     if (RUN_PREFORK(argc, argv)) return prefork_test(argc, argv);
     if (RUN_PIDFD(argc, argv)) return pidfd_test(argc, argv);
+    if (RUN_PIDS(argc, argv)) return pids_test(argc, argv);
     if (RUN_MEMFD(argc, argv)) return memfd_test(argc, argv);
     if (RUN_MSGS(argc, argv)) return msgs_test(argc, argv);
     if (RUN_PIPES(argc, argv)) return pipes_test(argc, argv);

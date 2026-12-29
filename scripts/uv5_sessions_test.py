@@ -83,18 +83,19 @@ def main():
         b"alice| bin/", b"alice| dev/", b"alice| etc/", b"alice| home/", b"alice| include/", b"alice| lib/",
         b"alice| mnt/", b"alice| run/", b"alice| share/", b"alice| svc/", b"alice| tmp/", b"alice| usr/",
         # /proc lists the session's own programs and nothing else: not the services, not bob's session
-        b"alice| PID STATE COMMAND", b"alice| 8 R ps",
+        b"alice| PID STATE COMMAND", re.compile(rb"alice\| \d+ R sh"), re.compile(rb"alice\| \d+ R ps"),
         b"alice status 0",
         b"bob| bob 1002",
         b"bob| bob's notes",
         b'bob| 1 ["cat: /homes/alice/secret.txt: not found"]',
         b"bob| 1",
-        b"bob| PID STATE COMMAND", b"bob| 5 R ps",
+        b"bob| PID STATE COMMAND", re.compile(rb"bob\| \d+ R sh"), re.compile(rb"bob\| \d+ R ps"),
         b"bob status 0",
     ]
     for want in expected:
         got = s.next_line("a session's output")
-        if got != want:
+        # (a `ps` row's PID is the machine's: a pattern)
+        if not (want.fullmatch(got) if isinstance(want, re.Pattern) else got == want):
             fail(s, f"expected {want!r}, got {got!r}")
     check_quota_session(s)
     expected = [

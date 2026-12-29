@@ -8,7 +8,7 @@ kept by structure: **only the `falloc` crate declares `extern crate alloc`**, an
 ## What is checked
 
 `scripts/alloc_check.py` (no network and no build: it reads every workspace `Cargo.toml` and `Cargo.lock`) computes the closure of the `daemons` package
-(`daemons/`: the 20 daemons, FA2) over normal dependencies with their features resolved, for the user target (dev-dependencies, build-dependencies and
+(`daemons/`: the 21 daemons, FA2) over normal dependencies with their features resolved, for the user target (dev-dependencies, build-dependencies and
 `cfg(loom)` or `cfg(shuttle)` dependencies are not part of it), and fails when:
 
 - **a workspace crate in the closure links alloc**: any file of its `src/` contains `extern crate alloc`, `#[macro_use] extern crate alloc`, `::alloc::` or
@@ -79,6 +79,7 @@ the word `or_abort` in its files (comments and strings left out). A daemon's cou
 | netd | 5 |
 | netdrv | 2 |
 | netsup | 6 |
+| pidd | 1 |
 | procd | 1 |
 | registryd | 2 |
 | rngd | 1 |
@@ -87,6 +88,8 @@ the word `or_abort` in its files (comments and strings left out). A daemon's cou
 | volmgr | 16 |
 
 The network daemons' sites (FA13): `netd` (5): the buffers built at start-up (the piece buffer, the reply buffer, the datagram buffer, the ARP rows), and the one site of the negative control `fault-netd-abort-on-refusal`, which no shipped build compiles (`reservation`). `netdrv` (2): the free descriptors and the queues of slots that wait, made once at start-up.
+
+`pidd` (1): the process table (its root scope and init's entry), made before the first request is read.
 
 `rngd` (1): the buffer a read's reply is built in, made before the name is published.
 

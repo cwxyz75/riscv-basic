@@ -262,6 +262,19 @@ impl Services<'_> {
         handles: &[u64],
         extra: &[(&[u8], &[u8])],
     ) -> Result<u64, StartError> {
+        self.start_gated(build, name, roles, handles, extra, None)
+    }
+
+    /// [`Services::start`] of a process that is bound to the process server through `gate` before it starts.
+    fn start_gated(
+        &self,
+        build: &mut Build,
+        name: &[u8],
+        roles: &[(Role, u32)],
+        handles: &[u64],
+        extra: &[(&[u8], &[u8])],
+        gate: Option<rt::pid::Gate>,
+    ) -> Result<u64, StartError> {
         let mut path = [0u8; 4 + 255];
         let n = 4 + name.len();
         if n > path.len() {
@@ -293,7 +306,11 @@ impl Services<'_> {
         for &h in handles {
             build.give(h); // (a spawn consumes them whether it succeeds or not)
         }
-        match rt::spawn::spawn_in_exact(image, &bytes, handles, job) {
+        let spawned = match gate {
+            Some(g) => rt::spawn::spawn_in_gated(image, &bytes, handles, job, g),
+            None => rt::spawn::spawn_in_exact(image, &bytes, handles, job),
+        };
+        match spawned {
             Ok(p) => Ok(build.hold(p)),
             Err(e) => {
                 rt::println!("sessiond: could not start {}: {e:?}", Lossy(name));
@@ -329,6 +346,9 @@ pub struct Powers {
     pub resource: u64,
     /// The attach channel to `memd` (T322), if `init` started one: a session opens its scope on it (`proto::memd::OP_SCOPE`). `None`: no memory policy.
     pub memd_attach: Option<u64>,
+    /// The session manager's own connection to the process server (SGN6): the shell of each session is reserved on it, with a scope and a
+    /// session of its own, and the session's launcher and `/proc` get connections of theirs made on it.
+    pub pidd: u64,
 }
 
 /// The request ids of the session manager's calls on the attach channel (one at a time: they are made in turn).
@@ -540,6 +560,14 @@ pub fn start_stack(
         memfsd_job,
         devmgr_job: 0,
     };
+    // the process server (SGN6): the shell's PID, connection and bind token. It leads a session in a scope of its own, nested in the root: the
+    // session's programs see each other and nothing else.
+    let pid_refused = |e: i32| refused(rt::pid::kernel_status(e), 39);
+    let mut shell = {
+        use proto::pid::reserve as r;
+        rt::pid::reserve(powers.pidd, r::NEW_SCOPE | r::NEW_SESSION | r::AUTOREAP)
+            .map_err(pid_refused)?
+    };
     // the launcher: its only client is the shell
     let (launch_sh, launch_theirs) = chan(b)?;
     // (the launcher gets the right to make jobs and processes under `apps`, nothing more)
@@ -556,11 +584,16 @@ pub fn start_stack(
     }
     b.close(apps);
     let apps_for_launcher = b.hold(made(apps_for_launcher, 39)?);
+    let binder = b.hold(rt::pid::binder(powers.pidd).map_err(pid_refused)?);
     let launcher = services.start(
         b,
         b"launcher",
-        &[(Role::ServiceLaunch, 0), (Role::Job, 1)],
-        &[launch_theirs, apps_for_launcher],
+        &[
+            (Role::ServiceLaunch, 0),
+            (Role::Job, 1),
+            (Role::ServicePid, 2),
+        ],
+        &[launch_theirs, apps_for_launcher, binder],
         &[],
     )?;
     // the filesystem: init clones one connection for the shell and lets go of the root
@@ -660,26 +693,27 @@ pub fn start_stack(
     if let Some(d) = &dev_conn {
         b.hold(d.ch);
     }
-    // `/proc`: the process directory server (UV6). It gets the session job (to inspect, nothing else) and a control channel on
-    // which the shell tells it about the programs it starts; the shell gets one connection to its root.
-    let proc_conn = optional((|| -> Result<(rt::fs::Fs, u64), StartError> {
+    // `/proc`: the process directory server (UV6). It gets the session job (to inspect, nothing else) and a connection to the process server
+    // that only looks, with the view of the shell's scope; the shell gets one connection to its root.
+    let shell_pid = shell.pid;
+    let proc_conn = optional((|| -> Result<rt::fs::Fs, StartError> {
         let (root_mine, root_theirs) = chan(b)?;
-        let (ctl_mine, ctl_theirs) = chan(b)?;
+        let viewer = b.hold(rt::pid::viewer(powers.pidd, shell_pid).map_err(pid_refused)?);
         let job = dup(b, session, Rights::INSPECT.0 | Rights::TRANSFER.0, 38)?;
         let mut roles = [
             (Role::ServiceFs, 0),
             (Role::Job, 1),
-            (Role::ServiceProc, 2),
+            (Role::ServicePid, 2),
             (Role::ServiceMemd, 3),
         ];
-        let mut hs = [root_theirs, job, ctl_theirs, 0];
+        let mut hs = [root_theirs, job, viewer, 0];
         let n = match &scope {
             Some((_, conn)) => {
                 hs[3] = *conn;
                 4
             }
             None => {
-                roles[3] = (Role::ServiceProc, 2);
+                roles[3] = (Role::ServicePid, 2);
                 3
             }
         };
@@ -690,10 +724,10 @@ pub fn start_stack(
             .map_err(fs_failed);
         b.give(root_mine);
         d.close();
-        Ok((c?, ctl_mine))
+        c
     })())?;
-    if let Some((c, _)) = &proc_conn {
-        b.hold(c.ch); // (`ctl_mine` is held already)
+    if let Some(c) = &proc_conn {
+        b.hold(c.ch);
     }
     // the console server: the serial line, the terminal socket, the control channel (a session with a terminal socket of its
     // own has none: its shell reads a script from the socket)
@@ -874,7 +908,7 @@ pub fn start_stack(
     let mut n = 0usize;
     // (a role and the handle it names, at the next place)
     let mut add = |role: Role, h: u64| {
-        // INVARIANT: the shell is given at most ten handles
+        // INVARIANT: the shell is given at most eleven handles
         roles[n] = (role, n as u32);
         hs[n] = h;
         n += 1;
@@ -899,16 +933,23 @@ pub fn start_stack(
     if let Some(d) = &dev_conn {
         add(Role::DevDir, d.ch);
     }
-    if let Some((c, ctl)) = &proc_conn {
+    if let Some(c) = &proc_conn {
         add(Role::ProcDir, c.ch);
-        add(Role::ServiceProc, *ctl);
     }
-    let sh = services.start(
+    add(Role::Process, b.hold(shell.take_conn()));
+    let gate = rt::pid::Gate::new(
+        powers.pidd,
+        shell.take_token(),
+        rt::pid::name_strings(who.profile.shell.as_bytes(), session),
+        proc_conn.as_ref().map_or(0, |c| c.ch),
+    );
+    let sh = services.start_gated(
         b,
         who.profile.shell.as_bytes(),
         &roles[..n],
         &hs[..n],
         &[(b"PROFILE", who.text.as_bytes())],
+        Some(gate),
     )?;
     // the stack takes what is left of the start: every process, and the channels it answers on
     for h in [launcher, memfsd, sh]

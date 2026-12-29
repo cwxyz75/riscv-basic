@@ -36,3 +36,5 @@ for word, in WN5's PR (items 1 to 3) and WN6's (item 4), and the decision is rec
 "*Not met yet:* the waits after a refusal for memory that T354 lists, swap's among them, which the owner decides there; and the
 bounded waits for the IOMMU's hardware, also T354's." gains: "The wake of a wait and the entry of a call that makes nothing are met
 (WN3, WN5, WN6)."
+
+**Approved by the owner, 2026-12-29** (OD474). The line above saying it is not approved is superseded.

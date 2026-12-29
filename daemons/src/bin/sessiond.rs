@@ -5,7 +5,8 @@
 //!
 //! It ends by exiting 0 when a shell asks to `halt` (which lets the kernel power off) and with a non-zero code on a failure.
 //!
-//! Handles: `BootImage`, `Serial`, `Job` (the root job), `Resource` (the root resource), `MemdAttach` (optional: the channel on which each session opens its
+//! Handles: `BootImage`, `Serial`, `Job` (the job every session's is made under), `Resource` (the root resource), `Process` (its connection to the
+//! process server, SGN6), `MemdAttach` (optional: the channel on which each session opens its
 //! scope at `memd`, T322). Environment: `RECOVERY=1`.
 #![no_std]
 #![no_main]
@@ -42,11 +43,12 @@ pub fn app_main() -> i32 {
         Err(startup::EnvError::NoMessage) => return EXIT_NO_STARTUP,
         Err(_) => return EXIT_BAD_STARTUP,
     };
-    let (Some(image_vmo), Some(serial), Some(root_job), Some(resource)) = (
+    let (Some(image_vmo), Some(serial), Some(root_job), Some(resource), Some(pidd)) = (
         env.handle(Role::BootImage),
         env.handle(Role::Serial),
         env.handle(Role::Job),
         env.handle(Role::Resource),
+        env.handle(Role::Process),
     ) else {
         return 3;
     };
@@ -64,6 +66,7 @@ pub fn app_main() -> i32 {
         root_job,
         resource,
         memd_attach: env.handle(Role::MemdAttach),
+        pidd,
     };
     let recovery = env.var(b"RECOVERY") == Some(b"1");
     session::supervise(&powers, serial, image_vmo, &img, &entries, recovery)

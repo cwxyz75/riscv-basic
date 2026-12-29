@@ -1784,3 +1784,15 @@ It adds to sections 8.1 to 8.4 what SC3 built, so that `shutdown(SHUT_RD)` of a 
 1. **Section 8.4, ending a listener.** `Abort` (17) is also a call on a listener's channel, with no handle. When it is applied, the connections in the accept queue are reset and released, the port is free, the listener's charge is returned, and the listener is *shut*; a second `Abort` is answered `OK` and does nothing. A written `Abort` that is not a call is a protocol violation, as on a stream. A shut listener answers every `Accept` with the status `NotListening`, closes the two handles it carried, and takes no connection. A client takes `NotListening`, and no other status, for the end of the listening.
 2. **Section 8.3, the listener's bits.** User bit 0 is `LISTENER_WAITING`; user bit 1 (`1 << 25`) is `LISTENER_SHUT`. When a listener is shut, the stack sets both, bit 1 for good and bit 0 so that it stays up whatever the queue holds (it then means "a call will be answered at once", and the answer is `NotListening`). Neither is cleared again. A holder that sees bit 1 sees a socket that is not listening.
 3. **Status table (sections 8.1 and 8.2):** `NotListening = 20` (the C library's `EINVAL`).
+
+## Amendment 2026-12-29: the challenge-ACK limit is per connection — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (2026-12-29, OD475, T412: the text of `docs/records/spec-draft-2026-12-29-tcp-reply-limit.md`, approved as written).** The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+1. In section 4 (segment processing), "Challenge ACKs are limited to 100 a second in all." reads: "A connection sends at most
+   **10 limited replies a second**: challenge ACKs, ACKs to unacceptable segments carrying no data or FIN, repeated SYN-ACKs, and
+   resets answering a bad ACK in SYN-SENT or SYN-RECEIVED. There is no limit shared between connections for these, so no peer's
+   traffic uses up another connection's replies; the total is bounded by the number of connections. An unacceptable segment
+   carrying data or a FIN is acknowledged without a limit."
+2. In the limits table, the row "RSTs sent; challenge ACKs sent | 100 per second each, in all" reads two rows: "RSTs to no
+   connection | 100 per second in all" and "limited replies of one connection | 10 per second".
