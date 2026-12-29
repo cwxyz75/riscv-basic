@@ -6472,6 +6472,130 @@ extern "C" fn handle_reply_server(_: usize) -> ! {
     sys::thread_exit(0)
 }
 
+static KEPT_OUTCOME: AtomicU64 = AtomicU64::new(0);
+
+/// WN2 (acceptance): keeping a call takes no memory: a thread's first park, with the heap refusing, keeps the call, and a resume takes its reply.
+fn a_kept_call_is_kept_with_the_heap_refusing() -> Outcome {
+    /// A thread that has kept no call yet calls on the channel end `arg` with a reply buffer that is not there, so the call is kept (CALL3); under `fault-alloc` every
+    /// allocation from the park on is refused (`debug_stat` 443). 1: the call was kept and resumed; else the line that failed.
+    extern "C" fn kept_call_thread(client: usize) -> ! {
+        let req = 9u32.to_le_bytes();
+        let mut reply = [0u8; 8];
+        let mut got = [0u64; 1];
+        let args = |rep: u64, handles: u64| CallArgs {
+            req_bytes: req.as_ptr() as u64,
+            req_handles: 0,
+            req_nbytes: 4,
+            req_nhandles: 0,
+            rep_bytes: rep,
+            rep_handles: handles,
+            rep_max_bytes: 8,
+            rep_max_handles: 1,
+            deadline: sys::clock_get() + 5000,
+        };
+        let faults = sys::debug_stat(203) != 0;
+        if faults {
+            sys::debug_stat(443);
+        }
+        let bad = sys::channel_call(client as u64, &args(0x10, got.as_mut_ptr() as u64));
+        if faults {
+            sys::debug_stat(201);
+        }
+        let out = if st(bad) != Some(S::InvalidArgs) {
+            100 + bad.status as u64
+        } else if bad.a3 == 0 {
+            2
+        } else {
+            let r = sys::channel_call_resume(
+                client as u64,
+                bad.a3 as u64,
+                &args(reply.as_mut_ptr() as u64, got.as_mut_ptr() as u64),
+            );
+            if r.status == 0 && reply[..4] == req {
+                sys::handle_close(got[0]);
+                1
+            } else {
+                200 + r.status as u64
+            }
+        };
+        KEPT_OUTCOME.store(out, Ordering::SeqCst);
+        sys::thread_exit(0)
+    }
+
+    let (client, server) = channel()?;
+    let e = event()?;
+    ACT_B.store(server, Ordering::SeqCst);
+    INTR_H.store(e, Ordering::SeqCst);
+    let s = new_thread(handle_reply_server, 0)?;
+    let t = new_thread(kept_call_thread, client as usize)?;
+    wait_signal(t, sig::TERMINATED, 10_000, "the caller ends")?;
+    ensure_eq!(
+        KEPT_OUTCOME.load(Ordering::SeqCst),
+        1,
+        "the call was kept and resumed"
+    );
+    sys::handle_close(client);
+    wait_signal(s, sig::TERMINATED, 5000, "the server ends")?;
+    for h in [t, s, server, e] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// WN2: what the calling thread was made with, as `debug_stat` 442 answers it: its wait record (1), its own section (2) and its set of kept calls (4).
+const WAIT_STATE: u64 = 442;
+const WAIT_STATE_ALL: u64 = 7;
+static FIRST_WAIT_STATE: AtomicU64 = AtomicU64::new(0);
+static FIRST_WAIT_STATUS: AtomicU64 = AtomicU64::new(u64::MAX);
+static FIRST_WAIT_AFTER: AtomicU64 = AtomicU64::new(0);
+
+/// WN2 (acceptance): a user thread is made with its wait record, so its first wait admits nothing: a new thread has its record, its own section and its set of
+/// kept calls before its first blocking call, and has the same after it. Under `fault-alloc` that wait is made with every allocation refused: the
+/// only refusal it may meet is the call's entry (NO_MEMORY, which WN3 removes).
+fn a_threads_first_wait_admits_nothing() -> Outcome {
+    /// A thread that has made no blocking call: it asks what it has, then makes its first wait on the event `arg`.
+    extern "C" fn first_wait_thread(arg: usize) -> ! {
+        FIRST_WAIT_STATE.store(sys::debug_stat(WAIT_STATE), Ordering::SeqCst);
+        // (under `fault-alloc` every allocation of this thread is refused. The deadline has passed, so the thread does not sleep: a thread that slept would make its
+        // section's rooms again when it woke and wait for the memory until WN3 runs the wait on the thread's own section.)
+        let faults = sys::debug_stat(203) != 0;
+        if faults {
+            sys::debug_stat2(208, 1);
+        }
+        let r = sys::object_wait(arg as u64, sig::SIGNALED, sys::clock_get());
+        if faults {
+            sys::debug_stat(201);
+        }
+        FIRST_WAIT_STATUS.store(r.status as u64, Ordering::SeqCst);
+        // (a wait that does sleep, unarmed)
+        sys::object_wait(arg as u64, sig::SIGNALED, sys::clock_get() + 1);
+        FIRST_WAIT_AFTER.store(sys::debug_stat(WAIT_STATE), Ordering::SeqCst);
+        sys::thread_exit(0)
+    }
+
+    let e = event()?;
+    let t = new_thread(first_wait_thread, e as usize)?;
+    wait_signal(t, sig::TERMINATED, 5000, "the thread ends")?;
+    ensure_eq!(
+        FIRST_WAIT_STATE.load(Ordering::SeqCst),
+        WAIT_STATE_ALL,
+        "record, own section and parked set before the first wait"
+    );
+    let status = FIRST_WAIT_STATUS.load(Ordering::SeqCst);
+    ensure!(
+        status == S::TimedOut as u64 || status == S::NoMemory as u64,
+        "the first wait said {status}"
+    );
+    ensure_eq!(
+        FIRST_WAIT_AFTER.load(Ordering::SeqCst),
+        WAIT_STATE_ALL,
+        "and after a wait that slept"
+    );
+    sys::handle_close(t);
+    sys::handle_close(e);
+    Ok(())
+}
+
 /// IPF1 (acceptance): a read takes nothing until its copy has succeeded, also when the message was taken whole with its handles. A `channel_call`
 /// whose reply buffer for the bytes or for the handles is not writable answers INVALID_ARGS, and the reply is still there, with its handle; the same
 /// for a server's `channel_read` of a call request.
@@ -79344,6 +79468,8 @@ pub fn app_main() -> i32 {
             reply_and_wait_write_errors_come_before_the_wait,
         ),
         ("reply_and_wait_write_limits", reply_and_wait_write_limits),
+        ("a_threads_first_wait_admits_nothing", a_threads_first_wait_admits_nothing),
+        ("a_kept_call_is_kept_with_the_heap_refusing", a_kept_call_is_kept_with_the_heap_refusing),
         (
             "a_failed_copy_of_a_reply_puts_it_back_with_its_handles",
             a_failed_copy_of_a_reply_puts_it_back_with_its_handles,
@@ -83634,8 +83760,8 @@ pub fn app_main() -> i32 {
         if !in_slice(name) {
             continue;
         }
-        // (one test alone, for a negative control: `scripts/netd_oom_boot.sh` builds with this set)
-        if option_env!("OS_SUITE_ONLY").is_some_and(|only| only != *name) {
+        // (one test, or a comma-separated few, alone: `scripts/netd_oom_boot.sh` and `make os-ktest-heap-refusal` build with this set)
+        if option_env!("OS_SUITE_ONLY").is_some_and(|only| !only.split(',').any(|o| o == *name)) {
             continue;
         }
         if (shard == 1

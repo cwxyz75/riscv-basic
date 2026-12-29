@@ -1194,6 +1194,8 @@ fn debug_stat_view(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Reply {
         // starts the counts from 0; 1 when done, 0 when the set (four threads) is full)
         347 => u64::from(crate::lockcheck::watch(a[2] == 1, thread::current() as u64)),
         332 => crate::ledger::PRESSURE.commit_available(),
+        // (442, WN2: what the calling thread was made with)
+        442 => thread::wait_state(),
         // (441, the suite: the threads asleep on the object the handle `a[2]` names, `u64::MAX` for a handle that names none; the proof that a thread is asleep on THIS object)
         441 => ipc::debug_waiters_on(objs, &handles, Handle(a[2])).unwrap_or(u64::MAX),
         // (OMM3, test kernels: the calling thread's next `vmo_commit` answers NO_MEMORY before it does anything, so its reclaim pass and retry run)
@@ -1531,6 +1533,11 @@ fn fault_alloc_stat(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
         }
         201 => return Some(u64::from(crate::heap::faultalloc::disarm())),
         202 => return Some(crate::heap::faultalloc::count()),
+        // (WN2) 443: every class-R allocation is refused from the calling thread's next park of a call on
+        443 => {
+            crate::heap::faultalloc::arm_at_park();
+            return Some(0);
+        }
         // 205: run a whole reachability sweep now (a destruction that found no memory leaks its objects until one runs: KT9)
         205 => {
             // (a pass already running began before what the caller just dropped: it is finished first, then a whole-graph sweep runs from every root, T265;

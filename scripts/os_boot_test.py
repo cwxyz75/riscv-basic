@@ -2507,16 +2507,18 @@ def selftest_k() -> int:
 def one_test(kernel, test, must_fail=False):
     """One suite test alone (the kernel's suite built with OS_SUITE_ONLY=TEST, `scripts/netd_oom_boot.sh`): 0 when it ran, passed, and nothing
     else failed or panicked. With `must_fail` (a negative control): 0 only when the test itself reported FAIL; a stall, a panic or a boot
-    that never reached it is not a detection."""
+    that never reached it is not a detection. `test` may be several names with commas between them (a suite built with them all): each must have run."""
     lines, status, timed_out, text = run(kernel)
     _, tests, done, panics, _ = parse(lines)
-    mine = [(ok, detail) for n, ok, detail in tests if n == test]
+    names = test.split(",")
+    mine = [(ok, detail) for n, ok, detail in tests if n in names]
     # (WN4) a test that passes without the build feature it is for must say that it ran with it
     want = os.environ.get("OS_REQUIRE_LINE")
     if must_fail:
         good = len(mine) == 1 and not mine[0][0]
     else:
-        good = len(mine) == 1 and mine[0][0] and done is not None and not timed_out and not panics and all(ok for _, ok, _ in tests)
+        ran = sorted(n for n, _, _ in tests if n in names)
+        good = ran == sorted(names) and all(ok for ok, _ in mine) and done is not None and not timed_out and not panics and all(ok for _, ok, _ in tests)
         good = good and (not want or want in text)
     if good:
         print(f"{test}: {'FAILED, as the negative control requires' if must_fail else 'PASS'} ({kernel})")
