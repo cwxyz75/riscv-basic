@@ -391,10 +391,12 @@ struct Ring {
     channel: u64,
     port: u64,
     key: u64,
+    /// The doorbell is watched under `key` (only then is there a binding of this ring's to remove).
+    bound: bool,
 }
 
 impl Ring {
-    /// Make the ring's VMO and both rings' headers, and watch the connection's `channel` for the client's doorbell (EDGE) on `port` under `key`:
+    /// Make the ring's VMO and both rings' headers for the connection's `channel`, whose doorbell (EDGE) [`Ring::bind`] watches on `port` under `key`:
     /// the ring and the handle the client gets. A refusal is BAD_REQUEST for a size no ring has, NO_MEMORY for a ring that cannot be had.
     fn attach(channel: u64, data_bytes: u32, port: u64, key: u64) -> Result<(Ring, u64), Status> {
         let built = Ring::make(data_bytes).and_then(|(va, theirs)| {
@@ -423,6 +425,7 @@ impl Ring {
         });
         let (va, sq, cq, theirs) = built?;
         let ring = Ring {
+            bound: false,
             va,
             data_bytes,
             sq,
@@ -431,14 +434,25 @@ impl Ring {
             port,
             key,
         };
-        // (empty: the client's first submission rings; the binding comes first, so that a ring is an edge it sees)
-        if sys::port_bind_flags(port, channel, DOORBELL, key, rt::abi::port_flags::EDGE).status != 0
-        {
-            sys::handle_close(theirs);
-            return Err(Status::NoMemory);
-        }
-        let _ = ring.sq.announce();
         Ok((ring, theirs))
+    }
+
+    /// Watch for the client's doorbell. (The ring is empty: the client's first submission rings; the binding comes before the announcement, so that a
+    /// ring is an edge it sees.)
+    fn bind(&mut self) -> bool {
+        self.bound = sys::port_bind_flags(
+            self.port,
+            self.channel,
+            DOORBELL,
+            self.key,
+            rt::abi::port_flags::EDGE,
+        )
+        .status
+            == 0;
+        if self.bound {
+            let _ = self.sq.announce();
+        }
+        self.bound
     }
 
     /// The VMO of a ring with `data_bytes` of data, committed and mapped here: its address and the client's handle to it (READ, WRITE, MAP and
@@ -514,7 +528,9 @@ fn unmap(va: u64) {
 
 impl Drop for Ring {
     fn drop(&mut self) {
-        sys::port_unbind(self.port, self.key);
+        if self.bound {
+            sys::port_unbind(self.port, self.key);
+        }
         unmap(self.va);
     }
 }
@@ -759,30 +775,44 @@ impl BlkServer {
         if conn.attaches >= blk::MAX_ATTACHES {
             return refuse(hs);
         }
-        conn.attaches += 1;
+        // (the ring and its record are made first: a refusal leaves the old ring as it was)
+        let (ring, theirs) = Ring::attach(channel, data_bytes, port, RING_KEY | key)?;
+        let mut ring = match FBox::try_new_or_back(ring) {
+            Ok(b) => b,
+            // (no room for the record: dropping the ring unmaps it)
+            Err(ring) => {
+                drop(ring);
+                sys::handle_close(theirs);
+                return Err(Status::NoMemory);
+            }
+        };
         conn.ring = None; // (unbinds the old ring's key first)
-        match Ring::attach(channel, data_bytes, port, RING_KEY | key) {
-            Ok((ring, theirs)) => match FBox::try_new_or_back(ring) {
-                Ok(b) => {
-                    conn.ring = Some(b);
-                    Ok(theirs)
-                }
-                // (no room for the ring's record: dropping it unbinds and unmaps, and the client's handle is closed; the reply is NO_MEMORY and the
-                // connection lives)
-                Err(ring) => {
-                    drop(ring);
-                    sys::handle_close(theirs);
-                    Err(Status::NoMemory)
-                }
-            },
-            Err(st) => Err(st),
+        if !ring.bind() {
+            sys::handle_close(theirs);
+            return Err(Status::NoMemory);
         }
+        conn.attaches += 1;
+        conn.ring = Some(ring);
+        Ok(theirs)
     }
 }
 
-/// A reply built without an abort (`proto::blk::try_encode_reply`): the reply, or the header with NO_MEMORY, or nothing.
-fn reply_bytes(txid: u32, st: Status, body: &[u8]) -> Option<falloc::FVec<u8>> {
-    blk::try_encode_reply(txid, st, body)
+impl BlkServer {
+    /// Answer `rq`. A reply of at most a word of body is built on the stack; a longer one (data read, which changed nothing) is NO_MEMORY if there is no
+    /// room for it. No shortage of memory ends the connection.
+    fn answer(&mut self, rq: Req, txid: u32, st: Status, body: &[u8], handle: Option<u64>) {
+        if body.len() > blk::SHORT_REPLY - blk::REPLY_HEADER {
+            if let Ok(b) = blk::encode_reply(txid, st, body) {
+                let _ = self.core.reply(rq, b, handle);
+                return;
+            }
+            let (b, n) = blk::short_reply(txid, Status::NoMemory, &[]);
+            let _ = self.core.reply_copy(rq, &b[..n], handle);
+            return;
+        }
+        let (b, n) = blk::short_reply(txid, st, body);
+        let _ = self.core.reply_copy(rq, &b[..n], handle);
+    }
 }
 
 impl Service for BlkServer {
@@ -818,28 +848,7 @@ impl Service for BlkServer {
             };
             let max = blk::MAX_IO_SECTORS.to_le_bytes();
             let body: &[u8] = if vmo.is_some() { &max } else { &[] };
-            match reply_bytes(txid, st, body) {
-                // (the full reply, or the header alone with NO_MEMORY: a refusal that carries a VMO would hand over what the client did not get an
-                // answer for, so the attach is undone: the handle is closed and the connection ends)
-                Some(b) if b.len() == blk::REPLY_HEADER + body.len() => {
-                    let _ = self.core.reply(rq, b, vmo);
-                }
-                Some(_) | None if vmo.is_some() => {
-                    if let Some(v) = vmo {
-                        sys::handle_close(v);
-                    }
-                    self.core.close_conn(key);
-                }
-                Some(b) => {
-                    let _ = self.core.reply(rq, b, None);
-                }
-                None => {
-                    if let Some(v) = vmo {
-                        sys::handle_close(v);
-                    }
-                    self.core.close_conn(key);
-                }
-            }
+            self.answer(rq, txid, st, body, vmo);
             return;
         }
         // no other request carries handles: close whatever came (authority we did not ask for)
@@ -855,29 +864,20 @@ impl Service for BlkServer {
                     .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
             })
         };
-        let reply = match decoded {
+        match decoded {
             Ok(req) => match self.dev.serve(&req) {
-                Ok((st, body)) => reply_bytes(req.txid, st, &body),
+                Ok((st, body)) => self.answer(rq, req.txid, st, &body, None),
                 Err(()) => {
-                    if let Some(b) = reply_bytes(req.txid, Status::Timeout, &[]) {
-                        let _ = self.core.reply(rq, b, None);
-                    }
+                    self.answer(rq, req.txid, Status::Timeout, &[], None);
                     // the device is not answering: end, so the supervisor tears the claim down and restarts us
                     self.core.exit_with(10);
-                    return;
                 }
             },
-            Err(m) => match m.txid {
-                Some(t) => reply_bytes(t, Status::BadRequest, &[]),
-                None => return,
-            },
-        };
-        // (out of memory even for the header: the connection ends, the server does not)
-        match reply {
-            Some(b) => {
-                let _ = self.core.reply(rq, b, None);
+            Err(m) => {
+                if let Some(t) = m.txid {
+                    self.answer(rq, t, Status::BadRequest, &[], None);
+                }
             }
-            None => self.core.close_conn(key),
         }
     }
 

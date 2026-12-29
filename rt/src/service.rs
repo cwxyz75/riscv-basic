@@ -152,12 +152,14 @@ struct Slot<C> {
     /// The held message answers a request (written by [`Core::reply`] to a client that writes and reads), not a notice: if the kernel refuses it for quota or
     /// memory when it is sent again, the request is answered with a header-only reply; a notice cannot be, and its connection ends.
     held_answers: bool,
+    /// Its replies begin with the status, with no `txid` (netd's endpoint channels): a refusal is the status alone.
+    bare: bool,
 }
 
 /// How a read from a connection ended.
 pub enum Read {
-    /// A message, the handles that came with it and its reply id (0: written, not called).
-    Msg(FVec<u8>, FVec<u64>, u64),
+    /// A message: its bytes and handles are the first `len` and `nh` of the runtime's two request buffers, `rid` its reply id (0: written, not called).
+    Msg { len: usize, nh: usize, rid: u64 },
     /// Nothing to read now (or a reply is being held, so nothing is read).
     Nothing,
     /// The connection ended (the peer closed, or the message broke the protocol: it has been closed).
@@ -185,7 +187,8 @@ pub struct Core<C> {
     /// Kernel object ids of the channel ends we serve.
     own: FSet<u64>,
     rx: FVec<u8>,
-    max_handles: usize,
+    /// The handles of the request in `rx`. Both buffers are lent to the request's handler, so reading one allocates nothing.
+    rx_handles: FVec<u64>,
     hold_timeout: u64,
     /// Connections that ended since the server last looked (see `pop_closed`).
     closed: FVec<C>,
@@ -270,7 +273,12 @@ impl<C> Core<C> {
                 rx.try_resize(max_msg, 0).or_abort("the request buffer");
                 rx
             },
-            max_handles,
+            rx_handles: {
+                let mut h = FVec::new();
+                h.try_resize(max_handles.min(svc_max_handles()), 0)
+                    .or_abort("the request's handles");
+                h
+            },
             hold_timeout,
             closed: FVec::new(),
             exit: None,
@@ -582,6 +590,7 @@ impl<C> Core<C> {
                 state,
                 parked: false,
                 held_answers: false,
+                bare: false,
             },
         )?;
         let bound = sys::port_bind(self.port, ch, signals::READABLE | signals::PEER_CLOSED, key);
@@ -598,6 +607,13 @@ impl<C> Core<C> {
         // (room was made above: this cannot refuse)
         self.own.insert_reserved(koid).reserved();
         Ok(key)
+    }
+
+    /// The replies of the connection `key` begin with the status and carry no `txid`: a refusal the runtime answers for it is the status alone.
+    pub fn bare_replies(&mut self, key: u64) {
+        if let Some(slot) = self.conns.get_mut(key) {
+            slot.bare = true;
+        }
     }
 
     /// End a connection: unwatch and close its channel, drop a held reply (and the handle it carried), and
@@ -936,7 +952,11 @@ impl<C> Core<C> {
             .get(..4)
             .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
         let mut frame = [0u8; FRAME_MAX];
-        let n = self.frame.encode(txid, why, &mut frame);
+        let mut n = self.frame.encode(txid, why, &mut frame);
+        if self.conns.get(key).is_some_and(|s| s.bare) {
+            frame.copy_within(4..8, 0);
+            n = 4;
+        }
         let r = if rid != 0 {
             sys::channel_reply(ch, rid, frame.as_ptr(), n, core::ptr::null(), 0)
         } else {
@@ -1226,13 +1246,12 @@ impl<C> Core<C> {
             return Read::Nothing;
         }
         let ch = slot.ch;
-        let mut hs = [0u64; svc_max_handles()];
         let r = sys::channel_read(
             ch,
             self.rx.as_mut_ptr(),
             self.rx.len(),
-            hs.as_mut_ptr(),
-            self.max_handles.min(hs.len()),
+            self.rx_handles.as_mut_ptr(),
+            self.rx_handles.len(),
         );
         match r.status() {
             Some(Status::Ok) => {}
@@ -1248,40 +1267,11 @@ impl<C> Core<C> {
                 return Read::Ended;
             }
         }
-        let (nb, nh) = (r.a1, r.a2);
-        // (built without an abort: a heap that cannot hold the message or its handles refuses the request, and the connection is kept)
-        let (Ok(handles), Ok(msg)) = (
-            FVec::try_from_slice(&hs[..nh]),
-            FVec::try_from_slice(&self.rx[..nb]),
-        ) else {
-            for &h in &hs[..nh] {
-                sys::handle_close(h);
-            }
-            return self.refuse_request(key, r.a3 as u64, nb, nh);
-        };
         // (a request of a `channel_call` came with the kernel's reply id, `a3`: the token its reply is made with)
-        Read::Msg(msg, handles, r.a3 as u64)
-    }
-
-    /// The request just read into `rx` (`nb` bytes, `nh` handles, already closed) cannot be held: answer it NO_MEMORY under its `txid`, from the stack. A
-    /// one-way message that carries a handle and no `txid` (the registry's forward of an open) has nobody to answer: its client sees the end it was given
-    /// close. A message too short to carry a `txid` breaks the protocol.
-    fn refuse_request(&mut self, key: u64, rid: u64, nb: usize, nh: usize) -> Read {
-        let Some(&[a, b, c, d]) = self.rx.get(..nb.min(4)) else {
-            self.violation(key);
-            return Read::Ended;
-        };
-        let txid = [a, b, c, d];
-        if rid == 0 && txid == [0; 4] && nh > 0 {
-            return Read::Nothing;
-        }
-        self.flush();
-        let Some(ch) = self.conns.get(key).map(|s| s.ch) else {
-            return Read::Ended;
-        };
-        match self.refused(key, ch, rid, &txid, Status::NoMemory, true) {
-            Sent::Closed => Read::Ended,
-            _ => Read::Nothing,
+        Read::Msg {
+            len: r.a1,
+            nh: r.a2,
+            rid: r.a3 as u64,
         }
     }
 }
@@ -1321,8 +1311,8 @@ pub fn try_copy(src: &[u8]) -> Option<FVec<u8>> {
 }
 
 /// Hand one request to the server (the loop's, or a server outside it that keeps its own `Core`).
-pub fn dispatch<S: Service>(service: &mut S, req: Req, msg: FVec<u8>, handles: &[u64]) {
-    service.request(req, &msg, handles);
+pub fn dispatch<S: Service>(service: &mut S, req: Req, msg: &[u8], handles: &[u64]) {
+    service.request(req, msg, handles);
 }
 
 /// Requests handled per wake-up of one connection (the port rotates, so none starves).
@@ -1402,10 +1392,20 @@ fn event<S: Service>(service: &mut S, key: u64, observed: u32) {
                 service.core().flush();
             }
             match service.core().read(key) {
-                Read::Msg(msg, handles, rid) => {
+                Read::Msg { len, nh, rid } => {
+                    // (the buffers are lent to the handler, which reads no connection, and come back)
+                    let rx = core::mem::take(&mut service.core().rx);
+                    let hs = core::mem::take(&mut service.core().rx_handles);
                     service.core().defer = true;
-                    dispatch(service, Req { key, rid }, msg, &handles);
+                    dispatch(
+                        service,
+                        Req { key, rid },
+                        rx.get(..len).unwrap_or(&[]),
+                        hs.get(..nh).unwrap_or(&[]),
+                    );
                     service.core().defer = false;
+                    service.core().rx = rx;
+                    service.core().rx_handles = hs;
                 }
                 Read::Nothing | Read::Ended => break,
             }

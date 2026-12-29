@@ -136,36 +136,32 @@ fn a_listing_entry_by_entry_and_in_one_go_fails_cleanly() {
 }
 
 #[test]
-fn a_reply_that_does_not_fit_is_a_short_no_memory_and_when_nothing_fits_there_is_none() {
-    let body = vec![7u8; 4096];
-    // (the first allocation fails: the full reply is refused, the header alone is made)
-    failalloc::start(1);
-    failalloc::arm();
-    let short = blk::try_encode_reply(5, blk::Status::Ok, &body);
-    failalloc::disarm();
-    let short = short.unwrap();
-    assert_eq!(short.len(), blk::REPLY_HEADER);
-    assert_eq!(short[..4], 5u32.to_le_bytes());
-    assert_eq!(
-        i32::from_le_bytes(short[4..8].try_into().unwrap()),
-        blk::Status::NoMemory as i32
-    );
-    assert_eq!(blk::Status::from_i32(7), Some(blk::Status::NoMemory));
-    // (every allocation fails: no reply at all)
-    failalloc::start(1);
-    failalloc::set_persist(true);
-    failalloc::arm();
-    assert!(blk::try_encode_reply(5, blk::Status::Ok, &body).is_none());
-    failalloc::disarm();
-    failalloc::set_persist(false);
-    failalloc::start(0);
-    // and with room, the full reply
-    let full = blk::try_encode_reply(5, blk::Status::Ok, &body).unwrap();
-    assert_eq!(full, blk::encode_reply(5, blk::Status::Ok, &body).unwrap());
-}
-
-#[test]
 fn the_array_replies_are_the_vector_replies() {
+    assert_eq!(
+        proto::unixrec::status_bytes(2, 3).to_vec(),
+        proto::unixrec::encode_status(2, 3).unwrap().to_vec()
+    );
+    assert_eq!(
+        proto::file::reply_header(8, -5, 2).to_vec(),
+        proto::file::Reply {
+            txid: 8,
+            status: -5,
+            a: 2,
+            payload: &[],
+        }
+        .encode()
+        .unwrap()
+        .to_vec()
+    );
+    for body in [&[][..], &[1, 2, 3, 4]] {
+        let (b, n) = blk::short_reply(5, blk::Status::NoMemory, body);
+        assert_eq!(
+            b[..n].to_vec(),
+            blk::encode_reply(5, blk::Status::NoMemory, body)
+                .unwrap()
+                .to_vec()
+        );
+    }
     assert_eq!(
         random::reply_header(6, random::status::NO_MEMORY).to_vec(),
         random::encode_reply(6, random::status::NO_MEMORY, &[])

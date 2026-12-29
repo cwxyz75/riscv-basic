@@ -463,6 +463,16 @@ impl Procd {
         payload: &[u8],
         handle: Option<u64>,
     ) {
+        // (a header alone is built on the stack: what was done is what is answered, memory or none)
+        if payload.is_empty() {
+            let header = file::reply_header(txid, st, a);
+            if self.core.reply_copy(rq, &header, handle) == Sent::Closed {
+                while let Some(c) = self.core.pop_closed() {
+                    self.closed(c);
+                }
+            }
+            return;
+        }
         match (file::Reply {
             txid,
             status: st,
@@ -479,7 +489,7 @@ impl Procd {
                 }
             }
             // (out of memory for a reply: a short NO_MEMORY, a header alone, and the connection lives)
-            Err(file::FrameError::NoMemory) if !payload.is_empty() => {
+            Err(file::FrameError::NoMemory) => {
                 close_handle(handle);
                 self.send(rq, txid, rt::abi::status::Status::NoMemory.code(), 0, &[])
             }

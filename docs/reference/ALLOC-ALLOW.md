@@ -97,9 +97,10 @@ the word `or_abort` in its files (comments and strings left out). A daemon's cou
 | unixd | 0 |
 | volmgr | 16 |
 
+`rngd` (1): the buffer a read's reply is built in, made before the name is published.
+
 The supervisors' sites (FA9), and why each may abort (all before the daemon serves or waits for anyone):
 
-- `rngd` (1): the buffer a read's reply is built in, before the device is claimed or the name published.
 - `init` (2): the startup messages of `memd` and of `sessiond`; without either there is no system.
 - `sessiond` (6, with `session.rs`): the boot image read whole and its table; a profile's text, its parse and the list of profiles; `authd`'s startup message. All before the first login is asked for. A login (`start_stack` and the prompts) has no site: it is refused.
 - `netsup` (6, with `refusal.rs`): the driver's argument, the `FAULT` entry (two) and the restart record, all built once for every later restart; the rig mode's claim message (test-only, one start); `refusal.rs`'s `at_startup`, which the first claim, driver and stack go through. A restart has no site: it is refused.

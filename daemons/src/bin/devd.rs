@@ -220,6 +220,14 @@ impl Devd {
     }
 
     fn send(&mut self, rq: Req, txid: u32, st: i32, a: u64, payload: &[u8]) {
+        // (a header alone is built on the stack: what was done is what is answered, memory or none)
+        if payload.is_empty() {
+            let header = file::reply_header(txid, st, a);
+            if self.core.reply_copy(rq, &header, None) == Sent::Closed {
+                while self.core.pop_closed().is_some() {}
+            }
+            return;
+        }
         let bytes = file::Reply {
             txid,
             status: st,
@@ -234,7 +242,7 @@ impl Devd {
                 }
             }
             // (the heap is out of memory for a reply: a short NO_MEMORY, which is a header alone, and the connection lives)
-            Err(file::FrameError::NoMemory) if !payload.is_empty() => {
+            Err(file::FrameError::NoMemory) => {
                 self.send(rq, txid, rt::abi::status::Status::NoMemory.code(), 0, &[])
             }
             Err(_) => self.core.close_conn(rq.key),

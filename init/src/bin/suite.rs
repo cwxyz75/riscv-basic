@@ -42221,21 +42221,21 @@ fn fill_a_listener(what: &str, p: u64, j: u64, listener: u64, probe: &[u8]) -> O
     Ok(())
 }
 
-const TOO_LARGE_TXID: u32 = 7;
+const LARGE_TXID: u32 = 7;
 
-/// With no page to grow by and its heap filled with connections, a message of 60,000 bytes cannot be held by the server: it is answered `refused`
-/// (NO_MEMORY under its `txid`), on a client's connection and on the listener alike, and both go on being served.
-fn a_request_too_large_to_hold_is_refused(
+/// With no page to grow by and its heap filled with connections, a server still reads a message of 60,000 bytes (into the buffer it took at startup)
+/// and answers `want` (it is no request) on a client's connection, drops it on the listener, and both go on being served.
+fn a_large_request_is_read_with_no_memory(
     what: &str,
     j: u64,
     listener: u64,
     probe: &[u8],
-    refused: &[u8],
+    want: &[u8],
 ) -> Outcome {
     let conn = MemdRig::client(listener)?;
     ensure!(answer_of(conn, probe)?.is_some(), "{what} is up");
     let mut big = vec![0u8; 60_000];
-    big[..4].copy_from_slice(&TOO_LARGE_TXID.to_le_bytes());
+    big[..4].copy_from_slice(&LARGE_TXID.to_le_bytes());
     cap_pages(j, 0)?;
     let mut held = Vec::new();
     loop {
@@ -42247,14 +42247,20 @@ fn a_request_too_large_to_hold_is_refused(
             break;
         }
     }
-    for (ch, which) in [(conn, "a connection"), (listener, "the listener")] {
-        let got = answer_of(ch, &big)?;
-        ensure_eq!(
-            got.as_deref(),
-            Some(refused),
-            "{what}: the refusal on {which}"
-        );
-    }
+    let got = answer_of(conn, &big)?;
+    ensure_eq!(got.as_deref(), Some(want), "{what}: the answer");
+    // (on the listener it is no open: it is read and dropped, and the opens after it are served)
+    ensure_eq!(
+        st(sys::channel_write(
+            listener,
+            big.as_ptr(),
+            big.len(),
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "{what}: a large message on the listener"
+    );
     ensure!(
         answer_of(conn, probe)?.is_some(),
         "{what}: the connection is served on"
@@ -42330,16 +42336,16 @@ fn clockd_and_rngd_out_of_memory() -> Outcome {
             Some(S::Ok),
             "the publish is answered"
         );
-        let refused = if name == b"clockd" {
-            proto::clock::encode_reply(TOO_LARGE_TXID, S::NoMemory.code(), 0, 0)
+        let want = if name == b"clockd" {
+            proto::clock::encode_reply(LARGE_TXID, proto::clock::status::BAD_REQUEST, 0, 0)
                 .map_err(|_| msg_at(line!()))?
                 .to_vec()
         } else {
-            proto::random::encode_reply(TOO_LARGE_TXID, proto::random::status::NO_MEMORY, &[])
+            proto::random::encode_reply(LARGE_TXID, proto::random::status::BAD_REQUEST, &[])
                 .map_err(|_| msg_at(line!()))?
                 .to_vec()
         };
-        a_request_too_large_to_hold_is_refused(what, j, hs[0], &probe, &refused)?;
+        a_large_request_is_read_with_no_memory(what, j, hs[0], &probe, &want)?;
         fill_a_listener(what, p, j, hs[0], &probe)?;
         procs.done(p);
         kill_process_and_wait(p, -1);
@@ -70161,7 +70167,11 @@ fn a_server_whose_reply_is_refused_for_quota_answers_quota_and_keeps_the_connect
             for &h in handles {
                 sys::handle_close(h);
             }
-            if matches!(msg.get(4), Some(&1) | Some(&2)) {
+            if msg.get(4) == Some(&3) {
+                // (from here this connection's replies are a status and no txid)
+                self.core.bare_replies(req.key);
+            }
+            if matches!(msg.get(4), Some(&(1..=3))) {
                 // (a reply too big for the job's queued-data limit; kind 2 carries a handle, a grant the refusal must undo)
                 let mut v = alloc::vec![0xabu8; 40_000];
                 v[..4].copy_from_slice(&msg[..4]);
@@ -70300,6 +70310,11 @@ fn a_server_whose_reply_is_refused_for_quota_answers_quota_and_keeps_the_connect
         call(client, 0, 12),
         Ok(alloc::vec![12u8, 0, 0, 0, 0, 0, 0, 0]),
         "and the connection is served on"
+    );
+    ensure_eq!(
+        call(client, 3, 13),
+        Ok(S::Quota.code().to_le_bytes().to_vec()),
+        "a connection whose replies carry no txid is refused with the status alone"
     );
     sys::handle_close(client);
     ensure_eq!(

@@ -126,14 +126,10 @@ fn usable_end(h: u64) -> bool {
 
 impl Unixd {
     fn refuse(&mut self, rq: Req, txid: u32, status: i32) {
-        let key = rq.key;
-        match pu::encode_status(txid, status) {
-            Ok(b) => {
-                let _ = self.core.reply(rq, b, None);
-            }
-            // (no room even for this: the call is not left unanswered, its connection ends and the caller hears that)
-            Err(_) => self.core.close_conn(key),
-        }
+        // (on the stack: a refusal needs no memory)
+        let _ = self
+            .core
+            .reply_copy(rq, &pu::status_bytes(txid, status), None);
     }
 
     fn rec(&mut self, id: usize, gen: u32) -> Option<&mut Rec> {

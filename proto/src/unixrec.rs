@@ -163,6 +163,14 @@ pub fn encode_info(txid: u32) -> Result<FVec<u8>, NoMemory> {
     new_buf(|out| header(out, txid, op::INFO, 0, 0)?.done())
 }
 
+/// The bytes of [`encode_status`], with no allocation.
+pub fn status_bytes(txid: u32, status: i32) -> [u8; REPLY_HEADER] {
+    let mut out = [0u8; REPLY_HEADER];
+    out[0..4].copy_from_slice(&txid.to_le_bytes());
+    out[4..8].copy_from_slice(&status.to_le_bytes());
+    out
+}
+
 /// A reply that carries no state: `txid | status`.
 pub fn encode_status(txid: u32, status: i32) -> Result<FVec<u8>, NoMemory> {
     new_buf(|out| {
