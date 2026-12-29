@@ -630,12 +630,22 @@ pub fn encode_reply_into(
     e.done()
 }
 
-/// [`encode_reply`] without an abort: the reply, else the header alone with `NO_ROOM` (memd's NO_MEMORY: its memory cannot hold what the
-/// request would add), else `None` (the caller ends the connection).
-pub fn try_encode_reply(txid: u32, status: i32, payload: &[u8]) -> Option<FVec<u8>> {
-    encode_reply(txid, status, payload)
-        .or_else(|_| encode_reply(txid, status::NO_ROOM, &[]))
-        .ok()
+/// The longest reply `memd` sends: a header and a [`Stat`].
+pub const MAX_REPLY: usize = 12 + Stat::BYTES;
+
+/// [`encode_reply`] on the stack (no allocation): the buffer and how much of it is the reply. A payload longer than a [`Stat`] does not fit and is left out.
+pub fn reply_array(txid: u32, status: i32, payload: &[u8]) -> ([u8; MAX_REPLY], usize) {
+    let mut out = [0u8; MAX_REPLY];
+    let n = if payload.len() <= Stat::BYTES {
+        payload.len()
+    } else {
+        0
+    };
+    out[0..4].copy_from_slice(&txid.to_le_bytes());
+    out[4..8].copy_from_slice(&status.to_le_bytes());
+    out[8..12].copy_from_slice(&(n as u32).to_le_bytes());
+    out[12..12 + n].copy_from_slice(payload.get(..n).unwrap_or(&[]));
+    (out, 12 + n)
 }
 
 /// A decoded reply (or notice).

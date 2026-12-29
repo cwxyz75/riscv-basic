@@ -156,27 +156,8 @@ fn a_reply_that_does_not_fit_is_a_short_no_memory_and_when_nothing_fits_there_is
     failalloc::set_persist(true);
     failalloc::arm();
     assert!(blk::try_encode_reply(5, blk::Status::Ok, &body).is_none());
-    assert!(random::try_encode_reply(3, random::status::OK, &body).is_none());
-    assert!(memd::try_encode_reply(9, memd::status::OK, &body).is_none());
     failalloc::disarm();
     failalloc::set_persist(false);
-    failalloc::start(1);
-    failalloc::arm();
-    let short = random::try_encode_reply(3, random::status::OK, &body).unwrap();
-    failalloc::disarm();
-    assert_eq!(
-        random::decode_reply(&short),
-        Some((3, random::status::NO_MEMORY, &[][..]))
-    );
-    failalloc::start(1);
-    failalloc::arm();
-    let short = memd::try_encode_reply(9, memd::status::OK, &body).unwrap();
-    failalloc::disarm();
-    let r = memd::decode_reply(&short).unwrap();
-    assert_eq!(
-        (r.txid, r.status, r.payload.len()),
-        (9, memd::status::NO_ROOM, 0)
-    );
     failalloc::start(0);
     // and with room, the full reply
     let full = blk::try_encode_reply(5, blk::Status::Ok, &body).unwrap();
@@ -185,6 +166,21 @@ fn a_reply_that_does_not_fit_is_a_short_no_memory_and_when_nothing_fits_there_is
 
 #[test]
 fn the_array_replies_are_the_vector_replies() {
+    assert_eq!(
+        random::reply_header(6, random::status::NO_MEMORY).to_vec(),
+        random::encode_reply(6, random::status::NO_MEMORY, &[])
+            .unwrap()
+            .to_vec()
+    );
+    for payload in [&[][..], &[1], &[7; memd::Stat::BYTES]] {
+        let (b, n) = memd::reply_array(9, memd::status::OK, payload);
+        assert_eq!(
+            b[..n].to_vec(),
+            memd::encode_reply(9, memd::status::OK, payload)
+                .unwrap()
+                .to_vec()
+        );
+    }
     assert_eq!(
         proto::clock::reply_bytes(3, 0, 99, 2).to_vec(),
         proto::clock::encode_reply(3, 0, 99, 2).unwrap().to_vec()

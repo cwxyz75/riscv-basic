@@ -41920,6 +41920,162 @@ fn devmgr_out_of_memory() -> Outcome {
     Ok(())
 }
 
+/// Let job `j` hold the kernel bytes it holds now and `more`.
+fn cap_kernel_bytes(j: u64, more: u64) -> Outcome {
+    nap(20)?;
+    let mut words = OPEN_LIMITS;
+    words[6] = job_use(j, R::KernelBytes)?.0 + more;
+    ensure_eq!(
+        st(sys::job_set_limits(j, &words)),
+        Some(S::Ok),
+        "cap the server's kernel bytes"
+    );
+    Ok(())
+}
+
+/// The claim `req` on `conn`, with a new driver job: `Ok(true)` if it was made (and everything of it closed again here), `Ok(false)` if it was
+/// refused for memory. Any other answer, or a connection closed, fails.
+fn try_a_claim(conn: u64, txid: u32, req: &[u8]) -> Result<bool, Detail> {
+    use proto::devmgr::Status as D;
+    let (job, send) = driver_job()?;
+    let r = claim_exchange(conn, txid, req, Some(send));
+    let made = match r {
+        Ok((D::Ok, _, hs)) => {
+            for h in hs {
+                sys::handle_close(h);
+            }
+            Ok(true)
+        }
+        Ok((D::NoMemory, _, _)) => Ok(false),
+        Ok((s, _, _)) => {
+            println!("devmgr: a claim answered {s:?} at txid {txid}");
+            Err(msg_at(line!()))
+        }
+        Err(e) => Err(e),
+    };
+    sys::handle_close(job);
+    made
+}
+
+/// `devmgr`'s claim path with no memory: at every amount of kernel memory short of what a claim takes, the claim is answered NO_MEMORY, the
+/// connection stays, and nothing of the claim is left (the next one is not BUSY); then it is made. The same for a re-claim, which may be asked
+/// again after any refusal. And with the manager's heap full.
+fn devmgr_claim_out_of_memory() -> Outcome {
+    use proto::devmgr as dm;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let (ch, mgr, mj) = start_devmgr_in_job(res)?;
+    let conn = devmgr_connect(ch, 1)?;
+    let rng = dm::encode_claim_pci(2, PCI_RNG_RID).map_err(|_| msg_at(line!()))?;
+    // (the boot with no PCI functions has nothing to claim)
+    let has_pci = !pci_list(conn, 3)?.iter().all(|e| e.rid == 0);
+    if has_pci {
+        let sweep = |conn: u64, what: &str, req: &[u8], txid: u32| -> Outcome {
+            let mut refusals = 0u32;
+            loop {
+                ensure!(refusals < 4096, "{what}: never made");
+                cap_kernel_bytes(mj, u64::from(refusals) * 256)?;
+                if try_a_claim(conn, txid, req)? {
+                    break;
+                }
+                refusals += 1;
+            }
+            uncap_pages(mj)?;
+            ensure!(refusals > 0, "{what}: never refused");
+            println!("devmgr: {what} refused {refusals} times, then made");
+            Ok(())
+        };
+        sweep(conn, "a claim", &rng, 2)?;
+        // (the claim is the connection's until it goes)
+        sys::handle_close(conn);
+        let conn = devmgr_connect(ch, 4)?;
+        let (job, send) = driver_job()?;
+        let again = ok(sys::handle_duplicate(job, Rights::SAME.0), "dup the job")?.a1 as u64;
+        let net = dm::encode_claim_net(5, 0).map_err(|_| msg_at(line!()))?;
+        let (s, _, hs) = claim_exchange(conn, 5, &net, Some(send))?;
+        ensure_eq!(s, dm::Status::Ok, "the network function is claimed");
+        for h in hs {
+            sys::handle_close(h);
+        }
+        let reclaim = dm::encode_reclaim_net(6, 0).map_err(|_| msg_at(line!()))?;
+        let mut send = Some(again);
+        let mut refusals = 0u32;
+        loop {
+            ensure!(refusals < 4096, "a re-claim: never made");
+            let next = ok(sys::handle_duplicate(job, Rights::SAME.0), "dup the job")?.a1 as u64;
+            cap_kernel_bytes(mj, u64::from(refusals) * 256)?;
+            let (s, _, hs) = claim_exchange(conn, 6, &reclaim, send.replace(next))?;
+            for h in hs {
+                sys::handle_close(h);
+            }
+            if s == dm::Status::Ok {
+                break;
+            }
+            ensure_eq!(s, dm::Status::NoMemory, "a re-claim refused for memory");
+            refusals += 1;
+        }
+        uncap_pages(mj)?;
+        println!("devmgr: a re-claim refused {refusals} times, then made");
+        if let Some(h) = send {
+            sys::handle_close(h);
+        }
+        sys::handle_close(job);
+        sys::handle_close(conn);
+        // with the heap full of connections
+        let conn = devmgr_connect(ch, 7)?;
+        cap_pages(mj, rt::heap::CHUNK_PAGES as u64)?;
+        let mut held = Vec::new();
+        loop {
+            ensure!(held.len() < 100_000, "devmgr never ran out of memory");
+            let (c, theirs) = channel()?;
+            let req = dm::encode_connect(8).map_err(|_| msg_at(line!()))?;
+            held.push(c);
+            let a = answer_with_handle(ch, &req, theirs)?;
+            if dm::decode_reply(&a) != Some((8, dm::Status::Ok)) {
+                break;
+            }
+        }
+        let made = try_a_claim(conn, 2, &rng)?;
+        println!("devmgr: with a full heap, a claim made: {made}");
+        for c in held {
+            sys::handle_close(c);
+        }
+        uncap_pages(mj)?;
+        sys::handle_close(conn);
+    } else {
+        sys::handle_close(conn);
+    }
+    sys::handle_close(ch);
+    wait_ended(mgr, 5000)?;
+    sys::handle_close(mgr);
+    sys::handle_close(mj);
+    sys::handle_close(res);
+    Ok(())
+}
+
+/// Write `req` with one handle on `ch` and give the reply.
+fn answer_with_handle(ch: u64, req: &[u8], h: u64) -> Result<Vec<u8>, Detail> {
+    ensure_eq!(
+        st(sys::channel_write(
+            ch,
+            req.as_ptr(),
+            req.len(),
+            [h].as_ptr(),
+            1
+        )),
+        Some(S::Ok),
+        "write a request"
+    );
+    ensure_eq!(
+        st(sys::object_wait(ch, sig::READABLE, sys::clock_get() + 5000)),
+        Some(S::Ok),
+        "the server answers"
+    );
+    let mut b = [0u8; 256];
+    let r = sys::channel_read(ch, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+    ensure_eq!(st(r), Some(S::Ok), "read the reply");
+    Ok(b[..r.a1].to_vec())
+}
+
 /// Connections made the way the registry makes them (a forwarded `Open` on `listener`), each asked `probe` once, until the server refuses one by
 /// closing it; then they are closed and it takes a new one.
 fn fill_a_listener(what: &str, p: u64, j: u64, listener: u64, probe: &[u8]) -> Outcome {
@@ -41941,6 +42097,14 @@ fn fill_a_listener(what: &str, p: u64, j: u64, listener: u64, probe: &[u8]) -> O
         sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 1).status != 0,
         "{what} did not end"
     );
+    // (a connection that was admitted is never ended for memory: every one still answers, with the answer or with the refusal)
+    for (i, &c) in held.iter().enumerate() {
+        ensure!(
+            answer_of(c, probe)?.is_some(),
+            "{what}: connection {i} of {} was closed",
+            held.len()
+        );
+    }
     let n = held.len();
     for c in held {
         sys::handle_close(c);
@@ -41958,6 +42122,45 @@ fn fill_a_listener(what: &str, p: u64, j: u64, listener: u64, probe: &[u8]) -> O
     ensure!(served, "{what} serves again after the closes");
     uncap_pages(j)?;
     println!("{what}: refused after {n} connections, then served again");
+    Ok(())
+}
+
+const TOO_LARGE_TXID: u32 = 7;
+
+/// With no page to grow by, a message of 60,000 bytes cannot be held by the server: it is answered `refused` (NO_MEMORY under its `txid`), on a
+/// client's connection and on the listener alike, and both go on being served.
+fn a_request_too_large_to_hold_is_refused(
+    what: &str,
+    j: u64,
+    listener: u64,
+    probe: &[u8],
+    refused: &[u8],
+) -> Outcome {
+    let conn = MemdRig::client(listener)?;
+    ensure!(answer_of(conn, probe)?.is_some(), "{what} is up");
+    let mut big = vec![0u8; 60_000];
+    big[..4].copy_from_slice(&TOO_LARGE_TXID.to_le_bytes());
+    cap_pages(j, 0)?;
+    for (ch, which) in [(conn, "a connection"), (listener, "the listener")] {
+        let got = answer_of(ch, &big)?;
+        ensure_eq!(
+            got.as_deref(),
+            Some(refused),
+            "{what}: the refusal on {which}"
+        );
+    }
+    ensure!(
+        answer_of(conn, probe)?.is_some(),
+        "{what}: the connection is served on"
+    );
+    uncap_pages(j)?;
+    let again = MemdRig::client(listener)?;
+    ensure!(
+        answer_of(again, probe)?.is_some(),
+        "{what}: the listener is served on"
+    );
+    sys::handle_close(again);
+    sys::handle_close(conn);
     Ok(())
 }
 
@@ -42018,6 +42221,16 @@ fn clockd_and_rngd_out_of_memory() -> Outcome {
             Some(S::Ok),
             "the publish is answered"
         );
+        let refused = if name == b"clockd" {
+            proto::clock::encode_reply(TOO_LARGE_TXID, S::NoMemory.code(), 0, 0)
+                .map_err(|_| msg_at(line!()))?
+                .to_vec()
+        } else {
+            proto::random::encode_reply(TOO_LARGE_TXID, proto::random::status::NO_MEMORY, &[])
+                .map_err(|_| msg_at(line!()))?
+                .to_vec()
+        };
+        a_request_too_large_to_hold_is_refused(what, j, hs[0], &probe, &refused)?;
         fill_a_listener(what, p, j, hs[0], &probe)?;
         procs.done(p);
         kill_process_and_wait(p, -1);
@@ -42335,10 +42548,11 @@ type Case = (&'static str, fn() -> Outcome);
 /// and serves again; none ends.
 fn request_daemons_out_of_memory_refuse_and_live() -> Outcome {
     // (each daemon is tried whatever the others did: one run says everything that is wrong)
-    let cases: [Case; 9] = [
+    let cases: [Case; 10] = [
         ("registryd", registryd_out_of_memory),
         ("devd and procd", devd_and_procd_out_of_memory),
         ("devmgr", devmgr_out_of_memory),
+        ("devmgr claims", devmgr_claim_out_of_memory),
         ("clockd and rngd", clockd_and_rngd_out_of_memory),
         ("memd", memd_out_of_memory),
         ("authd", authd_out_of_memory),
@@ -51236,6 +51450,24 @@ fn pci_claim(
     Detail,
 > {
     let req = proto::devmgr::encode_claim_pci(txid, rid).unwrap();
+    claim_exchange(ch, txid, &req, job)
+}
+
+/// Send the claim request `req` (its handle: the driver's `job`) and read what answers it: the reply with its handles and, for a claim made, the
+/// message that says the device may start.
+fn claim_exchange(
+    ch: u64,
+    txid: u32,
+    req: &[u8],
+    job: Option<u64>,
+) -> Result<
+    (
+        proto::devmgr::Status,
+        Option<proto::devmgr::PciClaim>,
+        Vec<u64>,
+    ),
+    Detail,
+> {
     let hs: Vec<u64> = job.into_iter().collect();
     ensure_eq!(
         st(sys::channel_write(

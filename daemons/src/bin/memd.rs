@@ -112,13 +112,9 @@ impl Memd {
     }
 
     fn reply(&mut self, rq: Req, txid: u32, status: i32, payload: &[u8]) {
-        // (built without an abort: a reply that does not fit is NO_ROOM, and if not even that fits the connection ends)
-        match pm::try_encode_reply(txid, status, payload) {
-            Some(b) => {
-                let _ = self.core.reply(rq, b, None);
-            }
-            None => self.core.close_conn(rq.key),
-        }
+        // (built on the stack: a shortage of memory neither changes what is answered nor ends the connection)
+        let (b, n) = pm::reply_array(txid, status, payload);
+        let _ = self.core.reply_copy(rq, &b[..n], None);
     }
 
     /// The pass over the marks that a victim is chosen from, and the only place a mark is found ended: a marked job that has ended some other
@@ -186,11 +182,8 @@ impl Memd {
             at = Some(k);
             // (flushed here: inside a request a reply is kept back, and what was counted as sent must be what went; a write that failed closed the
             // connection)
-            let Ok(notice) = pm::encode_notice(level) else {
-                continue;
-            };
-            let sent_to = self.core.send(k, notice, None);
-            self.core.flush();
+            let (notice, n) = pm::reply_array(0, pm::status::OK, &[level as u8]);
+            let sent_to = self.core.send_borrowed(k, &notice[..n]);
             match sent_to {
                 Sent::Closed => {}
                 _ if !self.core.has_conn(k) => {}
@@ -445,13 +438,12 @@ impl Service for Memd {
                     // a pager that registers while the level is bad is asked at once
                     let level = self.level();
                     if level != Level::Normal {
-                        if let Ok(n) = pm::encode_notice(level) {
-                            let _ = self.core.send(key, n, None);
-                            if let Some(c) = self.core.conn_mut(key) {
-                                c.noticed = true;
-                            }
-                            self.book.note_trim(Some(scope));
+                        let (notice, n) = pm::reply_array(0, pm::status::OK, &[level as u8]);
+                        let _ = self.core.send_borrowed(key, &notice[..n]);
+                        if let Some(c) = self.core.conn_mut(key) {
+                            c.noticed = true;
                         }
+                        self.book.note_trim(Some(scope));
                     }
                 }
                 None => self.reply(rq, txid, pm::status::BAD_REQUEST, &[]),
@@ -588,21 +580,25 @@ impl Memd {
             noticed: false,
         };
         // (the listener is a connection of the scope's account, which then lives as long as the listener or a client of it)
-        let listener_key = match self.core.add_conn(listener, account, conn) {
-            Some(k) => {
+        let listener_key = match self.core.try_add_conn(listener, account, conn) {
+            Ok(k) => {
                 if let Some(c) = self.core.conn_mut(k) {
                     c.key = k;
                 }
                 k
             }
-            None => {
+            Err(why) => {
                 sys::handle_close(listener);
                 sys::handle_close(job);
                 if offered {
                     sys::handle_close(hs[2]);
                 }
                 let _ = self.core.accounts().close(account);
-                return self.reply(rq, txid, pm::status::BAD_HANDLE, &[]);
+                let st = match why {
+                    svc::Refuse::Invalid => pm::status::BAD_HANDLE,
+                    _ => pm::status::NO_ROOM,
+                };
+                return self.reply(rq, txid, st, &[]);
             }
         };
         let Ok(opened) = self.book.open_scope(job, account.0) else {

@@ -712,38 +712,74 @@ impl<C> Core<C> {
     }
 
     /// [`Core::reply`] of bytes the server keeps: a call is answered from them **now**, and no room is taken (a listing built in buffers reserved at
-    /// startup is not refused at the end for a copy). A request that was written, not called, is answered by [`Core::reply_copy`].
+    /// startup is not refused at the end for a copy).
     pub fn reply_borrowed(&mut self, req: Req, bytes: &[u8]) -> Sent {
-        if req.rid == 0 {
-            return self.reply_copy(req, bytes, None);
-        }
+        self.write_borrowed(req.key, req.rid, bytes, None, true)
+    }
+
+    /// [`Core::send`] of bytes the server keeps (a notice built on the stack): written now, with no room taken.
+    pub fn send_borrowed(&mut self, key: u64, bytes: &[u8]) -> Sent {
+        self.write_borrowed(key, 0, bytes, None, false)
+    }
+
+    /// Write `bytes` from where they are: nothing is copied unless the client has no room for a written message, which is then held. If there is no
+    /// room to hold it either, no reply can be made (the client's queue is full and there is nowhere to keep the bytes), and the connection ends.
+    fn write_borrowed(
+        &mut self,
+        key: u64,
+        rid: u64,
+        bytes: &[u8],
+        handle: Option<u64>,
+        answers: bool,
+    ) -> Sent {
         // (in the order sent)
         self.flush();
-        let Some(ch) = self.conns.get(req.key).map(|s| s.ch) else {
+        let Some(ch) = self.conns.get(key).map(|s| s.ch) else {
+            if let Some(h) = handle {
+                sys::handle_close(h);
+            }
             return Sent::Closed;
         };
-        let r = sys::channel_reply(
-            ch,
-            req.rid,
-            bytes.as_ptr(),
-            bytes.len(),
-            core::ptr::null(),
-            0,
-        );
+        let hs = [handle.unwrap_or(0)];
+        let n = usize::from(handle.is_some());
+        let r = if rid != 0 {
+            sys::channel_reply(ch, rid, bytes.as_ptr(), bytes.len(), hs.as_ptr(), n)
+        } else {
+            sys::channel_write(ch, bytes.as_ptr(), bytes.len(), hs.as_ptr(), n)
+        };
         match r.status() {
-            Some(Status::Ok) => Sent::Sent,
-            Some(Status::CallerGone) => {
+            Some(Status::Ok) => return Sent::Sent,
+            // (the kernel closed the handle with the reply it did not make)
+            Some(Status::CallerGone) if rid != 0 => {
                 self.caller_gone += 1;
-                Sent::Sent
+                return Sent::Sent;
+            }
+            Some(Status::ShouldWait) if rid == 0 => {
+                if let Ok(copy) = FVec::try_from_slice(bytes) {
+                    let p = Pending {
+                        key,
+                        ch,
+                        bytes: copy,
+                        handle,
+                        rid,
+                        answers,
+                    };
+                    return self.written(p, r.status());
+                }
             }
             Some(s @ (Status::NoMemory | Status::Quota)) => {
-                self.refused(req.key, ch, req.rid, bytes, s, true)
+                if let Some(h) = handle {
+                    sys::handle_close(h);
+                }
+                return self.refused(key, ch, rid, bytes, s, answers);
             }
-            _ => {
-                self.close_conn(req.key);
-                Sent::Closed
-            }
+            _ => {}
         }
+        if let Some(h) = handle {
+            sys::handle_close(h);
+        }
+        self.close_conn(key);
+        Sent::Closed
     }
 
     /// How many requests were answered with a refusal's status because the kernel refused their reply for quota or memory ([`Core::reply`]).
@@ -751,19 +787,12 @@ impl<C> Core<C> {
         self.refusals
     }
 
-    /// [`Core::reply`] of a copy of `bytes` made without an abort (a fixed-size reply a server builds on its stack): if the heap cannot hold the copy
-    /// the connection ends (a reply of this size cannot be made smaller), the handle is closed, and the server lives.
+    /// [`Core::reply`] of a copy of `bytes` made without an abort (a fixed-size reply a server builds on its stack). If the heap cannot hold the copy
+    /// the reply is written now from `bytes` themselves: a shortage of memory never ends a connection, and what the server says is what it did.
     pub fn reply_copy(&mut self, req: Req, bytes: &[u8], handle: Option<u64>) -> Sent {
         match FVec::try_from_slice(bytes) {
             Ok(v) => self.reply(req, v, handle),
-            Err(NoMemory) => {
-                if let Some(h) = handle {
-                    sys::handle_close(h);
-                }
-                // (the call stays unanswered: its client sees the connection end)
-                self.close_conn(req.key);
-                Sent::Closed
-            }
+            Err(NoMemory) => self.write_borrowed(req.key, req.rid, bytes, handle, true),
         }
     }
 
@@ -1220,7 +1249,7 @@ impl<C> Core<C> {
             }
         }
         let (nb, nh) = (r.a1, r.a2);
-        // (built without an abort: a heap that cannot hold the message or its handles ends this connection, and the server lives)
+        // (built without an abort: a heap that cannot hold the message or its handles refuses the request, and the connection is kept)
         let (Ok(handles), Ok(msg)) = (
             FVec::try_from_slice(&hs[..nh]),
             FVec::try_from_slice(&self.rx[..nb]),
@@ -1228,11 +1257,32 @@ impl<C> Core<C> {
             for &h in &hs[..nh] {
                 sys::handle_close(h);
             }
-            self.close_conn(key);
-            return Read::Ended;
+            return self.refuse_request(key, r.a3 as u64, nb, nh);
         };
         // (a request of a `channel_call` came with the kernel's reply id, `a3`: the token its reply is made with)
         Read::Msg(msg, handles, r.a3 as u64)
+    }
+
+    /// The request just read into `rx` (`nb` bytes, `nh` handles, already closed) cannot be held: answer it NO_MEMORY under its `txid`, from the stack. A
+    /// one-way message that carries a handle and no `txid` (the registry's forward of an open) has nobody to answer: its client sees the end it was given
+    /// close. A message too short to carry a `txid` breaks the protocol.
+    fn refuse_request(&mut self, key: u64, rid: u64, nb: usize, nh: usize) -> Read {
+        let Some(&[a, b, c, d]) = self.rx.get(..nb.min(4)) else {
+            self.violation(key);
+            return Read::Ended;
+        };
+        let txid = [a, b, c, d];
+        if rid == 0 && txid == [0; 4] && nh > 0 {
+            return Read::Nothing;
+        }
+        self.flush();
+        let Some(ch) = self.conns.get(key).map(|s| s.ch) else {
+            return Read::Ended;
+        };
+        match self.refused(key, ch, rid, &txid, Status::NoMemory, true) {
+            Sent::Closed => Read::Ended,
+            _ => Read::Nothing,
+        }
     }
 }
 
