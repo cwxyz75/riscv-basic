@@ -106,3 +106,25 @@ fn the_charge_never_falls_as_a_buffer_grows() {
         last = c;
     }
 }
+
+/// The price of a small block against the heap's own classing: however many of one class are held, what `block_footprint`
+/// charges for them is at least the chunks `heapcore` cuts their spans from.
+#[test]
+fn a_small_block_is_charged_its_share_of_a_chunk() {
+    use heapcore::{kind, span_pages, Kind, CHUNK, CHUNK_PAGES, PAGE, SIZES, SMALL_MAX};
+    for n in 1..=SMALL_MAX {
+        let Some(Kind::Small(c)) = kind(n, 8) else {
+            panic!("{n} is a small request");
+        };
+        let per_span = span_pages(c) * PAGE / SIZES[c];
+        // as many blocks as the spans of one chunk hold, its first page being bookkeeping
+        let mut blocks = 0;
+        let mut pages = 1;
+        while pages + span_pages(c) <= CHUNK_PAGES {
+            pages += span_pages(c);
+            blocks += per_span;
+        }
+        assert!(block_footprint(n) * blocks >= CHUNK, "{n}");
+        assert!((block_footprint(n) - 1) * blocks < CHUNK, "{n}: no more");
+    }
+}

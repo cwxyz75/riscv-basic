@@ -46,8 +46,10 @@ pub const fn block_footprint(n: usize) -> usize {
     while SIZES[c] < n {
         c += 1;
     }
-    let span = heapcore::span_pages(c) * PAGE;
-    (span * CHUNK_PAGES).div_ceil((span / SIZES[c]) * (CHUNK_PAGES - 1))
+    // (a chunk's bytes shared by the blocks of the whole spans it holds beside its first page)
+    let pages = heapcore::span_pages(c);
+    let blocks = (CHUNK_PAGES - 1) / pages * (pages * PAGE / SIZES[c]);
+    (CHUNK_PAGES * PAGE).div_ceil(blocks)
 }
 
 /// `n` zeroed bytes, or `None` when the heap cannot give them: a refusal changes nothing.

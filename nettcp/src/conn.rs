@@ -79,7 +79,8 @@ impl Event {
 
 /// The most events a connection holds untaken. One call emits at most two (`on_segment`: the handshake's `Connected` and a
 /// `PeerFin` on the same ACK; every other entry point one), and however many calls pass before `take_events`, there is one
-/// `Connected` (the handshake ends once), one `PeerFin` (`fin_rcvd`) and one end: a later end is not kept beside the first.
+/// `Connected` (the handshake ends once), one `PeerFin` (`fin_rcvd`) and one end. Of two ends a `Reset` is kept over a `Closed`
+/// (the owner frees the connection on a `Reset`, but holds it on a `Closed` for what has not been read), else the first.
 pub const EVENTS_MAX: usize = 3;
 
 /// The events [`Conn::take_events`] took, in the order they happened.
@@ -98,8 +99,13 @@ impl Events {
     }
 
     fn push(&mut self, e: Event) {
-        if e.is_end() && self.iter().any(|x| x.is_end()) {
-            return;
+        if e.is_end() {
+            if let Some(held) = self.ev[..self.len].iter_mut().find(|x| x.is_end()) {
+                if *held == Event::Closed {
+                    *held = e;
+                }
+                return;
+            }
         }
         debug_assert!(self.len < EVENTS_MAX, "more events than a connection has");
         if let Some(slot) = self.ev.get_mut(self.len) {
