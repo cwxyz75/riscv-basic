@@ -26,7 +26,8 @@ fn contents<D: Device>(v: &mut fsfmt::Volume<D>) -> Model {
     v.tree
         .range(&mut v.pool, None, None)
         .unwrap()
-        .into_iter()
+        .iter()
+        .map(|(k, v)| (k.to_vec(), v.to_vec()))
         .collect()
 }
 
@@ -73,8 +74,14 @@ fn committed_data_survives_a_remount_and_uncommitted_data_does_not() {
     v.tree.insert(&mut v.pool, b"b", b"2").unwrap();
     // crash: no commit for b
     let mut v = mount(v.into_device()).unwrap();
-    assert_eq!(v.tree.get(&mut v.pool, b"a").unwrap(), Some(b"1".to_vec()));
-    assert_eq!(v.tree.get(&mut v.pool, b"b").unwrap(), None);
+    assert_eq!(
+        v.tree.get(&mut v.pool, b"a").unwrap().map(|g| g.to_vec()),
+        Some(b"1".to_vec())
+    );
+    assert_eq!(
+        v.tree.get(&mut v.pool, b"b").unwrap().map(|g| g.to_vec()),
+        None
+    );
     v.tree.insert(&mut v.pool, b"b", b"2").unwrap();
     v.commit().unwrap();
     let mut v = mount(v.into_device()).unwrap();
@@ -98,7 +105,7 @@ fn a_torn_newest_slot_falls_back_to_the_previous_commit() {
     v.tree.insert(&mut v.pool, b"c", b"3").unwrap();
     v.commit().unwrap();
     assert!(v.last.gen > newest - 1);
-    let r = check(&mut v.into_device());
+    let r = check(&mut v.into_device()).unwrap();
     assert!(r.problems.is_empty(), "{:?}", r.problems);
 }
 
@@ -123,7 +130,7 @@ fn a_block_from_another_volume_is_caught() {
     let mut blk = [0u8; BLOCK];
     ad.read(root, &mut blk).unwrap();
     bd.write(root, &blk).unwrap();
-    let rep = check(&mut bd);
+    let rep = check(&mut bd).unwrap();
     assert!(
         rep.slots.iter().any(|s| matches!(s.tree, Some(Err(_)))),
         "the planted block is caught"
@@ -140,7 +147,7 @@ fn the_check_report_names_each_slot() {
     v.tree.insert(&mut v.pool, b"a", b"1").unwrap();
     v.commit().unwrap();
     let mut d = v.into_device();
-    let r = check(&mut d);
+    let r = check(&mut d).unwrap();
     assert!(r.problems.is_empty());
     assert_eq!(r.slots.len(), 8);
     assert_eq!(r.slots.iter().filter(|s| s.sb.is_ok()).count(), 2);
@@ -149,7 +156,7 @@ fn the_check_report_names_each_slot() {
     // damage the only node: no slot verifies fully
     let root = r.slots[2].sb.as_ref().unwrap().root.unwrap().addr;
     d.raw_mut(root).unwrap()[50] ^= 1;
-    let r = check(&mut d);
+    let r = check(&mut d).unwrap();
     assert_eq!(r.chosen, Some(1), "falls back to the empty volume");
     assert!(r.slots[2].tree.as_ref().unwrap().is_err());
 }
@@ -173,7 +180,8 @@ fn random_commits_and_crashes_match_the_last_commit_and_reuse_space() {
                 }
                 12..=15 => {
                     let k = format!("key{:03}", r.next() % 120).into_bytes();
-                    assert_eq!(v.tree.delete(&mut v.pool, &k).unwrap(), live.remove(&k));
+                    let old = v.tree.delete(&mut v.pool, &k).unwrap().map(|o| o.to_vec());
+                    assert_eq!(old, live.remove(&k));
                 }
                 16..=17 => {
                     v.commit().unwrap();
@@ -206,7 +214,7 @@ fn random_commits_and_crashes_match_the_last_commit_and_reuse_space() {
         }
         v.commit().unwrap();
         let mut d = v.into_device();
-        let rep = check(&mut d);
+        let rep = check(&mut d).unwrap();
         assert!(rep.problems.is_empty(), "seed {seed}: {:?}", rep.problems);
         // the volume never needed anywhere near the whole device for a live set this small: space is reused
         let used = (1200 - 8) - rep.unreachable;
@@ -268,10 +276,10 @@ fn overwriting_forever_does_not_run_out_of_space() {
         v.commit().unwrap();
     }
     assert_eq!(
-        v.tree.get(&mut v.pool, b"k").unwrap(),
+        v.tree.get(&mut v.pool, b"k").unwrap().map(|g| g.to_vec()),
         Some(1999u32.to_le_bytes().to_vec())
     );
-    let rep = check(&mut v.into_device());
+    let rep = check(&mut v.into_device()).unwrap();
     assert!(rep.problems.is_empty());
 }
 

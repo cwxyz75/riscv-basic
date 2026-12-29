@@ -6,10 +6,10 @@
 //! generation `b` and retired while generation `r` was open (the tree stopped using it) is reachable from exactly the
 //! snapshots `s` with `b <= s < r`; it may be reused once none of those is retained.
 
+use crate::blockset::BlockSet;
 use crate::device::{DevError, Device, BLOCK};
 use crate::node::{Node, NodeError, Ptr};
-use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::vec::Vec;
+use falloc::{FMap, FVec, NoMemory, Reserved};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolError {
@@ -19,6 +19,14 @@ pub enum PoolError {
     NoSpace,
     /// More blocks were given back, or drawn from, than are promised: a bug of the caller (a promise given back twice).
     Promise,
+    /// An allocation was refused (FA7): nothing the caller can see has changed, or the transaction under way is to be rolled back.
+    NoMemory,
+}
+
+impl From<NoMemory> for PoolError {
+    fn from(_: NoMemory) -> PoolError {
+        PoolError::NoMemory
+    }
 }
 
 impl From<DevError> for PoolError {
@@ -29,19 +37,11 @@ impl From<DevError> for PoolError {
 
 impl From<NodeError> for PoolError {
     fn from(e: NodeError) -> PoolError {
-        PoolError::Node(e)
+        match e {
+            NodeError::NoMemory => PoolError::NoMemory,
+            e => PoolError::Node(e),
+        }
     }
-}
-
-/// What a transaction remembers.
-#[derive(Debug, Default)]
-struct Txn {
-    /// The blocks taken since `begin`.
-    log: BTreeSet<u64>,
-    /// How many retirements there were at `begin`.
-    retired: usize,
-    /// The blocks of `log` that were drawn from the reservation: they go back to it when they are given back, retired at once or rolled back.
-    drawn: BTreeSet<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -50,6 +50,9 @@ struct Retired {
     birth: u64,
     retired_in: u64,
 }
+
+/// The retained snapshots a pool keeps room for (the last commit and the one being made).
+const LIVE_KEPT: usize = 4;
 
 pub struct Pool<D: Device> {
     pub dev: D,
@@ -60,10 +63,18 @@ pub struct Pool<D: Device> {
     next: u64,
     /// One past the last block the pool may hand out.
     limit: u64,
-    free: Vec<u64>,
-    retired: Vec<Retired>,
-    /// Inside a transaction: the blocks taken since `begin`, how many retirements there were, and which of the blocks were drawn from the reservation.
-    txn: Option<Txn>,
+    /// The blocks that can be handed out again, the lowest last. **Its room is the volume's block count, had when the pool is made** (a block is in it once at most), so that
+    /// giving a block back, ending and rolling back a transaction allocate nothing (FA7).
+    free: FVec<u64>,
+    retired: FVec<Retired>,
+    /// Inside a transaction.
+    in_txn: bool,
+    /// The blocks taken since `begin` and not given back.
+    log: BlockSet,
+    /// The blocks of `log` that were drawn from the reservation: they go back to it when they are given back, retired at once or rolled back.
+    drawn: BlockSet,
+    /// How many retirements there were at `begin`.
+    txn_retired: usize,
     /// Blocks promised to writeback (STR10): an ordinary `take` sees `available - reserve - reserved`; a writeback transaction draws from its own part (`begin_draw`).
     reserved: u64,
     /// What the transaction under way may still draw from `reserved` (`begin_draw`).
@@ -75,61 +86,63 @@ pub struct Pool<D: Device> {
     reserve: u64,
     /// Inside the deleting paths: the reserve may be used.
     use_reserve: bool,
-    /// Retained snapshots: generation to how many hold it.
-    live: BTreeMap<u64, u32>,
+    /// Retained snapshots: generation to how many hold it. Room for the few a volume retains is kept, so that a commit allocates nothing.
+    live: FMap<u64, u32>,
 }
 
 impl<D: Device> Pool<D> {
     /// A pool over `dev`; blocks `first..` are available (the blocks before are for the superblock rings, step 2).
-    pub fn new(dev: D, owner: u64, first: u64) -> Pool<D> {
+    pub fn new(dev: D, owner: u64, first: u64) -> Result<Pool<D>, NoMemory> {
         let limit = dev.blocks();
-        Pool {
-            dev,
-            owner,
-            open_gen: 1,
-            next: first,
-            limit,
-            free: Vec::new(),
-            retired: Vec::new(),
-            txn: None,
-            reserved: 0,
-            draw_left: 0,
-            drawing: false,
-            overruns: 0,
-            reserve: 0,
-            use_reserve: false,
-            live: BTreeMap::new(),
-        }
+        Pool::build(dev, owner, 1, first, limit)
     }
 
-    /// A pool for a mounted volume: blocks `first..limit` belong to it, `free` are the ones nothing reaches, and the next
-    /// writes are born in generation `open_gen`.
-    pub fn mounted(dev: D, owner: u64, open_gen: u64, limit: u64, mut free: Vec<u64>) -> Pool<D> {
-        // the lowest address is handed out first
-        free.sort_unstable_by(|a, b| b.cmp(a));
-        Pool {
+    /// A pool for a mounted volume: blocks up to `limit` belong to it, and the next writes are born in generation `open_gen`. No block is free until
+    /// [`Pool::set_free`] says which are. All the room a transaction needs to be undone is had here (FA7).
+    pub fn mounted(dev: D, owner: u64, open_gen: u64, limit: u64) -> Result<Pool<D>, NoMemory> {
+        Pool::build(dev, owner, open_gen, limit, limit)
+    }
+
+    fn build(
+        dev: D,
+        owner: u64,
+        open_gen: u64,
+        next: u64,
+        limit: u64,
+    ) -> Result<Pool<D>, NoMemory> {
+        let cap = usize::try_from(limit).map_err(|_| NoMemory)?;
+        let mut live = FMap::new();
+        live.fit_for(LIVE_KEPT)?;
+        Ok(Pool {
             dev,
             owner,
             open_gen,
-            next: limit,
+            next,
             limit,
-            free,
-            retired: Vec::new(),
-            txn: None,
+            free: FVec::try_with_capacity(cap)?,
+            retired: FVec::new(),
+            in_txn: false,
+            log: BlockSet::try_new(limit)?,
+            drawn: BlockSet::try_new(limit)?,
+            txn_retired: 0,
             reserved: 0,
             draw_left: 0,
             drawing: false,
             overruns: 0,
             reserve: 0,
             use_reserve: false,
-            live: BTreeMap::new(),
-        }
+            live,
+        })
     }
 
-    /// Replace the free list (mount: everything the newest root does not reach).
-    pub fn set_free(&mut self, mut free: Vec<u64>) {
-        free.sort_unstable_by(|a, b| b.cmp(a));
-        self.free = free;
+    /// Replace the free list (mount: everything the newest root does not reach), given in ascending order.
+    pub fn set_free(&mut self, free: impl Iterator<Item = u64>) {
+        self.free.clear();
+        for a in free {
+            self.free.try_push(a).reserved();
+        }
+        // the lowest address is handed out first
+        self.free.reverse();
     }
 
     pub fn free_blocks(&self) -> usize {
@@ -151,8 +164,14 @@ impl<D: Device> Pool<D> {
     }
 
     /// A snapshot committed at generation `gen` is retained (its blocks stay out of reuse) until `unpin`.
-    pub fn pin(&mut self, gen: u64) {
-        *self.live.entry(gen).or_insert(0) += 1;
+    pub fn pin(&mut self, gen: u64) -> Result<(), NoMemory> {
+        match self.live.get_mut(&gen) {
+            Some(n) => *n += 1,
+            None => {
+                self.live.try_insert(gen, 1)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn unpin(&mut self, gen: u64) {
@@ -229,7 +248,7 @@ impl<D: Device> Pool<D> {
 
     fn take(&mut self) -> Result<u64, PoolError> {
         let available = self.available();
-        let drawn = self.draw_left > 0 && self.reserved > 0 && self.txn.is_some();
+        let drawn = self.draw_left > 0 && self.reserved > 0 && self.in_txn;
         if !drawn {
             if self.drawing {
                 self.overruns += 1;
@@ -252,10 +271,10 @@ impl<D: Device> Pool<D> {
             self.draw_left -= 1;
             self.reserved -= 1;
         }
-        if let Some(t) = &mut self.txn {
-            t.log.insert(a);
+        if self.in_txn {
+            self.log.insert(a);
             if drawn {
-                t.drawn.insert(a);
+                self.drawn.insert(a);
             }
         }
         Ok(a)
@@ -263,9 +282,9 @@ impl<D: Device> Pool<D> {
 
     /// A block the transaction took goes back to the free list: a drawn one goes back to the promise.
     fn give_up(&mut self, addr: u64) {
-        if let Some(t) = &mut self.txn {
-            t.log.remove(&addr);
-            if t.drawn.remove(&addr) {
+        if self.in_txn {
+            self.log.remove(addr);
+            if self.drawn.remove(addr) {
                 self.draw_left += 1;
                 self.reserved += 1;
             }
@@ -275,26 +294,28 @@ impl<D: Device> Pool<D> {
     /// Return a block `take` gave out that was never used.
     fn give_back(&mut self, addr: u64) {
         self.give_up(addr);
-        self.free.push(addr);
+        self.free.try_push(addr).reserved();
     }
 
     /// Start a transaction: until `end` or `rollback`, the blocks taken and the blocks retired are remembered.
     pub fn begin(&mut self) {
-        self.txn = Some(Txn {
-            retired: self.retired.len(),
-            ..Txn::default()
-        });
+        self.in_txn = true;
+        self.txn_retired = self.retired.len();
     }
 
-    /// Keep what the transaction did.
+    /// Keep what the transaction did. Allocates nothing.
     pub fn end(&mut self) {
-        if let Some(Txn { retired: from, .. }) = self.txn.take() {
+        if core::mem::take(&mut self.in_txn) {
+            self.log.drain(|_| {});
+            self.drawn.drain(|_| {});
             // what was born in the open generation and retired in it is reachable from no snapshot: free it now
             let open = self.open_gen;
-            let mut i = from;
+            let mut i = self.txn_retired;
             while i < self.retired.len() {
                 if self.retired[i].birth == open {
-                    self.free.push(self.retired.swap_remove(i).addr);
+                    if let Some(r) = self.retired.swap_remove(i) {
+                        self.free.try_push(r.addr).reserved();
+                    }
                 } else {
                     i += 1;
                 }
@@ -302,15 +323,18 @@ impl<D: Device> Pool<D> {
         }
     }
 
-    /// Undo the transaction's effect on the pool: the blocks it took are free again and what it retired is live again.
+    /// Undo the transaction's effect on the pool: the blocks it took are free again and what it retired is live again. **Allocates nothing** (FA7):
+    /// it is what a refused allocation is answered with.
     /// (The caller puts the tree root back; nothing on the device needs undoing, since nothing points at those blocks.)
     pub fn rollback(&mut self) {
-        if let Some(t) = self.txn.take() {
-            self.retired.truncate(t.retired);
+        if core::mem::take(&mut self.in_txn) {
+            self.retired.truncate(self.txn_retired);
             // (a drawn block that was never kept is promised again: the run may be tried again)
-            self.reserved += t.drawn.len() as u64;
-            self.draw_left += t.drawn.len() as u64;
-            self.free.extend(t.log);
+            self.reserved += self.drawn.len();
+            self.draw_left += self.drawn.len();
+            self.drawn.drain(|_| {});
+            let free = &mut self.free;
+            self.log.drain(|a| free.try_push(a).reserved());
         }
         self.use_reserve = false;
     }
@@ -361,35 +385,35 @@ impl<D: Device> Pool<D> {
         Ok(Node::decode(&block, ptr, self.owner)?)
     }
 
-    /// The tree has stopped using `ptr`'s block as of the open generation.
-    pub fn retire(&mut self, ptr: &Ptr) {
+    /// The tree has stopped using `ptr`'s block as of the open generation. A refusal (`NoMemory`, a transaction rolls back) changes nothing.
+    pub fn retire(&mut self, ptr: &Ptr) -> Result<(), PoolError> {
         // a block this transaction wrote is reachable from nothing else, not even the root a rollback would restore
-        if self.txn.as_ref().is_some_and(|t| t.log.contains(&ptr.addr)) {
-            self.give_up(ptr.addr);
-            self.free.push(ptr.addr);
-            return;
+        if self.in_txn && self.log.contains(ptr.addr) {
+            self.give_back(ptr.addr);
+            return Ok(());
         }
-        self.retired.push(Retired {
+        self.retired.try_push(Retired {
             addr: ptr.addr,
             birth: ptr.gen,
             retired_in: self.open_gen,
-        });
+        })?;
+        Ok(())
     }
 
-    /// Move to the free list every retired block no retained snapshot can reach. Returns how many.
+    /// Move to the free list every retired block no retained snapshot can reach. Returns how many. Allocates nothing.
     pub fn reclaim(&mut self) -> usize {
         let live = &self.live;
+        let free = &mut self.free;
         let mut freed = 0;
-        let mut keep = Vec::new();
-        for r in self.retired.drain(..) {
+        self.retired.retain(|r| {
             if live.range(r.birth..r.retired_in).next().is_some() {
-                keep.push(r);
+                true
             } else {
-                self.free.push(r.addr);
+                free.try_push(r.addr).reserved();
                 freed += 1;
+                false
             }
-        }
-        self.retired = keep;
+        });
         freed
     }
 }

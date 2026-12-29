@@ -1,6 +1,6 @@
 //! The block device the format sits on: whole 4 KiB blocks, addressed by block number.
 
-use alloc::vec::Vec;
+use falloc::{FBox, FVec, OrAbort};
 
 pub const BLOCK: usize = 4096;
 
@@ -57,20 +57,35 @@ impl<D: Device + ?Sized> Device for &mut D {
     }
 }
 
-/// A device in memory. A block never written reads as zeros.
-#[derive(Clone)]
+/// A device in memory. A block never written reads as zeros. It is the host's and the tests' device (no daemon makes one): making one and copying one abort if refused.
 pub struct MemDevice {
-    blocks: Vec<Option<alloc::boxed::Box<[u8; BLOCK]>>>,
+    blocks: FVec<Option<FBox<[u8; BLOCK]>>>,
     /// Counts, for tests.
     pub reads: u64,
     pub writes: u64,
     pub flushes: u64,
 }
 
+impl Clone for MemDevice {
+    fn clone(&self) -> MemDevice {
+        let mut d = MemDevice::new(self.blocks.len() as u64);
+        for (to, from) in d.blocks.iter_mut().zip(&self.blocks) {
+            if let Some(b) = from {
+                *to = Some(FBox::try_new(**b).or_abort("a memory device's block"));
+            }
+        }
+        (d.reads, d.writes, d.flushes) = (self.reads, self.writes, self.flushes);
+        d
+    }
+}
+
 impl MemDevice {
     pub fn new(blocks: u64) -> MemDevice {
+        let mut v = FVec::new();
+        v.try_extend((0..blocks).map(|_| None))
+            .or_abort("a memory device");
         MemDevice {
-            blocks: (0..blocks).map(|_| None).collect(),
+            blocks: v,
             reads: 0,
             writes: 0,
             flushes: 0,
@@ -83,12 +98,11 @@ impl MemDevice {
     }
 
     pub fn raw_mut(&mut self, addr: u64) -> Option<&mut [u8; BLOCK]> {
-        Some(
-            &mut **self
-                .blocks
-                .get_mut(addr as usize)?
-                .get_or_insert_with(|| alloc::boxed::Box::new([0; BLOCK])),
-        )
+        let slot = self.blocks.get_mut(addr as usize)?;
+        if slot.is_none() {
+            *slot = Some(FBox::try_new([0; BLOCK]).ok()?);
+        }
+        slot.as_deref_mut()
     }
 }
 
@@ -113,11 +127,13 @@ impl Device for MemDevice {
 
     fn write(&mut self, addr: u64, data: &[u8; BLOCK]) -> Result<(), DevError> {
         self.writes += 1;
-        let slot = self.blocks.get_mut(addr as usize).ok_or(DevError::Range)?;
-        match slot {
-            Some(b) => b.copy_from_slice(data),
-            None => *slot = Some(alloc::boxed::Box::new(*data)),
+        if addr >= self.blocks.len() as u64 {
+            return Err(DevError::Range);
         }
+        // (a block the device cannot hold is a failed write)
+        self.raw_mut(addr)
+            .ok_or(DevError::Io)?
+            .copy_from_slice(data);
         Ok(())
     }
 }

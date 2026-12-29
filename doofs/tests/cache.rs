@@ -246,11 +246,17 @@ impl Pages for Kernel {
             }
         }
         let v = &self.vmos[&node];
+        let mut listed = doofs::cache::Runs::default();
+        for (first, n) in runs {
+            if !listed.add(first, n) {
+                break;
+            }
+        }
         Ok(DirtyList {
             // (as `fsd`'s: a query of no page reads nothing, the header with it)
             content_size: if count == 0 { 0 } else { v.content },
             modified_ns: v.modified,
-            runs,
+            runs: listed,
         })
     }
     fn writeback_begin(&mut self, node: NodeId, page: u64, count: u64) -> Result<u64, PagerError> {
@@ -296,7 +302,7 @@ impl Pages for Kernel {
         }
         Ok(n)
     }
-    fn read_page(&mut self, node: NodeId, page: u64) -> Result<Vec<u8>, PagerError> {
+    fn read_page(&mut self, node: NodeId, page: u64, buf: &mut [u8]) -> Result<(), PagerError> {
         if self.refuse_reads {
             return Err(PagerError(-1));
         }
@@ -305,7 +311,8 @@ impl Pages for Kernel {
             matches!(st, Some(St::Dirty | St::Transit)),
             "fsd reads only a page the kernel keeps, not page {page} ({st:?})"
         );
-        Ok(self.vmos[&node].data[&page].clone())
+        buf.copy_from_slice(&self.vmos[&node].data[&page]);
+        Ok(())
     }
     fn grant(&mut self, node: NodeId, page: u64, count: u64) -> Result<u64, PagerError> {
         self.log.push(format!("grant {node} {page} {count}"));
@@ -396,7 +403,7 @@ fn setup(len: usize) -> (Fs<MemDevice>, NodeId, Vec<u8>) {
 }
 
 fn all(f: &mut Fs<MemDevice>, id: NodeId) -> Vec<u8> {
-    f.read(id, 0, 1 << 24).unwrap()
+    f.read(id, 0, 1 << 24).unwrap().to_vec()
 }
 
 #[test]
@@ -420,7 +427,7 @@ fn a_page_is_supplied_once_per_request_with_the_files_bytes() {
     assert!(k.queue.is_empty());
     assert_eq!((k.supplies, k.wasted), (3, 0));
     assert_eq!(c.stats().requests, 3);
-    assert_eq!(c.held(id), vec![0, 1, 2]);
+    assert_eq!(held(&c, id), vec![0, 1, 2]);
     // the last page is zero past the end of the file
     assert!(k.touch(id, 2).unwrap()[10_000 - 2 * 4096..]
         .iter()
@@ -506,7 +513,11 @@ fn only_the_oldest_pages_are_dropped_to_stay_within_the_cap() {
         let resident: usize = k.vmos[&id].data.len();
         assert!(resident <= 5, "and so is the kernel's count: {resident}");
     }
-    assert_eq!(c.held(id), vec![35, 36, 37, 38, 39], "the newest five stay");
+    assert_eq!(
+        held(&c, id),
+        vec![35, 36, 37, 38, 39],
+        "the newest five stay"
+    );
     assert_eq!(c.stats().evictions, 35);
     // reading it all again is served again, within the cap again
     for page in 0..40 {
@@ -574,13 +585,13 @@ fn a_request_past_the_vmo_or_a_file_that_cannot_be_read_fails_its_waiters() {
     // a source that fails
     struct Bad;
     impl Source for Bad {
-        fn read(&mut self, _: NodeId, _: u64, _: usize) -> Result<Vec<u8>, i32> {
+        fn read(&mut self, _: NodeId, _: u64, _: &mut [u8]) -> Result<usize, i32> {
             Err(-114)
         }
     }
     c.serve(&mut k, &mut Bad, id, 0);
     assert_eq!(k.failed[1], (id, 0, -114));
-    assert_eq!(c.held(id), Vec::<u64>::new(), "nothing was supplied");
+    assert_eq!(held(&c, id), Vec::<u64>::new(), "nothing was supplied");
 }
 
 // ---- SIO3: runs, read-ahead, bytes on their way ----
@@ -592,9 +603,13 @@ fn a_file_read_in_order_is_supplied_ahead_in_runs() {
     let mut c = Cache::new(Some(256)).with_read_ahead(16);
     c.open(&mut k, id, data.len() as u64).unwrap();
     c.serve(&mut k, &mut f, id, 0);
-    assert_eq!(c.held(id), vec![0], "the first page is not yet a sequence");
+    assert_eq!(
+        held(&c, id),
+        vec![0],
+        "the first page is not yet a sequence"
+    );
     c.serve(&mut k, &mut f, id, 1);
-    assert_eq!(c.held(id), (0..17).collect::<Vec<_>>());
+    assert_eq!(held(&c, id), (0..17).collect::<Vec<_>>());
     // the next request is past the run: ahead again, stopping at the end of the file
     c.serve(&mut k, &mut f, id, 17);
     assert_eq!(c.resident(), 33);
@@ -603,14 +618,14 @@ fn a_file_read_in_order_is_supplied_ahead_in_runs() {
     assert_eq!(c.resident(), 34);
     // a request for a range is one run of all of it, whatever the read-ahead
     c.serve_run(&mut k, &mut f, id, 40, 3);
-    assert!([40, 41, 42].iter().all(|p| c.held(id).contains(p)));
+    assert!([40, 41, 42].iter().all(|p| held(&c, id).contains(p)));
     // the pages of a range past the end of the file fail
     c.serve_run(&mut k, &mut f, id, 98, 4);
     assert_eq!(
         k.failed,
         vec![(id, 100, OUT_OF_RANGE), (id, 101, OUT_OF_RANGE)]
     );
-    for page in c.held(id) {
+    for page in held(&c, id) {
         assert_eq!(k.touch(id, page), Some(expect(&data, page)));
     }
     assert_eq!(k.wasted, 0);
@@ -625,17 +640,17 @@ fn a_failure_ahead_of_what_was_asked_fails_nothing_that_was_asked() {
     /// Reads of more than one page fail.
     struct OnePage<'a>(&'a mut Fs<MemDevice>);
     impl Source for OnePage<'_> {
-        fn read(&mut self, n: NodeId, at: u64, len: usize) -> Result<Vec<u8>, i32> {
-            if len > 4096 {
+        fn read(&mut self, n: NodeId, at: u64, buf: &mut [u8]) -> Result<usize, i32> {
+            if buf.len() > 4096 {
                 return Err(-5);
             }
-            Source::read(self.0, n, at, len)
+            Source::read(self.0, n, at, buf)
         }
     }
     c.serve(&mut k, &mut OnePage(&mut f), id, 0);
     c.serve(&mut k, &mut OnePage(&mut f), id, 1);
     assert!(k.failed.is_empty(), "{:?}", k.failed);
-    assert_eq!(c.held(id), vec![0, 1]);
+    assert_eq!(held(&c, id), vec![0, 1]);
 }
 
 #[test]
@@ -646,7 +661,7 @@ fn a_request_whose_bytes_are_on_their_way_is_neither_supplied_nor_failed() {
     c.open(&mut k, id, 4 * 4096).unwrap();
     struct NotYet;
     impl Source for NotYet {
-        fn read(&mut self, _: NodeId, _: u64, _: usize) -> Result<Vec<u8>, i32> {
+        fn read(&mut self, _: NodeId, _: u64, _: &mut [u8]) -> Result<usize, i32> {
             Err(PENDING)
         }
     }
@@ -659,6 +674,16 @@ fn a_request_whose_bytes_are_on_their_way_is_neither_supplied_nor_failed() {
 // ---- T317: dirty pages ----
 
 // ------------------------------------------------------------------------------------------------ IOL3: no cap, a refused supply, the files that may be dirty
+
+/// The pages of `node` the cache holds.
+fn held(c: &Cache, node: NodeId) -> Vec<u64> {
+    c.held(node).collect()
+}
+
+/// The `MakeRoom` requests finished since the last look.
+fn take_done(g: &mut Grants) -> Vec<doofs::grants::RoomDone> {
+    std::iter::from_fn(|| g.next_done()).collect()
+}
 
 /// Serve `pages` pages of `node` from page 0, in runs of one supply.
 fn fill(c: &mut Cache, k: &mut Kernel, f: &mut Fs<MemDevice>, node: NodeId, pages: u64) {
@@ -716,7 +741,7 @@ fn a_refused_supply_drops_the_oldest_clean_page_and_is_served() {
             !k.vmos[&a].data.contains_key(&0),
             "the oldest clean page went"
         );
-        assert_eq!(c.held(a), (1..8).collect::<Vec<_>>());
+        assert_eq!(held(&c, a), (1..8).collect::<Vec<_>>());
         assert_eq!(c.resident(), 10, "one out, one in");
         // a refusal that comes again is a failure: one retry, no loop
         k.refuse_supplies = vec![status, status];
@@ -745,7 +770,11 @@ fn a_refused_read_ahead_run_is_served_without_its_ahead_and_drops_nothing() {
     k.refuse_supplies = vec![QUOTA];
     assert_eq!(c.serve(&mut k, &mut f, id, 1), Served::Done);
     assert!(k.failed.is_empty(), "served");
-    assert_eq!(c.held(id), vec![0, 1], "the page asked for, and none ahead");
+    assert_eq!(
+        held(&c, id),
+        vec![0, 1],
+        "the page asked for, and none ahead"
+    );
     assert_eq!(
         c.stats().evictions,
         0,
@@ -1566,7 +1595,7 @@ fn a_random_run_keeps_the_count_the_promises_and_the_writeback_whole() {
                     "seed {seed}, {what}: a failed grant covers the page {page} a fault is held for"
                 );
             }
-            *seen = (k.grant_failures.len(), g.held_pages());
+            *seen = (k.grant_failures.len(), g.held_pages().collect());
         };
         for step in 0..300 {
             let id = ids[next(3) as usize];
@@ -1660,7 +1689,11 @@ fn a_trim_to_a_target_drops_the_oldest_clean_pages_and_keeps_the_dirty_ones() {
     assert_eq!(c.resident(), 20);
     c.trim_to(&mut k, 10);
     assert_eq!(c.resident(), 10);
-    assert_eq!(c.held(id), (10..20).collect::<Vec<_>>(), "the oldest went");
+    assert_eq!(
+        held(&c, id),
+        (10..20).collect::<Vec<_>>(),
+        "the oldest went"
+    );
     assert_eq!(k.vmos[&id].data.len(), 10, "and the kernel's count agrees");
     // a target above what is held changes nothing
     c.trim_to(&mut k, 50);
@@ -1670,7 +1703,7 @@ fn a_trim_to_a_target_drops_the_oldest_clean_pages_and_keeps_the_dirty_ones() {
     app_write(&mut g, &mut k, &mut c, &mut f, id, 15 * PAGE, &[0xee; 4096]).unwrap();
     assert_eq!(k.state(id, 15), Some(St::Dirty));
     c.trim_to(&mut k, 0);
-    assert_eq!(c.held(id), vec![15], "only the dirty page is left");
+    assert_eq!(held(&c, id), vec![15], "only the dirty page is left");
     assert_eq!(c.resident(), 1);
     assert_eq!(k.state(id, 15), Some(St::Dirty));
     // the cap itself is untouched, and what was dropped is asked for again
@@ -1690,7 +1723,7 @@ fn a_page_the_kernel_dropped_is_asked_for_again_and_supplied_again() {
     read_page(&mut c, &mut k, &mut f, id, 0).unwrap();
     k.drop_page(id, 0); // under pressure the kernel drops it (OD236)
     assert_eq!(
-        c.held(id),
+        held(&c, id),
         vec![0],
         "the table still lists it: it is a superset"
     );
@@ -1719,14 +1752,14 @@ fn a_dirty_page_is_never_evicted_and_a_writeback_makes_it_evictable() {
             "page 0 is the oldest and dirty: still there after page {page}"
         );
     }
-    assert!(c.held(id).contains(&0));
+    assert!(held(&c, id).contains(&0));
     g.flush_file(&mut k, &mut c, &mut f, id, 0, true).unwrap();
     assert_eq!(f.read(id, 1, 1).unwrap(), vec![0x99]);
     // read on: now it is the oldest clean page and goes
     for page in 1..10 {
         read_page(&mut c, &mut k, &mut f, id, page).unwrap();
     }
-    assert!(!c.held(id).contains(&0), "page 0 was evicted once clean");
+    assert!(!held(&c, id).contains(&0), "page 0 was evicted once clean");
     assert!(c.resident() <= 3);
 }
 
@@ -1909,7 +1942,7 @@ fn steps_until_done(
         if r != Step::Idle {
             steps += 1;
         }
-        let done = g.take_done();
+        let done = take_done(g);
         if !done.is_empty() || r == Step::Idle {
             return (done, steps);
         }
@@ -1936,9 +1969,10 @@ fn make_room_for_the_budget_writes_back_one_run_and_grants_before_it_answers() {
         id,
         (Some(128 * PAGE), 5 * PAGE),
         Why::Budget,
-    );
+    )
+    .expect("room");
     assert_eq!(g.rooms(), 1);
-    assert!(g.take_done().is_empty(), "it waits for the pass");
+    assert!(take_done(&mut g).is_empty(), "it waits for the pass");
     assert!(g.wants_writeback(), "and asks for one");
     let (done, steps) = steps_until_done(&mut g, &mut k, &mut c, &mut f);
     assert_eq!(steps, 1, "one record was enough");
@@ -1983,8 +2017,9 @@ fn an_append_asks_the_end_of_a_file_that_has_grown() {
         id,
         (None, 4 * PAGE),
         Why::Budget,
-    );
-    assert_eq!(g.take_done().len(), 1);
+    )
+    .expect("room");
+    assert_eq!(take_done(&mut g).len(), 1);
     assert!(
         k.vmos[&id].granted.contains(&64),
         "granted at the end of the file"
@@ -2005,7 +2040,8 @@ fn make_room_with_nothing_dirty_is_answered_at_once() {
         id,
         (Some(0), 3 * PAGE),
         Why::Quota,
-    );
+    )
+    .expect("room");
     g.make_room(
         &mut k,
         &mut c,
@@ -2015,8 +2051,9 @@ fn make_room_with_nothing_dirty_is_answered_at_once() {
         id,
         (Some(0), 3 * PAGE),
         Why::Budget,
-    );
-    let done = g.take_done();
+    )
+    .expect("room");
+    let done = take_done(&mut g);
     assert_eq!(done.len(), 2);
     assert_eq!(done[0].result, Ok((3 * PAGE, 0)));
     assert_eq!(done[1].result, Ok((3 * PAGE, 0)), "granted: there is room");
@@ -2043,7 +2080,8 @@ fn make_room_for_the_quota_writes_back_all_that_was_dirty_when_it_came_and_no_mo
         a,
         (Some(100 * PAGE), PAGE),
         Why::Quota,
-    );
+    )
+    .expect("room");
     // a steady writer dirties more after the request came
     for p in 0..70u64 {
         app_write(&mut g, &mut k, &mut c, &mut f, b, p * PAGE, &page).unwrap();
@@ -2079,13 +2117,14 @@ fn a_room_waits_behind_the_fault_that_came_before_it_and_both_are_served_at_the_
         id,
         (Some(400 * PAGE), PAGE),
         Why::Budget,
-    );
+    )
+    .expect("room");
     assert_eq!(
         (g.held(), g.rooms()),
         (1, 1),
         "one queue: the fault, then the room"
     );
-    assert!(g.take_done().is_empty());
+    assert!(take_done(&mut g).is_empty());
     let (done, _) = steps_until_done(&mut g, &mut k, &mut c, &mut f);
     assert_eq!(done.len(), 1);
     assert_eq!(g.held(), 0, "the fault was served first");
@@ -2108,14 +2147,15 @@ fn a_dead_disk_ends_make_room_with_its_error() {
             id,
             (Some(500 * PAGE), PAGE),
             why,
-        );
+        )
+        .expect("room");
     }
     let mut done = Vec::new();
     g.begin_pass();
     while g.step(&mut k, &mut c, &mut f, 0) != Step::Idle {
-        done.extend(g.take_done());
+        done.extend(take_done(&mut g));
     }
-    done.extend(g.take_done());
+    done.extend(take_done(&mut g));
     assert_eq!(done.len(), 2, "neither is left waiting: {done:?}");
     for d in &done {
         assert!(
@@ -2140,7 +2180,8 @@ fn an_append_asks_for_the_end_as_it_is_when_the_request_is_looked_at() {
         id,
         (None, 2 * PAGE),
         Why::Budget,
-    );
+    )
+    .expect("room");
     assert_eq!(g.rooms(), 1, "the request waits for the writeback");
     // (the file grows between the request's arrival and its service: the end is the one when it is looked at)
     k.vmos.get_mut(&id).unwrap().content += 10 * PAGE;
@@ -2165,12 +2206,13 @@ fn an_append_whose_end_cannot_be_read_is_refused_and_not_granted_at_page_0() {
         id,
         (None, 2 * PAGE),
         Why::Budget,
-    );
+    )
+    .expect("room");
     assert_eq!(g.rooms(), 1);
     k.fail_dirty = true;
     g.begin_pass();
     let _ = g.step(&mut k, &mut c, &mut f, 0);
-    let done = g.take_done();
+    let done = take_done(&mut g);
     assert_eq!(done.len(), 1);
     assert!(
         matches!(done[0].result, Err(RoomError::Query)),
@@ -2195,11 +2237,12 @@ fn a_room_that_waits_is_finished_when_its_file_goes() {
         id,
         (Some(128 * PAGE), PAGE),
         Why::Budget,
-    );
+    )
+    .expect("room");
     assert_eq!(g.rooms(), 1);
     g.forget(&mut f, id);
     assert_eq!(g.rooms(), 0);
-    let done = g.take_done();
+    let done = take_done(&mut g);
     assert_eq!(done.len(), 1, "the request is answered");
     assert_eq!((done[0].tag, done[0].result), (9, Err(RoomError::Gone)));
 }
@@ -2247,9 +2290,14 @@ fn a_room_is_refused_for_space_only_when_what_it_named_is_all_written() {
             id,
             (None, 8 * PAGE),
             Why::Budget,
-        );
+        )
+        .expect("room");
         let (done, _) = steps_until_done(&mut g, &mut k, &mut c, &mut f);
-        let done = if done.is_empty() { g.take_done() } else { done };
+        let done = if done.is_empty() {
+            take_done(&mut g)
+        } else {
+            done
+        };
         for d in done {
             if let Err(RoomError::Status(st)) = d.result {
                 assert_eq!(st, -19);
@@ -2278,7 +2326,8 @@ fn a_writer_that_asks_for_room_and_never_writes_pins_nothing() {
         a,
         (Some(128 * PAGE), 64 * PAGE),
         Why::Budget,
-    );
+    )
+    .expect("room");
     let (done, _) = steps_until_done(&mut g, &mut k, &mut c, &mut f);
     assert!(done[0].result.unwrap().0 > 0);
     // (it was granted and wrote nothing: the grants are spares; another file's writer at the limit gets room by taking them back)
@@ -2402,7 +2451,8 @@ fn two_writers_pull_schedule(total: u64, ignore_busy: bool, max_rounds: u64) -> 
                         w.node,
                         (Some(w.pos * PAGE), rest),
                         Why::Budget,
-                    );
+                    )
+                    .expect("room");
                 }
                 other => panic!("writer {i} at page {} was answered {other:?}", w.pos),
             }
@@ -2412,7 +2462,7 @@ fn two_writers_pull_schedule(total: u64, ignore_busy: bool, max_rounds: u64) -> 
         }
         let _ = pass(&mut g, &mut k, &mut c, &mut f);
         g.serve_held(&mut k, &mut c, &mut f, 0);
-        for d in g.take_done() {
+        for d in take_done(&mut g) {
             for w in wr.iter_mut() {
                 if w.state == WState::Room(d.tag) {
                     assert!(
@@ -2518,13 +2568,14 @@ fn a_failing_disk_ends_a_room_with_its_error_and_does_not_park_it_for_ever() {
         w,
         (Some(0), 40 * PAGE),
         Why::Budget,
-    );
+    )
+    .expect("room");
     for _ in 0..3 {
         let _ = pass(&mut g, &mut k, &mut c, &mut f);
         g.serve_held(&mut k, &mut c, &mut f, 0);
     }
     assert_eq!(g.rooms(), 0, "the room is not parked for ever");
-    let done = g.take_done();
+    let done = take_done(&mut g);
     assert!(
         matches!(&done[..], [d] if d.result.is_err()),
         "it ends with the disk's error: {:?}",
@@ -2640,7 +2691,7 @@ fn two_writers_of_500_pages_on_a_small_volume_are_never_refused_for_space() {
                 let _ = pass(&mut g, &mut k, &mut c, &mut f);
             }
             g.serve_held(&mut k, &mut c, &mut f, 0);
-            for d in g.take_done() {
+            for d in take_done(&mut g) {
                 for r in room.iter_mut() {
                     if *r == Some(d.tag) {
                         assert!(
@@ -2690,7 +2741,8 @@ fn two_writers_of_500_pages_on_a_small_volume_are_never_refused_for_space() {
                             ids[w],
                             (Some(next[w] * PAGE), 16 * PAGE),
                             Why::Budget,
-                        );
+                        )
+                        .expect("room");
                         break;
                     }
                     Err(st) => panic!(
@@ -2733,7 +2785,8 @@ fn a_room_parked_for_a_busy_file_is_served_when_the_call_returns_and_the_notice_
         b,
         (Some(0), 64 * PAGE),
         Why::Budget,
-    );
+    )
+    .expect("room");
     assert_eq!(g.rooms(), 1);
     assert_eq!(k.revokes, 0, "nothing taken from a call in progress");
     assert!(k.busy_answers > 0);
@@ -2753,7 +2806,7 @@ fn a_room_parked_for_a_busy_file_is_served_when_the_call_returns_and_the_notice_
         }
         let _ = pass(&mut g, &mut k, &mut c, &mut f);
     }
-    let done = g.take_done();
+    let done = take_done(&mut g);
     assert!(
         matches!(&done[..], [d] if d.tag == 7 && matches!(d.result, Ok((al, w)) if al > 0 || w > 0)),
         "{:?}",
@@ -2783,7 +2836,7 @@ fn a_refusal_for_the_budget_of_a_call_leaves_the_held_fault_held() {
         "the call is refused for the budget"
     );
     assert_eq!(
-        g.held_pages(),
+        g.held_pages().collect::<Vec<_>>(),
         vec![(w, 10)],
         "the fault the kernel still waits for is still held"
     );

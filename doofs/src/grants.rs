@@ -23,12 +23,19 @@
 //!   rest given back. The server yields between steps. A step that fails (`NO_SPACE`, a device error) leaves the pages dirty (`pager_writeback_fail`), the promise whole and the record where it was: the
 //!   file stays on the list, a later step and `sync` try again, and `sync` answers the error.
 //! * **The list of files that have records is the list of files that may be dirty** (every dirty page has a grant): a whole-volume sync needs no scan of the VMOs.
+//! * **Memory (FA7).** A grant's records have their room before the kernel is told of the grant. A `MakeRoom` has its place in the queue, the names of the
+//!   records it waits for and the place of its answer before it is queued: with no room for them it is refused `NO_MEMORY` at once. Room for [`HELD_FLOOR`]
+//!   held requests is kept from the start, so that a fault's request has its place without asking; past that, one that finds no place is granted its page over
+//!   the budget, or, when there are no blocks to grant it, refused `NO_MEMORY`. Writing back, taking grants back and letting a file go allocate nothing of this module's.
 
 use crate::cache::{Back, Cache, OpError, Pages, PAGE};
-use crate::{Fs, NodeId, Reservation, MAX_RUN_PAGES};
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
-use alloc::vec::Vec;
+use crate::{Error, Fs, FsError, NodeId, Reservation, MAX_RUN_PAGES};
+use core::ops::Bound;
+use falloc::{FDeque, FMap, FVec, NoMemory};
 use fsfmt::Device;
+
+/// The held requests whose room is kept from the start.
+pub const HELD_FLOOR: usize = 256;
 
 /// The most records a `MakeRoom` looks at (one `dirty` query each) when it arrives.
 pub const ARRIVAL_SCAN: usize = 256;
@@ -44,6 +51,7 @@ pub mod status {
     pub const QUOTA: i32 = -15;
     pub const NO_SPACE: i32 = -19;
     pub const BUDGET: i32 = -20;
+    pub const NO_MEMORY: i32 = -5;
 }
 
 /// What became of a request.
@@ -68,6 +76,16 @@ pub enum Step {
     Idle,
 }
 
+/// Add `x` in the room made for it; it comes back if there is none.
+fn push<T>(v: &mut FVec<T>, x: T) -> Result<(), T> {
+    if v.len() == v.capacity() {
+        return Err(x);
+    }
+    // (into reserved room: it cannot be refused)
+    let _ = v.try_push(x);
+    Ok(())
+}
+
 /// One grant of at most 64 pages with its promise.
 struct Rec {
     /// A number no other record has had (`MakeRoom` names the records that were dirty when it arrived).
@@ -78,6 +96,21 @@ struct Rec {
     counted: u64,
     revoked: bool,
     promise: Option<Reservation>,
+}
+
+/// A file with records.
+#[derive(Default)]
+struct File {
+    recs: FVec<Rec>,
+    /// Its place in `order` (and in `spare`, if a record of it is not taken back).
+    stamp: u64,
+    /// The pass in which a step failed on it.
+    failed: u64,
+    /// The look (a request, or a look at a room) in which the idle-only revoke found it busy.
+    busy: u64,
+    /// The round of `promise` that looked at it, and the call of `promise` in which its write failed.
+    tried: u64,
+    failed_here: u64,
 }
 
 /// A fault's request kept until the writeback ends.
@@ -118,7 +151,7 @@ pub struct RoomDone {
 }
 
 /// A `MakeRoom` request waiting in the queue.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct RoomReq {
     tag: u64,
     node: NodeId,
@@ -126,8 +159,8 @@ struct RoomReq {
     offset: Option<u64>,
     length: u64,
     why: Why,
-    /// The records that were dirty when the request arrived (their ids): it waits until none of them is left.
-    pending: BTreeSet<u64>,
+    /// The records that were dirty when the request arrived (their ids, in order): it waits until none of them is left.
+    pending: FVec<u64>,
     /// `written_bytes` when it arrived.
     written_from: u64,
     /// It parked because a busy file held the room (T394, the pull rule): when it is looked at again its `pending` is recomputed (the dirty records **then**: the busy call has stored under its grant since).
@@ -135,7 +168,7 @@ struct RoomReq {
 }
 
 /// What waits in the queue: a fault's request, held while a writeback is under way, or a writer's `MakeRoom`. One queue, served in the order they came.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum Held {
     Fault(FaultHeld),
     Room(RoomReq),
@@ -160,14 +193,13 @@ pub struct Grants {
     budget: u64,
     /// The pages that may be dirty now: the sum of the records' `counted`.
     total: u64,
-    files: BTreeMap<NodeId, Vec<Rec>>,
-    /// Files with records, oldest grant first (a stamp each).
-    order: BTreeMap<u64, NodeId>,
-    stamps: BTreeMap<NodeId, u64>,
+    files: FMap<NodeId, File>,
+    /// Files with records, oldest grant first (a stamp each). Its room, and `spare`'s, is for every file in `files`.
+    order: FMap<u64, NodeId>,
     /// Files with a record not yet taken back, oldest grant first: the spare grants.
-    spare: BTreeMap<u64, NodeId>,
+    spare: FMap<u64, NodeId>,
     stamp: u64,
-    held: VecDeque<Held>,
+    held: FDeque<Held>,
     /// A writeback pass is under way: a fault's request over the limit is held.
     writing: bool,
     /// `serve_held` is running a held request again: a request that finds the limit reached does not start a writeback of its own then (the pass it waited for has ended).
@@ -180,10 +212,13 @@ pub struct Grants {
     /// **Busy** (T394, the pull rule): an idle-only revoke of a spare record answered busy in the request being served (a stream-write call of that file has asked for leave and not returned: its grants are not taken back from
     /// under it). A shortage that is left is then the budget's, not a full volume: a call is refused `BUDGET`, a fault is held, a `MakeRoom` waits for the kernel's "look again" notice.
     busy: bool,
-    /// What the room at the front of the queue is to be set to when `serve_room` leaves it parked: its new `pending` (a rescan was done) and whether it parked for a busy file (it will rescan next).
-    room_next: Option<(BTreeSet<u64>, bool)>,
-    /// The files found busy to the idle-only revoke in this request (or this look at a room): not asked again before the next one.
-    busy_files: BTreeSet<u64>,
+    /// The count of looks (requests, looks at a room), of passes, of rounds of `promise` and of its calls: what the marks of [`File`] are compared with.
+    look: u64,
+    pass: u64,
+    round: u64,
+    call: u64,
+    /// An allocation was refused in the request being served: what it is refused with, and nothing more is tried for it.
+    short: bool,
     /// The pages `[first, first + asked)` of the request being granted: a record of the writer's own file that meets them is not written for room (its writer is about to store there).
     window: (u64, u64),
     /// How many records the promises of one request write in all (`PROMISE_WRITES`; a test sets it lower).
@@ -204,32 +239,35 @@ pub struct Grants {
     written_bytes: u64,
     /// The last writeback that failed in this pass (what a `MakeRoom` waiting for a record that cannot be written ends with).
     last_failure: Option<OpError>,
-    /// `MakeRoom` requests that are finished and not yet taken ([`Grants::take_done`]).
-    done: Vec<RoomDone>,
-    /// Files a step failed on in this pass.
-    failed: BTreeSet<NodeId>,
+    /// `MakeRoom` requests that are finished and not yet taken ([`Grants::next_done`]). It has room for every one waiting.
+    done: FDeque<RoomDone>,
     stats: GrantStats,
 }
 
 impl Grants {
     /// A server with a dirty budget of `budget_pages` pages (at least one run).
     pub fn new(budget_pages: u64) -> Grants {
+        let mut held = FDeque::new();
+        // (with no memory now, a fault that needs a place asks for it then)
+        let _ = held.try_reserve(HELD_FLOOR);
         Grants {
             budget: budget_pages.max(MAX_RUN_PAGES),
             total: 0,
-            files: BTreeMap::new(),
-            order: BTreeMap::new(),
-            stamps: BTreeMap::new(),
-            spare: BTreeMap::new(),
+            files: FMap::new(),
+            order: FMap::new(),
+            spare: FMap::new(),
             stamp: 0,
-            held: VecDeque::new(),
+            held,
             writing: false,
             serving: false,
             keep: None,
             by_fault: false,
             busy: false,
-            room_next: None,
-            busy_files: BTreeSet::new(),
+            look: 1,
+            pass: 1,
+            round: 0,
+            call: 0,
+            short: false,
             window: (0, 0),
             promise_writes: PROMISE_WRITES,
             req_writes: 0,
@@ -240,8 +278,7 @@ impl Grants {
             next_id: 0,
             written_bytes: 0,
             last_failure: None,
-            done: Vec::new(),
-            failed: BTreeSet::new(),
+            done: FDeque::new(),
             stats: GrantStats::default(),
         }
     }
@@ -267,9 +304,12 @@ impl Grants {
     pub fn is_dirty(&self, node: NodeId) -> bool {
         self.files.contains_key(&node)
     }
-    /// The files a writeback is to visit, oldest grant first.
-    pub fn files(&self) -> Vec<NodeId> {
-        self.order.values().copied().collect()
+    /// The files a writeback is to visit, oldest grant first: the one after `after` (a stamp this answered before), with its stamp.
+    pub fn next_file(&self, after: u64) -> Option<(u64, NodeId)> {
+        self.order
+            .range_from(Bound::Excluded(&after))
+            .next()
+            .map(|(&st, &n)| (st, n))
     }
     /// The requests held.
     pub fn held(&self) -> usize {
@@ -286,14 +326,11 @@ impl Grants {
             .count()
     }
     /// The first page of each fault's request held, with its file.
-    pub fn held_pages(&self) -> Vec<(NodeId, u64)> {
-        self.held
-            .iter()
-            .filter_map(|h| match h {
-                Held::Fault(h) => Some((h.node, h.offset / PAGE)),
-                Held::Room(_) => None,
-            })
-            .collect()
+    pub fn held_pages(&self) -> impl Iterator<Item = (NodeId, u64)> + '_ {
+        self.held.iter().filter_map(|h| match h {
+            Held::Fault(h) => Some((h.node, h.offset / PAGE)),
+            Held::Room(_) => None,
+        })
     }
     /// Is a writeback pass under way?
     pub fn writing(&self) -> bool {
@@ -319,33 +356,38 @@ impl Grants {
                 .any(|h| matches!(h, Held::Room(r) if !r.pending.is_empty()))
     }
 
+    /// Move `node` to the newest end of the line (into the room its old place left: nothing is asked for).
     fn touch(&mut self, node: NodeId) {
-        if let Some(old) = self.stamps.remove(&node) {
-            self.order.remove(&old);
-            self.spare.remove(&old);
-        }
+        let Some(f) = self.files.get_mut(&node) else {
+            return;
+        };
+        self.order.remove(&f.stamp);
+        self.spare.remove(&f.stamp);
         self.stamp += 1;
-        self.stamps.insert(node, self.stamp);
-        self.order.insert(self.stamp, node);
-        if self
-            .files
-            .get(&node)
-            .is_some_and(|r| r.iter().any(|r| !r.revoked))
-        {
-            self.spare.insert(self.stamp, node);
+        f.stamp = self.stamp;
+        let _ = self.order.insert_reserved(f.stamp, node);
+        if f.recs.iter().any(|r| !r.revoked) {
+            let _ = self.spare.insert_reserved(f.stamp, node);
         }
     }
 
-    fn untouch(&mut self, node: NodeId) {
-        if let Some(old) = self.stamps.remove(&node) {
-            self.order.remove(&old);
-            self.spare.remove(&old);
+    /// `node` has no records any more, or none to be kept: it leaves the lists.
+    fn drop_file(&mut self, node: NodeId) -> Option<File> {
+        let f = self.files.remove(&node)?;
+        self.order.remove(&f.stamp);
+        self.spare.remove(&f.stamp);
+        Some(f)
+    }
+
+    fn drop_if_empty(&mut self, node: NodeId) {
+        if self.files.get(&node).is_some_and(|f| f.recs.is_empty()) {
+            self.drop_file(node);
         }
     }
 
     /// Begin a pass of the writeback: what failed in the last one is tried again.
     pub fn begin_pass(&mut self) {
-        self.failed.clear();
+        self.pass += 1;
         self.write_wanted = false;
         // (what failed in the last pass is not the reason of this one's)
         self.last_failure = None;
@@ -361,19 +403,21 @@ impl Grants {
         mut done: impl FnMut(&Grants, &Fs<D>) -> bool,
     ) -> u32 {
         self.took = 0;
-        // (the files that were busy stay in the list of spares and are not looked at again by this call)
-        let mut kept: BTreeSet<u64> = BTreeSet::new();
+        // (the files that were busy stay in the list of spares, marked, and are not looked at again by this request)
         while !done(self, fs) {
-            let keep = self.keep;
-            let Some((&st, &node)) = self.spare.iter().find(|(st, n)| {
-                Some(**n) != keep && !kept.contains(*st) && !self.busy_files.contains(*n)
-            }) else {
+            let (keep, look, files) = (self.keep, self.look, &self.files);
+            let Some((&st, &node)) = self
+                .spare
+                .iter()
+                .find(|(_, n)| Some(**n) != keep && files.get(n).is_none_or(|f| f.busy != look))
+            else {
                 break;
             };
-            let Some(recs) = self.files.get_mut(&node) else {
+            let Some(file) = self.files.get_mut(&node) else {
                 self.spare.remove(&st);
                 continue;
             };
+            let recs = &mut file.recs;
             let mut i = 0;
             let mut busy_here = false;
             let mut took_here = false;
@@ -402,10 +446,11 @@ impl Grants {
                 recs[i].revoked = true;
                 if back >= pages {
                     // (nothing of it was spent: the record and its promise go)
-                    let r = recs.remove(i);
-                    self.total -= r.counted;
-                    if let Some(pr) = r.promise {
-                        let _ = fs.release_promise(pr);
+                    if let Some(r) = recs.remove(i) {
+                        self.total -= r.counted;
+                        if let Some(pr) = r.promise {
+                            let _ = fs.release_promise(pr);
+                        }
                     }
                     continue;
                 }
@@ -425,14 +470,11 @@ impl Grants {
             if busy_here {
                 self.busy = true;
                 // (found busy once in this request: not asked again by a later round of it; an economy, not pinned by a test)
-                self.busy_files.insert(node);
+                file.busy = self.look;
             }
-            if recs.is_empty() {
-                self.files.remove(&node);
-                self.untouch(node);
-            } else if busy_here {
-                kept.insert(st);
-            } else {
+            if file.recs.is_empty() {
+                self.drop_file(node);
+            } else if !busy_here {
                 self.spare.remove(&st);
             }
         }
@@ -451,7 +493,7 @@ impl Grants {
             return false;
         };
         let window = self.window;
-        let Some(recs) = self.files.get_mut(&node) else {
+        let Some(recs) = self.files.get_mut(&node).map(|f| &mut f.recs) else {
             return false;
         };
         let mut took = false;
@@ -479,10 +521,11 @@ impl Grants {
             let clean =
                 back >= pages || p.dirty(node, first, pages).is_ok_and(|l| l.runs.is_empty());
             if clean {
-                let r = recs.remove(i);
-                self.total -= r.counted.min(self.total);
-                if let Some(pr) = r.promise {
-                    let _ = fs.release_promise(pr);
+                if let Some(r) = recs.remove(i) {
+                    self.total -= r.counted.min(self.total);
+                    if let Some(pr) = r.promise {
+                        let _ = fs.release_promise(pr);
+                    }
                 }
                 continue;
             }
@@ -497,11 +540,19 @@ impl Grants {
         if took {
             self.stats.revoked_files += 1;
         }
-        if recs.is_empty() {
-            self.files.remove(&node);
-            self.untouch(node);
-        }
+        self.drop_if_empty(node);
         took
+    }
+
+    /// `Fs::reserve_pages`, noting a refusal for memory: it is not a full volume, and no room is to be made for it.
+    fn reserve<D: Device>(&mut self, fs: &mut Fs<D>, pages: u64) -> Option<Reservation> {
+        match fs.reserve_pages(pages) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                self.short |= e == FsError::Fs(Error::NoMemory);
+                None
+            }
+        }
     }
 
     /// Promise blocks for `pages` pages (at most 64), taking spare grants back and committing once if short. `commit` says whether a commit was made already for this request.
@@ -517,8 +568,11 @@ impl Grants {
         own_only: bool,
     ) -> Option<Reservation> {
         loop {
-            if let Ok(r) = fs.reserve_pages(pages) {
+            if let Some(r) = self.reserve(fs, pages) {
                 return Some(r);
+            }
+            if self.short {
+                return None;
             }
             if own_only || !self.spare.values().any(|n| Some(*n) != self.keep) {
                 break;
@@ -540,7 +594,7 @@ impl Grants {
                     return None;
                 }
             }
-            if let Ok(r) = fs.reserve_pages(pages) {
+            if let Some(r) = self.reserve(fs, pages) {
                 return Some(r);
             }
         }
@@ -549,22 +603,31 @@ impl Grants {
         // (two rounds: first the records that do not meet the pages the request is for; then, as the last resort before `NO_SPACE`, the requesting file's own records that do too, since the rest of what they
         // hold is a grant the writer can ask for again: a shortage is `NO_SPACE` only when it would remain with every promise given back. **A file whose write failed is not tried again in the request**, in
         // either round, and a failed write does not count against the bound: a failing disk is the pass's to report, and ends a `MakeRoom` with its error)
-        let mut failed_here: BTreeSet<NodeId> = BTreeSet::new();
+        self.call += 1;
+        let call = self.call;
         for last_resort in [false, true] {
-            let mut tried = BTreeSet::new();
-            while let Some(node) = self.order.values().copied().find(|n| {
-                !tried.contains(n)
-                    && !failed_here.contains(n)
-                    && (!own_only || Some(*n) == self.keep)
-            }) {
+            self.round += 1;
+            let round = self.round;
+            loop {
+                let (keep, files) = (self.keep, &self.files);
+                let Some(node) = self.order.values().copied().find(|n| {
+                    files
+                        .get(n)
+                        .is_some_and(|f| f.tried != round && f.failed_here != call)
+                        && (!own_only || Some(*n) == keep)
+                }) else {
+                    break;
+                };
                 // (a file is looked at again after a record of it was written: its other records are the room too, and a request on a nearly full volume is met by records of a few pages each, which cost the volume
                 // nearly what a run does; the file is tried for good when it has no record to write, or the write failed)
-                tried.insert(node);
+                if let Some(f) = self.files.get_mut(&node) {
+                    f.tried = round;
+                }
                 // (T394: only a record with a dirty page is written, never a spare or one a writer was granted and has stored nothing under: the first record of the file is not taken as it comes)
                 let own = Some(node) == self.keep;
                 let window = self.window;
-                let at = self.files.get(&node).and_then(|recs| {
-                    recs.iter().position(|r| {
+                let at = self.files.get(&node).and_then(|f| {
+                    f.recs.iter().position(|r| {
                         // (the requesting file's own record is written too, if it has a dirty page and does not meet the pages the request is for: its writer is about to store there, and the
                         // record's writeback would take the unstored rest of it back; a record of the pages it has passed, or of the speculation beyond, is room)
                         let meets = !last_resort
@@ -585,17 +648,22 @@ impl Grants {
                     self.more_to_write = true;
                     break;
                 }
-                if let Some(recs) = self.files.get_mut(&node) {
-                    recs.swap(0, i);
+                if let Some(f) = self.files.get_mut(&node) {
+                    f.recs.swap(0, i);
                 }
                 if let Step::Done(..) = self.write_record(p, cache, fs, node, wall) {
                     self.req_writes += 1;
-                    if let Ok(r) = fs.reserve_pages(pages) {
+                    if let Some(r) = self.reserve(fs, pages) {
                         return Some(r);
                     }
-                    tried.remove(&node);
-                } else {
-                    failed_here.insert(node);
+                    if let Some(f) = self.files.get_mut(&node) {
+                        f.tried = 0;
+                    }
+                } else if let Some(f) = self.files.get_mut(&node) {
+                    f.failed_here = call;
+                }
+                if self.short {
+                    return None;
                 }
             }
         }
@@ -603,7 +671,7 @@ impl Grants {
             *committed = true;
             self.stats.commits += 1;
             if fs.commit().is_ok() {
-                if let Ok(r) = fs.reserve_pages(pages) {
+                if let Some(r) = self.reserve(fs, pages) {
                     return Some(r);
                 }
             }
@@ -627,7 +695,8 @@ impl Grants {
     ) -> Answer {
         self.stats.requests += 1;
         self.busy = false;
-        self.busy_files.clear();
+        self.look += 1;
+        self.short = false;
         self.keep = Some(node);
         self.by_fault = fault;
         let answer = self.request_for(p, cache, fs, wall, node, offset, length, fault);
@@ -663,19 +732,20 @@ impl Grants {
         let mut room = limit.saturating_sub(self.total);
         if room == 0 {
             if fault {
-                if self.writing && !held_here {
-                    self.held.push_back(Held::Fault(FaultHeld {
+                if self.writing
+                    && !held_here
+                    && self.hold(FaultHeld {
                         node,
                         offset,
                         length,
-                    }));
-                    self.stats.held += 1;
+                    })
+                {
                     return Answer::Held;
                 }
                 if held_here {
                     return Answer::Held;
                 }
-                // (no writeback is under way to wait for: a fault is never refused for the budget)
+                // (no writeback is under way to wait for, or no place to wait in: a fault is never refused for the budget)
                 room = 1;
                 self.stats.over_budget_for_a_fault += 1;
             } else {
@@ -686,37 +756,39 @@ impl Grants {
         self.grant(p, cache, fs, wall, node, first, asked, want)
     }
 
-    /// The pages of `first..first + asked` that a held fault waits on, as `(start, end)` ranges in order (a refusal of them would end the fault, which is never refused for the budget).
-    fn held_ranges(&self, node: NodeId, first: u64, asked: u64) -> Vec<(u64, u64)> {
-        let end = first + asked;
-        let mut out: Vec<(u64, u64)> = self
-            .held
-            .iter()
-            .filter_map(|h| match h {
-                Held::Fault(h) => Some(h),
-                Held::Room(_) => None,
-            })
-            .filter(|h| h.node == node)
-            .map(|h| {
-                (
-                    h.offset / PAGE,
-                    (h.offset + h.length)
+    /// Keep a fault's request. `false`: there is no place for it.
+    fn hold(&mut self, h: FaultHeld) -> bool {
+        let kept = self.held.try_push_back(Held::Fault(h)).is_ok();
+        self.stats.held += u64::from(kept);
+        kept
+    }
+
+    /// The first run of pages at or after `from`, below `end`, that held faults of `node` wait on (a refusal of them would end the fault, which is
+    /// never refused for the budget). Found by looking again, so that nothing is collected.
+    fn next_held_range(&self, node: NodeId, from: u64, end: u64) -> Option<(u64, u64)> {
+        let ranges = || {
+            self.held.iter().filter_map(move |h| match h {
+                Held::Fault(h) if h.node == node => {
+                    let a = (h.offset / PAGE).max(from);
+                    let b = (h.offset + h.length)
                         .div_ceil(PAGE)
-                        .max(h.offset / PAGE + 1),
-                )
+                        .max(h.offset / PAGE + 1)
+                        .min(end);
+                    (a < b).then_some((a, b))
+                }
+                _ => None,
             })
-            .filter(|&(a, b)| a < end && b > first)
-            .map(|(a, b)| (a.max(first), b.min(end)))
-            .collect();
-        out.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::new();
-        for (a, b) in out {
-            match merged.last_mut() {
-                Some(l) if a <= l.1 => l.1 = l.1.max(b),
-                _ => merged.push((a, b)),
-            }
+        };
+        let (start, mut stop) = ranges().min()?;
+        // (each turn takes in at least one more range, or ends)
+        while let Some(b) = ranges()
+            .filter(|&(a, b)| a <= stop && b > stop)
+            .map(|(_, b)| b)
+            .max()
+        {
+            stop = b;
         }
-        merged
+        Some((start, stop))
     }
 
     /// A call over the limit is refused at once with `BUDGET`, except for the pages a held fault waits on: those are granted (the grant satisfies the fault, and a refusal of the range would end it
@@ -738,7 +810,7 @@ impl Grants {
         let mut refused = false;
         let mut last = status::BUDGET;
         let mut granted = 0;
-        for (a, b) in self.held_ranges(node, first, asked) {
+        while let Some((a, b)) = self.next_held_range(node, at, end) {
             if at < a {
                 self.stats.refused_budget += 1;
                 refused = true;
@@ -795,8 +867,9 @@ impl Grants {
         count: u64,
     ) -> Result<(), i32> {
         loop {
-            let Some(i) = self.files.get(&node).and_then(|recs| {
-                recs.iter()
+            let Some(i) = self.files.get(&node).and_then(|f| {
+                f.recs
+                    .iter()
                     .position(|r| r.revoked && r.first < first + count && first < r.first + r.pages)
             }) else {
                 return Ok(());
@@ -805,6 +878,7 @@ impl Grants {
                 // (the kernel's own refusal passes through; the file system's, a full volume or a device that failed, is NO_SPACE: the kernel has no status for the device, and the writer is refused its grant either way)
                 return Err(match e {
                     OpError::Pager(error) => error.0,
+                    OpError::Fs(FsError::Fs(Error::NoMemory)) => status::NO_MEMORY,
                     OpError::Fs(_) => status::NO_SPACE,
                 });
             }
@@ -826,17 +900,17 @@ impl Grants {
         committed: &mut bool,
         heavy_failed: &mut bool,
     ) -> Option<Reservation> {
-        fn largest<D: Device>(fs: &mut Fs<D>, c: u64) -> Option<Reservation> {
+        fn largest<D: Device>(g: &mut Grants, fs: &mut Fs<D>, c: u64) -> Option<Reservation> {
             let mut n = c;
-            while n >= 1 {
-                if let Ok(r) = fs.reserve_pages(n) {
+            while n >= 1 && !g.short {
+                if let Some(r) = g.reserve(fs, n) {
                     return Some(r);
                 }
                 n /= 2;
             }
             None
         }
-        let best = largest(fs, c);
+        let best = largest(self, fs, c);
         if best.as_ref().is_some_and(|r| r.pages() >= c) || *heavy_failed {
             return best;
         }
@@ -850,7 +924,7 @@ impl Grants {
             if let Some(r) = self.promise(p, cache, fs, wall, c, committed, true) {
                 return Some(r);
             }
-            return largest(fs, c);
+            return largest(self, fs, c);
         }
         if let Some(r) = best {
             let _ = fs.release_promise(r);
@@ -859,7 +933,7 @@ impl Grants {
             return Some(r);
         }
         *heavy_failed = true;
-        largest(fs, c)
+        largest(self, fs, c)
     }
 
     /// Promise blocks for `want` pages from `first` in records of at most 64, and grant them.
@@ -886,14 +960,19 @@ impl Grants {
         }
         let mut committed = false;
         let mut heavy_failed = false;
-        let mut made: Vec<(u64, u64, Reservation)> = Vec::new();
+        let mut made: FVec<(u64, u64, Reservation)> = FVec::new();
         let mut got = 0;
         while got < want {
+            // (the place of the promise in the list first: a promise made has somewhere to be)
+            if made.try_reserve(1).is_err() {
+                self.short = true;
+                break;
+            }
             let c = (want - got).min(MAX_RUN_PAGES);
             // (the pages asked for are made room for, by taking spares back and writing back; the pages beyond them are speculation and are granted only if a plain promise fits)
             let need = asked.saturating_sub(got).min(c);
             let r = if need == 0 {
-                fs.reserve_pages(c).ok()
+                self.reserve(fs, c)
             } else {
                 self.reserve_for(
                     p,
@@ -908,10 +987,17 @@ impl Grants {
             };
             let Some(r) = r else { break };
             let n = r.pages();
-            made.push((first + got, n, r));
+            // (into the room made above)
+            if let Err((_, _, r)) = push(&mut made, (first + got, n, r)) {
+                let _ = fs.release_promise(r);
+                break;
+            }
             got += n;
         }
         if made.is_empty() {
+            if self.short {
+                return self.refuse_for_memory(p, node, first, asked);
+            }
             // (the shortage is a busy file's grants, which an idle-only revoke does not take back: not a full volume. A stream write is refused for the budget and asks `MakeRoom`, which waits for it; a fault, which
             // cannot wait here, is refused as it was)
             if self.busy || self.more_to_write {
@@ -924,13 +1010,14 @@ impl Grants {
                         // (held for a record the request had no more writes for: a pass is wanted now, not when the commit tick comes, which under `LAZY_WRITEBACK` is never)
                         self.write_wanted = true;
                     }
-                    if !held_here {
-                        self.held.push_back(Held::Fault(FaultHeld {
+                    if !held_here
+                        && !self.hold(FaultHeld {
                             node,
                             offset: first * PAGE,
                             length: asked.min(MAX_GRANT_PAGES) * PAGE,
-                        }));
-                        self.stats.held += 1;
+                        })
+                    {
+                        return self.refuse_for_memory(p, node, first, asked);
                     }
 
                     return Answer::Held;
@@ -943,6 +1030,16 @@ impl Grants {
             p.fail_grant(node, first, asked.min(MAX_GRANT_PAGES), status::NO_SPACE);
             return Answer::Refused(status::NO_SPACE);
         }
+        // (the room of the records, before the kernel is told of the grant)
+        let fresh = match self.room_for(node, made.len()) {
+            Ok(f) => f,
+            Err(NoMemory) => {
+                for (_, _, r) in made {
+                    let _ = fs.release_promise(r);
+                }
+                return self.refuse_for_memory(p, node, first, asked);
+            }
+        };
         let bytes = match p.grant(node, first, got) {
             Ok(b) => b,
             Err(e) => {
@@ -968,7 +1065,12 @@ impl Grants {
             return Answer::Refused(status::NO_SPACE);
         }
         let mut left = granted;
-        let recs = self.files.entry(node).or_default();
+        if let Some(file) = fresh {
+            let _ = self.files.insert_reserved(node, file);
+        }
+        let Some(recs) = self.files.get_mut(&node).map(|f| &mut f.recs) else {
+            return Answer::Refused(status::NO_MEMORY);
+        };
         for (at, n, r) in made {
             if left == 0 {
                 let _ = fs.release_promise(r);
@@ -978,14 +1080,16 @@ impl Grants {
             left -= used;
             self.total += used;
             self.next_id += 1;
-            recs.push(Rec {
+            let rec = Rec {
                 id: self.next_id,
                 first: at,
                 pages: used,
                 counted: used,
                 revoked: false,
                 promise: Some(r),
-            });
+            };
+            // (into the room made above)
+            let _ = push(recs, rec);
         }
         self.stats.granted_pages += granted;
         // (a fault that waited on a page the grant covers is satisfied by it)
@@ -997,6 +1101,33 @@ impl Grants {
         });
         self.touch(node);
         Answer::Granted(granted)
+    }
+
+    fn refuse_for_memory<P: Pages>(
+        &mut self,
+        p: &mut P,
+        node: NodeId,
+        first: u64,
+        asked: u64,
+    ) -> Answer {
+        p.fail_grant(node, first, asked.min(MAX_GRANT_PAGES), status::NO_MEMORY);
+        Answer::Refused(status::NO_MEMORY)
+    }
+
+    /// The room for `n` more records of `node`; a file new to the lists is answered, made and not yet listed.
+    fn room_for(&mut self, node: NodeId, n: usize) -> Result<Option<File>, NoMemory> {
+        if let Some(f) = self.files.get_mut(&node) {
+            f.recs.try_reserve(n)?;
+            return Ok(None);
+        }
+        let files = self.files.len() + 1;
+        self.files.reserve(1)?;
+        self.order.fit_for(files)?;
+        self.spare.fit_for(files)?;
+        Ok(Some(File {
+            recs: FVec::try_with_capacity(n)?,
+            ..File::default()
+        }))
     }
 
     /// Serve the queue again in the order it came, after a step (the room a writeback made) or at the end of a pass (when nothing is waited for any more). Stops at the first still waiting.
@@ -1019,14 +1150,19 @@ impl Grants {
         wall: u64,
         idle: bool,
     ) {
-        while let Some(h) = self.held.front().cloned() {
+        while let Some(front) = self.held.front() {
+            if matches!(front, Held::Fault(_))
+                && self.total >= self.budget.saturating_mul(2)
+                && self.writing
+            {
+                break;
+            }
+            // (taken out while it is served, and put back into the place it left if it goes on waiting)
+            let Some(h) = self.held.pop_front() else {
+                break;
+            };
             match h {
                 Held::Fault(h) => {
-                    let limit = self.budget.saturating_mul(2);
-                    if self.total >= limit && self.writing {
-                        break;
-                    }
-                    self.held.pop_front();
                     let kept = self.held.len();
                     self.serving = true;
                     let a = self.request(p, cache, fs, wall, h.node, h.offset, h.length, true);
@@ -1034,27 +1170,21 @@ impl Grants {
                     // (held again, for a busy file: it goes back to the front as it was, whatever the request pushed, and the queue waits for what frees it)
                     if a == Answer::Held {
                         self.held.truncate(kept);
-                        self.held.push_front(Held::Fault(h));
+                        let _ = self.held.try_push_front(Held::Fault(h));
                         break;
                     }
                 }
-                Held::Room(r) => match self.serve_room(p, cache, fs, wall, &r, idle) {
+                Held::Room(mut r) => match self.serve_room(p, cache, fs, wall, &mut r, idle) {
                     Some(result) => {
-                        self.held.pop_front();
                         let written = self.written_bytes.saturating_sub(r.written_from);
-                        self.done.push(RoomDone {
+                        // (its place was made when it was queued)
+                        let _ = self.done.try_push_back(RoomDone {
                             tag: r.tag,
                             result: result.map(|allowed| (allowed, written)),
                         });
                     }
                     None => {
-                        // (what the room is to be set to: a rescan that was made, and whether it parked for a busy file)
-                        if let Some((pending, rescan)) = self.room_next.take() {
-                            if let Some(Held::Room(front)) = self.held.front_mut() {
-                                front.pending = pending;
-                                front.rescan = rescan;
-                            }
-                        }
+                        let _ = self.held.try_push_front(Held::Room(r));
                         break;
                     }
                 },
@@ -1077,9 +1207,14 @@ impl Grants {
         node: NodeId,
         (offset, length): (Option<u64>, u64),
         why: Why,
-    ) {
-        let pending = self.dirty_ids(p);
-        self.held.push_back(Held::Room(RoomReq {
+    ) -> Result<(), RoomError> {
+        // (its place in the queue, the names it waits for and the place of its answer, before it is queued: with none of that it is refused now)
+        let no_memory = |_| RoomError::Status(status::NO_MEMORY);
+        let answers = self.rooms() + 1;
+        self.done.try_reserve(answers).map_err(no_memory)?;
+        self.held.try_reserve(1).map_err(no_memory)?;
+        let pending = self.dirty_ids(p).map_err(no_memory)?;
+        let _ = self.held.try_push_back(Held::Room(RoomReq {
             tag,
             node,
             offset,
@@ -1090,19 +1225,20 @@ impl Grants {
             rescan: false,
         }));
         self.serve_queue(p, cache, fs, wall, false);
+        Ok(())
     }
 
     /// The ids of the records that have a dirty page now, **bounded**, as a `MakeRoom` names them at its arrival (and again, whenever a room that parked for a busy file is looked at: at every look while a file is busy, not only after it went idle).
-    fn dirty_ids<P: Pages>(&self, p: &mut P) -> BTreeSet<u64> {
-        let mut pending = BTreeSet::new();
+    fn dirty_ids<P: Pages>(&self, p: &mut P) -> Result<FVec<u64>, NoMemory> {
+        let mut pending = FVec::new();
         // (**bounded**: at most `ARRIVAL_SCAN` records are looked at, the oldest files' first, the order the pass writes them in; a record beyond them is not waited for: its room is made by the pass in due
         // course, and the answer stays right, for it says only what was allowed)
         let mut looked = 0usize;
         'scan: for n in self.order.values() {
-            let Some(recs) = self.files.get(n) else {
+            let Some(f) = self.files.get(n) else {
                 continue;
             };
-            for r in recs {
+            for r in &f.recs {
                 if looked >= ARRIVAL_SCAN {
                     break 'scan;
                 }
@@ -1111,11 +1247,12 @@ impl Grants {
                 if p.dirty(*n, r.first, r.pages)
                     .is_ok_and(|l| !l.runs.is_empty())
                 {
-                    pending.insert(r.id);
+                    pending.try_push(r.id).map_err(|_| NoMemory)?;
                 }
             }
         }
-        pending
+        pending.sort_unstable();
+        Ok(pending)
     }
 
     /// The error of the last writeback step that failed in this pass, if any.
@@ -1123,9 +1260,21 @@ impl Grants {
         self.last_failure
     }
 
-    /// The `MakeRoom` requests that are finished, in the order they finished.
-    pub fn take_done(&mut self) -> Vec<RoomDone> {
-        core::mem::take(&mut self.done)
+    /// The next `MakeRoom` request that is finished, in the order they finished.
+    pub fn next_done(&mut self) -> Option<RoomDone> {
+        self.done.pop_front()
+    }
+
+    /// The finished `MakeRoom` tagged `tag`, taken out of the answers if it is among them.
+    pub fn done_for(&mut self, tag: u64) -> Option<RoomDone> {
+        let mut mine = None;
+        self.done.retain(|d| {
+            if d.tag == tag {
+                mine = Some(*d);
+            }
+            d.tag != tag
+        });
+        mine
     }
 
     /// Is a record of `r.pending` still there (not written back, not given up)? With `dirty_only`, one that has no dirty page any more (it was cleaned some other way) does not count.
@@ -1133,9 +1282,9 @@ impl Grants {
         if r.pending.is_empty() {
             return false;
         }
-        for (n, recs) in &self.files {
-            for x in recs {
-                if r.pending.contains(&x.id)
+        for (n, f) in self.files.iter() {
+            for x in &f.recs {
+                if r.pending.binary_search(&x.id).is_ok()
                     && (!dirty_only
                         || p.dirty(*n, x.first, x.pages)
                             .map_or(true, |l| !l.runs.is_empty()))
@@ -1154,21 +1303,21 @@ impl Grants {
         cache: &mut Cache,
         fs: &mut Fs<D>,
         wall: u64,
-        r: &RoomReq,
+        r: &mut RoomReq,
         idle: bool,
     ) -> Option<Result<u64, RoomError>> {
-        self.room_next = None;
-        let mut again = r.clone();
         if r.rescan {
-            again.pending = self.dirty_ids(p);
-            again.rescan = false;
-            self.room_next = Some((again.pending.clone(), false));
+            match self.dirty_ids(p) {
+                Ok(ids) => r.pending = ids,
+                Err(NoMemory) => return Some(Err(RoomError::Status(status::NO_MEMORY))),
+            }
+            r.rescan = false;
         }
-        let r = &again;
         let dirty_left = self.pending_left(p, r, idle);
         let left = dirty_left;
         self.busy = false;
-        self.busy_files.clear();
+        self.look += 1;
+        self.short = false;
         let (start, length) = match r.offset {
             Some(o) => (o, r.length),
             // (the end as it is now; a kernel that cannot say refuses the request, and nothing is granted at page 0)
@@ -1234,11 +1383,7 @@ impl Grants {
         self.keep = None;
         // (parked for a busy file: when it is looked at again, after the notice, the records that are dirty then are what it waits for)
         if out.is_none() && self.busy {
-            let pending = self
-                .room_next
-                .take()
-                .map_or_else(|| r.pending.clone(), |(p, _)| p);
-            self.room_next = Some((pending, true));
+            r.rescan = true;
         }
         out
     }
@@ -1260,77 +1405,66 @@ impl Grants {
         // (only a record with a dirty page is written by a pass: a grant nothing has been stored under is a spare, which is taken back when room is needed (`take_spares`), and writing it
         // would take the grant away from the writer that has just been given it, before it has stored a page: it would ask again, be granted again, and the two would go on for ever)
         let mut pick = None;
-        let mut reap: Vec<(NodeId, usize)> = Vec::new();
-        for node in self.order.values().copied() {
-            if self.failed.contains(&node) {
-                continue;
-            }
-            let Some(recs) = self.files.get(&node) else {
+        let mut after = 0;
+        while let Some((st, node)) = self.next_file(after) {
+            after = st;
+            let pass = self.pass;
+            let Some(recs) = self
+                .files
+                .get_mut(&node)
+                .filter(|f| f.failed != pass)
+                .map(|f| &mut f.recs)
+            else {
                 continue;
             };
-            let mut at = None;
-            for (i, r) in recs.iter().enumerate() {
+            let mut i = 0;
+            while i < recs.len() {
+                let (first, pages) = (recs[i].first, recs[i].pages);
                 // (an error is not a clean record: the kernel call can fail for more than a VMO that is gone (a refused query), and a record whose state is not known is neither written nor dropped)
-                let Ok(l) = p.dirty(node, r.first, r.pages) else {
+                let Ok(l) = p.dirty(node, first, pages) else {
+                    i += 1;
                     continue;
                 };
                 if !l.runs.is_empty() {
-                    at = Some(i);
+                    pick = Some((node, i));
                     break;
                 }
-                if r.revoked {
-                    // (taken back and nothing of it dirty, however it came to be clean: nothing is left to write, and its promise and its count are given back)
-                    reap.push((node, i));
+                if !recs[i].revoked {
+                    i += 1;
+                    continue;
+                }
+                // (taken back and nothing of it dirty, however it came to be clean: nothing is left to write, and its promise and its count are given back)
+                if let Some(r) = recs.remove(i) {
+                    debug_assert!(
+                        r.counted <= self.total,
+                        "a record counts more than the total"
+                    );
+                    self.total -= r.counted.min(self.total);
+                    if let Some(pr) = r.promise {
+                        let _ = fs.release_promise(pr);
+                    }
                 }
             }
-            if let Some(i) = at {
-                pick = Some((node, i));
+            self.drop_if_empty(node);
+            if pick.is_some() {
                 break;
             }
         }
-        // (from the back, so that the indexes hold)
-        for (node, i) in reap.into_iter().rev() {
-            let Some(recs) = self.files.get_mut(&node) else {
-                continue;
-            };
-            if i >= recs.len() {
-                continue;
-            }
-            let r = recs.remove(i);
-            debug_assert!(
-                r.counted <= self.total,
-                "a record counts more than the total"
-            );
-            self.total -= r.counted.min(self.total);
-            if let Some(pr) = r.promise {
-                let _ = fs.release_promise(pr);
-            }
-            if recs.is_empty() {
-                self.files.remove(&node);
-                self.untouch(node);
-            }
-        }
-        // (a picked record's index is its place before the reaping: look it up again)
-        let pick = pick.and_then(|(node, _)| {
-            let recs = self.files.get(&node)?;
-            let i = recs.iter().position(|r| {
-                p.dirty(node, r.first, r.pages)
-                    .is_ok_and(|l| !l.runs.is_empty())
-            })?;
-            Some((node, i))
-        });
         let Some((node, i)) = pick else {
             self.writing = false;
             // (nothing is left to try in this pass: a `MakeRoom` that still waits for a record waits for one that cannot be written, and ends with the error)
             self.serve_queue(p, cache, fs, wall, true);
             return Step::Idle;
         };
-        if let Some(recs) = self.files.get_mut(&node) {
-            recs.swap(0, i);
+        if let Some(f) = self.files.get_mut(&node) {
+            f.recs.swap(0, i);
         }
         let r = self.write_record(p, cache, fs, node, wall);
         if let Step::Failed(..) = r {
-            self.failed.insert(node);
+            let pass = self.pass;
+            if let Some(f) = self.files.get_mut(&node) {
+                f.failed = pass;
+            }
             self.stats.steps_failed += 1;
         }
         self.serve_held(p, cache, fs, wall);
@@ -1359,15 +1493,11 @@ impl Grants {
         i: usize,
         wall: u64,
     ) -> Step {
-        let Some(recs) = self.files.get_mut(&node) else {
-            self.untouch(node);
+        let Some(recs) = self.files.get_mut(&node).map(|f| &mut f.recs) else {
             return Step::Idle;
         };
         let Some(rec) = recs.get_mut(i) else {
-            if recs.is_empty() {
-                self.files.remove(&node);
-                self.untouch(node);
-            }
+            self.drop_if_empty(node);
             return Step::Idle;
         };
         let (first, pages) = (rec.first, rec.pages);
@@ -1380,42 +1510,19 @@ impl Grants {
             rec.revoked = true;
         }
         let Some(promise) = rec.promise.take() else {
-            let r = recs.remove(i);
-            debug_assert!(
-                r.counted <= self.total,
-                "a record counts more than the total"
-            );
-            self.total -= r.counted.min(self.total);
-            if recs.is_empty() {
-                self.files.remove(&node);
-                self.untouch(node);
-            }
+            self.remove_record(node, i);
             return Step::Idle;
         };
         match cache.write_back(p, fs, node, (first, pages), promise, wall) {
             Ok((back, left)) => {
                 let _ = fs.release_promise(left);
-                let recs = self.files.get_mut(&node);
-                if let Some(recs) = recs {
-                    if i < recs.len() {
-                        let r = recs.remove(i);
-                        debug_assert!(
-                            r.counted <= self.total,
-                            "a record counts more than the total"
-                        );
-                        self.total -= r.counted.min(self.total);
-                    }
-                    if recs.is_empty() {
-                        self.files.remove(&node);
-                        self.untouch(node);
-                    }
-                }
+                self.remove_record(node, i);
                 self.stats.transactions += back.transactions;
                 self.written_bytes += back.bytes;
                 Step::Done(node, back)
             }
             Err((e, promise)) => {
-                if let Some(rec) = self.files.get_mut(&node).and_then(|r| r.get_mut(i)) {
+                if let Some(rec) = self.files.get_mut(&node).and_then(|f| f.recs.get_mut(i)) {
                     rec.promise = Some(promise);
                 }
                 // (the file goes to the back of the line: the others are written first)
@@ -1437,15 +1544,14 @@ impl Grants {
         serve: bool,
     ) -> Result<(), OpError> {
         let mut err = None;
-        let n = self.files.get(&node).map_or(0, |r| r.len());
+        let n = self.files.get(&node).map_or(0, |f| f.recs.len());
         for _ in 0..n {
             match self.write_record(p, cache, fs, node, wall) {
                 Step::Failed(_, e) => {
                     err.get_or_insert(e);
                     // (the failed record is first still: the next is tried by turning it to the back)
-                    if let Some(recs) = self.files.get_mut(&node) {
-                        let r = recs.remove(0);
-                        recs.push(r);
+                    if let Some(f) = self.files.get_mut(&node) {
+                        f.recs.rotate_left(1);
                     }
                 }
                 Step::Done(..) => {}
@@ -1502,10 +1608,22 @@ impl Grants {
         }
     }
 
+    /// The `i`th record of `node` goes, with its count.
+    fn remove_record(&mut self, node: NodeId, i: usize) {
+        if let Some(r) = self.files.get_mut(&node).and_then(|f| f.recs.remove(i)) {
+            debug_assert!(
+                r.counted <= self.total,
+                "a record counts more than the total"
+            );
+            self.total -= r.counted.min(self.total);
+        }
+        self.drop_if_empty(node);
+    }
+
     /// The file is gone (unlinked and closed): its records go, with their promises. The pages it holds are dropped with the VMO.
     pub fn forget<D: Device>(&mut self, fs: &mut Fs<D>, node: NodeId) {
-        if let Some(recs) = self.files.remove(&node) {
-            for r in recs {
+        if let Some(mut f) = self.drop_file(node) {
+            while let Some(r) = f.recs.pop() {
                 debug_assert!(
                     r.counted <= self.total,
                     "a record counts more than the total"
@@ -1516,23 +1634,19 @@ impl Grants {
                 }
             }
         }
-        self.untouch(node);
-        let mut gone = Vec::new();
+        let done = &mut self.done;
         self.held.retain(|h| match h {
             Held::Fault(h) => h.node != node,
             Held::Room(r) => {
                 if r.node == node {
-                    gone.push(r.tag);
+                    // (a request that waited for this file is answered, or the server's record of it and the client's call would wait for ever; the place of its answer was made when it was queued)
+                    let _ = done.try_push_back(RoomDone {
+                        tag: r.tag,
+                        result: Err(RoomError::Gone),
+                    });
                 }
                 r.node != node
             }
         });
-        // (a request that waited for this file is answered, or the server's record of it and the client's call would wait for ever)
-        for tag in gone {
-            self.done.push(RoomDone {
-                tag,
-                result: Err(RoomError::Gone),
-            });
-        }
     }
 }

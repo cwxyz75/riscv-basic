@@ -60,9 +60,6 @@ A crate a workspace manifest in the closure asks for directly carries `[direct: 
 A crate or a daemon that links alloc today, with the ticket that converts it. The list is the state of the tree when FA2 merged (after FA1 and FA3: `kcore` is not here
 because it left the closure, FA3; `kshared` is alloc-free). A row comes off in the change that converts its crate.
 
-- crate `doofs` — FA7
-- crate `fsfmt` — FA7
-- daemon `fsd` — FA7
 - daemon `netd` — FA13
 - daemon `netdrv` — FA13
 - daemon `dhcpc` — FA13
@@ -81,7 +78,7 @@ the word `or_abort` in its files (comments and strings left out). A daemon's cou
 | devd | 1 |
 | devmgr | 8 |
 | dhcpc | 0 |
-| fsd | 2 |
+| fsd | 3 |
 | init | 2 |
 | launcher | 0 |
 | memd | 0 |

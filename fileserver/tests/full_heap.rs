@@ -3,6 +3,7 @@
 
 mod common;
 use common::*;
+use fileserver::Transport;
 use proto::file::{op, status as st};
 
 #[global_allocator]
@@ -62,4 +63,18 @@ fn a_stat_of_a_missing_name_is_refused_with_a_full_heap() {
     let mut f = Fixture::new();
     let r = stat_on_a_full_heap(&mut f, "dir/nothing");
     assert_eq!(r.status, st::NOT_FOUND);
+}
+
+/// Neither the reply nor the buffer kept ahead can be had (the first answer took the buffer, and it could not be made again): the request is still answered, and the
+/// connection is kept.
+#[test]
+fn with_no_buffer_left_a_request_is_still_answered_and_the_connection_kept() {
+    let mut f = Fixture::new();
+    for n in 0..3 {
+        let r = stat_on_a_full_heap(&mut f, "file");
+        assert_eq!((r.txid, r.status), (7, 0), "stat {n}");
+        let r = stat_on_a_full_heap(&mut f, "dir/nothing");
+        assert_eq!((r.txid, r.status), (7, st::NOT_FOUND), "refusal {n}");
+    }
+    assert!(f.srv.link.conn(f.root).is_some(), "the connection is kept");
 }

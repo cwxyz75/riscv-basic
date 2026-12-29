@@ -367,8 +367,12 @@ impl Backend for Tree {
         self.fs.owner_release(ext.owner);
     }
 
-    fn conn_added(&mut self, node: NodeId) {
-        let _ = self.fs.retain(node);
+    fn conn_added(&mut self, node: NodeId) -> Result<(), i32> {
+        self.fs.retain(node).map_err(|e| err_status(e, 0))
+    }
+
+    fn conn_unadded(&mut self, node: NodeId) {
+        self.fs.release(node);
     }
 
     fn conn_closed(&mut self, conn: FConn) {
@@ -517,8 +521,8 @@ impl Backend for Tree {
         self.fs.take_dead_handle()
     }
 
-    fn is_readonly(&mut self, node: NodeId) -> bool {
-        self.fs.is_readonly(node).unwrap_or(true)
+    fn is_readonly(&mut self, node: NodeId) -> Result<bool, i32> {
+        self.fs.is_readonly(node).map_err(|e| err_status(e, 0))
     }
 
     fn read_dir(

@@ -27,10 +27,12 @@
 //! **The cache** is write-through over whole blocks, the least recently used dropped first; every block of it is what the disk
 //! holds, so any can go. A read that a write overtook (the write is later in the disk's order) is thrown away when it arrives.
 //! Outside an attempt (the mount, a commit, a writeback) a miss waits, as a device without a cache does.
+//!
+//! **Memory (FA7).** Everything here that grows can be refused, and a refusal only loses speed: a block that cannot be cached is not cached, a read
+//! that cannot be noted as under way is waited for instead, and a request is parked only in room made before its attempt ([`Suspended::reserve`]).
 
-use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
-use alloc::vec::Vec;
+use core::ops::Bound;
+use falloc::{FBox, FDeque, FMap, FSet, NoMemory};
 use fsfmt::{DevError, Device, BLOCK};
 
 /// The most blocks one read of the disk asks for (128 KiB).
@@ -68,7 +70,7 @@ struct Pending {
 }
 
 struct Cached {
-    data: Box<[u8; BLOCK]>,
+    data: FBox<[u8; BLOCK]>,
     stamp: u64,
 }
 
@@ -86,24 +88,24 @@ pub struct Wait {
 pub struct CachedDevice<D: Disk> {
     disk: D,
     cap: usize,
-    blocks: BTreeMap<u64, Cached>,
+    blocks: FMap<u64, Cached>,
     /// Stamp to block: the least recently used first.
-    lru: BTreeMap<u64, u64>,
+    lru: FMap<u64, u64>,
     tick: u64,
-    pending: BTreeMap<u64, Pending>,
+    pending: FMap<u64, Pending>,
     /// The blocks a read ahead failed on: not read ahead again.
-    alone: BTreeSet<u64>,
+    alone: FSet<u64>,
     /// The blocks whose read failed and whose reader has not been told.
-    failed: BTreeSet<u64>,
+    failed: FSet<u64>,
     ended: u64,
     may_miss: bool,
     missed: Option<u64>,
-    /// The parked requests (ids of a [`Suspended`]) that wait for a block being read, by block.
-    watchers: BTreeMap<u64, VecDeque<u64>>,
+    /// The parked requests (ids of a [`Suspended`]) that wait for a block being read: `(block, id)`, in the order they were parked per block.
+    watchers: FSet<(u64, u64)>,
     /// Those whose block was not being read, so a read could not be started for them: one is woken for each read that ends.
-    no_room: VecDeque<u64>,
+    no_room: FDeque<u64>,
     /// Those that may run again, in the order they became ready.
-    woken: VecDeque<u64>,
+    woken: FDeque<u64>,
 }
 
 impl<D: Disk> CachedDevice<D> {
@@ -112,18 +114,18 @@ impl<D: Disk> CachedDevice<D> {
         CachedDevice {
             disk,
             cap: cap.max(1),
-            blocks: BTreeMap::new(),
-            lru: BTreeMap::new(),
+            blocks: FMap::new(),
+            lru: FMap::new(),
             tick: 0,
-            pending: BTreeMap::new(),
-            alone: BTreeSet::new(),
-            failed: BTreeSet::new(),
+            pending: FMap::new(),
+            alone: FSet::new(),
+            failed: FSet::new(),
             ended: 0,
             may_miss: false,
             missed: None,
-            watchers: BTreeMap::new(),
-            no_room: VecDeque::new(),
-            woken: VecDeque::new(),
+            watchers: FSet::new(),
+            no_room: FDeque::new(),
+            woken: FDeque::new(),
         }
     }
 
@@ -150,7 +152,7 @@ impl<D: Disk> CachedDevice<D> {
     pub fn trim_to(&mut self, target: usize) -> usize {
         let mut dropped = 0;
         while self.blocks.len() > target {
-            let Some((_, victim)) = self.lru.pop_first() else {
+            let Some(victim) = oldest(&mut self.lru) else {
                 break;
             };
             if self.blocks.remove(&victim).is_some() {
@@ -209,9 +211,20 @@ impl<D: Disk> CachedDevice<D> {
             let Some(p) = pending.remove(&addr) else {
                 return;
             };
-            // (whatever the outcome, those that waited for this block can run again)
-            if let Some(ids) = watchers.remove(&addr) {
-                woken.extend(ids);
+            // (whatever the outcome, those that waited for this block can run again; their room in `woken` was made when they were parked)
+            loop {
+                let next = watchers
+                    .range_from(Bound::Included(&(addr, 0)))
+                    .next()
+                    .copied();
+                let Some((a, id)) = next else {
+                    break;
+                };
+                if a != addr {
+                    break;
+                }
+                watchers.remove(&(a, id));
+                let _ = woken.push_back_reserved(id);
             }
             match data {
                 _ if p.stale => {}
@@ -221,11 +234,12 @@ impl<D: Disk> CachedDevice<D> {
                 }
                 // (read by a call meanwhile: its bytes are here, and the failure is nobody's)
                 Err(_) if blocks.contains_key(&addr) => {}
+                // (not noted for want of memory: the block is read again when asked for, which says what it says then)
                 Err(_) if p.hint => {
-                    alone.insert(addr);
+                    let _ = alone.try_insert(addr);
                 }
                 Err(_) => {
-                    failed.insert(addr);
+                    let _ = failed.try_insert(addr);
                 }
             }
         });
@@ -233,20 +247,29 @@ impl<D: Disk> CachedDevice<D> {
         if got {
             // (a read has ended: room for one request that could not start its read)
             if let Some(id) = self.no_room.pop_front() {
-                self.woken.push_back(id);
+                let _ = self.woken.push_back_reserved(id);
             }
         }
         got
     }
 
-    /// Park the request `id` that waits as `w` says: with the block's read, or for the next read to end, or as ready at once.
+    /// Room for `n` parked requests, wherever each of them may be.
+    fn reserve_parked(&mut self, n: usize) -> Result<(), NoMemory> {
+        self.watchers.fit_for(n)?;
+        self.woken.try_reserve(n.saturating_sub(self.woken.len()))?;
+        self.no_room
+            .try_reserve(n.saturating_sub(self.no_room.len()))
+    }
+
+    /// Park the request `id` that waits as `w` says: with the block's read, or for the next read to end, or as ready at once. Its room was made
+    /// ([`Self::reserve_parked`]).
     fn register(&mut self, id: u64, w: &Wait) {
         if self.pending.contains_key(&w.addr) {
-            self.watchers.entry(w.addr).or_default().push_back(id);
+            let _ = self.watchers.insert_reserved((w.addr, id));
         } else if self.ready(w) {
-            self.woken.push_back(id);
+            let _ = self.woken.push_back_reserved(id);
         } else {
-            self.no_room.push_back(id);
+            let _ = self.no_room.push_back_reserved(id);
         }
     }
 
@@ -254,16 +277,21 @@ impl<D: Disk> CachedDevice<D> {
     fn wake_stranded(&mut self) {
         if self.woken.is_empty() && self.pending.is_empty() {
             if let Some(id) = self.no_room.pop_front() {
-                self.woken.push_back(id);
+                let _ = self.woken.push_back_reserved(id);
             }
         }
     }
 
-    fn start(&mut self, addr: u64, count: usize, hint: bool) -> Result<bool, DevError> {
-        let started = self.disk.start_read(addr, count)?;
+    /// Start reading `count` blocks from `addr`. `Ok(false)`: no room for it at the disk; `Err(None)`: no memory to note it as under way (nothing
+    /// was started).
+    fn start(&mut self, addr: u64, count: usize, hint: bool) -> Result<bool, Option<DevError>> {
+        self.pending.reserve(count).map_err(|_| None)?;
+        let started = self.disk.start_read(addr, count).map_err(Some)?;
         if started {
             for a in addr..addr + count as u64 {
-                self.pending.insert(a, Pending { stale: false, hint });
+                let _ = self
+                    .pending
+                    .insert_reserved(a, Pending { stale: false, hint });
             }
         }
         Ok(started)
@@ -277,7 +305,10 @@ impl<D: Disk> CachedDevice<D> {
         self.lru.remove(&c.stamp);
         self.tick += 1;
         c.stamp = self.tick;
-        self.lru.insert(self.tick, addr);
+        // (no memory to note it: the block is not kept, which only costs a read)
+        if self.lru.try_insert(self.tick, addr).is_err() {
+            self.blocks.remove(&addr);
+        }
         true
     }
 
@@ -297,9 +328,16 @@ impl<D: Disk> CachedDevice<D> {
     }
 }
 
+/// Take the least recently used block out of the order, and say which it was.
+fn oldest(lru: &mut FMap<u64, u64>) -> Option<u64> {
+    let stamp = *lru.first_key_value()?.0;
+    lru.remove(&stamp)
+}
+
+/// Cache `data` as block `addr`. A cache with no memory for it does not have it (FA7).
 fn insert(
-    blocks: &mut BTreeMap<u64, Cached>,
-    lru: &mut BTreeMap<u64, u64>,
+    blocks: &mut FMap<u64, Cached>,
+    lru: &mut FMap<u64, u64>,
     tick: &mut u64,
     cap: usize,
     addr: u64,
@@ -313,21 +351,36 @@ fn insert(
         spare = Some(old.data);
     }
     while blocks.len() >= cap {
-        let Some((_, victim)) = lru.pop_first() else {
+        let Some(victim) = oldest(lru) else {
             break;
         };
         spare = blocks.remove(&victim).map(|c| c.data);
     }
-    let mut boxed = spare.unwrap_or_else(|| Box::new([0; BLOCK]));
+    if blocks.reserve(1).is_err() || lru.reserve(1).is_err() {
+        return;
+    }
+    let Some(mut boxed) = spare.or_else(|| FBox::try_new([0; BLOCK]).ok()) else {
+        return;
+    };
     boxed.copy_from_slice(data);
-    blocks.insert(
+    let _ = blocks.insert_reserved(
         addr,
         Cached {
             data: boxed,
             stamp: *tick,
         },
     );
-    lru.insert(*tick, addr);
+    let _ = lru.insert_reserved(*tick, addr);
+}
+
+impl<D: Disk> CachedDevice<D> {
+    /// Read `count` blocks from `first` ahead. `false`: nothing more can be started now.
+    fn hint(&mut self, first: u64, count: usize) -> bool {
+        for a in first..first + count as u64 {
+            self.failed.remove(&a);
+        }
+        matches!(self.start(first, count, true), Ok(true))
+    }
 }
 
 impl<D: Disk> Device for CachedDevice<D> {
@@ -349,12 +402,18 @@ impl<D: Disk> Device for CachedDevice<D> {
             return Err(DevError::Io);
         }
         if self.may_miss {
-            if !self.pending.contains_key(&addr) {
-                // (no room: the request waits for another read to end and asks again)
-                self.start(addr, 1, false)?;
+            let under_way = self.pending.contains_key(&addr)
+                || match self.start(addr, 1, false) {
+                    // (no room at the disk: the request waits for another read to end and asks again)
+                    Ok(_) => true,
+                    // (no memory to note a read as under way: it is waited for here)
+                    Err(None) => false,
+                    Err(Some(e)) => return Err(e),
+                };
+            if under_way {
+                self.missed = Some(addr);
+                return Err(DevError::Io);
             }
-            self.missed = Some(addr);
-            return Err(DevError::Io);
         }
         let r = self.wait_for(addr, buf);
         self.drain();
@@ -407,30 +466,34 @@ impl<D: Disk> Device for CachedDevice<D> {
             return;
         }
         let most = (self.cap / 2).max(1);
-        let want: Vec<u64> = addrs
-            .iter()
-            .copied()
-            .filter(|a| {
-                *a < self.disk.blocks()
-                    && !self.blocks.contains_key(a)
-                    && !self.pending.contains_key(a)
-                    && !self.alone.contains(a)
-            })
-            .take(most)
-            .collect();
-        let mut at = 0;
-        while at < want.len() {
-            let mut end = at + 1;
-            while end < want.len() && end - at < MAX_RUN && want[end] == want[end - 1] + 1 {
-                end += 1;
-            }
-            for a in &want[at..end] {
-                self.failed.remove(a);
-            }
-            if !matches!(self.start(want[at], end - at, true), Ok(true)) {
+        let (mut taken, mut run) = (0, None::<(u64, usize)>);
+        let mut room = true;
+        for &a in addrs {
+            if taken == most {
                 break;
             }
-            at = end;
+            if a >= self.disk.blocks()
+                || self.blocks.contains_key(&a)
+                || self.pending.contains_key(&a)
+                || self.alone.contains(&a)
+            {
+                continue;
+            }
+            taken += 1;
+            run = match run {
+                Some((first, n)) if n < MAX_RUN && a == first + n as u64 => Some((first, n + 1)),
+                Some((first, n)) => {
+                    room = self.hint(first, n);
+                    if !room {
+                        break;
+                    }
+                    Some((a, 1))
+                }
+                None => Some((a, 1)),
+            };
+        }
+        if let (true, Some((first, n))) = (room, run) {
+            self.hint(first, n);
         }
         self.drain();
     }
@@ -450,7 +513,7 @@ impl<D: Disk> Device for CachedDevice<D> {
 
 /// The requests that wait for a block, each under an id; the device says which may run ([`CachedDevice`]'s ready list).
 pub struct Suspended<T> {
-    items: BTreeMap<u64, (Wait, T)>,
+    items: FMap<u64, (Wait, T)>,
     next: u64,
     examined: u64,
 }
@@ -458,7 +521,7 @@ pub struct Suspended<T> {
 impl<T> Default for Suspended<T> {
     fn default() -> Suspended<T> {
         Suspended {
-            items: BTreeMap::new(),
+            items: FMap::new(),
             next: 0,
             examined: 0,
         }
@@ -466,12 +529,30 @@ impl<T> Default for Suspended<T> {
 }
 
 impl<T> Suspended<T> {
-    /// Park `work`, which waits as `wait` (the result of [`CachedDevice::end`] on `dev`) says.
-    pub fn push<D: Disk>(&mut self, dev: &mut CachedDevice<D>, wait: Wait, work: T) {
+    /// Room to park one more request. A server has it **before** it starts an attempt that may miss, so that parking the request cannot be refused
+    /// (FA7).
+    pub fn reserve<D: Disk>(&mut self, dev: &mut CachedDevice<D>) -> Result<(), NoMemory> {
+        let n = self.items.len() + 1;
+        self.items.fit_for(n)?;
+        dev.reserve_parked(n)
+    }
+
+    /// Park `work`, which waits as `wait` (the result of [`CachedDevice::end`] on `dev`) says. It comes back if there is no room for it, which there
+    /// is after [`Self::reserve`].
+    pub fn push<D: Disk>(
+        &mut self,
+        dev: &mut CachedDevice<D>,
+        wait: Wait,
+        work: T,
+    ) -> Result<(), T> {
+        if self.reserve(dev).is_err() {
+            return Err(work);
+        }
         let id = self.next;
         self.next += 1;
         dev.register(id, &wait);
-        self.items.insert(id, (wait, work));
+        let _ = self.items.insert_reserved(id, (wait, work));
+        Ok(())
     }
 
     pub fn len(&self) -> usize {

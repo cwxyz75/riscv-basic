@@ -47,17 +47,20 @@ impl<N, E> Transport<Conn<N, E>> for Core<Conn<N, E>> {
         Core::pop_closed(self)
     }
 
+    fn reply_copy(&mut self, rq: Req, bytes: &[u8], handle: Option<u64>) -> Sent {
+        let rq = service::Req {
+            key: rq.key,
+            rid: rq.rid,
+        };
+        sent(Core::reply_copy(self, rq, bytes, handle))
+    }
+
     fn reply(&mut self, rq: Req, bytes: FVec<u8>, handle: Option<u64>) -> Sent {
         let rq = service::Req {
             key: rq.key,
             rid: rq.rid,
         };
-        match Core::reply(self, rq, bytes, handle) {
-            service::Sent::Sent => Sent::Sent,
-            service::Sent::Held => Sent::Held,
-            service::Sent::Refused => Sent::Refused,
-            service::Sent::Closed => Sent::Closed,
-        }
+        sent(Core::reply(self, rq, bytes, handle))
     }
 
     fn close_handle(&mut self, handle: u64) {
@@ -86,5 +89,14 @@ impl<N, E> Transport<Conn<N, E>> for Core<Conn<N, E>> {
 
     fn resume(&mut self, key: u64) {
         Core::resume(self, key);
+    }
+}
+
+fn sent(s: service::Sent) -> Sent {
+    match s {
+        service::Sent::Sent => Sent::Sent,
+        service::Sent::Held => Sent::Held,
+        service::Sent::Refused => Sent::Refused,
+        service::Sent::Closed => Sent::Closed,
     }
 }
