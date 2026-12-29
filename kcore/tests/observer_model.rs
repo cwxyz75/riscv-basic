@@ -23,7 +23,7 @@ use kcore::handle::HandleTable;
 use kcore::ipc::*;
 use kcore::job::Jobs;
 use kcore::object::ObjId;
-use kcore::observe::{CallStart, ObsKind, Via};
+use kcore::observe::{Answer, CallStart, ObsKind, Via, View};
 use kcore::pressure::Level;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1256,4 +1256,110 @@ fn edge_bindings_report_the_assertions_since_the_last_report() {
         cov.edge_coalesced > 5 && cov.edge_reasserted > 100,
         "{cov:?}"
     );
+}
+
+// ---- WN1: a wake past an answer's room goes on the answer's chain, linked through the observer records ----
+
+/// An event and `n` admitted threads (1..=n), each waiting for bit 24 of it.
+fn chain_world(n: u64) -> (World, Handle, ObjId) {
+    let mut w = World::new(true);
+    let h = event_create(&mut w.reg.cx(), &mut w.tables[0]).unwrap();
+    let obj = w.tables[0].get(h).unwrap().obj;
+    for t in 1..=n {
+        w.reg.cx().obs_admit(t).unwrap();
+        chain_wait(&mut w, h, obj, t);
+    }
+    (w, h, obj)
+}
+
+fn chain_wait(w: &mut World, h: Handle, obj: ObjId, t: u64) {
+    let via = Via {
+        table: w.tables[0].id(),
+        handle: h.0,
+    };
+    assert!(w
+        .reg
+        .cx()
+        .obs_register(t, obj, ObsKind::Mask(1 << 24), via)
+        .unwrap());
+}
+
+/// Clear bit 24 and set it, over a view with `ans`.
+fn chain_fire(w: &mut World, h: Handle, ans: &mut Answer) {
+    let mut v = View::new(w.reg.reg.shared(), &w.reg.reg.timers, ans);
+    kcore::ipc::hot::object_signal(&mut v, &w.tables[0], h, 1 << 24, 0).unwrap();
+    kcore::ipc::hot::object_signal(&mut v, &w.tables[0], h, 0, 1 << 24).unwrap();
+}
+
+fn drain(w: &World, ans: &mut Answer) -> Vec<u64> {
+    let mut woken = Vec::new();
+    ans.drain_wakes(w.reg.reg.shared().recs(), &mut |t| woken.push(t));
+    woken
+}
+
+#[test]
+fn a_wake_past_the_room_is_chained_and_delivered_once() {
+    let (mut w, h, _) = chain_world(3);
+    let mut ans = Answer::with_room(0, 0).unwrap();
+    chain_fire(&mut w, h, &mut ans);
+    assert!(ans.threads().is_empty(), "there is no room in the vector");
+    assert!(!ans.is_empty(), "a chain is something to act on");
+    assert_eq!(drain(&w, &mut ans), vec![1, 2, 3], "in arrival order");
+    assert!(ans.is_empty(), "the chain is empty afterwards");
+    assert_eq!(drain(&w, &mut ans), Vec::<u64>::new(), "once");
+    for t in 1..=3 {
+        let rec = w.reg.reg.obs_rec_of(t).unwrap();
+        assert!(!w.reg.reg.shared().recs().wake_queued(rec));
+    }
+    // (the records are free to be chained again)
+    let obj = w.tables[0].get(h).unwrap().obj;
+    let mut v = View::new(w.reg.reg.shared(), &w.reg.reg.timers, &mut ans);
+    kcore::ipc::hot::object_signal(&mut v, &w.tables[0], h, 1 << 24, 0).unwrap();
+    chain_wait(&mut w, h, obj, 2);
+    chain_fire(&mut w, h, &mut ans);
+    assert_eq!(drain(&w, &mut ans), vec![2]);
+}
+
+#[test]
+fn a_record_matched_twice_before_delivery_is_woken() {
+    let (mut w, h, obj) = chain_world(1);
+    let mut first = Answer::with_room(0, 0).unwrap();
+    let mut second = Answer::with_room(0, 0).unwrap();
+    chain_fire(&mut w, h, &mut first);
+    // (it registers again, the bit cleared, and another section matches it before the first delivers)
+    let mut v = View::new(w.reg.reg.shared(), &w.reg.reg.timers, &mut second);
+    kcore::ipc::hot::object_signal(&mut v, &w.tables[0], h, 1 << 24, 0).unwrap();
+    chain_wait(&mut w, h, obj, 1);
+    chain_fire(&mut w, h, &mut second);
+    assert!(
+        second.is_empty(),
+        "the record is on the first answer's chain: its owner wakes it"
+    );
+    assert_eq!(drain(&w, &mut first), vec![1]);
+    assert_eq!(drain(&w, &mut second), Vec::<u64>::new());
+}
+
+#[test]
+fn a_retired_record_on_a_chain_wakes_nobody_it_should_not() {
+    // retired and not handed out again: nobody
+    let (mut w, h, _) = chain_world(2);
+    let mut ans = Answer::with_room(0, 0).unwrap();
+    chain_fire(&mut w, h, &mut ans);
+    w.reg.cx().obs_retire(1);
+    assert_eq!(drain(&w, &mut ans), vec![2], "never a freed id");
+
+    // retired and handed to a new thread, which is matched while the record is still chained: the new thread, once
+    let (mut w, h, obj) = chain_world(2);
+    let mut ans = Answer::with_room(0, 0).unwrap();
+    chain_fire(&mut w, h, &mut ans);
+    let rec = w.reg.reg.obs_rec_of(1).unwrap();
+    w.reg.cx().obs_retire(1);
+    assert_eq!(w.reg.cx().obs_admit(9).unwrap(), rec, "the record again");
+    let mut other = Answer::with_room(0, 0).unwrap();
+    let mut v = View::new(w.reg.reg.shared(), &w.reg.reg.timers, &mut other);
+    kcore::ipc::hot::object_signal(&mut v, &w.tables[0], h, 1 << 24, 0).unwrap();
+    chain_wait(&mut w, h, obj, 9);
+    chain_fire(&mut w, h, &mut other);
+    assert!(other.is_empty(), "the flag is still the first chain's");
+    assert_eq!(drain(&w, &mut ans), vec![9, 2]);
 }

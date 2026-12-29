@@ -441,7 +441,7 @@ fn reply_of(r: Result<(Option<u64>, Option<u64>), HotError>) -> Out {
 }
 
 /// The wakes a call collected, made after its locks (W-SPEC amendment of 2026-12-04 item 2): the answer's threads (`sync`: a `channel_call` that
-/// blocks next places them on this hart, L24), the records flagged owed (a wake that found no room), then what the full path must finish (the
+/// blocks next places them on this hart, L24), the answer's chain (the wakes that found no room), then what the full path must finish (the
 /// bindings of moved handles whose objects have bindings, `Answer::gone`; references a failed copy could not give back, `Answer::release`), which it
 /// does here, with no `OBJ0`, before the call returns (rare).
 fn deliver(cx: &Ctx, ans: &mut Answer, sync: bool) {
@@ -453,9 +453,13 @@ fn deliver(cx: &Ctx, ans: &mut Answer, sync: bool) {
                 thread::wake_many_quiet(s);
             }
         }
-        if ans.owed() {
-            cx.shared.take_owed(&mut |t| thread::wake_many_quiet(&[t]));
-        }
+        ans.drain_wakes(cx.shared.recs(), &mut |t| {
+            if sync {
+                thread::wake_many_sync(&[t]);
+            } else {
+                thread::wake_many_quiet(&[t]);
+            }
+        });
     });
     if ans.needs_full_after() {
         finish_full(ans);
@@ -484,15 +488,13 @@ fn finish_without_cx(ans: &mut Answer, woken: bool) {
     reg.release_owed_later(ans, &mut dying);
     thread::dying_put(dying);
     // (the wakes the destructions collected, as a context's end makes them)
-    crate::heap::nofail(|| {
-        for s in ans.threads().slices() {
-            thread::wake_many(s);
-        }
-        // (a wake that found no room flagged its record owed: `deliver`'s clear would drop the flag)
-        if ans.owed() {
-            reg.shared().take_owed(&mut |t| thread::wake_many(&[t]));
-            ans.clear_owed();
-        }
+    crate::irq::off(|| {
+        crate::heap::nofail(|| {
+            for s in ans.threads().slices() {
+                thread::wake_many(s);
+            }
+            ans.drain_wakes(reg.shared().recs(), &mut |t| thread::wake_many(&[t]));
+        })
     });
 }
 

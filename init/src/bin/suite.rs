@@ -33400,6 +33400,75 @@ fn a_signal_that_woke_waiters_is_theirs_though_cleared() -> Outcome {
     Ok(())
 }
 
+static ROOM_WAITING: AtomicU32 = AtomicU32::new(0);
+static ROOM_OK: AtomicU32 = AtomicU32::new(0);
+
+/// Waits for the timer `arg` to fire and records a wait that ended with its signal.
+extern "C" fn room_waiter(arg: usize) -> ! {
+    ROOM_WAITING.fetch_add(1, Ordering::SeqCst);
+    let r = sys::object_wait(arg as u64, sig::SIGNALED, sys::clock_get() + 60_000);
+    if r.status == 0 && r.a1 as u32 & sig::SIGNALED != 0 {
+        ROOM_OK.fetch_add(1, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+/// WN1: a wake that finds no room in an answer goes on the answer's chain. A timer's expiry collects its wakes into the hart's interrupt answer, whose
+/// room is fixed (32 threads) however many wait, so 64 waiters on one timer put at least half of them on the chain, and all are woken. A waiter whose
+/// wake was lost would still return OK at its deadline (the match wrote its word), so the threads are joined well before that deadline.
+fn wakes_past_an_answers_room_all_arrive() -> Outcome {
+    const WAITERS: u32 = 64;
+    let mine = ok(sys::thread_sched(0), "the THREAD topic")?.a1 as u32 & 0xff;
+    ensure!(
+        mine > 1,
+        "the suite runs above the lowest priority (it runs at {mine})"
+    );
+    ROOM_WAITING.store(0, Ordering::SeqCst);
+    ROOM_OK.store(0, Ordering::SeqCst);
+    let t = ok(sys::timer_create(), "timer_create")?.a1 as u64;
+    let mut threads = Vec::new();
+    for _ in 0..WAITERS {
+        let rec = rt::SpawnArgs {
+            entry: room_waiter as *const () as usize as u64,
+            flags: rt::abi::spawn::CALLER_STACK,
+            sp: own_stack()?,
+            arg: t,
+            priority: mine - 1,
+            ..rt::SpawnArgs::default()
+        };
+        threads.push(ok(sys::thread_spawn(me()?, &rec), "thread_spawn")?.a1 as u64);
+    }
+    let until = sys::clock_get() + 5_000;
+    while ROOM_WAITING.load(Ordering::SeqCst) < WAITERS && sys::clock_get() < until {
+        nap_ticks(1);
+    }
+    nap_ticks(5); // they block
+                  // (nanoseconds, and in the future: a timer armed in the past is raised by this call, whose own answer has room for every thread)
+    ok(
+        sys::timer_set(t, sys::clock_ns() + 20_000_000, 0, 0),
+        "timer_set",
+    )?;
+    // (one deadline for all of them, far short of the waiters' own)
+    let until = sys::clock_get() + 10_000;
+    let mut ended = 0;
+    for &th in &threads {
+        let r = sys::object_wait(th, sig::TERMINATED, until);
+        if st(r) == Some(S::Ok) {
+            ended += 1;
+        }
+        sys::handle_close(th);
+    }
+    let _ = sys::timer_take(t);
+    sys::handle_close(t);
+    ensure_eq!(ended, WAITERS, "every waiter ended");
+    ensure!(
+        ROOM_OK.load(Ordering::SeqCst) == WAITERS,
+        "{} of {WAITERS} waiters were woken by the timer's signal",
+        ROOM_OK.load(Ordering::SeqCst)
+    );
+    Ok(())
+}
+
 const REPLY_CALLERS: usize = 16;
 static CALL_END: AtomicU64 = AtomicU64::new(0);
 static CALL_REPLIED: [AtomicU32; REPLY_CALLERS] = [const { AtomicU32::new(0) }; REPLY_CALLERS];
@@ -79599,6 +79668,10 @@ pub fn app_main() -> i32 {
         (
             "a_signal_that_woke_waiters_is_theirs_though_cleared",
             a_signal_that_woke_waiters_is_theirs_though_cleared,
+        ),
+        (
+            "wakes_past_an_answers_room_all_arrive",
+            wakes_past_an_answers_room_all_arrive,
         ),
         (
             "a_reply_wakes_only_its_caller",
