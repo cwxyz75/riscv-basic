@@ -1903,29 +1903,28 @@ fn make_own(
         &mut Quota::new(jobs, Payer::unpoliced(job)),
     )?;
     ipc::thread_set_tid(objs, o, tid);
-    // (another maker, an exception room's on another thread, may have given the thread its object since the look: one object per thread)
+    // (another maker, an exception room's on another thread, may have given the thread its object since the look: one object per thread. The reference
+    // to theirs is taken in the same hold that finds it, `THREAD` before `OBJ`: its room may be given back the moment the lock is let go)
     let winner = crate::part::with_thread(parts, tid, |t| {
-        if t.obj.is_none_or(|have| !objs.is_alive(have)) {
-            t.obj = Some(o);
+        if let Some(w) = t.obj.filter(|&w| objs.retain(w)) {
+            return Some(w);
         }
-        t.obj
-    })
-    .flatten();
+        t.obj = Some(o);
+        None
+    });
     match winner {
-        Some(w) if w == o => match handles.held_mut().replace(objs, h, Rights::THREAD_SELF) {
+        Some(None) => match handles.held_mut().replace(objs, h, Rights::THREAD_SELF) {
             Ok(h) => Ok(h.0),
             Err(e) => {
                 let _ = handles.held_mut().close(objs, h);
                 Err(e)
             }
         },
-        Some(w) => {
+        Some(Some(w)) => {
             let _ = handles.held_mut().close(objs, h);
             if handles.held_mut().reserve(1).is_err() {
+                objs.release(w);
                 return Err(Status::NoMemory);
-            }
-            if !objs.retain(w) {
-                return Err(Status::BadState);
             }
             own_handle(objs, handles, w)
         }

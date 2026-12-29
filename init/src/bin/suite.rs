@@ -11955,7 +11955,7 @@ fn wait_arguments_are_checked() -> Outcome {
         "an empty mask"
     );
     ensure_eq!(
-        st(sys::object_wait(e, 1 << 16, 0)),
+        st(sys::object_wait(e, 1 << 17, 0)),
         Some(S::InvalidArgs),
         "a bit that is no signal"
     );
@@ -34591,7 +34591,7 @@ fn port_argument_checks() -> Outcome {
         "empty mask"
     );
     ensure_eq!(
-        st(sys::port_bind(p, e, 1 << 16, 1)),
+        st(sys::port_bind(p, e, 1 << 17, 1)),
         Some(S::InvalidArgs),
         "not a signal"
     );

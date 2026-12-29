@@ -340,6 +340,24 @@ fn job_control_resumes_a_call_stopped_thread_that_a_signal_stop_then_parks() {
     assert_eq!(m.sig, Words::default());
 }
 
+/// An exception that holds a thread at its return keeps both signals up after the counts drop: it has not left the stop.
+#[test]
+fn an_exception_keeps_a_stop_at_the_return_after_the_counts_drop() {
+    let ctx = "exception";
+    let mut rng = Rng::new(1);
+    let mut m = Machine::new();
+    m.s.stop_for_exception();
+    m.at_return(ctx).unwrap();
+    m.suspend(true, Rule::Strict, &mut rng, ctx).unwrap();
+    m.resume(true, Rule::Strict, ctx).unwrap();
+    m.check(ctx).unwrap();
+    assert!(m.sig.suspended && m.sig.at_user);
+    let r = m.s.release_exception();
+    m.resumed(r, ctx).unwrap();
+    m.check(ctx).unwrap();
+    assert_eq!(m.sig, Words::default());
+}
+
 #[test]
 fn raising_for_a_thread_found_blocked_is_caught() {
     let failed = (1..=300u64).any(|seed| run(seed, Rule::RaiseForBlocked).is_err());
