@@ -335,3 +335,54 @@ fn an_abort_in_syn_received_still_closes_after_a_bad_ack() {
     assert_eq!((r[0].flags, r[0].seq), (RST, 301));
     assert_eq!(b.state(), State::Closed);
 }
+
+/// S9-SPEC N17: the answer to an unacceptable segment that takes no data, and the SYN-ACK a repeated SYN draws, are rate-limited.
+/// Data outside the window is always acknowledged (a sender whose ACK was lost, or a window probe, must hear where we are).
+#[test]
+fn answers_to_unacceptable_segments_and_repeated_syns_are_rate_limited() {
+    let mut lim = limiter();
+    let (mut a, _b) = established(cfg(), 100, 300);
+    let answered = |c: &mut Conn, s: &S, lim: &mut _| {
+        (0..300)
+            .map(|_| {
+                feed(c, s, 0, lim);
+                out_segs(c, 0).len()
+            })
+            .sum::<usize>()
+    };
+    assert_eq!(
+        answered(&mut a, &seg(ACK, 90_000, 101, 8000, b""), &mut lim),
+        100
+    );
+    assert_eq!(
+        answered(&mut a, &seg(ACK, 90_000, 101, 8000, b"x"), &mut lim),
+        300
+    );
+
+    let mut lim = limiter();
+    let syn = encode(&seg(SYN, 100, 0, 8000, b""), A, B, 40000, 80);
+    let parsed = tcp::parse(&syn, A, B).unwrap();
+    let mut c = Conn::accept(tuple_b(), &parsed, 300, cfg(), 0);
+    out_segs(&mut c, 0);
+    assert_eq!(
+        answered(&mut c, &seg(SYN, 100, 0, 8000, b""), &mut lim),
+        100
+    );
+}
+
+/// Once aborted a connection hears nothing: a good ACK before the reset leaves does not establish it.
+#[test]
+fn an_aborted_connection_hears_nothing_before_its_reset_leaves() {
+    let mut lim = limiter();
+    let syn = encode(&seg(SYN, 100, 0, 8000, b""), A, B, 40000, 80);
+    let parsed = tcp::parse(&syn, A, B).unwrap();
+    let mut b = Conn::try_accept_unbuffered(tuple_b(), &parsed, 300, cfg(), 0).unwrap();
+    out_segs(&mut b, 0);
+    b.abort();
+    b.take_events();
+    let ack = encode(&seg(ACK, 101, 301, 8000, b""), A, B, 40000, 80);
+    assert!(!b.establishes_on(&tcp::parse(&ack, A, B).unwrap()));
+    feed(&mut b, &seg(ACK, 101, 301, 8000, b""), 0, &mut lim);
+    assert!(b.take_events().is_empty());
+    assert_eq!(out_segs(&mut b, 0)[0].flags, RST);
+}

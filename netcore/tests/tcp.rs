@@ -2472,3 +2472,49 @@ fn a_bad_ack_during_the_handshake_loses_neither_end() {
     assert_eq!(n.b.core.tcp_queued(l), 1);
     n.b.core.tcp_check_indices().unwrap();
 }
+
+/// S9-SPEC 12: the resets a bad ACK draws during a handshake are under the same 100 a second as those for no connection.
+#[test]
+fn the_resets_for_bad_acks_in_a_handshake_are_limited_and_counted() {
+    use netwire::tcp::ACK;
+    let mut n = Net::clean();
+    met(&mut n);
+    let l = n.b.core.tcp_listen_with(None, 80, 4, cfg()).unwrap();
+    n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+    let syn = frames(&mut n.a, n.now);
+    deliver(&mut n.b, &syn, n.now);
+    let synack = frames(&mut n.b, n.now);
+    deliver(&mut n.a, &synack, n.now);
+    let ack = frames(&mut n.a, n.now).pop().expect("the last ACK");
+    let e = netwire::eth::parse(&ack).unwrap();
+    let ip = netwire::ipv4::parse(e.payload).unwrap();
+    let t = netwire::tcp::parse(ip.payload, ip.header.src, ip.header.dst).unwrap();
+    let bad = forged_ack(&ack, t.seq, Some(t.ack.wrapping_add(7)), ACK);
+    let mut sent = 0;
+    for _ in 0..300 {
+        deliver(&mut n.b, std::slice::from_ref(&bad), n.now);
+        sent += frames(&mut n.b, n.now).len();
+    }
+    assert_eq!(sent, 100);
+    let c = n.b.core.counters();
+    assert_eq!((c.tcp_rst_sent, c.tcp_rst_rate_limited), (100, 200));
+    assert_eq!(n.b.core.tcp_half_open(l), 1);
+}
+
+/// An abort's reset is not lost to a segment that arrives before the next poll.
+#[test]
+fn a_segment_heard_after_an_abort_does_not_lose_its_reset() {
+    let mut n = Net::clean();
+    let (a, b) = connected(&mut n);
+    n.b.core.tcp_write(b, b"late");
+    let data = frames(&mut n.b, n.now);
+    assert!(!data.is_empty());
+    n.a.core.tcp_abort(a);
+    deliver(&mut n.a, &data, n.now);
+    let out = frames(&mut n.a, n.now);
+    assert_eq!(out.len(), 1, "the reset");
+    deliver(&mut n.b, &out, n.now);
+    assert!(has_event(&n.b, |e| matches!(e, TcpEvent::Reset { .. })));
+    assert!(n.a.core.tcp_info(a).is_none());
+    n.a.core.tcp_check_indices().unwrap();
+}

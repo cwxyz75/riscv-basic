@@ -600,6 +600,7 @@ impl Conn {
     pub fn establishes_on(&self, s: &Tcp<'_>) -> bool {
         self.state == State::SynReceived
             && self.unbuffered
+            && self.rst_pending.is_none()
             && s.has(tcp::ACK)
             && !s.has(tcp::RST)
             && !s.has(tcp::SYN)
@@ -1013,6 +1014,8 @@ impl Conn {
         self.autotune_rcv(now);
         match self.state {
             State::Closed => {}
+            // aborted, its reset not yet taken: it hears nothing more
+            _ if self.rst_pending.is_some() => {}
             State::SynSent => self.input_syn_sent(s, now),
             _ => self.input_synchronised(s, now, challenge),
         }
@@ -1103,11 +1106,15 @@ impl Conn {
         // (a connection with no rings cannot be finished by a SYN-ACK either: only a segment `establishes_on` allows, after its owner admitted
         // the rings, does that; this one is taken for the peer's retransmission)
         if reopen && (!s.has(tcp::ACK) || self.unbuffered) {
-            self.synack_pending = true;
+            // (rate-limited: the SYN-ACK timer sends it again in any case)
+            self.synack_pending |= challenge.allow(now);
             return;
         }
         if !reopen && !self.acceptable(s) {
-            if !s.has(tcp::RST) {
+            // (N17: rate-limited, except for data, as Linux's `tcp_oow_rate_limited`)
+            if !s.has(tcp::RST)
+                && ((!s.payload.is_empty() && !s.has(tcp::SYN)) || challenge.allow(now))
+            {
                 self.ack_now = true;
             }
             return;
@@ -1419,6 +1426,16 @@ impl Conn {
     }
 
     // ---------------------------------------------------------------- time
+
+    /// Is a reset in reply to a bad ACK waiting to be sent? The owner limits how many it lets out.
+    pub fn owes_rst_reply(&self) -> bool {
+        self.rst_reply.is_some()
+    }
+
+    /// Do not send the reply reset that is waiting (the owner's limit).
+    pub fn drop_rst_reply(&mut self) {
+        self.rst_reply = None;
+    }
 
     /// Is the reset that ends the connection waiting to be sent (the next [`Conn::poll`] gives it)?
     pub fn owes_reset(&self) -> bool {

@@ -1159,7 +1159,17 @@ impl Core {
                     );
                 }
                 if let Some(e) = self.tcp.conns.get_mut(&id) {
+                    let owed = e.conn.owes_rst_reply();
                     e.conn.on_segment(seg, now, &mut self.tcp.challenge_limiter);
+                    // (a reset for a bad ACK is under the limit of the resets for no connection)
+                    if !owed && e.conn.owes_rst_reply() {
+                        if self.tcp.rst_limiter.allow(now) {
+                            self.counters.tcp_rst_sent += 1;
+                        } else {
+                            e.conn.drop_rst_reply();
+                            self.counters.tcp_rst_rate_limited += 1;
+                        }
+                    }
                 }
                 self.tcp_arrived(id);
             }
@@ -1396,6 +1406,10 @@ impl Core {
             self.counters.tcp_ooo_dropped += notes.ooo_dropped;
         }
         if let Some(e) = self.tcp.conns.get(&id) {
+            // an abort's reset not yet taken: the connection stays until it is (the pass that takes it comes back here)
+            if e.conn.owes_reset() {
+                return;
+            }
             if e.closed_pending && e.conn.readable() == 0 {
                 self.tcp_report(TcpEvent::Closed { conn: id });
                 self.tcp_remove(id);
