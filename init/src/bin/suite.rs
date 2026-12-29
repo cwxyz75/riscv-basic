@@ -79689,7 +79689,7 @@ pub fn app_main() -> i32 {
     ];
     // Shard `f` (9) was 86 mid-sized tests (about a third stay; the rest are shard `m`) of what was left of shard `a` (the streams epic's gate, run 51744664572: smoke a was cancelled at its 10 minutes; 91 of a's 249 s on a developer's machine).
     // The list is in `scripts/os_boot_test.py` too. None of them is a test whose marker the boot script looks for in shard `a`.
-    const SHARD_F: [&str; 28] = [
+    const SHARD_F: [&str; 27] = [
         "a_net_request_lends_its_priority_to_the_stack",
         "servers_a_test_leaves_do_not_use_up_the_cells",
         "two_shells_append_to_one_log",
@@ -79716,8 +79716,6 @@ pub fn app_main() -> i32 {
         "a_write_larger_than_one_grant_is_written_whole",
         "unrelated_families_do_not_contend",
         "a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in_part",
-        // (from shard d: the red ipc-kernel epic gate, runs 51874585350 and 51879287360: `smoke d` was cut at its 10 minutes, 360 s into its boot, with its last test about to end)
-        "memfsd_tmp_is_sized_from_the_ram_of_the_machine",
         // (from shard b, with the nine of shards c and d: the sockets epic's gate, 2026-12-27)
         "a_thread_made_suspended_and_resumed_at_once_is_never_left_parked",
     ];
@@ -79786,7 +79784,9 @@ pub fn app_main() -> i32 {
     ];
     // Shard `h` (11) is half of what shard `c` ran (the same gate: `kernel (smoke c)` was cut at its 10 minutes in two of its last three runs; 305 s of guest time in 32 tests, 13 of them
     // here, by the runner's time). `a_fork_with_100000_handles_works` stays in `c`: it failed in `h`. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_H: [&str; 13] = [
+    const SHARD_H: [&str; 14] = [
+        // (from shard f: smoke f took 561 of its 600 s on the sockets epic's gate, run 52423673952, this test 83 s of its 134 s of guest time; smoke h took 285 s)
+        "memfsd_tmp_is_sized_from_the_ram_of_the_machine",
         "launcher_gives_each_program_its_own_account_on_fsd",
         "a_store_through_a_shared_mapping_reaches_the_disk",
         "memfsd_survives_memory_pressure_from_quota_legal_clients",

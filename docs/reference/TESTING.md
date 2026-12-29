@@ -379,6 +379,8 @@ Not split under 420 s, and why: `models (loom, observers)` is one loom model, `r
 
 **Eleven new jobs are checks a ruleset must name** (the owner adds them after the epic merges into `main`): the model and host jobs (`models (pager, swap, 2)`, `models (objects, slots, 2)`, `models (loom, waits, 2)`, `models (objects, holds, 2)`, `models (objects, process table, 2)`, `host (kcore, part 2)`) and the boot jobs (`kernel (abi, part 3)`, `kernel (abi, part 4)`, `kernel (counts, part 2)`, `harness (fail-demo, part 2)`, `kernel (smoke m)`). The names of the other jobs are unchanged.
 
+Three more were split or rebalanced on the sockets epic's next gate (run 52423673952, 2026-12-28). `models (ledger)` (527 s) is two jobs, cut at the `fault-ledger-no-recheck` control (`models (ledger, 2)`; about half each, estimated from the run's log; the first run of the split is the proof). `kernel (smoke f)` (561 s) gave its longest test, `memfsd_tmp_is_sized_from_the_ram_of_the_machine` (83 s of its 134 s of guest time), to shard `h` (285 s). `kernel (ktest 4 harts, swap)` (495 s) was left: `fsd_maps_more_than_1024_files` is 148 s of its 205 s of guest time and the rest is mostly the build, so another slice would save under a minute and re-deal all four.
+
 ## What enforces this
 
 `scripts/check_docs.py` (part of the commit hook and of tier 0) refuses:
