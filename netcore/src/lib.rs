@@ -62,7 +62,7 @@ pub const TX_QUEUE_MAX: usize = 1000;
 pub const FRAME_SLOTS_MAX: usize = 4 * TX_QUEUE_MAX;
 /// The slots of the device's transmit ring (`netring::SLOTS`, which netd checks): the most frames the device can be holding.
 pub const TX_RING_FRAMES: usize = 128;
-/// The slots set aside that the queues of packets waiting for a neighbour may not take (D38, OD470), so that silent neighbours cannot fill the
+/// The slots set aside that the queues of packets waiting for a neighbour may not take (D38, OD471), so that silent neighbours cannot fill the
 /// slab: a transmit ring's worth for the transmit queue, and as many for each of the two loopback queues (TCP's and UDP's), which every poll
 /// empties. 3 × 128 = 384. See [`neighbour_share`].
 pub const FRAME_SET_ASIDE: usize = 3 * TX_RING_FRAMES;

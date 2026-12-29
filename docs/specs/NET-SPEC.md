@@ -944,7 +944,7 @@ It changes item 5 of the amendment of 2026-12-20 (second), where it says "loopba
 1. A UDP datagram that the stack sends to itself (127.0.0.0/8 or one of its own addresses) and finds no endpoint for is refused in the same pass, with no frame: the error is raised on the sender's endpoint. **No limit applies.**
 2. A port unreachable that goes to the wire is limited as the earlier amendment says: per peer (a burst of six, then one a second, a table of 1024 peers) and 1000 a second in all. Section 10's row is unchanged.
 
-## Amendment 2026-12-29: frame slots set aside from the neighbour queues (D38; OD470) — **user-approved**
+## Amendment 2026-12-29: frame slots set aside from the neighbour queues (D38; OD471) — **user-approved**
 
 **This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-29: the owner chose option (c) of D38 and approved one amendment to this spec describing the rule. The approval covers this amendment and no other. An agent may not amend a spec without it.**
 
