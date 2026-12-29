@@ -574,6 +574,13 @@ def ci_changes_problems(ci):
             out.append(f"ci.yml: job {name}'s `if:` does not test what `changes` found (SFU1)")
         if name != TOOL_BUILD_JOB and re.search(r"needs:.*\bqemu\b", job) and "needs.qemu.result == 'success'" not in c:
             out.append(f"ci.yml: job {name} needs `qemu` but its `if:` does not require `needs.qemu.result == 'success'` (!cancelled() would run it after a failed tool build)")
+    # FA0: the strict alloc check runs on every pull request that changes code, in `host`, unconditionally (the `docs` job has no cargo registry)
+    h = jobs.get("host", "")
+    steps = [s for s in re.split(r"^      - ", h, flags=re.M)[1:] if re.search(r"run: make alloc-check-strict$", s, re.M)]
+    hif = re.search(r"^    if:\s*(.*)$", h, re.M)
+    if (not steps or re.search(r"^        if:|continue-on-error", steps[0], re.M) or re.search(r"^    continue-on-error", h, re.M)
+            or not hif or hif.group(1).strip() != f"${{{{ !cancelled() && ({_FC} || {_O}docs_only != 'true') }}}}"):
+        out.append("ci.yml: the `host` job must run `make alloc-check-strict` in a step with no `if:` of its own, on every pull request that changes code (FA0)")
     d = jobs.get("docs", "")
     if d and (re.search(r"^    if:", d, re.M) or re.search(r"^    needs:", d, re.M)):
         out.append("ci.yml: the `docs` job must never skip: no `if:` and no `needs:` (SFU1)")
@@ -650,6 +657,10 @@ def ci_changes_self_test():
     plant("a shallow `docs` checkout", dj, dj.replace("fetch-depth: 0", "fetch-depth: 1"), "fetch-depth: 0")
     plant("the docs check run in `host` too", host, host + "      - run: python3 scripts/check_docs.py\n", "runs the docs check")
     ch = jobs["changes"]
+    strict = "      - name: The alloc check, strict (third-party sources verified)\n        run: make alloc-check-strict\n"
+    plant("a `host` job without the strict alloc check", strict, "", "alloc-check-strict")
+    plant("a strict alloc check run only in the epic gate", strict, strict.replace("        run:", f"        if: ${{{{ {SMOKE_IF} }}}}\n        run:"), "alloc-check-strict")
+    plant("a strict alloc check that swallows a failure", strict, strict.replace("strict\n", "strict || true\n"), "alloc-check-strict")
     plant("a `changes` job that does not run the script", ch, ch.replace("scripts/ci_changes.py", "true"), "must run scripts/ci_changes.py")
     plant("a `changes` job that does not export `docs_only`", ch, ch.replace("docs_only", "doc_only"), "export `docs_only`")
     plant("no `docs` job", dj, "", "`docs` is missing")

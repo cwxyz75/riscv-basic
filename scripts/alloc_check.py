@@ -14,7 +14,9 @@ This script computes what the `daemons` package links and holds it to `docs/refe
   * `into_box`, `from_box` and `try_to_vec` (falloc's calls whose types are `alloc`'s, which need no import to use) in a daemon or an alloc-free crate;
   * `or_abort` (the named startup helper): each daemon's count is printed, and may not rise above the table's.
 
-    alloc_check.py              check the tree (the commit hook and the feature gate run this)
+    alloc_check.py              check the tree (the commit hook and CI's `docs` job run this; a crate with no source in cargo's registry is only noted)
+    alloc_check.py --strict     the same, but a third-party crate that cannot be verified from its source is a failure (the feature gate: `make
+                                alloc-check-strict`, after `cargo fetch`, in CI's `host` job)
     alloc_check.py --report     also print the closure and every daemon's state
     alloc_check.py --self-test  plant each fault in a temporary tree and check that each fails (`make docs-check` runs this)
 
@@ -23,6 +25,7 @@ This script computes what the `daemons` package links and holds it to `docs/refe
 import contextlib
 import os
 import re
+import shutil
 import sys
 import tempfile
 
@@ -617,7 +620,7 @@ def alloc_imports(files, features):
 # ---------------------------------------------------------------------------------------------------------------------------------------------------------
 
 
-def check(root, report=False, registry=None):
+def check(root, report=False, registry=None, strict=False):
     """The problems of the tree at `root` (a list of lines; empty is a pass), and the report lines."""
     errs, rep = [], []
     ws = Workspace(root)
@@ -716,7 +719,11 @@ def check(root, report=False, registry=None):
                 % (name, ver, os.path.relpath(hit[0], src), ", ".join(sorted(on.get((name, ver), set()))) or "none")
             )
     if unseen:
-        rep.append("note: no source in cargo's registry (of it, or of a crate that depends on it), so \"no alloc\" is not verified here: %s" % ", ".join("%s %s" % k for k in sorted(unseen)))
+        what = "no source in cargo's registry (of it, or of a crate that depends on it), so \"no alloc\" is not verified here: %s" % ", ".join("%s %s" % k for k in sorted(unseen))
+        if strict:
+            errs.append("%s (--strict: run `cargo fetch --locked` first)" % what)
+        else:
+            rep.append("note: " + what)
     rep[0] = "closure of %s: %d workspace crates, %d third-party packages" % (PACKAGE, len(members), len(pk))
     for name, sigs in sorted(ws.sigs.items()):
         why = white.get(name, ("", ""))[1]
@@ -878,11 +885,13 @@ def build(root, fault=None):
 def self_test():
     ok = True
 
-    def run(fault):
+    def run(fault, strict=False, missing=()):
         with tempfile.TemporaryDirectory() as t:
             build(t, fault)
+            for m in missing:
+                shutil.rmtree(os.path.join(t, "registry", m))
             try:
-                return check(t, registry=[os.path.join(t, "registry")])[0]
+                return check(t, registry=[os.path.join(t, "registry")], strict=strict)[0]
             except Refuse as e:
                 return [str(e)]
 
@@ -923,6 +932,19 @@ def self_test():
     expect("or-abort-rise", "daemon `d2` has 2 `or_abort` sites")
     expect("or-abort-fall", "fewer than the table")
 
+    # the registry: a missing source is a note without --strict and a failure with it (the crate's own, and one only asked for below it)
+    for missing, strict, needle in (
+        ((), True, None),
+        (("tp-1.2.3", "tpleaf-0.1.0"), False, None),
+        (("tp-1.2.3", "tpleaf-0.1.0"), True, "not verified here: tp 1.2.3, tpleaf 0.1.0"),
+        (("tpleaf-0.1.0",), True, "not verified here: tpleaf 0.1.0"),
+        (("tp-1.2.3",), True, "not verified here: tp 1.2.3, tpleaf 0.1.0"),
+    ):
+        errs = run(None, strict, missing)
+        if (errs != []) if needle is None else (len(errs) != 1 or needle not in errs[0]):
+            print("alloc_check self-test: registry without %r, strict=%s: expected %r, got %r" % (missing, strict, needle, errs))
+            ok = False
+
     # the small TOML reader against tomllib, on this repository's manifests and lock, where the interpreter has both
     try:
         import tomllib
@@ -948,15 +970,16 @@ def self_test():
 def main(argv):
     if argv[1:] == ["--self-test"]:
         return self_test()
-    if argv[1:] not in ([], ["--report"]):
+    if argv[1:] not in ([], ["--report"], ["--strict"]):
         print(__doc__)
         return 2
     try:
-        errs, rep = check(ROOT, report=bool(argv[1:]))
+        report = argv[1:] == ["--report"]
+        errs, rep = check(ROOT, report=report, strict=argv[1:] == ["--strict"])
     except Refuse as e:
         print(e)
         return 1
-    for line in rep if argv[1:] else [r for r in rep if r.startswith("note")]:
+    for line in rep if report else [r for r in rep if r.startswith("note")]:
         print(line)
     if errs:
         print("alloc_check: the daemons' closure breaks the rule of docs/reference/ALLOC-ALLOW.md (OD422):")
