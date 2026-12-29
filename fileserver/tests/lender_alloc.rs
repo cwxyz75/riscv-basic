@@ -212,3 +212,38 @@ fn an_open_refused_after_its_lender_was_counted_gives_the_count_back() {
     );
     assert!(!ok && lenders > 0, "a failed truncate gives its count back");
 }
+
+/// FA6: a `CREATE` open whose connection is refused for memory leaves no file behind, with whichever allocation of the request refused as well (the undo needs none).
+#[test]
+fn a_refused_create_open_leaves_no_file() {
+    for persist in [false, true] {
+        for n in 1..200 {
+            let mut f = world();
+            f.srv.link.add_refusal = Some(svc::Refuse::NoMemory);
+            let msg = encode(op::OPEN, proto::file::flags::CREATE, pr::READ, "new");
+            let ch = f.channel();
+            f.srv.link.replies.clear();
+            failalloc::start(n);
+            failalloc::set_persist(persist);
+            failalloc::arm();
+            f.srv.request(
+                Req {
+                    key: f.root,
+                    rid: 0,
+                },
+                &msg,
+                Some(ch),
+            );
+            let made = failalloc::disarm();
+            failalloc::set_persist(false);
+            failalloc::start(0);
+            assert!(
+                f.srv.backend.fs.lookup(memfs::ROOT, b"new").is_err(),
+                "n = {n}, persist = {persist}: the file was left"
+            );
+            if made < n {
+                break;
+            }
+        }
+    }
+}

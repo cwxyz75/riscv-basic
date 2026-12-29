@@ -5,7 +5,10 @@
 // (the model walk is written for clarity: its tuples of bytes and its `map(|x| x.mtime = now)` updates stay as they are)
 #![allow(clippy::type_complexity, clippy::option_map_unit_fn)]
 
+#[path = "common/owned.rs"]
+mod owned;
 use memfs::{AttrType, Error, Fs, Kind, Limits, NodeId, Term, ROOT};
+use owned::{Owned, OwnedTerm};
 use std::collections::BTreeMap;
 
 fn u64v(v: u64) -> Vec<u8> {
@@ -20,7 +23,7 @@ fn paths(fs: &Fs, dir: NodeId, index: &[u8], term: &Term) -> Vec<String> {
         .unwrap()
         .hits
         .into_iter()
-        .map(|h| String::from_utf8(h.path).unwrap())
+        .map(|h| String::from_utf8(h.path.to_vec()).unwrap())
         .collect()
 }
 
@@ -28,37 +31,34 @@ fn paths(fs: &Fs, dir: NodeId, index: &[u8], term: &Term) -> Vec<String> {
 
 #[test]
 fn attributes_set_get_replace_remove_list() {
-    let mut fs = Fs::new(Limits::default());
+    let mut fs = Fs::new(Limits::default()).unwrap();
     let f = fs.create_file(ROOT, b"f").unwrap();
-    assert_eq!(fs.attr_get(f, b"color"), Err(Error::NoAttr));
+    assert_eq!(fs.get_attr(f, b"color"), Err(Error::NoAttr));
     fs.attr_set(f, b"color", AttrType::Text, b"red").unwrap();
     fs.attr_set(f, b"age", AttrType::U64, &u64v(7)).unwrap();
     assert_eq!(
-        fs.attr_get(f, b"color"),
+        fs.get_attr(f, b"color"),
         Ok((AttrType::Text, b"red".to_vec()))
     );
     fs.attr_set(f, b"color", AttrType::Text, b"blue").unwrap();
     assert_eq!(
-        fs.attr_get(f, b"color"),
+        fs.get_attr(f, b"color"),
         Ok((AttrType::Text, b"blue".to_vec())),
         "set replaces"
     );
-    assert_eq!(
-        fs.attr_list(f),
-        Ok(vec![b"age".to_vec(), b"color".to_vec()])
-    );
+    assert_eq!(fs.attrs_of(f), Ok(vec![b"age".to_vec(), b"color".to_vec()]));
     fs.attr_remove(f, b"age").unwrap();
     assert_eq!(fs.attr_remove(f, b"age"), Err(Error::NoAttr));
-    assert_eq!(fs.attr_list(f), Ok(vec![b"color".to_vec()]));
+    assert_eq!(fs.attrs_of(f), Ok(vec![b"color".to_vec()]));
     // a directory has attributes too
     let d = fs.mkdir(ROOT, b"d").unwrap();
     fs.attr_set(d, b"tag", AttrType::Bytes, &[0, 1, 2]).unwrap();
-    assert_eq!(fs.attr_list(d), Ok(vec![b"tag".to_vec()]));
+    assert_eq!(fs.attrs_of(d), Ok(vec![b"tag".to_vec()]));
 }
 
 #[test]
 fn attribute_names_values_and_types_are_checked() {
-    let mut fs = Fs::new(Limits::default());
+    let mut fs = Fs::new(Limits::default()).unwrap();
     let f = fs.create_file(ROOT, b"f").unwrap();
     for bad in [
         &b""[..],
@@ -103,7 +103,7 @@ fn attribute_names_values_and_types_are_checked() {
 
 #[test]
 fn a_read_only_node_refuses_attribute_changes_but_reads_them() {
-    let mut fs = Fs::new(Limits::default());
+    let mut fs = Fs::new(Limits::default()).unwrap();
     let f = fs.create_file(ROOT, b"f").unwrap();
     fs.attr_set(f, b"k", AttrType::Bytes, b"v").unwrap();
     fs.set_readonly(f).unwrap();
@@ -112,7 +112,7 @@ fn a_read_only_node_refuses_attribute_changes_but_reads_them() {
         Err(Error::ReadOnly)
     );
     assert_eq!(fs.attr_remove(f, b"k"), Err(Error::ReadOnly));
-    assert_eq!(fs.attr_get(f, b"k"), Ok((AttrType::Bytes, b"v".to_vec())));
+    assert_eq!(fs.get_attr(f, b"k"), Ok((AttrType::Bytes, b"v".to_vec())));
     let img = fs.add_image_file(ROOT, b"img", 0, 10).unwrap();
     assert_eq!(
         fs.attr_set(img, b"k", AttrType::Bytes, b"v"),
@@ -126,7 +126,8 @@ fn attributes_are_charged_to_the_metadata_quota_and_come_back() {
     let mut fs = Fs::new(Limits {
         max_meta: 400,
         ..Limits::default()
-    });
+    })
+    .unwrap();
     let f = fs.create_file(ROOT, b"f").unwrap(); // 97
     let base = fs.meta_used();
     fs.attr_set(f, b"k", AttrType::Bytes, &[0u8; 100]).unwrap(); // 1 + 100 + 32
@@ -154,7 +155,7 @@ fn attributes_are_charged_to_the_metadata_quota_and_come_back() {
 
 #[test]
 fn modification_times_follow_content_changes_only() {
-    let mut fs = Fs::new(Limits::default());
+    let mut fs = Fs::new(Limits::default()).unwrap();
     fs.set_time(100);
     let d = fs.mkdir(ROOT, b"d").unwrap();
     let f = fs.create_file(d, b"f").unwrap();
@@ -195,13 +196,13 @@ fn modification_times_follow_content_changes_only() {
 
 #[test]
 fn make_index_rules_and_the_backfill() {
-    let mut fs = Fs::new(Limits::default());
+    let mut fs = Fs::new(Limits::default()).unwrap();
     let a = fs.create_file(ROOT, b"a").unwrap();
     let b = fs.create_file(ROOT, b"b").unwrap();
     fs.attr_set(a, b"year", AttrType::U64, &u64v(1999)).unwrap();
     fs.attr_set(b, b"year", AttrType::U64, &u64v(2005)).unwrap();
     assert_eq!(
-        fs.query(ROOT, b"year", &Term::Eq(u64v(1999)), None, 10),
+        fs.query(ROOT, b"year", &Term::Eq(&u64v(1999)), None, 10),
         Err(Error::NoIndex),
         "no index yet"
     );
@@ -213,7 +214,7 @@ fn make_index_rules_and_the_backfill() {
         "built-ins need none"
     );
     assert_eq!(
-        paths(&fs, ROOT, b"year", &Term::Eq(u64v(1999))),
+        paths(&fs, ROOT, b"year", &Term::Eq(&u64v(1999))),
         vec!["a"],
         "back-filled"
     );
@@ -221,37 +222,37 @@ fn make_index_rules_and_the_backfill() {
     let c = fs.create_file(ROOT, b"c").unwrap();
     fs.attr_set(c, b"year", AttrType::U64, &u64v(1999)).unwrap();
     assert_eq!(
-        paths(&fs, ROOT, b"year", &Term::Eq(u64v(1999))),
+        paths(&fs, ROOT, b"year", &Term::Eq(&u64v(1999))),
         vec!["a", "c"]
     );
     fs.attr_set(c, b"year", AttrType::U64, &u64v(3000)).unwrap();
     assert_eq!(
-        paths(&fs, ROOT, b"year", &Term::Eq(u64v(1999))),
+        paths(&fs, ROOT, b"year", &Term::Eq(&u64v(1999))),
         vec!["a"],
         "a changed value leaves its old key"
     );
     fs.attr_remove(a, b"year").unwrap();
     assert!(
-        paths(&fs, ROOT, b"year", &Term::Eq(u64v(1999))).is_empty(),
+        paths(&fs, ROOT, b"year", &Term::Eq(&u64v(1999))).is_empty(),
         "a removed attribute leaves the index"
     );
-    assert_eq!(fs.indexes(), vec![(b"year".to_vec(), AttrType::U64)]);
+    assert_eq!(fs.index_list(), vec![(b"year".to_vec(), AttrType::U64)]);
 }
 
 #[test]
 fn an_attribute_of_another_type_is_not_in_the_index() {
-    let mut fs = Fs::new(Limits::default());
+    let mut fs = Fs::new(Limits::default()).unwrap();
     let a = fs.create_file(ROOT, b"a").unwrap();
     let b = fs.create_file(ROOT, b"b").unwrap();
     fs.attr_set(a, b"v", AttrType::U64, &u64v(5)).unwrap();
     fs.attr_set(b, b"v", AttrType::Bytes, &u64v(5)).unwrap();
     fs.make_index(b"v", AttrType::U64).unwrap();
-    assert_eq!(paths(&fs, ROOT, b"v", &Term::Eq(u64v(5))), vec!["a"]);
+    assert_eq!(paths(&fs, ROOT, b"v", &Term::Eq(&u64v(5))), vec!["a"]);
 }
 
 #[test]
 fn values_over_255_bytes_cannot_be_indexed() {
-    let mut fs = Fs::new(Limits::default());
+    let mut fs = Fs::new(Limits::default()).unwrap();
     let a = fs.create_file(ROOT, b"a").unwrap();
     fs.attr_set(a, b"s", AttrType::Bytes, &[7u8; 256]).unwrap();
     assert_eq!(
@@ -259,7 +260,7 @@ fn values_over_255_bytes_cannot_be_indexed() {
         Err(Error::TooBig),
         "the back-fill meets a long value"
     );
-    assert!(fs.indexes().is_empty(), "nothing changed");
+    assert!(fs.index_list().is_empty(), "nothing changed");
     // a long value of another type does not matter
     fs.attr_remove(a, b"s").unwrap();
     fs.attr_set(a, b"s", AttrType::Bytes, &[7u8; 255]).unwrap();
@@ -269,7 +270,7 @@ fn values_over_255_bytes_cannot_be_indexed() {
         Err(Error::TooBig)
     );
     assert_eq!(
-        fs.attr_get(a, b"s").unwrap().1.len(),
+        fs.get_attr(a, b"s").unwrap().1.len(),
         255,
         "refused, the old value stays"
     );
@@ -278,7 +279,7 @@ fn values_over_255_bytes_cannot_be_indexed() {
 
 #[test]
 fn keys_order_by_type() {
-    let mut fs = Fs::new(Limits::default());
+    let mut fs = Fs::new(Limits::default()).unwrap();
     fs.make_index(b"n", AttrType::I64).unwrap();
     fs.make_index(b"u", AttrType::U64).unwrap();
     for (name, n) in [
@@ -308,31 +309,34 @@ fn keys_order_by_type() {
 
 #[test]
 fn range_bounds_are_inclusive_below_and_exclusive_above() {
-    let mut fs = Fs::new(Limits::default());
+    let mut fs = Fs::new(Limits::default()).unwrap();
     fs.make_index(b"k", AttrType::U64).unwrap();
     for n in [10u64, 20, 30, 40] {
         let f = fs.create_file(ROOT, format!("f{n}").as_bytes()).unwrap();
         fs.attr_set(f, b"k", AttrType::U64, &u64v(n)).unwrap();
     }
-    let r = |lo: Option<u64>, hi: Option<u64>| Term::Range {
+    let r = |lo: Option<u64>, hi: Option<u64>| OwnedTerm::Range {
         lo: lo.map(u64v),
         hi: hi.map(u64v),
     };
     assert_eq!(
-        paths(&fs, ROOT, b"k", &r(Some(20), Some(40))),
+        paths(&fs, ROOT, b"k", &r(Some(20), Some(40)).term()),
         vec!["f20", "f30"]
     );
     assert_eq!(
-        paths(&fs, ROOT, b"k", &r(Some(20), None)),
+        paths(&fs, ROOT, b"k", &r(Some(20), None).term()),
         vec!["f20", "f30", "f40"]
     );
-    assert_eq!(paths(&fs, ROOT, b"k", &r(None, Some(20))), vec!["f10"]);
     assert_eq!(
-        paths(&fs, ROOT, b"k", &r(Some(25), Some(25))),
+        paths(&fs, ROOT, b"k", &r(None, Some(20)).term()),
+        vec!["f10"]
+    );
+    assert_eq!(
+        paths(&fs, ROOT, b"k", &r(Some(25), Some(25)).term()),
         Vec::<String>::new()
     );
     assert_eq!(
-        fs.query(ROOT, b"k", &Term::Eq(vec![1, 2]), None, 10),
+        fs.query(ROOT, b"k", &Term::Eq(&[1, 2]), None, 10),
         Err(Error::BadValue),
         "a term must fit the type"
     );
@@ -340,7 +344,7 @@ fn range_bounds_are_inclusive_below_and_exclusive_above() {
 
 #[test]
 fn a_query_returns_only_nodes_strictly_below_the_directory_it_is_asked_through() {
-    let mut fs = Fs::new(Limits::default());
+    let mut fs = Fs::new(Limits::default()).unwrap();
     fs.make_index(b"t", AttrType::Text).unwrap();
     let a = fs.mkdir(ROOT, b"a").unwrap();
     let ab = fs.mkdir(a, b"b").unwrap();
@@ -354,7 +358,7 @@ fn a_query_returns_only_nodes_strictly_below_the_directory_it_is_asked_through()
     mk(ab, "f2");
     mk(b, "f3");
     fs.attr_set(a, b"t", AttrType::Text, b"x").unwrap();
-    let eq = Term::Eq(b"x".to_vec());
+    let eq = Term::Eq(b"x");
     // (equal keys order by node id: a, f1, f2, f3 were created in that order)
     assert_eq!(
         paths(&fs, ROOT, b"t", &eq),
@@ -373,19 +377,19 @@ fn a_query_returns_only_nodes_strictly_below_the_directory_it_is_asked_through()
 
 #[test]
 fn nodes_unlinked_while_open_are_not_returned() {
-    let mut fs = Fs::new(Limits::default());
+    let mut fs = Fs::new(Limits::default()).unwrap();
     fs.make_index(b"t", AttrType::Text).unwrap();
     let f = fs.create_file(ROOT, b"f").unwrap();
     fs.attr_set(f, b"t", AttrType::Text, b"x").unwrap();
     fs.retain(f).unwrap(); // a connection holds it
     fs.unlink(ROOT, b"f").unwrap();
-    assert!(paths(&fs, ROOT, b"t", &Term::Eq(b"x".to_vec())).is_empty());
+    assert!(paths(&fs, ROOT, b"t", &Term::Eq(b"x")).is_empty());
     fs.release(f);
 }
 
 #[test]
 fn paging_with_after_and_the_result_limit() {
-    let mut fs = Fs::new(Limits::default());
+    let mut fs = Fs::new(Limits::default()).unwrap();
     fs.make_index(b"k", AttrType::U64).unwrap();
     for i in 0..25u64 {
         let f = fs.create_file(ROOT, format!("f{i:02}").as_bytes()).unwrap();
@@ -405,12 +409,12 @@ fn paging_with_after_and_the_result_limit() {
             )
             .unwrap();
         assert!(r.hits.len() <= 7);
-        seen.extend(r.hits.iter().map(|h| h.path.clone()));
+        seen.extend(r.hits.iter().map(|h| h.path.to_vec()));
         if !r.more {
             break;
         }
         let last = r.hits.last().unwrap();
-        after = Some((last.key.clone(), last.id));
+        after = Some((last.key.to_vec(), last.id));
     }
     let want: Vec<Vec<u8>> = (0..25).map(|i| format!("f{i:02}").into_bytes()).collect();
     assert_eq!(
@@ -425,7 +429,7 @@ fn paging_with_after_and_the_result_limit() {
 
 #[test]
 fn the_built_in_indexes_name_size_and_mtime() {
-    let mut fs = Fs::new(Limits::default());
+    let mut fs = Fs::new(Limits::default()).unwrap();
     fs.set_time(1000);
     let d = fs.mkdir(ROOT, b"d").unwrap();
     let a = fs.create_file(d, b"alpha").unwrap();
@@ -434,7 +438,7 @@ fn the_built_in_indexes_name_size_and_mtime() {
     let b = fs.create_file(ROOT, b"beta").unwrap();
     fs.write(b, 0, b"123").unwrap();
     assert_eq!(
-        paths(&fs, ROOT, b"name", &Term::Eq(b"alpha".to_vec())),
+        paths(&fs, ROOT, b"name", &Term::Eq(b"alpha")),
         vec!["d/alpha"]
     );
     assert_eq!(
@@ -442,16 +446,17 @@ fn the_built_in_indexes_name_size_and_mtime() {
             &fs,
             ROOT,
             b"name",
-            &Term::Range {
+            &OwnedTerm::Range {
                 lo: Some(b"b".to_vec()),
                 hi: None
             }
+            .term()
         ),
         vec!["beta", "d"],
         "names compare bytewise: beta and d are at or after b"
     );
     assert_eq!(
-        paths(&fs, ROOT, b"size", &Term::Eq(u64v(5))),
+        paths(&fs, ROOT, b"size", &Term::Eq(&u64v(5))),
         vec!["d/alpha"]
     );
     assert_eq!(
@@ -459,15 +464,16 @@ fn the_built_in_indexes_name_size_and_mtime() {
             &fs,
             ROOT,
             b"size",
-            &Term::Range {
+            &OwnedTerm::Range {
                 lo: Some(u64v(1)),
                 hi: Some(u64v(5))
             }
+            .term()
         ),
         vec!["d", "beta"]
     );
     assert_eq!(
-        paths(&fs, ROOT, b"size", &Term::Eq(u64v(1))),
+        paths(&fs, ROOT, b"size", &Term::Eq(&u64v(1))),
         vec!["d"],
         "a directory's size is its entry count"
     );
@@ -476,10 +482,11 @@ fn the_built_in_indexes_name_size_and_mtime() {
             &fs,
             ROOT,
             b"mtime",
-            &Term::Range {
+            &OwnedTerm::Range {
                 lo: Some(u64v(2000)),
                 hi: None
             }
+            .term()
         ),
         vec!["beta"]
     );
@@ -487,10 +494,11 @@ fn the_built_in_indexes_name_size_and_mtime() {
         &fs,
         ROOT,
         b"mtime",
-        &Term::Range {
+        &OwnedTerm::Range {
             lo: Some(u64v(0)),
             hi: Some(u64v(2000)),
-        },
+        }
+        .term(),
     );
     assert_eq!(both, vec!["d", "d/alpha"]);
     // an index of the same name as a built-in cannot be made
@@ -501,13 +509,13 @@ fn the_built_in_indexes_name_size_and_mtime() {
 
 #[test]
 fn symlinks_hold_relative_targets_and_are_never_followed() {
-    let mut fs = Fs::new(Limits::default());
+    let mut fs = Fs::new(Limits::default()).unwrap();
     let d = fs.mkdir(ROOT, b"d").unwrap();
     let e = fs.mkdir(d, b"e").unwrap();
     let t = fs.create_file(d, b"target").unwrap();
     let l = fs.symlink(e, b"link", b"../target", ROOT).unwrap();
     assert_eq!(fs.kind(l), Ok(Kind::Symlink));
-    assert_eq!(fs.read_link(l), Ok(b"../target".to_vec()));
+    assert_eq!(fs.target_of(l), Ok(b"../target".to_vec()));
     assert_eq!(fs.size(l), Ok(9));
     assert_eq!(
         fs.lookup(e, b"link"),
@@ -515,13 +523,13 @@ fn symlinks_hold_relative_targets_and_are_never_followed() {
         "lookup returns the link, not its target"
     );
     assert_ne!(fs.lookup(e, b"link"), Ok(t));
-    assert_eq!(fs.read(l, 0, 10), Err(Error::Invalid));
+    assert_eq!(fs.read_v(l, 0, 10), Err(Error::Invalid));
     assert_eq!(fs.write(l, 0, b"x"), Err(Error::Invalid));
     assert_eq!(fs.set_size(l, 0), Err(Error::Invalid));
-    assert_eq!(fs.read_link(t), Err(Error::Invalid));
-    assert_eq!(fs.read_link(d), Err(Error::IsDirectory));
+    assert_eq!(fs.target_of(t), Err(Error::Invalid));
+    assert_eq!(fs.target_of(d), Err(Error::IsDirectory));
     assert_eq!(
-        fs.read_dir(e, None, 10).unwrap(),
+        fs.dir_list(e, None, 10).unwrap(),
         vec![(b"link".to_vec(), Kind::Symlink)]
     );
     // unlink like a file; the cost comes back
@@ -533,7 +541,7 @@ fn symlinks_hold_relative_targets_and_are_never_followed() {
 
 #[test]
 fn a_symlink_may_not_climb_above_the_connection_root() {
-    let mut fs = Fs::new(Limits::default());
+    let mut fs = Fs::new(Limits::default()).unwrap();
     let a = fs.mkdir(ROOT, b"a").unwrap();
     let b = fs.mkdir(a, b"b").unwrap();
     // created through the root: the link's directory is `b`, depth 2
@@ -554,7 +562,7 @@ fn a_symlink_may_not_climb_above_the_connection_root() {
         let r = fs.symlink(b, b"l", target, ROOT);
         assert_eq!(r.is_ok(), ok, "{:?}", String::from_utf8_lossy(target));
         if let Ok(id) = r {
-            assert_eq!(fs.read_link(id).unwrap(), target);
+            assert_eq!(fs.target_of(id).unwrap(), target);
             fs.unlink(b, b"l").unwrap();
         } else {
             assert_eq!(r, Err(Error::BadTarget));
@@ -580,7 +588,7 @@ fn a_symlink_may_not_climb_above_the_connection_root() {
 fn a_hostile_writers_links_do_not_extend_a_readers_reach() {
     // the writer plants `link -> ../secret` and `link -> /home/secret` in a shared directory; a reader holding only that
     // directory connection (root = the directory) cannot even have them created, and the server never follows one
-    let mut fs = Fs::new(Limits::default());
+    let mut fs = Fs::new(Limits::default()).unwrap();
     let shared = fs.mkdir(ROOT, b"shared").unwrap();
     assert_eq!(
         fs.symlink(shared, b"up", b"../secret", shared),
@@ -727,7 +735,7 @@ impl Model {
         &self,
         dir: &[u8],
         index: &[u8],
-        term: &Term,
+        term: &OwnedTerm,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error> {
         let ty = match index {
             b"name" => AttrType::Bytes,
@@ -736,8 +744,8 @@ impl Model {
         };
         let enc = |v: &Vec<u8>| model_key(ty, v).ok_or(Error::BadValue);
         let (lo, hi, eq) = match term {
-            Term::Eq(v) => (None, None, Some(enc(v)?)),
-            Term::Range { lo, hi } => (
+            OwnedTerm::Eq(v) => (None, None, Some(enc(v)?)),
+            OwnedTerm::Range { lo, hi } => (
                 lo.as_ref().map(enc).transpose()?,
                 hi.as_ref().map(enc).transpose()?,
                 None,
@@ -779,7 +787,7 @@ fn a_random_walk_agrees_with_the_path_keyed_model() {
     let attr_names: [&[u8]; 3] = [b"a", b"b", b"c"];
     for seed in 1..=60u64 {
         let mut r = Rng(seed * 7919 + 13);
-        let mut fs = Fs::new(Limits::default());
+        let mut fs = Fs::new(Limits::default()).unwrap();
         let mut m = Model {
             nodes: BTreeMap::new(),
             indexes: BTreeMap::new(),
@@ -1018,17 +1026,17 @@ fn a_random_walk_agrees_with_the_path_keyed_model() {
                         }
                     };
                     let term = match r.below(3) {
-                        0 => Term::Eq(val(&mut r)),
-                        1 => Term::Range {
+                        0 => OwnedTerm::Eq(val(&mut r)),
+                        1 => OwnedTerm::Range {
                             lo: Some(val(&mut r)),
                             hi: None,
                         },
-                        _ => Term::Range {
+                        _ => OwnedTerm::Range {
                             lo: Some(val(&mut r)),
                             hi: Some(val(&mut r)),
                         },
                     };
-                    let got = fs.query(walk(&fs, &d), &index, &term, None, 1000);
+                    let got = fs.query(walk(&fs, &d), &index, &term.term(), None, 1000);
                     match m.query(&d, &index, &term) {
                         Err(e) => assert_eq!(got.map(|_| ()), Err(e), "seed {seed} step {step}"),
                         Ok(mut want) => {
@@ -1039,7 +1047,7 @@ fn a_random_walk_agrees_with_the_path_keyed_model() {
                             let have: Vec<(Vec<u8>, Vec<u8>)> = got
                                 .hits
                                 .iter()
-                                .map(|h| (h.key.clone(), h.path.clone()))
+                                .map(|h| (h.key.to_vec(), h.path.to_vec()))
                                 .collect();
                             assert_eq!(
                                 have,
@@ -1064,7 +1072,7 @@ fn a_random_walk_agrees_with_the_path_keyed_model() {
                     String::from_utf8_lossy(p)
                 );
                 assert_eq!(
-                    fs.attr_list(id).unwrap(),
+                    fs.attrs_of(id).unwrap(),
                     n.attrs.keys().cloned().collect::<Vec<_>>()
                 );
             }
@@ -1082,19 +1090,19 @@ fn a_random_walk_agrees_with_the_path_keyed_model() {
 /// the short one (and the quota counts what is there).
 #[test]
 fn a_value_of_four_kib_sets_and_reads_back_and_one_more_byte_is_too_big() {
-    let mut fs = Fs::new(Limits::default());
+    let mut fs = Fs::new(Limits::default()).unwrap();
     let f = fs.create_file(ROOT, b"f").unwrap();
     for n in [1024usize, 1025, 3000, 4096] {
         let v: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
         fs.attr_set(f, b"big", AttrType::Bytes, &v).unwrap();
-        assert_eq!(fs.attr_get(f, b"big"), Ok((AttrType::Bytes, v)), "{n}");
+        assert_eq!(fs.get_attr(f, b"big"), Ok((AttrType::Bytes, v)), "{n}");
     }
     assert_eq!(
         fs.attr_set(f, b"big", AttrType::Bytes, &vec![0u8; 4097]),
         Err(Error::TooBig)
     );
     assert_eq!(
-        fs.attr_get(f, b"big").unwrap().1.len(),
+        fs.get_attr(f, b"big").unwrap().1.len(),
         4096,
         "a refused set changes nothing"
     );
@@ -1106,7 +1114,7 @@ fn a_value_of_four_kib_sets_and_reads_back_and_one_more_byte_is_too_big() {
 /// IOL2: there is no count of indexes (the 17th was `Quota`); what bounds them is the metadata quota each pays.
 #[test]
 fn twenty_indexes_are_made_and_the_quota_is_what_bounds_them() {
-    let mut fs = Fs::new(Limits::default());
+    let mut fs = Fs::new(Limits::default()).unwrap();
     let f = fs.create_file(ROOT, b"f").unwrap();
     for i in 0..20 {
         let name = format!("idx{i:02}");
@@ -1114,11 +1122,11 @@ fn twenty_indexes_are_made_and_the_quota_is_what_bounds_them() {
             .unwrap();
         fs.make_index(name.as_bytes(), AttrType::Text).unwrap();
     }
-    assert_eq!(fs.indexes().len(), 20);
+    assert_eq!(fs.index_list().len(), 20);
     for i in 0..20 {
         let name = format!("idx{i:02}");
         let r = fs
-            .query(ROOT, name.as_bytes(), &Term::Eq(b"v".to_vec()), None, 10)
+            .query(ROOT, name.as_bytes(), &Term::Eq(b"v"), None, 10)
             .unwrap();
         assert_eq!(r.hits.len(), 1, "{name}");
     }
@@ -1126,7 +1134,8 @@ fn twenty_indexes_are_made_and_the_quota_is_what_bounds_them() {
     let mut fs = Fs::new(Limits {
         max_meta: 600,
         ..Limits::default()
-    });
+    })
+    .unwrap();
     let mut made = 0;
     let err = loop {
         match fs.make_index(format!("i{made}").as_bytes(), AttrType::Text) {

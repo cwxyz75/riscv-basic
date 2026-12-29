@@ -5,6 +5,9 @@
 use doofs::{Fs, FsError};
 use fsfmt::{check, mkfs, mount, verify_all, MemDevice};
 use memfs::{AttrType, Error, Limits, Term};
+#[path = "../../memfs/tests/common/owned.rs"]
+mod owned;
+use owned::{Owned, OwnedTerm};
 use std::collections::BTreeMap;
 
 thread_local! {
@@ -73,7 +76,7 @@ impl Pair {
         let d = Fs::open(mount(dev).unwrap(), LIMITS).unwrap();
         let mut map = BTreeMap::new();
         map.insert(0, 0);
-        let mut m = memfs::Fs::new(LIMITS);
+        let mut m = memfs::Fs::new(LIMITS).unwrap();
         m.set_time(1000);
         let mut d = d;
         d.set_time(1000);
@@ -133,7 +136,7 @@ impl Pair {
         let mut work = vec![0u32];
         while let Some(dir) = work.pop() {
             let dd = self.did(dir);
-            let lm = self.m.read_dir(dir, None, 1000).unwrap();
+            let lm = self.m.dir_list(dir, None, 1000).unwrap();
             let ld = self.d.read_dir(dd, None, 1000).unwrap();
             assert_eq!(lm.len(), ld.len(), "entries of {dir}");
             for ((nm, km), (nd, kd)) in lm.iter().zip(ld.iter()) {
@@ -146,7 +149,7 @@ impl Pair {
                 match km {
                     memfs::Kind::Dir => work.push(cm),
                     memfs::Kind::File => {
-                        let a = self.m.read(cm, 0, usize::MAX >> 4).unwrap();
+                        let a = self.m.read_v(cm, 0, usize::MAX >> 4).unwrap();
                         let b = self.d.read(cd, 0, usize::MAX >> 4).unwrap();
                         assert!(a == b, "contents of {nm:?}");
                     }
@@ -183,18 +186,22 @@ impl Pair {
         for id in self.ids.clone() {
             self.compare_node(id);
             let did = self.did(id);
-            let (m, d) = (self.m.attr_list(id), self.d.attr_list(did));
+            let (m, d) = (self.m.attrs_of(id), self.d.attr_list(did));
             if let Some(names) = same("attr list", m, d) {
                 for n in names {
                     same(
                         "attr value",
-                        self.m.attr_get(id, &n),
+                        self.m.get_attr(id, &n),
                         self.d.attr_get(did, &n),
                     );
                 }
             }
         }
-        assert_eq!(self.m.indexes(), self.d.indexes().unwrap(), "the indexes");
+        assert_eq!(
+            self.m.index_list(),
+            self.d.indexes().unwrap(),
+            "the indexes"
+        );
     }
 
     /// A random query through both, compared as sets ordered by (key, path): the tie-break by node id differs between the
@@ -221,12 +228,12 @@ impl Pair {
         };
         let hint = r.below(3);
         let term = match r.below(3) {
-            0 => Term::Eq(enc(r, hint)),
-            1 => Term::Range {
+            0 => OwnedTerm::Eq(enc(r, hint)),
+            1 => OwnedTerm::Range {
                 lo: Some(enc(r, hint)),
                 hi: None,
             },
-            _ => Term::Range {
+            _ => OwnedTerm::Range {
                 lo: if r.below(2) == 0 {
                     None
                 } else {
@@ -235,12 +242,12 @@ impl Pair {
                 hi: Some(enc(r, hint)),
             },
         };
-        self.compare_query(dir, index, &term, what);
+        self.compare_query(dir, index, &term.term(), what);
     }
 
     /// One query through both. doofs's pages are followed to the end (a page's size depends on its work budget: `more` with a resume
     /// cursor, not `max`, may end one) and compared with memfs's as sets.
-    fn compare_query(&mut self, dir: u32, index: &[u8], term: &Term, what: &str) {
+    fn compare_query(&mut self, dir: u32, index: &[u8], term: &Term<'_>, what: &str) {
         let m = self.m.query(dir, index, term, None, 1000);
         let d = self.d.query(self.did(dir), index, term, None, 1000);
         match (m, d) {
@@ -249,7 +256,7 @@ impl Pair {
                 let mut x: Vec<_> = a
                     .hits
                     .iter()
-                    .map(|h| (h.key.clone(), h.path.clone()))
+                    .map(|h| (h.key.to_vec(), h.path.to_vec()))
                     .collect();
                 let mut y: Vec<_> = b
                     .hits
@@ -524,7 +531,11 @@ fn run(seed: u64, steps: usize) {
                     [0, 3, 4090, 4096, 9000][r.below(5)],
                     [1, 10, 5000, 30000][r.below(4)],
                 );
-                same(&what, p.m.read(id, off, len), p.d.read(p.did(id), off, len));
+                same(
+                    &what,
+                    p.m.read_v(id, off, len),
+                    p.d.read(p.did(id), off, len),
+                );
             }
             18 => {
                 let id = p.pick(&mut r);
@@ -551,7 +562,7 @@ fn run(seed: u64, steps: usize) {
                 let max = [1, 3, 1000][r.below(3)];
                 same(
                     &what,
-                    p.m.read_dir(dir, after, max),
+                    p.m.dir_list(dir, after, max),
                     p.d.read_dir(p.did(dir), after, max),
                 );
             }
@@ -590,7 +601,7 @@ fn run(seed: u64, steps: usize) {
             27 => {
                 let id = p.pick(&mut r);
                 let name = ATTR_NAMES[r.below(ATTR_NAMES.len())];
-                same(&what, p.m.attr_get(id, name), p.d.attr_get(p.did(id), name));
+                same(&what, p.m.get_attr(id, name), p.d.attr_get(p.did(id), name));
             }
             28 => {
                 let id = p.pick(&mut r);
@@ -603,7 +614,7 @@ fn run(seed: u64, steps: usize) {
             }
             29 => {
                 let id = p.pick(&mut r);
-                same(&what, p.m.attr_list(id), p.d.attr_list(p.did(id)));
+                same(&what, p.m.attrs_of(id), p.d.attr_list(p.did(id)));
             }
             30 => {
                 let name = ATTR_NAMES[r.below(ATTR_NAMES.len())];
@@ -743,13 +754,14 @@ fn twenty_indexes_agree_and_survive_a_remount() {
         for name in &names {
             for v in 0..5 {
                 for dir in [0, dirs[1]] {
-                    let term = Term::Eq(format!("v{v}").into_bytes());
+                    let value = format!("v{v}").into_bytes();
+                    let term = Term::Eq(&value);
                     p.compare_query(dir, name, &term, "twenty indexes");
                 }
             }
             let range = Term::Range {
-                lo: Some(b"v1".to_vec()),
-                hi: Some(b"v4".to_vec()),
+                lo: Some(b"v1"),
+                hi: Some(b"v4"),
             };
             p.compare_query(0, name, &range, "twenty indexes, a range");
         }

@@ -1,7 +1,7 @@
-//! A relative path as a list of its components, for the two filesystem servers that walk by slices (`fsd`, `memfsd`).
+//! A relative path as a list of its components, for the filesystem server that walks by slices (`fsd`).
 //!
-//! `proto::file::split_path` is an iterator over the path's own bytes: nothing is allocated. These servers' tree walk takes a slice, so
-//! until they walk by iterator (FA6, FA7) the list is made here, with its room reserved first, and a heap that cannot hold it is `NO_MEMORY`.
+//! `proto::file::split_path` is an iterator over the path's own bytes: nothing is allocated. Its tree walk takes a slice, so
+//! until it walks by iterator (FA7) the list is made here, with its room reserved first, and a heap that cannot hold it is `NO_MEMORY`.
 
 use abi::status::Status;
 use falloc::FVec;

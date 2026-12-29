@@ -252,7 +252,7 @@ pub const STREAM_BASE: u64 = 9000;
 impl MemBackend {
     pub fn new() -> MemBackend {
         MemBackend {
-            fs: memfs::Fs::new(memfs::Limits::default()),
+            fs: memfs::Fs::new(memfs::Limits::default()).unwrap(),
             bare: false,
             miss: false,
             miss_wait: 0,
@@ -426,7 +426,7 @@ impl Backend for MemBackend {
 
     fn read_link(&mut self, node: u32, out: &mut FVec<u8>) -> Result<(), i32> {
         let t = self.fs.read_link(node).map_err(|e| err_status(e, 0))?;
-        out.try_extend_from_slice(&t).map_err(|_| -5)
+        out.try_extend_from_slice(t).map_err(|_| -5)
     }
 
     fn create_file(&mut self, dir: u32, name: &[u8]) -> Result<u32, i32> {
@@ -549,9 +549,9 @@ impl Backend for MemBackend {
             kind: fileserver::kind_byte(kind_of(fs.kind(node).map_err(e)?)),
             size: fs.size(node).map_err(e)?,
             mtime: fs.mtime(node).map_err(e)?,
-            mode: file::attr_u32(attr(file::ATTR_POSIX_MODE).as_deref()),
-            uid: file::attr_u32(attr(file::ATTR_POSIX_UID).as_deref()),
-            gid: file::attr_u32(attr(file::ATTR_POSIX_GID).as_deref()),
+            mode: file::attr_u32(attr(file::ATTR_POSIX_MODE)),
+            uid: file::attr_u32(attr(file::ATTR_POSIX_UID)),
+            gid: file::attr_u32(attr(file::ATTR_POSIX_GID)),
             ino: u64::from(node) + 1,
             dev: VOLUME,
         })
@@ -623,7 +623,7 @@ impl Backend for MemBackend {
             .fs
             .attr_get(node, name)
             .map_err(|e| err_status(e, name.len()))?;
-        out.try_extend_from_slice(&v).map_err(|_| -5)?;
+        out.try_extend_from_slice(v).map_err(|_| -5)?;
         Ok(ty as u8)
     }
 
@@ -646,10 +646,7 @@ impl Backend for MemBackend {
             return Err(abi::status::Status::NotSupported.code());
         }
         let names = self.fs.attr_list(node).map_err(|e| err_status(e, 0))?;
-        for n in names
-            .iter()
-            .filter(|n| after.is_empty() || n.as_slice() > after)
-        {
+        for n in names.filter(|n| after.is_empty() || *n > after) {
             if !visit(n) {
                 break;
             }
@@ -679,11 +676,8 @@ impl Backend for MemBackend {
             return Err(abi::status::Status::NotSupported.code());
         }
         let term = match q.term {
-            file::QueryTerm::Eq(v) => memfs::Term::Eq(v.to_vec()),
-            file::QueryTerm::Range { lo, hi } => memfs::Term::Range {
-                lo: lo.map(<[u8]>::to_vec),
-                hi: hi.map(<[u8]>::to_vec),
-            },
+            file::QueryTerm::Eq(v) => memfs::Term::Eq(v),
+            file::QueryTerm::Range { lo, hi } => memfs::Term::Range { lo, hi },
         };
         let max = usize::try_from(q.max).unwrap_or(usize::MAX);
         let r = self

@@ -114,7 +114,7 @@ fn a_parent_cycle_is_reported_as_corrupt() {
     assert_eq!(f.rename(ROOT, b"x", b, b"moved"), Err(FsError::Corrupt));
     let _ = (x, leaf);
     assert_eq!(
-        f.query(ROOT, b"name", &Term::Eq(b"leaf".to_vec()), None, 10),
+        f.query(ROOT, b"name", &Term::Eq(b"leaf"), None, 10),
         Err(FsError::Corrupt)
     );
     assert!(!doofs::fsck::check_fs(&mut f).is_empty());

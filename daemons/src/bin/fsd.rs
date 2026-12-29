@@ -1758,11 +1758,8 @@ impl FileBackend for Volume {
         emit: &mut dyn FnMut(fileserver::QueryOut<'_>) -> Result<(), i32>,
     ) -> Result<(), i32> {
         let term = match q.term {
-            file::QueryTerm::Eq(v) => Term::Eq(v.to_vec()),
-            file::QueryTerm::Range { lo, hi } => Term::Range {
-                lo: lo.map(<[u8]>::to_vec),
-                hi: hi.map(<[u8]>::to_vec),
-            },
+            file::QueryTerm::Eq(v) => Term::Eq(v),
+            file::QueryTerm::Range { lo, hi } => Term::Range { lo, hi },
         };
         let max = usize::try_from(q.max).unwrap_or(usize::MAX);
         // (a query by size or time sees the files that are dirty as they are now)

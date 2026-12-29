@@ -1,10 +1,13 @@
 //! memfs `rename`: hand-derived scenarios (POSIX `rename(2)` semantics, written from the manual page,
 //! not from the implementation).
 
+#[path = "common/owned.rs"]
+mod owned;
 use memfs::{Error, Fs, Kind, Limits, ROOT};
+use owned::Owned;
 
 fn tree() -> (Fs, u32, u32, u32) {
-    let mut fs = Fs::new(Limits::default());
+    let mut fs = Fs::new(Limits::default()).unwrap();
     let a = fs.mkdir(ROOT, b"a").unwrap();
     let b = fs.mkdir(ROOT, b"b").unwrap();
     let f = fs.create_file(a, b"f").unwrap();
@@ -21,7 +24,7 @@ fn a_file_moves_within_and_between_directories_keeping_its_node() {
     fs.rename(a, b"g", b, b"h").unwrap();
     assert_eq!(fs.lookup(a, b"g"), Err(Error::NotFound));
     assert_eq!(fs.lookup(b, b"h"), Ok(f));
-    assert_eq!(fs.read(f, 0, 10).unwrap(), b"data");
+    assert_eq!(fs.read_v(f, 0, 10).unwrap(), b"data");
 }
 
 #[test]
@@ -112,7 +115,7 @@ fn name_bytes_are_charged_to_the_quota() {
         max_meta: 112 * 2 + 2 + 9,
         ..Limits::default()
     };
-    let mut fs = Fs::new(limits);
+    let mut fs = Fs::new(limits).unwrap();
     let d = fs.mkdir(ROOT, b"d").unwrap(); // 1 + 112
     let f = fs.create_file(d, b"f").unwrap(); // 1 + 112
                                               // growing the name by 9 bytes still fits (the budget has exactly 9 bytes to spare) ...
@@ -139,7 +142,7 @@ fn the_name_index_follows_a_rename_and_an_unlink() {
     use memfs::{Term, BUILTIN_NAME};
     let (mut fs, a, b, f) = tree();
     let ask = |fs: &Fs, name: &[u8]| {
-        fs.query(ROOT, BUILTIN_NAME, &Term::Eq(name.to_vec()), None, 10)
+        fs.query(ROOT, BUILTIN_NAME, &Term::Eq(name), None, 10)
             .unwrap()
             .hits
             .len()
@@ -180,7 +183,7 @@ fn a_no_replace_rename_onto_a_free_name_moves_like_rename() {
     fs.rename_noreplace(a, b"f", b, b"g").unwrap();
     assert_eq!(fs.lookup(a, b"f"), Err(Error::NotFound));
     assert_eq!(fs.lookup(b, b"g"), Ok(f));
-    assert_eq!(fs.read(f, 0, 10).unwrap(), b"data");
+    assert_eq!(fs.read_v(f, 0, 10).unwrap(), b"data");
     // a missing source is NotFound, as for rename
     assert_eq!(
         fs.rename_noreplace(a, b"none", b, b"h"),

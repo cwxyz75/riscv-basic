@@ -1881,7 +1881,8 @@ fn the_account_that_made_a_socket_node_pays_for_it_and_its_handle() {
     b.fs = memfs::Fs::new(memfs::Limits {
         max_nodes: 9,
         ..memfs::Limits::default()
-    });
+    })
+    .unwrap();
     let mut f = Fixture::with(b);
     let live = f.srv.backend.fs.node_count();
     let mut made = Vec::new();
