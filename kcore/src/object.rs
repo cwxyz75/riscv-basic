@@ -2108,23 +2108,6 @@ impl<T: Object> Shared<T> {
         self.bound.load(SeqCst)
     }
 
-    /// The threads whose wakes found no room in a caller's answer (`kcore::observe::Answer::owed`): each flagged record's flag is taken and its
-    /// thread given to `f`, after the caller's locks. O(records); only for a call whose answer overflowed.
-    pub fn take_owed(&self, f: &mut dyn FnMut(crate::observe::Tid)) {
-        if self.obs.owed() == 0 {
-            return;
-        }
-        for i in 0..self.recs.capacity() {
-            let i = i as u32;
-            if self.recs.take_owed(i) {
-                self.obs.take_owed_one();
-                if let Some(t) = self.recs.thread(i) {
-                    f(t);
-                }
-            }
-        }
-    }
-
     /// The observer records.
     pub fn recs(&self) -> &crate::obsrec::RecArena {
         &self.recs

@@ -143,6 +143,10 @@ fn refuse_install(cx: &mut CallCx, install: &mut ksys::exception::Install) {
         };
         ksys::exception::uncover_step(&mut us, &mut kmem::lazy_jobs(), install)
     }) {
+        // (the step's closes may have woken: made before the preemption point, `Answer::drain_wakes`)
+        if let Some(reg) = super::registry() {
+            super::call::wake_threads(reg, cx.objs().answer());
+        }
         irq::window();
     }
 }

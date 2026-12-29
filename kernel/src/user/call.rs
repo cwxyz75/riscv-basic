@@ -212,6 +212,19 @@ fn new_section() -> Option<FBox<Section>> {
 /// go on its dying list, and the wakes it collected are made (after every lock, as one batch). A frame of its own (KT13).
 #[inline(never)]
 fn settle(reg: &kcore::object::Registry<ipc::KObj>, sec: &mut FBox<Section>) {
+    // (on a kernel thread too, no preemption point between a wake's collection here and its delivery: the answer may hold wakes on its chain)
+    let flush = irq::off(|| settle_section(reg, sec));
+    // (AVR1: a read took a message from a pager's request channel that carried the flush mark: the requests the full channel refused are written now, after the
+    // call's locks, in this context, at most the room the read made: `capped(EXC_QUEUE_MSGS)`. Only here and in `hot::deliver`: `wake_answer` is also made
+    // mid-call (`wake_now`) and by a wait's registration, where no lock-taking work belongs)
+    if flush != 0 {
+        super::pagers::flush_marked(flush);
+    }
+}
+
+/// [`settle`]'s part with interrupts off: the flush mark, taken. A frame of its own (KT13).
+#[inline(never)]
+fn settle_section(reg: &kcore::object::Registry<ipc::KObj>, sec: &mut FBox<Section>) -> u32 {
     let mut objs = ipc::Kobjs::new(reg, sec);
     // bindings made through a handle that was removed end (L21c); the ports they leave are settled, so their pollers are in the answer
     if objs.gone_pending() {
@@ -232,17 +245,11 @@ fn settle(reg: &kcore::object::Registry<ipc::KObj>, sec: &mut FBox<Section>) {
     }
     // the wakes: every woken thread is runnable before any of them runs (T62), then the reschedule they asked for is the caller's next preemption point
     wake_answer(reg, objs.answer());
-    // (AVR1: a read took a message from a pager's request channel that carried the flush mark: the requests the full channel refused are written now, after the
-    // call's locks, in this context, at most the room the read made: `capped(EXC_QUEUE_MSGS)`. Only here and in `hot::deliver`: `wake_answer` is also made
-    // mid-call (`wake_now`) and by a wait's registration, where no lock-taking work belongs)
-    let flush = objs.answer().take_flush();
-    if flush != 0 {
-        super::pagers::flush_marked(flush);
-    }
+    objs.answer().take_flush()
 }
 
 /// A section for work that cannot be refused (a thread's end, a teardown, a cleanup, a payment): the hart's spare, or a new one from the class-N
-/// reserve. Its room for wakes is made if there is memory for it: a wake past the room is owed on its record and made by `take_owed`.
+/// reserve. Its room for wakes is made if there is memory for it: a wake past the room goes on the answer's chain (`wake_answer`).
 #[allow(clippy::expect_used)] // INVARIANT: a section is small, and the class-N reserve is there for what cannot be refused (KT9)
 pub(super) fn ending_section() -> FBox<Section> {
     let mut sec = take_section().unwrap_or_else(|| {
@@ -329,17 +336,26 @@ pub(super) fn call_end(mut cx: CallCx) {
     epoch_safe_point();
 }
 
-/// The wakes the answer collected, made with no object lock held (interrupts on or off, as the caller's context).
+/// The wakes the answer collected, made with no object lock held (interrupts on or off, as the caller's context), and the answer emptied.
 pub(super) fn wake_answer(
     reg: &kcore::object::Registry<ipc::KObj>,
     ans: &mut kcore::observe::Answer,
 ) {
-    let sync = irq::off(|| {
-        crate::percpu::this()
-            .wake_sync
-            .swap(false, Ordering::Relaxed)
-    });
+    wake_threads(reg, ans);
+    ans.clear();
+}
+
+/// [`wake_answer`]'s wakes alone: the removed-handle notes and the references in the answer stay for `settle`. What a section does before a
+/// preemption point or a sleep, since an answer's chain must cross neither (`Answer::drain_wakes`).
+pub(super) fn wake_threads(
+    reg: &kcore::object::Registry<ipc::KObj>,
+    ans: &mut kcore::observe::Answer,
+) {
+    // (one section for all the wakes: a chain's records are this answer's alone, so no preemption point may come between them)
     irq::off(|| {
+        let sync = crate::percpu::this()
+            .wake_sync
+            .swap(false, Ordering::Relaxed);
         crate::heap::nofail(|| {
             for s in ans.threads().slices() {
                 if sync {
@@ -348,12 +364,16 @@ pub(super) fn wake_answer(
                     thread::wake_many(s);
                 }
             }
-            if ans.owed() {
-                reg.shared().take_owed(&mut |t| thread::wake_many(&[t]));
-            }
-        })
+            ans.drain_wakes(reg.shared().recs(), &mut |t| {
+                if sync {
+                    thread::wake_many_sync(&[t]);
+                } else {
+                    thread::wake_many(&[t]);
+                }
+            });
+        });
+        ans.clear_threads();
     });
-    ans.clear();
 }
 
 /// One slice of `pay`: the units given back, and whether more is left in the list. A frame of its own (KT13: the object's body is large).
@@ -363,7 +383,13 @@ fn pay_slice(
     sec: &mut FBox<Section>,
 ) -> (usize, bool, u8) {
     let mut obj: Option<ipc::KObj> = None;
-    let out = ipc::Kobjs::new(reg, sec).dying_step(kcore::object::RELEASE_UNITS, &mut obj);
+    // (the slice's wakes are made in its own section: the cleanup below may sleep, and a kernel thread may be preempted)
+    let out = irq::off(|| {
+        let mut objs = ipc::Kobjs::new(reg, sec);
+        let out = objs.dying_step(kcore::object::RELEASE_UNITS, &mut obj);
+        wake_threads(reg, objs.answer());
+        out
+    });
     if let Some(o) = obj {
         // (the cleanup's sections install the thread's list: it is the call's for as long as the cleanup runs)
         thread::dying_put(sec.take_dying());

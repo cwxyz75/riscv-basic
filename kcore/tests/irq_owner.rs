@@ -132,21 +132,21 @@ fn a_fire_reaches_the_owner_through_its_word_and_allocates_nothing() {
 }
 
 #[test]
-fn a_wake_past_the_fixed_room_is_owed_not_lost() {
+fn a_wake_past_the_fixed_room_is_chained_not_lost() {
     let mut r = rig();
     let (h, _) = r.create();
     r.wait(1, h);
     r.wait(2, h);
-    // (an answer with no room at all: both wakes go to their records, flagged owed)
+    // (an answer with no room at all: both wakes go on the answer's chain)
     let mut ans = Answer::with_room(0, 0).unwrap();
     let (first, a) = count(|| r.fire(&mut ans, IRQ));
     assert!(first);
     assert_eq!(a, 0);
-    assert!(ans.owed(), "the answer says wakes are owed");
+    assert!(!ans.is_empty(), "the answer has wakes to make");
     let mut woken = Vec::new();
-    r.reg.reg.shared().take_owed(&mut |t| woken.push(t));
+    ans.drain_wakes(r.reg.reg.shared().recs(), &mut |t| woken.push(t));
     woken.sort_unstable();
-    assert_eq!(woken, vec![1, 2], "every owed wake is made");
+    assert_eq!(woken, vec![1, 2], "every chained wake is made");
 }
 
 #[test]
