@@ -357,7 +357,7 @@ pub fn fork_child() {
 }
 
 /// Stop the calling process (the default action of SIGSTOP and its kin): the shell that holds its handle suspends it, and the reply to
-/// this request comes only after something resumes it. Without a spawn grant nothing can stop it, and nothing happens.
+/// this request comes only after something resumes it. Without a spawn grant or a process server nothing can stop it, and nothing happens.
 pub fn stop_self() {
     let me = crate::sig::own_pid();
     if me != 0 {
