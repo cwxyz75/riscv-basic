@@ -295,7 +295,7 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
         // (the entry is left before the jump: a signal the mask lets in is delivered first, as with glibc)
         let _entry = enter();
         // SAFETY: as above.
-        swap_blocked(unsafe { env.add(29).read() });
+        restore_blocked(unsafe { env.add(29).read() });
     }
     let me = me();
     // SAFETY: as in [`__os_setjmp_mark`].
@@ -551,6 +551,20 @@ fn handler_returned(t: &SignalState, kept: u64) {
     if is_initial(t) && BLOCKED.swap(kept, Ordering::Relaxed) != kept {
         crate::pids::publish();
     }
+}
+
+/// A fault's handler is returning, and the signal thread is to put `mask` back: the server is told now, on this thread, as of then (and
+/// of a disposition that was reset when the handler was entered). Not with a library lock held: the fault was inside the library, and the
+/// lock may be the one this takes.
+pub(crate) fn frame_returns(mask: u64) {
+    let me = me();
+    if me.held.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    if is_initial(me) {
+        BLOCKED.store(mask & !(bit(SIGKILL) | bit(SIGSTOP)), Ordering::Relaxed);
+    }
+    crate::pids::publish();
 }
 
 /// Put back the mask [`swap_blocked`] answered.

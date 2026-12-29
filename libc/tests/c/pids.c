@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -140,6 +141,28 @@ static void after_a_handler(void) {
     raise(SIGUSR1);
 }
 
+static void *volatile page;
+
+/* As `masking`, for a fault: it gives the page its access back, so the load runs again. */
+static void masking_fault(int sig, siginfo_t *info, void *uc) {
+    (void)info;
+    (void)uc;
+    masking(sig);
+    mprotect(page, 4096, PROT_READ | PROT_WRITE);
+}
+
+static void after_a_fault_handler(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = masking_fault;
+    sa.sa_flags = SA_SIGINFO;
+    sigfillset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, 0);
+    page = mmap(0, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED || *(volatile char *)page != 0)
+        _exit(6);
+}
+
 /* SIGTERM blocked, then a vfork child that unblocks everything and ends; a disposition set afterwards makes the server be told again. */
 static void after_a_vfork(void) {
     sigset_t term, none;
@@ -184,6 +207,8 @@ static int sigterm(void) {
     CHECK(4, s >= 0 && WIFSIGNALED(s));
     s = term_after(after_a_vfork);
     CHECK(5, s >= 0 && WIFEXITED(s) && WEXITSTATUS(s) == 5);
+    s = term_after(after_a_fault_handler);
+    CHECK(6, s >= 0 && WIFSIGNALED(s));
     return 0;
 }
 
