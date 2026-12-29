@@ -110,6 +110,7 @@ pub unsafe extern "C" fn glob(
     _errfunc: *const c_void,
     g: *mut Glob,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     let pat = core::ffi::CStr::from_ptr(pattern).to_bytes();
     let noescape = flags & GLOB_NOESCAPE != 0;
     let absolute = pat.first() == Some(&b'/');
@@ -191,6 +192,7 @@ pub unsafe extern "C" fn glob(
 
 #[no_mangle]
 pub unsafe extern "C" fn globfree(g: *mut Glob) {
+    let _entry = crate::sig::enter();
     if (*g).gl_pathv.is_null() {
         return;
     }

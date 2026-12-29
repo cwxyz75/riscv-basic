@@ -35,6 +35,7 @@ use crate::errno;
 use crate::fd::{Entry, Stream};
 use crate::fdkinds::Special;
 use crate::socket::{SockObj, SockRef};
+use crate::sync::Mutex;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -44,7 +45,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use rt::abi::port_flags;
 use rt::abi::signals as sg;
 use rt::abi::status::Status;
-use rt::sync::Mutex;
 use rt::sys;
 use sockshim::errno::*;
 use sockshim::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLRDNORM, POLLWRNORM};
@@ -194,6 +194,8 @@ struct Reg {
     /// The marks of the look that last told POLLIN, and POLLOUT (edge registrations of stream ends; see [`Look::marks`]): the same count again is no new event.
     seen_in: Option<u64>,
     seen_out: Option<u64>,
+    /// For an edge registration of a signalfd, by thread: when the newest signal sent to that thread alone that it was told of was sent.
+    own_told: BTreeMap<usize, u64>,
 }
 
 impl Reg {
@@ -337,6 +339,50 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    /// The signalfd registrations that a signal sent to the calling thread alone makes readable, which no event says. An edge one is named
+    /// while such a signal was sent after what this thread was last told of it ([`State::told_own`]). A thread with none looks at nothing.
+    fn own_signals(&mut self) -> Vec<Id> {
+        let mut out = Vec::new();
+        if crate::sig::own_pending() == 0 {
+            return out;
+        }
+        let garbage = &mut self.garbage;
+        for (id, reg) in &self.regs {
+            let Desc::Special(s) = &reg.desc else {
+                continue;
+            };
+            if !reg.armed || reg.want() & POLLIN == 0 {
+                continue;
+            }
+            let Some(s) = s.upgrade() else { continue };
+            let (thread, newest) = crate::sig::own_newest(s.signal_mask().unwrap_or((0, 0)));
+            garbage.push(Held::Special(s));
+            let told = reg.own_told.get(&thread).copied().unwrap_or(0);
+            if newest > if reg.edge() { told } else { 0 } {
+                out.push(*id);
+            }
+        }
+        out
+    }
+
+    /// Registration `id` is being reported to the calling thread: what was sent to it alone is told with it.
+    fn told_own(&mut self, id: Id) {
+        let Some(reg) = self.regs.get_mut(&id) else {
+            return;
+        };
+        let Desc::Special(s) = &reg.desc else {
+            return;
+        };
+        let Some(s) = s.upgrade() else { return };
+        if let (true, Some(mask)) = (reg.edge(), s.signal_mask()) {
+            let (thread, newest) = crate::sig::own_newest(mask);
+            if newest != 0 {
+                reg.own_told.insert(thread, newest);
+            }
+        }
+        self.garbage.push(Held::Special(s));
     }
 
     fn prune(&mut self, port: u64) {
@@ -624,10 +670,12 @@ impl Set {
         let port = self.port();
         let mut wait_until = deadline;
         let mut found = Vec::new();
+        let own;
         {
             let mut st = self.state.lock();
             let r = self.take_marks(&mut st);
-            if !st.always.is_empty() || !st.due.is_empty() {
+            own = st.own_signals();
+            if !st.always.is_empty() || !st.due.is_empty() || !own.is_empty() {
                 wait_until = 0;
             }
             let garbage = core::mem::take(&mut st.garbage);
@@ -698,7 +746,7 @@ impl Set {
             crate::reactor::hear_child(kind, child);
         }
         let mut st = self.state.lock();
-        let r = self.report(&mut st, &keys, max, &mut found);
+        let r = self.report(&mut st, (&own, &keys), max, &mut found);
         let garbage = core::mem::take(&mut st.garbage);
         drop(st);
         drop(garbage);
@@ -710,7 +758,7 @@ impl Set {
     fn report(
         &self,
         st: &mut State,
-        keys: &[u64],
+        (own, keys): (&[Id], &[u64]),
         max: usize,
         found: &mut Vec<(u64, i16)>,
     ) -> Result<bool, c_int> {
@@ -730,6 +778,11 @@ impl Set {
             st.due_after = id;
             taken.insert(id);
             note(self.tell_one(st, id, found));
+        }
+        for &id in own {
+            if found.len() < max && taken.insert(id) {
+                note(self.tell_one(st, id, found));
+            }
         }
         for &k in keys {
             let Some(id) = st.binds.owner(k) else {
@@ -835,6 +888,7 @@ impl Set {
             reg.armed = false;
             st.unbind(port, id);
         }
+        st.told_own(id);
         found.push(out);
         Ok(false)
     }
@@ -1203,6 +1257,7 @@ fn ask(set: &Set, weak: &Weak<Set>, asks: &BTreeMap<u64, Ask>) -> Result<(), c_i
                         told: 0,
                         seen_in: None,
                         seen_out: None,
+                        own_told: BTreeMap::new(),
                     },
                 );
             }
@@ -1276,6 +1331,7 @@ fn poll_list(list: &mut [PollFd], timeout_ms: c_int) -> Result<c_int, c_int> {
 /// changed costs a few system calls whatever their number.
 #[no_mangle]
 pub unsafe extern "C" fn poll(fds: *mut PollFd, nfds: u64, timeout_ms: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     if fds.is_null() && nfds > 0 {
         return fail(EFAULT);
     }
@@ -1309,6 +1365,7 @@ pub unsafe extern "C" fn select(
     e: *mut FdSet,
     tv: *const [i64; 2],
 ) -> c_int {
+    let _entry = crate::sig::enter();
     // (`n` over the soft limit, or over FD_SETSIZE if that is larger, is refused: Linux clamps instead, the OS tells; sets are read as
     // `n.div_ceil(64)` words)
     let n = match usize::try_from(n) {
@@ -1390,6 +1447,7 @@ pub struct EpollEvent {
 
 #[no_mangle]
 pub extern "C" fn epoll_create1(flags: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     if flags & !EPOLL_CLOEXEC != 0 {
         return fail(EINVAL);
     }
@@ -1402,6 +1460,7 @@ pub extern "C" fn epoll_create1(flags: c_int) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn epoll_create(size: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     if size <= 0 {
         return fail(EINVAL);
     }
@@ -1439,6 +1498,7 @@ fn ctl(set: &Arc<Set>, op: c_int, fd: c_int, held: Held, ev: EpollEvent) -> Resu
                         told: 0,
                         seen_in: None,
                         seen_out: None,
+                        own_told: BTreeMap::new(),
                     },
                 );
                 st.arm(port, id, true).inspect_err(|_| {
@@ -1463,6 +1523,7 @@ fn ctl(set: &Arc<Set>, op: c_int, fd: c_int, held: Held, ev: EpollEvent) -> Resu
                     r.told = 0;
                     r.seen_in = None;
                     r.seen_out = None;
+                    r.own_told.clear();
                 }
                 st.arm(port, id, true)
             }
@@ -1530,6 +1591,7 @@ pub unsafe extern "C" fn epoll_ctl(
     fd: c_int,
     event: *mut EpollEvent,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     let ev = if op == EPOLL_CTL_DEL {
         EpollEvent { events: 0, data: 0 }
     } else if event.is_null() {
@@ -1570,6 +1632,7 @@ pub unsafe extern "C" fn epoll_wait(
     maxevents: c_int,
     timeout_ms: c_int,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     if maxevents <= 0 {
         return fail(EINVAL);
     }
@@ -1615,6 +1678,7 @@ pub unsafe extern "C" fn epoll_pwait(
     timeout_ms: c_int,
     sigmask: *const u64,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     if sigmask.is_null() {
         return epoll_wait(epfd, events, maxevents, timeout_ms);
     }

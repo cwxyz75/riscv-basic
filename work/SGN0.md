@@ -66,7 +66,7 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 | WN3 | Kernel: a wait runs on its thread's own section and is never refused for memory | WN1, WN2 |
 | WN4 | Kernel: `port_wait_many` delivers from the stack | — |
 | WN5 | Kernel: the calls that make nothing cannot be refused at entry (spec amendment) | WN3 |
-| WN6 | Kernel: `channel_call` never waits for room after its request is sent | WN3, Q-WN6 |
+| WN6 | Kernel: `channel_call` never waits for room after its request is sent | WN3 |
 | WN7 | Supervisors and `rt::io` tell a failed wait from a closed terminal | WN3, WN4, WN5 |
 | WN8 | Exhaustion tests end to end, signals included; T354 and documents; Q-FA9 closed | WN5, WN6, WN7, SGN4 |
 
@@ -80,6 +80,6 @@ WN1, WN2, WN3, WN5 and WN6 each run one lock-census boot and get a Fable review 
 
 **Place in the sequence:** after `falloc`, so the process server is built on fallible types; before `dynlink`, whose `libos.so` fixes a versioned surface over libc, the thread block and the signal frame.
 
-**Spec amendments this epic needs:** KERNEL-V1-SPEC 3.6 (SGN1), USER-VIEW-SPEC (terminal, sessions, `/proc`, section 15), S4-SPEC (the startup role and the launcher), S7-SPEC (the thread block). The owner approved them, with the sentences they change in specs this list does not name, and they are in the specs as amendments dated 2026-12-20 (OD443; the drafts are `docs/records/spec-drafts-2026-12-20.md`). Tickets build what they say. **Also needed and not yet approved:** KERNEL-V1-SPEC 3.6 and 4.2 for the wait guarantee (WN5, WN6): `docs/records/spec-draft-2026-12-29-wait-guarantee.md`.
+**Spec amendments this epic needs:** KERNEL-V1-SPEC 3.6 (SGN1), USER-VIEW-SPEC (terminal, sessions, `/proc`, section 15), S4-SPEC (the startup role and the launcher), S7-SPEC (the thread block). The owner approved them, with the sentences they change in specs this list does not name, and they are in the specs as amendments dated 2026-12-20 (OD443; the drafts are `docs/records/spec-drafts-2026-12-20.md`). Tickets build what they say. **Also needed, approved (OD474):** KERNEL-V1-SPEC 3.6 and 4.2 for the wait guarantee (WN5, WN6): `docs/records/spec-draft-2026-12-29-wait-guarantee.md`.
 
 **Done when** SIG4's acceptance holds: `alarm` stops a loop; a SIGSEGV handler repairs a mapping and returns; Ctrl-C ends a three-process pipeline and not the shell; Ctrl-Z stops it and `fg` resumes it; `kill(-pgrp)` reaches every member.

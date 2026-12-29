@@ -20,6 +20,7 @@ every case with `main` renamed, runs it, and prints the transcript the OS's `cte
     posix_tests.py --sockets-c        print the host's transcript of `libc/tests/c/sockets_threads.c` (the threaded part of `ctest sockets`)
     posix_tests.py --epoll-c          print the host's transcript of `libc/tests/c/epoll.c` (`ctest epoll`, a test of the suite; a Linux host's)
     posix_tests.py --pollmany-c       print the host's transcript of `libc/tests/c/pollmany.c` (`ctest pollmany`, a test of the suite; a Linux host's)
+    posix_tests.py --eintr-c          print the host's transcript of `libc/tests/c/eintr.c` (`ctest eintr`, SGN2; `eintr.expected`)
     posix_tests.py --fdkinds-c        print the host's transcript of `libc/tests/c/fdkinds.c` (`ctest fdkinds`, a test of the suite; a Linux host's)
     posix_tests.py --inherit-c        print the host's transcripts of `libc/tests/c/inherit.c` (`ctest inherit run` and `actions`, DSC2; a Linux host's)
     posix_tests.py --prefork-c MODE   print the host's transcript of `libc/tests/c/prefork.c` MODE (SKT3: `finish`, `leave`, `serve`, `inetd`, `echo`, `udp`, `udppeer`)
@@ -343,6 +344,8 @@ PREFORK_MODES = ("finish", "leave", "serve", "inetd", "echo", "udp", "udppeer", 
 def wait_self_test():
     """The C programs of the waiting calls (EPL1, EPL2), which a Linux host builds and runs in seconds: the feature gate's part of `--self-test`."""
     wait_c_expected("epoll")
+    # SGN2: every blocking call a handler ends, with and without SA_RESTART (the host is the oracle)
+    wait_c_expected("eintr")
     # SKT5: connected UDP, peek, truncation and the refusal of a closed port (Linux is the oracle)
     wait_c_expected("udp")
     wait_c_expected("pollmany")
@@ -546,6 +549,8 @@ if __name__ == "__main__":
         print("\n".join(host_malloc_c_transcript()))
     elif "--sockets-c" in sys.argv:
         print("\n".join(host_sockets_c_transcript()))
+    elif "--eintr-c" in sys.argv:
+        print("\n".join(host_wait_c_transcript("eintr")))
     elif "--epoll-c" in sys.argv:
         print("\n".join(host_wait_c_transcript("epoll")))
     elif "--udp-c" in sys.argv:

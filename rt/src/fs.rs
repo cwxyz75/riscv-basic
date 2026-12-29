@@ -308,8 +308,8 @@ pub struct Fs {
 /// * the job's limit refused it (`QUOTA`) with the kernel's `a2` 1 (writing back could help): `MAKE_ROOM` with why QUOTA **once**, then write again. A second QUOTA, or one with `a2` 0, is the program's;
 /// * a stream with no connection to ask on (`ch` 0), and every other status, is the program's.
 ///
-/// The request is a `channel_call`, which lends this thread's priority to the server's, and a signal's handler runs during it without ending it (OD454; until SGN2 an interrupt ends it with
-/// INTERRUPTED, which is the call's status with nothing moved). The wait is here, never in the write: `stream_writev` itself never waits for room.
+/// The request is a `channel_call`, which lends this thread's priority to the server's, and a signal's handler runs during it without ending it (OD454: the
+/// call is made whole, `rpc::call_whole`; a program with no C library's hook gets INTERRUPTED, the call's status with nothing moved). The wait is here, never in the write: `stream_writev` itself never waits for room.
 pub struct Room {
     quota_asked: bool,
     /// Rounds in a row that the server answered and wrote nothing back (S-5: the write that followed each was refused again, or `after` would not have been asked again).
@@ -410,7 +410,7 @@ impl Room {
             sys::clock_get().saturating_sub(t0),
             core::sync::atomic::Ordering::Relaxed,
         );
-        // (an interrupted request is INTERRUPTED with its kept call's id, as for every call of this library: `Fs::resume` takes it; nothing interrupts one until SGN2 (OD454))
+        // (an interrupted request is INTERRUPTED with its kept call's id, as for every call of this library: `Fs::resume` takes it. The C library's `block_on` never returns that for `MAKE_ROOM`, OD454)
         let a = a?;
         // (BUDGET goes on only while the server moved something: bytes allowed, or bytes written back; a QUOTA that was asked gets its one write again whatever the answer)
         // (a server that says "allowed" and writes nothing, round after round, while the write is refused again, is not to be believed for ever: `ROOM_IDLE_ROUNDS` rounds in a row that moved nothing end it, and the
@@ -548,7 +548,16 @@ impl Fs {
             // to know asks the server about the state.
             let hs = [send.unwrap_or(0)];
             let n = usize::from(send.is_some());
-            let r = rpc::call(self.ch, req, &hs[..n], rep, &mut got, NO_DEADLINE);
+            // (a signal never ends these: `MakeRoom` (OD454), and the release of a lock or of a wait for one)
+            let call = if matches!(
+                op,
+                file::op::MAKE_ROOM | file::op::UNLOCK | file::op::LOCK_CANCEL
+            ) {
+                rpc::call_whole
+            } else {
+                rpc::call
+            };
+            let r = call(self.ch, req, &hs[..n], rep, &mut got, NO_DEADLINE);
             // A call that did not send its request (refused, or withdrawn: NOT_DELIVERED) moves nothing: the endpoint we meant to send is still ours (and
             // is closed here, as a refused write always did).
             if let Err(e) = &r {
@@ -883,7 +892,7 @@ impl Fs {
                 return Ok(0);
             }
             // (one call: a short count is the file's end or a source page that was not there; 0 is the end)
-            let n = counted(sys::stream_xfer(
+            let n = counted(rpc::stream_xfer(
                 self.stream,
                 false,
                 out.as_mut_ptr(),
@@ -930,7 +939,7 @@ impl Fs {
             // (a partial success: the count of what went, however short; `offset` is ignored by a stream that has APPEND)
             let mut room = Room::new();
             loop {
-                let r = sys::stream_xfer(
+                let r = rpc::stream_xfer(
                     self.stream,
                     true,
                     data.as_ptr() as *mut u8,
