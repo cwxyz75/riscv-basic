@@ -48,8 +48,9 @@ fn all(f: &mut Fs<MemDevice>, dir: u64, max: usize) -> (Vec<u64>, usize, u64) {
         }
         after = r
             .resume
-            .clone()
-            .or_else(|| r.hits.last().map(|h| (h.key.clone(), h.id)));
+            .as_ref()
+            .map(|(k, i)| (k.to_vec(), *i))
+            .or_else(|| r.hits.last().map(|h| (h.key.to_vec(), h.id)));
         assert!(after.is_some(), "a page that goes on says where");
         assert!(calls < 1000, "paging does not end");
     }
@@ -172,7 +173,11 @@ fn the_cursor_always_moves_forward() {
         if !r.more {
             return;
         }
-        let cursor = r.resume.clone().expect("the budget stopped it");
+        let cursor = r
+            .resume
+            .as_ref()
+            .map(|(k, i)| (k.to_vec(), *i))
+            .expect("the budget stopped it");
         assert!(
             last.as_ref().is_none_or(|l| *l < cursor),
             "the cursor moved"

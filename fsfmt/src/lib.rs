@@ -10,8 +10,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-extern crate alloc;
-
+mod blockset;
 pub mod crc;
 pub mod device;
 pub mod node;

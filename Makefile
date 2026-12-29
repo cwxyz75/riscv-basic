@@ -1543,7 +1543,7 @@ hooks:
 epic-bisect:
 	sh scripts/epic_bisect.sh $(or $(TARGET),os-ktest-4)
 
-# FA2 (OD422, docs/reference/ALLOC-ALLOW.md): the daemons' dependency closure links no alloc, apart from the not-yet list; no third-party crate that
+# FA2 (OD422, docs/reference/ALLOC-ALLOW.md): the daemons' dependency closure links no alloc (falloc aside); no third-party crate that
 # the whitelist does not name. Manifests and Cargo.lock only: no build, no network, well under a second. The commit hook, the feature gate and CI's `alloc check` run it.
 alloc-check:
 	python3 -I scripts/alloc_check.py

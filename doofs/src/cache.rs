@@ -35,11 +35,11 @@
 //! * **The files that may be dirty are the server's list of grants** (`doofs::grants`: every dirty page has a grant), not a list of this module's: a commit or a `sync` writes back that list.
 //! * **What is resident is a subset of what this table says**: whatever the kernel holds, the table lists, so an invalidation reaches every
 //!   page that could be stale.
+//! * **Memory (FA7).** The table's room for a supply is had before the supply (a supply with no room for it is a supply refused for memory), and the buffers a
+//!   supply and a writeback copy through are kept from their first use ([`Cache::reserve_buffers`] at a server's startup), so that a writeback asks for none.
 
-use crate::{Fs, FsError, NodeId, Reservation};
-use alloc::collections::BTreeMap;
-use alloc::vec;
-use alloc::vec::Vec;
+use crate::{Error, Fs, FsError, NodeId, Reservation};
+use falloc::{FMap, FVec, NoMemory};
 use fsfmt::Device;
 
 /// A page, as the kernel counts them.
@@ -90,8 +90,61 @@ pub struct DirtyList {
     /// The time of the last change, in nanoseconds (the kernel's clock as the server's: the time it was changed, not written back).
     pub modified_ns: u64,
     /// The dirty pages in the window, as runs `(first page, pages)` in order.
-    pub runs: Vec<(u64, u64)>,
+    pub runs: Runs,
 }
+
+/// The most runs a [`DirtyList`] holds: a window of `MAX_RUN_PAGES` pages has at most half as many runs.
+pub const DIRTY_RUNS: usize = 64;
+
+/// The runs of a [`DirtyList`], held by value (FA7: a query of the dirty pages asks for no memory).
+#[derive(Debug, Clone, Copy)]
+pub struct Runs {
+    at: [(u64, u64); DIRTY_RUNS],
+    len: usize,
+}
+
+impl Default for Runs {
+    fn default() -> Runs {
+        Runs {
+            at: [(0, 0); DIRTY_RUNS],
+            len: 0,
+        }
+    }
+}
+
+impl Runs {
+    /// Add a run at the end, joined to the last if they touch. `false`: no room (a window wider than the table is for).
+    #[must_use]
+    pub fn add(&mut self, first: u64, pages: u64) -> bool {
+        if let Some((f, n)) = self.at[..self.len].last_mut() {
+            if *f + *n == first {
+                *n += pages;
+                return true;
+            }
+        }
+        let Some(slot) = self.at.get_mut(self.len) else {
+            return false;
+        };
+        *slot = (first, pages);
+        self.len += 1;
+        true
+    }
+}
+
+impl core::ops::Deref for Runs {
+    type Target = [(u64, u64)];
+    fn deref(&self) -> &[(u64, u64)] {
+        &self.at[..self.len]
+    }
+}
+
+impl PartialEq for Runs {
+    fn eq(&self, o: &Runs) -> bool {
+        **self == **o
+    }
+}
+
+impl Eq for Runs {}
 
 /// What `pager_writeback_done` says: the pages made clean, and the clean pages of the window that a job other than the VMO's still pays for (`unpaid`: the server drops them at once, as the writer's
 /// charge is the writer's until then).
@@ -128,8 +181,8 @@ pub trait Pages {
     ) -> Result<Cleaned, PagerError>;
     /// The writeback failed: the pages of the window still in transit are dirty again, with the grant they had (`pager_writeback_fail`). Returns how many.
     fn writeback_fail(&mut self, node: NodeId, page: u64, count: u64) -> Result<u64, PagerError>;
-    /// The bytes of a page that is dirty or in transit (`vmo_read`: the page is there, the kernel keeps it).
-    fn read_page(&mut self, node: NodeId, page: u64) -> Result<Vec<u8>, PagerError>;
+    /// The bytes of a page that is dirty or in transit, into `buf` (a page) (`vmo_read`: the page is there, the kernel keeps it).
+    fn read_page(&mut self, node: NodeId, page: u64, buf: &mut [u8]) -> Result<(), PagerError>;
     /// Leave for `count` pages from `page` (`pager_grant`): a write may dirty them. Returns the bytes granted.
     fn grant(&mut self, node: NodeId, page: u64, count: u64) -> Result<u64, PagerError>;
     /// Take the unspent grants of the window back (`pager_revoke`). Returns the bytes taken back.
@@ -146,17 +199,19 @@ pub trait Pages {
     fn fail_grant(&mut self, node: NodeId, page: u64, count: u64, status: i32);
 }
 
-/// The file's bytes, from the file system (`Fs::read`): up to `len` at `offset`, fewer at the end of the file. The error is the status to fail a
-/// request with.
+/// The file's bytes, from the file system (`Fs::read_into`): as many as `buf` holds from `offset`, fewer at the end of the file; answers how many.
+/// The error is the status to fail a request with.
 pub trait Source {
-    fn read(&mut self, node: NodeId, offset: u64, len: usize) -> Result<Vec<u8>, i32>;
+    fn read(&mut self, node: NodeId, offset: u64, buf: &mut [u8]) -> Result<usize, i32>;
 }
 
 impl<D: Device> Source for Fs<D> {
-    fn read(&mut self, node: NodeId, offset: u64, len: usize) -> Result<Vec<u8>, i32> {
-        Fs::read(self, node, offset, len).map_err(|_| {
+    fn read(&mut self, node: NodeId, offset: u64, buf: &mut [u8]) -> Result<usize, i32> {
+        self.read_into(node, offset, buf).map_err(|e| {
             if self.vol.pool.dev.missed() {
                 PENDING
+            } else if e == FsError::Fs(Error::NoMemory) {
+                NO_MEMORY
             } else {
                 proto::file::status::IO_ERROR
             }
@@ -192,7 +247,7 @@ struct Entry {
     /// The pages the file has in the file system now: its length rounded up. A request for a page at or past this fails (the kernel asks for none above the file's watermark).
     pages: u64,
     /// The pages supplied (or possibly supplied), each with the stamp of its supply.
-    held: BTreeMap<u64, u64>,
+    held: FMap<u64, u64>,
     /// The page after the last run served: a request there reads ahead.
     next: u64,
 }
@@ -203,7 +258,7 @@ pub fn pages_for(len: u64) -> u64 {
 }
 
 /// Stamp to (file, page): the oldest first.
-type Lru = BTreeMap<u64, (NodeId, u64)>;
+type Lru = FMap<u64, (NodeId, u64)>;
 
 pub struct Cache {
     /// The most resident pages, if there is a cap (a test setting): none is the usual.
@@ -211,9 +266,12 @@ pub struct Cache {
     read_ahead: u64,
     tick: u64,
     resident: usize,
-    files: BTreeMap<NodeId, Entry>,
+    files: FMap<NodeId, Entry>,
     /// The pages the table says are resident, oldest first.
     lru: Lru,
+    /// What a supply is read into, and what a writeback's pages are gathered in: kept from their first use.
+    supply_buf: FVec<u8>,
+    writeback_buf: FVec<u8>,
     stats: Stats,
 }
 
@@ -225,10 +283,20 @@ impl Cache {
             read_ahead: 0,
             tick: 0,
             resident: 0,
-            files: BTreeMap::new(),
-            lru: BTreeMap::new(),
+            files: FMap::new(),
+            lru: FMap::new(),
+            supply_buf: FVec::new(),
+            writeback_buf: FVec::new(),
             stats: Stats::default(),
         }
+    }
+
+    /// Have the copy buffers now (a server's startup), so that no later supply or writeback can be refused one.
+    pub fn reserve_buffers(&mut self) -> Result<(), NoMemory> {
+        self.supply_buf
+            .try_resize((MAX_SUPPLY * PAGE) as usize, 0)?;
+        self.writeback_buf
+            .try_resize((MAX_RUN_PAGES * PAGE) as usize, 0)
     }
 
     /// Read `pages` ahead of a mapper that goes through a file in order (at most a quarter of the cap, if there is one).
@@ -272,11 +340,11 @@ impl Cache {
     }
 
     /// The pages of `node` the table says are resident, in order.
-    pub fn held(&self, node: NodeId) -> Vec<u64> {
+    pub fn held(&self, node: NodeId) -> impl Iterator<Item = u64> + '_ {
         self.files
             .get(&node)
-            .map(|e| e.held.keys().copied().collect())
-            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|e| e.held.keys().copied())
     }
 
     /// Make `node`'s VMO if it has none, for a file of `len` bytes. `Err` with nothing made when the kernel refuses (the job's objects or kernel
@@ -285,15 +353,15 @@ impl Cache {
         if self.files.contains_key(&node) {
             return Ok(());
         }
+        // (the room first: a VMO made is one the table has)
+        self.files.reserve(1).map_err(|_| PagerError(NO_MEMORY))?;
         p.create(node, len)?;
-        self.files.insert(
-            node,
-            Entry {
-                pages: pages_for(len),
-                held: BTreeMap::new(),
-                next: 0,
-            },
-        );
+        let entry = Entry {
+            pages: pages_for(len),
+            held: FMap::new(),
+            next: 0,
+        };
+        let _ = self.files.insert_reserved(node, entry);
         Ok(())
     }
 
@@ -303,8 +371,8 @@ impl Cache {
         let Some(e) = self.files.remove(&node) else {
             return;
         };
-        for (_, stamp) in e.held {
-            self.lru.remove(&stamp);
+        for stamp in e.held.values() {
+            self.lru.remove(stamp);
             self.resident -= 1;
         }
     }
@@ -381,7 +449,6 @@ impl Cache {
         asked_end: u64,
     ) -> Served {
         let bytes = (n * PAGE) as usize;
-        let mut buf = vec![0u8; bytes];
         // (a run that reaches past what was asked: if it fails, what was asked is tried alone)
         let ahead = page < asked_end && page + n > asked_end;
         let fail = |p: &mut P, status: i32| {
@@ -389,11 +456,25 @@ impl Cache {
                 p.fail(node, q, status);
             }
         };
-        match src.read(node, page * PAGE, bytes) {
-            Ok(d) => {
-                let len = d.len().min(bytes);
-                buf[..len].copy_from_slice(&d[..len]);
+        if self.supply_buf.len() < bytes && self.supply_buf.try_resize(bytes, 0).is_err() {
+            if ahead {
+                return self.serve_pages(p, src, node, page, asked_end - page, asked_end);
             }
+            fail(p, NO_MEMORY);
+            return Served::Done;
+        }
+        // (taken out while the table is worked on, and put back before anything runs that wants it)
+        let mut buf = core::mem::take(&mut self.supply_buf);
+        let done = match src.read(node, page * PAGE, &mut buf[..bytes]) {
+            Ok(len) => {
+                buf[len.min(bytes)..bytes].fill(0);
+                Ok(self.supply_tracked(p, node, page, n, &buf[..bytes], ahead))
+            }
+            Err(status) => Err(status),
+        };
+        self.supply_buf = buf;
+        let supplied = match done {
+            Ok(r) => r,
             Err(PENDING) => return Served::Pending,
             Err(_) if ahead => {
                 return self.serve_pages(p, src, node, page, asked_end - page, asked_end)
@@ -402,25 +483,7 @@ impl Cache {
                 fail(p, status);
                 return Served::Done;
             }
-        }
-        let mut supplied = p.supply(node, page, &buf);
-        if let (Err(PagerError(QUOTA | NO_MEMORY)), false) = (supplied, ahead) {
-            // (the job's limit, or the machine's memory: drop the oldest clean pages the cache holds and try once more. Pages that did move stay
-            // moved: make sure none is left that the table does not list. A run that reaches past what was asked does not: what was asked is tried
-            // alone first, below, and that one drops pages if it must)
-            let _ = p.decommit(node, page, n);
-            let before = self.resident;
-            self.trim_down(
-                p,
-                Some((node, page, page + n)),
-                self.resident.saturating_sub(n as usize),
-                // (the decommits of one refused supply, the two give-backs of pages that moved included, are at most `n + RETRY_TRIM`)
-                (n as usize + RETRY_TRIM).saturating_sub(2),
-            );
-            if self.resident < before {
-                supplied = p.supply(node, page, &buf);
-            }
-        }
+        };
         if let Err(err) = supplied {
             // (pages that did move stay moved: make sure none is left that the table does not list)
             let _ = p.decommit(node, page, n);
@@ -436,17 +499,64 @@ impl Cache {
         for q in page..page + n {
             self.stats.supplies += 1;
             self.tick += 1;
-            let list = &mut self.lru;
-            if let Some(old) = e.held.insert(q, self.tick) {
+            match e.held.get_mut(&q) {
                 // (the kernel had dropped it)
-                list.remove(&old);
-            } else {
-                self.resident += 1;
+                Some(stamp) => {
+                    self.lru.remove(stamp);
+                    *stamp = self.tick;
+                }
+                None => {
+                    let _ = e.held.insert_reserved(q, self.tick);
+                    self.resident += 1;
+                }
             }
-            list.insert(self.tick, (node, q));
+            let _ = self.lru.insert_reserved(self.tick, (node, q));
         }
         self.trim(p, Some((node, page, page + n)));
         Served::Done
+    }
+
+    /// Room in the table for `n` more pages of `node`.
+    fn room(&mut self, node: NodeId, n: u64) -> Result<(), NoMemory> {
+        let n = n as usize;
+        if let Some(e) = self.files.get_mut(&node) {
+            e.held.fit_for(e.held.len() + n)?;
+        }
+        self.lru.fit_for(self.lru.len() + n)
+    }
+
+    /// Supply `data` as `n` pages from `page`, the table's room for them had first; refused for memory or for the job's limit, drop the oldest
+    /// clean pages the cache holds and try once more. A run that reaches past what was asked (`ahead`) does not: what was asked is tried alone
+    /// first, and that one drops pages if it must. Pages that did move on a refusal stay moved: the caller makes sure none is left.
+    fn supply_tracked<P: Pages>(
+        &mut self,
+        p: &mut P,
+        node: NodeId,
+        page: u64,
+        n: u64,
+        data: &[u8],
+        ahead: bool,
+    ) -> Result<(), PagerError> {
+        let supply = |c: &mut Cache, p: &mut P| match c.room(node, n) {
+            Ok(()) => p.supply(node, page, data),
+            Err(NoMemory) => Err(PagerError(NO_MEMORY)),
+        };
+        let supplied = supply(self, p);
+        if let (Err(PagerError(QUOTA | NO_MEMORY)), false) = (supplied, ahead) {
+            let _ = p.decommit(node, page, n);
+            let before = self.resident;
+            self.trim_down(
+                p,
+                Some((node, page, page + n)),
+                self.resident.saturating_sub(n as usize),
+                // (the decommits of one refused supply, the two give-backs of pages that moved included, are at most `n + RETRY_TRIM`)
+                (n as usize + RETRY_TRIM).saturating_sub(2),
+            );
+            if self.resident < before {
+                return supply(self, p);
+            }
+        }
+        supplied
     }
 
     /// Decommit the oldest pages until the cache is within its cap (nothing with no cap), never `keep` (the pages just supplied: dropping them would
@@ -490,18 +600,23 @@ impl Cache {
             {
                 break;
             }
-            let list = &mut self.lru;
-            let Some((&stamp, &(node, page))) = list.iter().next() else {
+            let Some((&stamp, &(node, page))) = self.lru.first_key_value() else {
                 break;
             };
-            list.remove(&stamp);
+            self.lru.remove(&stamp);
             let kept = keep.is_some_and(|(n, a, b)| n == node && page >= a && page < b);
             if kept || p.decommit(node, page, 1).is_err() {
                 // (it stays in the table: dropping it would let a stale page hide from the next invalidation)
                 self.tick += 1;
-                self.lru.insert(self.tick, (node, page));
-                if let Some(e) = self.files.get_mut(&node) {
-                    e.held.insert(page, self.tick);
+                // (into the room the page's old entry left)
+                if self.lru.try_insert(self.tick, (node, page)).is_ok() {
+                    if let Some(s) = self
+                        .files
+                        .get_mut(&node)
+                        .and_then(|e| e.held.get_mut(&page))
+                    {
+                        *s = self.tick;
+                    }
                 }
                 continue;
             }
@@ -560,51 +675,64 @@ impl Cache {
         if !fs.vol.pool.dev.commit_point() {
             return Err((OpError::Fs(FsError::Io), promise));
         }
-        let mut begun: Vec<(u64, u64)> = Vec::new();
-        let mut data: Vec<(u64, Vec<u8>)> = Vec::new();
+        let window = (count * PAGE) as usize;
+        if self.writeback_buf.len() < window && self.writeback_buf.try_resize(window, 0).is_err() {
+            return Err((OpError::Fs(FsError::Fs(Error::NoMemory)), promise));
+        }
         let undo = |p: &mut P, begun: &[(u64, u64)]| {
             for &(a, n) in begun {
                 let _ = p.writeback_fail(node, a, n);
             }
         };
-        for &(a, n) in &list.runs {
+        // each run's bytes, at its place in the window: `(offset in the file, bytes)`
+        let mut data = [(0u64, 0usize); DIRTY_RUNS];
+        let mut parts = 0;
+        for (i, &(a, n)) in list.runs.iter().enumerate() {
             if let Err(e) = p.writeback_begin(node, a, n) {
-                undo(p, &begun);
+                undo(p, &list.runs[..i]);
                 return Err((OpError::Pager(e), promise));
             }
-            begun.push((a, n));
-            let mut bytes = Vec::new();
+            let at = ((a - page) * PAGE) as usize;
             for pg in a..a + n {
-                match p.read_page(node, pg) {
-                    Ok(d) => bytes.extend_from_slice(&d),
-                    Err(e) => {
-                        undo(p, &begun);
-                        return Err((OpError::Pager(e), promise));
-                    }
+                let from = at + ((pg - a) * PAGE) as usize;
+                let into = self.writeback_buf.get_mut(from..from + PAGE as usize);
+                let read = match into {
+                    Some(into) => p.read_page(node, pg, into),
+                    None => Err(PagerError(OUT_OF_RANGE)),
+                };
+                if let Err(e) = read {
+                    undo(p, &list.runs[..i + 1]);
+                    return Err((OpError::Pager(e), promise));
                 }
             }
             // (the last page holds the end of the file: the bytes past it are not the file's, so the size stays what the file is)
             let keep = size.saturating_sub(a * PAGE).min(n * PAGE) as usize;
-            bytes.truncate(keep);
-            if !bytes.is_empty() {
-                data.push((a * PAGE, bytes));
+            if keep > 0 {
+                data[parts] = (a * PAGE, keep);
+                parts += 1;
             }
         }
-        let runs: Vec<(u64, &[u8])> = data.iter().map(|(o, d)| (*o, d.as_slice())).collect();
+        let begun = &list.runs[..];
+        let mut runs: [(u64, &[u8]); DIRTY_RUNS] = [(0, &[]); DIRTY_RUNS];
+        for (to, &(offset, len)) in runs.iter_mut().zip(&data[..parts]) {
+            let at = (offset - page * PAGE) as usize;
+            *to = (offset, &self.writeback_buf[at..at + len]);
+        }
+        let runs = &runs[..parts];
         if list.modified_ns != 0 {
             // (the file's time is the kernel's time of the change, on the wall clock `wall` is the offset to)
             fs.set_time(list.modified_ns.saturating_add(wall));
         }
-        let (written, left) = match fs.write_runs(node, &runs, promise) {
+        let (written, left) = match fs.write_runs(node, runs, promise) {
             Ok(r) => r,
             Err((e, promise)) => {
-                undo(p, &begun);
+                undo(p, begun);
                 return Err((OpError::Fs(e), promise));
             }
         };
         back.bytes = written as u64;
         back.transactions = u64::from(!runs.is_empty());
-        for &(a, n) in &begun {
+        for &(a, n) in begun {
             // (a refused `done` leaves the pages in transit, which the next writeback's `begin` takes again: the file has the bytes)
             if let Ok(c) = p.writeback_done(node, a, n) {
                 back.cleaned += c.clean;
@@ -615,7 +743,7 @@ impl Cache {
                     self.forget_range(node, a, a + n);
                 } else {
                     // (clean pages the kernel holds: the table lists them, so that a trim can drop them and `memd` is told what the cache holds)
-                    self.note_resident(node, a, a + n);
+                    self.note_resident(p, node, a, a + n);
                 }
             }
         }
@@ -626,20 +754,30 @@ impl Cache {
         Ok((back, left))
     }
 
-    /// Put the pages `first..end` of `node` on the table (the kernel holds them, clean).
-    fn note_resident(&mut self, node: NodeId, first: u64, end: u64) {
+    /// Put the pages `first..end` of `node` on the table (the kernel holds them, clean). With no room to list them they are dropped: what is
+    /// resident stays listed.
+    fn note_resident<P: Pages>(&mut self, p: &mut P, node: NodeId, first: u64, end: u64) {
+        if self.room(node, end - first).is_err() {
+            let _ = p.decommit(node, first, end - first);
+            self.forget_range(node, first, end);
+            return;
+        }
         let Some(e) = self.files.get_mut(&node) else {
             return;
         };
         for q in first..end {
             self.tick += 1;
-            let list = &mut self.lru;
-            if let Some(old) = e.held.insert(q, self.tick) {
-                list.remove(&old);
-            } else {
-                self.resident += 1;
+            match e.held.get_mut(&q) {
+                Some(stamp) => {
+                    self.lru.remove(stamp);
+                    *stamp = self.tick;
+                }
+                None => {
+                    let _ = e.held.insert_reserved(q, self.tick);
+                    self.resident += 1;
+                }
             }
-            list.insert(self.tick, (node, q));
+            let _ = self.lru.insert_reserved(self.tick, (node, q));
         }
     }
 
@@ -648,8 +786,7 @@ impl Cache {
         let Some(e) = self.files.get_mut(&node) else {
             return;
         };
-        let gone: Vec<u64> = e.held.range(first..end).map(|(&pg, _)| pg).collect();
-        for q in gone {
+        while let Some((&q, _)) = e.held.range(first..end).next() {
             if let Some(stamp) = e.held.remove(&q) {
                 self.lru.remove(&stamp);
                 self.resident -= 1;

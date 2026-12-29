@@ -178,15 +178,19 @@ fn every_refused_allocation_of_an_open_is_a_plain_status_with_the_counts_balance
                 }
                 n += 1;
             }
-            assert!(
+            // (a clone walks no path: all it asks of this heap is its reply, which is sent from the stack when there is none, so it is never refused here)
+            assert_eq!(
                 refused > 0,
-                "some allocation of the open is refusable (clone {clone})"
+                !clone,
+                "what of an open is refusable (clone {clone})"
             );
         }
     }
-    assert!(
-        refused_after_a_lender > 0,
-        "the sweep refused an open after its lender was counted"
+    // (after the lender is counted an open asks this heap for its reply alone, which is not a refusal either; `an_open_refused_after_its_lender_was_counted` below
+    // is the refusals that can still come there)
+    assert_eq!(
+        refused_after_a_lender, 0,
+        "no open is refused after its lender was counted"
     );
 }
 
@@ -246,4 +250,32 @@ fn a_refused_create_open_leaves_no_file() {
             }
         }
     }
+}
+
+/// A `CREATE | TRUNCATE` open that is refused leaves no file behind: a file just made is empty, and is not truncated.
+#[test]
+fn a_create_open_with_truncate_leaves_no_file_when_refused() {
+    let mut f = world();
+    f.srv.backend.set_size_refusal = Some(proto::file::status::NO_SPACE);
+    let flags = proto::file::flags::CREATE | proto::file::flags::TRUNCATE;
+    let msg = encode(op::OPEN, flags, pr::READ | pr::WRITE, "new");
+    let ch = f.channel();
+    f.srv.link.replies.clear();
+    f.srv.request(
+        Req {
+            key: f.root,
+            rid: 0,
+        },
+        &msg,
+        Some(ch),
+    );
+    let status = proto::file::decode_reply(&f.srv.link.replies[0].1)
+        .unwrap()
+        .status;
+    let there = f.open(f.root, "new", 0, pr::READ);
+    assert_eq!(
+        there.is_ok(),
+        status == 0,
+        "the open answered {status}, and the name is {there:?}"
+    );
 }

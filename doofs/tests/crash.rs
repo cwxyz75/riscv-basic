@@ -5,13 +5,19 @@
 //! mount, pass `fsck`, and hold exactly the model state of the last durable commit or of a commit that was in flight; any
 //! state after a returned `fsync` must still be there (FI4).
 
-use doofs::{fsck::check_fs, Fs, ROOT};
+use doofs::{Fs, ROOT};
 use fsfmt::{check, mkfs, mount, DevError, Device, MemDevice, BLOCK};
 use memfs::{AttrType, Kind, Limits, Term};
 #[path = "../../memfs/tests/common/owned.rs"]
 mod owned;
 use owned::Owned;
 use std::collections::BTreeMap;
+
+/// `check_fs`'s problems, as plain strings.
+fn check_fs<D: fsfmt::Device>(f: &mut doofs::Fs<D>) -> Vec<String> {
+    let found = doofs::fsck::check_fs(f).expect("memory for the check");
+    found.iter().map(|p| p.to_string()).collect()
+}
 
 const BLOCKS: u64 = 700;
 
@@ -156,7 +162,7 @@ impl<X: Device> Tree for D<'_, X> {
         l.into_iter()
             .map(|(n, k)| {
                 let id = self.0.lookup(dir, &n).unwrap();
-                (n, k, id)
+                (n.to_vec(), k, id)
             })
             .collect()
     }
@@ -164,9 +170,13 @@ impl<X: Device> Tree for D<'_, X> {
         self.0
             .read(id, 0, 1 << 20)
             .expect("a file reads without error")
+            .to_vec()
     }
     fn link(&mut self, id: u64) -> Vec<u8> {
-        self.0.read_link(id).expect("a link reads without error")
+        self.0
+            .read_link(id)
+            .expect("a link reads without error")
+            .to_vec()
     }
     fn attrs(&mut self, id: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
         let names = self.0.attr_list(id).expect("attributes list");
@@ -174,7 +184,7 @@ impl<X: Device> Tree for D<'_, X> {
             .into_iter()
             .map(|n| {
                 let v = self.0.attr_get(id, &n).unwrap().1;
-                (n, v)
+                (n.to_vec(), v.to_vec())
             })
             .collect()
     }
@@ -187,7 +197,11 @@ impl<X: Device> Tree for D<'_, X> {
             1000,
         ) {
             Ok(r) => {
-                let mut v: Vec<_> = r.hits.into_iter().map(|h| (h.key, h.path)).collect();
+                let mut v: Vec<_> = r
+                    .hits
+                    .iter()
+                    .map(|h| (h.key.to_vec(), h.path.to_vec()))
+                    .collect();
                 v.sort();
                 v
             }
@@ -542,7 +556,7 @@ fn verify(run: &Run, k: usize, dev: MemDevice, what: &str) {
     let started = run.commits.iter().filter(|(slot, _)| *slot < k).count();
     let rep = {
         let mut d = dev.clone();
-        check(&mut d)
+        check(&mut d).unwrap()
     };
     assert!(
         rep.problems.is_empty(),

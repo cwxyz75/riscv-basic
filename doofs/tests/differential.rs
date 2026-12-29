@@ -10,6 +10,12 @@ mod owned;
 use owned::{Owned, OwnedTerm};
 use std::collections::BTreeMap;
 
+/// `check_fs`'s problems, as plain strings.
+fn check_fs<D: fsfmt::Device>(f: &mut doofs::Fs<D>) -> Vec<String> {
+    let found = doofs::fsck::check_fs(f).expect("memory for the check");
+    found.iter().map(|p| p.to_string()).collect()
+}
+
 thread_local! {
     static SEEN: std::cell::RefCell<BTreeMap<String, usize>> = const { std::cell::RefCell::new(BTreeMap::new()) };
 }
@@ -47,6 +53,20 @@ struct Pair {
     ids: Vec<u32>,
     held: Vec<u32>,
     now: u64,
+}
+
+fn names_of(d: &mut Fs<MemDevice>, id: u64) -> Result<Vec<Vec<u8>>, FsError> {
+    d.attr_list(id)
+        .map(|l| l.iter().map(|n| n.to_vec()).collect())
+}
+
+fn value_of(d: &mut Fs<MemDevice>, id: u64, name: &[u8]) -> Result<(AttrType, Vec<u8>), FsError> {
+    d.attr_get(id, name).map(|(t, v)| (t, v.to_vec()))
+}
+
+/// A hit as plain values.
+fn whole(h: &doofs::Hit) -> (Vec<u8>, u64, Vec<u8>) {
+    (h.key.to_vec(), h.id, h.path.to_vec())
 }
 
 fn same<T: PartialEq + std::fmt::Debug>(
@@ -156,10 +176,13 @@ impl Pair {
                     memfs::Kind::File => {
                         let a = self.m.read_v(cm, 0, usize::MAX >> 4).unwrap();
                         let b = self.d.read(cd, 0, usize::MAX >> 4).unwrap();
-                        assert!(a == b, "contents of {nm:?}");
+                        assert!(a[..] == b[..], "contents of {nm:?}");
                     }
                     memfs::Kind::Symlink => {
-                        assert_eq!(self.m.read_link(cm).unwrap(), self.d.read_link(cd).unwrap())
+                        assert_eq!(
+                            self.m.read_link(cm).unwrap(),
+                            &self.d.read_link(cd).unwrap()[..]
+                        )
                     }
                     memfs::Kind::Image | memfs::Kind::Socket => unreachable!(),
                 }
@@ -177,7 +200,7 @@ impl Pair {
                 "a reachable block is free"
             );
         }
-        let problems = doofs::fsck::check_fs(&mut self.d);
+        let problems = check_fs(&mut self.d);
         assert!(problems.is_empty(), "fsck: {problems:?}");
         let c = self.d.counters();
         assert_eq!(c.nodes as usize, self.m.node_count(), "node count");
@@ -191,20 +214,25 @@ impl Pair {
         for id in self.ids.clone() {
             self.compare_node(id);
             let did = self.did(id);
-            let (m, d) = (self.m.attrs_of(id), self.d.attr_list(did));
+            let (m, d) = (self.m.attrs_of(id), names_of(&mut self.d, did));
             if let Some(names) = same("attr list", m, d) {
                 for n in names {
                     same(
                         "attr value",
                         self.m.get_attr(id, &n),
-                        self.d.attr_get(did, &n),
+                        value_of(&mut self.d, did, &n),
                     );
                 }
             }
         }
         assert_eq!(
             self.m.index_list(),
-            self.d.indexes().unwrap(),
+            self.d
+                .indexes()
+                .unwrap()
+                .iter()
+                .map(|(n, t)| (n.to_vec(), *t))
+                .collect::<Vec<_>>(),
             "the indexes"
         );
     }
@@ -266,7 +294,7 @@ impl Pair {
                 let mut y: Vec<_> = b
                     .hits
                     .iter()
-                    .map(|h| (h.key.clone(), h.path.clone()))
+                    .map(|h| (h.key.to_vec(), h.path.to_vec()))
                     .collect();
                 // doofs's own order is (key, id): check it, then compare as sets
                 assert!(
@@ -297,17 +325,22 @@ impl Pair {
                             2,
                         )
                         .unwrap();
-                    got.extend(page.hits.iter().cloned());
+                    got.extend(page.hits.iter().map(whole));
                     if !page.more {
                         break;
                     }
                     // the cursor: the server's resume record when its budget stopped the page, else the last hit
                     after = page
                         .resume
-                        .clone()
-                        .or_else(|| page.hits.last().map(|h| (h.key.clone(), h.id)));
+                        .as_ref()
+                        .map(|(k, i)| (k.to_vec(), *i))
+                        .or_else(|| page.hits.last().map(|h| (h.key.to_vec(), h.id)));
                 }
-                assert_eq!(got, b.hits, "{what}: pages rebuild the list");
+                assert_eq!(
+                    got,
+                    b.hits.iter().map(whole).collect::<Vec<_>>(),
+                    "{what}: pages rebuild the list"
+                );
                 let capped = self.d.query(self.did(dir), index, term, None, 2).unwrap();
                 assert_eq!(capped.more, b.hits.len() > 2, "{what}: more at a cap of 2");
                 assert_eq!(capped.hits.len(), b.hits.len().min(2));
@@ -539,7 +572,7 @@ fn run(seed: u64, steps: usize) {
                 same(
                     &what,
                     p.m.read_v(id, off, len),
-                    p.d.read(p.did(id), off, len),
+                    p.d.read(p.did(id), off, len).map(|v| v.to_vec()),
                 );
             }
             18 => {
@@ -568,7 +601,8 @@ fn run(seed: u64, steps: usize) {
                 same(
                     &what,
                     p.m.dir_list(dir, after, max),
-                    p.d.read_dir(p.did(dir), after, max),
+                    p.d.read_dir(p.did(dir), after, max)
+                        .map(|l| l.iter().map(|(n, k)| (n.to_vec(), *k)).collect()),
                 );
             }
             21 => {
@@ -606,7 +640,8 @@ fn run(seed: u64, steps: usize) {
             27 => {
                 let id = p.pick(&mut r);
                 let name = ATTR_NAMES[r.below(ATTR_NAMES.len())];
-                same(&what, p.m.get_attr(id, name), p.d.attr_get(p.did(id), name));
+                let did = p.did(id);
+                same(&what, p.m.get_attr(id, name), value_of(&mut p.d, did, name));
             }
             28 => {
                 let id = p.pick(&mut r);
@@ -619,7 +654,8 @@ fn run(seed: u64, steps: usize) {
             }
             29 => {
                 let id = p.pick(&mut r);
-                same(&what, p.m.attrs_of(id), p.d.attr_list(p.did(id)));
+                let did = p.did(id);
+                same(&what, p.m.attrs_of(id), names_of(&mut p.d, did));
             }
             30 => {
                 let name = ATTR_NAMES[r.below(ATTR_NAMES.len())];
@@ -659,7 +695,7 @@ fn run(seed: u64, steps: usize) {
             "seed {seed}: block {a} reachable and free"
         );
     }
-    let rep = check(&mut vol.into_device());
+    let rep = check(&mut vol.into_device()).unwrap();
     assert!(rep.problems.is_empty(), "seed {seed}: {:?}", rep.problems);
 }
 

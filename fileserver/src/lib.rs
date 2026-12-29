@@ -32,6 +32,7 @@ use filelock::{Kind as LockKind, Locks, Range, Refused, Reply as LockReply, Sink
 use proto::file::{self, flags, lock, op, rights as pr, status, StatInfo};
 use svc::{AccountId, Limits, Refuse};
 
+pub mod memd;
 #[cfg(feature = "rt")]
 mod rt_link;
 
@@ -142,13 +143,66 @@ pub struct Token(pub u64);
 /// A run count at which no backend lets an attempt miss: a request that could not be kept waits for its storage where it stands.
 pub const NEVER_MISS: u32 = u32::MAX - 1;
 
-/// The result of a `QUERY`, for the handler to encode.
-pub struct QueryOut<'a> {
-    pub hits: &'a [file::QueryHit<'a>],
-    /// The `(key, id)` to ask again after.
-    pub resume: Option<(&'a [u8], u64)>,
-    /// The search has more than it returned.
-    pub more: bool,
+/// The reply of a `QUERY`, which the backend fills as it searches: each hit goes straight into it, and nothing is collected (FA7).
+pub struct QueryReply {
+    out: FVec<u8>,
+    hits: u64,
+    /// The `a` of the reply, once [`QueryReply::finish`] has been called.
+    a: Option<u64>,
+    full: bool,
+    refused: bool,
+}
+
+impl QueryReply {
+    /// The most bytes of a reply in all.
+    const MAX: usize = file::REPLY_HEADER + file::MAX_IO;
+
+    fn new(out: FVec<u8>) -> QueryReply {
+        QueryReply {
+            out,
+            hits: 0,
+            a: None,
+            full: false,
+            refused: false,
+        }
+    }
+
+    /// Add a hit. `false`: it is not in the reply (the reply is full, or there was no memory for it), and the search is to stop.
+    pub fn hit(&mut self, key: &[u8], id: u64, path: &[u8]) -> bool {
+        match file::push_hit(&mut self.out, Self::MAX, key, id, path) {
+            Ok(true) => {
+                self.hits += 1;
+                true
+            }
+            Ok(false) => {
+                self.full = true;
+                false
+            }
+            Err(_) => {
+                self.refused = true;
+                false
+            }
+        }
+    }
+
+    /// The search is over: `more` if it has more than it gave, `resume` the `(key, id)` to ask again after. The record is left out if it does not
+    /// fit behind the hits: the last of them is then the cursor. A single hit too long for any reply is `TooBig` (not `more` for ever, T117 11).
+    pub fn finish(&mut self, resume: Option<(&[u8], u64)>, more: bool) -> Result<(), i32> {
+        if self.refused {
+            return Err(no_memory());
+        }
+        if self.full && self.hits == 0 {
+            return Err(Status::TooBig.code());
+        }
+        let mut a = u64::from(more || self.full) * file::query_reply::MORE;
+        if let Some(r) = resume {
+            if file::push_resume(&mut self.out, Self::MAX, r).map_err(nm)? {
+                a |= file::query_reply::RESUME | file::query_reply::MORE;
+            }
+        }
+        self.a = Some(a);
+        Ok(())
+    }
 }
 
 /// The part of the runtime's connection table the handler uses. A daemon's is `rt::service::Core` (feature `rt`); the host tests' is a model.
@@ -166,6 +220,8 @@ pub trait Transport<C> {
     /// A connection that ended, its state handed back (`None`: none left).
     fn pop_closed(&mut self) -> Option<C>;
     fn reply(&mut self, rq: Req, bytes: FVec<u8>, handle: Option<u64>) -> Sent;
+    /// [`Transport::reply`] of bytes on the caller's stack, for a server with no memory for a reply: it is written from where it is if no copy can be had.
+    fn reply_copy(&mut self, rq: Req, bytes: &[u8], handle: Option<u64>) -> Sent;
     fn close_handle(&mut self, handle: u64);
     /// A lock wait is over: write one message of one byte on the channel end `handle` (a waiter's) and close it. `false`: nothing was written, because the other
     /// end has gone, or `handle` is not a channel that takes it (the handle is closed either way).
@@ -223,8 +279,12 @@ pub trait Backend {
     ) -> Result<Self::Ext, i32>;
     /// A state made by `child_ext` that no connection took.
     fn drop_ext(&mut self, _ext: Self::Ext) {}
-    /// A connection to `node` was made.
-    fn conn_added(&mut self, _node: Self::Node) {}
+    /// A connection to `node` is about to be made: hold what it needs of the node. A refusal fails the connection with nothing held.
+    fn conn_added(&mut self, _node: Self::Node) -> Result<(), i32> {
+        Ok(())
+    }
+    /// The connection [`Backend::conn_added`] held `node` for was not made: let it go. Allocates nothing.
+    fn conn_unadded(&mut self, _node: Self::Node) {}
     /// A connection ended: release what it held.
     fn conn_closed(&mut self, conn: Conn<Self::Node, Self::Ext>);
 
@@ -239,6 +299,11 @@ pub trait Backend {
     fn create_file(&mut self, dir: Self::Node, name: &[u8]) -> Result<Self::Node, i32>;
     fn mkdir(&mut self, dir: Self::Node, name: &[u8]) -> Result<(), i32>;
     fn unlink(&mut self, dir: Self::Node, name: &[u8]) -> Result<(), i32>;
+    /// Take back the file `node`, made as `name` in `dir` by an open that is now refused: it must not linger. Memory is often what ran out, so a
+    /// server whose unlink asks for some keeps the name and does it later.
+    fn uncreate(&mut self, dir: Self::Node, name: &[u8], _node: Self::Node) {
+        let _ = self.unlink(dir, name);
+    }
     /// Move `from/from_name` to `to/to_name` (`exclusive`: the target name must be free). `root` is the connection's node: a symlink may not
     /// land where its target would climb above it.
     fn rename(
@@ -259,7 +324,7 @@ pub trait Backend {
         target: &[u8],
     ) -> Result<(), i32>;
     /// Read-only nodes never grant WRITE or CREATE.
-    fn is_readonly(&mut self, node: Self::Node) -> bool;
+    fn is_readonly(&mut self, node: Self::Node) -> Result<bool, i32>;
     /// The entries of `dir` after `cookie` (the last name the client saw), at most `max` of them, in order; `visit` says whether to go on.
     ///
     /// `visit` takes the entry's name, kind and **node id** (what `stat` says as `ino`).
@@ -405,12 +470,12 @@ pub trait Backend {
     fn make_index(&mut self, _ty: u8, _name: &[u8]) -> Result<(), i32> {
         Err(Status::NotSupported.code())
     }
-    /// Run `q` below `node` and give the result to `emit` once.
+    /// Run `q` below `node`, each hit into `reply` as it is found, and [`QueryReply::finish`] it.
     fn query(
         &mut self,
         _node: Self::Node,
         _q: &file::Query<'_>,
-        _emit: &mut dyn FnMut(QueryOut<'_>) -> Result<(), i32>,
+        _reply: &mut QueryReply,
     ) -> Result<(), i32> {
         Err(Status::NotSupported.code())
     }
@@ -581,12 +646,32 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         is_dir: bool,
         ext: B::Ext,
     ) -> Result<u64, Refuse> {
+        self.try_conn(account, ch, node, rights, is_dir, ext)
+            .map_err(|st| match st {
+                st if st == no_memory() => Refuse::NoMemory,
+                status::QUOTA => Refuse::Quota,
+                _ => Refuse::Invalid,
+            })
+    }
+
+    /// [`Server::add_conn`], refused with the status a reply would carry.
+    fn try_conn(
+        &mut self,
+        account: AccountId,
+        ch: u64,
+        node: B::Node,
+        rights: u32,
+        is_dir: bool,
+        ext: B::Ext,
+    ) -> Result<u64, i32> {
         // (a connection made is not made again)
         if self.backend.before_reply() == Outcome::Suspend {
-            return Err(Refuse::Invalid);
+            return Err(status::BAD_REQUEST);
         }
+        // (held first: a connection that is made has its node)
+        self.backend.conn_added(node)?;
         self.next_lid += 1;
-        let key = self.link.try_add_conn(
+        let added = self.link.try_add_conn(
             ch,
             account,
             Conn {
@@ -599,9 +684,16 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 koid: 0,
                 lent: Lent::None,
             },
-        )?;
-        self.backend.conn_added(node);
-        Ok(key)
+        );
+        added.map_err(|e| {
+            self.backend.conn_unadded(node);
+            match e {
+                Refuse::NoMemory => no_memory(),
+                Refuse::Quota => status::QUOTA,
+                // not something the port can watch (an event or a VMO passed as the "endpoint")
+                _ => status::BAD_REQUEST,
+            }
+        })
     }
 
     /// `add_conn` for a connection counted at `lent` (an open that `open_data` answered): the connection keeps it for `conn_closed`.
@@ -615,8 +707,8 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         is_dir: bool,
         ext: B::Ext,
         lent: Lent,
-    ) -> Result<u64, Refuse> {
-        let key = self.add_conn(account, ch, node, rights, is_dir, ext)?;
+    ) -> Result<u64, i32> {
+        let key = self.try_conn(account, ch, node, rights, is_dir, ext)?;
         if let Some(c) = self.link.conn_mut(key) {
             c.lent = lent;
         }
@@ -812,15 +904,33 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         } else {
             reply.encode()
         };
-        let Ok(bytes) = built else {
-            // out of memory (or a payload that cannot be a reply): drop the connection
-            self.close_ep(handle);
-            self.close_conn(rq.key);
-            return;
+        let sent = match built {
+            Ok(bytes) => self.link.reply(rq, bytes, handle),
+            Err(_) => self.reply_from_stack(rq, &reply, handle),
         };
-        if self.link.reply(rq, bytes, handle) == Sent::Closed {
+        if sent == Sent::Closed {
             self.release_closed();
         }
+    }
+
+    /// The reply no buffer could be had for, built on the stack: what happened is what is said (the status, the figure, the handle), since a
+    /// change that was made must not be answered as refused. A reply too long for that (a result to carry, so nothing was changed) is `NO_MEMORY`.
+    fn reply_from_stack(&mut self, rq: Req, reply: &file::Reply<'_>, handle: Option<u64>) -> Sent {
+        let mut out = [0u8; SPARE_REPLY];
+        let (status, a, payload, handle) =
+            if file::REPLY_HEADER + reply.payload.len() <= SPARE_REPLY {
+                (reply.status, reply.a, reply.payload, handle)
+            } else {
+                self.close_ep(handle);
+                (no_memory(), 0, &[][..], None)
+            };
+        let len = file::REPLY_HEADER + payload.len();
+        out[0..4].copy_from_slice(&reply.txid.to_le_bytes());
+        out[4..8].copy_from_slice(&status.to_le_bytes());
+        out[8..16].copy_from_slice(&a.to_le_bytes());
+        out[16..20].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        out[file::REPLY_HEADER..len].copy_from_slice(payload);
+        self.link.reply_copy(rq, &out[..len], handle)
     }
 
     /// A reply that fits the spare buffer, built in it (no allocation if it is there); the spare is made again for the next one if the heap has room.
@@ -870,26 +980,35 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
 
     /// Does walking `comps` from `node` meet a symlink? A link in the middle always stops the walk; the last component only if `follow_last`.
     /// If so the stop is remembered for `send_status` and `true` is returned (USER-VIEW-SPEC section 5: a server never follows a link, the client does).
-    fn link_on_path(&mut self, node: B::Node, comps: &[&[u8]], follow_last: bool) -> bool {
+    fn link_on_path(
+        &mut self,
+        node: B::Node,
+        comps: &[&[u8]],
+        follow_last: bool,
+    ) -> Result<bool, i32> {
+        // (a step that cannot be looked at for want of memory is not a step without a link)
+        let unknown = |e: i32| if e == no_memory() { Err(e) } else { Ok(false) };
         let mut at = node;
         for (i, c) in comps.iter().enumerate() {
-            let Ok(id) = self.backend.lookup(at, c) else {
-                return false; // missing: the ordinary error follows
+            let id = match self.backend.lookup(at, c) {
+                Ok(id) => id,
+                Err(e) => return unknown(e), // missing: the ordinary error follows
             };
             match self.backend.kind(id) {
                 Ok(Kind::Symlink) if i + 1 < comps.len() || follow_last => {
                     let mut t = FVec::new();
-                    if self.backend.read_link(id, &mut t).is_ok() {
-                        self.link_stop = Some((i + 1, t));
-                        return true;
+                    if let Err(e) = self.backend.read_link(id, &mut t) {
+                        return unknown(e);
                     }
-                    return false;
+                    self.link_stop = Some((i + 1, t));
+                    return Ok(true);
                 }
                 Ok(Kind::Dir) => at = id,
-                _ => return false,
+                Ok(_) => return Ok(false),
+                Err(e) => return unknown(e),
             }
         }
-        false
+        Ok(false)
     }
 
     // ---- the request ----
@@ -1125,10 +1244,10 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 } else {
                     let walked = with_components(req.payload, |comps| match comps {
                         Ok(comps) => {
-                            if self.link_on_path(node, comps, req.flags & flags::NOFOLLOW == 0) {
-                                Err(status::SYMLINK)
-                            } else {
-                                Ok(self.backend.walk(node, comps))
+                            match self.link_on_path(node, comps, req.flags & flags::NOFOLLOW == 0) {
+                                Ok(true) => Err(status::SYMLINK),
+                                Ok(false) => Ok(self.backend.walk(node, comps)),
+                                Err(e) => Err(e),
                             }
                         }
                         Err(e) => Err(e),
@@ -1320,13 +1439,11 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                     return self.fail(rq, txid, denied);
                 }
                 let target = with_components(req.payload, |comps| match comps {
-                    Ok(comps) => {
-                        if self.link_on_path(node, comps, true) {
-                            Err(status::SYMLINK)
-                        } else {
-                            self.backend.walk(node, comps)
-                        }
-                    }
+                    Ok(comps) => match self.link_on_path(node, comps, true) {
+                        Ok(true) => Err(status::SYMLINK),
+                        Ok(false) => self.backend.walk(node, comps),
+                        Err(e) => Err(e),
+                    },
                     Err(e) => Err(e),
                 });
                 let reached = match target {
@@ -1358,8 +1475,10 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 let Ok((last, parents)) = split_last(&comps) else {
                     return self.fail(rq, txid, status::BAD_REQUEST);
                 };
-                if self.link_on_path(node, parents, true) {
-                    return self.send_status(rq, txid, status::SYMLINK);
+                match self.link_on_path(node, parents, true) {
+                    Ok(true) => return self.send_status(rq, txid, status::SYMLINK),
+                    Ok(false) => {}
+                    Err(e) => return self.fail(rq, txid, e),
                 }
                 let r = match self.backend.walk(node, parents) {
                     Ok(parent) => self.backend.symlink(node, parent, last, target),
@@ -1377,8 +1496,10 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                     Err(e) => return self.fail(rq, txid, e),
                 };
                 // (the link itself is the last component: only links in the middle stop the walk)
-                if self.link_on_path(node, &comps, false) {
-                    return self.send_status(rq, txid, status::SYMLINK);
+                match self.link_on_path(node, &comps, false) {
+                    Ok(true) => return self.send_status(rq, txid, status::SYMLINK),
+                    Ok(false) => {}
+                    Err(e) => return self.fail(rq, txid, e),
                 }
                 let mut t = FVec::new();
                 let r = match self.backend.walk(node, &comps) {
@@ -1456,7 +1577,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                     return refuse(self, no_memory());
                 }
                 // (the owner keeps the file connection's right to read and to write: what it may lock)
-                match self.add_conn(
+                match self.try_conn(
                     account,
                     ep,
                     node,
@@ -1481,13 +1602,8 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                         }
                         self.send(rq, txid, 0, 0, &[], None);
                     }
-                    Err(e) => {
+                    Err(st) => {
                         self.backend.drop_ext(ext);
-                        let st = match e {
-                            Refuse::NoMemory => no_memory(),
-                            Refuse::Quota => status::QUOTA,
-                            _ => status::BAD_REQUEST,
-                        };
                         refuse(self, st);
                     }
                 }
@@ -1775,40 +1891,23 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         }
     }
 
-    /// `QUERY`: the backend runs it and hands the result over once; it is packed into the reply.
+    /// `QUERY`: the backend searches and fills the reply as it goes.
     fn query(&mut self, rq: Req, txid: u32, node: B::Node, q: &file::Query<'_>) {
-        let mut built: Option<(u64, FVec<u8>)> = None;
-        let r = self.backend.query(node, q, &mut |res| {
-            let mut out = Self::reply_buf()?;
-            let hits = res.hits;
-            let (mut n, mut wrote) =
-                file::encode_hits_into(&mut out, hits.iter(), res.resume, file::MAX_IO)
-                    .map_err(nm)?;
-            if n == 0 && !hits.is_empty() && res.resume.is_some() {
-                // (room kept for the resume record must not make a hit that fits alone too big: the last hit is the cursor)
-                out.truncate(file::REPLY_HEADER);
-                (n, wrote) = file::encode_hits_into(&mut out, hits.iter(), None, file::MAX_IO)
-                    .map_err(nm)?;
-            }
-            if n == 0 && !hits.is_empty() {
-                // one hit (a very long path) does not fit a reply: say so instead of `more` forever (T117 11)
-                return Err(Status::TooBig.code());
-            }
-            let more = res.more || n < hits.len();
-            let mut a = u64::from(more) * file::query_reply::MORE;
-            if wrote {
-                a |= file::query_reply::RESUME;
-            }
-            built = Some((a, out));
-            Ok(())
-        });
-        match (r, built) {
-            (Ok(()), Some((a, mut out))) => {
-                Self::finish(&mut out, txid, a);
-                self.reply_built(rq, out, None);
-            }
-            (Ok(()), None) => self.fail(rq, txid, status::BAD_REQUEST),
-            (Err(e), _) => self.fail(rq, txid, e),
+        let out = match Self::reply_buf() {
+            Ok(o) => o,
+            Err(e) => return self.fail(rq, txid, e),
+        };
+        let mut reply = QueryReply::new(out);
+        match self.backend.query(node, q, &mut reply) {
+            Ok(()) => match reply.a {
+                Some(a) => {
+                    let mut out = reply.out;
+                    Self::finish(&mut out, txid, a);
+                    self.reply_built(rq, out, None);
+                }
+                None => self.fail(rq, txid, status::BAD_REQUEST),
+            },
+            Err(e) => self.fail(rq, txid, e),
         }
     }
 
@@ -1895,7 +1994,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
             let comps = components(path)?;
             let (last, parents) = split_last(&comps)?;
             let follow = fl & flags::NOFOLLOW == 0 && fl & flags::EXCLUSIVE == 0;
-            if self.link_on_path(dir, &comps, follow) {
+            if self.link_on_path(dir, &comps, follow)? {
                 return Err(status::SYMLINK.into());
             }
             let parent = self.backend.walk(dir, parents)?;
@@ -1918,6 +2017,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 Err(e) => return Err(e.into()),
             }
         };
+        let made = made.map(|(dir, name)| (dir, name, target));
         let kind = match self.backend.kind(target) {
             Ok(k) => k,
             Err(e) => return Err(self.undo(made, e)),
@@ -1940,7 +2040,10 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
             return Err(self.undo(made, status::IS_DIRECTORY));
         }
         // Asking to write something read-only is refused (rights only shrink, and a read-only node never grants WRITE or CREATE).
-        let readonly = self.backend.is_readonly(target);
+        let readonly = match self.backend.is_readonly(target) {
+            Ok(r) => r,
+            Err(e) => return Err(self.undo(made, e)),
+        };
         if !same_rights && readonly && want & (pr::WRITE | pr::CREATE) != 0 {
             return Err(self.undo(made, denied));
         }
@@ -1970,17 +2073,12 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         }
         let key = match self.add_conn_lent(account, endpoint, target, want, is_dir, ext, lent) {
             Ok(key) => key,
-            Err(e) => {
+            Err(st) => {
                 if let Some(h) = stream {
                     self.link.close_handle(h);
                 }
                 self.backend.unlend(target, lent);
-                return Err(match e {
-                    Refuse::NoMemory => self.undo(made, no_memory()),
-                    Refuse::Quota => self.undo(made, status::QUOTA),
-                    // not something the port can watch (an event or a VMO passed as the "endpoint")
-                    _ => self.undo(made, status::BAD_REQUEST),
-                });
+                return Err(self.undo(made, st));
             }
         };
         if kind == Kind::Socket {
@@ -1989,7 +2087,8 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
             }
         }
         // Truncate last: nothing destructive happens unless the open succeeds.
-        if fl & flags::TRUNCATE != 0 {
+        // (a file this open made is empty: truncating it could only refuse an open that has made a file)
+        if fl & flags::TRUNCATE != 0 && made.is_none() {
             if let Err(st) = self.backend.set_size(target, 0) {
                 if let Some(h) = stream {
                     self.link.close_handle(h);
@@ -2001,10 +2100,10 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         Ok((kind_byte(kind), stream))
     }
 
-    /// A node made for an open that is refused must not linger. Allocates nothing: it is called when memory is what ran out.
-    fn undo(&mut self, made: Option<(B::Node, &[u8])>, st: i32) -> OpenErr {
-        if let Some((parent, name)) = made {
-            let _ = self.backend.unlink(parent, name);
+    /// A node made for an open that is refused must not linger. Allocates nothing of its own: it is called when memory is what ran out.
+    fn undo(&mut self, made: Option<(B::Node, &[u8], B::Node)>, st: i32) -> OpenErr {
+        if let Some((parent, name, node)) = made {
+            self.backend.uncreate(parent, name, node);
         }
         OpenErr::Before(st)
     }

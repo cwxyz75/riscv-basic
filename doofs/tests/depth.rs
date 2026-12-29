@@ -7,6 +7,12 @@ use doofs::{Fs, FsError, Term};
 use fsfmt::{mkfs, mount, MemDevice};
 use memfs::{Error, Limits};
 
+/// `check_fs`'s problems, as plain strings.
+fn check_fs<D: fsfmt::Device>(f: &mut doofs::Fs<D>) -> Vec<String> {
+    let found = doofs::fsck::check_fs(f).expect("memory for the check");
+    found.iter().map(|p| p.to_string()).collect()
+}
+
 const LEVELS: u64 = 5000;
 
 fn limits() -> Limits {
@@ -58,5 +64,5 @@ fn a_directory_chain_of_five_thousand_levels_is_walked_whole() {
     assert_eq!(r.hits[0].path.len(), 2 * (LEVELS as usize - 1) + 4);
     assert!(!r.more);
     // nothing is corrupt
-    assert_eq!(doofs::fsck::check_fs(&mut f), Vec::<String>::new());
+    assert_eq!(check_fs(&mut f), Vec::<String>::new());
 }
