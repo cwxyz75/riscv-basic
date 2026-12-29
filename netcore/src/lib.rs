@@ -16,10 +16,11 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::size_of;
-use nettcp::room::{tree_room, trees_room};
 use netwire::{arp, dhcp, eth, icmp, ipv4, udp, Ip, Mac, WireError, BROADCAST_IP, BROADCAST_MAC};
+use room::{tree_room, trees_room};
 
 pub mod counters;
+mod room;
 pub mod tcp;
 pub use counters::Counters;
 pub use tcp::*;
