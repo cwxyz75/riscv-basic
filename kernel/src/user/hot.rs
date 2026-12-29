@@ -488,11 +488,13 @@ fn finish_without_cx(ans: &mut Answer, woken: bool) {
     reg.release_owed_later(ans, &mut dying);
     thread::dying_put(dying);
     // (the wakes the destructions collected, as a context's end makes them)
-    crate::heap::nofail(|| {
-        for s in ans.threads().slices() {
-            thread::wake_many(s);
-        }
-        ans.drain_wakes(reg.shared().recs(), &mut |t| thread::wake_many(&[t]));
+    crate::irq::off(|| {
+        crate::heap::nofail(|| {
+            for s in ans.threads().slices() {
+                thread::wake_many(s);
+            }
+            ans.drain_wakes(reg.shared().recs(), &mut |t| thread::wake_many(&[t]));
+        })
     });
 }
 

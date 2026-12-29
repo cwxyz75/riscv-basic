@@ -467,8 +467,11 @@ impl RecArena {
     /// the caller's match wrote its word and unlinked the record.
     pub(crate) fn wake_chain_claim(&self, i: u32) -> bool {
         let Some(c) = self.cell(i as usize) else {
+            debug_assert!(false, "a record off a list is past the table");
             return false;
         };
+        // (a `swap` and not a compare-exchange: a claim that loses must still write, so that the owner's clear reads from it and takes in what the
+        // loser wrote before it)
         // (the negative control `fault-wake-chain-no-flag`: the append takes a record that is on another answer's chain, and rewrites its link)
         if cfg!(feature = "fault-wake-chain-no-flag") {
             c.wake_queued.store(true, crate::sync::Ordering::Release);

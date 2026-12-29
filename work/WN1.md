@@ -32,7 +32,7 @@ SGN0's antipattern list forbids, and WN3 would make it the normal path of a wait
    returns true the record is already on some answer's chain: do nothing more. That owner's delivery clears the flag before it wakes,
    so its wake comes after this match wrote its word and unlinked the record, and the thread sees it.
 4. **Delivery**: `Answer::drain_wakes(&mut self, recs: &RecArena, f: &mut dyn FnMut(Tid))`. For each record from the head, in this
-   order: read `wake_next`; store `wake_queued = false` (Release); read the record's thread now (`recs.thread(i)`); if it is not
+   order: read `wake_next`; swap `wake_queued` to false (`AcqRel`: a `Release` store loses a wake, the loom model); read the record's thread now (`recs.thread(i)`); if it is not
    `u64::MAX`, call `f`. Then head and tail are NIL. The thread is read at delivery, not at collection: a record retired and handed to
    a new thread meanwhile gets a spurious wake, which every waiter tolerates (`thread.rs:3352-3353`).
 5. **Replace all seven sites** with `ans.drain_wakes(shared.recs(), ...)`, called unconditionally after the vector's wakes, with the
@@ -55,7 +55,7 @@ SGN0's antipattern list forbids, and WN3 would make it the normal path of a wait
   set until the owner drains it.
 - **Interrupt answers** (`Answer::with_room`, X8): a chain append allocates nothing and takes no lock, so it is legal there.
 
-No new lock. No ordering stronger than the swap's `AcqRel` and the clear's `Release`.
+No new lock. No ordering stronger than the two swaps' `AcqRel` (claim and clear).
 
 ## Not to do
 

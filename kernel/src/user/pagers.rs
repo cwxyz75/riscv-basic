@@ -189,11 +189,19 @@ fn with_answer(f: impl FnOnce(&mut kcore::observe::View<'_, ipc::KObj>)) {
     let _ = ans.fit(shared);
     // (an epoch read section is entered with preemption disabled, which is interrupts off here: a caller that runs a process's teardown or a pager's death on a kernel thread (`user::finish`, the
     // teardown worker) has them on, red epic gate 51705648662)
+    // (the wakes in the same section: an answer with wakes on its chain owns them, so nothing may preempt it between the match and the delivery)
     irq::off(|| {
-        let _pin = klock::kdomain::pin();
-        let mut v = kcore::observe::View::new(shared, timers, &mut ans);
-        f(&mut v);
+        {
+            let _pin = klock::kdomain::pin();
+            let mut v = kcore::observe::View::new(shared, timers, &mut ans);
+            f(&mut v);
+        }
+        deliver_wakes(shared, &mut ans);
     });
+}
+
+/// The wakes a kernel write's or a pager's answer collected, and the answer emptied. Interrupts off, no object lock held.
+fn deliver_wakes(shared: &kcore::object::Shared<ipc::KObj>, ans: &mut kcore::observe::Answer) {
     if !ans.is_empty() {
         crate::heap::nofail(|| {
             ans.threads().slices().for_each(super::wake::wake_ids);
@@ -262,19 +270,16 @@ fn kernel_write(end: ObjId, msg: &[u8]) -> Result<(), Status> {
         Ok((data, ans))
     })?;
     let _ = ans.fit(shared);
-    // (interrupts off for the section, as `with_answer`)
+    // (interrupts off for the section and its wakes, as `with_answer`)
     let r = irq::off(|| {
-        let _pin = klock::kdomain::pin();
-        let mut v = kcore::observe::View::new(shared, timers, &mut ans);
-        ipc::hot::kernel_write(&mut v, end, data, &mut kmem::lazy_jobs())
+        let r = {
+            let _pin = klock::kdomain::pin();
+            let mut v = kcore::observe::View::new(shared, timers, &mut ans);
+            ipc::hot::kernel_write(&mut v, end, data, &mut kmem::lazy_jobs())
+        };
+        deliver_wakes(shared, &mut ans);
+        r
     });
-    if !ans.is_empty() {
-        crate::heap::nofail(|| {
-            ans.threads().slices().for_each(super::wake::wake_ids);
-            ans.drain_wakes(shared.recs(), &mut |t| super::wake::wake_ids(&[t]));
-        });
-        ans.clear();
-    }
     r.map_err(|e| match e {
         ipc::HotError::Status(s) => s,
         ipc::HotError::Full(_) | ipc::HotError::TooSmall { .. } => Status::ShouldWait,

@@ -876,6 +876,10 @@ impl Answer {
     /// The wakes that found no room in the vector: each chained record's thread is given to `f`, in arrival order, and the chain is empty afterwards.
     /// Called after the caller's locks, after the vector's wakes. The record's thread is read here, not at the match, and its flag is cleared first, so
     /// a match made from now on is chained anew. A record with no thread (retired since) wakes nobody.
+    ///
+    /// **A chain is its answer's alone**: a later match of one of its records, by any section, leaves the wake to this drain. So an answer with a
+    /// non-empty chain crosses no preemption point, window or sleep (a preempted owner would hold another thread's wake with nobody to inherit its
+    /// priority): a caller whose section runs with interrupts on turns them off from the collection to the end of the drain.
     pub fn drain_wakes(&mut self, recs: &RecArena, f: &mut dyn FnMut(Tid)) {
         let mut i = core::mem::replace(&mut self.wake_head, NIL);
         self.wake_tail = NIL;

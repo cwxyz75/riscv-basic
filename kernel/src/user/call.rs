@@ -334,12 +334,11 @@ pub(super) fn wake_answer(
     reg: &kcore::object::Registry<ipc::KObj>,
     ans: &mut kcore::observe::Answer,
 ) {
-    let sync = irq::off(|| {
-        crate::percpu::this()
-            .wake_sync
-            .swap(false, Ordering::Relaxed)
-    });
+    // (one section for all the wakes: a chain's records are this answer's alone, so no preemption point may come between them)
     irq::off(|| {
+        let sync = crate::percpu::this()
+            .wake_sync
+            .swap(false, Ordering::Relaxed);
         crate::heap::nofail(|| {
             for s in ans.threads().slices() {
                 if sync {
