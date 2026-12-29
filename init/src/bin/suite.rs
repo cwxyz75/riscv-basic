@@ -41873,14 +41873,9 @@ fn clockd_and_rngd_out_of_memory() -> Outcome {
         }
         .encode()
         .map_err(|_| msg_at(line!()))?;
+        // (a publish is a call: it is answered by the reply id the read gave)
         ensure_eq!(
-            st(sys::channel_write(
-                reg,
-                reply.as_ptr(),
-                reply.len(),
-                core::ptr::null(),
-                0
-            )),
+            st(rt::service::answer(reg, r.a3 as u64, &reply, &[])),
             Some(S::Ok),
             "the publish is answered"
         );
