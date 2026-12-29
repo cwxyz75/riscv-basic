@@ -6477,7 +6477,7 @@ static KEPT_OUTCOME: AtomicU64 = AtomicU64::new(0);
 /// WN2 (acceptance): keeping a call takes no memory: a thread's first park, with the heap refusing, keeps the call, and a resume takes its reply.
 fn a_kept_call_is_kept_with_the_heap_refusing() -> Outcome {
     /// A thread that has kept no call yet calls on the channel end `arg` with a reply buffer that is not there, so the call is kept (CALL3); under `fault-alloc` every
-    /// allocation from the park on is refused (`debug_stat` 209). 1: the call was kept and resumed; else the line that failed.
+    /// allocation from the park on is refused (`debug_stat` 443). 1: the call was kept and resumed; else the line that failed.
     extern "C" fn kept_call_thread(client: usize) -> ! {
         let req = 9u32.to_le_bytes();
         let mut reply = [0u8; 8];
@@ -6495,7 +6495,7 @@ fn a_kept_call_is_kept_with_the_heap_refusing() -> Outcome {
         };
         let faults = sys::debug_stat(203) != 0;
         if faults {
-            sys::debug_stat(209);
+            sys::debug_stat(443);
         }
         let bad = sys::channel_call(client as u64, &args(0x10, got.as_mut_ptr() as u64));
         if faults {
@@ -83687,8 +83687,8 @@ pub fn app_main() -> i32 {
         if !in_slice(name) {
             continue;
         }
-        // (one test alone, for a negative control: `scripts/netd_oom_boot.sh` builds with this set)
-        if option_env!("OS_SUITE_ONLY").is_some_and(|only| only != *name) {
+        // (one test, or a comma-separated few, alone: `scripts/netd_oom_boot.sh` and `make os-ktest-heap-refusal` build with this set)
+        if option_env!("OS_SUITE_ONLY").is_some_and(|only| !only.split(',').any(|o| o == *name)) {
             continue;
         }
         if (shard == 1

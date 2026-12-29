@@ -1496,8 +1496,9 @@ fn thread_self_names_the_one_object_and_the_two_counts_are_their_own() {
 }
 
 /// WN2: the order the kernel's spawner makes a thread in: the record is taken before the call, bound where the thread gets its id (before the thread is
-/// registered, so before it can run), and it names the thread with nothing registered and no word matched. (That the kernel binds it inside the
-/// insert is the suite's `a_threads_first_wait_admits_nothing`.)
+/// registered, so before it can run), and it names the thread with nothing registered and no word matched. This is the `kcore` half, the steps made by
+/// hand: that the kernel's spawner makes them is seen only on the machine (the suite's `a_threads_first_wait_admits_nothing`: a new thread has its
+/// record, bound to it, before its first blocking call).
 #[test]
 fn a_spawned_thread_has_its_wait_record_before_it_runs() {
     let mut w = world();
@@ -1520,7 +1521,7 @@ fn a_spawned_thread_has_its_wait_record_before_it_runs() {
     assert_eq!(reg.recs().free_len(), free);
 }
 
-/// WN2: a spawn that is refused gives the record it held back.
+/// WN2: a record held for a spawn that is then refused goes back when the hold is dropped (`kcore::observe::ObsHold`, what `PreparedThread` holds).
 #[test]
 fn a_refused_spawn_gives_its_wait_record_back() {
     let mut w = world();

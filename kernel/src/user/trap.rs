@@ -1533,12 +1533,12 @@ fn fault_alloc_stat(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
         }
         201 => return Some(u64::from(crate::heap::faultalloc::disarm())),
         202 => return Some(crate::heap::faultalloc::count()),
-        // 205: run a whole reachability sweep now (a destruction that found no memory leaks its objects until one runs: KT9)
-        // (WN2) 209: every class-R allocation is refused from the calling thread's next park of a call on
-        209 => {
+        // (WN2) 443: every class-R allocation is refused from the calling thread's next park of a call on
+        443 => {
             crate::heap::faultalloc::arm_at_park();
             return Some(0);
         }
+        // 205: run a whole reachability sweep now (a destruction that found no memory leaks its objects until one runs: KT9)
         205 => {
             // (a pass already running began before what the caller just dropped: it is finished first, then a whole-graph sweep runs from every root, T265;
             // OSP6: the in-flight collector does not reclaim a leaked reference, which only a sweep from the roots sees)

@@ -601,11 +601,10 @@ pub fn try_user_label() -> Option<(kcore::name::DisplayName, u64)> {
     })
 }
 
-/// Cache (or clear: `None`) thread `tid`'s observer record (OSP4 part 3; no lock): set by the full path where it admits the thread (for itself), cleared where it
-/// retires it (the thread can make no call by then).
-pub fn set_obs_rec(tid: Tid, rec: Option<u32>) {
+/// Forget thread `tid`'s observer record (no lock): where the thread's end retires it (the thread can make no call by then).
+pub fn clear_obs_rec(tid: Tid) {
     let _ = with_rec(tid, |r| {
-        r.obs_rec.store(rec.unwrap_or(u32::MAX), Ordering::Relaxed);
+        r.obs_rec.store(u32::MAX, Ordering::Relaxed);
     });
 }
 
@@ -1595,11 +1594,15 @@ fn register_kthread_inner(
                         }
                     },
                     |tid| {
-                        if let Some((d, stack)) = table.remove_with(tid, |r| {
+                        if let Some((d, (stack, rec))) = table.remove_with(tid, |r| {
                             // SAFETY: inside `remove_with`, the shard's lock is held, and the thread never ran: nothing else takes the stack.
-                            Some(unsafe { r.take_stack() })
+                            let stack = unsafe { r.take_stack() };
+                            Some((stack, r.obs_rec.load(Ordering::Relaxed)))
                         }) {
                             drop(stack); // (after the shard's lock, as the reap does)
+                            if let Some(shared) = crate::user::obj_shared() {
+                                shared.obs_retire(rec); // (bound above; no record, `u32::MAX`, is left alone)
+                            }
                             table.retire(d);
                         }
                     },
@@ -1675,6 +1678,7 @@ impl WaitState {
     fn give(self, thread: &mut ThreadRec, part: Option<&mut ksys::UserPart>) {
         *thread.obs_rec.get_mut() = self.obs.keep();
         *thread.own_sec.get_mut() = Some(self.sec);
+        debug_assert!(part.is_some(), "a user thread has its user part");
         if let Some(part) = part {
             part.set_calls(self.calls);
         }
@@ -2982,9 +2986,12 @@ pub fn pi_call_resume(tid: Tid, call: u64, reader: u64) {
     }
 }
 
-/// What the calling thread was made with (`debug_stat` 442, WN2): its wait record (1), its own section (2) and its set of kept calls (4).
+/// What the calling thread was made with (`debug_stat` 442, WN2): its wait record, bound to it (1), its own section (2) and its set of kept calls (4).
 pub fn wait_state() -> u64 {
-    let mut state = u64::from(obs_rec(current()).is_some());
+    let me = current();
+    let mut state = u64::from(obs_rec(me).is_some_and(|rec| {
+        crate::user::obj_shared().is_some_and(|s| s.recs().thread(rec) == Some(me))
+    }));
     if let Some(s) = own_sec_take() {
         state |= u64::from(s.own_of_thread()) << 1;
         own_sec_put(s);

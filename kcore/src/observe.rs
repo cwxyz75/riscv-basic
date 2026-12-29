@@ -16,8 +16,9 @@
 //! keeps an answer of its own for its `&mut` paths (the cold ones, on the full path), and every `Registry` method here is a thin wrapper that makes a view
 //! over it: one implementation.
 //!
-//! **Room is prepaid (KT9).** A thread is *admitted* once (`obs_admit`, an R point, under `&mut Registry`): that makes its wait record and the room in the
-//! registry's answers for every thread admitted. A caller with an answer of its own makes its room **before it takes any lock** ([`Answer::fit`], from
+//! **Room is prepaid (KT9).** A thread is *admitted* once: a user thread is made with its wait record (`Shared::obs_take` and `obs_bind`, WN2), and
+//! `obs_admit` (an R point, under `&mut Registry`, for the kernel's own thread and the host) also makes room in the registry's answers for every thread
+//! admitted. A caller with an answer of its own makes its room **before it takes any lock** ([`Answer::fit`], from
 //! the counts `Shared` publishes). Registering, forgetting, notifying and removing allocate nothing, except that a `Call` registration on the registry's
 //! own path reserves its map entry under the lock (cold); on a view over a caller's answer it never allocates and answers [`Refused::Full`] when the map
 //! has no room made (the full path then makes it).
@@ -3276,8 +3277,8 @@ impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
         Ok(())
     }
 
-    /// Make a thread known (an R point: no memory is `NoMem`, and nothing has changed): the index of its wait record, which the caller keeps (the kernel in the
-    /// thread's own record, `thread::set_obs_rec`: there is no map from a thread to its record, ORG2). The answers' room for it is made first, here, for the
+    /// Make a thread known (an R point: no memory is `NoMem`, and nothing has changed): the index of its wait record, which the caller keeps (the kernel's
+    /// own thread's wait keeps it for the wait; a user thread is made with its record, `Shared::obs_take`: there is no map from a thread to its record, ORG2). The answers' room for it is made first, here, for the
     /// section's answer (a converted call's is fitted from the counters at its start, `Answer::fit`); the record itself is [`Shared::obs_admit`]'s (one
     /// compare-and-swap on the free stack, no lock). `NoMem` when every record is in use (the table is sized for the thread backstop).
     pub fn obs_admit(&mut self, thread: Tid) -> Result<u32, NoMem> {
