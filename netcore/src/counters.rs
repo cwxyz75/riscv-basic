@@ -91,4 +91,17 @@ counters!(
     udp_filtered,
     // a packet from the wire with a loopback source
     rx_martian,
+    // S9-SPEC 5.15: the rest of the per-stack TCP set (sums over every connection, TIME-WAIT records included)
+    tcp_segs_in,
+    tcp_segs_out,
+    tcp_challenge_ack,
+    tcp_retransmit_timeout,
+    tcp_fast_retransmit,
+    tcp_partial_ack,
+    tcp_persist_probe,
+    tcp_delayed_ack,
+    tcp_reset_received,
+    tcp_timed_out,
+    tcp_orphans,
+    tcp_options_seen,
 );

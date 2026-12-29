@@ -2562,3 +2562,176 @@ fn a_segment_heard_after_an_abort_does_not_lose_its_reset() {
     assert!(n.a.core.tcp_info(a).is_none());
     n.a.core.tcp_check_indices().unwrap();
 }
+
+// ---- S9-SPEC 5.15: the per-stack counters that are sums over connections ----
+
+/// The bare segment `f` became in `h`'s ingress, and what `h` sent for it.
+fn answers(h: &mut Host, f: &[u8], now: Instant) -> usize {
+    deliver(h, &[f.to_vec()], now);
+    frames(h, now).len()
+}
+
+/// One frame with its TCP part, sequence number included.
+fn seq_of(f: &[u8]) -> (u32, usize) {
+    let e = netwire::eth::parse(f).unwrap();
+    let ip = netwire::ipv4::parse(e.payload).unwrap();
+    let t = netwire::tcp::parse(ip.payload, ip.header.src, ip.header.dst).unwrap();
+    (t.seq, t.payload.len())
+}
+
+#[test]
+fn challenge_acks_are_counted_across_all_connections_and_time_wait_records() {
+    use netwire::tcp::{ACK, RST, SYN};
+    let mut n = Net::clean();
+    let l = n.b.core.tcp_listen(None, 80).unwrap();
+    let mut ends = vec![];
+    for i in 0..2u16 {
+        n.b.post(l, u32::from(i), cfg()).unwrap();
+        ends.push(
+            n.a.core
+                .tcp_connect(IP_B, 80, Some(31000 + i), cfg(), n.now)
+                .unwrap(),
+        );
+        n.run_for(20 * MS);
+    }
+    assert_eq!(n.b.core.counters().tcp_challenge_ack, 0);
+    // an in-window reset off RCV.NXT, to each
+    for &a in &ends {
+        assert_eq!(n.a.core.tcp_write(a, b"x"), 1);
+        let f = frames(&mut n.a, n.now).pop().unwrap();
+        deliver(&mut n.b, std::slice::from_ref(&f), n.now);
+        frames(&mut n.b, n.now);
+        let (seq, len) = seq_of(&f);
+        let rst = forged(&f, seq.wrapping_add(len as u32 + 5), RST);
+        assert_eq!(answers(&mut n.b, &rst, n.now), 1);
+    }
+    assert_eq!(n.b.core.counters().tcp_challenge_ack, 2);
+
+    // a TIME-WAIT record's limited answers count too, and what the limit swallows does not
+    let (mut n, fin, next) = a_record_and_the_fin();
+    let syn = forged(&fin, next.wrapping_sub(100), SYN);
+    n.now += 1_000 * MS;
+    let sent: usize = (0..30).map(|_| answers(&mut n.a, &syn, n.now)).sum();
+    assert_eq!(sent, 10);
+    assert_eq!(n.a.core.counters().tcp_challenge_ack, 10);
+    n.now += 1_000 * MS;
+    let elsewhere = forged(&fin, next.wrapping_add(7), ACK);
+    assert_eq!(answers(&mut n.a, &elsewhere, n.now), 1);
+    assert_eq!(n.a.core.counters().tcp_challenge_ack, 11);
+}
+
+#[test]
+fn a_syn_outside_the_window_of_a_synchronised_connection_is_a_counted_challenge_ack() {
+    use netwire::tcp::SYN;
+    let mut n = Net::clean();
+    let (a, _) = connected(&mut n);
+    assert_eq!(n.a.core.tcp_write(a, b"x"), 1);
+    let f = frames(&mut n.a, n.now).pop().unwrap();
+    let (seq, _) = seq_of(&f);
+    let syn = forged(&f, seq.wrapping_sub(1000), SYN);
+    assert_eq!(answers(&mut n.b, &syn, n.now), 1);
+    assert_eq!(n.b.core.counters().tcp_challenge_ack, 1);
+}
+
+#[test]
+fn segments_resets_delayed_acks_orphans_and_options_are_counted() {
+    let mut n = Net::clean();
+    let (a, b) = connected(&mut n);
+    n.run_for(50 * MS);
+    let (ka, kb) = (n.a.core.counters().clone(), n.b.core.counters().clone());
+    assert!(ka.tcp_segs_out >= 2 && kb.tcp_segs_out >= 1);
+    assert_eq!(ka.tcp_segs_out, kb.tcp_segs_in);
+    assert_eq!(kb.tcp_segs_out, ka.tcp_segs_in);
+    // each end saw the other's window-scale offer, and nothing else
+    assert_eq!((ka.tcp_options_seen, kb.tcp_options_seen), (1, 1));
+    // enough small writes to leave quick ACKs: the last ones are acknowledged by the delayed-ACK timer
+    let mut buf = [0u8; 64];
+    for _ in 0..24 {
+        n.a.core.tcp_write(a, b"tick");
+        n.run_for(50 * MS);
+        n.b.core.tcp_read(b, &mut buf);
+    }
+    assert!(n.b.core.counters().tcp_delayed_ack > 0);
+    n.a.core.tcp_release(a, n.now);
+    assert_eq!(n.a.core.counters().tcp_orphans, 1);
+    n.a.core.tcp_abort(a);
+    n.run_for(100 * MS);
+    assert_eq!(n.b.core.counters().tcp_reset_received, 1);
+    assert_eq!(n.a.core.counters().tcp_reset_received, 0);
+}
+
+#[test]
+fn a_time_wait_record_ended_by_a_reset_counts_it() {
+    let (mut n, fin, next) = a_record_and_the_fin();
+    deliver(&mut n.a, &[forged(&fin, next, netwire::tcp::RST)], n.now);
+    assert_eq!(n.a.core.counters().tcp_reset_received, 1);
+}
+
+#[test]
+fn a_fast_retransmit_and_a_partial_ack_are_counted() {
+    let mut n = Net::clean();
+    let (a, b) = connected(&mut n);
+    // some traffic first, to open the congestion window
+    let mut buf = [0u8; 16 * 1024];
+    for _ in 0..6 {
+        n.a.core.tcp_write(a, &[1u8; 8 * 1460]);
+        n.run_for(100 * MS);
+        n.b.core.tcp_read(b, &mut buf);
+        n.run_for(10 * MS);
+    }
+    assert_eq!(n.a.core.tcp_write(a, &[7u8; 8 * 1460]), 8 * 1460);
+    let segs = frames(&mut n.a, n.now);
+    assert!(segs.len() >= 6, "{} segments", segs.len());
+    // the first and third are lost: each later one draws a duplicate ACK
+    let mut acks = vec![];
+    for (i, f) in segs.iter().enumerate() {
+        if i != 0 && i != 2 {
+            deliver(&mut n.b, std::slice::from_ref(f), n.now);
+            acks.extend(frames(&mut n.b, n.now));
+        }
+    }
+    deliver(&mut n.a, &acks, n.now);
+    assert_eq!(n.a.core.counters().tcp_fast_retransmit, 1);
+    let again = frames(&mut n.a, n.now);
+    deliver(&mut n.b, &again[..1], n.now);
+    let partial = frames(&mut n.b, n.now);
+    deliver(&mut n.a, &partial, n.now);
+    assert_eq!(n.a.core.counters().tcp_partial_ack, 1);
+}
+
+#[test]
+fn a_persist_probe_and_a_retransmission_timeout_are_counted() {
+    let mut n = Net::clean();
+    let (a, _) = connected(&mut n);
+    // b reads nothing: its window closes
+    let data = vec![1u8; 64 * 1024];
+    for _ in 0..8 {
+        n.a.core.tcp_write(a, &data);
+        n.run_for(1_000 * MS);
+    }
+    assert!(n.a.core.counters().tcp_persist_probe > 0);
+
+    let mut n = Net::clean();
+    let (a, _) = connected(&mut n);
+    n.run_for(50 * MS);
+    assert_eq!(n.a.core.tcp_write(a, b"lost"), 4);
+    frames(&mut n.a, n.now);
+    n.now += 5_000 * MS;
+    frames(&mut n.a, n.now);
+    assert_eq!(n.a.core.counters().tcp_retransmit_timeout, 1);
+}
+
+#[test]
+fn a_connection_given_up_on_is_counted_as_timed_out() {
+    let mut n = Net::clean();
+    n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+    for _ in 0..200 {
+        frames(&mut n.a, n.now);
+        n.a.absorb();
+        if n.a.core.tcp_conn_count() == 0 {
+            break;
+        }
+        n.now += 5_000 * MS;
+    }
+    assert_eq!(n.a.core.counters().tcp_timed_out, 1);
+}
