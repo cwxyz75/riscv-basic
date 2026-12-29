@@ -41390,6 +41390,121 @@ fn memfsd_takes_more_than_200_connections_from_one_client() -> Outcome {
     Ok(())
 }
 
+/// FA6: `memfsd` in a job with four chunks of pages beyond what it started with. Files are made and renamed until a create is refused for memory, then every file is
+/// renamed to a longer name (which the server must make room for before it lets go of the old one) until renames are refused too. A refused request changes nothing,
+/// and every file there was is listed afterwards under the name its last successful request gave it. The server lives.
+fn memfsd_renames_under_memory_pressure_lose_nothing() -> Outcome {
+    let rootj = root_job()?;
+    let mj = job(rootj, 1, 16, u64::MAX)?;
+    let (p, mut root, _bi) = start_memfsd_in(Some(mj))?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(tmp.mkdir(b"d"), Ok(()), "mkdir d");
+    let (base, _) = job_use(mj, R::Pages)?;
+    let budget = base + 4 * rt::heap::CHUNK_PAGES as u64;
+    ensure_eq!(
+        st(sys::job_set_limits(
+            mj,
+            &[
+                u64::MAX,
+                u64::MAX,
+                budget,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX
+            ]
+        )),
+        Some(S::Ok),
+        "the job's pages are the baseline and four chunks more"
+    );
+    let no_memory = S::NoMemory.code();
+    // (paths under tmp, each a file that is there)
+    let mut files: Vec<Vec<u8>> = Vec::new();
+    for i in 0.. {
+        ensure!(i < 8000, "memfsd never ran out of memory");
+        let name = format!("{i:0>120}").into_bytes();
+        // (no right: an open that asks for no stream makes no object)
+        match tmp.open(&name, pfl::CREATE, 0) {
+            Ok(f) => f.close(),
+            Err(e) => {
+                ensure_eq!(e.status(), no_memory, "a create refused for memory");
+                break;
+            }
+        }
+        files.push(name);
+        if i % 3 == 0 {
+            let to = format!("d/{i:0>130}").into_bytes();
+            match tmp.rename(&files[files.len() - 1], &to) {
+                Ok(()) => *files.last_mut().ok_or_else(|| msg_at(line!()))? = to,
+                Err(e) => ensure_eq!(e.status(), no_memory, "a move refused for memory"),
+            }
+        }
+    }
+    ensure!(files.len() > 100, "files were made: {}", files.len());
+    // Longer names, in the same directory and across: each needs memory before the old name may go.
+    let (mut moved, mut refused) = (0, 0);
+    for (i, file) in files.iter_mut().enumerate() {
+        let to = if i % 2 == 0 {
+            format!("{i:x>240}")
+        } else {
+            format!("d/{i:y>240}")
+        }
+        .into_bytes();
+        match tmp.rename(file, &to) {
+            Ok(()) => {
+                *file = to;
+                moved += 1;
+            }
+            Err(e) => {
+                ensure_eq!(e.status(), no_memory, "a rename refused for memory");
+                refused += 1;
+            }
+        }
+    }
+    ensure!(refused > 0, "no rename was refused ({moved} were done)");
+    // (and a replacement: the target goes only if the rename is done)
+    for i in 0..20 {
+        let from = files[i].clone();
+        match tmp.rename(&from, &files[i + 1]) {
+            Ok(()) => files[i] = Vec::new(),
+            Err(e) => ensure_eq!(e.status(), no_memory, "a replacement refused for memory"),
+        }
+        if files[i].is_empty() {
+            files[i] = core::mem::take(&mut files[i + 1]);
+        }
+    }
+    files.retain(|f| !f.is_empty());
+    ensure!(
+        sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 1).status != 0,
+        "memfsd did not end"
+    );
+    let mut listed: Vec<Vec<u8>> = Vec::new();
+    let top = tmp.read_dir().map_err(|e| msg_e(e, line!()))?;
+    listed.extend(top.iter().filter(|e| !e.is_dir).map(|e| e.name.to_vec()));
+    let mut d = tmp
+        .open(b"d", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let under = d.read_dir().map_err(|e| msg_e(e, line!()))?;
+    listed.extend(under.iter().map(|e| {
+        let mut n = b"d/".to_vec();
+        n.extend_from_slice(&e.name);
+        n
+    }));
+    listed.sort();
+    files.sort();
+    ensure_eq!(
+        listed.len(),
+        files.len(),
+        "as many files listed as there are"
+    );
+    ensure!(listed == files, "a file is missing or under another name");
+    println!("memfsd_renames_under_memory_pressure_lose_nothing: {} files, {moved} renames done and {refused} refused", files.len());
+    Ok(())
+}
+
 /// QDEF2 (INVARIANTS SV1): `memfsd` in a job that has four chunks of pages beyond what it started with. A client with no limit of its own opens connections and
 /// accounts side by side until a reply is `NO_MEMORY` (not `QUOTA`: no account is full); the server refuses and lives (the requests that
 /// keep nothing are served), and when the client has closed everything it admits as many again.
@@ -77175,6 +77290,10 @@ pub fn app_main() -> i32 {
             a_server_out_of_memory_refuses_and_lives,
         ),
         (
+            "memfsd_renames_under_memory_pressure_lose_nothing",
+            memfsd_renames_under_memory_pressure_lose_nothing,
+        ),
+        (
             "a_tmp_file_stops_at_its_accounts_bytes",
             a_tmp_file_stops_at_its_accounts_bytes,
         ),
@@ -79889,9 +80008,10 @@ pub fn app_main() -> i32 {
     ];
     // Shard `i` (12) is twelve of shard `d`'s tests, the swap tests and the heavier of the rest (the sockets epic's gate, 2026-12-27, run 52116714279: `kernel (smoke d)` was cut at its 10 minutes,
     // 213 s of build and 342 s of boot, 325 s of guest time in 31 tests): 74 of its 151 s on a developer's machine. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_I: [&str; 12] = [
+    const SHARD_I: [&str; 13] = [
         "a_fork_child_on_swap_sees_its_snapshot",
         "a_server_out_of_memory_refuses_and_lives",
+        "memfsd_renames_under_memory_pressure_lose_nothing",
         "a_c_programs_mmap_rounds_leak_no_objects",
         "pi_lock_and_unlock_against_a_word_that_keeps_changing_finish_and_a_deadline_ends_the_lock",
         "a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails",
