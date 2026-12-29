@@ -83,6 +83,7 @@ pub fn app_main() -> i32 {
             out.push(match kind {
                 2 => b'd',
                 3 => b'l',
+                proto::file::KIND_SOCKET => b's',
                 _ => b'-',
             });
             for (bit, c) in [

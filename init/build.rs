@@ -8,6 +8,21 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// `cargo:rerun-if-changed` for `path`, or, when it does not exist (a fetched source this job did not fetch), for its nearest existing
+/// ancestor: cargo counts a missing path as changed, so a bare line for one reruns this script and recompiles the crate on every build (a second
+/// `scripts/user_cargo.sh build` in a job that fetches only some of the sources took 67 to 95 s on the runner). The ancestor still changes when the
+/// path is fetched later, which turns the stub into the program.
+fn watch(path: &Path) {
+    let mut p = path;
+    while !p.exists() {
+        match p.parent() {
+            Some(q) if !q.as_os_str().is_empty() => p = q,
+            _ => break,
+        }
+    }
+    println!("cargo:rerun-if-changed={}", p.display());
+}
+
 fn works(clang: &str) -> bool {
     Command::new(clang)
         .arg("--print-targets")
@@ -128,7 +143,7 @@ fn build_c_archive(name: &str, sources: &[PathBuf], extra: &[String]) -> Option<
         if !ok {
             panic!("{} did not compile", src.display());
         }
-        println!("cargo:rerun-if-changed={}", src.display());
+        watch(src);
         objs.push(obj);
     }
     let archive = out.join(format!("lib{name}.a"));
@@ -170,15 +185,22 @@ fn build_c_tests(dir: &str) -> Option<PathBuf> {
             Path::new(dir).join("../libc/tests/c/children.c"),
             Path::new(dir).join("../libc/tests/c/files.c"),
             Path::new(dir).join("../libc/tests/c/locks.c"),
+            Path::new(dir).join("../libc/tests/c/udp.c"),
             Path::new(dir).join("../libc/tests/c/epoll.c"),
             Path::new(dir).join("../libc/tests/c/pollmany.c"),
             Path::new(dir).join("../libc/tests/c/fdkinds.c"),
             Path::new(dir).join("../libc/tests/c/cloexec.c"),
             Path::new(dir).join("../libc/tests/c/inherit.c"),
             Path::new(dir).join("../libc/tests/c/shareflags.c"),
+            Path::new(dir).join("../libc/tests/c/prefork.c"),
             Path::new(dir).join("../libc/tests/c/pidfd.c"),
             Path::new(dir).join("../libc/tests/c/memfd.c"),
             Path::new(dir).join("../libc/tests/c/paths.c"),
+            Path::new(dir).join("../libc/tests/c/msgs.c"),
+            Path::new(dir).join("../libc/tests/c/pipes.c"),
+            Path::new(dir).join("../libc/tests/c/unix.c"),
+            Path::new(dir).join("../libc/tests/c/scm.c"),
+            Path::new(dir).join("../libc/tests/c/iobench.c"),
         ],
         &["-Wall".to_string()],
     )
@@ -190,11 +212,8 @@ fn build_pts(dir: &str) -> Option<PathBuf> {
     let root =
         Path::new(dir).join("../third_party/fetched/posixtest/src/testcases/open_posix_testsuite");
     let list = Path::new(dir).join("../libc/tests/c/pts.list");
-    println!("cargo:rerun-if-changed={}", list.display());
-    println!(
-        "cargo:rerun-if-changed={}",
-        root.join("include/posixtest.h").display()
-    );
+    watch(&list);
+    watch(&root.join("include/posixtest.h"));
     if !root.join("include/posixtest.h").exists() {
         return None;
     }
@@ -208,12 +227,12 @@ fn build_pts(dir: &str) -> Option<PathBuf> {
     // OF5: the process-shared group, whose entries are directories of the suite (every `.c` in them but the ones `pts.pshared.skipped` names): `ctest pts pshared`
     let group = Path::new(dir).join("../libc/tests/c/pts.pshared.list");
     let skipped = Path::new(dir).join("../libc/tests/c/pts.pshared.skipped");
-    println!("cargo:rerun-if-changed={}", group.display());
-    println!("cargo:rerun-if-changed={}", skipped.display());
+    watch(&group);
+    watch(&skipped);
     // (only once the group has been run against the fetched suite, which is what commits its transcript: a case that does not compile with the C library's headers would
     // stop the build of every program, and which ones those are is found by that run: `scripts/posix_tests.py --pshared-write`)
     let committed = Path::new(dir).join("../libc/tests/c/pts.pshared.expected");
-    println!("cargo:rerun-if-changed={}", committed.display());
+    watch(&committed);
     if committed.exists() {
         names.extend(pts_group(&root, &group, &skipped));
     }
@@ -224,7 +243,7 @@ fn build_pts(dir: &str) -> Option<PathBuf> {
     let mut rows = String::new();
     for (i, n) in names.iter().enumerate() {
         let src = root.join("conformance/interfaces").join(format!("{n}.c"));
-        println!("cargo:rerun-if-changed={}", src.display());
+        watch(&src);
         let w = out.join(format!("pts_case_{i}.c"));
         std::fs::write(
             &w,
@@ -308,7 +327,7 @@ fn build_lua(dir: &str) -> Option<PathBuf> {
         .collect();
     files.sort();
     let conf = Path::new(dir).join("../third_party/lua/os_lua.h");
-    println!("cargo:rerun-if-changed={}", conf.display());
+    watch(&conf);
     build_c_archive(
         "lua",
         &files,
@@ -325,7 +344,7 @@ fn build_lua(dir: &str) -> Option<PathBuf> {
 /// Memory mapping of the database (`PRAGMA mmap_size`, off unless asked) is built in since S11-MMAP: a shared mapping of the file's VMO.
 fn build_sqlite(dir: &str) -> Option<PathBuf> {
     let src = Path::new(dir).join("../third_party/fetched/sqlite/src/sqlite-amalgamation-3450100");
-    println!("cargo:rerun-if-changed={}", src.join("sqlite3.c").display());
+    watch(&src.join("sqlite3.c"));
     if !src.join("sqlite3.c").exists() {
         return None;
     }
@@ -358,8 +377,8 @@ fn build_sqlite(dir: &str) -> Option<PathBuf> {
 fn build_gzip(dir: &str) -> Option<PathBuf> {
     let root = Path::new(dir).join("../third_party");
     let src = root.join("fetched/gzip/src");
-    println!("cargo:rerun-if-changed={}", src.join("gzip.c").display());
-    println!("cargo:rerun-if-changed={}", root.join("compat").display());
+    watch(&src.join("gzip.c"));
+    watch(&root.join("compat"));
     if !src.join("gzip.c").exists() {
         return None;
     }
@@ -389,10 +408,17 @@ fn build_gzip(dir: &str) -> Option<PathBuf> {
     build_c_archive("gzip", &files, &flags)
 }
 
+/// `forkbomb`: one small C file of ours (`libc/tests/c/forkbomb.c`).
+fn build_forkbomb(dir: &str) -> Option<PathBuf> {
+    let src = Path::new(dir).join("../libc/tests/c/forkbomb.c");
+    watch(&src);
+    build_c_archive("forkbomb", &[src], &["-w".to_string(), "-O2".to_string()])
+}
+
 /// kilo (a 1300-line editor): the single file fetched by `make fetch-third-party`; without it `kilo` is a stub.
 fn build_kilo(dir: &str) -> Option<PathBuf> {
     let src = Path::new(dir).join("../third_party/fetched/kilo/src/kilo.c");
-    println!("cargo:rerun-if-changed={}", src.display());
+    watch(&src);
     if !src.exists() {
         return None;
     }
@@ -406,10 +432,7 @@ fn build_busybox(dir: &str) -> Option<PathBuf> {
     let root = Path::new(dir).join("../third_party");
     let src = root.join("fetched/busybox/src");
     // (so that fetching the sources later turns the stub into the program)
-    println!(
-        "cargo:rerun-if-changed={}",
-        src.join("libbb/appletlib.c").display()
-    );
+    watch(&src.join("libbb/appletlib.c"));
     if !src.join("libbb/appletlib.c").exists() {
         return None;
     }
@@ -419,14 +442,8 @@ fn build_busybox(dir: &str) -> Option<PathBuf> {
         .filter(|l| !l.is_empty())
         .map(|l| src.join(l))
         .collect();
-    println!(
-        "cargo:rerun-if-changed={}",
-        root.join("busybox/files.txt").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        root.join("busybox/gen").display()
-    );
+    watch(&root.join("busybox/files.txt"));
+    watch(&root.join("busybox/gen"));
     // objects of different directories can share a file name (`md5_sha1_sum`, `ls`): build_c_archive names objects by stem
     let _ = &files;
     build_c_archive(
@@ -508,6 +525,9 @@ fn main() {
             println!("cargo:rustc-cfg=have_sqlite");
             println!("cargo:rustc-link-arg-bin=sqlite3={}", q.display());
             println!("cargo:rustc-link-arg-bin=sqlite3=--error-limit=0");
+        }
+        if let Some(f) = build_forkbomb(&dir) {
+            println!("cargo:rustc-link-arg-bin=forkbomb={}", f.display());
         }
         if let Some(g) = build_gzip(&dir) {
             println!("cargo:rustc-cfg=have_gzip");

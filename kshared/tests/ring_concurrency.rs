@@ -50,6 +50,10 @@ impl AtomicMem for Shm {
 
 struct World {
     mem: Shm,
+    /// The model of an EDGE binding on a channel's user bit (`rt::ring::ChannelBell`, SKT9): a ring is an edge for the binding, which stays
+    /// ready until a sleep takes it, and nothing lowers the bit. The binding is made before the ring is used.
+    edge: [Mutex<bool>; 2],
+    edge_ready: [Condvar; 2],
     /// The kernel's futex: the look at the word and the sleep are one step under the bucket's lock, which a wake takes.
     bucket: Mutex<()>,
     woken: Condvar,
@@ -74,8 +78,31 @@ impl Bell for Futex<'_> {
     }
 }
 
+/// A side's doorbells as `ChannelBell`'s: side `me` (0 the producer, 1 the consumer) sleeps on its own binding and rings the other's. A ring is an edge
+/// that stays ready until a sleep takes it, and nothing lowers the bit. One binding is one sleeper's (`Bell::ONE_SLEEPER`): one producer.
+struct Edge<'a>(&'a World, usize);
+
+impl Bell for Edge<'_> {
+    type Error = ();
+    const ONE_SLEEPER: bool = true;
+    fn wake(&self, _word: usize) -> Result<(), ()> {
+        let other = 1 - self.1;
+        *self.0.edge[other].lock().unwrap() = true;
+        self.0.edge_ready[other].notify_all();
+        Ok(())
+    }
+    fn wait(&self, _word: usize, _seen: u32, _deadline: u64) -> Result<Wait, ()> {
+        let mut ready = self.0.edge[self.1].lock().unwrap();
+        while !*ready {
+            ready = self.0.edge_ready[self.1].wait(ready).unwrap();
+        }
+        *ready = false;
+        Ok(Wait::Woken)
+    }
+}
+
 /// One producer for each entry of `each`, which sends that many records; the consumer takes them all and finds each once, each producer's in order.
-fn exchange(kind: Kind, capacity: u32, each: &'static [u32]) {
+fn exchange(kind: Kind, capacity: u32, each: &'static [u32], edge: bool) {
     let shape = Shape::new(kind, capacity, 1).unwrap();
     let mem = Shm((0..shape.bytes() / 4).map(|_| AtomicU32::new(0)).collect());
     shape.create(&mem).unwrap();
@@ -83,6 +110,8 @@ fn exchange(kind: Kind, capacity: u32, each: &'static [u32]) {
         mem,
         bucket: Mutex::new(()),
         woken: Condvar::new(),
+        edge: [Mutex::new(false), Mutex::new(false)],
+        edge_ready: [Condvar::new(), Condvar::new()],
     });
     let sent: Vec<_> = (0u32..)
         .zip(each)
@@ -91,7 +120,11 @@ fn exchange(kind: Kind, capacity: u32, each: &'static [u32]) {
             thread::spawn(move || {
                 let mut p = Producer::attach(&w.mem, shape).unwrap();
                 for i in 0..n {
-                    p.send(&[id * 100 + i], &Futex(&w), u64::MAX).unwrap();
+                    if edge {
+                        p.send(&[id * 100 + i], &Edge(&w, 0), u64::MAX).unwrap();
+                    } else {
+                        p.send(&[id * 100 + i], &Futex(&w), u64::MAX).unwrap();
+                    }
                 }
             })
         })
@@ -100,7 +133,11 @@ fn exchange(kind: Kind, capacity: u32, each: &'static [u32]) {
     let mut next = vec![0; each.len()];
     for _ in 0..each.iter().sum() {
         let mut r = [0];
-        c.recv(&mut r, &Futex(&w), u64::MAX).unwrap();
+        if edge {
+            c.recv(&mut r, &Edge(&w, 1), u64::MAX).unwrap();
+        } else {
+            c.recv(&mut r, &Futex(&w), u64::MAX).unwrap();
+        }
         let (id, i) = (r[0] / 100, r[0] % 100);
         assert_eq!(i, next[id as usize], "lost, doubled or out of order");
         next[id as usize] += 1;
@@ -112,17 +149,21 @@ fn exchange(kind: Kind, capacity: u32, each: &'static [u32]) {
 }
 
 fn explore(kind: Kind, capacity: u32, each: &'static [u32], preemptions: usize) {
+    explore_with(kind, capacity, each, preemptions, false)
+}
+
+fn explore_with(kind: Kind, capacity: u32, each: &'static [u32], preemptions: usize, edge: bool) {
     #[cfg(loom)]
     {
         let mut b = loom::model::Builder::new();
         // (a bound: the unbounded search does not end in a CI job's time)
         b.preemption_bound = Some(preemptions);
-        b.check(move || exchange(kind, capacity, each));
+        b.check(move || exchange(kind, capacity, each, edge));
     }
     #[cfg(shuttle)]
     {
         let _ = preemptions;
-        shuttle::check_random(move || exchange(kind, capacity, each), 5000);
+        shuttle::check_random(move || exchange(kind, capacity, each, edge), 5000);
     }
 }
 
@@ -146,4 +187,15 @@ fn two_producers_share_a_ring() {
 #[test]
 fn two_producers_wait_for_room() {
     explore(Kind::Mpsc, 2, &[2, 2], 2);
+}
+
+/// SKT9: the same, with the doorbell as `ChannelBell`'s edge on the sleeper's own binding (a ring is an edge that nothing lowers).
+#[test]
+fn a_producer_and_a_consumer_lose_no_edge() {
+    explore_with(Kind::Spsc, 2, &[2], 3, true);
+}
+
+#[test]
+fn a_full_ring_holds_the_producer_back_with_edges() {
+    explore_with(Kind::Spsc, 1, &[3], 3, true);
 }

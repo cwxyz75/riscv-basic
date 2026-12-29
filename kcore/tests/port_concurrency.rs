@@ -8,6 +8,9 @@
 //! implies the port is not readable), the audit (slab, list, dead chain, index) holds after every section, and when the port and the events are closed the
 //! queued-data charge and the meter are zero (every packet and binding is credited exactly once).
 //!
+//! The `..._racing_the_ports_death_...` models add: a port's last handle closed while an unbind, a prune, a post or a poll runs, and its job's queued-data
+//! charge is exactly what it was without the port.
+//!
 //! Run with
 //!   RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test port_concurrency --target-dir target/shuttle
 //! Without the cfg this file is empty. The negative controls (`make os-models`): `fault-port-packet-twice` (a packet that stays queued after it was taken)
@@ -17,6 +20,7 @@
 use abi::signals;
 use abi::Handle;
 use kcore::handle::HandleTable;
+use kcore::hview::Lookup;
 use kcore::ipc::{self, PortItem};
 use kcore::job::{JobId, Jobs, Limits, Payer, Resource};
 use kcore::observe::{ObsKind, Via};
@@ -536,4 +540,277 @@ fn two_binds_of_one_object_each_have_room() {
 #[test]
 fn bind_unbind_rearm_and_prune_of_one_key_leave_no_stale_binding() {
     shuttle::check_random(bind_unbind_rearm_prune, 3000);
+}
+
+// ---- A port destroyed while a call charges or credits its queued data: every charge is credited exactly once ----
+
+/// The one handle of the port as a call resolved it before another thread closed it (a hot call's look holds no lock and no reference).
+struct Resolved {
+    handle: Handle,
+    entry: kcore::handle::Entry,
+    table: u64,
+}
+
+impl Lookup for Resolved {
+    fn get(&self, h: Handle) -> Result<kcore::handle::Entry, abi::status::Status> {
+        if h == self.handle {
+            Ok(self.entry)
+        } else {
+            Err(abi::status::Status::BadHandle)
+        }
+    }
+
+    fn id(&self) -> u64 {
+        self.table
+    }
+}
+
+/// A hot call made (it took or left something) or refused only because the port had gone.
+fn gone_or_done(r: Result<usize, kcore::ipc::HotError>) -> bool {
+    matches!(
+        r,
+        Ok(_) | Err(kcore::ipc::HotError::Status(abi::status::Status::BadHandle))
+    )
+}
+
+const OTHER: u64 = 50_000;
+
+/// A port charged to a job, with a user packet queued, a binding of key 7 (of a live event) and one of key 8, whose event is closed (with `dead` the binding
+/// is left dead, not yet pruned). One thread closes the port's last handle while another runs `end` over a view (no registry lock). Whatever the order, the job's queued-data
+/// charge ends at what it was without the port. (What this pins: a charge read off the object's slot, or given back after the take of `PORTQ` that removed what it paid for, was
+/// lost when the destruction came between, one `BINDING_COST` or `PACKET_COST` charged for good.)
+fn a_port_dies_under(dead: bool, end: fn(&mut View<'_, ipc::KObj>, &mut Jobs, &Resolved, ObjId)) {
+    let mut jobs = Jobs::new();
+    let job = jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                ipc_bytes: 100_000,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    let mut reg = kcore::ipc::KOwned::new();
+    reg.cx().obs_enable().unwrap();
+    let mut table = HandleTable::new(16);
+    let (port, e0, e1) = {
+        let mut q = ipc::Quota::new(&mut jobs, Payer::unpoliced(job));
+        let port = ipc::port_create_in(&mut reg.cx(), &mut table, &mut q).unwrap();
+        let e0 = ipc::event_create_in(&mut reg.cx(), &mut table, &mut q).unwrap();
+        let e1 = ipc::event_create_in(&mut reg.cx(), &mut table, &mut q).unwrap();
+        (port, e0, e1)
+    };
+    for (e, key) in [(e0, 7), (e1, 8)] {
+        ipc::port_bind_flags_in(
+            &mut reg.cx(),
+            &table,
+            port,
+            e,
+            u64::from(MASK),
+            key,
+            0,
+            &mut jobs,
+        )
+        .unwrap();
+    }
+    // (a post prunes first, and a hot post or poll of a port with a dead binding is the full path's: `dead` says which is left)
+    if !dead {
+        table.close(&mut reg.cx(), e1).unwrap();
+    }
+    ipc::port_queue_in(
+        &mut reg.cx(),
+        &table,
+        port,
+        1,
+        [0; abi::port_packet::PAYLOAD_BYTES],
+        &mut jobs,
+    )
+    .unwrap();
+    if dead {
+        table.close(&mut reg.cx(), e1).unwrap();
+    }
+    // (something else of the job's, so that a credit too many shows as a credit too few does)
+    jobs.charge(job, Resource::IpcBytes, OTHER).unwrap();
+    let entry = table.get(port).unwrap();
+    let resolved = Resolved {
+        handle: port,
+        entry,
+        table: Lookup::id(&table),
+    };
+    let po = entry.obj;
+    let shared = reg.shared().clone();
+    let reg = Arc::new(Mutex::new((reg, table)));
+    let ender = {
+        let (shared, mut jobs) = (shared.clone(), jobs.clone());
+        thread::spawn(move || {
+            let timers = TimerSet::new();
+            let mut ans = Answer::new();
+            ans.fit(&shared).unwrap();
+            let mut view = View::new(&shared, &timers, &mut ans);
+            end(&mut view, &mut jobs, &resolved, po);
+        })
+    };
+    let closer = {
+        let reg = reg.clone();
+        thread::spawn(move || {
+            let mut g = reg.lock().unwrap();
+            let (reg, table) = &mut *g;
+            table.close(&mut reg.cx(), port).unwrap();
+        })
+    };
+    ender.join().unwrap();
+    closer.join().unwrap();
+    let used = jobs.usage(job).unwrap().get(Resource::IpcBytes);
+    assert_eq!(used, OTHER, "the queued-data charge of a destroyed port");
+}
+
+#[test]
+fn an_unbind_racing_the_ports_death_credits_once() {
+    shuttle::check_random(
+        || {
+            a_port_dies_under(true, |v, jobs, _, port| {
+                let _ = ipc::port_unbind_core(v, jobs, port, 7);
+            })
+        },
+        3000,
+    );
+}
+
+#[test]
+fn a_prune_racing_the_ports_death_credits_once() {
+    shuttle::check_random(
+        || a_port_dies_under(true, |v, jobs, _, port| ipc::prune_port(v, jobs, port)),
+        3000,
+    );
+}
+
+#[test]
+fn a_post_racing_the_ports_death_is_charged_and_credited_once() {
+    shuttle::check_random(
+        || {
+            a_port_dies_under(false, |v, jobs, table, _| {
+                // (posted, or the port had gone at the look; never refused otherwise, or the model would test nothing)
+                let r = ipc::hot::port_queue(
+                    v,
+                    table,
+                    table.handle,
+                    2,
+                    [0; abi::port_packet::PAYLOAD_BYTES],
+                    jobs,
+                );
+                assert!(gone_or_done(r.map(|()| 1)));
+            })
+        },
+        3000,
+    );
+}
+
+#[test]
+fn a_poll_racing_the_ports_death_credits_once() {
+    shuttle::check_random(
+        || {
+            a_port_dies_under(false, |v, jobs, table, _| {
+                let mut out = Vec::new();
+                let r = ipc::hot::port_poll(
+                    v,
+                    table,
+                    table.handle,
+                    (4, true),
+                    &mut out,
+                    jobs,
+                    |_, _| Ok(()),
+                    |j| j,
+                );
+                assert!(gone_or_done(r));
+            })
+        },
+        3000,
+    );
+}
+
+// ---- A channel end destroyed while its call ends: the staged reply's charge is credited while the end still holds its job ----
+
+/// A call from an end charged to a job that nothing else holds, its reply staged and not read. One thread ends the call (a deadline's, a kill's) while
+/// another closes the end's last handle. The job is freed with the end: a credit made after the end's lock let go met a freed record and left the reply's
+/// charge on every ancestor for good.
+fn a_call_ends_as_its_end_dies() {
+    let mut jobs = Jobs::new();
+    let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let before = jobs.usage(JobId::ROOT).unwrap().get(Resource::IpcBytes);
+    let mut reg = kcore::ipc::KOwned::new();
+    reg.cx().obs_enable().unwrap();
+    let (mut caller, mut server) = (HandleTable::new(8), HandleTable::new(8));
+    let (a, hb) = {
+        let mut q = ipc::Quota::new(&mut jobs, Payer::unpoliced(job));
+        ipc::channel_create_in(&mut reg.cx(), &mut caller, &mut q).unwrap()
+    };
+    let e = caller.remove_for_transfer(&mut reg, hb).unwrap();
+    let b = server.insert(&mut reg, e.obj, e.rights).unwrap();
+    reg.cx().obs_admit(1).unwrap();
+    let start = kcore::observe::CallStart {
+        tid: 1,
+        call_no: 1,
+        rec: reg.cx().obs_rec_of(1),
+        via: Via {
+            table: Lookup::id(&caller),
+            handle: a.0,
+        },
+    };
+    let id = ipc::channel_write_from(
+        &mut reg.cx(),
+        &mut caller,
+        a,
+        b"ask",
+        &[],
+        &mut jobs,
+        Some(start),
+    )
+    .unwrap();
+    ipc::channel_read_in(&mut reg.cx(), &mut server, b, 64, 0, &mut jobs).unwrap();
+    ipc::channel_reply_in(
+        &mut reg.cx(),
+        &mut server,
+        b,
+        id,
+        b"reply",
+        &[],
+        &mut jobs,
+        &mut |_, _| {},
+    )
+    .unwrap();
+    server.close(&mut reg.cx(), b).unwrap();
+    // (the creator's own use: the objects alone hold the job from here)
+    jobs.release(job);
+    let end = caller.get(a).unwrap().obj;
+    let shared = reg.shared().clone();
+    let reg = Arc::new(Mutex::new((reg, caller)));
+    let ender = {
+        let (shared, mut jobs) = (shared.clone(), jobs.clone());
+        thread::spawn(move || {
+            let timers = TimerSet::new();
+            let mut ans = Answer::new();
+            ans.fit(&shared).unwrap();
+            let mut view = View::new(&shared, &timers, &mut ans);
+            ipc::call_end(&mut view, end, id, &mut jobs);
+        })
+    };
+    let closer = {
+        let reg = reg.clone();
+        thread::spawn(move || {
+            let mut g = reg.lock().unwrap();
+            let (reg, table) = &mut *g;
+            table.close(&mut reg.cx(), a).unwrap();
+        })
+    };
+    ender.join().unwrap();
+    closer.join().unwrap();
+    let after = jobs.usage(JobId::ROOT).unwrap().get(Resource::IpcBytes);
+    assert_eq!(after, before, "the queued-data charge left on the root");
+}
+
+#[test]
+fn a_call_ending_as_its_end_dies_credits_once() {
+    // (PCT, not a random walk: the closer's whole destruction must fit between two steps of the ender, which a walk that picks a thread anew at
+    // every step all but never does)
+    shuttle::check_pct(a_call_ends_as_its_end_dies, 3000, 3);
 }

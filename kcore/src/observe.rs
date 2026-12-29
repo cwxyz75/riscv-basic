@@ -38,7 +38,7 @@
 
 use crate::chunkvec::ChunkVec;
 use crate::fmap::{FMap, NoMem};
-use crate::object::{ObjId, Object, Registry, Shared, Slot, SlotCells};
+use crate::object::{Asserted, ObjId, Object, Registry, Shared, Shown, Slot, SlotCells};
 use crate::obsrec::{ObsList, On, Rec, RecArena};
 use abi::limits::MAX_MSG_HANDLES;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
@@ -57,6 +57,9 @@ const SPARES: usize = 8; // (at least; one more than the harts the machine was s
 pub enum ObsKind {
     /// Any of these signals on the object.
     Mask(u32),
+    /// Any of these signals on the object, **READABLE meaning at least this many bytes** (D32: `(mask, min)`; `min` at least 1; a stream socket end's fill, `Shown::for_min`): a
+    /// wait that carries its own byte count, so no wait writes the end's mark.
+    Count(u32, u64),
     /// A `port_wait`: a thread that will take from the port when it wakes. It is filed in the port's buckets ([`PortWaiters`], IPF2), not on a list
     /// of observers, and woken by the port's rule ([`crate::portwait::wake_waiters`]; PW).
     Poller(u32),
@@ -1091,6 +1094,8 @@ pub(crate) enum Arrival {
 pub struct Told {
     pub ran: bool,
     pub short: bool,
+    /// The binding told carries a byte count (D32): the object's count of such bindings (`Slot::thr`) goes up with its join.
+    pub counted: bool,
 }
 
 /// What a mutation under [`View::with_pair_settled`] says of itself: its answer, whether it changed the object (a refusal settles nothing), the
@@ -1205,11 +1210,6 @@ impl<'a, T: Object> View<'a, T> {
         crate::object::with_q_in(self.cells(), id, f)
     }
 
-    /// `f` on the slot of live object `id` under its lock.
-    pub(crate) fn with_slot<R>(&self, id: ObjId, f: impl FnOnce(&mut Slot<T>) -> R) -> Option<R> {
-        crate::object::with_slot_in(self.cells(), id, f)
-    }
-
     /// The observer state of a section, borrowed from the view.
     fn obs(&mut self) -> Obs<'_> {
         Obs {
@@ -1276,7 +1276,14 @@ impl<'a, T: Object> View<'a, T> {
             state = 0;
             cells.with_q_of(obj, &mut |q| {
                 if let Some((ol, sig)) = T::q_list(q) {
-                    if met(kind, *sig, None) {
+                    if met(
+                        kind,
+                        Shown {
+                            word: *sig,
+                            fill: 0,
+                        },
+                        None,
+                    ) {
                         state = 3;
                         return;
                     }
@@ -1670,6 +1677,16 @@ impl<'a, T: Object> View<'a, T> {
         derived_word_in(self.cells(), id)
     }
 
+    /// The word and the fill `id` shows now, derived in one take of its locks (D32).
+    pub fn derived_shown(&self, id: ObjId) -> Option<Shown> {
+        derived_shown_in(self.cells(), id)
+    }
+
+    /// [`View::derived_signals`] as a waiter that asks for `min` bytes sees it (D32; 0: as it is): the word and the fill derived in one take, READABLE decided by the count.
+    pub fn derived_signals_min(&self, id: ObjId, min: u64) -> Option<u32> {
+        derived_shown_in(self.cells(), id).map(|s| s.for_min(min))
+    }
+
     // --- the mutation side ---
 
     /// `id`'s mutation is complete: its stored word, and its peer's (whose word follows it), are brought up to date and their observers notified. A
@@ -1768,7 +1785,7 @@ impl<'a, T: Object> View<'a, T> {
             let word = a.as_ref().and_then(|a| {
                 a.obj
                     .as_ref()
-                    .map(|o| o.signal_word(b.as_ref().and_then(|s| s.obj.as_ref())))
+                    .map(|o| shown_of(o, b.as_ref().and_then(|s| s.obj.as_ref())))
             });
             // (the negative control `fault-bind-told-apart`: `port_bind` told the binding a word it looked at in a take of its own, before this one)
             let tell = !(join && cfg!(feature = "fault-bind-told-apart"));
@@ -1780,11 +1797,25 @@ impl<'a, T: Object> View<'a, T> {
                     return;
                 }
                 told.ran = true;
+                told.counted = T::q_binding_counted(q, slot);
                 if tell {
                     // (one unit of port work for the one binding told, as a cascade counts one per binding it tells (OF3, `cascade_in`); the units count
                     // work done, and this tell is work no cascade did: a later cascade counts its own)
                     obs.port_units(1);
-                    T::q_binding_signals(q, slot, word, if assert { word.unwrap_or(0) } else { 0 });
+                    T::q_binding_signals(
+                        q,
+                        slot,
+                        word,
+                        match (assert, word) {
+                            (true, Some(w)) => Asserted::all_up(w),
+                            (_, Some(w)) => Asserted {
+                                prev_fill: w.fill,
+                                prev_word: w.word,
+                                ..Asserted::NONE
+                            },
+                            _ => Asserted::NONE,
+                        },
+                    );
                 }
                 if let Some(then) = then.take() {
                     then(q);
@@ -1801,11 +1832,15 @@ impl<'a, T: Object> View<'a, T> {
                     // bug `told.short` reports, and then the binding is **not** counted: `watchers` rises only with the entry, so the two agree)
                     a.bind_reserved = a.bind_reserved.saturating_sub(1);
                     told.short = match a.binds.as_mut() {
-                        Some(m) => m.insert_reserved((port, slot), ()).is_err(),
+                        Some(m) => m.insert_reserved((port, slot), told.counted).is_err(),
                         None => true,
                     };
                     if !told.short {
                         a.watchers = a.watchers.saturating_add(1);
+                        // (D32: a binding with a byte count is told a change of the fill alone: the object's cascade must run for it)
+                        if told.counted {
+                            a.thr = a.thr.saturating_add(1);
+                        }
                     }
                 }
             }
@@ -1848,7 +1883,7 @@ impl<'a, T: Object> View<'a, T> {
         &self,
         obj: ObjId,
         port: ObjId,
-        f: impl FnOnce(Option<u32>, &mut T::Q) -> R,
+        f: impl FnOnce(Option<Shown>, &mut T::Q) -> R,
     ) -> Option<R> {
         let cells = self.cells();
         if cells.published(port.index()) != Some(port.gen()) {
@@ -1863,7 +1898,7 @@ impl<'a, T: Object> View<'a, T> {
             let word = a.as_ref().and_then(|a| {
                 a.obj
                     .as_ref()
-                    .map(|o| o.signal_word(b.as_ref().and_then(|s| s.obj.as_ref())))
+                    .map(|o| shown_of(o, b.as_ref().and_then(|s| s.obj.as_ref())))
             });
             cells.with_q_of(port, &mut |q| {
                 if let Some(f) = f.take() {
@@ -1926,7 +1961,15 @@ impl<'a, T: Object> View<'a, T> {
     /// What a reply staged in it was charged, the reply itself (**moved out whole**: its bytes are freed and its handles given back by the caller, after the lock,
     /// not under it) and the end's job; `None` when the call has no record on this end (its end went with it, or it ended already: every path that ends a call
     /// comes here, so ending twice is harmless).
-    pub fn call_remove(&mut self, end: ObjId, id: u64, out: &mut CallEnded) -> bool {
+    /// A staged reply's charge is handed to `credit` (the end's job, the cost) **in that take**: with the end locked it lives, so its use of the job holds
+    /// the record; after it, another thread's close may free the job with the charge still on it.
+    pub fn call_remove(
+        &mut self,
+        end: ObjId,
+        id: u64,
+        out: &mut CallEnded,
+        credit: &mut dyn FnMut(crate::job::JobId, usize),
+    ) -> bool {
         let cells = self.cells();
         let observing = self.observing();
         let mut obs = self.obs();
@@ -1936,6 +1979,9 @@ impl<'a, T: Object> View<'a, T> {
                 return;
             }
             found = remove_call_in(&mut obs, s, (end, id), observing, out);
+            if let (true, Some(j)) = (found && out.cost != 0, out.job) {
+                credit(j, out.cost);
+            }
         });
         found
     }
@@ -2072,17 +2118,19 @@ impl<'a, T: Object> View<'a, T> {
             let Slot {
                 ol,
                 sig,
+                fill,
                 binds,
                 gen,
                 obj,
                 ..
             } = s;
             drain_list(&mut obs, ol, sig, ListOf { index, q: false });
+            *fill = 0;
             // (a slot used again since holds another object's list: only the slot of `id`, emptied, is ours)
             if obj.is_none() && *gen == id.gen().saturating_add(1) {
                 // (IPF2: a dead port has no ready work and no waiter: a thread still associated with it marks nothing)
                 cells.aux(index, &mut |a| a.port.publish(false, false));
-                cascade_in(cells, &mut obs, binds.as_deref(), None, 0);
+                cascade_in(cells, &mut obs, binds.as_deref(), None, Asserted::NONE);
             }
         });
         // (a port's waiters were with its ready list, taken out with it)
@@ -2121,10 +2169,18 @@ fn register_in_slot<T: Object>(
         return 2;
     }
     let Slot {
-        ol, obj: o, sig, ..
+        ol,
+        obj: o,
+        sig,
+        fill,
+        ..
     } = s;
     let map = o.as_mut().and_then(|o| o.call_map());
-    if met(kind, *sig, map.as_deref()) {
+    let shown = Shown {
+        word: *sig,
+        fill: *fill,
+    };
+    if met(kind, shown, map.as_deref()) {
         return 3;
     }
     obs.recs.set_on(rec, Some(On { obj, kind, via }));
@@ -2204,7 +2260,7 @@ fn settle_words_in<T: Object>(
     let (wa, wb) = {
         let oa = a.obj.as_ref();
         let ob = b.as_ref().and_then(|s| s.obj.as_ref());
-        (oa.map(|o| o.signal_word(ob)), ob.map(|o| o.signal_word(oa)))
+        (oa.map(|o| shown_of(o, ob)), ob.map(|o| shown_of(o, oa)))
     };
     // (the lower object's list and bindings first, as two settles in order did)
     let lower_first = peer.is_none_or(|p| id < p);
@@ -2241,17 +2297,24 @@ fn settle_slot_in<T: Object>(
     cells: &dyn SlotCells<T>,
     obs: &mut Obs<'_>,
     s: Option<&mut Slot<T>>,
-    w: Option<u32>,
+    shown: Option<Shown>,
     oid: ObjId,
     bits: u32,
 ) {
-    let (Some(s), Some(w)) = (s, w) else { return };
+    let (Some(s), Some(shown)) = (s, shown) else {
+        return;
+    };
+    let w = shown.word;
     let rose = w & !s.sig;
+    let prev_fill = s.fill;
+    let prev_word = s.sig;
     // (IPF1: a binding is told when its object's word changed or a bit was asserted again, and not else: it has this word already, told under this
     // object's lock (the stored word is what the state derives whenever that lock is free, which `obs_audit` checks, so a bind or a rearm that told the
     // derived word told this one), so the take of a `channel_call`'s reply, which changes nothing of the server's end, takes no `PORTQ` for it)
-    let news = w != s.sig || bits & w != 0;
+    // (D32: a binding with a byte count crosses its threshold with no bit changing: while the object has any, a change of the fill alone is news)
+    let news = w != s.sig || bits & w != 0 || (s.thr > 0 && shown.fill != s.fill);
     s.sig = w;
+    s.fill = shown.fill;
     let Slot {
         ol,
         obj,
@@ -2259,9 +2322,26 @@ fn settle_slot_in<T: Object>(
         binds,
         ..
     } = s;
-    obs.eval_in(ol, obj.as_mut().and_then(|o| o.call_map()), oid, false, w);
+    obs.eval_in(
+        ol,
+        obj.as_mut().and_then(|o| o.call_map()),
+        oid,
+        false,
+        shown,
+    );
     if *watchers > 0 && news {
-        cascade_in(cells, obs, binds.as_deref(), Some(w), (bits & w) | rose);
+        cascade_in(
+            cells,
+            obs,
+            binds.as_deref(),
+            Some(shown),
+            Asserted {
+                bits: (bits & w) | rose,
+                raw: bits,
+                prev_fill,
+                prev_word,
+            },
+        );
     }
 }
 
@@ -2272,7 +2352,7 @@ fn settle_q_in<T: Object>(cells: &dyn SlotCells<T>, obs: &mut Obs<'_>, q: &mut T
     };
     if let Some((ol, sig)) = T::q_list(q) {
         *sig = word;
-        obs.eval_in(ol, None, port, true, word);
+        obs.eval_in(ol, None, port, true, Shown { word, fill: 0 });
     }
     port_rule::<T>(cells, obs, q, port);
 }
@@ -2283,9 +2363,9 @@ fn settle_q_in<T: Object>(cells: &dyn SlotCells<T>, obs: &mut Obs<'_>, q: &mut T
 fn cascade_in<T: Object>(
     cells: &dyn SlotCells<T>,
     obs: &mut Obs<'_>,
-    binds: Option<&crate::fmap::FMap<(ObjId, u32), ()>>,
-    signals: Option<u32>,
-    asserted: u32,
+    binds: Option<&crate::fmap::FMap<(ObjId, u32), bool>>,
+    signals: Option<Shown>,
+    asserted: Asserted,
 ) {
     use core::ops::Bound::{Excluded, Included, Unbounded};
     let Some(b) = binds else { return };
@@ -2315,10 +2395,10 @@ fn port_told<T: Object>(
     cells: &dyn SlotCells<T>,
     obs: &mut Obs<'_>,
     port: ObjId,
-    binds: &crate::fmap::FMap<(ObjId, u32), ()>,
+    binds: &crate::fmap::FMap<(ObjId, u32), bool>,
     group: Group,
-    signals: Option<u32>,
-    asserted: u32,
+    signals: Option<Shown>,
+    asserted: Asserted,
 ) -> bool {
     if cells.published(port.index()) != Some(port.gen()) {
         return false;
@@ -2363,13 +2443,19 @@ impl<T: Object> Registry<T> {
         derived_word_in(&*self.cells, id)
     }
 
+    /// The word and the fill `id` shows now (D32).
+    pub fn derived_shown(&self, id: ObjId) -> Option<Shown> {
+        derived_shown_in(&*self.cells, id)
+    }
+
     /// The stored signal word of `id` (None if it is gone). Meaningful once the registry observes.
     pub fn stored_signals(&self, id: ObjId) -> Option<u32> {
         stored_signals_in(&*self.cells, id)
     }
 
     /// Store `word` as `id`'s stored word (in its slot, or with a port's ready list).
-    fn store_word(&self, id: ObjId, word: u32) {
+    fn store_word(&self, id: ObjId, shown: Shown) {
+        let word = shown.word;
         if self.with_obj(id, |o| o.is_port()) == Some(true) {
             self.with_q(id, |q| {
                 if let Some((_, sig)) = T::q_list(q) {
@@ -2377,7 +2463,10 @@ impl<T: Object> Registry<T> {
                 }
             });
         } else {
-            self.with_slot(id, |s| s.sig = word);
+            self.with_slot(id, |s| {
+                s.sig = word;
+                s.fill = shown.fill;
+            });
         }
     }
 
@@ -2443,6 +2532,14 @@ impl<T: Object> Registry<T> {
             .collect()
     }
 
+    /// How many threads wait on object `obj` now (registered in its observer list, so committed to sleep: the predicate was judged false in the registering take): for a
+    /// test that must know a thread is asleep on this object, not only that some thread slept (`debug_stat` 441).
+    pub fn obs_waiting_on(&self, obj: ObjId) -> usize {
+        self.used_recs()
+            .filter(|(_, r)| r.on.is_some_and(|on| on.obj == obj))
+            .count()
+    }
+
     /// The `wait-audit` check (W-SPEC amendment of 2026-12-04, item 5; WOB2): after a section, no observer that is still registered has a true predicate. A `Mask`
     /// observer's mask meets no bit of its object's stored word, and a `Call` has neither its peer gone nor its reply queued. (A `Poller` may: the port wakes one
     /// at a time and the poll passes the baton on, L21b.) An observer on a dead object is also a defect: its destruction wakes them all.
@@ -2453,7 +2550,18 @@ impl<T: Object> Registry<T> {
             let Some(sig) = self.stored_signals(on.obj) else {
                 return Err(alloc::format!("thread {} waits on a dead object", r.thread));
             };
+            let fill = self.with_slot(on.obj, |s| s.fill).unwrap_or_default();
             match on.kind {
+                ObsKind::Count(m, n) if (Shown { word: sig, fill }).for_min(n) & m != 0 => {
+                    return Err(alloc::format!(
+                        "thread {} waits for {m:#x} with {} bytes{} on {:?}, whose word is {:#x} and fill {fill}, and was not woken",
+                        r.thread,
+                        n as u32,
+                        if n & crate::object::CAPPED != 0 { " (capped)" } else { "" },
+                        on.obj,
+                        sig
+                    ));
+                }
                 ObsKind::Mask(m) if sig & m != 0 => {
                     return Err(alloc::format!(
                         "thread {} waits for {m:#x} on {:?}, whose word is {:#x}, and was not woken",
@@ -2514,6 +2622,20 @@ impl<T: Object> Registry<T> {
                             "{id:?}: the stored word is {:#x}, its state derives {w:#x}",
                             sig
                         ));
+                    }
+                }
+                // (D32: the stored fill is what the state derives too, for an object that is not a port)
+                if !port {
+                    if let (Some(d), Some(f)) = (
+                        derived_shown_in(&*self.cells, id),
+                        self.at(i as u32, |s| s.fill),
+                    ) {
+                        if d.fill != f {
+                            return Err(alloc::format!(
+                                "{id:?}: the stored fill is {f}, its state derives {}",
+                                d.fill
+                            ));
+                        }
                     }
                 }
             }
@@ -2673,18 +2795,33 @@ impl<T: Object> Registry<T> {
 
 /// `Registry::derived_word` over the cells alone.
 pub(crate) fn derived_word_in<T: Object>(cells: &dyn SlotCells<T>, id: ObjId) -> Option<u32> {
+    derived_shown_in(cells, id).map(|s| s.word)
+}
+
+/// The signal word and the fill `o` shows from its own state and its peer's, derived together (D32).
+pub(crate) fn shown_of<T: Object>(o: &T, peer: Option<&T>) -> Shown {
+    Shown {
+        word: o.signal_word(peer),
+        fill: o.fill(peer),
+    }
+}
+
+/// `Registry::derived_word` with the fill (D32): both derived in one take of the object's lock and its peer's.
+pub(crate) fn derived_shown_in<T: Object>(cells: &dyn SlotCells<T>, id: ObjId) -> Option<Shown> {
     // (the object and its peer under their locks, the lower first: its word follows its peer's state; a port's, under its second lock)
     let (peer, port) = crate::object::with_obj_in(cells, id, |o| (o.peer(), o.is_port()))?;
     if port {
-        return crate::object::with_q_in(cells, id, |q| T::q_word(q)).flatten();
+        return crate::object::with_q_in(cells, id, |q| T::q_word(q))
+            .flatten()
+            .map(|word| Shown { word, fill: 0 });
     }
     match peer {
         Some(p) if p != id => crate::object::slot_pair(cells, id, p, |a, b| {
             let a = a.and_then(|s| s.obj.as_ref())?;
             let b = b.and_then(|s| s.obj.as_ref());
-            Some(a.signal_word(b))
+            Some(shown_of(a, b))
         }),
-        _ => crate::object::with_obj_in(cells, id, |o| o.signal_word(None)),
+        _ => crate::object::with_obj_in(cells, id, |o| shown_of(o, None)),
     }
 }
 
@@ -2701,9 +2838,11 @@ pub(crate) fn stored_signals_in<T: Object>(cells: &dyn SlotCells<T>, id: ObjId) 
 /// for (`Obs::eval_in`, `call_wake_in`): a registration asks it under the list's lock, so a record is never appended to wait for what is already
 /// true. A call is met when its peer is gone, its reply is staged and no read of it holds it, or **its record is gone** (the call is over: nothing is
 /// left to wait for).
-pub(crate) fn met(kind: ObsKind, word: u32, map: Option<&CallMap>) -> bool {
+pub(crate) fn met(kind: ObsKind, shown: Shown, map: Option<&CallMap>) -> bool {
+    let word = shown.word;
     match kind {
         ObsKind::Mask(m) | ObsKind::Poller(m) => word & m != 0,
+        ObsKind::Count(m, n) => shown.for_min(n) & m != 0,
         ObsKind::Call(id) => {
             word & abi::signals::PEER_CLOSED != 0
                 || map.is_none_or(|m| m.get(&id).is_none_or(CallRec::replied))
@@ -2855,8 +2994,9 @@ impl Obs<'_> {
         mut map: Option<&mut CallMap>,
         id: ObjId,
         q: bool,
-        word: u32,
+        shown: Shown,
     ) {
+        let word = shown.word;
         let of = ListOf {
             index: id.index(),
             q,
@@ -2869,8 +3009,13 @@ impl Obs<'_> {
             let at = cur;
             cur = r.next;
             let Some(on) = r.on else { continue };
+            // (D32: the word a waiter with a byte count is told is the one its own count makes of the object's, and it is what the latch records)
+            let seen = match on.kind {
+                ObsKind::Count(_, n) => shown.for_min(n),
+                _ => word,
+            };
             let hit = match on.kind {
-                ObsKind::Mask(m) => word & m != 0,
+                ObsKind::Mask(m) | ObsKind::Count(m, _) => seen & m != 0,
                 // (never on a list: a port's waiters are in its buckets)
                 ObsKind::Poller(_) => false,
                 ObsKind::Call(_) => word & abi::signals::PEER_CLOSED != 0,
@@ -2878,8 +3023,10 @@ impl Obs<'_> {
             if hit {
                 // (OLF5: a `Mask` waiter is told the word that matched it, whatever the signal is when it runs; only a match writes one. Before the
                 // unlink, whose store the waiter's look with no lock pairs with. The negative control `fault-wait-no-latch` records nothing)
-                if matches!(on.kind, ObsKind::Mask(_)) && !cfg!(feature = "fault-wait-no-latch") {
-                    self.recs.set_matched(at, word);
+                if matches!(on.kind, ObsKind::Mask(_) | ObsKind::Count(..))
+                    && !cfg!(feature = "fault-wait-no-latch")
+                {
+                    self.recs.set_matched(at, seen);
                 }
                 self.unregister_in(list, map.as_deref_mut(), at, of);
                 self.collect(at, r.thread);
@@ -3060,8 +3207,8 @@ impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
         self.reg.shared.obs_counters().on.store(true, Relaxed);
         for i in 0..self.reg.cells.len() {
             let Some(id) = self.live_at(i) else { continue };
-            let word = self.derived_word(id).unwrap_or(0);
-            self.store_word(id, word);
+            let shown = self.derived_shown(id).unwrap_or_default();
+            self.store_word(id, shown);
         }
         Ok(())
     }
@@ -3288,6 +3435,8 @@ impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
     /// `View::call_remove`.
     pub fn obs_call_remove(&mut self, end: ObjId, id: u64) -> Option<CallEnded> {
         let mut out = CallEnded::new();
-        self.view().call_remove(end, id, &mut out).then_some(out)
+        self.view()
+            .call_remove(end, id, &mut out, &mut |_, _| {})
+            .then_some(out)
     }
 }

@@ -6,7 +6,7 @@
 //! `port_wait_many`, whatever the number registered. `poll` binds and unbinds only the difference from its last call ([`waitcore::bindset`]). Which signals are bound and what they mean
 //! is `sockshim`'s: never one that would be ready with nothing to report.
 //!
-//! **What no signal tells** (a socket gets or gives up its endpoint, `shutdown`, the terminal's read-ahead) is told by the object to
+//! **What no signal tells** (a socket gets or gives up its endpoint, `shutdown`) is told by the object to
 //! the sets that watch it ([`Watchers`]): a mark in the set and a ring of the set's own event, which its port binds (no memory is
 //! needed to ring it, so a change is never lost for want of some). What is true with no signal at all (a reset
 //! connection, a datagram socket's room) is kept in `State::always` and reported without one.
@@ -27,8 +27,8 @@
 //! port would ([`crate::reactor::hear_child`]) and runs the handler.
 //!
 //! **Locks.** `Set::state`, one per set: the registrations and bindings; held over binds and looks, never over a wait, a handler or a
-//! request to a server. Taken before it: nothing. Taken while it is held: a socket's `shared` lock and its stream's notes, the
-//! terminal's read-ahead, `spawn`'s `CHILDREN` (to bind a new child), `Set::dirty`. `Set::dirty`, one per set, a leaf: the marks, taken
+//! request to a server. Taken before it: nothing. Taken while it is held: a socket's `shared` lock and its stream's notes,
+//! `spawn`'s `CHILDREN` (to bind a new child), `Set::dirty`. `Set::dirty`, one per set, a leaf: the marks, taken
 //! by whoever changes a watched object.
 
 use crate::errno;
@@ -64,8 +64,8 @@ const KEY_DIRTY: u64 = OWN_KEYS;
 const MARKED: u32 = 1 << 24;
 const KEY_CHANNEL: u64 = OWN_KEYS | 1;
 const KEY_BELL: u64 = OWN_KEYS | 2;
-/// An [`EdgeWait`]'s own.
-const KEY_EDGE: u64 = OWN_KEYS | 3;
+/// The keys of a [`NameWait`]'s slots (up to eight), on the thread's sleep port.
+const KEY_WATCH: u64 = OWN_KEYS | 16;
 /// A child's handle: the low bits are its number.
 const KEY_CHILD: u64 = 1 << 63;
 
@@ -121,8 +121,7 @@ impl Watchers {
     }
 }
 
-/// Tell each of `sets` that the object `uid` changed; `news`: it is a change an `EPOLLET` registration is told of (not the terminal's
-/// read-ahead, which only keeps true what was).
+/// Tell each of `sets` that the object `uid` changed; `news`: it is a change an `EPOLLET` registration is told of (not a description's flags being shared, which only keeps true what was).
 pub fn tell(sets: Vec<Weak<Set>>, uid: u64, news: bool) {
     for s in sets.iter().filter_map(Weak::upgrade) {
         s.mark(uid, news);
@@ -133,6 +132,7 @@ pub fn tell(sets: Vec<Weak<Set>>, uid: u64, news: bool) {
 enum Desc {
     Stream(Weak<Stream>),
     Socket(Weak<SockObj>),
+    Unix(Weak<crate::unix::UnixObj>),
     Special(Weak<Special>),
 }
 
@@ -140,6 +140,7 @@ enum Desc {
 enum Held {
     Stream(Arc<Stream>),
     Socket(SockRef),
+    Unix(crate::unix::UnixRef),
     Special(Arc<Special>),
 }
 
@@ -148,6 +149,7 @@ impl Desc {
         match self {
             Desc::Stream(s) => s.upgrade().map(Held::Stream),
             Desc::Socket(s) => s.upgrade().map(Held::Socket),
+            Desc::Unix(s) => s.upgrade().map(Held::Unix),
             Desc::Special(s) => s.upgrade().map(Held::Special),
         }
     }
@@ -158,6 +160,7 @@ impl Held {
         match self {
             Held::Stream(s) => Ok(s.look(want, edge)),
             Held::Socket(s) => crate::socket::look(s, want, edge),
+            Held::Unix(s) => crate::unix::look(s, want, edge),
             Held::Special(s) => Ok(s.look(want)),
         }
     }
@@ -166,6 +169,7 @@ impl Held {
         match self {
             Held::Stream(s) => s.watch(set),
             Held::Socket(s) => s.watch(set),
+            Held::Unix(s) => s.watch(set),
             Held::Special(s) => s.watch(set),
         }
     }
@@ -293,10 +297,14 @@ impl State {
                 id,
                 &look.watch,
                 |key, w| {
+                    // (a watch that says `edge` is bound EDGE whatever the registration is: a record's change bits, each commit a packet; see the arming protocol on
+                    // `unix::UnixObj::change_binding`. Never inferred from the bits: other objects use bits 24 and 25 for their own signals)
+                    let change = w.edge;
+                    let flags = if change { port_flags::EDGE } else { flags };
                     let r = sys::port_bind_flags(port, w.object, w.mask, key, flags).status();
                     let made = bound(r);
                     // (read after the bind: a signal up now was up at it or has risen since, and either way the binding lists it)
-                    if edge && matches!(made, Bound::Ok) {
+                    if (edge || change) && matches!(made, Bound::Ok) {
                         up |= sys::object_signals(w.object).a1 as u32 & w.mask != 0;
                     }
                     made
@@ -341,6 +349,7 @@ impl State {
             .filter(|(_, r)| match &r.desc {
                 Desc::Stream(s) => s.strong_count() == 0,
                 Desc::Socket(s) => s.strong_count() == 0,
+                Desc::Unix(s) => s.strong_count() == 0,
                 Desc::Special(s) => s.strong_count() == 0,
             })
             .map(|(&id, _)| id)
@@ -403,6 +412,8 @@ pub struct Set {
     state: Mutex<State>,
     /// The descriptions that changed with no signal to say so, and whether an edge registration is told.
     dirty: Mutex<BTreeMap<u64, bool>>,
+    /// What a sleep of [`EdgeWait`] or [`NameWait`] has bound on the port, by slot: `(object, mask, edge)`.
+    slots: Mutex<[Option<(u64, u32, bool)>; 8]>,
 }
 
 /// A port and the event bound in it for the marks.
@@ -435,11 +446,99 @@ impl Set {
             forks: AtomicU64::new(FORKS.load(Ordering::Relaxed)),
             state: Mutex::new(State::new()),
             dirty: Mutex::new(BTreeMap::new()),
+            slots: Mutex::new([None; 8]),
         }))
     }
 
     fn port(&self) -> u64 {
         self.port.load(Ordering::Acquire)
+    }
+
+    /// Make slot `slot` (0 to 7) of the port's sleep watch `item` (`(object, mask, edge)`; `None`: nothing): bound edge-triggered (every assertion after it is a packet that stays,
+    /// whatever the level does meanwhile) or as a level. What the slot already has is left bound as it is (no report is made again); a different one is unbound first.
+    fn slot_set(&self, slot: usize, item: Option<(u64, u32, bool)>) -> Result<(), c_int> {
+        let mut cur = self.slots.lock();
+        if cur[slot] == item {
+            return Ok(());
+        }
+        if cur[slot].take().is_some() {
+            sys::port_unbind(self.port(), KEY_WATCH + slot as u64);
+        }
+        if let Some((object, mask, edge)) = item {
+            let flags = if edge { port_flags::EDGE } else { 0 };
+            if sys::port_bind_flags(self.port(), object, mask, KEY_WATCH + slot as u64, flags)
+                .status
+                != 0
+            {
+                return Err(ENOMEM);
+            }
+            cur[slot] = item;
+        }
+        Ok(())
+    }
+
+    /// Unbind every slot (a sleep is over, or one that was left by a `longjmp` is found).
+    fn slots_reset(&self) {
+        let mut cur = self.slots.lock();
+        for (i, c) in cur.iter_mut().enumerate() {
+            if c.take().is_some() {
+                sys::port_unbind(self.port(), KEY_WATCH + i as u64);
+            }
+        }
+    }
+
+    /// Sleep until a packet of a slot, the deadline (`EAGAIN`), or a handler that ran (`EINTR` if it has no `SA_RESTART`, or the caller looks again: `Ok`; the handler may have used
+    /// this port and taken the packet that was ours).
+    ///
+    /// Takes the set by pointer, not by reference: a handler that forks leaves the **child** with this set given up (`fork_child`), so no reference to it is held across `deliver`, and
+    /// after a handler has run nothing of it is used (the return value is all the caller gets, and its `NameWait` knows the set has gone by [`FORKS`]).
+    ///
+    /// # Safety
+    /// `this` is the thread's sleep set, alive at the call.
+    unsafe fn slots_sleep(this: *const Set, deadline: u64, restart: bool) -> Result<(), c_int> {
+        loop {
+            // SAFETY: alive here (see above); the reference ends before `deliver`.
+            unsafe { &*this }.bind_sources()?;
+            let delivered = crate::sig::deliver();
+            if delivered.ran {
+                return if restart && delivered.restart {
+                    Ok(())
+                } else {
+                    Err(EINTR)
+                };
+            }
+            // SAFETY: no handler ran, so no fork gave the set up.
+            let this = unsafe { &*this };
+            let alarm = crate::sig::alarm_deadline();
+            let until = if alarm != 0 {
+                deadline.min(alarm)
+            } else {
+                deadline
+            };
+            let mut packets = [rt::PortPacket::default(); 8];
+            let r = sys::port_wait_many(this.port(), &mut packets, until);
+            match r.status() {
+                Some(Status::Ok) => {
+                    if packets[..r.a1]
+                        .iter()
+                        .any(|p| (KEY_WATCH..KEY_WATCH + 8).contains(&p.key))
+                    {
+                        return Ok(());
+                    }
+                    // (a packet that is not a slot's is not ours to take, and the deadline is the call's whatever else the port says)
+                    if deadline != NEVER && sys::clock_get() >= deadline {
+                        return Err(EAGAIN);
+                    }
+                }
+                Some(Status::TimedOut) => {
+                    if deadline != NEVER && sys::clock_get() >= deadline {
+                        return Err(EAGAIN);
+                    }
+                }
+                Some(Status::Interrupted) => {}
+                _ => return Err(ENOMEM),
+            }
+        }
     }
 
     fn mark(&self, uid: u64, news: bool) {
@@ -561,6 +660,10 @@ impl Set {
                 match p.key {
                     KEY_DIRTY | KEY_BELL => {}
                     KEY_CHANNEL => signals = true,
+                    // (never bound on this port; one that is found is let go of, so that it cannot keep the port ready)
+                    k if (KEY_WATCH..KEY_WATCH + 8).contains(&k) => {
+                        sys::port_unbind(port, k);
+                    }
                     k if k & KEY_CHILD != 0 => {
                         let kind = if p.observed & sg::TERMINATED != 0 {
                             waitcore::KIND_CHILD_END
@@ -738,25 +841,34 @@ impl Set {
 
     /// Wait until something is to be told, a handler has run (`EINTR`) or `deadline` passes (0: look once). `interest` is run before
     /// each look, after the signals' handlers (which may use this set themselves).
-    fn wait(
-        &self,
+    ///
+    /// Takes the set by pointer: a handler that forks leaves the **child** with the thread's set given up (`fork_child`), so no reference to it is held across `deliver`, and after a
+    /// handler has run (`EINTR`) nothing of it is used.
+    ///
+    /// # Safety
+    /// `this` is a set that is alive at the call.
+    unsafe fn wait(
+        this: *const Set,
         deadline: u64,
         max: usize,
         mut interest: impl FnMut(&Set) -> Result<(), c_int>,
     ) -> Result<Vec<(u64, i16)>, c_int> {
         loop {
-            self.bind_sources()?;
+            // SAFETY: alive here (see above); the reference ends before `deliver`.
+            unsafe { &*this }.bind_sources()?;
             if crate::sig::deliver().ran {
                 return Err(EINTR);
             }
-            interest(self)?;
+            // SAFETY: no handler ran, so no fork gave the set up.
+            let this = unsafe { &*this };
+            interest(this)?;
             let alarm = crate::sig::alarm_deadline();
             let until = if alarm != 0 {
                 deadline.min(alarm)
             } else {
                 deadline
             };
-            let (found, again) = self.collect(until, max)?;
+            let (found, again) = this.collect(until, max)?;
             if !found.is_empty()
                 || (!again
                     && (deadline == 0 || (deadline != NEVER && sys::clock_get() >= deadline)))
@@ -801,41 +913,90 @@ impl Drop for Set {
     }
 }
 
-/// A sleep for the next edge of one object that a signal's handler can end: a port of its own, which hears what a set's does (a port
-/// cannot be bound to the process's port, so `sig::wait_any` cannot wait for it). Made before the caller looks at what the edge is
-/// about: an edge since then is not missed.
-pub struct EdgeWait(Arc<Set>);
+/// A sleep for the next edge of one object that a signal's handler can end: slot 0 of a [`NameWait`]. Made before the caller looks at what the edge is about: an edge since then is not
+/// missed.
+pub struct EdgeWait {
+    wait: NameWait,
+    item: (u64, u32, bool),
+}
 
 impl EdgeWait {
     pub fn new(object: u64, mask: u32) -> Result<EdgeWait, c_int> {
-        let set = Set::new()?;
-        if sys::port_bind_flags(set.port(), object, mask, KEY_EDGE, port_flags::EDGE).status != 0 {
-            return Err(ENOMEM);
-        }
-        Ok(EdgeWait(set))
+        let wait = NameWait::new()?;
+        let item = (object, mask, true);
+        wait.set(0, Some(item))?;
+        Ok(EdgeWait { wait, item })
     }
 
-    /// Sleep until an edge has come; `EINTR` if a handler without `SA_RESTART` ran first.
+    /// Sleep until an edge has come, or a handler that the call goes on after has run (`Ok`: the caller looks again); `EINTR` if a handler without `SA_RESTART` ran first. The slot is
+    /// bound again first: a handler may have made a wait of its own, which takes the thread's slots (a bit that is up at the bind is reported once, so nothing is missed).
     pub fn next(&self) -> Result<(), c_int> {
-        loop {
-            self.0.bind_sources()?;
-            let delivered = crate::sig::deliver();
-            if delivered.ran && !delivered.restart {
-                return Err(EINTR);
-            }
-            let alarm = crate::sig::alarm_deadline();
-            let until = if alarm != 0 { alarm } else { NEVER };
-            let mut packets = [rt::PortPacket::default(); 4];
-            let r = sys::port_wait_many(self.0.port(), &mut packets, until);
-            match r.status() {
-                Some(Status::Ok) => {
-                    if packets[..r.a1].iter().any(|p| p.key == KEY_EDGE) {
-                        return Ok(());
-                    }
-                }
-                Some(Status::TimedOut | Status::Interrupted) => {}
-                _ => return Err(ENOMEM),
-            }
+        self.wait.set(0, Some(self.item))?;
+        self.wait.sleep(NEVER, true)
+    }
+}
+
+/// The sleep of a receive that waits for a name (and of an eventfd write that waits for room), on **the calling thread's sleep port** (kept in its control block: a `longjmp` out of the
+/// wait leaves nothing open, and a `fork` child gives it up), which holds nothing of `poll`'s registrations. Its bindings are slots, kept from pass to pass of one call and unbound when
+/// the call is over; a thread that left by `longjmp` finds the slots unbound at its next wait.
+///
+/// **Nesting**: a handler that runs during a sleep may make a wait of its own, which takes the slots (it unbinds the outer wait's, and its drop unbinds its own). So every wait **binds its
+/// slots again before each pass that looks and sleeps** (`set` is a no-op for a slot that has what is wanted, and a bit that is up at a fresh bind is reported once: a spurious pass at
+/// worst), and a sleep that a handler interrupted returns, so that the pass is made again. See the arming protocol on `unix::UnixObj::change_watch`.
+///
+/// **A `fork` from a handler**: the child gives up the thread's set (`fork_child`), so the reference this holds (uncounted, as [`mine`]'s) is dangling there: the wait notes
+/// [`FORKS`] when it begins and, if it has moved, never uses the old set again (the sleep that the handler interrupted answers as it would anywhere, `EINTR` or `Ok`, without touching the set; a drop does nothing; a later `set` or `sleep` takes the child's own set).
+///
+/// **Cost**: the sleep set is a whole [`Set`], made at a thread's first such wait: a port, an event and its binding that this use does not need (one handle and two system calls), and the
+/// signal channel and the running children bound a second time on its port (as the `poll` set's are). Paid once per waiting thread, not per wait.
+pub struct NameWait {
+    /// The thread's sleep set, kept by its control block (no count of this wait's own).
+    set: core::cell::Cell<*const Set>,
+    gen: core::cell::Cell<u64>,
+}
+
+impl NameWait {
+    pub fn new() -> Result<NameWait, c_int> {
+        let gen = FORKS.load(Ordering::Relaxed);
+        let set = mine_sleep()?;
+        set.slots_reset();
+        Ok(NameWait {
+            set: core::cell::Cell::new(Arc::as_ptr(&set)),
+            gen: core::cell::Cell::new(gen),
+        })
+    }
+
+    /// The set to use now: the one this wait began with, or (after a `fork` from a handler, in the child) the child's own.
+    fn cur(&self) -> Result<&Set, c_int> {
+        let gen = FORKS.load(Ordering::Relaxed);
+        if self.gen.get() != gen {
+            let set = mine_sleep()?;
+            self.set.set(Arc::as_ptr(&set));
+            self.gen.set(gen);
+        }
+        // SAFETY: the thread's sleep set, which its control block keeps until the thread ends or a `fork` child gives it up; the second case moves `FORKS`, which is looked at just above.
+        Ok(unsafe { &*self.set.get() })
+    }
+
+    /// Slot `slot` watches `item` from now (see [`Set::slot_set`]).
+    pub fn set(&self, slot: usize, item: Option<(u64, u32, bool)>) -> Result<(), c_int> {
+        self.cur()?.slot_set(slot, item)
+    }
+
+    /// Sleep until a slot's packet (`Ok`), a handler ran that the call goes on after (`Ok`: the pass is made again), the deadline (`EAGAIN`) or a handler that ends the call (`EINTR`).
+    pub fn sleep(&self, deadline: u64, restart: bool) -> Result<(), c_int> {
+        let set = self.cur()? as *const Set;
+        // SAFETY: the thread's sleep set, alive (`cur`).
+        unsafe { Set::slots_sleep(set, deadline, restart) }
+    }
+}
+
+impl Drop for NameWait {
+    fn drop(&mut self) {
+        // (a fork child has given up the set this wait began with)
+        if self.gen.get() == FORKS.load(Ordering::Relaxed) {
+            // SAFETY: as in `cur`.
+            unsafe { &*self.set.get() }.slots_reset();
         }
     }
 }
@@ -881,16 +1042,31 @@ fn mine() -> Result<ManuallyDrop<Arc<Set>>, c_int> {
     }
 }
 
-/// The calling thread ends: its set goes.
+/// The calling thread's sleep set: its port holds the slots of [`NameWait`] and nothing of `poll`'s, made at the first wait, kept in the control block until the thread ends (or a `fork`
+/// child gives it up). `ManuallyDrop`, as [`mine`]: a `longjmp` out of a wait leaks nothing of it.
+fn mine_sleep() -> Result<ManuallyDrop<Arc<Set>>, c_int> {
+    let slot = crate::thread::sleep_slot().ok_or(ENOMEM)?;
+    // SAFETY: the calling thread's own word, holding 0 or what `Arc::into_raw` gave here.
+    unsafe {
+        if *slot == 0 {
+            *slot = Arc::into_raw(Set::new()?) as usize;
+        }
+        Ok(ManuallyDrop::new(Arc::from_raw(*slot as *const Set)))
+    }
+}
+
+/// The calling thread ends: its sets go.
 pub fn retire_thread() {
-    let Some(slot) = crate::thread::poll_slot() else {
-        return;
-    };
-    // SAFETY: the calling thread's own word, holding 0 or what `Arc::into_raw` gave.
-    let p = unsafe { core::mem::take(&mut *slot) };
-    if p != 0 {
-        // SAFETY: the control block's reference.
-        drop(unsafe { Arc::from_raw(p as *const Set) });
+    for slot in [crate::thread::poll_slot(), crate::thread::sleep_slot()] {
+        let Some(slot) = slot else {
+            continue;
+        };
+        // SAFETY: the calling thread's own word, holding 0 or what `Arc::into_raw` gave.
+        let p = unsafe { core::mem::take(&mut *slot) };
+        if p != 0 {
+            // SAFETY: the control block's reference.
+            drop(unsafe { Arc::from_raw(p as *const Set) });
+        }
     }
 }
 
@@ -957,6 +1133,16 @@ fn sort_out(list: &mut [PollFd]) -> Result<Sorted, c_int> {
                         .or_insert_with(|| Ask {
                             desc: Desc::Socket(Arc::downgrade(&s)),
                             held: Held::Socket(s),
+                            events: 0,
+                        })
+                        .events |= p.events;
+                }
+                Some(Entry::Unix(s)) => {
+                    uid = s.uid();
+                    asks.entry(uid)
+                        .or_insert_with(|| Ask {
+                            desc: Desc::Unix(Arc::downgrade(&s)),
+                            held: Held::Unix(s),
                             events: 0,
                         })
                         .events |= p.events;
@@ -1060,15 +1246,19 @@ fn poll_list(list: &mut [PollFd], timeout_ms: c_int) -> Result<c_int, c_int> {
     let found = {
         let list = &mut *list;
         let uids = &mut uids;
-        set.wait(
-            if at_once > 0 { 0 } else { deadline },
-            usize::MAX,
-            move |set| {
-                let sorted = sort_out(list)?;
-                *uids = sorted.uids;
-                ask(set, &weak, &sorted.asks)
-            },
-        )?
+        // SAFETY: the thread's set, alive (`mine`).
+        unsafe {
+            Set::wait(
+                Arc::as_ptr(&set),
+                if at_once > 0 { 0 } else { deadline },
+                usize::MAX,
+                move |set| {
+                    let sorted = sort_out(list)?;
+                    *uids = sorted.uids;
+                    ask(set, &weak, &sorted.asks)
+                },
+            )?
+        }
     };
     let found: BTreeMap<u64, i16> = found.into_iter().collect();
     for (p, uid) in list.iter_mut().zip(uids) {
@@ -1223,6 +1413,7 @@ fn ctl(set: &Arc<Set>, op: c_int, fd: c_int, held: Held, ev: EpollEvent) -> Resu
     let (uid, desc) = match &held {
         Held::Stream(s) => (s.uid(), Desc::Stream(Arc::downgrade(s))),
         Held::Socket(s) => (s.uid(), Desc::Socket(Arc::downgrade(s))),
+        Held::Unix(s) => (s.uid(), Desc::Unix(Arc::downgrade(s))),
         Held::Special(s) => (s.uid(), Desc::Special(Arc::downgrade(s))),
     };
     let id = (uid, fd);
@@ -1326,6 +1517,7 @@ pub(crate) fn restore(
         Entry::Epoll(_) => return Err(EINVAL),
         Entry::Stream(s) => Held::Stream(s),
         Entry::Socket(s) => Held::Socket(s),
+        Entry::Unix(s) => Held::Unix(s),
         Entry::Special(s) => Held::Special(s),
     };
     ctl(set, EPOLL_CTL_ADD, fd, held, EpollEvent { events, data })
@@ -1354,6 +1546,7 @@ pub unsafe extern "C" fn epoll_ctl(
         Entry::Epoll(_) => return fail(EINVAL),
         Entry::Stream(s) => Held::Stream(s),
         Entry::Socket(s) => Held::Socket(s),
+        Entry::Unix(s) => Held::Unix(s),
         Entry::Special(s) => Held::Special(s),
     };
     let Entry::Epoll(set) = ep else {
@@ -1389,7 +1582,15 @@ pub unsafe extern "C" fn epoll_wait(
         None => return fail(EBADF),
     };
     // (held for the call, as Linux holds the file: a `longjmp` out of a handler leaks this reference, and the set with it)
-    let found = set.wait(deadline_of(timeout_ms), maxevents as usize, |_| Ok(()));
+    // SAFETY: a counted reference, held for the call.
+    let found = unsafe {
+        Set::wait(
+            Arc::as_ptr(&set),
+            deadline_of(timeout_ms),
+            maxevents as usize,
+            |_| Ok(()),
+        )
+    };
     match found {
         Ok(found) => {
             for (i, &(data, told)) in found.iter().enumerate() {

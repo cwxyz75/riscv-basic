@@ -733,8 +733,24 @@ pub mod port_flags {
     /// the last report and the binding is then quiet until the next such mutation, whatever the level. With `ONESHOT` it is reported once and disarmed until
     /// `port_rearm`, which does not report the level. A binding made EDGE reports the bits of its mask that are set when it is made, once.
     pub const EDGE: u64 = 2;
+    /// The binding carries its own **byte count** (D32, ABI 41.0): the call's sixth word, 1 to `u32::MAX`, is the count, and the binding's READABLE means "at least that many
+    /// bytes are queued, or the stream has ended, or the peer can add no more", whatever the end's low-water mark (`SO_RCVLOWAT`, which only the end's own READABLE follows).
+    /// The mask must name READABLE and the object must be a stream socket end. Without the flag the sixth word is not read.
+    pub const BYTES: u64 = 4;
+    /// With `BYTES` (D32, ABI 41.0): the count is **capped at the end's low-water mark**, the threshold being `min(count, mark)` as the mark stands when the binding is looked at. A
+    /// blocking read shorter than the mark passes its length and the kernel caps it, so the caller need not know the mark. INVALID_ARGS without `BYTES`.
+    pub const CAPPED: u64 = 8;
     /// Every flag defined.
-    pub const ALL: u64 = ONESHOT | EDGE;
+    pub const ALL: u64 = ONESHOT | EDGE | BYTES | CAPPED;
+}
+
+/// The flags word of `object_wait_bytes` (its fifth argument, `a4`; D32, ABI 41.0).
+pub mod wait_flags {
+    /// The count is **capped at the end's low-water mark**: READABLE means "at least `min(bytes, mark)` bytes are queued" as the mark stands when the wait is looked at (a change of
+    /// the mark re-judges the wait). Other bits are INVALID_ARGS.
+    pub const CAPPED: u64 = 1;
+    /// Every flag defined.
+    pub const ALL: u64 = CAPPED;
 }
 
 /// Device domains (IOMMU-SPEC 4, 7.4): the `access` word of `iodomain_map` and the words `iodomain_fault_read` returns.
@@ -1121,12 +1137,14 @@ pub mod info {
         }
     }
 
-    /// The bits of [`SocketInfo::shutdown`].
+    /// The bits of [`SocketInfo::shutdown`] (a word of this end's state bits: the two shutdowns and, since OQ1, the pair's kind).
     pub mod socket_shutdown {
         /// This end shut down its write side (`socket_shutdown`): its writes fail with BAD_STATE and its peer reads the end of the stream.
         pub const WRITE: u64 = 1;
         /// The peer shut down its write side: this end reads the end of the stream once its queue is empty.
         pub const READ: u64 = 2;
+        /// The pair was made to carry rights ([`crate::socket_create_flags::RIGHTS`]; OQ1, OD464): this end holds a ring of rights records (set by the kernel since OQ2). A kind bit, not a shutdown: a test for "any shutdown" masks it off (`shutdown & (WRITE | READ)`).
+        pub const RIGHTS: u64 = 4;
     }
 
     record! {
@@ -1147,8 +1165,13 @@ pub mod info {
             read,
             /// The bytes ever queued to the peer's end (by this end's writes).
             peer_written,
-            /// The bytes ever taken from the peer's end: `peer_written - peer_read` is what this end wrote and its peer has not yet read (`SIOCOUTQ`).
+            /// The bytes ever taken from the peer's end: `peer_written - peer_read` is what this end wrote and its peer has not yet read (`SIOCOUTQ` of a pipe or socket pair; a TCP socket adds what the stack holds unacknowledged, T408).
             peer_read,
+            /// This end's low-water mark in bytes (`socket_set_watermark`, T410; 1 until set): READABLE rises only once this many bytes are queued, or the stream has ended.
+            watermark,
+            /// The rights records queued for this end to read (OQ1, OD464; at most [`crate::limits::SOCKET_RIGHTS_MAX`]): each is one handle, delivered with the read that takes its first byte.
+            /// 0 for a pair made without [`crate::socket_create_flags::RIGHTS`].
+            rights,
         }
     }
 
@@ -1334,6 +1357,11 @@ pub mod signals {
     /// PRIVATE child or read request made from a File of the VMO is alive, and so up from the claim (`pager_create_vmo`, which claims at creation, or `vmo_create_maker`, STR15)
     /// until `file_create` makes the first File. Signal bits are per object kind: this one is a VMO object's.
     pub const NO_HOLDERS: u32 = 1 << 13;
+    /// A socket end's own write side is shut (SC3, OD467; bit 15, a socket end's, level): this end called `socket_shutdown` with WRITE, or its peer called it with READ. Its writes fail with
+    /// BAD_STATE. Every holder of the end sees it, so a `poll(POLLOUT)` of another holder reports the write that would now fail. The peer's view of the same fact is WRITE_CLOSED. Signal
+    /// bits are per object kind (the bit is a free one of a socket's; bit 14 and the other bits OQ6 retired stay unused).
+    pub const WRITE_SHUT: u32 = 1 << 15;
+    // (bit 14 was PREFIX_FREE, a channel end's "no read of a prefix holds a message" level, until the one-queue sockets removed the side channel it served (OQ6, OD464): retired, never reused)
     /// User signals: bits 24 to 31, changed only by `object_signal` (an object's own) and `object_signal_peer` (the other end's of a channel or socket).
     pub const USER_MASK: u32 = 0xff00_0000;
     /// Every signal a wait or a port binding may name.
@@ -1351,6 +1379,7 @@ pub mod signals {
         | PRESSURE_CRITICAL
         | SIGNALED
         | NO_HOLDERS
+        | WRITE_SHUT
         | USER_MASK;
 }
 
@@ -1524,12 +1553,21 @@ pub mod limits {
     pub const MAX_BINDINGS_PER_OBJECT: usize = 65_536;
     /// The default capacity of a socket end's inbound data, in bytes (IPK2): a ceiling the end's holder may set (`socket_set_capacity`), not a reservation.
     pub const SOCKET_CAPACITY_DEFAULT: usize = 65536;
+    /// The most a writer may set the **peer's** inbound capacity to (`socket_set_capacity` with `PEER`, T406): Linux's `pipe-max-size`, 1 MiB. The holder of an end sets its own with no maximum (the pages are
+    /// its maker's); a writer spends somebody else's kernel bytes with a larger queue, so what it may ask for is bounded.
+    pub const SOCKET_PEER_CAPACITY_MAX: u64 = 1 << 20;
     /// The most bytes one `socket_write` or `socket_read` moves, whatever the capacity (IPK2): more is TOO_BIG.
     pub const SOCKET_IO_MAX: usize = 65536;
     /// The bytes of one page of socket data, the unit a socket's data is stored in, charged and sized in (IPK2): a block of the kernel heap.
     pub const SOCKET_PAGE: usize = 4096;
     /// The most bytes an all-or-nothing `socket_write` (`socket_write_flags::ATOMIC`) takes, and the most that is written without interleaving with another writer's (POSIX `PIPE_BUF`, IPK2).
     pub const PIPE_BUF: usize = 4096;
+    /// The most rights records one socket end holds at once (OQ1, OD464, OD466 (3); the one-queue plan): a write that carries a handle to a pair made with
+    /// [`crate::socket_create_flags::RIGHTS`] queues a record in the **peer's** ring, and past this many the write is SHOULD_WAIT and queues nothing. A count of records, each of one handle.
+    pub const SOCKET_RIGHTS_MAX: usize = 64;
+    /// What the ring of rights records of one socket end costs its maker in kernel bytes, charged for each end of a `RIGHTS` pair when the pair is made (OQ1, OD464): the ring's slots and
+    /// its header, with room over `kcore::sockbuf::RightsQ::cost` of the kernel's entry (OQ2 holds the two together with a test against the kernel's own entry; OQ1's test checks a stand-in of three words).
+    pub const SOCKET_RIGHTS_BYTES: u64 = 4096;
     /// What one page of a socket end costs its maker in kernel bytes (IPK2): the block's 4,096 bytes and the page's share of the end's queue map. `kcore::sockbuf::PAGE_COST` is the figure the kernel charges, held equal by `kcore/tests/sockbuf_model.rs`.
     pub const SOCKET_PAGE_COST: u64 = 4364;
     /// The most pages one `vmo_create_physical` may cover (KW1, AC7: the VMO's page index is built in the call, a page at a time): 64 MiB, more than
@@ -1718,6 +1756,11 @@ pub mod syscall {
         /// A bit set before the caller closes its end (or shuts the socket down) is seen no later than PEER_CLOSED (WRITE_CLOSED): INVARIANTS K1-ORDER.
         OBJECT_SIGNAL_PEER = 19,
         OBJECT_WAIT = 33,
+        /// `object_wait_bytes(handle, mask, deadline, bytes)` (D32, ABI 41.0): `object_wait` of a stream socket end whose READABLE means **at least `bytes` queued** (1 to `u32::MAX`; or
+        /// the stream has ended, or the peer can add no more) for this wait alone: the end's low-water mark (`socket_set_watermark`) is neither read nor written, so a wait is never a
+        /// write to the end, and a waiter killed in it leaves nothing behind. `mask` must name READABLE (INVALID_ARGS); WRONG_TYPE for an object that is not a stream socket end. The fifth word
+        /// is `wait_flags` (`CAPPED`: the count is `min(bytes, the end's mark)`); the call needs READ as well as WAIT.
+        OBJECT_WAIT_BYTES = 5,
         /// `object_get_info(handle, topic, buffer, size) -> (actual, avail)` (AC5): the one introspection call (`info`).
         OBJECT_GET_INFO = 34,
         /// `timer_create(job) -> timer` (OF1): a timer charged to the job (0: the caller's own).
@@ -1840,8 +1883,12 @@ pub mod syscall {
         SOCKET_WRITE = 71,
         SOCKET_READ = 72,
         SOCKET_SHUTDOWN = 73,
-        /// `socket_set_capacity(socket, bytes)` (IPK2, ABI 40.0): the capacity of this end's inbound data, rounded up to a whole page; needs READ.
+        /// `socket_set_capacity(socket, bytes, flags)` (IPK2, ABI 40.0; `flags` T406, ABI 41.0): the capacity of this end's inbound data, rounded up to a whole page; needs READ. With
+        /// [`crate::socket_capacity_flags::PEER`] it sets the **peer's** inbound capacity, as a writer sizes a pipe: needs WRITE, and at most `limits::SOCKET_PEER_CAPACITY_MAX`.
         SOCKET_SET_CAPACITY = 8,
+        /// `socket_set_watermark(socket, bytes)` (T410, ABI 41.0): this end's low-water mark (`SO_RCVLOWAT`): its READABLE rises only once `bytes` are queued or the stream has
+        /// ended (or the peer's writes can go no further). Needs READ. `bytes` at least 1.
+        SOCKET_SET_WATERMARK = 9,
         /// `socket_readv(socket, args, size)` (IPK3, ABI 40.0): `socket_read` into a vector, with the flag PEEK (`socket_read_flags`). `args` is the versioned record of [`crate::socket_vec`].
         SOCKET_READV = 15,
         /// `socket_writev(socket, args, size)` (IPK3, ABI 40.0): `socket_write` from a vector, with the flag ATOMIC (`socket_write_flags`). `args` is the versioned record of [`crate::socket_vec`].
@@ -2002,6 +2049,16 @@ pub mod user {
     pub const STACK_ARENA_END: u64 = crate::arch::USER_STACK_ARENA_END;
 }
 
+/// `socket_create`'s flags (the second argument, after the job; OQ1, OD464, the one-queue plan 2.2). Accepted by the kernel since OQ2 (another bit is INVALID_ARGS).
+pub mod socket_create_flags {
+    /// Make a pair whose ends can hold **rights records**: `socket_writev` with a handle (its fourth argument) queues the handle in the peer's end at the position of the first byte
+    /// written with it, and `socket_readv` with [`crate::socket_read_flags::RIGHTS`] returns it. The maker is charged [`crate::limits::SOCKET_RIGHTS_BYTES`] more for each end,
+    /// at creation. A pair made without the flag never holds one (a write that names a handle to it is NOT_SUPPORTED).
+    pub const RIGHTS: u64 = 1;
+    /// Every bit this version defines.
+    pub const ALL: u64 = RIGHTS;
+}
+
 /// `socket_write`'s flags (the fourth argument, IPK2; SYSCALLS.md).
 pub mod socket_write_flags {
     /// All or nothing: a write of at most `limits::PIPE_BUF` bytes is queued whole or answers SHOULD_WAIT and queues nothing; a longer one is INVALID_ARGS.
@@ -2010,20 +2067,64 @@ pub mod socket_write_flags {
     pub const ALL: u64 = ATOMIC;
 }
 
+/// `socket_shutdown`'s `how` (the second argument, SC3, OD467, ABI 41.0; SYSCALLS.md): which half to shut. WRITE or READ or both; 0 or any other bit is INVALID_ARGS.
+pub mod socket_shutdown_how {
+    /// This end writes no more (its peer reads what is queued, then the end of the stream). Needs WRITE.
+    pub const WRITE: u64 = 1;
+    /// The **other** end writes no more (this end reads what is queued, then the end of the stream; the other end's writes fail with BAD_STATE). Needs READ.
+    pub const READ: u64 = 2;
+    /// Both halves.
+    pub const BOTH: u64 = WRITE | READ;
+}
+
+/// `socket_set_capacity`'s flags (the third argument, T406, ABI 41.0; SYSCALLS.md).
+pub mod socket_capacity_flags {
+    /// Set the capacity of the **peer's** inbound queue (the one this end's writes fill), as Linux lets either end of a pipe size it. Needs WRITE on the end, not READ.
+    pub const PEER: u64 = 1;
+    /// Every bit this version defines.
+    pub const ALL: u64 = PEER;
+}
+
 /// `socket_readv`'s flags (the record's `flags`, IPK3; SYSCALLS.md).
 pub mod socket_read_flags {
     /// Copy the bytes without taking them: the end, its counts and its signals are as they were, and a read that runs beside it is not told to wait or to start again.
     pub const PEEK: u64 = 1;
-    /// Every bit this version defines.
-    pub const ALL: u64 = PEEK;
+    // (bit 1, value 2, was UPTO, a read up to a stream position, with the position in the bits from 8 up (D35), until OQ6: retired, never reused)
+    /// Return the **handle of the rights record** whose first byte this read takes, as the call's third result (OQ1, OQ2, OD464, the one-queue plan 2.2; bit 2, value 4): the handle
+    /// (never 0) or 0 when the bytes the read takes begin no record. With PEEK it returns a **duplicate** of the handle and moves nothing (OD466 (2)): the duplicate, or 0 for none, or
+    /// [`PEEK_REFUSED`] when a record's first byte is among the peeked bytes and its handle has no DUPLICATE right (nothing is returned for it: `MSG_CTRUNC`).
+    pub const RIGHTS: u64 = 4;
+    /// A peek with [`RIGHTS`]'s third result when the record whose first byte the peeked bytes include carries a handle with no DUPLICATE right, so no duplicate was made (OQ2). Not a
+    /// handle value: a handle's low 24 bits name its slot plus one, and this has none (no value with them 0 names anything).
+    pub const PEEK_REFUSED: u64 = 1 << 24;
+    /// Every flag bit this version defines.
+    pub const ALL: u64 = PEEK | RIGHTS;
 }
 
 /// `channel_read`'s flags (the sixth argument, IPK3; SYSCALLS.md).
 pub mod channel_read_flags {
     /// Copy the front message's bytes without taking it: nothing is held and no handle moves; the call returns the message's whole size and its handle count.
     pub const PEEK: u64 = 1;
-    /// Every bit this version defines.
-    pub const ALL: u64 = PEEK;
+    // (bit 1, value 2, was PARTIAL, a read of a prefix named by a token (D33, D34), until OQ6: retired, never reused)
+    /// With PEEK: **duplicate the front message's handles into the caller's table** and write their numbers to the handle buffer as a read does, while the message stays queued with
+    /// its own (OQ1, OQ2, OD466 (2): what `MSG_PEEK` of a descriptor needs, and what `unixd` reads the handles parked in its record's channel with; bit 2, value 4). The buffer gets one
+    /// word for each handle of the message, in order: the duplicate, or **0 for a handle without the DUPLICATE right** (skipped: the caller sets `MSG_CTRUNC`). Without PEEK it is INVALID_ARGS.
+    pub const DUP: u64 = 4;
+    /// With PEEK and DUP: look at **the first message no read holds whose serial is at least `from`** instead of the front one (OQ4, OD466 (2): a bundle is a
+    /// channel of messages, and a `MSG_PEEK` of the descriptors in it must see all of them). `from` is in the bits of `a5` from [`SERIAL_SHIFT`] up (serials are taken modulo 2^56, the field's width);
+    /// 0 is the front. The call returns the **serial of the message it looked at** in the bits of `a2` from [`SERIAL_SHIFT`] up (beside its handle count),
+    /// and a caller that walks a queue goes on with that serial plus one: the cursor rises, so no message is seen twice, whatever reads hold, take or put back meanwhile. The message's
+    /// bytes, handle count and duplicates are that message's. An empty queue answers as a plain peek (SHOULD_WAIT, or PEER_CLOSED when the peer is gone); a queue with nothing at or above
+    /// `from` is SHOULD_WAIT **even when the peer is gone**: it is the end of the walk, and the caller must not wait on it. A walk also ends where a refusal answers (BUFFER_TOO_SMALL, BAD_STATE for a call request that carries handles): those return no serial, so the caller cannot go on past that message. Bit 3, value 8.
+    pub const FROM: u64 = 8;
+    /// Every flag bit this version defines (the bits from [`SERIAL_SHIFT`] up are FROM's serial).
+    pub const ALL: u64 = PEEK | DUP | FROM;
+    /// Where the serial starts in `a5` (FROM's `from`) and in a FROM peek's `a2`.
+    pub const SERIAL_SHIFT: u32 = 8;
+    /// The serial's width in bits.
+    pub const SERIAL_BITS: u32 = 56;
+    /// The bits of the serial.
+    pub const SERIAL_MASK: u64 = (1 << SERIAL_BITS) - 1;
 }
 
 /// The record `socket_readv` and `socket_writev` take (IPK3): `version`, `iov`, `iov_count`, `flags` (four words); its `size` argument is [`ARGS_BYTES`].

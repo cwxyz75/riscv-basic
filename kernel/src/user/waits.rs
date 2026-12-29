@@ -64,7 +64,10 @@ fn register_wait_kind(
         debug_assert!(false, "a thread registers only after it is admitted");
         return thread::Registered::Poll;
     };
-    if matches!(kind, ObsKind::Mask(_) | ObsKind::Call(_)) {
+    if matches!(
+        kind,
+        ObsKind::Mask(_) | ObsKind::Count(..) | ObsKind::Call(_)
+    ) {
         // (CALL2: a call's wait is registered by the request's own take and kept until the call ends; the same look: registered, it stays)
         // (OLF5: a wait that goes round after a wake of another kind may still be listed: it stays listed, so no signal can fall between leaving and
         // joining again. The registration is still right: a match, a handle's removal and a destroyed object all unlink it)
@@ -73,7 +76,9 @@ fn register_wait_kind(
             return thread::Registered::Yes;
         }
         // (unlinked: by a match since the look, whose word the registration below would clear? The next look takes it)
-        if matches!(kind, ObsKind::Mask(_)) && objs.view().shared().obs_matched(rec).is_some() {
+        if matches!(kind, ObsKind::Mask(_) | ObsKind::Count(..))
+            && objs.view().shared().obs_matched(rec).is_some()
+        {
             return thread::Registered::Met;
         }
     }
@@ -107,9 +112,28 @@ fn interrupt_vector_of(
     h: u64,
 ) -> Option<ipc::VectorRef> {
     let handles = ksys::Handles::new(cx.ht());
-    ipc::interrupt_kind_of(reg, &handles, Handle(h), abi::rights::Rights::WAIT)
-        .ok()
-        .and_then(|(_, v)| v)
+    settled(cx.ht(), || {
+        ipc::interrupt_kind_of(reg, &handles, Handle(h), abi::rights::Rights::WAIT)
+    })
+    .ok()
+    .and_then(|(_, v)| v)
+}
+
+/// `look`, a look at the caller's table with no lock, made again under its `HT` when it answered BAD_HANDLE: a write that may still be refused takes the handles
+/// it carries out of the table and puts them back (`HandleTable::detach_for_transfer`, `restore_transfer`), holding `HT` from the one to the other, so under `HT`
+/// a handle that is missing is gone. A wait must not end on the other answer: its handle was never lost.
+#[inline(never)]
+fn settled<T>(
+    ht: &klock::htcell::HtCell,
+    look: impl Fn() -> Result<T, Status>,
+) -> Result<T, Status> {
+    match look() {
+        Err(Status::BadHandle) => {
+            let _held = ht.lock();
+            look()
+        }
+        r => r,
+    }
 }
 
 /// `object_wait`'s sleep (a frame of its own: KT13): the signal word that ended the wait, read in the same step that decided it, or `None` when the wait ended any
@@ -119,6 +143,7 @@ fn sleep_on_object(
     cx: &mut super::call::CallCx,
     reg: &kcore::object::Registry<ipc::KObj>,
     (h, mask, deadline): (Handle, u32, u64),
+    min: u64,
 ) -> Result<Option<u32>, ReplyErr> {
     admit_caller(cx)?;
     let me = thread::current();
@@ -135,27 +160,51 @@ fn sleep_on_object(
     // the step is over, and a wait whose condition held must not then report TIMED_OUT before its deadline (SYSCALLS.md: TIMED_OUT only when the deadline
     // arrived first). A mutation that woke the waiter wrote that word into its record (OLF5): it is the answer, with no look at the signal.
     let mut met: Option<u32> = None;
-    thread::wait_prepared(
-        || {
-            met = rec.and_then(|r| shared.obs_matched(r));
-            if met.is_some() {
-                return true;
-            }
-            if aspace.killed().is_some() || interrupted_now() {
-                return true;
-            }
-            match ipc::signals_of(reg, &handles, h) {
-                Ok(s) if s & mask != 0 => {
-                    met = Some(s);
-                    true
+    loop {
+        // (the handle did not resolve at the look: it is gone, **or** a sibling's write has it out of the table and may yet put it back)
+        let mut lost = false;
+        thread::wait_prepared(
+            || {
+                met = rec.and_then(|r| shared.obs_matched(r));
+                if met.is_some() {
+                    return true;
                 }
-                Ok(_) => false,
-                Err(_) => true,
-            }
-        },
-        || register_wait_kind(&mut objs, &handles, me, h, ObsKind::Mask(mask)),
-        deadline,
-    );
+                if aspace.killed().is_some() || interrupted_now() {
+                    return true;
+                }
+                match ipc::signals_of_min(reg, &handles, h, min) {
+                    Ok(s) if s & mask != 0 => {
+                        met = Some(s);
+                        true
+                    }
+                    Ok(_) => false,
+                    Err(_) => {
+                        lost = true;
+                        true
+                    }
+                }
+            },
+            || {
+                let kind = if min == 0 {
+                    ObsKind::Mask(mask)
+                } else {
+                    ObsKind::Count(mask, min)
+                };
+                register_wait_kind(&mut objs, &handles, me, h, kind)
+            },
+            deadline,
+        );
+        // (still there once no transfer is in progress: the wait goes on, its registration kept, so that no signal falls between)
+        if !lost
+            || thread::now_ns() >= deadline
+            || settled(caller.handles, || {
+                ipc::signals_of_min(reg, &handles, h, min)
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
     forget_wait(&mut objs, me);
     // (off every list now: a match that came at all, the deadline passing or a kill notwithstanding, has written its word, and it decides)
     if let Some(word) = rec.and_then(|r| shared.obs_take_matched(r)) {
@@ -183,8 +232,33 @@ pub(super) fn object_wait(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
     // (IOMMU-SPEC 8.5: the first wait on a vector moves it to this hart, with no lock held. Only for an interrupt object, and only while some vector is unplaced:
     // the request is one look at the object and a compare-and-swap, and every other wait would pay it, OSP4 part 3)
     first_wait_gate(cx, reg, a[0]);
-    let w = wait_checked(cx, a)?;
+    let w = wait_checked(cx, a, false)?;
     wait_checked_object(cx, reg, &w)
+}
+
+/// `object_wait_bytes(handle, mask, deadline, bytes)` (D32) with no `OBJ0`: `object_wait` of a stream socket end whose READABLE is the wait's own count of queued bytes. The
+/// checks of `object_wait`, then the count and that the object is a socket end (WRONG_TYPE); the wait is the same protocol, registered as `ObsKind::Count`.
+pub(super) fn object_wait_bytes(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    let reg = super::registry().ok_or((Status::BadState, None, None))?;
+    let w = wait_checked(cx, a, true)?;
+    wait_count_kind(cx, reg, w.handle)?;
+    wait_checked_object(cx, reg, &w)
+}
+
+/// The object `h` names is a stream socket end (a frame of its own: KT13).
+#[inline(never)]
+fn wait_count_kind(
+    cx: &super::call::CallCx,
+    reg: &kcore::object::Registry<ipc::KObj>,
+    h: Handle,
+) -> Result<(), ReplyErr> {
+    let obj = settled(cx.ht(), || {
+        let handles = ksys::Handles::new(cx.ht());
+        ipc::resolve(reg, &handles, h, None, abi::rights::Rights::NONE).map(|r| r.id)
+    })
+    .map_err(|e| (e, None, None))?;
+    ipc::wait_count_check(reg.with_obj(obj, |o| matches!(o, ipc::KObj::Socket(_))))
+        .map_err(|e| (e, None, None))
 }
 
 /// `object_wait` once its arguments are checked: the sleep, then what it came to (a frame of its own: KT13).
@@ -196,19 +270,30 @@ fn wait_checked_object(
 ) -> Reply {
     let (h, mask, deadline) = (w.handle, w.mask, w.deadline);
     if deadline != 0 {
-        if let Some(s) = sleep_on_object(cx, reg, (h, mask, deadline))? {
+        if let Some(s) = sleep_on_object(cx, reg, (h, mask, deadline), w.min)? {
             return wait_report(Ok(s), w);
         }
     }
     // The handle may have gone while we slept: BAD_HANDLE, not a wait that quietly times out.
-    wait_report(signals_now(cx, reg, h), w)
+    wait_report(signals_now(cx, reg, h, w.min), w)
 }
 
 /// `ksys::object_wait_check` over the caller's table (a frame of its own: KT13).
 #[inline(never)]
-fn wait_checked(cx: &super::call::CallCx, a: [u64; 6]) -> Result<ksys::ObjectWait, ReplyErr> {
-    let handles = ksys::Handles::new(cx.ht());
-    ksys::object_wait_check(&handles, a).map_err(|e| (e, None, None))
+fn wait_checked(
+    cx: &super::call::CallCx,
+    a: [u64; 6],
+    bytes: bool,
+) -> Result<ksys::ObjectWait, ReplyErr> {
+    settled(cx.ht(), || {
+        let handles = ksys::Handles::new(cx.ht());
+        if bytes {
+            ksys::object_wait_bytes_check(&handles, a)
+        } else {
+            ksys::object_wait_check(&handles, a)
+        }
+    })
+    .map_err(|e| (e, None, None))
 }
 
 /// The signals of `h` in the caller's table, with no lock (a frame of its own: KT13).
@@ -217,8 +302,11 @@ fn signals_now(
     cx: &super::call::CallCx,
     reg: &kcore::object::Registry<ipc::KObj>,
     h: Handle,
+    min: u64,
 ) -> Result<u32, Status> {
-    ipc::signals_of(reg, &ksys::Handles::new(cx.ht()), h)
+    settled(cx.ht(), || {
+        ipc::signals_of_min(reg, &ksys::Handles::new(cx.ht()), h, min)
+    })
 }
 
 /// `ksys::object_wait_report` over this thread's interrupt flag (a frame of its own: KT13).
@@ -892,16 +980,18 @@ fn port_of(
     reg: &kcore::object::Registry<ipc::KObj>,
     h: Handle,
 ) -> Option<kcore::object::ObjId> {
-    let handles = ksys::Handles::new(cx.ht());
-    ipc::resolve(
-        reg,
-        &handles,
-        h,
-        Some(abi::info::kind::PORT),
-        abi::rights::Rights::WAIT,
-    )
+    settled(cx.ht(), || {
+        let handles = ksys::Handles::new(cx.ht());
+        ipc::resolve(
+            reg,
+            &handles,
+            h,
+            Some(abi::info::kind::PORT),
+            abi::rights::Rights::WAIT,
+        )
+        .map(|r| r.id)
+    })
     .ok()
-    .map(|r| r.id)
 }
 
 /// One sleep of `port_wait_many` on port `h`, until the port wakes it, the thread is killed or interrupted, or the deadline. Whether the port woke it
@@ -1071,9 +1161,30 @@ pub(super) fn port_wait_many(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply
     ksys::port_wait_many_report(got, deadline, take_interrupt)
 }
 
-/// One poll of the port over the caller's table (no `HT`: the records are written holding none, OSP4 part 3) and space.
+/// One poll of the port over the caller's table (no `HT`: the records are written holding none, OSP4 part 3) and space, made again when its BAD_HANDLE was
+/// a sibling's write that had the handle out for a moment (`settled`; a poll that says BAD_HANDLE took nothing).
 #[inline(never)]
 fn port_poll_free(
+    cx: &mut super::call::CallCx,
+    h: Handle,
+    shape: (u64, usize, usize),
+) -> Result<usize, ReplyErr> {
+    loop {
+        let r = port_poll_once(cx, h, shape);
+        let put_back = matches!(r, Err((Status::BadHandle, ..)))
+            && settled(cx.ht(), || {
+                ipc::resolve_entry(&ksys::Handles::new(cx.ht()), h, abi::rights::Rights::WAIT)
+            })
+            .is_ok();
+        if !put_back {
+            return r;
+        }
+    }
+}
+
+/// [`port_poll_free`]'s poll (a frame of its own: KT13).
+#[inline(never)]
+fn port_poll_once(
     cx: &mut super::call::CallCx,
     h: Handle,
     (buf, cap, rec): (u64, usize, usize),

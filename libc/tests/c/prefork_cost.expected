@@ -1,0 +1,18 @@
+ok: a connection over the loopback
+ok: a pair of AF_UNIX streams
+ok: a pipe to hold a child
+ok: receives that find their byte
+ok: a receive on a socket another process holds makes no more system calls than on one only this process holds
+ok: receives of 4 bytes that find them
+ok: a receive of 4 bytes on a socket another process holds makes no more system calls than on one only this process holds
+ok: AF_UNIX receives that find their bytes
+ok: an AF_UNIX receive on a stream another process holds makes no more system calls than on one only this process holds
+ok: a receive of 4 bytes that finds them costs at most one more system call than one of 1 byte (the probe of its count)
+ok: a MSG_DONTWAIT receive of 4 bytes that finds them costs what one of 1 byte does (AF_UNIX and TCP): it asks nothing of the kernel before it reads
+ok: sends that find room
+ok: a send on a socket another process holds makes no more system calls
+ok: a connected datagram socket
+ok: address-less sends
+ok: an address-less send on a socket another process holds asks the stack no question
+ok: the children ended
+done

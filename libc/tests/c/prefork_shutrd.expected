@@ -1,0 +1,8 @@
+ok: a connection over the loopback
+ok: a pipe to say the parent is about to block
+ok: the child is told to go
+ok: a receive blocked in this process ends with 0 when a child shuts the read half
+ok: the child's shutdown succeeded
+ok: and the next receive finds the end at once
+ok: and so does one that must not wait, not EAGAIN
+done

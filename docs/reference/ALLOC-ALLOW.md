@@ -118,4 +118,5 @@ the word `or_abort` in its files (comments and strings left out). A daemon's cou
 | registryd | 0 |
 | rngd | 0 |
 | sessiond | 0 |
+| unixd | 0 |
 | volmgr | 2 |

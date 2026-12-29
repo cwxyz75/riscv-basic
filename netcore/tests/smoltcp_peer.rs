@@ -205,7 +205,6 @@ fn exchange(total: u64, faults: Faults, seed: u64, core_connects: bool) -> Outco
         None
     } else {
         let l = r.core.tcp_listen_with(None, PORT, 16, cfg).unwrap();
-        r.core.tcp_post_accept(l, 1, cfg).unwrap();
         Some(l)
     };
     let cid = if core_connects {
@@ -271,8 +270,11 @@ fn exchange(total: u64, faults: Faults, seed: u64, core_connects: bool) -> Outco
                 progress = true;
             }
             for ev in r.core.take_tcp_events() {
-                if let TcpEvent::Accepted { conn, .. } = ev {
-                    cid = Some(conn);
+                // (the application takes each connection as it is queued)
+                if let TcpEvent::Queued { listener } = ev {
+                    if let Some((conn, _, _)) = r.core.tcp_accept(listener, &cfg) {
+                        cid = Some(conn);
+                    }
                 }
             }
             // smoltcp runs

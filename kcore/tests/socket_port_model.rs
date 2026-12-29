@@ -277,9 +277,14 @@ fn port_unbind_destroyed_objects_and_errors() {
         "empty mask"
     );
     assert_eq!(
-        port_bind(&mut reg.cx(), &t, port, e, 1 << 14, 1),
+        port_bind(&mut reg.cx(), &t, port, e, 1 << 16, 1),
         Err(Status::InvalidArgs),
         "not a signal"
+    );
+    assert_eq!(
+        port_bind(&mut reg.cx(), &t, port, e, 1 << 14, 1),
+        Err(Status::InvalidArgs),
+        "bit 14 (PREFIX_FREE until OQ6) is retired"
     );
     assert_eq!(
         port_bind(&mut reg.cx(), &t, port, port, signals::READABLE, 1),
@@ -446,13 +451,13 @@ fn oneshot_bindings_deliver_once_until_rearmed() {
             .0,
         1
     );
-    // errors: unknown key, unknown flag bits (4: ONESHOT and EDGE are 1 and 2)
+    // errors: unknown key, unknown flag bits (16: ONESHOT, EDGE, BYTES and CAPPED are 1, 2, 4 and 8)
     assert_eq!(
         port_rearm_in(&mut reg.cx(), &t, port, 77, &mut jobs),
         Err(Status::InvalidArgs)
     );
     assert_eq!(
-        port_bind_flags_in(&mut reg.cx(), &t, port, e, u64::from(m), 3, 4, &mut jobs),
+        port_bind_flags_in(&mut reg.cx(), &t, port, e, u64::from(m), 3, 16, &mut jobs),
         Err(Status::InvalidArgs)
     );
 }
@@ -600,7 +605,7 @@ fn socket_pages_are_kernel_bytes_of_the_maker_and_go_back() {
 fn an_end_destroyed_with_many_pages_credits_them_all() {
     const COST: u64 = abi::limits::SOCKET_PAGE_COST;
     let (mut w, a, b) = room::world(600);
-    kcore::ipc::socket_set_capacity(&mut w.reg.cx(), &w.t, b, 4 << 20).unwrap();
+    kcore::ipc::socket_set_capacity(&mut w.reg.cx(), &w.t, b, 4 << 20, 0).unwrap();
     let before = w.kernel();
     let mut put = 0usize;
     for _ in 0..300 {
@@ -623,9 +628,9 @@ fn half_close_ends_the_stream_one_way_only() {
     let (mut reg, mut t) = world();
     let (a, b) = socket_create(&mut reg.cx(), &mut t).unwrap();
     assert_eq!(socket_write(&mut reg.cx(), &t, a, b"req"), Ok(3));
-    socket_shutdown(&mut reg.cx(), &t, a).unwrap();
-    socket_shutdown(&mut reg.cx(), &t, a).unwrap(); // idempotent
-                                                    // the peer sees WRITE_CLOSED (not PEER_CLOSED), drains the data, then end of stream
+    socket_shutdown(&mut reg.cx(), &t, a, abi::socket_shutdown_how::WRITE).unwrap();
+    socket_shutdown(&mut reg.cx(), &t, a, abi::socket_shutdown_how::WRITE).unwrap(); // idempotent
+                                                                                     // the peer sees WRITE_CLOSED (not PEER_CLOSED), drains the data, then end of stream
     let s = signals_of(&reg.reg, &t, b).unwrap();
     assert_eq!(s & signals::WRITE_CLOSED, signals::WRITE_CLOSED);
     assert_eq!(s & signals::PEER_CLOSED, 0);
@@ -656,7 +661,7 @@ fn half_close_ends_the_stream_one_way_only() {
     // rights and types
     let ro = weaker(&mut reg.cx(), &mut t, b, Rights::READ);
     assert_eq!(
-        socket_shutdown(&mut reg.cx(), &t, ro),
+        socket_shutdown(&mut reg.cx(), &t, ro, abi::socket_shutdown_how::WRITE),
         Err(Status::AccessDenied)
     );
 }
@@ -939,4 +944,100 @@ fn an_edge_binding_reports_the_raise_once_and_a_close_replaces_writable() {
     w.t.close(&mut w.reg.cx(), b).unwrap();
     assert!(port_poll(&mut w.reg.cx(), &w.t, port).unwrap().is_some());
     assert_eq!(w.write(a, 1), Err(Status::PeerClosed));
+}
+
+/// T409: a queue is filled to its capacity whatever the sizes of the writes that fill it. The capacity is counted in pages, and a write that began in the tail
+/// page and went on into new pages used to leave the first of them with the bytes the tail had taken as a dead head (`start`), so a stream of writes of 1,460,
+/// 5,000 or 10,000 bytes (what a network stack delivers) held only 62 to 82 percent of the capacity and WRITABLE stayed low with room in bytes. A queue that one
+/// writer fills holds every byte of its pages but those of a read's partial page.
+#[test]
+fn a_queue_filled_by_writes_of_any_size_holds_its_whole_capacity() {
+    const CAP: u64 = 400_000;
+    for size in [
+        1usize, 100, 255, 257, 1460, 4095, 4096, 4097, 5000, 8191, 10_000, 16_384, 16_385, 40_000,
+        65_536,
+    ] {
+        let (mut w, a, b) = room::world(200);
+        kcore::ipc::socket_set_capacity(&mut w.reg.cx(), &w.t, b, CAP, 0).unwrap();
+        let cap = (CAP as usize).div_ceil(4096) * 4096;
+        let mut held = 0usize;
+        let mut stuck = 0;
+        while stuck < 3 {
+            match w.write(a, size) {
+                Ok(n) => {
+                    held += n;
+                    stuck = 0;
+                }
+                Err(Status::ShouldWait) => stuck += 1,
+                Err(e) => panic!("size {size}: {e:?} after {held}"),
+            }
+        }
+        assert_eq!(
+            held, cap,
+            "writes of {size} bytes fill the queue to its capacity ({cap}), not to {held}"
+        );
+        assert!(!w.writable(a), "size {size}: full, so not writable");
+        // and a read of all of it brings the room back
+        let mut got = 0;
+        while let Ok(v) = w.read(b, 65_536) {
+            got += v.len();
+        }
+        assert_eq!(got, cap);
+        assert!(w.writable(a), "size {size}: emptied, so writable");
+    }
+}
+
+/// T409: writes staged for the tail the writer last saw, reads that change the tail under it (whole pages, a page's front, the end of the queue) and a second writer that
+/// makes that sight stale lose and repeat no byte, in any order of sizes: a model queue of bytes says what every read returns, and what every write is told it took.
+#[test]
+fn writes_staged_for_a_tail_that_moved_keep_every_byte_in_order() {
+    for seed in 0..SEEDS {
+        let mut rng = Rng::new(seed + 17);
+        let (mut w, a, b) = room::world(300);
+        let cap = [4096u64, 20_000, 70_000, 400_000][rng.below(4) as usize];
+        kcore::ipc::socket_set_capacity(&mut w.reg.cx(), &w.t, b, cap, 0).unwrap();
+        // (a second handle to the writing end: its writes make the first's sight of the tail stale)
+        let a2 = {
+            let e = w.t.get(a).unwrap();
+            w.t.insert(&mut w.reg.cx(), e.obj, Rights::SOCKET).unwrap()
+        };
+        let mut model: VecDeque<u8> = VecDeque::new();
+        let mut next = 0u8;
+        for _ in 0..STEPS {
+            if rng.chance(60) {
+                let n = [
+                    1usize, 7, 255, 256, 257, 1460, 4095, 4096, 4097, 9000, 16_384, 33_000,
+                ][rng.below(12) as usize];
+                let data: Vec<u8> = (0..n).map(|i| next.wrapping_add(i as u8)).collect();
+                let h = if rng.chance(25) { a2 } else { a };
+                match socket_write_in(&mut w.reg.cx(), &w.t, h, &data, 0, &mut w.jobs) {
+                    Ok(k) => {
+                        assert!(k >= 1 && k <= n, "seed {seed}: took {k} of {n}");
+                        model.extend(&data[..k]);
+                        next = next.wrapping_add(k as u8);
+                    }
+                    Err(Status::ShouldWait) => {}
+                    Err(e) => panic!("seed {seed}: write {e:?}"),
+                }
+            } else {
+                let n = [1usize, 100, 4096, 5000, 20_000, 65_536][rng.below(6) as usize];
+                match w.read(b, n) {
+                    Ok(got) => {
+                        assert!(!got.is_empty() && got.len() <= n);
+                        let want: Vec<u8> = model.drain(..got.len()).collect();
+                        assert_eq!(got, want, "seed {seed}: the bytes of a read");
+                    }
+                    Err(Status::ShouldWait) => {
+                        assert!(model.is_empty(), "seed {seed}: nothing to read")
+                    }
+                    Err(e) => panic!("seed {seed}: read {e:?}"),
+                }
+            }
+        }
+        while let Ok(got) = w.read(b, 65_536) {
+            let want: Vec<u8> = model.drain(..got.len()).collect();
+            assert_eq!(got, want, "seed {seed}: the rest");
+        }
+        assert!(model.is_empty(), "seed {seed}: every byte came out");
+    }
 }

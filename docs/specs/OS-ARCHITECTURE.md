@@ -858,3 +858,9 @@ It changes sections 9 and 14.
 3. **Signals (section 9).** The row of the amendment of 2026-11-18, "The kernel provides exception channels, thread suspend and thread state; signals are composed from them in user space", stands. The suspend it names includes the suspend that stops a thread only at its return to user code (KERNEL-V1-SPEC 3.6, as amended today; OD432).
 
 4. **The console server (section 14).** "Ctrl-C simply terminates the foreground job; real signal semantics later." is replaced: Ctrl-C, Ctrl-\\ and Ctrl-Z send SIGINT, SIGQUIT and SIGTSTP to the terminal's foreground process group, and Ctrl-] always ends it (OD436).
+
+## Amendment 2026-12-26: a program that is given a socket needs no network name to use it (OD398, OD434) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("Please update all those 'stale-specs' problems"). It makes the text say what the code does after the `ipc-kernel` and `sockets` epics; it changes no behaviour. The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It makes the section on the network (the bullet "**Shape:**") agree with the amendment of USER-VIEW-SPEC of 2026-12-20 (second), item 3, which the owner approved with the drafts of that day. "A process without [the handle to the stack's socket service] cannot name the network at all" stays true of *making* a socket. A program that **receives** a network socket, by inheritance across `fork` or `exec` or passed with `SCM_RIGHTS`, can use that socket; it cannot make a new one, and `socket()` fails with `EACCES`.

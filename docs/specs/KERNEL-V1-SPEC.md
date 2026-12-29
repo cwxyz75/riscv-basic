@@ -1349,3 +1349,29 @@ amendment of 2026-12-02 stays for other pagers", and in item 5, "made with the f
 2. Whether the writer pays stays the pager's choice, with a flag.
 3. **No handle to a pager's VMO can be sent in a message:** the one `pager_create_vmo` returns has no TRANSFER, and a duplicate cannot add it. So no `vmo_` call on a VMO that arrived in a message, and no touch of
    a mapping of it, waits for another program to act. A File, a stream and a read request may.
+
+## Amendment 2026-12-26: a socket made for it carries handles in its stream; a peek can duplicate a message's handles (OD464, OD466) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("You may change the specs as you've described", on the one-queue plan whose amendment text is in `docs/records/onequeue-plan-2026-12-26.md`). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It adds to sections 3.6 and 4.7 and to item 5 of the amendment of 2026-12-20 (third).
+
+1. `socket_create(job, flags)`: with the flag RIGHTS both ends can hold **rights records**. The maker is charged for each end's room for them when the pair is made. A pair made without the flag never holds one, and a write that names a handle to it is NOT_SUPPORTED.
+2. `socket_writev(socket, args, size, rights)`: with a handle, the call queues at least one byte and a record of the handle at that byte's position, or nothing. The handle needs TRANSFER and leaves the caller's table only if the call succeeds. An end holds at most 64 records; past that the write is SHOULD_WAIT and WRITABLE is low until one is read.
+3. `socket_readv` with the flag RIGHTS returns the handle of the record whose first byte the read takes. Every read of such an end ends at the last byte written with the record it takes, so a read takes at most one. A read without the flag closes the handle. **A peek with RIGHTS moves none and returns a duplicate of the record's handle** (it needs DUPLICATE on it).
+4. A record's handle is taken only after the copy to the caller succeeded. A destroyed end's records are closed with it.
+5. **`channel_read` with PEEK and the flag DUP** duplicates each handle of the front message into the caller's table and leaves the message queued; a handle without DUPLICATE is skipped and the call says so. The prefix read (PARTIAL, its token, the level PREFIX_FREE) and `socket_readv`'s UPTO, which the epic added during its build, are not part of the contract: they are removed before the epic merges.
+6. **The collector** follows a socket end's records as it follows a channel's messages. A socket queued in itself is freed.
+7. **In the syscall table:** `socket_create` gains flags, `socket_writev` a fourth argument, `socket_readv` a third result. The ABI major is raised once for the epic.
+8. **Invariants.** A record is delivered once, with its first byte, never before it. A record in a queue is an in-flight reference.
+
+## Amendment 2026-12-26 (second): a socket end can shut its read side (SC3, OD467) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("yes", accepting the recommendations of the split-conduits audit, `docs/records/split-conduits-audit-2026-12-26.md`, including TCP `SHUT_RD` discarding what arrives and the change to the frozen kernel spec under the epic's one ABI bump). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It adds to sections 3.6 and 4.7.
+
+1. `socket_shutdown(socket, how)`: `how` is WRITE (this end writes no more, as before), READ (the other end writes no more), or both. READ needs READ; WRITE needs WRITE. Each is irreversible and idempotent.
+2. After READ, this end reads what is queued and then end of stream; the other end's writes are refused as after its own shutdown.
+3. An end whose write side is shut, by either call, shows a signal for it to every holder.
+4. The change and the pair's settle are one take of the pair's locks (K1-ORDER).

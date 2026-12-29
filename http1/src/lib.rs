@@ -429,30 +429,14 @@ impl Deadlines {
     }
 }
 
-/// Where a refused accept leaves a server (NLIM3): it stops asking, and waits for the one event that says asking may succeed. A refusal the
-/// stack made for want of its own memory (`Stack`) is followed by a `ROOM` notice on the listener when memory is back, so the listener is
-/// watched while paused; a refusal that is the server's own (`Local`: its handles or heap) clears only when one of its connections ends,
-/// and the listener is **not** watched (it would be readable at once for what is already on it, and the server would spin). With nothing
-/// running and a `Local` refusal there is no event to wait for, and the server ends rather than wait for ever.
+/// Where a refused accept leaves a server (NLIM3, SKT2): it stops asking, and the stack has no event to say that asking may succeed (a shortage is a plain
+/// failure, and nothing waits for room: OD451). It asks again at the next event of its own: one of its connections ends (which gives back what a refusal for
+/// its handles or heap may have been waiting on), or a connection arrives at the listener (an edge of the stack's bit: the new client is what the server is for,
+/// and the shortage may have passed). While paused the listener's bit is watched by edge and not by level: it is up for the connection that was refused, and a
+/// level watch would wake the server at once, for nothing. With nothing running the server waits on the listener alone: it does not end, and it does not poll.
 #[derive(Default)]
 pub struct AcceptPause {
-    paused: Option<Refusal>,
-}
-
-/// What a server does after a refusal.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Verdict {
-    /// Keep running: wait on the port (the listener's notice, the connections' events, the next deadline).
-    Wait,
-    /// No event can come: end with a failure.
-    Fail,
-}
-
-/// Who refused.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum Refusal {
-    Stack,
-    Local,
+    paused: bool,
 }
 
 impl AcceptPause {
@@ -462,33 +446,26 @@ impl AcceptPause {
 
     /// May the server ask for a connection now?
     pub fn may_accept(&self) -> bool {
-        self.paused.is_none()
+        !self.paused
     }
 
-    /// Should the listener's channel be watched: yes unless the server is paused for its own refusal.
+    /// Should the listener's bit be watched by level (yes) or by edge (while paused for a refusal)?
     pub fn watch_listener(&self) -> bool {
-        self.paused != Some(Refusal::Local)
+        !self.paused
     }
 
-    pub fn refused(&mut self, who: Refusal, running: usize) -> Verdict {
-        self.paused = Some(who);
-        if who == Refusal::Local && running == 0 {
-            Verdict::Fail
-        } else {
-            Verdict::Wait
-        }
+    /// An accept was refused.
+    pub fn refused(&mut self) {
+        self.paused = true;
     }
 
     /// A connection ended: what it held is free.
     pub fn connection_ended(&mut self) {
-        self.paused = None;
+        self.paused = false;
     }
 
-    /// The listener's channel became readable: if the stack's refusal was the cause, its notice that memory is back may be on it. (Our
-    /// own refusal is not cleared by it.)
-    pub fn listener_readable(&mut self) {
-        if self.paused == Some(Refusal::Stack) {
-            self.paused = None;
-        }
+    /// A connection arrived at the listener while the server was paused: ask again.
+    pub fn arrival(&mut self) {
+        self.paused = false;
     }
 }

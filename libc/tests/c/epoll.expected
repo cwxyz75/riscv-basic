@@ -192,6 +192,7 @@ ok: edge: the peer drained it: room again is told
 ok: edge: the peer shut down writing
 ok: edge: a connect to a closed port
 ok: edge: refused
+ok: edge: a poll that asks for more, after the refusal, is told at once
 ok: edge: added after the refusal: told once
 ok: edge: a UDP socket
 ok: edge: a datagram, told once

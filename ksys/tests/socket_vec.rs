@@ -250,6 +250,25 @@ fn a_bad_buffer_in_the_vector_moves_nothing() {
     assert_eq!(w.ok(nr::SOCKET_READV, a).0, Some(300));
 }
 
+/// OQ6: the bit that was UPTO (value 2) and the bits above 7 that carried its position mean nothing now: INVALID_ARGS, before anything is looked at (the retired bits are never reused).
+#[test]
+fn the_retired_read_flags_are_refused() {
+    let mut w = world();
+    let (x, y) = w.pair(nr::SOCKET_CREATE);
+    w.poke(BASE, &pattern(10, 3));
+    w.ok(nr::SOCKET_WRITE, [x, BASE, 10, 0, 0, 0]);
+    let dst = BASE + 0x2000;
+    for flags in [2u64, 2 | (5 << 8), 5 << 8, 1 << 63] {
+        let a = vec_args(&mut w, y, flags, &[(dst, 10)]);
+        assert_eq!(
+            w.err(nr::SOCKET_READV, a),
+            Status::InvalidArgs,
+            "{flags:#x}"
+        );
+    }
+    assert_eq!(socket_info(&mut w, y).read, 0, "nothing was taken");
+}
+
 #[test]
 fn a_socket_peek_copies_without_taking() {
     let mut w = world();
@@ -294,7 +313,7 @@ fn a_socket_peek_copies_without_taking() {
     // a peek larger than a read takes: what is queued
     let a = vec_args(&mut w, y, peek, &[(BASE + 0x2000, 20000)]);
     assert_eq!(w.ok(nr::SOCKET_READV, a).0, Some(9000 - 5003));
-    w.ok(nr::SOCKET_SHUTDOWN, [x, 0, 0, 0, 0, 0]);
+    w.ok(nr::SOCKET_SHUTDOWN, [x, 1, 0, 0, 0, 0]);
     assert_eq!(
         socket_info(&mut w, y).shutdown,
         abi::info::socket_shutdown::READ
@@ -405,6 +424,7 @@ fn the_socket_topic_counts_every_byte() {
             queued: 0,
             capacity: abi::limits::SOCKET_CAPACITY_DEFAULT as u64,
             peer_room: abi::limits::SOCKET_CAPACITY_DEFAULT as u64,
+            watermark: 1,
             ..Default::default()
         }
     );

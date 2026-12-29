@@ -227,11 +227,24 @@ static void selects(void) {
 static void popens(void) {
     FILE *f[POPENS];
     int opened = 0;
-    for (; opened < POPENS; opened++) {
-        char cmd[32];
-        snprintf(cmd, sizeof cmd, "exit %d", opened);
-        f[opened] = popen(cmd, "r");
-        if (f[opened] == NULL) break;
+    /* (each popen starts a shell program, which is most of this program's time: on the CI runner 200 take 60 to 90 seconds, and the shell test's wait for
+       the next line is 90 seconds. A line after every 50 shows progress, so that a slow runner and a hang are told apart, and the wait is for 50) */
+    static const char *const stages[POPENS / 50] = {
+        "the first 50 popen streams are open",
+        "100 popen streams are open at once",
+        "150 popen streams are open at once",
+        "200 popen streams are open at once",
+    };
+    for (int stage = 0; stage < POPENS / 50; stage++) {
+        int from = opened;
+        for (; opened < from + 50; opened++) {
+            char cmd[32];
+            snprintf(cmd, sizeof cmd, "exit %d", opened);
+            f[opened] = popen(cmd, "r");
+            if (f[opened] == NULL) break;
+        }
+        CHECK(opened == from + 50, stages[stage]);
+        if (opened != from + 50) break;
     }
     int ok = opened == POPENS;
     for (int i = opened - 1; i >= 0; i--) ok &= pclose(f[i]) == i << 8;

@@ -9,7 +9,7 @@
 //! BAR with the virtio structures; their layout is the second argument, `proto::devmgr::encode_claim_arg`), `DeviceDomain` (the
 //! device's domain with IO_MAP and IO_UNMAP only), `NetRxDma` (DMA, READ, WRITE), `NetTxDma` (DMA and READ, **no WRITE**),
 //! `NetQueueDma` (DMA, READ, WRITE, MAP), the interrupts `DeviceIrqConfig`, `DeviceIrqQueue(0)` (receive) and `DeviceIrqQueue(1)`
-//! (transmit), `NetRing`, the two doorbell events and the control channel `NetCtl`. It holds no physical address, no control right
+//! (transmit), `NetRing` and the control channel `NetCtl` (whose user bit 0 is the doorbell both ways). It holds no physical address, no control right
 //! on its domain, no MSI-X table and no configuration space.
 //!
 //! **The driver maps** (IOMMU-SPEC 4.1, 9): every time it starts it maps the three DMA VMOs into its device's domain itself, the
@@ -182,8 +182,7 @@ struct Drv {
     /// The transmit pool's I/O address (read-only for the device).
     tx_io: u64,
     irqs: [u64; 3],
-    ev_stack: u64,
-    ev_me: u64,
+    /// The control channel; its user bit 0 is the doorbell both ways.
     ctl: u64,
     port: u64,
     generation: u64,
@@ -431,7 +430,7 @@ impl Drv {
             self.kick(0);
         }
         if published && must_signal(&self.shm, ctl::NET_WAITING) {
-            let _ = sys::object_signal(self.ev_stack, 0, 1 << 24);
+            let _ = sys::object_signal_peer(self.ctl, 0, 1 << 24);
             self.shm.count(stat::DOORBELLS_SENT);
         } else if published {
             self.shm.count(stat::DOORBELLS_SUPPRESSED);
@@ -476,9 +475,8 @@ impl Drv {
         ring::withdraw(&self.shm, ctl::DRV_WAITING);
         match r.status() {
             Some(Sys::Ok) => match r.a1 as u64 {
-                1 => {
-                    let _ = sys::object_signal(self.ev_me, 1 << 24 | 1 << 25, 0);
-                }
+                // (the doorbell: an edge, nothing to lower; the work loop reads the rings next)
+                1 => {}
                 // a vector fired: acknowledge it (an MSI-X vector needs nothing quietened on the device); the work loop reads the
                 // used rings next. The configuration change asks for nothing: the link is reported up from the start.
                 k @ 4..=6 => {
@@ -640,8 +638,6 @@ pub fn app_main() -> i32 {
         Some(irq_rx),
         Some(irq_tx),
         Some(ring),
-        Some(ev_stack),
-        Some(ev_me),
         Some(ctl_ch),
     ) = (
         h(Role::NetMmio),
@@ -653,8 +649,6 @@ pub fn app_main() -> i32 {
         h(Role::DeviceIrqQueue(0)),
         h(Role::DeviceIrqQueue(1)),
         h(Role::NetRing),
-        h(Role::NetEventToStack),
-        h(Role::NetEventToDriver),
         h(Role::NetCtl),
     )
     else {
@@ -710,7 +704,7 @@ pub fn app_main() -> i32 {
         &io,
         shm,
         [irq_config, irq_rx, irq_tx],
-        (ev_stack, ev_me, ctl_ch),
+        ctl_ch,
     );
     // a clean exit (IOMMU-SPEC 10.1 step 1): the device stopped, then the buffers out of the domain
     let mut t = transport(&claim);
@@ -745,7 +739,7 @@ fn run(
     io: &Mapped,
     shm: Shm,
     irqs: [u64; 3],
-    (ev_stack, ev_me, ctl_ch): (u64, u64, u64),
+    ctl_ch: u64,
 ) -> i32 {
     let (mac, qsize) = match device_init(&mut t, claim, io.q) {
         Ok(m) => m,
@@ -770,18 +764,24 @@ fn run(
         return 5;
     }
     let port = p.a1 as u64;
-    let _ = sys::port_bind(port, ev_me, 1 << 24, 1);
+    // (the stack's doorbell is user bit 0 of the control channel: an edge, bound before the first flag is raised)
+    // (one EDGE binding for the doorbell bits 0 and 1 and the stack's death, NET-SPEC 5.5; the READABLE binding below is for the messages)
+    let _ = sys::port_bind_flags(
+        port,
+        ctl_ch,
+        1 << 24 | 1 << 25 | signals::PEER_CLOSED,
+        1,
+        rt::abi::port_flags::EDGE,
+    );
     for (k, &i) in irqs.iter().enumerate() {
         let _ = sys::port_bind(port, i, signals::INTERRUPT, 4 + k as u64);
     }
-    let _ = sys::port_bind(port, ctl_ch, signals::READABLE | signals::PEER_CLOSED, 3);
+    let _ = sys::port_bind(port, ctl_ch, signals::READABLE, 3);
     let mut d = Drv {
         shm,
         t,
         tx_io: io.tx,
         irqs,
-        ev_stack,
-        ev_me,
         ctl: ctl_ch,
         port,
         generation,

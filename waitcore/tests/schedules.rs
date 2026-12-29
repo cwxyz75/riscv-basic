@@ -112,6 +112,10 @@ impl Env for Sim {
         Bound::Ok
     }
 
+    fn bind_bytes(&self, key: u64, object: u64, mask: u32, _need: u64) -> Bound {
+        self.bind(key, object, mask)
+    }
+
     // (the one edge binding the library makes is a child's stop, which this child never does)
     fn bind_edge(&self, key: u64, object: u64, mask: u32) -> Bound {
         self.bind(key, object, mask)

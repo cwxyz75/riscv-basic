@@ -67,6 +67,7 @@ fn world() -> Arc<Mutex<SockBuf>> {
                 pages: &mut pages,
                 len: chunk,
                 reserve: false,
+                head: &[],
             },
             &mut cx,
         )

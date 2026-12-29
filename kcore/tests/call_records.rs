@@ -1391,3 +1391,140 @@ fn a_call_resumed_through_another_handle_is_abandoned_with_that_handle() {
         let _ = kept;
     }
 }
+
+/// OQ2 review: `channel_read` with PEEK and DUP **refuses** (BAD_STATE) a call's request that carries handles. The caller's slots for them are held for a withdraw, which gives the
+/// handles back: a duplicate the server kept would outlive "a withdrawn request never reached the server". A request with no handles, and a plain message with handles, are
+/// peeked with DUP as before; a peek without DUP reads the request as it always did.
+#[test]
+fn a_peek_with_dup_of_a_call_request_that_holds_the_callers_slots_is_refused() {
+    let mut w = world();
+    let ev = event_create(&mut w.reg.cx(), &mut w.caller).unwrap();
+    let id = w.call_with(1, &[ev]);
+    let mut buf = [0u8; 16];
+    let mut dup = Vec::with_capacity(abi::limits::MAX_MSG_HANDLES);
+    let r = channel_peek_dup(
+        &mut w.reg.cx(),
+        &w.server,
+        w.b,
+        16,
+        &mut buf,
+        &mut |_, _| Ok(()),
+        &mut dup,
+    );
+    assert_eq!(
+        r,
+        Err(Status::BadState),
+        "no duplicate of a held request's handle"
+    );
+    assert!(dup.is_empty());
+    // (without DUP the request is peeked as before, and the withdraw still gives the handle back)
+    let (len, nh, _) = channel_peek_copy(
+        &mut w.reg.cx(),
+        &w.server,
+        w.b,
+        16,
+        &mut buf,
+        &mut |_, _| Ok(()),
+    )
+    .unwrap();
+    assert_eq!((len, nh), (3, 1));
+    assert_eq!(w.interrupt(id, &[ev]), Interrupt::Withdrawn);
+    assert!(w.caller.get(ev).is_ok());
+    // (a request with no handle: DUP peeks it)
+    let id2 = w.call_with(2, &[]);
+    let (len, nh, _) = channel_peek_dup(
+        &mut w.reg.cx(),
+        &w.server,
+        w.b,
+        16,
+        &mut buf,
+        &mut |_, _| Ok(()),
+        &mut dup,
+    )
+    .unwrap();
+    assert_eq!((len, nh), (3, 0));
+    let _ = id2;
+}
+
+/// OQ4: a peek from a serial looks at the first message no read holds whose serial is at least `from`, with the duplicates' entries of **that** message (its own objects) and its
+/// serial returned; a message a read holds is passed over, and when the read puts it back a cursor that went past it does not see it again and never sees a message twice.
+/// A call request that carries handles is refused (BAD_STATE) at any place, and nothing at or above `from` is SHOULD_WAIT.
+#[test]
+fn a_peek_from_a_serial_looks_at_the_message_there_and_passes_over_a_held_one() {
+    let mut w = world();
+    let ev0 = event_create(&mut w.reg.cx(), &mut w.caller).unwrap();
+    let ev2 = event_create(&mut w.reg.cx(), &mut w.caller).unwrap();
+    let (o0, o2) = (
+        w.caller.get(ev0).unwrap().obj,
+        w.caller.get(ev2).unwrap().obj,
+    );
+    for (m, hs) in [(&b"m0"[..], vec![ev0]), (b"m1", vec![]), (b"m2", vec![ev2])] {
+        channel_write(&mut w.reg.cx(), &mut w.caller, w.a, m, &hs).unwrap();
+    }
+    let mut buf = [0u8; 16];
+    let mut dup = Vec::with_capacity(abi::limits::MAX_MSG_HANDLES);
+    let mut from = |w: &mut World, f: u64, dup: &mut Vec<_>| {
+        channel_peek_dup_from(
+            &mut w.reg.cx(),
+            &w.server,
+            w.b,
+            (16, Some(f)),
+            &mut buf,
+            &mut |_, _| Ok(()),
+            dup,
+        )
+    };
+    // (the walk: each message once, its own objects, its serial returned)
+    let (len, nh, k0) = from(&mut w, 0, &mut dup).unwrap();
+    assert_eq!((len, nh, k0), (2, 1, 0));
+    assert_eq!(dup.iter().map(|e| e.obj).collect::<Vec<_>>(), vec![o0]);
+    let (len, nh, k1) = from(&mut w, k0 + 1, &mut dup).unwrap();
+    assert_eq!((len, nh, k1), (2, 0, 1));
+    assert!(dup.is_empty());
+    let (_, nh, k2) = from(&mut w, k1 + 1, &mut dup).unwrap();
+    assert_eq!((nh, k2), (1, 2));
+    assert_eq!(dup.iter().map(|e| e.obj).collect::<Vec<_>>(), vec![o2]);
+    assert_eq!(from(&mut w, k2 + 1, &mut dup), Err(Status::ShouldWait));
+    // (a read holds message 0: the walk from 0 passes over it; put back, a cursor above it does not see it, nor message 1 twice)
+    let held = channel_take(&mut w.reg.cx(), &w.server, w.b, None, 64, 4).unwrap();
+    assert_eq!(
+        from(&mut w, 0, &mut dup).unwrap().2,
+        1,
+        "the held message is passed over"
+    );
+    channel_abort(&mut w.reg.cx(), held);
+    assert_eq!(
+        from(&mut w, 2, &mut dup).unwrap().2,
+        2,
+        "message 2, not message 1 again"
+    );
+    assert_eq!(
+        from(&mut w, 0, &mut dup).unwrap().2,
+        0,
+        "from 0 the put-back message is the front again"
+    );
+}
+
+/// OQ4: a call request that holds the caller's slots is refused by a peek with DUP from a serial too (BAD_STATE), whatever its place.
+#[test]
+fn a_peek_from_a_serial_of_a_call_request_that_holds_slots_is_refused() {
+    let mut w = world();
+    let ev = event_create(&mut w.reg.cx(), &mut w.caller).unwrap();
+    w.call_with(1, &[]);
+    w.call_with(2, &[ev]);
+    let mut buf = [0u8; 16];
+    let mut dup = Vec::with_capacity(abi::limits::MAX_MSG_HANDLES);
+    let mut from = |w: &mut World, f: u64| {
+        channel_peek_dup_from(
+            &mut w.reg.cx(),
+            &w.server,
+            w.b,
+            (16, Some(f)),
+            &mut buf,
+            &mut |_, _| Ok(()),
+            &mut dup,
+        )
+    };
+    assert_eq!(from(&mut w, 0).unwrap().1, 0);
+    assert_eq!(from(&mut w, 1), Err(Status::BadState));
+}

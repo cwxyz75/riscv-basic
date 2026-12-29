@@ -10,6 +10,7 @@ pub mod errno {
     pub const EAGAIN: i32 = 11;
     pub const ENOMEM: i32 = 12;
     pub const EACCES: i32 = 13;
+    pub const EFAULT: i32 = 14;
     pub const EINVAL: i32 = 22;
     pub const ENFILE: i32 = 23;
     pub const EMFILE: i32 = 24;
@@ -27,6 +28,7 @@ pub mod errno {
     pub const ENETDOWN: i32 = 100;
     pub const ENETUNREACH: i32 = 101;
     pub const ECONNRESET: i32 = 104;
+    pub const ECONNABORTED: i32 = 103;
     pub const ENOBUFS: i32 = 105;
     pub const EISCONN: i32 = 106;
     pub const ENOTCONN: i32 = 107;
@@ -58,6 +60,8 @@ pub fn errno_of_status(s: i32) -> i32 {
         15 => EHOSTUNREACH, // HostUnreachable
         16 => EINVAL,       // BadHandle: a library bug
         17 => ENOBUFS,      // NoMemory: an allocation of the stack failed
+        18 => ECONNABORTED, // Aborted: the failure was already reported
+        20 => EINVAL,       // NotListening: a holder ended the listening (`shutdown(SHUT_RD)`)
         -109 => ENETDOWN,   // the registry's UNAVAILABLE: the stack is gone
         _ => EINVAL,
     }
@@ -179,6 +183,7 @@ pub mod opt {
     pub const SO_OOBINLINE: i32 = 10;
     pub const SO_LINGER: i32 = 13;
     pub const SO_REUSEPORT: i32 = 15;
+    pub const SO_RCVLOWAT: i32 = 18;
     pub const SO_RCVTIMEO: i32 = 20;
     pub const SO_SNDTIMEO: i32 = 21;
     pub const TCP_NODELAY: i32 = 1;
@@ -192,12 +197,26 @@ pub enum SetOpt {
     /// Becomes the send or receive buffer size (clamped 4 to 64 KiB) at the next `connect` or `listen`.
     SndBuf(u32),
     RcvBuf(u32),
+    /// `SO_RCVLOWAT` (T410): the receive end's low-water mark in bytes (a value below 1 is 1, as Linux's).
+    RcvLowat(i32),
     /// `SO_RCVTIMEO` / `SO_SNDTIMEO` in milliseconds (0: none).
     RcvTimeoutMs(u64),
     SndTimeoutMs(u64),
     NoDelay(bool),
-    /// `SO_LINGER {1, 0}`: close sends an abort. `false`: off.
-    LingerAbort(bool),
+    /// `SO_LINGER` (every value is accepted, S9-SPEC 9.4 as amended on 2026-12-20).
+    Linger(Linger),
+}
+
+/// What `SO_LINGER` asks of a close.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Linger {
+    /// `l_onoff` 0, or a negative time (Linux waits for no time at all): the close drains in the background.
+    #[default]
+    Off,
+    /// `{1, 0}`: the last close aborts the connection (an RST).
+    Abort,
+    /// `{1, n}`, `n > 0`: `close` waits up to `n` seconds for the peer to acknowledge every byte, then closes (`WatchDrain`).
+    Wait(u32),
 }
 
 /// The decision for `setsockopt(level, name, value)` where `value` is the option bytes as the C program passed them.
@@ -213,6 +232,7 @@ pub fn set_option(level: i32, name: i32, value: &[u8]) -> Result<SetOpt, i32> {
         (SOL_SOCKET, SO_REUSEADDR) => Ok(SetOpt::Accept),
         (SOL_SOCKET, SO_SNDBUF) => Ok(SetOpt::SndBuf(int()?.max(0) as u32)),
         (SOL_SOCKET, SO_RCVBUF) => Ok(SetOpt::RcvBuf(int()?.max(0) as u32)),
+        (SOL_SOCKET, SO_RCVLOWAT) => Ok(SetOpt::RcvLowat(int()?.max(1))),
         (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => {
             // struct timeval { long tv_sec; long tv_usec } on LP64: 16 bytes
             if value.len() < 16 {
@@ -238,11 +258,12 @@ pub fn set_option(level: i32, name: i32, value: &[u8]) -> Result<SetOpt, i32> {
             }
             let on = i32::from_ne_bytes([value[0], value[1], value[2], value[3]]);
             let secs = i32::from_ne_bytes([value[4], value[5], value[6], value[7]]);
-            match (on, secs) {
-                (0, _) => Ok(SetOpt::LingerAbort(false)),
-                (_, 0) => Ok(SetOpt::LingerAbort(true)),
-                _ => Err(EINVAL),
-            }
+            Ok(SetOpt::Linger(match (on, secs) {
+                (0, _) => Linger::Off,
+                (_, 0) => Linger::Abort,
+                (_, s) if s < 0 => Linger::Off,
+                (_, s) => Linger::Wait(s as u32),
+            }))
         }
         (SOL_SOCKET, SO_OOBINLINE) => Err(EOPNOTSUPP),
         (SOL_SOCKET, SO_BROADCAST | SO_KEEPALIVE | SO_REUSEPORT) => Err(ENOPROTOOPT),
@@ -273,18 +294,6 @@ pub fn poll_stream(want: i16, readable: bool, writable: bool, failed: bool) -> i
     r & (want | POLLERR | POLLHUP)
 }
 
-/// A connecting stream: writable (and `POLLERR` if it failed) once the outcome is known; never readable before.
-pub fn poll_connecting(want: i16, outcome_known: bool, failed: bool) -> i16 {
-    let mut r = 0;
-    if outcome_known {
-        r |= POLLOUT;
-    }
-    if failed {
-        r |= POLLERR;
-    }
-    r & (want | POLLERR | POLLHUP)
-}
-
 pub const POLLPRI: i16 = 2;
 pub const POLLRDNORM: i16 = 0x40;
 pub const POLLRDBAND: i16 = 0x80;
@@ -307,26 +316,31 @@ pub enum Kind {
     Listener,
     /// A datagram socket: its channel says when a datagram waits.
     Udp,
+    /// A TCP stream (SKT1, S9-SPEC 9.3 as amended on 2026-12-20): the data socket's signals, and the four bits the stack sets on it (`proto::net::bits`).
+    /// Connecting, it is writable once the connect has an outcome and never readable; failed, it is `POLLERR`; reset, or its stack dead (the socket
+    /// peer-closed with neither `FIN` nor `RESET`), it is `POLLERR | POLLHUP`.
+    Stream,
     /// A process handle (a `pidfd`, DSC5): readable once the process has ended (Linux's `POLLIN`), never writable.
     Process,
 }
 
-/// What the library knows that no signal says.
+/// What the library knows that no signal says. For a stream (a `socketpair`, a connected AF_UNIX stream, TCP) the shut halves are the kernel socket's (SC3, OD467: READ is the
+/// peer's write side shut, WRITE_SHUT and WRITE_CLOSED say so to every holder), so `shut_rd` and `shut_wr` are false there; they are a **message socket's** (AF_UNIX datagram
+/// and sequenced packet, which have no kernel shutdown): the description event's bits.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Local {
-    /// `shutdown(SHUT_RD)` was made here.
+    /// `shutdown(SHUT_RD)` was made on a message socket.
     pub shut_rd: bool,
-    /// `shutdown(SHUT_WR)` was made here.
+    /// `shutdown(SHUT_WR)` was made on a message socket.
     pub shut_wr: bool,
     /// A connection that was reset, or lost.
     pub failed: bool,
-    /// Bytes read ahead and not handed out yet (the terminal); for a listener, that no accept is posted.
-    pub pending: bool,
 }
 
 /// Every event that is true of a `kind` with these signals (`abi::signals`), asked for or not.
 pub fn events(kind: Kind, signals: u32, local: Local) -> i16 {
     use abi::signals as s;
+    use proto::net::bits::{CONNECTED, CONNECT_FAILED, FIN, RESET};
     let has = |m: u32| signals & m != 0;
     let gone = has(s::PEER_CLOSED);
     let ended = has(s::PEER_CLOSED | s::WRITE_CLOSED);
@@ -338,7 +352,7 @@ pub fn events(kind: Kind, signals: u32, local: Local) -> i16 {
     };
     match kind {
         Kind::PipeRead => {
-            set(has(s::READABLE) || local.pending, POLLIN);
+            set(has(s::READABLE), POLLIN);
             set(ended, POLLHUP);
         }
         Kind::PipeWrite => {
@@ -347,23 +361,49 @@ pub fn events(kind: Kind, signals: u32, local: Local) -> i16 {
             set(gone, POLLERR);
         }
         Kind::Duplex => {
-            set(
-                ended || has(s::READABLE) || local.pending || local.shut_rd,
-                POLLIN,
-            );
-            set(has(s::WRITABLE) || gone || local.shut_wr, POLLOUT);
+            // (SC3: WRITE_SHUT is this end's own write side shut, by its `SHUT_WR` or the peer's `SHUT_RD`: a write would fail at once, so it does not wait)
+            let shut_wr = local.shut_wr || has(s::WRITE_SHUT);
+            set(ended || has(s::READABLE) || local.shut_rd, POLLIN);
+            set(has(s::WRITABLE) || gone || shut_wr, POLLOUT);
             set(ended || local.shut_rd, POLLRDHUP);
-            set(gone || ((ended || local.shut_rd) && local.shut_wr), POLLHUP);
+            set(gone || ((ended || local.shut_rd) && shut_wr), POLLHUP);
             set(local.failed, POLLERR | POLLHUP);
         }
+        Kind::Stream => {
+            let bit = |b: u32| signals & b != 0;
+            let up = bit(CONNECTED);
+            let failed_connect = bit(CONNECT_FAILED);
+            // (the stack's death: the socket gone with the connection neither finished nor reset)
+            let dead = gone && !bit(FIN) && !bit(RESET);
+            if !up && !failed_connect && !dead {
+                // connecting (or never told): nothing, whatever the socket's own room says
+            } else if !up {
+                // the connect failed: the outcome is known, and it is an error
+                set(true, POLLOUT | POLLERR);
+            } else {
+                let shut_wr = local.shut_wr || has(s::WRITE_SHUT);
+                set(ended || has(s::READABLE) || local.shut_rd, POLLIN);
+                set(has(s::WRITABLE) || gone || shut_wr, POLLOUT);
+                set(ended || local.shut_rd, POLLRDHUP);
+                set(gone || ((ended || local.shut_rd) && shut_wr), POLLHUP);
+                set(bit(RESET) || dead, POLLERR | POLLHUP);
+            }
+        }
         Kind::Listener => {
-            // (`pending`: no accept is posted, so a connection in the stack's queue sends no signal; the next `accept` posts or fails)
-            set(has(s::READABLE) || local.pending, POLLIN);
+            // (a connection waits: the stack's bit on the listener's channel, which it raises at every arrival and lowers when the queue is empty)
+            // (a listener a holder ended (SC3, `shutdown(SHUT_RD)`) is what Linux's is: not readable, writable, hung up. The bit that says a connection waits stays up with it, for the accept that wakes)
+            if has(proto::net::LISTENER_SHUT) {
+                set(true, POLLOUT | POLLHUP);
+            } else {
+                set(has(proto::net::LISTENER_WAITING), POLLIN);
+            }
             set(gone, POLLHUP);
         }
         Kind::Udp => {
             set(true, POLLOUT);
             set(has(s::READABLE), POLLIN);
+            // a port unreachable came back for a connected socket (`proto::net::udp_bits::ERROR`; NET-SPEC 7.2): it is read with the error
+            set(has(proto::net::udp_bits::ERROR), POLLERR);
             set(gone, POLLHUP);
         }
         Kind::Process => {
@@ -389,22 +429,169 @@ pub fn reported(all: i16, want: i16) -> i16 {
 /// The signals to bind for a caller that asked for `want`: those that each, coming up, add something it is told. So a binding is never
 /// ready with nothing to report (which would make a wait spin), and nothing it would be told comes without one of them
 /// (`tests/shim.rs`, every case).
-pub fn signals_to_watch(kind: Kind, want: i16, local: Local) -> u32 {
+pub fn signals_to_watch(kind: Kind, want: i16, local: Local, now: u32) -> u32 {
     use abi::signals as s;
-    // (bytes read ahead go away when they are handed out: the signal is watched whether there are some now or not)
-    let local = Local {
-        pending: false,
-        ..local
+    // (a stream's hangup is two levels together, the other end's write side shut (WRITE_CLOSED, or PEER_CLOSED) and this end's (WRITE_SHUT), SC3, and one call can raise both (a
+    // shutdown of both halves): a level that is up is the baseline and is not watched (it cannot rise again), and each that is missing is watched when its rising changes what is
+    // reported with the others up as well as with them as they are, so neither is missed. The one that rises first, alone, makes one look and no more)
+    let linked = s::PEER_CLOSED | s::WRITE_CLOSED | s::WRITE_SHUT;
+    let up = if kind == Kind::Duplex {
+        now & linked
+    } else {
+        0
     };
-    let now = reported(events(kind, 0, local), want);
+    let all = if kind == Kind::Duplex {
+        s::WRITE_CLOSED | s::WRITE_SHUT
+    } else {
+        0
+    };
+    let shown = |bits: u32| reported(events(kind, bits, local), want);
     [
         s::READABLE,
         s::WRITABLE,
         s::PEER_CLOSED,
         s::WRITE_CLOSED,
         s::TERMINATED,
+        s::WRITE_SHUT,
+        proto::net::udp_bits::ERROR,
+        proto::net::LISTENER_WAITING,
+        proto::net::LISTENER_SHUT,
     ]
     .into_iter()
-    .filter(|&bit| reported(events(kind, bit, local), want) != now)
+    .filter(|&bit| {
+        up & bit == 0
+            && (shown(up | bit) != shown(up) || shown(up | all | bit) != shown(up | (all & !bit)))
+    })
     .fold(0, |m, bit| m | bit)
+}
+
+/// What is true of a TCP stream whatever its socket's kernel signals say: its connection's own levels (`CONNECTED`, `CONNECT_FAILED`, `FIN`, `RESET`) are never cleared,
+/// so a failed connect or a reset is ready with no rise to wait for. A registration told nothing by a binding (a level whose watched signals are all down, or
+/// none: `stream_signals_to_watch` leaves out what cannot change what is reported) is still told this by its look.
+pub fn stream_events_always(signals: u32, local: Local) -> i16 {
+    // (the shut halves never come down, and one that is up is not watched (`stream_signals_to_watch`): what they say is told here, SC3)
+    let linked = abi::signals::PEER_CLOSED | abi::signals::WRITE_CLOSED | abi::signals::WRITE_SHUT;
+    events(
+        Kind::Stream,
+        signals & (proto::net::bits::LEVELS | linked),
+        local,
+    )
+}
+
+/// `signals_to_watch` for a TCP stream, given the signals of its data socket now (SKT1): its answer depends on which of the stream's bits are up, so the
+/// baseline is what is up, not nothing. A kernel signal is watched when its rising changes what is reported (from the bits' state). A bit that is not up
+/// is watched when its rising changes what is reported with the socket's own signals as they are now, **or** with every one of them up (a connecting
+/// socket is writable, and `CONNECTED` is what makes it `POLLOUT`; a `POLLIN` request wakes for `CONNECTED` too, because the bytes that come after it
+/// are watched only once it is up: the wake is one look, never a spin, since a bit that is up is a level that does not rise again and is not
+/// watched).
+pub fn stream_signals_to_watch(want: i16, local: Local, now: u32) -> u32 {
+    use abi::signals as s;
+    use proto::net::bits::{CONNECTED, CONNECT_FAILED, FIN, LEVELS, RESET};
+    let kernel_bits = [
+        s::READABLE,
+        s::WRITABLE,
+        s::PEER_CLOSED,
+        s::WRITE_CLOSED,
+        s::WRITE_SHUT,
+    ];
+    let all_kernel = kernel_bits.iter().fold(0, |m, b| m | b);
+    // (SC3: the hangup of a stream is two levels together, the other side's write shut (WRITE_CLOSED, or PEER_CLOSED) and this end's (WRITE_SHUT), and each never comes down: the ones that
+    // are up are part of the baseline and are not watched (a level that is up fires at the bind, and the look that tells it is `stream_events_always`'s), and each that is missing is
+    // watched when its rising changes what is reported with the other up as well as with it as it is, whichever request `want` is: a hangup is reported for any)
+    let linked = s::PEER_CLOSED | s::WRITE_CLOSED | s::WRITE_SHUT;
+    let both = s::WRITE_CLOSED | s::WRITE_SHUT;
+    let up = (now & LEVELS) | (now & linked);
+    let shown = |bits: u32| reported(events(Kind::Stream, bits, local), want);
+    let base = shown(up);
+    let mut mask = kernel_bits
+        .into_iter()
+        .filter(|&bit| {
+            if bit & linked == 0 {
+                shown(up | bit) != base
+            } else {
+                up & bit == 0
+                    && (shown(up | bit) != base
+                        || shown(up | both | bit) != shown(up | (both & !bit)))
+            }
+        })
+        .fold(0, |m, bit| m | bit);
+    for bit in [CONNECTED, CONNECT_FAILED, FIN, RESET] {
+        if up & bit != 0 {
+            continue;
+        }
+        let rises = |kernel: u32| {
+            reported(events(Kind::Stream, up | kernel | bit, local), want)
+                != reported(events(Kind::Stream, up | kernel, local), want)
+        };
+        if rises(now & all_kernel) || rises(all_kernel) {
+            mask |= bit;
+        }
+    }
+    mask
+}
+
+/// How a stream's options reach the stack when `setsockopt` and `connect` race on one descriptor (SC1b). The invariant: **once every `setsockopt` and a
+/// `connect` have returned, the stack's value of each option the stack keeps equals the last value a `setsockopt` accepted** (the library's own copy, under its
+/// lock). The library never holds a lock across a call to the stack (CONCURRENCY rule 4), so the copy and the stack are two places and this protocol keeps
+/// them together (the loop of step 2 is lock-free, not wait-free: it runs again only when a store landed during a call, so it ends once stores stop):
+///
+/// 1. A `setsockopt` changes the copy and calls [`bump`] in **one** hold of the lock that also says whether the socket has an endpoint, so it is wholly
+///    before or wholly after the endpoint becomes the socket's.
+/// 2. With an endpoint, it then calls the stack with the value [`read`] gives and, when the call returns, asks [`unchanged`]; if another `setsockopt` changed the
+///    copy meanwhile, it calls again with the new value (the loop ends when no one changed it during a call: it runs once more only for each concurrent store).
+/// 3. Without an endpoint it does nothing more; a `connect` records the generation when it reads the options for `begin_connect`, and after the endpoint is
+///    the socket's it sends the options again if [`unchanged`] says the generation moved.
+pub mod optsync {
+    /// The options the stack keeps for every holder of a stream.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Opt {
+        NoDelay,
+        SndBuf,
+        RcvBuf,
+        LingerAbort,
+    }
+
+    /// Every option, in the order a `connect` sends them.
+    pub const ALL: [Opt; 4] = [Opt::NoDelay, Opt::SndBuf, Opt::RcvBuf, Opt::LingerAbort];
+
+    /// The library's copy of the options and the count of its changes.
+    pub trait Stored {
+        /// The copy's value of `o`, as the stack takes it (`proto::net::option`).
+        fn value(&self, o: Opt) -> u32;
+        fn generation(&self) -> u64;
+        fn set_generation(&mut self, g: u64);
+    }
+
+    /// The copy was changed: its generation moves. Returns the new one.
+    pub fn bump<S: Stored>(s: &mut S) -> u64 {
+        let g = s.generation().wrapping_add(1);
+        s.set_generation(g);
+        g
+    }
+
+    /// The generation and the value of `o` together (one hold of the lock).
+    pub fn read<S: Stored>(s: &S, o: Opt) -> (u64, u32) {
+        (s.generation(), s.value(o))
+    }
+
+    /// Whether the copy is still as it was at generation `g`.
+    pub fn unchanged<S: Stored>(s: &S, g: u64) -> bool {
+        s.generation() == g
+    }
+
+    /// The call to the stack until no change of the copy overlaps it. `read` takes the generation and the value together (under the library's lock),
+    /// `unchanged` asks whether the generation is still current (under it too), `tell` is the call to the stack. A failed call ends it with its error.
+    pub fn converge<E>(
+        mut read: impl FnMut() -> (u64, u32),
+        mut unchanged: impl FnMut(u64) -> bool,
+        mut tell: impl FnMut(u32) -> Result<(), E>,
+    ) -> Result<(), E> {
+        loop {
+            let (g, v) = read();
+            tell(v)?;
+            if unchanged(g) {
+                return Ok(());
+            }
+        }
+    }
 }

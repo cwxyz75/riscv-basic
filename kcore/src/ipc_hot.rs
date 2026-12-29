@@ -1565,13 +1565,14 @@ pub fn thread_of(
     thread_of_in(v.cells(), table, h, need)
 }
 
-/// `socket_shutdown(h)` (`ipc::socket_shutdown`'s code over the view).
+/// `socket_shutdown(h, how)` (`ipc::socket_shutdown`'s code over the view).
 pub fn socket_shutdown(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
     h: Handle,
+    how: u64,
 ) -> Result<(), HotError> {
-    Ok(socket_shutdown_in(v, table, h)?)
+    Ok(socket_shutdown_in(v, table, h, how)?)
 }
 
 /// `socket_write(h, bytes, len, flags)` (IPK2): the write's bytes are copied by `fill` (before any lock, a page's worth at a time), then queued in one take of the
@@ -1881,7 +1882,7 @@ fn poll_head(p: &mut PortObj, user_ok: bool) -> Result<Head, Status> {
 fn poll_report(
     p: &mut PortObj,
     (slot, gen, obj): (u32, u32, ObjId),
-    signals: Option<u32>,
+    signals: Option<Shown>,
 ) -> Option<(PortItem, Undo)> {
     // (the head, and the same binding the look named: an unbind and a bind of another object landing in the slot meanwhile, with the port's lock let
     // go, would be reported with the signals of the object looked at)
@@ -1903,7 +1904,7 @@ fn poll_report(
     let observed = if b.edge {
         b.pending
     } else {
-        signals.map_or(0, |s| s & b.mask)
+        signals.map_or(0, |s| s.for_min(b.min) & b.mask)
     };
     let (key, oneshot, edge) = (b.key, b.oneshot, b.edge);
     if oneshot {
@@ -1930,29 +1931,24 @@ fn poll_commit(v: &mut View<'_, KObj>, port: ObjId, undo: &[Undo], jobs: &mut dy
     if cfg!(feature = "fault-port-packet-twice") {
         return;
     }
-    let job = v.with_slot(port, |s| s.job()).flatten();
-    let freed = v
-        .with_q(port, |q| {
-            let p = q.port.as_mut()?;
-            let mut k = 0usize;
-            for u in undo {
-                if let Undo::Packet(slot) = *u {
-                    p.free_slot(slot);
-                    p.packets = p.packets.saturating_sub(1);
-                    k = k.saturating_add(1);
-                }
+    v.with_q(port, |q| {
+        let Some(p) = q.port.as_mut() else {
+            return;
+        };
+        let mut freed = 0usize;
+        for u in undo {
+            if let Undo::Packet(slot) = *u {
+                p.free_slot(slot);
+                p.packets = p.packets.saturating_sub(1);
+                freed = freed.saturating_add(1);
             }
-            Some(k)
-        })
-        .flatten()
-        .unwrap_or(0);
-    if freed > 0 {
-        let bytes = freed.saturating_mul(PACKET_COST);
-        // (the negative control `fault-port-no-credit`: the charge is not given back)
-        if let Some(j) = job.filter(|_| !cfg!(feature = "fault-port-no-credit")) {
-            jobs.at(|jl| jl.credit(j, Resource::IpcBytes, bytes as u64));
         }
-    }
+        // (in the take that freed them: a destruction after it credits only what it finds; the negative control `fault-port-no-credit`: the charge is
+        // not given back)
+        if freed > 0 && !cfg!(feature = "fault-port-no-credit") {
+            p.credit_ipc(freed.saturating_mul(PACKET_COST) as u64, jobs);
+        }
+    });
 }
 
 /// The poll's put-back, after a failed copy. A binding is put back only if its slot still holds **that** binding (the slot's generation, its object and
@@ -2101,10 +2097,10 @@ fn poll_put_back_per_entry(v: &mut View<'_, KObj>, port: ObjId, undo: &[Undo]) {
 /// take of `PORTQ`.
 fn poll_put_back_apart(v: &mut View<'_, KObj>, port: ObjId, undo: &[Undo]) {
     // (the bindings' objects' signals, each under its own lock, before `PORTQ`: an object's lock is never taken under a port's)
-    let now: Vec<Option<u32>> = undo
+    let now: Vec<Option<Shown>> = undo
         .iter()
         .map(|u| match *u {
-            Undo::Binding { obj, .. } => crate::observe::derived_word_in(v.cells(), obj),
+            Undo::Binding { obj, .. } => crate::observe::derived_shown_in(v.cells(), obj),
             Undo::Packet(_) => None,
         })
         .collect();
@@ -2196,7 +2192,10 @@ pub fn wait_register_at(
     }
     let entry = table.get(h)?;
     // (the right the call checked at its start, checked again at this look: the handle may have been replaced meanwhile, review n6)
-    if matches!(kind, ObsKind::Mask(_) | ObsKind::Poller(_)) && !entry.rights.contains(Rights::WAIT)
+    if matches!(
+        kind,
+        ObsKind::Mask(_) | ObsKind::Count(..) | ObsKind::Poller(_)
+    ) && !entry.rights.contains(Rights::WAIT)
     {
         return Err(Status::AccessDenied.into());
     }
@@ -2766,7 +2765,7 @@ pub fn port_create(
             |_| Some(KObj::Port(crate::name::DisplayName::EMPTY)),
             Rights::PORT,
         ),
-        |v, id| open_port(v, id, &mut port),
+        |v, id| open_port(v, id, payer.job(), &mut port),
     );
     if r.is_err() {
         v.shared().obs_counters().port_gone();
@@ -2777,7 +2776,15 @@ pub fn port_create(
 /// A new port's state under its second lock, stamped as this port's (whatever the slot's last port left there is dropped, OSP4 review finding 3),
 /// with the room's slab. A frame of its own (KT13).
 #[inline(never)]
-fn open_port(v: &View<'_, KObj>, id: ObjId, port: &mut Option<crate::fbox::FBox<PortObj>>) {
+fn open_port(
+    v: &View<'_, KObj>,
+    id: ObjId,
+    job: JobId,
+    port: &mut Option<crate::fbox::FBox<PortObj>>,
+) {
+    if let Some(p) = port.as_mut() {
+        p.job = Some(job);
+    }
     v.shared()
         .port_gate_reset(id, port.as_ref().map_or(0, |p| p.limit));
     v.shared().q_open(

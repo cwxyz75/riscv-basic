@@ -20,10 +20,13 @@
 //!   `room` reaches it (never on a read alone).
 //! * **`charge_refused`**: a write refused for a charge (the job's limit) or for the heap sets it, and a read that gives back a page, or empties the queue,
 //!   clears it: without it a job at its limit with a half-full buffer would see WRITABLE up and SHOULD_WAIT in turn.
-//! * **READABLE** is `queued > 0` and no read holds pages out: a second reader is told SHOULD_WAIT and woken again when the first one commits.
+//! * **READABLE** is `queued > 0` and no read holds pages out: a second reader is told SHOULD_WAIT and woken again when the first one commits. With a **low-water
+//!   mark** (`SO_RCVLOWAT`, T410) it also needs `queued >= watermark`, unless the stream has ended (the caller says: [`SockBuf::readable_with`]) or the peer's writes can
+//!   go no further (`!writable()`: a mark above what the queue can hold, or a queue of tiny pages that is full at fewer bytes, would otherwise leave a reader and a writer
+//!   each waiting for the other). A read is not changed by it: it takes what is there.
 
 use crate::fmap::{FMap, NoMem};
-use abi::limits::{SOCKET_IO_MAX, SOCKET_PAGE};
+use abi::limits::{SOCKET_IO_MAX, SOCKET_PAGE, SOCKET_RIGHTS_MAX};
 use alloc::vec::Vec;
 
 /// The bytes of one page.
@@ -239,17 +242,45 @@ impl Stage {
 pub enum Payload<'a> {
     /// At most [`SMALL`] bytes on the caller's stack.
     Bytes(&'a [u8]),
-    /// Pages the caller filled before any lock: page `i` holds the bytes `[i * PAGE, (i + 1) * PAGE)` of the write that fall below `len` (every page but
-    /// the last is full), so the write's first `t` bytes, which the tail page takes, leave the first page's `start` at `t`. `reserve`: the first page is the
-    /// end's reserve, claimed by this writer ([`SockBuf::claim_reserve`]) and filled with no lock held: it costs no charge, and what is not used goes back.
+    /// Pages the caller filled before any lock. With no `head`, page `i` holds the bytes `[i * PAGE, (i + 1) * PAGE)` of the write that fall below `len` (every
+    /// page but the last is full), so the write's first `t` bytes, which the tail page takes, leave the first page's `start` at `t`: **a dead head of `t` bytes
+    /// in a page that is counted whole** (T409: the queue held 62 to 82 percent of its capacity under writes of 1,460 to 10,000 bytes). With a `head`, the write's
+    /// first `head.len()` bytes are the head's and page `i` holds the bytes `[head.len() + i * PAGE, ...)`: the caller staged the write for a tail page with
+    /// `head.len()` free bytes (the writer's guess, [`SockBuf::tail_free`] at its last write or at the read that last changed the tail), the tail takes the head, and
+    /// every page is linked whole. The guess is checked under the lock ([`WriteErr::Restage`]: nothing changed, stage again with no head). `reserve`: the first
+    /// page is the end's reserve, claimed by this writer ([`SockBuf::claim_reserve`]) and filled with no lock held: it costs no charge, and what is not used
+    /// goes back (never with a head).
     Pages {
         pages: &'a mut Stage,
         len: usize,
         reserve: bool,
+        head: &'a [u8],
     },
 }
 
 impl Payload<'_> {
+    /// The bytes staged apart for the tail page (0 for none).
+    fn head_len(&self) -> usize {
+        match self {
+            Payload::Bytes(_) => 0,
+            Payload::Pages { head, .. } => head.len(),
+        }
+    }
+
+    /// The bytes of the write that `link` pages carry, the tail having taken `t`: with no head, pages `0..link` cover the write's bytes `[0, link * PAGE)`, of which the
+    /// tail took the first `t`; with one, they cover `[head, head + link * PAGE)` and the tail took the head. (A `Bytes` write has the rest, `len - t`, in one page.)
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: t <= len, head < len, link <= MAX_PAGES
+    #[inline(never)]
+    fn linked_bytes(&self, link: usize, t: usize) -> usize {
+        match self {
+            Payload::Bytes(b) => b.len() - t,
+            Payload::Pages { len, head, .. } if !head.is_empty() => {
+                (link * PAGE).min(*len - head.len())
+            }
+            Payload::Pages { len, .. } => (link * PAGE).min(*len) - t,
+        }
+    }
+
     /// The bytes of the write.
     pub fn len(&self) -> usize {
         match self {
@@ -271,10 +302,21 @@ impl Payload<'_> {
                     dst.append(src);
                 }
             }
-            Payload::Pages { pages, .. } => {
+            Payload::Pages { pages, head, .. } => {
                 let (mut at, mut left) = (at, n);
+                let h = head.len();
+                if at < h {
+                    // (the head's bytes: the first of the write)
+                    let take = left.min(h - at);
+                    if let Some(src) = head.get(at..at + take) {
+                        dst.append(src);
+                    }
+                    left -= take;
+                    at += take;
+                }
                 while left > 0 {
-                    let (pi, po) = (at / PAGE, at % PAGE);
+                    let rel = at - h;
+                    let (pi, po) = (rel / PAGE, rel % PAGE);
                     let Some(pg) = pages.get(pi) else { return };
                     let take = left.min(PAGE - po);
                     let Some(src) = pg.block.get(po..po.saturating_add(take)) else {
@@ -321,6 +363,8 @@ pub enum WriteErr {
     NeedPage,
     /// The queue's map has no room for the pages and the caller may not allocate: the full path writes.
     Full,
+    /// The write was staged for a tail page with `head.len()` free bytes and the tail has not: nothing changed; the caller stages it again with no head (T409).
+    Restage,
     /// The queue's map could not be made (the heap).
     NoMemory,
 }
@@ -438,6 +482,8 @@ pub struct SockBuf {
     spare: Option<Vec<(u64, Page)>>,
     /// The most bytes the end holds (a whole number of pages, at least one).
     capacity: usize,
+    /// The low-water mark in bytes (T410, `SO_RCVLOWAT`): at least 1.
+    watermark: usize,
     charge_refused: bool,
     /// The heap refused a write (a page or a slab to stage with): the end's tail room is no room until a read gives pages back, or a writer would be told SHOULD_WAIT
     /// with WRITABLE up and spin. Cleared with `charge_refused`.
@@ -469,6 +515,7 @@ impl SockBuf {
             claimed: false,
             spare: Some(spare),
             capacity: abi::limits::SOCKET_CAPACITY_DEFAULT,
+            watermark: 1,
             charge_refused: false,
             heap_refused: false,
             need: 1,
@@ -516,6 +563,42 @@ impl SockBuf {
         self.queued > 0 && !self.reading
     }
 
+    /// READABLE with the low-water mark (T410): a read can take bytes now **and** the mark is reached, the stream has `ended` (the peer is gone or shut its write side: no more
+    /// bytes will come, so what is queued is all there will be), or the peer's writes can go no further (`!writable()`).
+    pub fn readable_with(&self, ended: bool) -> bool {
+        // (the negative control `fault-socket-watermark-strict`: the mark is passed, not reached)
+        let reached = if cfg!(feature = "fault-socket-watermark-strict") {
+            self.queued > self.watermark
+        } else {
+            self.queued >= self.watermark
+        };
+        self.readable() && (reached || ended || !self.writable())
+    }
+
+    /// The **fill** of the end (D32): what a waiter's own byte count is compared with, so that a wait carries its threshold and the end's mark is no wait's to change. 0 while a read
+    /// can take nothing (`!readable()`: nothing queued, or a read holds the pages out); `usize::MAX` when what is queued is all there will be or all the peer can add (the stream
+    /// has `ended`, or `!writable()`: the cases in which a reader is told whatever the mark, [`SockBuf::readable_with`]); else the bytes queued. A waiter with the count `n`
+    /// (at least 1) is told READABLE exactly when `fill() >= n` (`Shown::for_min`); the end's own READABLE is the same test with the end's mark.
+    pub fn fill(&self, ended: bool) -> usize {
+        if !self.readable() {
+            0
+        } else if ended || !self.writable() {
+            usize::MAX
+        } else {
+            self.queued
+        }
+    }
+
+    /// The low-water mark in bytes (1 until set).
+    pub fn watermark(&self) -> usize {
+        self.watermark
+    }
+
+    /// Set the low-water mark (at least 1; the caller refuses 0).
+    pub fn set_watermark(&mut self, bytes: usize) {
+        self.watermark = bytes.max(1);
+    }
+
     /// The capacity in bytes.
     pub fn capacity(&self) -> usize {
         self.capacity
@@ -555,8 +638,9 @@ impl SockBuf {
         (self.capacity / PAGE).saturating_sub(taken)
     }
 
-    /// The free bytes of the queue's last page (0 with none).
-    fn tail_free(&self) -> usize {
+    /// The free bytes of the queue's last page (0 with none): what a write's first bytes fill before it takes a page, and the figure a writer stages its next write for
+    /// (`Payload::Pages::head`).
+    pub fn tail_free(&self) -> usize {
         self.q.last_key_value().map_or(0, |(_, p)| p.free())
     }
 
@@ -631,7 +715,7 @@ impl SockBuf {
     }
 
     /// The stream position of the first byte in the queue: what has been taken, and what a read holds out.
-    fn front_pos(&self) -> u64 {
+    pub fn front_pos(&self) -> u64 {
         self.taken.saturating_add(self.out_bytes as u64)
     }
 
@@ -757,15 +841,28 @@ impl SockBuf {
             r => r,
         };
         // (a claimed reserve the write did not link goes back, whatever the answer)
-        if own && self.claimed {
-            if let Payload::Pages { pages, .. } = &mut src {
-                if let Some(p) = pages.take_first() {
-                    self.return_reserve(p);
-                }
-            }
-        }
+        self.give_back(&mut src);
         self.refresh();
         r
+    }
+
+    /// The reserve a refused write claimed goes back (OQ2 review: a write the caller's own end refuses before it reaches [`SockBuf::write`], a full ring of rights records or a
+    /// shut write side, must give it back as a write does, or the end's reserve is lost and its heap-less writers wait for ever). `true` if a page went back. Nothing
+    /// for a payload that is not the claimed reserve's.
+    pub fn give_back(&mut self, src: &mut Payload<'_>) -> bool {
+        if !matches!(src, Payload::Pages { reserve: true, .. }) || !self.claimed {
+            return false;
+        }
+        let Payload::Pages { pages, .. } = src else {
+            return false;
+        };
+        match pages.take_first() {
+            Some(p) => {
+                self.return_reserve(p);
+                true
+            }
+            None => false,
+        }
     }
 
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: t <= len, the pages and the bytes are bounded by SOCKET_IO_MAX
@@ -778,6 +875,10 @@ impl SockBuf {
     ) -> Result<usize, WriteErr> {
         let free_pages = self.free_pages(own);
         let t = len.min(self.tail_free());
+        // (a write staged for a tail of `head.len()` free bytes needs exactly that tail; nothing has changed yet)
+        if src.head_len() > 0 && (t != src.head_len() || len <= src.head_len()) {
+            return Err(WriteErr::Restage);
+        }
         let rest = len - t;
         let want_pages = match &*src {
             _ if rest == 0 => 0,
@@ -828,11 +929,10 @@ impl SockBuf {
                 }
             }
         }
-        let linked_bytes = match &*src {
-            _ if link == 0 => 0,
-            Payload::Bytes(_) => rest,
-            // (pages `0..link` cover the write's bytes `[0, link * PAGE)`, of which the tail took the first `t`)
-            Payload::Pages { len, .. } => (link * PAGE).min(*len) - t,
+        let linked_bytes = if link == 0 {
+            0
+        } else {
+            src.linked_bytes(link, t)
         };
         let n = t + linked_bytes;
         if n == 0 || (cx.atomic && n < len) {
@@ -883,10 +983,15 @@ impl SockBuf {
                 src.copy_into(t, src.len() - t, &mut pg);
                 self.push(pg);
             }
-            Payload::Pages { pages, reserve, .. } => {
+            Payload::Pages {
+                pages,
+                reserve,
+                head,
+                ..
+            } => {
                 let n = link.min(pages.len());
-                // (the linked pages leave the staged list in order: no allocation, at most MAX_PAGES moves)
-                let mut first = true;
+                // (the linked pages leave the staged list in order: no allocation, at most MAX_PAGES moves; with no head the first starts at byte `t` of the write)
+                let mut first = head.is_empty();
                 pages.drain_front(n, |mut pg| {
                     if first {
                         pg.skip(t);
@@ -1071,5 +1176,181 @@ impl SockBuf {
             return Err("an empty end with no reserve");
         }
         Ok(())
+    }
+}
+
+/// One rights record of a socket end (OD464): `span` bytes of the stream from position `pos` were written by the one call that also sent `e`, the object the record carries.
+#[derive(Debug)]
+pub struct RightsRec<E> {
+    /// The stream position of the first byte the call wrote: [`SockBuf::written`] at that write.
+    pub pos: u64,
+    /// The bytes that call wrote (at least 1).
+    pub span: u32,
+    /// The carried entry (the kernel's: a handle's object, counted as in flight).
+    pub e: E,
+}
+
+/// The rights records of one socket end (OD464, the one-queue plan 2.3): a **fixed ring of [`SOCKET_RIGHTS_MAX`] records**, made once with the end and never grown, so a write
+/// that carries a handle never allocates and never fails for the heap (the maker paid for the ring at creation). Records are in stream order: the first is the next one a read
+/// meets. Pure: it takes no lock, frees nothing (the entry a take hands back is the caller's to release after its locks) and never panics; `forbid(unsafe_code)`.
+///
+/// The rules a socket end relies on:
+///
+/// * **A read ends at the end of a record's span.** [`RightsQ::bound`] says how many bytes a read that starts at `front_pos` may take for it to take at most one record, and to end
+///   where that record's bytes end; whether the read takes the record's first byte.
+/// * **A record is delivered with the read that takes its first byte, once.** [`RightsQ::take_front_if_before`] at the commit, with the position the commit leaves the front at. A
+///   peek and an abort never call it.
+/// * **A full ring refuses a record**, and remembers that it did ([`RightsQ::wait`]): the end's WRITABLE is low until a record leaves the ring (any take or pop clears it).
+#[derive(Debug)]
+pub struct RightsQ<E> {
+    slots: Vec<Option<RightsRec<E>>>,
+    head: usize,
+    len: usize,
+    wait: bool,
+}
+
+impl<E> RightsQ<E> {
+    /// A ring of [`SOCKET_RIGHTS_MAX`] empty slots, in one allocation. `NoMem` if the heap refuses it (the caller answers NO_MEMORY and the pair is not made).
+    pub fn new() -> Result<RightsQ<E>, NoMem> {
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(SOCKET_RIGHTS_MAX)
+            .map_err(|_| NoMem)?;
+        slots.resize_with(SOCKET_RIGHTS_MAX, || None);
+        Ok(RightsQ {
+            slots,
+            head: 0,
+            len: 0,
+            wait: false,
+        })
+    }
+
+    /// The bytes the ring costs its maker for entries of type `E`: the slots and the header. The kernel charges [`abi::limits::SOCKET_RIGHTS_BYTES`] and holds it at least this.
+    pub const fn cost() -> usize {
+        SOCKET_RIGHTS_MAX * core::mem::size_of::<Option<RightsRec<E>>>()
+            + core::mem::size_of::<RightsQ<E>>()
+    }
+
+    /// The records queued.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether no record is queued.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Whether the ring holds [`SOCKET_RIGHTS_MAX`] records: the next [`RightsQ::push`] is refused.
+    pub fn is_full(&self) -> bool {
+        self.len == SOCKET_RIGHTS_MAX
+    }
+
+    /// Whether a push was refused for a full ring and no record has left since (the end's `rights_wait`): WRITABLE of the writer's end is low while it and [`RightsQ::is_full`] hold.
+    pub fn wait(&self) -> bool {
+        self.wait
+    }
+
+    fn slot(&self, i: usize) -> usize {
+        // (`head` and `i` are below the ring's size, so the sum cannot overflow)
+        (self.head.saturating_add(i)) % SOCKET_RIGHTS_MAX
+    }
+
+    /// A rights write was refused for a full ring (the caller found [`RightsQ::is_full`] before it queued any byte): remembered as [`RightsQ::push`] remembers it, so the
+    /// writer's WRITABLE is low until a record leaves.
+    pub fn note_refused(&mut self) {
+        self.wait = true;
+    }
+
+    /// Queue a record: `span` bytes (at least 1) written from stream position `pos`, in order after the last record's span. A full ring gives `e` back and sets [`RightsQ::wait`]; nothing else changes.
+    pub fn push(&mut self, pos: u64, span: u32, e: E) -> Result<(), E> {
+        if self.is_full() {
+            self.wait = true;
+            return Err(e);
+        }
+        debug_assert!(span > 0, "a record spans at least one byte");
+        debug_assert!(
+            self.last()
+                .is_none_or(|l| pos >= l.pos.saturating_add(u64::from(l.span))),
+            "records are in stream order and do not overlap"
+        );
+        let at = self.slot(self.len);
+        // (`at` is below the ring's size, so the slot is there: were it not, the entry goes back and nothing changes)
+        let Some(slot) = self.slots.get_mut(at) else {
+            return Err(e);
+        };
+        *slot = Some(RightsRec { pos, span, e });
+        self.len += 1;
+        Ok(())
+    }
+
+    fn last(&self) -> Option<&RightsRec<E>> {
+        self.at(self.len.checked_sub(1)?)
+    }
+
+    /// The first record, which the next read that reaches it takes.
+    pub fn front(&self) -> Option<&RightsRec<E>> {
+        self.at(0)
+    }
+
+    /// The `i`th record from the front.
+    fn at(&self, i: usize) -> Option<&RightsRec<E>> {
+        if i >= self.len {
+            return None;
+        }
+        self.slots.get(self.slot(i))?.as_ref()
+    }
+
+    /// How many bytes a read that starts at stream position `front_pos` and would take at most `max` bytes may take, and whether it takes a record's first byte: `(n, hit)`.
+    /// With the first record's first byte among the `max` (its position below `front_pos + max`) the read ends at the end of that record's span, or at `max` if that is sooner,
+    /// and `hit`; otherwise it takes `max` and no record. So one read takes at most one record and never goes on past the bytes written with it. A record is never before `front_pos`
+    /// (each commit takes the record its bytes pass: [`RightsQ::take_front_if_before`]); one that is (a defect) is met at the read's first byte and ends the read at once after it. `max` of 0 is `(0, false)`.
+    pub fn bound(&self, front_pos: u64, max: usize) -> (usize, bool) {
+        let Some(r) = self.front() else {
+            return (max, false);
+        };
+        let reach = front_pos.saturating_add(max as u64);
+        if r.pos >= reach {
+            return (max, false);
+        }
+        // (the record's first byte is among the read's)
+        if cfg!(feature = "fault-rightsq-bound-max") {
+            // (the negative control `fault-rightsq-bound-max`: the span's end is ignored, so a read goes on into later bytes)
+            return (max, true);
+        }
+        let to_end = r
+            .pos
+            .saturating_add(u64::from(r.span))
+            .saturating_sub(front_pos);
+        // (`min` with `max`, a `usize`, so the conversion cannot lose bits)
+        // (a record behind the front, a defect, is delivered with the read's first byte: never a read of 0 bytes, which a stream reader takes for the end)
+        let n = to_end.max(1).min(max as u64) as usize;
+        (n, true)
+    }
+
+    /// The commit of a read that leaves the stream's front at `new_front_pos`: the first record, if its first byte is before that position (the read took it), taken out. Clears
+    /// [`RightsQ::wait`] when a record leaves. At most one: [`RightsQ::bound`] ends a read at the first record's span.
+    pub fn take_front_if_before(&mut self, new_front_pos: u64) -> Option<E> {
+        if self.front()?.pos >= new_front_pos {
+            return None;
+        }
+        self.pop()
+    }
+
+    /// The first record's entry, taken out (the teardown of a destroyed end pays them one at a time). Clears [`RightsQ::wait`].
+    pub fn pop(&mut self) -> Option<E> {
+        if self.len == 0 {
+            return None;
+        }
+        let r = self.slots.get_mut(self.head)?.take()?;
+        self.head = self.slot(1);
+        self.len -= 1;
+        self.wait = false;
+        Some(r.e)
+    }
+
+    /// The records in stream order.
+    pub fn iter(&self) -> impl Iterator<Item = &RightsRec<E>> + '_ {
+        (0..self.len).filter_map(move |i| self.at(i))
     }
 }

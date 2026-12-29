@@ -143,7 +143,11 @@ impl Console {
                 }
                 Some(Status::ShouldWait) => {
                     if !self.serial_w_bound {
-                        self.bind(K_SERIAL_W, serial, signals::WRITABLE | signals::PEER_CLOSED);
+                        self.bind(
+                            K_SERIAL_W,
+                            serial,
+                            signals::WRITABLE | signals::PEER_CLOSED | signals::WRITE_SHUT,
+                        );
                         self.serial_w_bound = true;
                     }
                     return true;
@@ -212,7 +216,7 @@ impl Console {
                         self.bind(
                             K_TTY_W,
                             self.tty_sock,
-                            signals::WRITABLE | signals::PEER_CLOSED,
+                            signals::WRITABLE | signals::PEER_CLOSED | signals::WRITE_SHUT,
                         );
                         self.tty_w_bound = true;
                     }
@@ -552,7 +556,12 @@ impl Console {
                 return;
             }
             // (a refusal for room lowered WRITABLE until the line takes bytes: one wait, to the end of the window, for that or the close)
-            if sys::object_wait(serial, signals::WRITABLE | signals::PEER_CLOSED, deadline).status
+            if sys::object_wait(
+                serial,
+                signals::WRITABLE | signals::PEER_CLOSED | signals::WRITE_SHUT,
+                deadline,
+            )
+            .status
                 != 0
             {
                 return;

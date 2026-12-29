@@ -78,6 +78,7 @@ fn the_port_holds_what_the_entries_want() {
                         let w = Watch {
                             object: objects[(rng(&mut seed) % objects.len() as u64) as usize],
                             mask: (rng(&mut seed) % 3) as u32,
+                            edge: rng(&mut seed).is_multiple_of(2),
                         };
                         if !list.contains(&w) {
                             list.push(w);
@@ -126,4 +127,48 @@ fn the_port_holds_what_the_entries_want() {
             assert!(b.owner(key).is_some(), "step {step}: a binding nobody owns");
         }
     }
+}
+
+/// The kind of a binding is the watch's own, never the mask's: a watch that says `edge` is handed to `bind` as edge, and one on the very same object and bits that does not is handed as
+/// level (the user signals, bits 24 to 31, are used by other objects: SHUT_RD, a UDP socket's error), each under its own key.
+#[test]
+fn a_watch_is_edge_only_when_it_says_so_whatever_its_bits() {
+    let mut b: Bindings<u32> = Bindings::new();
+    let user_bits = 1u32 << 24 | 1 << 25;
+    let level = Watch {
+        object: 7,
+        mask: user_bits,
+        edge: false,
+    };
+    let edge = Watch {
+        edge: true,
+        ..level
+    };
+    let mut seen: Vec<(u64, Watch)> = Vec::new();
+    b.set(
+        1,
+        &[level, edge],
+        |k, w| {
+            seen.push((k, w));
+            Bound::Ok
+        },
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(seen.len(), 2, "two watches, two bindings");
+    assert!(seen.iter().any(|(_, w)| *w == level && !w.edge));
+    assert!(seen.iter().any(|(_, w)| *w == edge && w.edge));
+    // (unchanged: nothing is bound again)
+    let before = seen.len();
+    b.set(
+        1,
+        &[level, edge],
+        |k, w| {
+            seen.push((k, w));
+            Bound::Ok
+        },
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(seen.len(), before);
 }

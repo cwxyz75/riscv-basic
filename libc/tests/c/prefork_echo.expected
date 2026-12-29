@@ -1,0 +1,6 @@
+ok: a listener
+ok: a pipe the workers write a byte to for each connection they serve
+ok: eight clients each got their own echo
+ok: the workers served eight connections between them, each once
+ok: the four workers were ended
+done

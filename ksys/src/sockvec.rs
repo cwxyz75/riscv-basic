@@ -78,6 +78,8 @@ pub(crate) fn write<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>, vectored: bool
 
 fn write_in<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>, vectored: bool) -> Result<usize, Status> {
     let (flags, iov, total) = write_prelude(a, c, vectored)?;
+    // (OQ2: a `socket_writev`'s fourth argument is the handle to queue as a rights record with the bytes, 0 for none; a plain `socket_write`'s is its flags)
+    let carried = if vectored { a[3] } else { 0 };
     // (a plain write's one buffer is the registers': no vector is made for it)
     let one = [Iov {
         ptr: a[1],
@@ -87,16 +89,37 @@ fn write_in<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>, vectored: bool) -> Res
     let data = match gather(c, segs, total) {
         Ok(d) => d,
         // (OD440: the heap has no slab for the bytes: a write of up to PIPE_BUF to an empty socket still goes, through the end's reserve page)
-        Err(Status::NoMemory) if total <= abi::limits::PIPE_BUF => {
+        // (a write that carries a handle is not: its record is queued with the bytes, and the heap's last word is for the plain write the pipe's data needs)
+        Err(Status::NoMemory) if total <= abi::limits::PIPE_BUF && carried == 0 => {
             return write_reserved(a, c, segs, (total, flags))
         }
         Err(e) => return Err(e),
     };
+    send_gathered(a, c, (&data, flags), carried)
+}
+
+/// The gathered bytes of a write queued, with the handle `carried` (OQ2) when it is not 0 (a frame of its own: KT13).
+#[inline(never)]
+fn send_gathered<M: PhysMem>(
+    a: &[u64; 6],
+    c: &mut Ctx<'_, M>,
+    (data, flags): (&[u8], u64),
+    carried: u64,
+) -> Result<usize, Status> {
+    if carried != 0 {
+        return ipc::socket_write_rights_in(
+            &mut c.objs,
+            c.handles.table(),
+            (h(a, 0), abi::Handle(carried)),
+            (data, flags),
+            c.mem.ledger(),
+        );
+    }
     ipc::socket_write_in(
         &mut c.objs,
         &c.handles,
         h(a, 0),
-        &data,
+        data,
         flags,
         c.mem.ledger(),
     )
@@ -164,6 +187,14 @@ fn write_prelude<M: PhysMem>(
         ipc::socket_check(&c.objs, &c.handles, h(a, 0), Rights::WRITE)?;
         let (flags, iov, total) = read_vector(a, c, abi::socket_write_flags::ALL, true)?;
         ipc::socket_write_args(total, flags)?;
+        if a[3] != 0 {
+            // (OQ2, in the documented order: the joined length (a handle is placed at a byte's position, so an empty write has none), then the carried handle's
+            // BAD_HANDLE and ACCESS_DENIED, then NOT_SUPPORTED for a pair made without RIGHTS)
+            if total == 0 {
+                return Err(Status::InvalidArgs);
+            }
+            ipc::socket_rights_check(&c.objs, &c.handles, h(a, 0), h(a, 3))?;
+        }
         Ok((flags, iov, total))
     } else {
         let (len, flags) = (a[2] as usize, a[3]);
@@ -216,10 +247,24 @@ pub(crate) fn read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>, vectored: bool)
         len: a[2],
     }];
     let segs: &[Iov] = if vectored { &iov } else { &one };
+    // (OQ2: RIGHTS asks for the handle of the record the read takes, as the call's third result)
+    let want = flags & abi::socket_read_flags::RIGHTS != 0;
     if flags & abi::socket_read_flags::PEEK != 0 {
-        return peek(a, c, segs, max);
+        return peek(a, c, segs, max, want);
     }
-    read_claimed(a, c, segs, max, vectored)
+    read_claimed(a, c, (segs, max), (vectored, want))
+}
+
+/// Room for the handle a read with RIGHTS may take, made before anything is claimed (OQ2, H7): `Some(true)` when the table has a free slot and the memory for it. A
+/// frame of its own (KT13).
+#[inline(never)]
+fn rights_room<M: PhysMem>(c: &mut Ctx<'_, M>, want: bool) -> Result<Option<bool>, Status> {
+    if !want {
+        return Ok(None);
+    }
+    let t = c.handles.table();
+    t.reserve(1)?;
+    Ok(Some(t.room() > 0))
 }
 
 /// The claim, the copy and the commit of a read that is not a peek (a frame of its own: KT13).
@@ -227,19 +272,57 @@ pub(crate) fn read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>, vectored: bool)
 fn read_claimed<M: PhysMem>(
     a: &[u64; 6],
     c: &mut Ctx<'_, M>,
-    iov: &[Iov],
-    max: usize,
-    vectored: bool,
+    (iov, max): (&[Iov], usize),
+    (vectored, want): (bool, bool),
 ) -> Reply {
-    let mut claim = match read_copy(a, c, iov, max, vectored) {
+    let room = match rights_room(c, want) {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
+    let mut claim = match read_copy(a, c, (iov, max), (vectored, room)) {
         Ok(ReadCopied::Done(claim)) => claim,
         Ok(ReadCopied::Deferred(claim, iov)) => return defer(a, c, claim, iov, vectored),
         Err(e) => return fail(e),
     };
+    commit_read(c, &mut claim, want)
+}
+
+/// The commit of a read that copied (a frame of its own: KT13): with RIGHTS, the handle of the record it took goes in the table, in whose slot the room was made before the claim
+/// (the table is held from then to here).
+#[inline(never)]
+fn commit_read<M: PhysMem>(c: &mut Ctx<'_, M>, claim: &mut ipc::ReadClaim, want: bool) -> Reply {
     let n = claim.n();
-    match ipc::socket_commit(&mut c.objs, &mut claim, c.mem.ledger()) {
-        Ok(()) => Ok((Some(n as u64), None)),
+    if !want {
+        return match ipc::socket_commit(&mut c.objs, claim, c.mem.ledger()) {
+            Ok(()) => Ok((Some(n as u64), None)),
+            Err(e) => fail(e),
+        };
+    }
+    match ipc::socket_commit_rights(&mut c.objs, claim, c.mem.ledger()) {
+        Ok(taken) => Ok((
+            Some(n as u64),
+            Some(rights_handle(&mut c.objs, c.handles.table(), taken)),
+        )),
         Err(e) => fail(e),
+    }
+}
+
+/// The handle of the rights record a committed read took, put in the caller's table (0: it took none): the slot was made before the claim and the table is held since. A frame
+/// of its own (KT13).
+#[inline(never)]
+pub(crate) fn rights_handle(
+    objs: &mut ipc::Kobjs,
+    table: &mut kcore::handle::HandleTable,
+    taken: Option<kcore::handle::Entry>,
+) -> u64 {
+    let Some(e) = taken else { return 0 };
+    match table.insert(objs, e.obj, e.rights) {
+        Ok(h) => h.0,
+        Err(_) => {
+            // (not reached: the room was made and the table held; the handle is closed, not lost with a reference)
+            objs.release(e.obj);
+            0
+        }
     }
 }
 
@@ -293,11 +376,20 @@ enum ReadCopied {
 fn read_copy<M: PhysMem>(
     a: &[u64; 6],
     c: &mut Ctx<'_, M>,
-    iov: &[Iov],
-    max: usize,
-    vectored: bool,
+    (iov, max): (&[Iov], usize),
+    (vectored, room): (bool, Option<bool>),
 ) -> Result<ReadCopied, Status> {
-    let mut claim = ipc::socket_claim(&mut c.objs, &c.handles, h(a, 0), max)?;
+    let claim = ipc::socket_claim_rights(&mut c.objs, &c.handles, h(a, 0), max, room)?;
+    copy_claimed(c, claim, (iov, vectored))
+}
+
+/// The copy of a read's claim (a frame of its own: KT13): see `read_copy`.
+#[inline(never)]
+fn copy_claimed<M: PhysMem>(
+    c: &mut Ctx<'_, M>,
+    mut claim: ipc::ReadClaim,
+    (iov, vectored): (&[Iov], bool),
+) -> Result<ReadCopied, Status> {
     let n = claim.n();
     if let Err(e) = verify_destinations(c, iov, n) {
         ipc::socket_abort(&mut c.objs, &mut claim);
@@ -373,12 +465,39 @@ fn copy_out<M: PhysMem>(
     Ok(())
 }
 
-/// A PEEK read: the end's bytes copied to the buffers, a page at a time with no lock held, and nothing taken. A frame of its own (KT13).
+/// A PEEK read: the end's bytes copied to the buffers, a page at a time with no lock held, and nothing taken. With RIGHTS (OQ2, OD466 (2)): the third result is a
+/// **duplicate** of the handle of the record whose first byte the peeked bytes include (the peek is bounded at that record's span as a read is), made in the caller's table
+/// (QUOTA with no room, nothing else changed); 0 for none; [`abi::socket_read_flags::PEEK_REFUSED`] when the handle has no DUPLICATE right (nothing is made for it). A frame of
+/// its own (KT13).
 #[inline(never)]
-fn peek<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>, iov: &[Iov], max: usize) -> Reply {
+fn peek<M: PhysMem>(
+    a: &[u64; 6],
+    c: &mut Ctx<'_, M>,
+    iov: &[Iov],
+    max: usize,
+    want: bool,
+) -> Reply {
+    match peek_run(a, c, iov, max) {
+        Ok((n, rec)) if want => match peek_duplicate(c, rec) {
+            Ok(third) => Ok((Some(n as u64), Some(third))),
+            Err(e) => fail(e),
+        },
+        Ok((n, _)) => Ok((Some(n as u64), None)),
+        Err(e) => fail(e),
+    }
+}
+
+/// The peeked bytes copied to the caller's buffers a page at a time with no lock held, and the entry of the record they include, if any (a frame of its own: KT13).
+#[inline(never)]
+fn peek_run<M: PhysMem>(
+    a: &[u64; 6],
+    c: &mut Ctx<'_, M>,
+    iov: &[Iov],
+    max: usize,
+) -> Result<(usize, Option<kcore::handle::Entry>), Status> {
     let mut buf: Vec<u8> = Vec::new();
     if buf.try_reserve_exact(PAGE).is_err() {
-        return fail(Status::NoMemory);
+        return Err(Status::NoMemory);
     }
     buf.resize(PAGE, 0);
     let mut cur = Cursor::new(iov);
@@ -394,8 +513,19 @@ fn peek<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>, iov: &[Iov], max: usize) -
         pos = pos.saturating_add(bytes.len() as u64);
         Ok(())
     };
-    match ipc::socket_peek_copy(objs, handles, h(a, 0), max, &mut buf, &mut copy) {
-        Ok(n) => Ok((Some(n as u64), None)),
-        Err(e) => fail(e),
+    ipc::socket_peek_rights(objs, handles, h(a, 0), max, &mut buf, &mut copy)
+}
+
+/// The third result of a peek with RIGHTS: the duplicate of the record's handle, 0, or `PEEK_REFUSED`. A frame of its own (KT13).
+#[inline(never)]
+fn peek_duplicate<M: PhysMem>(
+    c: &mut Ctx<'_, M>,
+    rec: Option<kcore::handle::Entry>,
+) -> Result<u64, Status> {
+    let Some(e) = rec else { return Ok(0) };
+    if !e.rights.contains(Rights::DUPLICATE) {
+        return Ok(abi::socket_read_flags::PEEK_REFUSED);
     }
+    // (a duplicate of an object a read took and closed since the peek looked is of nothing: none)
+    Ok(ipc::socket_dup_entry(&mut c.objs, c.handles.table(), e)?.map_or(0, |h| h.0))
 }

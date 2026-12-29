@@ -33,6 +33,29 @@ use console::{Event, LineEditorN};
 /// editor keeps its 255, `console::MAX_LEN`).
 pub const CANON_MAX: usize = 4095;
 
+/// The in-band end-of-file byte of a terminal (Ctrl-D at an empty line, delivered in the stream like any byte).
+pub const EOF_BYTE: u8 = 0x04;
+
+/// What one read of a terminal takes of the bytes that wait at the front of its stream (`peeked`, the whole of what the read could take).
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Cut {
+    /// This many bytes, none of them the end-of-file byte and none after it (0 for nothing waiting).
+    Data(usize),
+    /// The end-of-file byte is first: the read takes that one byte and returns 0.
+    Eof,
+}
+
+/// The boundary of a terminal read (SC4, OD467): the bytes before the first end-of-file byte come out first, and a read takes no byte after it, so that what was typed
+/// after it is the next read's, whoever makes it (a program started later on the same terminal included). A read never goes past the boundary, and the boundary is never
+/// kept back in a buffer of the reader's own.
+pub fn eof_cut(peeked: &[u8]) -> Cut {
+    match peeked.iter().position(|&b| b == EOF_BYTE) {
+        Some(0) => Cut::Eof,
+        Some(i) => Cut::Data(i),
+        None => Cut::Data(peeked.len()),
+    }
+}
+
 /// What a chunk of serial input asks the server to do.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Input {
@@ -378,6 +401,43 @@ mod tests {
         input.push(b'\r');
         let i = t.serial_in(&input);
         assert_eq!(i.deliver.len(), 1001);
+    }
+
+    #[test]
+    fn a_terminal_read_stops_at_the_end_of_file_byte() {
+        assert_eq!(eof_cut(b""), Cut::Data(0));
+        assert_eq!(eof_cut(b"ab\n"), Cut::Data(3));
+        // the bytes before the boundary, then the boundary, never the bytes after it
+        assert_eq!(eof_cut(b"a\n\x04b\nc\n"), Cut::Data(2));
+        assert_eq!(eof_cut(b"\x04b\nc\n"), Cut::Eof);
+        assert_eq!(eof_cut(b"\x04"), Cut::Eof);
+        // only the first boundary counts: the next read finds the second
+        assert_eq!(eof_cut(b"x\x04\x04"), Cut::Data(1));
+        // taking what the cut says leaves the rest exactly (the boundary byte is taken alone, as an end of file)
+        let stream = b"a\n\x04b\n\x04\x04c";
+        let mut at = 0;
+        let mut seen: Vec<Option<&[u8]>> = Vec::new();
+        while at < stream.len() {
+            match eof_cut(&stream[at..]) {
+                Cut::Data(k) => {
+                    seen.push(Some(&stream[at..at + k]));
+                    at += k;
+                }
+                Cut::Eof => {
+                    seen.push(None);
+                    at += 1;
+                }
+            }
+        }
+        let want: Vec<Option<&[u8]>> = std::vec![
+            Some(&b"a\n"[..]),
+            None,
+            Some(&b"b\n"[..]),
+            None,
+            None,
+            Some(&b"c"[..])
+        ];
+        assert_eq!(seen, want);
     }
 
     #[test]

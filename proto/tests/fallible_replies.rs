@@ -107,6 +107,7 @@ fn a_listing_entry_by_entry_and_in_one_go_fails_cleanly() {
             id: 0,
             is_dir: false,
             is_link: false,
+            is_socket: false,
             name: n.as_bytes(),
         })
         .collect();
@@ -243,6 +244,7 @@ fn a_listing_built_entry_by_entry_is_the_encoded_page_and_fails_cleanly() {
                     id: 0,
                     is_dir: *d,
                     is_link: false,
+                    is_socket: false,
                     name: n,
                 })
                 .collect();

@@ -1,4 +1,4 @@
-//! The flags of an open description that every process holding it shares (DSC3, OD401, OD428): `O_NONBLOCK` and `SHUT_RD`. The protocol is
+//! The flags of an open description that every process holding it shares (DSC3, OD401, OD428): `O_NONBLOCK` and (for message sockets and UDP only: SC3, OD467, a stream socket's halves are the kernel socket's own state and signals) `SHUT_RD`/`SHUT_WR`. The protocol is
 //! `waitcore::shared`'s (checked under loom); this is the machine under it.
 //!
 //! A [`Shared`] is one word: the flags while only this process has the description, and the **description event** once it has crossed to another process
@@ -17,7 +17,21 @@ use rt::abi::signals::USER_MASK;
 use rt::sys;
 use waitcore::shared::{self, decode, Cell, Word};
 
-pub use waitcore::shared::{NONBLOCK, SHUT_RD};
+pub use waitcore::shared::{NONBLOCK, SHUT_RD, SHUT_WR};
+
+/// The description event's bit for "this description was bound" (D31): a flag of no state of its own, which a bind raises, **only for a description that has no record** (a record's
+/// holders hear a commit on the record's channel `R`, where `unixd` flips a change bit itself, OQ7), for the receives that wait for a name in this process or another that shares it by flags alone. It is not in `shared::ALL`:
+/// nothing reads it as a flag. The change bits that a commit to the record used to pulse here (`CHANGED_A`, `CHANGED_B`) are `unixd`'s, on `R`.
+const AUX_BOUND: u32 = 8;
+/// [`AUX_BOUND`] as the event's signal bit.
+pub const BOUND_BIT: u32 = bit(AUX_BOUND);
+
+/// The event's bit for "the description's record came or went" (`cross` made one, or a failed service detached it): **asserted** by each, **never lowered by anyone** and never read as a
+/// level. A receive that waits for a name binds it EDGE **before it reads `rec` or looks at the state**: a ring before the bind is reported once at the bind (the bit is up), a ring
+/// after it is a packet that stays, however many there are and whoever makes them or binds meanwhile: nothing can be missed, nothing flips back, and no waiter can erase what another
+/// needs. Not in `shared::ALL`.
+const AUX_MOVED: u32 = 16;
+pub const MOVED_BIT: u32 = bit(AUX_MOVED);
 
 /// The event's bit for a flag.
 const fn bit(flag: u32) -> u32 {
@@ -89,11 +103,14 @@ fn is_flag_event(ev: u64, others: &[u64]) -> bool {
 }
 
 /// The flags of one description.
-pub struct Shared(AtomicU64);
+pub struct Shared(AtomicU64, AtomicU64);
 
 impl Shared {
     pub const fn new(flags: u32) -> Shared {
-        Shared(AtomicU64::new(shared::local(flags & shared::ALL)))
+        Shared(
+            AtomicU64::new(shared::local(flags & shared::ALL)),
+            AtomicU64::new(0),
+        )
     }
 
     /// The flags of a description another process shares, from its event (`ev`, which is ours: the handle is closed with this): the description's flags are the
@@ -147,20 +164,50 @@ impl Shared {
         }
     }
 
+    /// Say that the description's record came or went: assert (write 1 to) the "moved" bit of the description event, if it has one (a waiter makes the event before it looks).
+    pub fn ring_moved(&self) {
+        if let Some(ev) = self.event() {
+            sys::object_signal(ev, 0, MOVED_BIT);
+        }
+    }
+
+    /// The event and the bit a waiter binds EDGE to be told of a record coming or going: `None` when the description is not shared. **Nobody ever lowers the bit**: a ring is a write of 1,
+    /// which an EDGE binding reports whether or not the bit was up, and a binding made while it is up reports it once at the bind.
+    pub fn moved_watch(&self) -> Option<(u64, u32)> {
+        Some((self.event()?, MOVED_BIT))
+    }
+
+    /// Raise the "bound" bit of the description event, if it has one (a description that was never shared has no waiter in another process, and a waiter in this one makes the event before it looks again).
+    pub fn ring_bound(&self) {
+        if let Some(ev) = self.event() {
+            sys::object_signal(ev, 0, BOUND_BIT);
+        }
+    }
+
     /// What a call takes at its start, for the flags it may need later.
     pub fn gate(&self) -> Gate {
+        let timeouts = self.1.load(Ordering::Relaxed);
         match decode(self.0.load(Ordering::SeqCst)) {
             Word::Local(f) => Gate {
                 ev: 0,
                 local: f,
                 dontwait: false,
+                timeouts,
             },
             Word::Shared(ev) => Gate {
                 ev,
                 local: 0,
                 dontwait: false,
+                timeouts,
             },
         }
+    }
+
+    /// `SO_RCVTIMEO` and `SO_SNDTIMEO` of the description, in milliseconds (0: none), for the stream reads and writes that wait. They are this process's own: a
+    /// description another process holds has its own copy of them, as the options of a descriptor that crossed `fork` are copies.
+    pub fn set_timeouts(&self, rcv_ms: u64, snd_ms: u64) {
+        let w = (rcv_ms.min(u64::from(u32::MAX)) << 32) | snd_ms.min(u64::from(u32::MAX));
+        self.1.store(w, Ordering::Relaxed);
     }
 }
 
@@ -180,6 +227,8 @@ pub struct Gate {
     local: u32,
     /// The call itself says not to wait (`MSG_DONTWAIT`).
     dontwait: bool,
+    /// `SO_RCVTIMEO` (high half) and `SO_SNDTIMEO` (low half) in milliseconds.
+    timeouts: u64,
 }
 
 impl Gate {
@@ -187,6 +236,24 @@ impl Gate {
     pub const fn dontwait(mut self, on: bool) -> Gate {
         self.dontwait |= on;
         self
+    }
+
+    /// The deadline of a read that waits (the clock's value past which it gives up), `u64::MAX` for none.
+    pub fn rcv_deadline(&self) -> u64 {
+        Self::deadline(self.timeouts >> 32)
+    }
+
+    /// The deadline of a write that waits.
+    pub fn snd_deadline(&self) -> u64 {
+        Self::deadline(self.timeouts & u64::from(u32::MAX))
+    }
+
+    fn deadline(ms: u64) -> u64 {
+        if ms == 0 {
+            u64::MAX
+        } else {
+            sys::clock_get().saturating_add(ms)
+        }
     }
 
     /// The flags: one `object_signals` when shared. Asked only when the call has met `SHOULD_WAIT`. `O_NONBLOCK` is up for a call that must not wait.
@@ -197,6 +264,31 @@ impl Gate {
             flags_of(sys::object_signals(self.ev).a1 as u32)
         };
         f | if self.dontwait { NONBLOCK } else { 0 }
+    }
+
+    /// Whether the call may wait, if that is known for nothing: `Some(false)` for `MSG_DONTWAIT` (the call says so, whoever holds the description) or a local `O_NONBLOCK`,
+    /// `Some(true)` for a local description that blocks, `None` when the event holds the flags and the call did not say (it costs an `object_signals`).
+    pub fn may_wait(&self) -> Option<bool> {
+        if self.dontwait {
+            Some(false)
+        } else {
+            self.local_flags().map(|f| f & NONBLOCK == 0)
+        }
+    }
+
+    /// The flags if they are in the word (the description is local): free. None when the event holds them, which costs an `object_signals`.
+    pub fn local_flags(&self) -> Option<u32> {
+        (self.ev == 0).then_some(self.local | if self.dontwait { NONBLOCK } else { 0 })
+    }
+
+    /// The binding that ends the sleep of a receive that waits for a name: `SHUT_RD` or the "bound" bit, if the description is shared. The bit is a latch: once a bind has rung it, a
+    /// level on it is up for good, and a receive that still finds the socket unbound (a bind it cannot learn of: no record service) would spin on it, so it waits for `SHUT_RD` alone.
+    pub fn shut_rd_or_bound_binding(&self) -> Option<(u64, u32)> {
+        if self.ev == 0 {
+            return None;
+        }
+        let up = sys::object_signals(self.ev).a1 as u32 & BOUND_BIT != 0;
+        Some((self.ev, bit(SHUT_RD) | if up { 0 } else { BOUND_BIT }))
     }
 
     /// The binding that ends a read's sleep when `SHUT_RD` is made: the event and the signal, if the description is shared.

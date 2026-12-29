@@ -39,6 +39,9 @@ struct flock { short l_type; short l_whence; long l_start; long l_len; int l_pid
 #define F_SEAL_GROW 0x0004
 #define F_SEAL_WRITE 0x0008
 #define F_DUPFD_CLOEXEC 1030
+/* the size of a pipe (SKT4): a power of two of at least one page, at most 1 MiB; F_SETPIPE_SZ needs the pipe's read end */
+#define F_SETPIPE_SZ 1031
+#define F_GETPIPE_SZ 1032
 #define O_NOCTTY 0400
 #define O_NOFOLLOW 0400000
 #define O_SYNC 04010000

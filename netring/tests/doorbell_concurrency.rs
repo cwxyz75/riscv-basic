@@ -1,7 +1,10 @@
-//! The doorbell handshake of NET-SPEC 5.5 under loom and shuttle: a producer publishes an entry and signals only when the
-//! consumer's waiting flag is set and the ring was empty; the consumer drains, sets the flag, **re-checks**, and only then
-//! sleeps. Property: once the producer is done, either the consumer has the entry or a doorbell is pending (it will wake and
-//! drain): a lost wakeup is impossible. Negative control: the consumer re-checks *before* setting the flag.
+//! The doorbell handshake of NET-SPEC 5.5 (as amended 2026-12-20, SKT9) under loom and shuttle: the doorbell is a user bit of the
+//! channel, and the sleeper's end of it is **bound** (for the bit, EDGE) before anything else; a producer publishes an entry and rings
+//! whenever the consumer's waiting flag reads 1 (not only when the ring was empty); the consumer drains, binds, raises the flag,
+//! **re-checks**, and only then sleeps. Property: once the producer is done, either the consumer has the entry or an edge is
+//! pending on its binding (it will wake and drain): a lost wakeup is impossible. A ring before the binding is made is no edge (the
+//! model starts the binding with nothing pending, the hardest case; the kernel also reports a bit already up once at the bind).
+//! Negative controls: the consumer re-checks *before* setting the flag; it raises the flag *before* it binds.
 //!   RUSTFLAGS="--cfg loom"    cargo test -p netring --release --test doorbell_concurrency
 //!   RUSTFLAGS="--cfg shuttle" cargo test -p netring --release --test doorbell_concurrency
 #![cfg(any(loom, shuttle))]
@@ -36,6 +39,8 @@ enum Variant {
     Right,
     /// Negative control 1: re-check the ring before setting the waiting flag.
     FlagAfterRecheck,
+    /// Negative control 3: the flag is raised (and the ring re-checked) before the binding is made: a ring in between is no edge.
+    FlagBeforeBind,
     /// Negative control 2: the right order, but without the fences (Dekker's store-load pattern with only
     /// acquire/release ordering: both sides can read the other's old value).
     NoFences,
@@ -43,6 +48,9 @@ enum Variant {
 
 struct World {
     mem: Shm,
+    /// The consumer's end of the channel is bound for the doorbell bit (EDGE).
+    bound: AtomicU32,
+    /// An edge is pending on the binding (a ring since it was made, not yet taken by a sleep).
     event: AtomicU32,
     consumed: AtomicU32,
     sleeping: AtomicU32,
@@ -59,7 +67,18 @@ fn drain(w: &World) {
 fn consumer(w: Arc<World>) {
     drain(&w);
     let r = Ring::new(&w.mem, RingId::RxUsed);
+    if w.v != Variant::FlagBeforeBind {
+        // the binding comes before the flag
+        w.bound.store(1, Ordering::SeqCst);
+    }
     match w.v {
+        Variant::FlagBeforeBind => {
+            while !announce(&w.mem, WAITING, || r.is_empty()) {
+                withdraw(&w.mem, WAITING);
+                drain(&w);
+            }
+            w.bound.store(1, Ordering::SeqCst);
+        }
         Variant::Right => {
             // step 1 to 3 of 5.5 as a loop: drain, announce, re-check; only an empty re-check may sleep
             while !announce(&w.mem, WAITING, || r.is_empty()) {
@@ -111,7 +130,8 @@ fn producer_one(w: &World, i: u32) {
     } else {
         must_signal(&w.mem, WAITING)
     };
-    if signal {
+    // the ring is `object_signal_peer`: an edge for a binding that exists, nothing for one that does not yet
+    if signal && w.bound.load(Ordering::SeqCst) == 1 {
         w.event.store(1, Ordering::SeqCst);
     }
 }
@@ -124,6 +144,7 @@ fn model_n(v: Variant, entries: u32) {
     let words = (2 * 4096) / 4;
     let w = Arc::new(World {
         mem: Shm((0..words).map(|_| AtomicU32::new(0)).collect()),
+        bound: AtomicU32::new(0),
         event: AtomicU32::new(0),
         consumed: AtomicU32::new(0),
         sleeping: AtomicU32::new(0),
@@ -184,5 +205,11 @@ fn the_handshake_loses_no_wakeup_with_several_entries() {
 #[test]
 fn setting_the_flag_after_the_recheck_is_caught() {
     let caught = std::panic::catch_unwind(|| explore(Variant::FlagAfterRecheck)).is_err();
+    assert!(caught, "the negative control must fail the model");
+}
+
+#[test]
+fn raising_the_flag_before_the_binding_is_caught() {
+    let caught = std::panic::catch_unwind(|| explore(Variant::FlagBeforeBind)).is_err();
     assert!(caught, "the negative control must fail the model");
 }

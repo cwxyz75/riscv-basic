@@ -183,6 +183,101 @@ impl<T: Object> crate::portwait::PortGates for CellGates<T> {
     }
 }
 
+/// The flag in a wait's or binding's `need` (D32: the count in the low 32 bits) that caps the count at the end's own low-water mark: the threshold is `min(n, mark)`. The end's READABLE
+/// is `fill >= mark` (the word), so a capped count is reached when `fill >= n` or the word shows READABLE.
+pub const CAPPED: u64 = 1 << 32;
+
+/// What an object shows the waiters and bindings that watch it (D32): its **signal word** and its **fill**, derived in the same take of its lock (and its peer's) and stored
+/// together. A waiter or a binding with no byte count looks at the word alone; one with a count `min` looks at the word with its READABLE decided by the fill
+/// ([`Shown::for_min`]): "at least `min` bytes are queued, or the stream has ended, or the peer can add no more".
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Shown {
+    pub word: u32,
+    pub fill: u32,
+}
+
+/// What a mutation asserted of an object, as its bindings are told (WOB3, D32): `bits` are the signals it wrote to 1 that the object's word shows (a rise or an assertion
+/// that is up: what an EDGE binding with no count accumulates); `raw` the bits the mutation wrote to 1 whether or not the word shows them (a write below the end's low-water mark
+/// asserts READABLE and the word does not show it: a binding with a byte count, which is not the end's mark's, hears it); and the fill before the mutation, so that a count's
+/// threshold crossed with no write (the stream ended, a read put back) is heard too.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Asserted {
+    pub bits: u32,
+    pub raw: u32,
+    pub prev_fill: u32,
+    /// The word the object showed before the mutation (a capped count: its READABLE before, the end's own, is part of what the count was before).
+    pub prev_word: u32,
+}
+
+impl Asserted {
+    /// Nothing asserted (and no fill known before: nothing crossed).
+    pub const NONE: Asserted = Asserted {
+        bits: 0,
+        raw: 0,
+        prev_fill: u32::MAX,
+        prev_word: u32::MAX,
+    };
+
+    /// Only `bits`, as the word shows them (the objects that carry no count).
+    pub const fn bits(bits: u32) -> Asserted {
+        Asserted {
+            bits,
+            raw: bits,
+            prev_fill: u32::MAX,
+            prev_word: u32::MAX,
+        }
+    }
+
+    /// Everything the object shows is asserted, as a new EDGE binding is told what is up when it is made.
+    pub const fn all_up(shown: Shown) -> Asserted {
+        Asserted {
+            bits: shown.word,
+            raw: shown.word | abi::signals::READABLE,
+            prev_fill: 0,
+            prev_word: 0,
+        }
+    }
+
+    /// What an EDGE binding that asks for `min` bytes (0: none) hears of this mutation, given what the object shows now: the bits of the word, with READABLE decided by the
+    /// count: asserted when the count is reached **and** a write asserted READABLE or the count was not reached before.
+    pub fn heard_with(self, shown: Shown, need: u64) -> u32 {
+        if need == 0 {
+            return self.bits;
+        }
+        let min = need as u32;
+        let up = shown.for_min(need) & abi::signals::READABLE != 0;
+        // (a capped count was already reached before when the end's own READABLE was up)
+        let was_up = self.prev_fill >= min
+            || (need & CAPPED != 0 && self.prev_word & abi::signals::READABLE != 0);
+        let crossed = self.raw & abi::signals::READABLE != 0 || !was_up;
+        (self.bits & !abi::signals::READABLE)
+            | if up && crossed {
+                abi::signals::READABLE
+            } else {
+                0
+            }
+    }
+}
+
+impl Shown {
+    /// The word as a waiter that asks for `min` bytes sees it (0: no count, the word as it is). Only READABLE depends on the count: the other bits are the object's.
+    /// The negative control `fault-wait-threshold-strict` takes the count as passed, not reached.
+    pub fn for_min(self, need: u64) -> u32 {
+        if need == 0 {
+            return self.word;
+        }
+        let min = need as u32;
+        let reached = if cfg!(feature = "fault-wait-threshold-strict") {
+            self.fill > min
+        } else {
+            self.fill >= min
+        };
+        // (capped: the count is `min(n, the end's mark)`; the fill reaches the mark exactly when the end's own READABLE is up, so no mark need be known here)
+        let reached = reached || (need & CAPPED != 0 && self.word & abi::signals::READABLE != 0);
+        (self.word & !abi::signals::READABLE) | if reached { abi::signals::READABLE } else { 0 }
+    }
+}
+
 /// What the registry needs from the objects it stores.
 pub trait Object: Send + 'static {
     /// What a slot keeps under its second lock (class `Portq`, OSP4): a port's queue, `()` for every other kind of registry.
@@ -256,12 +351,23 @@ pub trait Object: Send + 'static {
     /// ready list follows its bindings). Called by `Registry::settle`'s cascade (`kcore::observe`) with the object's signals as they are now.
     /// `asserted` is what the mutation asserted of the object's signals (WOB3: the bits it wrote to 1, a rise or not), which an EDGE binding accumulates.
     /// Returns whether the port's ready list changed.
-    fn binding_signals(&mut self, _slot: u32, _signals: Option<u32>, _asserted: u32) -> bool {
+    fn binding_signals(
+        &mut self,
+        _slot: u32,
+        _signals: Option<Shown>,
+        _asserted: Asserted,
+    ) -> bool {
         false
     }
     /// The signal word this object shows, from its own state and its peer's (if it has one and it is live) (WOB1: what the stored word of an observing
     /// registry is kept equal to; a timer's signal is in its own body, OSP4). The default shows none.
     fn signal_word(&self, _peer: Option<&Self>) -> u32 {
+        0
+    }
+    /// The object's **fill** (D32): the count a waiter's own threshold is compared with, from the object's own state and its peer's, derived with the signal word in the same
+    /// take. A socket end's is the bytes a read can take now (`usize::MAX`, here `u32::MAX`, when what is queued is all there will be): a waiter that asks for `n` bytes is told
+    /// READABLE exactly when the fill is at least `n` ([`Shown::for_min`]). The default is 0: no other kind carries a count.
+    fn fill(&self, _peer: Option<&Self>) -> u32 {
         0
     }
     /// The calls made from this object (a channel end's, `kcore::observe::CallMap`: a record for each live call, kept in the end's body, under its lock; CALL2). None
@@ -290,9 +396,14 @@ pub trait Object: Send + 'static {
     fn q_binding_signals(
         _q: &mut Self::Q,
         _slot: u32,
-        _signals: Option<u32>,
-        _asserted: u32,
+        _signals: Option<Shown>,
+        _asserted: Asserted,
     ) -> bool {
+        false
+    }
+    /// Does the binding in `slot` of what `Q` keeps carry a byte count (D32)? Asked when it joins its object's list, to count the objects' bindings that need a change of
+    /// the fill told.
+    fn q_binding_counted(_q: &Self::Q, _slot: u32) -> bool {
         false
     }
     /// `for_each_watched` of what `Q` keeps.
@@ -353,8 +464,8 @@ pub trait Object: Send + 'static {
     }
 }
 
-/// An object's list of the port bindings that name it (`Slot::binds`): (port, the binding's slot in the port), ordered.
-pub(crate) type Binds = crate::fbox::FBox<crate::fmap::FMap<(ObjId, u32), ()>>;
+/// An object's list of the port bindings that name it (`Slot::binds`): (port, the binding's slot in the port), ordered; the value is whether the binding carries a byte count (D32: `Slot::thr` counts those).
+pub(crate) type Binds = crate::fbox::FBox<crate::fmap::FMap<(ObjId, u32), bool>>;
 
 pub struct Slot<T> {
     pub(crate) gen: u64,
@@ -384,6 +495,11 @@ pub struct Slot<T> {
     /// The stored signal word (WOB1: kept equal to what the object's state derives by `Registry::settle`, in a registry that observes) and the list of the
     /// observers waiting on the object (`kcore::observe`): head and tail records, `NIL` for none.
     pub(crate) sig: u32,
+    /// The stored fill, kept equal to what `Object::fill` derives together with `sig` (D32): what a waiter's byte count is compared with under this lock.
+    pub(crate) fill: u32,
+    /// How many bindings with a byte count are joined to `binds` (D32; exact: the value of each `binds` entry says whether it is one): while it is not 0 a change of the fill alone is
+    /// told to the bindings (a count's threshold can be crossed with no bit changing).
+    pub(crate) thr: u32,
     pub(crate) ol: crate::obsrec::ObsList,
 }
 
@@ -415,6 +531,8 @@ impl<T> Slot<T> {
             binds: None,
             bind_reserved: 0,
             sig: 0,
+            fill: 0,
+            thr: 0,
             ol: crate::obsrec::ObsList::EMPTY,
         }
     }
@@ -788,13 +906,16 @@ impl<T: Object> Shared<T> {
                     out = f(q);
                 }
             });
-            if out.is_some()
-                && s.binds
-                    .as_mut()
-                    .and_then(|b| b.remove(&(port, slot)))
-                    .is_some()
-            {
-                s.watchers = s.watchers.saturating_sub(1);
+            if out.is_some() {
+                if let Some(counted) = s.binds.as_mut().and_then(|b| b.remove(&(port, slot))) {
+                    s.watchers = s.watchers.saturating_sub(1);
+                    if counted {
+                        s.thr = s.thr.saturating_sub(1);
+                    }
+                    if s.watchers == 0 {
+                        s.thr = 0;
+                    }
+                }
             }
         });
         if reached.is_none() {
@@ -1703,6 +1824,8 @@ impl<T: Object> Shared<T> {
             }
             slot.bind_reserved = 0;
             slot.sig = 0;
+            slot.fill = 0;
+            slot.thr = 0;
             slot.ol = crate::obsrec::ObsList::EMPTY;
             slot.gen
         })
@@ -1715,8 +1838,11 @@ impl<T: Object> Shared<T> {
         let id = ObjId { index, gen };
         // (WOB1) a new object shows what its own state shows (a pair's ends are settled when they are linked)
         if self.obs.on() {
-            let word = crate::observe::derived_word_in(&*self.cells, id).unwrap_or(0);
-            with_slot_in(&*self.cells, id, |s| s.sig = word);
+            let shown = crate::observe::derived_shown_in(&*self.cells, id).unwrap_or_default();
+            with_slot_in(&*self.cells, id, |s| {
+                s.sig = shown.word;
+                s.fill = shown.fill;
+            });
         }
         id
     }
@@ -2683,6 +2809,18 @@ impl<T: Object> Registry<T> {
         self.with_slot(id, |slot| slot.refs += 1).is_some()
     }
 
+    /// Take another reference **and shade the object in the same hold of its slot's lock** (SW1): for a reference made from an entry copied out of a queue, where the
+    /// queue's own count no longer covers the object (a duplicate made from a peeked record). A pass dooms a candidate by compare-and-swap of its mark under this lock
+    /// ([`Cx::doom_candidate`]), so either the doom came first and the object is not live here (`false`), or this shade made it live for the pass. `false` if the id is not live.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: refs is bounded by the handle quota
+    pub fn retain_shaded(&self, id: ObjId) -> bool {
+        self.with_slot(id, |slot| {
+            slot.refs += 1;
+            self.shared.shade(id);
+        })
+        .is_some()
+    }
+
     /// Drop a reference; destroy the object, and whatever that frees in turn, when it was the last (ORG1: on the call's own **dying list**; a body that
     /// needs the owner's cleanup waits on it for its payer, `dying_step`). `&self`: the call's answer and list are its own (ORG4).
     pub(crate) fn release_with(&self, c: (&mut Answer, &mut crate::dying::Dying), id: ObjId) {
@@ -3480,12 +3618,15 @@ pub(crate) fn bound_remove_in<T: Object>(
     slot: u32,
 ) {
     with_binds_in(cells, obj, |s| {
-        if s.binds
-            .as_mut()
-            .and_then(|b| b.remove(&(port, slot)))
-            .is_some()
-        {
+        if let Some(counted) = s.binds.as_mut().and_then(|b| b.remove(&(port, slot))) {
             s.watchers = s.watchers.saturating_sub(1);
+            // (exact: a counted binding that leaves takes its unit of `thr`, so a long-lived uncounted binding is not cascaded for a count that is gone)
+            if counted {
+                s.thr = s.thr.saturating_sub(1);
+            }
+            if s.watchers == 0 {
+                s.thr = 0;
+            }
         }
     });
 }

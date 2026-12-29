@@ -687,6 +687,9 @@ static void edge_network(void) {
     struct pollfd p = {c, POLLOUT, 0};
     struct epoll_event ev;
     CHECK(poll(&p, 1, 5000) == 1 && (p.revents & POLLERR), "edge: refused");
+    /* the refusal is a level of the connection (CONNECT_FAILED, never cleared): a poll that asks for something else now looks at a failed connect with nothing to wait for, and says so at once */
+    struct pollfd pw = {c, POLLOUT | POLLIN, 0};
+    CHECK(poll(&pw, 1, 5000) == 1 && (pw.revents & POLLERR), "edge: a poll that asks for more, after the refusal, is told at once");
     int rep = epoll_create1(0);
     CHECK(ADD(rep, c, EPOLLOUT | ET, 4) == 0 && epoll_wait(rep, &ev, 1, 0) == 1 && (ev.events & EPOLLERR) && none(rep),
           "edge: added after the refusal: told once");

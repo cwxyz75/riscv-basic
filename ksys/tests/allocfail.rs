@@ -130,6 +130,76 @@ fn scenarios() -> Vec<Scenario> {
                 ]
             },
         },
+        // (OQ2) a pair made with RIGHTS: the ring is made before anything is charged, so a failure at any allocation is NO_MEMORY with nothing made or charged
+        Scenario {
+            name: "socket_create_with_rights",
+            run: |w, go| {
+                vec![go(
+                    w,
+                    nr::SOCKET_CREATE,
+                    [0, abi::socket_create_flags::RIGHTS, 0, 0, 0, 0],
+                )]
+            },
+        },
+        // (OQ2) a write that carries a handle, a read of it with RIGHTS, and a peek that duplicates a record's handle: a failure at any allocation is NO_MEMORY with the handle
+        // still the sender's (nothing queued), the record still queued (a read), or nothing made (a peek)
+        Scenario {
+            name: "socket_write_carrying_a_handle_then_peek_and_read_it",
+            run: |w, go| {
+                let (x, y) = w.ok(
+                    nr::SOCKET_CREATE,
+                    [0, abi::socket_create_flags::RIGHTS, 0, 0, 0, 0],
+                );
+                let (x, y) = (x.unwrap(), y.unwrap());
+                let e = w.ok(nr::EVENT_CREATE, [0; 6]).0.unwrap();
+                w.poke(BASE + 0x100, b"abc");
+                let rec = BASE + 0x4F00;
+                let iov = BASE + 0x4F40;
+                let mut v = Vec::new();
+                v.extend_from_slice(&(BASE + 0x100).to_le_bytes());
+                v.extend_from_slice(&3u64.to_le_bytes());
+                w.poke(iov, &v);
+                let words = |flags: u64| -> Vec<u8> {
+                    [1u64, iov, 1, flags]
+                        .iter()
+                        .flat_map(|x| x.to_le_bytes())
+                        .collect()
+                };
+                w.poke(rec, &words(0));
+                let sent = go(w, nr::SOCKET_WRITEV, [x, rec, 32, e, 0, 0]);
+                // (the read buffers: one at BASE + 0x2000)
+                let mut rv = Vec::new();
+                rv.extend_from_slice(&(BASE + 0x2000).to_le_bytes());
+                rv.extend_from_slice(&8u64.to_le_bytes());
+                w.poke(iov, &rv);
+                let mut out = vec![sent];
+                w.poke(
+                    rec,
+                    &words(abi::socket_read_flags::PEEK | abi::socket_read_flags::RIGHTS),
+                );
+                out.push(go(w, nr::SOCKET_READV, [y, rec, 32, 0, 0, 0]));
+                w.poke(rec, &words(abi::socket_read_flags::RIGHTS));
+                out.push(go(w, nr::SOCKET_READV, [y, rec, 32, 0, 0, 0]));
+                out
+            },
+        },
+        // (OQ2) `channel_read` with PEEK and DUP: the entries are copied into room made before the lock, the duplicates after it
+        Scenario {
+            name: "channel_read_peek_dup",
+            run: |w, go| {
+                let (x, y) = w.pair(nr::CHANNEL_CREATE);
+                let e = w.ok(nr::EVENT_CREATE, [0; 6]).0.unwrap();
+                w.poke(BASE, b"hello");
+                w.poke(BASE + 0x100, &e.to_le_bytes());
+                w.ok(nr::CHANNEL_WRITE, [x, BASE, 5, BASE + 0x100, 1, 0]);
+                let f = abi::channel_read_flags::PEEK | abi::channel_read_flags::DUP;
+                vec![go(
+                    w,
+                    nr::CHANNEL_READ,
+                    [y, BASE + 0x200, 64, BASE + 0x300, 4, f],
+                )]
+            },
+        },
         Scenario {
             name: "port_bind_rearm_unbind",
             run: |w, go| {

@@ -1,7 +1,7 @@
 //! NLIM3: every charge and refund of a listener's connections (the record at the SYN, the buffers at the last ACK, the move to the
 //! accepting stream, the release), against the account and the pool, with the pool whole at the end of every history.
 use proto::net::Pressure;
-use proto::netledger::{admit, release, Charge, Ledger, Starved};
+use proto::netledger::{admit, release, Charge, Ledger, Refused};
 use svc::{Accounts, Limits, ROOT};
 
 fn limits(pool_bytes: u64) -> Limits {
@@ -112,21 +112,23 @@ fn a_connection_that_was_never_accepted_goes_back_whole_from_the_record_alone() 
 }
 
 #[test]
-fn accepting_refunds_the_record_and_moves_the_buffers_to_the_stream() {
+fn accepting_charges_the_caller_and_ends_the_listeners_charge_at_the_match() {
     let (mut a, mut p) = world(1 << 20);
     let (lacc, sacc) = (
         a.open(ROOT, client()).unwrap(),
         a.open(ROOT, client()).unwrap(),
     );
     let mut l = Ledger::new();
-    // the stream paid its own record when its accept was posted
-    assert!(admit(&mut a, &mut p, sacc, 300, false, true));
     assert!(admit(&mut a, &mut p, lacc, 300, false, true));
     l.admitted(5, lacc, 300);
     assert!(admit(&mut a, &mut p, lacc, 4_000, true, true));
     l.admitted(5, lacc, 4_000);
-    assert_eq!(used(&a), 4_600);
-    assert!(l.accepted(&mut a, &mut p, 5, sacc, false).is_ok());
+    assert_eq!(used(&a), 4_300, "while it queues the listener pays for it");
+    let moved = l.accepted(&mut a, &mut p, 5, sacc, 300).unwrap();
+    assert_eq!(
+        (moved.from, moved.buffers, moved.record),
+        (lacc, 4_000, 300)
+    );
     assert_eq!(
         l.get(5),
         Some(&Charge {
@@ -138,7 +140,7 @@ fn accepting_refunds_the_record_and_moves_the_buffers_to_the_stream() {
     assert_eq!(
         used(&a),
         4_300,
-        "the listener's record went back; the stream's own and the buffers stay"
+        "the listener's record and buffers went back; the caller's stream record and the buffers are charged"
     );
     // the stream closes while the connection drains: its own record is now held over by the connection (the stream's close does not
     // refund it); the release gives the buffers and that record back, and the pool is whole
@@ -148,8 +150,7 @@ fn accepting_refunds_the_record_and_moves_the_buffers_to_the_stream() {
 }
 
 #[test]
-fn an_accept_whose_stream_account_cannot_take_the_buffers_changes_nothing_and_release_still_refunds(
-) {
+fn an_accept_whose_caller_cannot_be_charged_changes_nothing_and_release_still_refunds() {
     let mut a = Accounts::new(limits(1 << 20)).unwrap();
     let mut p = Pressure::new(1 << 20);
     let lacc = a.open(ROOT, client()).unwrap();
@@ -160,9 +161,9 @@ fn an_accept_whose_stream_account_cannot_take_the_buffers_changes_nothing_and_re
     assert!(admit(&mut a, &mut p, lacc, 4_000, true, true));
     l.admitted(9, lacc, 4_000);
     assert_eq!(
-        l.accepted(&mut a, &mut p, 9, small, false),
-        Err(proto::netledger::Refused::Quota),
-        "the stream's account is too small: its own limit, which the pool's room does not cure"
+        l.accepted(&mut a, &mut p, 9, small, 300),
+        Err(Refused::Quota),
+        "the caller's account is too small: its own limit, which the pool's room does not cure"
     );
     assert_eq!(
         l.get(9),
@@ -171,10 +172,58 @@ fn an_accept_whose_stream_account_cannot_take_the_buffers_changes_nothing_and_re
             buffers: 4_000,
             held_over: 300
         }),
-        "nothing moved"
+        "nothing moved: the connection is still the listener's, at the head of its queue"
     );
     assert_eq!(used(&a), 4_300);
     l.released(&mut a, &mut p, 9);
+    assert_eq!(used(&a), 0);
+}
+
+/// OD442 (1): the listener's charge ends at the match, so a pool that is full of the queue's own records still has the room for the stream that
+/// takes one: the accept loop of a full queue is never kept out.
+#[test]
+fn a_pool_full_of_queued_connections_still_accepts_one() {
+    let (mut a, mut p) = world(900);
+    let (lacc, sacc) = (
+        a.open(ROOT, client()).unwrap(),
+        a.open(ROOT, client()).unwrap(),
+    );
+    let mut l = Ledger::new();
+    for c in 0..3u32 {
+        assert!(admit(&mut a, &mut p, lacc, 300, false, true));
+        l.admitted(c, lacc, 300);
+    }
+    assert!(!admit(&mut a, &mut p, sacc, 300, false, true), "full");
+    assert!(l.accepted(&mut a, &mut p, 0, sacc, 300).is_ok());
+    assert_eq!(used(&a), 900, "the queue's record became the stream's");
+    assert_eq!(l.get(1).unwrap().account, lacc, "the others still queue");
+}
+
+/// A caller that has gone after the match (OD442 (5)): the connection is the listener's again, exactly as it was, and the pool is whole.
+#[test]
+fn an_accept_whose_caller_has_gone_puts_the_connection_back_as_it_was() {
+    let (mut a, mut p) = world(1 << 20);
+    let (lacc, sacc) = (
+        a.open(ROOT, client()).unwrap(),
+        a.open(ROOT, client()).unwrap(),
+    );
+    let mut l = Ledger::new();
+    assert!(admit(&mut a, &mut p, lacc, 300, false, true));
+    l.admitted(2, lacc, 300);
+    assert!(admit(&mut a, &mut p, lacc, 2_000, true, true));
+    l.admitted(2, lacc, 2_000);
+    let before = Charge {
+        account: lacc,
+        buffers: 2_000,
+        held_over: 300,
+    };
+    let moved = l.accepted(&mut a, &mut p, 2, sacc, 300).unwrap();
+    // (netd closes the stream, which gives back its record, and then puts the connection back)
+    release(&mut a, &mut p, sacc, 300);
+    l.unaccepted(&mut a, &mut p, 2, moved);
+    assert_eq!(l.get(2), Some(&before));
+    assert_eq!(used(&a), 2_300);
+    l.released(&mut a, &mut p, 2);
     assert_eq!(used(&a), 0);
 }
 
@@ -213,9 +262,20 @@ fn random_histories_leave_the_pool_whole() {
                 }
                 2 => {
                     if let Some(c) = alive.pop() {
-                        if next() % 2 == 0 && admit(&mut a, &mut p, stream, 300, false, true) {
-                            stream_records += 300;
-                            assert!(l.accepted(&mut a, &mut p, c, stream, false).is_ok());
+                        match next() % 3 {
+                            0 => {
+                                if l.accepted(&mut a, &mut p, c, stream, 300).is_ok() {
+                                    stream_records += 300;
+                                }
+                            }
+                            1 => {
+                                // (the caller went after the match: everything goes back)
+                                if let Ok(m) = l.accepted(&mut a, &mut p, c, stream, 300) {
+                                    release(&mut a, &mut p, stream, 300);
+                                    l.unaccepted(&mut a, &mut p, c, m);
+                                }
+                            }
+                            _ => {}
                         }
                         l.released(&mut a, &mut p, c);
                     }
@@ -246,157 +306,21 @@ fn random_histories_leave_the_pool_whole() {
     }
 }
 
-#[test]
-fn a_refused_post_is_told_once_when_memory_is_back_and_not_before() {
-    let mut s = Starved::new();
-    assert!(!s.ready(1 << 20, 300, true), "nobody is waiting");
-    assert!(s.reserve() && s.reserve(), "two listeners keep their room");
-    s.push(7);
-    s.push(3);
-    assert_eq!(s.len(), 2);
-    assert!(
-        !s.ready(299, 300, true),
-        "the pool has no room for the record"
-    );
-    assert!(
-        !s.ready(1 << 20, 300, false),
-        "the heap, asked now, has no room"
-    );
-    assert!(s.ready(300, 300, true));
-    assert_eq!(s.pop(), Some(7), "oldest first");
-    assert_eq!(s.pop(), Some(3));
-    assert!(s.is_empty());
-    assert!(
-        !s.ready(1 << 20, 300, true),
-        "told once: nothing more to say"
-    );
-    assert_eq!(s.pop(), None);
-    s.release();
-    s.release();
-}
-
-/// `push` allocates nothing: with the room kept by `reserve` it never grows the queue, however often listeners are refused and told.
-#[test]
-fn recording_a_refusal_allocates_nothing() {
-    let mut s = Starved::new();
-    for _ in 0..4 {
-        assert!(s.reserve());
-    }
-    let cap = s.capacity();
-    for round in 0..50u64 {
-        for k in 0..4 {
-            s.push(round * 4 + k);
-        }
-        while s.pop().is_some() {}
-    }
-    assert_eq!(s.capacity(), cap, "the queue never grew");
-}
-
-#[test]
-fn a_prepaid_accept_keeps_the_connections_record_as_the_streams_own() {
-    // the pool holds exactly the listener's queued record: the stream could not be charged its own at the post
-    let (mut a, mut p) = world(300);
-    let (lacc, sacc) = (
-        a.open(ROOT, client()).unwrap(),
-        a.open(ROOT, client()).unwrap(),
-    );
-    let mut l = Ledger::new();
-    assert!(admit(&mut a, &mut p, lacc, 300, false, true));
-    l.admitted(4, lacc, 300);
-    assert!(
-        !admit(&mut a, &mut p, sacc, 300, false, true),
-        "the post could not be charged: the pool is full of the queue's records"
-    );
-    assert!(l.accepted(&mut a, &mut p, 4, sacc, true).is_ok());
-    assert_eq!(used(&a), 300, "nothing refunded and nothing more charged");
-    assert_eq!(
-        l.get(4),
-        Some(&Charge {
-            account: sacc,
-            buffers: 0,
-            held_over: 300
-        })
-    );
-    // the stream's channel closing while the connection lives on holds the record over, as ever; release gives it back
-    assert_eq!(l.released(&mut a, &mut p, 4), Some(sacc));
-    assert_eq!(used(&a), 0);
-}
-
-/// The ROOM flow as far as the host reaches it (netd's `listener_request`, `wake_starved` and `refund`, over the ledger's own pieces): a
-/// pool full of records refuses a post, the listener's key is starved and not told while the pool is full, one record's release makes the
-/// room and tells it exactly once, and the post then succeeds.
-#[test]
-fn a_full_pool_refuses_a_post_and_tells_the_listener_once_when_room_returns() {
-    const CONN: u64 = 300;
-    let (mut a, mut p) = world(3 * CONN);
-    let acc = a.open(ROOT, client()).unwrap();
-    let mut starved = Starved::new();
-    let mut l = Ledger::new();
-    for c in 0..3u32 {
-        assert!(admit(&mut a, &mut p, acc, CONN, false, true));
-        l.admitted(c, acc, CONN);
-    }
-    // a post: charged a stream's record, refused (NO_BUFFERS), the listener starved
-    let left = |a: &Accounts| a.stream_left(ROOT);
-    assert!(!admit(&mut a, &mut p, acc, CONN, false, true));
-    assert!(starved.reserve());
-    starved.push(11);
-    assert!(
-        !starved.ready(left(&a), CONN, true),
-        "nothing is told while the pool is full"
-    );
-    // a connection of that listener is released: the room is back, and the listener is told once
-    l.released(&mut a, &mut p, 1);
-    assert!(starved.ready(left(&a), CONN, true));
-    assert_eq!(starved.pop(), Some(11));
-    assert!(!starved.ready(left(&a), CONN, true), "told once");
-    // the client posts again and is admitted; the heap's room is asked at the time, not remembered from a refusal
-    assert!(admit(&mut a, &mut p, acc, CONN, false, true));
-    assert!(!admit(&mut a, &mut p, acc, CONN, false, true), "full again");
-    starved.push(11);
-    assert!(
-        !starved.ready(left(&a), CONN, false),
-        "the heap has no room now: not told"
-    );
-    l.released(&mut a, &mut p, 0);
-    assert!(
-        starved.ready(left(&a), CONN, true),
-        "the heap has room again, from whatever freed it: told"
-    );
-}
-
-#[test]
-fn a_queued_connection_pays_for_its_accept_when_the_pool_or_the_account_is_full_and_only_then() {
-    use proto::netledger::queue_prepays;
-    assert!(queue_prepays(true, false, 1), "the pool is full of records");
-    assert!(
-        queue_prepays(false, true, 5),
-        "the account is full of its own queue's records"
-    );
-    assert!(!queue_prepays(true, false, 0), "nothing queued to pay");
-    assert!(!queue_prepays(false, true, 0));
-    assert!(
-        !queue_prepays(false, false, 3),
-        "a refusal the record does not cure"
-    );
-}
-
-/// A stream that cannot take a connection's buffers because the pool has not that much left says so (`Pool`, which `ROOM` cures), and one whose
-/// own account is full says `Quota` (which it does not).
+/// A caller whose charge the pool cannot take says `Pool` (`ENOBUFS`), and one whose own account is full says `Quota`.
 #[test]
 fn an_accept_refused_for_the_pool_says_pool() {
-    use proto::netledger::Refused;
     let (mut a, mut p) = world(1_000);
     let lacc = a.open(ROOT, client()).unwrap();
     let sacc = a.open(ROOT, client()).unwrap();
     let mut l = Ledger::new();
     assert!(admit(&mut a, &mut p, lacc, 300, false, true));
     l.admitted(3, lacc, 300);
-    assert!(admit(&mut a, &mut p, lacc, 600, true, true));
-    l.admitted(3, lacc, 600);
+    // (another account holds most of what is left)
+    assert!(admit(&mut a, &mut p, sacc, 600, false, true));
     assert_eq!(
-        l.accepted(&mut a, &mut p, 3, sacc, false),
+        l.accepted(&mut a, &mut p, 3, sacc, 900),
         Err(Refused::Pool),
-        "the pool has 100 left and the buffers are 600"
+        "the pool has 700 once the listener's record is back, and the stream wants 900"
     );
+    assert_eq!(used(&a), 900, "nothing changed");
 }

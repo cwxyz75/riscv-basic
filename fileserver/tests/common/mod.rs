@@ -199,6 +199,7 @@ fn kind_of(k: memfs::Kind) -> Kind {
     match k {
         memfs::Kind::Dir => Kind::Dir,
         memfs::Kind::Symlink => Kind::Symlink,
+        memfs::Kind::Socket => Kind::Socket,
         _ => Kind::File,
     }
 }
@@ -235,7 +236,15 @@ pub struct MemBackend {
     pub lender_refusal: Option<i32>,
     /// Refuse the next `set_size` with this status (a truncate that fails after the connection is made).
     pub set_size_refusal: Option<i32>,
+    /// A server that cannot hold a channel (`fsd`): `MKSOCK` answers `NOT_SUPPORTED`.
+    pub no_sockets: bool,
+    /// The duplicates `connsock` made (`DUP_BASE` and up), each with the node's handle it is a duplicate of.
+    pub dups: u64,
+    pub dup_of: BTreeMap<u64, u64>,
 }
+
+/// The first number `connsock` hands out for a duplicate (a made-up number: the model has no kernel).
+pub const DUP_BASE: u64 = 50_000;
 
 /// The first handle number `open_data` hands out (a made-up number: the model has no kernel).
 pub const STREAM_BASE: u64 = 9000;
@@ -261,6 +270,9 @@ impl MemBackend {
             lenders_closed: 0,
             lender_refusal: None,
             set_size_refusal: None,
+            no_sockets: false,
+            dups: 0,
+            dup_of: BTreeMap::new(),
         }
     }
 
@@ -463,6 +475,42 @@ impl Backend for MemBackend {
             .symlink(dir, name, target, root)
             .map(|_| ())
             .map_err(|e| err_status(e, name.len()))
+    }
+
+    fn mksock(
+        &mut self,
+        dir: u32,
+        name: &[u8],
+        mode: u32,
+        ty: u8,
+        with_owner: bool,
+        handle: u64,
+    ) -> Result<(), i32> {
+        self.live()?;
+        if self.no_sockets {
+            return Err(abi::status::Status::NotSupported.code());
+        }
+        let tag = with_owner.then_some(handle);
+        self.fs
+            .mksock(dir, name, mode, ty, handle, tag)
+            .map(|_| ())
+            .map_err(|e| err_status(e, name.len()))
+    }
+
+    fn connsock(&mut self, node: u32) -> Result<(u8, u64), i32> {
+        let (ty, h) = self.fs.socket_of(node).map_err(|e| match e {
+            memfs::Error::Invalid => status::BAD_REQUEST,
+            e => err_status(e, 0),
+        })?;
+        // (a duplicate: the model makes a number of its own for each, and says which handle it is of)
+        self.dups += 1;
+        let d = DUP_BASE + self.dups;
+        exempt(|| self.dup_of.insert(d, h));
+        Ok((ty, d))
+    }
+
+    fn dead_handle(&mut self) -> Option<u64> {
+        self.fs.take_dead_handle()
     }
 
     fn is_readonly(&mut self, node: u32) -> bool {
@@ -885,6 +933,8 @@ impl Fixture {
                         2
                     } else if e.is_link {
                         3
+                    } else if e.is_socket {
+                        4
                     } else {
                         1
                     },

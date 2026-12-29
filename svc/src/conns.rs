@@ -4,7 +4,6 @@
 //! drains (the runtime waits on the client's WRITABLE, which means room for a maximum-size message, OF3; a reply refused for quota or memory is not held: the runtime answers the request with that status); the held bytes are charged to the
 //! connection's account; and a hold older than the timeout ends the connection.
 
-use crate::cookies::{CookieBegin, CookieTable};
 use crate::{AccountId, Accounts, Refuse};
 use falloc::{FMap, FSet, FVec, NoMemory, Reserved};
 
@@ -38,10 +37,6 @@ struct Conn<C> {
     state: C,
     account: AccountId,
     held: Option<Held>,
-    /// The cookies of the connection's `Connect` and `Accept` requests (OD207).
-    cookies: CookieTable,
-    /// The server asked to hear when the held reply is delivered (`watch_unheld`).
-    watch_unheld: bool,
 }
 
 /// The connections of one server, keyed by the number the port binding reports.
@@ -109,8 +104,6 @@ impl<C> ConnTable<C> {
                     state,
                     account,
                     held: None,
-                    cookies: CookieTable::new(),
-                    watch_unheld: false,
                 },
             )
             .reserved();
@@ -119,47 +112,14 @@ impl<C> ConnTable<C> {
 
     /// Remove a connection, releasing its connection charge and anything it was holding.
     pub fn remove(&mut self, accounts: &mut Accounts, key: u64) -> Option<C> {
-        let mut c = self.map.remove(&key)?;
+        let c = self.map.remove(&key)?;
         self.by_acct.remove(&(c.account, key));
-        c.cookies.release_all(accounts, c.account);
         if let Some(h) = &c.held {
             accounts.release_held(c.account, h.bytes.len() as u32);
             self.holds.remove(&(h.since, key));
         }
         accounts.release_conn(c.account);
         Some(c.state)
-    }
-
-    /// A `Connect` or `Accept` with `cookie` has arrived (see [`CookieTable::begin`]). `None`: no such connection.
-    pub fn begin_cookie(
-        &mut self,
-        accounts: &mut Accounts,
-        key: u64,
-        cookie: u32,
-    ) -> Option<CookieBegin> {
-        let c = self.map.get_mut(&key)?;
-        Some(c.cookies.begin(accounts, c.account, cookie))
-    }
-
-    /// The notice that answers `cookie` is being sent (see [`CookieTable::record`]).
-    pub fn record_cookie(&mut self, accounts: &mut Accounts, key: u64, cookie: u32, notice: &[u8]) {
-        if let Some(c) = self.map.get_mut(&key) {
-            c.cookies.record(accounts, c.account, cookie, notice);
-        }
-    }
-
-    /// Forget `cookie` (see [`CookieTable::forget`]).
-    pub fn forget_cookie(&mut self, accounts: &mut Accounts, key: u64, cookie: u32) {
-        if let Some(c) = self.map.get_mut(&key) {
-            c.cookies.forget(accounts, c.account, cookie);
-        }
-    }
-
-    /// How many cookies the connection remembers, and what they are charged.
-    pub fn cookies_held(&self, key: u64) -> Option<(usize, u32)> {
-        self.map
-            .get(&key)
-            .map(|c| (c.cookies.len(), c.cookies.charged()))
     }
 
     pub fn get(&self, key: u64) -> Option<&C> {
@@ -172,30 +132,6 @@ impl<C> ConnTable<C> {
 
     pub fn account(&self, key: u64) -> Option<AccountId> {
         self.map.get(&key).map(|c| c.account)
-    }
-
-    /// Ask to be told when the reply held for `key` is delivered: `true` if one is held and no ask was made (a flag in the connection, no
-    /// allocation); the delivery then takes the ask back with `take_watch`.
-    pub fn watch_unheld(&mut self, key: u64) -> bool {
-        match self.map.get_mut(&key) {
-            Some(c) if c.held.is_some() && !c.watch_unheld => {
-                c.watch_unheld = true;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// Has the ask been made and not answered (`watch_unheld`)?
-    pub fn watching(&self, key: u64) -> bool {
-        self.map.get(&key).is_some_and(|c| c.watch_unheld)
-    }
-
-    /// Take back the ask made with `watch_unheld`: `true` if there was one.
-    pub fn take_watch(&mut self, key: u64) -> bool {
-        self.map
-            .get_mut(&key)
-            .is_some_and(|c| core::mem::take(&mut c.watch_unheld))
     }
 
     /// Is a reply being held for this connection (so it must not be read again)?

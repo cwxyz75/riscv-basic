@@ -26,7 +26,7 @@ use falloc::{FSet, FVec, NoMemory, OrAbort, Reserved};
 #[allow(deprecated)]
 // (`HeapRoom` below: the probe the servers not yet on falloc still call, until their own tickets, FA6-FA13)
 use svc::Room;
-use svc::{AccountId, Accounts, ConnTable, CookieBegin, Limits};
+use svc::{AccountId, Accounts, ConnTable, Limits};
 
 pub use proto::frame::Frame;
 use proto::frame::FRAME_MAX;
@@ -201,21 +201,19 @@ pub struct Core<C> {
     defer: bool,
     /// The port keys of the back-end channels (`watch_backend`).
     backends: FSet<u64>,
-    /// Connections whose held reply the server wants to hear of when it is delivered (`notify_unheld`), and those delivered since (`take_unheld`).
-    unheld: svc::DeliveryWatch,
     /// Replies to calls that had ended (`Core::callers_gone`).
     caller_gone: u64,
 }
 
-/// What `Core::notify_unheld` found.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Unheld {
-    /// No reply is held for the connection: nothing will be said, what the server wanted to wait for is already so.
-    NotHeld,
-    /// It will be said, by `pop_unheld`, when the held reply is delivered.
-    Watching,
-    /// The heap has no room to promise it: the server decides (the stack starves the listener at once).
-    NoRoom,
+/// What [`Core::reply_now`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivered {
+    /// The call heard the reply.
+    Yes,
+    /// The call had ended (its client timed out, was interrupted or went): the reply was dropped.
+    CallerGone,
+    /// The reply was refused (quota, memory) or the connection is gone.
+    No,
 }
 
 /// A reply not yet written: the connection, its channel, the bytes and the handle that goes with them.
@@ -281,7 +279,6 @@ impl<C> Core<C> {
             pending: None,
             defer: false,
             backends: FSet::new(),
-            unheld: svc::DeliveryWatch::new(),
             caller_gone: 0,
         }
     }
@@ -371,36 +368,6 @@ impl<C> Core<C> {
             // (a connection the port cannot watch cannot be served)
             self.close_conn(key);
         }
-    }
-
-    /// A `Connect` or `Accept` with `cookie` has arrived on connection `key` (OD207; see `svc::CookieTable`).
-    pub fn begin_cookie(&mut self, key: u64, cookie: u32) -> CookieBegin {
-        self.conns
-            .begin_cookie(&mut self.accounts, key, cookie)
-            .unwrap_or(CookieBegin::InFlight)
-    }
-
-    /// Remember the notice that answers `cookie` on `key`, and send it there.
-    pub fn send_cookie_notice(
-        &mut self,
-        key: u64,
-        cookie: u32,
-        notice: impl Into<FVec<u8>>,
-    ) -> Sent {
-        let notice: FVec<u8> = notice.into();
-        self.conns
-            .record_cookie(&mut self.accounts, key, cookie, &notice);
-        self.send(key, notice, None)
-    }
-
-    /// Forget `cookie` of `key` (a request that ended without a notice).
-    pub fn forget_cookie(&mut self, key: u64, cookie: u32) {
-        self.conns.forget_cookie(&mut self.accounts, key, cookie);
-    }
-
-    /// The cookies the connection remembers and what they cost its account.
-    pub fn cookies_held(&self, key: u64) -> Option<(usize, u32)> {
-        self.conns.cookies_held(key)
     }
 
     /// The wait of `run`: with a reply kept back, `channel_reply_wait` writes it and waits; else `port_wait_many`. The wait's status and how many
@@ -631,9 +598,6 @@ impl<C> Core<C> {
     /// End a connection: unwatch and close its channel, drop a held reply (and the handle it carried), and
     /// queue its state for `pop_closed`.
     pub fn close_conn(&mut self, key: u64) {
-        if self.conns.take_watch(key) {
-            self.unheld.cancel();
-        }
         // (a reply sent before the close reaches the client before the end of the channel does)
         if self.keeps_reply_for(key) {
             self.flush();
@@ -697,6 +661,49 @@ impl<C> Core<C> {
     /// - Any other refusal: the handle is closed and the connection ends, which the client sees as PEER_CLOSED.
     pub fn reply(&mut self, req: Req, bytes: impl Into<FVec<u8>>, handle: Option<u64>) -> Sent {
         self.send_vec(req.key, bytes, handle, req.rid, true)
+    }
+
+    /// The reply to the call `req`, written **now** (not kept back with the pass's other replies), and whether the call was still there to hear it (SKT2): a
+    /// server that did something on the strength of the answer being delivered (a connection handed to the caller of `Accept`) learns here that the caller
+    /// has gone (`CallerGone`, counted as [`Core::callers_gone`]) and undoes it. A reply the kernel refuses for quota or memory is answered as [`Core::reply`] answers it
+    /// and is `No`, as is any other failure (the connection ended). `req` must be a call (reply id not 0).
+    pub fn reply_now(&mut self, req: Req, bytes: impl Into<FVec<u8>>) -> Delivered {
+        let bytes: FVec<u8> = bytes.into();
+        self.flush();
+        let Some(slot) = self.conns.get(req.key) else {
+            return Delivered::No;
+        };
+        if req.rid == 0 {
+            return Delivered::No;
+        }
+        let p = Pending {
+            key: req.key,
+            ch: slot.ch,
+            bytes,
+            handle: None,
+            rid: req.rid,
+            answers: true,
+        };
+        let r = sys::channel_reply(
+            p.ch,
+            p.rid,
+            p.bytes.as_ptr(),
+            p.bytes.len(),
+            core::ptr::null(),
+            0,
+        );
+        match r.status() {
+            Some(Status::Ok) => Delivered::Yes,
+            Some(Status::CallerGone) => {
+                self.caller_gone += 1;
+                Delivered::CallerGone
+            }
+            s => {
+                // (refused for quota or memory: answered with the status; any other refusal ends the connection)
+                self.replied(p, s);
+                Delivered::No
+            }
+        }
     }
 
     /// How many requests were answered with a refusal's status because the kernel refused their reply for quota or memory ([`Core::reply`]).
@@ -907,45 +914,9 @@ impl<C> Core<C> {
         }
     }
 
-    /// Ask to hear when the reply held for `key` has been delivered (`pop_unheld`). The ask is a flag in the connection and the room for its
-    /// answer is reserved here, so that the delivery, which may come when the heap is refusing, allocates nothing.
-    pub fn notify_unheld(&mut self, key: u64) -> Unheld {
-        if !self.conns.is_held(key) {
-            return Unheld::NotHeld;
-        }
-        if self.conns.watching(key) {
-            // (already asked: the earlier ask answers both)
-            return Unheld::Watching;
-        }
-        // (a listener kept the room for its answer when it was made, `reserve_delivery_slot`: a connection that did not has none)
-        if !self.unheld.ask() {
-            return Unheld::NoRoom;
-        }
-        if !self.conns.watch_unheld(key) {
-            self.unheld.cancel();
-        }
-        Unheld::Watching
-    }
-
-    /// Keep the room, before a listener is made, for the answers of its asks to hear a held refusal delivered (`notify_unheld`). `false`: the
-    /// heap has none, and the listener is refused NO_MEMORY. With it an ask never lacks room for its answer.
-    pub fn reserve_delivery_slot(&mut self) -> bool {
-        self.unheld.reserve_slot()
-    }
-
-    /// A listener that reserved is gone.
-    pub fn release_delivery_slot(&mut self) {
-        self.unheld.release_slot();
-    }
-
     /// Is a reply held for `key` (for a client with no room)?
     pub fn is_held(&self, key: u64) -> bool {
         self.conns.is_held(key)
-    }
-
-    /// Has a held reply that was asked about been delivered, and not yet taken (`take_unheld`)? Work for the next pass.
-    pub fn has_unheld(&self) -> bool {
-        self.unheld.has_done()
     }
 
     /// Make the room for what admitting one more connection allocates (what `try_add_conn` asks): the real reservation, not a probe, so the admission that
@@ -970,12 +941,6 @@ impl<C> Core<C> {
         let target = want.max(self.closed.capacity().saturating_mul(2));
         self.closed
             .try_reserve_exact(target.saturating_sub(self.closed.len()))
-    }
-
-    /// A connection whose held reply was delivered and that asked (`notify_unheld`), one at a time; one that ended is not among them. When
-    /// none is left and none is watched, the room reserved for them goes back.
-    pub fn pop_unheld(&mut self) -> Option<u64> {
-        self.unheld.pop()
     }
 
     /// A reply to `key` is kept back.
@@ -1095,13 +1060,9 @@ impl<C> Core<C> {
         }
     }
 
-    /// A held message was answered with a refusal instead of being delivered: whoever asked to hear of its delivery hears it now, and the connection is bound for
+    /// A held message was answered with a refusal instead of being delivered: the connection is bound for
     /// requests again (`r` is what the answer was; a connection the port cannot watch ends).
     fn served_again(&mut self, key: u64, ch: u64, r: Sent) -> Sent {
-        if self.conns.take_watch(key) {
-            // (room was reserved when the ask was made: this allocates nothing)
-            self.unheld.delivered(key);
-        }
         if self.bind(key, ch, Watch::Requests) {
             r
         } else {
@@ -1125,10 +1086,6 @@ impl<C> Core<C> {
         let r = sys::channel_write(ch, h.bytes.as_ptr(), h.bytes.len(), hs.as_ptr(), n);
         match r.status() {
             Some(Status::Ok) => {
-                if self.conns.take_watch(key) {
-                    // (room was reserved when the ask was made: this allocates nothing)
-                    self.unheld.delivered(key);
-                }
                 if !self.bind(key, ch, Watch::Requests) {
                     // (a connection the port cannot watch cannot be served)
                     self.close_conn(key);

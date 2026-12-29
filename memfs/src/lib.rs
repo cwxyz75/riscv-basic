@@ -330,6 +330,8 @@ pub enum Kind {
     Image,
     /// A symbolic link: a relative target that nothing here ever follows.
     Symlink,
+    /// A bound local socket (SKT6, OD434): a node that holds one handle, the write end of the socket's channel.
+    Socket,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -364,6 +366,9 @@ pub enum Error {
     /// The heap (or the creating job's quota) refused memory the operation needed (OD409 (7)): not a `Limits` figure, which is `Quota`.
     NoMemory,
 }
+
+/// The handle of a socket node that has none: a node whose making failed (never a handle the kernel gives).
+const NO_HANDLE: u64 = u64::MAX;
 
 /// The owner of nodes made when the owner asked for is gone: it has no room, and nothing is charged to it.
 const NO_OWNER: OwnerId = OwnerId::MAX;
@@ -400,7 +405,17 @@ enum Data<F> {
         len: u64,
     },
     Symlink(Vec<u8>),
+    /// A socket node: its type (`proto::file::sock`), the handle the server keeps (taken when the node goes: `Fs::take_dead_handle`) and the tag the server watches
+    /// it by when the owner's end closing is to remove the node.
+    Socket {
+        ty: u8,
+        handle: u64,
+        tag: Option<u64>,
+    },
 }
+
+/// What a socket node's handle is charged to the account that made the node (a kernel object of the server's job that the account's program caused, as a lender is: STR17).
+pub const SOCKET_COST: usize = 1024;
 
 struct Node<F> {
     /// Name length plus overhead, charged to `max_meta` while the node lives.
@@ -473,6 +488,10 @@ pub struct Fs<S: Store = ChunkStore> {
     steps: Cell<u64>,
     /// The owner new nodes are made for (`set_actor`).
     actor: OwnerId,
+    /// How many socket nodes are live, and the handles of those that are gone, not yet taken (`take_dead_handle`). The vector's room is made when a socket node is,
+    /// for every live one, so that a node's removal never needs memory.
+    sockets: usize,
+    dead: Vec<u64>,
 }
 
 /// What an index entry of `key` costs: the key, the node's id and the set's own overhead.
@@ -487,6 +506,7 @@ fn node_size<F>(n: &Node<F>) -> u64 {
         Data::Dir(m) => m.len() as u64,
         Data::Image { len, .. } => *len,
         Data::Symlink(t) => t.len() as u64,
+        Data::Socket { .. } => 0,
     }
 }
 
@@ -568,6 +588,8 @@ impl<S: Store> Fs<S> {
             #[cfg(any(test, feature = "model"))]
             steps: Cell::new(0),
             actor: ROOT_OWNER,
+            sockets: 0,
+            dead: Vec::new(),
         }
     }
 
@@ -928,6 +950,7 @@ impl<S: Store> Fs<S> {
             Data::Dir(_) => Kind::Dir,
             Data::Image { .. } => Kind::Image,
             Data::Symlink(_) => Kind::Symlink,
+            Data::Socket { .. } => Kind::Socket,
         })
     }
 
@@ -1069,8 +1092,108 @@ impl<S: Store> Fs<S> {
         match self.node(id)?.data {
             Data::Image { offset, len } => Ok((offset, len)),
             Data::Dir(_) => Err(Error::IsDirectory),
-            Data::File { .. } | Data::Symlink(_) => Err(Error::NotFound),
+            Data::File { .. } | Data::Symlink(_) | Data::Socket { .. } => Err(Error::NotFound),
         }
+    }
+
+    /// Make the socket node `name` in `dir`, holding `handle` (the write end of the socket's channel), of type `ty`, with the permission bits `mode` (the `posix.mode` attribute, as `chmod`
+    /// sets it). `tag`, if the server is to watch the owner's end of the channel, is what it names the node by (`socket_tag`). The account (the actor) pays for the node and its handle
+    /// (`SOCKET_COST`). On an error nothing is made and the handle is still the caller's; on success the tree has it, and gives it back through `take_dead_handle` when the node goes.
+    pub fn mksock(
+        &mut self,
+        dir: NodeId,
+        name: &[u8],
+        mode: u32,
+        ty: u8,
+        handle: u64,
+        tag: Option<u64>,
+    ) -> Result<NodeId, Error> {
+        if !self.actor_room(SOCKET_COST) || !self.owner_room(self.actor, SOCKET_COST) {
+            return Err(Error::Quota);
+        }
+        // (room for the handle of every live socket node, this one too, to wait to be taken: the removal of a node must not fail)
+        self.dead
+            .try_reserve(self.sockets + 1)
+            .map_err(|_| Error::NoMemory)?;
+        let id = self.insert(dir, name, Data::Socket { ty, handle, tag }, 0)?;
+        let owner = self.actor;
+        // (the node is the handle's until the mode is set: an attribute that cannot be had takes the node out again, without giving the handle back to the queue)
+        if let Err(e) = self.attr_set(
+            id,
+            proto::file::ATTR_POSIX_MODE,
+            AttrType::U64,
+            &u64::from(mode).to_le_bytes(),
+        ) {
+            if let Ok(Node {
+                data: Data::Socket { handle: h, .. },
+                ..
+            }) = self.node_mut(id)
+            {
+                *h = NO_HANDLE;
+            }
+            let _ = self.unlink(dir, name);
+            return Err(e);
+        }
+        self.sockets += 1;
+        self.owner_charge(owner, SOCKET_COST);
+        self.node_mut(id)?.hold_cost = SOCKET_COST;
+        Ok(id)
+    }
+
+    /// Take the socket node `id` out of its directory (its owner has gone, or the making of it was not finished), as an `unlink` does. `unmake_sock` also gives its handle back to the
+    /// caller, who still has it: nothing is queued to be closed.
+    pub fn remove_socket(&mut self, id: NodeId) -> Result<(), Error> {
+        let n = self.node(id)?;
+        if !matches!(n.data, Data::Socket { .. }) {
+            return Err(Error::Invalid);
+        }
+        let (parent, name) = (n.parent, n.name.clone());
+        self.unlink(parent, &name)
+    }
+
+    /// [`Fs::remove_socket`] for a node whose handle the caller keeps (the server could not finish making it): the handle is not queued to be closed.
+    pub fn unmake_sock(&mut self, id: NodeId) -> Result<(), Error> {
+        let was = match &mut self.node_mut(id)?.data {
+            Data::Socket { handle, .. } => Some(core::mem::replace(handle, NO_HANDLE)),
+            _ => None,
+        };
+        let r = self.remove_socket(id);
+        if r.is_err() {
+            // (the node is still there: it keeps its handle, and the count that goes with it)
+            if let (Some(h), Ok(n)) = (was, self.node_mut(id)) {
+                if let Data::Socket { handle, .. } = &mut n.data {
+                    *handle = h;
+                }
+            }
+        }
+        r
+    }
+
+    /// The type and handle of the socket node `id` (`Invalid` for a node that is not one, `IsDirectory` for a directory).
+    pub fn socket_of(&self, id: NodeId) -> Result<(u8, u64), Error> {
+        match &self.node(id)?.data {
+            Data::Socket { ty, handle, .. } => Ok((*ty, *handle)),
+            Data::Dir(_) => Err(Error::IsDirectory),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// The tag a socket node was made with, if it was made to be watched.
+    pub fn socket_tag(&self, id: NodeId) -> Option<u64> {
+        match &self.nodes.get(id as usize)?.as_ref()?.data {
+            Data::Socket { tag, .. } => *tag,
+            _ => None,
+        }
+    }
+
+    /// A handle of a socket node that has gone (unlinked, replaced by a rename, or freed with its directory), for the server to close; one at a time, `None` when there are no more.
+    pub fn take_dead_handle(&mut self) -> Option<u64> {
+        self.dead.pop()
+    }
+
+    /// How many socket nodes are live.
+    pub fn socket_count(&self) -> usize {
+        self.sockets
     }
 
     /// Remove the entry `name` of `dir`. A directory must be empty. The node itself lives on
@@ -1285,6 +1408,14 @@ impl<S: Store> Fs<S> {
                         }
                     }
                     Data::Image { .. } | Data::Symlink(_) => {}
+                    Data::Socket { handle, .. } => {
+                        // (what the account paid for the node's handle comes back, and the handle goes to the server to close: the room for it was made with the node)
+                        self.owner_credit(n.owner, n.hold_cost);
+                        self.sockets = self.sockets.saturating_sub(1);
+                        if handle != NO_HANDLE {
+                            self.dead.push(handle);
+                        }
+                    }
                 }
             }
             self.free.push(id);
@@ -1306,7 +1437,7 @@ impl<S: Store> Fs<S> {
                 .ok_or(Error::NoMemory),
             Data::Dir(_) => Err(Error::IsDirectory),
             Data::Image { .. } => Err(Error::ReadOnly),
-            Data::Symlink(_) => Err(Error::Invalid),
+            Data::Symlink(_) | Data::Socket { .. } => Err(Error::Invalid),
         }
     }
 
@@ -1328,7 +1459,7 @@ impl<S: Store> Fs<S> {
         let old_len = match &n.data {
             Data::Dir(_) => return Err(Error::IsDirectory),
             Data::Image { .. } => return Err(Error::ReadOnly),
-            Data::Symlink(_) => return Err(Error::Invalid),
+            Data::Symlink(_) | Data::Socket { .. } => return Err(Error::Invalid),
             Data::File { len, .. } => *len,
         };
         if n.readonly {
@@ -1370,7 +1501,7 @@ impl<S: Store> Fs<S> {
         match &n.data {
             Data::Dir(_) => return Err(Error::IsDirectory),
             Data::Image { .. } => return Err(Error::ReadOnly),
-            Data::Symlink(_) => return Err(Error::Invalid),
+            Data::Symlink(_) | Data::Socket { .. } => return Err(Error::Invalid),
             Data::File { .. } => {}
         }
         if n.readonly {

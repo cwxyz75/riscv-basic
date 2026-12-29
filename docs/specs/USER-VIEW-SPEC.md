@@ -642,3 +642,21 @@ It changes sections 4, 8, 9, 10, 14, 15 and 16.
     - UVI4, "A terminal's foreground job is a handle the shell gave it, and an event reaches only that job", becomes: "A terminal's foreground is a process group of its session, set through `pidd`, and a key's signal reaches only that group. The escape key cannot be turned off by a program."
     - New, **UVI9**: a signal is delivered once or stays pending; none is dropped, by a full connection or by a race with a sleep.
     - New, **UVI10**: no program can name a process outside its scope and the scopes nested inside it; a program in a new scope cannot name its starter or anything else outside.
+
+## Amendment 2026-12-26: `/svc/unix` is in the service directory (D31, OD458) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("The other spec changes you had are approved as well", on the list of amendments that `unixd` needs). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+Section 7's layout of `/svc` gains the name **`unix`**: the service that holds the state of local sockets that more than one process holds (S9-SPEC, amendment 2026-12-26 (fourth)). A program's view has it if the profile gives it, like any name (OD97). A program without the name still uses local sockets, and one that is given a socket by `fork`, `exec` or `SCM_RIGHTS` shares its state through the record the sender made; without the name it cannot make a new record, and the description is shared by its flags alone.
+
+## Amendment 2026-12-26 (second): `/svc/unix` keeps no handles (OD465) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("You may change the specs as you've described", on the one-queue plan whose amendment text is in `docs/records/onequeue-plan-2026-12-26.md`). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes the amendment of 2026-12-26: `/svc/unix` keeps the state of a shared local socket and none of its handles (S9-SPEC, amendment 2026-12-26 (sixth)).
+
+## Amendment 2026-12-26 (third): the read half's shut state of a stream is the socket's (SC3, OD467) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("yes", accepting the recommendations of the split-conduits audit, `docs/records/split-conduits-audit-2026-12-26.md`, including TCP `SHUT_RD` discarding what arrives and the change to the frozen kernel spec under the epic's one ABI bump). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes the sentence "`O_NONBLOCK` and the read half's shut state are bits of one kernel event": for a stream (TCP, `socketpair`, connected AF_UNIX) only `O_NONBLOCK` is a bit of the description's event; the read half's shut state is the socket's (S9-SPEC, amendment 2026-12-26 (eighth)). For message sockets both stay bits of the event.

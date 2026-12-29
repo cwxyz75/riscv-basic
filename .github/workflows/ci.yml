@@ -115,9 +115,28 @@ jobs:
       - name: Build the host tests without running them (the feature gate)
         if: ${{ needs.changes.outputs.smoke != 'true' }}
         run: make compile-tests
-      - name: kcore's host tests (the epic gate)
+      - name: kcore's host tests, the library, the documentation and the files `a` to `o` (the epic gate; `p` to `z` are `host (kcore, part 2)`)
         if: ${{ needs.changes.result != 'success' || needs.changes.outputs.smoke == 'true' }}
-        run: cargo test -p kcore
+        run: |
+          cargo test -p kcore --lib --test '[a-o]*'
+          cargo test -p kcore --doc
+
+  # The second half of kcore's host tests (TESTING.md, "Budgets"): the integration test files from `p` to `z` (`host` runs the library, the documentation tests and `a` to `o`;
+  # `scripts/check_job_coverage.py` fails on a file in neither or both). The epic gate only.
+  host-kcore-2:
+    name: host (kcore, part 2)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Warnings are errors (OD405)
+        run: sh scripts/ci_deny_warnings.sh
+      - run: cargo test -p kcore --test '[p-z]*'
 
   # The host tests of every crate but kcore, apart from `host` so the two run side by side (TESTING.md, "Budgets"). The epic gate only, like
   # every job that runs a test (OD405): the feature gate builds.
@@ -138,7 +157,7 @@ jobs:
         run: python3 scripts/refused_devices.py --self-test
       - name: The boot harness refuses more harts in flight than the host has cores, and chaos packs its boots to fit (OD183)
         run: python3 scripts/host_cores.py --self-test
-      - run: cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p kshared -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc
+      - run: cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p kshared -p sockshim -p unixshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc
       - name: falloc's release-build contract (an insert outside its reserve is an Err, not a panic; FA1)
         run: cargo test -p falloc --release --test insert_reserved
 
@@ -227,6 +246,20 @@ jobs:
       - name: The ticket lock, the futex table, the sync words, park, the FP claim, ran-on and the CPU clocks under loom
         run: make os-models-loom-waits
 
+  models-loom-waits-2:
+    name: models (loom, waits, 2)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: The FP claim and ran-on controls, the pager wait list, the fences and the handle view
+        run: make os-models-loom-waits-2
+
   models-loom-observers:
     name: models (loom, observers)
     needs: changes
@@ -313,6 +346,20 @@ jobs:
       - name: OSP5's slot pool under loom and its negative controls
         run: make os-models-objects-slots
 
+  models-objects-slots-2:
+    name: models (objects, slots, 2)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: The slot drain's control, the families' table and the work queue under loom
+        run: make os-models-objects-slots-2
+
   models-objects-ptab:
     name: models (objects, process table)
     needs: changes
@@ -326,6 +373,20 @@ jobs:
         run: rustup toolchain install
       - name: OSP5's process table under loom and its negative controls
         run: make os-models-objects-ptab
+
+  models-objects-ptab-2:
+    name: models (objects, process table, 2)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: The port hook's, the wanted sets' and the socket models' shuttle runs and controls
+        run: make os-models-objects-ptab-2
 
   models-objects-inflight:
     name: models (objects, in flight)
@@ -368,8 +429,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - name: LGS1's job ledger model, under loom and shuttle, ODV4's fence look and store under loom, and their negative controls
+      - name: LGS1's job ledger model, under loom and shuttle, and its negative controls
         run: make os-models-ledger
+
+  # The second part of the ledger's job (TESTING.md, "Budgets").
+  models-ledger-2:
+    name: models (ledger, 2)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: The ledger's shuttle controls, the job walk, ODV3's claims, ODV4's fence look and store under loom, and their negative controls
+        run: make os-models-ledger-2
 
   # LGS2's machine state (OD341): the commit counter, the heap's account and the swap maps against their references and under loom and shuttle,
   # with their negative controls (apart from `models (ledger)`, whose 10 minutes could not hold both sets of rebuilds).
@@ -449,6 +525,20 @@ jobs:
         run: rustup toolchain install
       - name: The pager's and the swap's negative controls (events, index, flush, table allocation, pager calls)
         run: make os-models-pager-swap
+
+  models-pager-swap-2:
+    name: models (pager, swap, 2)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: The pager's and the swap's negative controls, part 2 (area, swap flush, table and priority controls, pager calls)
+        run: make os-models-pager-swap-2
 
   models-port-waits:
     name: models (port hook, waits)
@@ -563,6 +653,20 @@ jobs:
       - name: The table of hold nodes under loom, with its negative controls
         run: make os-models-objects-holds
 
+  models-objects-holds-2:
+    name: models (objects, holds, 2)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: The hold table's push-order control under loom
+        run: make os-models-objects-holds-2
+
   models-futex-requeue:
     name: models (futex, requeue)
     needs: changes
@@ -630,8 +734,8 @@ jobs:
       - run: make os-release
 
   # The epic gate's boots (tier 1) from here on: each job needs `smoke`.
-  # Tier 1: the suite boots three times on the default (AIA) machine at four harts, as three parallel jobs (OD121: shard `b` is the network tests and
-  # the three heaviest stress tests, `c` the slowest of the rest (red epic gate 47630980214: `a` alone ran past its 10 minutes), `a` is what is left; the harness checks each ran only its part), and the release smoke is a fourth.
+  # Tier 1: the suite boots eleven times on the default (AIA) machine at four harts, as eleven parallel jobs (OD121: shards `b` and `l` are the network tests, `c`, `d`, `f`, `g`, `h`, `i`, `j` and `m` the slowest of the rest
+  # (red epic gate 47630980214: `a` alone ran past its 10 minutes), `a` is what is left; the harness checks each ran only its part), and the release smoke is a twelfth.
   # Budget: 10 minutes each (the docs check enforces it). The one job that held all of it took 9.6 minutes of its 10 on 2026-11-18;
   # a shard that nears the budget is split again by the same mechanism (TESTING.md, "Budgets").
   # (The fail-demo check, when the harness changed, is the separate job `harness (fail-demo)`.)
@@ -769,6 +873,176 @@ jobs:
       - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
         run: .github/actions/install-qemu/check-qemu.sh
       - run: make os-boot-test-smoke-f
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
+
+  kernel-m:
+    name: kernel (smoke m)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: smoke
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
+        run: .github/actions/install-qemu/check-qemu.sh
+      - run: make os-boot-test-smoke-m
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
+
+  kernel-g:
+    name: kernel (smoke g)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: smoke
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
+        run: .github/actions/install-qemu/check-qemu.sh
+      - run: make os-boot-test-smoke-g
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
+
+  kernel-h:
+    name: kernel (smoke h)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: smoke
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
+        run: .github/actions/install-qemu/check-qemu.sh
+      - run: make os-boot-test-smoke-h
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
+
+  kernel-i:
+    name: kernel (smoke i)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: smoke
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
+        run: .github/actions/install-qemu/check-qemu.sh
+      - run: make os-boot-test-smoke-i
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
+
+  kernel-j:
+    name: kernel (smoke j)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: smoke
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
+        run: .github/actions/install-qemu/check-qemu.sh
+      - run: make os-boot-test-smoke-j
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
+
+  kernel-l:
+    name: kernel (smoke l)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: smoke
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
+        run: .github/actions/install-qemu/check-qemu.sh
+      - run: make os-boot-test-smoke-l
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
@@ -920,6 +1194,62 @@ jobs:
           path: census.txt
           if-no-files-found: ignore
 
+  kernel-only-4-3:
+    name: kernel (ktest 4 harts, part 3)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ktest4
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - run: make os-ktest-4-3
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
+
+  kernel-only-4-4:
+    name: kernel (ktest 4 harts, part 4)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ktest4
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - run: make os-ktest-4-4
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
+
   kernel-only-4-swap:
     name: kernel (ktest 4 harts, swap)
     needs: [changes, qemu]
@@ -976,6 +1306,62 @@ jobs:
           path: census.txt
           if-no-files-found: ignore
 
+  kernel-only-4-swap-3:
+    name: kernel (ktest 4 harts, swap, part 3)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ktest4
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - run: make os-ktest-4-swap-3
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
+
+  kernel-only-4-swap-4:
+    name: kernel (ktest 4 harts, swap, part 4)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ktest4
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - run: make os-ktest-4-swap-4
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
+
   kernel-only-big:
     name: kernel (ktest 4 GiB, latency)
     needs: [changes, qemu]
@@ -1023,12 +1409,37 @@ jobs:
           key: ktestbig
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
-      - id: threads
-        run: make os-ktest-big-threads
-      # (the SFU6 negative control: moved here from `kernel (ktest release content)`, which met its 10 minutes on the obj0-lifecycle epic's smoke; TESTING.md,
-      # Budgets. It runs when the threads boot failed too, but not when the set-up before it failed)
-      - if: ${{ !cancelled() && steps.threads.conclusion != 'skipped' }}
-        run: make os-ktest-window-neg
+      - run: make os-ktest-big-threads
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
+
+  kernel-only-window-neg:
+    name: kernel (ktest window control)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ktestbig
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      # (the SFU6 negative control, a step of `kernel (ktest release content)` and then of `kernel (ktest 4 GiB, threads)`: a job of its own since 2026-12-27, when the
+      # threads job's two steps were 563 s of its 600 on the sockets epic's gate; TESTING.md, Budgets. It uses the 4 GiB boot's cache and target directory)
+      - run: make os-ktest-window-neg
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
@@ -1093,6 +1504,62 @@ jobs:
           path: census.txt
           if-no-files-found: ignore
 
+  kernel-only-release-3:
+    name: kernel (ktest release, part 3)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ktest-release
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - run: make os-ktest-release-3
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
+
+  kernel-only-release-4:
+    name: kernel (ktest release, part 4)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ktest-release
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - run: make os-ktest-release-4
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
+
   kernel-only-release-content:
     name: kernel (ktest release content)
     needs: [changes, qemu]
@@ -1141,6 +1608,62 @@ jobs:
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
       - run: make os-ktest-release-content-2
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
+
+  kernel-only-release-content-3:
+    name: kernel (ktest release content, part 3)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ktest-release
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - run: make os-ktest-release-content-3
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
+
+  kernel-only-release-content-4:
+    name: kernel (ktest release content, part 4)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ktest-release
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - run: make os-ktest-release-content-4
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
@@ -1206,6 +1729,62 @@ jobs:
           path: census.txt
           if-no-files-found: ignore
 
+  kernel-only-abi-3:
+    name: kernel (abi, part 3)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ktest-release
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - run: make os-ktest-shuffle-3
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
+
+  kernel-only-abi-4:
+    name: kernel (abi, part 4)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ktest-release
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - run: make os-ktest-shuffle-4
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
+
   # KT5: the instruction counts of the main syscall paths, at one hart under `-icount shift=0` (deterministic), against bench/counts.tsv (a rise of
   # more than 25 % fails, T223; TEST-TOOLS.md).
   kernel-counts:
@@ -1228,6 +1807,27 @@ jobs:
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
       - run: make os-count
+
+  kernel-counts-2:
+    name: kernel (counts, part 2)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: counts
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - run: make os-count-2
 
   # The release smoke: the release image boots to the shell and reports no test banners (its own job, in parallel with the boots).
   release-smoke:
@@ -1372,6 +1972,42 @@ jobs:
         if: steps.h.outputs.changed == 'true'
         run: |
           make os-boot-test-fail-demo
+
+  harness-fail-demo-2:
+    name: harness (fail-demo, part 2)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' && github.event_name == 'pull_request')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Did the harness change?
+        id: h
+        run: |
+          if git diff --name-only "origin/${{ github.base_ref }}...HEAD" | grep -qE '^(scripts/os_boot_test.py|Makefile)$'; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: The Open POSIX Test Suite sources (the kernel-only boot runs the fork cases, and the deliberate failure must be the one failure)
+        if: steps.h.outputs.changed == 'true'
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        if: steps.h.outputs.changed == 'true'
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        if: steps.h.outputs.changed == 'true'
+        with:
+          key: smoke
+      - name: Install QEMU
+        if: steps.h.outputs.changed == 'true'
+        uses: ./.github/actions/install-qemu
+      - name: fail-demo
+        if: steps.h.outputs.changed == 'true'
+        run: |
+          make os-boot-test-fail-demo-2
 
   # The home computer's boot, which only runs when home/ or something shared changed, and (since 2026-12-12) the OS track's two-hart kernel-only boot with the counters
   # near 2^32 (`os-ktest-2`), which runs when the OS changed: this job ran a little over a minute, and `kernel (ktest 4 harts, swap)`, where the boot was, was cancelled

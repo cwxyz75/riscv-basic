@@ -85,6 +85,7 @@ fn write_record(b: &mut SockBuf, id: u8) -> Result<usize, WriteErr> {
             pages: &mut pages,
             len: RECORD,
             reserve: false,
+            head: &[],
         },
         &mut cx,
     )
@@ -110,6 +111,7 @@ fn world() -> Arc<Shared> {
                 pages: &mut pages,
                 len: chunk,
                 reserve: false,
+                head: &[],
             },
             &mut cx,
         )

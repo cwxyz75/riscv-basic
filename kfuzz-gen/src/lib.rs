@@ -230,6 +230,7 @@ pub const CALLS: &[usize] = &[
     nr::SOCKET_READV,
     nr::SOCKET_SHUTDOWN,
     nr::SOCKET_SET_CAPACITY,
+    nr::SOCKET_SET_WATERMARK,
     nr::EVENT_CREATE,
     nr::OBJECT_SIGNAL,
     nr::OBJECT_SIGNAL_PEER,
@@ -283,7 +284,8 @@ fn wants(n: usize) -> Option<Kind> {
         | nr::SOCKET_WRITEV
         | nr::SOCKET_READV
         | nr::SOCKET_SHUTDOWN
-        | nr::SOCKET_SET_CAPACITY => Kind::Socket,
+        | nr::SOCKET_SET_CAPACITY
+        | nr::SOCKET_SET_WATERMARK => Kind::Socket,
         nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND | nr::PORT_QUEUE => Kind::Port,
         nr::VMO_READ
         | nr::VMO_WRITE
@@ -506,8 +508,16 @@ impl Gen {
                 c.args = [handle, self.below(4) * 4096, bytes, job, self.below(8), 0];
             }
             // (AC4: every creating call names the job it charges: a job the process holds now and then, else its own)
-            nr::CHANNEL_CREATE | nr::SOCKET_CREATE | nr::EVENT_CREATE => {
-                c.args = [self.job(m), 0, 0, 0, 0, 0]
+            nr::CHANNEL_CREATE | nr::EVENT_CREATE => c.args = [self.job(m), 0, 0, 0, 0, 0],
+            // (OQ2: a socket pair made with RIGHTS in two of three, else plain, now and then with a flag bit the call does not know)
+            nr::SOCKET_CREATE => {
+                let flags = [
+                    abi::socket_create_flags::RIGHTS,
+                    abi::socket_create_flags::RIGHTS,
+                    0,
+                    1 << 9,
+                ][self.below(4) as usize];
+                c.args = [self.job(m), flags, 0, 0, 0, 0]
             }
             // (IPF2: one port in four has a small concurrency limit, now and then 0, which is refused)
             nr::PORT_CREATE => {
@@ -550,8 +560,31 @@ impl Gen {
                     max,
                     self.ptr2(16),
                     self.below(5),
-                    // (IPK3: the flags of a read: none, PEEK, or a bit the call does not know)
-                    [0, 0, 1, 1 << 9][self.below(4) as usize],
+                    // (IPK3: the flags of a read: none, PEEK, or a bit the call does not know; OQ6: the retired bit 1 (PARTIAL until then), alone and with PEEK, and a serial with
+                    // no FROM, are refused too)
+                    {
+                        use abi::channel_read_flags as f;
+                        [
+                            0,
+                            0,
+                            1,
+                            1 << 9,
+                            2,
+                            f::PEEK | 2,
+                            self.below(5) << f::SERIAL_SHIFT,
+                            // (OQ2: a peek that duplicates the message's handles, and the DUP without a PEEK that is refused)
+                            f::PEEK | f::DUP,
+                            f::PEEK | f::DUP,
+                            f::DUP,
+                            f::PEEK | 2 | f::DUP,
+                            // (OQ4: a peek from a serial: the front (0), one a little above it, and a serial far above, and FROM without PEEK or DUP)
+                            f::PEEK | f::DUP | f::FROM | (self.below(4) << f::SERIAL_SHIFT),
+                            f::PEEK | f::DUP | f::FROM | (self.below(4) << f::SERIAL_SHIFT),
+                            f::PEEK | f::DUP | f::FROM | (f::SERIAL_MASK << f::SERIAL_SHIFT),
+                            f::PEEK | f::FROM | (1 << f::SERIAL_SHIFT),
+                            f::DUP | f::FROM,
+                        ][self.below(16) as usize]
+                    },
                 ]
             }
             nr::CHANNEL_REPLY => {
@@ -580,10 +613,33 @@ impl Gen {
                 c.pokes
                     .push((at, (0..len).map(|i| (i * 3) as u8).collect()));
             }
+            // (T406: the flags: none, PEER, or a bit the call does not know; a capacity of any size, now and then below the minimum or past the peer's maximum)
             nr::SOCKET_SET_CAPACITY => {
                 c.args = [
                     handle,
-                    [0, 1, 4096, 5000, 1 << 20][self.below(5) as usize],
+                    [0, 1, 4096, 5000, 1 << 20, (1 << 20) + 1][self.below(6) as usize],
+                    [0, 0, 1, 1, 2, 1 << 9][self.below(6) as usize],
+                    0,
+                    0,
+                    0,
+                ]
+            }
+            // (SC3: `how`: WRITE, READ, both, none (refused), or a bit the call does not know)
+            nr::SOCKET_SHUTDOWN => {
+                c.args = [
+                    handle,
+                    [1, 1, 2, 2, 3, 0, 4, 1 << 9][self.below(8) as usize],
+                    0,
+                    0,
+                    0,
+                    0,
+                ]
+            }
+            // (T410: a mark of 0 (refused), 1, a few pages, and one past any queue)
+            nr::SOCKET_SET_WATERMARK => {
+                c.args = [
+                    handle,
+                    [0, 1, 100, 4096, 70000, u64::MAX][self.below(6) as usize],
                     0,
                     0,
                     0,
@@ -601,7 +657,20 @@ impl Gen {
                 let rec = self.ptr(64);
                 let (b1, b2) = (self.ptr(len.max(1)), self.ptr2(len.max(1)));
                 let mut count = [2u64, 2, 2, 1, 0][self.below(5) as usize];
-                let flags = [0, 1, 1 << 9][self.below(3) as usize];
+                // (OQ6: the retired bit 1 (UPTO until then), and the position bits it carried, are refused)
+                let flags = [
+                    0,
+                    1,
+                    1 << 9,
+                    2,
+                    2 | (5 << 8),
+                    5 << 8,
+                    // (OQ2: a read that asks for the handle of a rights record, with and without PEEK)
+                    abi::socket_read_flags::RIGHTS,
+                    abi::socket_read_flags::RIGHTS,
+                    abi::socket_read_flags::RIGHTS | abi::socket_read_flags::PEEK,
+                    abi::socket_read_flags::RIGHTS | 2,
+                ][self.below(10) as usize];
                 // (now and then a malformed call: a record of the wrong size or version, a count over the limit, a buffer in no memory or past the address space, a total over one call's)
                 let (mut size, mut version, mut seg) = (32u64, 1u64, (b1, first, b2, len - first));
                 match self.below(12) {
@@ -632,7 +701,18 @@ impl Gen {
                     c.pokes
                         .push((b2, (0..len - first).map(|i| (i * 7) as u8).collect()));
                 }
-                c.args = [handle, rec, size, 0, 0, 0]
+                // (OQ2: a write that carries a handle, a live one now and then, else a number that names nothing)
+                let carried = if n == nr::SOCKET_WRITEV {
+                    match self.below(4) {
+                        0 => self.pick(&m.movable()).unwrap_or(0),
+                        1 => self.pick(m.live()).map_or(0, |(h, _)| h),
+                        2 => self.below(64),
+                        _ => 0,
+                    }
+                } else {
+                    0
+                };
+                c.args = [handle, rec, size, carried, 0, 0]
             }
             nr::OBJECT_SIGNAL | nr::OBJECT_SIGNAL_PEER => {
                 c.args = [
@@ -651,8 +731,16 @@ impl Gen {
                     obj,
                     (self.next_u64() & 0xff00_001f) | 1, // any non-empty subset of the signals a port can watch (and a few it cannot)
                     self.below(8),
-                    self.below(2),
-                    0,
+                    // (the flags: ONESHOT, EDGE and, D32, BYTES and CAPPED, with the byte count in the sixth word: none, one, a few pages, the largest, one past it and a wild one)
+                    self.below(16),
+                    [
+                        0,
+                        1,
+                        100,
+                        4096,
+                        u64::from(u32::MAX),
+                        u64::from(u32::MAX) + 1,
+                    ][self.below(6) as usize],
                 ];
             }
             nr::PORT_REARM | nr::PORT_UNBIND => c.args[1] = self.below(8),

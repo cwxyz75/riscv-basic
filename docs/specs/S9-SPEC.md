@@ -1683,3 +1683,94 @@ It changes sections 4.4, 6, 8.2 to 8.5 and 9.2 to 9.4, and the amendment of 2026
     - **12:** the row "Posted accepts per listener" reads "Accept queue per listener: the backlog, at most `SOMAXCONN` 4096".
 
 17. **Sections 13 to 16.** Where they speak of posted accepts, `PeerFin`, `Reset` or `AcceptStarved` notices, read the accept queue, bit 2, bit 3 and the counter `tcp_listen_overflow`. Risk 7 ("Pre-posted accepts are unusual") and the two risk rows on posted accepts no longer apply. N18 is unchanged and now rests on item 6.
+
+## Amendment 2026-12-26: a reset that follows the peer's FIN ends the stream cleanly (T404, OD457) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("I accept all your recommendations; please update the specs", on the recommendations for T404 and T407). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes the last-but-one bullet of item 6 of the amendment of 2026-12-20 (fourth), and the rule of section 8.5 and the errno table where they say that a reset is an error whenever it arrives. Linux's `tcp_recvmsg` stops at a FIN (`SOCK_DONE`) before it looks at the socket's error, and the program has by then read every byte before the FIN.
+
+1. End-of-stream on the data socket is a **clean end-of-file if bit 2 (FIN) is up**, whether or not bit 3 (RESET) is also up. With bit 3 up and bit 2 not, or the socket peer-closed with neither bit, it is `ECONNRESET`. Every byte before the FIN is read first, as before.
+2. A write after a reset still fails (`EPIPE`, or `ECONNRESET` as the errno table says); only the read side changes.
+3. `proto::net::bits::is_clean_end` and INVARIANTS NET18 follow in the ticket T404.
+
+## Amendment 2026-12-26 (second): text that the `ipc-kernel` and `sockets` epics made stale — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("Please update all those 'stale-specs' problems"). It makes the text say what the code does after the `ipc-kernel` and `sockets` epics; it changes no behaviour. The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+1. **Section 3.3, the row "`MAX_IPC_BYTES` is 2 MiB for the whole system; a launched program's job gets 192 KiB of IPC bytes and 256 objects".** The first clause no longer holds: the system-wide cap on queued bytes is gone (KERNEL-V1-SPEC, as amended on 2026-12-20, OD429; IPK4). A socket's pages are kernel bytes of the job that made it, and an unread byte is paid by the job that holds it. The job figures are the launcher's, set under KERNEL-V1-SPEC section 4.7 as amended.
+2. **Section 14, open point 3, "should `MAX_IPC_BYTES` (2 MiB) be raised or tied to RAM".** Answered: there is no such constant. What remains of the question is the per-job allowance of a program with a network view (6.4), which the launcher sets.
+3. **Section 11 (the benchmark list), `net_bkl_profile_tcp`.** No check by that name exists. The measurements of the list are the four named before it; the big-lock acquisition and wait counts are read from the kernel's own counters where a run wants them, and no check asserts them.
+4. **Section 5.15, the counter `client_write_wait`.** It counts a write into a client's socket that was **refused with SHOULD_WAIT or taken in part**: in both the stream then waits for the client's read (a one-shot binding on WRITABLE). A write taken whole is not counted. `client_quota_wait` is as the amendment of 2026-12-20 (third) says.
+
+## Amendment 2026-12-26 (third): `SIOCOUTQ` and `SIOCOUTQNSD` of a TCP socket, and what `Query` answers for a stream (T408, OD457) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("I accept all your recommendations; please update the specs", on the recommendation for T408: a `Query` of a stream answered by `netd`). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes item 13 of the amendment of 2026-12-20 (fourth), where `SIOCOUTQ` "answers from the SOCKET topic", and the list of what `Query` answers (item 3 of the same amendment).
+
+1. **`Query` of a stream** also answers two counts of the send buffer: `unacked`, the bytes the stack holds that the peer has not acknowledged (the send buffer), and `unsent`, those of them not yet sent (`unacked` less the bytes in flight; never more than `unacked`). The reply is 36 bytes. The numbers are `proto::net`'s, golden-tested.
+2. **`SIOCOUTQ` of a TCP socket** is the bytes the client's end holds that the stack has not yet taken, plus `unacked`: the bytes written and not yet acknowledged, as Linux's. A program that waits for it to reach 0 has had everything it wrote acknowledged. For a datagram socket it is the front message's size, as before.
+3. **`SIOCOUTQNSD`** is Linux's: the bytes not yet sent, so the bytes the client's end holds plus `unsent`. It is for TCP sockets only; on a datagram socket, a pipe, a `socketpair` end or an `AF_UNIX` socket it is `ENOTTY`; on a TCP listener or an unconnected TCP socket it is 0 or `EINVAL` as Linux's.
+4. **A difference from Linux that stands:** Linux counts a FIN that is not yet acknowledged in the send queue, so after `shutdown(SHUT_WR)` with the data acknowledged `SIOCOUTQ` is 1 until the FIN is. Here it is 0.
+
+## Amendment 2026-12-26 (fourth): the state of an AF_UNIX description that two processes hold is a record in `unixd` (D31, OD458) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("The other spec changes you had are approved as well", on the list of amendments that `unixd` needs). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes section 9.2, the row "no server in the data path" for AF_UNIX, and item 10 of the amendment of 2026-12-20 (fourth). The **data path** of a local socket still has no server: bytes go between the two programs. What changed is the **state** of a description (fresh, bound, listening, connected, shut down) once more than one process holds it.
+
+1. A description that is about to cross (`fork`, a descriptor bundle, `SCM_RIGHTS`) gets a **record** in the daemon `unixd`, published as `/svc/unix`. The record holds the description's state and the handles that state made, as the last holder committed them. Every holder holds the record's one handle, so the record goes with the last holder.
+2. A call that changes the state (`bind`, `listen`, `connect`, `shutdown`) takes the record's **claim**, a channel whose liveness is the lock: a holder that dies lets go, and waiting claims are answered in turn, with no timer. The call installs what the last holder committed, does its work and commits.
+3. A description that never crosses has no record. A connected stream, a bound datagram socket and a listener ask the record nothing for their data.
+4. **No `/svc/unix`, or a commit it fails:** the description is detached from its record and shared by its flags alone, as before; the call that failed stands and the other holders keep the last committed state.
+5. **Known limits:** a holder that is stopped while it holds a claim holds up the other holders' state-changing calls (no timer, CONCURRENCY); a record that holds a socket's ends closes after the last holder, so a peer's end-of-file may come late.
+
+## Amendment 2026-12-26 (fifth): a stream's rights travel in its socket; no side channel (OD464, OD466) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("You may change the specs as you've described", on the one-queue plan whose amendment text is in `docs/records/onequeue-plan-2026-12-26.md`). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes items 10, 11, 12 and 13 of the amendment of 2026-12-20 (fourth).
+
+1. **Item 10, the table.** "`connect`, stream" reads: `ConnSock` for the name's channel; then a socket pair made to carry rights, and one message `{hello, address}` with the listener's end. The connector pays for the pair. "`socketpair`, stream" reads: a socket pair made to carry rights.
+2. **Item 11, streams.** The four bullets from "Streams: the bytes sent with the rights travel with them, in the side channel" to "Two processes writing one stream at once" are replaced by these.
+   - **The rights are queued in the socket, at the place of the first byte sent with them.** One `socket_writev` queues the bytes and the bundle's handle, or neither. A short write queues the rights with the bytes it took, and the rest follows as a write with none.
+   - **The receiver** makes one `socket_readv`. The call that takes the first byte sent with the rights returns them, and it ends at the last byte sent with them: it may begin with earlier bytes, and it never goes on into later ones. No call returns the rights of two sends. This is Linux's rule.
+   - A call with no room for the descriptors, or one that did not ask (`read`, `recv`), closes them; `recvmsg` sets `MSG_CTRUNC`.
+   - Two processes reading one stream may split its bytes, as on Linux; each byte and each bundle goes to one of them. Two processes writing at once each have their bytes and their rights queued together: rights are never early, late, lost or doubled.
+   - An end holds at most 64 bundles not yet received. A sender past that waits for WRITABLE, or gets `EAGAIN` with nothing sent.
+   - "`poll` watches READABLE of both channels. `FIONREAD` counts both. `MSG_PEEK` peeks both" reads: `poll` watches the socket. `FIONREAD` is the socket's count. **`MSG_PEEK` returns the bytes and, as Linux, duplicates of the descriptors**: the rights stay queued for the read that takes their byte. A descriptor that cannot be duplicated (its handle lacks DUPLICATE) is not returned and the call sets `MSG_CTRUNC`.
+3. **Item 12, the `poll` table.** The row "AF_UNIX stream" reads: as a stream.
+4. **Message sockets are unchanged:** the bundle's handle rides in the record's own message. The rule for every type is one: rights ride in the queue that carries their data.
+5. **Section 8.3.** The stack also refuses a socket pair made to carry rights (`BadHandle`, the handle closed).
+
+## Amendment 2026-12-26 (sixth): `unixd`'s record holds no handles (OD465, OD466) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("You may change the specs as you've described", on the one-queue plan whose amendment text is in `docs/records/onequeue-plan-2026-12-26.md`). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes items 1 and 5 of the amendment of 2026-12-26 (fourth).
+
+1. Item 1's "The record holds the description's state and the handles that state made" reads: the record holds the description's state. **The handles that state made are kept in the queue of the record's own channel**, the end every holder holds, and nowhere in the daemon.
+2. A holder reads them by **duplicating them from that queue without taking them** (`channel_read` with PEEK and DUP, KERNEL-V1-SPEC, amendment 2026-12-26). A holder that dies at any point loses nothing.
+3. So a description that is queued in a socket only it reaches is held by queues alone, and the kernel's collector frees it and its record.
+4. Item 5's second limit ("a record that holds a socket's ends closes after the last holder, so a peer's end-of-file may come late") is deleted. The first limit stands.
+
+## Amendment 2026-12-26 (seventh): a stream's endpoint channel carries calls only (SC1, OD467) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("yes", accepting the recommendations of the split-conduits audit, `docs/records/split-conduits-audit-2026-12-26.md`). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes 8.2's table and item 15 of the amendment of 2026-12-20.
+
+1. `Abort` (17) and `SetOption` (18) are calls, answered at once with a status. They stay idempotent.
+2. A stream's endpoint channel carries calls from the client and their answers, and nothing else. The stack sends no message of its own on it.
+3. `setsockopt` for an option the stack keeps fails with the stack's status.
+
+## Amendment 2026-12-26 (eighth): `SHUT_RD` of a stream is the socket's (SC3, OD467) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("yes", accepting the recommendations of the split-conduits audit, `docs/records/split-conduits-audit-2026-12-26.md`, including TCP `SHUT_RD` discarding what arrives and the change to the frozen kernel spec under the epic's one ABI bump). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes item 2 of the amendment of 2026-12-20 (DSC3) and the `socketpair` line that sets a user bit on the peer's end.
+
+1. `shutdown(SHUT_RD)` on a TCP stream, a `socketpair` or a connected AF_UNIX stream is `socket_shutdown` with READ. Every holder of either end sees it in the socket's signals. No user bit and no flag of the description event is used.
+2. On a TCP stream the stack discards what arrives after it and keeps the connection (as BSD does).
+3. Message sockets are unchanged: their `SHUT_RD` and `SHUT_WR` are the description event's.

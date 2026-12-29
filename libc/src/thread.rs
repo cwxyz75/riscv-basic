@@ -74,6 +74,8 @@ pub struct Tcb {
     main: bool,
     /// The thread's `poll` set (`poll.rs`; 0: none yet).
     poll: usize,
+    /// The thread's sleep port for a wait that is not a `poll` (`poll::NameWait`; 0: none yet): its own, so that the registrations of `poll` and the slots of a wait never share a port.
+    sleep: usize,
 }
 
 /// Who owns a lock: the thread's TCB address, or 1 for a thread without one (never 0, which means
@@ -90,6 +92,13 @@ pub(crate) fn poll_slot() -> Option<*mut usize> {
     let t = tcb();
     // SAFETY: the thread's own block, which lives until the thread's end; only the field's address is taken.
     (!t.is_null()).then(|| unsafe { core::ptr::addr_of_mut!((*t).poll) })
+}
+
+/// The calling thread's word for its sleep port (`poll.rs`); `None` for a thread with no control block.
+pub(crate) fn sleep_slot() -> Option<*mut usize> {
+    let t = tcb();
+    // SAFETY: the thread's own block, which lives until the thread's end; only the field's address is taken.
+    (!t.is_null()).then(|| unsafe { core::ptr::addr_of_mut!((*t).sleep) })
 }
 
 fn tcb() -> *mut Tcb {
@@ -134,6 +143,7 @@ fn new_tcb(main: bool, handle: u64) -> *mut Tcb {
         more: alloc::vec::Vec::new(),
         main,
         poll: 0,
+        sleep: 0,
     }))
 }
 

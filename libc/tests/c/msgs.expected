@@ -1,0 +1,166 @@
+ok: a socketpair
+ok: writev of three segments, one empty, writes all 12 bytes
+ok: readv returns what is there: 12 bytes, not waiting for the second buffer to fill
+ok: the bytes are scattered in order
+ok: writev of no segments is 0
+ok: writev of empty segments is 0
+ok: writev of 1024 segments
+ok: readv of 1024 segments gets them in order
+ok: writev of 1025 segments is EINVAL
+ok: readv of 1025 segments is EINVAL
+ok: sendmsg of two segments
+ok: recvmsg scatters them
+ok: no control data and no flags
+ok: sendmsg of 1025 segments is EMSGSIZE
+ok: send 12 bytes
+ok: MSG_PEEK shows the first 6
+ok: FIONREAD still says 12: the peek took nothing
+ok: a second peek, longer, shows all 12
+ok: a read then takes them from the front
+ok: FIONREAD is 7 after a read of 5
+ok: and the rest is 7
+ok: MSG_DONTWAIT on an empty stream is EAGAIN
+ok: FIONREAD of an empty stream is 0
+ok: MSG_PEEK | MSG_WAITALL of the 10 bytes that two writes brought
+ok: and takes none of them
+ok: a read then takes all 10
+ok: SO_RCVLOWAT is 1 at first
+ok: SO_RCVLOWAT of 5
+ok: getsockopt says 5
+ok: a blocking recv waits for SO_RCVLOWAT bytes, and takes what is queued
+ok: with a mark of 5 a recv of 1 byte is satisfied by 1 byte
+ok: SO_RCVLOWAT back to 1
+ok: MSG_WAITALL waits for all 10 bytes that two writes bring
+ok: MSG_WAITALL returns what came when the stream ends
+ok: and then 0
+ok: a second socketpair
+ok: shutdown(SHUT_RD) on one end
+ok: the peer's send fails with EPIPE
+ok: and the end that shut its read side reads 0
+ok: the peer's write fails with EPIPE too
+ok: the shut end can still write
+ok: a third socketpair
+ok: three bytes are queued for the end that shuts its read side
+ok: shutdown(SHUT_RD) with bytes queued
+ok: what was queued is read after SHUT_RD
+ok: and then the end of the stream
+ok: and the peer's send fails with EPIPE
+ok: a second SHUT_RD changes nothing
+ok: two UDP sockets on loopback
+ok: sendmsg of three segments is one datagram of 13 bytes
+ok: it arrives
+ok: FIONREAD of a datagram socket is the size of the next datagram
+ok: MSG_PEEK scatters as much as the segments hold
+ok: and says the datagram was cut (MSG_TRUNC in msg_flags)
+ok: its source is the sender's port
+ok: a peek takes nothing
+ok: a bad buffer is EFAULT for a datagram receive, not a fault of the program
+ok: and a peek that failed took nothing
+ok: a bad buffer is EFAULT for a datagram send
+ok: and nothing was sent
+ok: MSG_TRUNC makes the result the datagram's real length, 13, though 4 were copied
+ok: a read takes the datagram, cut to the buffer
+ok: and the rest of it is gone
+ok: no datagram: EAGAIN
+ok: sendmmsg sends three datagrams and says each one's length
+ok: recvmmsg takes the three, with their lengths
+ok: in order
+ok: a listener on loopback
+ok: connect
+ok: accept
+ok: sendmsg of three segments on a TCP stream
+ok: it arrives
+ok: recvmsg with MSG_PEEK scatters all 19 and takes none
+ok: FIONREAD is 19
+ok: the peeked bytes are still there to read
+ok: FIONREAD is 15 after a read of 4
+ok: MSG_WAITALL for the 15 that are left
+ok: TCP: MSG_PEEK | MSG_WAITALL waits for all 10 bytes that two writes bring
+ok: TCP: and takes none of them
+ok: TCP: a read then takes all 10
+ok: SO_RCVLOWAT of 8 on a TCP stream
+ok: 5 bytes are sent
+ok: poll: 5 bytes are below the mark of 8: not readable
+ok: 3 more are sent
+ok: poll: 8 bytes reach the mark
+ok: and recv takes the 8
+ok: 8 bytes are sent with a mark of 6
+ok: MSG_WAITALL for 14 is satisfied by the last 6, which reach the mark
+ok: SO_RCVLOWAT back to 1
+ok: writev on a TCP stream
+ok: all 12 arrive
+ok: the server queues 6 bytes
+ok: shutdown(SHUT_RD) on the client with bytes queued
+ok: what was queued is read after SHUT_RD
+ok: and then the end of the stream
+ok: the client can still write
+ok: and the server reads it
+ok: the server's write after the client's SHUT_RD is not refused
+ok: a connected pair for the hangup
+ok: poll with no events asked is told the hangup when the second half is shut
+ok: a second connected pair
+ok: an edge-triggered epoll set asking for input
+ok: the peer's FIN is an edge of input
+ok: and is told once
+ok: the client's own shutdown(SHUT_WR) after the FIN
+ok: is the edge of the hangup, though input was all that was asked for
+ok: shutdown(SHUT_RD) of an unconnected TCP socket is ENOTCONN
+ok: and SHUT_WR
+ok: and SHUT_RDWR
+ok: a listener
+ok: shutdown(SHUT_WR) of a listener is 0
+ok: and it still listens
+ok: shutdown(SHUT_RD) of a listener is 0
+ok: and ends the listening: a connect is refused
+ok: a listener with no backlog
+ok: shutdown(SHUT_RD) of a socket whose connect is under way is 0
+ok: and the socket is then unconnected: ENOTCONN
+ok: SHUT_RDWR of another connect under way is 0
+ok: shutdown(SHUT_WR) of a connected socket
+ok: a write of no bytes after it is EPIPE, as a write of one is
+ok: a write of one byte is EPIPE
+ok: a socketpair for the same
+ok: a write of no bytes after SHUT_WR is EPIPE on a socketpair too
+ok: a fresh stream socket polled for POLLIN is POLLHUP
+ok: and for POLLIN | POLLOUT it is POLLOUT | POLLHUP
+ok: a listener for the blocked accept
+ok: listen of a socket that already listens is 0
+ok: shutdown(SHUT_RD) of the listener while a thread is blocked in accept
+ok: the blocked accept returns EINVAL
+ok: a connect to it is refused
+ok: a later accept is EINVAL
+ok: the socket listens again
+ok: and a connect to it works
+ok: a listener for a forked holder
+ok: shutdown(SHUT_RD) of the listener the other process is blocked in accept on
+ok: its accept returns EINVAL: the listening ended for every holder
+ok: and a connect is refused
+ok: a listener for a holder that polls and listens
+ok: a gate for the holder
+ok: shutdown(SHUT_RD) of a listener another process holds
+ok: the process that ended it polls POLLOUT | POLLHUP
+ok: the other polls POLLOUT | POLLHUP, listens again and a connect to it works
+ok: two listeners, one to be ended and one to connect to
+ok: a gate for the connecting holder
+ok: shutdown(SHUT_RD) of the listener the other process will connect
+ok: a connect of it by the process that ended it is EINVAL
+ok: and by the other holder
+ok: a listener with no backlog, for a connect that waits
+ok: shutdown of a socket whose connect waits in another thread is 0
+ok: the waiting connect returns ECONNRESET
+ok: and the connect took the error: SO_ERROR is clear
+ok: shutdown of a nonblocking connect that waits is 0
+ok: it polls POLLOUT | POLLERR | POLLHUP while its error is unread
+ok: SO_ERROR of it is ECONNRESET
+ok: and once
+ok: an abandoned nonblocking connect whose error is not read
+ok: a connect of it to a port nobody listens on is ECONNREFUSED
+ok: and the stale ECONNRESET is gone: SO_ERROR is clear
+ok: a listener for the rounds
+ok: every round ends as a connect that connected or one that was reset, never a mixture
+ok: and every connect returned
+ok: a connected pair to reset
+ok: a write of no bytes on a reset connection is ECONNRESET
+ok: shutdown(SHUT_WR) of it is ENOTCONN
+ok: and SHUT_RD
+all ok

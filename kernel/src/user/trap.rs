@@ -551,7 +551,8 @@ fn stage_in(n: usize, a: [u64; 6]) -> Option<ksys::Staged> {
 /// The copy-in of a big `socket_writev` (IPK3), before any object's lock is taken: the record and the vector are read (once), and the joined bytes are gathered
 /// from the buffers as `stage_in` copies a plain write's. `Some((flags, total, bytes))` when the vector is well formed and holds `OUTSIDE_COPY_MIN` bytes or more;
 /// anything else (a bad record or vector, a copy that fails, a small write) is `None`, and the call does its own gathering in the order SYSCALLS.md gives its
-/// errors. A staged vector is then the plain write of the joined bytes (`dispatch_free`).
+/// errors. A staged vector is then the ledger's `socket_write` of the joined bytes, with the handle it carries (a3, one word in `Staged::handles`) kept beside them for the write to queue
+/// (`dispatch_free`, `stage_call`).
 #[inline(never)]
 fn stage_vec_in(a: [u64; 6]) -> Option<(u64, usize, ksys::Staged)> {
     let cell = current_space()?;
@@ -567,14 +568,13 @@ fn stage_vec_in(a: [u64; 6]) -> Option<(u64, usize, ksys::Staged)> {
     }) {
         return None;
     }
-    Some((
-        flags,
-        total,
-        ksys::Staged {
-            data,
-            handles: Vec::new(),
-        },
-    ))
+    // (OQ2: a write that carries a handle (`a3`) is staged with it: the handle word rides in `handles` (a plain write's are none), and the staged write queues it with the bytes)
+    let mut handles: Vec<u8> = Vec::new();
+    if a[3] != 0 {
+        crate::heap::transient(|| handles.try_reserve_exact(8)).ok()?;
+        handles.extend_from_slice(&a[3].to_le_bytes());
+    }
+    Some((flags, total, ksys::Staged { data, handles }))
 }
 
 /// The record and the vector of a `socket_writev`, copied in once and checked: the flags, the buffers and their total (`None`: anything the call itself reports in its order).
@@ -1194,6 +1194,8 @@ fn debug_stat_view(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Reply {
         // starts the counts from 0; 1 when done, 0 when the set (four threads) is full)
         347 => u64::from(crate::lockcheck::watch(a[2] == 1, thread::current() as u64)),
         332 => crate::ledger::PRESSURE.commit_available(),
+        // (441, the suite: the threads asleep on the object the handle `a[2]` names, `u64::MAX` for a handle that names none; the proof that a thread is asleep on THIS object)
+        441 => ipc::debug_waiters_on(objs, &handles, Handle(a[2])).unwrap_or(u64::MAX),
         // (OMM3, test kernels: the calling thread's next `vmo_commit` answers NO_MEMORY before it does anything, so its reclaim pass and retry run)
         #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
         375 => {
@@ -3077,6 +3079,8 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         | nr::CHANNEL_SET_CAPACITY
         // (IPK2: the same for a socket end, in pages)
         | nr::SOCKET_SET_CAPACITY
+        // (T410: this end's low-water mark: the same shape)
+        | nr::SOCKET_SET_WATERMARK
         | nr::EVENT_CREATE
         | nr::OBJECT_SIGNAL
         | nr::OBJECT_SIGNAL_PEER
@@ -3087,6 +3091,7 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         | nr::PORT_QUEUE
         | nr::MEMORY_PRESSURE_CREATE
         | nr::OBJECT_WAIT
+        | nr::OBJECT_WAIT_BYTES
         | nr::PORT_WAIT_MANY
         | nr::CHANNEL_CALL
         | nr::CHANNEL_CALL_RESUME
@@ -3257,6 +3262,7 @@ fn thread_resume_free(cx: &mut super::call::CallCx, tid: Tid, pid: u64) -> Reply
 fn sleeping_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Option<Reply> {
     match n {
         nr::OBJECT_WAIT => Some(super::waits::object_wait(cx, a)),
+        nr::OBJECT_WAIT_BYTES => Some(super::waits::object_wait_bytes(cx, a)),
         nr::PORT_WAIT_MANY => Some(super::waits::port_wait_many(cx, a)),
         nr::CHANNEL_CALL => Some(super::waits::channel_call(cx, a)),
         nr::CHANNEL_CALL_RESUME => Some(super::waits::channel_call_resume(cx, a)),

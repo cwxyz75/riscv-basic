@@ -1,0 +1,6 @@
+ok: a connection over the loopback
+ok: a pipe the first process tells the child through that it has let go
+ok: the child finished the parent's connection: its bytes follow the parent's, which had let go
+ok: and its close ended the stream cleanly, not with a reset
+ok: the parent saw the child end with success
+done

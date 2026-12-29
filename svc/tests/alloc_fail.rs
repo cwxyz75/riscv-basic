@@ -1,14 +1,11 @@
 //! FA4: every table operation of `svc` under the N-th-allocation-failure sweep (`failalloc::sweep_eq`): the operation either succeeds or answers `NoMemory`
-//! (`Refuse::NoMemory`, `CookieBegin::NoMemory`, `Refused::NoMemory`), and the table is exactly as it was, whichever of its allocations is refused (and, in the
+//! (`Refuse::NoMemory`, `Refused::NoMemory`), and the table is exactly as it was, whichever of its allocations is refused (and, in the
 //! persistent mode, every one after it). These test the real allocations: there is no probe of the heap to inject at (the `Room` of the old tests).
 use failalloc::sweep_eq;
 use falloc::{FVec, NoMemory};
-use svc::cookies::{CookieBegin, CookieTable};
 use svc::directory::pending_bytes;
 use svc::pipeline::{Link, Pipeline, Recv, Refused, SendError};
-use svc::posted::PostedSet;
 use svc::waitq::WaitQueue;
-use svc::watch::DeliveryWatch;
 use svc::{AccountId, Accounts, ConnTable, Directory, Limits, Refuse, View, ROOT};
 
 #[global_allocator]
@@ -213,41 +210,6 @@ fn a_view_is_built_whole_or_not_at_all() {
     assert!(s.refusals > 0, "{s:?}");
 }
 
-#[test]
-fn a_cookie_begin_and_record_are_all_or_nothing() {
-    let s = sweep_eq(
-        || (CookieTable::new(), Accounts::new(Limits::NONE).unwrap()),
-        |(c, a)| match c.begin(a, ROOT, 7) {
-            CookieBegin::New => Ok(()),
-            CookieBegin::NoMemory => Err(NoMemory),
-            other => panic!("{other:?}"),
-        },
-        |(c, a)| (c.len(), c.charged(), books(a)),
-    );
-    assert!(s.refusals > 0, "{s:?}");
-    // (`record` makes the answered row, and forgets the entry if it cannot: the entry and its charge go together)
-    let s = sweep_eq(
-        || {
-            let mut a = Accounts::new(Limits::NONE).unwrap();
-            let mut c = CookieTable::new();
-            assert_eq!(c.begin(&mut a, ROOT, 7), CookieBegin::New);
-            (c, a)
-        },
-        |(c, a)| {
-            c.record(a, ROOT, 7, b"hello");
-            // (the table holds the entry, with or without its notice, exactly as often as it holds its charge)
-            assert_eq!(
-                c.charged(),
-                c.len() as u32 * (svc::cookies::ENTRY_BYTES + svc::cookies::RESERVE)
-            );
-            assert_eq!(a.usage(ROOT).unwrap().1, c.charged());
-            Ok::<(), ()>(())
-        },
-        |_| (),
-    );
-    assert!(s.points > 0, "{s:?}");
-}
-
 struct Wire {
     sent: usize,
 }
@@ -296,35 +258,6 @@ fn a_wait_queue_entry_is_charged_only_if_it_is_queued() {
         },
         |(q, a)| q.enqueue(a, ROOT, 100, 5).map_err(|(_, e)| e),
         |(q, a)| (q.len(), books(a)),
-    );
-    assert!(s.refusals > 0, "{s:?}");
-}
-
-#[test]
-fn a_posted_accept_is_kept_whole_or_not_at_all() {
-    let s = sweep_eq(
-        PostedSet::<u32>::new,
-        |p| {
-            let c = p.fresh_cookie();
-            p.insert(c, 5)
-        },
-        |p| p.len(),
-    );
-    assert!(s.refusals > 0, "{s:?}");
-}
-
-#[test]
-fn a_listener_slot_for_deliveries_is_kept_whole_or_not_at_all() {
-    let s = sweep_eq(
-        DeliveryWatch::new,
-        |w| {
-            if w.reserve_slot() {
-                Ok(())
-            } else {
-                Err(NoMemory)
-            }
-        },
-        |w| (w.capacity() >= 2, w.has_done()),
     );
     assert!(s.refusals > 0, "{s:?}");
 }

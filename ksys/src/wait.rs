@@ -30,6 +30,8 @@ pub struct ObjectWait {
     pub handle: Handle,
     pub mask: u32,
     pub deadline: u64,
+    /// The byte count the wait carries (D32, `object_wait_bytes`; 0: none, `object_wait`): READABLE in `mask` means at least this many bytes are queued.
+    pub min: u64,
 }
 
 /// `object_wait(handle, mask, deadline)`: the handle carries WAIT, and the mask is a non-empty set of waitable signals.
@@ -46,6 +48,31 @@ pub fn object_wait_check(
         handle,
         mask: a[1] as u32,
         deadline,
+        min: 0,
+    })
+}
+
+/// `object_wait_bytes(handle, mask, deadline, bytes)` (D32): `object_wait`'s checks, then `bytes` (1 to `u32::MAX`) and READABLE in the mask (INVALID_ARGS). That the object is a
+/// socket end is the kernel's look at the object (WRONG_TYPE).
+pub fn object_wait_bytes_check(
+    handles: &dyn kcore::hview::Lookup,
+    a: [u64; 6],
+) -> Result<ObjectWait, Status> {
+    let w = object_wait_check(handles, a)?;
+    // (a count says how many bytes are queued, which the SOCKET topic reports to INSPECT: READ as well as WAIT, as `socket_set_watermark` needs READ)
+    ipc::resolve_entry(handles, w.handle, Rights::READ)?;
+    let min = u32::try_from(a[3]).map_err(|_| Status::InvalidArgs)?;
+    if min == 0 || w.mask & abi::signals::READABLE == 0 || a[4] & !abi::wait_flags::ALL != 0 {
+        return Err(Status::InvalidArgs);
+    }
+    let capped = if a[4] & abi::wait_flags::CAPPED != 0 {
+        kcore::object::CAPPED
+    } else {
+        0
+    };
+    Ok(ObjectWait {
+        min: u64::from(min) | capped,
+        ..w
     })
 }
 

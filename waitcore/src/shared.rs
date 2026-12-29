@@ -17,8 +17,10 @@
 pub const NONBLOCK: u32 = 1;
 /// `SHUT_RD`: the read half is shut.
 pub const SHUT_RD: u32 = 2;
+/// `SHUT_WR`: the write half is shut (an AF_UNIX message socket's, D31: a stream's is the kernel's, whoever holds it).
+pub const SHUT_WR: u32 = 4;
 /// Every flag there is.
-pub const ALL: u32 = NONBLOCK | SHUT_RD;
+pub const ALL: u32 = NONBLOCK | SHUT_RD | SHUT_WR;
 
 /// What the word says.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

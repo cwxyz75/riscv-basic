@@ -37,8 +37,8 @@ JOB_BUDGET_MINUTES = {"shell-test": 20, "shell-test-2": 20, "shell-test-3": 20} 
 SOAK_SPLIT = {"os-boot-test": ["os-boot-test-main", "os-boot-test-rr", "os-boot-test-release"]}
 # Targets besides the smoke ones that ci.yml may run: parts of a smoke target that CI runs as their own jobs.
 # (the smoke boot is three parallel jobs, one per shard of the suite, and the release smoke is a fourth: OD121)
-GATE_EXTRA = {"lint-host", "os-boot-test-main", "os-boot-test-smoke-a", "os-boot-test-smoke-b", "os-boot-test-smoke-c", "os-boot-test-smoke-d", "os-boot-test-smoke-f", "os-ktest-small", "os-ktest-small-2", "os-ktest-2", "os-ktest-4", "os-ktest-4-2", "os-ktest-4-swap", "os-ktest-4-swap-2", "os-ktest-big", "os-ktest-big-threads", "lint-target",
-              "os-boot-test-fail-demo"}  # the harness check, when the harness itself changed
+GATE_EXTRA = {"lint-host", "os-boot-test-main", "os-boot-test-smoke-a", "os-boot-test-smoke-b", "os-boot-test-smoke-c", "os-boot-test-smoke-d", "os-boot-test-smoke-f", "os-boot-test-smoke-g", "os-boot-test-smoke-h", "os-boot-test-smoke-i", "os-boot-test-smoke-j", "os-boot-test-smoke-l", "os-boot-test-smoke-m", "os-ktest-small", "os-ktest-small-2", "os-ktest-2", "os-ktest-4", "os-ktest-4-2", "os-ktest-4-3", "os-ktest-4-4", "os-ktest-4-swap", "os-ktest-4-swap-2", "os-ktest-4-swap-3", "os-ktest-4-swap-4", "os-count-2", "os-ktest-big", "os-ktest-big-threads", "lint-target",
+              "os-boot-test-fail-demo", "os-boot-test-fail-demo-2"}  # the harness check, when the harness itself changed
 # What in a recipe means "this starts the emulator" (or a script that does).
 BOOTS_RE = re.compile(r"qemu-system|\$\(QEMU\)|os_boot_test\.py|os_repeat\.py|chaos\.py|_test\.py")
 SMOKE_IF = "needs.changes.outputs.smoke == 'true'"
@@ -867,7 +867,7 @@ TRANSIENT = {
     "kernel/src/user/loader.rs": (1, "a static-PIE segment's copy for its relocations, as long as the segment"),
     "kernel/src/user/stream.rs": (3, "a stream transfer's chunk, at most 64 KiB (`abi::stream::CHUNK`): the gathered bytes of a write and the bytes a read holds before they are copied out, made once for the call"),
     "kernel/src/user/hot.rs": (1, "IPK3: a vectored socket call's iovec (at most 1,024 segments, 16 KiB), read once from the caller's memory"),
-    "kernel/src/user/trap.rs": (4, "a user buffer copied in in pieces (as long as the call asked), the device tree's scrubbed copy, and (IPK3) a vectored socket write's iovec (at most 16 KiB) and its gathered bytes (at most 64 KiB, the call's total)"),
+    "kernel/src/user/trap.rs": (5, "a user buffer copied in in pieces (as long as the call asked), the device tree's scrubbed copy, and (IPK3) a vectored socket write's iovec (at most 16 KiB) and its gathered bytes (at most 64 KiB, the call's total), and (OQ4) the one word of the handle a staged vectored write carries (8 bytes, made once for the call)"),
     "kernel/src/selftest.rs": (1, "the 8 MiB run of the large-allocation self-test"),
     "kernel/src/user/mod.rs": (1, "the epoch domain's per-hart bags (OSP3), made once at boot and never grown: one fixed ring of 4096 items per hart"),
     "kernel/src/user_tests.rs": (1, "the ABI-note test's copies of the crash image"),

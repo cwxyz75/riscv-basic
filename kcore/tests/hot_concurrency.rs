@@ -1947,6 +1947,237 @@ fn control_signal_peer_unsettled_edge() {
     );
 }
 
+// --- the read half of a socket's shutdown is the peer's, in one take (SC3, OD467, INVARIANTS K1-ORDER) ---
+
+/// A socket pair whose ends have each carried a byte by the full path (an end's queue map holds no block until its first write: the first hot write answers
+/// `Full(SocketRoom)`, which these models are not about). `a` is the end that writes, `b` the end whose `READ` shutdown shuts `a`'s write side.
+fn floored_socket_pair(reg: &mut kcore::ipc::KOwned, t: &mut HandleTable) -> (Handle, Handle) {
+    let (a, b) = kcore::ipc::socket_create(&mut reg.cx(), t).unwrap();
+    for (from, to) in [(a, b), (b, a)] {
+        kcore::ipc::socket_write(&mut reg.cx(), t, from, &[0]).unwrap();
+        kcore::ipc::socket_read(&mut reg.cx(), t, to, 8).unwrap();
+    }
+    (a, b)
+}
+
+/// `b`'s holder shuts its read side (`hot::socket_shutdown` READ) while `a`'s holder writes through `hot::socket_write` and a binder watches `a` for WRITE_SHUT (a binding
+/// with `flags`: level or EDGE). Whatever the schedule: **no write is accepted after the call returned** (the shutdown and the pair's state are one take); **the call's own
+/// effect is there when it returns** (`a`'s word has WRITE_SHUT, `b`'s has WRITE_CLOSED, and a watch of the shutter's own on `a` for WRITE_SHUT is ready: the pair is settled in
+/// that take, so a waiter is told); and **the binder is told of WRITE_SHUT** (a poll after the threads end has seen it, or an earlier one did). Negative controls:
+/// `fault-socket-shutdown-read-lazy` (READ shuts nothing) and `fault-socket-shutdown-read-second-take` (the peer's flag is set in a take that settles nothing).
+fn shutdown_read_model(flags: u64) {
+    let mut reg = kcore::ipc::KOwned::new();
+    reg.cx().obs_enable().unwrap();
+    let mut wtable = HandleTable::new(8);
+    let (a, hb) = floored_socket_pair(&mut reg, &mut wtable);
+    let mut stable = HandleTable::new(8);
+    let e = wtable.remove_for_transfer(&mut reg, hb).unwrap();
+    let b = stable.insert(&mut reg, e.obj, e.rights).unwrap();
+    let mut btable = HandleTable::new(8);
+    let mut qtable = HandleTable::new(8);
+    let (ba, qa) = {
+        let mut g = reg.cx();
+        let d1 = wtable.duplicate(&mut g, a, Rights::SAME).unwrap();
+        let d2 = wtable.duplicate(&mut g, a, Rights::SAME).unwrap();
+        let e1 = wtable.remove_for_transfer(&mut g, d1).unwrap();
+        let e2 = wtable.remove_for_transfer(&mut g, d2).unwrap();
+        (
+            btable.insert(&mut g, e1.obj, e1.rights).unwrap(),
+            qtable.insert(&mut g, e2.obj, e2.rights).unwrap(),
+        )
+    };
+    let port = port_create(&mut reg.cx(), &mut btable).unwrap();
+    let own_port = port_create(&mut reg.cx(), &mut qtable).unwrap();
+    let shared = reg.shared().clone();
+    let reg = Arc::new(Mutex::new(reg));
+    full_run(&reg, |g| {
+        port_bind_in(
+            g,
+            &qtable,
+            own_port,
+            qa,
+            u64::from(signals::WRITE_SHUT),
+            BIND_KEY,
+            &mut Jobs::new(),
+        )
+        .unwrap();
+        port_bind_flags_in(
+            g,
+            &btable,
+            port,
+            ba,
+            u64::from(signals::WRITE_SHUT),
+            BIND_KEY,
+            flags,
+            &mut Jobs::new(),
+        )
+        .unwrap()
+    });
+    // (before the shutdown a write is taken: the floor is real, so a refusal below is the shutdown's)
+    hot_run(&shared, |v, jobs| {
+        assert_eq!(
+            hot::socket_write(
+                v,
+                &wtable,
+                a,
+                (1, 0),
+                &mut kcore::ipc::SliceFill(b"x"),
+                jobs
+            )
+            .unwrap(),
+            1
+        );
+    });
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (reg2, reg3, sh2, sh3, done2, done3) = (
+        reg.clone(),
+        reg.clone(),
+        shared.clone(),
+        shared.clone(),
+        done.clone(),
+        done.clone(),
+    );
+    let seen = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let seen2 = seen.clone();
+    let writer = thread::spawn(move || {
+        // (loom's exhaustive search of a second write cost a minute, so under loom there is one; shuttle samples schedules and keeps the second)
+        for _ in 0..if cfg!(loom) { 1 } else { 2 } {
+            let after = done2.load(std::sync::atomic::Ordering::SeqCst);
+            let r = hot_run(&sh2, |v, jobs| {
+                hot::socket_write(
+                    v,
+                    &wtable,
+                    a,
+                    (1, 0),
+                    &mut kcore::ipc::SliceFill(b"y"),
+                    jobs,
+                )
+            });
+            assert!(
+                !after || r.is_err(),
+                "a write was accepted after the shutdown returned"
+            );
+            thread::yield_now();
+        }
+    });
+    let poller = thread::spawn(move || {
+        // (one poll under loom for the same reason)
+        for _ in 0..if cfg!(loom) { 1 } else { 2 } {
+            let items = full_run(&reg2, |g| {
+                port_poll_many_in(g, &btable, port, &mut Jobs::new(), 4, false).unwrap()
+            });
+            for i in items {
+                if let PortItem::Signal { observed, .. } = i {
+                    seen2.fetch_or(observed, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            thread::yield_now();
+        }
+        btable
+    });
+    let shutter = thread::spawn(move || {
+        hot_run(&sh3, |v, _| {
+            hot::socket_shutdown(v, &stable, b, abi::socket_shutdown_how::READ).unwrap()
+        });
+        done3.store(true, std::sync::atomic::Ordering::SeqCst);
+        // (the call's own effect, in the word of each end and in a binding of the shutter's own: it is the take's, not a later one's)
+        let g = reg3.lock().unwrap();
+        assert!(
+            signals_of(&g, &qtable, qa).unwrap() & signals::WRITE_SHUT != 0,
+            "the call's own effect is not there when it returns: the peer's word has no WRITE_SHUT"
+        );
+        assert!(
+            signals_of(&g, &stable, b).unwrap() & signals::WRITE_CLOSED != 0,
+            "the call's own effect is not there when it returns: the end's word has no WRITE_CLOSED"
+        );
+        assert!(
+            signals_of(&g, &qtable, own_port).unwrap() & signals::READABLE != 0,
+            "the call's own effect is not there when it returns: a binding on the peer was not told"
+        );
+        drop(g);
+        // (after the checks, which a read would settle: the end of the stream its reader is told: what was queued is read, then PEER_CLOSED. A write that passed its own check before the shutdown and queues its byte after it
+        // is a byte after the end, which the reader below would not have read: the join's last read finds it)
+        {
+            let mut g = reg3.lock().unwrap();
+            while kcore::ipc::socket_read(&mut g.cx(), &stable, b, 8).is_ok() {}
+        }
+        stable
+    });
+    writer.join().unwrap();
+    let btable = poller.join().unwrap();
+    let stable = shutter.join().unwrap();
+    assert!(
+        kcore::ipc::socket_read(&mut reg.lock().unwrap().cx(), &stable, b, 8).is_err(),
+        "a write was accepted after the shutdown returned: its byte came after the end of the stream"
+    );
+    // (the binder's port holds what it was told: an EDGE binding's rise was taken by the poller or is still there)
+    let items = full_run(&reg, |g| {
+        port_poll_many_in(g, &btable, port, &mut Jobs::new(), 4, false).unwrap()
+    });
+    let mut all = seen.load(std::sync::atomic::Ordering::SeqCst);
+    for i in items {
+        if let PortItem::Signal { observed, .. } = i {
+            all |= observed;
+        }
+    }
+    assert!(
+        all & signals::WRITE_SHUT != 0,
+        "the binder was never told of WRITE_SHUT: a lost wake"
+    );
+}
+
+#[test]
+fn a_read_shutdown_is_the_peers_write_shut_in_one_take_level() {
+    explore(|| shutdown_read_model(0));
+}
+
+// (shuttle only: the EDGE binding is the same take, and loom's search of it cost as much again as the level one's)
+#[cfg(shuttle)]
+#[test]
+fn a_read_shutdown_is_the_peers_write_shut_in_one_take_edge() {
+    explore(|| shutdown_read_model(port_flags::EDGE));
+}
+
+#[cfg(feature = "fault-socket-write-shut-unchecked")]
+#[test]
+fn control_socket_write_shut_unchecked() {
+    control(
+        || shutdown_read_model(0),
+        &[],
+        "a write was accepted after the shutdown returned",
+    );
+}
+
+#[cfg(feature = "fault-socket-shutdown-read-lazy")]
+#[test]
+fn control_socket_shutdown_read_lazy() {
+    control(
+        || shutdown_read_model(0),
+        &[],
+        "the call's own effect is not there when it returns",
+    );
+}
+
+#[cfg(feature = "fault-socket-shutdown-read-second-take")]
+#[test]
+fn control_socket_shutdown_read_second_take_level() {
+    control(
+        || shutdown_read_model(0),
+        &[],
+        "the call's own effect is not there when it returns",
+    );
+}
+
+#[cfg(all(shuttle, feature = "fault-socket-shutdown-read-second-take"))]
+#[test]
+fn control_socket_shutdown_read_second_take_edge() {
+    control(
+        || shutdown_read_model(port_flags::EDGE),
+        &[],
+        "the call's own effect is not there when it returns",
+    );
+}
+
 // --- a waiter that reads itself unlisted has its word (OLF5) ---
 
 /// How the waiter looks at its record.

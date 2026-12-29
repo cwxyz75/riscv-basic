@@ -11,13 +11,12 @@
 //! The two ways are not ordered against each other: a read outstanding across a write may bring either bytes, and the caller
 //! drops it (`doofs::bcache`).
 //!
-//! **A side that waits for the completion event with reads outstanding** (a service loop): call `completion(false, ..)` until it
-//! answers false. That call has then announced itself to the driver, which raises [`BlkDevice::completion_event`] at the next
-//! completion.
+//! **A side that waits for the completion with reads outstanding** (a service loop): bind the channel ([`BlkDevice::channel`]) to its
+//! port for [`DOORBELL`] with `EDGE`, and call `completion(false, ..)` until it answers false. That call has then announced itself to the
+//! driver, which rings the channel's bit at the next completion: an edge for that binding (nothing lowers the bit).
 
-use crate::ring::{Consumer, EventBell, Kind, Mapping, Producer, Shape, Wait};
+use crate::ring::{ChannelBell, Consumer, Kind, Mapping, Producer, Shape, Wait, DOORBELL};
 use crate::sys;
-use abi::rights::Rights;
 use abi::status::Status as Sys;
 use fsfmt::{DevError, Device, BLOCK};
 use proto::blk::{self, ring::Entry, Op, Status, SECTOR};
@@ -49,29 +48,14 @@ pub fn cq_shape() -> Option<Shape> {
     Shape::new(Kind::Spsc, blk::ring::ENTRIES, blk::ring::CPL_WORDS)
 }
 
-/// The mapping of the rings and the data area, and the two events.
+/// The mapping of the rings and the data area. The doorbells are the channel's own signal bits (OD397), so there is no event.
 struct Area {
     va: u64,
-    sq_event: u64,
-    cq_event: u64,
 }
 
 impl Area {
-    /// The two events; the mapping comes with [`Area::map`].
-    fn new() -> Option<Area> {
-        let mut area = Area {
-            va: 0,
-            sq_event: 0,
-            cq_event: 0,
-        };
-        let (sq, cq) = (sys::event_create(), sys::event_create());
-        if sq.status == 0 {
-            area.sq_event = sq.a1 as u64;
-        }
-        if cq.status == 0 {
-            area.cq_event = cq.a1 as u64;
-        }
-        (sq.status == 0 && cq.status == 0).then_some(area)
+    fn new() -> Area {
+        Area { va: 0 }
     }
 
     /// Map the driver's VMO (the handle stays the caller's).
@@ -92,23 +76,6 @@ impl Area {
     fn data(&self, unit: u32) -> *mut u8 {
         (self.va as usize + blk::ring::DATA_OFFSET + unit as usize * BLOCK) as *mut u8
     }
-
-    /// The driver's handles of an attach, in its order: the event it waits on and the one it raises.
-    fn handles(&self) -> Option<[u64; blk::ATTACH_HANDLES]> {
-        let rights = Rights::TRANSFER.0 | Rights::WAIT.0 | Rights::SIGNAL.0;
-        let mut out = [0u64; blk::ATTACH_HANDLES];
-        for (k, h) in [self.sq_event, self.cq_event].into_iter().enumerate() {
-            let d = sys::handle_duplicate(h, rights);
-            if d.status != 0 {
-                for &h in &out[..k] {
-                    sys::handle_close(h);
-                }
-                return None;
-            }
-            out[k] = d.a1 as u64;
-        }
-        Some(out)
-    }
 }
 
 impl Drop for Area {
@@ -119,11 +86,6 @@ impl Drop for Area {
         }
         if me.status == 0 {
             sys::handle_close(me.a1 as u64);
-        }
-        for h in [self.sq_event, self.cq_event] {
-            if h != 0 {
-                sys::handle_close(h);
-            }
         }
     }
 }
@@ -145,7 +107,7 @@ pub struct BlkDevice {
     read_only: bool,
     sq: Producer<Mapping>,
     cq: Consumer<Mapping>,
-    bell: EventBell,
+    bell: ChannelBell,
     area: Area,
     slots: [Option<Slot>; SLOTS],
     /// Bit n: data block n is free.
@@ -169,6 +131,17 @@ impl BlkDevice {
     /// Ask the driver on `ch` for its size and attach a ring to it. The channel is used by this value from now on; it is not
     /// closed when the value is dropped (the caller may hand the device on: a later `open` replaces the ring).
     pub fn open(ch: u64) -> Option<BlkDevice> {
+        Self::open_with(ch, true)
+    }
+
+    /// [`BlkDevice::open`] for a service loop, which binds the channel to its own port for [`DOORBELL`] (see the module's last paragraph) and
+    /// never sleeps in a wait here: the device has no port of its own (a second EDGE binding would only leave a stale edge to wake a sleep for
+    /// nothing), and `completion(true, ..)` answers like `completion(false, ..)`.
+    pub fn open_in_loop(ch: u64) -> Option<BlkDevice> {
+        Self::open_with(ch, false)
+    }
+
+    fn open_with(ch: u64, sleeps: bool) -> Option<BlkDevice> {
         let mut reply = [0u8; 64];
         let n = request(ch, 1, Op::Info, &[], &mut reply, &mut [])?;
         let info = blk::decode_info(&reply[blk::REPLY_HEADER..n])?;
@@ -177,15 +150,19 @@ impl BlkDevice {
         }
 
         let (sq_shape, cq_shape) = (sq_shape()?, cq_shape()?);
-        let mut area = Area::new()?;
-        let bell = EventBell::bind(area.sq_event, area.cq_event, ch).ok()?;
-        let sent = area.handles()?;
+        let mut area = Area::new();
+        // (bound before the attach: the driver rings only once it has the ring, and every ring is an edge for this binding)
+        let bell = if sleeps {
+            ChannelBell::bind(ch, DOORBELL).ok()?
+        } else {
+            ChannelBell::ringer(ch, DOORBELL)
+        };
         let mut reply = [0u8; 64];
         let attach = Op::Attach {
             data_bytes: DATA_BYTES,
         };
         let mut got = [0u64; 1];
-        let answered = request(ch, 2, attach, &sent, &mut reply, &mut got);
+        let answered = request(ch, 2, attach, &[], &mut reply, &mut got);
         let vmo = got[0];
         let mapped = answered.and_then(|_| {
             (vmo != 0).then_some(())?;
@@ -257,11 +234,6 @@ impl BlkDevice {
         self.ch
     }
 
-    /// The event the driver raises ([`crate::ring::DOORBELL`]) when it has completed a request: see the module's last paragraph.
-    pub fn completion_event(&self) -> u64 {
-        self.area.cq_event
-    }
-
     /// Submit a request in `slot` with its data at block `unit` of the area.
     fn submit(
         &mut self,
@@ -319,7 +291,7 @@ impl BlkDevice {
         Err(DevError::Io)
     }
 
-    /// Take completions, sleeping for one if `wait`. `Ok(false)`: there is none, and the driver will raise the completion event
+    /// Take completions, sleeping for one if `wait`. `Ok(false)`: there is none, and the driver will ring the channel's bit
     /// at the next (the caller has a request out if `wait`).
     fn pump(&mut self, wait: bool) -> Result<bool, DevError> {
         if self.dead {
@@ -329,11 +301,10 @@ impl BlkDevice {
             if self.drain()? {
                 return Ok(true);
             }
-            self.bell.clear();
             if !self.cq.announce() {
                 continue;
             }
-            if !wait {
+            if !wait || !self.bell.sleeps() {
                 return Ok(false);
             }
             let slept = self.bell.sleep(u64::MAX);
@@ -398,8 +369,6 @@ impl BlkDevice {
                 return true;
             }
             if self.slots.iter().all(Option::is_none) {
-                // nothing to wait for; the event must not stay raised under a loop that waits for it
-                self.bell.clear();
                 return false;
             }
             // (an error marks the device dead, and the next turn fails the reads)

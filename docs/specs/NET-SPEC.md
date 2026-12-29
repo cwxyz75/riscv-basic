@@ -934,3 +934,12 @@ It changes sections 5.5 and 7.5. Items 4 to 7 change sections 4.1, 4.2, 6.5, 6.6
 8. **Section 7.5, the client library (`rt::net`).** The amendment of 2026-12-17 (second) stands: every call takes a deadline, which may be "none", and there is no default.
    - **A call that would wait tries once.** It answers at once, or says which object and which signals to wait on. A program that blocks waits on those signals itself, so it waits where its other waits are. `rt::net` gives Rust programs a thin waiting wrapper over `object_wait`, under the caller's deadline.
    - The API sketch gains `udp.connect(addr, port)`, `udp.disconnect()` and `query()` on every endpoint, and `udp.recv` reads into a buffer the caller gives.
+
+## Amendment 2026-12-26: a port unreachable for a loopback or own-address datagram is not rate limited (T407, OD457) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("I accept all your recommendations; please update the specs", on the recommendations for T404 and T407). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes item 5 of the amendment of 2026-12-20 (second), where it says "loopback included, rate-limited per peer". Linux's ICMP rate limiter does not apply to the loopback, and a limited loopback leaves a connected client's blocking `recv` waiting for ever once the burst is spent (the seventh refusal would be dropped and no error raised).
+
+1. A UDP datagram that the stack sends to itself (127.0.0.0/8 or one of its own addresses) and finds no endpoint for is refused in the same pass, with no frame: the error is raised on the sender's endpoint. **No limit applies.**
+2. A port unreachable that goes to the wire is limited as the earlier amendment says: per peer (a burst of six, then one a second, a table of 1024 peers) and 1000 a second in all. Section 10's row is unchanged.

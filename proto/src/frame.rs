@@ -27,6 +27,8 @@ pub enum Frame {
     Launch,
     /// `proto::clock`: `txid, status`, and the time and its quality zero (24 bytes), kernel status codes (the client reads a negative status as the kernel's).
     Clock,
+    /// `proto::unixrec`: `txid, status` (8 bytes); the protocol's `QUOTA` (4) and `NO_MEMORY` (3).
+    Unix,
 }
 
 /// The longest header-only reply of any [`Frame`].
@@ -67,6 +69,8 @@ impl Frame {
                 }
             }
             Frame::Random => crate::random::status::NO_MEMORY,
+            Frame::Unix if quota => crate::unixrec::status::QUOTA,
+            Frame::Unix => crate::unixrec::status::NO_MEMORY,
             Frame::Memd => crate::memd::status::NO_ROOM,
             _ => why.code(),
         };
@@ -75,7 +79,12 @@ impl Frame {
         out[4..8].copy_from_slice(&status.to_le_bytes());
         match self {
             Frame::File => crate::file::REPLY_HEADER,
-            Frame::Short | Frame::Blk | Frame::Devmgr | Frame::Net | Frame::Random => 8,
+            Frame::Short
+            | Frame::Blk
+            | Frame::Devmgr
+            | Frame::Net
+            | Frame::Random
+            | Frame::Unix => 8,
             Frame::Memd => 12,
             Frame::Launch => {
                 out[8..12].copy_from_slice(&crate::launch::reply_bytes(txid, status)[8..12]);

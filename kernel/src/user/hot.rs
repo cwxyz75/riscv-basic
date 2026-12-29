@@ -105,6 +105,7 @@ pub fn is_hot(n: usize) -> bool {
             | nr::PORT_QUEUE
             | nr::PORT_WAIT_MANY
             | nr::OBJECT_WAIT
+            | nr::OBJECT_WAIT_BYTES
             // (TTB3: the thread calls, which take no object lock: the target's own part, and the thread object's own lock)
             | nr::THREAD_SUSPEND
             | nr::THREAD_RESUME
@@ -362,7 +363,8 @@ fn run(cx: &mut Ctx, ans: &mut Answer, n: usize, a: [u64; 6]) -> Out {
         }),
         nr::PORT_QUEUE => port_queue_hot(cx, ans, a),
         nr::PORT_WAIT_MANY => port_wait_hot(cx, ans, a),
-        nr::OBJECT_WAIT => object_wait_hot(cx, ans, a),
+        nr::OBJECT_WAIT => object_wait_hot(cx, ans, a, false),
+        nr::OBJECT_WAIT_BYTES => object_wait_hot(cx, ans, a, true),
         _ => run_rest(cx, ans, n, a),
     }
 }
@@ -376,7 +378,7 @@ fn run_socket(cx: &mut Ctx, ans: &mut Answer, n: usize, a: [u64; 6]) -> Out {
         nr::SOCKET_READ => socket_read_hot(cx, ans, a, false),
         nr::SOCKET_READV => socket_read_hot(cx, ans, a, true),
         _ => simple_hot(cx, ans, |v, t| {
-            hot::socket_shutdown(v, t, Handle(a[0])).map(|()| (None, None))
+            hot::socket_shutdown(v, t, Handle(a[0]), a[1]).map(|()| (None, None))
         }),
     }
 }
@@ -1220,6 +1222,10 @@ fn write_input(
     a: [u64; 6],
     vectored: bool,
 ) -> Option<(u64, Vec<kcore::iov::Iov>, usize)> {
+    // (OQ2: a write that carries a handle, `socket_writev`'s fourth argument, is the full path's: its record is queued with the bytes and the table's)
+    if vectored && a[3] != 0 {
+        return None;
+    }
     let (flags, iov, len) = if vectored {
         hot_vector(cx, a)?
     } else {
@@ -1235,8 +1241,8 @@ fn read_input(cx: &mut Ctx, a: [u64; 6], vectored: bool) -> Option<(Vec<kcore::i
         return Some((Vec::new(), a[2] as usize));
     }
     let (flags, iov, total) = hot_vector(cx, a)?;
-    (flags & !abi::socket_read_flags::ALL == 0 && flags & abi::socket_read_flags::PEEK == 0)
-        .then_some((iov, total))
+    // (PEEK and RIGHTS are the full path's: a hot read has no flags)
+    (flags == 0).then_some((iov, total))
 }
 
 /// `socket_write(h, bytes, n, flags)` or `socket_writev(h, args, size)`: the bytes staged page by page with no lock, the write in one take of the pair (the caller's
@@ -1437,12 +1443,12 @@ fn sleep_unlisted(cx: &mut Ctx, ans: &mut Answer, rec: u32, deadline: u64) {
 
 /// The signals the state of the object `h` names derives, in one pin (`None`: `h` names nothing live).
 #[inline(never)]
-fn signals_of(cx: &Ctx, ans: &mut Answer, h: Handle) -> Option<u32> {
+fn signals_of(cx: &Ctx, ans: &mut Answer, h: Handle, min: u64) -> Option<u32> {
     let _pin = klock::kdomain::pin();
     let e = cx.ht.get(h).ok()?;
     // (the word the object's state derives, as the full path decides and reports by (`ksys::object_wait_report`), not the stored word, which may lag it
     // between a full-path mutation and its settle; the registration then looks at the stored word under the lock, PK1: OSP4 part 3, review n7)
-    View::new(cx.shared, cx.timers, ans).derived_signals(e.obj)
+    View::new(cx.shared, cx.timers, ans).derived_signals_min(e.obj, min)
 }
 /// Record `rec`'s wait on what `h` names, under the object's lock in one pin (PK1): true, registered; false, the predicate already holds.
 #[inline(never)]
@@ -1574,7 +1580,7 @@ fn thread_interrupt_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
 /// registered (the predicate looked at again under the object's lock, PK1), the sleep with no lock, the registration forgotten; the report as
 /// `ksys::object_wait_report` makes it (TIMED_OUT, the signals; INTERRUPTED is the full path's).
 #[inline(never)]
-fn object_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
+fn object_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6], bytes: bool) -> Out {
     let h = Handle(a[0]);
     let entry = {
         let _pin = klock::kdomain::pin();
@@ -1582,12 +1588,25 @@ fn object_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
     };
     let obj = match entry {
         Ok(e) => e.obj,
+        // (BAD_HANDLE may be a sibling's refused write that has the handle out for a moment: the full path looks again under `HT`)
+        Err(Status::BadHandle) => return Out::Fallback,
         Err(e) => return Out::Done(fail(e)),
     };
     if a[1] > u64::from(u32::MAX) || a[1] == 0 || (a[1] as u32) & !abi::signals::WAITABLE != 0 {
         return Out::Done(fail(Status::InvalidArgs));
     }
     let (mask, deadline) = (a[1] as u32, a[2]);
+    // (D32: the count, READ as well as WAIT, and that the object is a stream socket end, as the full path checks them)
+    let min = if bytes {
+        match count_checks(cx, ans, h, obj, (mask, a[3], a[4])) {
+            Ok(n) => n,
+            // (closed under the call by a sibling, or out of the table in a sibling's write: the full path says which)
+            Err(None | Some(Status::BadHandle)) => return Out::Fallback,
+            Err(Some(e)) => return Out::Done(fail(e)),
+        }
+    } else {
+        0
+    };
     // (IOMMU-SPEC 8.5: the first wait on a vector moves it to this hart, with no lock held, as the full path does. Only for an interrupt object: the
     // request is one look at the object and a compare-and-swap, and while any vector of the machine is unplaced every other wait would pay it (OSP4 part 3,
     // the pairs' boot); the device worker makes the placement, ODV2)
@@ -1604,7 +1623,51 @@ fn object_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
     } else {
         None
     };
-    object_wait_loop(cx, ans, (h, mask, deadline), rec)
+    object_wait_loop(cx, ans, (h, mask, deadline, min), rec)
+}
+
+/// The checks `object_wait_bytes` adds to `object_wait`'s (a frame of its own: KT13): READ as well as WAIT (ACCESS_DENIED), the count (INVALID_ARGS), a stream socket end
+/// (WRONG_TYPE). `Err(None)`: the object is gone, which the full path answers (BAD_HANDLE).
+#[inline(never)]
+fn count_checks(
+    cx: &Ctx,
+    ans: &mut Answer,
+    h: Handle,
+    obj: kcore::object::ObjId,
+    (mask, bytes, flags): (u32, u64, u64),
+) -> Result<u64, Option<Status>> {
+    {
+        let _pin = klock::kdomain::pin();
+        ipc::resolve_entry(cx.ht, h, Rights::READ).map_err(Some)?;
+    }
+    let min = match u32::try_from(bytes) {
+        Ok(n)
+            if n != 0
+                && mask & abi::signals::READABLE != 0
+                && flags & !abi::wait_flags::ALL == 0 =>
+        {
+            u64::from(n)
+                | if flags & abi::wait_flags::CAPPED != 0 {
+                    kcore::object::CAPPED
+                } else {
+                    0
+                }
+        }
+        _ => return Err(Some(Status::InvalidArgs)),
+    };
+    match is_socket(cx, ans, obj) {
+        Some(true) => Ok(min),
+        Some(false) => Err(Some(Status::WrongType)),
+        None => Err(None),
+    }
+}
+
+/// Is `obj` a stream socket end, in one pin (a wait with a byte count, D32)? `None`: it is gone (the caller takes the full path, which says BAD_HANDLE).
+#[inline(never)]
+fn is_socket(cx: &Ctx, ans: &mut Answer, obj: kcore::object::ObjId) -> Option<bool> {
+    let _pin = klock::kdomain::pin();
+    let v = View::new(cx.shared, cx.timers, ans);
+    ipc::is_socket_in(&v, obj)
 }
 
 /// The vector route of `obj` when it is a live interrupt object routed by a vector (its look under its own lock, in one pin).
@@ -1624,7 +1687,7 @@ fn interrupt_vector(
 fn object_wait_loop(
     cx: &mut Ctx,
     ans: &mut Answer,
-    (h, mask, deadline): (Handle, u32, u64),
+    (h, mask, deadline, min): (Handle, u32, u64, u64),
     rec: Option<u32>,
 ) -> Out {
     // (registrations that found the predicate true while the derived word said it was not: the stored word ahead of the state, a full-path mutation
@@ -1632,7 +1695,7 @@ fn object_wait_loop(
     let mut met_runs = 0u32;
     loop {
         // (the handle stopped naming anything live while the call ran: the full path reports what `signals_of` says)
-        let Some(seen) = signals_of(cx, ans, h) else {
+        let Some(seen) = signals_of(cx, ans, h, min) else {
             return Out::Fallback;
         };
         if seen & mask != 0 {
@@ -1647,7 +1710,12 @@ fn object_wait_loop(
             }
             return Out::Done(Err((Status::TimedOut, Some(u64::from(seen)), None)));
         }
-        match register(cx, ans, h, rec, ObsKind::Mask(mask)) {
+        let kind = if min == 0 {
+            ObsKind::Mask(mask)
+        } else {
+            ObsKind::Count(mask, min)
+        };
+        match register(cx, ans, h, rec, kind) {
             Ok(true) => {
                 let disturbed = sleep_registered(cx, ans, rec, deadline);
                 // (OLF5: off every list now, so a match that came at all has written its word; it decides, whatever else woke the thread too and
@@ -1808,7 +1876,22 @@ fn port_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
     if !writable(cx, buf, cap.saturating_mul(rec_size)) {
         return Out::Fallback;
     }
-    port_wait_loop(cx, ans, (h, buf, cap, deadline, rec_size))
+    // (one look for the whole call, so that the admission and the polls agree. No port named: not one, or out of the table in a sibling's refused write:
+    // the full path looks again under `HT` and says which)
+    let Some(port) = port_named(cx, h) else {
+        return Out::Fallback;
+    };
+    port_wait_loop(cx, ans, port, (h, buf, cap, deadline, rec_size))
+}
+
+/// What a refused poll answers. BAD_HANDLE may be a sibling's refused write that has the handle out for a moment: the full path looks again under `HT`. (A
+/// frame of its own: KT13.)
+#[inline(never)]
+fn poll_failed(e: HotError) -> Out {
+    match e {
+        HotError::Status(Status::BadHandle) => Out::Fallback,
+        e => reply_of(Err(e)),
+    }
 }
 
 /// The polls and sleeps of a hot `port_wait_many` (a frame of its own, KT13).
@@ -1816,14 +1899,13 @@ fn port_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
 fn port_wait_loop(
     cx: &mut Ctx,
     ans: &mut Answer,
+    named: kcore::object::ObjId,
     (h, buf, cap, deadline, rec_size): (Handle, u64, usize, u64, usize),
 ) -> Out {
     let user_ok = rec_size >= abi::limits::PORT_PACKET_BYTES;
     let mut out: Vec<ipc::PortItem> = Vec::new();
-    let port = port_named(cx, h);
-    if let Some(p) = port {
-        leave_port(cx, ans, p);
-    }
+    leave_port(cx, ans, named);
+    let port = Some(named);
     // (woken by the port: its rule reserved a unit and counts the caller among the woken until it polls)
     let mut granted = false;
     loop {
@@ -1841,7 +1923,7 @@ fn port_wait_loop(
             Ok(n) => return Out::Done(Ok((Some(n as u64), None))),
             Err(_) if copy_failed => return Out::Fallback,
             Err(HotError::Full(_)) => return Out::Fallback,
-            Err(e) => return reply_of(Err(e)),
+            Err(e) => return poll_failed(e),
         }
         if deadline == 0 || thread::now_ns() >= deadline {
             if deadline != 0 && thread::interrupt_pending_own() {

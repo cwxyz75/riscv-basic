@@ -25,6 +25,19 @@ fn name(b: &Body<'_>) -> String {
         Body::Signal { mask } => format!("signal {mask:x}"),
         Body::Pid { pid, koid } => format!("pid {pid} {koid}"),
         Body::Memfd => "memfd".into(),
+        Body::Socket(k) => format!("socket {k:?}"),
+        Body::Unix {
+            ty,
+            role,
+            local,
+            peer,
+            opts,
+        } => format!(
+            "unix {ty} {role} {opts:?} {} {}",
+            String::from_utf8_lossy(local),
+            peer.map_or(String::from("-"), |p| String::from_utf8_lossy(p)
+                .into_owned())
+        ),
         Body::Epoll => "epoll".into(),
         Body::EpollRegs { set, regs } => format!("regs {set} {}", regs.len()),
         Body::Alias { of } => format!("alias {of}"),
@@ -555,7 +568,7 @@ fn an_alias_of_an_unknown_number_is_refused_though_well_formed() {
 fn the_shared_flags_event_is_the_last_handle() {
     let mut w = Writer::new();
     w.description(
-        flags::SHARED | flags::PIPE_PAIR | flags::PIPE_SHUT_RD,
+        flags::SHARED | flags::PIPE_PAIR | flags::NONBLOCK,
         &[3],
         &Body::Pipe { way: Way::Duplex },
         &[200, 201],
@@ -573,6 +586,14 @@ fn the_shared_flags_event_is_the_last_handle() {
     .unwrap();
     w.description(flags::SHARED, &[6], &Body::Pipe { way: Way::Read }, &[])
         .unwrap();
+    // (SC3: bits 3 and 4 of a stream's record were its shut halves; they are the kernel socket's now, and a record that has one is refused)
+    w.description(
+        flags::SHARED | flags::PIPE_PAIR | (1 << 3),
+        &[7],
+        &Body::Pipe { way: Way::Duplex },
+        &[207, 208],
+    )
+    .unwrap();
     let msgs = w.finish().unwrap();
     let mut d = Decoder::new();
     type Got = (u32, Vec<u32>, Vec<u64>, Option<u64>);
@@ -598,7 +619,7 @@ fn the_shared_flags_event_is_the_last_handle() {
         got,
         vec![
             (
-                flags::PIPE_PAIR | flags::PIPE_SHUT_RD,
+                flags::PIPE_PAIR | flags::NONBLOCK,
                 vec![3],
                 vec![200],
                 Some(201)
@@ -607,5 +628,348 @@ fn the_shared_flags_event_is_the_last_handle() {
         ]
     );
     closed.sort();
-    assert_eq!(closed, vec![205, 206], "the file's two handles are closed");
+    assert_eq!(
+        closed,
+        vec![205, 206, 207, 208],
+        "the file's two handles, and a stream's with a retired flag, are closed"
+    );
+}
+
+fn sock(kind: SockKind) -> SocketBody {
+    SocketBody {
+        kind,
+        rcv_ms: 1500,
+        snd_ms: 250,
+        linger: 2,
+        linger_secs: 7,
+        snd_buf: 8192,
+        rcv_buf: 16384,
+        nodelay: true,
+        bound: Some(([10, 0, 2, 15], 8080)),
+    }
+}
+
+/// SKT3: a network socket's record holds the handles its kind needs (none, one or two), then the description event when its flags are shared.
+#[test]
+fn a_socket_round_trips_with_the_handles_its_kind_needs() {
+    let kinds = [
+        (SockKind::Stream, 0),
+        (SockKind::Datagram, 0),
+        (SockKind::Listener, 1),
+        (SockKind::Udp, 1),
+        (SockKind::Connection, 2),
+    ];
+    for shared in [false, true] {
+        let mut w = Writer::new();
+        let mut next = 300u64;
+        let mut want = Vec::new();
+        for (i, (kind, n)) in kinds.iter().enumerate() {
+            let hs: Vec<u64> = (0..*n + usize::from(shared))
+                .map(|k| next + k as u64)
+                .collect();
+            next += 10;
+            let fl = flags::NONBLOCK | flags::SOCK_SHUT_WR | if shared { flags::SHARED } else { 0 };
+            w.description(fl, &[10 + i as u32], &Body::Socket(sock(*kind)), &hs)
+                .unwrap();
+            want.push((*kind, hs));
+        }
+        let msgs = w.finish().unwrap();
+        let mut d = Decoder::new();
+        let mut got = Vec::new();
+        let mut closed = Vec::new();
+        for m in &msgs {
+            d.message(
+                &m.bytes,
+                &m.handles,
+                &mut |e: Entry<'_>| {
+                    let Body::Socket(k) = e.body else {
+                        panic!("not a socket")
+                    };
+                    assert_eq!(k, sock(k.kind));
+                    assert_eq!(e.flags, flags::NONBLOCK | flags::SOCK_SHUT_WR);
+                    let mut hs = e.handles.to_vec();
+                    hs.extend(e.event);
+                    assert_eq!(e.event.is_some(), shared);
+                    got.push((k.kind, hs));
+                    Ok(())
+                },
+                &mut |h| closed.push(h),
+            );
+        }
+        assert_eq!(got, want);
+        assert!(closed.is_empty());
+    }
+}
+
+/// A socket record that names the wrong number of handles for its kind, a kind that does not exist or a flag it does not have is refused, and its handles are closed.
+#[test]
+fn a_socket_with_the_wrong_handles_or_body_is_refused() {
+    let mut body = Vec::new();
+    {
+        let mut w = Writer::new();
+        w.description(0, &[3], &Body::Socket(sock(SockKind::Udp)), &[1])
+            .unwrap();
+        let m = w.finish().unwrap().remove(0);
+        // (the record's body: after the message header, the record header and the one number)
+        body.extend_from_slice(&m.bytes[8 + 16 + 4..]);
+    }
+    assert_eq!(body.len(), 38);
+    // two handles for a datagram endpoint
+    let bytes = raw(
+        1,
+        &[(
+            13,
+            2,
+            4 + 38,
+            0,
+            1,
+            [vec![3, 0, 0, 0], body.clone()].concat(),
+        )],
+    );
+    let (s, _) = run(&bytes, &[1, 2]);
+    assert_eq!((s.accepted.len(), s.closed.clone()), (0, vec![1, 2]));
+    // the right one
+    let bytes = raw(
+        1,
+        &[(
+            13,
+            1,
+            4 + 38,
+            0,
+            1,
+            [vec![3, 0, 0, 0], body.clone()].concat(),
+        )],
+    );
+    let (s, _) = run(&bytes, &[1]);
+    assert_eq!((s.accepted.len(), s.closed.clone()), (1, vec![]));
+    // a kind that does not exist, a linger that does not exist
+    for (at, v) in [(0usize, 9u8), (1, 3), (2, 2), (3, 2)] {
+        let mut b = body.clone();
+        b[at] = v;
+        let bytes = raw(1, &[(12, 1, 4 + 38, 0, 1, [vec![3, 0, 0, 0], b].concat())]);
+        let (s, _) = run(&bytes, &[1]);
+        assert_eq!(
+            (s.accepted.len(), s.closed.clone()),
+            (0, vec![1]),
+            "byte {at}"
+        );
+    }
+    // a body of the wrong size; a flag a socket does not have
+    let bytes = raw(
+        1,
+        &[(
+            13,
+            1,
+            4 + 37,
+            0,
+            1,
+            [vec![3, 0, 0, 0], body[..37].to_vec()].concat(),
+        )],
+    );
+    let (s, _) = run(&bytes, &[1]);
+    assert_eq!((s.accepted.len(), s.closed.clone()), (0, vec![1]));
+    let bytes = raw(
+        1,
+        &[(
+            13,
+            1,
+            4 + 38,
+            flags::FILE_READ,
+            1,
+            [vec![3, 0, 0, 0], body].concat(),
+        )],
+    );
+    let (s, _) = run(&bytes, &[1]);
+    assert_eq!((s.accepted.len(), s.closed.clone()), (0, vec![1]));
+}
+#[test]
+fn a_role_with_the_record_bit_has_one_handle_more() {
+    use fdbundle::{unix_role_handles, UNIX_RECORD};
+    for (role, n) in [
+        (0u8, 0usize),
+        (1, 1),
+        (2, 1),
+        (3, 1),
+        (4, 1),
+        (5, 2),
+        (6, 1),
+        (7, 1),
+        (8, 0),
+    ] {
+        assert_eq!(unix_role_handles(role), Some(n));
+        assert_eq!(unix_role_handles(role | UNIX_RECORD), Some(n + 1));
+    }
+    assert_eq!(unix_role_handles(9), None);
+    assert_eq!(unix_role_handles(9 | UNIX_RECORD), None);
+    // a record's role with its `R` is accepted by the decoder with the count the role says
+    let mut w = Writer::new();
+    w.description(
+        0,
+        &[4],
+        &Body::Unix {
+            ty: 1,
+            role: 3 | UNIX_RECORD,
+            local: b"",
+            peer: None,
+            opts: Default::default(),
+        },
+        &[10, 11],
+    )
+    .unwrap();
+    let msgs = w.finish().unwrap();
+    let mut d = Decoder::new();
+    let mut s = Sink::default();
+    for m in &msgs {
+        s.read(&mut d, m);
+    }
+    assert!(s.closed.is_empty());
+    assert_eq!(s.accepted.len(), 1);
+}
+
+#[test]
+fn an_af_unix_socket_round_trips_with_the_handles_its_role_has() {
+    let mut w = Writer::new();
+    // role 3, a connected stream: its socket (one handle: its rights ride in it), and the flags' event after it
+    w.description(
+        flags::SHARED | flags::NONBLOCK | flags::UNIX_SHUT_WR,
+        &[4, 5],
+        &Body::Unix {
+            ty: 1,
+            role: 3,
+            local: b"\x01\x00/run/a",
+            peer: Some(b"\x01\x00/run/b"),
+            opts: fdbundle::UnixOpts {
+                rcv_ms: 1500,
+                snd_ms: 250,
+                rcvbuf: 65536,
+                sndbuf: 4096,
+                reuse: true,
+            },
+        },
+        &[10, 12],
+    )
+    .unwrap();
+    // role 1, bound, not shared
+    w.description(
+        0,
+        &[6],
+        &Body::Unix {
+            ty: 2,
+            role: 1,
+            local: b"\x01\x00/x",
+            peer: None,
+            opts: Default::default(),
+        },
+        &[13],
+    )
+    .unwrap();
+    // role 0, made only
+    w.description(
+        0,
+        &[7],
+        &Body::Unix {
+            ty: 5,
+            role: 0,
+            local: b"",
+            peer: None,
+            opts: Default::default(),
+        },
+        &[],
+    )
+    .unwrap();
+    let msgs = w.finish().unwrap();
+    let mut d = Decoder::new();
+    let mut s = Sink::default();
+    for m in &msgs {
+        s.read(&mut d, m);
+    }
+    assert!(s.closed.is_empty());
+    assert_eq!(s.accepted.len(), 3);
+    assert_eq!(
+        s.accepted[0].2,
+        "unix 1 3 UnixOpts { rcv_ms: 1500, snd_ms: 250, rcvbuf: 65536, sndbuf: 4096, reuse: true } \u{1}\0/run/a \u{1}\0/run/b"
+    );
+    // (the event is the entry's own field, not one of its handles)
+    assert_eq!(s.accepted[0].3, vec![10]);
+    assert_eq!(s.accepted[1].3, vec![13]);
+}
+
+#[test]
+fn an_af_unix_record_with_the_wrong_number_of_handles_or_a_bad_role_is_refused_and_its_handles_closed(
+) {
+    for (role, handles, ty) in [
+        (3u8, vec![1u64, 2], 1u8), // a stream needs one
+        (0, vec![1], 1),           // a fresh socket none
+        (9, vec![], 1),            // no such role
+        (1, vec![1], 3),           // no such type
+    ] {
+        let mut w = Writer::new();
+        w.description(
+            0,
+            &[3],
+            &Body::Unix {
+                ty,
+                role,
+                local: b"",
+                peer: None,
+                opts: Default::default(),
+            },
+            &handles,
+        )
+        .unwrap();
+        let msgs = w.finish().unwrap();
+        let mut d = Decoder::new();
+        let mut s = Sink::default();
+        s.read(&mut d, &msgs[0]);
+        assert!(s.accepted.is_empty(), "role {role} ty {ty}");
+        let mut closed = s.closed.clone();
+        closed.sort_unstable();
+        assert_eq!(closed, handles);
+    }
+}
+
+#[test]
+fn a_message_without_the_records_whose_handles_were_skipped() {
+    use fdbundle::without_skipped;
+    // records of pipes, with one handle each (or two), and some handles skipped (0)
+    let pipe = |way: u8| -> Raw {
+        (2, 1, 5, 0, 1, {
+            let mut b = 3u32.to_le_bytes().to_vec();
+            b.push(way);
+            b
+        })
+    };
+    let a = raw(2, &[pipe(0), pipe(1)]);
+    // nothing skipped: the message is the same
+    let st = without_skipped(&a, &[10, 11]).unwrap();
+    assert_eq!(
+        (
+            st.message.bytes.clone(),
+            st.message.handles.clone(),
+            st.dropped,
+            st.unused.clone()
+        ),
+        (a.clone(), vec![10, 11], false, vec![])
+    );
+    // the first skipped: its record is left out, the count is lowered, the other handle stays
+    let st = without_skipped(&a, &[0, 11]).unwrap();
+    assert!(st.dropped && st.unused.is_empty());
+    assert_eq!(st.message.handles, vec![11]);
+    assert_eq!(st.message.bytes, raw(1, &[pipe(1)]));
+    // a record with two handles of which one is skipped: the other is handed back to be closed
+    let two: Raw = (2, 2, 5, 0, 1, {
+        let mut b = 3u32.to_le_bytes().to_vec();
+        b.push(2);
+        b
+    });
+    let b = raw(2, &[two, pipe(0)]);
+    let st = without_skipped(&b, &[20, 0, 22]).unwrap();
+    assert_eq!(
+        (st.unused.clone(), st.message.handles.clone(), st.dropped),
+        (vec![20], vec![22], true)
+    );
+    // a message that is not well formed, or names more handles than there are, is refused whole
+    assert!(without_skipped(&b[..10], &[1, 2, 3]).is_none());
+    assert!(without_skipped(&b, &[1]).is_none());
+    assert!(without_skipped(&[0u8; 8], &[]).is_none());
 }

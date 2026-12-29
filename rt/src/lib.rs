@@ -499,9 +499,14 @@ pub mod sys {
     pub fn event_create_in(job: u64) -> Ret {
         syscall(EVENT_CREATE, [job as usize, 0, 0, 0, 0, 0])
     }
-    /// `socket_create` charged to `job`.
+    /// `socket_create` charged to `job`, with no flags (a plain pair: a pipe, a stream that never holds a rights record). The flags register is passed as 0 explicitly.
     pub fn socket_create_in(job: u64) -> Ret {
-        syscall(SOCKET_CREATE, [job as usize, 0, 0, 0, 0, 0])
+        socket_create_flags(job, 0)
+    }
+    /// `socket_create(job, flags)` (OQ1, OD464): `flags` is 0 or `abi::socket_create_flags::RIGHTS`, a pair whose ends hold rights records. The pair's ends each hold a ring of `abi::limits::SOCKET_RIGHTS_MAX`
+    /// records (OQ2); any other flag bit is INVALID_ARGS.
+    pub fn socket_create_flags(job: u64, flags: u64) -> Ret {
+        syscall(SOCKET_CREATE, [job as usize, flags as usize, 0, 0, 0, 0])
     }
     /// `port_create` charged to `job`.
     pub fn port_create_in(job: u64) -> Ret {
@@ -630,6 +635,61 @@ pub mod sys {
             ],
         )
     }
+    /// `channel_read` with PEEK and DUP (OQ2, OD466 (2)): the front message's bytes (at most `max_bytes`) copied and its handles **duplicated** into the caller's table, their numbers written to
+    /// `handles` in order (0 for a handle without DUPLICATE: skipped); the message stays queued. `a1` is the message's whole size, `a2` its handle count.
+    pub fn channel_peek_dup(
+        ch: u64,
+        bytes: *mut u8,
+        max_bytes: usize,
+        handles: *mut u64,
+        max_handles: usize,
+    ) -> Ret {
+        syscall(
+            CHANNEL_READ,
+            [
+                ch as usize,
+                bytes as usize,
+                max_bytes,
+                handles as usize,
+                max_handles,
+                (abi::channel_read_flags::PEEK | abi::channel_read_flags::DUP) as usize,
+            ],
+        )
+    }
+    /// [`channel_peek_dup`] of **the first message no read holds whose serial is at least `from`** (OQ4: `channel_read_flags::FROM`, the serial in the bits of the flags from
+    /// `SERIAL_SHIFT`; 0 is the front). `a2` is the message's handle count in the low bits and its serial from `SERIAL_SHIFT` up: the next call's `from` is that serial plus one.
+    /// SHOULD_WAIT when the queue has no message at or above `from`, whether or not the peer is gone.
+    pub fn channel_peek_dup_from(
+        ch: u64,
+        bytes: *mut u8,
+        max_bytes: usize,
+        handles: *mut u64,
+        max_handles: usize,
+        from: u64,
+    ) -> Ret {
+        let f = abi::channel_read_flags::PEEK
+            | abi::channel_read_flags::DUP
+            | abi::channel_read_flags::FROM
+            | (from << abi::channel_read_flags::SERIAL_SHIFT);
+        syscall(
+            CHANNEL_READ,
+            [
+                ch as usize,
+                bytes as usize,
+                max_bytes,
+                handles as usize,
+                max_handles,
+                f as usize,
+            ],
+        )
+    }
+    /// `channel_read` with raw flags (the sixth argument), for the tests of its errors.
+    pub fn channel_read_flags(ch: u64, bytes: *mut u8, max_bytes: usize, flags: u64) -> Ret {
+        syscall(
+            CHANNEL_READ,
+            [ch as usize, bytes as usize, max_bytes, 0, 0, flags as usize],
+        )
+    }
     /// `channel_reply(ch, reply_id, bytes, nbytes, handles, nhandles)` (CALL2): the reply to the call `reply_id` (what `channel_read` returned in `a3` for its
     /// request), staged in the call's record, never in the caller's queue. CALLER_GONE when the call has ended (the handles are closed).
     pub fn channel_reply(
@@ -736,6 +796,25 @@ pub mod sys {
         syscall(
             OBJECT_WAIT,
             [h as usize, mask as usize, deadline as usize, 0, 0, 0],
+        )
+    }
+    /// `object_wait` of a stream socket end whose READABLE means **at least `bytes` queued** for this wait alone (D32, ABI 41.0; `deadline` in milliseconds as `object_wait`'s):
+    /// the end's low-water mark is neither read nor written. `mask` must name READABLE. `flags`: 0 or `abi::wait_flags::CAPPED` (the count is `min(bytes, the end's mark)`).
+    pub fn object_wait_bytes(h: u64, mask: u32, bytes: u32, flags: u64, deadline: u64) -> Ret {
+        object_wait_bytes_ns(h, mask, bytes, flags, deadline_ns(deadline))
+    }
+    /// `object_wait_bytes` with the deadline in nanoseconds.
+    pub fn object_wait_bytes_ns(h: u64, mask: u32, bytes: u32, flags: u64, deadline: u64) -> Ret {
+        syscall(
+            OBJECT_WAIT_BYTES,
+            [
+                h as usize,
+                mask as usize,
+                deadline as usize,
+                bytes as usize,
+                flags as usize,
+                0,
+            ],
         )
     }
     /// `object_get_info(handle, topic, buffer, size)` (AC5): `a1` the bytes written (`actual`), `a2` the record's size (`avail`).
@@ -1649,8 +1728,9 @@ pub mod sys {
     pub fn process_start_record(process: u64, ptr: usize, size: usize) -> Ret {
         syscall(PROCESS_START, [process as usize, ptr, size, 0, 0, 0])
     }
+    /// `socket_create` charged to the caller's own job, with no flags: `socket_create_in(0)`.
     pub fn socket_create() -> Ret {
-        syscall(SOCKET_CREATE, [0; 6])
+        socket_create_in(0)
     }
     /// `socket_write(socket, bytes, len, 0)`: as much of the bytes as fit (a short write), at most `abi::limits::SOCKET_IO_MAX`.
     pub fn socket_write(socket: u64, bytes: *const u8, len: usize) -> Ret {
@@ -1663,11 +1743,24 @@ pub mod sys {
             [socket as usize, bytes as usize, len, flags as usize, 0, 0],
         )
     }
-    /// `socket_set_capacity(socket, bytes)` (IPK2): the capacity of this end's inbound data, rounded up to a whole page; needs READ on the end; at least one page
-    /// (`abi::limits::SOCKET_PAGE`), no maximum. The pages are charged to the socket's maker as they are taken, not when the capacity is set.
+    /// `socket_set_capacity(socket, bytes, 0)` (IPK2): the capacity of this end's inbound data, rounded up to a whole page; needs READ on the end; at least one page
+    /// (`abi::limits::SOCKET_PAGE`), no maximum. The pages are charged to the end's maker as they are taken, not when the capacity is set.
     pub fn socket_set_capacity(socket: u64, bytes: u64) -> Ret {
+        socket_set_capacity_flags(socket, bytes, 0)
+    }
+    /// `socket_set_capacity(socket, bytes, flags)` (T406): with `abi::socket_capacity_flags::PEER` the capacity of the **peer's** inbound queue, as a writer sizes a pipe: needs
+    /// WRITE on the end, at most `abi::limits::SOCKET_PEER_CAPACITY_MAX`; PEER_CLOSED with no peer.
+    pub fn socket_set_capacity_flags(socket: u64, bytes: u64, flags: u64) -> Ret {
         syscall(
             SOCKET_SET_CAPACITY,
+            [socket as usize, bytes as usize, flags as usize, 0, 0, 0],
+        )
+    }
+    /// `socket_set_watermark(socket, bytes)` (T410): this end's low-water mark (`SO_RCVLOWAT`): its READABLE rises only once `bytes` are queued, or the stream has ended,
+    /// or the peer can write no more. Needs READ; `bytes` at least 1.
+    pub fn socket_set_watermark(socket: u64, bytes: u64) -> Ret {
+        syscall(
+            SOCKET_SET_WATERMARK,
             [socket as usize, bytes as usize, 0, 0, 0, 0],
         )
     }
@@ -1675,18 +1768,21 @@ pub mod sys {
         syscall(SOCKET_READ, [socket as usize, buf as usize, max, 0, 0, 0])
     }
     /// `socket_readv(socket, args, size)` (IPK3): `args` is the versioned record `abi::socket_vec::ARGS_BYTES` long (`version, iov, iov_count, flags`); `flags` may be
-    /// `abi::socket_read_flags::PEEK`.
+    /// `abi::socket_read_flags::PEEK` and `RIGHTS`. The result is the bytes read in `a1`; **`a2` is the
+    /// rights handle** a read with `abi::socket_read_flags::RIGHTS` returns (OQ1, OD464: 0 for none), which the kernel writes only for a read that named the flag (OQ2): the handle of the record the read took, 0 for none, and for a PEEK a duplicate of it,
+    /// or `abi::socket_read_flags::PEEK_REFUSED` when the record's handle may not be duplicated; a caller reads `a2` only of a read that named the flag.
     pub fn socket_readv(socket: u64, args: *const u64, size: usize) -> Ret {
         syscall(
             SOCKET_READV,
             [socket as usize, args as usize, size, 0, 0, 0],
         )
     }
-    /// `socket_writev(socket, args, size)` (IPK3): as [`socket_readv`]; `flags` may be `abi::socket_write_flags::ATOMIC`.
-    pub fn socket_writev(socket: u64, args: *const u64, size: usize) -> Ret {
+    /// `socket_writev(socket, args, size, rights)` (IPK3, OQ1): as [`socket_readv`]; `flags` may be `abi::socket_write_flags::ATOMIC`. `rights` is 0 or a handle to queue as a rights
+    /// record with the bytes (OD464): every caller that sends no handle passes 0 (the register is always written, never left over).
+    pub fn socket_writev(socket: u64, args: *const u64, size: usize, rights: u64) -> Ret {
         syscall(
             SOCKET_WRITEV,
-            [socket as usize, args as usize, size, 0, 0, 0],
+            [socket as usize, args as usize, size, rights as usize, 0, 0],
         )
     }
     /// One `socket_readv` or `socket_writev` over the buffers `iov` (`(pointer, length)` pairs) with `flags`: the bytes moved, or the status.
@@ -1698,10 +1794,21 @@ pub mod sys {
             flags,
         ];
         if write {
-            socket_writev(socket, args.as_ptr(), abi::socket_vec::ARGS_BYTES)
+            socket_writev(socket, args.as_ptr(), abi::socket_vec::ARGS_BYTES, 0)
         } else {
             socket_readv(socket, args.as_ptr(), abi::socket_vec::ARGS_BYTES)
         }
+    }
+    /// One `socket_writev` over the buffers `iov` that queues `rights` (a handle: 0 for none) as a rights record with the bytes it writes (OD464): the bytes written in `a1` (at least one when
+    /// `rights` is not 0; a short write keeps the record with the bytes it took). A refusal leaves the handle where it was.
+    pub fn socket_writev_rights(socket: u64, iov: &[[u64; 2]], flags: u64, rights: u64) -> Ret {
+        let args = [
+            abi::socket_vec::ARGS_V1,
+            iov.as_ptr() as u64,
+            iov.len() as u64,
+            flags,
+        ];
+        socket_writev(socket, args.as_ptr(), abi::socket_vec::ARGS_BYTES, rights)
     }
     /// `socket_read` with the flag PEEK, over one buffer: the bytes copied, none taken.
     pub fn socket_peek(socket: u64, buf: *mut u8, max: usize) -> Ret {
@@ -1712,8 +1819,9 @@ pub mod sys {
             abi::socket_read_flags::PEEK,
         )
     }
-    pub fn socket_shutdown(socket: u64) -> Ret {
-        syscall(SOCKET_SHUTDOWN, [socket as usize, 0, 0, 0, 0, 0])
+    /// `socket_shutdown(socket, how)` (SC3): `how` is [`abi::socket_shutdown_how`]'s WRITE, READ or both.
+    pub fn socket_shutdown(socket: u64, how: u64) -> Ret {
+        syscall(SOCKET_SHUTDOWN, [socket as usize, how as usize, 0, 0, 0, 0])
     }
     pub fn port_create() -> Ret {
         syscall(PORT_CREATE, [0; 6])
@@ -1756,6 +1864,28 @@ pub mod sys {
                 key as usize,
                 flags as usize,
                 0,
+            ],
+        )
+    }
+    /// `port_bind` of a stream socket end with the binding's own byte count (`abi::port_flags::BYTES`, D32, ABI 41.0): its READABLE means at least `bytes` are queued (or the stream
+    /// has ended, or the peer can add no more), whatever the end's low-water mark. `flags` is the other flags (`ONESHOT`, `EDGE`).
+    pub fn port_bind_bytes(
+        port: u64,
+        object: u64,
+        mask: u32,
+        key: u64,
+        flags: u64,
+        bytes: u32,
+    ) -> Ret {
+        syscall(
+            PORT_BIND,
+            [
+                port as usize,
+                object as usize,
+                mask as usize,
+                key as usize,
+                (flags | abi::port_flags::BYTES) as usize,
+                bytes as usize,
             ],
         )
     }

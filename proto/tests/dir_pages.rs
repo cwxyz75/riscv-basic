@@ -7,6 +7,7 @@ fn entry(name: &str) -> DirEntry<'_> {
         id: 0,
         is_dir: false,
         is_link: false,
+        is_socket: false,
         name: name.as_bytes(),
     }
 }

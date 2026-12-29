@@ -34,7 +34,6 @@ const SIG_BLOCK: c_int = 0;
 const SIG_UNBLOCK: c_int = 1;
 const SIG_SETMASK: c_int = 2;
 const EINTR: c_int = 4;
-const ENOBUFS: c_int = 105;
 
 /// The exit code of a program ended by the default action of signal `sig`.
 pub const SIGNALED_BASE: i32 = -2000;
@@ -525,16 +524,45 @@ pub enum Wait {
 /// Wait until one of `items` (object, signal mask) is ready, `deadline` (absolute ms; `u64::MAX` for never) passes, or a
 /// signal's handler has run. With `restart`, a handler installed with `SA_RESTART` does not end the wait.
 pub fn wait_any(items: &[(u64, u32)], deadline: u64, restart: bool) -> Wait {
-    wait_from(None, items, deadline, restart)
+    wait_from(None, items, &[], deadline, restart)
+}
+
+/// [`wait_any`], where item `i` waits for READABLE as **`bytes[i]` queued bytes** (D32; 0 or past the end of `bytes`: the object's own READABLE). The count is carried by the
+/// wait (`object_wait_bytes`, or the port binding the wait makes), never written to the object, so a thread that is killed or leaves by `siglongjmp` in the wait leaves nothing.
+pub fn wait_any_bytes(items: &[(u64, u32)], bytes: &[u64], deadline: u64, restart: bool) -> Wait {
+    wait_from(None, items, bytes, deadline, restart)
 }
 
 /// Wait until something was recorded after the count `seen` (`reactor::changes`, read before the caller looked at its
 /// children): then `Wait::Ready(0)`. Otherwise as [`wait_any`].
 pub fn wait_change(seen: u64, deadline: u64, restart: bool) -> Wait {
-    wait_from(Some(seen), &[], deadline, restart)
+    wait_from(Some(seen), &[], &[], deadline, restart)
 }
 
-fn wait_from(change: Option<u64>, items: &[(u64, u32)], deadline: u64, restart: bool) -> Wait {
+/// The sleeps a blocking call of this process went to (a wait that found its condition ready is not one), and the objects they named: what a test reads with `__os_sleeps` and
+/// `__os_sleep_objects` to say that a read of a stream waits on **one** object (SC3: the end's own signals, with no second object for a flag).
+static SLEEPS: AtomicU64 = AtomicU64::new(0);
+static SLEEP_OBJECTS: AtomicU64 = AtomicU64::new(0);
+
+/// The number of sleeps this process has gone to since it started.
+#[no_mangle]
+pub extern "C" fn __os_sleeps() -> u64 {
+    SLEEPS.load(Ordering::Relaxed)
+}
+
+/// The number of objects those sleeps named, in all.
+#[no_mangle]
+pub extern "C" fn __os_sleep_objects() -> u64 {
+    SLEEP_OBJECTS.load(Ordering::Relaxed)
+}
+
+fn wait_from(
+    change: Option<u64>,
+    items: &[(u64, u32)],
+    bytes: &[u64],
+    deadline: u64,
+    restart: bool,
+) -> Wait {
     let mut looked = false;
     loop {
         // (read before the signals are looked at: one recorded after this ends the sleep below)
@@ -557,14 +585,16 @@ fn wait_from(change: Option<u64>, items: &[(u64, u32)], deadline: u64, restart: 
         } else {
             deadline
         };
+        SLEEPS.fetch_add(1, Ordering::Relaxed);
+        SLEEP_OBJECTS.fetch_add(items.len() as u64, Ordering::Relaxed);
         if let (&[(h, m)], true) = (items, crate::reactor::nothing_else(items)) {
-            if let Some(w) = sleep_on(h, m, until) {
+            if let Some(w) = sleep_on(h, m, bytes.first().copied().unwrap_or(0), until) {
                 return w;
             }
             looked = false;
             continue;
         }
-        match crate::reactor::wait(items, until, seen) {
+        match crate::reactor::wait_bytes(items, bytes, until, seen) {
             Some(Outcome::Ready(i)) => return Wait::Ready(i),
             Some(Outcome::Changed | Outcome::Timeout) => looked = true,
             Some(Outcome::NoRoom) | None => {
@@ -579,7 +609,8 @@ fn wait_from(change: Option<u64>, items: &[(u64, u32)], deadline: u64, restart: 
                         sys::futex_wait(never.as_ptr(), 0, until);
                     }
                     &[(h, m)] if ch == 0 && !crate::spawn::has_children() => {
-                        if let Some(w) = sleep_on(h, m, until) {
+                        if let Some(w) = sleep_on(h, m, bytes.first().copied().unwrap_or(0), until)
+                        {
                             return w;
                         }
                     }
@@ -590,9 +621,30 @@ fn wait_from(change: Option<u64>, items: &[(u64, u32)], deadline: u64, restart: 
     }
 }
 
+/// Whether object `h` already shows `mask` for the count `need` (as [`wait_any_bytes`] reads it: `waitcore::CAPPED` caps it at the end's mark): one `object_wait_bytes` with a deadline
+/// that has passed, which never sleeps. A call that finds its bytes pays this one system call, not a wait on the whole set of its objects.
+pub(crate) fn probe_bytes(h: u64, mask: u32, need: u64) -> bool {
+    let flags = if need & waitcore::CAPPED != 0 {
+        rt::abi::wait_flags::CAPPED
+    } else {
+        0
+    };
+    sys::object_wait_bytes(h, mask, need as u32, flags, 0).status() == Some(Status::Ok)
+}
+
 /// Sleep on one object: `None` to look again (the deadline passed, or the sleep was interrupted).
-fn sleep_on(h: u64, mask: u32, until: u64) -> Option<Wait> {
-    match sys::object_wait(h, mask, until).status() {
+fn sleep_on(h: u64, mask: u32, need: u64, until: u64) -> Option<Wait> {
+    let r = if need == 0 {
+        sys::object_wait(h, mask, until)
+    } else {
+        let flags = if need & waitcore::CAPPED != 0 {
+            rt::abi::wait_flags::CAPPED
+        } else {
+            0
+        };
+        sys::object_wait_bytes(h, mask, need as u32, flags, until)
+    };
+    match r.status() {
         Some(Status::TimedOut | Status::Interrupted) => None,
         Some(Status::NoMemory | Status::Quota) => Some(Wait::NoRoom),
         // (ready, or a handle that cannot be waited on: the caller's own call then says what is wrong with it)
@@ -604,101 +656,262 @@ fn sleep_on(h: u64, mask: u32, until: u64) -> Option<Wait> {
 
 const EAGAIN: c_int = 11;
 
+/// The bytes a vector of `(address, length)` pairs names, or `None` if they do not fit in an `isize` (`EINVAL`, as `readv` has it).
+pub(crate) fn iov_total(iov: &[[u64; 2]]) -> Option<usize> {
+    let mut total: usize = 0;
+    for v in iov {
+        total = total.checked_add(usize::try_from(v[1]).ok()?)?;
+    }
+    (total <= isize::MAX as usize).then_some(total)
+}
+
+/// The part of `iov` that begins `skip` bytes in and is at most `max` bytes long, with no empty segment: what a call that the kernel limits to
+/// `SOCKET_IO_MAX` is given, and what a call that is to go on after a short count is given. `Err(ENOMEM)` with no room to make it.
+pub(crate) fn iov_window(
+    iov: &[[u64; 2]],
+    skip: usize,
+    max: usize,
+) -> Result<Vec<[u64; 2]>, c_int> {
+    let mut out: Vec<[u64; 2]> = Vec::new();
+    out.try_reserve(iov.len()).map_err(|_| 12)?;
+    let (mut skip, mut room) = (skip as u64, max as u64);
+    for v in iov {
+        if room == 0 {
+            break;
+        }
+        if skip >= v[1] {
+            skip -= v[1];
+            continue;
+        }
+        let take = (v[1] - skip).min(room);
+        out.push([v[0] + skip, take]);
+        room -= take;
+        skip = 0;
+    }
+    Ok(out)
+}
+
 /// Read from a stream socket; `Ok(0)` is end of stream; `Err(errno)`. The flags of the description (`gate`, DSC3) are asked only when the kernel says nothing is
-/// there: `O_NONBLOCK` makes that `EAGAIN`. With `pair` (a `socketpair`'s end,
-/// whose `gate` is of a shared description) `SHUT_RD` ends the read with what was queued, and a sleep ends when it is made, by any holder.
+/// there: `O_NONBLOCK` makes that `EAGAIN`. With `pair` (a `socketpair`'s end) the wait is for the count the call needs (T410). A `SHUT_RD` of any holder is the kernel socket's (SC3): the
+/// read takes what was queued and then ends, and a sleep ends by the end's WRITE_CLOSED.
 pub fn stream_read(
     h: u64,
     buf: &mut [u8],
     gate: crate::descflags::Gate,
     pair: bool,
 ) -> Result<usize, c_int> {
-    use crate::descflags::{NONBLOCK, SHUT_RD};
-    if buf.is_empty() {
+    stream_readv(
+        h,
+        &[[buf.as_mut_ptr() as u64, buf.len() as u64]],
+        false,
+        false,
+        gate,
+        pair,
+    )
+}
+
+/// One wait of a socketpair's reader: for READABLE (as `bytes` queued, D32; 0: the end's own), PEER_CLOSED or WRITE_CLOSED (the peer's `shutdown(SHUT_WR)` or a holder's own
+/// `SHUT_RD`, SC3), with the program's deadline (`Err` is the errno the call fails with).
+fn pair_wait(h: u64, deadline: u64, bytes: u64) -> Result<(), c_int> {
+    let own = (h, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED);
+    match wait_any_bytes(&[own], &[bytes], deadline, deadline == u64::MAX) {
+        Wait::Interrupted => Err(EINTR),
+        Wait::NoRoom => Err(12),
+        Wait::Timeout => Err(EAGAIN),
+        _ => Ok(()),
+    }
+}
+
+/// [`stream_read`] into a vector (`socket_readv`, IPK3): one call moves at most `SOCKET_IO_MAX` bytes, the first that many of the vector. With `peek` (`MSG_PEEK`) the bytes are
+/// copied and stay queued; a peek waits as a read does (for `SO_RCVLOWAT` bytes, T410), and with `waitall` (`MSG_PEEK | MSG_WAITALL`) for all of the vector.
+pub fn stream_readv(
+    h: u64,
+    iov: &[[u64; 2]],
+    peek: bool,
+    waitall: bool,
+    gate: crate::descflags::Gate,
+    pair: bool,
+) -> Result<usize, c_int> {
+    use crate::descflags::NONBLOCK;
+    let Some(total) = iov_total(iov) else {
+        return Err(22);
+    };
+    if total == 0 {
         return Ok(0);
     }
+    let window;
+    let iov = if total > rt::abi::limits::SOCKET_IO_MAX {
+        window = iov_window(iov, 0, rt::abi::limits::SOCKET_IO_MAX)?;
+        &window[..]
+    } else {
+        iov
+    };
+    let flags = if peek {
+        rt::abi::socket_read_flags::PEEK
+    } else {
+        0
+    };
+    let deadline = gate.rcv_deadline();
+    // (T410: a blocking `recv` of a socket takes nothing before `min(SO_RCVLOWAT, len)` bytes are queued, or the stream has ended; `waitall` with a peek waits for all of
+    // `total`. A pipe has no mark)
+    // (a wait that ends in an error with bytes queued below the mark still takes them, as Linux's does: the error is told only if the read finds nothing)
+    let mut late: Option<c_int> = None;
+    if pair {
+        // (a call for one byte reads first, and one that finds its count queued pays one probe: the description's flags, a system call when another process holds it, are asked only when
+        // the call has to wait. Before SC3 the read shared the description first, which hid what a shared one costs)
+        if let Err(e) = crate::lowat::wait_queued_first(
+            total,
+            peek && waitall,
+            gate.may_wait(),
+            &mut |n| probe_bytes(h, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED, n),
+            &mut || gate.flags() & NONBLOCK == 0,
+            &mut |n| pair_wait(h, deadline, n),
+        ) {
+            late = Some(e);
+        }
+    }
     loop {
-        let r = sys::socket_read(h, buf.as_mut_ptr(), buf.len());
+        let r = sys::socket_xferv(h, false, iov, flags);
         match r.status() {
             Some(Status::Ok) => return Ok(r.a1),
             Some(Status::PeerClosed) => return Ok(0),
             Some(Status::ShouldWait) => {
-                let flags = gate.flags();
-                if pair && flags & SHUT_RD != 0 {
-                    return Ok(0);
-                }
-                if flags & NONBLOCK != 0 {
+                if gate.flags() & NONBLOCK != 0 {
                     return Err(EAGAIN);
                 }
+                if let Some(e) = late {
+                    return Err(e);
+                }
+                // (T410: the wait of a read that found nothing is for what this call needs, not for the end's whole mark)
+                if pair {
+                    match crate::lowat::wait_queued(
+                        total,
+                        peek && waitall,
+                        &mut || true,
+                        &mut |n| pair_wait(h, deadline, n),
+                    ) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
                 let own = (h, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED);
-                let shut = if pair { gate.shut_rd_binding() } else { None };
-                let w = match shut {
-                    Some(b) => wait_any(&[own, b], u64::MAX, true),
-                    None => wait_any(&[own], u64::MAX, true),
-                };
-                match w {
+                match wait_any(&[own], deadline, deadline == u64::MAX) {
                     Wait::Interrupted => return Err(EINTR),
                     Wait::NoRoom => return Err(12),
+                    // (the program's own `SO_RCVTIMEO` ran out)
+                    Wait::Timeout => return Err(EAGAIN),
                     _ => {}
                 }
             }
+            // (a buffer that is not the caller's memory)
+            Some(Status::InvalidArgs) => return Err(14),
             _ => return Err(5),
         }
     }
 }
 
-/// Write to a stream socket, waiting for room: the number written, which is less than `data.len()` only if a signal's handler
-/// interrupted after something was written; `Err(EPIPE)` for a closed stream, `Err(EINTR)` if nothing was written.
-/// With `nosignal` (`MSG_NOSIGNAL`) a write that no one will read raises no `SIGPIPE`. With `O_NONBLOCK` in the description's flags (`gate`, DSC3, asked only when there is no room) what does not fit
-/// now is not waited for: the number that did, or `EAGAIN` for none.
-pub fn stream_write(
+/// Write to a stream socket from a vector (`socket_writev`, IPK3), waiting for room: the number written, which is less than the total only if a signal's handler
+/// interrupted after something was written (or, with `O_NONBLOCK` in the description's flags (`gate`, DSC3, asked only when there is no room), what did not fit is not waited for);
+/// `Err(EPIPE)` for a closed stream, `Err(EINTR)` if nothing was written, `Err(EAGAIN)` for a nonblocking write that took nothing.
+/// With `nosignal` (`MSG_NOSIGNAL`) a write that no one will read raises no `SIGPIPE`. A total of at most `PIPE_BUF` is queued whole or not at all (`ATOMIC`,
+/// OD429), so it is never interleaved with another writer's. An end whose write side is shut, by its own `SHUT_WR` or by the peer's `SHUT_RD` (the kernel socket's state, SC3),
+/// fails the write with `EPIPE`, before any byte is queued.
+pub fn stream_writev(
     h: u64,
-    data: &[u8],
+    iov: &[[u64; 2]],
     nosignal: bool,
     gate: crate::descflags::Gate,
 ) -> Result<usize, c_int> {
+    stream_writev_rights(h, iov, nosignal, gate, &mut 0)
+}
+
+/// [`stream_writev`] that queues `*rights` (a handle, 0 for none: OD464) with the first bytes it writes, in the same `socket_writev` (one take of the pair's locks: the bytes and the
+/// record, or neither). `*rights` is set to 0 once the kernel took the handle (the caller's no longer); a write that fails leaves it, and the caller closes it. A ring of rights that is
+/// full is SHOULD_WAIT as a full queue is: a blocking call waits for WRITABLE, a non-blocking one is `EAGAIN` with nothing sent.
+pub fn stream_writev_rights(
+    h: u64,
+    iov: &[[u64; 2]],
+    nosignal: bool,
+    gate: crate::descflags::Gate,
+    rights: &mut u64,
+) -> Result<usize, c_int> {
+    let Some(total) = iov_total(iov) else {
+        return Err(22);
+    };
+    let broken = |nosignal: bool| {
+        if !nosignal {
+            sigpipe();
+        }
+        Err(32)
+    };
+    // (a write of no bytes asks the kernel once: a shut write side or a gone peer is EPIPE for it too, as on Linux (SC3), and a live socket is 0)
+    if total == 0 {
+        return match sys::socket_write(h, [].as_ptr(), 0).status() {
+            Some(Status::PeerClosed | Status::BadState) => broken(nosignal),
+            _ => Ok(0),
+        };
+    }
+    let deadline = gate.snd_deadline();
     let mut done = 0;
-    while done < data.len() {
-        let n = (data.len() - done).min(rt::abi::limits::SOCKET_IO_MAX);
+    while done < total {
+        let n = (total - done).min(rt::abi::limits::SOCKET_IO_MAX);
         // (IPK2, OD429: a write of at most PIPE_BUF bytes is queued whole or not at all, so that it is never interleaved with another's, as POSIX says of a pipe)
         let flags = if done == 0 && n <= rt::abi::limits::PIPE_BUF {
             rt::abi::socket_write_flags::ATOMIC
         } else {
             0
         };
-        let r = sys::socket_write_flags(h, data[done..].as_ptr(), n, flags);
+        let window;
+        let part = if done == 0 && n == total {
+            iov
+        } else {
+            match iov_window(iov, done, n) {
+                Ok(w) => {
+                    window = w;
+                    &window[..]
+                }
+                Err(e) => return if done > 0 { Ok(done) } else { Err(e) },
+            }
+        };
+        let r = if *rights != 0 {
+            sys::socket_writev_rights(h, part, flags, *rights)
+        } else {
+            sys::socket_xferv(h, true, part, flags)
+        };
         match r.status() {
             Some(Status::Ok) => {
                 done += r.a1;
+                // (the record is queued with the bytes this call wrote: the handle is the socket's now)
+                *rights = 0;
             }
-            // (`BadState`: this end was shut for writing, by another process that holds it: the flag here does not say)
+            // (`BadState`: this end's write side is shut, by its own `shutdown(SHUT_WR)` (any holder's) or the peer's `SHUT_RD`: the kernel socket's state, SC3)
             Some(Status::PeerClosed | Status::BadState) => {
-                if !nosignal {
-                    sigpipe();
-                }
-                return Err(32);
-            }
-            Some(Status::ShouldWait) if gate.flags() & crate::descflags::NONBLOCK != 0 => {
-                return if done > 0 { Ok(done) } else { Err(EAGAIN) };
+                // (what an earlier chunk queued, with its rights, is sent: the call says so)
+                return if done > 0 { Ok(done) } else { broken(nosignal) };
             }
             Some(Status::ShouldWait) => {
-                let e = match wait_any(&[(h, sg::WRITABLE | sg::PEER_CLOSED)], u64::MAX, true) {
+                if gate.flags() & crate::descflags::NONBLOCK != 0 {
+                    return if done > 0 { Ok(done) } else { Err(EAGAIN) };
+                }
+                // (WRITE_SHUT: this end's write side was shut while this waited for room, by any holder or by the peer's `SHUT_RD`: the room never comes, and the write ends with EPIPE)
+                let mask = sg::WRITABLE | sg::PEER_CLOSED | sg::WRITE_SHUT;
+                let e = match wait_any(&[(h, mask)], deadline, deadline == u64::MAX) {
                     Wait::Interrupted => EINTR,
                     Wait::NoRoom => 12,
+                    Wait::Timeout => EAGAIN,
                     _ => continue,
                 };
                 return if done > 0 { Ok(done) } else { Err(e) };
             }
-            // (a refusal for room fails at once, with what was written: no nap and look again, NR13. ENOMEM for the machine, ENOBUFS for the job's quota)
-            Some(Status::NoMemory) | Some(Status::Quota) => {
-                let e = if r.status() == Some(Status::Quota) {
-                    ENOBUFS
-                } else {
-                    12
-                };
-                return if done > 0 { Ok(done) } else { Err(e) };
-            }
-            _ => return Err(5),
+            // (a refusal for room fails at once, with what was written: no nap and look again, NR13. A socket write is never QUOTA now, IPK2: the pages are the maker's, and an
+            // end with none left still takes PIPE_BUF)
+            Some(Status::NoMemory) => return if done > 0 { Ok(done) } else { Err(12) },
+            // (a buffer that is not the caller's memory)
+            Some(Status::InvalidArgs) => return if done > 0 { Ok(done) } else { Err(14) },
+            // (a carried handle on a pair that was not made to carry rights)
+            Some(Status::NotSupported) if *rights != 0 => return Err(22),
+            _ => return if done > 0 { Ok(done) } else { Err(5) },
         }
     }
     Ok(done)

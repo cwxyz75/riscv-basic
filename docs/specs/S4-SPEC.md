@@ -733,3 +733,28 @@ It adds to section 7.
 2. The answer says how much was written back, and how many bytes from the start of the range are now allowed. A server with nothing waiting answers at once.
 3. A write that the server refuses for its own budget has a status of its own, listed in FILE-STATUS, so that a full disk and a busy one are told apart.
 4. The file library makes this request, not the program. It makes it only when the refusal said that it can help.
+
+## Amendment 2026-12-26: `Open` of a socket node with `OPEN_NODE` is the one open that is not refused (SKT6, OD434, OD442 (8)) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("Please update all those 'stale-specs' problems"). It makes the text say what the code does after the `ipc-kernel` and `sockets` epics; it changes no behaviour. The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes item 4 of the amendment of 2026-12-20 (fourth), where "`Open` of a socket node is refused with `IS_SOCKET`".
+
+1. **`Open` whose `b` word is `OPEN_NODE`** opens the **node itself**, to read or set its attributes (`chmod`, `chown`). A socket node is opened so, to a connection that answers `Stat`, the attribute operations and `Sync` only; anything else on it is `BAD_REQUEST`. It is refused if the flags mean data (`TRUNCATE`, `APPEND`, `DIRECTORY`) or the rights go beyond READ and WRITE. Like an open file, it keeps a node that is unlinked, and so its handle, until it is closed.
+2. **Every other `Open` of a socket node** is refused with `IS_SOCKET` (`ENXIO`) whatever its flags, as before; for a node that is not a socket the bit changes nothing.
+3. The bit's value is `proto::file::OPEN_NODE`, golden-tested. FILE-STATUS records the status's exception.
+
+## Amendment 2026-12-26 (second): a bundle's AF_UNIX record carries the description's record handle (D31, OD458) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("The other spec changes you had are approved as well", on the list of amendments that `unixd` needs). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes the descriptor bundle's record of an AF_UNIX socket (S9-SPEC 9.4, as amended on 2026-12-20, and the amendment of S4-SPEC of the same day, second).
+
+1. The **role** byte of a socket's record gains **bit 7** (`fdbundle::UNIX_RECORD`): the description has a record in `unixd` (S9-SPEC, amendment 2026-12-26 (fourth)), and the record's handle `R` is the **last** handle of the record.
+2. `fdbundle`'s `VERSION` is raised for it. A reader that does not know the bit refuses the bundle; no reader treats `R` as another handle.
+
+## Amendment 2026-12-26 (third): a connected stream's bundle record carries one handle (OD464) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("You may change the specs as you've described", on the one-queue plan whose amendment text is in `docs/records/onequeue-plan-2026-12-26.md`). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes the amendment of 2026-12-20 (second) and that of 2026-12-26 (second). The record of a connected AF_UNIX stream (role 3) carries **one** handle, its socket, where it carried two. The record's handle `R`, when bit 7 is set, is still the last. `fdbundle`'s `VERSION` is raised.

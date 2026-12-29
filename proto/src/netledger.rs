@@ -93,49 +93,81 @@ impl Ledger {
         }
     }
 
-    /// A stream of `stream_account` took the connection: its record is refunded (the stream paid its own when its accept was posted) and
-    /// its buffers become the stream's. With `prepaid` the stream paid nothing when its accept was posted (the pool had no room, and the
-    /// connection it was to take was already waiting): the connection's record stays, as the stream's own. `false`, with nothing changed, when the stream's account cannot take the buffers: the caller aborts
-    /// the connection, and `released` gives everything back (`Err`, saying whether the pool or the account refused).
+    /// The caller of an `Accept` (`caller`) is matched with the queued connection `conn` (OD442 (1)): what the listener's account held for it, its record and
+    /// its buffers, is given back, and the caller's account is charged `stream_bytes` (the stream's own record, which `netd` keeps) and the buffers, which are
+    /// the stream's now. One charge to the caller, so that a pool full of queued records still has room for the one that takes its place. A refusal changes
+    /// nothing (`Err`, saying whether the pool or the caller's account refused): the connection stays queued, charged to the listener, and the caller's
+    /// `Accept` fails. What was moved is returned for [`Ledger::unaccepted`].
     pub fn accepted(
         &mut self,
         accounts: &mut Accounts,
         pressure: &mut Pressure,
         conn: u32,
-        stream_account: AccountId,
-        prepaid: bool,
-    ) -> Result<(), Refused> {
+        caller: AccountId,
+        stream_bytes: u64,
+    ) -> Result<Moved, Refused> {
         let Some(c) = self.charged.get(&conn) else {
-            return Ok(());
-        };
-        let (old, buffers, record) = (c.account, c.buffers, c.held_over);
-        if old != stream_account {
-            if accounts.charge_stream(stream_account, buffers).is_err() {
-                // (the pool's own room says which: a refusal the pool's room would cure, or the account's own limit)
-                return Err(if buffers > accounts.stream_left(svc::ROOT) {
+            // (a connection the ledger does not know holds nothing: the caller is charged its record alone)
+            return match accounts.charge_stream(caller, stream_bytes) {
+                Ok(()) => {
+                    pressure.update(accounts.stream_usage(svc::ROOT).unwrap_or(0));
+                    Ok(Moved {
+                        from: caller,
+                        buffers: 0,
+                        record: 0,
+                    })
+                }
+                Err(_) => Err(if stream_bytes > accounts.stream_left(svc::ROOT) {
                     Refused::Pool
                 } else {
                     Refused::Quota
-                });
-            }
-            release(accounts, pressure, old, buffers);
+                }),
+            };
+        };
+        let moved = Moved {
+            from: c.account,
+            buffers: c.buffers,
+            record: c.held_over,
+        };
+        release(accounts, pressure, moved.from, moved.buffers + moved.record);
+        let want = stream_bytes + moved.buffers;
+        if accounts.charge_stream(caller, want).is_err() {
+            // (what was released is room the pool has: the charge goes back exactly)
+            let again = accounts.charge_stream(moved.from, moved.buffers + moved.record);
+            debug_assert!(again.is_ok(), "the listener's own charge came back");
+            pressure.update(accounts.stream_usage(svc::ROOT).unwrap_or(0));
+            return Err(if want > accounts.stream_left(svc::ROOT) {
+                Refused::Pool
+            } else {
+                Refused::Quota
+            });
         }
+        pressure.update(accounts.stream_usage(svc::ROOT).unwrap_or(0));
         if let Some(c) = self.charged.get_mut(&conn) {
-            c.account = stream_account;
+            c.account = caller;
             c.held_over = 0;
         }
-        if prepaid {
-            if let Some(c) = self.charged.get_mut(&conn) {
-                c.held_over = record;
-            }
-        } else {
-            release(accounts, pressure, old, record);
+        Ok(moved)
+    }
+
+    /// The caller of an `Accept` that was matched has gone (OD442 (5)): the connection is put back as it was. The caller's account gives back the buffers (its
+    /// stream's own record is the caller's to refund, which closing the stream does), and the listener's account is charged what it held. Call it after the stream's
+    /// record has been given back, so that the pool has the room.
+    pub fn unaccepted(
+        &mut self,
+        accounts: &mut Accounts,
+        pressure: &mut Pressure,
+        conn: u32,
+        moved: Moved,
+    ) {
+        if let Some(c) = self.charged.get_mut(&conn) {
+            release(accounts, pressure, c.account, moved.buffers);
+            let again = accounts.charge_stream(moved.from, moved.buffers + moved.record);
+            debug_assert!(again.is_ok(), "the listener's own charge came back");
+            pressure.update(accounts.stream_usage(svc::ROOT).unwrap_or(0));
+            c.account = moved.from;
+            c.held_over = moved.record;
         }
-        if old != stream_account {
-            // (the listener's account may have been waiting only for this)
-            let _ = accounts.close(old);
-        }
-        Ok(())
     }
 
     /// The connection left the core's table: everything it held goes back. Returns the account it was charged to, for the caller to close
@@ -152,86 +184,21 @@ impl Ledger {
     }
 }
 
-/// Why a stream could not take the buffers of the connection it accepted.
+/// What `Ledger::accepted` moved off the listener's account: what to give back if the caller is gone.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Moved {
+    /// The account that was charged while the connection queued (the listener's).
+    pub from: AccountId,
+    pub buffers: u64,
+    /// The connection's record, held over for it.
+    pub record: u64,
+}
+
+/// Why the caller of an `Accept` could not be charged for the connection it was matched with.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Refused {
-    /// The pool has not that much left: `ROOM` will say when it has.
+    /// The pool has not that much left (`NO_BUFFERS`, Linux's `ENOBUFS`).
     Pool,
-    /// The stream's own account is at its limit: nothing the pool does cures it.
+    /// The caller's own account is at its limit: nothing the pool does cures it.
     Quota,
-}
-
-/// Does a connection waiting in the queue pay for the accept that takes it? A post refused by the pool (`NO_BUFFERS`) or by its account's own
-/// limit (`QUOTA`: the account is full of the queue's own records) takes the oldest queued connection's record as the stream's own, so a
-/// full queue never keeps its own accepts out. Any other refusal (a bad handle, no heap) is not cured by it.
-pub fn queue_prepays(no_buffers: bool, quota: bool, queued: usize) -> bool {
-    (no_buffers || quota) && queued > 0
-}
-
-/// The listeners whose posted accept was refused for want of memory (the pool had no room for its record, or the heap none for its rows),
-/// each told once, by the `ROOM` notice, when memory has come back so that its client posts again (NLIM3): a client with nothing else to
-/// wait for would otherwise have no event to wait on.
-///
-/// It allocates only when a listener is made (`reserve`, which can be refused like any other row of the listener): `push` and `pop` use the
-/// room kept for each listener, so a refusal for want of memory is recorded when the heap has none. A listener is in the queue at most once
-/// (the caller keeps that flag in the listener's own row). An entry whose listener closed stays until it is popped, and its room with it.
-#[derive(Default)]
-pub struct Starved {
-    q: alloc::collections::VecDeque<u64>,
-    /// Rooms kept: one for each listener and each entry of a listener that has closed.
-    reserved: usize,
-}
-
-impl Starved {
-    pub fn new() -> Starved {
-        Starved::default()
-    }
-
-    /// Keep room for one more listener. `false`: the heap has none (the listener is refused NO_MEMORY).
-    pub fn reserve(&mut self) -> bool {
-        let want = self.reserved + 1;
-        if self.q.capacity() < want && self.q.try_reserve(want - self.q.len()).is_err() {
-            return false;
-        }
-        self.reserved = want;
-        true
-    }
-
-    /// A listener that is not in the queue is gone, or an entry was popped for one that was: its room goes.
-    pub fn release(&mut self) {
-        self.reserved = self.reserved.saturating_sub(1);
-        if self.q.is_empty() && self.q.capacity() > 2 * self.reserved.max(1) {
-            self.q.shrink_to(self.reserved);
-        }
-    }
-
-    /// The listener `key`'s post was refused for want of memory (once for each: the caller's flag). Allocates nothing.
-    pub fn push(&mut self, key: u64) {
-        debug_assert!(self.q.len() < self.q.capacity());
-        self.q.push_back(key);
-    }
-
-    pub fn len(&self) -> usize {
-        self.q.len()
-    }
-
-    /// Entries the queue can hold without growing.
-    pub fn capacity(&self) -> usize {
-        self.q.capacity()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.q.is_empty()
-    }
-
-    /// Is memory back for a post of `need` bytes: the pool has that left and the heap, asked now (`heap_room`), has room? The heap is asked,
-    /// not remembered, so whatever freed it ends the wait.
-    pub fn ready(&self, pool_left: u64, need: u64, heap_room: bool) -> bool {
-        !self.q.is_empty() && heap_room && pool_left >= need
-    }
-
-    /// The listener to tell, the oldest first; it leaves the queue (a refusal after it puts it back).
-    pub fn pop(&mut self) -> Option<u64> {
-        self.q.pop_front()
-    }
 }

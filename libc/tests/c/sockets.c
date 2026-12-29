@@ -4,10 +4,12 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/select.h>
+#include <sys/time.h>
 #include <sys/socket.h>
 #include <sys/random.h>
 #include <netinet/in.h>
@@ -66,7 +68,14 @@ static void refusals(void) {
     CHECK(setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one) < 0 && errno == ENOPROTOOPT, "SO_KEEPALIVE is ENOPROTOOPT");
     CHECK(setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) == 0, "SO_REUSEADDR is accepted");
     struct linger l = {1, 5};
-    CHECK(setsockopt(s, SOL_SOCKET, SO_LINGER, &l, sizeof l) < 0 && errno == EINVAL, "SO_LINGER {1,5} is EINVAL");
+    {
+        struct linger back = {9, 9};
+        socklen_t bl = sizeof back;
+        CHECK(setsockopt(s, SOL_SOCKET, SO_LINGER, &l, sizeof l) == 0 && getsockopt(s, SOL_SOCKET, SO_LINGER, &back, &bl) == 0 && bl == sizeof back && back.l_onoff == 1 && back.l_linger == 5, "SO_LINGER {1,5} (wait up to five seconds at close) is accepted and read back");
+        l.l_onoff = 0;
+        back.l_onoff = 9;
+        CHECK(setsockopt(s, SOL_SOCKET, SO_LINGER, &l, sizeof l) == 0 && getsockopt(s, SOL_SOCKET, SO_LINGER, &back, &bl) == 0 && back.l_onoff == 0, "SO_LINGER off is read back off");
+    }
     /* the buffer sizes are Linux's: never set, the default; set, twice the clamped value */
     {
         int v = 0;
@@ -80,7 +89,7 @@ static void refusals(void) {
         CHECK(setsockopt(s, SOL_SOCKET, SO_RCVBUF, &want, sizeof want) == 0 && getsockopt(s, SOL_SOCKET, SO_RCVBUF, &v, &vl) == 0 && v == 425984, "SO_RCVBUF set to 1000000 reads back 425984 (twice rmem_max)");
     }
     char b[4];
-    CHECK(recv(s, b, 4, MSG_PEEK) < 0 && errno == EOPNOTSUPP, "MSG_PEEK is EOPNOTSUPP");
+    CHECK(recv(s, b, 4, MSG_PEEK) < 0 && errno == ENOTCONN, "MSG_PEEK on an unconnected stream is ENOTCONN (peek is supported, SKT4)");
     CHECK(send(s, b, 4, MSG_OOB) < 0 && errno == EOPNOTSUPP, "MSG_OOB is EOPNOTSUPP");
     CHECK(recv(s, b, 4, 0) < 0 && errno == ENOTCONN, "recv on an unconnected stream is ENOTCONN");
     CHECK(listen(s, 4) < 0 && errno == EDESTADDRREQ, "listen without bind is EDESTADDRREQ");
@@ -299,6 +308,78 @@ static void abort_and_reset(void) {
     close(l);
 }
 
+/* SO_LINGER both ways (SKT1): {1,0} resets at close (above); {1,n} makes close wait until every byte the socket holds is acknowledged, then ends the
+ * stream cleanly: the peer reads every byte and then end of file, never a reset. */
+static void linger_waits_and_ends_cleanly(void) {
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = addr_of("0.0.0.0", 7303);
+    bind(l, (struct sockaddr *)&a, sizeof a);
+    listen(l, 2);
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in to = addr_of("127.0.0.1", 7303);
+    CHECK(connect(c, (struct sockaddr *)&to, sizeof to) == 0, "connect for the linger test");
+    int s = accept(l, NULL, NULL);
+    char out[20000];
+    memset(out, 'L', sizeof out);
+    CHECK(send(c, out, sizeof out, 0) == (ssize_t)sizeof out, "bytes are queued before the close");
+    struct linger lg = {1, 5};
+    setsockopt(c, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+    CHECK(close(c) == 0, "close with a positive linger returns once the bytes are acknowledged");
+    char in[4096];
+    long got = 0, r;
+    while ((r = recv(s, in, sizeof in, 0)) > 0) got += r;
+    CHECK(got == (long)sizeof out && r == 0, "the peer reads every byte and then a clean end of file, not a reset");
+    close(s);
+    close(l);
+}
+
+static volatile sig_atomic_t alarms;
+static void on_alarm(int sig) { (void)sig; alarms++; }
+
+static void alarm_in_ms(int ms) {
+    struct itimerval it;
+    memset(&it, 0, sizeof it);
+    it.it_value.tv_sec = ms / 1000;
+    it.it_value.tv_usec = (ms % 1000) * 1000;
+    setitimer(ITIMER_REAL, &it, NULL);
+}
+
+/* SKT1: every blocking socket call waits in one place and hears a signal: EINTR for a handler, never EAGAIN (that is a deadline of the program's own) */
+static void a_signal_ends_a_blocked_call_with_eintr(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_alarm;
+    sigaction(SIGALRM, &sa, NULL); /* no SA_RESTART */
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = addr_of("0.0.0.0", 7304);
+    bind(l, (struct sockaddr *)&a, sizeof a);
+    listen(l, 2);
+    alarms = 0;
+    alarm_in_ms(100);
+    CHECK(accept(l, NULL, NULL) < 0 && errno == EINTR && alarms == 1, "a signal ends a blocked accept with EINTR");
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in to = addr_of("127.0.0.1", 7304);
+    connect(c, (struct sockaddr *)&to, sizeof to);
+    int s = accept(l, NULL, NULL);
+    char b[4];
+    alarm_in_ms(100);
+    CHECK(recv(s, b, sizeof b, 0) < 0 && errno == EINTR && alarms == 2, "a signal ends a blocked recv with EINTR");
+    /* a connect that cannot finish (nobody answers at that address): the signal ends the wait; the connect goes on, so the next call says so */
+    int d = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in nowhere = addr_of("10.0.2.77", 9);
+    alarm_in_ms(100);
+    CHECK(connect(d, (struct sockaddr *)&nowhere, sizeof nowhere) < 0 && errno == EINTR && alarms == 3, "a signal ends a blocked connect with EINTR");
+    CHECK(connect(d, (struct sockaddr *)&nowhere, sizeof nowhere) < 0 && errno == EALREADY, "and the connect is still under way (EALREADY)");
+    /* a timeout of the program's own is the only EAGAIN */
+    struct timeval tv = {0, 100000};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    CHECK(recv(s, b, sizeof b, 0) < 0 && errno == EAGAIN, "SO_RCVTIMEO is the deadline: EAGAIN");
+    close(d);
+    close(s);
+    close(c);
+    close(l);
+}
+
 static void names(void) {
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof hints);
@@ -355,6 +436,13 @@ static void udp(void) {
     close(v);
 }
 
+/* `ctest sockets-eintr` (SKT1): the signal checks alone, as the suite test of the ticket's name runs them */
+int sockets_eintr_test(void) {
+    a_signal_ends_a_blocked_call_with_eintr();
+    printf("sockets: %d failures\n", failures);
+    return failures;
+}
+
 int sockets_threads_test(void); /* sockets_threads.c */
 
 int sockets_test(void) {
@@ -364,6 +452,7 @@ int sockets_test(void) {
     nonblocking_and_poll();
     backlog_queues_connections();
     abort_and_reset();
+    linger_waits_and_ends_cleanly();
     names();
     udp();
     failures += sockets_threads_test();

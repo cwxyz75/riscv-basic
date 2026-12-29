@@ -27,6 +27,7 @@ ok: a fork child sets its flag, the parent sees it
 ok: EAGAIN on the empty end
 ok: a started program sets it, the parent sees it
 ok: a child's shutdown(SHUT_RD) ends the parent's blocked read with 0
+ok: the blocked read of a shared socketpair end sleeps on one object (SC3: the end's own signals, no flag's event)
 ok: and the end stays
 ok: another socketpair
 ok: a started program shuts the read half
@@ -36,4 +37,8 @@ ok: poll wakes for the other process's shutdown(SHUT_RD)
 ok: a socketpair for epoll
 ok: an epoll set with the end registered
 ok: epoll_wait wakes for the other process's shutdown(SHUT_RD)
+ok: a socketpair for SHUT_WR
+ok: a child shuts the write half
+ok: the parent's send is EPIPE: the shut half is the socket's, not the child's
+ok: a shutter killed at any point leaves the peer's write failing wherever the reader sees the end
 done

@@ -119,10 +119,11 @@ pub use wait::{
     futex_pi_word_poisoned, futex_pi_word_present, futex_requeue, futex_requeue_resolve,
     futex_wait_check, futex_wait_enqueue, futex_wait_report, futex_wait_resolve,
     futex_wait_resolve_in, futex_wake, futex_wake_args, futex_wake_in, futex_wake_key,
-    futex_wake_keyed, futex_wake_resolve, object_wait_check, object_wait_report, port_poll_many,
-    port_wait_many_check, port_wait_many_report, reply_wait_args, reply_wait_record, settle_need,
-    settle_step, settle_verdict, Call, FutexCheck, FutexFlags, FutexWord, HeldSlots, ObjectWait,
-    PiWord, ReplyWait, RequeueWord, SettleStep, WakeArgs,
+    futex_wake_keyed, futex_wake_resolve, object_wait_bytes_check, object_wait_check,
+    object_wait_report, port_poll_many, port_wait_many_check, port_wait_many_report,
+    reply_wait_args, reply_wait_record, settle_need, settle_step, settle_verdict, Call, FutexCheck,
+    FutexFlags, FutexWord, HeldSlots, ObjectWait, PiWord, ReplyWait, RequeueWord, SettleStep,
+    WakeArgs,
 };
 
 use abi::limits::{MAX_MSG_BYTES, MAX_MSG_HANDLES};
@@ -271,7 +272,7 @@ impl Deferred {
     pub fn data(&self) -> &[u8] {
         match &self.read {
             DeferredRead::Channel(held) => held.data(),
-            DeferredRead::Socket(_) => &[],
+            DeferredRead::Socket(..) => &[],
         }
     }
 
@@ -291,7 +292,7 @@ impl Deferred {
     pub fn handles(&self) -> usize {
         match &self.read {
             DeferredRead::Channel(held) => held.handles(),
-            DeferredRead::Socket(_) => 0,
+            DeferredRead::Socket(..) => 0,
         }
     }
 }
@@ -345,7 +346,8 @@ pub fn obj_call(n: usize, a: [u64; 6], c: &mut ObjCtx<'_>) -> Option<Reply> {
         | nr::OBJECT_SIGNAL_PEER
         | nr::OBJECT_SIGNALS
         | nr::CHANNEL_SET_CAPACITY
-        | nr::SOCKET_SET_CAPACITY => ipc_simple(n, a, c),
+        | nr::SOCKET_SET_CAPACITY
+        | nr::SOCKET_SET_WATERMARK => ipc_simple(n, a, c),
         nr::TIMER_CANCEL => status_reply(
             ipc::timer_cancel_in(&mut c.objs, &c.handles, h(a, 0)).map(|()| (None, None)),
         ),
@@ -494,6 +496,10 @@ fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
             Ok(l) => l,
             Err(e) => return fail(e),
         },
+        // (OQ2, OD464: `socket_create`'s flags, the second argument: RIGHTS or nothing, refused before anything else is looked at)
+        nr::SOCKET_CREATE if a[1] & !abi::socket_create_flags::ALL != 0 => {
+            return fail(Status::InvalidArgs)
+        }
         _ => 0,
     };
     let payer = match payer_admit(&c.o.objs, &c.o.handles, c.o.job, c.jobs, (a[0], kind)) {
@@ -508,8 +514,11 @@ fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
                 .map(|t| (Some(t.0), None)),
             nr::CHANNEL_CREATE => ipc::channel_create_in(objs, handles, &mut quota)
                 .map(|(x, y)| (Some(x.0), Some(y.0))),
-            nr::SOCKET_CREATE => ipc::socket_create_in(objs, handles, &mut quota)
-                .map(|(x, y)| (Some(x.0), Some(y.0))),
+            nr::SOCKET_CREATE => {
+                let rights = a[1] & abi::socket_create_flags::RIGHTS != 0;
+                ipc::socket_create_flags_in(objs, handles, &mut quota, rights)
+                    .map(|(x, y)| (Some(x.0), Some(y.0)))
+            }
             nr::PORT_CREATE => ipc::port_create_limit_in(objs, handles, &mut quota, limit)
                 .map(|p| (Some(p.0), None)),
             _ => ipc::event_create_in(objs, handles, &mut quota).map(|e| (Some(e.0), None)),
@@ -621,6 +630,17 @@ fn status_reply(r: Result<(Option<u64>, Option<u64>), Status>) -> Reply {
 fn socket_write_staged(a: &[u64; 6], c: &mut JobCtx<'_>, st: Staged) -> Result<usize, Status> {
     let flags = a[3];
     ipc::socket_write_check(&c.o.objs, &c.o.handles, h(a, 0), a[2] as usize, flags)?;
+    // (OQ2: a staged `socket_writev` that carries a handle keeps it in `st.handles`, one word: the write queues it with the bytes, in one take of the pair's locks, as the unstaged one does;
+    // the bytes are at least `OUTSIDE_COPY_MIN`, so the write has a place for it. A plain `socket_write` stages none)
+    if let Some(w) = st.handles.first_chunk::<8>() {
+        return ipc::socket_write_rights_in(
+            &mut c.o.objs,
+            c.o.handles.table(),
+            (h(a, 0), Handle(u64::from_le_bytes(*w))),
+            (&st.data, flags),
+            c.jobs,
+        );
+    }
     ipc::socket_write_in(
         &mut c.o.objs,
         &c.o.handles,
@@ -637,7 +657,7 @@ fn ipc_simple(n: usize, a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
     // (these calls only look handles up: `reads_handles_only`, no `HT` is held)
     let (objs, handles) = (&mut c.objs, &c.handles);
     match n {
-        nr::SOCKET_SHUTDOWN => ipc::socket_shutdown(objs, handles, h(a, 0))
+        nr::SOCKET_SHUTDOWN => ipc::socket_shutdown(objs, handles, h(a, 0), a[1])
             .map(|()| (None, None))
             .map_err(|e| (e, None, None)),
         nr::OBJECT_SIGNAL => ipc::object_signal(objs, handles, h(a, 0), a[1] as u32, a[2] as u32)
@@ -656,7 +676,11 @@ fn ipc_simple(n: usize, a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
             .map(|()| (None, None))
             .map_err(|e| (e, None, None)),
         // (IPK2: this end's inbound data, in pages, READ; the figure is a full word)
-        nr::SOCKET_SET_CAPACITY => ipc::socket_set_capacity(objs, handles, h(a, 0), a[1])
+        nr::SOCKET_SET_CAPACITY => ipc::socket_set_capacity(objs, handles, h(a, 0), a[1], a[2])
+            .map(|()| (None, None))
+            .map_err(|e| (e, None, None)),
+        // (T410: this end's low-water mark, READ)
+        nr::SOCKET_SET_WATERMARK => ipc::socket_set_watermark(objs, handles, h(a, 0), a[1])
             .map(|()| (None, None))
             .map_err(|e| (e, None, None)),
         // (not reached: `obj_call` routes only these here)
@@ -689,9 +713,16 @@ fn ipc_port_queue(
 fn ipc_port(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
     let (objs, handles, jobs) = (&mut c.o.objs, c.o.handles.table(), &mut *c.jobs);
     let r = match n {
-        nr::PORT_BIND => {
-            ipc::port_bind_flags_in(objs, handles, h(a, 0), h(a, 1), a[2], a[3], a[4], jobs)
-        }
+        nr::PORT_BIND => ipc::port_bind_counted_in(
+            objs,
+            handles,
+            h(a, 0),
+            h(a, 1),
+            a[2],
+            a[3],
+            (a[4], a[5]),
+            jobs,
+        ),
         nr::PORT_REARM => ipc::port_rearm_in(objs, handles, h(a, 0), a[1], jobs),
         nr::PORT_UNBIND => ipc::port_unbind_in(objs, handles, h(a, 0), a[1], jobs),
         nr::PORT_QUEUE => ipc_port_queue(a, objs, handles, jobs),
@@ -829,7 +860,11 @@ fn channel_reply_staged(a: &[u64; 6], c: &mut JobCtx<'_>, st: Staged) -> Result<
 #[inline(never)]
 fn ipc_channel_read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     if a[5] != 0 {
-        return channel_peek(a, c);
+        // (any flag is a peek's: the flags are checked first)
+        return match peek_flags(a, c) {
+            Err(e) => fail(e),
+            Ok(()) => channel_peek(a, c),
+        };
     }
     let (bytes_at, max_bytes, handles_at, max_handles) = (a[1], a[2] as usize, a[3], a[4] as usize);
     // A message never exceeds the limits, so larger declared buffers act as the limit.
@@ -853,20 +888,73 @@ fn ipc_channel_read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     )
 }
 
-/// `channel_read` with a flag in its sixth argument (IPK3): the handle first (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), then the flags (INVALID_ARGS for a bit but PEEK),
-/// then a PEEK: the front message's bytes copied to the buffer a slice at a time with no lock held, the message left where it is (`ipc::channel_peek_copy`).
-/// Returns the message's whole size and its handle count; the handle buffer is not touched. A frame of its own (KT13).
+/// `channel_read`'s flags (the sixth argument; IPK3): the handle first (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), then the flags, INVALID_ARGS for a bit no version defines, DUP
+/// or FROM without PEEK, FROM without DUP, or a serial (the bits from `SERIAL_SHIFT` up) without FROM. Every flag is a peek's: a read with a flag is a peek. A frame of its own (KT13).
+#[inline(never)]
+fn peek_flags<M: PhysMem>(a: &[u64; 6], c: &Ctx<'_, M>) -> Result<(), Status> {
+    ipc::channel_of(&c.objs, &c.handles, h(a, 0), Rights::READ)?;
+    let f = a[5];
+    let low = f & ((1 << abi::channel_read_flags::SERIAL_SHIFT) - 1);
+    let serial = f >> abi::channel_read_flags::SERIAL_SHIFT;
+    let peek = low & abi::channel_read_flags::PEEK != 0;
+    // (OQ2: DUP duplicates the handles of the message a peek looks at: without PEEK there is nothing to leave queued, so it is refused)
+    let dup = low & abi::channel_read_flags::DUP != 0;
+    // (OQ4: FROM looks at the first message no read holds whose serial is at least `serial`: with PEEK and DUP)
+    let from = low & abi::channel_read_flags::FROM != 0;
+    if low & !abi::channel_read_flags::ALL != 0
+        || (serial != 0 && !from)
+        || (dup && !peek)
+        || (from && (!peek || !dup))
+    {
+        return Err(Status::InvalidArgs);
+    }
+    Ok(())
+}
+
+/// `channel_read` with PEEK (IPK3): the front message's bytes, copied to the buffer a slice at a time with no lock held, the message left where it
+/// is (`ipc::channel_peek_copy`). Returns its whole length and its handle count (`a2`; with FROM the serial of the message looked at in the bits from `SERIAL_SHIFT` up beside it); the handle
+/// buffer is not touched, **unless DUP** (OQ2, OD466 (2)): then the message's handles are duplicated into the caller's table and their numbers written to the handle buffer, one word
+/// for each handle of the message in order, **0 for a handle without the DUPLICATE right**; a buffer with room for fewer handles than the message has is BUFFER_TOO_SMALL
+/// (`a1`, `a2` the sizes) and a table with no room for the duplicates QUOTA, nothing duplicated. The flags were checked by [`peek_flags`]. A frame of its own (KT13).
 #[inline(never)]
 fn channel_peek<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
-    if let Err(e) = ipc::channel_of(&c.objs, &c.handles, h(a, 0), Rights::READ) {
-        return fail(e);
+    let dup = a[5] & abi::channel_read_flags::DUP != 0;
+    // (the entries of the message's handles, copied under its end's lock into room made now: nothing is allocated there)
+    let mut entries: Vec<kcore::handle::Entry> = Vec::new();
+    if dup && entries.try_reserve_exact(MAX_MSG_HANDLES).is_err() {
+        return fail(Status::NoMemory);
     }
-    if a[5] & !abi::channel_read_flags::ALL != 0 {
-        return fail(Status::InvalidArgs);
+    let (bytes, nh, serial) = match peek_message_copy(a, c, dup.then_some(&mut entries)) {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
+    if dup {
+        if nh > a[4] as usize {
+            return Err((Status::BufferTooSmall, Some(bytes as u64), Some(nh as u64)));
+        }
+        if let Err(st) = peek_dup(a, c, &entries) {
+            return fail(st);
+        }
     }
+    // (with FROM the serial of the message looked at rides beside the handle count)
+    let a2 = if a[5] & abi::channel_read_flags::FROM != 0 {
+        nh as u64 | (serial << abi::channel_read_flags::SERIAL_SHIFT)
+    } else {
+        nh as u64
+    };
+    Ok((Some(bytes as u64), Some(a2)))
+}
+
+/// The peek's copy of the front message's bytes to the caller's buffer, and of its entries into `dup` when it is `Some` (a frame of its own: KT13).
+#[inline(never)]
+fn peek_message_copy<M: PhysMem>(
+    a: &[u64; 6],
+    c: &mut Ctx<'_, M>,
+    dup: Option<&mut Vec<kcore::handle::Entry>>,
+) -> Result<(usize, usize, u64), Status> {
     let mut buf: Vec<u8> = Vec::new();
     if buf.try_reserve_exact(kcore::sockbuf::PAGE).is_err() {
-        return fail(Status::NoMemory);
+        return Err(Status::NoMemory);
     }
     buf.resize(kcore::sockbuf::PAGE, 0);
     let (objs, handles, aspace, mem) = (&mut c.objs, &c.handles, &mut *c.aspace, &mut *c.mem);
@@ -875,9 +963,82 @@ fn channel_peek<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     let mut copy = |off: usize, bytes: &[u8]| {
         copy_to_user_in(aspace, &mut *mem, base.wrapping_add(off as u64), bytes)
     };
-    match ipc::channel_peek_copy(objs, handles, h(a, 0), a[2] as usize, &mut buf, &mut copy) {
-        Ok((bytes, nh)) => Ok((Some(bytes as u64), Some(nh as u64))),
-        Err(e) => fail(e),
+    // (OQ4: FROM names the first serial the peek may look at)
+    let from = (a[5] & abi::channel_read_flags::FROM != 0)
+        .then_some(a[5] >> abi::channel_read_flags::SERIAL_SHIFT);
+    let max = a[2] as usize;
+    match dup {
+        Some(d) => {
+            ipc::channel_peek_dup_from(objs, handles, h(a, 0), (max, from), &mut buf, &mut copy, d)
+        }
+        None => ipc::channel_peek_copy(objs, handles, h(a, 0), max, &mut buf, &mut copy),
+    }
+}
+
+/// The duplicates of a peeked message's handles (OQ2, `channel_read` PEEK with DUP): the room first (QUOTA, NO_MEMORY: nothing duplicated), then each handle with the DUPLICATE
+/// right duplicated into the table (the object's reference taken, the entry copied out of the queue untouched), then the numbers written, 0 for a handle skipped; a failed write
+/// closes the duplicates. A frame of its own (KT13).
+#[inline(never)]
+fn peek_dup<M: PhysMem>(
+    a: &[u64; 6],
+    c: &mut Ctx<'_, M>,
+    entries: &[kcore::handle::Entry],
+) -> Result<(), Status> {
+    let need = entries
+        .iter()
+        .filter(|e| e.rights.contains(Rights::DUPLICATE))
+        .count();
+    {
+        let t = c.handles.table();
+        if t.room() < need {
+            return Err(Status::Quota);
+        }
+        t.reserve(need)?;
+    }
+    let mut made: Vec<Handle> = Vec::new();
+    made.try_reserve_exact(entries.len())
+        .map_err(|_| Status::NoMemory)?;
+    dup_all(c, entries, &mut made)?;
+    if let Err(st) = put_handle_words(c.aspace, &mut *c.mem, a[3], &made) {
+        close_dups(c, &made);
+        return Err(st);
+    }
+    Ok(())
+}
+
+/// The duplicates of the entries that may be duplicated, in `made` (0 for the others, and for an object gone since the peek); on a failure the ones made are closed (a frame of its
+/// own: KT13).
+#[inline(never)]
+fn dup_all<M: PhysMem>(
+    c: &mut Ctx<'_, M>,
+    entries: &[kcore::handle::Entry],
+    made: &mut Vec<Handle>,
+) -> Result<(), Status> {
+    for e in entries {
+        if !e.rights.contains(Rights::DUPLICATE) {
+            made.push(Handle(0));
+            continue;
+        }
+        match ipc::socket_dup_entry(&mut c.objs, c.handles.table(), *e) {
+            Ok(Some(h)) => made.push(h),
+            // (an object a read took and closed since the peek looked is of nothing: skipped too)
+            Ok(None) => made.push(Handle(0)),
+            Err(st) => {
+                close_dups(c, made);
+                return Err(st);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The duplicates `peek_dup` made, closed again (its words could not be written). A frame of its own (KT13).
+#[inline(never)]
+fn close_dups<M: PhysMem>(c: &mut Ctx<'_, M>, made: &[Handle]) {
+    for &h in made.iter().filter(|h| h.0 != 0) {
+        if let Ok(e) = c.handles.table().take_back(&mut c.objs, h) {
+            c.objs.release(e.obj);
+        }
     }
 }
 
@@ -1084,12 +1245,44 @@ fn handle_words_copy<M: PhysMem>(
     Ok(n)
 }
 
-fn commit_socket(objs: &mut Kobjs, jobs: &mut dyn JobsAt, mut claim: ipc::ReadClaim) -> Committed {
+/// The commit of a deferred socket read (a frame of its own: KT13). A read with RIGHTS (`rights`, OQ2) has the room for its handle made again here, with the table held: a
+/// table that filled meanwhile (another thread of the process) is QUOTA with nothing taken (the bytes and the record go back); otherwise the record's handle is put in the table
+/// in the commit, and its number is the call's third result (0 when the read took no record).
+fn commit_socket(
+    objs: &mut Kobjs,
+    handles: &mut HandleTable,
+    jobs: &mut dyn JobsAt,
+    mut claim: ipc::ReadClaim,
+) -> Committed {
     let n = claim.n();
-    match ipc::socket_commit(objs, &mut claim, jobs) {
-        Ok(()) => Committed::Done(Ok((Some(n as u64), None))),
+    if !claim.wants_rights() {
+        return match ipc::socket_commit(objs, &mut claim, jobs) {
+            Ok(()) => Committed::Done(Ok((Some(n as u64), None))),
+            Err(st) => Committed::Done(fail(st)),
+        };
+    }
+    if let Err(st) = socket_room(handles, claim.takes_record()) {
+        ipc::socket_abort(objs, &mut claim);
+        return Committed::Done(fail(st));
+    }
+    match ipc::socket_commit_rights(objs, &mut claim, jobs) {
+        Ok(taken) => Committed::Done(Ok((
+            Some(n as u64),
+            Some(sockvec::rights_handle(objs, handles, taken)),
+        ))),
         Err(st) => Committed::Done(fail(st)),
     }
+}
+
+/// Room in the table for the handle of the record a deferred read is about to take, made again at the commit (QUOTA when it filled since the claim, NO_MEMORY).
+fn socket_room(handles: &mut HandleTable, takes: bool) -> Result<(), Status> {
+    if !takes {
+        return Ok(());
+    }
+    if handles.room() == 0 {
+        return Err(Status::Quota);
+    }
+    handles.reserve(1)
 }
 
 /// Copy `len` bytes of a deferred read's bytes, from offset `at`, to the caller's buffer (OD161, the copy of take, copy, commit): the caller holds
@@ -1154,7 +1347,7 @@ pub fn deferred_commit<M: PhysMem>(
             d.handles_at,
             lent,
         )),
-        DeferredRead::Socket(claim) => commit_socket(objs, mem.ledger(), claim),
+        DeferredRead::Socket(claim) => commit_socket(objs, handles, mem.ledger(), claim),
     }
 }
 

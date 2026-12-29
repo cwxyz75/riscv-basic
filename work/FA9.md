@@ -7,7 +7,6 @@ horizon: long
 complexity: M
 change_risk: M
 epic: falloc
-blocked_by: [SKT0]
 refs: [FA0, FA1, FA4, FA5, OD422, NR11]
 ---
 

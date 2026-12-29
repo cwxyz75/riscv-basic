@@ -2626,9 +2626,12 @@ pub struct Vmos {
     /// space has been visited, so a takeover still waits and the family is not empty, OD285 (10)).
     /// **Three flags are kept in its low bits** (so that three bools do not make the record a word longer, OD285 (12)): `F_ZERO_PINNED` (the zero frame was
     /// made by `ensure_zero`, the kernel, at boot: it stays when the last VMO goes; a lazily made one goes with it), `F_RECLAIM_DUE` (a clean page of a
-    /// pager's VMO of this family may be there for the reclaim sweep, T321: set when pages are supplied or cleaned and while a sweep still finds clean
-    /// pages; the holder of the families keeps the family on a list while it is set) and `F_SWAP_DUE` (a resident anonymous page may be there for the
-    /// swap-out sweep, T324: set when a frame is made for a page or read back, and while a sweep still finds some; kept on a list as `F_RECLAIM_DUE`'s).
+    /// pager's VMO of this family may be there for the reclaim sweep, T321: set when pages are supplied or cleaned, when a hold of such a VMO ends
+    /// (`hold_ended`), and while a sweep still finds clean pages; the holder of the families keeps the family on a list while it is set) and `F_SWAP_DUE` (a resident anonymous page may be there for the
+    /// swap-out sweep, T324: set when a frame is made for a page or read back, when a hold of a VMO ends (`hold_ended`), when a write-out ends
+    /// with the page still resident (`swap_cancel`, a kernel write, a use: `touch_at`, a SNAPSHOT's move of the frames to its hidden node, a hidden node's merge into its
+    /// child: `merge_page`, a takeover of the node's frame: `take_over_from`), and while a sweep
+    /// still finds some; kept on a list as `F_RECLAIM_DUE`'s).
     copy_state: u32,
     /// The frame a read of a page nobody has committed maps, read-only, in a VMO that inherits (nothing is committed for such a read).
     zero: Option<Pfn>,
@@ -6137,10 +6140,16 @@ impl Vmos {
     /// The write-out of page `page` of VMO `id` is given up (or its page was touched): the page is clean again if it is still in transit with frame `pfn`.
     /// Returns whether it was. Never allocates.
     pub fn swap_cancel(&mut self, id: u64, page: u64, pfn: Pfn) -> bool {
-        match Self::vmo_in(&mut self.slots, id) {
+        let ended = match Self::vmo_in(&mut self.slots, id) {
             Some(mut v) if v.committed.get(page) == Some(pfn) => v.committed.cancel_transit(page),
             _ => false,
+        };
+        // (the page is resident and clean again: a candidate of the swap-out sweep, which passed it over while it was in transit and may have cleared the bit
+        // on a round that found every page in transit)
+        if ended {
+            self.set_bit(F_SWAP_DUE, true);
         }
+        ended
     }
 
     /// The write of page `page` of VMO `id` (frame `pfn`) to swap slot `slot` was acknowledged and nothing touched the page since: its entry becomes the
@@ -6413,6 +6422,31 @@ impl Vmos {
     /// write-out of**; nothing changes here but the bits the sweep clears. A page in transit (one written out already, or being) is never named.
     pub fn swap_scan(&mut self, nonpaged: &mut dyn FnMut(JobId) -> bool) -> Option<ReclaimPick> {
         self.sweep(true, nonpaged)
+    }
+
+    /// A hold of VMO `id` ended (a range call, a walk, a SNAPSHOT's pending copy): the family's sweeps are due again if the VMO is theirs to take pages of and
+    /// holds a frame. A sweep step that met the VMO held passed it over, and a round that found nothing else cleared the family's due bit and took it off the
+    /// sweep's queue; the end of the hold is the event that makes the pages candidates again (with nothing else to set the bit, a family whose only resident
+    /// VMO was held at a step was never swept again: a thread starved for a frame found no page to write out). The caller holds the family's lock; the
+    /// section's end queues the family. A VMO that went is passed over. A frame of its own (KT13).
+    ///
+    /// The sweeps' own job filter (a NONPAGED job, or one no swap area covers: `ksys::swap::swap_pick`) is not consulted here, as `page_make`'s re-arm does
+    /// not: such a family costs one empty round per hold end, a bounded step that clears the bit again.
+    #[inline(never)]
+    fn hold_ended(&mut self, id: u64) {
+        let (swap, reclaim) = match self.vmo(id) {
+            Some(v) if !v.committed.is_empty() => (
+                crate::swap::on() && Self::swappable(v),
+                Self::reclaimable(v),
+            ),
+            _ => return,
+        };
+        if swap {
+            self.set_bit(F_SWAP_DUE, true);
+        }
+        if reclaim {
+            self.set_bit(F_RECLAIM_DUE, true);
+        }
     }
 
     /// May the swap-out sweep take pages of this VMO?
@@ -6891,6 +6925,11 @@ impl Vmos {
                 }
             }
         }
+        for r in [source, child] {
+            if self.vmo(r.id).is_some_and(|v| v.uid == r.uid) {
+                self.hold_ended(r.id);
+            }
+        }
         if held {
             // (the walk's reference on the source: the last one may be the walk's, and then the source goes now)
             let _ = self.release(mm, jobs, source.id);
@@ -7028,9 +7067,15 @@ impl Vmos {
 
     /// The end of the walk `protect_begin` started.
     pub fn protect_end(&mut self, id: u64) {
-        if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+        let ended = if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             v.holder.walk &= !WALK_PROTECT;
             v.ended = v.ended.wrapping_add(1);
+            true
+        } else {
+            false
+        };
+        if ended {
+            self.hold_ended(id);
         }
     }
 
@@ -7101,9 +7146,15 @@ impl Vmos {
     /// The end of a supply `supply_hold` started (on every path): the source's mark goes, and the threads a walk held off may look again
     /// (the end counter moves, `Vmo::ended`).
     pub fn supply_end(&mut self, src: u64) {
-        if let Some(mut v) = Self::vmo_in(&mut self.slots, src) {
+        let ended = if let Some(mut v) = Self::vmo_in(&mut self.slots, src) {
             v.holder.walk &= !WALK_SUPPLYING;
             v.ended = v.ended.wrapping_add(1);
+            true
+        } else {
+            false
+        };
+        if ended {
+            self.hold_ended(src);
         }
     }
 
@@ -7642,6 +7693,7 @@ impl Vmos {
                 let _ = mm.db.dec(pfn);
             }
         }
+        // (no re-arm of the sweeps: every entry of the child went above, so it holds no frame for them to take)
         if let Some(mut c) = Self::vmo_in(&mut self.slots, child) {
             c.pend = Pend::None;
         }
@@ -8396,9 +8448,15 @@ impl Vmos {
         let mut v = Self::vmo_in(&mut self.slots, source)?;
         let (job, pages, parent, inherit, seat) = (v.job, v.pages, v.parent, v.inherit, v.place);
         let mut committed = v.committed.take_all();
-        if v.pager.is_none() {
-            // (T324: a SNAPSHOT ends the write-out of every page of the source: the frames are the hidden node's now, which no write-out is for)
+        let anon = v.pager.is_none();
+        drop(v);
+        if anon {
+            // (T324: a SNAPSHOT ends the write-out of every page of the source: the frames are the hidden node's now, which no write-out is for. They are the
+            // swap-out sweep's in the hidden node (a round that found them all in transit may have cleared the bit))
             committed.cancel_all_transit();
+            if !committed.is_empty() && crate::swap::on() {
+                self.set_bit(F_SWAP_DUE, true);
+            }
         }
         Some((job, pages, parent, inherit, seat, committed))
     }
@@ -8500,6 +8558,7 @@ impl Vmos {
     ) -> bool {
         let q = pg.checked_sub(off_c).filter(|&q| q < c_inherit);
         let mut transferred = false;
+        let mut frame_moved = false;
         let Some(hold) = self.merge_holds_back(c, q, entry) else {
             return false;
         };
@@ -8521,6 +8580,7 @@ impl Vmos {
                     if moved.is_err() {
                         return false;
                     }
+                    frame_moved = matches!(entry, Entry::Frame(_));
                     // (a frame that moves into a hidden node takes its page with it: that node is charged for the frames it holds; so is a
                     // read-only child, which paid nothing for its size, OD213 (9))
                     if (cvm.hidden || cvm.read_only)
@@ -8532,6 +8592,11 @@ impl Vmos {
                 }
             }
             None => self.merge_drop(mm, jobs, entry, hold),
+        }
+        // (the frame is the child's, resident and clean: the move leaves no transit (`PageMap::put` forgets it), and a write-out of it under way ends at its answer
+        // with the hidden node gone, which `swap_cancel` does not see. The swap-out sweep may have cleared the bit on a round that found the node's pages in transit)
+        if frame_moved && crate::swap::on() {
+            self.set_bit(F_SWAP_DUE, true);
         }
         if let Some(mut g_pvm) = Self::vmo_in(&mut self.slots, p) {
             let pvm = &mut *g_pvm;
@@ -10150,9 +10215,14 @@ impl Vmos {
         for page in offset / PAGE_SIZE..=(offset + len - 1) / PAGE_SIZE {
             if pager {
                 self.mark_dirty(id, page);
-            } else if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
-                // (T324: a write to a page that is on its way to swap ends the transit: the copy written out is stale)
-                v.committed.cancel_transit(page);
+            } else {
+                // (T324: a write to a page that is on its way to swap ends the transit: the copy written out is stale. The page is resident and the
+                // swap-out sweep's again, as `swap_cancel` says)
+                let ended = Self::vmo_in(&mut self.slots, id)
+                    .is_some_and(|mut v| v.committed.cancel_transit(page));
+                if ended {
+                    self.set_bit(F_SWAP_DUE, true);
+                }
             }
         }
     }
@@ -11413,6 +11483,7 @@ impl Vmos {
             }
         }
         if held {
+            self.hold_ended(id);
             // (the reference `range_begin` took: if it was the last, the VMO goes now, its remaining frames in batches by `drain_dying`)
             let _ = self.release(mm, jobs, id);
         }
@@ -11977,13 +12048,20 @@ impl Vmos {
     ) -> bool {
         let inserted = Self::vmo_in(&mut self.slots, id)
             .is_some_and(|mut v| v.put(jobs, page, Some(pfn)).is_ok());
+        let mut was_transit = false;
         if inserted {
             if let Some(mut o) = Self::vmo_in(&mut self.slots, node) {
+                was_transit = o.committed.state(op) == Some(PageState::Transit);
                 o.take_frame(jobs, op);
                 // (the hidden node is charged a page for each frame it holds, and the VMO that has it now is charged its whole size already)
                 o.charge = o.charge.saturating_sub(1);
                 jobs.ledger().credit(o.job, Resource::Pages, 1);
             }
+        }
+        // (a frame taken over from a page in transit is resident and no write-out's now (its answer finds the node's page gone, which `swap_cancel` does not see): the
+        // swap-out sweep may have cleared the bit on a round that found the node's pages in transit)
+        if was_transit {
+            self.set_bit(F_SWAP_DUE, true);
         }
         inserted
     }

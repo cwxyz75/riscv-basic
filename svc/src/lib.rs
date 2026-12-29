@@ -19,25 +19,19 @@ pub mod aload;
 pub mod aread;
 pub mod closing;
 pub mod conns;
-pub mod cookies;
 pub mod directory;
 pub mod pipeline;
-pub mod posted;
 pub mod room;
 pub mod waitq;
-pub mod watch;
 
 pub use accounts::{
     AccountId, Accounts, Limits, Subtree, ACCOUNT_BYTES, DEFAULT_LIMITS, MAX_ACCOUNT_DEPTH, ROOT,
 };
 pub use closing::Closing;
 pub use conns::{conn_bytes, fmap_entry_bytes, ConnTable, Held};
-pub use cookies::{CookieBegin, CookieTable};
 pub use directory::{Directory, Gone, Lookup, Pass, Pending, Route, Sent, View};
-pub use posted::PostedSet;
 #[allow(deprecated)]
 pub use room::{tree_ask, Always, Budget, Room};
-pub use watch::DeliveryWatch;
 
 /// Why the runtime refused something. Never a client's fault to retry blindly: it is a policy answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
