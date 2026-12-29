@@ -16,9 +16,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod attrs;
 mod key;
 mod store;
 
+use attrs::Attrs;
 #[cfg(any(test, feature = "model"))]
 use core::cell::Cell;
 use core::ops::Bound;
@@ -425,9 +427,6 @@ enum Data<F> {
 /// What a socket node's handle is charged to the account that made the node (a kernel object of the server's job that the account's program caused, as a lender is: STR17).
 pub const SOCKET_COST: usize = 1024;
 
-/// A node's attributes: name to (type, value).
-type Attrs = FMap<FVec<u8>, (AttrType, FVec<u8>)>;
-
 struct Node<F> {
     /// Name length plus overhead, charged to `max_meta` while the node lives.
     cost: usize,
@@ -594,7 +593,7 @@ impl<S: Store> Fs<S> {
             parent: ROOT,
             name: FVec::new(),
             mtime: 0,
-            attrs: FMap::new(),
+            attrs: Attrs::new(),
             attr_cost: 0,
             owner: ROOT_OWNER,
             owner_prev: NO_NODE,
@@ -1108,7 +1107,7 @@ impl<S: Store> Fs<S> {
 
         let (attrs, attr_entry, initial) = match first {
             Some(a) => (a.attrs, a.entry_cost, Some((a.name, a.sets))),
-            None => (FMap::new(), 0, None),
+            None => (Attrs::new(), 0, None),
         };
         let node = Node {
             cost,
@@ -2162,8 +2161,9 @@ impl<S: Store> Fs<S> {
             .index_key(name, ty, value)
             .map_or(0, |k| entry_cost(&k));
         let cost = name.len() + value.len() + ATTR_OVERHEAD + entry_cost;
-        let mut attrs = FMap::new();
-        attrs.try_insert(copy(name)?, (ty, copy(value)?))?;
+        let mut attrs = Attrs::new();
+        attrs.reserve()?;
+        attrs.insert_reserved(copy(name)?, (ty, copy(value)?));
         let sets = self.attr_reserve(name, ty, value, false)?;
         Ok(Initial {
             attrs,
@@ -2217,7 +2217,7 @@ impl<S: Store> Fs<S> {
         let name_copy = if had {
             None
         } else {
-            self.node_mut(id)?.attrs.reserve(1)?;
+            self.node_mut(id)?.attrs.reserve()?;
             Some(copy(name)?)
         };
         let sets = self.attr_reserve(name, ty, value, id == ROOT)?;
@@ -2226,16 +2226,8 @@ impl<S: Store> Fs<S> {
         self.attr_apply(id, name, sets);
         let node = self.node_mut(id)?;
         match name_copy {
-            Some(key) => node
-                .attrs
-                .insert_reserved(key, (ty, value_copy))
-                .map(drop)
-                .reserved(),
-            None => {
-                if let Some(slot) = node.attrs.get_mut(name) {
-                    *slot = (ty, value_copy);
-                }
-            }
+            Some(key) => node.attrs.insert_reserved(key, (ty, value_copy)),
+            None => node.attrs.replace(name, (ty, value_copy)),
         }
         node.attr_cost = node.attr_cost - old_cost + new_cost;
         self.meta = self.meta - old_cost + new_cost;
@@ -2292,7 +2284,7 @@ impl<S: Store> Fs<S> {
             }
         }
         let node = self.node_mut(id)?;
-        node.attrs.discard(name);
+        node.attrs.remove(name);
         node.attr_cost -= cost;
         self.meta -= cost;
         self.entry_meta -= entry;
@@ -2301,7 +2293,7 @@ impl<S: Store> Fs<S> {
 
     /// The attribute names of `id` in bytewise order (borrowed: nothing is allocated).
     pub fn attr_list(&self, id: NodeId) -> Result<impl Iterator<Item = &[u8]>, Error> {
-        Ok(self.node(id)?.attrs.keys().map(|k| &k[..]))
+        Ok(self.node(id)?.attrs.iter().map(|(n, _)| n))
     }
 
     /// Create an index on attribute `name` of type `ty` and back-fill it. Nothing changes on error.
@@ -2442,14 +2434,14 @@ impl<S: Store> Fs<S> {
         self.size_set.discard(&(&size[..], id) as &dyn Probe);
         self.mtime_set.discard(&(&mtime[..], id) as &dyn Probe);
         for (name, (ty, v)) in n.attrs.iter() {
-            if let Some(set) = self.attr_nodes.get_mut(&name[..]) {
+            if let Some(set) = self.attr_nodes.get_mut(name) {
                 set.remove(&id);
                 if set.is_empty() {
-                    self.attr_nodes.remove(&name[..]);
+                    self.attr_nodes.remove(name);
                 }
             }
-            if self.indexes.get(&name[..]) == Some(ty) {
-                if let (Ok(k), Some(set)) = (ty.key(v), self.index_sets.get_mut(&name[..])) {
+            if self.indexes.get(name) == Some(ty) {
+                if let (Ok(k), Some(set)) = (ty.key(v), self.index_sets.get_mut(name)) {
                     freed += entry_cost(&k);
                     set.discard(&(&k[..], id) as &dyn Probe);
                 }

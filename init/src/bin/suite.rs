@@ -41390,8 +41390,8 @@ fn memfsd_takes_more_than_200_connections_from_one_client() -> Outcome {
     Ok(())
 }
 
-/// FA6: `memfsd` in a job with four chunks of pages beyond what it started with. Files are made and renamed until a create is refused for memory, then every file is
-/// renamed to a longer name (which the server must make room for before it lets go of the old one) until renames are refused too. A refused request changes nothing,
+/// FA6: `memfsd` in a job with four chunks of pages beyond what it started with. Files with short names are made (some moved) until a create is refused for memory,
+/// then every file is renamed to a name of 240 bytes (which the server must make room for before it lets go of the old one) until renames are refused too. A refused request changes nothing,
 /// and every file there was is listed afterwards under the name its last successful request gave it. The server lives.
 fn memfsd_renames_under_memory_pressure_lose_nothing() -> Outcome {
     let rootj = root_job()?;
@@ -41401,6 +41401,9 @@ fn memfsd_renames_under_memory_pressure_lose_nothing() -> Outcome {
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(tmp.mkdir(b"d"), Ok(()), "mkdir d");
+    let mut d = tmp
+        .open(b"d", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
     let (base, _) = job_use(mj, R::Pages)?;
     let budget = base + 4 * rt::heap::CHUNK_PAGES as u64;
     ensure_eq!(
@@ -41425,7 +41428,7 @@ fn memfsd_renames_under_memory_pressure_lose_nothing() -> Outcome {
     let mut files: Vec<Vec<u8>> = Vec::new();
     for i in 0.. {
         ensure!(i < 8000, "memfsd never ran out of memory");
-        let name = format!("{i:0>120}").into_bytes();
+        let name = format!("{i}").into_bytes();
         // (no right: an open that asks for no stream makes no object)
         match tmp.open(&name, pfl::CREATE, 0) {
             Ok(f) => f.close(),
@@ -41436,7 +41439,7 @@ fn memfsd_renames_under_memory_pressure_lose_nothing() -> Outcome {
         }
         files.push(name);
         if i % 3 == 0 {
-            let to = format!("d/{i:0>130}").into_bytes();
+            let to = format!("d/{i}").into_bytes();
             match tmp.rename(&files[files.len() - 1], &to) {
                 Ok(()) => *files.last_mut().ok_or_else(|| msg_at(line!()))? = to,
                 Err(e) => ensure_eq!(e.status(), no_memory, "a move refused for memory"),
@@ -41444,7 +41447,7 @@ fn memfsd_renames_under_memory_pressure_lose_nothing() -> Outcome {
         }
     }
     ensure!(files.len() > 100, "files were made: {}", files.len());
-    // Longer names, in the same directory and across: each needs memory before the old name may go.
+    // Much longer names, in the same directory and across: each needs memory before the old name may go, more of it altogether than the job ever had.
     let (mut moved, mut refused) = (0, 0);
     for (i, file) in files.iter_mut().enumerate() {
         let to = if i % 2 == 0 {
@@ -41465,17 +41468,23 @@ fn memfsd_renames_under_memory_pressure_lose_nothing() -> Outcome {
         }
     }
     ensure!(refused > 0, "no rename was refused ({moved} were done)");
-    // (and a replacement: the target goes only if the rename is done)
-    for i in 0..20 {
-        let from = files[i].clone();
-        match tmp.rename(&from, &files[i + 1]) {
-            Ok(()) => files[i] = Vec::new(),
+    ensure!(moved > 0, "no rename was done before the first refusal");
+    // (and replacements, with a little room given back first: the target goes only if the rename is done)
+    for gone in files.split_off(files.len() - 20) {
+        ensure_eq!(tmp.unlink(&gone), Ok(()), "an unlink needs no memory");
+    }
+    let mut replaced = 0;
+    for i in (0..40).step_by(2) {
+        match tmp.rename(&files[i], &files[i + 1]) {
+            // (the source's name is gone; the target's name now holds it)
+            Ok(()) => {
+                files[i] = Vec::new();
+                replaced += 1;
+            }
             Err(e) => ensure_eq!(e.status(), no_memory, "a replacement refused for memory"),
         }
-        if files[i].is_empty() {
-            files[i] = core::mem::take(&mut files[i + 1]);
-        }
     }
+    ensure!(replaced > 0, "no replacement was done");
     files.retain(|f| !f.is_empty());
     ensure!(
         sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 1).status != 0,
@@ -41484,9 +41493,6 @@ fn memfsd_renames_under_memory_pressure_lose_nothing() -> Outcome {
     let mut listed: Vec<Vec<u8>> = Vec::new();
     let top = tmp.read_dir().map_err(|e| msg_e(e, line!()))?;
     listed.extend(top.iter().filter(|e| !e.is_dir).map(|e| e.name.to_vec()));
-    let mut d = tmp
-        .open(b"d", pfl::DIRECTORY, RW_DIR)
-        .map_err(|e| msg_e(e, line!()))?;
     let under = d.read_dir().map_err(|e| msg_e(e, line!()))?;
     listed.extend(under.iter().map(|e| {
         let mut n = b"d/".to_vec();
@@ -41501,7 +41507,7 @@ fn memfsd_renames_under_memory_pressure_lose_nothing() -> Outcome {
         "as many files listed as there are"
     );
     ensure!(listed == files, "a file is missing or under another name");
-    println!("memfsd_renames_under_memory_pressure_lose_nothing: {} files, {moved} renames done and {refused} refused", files.len());
+    println!("memfsd_renames_under_memory_pressure_lose_nothing: {} files, {moved} renames done and {refused} refused, {replaced} replaced", files.len());
     Ok(())
 }
 

@@ -2,6 +2,7 @@
 //! (scenario, N). A refusal is `NoMemory` and leaves the tree as it was (every node, its attributes, the counters, the owners and every index), and the
 //! same operation then succeeds; an allocation that cannot fail aborts the child; a release path makes no allocation at all.
 use memfs::{AttrType, Error, Fs, Kind, Limits, NodeId, Term, ROOT};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 #[global_allocator]
@@ -156,11 +157,6 @@ const SCENARIOS: &[(&str, Op, bool)] = &[
         },
         false,
     ),
-    (
-        "create_in_a_new_slot",
-        |fs| fs.create_file(ROOT, b"new-b").map(drop),
-        false,
-    ),
     ("mkdir", |fs| fs.mkdir(ROOT, LONG).map(drop), false),
     (
         "image",
@@ -306,7 +302,64 @@ const SCENARIOS: &[(&str, Op, bool)] = &[
         |fs| fs.owner_open(memfs::ROOT_OWNER, 0).map(drop),
         false,
     ),
+    (
+        "owner_release",
+        |fs| {
+            fs.owner_release(OWNER.with(Cell::get).expect("opened by the setup"));
+            Ok(())
+        },
+        true,
+    ),
+    (
+        "set_mtime",
+        |fs| {
+            let (_, f) = id(fs, b"d", b"file-00");
+            fs.set_mtime(f, 1234);
+            Ok(())
+        },
+        true,
+    ),
+    (
+        "observe",
+        |fs| {
+            let (_, f) = id(fs, b"d", b"file-00");
+            fs.observe(f, 2);
+            Ok(())
+        },
+        true,
+    ),
+    (
+        "remove_socket",
+        |fs| {
+            let s = fs.lookup(ROOT, b"sock")?;
+            fs.remove_socket(s)
+        },
+        true,
+    ),
+    (
+        "unmake_sock",
+        |fs| {
+            let s = fs.lookup(ROOT, b"sock")?;
+            fs.unmake_sock(s)
+        },
+        true,
+    ),
+    (
+        "release_a_socket_node",
+        |fs| {
+            let s = fs.lookup(ROOT, b"sock")?;
+            fs.retain(s)?;
+            fs.unlink(ROOT, b"sock")?;
+            fs.release(s);
+            Ok(())
+        },
+        true,
+    ),
 ];
+
+thread_local! {
+    static OWNER: Cell<Option<memfs::OwnerId>> = const { Cell::new(None) };
+}
 
 fn format_two(i: u32) -> &'static [u8] {
     const NAMES: [&str; 40] = [
@@ -336,8 +389,12 @@ fn child_entry() {
         }
     }
     match spec.name.as_str() {
-        // (the one free slot is taken: the node needs a new one, and the free list a place for it)
-        "create_in_a_new_slot" => drop(fs.create_file(ROOT, b"new-a").unwrap()),
+        "owner_release" => OWNER.with(|o| {
+            o.set(Some(fs.owner_open(memfs::ROOT_OWNER, 100).unwrap()));
+        }),
+        "remove_socket" | "unmake_sock" | "release_a_socket_node" => {
+            let _ = fs.mksock(ROOT, b"sock", 0o600, 1, 55, None).unwrap();
+        }
         // (the owner table is full: opening another grows it)
         "owner_open" => {
             for _ in 0..3 {
@@ -399,4 +456,39 @@ fn every_allocation_of_every_operation_can_fail() {
         println!("{l}");
     }
     assert!(rep.findings.is_empty(), "{}", rep.findings.join("\n"));
+}
+
+/// The sizes at which the node table, the free list and the built-in indexes grow are wherever the collections put them: a new node is made in a
+/// tree of every size up to 140 nodes, each allocation of the call failing in turn. (In one process: an allocation that cannot fail ends the test.)
+#[test]
+fn a_node_made_at_every_size_can_be_refused() {
+    let mut fs = fresh();
+    for k in 0..140u32 {
+        let name = format!("new-{k}");
+        let before = state(&fs);
+        for n in 1.. {
+            failalloc::start(n);
+            failalloc::set_persist(k % 2 == 0);
+            failalloc::arm();
+            let r = match k % 3 {
+                0 => fs.create_file(ROOT, name.as_bytes()).map(drop),
+                1 => fs.mkdir(ROOT, name.as_bytes()).map(drop),
+                _ => fs
+                    .mksock(ROOT, name.as_bytes(), 0o600, 1, u64::from(k) + 1, None)
+                    .map(drop),
+            };
+            let made = failalloc::disarm();
+            failalloc::set_persist(false);
+            failalloc::start(0);
+            match r {
+                Ok(()) => break,
+                Err(e) => {
+                    assert_eq!(e, Error::NoMemory, "size {k}, allocation {n}");
+                    assert!(made >= n, "size {k}: refused with no refused allocation");
+                    assert_eq!(state(&fs), before, "size {k}, allocation {n}");
+                }
+            }
+        }
+    }
+    assert_eq!(fs.node_count(), 141);
 }
