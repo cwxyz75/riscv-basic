@@ -1479,7 +1479,7 @@ SHARD_J_TESTS = [
     "a_read_request_returns_what_vmo_read_gives_at_any_offset_and_length", "a_cancelled_read_request_returns_its_memory",
     "a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing", "a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault", "a_c_program_names_its_threads",
     "pressure_rises_and_falls_with_the_commit", "swap_attach_and_done_check_their_arguments", "thirty_two_swap_areas_attach", "memd_connection_classes_are_enforced",
-    "a_cached_read_of_a_file_is_one_stream_readv", "a_ring_peer_that_dies_wakes_the_sleeper_through_the_same_binding", "procd_lists_more_than_256_programs",
+    "a_cached_read_of_a_file_is_one_stream_readv", "a_ring_peer_that_dies_wakes_the_sleeper_through_the_same_binding", "procd_lists_more_than_a_page_of_programs",
     "a_proc_file_read_a_byte_at_a_time_is_one_rendering", "stat_of_proc_renders_nothing", "many_open_proc_files_meet_the_openers_account",
     "a_parked_meminfo_open_survives_its_client_and_memd", "a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c",
     "a_parent_handler_can_kill_a_child_that_took_an_illegal_instruction", "a_fault_is_delivered_while_the_job_is_at_its_kernel_byte_limit",

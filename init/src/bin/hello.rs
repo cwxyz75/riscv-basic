@@ -8,6 +8,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use proto::startup::Role;
 use rt::io;
 use rt::startup::{self, EnvError, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
@@ -37,17 +38,27 @@ fn child(args: &[falloc::FVec<u8>], stdin: u64, stdout: u64) -> i32 {
     }
 }
 
+/// This program's connection to the process server (0: none), for [`send_spawn`].
+static PROCESS: AtomicU64 = AtomicU64::new(0);
+
 /// A spawn request (`proto::spawn`) on `ch`: the program `hello` with `args`, standard input, output and error as given (duplicated here; the shell is passed
 /// the duplicates), and, for strings over the inline limit, the VMO they are in (T377: the caller's own, whatever backs it). Sent, not waited for.
 fn send_spawn(ch: u64, txid: u32, args: &[&[u8]], streams: [u64; 3], strings: Option<u64>) -> bool {
-    let Ok(enc) = proto::spawn::encode(txid, b"hello", args, &[]) else {
+    // (SGN6) the child is registered before the shell is asked: the shell starts nothing that has no PID
+    let process = PROCESS.load(Ordering::Relaxed);
+    let Ok(mut registration) = rt::pid::register((process != 0).then_some(process)) else {
+        return false;
+    };
+    let Ok(enc) =
+        proto::spawn::encode_registered(txid, b"hello", args, &[], false, registration.is_some())
+    else {
         return false;
     };
     let (head, _) = match enc {
         proto::spawn::Encoded::Inline(b) => (b, falloc::FVec::new()),
         proto::spawn::Encoded::Split { head, strings } => (head, strings),
     };
-    let mut hs = [0u64; 4];
+    let mut hs = [0u64; 6];
     let mut n = 0;
     for (i, &h) in streams.iter().enumerate() {
         let rights = if i == 0 {
@@ -62,6 +73,11 @@ fn send_spawn(ch: u64, txid: u32, args: &[&[u8]], streams: [u64; 3], strings: Op
         }
         hs[n] = d.a1 as u64;
         n += 1;
+    }
+    if let Some(r) = registration.as_mut() {
+        hs[n] = r.take_conn();
+        hs[n + 1] = r.take_token();
+        n += 2;
     }
     if let Some(v) = strings {
         hs[n] = v;
@@ -521,6 +537,7 @@ pub fn app_main() -> i32 {
         Err(EnvError::NoMessage) => return EXIT_NO_STARTUP,
         Err(_) => return EXIT_BAD_STARTUP,
     };
+    PROCESS.store(env.handle(Role::Process).unwrap_or(0), Ordering::Relaxed);
     let (Some(stdin), Some(stdout)) = (env.handle(Role::Stdin), env.handle(Role::Stdout)) else {
         return 3;
     };
@@ -542,9 +559,7 @@ pub fn app_main() -> i32 {
                 b"STDOUT=",
                 b"STDERR=",
                 b"__OS_RLIMIT_NOFILE=",
-                // (the shell says these of every program it starts: its pid, its parent's and its working directory)
-                b"PID=",
-                b"PPID=",
+                // (the shell says the working directory of every program it starts)
                 b"PWD=",
             ]
             .iter()

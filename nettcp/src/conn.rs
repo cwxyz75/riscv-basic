@@ -208,7 +208,11 @@ pub struct Tuple {
     pub rport: u16,
 }
 
-/// A limiter shared by every connection: at most `max` things per second (challenge ACKs, resets).
+/// The limited replies one connection sends in a second (S9-SPEC 12): challenge ACKs, ACKs to unacceptable segments that carry no data
+/// or FIN, repeated SYN-ACKs, and resets answering a bad ACK in SYN-SENT or SYN-RECEIVED. No connection draws on another's.
+pub const REPLIES_PER_SEC: u32 = 10;
+
+/// At most `max` things per second: a connection's replies ([`REPLIES_PER_SEC`]), and the owner's resets for no connection.
 #[derive(Clone, Copy, Debug)]
 pub struct RateLimit {
     max: u32,
@@ -255,6 +259,8 @@ pub struct Stats {
     pub fast_retransmits: u64,
     pub partial_acks: u64,
     pub ooo_pruned: u64,
+    /// Resets for a bad ACK in the handshake that the connection's reply limit did not allow.
+    pub rst_limited: u64,
 }
 
 pub struct Conn {
@@ -305,6 +311,8 @@ pub struct Conn {
     rst_pending: Option<u32>,
     /// The sequence number of a reset owed in reply to a bad ACK (RFC 9293 3.10.7.3 and 3.10.7.4): it changes no state.
     rst_reply: Option<u32>,
+    /// What is left of this second's limited replies.
+    replies: RateLimit,
     ack_now: bool,
     // ---- timers ----
     rto: Rto,
@@ -395,6 +403,7 @@ impl Conn {
             probe_pending: false,
             rst_pending: None,
             rst_reply: None,
+            replies: RateLimit::new(REPLIES_PER_SEC),
             ack_now: false,
             rto: Rto::new(),
             rtx_deadline: None,
@@ -1002,14 +1011,28 @@ impl Conn {
 
     // ---------------------------------------------------------------- segments arriving
 
-    fn challenge(&mut self, now: Instant, limiter: &mut RateLimit) {
-        if limiter.allow(now) {
+    fn challenge(&mut self, now: Instant) {
+        if self.replies.allow(now) {
             self.stats.challenge_acks += 1;
             self.ack_now = true;
         }
     }
 
-    pub fn on_segment(&mut self, s: &Tcp<'_>, now: Instant, challenge: &mut RateLimit) {
+    /// A reset answering a bad ACK in the handshake is owed, if the reply limit allows one (one already owed takes the newer number).
+    fn owe_rst_reply(&mut self, ack: u32, now: Instant) {
+        if self.rst_reply.is_none() && !self.replies.allow(now) {
+            self.stats.rst_limited += 1;
+            return;
+        }
+        self.rst_reply = Some(ack);
+    }
+
+    /// The reply limit as it stands: the record an owner keeps for this connection in TIME-WAIT goes on with it.
+    pub fn reply_limit(&self) -> RateLimit {
+        self.replies
+    }
+
+    pub fn on_segment(&mut self, s: &Tcp<'_>, now: Instant) {
         self.stats.segs_in += 1;
         self.autotune_rcv(now);
         match self.state {
@@ -1017,7 +1040,7 @@ impl Conn {
             // aborted, its reset not yet taken: it hears nothing more
             _ if self.rst_pending.is_some() => {}
             State::SynSent => self.input_syn_sent(s, now),
-            _ => self.input_synchronised(s, now, challenge),
+            _ => self.input_synchronised(s, now),
         }
     }
 
@@ -1026,7 +1049,7 @@ impl Conn {
         if s.has(tcp::ACK) {
             if seq::le(s.ack, self.iss) || seq::gt(s.ack, self.snd_nxt) {
                 if !s.has(tcp::RST) {
-                    self.rst_reply = Some(s.ack);
+                    self.owe_rst_reply(s.ack, now);
                 }
                 return;
             }
@@ -1084,13 +1107,13 @@ impl Conn {
         }
     }
 
-    fn input_synchronised(&mut self, s: &Tcp<'_>, now: Instant, challenge: &mut RateLimit) {
+    fn input_synchronised(&mut self, s: &Tcp<'_>, now: Instant) {
         if self.state == State::TimeWait {
             // nothing but a retransmitted FIN matters: acknowledge it and wait again. A pure ACK where one is expected is not
             // answered (two ends both in TIME-WAIT would answer each other for ever); a SYN, or one somewhere else, is, rate-limited.
             if !s.has(tcp::RST) {
                 if s.has(tcp::SYN) || (s.seg_len() == 0 && s.seq != self.rcv_nxt) {
-                    self.challenge(now, challenge);
+                    self.challenge(now);
                 } else if s.seg_len() > 0 {
                     self.ack_now = true;
                 }
@@ -1107,12 +1130,14 @@ impl Conn {
         // the rings, does that; this one is taken for the peer's retransmission)
         if reopen && (!s.has(tcp::ACK) || self.unbuffered) {
             // (rate-limited: the SYN-ACK timer sends it again in any case)
-            self.synack_pending |= challenge.allow(now);
+            self.synack_pending |= self.replies.allow(now);
             return;
         }
         if !reopen && !self.acceptable(s) {
             // (N17: rate-limited, except for data and FIN, as Linux's `tcp_oow_rate_limited`)
-            if !s.has(tcp::RST) && ((s.seg_len() > 0 && !s.has(tcp::SYN)) || challenge.allow(now)) {
+            if !s.has(tcp::RST)
+                && ((s.seg_len() > 0 && !s.has(tcp::SYN)) || self.replies.allow(now))
+            {
                 self.ack_now = true;
             }
             return;
@@ -1123,13 +1148,13 @@ impl Conn {
                 self.stats.rst_received += 1;
                 self.fail(Reason::PeerReset);
             } else {
-                self.challenge(now, challenge);
+                self.challenge(now);
             }
             return;
         }
         if s.has(tcp::SYN) && !reopen {
             // a SYN on a synchronised connection: challenge ACK, drop
-            self.challenge(now, challenge);
+            self.challenge(now);
             return;
         }
         if !s.has(tcp::ACK) {
@@ -1148,13 +1173,13 @@ impl Conn {
                 self.rtx_count = 0;
                 self.established(now);
             } else {
-                self.rst_reply = Some(s.ack);
+                self.owe_rst_reply(s.ack, now);
                 return;
             }
         } else {
             if seq::gt(s.ack, self.snd_nxt) {
                 // acknowledges data we never sent
-                self.challenge(now, challenge);
+                self.challenge(now);
                 return;
             }
             if seq::lt(s.ack, self.snd_una.wrapping_sub(self.max_wnd)) {
@@ -1428,11 +1453,6 @@ impl Conn {
     /// Is a reset in reply to a bad ACK waiting to be sent? The owner limits how many it lets out.
     pub fn owes_rst_reply(&self) -> bool {
         self.rst_reply.is_some()
-    }
-
-    /// Do not send the reply reset that is waiting (the owner's limit).
-    pub fn drop_rst_reply(&mut self) {
-        self.rst_reply = None;
     }
 
     /// Is the reset that ends the connection waiting to be sent (the next [`Conn::poll`] gives it)?

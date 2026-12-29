@@ -34,6 +34,7 @@ mod math;
 mod misc;
 mod msg;
 mod netdb;
+mod pids;
 mod poll;
 mod posix2;
 mod psync;

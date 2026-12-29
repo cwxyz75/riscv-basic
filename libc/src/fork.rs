@@ -16,8 +16,11 @@
 //!    `fork` with `ENOMEM` (the kernel's NOT_SUPPORTED for a SNAPSHOT of it; nothing is left behind, the child is torn down as for any refusal);
 //!    no allocation and no free happens between the first of these and the last: the allocator's state and the memory it manages must be copied
 //!    at one moment;
+//!    (SGN6: before that the child is **registered with the process server**: `RESERVE(FORK)` gives its PID and its own connection, and `BIND` names the
+//!    process before the handles are cloned, so that the one-use token is never the child's);
 //! 5. starts the child's only thread with `process_start` and NO_BOOTSTRAP (OD238: the child's handle 1 is its parent's bootstrap channel, shared,
-//!    not a new one) at `os_fork_child_entry`, which restores the saved registers; the parent gets the child's pid (its process koid, OD232),
+//!    not a new one) at `os_fork_child_entry`, which restores the saved registers; the parent gets the child's pid (`pidd`'s; where there is no
+//!    process server, its process koid, OD232),
 //!    keeps the process handle in the table `waitpid` and `kill` use (`spawn.rs`), runs the parent handlers and returns.
 //!
 //! **What the child does** (`os_fork_child_main`): the kernel mapped the system library at a base of its own (`a2` of its first thread), so the first
@@ -36,7 +39,7 @@ use crate::sync::Mutex;
 use alloc::vec::Vec;
 use core::arch::global_asm;
 use core::ffi::c_int;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use rt::abi::{child_flags, clone_mode, start_features, vmo_flags};
 use rt::sys;
 
@@ -135,6 +138,8 @@ extern "C" {
 /// pairs). Written before the memory is copied; the child's copy of the statics holds them.
 static CHILD_PID: AtomicU32 = AtomicU32::new(0);
 static PARENT_PID: AtomicU32 = AtomicU32::new(0);
+/// The child's connection to the process server (0: none): cloned with the other handles.
+static CHILD_CONN: AtomicU64 = AtomicU64::new(0);
 static REMAP_PTR: AtomicUsize = AtomicUsize::new(0);
 static REMAP_LEN: AtomicUsize = AtomicUsize::new(0);
 /// A `fork` is being made (a handler that forks again would deadlock on the plan: refused with `EAGAIN`).
@@ -245,7 +250,7 @@ fn child_vmo(vmo: u64, any_committed: bool) -> Result<u64, c_int> {
 #[repr(C)]
 struct Ctx([u64; CTX_WORDS]);
 
-/// The pid the child gets: its process koid (OD232), the id `object_get_info`'s HANDLE_BASIC of the process handle gives.
+/// The pid the child gets where there is no process server: its process koid (OD232), the id `object_get_info`'s HANDLE_BASIC of the process handle gives.
 fn pid_of(h: u64) -> Option<u32> {
     let r = sys::koids(h);
     (r.status == 0 && r.a1 != 0).then_some(r.a1 as u32)
@@ -281,6 +286,19 @@ unsafe fn fork_inner(ctx: *mut Ctx) -> c_int {
         errno::set(12);
         return -1;
     };
+    // (SGN6: the child's PID and connection; what it starts with of the signal sets is what the server has been told)
+    let pidd = crate::pids::conn();
+    let mut reserved = None;
+    if pidd != 0 {
+        crate::pids::publish();
+        match rt::pid::reserve(pidd, proto::pid::reserve::FORK) {
+            Ok(r) => reserved = Some(r),
+            Err(e) => {
+                errno::set(mem_errno(rt::pid::kernel_status(e)));
+                return -1;
+            }
+        }
+    }
     let created = sys::process_create();
     if created.status != 0 {
         // (QUOTA, the job's process limit, is EAGAIN; no memory is ENOMEM)
@@ -289,14 +307,25 @@ unsafe fn fork_inner(ctx: *mut Ctx) -> c_int {
     }
     let child = created.a1 as u64;
     // the child is bound to the signal port before it runs, and before the memory it is a copy of is taken
-    let watched = pid_of(child)
+    let number = reserved.as_ref().map(|r| r.pid).or_else(|| pid_of(child));
+    let watched = number
         .ok_or(22)
         .and_then(|pid| crate::spawn::adopt_child(pid as c_int, child));
     let mut made: Vec<(u64, u64)> = Vec::new();
-    let built = match watched {
-        Ok(_) => build(me, child, ctx, &mut made),
+    // (bound before the handles are cloned: the token is used up and is not the child's)
+    let bound = match reserved.as_mut() {
+        Some(r) => rt::pid::bind(pidd, r.take_token(), child, None)
+            .map(|_| ())
+            .map_err(|e| mem_errno(rt::pid::kernel_status(e))),
+        None => Ok(()),
+    };
+    CHILD_CONN.store(reserved.as_ref().map_or(0, |r| r.conn), Ordering::SeqCst);
+    let built = match watched.and_then(|w| bound.map(|()| w)) {
+        Ok((pid, _)) => build(me, child, pid as u32, ctx, &mut made),
         Err(e) => Err(e),
     };
+    // (the child's connection is the child's: ours is closed when the reservation is dropped, below)
+    CHILD_CONN.store(0, Ordering::SeqCst);
     match built {
         Ok(pid) => {
             // (the child holds its own handles to what it was given; ours are closed)
@@ -320,6 +349,9 @@ unsafe fn fork_inner(ctx: *mut Ctx) -> c_int {
             }
             sys::process_kill(child, -1);
             sys::handle_close(child);
+            if let Some(r) = &reserved {
+                rt::pid::reap(pidd, r.pid);
+            }
             for &(_, new) in &made {
                 sys::handle_close(new);
             }
@@ -343,12 +375,10 @@ unsafe fn fork_inner(ctx: *mut Ctx) -> c_int {
 unsafe fn build(
     me: u64,
     child: u64,
+    pid: u32,
     ctx: *mut Ctx,
     made: &mut Vec<(u64, u64)>,
 ) -> Result<u32, c_int> {
-    let Some(pid) = pid_of(child) else {
-        return Err(22);
-    };
     let ppid = crate::sig::getpid() as u32;
 
     // ---- the plan: everything that allocates ----
@@ -476,10 +506,13 @@ unsafe extern "C" fn os_fork_child_main(ctx: *mut Ctx, _a1: usize, lib: usize) -
     crate::compat::fork_child_fix(remap);
     // (before the pending signals are cleared: a signalfd's event is shared with the parent until this)
     crate::sig::renew_signalfds();
-    crate::sig::fork_child(pid, ppid);
+    crate::sig::fork_child();
+    crate::pids::fork_child(CHILD_CONN.load(Ordering::SeqCst), pid, ppid);
     crate::reactor::fork_child();
     crate::spawn::fork_child();
     crate::fd::fork_child();
+    // (`/proc` is the parent's connection, tagged as the parent: one of its own, tagged as this process)
+    crate::fd::retag_proc(pid);
     // (the sockets are the parent's handles at the same values, as the pipes are; the connection to the stack is shared too, for the kernel gives each call its own reply)
     // (what an epoll set still has is bound to a port of the child's own)
     crate::poll::fork_child();

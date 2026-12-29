@@ -365,6 +365,8 @@ struct TimeWaitRec {
     snd_nxt: u32,
     rcv_nxt: u32,
     until: Instant,
+    /// The connection's reply limit, which the record goes on with.
+    replies: RateLimit,
 }
 
 pub struct Tcp {
@@ -393,7 +395,6 @@ pub struct Tcp {
     secret: [u8; 16],
     next_id: u32,
     rst_limiter: RateLimit,
-    challenge_limiter: RateLimit,
     /// What has happened and the owner has not taken: room for [`EVENTS_PER_CONN`] of every live connection.
     events: FDeque<TcpEvent>,
     /// Segments to ourselves.
@@ -428,7 +429,6 @@ impl Tcp {
             secret: [0; 16],
             next_id: 1,
             rst_limiter: RateLimit::new(AMOUNT_RST_PER_SEC),
-            challenge_limiter: RateLimit::new(AMOUNT_RST_PER_SEC),
             events: FDeque::new(),
             loopback: Queue::new(),
             udp_loop: Queue::new(),
@@ -1160,16 +1160,13 @@ impl Core {
                 }
                 if let Some(e) = self.tcp.conns.get_mut(&id) {
                     let owed = e.conn.owes_rst_reply();
-                    e.conn.on_segment(seg, now, &mut self.tcp.challenge_limiter);
-                    // (a reset for a bad ACK is under the limit of the resets for no connection)
+                    let limited = e.conn.stats.rst_limited;
+                    e.conn.on_segment(seg, now);
+                    // (a reset for a bad ACK is under the connection's own reply limit)
                     if !owed && e.conn.owes_rst_reply() {
-                        if self.tcp.rst_limiter.allow(now) {
-                            self.counters.tcp_rst_sent += 1;
-                        } else {
-                            e.conn.drop_rst_reply();
-                            self.counters.tcp_rst_rate_limited += 1;
-                        }
+                        self.counters.tcp_rst_sent += 1;
                     }
+                    self.counters.tcp_rst_rate_limited += e.conn.stats.rst_limited - limited;
                 }
                 self.tcp_arrived(id);
             }
@@ -1189,7 +1186,7 @@ impl Core {
                         self.tcp_forget_time_wait(&key);
                     }
                 } else {
-                    let (t, snd, rcv) = {
+                    let (t, snd, rcv, answer) = {
                         let r = self.tcp.time_wait.get_mut(&key).expect("looked up above");
                         // a retransmitted FIN starts the wait again (RFC 9293 3.10.7.4, S9-SPEC 5.8)
                         if seg.has(netwire::tcp::FIN) {
@@ -1202,15 +1199,17 @@ impl Core {
                                 .insert_reserved((r.until, key))
                                 .reserved();
                         }
-                        (r.tuple, r.snd_nxt, r.rcv_nxt)
-                    };
-                    // What takes sequence space (that FIN, a probe's byte) is answered. A pure ACK where one is expected is
-                    // not: two records, after a close from both ends at once, would answer each other for ever. A SYN, and
-                    // an ACK that is somewhere else, are answered a limited number of times (the challenge ACK).
-                    let answer = if seg.has(SYN) || (seg.seg_len() == 0 && seg.seq != rcv) {
-                        self.tcp.challenge_limiter.allow(now)
-                    } else {
-                        seg.seg_len() > 0
+                        // What takes sequence space (that FIN, a probe's byte) is answered. A pure ACK where one is expected is
+                        // not: two records, after a close from both ends at once, would answer each other for ever. A SYN, and
+                        // an ACK that is somewhere else, are answered a limited number of times (the challenge ACK), under the
+                        // record's limit.
+                        let answer = if seg.has(SYN) || (seg.seg_len() == 0 && seg.seq != r.rcv_nxt)
+                        {
+                            r.replies.allow(now)
+                        } else {
+                            seg.seg_len() > 0
+                        };
+                        (r.tuple, r.snd_nxt, r.rcv_nxt, answer)
                     };
                     if answer {
                         self.tcp_send_raw(t.local, t.remote, t.lport, t.rport, snd, rcv, ACK, now);
@@ -1529,6 +1528,7 @@ impl Core {
                     snd_nxt: e.conn.snd_nxt(),
                     rcv_nxt: e.conn.rcv_nxt(),
                     until: now + nettcp::conn::TIME_WAIT,
+                    replies: e.conn.reply_limit(),
                 };
                 let announce = e.orphan_since.is_none();
                 // the ACK of the peer's FIN is still owed: send it now, the record answers any later retransmission

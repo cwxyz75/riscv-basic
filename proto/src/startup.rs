@@ -121,8 +121,6 @@ pub enum Role {
     Ready = 36,
     /// The channel `authd` serves (UV5a): one request, one reply, in text.
     ServiceAuth = 37,
-    /// The channel the shell tells `procd` about its programs on (UV6): both ends hold this role.
-    ServiceProc = 38,
     /// A connection to `procd`'s root, the shell's `/proc` (UV6).
     ProcDir = 39,
     /// The channel a terminal backend provider uses to attach, detach and hang up (UV7): `proto::console::term`.
@@ -171,6 +169,10 @@ pub enum Role {
     /// descriptions a C program passes to the program it starts (`fdbundle`). The shell and the launcher pass it on unread; the C library reads it to its end
     /// before `main`. Present only when the starter sent one.
     Descriptors = 64,
+    /// A process's own connection to the process server (SGN6, `proto::pid`): the server knows the process by it.
+    Process = 65,
+    /// A connection to the process server that is no process's: the launcher binds programs on it, `procd` reads through it.
+    ServicePid = 66,
 }
 
 /// The queues a driver's startup message can name an interrupt for: MSI-X's 2048 table entries less the configuration entry (hardware,
@@ -236,7 +238,6 @@ impl Role {
             Role::DevDir => 35,
             Role::Ready => 36,
             Role::ServiceAuth => 37,
-            Role::ServiceProc => 38,
             Role::ProcDir => 39,
             Role::ServiceTerm => 40,
             Role::ServiceSpawn => 41,
@@ -252,6 +253,8 @@ impl Role {
             Role::OwnJob => 59,
             Role::ServiceLaunchSecond => 60,
             Role::Descriptors => 64,
+            Role::Process => 65,
+            Role::ServicePid => 66,
             Role::DeviceIrqQueue(n) => DEVICE_IRQ_QUEUE_BASE + u32::from(n),
         }
     }
@@ -299,7 +302,6 @@ impl Role {
             35 => Role::DevDir,
             36 => Role::Ready,
             37 => Role::ServiceAuth,
-            38 => Role::ServiceProc,
             39 => Role::ProcDir,
             40 => Role::ServiceTerm,
             41 => Role::ServiceSpawn,
@@ -315,6 +317,8 @@ impl Role {
             59 => Role::OwnJob,
             60 => Role::ServiceLaunchSecond,
             64 => Role::Descriptors,
+            65 => Role::Process,
+            66 => Role::ServicePid,
             _ => return None,
         })
     }

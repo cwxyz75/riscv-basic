@@ -39,6 +39,8 @@ struct Fake {
     killed: Vec<u64>,
     /// `process_create` answers QUOTA
     quota: bool,
+    /// What `before_start` answers (SGN6).
+    refuse_start: i32,
 }
 
 const FAIL: i32 = -7;
@@ -213,6 +215,10 @@ impl Env for Fake {
         let n = self.handle("proc");
         self.procs.insert(n, procs);
         Ok(n)
+    }
+    fn before_start(&mut self, p: u64) -> i32 {
+        assert!(self.procs.contains_key(&p) && self.started.is_none() && self.sent.is_none());
+        self.refuse_start
     }
     fn process_kill(&mut self, p: u64) {
         self.killed.push(p);
@@ -928,6 +934,19 @@ fn a_failure_of_any_call_ends_both_loaders_alike_with_nothing_left() {
             );
         }
     }
+}
+
+/// SGN6: a program that cannot be bound to the process server is not started, and nothing of it is left.
+#[test]
+fn a_refused_start_gate_starts_nothing_and_leaves_nothing() {
+    let img = exec_image(22, 0x800, 0x100, 0);
+    let mut env = Fake::new();
+    env.refuse_start = -13;
+    let hs = with_handles(&mut env);
+    let r = spawn_sync(&mut env, &img[..], STARTUP, &hs, 7);
+    assert_eq!(r, Err(SpawnError::Sys(-13)));
+    assert!(env.started.is_none() && env.sent.is_none());
+    assert!(env.is_clean());
 }
 
 #[test]

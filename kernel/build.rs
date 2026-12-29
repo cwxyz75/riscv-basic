@@ -99,6 +99,7 @@ fn main() {
         "sqlite3",
         "gzip",
         "sessiond",
+        "pidd",
         "procd",
         "ps",
         "free",

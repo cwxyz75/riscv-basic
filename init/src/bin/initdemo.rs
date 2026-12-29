@@ -338,6 +338,7 @@ fn run_program(
         &[in_r, out_w],
         txid,
         0,
+        0,
     );
     sys::handle_close(in_w); // an empty stdin: end of stream at once
     let (proc, job) = match proc {
@@ -744,13 +745,25 @@ fn read_session_lines(sock: u64, mut each: impl FnMut(&str) -> bool) {
 /// non-interactive mode), and print what came back, line by line, to the serial line. Then a session whose shell runs a
 /// program forever, ended by closing the session: its job must be empty afterwards.
 /// The authority `init` alone has, for the test aids that build sessions themselves.
-fn own_powers() -> Option<Powers> {
+fn own_powers(image_vmo: u64, entries: &[proto::bootimg::Entry]) -> Option<Powers> {
     let job = rt::roots::job();
     let res = rt::roots::resource();
-    (job.status == 0 && res.status == 0).then_some(Powers {
+    if job.status != 0 || res.status != 0 {
+        return None;
+    }
+    // (the sessions' shells are processes of the process server, as `init` makes them)
+    let e = entries.iter().find(|e| e.name == b"bin/pidd")?;
+    let bin = rt::spawn::ImageRef {
+        vmo: image_vmo,
+        offset: u64::from(e.offset),
+        len: u64::from(e.size),
+    };
+    let (_, pidd) = rt::pid::start_server(bin, job.a1 as u64).ok()?;
+    Some(Powers {
         root_job: job.a1 as u64,
         resource: res.a1 as u64,
         memd_attach: None,
+        pidd,
     })
 }
 
@@ -765,7 +778,7 @@ fn sessions_test(
         let _ = io::write_all(serial, s.as_bytes());
     };
     let profiles = load_profiles(img, entries);
-    let Some(powers) = own_powers() else {
+    let Some(powers) = own_powers(image_vmo, entries) else {
         return 19;
     };
     say("sessions ready\r\n");
@@ -983,7 +996,7 @@ fn detach_test(serial: u64, image_vmo: u64, img: &[u8], entries: &[proto::bootim
         let _ = io::write_all(serial, alloc::format!("detach| {s}\r\n").as_bytes());
     };
     let profiles = load_profiles(img, entries);
-    let Some(powers) = own_powers() else {
+    let Some(powers) = own_powers(image_vmo, entries) else {
         return 19;
     };
     let Some(who) = profiles.iter().find(|l| l.profile.name == "alice") else {

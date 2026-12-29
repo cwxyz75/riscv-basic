@@ -936,6 +936,41 @@ pub fn fork_child() {
     }
 }
 
+/// In a `fork` child (SGN6): the `/proc` mount is the parent's connection, on which the process server knows `self` as the parent. The child gets
+/// one of its own, tagged with its PID; where that cannot be made it has no `/proc` (never the parent's `self`).
+pub fn retag_proc(pid: u32) {
+    if crate::pids::conn() == 0 {
+        return;
+    }
+    let mut t = TABLE.lock();
+    let Some(i) = t
+        .mounts
+        .iter()
+        .position(|(at, _)| at.len() == 1 && at[0] == b"proc")
+    else {
+        return;
+    };
+    let old = t.mounts[i].1;
+    let own = dir_view(old)
+        .clone_conn_bare(rights::READ | rights::ENUMERATE)
+        .ok()
+        .map(|c| c.ch)
+        .filter(|&h| {
+            let sent = rt::pid::tag(h, pid) == 0;
+            if !sent {
+                rt::sys::handle_close(h);
+            }
+            sent
+        });
+    match own {
+        Some(h) => t.mounts[i].1 = h,
+        None => {
+            t.mounts.remove(i);
+        }
+    }
+    rt::sys::handle_close(old);
+}
+
 /// A view of a directory's connection for one call: `Fs` keeps no state a call needs but the connection, so views of one connection need no scheme of
 /// request ids (the kernel gives each call its own reply, CALL2).
 pub(crate) fn dir_view(h: u64) -> Fs {
