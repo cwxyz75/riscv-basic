@@ -429,8 +429,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - name: LGS1's job ledger model, under loom and shuttle, ODV4's fence look and store under loom, and their negative controls
+      - name: LGS1's job ledger model, under loom and shuttle, and its negative controls
         run: make os-models-ledger
+
+  # The second part of the ledger's job (TESTING.md, "Budgets").
+  models-ledger-2:
+    name: models (ledger, 2)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: The ledger's shuttle controls, the job walk, ODV3's claims, ODV4's fence look and store under loom, and their negative controls
+        run: make os-models-ledger-2
 
   # LGS2's machine state (OD341): the commit counter, the heap's account and the swap maps against their references and under loom and shuttle,
   # with their negative controls (apart from `models (ledger)`, whose 10 minutes could not hold both sets of rebuilds).

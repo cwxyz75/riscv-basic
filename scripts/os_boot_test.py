@@ -1299,10 +1299,7 @@ SHARD_F_TESTS = [
     "launcher_gives_each_program_its_own_account_on_memfsd", "rt_ring_carries_records_over_futex_and_port_doorbells", "a_thread_killed_before_it_ran_runs_no_user_code",
     "a_write_larger_than_one_grant_is_written_whole",
     "unrelated_families_do_not_contend",
-    "a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in_part",
-    # (the red ipc-kernel epic gate, runs 51874585350 and 51879287360: smoke d was cut at its 10 minutes, 360 s into its boot, with the last test about to end: 200 of its guest seconds on the CI runner,
-    # 49 of them this test; smoke f had 106)
-    "memfsd_tmp_is_sized_from_the_ram_of_the_machine"] + MOVED_FROM_B["f"]
+    "a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in_part"] + MOVED_FROM_B["f"]
 
 # Shard g (the sockets epic's gate, 2026-12-27, runs 52096017343 to 52105621746: `kernel (smoke a)` was cut at its 10 minutes in one of the last three runs and took 9 m 8 s to 9 m 22 s in the others,
 # 3.6 to 4.3 minutes of build and 303 to 308 s of guest time, 330 s of boot): 48 of the heavier tests of what was left of shard a, 75 of its 199 s on a developer's machine (seven of them swap tests that need no machine before them), and the two that need the fetched
@@ -1336,6 +1333,8 @@ SHARD_G_TESTS = [
 # on its first boot: it asks for a handle in a slot above 65,536 and found one below, in a table that had not been through `process_clone_handles_takes_windows_in_slices` first).
 # The same list is in `init/src/bin/suite.rs`.
 SHARD_H_TESTS = [
+    # (from shard f: smoke f took 561 of its 600 s on the sockets epic's gate, run 52423673952, this test 83 s of its 134 s of guest time; smoke h took 285 s)
+    "memfsd_tmp_is_sized_from_the_ram_of_the_machine",
     "launcher_gives_each_program_its_own_account_on_fsd", "a_store_through_a_shared_mapping_reaches_the_disk",
     "memfsd_survives_memory_pressure_from_quota_legal_clients", "fsd_a_full_volume_is_no_space_and_the_space_comes_back",
     "a_c_program_uses_eventfd_timerfd_and_signalfd", "mappings_per_process_are_bounded", "process_clone_handles_takes_windows_in_slices",
