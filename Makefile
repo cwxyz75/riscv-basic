@@ -1123,12 +1123,12 @@ os-ktest-loader-neg: os-user
 	OS_SHARD=k OS_SMP=1 python3 scripts/os_boot_test.py --neg $(OS_LOADER_IRQ_ELF) the_frame_ledger_is_exact_while_the_boot_loader_builds_a_program
 
 # FA13 (D20): the out-of-memory test of `netd` with a heap that refuses every allocation (`fault-alloc-refuse-every`) passes; the same test against a
-# `netd` whose reservations abort on a refusal fails. Two boots of the one test. A soak target (owner, 2026-12-29, OD471).
+# `netd` whose reservations abort on a refusal must report FAIL. Two boots of the one test. A soak target (owner, 2026-12-29, OD471).
 # The last line puts the ordinary user programs back: a soak job runs several targets in one `make`, which builds `os-user` once.
 .PHONY: os-netd-oom-neg
 os-netd-oom-neg: os-user
 	scripts/netd_oom_boot.sh fault-alloc-refuse-every
-	scripts/neg_control.sh "netd_out_of_memory_refuses_and_lives passed against a netd that aborts on a refused reservation" scripts/netd_oom_boot.sh fault-alloc-refuse-every,fault-netd-abort-on-refusal
+	scripts/netd_oom_boot.sh fault-alloc-refuse-every,fault-netd-abort-on-refusal --must-fail
 	scripts/user_cargo.sh build
 
 # The exhaustion boot (T255, OD216): a machine of 128 MiB at two harts, the kernel's own tests and then the one suite test that fills the machine's
