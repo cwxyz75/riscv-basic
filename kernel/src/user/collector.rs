@@ -386,18 +386,22 @@ fn unit_answer(
     None
 }
 
+/// The threads an answer of the collector's names, woken: the vector's, then the chain's. Interrupts off.
+fn wake_collected(shared: &kcore::object::Shared<ipc::KObj>, ans: &mut kcore::observe::Answer) {
+    crate::heap::nofail(|| {
+        ans.threads().slices().for_each(thread::wake_many);
+        ans.drain_wakes(shared.recs(), &mut |t| thread::wake_many(&[t]));
+    });
+}
+
 /// The wakes a unit's answer collected, made with the collector's lock let go (no object lock held), and the answer given back for the next unit.
+/// Interrupts off, since before the answer collected: it may own wakes on its chain.
 fn deliver(
     shared: &kcore::object::Shared<ipc::KObj>,
     mut ans: kcore::fbox::FBox<kcore::observe::Answer>,
 ) {
     if !ans.is_empty() {
-        crate::heap::nofail(|| {
-            ans.threads().slices().for_each(thread::wake_many);
-            if ans.owed() {
-                shared.take_owed(&mut |t| thread::wake_many(&[t]));
-            }
-        });
+        wake_collected(shared, &mut ans);
         debug_assert!(
             !ans.needs_full_after(),
             "a destruction left bindings or references for the full path"
@@ -419,50 +423,63 @@ fn run_unit(role: Role) -> ksys::Unit {
     else {
         return ksys::Unit::Idle;
     };
-    let Some(mut ans) = unit_answer(shared, role) else {
+    let Some(ans) = unit_answer(shared, role) else {
         // (no memory for the unit's answer: a creating call that waits for a pass is answered, NO_MEMORY being true, as for a pass that ends unfinished, T177 (done in
         // `unit_answer`, under the collector's lock); the collector thread sleeps a while before it tries again)
 
         return ksys::Unit::Idle;
     };
-    let (unit, ans) = {
-        let mut g = COLLECTOR.lock();
-        // (P11: the collector thread alone sets its own priority, and only when it changes; a helper never does: it would set its caller's)
-        let level = crate::ledger::PRESSURE.level();
-        g.col.boost.apply(role, shared, level, &mut |lift| {
-            if lift {
-                LIFTS.fetch_add(1, Ordering::Relaxed);
-            }
-            LIFTED.store(lift, Ordering::SeqCst);
-            apply_priority();
-        });
-        let reach = kcore::object::Reach {
-            shared,
-            timers,
-            ledger: Some(kmem::ledger()),
-            bracket: Some(credit_bracket),
-        };
-        // (ORG1: the thread's own list: what a pass's freeing left owed is paid by the thread that began it, after the lock)
-        let mut dying = thread::dying_get();
-        let unit = {
-            let mut cx = kcore::object::Cx {
-                reach: &reach,
-                dying: &mut dying,
-                ans: &mut ans,
-            };
-            ksys::collect::unit(&mut g.col, &mut cx, procs, None, role, SLICE_BUDGET)
-        };
-        // (P11: the start of the next unit would lower a lift this unit served, but the thread may sleep before it: lower it now, in the same hold)
-        let level = crate::ledger::PRESSURE.level();
-        g.col.boost.apply(role, shared, level, &mut |lift| {
-            LIFTED.store(lift, Ordering::SeqCst);
-            apply_priority();
-        });
-        thread::dying_put(dying);
-        (unit, ans)
+    // (one section from the unit to its wakes: an answer with wakes on its chain owns them, so nothing may preempt it between the match and the delivery)
+    crate::irq::off(|| {
+        let (unit, ans) = collect_unit(shared, timers, procs, role, ans);
+        deliver(shared, ans);
+        unit
+    })
+}
+
+/// [`run_unit`]'s hold of the collector's lock. A frame of its own (KT13).
+#[inline(never)]
+fn collect_unit(
+    shared: &kcore::object::Shared<ipc::KObj>,
+    timers: &kcore::timer::TimerSet,
+    procs: &ksys::ProcShared,
+    role: Role,
+    mut ans: kcore::fbox::FBox<kcore::observe::Answer>,
+) -> (ksys::Unit, kcore::fbox::FBox<kcore::observe::Answer>) {
+    let mut g = COLLECTOR.lock();
+    // (P11: the collector thread alone sets its own priority, and only when it changes; a helper never does: it would set its caller's)
+    let level = crate::ledger::PRESSURE.level();
+    g.col.boost.apply(role, shared, level, &mut |lift| {
+        if lift {
+            LIFTS.fetch_add(1, Ordering::Relaxed);
+        }
+        LIFTED.store(lift, Ordering::SeqCst);
+        apply_priority();
+    });
+    let reach = kcore::object::Reach {
+        shared,
+        timers,
+        ledger: Some(kmem::ledger()),
+        bracket: Some(credit_bracket),
     };
-    deliver(shared, ans);
-    unit
+    // (ORG1: the thread's own list: what a pass's freeing left owed is paid by the thread that began it, after the lock)
+    let mut dying = thread::dying_get();
+    let unit = {
+        let mut cx = kcore::object::Cx {
+            reach: &reach,
+            dying: &mut dying,
+            ans: &mut ans,
+        };
+        ksys::collect::unit(&mut g.col, &mut cx, procs, None, role, SLICE_BUDGET)
+    };
+    // (P11: the start of the next unit would lower a lift this unit served, but the thread may sleep before it: lower it now, in the same hold)
+    let level = crate::ledger::PRESSURE.level();
+    g.col.boost.apply(role, shared, level, &mut |lift| {
+        LIFTED.store(lift, Ordering::SeqCst);
+        apply_priority();
+    });
+    thread::dying_put(dying);
+    (unit, ans)
 }
 
 /// The step of the sweep's roots that reads the kernel's own handle table (ORG4, U1: `COLLECTOR`, then the table's own `HT`, in the order; no `OBJ0`): done only
@@ -510,16 +527,24 @@ fn sync_pressure() -> bool {
     if ans.fit(shared).is_err() {
         return false;
     }
-    {
-        let mut v = kcore::observe::View::new(shared, timers, &mut ans);
-        ipc::sync_pressure_view(&mut v, &mut kmem::lazy_jobs(), level);
-    }
-    cell.set_shown(level);
-    let ask = shared.on_pressure(level);
-    if ask.wake || ask.lift {
-        PRESSURE_ASKS.fetch_add(1, Ordering::Relaxed);
-    }
-    deliver(shared, ans);
+    // (one section from the walk to its wakes, as `run_unit`'s)
+    crate::irq::off(|| {
+        {
+            let mut v = kcore::observe::View::new(shared, timers, &mut ans);
+            ipc::sync_pressure_view(&mut v, &mut kmem::lazy_jobs(), level, &mut |a| {
+                if !a.is_empty() {
+                    wake_collected(shared, a);
+                    a.clear_threads();
+                }
+            });
+        }
+        cell.set_shown(level);
+        let ask = shared.on_pressure(level);
+        if ask.wake || ask.lift {
+            PRESSURE_ASKS.fetch_add(1, Ordering::Relaxed);
+        }
+        deliver(shared, ans);
+    });
     true
 }
 
