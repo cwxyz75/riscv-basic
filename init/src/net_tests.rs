@@ -1602,6 +1602,28 @@ pub fn net_a_restart_refused_for_memory_leaves_netsup_running() -> Outcome {
             Ok(())
         };
         ensure_eq!(stack(&f)?, (true, false, false), "up to begin with");
+        // (live domains, `debug_stat` 159, and the driver job's I/O-mapped pages and vectors: what a claim left behind would move. The driver
+        // maps its pools some time after it is started, and a destroyed domain's vectors are credited in the background.)
+        let devices = |f: &Full| -> Result<(u64, u64, u64), Detail> {
+            let d = sup_device(f).ok_or_else(|| msg_at(line!()))?;
+            Ok((sys::debug_stat(159), d.io_pages, d.vectors))
+        };
+        let settled = |f: &Full, want: (u64, u64)| -> Result<(u64, u64, u64), Detail> {
+            let until = t(5000);
+            loop {
+                let d = devices(f)?;
+                if (d.1, d.2) == want || sys::clock_get() >= until {
+                    return Ok(d);
+                }
+                nap(10)?;
+            }
+        };
+        let before = settled(&f, (130, 3))?;
+        ensure_eq!(
+            (before.1, before.2),
+            (130, 3),
+            "the driver has mapped its pools"
+        );
         pages(0)?;
         ensure_eq!(restart(&f)?, 0, "the stack is ended");
         let until = t(15_000);
@@ -1620,8 +1642,14 @@ pub fn net_a_restart_refused_for_memory_leaves_netsup_running() -> Outcome {
         pages(u64::MAX)?;
         nap(1000)?;
         ensure_eq!(stack(&f)?, (false, true, false), "no retry of its own");
+        ensure_eq!(
+            settled(&f, (0, 0))?,
+            (before.0 - 1, 0, 0),
+            "the refused claim leaves no domain, mapping or vector"
+        );
         ensure_eq!(restart(&f)?, 0, "the restart asked for");
         ensure_eq!(stack(&f)?, (true, false, false), "the stack is back");
+        ensure_eq!(settled(&f, (130, 3))?, before, "one claim again, as before");
         let mut cfg = f.connect(b"net-config")?;
         configure_static(&mut cfg)?;
         let net = f.connect(b"net")?;

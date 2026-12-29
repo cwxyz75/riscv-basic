@@ -41935,11 +41935,37 @@ fn cap_kernel_bytes(j: u64, more: u64) -> Outcome {
     Ok(())
 }
 
+/// What a job holds: its objects, kernel bytes and pages.
+fn job_holds(j: u64) -> Result<[u64; 3], Detail> {
+    Ok([
+        job_use(j, R::Objects)?.0,
+        job_use(j, R::KernelBytes)?.0,
+        job_use(j, R::Pages)?.0,
+    ])
+}
+
+/// The job holds `want` again (`job_holds`), waited for briefly: what a destroyed object held is credited in the background.
+fn job_holds_again(j: u64, want: [u64; 3], whose: &str) -> Outcome {
+    let until = sys::clock_get() + 5000;
+    loop {
+        let got = job_holds(j)?;
+        if got == want {
+            return Ok(());
+        }
+        ensure!(
+            sys::clock_get() < until,
+            "{whose} job holds {got:?} (objects, kernel bytes, pages), held {want:?} before"
+        );
+        nap(5)?;
+    }
+}
+
 /// The claim `req` on `conn`, with a new driver job: `Ok(true)` if it was made (and everything of it closed again here), `Ok(false)` if it was
-/// refused for memory. Any other answer, or a connection closed, fails.
+/// refused for memory, leaving the driver's job holding what it did before. Any other answer, or a connection closed, fails.
 fn try_a_claim(conn: u64, txid: u32, req: &[u8]) -> Result<bool, Detail> {
     use proto::devmgr::Status as D;
     let (job, send) = driver_job()?;
+    let empty = job_holds(job)?;
     let r = claim_exchange(conn, txid, req, Some(send));
     let made = match r {
         Ok((D::Ok, _, hs)) => {
@@ -41948,7 +41974,9 @@ fn try_a_claim(conn: u64, txid: u32, req: &[u8]) -> Result<bool, Detail> {
             }
             Ok(true)
         }
-        Ok((D::NoMemory, _, _)) => Ok(false),
+        Ok((D::NoMemory, _, _)) => {
+            job_holds_again(job, empty, "a refused claim: the driver's").map(|()| false)
+        }
         Ok((s, _, _)) => {
             println!("devmgr: a claim answered {s:?} at txid {txid}");
             Err(msg_at(line!()))
@@ -41960,8 +41988,9 @@ fn try_a_claim(conn: u64, txid: u32, req: &[u8]) -> Result<bool, Detail> {
 }
 
 /// `devmgr`'s claim path with no memory: at every amount of kernel memory short of what a claim takes, the claim is answered NO_MEMORY, the
-/// connection stays, and nothing of the claim is left (the next one is not BUSY); then it is made. The same for a re-claim, which may be asked
-/// again after any refusal. And with the manager's heap full.
+/// connection stays, and nothing of the claim is left (the next one is not BUSY, and the manager's job and the driver's hold what they did
+/// before: the cap follows what the manager holds, so a leak would not show in the refusals); then it is made. The same for a re-claim, which
+/// may be asked again after any refusal. And with the manager's heap full.
 fn devmgr_claim_out_of_memory() -> Outcome {
     use proto::devmgr as dm;
     let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
@@ -41971,7 +42000,20 @@ fn devmgr_claim_out_of_memory() -> Outcome {
     // (the boot with no PCI functions has nothing to claim)
     let has_pci = !pci_list(conn, 3)?.iter().all(|e| e.rid == 0);
     if has_pci {
-        let sweep = |conn: u64, what: &str, req: &[u8], txid: u32| -> Outcome {
+        // A connection to the manager, and what the manager's job holds with it and no claim: `warm` is claimed and dropped first, so that what
+        // the manager keeps once it has made such a claim (its heap, its handle table) is in the figure.
+        let settled_conn =
+            |warm: &[u8], warm_txid: u32, txid: u32| -> Result<(u64, [u64; 3]), Detail> {
+                let first = devmgr_connect(ch, txid)?;
+                ensure!(try_a_claim(first, warm_txid, warm)?, "the claim to warm up");
+                sys::handle_close(first);
+                let conn = devmgr_connect(ch, txid + 1)?;
+                for r in [R::Objects, R::KernelBytes, R::Pages] {
+                    usage_quiet(mj, r, 5000)?;
+                }
+                Ok((conn, job_holds(mj)?))
+            };
+        let sweep = |conn: u64, base: [u64; 3], what: &str, req: &[u8], txid: u32| -> Outcome {
             let mut refusals = 0u32;
             loop {
                 ensure!(refusals < 4096, "{what}: never made");
@@ -41979,6 +42021,7 @@ fn devmgr_claim_out_of_memory() -> Outcome {
                 if try_a_claim(conn, txid, req)? {
                     break;
                 }
+                job_holds_again(mj, base, "a refused claim: the manager's")?;
                 refusals += 1;
             }
             uncap_pages(mj)?;
@@ -41986,11 +42029,16 @@ fn devmgr_claim_out_of_memory() -> Outcome {
             println!("devmgr: {what} refused {refusals} times, then made");
             Ok(())
         };
-        sweep(conn, "a claim", &rng, 2)?;
+        sys::handle_close(conn);
+        let (conn, base) = settled_conn(&rng, 2, 20)?;
+        sweep(conn, base, "a claim", &rng, 2)?;
         // (the claim is the connection's until it goes)
         sys::handle_close(conn);
-        let conn = devmgr_connect(ch, 4)?;
+        let net_warm = dm::encode_claim_net(31, 0).map_err(|_| msg_at(line!()))?;
+        // (`base`: with no claim, which is how a refused re-claim leaves the manager)
+        let (conn, base) = settled_conn(&net_warm, 31, 30)?;
         let (job, send) = driver_job()?;
+        let empty = job_holds(job)?;
         let again = ok(sys::handle_duplicate(job, Rights::SAME.0), "dup the job")?.a1 as u64;
         let net = dm::encode_claim_net(5, 0).map_err(|_| msg_at(line!()))?;
         let (s, _, hs) = claim_exchange(conn, 5, &net, Some(send))?;
@@ -42013,6 +42061,8 @@ fn devmgr_claim_out_of_memory() -> Outcome {
                 break;
             }
             ensure_eq!(s, dm::Status::NoMemory, "a re-claim refused for memory");
+            job_holds_again(mj, base, "a refused re-claim: the manager's")?;
+            job_holds_again(job, empty, "a refused re-claim: the driver's")?;
             refusals += 1;
         }
         uncap_pages(mj)?;

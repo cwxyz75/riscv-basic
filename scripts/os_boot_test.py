@@ -248,11 +248,29 @@ PCI_BLK_DEV = "00:05.0"
 # `## devmgr: pci <bb:dd.f> <vendor>:<device> class=<cccccc> <claimable | not-claimable <why> | refused <why>>`, then
 # `## devmgr: pci functions=<n>` (one enumeration), and `## devmgr: pci <bb:dd.f> reset failed <what>` (a reset that did not complete)
 # or `teardown failed <what>` (a domain that could not be destroyed), or `claim failed <what>` (a claim refused or undone: allowed only for
-# a function PCI_DEVICES says is not claimable, which the suite's refusal checks ask for).
+# a function PCI_DEVICES says is not claimable, which the suite's refusal checks ask for, and for the refusals for room NO_ROOM_CLAIMS names).
 # A process's `##` line reaches the console as `user: ##...` (the kernel's prefix, so that no program can forge a kernel line).
 DEVMGR_PCI = re.compile(r"^user: ## devmgr: pci (?:([0-9a-f]{2}:[0-9a-f]{2}\.[0-7]) (?:([0-9a-f]{4}:[0-9a-f]{4}) class=([0-9a-f]{6}) "
                         r"(claimable|not-claimable|refused)(?: (.+))?|(reset|teardown|claim) failed (.+))|functions=(\d+))$")
 LAST_DEVMGR_PCI = []
+# The index in LAST_DEVMGR_PCI of each line -> the test it was printed in (the first `##TEST` line after it); a line after the last has none.
+LAST_DEVMGR_TEST = {}
+NET_PCI_IDS = "1af4:1041"
+RNG_PCI_IDS = "1af4:1044"
+# The claims that a test makes `devmgr` refuse for room, on purpose: test -> (the functions, the lines' ends, the most lines or None). A
+# line outside its own test, of another function, or that failed for another reason (no ` (no room)`) is a failure.
+# FA9: the first leaves `netsup`'s job no page, so the network function's re-claim cannot make its domain: at most one line for each of the
+# re-claims it can reach (at the driver's own exit, at the stack's restart, and at the restart the test asks for with still no room).
+# FA8: the second caps `devmgr`'s own job's kernel bytes 256 bytes higher at a time until a claim of the entropy function and a re-claim
+# of the network function are made, so what is refused is what `devmgr` makes for itself (how many steps that is follows the kernel's
+# object sizes: no count), and the test fails unless both are made in the end. Its last step fills `devmgr`'s heap, where the claim's own
+# lists may be what is refused (`NoMemory`). A step charged to the driver's job (the domain, DMA, vectors) is not listed: it can be refused
+# only if `devmgr`'s handle table has to grow during a sweep, which it does not; such a line is for someone to look at.
+NO_ROOM_CLAIMS = {
+    "net_a_restart_refused_for_memory_leaves_netsup_running": ({NET_PCI_IDS}, {"Domain (no room)"}, 3),
+    "request_daemons_out_of_memory_refuse_and_live": ({RNG_PCI_IDS, NET_PCI_IDS}, {
+        "the BAR VMO (no room)", "the claimant's domain handle (no room)", "an interrupt handle (no room)", "NoMemory (no room)"}, None),
+}
 
 
 def fault_disks_on():
@@ -318,10 +336,12 @@ def devmgr_pci_problems():
     found, current = [], []
     want = {PCI_HOST_BRIDGE[0]: PCI_HOST_BRIDGE[1]}
     claimable = set()
+    ids_of, no_room = {}, {}
     if os.environ.get("OS_PCI_TEST") != "0":
         want.update({f"00:{slot:02x}.0": ids for slot, _, ids, _, _ in pci_devices()})
         claimable = {f"00:{slot:02x}.0" for slot, _, _, _, c in pci_devices() if c}
-    for m in LAST_DEVMGR_PCI:
+        ids_of = {f"00:{slot:02x}.0": ids for slot, _, ids, _, _ in pci_devices()}
+    for i, m in enumerate(LAST_DEVMGR_PCI):
         if m[7] is not None:  # an enumeration's last line
             got = {bdf: ids for bdf, ids, _, _, _ in current}
             if got != want or len(current) != int(m[7]):
@@ -336,6 +356,12 @@ def devmgr_pci_problems():
                     found.append(f"devmgr: {bdf} {ids} is {verdict} {why or ''}: a function without MSI-X is not claimable")
             current = []
         elif m[5] == "claim":
+            test = LAST_DEVMGR_TEST.get(i)
+            functions, ends, most = NO_ROOM_CLAIMS.get(test, ((), (), None))
+            if ids_of.get(m[0]) in functions and m[6] in ends:
+                no_room[test] = no_room.get(test, 0) + 1
+                if most is None or no_room[test] <= most:
+                    continue
             if m[0] in claimable:
                 found.append(f"devmgr: a claim of {m[0]} failed: {m[6]}")
         elif m[5] is not None:
@@ -2073,7 +2099,9 @@ def parse(lines):
     LAST_IOMMU_FAULTS.clear()
     LAST_IOMMU_FENCES.clear()
     LAST_DEVMGR_PCI.clear()
+    LAST_DEVMGR_TEST.clear()
     LAST_HOSTSTALLS.clear()
+    untested = 0  # (the first of LAST_DEVMGR_PCI that no `##TEST` line has followed)
     for line in lines:
         if line.startswith("##FF "):
             LAST_FF.append(line)
@@ -2087,6 +2115,8 @@ def parse(lines):
             boot = m.groups()
         elif m := TEST.match(line):
             tests.append((m[1], m[2] == "PASS", m[3] or ""))
+            LAST_DEVMGR_TEST.update({i: m[1] for i in range(untested, len(LAST_DEVMGR_PCI))})
+            untested = len(LAST_DEVMGR_PCI)
         elif m := DONE.match(line):
             done = (int(m[1]), int(m[2]))
         elif m := BENCH.match(line):
@@ -2360,6 +2390,24 @@ def selftest_k() -> int:
         marker_fast = marker_problems("", True)
     finally:
         KFAST = saved_kfast
+    # (devmgr's claim lines: only the refusals for room that NO_ROOM_CLAIMS names are allowed, each in its own test)
+    def claim_lines(function, what, test, n=1):
+        parse([f"user: ## devmgr: pci {function} claim failed {what}"] * n + [f"##TEST {test} PASS"])
+        return [f for f in devmgr_pci_problems() if "a claim of" in f]
+    at = {ids: f"00:{slot:02x}.0" for slot, _, ids, _, _ in pci_devices()} if os.environ.get("OS_PCI_TEST") != "0" else {}
+    net, rng = at.get(NET_PCI_IDS), at.get(RNG_PCI_IDS)
+    netsup, daemons = NO_ROOM_CLAIMS
+    claims = {} if net is None or rng is None else {
+        "the provoked re-claim refusals are allowed": not claim_lines(net, "Domain (no room)", netsup, 3),
+        "one more than they can be is reported": len(claim_lines(net, "Domain (no room)", netsup, 4)) == 1,
+        "the sweeps' refusals are allowed": not claim_lines(net, "the BAR VMO (no room)", daemons, 40)
+                                            and not claim_lines(rng, "the BAR VMO (no room)", daemons, 40),
+        "a domain refused for another reason is reported": bool(claim_lines(net, "Domain", netsup)),
+        "a BAR VMO refused for another reason is reported": bool(claim_lines(rng, "the BAR VMO", daemons)),
+        "another step refused for room is reported": bool(claim_lines(rng, "Domain (no room)", daemons)),
+        "another function's refusal is reported": bool(claim_lines(rng, "Domain (no room)", netsup)),
+        "a refusal for room in another test is reported": bool(claim_lines(net, "the BAR VMO (no room)", "net_children_restart")),
+    }
     results_marker = {
         "a boot that runs the fault-disk test asks for its marker": (not fd) or any("fault-disk" in f for f in marker_whole),
         "a kfast boot does not ask for the marker of a slow test": ("blk_reports_read_only_io_errors_and_timeouts" not in SLOW_TESTS
@@ -2448,6 +2496,7 @@ def selftest_k() -> int:
     finally:
         SLICE = saved
     results.update(results_marker)
+    results.update(claims)
     for what, good in results.items():
         print(("ok: " if good else "FAIL: ") + what)
     return 0 if all(results.values()) else 1
