@@ -205,6 +205,7 @@ fn build_c_tests(dir: &str) -> Option<PathBuf> {
             Path::new(dir).join("../libc/tests/c/iobench.c"),
             Path::new(dir).join("../libc/tests/c/eintr.c"),
             Path::new(dir).join("../libc/tests/c/sigrestart.c"),
+            Path::new(dir).join("../libc/tests/c/faults.c"),
         ],
         &["-Wall".to_string()],
     )

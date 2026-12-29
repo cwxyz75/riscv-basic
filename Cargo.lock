@@ -752,6 +752,7 @@ dependencies = [
  "proto",
  "resolve",
  "rt",
+ "sigframe",
  "sockshim",
  "unixshim",
  "waitcore",
@@ -1044,6 +1045,10 @@ dependencies = [
  "smallvec",
  "tracing",
 ]
+
+[[package]]
+name = "sigframe"
+version = "0.1.0"
 
 [[package]]
 name = "smallvec"

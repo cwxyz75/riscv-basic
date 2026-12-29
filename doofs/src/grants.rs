@@ -887,7 +887,7 @@ impl Grants {
 
     /// Write back the taken-back records of `node` whose window meets `first..first + count`, before a grant is made there: a record's writeback writes the whole of its window, and the pages of
     /// the new grant would be dirty in it beyond its (smaller) promise. **Its bound:** a grant is at most 256 pages, so it meets at most five records of 64 (and a few of smaller ones), and each is one
-    /// transaction: up to about five transactions are made before the request is answered. It is done for correctness, not for room, and only for the file the request is for.
+    /// transaction: up to about five transactions are made before the request is answered (`grant` calls it again after each promise, since making room may take a record back; a record is written once). It is done for correctness, not for room, and only for the file the request is for.
     #[allow(clippy::too_many_arguments)]
     fn settle<P: Pages, D: Device>(
         &mut self,
@@ -1056,9 +1056,7 @@ impl Grants {
         self.call += 1;
         // (a taken-back record of the file whose window the grant meets is written first)
         if let Err(st) = self.settle(p, cache, fs, wall, node, first, want) {
-            self.stats.refused_space += 1;
-            p.fail_grant(node, first, asked.min(MAX_GRANT_PAGES), st);
-            return Answer::Refused(st);
+            return self.refuse_for_settle(p, node, first, asked, st);
         }
         let mut committed = false;
         let mut heavy_failed = false;
@@ -1092,6 +1090,13 @@ impl Grants {
                     &mut heavy_failed,
                 )
             };
+            // (`promise` may have taken back one of this file's own records with a dirty page (`own_spare`: a fault, a `MakeRoom`): it is written before any grant is made over its window, as at the start (B1))
+            if let Err(st) = self.settle(p, cache, fs, wall, node, first, want) {
+                for r in r.into_iter().chain(made.into_iter().map(|m| m.2)) {
+                    let _ = fs.release_promise(r);
+                }
+                return self.refuse_for_settle(p, node, first, asked, st);
+            }
             // (making room may have written or dropped a record that was counted. One ahead: the gap is longer, and one promise for it costs less than two. One behind: the pieces after it stand beyond a hole, so all are given
             // back. Records only go here, so this ends)
             let behind = self.covered_to(node, first, &made, at) < at;
@@ -1232,6 +1237,20 @@ impl Grants {
         });
         self.touch(node);
         Answer::Granted(granted)
+    }
+
+    /// A record the grant's window meets could not be written (`settle`).
+    fn refuse_for_settle<P: Pages>(
+        &mut self,
+        p: &mut P,
+        node: NodeId,
+        first: u64,
+        asked: u64,
+        st: i32,
+    ) -> Answer {
+        self.stats.refused_space += 1;
+        p.fail_grant(node, first, asked.min(MAX_GRANT_PAGES), st);
+        Answer::Refused(st)
     }
 
     fn refuse_for_memory<P: Pages>(
@@ -1468,8 +1487,8 @@ impl Grants {
         let asked = (in_page + length).div_ceil(PAGE).clamp(1, MAX_GRANT_PAGES);
         let limit = self.budget.saturating_mul(2);
         self.keep = Some(r.node);
-        // (the file's own spares only when no writeback it waits for is left to make room: a fault served just before it keeps its page)
-        self.own_spare = !left;
+        // (the file's own spares only when no writeback it waits for is left to make room, or the pass has nothing more to try: a fault served just before it keeps its page)
+        self.own_spare = !left || idle;
         if self.total >= limit {
             self.take_spares(p, fs, |g, _| g.total < limit);
         }
@@ -1487,15 +1506,17 @@ impl Grants {
                 Answer::Granted(n) => Some(Ok((n * PAGE).saturating_sub(in_page).min(length))),
                 // (refused for space while records it named are still to be written: what they free is waited for, the pass is running; at its end the refusal stands)
                 Answer::Refused(st) if st == status::NO_SPACE && left && !idle => None,
+                // (at its end with such a record still there, the writeback's error says why: `settle` answers NO_SPACE for a device that failed)
+                Answer::Refused(st) if st == status::NO_SPACE && left => Some(Err(self.failure())),
                 // (the room is short of what a busy file holds, which an idle-only revoke does not take back: it waits, and is looked at again when the kernel says the file is idle (the notice), a writeback ends or a record is
                 // written. A writer is never answered "nothing allowed" for it: the library would fail the live writer with `BUDGET`, `Room::after`)
                 Answer::Refused(st)
                     if st == status::BUDGET
-                        && (left || self.busy || (self.more_to_write && !idle)) =>
+                        && (self.busy || ((left || self.more_to_write) && !idle)) =>
                 {
                     None
                 }
-                // (a record the bound of the request left unwritten at the end of the pass: the pass's own error ends it)
+                // (at the end of the pass with a record that could not be written, or one the bound of the request left unwritten: the pass's own error ends it)
                 Answer::Refused(st) if st == status::BUDGET => Some(Err(self.failure())),
                 Answer::Refused(st) => Some(Err(RoomError::Status(st))),
                 Answer::Held => None,
