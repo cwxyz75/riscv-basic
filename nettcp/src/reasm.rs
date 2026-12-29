@@ -3,11 +3,17 @@
 //! nothing is stored beyond the reservation. The ring is the buffer's current size plus the window-scale slack
 //! (`2^shift - 1` bytes, so that an advertised edge rounded up to the scale unit is backed), and it can grow.
 //!
-//! The ranges are a map of absolute stream offsets (bytes since the first one R was given), so advancing `RCV.NXT` rewrites
-//! nothing, and an insert reads only the ranges it touches (`ranges_visited` counts them): `O(log n + touched)`.
-use alloc::collections::BTreeMap;
-use alloc::vec::Vec;
+//! The ranges are a map of stream offsets (the low 32 bits of the bytes since the first one R was given, ordered as sequence
+//! numbers are), so advancing `RCV.NXT` rewrites nothing, and an insert reads only the ranges it touches (`ranges_visited`
+//! counts them): `O(log n + touched)`.
+//!
+//! **Memory** (FA11): the ring and the map's room for `max_ranges(size)` ranges are made together when the buffer is made or
+//! grown, all or nothing, so `insert` allocates nothing and cannot be refused.
+use crate::footprint::block_footprint;
+use core::cmp::Ordering;
 use core::ops::Bound::{Excluded, Included};
+use falloc::fmap::{blocks_for, CHUNK};
+use falloc::{ChunkVec, FMap, FVec};
 
 /// The most out-of-order ranges a buffer of `cap` bytes keeps: one per KiB (the analogue of Linux charging each out-of-order
 /// buffer to the receive buffer, so the bookkeeping stays under 2% of R), and never fewer than eight.
@@ -20,26 +26,70 @@ pub const fn max_ranges(cap: usize) -> usize {
     }
 }
 
-/// What one out-of-order range costs the heap: a slot of an ordered map of two `u32`s (the node shared over its fill and the nodes above:
-/// the owner's `btree_slot_bytes(8)`).
-pub const RANGE_SLOT_BYTES: usize = 48;
+/// A stream offset as the map's key: compared as sequence numbers are (RFC 1982), which is a total order on offsets within
+/// 2^31 of one another. Every range lies within a ring's length beyond `RCV.NXT`, and a ring is shorter than [`RING_MAX`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Off(u32);
+
+impl Ord for Off {
+    fn cmp(&self, o: &Off) -> Ordering {
+        (self.0.wrapping_sub(o.0) as i32).cmp(&0)
+    }
+}
+impl PartialOrd for Off {
+    fn partial_cmp(&self, o: &Off) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+/// The range starting at the key and ending before the value.
+type Ranges = FMap<Off, u32>;
+
+/// A ring (size and slack) is shorter than this, so that the offsets in it have an order.
+const RING_MAX: usize = 1 << 31;
+
+/// What the room for `entries` ranges costs the heap ([`FMap::fit_for`]): its chunks, the list of the chunks in use and
+/// the list of the spare ones (each with a slot a chunk), and the box of the latter.
+pub const fn ranges_footprint(entries: usize) -> usize {
+    type Chunk = FVec<(Off, u32)>;
+    let blocks = blocks_for(entries);
+    let slot = core::mem::size_of::<Chunk>();
+    let leaf = ChunkVec::<Chunk>::LEAF;
+    let list = if blocks <= leaf {
+        block_footprint(blocks * slot)
+    } else {
+        // (a list past one block, a buffer of over 10 MiB: the head and leaves of a block each, and a page for the box
+        // and the directories of the leaves)
+        (1 + (blocks - leaf).div_ceil(leaf)) * block_footprint(leaf * slot)
+            + block_footprint(crate::footprint::DIRECTORIES)
+    };
+    blocks * block_footprint(CHUNK * core::mem::size_of::<(Off, u32)>())
+        + 2 * list
+        + block_footprint(core::mem::size_of::<ChunkVec<Chunk>>())
+}
+
+/// The map's room for a buffer of `cap` bytes: all the ranges it may hold, or `None`.
+fn range_room(cap: usize) -> Option<Ranges> {
+    let mut m = Ranges::new();
+    m.fit_for(max_ranges(cap)).ok()?;
+    Some(m)
+}
 
 pub struct Reasm {
-    buf: Vec<u8>,
+    buf: FVec<u8>,
     /// The buffer's size as advertised from; `buf.len()` is this plus the slack.
     nominal: usize,
     /// Ring index of the first unread in-order byte.
     head: usize,
     /// In-order bytes waiting to be read.
     ready: usize,
-    /// The absolute offset of `RCV.NXT`.
-    base: u64,
-    /// Out-of-order ranges as absolute `[start, end)`: disjoint and not touching (touching ones are merged), all beyond `base`.
-    ranges: BTreeMap<u64, u64>,
+    /// The stream offset of `RCV.NXT`.
+    base: u32,
+    /// Out-of-order ranges as stream offsets `[start, end)`: disjoint and not touching (touching ones are merged), all
+    /// beyond `base`.
+    ranges: Ranges,
     /// Ranges the inserts have read.
     visited: u64,
-    /// The probe of the heap asked before a new range is kept (`None`: no probe).
-    room: Option<crate::room::NodeRoom>,
 }
 
 /// What `insert` did.
@@ -80,24 +130,25 @@ impl Reasm {
         Reasm::try_with_slack(cap, slack).expect("the heap has room")
     }
 
-    /// As [`Reasm::with_slack`], or `None` when the heap has no room for the ring.
+    /// As [`Reasm::with_slack`], or `None` when the heap has no room for the ring and its ranges (or the ring would not be
+    /// shorter than 2^31). A buffer of nothing allocates nothing.
     pub fn try_with_slack(cap: usize, slack: usize) -> Option<Reasm> {
+        let ring = cap.checked_add(slack).filter(|&n| n < RING_MAX)?;
+        let buf = crate::footprint::try_zeroed(ring)?;
+        let ranges = if ring == 0 {
+            Ranges::new()
+        } else {
+            range_room(cap)?
+        };
         Some(Reasm {
-            buf: crate::footprint::try_zeroed(cap + slack)?,
+            buf,
             nominal: cap,
             head: 0,
             ready: 0,
             base: 0,
-            ranges: BTreeMap::new(),
+            ranges,
             visited: 0,
-            room: None,
         })
-    }
-
-    /// Ask this probe before a new out-of-order range is kept: a heap with no room for it drops the segment (counted as dropped), as one
-    /// past the bound.
-    pub fn set_room(&mut self, room: Option<crate::room::NodeRoom>) {
-        self.room = room;
     }
 
     /// Give an empty buffer its ring (`cap` bytes and `slack` behind them), or `false` with nothing changed when the heap has no room. For a
@@ -106,24 +157,36 @@ impl Reasm {
         if self.ready != 0 || !self.ranges.is_empty() {
             return false;
         }
-        let Some(buf) = crate::footprint::try_zeroed(cap + slack) else {
+        let Some(made) = Reasm::try_with_slack(cap, slack) else {
             return false;
         };
-        self.buf = buf;
+        self.buf = made.buf;
+        self.ranges = made.ranges;
         self.nominal = cap;
         self.head = 0;
         true
     }
 
-    /// What the buffer costs the heap, charged whole when it is made: the ring's footprint and the most the out-of-order ranges can hold
-    /// (`max_ranges` of the nominal size, a B-tree slot each), so what a peer's segments can make us keep is inside the charge.
+    /// What the buffer costs the heap, charged whole when it is made: the ring's footprint and the room for the most ranges
+    /// it can hold (`max_ranges` of the nominal size), so what a peer's segments can make us keep is inside the charge.
     pub fn charged(&self) -> usize {
         Reasm::charge_of(self.nominal, self.buf.len() - self.nominal)
     }
 
     /// The charge of a buffer of `cap` bytes with `slack` behind it ([`Reasm::charged`] before it is made).
     pub const fn charge_of(cap: usize, slack: usize) -> usize {
-        crate::footprint::heap_footprint(cap + slack) + max_ranges(cap) * RANGE_SLOT_BYTES
+        if cap + slack == 0 {
+            return 0;
+        }
+        crate::footprint::heap_footprint(cap + slack) + ranges_footprint(max_ranges(cap))
+    }
+
+    /// Start the stream offsets at `base`, on an empty buffer (a test's way to the wrap of the offsets).
+    #[doc(hidden)]
+    pub fn start_at(&mut self, base: u32) {
+        if self.ready == 0 && self.ranges.is_empty() {
+            self.base = base;
+        }
     }
 
     /// The buffer's size (what the window is measured against); the ring is `physical()`.
@@ -142,12 +205,17 @@ impl Reasm {
     pub fn free(&self) -> usize {
         self.nominal.saturating_sub(self.ready)
     }
-    /// The out-of-order ranges as `[start, end)` offsets from `RCV.NXT` (offset 0 is the next byte expected), in order.
-    pub fn ooo_ranges(&self) -> Vec<(usize, usize)> {
-        self.ranges
-            .iter()
-            .map(|(&a, &b)| ((a - self.base) as usize, (b - self.base) as usize))
-            .collect()
+    /// Write the out-of-order ranges, as `[start, end)` offsets from `RCV.NXT` (offset 0 is the next byte expected), in
+    /// order, to `out`, as many as fit; returns how many there are.
+    pub fn ooo_ranges(&self, out: &mut [(usize, usize)]) -> usize {
+        for (slot, (&a, &b)) in out.iter_mut().zip(self.ranges.iter()) {
+            *slot = (self.rel(a.0) as usize, self.rel(b) as usize);
+        }
+        self.ranges.len()
+    }
+    /// The offset from `RCV.NXT` of stream offset `x`.
+    fn rel(&self, x: u32) -> u32 {
+        x.wrapping_sub(self.base)
     }
     pub fn has_ooo(&self) -> bool {
         !self.ranges.is_empty()
@@ -159,15 +227,31 @@ impl Reasm {
     }
 
     /// Make the buffer `cap` bytes (never smaller): the ring is copied into a larger one, in order, so nothing moves relative
-    /// to `RCV.NXT` and the ranges are unchanged.
+    /// to `RCV.NXT`, and the ranges move into room for the larger bound. All or nothing.
     pub fn grow(&mut self, cap: usize) -> bool {
         if cap <= self.nominal {
             return true;
         }
         let slack = self.buf.len() - self.nominal;
-        let Some(mut bigger) = crate::footprint::try_zeroed(cap + slack) else {
+        let Some(ring) = cap.checked_add(slack).filter(|&n| n < RING_MAX) else {
             return false;
         };
+        let Some(mut bigger) = crate::footprint::try_zeroed(ring) else {
+            return false;
+        };
+        // (a map is remade only when the larger bound needs more blocks than it has)
+        if !self.ranges.fits(max_ranges(cap)) {
+            let Some(mut ranges) = range_room(cap) else {
+                return false;
+            };
+            for (&a, &b) in self.ranges.iter() {
+                // (room was made for more ranges than there are)
+                if ranges.insert_reserved(a, b).is_err() {
+                    return false;
+                }
+            }
+            self.ranges = ranges;
+        }
         let n = self.buf.len();
         ring_read(&self.buf, self.head, &mut bigger[..n]);
         self.buf = bigger;
@@ -176,12 +260,8 @@ impl Reasm {
         true
     }
 
-    fn at(&self, off_from_nxt: usize) -> usize {
-        (self.head + self.ready + off_from_nxt) % self.buf.len().max(1)
-    }
-
     /// Store `data` that starts `off` bytes after `RCV.NXT` (0 for the next expected byte). Bytes beyond the ring are cut
-    /// off; bytes already held (in order or in a range) are not replaced.
+    /// off; bytes already held (in order or in a range) are not replaced. Allocates nothing.
     pub fn insert(&mut self, off: usize, data: &[u8]) -> Inserted {
         let mut r = Inserted {
             advanced: 0,
@@ -194,63 +274,34 @@ impl Reasm {
             return r;
         }
         let data = &data[..data.len().min(room - off)];
-        let s = self.base + off as u64;
-        let e = s + data.len() as u64;
+        // (offsets from RCV.NXT, all within the ring; `key` gives the map's form of one)
+        let base = self.base;
+        let key = |x: u32| Off(base.wrapping_add(x));
+        let s = off as u32;
+        let e = s + data.len() as u32;
         // the ranges this segment touches, and nothing else: the one before it if it reaches `s`, then those that start
         // inside the segment or at its end
-        let mut touched: Vec<(u64, u64)> = Vec::new();
-        // (the rows it can touch are counted first, so that the lists are made with room or the segment is dropped: no allocation aborts)
-        let reach = self
-            .ranges
-            .range((Excluded(s), Included(e)))
-            .count()
-            .saturating_add(1);
-        let mut parts: Vec<(u64, u64)> = Vec::new();
-        if touched.try_reserve_exact(reach).is_err() || parts.try_reserve_exact(reach + 1).is_err()
-        {
-            r.dropped_ooo = true;
-            return r;
-        }
-        if let Some((&a, &b)) = self.ranges.range(..=s).next_back() {
+        let mut pred = None;
+        if let Some((&a, &b)) = self.ranges.range(..=key(s)).next_back() {
             self.visited += 1;
+            let (a, b) = (self.rel(a.0), self.rel(b));
             if b >= s {
-                touched.push((a, b));
+                pred = Some((a, b));
             }
         }
-        for (&a, &b) in self.ranges.range((Excluded(s), Included(e))) {
-            self.visited += 1;
-            touched.push((a, b));
+        if pred.is_some_and(|(_, b)| b >= e) {
+            return r; // (all of it is held already)
         }
-        // the parts of [s, e) no range covers
-        let mut cur = s;
-        for &(a, b) in &touched {
-            let upto = a.min(e);
-            if cur < upto {
-                parts.push((cur, upto));
-            }
-            cur = cur.max(b);
-        }
-        if cur < e {
-            parts.push((cur, e));
-        }
-        if parts.is_empty() {
-            return r;
-        }
-        let ms = touched.first().map_or(s, |t| t.0.min(s));
-        let me = touched.last().map_or(e, |t| t.1.max(e));
-        // the range count after: the touched ones merge into one, which is not counted if it starts at RCV.NXT (it is ready)
-        let in_order = ms == self.base;
-        // a range kept is a row the map may have to allocate a node for: asked of the heap before anything changes
-        if !in_order && !crate::room::tree_room(self.room, 16, self.ranges.len()) {
-            r.dropped_ooo = true;
-            return r;
-        }
-        if touched.is_empty() && !in_order && self.ranges.len() >= max_ranges(self.nominal) {
+        let after = (Excluded(key(s)), Included(key(e)));
+        let touches = pred.is_some() || self.ranges.range(after).next().is_some();
+        // (every range starts beyond RCV.NXT, so only a segment at it makes in-order bytes)
+        let in_order = s == 0;
+        if !touches && !in_order && self.ranges.len() >= max_ranges(self.nominal) {
             // a new range past the bound: the farthest goes if this one is nearer to RCV.NXT, else this one is dropped
             self.visited += 1;
             let far = self.ranges.last_key_value().map(|(&a, _)| a);
             match far {
-                Some(far) if s < far => {
+                Some(far) if s < self.rel(far.0) => {
                     self.ranges.remove(&far);
                     r.pruned_ooo = true;
                 }
@@ -260,23 +311,45 @@ impl Reasm {
                 }
             }
         }
-        for &(a, b) in &parts {
-            let at = self.at((a - self.base) as usize);
-            ring_write(&mut self.buf, at, &data[(a - s) as usize..(b - s) as usize]);
+        // write the parts of [s, e) no range covers, and find what the merged range spans
+        let origin = self.head + self.ready;
+        let ring = self.buf.len();
+        let put = |buf: &mut [u8], from: u32, to: u32| {
+            let at = (origin + from as usize) % ring;
+            ring_write(buf, at, &data[(from - s) as usize..(to - s) as usize]);
+        };
+        let (ms, mut me) = pred.map_or((s, e), |(a, b)| (a, b.max(e)));
+        let mut cur = pred.map_or(s, |(_, b)| b.max(s));
+        for (&a, &b) in self.ranges.range(after) {
+            self.visited += 1;
+            let (a, b) = (a.0.wrapping_sub(base), b.wrapping_sub(base));
+            if cur < a.min(e) {
+                put(&mut self.buf, cur, a.min(e));
+            }
+            cur = cur.max(b);
+            me = me.max(b);
+        }
+        if cur < e {
+            put(&mut self.buf, cur, e);
         }
         let had_ooo = !self.ranges.is_empty();
-        for &(a, _) in &touched {
-            self.ranges.remove(&a);
+        // (the touched ranges are those starting in the merged span: the next one begins past its end)
+        while let Some(k) = self.ranges.range(key(ms)..=key(me)).next().map(|(&k, _)| k) {
+            self.ranges.remove(&k);
         }
         if in_order {
             // the merged range starts at RCV.NXT: it joins the ready bytes
-            let n = (me - self.base) as usize;
-            self.ready += n;
-            self.base = me;
-            r.advanced = n;
+            self.ready += me as usize;
+            self.base = base.wrapping_add(me);
+            r.advanced = me as usize;
             r.filled_hole = had_ooo;
-        } else {
-            self.ranges.insert(ms, me);
+        } else if self
+            .ranges
+            .insert_reserved(key(ms), base.wrapping_add(me))
+            .is_err()
+        {
+            // (cannot happen: the room for `max_ranges` was made with the ring; the bytes are forgotten, and sent again)
+            r.dropped_ooo = true;
         }
         r
     }

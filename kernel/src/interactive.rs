@@ -85,8 +85,12 @@ pub fn run() -> crate::report::Report {
     let mut tests: Vec<(String, Outcome)> = Vec::new();
     let threads_before = thread::thread_count();
     let result = (|| -> Result<i32, String> {
+        #[cfg(feature = "repl")]
+        let first = user::INITDEMO_ELF;
+        #[cfg(not(feature = "repl"))]
+        let first = user::INIT_ELF;
         let (pid, tid) =
-            user::start(user::INIT_ELF, 2).map_err(|e| format!("could not start init: {e:?}"))?;
+            user::start(first, 2).map_err(|e| format!("could not start init: {e:?}"))?;
         let end = user::take_bootstrap(pid).ok_or("no bootstrap end")?;
         let (ksock, user_sock) =
             user::kernel_socket_pair().map_err(|e| format!("socket: {e:?}"))?;
@@ -97,7 +101,7 @@ pub fn run() -> crate::report::Report {
         let mut roles: Vec<(Role, u32)> = alloc::vec![(Role::BootImage, 0), (Role::Serial, 1)];
         roles.extend(user::Roots::roles(2));
         let args: &[&[u8]] = if cfg!(feature = "repl") {
-            &[b"init", b"repl"]
+            &[b"initdemo", b"repl"]
         } else if crate::dtb::boot_arg_present("recovery") {
             // the physical console asked for credential recovery at this boot (UV5a)
             &[b"init", b"recovery"]

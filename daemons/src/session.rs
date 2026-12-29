@@ -1,13 +1,15 @@
 //! The session manager's code (UV5, UV5a, UV7; T128): profiles, the stack of services one session is made of, the login
-//! prompts and the boot policy. It is compiled into `sessiond` (which runs it in production) and into `init` (whose test aids,
-//! enabled by the `repl` argument, build sessions themselves). Nothing here uses authority only `init` has: what it needs from
+//! prompts and the boot policy. It is compiled into `sessiond` (which runs it in production) and into `initdemo` (whose test aids
+//! build sessions themselves). Nothing here uses authority only `init` has: what it needs from
 //! the kernel's first process comes in as [`Powers`].
+//!
+//! **Allocations** (FA9, OD422): nothing here allocates infallibly. Start-up (the profiles and `authd`) turns a refusal into `or_abort`; a **login**
+//! (`start_stack`) refused for room fails that login, with a message on the console, and the manager stays up for the next. What a start had made
+//! is taken down ([`Build`]'s drop: the session's job is killed and every handle not handed on is closed). It is not tried again by itself
+//! (CONCURRENCY rule 4): a login is asked for again at the prompt, or, for an autologin, by Enter.
 #![allow(dead_code)]
 
-extern crate alloc;
-
-use alloc::string::String;
-use alloc::vec::Vec;
+use falloc::{try_format, FString, FVec, NoMemory, OrAbort};
 use proto::startup::Role;
 use rt::io;
 
@@ -21,16 +23,38 @@ pub fn image_entry<'a>(
     img.get(e.offset as usize..(e.offset + e.size) as usize)
 }
 
-/// A profile as read from the image, with its text (the shell is given it to read its own grants).
-#[derive(Clone)]
-pub struct Loaded {
-    pub profile: profile::Profile,
-    pub text: String,
+/// Bytes shown as text, with U+FFFD for what is not UTF-8: a `Display`, so that a message takes no room of its own.
+pub struct Lossy<'a>(pub &'a [u8]);
+
+impl core::fmt::Display for Lossy<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for c in self.0.utf8_chunks() {
+            f.write_str(c.valid())?;
+            if !c.invalid().is_empty() {
+                f.write_str("\u{fffd}")?;
+            }
+        }
+        Ok(())
+    }
 }
 
-/// Every profile in the boot image's `etc/profiles/` (a profile that does not parse is skipped, and said so).
-pub fn load_profiles(img: &[u8], entries: &[proto::bootimg::Entry]) -> Vec<Loaded> {
-    let mut out = Vec::new();
+/// `bytes` as text ([`Lossy`]), in room that may be refused.
+pub fn lossy(bytes: &[u8]) -> Result<FString, NoMemory> {
+    let mut s = FString::new();
+    s.try_reserve(bytes.len())?;
+    try_format!(&mut s, "{}", Lossy(bytes))?;
+    Ok(s)
+}
+
+/// A profile as read from the image, with its text (the shell is given it to read its own grants).
+pub struct Loaded {
+    pub profile: profile::Profile,
+    pub text: FString,
+}
+
+/// Every profile in the boot image's `etc/profiles/` (a profile that does not parse is skipped, and said so). **Start-up**: a refusal aborts.
+pub fn load_profiles(img: &[u8], entries: &[proto::bootimg::Entry]) -> FVec<Loaded> {
+    let mut out = FVec::new();
     for e in entries
         .iter()
         .filter(|e| e.name.starts_with(b"etc/profiles/") && e.name.ends_with(b".json"))
@@ -38,15 +62,13 @@ pub fn load_profiles(img: &[u8], entries: &[proto::bootimg::Entry]) -> Vec<Loade
         let Some(bytes) = image_entry(img, entries, e.name) else {
             continue;
         };
-        let text = String::from_utf8_lossy(bytes).into_owned();
+        let text = lossy(bytes).or_abort("a profile's text");
         match profile::Profile::parse(&text) {
-            Ok(p) => out.push(Loaded { profile: p, text }),
-            Err(err) => {
-                rt::sys::debug_write(
-                    alloc::format!("sessiond: {}: {err}\n", String::from_utf8_lossy(e.name))
-                        .as_bytes(),
-                );
-            }
+            Ok(p) => out
+                .try_push(Loaded { profile: p, text })
+                .or_abort("the profiles"),
+            Err(profile::ProfileError::NoMemory) => Err(NoMemory).or_abort("a profile"),
+            Err(err) => rt::println!("sessiond: {}: {err}", Lossy(e.name)),
         }
     }
     out
@@ -63,6 +85,9 @@ pub enum Term {
     Socket(u64),
 }
 
+/// The most services of a session besides the four the supervisor watches.
+const OTHERS: usize = 8;
+
 /// The services of one interactive session, in start order.
 pub struct Stack {
     /// The job every process of the session lives in (handle with every right): `stop_stack` ends
@@ -78,6 +103,204 @@ pub struct Stack {
     pub registry: Option<rt::fs::Fs>,
     /// Init's end of the console server's attach channel (a `Term::Backend` session): `proto::console::term`.
     pub term: Option<u64>,
+    /// The processes of the services nothing waits on (`devd`, `procd`, the volume services): kept, since closing the last handle of a process
+    /// ends it, and closed with the session (0: none).
+    pub others: [u64; OTHERS],
+}
+
+/// Why a session did not start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartError {
+    /// Refused for room (memory, a quota): this login fails, the manager goes on.
+    Memory,
+    /// A service of the session ended while it was starting: as a service that dies in a session.
+    Ended,
+    /// Anything else (the exit code of the manager).
+    Code(i32),
+}
+
+impl From<NoMemory> for StartError {
+    fn from(_: NoMemory) -> StartError {
+        StartError::Memory
+    }
+}
+
+/// Is `status` a refusal for room?
+fn room(status: i32) -> bool {
+    use rt::abi::status::Status;
+    status == Status::NoMemory.code()
+        || status == Status::Quota.code()
+        || status == proto::file::status::QUOTA
+}
+
+fn refused(status: i32, code: i32) -> StartError {
+    if room(status) {
+        StartError::Memory
+    } else {
+        StartError::Code(code)
+    }
+}
+
+/// A kernel call's handle, or why the start fails.
+fn made(r: rt::Ret, code: i32) -> Result<u64, StartError> {
+    if r.status != 0 {
+        return Err(refused(r.status, code));
+    }
+    Ok(r.a1 as u64)
+}
+
+fn spawn_failed(e: rt::spawn::SpawnError) -> StartError {
+    use rt::spawn::SpawnError as E;
+    match e {
+        E::Sys(s) if room(s) => StartError::Memory,
+        E::ProcessLimit => StartError::Memory,
+        _ => StartError::Code(33),
+    }
+}
+
+fn fs_failed(e: rt::fs::FsError) -> StartError {
+    if e.status() == rt::abi::status::Status::PeerClosed.code() {
+        StartError::Ended
+    } else {
+        refused(e.status(), 35)
+    }
+}
+
+/// A best-effort part of a session: refused for room, the login fails; failing otherwise, the session goes without it.
+fn optional<T>(r: Result<T, StartError>) -> Result<Option<T>, StartError> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(StartError::Memory) => Err(StartError::Memory),
+        Err(_) => Ok(None),
+    }
+}
+
+/// A best-effort part that has nothing to say (the service is not there, or did not answer).
+const WITHOUT: StartError = StartError::Ended;
+
+/// The most handles a start holds at once.
+const HELD: usize = 40;
+
+/// What a start has made and not yet handed on. Its drop closes every handle still here and, unless the start succeeded, first ends the session's job
+/// (and with it every process started in it): a start that is refused leaves nothing behind.
+struct Build {
+    session: u64,
+    held: [u64; HELD],
+    n: usize,
+    done: bool,
+}
+
+impl Build {
+    fn new(session: u64) -> Build {
+        Build {
+            session,
+            held: [0; HELD],
+            n: 0,
+            done: false,
+        }
+    }
+
+    /// Keep `h` until it is handed on or closed.
+    fn hold(&mut self, h: u64) -> u64 {
+        match self.held.get_mut(self.n) {
+            Some(slot) => {
+                *slot = h;
+                self.n += 1;
+            }
+            // INVARIANT: a start makes fewer than `HELD` handles that live at once (each is counted where it is made)
+            None => debug_assert!(false, "a start holds more handles than HELD"),
+        }
+        h
+    }
+
+    /// `h` is someone else's now (a startup message or a channel message took it).
+    fn give(&mut self, h: u64) {
+        if let Some(i) = self.held[..self.n].iter().position(|&x| x == h) {
+            self.n -= 1;
+            self.held[i] = self.held[self.n];
+        }
+    }
+
+    fn close(&mut self, h: u64) {
+        self.give(h);
+        rt::sys::handle_close(h);
+    }
+}
+
+impl Drop for Build {
+    fn drop(&mut self) {
+        if !self.done {
+            rt::sys::job_kill(self.session, -1);
+        }
+        for &h in &self.held[..self.n] {
+            rt::sys::handle_close(h);
+        }
+        if !self.done {
+            rt::sys::handle_close(self.session);
+        }
+    }
+}
+
+/// What every service of a session is started with.
+struct Services<'a> {
+    img: &'a [u8],
+    entries: &'a [proto::bootimg::Entry<'a>],
+    session: u64,
+    memfsd_job: u64,
+    /// The device manager's own job (0: none).
+    devmgr_job: u64,
+}
+
+impl Services<'_> {
+    /// Start `bin/<name>` with `roles` naming `handles`, which are consumed (and no longer `build`'s) once the spawn is made; a failure before that
+    /// leaves them held.
+    fn start(
+        &self,
+        build: &mut Build,
+        name: &[u8],
+        roles: &[(Role, u32)],
+        handles: &[u64],
+        extra: &[(&[u8], &[u8])],
+    ) -> Result<u64, StartError> {
+        let mut path = [0u8; 4 + 255];
+        let n = 4 + name.len();
+        if n > path.len() {
+            return Err(StartError::Code(31));
+        }
+        path[..4].copy_from_slice(b"bin/");
+        path[4..n].copy_from_slice(name);
+        let Some(image) = image_entry(self.img, self.entries, &path[..n]) else {
+            return Err(StartError::Code(31));
+        };
+        // (the services that log their start-up to the serial line stay quiet in a user's session)
+        let mut st = proto::startup::Startup::of(&[name], roles)?;
+        st.push_env(b"QUIET=1")?;
+        for (k, v) in extra {
+            st.push_var(k, v)?;
+        }
+        let bytes = st.encode_inline().map_err(|e| match e {
+            proto::startup::StartupError::NoMemory => StartError::Memory,
+            _ => StartError::Code(32),
+        })?;
+        // (the services of a user's session are quiet and its shell is the user's: none holds a debug resource, HD4)
+        let job = if name == b"memfsd" {
+            self.memfsd_job
+        } else if name == b"devmgr" && self.devmgr_job != 0 {
+            self.devmgr_job
+        } else {
+            self.session
+        };
+        for &h in handles {
+            build.give(h); // (a spawn consumes them whether it succeeds or not)
+        }
+        match rt::spawn::spawn_in_exact(image, &bytes, handles, job) {
+            Ok(p) => Ok(build.hold(p)),
+            Err(e) => {
+                rt::println!("sessiond: could not start {}: {e:?}", Lossy(name));
+                Err(spawn_failed(e))
+            }
+        }
+    }
 }
 
 /// What the shell's own account on memfsd may use (OD191): see where it is made. No count of connections or requests (QDEF2, OD409: the
@@ -93,18 +316,6 @@ const SHELL_ACCOUNT: svc::Limits = svc::Limits {
 
 /// The account all the programs' accounts are made under: `profile::PROGRAMS_POOL`, which `profile::program_account` never asks more than.
 const PROGRAMS_ACCOUNT: svc::Limits = profile::PROGRAMS_POOL;
-
-/// The handles the session holds for its shell until the shell is started: an error that ends the start closes what is left in
-/// it (a connection to memfsd or a channel left open would keep the server and the account behind it alive).
-struct Pending(Vec<u64>);
-
-impl Drop for Pending {
-    fn drop(&mut self) {
-        for &h in &self.0 {
-            rt::sys::handle_close(h);
-        }
-    }
-}
 
 pub fn kill_close(h: u64) {
     rt::sys::process_kill(h, -1);
@@ -125,22 +336,19 @@ static ATTACH_TXID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU3
 
 /// Open this session's scope at `memd` (T322): its listener (the registry publishes `/svc/memd` with it), its job (for the figures the session's `/proc`
 /// and `free` show) and the job it offers for marking (`init`'s manifest policy decides whether `memd` honours it). Returns the listener's other end,
-/// and a connection to `memd` for `procd`. `None` with no `memd`, or if it refuses.
-fn open_scope(attach: u64, session: u64, apps: u64) -> Option<(u64, u64)> {
+/// and a connection to `memd` for `procd`. An error for want of room fails the login; any other leaves the session without a scope.
+fn open_scope(attach: u64, session: u64, apps: u64) -> Result<(u64, u64), StartError> {
     use proto::memd as pm;
     use rt::abi::rights::Rights;
     use rt::sys;
-    let dup = |h: u64, r: u32| {
-        let d = sys::handle_duplicate(h, r);
-        (d.status == 0).then_some(d.a1 as u64)
-    };
+    let dup = |h: u64, r: u32| made(sys::handle_duplicate(h, r), 38);
     let c = sys::channel_create();
     if c.status != 0 {
-        return None;
+        return Err(refused(c.status, 30));
     }
     let (l_mine, l_theirs) = (c.a1 as u64, c.a2 as u64);
     let hs = [
-        Some(l_mine),
+        Ok(l_mine),
         dup(
             session,
             Rights::INSPECT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
@@ -153,27 +361,35 @@ fn open_scope(attach: u64, session: u64, apps: u64) -> Option<(u64, u64)> {
                 | Rights::DUPLICATE.0,
         ),
     ];
-    if hs.iter().any(Option::is_none) {
+    if let Some(e) = hs.iter().find_map(|h| h.as_ref().err().copied()) {
         for h in hs.into_iter().flatten() {
             sys::handle_close(h);
         }
         sys::handle_close(l_theirs);
-        return None;
+        return Err(e);
     }
     let hs = hs.map(|h| h.unwrap_or(0));
     let txid = ATTACH_TXID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     // (the handles go with the request; a failed call leaves them with this one)
-    if !pm::encode_request(txid, pm::OP_SCOPE, &[1]).is_ok_and(|req| {
-        sys::channel_write(attach, req.as_ptr(), req.len(), hs.as_ptr(), hs.len()).status == 0
-    }) {
+    let sent = match pm::encode_request(txid, pm::OP_SCOPE, &[1]) {
+        Ok(req) => {
+            let w = sys::channel_write(attach, req.as_ptr(), req.len(), hs.as_ptr(), hs.len());
+            match w.status {
+                0 => Ok(()),
+                s => Err(refused(s, 38)),
+            }
+        }
+        Err(_) => Err(StartError::Memory),
+    };
+    if let Err(e) = sent {
         for h in hs {
             sys::handle_close(h);
         }
         sys::handle_close(l_theirs);
-        return None;
+        return Err(e);
     }
     let until = sys::clock_get() + 2000;
-    let mut ok = false;
+    let mut answer = Err(WITHOUT);
     let mut buf = [0u8; 64];
     while sys::object_wait(attach, rt::abi::signals::READABLE, until).status == 0 {
         let r = sys::channel_read(
@@ -188,20 +404,24 @@ fn open_scope(attach: u64, session: u64, apps: u64) -> Option<(u64, u64)> {
         }
         if let Some(rep) = pm::decode_reply(&buf[..r.a1]) {
             if rep.txid == txid {
-                ok = rep.status == pm::status::OK;
+                answer = match rep.status {
+                    pm::status::OK => Ok(()),
+                    pm::status::NO_ROOM => Err(StartError::Memory),
+                    _ => Err(WITHOUT),
+                };
                 break;
             }
         }
     }
-    if !ok {
+    if let Err(e) = answer {
         sys::handle_close(l_theirs);
-        return None;
+        return Err(e);
     }
     // the connection for `procd`: an open forwarded the way the registry forwards one
     let c = sys::channel_create();
     if c.status != 0 {
         sys::handle_close(l_theirs);
-        return None;
+        return Err(refused(c.status, 30));
     }
     let (c_mine, c_theirs) = (c.a1 as u64, c.a2 as u64);
     let open = proto::file::Request {
@@ -214,16 +434,23 @@ fn open_scope(attach: u64, session: u64, apps: u64) -> Option<(u64, u64)> {
         payload: &[],
     }
     .encode();
-    let sent = open.as_ref().is_ok_and(|open| {
-        sys::channel_write(l_theirs, open.as_ptr(), open.len(), [c_theirs].as_ptr(), 1).status == 0
-    });
-    if !sent {
+    let sent = match &open {
+        Ok(open) => {
+            let w = sys::channel_write(l_theirs, open.as_ptr(), open.len(), [c_theirs].as_ptr(), 1);
+            match w.status {
+                0 => Ok(()),
+                s => Err(refused(s, 38)),
+            }
+        }
+        Err(_) => Err(StartError::Memory),
+    };
+    if let Err(e) = sent {
         sys::handle_close(c_theirs);
         sys::handle_close(c_mine);
         sys::handle_close(l_theirs);
-        return None;
+        return Err(e);
     }
-    Some((l_theirs, c_mine))
+    Ok((l_theirs, c_mine))
 }
 
 pub fn start_stack(
@@ -233,71 +460,64 @@ pub fn start_stack(
     img: &[u8],
     entries: &[proto::bootimg::Entry],
     who: &Loaded,
-) -> Result<Stack, i32> {
-    use proto::startup::Startup;
+) -> Result<Stack, StartError> {
     use rt::abi::rights::Rights;
     use rt::sys;
-    let chan = || -> Result<(u64, u64), i32> {
+    let chan = |b: &mut Build| -> Result<(u64, u64), StartError> {
         let c = sys::channel_create();
         if c.status != 0 {
-            return Err(30);
+            return Err(refused(c.status, 30));
         }
-        Ok((c.a1 as u64, c.a2 as u64))
+        Ok((b.hold(c.a1 as u64), b.hold(c.a2 as u64)))
+    };
+    let dup = |b: &mut Build, h: u64, r: u32, code: i32| -> Result<u64, StartError> {
+        made(sys::handle_duplicate(h, r), code).map(|h| b.hold(h))
     };
     // The session's job, and under it the job the launcher makes every program's job in (S4.5). The session job sets no limit of its own (OD406,
     // OD409: limits are memory quotas, not counts, and a default is none): the services, the programs and the file server are bounded by the
     // machine and by `memd`, which refuses a commit the machine cannot hold and never kills a job its manifest did not mark. What bounds a
     // *user* is the profile's quota, on the `apps` job below.
-    let root = sys::handle_duplicate(powers.root_job, Rights::SAME.0);
-    if root.status != 0 {
-        return Err(38);
-    }
-    let root = root.a1 as u64;
+    let root = made(sys::handle_duplicate(powers.root_job, Rights::SAME.0), 38)?;
     let session = sys::job_create(root, &sys::NO_LIMITS);
     sys::handle_close(root);
-    if session.status != 0 {
-        return Err(38);
-    }
-    let session = session.a1 as u64;
+    let session = made(session, 38)?;
+    let mut build = Build::new(session);
+    let b = &mut build;
     // Policy (SCHED-SMP-SPEC 4.9): a session's programs stay in the normal band (at most 31) and have no real-time budget.
     // (`apps` below starts with these values, and the launcher lowers each program's job to 20.)
     // (its result is looked at: a session whose job could not be capped would give its programs the root's 63, and the pager's ceiling of 21 means nothing then)
     let sched = sys::job_set_sched(session, 31, 0, 1024);
     if sched.status != 0 {
         // (a job that keeps the root's 63 would put the programs above the pager's ceiling: no session)
-        sys::handle_close(session);
-        return Err(50);
+        return Err(refused(sched.status, 50));
     }
     // The job every program of the session runs in carries the profile's quota and nothing else (`profile::apps_limits`: processes, pages, queued
     // IPC bytes and kernel bytes from `memory_mib` and `processes`; no limit on threads, jobs or objects). A session with no quota is unbounded.
-    let apps = sys::job_create(session, &profile::apps_limits(who.profile.quota.as_ref()));
-    if apps.status != 0 {
-        sys::handle_close(session);
-        return Err(38);
-    }
-    let apps = apps.a1 as u64;
+    let apps = made(
+        sys::job_create(session, &profile::apps_limits(who.profile.quota.as_ref())),
+        38,
+    )?;
+    b.hold(apps);
     // The file server's own job under the session's (T294), with no limit but a prohibition: processes 1 and jobs 0 say "it makes no process and no
     // job" (a deny mask cannot say "no process but the one its parent made": it would bind `sessiond`'s own `process_create_in`). The file data it
     // keeps for the session's clients is bounded by memfs's own limits (IOL7), not by this job.
-    let memfsd_job = sys::job_create(
-        session,
-        &[
-            1,
-            u64::MAX,
-            u64::MAX,
-            0,
-            u64::MAX,
-            u64::MAX,
-            sys::KERNEL_BYTES_DERIVED,
-            u64::MAX,
-        ],
-    );
-    if memfsd_job.status != 0 {
-        sys::handle_close(apps);
-        sys::handle_close(session);
-        return Err(38);
-    }
-    let memfsd_job = memfsd_job.a1 as u64;
+    let memfsd_job = made(
+        sys::job_create(
+            session,
+            &[
+                1,
+                u64::MAX,
+                u64::MAX,
+                0,
+                u64::MAX,
+                u64::MAX,
+                sys::KERNEL_BYTES_DERIVED,
+                u64::MAX,
+            ],
+        ),
+        38,
+    )?;
+    b.hold(memfsd_job);
     // NONPAGED jobs (T323, OD253): the services that page for the others (the device manager, and the block drivers it starts under `drivers` below)
     // are never paged themselves. `init`'s line holds the root resource, so only it derives the swap resource; it is made for one mark and closed.
     let mark_nonpaged = |job: u64| {
@@ -313,142 +533,91 @@ pub fn start_stack(
             sys::debug_write(b"sessiond: could not mark a service job NONPAGED\n");
         }
     };
-    // the device manager's own job under the session's (made with the volumes, below): no limits of its own, and NONPAGED (the session's other programs are not)
-    let devmgr_job = core::cell::Cell::new(None::<u64>);
-    let start_env = |name: &[u8],
-                     roles: Vec<(Role, u32)>,
-                     handles: &[u64],
-                     extra: Vec<Vec<u8>>|
-     -> Result<u64, i32> {
-        let path: Vec<u8> = [&b"bin/"[..], name].concat();
-        let Some(image) = image_entry(img, entries, &path) else {
-            for &h in handles {
-                sys::handle_close(h);
-            }
-            return Err(31);
-        };
-        // (the services that log their start-up to the serial line stay quiet in a user's session)
-        let mut st = Startup::of(&[name], &roles).map_err(|_| 32)?;
-        st.push_env(b"QUIET=1").map_err(|_| 32)?;
-        for e in &extra {
-            st.push_env(e).map_err(|_| 32)?;
-        }
-        let Ok(bytes) = st.encode_inline() else {
-            return Err(32);
-        };
-        // (the services of a user's session are quiet and its shell is the user's: none holds a debug resource, HD4)
-        let job = if name == b"memfsd" {
-            memfsd_job
-        } else if let (b"devmgr", Some(j)) = (name, devmgr_job.get()) {
-            j
-        } else {
-            session
-        };
-        rt::spawn::spawn_in_exact(image, &bytes, handles, job).map_err(|e| {
-            sys::debug_write(
-                alloc::format!(
-                    "sessiond: could not start {}: {e:?}\n",
-                    String::from_utf8_lossy(name)
-                )
-                .as_bytes(),
-            );
-            33
-        })
-    };
-    let start = |name: &[u8], roles: Vec<(Role, u32)>, handles: &[u64]| -> Result<u64, i32> {
-        start_env(name, roles, handles, Vec::new())
+    let mut services = Services {
+        img,
+        entries,
+        session,
+        memfsd_job,
+        devmgr_job: 0,
     };
     // the launcher: its only client is the shell
-    let (launch_sh, launch_theirs) = chan()?;
-    let mut pending = Pending(alloc::vec![launch_sh]);
+    let (launch_sh, launch_theirs) = chan(b)?;
     // (the launcher gets the right to make jobs and processes under `apps`, nothing more)
     let apps_for_launcher = sys::handle_duplicate(apps, Rights::MANAGE.0 | Rights::TRANSFER.0);
     // the memory policy (T322): this session's scope at `memd`; the programs' job is offered for `oom: kill`, which `init`'s manifest policy may honour
-    let scope = powers
-        .memd_attach
-        .and_then(|a| open_scope(a, session, apps));
+    let scope = match powers.memd_attach {
+        Some(a) => optional(open_scope(a, session, apps))?,
+        None => None,
+    };
     // (an error that ends the start closes both ends of the scope's connections, so that `memd` drops the scope and its mark)
     if let Some((listener, conn)) = &scope {
-        pending.0.push(*listener);
-        pending.0.push(*conn);
+        b.hold(*listener);
+        b.hold(*conn);
     }
-    sys::handle_close(apps);
-    if apps_for_launcher.status != 0 {
-        return Err(39);
-    }
-    let launcher = start(
+    b.close(apps);
+    let apps_for_launcher = b.hold(made(apps_for_launcher, 39)?);
+    let launcher = services.start(
+        b,
         b"launcher",
-        alloc::vec![(Role::ServiceLaunch, 0), (Role::Job, 1)],
-        &[launch_theirs, apps_for_launcher.a1 as u64],
+        &[(Role::ServiceLaunch, 0), (Role::Job, 1)],
+        &[launch_theirs, apps_for_launcher],
+        &[],
     )?;
     // the filesystem: init clones one connection for the shell and lets go of the root
-    let (fs_mine, fs_theirs) = chan()?;
-    let image_dup = sys::handle_duplicate(image_vmo, Rights::SAME.0);
-    if image_dup.status != 0 {
-        return Err(34);
-    }
-    let memfsd = start_env(
+    let (fs_mine, fs_theirs) = chan(b)?;
+    let image_dup = dup(b, image_vmo, Rights::SAME.0, 34)?;
+    // the profile's home is `/home` in this session
+    let memfsd = services.start(
+        b,
         b"memfsd",
-        alloc::vec![(Role::ServiceFs, 0), (Role::BootImage, 1)],
-        &[fs_theirs, image_dup.a1 as u64],
-        // the profile's home is `/home` in this session
-        alloc::vec![[&b"HOME_SRC="[..], who.profile.home.as_bytes()].concat()],
+        &[(Role::ServiceFs, 0), (Role::BootImage, 1)],
+        &[fs_theirs, image_dup],
+        &[(b"HOME_SRC", who.profile.home.as_bytes())],
     );
     // (the process holds its job now; ours is not needed)
-    sys::handle_close(memfsd_job);
+    b.close(memfsd_job);
     let memfsd = memfsd?;
     // The accounts on memfsd (OD191, R-SPEC section 3), two siblings under its pool: one for what the shell holds
     // itself (its root, its working directory, its `/tmp`, a few transient opens), so that nothing a program does can stop the shell
     // from starting the next one; and one the shell mints each program's account from (`Role::FsRoot`), under which all programs
     // together stay. Only the connection used to make them is in the root account, and it is closed here.
     let mut boot_root = rt::fs::Fs::new(fs_mine);
-    let mut root = match boot_root.account(
-        SHELL_ACCOUNT.conns,
-        SHELL_ACCOUNT.inflight,
-        SHELL_ACCOUNT.held_bytes,
-        SHELL_ACCOUNT.file_bytes_wire(),
+    let account = |root: &mut rt::fs::Fs, a: &svc::Limits, rights: u32, what: &str| {
+        root.account(
+            a.conns,
+            a.inflight,
+            a.held_bytes,
+            a.file_bytes_wire(),
+            rights,
+        )
+        .map_err(|e| {
+            rt::println!("sessiond: {what} account on memfsd failed: {e:?}");
+            fs_failed(e)
+        })
+    };
+    let mut root = account(
+        &mut boot_root,
+        &SHELL_ACCOUNT,
         proto::file::rights::ALL,
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            sys::debug_write(
-                alloc::format!("sessiond: the shell's account on memfsd failed: {e}\n").as_bytes(),
-            );
-            boot_root.close();
-            return Err(35);
-        }
-    };
-    let programs_root = match boot_root.account(
-        PROGRAMS_ACCOUNT.conns,
-        PROGRAMS_ACCOUNT.inflight,
-        PROGRAMS_ACCOUNT.held_bytes,
-        PROGRAMS_ACCOUNT.file_bytes_wire(),
+        "the shell's",
+    )?;
+    b.hold(root.ch);
+    let programs_root = account(
+        &mut boot_root,
+        &PROGRAMS_ACCOUNT,
         proto::file::rights::ALL & !proto::file::rights::PUBLISH,
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            sys::debug_write(
-                alloc::format!("sessiond: the programs' account on memfsd failed: {e}\n")
-                    .as_bytes(),
-            );
-            root.close();
-            boot_root.close();
-            return Err(35);
-        }
-    };
+        "the programs'",
+    )?;
+    b.hold(programs_root.ch);
+    b.give(fs_mine);
     boot_root.close();
-    pending.0.push(programs_root.ch);
-    let sh_fs = match root.clone_conn(proto::file::rights::READ | proto::file::rights::ENUMERATE) {
-        Ok(f) => f,
-        Err(e) => {
-            sys::debug_write(
-                alloc::format!("sessiond: clone of the root failed: {e}\n").as_bytes(),
-            );
-            root.close();
-            return Err(35); // (`pending` closes `programs_root`)
-        }
-    };
-    pending.0.push(sh_fs.ch);
+    let sh_fs = root
+        .clone_conn(proto::file::rights::READ | proto::file::rights::ENUMERATE)
+        .map_err(|e| {
+            rt::println!("sessiond: clone of the root failed: {e:?}");
+            fs_failed(e)
+        })?;
+    b.hold(sh_fs.ch);
     // `/tmp`: a writable connection for the shell, which makes each program a private directory in it (UV2)
     let tmp_conn = root.open(
         b"tmp",
@@ -458,14 +627,24 @@ pub fn start_stack(
             | proto::file::rights::CREATE
             | proto::file::rights::ENUMERATE,
     );
+    b.give(root.ch);
     root.close();
-    if let Ok(t) = &tmp_conn {
-        pending.0.push(t.ch);
+    let tmp_conn = optional(tmp_conn.map_err(fs_failed))?;
+    if let Some(t) = &tmp_conn {
+        b.hold(t.ch);
     }
+    let mut others = [0u64; OTHERS];
+    let mut n_others = 0;
+    let mut keep = |p: u64| {
+        if let Some(slot) = others.get_mut(n_others) {
+            *slot = p;
+            n_others += 1;
+        }
+    };
     // `/dev`: the device directory server, one connection for the shell (best effort)
-    let dev_conn = (|| -> Option<rt::fs::Fs> {
-        let (dev_mine, dev_theirs) = chan().ok()?;
-        start(b"devd", alloc::vec![(Role::ServiceFs, 0)], &[dev_theirs]).ok()?;
+    let dev_conn = optional((|| -> Result<rt::fs::Fs, StartError> {
+        let (dev_mine, dev_theirs) = chan(b)?;
+        keep(services.start(b, b"devd", &[(Role::ServiceFs, 0)], &[dev_theirs], &[])?);
         let mut d = rt::fs::Fs::new(dev_mine);
         let c = d
             .clone_conn(
@@ -473,43 +652,48 @@ pub fn start_stack(
                     | proto::file::rights::WRITE
                     | proto::file::rights::ENUMERATE,
             )
-            .ok();
+            .map_err(fs_failed);
+        b.give(dev_mine);
         d.close();
         c
-    })();
+    })())?;
     if let Some(d) = &dev_conn {
-        pending.0.push(d.ch);
+        b.hold(d.ch);
     }
     // `/proc`: the process directory server (UV6). It gets the session job (to inspect, nothing else) and a control channel on
     // which the shell tells it about the programs it starts; the shell gets one connection to its root.
-    let proc_conn = (|| -> Option<(rt::fs::Fs, u64)> {
-        let (root_mine, root_theirs) = chan().ok()?;
-        let (ctl_mine, ctl_theirs) = chan().ok()?;
-        let job = sys::handle_duplicate(session, Rights::INSPECT.0 | Rights::TRANSFER.0);
-        if job.status != 0 {
-            return None;
-        }
-        let mut roles = alloc::vec![(Role::ServiceFs, 0), (Role::Job, 1), (Role::ServiceProc, 2)];
-        let mut hs = alloc::vec![root_theirs, job.a1 as u64, ctl_theirs];
-        if let Some((_, conn)) = &scope {
-            roles.push((Role::ServiceMemd, 3));
-            hs.push(*conn);
-        }
-        start(b"procd", roles, &hs).ok()?;
-        // (procd has its connection)
-        if let Some((_, conn)) = &scope {
-            pending.0.retain(|h| h != conn);
-        }
+    let proc_conn = optional((|| -> Result<(rt::fs::Fs, u64), StartError> {
+        let (root_mine, root_theirs) = chan(b)?;
+        let (ctl_mine, ctl_theirs) = chan(b)?;
+        let job = dup(b, session, Rights::INSPECT.0 | Rights::TRANSFER.0, 38)?;
+        let mut roles = [
+            (Role::ServiceFs, 0),
+            (Role::Job, 1),
+            (Role::ServiceProc, 2),
+            (Role::ServiceMemd, 3),
+        ];
+        let mut hs = [root_theirs, job, ctl_theirs, 0];
+        let n = match &scope {
+            Some((_, conn)) => {
+                hs[3] = *conn;
+                4
+            }
+            None => {
+                roles[3] = (Role::ServiceProc, 2);
+                3
+            }
+        };
+        keep(services.start(b, b"procd", &roles[..n], &hs[..n], &[])?);
         let mut d = rt::fs::Fs::new(root_mine);
         let c = d
             .clone_conn(proto::file::rights::READ | proto::file::rights::ENUMERATE)
-            .ok();
+            .map_err(fs_failed);
+        b.give(root_mine);
         d.close();
-        Some((c?, ctl_mine))
-    })();
-    if let Some((c, ctl)) = &proc_conn {
-        pending.0.push(c.ch);
-        pending.0.push(*ctl);
+        Ok((c?, ctl_mine))
+    })())?;
+    if let Some((c, _)) = &proc_conn {
+        b.hold(c.ch); // (`ctl_mine` is held already)
     }
     // the console server: the serial line, the terminal socket, the control channel (a session with a terminal socket of its
     // own has none: its shell reads a script from the socket)
@@ -518,28 +702,30 @@ pub fn start_stack(
         Term::Serial(serial) | Term::Backend(serial) => {
             let tty = sys::socket_create();
             if tty.status != 0 {
-                return Err(36);
+                return Err(refused(tty.status, 36));
             }
-            let (tty_console, tty_sh) = (tty.a1 as u64, tty.a2 as u64);
-            pending.0.push(tty_sh);
-            let (ctl_console, ctl_sh) = chan()?;
-            pending.0.push(ctl_sh);
-            let serial_dup = sys::handle_duplicate(serial, Rights::SAME.0);
-            if serial_dup.status != 0 {
-                return Err(37);
-            }
-            let mut roles =
-                alloc::vec![(Role::Serial, 0), (Role::Tty, 1), (Role::ServiceConsole, 2)];
-            let mut hs = alloc::vec![serial_dup.a1 as u64, tty_console, ctl_console];
-            let mut env = Vec::new();
+            let (tty_console, tty_sh) = (b.hold(tty.a1 as u64), b.hold(tty.a2 as u64));
+            let (ctl_console, ctl_sh) = chan(b)?;
+            let serial_dup = dup(b, serial, Rights::SAME.0, 37)?;
+            let mut roles = [
+                (Role::Serial, 0),
+                (Role::Tty, 1),
+                (Role::ServiceConsole, 2),
+                (Role::ServiceTerm, 3),
+            ];
+            let mut hs = [serial_dup, tty_console, ctl_console, 0];
+            let mut n = 3;
+            let mut env: &[(&[u8], &[u8])] = &[];
             if matches!(term, Term::Backend(_)) {
-                let (mine, theirs) = chan()?;
+                let (mine, theirs) = chan(b)?;
                 term_init = Some(mine);
-                roles.push((Role::ServiceTerm, 3));
-                hs.push(theirs);
-                env.push(b"DETACHABLE=1".to_vec());
+                hs[3] = theirs;
+                n = 4;
+                env = &[(b"DETACHABLE", b"1")];
+            } else {
+                roles[3] = (Role::ServiceConsole, 2);
             }
-            let consoled = start_env(b"consoled", roles, &hs, env)?;
+            let consoled = services.start(b, b"consoled", &roles[..n], &hs[..n], env)?;
             (Some(consoled), tty_sh, Some(ctl_sh))
         }
         Term::Socket(h) => (None, h, None),
@@ -547,168 +733,191 @@ pub fn start_stack(
     // the volumes (FS-SPEC 5d, 5e): the device manager, the registry, the clock and the volume manager, best effort: a machine
     // with no disk, or a service that does not start, leaves the session without volumes and nothing else changed
     let with_volumes = matches!(term, Term::Serial(_) | Term::Backend(_));
-    let volumes = (|| -> Option<(rt::fs::Fs, rt::fs::Fs)> {
+    let volumes = optional((|| -> Result<(rt::fs::Fs, rt::fs::Fs), StartError> {
         if !with_volumes {
-            return None;
+            return Err(WITHOUT);
         }
-        let res = sys::handle_duplicate(powers.resource, Rights::SAME.0);
-        if res.status != 0 {
-            return None;
-        }
-        let res = res.a1 as u64;
-        let dup = |h: u64| {
-            let d = sys::handle_duplicate(h, Rights::SAME.0);
-            (d.status == 0).then_some(d.a1 as u64)
-        };
-        let (dm_mine, dm_theirs) = chan().ok()?;
+        let res = dup(b, powers.resource, Rights::SAME.0, 38)?;
+        let (dm_mine, dm_theirs) = chan(b)?;
         // the job the manager makes each driver's job under (IOMMU10): a child of the session's, to make jobs in and nothing more
-        let drivers = sys::job_create(session, &sys::NO_LIMITS);
-        if drivers.status != 0 {
-            return None;
-        }
-        let drivers = drivers.a1 as u64;
+        let drivers = b.hold(made(sys::job_create(session, &sys::NO_LIMITS), 38)?);
         mark_nonpaged(drivers);
-        let dj = sys::job_create(session, &sys::NO_LIMITS);
-        if dj.status == 0 {
-            mark_nonpaged(dj.a1 as u64);
-            devmgr_job.set(Some(dj.a1 as u64));
+        if let Some(dj) = optional(made(sys::job_create(session, &sys::NO_LIMITS), 38))? {
+            mark_nonpaged(dj);
+            services.devmgr_job = b.hold(dj);
         }
         let for_mgr = sys::handle_duplicate(drivers, Rights::MANAGE.0 | Rights::TRANSFER.0);
-        sys::handle_close(drivers);
-        if for_mgr.status != 0 {
-            return None;
-        }
-        start(
+        b.close(drivers);
+        let for_mgr = b.hold(made(for_mgr, 38)?);
+        let res_dup = dup(b, res, Rights::SAME.0, 38)?;
+        let image_dup = dup(b, image_vmo, Rights::SAME.0, 34)?;
+        keep(services.start(
+            b,
             b"devmgr",
-            alloc::vec![
+            &[
                 (Role::Resource, 0),
                 (Role::BootImage, 1),
                 (Role::Job, 2),
-                (Role::ServiceDevmgr, 3)
+                (Role::ServiceDevmgr, 3),
             ],
-            &[dup(res)?, dup(image_vmo)?, for_mgr.a1 as u64, dm_theirs],
-        )
-        .ok()?;
-        sys::handle_close(res);
-        let (reg_mine, reg_theirs) = chan().ok()?;
-        start(
+            &[res_dup, image_dup, for_mgr, dm_theirs],
+            &[],
+        )?);
+        b.close(res);
+        let (reg_mine, reg_theirs) = chan(b)?;
+        keep(services.start(
+            b,
             b"registryd",
-            alloc::vec![(Role::ServiceRegistry, 0)],
+            &[(Role::ServiceRegistry, 0)],
             &[reg_theirs],
-        )
-        .ok()?;
+            &[],
+        )?);
         let mut reg = rt::fs::Fs::new(reg_mine);
         // `/svc/memd` (T322): the registry forwards the opens of it to this session's scope at `memd` (the volume servers register as pagers through it)
         if let Some((listener, _)) = &scope {
-            if let Some(l) = dup(*listener) {
-                let _ = reg.publish(b"memd", l);
+            if let Some(l) = optional(dup(b, *listener, Rights::SAME.0, 38))? {
+                b.give(l); // (a publish takes it, and closes it if it fails)
+                optional(reg.publish(b"memd", l).map_err(fs_failed))?;
             }
         }
         // the clock service is a second client of the device manager
-        let (cd_mine, cd_theirs) = chan().ok()?;
-        if !proto::devmgr::encode_connect(1).is_ok_and(|req| {
-            sys::channel_write(dm_mine, req.as_ptr(), req.len(), &cd_theirs, 1).status == 0
-        }) {
-            return None;
+        let (cd_mine, cd_theirs) = chan(b)?;
+        let req = proto::devmgr::encode_connect(1)?;
+        let w = sys::channel_write(dm_mine, req.as_ptr(), req.len(), &cd_theirs, 1);
+        if w.status != 0 {
+            return Err(refused(w.status, 30));
         }
-        if sys::object_wait(dm_mine, rt::abi::signals::READABLE, sys::clock_get() + 3000).status
-            != 0
-        {
-            return None;
+        b.give(cd_theirs);
+        let w = sys::object_wait(dm_mine, rt::abi::signals::READABLE, sys::clock_get() + 3000);
+        if w.status != 0 {
+            return Err(refused(w.status, 30));
         }
         let mut rb = [0u8; 16];
-        sys::channel_read(dm_mine, rb.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
-        let clock_pub = reg.clone_conn(proto::file::rights::ALL).ok()?;
-        start(
+        let r = sys::channel_read(dm_mine, rb.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
+        if r.status != 0 {
+            return Err(refused(r.status, 30));
+        }
+        // (refused for room, the device manager closed the clock's end: the login fails rather than go without a clock unsaid)
+        use proto::devmgr::Status as Dm;
+        if matches!(
+            proto::devmgr::decode_reply(&rb[..r.a1]),
+            Some((_, Dm::NoMemory | Dm::Quota))
+        ) {
+            return Err(StartError::Memory);
+        }
+        let clock_pub = reg
+            .clone_conn(proto::file::rights::ALL)
+            .map_err(fs_failed)?;
+        b.hold(clock_pub.ch);
+        keep(services.start(
+            b,
             b"clockd",
-            alloc::vec![(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
+            &[(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
             &[cd_mine, clock_pub.ch],
-        )
-        .ok()?;
+            &[],
+        )?);
         // the AF_UNIX record service (D31): a socket description that several processes hold has its state here
-        let unix_pub = reg.clone_conn(proto::file::rights::ALL).ok()?;
-        start(
+        let unix_pub = reg
+            .clone_conn(proto::file::rights::ALL)
+            .map_err(fs_failed)?;
+        b.hold(unix_pub.ch);
+        keep(services.start(
+            b,
             b"unixd",
-            alloc::vec![(Role::ServiceRegistry, 0)],
+            &[(Role::ServiceRegistry, 0)],
             &[unix_pub.ch],
-        )
-        .ok()?;
-        let vol_pub = reg.clone_conn(proto::file::rights::ALL).ok()?;
-        start(
+            &[],
+        )?);
+        let vol_pub = reg
+            .clone_conn(proto::file::rights::ALL)
+            .map_err(fs_failed)?;
+        b.hold(vol_pub.ch);
+        let image_dup = dup(b, image_vmo, Rights::SAME.0, 34)?;
+        keep(services.start(
+            b,
             b"volmgr",
-            alloc::vec![
+            &[
                 (Role::ServiceDevmgr, 0),
                 (Role::ServiceRegistry, 1),
-                (Role::BootImage, 2)
+                (Role::BootImage, 2),
             ],
-            &[dm_mine, vol_pub.ch, dup(image_vmo)?],
-        )
-        .ok()?;
+            &[dm_mine, vol_pub.ch, image_dup],
+            &[],
+        )?);
         // the shell may open volumes and may not publish
         let sh_reg = reg
             .clone_conn(proto::file::rights::ALL & !proto::file::rights::PUBLISH)
-            .ok()?;
-        Some((reg, sh_reg))
-    })();
+            .map_err(fs_failed)?;
+        b.hold(sh_reg.ch);
+        // (`reg_mine` stays held until the stack takes the connection)
+        Ok((reg, sh_reg))
+    })())?;
     // (devmgr holds its job now, if it started; ours is not needed)
-    if let Some(j) = devmgr_job.take() {
-        sys::handle_close(j);
+    if services.devmgr_job != 0 {
+        b.close(services.devmgr_job);
+        services.devmgr_job = 0;
     }
     // (the registry holds the scope's listener now, or there is no registry: this one is not needed)
     if let Some((listener, _)) = &scope {
-        pending.0.retain(|h| h != listener);
-        sys::handle_close(*listener);
+        b.close(*listener);
     }
     let (registry, sh_registry) = match volumes {
         Some((r, s)) => (Some(r), Some(s)),
         None => (None, None),
     };
-    if let Some(r) = &sh_registry {
-        pending.0.push(r.ch);
-    }
-    let mut sh_roles = alloc::vec![
-        (Role::Tty, 0),
-        (Role::ServiceFs, 1),
-        (Role::ServiceLaunch, 2)
-    ];
-    let mut sh_handles = alloc::vec![tty_sh, sh_fs.ch, launch_sh];
+    let mut roles = [(Role::Tty, 0u32); 16];
+    let mut hs = [0u64; 16];
+    let mut n = 0usize;
+    // (a role and the handle it names, at the next place)
+    let mut add = |role: Role, h: u64| {
+        // INVARIANT: the shell is given at most ten handles
+        roles[n] = (role, n as u32);
+        hs[n] = h;
+        n += 1;
+    };
+    add(Role::Tty, tty_sh);
+    add(Role::ServiceFs, sh_fs.ch);
+    add(Role::ServiceLaunch, launch_sh);
     let mut halt_init = None;
     if let Some(ctl_sh) = ctl_sh {
-        let (hi, halt_sh) = chan()?;
-        pending.0.push(halt_sh);
+        let (hi, halt_sh) = chan(b)?;
         halt_init = Some(hi);
-        sh_roles.push((Role::ServiceConsole, 3));
-        sh_roles.push((Role::ServiceInit, 4));
-        sh_handles.push(ctl_sh);
-        sh_handles.push(halt_sh);
+        add(Role::ServiceConsole, ctl_sh);
+        add(Role::ServiceInit, halt_sh);
     }
-    if let Some(r) = sh_registry {
-        sh_roles.push((Role::ServiceRegistry, sh_handles.len() as u32));
-        sh_handles.push(r.ch);
+    if let Some(r) = &sh_registry {
+        add(Role::ServiceRegistry, r.ch);
     }
-    if let Ok(t) = tmp_conn {
-        sh_roles.push((Role::TmpDir, sh_handles.len() as u32));
-        sh_handles.push(t.ch);
+    if let Some(t) = &tmp_conn {
+        add(Role::TmpDir, t.ch);
     }
-    sh_roles.push((Role::FsRoot, sh_handles.len() as u32));
-    sh_handles.push(programs_root.ch);
-    if let Some(d) = dev_conn {
-        sh_roles.push((Role::DevDir, sh_handles.len() as u32));
-        sh_handles.push(d.ch);
+    add(Role::FsRoot, programs_root.ch);
+    if let Some(d) = &dev_conn {
+        add(Role::DevDir, d.ch);
     }
-    if let Some((c, ctl)) = proc_conn {
-        sh_roles.push((Role::ProcDir, sh_handles.len() as u32));
-        sh_handles.push(c.ch);
-        sh_roles.push((Role::ServiceProc, sh_handles.len() as u32));
-        sh_handles.push(ctl);
+    if let Some((c, ctl)) = &proc_conn {
+        add(Role::ProcDir, c.ch);
+        add(Role::ServiceProc, *ctl);
     }
-    pending.0.clear(); // (the shell's startup message takes them)
-    let sh = start_env(
+    let sh = services.start(
+        b,
         who.profile.shell.as_bytes(),
-        sh_roles,
-        &sh_handles,
-        alloc::vec![[&b"PROFILE="[..], who.text.as_bytes()].concat()],
+        &roles[..n],
+        &hs[..n],
+        &[(b"PROFILE", who.text.as_bytes())],
     )?;
+    // the stack takes what is left of the start: every process, and the channels it answers on
+    for h in [launcher, memfsd, sh]
+        .into_iter()
+        .chain(consoled)
+        .chain(halt_init)
+        .chain(term_init)
+        .chain(registry.as_ref().map(|r| r.ch))
+        .chain(others.into_iter().filter(|&h| h != 0))
+    {
+        b.give(h);
+    }
+    b.done = true;
     Ok(Stack {
         session,
         memfsd,
@@ -718,6 +927,7 @@ pub fn start_stack(
         halt: halt_init,
         registry,
         term: term_init,
+        others,
     })
 }
 
@@ -728,18 +938,21 @@ pub fn stop_stack(mut s: Stack) {
     // make every volume durable before the session's processes are killed (a volume server commits a couple of seconds
     // after a change; ending the session would lose that)
     if let Some(mut r) = s.registry.take() {
-        if let Ok(names) = r.read_dir() {
-            for e in names.iter().filter(|e| e.name.starts_with(b"vol-uuid-")) {
-                // (a volume that is listed and whose server is gone has nothing to make durable: the open is not made to wait)
-                if let Ok(mut v) = r.open(
-                    &e.name,
-                    proto::file::flags::DIRECTORY,
-                    proto::file::rights::READ | proto::file::rights::WRITE,
-                ) {
-                    let _ = v.sync();
-                    v.close();
+        match r.read_dir() {
+            Ok(names) => {
+                for e in names.iter().filter(|e| e.name.starts_with(b"vol-uuid-")) {
+                    // (a volume that is listed and whose server is gone has nothing to make durable: the open is not made to wait)
+                    if let Ok(mut v) = r.open(
+                        &e.name,
+                        proto::file::flags::DIRECTORY,
+                        proto::file::rights::READ | proto::file::rights::WRITE,
+                    ) {
+                        let _ = v.sync();
+                        v.close();
+                    }
                 }
             }
+            Err(e) => rt::println!("sessiond: the volumes could not be listed to sync them: {e:?}"),
         }
         r.close();
     }
@@ -758,14 +971,18 @@ pub fn stop_stack(mut s: Stack) {
     // can start in it any more.
     sys::job_kill(s.session, -1);
     sys::handle_close(s.session);
-    if let Some(h) = s.halt {
+    for h in s.others.into_iter().filter(|&h| h != 0) {
+        sys::handle_close(h);
+    }
+    for h in s.halt.into_iter().chain(s.term) {
         sys::handle_close(h);
     }
 }
 
 /// The supervisor (S4-SPEC section 10): start `memfsd`, `launcher`, `consoled` and `sh`; when the
 /// shell exits (or any service dies) end the session and start a fresh one; on `halt` end it and
-/// return 0, which lets the kernel run its leak checks and power off.
+/// return 0, which lets the kernel run its leak checks and power off. A start refused for room fails
+/// that login only (the module comment).
 pub fn supervise(
     powers: &Powers,
     serial: u64,
@@ -775,8 +992,7 @@ pub fn supervise(
     recovery: bool,
 ) -> i32 {
     let mut profiles = load_profiles(img, entries);
-    let profs: Vec<profile::Profile> = profiles.iter().map(|l| l.profile.clone()).collect();
-    if profile::check_homes_distinct(&profs).is_err() {
+    if profile::check_homes_distinct(profiles.iter().map(|l| &l.profile)).is_err() {
         rt::sys::debug_write(b"sessiond: two profiles share a home\n");
         return 43;
     }
@@ -790,10 +1006,7 @@ pub fn supervise(
         rt::sys::debug_write(b"sessiond: authd could not start\n");
         return 46;
     };
-    let mut console = Login {
-        serial,
-        pending: Vec::new(),
-    };
+    let mut console = Login::new(serial);
     use rt::abi::signals;
     use rt::sys;
     // Consecutive sessions that ended because a service died (a shell that exits is normal and
@@ -804,7 +1017,7 @@ pub fn supervise(
             sys::debug_write(b"sessiond: giving up after repeated service failures\n");
             return 40;
         }
-        let who = match choose_profile(
+        let (who, autologin) = match choose_profile(
             &mut console,
             &authd,
             &mut profiles,
@@ -814,31 +1027,76 @@ pub fn supervise(
             Ok(w) => w,
             Err(code) => return code,
         };
-        let stack = match start_stack(powers, Term::Serial(serial), image_vmo, img, entries, &who) {
-            Ok(s) => s,
-            Err(code) => {
-                sys::debug_write(b"sessiond: the session could not start\n");
-                return code;
-            }
+        let Some(who) = profiles.get(who) else {
+            return 49;
         };
         let port = sys::port_create();
         if port.status != 0 {
-            return 41;
+            if !room(port.status) {
+                return 41;
+            }
+            if let Err(code) = console.refused(autologin) {
+                return code;
+            }
+            continue;
         }
         let port = port.a1 as u64;
+        let stack = match start_stack(powers, Term::Serial(serial), image_vmo, img, entries, who) {
+            Ok(s) => s,
+            Err(e) => {
+                sys::handle_close(port);
+                sys::debug_write(b"sessiond: the session could not start\n");
+                match e {
+                    StartError::Memory => {
+                        if let Err(code) = console.refused(autologin) {
+                            return code;
+                        }
+                    }
+                    // (a service that ended while starting, most likely for memory: the login fails, and is not tried again by a timer)
+                    // (not counted against `failures`: every further try is the user's own)
+                    StartError::Ended => {
+                        console.say("login failed: the session could not start\r\n");
+                        if let Err(code) = console.wait_to_retry(autologin) {
+                            return code;
+                        }
+                    }
+                    StartError::Code(code) => return code,
+                }
+                continue;
+            }
+        };
         let watched = [
             Some(stack.sh),
             stack.consoled,
             Some(stack.launcher),
             Some(stack.memfsd),
         ];
+        // (a watch that is refused would leave the session unsupervised)
+        let mut unwatched = 0;
         for (i, h) in watched.iter().enumerate() {
             if let Some(h) = h {
-                sys::port_bind(port, *h, signals::TERMINATED, i as u64);
+                let r = sys::port_bind(port, *h, signals::TERMINATED, i as u64);
+                if r.status != 0 {
+                    unwatched = r.status;
+                }
             }
         }
         if let Some(h) = stack.halt {
-            sys::port_bind(port, h, signals::READABLE, 9);
+            let r = sys::port_bind(port, h, signals::READABLE, 9);
+            if r.status != 0 {
+                unwatched = r.status;
+            }
+        }
+        if unwatched != 0 {
+            stop_stack(stack);
+            sys::handle_close(port);
+            if !room(unwatched) {
+                return 42;
+            }
+            if let Err(code) = console.refused(autologin) {
+                return code;
+            }
+            continue;
         }
         let r = sys::port_wait(port, u64::MAX);
         sys::handle_close(port);
@@ -896,6 +1154,7 @@ pub struct Authd {
     next_id: core::cell::Cell<u32>,
 }
 
+/// **Start-up**: a refusal of the manager's own memory aborts.
 pub fn start_authd(
     image_vmo: u64,
     img: &[u8],
@@ -903,8 +1162,7 @@ pub fn start_authd(
     recovery: bool,
 ) -> Option<Authd> {
     use rt::abi::rights::Rights;
-    let e = entries.iter().find(|e| e.name == b"bin/authd")?;
-    let bin = img.get(e.offset as usize..(e.offset + e.size) as usize)?;
+    let bin = image_entry(img, entries, b"bin/authd")?;
     let c = rt::sys::channel_create();
     if c.status != 0 {
         return None;
@@ -920,7 +1178,7 @@ pub fn start_authd(
         &[],
         &[(Role::ServiceAuth, 0), (Role::BootImage, 1)],
     )
-    .ok()?;
+    .or_abort("authd's startup message");
     let bytes = startup.encode_inline().ok()?;
     rt::spawn::spawn(bin, &bytes, &[theirs, image.a1 as u64]).ok()?;
     Some(Authd {
@@ -929,69 +1187,123 @@ pub fn start_authd(
     })
 }
 
+/// What `authd` answered, in the caller's frame: reading it takes no room, so nothing can fail after `authd` has acted.
+pub struct Reply {
+    buf: [u8; 128],
+    n: usize,
+}
+
+impl Reply {
+    pub fn bytes(&self) -> &[u8] {
+        &self.buf[..self.n]
+    }
+}
+
 impl Authd {
-    /// One request, one reply, a `channel_call` made once with no deadline (a lost `authd` answers `gone`).
-    pub fn ask(&self, req: &str) -> String {
+    /// One request, one reply, a `channel_call` made once with no deadline (a lost `authd` answers `gone`). `NoMemory`: the call was refused
+    /// for room, which is no answer of `authd`'s.
+    pub fn ask(&self, req: &str) -> Result<Reply, NoMemory> {
         let mut buf = [0u8; 128];
-        match rt::rpc::call(self.ch, req.as_bytes(), &[], &mut buf, &mut [], u64::MAX) {
-            Ok((n, _)) => String::from_utf8_lossy(&buf[..n]).into_owned(),
-            Err(_) => String::from("gone"),
-        }
+        let n = match rt::rpc::call(self.ch, req.as_bytes(), &[], &mut buf, &mut [], u64::MAX) {
+            Ok((n, _)) => n.min(buf.len()),
+            Err(e) if room(e.status()) => return Err(NoMemory),
+            Err(_) => {
+                buf[..4].copy_from_slice(b"gone");
+                4
+            }
+        };
+        Ok(Reply { buf, n })
     }
 
     /// One credential set, `authd`'s only request that changes state: it carries a number first (OD208), which `authd` checks and nothing more
     /// (this client waits for the reply without a timeout and never sends a request again).
-    pub fn set(&self, name: &str, pw: &str) -> String {
+    pub fn set(&self, name: &str, pw: &str) -> Result<Reply, NoMemory> {
         let id = self.next_id.get();
         self.next_id.set(id.wrapping_add(1).max(1));
-        self.ask(&alloc::format!("set {id} {name} {pw}"))
+        let mut req = FString::new();
+        try_format!(&mut req, "set {id} {name} {pw}")?;
+        self.ask(&req)
     }
 
-    pub fn count(&self) -> usize {
-        self.ask("count").parse().unwrap_or(0)
+    pub fn count(&self) -> Result<usize, NoMemory> {
+        Ok(core::str::from_utf8(self.ask("count")?.bytes())
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0))
     }
+}
+
+/// The most bytes of a line typed at a prompt (less than the console's `CANON_MAX`): what `authd`'s request has room for.
+const LINE_MAX: usize = 200;
+
+/// Why there is no line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineError {
+    /// The terminal is gone.
+    Gone,
+    Memory,
+    /// The manager ends, with this code.
+    Exit(i32),
 }
 
 /// The login prompts, on the serial line (before the console server of a session exists, and after it is gone).
 pub struct Login {
     pub serial: u64,
-    pub pending: Vec<u8>,
+    /// Read and not yet used: `pending[at..len]`.
+    pending: [u8; 64],
+    at: usize,
+    len: usize,
 }
 
 impl Login {
+    pub fn new(serial: u64) -> Login {
+        Login {
+            serial,
+            pending: [0; 64],
+            at: 0,
+            len: 0,
+        }
+    }
+
     pub fn say(&self, text: &str) {
         let _ = io::write_all(self.serial, text.as_bytes());
     }
 
-    /// Show `prompt`, read one line (echoed unless `secret`); `None` when the terminal is gone.
-    pub fn line(&mut self, prompt: &str, secret: bool) -> Option<String> {
-        self.say(prompt);
-        let mut line: Vec<u8> = Vec::new();
+    /// One line into `out`, its length (echoed unless `secret`); `None` when the terminal is gone. Takes no room.
+    fn read_line(&mut self, secret: bool, out: &mut [u8; LINE_MAX]) -> Option<usize> {
+        let mut n = 0;
         loop {
-            if self.pending.is_empty() {
-                let mut buf = [0u8; 64];
-                match io::read(self.serial, &mut buf) {
+            if self.at == self.len {
+                match io::read(self.serial, &mut self.pending) {
                     Ok(0) | Err(_) => return None,
-                    Ok(n) => self.pending.extend_from_slice(&buf[..n]),
+                    Ok(got) => {
+                        self.at = 0;
+                        self.len = got;
+                    }
                 }
             }
-            let b = self.pending.remove(0);
+            let b = self.pending[self.at];
+            self.at += 1;
             match b {
                 b'\r' | b'\n' => {
                     // (a \n straight after \r belongs to the same Enter)
-                    if b == b'\r' && self.pending.first() == Some(&b'\n') {
-                        self.pending.remove(0);
+                    if b == b'\r' && self.at < self.len && self.pending[self.at] == b'\n' {
+                        self.at += 1;
                     }
                     self.say("\r\n");
-                    return Some(String::from_utf8_lossy(&line).into_owned());
+                    return Some(n);
                 }
                 0x7f | 0x08 => {
-                    if line.pop().is_some() && !secret {
-                        self.say("\x08 \x08");
+                    if n > 0 {
+                        n -= 1;
+                        if !secret {
+                            self.say("\x08 \x08");
+                        }
                     }
                 }
-                b if b >= 0x20 && line.len() < 200 => {
-                    line.push(b);
+                b if b >= 0x20 && n < LINE_MAX => {
+                    out[n] = b;
+                    n += 1;
                     if !secret {
                         self.say(core::str::from_utf8(&[b]).unwrap_or("?"));
                     }
@@ -1000,120 +1312,202 @@ impl Login {
             }
         }
     }
+
+    /// Show `prompt`, read one line (echoed unless `secret`).
+    pub fn line(&mut self, prompt: &str, secret: bool) -> Result<FString, LineError> {
+        self.say(prompt);
+        let mut buf = [0u8; LINE_MAX];
+        let n = self.read_line(secret, &mut buf).ok_or(LineError::Gone)?;
+        lossy(&buf[..n]).map_err(|NoMemory| LineError::Memory)
+    }
+
+    /// A login was refused for room: said, and, where nothing else would wait for the user (an autologin), Enter is what asks for it again.
+    /// `Err` is the manager's exit code (the terminal is gone).
+    pub fn refused(&mut self, autologin: bool) -> Result<(), i32> {
+        rt::sys::debug_write(b"sessiond: login failed: out of memory\n");
+        self.say("login failed: out of memory\r\n");
+        self.wait_to_retry(autologin)
+    }
+
+    /// After a start that failed: the next one is the user's to ask for (nothing is tried again by itself).
+    pub fn wait_to_retry(&mut self, autologin: bool) -> Result<(), i32> {
+        if autologin {
+            self.say("press Enter to try again\r\n");
+            let mut buf = [0u8; LINE_MAX];
+            self.read_line(false, &mut buf).ok_or(47)?;
+        }
+        Ok(())
+    }
 }
 
 /// A profile for the first user, made by the setup session: the image's shared home, no extra program grants.
-pub fn setup_profile(name: &str) -> Option<Loaded> {
-    let text = alloc::format!("{{ \"name\": \"{name}\", \"uid\": 1000, \"home\": \"home\" }}");
-    let p = profile::Profile::parse(&text).ok()?;
-    Some(Loaded { profile: p, text })
+pub fn setup_profile(name: &str) -> Result<Option<Loaded>, NoMemory> {
+    let mut text = FString::new();
+    try_format!(
+        &mut text,
+        "{{ \"name\": \"{name}\", \"uid\": 1000, \"home\": \"home\" }}"
+    )?;
+    match profile::Profile::parse(&text) {
+        Ok(p) => Ok(Some(Loaded { profile: p, text })),
+        Err(profile::ProfileError::NoMemory) => Err(NoMemory),
+        Err(_) => Ok(None),
+    }
 }
 
-/// Decide who gets a session now (the boot policy of `auth::boot`), prompting as the plan says. `Err` is an exit code.
+/// One round of the prompts: `Ok(Some)` the profile (its index, and whether it was logged in without asking), `Ok(None)` ask again.
+fn prompt(
+    console: &mut Login,
+    authd: &Authd,
+    profiles: &mut FVec<Loaded>,
+    step: Step,
+) -> Result<Option<(usize, bool)>, LineError> {
+    let find = |profiles: &FVec<Loaded>, name: &str| {
+        profiles.iter().position(|l| *l.profile.name == *name)
+    };
+    let memory = |NoMemory| LineError::Memory;
+    match step {
+        Step::Autologin(i) => {
+            if let Some(l) = profiles.get(i) {
+                rt::println!("sessiond: autologin: {}", l.profile.name);
+            }
+            Ok(Some((i, true)))
+        }
+        // (the caller ends the manager for these two)
+        Step::Locked => Ok(None),
+        Step::Setup => {
+            // the setup session: it can create the first profile and its credential, and nothing else
+            let mut setup = auth::boot::Setup::new();
+            console.say("setup: this system has no users yet\r\n");
+            loop {
+                let name = console.line("new user name: ", false)?;
+                let Ok(name) = setup.create(&name) else {
+                    console.say("that name will not do (lower case letters, digits, - and _)\r\n");
+                    continue;
+                };
+                // (the profile and its place are made before the credential, so that a refusal changes nothing)
+                let Some(l) = setup_profile(name).map_err(memory)? else {
+                    return Err(LineError::Exit(49));
+                };
+                profiles.try_reserve(1).map_err(memory)?;
+                let pw = console.line("password: ", true)?;
+                if authd.set(name, &pw).map_err(memory)?.bytes() != b"ok" {
+                    console.say("the credential could not be set\r\n");
+                    return Err(LineError::Exit(48));
+                }
+                profiles.try_push(l).map_err(memory)?;
+                console.say("setup: done\r\n");
+                // the setup session has done its one thing and is gone; the new user's session starts
+                return Ok(Some((profiles.len() - 1, false)));
+            }
+        }
+        Step::Login => {
+            let name = console.line("login: ", false)?;
+            if name.is_empty() {
+                return Ok(None);
+            }
+            if name == "!reset" {
+                if authd.ask("reset-allowed").map_err(memory)?.bytes() != b"ok" {
+                    console.say(
+                        "recovery refused: it needs the console's recovery request at boot\r\n",
+                    );
+                    return Ok(None);
+                }
+                let who = console.line("reset which user: ", false)?;
+                let pw = console.line("new password: ", true)?;
+                let ok = find(profiles, &who).is_some()
+                    && authd.set(&who, &pw).map_err(memory)?.bytes() == b"ok";
+                console.say(if ok {
+                    "credential reset\r\n"
+                } else {
+                    "reset failed\r\n"
+                });
+                return Ok(None);
+            }
+            let pw = console.line("password: ", true)?;
+            let known = find(profiles, &name);
+            let mut req = FString::new();
+            try_format!(&mut req, "check {name} {pw}").map_err(memory)?;
+            if authd.ask(&req).map_err(memory)?.bytes() == b"ok" {
+                if let Some(i) = known {
+                    rt::println!("sessiond: login: {name}");
+                    return Ok(Some((i, false)));
+                }
+            }
+            console.say("login incorrect\r\n");
+            Ok(None)
+        }
+    }
+}
+
+/// What `auth::boot`'s plan comes to here.
+#[derive(Clone, Copy)]
+enum Step {
+    /// The profile at this index, without asking.
+    Autologin(usize),
+    Setup,
+    Login,
+    Locked,
+}
+
+/// The boot policy's facts now, and its plan.
+fn plan(
+    authd: &Authd,
+    profiles: &FVec<Loaded>,
+    autologin_enabled: bool,
+    recovery: bool,
+) -> Result<Step, NoMemory> {
+    let names = FVec::try_collect(profiles.iter().map(|l| l.profile.name.as_str()))?;
+    let auto = match profile::pick_autologin(profiles.iter().map(|l| &l.profile)) {
+        Ok(p) => p.map(|p| p.name.as_str()),
+        Err(_) => None,
+    };
+    let decided = auth::boot::decide(&auth::boot::Facts {
+        profiles: &names,
+        autologin_profile: auto,
+        autologin_enabled,
+        credentials: authd.count()?,
+        recovery_requested: recovery,
+    });
+    Ok(match decided {
+        auth::boot::Plan::Autologin(n) => match names.iter().position(|&x| x == n) {
+            Some(i) => Step::Autologin(i),
+            None => Step::Locked,
+        },
+        auth::boot::Plan::Setup => Step::Setup,
+        auth::boot::Plan::Login | auth::boot::Plan::LoginWithRecovery => Step::Login,
+        auth::boot::Plan::Locked => Step::Locked,
+    })
+}
+
+/// Decide who gets a session now (the boot policy of `auth::boot`), prompting as the plan says: the profile's index, and whether it was logged in
+/// without asking. `Err` is an exit code.
 pub fn choose_profile(
     console: &mut Login,
     authd: &Authd,
-    profiles: &mut Vec<Loaded>,
+    profiles: &mut FVec<Loaded>,
     autologin_enabled: bool,
     recovery: bool,
-) -> Result<Loaded, i32> {
+) -> Result<(usize, bool), i32> {
     loop {
-        let names: Vec<&str> = profiles.iter().map(|l| l.profile.name.as_str()).collect();
-        let profs: Vec<profile::Profile> = profiles.iter().map(|l| l.profile.clone()).collect();
-        let auto = match profile::pick_autologin(&profs) {
-            Ok(p) => p.map(|p| p.name.as_str()),
-            Err(_) => None,
+        let step = match plan(authd, profiles, autologin_enabled, recovery) {
+            Ok(p) => p,
+            // (nothing was asked: the next try waits for Enter)
+            Err(NoMemory) => {
+                console.refused(true)?;
+                continue;
+            }
         };
-        let facts = auth::boot::Facts {
-            profiles: &names,
-            autologin_profile: auto,
-            autologin_enabled,
-            credentials: authd.count(),
-            recovery_requested: recovery,
-        };
-        match auth::boot::decide(&facts) {
-            auth::boot::Plan::Autologin(n) => {
-                rt::sys::debug_write(alloc::format!("sessiond: autologin: {n}\n").as_bytes());
-                if let Some(l) = profiles.iter().find(|l| l.profile.name == n) {
-                    return Ok(l.clone());
-                }
-            }
-            auth::boot::Plan::Locked => {
-                rt::sys::debug_write(b"sessiond: profiles exist but nobody can log in\n");
-                return Err(45);
-            }
-            auth::boot::Plan::Setup => {
-                // the setup session: it can create the first profile and its credential, and nothing else
-                let mut setup = auth::boot::Setup::new();
-                console.say("setup: this system has no users yet\r\n");
-                loop {
-                    let Some(name) = console.line("new user name: ", false) else {
-                        return Err(47);
-                    };
-                    let Ok(name) = setup.create(&name) else {
-                        console
-                            .say("that name will not do (lower case letters, digits, - and _)\r\n");
-                        continue;
-                    };
-                    let Some(pw) = console.line("password: ", true) else {
-                        return Err(47);
-                    };
-                    if authd.set(&name, &pw) != "ok" {
-                        console.say("the credential could not be set\r\n");
-                        return Err(48);
-                    }
-                    let Some(l) = setup_profile(&name) else {
-                        return Err(49);
-                    };
-                    profiles.push(l.clone());
-                    console.say("setup: done\r\n");
-                    // the setup session has done its one thing and is gone; the new user's session starts
-                    return Ok(l);
-                }
-            }
-            auth::boot::Plan::Login | auth::boot::Plan::LoginWithRecovery => {
-                let Some(name) = console.line("login: ", false) else {
-                    return Err(47);
-                };
-                if name.is_empty() {
-                    continue;
-                }
-                if name == "!reset" {
-                    if authd.ask("reset-allowed") != "ok" {
-                        console.say(
-                            "recovery refused: it needs the console's recovery request at boot\r\n",
-                        );
-                        continue;
-                    }
-                    let Some(who) = console.line("reset which user: ", false) else {
-                        return Err(47);
-                    };
-                    let Some(pw) = console.line("new password: ", true) else {
-                        return Err(47);
-                    };
-                    let ok = profiles.iter().any(|l| l.profile.name == who)
-                        && authd.set(&who, &pw) == "ok";
-                    console.say(if ok {
-                        "credential reset\r\n"
-                    } else {
-                        "reset failed\r\n"
-                    });
-                    continue;
-                }
-                let Some(pw) = console.line("password: ", true) else {
-                    return Err(47);
-                };
-                let known = profiles.iter().find(|l| l.profile.name == name);
-                if authd.ask(&alloc::format!("check {name} {pw}")) == "ok" {
-                    if let Some(l) = known {
-                        rt::sys::debug_write(
-                            alloc::format!("sessiond: login: {name}\n").as_bytes(),
-                        );
-                        return Ok(l.clone());
-                    }
-                }
-                console.say("login incorrect\r\n");
-            }
+        if matches!(step, Step::Locked) {
+            rt::sys::debug_write(b"sessiond: profiles exist but nobody can log in\n");
+            return Err(45);
+        }
+        match prompt(console, authd, profiles, step) {
+            Ok(Some(who)) => return Ok(who),
+            Ok(None) => {}
+            Err(LineError::Gone) => return Err(47),
+            Err(LineError::Exit(code)) => return Err(code),
+            // (the next round prompts, and so waits for the user)
+            Err(LineError::Memory) => console.refused(false)?,
         }
     }
 }

@@ -42,6 +42,9 @@ pub static CRASH_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crash.el
 /// The interactive supervisor (`init`, S4a): the first program of the interactive boot.
 #[cfg_attr(not(feature = "interactive"), allow(dead_code))]
 pub static INIT_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/init.elf"));
+/// `init`'s test aids (FA9): what the `repl` build starts in its place.
+#[cfg(feature = "repl")]
+pub static INITDEMO_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/initdemo.elf"));
 /// The boot image (S4-SPEC section 3): every user program and the fixture files, as one
 /// archive that becomes a read-only VMO for `init`.
 pub static BOOT_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bootimg.bin"));

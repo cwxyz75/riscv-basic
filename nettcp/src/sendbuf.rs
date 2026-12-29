@@ -1,8 +1,8 @@
 //! S, the send buffer (S9-SPEC 5.4): a ring holding everything taken from the application and not yet acknowledged.
-use alloc::vec::Vec;
+use falloc::FVec;
 
 pub struct SendBuf {
-    buf: Vec<u8>,
+    buf: FVec<u8>,
     head: usize,
     len: usize,
 }

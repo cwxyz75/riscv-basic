@@ -10,20 +10,21 @@
 #![no_std]
 #![no_main]
 
-extern crate alloc;
-
+use falloc::{FVec, OrAbort};
 use proto::startup::Role;
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 
 #[path = "../session.rs"]
 mod session;
 
-fn read_image(vmo: u64) -> Option<alloc::vec::Vec<u8>> {
+/// The boot image, whole (start-up: a refusal aborts).
+fn read_image(vmo: u64) -> Option<FVec<u8>> {
     let size = rt::sys::vmo_size(vmo);
     if size.status != 0 {
         return None;
     }
-    let mut img = alloc::vec![0u8; size.a1];
+    let mut img = FVec::new();
+    img.try_resize(size.a1, 0u8).or_abort("the boot image");
     for (i, chunk) in img.chunks_mut(32 * 1024).enumerate() {
         if rt::sys::vmo_read(vmo, (i * 32 * 1024) as u64, chunk.as_mut_ptr(), chunk.len()).status
             != 0
@@ -52,8 +53,12 @@ pub fn app_main() -> i32 {
     let Some(img) = read_image(image_vmo) else {
         return 4;
     };
-    let Ok(entries) = proto::bootimg::parse(&img) else {
-        return 5;
+    let entries = match proto::bootimg::parse(&img) {
+        Ok(e) => e,
+        Err(proto::bootimg::BootImageError::NoMemory) => {
+            Err(falloc::NoMemory).or_abort("the image's table")
+        }
+        Err(_) => return 5,
     };
     let powers = session::Powers {
         root_job,

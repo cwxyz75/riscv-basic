@@ -409,6 +409,7 @@ name = "init"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "auth",
  "basic",
  "basic-script",
  "falloc",
@@ -433,6 +434,7 @@ dependencies = [
  "rngcore",
  "rt",
  "shell-core",
+ "supervise",
  "svc",
  "virtio",
 ]
@@ -667,6 +669,7 @@ dependencies = [
  "netwire",
  "rngcore",
  "smoltcp",
+ "svc",
 ]
 
 [[package]]
@@ -686,10 +689,11 @@ version = "0.1.0"
 name = "nettcp"
 version = "0.1.0"
 dependencies = [
+ "failalloc",
+ "falloc",
  "heapcore",
  "netsim",
  "netwire",
- "svc",
 ]
 
 [[package]]
@@ -794,6 +798,8 @@ name = "profile"
 version = "0.1.0"
 dependencies = [
  "data",
+ "failalloc",
+ "falloc",
  "mounts",
  "names",
  "proto",
