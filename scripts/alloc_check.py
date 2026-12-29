@@ -394,8 +394,9 @@ class Workspace:
                             changed = True
                     else:
                         third.add(pkg)
-                        self.requests.append((pkg, frozenset(d.get("features", [])) | dep_feats.get(key, set()), d.get("default-features", True)))
-                        sig = "default-features=%s features=%s" % ("on" if d.get("default-features", True) else "off", ",".join(sorted(d.get("features", []))) or "none")
+                        asked = set(d.get("features", [])) | dep_feats.get(key, set())
+                        self.requests.append((pkg, frozenset(asked), d.get("default-features", True)))
+                        sig = "default-features=%s features=%s" % ("on" if d.get("default-features", True) else "off", ",".join(sorted(asked)) or "none")
                         self.sigs.setdefault(pkg, set()).add(sig)
         return want, third
 
@@ -498,6 +499,9 @@ def expand(table, deps, feats, default):
                 else:
                     dep_on.add(d)
                     dep_feats.setdefault(d, set()).add(ft)
+                    # (cargo turns the feature of an optional dependency's own name on too, unless `dep:` hides it)
+                    if d in table or (d in optional and d not in explicit):
+                        stack.append(d)
             else:
                 stack.append(e)
     for d, ft in weak:
@@ -544,10 +548,11 @@ def third_features(packages, requests, dirs):
 
 
 def cfg_holds(expr, features):
-    """A `cfg` predicate over features (`feature = "x"`, all, any, not, test); anything else is taken to hold, so that it cannot hide an import."""
+    """A `cfg` predicate over features (`feature = "x"`, all, any, not, test): False only when the features decide it is off. Anything else is
+    unknown, also under `not`, so that it cannot hide an import."""
     toks = re.findall(r'[A-Za-z_][A-Za-z0-9_]*|"[^"]*"|[(),=]', expr)
 
-    def pred(i):
+    def pred(i):  # -> (True, False or None for unknown, the next token)
         word = toks[i]
         i += 1
         if i < len(toks) and toks[i] == "(":
@@ -559,29 +564,39 @@ def cfg_holds(expr, features):
                     i += 1
             i += 1
             if word == "all":
-                return all(vals), i
+                return (False if False in vals else None if None in vals else True), i
             if word == "any":
-                return any(vals), i
+                return (True if True in vals else None if None in vals else False), i
             if word == "not":
-                return (not vals[0]), i
-            return True, i
+                return (None if vals[0] is None else not vals[0]), i
+            return None, i
         if i < len(toks) and toks[i] == "=":
             val = toks[i + 1].strip('"')
-            return (val in features if word == "feature" else True), i + 2
-        return word != "test", i
+            return (val in features if word == "feature" else None), i + 2
+        return (False if word == "test" else None), i
 
-    return pred(0)[0]
+    return pred(0)[0] is not False
 
 
-def alloc_imports(src, features):
-    """The files of `src/src` that declare `extern crate alloc` under no `cfg` that the features turn off."""
+def library_files(src):
+    """A crate's library sources: `src/`, and the directory of `[lib] path` when that is elsewhere."""
+    files = list(rust_files(os.path.join(src, "src")))
+    lib = manifest_of(src).get("lib", {}).get("path")
+    if lib:
+        root = os.path.normpath(os.path.join(src, lib))
+        if root not in files:
+            files += list(rust_files(os.path.dirname(root)))
+    return files
+
+
+def alloc_imports(files, features):
+    """The files that declare `extern crate alloc` under no `cfg` that the features turn off."""
     out = []
-    for p in rust_files(os.path.join(src, "src")):
+    for p in files:
         text = strip_rust(read(p), strings=False)
-        text = re.sub(r"(?m)//.*$", "", text)
         for m in re.finditer(r"\bextern\s+crate\s+alloc\b", text):
             # the attributes right above it
-            head = text[: m.start()].rstrip()
+            head = re.sub(r"\bpub(\s*\([^()]*\))?$", "", text[: m.start()].rstrip()).rstrip()
             gated = False
             while head.endswith("]"):
                 depth, i = 0, len(head) - 1
@@ -680,20 +695,28 @@ def check(root, report=False, registry=None):
             errs.append("third-party crate `%s` is at %s in Cargo.lock and the whitelist of %s says %s: look at what changed, then write the new version" % (name, ver, ALLOW, w[0]))
     dirs = registry_dirs() if registry is None else registry
     on = third_features(list(pk), ws.requests, dirs)
-    unseen = []
+    # (a crate with no source hides what it asks of the crates below it, so none of those is verified either)
+    unseen = set()
+    todo = [k for k in pk if not source_of(k[0], k[1], dirs) or not library_files(source_of(k[0], k[1], dirs))]
+    while todo:
+        k = todo.pop()
+        if k in unseen:
+            continue
+        unseen.add(k)
+        for d in pk[k].get("dependencies", []):
+            parts = d.split()
+            todo += [q for q in pk if q[0] == parts[0] and (len(parts) < 2 or q[1] == parts[1])]
     for name, ver in sorted(pk):
         src = source_of(name, ver, dirs)
-        if not src:
-            unseen.append("%s %s" % (name, ver))
-            continue
-        hit = alloc_imports(src, on.get((name, ver), set()))
+        files = library_files(src) if src else []
+        hit = alloc_imports(files, on.get((name, ver), set()))
         if hit:
             errs.append(
                 "third-party crate `%s %s` declares `extern crate alloc` in %s with the features the closure enables (%s): it is not alloc-free"
                 % (name, ver, os.path.relpath(hit[0], src), ", ".join(sorted(on.get((name, ver), set()))) or "none")
             )
     if unseen:
-        rep.append("note: no source in cargo's registry, so \"no alloc\" is not verified here: %s" % ", ".join(unseen))
+        rep.append("note: no source in cargo's registry (of it, or of a crate that depends on it), so \"no alloc\" is not verified here: %s" % ", ".join("%s %s" % k for k in sorted(unseen)))
     rep[0] = "closure of %s: %d workspace crates, %d third-party packages" % (PACKAGE, len(members), len(pk))
     for name, sigs in sorted(ws.sigs.items()):
         why = white.get(name, ("", ""))[1]
@@ -835,7 +858,20 @@ def build(root, fault=None):
     leaf = '#![no_std]\n#[cfg(all(feature = "alloc", not(test)))]\nextern crate alloc;\n'
     if fault == "tp-alloc":
         leaf = "#![no_std]\nextern crate alloc;\n"
-    w("registry/tpleaf-0.1.0/Cargo.toml", '[package]\nname = "tpleaf"\nversion = "0.1.0"\n\n[features]\nalloc = []\n')
+    if fault == "tp-not-unknown":
+        leaf = '#![no_std]\n#[cfg(not(target_os = "windows"))]\nextern crate alloc;\n'
+    if fault == "tp-pub-gated":
+        leaf = '#![no_std]\n#[cfg(feature = "alloc")]\npub extern crate alloc;\n'
+    if fault == "tp-dep-slash":
+        leaf = '#![no_std]\n#[cfg(feature = "opt")]\nextern crate alloc;\n'
+    if fault == "tp-lib-path":
+        w("registry/tpleaf-0.1.0/lib/lib.rs", "#![no_std]\nextern crate alloc;\n")
+    leafman = '[package]\nname = "tpleaf"\nversion = "0.1.0"\n\n[features]\nalloc = []\n'
+    if fault == "tp-dep-slash":
+        leafman += 'default = ["opt/x"]\n\n[dependencies.opt]\nversion = "1"\noptional = true\n'
+    if fault == "tp-lib-path":
+        leafman += '\n[lib]\npath = "lib/lib.rs"\n'
+    w("registry/tpleaf-0.1.0/Cargo.toml", leafman)
     w("registry/tpleaf-0.1.0/src/lib.rs", leaf)
 
 
@@ -880,6 +916,10 @@ def self_test():
     expect("hatch", "daemon `d1` uses `into_box`")
     expect("tp-alloc", "third-party crate `tpleaf 0.1.0` declares `extern crate alloc`")
     expect("tp-says-nothing", "does not say \"no alloc\"")
+    expect("tp-not-unknown", "third-party crate `tpleaf 0.1.0` declares `extern crate alloc`")
+    expect("tp-pub-gated", None)
+    expect("tp-dep-slash", "third-party crate `tpleaf 0.1.0` declares `extern crate alloc`")
+    expect("tp-lib-path", "third-party crate `tpleaf 0.1.0` declares `extern crate alloc`")
     expect("or-abort-rise", "daemon `d2` has 2 `or_abort` sites")
     expect("or-abort-fall", "fewer than the table")
 

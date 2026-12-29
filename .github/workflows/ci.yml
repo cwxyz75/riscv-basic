@@ -68,7 +68,7 @@ jobs:
         with:
           fetch-depth: 0  # the append-only check of docs/records compares with origin/main
       - run: python3 scripts/check_docs.py
-      # FA2 (OD422, docs/reference/ALLOC-ALLOW.md): the daemons' closure links no alloc beyond the not-yet list, and holds no third-party crate the whitelist does
+      # FA2 (OD422, docs/reference/ALLOC-ALLOW.md): the daemons' closure links no alloc (falloc aside), and holds no third-party crate the whitelist does
       # not name. Python only (manifests and Cargo.lock), so it never skips: an edit of the list is a documentation change, and it is what the check reads.
       - name: The alloc check (the daemons' dependency closure)
         run: make alloc-check
