@@ -3267,3 +3267,56 @@ fn a_room_at_the_end_of_a_failing_pass_does_not_wait_for_a_record_the_bound_left
         done.iter().map(|d| d.result).collect::<Vec<_>>()
     );
 }
+
+/// The room's own grant meets the writer's record that cannot be written: the room ends with the writeback's error, not with `NO_SPACE`.
+#[test]
+fn a_room_that_meets_its_own_unwritable_record_ends_with_the_disks_error() {
+    let page = vec![1u8; PAGE as usize];
+    let mut f = failing_fs(6000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    g.set_lazy(true);
+    let w = open_file(&mut c, &mut k, &mut f, "w");
+    let d = open_file(&mut c, &mut k, &mut f, "d");
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, w, 0, PAGE, false),
+        Answer::Granted(64)
+    );
+    for p in 0..10 {
+        assert!(k.write(w, p * PAGE, &page));
+    }
+    let _ = pass(&mut g, &mut k, &mut c, &mut f);
+    let Answer::Granted(n) = g.request(&mut k, &mut c, &mut f, 0, d, 0, 64 * PAGE, false) else {
+        panic!("a grant was expected")
+    };
+    for p in 0..n {
+        assert!(k.write(d, p * PAGE, &page));
+    }
+    // (an interrupted write of w, never made again: it takes the rest of the limit)
+    let a = g.request(&mut k, &mut c, &mut f, 0, w, 1000 * PAGE, PAGE, false);
+    assert!(matches!(a, Answer::Granted(_)), "{a:?}");
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, w, 10 * PAGE, PAGE, false),
+        Answer::Refused(status::BUDGET)
+    );
+    g.make_room(
+        &mut k,
+        &mut c,
+        &mut f,
+        0,
+        1,
+        w,
+        (Some(10 * PAGE), PAGE),
+        Why::Budget,
+    )
+    .unwrap();
+    for _ in 0..3 {
+        let _ = pass(&mut g, &mut k, &mut c, &mut f);
+        g.serve_held(&mut k, &mut c, &mut f, 0);
+    }
+    let done = take_done(&mut g);
+    assert!(
+        matches!(&done[..], [d] if matches!(d.result, Err(RoomError::Op(_)))),
+        "{:?}",
+        done.iter().map(|d| d.result).collect::<Vec<_>>()
+    );
+}

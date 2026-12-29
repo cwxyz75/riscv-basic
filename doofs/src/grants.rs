@@ -1506,6 +1506,8 @@ impl Grants {
                 Answer::Granted(n) => Some(Ok((n * PAGE).saturating_sub(in_page).min(length))),
                 // (refused for space while records it named are still to be written: what they free is waited for, the pass is running; at its end the refusal stands)
                 Answer::Refused(st) if st == status::NO_SPACE && left && !idle => None,
+                // (at its end with such a record still there, the writeback's error says why: `settle` answers NO_SPACE for a device that failed)
+                Answer::Refused(st) if st == status::NO_SPACE && left => Some(Err(self.failure())),
                 // (the room is short of what a busy file holds, which an idle-only revoke does not take back: it waits, and is looked at again when the kernel says the file is idle (the notice), a writeback ends or a record is
                 // written. A writer is never answered "nothing allowed" for it: the library would fail the live writer with `BUDGET`, `Room::after`)
                 Answer::Refused(st)
