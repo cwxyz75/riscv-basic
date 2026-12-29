@@ -383,7 +383,7 @@ fn a_syn_is_retried_at_1_3_and_7_seconds_and_fails_at_15() {
     }
     assert_eq!(times, vec![1, 3, 7]);
     assert_eq!(t, 15_000 * MS, "failure at 15 s");
-    assert_eq!(a.take_events(), vec![Event::Reset(Reason::TimedOut)]);
+    assert_eq!(*a.take_events(), [Event::Reset(Reason::TimedOut)]);
 }
 
 #[test]
@@ -471,7 +471,7 @@ fn a_rst_is_acted_on_only_at_exactly_rcv_nxt() {
     // exact: the connection ends
     feed(&mut a, &seg(RST, 301, 0, 0, b""), 0, &mut lim);
     assert_eq!(a.state(), State::Closed);
-    assert_eq!(a.take_events(), vec![Event::Reset(Reason::PeerReset)]);
+    assert_eq!(*a.take_events(), [Event::Reset(Reason::PeerReset)]);
 }
 
 #[test]

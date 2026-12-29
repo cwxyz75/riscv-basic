@@ -8,7 +8,6 @@ use crate::reasm::Reasm;
 use crate::rto::{Rto, MS};
 use crate::sendbuf::SendBuf;
 use crate::seq;
-use alloc::vec::Vec;
 use netwire::tcp::{self, Header, Tcp};
 use netwire::Ip;
 
@@ -70,6 +69,63 @@ pub enum Event {
     /// A clean end (both FINs done, or TIME-WAIT over).
     Closed,
 }
+
+impl Event {
+    /// Is this the end of the connection?
+    fn is_end(self) -> bool {
+        matches!(self, Event::Reset(_) | Event::Closed)
+    }
+}
+
+/// The most events a connection holds untaken. One call emits at most two (`on_segment`: the handshake's `Connected` and a
+/// `PeerFin` on the same ACK; every other entry point one), and however many calls pass before `take_events`, there is one
+/// `Connected` (the handshake ends once), one `PeerFin` (`fin_rcvd`) and one end: a later end is not kept beside the first.
+pub const EVENTS_MAX: usize = 3;
+
+/// The events [`Conn::take_events`] took, in the order they happened.
+#[derive(Clone, Copy, Debug)]
+pub struct Events {
+    ev: [Event; EVENTS_MAX],
+    len: usize,
+}
+
+impl Events {
+    const fn new() -> Events {
+        Events {
+            ev: [Event::Closed; EVENTS_MAX],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, e: Event) {
+        if e.is_end() && self.iter().any(|x| x.is_end()) {
+            return;
+        }
+        debug_assert!(self.len < EVENTS_MAX, "more events than a connection has");
+        if let Some(slot) = self.ev.get_mut(self.len) {
+            *slot = e;
+            self.len += 1;
+        }
+    }
+}
+
+impl core::ops::Deref for Events {
+    type Target = [Event];
+    fn deref(&self) -> &[Event] {
+        &self.ev[..self.len]
+    }
+}
+
+impl IntoIterator for Events {
+    type Item = Event;
+    type IntoIter = core::iter::Take<core::array::IntoIter<Event, EVENTS_MAX>>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.ev.into_iter().take(self.len)
+    }
+}
+
+/// The most option bytes a TCP header carries.
+const OPTIONS_MAX: usize = 40;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -255,7 +311,7 @@ pub struct Conn {
     persist_deadline: Option<Instant>,
     persist_count: u32,
     timewait_deadline: Option<Instant>,
-    events: Vec<Event>,
+    events: Events,
     pub stats: Stats,
     dup_acks: u32,
     // ---- congestion control (5.7) ----
@@ -284,8 +340,6 @@ pub struct Conn {
     /// A passive connection made from a SYN with no buffers yet (`try_accept_unbuffered`): its rings are provided when the handshake's
     /// last ACK comes, so that a half-open connection costs a record and no more.
     unbuffered: bool,
-    /// The probe of the heap asked before a new out-of-order range is kept.
-    room: Option<crate::room::NodeRoom>,
 }
 
 impl Conn {
@@ -344,7 +398,7 @@ impl Conn {
             persist_deadline: None,
             persist_count: 0,
             timewait_deadline: None,
-            events: Vec::new(),
+            events: Events::new(),
             stats: Stats::default(),
             dup_acks: 0,
             cwnd: u32::MAX,
@@ -363,7 +417,6 @@ impl Conn {
             want_rcv: 0,
             notes: Notes::default(),
             unbuffered: false,
-            room: None,
         })
     }
 
@@ -555,20 +608,13 @@ impl Conn {
         let Some(sbuf) = SendBuf::try_new(self.cfg.snd_buf) else {
             return false;
         };
-        let Some(mut rbuf) = Reasm::try_with_slack(self.cfg.rcv_buf, slack) else {
+        let Some(rbuf) = Reasm::try_with_slack(self.cfg.rcv_buf, slack) else {
             return false;
         };
-        rbuf.set_room(self.room);
         self.sbuf = sbuf;
         self.rbuf = rbuf;
         self.unbuffered = false;
         true
-    }
-
-    /// Ask this probe before the connection keeps a new out-of-order range.
-    pub fn set_room(&mut self, room: Option<crate::room::NodeRoom>) {
-        self.room = room;
-        self.rbuf.set_room(room);
     }
 
     /// A passive connection is handed to an accept that asked for these limits: the buffers may grow to them (the autotuning ceilings are
@@ -638,8 +684,9 @@ impl Conn {
     pub fn send_mss(&self) -> usize {
         usize::from(self.peer_mss.min(self.cfg.mss).max(1))
     }
-    pub fn take_events(&mut self) -> Vec<Event> {
-        core::mem::take(&mut self.events)
+    /// The events since the last call (at most [`EVENTS_MAX`]).
+    pub fn take_events(&mut self) -> Events {
+        core::mem::replace(&mut self.events, Events::new())
     }
     /// Bytes that can still be written.
     pub fn send_space(&self) -> usize {
@@ -1504,12 +1551,17 @@ impl Conn {
     }
 
     /// The options of our SYN or SYN-ACK: the MSS, and the window scale if we offer it.
-    fn syn_options(&self) -> Vec<u8> {
-        let mut o = tcp::mss_option(self.cfg.mss).to_vec();
+    fn syn_options(&self) -> ([u8; OPTIONS_MAX], usize) {
+        let mut o = [0; OPTIONS_MAX];
+        let mss = tcp::mss_option(self.cfg.mss);
+        let mut n = mss.len();
+        o[..n].copy_from_slice(&mss);
         if let Some(shift) = self.ws_offer {
-            o.extend_from_slice(&tcp::wscale_option(shift));
+            let ws = tcp::wscale_option(shift);
+            o[n..n + ws.len()].copy_from_slice(&ws);
+            n += ws.len();
         }
-        o
+        (o, n)
     }
 
     fn start_rtx_if_idle(&mut self, now: Instant) {
@@ -1542,8 +1594,8 @@ impl Conn {
         if self.syn_pending {
             self.syn_pending = false;
             let first = self.snd_nxt == self.iss;
-            let opts = self.syn_options();
-            let n = self.build(tcp::SYN, self.iss, 0, &opts, out)?;
+            let (opts, len) = self.syn_options();
+            let n = self.build(tcp::SYN, self.iss, 0, &opts[..len], out)?;
             if first {
                 self.snd_nxt = self.iss.wrapping_add(1);
                 self.oldest_outstanding_since = now;
@@ -1557,7 +1609,7 @@ impl Conn {
         if self.synack_pending {
             self.synack_pending = false;
             let first = self.snd_nxt == self.iss;
-            let opts = self.syn_options();
+            let (opts, len) = self.syn_options();
             if self.rcv_adv == self.rcv_nxt {
                 // the first window we ever offer (the SYN-ACK has no earlier edge to respect)
                 self.rcv_adv = self
@@ -1565,7 +1617,7 @@ impl Conn {
                     .wrapping_add(self.rbuf.free().min(65535) as u32);
                 self.rcv_nom = self.rcv_adv;
             }
-            let n = self.build(tcp::SYN, self.iss, 0, &opts, out)?;
+            let n = self.build(tcp::SYN, self.iss, 0, &opts[..len], out)?;
             if first {
                 self.snd_nxt = self.iss.wrapping_add(1);
                 self.oldest_outstanding_since = now;

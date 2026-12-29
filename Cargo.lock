@@ -665,6 +665,7 @@ dependencies = [
  "netwire",
  "rngcore",
  "smoltcp",
+ "svc",
 ]
 
 [[package]]
@@ -684,10 +685,11 @@ version = "0.1.0"
 name = "nettcp"
 version = "0.1.0"
 dependencies = [
+ "failalloc",
+ "falloc",
  "heapcore",
  "netsim",
  "netwire",
- "svc",
 ]
 
 [[package]]

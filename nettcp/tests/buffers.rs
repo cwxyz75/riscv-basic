@@ -6,6 +6,16 @@ use nettcp::sendbuf::SendBuf;
 use nettcp::seq;
 use std::collections::BTreeMap;
 
+#[global_allocator]
+static FAILING: failalloc::Failing = failalloc::Failing;
+
+/// The ranges `r` holds.
+fn ranges(r: &Reasm) -> Vec<(usize, usize)> {
+    let mut v = vec![(0, 0); r.ooo_ranges(&mut [])];
+    r.ooo_ranges(&mut v);
+    v
+}
+
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -107,10 +117,15 @@ fn model_run(
     steps: usize,
 ) -> (usize, usize) {
     let (mut dropped_seen, mut pruned_seen) = (0, 0);
+    let mut refused_seen = 0;
     for seed in seeds {
         let mut r = Rng(seed * 7919 + 1);
-        let cap = cap_of(&mut r);
+        let mut cap = cap_of(&mut r);
         let mut real = Reasm::new(cap);
+        // (every other run starts just short of the wrap of the stream offsets)
+        if seed % 2 == 0 {
+            real.start_at(u32::MAX - r.below(200) as u32);
+        }
         let mut m = Model {
             cap,
             nxt: 0,
@@ -128,6 +143,24 @@ fn model_run(
                     &want[..],
                     "seed {seed} step {step}: bytes read"
                 );
+            } else if r.below(40) == 0 {
+                // growth with one allocation refused: all or nothing, the model unchanged by a refusal
+                let to = cap + 1 + r.below(4 * cap as u64) as usize;
+                failalloc::start(1 + r.below(12) as usize);
+                failalloc::set_persist(r.below(2) == 0);
+                failalloc::arm();
+                let grown = real.grow(to);
+                failalloc::disarm();
+                failalloc::set_persist(false);
+                failalloc::start(0);
+                if grown {
+                    cap = to;
+                    m.cap = to;
+                } else {
+                    refused_seen += 1;
+                }
+                assert_eq!(real.capacity(), cap, "seed {seed} step {step}: size");
+                assert_eq!(real.charged(), Reasm::charge_of(cap, 0));
             } else {
                 // overlaps, duplicates, holes and data past the window
                 let off = r.below((cap + 40) as u64) as usize;
@@ -149,13 +182,13 @@ fn model_run(
                 "seed {seed} step {step}: readable"
             );
             assert_eq!(real.free(), m.free(), "seed {seed} step {step}: free");
-            assert!(real.ooo_ranges().len() <= max_ranges(cap));
+            assert!(ranges(&real).len() <= max_ranges(cap));
             assert_eq!(
-                real.ooo_ranges().len(),
+                ranges(&real).len(),
                 Model::ranges(&m.bytes, m.nxt),
                 "seed {seed} step {step}: ranges"
             );
-            let held: usize = real.ooo_ranges().iter().map(|&(a, b)| b - a).sum();
+            let held: usize = ranges(&real).iter().map(|&(a, b)| b - a).sum();
             assert!(
                 real.readable() + held <= cap,
                 "never beyond the reservation"
@@ -165,9 +198,10 @@ fn model_run(
                 .iter()
                 .map(|&(a, b)| ((a - m.nxt) as usize, (b - m.nxt) as usize))
                 .collect();
-            assert_eq!(real.ooo_ranges(), want, "seed {seed} step {step}: where");
+            assert_eq!(ranges(&real), want, "seed {seed} step {step}: where");
         }
     }
+    assert!(refused_seen > 0, "a growth was refused");
     (dropped_seen, pruned_seen)
 }
 
@@ -242,7 +276,7 @@ fn a_range_past_the_bound_is_dropped() {
         assert!(x.dropped_ooo && !x.pruned_ooo);
         // a segment that merges into an existing range is not a new one
         assert!(!r.insert(11, b"xxx").dropped_ooo);
-        assert_eq!(r.ooo_ranges().len(), bound);
+        assert_eq!(ranges(&r).len(), bound);
         // filling the first hole releases everything contiguous with it
         let x = r.insert(0, &[7u8; 10]);
         assert!(x.filled_hole);
@@ -259,18 +293,14 @@ fn a_nearer_segment_displaces_the_farthest_range() {
     // nearer than all of them: the farthest (at 80) goes, this one stays
     let x = r.insert(5, b"N");
     assert!(x.pruned_ooo && !x.dropped_ooo);
-    let ranges = r.ooo_ranges();
-    assert_eq!(ranges.len(), 8);
-    assert_eq!(ranges[0], (5, 6));
-    assert_eq!(
-        *ranges.last().unwrap(),
-        (70, 72),
-        "the one at 80 was pruned"
-    );
+    let held = ranges(&r);
+    assert_eq!(held.len(), 8);
+    assert_eq!(held[0], (5, 6));
+    assert_eq!(*held.last().unwrap(), (70, 72), "the one at 80 was pruned");
     // between: nearer than the farthest (70) but farther than most
     let x = r.insert(65, b"M");
     assert!(x.pruned_ooo);
-    assert_eq!(*r.ooo_ranges().last().unwrap(), (65, 66));
+    assert_eq!(*ranges(&r).last().unwrap(), (65, 66));
     // farther than the farthest left: dropped
     let x = r.insert(900, b"F");
     assert!(x.dropped_ooo && !x.pruned_ooo);
@@ -295,12 +325,12 @@ fn ranges_survive_growth() {
     r.insert(100, b"AAAA");
     r.insert(120, b"BBBB");
     r.insert(300, b"CC");
-    let before: Vec<(usize, usize)> = r.ooo_ranges().to_vec();
+    let before: Vec<(usize, usize)> = ranges(&r).to_vec();
     let free_before = r.free();
     r.grow(5000);
     assert_eq!(r.capacity(), 5000);
     assert_eq!(
-        r.ooo_ranges(),
+        ranges(&r),
         &before[..],
         "offsets from RCV.NXT are unchanged"
     );
@@ -355,7 +385,7 @@ fn an_insert_reads_only_the_ranges_it_touches() {
         for i in 0..n {
             assert!(!r.insert(100 + 1000 * i, &[1u8; 4]).dropped_ooo);
         }
-        assert_eq!(r.ooo_ranges().len(), n);
+        assert_eq!(ranges(&r).len(), n);
         let v0 = r.ranges_visited();
         for k in 0..1000usize {
             let (i, round) = (k % n, k / n);
@@ -363,7 +393,7 @@ fn an_insert_reads_only_the_ranges_it_touches() {
             assert!(!x.dropped_ooo && !x.pruned_ooo);
         }
         let gaps = r.ranges_visited() - v0;
-        assert_eq!(r.ooo_ranges().len(), n + 1000);
+        assert_eq!(ranges(&r).len(), n + 1000);
         // layout B: ranges of 4 bytes with a one-byte gap; one-byte segments that bridge two neighbours
         let mut bridged = 0usize;
         let mut visits = 0u64;
@@ -372,14 +402,14 @@ fn an_insert_reads_only_the_ranges_it_touches() {
             for i in 0..n {
                 r.insert(100 + 5 * i, &[1u8; 4]);
             }
-            assert_eq!(r.ooo_ranges().len(), n);
+            assert_eq!(ranges(&r).len(), n);
             let take = (n - 1).min(1000 - bridged);
             let v0 = r.ranges_visited();
             for i in 0..take {
                 r.insert(104 + 5 * i, &[2u8]);
             }
             visits += r.ranges_visited() - v0;
-            assert_eq!(r.ooo_ranges().len(), n - take);
+            assert_eq!(ranges(&r).len(), n - take);
             bridged += take;
         }
         (gaps, visits)
@@ -394,7 +424,7 @@ fn an_insert_reads_only_the_ranges_it_touches() {
         for i in 0..n {
             r.insert(10 + 8 * i, &[1u8; 2]);
         }
-        assert_eq!(r.ooo_ranges().len(), n);
+        assert_eq!(ranges(&r).len(), n);
         let v0 = r.ranges_visited();
         let x = r.insert(10 + 8 * n + 100, &[5u8]);
         assert!(x.dropped_ooo);
@@ -614,40 +644,4 @@ fn the_footprint_never_falls_as_a_ring_grows() {
         assert!(f >= last, "{n}: {f} after {last}");
         last = f;
     }
-}
-
-thread_local! {
-    static NO_ROOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-fn heap(_size: usize, _count: usize) -> bool {
-    !NO_ROOM.with(|r| r.get())
-}
-
-/// NLIM3: a new out-of-order range is a row a map may have to allocate a node for; with no room in the heap the segment is dropped
-/// (counted, as a range past the bound is), nothing changes, and nothing aborts. In-order data is not a row.
-#[test]
-fn a_heap_with_no_room_drops_a_segment_that_needs_a_new_range() {
-    let mut r = Reasm::new(1 << 20);
-    r.set_room(Some(heap));
-    assert!(
-        !r.insert(100, &[1u8; 4]).dropped_ooo,
-        "with room it is kept"
-    );
-    NO_ROOM.with(|n| n.set(true));
-    let x = r.insert(500, &[2u8; 4]);
-    assert!(x.dropped_ooo, "a new range with no room is dropped");
-    assert_eq!(r.ooo_ranges().len(), 1, "and nothing changed");
-    // (a segment that merges ranges puts the merged row back, which may need a node too: it is asked as well)
-    assert!(r.insert(104, &[3u8; 4]).dropped_ooo);
-    assert_eq!(r.ooo_ranges().len(), 1);
-    assert!(
-        !r.insert(0, &[4u8; 100]).dropped_ooo,
-        "in-order data is not a row"
-    );
-    NO_ROOM.with(|n| n.set(false));
-    assert!(
-        !r.insert(600, &[5u8; 4]).dropped_ooo,
-        "with room again it is kept"
-    );
 }

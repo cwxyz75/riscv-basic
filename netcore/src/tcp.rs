@@ -7,14 +7,14 @@
 //! records) are kept in order, so a pass looks at those that are due and the next deadline is the first; the connections a segment, the
 //! application or a timer has touched since they last sent are in a queue, and only those are asked for segments; orphans are a set of their own.
 use super::*;
+use crate::room::{tree_room, trees_room};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use nettcp::conn::{Conn, Event as CEvent, RateLimit, Reason, State, Tuple};
-use nettcp::room::{tree_room, trees_room};
 use nettcp::siphash;
 
+pub use crate::room::NodeRoom;
 pub use nettcp::conn::Config as TcpConfig;
-pub use nettcp::room::NodeRoom;
 
 /// What a listener's owner is asked at the two points where a passive connection costs memory (OD411): at the SYN (`bytes` is a
 /// half-open record, as Linux's request sock) and at the handshake's last ACK (`bytes` is the two buffers the connection then holds).
@@ -1030,11 +1030,10 @@ impl Core {
             self.counters.tcp_no_memory += 1;
             return Err(ConnectError::NoMemory);
         }
-        let Some(mut conn) = Conn::try_connect(tuple, iss, cfg, now) else {
+        let Some(conn) = Conn::try_connect(tuple, iss, cfg, now) else {
             self.counters.tcp_no_memory += 1;
             return Err(ConnectError::NoMemory);
         };
-        conn.set_room(self.tcp.room);
         let id = self.tcp_alloc_id();
         self.tcp.by_tuple.insert((local, lport, remote, rport), id);
         self.tcp.conns.insert(id, entry(conn, None));
@@ -1404,12 +1403,11 @@ impl Core {
         };
         let iss = siphash::isn(&self.tcp.secret, dst, seg.dst_port, src, seg.src_port, now);
         let made = Conn::try_accept_unbuffered(tuple, seg, iss, cfg, now);
-        let Some(mut conn) = made else {
+        let Some(conn) = made else {
             adm.refund(lid, bytes);
             self.counters.tcp_no_memory += 1;
             return;
         };
-        conn.set_room(self.tcp.room);
         let id = self.tcp_alloc_id();
         self.tcp
             .listeners

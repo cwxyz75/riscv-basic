@@ -1,0 +1,108 @@
+//! FA11 (NLIM2): what a receive buffer charges is what the heap commits for it: the ring and the room made for the most
+//! out-of-order ranges, all of it made with the buffer, so that no segment changes it.
+use nettcp::footprint::{block_footprint, heap_footprint};
+use nettcp::reasm::{max_ranges, ranges_footprint, Reasm};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+thread_local! {
+    /// The footprint of this thread's live blocks, and the allocations it has made.
+    static LIVE: Cell<usize> = const { Cell::new(0) };
+    static MADE: Cell<usize> = const { Cell::new(0) };
+}
+
+struct Counting;
+
+// SAFETY: every call is the system allocator's; only thread-local counters are added.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        let _ = LIVE.try_with(|b| b.set(b.get().wrapping_add(block_footprint(l.size()))));
+        let _ = MADE.try_with(|b| b.set(b.get() + 1));
+        System.alloc(l)
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        let _ = LIVE.try_with(|b| b.set(b.get().wrapping_sub(block_footprint(l.size()))));
+        System.dealloc(p, l)
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+fn live() -> usize {
+    LIVE.with(|b| b.get())
+}
+
+/// Fill the buffer with as many ranges as it keeps, then some past the bound and nearer ones, without an allocation.
+fn fill(r: &mut Reasm, cap: usize) {
+    let n = max_ranges(cap);
+    let step = (cap - 8) / (n + 1);
+    let made = MADE.with(|m| m.get());
+    for i in (1..=n).rev() {
+        assert!(!r.insert(i * step, &[1]).dropped_ooo);
+    }
+    r.insert(cap - 2, &[2]);
+    r.insert(2, &[3]);
+    for i in 1..n / 2 {
+        r.insert(i * step, &ONES[..step.min(ONES.len())]);
+    }
+    assert_eq!(MADE.with(|m| m.get()), made, "an insert allocates nothing");
+}
+
+static ONES: [u8; 512] = [1; 512];
+
+/// `held` is what a buffer of `cap` is charged for: exactly while its lists are one block each (up to about 10 MiB), and
+/// above that within a page and a half of it, never over.
+fn holds(held: usize, cap: usize) {
+    let charge = block_footprint(cap) + ranges_footprint(max_ranges(cap));
+    if cap <= 10 << 20 {
+        assert_eq!(held, charge, "{cap}");
+    } else {
+        assert!(
+            held <= charge && charge - held <= 3 * 4200,
+            "{cap}: {held} of {charge}"
+        );
+    }
+}
+
+#[test]
+fn a_buffer_charges_what_the_heap_commits_for_it_and_no_segment_changes_that() {
+    for cap in [16 * 1024, 64 * 1024, 128 * 1024, 1 << 20, 6 << 20, 16 << 20] {
+        let before = live();
+        let mut r = Reasm::try_with_slack(cap, 0).unwrap();
+        let held = live() - before;
+        holds(held, cap);
+        assert_eq!(
+            r.charged(),
+            heap_footprint(cap) + ranges_footprint(max_ranges(cap))
+        );
+        assert!(r.charged() >= held, "{cap}");
+        fill(&mut r, cap);
+        assert_eq!(live() - before, held, "{cap}: filled");
+        // grown: the charge is the larger buffer's, and nothing of the smaller one is kept
+        assert!(r.grow(cap * 2));
+        holds(live() - before, cap * 2);
+        drop(r);
+        assert_eq!(live(), before, "{cap}: freed");
+    }
+}
+
+#[test]
+fn a_buffer_of_nothing_holds_nothing() {
+    let before = live();
+    let r = Reasm::try_with_slack(0, 0).unwrap();
+    assert_eq!(
+        (live() - before, r.charged(), Reasm::charge_of(0, 0)),
+        (0, 0, 0)
+    );
+}
+
+#[test]
+fn the_charge_never_falls_as_a_buffer_grows() {
+    let mut last = 0;
+    for cap in (1..(12 << 20)).step_by(977) {
+        let c = Reasm::charge_of(cap, 0);
+        assert!(c >= last, "{cap}: {c} after {last}");
+        last = c;
+    }
+}

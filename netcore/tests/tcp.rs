@@ -1692,14 +1692,13 @@ static COUNTING: alloc_count::Counting = alloc_count::Counting;
 
 #[test]
 fn the_out_of_order_ranges_are_inside_the_charge() {
-    // the most a peer can make a receive buffer keep as ranges is charged with the buffer, a map slot each
-    assert!(nettcp::reasm::RANGE_SLOT_BYTES >= netcore::btree_slot_bytes(8));
+    // the most a peer can make a receive buffer keep as ranges is charged with the buffer: the room made for them
     for cap in [4096usize, 16 * 1024, 128 * 1024, 6 << 20] {
         let ring = nettcp::footprint::heap_footprint(cap);
         let all = nettcp::reasm::Reasm::charge_of(cap, 0);
         assert_eq!(
             all - ring,
-            nettcp::reasm::max_ranges(cap) * nettcp::reasm::RANGE_SLOT_BYTES
+            nettcp::reasm::ranges_footprint(nettcp::reasm::max_ranges(cap))
         );
     }
 }
