@@ -233,7 +233,11 @@ impl Drop for Entry {
         if me.depth.fetch_sub(1, Ordering::Relaxed) != 1 || me.held.load(Ordering::Relaxed) != 0 {
             return;
         }
-        if OWED.load(Ordering::Relaxed) && OWED.swap(false, Ordering::Relaxed) {
+        // (a `vfork` child tells the server nothing, and leaves what is owed to its parent)
+        if OWED.load(Ordering::Relaxed)
+            && !crate::spawn::in_vfork_child()
+            && OWED.swap(false, Ordering::Acquire)
+        {
             crate::pids::publish();
         }
         let open = (PENDING.load(Ordering::SeqCst) | me.pending.load(Ordering::SeqCst))
@@ -575,7 +579,7 @@ pub(crate) fn frame_returns(mask: u64) {
         BLOCKED.store(mask & !(bit(SIGKILL) | bit(SIGSTOP)), Ordering::Relaxed);
     }
     if me.held.load(Ordering::Relaxed) != 0 {
-        OWED.store(true, Ordering::Relaxed);
+        OWED.store(true, Ordering::Release);
         return;
     }
     crate::pids::publish();
