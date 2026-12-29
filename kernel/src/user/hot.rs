@@ -1760,21 +1760,17 @@ fn object_wait_loop(
     }
 }
 
-/// The records of a poll, written to `buf` (`rec` bytes each: the 48 the kernel knows, then zeros; or the first `rec` of them).
+/// One round of a poll's records written to `buf` (`ksys::write_records`), under the caller's space and the memory locks. A frame of its own (KT13).
 #[inline(never)]
-fn write_records(cx: &Ctx, buf: u64, items: &[ipc::PortItem], rec: usize) -> Result<(), Status> {
-    let mut bytes: Vec<u8> = Vec::new();
-    bytes
-        .try_reserve_exact(items.len().saturating_mul(rec))
-        .map_err(|_| Status::NoMemory)?;
-    for item in items {
-        let mut one = [0u8; abi::limits::PORT_PACKET_BYTES];
-        ksys::encode_record(&mut one, item);
-        let n = rec.min(one.len());
-        bytes.extend_from_slice(one.get(..n).unwrap_or(&one));
-        bytes.resize(bytes.len().saturating_add(rec.saturating_sub(n)), 0);
-    }
-    copy_out(cx, buf, &bytes)
+fn copy_records(cx: &Ctx, buf: u64, items: &[ipc::PortItem], rec: usize) -> Result<(), Status> {
+    let _as = cx.aspace.lock();
+    let mut mem = crate::vmofam::Session::local();
+    let r = ksys::write_records(items, rec, &mut |at, bytes| {
+        let to = buf.wrapping_add(at as u64);
+        kcore::usercopy::copy_to_user_in(cx.aspace.held_mut(), &mut mem, to, bytes)
+    });
+    drop(mem);
+    r
 }
 
 /// Is `len` bytes at `buf` writable (checked before a poll takes anything, as the full path does: INVALID_ARGS there)?
@@ -1786,39 +1782,54 @@ fn writable(cx: &Ctx, buf: u64, len: usize) -> bool {
     r.is_ok()
 }
 
-/// One poll of the port `h` names: the records taken under `PORTQ` in one pin, copied after it (put back on a failed copy, which the second value
-/// says).
+/// One poll of the port `h` names, in rounds (`hot::poll_rounds`): each round's records taken under `PORTQ` in one pin, copied after it (put back on a
+/// failed copy, which the second value says of the first round: a later round's failure ends the poll with the count delivered).
 #[inline(never)]
 fn poll_once(
     cx: &Ctx,
     ans: &mut Answer,
     (h, buf): (Handle, u64),
     (cap, rec_size, user_ok): (usize, usize, bool),
-    out: &mut Vec<ipc::PortItem>,
 ) -> (Result<usize, HotError>, bool) {
     let mut copy_failed = false;
+    let got = hot::poll_rounds(cap, |done, want, round| {
+        let to = (h, buf.wrapping_add(done.wrapping_mul(rec_size) as u64));
+        let shape = (want, rec_size, user_ok);
+        poll_round(cx, ans, to, shape, (round, &mut copy_failed))
+    });
+    (got, copy_failed)
+}
+
+/// One round of [`poll_once`] (a frame of its own: KT13).
+#[inline(never)]
+fn poll_round(
+    cx: &Ctx,
+    ans: &mut Answer,
+    (h, buf): (Handle, u64),
+    (cap, rec_size, user_ok): (usize, usize, bool),
+    (round, copy_failed): (&mut hot::PollRound, &mut bool),
+) -> Result<usize, HotError> {
     // (the section ends where the copy begins: no copy in a pin)
     let mut pin = Some(klock::kdomain::pin());
     let mut v = View::new(cx.shared, cx.timers, ans);
     let mut jobs = kmem::lazy_jobs();
-    let got = hot::port_poll(
+    hot::port_poll(
         &mut v,
         cx.ht,
         h,
         (cap, user_ok),
-        out,
+        round,
         &mut jobs as &mut dyn kcore::job::JobsAt,
         |items, _| {
             drop(pin.take());
-            let r = write_records(cx, buf, items, rec_size);
-            copy_failed = r.is_err();
+            let r = copy_records(cx, buf, items, rec_size);
+            *copy_failed = r.is_err();
             // (a new section for the commit or the put-back, which reach the port's slot again by its id)
             pin = Some(klock::kdomain::pin());
             r
         },
         ipc::as_ledger,
-    );
-    (got, copy_failed)
+    )
 }
 
 /// The port `h` names, when the caller may wait on it (IPF2: its concurrency limit and the caller's association are by the port's identity).
@@ -1850,17 +1861,16 @@ fn poll_admitted(
     (port, granted): (Option<kcore::object::ObjId>, bool),
     to: (Handle, u64),
     shape: (usize, usize, bool),
-    out: &mut Vec<ipc::PortItem>,
 ) -> (Result<usize, HotError>, bool) {
     let Some(port) = port else {
-        return poll_once(cx, ans, to, shape, out);
+        return poll_once(cx, ans, to, shape);
     };
     let admitted = {
         let _pin = klock::kdomain::pin();
         View::new(cx.shared, cx.timers, ans).port_admit(port, granted, thread::current_port_assoc())
     };
     let r = if admitted {
-        poll_once(cx, ans, to, shape, out)
+        poll_once(cx, ans, to, shape)
     } else {
         (Ok(0), false)
     };
@@ -1925,7 +1935,6 @@ fn port_wait_loop(
     (h, buf, cap, deadline, rec_size): (Handle, u64, usize, u64, usize),
 ) -> Out {
     let user_ok = rec_size >= abi::limits::PORT_PACKET_BYTES;
-    let mut out: Vec<ipc::PortItem> = Vec::new();
     leave_port(cx, ans, named);
     let port = Some(named);
     // (woken by the port: its rule reserved a unit and counts the caller among the woken until it polls)
@@ -1937,7 +1946,6 @@ fn port_wait_loop(
             (port, core::mem::take(&mut granted)),
             (h, buf),
             (cap, rec_size, user_ok),
-            &mut out,
         );
         deliver(cx, ans, false);
         match got {

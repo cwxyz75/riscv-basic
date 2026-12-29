@@ -8004,9 +8004,12 @@ pub fn port_poll_many_in(
         table,
         port,
         (max, user_ok),
-        &mut out,
         jobs,
-        |_, _| Ok(()),
+        |items, _, _| {
+            out.try_reserve(items.len()).map_err(|_| Status::NoMemory)?;
+            out.extend_from_slice(items);
+            Ok(())
+        },
         as_ledger,
     )?;
     Ok(out)
@@ -8018,32 +8021,49 @@ pub fn as_ledger<'r>(j: &'r mut (dyn JobsAt + '_)) -> &'r mut dyn JobsAt {
 }
 
 /// The full path's poll of a port (one implementation: `hot::port_poll` over the registry's own view, after the bindings of dead objects are pruned):
-/// up to `max` items into `out`, taken out under `PORTQ`, then `copy` over the caller's context `cx` (its write of the records), then the commit with
-/// the ledger reached through `cx`, or, when `copy` fails, the put-back (nothing taken; its status). How many items.
-#[allow(clippy::too_many_arguments)] // (a poll's arguments, and the caller's context with its two hooks)
+/// up to `max` items in rounds (`hot::poll_rounds`), each taken out under `PORTQ`, then `copy` (its records, and how many went before them, over the
+/// caller's context `cx`), then its commit with the ledger reached through `cx`, or, when `copy` fails, its put-back. A failure in the first round is the
+/// call's (nothing taken); a later one ends the call with the count delivered. How many items.
 pub fn port_poll_with<C: ?Sized>(
     reg: &mut Kobjs,
     table: &dyn Lookup,
     port: Handle,
     (max, user_ok): (usize, bool),
-    out: &mut Vec<PortItem>,
     cx: &mut C,
-    copy: impl FnOnce(&[PortItem], &mut C) -> Result<(), Status>,
+    mut copy: impl FnMut(&[PortItem], usize, &mut C) -> Result<(), Status>,
     ledger: impl Fn(&mut C) -> &mut dyn JobsAt,
 ) -> Result<usize, Status> {
     let port_obj = port_of(reg, table, port, Rights::WAIT)?;
     prune_port(&mut reg.view(), ledger(cx), port_obj);
-    hot::port_poll(
-        &mut reg.view(),
-        table,
-        port,
-        (max, user_ok),
-        out,
-        cx,
-        copy,
-        ledger,
-    )
+    hot::poll_rounds(max, |got, want, round| {
+        full_round(
+            reg,
+            table,
+            port,
+            (want, user_ok),
+            round,
+            cx,
+            |items, cx| copy(items, got, cx),
+            &ledger,
+        )
+    })
     .map_err(HotError::own)
+}
+
+/// One round of [`port_poll_with`]. A frame of its own (KT13).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)] // (a poll's arguments)
+fn full_round<C: ?Sized>(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    port: Handle,
+    want: (usize, bool),
+    round: &mut hot::PollRound,
+    cx: &mut C,
+    copy: impl FnOnce(&[PortItem], &mut C) -> Result<(), Status>,
+    ledger: impl FnOnce(&mut C) -> &mut dyn JobsAt,
+) -> Result<usize, HotError> {
+    hot::port_poll(&mut reg.view(), table, port, want, round, cx, copy, ledger)
 }
 
 /// `port_queue(port, key, payload)` (OF3): post a user packet at the tail of the port's ready list. Rights: WRITE on the port. The packet is made, and charged

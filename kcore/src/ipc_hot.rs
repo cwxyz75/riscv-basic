@@ -1656,6 +1656,79 @@ fn port_hot(
     Ok(id)
 }
 
+/// The items one round of a poll takes (WN4): a poll of more is several rounds, each taken, copied and committed (or put back) before the next, and each
+/// held on the caller's stack, so that taking packets from a port allocates nothing.
+pub const POLL_ROUND: usize = 8;
+
+/// One round of a poll, on the caller's frame: the items taken and how to undo each.
+pub struct PollRound {
+    items: [PortItem; POLL_ROUND],
+    undo: [Undo; POLL_ROUND],
+    n: usize,
+    /// How many items the ready list held when the round began.
+    listed: usize,
+}
+
+impl PollRound {
+    /// An empty round. A constant, not a constructor: a function's return would be a second copy of it on the stack (KT13).
+    pub const EMPTY: PollRound = PollRound {
+        items: [PortItem::Signal {
+            key: 0,
+            observed: 0,
+        }; POLL_ROUND],
+        undo: [Undo::Packet(NIL); POLL_ROUND],
+        n: 0,
+        listed: 0,
+    };
+
+    /// The items of the round, oldest first.
+    pub fn items(&self) -> &[PortItem] {
+        self.items.get(..self.n).unwrap_or(&[])
+    }
+
+    fn undo(&self) -> &[Undo] {
+        self.undo.get(..self.n).unwrap_or(&[])
+    }
+
+    /// (`poll_take` is called at most `POLL_ROUND` times, one item each)
+    fn push(&mut self, item: PortItem, u: Undo) {
+        if let (Some(i), Some(x)) = (self.items.get_mut(self.n), self.undo.get_mut(self.n)) {
+            (*i, *x) = (item, u);
+            self.n = self.n.saturating_add(1);
+        }
+    }
+}
+
+/// The rounds of a poll of up to `cap` items (`port_wait_many`): `one(got, want, round)` delivers up to `want` items into `round` after the `got`
+/// already delivered, and answers how many. The first round's error is the call's (nothing is taken); a later round's ends the call with the count
+/// delivered, which is committed. The call delivers at most what was listed when it began (a level binding stays ready behind the others when it is
+/// reported: without the bound a later round would report it again). The one `PollRound` of the call is here: a frame of its own, for its items (KT13).
+#[inline(never)]
+pub fn poll_rounds<E>(
+    cap: usize,
+    mut one: impl FnMut(usize, usize, &mut PollRound) -> Result<usize, E>,
+) -> Result<usize, E> {
+    let mut round = PollRound::EMPTY;
+    let (mut got, mut most) = (0usize, cap);
+    while got < most {
+        let want = most.saturating_sub(got).min(POLL_ROUND);
+        match one(got, want, &mut round) {
+            Ok(n) => {
+                if got == 0 {
+                    most = cap.min(round.listed);
+                }
+                got = got.saturating_add(n);
+                if n < want {
+                    break;
+                }
+            }
+            Err(e) if got == 0 => return Err(e),
+            Err(_) => break,
+        }
+    }
+    Ok(got)
+}
+
 /// How a poll's take is undone.
 #[derive(Clone, Copy)]
 enum Undo {
@@ -1674,8 +1747,8 @@ enum Undo {
     },
 }
 
-/// `port_wait`'s poll (`port_wait_many`, AB4): up to `max` items, the oldest first (as many successive polls of one would give them), **taken out
-/// under `PORTQ`** (a packet unlinked, its slot kept; a binding reported), into `out` (made roomy here, before any lock); then `copy` (the caller's copy
+/// One round of `port_wait`'s poll (`port_wait_many`, AB4; `poll_rounds`): up to `max` items (at most `POLL_ROUND`), the oldest first (as many successive
+/// polls of one would give them), **taken out under `PORTQ`** (a packet unlinked, its slot kept; a binding reported), into `round`; then `copy` (the caller's copy
 /// of the records to user memory, no lock held, over the caller's context `cx`); then the commit (the packets' slots freed and credited, the ledger
 /// reached through `cx` only after `copy`: T305 B) or, on a failed copy, the put-back (everything relinked at the head in its order, the bindings'
 /// state restored; a level binding put back is reported with its signals as they are at the next poll). How many items. A user packet the record has
@@ -1686,68 +1759,64 @@ pub fn port_poll<C: ?Sized>(
     table: &dyn Lookup,
     port: Handle,
     (max, user_ok): (usize, bool),
-    out: &mut Vec<PortItem>,
+    round: &mut PollRound,
     cx: &mut C,
     copy: impl FnOnce(&[PortItem], &mut C) -> Result<(), Status>,
     ledger: impl FnOnce(&mut C) -> &mut dyn JobsAt,
 ) -> Result<usize, HotError> {
-    let (port_obj, n, mut undo) = poll_prepare(v, table, port, max, out)?;
-    poll_all(v, port_obj, (n, user_ok), out, &mut undo)?;
-    if out.is_empty() {
+    let (port_obj, n) = poll_prepare(v, table, port, max, round)?;
+    poll_all(v, port_obj, (n, user_ok), round)?;
+    if round.n == 0 {
         return Ok(0);
     }
     v.settle_port(port_obj);
-    match copy(out, cx) {
+    match copy(round.items(), cx) {
         Ok(()) => {
-            poll_commit(v, port_obj, &undo, ledger(cx));
-            Ok(out.len())
+            poll_commit(v, port_obj, round.undo(), ledger(cx));
+            Ok(round.n)
         }
         Err(st) => {
-            poll_put_back(v, port_obj, &undo);
-            out.clear();
+            poll_put_back(v, port_obj, round.undo());
+            round.n = 0;
             Err(st.into())
         }
     }
 }
 
-/// The poll's look-up and its room (in `out` and for the undo list), before any lock: the port, how many items at most, the undo list. A frame of its
-/// own (KT13).
+/// The round's look-up, before any take: the port and how many items at most. A frame of its own (KT13).
 #[inline(never)]
 fn poll_prepare(
     v: &View<'_, KObj>,
     table: &dyn Lookup,
     port: Handle,
     max: usize,
-    out: &mut Vec<PortItem>,
-) -> Result<(ObjId, usize, Vec<Undo>), HotError> {
+    round: &mut PollRound,
+) -> Result<(ObjId, usize), HotError> {
     let port_obj = port_hot(v, table, port, Rights::WAIT)?;
-    let n = v
-        .with_q(port_obj, |q| q.port.as_ref().map(|p| p.listed.min(max)))
+    let listed = v
+        .with_q(port_obj, |q| q.port.as_ref().map(|p| p.listed))
         .flatten()
         .ok_or(Status::BadHandle)?;
-    out.clear();
-    out.try_reserve_exact(n).map_err(|_| Status::NoMemory)?;
-    let mut undo: Vec<Undo> = Vec::new();
-    undo.try_reserve_exact(n).map_err(|_| Status::NoMemory)?;
-    Ok((port_obj, n, undo))
+    (round.n, round.listed) = (0, listed);
+    Ok((port_obj, listed.min(max).min(POLL_ROUND)))
 }
 
-/// Up to `n` items taken (`poll_take`), into `out` and `undo` (their room made); an error puts back what was taken. A frame of its own (KT13).
+/// Up to `n` items taken (`poll_take`), into `round`; an error puts back what was taken. A frame of its own (KT13).
 #[inline(never)]
 fn poll_all(
     v: &mut View<'_, KObj>,
     port_obj: ObjId,
     (n, user_ok): (usize, bool),
-    out: &mut Vec<PortItem>,
-    undo: &mut Vec<Undo>,
+    round: &mut PollRound,
 ) -> Result<(), HotError> {
     for _ in 0..n {
-        match poll_take(v, port_obj, user_ok, (out, undo)) {
+        match poll_take(v, port_obj, user_ok, round) {
             Ok(true) => {}
             Ok(false) => break,
-            Err(Status::BufferTooSmall) if !out.is_empty() => break,
+            Err(Status::BufferTooSmall) if round.n > 0 => break,
             Err(e) => {
-                poll_put_back(v, port_obj, undo);
+                poll_put_back(v, port_obj, round.undo());
+                round.n = 0;
                 return Err(e.into());
             }
         }
@@ -1762,7 +1831,7 @@ fn poll_take(
     v: &View<'_, KObj>,
     port: ObjId,
     user_ok: bool,
-    (out, undo): (&mut Vec<PortItem>, &mut Vec<Undo>),
+    round: &mut PollRound,
 ) -> Result<bool, Status> {
     loop {
         // (matches, not `?`, and the item pushed where it is made: the frame keeps no copy of an item, KT13)
@@ -1770,14 +1839,13 @@ fn poll_take(
             Ok(Head::Empty) => return Ok(false),
             Ok(Head::Packet(item, slot)) => {
                 v.shared().port_units_add(1);
-                out.push(item);
-                undo.push(Undo::Packet(slot));
+                round.push(item, Undo::Packet(slot));
                 return Ok(true);
             }
             Ok(Head::Binding(slot, gen, obj)) => (slot, gen, obj),
             Err(e) => return Err(e),
         };
-        match poll_report_in(v, port, (slot, gen, obj), (out, undo)) {
+        match poll_report_in(v, port, (slot, gen, obj), round) {
             Ok(true) => {
                 v.shared().port_units_add(1);
                 return Ok(true);
@@ -1808,7 +1876,7 @@ fn poll_report_in(
     v: &View<'_, KObj>,
     port: ObjId,
     (slot, gen, obj): (u32, u32, ObjId),
-    (out, undo): (&mut Vec<PortItem>, &mut Vec<Undo>),
+    round: &mut PollRound,
 ) -> Result<bool, Status> {
     let r = v
         .with_word_q(obj, port, |signals, q| {
@@ -1818,19 +1886,15 @@ fn poll_report_in(
         })
         .flatten()
         .ok_or(Status::BadHandle)?;
-    Ok(push_taken((out, undo), r))
+    Ok(push_taken(round, r))
 }
 
-/// A reported item and its undo into the poll's lists (their room made before any lock); false for none. A frame of its own (KT13).
+/// A reported item and its undo into the round; false for none. A frame of its own (KT13).
 #[inline(never)]
-fn push_taken(
-    (out, undo): (&mut Vec<PortItem>, &mut Vec<Undo>),
-    r: Option<(PortItem, Undo)>,
-) -> bool {
+fn push_taken(round: &mut PollRound, r: Option<(PortItem, Undo)>) -> bool {
     match r {
         Some((item, u)) => {
-            out.push(item);
-            undo.push(u);
+            round.push(item, u);
             true
         }
         None => false,

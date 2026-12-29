@@ -269,7 +269,7 @@ fn a_poll_whose_copy_fails_puts_every_packet_back_in_order() {
             })
             .collect()
     };
-    let mut out = Vec::new();
+    let mut round = hot::PollRound::EMPTY;
     let mut seen = Vec::new();
     {
         let mut v = view(&reg.reg, &mut ans);
@@ -278,7 +278,7 @@ fn a_poll_whose_copy_fails_puts_every_packet_back_in_order() {
             &t,
             port,
             (2, true),
-            &mut out,
+            &mut round,
             &mut jobs,
             |items, _| {
                 seen = keys(items);
@@ -297,7 +297,7 @@ fn a_poll_whose_copy_fails_puts_every_packet_back_in_order() {
             &t,
             port,
             (2, true),
-            &mut out,
+            &mut round,
             &mut jobs,
             |_, _| Ok(()),
             ledger,
@@ -305,7 +305,11 @@ fn a_poll_whose_copy_fails_puts_every_packet_back_in_order() {
         .unwrap();
         assert_eq!(n, 2);
     }
-    assert_eq!(keys(&out), [1, 2], "put back at the head, in order");
+    assert_eq!(
+        keys(round.items()),
+        [1, 2],
+        "put back at the head, in order"
+    );
     assert!(
         reg.cx().queued_bytes_scan() < meter,
         "the commit credited the packets taken"
@@ -316,6 +320,54 @@ fn a_poll_whose_copy_fails_puts_every_packet_back_in_order() {
     assert_eq!(reg.cx().queued_bytes_scan(), 0);
     reg.cx().obs_audit().unwrap();
     audit_bound_index(&reg.reg).unwrap();
+}
+
+/// WN4: two pollers whose rounds interleave (each round taken while the other's copies, or between its rounds) each see the packets oldest first, and
+/// between them every packet once.
+#[test]
+fn two_pollers_interleaving_rounds_each_see_the_oldest_first() {
+    let (mut reg, mut t, mut jobs) = world();
+    let port = port_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    for k in 0..40u64 {
+        let payload = [0; abi::port_packet::PAYLOAD_BYTES];
+        port_queue_in(&mut reg.cx(), &t, port, k, payload, &mut jobs).unwrap();
+    }
+    let mut ans = Answer::new();
+    let keys = |items: &[PortItem]| -> Vec<u64> {
+        items
+            .iter()
+            .filter_map(|i| match i {
+                PortItem::User { key, .. } => Some(*key),
+                PortItem::Signal { .. } => None,
+            })
+            .collect()
+    };
+    let mut seen: [Vec<u64>; 2] = Default::default();
+    let mut rounds = [hot::PollRound::EMPTY, hot::PollRound::EMPTY];
+    // (poller 0, 1, 1, 0, 0, 1: each takes a round of up to eight)
+    for who in [0usize, 1, 1, 0, 0, 1] {
+        let mut v = view(&reg.reg, &mut ans);
+        hot::port_poll(
+            &mut v,
+            &t,
+            port,
+            (hot::POLL_ROUND, true),
+            &mut rounds[who],
+            &mut jobs,
+            |items, _| {
+                seen[who].extend(keys(items));
+                Ok(())
+            },
+            ledger,
+        )
+        .unwrap();
+    }
+    for s in &seen {
+        assert!(s.windows(2).all(|w| w[0] < w[1]), "oldest first: {s:?}");
+    }
+    let mut all = seen.concat();
+    all.sort_unstable();
+    assert_eq!(all, (0..40).collect::<Vec<u64>>());
 }
 
 #[test]
@@ -849,7 +901,7 @@ fn poll_failing_after(
     let mut ans = Answer::new();
     ans.fit(&shared).unwrap();
     let mut v = View::new(&shared, &timers, &mut ans);
-    let mut out = Vec::new();
+    let mut round = hot::PollRound::EMPTY;
     let mut seen = Vec::new();
     let mut cx = (reg, jobs);
     let r = hot::port_poll(
@@ -857,7 +909,7 @@ fn poll_failing_after(
         t,
         port,
         (4, true),
-        &mut out,
+        &mut round,
         &mut cx,
         |items, (reg, jobs)| {
             seen = items.to_vec();
