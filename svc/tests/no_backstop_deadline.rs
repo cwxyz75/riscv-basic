@@ -5,6 +5,7 @@ const IO: &str = include_str!("../../rt/src/io.rs");
 const NET: &str = include_str!("../../rt/src/net.rs");
 const FS: &str = include_str!("../../rt/src/fs.rs");
 const LAUNCH: &str = include_str!("../../rt/src/launch.rs");
+const RPC: &str = include_str!("../../rt/src/rpc.rs");
 const LIBC_FD: &str = include_str!("../../libc/src/fd.rs");
 const SERVICE: &str = include_str!("../../rt/src/service.rs");
 
@@ -30,26 +31,64 @@ fn a_file_call_waits_for_a_slow_server_past_thirty_seconds() {
         );
         assert!(!c.contains("30_000"), "{name} has a thirty-second bound");
     }
-    // every call of the file client is made with no deadline: each `rpc::call(` and `rpc::resume(` passes `NO_DEADLINE` as its last argument
+    // every call of the file client is made with no deadline. fs.rs calls through `rpc::call`, `rpc::call_whole` (a signal never ends it, SGN2) and
+    // `rpc::resume`, the first two also chosen by value into a local `call`: each invocation of any of them passes `NO_DEADLINE` as its last argument
     let fs = code(FS);
-    let mut calls = 0;
-    for start in fs
-        .match_indices("rpc::call(")
-        .chain(fs.match_indices("rpc::resume("))
-    {
-        let rest = &fs[start.0..];
-        let end = rest.find(");").expect("the call ends");
-        assert!(
-            rest[..end]
-                .trim_end()
-                .trim_end_matches(',')
-                .ends_with("NO_DEADLINE"),
-            "a call of fs.rs with a deadline: {}",
-            &rest[..end]
-        );
-        calls += 1;
+    let invocations = [
+        "rpc::call(",
+        "rpc::call_whole(",
+        "rpc::resume(",
+        " call(self.ch",
+    ];
+    for how in invocations {
+        for (at, _) in fs.match_indices(how) {
+            let rest = &fs[at..];
+            let end = rest.find(");").expect("the call ends");
+            assert!(
+                rest[..end]
+                    .trim_end()
+                    .trim_end_matches(',')
+                    .ends_with("NO_DEADLINE"),
+                "a call of fs.rs with a deadline: {}",
+                &rest[..end]
+            );
+        }
     }
-    assert!(calls >= 2, "fs.rs makes its calls through rpc");
+    assert!(
+        fs.contains("const NO_DEADLINE: u64 = u64::MAX;"),
+        "NO_DEADLINE is no deadline"
+    );
+    // the request and the wait for a kept one are both there to have been looked at
+    assert!(fs.contains(" call(self.ch"), "fs.rs sends its requests");
+    assert!(
+        fs.contains("rpc::resume("),
+        "fs.rs waits for a kept call again"
+    );
+    // a function named by value is only ever chosen into that `call`, and nothing goes round rpc
+    let chosen =
+        "let call = if matches!(op,file::op::MAKE_ROOM|file::op::UNLOCK|file::op::LOCK_CANCEL){rpc::call_whole}else{rpc::call};";
+    let squeeze = |s: &str| s.split_whitespace().collect::<String>();
+    let mut left = squeeze(&fs).replace(",)", ")");
+    assert!(
+        left.contains(&squeeze(chosen)),
+        "how fs.rs chooses its call"
+    );
+    left = left.replace(&squeeze(chosen), "");
+    for how in ["rpc::call", "rpc::call_whole"] {
+        for (at, _) in left.match_indices(how) {
+            let after = &left[at + how.len()..];
+            assert!(
+                after.starts_with('(') || after.starts_with("_whole") || after.starts_with("Error"),
+                "{how} passed on by value"
+            );
+        }
+    }
+    assert!(
+        !fs.contains("channel_call"),
+        "fs.rs calls the kernel itself"
+    );
+    // and rpc hands the deadline it is given to the kernel: it reads no clock (the C library's `Blocking` hook is given none)
+    assert!(!code(RPC).contains("clock_get()"), "rpc.rs reads the clock");
     assert!(code(LAUNCH).contains("u64::MAX"));
 }
 
