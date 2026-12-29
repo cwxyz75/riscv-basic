@@ -60,6 +60,24 @@ pub const TX_QUEUE_MAX: usize = 1000;
 /// The most slots netd's slab has ([`Core::reserve_frames`]): as many as a full transmit queue, both loopback queues and as much again waiting for
 /// neighbours.
 pub const FRAME_SLOTS_MAX: usize = 4 * TX_QUEUE_MAX;
+/// The slots of the device's transmit ring (`netring::SLOTS`, which netd checks): the most frames the device can be holding.
+pub const TX_RING_FRAMES: usize = 128;
+/// The slots set aside that the queues of packets waiting for a neighbour may not take (D38, OD461), so that silent neighbours cannot fill the
+/// slab: a transmit ring's worth for the transmit queue, and as many for each of the two loopback queues (TCP's and UDP's), which every poll
+/// empties. 3 × 128 = 384. See [`neighbour_share`].
+pub const FRAME_SET_ASIDE: usize = 3 * TX_RING_FRAMES;
+
+/// Of a slab of `slots`, how many the neighbour queues may hold together: all but [`FRAME_SET_ASIDE`], which is never more than half of a small
+/// slab. Each neighbour is bounded by [`UNRES_QLEN_BYTES`] besides.
+pub const fn neighbour_share(slots: usize) -> usize {
+    let half = slots / 2;
+    slots
+        - if half < FRAME_SET_ASIDE {
+            half
+        } else {
+            FRAME_SET_ASIDE
+        }
+}
 
 /// Status codes shared with `proto::net` (NET-SPEC 7.1).
 pub mod status {
@@ -1024,8 +1042,13 @@ impl Core {
             self.remove_pending(next_hop, i, false);
             self.counters.arp_queue_dropped += 1;
         }
+        // the neighbour queues together leave the set-aside to the transmit queue and loopback (a packet dropped above left room for this one)
+        let share_full = self.pending_frames >= neighbour_share(self.slab.limit_slots());
         // (a packet dropped above freed its slot, so a refusal here has changed nothing)
-        let Some(i) = self.packet_slot(src, dst, proto, len, write) else {
+        let Some(i) = (!share_full)
+            .then(|| self.packet_slot(src, dst, proto, len, write))
+            .flatten()
+        else {
             self.counters.frame_budget_drops += 1;
             return Err(SendError::NoBuffers);
         };
