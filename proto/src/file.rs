@@ -201,6 +201,10 @@ pub mod op {
     /// socket's owner: one that is gone shows as the channel's peer closed.
     pub const CONNSOCK: u16 = 40;
 
+    /// `procd` alone (SGN6): the connection is the process `a`'s: `/proc` through it (and through its clones) shows what that process sees,
+    /// and `self` is it. A connection may only be tagged with a process it sees already, so a tag never widens a view.
+    pub const TAG: u16 = 41;
+
     /// How many handles a request with this op carries (`None`: unknown op).
     pub fn handles(op: u16) -> Option<usize> {
         match op {
@@ -209,7 +213,7 @@ pub mod op {
             READDIR | MKDIR | UNLINK | RENAME | STAT | READ | WRITE | GETSIZE | SETSIZE | FSTAT
             | GETVMO | UNPUBLISH | ATTR_SET | ATTR_GET | ATTR_REMOVE | ATTR_LIST | MAKE_INDEX
             | QUERY | SYMLINK | READLINK | SYNC | LOCK | UNLOCK | TESTLOCK | LOCK_CANCEL
-            | MAKE_ROOM | CONNSOCK => Some(0),
+            | MAKE_ROOM | CONNSOCK | TAG => Some(0),
             _ => None,
         }
     }
@@ -241,6 +245,7 @@ pub mod op {
                 | READLINK
                 | MKSOCK
                 | CONNSOCK
+                | TAG
         )
     }
 }

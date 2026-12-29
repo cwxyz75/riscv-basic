@@ -1,12 +1,19 @@
-//! `procd`: the `/proc` server (USER-VIEW-SPEC section 8, step UV6): a read-only, synthesized directory in front of what a session
-//! knows about its processes. It holds a process handle (INSPECT only) for each program the session's shell started and told it
-//! about, and the session's job; it can show nothing else. So `/proc` lists the session's own programs and no process outside it
-//! (UVI3), and the system files report the session's job, not the machine.
+//! `procd`: the `/proc` server (USER-VIEW-SPEC section 8, step UV6): a read-only, synthesized directory in front of the process server. It
+//! holds a viewer's connection to `pidd` (SGN6, `proto::pid`) with the view of its session's scope, and the session's job; it can show nothing
+//! else. So `/proc` lists the processes of the session's scope and of the scopes nested in it, and no other (UVI3), and the system files report
+//! the session's job, not the machine.
+//!
+//! **A connection may be a process's** (`proto::file::op::TAG`, written by the launcher on the `/proc` connection a program is given, and by a
+//! forked child on its own): `/proc` through it, and through its clones, shows what that process's scope sees, and `self` is it. A connection is
+//! only tagged with a process it sees already, so a tag never widens a view. `cmdline` and `environ` are shown to any reader whose view holds
+//! the process.
 //!
 //! ```text
 //! /proc/<pid>/status   Name, State (R running, Z exited), Pid, ExitCode
 //! /proc/<pid>/stat     `pid (name) R|Z`
 //! /proc/<pid>/cmdline  the arguments, each ended by a NUL
+//! /proc/<pid>/environ  the environment it was started with, each string ended by a NUL
+//! /proc/self           the tagged process's directory
 //! /proc/meminfo        MemTotal, MemFree, MemAvailable in kB: the session job's pages (a compat rendering of `object_get_info`'s JOB topic); CommitLimit and Committed_AS (the
 //!                       job's page limit and what it has committed: `object_get_info`'s JOB topic), Cached (the cache of the session's pagers, from `memd`'s scope for the
 //!                       session: T322) and SwapTotal and SwapFree (none until `swapd`). Never more than the session's own job (UVI3).
@@ -24,11 +31,8 @@
 //! object) and go, and the charge with it, when the kernel says nothing outside holds it (`NO_HOLDERS`). `FSTAT` says the size of the
 //! rendering the connection was opened on; `STAT` by path says 0 and renders nothing, as Linux's `/proc` does.
 //!
-//! The shell sends, on the control channel, `A<pid:u32 LE><arguments NUL-separated>` with a duplicate of the process handle,
-//! and `D<pid:u32 LE>` when it has waited for the program (the entry then goes).
-//!
-//! Handles: `ServiceFs` (the root connection), `Job` (the session job, INSPECT), `ServiceProc` (the control channel), `ServiceMemd` (optional: a connection to
-//! `memd`'s scope for this session).
+//! Handles: `ServiceFs` (the root connection), `Job` (the session job, INSPECT), `ServicePid` (the viewer's connection to `pidd`), `ServiceMemd`
+//! (optional: a connection to `memd`'s scope for this session).
 #![no_std]
 #![no_main]
 
@@ -36,6 +40,7 @@ use falloc::{FMap, FVec, OrAbort, Reserved};
 use proto::file::{self, flags, op, rights as pr, status};
 use proto::startup::Role;
 use rt::abi::signals;
+use rt::pid::Info;
 use rt::pipeline::{Backend, Event};
 use rt::service::{self, Core, Req, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
@@ -43,14 +48,10 @@ use rt::sys;
 use svc::{AccountId, Limits};
 
 const POOL: Limits = Limits::NONE;
-const CTL_KEY: u64 = 1 << 63;
 /// The port key of the channel to `memd` (a back end of the loop).
 const MEMD_KEY: u64 = 1 << 63 | 1;
-/// Port keys of the entries' process handles, bound for TERMINATED: the tag with the pid in the low 32 bits (the tag's two top bits
-/// are set, which `CTL_KEY` and `MEMD_KEY` do not have together).
-const ENTRY_KEY: u64 = 3 << 62;
 const PAGE_KB: u64 = 4;
-/// Port keys of the snapshots' VMOs, bound for NO_HOLDERS: the tag with the snapshot's number in the low bits (the top bit set, as every key that is no connection's, and bit 61: `CTL_KEY`, `MEMD_KEY` and `ENTRY_KEY` have none of these together).
+/// Port keys of the snapshots' VMOs, bound for NO_HOLDERS: the tag with the snapshot's number in the low bits (the top bit set, as every key that is no connection's, and bit 61: `MEMD_KEY` has none of these together).
 const SNAP_KEY: u64 = 1 << 63 | 1 << 61;
 const PAGE: usize = 4096;
 /// What the File of a rendering is charged to the opener's account beside the VMO's pages (`held_bytes`, STR17): the one more object of this server's job that an open makes.
@@ -61,6 +62,7 @@ enum PidFile {
     Status,
     Stat,
     Cmdline,
+    Environ,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -86,10 +88,11 @@ impl Node {
     }
 }
 
-const PID_FILES: [(&[u8], PidFile); 3] = [
+const PID_FILES: [(&[u8], PidFile); 4] = [
     (b"status", PidFile::Status),
     (b"stat", PidFile::Stat),
     (b"cmdline", PidFile::Cmdline),
+    (b"environ", PidFile::Environ),
 ];
 /// (`proto::procfs::SYS_NAMES` lists the same names in the same order, for the page of the root directory.)
 const SYS_FILES: [(&[u8], SysFile); 5] = [
@@ -100,13 +103,6 @@ const SYS_FILES: [(&[u8], SysFile); 5] = [
     (proto::procfs::SYS_NAMES[4], SysFile::Threads),
 ];
 
-struct Entry {
-    args: falloc::FVec<u8>,
-    handle: u64,
-    /// Its TERMINATED has been seen (and counted out of `running`, and the handle unbound).
-    ended: bool,
-}
-
 struct Conn {
     node: Node,
     rights: u32,
@@ -116,6 +112,9 @@ struct Conn {
     size: u64,
     /// The number of the rendering it was opened on (0: none); when the connection closes the rendering is noted for a refusal to look at.
     snap: u64,
+    /// The process the connection is tagged as (0: none), and the scope it sees (0: the server's viewer's, the session's).
+    me: u32,
+    scope: u64,
 }
 
 /// What a rendering is kept in for the client that opened it: the server's handle to the VMO (the maker's), and what the opener's account was charged for it.
@@ -141,12 +140,58 @@ struct Procd {
     /// The renderings whose connection has closed (what a refusal for `held_bytes` looks at).
     closing: svc::Closing,
     next_snap: u64,
-    ctl: u64,
-    /// By pid. There is no count to limit: they come only from the shell (the control channel), one for each process it started, and
-    /// each takes its room in the map and for its arguments first.
-    entries: FMap<u32, Entry>,
-    /// Entries whose process has not ended, kept from the TERMINATED events (`/proc/loadavg` reads it, no system call per entry).
-    running: usize,
+    /// The viewer's connection to `pidd`.
+    pidd: u64,
+}
+
+/// A connection's view: the process it is tagged as, and the scope it sees.
+type View = (u32, u64);
+
+/// The strings of a block (each a `u32` length and its bytes); a block cut short ends the list.
+fn block_strings(mut b: &[u8]) -> impl Iterator<Item = &[u8]> {
+    core::iter::from_fn(move || {
+        let (n, rest) = b.split_first_chunk::<4>()?;
+        let n = u32::from_le_bytes(*n) as usize;
+        let s = rest.get(..n)?;
+        b = &rest[n..];
+        Some(s)
+    })
+}
+
+/// The PIDs a view sees, a page of `pidd`'s at a time.
+struct Pids<'a> {
+    pidd: u64,
+    scope: u64,
+    after: u32,
+    buf: [u32; proto::pid::PAGE_PIDS],
+    at: usize,
+    len: usize,
+    done: bool,
+    failed: &'a core::cell::Cell<bool>,
+}
+
+impl Iterator for Pids<'_> {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        while self.at == self.len {
+            if self.done {
+                return None;
+            }
+            match rt::pid::page(self.pidd, self.scope, self.after, &mut self.buf) {
+                Ok((n, next)) => {
+                    (self.at, self.len) = (0, n);
+                    self.after = next;
+                    self.done = next == 0;
+                }
+                Err(e) => {
+                    self.failed.set(e != proto::pid::status::NO_PROCESS);
+                    return None;
+                }
+            }
+        }
+        self.at += 1;
+        Some(self.buf[self.at - 1])
+    }
 }
 
 fn parse_pid(name: &[u8]) -> Option<u32> {
@@ -170,7 +215,10 @@ impl Procd {
             return false;
         };
         let target = match req.op {
-            op::OPEN => self.resolve(c.node, req.payload),
+            // (only a path that can name it is walked twice)
+            op::OPEN if req.payload.ends_with(b"meminfo") => {
+                self.resolve((c.me, c.scope), c.node, req.payload)
+            }
             op::CLONE => Some(c.node),
             _ => None,
         };
@@ -219,20 +267,17 @@ impl Procd {
         self.memd_figures = None;
     }
 
-    fn entry(&self, pid: u32) -> Option<&Entry> {
-        self.entries.get(&pid)
-    }
-
     /// Write the name to show: the process's display name when it has one (OF6), else the first argument. **To print only (NM1)**: no entry is
-    /// found, matched or ordered by it (entries are found by pid), and the shown name is whatever the program or its launcher set. Written
+    /// found, matched or ordered by it (processes are found by PID), and the shown name is whatever the program or its launcher set. Written
     /// as it is read (invalid UTF-8 as U+FFFD), allocating only through `out`.
-    fn write_name(e: &Entry, out: &mut Out) -> core::fmt::Result {
-        if let Ok(n) = rt::name::get(e.handle) {
-            if !n.as_bytes().is_empty() {
-                return Self::write_lossy(n.as_bytes(), out);
+    fn write_name(proc: u64, first: &[u8], out: &mut Out) -> core::fmt::Result {
+        if proc != 0 {
+            if let Ok(n) = rt::name::get(proc) {
+                if !n.as_bytes().is_empty() {
+                    return Self::write_lossy(n.as_bytes(), out);
+                }
             }
         }
-        let first = e.args.split(|&b| b == 0).next().unwrap_or(b"");
         Self::write_lossy(first, out)
     }
 
@@ -247,21 +292,20 @@ impl Procd {
         Ok(())
     }
 
-    /// `Some(exit code)` once the program has ended.
-    fn exited(e: &Entry) -> Option<i32> {
-        let r = sys::process_exit_code(e.handle);
-        if r.status == 0 {
-            Some(r.a1 as i64 as i32)
-        } else {
-            None
-        }
+    /// Whether the view sees `pid`: a failure of `pidd` to say (no memory) reads as not there.
+    fn sees(&self, scope: u64, pid: u32) -> bool {
+        rt::pid::scope_of(self.pidd, scope, pid).is_ok()
     }
 
-    fn child(&self, node: Node, name: &[u8]) -> Option<Node> {
+    fn child(&self, (me, scope): View, node: Node, name: &[u8]) -> Option<Node> {
         match node {
             Node::Root => {
-                if let Some(pid) = parse_pid(name) {
-                    return self.entry(pid).map(|_| Node::Pid(pid));
+                let pid = match name {
+                    b"self" => (me != 0).then_some(me),
+                    _ => parse_pid(name),
+                };
+                if let Some(pid) = pid {
+                    return self.sees(scope, pid).then_some(Node::Pid(pid));
                 }
                 SYS_FILES
                     .iter()
@@ -277,17 +321,97 @@ impl Procd {
     }
 
     /// Resolve a relative path (components separated by `/`) from `node`.
-    fn resolve(&self, node: Node, path: &[u8]) -> Option<Node> {
+    fn resolve(&self, view: View, node: Node, path: &[u8]) -> Option<Node> {
         let mut cur = node;
         for comp in path.split(|&b| b == b'/').filter(|c| !c.is_empty()) {
-            cur = self.child(cur, comp)?;
+            cur = self.child(view, cur, comp)?;
         }
         Some(cur)
     }
 
+    /// The view of connection `key`.
+    fn view(&self, key: u64) -> View {
+        self.core.conn(key).map_or((0, 0), |c| (c.me, c.scope))
+    }
+
+    /// The strings' block of a process: `None` when the heap cannot hold it.
+    fn strings(i: &Info) -> Option<FVec<u8>> {
+        let mut block = FVec::new();
+        if i.strings != 0 && i.len != 0 {
+            block.try_resize(i.len as usize, 0).ok()?;
+            if sys::vmo_read_all(i.strings, 0, &mut block) != 0 {
+                block.clear();
+            }
+        }
+        Some(block)
+    }
+
+    /// The first string of a process's block, which is its name: read by itself, not with the arguments after it.
+    fn first_string(i: &Info) -> Option<FVec<u8>> {
+        let mut first = FVec::new();
+        let mut n = [0u8; 4];
+        if i.strings != 0 && i.argc > 0 && sys::vmo_read_all(i.strings, 0, &mut n) == 0 {
+            let n = u32::from_le_bytes(n).min(i.len.saturating_sub(4));
+            first.try_resize(n as usize, 0).ok()?;
+            if sys::vmo_read_all(i.strings, 4, &mut first) != 0 {
+                first.clear();
+            }
+        }
+        Some(first)
+    }
+
+    /// `cmdline` (`env` false) or `environ`: each string of the block with a NUL after it.
+    fn write_strings(block: &[u8], skip: u32, take: u32, out: &mut Out) -> core::fmt::Result {
+        for s in block_strings(block).skip(skip as usize).take(take as usize) {
+            out.v
+                .try_extend_from_slice(s)
+                .and_then(|()| out.v.try_push(0))
+                .map_err(|_| core::fmt::Error)?;
+        }
+        Ok(())
+    }
+
+    /// The files of one process; `Err` for a shortage of memory, here or in `pidd`. A process that has gone renders empty.
+    fn render_pid(&self, scope: u64, pid: u32, f: PidFile, out: &mut Out) -> core::fmt::Result {
+        use core::fmt::Write;
+        let i = match rt::pid::info(self.pidd, scope, pid) {
+            Ok(i) => i,
+            Err(proto::pid::status::NO_PROCESS) => return Ok(()),
+            Err(_) => return Err(core::fmt::Error),
+        };
+        let exited = i.state == proto::pid::state::EXITED;
+        let state = if exited { "Z" } else { "R" };
+        let whole = matches!(f, PidFile::Cmdline | PidFile::Environ);
+        let block = if whole {
+            Self::strings(&i)
+        } else {
+            Self::first_string(&i)
+        }
+        .ok_or(core::fmt::Error)?;
+        let first: &[u8] = if whole { b"" } else { &block };
+        match f {
+            PidFile::Status => {
+                out.write_str("Name:\t")?;
+                Self::write_name(i.proc, first, out)?;
+                write!(out, "\nState:\t{state}\nPid:\t{pid}\nPPid:\t{}\n", i.ppid)?;
+                if exited {
+                    writeln!(out, "ExitCode:\t{}", i.code)?;
+                }
+            }
+            PidFile::Stat => {
+                write!(out, "{pid} (")?;
+                Self::write_name(i.proc, first, out)?;
+                writeln!(out, ") {state}")?;
+            }
+            PidFile::Cmdline => Self::write_strings(&block, 0, i.argc, out)?,
+            PidFile::Environ => Self::write_strings(&block, i.argc, i.envc, out)?,
+        }
+        Ok(())
+    }
+
     /// The text of a file, built in a buffer that is grown with a fallible call and never aborts: `None` when the heap cannot hold it (the caller
     /// answers NO_MEMORY, and the connection lives).
-    fn render(&self, node: Node) -> Option<FVec<u8>> {
+    fn render(&self, scope: u64, node: Node) -> Option<FVec<u8>> {
         use core::fmt::Write;
         let mut out = Out {
             v: FVec::new(),
@@ -295,39 +419,7 @@ impl Procd {
         };
         let done = (|| -> core::fmt::Result {
             match node {
-                Node::PidFile(pid, f) => {
-                    let Some(e) = self.entry(pid) else {
-                        return Ok(());
-                    };
-                    let state = match Self::exited(e) {
-                        None => "R",
-                        Some(_) => "Z",
-                    };
-                    match f {
-                        PidFile::Status => {
-                            out.write_str("Name:\t")?;
-                            Self::write_name(e, &mut out)?;
-                            write!(out, "\nState:\t{state}\nPid:\t{pid}\n")?;
-                            if let Some(c) = Self::exited(e) {
-                                writeln!(out, "ExitCode:\t{c}")?;
-                            }
-                        }
-                        PidFile::Stat => {
-                            write!(out, "{pid} (")?;
-                            Self::write_name(e, &mut out)?;
-                            writeln!(out, ") {state}")?;
-                        }
-                        PidFile::Cmdline => {
-                            out.v
-                                .try_reserve(e.args.len() + 1)
-                                .map_err(|_| core::fmt::Error)?;
-                            out.v
-                                .try_extend_from_slice(&e.args)
-                                .map_err(|_| core::fmt::Error)?;
-                            out.v.try_push(0).map_err(|_| core::fmt::Error)?;
-                        }
-                    }
-                }
+                Node::PidFile(pid, f) => self.render_pid(scope, pid, f, &mut out)?,
                 Node::Sys(SysFile::Meminfo) => {
                     // (QDEF1, KLIM9: the limit in force along the session job's chain, the machine's commit limit when none has one, and the room under it)
                     let (total, free, committed) = match self.job {
@@ -390,13 +482,9 @@ impl Procd {
                     writeln!(out, "{n}")?;
                 }
                 Node::Sys(SysFile::Loadavg) => {
-                    let last = self.entries.last_key_value().map_or(0, |(p, _)| *p);
-                    writeln!(
-                        out,
-                        "0.00 0.00 0.00 {}/{} {last}",
-                        self.running,
-                        self.entries.len()
-                    )?;
+                    let (running, known, last) =
+                        rt::pid::summary(self.pidd, scope).map_err(|_| core::fmt::Error)?;
+                    writeln!(out, "0.00 0.00 0.00 {running}/{known} {last}")?;
                 }
                 _ => {}
             }
@@ -409,24 +497,42 @@ impl Procd {
     /// the pids (`proto::procfs`), not every pid. `None` when the heap cannot hold it.
     fn listing(
         &self,
+        scope: u64,
         node: Node,
         cookie: &[u8],
         page_bytes: usize,
     ) -> Option<(falloc::FVec<u8>, usize)> {
         match node {
             // (the shortest entry is a one-byte name and its 3 bytes of framing)
-            Node::Root => proto::procfs::try_root_listing(
-                |from| {
-                    self.entries
-                        .range((from, core::ops::Bound::Unbounded))
-                        .map(|(pid, _)| *pid)
-                },
-                cookie,
-                page_bytes,
-            )
-            .ok(),
+            Node::Root => {
+                let failed = core::cell::Cell::new(false);
+                let page = proto::procfs::try_root_listing(
+                    |from| Pids {
+                        pidd: self.pidd,
+                        scope,
+                        after: match from {
+                            core::ops::Bound::Excluded(p) => p,
+                            _ => 0,
+                        },
+                        buf: [0; proto::pid::PAGE_PIDS],
+                        at: 0,
+                        len: 0,
+                        done: false,
+                        failed: &failed,
+                    },
+                    cookie,
+                    page_bytes,
+                )
+                .ok();
+                page.filter(|_| !failed.get())
+            }
             Node::Pid(_) => {
-                let names: [&[u8]; 3] = [PID_FILES[0].0, PID_FILES[1].0, PID_FILES[2].0];
+                let names: [&[u8]; 4] = [
+                    PID_FILES[0].0,
+                    PID_FILES[1].0,
+                    PID_FILES[2].0,
+                    PID_FILES[3].0,
+                ];
                 let mut out = falloc::FVec::new();
                 let mut n = 0;
                 if let Some(from) = proto::procfs::static_from(&names, cookie) {
@@ -535,9 +641,14 @@ impl Procd {
     /// The rendering of `target`, made once for a connection `account` opens: written into a VMO, charged to `account`, and given as a File of it with READ, INSPECT and TRANSFER, from which the
     /// client makes its read-only stream in its own job (STR17). The File is made at open, so it is counted from its making: the level of NO_HOLDERS is down before the reply, and a reader can never
     /// meet a freed rendering. The length, the File and the rendering's id. A shortage (heap, the account's `held_bytes`, the machine) is a plain failure with nothing left behind.
-    fn snapshot(&mut self, target: Node, account: AccountId) -> Result<(u64, u64, u64), i32> {
+    fn snapshot(
+        &mut self,
+        scope: u64,
+        target: Node,
+        account: AccountId,
+    ) -> Result<(u64, u64, u64), i32> {
         let nomem = rt::abi::status::Status::NoMemory.code();
-        let Some(text) = self.render(target) else {
+        let Some(text) = self.render(scope, target) else {
             return Err(nomem);
         };
         let len = text.len();
@@ -642,83 +753,6 @@ impl Procd {
         }
         Ok((vmo, file.a1 as u64))
     }
-
-    /// Admit an entry for `pid` with the process handle `h`: a pid already known, a heap without room for it and a handle the port cannot
-    /// watch for TERMINATED (it needs WAIT) are refused, and the handle stays the caller's.
-    fn add_entry(&mut self, pid: u32, args: &[u8], h: u64) -> bool {
-        if self.entries.contains_key(&pid) || self.entries.reserve(1).is_err() {
-            return false;
-        }
-        let Some(a) = service::try_copy(args) else {
-            return false;
-        };
-        if sys::port_bind(
-            self.core.port(),
-            h,
-            signals::TERMINATED,
-            ENTRY_KEY | u64::from(pid),
-        )
-        .status
-            != 0
-        {
-            return false;
-        }
-        self.entries
-            .insert_reserved(
-                pid,
-                Entry {
-                    args: a,
-                    handle: h,
-                    ended: false,
-                },
-            )
-            .map(drop)
-            .reserved();
-        self.running += 1;
-        true
-    }
-
-    /// The shell's control channel: add and remove entries.
-    fn control(&mut self) {
-        loop {
-            let mut buf = [0u8; 600];
-            let mut hs = [0u64; 1];
-            let r = sys::channel_read(self.ctl, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), 1);
-            if r.status != 0 {
-                return;
-            }
-            let msg = &buf[..r.a1];
-            let handle = if r.a2 >= 1 { Some(hs[0]) } else { None };
-            match (msg.first(), msg.get(1..5)) {
-                (Some(b'A'), Some(p)) if msg.len() >= 5 => {
-                    let pid = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
-                    if let Some(h) = handle {
-                        if !self.add_entry(pid, &msg[5..], h) {
-                            sys::handle_close(h);
-                        }
-                    }
-                }
-                (Some(b'D'), Some(p)) if msg.len() == 5 => {
-                    let pid = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
-                    if let Some(e) = self.entries.remove(&pid) {
-                        if !e.ended {
-                            self.running -= 1;
-                            sys::port_unbind(self.core.port(), ENTRY_KEY | u64::from(pid));
-                        }
-                        sys::handle_close(e.handle);
-                    }
-                    if let Some(h) = handle {
-                        sys::handle_close(h);
-                    }
-                }
-                _ => {
-                    if let Some(h) = handle {
-                        sys::handle_close(h);
-                    }
-                }
-            }
-        }
-    }
 }
 
 impl Service for Procd {
@@ -729,29 +763,13 @@ impl Service for Procd {
     }
 
     fn other_event(&mut self, key: u64, observed: u32) {
-        if key == CTL_KEY && observed & signals::READABLE != 0 {
-            self.control();
-        } else if key & (7 << 61) == SNAP_KEY {
-            if observed & signals::NO_HOLDERS != 0 {
-                self.snapshot_released(key & !SNAP_KEY);
-            }
-        } else if key & ENTRY_KEY == ENTRY_KEY && observed & signals::TERMINATED != 0 {
-            // (the process ended: counted out of `running` once, and no longer watched, or the level would report it again. A packet
-            // taken in the same wait as a `D` and an `A` of the same pid names the new entry: its process is asked)
-            if let Some(e) = self.entries.get_mut(&(key as u32)) {
-                if !e.ended && Self::exited(e).is_some() {
-                    sys::port_unbind(self.core.port(), key);
-                    e.ended = true;
-                    self.running -= 1;
-                }
-            }
+        if key & (7 << 61) == SNAP_KEY && observed & signals::NO_HOLDERS != 0 {
+            self.snapshot_released(key & !SNAP_KEY);
         }
     }
 
     fn request(&mut self, rq: Req, msg: &[u8], handles: &[u64]) {
         let key = rq.key;
-        // take what the shell has told us first: a program may ask before the port reported the shell's message
-        self.control();
         // (an open carries the new connection's end: one that carries more than one handle is refused by `answer`)
         if handles.len() <= 1 && self.reads_meminfo(key, msg) {
             // (the copy of the request and its place in the map are taken before the request is parked; a heap without them answers it now,
@@ -799,6 +817,23 @@ fn close_handle(h: Option<u64>) {
 }
 
 impl Procd {
+    /// `TAG`: the connection is `pid`'s, if it sees it already.
+    fn tag(&mut self, key: u64, pid: u64) -> i32 {
+        let (_, from) = self.view(key);
+        let Ok(pid) = u32::try_from(pid) else {
+            return status::NOT_FOUND;
+        };
+        match rt::pid::scope_of(self.pidd, from, pid) {
+            Ok(scope) => {
+                if let Some(c) = self.core.conn_mut(key) {
+                    (c.me, c.scope) = (pid, scope);
+                }
+                0
+            }
+            Err(_) => status::NOT_FOUND,
+        }
+    }
+
     /// Answer one request.
     fn answer(&mut self, rq: Req, msg: &[u8], ep: Option<u64>) {
         let key = rq.key;
@@ -827,6 +862,18 @@ impl Procd {
                 .expect("a request came from a live connection");
             (c.node, c.rights)
         };
+        // (written, not called, by whoever gives the connection to a process: see the module's text)
+        if req.op == op::TAG {
+            let st = self.tag(key, req.a);
+            if rq.rid != 0 {
+                self.send(rq, txid, st, 0, &[]);
+            }
+            // (a tag that did not take leaves the connection with its starter's view, which is not the program's to have)
+            if st != 0 {
+                self.core.close_conn(key);
+            }
+            return;
+        }
         let is_dir = node.is_dir();
         let denied = rt::abi::status::Status::AccessDenied.code();
         let need = |r: u32| rights & r == r;
@@ -859,7 +906,8 @@ impl Procd {
                     sys::handle_close(ep);
                     return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
                 }
-                let Some(target) = self.resolve(node, path) else {
+                let (me, scope) = self.view(key);
+                let Some(target) = self.resolve((me, scope), node, path) else {
                     sys::handle_close(ep);
                     return self.send(rq, txid, status::NOT_FOUND, 0, &[]);
                 };
@@ -887,7 +935,7 @@ impl Procd {
                 }
                 // a file is rendered now, once, for the connection (a directory, and a connection that may not read, have no text)
                 let (size, stream, snap) = if !target.is_dir() && req.rights & pr::READ != 0 {
-                    match self.snapshot(target, account) {
+                    match self.snapshot(scope, target, account) {
                         Ok((size, stream, snap)) => (size, Some(stream), snap),
                         Err(st) => {
                             sys::handle_close(ep);
@@ -906,6 +954,8 @@ impl Procd {
                         key: 0,
                         size,
                         snap,
+                        me,
+                        scope,
                     },
                 ) {
                     Ok(k) => {
@@ -975,17 +1025,18 @@ impl Procd {
                         return self.send(rq, txid, st(e), 0, &[]);
                     }
                 };
-                match self.core.try_add_conn(
-                    ep,
-                    account,
+                match self.core.try_add_conn(ep, account, {
+                    let (me, scope) = self.view(key);
                     Conn {
                         node,
                         rights: req.rights,
                         key: 0,
                         size: 0,
                         snap: 0,
-                    },
-                ) {
+                        me,
+                        scope,
+                    }
+                }) {
                     Ok(k) => {
                         if let Some(c) = self.core.conn_mut(k) {
                             c.key = k;
@@ -1005,7 +1056,7 @@ impl Procd {
                     return self.send(rq, txid, denied, 0, &[]);
                 }
                 let page = file::dir_page(req.b);
-                match self.listing(node, req.payload, page) {
+                match self.listing(self.view(key).1, node, req.payload, page) {
                     Some((bytes, n)) => self.send(rq, txid, 0, n as u64, &bytes),
                     None => self.no_memory(rq, txid),
                 }
@@ -1017,7 +1068,7 @@ impl Procd {
                 let target = if req.op == op::FSTAT || req.payload.is_empty() {
                     Some(node)
                 } else {
-                    self.resolve(node, req.payload)
+                    self.resolve(self.view(key), node, req.payload)
                 };
                 let Some(t) = target else {
                     return self.send(rq, txid, status::NOT_FOUND, 0, &[]);
@@ -1087,7 +1138,7 @@ pub fn app_main() -> i32 {
         Err(startup::EnvError::NoMessage) => return EXIT_NO_STARTUP,
         Err(_) => return EXIT_BAD_STARTUP,
     };
-    let (Some(root_ch), Some(ctl)) = (env.handle(Role::ServiceFs), env.handle(Role::ServiceProc))
+    let (Some(root_ch), Some(pidd)) = (env.handle(Role::ServiceFs), env.handle(Role::ServicePid))
     else {
         return 3;
     };
@@ -1114,11 +1165,8 @@ pub fn app_main() -> i32 {
         snaps: FMap::new(),
         closing: svc::Closing::new(),
         next_snap: 1,
-        ctl,
-        entries: FMap::new(),
-        running: 0,
+        pidd,
     };
-    sys::port_bind(port, ctl, signals::READABLE, CTL_KEY);
     let Some(root_key) = d.core.add_conn(
         root_ch,
         svc::ROOT,
@@ -1128,6 +1176,8 @@ pub fn app_main() -> i32 {
             key: 0,
             size: 0,
             snap: 0,
+            me: 0,
+            scope: 0,
         },
     ) else {
         return 5;

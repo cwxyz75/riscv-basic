@@ -101,7 +101,8 @@ struct Os {
     dev: Option<Fs>,
     /// `/proc` (UV6): a connection to `procd`'s root, and the channel the shell tells it about its programs on.
     proc_root: Option<Fs>,
-    proc_ctl: Option<u64>,
+    /// The shell's connection to the process server (SGN6; 0: none, and then it starts no program): what it starts is reserved on it.
+    pidd: u64,
     jobs: u64,
     /// The private directory just made for the program being started (taken by `spawn`).
     new_tmp: Option<Vec<u8>>,
@@ -112,7 +113,6 @@ struct Os {
     objs: BTreeMap<u32, Obj>,
     next_stream: u32,
     procs: BTreeMap<u32, u64>,
-    next_pid: u32,
     /// What each started program was run as (argv joined), for the job table.
     cmdlines: BTreeMap<u32, String>,
     /// Pipelines the terminal stopped (Ctrl-Z) or `bg` set running again (SIG2): the job table of `jobs`, `fg` and `bg`.
@@ -864,39 +864,6 @@ impl Os {
         }
     }
 
-    /// Tell `procd` about a program (it gets an INSPECT-only duplicate of the process handle).
-    fn proc_announce(&mut self, pid: u32, h: u64, argv: &[Vec<u8>]) {
-        let Some(ctl) = self.proc_ctl else {
-            return;
-        };
-        let Some(dup_h) = dup(h, Rights::INSPECT.0 | Rights::TRANSFER.0 | Rights::WAIT.0) else {
-            return;
-        };
-        let mut msg = alloc::vec![b'A'];
-        msg.extend_from_slice(&pid.to_le_bytes());
-        for (i, a) in argv.iter().enumerate() {
-            if i > 0 {
-                msg.push(0);
-            }
-            msg.extend_from_slice(a);
-        }
-        msg.truncate(500);
-        let hs = [dup_h];
-        if sys::channel_write(ctl, msg.as_ptr(), msg.len(), hs.as_ptr(), 1).status != 0 {
-            sys::handle_close(dup_h);
-        }
-    }
-
-    /// The program has been waited for: `procd` forgets it.
-    fn proc_forget(&mut self, pid: u32) {
-        let Some(ctl) = self.proc_ctl else {
-            return;
-        };
-        let mut msg = alloc::vec![b'D'];
-        msg.extend_from_slice(&pid.to_le_bytes());
-        sys::channel_write(ctl, msg.as_ptr(), msg.len(), core::ptr::null(), 0);
-    }
-
     /// Remove the private `/tmp` directory of a program that has been reaped.
     fn cleanup_tmp(&mut self, pid: u32) {
         if let Some(n) = self.tmp_of.remove(&pid) {
@@ -920,7 +887,10 @@ impl Os {
         self.end_chain(pid);
         self.drop_broker(pid);
         self.cleanup_tmp(pid);
-        self.proc_forget(pid);
+        // (waited for: the process server lets its entry go; one the shell did not start is its starter's to reap)
+        if self.pidd != 0 {
+            rt::pid::reap(self.pidd, pid);
+        }
         code
     }
 
@@ -964,10 +934,9 @@ impl Os {
         }
     }
 
-    /// Whatever else a program that has ended or been ended leaves: its `/tmp`, its entry in `procd` and its spawn channel.
+    /// Whatever else a program that has ended or been ended leaves: its `/tmp` and its spawn channel.
     fn forget_program(&mut self, id: u32) {
         self.cleanup_tmp(id);
-        self.proc_forget(id);
         self.drop_broker(id);
     }
 
@@ -1440,6 +1409,11 @@ impl Os {
             0
         };
         let root = self.chains.broker(asker).map_or(0, |b| b.root);
+        if self.pidd != 0 && !req.pid {
+            close_all(hs);
+            reply(proto::file::status::BAD_REQUEST, 0, None);
+            return true;
+        }
         // (bytes, not text: a file name given to `xargs` or `find -exec` need not be UTF-8)
         let prog: Vec<u8> = req.prog.to_vec();
         let argv: Vec<Vec<u8>> = req.args.clone().map(|a| a.to_vec()).collect();
@@ -1463,15 +1437,20 @@ impl Os {
             return false;
         };
         self.new_tmp = None;
-        let id = self.next_pid;
-        self.next_pid += 1;
+        // (SGN6: the asker's own reservation of the new program's PID: its connection to the process server and the bind token. Made after
+        // the last refusal that closes the handles itself, as it closes them when dropped)
+        let registration = req.pid.then(|| rt::pid::Reservation {
+            pid: 0,
+            conn: extra.next().unwrap_or(0),
+            token: extra.next().unwrap_or(0),
+        });
         let started = self.start_with(
-            id,
             &prog,
             &argv,
             &env,
             Stdio::Handles([hs[0], hs[1], hs[2]], bundle),
             Some(&mut b),
+            registration,
         );
         // (the broker was taken out above, so the table has room for it again; if it has not, the program's broker is closed: it can start no more)
         if let Err((_, b)) = self.chains.insert_broker(asker, b) {
@@ -1494,16 +1473,7 @@ impl Os {
                 };
                 reply(st, 0, None);
             }
-            Ok(ph) => {
-                self.proc_announce(
-                    id,
-                    ph,
-                    if argv.is_empty() {
-                        core::slice::from_ref(&prog)
-                    } else {
-                        &argv
-                    },
-                );
+            Ok((ph, id)) => {
                 if let Err((_, ph)) = self.chains.insert_desc(id, root, ph) {
                     // (no room to record the program: it is ended and refused, as a start the machine has no room for)
                     if let Some(b) = self.pending_broker.take() {
@@ -1779,11 +1749,10 @@ impl Os {
 
     fn start(
         &mut self,
-        pid: u32,
         argv: &[String],
         env: &[(String, String)],
         io: ProcIo,
-    ) -> Result<u64, HostError> {
+    ) -> Result<(u64, u32), HostError> {
         // (LLIM3, OD408: a command ish starts is held to the limits a program's request is: Linux's ARG_MAX and MAX_ARG_STRLEN, refused before anything starts)
         let pairs = env.iter().map(|(k, v)| k.len() + 1 + v.len());
         let strings = argv.iter().map(|a| a.len()).chain(pairs.clone());
@@ -1802,20 +1771,20 @@ impl Os {
             .iter()
             .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
             .collect();
-        self.start_with(pid, &bytes[0], &bytes, &envb, Stdio::Streams(io), None)
+        self.start_with(&bytes[0], &bytes, &envb, Stdio::Streams(io), None, None)
     }
 
     /// Start a program. `parent` is the broker of the program that asked (a spawn request, OD118): the new program gets
     /// only what that program also holds, at no wider rights, and its working directory.
     fn start_with(
         &mut self,
-        pid: u32,
         prog: &[u8],
         argv: &[Vec<u8>],
         env: &[(Vec<u8>, Vec<u8>)],
         stdio: Stdio,
         mut parent: Option<&mut Broker>,
-    ) -> Result<u64, HostError> {
+        registration: Option<rt::pid::Reservation>,
+    ) -> Result<(u64, u32), HostError> {
         // The program's account on the memory filesystem: made from the shell's full root, or (a program started by a program)
         // from its starter's own account, so that it is charged to it and the starter's limit holds for all that it starts.
         let mut accts = Accts {
@@ -1865,7 +1834,7 @@ impl Os {
             }
             _ => {}
         }
-        let r = self.start_inner(pid, prog, argv, env, stdio, parent, &mut accts);
+        let r = self.start_inner(prog, argv, env, stdio, parent, registration, &mut accts);
         match (&r, self.pending_broker.as_mut()) {
             // the broker keeps the program's accounts for its children
             (Ok(_), Some(b)) => b.accts = accts,
@@ -1976,14 +1945,14 @@ impl Os {
     #[allow(clippy::too_many_arguments)]
     fn start_inner(
         &mut self,
-        pid: u32,
         prog: &[u8],
         argv: &[Vec<u8>],
         env: &[(Vec<u8>, Vec<u8>)],
         stdio: Stdio,
         mut parent: Option<&mut Broker>,
+        registration: Option<rt::pid::Reservation>,
         accts: &mut Accts,
-    ) -> Result<u64, HostError> {
+    ) -> Result<(u64, u32), HostError> {
         let allow: Option<Vec<Held>> = match parent.as_ref().map(|p| held_copy(&p.mounts)) {
             Some(Some(a)) => Some(a),
             Some(None) => {
@@ -2097,18 +2066,12 @@ impl Os {
         // the environment the shell passes (its `$env` binding, A2), then the working directory as a path: the libc's
         // `getcwd`, and `..` that climbs, start from it
         for (k, v) in env {
-            // (the program's pid and its parent's are the shell's to say)
             // (the working directory is added below: the startup message holds few strings, and one said twice costs one)
-            if k != b"PID" && k != b"PPID" && k != b"PWD" && startup.push_var(k, v).is_err() {
+            if k != b"PWD" && startup.push_var(k, v).is_err() {
                 refuse_room!("the program's environment", Status::NoMemory.code());
             }
         }
-        if startup.push_env(format!("PID={pid}").as_bytes()).is_err()
-            || startup
-                .push_env(format!("PPID={}", parent.as_ref().map_or(0, |p| p.pid)).as_bytes())
-                .is_err()
-            || startup.push_var(b"PWD", &cwd_path).is_err()
-        {
+        if startup.push_var(b"PWD", &cwd_path).is_err() {
             refuse_room!("the program's environment", Status::NoMemory.code());
         }
         // which of the standard streams are the terminal (a program tells a tty from a pipe by this)
@@ -2242,7 +2205,7 @@ impl Os {
         let mut chain_tmp: Option<Vec<u8>> = parent.as_ref().and_then(|p| p.tmp.clone());
         let shared = chain_tmp.is_some();
         // A program started with a new scope has a `/run` of its own (SKT6, OD442 (9)): a directory `run` of its private `/tmp` directory, made with it, so that it goes when
-        // that does. The sandboxing command that starts a new scope today is `confine`; `pidd`'s `NEW_SCOPE` (SGN6) will say it. Every other program uses its session's `/run`, below.
+        // that does. The sandboxing command that starts a new scope is `confine` (its programs are reserved with `NEW_SCOPE`, below). Every other program uses its session's `/run`, below.
         let new_scope = confined.is_some();
         let mut own_run: Option<Fs> = None;
         if shared && may_pass_on(allow.as_deref(), b"/tmp", b"", true) {
@@ -2530,6 +2493,36 @@ impl Os {
                 }
             }
         }
+        // the program's PID (SGN6): the requester's own reservation, or one of the shell's, with a scope of its own for what `confine` runs (the
+        // default confined namespace makes none). The connection is the program's `Role::Process`; the token goes to the launcher.
+        let mut registration = match registration {
+            Some(r) => r,
+            None if self.pidd != 0 => {
+                let new_scope = parent.is_none() && confined.is_some();
+                let flags = if new_scope {
+                    proto::pid::reserve::NEW_SCOPE
+                } else {
+                    0
+                };
+                match rt::pid::reserve(self.pidd, flags) {
+                    Ok(r) => r,
+                    Err(e) => refuse_room!("a PID", rt::pid::kernel_status(e)),
+                }
+            }
+            None => refuse_room!(
+                "a PID (there is no process server)",
+                Status::NotSupported.code()
+            ),
+        };
+        if startup
+            .push_role(Role::Process, forward.len() as u32)
+            .is_err()
+        {
+            refuse_room!("the program's roles", Status::NoMemory.code());
+        }
+        // (the shell's own reservation: a requester's says 0, and its entry is the requester's to let go)
+        let own_pid = registration.pid;
+        forward.push(registration.take_conn());
         self.txid = self.txid.wrapping_add(1);
         let r = rt::launch::spawn_via(
             self.launch,
@@ -2540,6 +2533,7 @@ impl Os {
             &forward,
             self.txid,
             processes.unwrap_or(0),
+            registration.take_token(),
         );
         sys::handle_close(vmo);
         match r {
@@ -2551,13 +2545,17 @@ impl Os {
                         sys::handle_close(l.job);
                     }
                 }
-                Ok(l.proc)
+                Ok((l.proc, l.pid))
             }
             Err(e) => {
                 if let Some(b) = self.pending_broker.take() {
                     b.close();
                 }
                 close_all(&forward);
+                // (the launcher may have bound it before it failed: that entry is let go)
+                if own_pid != 0 && self.pidd != 0 {
+                    rt::pid::reap(self.pidd, own_pid);
+                }
                 if e == proto::file::status::ABI_MISMATCH {
                     // (the requester's `posix_spawn` says ENOEXEC, AC1b)
                     return Err(HostError::Refused(
@@ -2591,12 +2589,10 @@ impl Host for Os {
         // programs read the terminal through the console server's line editor
         self.go_cooked();
         self.new_tmp = None;
-        let id = self.next_pid;
-        self.next_pid += 1;
-        let started = self.start(id, argv, env, io);
+        let started = self.start(argv, env, io);
         let tmp = self.new_tmp.take();
-        let h = match started {
-            Ok(h) => h,
+        let (h, id) = match started {
+            Ok(x) => x,
             Err(e) => {
                 if let (Some(n), Some(t)) = (tmp, self.tmp.as_mut()) {
                     remove_tree(t, &n, 0);
@@ -2617,6 +2613,9 @@ impl Host for Os {
         {
             sys::process_kill(h, -1);
             sys::handle_close(h);
+            if self.pidd != 0 {
+                rt::pid::reap(self.pidd, id);
+            }
             if let Some(b) = self.pending_broker.take() {
                 b.close();
             }
@@ -2628,8 +2627,6 @@ impl Host for Os {
         self.procs.insert(id, h);
         self.cmdlines.insert(id, argv.join(" "));
         self.attach_broker(id, id);
-        let announced: Vec<Vec<u8>> = argv.iter().map(|a| a.as_bytes().to_vec()).collect();
-        self.proc_announce(id, h, &announced);
         if let Some(n) = tmp {
             self.tmp_of.insert(id, n);
         }
@@ -3447,7 +3444,7 @@ pub fn app_main() -> i32 {
         tmp: env.handle(Role::TmpDir).map(Fs::new),
         dev: env.handle(Role::DevDir).map(Fs::new),
         proc_root: env.handle(Role::ProcDir).map(Fs::new),
-        proc_ctl: env.handle(Role::ServiceProc),
+        pidd: env.handle(Role::Process).unwrap_or(0),
         jobs: 0,
         new_tmp: None,
         tmp_of: BTreeMap::new(),
@@ -3456,7 +3453,6 @@ pub fn app_main() -> i32 {
         objs: BTreeMap::new(),
         next_stream: 3,
         procs: BTreeMap::new(),
-        next_pid: 2,
         cmdlines: BTreeMap::new(),
         job_table: Vec::new(),
         next_job: 1,

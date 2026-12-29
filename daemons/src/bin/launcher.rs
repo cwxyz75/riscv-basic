@@ -13,6 +13,10 @@
 //! its start waits and the client's PEER_CLOSED is bound under `GONE | id`. **Cancel is dropping the `Start`**: its `Drop` closes the pending request, the process, the
 //! job and the copied VMO, in that order; there is no flag, no interrupt and no thread to wait for. The answer carries the process and the program's job
 //! (MANAGE and TRANSFER only), for the asker to name as the payer of what it reads on the program's behalf.
+//!
+//! **PIDs** (SGN6): a request with a bind token (`OP_SPAWN_BOUND`) is for a program `pidd` knows. The launcher binds it (role `ServicePid`, a connection
+//! that can only bind) **before it starts**, with the strings `/proc` shows, tags the program's `/proc` connection with its PID, and names the PID in the
+//! answer. A program it cannot bind is not started; a token given to a launcher with no `ServicePid` is refused.
 #![no_std]
 #![no_main]
 
@@ -91,6 +95,8 @@ struct Launcher {
     next: u64,
     /// The job each program's job is made under.
     jobs: u64,
+    /// The connection to `pidd` programs are bound on (0: none, and a request with a token is refused).
+    pidd: u64,
 }
 
 impl Service for Launcher {
@@ -189,6 +195,23 @@ struct Start {
     /// The handles the program is given, the request's after the image's; consumed by the load.
     fwd: FVec<u64>,
     strings: Option<Strings>,
+    /// SGN6, a request with a bind token: what its load binds the program with.
+    bound: Option<Bound>,
+    /// The PID the program was bound with (0: none).
+    pid: u32,
+}
+
+/// The bind token of a request (0 once the load has it) and what `/proc` is to show of the program.
+struct Bound {
+    pidd: u64,
+    token: u64,
+    argc: u32,
+    envc: u32,
+    /// A VMO of the strings' block (0 once the load has it, or if the program has no strings).
+    strings: u64,
+    len: u64,
+    /// The program's `/proc` connection (0: none): a value of `Start::fwd`, not owned here.
+    proc_ns: u64,
 }
 
 impl Drop for Start {
@@ -204,6 +227,13 @@ impl Drop for Start {
             }
         }
         close_all(&self.fwd);
+        if let Some(b) = &self.bound {
+            for h in [b.token, b.strings] {
+                if h != 0 {
+                    sys::handle_close(h);
+                }
+            }
+        }
         if self.image_vmo != 0 {
             sys::handle_close(self.image_vmo);
         }
@@ -214,10 +244,21 @@ impl Start {
     /// Decode the request, account the namespace, make the program's job and make the first read request; or the status to answer, with every handle of the
     /// request closed. A malformed request is BAD_REQUEST (the runtime already ended a connection whose message did not even fit the buffers). Nothing here waits for
     /// the client's memory.
-    fn begin(jobs: u64, rq: Req, txid: u32, msg: &[u8], hs: &[u64]) -> Result<(Start, Next), i32> {
+    fn begin(
+        jobs: u64,
+        pidd: u64,
+        rq: Req,
+        txid: u32,
+        msg: &[u8],
+        hs: &[u64],
+    ) -> Result<(Start, Next), i32> {
         let no_memory = abi::status::Status::NoMemory.code();
         // (the copies the start owns are asked of the heap before anything is made: a refusal is NO_MEMORY and the connection lives)
-        let Ok(fwd) = FVec::try_from_slice(hs.get(1..).unwrap_or(&[])) else {
+        // (element 1 of a bound request is its token: it is the start's, not the program's)
+        let bound = launch::decode_spawn(msg).is_ok_and(|r| r.bound);
+        let token_at = usize::from(bound && hs.len() > 1);
+        let token = if token_at == 1 { hs[1] } else { 0 };
+        let Ok(fwd) = FVec::try_from_slice(hs.get(1 + token_at..).unwrap_or(&[])) else {
             close_all(hs);
             return Err(no_memory);
         };
@@ -235,6 +276,16 @@ impl Start {
             startup: FVec::new(),
             fwd,
             strings: None,
+            bound: (token != 0).then_some(Bound {
+                pidd,
+                token,
+                argc: 0,
+                envc: 0,
+                strings: 0,
+                len: 0,
+                proc_ns: 0,
+            }),
+            pid: 0,
         };
         // (from here every handle is the start's: a refusal drops it)
         let req = launch::decode_spawn(msg).map_err(|_| status::BAD_REQUEST)?;
@@ -245,10 +296,14 @@ impl Start {
             StartupError::NoMemory => no_memory,
             _ => status::BAD_REQUEST,
         };
-        if hs.is_empty() {
+        if hs.is_empty() || (req.bound && token == 0) {
             return Err(status::BAD_REQUEST);
         }
-        let startup = Startup::decode_head(req.startup, hs.len() - 1).map_err(startup_status)?;
+        // (a program that cannot be bound is not started)
+        if req.bound && pidd == 0 {
+            return Err(abi::status::Status::AccessDenied.code());
+        }
+        let startup = Startup::decode_head(req.startup, st.fwd.len()).map_err(startup_status)?;
         // (an inline message's strings are checked here too; a split one's are in a VMO the program checks the copy of)
         if startup.strings_handle.is_none() {
             startup
@@ -269,6 +324,16 @@ impl Start {
         // Every directory connection the program is given becomes the root of an account of its own on its file server (OD186,
         // R-SPEC section 3): what the program opens or clones is charged to that account and stops at its limit.
         account_namespace(&startup, &mut st.fwd)?;
+        if let Some(b) = st.bound.as_mut() {
+            b.argc = startup.argc as u32;
+            b.envc = startup.envc as u32;
+            b.proc_ns = startup
+                .namespace
+                .iter()
+                .find(|(path, _)| path[..] == *b"/proc")
+                .and_then(|&(_, i)| st.fwd.get(i as usize).copied())
+                .unwrap_or(0);
+        }
         // Every program gets a job of its own under the launcher's (S4.5): it can make no more processes than its allowance (OD247) and no jobs, and
         // everything else is bounded by the job above and the machine (OD406: no per-program count or quota of the launcher's own).
         let (words, deny) = launch::program_limits(req.processes);
@@ -298,21 +363,58 @@ impl Start {
             }
             let copy = v.a1 as u64;
             st.strings = Some(Strings { at: n, copy });
+            if let Some(b) = st.bound.as_mut() {
+                b.len = len as u64;
+            }
             let src = *st.fwd.get(n).ok_or(status::BAD_REQUEST)?;
             let rd = Reader::start(src, 0, len as u64, st.job, Sink::ToVmo { vmo: copy, at: 0 })
                 .map_err(read_status)?;
             st.stage = Stage::Strings(rd);
         } else {
+            st.inline_strings(startup.head_len)?;
             st.begin_load()?;
         }
         let next = st.first();
         Ok((st, next))
     }
 
+    /// A bound program's inline strings are put in a VMO of its job for `pidd` to keep.
+    fn inline_strings(&mut self, head_len: usize) -> Result<(), i32> {
+        let Some(b) = self.bound.as_mut() else {
+            return Ok(());
+        };
+        let block = self.startup.get(head_len..).unwrap_or(&[]);
+        if block.is_empty() {
+            return Ok(());
+        }
+        let v = sys::vmo_create_bytes(block.len() as u64, self.job, 0);
+        if v.status != 0 {
+            return Err(v.status);
+        }
+        b.strings = v.a1 as u64;
+        b.len = block.len() as u64;
+        let w = sys::vmo_write(b.strings, 0, block.as_ptr(), block.len()).status;
+        if w != 0 {
+            return Err(w);
+        }
+        Ok(())
+    }
+
     /// Start the image's load (`Load::start` consumes the forwarded handles, whatever it answers).
     fn begin_load(&mut self) -> Result<(), i32> {
         let fwd = core::mem::take(&mut self.fwd);
-        match Load::start(self.image, &self.startup, &fwd, self.job) {
+        // (the gate takes the token and the strings: its drop, the load's, closes what it did not use)
+        let gate = self.bound.as_mut().map(|b| {
+            let vmo = core::mem::take(&mut b.strings);
+            let strings = (vmo != 0).then_some(rt::pid::Strings {
+                vmo,
+                argc: b.argc,
+                envc: b.envc,
+                len: b.len,
+            });
+            rt::pid::Gate::new(b.pidd, core::mem::take(&mut b.token), strings, b.proc_ns)
+        });
+        match Load::start(self.image, &self.startup, &fwd, self.job, gate) {
             Ok(l) => {
                 self.stage = Stage::Image(l);
                 Ok(())
@@ -360,7 +462,10 @@ impl Start {
             }
             Stage::Image(l) => match l.advance() {
                 LoadStep::Waiting { rebind } => Next::Waiting { rebind },
-                LoadStep::Done(Ok(p)) => Next::Answer(Ok(p)),
+                LoadStep::Done(Ok(p)) => {
+                    self.pid = l.pid();
+                    Next::Answer(Ok(p))
+                }
                 LoadStep::Done(Err(e)) => Next::Answer(Err(status_of(e))),
             },
         }
@@ -381,6 +486,15 @@ impl Start {
         );
         if d.status != 0 {
             return Next::Answer(Err(d.status));
+        }
+        // (`pidd` keeps the same copy: the program's strings as they were given to it)
+        if let Some(b) = self.bound.as_mut() {
+            let k = sys::handle_duplicate(s.copy, abi::rights::Rights::SAME.0);
+            if k.status != 0 {
+                sys::handle_close(d.a1 as u64);
+                return Next::Answer(Err(k.status));
+            }
+            b.strings = k.a1 as u64;
         }
         sys::handle_close(s.copy);
         s.copy = 0;
@@ -410,7 +524,7 @@ impl Launcher {
             close_all(hs);
             return self.reply(rq, txid, abi::status::Status::NoMemory.code());
         }
-        let (start, next) = match Start::begin(self.jobs, rq, txid, msg, hs) {
+        let (start, next) = match Start::begin(self.jobs, self.pidd, rq, txid, msg, hs) {
             Ok(x) => x,
             Err(st) => return self.reply(rq, txid, st),
         };
@@ -507,17 +621,26 @@ impl Launcher {
             abi::rights::Rights::MANAGE.0 | abi::rights::Rights::TRANSFER.0,
         );
         // (the program holds its job now; ours, and the image's handle, are closed with the start)
+        let pid = st.pid;
         drop(st);
-        let bytes = service::try_copy(&launch::reply_bytes(txid, 0));
+        let bytes = service::try_copy(&launch::reply_pid_bytes(txid, pid));
         let hv = FVec::try_with_capacity(launch::REPLY_HANDLES);
-        let (0, Some(bytes), Ok(mut hv)) = (job.status, bytes, hv) else {
-            // (the program is ended with its last handle, and its job with it)
+        // (ours to end it with, if the reply cannot be given: the handles sent are gone with the attempt)
+        let kill = sys::handle_duplicate(proc, abi::rights::Rights::SAME.0);
+        let (0, 0, Some(bytes), Ok(mut hv)) = (job.status, kill.status, bytes, hv) else {
+            // (nobody will have its handle: it is ended, not only closed, as the process server holds one too; its job goes with it)
+            sys::process_kill(proc, -1);
             sys::handle_close(proc);
             if job.status == 0 {
                 sys::handle_close(job.a1 as u64);
             }
+            if kill.status == 0 {
+                sys::handle_close(kill.a1 as u64);
+            }
             let s = if job.status != 0 {
                 job.status
+            } else if kill.status != 0 {
+                kill.status
             } else {
                 no_memory
             };
@@ -525,7 +648,12 @@ impl Launcher {
         };
         hv.try_push(proc).reserved();
         hv.try_push(job.a1 as u64).reserved();
-        let _ = self.core.reply_handles(rq, bytes, hv);
+        // (a refusal tells the client that nothing started: the process server's handle would keep the program alive, so it is ended here.
+        // A caller that is gone counts as answered: its program is an orphan with its PID)
+        if self.core.reply_handles(rq, bytes, hv) != service::Sent::Sent {
+            sys::process_kill(kill.a1 as u64, -1);
+        }
+        sys::handle_close(kill.a1 as u64);
     }
 }
 
@@ -560,6 +688,7 @@ pub fn app_main() -> i32 {
         pending: FMap::new(),
         next: 1,
         jobs,
+        pidd: env.handle(Role::ServicePid).unwrap_or(0),
     };
     if launcher.core.add_conn(ch, svc::ROOT, ()).is_none() {
         return 9;

@@ -1,0 +1,11 @@
+[package]
+name = "pidtable"
+version = "0.1.0"
+edition = "2021"
+description = "OS track (SGN6): the process table of `pidd`: PIDs, parents, groups, sessions, scopes and signal sets, pure and allocation-fallible"
+
+[dependencies]
+falloc = { path = "../falloc" }
+
+[dev-dependencies]
+failalloc = { path = "../failalloc" }

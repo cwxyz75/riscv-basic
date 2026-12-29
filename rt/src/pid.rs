@@ -1,0 +1,458 @@
+//! The client side of the process server (SGN6, `proto::pid`): what a program, a launcher and `procd` ask `pidd`, and the [`Gate`] a new process
+//! is bound through before it starts.
+//!
+//! Every call is one `channel_call` with no deadline: `pidd` is a service of this machine that never waits for a client, so a call ends with its
+//! answer or with `PEER_CLOSED`. An error is `pidd`'s status (positive, `proto::pid::status`) or a kernel status (negative).
+
+use crate::sys;
+use abi::rights::{ProcessRights, Rights};
+use abi::status::Status;
+use proto::pid::{self, op, Reply, Request};
+
+/// What the handle of a process that is bound may do: `pidd` waits for its end, names it, and (SGN7) signals and stops it.
+fn bound_rights() -> u32 {
+    Rights::WAIT.0
+        | Rights::INSPECT.0
+        | ProcessRights::KILL.bits()
+        | ProcessRights::SUSPEND.bits()
+        | Rights::DUPLICATE.0
+        | Rights::TRANSFER.0
+}
+
+/// The kernel status that stands for a `pidd` status where one is wanted.
+pub fn kernel_status(e: i32) -> i32 {
+    match e {
+        pid::status::NO_MEMORY => Status::NoMemory.code(),
+        pid::status::DENIED | pid::status::BAD_REQUEST => Status::AccessDenied.code(),
+        pid::status::NO_PROCESS => Status::InvalidArgs.code(),
+        pid::status::TOO_DEEP | pid::status::FULL => Status::Quota.code(),
+        e => e,
+    }
+}
+
+/// One call: the reply, the handles it carried and the bytes of its payload past the fixed part. `send` is consumed by a call that goes out.
+fn call(
+    ch: u64,
+    req: &Request,
+    send: &[u64],
+    got: &mut [u64],
+    rep: &mut [u8],
+) -> Result<(Reply, usize, usize), i32> {
+    let (len, n) =
+        crate::rpc::call(ch, &req.to_bytes(), send, rep, got, u64::MAX).map_err(|e| {
+            // (closing is right whether the handles went or not: a value that went names nothing)
+            for &h in send {
+                sys::handle_close(h);
+            }
+            e.status()
+        })?;
+    let close = || {
+        for &h in &got[..n] {
+            sys::handle_close(h);
+        }
+    };
+    match Reply::decode(&rep[..len]) {
+        Some(r) if r.status == 0 => Ok((r, n, len.saturating_sub(pid::REPLY_BYTES))),
+        Some(r) => {
+            close();
+            Err(r.status)
+        }
+        None => {
+            close();
+            Err(Status::InvalidArgs.code())
+        }
+    }
+}
+
+fn plain(ch: u64, req: &Request, send: &[u64]) -> Result<Reply, i32> {
+    let mut rep = [0u8; pid::REPLY_BYTES];
+    call(ch, req, send, &mut [], &mut rep).map(|(r, ..)| r)
+}
+
+/// A new channel: `(ours, the server's)`.
+fn pair() -> Result<(u64, u64), i32> {
+    let c = sys::channel_create();
+    if c.status != 0 {
+        return Err(c.status);
+    }
+    Ok((c.a1 as u64, c.a2 as u64))
+}
+
+/// A reservation: the PID, the new process's own connection and the one-use bind token. What has not been taken (set to 0) is closed when it is
+/// dropped: a token closed unused ends the reservation.
+pub struct Reservation {
+    pub pid: u32,
+    pub conn: u64,
+    pub token: u64,
+}
+
+impl Reservation {
+    /// The connection, which is now the caller's to give to the child.
+    pub fn take_conn(&mut self) -> u64 {
+        core::mem::take(&mut self.conn)
+    }
+
+    /// The token, which is now the caller's to give to whoever binds.
+    pub fn take_token(&mut self) -> u64 {
+        core::mem::take(&mut self.token)
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        for h in [self.conn, self.token] {
+            if h != 0 {
+                sys::handle_close(h);
+            }
+        }
+    }
+}
+
+/// `RESERVE(flags)` on the parent's connection (the channels are made here, so that they are the caller's to pay for).
+pub fn reserve(ch: u64, flags: u16) -> Result<Reservation, i32> {
+    let (conn, conn_server) = pair()?;
+    let (token, token_server) = match pair() {
+        Ok(p) => p,
+        Err(e) => {
+            sys::handle_close(conn);
+            sys::handle_close(conn_server);
+            return Err(e);
+        }
+    };
+    let mut made = Reservation {
+        pid: 0,
+        conn,
+        token,
+    };
+    let req = Request {
+        flags,
+        ..Request::new(op::RESERVE)
+    };
+    made.pid = plain(ch, &req, &[conn_server, token_server])?.a;
+    Ok(made)
+}
+
+/// The registration a spawn request to a shell carries (`proto::spawn::FLAG_PID`): a child of this program, which `process` (its
+/// `Role::Process` connection) makes, reaped by the server itself (the requester does not wait for it through the server). `None` when
+/// there is no process server (no connection), and then the request carries none.
+pub fn register(process: Option<u64>) -> Result<Option<Reservation>, i32> {
+    process
+        .map(|ch| reserve(ch, pid::reserve::AUTOREAP))
+        .transpose()
+}
+
+/// The strings `/proc` shows of a process: a VMO of the block (each string a `u32` length and its bytes).
+#[derive(Debug, Clone, Copy)]
+pub struct Strings {
+    /// Given away by [`bind`].
+    pub vmo: u64,
+    pub argc: u32,
+    pub envc: u32,
+    pub len: u64,
+}
+
+/// `BIND`: `proc` (which stays the caller's) is the process of the reservation whose token is `token`. The token and the strings' VMO are consumed
+/// whatever comes of it. The PID.
+pub fn bind(ch: u64, token: u64, proc: u64, strings: Option<Strings>) -> Result<u32, i32> {
+    let d = sys::handle_duplicate(proc, bound_rights());
+    if d.status != 0 {
+        sys::handle_close(token);
+        if let Some(s) = strings {
+            sys::handle_close(s.vmo);
+        }
+        return Err(d.status);
+    }
+    let mut req = Request::new(op::BIND);
+    let mut send = [token, d.a1 as u64, 0];
+    let mut n = 2;
+    if let Some(s) = strings {
+        req.a = s.argc;
+        req.b = s.envc;
+        req.x[0] = s.len;
+        send[2] = s.vmo;
+        n = 3;
+    }
+    plain(ch, &req, &send[..n]).map(|r| r.a)
+}
+
+/// Who this connection is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Hello {
+    pub pid: u32,
+    pub ppid: u32,
+    pub pgid: u32,
+    pub sid: u32,
+    pub depth: u32,
+}
+
+pub fn hello(ch: u64) -> Result<Hello, i32> {
+    let r = plain(ch, &Request::new(op::HELLO), &[])?;
+    Ok(Hello {
+        pid: r.a,
+        ppid: r.b,
+        pgid: r.x[0],
+        sid: r.x[1],
+        depth: r.x[2],
+    })
+}
+
+/// Tell the server what this process catches, ignores and blocks (bit `n - 1` for signal `n`).
+pub fn sets(ch: u64, caught: u64, ignored: u64, blocked: u64) -> Result<(), i32> {
+    let req = Request {
+        x: [caught, ignored, blocked],
+        ..Request::new(op::SETS)
+    };
+    plain(ch, &req, &[]).map(|_| ())
+}
+
+/// Signal `sig` (0: only ask) to `pid`: what it comes to (`proto::pid::disposition`).
+pub fn signal(ch: u64, pid: u32, sig: u32) -> Result<u32, i32> {
+    let req = Request {
+        a: pid,
+        b: sig,
+        ..Request::new(op::SIGNAL)
+    };
+    plain(ch, &req, &[]).map(|r| r.a)
+}
+
+/// The child `pid` has been waited for: written and not answered.
+pub fn reap(ch: u64, pid: u32) {
+    let b = Request {
+        a: pid,
+        ..Request::new(op::REAP)
+    }
+    .to_bytes();
+    sys::channel_write(ch, b.as_ptr(), b.len(), core::ptr::null(), 0);
+}
+
+fn connection(ch: u64, req: &Request) -> Result<u64, i32> {
+    let (ours, theirs) = pair()?;
+    match plain(ch, req, &[theirs]) {
+        Ok(_) => Ok(ours),
+        Err(e) => {
+            sys::handle_close(ours);
+            Err(e)
+        }
+    }
+}
+
+/// A connection that may only `BIND` (a launcher's).
+pub fn binder(ch: u64) -> Result<u64, i32> {
+    connection(ch, &Request::new(op::BINDER))
+}
+
+/// A connection that may only look, with the view of the scope of `pid` (`procd`'s).
+pub fn viewer(ch: u64, pid: u32) -> Result<u64, i32> {
+    connection(
+        ch,
+        &Request {
+            a: pid,
+            ..Request::new(op::VIEWER)
+        },
+    )
+}
+
+/// The PIDs above `after` that the view sees (`scope`: 0 the connection's, else one nested in it), at most [`pid::PAGE_PIDS`]: how many, and
+/// where to go on (0: there are no more).
+pub fn page(
+    ch: u64,
+    scope: u64,
+    after: u32,
+    out: &mut [u32; pid::PAGE_PIDS],
+) -> Result<(usize, u32), i32> {
+    let req = Request {
+        b: after,
+        x: [scope, 0, 0],
+        ..Request::new(op::PAGE)
+    };
+    let mut rep = [0u8; pid::MAX_REPLY_BYTES];
+    let (r, _, payload) = call(ch, &req, &[], &mut [], &mut rep)?;
+    let n = (r.a as usize).min(payload / 4).min(out.len());
+    for (i, p) in out.iter_mut().take(n).enumerate() {
+        let at = pid::REPLY_BYTES + 4 * i;
+        *p = u32::from_le_bytes([rep[at], rep[at + 1], rep[at + 2], rep[at + 3]]);
+    }
+    Ok((n, r.x[0]))
+}
+
+/// `(running, known, the last PID)` of what the view sees.
+pub fn summary(ch: u64, scope: u64) -> Result<(u32, u32, u32), i32> {
+    let req = Request {
+        x: [scope, 0, 0],
+        ..Request::new(op::SUMMARY)
+    };
+    plain(ch, &req, &[]).map(|r| (r.a, r.b, r.x[0]))
+}
+
+/// The scope of `pid`, if the view sees it.
+pub fn scope_of(ch: u64, scope: u64, pid_of: u32) -> Result<u64, i32> {
+    let req = Request {
+        b: pid_of,
+        x: [scope, 0, 0],
+        ..Request::new(op::SCOPE)
+    };
+    plain(ch, &req, &[]).map(|r| u64::from(r.x[0]) | u64::from(r.x[1]) << 32)
+}
+
+/// A process as `INFO` shows it. `proc` and `strings` (0: none) are closed when it is dropped.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Info {
+    /// `proto::pid::state`.
+    pub state: u32,
+    pub code: i32,
+    pub ppid: u32,
+    pub argc: u32,
+    pub envc: u32,
+    pub len: u32,
+    pub proc: u64,
+    pub strings: u64,
+}
+
+impl Drop for Info {
+    fn drop(&mut self) {
+        for h in [self.proc, self.strings] {
+            if h != 0 {
+                sys::handle_close(h);
+            }
+        }
+    }
+}
+
+/// `pid` as the view sees it: `NO_PROCESS` out of it.
+pub fn info(ch: u64, scope: u64, pid_of: u32) -> Result<Info, i32> {
+    let req = Request {
+        x: [scope, 0, 0],
+        b: pid_of,
+        ..Request::new(op::INFO)
+    };
+    let mut rep = [0u8; pid::REPLY_BYTES];
+    let mut got = [0u64; 2];
+    let (r, n, _) = call(ch, &req, &[], &mut got, &mut rep)?;
+    Ok(Info {
+        state: r.a,
+        code: r.b as i32,
+        ppid: r.x[0],
+        argc: r.x[1],
+        envc: r.x[2],
+        len: r.x[3],
+        proc: if n > 0 { got[0] } else { 0 },
+        strings: if n > 1 { got[1] } else { 0 },
+    })
+}
+
+/// Tell `procd` that the `/proc` connection `proc_ns` is `pid`'s (`proto::file::op::TAG`): written and not answered, so that a connection that
+/// is not `procd`'s can hold nobody; it is ahead of every request the program will send on it.
+pub fn tag(proc_ns: u64, pid_of: u32) -> i32 {
+    let req = proto::file::Request {
+        txid: 0,
+        op: proto::file::op::TAG,
+        flags: 0,
+        rights: 0,
+        a: u64::from(pid_of),
+        b: 0,
+        payload: &[],
+    };
+    match req.encode() {
+        Ok(b) => sys::channel_write(proc_ns, b.as_ptr(), b.len(), core::ptr::null(), 0).status,
+        Err(_) => Status::NoMemory.code(),
+    }
+}
+
+/// What a new process is bound through before it starts (the loader calls [`Gate::pass`]): the process server connection to `BIND` on, the
+/// token, what `/proc` shows of it and its `/proc` connection (0: none). The token and the strings are the gate's and go with it.
+pub struct Gate {
+    pidd: u64,
+    token: u64,
+    strings: Option<Strings>,
+    proc_ns: u64,
+    /// The PID, once bound.
+    pub pid: u32,
+}
+
+impl Gate {
+    pub fn new(pidd: u64, token: u64, strings: Option<Strings>, proc_ns: u64) -> Gate {
+        Gate {
+            pidd,
+            token,
+            strings,
+            proc_ns,
+            pid: 0,
+        }
+    }
+
+    /// Bind `proc` (not yet started): 0, or the kernel status that refuses the start.
+    pub fn pass(&mut self, proc: u64) -> i32 {
+        let token = core::mem::take(&mut self.token);
+        if token == 0 || self.pidd == 0 {
+            if token != 0 {
+                sys::handle_close(token);
+            }
+            return Status::AccessDenied.code();
+        }
+        match bind(self.pidd, token, proc, self.strings.take()) {
+            Ok(p) => {
+                self.pid = p;
+                // (a tag that is not sent would leave the program the wider view of whoever's connection it was cloned from)
+                if self.proc_ns != 0 {
+                    return tag(self.proc_ns, p);
+                }
+                0
+            }
+            Err(e) => kernel_status(e),
+        }
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        if self.token != 0 {
+            sys::handle_close(self.token);
+        }
+        if let Some(s) = self.strings {
+            sys::handle_close(s.vmo);
+        }
+    }
+}
+
+/// Start the process server from `image` in `job`: its process and the root connection, which is init's (PID 1). A refusal leaves nothing.
+pub fn start_server(image: crate::spawn::ImageRef, job: u64) -> Result<(u64, u64), i32> {
+    use proto::startup::{Role, Startup};
+    let no_memory = Status::NoMemory.code();
+    let st =
+        Startup::with(&[b"pidd"], &[], &[], &[(Role::ServicePid, 0)]).map_err(|_| no_memory)?;
+    let bytes = st.encode_inline().map_err(|_| no_memory)?;
+    let (ours, theirs) = pair()?;
+    match image.spawn_in(&bytes, &[theirs], job) {
+        Ok(p) => Ok((p, ours)),
+        Err(e) => {
+            sys::handle_close(ours);
+            Err(match e {
+                crate::spawn::SpawnError::Sys(s) => s,
+                _ => Status::InvalidArgs.code(),
+            })
+        }
+    }
+}
+
+/// The strings of a service that is shown by its name alone, in a VMO charged to `job`.
+pub fn name_strings(name: &[u8], job: u64) -> Option<Strings> {
+    let len = 4 + name.len() as u64;
+    let v = sys::vmo_create_bytes(len, job, 0);
+    if v.status != 0 {
+        return None;
+    }
+    let vmo = v.a1 as u64;
+    let n = (name.len() as u32).to_le_bytes();
+    if sys::vmo_write(vmo, 0, n.as_ptr(), 4).status != 0
+        || sys::vmo_write(vmo, 4, name.as_ptr(), name.len()).status != 0
+    {
+        sys::handle_close(vmo);
+        return None;
+    }
+    Some(Strings {
+        vmo,
+        argc: 1,
+        envc: 0,
+        len,
+    })
+}

@@ -269,7 +269,7 @@ fn a_poll_whose_copy_fails_puts_every_packet_back_in_order() {
             })
             .collect()
     };
-    let mut out = Vec::new();
+    let mut round = hot::PollRound::EMPTY;
     let mut seen = Vec::new();
     {
         let mut v = view(&reg.reg, &mut ans);
@@ -278,7 +278,7 @@ fn a_poll_whose_copy_fails_puts_every_packet_back_in_order() {
             &t,
             port,
             (2, true),
-            &mut out,
+            &mut round,
             &mut jobs,
             |items, _| {
                 seen = keys(items);
@@ -297,7 +297,7 @@ fn a_poll_whose_copy_fails_puts_every_packet_back_in_order() {
             &t,
             port,
             (2, true),
-            &mut out,
+            &mut round,
             &mut jobs,
             |_, _| Ok(()),
             ledger,
@@ -305,7 +305,11 @@ fn a_poll_whose_copy_fails_puts_every_packet_back_in_order() {
         .unwrap();
         assert_eq!(n, 2);
     }
-    assert_eq!(keys(&out), [1, 2], "put back at the head, in order");
+    assert_eq!(
+        keys(round.items()),
+        [1, 2],
+        "put back at the head, in order"
+    );
     assert!(
         reg.cx().queued_bytes_scan() < meter,
         "the commit credited the packets taken"
@@ -316,6 +320,114 @@ fn a_poll_whose_copy_fails_puts_every_packet_back_in_order() {
     assert_eq!(reg.cx().queued_bytes_scan(), 0);
     reg.cx().obs_audit().unwrap();
     audit_bound_index(&reg.reg).unwrap();
+}
+
+/// WN4: another poller's whole call runs during the first round's copy: each sees the packets oldest
+/// first, and between them every packet once.
+#[test]
+fn two_pollers_interleaving_rounds_each_see_the_oldest_first() {
+    let (mut reg, mut t, mut jobs) = world();
+    let port = port_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    for k in 0..40u64 {
+        let payload = [0; abi::port_packet::PAYLOAD_BYTES];
+        port_queue_in(&mut reg.cx(), &t, port, k, payload, &mut jobs).unwrap();
+    }
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    let mut jobs_b = Jobs::new();
+    let mut ans = Answer::new();
+    let got = hot::poll_rounds(24, |done, want, round| {
+        let mut v = view(&reg.reg, &mut ans);
+        hot::port_poll(
+            &mut v,
+            &t,
+            port,
+            (want, true),
+            round,
+            &mut jobs,
+            |items, _| {
+                a.extend(keys_of(items));
+                // (the other poller takes two rounds while the first's copy is in flight, once)
+                if done == 0 {
+                    let mut ans = Answer::new();
+                    hot::poll_rounds(16, |_, want, round| {
+                        let mut v = view(&reg.reg, &mut ans);
+                        hot::port_poll(
+                            &mut v,
+                            &t,
+                            port,
+                            (want, true),
+                            round,
+                            &mut jobs_b,
+                            |items, _| {
+                                b.extend(keys_of(items));
+                                Ok(())
+                            },
+                            ledger,
+                        )
+                    })
+                    .unwrap();
+                }
+                Ok(())
+            },
+            ledger,
+        )
+    });
+    assert_eq!(got, Ok(24));
+    assert_eq!(b, (8..24).collect::<Vec<u64>>());
+    assert_eq!(a, (0..8).chain(24..40).collect::<Vec<u64>>());
+}
+
+/// WN4: a level binding goes to the back as it is reported; when the ready set shrinks between two rounds, the call ends at the binding it reported
+/// already, not reporting it again.
+#[test]
+fn a_later_round_stops_at_a_binding_the_call_reported() {
+    let (mut reg, mut t, mut jobs) = world();
+    let port = port_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    const BIT: u32 = 1 << 24;
+    for key in 0..9u64 {
+        let ev = event_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+        port_bind_in(&mut reg.cx(), &t, port, ev, u64::from(BIT), key, &mut jobs).unwrap();
+        object_signal(&mut reg.cx(), &t, ev, 0, BIT).unwrap();
+    }
+    let mut seen = Vec::new();
+    let got = hot::poll_rounds(64, |done, want, round| {
+        if done > 0 {
+            // (another thread: the ninth goes before the call reaches it)
+            port_unbind_in(&mut reg.cx(), &t, port, 8, &mut jobs).unwrap();
+        }
+        let mut ans = Answer::new();
+        ans.fit(reg.cx().shared()).unwrap();
+        let mut v = view(&reg.reg, &mut ans);
+        hot::port_poll(
+            &mut v,
+            &t,
+            port,
+            (want, true),
+            round,
+            &mut jobs,
+            |items, _| {
+                seen.extend(keys_of(items));
+                Ok(())
+            },
+            ledger,
+        )
+    });
+    assert_eq!(got, Ok(8));
+    assert_eq!(seen, (0..8).collect::<Vec<u64>>());
+    // the next call reports them again
+    let next = port_poll_many_in(&mut reg.cx(), &t, port, &mut jobs, 64, true).unwrap();
+    assert_eq!(keys_of(&next), (0..8).collect::<Vec<u64>>());
+}
+
+fn keys_of(items: &[PortItem]) -> Vec<u64> {
+    items
+        .iter()
+        .map(|i| match i {
+            PortItem::User { key, .. } => *key,
+            PortItem::Signal { key, .. } => *key,
+        })
+        .collect()
 }
 
 #[test]
@@ -849,7 +961,7 @@ fn poll_failing_after(
     let mut ans = Answer::new();
     ans.fit(&shared).unwrap();
     let mut v = View::new(&shared, &timers, &mut ans);
-    let mut out = Vec::new();
+    let mut round = hot::PollRound::EMPTY;
     let mut seen = Vec::new();
     let mut cx = (reg, jobs);
     let r = hot::port_poll(
@@ -857,7 +969,7 @@ fn poll_failing_after(
         t,
         port,
         (4, true),
-        &mut out,
+        &mut round,
         &mut cx,
         |items, (reg, jobs)| {
             seen = items.to_vec();
