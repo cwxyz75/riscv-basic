@@ -912,9 +912,9 @@ unsafe fn current_env() -> Vec<Vec<u8>> {
 
 // ---- vfork ----
 
-/// Where `vfork` was called (the `setjmp` layout), and which thread is a `vfork` child now (its owner id; 0 for none).
+/// Where `vfork` was called (the `setjmp` layout, the whole of a `jmp_buf`: `setjmp` and `longjmp` use its last words), and which thread is a `vfork` child now (its owner id; 0 for none).
 #[no_mangle]
-pub static mut VFORK_BUF: [u64; 28] = [0; 28];
+pub static mut VFORK_BUF: [u64; 30] = [0; 30];
 #[no_mangle]
 pub static VFORK_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 /// One `vfork` child at a time in a process: where it comes back to and what its end restores are single. Held from `vfork` until
@@ -961,6 +961,8 @@ extern "C" {
 fn vfork_return(end: Result<c_int, i32>) -> ! {
     VFORK_ACTIVE.store(0, Ordering::Relaxed);
     crate::sig::vfork_restore();
+    // (another thread may have told the server of the child's dispositions meanwhile)
+    crate::pids::publish();
     crate::fd::vfork_leave();
     // (after the parent's signal state is back: a child that is over is a SIGCHLD of the parent's)
     let pid = end.unwrap_or_else(ended_child);
