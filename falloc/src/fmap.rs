@@ -131,6 +131,22 @@ impl<K: Ord, V> FMap<K, V> {
         most
     }
 
+    /// The bytes the map's blocks hold as the caller's allocator charges them (`charge(n)`: what a block of `n` bytes costs): its chunks in use
+    /// and spare, the list of chunks and the spare list. Not what the keys and values own.
+    pub fn heap_bytes_with(&self, charge: impl Fn(u64) -> u64) -> u64 {
+        let chunk = (CHUNK.saturating_mul(core::mem::size_of::<(K, V)>())) as u64;
+        let blocks = self.chunks.len().saturating_add(self.spare.len()) as u64;
+        let mut b = charge(chunk)
+            .saturating_mul(blocks)
+            .saturating_add(self.chunks.heap_bytes_with(&charge));
+        if let Some(l) = self.spare.0.as_ref() {
+            b = b
+                .saturating_add(charge(core::mem::size_of::<SpareList<K, V>>() as u64))
+                .saturating_add(l.heap_bytes_with(&charge));
+        }
+        b
+    }
+
     /// Chunks in use (a test reads it: the bound is `4 * len / CHUNK + 1`).
     pub fn chunk_count(&self) -> usize {
         self.chunks.len()
@@ -582,6 +598,16 @@ impl<K, V> DoubleEndedIterator for Range<'_, K, V> {
 pub struct FSet<K>(FMap<K, ()>);
 
 impl<K: Ord> FSet<K> {
+    /// See [`FMap::has_room`].
+    pub fn has_room(&self, n: usize) -> bool {
+        self.0.has_room(n)
+    }
+
+    /// See [`FMap::heap_bytes_with`].
+    pub fn heap_bytes_with(&self, charge: impl Fn(u64) -> u64) -> u64 {
+        self.0.heap_bytes_with(charge)
+    }
+
     pub const fn new() -> FSet<K> {
         FSet(FMap::new())
     }

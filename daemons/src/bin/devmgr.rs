@@ -78,12 +78,11 @@
 #![no_std]
 #![no_main]
 
-extern crate alloc;
-
-use alloc::vec::Vec;
+use core::fmt::Write;
+use falloc::{FVec, NoMemory, OrAbort, Reserved};
 use kshared::fdt::TreeNode;
 use proto::devmgr::{self, Status};
-use proto::startup::{Role, Startup};
+use proto::startup::{Role, Startup, StartupError};
 use rt::abi::rights::{DomainRights, Rights, VmoRights};
 use rt::abi::signals;
 use rt::service::{self, Core, Req, Service};
@@ -94,7 +93,7 @@ const PF_R: u64 = 1;
 const PF_RW: u64 = 3;
 /// Where the device tree is mapped in this process (while it is read).
 const DTB_VA: u64 = 0x300_0000;
-fn read_dtb(res: u64, me: u64) -> Option<Vec<u8>> {
+fn read_dtb(res: u64, me: u64) -> Option<FVec<u8>> {
     let r = sys::resource_dtb(res);
     if r.status != 0 {
         return None;
@@ -107,7 +106,9 @@ fn read_dtb(res: u64, me: u64) -> Option<Vec<u8>> {
         return None;
     }
     // SAFETY: DTB_VA was just mapped read-only for `len` bytes (rounded up to pages).
-    let blob = unsafe { core::slice::from_raw_parts(DTB_VA as *const u8, len) }.to_vec();
+    let blob =
+        FVec::try_from_slice(unsafe { core::slice::from_raw_parts(DTB_VA as *const u8, len) })
+            .or_abort("the device tree");
     sys::process_unmap(me, DTB_VA);
     Some(blob)
 }
@@ -267,6 +268,14 @@ enum ByClass {
     ReclaimNet,
 }
 
+/// The status a reply that could not be built is answered with.
+fn status_of(e: devmgr::EncodeError) -> Status {
+    match e {
+        devmgr::EncodeError::NoMemory => Status::NoMemory,
+        devmgr::EncodeError::Invalid => Status::Failed,
+    }
+}
+
 /// The port key of the driver of function `i` (top bit set: the runtime's connection keys count up from 1).
 const DRIVER_KEY: u64 = 1 << 63;
 
@@ -383,44 +392,69 @@ struct PciDev {
     cfg: u64,
     /// What `pcicore` made of it, or why it was refused.
     desc: Result<Function, pcicore::Error>,
-    bars: Vec<Assignment>,
+    bars: FVec<Assignment>,
     /// For a virtio function: its virtio BAR mapped here (address, span), and whether it offers ACCESS_PLATFORM.
     regs: Option<(u64, u64)>,
     access_platform: bool,
     /// The BARs mapped here: the virtio structures', the MSI-X table's and the pending bits' (each once).
-    maps: Vec<MappedBar>,
+    maps: FVec<MappedBar>,
     claim: Option<PciClaimed>,
     /// A re-claim released the old claim and could not make the new one: the connection (and job koid) that may ask `ReclaimNet` again (FA9).
     lapsed: Option<(u64, u64)>,
 }
 
+/// Why a function is not claimable.
+enum Why {
+    Text(&'static str),
+    Table {
+        entries: u16,
+        class: &'static str,
+        needs: u16,
+    },
+}
+
+impl core::fmt::Display for Why {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Why::Text(t) => f.write_str(t),
+            Why::Table {
+                entries,
+                class,
+                needs,
+            } => write!(
+                f,
+                "MSI-X table of {entries} entries, the {class} class needs {needs}"
+            ),
+        }
+    }
+}
+
 impl PciDev {
     /// The plan of the driver class of this function, or why it is not claimable.
-    fn plan(&self) -> Result<&'static pcicore::claim::Plan, alloc::string::String> {
+    fn plan(&self) -> Result<&'static pcicore::claim::Plan, Why> {
         let f = self
             .desc
             .as_ref()
-            .map_err(|_| alloc::string::String::from("its configuration space was refused"))?;
+            .map_err(|_| Why::Text("its configuration space was refused"))?;
         let Some(m) = f.msix else {
-            return Err("no MSI-X capability".into());
+            return Err(Why::Text("no MSI-X capability"));
         };
         let Some((id, _)) = f.virtio else {
-            return Err("no driver class".into());
+            return Err(Why::Text("no driver class"));
         };
         if self.regs.is_none() || !self.access_platform {
-            return Err("no VIRTIO_F_ACCESS_PLATFORM".into());
+            return Err(Why::Text("no VIRTIO_F_ACCESS_PLATFORM"));
         }
-        let plan = pcicore::claim::for_virtio(id).ok_or("no driver class")?;
+        let plan = pcicore::claim::for_virtio(id).ok_or(Why::Text("no driver class"))?;
         if m.table_size < plan.table_needed() {
-            return Err(alloc::format!(
-                "MSI-X table of {} entries, the {} class needs {}",
-                m.table_size,
-                plan.class,
-                plan.table_needed()
-            ));
+            return Err(Why::Table {
+                entries: m.table_size,
+                class: plan.class,
+                needs: plan.table_needed(),
+            });
         }
         if !self.maps.iter().any(|b| b.0 == m.table_bar) {
-            return Err("its MSI-X table could not be mapped".into());
+            return Err(Why::Text("its MSI-X table could not be mapped"));
         }
         Ok(plan)
     }
@@ -506,7 +540,7 @@ fn virtio_reset(t: &mut virtio::PciTransport<BarRegs>) -> Result<(), virtio::Err
 
 /// Bus 0 of the ECAM host, enumerated.
 struct Pci {
-    devs: Vec<PciDev>,
+    devs: FVec<PciDev>,
     /// An event nothing signals: `sleep` waits on it until a deadline.
     nap: u64,
     /// The service's port, where the drivers' processes are watched (`DRIVER_KEY`).
@@ -519,8 +553,13 @@ fn sleep(nap: u64, ms: u64) {
 
 /// Enumerate bus 0 (see the header comment). `None` if the tree names no PCI host or its windows cannot be mapped.
 fn pci_enumerate(res: u64, me: u64, tree: &kshared::fdt::Fdt<'_>) -> Option<Pci> {
-    // (`NoMemory` is no answer either: the device manager goes on without PCI, as it does for a tree with no host)
-    let discovered = kshared::iommutree::discover(tree).ok()?;
+    // (a tree with no IOMMU names no host to use; no memory to read it ends the manager at its start, as below)
+    let discovered = match kshared::iommutree::discover(tree) {
+        Err(kshared::iommutree::Absent::NoMemory) => {
+            Err(NoMemory).or_abort("the device tree's PCI hosts")
+        }
+        r => r.ok()?,
+    };
     let host = discovered.pci.first()?;
     let window = host
         .memory
@@ -544,7 +583,7 @@ fn pci_enumerate(res: u64, me: u64, tree: &kshared::fdt::Fdt<'_>) -> Option<Pci>
     if nap.status != 0 {
         return None;
     }
-    let mut devs: Vec<PciDev> = Vec::new();
+    let mut devs: FVec<PciDev> = FVec::new();
     for dev in 0..pcicore::DEVICES {
         for func in 0..pcicore::FUNCTIONS {
             let Some(bdf) = Bdf::new(0, dev, func) else {
@@ -574,41 +613,43 @@ fn pci_enumerate(res: u64, me: u64, tree: &kshared::fdt::Fdt<'_>) -> Option<Pci>
                     cfg_wr32(va, off, orig);
                 }
             }
-            let desc =
-                pcicore::describe(bdf, &cfg, &masks).and_then(|f| f.ok_or(pcicore::Error::Short));
-            devs.push(PciDev {
+            let desc = whole(pcicore::describe(bdf, &cfg, &masks))
+                .and_then(|f| f.ok_or(pcicore::Error::Short));
+            // (all of the enumeration's room is taken here, at the manager's start: a function has at most three BARs mapped)
+            devs.try_reserve(1).or_abort("the list of functions");
+            let maps = FVec::try_with_capacity(MAPS).or_abort("a function's mapped BARs");
+            devs.try_push(PciDev {
                 bdf,
                 vendor: h.vendor,
                 device: h.device,
                 class: h.class,
                 cfg: va,
                 desc,
-                bars: Vec::new(),
+                bars: FVec::new(),
                 regs: None,
                 access_platform: false,
-                maps: Vec::new(),
+                maps,
                 claim: None,
                 lapsed: None,
-            });
+            })
+            .reserved();
             if func == 0 && !h.multifunction {
                 break;
             }
         }
     }
     // one assignment for the whole bus (largest first, deterministic: the suite's hand-driven tests compute the same one)
-    let all: Vec<(Bdf, pcicore::Bar)> = devs
-        .iter()
-        .filter_map(|d| d.desc.as_ref().ok())
-        .flat_map(|f| f.bars.iter().map(move |b| (f.bdf, *b)))
-        .collect();
-    match pcicore::assign(window, &all) {
+    let all: FVec<(Bdf, pcicore::Bar)> = FVec::try_collect(
+        devs.iter()
+            .filter_map(|d| d.desc.as_ref().ok())
+            .flat_map(|f| f.bars.iter().map(move |b| (f.bdf, *b))),
+    )
+    .or_abort("the bus's BARs");
+    match whole(pcicore::assign(window, &all)) {
         Ok(assigned) => {
             for d in &mut devs {
-                d.bars = assigned
-                    .iter()
-                    .filter(|a| a.bdf == d.bdf)
-                    .copied()
-                    .collect();
+                d.bars = FVec::try_collect(assigned.iter().filter(|a| a.bdf == d.bdf).copied())
+                    .or_abort("a function's BARs");
             }
         }
         Err(e) => {
@@ -627,10 +668,12 @@ fn pci_enumerate(res: u64, me: u64, tree: &kshared::fdt::Fdt<'_>) -> Option<Pci>
         let Ok(f) = &d.desc else {
             continue;
         };
-        let mut want: Vec<u8> = Vec::new();
-        want.extend(f.virtio.map(|(_, l)| l.bar));
-        want.extend(f.msix.iter().flat_map(|m| [m.table_bar, m.pba_bar]));
-        for idx in want {
+        let want = [
+            f.virtio.map(|(_, l)| l.bar),
+            f.msix.map(|m| m.table_bar),
+            f.msix.map(|m| m.pba_bar),
+        ];
+        for idx in want.into_iter().flatten() {
             if d.maps.iter().any(|m| m.0 == idx) {
                 continue;
             }
@@ -645,7 +688,7 @@ fn pci_enumerate(res: u64, me: u64, tree: &kshared::fdt::Fdt<'_>) -> Option<Pci>
             let ok = sys::process_map(me, vmo, next_va, 0, bar.span, PF_RW).status == 0;
             sys::handle_close(vmo);
             if ok {
-                d.maps.push((idx, next_va, bar.span));
+                d.maps.try_push((idx, next_va, bar.span)).reserved();
                 next_va += bar.span;
             }
         }
@@ -671,31 +714,32 @@ fn pci_enumerate(res: u64, me: u64, tree: &kshared::fdt::Fdt<'_>) -> Option<Pci>
         }
     }
     for d in &devs {
-        let mut line = alloc::format!(
+        // (a line is put together on the stack: nothing that is printed asks for memory)
+        let mut line = Line::new();
+        let _ = write!(
+            line,
             "## devmgr: pci {} {:04x}:{:04x} class={:06x} ",
-            d.bdf,
-            d.vendor,
-            d.device,
-            d.class
+            d.bdf, d.vendor, d.device, d.class
         );
-        match (&d.desc, d.plan()) {
-            (Err(e), _) => line.push_str(&alloc::format!("refused {e:?}")),
+        let _ = match (&d.desc, d.plan()) {
+            (Err(e), _) => writeln!(line, "refused {e:?}"),
             (Ok(f), Ok(_)) => {
                 let m = f.msix.map_or(0, |m| m.table_size);
-                line.push_str(&alloc::format!("claimable msix={m}"));
                 let regs = f.virtio.map(|(_, l)| l.bar);
-                if f.msix
-                    .is_some_and(|m| Some(m.table_bar) == regs || Some(m.pba_bar) == regs)
-                {
-                    line.push_str(" table-with-registers");
-                }
+                let shared = f
+                    .msix
+                    .is_some_and(|m| Some(m.table_bar) == regs || Some(m.pba_bar) == regs);
+                writeln!(
+                    line,
+                    "claimable msix={m}{}",
+                    if shared { " table-with-registers" } else { "" }
+                )
             }
-            (Ok(_), Err(why)) => line.push_str(&alloc::format!("not-claimable {why}")),
-        }
-        line.push('\n');
+            (Ok(_), Err(why)) => writeln!(line, "not-claimable {why}"),
+        };
         sys::debug_write(line.as_bytes());
     }
-    sys::debug_write(alloc::format!("## devmgr: pci functions={}\n", devs.len()).as_bytes());
+    say(format_args!("## devmgr: pci functions={}\n", devs.len()));
     Some(Pci {
         devs,
         nap: nap.a1 as u64,
@@ -703,12 +747,32 @@ fn pci_enumerate(res: u64, me: u64, tree: &kshared::fdt::Fdt<'_>) -> Option<Pci>
     })
 }
 
-fn print_claim_failed(bdf: Bdf, what: &str) {
-    sys::debug_write(alloc::format!("## devmgr: pci {bdf} claim failed {what}\n").as_bytes());
+/// The most BARs of one function this manager maps: the virtio structures', the MSI-X table's, the pending bits'.
+const MAPS: usize = 3;
+
+/// One line of the console, put together on the stack.
+type Line = rt::Buf<200>;
+
+fn say(args: core::fmt::Arguments<'_>) {
+    let mut line = Line::new();
+    let _ = line.write_fmt(args);
+    sys::debug_write(line.as_bytes());
+}
+
+/// `pcicore`'s answer at the manager's start, where no memory ends the process (every other error is the function's).
+fn whole<T>(r: Result<T, pcicore::Error>) -> Result<T, pcicore::Error> {
+    if let Err(pcicore::Error::NoMemory) = r {
+        Err::<(), _>(NoMemory).or_abort("the PCI enumeration");
+    }
+    r
+}
+
+fn print_claim_failed(bdf: Bdf, what: core::fmt::Arguments<'_>) {
+    say(format_args!("## devmgr: pci {bdf} claim failed {what}\n"));
 }
 
 fn print_reset_failed(bdf: Bdf, what: &str) {
-    sys::debug_write(alloc::format!("## devmgr: pci {bdf} reset failed {what}\n").as_bytes());
+    say(format_args!("## devmgr: pci {bdf} reset failed {what}\n"));
 }
 
 impl Pci {
@@ -730,7 +794,7 @@ impl Pci {
                     maps: &d.maps,
                 };
                 if let Err(e) = pcicore::msix_disable(&m, &f.bars, &mut acc) {
-                    print_teardown_failed(d.bdf, &alloc::format!("MSI-X off: {e:?}"));
+                    print_teardown_failed(d.bdf, format_args!("MSI-X off: {e:?}"));
                 }
             }
         }
@@ -776,7 +840,7 @@ impl Pci {
             short: false,
         };
         if !pcicore::claim::release(c.claim, &mut k) {
-            print_teardown_failed(d.bdf, "iodomain_destroy");
+            print_teardown_failed(d.bdf, format_args!("iodomain_destroy"));
         }
         if let Owner::Driver { process, job } = c.owner {
             // (anything left in the driver's job goes with it: nothing of the old driver outlives its domain)
@@ -789,19 +853,19 @@ impl Pci {
 
     /// The claimable functions of a driver class, in requester-id order (the enumeration's): `OpenBlock` serves the block ones,
     /// `ClaimNet` and `ClaimRng` count the network and entropy ones.
-    fn of_class(&self, class: &pcicore::claim::Plan) -> Vec<usize> {
-        (0..self.devs.len())
-            .filter(|&i| {
-                self.devs
-                    .get(i)
-                    .is_some_and(|d| d.plan().is_ok_and(|p| p.class == class.class))
-            })
-            .collect()
+    fn of_class<'a>(&'a self, class: &'a pcicore::claim::Plan) -> impl Iterator<Item = usize> + 'a {
+        (0..self.devs.len()).filter(move |&i| {
+            self.devs
+                .get(i)
+                .is_some_and(|d| d.plan().is_ok_and(|p| p.class == class.class))
+        })
     }
 }
 
-fn print_teardown_failed(bdf: Bdf, what: &str) {
-    sys::debug_write(alloc::format!("## devmgr: pci {bdf} teardown failed {what}\n").as_bytes());
+fn print_teardown_failed(bdf: Bdf, what: core::fmt::Arguments<'_>) {
+    say(format_args!(
+        "## devmgr: pci {bdf} teardown failed {what}\n"
+    ));
 }
 
 /// The service's total pool (OD84): a supervisor and a few more.
@@ -815,12 +879,12 @@ struct DevMgr {
     /// The job each driver's job is made under.
     drivers: u64,
     /// The real-time clocks: one VMO of each register page (claimed read-only, by any number of clients).
-    rtcs: Vec<u64>,
+    rtcs: FVec<u64>,
     image: Option<rt::spawn::ImageRef>,
     /// Bus 0 of the PCI host (IOMMU8), if the tree names one.
     pci: Option<Pci>,
     /// The connections bound to a driver's job (`Connect` with a job, IOMMU11): connection key, the job. Closed with the connection.
-    bound: Vec<(u64, u64)>,
+    bound: FVec<(u64, u64)>,
 }
 
 impl DevMgr {
@@ -870,13 +934,20 @@ impl Service for DevMgr {
                 return self.reply(rq, txid, Status::BadRequest, None);
             }
             let account = self.core.account_of(key).unwrap_or(svc::ROOT);
+            // (the binding's room before the connection is made: nothing after the connection can fail)
+            if hs.len() == 2 && self.bound.try_reserve(1).is_err() {
+                for &h in hs {
+                    sys::handle_close(h);
+                }
+                return self.reply(rq, txid, Status::NoMemory, None);
+            }
             return match self.core.try_add_conn(hs[0], account, 0) {
                 Ok(k) => {
                     if let Some(c) = self.core.conn_mut(k) {
                         *c = k;
                     }
                     if let Some(&j) = hs.get(1) {
-                        self.bound.push((k, j));
+                        self.bound.try_push((k, j)).reserved();
                     }
                     self.reply(rq, txid, Status::Ok, None)
                 }
@@ -966,23 +1037,19 @@ impl Service for DevMgr {
         if devmgr::op_of(msg) == Some(devmgr::OP_LIST_PCI) {
             return match devmgr::decode_list_pci(msg) {
                 Ok(txid) => {
-                    let entries: Vec<devmgr::PciEntry> = self
-                        .pci
-                        .iter()
-                        .flat_map(|p| p.devs.iter())
-                        .map(|d| devmgr::PciEntry {
-                            rid: d.bdf.rid(),
-                            vendor: d.vendor,
-                            device: d.device,
-                            flags: d.flags(),
-                            class: d.class,
-                        })
-                        .collect();
-                    match devmgr::encode_list_pci_reply(txid, &entries) {
+                    let devs = self.pci.as_ref().map_or(&[][..], |p| &p.devs[..]);
+                    let entries = devs.iter().map(|d| devmgr::PciEntry {
+                        rid: d.bdf.rid(),
+                        vendor: d.vendor,
+                        device: d.device,
+                        flags: d.flags(),
+                        class: d.class,
+                    });
+                    match devmgr::encode_list_pci_reply_from(txid, devs.len(), entries) {
                         Ok(b) => {
                             let _ = self.core.reply(rq, b, None);
                         }
-                        Err(_) => self.reply(rq, txid, Status::Failed, None),
+                        Err(e) => self.reply(rq, txid, status_of(e), None),
                     }
                 }
                 Err(Some(t)) => self.reply(rq, t, Status::BadRequest, None),
@@ -1072,7 +1139,7 @@ impl DevMgr {
                     .map(|c| (i, c))
             });
         sys::handle_close(job);
-        self.send_claim(rq, txid, r);
+        self.send_claim(rq, txid, r, false);
     }
 
     /// Answer a claim: the reply with its handles, then (step 6) bus mastering on and the second message that says the device may
@@ -1081,26 +1148,35 @@ impl DevMgr {
         &mut self,
         rq: Req,
         txid: u32,
-        r: Result<(usize, (devmgr::PciClaim, Vec<u64>)), Status>,
+        r: Result<(usize, (devmgr::PciClaim, FVec<u64>)), Status>,
+        reclaim: bool,
     ) {
         match r {
             Err(st) => self.reply(rq, txid, st, None),
             Ok((i, (claim, handles))) => {
-                // (`claim_function` checked that the reply encodes)
-                let reply = devmgr::encode_claim_pci_reply(txid, &claim).unwrap_or_default();
+                // (both messages are built before the first is sent: a claimant that gets its handles gets the word to start)
+                let reply = devmgr::encode_claim_pci_reply(txid, &claim);
+                let notice = FVec::try_from_slice(&devmgr::reply_bytes(txid, Status::Ok))
+                    .map_err(devmgr::EncodeError::from);
+                let (reply, notice) = match reply.and_then(|r| Ok((r, notice?))) {
+                    Ok(both) => both,
+                    Err(e) => {
+                        for &h in handles.iter() {
+                            sys::handle_close(h);
+                        }
+                        self.undo_claim(i, reclaim);
+                        return self.reply(rq, txid, status_of(e), None);
+                    }
+                };
                 let sent = self.core.reply_handles(rq, reply, handles);
                 if sent == rt::service::Sent::Refused {
-                    // (the claimant was told QUOTA or NO_MEMORY and holds nothing: its connection ends, and `closed` releases the claim)
-                    self.core.close_conn(rq.key);
+                    // (the claimant was told QUOTA or NO_MEMORY and holds nothing: the claim is undone and the connection stays)
+                    self.undo_claim(i, reclaim);
                 } else if sent == rt::service::Sent::Sent {
                     // 6. bus mastering last, then the claimant is told the device may start
                     // (a notice after the reply, not a second reply: the call is answered, so this goes through the claimant's queue)
                     self.bus_master(i);
-                    let _ = self.core.send(
-                        rq.key,
-                        devmgr::reply_bytes(txid, Status::Ok).to_vec(),
-                        None,
-                    );
+                    let _ = self.core.send(rq.key, notice, None);
                 }
                 // (not delivered: the connection is closed, and `closed` releases the claim)
             }
@@ -1121,9 +1197,9 @@ impl DevMgr {
         };
         let r = (|| {
             let pci = self.pci.as_mut().ok_or(Status::NoDevice)?;
-            let &i = pci
+            let i = pci
                 .of_class(plan)
-                .get(usize::from(index))
+                .nth(usize::from(index))
                 .ok_or(Status::NoDevice)?;
             if what == ByClass::ReclaimNet {
                 let koid = sys::koids(job);
@@ -1155,7 +1231,30 @@ impl DevMgr {
                 .map(|c| (i, c))
         })();
         sys::handle_close(job);
-        self.send_claim(rq, txid, r);
+        self.send_claim(rq, txid, r, what == ByClass::ReclaimNet);
+    }
+
+    /// Undo the claim of function `i`, whose answer could not be delivered: the claimant holds nothing of it. After a re-claim the function is left
+    /// lapsed for that connection and job, so that `ReclaimNet` can be asked again, as after a re-claim that could not be made.
+    fn undo_claim(&mut self, i: usize, reclaim: bool) {
+        let res = self.res;
+        let Some(p) = self.pci.as_mut() else {
+            return;
+        };
+        let held = p
+            .devs
+            .get(i)
+            .and_then(|d| d.claim.as_ref())
+            .and_then(|c| match c.owner {
+                Owner::Conn(k) => Some((k, c.job)),
+                _ => None,
+            });
+        p.release(i, res);
+        if reclaim {
+            if let Some(d) = p.devs.get_mut(i) {
+                d.lapsed = held;
+            }
+        }
     }
 
     /// Turn bus mastering on for function `i` (step 6 of the claim), INTx staying disabled.
@@ -1180,7 +1279,7 @@ impl DevMgr {
         owner: Owner,
         who: Claimant,
         reclaim: bool,
-    ) -> Result<(devmgr::PciClaim, Vec<u64>), Status> {
+    ) -> Result<(devmgr::PciClaim, FVec<u64>), Status> {
         let res = self.res;
         let pci = self.pci.as_mut().ok_or(Status::NoDevice)?;
         let d = pci.devs.get(i).ok_or(Status::NoDevice)?;
@@ -1189,7 +1288,7 @@ impl DevMgr {
         let plan = match d.plan() {
             Ok(p) => p,
             Err(why) => {
-                print_claim_failed(d.bdf, &why);
+                print_claim_failed(d.bdf, format_args!("{why}"));
                 return Err(Status::Refused);
             }
         };
@@ -1224,6 +1323,19 @@ impl DevMgr {
             print_reset_failed(d.bdf, "virtio status did not read back 0");
             return Err(Status::Failed);
         }
+        // (all the room the claim's answer needs is taken before the job or the device is changed: a refusal leaves both as they were. One more handle
+        // than the claim's: the service channel a driver the manager starts is given)
+        let no_memory = |_: NoMemory| Status::NoMemory;
+        let handles = 2 + plan.dma_pages.len() + plan.irqs.len();
+        let mut give: FVec<u64> = FVec::try_with_capacity(handles + 1).map_err(no_memory)?;
+        let mut waits: FVec<u64> = FVec::try_with_capacity(plan.irqs.len()).map_err(no_memory)?;
+        let mut irqs: FVec<devmgr::PciIrq> =
+            FVec::try_with_capacity(plan.irqs.len()).map_err(no_memory)?;
+        let dma_pages = if reclaim {
+            FVec::new()
+        } else {
+            FVec::try_from_slice(plan.dma_pages).map_err(no_memory)?
+        };
         // 2 to 4: the job's limits, the domain, the DMA VMOs, the vectors and the MSI-X table (all or nothing)
         let mut k = SysKernel {
             res,
@@ -1250,17 +1362,18 @@ impl DevMgr {
         ) {
             Ok(c) => c,
             Err(e) => {
-                print_claim_failed(d.bdf, &alloc::format!("{e:?}"));
-                return Err(if k.short {
-                    Status::NoMemory
-                } else {
-                    Status::Failed
-                });
+                print_claim_failed(d.bdf, format_args!("{e:?}"));
+                return Err(
+                    if k.short || matches!(e, pcicore::claim::Failed::NoMemory) {
+                        Status::NoMemory
+                    } else {
+                        Status::Failed
+                    },
+                );
             }
         };
         // 5. the driver's handles: the BAR with the virtio structures, its duplicate of the domain, its DMA VMOs (moved), and a
         // duplicate of each interrupt handle that waits and acknowledges only
-        let mut give: Vec<u64> = Vec::new();
         let mut short = false;
         let made = (|| {
             let bar_vmo = sys::vmo_create_physical(res, bar.addr, bar.span);
@@ -1268,73 +1381,60 @@ impl DevMgr {
             if bar_vmo.status != 0 {
                 return Err("the BAR VMO");
             }
-            give.push(bar_vmo.a1 as u64);
+            give.try_push(bar_vmo.a1 as u64).reserved();
             let drv = sys::handle_duplicate(c.domain, who.domain_rights().0);
             short |= short_of_room(drv.status);
             if drv.status != 0 {
                 return Err("the claimant's domain handle");
             }
-            give.push(drv.a1 as u64);
+            give.try_push(drv.a1 as u64).reserved();
             for &(_, h) in &c.irqs {
                 let r = sys::handle_duplicate(h, who.irq_rights().0);
                 short |= short_of_room(r.status);
                 if r.status != 0 {
                     return Err("an interrupt handle");
                 }
-                give.push(r.a1 as u64);
+                waits.try_push(r.a1 as u64).reserved();
             }
             Ok(())
         })();
-        let claim = (|| -> Result<devmgr::PciClaim, falloc::NoMemory> {
-            Ok(devmgr::PciClaim {
-                vendor: d.vendor,
-                device: d.device,
-                bar_bytes: bar.span,
-                common: (l.common.offset as u32, l.common.len as u32),
-                notify: (l.notify.offset as u32, l.notify.len as u32),
-                notify_multiplier: l.notify_multiplier,
-                isr: (l.isr.offset as u32, l.isr.len as u32),
-                device_cfg: l.device.map_or((0, 0), |r| (r.offset as u32, r.len as u32)),
-                dma_pages: if reclaim {
-                    falloc::FVec::new()
-                } else {
-                    falloc::FVec::try_from_slice(plan.dma_pages)?
-                },
-                irqs: falloc::FVec::try_collect(c.irqs.iter().map(|&(q, _)| devmgr::PciIrq {
-                    entry: q.entry(),
-                    what: match q {
-                        pcicore::claim::Irq::Config => devmgr::IRQ_CONFIG,
-                        pcicore::claim::Irq::Queue(n) => n,
-                    },
-                }))?,
-            })
-        })();
-        let checked = made.and_then(|()| {
-            let claim = claim.map_err(|_| "the claim")?;
-            devmgr::encode_claim_pci_reply(0, &claim).map_err(|_| "the reply")?;
-            Ok(claim)
-        });
-        let claim = match checked {
-            Ok(claim) => claim,
-            Err(e) => {
-                print_claim_failed(d.bdf, e);
-                for h in give {
-                    sys::handle_close(h);
-                }
-                let _ = pcicore::msix_disable(&m, &f.bars, &mut acc);
-                pcicore::claim::release(c, &mut k);
-                return Err(if short {
-                    Status::NoMemory
-                } else {
-                    Status::Failed
-                });
+        if let Err(e) = made {
+            print_claim_failed(d.bdf, format_args!("{e}"));
+            for &h in give.iter().chain(waits.iter()) {
+                sys::handle_close(h);
             }
+            let _ = pcicore::msix_disable(&m, &f.bars, &mut acc);
+            pcicore::claim::release(c, &mut k);
+            return Err(if short {
+                Status::NoMemory
+            } else {
+                Status::Failed
+            });
+        }
+        irqs.try_extend(c.irqs.iter().map(|&(q, _)| devmgr::PciIrq {
+            entry: q.entry(),
+            what: match q {
+                pcicore::claim::Irq::Config => devmgr::IRQ_CONFIG,
+                pcicore::claim::Irq::Queue(n) => n,
+            },
+        }))
+        .reserved();
+        let claim = devmgr::PciClaim {
+            vendor: d.vendor,
+            device: d.device,
+            bar_bytes: bar.span,
+            common: (l.common.offset as u32, l.common.len as u32),
+            notify: (l.notify.offset as u32, l.notify.len as u32),
+            notify_multiplier: l.notify_multiplier,
+            isr: (l.isr.offset as u32, l.isr.len as u32),
+            device_cfg: l.device.map_or((0, 0), |r| (r.offset as u32, r.len as u32)),
+            dma_pages,
+            irqs,
         };
         // (the handle order of the reply: the BAR, the domain, the DMA VMOs, the interrupts)
-        let irqs = give.split_off(2);
-        give.extend(c.dma.iter().copied());
+        give.try_extend_from_slice(&c.dma).reserved();
         c.dma.clear();
-        give.extend(irqs);
+        give.try_extend_from_slice(&waits).reserved();
         d.claim = Some(PciClaimed {
             owner,
             job: job_koid,
@@ -1347,12 +1447,11 @@ impl DevMgr {
     /// `OpenBlock` of disk `index` (IOMMU10): claim the function for a new driver job, bus mastering on, and `blkd` started in the
     /// job with the claim's handles; the client's end of its service channel, or the status to answer.
     fn open_block(&mut self, index: u16) -> Result<u64, Status> {
-        let disks = self
+        let i = self
             .pci
             .as_ref()
-            .map(|p| p.of_class(&pcicore::claim::BLOCK))
-            .unwrap_or_default();
-        let &i = disks.get(usize::from(index)).ok_or(Status::NoDevice)?;
+            .and_then(|p| p.of_class(&pcicore::claim::BLOCK).nth(usize::from(index)))
+            .ok_or(Status::NoDevice)?;
         if self
             .pci
             .as_ref()
@@ -1400,58 +1499,57 @@ impl DevMgr {
         i: usize,
         job: u64,
         claim: &devmgr::PciClaim,
-        mut handles: Vec<u64>,
+        mut handles: FVec<u64>,
     ) -> Result<u64, Status> {
-        let refuse = |hs: Vec<u64>, st: Status| {
+        let fail = |hs: FVec<u64>, st: Status| {
             for h in hs {
                 sys::handle_close(h);
             }
             Err(st)
         };
-        let fail = |hs: Vec<u64>| refuse(hs, Status::Failed);
         // the roles of the claim's handles: the BAR, the domain, the queue memory, the data buffer, the interrupts
         if claim.dma_pages.len() != 2 || handles.len() != claim.handles() {
-            return fail(handles);
+            return fail(handles, Status::Failed);
         }
-        let mut roles = alloc::vec![
+        let Ok(mut roles) = FVec::try_with_capacity(5 + claim.irqs.len()) else {
+            return fail(handles, Status::NoMemory);
+        };
+        for role in [
             (Role::BlkMmio, 0),
             (Role::DeviceDomain, 1),
             (Role::BlkQueueDma, 2),
             (Role::BlkDma, 3),
-        ];
+        ] {
+            roles.try_push(role).reserved();
+        }
         for (k, irq) in claim.irqs.iter().enumerate() {
             let Some(r) = Role::device_irq(irq.what) else {
-                return fail(handles);
+                return fail(handles, Status::Failed);
             };
-            roles.push((r, 4 + k as u32));
+            roles.try_push((r, 4 + k as u32)).reserved();
         }
+        roles
+            .try_push((Role::ServiceBlk, handles.len() as u32))
+            .reserved();
+        // (the message is built before the channel is made: what can fail for memory fails first)
+        let message = devmgr::encode_claim_arg(claim)
+            .and_then(|arg| Ok(Startup::of(&[b"blkd", &arg], &roles)?.encode_inline()));
+        let bytes = match message {
+            Ok(Ok(b)) => b,
+            Ok(Err(StartupError::NoMemory)) => return fail(handles, Status::NoMemory),
+            Ok(Err(_)) => return fail(handles, Status::Failed),
+            Err(e) => return fail(handles, status_of(e)),
+        };
+        let Some(image) = self.image else {
+            return fail(handles, Status::Failed);
+        };
         let pair = sys::channel_create();
         if pair.status != 0 {
-            return refuse(handles, failed_or_short(pair.status));
+            return fail(handles, failed_or_short(pair.status));
         }
         let (mine, theirs) = (pair.a1 as u64, pair.a2 as u64);
-        roles.push((Role::ServiceBlk, handles.len() as u32));
-        handles.push(theirs);
-        let bytes = devmgr::encode_claim_arg(claim)
-            .map_err(|e| match e {
-                devmgr::EncodeError::NoMemory => Status::NoMemory,
-                _ => Status::Failed,
-            })
-            .and_then(|arg| {
-                let message =
-                    Startup::of(&[b"blkd", &arg], &roles).map_err(|_| Status::NoMemory)?;
-                message.encode_inline().map_err(|e| match e {
-                    proto::startup::StartupError::NoMemory => Status::NoMemory,
-                    _ => Status::Failed,
-                })
-            });
-        let (bytes, image) = match (bytes, self.image) {
-            (Ok(b), Some(i)) => (b, i),
-            (b, _) => {
-                handles.push(mine);
-                return refuse(handles, b.err().unwrap_or(Status::Failed));
-            }
-        };
+        // (`claim_function` left room for it)
+        handles.try_push(theirs).reserved();
         // 6. bus mastering on before the driver runs (the device was reset at the claim and has no queue: it fetches nothing until
         // the driver, which maps its buffers itself, programs one)
         self.bus_master(i);
@@ -1525,7 +1623,7 @@ impl DevMgr {
                 let _ = sys::job_kill(job, -1);
                 let w = sys::object_wait(process, signals::TERMINATED, sys::clock_get() + 2000);
                 if w.status != 0 {
-                    print_teardown_failed(d.bdf, "the driver did not end");
+                    print_teardown_failed(d.bdf, format_args!("the driver did not end"));
                 }
             }
             pci.release(i, res);
@@ -1556,7 +1654,7 @@ pub fn app_main() -> i32 {
         return 5;
     };
     // the real-time clocks (a goldfish RTC on QEMU `virt`): a VMO of each one's register page, kept for claims
-    let mut rtcs: Vec<u64> = Vec::new();
+    let mut rtcs: FVec<u64> = FVec::new();
     for n in tree
         .nodes()
         .filter(|n| n.is_compatible("google,goldfish-rtc"))
@@ -1565,7 +1663,7 @@ pub fn app_main() -> i32 {
             if size >= 4096 && base % 4096 == 0 {
                 let v = sys::vmo_create_physical(res, base, 4096);
                 if v.status == 0 {
-                    rtcs.push(v.a1 as u64);
+                    rtcs.try_push(v.a1 as u64).or_abort("the list of clocks");
                 }
             }
         }
@@ -1591,7 +1689,7 @@ pub fn app_main() -> i32 {
         ),
         res,
         drivers,
-        bound: Vec::new(),
+        bound: FVec::new(),
         rtcs,
         image,
         pci,

@@ -45,6 +45,21 @@ opt-level = 2
 [profile.dev.package.svc]
 debug = 0
 opt-level = 2
+[profile.dev.package.auth]
+debug = 0
+opt-level = 2
+[profile.dev.package.hmac]
+debug = 0
+opt-level = 2
+[profile.dev.package.pbkdf2]
+debug = 0
+opt-level = 2
+[profile.dev.package.salsa20]
+debug = 0
+opt-level = 2
+[profile.dev.package.sha2]
+debug = 0
+opt-level = 2
 [profile.dev.package.pcicore]
 debug = 0
 opt-level = 2

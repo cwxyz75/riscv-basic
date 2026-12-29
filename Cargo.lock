@@ -25,7 +25,12 @@ checksum = "bfdc70193dadb9d7287fa4b633f15f90c876915b31f6af17da307fc59c9859a8"
 name = "auth"
 version = "0.1.0"
 dependencies = [
+ "failalloc",
+ "falloc",
+ "pbkdf2",
+ "salsa20",
  "scrypt",
+ "sha2",
 ]
 
 [[package]]
@@ -649,7 +654,9 @@ version = "0.1.0"
 dependencies = [
  "failalloc",
  "falloc",
+ "heapcore",
  "memfs",
+ "nettcp",
  "proto",
 ]
 
@@ -670,6 +677,9 @@ version = "0.1.0"
 name = "netcore"
 version = "0.1.0"
 dependencies = [
+ "failalloc",
+ "falloc",
+ "netcore",
  "netsim",
  "nettcp",
  "netwire",

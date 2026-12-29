@@ -1374,7 +1374,7 @@ SHARD_M_TESTS = [
 # Shard i (the second round, 2026-12-27, the sockets epic's gate, run 52116714279: `kernel (smoke d)` was cut at its 10 minutes, 213 s of build and 342 s of boot, 325 s of guest time in 31 tests): the swap tests
 # and the heavier of the rest, half of shard d's time (74 of the 151 s of a developer's machine); the same list is in `init/src/bin/suite.rs`. The tests carry `fetch_the_program_image` with them.
 SHARD_I_TESTS = [
-    "a_fork_child_on_swap_sees_its_snapshot", "a_server_out_of_memory_refuses_and_lives", "memfsd_renames_under_memory_pressure_lose_nothing", "a_c_programs_mmap_rounds_leak_no_objects",
+    "a_fork_child_on_swap_sees_its_snapshot", "a_server_out_of_memory_refuses_and_lives", "request_daemons_out_of_memory_refuse_and_live", "memfsd_renames_under_memory_pressure_lose_nothing", "a_c_programs_mmap_rounds_leak_no_objects",
     "pi_lock_and_unlock_against_a_word_that_keeps_changing_finish_and_a_deadline_ends_the_lock",
     "a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails", "a_swap_read_waits_for_its_window_page",
     "a_read_request_reads_swapped_pages_with_no_thread_waiting", "swapd_death_fails_only_the_pages_on_swap"] + MOVED_FROM_B["i"]

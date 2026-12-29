@@ -139,6 +139,11 @@ impl Transport<Conn<u32, ()>> for Model {
         Sent::Sent
     }
 
+    fn reply_copy(&mut self, rq: Req, bytes: &[u8], handle: Option<u64>) -> Sent {
+        exempt(|| self.replies.push((rq, bytes.to_vec(), handle)));
+        Sent::Sent
+    }
+
     fn close_handle(&mut self, handle: u64) {
         exempt(|| {
             self.closed_handles.insert(handle);

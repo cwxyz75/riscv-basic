@@ -31,12 +31,7 @@
 //! `memd`'s scope for this session).
 #![no_std]
 #![no_main]
-// (the heap-probe API is deprecated by FA4 (OD422); this server converts in its own ticket, FA6-FA13, and keeps the probes until then)
-#![allow(deprecated)]
 
-extern crate alloc;
-
-use alloc::collections::BTreeMap;
 use falloc::{FMap, FVec, OrAbort, Reserved};
 use proto::file::{self, flags, op, rights as pr, status};
 use proto::startup::Role;
@@ -45,7 +40,7 @@ use rt::pipeline::{Backend, Event};
 use rt::service::{self, Core, Req, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
-use svc::{AccountId, Limits, Room};
+use svc::{AccountId, Limits};
 
 const POOL: Limits = Limits::NONE;
 const CTL_KEY: u64 = 1 << 63;
@@ -140,7 +135,7 @@ struct Procd {
     memd_figures: Option<proto::memd::Stat>,
     /// Who waits for `memd`'s figures: the connection and its request, handled again when they come. One request to `memd` is
     /// outstanding for all of them.
-    memd_waiters: BTreeMap<u64, (Req, FVec<u8>, Option<u64>)>,
+    memd_waiters: FMap<u64, (Req, FVec<u8>, Option<u64>)>,
     /// The renderings some stream outside still holds, by number (the low bits of the port key that reports their last holder going).
     snaps: FMap<u64, Snap>,
     /// The renderings whose connection has closed (what a refusal for `held_bytes` looks at).
@@ -148,8 +143,8 @@ struct Procd {
     next_snap: u64,
     ctl: u64,
     /// By pid. There is no count to limit: they come only from the shell (the control channel), one for each process it started, and
-    /// each is admitted through the heap's room.
-    entries: BTreeMap<u32, Entry>,
+    /// each takes its room in the map and for its arguments first.
+    entries: FMap<u32, Entry>,
     /// Entries whose process has not ended, kept from the TERMINATED events (`/proc/loadavg` reads it, no system call per entry).
     running: usize,
 }
@@ -208,7 +203,11 @@ impl Procd {
             }
             Event::Unavailable { .. } => None,
         };
-        for (key, (rq, msg, ep)) in core::mem::take(&mut self.memd_waiters) {
+        let mut waiting = core::mem::take(&mut self.memd_waiters);
+        while let Some(key) = waiting.first_key_value().map(|(k, _)| *k) {
+            let Some((rq, msg, ep)) = waiting.remove(&key) else {
+                break;
+            };
             // (the client may have gone meanwhile)
             if self.core.has_conn(key) {
                 self.answer(rq, &msg, ep);
@@ -464,6 +463,16 @@ impl Procd {
         payload: &[u8],
         handle: Option<u64>,
     ) {
+        // (a header alone is built on the stack: what was done is what is answered, memory or none)
+        if payload.is_empty() {
+            let header = file::reply_header(txid, st, a);
+            if self.core.reply_copy(rq, &header, handle) == Sent::Closed {
+                while let Some(c) = self.core.pop_closed() {
+                    self.closed(c);
+                }
+            }
+            return;
+        }
         match (file::Reply {
             txid,
             status: st,
@@ -480,7 +489,7 @@ impl Procd {
                 }
             }
             // (out of memory for a reply: a short NO_MEMORY, a header alone, and the connection lives)
-            Err(file::FrameError::NoMemory) if !payload.is_empty() => {
+            Err(file::FrameError::NoMemory) => {
                 close_handle(handle);
                 self.send(rq, txid, rt::abi::status::Status::NoMemory.code(), 0, &[])
             }
@@ -637,14 +646,7 @@ impl Procd {
     /// Admit an entry for `pid` with the process handle `h`: a pid already known, a heap without room for it and a handle the port cannot
     /// watch for TERMINATED (it needs WAIT) are refused, and the handle stays the caller's.
     fn add_entry(&mut self, pid: u32, args: &[u8], h: u64) -> bool {
-        if self.entries.contains_key(&pid)
-            || !(service::HeapRoom.room(args.len())
-                && svc::tree_ask(
-                    &mut service::HeapRoom,
-                    core::mem::size_of::<(u32, Entry)>(),
-                    self.entries.len(),
-                ))
-        {
+        if self.entries.contains_key(&pid) || self.entries.reserve(1).is_err() {
             return false;
         }
         let Some(a) = service::try_copy(args) else {
@@ -661,14 +663,17 @@ impl Procd {
         {
             return false;
         }
-        self.entries.insert(
-            pid,
-            Entry {
-                args: a,
-                handle: h,
-                ended: false,
-            },
-        );
+        self.entries
+            .insert_reserved(
+                pid,
+                Entry {
+                    args: a,
+                    handle: h,
+                    ended: false,
+                },
+            )
+            .map(drop)
+            .reserved();
         self.running += 1;
         true
     }
@@ -749,21 +754,17 @@ impl Service for Procd {
         self.control();
         // (an open carries the new connection's end: one that carries more than one handle is refused by `answer`)
         if handles.len() <= 1 && self.reads_meminfo(key, msg) {
-            // (the copy of the request and a node of the map are asked for before the request is parked; a heap without them answers it now,
+            // (the copy of the request and its place in the map are taken before the request is parked; a heap without them answers it now,
             // as it does when memd is not there)
-            let copy = service::try_copy(msg).filter(|_| {
-                svc::tree_ask(
-                    &mut service::HeapRoom,
-                    8 + core::mem::size_of::<(Req, FVec<u8>, Option<u64>)>(),
-                    self.memd_waiters.len(),
-                )
-            });
+            let copy = service::try_copy(msg).filter(|_| self.memd_waiters.reserve(1).is_ok());
             if let Some(copy) = copy {
                 if self.ask_memd() {
                     self.core.park(key);
                     // (one entry per parked connection, and `closed` drops the entry of one that leaves while it waits, and closes the end it carried)
                     self.memd_waiters
-                        .insert(key, (rq, copy, handles.first().copied()));
+                        .insert_reserved(key, (rq, copy, handles.first().copied()))
+                        .map(drop)
+                        .reserved();
                     return;
                 }
             }
@@ -1109,12 +1110,12 @@ pub fn app_main() -> i32 {
             .handle(Role::ServiceMemd)
             .map(|ch| Backend::new(ch, 1, 256).or_abort("the memd backend")),
         memd_figures: None,
-        memd_waiters: BTreeMap::new(),
+        memd_waiters: FMap::new(),
         snaps: FMap::new(),
         closing: svc::Closing::new(),
         next_snap: 1,
         ctl,
-        entries: BTreeMap::new(),
+        entries: FMap::new(),
         running: 0,
     };
     sys::port_bind(port, ctl, signals::READABLE, CTL_KEY);

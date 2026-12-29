@@ -32,6 +32,7 @@ use filelock::{Kind as LockKind, Locks, Range, Refused, Reply as LockReply, Sink
 use proto::file::{self, flags, lock, op, rights as pr, status, StatInfo};
 use svc::{AccountId, Limits, Refuse};
 
+pub mod memd;
 #[cfg(feature = "rt")]
 mod rt_link;
 
@@ -219,6 +220,8 @@ pub trait Transport<C> {
     /// A connection that ended, its state handed back (`None`: none left).
     fn pop_closed(&mut self) -> Option<C>;
     fn reply(&mut self, rq: Req, bytes: FVec<u8>, handle: Option<u64>) -> Sent;
+    /// [`Transport::reply`] of bytes on the caller's stack, for a server with no memory for a reply: it is written from where it is if no copy can be had.
+    fn reply_copy(&mut self, rq: Req, bytes: &[u8], handle: Option<u64>) -> Sent;
     fn close_handle(&mut self, handle: u64);
     /// A lock wait is over: write one message of one byte on the channel end `handle` (a waiter's) and close it. `false`: nothing was written, because the other
     /// end has gone, or `handle` is not a channel that takes it (the handle is closed either way).
@@ -884,15 +887,33 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         } else {
             reply.encode()
         };
-        let Ok(bytes) = built else {
-            // out of memory (or a payload that cannot be a reply): drop the connection
-            self.close_ep(handle);
-            self.close_conn(rq.key);
-            return;
+        let sent = match built {
+            Ok(bytes) => self.link.reply(rq, bytes, handle),
+            Err(_) => self.reply_from_stack(rq, &reply, handle),
         };
-        if self.link.reply(rq, bytes, handle) == Sent::Closed {
+        if sent == Sent::Closed {
             self.release_closed();
         }
+    }
+
+    /// The reply no buffer could be had for, built on the stack: what happened is what is said (the status, the figure, the handle), since a
+    /// change that was made must not be answered as refused. A reply too long for that (a result to carry, so nothing was changed) is `NO_MEMORY`.
+    fn reply_from_stack(&mut self, rq: Req, reply: &file::Reply<'_>, handle: Option<u64>) -> Sent {
+        let mut out = [0u8; SPARE_REPLY];
+        let (status, a, payload, handle) =
+            if file::REPLY_HEADER + reply.payload.len() <= SPARE_REPLY {
+                (reply.status, reply.a, reply.payload, handle)
+            } else {
+                self.close_ep(handle);
+                (no_memory(), 0, &[][..], None)
+            };
+        let len = file::REPLY_HEADER + payload.len();
+        out[0..4].copy_from_slice(&reply.txid.to_le_bytes());
+        out[4..8].copy_from_slice(&status.to_le_bytes());
+        out[8..16].copy_from_slice(&a.to_le_bytes());
+        out[16..20].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        out[file::REPLY_HEADER..len].copy_from_slice(payload);
+        self.link.reply_copy(rq, &out[..len], handle)
     }
 
     /// A reply that fits the spare buffer, built in it (no allocation if it is there); the spare is made again for the next one if the heap has room.

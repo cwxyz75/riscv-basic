@@ -178,15 +178,19 @@ fn every_refused_allocation_of_an_open_is_a_plain_status_with_the_counts_balance
                 }
                 n += 1;
             }
-            assert!(
+            // (a clone walks no path: all it asks of this heap is its reply, which is sent from the stack when there is none, so it is never refused here)
+            assert_eq!(
                 refused > 0,
-                "some allocation of the open is refusable (clone {clone})"
+                !clone,
+                "what of an open is refusable (clone {clone})"
             );
         }
     }
-    assert!(
-        refused_after_a_lender > 0,
-        "the sweep refused an open after its lender was counted"
+    // (after the lender is counted an open asks this heap for its reply alone, which is not a refusal either; `an_open_refused_after_its_lender_was_counted` below
+    // is the refusals that can still come there)
+    assert_eq!(
+        refused_after_a_lender, 0,
+        "no open is refused after its lender was counted"
     );
 }
 

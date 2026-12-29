@@ -145,6 +145,11 @@ fn names_are_checked() {
     assert!(!valid_name(b"a/b"));
     assert!(!valid_name(b"has space"));
     assert!(!valid_name(b"nul\0"));
+    // no listing may hold them (`proto::file::decode_entries` refuses the whole page)
+    assert!(!valid_name(b"."));
+    assert!(!valid_name(b".."));
+    assert!(valid_name(b"..."));
+    assert!(valid_name(b".hidden"));
     // a file name's length (255), not the 64 of the first registry
     assert!(valid_name(&[b'x'; 65]));
     assert!(valid_name(&[b'x'; 255]));

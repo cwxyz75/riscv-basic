@@ -403,12 +403,7 @@ impl Ext {
 type FConn = fileserver::Conn<NodeId, Ext>;
 
 /// What `fsd` knows of `memd`: the connection's key and what it last reported.
-struct Memd {
-    key: u64,
-    reported: usize,
-    last_report: u64,
-    txid: u32,
-}
+use fileserver::memd::Report as Memd;
 
 /// The volume and everything `fsd` keeps for it, behind the file protocol's handler (`fileserver`).
 struct Volume {
@@ -605,8 +600,7 @@ impl Service for Fsd {
         let report = v
             .memd
             .as_ref()
-            .filter(|m| m.reported != v.cache.resident())
-            .map(|m| m.last_report + REPORT_INTERVAL);
+            .and_then(|m| m.due(v.cache.resident(), REPORT_INTERVAL));
         match (commit, report) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -817,19 +811,8 @@ impl Volume {
         let resident = self.cache.resident();
         let t = sys::clock_get();
         let m = self.memd.as_mut()?;
-        if m.reported == resident || (!now && t < m.last_report + REPORT_INTERVAL) {
-            return None;
-        }
-        m.txid = m.txid.wrapping_add(1).max(2); // (1 is the registration's)
-        let req = proto::memd::encode_request(
-            m.txid,
-            proto::memd::OP_REPORT,
-            &(resident as u64).to_le_bytes(),
-        );
-        m.reported = resident;
-        m.last_report = t;
-        // (a report that cannot be built is not sent: the next interval sends the figure again)
-        req.ok().map(|req| (m.key, req))
+        m.request(resident, t, REPORT_INTERVAL, now)
+            .map(|req| (m.key, req))
     }
 
     /// Serve the requests the kernel has written on the pager's channel (a bounded batch per wake-up, so that the connections are not starved): a page nobody supplied (READ) and leave to dirty
@@ -2130,12 +2113,7 @@ pub fn app_main() -> i32 {
             let req = proto::memd::encode_request(1, proto::memd::OP_PAGER, &0u64.to_le_bytes())
                 .or_abort("memd registration");
             if server.srv.link.send(key, req, None) != Sent::Closed {
-                server.srv.backend.memd = Some(Memd {
-                    key,
-                    reported: 0,
-                    last_report: sys::clock_get(),
-                    txid: 1,
-                });
+                server.srv.backend.memd = Some(Memd::new(key, sys::clock_get()));
             }
         } else {
             sys::handle_close(ch);

@@ -96,7 +96,12 @@ impl Pair {
         let d = Fs::open(mount(dev).unwrap(), LIMITS).unwrap();
         let mut map = BTreeMap::new();
         map.insert(0, 0);
-        let mut m = memfs::Fs::new(LIMITS).unwrap();
+        // (`max_meta` of memfs limits the heap it holds too, which a volume does not have: it is not the bound these tests compare)
+        let mut m = memfs::Fs::new(Limits {
+            max_meta: 1 << 30,
+            ..LIMITS
+        })
+        .unwrap();
         m.set_time(1000);
         let mut d = d;
         d.set_time(1000);

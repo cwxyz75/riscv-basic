@@ -13,10 +13,7 @@
 #![no_std]
 #![no_main]
 
-extern crate alloc;
-
-use alloc::vec::Vec;
-use falloc::OrAbort;
+use falloc::{FVec, OrAbort, Reserved};
 use proto::file::{self, flags, op, rights as pr, status};
 use proto::startup::Role;
 use rt::pipeline::{Backend, Event};
@@ -40,7 +37,7 @@ struct Fill {
     rq: Req,
     txid: u32,
     len: usize,
-    bytes: Vec<u8>,
+    bytes: FVec<u8>,
     /// What the read is charged to its reader's account (held bytes) while it waits and until it is answered.
     charge: Option<(AccountId, u32)>,
 }
@@ -189,7 +186,8 @@ impl Devd {
         let want = (fill.len - fill.bytes.len()).min(proto::random::MAX_READ);
         match reply.as_deref().and_then(proto::random::decode_reply) {
             Some((_, proto::random::status::OK, body)) if body.len() == want => {
-                fill.bytes.extend_from_slice(body);
+                // (the read reserved its whole length when it came)
+                fill.bytes.try_extend_from_slice(body).reserved();
                 if fill.bytes.len() < fill.len {
                     self.ask_random(fill, false);
                 } else {
@@ -222,6 +220,14 @@ impl Devd {
     }
 
     fn send(&mut self, rq: Req, txid: u32, st: i32, a: u64, payload: &[u8]) {
+        // (a header alone is built on the stack: what was done is what is answered, memory or none)
+        if payload.is_empty() {
+            let header = file::reply_header(txid, st, a);
+            if self.core.reply_copy(rq, &header, None) == Sent::Closed {
+                while self.core.pop_closed().is_some() {}
+            }
+            return;
+        }
         let bytes = file::Reply {
             txid,
             status: st,
@@ -236,7 +242,7 @@ impl Devd {
                 }
             }
             // (the heap is out of memory for a reply: a short NO_MEMORY, which is a header alone, and the connection lives)
-            Err(file::FrameError::NoMemory) if !payload.is_empty() => {
+            Err(file::FrameError::NoMemory) => {
                 self.send(rq, txid, rt::abi::status::Status::NoMemory.code(), 0, &[])
             }
             Err(_) => self.core.close_conn(rq.key),
@@ -436,8 +442,7 @@ impl Service for Devd {
                 match node {
                     Node::Null => self.send(rq, txid, 0, 0, &[]),
                     Node::Zero => {
-                        let mut z = Vec::new();
-                        if z.try_reserve_exact(len).is_err() {
+                        let Ok(mut z) = FVec::try_with_capacity(len) else {
                             return self.send(
                                 rq,
                                 txid,
@@ -445,14 +450,13 @@ impl Service for Devd {
                                 0,
                                 &[],
                             );
-                        }
-                        z.resize(len, 0);
+                        };
+                        z.try_resize(len, 0).reserved();
                         self.send(rq, txid, 0, len as u64, &z);
                     }
                     Node::Urandom if len == 0 => self.send(rq, txid, 0, 0, &[]),
                     Node::Urandom => {
-                        let mut bytes = Vec::new();
-                        if bytes.try_reserve_exact(len).is_err() {
+                        let Ok(bytes) = FVec::try_with_capacity(len) else {
                             return self.send(
                                 rq,
                                 txid,
@@ -460,7 +464,7 @@ impl Service for Devd {
                                 0,
                                 &[],
                             );
-                        }
+                        };
                         self.core.park(key);
                         self.ask_random(
                             Fill {

@@ -520,6 +520,15 @@ pub struct Reply<'a> {
     pub payload: &'a [u8],
 }
 
+/// A reply with no payload, on the stack: a server answers with it when it has no memory for an owned one.
+pub fn reply_header(txid: u32, status: i32, a: u64) -> [u8; REPLY_HEADER] {
+    let mut out = [0u8; REPLY_HEADER];
+    out[0..4].copy_from_slice(&txid.to_le_bytes());
+    out[4..8].copy_from_slice(&status.to_le_bytes());
+    out[8..16].copy_from_slice(&a.to_le_bytes());
+    out
+}
+
 impl Reply<'_> {
     /// The reply's bytes, or `NoMemory` (QDEF2, D20: a server builds a reply that may be large where it is built, and a refusal is an answer, not an abort).
     pub fn encode(&self) -> Result<FVec<u8>, FrameError> {
