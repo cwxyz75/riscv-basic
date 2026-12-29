@@ -632,7 +632,10 @@ fn a_time_wait_record_is_silent_for_the_ack_it_expects_and_limits_the_others() {
             deliver(&mut n.a, std::slice::from_ref(&f), n.now);
             answered += frames(&mut n.a, n.now).len();
         }
-        assert!(answered < 100, "{what}: {answered} answers in one instant");
+        assert_eq!(
+            answered, 9,
+            "{what}: the record's 10 a second, one used above"
+        );
     }
     // a reset anywhere but at RCV.NXT does nothing
     deliver(&mut n.a, &[forged(&fin, next.wrapping_add(7), RST)], n.now);
@@ -641,6 +644,34 @@ fn a_time_wait_record_is_silent_for_the_ack_it_expects_and_limits_the_others() {
     n.now += 2_500 * MS;
     n.a.core.egress(&mut n.a.dev, n.now, 64);
     assert_eq!(n.a.core.tcp_time_wait_count(), 0);
+}
+
+/// S9-SPEC (amendment 2026-12-29): the record goes on with its connection's reply limit; entering TIME-WAIT is no fresh allowance.
+#[test]
+fn a_time_wait_record_goes_on_with_its_connections_reply_limit() {
+    use netwire::tcp::{ACK, SYN};
+    let mut n = Net::clean();
+    let (a, b) = connected(&mut n);
+    n.a.core.tcp_shutdown_write(a);
+    n.run_until("b sees the FIN", |n| n.b.core.tcp_eof(b));
+    n.run_for(2_000 * MS);
+    n.b.core.tcp_shutdown_write(b);
+    let fin = frames(&mut n.b, n.now).pop().expect("b's FIN");
+    let e = netwire::eth::parse(&fin).unwrap();
+    let ip = netwire::ipv4::parse(e.payload).unwrap();
+    let t = netwire::tcp::parse(ip.payload, ip.header.src, ip.header.dst).unwrap();
+    let mut answered = 0;
+    for _ in 0..30 {
+        deliver(&mut n.a, &[forged(&fin, t.seq, SYN)], n.now);
+        answered += frames(&mut n.a, n.now).len();
+    }
+    assert_eq!(answered, 10, "the connection's replies, before TIME-WAIT");
+    deliver(&mut n.a, std::slice::from_ref(&fin), n.now);
+    assert_eq!(n.a.core.tcp_time_wait_count(), 1);
+    assert_eq!(frames(&mut n.a, n.now).len(), 1, "the last ACK");
+    let elsewhere = forged(&fin, t.seq.wrapping_add(t.seg_len() + 7), ACK);
+    deliver(&mut n.a, &[elsewhere], n.now);
+    assert!(frames(&mut n.a, n.now).is_empty(), "none left this second");
 }
 
 #[test]
@@ -2473,7 +2504,8 @@ fn a_bad_ack_during_the_handshake_loses_neither_end() {
     n.b.core.tcp_check_indices().unwrap();
 }
 
-/// S9-SPEC 12: the resets a bad ACK draws during a handshake are under the same 100 a second as those for no connection.
+/// S9-SPEC (amendment 2026-12-29): the resets a bad ACK draws during a handshake are under the connection's own 10 a second, and
+/// not under the limit of the resets for no connection.
 #[test]
 fn the_resets_for_bad_acks_in_a_handshake_are_limited_and_counted() {
     use netwire::tcp::ACK;
@@ -2490,14 +2522,26 @@ fn the_resets_for_bad_acks_in_a_handshake_are_limited_and_counted() {
     let ip = netwire::ipv4::parse(e.payload).unwrap();
     let t = netwire::tcp::parse(ip.payload, ip.header.src, ip.header.dst).unwrap();
     let bad = forged_ack(&ack, t.seq, Some(t.ack.wrapping_add(7)), ACK);
-    let mut sent = 0;
-    for _ in 0..300 {
-        deliver(&mut n.b, std::slice::from_ref(&bad), n.now);
-        sent += frames(&mut n.b, n.now).len();
-    }
-    assert_eq!(sent, 100);
+    // a SYN to a closed port: a segment for no connection, each time it is heard
+    n.a.core.tcp_connect(IP_B, 9, None, cfg(), n.now).unwrap();
+    let closed = frames(&mut n.a, n.now).pop().expect("a SYN");
+    let flood = |h: &mut Host, f: &Vec<u8>, times: usize, now: Instant| {
+        let mut sent = 0;
+        for _ in 0..times {
+            deliver(h, std::slice::from_ref(f), now);
+            sent += frames(h, now).len();
+        }
+        sent
+    };
+    // neither limit uses up the other, whichever is used up first
+    assert_eq!(flood(&mut n.b, &closed, 150, n.now), 100);
+    assert_eq!(flood(&mut n.b, &bad, 300, n.now), 10);
+    let later = n.now + 1_000 * MS;
+    frames(&mut n.b, later); // (the SYN-ACK's own retransmission is due)
+    assert_eq!(flood(&mut n.b, &bad, 300, later), 10);
+    assert_eq!(flood(&mut n.b, &closed, 150, later), 100);
     let c = n.b.core.counters();
-    assert_eq!((c.tcp_rst_sent, c.tcp_rst_rate_limited), (100, 200));
+    assert_eq!((c.tcp_rst_sent, c.tcp_rst_rate_limited), (220, 680));
     assert_eq!(n.b.core.tcp_half_open(l), 1);
 }
 

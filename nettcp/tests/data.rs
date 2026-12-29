@@ -18,11 +18,10 @@ fn data_segs(v: &[S]) -> Vec<&S> {
 
 #[test]
 fn the_first_sixteen_data_segments_are_acknowledged_at_once_then_acks_are_delayed() {
-    let mut lim = limiter();
     let (mut a, _b) = established(cfg(), 100, 300);
     let mut seq = 301u32;
     for i in 0..16 {
-        feed(&mut a, &seg(ACK, seq, 101, 8000, &[1u8; 100]), 0, &mut lim);
+        feed(&mut a, &seg(ACK, seq, 101, 8000, &[1u8; 100]), 0);
         seq += 100;
         let out = out_segs(&mut a, 0);
         assert_eq!(
@@ -34,12 +33,7 @@ fn the_first_sixteen_data_segments_are_acknowledged_at_once_then_acks_are_delaye
         let _ = a.read(&mut [0u8; 1000]);
     }
     // the seventeenth: nothing now, an ACK when 40 ms have passed
-    feed(
-        &mut a,
-        &seg(ACK, seq, 101, 8000, &[1u8; 100]),
-        10 * MS,
-        &mut lim,
-    );
+    feed(&mut a, &seg(ACK, seq, 101, 8000, &[1u8; 100]), 10 * MS);
     assert!(out_segs(&mut a, 10 * MS).is_empty(), "delayed");
     assert_eq!(a.next_deadline(), Some(10 * MS + 40 * MS));
     a.on_timer(49 * MS);
@@ -57,14 +51,12 @@ fn the_first_sixteen_data_segments_are_acknowledged_at_once_then_acks_are_delaye
         &mut a,
         &seg(ACK, seq + 100, 101, 8000, &[1u8; 1460]),
         60 * MS,
-        &mut lim,
     );
     assert!(out_segs(&mut a, 60 * MS).is_empty());
     feed(
         &mut a,
         &seg(ACK, seq + 1560, 101, 8000, &[1u8; 1460]),
         61 * MS,
-        &mut lim,
     );
     assert_eq!(
         out_segs(&mut a, 61 * MS).len(),
@@ -75,32 +67,21 @@ fn the_first_sixteen_data_segments_are_acknowledged_at_once_then_acks_are_delaye
 
 #[test]
 fn out_of_order_data_gets_an_immediate_duplicate_ack_and_a_filled_hole_an_immediate_ack() {
-    let mut lim = limiter();
     let (mut a, _b) = established(cfg(), 100, 300);
     for _ in 0..20 {
         // burn the quick-ACK allowance
         let nx = a.rcv_nxt();
-        feed(&mut a, &seg(ACK, nx, 101, 8000, &[1u8; 10]), 0, &mut lim);
+        feed(&mut a, &seg(ACK, nx, 101, 8000, &[1u8; 10]), 0);
         let _ = out_segs(&mut a, 0);
         let _ = a.read(&mut [0u8; 100]);
     }
     let n = a.rcv_nxt();
-    feed(
-        &mut a,
-        &seg(ACK, n + 100, 101, 8000, &[2u8; 100]),
-        0,
-        &mut lim,
-    );
+    feed(&mut a, &seg(ACK, n + 100, 101, 8000, &[2u8; 100]), 0);
     let o = out_segs(&mut a, 0);
     assert_eq!((o.len(), o[0].ack), (1, n), "a duplicate ACK for the hole");
-    feed(
-        &mut a,
-        &seg(ACK, n + 200, 101, 8000, &[3u8; 100]),
-        0,
-        &mut lim,
-    );
+    feed(&mut a, &seg(ACK, n + 200, 101, 8000, &[3u8; 100]), 0);
     assert_eq!(out_segs(&mut a, 0)[0].ack, n, "and again");
-    feed(&mut a, &seg(ACK, n, 101, 8000, &[1u8; 100]), 0, &mut lim);
+    feed(&mut a, &seg(ACK, n, 101, 8000, &[1u8; 100]), 0);
     assert_eq!(
         out_segs(&mut a, 0)[0].ack,
         n + 300,
@@ -117,12 +98,11 @@ fn out_of_order_data_gets_an_immediate_duplicate_ack_and_a_filled_hole_an_immedi
 
 #[test]
 fn overlapping_and_old_data_is_trimmed_and_first_copies_win() {
-    let mut lim = limiter();
     let (mut a, _b) = established(cfg(), 100, 300);
-    feed(&mut a, &seg(ACK, 301, 101, 8000, b"hello"), 0, &mut lim);
+    feed(&mut a, &seg(ACK, 301, 101, 8000, b"hello"), 0);
     let _ = out_segs(&mut a, 0);
     // a retransmission that overlaps: bytes 303..310 where 303..306 are old and differ
-    feed(&mut a, &seg(ACK, 303, 101, 8000, b"XXXworld"), 0, &mut lim);
+    feed(&mut a, &seg(ACK, 303, 101, 8000, b"XXXworld"), 0);
     let o = out_segs(&mut a, 0);
     assert_eq!(o[0].ack, 311);
     let mut got = [0u8; 32];
@@ -139,25 +119,24 @@ fn overlapping_and_old_data_is_trimmed_and_first_copies_win() {
             .unwrap()
     );
     // a segment entirely old draws an immediate ACK and changes nothing
-    feed(&mut a, &seg(ACK, 301, 101, 8000, b"hel"), 0, &mut lim);
+    feed(&mut a, &seg(ACK, 301, 101, 8000, b"hel"), 0);
     assert_eq!(out_segs(&mut a, 0)[0].ack, 311);
     assert_eq!(a.readable(), 0);
 }
 
 #[test]
 fn data_beyond_the_window_is_dropped_and_acknowledged() {
-    let mut lim = limiter();
     let small = Config {
         rcv_buf: 1000,
         ..cfg()
     };
     let (mut a, _b) = established(small, 100, 300);
-    feed(&mut a, &seg(ACK, 301, 101, 8000, &[7u8; 1500]), 0, &mut lim);
+    feed(&mut a, &seg(ACK, 301, 101, 8000, &[7u8; 1500]), 0);
     let o = out_segs(&mut a, 0);
     assert_eq!(o[0].ack, 301 + 1000, "only what fits is taken");
     assert_eq!(a.readable(), 1000);
     assert_eq!(o[0].win, 0, "and the window is now closed");
-    feed(&mut a, &seg(ACK, 1301, 101, 8000, &[7u8; 10]), 0, &mut lim);
+    feed(&mut a, &seg(ACK, 1301, 101, 8000, &[7u8; 10]), 0);
     assert_eq!(
         out_segs(&mut a, 0)[0].ack,
         1301,
@@ -168,7 +147,6 @@ fn data_beyond_the_window_is_dropped_and_acknowledged() {
 
 #[test]
 fn the_advertised_window_never_shrinks_and_reopens_in_whole_steps() {
-    let mut lim = limiter();
     let cfg = Config {
         rcv_buf: 4000,
         mss: 1000,
@@ -176,15 +154,10 @@ fn the_advertised_window_never_shrinks_and_reopens_in_whole_steps() {
     };
     let (mut a, _b) = established(cfg, 100, 300);
     // the window right edge after the handshake: 301 + 4000
-    feed(&mut a, &seg(ACK, 301, 101, 8000, &[1u8; 1000]), 0, &mut lim);
+    feed(&mut a, &seg(ACK, 301, 101, 8000, &[1u8; 1000]), 0);
     let o = out_segs(&mut a, 0);
     assert_eq!((o[0].ack, o[0].win), (1301, 3000), "the edge stays at 4301");
-    feed(
-        &mut a,
-        &seg(ACK, 1301, 101, 8000, &[1u8; 3000]),
-        0,
-        &mut lim,
-    );
+    feed(&mut a, &seg(ACK, 1301, 101, 8000, &[1u8; 3000]), 0);
     let o = out_segs(&mut a, 0);
     assert_eq!((o[0].ack, o[0].win), (4301, 0));
     // the application reads 100 bytes: too small a step to announce (silly-window avoidance)
@@ -215,7 +188,6 @@ fn the_advertised_window_never_shrinks_and_reopens_in_whole_steps() {
 
 #[test]
 fn data_is_segmented_at_the_mss_with_psh_on_the_last_and_the_peer_window_respected() {
-    let mut lim = limiter();
     let (mut a, _b) = established(cfg(), 100, 300);
     // the handshake gave the peer's window 16384 (our SYN-ACK from b said so); send 5000 bytes
     let data: Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
@@ -229,7 +201,7 @@ fn data_is_segmented_at_the_mss_with_psh_on_the_last_and_the_peer_window_respect
         vec![false, false, false]
     );
     assert_eq!(o[1].seq, 101 + 1460);
-    feed(&mut a, &seg(ACK, 301, 101 + 4380, 16384, b""), 0, &mut lim);
+    feed(&mut a, &seg(ACK, 301, 101 + 4380, 16384, b""), 0);
     let o = out_segs(&mut a, 0);
     assert_eq!(
         (o.len(), o[0].data.len(), o[0].flags & PSH != 0),
@@ -237,7 +209,7 @@ fn data_is_segmented_at_the_mss_with_psh_on_the_last_and_the_peer_window_respect
         "the rest, with PSH"
     );
     // the ACK frees the buffer and the sender takes more
-    feed(&mut a, &seg(ACK, 301, 101 + 5000, 16384, b""), 0, &mut lim);
+    feed(&mut a, &seg(ACK, 301, 101 + 5000, 16384, b""), 0);
     assert_eq!(a.unacked(), 0);
     assert_eq!(
         a.write(&[0u8; 20000]),
@@ -248,7 +220,6 @@ fn data_is_segmented_at_the_mss_with_psh_on_the_last_and_the_peer_window_respect
 
 #[test]
 fn a_small_write_waits_while_data_is_unacknowledged_unless_nodelay_is_set() {
-    let mut lim = limiter();
     let (mut a, _b) = established(cfg(), 100, 300);
     a.write(b"first");
     assert_eq!(out_segs(&mut a, 0)[0].data, b"first");
@@ -257,7 +228,7 @@ fn a_small_write_waits_while_data_is_unacknowledged_unless_nodelay_is_set() {
         out_segs(&mut a, 0).is_empty(),
         "Nagle: a small segment waits for the ACK"
     );
-    feed(&mut a, &seg(ACK, 301, 106, 16384, b""), 0, &mut lim);
+    feed(&mut a, &seg(ACK, 301, 106, 16384, b""), 0);
     assert_eq!(out_segs(&mut a, 0)[0].data, b"second");
     // with NODELAY
     let (mut a, _b) = established(
@@ -281,7 +252,6 @@ fn a_small_write_waits_while_data_is_unacknowledged_unless_nodelay_is_set() {
 
 #[test]
 fn a_fin_follows_the_data_and_rides_on_the_last_segment() {
-    let mut lim = limiter();
     let (mut a, _b) = established(cfg(), 100, 300);
     a.write(b"bye");
     a.close();
@@ -298,7 +268,7 @@ fn a_fin_follows_the_data_and_rides_on_the_last_segment() {
         (o[0].data.clone(), o[0].flags & FIN != 0, o[0].seq),
         (b"bye".to_vec(), true, 101)
     );
-    feed(&mut a, &seg(ACK, 301, 105, 8000, b""), 300 * MS, &mut lim);
+    feed(&mut a, &seg(ACK, 301, 105, 8000, b""), 300 * MS);
     assert_eq!(a.state(), State::FinWait2);
     assert!(a.write(b"more") == 0, "no writes after close");
 }
@@ -307,7 +277,6 @@ fn a_fin_follows_the_data_and_rides_on_the_last_segment() {
 
 #[test]
 fn retransmission_backs_off_doubling_until_the_hundred_second_limit() {
-    let mut lim = limiter();
     let (mut a, _b) = established(cfg(), 100, 300);
     // the handshake sampled a zero round trip: RTO is the 200 ms floor
     assert_eq!(a.rto().rto(), 200 * MS);
@@ -342,12 +311,10 @@ fn retransmission_backs_off_doubling_until_the_hundred_second_limit() {
         a.take_events().last(),
         Some(&Event::Reset(Reason::TimedOut))
     );
-    let _ = &mut lim;
 }
 
 #[test]
 fn a_retransmitted_segment_is_not_timed_karns_rule() {
-    let mut lim = limiter();
     let (mut a, _b) = established(cfg(), 100, 300);
     a.write(b"hello");
     out_segs(&mut a, 0);
@@ -355,12 +322,12 @@ fn a_retransmitted_segment_is_not_timed_karns_rule() {
     out_segs(&mut a, 200 * MS);
     let before = a.rto().rto();
     // the ACK arrives 5 ms after the retransmission: no sample may be taken from it
-    feed(&mut a, &seg(ACK, 301, 106, 8000, b""), 205 * MS, &mut lim);
+    feed(&mut a, &seg(ACK, 301, 106, 8000, b""), 205 * MS);
     assert_eq!(a.rto().rto(), before, "no RTT sample from an ambiguous ACK");
     // a fresh segment, ACKed promptly, is sampled
     a.write(b"again");
     out_segs(&mut a, 300 * MS);
-    feed(&mut a, &seg(ACK, 301, 111, 8000, b""), 380 * MS, &mut lim);
+    feed(&mut a, &seg(ACK, 301, 111, 8000, b""), 380 * MS);
     assert!(a.rto().srtt().is_some());
 }
 
@@ -413,10 +380,9 @@ fn a_syn_ack_is_retried_at_1_and_3_seconds_and_the_half_open_connection_dropped_
 #[test]
 fn a_zero_window_is_probed_with_one_byte_at_a_growing_interval_and_the_data_follows_when_it_opens()
 {
-    let mut lim = limiter();
     let (mut a, _b) = established(cfg(), 100, 300);
     // the peer closes its window completely
-    feed(&mut a, &seg(ACK, 301, 101, 0, b""), 0, &mut lim);
+    feed(&mut a, &seg(ACK, 301, 101, 0, b""), 0);
     a.write(b"payload");
     assert!(
         out_segs(&mut a, 0).is_empty(),
@@ -433,14 +399,9 @@ fn a_zero_window_is_probed_with_one_byte_at_a_growing_interval_and_the_data_foll
     );
     assert_eq!(a.stats.persist_probes, 1);
     // the probe is refused (ACK for nothing new, window still 0): the retransmission timer keeps probing, doubling
-    feed(&mut a, &seg(ACK, 301, 101, 0, b""), d1 + MS, &mut lim);
+    feed(&mut a, &seg(ACK, 301, 101, 0, b""), d1 + MS);
     // the window opens and the probe byte is acknowledged: the rest goes
-    feed(
-        &mut a,
-        &seg(ACK, 301, 102, 8000, b""),
-        d1 + 2 * MS,
-        &mut lim,
-    );
+    feed(&mut a, &seg(ACK, 301, 102, 8000, b""), d1 + 2 * MS);
     let mut sent = vec![];
     for s in out_segs(&mut a, d1 + 2 * MS) {
         sent.extend(s.data);
@@ -453,13 +414,12 @@ fn a_zero_window_is_probed_with_one_byte_at_a_growing_interval_and_the_data_foll
 #[test]
 fn a_rst_is_acted_on_only_at_exactly_rcv_nxt() {
     let (mut a, _b) = established(cfg(), 100, 300);
-    let mut lim = limiter();
     // outside the window: dropped, nothing sent
-    feed(&mut a, &seg(RST, 301 + 100_000, 0, 0, b""), 0, &mut lim);
+    feed(&mut a, &seg(RST, 301 + 100_000, 0, 0, b""), 0);
     assert_eq!(a.state(), State::Established);
     assert!(out_segs(&mut a, 0).is_empty());
     // inside the window but not exact: a challenge ACK, still established
-    feed(&mut a, &seg(RST, 301 + 50, 0, 0, b""), 0, &mut lim);
+    feed(&mut a, &seg(RST, 301 + 50, 0, 0, b""), 0);
     assert_eq!(a.state(), State::Established);
     let o = out_segs(&mut a, 0);
     assert_eq!(
@@ -469,7 +429,7 @@ fn a_rst_is_acted_on_only_at_exactly_rcv_nxt() {
     );
     assert_eq!(a.stats.challenge_acks, 1);
     // exact: the connection ends
-    feed(&mut a, &seg(RST, 301, 0, 0, b""), 0, &mut lim);
+    feed(&mut a, &seg(RST, 301, 0, 0, b""), 0);
     assert_eq!(a.state(), State::Closed);
     assert_eq!(*a.take_events(), [Event::Reset(Reason::PeerReset)]);
 }
@@ -477,8 +437,7 @@ fn a_rst_is_acted_on_only_at_exactly_rcv_nxt() {
 #[test]
 fn a_syn_on_an_established_connection_is_challenged_and_ignored() {
     let (mut a, _b) = established(cfg(), 100, 300);
-    let mut lim = limiter();
-    feed(&mut a, &seg(SYN, 301, 0, 1000, b""), 0, &mut lim);
+    feed(&mut a, &seg(SYN, 301, 0, 1000, b""), 0);
     assert_eq!(a.state(), State::Established);
     let o = out_segs(&mut a, 0);
     assert_eq!((o.len(), o[0].flags), (1, ACK));
@@ -487,26 +446,24 @@ fn a_syn_on_an_established_connection_is_challenged_and_ignored() {
 #[test]
 fn an_ack_for_data_never_sent_gets_an_ack_and_is_dropped() {
     let (mut a, _b) = established(cfg(), 100, 300);
-    let mut lim = limiter();
     a.write(b"abc");
     out_segs(&mut a, 0);
-    feed(&mut a, &seg(ACK, 301, 5000, 8000, b""), 0, &mut lim);
+    feed(&mut a, &seg(ACK, 301, 5000, 8000, b""), 0);
     assert_eq!(a.unacked(), 3, "nothing was acknowledged");
     assert_eq!(out_segs(&mut a, 0).len(), 1);
 }
 
 #[test]
-fn challenge_acks_are_limited_to_a_hundred_a_second_in_all() {
+fn challenge_acks_are_limited_to_ten_a_second_per_connection() {
     let (mut a, _b) = established(cfg(), 100, 300);
-    let mut lim = limiter();
     for _ in 0..150 {
-        feed(&mut a, &seg(SYN, 301, 0, 1000, b""), 5 * MS, &mut lim);
+        feed(&mut a, &seg(SYN, 301, 0, 1000, b""), 5 * MS);
     }
-    assert_eq!(a.stats.challenge_acks, 100);
-    assert_eq!(lim.limited, 50);
-    feed(&mut a, &seg(SYN, 301, 0, 1000, b""), 1100 * MS, &mut lim);
+    assert_eq!(a.stats.challenge_acks, 10);
+    assert_eq!(a.reply_limit().limited, 140);
+    feed(&mut a, &seg(SYN, 301, 0, 1000, b""), 1100 * MS);
     assert_eq!(
-        a.stats.challenge_acks, 101,
+        a.stats.challenge_acks, 11,
         "the next second has a fresh allowance"
     );
 }
@@ -514,13 +471,7 @@ fn challenge_acks_are_limited_to_a_hundred_a_second_in_all() {
 #[test]
 fn a_segment_outside_the_window_draws_an_ack_and_is_not_kept() {
     let (mut a, _b) = established(cfg(), 100, 300);
-    let mut lim = limiter();
-    feed(
-        &mut a,
-        &seg(ACK, 301 + 70_000, 101, 8000, b"far"),
-        0,
-        &mut lim,
-    );
+    feed(&mut a, &seg(ACK, 301 + 70_000, 101, 8000, b"far"), 0);
     assert_eq!(a.readable(), 0);
     let o = out_segs(&mut a, 0);
     assert_eq!((o.len(), o[0].ack), (1, 301));
@@ -533,7 +484,6 @@ struct Sim {
     b: Conn,
     link: Link,
     now: u64,
-    lim: nettcp::conn::RateLimit,
     segs: u64,
 }
 
@@ -605,7 +555,6 @@ fn hostile_link(scaled: bool) {
             b: Conn::connect(tuple_b(), 5000 + seed as u32, cfg, 0),
             link: Link::new(seed, faults),
             now: 0,
-            lim: limiter(),
             segs: 0,
         };
         // a connects; b is made by the first SYN that reaches it (a listener's job, played here)
@@ -641,7 +590,7 @@ fn hostile_link(scaled: bool) {
                     (&mut sim.a, B, A)
                 };
                 if let Ok(p) = tcp::parse(&bytes, f, t) {
-                    c.on_segment(&p, sim.now, &mut sim.lim);
+                    c.on_segment(&p, sim.now);
                 }
             }
             sim.timers();
