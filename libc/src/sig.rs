@@ -8,6 +8,9 @@
 //! `waitpid` reports as "killed by that signal"; SIGKILL is the shell ending the process (a program cannot catch it).
 //! Not here yet: signals into a loop that never waits.
 //!
+//! **Faults** (SGN3): a fault's signal is the signal thread's (`sigthread.rs`), which runs the handler on the thread that faulted, on a frame of
+//! Linux's layout, wherever it was.
+//!
 //! **Per thread** (SGN2, in the thread block's `SignalState`): the mask, the set sent to the thread (`raise`, `abort`, `SIGPIPE`), the depth of library
 //! entries and the calls kept parked. The process keeps the actions and the set sent to it (`kill`, `alarm`, the shell). A thread takes from both.
 //!
@@ -39,8 +42,12 @@ const SA_NOCLDSTOP: c_int = 1;
 pub const SIGALRM: c_int = 14;
 const SA_SIGINFO: c_int = 4;
 const SA_RESTART: c_int = 0x1000_0000;
-const SA_NODEFER: c_int = 0x4000_0000;
-const SA_RESETHAND: c_int = 0x8000_0000u32 as c_int;
+pub(crate) const SA_NODEFER: c_int = 0x4000_0000;
+pub(crate) const SA_RESETHAND: c_int = 0x8000_0000u32 as c_int;
+pub(crate) const SA_ONSTACK: c_int = 0x0800_0000;
+const SS_ONSTACK: c_int = 1;
+const SS_DISABLE: c_int = 2;
+const MINSIGSTKSZ: usize = 4096;
 const SIG_BLOCK: c_int = 0;
 const SIG_UNBLOCK: c_int = 1;
 const SIG_SETMASK: c_int = 2;
@@ -90,16 +97,22 @@ struct State {
 struct Signals(Mutex<State>);
 
 /// (the entry is let go after the lock: fields drop in order)
-struct Held<'a> {
+pub(crate) struct Held<'a> {
+    // (dropped in this order: the lock, then the word that says this thread has it, then the depth)
     state: crate::sync::MutexGuard<'a, State>,
+    _said: Said,
     _depth: Depth,
 }
 
 impl Signals {
     fn lock(&self) -> Held<'_> {
         let depth = Depth::raise();
+        // (said before it is taken: a fault from here on is not delivered through a lock this thread has)
+        me().table.fetch_add(1, Ordering::Release);
+        let said = Said;
         Held {
             state: self.0.lock(),
+            _said: said,
             _depth: depth,
         }
     }
@@ -128,6 +141,58 @@ impl Drop for Held<'_> {
         for s in &self.state.signalfds {
             s.publish(pending);
         }
+    }
+}
+
+struct Said;
+
+impl Drop for Said {
+    fn drop(&mut self) {
+        me().table.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// The table's lock, for the signal thread (and `fork`, which holds it so that the signal thread is quiet over the copy of the memory).
+pub(crate) fn table() -> Held<'static> {
+    TABLE.lock()
+}
+
+/// In a `fork` child: let go of the lock the parent held over the copy.
+pub(crate) fn fork_child_unlock_table() {
+    // SAFETY: the calling thread is the copy of the one that holds it (its guard is the parent's and is never dropped here).
+    unsafe { TABLE.0.force_unlock() };
+    me().table.store(0, Ordering::Release);
+}
+
+impl Held<'_> {
+    /// Whether a fault's signal is caught.
+    pub(crate) fn catches_a_fault(&self) -> bool {
+        [4, 5, 7, 8, 11]
+            .iter()
+            .any(|&s: &usize| self.handler[s] > SIG_IGN)
+    }
+
+    /// The lowest signal pending for `target` (stopped, its mask restored) that has a handler and may run now, taken from the pending sets.
+    pub(crate) fn due(&mut self, target: &SignalState) -> Option<c_int> {
+        if target.depth.load(Ordering::Relaxed) != 0
+            || target.held.load(Ordering::Relaxed) != 0
+            || target.nparked.load(Ordering::Relaxed) as usize >= PARKED
+        {
+            return None;
+        }
+        let own = target.pending.load(Ordering::SeqCst);
+        let handled = caught(self);
+        let open = self.open(own, target.mask.load(Ordering::Relaxed) | !handled);
+        if open == 0 {
+            return None;
+        }
+        let sig = open.trailing_zeros() as c_int + 1;
+        if own & bit(sig) != 0 {
+            target.pending.fetch_and(!bit(sig), Ordering::SeqCst);
+        } else {
+            self.pending &= !bit(sig);
+        }
+        Some(sig)
     }
 }
 
@@ -210,8 +275,11 @@ extern "C" fn __os_setjmp_mark(env: *mut u64) -> c_int {
     let me = me();
     // SAFETY: the two words of the caller's `jmp_buf` that follow the registers (`setjmp.rs`).
     unsafe {
-        env.add(26)
-            .write(u64::from(me.nparked.load(Ordering::Relaxed)));
+        // (and the signal frames live below: a `siglongjmp` out of a handler drops its frame)
+        env.add(26).write(
+            u64::from(me.nparked.load(Ordering::Relaxed))
+                | u64::from(me.frames.load(Ordering::Relaxed)) << 32,
+        );
         env.add(27)
             .write(u64::from(me.depth.load(Ordering::Relaxed)));
     }
@@ -222,13 +290,36 @@ extern "C" fn __os_setjmp_mark(env: *mut u64) -> c_int {
 /// the depth is the frame's.
 #[no_mangle]
 extern "C" fn __os_longjmp_mark(env: *const u64) {
+    // SAFETY: a `jmp_buf` is 30 words.
+    if unsafe { env.add(28).read() } != 0 {
+        // (the entry is left before the jump: a signal the mask lets in is delivered first, as with glibc)
+        let _entry = enter();
+        // SAFETY: as above.
+        swap_blocked(unsafe { env.add(29).read() });
+    }
     let me = me();
     // SAFETY: as in [`__os_setjmp_mark`].
-    let (parked, depth) = unsafe { (env.add(26).read() as u32, env.add(27).read() as u32) };
+    let (word, depth) = unsafe { (env.add(26).read(), env.add(27).read() as u32) };
+    let (parked, frames) = (word as u32, (word >> 32) as u32);
+    if frames < me.frames.load(Ordering::Relaxed) {
+        me.frames.store(frames, Ordering::Relaxed);
+    }
     if parked < me.nparked.load(Ordering::Relaxed) {
         me.nparked.store(parked, Ordering::Relaxed);
     }
     me.depth.store(depth, Ordering::Relaxed);
+}
+
+/// `sigsetjmp`'s half before the registers are saved: the mask, if asked, in words 28 and 29. Returns `env` (the macro names it once).
+#[no_mangle]
+extern "C" fn __os_sigsetjmp_mask(env: *mut u64, save: c_int) -> *mut u64 {
+    let mask = me().mask.load(Ordering::Relaxed);
+    // SAFETY: a `jmp_buf` is 30 words.
+    unsafe {
+        env.add(28).write(u64::from(save != 0));
+        env.add(29).write(mask);
+    }
+    env
 }
 
 // ---- blocking calls ----
@@ -344,17 +435,30 @@ fn child_masks() {
 
 /// The mask of the thread that called `vfork` (a `vfork` child runs on it).
 static VFORK_MASK: AtomicU64 = AtomicU64::new(0);
+/// Its alternate stack, likewise.
+static VFORK_ALTSTACK: (AtomicUsize, AtomicUsize) = (AtomicUsize::new(0), AtomicUsize::new(0));
 
 pub fn vfork_save() {
     CHILD_SET.store(0, Ordering::Relaxed);
     CHILD_MASKED.store(false, Ordering::Relaxed);
     VFORK_MASK.store(me().mask.load(Ordering::Relaxed), Ordering::Relaxed);
+    VFORK_ALTSTACK
+        .0
+        .store(me().altstack_sp.load(Ordering::Relaxed), Ordering::Relaxed);
+    VFORK_ALTSTACK.1.store(
+        me().altstack_size.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
     let now = *TABLE.lock();
     *VFORK_SAVED.lock() = Some(now);
 }
 
 pub fn vfork_restore() {
     if let Some(saved) = VFORK_SAVED.lock().take() {
+        me().altstack_sp
+            .store(VFORK_ALTSTACK.0.load(Ordering::Relaxed), Ordering::Relaxed);
+        me().altstack_size
+            .store(VFORK_ALTSTACK.1.load(Ordering::Relaxed), Ordering::Relaxed);
         let set = CHILD_SET.load(Ordering::Relaxed);
         let mut t = TABLE.lock();
         for s in 1..=64 {
@@ -492,10 +596,15 @@ pub fn fork_child() {
     let me = me();
     me.pending.store(0, Ordering::SeqCst);
     me.nparked.store(0, Ordering::Relaxed);
-    TABLE.lock().pending = 0;
+    let caught_fault = {
+        let mut t = TABLE.lock();
+        t.pending = 0;
+        t.catches_a_fault()
+    };
     *VFORK_SAVED.lock() = None;
     // (the thread that forked is the child's initial thread)
     initial_is_me();
+    crate::sigthread::fork_child(caught_fault);
 }
 
 pub fn own_pid() -> u32 {
@@ -865,15 +974,21 @@ fn deliver_from(mut look: bool) -> Delivered {
                 let kept = BLOCKED.load(Ordering::Relaxed);
                 // (the handler is the program's code: depth 0, and what it calls is an entry of its own)
                 callback(|| {
-                    if flags & SA_SIGINFO != 0 {
-                        // SAFETY: a function pointer the program registered with `sigaction` and `SA_SIGINFO`: three arguments.
-                        let f: extern "C" fn(c_int, *const SigInfo, *const core::ffi::c_void) =
-                            unsafe { core::mem::transmute(f) };
-                        f(sig, &SigInfo::new(sig), core::ptr::null());
-                    } else {
-                        // SAFETY: a function pointer the program registered with `signal` or `sigaction`.
-                        let f: extern "C" fn(c_int) = unsafe { core::mem::transmute(f) };
-                        f(sig);
+                    let mut call = || {
+                        if flags & SA_SIGINFO != 0 {
+                            // SAFETY: a function pointer the program registered with `sigaction` and `SA_SIGINFO`: three arguments.
+                            let f: extern "C" fn(c_int, *const SigInfo, *const core::ffi::c_void) =
+                                unsafe { core::mem::transmute(f) };
+                            f(sig, &SigInfo::new(sig), core::ptr::null());
+                        } else {
+                            // SAFETY: a function pointer the program registered with `signal` or `sigaction`.
+                            let f: extern "C" fn(c_int) = unsafe { core::mem::transmute(f) };
+                            f(sig);
+                        }
+                    };
+                    match alternate_stack(flags) {
+                        Some(top) => on_stack(top, &mut call),
+                        None => call(),
                     }
                 });
                 me.mask.store(mask, Ordering::Relaxed);
@@ -889,6 +1004,161 @@ fn deliver_from(mut look: bool) -> Delivered {
             }
         }
     }
+}
+
+// ---- the alternate stack ----
+
+fn stack_pointer() -> usize {
+    let sp: usize;
+    // SAFETY: a read of a register.
+    unsafe { core::arch::asm!("mv {}, sp", out(reg) sp, options(nomem, nostack)) };
+    sp
+}
+
+/// Whether `sp` is on the calling thread's alternate stack.
+fn on_alternate(sp: usize) -> bool {
+    let me = me();
+    let (ss, size) = (
+        me.altstack_sp.load(Ordering::Relaxed),
+        me.altstack_size.load(Ordering::Relaxed),
+    );
+    size != 0 && sp > ss && sp - ss <= size
+}
+
+/// Why `sigaltstack` would refuse this stack, if it would. The least size holds the frame, which grows with the vector registers, and leaves
+/// the handler 2 KiB.
+fn refused_alternate(sp: usize, size: usize, flags: c_int) -> Option<c_int> {
+    if flags & !(SS_DISABLE | SS_ONSTACK) != 0 || flags == SS_DISABLE | SS_ONSTACK {
+        return Some(22); // EINVAL
+    }
+    let least = MINSIGSTKSZ.max(sigframe::frame_size(crate::sigthread::vlenb()) + 2048);
+    if flags & SS_DISABLE == 0 && (size < least || sp.checked_add(size).is_none()) {
+        return Some(12); // ENOMEM
+    }
+    None
+}
+
+/// Make `t`'s alternate stack what a handler's `ucontext` says, if `sigaltstack` would take it.
+pub(crate) fn set_alternate(t: &SignalState, sp: usize, size: usize, flags: c_int) {
+    if refused_alternate(sp, size, flags).is_some() {
+        return;
+    }
+    let off = flags & SS_DISABLE != 0;
+    t.altstack_sp
+        .store(if off { 0 } else { sp }, Ordering::Relaxed);
+    t.altstack_size
+        .store(if off { 0 } else { size }, Ordering::Relaxed);
+}
+
+/// The top of the stack a handler with `flags` is to switch to, if it is to.
+fn alternate_stack(flags: c_int) -> Option<usize> {
+    let me = me();
+    let size = me.altstack_size.load(Ordering::Relaxed);
+    if flags & SA_ONSTACK == 0 || size == 0 || on_alternate(stack_pointer()) {
+        return None;
+    }
+    Some((me.altstack_sp.load(Ordering::Relaxed) + size) & !15)
+}
+
+extern "C" {
+    fn __os_call_on(
+        top: usize,
+        f: extern "C" fn(*mut core::ffi::c_void),
+        arg: *mut core::ffi::c_void,
+    );
+}
+
+// `__os_call_on(top, f, arg)`: `f(arg)` with `sp` at `top`; a `longjmp` out of it leaves the stack as it leaves any.
+core::arch::global_asm!(
+    ".globl __os_call_on",
+    "__os_call_on:",
+    "  addi a0, a0, -16",
+    "  sd ra, 0(a0)",
+    "  sd sp, 8(a0)",
+    "  mv sp, a0",
+    "  mv a0, a2",
+    "  jalr a1",
+    "  ld ra, 0(sp)",
+    "  ld sp, 8(sp)",
+    "  ret",
+);
+
+fn on_stack(top: usize, f: &mut dyn FnMut()) {
+    extern "C" fn run(arg: *mut core::ffi::c_void) {
+        // SAFETY: the pointer `on_stack` made of its own local.
+        let f = unsafe { &mut *arg.cast::<&mut dyn FnMut()>() };
+        f();
+    }
+    let mut f = f;
+    // SAFETY: the program gave `top` as the top of memory for its handlers; `f` outlives the call.
+    unsafe { __os_call_on(top, run, core::ptr::from_mut(&mut f).cast()) };
+}
+
+/// `stack_t`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct StackT {
+    sp: usize,
+    flags: c_int,
+    size: usize,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sigaltstack(new: *const StackT, old: *mut StackT) -> c_int {
+    let _entry = crate::sig::enter();
+    let me = me();
+    // (the program's memory is read and written with no lock held)
+    let new = if new.is_null() { None } else { Some(*new) };
+    let on = on_alternate(stack_pointer());
+    let (ss, size) = (
+        me.altstack_sp.load(Ordering::Relaxed),
+        me.altstack_size.load(Ordering::Relaxed),
+    );
+    let was = StackT {
+        sp: ss,
+        flags: if size == 0 {
+            SS_DISABLE
+        } else if on {
+            SS_ONSTACK
+        } else {
+            0
+        },
+        size,
+    };
+    if let Some(n) = new {
+        let fail = if on {
+            Some(1) // EPERM
+        } else {
+            refused_alternate(n.sp, n.size, n.flags)
+        };
+        if let Some(e) = fail {
+            errno::set(e);
+            return -1;
+        }
+        if n.flags & SS_DISABLE != 0 {
+            me.altstack_size.store(0, Ordering::Relaxed);
+            me.altstack_sp.store(0, Ordering::Relaxed);
+        } else {
+            if let Err(e) = crate::sigthread::need(false) {
+                errno::set(e);
+                return -1;
+            }
+            me.altstack_sp.store(n.sp, Ordering::Relaxed);
+            me.altstack_size.store(n.size, Ordering::Relaxed);
+        }
+    }
+    if !old.is_null() {
+        *old = was;
+    }
+    0
+}
+
+/// The signal thread a disposition needs, before the table says so: `sig` is to be caught by `handler`.
+fn needs_thread(sig: c_int, handler: Handler) -> Result<(), c_int> {
+    if handler > SIG_IGN {
+        crate::sigthread::need(matches!(sig, 4 | 5 | 7 | 8 | 11))?;
+    }
+    Ok(())
 }
 
 const SIGCHLD: c_int = 17;
@@ -1462,21 +1732,31 @@ pub unsafe extern "C" fn sigaction(
         errno::set(22);
         return -1;
     }
+    // (the program's memory is read and written with no lock held: a fault under the table's lock could not be delivered)
+    let new = if act.is_null() {
+        None
+    } else {
+        Some(((*act).handler, (*act).mask, (*act).flags))
+    };
+    if let Some((h, ..)) = new {
+        if let Err(e) = needs_thread(sig, h) {
+            errno::set(e);
+            return -1;
+        }
+    }
     before_disposition(sig);
     let mut t = TABLE.lock();
-    if !old.is_null() {
-        *old = SigAction {
-            handler: t.handler[sig as usize],
-            mask: t.mask[sig as usize],
-            flags: t.flags[sig as usize],
-        };
-    }
-    if !act.is_null() {
+    let was = SigAction {
+        handler: t.handler[sig as usize],
+        mask: t.mask[sig as usize],
+        flags: t.flags[sig as usize],
+    };
+    if let Some((handler, mask, flags)) = new {
         child_sets(sig);
         discard_ignored(&mut t, sig);
-        t.handler[sig as usize] = (*act).handler;
-        t.mask[sig as usize] = (*act).mask;
-        t.flags[sig as usize] = (*act).flags;
+        t.handler[sig as usize] = handler;
+        t.mask[sig as usize] = mask;
+        t.flags[sig as usize] = flags;
     }
     let int_handled = t.handler[2] != SIG_DFL;
     drop(t);
@@ -1486,6 +1766,9 @@ pub unsafe extern "C" fn sigaction(
     if sig == 2 {
         notify_int(int_handled);
     }
+    if !old.is_null() {
+        *old = was;
+    }
     0
 }
 
@@ -1494,6 +1777,10 @@ pub extern "C" fn signal(sig: c_int, h: Handler) -> Handler {
     let _entry = crate::sig::enter();
     if !valid(sig) || sig == SIGKILL || sig == SIGSTOP {
         errno::set(22);
+        return SIG_ERR;
+    }
+    if let Err(e) = needs_thread(sig, h) {
+        errno::set(e);
         return SIG_ERR;
     }
     before_disposition(sig);
@@ -1644,6 +1931,10 @@ fn remaining_ms() -> u64 {
 
 #[no_mangle]
 pub extern "C" fn alarm(seconds: u32) -> u32 {
+    let _entry = crate::sig::enter();
+    if seconds != 0 {
+        let _ = crate::sigthread::need(false);
+    }
     let left = remaining_ms().div_ceil(1000) as u32;
     ALARM_EVERY.store(0, Ordering::Relaxed);
     ALARM_AT.store(
@@ -1700,6 +1991,10 @@ pub unsafe extern "C" fn setitimer(
     }
     if !new.is_null() {
         let v = tv_ms(&(*new).value);
+        if v != 0 {
+            let _entry = crate::sig::enter();
+            let _ = crate::sigthread::need(false);
+        }
         ALARM_EVERY.store(tv_ms(&(*new).interval), Ordering::Relaxed);
         ALARM_AT.store(
             if v == 0 { 0 } else { sys::clock_get() + v },
@@ -1789,6 +2084,8 @@ fn wait_for(set: u64, deadline: u64) -> Result<c_int, bool> {
 #[no_mangle]
 pub unsafe extern "C" fn sigwait(set: *const u64, sig: *mut c_int) -> c_int {
     let _entry = crate::sig::enter();
+    // (the thread `sigwait` starts is for what SGN4 delivers: one that cannot be started leaves the wait as it is)
+    let _ = crate::sigthread::need(false);
     // (`sigwait` has no EINTR: a handler of another signal runs and the wait goes on)
     loop {
         if let Ok(n) = wait_for(*set, u64::MAX) {

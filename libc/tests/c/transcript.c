@@ -835,6 +835,8 @@ int limits_test(int argc, char **argv);
 int tls_test(int argc, char **argv);
 #define RUN_TLS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "tls") == 0)
 int eintr_test(int argc, char **argv);
+int faults_test(const char *which, const char *arg);
+#define RUN_FAULTS(argc, argv) ((argc) > 2 && strcmp((argv)[1], "faults") == 0)
 int sigrestart_test(const char *which, const char *dir);
 #define RUN_SIGRESTART(argc, argv) ((argc) > 2 && strcmp((argv)[1], "sigrestart") == 0)
 #define RUN_EINTR(argc, argv) ((argc) > 1 && strcmp((argv)[1], "eintr") == 0)
@@ -934,6 +936,8 @@ static int limits_test(int argc, char **argv) { (void)argc; (void)argv; return 0
 static int sigrestart_test(const char *which, const char *dir) { (void)which; (void)dir; return 0; }
 #define RUN_SIGRESTART(argc, argv) 0
 static int eintr_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+static int faults_test(const char *which, const char *arg) { (void)which; (void)arg; return 0; }
+#define RUN_FAULTS(argc, argv) 0
 #define RUN_EINTR(argc, argv) 0
 static int rwlock_test(void) { return 0; }
 #define RUN_RWLOCK(argc, argv) 0
@@ -1060,6 +1064,7 @@ int main(int argc, char **argv) {
     if (RUN_FDTHREADS(argc, argv)) return fdthreads_test(argc, argv);
     if (RUN_LIMITS(argc, argv)) return limits_test(argc, argv);
     if (RUN_TLS(argc, argv)) return tls_test(argc, argv);
+    if (RUN_FAULTS(argc, argv)) return faults_test(argv[2], argc > 3 ? argv[3] : "/tmp");
     if (RUN_SIGRESTART(argc, argv)) return sigrestart_test(argv[2], argc > 3 ? argv[3] : "/tmp");
     if (RUN_EINTR(argc, argv)) return eintr_test(argc, argv);
     if (RUN_RWLOCK(argc, argv)) return rwlock_test();

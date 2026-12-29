@@ -996,6 +996,22 @@ pub mod faultalloc {
     /// Every class-R allocation from the Nth on fails, not just the Nth (what exhaustion with the reserve in force looks like, KT9).
     static PERSIST: AtomicBool = AtomicBool::new(false);
 
+    static AT_PARK: AtomicU64 = AtomicU64::new(0); // the thread to arm at its next park, plus one
+
+    /// Arm persistently, at the calling thread's next park of a call (WN2: a call sleeps before it is parked, and a sleeper makes its rooms again when it
+    /// wakes, waiting for the memory).
+    pub fn arm_at_park() {
+        AT_PARK.store(crate::thread::current().saturating_add(1), Relaxed);
+    }
+
+    /// The calling thread is about to park a call.
+    pub fn at_park() {
+        let me = crate::thread::current().saturating_add(1);
+        if AT_PARK.compare_exchange(me, 0, Relaxed, Relaxed).is_ok() {
+            arm_persist(1);
+        }
+    }
+
     /// `arm`, persistent.
     pub fn arm_persist(n: u64) {
         arm(n);
@@ -1018,6 +1034,7 @@ pub mod faultalloc {
     /// Disarm; whether the failure was injected.
     pub fn disarm() -> bool {
         ARMED.store(0, Relaxed);
+        AT_PARK.store(0, Relaxed);
         PAUSED.store(false, Relaxed);
         PERSIST.store(false, Relaxed);
         FIRED.load(Relaxed)

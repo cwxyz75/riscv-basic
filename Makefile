@@ -1117,14 +1117,15 @@ os-ktest-window-neg: os-user
 	cd kernel && cargo build --features fault-window-irq-on --target-dir ../target/os-kbig
 	OS_SHARD=k OS_SMP=2 python3 scripts/os_boot_test.py --expect-panic "read with interrupts on" $(OS_WINDOW_ELF)
 
-# WN4: the suite's heap-refusal test of `port_wait_many` alone, on a `fault-alloc` kernel at two and four harts (the suite built for that one test; the
-# last line puts the ordinary user programs back).
+# WN4, WN2: the suite's heap-refusal tests (`port_wait_many`'s delivery; a thread's first wait; a call kept at its park) alone, on a `fault-alloc` kernel
+# at two and four harts (the suite built for those tests; the last line puts the ordinary user programs back).
 HEAP_REFUSAL_ELF := target/os-fault-alloc/$(KERNEL_TARGET)/debug/kernel
+HEAP_REFUSAL_TESTS := port_wait_takes_packets_with_the_heap_refusing,a_threads_first_wait_admits_nothing,a_kept_call_is_kept_with_the_heap_refusing
 os-ktest-heap-refusal: os-user
-	OS_SUITE_ONLY=port_wait_takes_packets_with_the_heap_refusing scripts/user_cargo.sh build
+	OS_SUITE_ONLY=$(HEAP_REFUSAL_TESTS) scripts/user_cargo.sh build
 	touch target/user/riscv64gc-unknown-riscv-os/debug/suite
 	cd kernel && cargo build --features fault-alloc --target-dir ../target/os-fault-alloc
-	for n in 2 4; do OS_REQUIRE_LINE="port polls ran with the heap refusing" OS_SMP=$$n python3 scripts/os_boot_test.py --one $(HEAP_REFUSAL_ELF) port_wait_takes_packets_with_the_heap_refusing || exit 1; done
+	for n in 2 4; do OS_REQUIRE_LINE="port polls ran with the heap refusing" OS_SMP=$$n python3 scripts/os_boot_test.py --one $(HEAP_REFUSAL_ELF) $(HEAP_REFUSAL_TESTS) || exit 1; done
 	scripts/user_cargo.sh build
 
 # The negative control of `the_frame_ledger_is_exact_while_the_boot_loader_builds_a_program` (ODL1's red smoke): a kernel whose boot loader builds with

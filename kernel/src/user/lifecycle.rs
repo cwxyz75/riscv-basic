@@ -1087,7 +1087,7 @@ fn mark_whole_exit(p: &ksys::Process, pid: u64, code: i32) {
 fn retire_thread(s: &mut ksys::ProcCx<'_>, tid: Tid) -> Option<ksys::Left> {
     crate::fp::thread_gone(tid);
     if let Some(rec) = thread::obs_rec(tid) {
-        thread::set_obs_rec(tid, None);
+        thread::clear_obs_rec(tid);
         s.objs().obs_retire_rec(rec);
     }
     s.mark_ended(tid)

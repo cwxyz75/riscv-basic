@@ -10,11 +10,11 @@
 //! thread's own binding. A call reads them **at entry**, before anything in it can switch threads, and keeps them in [`Ctx`] for its whole length (a
 //! window of a long copy may switch the thread to another hart, whose published values are another thread's). They are valid for the call because the
 //! process outlives its running thread: a process is torn down only by its last thread on its way out (`teardown_take`), and this thread is in a call.
-//! The thread's observer record is cached in its own record (`thread::obs_rec`, set where the full path admits it, cleared where it retires).
+//! The thread's observer record is in its own record (`thread::obs_rec`: a user thread is made with one, WN2; cleared where it retires).
 //!
 //! **Fallbacks** (the call returns `false` with **nothing changed** and the trap takes the full path, which makes the call from the start): a return that
 //! is not quiet at entry (the attention word moved, a suspend or interrupt pending anywhere, a copy-on-write sync owed); a
-//! 32-bit argument too wide; a size over its limit; a thread not yet admitted to the observers (for a wait: the full path admits it once); a staging
+//! 32-bit argument too wide; a size over its limit; a staging
 //! failure (a bad pointer, a page a pager owes, no memory: the full path reports the error in the order SYSCALLS.md gives); a copy out that failed, or
 //! a read whose process was marked or whose thread was interrupted during its copy (the hot read put everything back); `HotError::Full` (an allocation under a lock, a credit owed, a port to prune,
 //! a creation the table, the job's quota or policy, the registry's room or its lists' room refuses, or one past the collector's trigger: the full path
@@ -1642,7 +1642,10 @@ fn object_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6], bytes: bool) -> 
     let rec = if deadline != 0 {
         match thread::obs_rec(thread::current()) {
             Some(r) => Some(r),
-            None => return Out::Fallback,
+            None => {
+                debug_assert!(false, "a user thread has a wait record");
+                return Out::Fallback;
+            }
         }
     } else {
         None
@@ -1964,6 +1967,7 @@ fn port_wait_loop(
             return Out::Done(fail(Status::TimedOut));
         }
         let Some(rec) = thread::obs_rec(thread::current()) else {
+            debug_assert!(false, "a user thread has a wait record");
             return Out::Fallback;
         };
         match poller_sleep(cx, ans, (h, port), rec, deadline) {
@@ -2070,6 +2074,7 @@ fn channel_call_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
         return Out::Fallback;
     }
     let Some(rec) = thread::obs_rec(thread::current()) else {
+        debug_assert!(false, "a user thread has a wait record");
         return Out::Fallback;
     };
     if !call_handle_ok(cx, r.call.ch) {

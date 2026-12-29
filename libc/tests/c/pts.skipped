@@ -4,7 +4,6 @@
 # test        why
 mmap/1-2      needs shm_open (no shared memory objects: a file in /tmp is the system's way)
 mmap/10-1     100000 rounds of map and unmap of a file: minutes under emulation, past the shell test's step timeout (mmap.c runs 1500 rounds of the same calls and checks that no handle leaks)
-mmap/11-2     needs a SIGSEGV handler to run on a fault (asynchronous signals are SIG3's)
 mmap/11-3     shm_open and a SIGSEGV handler
 mmap/11-6     fork: the suite runs the fork cases in a job that has room for a child (`ctest pts fork`), and this one maps a file, which that run has no filesystem for
 mmap/11-4     checks the page tail past the end of a file after a fork: the transcript is the host's (Apple's differs from Linux's, not checkable here), and a store past the end of a memfsd file is not written out (memfsd keeps no file bytes past the length: OD242 (2))
@@ -22,8 +21,6 @@ mmap/6-2      its child ends by a signal from a touch of a mapping with no acces
 mmap/6-3      its child ends by a signal from a touch of a mapping with no access (SIGBUS on Linux): the child's death by SIGSEGV is the C library's, and the verdict reads the signal number, which differs between hosts (SIGBUS is 7 on Linux, 10 on Apple; the oracle is the Linux transcript)
 mmap/7-3      fork and shm_open
 mmap/7-4      fork and shm_open
-munmap/1-1    needs a SIGSEGV handler to run on a fault (SIG3)
-munmap/1-2    the same
 munmap/10-1   a shell script
 munmap/2-1    maps /dev/zero (MAP_PRIVATE): a device server's file has no VMO, so ENODEV; MAP_ANONYMOUS is how memory is asked for here
 munmap/7-1    a shell script

@@ -1,5 +1,6 @@
 mmap/1-1
 mmap/11-1
+mmap/11-2
 mmap/12-1
 mmap/19-1
 mmap/21-1
@@ -15,6 +16,8 @@ mmap/6-6
 mmap/7-1
 mmap/7-2
 mmap/9-1
+munmap/1-1
+munmap/1-2
 munmap/3-1
 munmap/4-1
 munmap/8-1

@@ -388,6 +388,8 @@ unsafe fn build(
         crate::fd::fork_abort();
         e
     };
+    // the signal thread is quiet from here to the child's start: it changes no memory of the process without the table's lock, and it uses no heap (SGN3)
+    let quiet = crate::sig::table();
     let pieces = crate::compat::pieces_for_fork();
     // the anonymous private VMOs: the child's own, one for each of the parent's handles (`made`, sorted by the parent's VMO, which the lookups
     // below and the child's `fork_child_fix` search)
@@ -462,6 +464,7 @@ unsafe fn build(
     if r.status != 0 {
         return Err(aborted(mem_errno(r.status)));
     }
+    drop(quiet);
     crate::fd::fork_release();
     Ok(pid)
 }
@@ -484,6 +487,9 @@ unsafe extern "C" fn os_fork_child_main(ctx: *mut Ctx, _a1: usize, lib: usize) -
         // nothing can be said: no call can be made
         core::arch::asm!("unimp", options(noreturn));
     }
+    // (before anything makes a handle: the signal thread's were copied; and the lock the parent held over the copy)
+    crate::sigthread::fork_child_close();
+    crate::sig::fork_child_unlock_table();
     IN_FORK.store(false, Ordering::SeqCst);
     let (pid, ppid) = (
         CHILD_PID.load(Ordering::SeqCst),

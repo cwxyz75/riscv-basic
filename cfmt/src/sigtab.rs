@@ -82,6 +82,12 @@ impl SigTable {
         } else {
             self.pending &= !bit(sig);
         }
+        Some(self.take(sig, blocked, nodefer, resethand))
+    }
+
+    /// The delivery of `sig` itself, whatever is pending (a fault is delivered with nothing pended, SGN3): `blocked` grows and `resethand`
+    /// acts as for [`take_ready`](Self::take_ready).
+    pub fn take(&mut self, sig: i32, blocked: &mut u64, nodefer: i32, resethand: i32) -> Ready {
         let (handler, mask, flags) = (
             self.handler[sig as usize],
             self.mask[sig as usize],
@@ -94,12 +100,12 @@ impl SigTable {
                 self.handler[sig as usize] = SIG_DFL;
             }
         }
-        Some(Ready {
+        Ready {
             sig,
             handler,
             flags,
             old_blocked,
-        })
+        }
     }
 }
 
@@ -132,10 +138,11 @@ pub fn default_action(sig: i32) -> Action {
 }
 
 /// The signal a fault kind (`abi::arch::fault`, the number in a fault exit code `-1000 - kind`) stands for: a misaligned access
-/// SIGBUS, an illegal instruction SIGILL, a breakpoint SIGTRAP, every access and page fault SIGSEGV.
+/// SIGBUS, as a pager's failure is (a touch past a file's end, a store a full disk refuses, a page that could not be read: SGN3), an illegal
+/// instruction SIGILL, a breakpoint SIGTRAP, every access and page fault SIGSEGV.
 pub fn fault_signal(kind: u64) -> i32 {
     match kind {
-        4 => 7,
+        4 | 6 => 7,
         2 => 4,
         3 => 5,
         _ => 11,
@@ -244,8 +251,8 @@ mod tests {
 
     #[test]
     fn faults_become_the_signals_linux_gives() {
-        // the kinds of `abi::arch::fault`: PAGE_FAULT 1, ILLEGAL 2, BREAKPOINT 3, MISALIGNED 4, ACCESS 5, PAGER 6
-        for (kind, sig) in [(1, 11), (2, 4), (3, 5), (4, 7), (5, 11), (6, 11)] {
+        // the kinds of `abi::arch::fault`: PAGE_FAULT 1, ILLEGAL 2, BREAKPOINT 3, MISALIGNED 4, ACCESS 5, PAGER 6, STACK_OVERFLOW 7
+        for (kind, sig) in [(1, 11), (2, 4), (3, 5), (4, 7), (5, 11), (6, 7), (7, 11)] {
             assert_eq!(fault_signal(kind), sig, "kind {kind}");
         }
     }

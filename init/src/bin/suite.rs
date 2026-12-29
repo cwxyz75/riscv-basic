@@ -6472,6 +6472,130 @@ extern "C" fn handle_reply_server(_: usize) -> ! {
     sys::thread_exit(0)
 }
 
+static KEPT_OUTCOME: AtomicU64 = AtomicU64::new(0);
+
+/// WN2 (acceptance): keeping a call takes no memory: a thread's first park, with the heap refusing, keeps the call, and a resume takes its reply.
+fn a_kept_call_is_kept_with_the_heap_refusing() -> Outcome {
+    /// A thread that has kept no call yet calls on the channel end `arg` with a reply buffer that is not there, so the call is kept (CALL3); under `fault-alloc` every
+    /// allocation from the park on is refused (`debug_stat` 443). 1: the call was kept and resumed; else the line that failed.
+    extern "C" fn kept_call_thread(client: usize) -> ! {
+        let req = 9u32.to_le_bytes();
+        let mut reply = [0u8; 8];
+        let mut got = [0u64; 1];
+        let args = |rep: u64, handles: u64| CallArgs {
+            req_bytes: req.as_ptr() as u64,
+            req_handles: 0,
+            req_nbytes: 4,
+            req_nhandles: 0,
+            rep_bytes: rep,
+            rep_handles: handles,
+            rep_max_bytes: 8,
+            rep_max_handles: 1,
+            deadline: sys::clock_get() + 5000,
+        };
+        let faults = sys::debug_stat(203) != 0;
+        if faults {
+            sys::debug_stat(443);
+        }
+        let bad = sys::channel_call(client as u64, &args(0x10, got.as_mut_ptr() as u64));
+        if faults {
+            sys::debug_stat(201);
+        }
+        let out = if st(bad) != Some(S::InvalidArgs) {
+            100 + bad.status as u64
+        } else if bad.a3 == 0 {
+            2
+        } else {
+            let r = sys::channel_call_resume(
+                client as u64,
+                bad.a3 as u64,
+                &args(reply.as_mut_ptr() as u64, got.as_mut_ptr() as u64),
+            );
+            if r.status == 0 && reply[..4] == req {
+                sys::handle_close(got[0]);
+                1
+            } else {
+                200 + r.status as u64
+            }
+        };
+        KEPT_OUTCOME.store(out, Ordering::SeqCst);
+        sys::thread_exit(0)
+    }
+
+    let (client, server) = channel()?;
+    let e = event()?;
+    ACT_B.store(server, Ordering::SeqCst);
+    INTR_H.store(e, Ordering::SeqCst);
+    let s = new_thread(handle_reply_server, 0)?;
+    let t = new_thread(kept_call_thread, client as usize)?;
+    wait_signal(t, sig::TERMINATED, 10_000, "the caller ends")?;
+    ensure_eq!(
+        KEPT_OUTCOME.load(Ordering::SeqCst),
+        1,
+        "the call was kept and resumed"
+    );
+    sys::handle_close(client);
+    wait_signal(s, sig::TERMINATED, 5000, "the server ends")?;
+    for h in [t, s, server, e] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// WN2: what the calling thread was made with, as `debug_stat` 442 answers it: its wait record (1), its own section (2) and its set of kept calls (4).
+const WAIT_STATE: u64 = 442;
+const WAIT_STATE_ALL: u64 = 7;
+static FIRST_WAIT_STATE: AtomicU64 = AtomicU64::new(0);
+static FIRST_WAIT_STATUS: AtomicU64 = AtomicU64::new(u64::MAX);
+static FIRST_WAIT_AFTER: AtomicU64 = AtomicU64::new(0);
+
+/// WN2 (acceptance): a user thread is made with its wait record, so its first wait admits nothing: a new thread has its record, its own section and its set of
+/// kept calls before its first blocking call, and has the same after it. Under `fault-alloc` that wait is made with every allocation refused: the
+/// only refusal it may meet is the call's entry (NO_MEMORY, which WN3 removes).
+fn a_threads_first_wait_admits_nothing() -> Outcome {
+    /// A thread that has made no blocking call: it asks what it has, then makes its first wait on the event `arg`.
+    extern "C" fn first_wait_thread(arg: usize) -> ! {
+        FIRST_WAIT_STATE.store(sys::debug_stat(WAIT_STATE), Ordering::SeqCst);
+        // (under `fault-alloc` every allocation of this thread is refused. The deadline has passed, so the thread does not sleep: a thread that slept would make its
+        // section's rooms again when it woke and wait for the memory until WN3 runs the wait on the thread's own section.)
+        let faults = sys::debug_stat(203) != 0;
+        if faults {
+            sys::debug_stat2(208, 1);
+        }
+        let r = sys::object_wait(arg as u64, sig::SIGNALED, sys::clock_get());
+        if faults {
+            sys::debug_stat(201);
+        }
+        FIRST_WAIT_STATUS.store(r.status as u64, Ordering::SeqCst);
+        // (a wait that does sleep, unarmed)
+        sys::object_wait(arg as u64, sig::SIGNALED, sys::clock_get() + 1);
+        FIRST_WAIT_AFTER.store(sys::debug_stat(WAIT_STATE), Ordering::SeqCst);
+        sys::thread_exit(0)
+    }
+
+    let e = event()?;
+    let t = new_thread(first_wait_thread, e as usize)?;
+    wait_signal(t, sig::TERMINATED, 5000, "the thread ends")?;
+    ensure_eq!(
+        FIRST_WAIT_STATE.load(Ordering::SeqCst),
+        WAIT_STATE_ALL,
+        "record, own section and parked set before the first wait"
+    );
+    let status = FIRST_WAIT_STATUS.load(Ordering::SeqCst);
+    ensure!(
+        status == S::TimedOut as u64 || status == S::NoMemory as u64,
+        "the first wait said {status}"
+    );
+    ensure_eq!(
+        FIRST_WAIT_AFTER.load(Ordering::SeqCst),
+        WAIT_STATE_ALL,
+        "and after a wait that slept"
+    );
+    sys::handle_close(t);
+    sys::handle_close(e);
+    Ok(())
+}
+
 /// IPF1 (acceptance): a read takes nothing until its copy has succeeded, also when the message was taken whole with its handles. A `channel_call`
 /// whose reply buffer for the bytes or for the handles is not writable answers INVALID_ARGS, and the reply is still there, with its handle; the same
 /// for a server's `channel_read` of a call request.
@@ -54798,8 +54922,8 @@ fn a_fast_writer_waits_for_the_disk_and_finishes() -> Outcome {
     rig.finish()
 }
 
-/// STR10: a store through a mapping to a file on a full disk is refused for **space** (the grant fails with NO_SPACE) and ends the process with a PAGER exception (the exit a bus error is, until SGN3
-/// makes it a signal: STR24's C test looks at the same exit). The page was written before the disk filled, so what is refused is the leave to dirty it.
+/// STR10: a store through a mapping to a file on a full disk is refused for **space** (the grant fails with NO_SPACE) and ends a process that catches nothing with a PAGER exception (the exit a bus
+/// error is: SGN3); a C program that catches SIGBUS hears it (`ctest faults diskcaught`). The page was written before the disk filled, so what is refused is the leave to dirty it.
 fn a_mapped_store_on_a_full_disk_is_sigbus() -> Outcome {
     let Some(mut rig) = DiskRig::start("fsdsigbus")? else {
         return Ok(());
@@ -54841,6 +54965,25 @@ fn a_mapped_store_on_a_full_disk_is_sigbus() -> Outcome {
         "with a PAGER exception"
     );
     m.end();
+    // SGN3: a C program's store is SIGBUS, which its handler hears (BUS_ADRERR at the address) and which ends one that has none
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    ensure_eq!(
+        ctest_on_root(&mut root, b"", image, b"faults", b"diskcaught")?,
+        0,
+        "ctest faults diskcaught: the handler heard the SIGBUS"
+    );
+    // (`SIGNALED_BASE - SIGBUS`: the C library's way of saying a signal ended the program)
+    ensure_eq!(
+        ctest_on_root(&mut root, b"", image, b"faults", b"diskuncaught")?,
+        i64::from(rt::abi::arch::fault::exit_code(rt::abi::arch::fault::PAGER)),
+        "ctest faults diskuncaught: no handler, so the PAGER exit, which is SIGBUS to a waiter"
+    );
     small.close();
     fill.close();
     root.close();
@@ -69342,6 +69485,45 @@ fn record_locks_through_fsd_match_the_host() -> Outcome {
     )
 }
 
+/// `ctest <topic> <case> /tmp` in a job of its own, `/tmp` the directory `dir` of the volume `root` is a connection to (`""`: its root); the exit code.
+fn ctest_on_root(
+    root: &mut Fs,
+    dir: &[u8],
+    image: rt::spawn::ImageRef,
+    topic: &[u8],
+    case: &[u8],
+) -> Result<i64, Detail> {
+    let rootj = root_job()?;
+    let j = job(rootj, u64::MAX, u64::MAX, u64::MAX);
+    sys::handle_close(rootj);
+    let j = j?;
+    let slash = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let mut hs = [slash.ch, 0, 0];
+    for h in &mut hs[1..] {
+        *h = if dir.is_empty() {
+            root.clone_conn(RW_DIR).map_err(|e| msg_e(e, line!()))?.ch
+        } else {
+            root.open(dir, pfl::DIRECTORY, RW_DIR)
+                .map_err(|e| msg_e(e, line!()))?
+                .ch
+        };
+    }
+    let args: [&[u8]; 4] = [b"ctest", topic, case, b"/tmp"];
+    let s = Startup::with(&args, &[], &[(b"/", 0), (b".", 1), (b"/tmp", 2)], &[]).unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image.spawn_in(&bytes, &hs, j).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
+    wait_ended(p, 120_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    job_settled(j, R::Processes, 0)?;
+    sys::handle_close(j);
+    Ok(code)
+}
+
 /// `ctest <topic> <case> /tmp` for each case, in a job of its own each, with `/tmp` a directory of an `fsd` volume of the disk rig (a machine with no disk has no
 /// rig: the test is then not run). Each case must exit 0.
 fn ctest_cases_on_fsd(label: &str, topic: &[u8], cases: &[&[u8]]) -> Outcome {
@@ -69358,32 +69540,7 @@ fn ctest_cases_on_fsd(label: &str, topic: &[u8], cases: &[&[u8]]) -> Outcome {
         len,
     };
     for &case in cases {
-        let rootj = root_job()?;
-        let j = job(rootj, u64::MAX, u64::MAX, u64::MAX);
-        sys::handle_close(rootj);
-        let j = j?;
-        let slash = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
-        let dot = root
-            .open(b"t", pfl::DIRECTORY, RW_DIR)
-            .map_err(|e| msg_e(e, line!()))?;
-        let tmp = root
-            .open(b"t", pfl::DIRECTORY, RW_DIR)
-            .map_err(|e| msg_e(e, line!()))?;
-        let args: [&[u8]; 4] = [b"ctest", topic, case, b"/tmp"];
-        let s = Startup::with(&args, &[], &[(b"/", 0), (b".", 1), (b"/tmp", 2)], &[]).unwrap();
-        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-        let p = image
-            .spawn_in(&bytes, &[slash.ch, dot.ch, tmp.ch], j)
-            .map_err(|e| {
-                let mut d = Detail::new();
-                let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
-                d
-            })?;
-        wait_ended(p, 120_000)?;
-        let code = sys::process_exit_code(p).a1 as i64;
-        sys::handle_close(p);
-        job_settled(j, R::Processes, 0)?;
-        sys::handle_close(j);
+        let code = ctest_on_root(&mut root, b"t", image, topic, case)?;
         if code != 0 {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(
@@ -69511,6 +69668,75 @@ fn a_c_programs_blocking_calls_end_as_the_hosts_under_a_handler() -> Outcome {
     ensure_eq!(code, 0, "ctest eintr");
     ensure!(out == WANT.as_bytes(), "the host's transcript");
     Ok(())
+}
+
+/// What a `ctest faults` case printed, a line at a time (one `println!` holds 512 bytes).
+fn print_lines(out: &[u8]) {
+    for line in String::from_utf8_lossy(out).lines() {
+        println!("{line}");
+    }
+}
+
+/// SGN3: one case of `libc/tests/c/faults.c`, which exits `want`.
+fn faults_case(case: &[u8], want: i64) -> Outcome {
+    let (code, out) = ctest_case_out(&[b"ctest", b"faults", case], u64::MAX, None, true, true)?;
+    print_lines(&out);
+    ensure_eq!(code, want, "ctest faults");
+    Ok(())
+}
+
+/// SGN3: the C program's fault handlers, the alternate stack and `siglongjmp` as on the host that wrote `faults.expected`.
+fn a_c_programs_fault_handlers_are_as_the_hosts() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/faults.expected");
+    let (code, out) = ctest_case_out(&[b"ctest", b"faults", b"run"], u64::MAX, None, true, true)?;
+    if code != 0 || out != WANT.as_bytes() {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "ctest faults run");
+    ensure!(out == WANT.as_bytes(), "the host's transcript");
+    Ok(())
+}
+
+/// SGN3: a thread whose alternate stack's pager never answers is stopped in its own page fault, with its signal half delivered: another thread's faults are still delivered (the signal thread never touches a target's stack, OD454).
+fn a_signal_onto_a_stack_whose_pager_is_silent_stops_only_that_thread() -> Outcome {
+    faults_case(b"silent", 0)
+}
+
+/// SGN3: a fault's handler changes what `ucontext` says and the thread goes on with that; floating-point and vector registers come back whatever the handler did to them; SIGILL and SIGTRAP. Prints what one delivery costs.
+fn fp_and_vector_registers_survive_a_handler() -> Outcome {
+    faults_case(b"regs", 0)
+}
+
+/// SGN3: while one thread is in its handler another runs, and faults and returns many times.
+fn a_fault_in_one_thread_leaves_the_others_running() -> Outcome {
+    faults_case(b"threads", 0)
+}
+
+/// SGN3: `fork` of a program with a signal thread works, and the child's faults are delivered by a signal thread of its own.
+fn fork_works_with_a_signal_thread() -> Outcome {
+    faults_case(b"fork", 0)
+}
+
+/// SGN3: `fork` inside a fault's handler: parent and child both return from the handler.
+fn a_fork_inside_a_handler_returns_in_both() -> Outcome {
+    faults_case(b"forkinside", 0)
+}
+
+/// SGN3: a signal pending while a handler returns is delivered right after the state is back, before the program's next instruction.
+fn a_second_signal_during_the_return_is_handled() -> Outcome {
+    faults_case(b"second", 0)
+}
+
+/// SGN3: no thread until a handler, `sigwait`, `sigaltstack` or a timer asks for one.
+fn a_program_that_catches_nothing_has_no_signal_thread() -> Outcome {
+    faults_case(b"nothing", 0)
+}
+
+/// SGN3: the signal thread's own fault ends the process at once, as an illegal instruction's.
+fn a_fault_in_the_signal_thread_ends_the_process() -> Outcome {
+    faults_case(b"crash", -1002)?;
+    // (with the action table's lock held: the watchdog takes no lock that is held)
+    faults_case(b"crashlocked", -1002)
 }
 
 /// A `ctest` program with `args`, in a job of its own with a scratch filesystem (see [`ctest_fork_case`]).
@@ -79351,6 +79577,8 @@ pub fn app_main() -> i32 {
             reply_and_wait_write_errors_come_before_the_wait,
         ),
         ("reply_and_wait_write_limits", reply_and_wait_write_limits),
+        ("a_threads_first_wait_admits_nothing", a_threads_first_wait_admits_nothing),
+        ("a_kept_call_is_kept_with_the_heap_refusing", a_kept_call_is_kept_with_the_heap_refusing),
         (
             "a_failed_copy_of_a_reply_puts_it_back_with_its_handles",
             a_failed_copy_of_a_reply_puts_it_back_with_its_handles,
@@ -81056,6 +81284,15 @@ pub fn app_main() -> i32 {
             "a_c_programs_blocking_calls_end_as_the_hosts_under_a_handler",
             a_c_programs_blocking_calls_end_as_the_hosts_under_a_handler,
         ),
+        ("a_signal_onto_a_stack_whose_pager_is_silent_stops_only_that_thread", a_signal_onto_a_stack_whose_pager_is_silent_stops_only_that_thread),
+        ("fp_and_vector_registers_survive_a_handler", fp_and_vector_registers_survive_a_handler),
+        ("a_fault_in_one_thread_leaves_the_others_running", a_fault_in_one_thread_leaves_the_others_running),
+        ("fork_works_with_a_signal_thread", fork_works_with_a_signal_thread),
+        ("a_fork_inside_a_handler_returns_in_both", a_fork_inside_a_handler_returns_in_both),
+        ("a_second_signal_during_the_return_is_handled", a_second_signal_during_the_return_is_handled),
+        ("a_program_that_catches_nothing_has_no_signal_thread", a_program_that_catches_nothing_has_no_signal_thread),
+        ("a_fault_in_the_signal_thread_ends_the_process", a_fault_in_the_signal_thread_ends_the_process),
+        ("a_c_programs_fault_handlers_are_as_the_hosts", a_c_programs_fault_handlers_are_as_the_hosts),
         (
             "pthread_create_under_a_refused_tls_allocation_fails_with_eagain",
             pthread_create_under_a_refused_tls_allocation_fails_with_eagain,
@@ -83497,7 +83734,7 @@ pub fn app_main() -> i32 {
     ];
     // Shard `m` (15) is the tests of what was shard `f` that run after its longest, all but the first 16 s of them (the sockets epic's gate, 2026-12-28: smoke f ran 587 of its 600 s).
     // The list is in `scripts/os_boot_test.py` too.
-    const SHARD_M: [&str; 75] = [
+    const SHARD_M: [&str; 84] = [
         "killed_fence_sleeper_leaves_the_family_list",
         "a_kernel_copy_into_a_range_being_replaced_waits_for_the_replace",
         "a_replacer_runs_at_the_priority_of_the_faulter_that_waits_for_it",
@@ -83573,6 +83810,15 @@ pub fn app_main() -> i32 {
         "an_interrupt_between_netds_read_and_its_answer_loses_no_connection",
         "a_handler_may_allocate_while_the_heap_is_busy",
         "a_c_programs_blocking_calls_end_as_the_hosts_under_a_handler",
+        "a_signal_onto_a_stack_whose_pager_is_silent_stops_only_that_thread",
+        "fp_and_vector_registers_survive_a_handler",
+        "a_fault_in_one_thread_leaves_the_others_running",
+        "fork_works_with_a_signal_thread",
+        "a_fork_inside_a_handler_returns_in_both",
+        "a_second_signal_during_the_return_is_handled",
+        "a_program_that_catches_nothing_has_no_signal_thread",
+        "a_fault_in_the_signal_thread_ends_the_process",
+        "a_c_programs_fault_handlers_are_as_the_hosts",
     ];
     /// The names of the Kernel tests, one per line (comments start with `#`); the harness reads the same file.
     const KERNEL_TESTS: &str = include_str!("../../ktests.txt");
@@ -83641,8 +83887,8 @@ pub fn app_main() -> i32 {
         if !in_slice(name) {
             continue;
         }
-        // (one test alone, for a negative control: `scripts/netd_oom_boot.sh` builds with this set)
-        if option_env!("OS_SUITE_ONLY").is_some_and(|only| only != *name) {
+        // (one test, or a comma-separated few, alone: `scripts/netd_oom_boot.sh` and `make os-ktest-heap-refusal` build with this set)
+        if option_env!("OS_SUITE_ONLY").is_some_and(|only| !only.split(',').any(|o| o == *name)) {
             continue;
         }
         if (shard == 1

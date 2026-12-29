@@ -187,7 +187,7 @@ static int child(const char *mode, const char *path) {
     int fd = open(path, O_RDWR);
     if (fd < 0) return 2;
     if (strcmp(mode, "touch") == 0) {
-        /* a store to a page that lies wholly past the end of the file: SIGBUS on a host, the end of the program here (until signals) */
+        /* a store to a page that lies wholly past the end of the file: SIGBUS, here as on a host */
         volatile unsigned char *m = mmap(NULL, 5 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (m == (void *)MAP_FAILED) return 3;
         m[4 * PG] = 1;
