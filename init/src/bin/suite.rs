@@ -42057,56 +42057,94 @@ fn consoled_out_of_memory() -> Outcome {
     Ok(())
 }
 
-/// `launcher`: with no page to grow by, a spawn whose startup message is large is answered (started, or NO_MEMORY), and a small one starts after.
-/// (The launcher holds nothing for a client between requests, so it cannot be filled: whether the large one is refused depends on its heap's free room.)
+/// `bin/hello` with a second note segment of 1 MiB of empty notes (in place of its `PT_GNU_STACK` header): a program the loader must hold a megabyte of
+/// to read, so starting it needs that much of the launcher's heap. Returns the VMO that holds it and its length.
+fn program_with_long_notes() -> Result<(u64, u64), Detail> {
+    const NOTES: usize = 12 * 87_381;
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let at = (len as usize).next_multiple_of(8);
+    let mut b = vec![0u8; at + NOTES];
+    ensure_eq!(
+        sys::vmo_read(bi, off, b.as_mut_ptr(), len as usize).status,
+        0,
+        "read hello"
+    );
+    let word =
+        |b: &[u8], i: usize, n: usize| (0..n).rev().fold(0u64, |v, k| v << 8 | b[i + k] as u64);
+    let (table, count) = (word(&b, 32, 8) as usize, word(&b, 56, 2) as usize);
+    let stack = (0..count)
+        .map(|i| table + 56 * i)
+        .find(|&h| word(&b, h, 4) == 0x6474_e551)
+        .ok_or_else(|| msg_at(line!()))?;
+    b[stack..stack + 56].fill(0);
+    b[stack..stack + 4].copy_from_slice(&4u32.to_le_bytes()); // PT_NOTE
+    b[stack + 8..stack + 16].copy_from_slice(&(at as u64).to_le_bytes());
+    b[stack + 32..stack + 40].copy_from_slice(&(NOTES as u64).to_le_bytes());
+    let v = vmo(b.len().div_ceil(4096) as u64)?;
+    ensure_eq!(
+        sys::vmo_write(v, 0, b.as_ptr(), b.len()).status,
+        0,
+        "write the program"
+    );
+    Ok((v, b.len() as u64))
+}
+
+/// `launcher`: with no page to grow by, a program it must hold a megabyte of to read is refused with NO_MEMORY; a small one starts meanwhile and
+/// the large one after. (The launcher holds nothing for a client between requests, so it is the one request that is too large for its free room.)
 fn launcher_out_of_memory() -> Outcome {
     let rig = start_launcher_rig()?;
     let mut procs = KillProcsOnDrop(vec![rig.lp]);
     let (off, len) = image_entry(rig.bi, b"bin/hello")?;
-    let small = Startup::with(&[b"hello"], &[], &[], &[])
+    let (big, big_len) = program_with_long_notes()?;
+    let s = Startup::with(&[b"hello"], &[], &[], &[])
         .unwrap()
         .encode_inline()
         .map_err(|_| msg_at(line!()))?;
-    let big_arg = vec![b'x'; 30_000];
-    let big = startup_of_vecs(vec![b"hello".to_vec(), big_arg], vec![], vec![], vec![])
-        .encode_inline()
-        .map_err(|_| msg_at(line!()))?;
-    let spawn = |txid: u32, s: &[u8]| -> Result<i32, Detail> {
-        let (status, proc) = ask_launcher(rig.ch, rig.bi, txid, off, len, s, &[])?;
+    let spawn = |txid: u32, image: u64, off: u64, len: u64| -> Result<i32, Detail> {
+        let (status, proc) = ask_launcher(rig.ch, image, txid, off, len, &s, &[])?;
         if let Some(p) = proc {
             wait_ended(p, 30_000)?;
             sys::handle_close(p);
         }
         Ok(status)
     };
-    ensure_eq!(spawn(1, &big)?, 0, "the launcher is up");
+    ensure_eq!(spawn(1, rig.bi, off, len)?, 0, "the launcher is up");
     cap_pages(rig.own, 0)?;
-    let mut refused = 0;
-    for i in 0..4 {
-        let s = spawn(2 + i, &big)?;
-        ensure!(
-            s == 0 || s == S::NoMemory.code(),
-            "started, or refused for memory: {s}"
-        );
-        refused += u32::from(s != 0);
-    }
+    ensure_eq!(
+        spawn(2, big, 0, big_len)?,
+        S::NoMemory.code(),
+        "launcher: a refusal for memory"
+    );
+    ensure_eq!(
+        spawn(3, rig.bi, off, len)?,
+        0,
+        "a small program starts under the cap"
+    );
     uncap_pages(rig.own)?;
-    ensure_eq!(spawn(10, &small)?, 0, "the launcher serves again");
-    println!("launcher: {refused} of 4 large spawns refused at the cap, then served again");
+    ensure_eq!(spawn(4, big, 0, big_len)?, 0, "the large one starts after");
+    println!("launcher: a large program refused at the cap, then served");
     procs.done(rig.lp);
     kill_process_and_wait(rig.lp, -1);
-    for h in [rig.lp, rig.ch, rig.ch2, rig.programs, rig.own] {
+    for h in [big, rig.lp, rig.ch, rig.ch2, rig.programs, rig.own] {
         sys::handle_close(h);
     }
     Ok(())
 }
 
-/// `blkd`: with no page to grow by, a read is answered (the data, or NO_MEMORY), and reads again after.
+/// `blkd`: with no page to grow by, a ring cannot be had (NO_MEMORY), the channel's reads go on, and a ring is had after.
 fn blkd_out_of_memory() -> Outcome {
     let Some(rig) = blk_rig()? else {
         return Ok(());
     };
     let d = rig.spawn()?;
+    let attach = |txid: u32| -> Result<blk::Status, Detail> {
+        let (status, ring) = blk_attach_by_hand(d.ch, txid, &[])?;
+        if ring != 0 {
+            sys::handle_close(ring);
+        }
+        Ok(status)
+    };
     let read = |txid: u32| {
         blk_call(
             d.ch,
@@ -42119,33 +42157,47 @@ fn blkd_out_of_memory() -> Outcome {
     };
     ensure_eq!(read(1)?.0, blk::Status::Ok, "blkd is up");
     cap_pages(d.job, 0)?;
-    let mut refused = 0;
-    for i in 0..8 {
-        let s = read(2 + i)?.0;
-        ensure!(
-            s == blk::Status::Ok || s == blk::Status::NoMemory,
-            "the data, or a refusal for memory: {s:?}"
-        );
-        refused += u32::from(s != blk::Status::Ok);
-    }
+    ensure_eq!(
+        attach(2)?,
+        blk::Status::NoMemory,
+        "blkd: a refusal for memory"
+    );
+    ensure_eq!(read(3)?.0, blk::Status::Ok, "blkd reads under the cap");
     uncap_pages(d.job)?;
-    ensure_eq!(read(20)?.0, blk::Status::Ok, "blkd reads again");
-    println!("blkd: {refused} of 8 reads refused at the cap, then served again");
+    ensure_eq!(attach(4)?, blk::Status::Ok, "blkd attaches a ring again");
+    println!("blkd: a ring refused at the cap, then served");
     rig.release(d)
 }
+
+/// One daemon's out-of-memory case.
+type Case = (&'static str, fn() -> Outcome);
 
 /// FA8: every request-path daemon in a job whose pages are capped refuses with NO_MEMORY (where it holds state for a client that can fill it)
 /// and serves again; none ends.
 fn request_daemons_out_of_memory_refuse_and_live() -> Outcome {
-    registryd_out_of_memory()?;
-    devd_and_procd_out_of_memory()?;
-    devmgr_out_of_memory()?;
-    clockd_and_rngd_out_of_memory()?;
-    memd_out_of_memory()?;
-    authd_out_of_memory()?;
-    consoled_out_of_memory()?;
-    launcher_out_of_memory()?;
-    blkd_out_of_memory()
+    // (each daemon is tried whatever the others did: one run says everything that is wrong)
+    let cases: [Case; 9] = [
+        ("registryd", registryd_out_of_memory),
+        ("devd and procd", devd_and_procd_out_of_memory),
+        ("devmgr", devmgr_out_of_memory),
+        ("clockd and rngd", clockd_and_rngd_out_of_memory),
+        ("memd", memd_out_of_memory),
+        ("authd", authd_out_of_memory),
+        ("consoled", consoled_out_of_memory),
+        ("launcher", launcher_out_of_memory),
+        ("blkd", blkd_out_of_memory),
+    ];
+    let mut first = Ok(());
+    for (name, case) in cases {
+        if let Err(d) = case() {
+            println!(
+                "{name}: FAILED {}",
+                core::str::from_utf8(d.as_bytes()).unwrap_or("?")
+            );
+            first = first.and(Err(d));
+        }
+    }
+    first
 }
 
 /// QDEF2 (OD409): `ctest edquot` (`libc/tests/c/posix2.c`) writes past the file-bytes limit of the account it was started in. The launcher's

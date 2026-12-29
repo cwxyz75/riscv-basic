@@ -395,8 +395,8 @@ struct Ring {
 
 impl Ring {
     /// Make the ring's VMO and both rings' headers, and watch the connection's `channel` for the client's doorbell (EDGE) on `port` under `key`:
-    /// the ring and the handle the client gets.
-    fn attach(channel: u64, data_bytes: u32, port: u64, key: u64) -> Option<(Ring, u64)> {
+    /// the ring and the handle the client gets. A refusal is BAD_REQUEST for a size no ring has, NO_MEMORY for a ring that cannot be had.
+    fn attach(channel: u64, data_bytes: u32, port: u64, key: u64) -> Result<(Ring, u64), Status> {
         let built = Ring::make(data_bytes).and_then(|(va, theirs)| {
             // SAFETY: the mapping of at least `DATA_OFFSET` bytes made just now; it is unmapped when the `Ring` is dropped (or
             // below, if there is none), and the rings' words are touched through these two only.
@@ -413,11 +413,11 @@ impl Ring {
                 Some((Consumer::attach(sq, s).ok()?, Producer::attach(cq, c).ok()?))
             });
             match ends {
-                Some((sq, cq)) => Some((va, sq, cq, theirs)),
+                Some((sq, cq)) => Ok((va, sq, cq, theirs)),
                 None => {
                     unmap(va);
                     sys::handle_close(theirs);
-                    None
+                    Err(Status::NoMemory)
                 }
             }
         });
@@ -435,22 +435,22 @@ impl Ring {
         if sys::port_bind_flags(port, channel, DOORBELL, key, rt::abi::port_flags::EDGE).status != 0
         {
             sys::handle_close(theirs);
-            return None;
+            return Err(Status::NoMemory);
         }
         let _ = ring.sq.announce();
-        Some((ring, theirs))
+        Ok((ring, theirs))
     }
 
     /// The VMO of a ring with `data_bytes` of data, committed and mapped here: its address and the client's handle to it (READ, WRITE, MAP and
     /// TRANSFER: no RESIZE, no DUPLICATE).
-    fn make(data_bytes: u32) -> Option<(u64, u64)> {
+    fn make(data_bytes: u32) -> Result<(u64, u64), Status> {
         if data_bytes == 0 || data_bytes > blk::ring::MAX_DATA || !data_bytes.is_multiple_of(4096) {
-            return None;
+            return Err(Status::BadRequest);
         }
         let bytes = blk::ring::DATA_OFFSET as u64 + u64::from(data_bytes);
         let v = sys::vmo_create(bytes / PAGE);
         if v.status != 0 {
-            return None;
+            return Err(Status::NoMemory);
         }
         let vmo = v.a1 as u64;
         // (a stranger's job maps it, so it is committed now: V1. At most 258 pages, one call)
@@ -471,7 +471,7 @@ impl Ring {
             Some((va, d.a1 as u64))
         });
         sys::handle_close(vmo);
-        theirs
+        theirs.ok_or(Status::NoMemory)
     }
 
     /// Serve what has been submitted, at most a ring's worth: the rest is come back to by the port. `Ok(false)`: the client
@@ -762,7 +762,7 @@ impl BlkServer {
         conn.attaches += 1;
         conn.ring = None; // (unbinds the old ring's key first)
         match Ring::attach(channel, data_bytes, port, RING_KEY | key) {
-            Some((ring, theirs)) => match FBox::try_new_or_back(ring) {
+            Ok((ring, theirs)) => match FBox::try_new_or_back(ring) {
                 Ok(b) => {
                     conn.ring = Some(b);
                     Ok(theirs)
@@ -775,7 +775,7 @@ impl BlkServer {
                     Err(Status::NoMemory)
                 }
             },
-            None => Err(Status::BadRequest),
+            Err(st) => Err(st),
         }
     }
 }
