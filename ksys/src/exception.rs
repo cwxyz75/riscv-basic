@@ -1653,7 +1653,7 @@ fn release_thread(us: &mut ProcCx<'_>, pid: u64, tid: Tid) -> bool {
                 t.suspend_remove();
                 if clear {
                     if let Some(obj) = t.obj.filter(|_| t.part().pid() == pid) {
-                        ipc::thread_set_suspended(objs, obj, false);
+                        ipc::thread_set_stop(objs, obj, kcore::suspend::Words::default());
                     }
                 }
                 Some(wake)

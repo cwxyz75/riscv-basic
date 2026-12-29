@@ -1487,15 +1487,21 @@ fn thread_named(cx: &Ctx, ans: &mut Answer, h: u64) -> Result<(Tid, u64), Status
     }
 }
 
-/// SUSPENDED raised or lowered on the thread's object, in one take of its lock, its observers' wakes made after (the full path's `ipc::thread_set_suspended`).
+/// SUSPENDED and STOPPED_AT_USER raised or lowered on the thread's object, in one take of its lock, its observers' wakes made after (the full path's
+/// `ipc::thread_set_stop`).
 #[inline(never)]
-fn set_suspended_hot(cx: &Ctx, ans: &mut Answer, obj: kcore::object::ObjId, on: bool) {
+fn set_stop_hot(
+    cx: &Ctx,
+    ans: &mut Answer,
+    obj: kcore::object::ObjId,
+    words: kcore::suspend::Words,
+) {
     // (made inside the target's `THREAD` hold: nothing that needs the full path may be in the answer, which a signal change adds none of)
     debug_assert!(!ans.needs_full_after(), "a full-path answer under THREAD");
     {
         let _pin = klock::kdomain::pin();
         let mut v = View::new(cx.shared, cx.timers, ans);
-        hot::thread_set_suspended(&mut v, obj, on);
+        hot::thread_set_stop(&mut v, obj, words);
     }
     deliver(cx, ans, false);
 }
@@ -1519,9 +1525,17 @@ fn thread_suspend_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
         Ok(t) => t,
         Err(e) => return Out::Done(fail(e)),
     };
-    let r = ksys::part_suspend(&thread::KERNEL_PARTS, tid, pid, &mut |obj, on| {
-        set_suspended_hot(cx, ans, obj, on)
-    });
+    let at_user = match ksys::suspend_flags(a[1]) {
+        Ok(f) => f,
+        Err(e) => return Out::Done(fail(e)),
+    };
+    let r = ksys::part_suspend(
+        &thread::KERNEL_PARTS,
+        tid,
+        pid,
+        at_user,
+        &mut |obj, words| set_stop_hot(cx, ans, obj, words),
+    );
     match r {
         Err(e) => Out::Done(fail(e)),
         Ok(parked) => {
@@ -1529,8 +1543,8 @@ fn thread_suspend_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
             if let Some(sp) = super::proc_space(pid) {
                 crate::smp::raise_attention(sp.attention(), pid, true, || ());
             }
-            if !parked {
-                // (OLF4: the target raises SUSPENDED itself at its stop point; one blocked in a call is woken to reach it)
+            if !parked && !at_user {
+                // (OLF4: the target raises SUSPENDED itself at its stop point; one blocked in a call is woken to reach it. SGN1: not for `AT_USER`)
                 super::wake::wake_id(tid);
             }
             Out::Done(Ok((None, None)))
@@ -1546,9 +1560,17 @@ fn thread_resume_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
         Ok(t) => t,
         Err(e) => return Out::Done(fail(e)),
     };
-    let r = ksys::part_resume(&thread::KERNEL_PARTS, tid, pid, &mut |obj, on| {
-        set_suspended_hot(cx, ans, obj, on)
-    });
+    let at_user = match ksys::suspend_flags(a[1]) {
+        Ok(f) => f,
+        Err(e) => return Out::Done(fail(e)),
+    };
+    let r = ksys::part_resume(
+        &thread::KERNEL_PARTS,
+        tid,
+        pid,
+        at_user,
+        &mut |obj, words| set_stop_hot(cx, ans, obj, words),
+    );
     match r {
         Err(e) => Out::Done(fail(e)),
         Ok(kcore::suspend::Resumed::Still) => Out::Done(Ok((None, None))),

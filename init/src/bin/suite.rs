@@ -24637,6 +24637,14 @@ ex1_handler:                    # a "signal handler": counts a hit, returns to t
     la   t4, EX1_HITS
     amoadd.w zero, t5, (t4)
     jr   t6
+    .globl ex1_touch
+    .balign 4
+ex1_touch:                      # loads one byte of a pager's page (the fault the pager finishes) and ends with it as its exit code
+    li   t0, 0x7e03000
+    lbu  a0, 0(t0)
+    la   t1, EX1_EXIT
+    ld   t1, 0(t1)
+    jr   t1
     .globl ex1_spin_f1
     .balign 4
 ex1_spin_f1:                    # spins until f1 holds 0x1234567, then ends with exit code 66
@@ -24655,6 +24663,7 @@ extern "C" {
     fn ex1_spin_a1();
     fn ex1_exit_55();
     fn ex1_handler();
+    fn ex1_touch();
     fn ex1_spin_f1();
 }
 
@@ -24766,6 +24775,398 @@ fn thread_suspend_stops_a_thread_and_its_registers_can_be_read_and_written() -> 
         77,
         "its exit code says it saw the value"
     );
+    Ok(())
+}
+
+// ---- SGN1: a stop at the return to user code (`thread_suspend` with AT_USER), and `thread_self` ----
+
+const AT_USER: u64 = rt::abi::suspend_flags::AT_USER;
+const STOP_SIGS: u32 = sig::SUSPENDED | sig::STOPPED_AT_USER;
+
+/// Ask for a stop at user code and end an interruptible wait so that it is reached: the first half of a signal's delivery.
+fn ask_to_stop_at_user(t: u64) -> Outcome {
+    ensure_eq!(
+        st(sys::thread_suspend_flags(t, AT_USER)),
+        Some(S::Ok),
+        "thread_suspend AT_USER"
+    );
+    ensure_eq!(st(sys::thread_interrupt(t)), Some(S::Ok), "interrupt");
+    Ok(())
+}
+
+/// The second half: wait until the thread is stopped at its return, send it to the handler (which comes back to where it was, `t6`), and resume it.
+fn inject_handler(t: u64) -> Outcome {
+    ensure_eq!(
+        sys::object_wait(t, sig::STOPPED_AT_USER, sys::clock_get() + 500).status,
+        0,
+        "it stopped at its return to user code"
+    );
+    let mut g = ex1_read(t)?;
+    g[30] = g[31];
+    g[31] = ex1_handler as *const () as usize as u64;
+    ensure_eq!(ex1_write(t, &g), Some(S::Ok), "point the pc at the handler");
+    ensure_eq!(
+        st(sys::thread_resume_flags(t, AT_USER)),
+        Some(S::Ok),
+        "resume"
+    );
+    Ok(())
+}
+
+/// `intr_worker`'s wait `kind`, blocked: its handle.
+fn blocked_intr_worker(kind: usize) -> Result<u64, Detail> {
+    intr_reset();
+    let t = new_thread(intr_worker, kind)?;
+    while INTR_STARTED.load(Ordering::SeqCst) == 0 {
+        sys::thread_yield();
+    }
+    INTR_GO.store(1, Ordering::SeqCst);
+    started_and_blocked(t)?;
+    Ok(t)
+}
+
+fn a_blocked_thread_runs_an_injected_handler() -> Outcome {
+    EX1_HITS.store(0, Ordering::SeqCst);
+    let mut hits = 0;
+    let (ca, cb) = channel()?;
+    let port = port()?;
+    let ev = event()?;
+    // (the wait, its handle, what it answers, whether the server reads the request first)
+    let cases: [(&str, usize, u64, u32, bool); 5] = [
+        ("futex_wait", 2, 0, INTERRUPTED, false),
+        ("port_wait", 1, port, INTERRUPTED, false),
+        ("object_wait", 0, ev, INTERRUPTED, false),
+        ("channel_call, not read", 3, ca, NOT_DELIVERED, false),
+        ("channel_call, read", 3, ca, INTERRUPTED, true),
+    ];
+    for (what, kind, h, answer, read) in cases {
+        INTR_H.store(h, Ordering::SeqCst);
+        let t = blocked_intr_worker(kind)?;
+        if read {
+            let mut buf = [0u8; 64];
+            let r = sys::channel_read(cb, buf.as_mut_ptr(), 64, core::ptr::null_mut(), 0);
+            ensure_eq!(st(r), Some(S::Ok), "the server reads the request");
+        }
+        ask_to_stop_at_user(t)?;
+        inject_handler(t)?;
+        wait_signal(t, sig::TERMINATED, 1000, what)?;
+        hits += 1;
+        ensure_eq!(
+            EX1_HITS.load(Ordering::SeqCst),
+            hits,
+            "the handler ran once"
+        );
+        ensure_eq!(INTR_R1.load(Ordering::SeqCst), answer, "the call's answer");
+        sys::handle_close(t);
+    }
+    // a page fault: the stop is asked while the thread waits for the pager, the fault finishes, then it stops
+    const TOUCH_MAP: u64 = 0x7e0_0000;
+    let me_p = me()?;
+    let (pager, ch, v) = pager_vmo()?;
+    ensure_eq!(
+        st(sys::process_map(me_p, v, TOUCH_MAP, 0, 4 * 4096, PF_R | MW)),
+        Some(S::Ok),
+        "map the pager's VMO"
+    );
+    let (t, _) = ex1_spawn(ex1_touch, 0)?;
+    let (_, off, len, _) = pager_request(ch)?;
+    ask_to_stop_at_user(t)?;
+    ensure_eq!(
+        st(sys::object_wait(t, STOP_SIGS, sys::clock_get() + 10)),
+        Some(S::TimedOut),
+        "still waiting for its page"
+    );
+    let src = pager_source(off, len);
+    ensure_eq!(
+        st(sys::pager_supply(pager, v, off, len, src, 0)),
+        Some(S::Ok),
+        "supply the page"
+    );
+    sys::handle_close(src);
+    inject_handler(t)?;
+    wait_signal(t, sig::TERMINATED, 1000, "the faulting thread")?;
+    ensure_eq!(EX1_HITS.load(Ordering::SeqCst), hits + 1, "the handler ran");
+    ensure_eq!(sys::thread_exit_code(t).a1, 4, "and the load was done");
+    ensure_eq!(
+        st(sys::process_unmap(me_p, TOUCH_MAP)),
+        Some(S::Ok),
+        "unmap"
+    );
+    for h in [t, v, pager, ch, ca, cb, port, ev] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+fn stopped_at_user_rises_only_at_the_return() -> Outcome {
+    let ev = event()?;
+    INTR_H.store(ev, Ordering::SeqCst);
+    let t = blocked_intr_worker(0)?;
+    ensure_eq!(
+        st(sys::thread_suspend_flags(t, 2)),
+        Some(S::InvalidArgs),
+        "an undefined flag"
+    );
+    ensure_eq!(
+        st(sys::thread_resume_flags(t, AT_USER)),
+        Some(S::BadState),
+        "nothing to resume"
+    );
+    // a plain suspend of a thread in a call: SUSPENDED only, and no register write
+    ensure_eq!(st(sys::thread_suspend(t)), Some(S::Ok), "suspend");
+    wait_signal(t, sig::SUSPENDED, 500, "stopped in its call")?;
+    ensure_eq!(
+        ex1_signals(t) & STOP_SIGS,
+        sig::SUSPENDED,
+        "not at its return"
+    );
+    ensure_eq!(
+        ex1_write(t, &[0; 32]),
+        Some(S::BadState),
+        "no write in a call"
+    );
+    ensure_eq!(st(sys::thread_resume(t)), Some(S::Ok), "resume");
+    // AT_USER: nothing rises while the call lasts
+    ensure_eq!(
+        st(sys::thread_suspend_flags(t, AT_USER)),
+        Some(S::Ok),
+        "suspend AT_USER"
+    );
+    ensure_eq!(
+        st(sys::object_wait(t, STOP_SIGS, sys::clock_get() + 20)),
+        Some(S::TimedOut),
+        "nothing rises while it waits"
+    );
+    ensure_eq!(
+        st(sys::object_signal(ev, 0, 1 << 24)),
+        Some(S::Ok),
+        "end its wait"
+    );
+    wait_signal(t, sig::STOPPED_AT_USER, 500, "stopped at its return")?;
+    ensure_eq!(ex1_signals(t) & STOP_SIGS, STOP_SIGS, "both are up");
+    ensure_eq!(
+        INTR_R1.load(Ordering::SeqCst),
+        u32::MAX,
+        "no user code has run"
+    );
+    let g = ex1_read(t)?;
+    ensure_eq!(ex1_write(t, &g), Some(S::Ok), "a write at the return");
+    ensure_eq!(
+        st(sys::thread_resume_flags(t, AT_USER)),
+        Some(S::Ok),
+        "resume"
+    );
+    wait_signal(t, sig::TERMINATED, 500, "it ends")?;
+    ensure_eq!(INTR_R1.load(Ordering::SeqCst), 0, "the wait's own answer");
+    sys::handle_close(t);
+    // a thread running user code stops at once
+    let (u, _) = ex1_spawn(ex1_spin_a1, 0)?;
+    ex1_pause(2)?;
+    ensure_eq!(
+        st(sys::thread_suspend_flags(u, AT_USER)),
+        Some(S::Ok),
+        "suspend a spinner"
+    );
+    wait_signal(u, sig::STOPPED_AT_USER, 500, "it stops")?;
+    let mut g = ex1_read(u)?;
+    g[31] = ex1_exit_55 as *const () as usize as u64;
+    ensure_eq!(ex1_write(u, &g), Some(S::Ok), "redirect");
+    ensure_eq!(
+        st(sys::thread_resume_flags(u, AT_USER)),
+        Some(S::Ok),
+        "resume"
+    );
+    wait_signal(u, sig::TERMINATED, 500, "it ends")?;
+    ensure_eq!(sys::thread_exit_code(u).a1, 55, "at the new pc");
+    sys::handle_close(u);
+    sys::handle_close(ev);
+    Ok(())
+}
+
+fn job_control_and_a_signal_stop_do_not_undo_each_other() -> Outcome {
+    // stopped in a call by job control, then a signal's stop, then job control resumes: the thread reaches its return and stops there
+    let ev = event()?;
+    INTR_H.store(ev, Ordering::SeqCst);
+    let t = blocked_intr_worker(0)?;
+    ensure_eq!(st(sys::thread_suspend(t)), Some(S::Ok), "job control");
+    wait_signal(t, sig::SUSPENDED, 500, "stopped in its call")?;
+    ensure_eq!(
+        st(sys::thread_suspend_flags(t, AT_USER)),
+        Some(S::Ok),
+        "the signal's stop"
+    );
+    ensure_eq!(
+        st(sys::object_signal(ev, 0, 1 << 24)),
+        Some(S::Ok),
+        "its event"
+    );
+    ensure_eq!(
+        st(sys::object_wait(
+            t,
+            sig::STOPPED_AT_USER,
+            sys::clock_get() + 10
+        )),
+        Some(S::TimedOut),
+        "job control still holds it in the call"
+    );
+    ensure_eq!(
+        st(sys::thread_resume(t)),
+        Some(S::Ok),
+        "job control resumes"
+    );
+    wait_signal(t, sig::STOPPED_AT_USER, 500, "it reached its return")?;
+    ensure_eq!(
+        st(sys::thread_resume(t)),
+        Some(S::BadState),
+        "the plain count is 0"
+    );
+    ensure_eq!(INTR_R1.load(Ordering::SeqCst), u32::MAX, "still stopped");
+    ensure_eq!(
+        st(sys::thread_resume_flags(t, AT_USER)),
+        Some(S::Ok),
+        "the signal is done"
+    );
+    wait_signal(t, sig::TERMINATED, 500, "it ends")?;
+    sys::handle_close(t);
+    // both on a running thread: resuming the signal's leaves job control's
+    let (u, _) = ex1_spawn(ex1_spin_a1, 0)?;
+    ex1_pause(2)?;
+    ensure_eq!(st(sys::thread_suspend(u)), Some(S::Ok), "job control");
+    ensure_eq!(
+        st(sys::thread_suspend_flags(u, AT_USER)),
+        Some(S::Ok),
+        "the signal's stop"
+    );
+    wait_signal(u, sig::STOPPED_AT_USER, 500, "stopped")?;
+    ensure_eq!(
+        st(sys::thread_resume_flags(u, AT_USER)),
+        Some(S::Ok),
+        "the signal is done"
+    );
+    ex1_pause(2)?;
+    ensure_eq!(
+        ex1_signals(u) & STOP_SIGS,
+        STOP_SIGS,
+        "job control holds it"
+    );
+    let mut g = ex1_read(u)?;
+    g[10] = EX1_MAGIC;
+    ensure_eq!(ex1_write(u, &g), Some(S::Ok), "set a1");
+    ensure_eq!(
+        st(sys::thread_resume(u)),
+        Some(S::Ok),
+        "job control resumes"
+    );
+    wait_signal(u, sig::TERMINATED, 500, "it ends")?;
+    ensure_eq!(sys::thread_exit_code(u).a1, 77, "it ran on");
+    sys::handle_close(u);
+    sys::handle_close(ev);
+    Ok(())
+}
+
+fn an_at_user_stop_pending_on_a_sleeper_costs_it_no_cpu() -> Outcome {
+    let ev = event()?;
+    INTR_H.store(ev, Ordering::SeqCst);
+    let t = blocked_intr_worker(0)?;
+    let before = sys::thread_cpu_ns(t).a1;
+    ensure_eq!(
+        st(sys::thread_suspend_flags(t, AT_USER)),
+        Some(S::Ok),
+        "suspend AT_USER"
+    );
+    nap_ticks(30);
+    ensure_eq!(
+        sys::thread_cpu_ns(t).a1,
+        before,
+        "the sleeper did not run for a stop it takes at its return"
+    );
+    ensure_eq!(
+        st(sys::object_signal(ev, 0, 1 << 24)),
+        Some(S::Ok),
+        "end its wait"
+    );
+    wait_signal(t, sig::STOPPED_AT_USER, 500, "it stops")?;
+    ensure_eq!(
+        st(sys::thread_resume_flags(t, AT_USER)),
+        Some(S::Ok),
+        "resume"
+    );
+    wait_signal(t, sig::TERMINATED, 500, "it ends")?;
+    sys::handle_close(t);
+    sys::handle_close(ev);
+    Ok(())
+}
+
+/// What the threads of `a_thread_gets_a_handle_to_itself` got (`thread_self`'s `a1`, 0 before), and the word that lets them end.
+static SELF_H: AtomicU64 = AtomicU64::new(0);
+static SELF_GO: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn self_worker(_: usize) -> ! {
+    let r = sys::thread_self();
+    SELF_H.store(
+        if r.status == 0 { r.a1 as u64 } else { u64::MAX },
+        Ordering::SeqCst,
+    );
+    while SELF_GO.load(Ordering::SeqCst) == 0 {
+        sys::thread_yield();
+    }
+    sys::thread_exit(9)
+}
+
+fn a_thread_gets_a_handle_to_itself() -> Outcome {
+    // this process's first thread has no thread object until it asks
+    let first = ok(sys::thread_self(), "thread_self of the first thread")?.a1 as u64;
+    let again = ok(sys::thread_self(), "and again")?.a1 as u64;
+    ensure!(first != again, "a handle of its own each time");
+    ensure_eq!(ex1_signals(first) & STOP_SIGS, 0, "running");
+    let dup = ok(
+        sys::handle_duplicate(first, Rights::SAME.0),
+        "it may be duplicated",
+    )?
+    .a1 as u64;
+    // one object per thread: a suspend through its own handle shows on its creator's
+    for detached in [false, true] {
+        SELF_H.store(0, Ordering::SeqCst);
+        SELF_GO.store(0, Ordering::SeqCst);
+        let creator = if detached {
+            let rec = rt::SpawnArgs {
+                entry: self_worker as *const () as usize as u64,
+                flags: rt::abi::spawn::CALLER_STACK | rt::abi::spawn::DETACHED,
+                sp: own_stack()?,
+                ..rt::SpawnArgs::default()
+            };
+            ok(sys::thread_spawn(me()?, &rec), "spawn a detached thread")?;
+            0
+        } else {
+            new_thread(self_worker, 0)?
+        };
+        ensure!(
+            ex1_until(500, || SELF_H.load(Ordering::SeqCst) != 0),
+            "the thread asked"
+        );
+        let h = SELF_H.load(Ordering::SeqCst);
+        ensure!(h != u64::MAX, "thread_self succeeded");
+        ensure_eq!(st(sys::thread_suspend(h)), Some(S::Ok), "MANAGE");
+        wait_signal(h, sig::SUSPENDED, 500, "WAIT")?;
+        if creator != 0 {
+            ensure_eq!(
+                ex1_signals(creator) & sig::SUSPENDED,
+                sig::SUSPENDED,
+                "the same object as the creator's handle"
+            );
+        }
+        ensure_eq!(st(sys::thread_resume(h)), Some(S::Ok), "resume");
+        SELF_GO.store(1, Ordering::SeqCst);
+        wait_signal(h, sig::TERMINATED, 500, "it ends")?;
+        ensure_eq!(sys::thread_exit_code(h).a1, 9, "INSPECT");
+        sys::handle_close(h);
+        if creator != 0 {
+            sys::handle_close(creator);
+        }
+    }
+    for h in [first, again, dup] {
+        sys::handle_close(h);
+    }
     Ok(())
 }
 
@@ -79762,6 +80163,26 @@ pub fn app_main() -> i32 {
         (
             "thread_suspend_stops_a_thread_and_its_registers_can_be_read_and_written",
             thread_suspend_stops_a_thread_and_its_registers_can_be_read_and_written,
+        ),
+        (
+            "a_blocked_thread_runs_an_injected_handler",
+            a_blocked_thread_runs_an_injected_handler,
+        ),
+        (
+            "stopped_at_user_rises_only_at_the_return",
+            stopped_at_user_rises_only_at_the_return,
+        ),
+        (
+            "job_control_and_a_signal_stop_do_not_undo_each_other",
+            job_control_and_a_signal_stop_do_not_undo_each_other,
+        ),
+        (
+            "an_at_user_stop_pending_on_a_sleeper_costs_it_no_cpu",
+            an_at_user_stop_pending_on_a_sleeper_costs_it_no_cpu,
+        ),
+        (
+            "a_thread_gets_a_handle_to_itself",
+            a_thread_gets_a_handle_to_itself,
         ),
         (
             "a_stopped_thread_can_be_sent_to_a_handler_and_back",

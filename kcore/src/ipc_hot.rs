@@ -1550,9 +1550,9 @@ pub fn object_signal_peer(
     Ok(object_signal_peer_in(v, table, h, clear, set)?)
 }
 
-/// The thread object's SUSPENDED word raised or lowered, its observers told (`ipc::thread_set_suspended`'s code over the view).
-pub fn thread_set_suspended(v: &mut View<'_, KObj>, obj: ObjId, suspended: bool) {
-    thread_set_suspended_in(v, obj, suspended);
+/// The thread object's SUSPENDED and STOPPED_AT_USER words raised or lowered, its observers told (`ipc::thread_set_stop`'s code over the view).
+pub fn thread_set_stop(v: &mut View<'_, KObj>, obj: ObjId, words: crate::suspend::Words) {
+    thread_set_stop_in(v, obj, words);
 }
 
 /// The process and kernel thread a thread handle that carries `need` names (`ksys::thread_target`'s lookup, over the view's cells and the caller's table).

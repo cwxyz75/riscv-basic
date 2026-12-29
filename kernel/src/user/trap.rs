@@ -2852,6 +2852,7 @@ fn syscall_special(
         nr::PROCESS_CREATE
         | nr::RESOURCE_SWAP
         | nr::PROCESS_SELF
+        | nr::THREAD_SELF
         | nr::PROCESS_MAP
         | nr::PROCESS_UNMAP
         | nr::PROCESS_PROTECT
@@ -3119,6 +3120,7 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         nr::PROCESS_CREATE
         | nr::PROCESS_START
         | nr::PROCESS_SELF
+        | nr::THREAD_SELF
         | nr::PROCESS_CLONE_HANDLES
         | nr::PROCESS_SUSPEND
         | nr::PROCESS_RESUME
@@ -3199,13 +3201,17 @@ fn thread_named_free(cx: &mut super::call::CallCx, h: u64) -> Result<(Tid, u64),
     }
 }
 
-/// SUSPENDED raised or lowered on a thread's object (the target's own `THREAD` held by the caller of this closure's user), the wakes made at the call's end.
+/// SUSPENDED and STOPPED_AT_USER raised or lowered on a thread's object (the target's own `THREAD` held by the caller of this closure's user), the wakes made at the call's end.
 #[inline(never)]
-fn set_suspended_free(cx: &mut super::call::CallCx, obj: kcore::object::ObjId, on: bool) {
+fn set_stop_free(
+    cx: &mut super::call::CallCx,
+    obj: kcore::object::ObjId,
+    words: kcore::suspend::Words,
+) {
     let _pin = klock::kdomain::pin();
     let mut objs = cx.objs();
     let mut v = objs.view();
-    kcore::ipc::hot::thread_set_suspended(&mut v, obj, on);
+    kcore::ipc::hot::thread_set_stop(&mut v, obj, words);
 }
 
 /// `thread_suspend`, `thread_resume` and `thread_interrupt` with no `OBJ0` (ORG4; TTB3): the target's own `THREAD` for the count, the thread object's own lock for
@@ -3221,25 +3227,31 @@ fn thread_call_free(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Repl
                 Err((Status::BadState, None, None))
             }
         }
-        nr::THREAD_SUSPEND => thread_suspend_free(cx, tid, pid),
-        _ => thread_resume_free(cx, tid, pid),
+        nr::THREAD_SUSPEND => thread_suspend_free(cx, tid, pid, a[1]),
+        _ => thread_resume_free(cx, tid, pid, a[1]),
     }
 }
 
 /// `thread_suspend` of `tid` (process `pid`) with no `OBJ0` (a frame of its own: KT13).
 #[inline(never)]
-fn thread_suspend_free(cx: &mut super::call::CallCx, tid: Tid, pid: u64) -> Reply {
-    let parked = ksys::part_suspend(&thread::KERNEL_PARTS, tid, pid, &mut |obj, on| {
-        set_suspended_free(cx, obj, on)
-    })
+fn thread_suspend_free(cx: &mut super::call::CallCx, tid: Tid, pid: u64, flags: u64) -> Reply {
+    let at_user = ksys::suspend_flags(flags).map_err(|e| (e, None, None))?;
+    let parked = ksys::part_suspend(
+        &thread::KERNEL_PARTS,
+        tid,
+        pid,
+        at_user,
+        &mut |obj, words| set_stop_free(cx, obj, words),
+    )
     .map_err(|e| (e, None, None))?;
     // (KSC2: the suspend's marks are made; the word of the thread's process moves, and the harts that run a thread of it are kicked)
     if let Some(sp) = super::proc_space(pid) {
         crate::smp::raise_attention(sp.attention(), pid, true, || ());
     }
-    if !parked {
+    if !parked && !at_user {
         // (OLF4: the target raises SUSPENDED itself at its stop point. One blocked in a call is woken to its wait's head; one that has not blocked yet
-        // sees the flag there, after it prepares, so the wake is not needed for it; one running user code is kicked above)
+        // sees the flag there, after it prepares, so the wake is not needed for it; one running user code is kicked above. SGN1: `AT_USER` wakes
+        // nobody, a sleeper parks when its call ends)
         super::wake::wake_id(tid);
     }
     Ok((None, None))
@@ -3247,10 +3259,15 @@ fn thread_suspend_free(cx: &mut super::call::CallCx, tid: Tid, pid: u64) -> Repl
 
 /// `thread_resume` of `tid` (process `pid`) with no `OBJ0` (a frame of its own: KT13).
 #[inline(never)]
-fn thread_resume_free(cx: &mut super::call::CallCx, tid: Tid, pid: u64) -> Reply {
-    let r = ksys::part_resume(&thread::KERNEL_PARTS, tid, pid, &mut |obj, on| {
-        set_suspended_free(cx, obj, on)
-    })
+fn thread_resume_free(cx: &mut super::call::CallCx, tid: Tid, pid: u64, flags: u64) -> Reply {
+    let at_user = ksys::suspend_flags(flags).map_err(|e| (e, None, None))?;
+    let r = ksys::part_resume(
+        &thread::KERNEL_PARTS,
+        tid,
+        pid,
+        at_user,
+        &mut |obj, words| set_stop_free(cx, obj, words),
+    )
     .map_err(|e| (e, None, None))?;
     if let kcore::suspend::Resumed::Running { wake: true, .. } = r {
         super::wake::wake_id(tid);
