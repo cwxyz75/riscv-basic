@@ -817,6 +817,44 @@ pub fn push_entry_kind(
     Ok(true)
 }
 
+/// Append one hit of a `QUERY` reply to `out`, which may grow to `max` bytes in all: `Ok(false)` if it would not fit ([`encode_hits_into`], one hit at a
+/// time, for a server that builds its reply as it finds them). One reservation: a refusal leaves `out` as it was.
+pub fn push_hit(
+    out: &mut FVec<u8>,
+    max: usize,
+    key: &[u8],
+    id: u64,
+    path: &[u8],
+) -> Result<bool, NoMemory> {
+    let need = 12 + key.len() + path.len();
+    if out.len() + need > max {
+        return Ok(false);
+    }
+    let mut e = Enc::new(out, need)?;
+    put16(&mut e, key);
+    e.u64(id);
+    put16(&mut e, path);
+    e.done()?;
+    Ok(true)
+}
+
+/// Append a `QUERY` reply's resume record to `out`, under the same terms as [`push_hit`].
+pub fn push_resume(
+    out: &mut FVec<u8>,
+    max: usize,
+    (key, id): Resume<'_>,
+) -> Result<bool, NoMemory> {
+    let need = 10 + key.len();
+    if out.len() + need > max {
+        return Ok(false);
+    }
+    let mut e = Enc::new(out, need)?;
+    put16(&mut e, key);
+    e.u64(id);
+    e.done()?;
+    Ok(true)
+}
+
 /// The entries of a `ReadDir` reply, checked whole (every kind, length and name) and then read one at a time: the names borrow the reply.
 #[derive(Clone, Debug)]
 pub struct Entries<'a> {

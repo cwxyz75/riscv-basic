@@ -9,6 +9,12 @@ use memfs::{AttrType, Limits};
 use std::cell::Cell;
 use std::rc::Rc;
 
+/// `check_fs`'s problems, as plain strings.
+fn check_fs<D: fsfmt::Device>(f: &mut doofs::Fs<D>) -> Vec<String> {
+    let found = doofs::fsck::check_fs(f).expect("memory for the check");
+    found.iter().map(|p| p.to_string()).collect()
+}
+
 struct Counting {
     dev: MemDevice,
     reads: Rc<Cell<u64>>,
@@ -32,7 +38,7 @@ impl Device for Counting {
 
 fn counter<D: Device>(f: &mut Fs<D>) -> u32 {
     let v = f.vol.tree.get(&mut f.vol.pool, &[13]).unwrap().unwrap();
-    u32::from_be_bytes(v.try_into().unwrap())
+    u32::from_be_bytes(v[..].try_into().unwrap())
 }
 
 fn number<D: Device>(f: &mut Fs<D>, name: &[u8]) -> u32 {
@@ -84,5 +90,5 @@ fn index_numbers_come_from_the_counter_record() {
     assert_eq!(counter(&mut f), 24);
     f.make_index(b"i21", AttrType::Text).unwrap();
     assert_eq!(number(&mut f, b"i21"), 24);
-    assert_eq!(doofs::fsck::check_fs(&mut f), Vec::<String>::new());
+    assert_eq!(check_fs(&mut f), Vec::<String>::new());
 }

@@ -17,20 +17,21 @@
 //!
 //! Every operation is a transaction: if it fails part way (the device is full or broken) the tree root, the pool and the
 //! counters go back to where they were, so a later commit never records half an operation.
+//!
+//! Memory (FA7): every allocation can be refused, and a refusal is `Fs(Error::NoMemory)` with the volume as it was. Undoing a transaction and
+//! letting go of a node allocate nothing. The walks of a range (`truncate`, the reaping of a node, listings, queries, an index's back-fill)
+//! hold the nodes of one path and no more.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
-extern crate alloc;
-
-use alloc::collections::BTreeMap;
-use alloc::vec::Vec;
-pub use attrs::{AttrType, Hit, QueryResult, Term};
+pub use attrs::{AttrType, Hit, HitSink, QueryEnd, QueryResult, Term};
+use falloc::{FMap, FVec, NoMemory};
 use fsfmt::node::Ptr;
-use fsfmt::pool::PoolError;
+use fsfmt::pool::{Pool, PoolError};
 use fsfmt::tree::TreeError;
 use fsfmt::volume::{VolError, Volume};
-use fsfmt::{Device, Tree, BLOCK, KEY_EXTENT};
+use fsfmt::{Device, Tree, BLOCK, KEY_EXTENT, MAX_KEY};
 pub use memfs::{Error, Kind, Limits};
 
 pub mod attrs;
@@ -163,12 +164,19 @@ impl From<Error> for FsError {
     }
 }
 
+impl From<NoMemory> for FsError {
+    fn from(_: NoMemory) -> FsError {
+        FsError::Fs(Error::NoMemory)
+    }
+}
+
 impl From<PoolError> for FsError {
     fn from(e: PoolError) -> FsError {
         match e {
             PoolError::NoSpace => FsError::NoSpace,
             PoolError::Dev(_) => FsError::Io,
             PoolError::Node(_) | PoolError::Promise => FsError::Corrupt,
+            PoolError::NoMemory => FsError::Fs(Error::NoMemory),
         }
     }
 }
@@ -188,6 +196,7 @@ impl From<VolError> for FsError {
             VolError::Dev(_) => FsError::Io,
             VolError::Pool(p) => p.into(),
             VolError::Tree(t) => t.into(),
+            VolError::NoMemory => FsError::Fs(Error::NoMemory),
             _ => FsError::Corrupt,
         }
     }
@@ -274,12 +283,12 @@ fn k_inode(id: NodeId) -> [u8; 9] {
     k
 }
 
-fn k_dirent(dir: NodeId, name: &[u8]) -> Vec<u8> {
-    let mut k = Vec::with_capacity(9 + name.len());
-    k.push(K_DIRENT);
-    k.extend_from_slice(&dir.to_be_bytes());
-    k.extend_from_slice(name);
-    k
+fn k_dirent(dir: NodeId, name: &[u8]) -> Result<FVec<u8>, NoMemory> {
+    let mut k = FVec::try_with_capacity(9 + name.len())?;
+    k.try_push(K_DIRENT)?;
+    k.try_extend_from_slice(&dir.to_be_bytes())?;
+    k.try_extend_from_slice(name)?;
+    Ok(k)
 }
 
 fn k_extent(id: NodeId, block: u64) -> [u8; 17] {
@@ -301,15 +310,26 @@ fn sub(a: u64, b: u64) -> R<u64> {
 }
 
 /// The first key after every key that starts with `prefix`.
-fn prefix_end(prefix: &[u8]) -> Vec<u8> {
-    let mut end = prefix.to_vec();
+fn prefix_end(prefix: &[u8]) -> Result<FVec<u8>, NoMemory> {
+    let mut end = FVec::try_from_slice(prefix)?;
     while let Some(last) = end.pop() {
         if last != 0xff {
-            end.push(last + 1);
+            end.try_push(last + 1)?;
             break;
         }
     }
-    end
+    Ok(end)
+}
+
+/// The most blocks a read asks the device for at once.
+const READ_GROUP: usize = 32;
+
+/// The inode of `id` in the tree rooted at `root` (for the walks that hold the root and the pool).
+fn inode_at<D: Device>(pool: &mut Pool<D>, root: Option<Ptr>, id: NodeId) -> R<Inode> {
+    match Tree::get_at(pool, root, &k_inode(id))? {
+        Some(v) => Inode::decode(&v),
+        None => Err(Error::NotFound.into()),
+    }
 }
 
 fn u64_of(v: &[u8]) -> R<u64> {
@@ -323,7 +343,7 @@ pub struct Fs<D: Device> {
     limits: Limits,
     counters: Counters,
     /// Open connections per node (not on disk: a mount starts with none).
-    refs: BTreeMap<NodeId, u32>,
+    refs: FMap<NodeId, u32>,
     now: u64,
     /// Steps of work the queries have done (index entries examined and parent-walk steps), for the tests of the budget.
     #[cfg(any(test, feature = "model"))]
@@ -344,7 +364,7 @@ impl<D: Device> Fs<D> {
             vol,
             limits,
             counters: Counters::default(),
-            refs: BTreeMap::new(),
+            refs: FMap::new(),
             now: 0,
             #[cfg(any(test, feature = "model"))]
             steps: 0,
@@ -380,15 +400,11 @@ impl<D: Device> Fs<D> {
                 })?;
             }
         }
-        let orphans = Tree::range_at(
-            &mut fs.vol.pool,
-            fs.vol.tree.root(),
-            Some(&[K_ORPHAN]),
-            Some(&[K_ORPHAN + 1]),
-        )?;
-        if !orphans.is_empty() {
+        let (lo, hi) = ([K_ORPHAN], [K_ORPHAN + 1]);
+        if fs.first(&lo, &hi)?.is_some() {
             fs.txn_reserve(|fs| {
-                for (k, _) in &orphans {
+                // (reaping a node removes its orphan record, so the first one left is the next)
+                while let Some((k, _)) = fs.first(&lo, &hi)? {
                     let id = u64_of(&k[1..])?;
                     fs.reap(id)?;
                 }
@@ -440,7 +456,7 @@ impl<D: Device> Fs<D> {
 
     // ---------------------------------------------------------------------------------------------------- plumbing
 
-    fn get(&mut self, key: &[u8]) -> R<Option<Vec<u8>>> {
+    fn get(&mut self, key: &[u8]) -> R<Option<FVec<u8>>> {
         Ok(self.vol.tree.get(&mut self.vol.pool, key)?)
     }
 
@@ -454,17 +470,38 @@ impl<D: Device> Fs<D> {
         Ok(())
     }
 
+    /// Delete a key a walk has just found: not finding it again is a damaged volume (and the walk would not end).
+    fn del_found(&mut self, key: &[u8]) -> R<()> {
+        match self.vol.tree.delete(&mut self.vol.pool, key)? {
+            Some(_) => Ok(()),
+            None => Err(FsError::Corrupt),
+        }
+    }
+
+    /// The first entry with `lo <= key < hi`: one step of a walk that changes the tree as it goes.
+    fn first(&mut self, lo: &[u8], hi: &[u8]) -> R<Option<(FVec<u8>, FVec<u8>)>> {
+        let root = self.vol.tree.root();
+        Ok(Tree::first_in(
+            &mut self.vol.pool,
+            root,
+            Some(lo),
+            Some(hi),
+        )?)
+    }
+
     /// Store `bytes` as records `prefix ++ [part]`, `PART` bytes each (the last may be shorter), numbered from `first`. Nothing for no
     /// bytes. A transaction's business: the caller has made room by deleting what was there.
     fn put_parts(&mut self, prefix: &[u8], first: u8, bytes: &[u8]) -> R<()> {
+        let mut k = FVec::try_with_capacity(prefix.len() + 1)?;
+        k.try_extend_from_slice(prefix)?;
         for (i, chunk) in bytes.chunks(PART).enumerate() {
-            let mut k = prefix.to_vec();
-            k.push(
+            k.truncate(prefix.len());
+            k.try_push(
                 u8::try_from(i)
                     .ok()
                     .and_then(|i| first.checked_add(i))
                     .ok_or(FsError::Corrupt)?,
-            );
+            )?;
             self.put(&k, chunk)?;
         }
         Ok(())
@@ -472,12 +509,12 @@ impl<D: Device> Fs<D> {
 
     /// The records `prefix ++ [part]` concatenated, or `None` for no record. Parts are numbered from `first` with no gap and are
     /// `PART` bytes each but the last; anything else is a damaged volume.
-    fn get_parts(&mut self, prefix: &[u8], first: u8) -> R<Option<Vec<u8>>> {
+    fn get_parts(&mut self, prefix: &[u8], first: u8) -> R<Option<FVec<u8>>> {
         let ents = self.part_records(prefix)?;
         if ents.is_empty() {
             return Ok(None);
         }
-        let mut out = Vec::new();
+        let mut out = FVec::new();
         for (i, (k, v)) in ents.iter().enumerate() {
             let want = u8::try_from(i).ok().and_then(|i| first.checked_add(i));
             let whole =
@@ -485,24 +522,24 @@ impl<D: Device> Fs<D> {
             if k.len() != prefix.len() + 1 || want != Some(k[prefix.len()]) || !whole {
                 return Err(FsError::Corrupt);
             }
-            out.extend_from_slice(v);
+            out.try_extend_from_slice(v)?;
         }
         Ok(Some(out))
     }
 
     /// Delete every record `prefix ++ [part]`.
     fn del_parts(&mut self, prefix: &[u8]) -> R<()> {
-        for (k, _) in self.part_records(prefix)? {
-            self.del(&k)?;
+        for (k, _) in &self.part_records(prefix)? {
+            self.del(k)?;
         }
         Ok(())
     }
 
     /// The records whose keys start with `prefix`, in order (a link has at most four parts, an attribute three more).
-    fn part_records(&mut self, prefix: &[u8]) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
+    fn part_records(&mut self, prefix: &[u8]) -> R<fsfmt::tree::Entries> {
         // (a link has four parts at most and an attribute three more: a longer run is a damaged volume, and is not read whole)
         const MOST: usize = 8;
-        let hi = prefix_end(prefix);
+        let hi = prefix_end(prefix)?;
         let root = self.vol.tree.root();
         let ents = Tree::range_limited(&mut self.vol.pool, root, Some(prefix), Some(&hi), MOST)?;
         if ents.len() == MOST {
@@ -527,15 +564,15 @@ impl<D: Device> Fs<D> {
         self.put(&k_inode(id), &n.encode())?;
         if id != ROOT {
             let want = attrs::builtin_keys(n);
-            let had = old.as_ref().map(attrs::builtin_keys).unwrap_or_default();
-            for (idx, key) in &had {
-                if !want.contains(&(*idx, key.clone())) {
-                    self.del(&attrs::k_index(*idx, key, id))?;
+            let had = old.as_ref().and_then(attrs::builtin_keys);
+            for e in had.iter().flatten() {
+                if !want.iter().flatten().any(|w| w == e) {
+                    self.del(&attrs::k_index(e.0, &e.1, id)?)?;
                 }
             }
-            for (idx, key) in &want {
-                if !had.contains(&(*idx, key.clone())) {
-                    self.put(&attrs::k_index(*idx, key, id), b"")?;
+            for e in want.iter().flatten() {
+                if !had.iter().flatten().any(|h| h == e) {
+                    self.put(&attrs::k_index(e.0, &e.1, id)?, b"")?;
                 }
             }
         }
@@ -545,16 +582,16 @@ impl<D: Device> Fs<D> {
     /// Record `id`'s name (and, while it is linked, its entry in the built-in name index).
     fn set_name(&mut self, id: NodeId, name: &[u8]) -> R<()> {
         if let Some(old) = self.get(&k_id(K_NAMEOF, id))? {
-            self.del(&attrs::k_index(attrs::IDX_NAME, &old, id))?;
+            self.del(&attrs::k_index(attrs::IDX_NAME, &old, id)?)?;
         }
         self.put(&k_id(K_NAMEOF, id), name)?;
-        self.put(&attrs::k_index(attrs::IDX_NAME, name, id), b"")
+        self.put(&attrs::k_index(attrs::IDX_NAME, name, id)?, b"")
     }
 
     /// The node is no longer named: its name leaves the index (the record goes when the node does).
     fn unname(&mut self, id: NodeId) -> R<()> {
         if let Some(old) = self.get(&k_id(K_NAMEOF, id))? {
-            self.del(&attrs::k_index(attrs::IDX_NAME, &old, id))?;
+            self.del(&attrs::k_index(attrs::IDX_NAME, &old, id)?)?;
         }
         Ok(())
     }
@@ -656,7 +693,7 @@ impl<D: Device> Fs<D> {
         if self.inode(dir)?.kind != Kind::Dir {
             return Err(Error::NotDirectory.into());
         }
-        match self.get(&k_dirent(dir, name))? {
+        match self.get(&k_dirent(dir, name)?)? {
             Some(v) => u64_of(&v),
             None => Err(Error::NotFound.into()),
         }
@@ -687,18 +724,52 @@ impl<D: Device> Fs<D> {
         Ok(depth)
     }
 
+    /// Visit the entries of `dir` in bytewise name order, strictly after `after`, until `f` says no more. Each name is lent from the node it
+    /// is in: nothing is collected (FA7).
+    pub fn read_dir_visit(
+        &mut self,
+        dir: NodeId,
+        after: Option<&[u8]>,
+        f: &mut dyn FnMut(&[u8], Kind, NodeId) -> bool,
+    ) -> R<()> {
+        if self.inode(dir)?.kind != Kind::Dir {
+            return Err(Error::NotDirectory.into());
+        }
+        let lo = match after {
+            Some(a) => {
+                let mut k = k_dirent(dir, a)?;
+                k.try_push(0)?; // names have no NUL: this is the first key after `a`
+                k
+            }
+            None => k_dirent(dir, b"")?,
+        };
+        let hi = k_dirent(dir.saturating_add(1), b"")?;
+        let root = self.vol.tree.root();
+        Tree::for_each_in::<D, FsError>(
+            &mut self.vol.pool,
+            root,
+            Some(&lo),
+            Some(&hi),
+            &mut |pool, k, v| {
+                let child = u64_of(v)?;
+                let kind = inode_at(pool, root, child)?.kind;
+                Ok(f(&k[9..], kind, child))
+            },
+        )
+    }
+
     /// Entries of `dir` in bytewise name order, strictly after `after`, at most `max` of them.
     pub fn read_dir(
         &mut self,
         dir: NodeId,
         after: Option<&[u8]>,
         max: usize,
-    ) -> R<Vec<(Vec<u8>, Kind)>> {
-        Ok(self
-            .read_dir_ids(dir, after, max)?
-            .into_iter()
-            .map(|(name, kind, _)| (name, kind))
-            .collect())
+    ) -> R<FVec<(FVec<u8>, Kind)>> {
+        let mut out = FVec::new();
+        for (name, kind, _) in self.read_dir_ids(dir, after, max)? {
+            out.try_push((name, kind))?;
+        }
+        Ok(out)
     }
 
     /// [`Fs::read_dir`], each entry with its node (the id `stat` says).
@@ -707,30 +778,22 @@ impl<D: Device> Fs<D> {
         dir: NodeId,
         after: Option<&[u8]>,
         max: usize,
-    ) -> R<Vec<(Vec<u8>, Kind, NodeId)>> {
-        if self.inode(dir)?.kind != Kind::Dir {
-            return Err(Error::NotDirectory.into());
-        }
-        let lo = match after {
-            Some(a) => {
-                let mut k = k_dirent(dir, a);
-                k.push(0); // names have no NUL: this is the first key after `a`
-                k
+    ) -> R<FVec<(FVec<u8>, Kind, NodeId)>> {
+        let mut out = FVec::new();
+        let mut short = Ok(());
+        self.read_dir_visit(dir, after, &mut |name, kind, child| {
+            if out.len() >= max {
+                return false;
             }
-            None => k_dirent(dir, b""),
-        };
-        let hi = k_dirent(dir.saturating_add(1), b"");
-        let root = self.vol.tree.root();
-        let ents = Tree::range_limited(&mut self.vol.pool, root, Some(&lo), Some(&hi), max)?;
-        let mut out = Vec::new();
-        for (k, v) in ents {
-            let child = u64_of(&v)?;
-            out.push((k[9..].to_vec(), self.inode(child)?.kind, child));
-        }
+            short = FVec::try_from_slice(name)
+                .and_then(|n| out.try_push((n, kind, child)).map_err(|_| NoMemory));
+            short.is_ok() && out.len() < max
+        })?;
+        short?;
         Ok(out)
     }
 
-    pub fn read_link(&mut self, id: NodeId) -> R<Vec<u8>> {
+    pub fn read_link(&mut self, id: NodeId) -> R<FVec<u8>> {
         match self.inode(id)?.kind {
             Kind::Symlink => {
                 let n = self.inode(id)?;
@@ -766,7 +829,7 @@ impl<D: Device> Fs<D> {
         if d.kind != Kind::Dir {
             return Err(Error::NotDirectory.into());
         }
-        if self.get(&k_dirent(dir, name))?.is_some() {
+        if self.get(&k_dirent(dir, name)?)?.is_some() {
             return Err(Error::Exists.into());
         }
         if d.readonly {
@@ -801,7 +864,7 @@ impl<D: Device> Fs<D> {
             if let Some(t) = target {
                 fs.put_parts(&k_id(K_SYMLINK, id), 0, t)?;
             }
-            fs.put(&k_dirent(dir, name), &id.to_be_bytes())?;
+            fs.put(&k_dirent(dir, name)?, &id.to_be_bytes())?;
             let mut d = d;
             d.mtime = fs.now;
             d.size += 1;
@@ -873,13 +936,13 @@ impl<D: Device> Fs<D> {
         if d.kind != Kind::Dir {
             return Err(Error::NotDirectory.into());
         }
-        let target = u64_of(&self.get(&k_dirent(dir, name))?.ok_or(Error::NotFound)?)?;
+        let target = u64_of(&self.get(&k_dirent(dir, name)?)?.ok_or(Error::NotFound)?)?;
         let t = self.inode(target)?;
         if t.kind == Kind::Dir && t.size != 0 {
             return Err(Error::NotEmpty.into());
         }
         self.txn_reserve(|fs| {
-            fs.del(&k_dirent(dir, name))?;
+            fs.del(&k_dirent(dir, name)?)?;
             let mut d = d;
             d.mtime = fs.now;
             d.size = sub(d.size, 1)?;
@@ -973,18 +1036,18 @@ impl<D: Device> Fs<D> {
         }
         self.txn(|fs| {
             if let Some(d) = dst {
-                fs.del(&k_dirent(to_dir, to_name))?;
+                fs.del(&k_dirent(to_dir, to_name)?)?;
                 let mut t = fs.inode(to_dir)?;
                 t.size = sub(t.size, 1)?;
                 fs.put_inode(to_dir, &t)?;
                 fs.drop_link(d)?;
             }
-            fs.del(&k_dirent(from_dir, from_name))?;
+            fs.del(&k_dirent(from_dir, from_name)?)?;
             let mut f = fs.inode(from_dir)?;
             f.mtime = fs.now;
             f.size = sub(f.size, 1)?;
             fs.put_inode(from_dir, &f)?;
-            fs.put(&k_dirent(to_dir, to_name), &src.to_be_bytes())?;
+            fs.put(&k_dirent(to_dir, to_name)?, &src.to_be_bytes())?;
             let mut t = fs.inode(to_dir)?;
             t.mtime = fs.now;
             t.size += 1;
@@ -1014,14 +1077,20 @@ impl<D: Device> Fs<D> {
         Err(FsError::Corrupt)
     }
 
-    /// A connection starts holding `id`.
+    /// A connection starts holding `id`. A refusal holds nothing.
     pub fn retain(&mut self, id: NodeId) -> R<()> {
         self.inode(id)?;
-        *self.refs.entry(id).or_insert(0) += 1;
+        match self.refs.get_mut(&id) {
+            Some(n) => *n += 1,
+            None => {
+                self.refs.try_insert(id, 1)?;
+            }
+        }
         Ok(())
     }
 
-    /// A connection lets go; an unlinked node nobody holds is freed.
+    /// A connection lets go; an unlinked node nobody holds is freed. The hold is given up whatever the answer (that allocates nothing); an
+    /// error says the node has **not** been freed, and [`Fs::reap_unheld`] tries again (a mount reaps it too).
     pub fn release(&mut self, id: NodeId) -> R<()> {
         if let Some(n) = self.refs.get_mut(&id) {
             *n -= 1;
@@ -1029,55 +1098,85 @@ impl<D: Device> Fs<D> {
                 self.refs.remove(&id);
             }
         }
-        if self.refs.contains_key(&id) {
+        self.reap_unheld(id)
+    }
+
+    /// Free `id` if it is unlinked and nobody holds it; `Ok` when there is nothing to do.
+    pub fn reap_unheld(&mut self, id: NodeId) -> R<()> {
+        if self.refs.contains_key(&id) || id == ROOT {
             return Ok(());
         }
         match self.inode(id) {
-            Ok(n) if n.links == 0 && id != ROOT => self.txn_reserve(|fs| fs.reap(id)),
-            _ => Ok(()),
+            Ok(n) if n.links == 0 => self.txn_reserve(|fs| fs.reap(id)),
+            Ok(_) | Err(FsError::Fs(Error::NotFound)) => Ok(()),
+            Err(e) => Err(e),
         }
     }
 
     // ------------------------------------------------------------------------------------------------------ content
 
     /// Up to `len` bytes of a file at `offset` (fewer at the end; empty past it).
-    pub fn read(&mut self, id: NodeId, offset: u64, len: usize) -> R<Vec<u8>> {
+    pub fn read(&mut self, id: NodeId, offset: u64, len: usize) -> R<FVec<u8>> {
+        let size = self.file_for_read(id)?;
+        let start = offset.min(size);
+        let end = start.saturating_add(len as u64).min(size);
+        let mut out = FVec::new();
+        out.try_resize((end - start) as usize, 0)?;
+        self.read_into(id, offset, &mut out)?;
+        Ok(out)
+    }
+
+    /// The size of a node whose bytes can be read.
+    fn file_for_read(&mut self, id: NodeId) -> R<u64> {
         let n = self.inode(id)?;
         match n.kind {
-            Kind::File => {}
-            Kind::Dir => return Err(Error::IsDirectory.into()),
-            Kind::Image => return Err(Error::ReadOnly.into()),
-            Kind::Symlink | Kind::Socket => return Err(Error::Invalid.into()),
+            Kind::File => Ok(n.size),
+            Kind::Dir => Err(Error::IsDirectory.into()),
+            Kind::Image => Err(Error::ReadOnly.into()),
+            Kind::Symlink | Kind::Socket => Err(Error::Invalid.into()),
         }
-        let start = offset.min(n.size);
-        let end = start.saturating_add(len as u64).min(n.size);
-        // the pointers first, then the data: a device with a cache is told all the blocks at once, and reads them together
-        let (first, past) = (start / BLOCK as u64, end.div_ceil(BLOCK as u64));
-        let mut ptrs = Vec::new();
-        for b in first..past {
-            ptrs.push(match self.get(&k_extent(id, b))? {
-                Some(v) if v.len() == 32 => Some(Ptr::decode(&v)),
-                Some(_) => return Err(FsError::Corrupt),
-                None => None,
-            });
-        }
-        let addrs: Vec<u64> = ptrs.iter().flatten().map(|p| p.addr).collect();
-        self.vol.pool.dev.prefetch(&addrs);
-        let mut out = Vec::with_capacity((end - start) as usize);
-        let mut at = start;
-        for ptr in ptrs {
-            let o = (at % BLOCK as u64) as usize;
-            let take = (BLOCK - o).min((end - at) as usize);
-            match ptr {
-                Some(ptr) => {
-                    let blk = self.vol.pool.read_data(&ptr)?;
-                    out.extend_from_slice(&blk[o..o + take]);
+    }
+
+    /// [`Fs::read`] into the caller's buffer: the bytes of the file from `offset`, as many as fit and there are. Returns how many.
+    pub fn read_into(&mut self, id: NodeId, offset: u64, out: &mut [u8]) -> R<usize> {
+        let size = self.file_for_read(id)?;
+        let start = offset.min(size);
+        let end = start.saturating_add(out.len() as u64).min(size);
+        let (mut at, mut done) = (start, 0usize);
+        while at < end {
+            // the pointers first, then the data: a device with a cache is told the blocks of a group at once, and reads them together
+            let first = at / BLOCK as u64;
+            let n = (end.div_ceil(BLOCK as u64) - first).min(READ_GROUP as u64) as usize;
+            let mut ptrs = [None::<Ptr>; READ_GROUP];
+            let mut addrs = [0u64; READ_GROUP];
+            let mut held = 0;
+            for (i, slot) in ptrs.iter_mut().take(n).enumerate() {
+                *slot = match self.get(&k_extent(id, first + i as u64))? {
+                    Some(v) if v.len() == 32 => Some(Ptr::decode(&v)),
+                    Some(_) => return Err(FsError::Corrupt),
+                    None => None,
+                };
+                if let Some(p) = slot {
+                    addrs[held] = p.addr;
+                    held += 1;
                 }
-                None => out.resize(out.len() + take, 0),
             }
-            at += take as u64;
+            self.vol.pool.dev.prefetch(&addrs[..held]);
+            for ptr in ptrs.iter().take(n) {
+                let o = (at % BLOCK as u64) as usize;
+                let take = (BLOCK - o).min((end - at) as usize);
+                match ptr {
+                    Some(ptr) => {
+                        let blk = self.vol.pool.read_data(ptr)?;
+                        out[done..done + take].copy_from_slice(&blk[o..o + take]);
+                    }
+                    None => out[done..done + take].fill(0),
+                }
+                at += take as u64;
+                done += take;
+            }
         }
-        Ok(out)
+        Ok(done)
     }
 
     /// Ask the device for up to `blocks` blocks of the file from block `from` on, ahead of the read that will want them (SIO3: a
@@ -1088,15 +1187,28 @@ impl<D: Device> Fs<D> {
             k_extent(id, from),
             k_extent(id, from.saturating_add(blocks)),
         );
-        let Ok(ents) = Tree::range_at(&mut self.vol.pool, root, Some(&lo), Some(&hi)) else {
-            return;
-        };
-        let addrs: Vec<u64> = ents
-            .iter()
-            .filter(|(_, v)| v.len() == 32)
-            .map(|(_, v)| Ptr::decode(v).addr)
-            .collect();
-        self.vol.pool.dev.prefetch(&addrs);
+        let mut addrs = [0u64; READ_GROUP];
+        let mut held = 0;
+        let walked = Tree::for_each_in::<D, TreeError>(
+            &mut self.vol.pool,
+            root,
+            Some(&lo),
+            Some(&hi),
+            &mut |pool, _, v| {
+                if v.len() == 32 {
+                    addrs[held] = Ptr::decode(v).addr;
+                    held += 1;
+                    if held == READ_GROUP {
+                        pool.dev.prefetch(&addrs);
+                        held = 0;
+                    }
+                }
+                Ok(true)
+            },
+        );
+        if walked.is_ok() {
+            self.vol.pool.dev.prefetch(&addrs[..held]);
+        }
     }
 
     fn file_for_write(&mut self, id: NodeId) -> R<Inode> {
@@ -1316,22 +1428,20 @@ impl<D: Device> Fs<D> {
         p.encode(&mut v);
         self.put(&k_extent(id, b), &v)?;
         if let Some(old) = old {
-            self.vol.pool.retire(&old);
+            self.vol.pool.retire(&old)?;
         }
         Ok(())
     }
 
     /// Drop every block of `id` from block number `from` on.
     fn truncate_blocks(&mut self, id: NodeId, from: u64) -> R<()> {
-        let root = self.vol.tree.root();
         let (lo, hi) = (k_extent(id, from), k_extent(id.saturating_add(1), 0));
-        let ents = Tree::range_at(&mut self.vol.pool, root, Some(&lo), Some(&hi))?;
-        for (k, v) in ents {
+        while let Some((k, v)) = self.first(&lo, &hi)? {
             if v.len() != 32 {
                 return Err(FsError::Corrupt);
             }
-            self.vol.pool.retire(&Ptr::decode(&v));
-            self.del(&k)?;
+            self.vol.pool.retire(&Ptr::decode(&v))?;
+            self.del_found(&k)?;
         }
         Ok(())
     }

@@ -38,6 +38,11 @@ fn val(r: &mut Rng) -> Vec<u8> {
     (0..n).map(|_| r.next() as u8).collect()
 }
 
+/// A range's entries as the model holds them.
+fn owned(e: fsfmt::tree::Entries) -> Vec<(Vec<u8>, Vec<u8>)> {
+    e.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect()
+}
+
 #[test]
 fn crc32c_check_vector() {
     assert_eq!(crc32c(b"123456789"), 0xE306_9283);
@@ -47,7 +52,7 @@ fn crc32c_check_vector() {
 fn random_walk_matches_a_btreemap_with_snapshots() {
     for seed in 1..=6u64 {
         let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let mut pool = Pool::new(MemDevice::new(20_000), 7, 1);
+        let mut pool = Pool::new(MemDevice::new(20_000), 7, 1).unwrap();
         let mut tree = Tree::new();
         let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
         let mut snaps: Vec<(Snapshot, Model)> = Vec::new();
@@ -56,14 +61,16 @@ fn random_walk_matches_a_btreemap_with_snapshots() {
             match r.below(10) {
                 0..=5 => {
                     let (k, v) = (key(&mut r, space), val(&mut r));
-                    assert_eq!(tree.insert(&mut pool, &k, &v).unwrap(), model.insert(k, v));
+                    let old = tree.insert(&mut pool, &k, &v).unwrap().map(|o| o.to_vec());
+                    assert_eq!(old, model.insert(k, v));
                 }
                 6..=8 => {
                     let k = key(&mut r, space);
-                    assert_eq!(tree.delete(&mut pool, &k).unwrap(), model.remove(&k));
+                    let old = tree.delete(&mut pool, &k).unwrap().map(|o| o.to_vec());
+                    assert_eq!(old, model.remove(&k));
                 }
                 _ => {
-                    let s = tree.commit(&mut pool);
+                    let s = tree.commit(&mut pool).unwrap();
                     snaps.push((s, model.clone()));
                     if snaps.len() > 3 {
                         let (old, _) = snaps.remove(r.below(snaps.len() as u64) as usize);
@@ -76,7 +83,7 @@ fn random_walk_matches_a_btreemap_with_snapshots() {
                 let v = tree.verify(&mut pool).unwrap();
                 assert_eq!(v.entries, model.len());
                 let all = tree.range(&mut pool, None, None).unwrap();
-                assert!(all.iter().map(|(k, v)| (k, v)).eq(model.iter()));
+                assert_eq!(owned(all), model.clone().into_iter().collect::<Vec<_>>());
                 // a random sub-range
                 let (a, b) = (key(&mut r, space), key(&mut r, space));
                 let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
@@ -85,7 +92,7 @@ fn random_walk_matches_a_btreemap_with_snapshots() {
                     .range(lo.clone()..hi.clone())
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
-                assert_eq!(got, want);
+                assert_eq!(owned(got), want);
                 // every retained snapshot still reads exactly what it had
                 for (s, m) in &snaps {
                     let vs = Tree::verify_at(&mut pool, s.root, s.gen).unwrap();
@@ -98,7 +105,7 @@ fn random_walk_matches_a_btreemap_with_snapshots() {
                         );
                     }
                     let got = Tree::range_at(&mut pool, s.root, None, None).unwrap();
-                    assert!(got.iter().map(|(k, v)| (k, v)).eq(m.iter()));
+                    assert_eq!(owned(got), m.clone().into_iter().collect::<Vec<_>>());
                 }
                 for a in &v.reachable {
                     assert!(!pool.free_list().contains(a), "live block {a} was freed");
@@ -106,7 +113,10 @@ fn random_walk_matches_a_btreemap_with_snapshots() {
             }
         }
         for (k, v) in &model {
-            assert_eq!(tree.get(&mut pool, k).unwrap().as_ref(), Some(v));
+            assert_eq!(
+                tree.get(&mut pool, k).unwrap().map(|g| g.to_vec()).as_ref(),
+                Some(v)
+            );
         }
         // drain: delete everything, release everything, and the tree is empty and the space comes back
         for k in model.keys().cloned().collect::<Vec<_>>() {
@@ -129,7 +139,7 @@ fn random_walk_matches_a_btreemap_with_snapshots() {
 
 #[test]
 fn bad_keys_and_values_are_refused() {
-    let mut pool = Pool::new(MemDevice::new(100), 1, 1);
+    let mut pool = Pool::new(MemDevice::new(100), 1, 1).unwrap();
     let mut t = Tree::new();
     assert!(t.insert(&mut pool, b"", b"v").is_err());
     assert!(t.insert(&mut pool, &[1; fsfmt::MAX_KEY + 1], b"v").is_err());
@@ -143,7 +153,7 @@ fn bad_keys_and_values_are_refused() {
 
 #[test]
 fn a_flipped_bit_is_caught_by_the_check_field() {
-    let mut pool = Pool::new(MemDevice::new(1000), 1, 1);
+    let mut pool = Pool::new(MemDevice::new(1000), 1, 1).unwrap();
     let mut t = Tree::new();
     for i in 0..200u32 {
         t.insert(&mut pool, &i.to_be_bytes(), &[7; 200]).unwrap();
@@ -179,14 +189,14 @@ mod split_bound {
     }
 
     fn build(n: u64, klen: usize, vlen: usize, fills: u8) -> (Pool<MemDevice>, Tree) {
-        let mut p = Pool::new(MemDevice::new(400_000), 7, 1);
+        let mut p = Pool::new(MemDevice::new(400_000), 7, 1).unwrap();
         let mut t = Tree::new();
         for sub in 0..=fills {
             for i in 0..n {
                 t.insert(&mut p, &key(i, sub * 10, klen), &vec![1u8; vlen])
                     .unwrap();
             }
-            t.commit(&mut p);
+            t.commit(&mut p).unwrap();
         }
         (p, t)
     }

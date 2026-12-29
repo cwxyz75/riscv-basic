@@ -51958,6 +51958,164 @@ fn fsd_cache_is_bounded_by_its_job() -> Outcome {
     rig.finish()
 }
 
+/// FA7: `fsd` in a job that has two chunks of pages beyond what it started with. A client creates files, renames them, sets attributes, lists the directory and keeps
+/// connections open until a reply is `NO_MEMORY`, then unlinks held files and closes them while the limit still holds. `fsd` lives; with the limit lifted a fresh
+/// connection lists exactly the files whose operations were answered Ok, with their attributes; after `fsd` ends the volume has no orphan record (no refused release
+/// was forgotten), and a new `fsd` lists the same.
+fn fsd_out_of_memory_refuses_and_lives() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdoom")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut tmp = fsd_oom_dir(&mut root)?;
+    let (base, _) = job_use(fj, R::Pages)?;
+    let mut limits = OPEN_LIMITS;
+    limits[2] = base + 2 * rt::heap::CHUNK_PAGES as u64;
+    // (only pages: a limit of kernel bytes, derived or not, would refuse a connection's channel with QUOTA before the heap is short)
+    limits[6] = u64::MAX;
+    ok(sys::job_set_limits(fj, &limits), "the job's page limit")?;
+    let no_memory = S::NoMemory.code();
+    // the names that are there, each with whether it has its attribute; and the connections held, with their names
+    let mut files: Vec<(Vec<u8>, bool)> = Vec::new();
+    let mut held: Vec<(Vec<u8>, Fs)> = Vec::new();
+    let mut refusals = 0;
+    for i in 0.. {
+        ensure!(i < 3000, "fsd never ran out of memory");
+        if refusals >= 8 {
+            break;
+        }
+        let mut name = format!("file-{i:04}").into_bytes();
+        match tmp.open(&name, pfl::CREATE, prt::READ | prt::WRITE) {
+            Ok(mut f) => {
+                let mut attr = false;
+                if i % 4 == 0 {
+                    match f.attr_set(0, b"mark", &name) {
+                        Ok(()) => attr = true,
+                        Err(e) => {
+                            ensure_eq!(e.status(), no_memory, "an attribute refused for memory");
+                            refusals += 1;
+                        }
+                    }
+                }
+                if i % 3 == 0 {
+                    let to = format!("moved-{i:04}").into_bytes();
+                    match tmp.rename(&name, &to) {
+                        Ok(()) => name = to,
+                        Err(e) => {
+                            ensure_eq!(e.status(), no_memory, "a move refused for memory");
+                            refusals += 1;
+                        }
+                    }
+                }
+                files.push((name.clone(), attr));
+                held.push((name, f));
+            }
+            Err(e) => {
+                ensure_eq!(e.status(), no_memory, "a create refused for memory");
+                refusals += 1;
+            }
+        }
+        if i % 16 == 0 {
+            if let Err(e) = tmp.read_dir() {
+                ensure_eq!(e.status(), no_memory, "a listing refused for memory");
+                refusals += 1;
+            }
+        }
+    }
+    ensure!(files.len() > 20, "files were made: {}", files.len());
+    // (a held file unlinked and then closed is freed by the close: under the limit, the freeing may be refused and tried again later)
+    let mut unlinked = 0;
+    for (n, (name, f)) in held.into_iter().enumerate() {
+        if n % 2 == 0 {
+            match tmp.unlink(&name) {
+                Ok(()) => {
+                    files.retain(|(other, _)| *other != name);
+                    unlinked += 1;
+                }
+                Err(e) => ensure_eq!(e.status(), no_memory, "an unlink refused for memory"),
+            }
+        }
+        f.close();
+    }
+    ensure!(
+        sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 1).status != 0,
+        "fsd did not end"
+    );
+    ok(
+        sys::job_set_limits(fj, &OPEN_LIMITS),
+        "lift the job's limit",
+    )?;
+    fsd_oom_check(&mut root, &files)?;
+    tmp.close();
+    root.close();
+    wait_ended(p, 5000)?;
+    ensure_eq!(sys::process_exit_code(p).a1 as i64, 0, "fsd ends cleanly");
+    rig.fsd_gone(p, fj)?;
+    // the volume as it is on the disk (a mount by `fsfmt` alone reaps nothing)
+    rig.txid += 1;
+    let blk = open_disk(rig.mgr_ch, rig.txid, 1)?;
+    {
+        let dev = rt::blk::BlkDevice::open(blk).ok_or_else(|| msg_at(line!()))?;
+        let mut vol = fsfmt::mount(dev).map_err(|_| msg_at(line!()))?;
+        // (5: doofs's orphan records, an unlinked node that was still held)
+        let orphans = vol
+            .tree
+            .range(&mut vol.pool, Some(&[5]), Some(&[6]))
+            .map_err(|_| msg_at(line!()))?;
+        ensure_eq!(orphans.len(), 0, "no refused release was left behind");
+    }
+    rig.blk = blk;
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    fsd_oom_check(&mut root, &files)?;
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    println!(
+        "fsd_out_of_memory_refuses_and_lives: {} files left, {unlinked} unlinked under the limit, {refusals} refusals",
+        files.len()
+    );
+    rig.finish()
+}
+
+/// The directory `d` of the volume, made if it is not there.
+fn fsd_oom_dir(root: &mut Fs) -> Result<Fs, Detail> {
+    // (there already in the second look)
+    let _ = root.mkdir(b"d");
+    root.open(b"d", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))
+}
+
+/// A fresh connection lists exactly `files`, each with its attribute or without.
+fn fsd_oom_check(root: &mut Fs, files: &[(Vec<u8>, bool)]) -> Outcome {
+    let mut fresh = root.clone_conn(RW_DIR).map_err(|e| msg_e(e, line!()))?;
+    let mut dir = fsd_oom_dir(&mut fresh)?;
+    let mut listed: Vec<Vec<u8>> = dir
+        .read_dir()
+        .map_err(|e| msg_e(e, line!()))?
+        .iter()
+        .map(|e| e.name.to_vec())
+        .collect();
+    let mut want: Vec<Vec<u8>> = files.iter().map(|f| f.0.clone()).collect();
+    listed.sort();
+    want.sort();
+    ensure_eq!(
+        listed.len(),
+        want.len(),
+        "as many files listed as there are"
+    );
+    ensure!(listed == want, "a file is missing or under another name");
+    for (name, attr) in files {
+        let mut f = dir
+            .open(name, 0, prt::READ)
+            .map_err(|e| msg_e(e, line!()))?;
+        let names = f.attr_list().map_err(|e| msg_e(e, line!()))?;
+        ensure_eq!(names.len(), usize::from(*attr), "the attribute or none");
+        f.close();
+    }
+    dir.close();
+    fresh.close();
+    Ok(())
+}
+
 /// IOL3 (OD410): the files that have a VMO have no count of their own (it was 1024: the 1025th `GetVmo` was QUOTA). 1030 one-block files are each given a
 /// VMO and read through it, all held at once, and read again (the volume is the 6 MiB second disk: 1536 blocks, which the 1100 blocks of data and the metadata fit in).
 fn fsd_maps_more_than_1024_files() -> Outcome {
@@ -79430,6 +79588,10 @@ pub fn app_main() -> i32 {
             fsd_cache_is_bounded_by_its_job,
         ),
         (
+            "fsd_out_of_memory_refuses_and_lives",
+            fsd_out_of_memory_refuses_and_lives,
+        ),
+        (
             "a_full_disk_is_enospc_at_the_write_never_after_it",
             a_full_disk_is_enospc_at_the_write_never_after_it,
         ),
@@ -80666,7 +80828,7 @@ pub fn app_main() -> i32 {
     ];
     // Shard `m` (15) is the tests of what was shard `f` that run after its longest, all but the first 16 s of them (the sockets epic's gate, 2026-12-28: smoke f ran 587 of its 600 s).
     // The list is in `scripts/os_boot_test.py` too.
-    const SHARD_M: [&str; 60] = [
+    const SHARD_M: [&str; 61] = [
         "killed_fence_sleeper_leaves_the_family_list",
         "a_kernel_copy_into_a_range_being_replaced_waits_for_the_replace",
         "a_replacer_runs_at_the_priority_of_the_faulter_that_waits_for_it",
@@ -80713,6 +80875,7 @@ pub fn app_main() -> i32 {
         "a_read_only_open_cannot_write",
         "fsd_cache_stays_within_its_limit",
         "fsd_cache_is_bounded_by_its_job",
+        "fsd_out_of_memory_refuses_and_lives",
         "a_write_larger_than_the_dirty_budget_is_written_whole",
         "a_fast_writer_waits_for_the_disk_and_finishes",
         "two_writers_over_the_limit_both_finish",

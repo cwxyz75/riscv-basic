@@ -1362,7 +1362,7 @@ SHARD_M_TESTS = [
     "a_hangup_ends_the_console_when_the_foreground_has_ended", "sh_reports_no_memory_when_it_cannot_watch_a_pipe",
     "a_net_call_with_no_deadline_waits_for_the_stack", "thousands_of_threads_come_and_go", "a_disk_file_reads_the_same_through_read_and_a_mapping",
     "a_store_during_writeback_is_written_again", "an_unlinked_disk_file_keeps_its_data_for_the_holder_of_its_vmo", "a_read_only_open_cannot_write",
-    "fsd_cache_stays_within_its_limit", "fsd_cache_is_bounded_by_its_job", "a_write_larger_than_the_dirty_budget_is_written_whole",
+    "fsd_cache_stays_within_its_limit", "fsd_cache_is_bounded_by_its_job", "fsd_out_of_memory_refuses_and_lives", "a_write_larger_than_the_dirty_budget_is_written_whole",
     "a_fast_writer_waits_for_the_disk_and_finishes", "two_writers_over_the_limit_both_finish",
     "a_granted_writer_that_is_killed_does_not_hold_up_the_second_writer", "two_writers_asking_together_over_the_limit_both_finish",
     "a_writer_at_its_jobs_limit_copies_a_file_larger_than_the_limit", "a_steady_writer_does_not_starve_another_of_room",

@@ -48,18 +48,15 @@ macro_rules! why {
     }};
 }
 
-extern crate alloc;
-
 /// The exit code of a server that could not take the pager's priority ceiling (OD395).
 const EXIT_NO_CEILING: i32 = 60;
 
-use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::vec::Vec;
+use core::ops::Bound;
 use doofs::bcache::{CachedDevice, Disk, Sink, Suspended, Wait};
 use doofs::cache::{Cache, Cleaned, DirtyList, OpError, PagerError, Pages, PAGE};
-use doofs::grants::{Answer, Grants, RoomDone, RoomError, Step, Why};
-use doofs::{AttrType, Fs, FsError, NodeId, Term, ROOT};
-use falloc::OrAbort;
+use doofs::grants::{Answer, Grants, RoomError, Step, Why};
+use doofs::{AttrType, Fs, FsError, HitSink, NodeId, Term, ROOT};
+use falloc::{try_format, FMap, FSet, FString, FVec, NoMemory, OrAbort};
 use fileserver::Backend as FileBackend;
 use fileserver::Lent;
 use fsfmt::{DevError, Device, BLOCK};
@@ -146,8 +143,8 @@ struct Kernel {
     /// The pager (0 until the first open) and the user end of its request channel.
     pager: u64,
     requests: u64,
-    vmos: alloc::collections::BTreeMap<NodeId, u64>,
-    lenders: alloc::collections::BTreeMap<NodeId, memfs::Lenders<u64>>,
+    vmos: FMap<NodeId, u64>,
+    lenders: FMap<NodeId, memfs::Lenders<u64>>,
 }
 
 /// A kernel call's answer: the result, or the pager error of its status. Nothing is called again: what has to be waited for, the kernel waits for before it answers
@@ -175,13 +172,17 @@ const RANGE: u64 = rt::abi::limits::MAX_PAGER_RANGE_PAGES;
 impl Pages for Kernel {
     fn create(&mut self, node: NodeId, bytes: u64) -> Result<(), PagerError> {
         // (a file VMO, whose pages go dirty only with a grant (STR3, STR4, STR22), with the writer paying (STR5); the call makes the VMO's maker, which is claimed for it)
+        // (the place of its handle first: a VMO made is one `fsd` keeps)
+        self.vmos
+            .reserve(1)
+            .map_err(|_| PagerError(Status::NoMemory.code()))?;
         let r = kcall(sys::pager_create_vmo(
             self.pager,
             node,
             bytes,
             rt::abi::vmo_flags::WRITER_PAYS,
         ))?;
-        self.vmos.insert(node, r.a1 as u64);
+        let _ = self.vmos.insert_reserved(node, r.a1 as u64);
         Ok(())
     }
 
@@ -238,9 +239,8 @@ impl Pages for Kernel {
             let (got, avail) = (r.a1, r.a2);
             for i in 0..got.min(256) {
                 let (first, pages) = (words[2 + 2 * i] / PAGE, words[3 + 2 * i] / PAGE);
-                match list.runs.last_mut() {
-                    Some((f, n)) if *f + *n == first => *n += pages,
-                    _ => list.runs.push((first, pages)),
+                if !list.runs.add(first, pages) {
+                    return Err(PagerError(Status::NoMemory.code()));
                 }
             }
             if avail > got && got > 0 {
@@ -312,17 +312,10 @@ impl Pages for Kernel {
         Ok(n)
     }
 
-    fn read_page(&mut self, node: NodeId, page: u64) -> Result<Vec<u8>, PagerError> {
+    fn read_page(&mut self, node: NodeId, page: u64, buf: &mut [u8]) -> Result<(), PagerError> {
         let vmo = self.vmo(node)?;
-        // (QDEF0: a heap that cannot hold the page refuses with NO_MEMORY, and the pager lives)
-        let mut buf = Vec::new();
-        if buf.try_reserve_exact(PAGE as usize).is_err() {
-            return Err(PagerError(Status::NoMemory.code()));
-        }
-        buf.resize(PAGE as usize, 0);
         // (a page that is dirty or in transit: the kernel keeps it, so this never waits for the pager)
-        kcall(sys::vmo_read(vmo, page * PAGE, buf.as_mut_ptr(), buf.len()))?;
-        Ok(buf)
+        kcall(sys::vmo_read(vmo, page * PAGE, buf.as_mut_ptr(), buf.len())).map(|_| ())
     }
 
     fn grant(&mut self, node: NodeId, page: u64, count: u64) -> Result<u64, PagerError> {
@@ -432,7 +425,8 @@ struct Volume {
     /// A writeback pass is under way: one record is written at each turn of the loop, so that requests are served between runs.
     pass: bool,
     /// The files whose last writeback failed (a full disk, a device error): their pages are dirty and promised, and `sync` of them answers the error. Tried again at the next pass.
-    failing: BTreeSet<NodeId>,
+    /// It has room for every file with a VMO, made with the VMO.
+    failing: FSet<NodeId>,
     /// The first error of the last writeback, for `sync` to answer (0 none).
     last_error: i32,
     /// The tick of the first change not yet committed (`None`: nothing to commit).
@@ -450,10 +444,19 @@ struct Volume {
     /// A leak of promise blocks was said.
     leak_said: bool,
     /// The `MakeRoom` requests that wait (STR10, OD451): the reply is kept under a tag, and given when `doofs::grants` has made room. The reply is parked as a slow read's is: the loop serves others between records.
-    rooms: BTreeMap<u64, (fileserver::Req, u32)>,
+    rooms: FMap<u64, (fileserver::Req, u32)>,
     next_room: u64,
-    /// `MakeRoom` requests finished while another was being served, not yet answered.
-    finished: Vec<RoomDone>,
+    /// The holds on nodes (`Fs::retain`) not yet given back: one for each connection and each file with a VMO.
+    holds: usize,
+    /// Nodes let go whose freeing was refused for memory (FA7): tried again at the next request and at the next turn of the loop. It has room for every
+    /// hold, had when the hold is taken, so that letting go needs none.
+    unfreed: FVec<NodeId>,
+    /// Files an open made and then refused, whose unlink was refused for memory: `(directory, name, node)`, tried again as `unfreed` is. The name's copy
+    /// is made before the file is (`made_name`).
+    unmade: FVec<(NodeId, FVec<u8>, NodeId)>,
+    made_name: FVec<u8>,
+    /// Where a query builds each hit's path (a reply's size, had at startup).
+    query_path: FVec<u8>,
     next_wall_sync: u64,
     /// The memory policy (T322): a pager that registered with `memd` trims its cache when asked.
     memd: Option<Memd>,
@@ -541,6 +544,8 @@ impl Service for Fsd {
         if ext.is_some_and(|e| e.listener) {
             return self.forwarded_open(msg, handles);
         }
+        // (what could not be freed for want of memory is tried again before the request, outside its attempt)
+        self.srv.backend.retry_frees();
         // (the runtime reads at most one handle: more is a protocol violation it has already ended)
         let rq = fileserver::Req { key, rid: rq.rid };
         self.srv.request(rq, msg, handles.first().copied());
@@ -609,6 +614,7 @@ impl Service for Fsd {
     }
 
     fn tick(&mut self) {
+        self.srv.backend.retry_frees();
         self.report_to_memd(false);
         if let Some(t) = self
             .srv
@@ -637,10 +643,7 @@ impl Service for Fsd {
 impl Fsd {
     /// Answer the `MakeRoom` requests that are finished (`doofs::grants` finishes them as the queue is served: after a record, at the end of a pass, by a `sync`).
     fn answer_rooms(&mut self) {
-        let v = &mut self.srv.backend;
-        let mut done = core::mem::take(&mut v.finished);
-        done.extend(v.grants.take_done());
-        for d in done {
+        while let Some(d) = self.srv.backend.grants.next_done() {
             let Some((rq, txid)) = self.srv.backend.rooms.remove(&d.tag) else {
                 continue;
             };
@@ -706,12 +709,70 @@ impl Fsd {
 impl Volume {
     /// Serve `count` pages of `node` for the pager, as a client's request is run (`attempt`).
     fn page_in(&mut self, node: NodeId, page: u64, count: u64, runs: u32) {
-        self.fs.device_mut().begin(runs);
+        self.begin_attempt(runs);
         self.cache
             .serve_run(&mut self.kernel, &mut self.fs, node, page, count);
         if let Some(wait) = self.fs.device_mut().end(runs) {
-            self.suspended
-                .push(self.fs.device_mut(), wait, Work::Page { node, page, count });
+            let parked =
+                self.suspended
+                    .push(self.fs.device_mut(), wait, Work::Page { node, page, count });
+            debug_assert!(parked.is_ok(), "the place was made before the attempt");
+        }
+    }
+
+    /// Start an attempt at a request that has been run `runs` times. The place to park it is had first: with none, it waits for what it misses
+    /// where it stands.
+    fn begin_attempt(&mut self, runs: u32) {
+        let parkable = self.suspended.reserve(self.fs.device_mut()).is_ok();
+        self.fs.device_mut().begin(if parkable {
+            runs
+        } else {
+            fileserver::NEVER_MISS
+        });
+    }
+
+    /// Hold `node` (a connection, a VMO), with the room to list it if its freeing is later refused.
+    fn hold(&mut self, node: NodeId) -> Result<(), FsError> {
+        self.unfreed.try_reserve(self.holds + 1)?;
+        self.fs.retain(node)?;
+        self.holds += 1;
+        Ok(())
+    }
+
+    /// Let a hold go. It allocates nothing of its own; a node that could not be freed for want of memory is listed, and freed later (a mount reaps
+    /// it too).
+    fn let_go(&mut self, node: NodeId) {
+        self.holds = self.holds.saturating_sub(1);
+        if self.fs.release(node) == Err(FsError::Fs(Error::NoMemory)) {
+            // (into the room its hold made)
+            let listed = self.unfreed.try_push(node);
+            debug_assert!(listed.is_ok());
+        }
+    }
+
+    /// Try again what was refused for memory: each at most once, and no more after a refusal.
+    fn retry_frees(&mut self) {
+        let short = Err(FsError::Fs(Error::NoMemory));
+        while let Some(&node) = self.unfreed.last() {
+            if self.fs.reap_unheld(node) == short {
+                return;
+            }
+            self.unfreed.pop();
+            self.changed();
+        }
+        while let Some((dir, name, node)) = self.unmade.last() {
+            let (dir, node) = (*dir, *node);
+            // (only while the name is still the file the open made)
+            let r = match self.fs.lookup(dir, name) {
+                Ok(id) if id == node => self.fs.unlink(dir, name),
+                Ok(_) => Ok(()),
+                Err(e) => Err(e),
+            };
+            if r == short {
+                return;
+            }
+            self.unmade.pop();
+            self.changed();
         }
     }
 
@@ -877,7 +938,7 @@ impl Volume {
                 true
             }
             Step::Failed(node, e) => {
-                self.failing.insert(node);
+                self.note_failing(node);
                 self.last_error = op_status(e);
                 self.changed();
                 true
@@ -887,6 +948,11 @@ impl Volume {
                 false
             }
         }
+    }
+
+    /// `node`'s writeback failed (its room in the list was made with its VMO).
+    fn note_failing(&mut self, node: NodeId) {
+        let _ = self.failing.insert_reserved(node);
     }
 
     /// The pager, made at the first open: its request channel is watched on the port.
@@ -924,10 +990,14 @@ impl Volume {
         }
         self.ensure_pager()?;
         if !self.cache.has(node) {
-            self.fs.retain(node).map_err(|e| fstat(e, 0))?;
+            // (every file with a VMO has its place in the list of failed writebacks)
+            self.failing
+                .fit_for(self.kernel.vmos.len() + 1)
+                .map_err(no_memory)?;
+            self.hold(node).map_err(|e| fstat(e, 0))?;
             // (a refusal by the kernel, the job's objects or kernel bytes, answers as it is: QUOTA or NO_MEMORY)
             if let Err(e) = self.cache.open(&mut self.kernel, node, len) {
-                let _ = self.fs.release(node);
+                self.let_go(node);
                 return Err(e.0);
             }
             let maker = self
@@ -949,7 +1019,7 @@ impl Volume {
                 if let Some(v) = self.kernel.vmos.remove(&node) {
                     sys::handle_close(v);
                 }
-                let _ = self.fs.release(node);
+                self.let_go(node);
                 return Err(b.status);
             }
         }
@@ -978,7 +1048,12 @@ impl Volume {
         let (l, fresh) = match existing {
             Some(l) => (l, false),
             None => {
-                self.kernel.lenders.entry(node).or_default();
+                if !self.kernel.lenders.contains_key(&node) {
+                    self.kernel
+                        .lenders
+                        .try_insert(node, Default::default())
+                        .map_err(no_memory)?;
+                }
                 let v = sys::file_create(maker, u64::from(Self::lender_rights(true, write)), 0);
                 // (the binding is oneshot: armed again now that something was made from the VMO, and quiet while the lender lives)
                 let _ = sys::port_rearm(self.port, NOHOLD_KEY | node);
@@ -1062,7 +1137,7 @@ impl Volume {
         );
         if r.is_err() && self.fs.links(node) != Ok(0) {
             // (the pages are the file's only copy: it stays, and the next pass tries again)
-            self.failing.insert(node);
+            self.note_failing(node);
             self.changed();
             return;
         }
@@ -1080,7 +1155,7 @@ impl Volume {
         if let Some(v) = self.kernel.vmos.remove(&node) {
             sys::handle_close(v);
         }
-        let _ = self.fs.release(node);
+        self.let_go(node);
         self.changed();
     }
 
@@ -1106,11 +1181,16 @@ impl Volume {
     fn take_figures(&mut self) {
         self.stamp();
         let wall = self.wall();
-        for node in self.grants.files() {
+        let mut after = 0;
+        while let Some((stamp, node)) = self.grants.next_file(after) {
+            after = stamp;
             let Some(Ok((size, ns))) = self.cache.figures(&mut self.kernel, node) else {
                 continue;
             };
-            let old = self.fs.size(node).unwrap_or(size);
+            // (with no size to compare with, the file is left as it is: a stale figure, never a cut)
+            let Ok(old) = self.fs.size(node) else {
+                continue;
+            };
             if size > old
                 || (ns != 0
                     && self
@@ -1130,7 +1210,7 @@ impl Volume {
     /// A connection has closed: its hold on the node goes, and its count at the file's lender.
     fn gone(&mut self, c: FConn) {
         self.unlend_node(c.node, c.lent);
-        let _ = self.fs.release(c.node);
+        self.let_go(c.node);
         self.changed();
     }
 
@@ -1227,7 +1307,19 @@ impl Volume {
             Ok(()) => {
                 self.last_error = 0;
                 self.changed();
-                for node in core::mem::take(&mut self.failing) {
+                // (each once: one that fails again is put back behind the place reached)
+                let mut from = None;
+                loop {
+                    let next = self
+                        .failing
+                        .range_from(from.as_ref().map_or(Bound::Unbounded, Bound::Excluded))
+                        .next()
+                        .copied();
+                    let Some(node) = next else {
+                        break;
+                    };
+                    from = Some(node);
+                    self.failing.remove(&node);
                     self.no_holders(node);
                 }
                 0
@@ -1285,6 +1377,7 @@ impl Volume {
     /// Make everything so far durable: the pages written through streams and mappings first, then the commit.
     fn sync_all(&mut self) -> i32 {
         let wb = self.flush();
+        self.retry_frees();
         match self.fs.commit() {
             Ok(()) => {
                 // (the tripwire of the promises: every one is given back or spent; a dropped one keeps its blocks out of reach for good)
@@ -1312,7 +1405,7 @@ impl FileBackend for Volume {
     type Wait = Wait;
 
     fn begin(&mut self, runs: u32) {
-        self.fs.device_mut().begin(runs);
+        self.begin_attempt(runs);
     }
 
     fn end(&mut self, runs: u32) -> Option<Wait> {
@@ -1320,8 +1413,10 @@ impl FileBackend for Volume {
     }
 
     fn park(&mut self, token: fileserver::Token, wait: Wait) {
-        self.suspended
+        let parked = self
+            .suspended
             .push(self.fs.device_mut(), wait, Work::Request(token));
+        debug_assert!(parked.is_ok(), "the place was made before the attempt");
     }
 
     /// After a miss nothing is said and nothing is done twice: the request is run again.
@@ -1351,9 +1446,14 @@ impl FileBackend for Volume {
         Ok(Ext::FILE)
     }
 
-    fn conn_added(&mut self, node: NodeId) {
-        let _ = self.fs.retain(node);
+    fn conn_added(&mut self, node: NodeId) -> Result<(), i32> {
+        self.hold(node).map_err(|e| fstat(e, 0))?;
         self.stamp();
+        Ok(())
+    }
+
+    fn conn_unadded(&mut self, node: NodeId) {
+        self.let_go(node);
     }
 
     fn conn_closed(&mut self, conn: FConn) {
@@ -1378,7 +1478,19 @@ impl FileBackend for Volume {
     }
 
     fn create_file(&mut self, dir: NodeId, name: &[u8]) -> Result<NodeId, i32> {
+        // (what taking the file back would need, before it is made)
+        self.unmade.try_reserve(1).map_err(no_memory)?;
+        self.made_name = FVec::try_from_slice(name).map_err(no_memory)?;
         self.after_writeback(|s| s.fs.create_file(dir, name), name.len())
+    }
+
+    fn uncreate(&mut self, dir: NodeId, name: &[u8], node: NodeId) {
+        if self.unlink(dir, name) == Err(Status::NoMemory.code()) {
+            let name = core::mem::take(&mut self.made_name);
+            // (into the room made at the create)
+            let listed = self.unmade.try_push((dir, name, node));
+            debug_assert!(listed.is_ok());
+        }
     }
 
     fn mkdir(&mut self, dir: NodeId, name: &[u8]) -> Result<(), i32> {
@@ -1432,8 +1544,8 @@ impl FileBackend for Volume {
         )
     }
 
-    fn is_readonly(&mut self, node: NodeId) -> bool {
-        self.fs.is_readonly(node).unwrap_or(true)
+    fn is_readonly(&mut self, node: NodeId) -> Result<bool, i32> {
+        self.fs.is_readonly(node).map_err(|e| fstat(e, 0))
     }
 
     fn read_dir(
@@ -1443,16 +1555,16 @@ impl FileBackend for Volume {
         max: usize,
         visit: &mut dyn FnMut(&[u8], fileserver::Kind, u64) -> bool,
     ) -> Result<(), i32> {
-        let list = self
-            .fs
-            .read_dir_ids(dir, cookie, max)
-            .map_err(|e| fstat(e, 0))?;
-        for (name, k, id) in &list {
-            if !visit(name, kind_of(*k), *id + 1) {
-                break;
-            }
-        }
-        Ok(())
+        let mut left = max;
+        self.fs
+            .read_dir_visit(dir, cookie, &mut |name, k, id| {
+                if left == 0 {
+                    return false;
+                }
+                left -= 1;
+                visit(name, kind_of(k), id + 1)
+            })
+            .map_err(|e| fstat(e, 0))
     }
 
     /// What `STAT` says about `id`: the kind, size, time and the advisory POSIX attributes (USER-VIEW-SPEC section 6). The size and time of a file that has a VMO are the kernel's (what a stream write or
@@ -1461,10 +1573,15 @@ impl FileBackend for Volume {
         let e = |e| fstat(e, 0);
         let kind = self.fs.kind(id).map_err(e)?;
         let (size, mtime) = self.figures_of(id)?;
-        let mut get = |name: &[u8]| self.fs.attr_get(id, name).ok().map(|(_, v)| v);
-        let mode = file::attr_u32(get(file::ATTR_POSIX_MODE).as_deref());
-        let uid = file::attr_u32(get(file::ATTR_POSIX_UID).as_deref());
-        let gid = file::attr_u32(get(file::ATTR_POSIX_GID).as_deref());
+        // (an attribute that could not be read for want of memory is not an attribute the file does not have)
+        let mut get = |name: &[u8]| match self.fs.attr_get(id, name) {
+            Ok((_, v)) => Ok(Some(v)),
+            Err(e @ FsError::Fs(Error::NoMemory)) => Err(fstat(e, 0)),
+            Err(_) => Ok(None),
+        };
+        let mode = file::attr_u32(get(file::ATTR_POSIX_MODE)?.as_deref());
+        let uid = file::attr_u32(get(file::ATTR_POSIX_UID)?.as_deref());
+        let gid = file::attr_u32(get(file::ATTR_POSIX_GID)?.as_deref());
         Ok(file::StatInfo {
             kind: fileserver::kind_byte(kind_of(kind)),
             size,
@@ -1627,6 +1744,8 @@ impl FileBackend for Volume {
         }
         self.stamp();
         let wall = self.wall();
+        // (the place to keep the reply, before the request is queued)
+        self.rooms.reserve(1).map_err(no_memory)?;
         self.next_room += 1;
         let tag = self.next_room;
         let at = (offset != file::room::AT_END).then_some(offset);
@@ -1635,7 +1754,7 @@ impl FileBackend for Volume {
         } else {
             Why::Budget
         };
-        self.grants.make_room(
+        let queued = self.grants.make_room(
             &mut self.kernel,
             &mut self.cache,
             &mut self.fs,
@@ -1645,26 +1764,17 @@ impl FileBackend for Volume {
             (at, length),
             why,
         );
+        if let Err(e) = queued {
+            return room_result(Err(e)).map(fileserver::Room::Now);
+        }
         if self.grants.wants_writeback() && !self.pass {
             self.begin_pass();
         }
         // (answered at once if nothing was waiting or room was there; else the reply is kept)
-        let mut mine = None;
-        let dones = self.grants.take_done();
-        for d in dones {
-            if d.tag == tag {
-                mine = Some(d);
-            } else {
-                self.finished.push(d);
-            }
-        }
-        match mine {
-            Some(d) => match room_result(d.result) {
-                Ok(a) => Ok(fileserver::Room::Now(a)),
-                Err(st) => Err(st),
-            },
+        match self.grants.done_for(tag) {
+            Some(d) => room_result(d.result).map(fileserver::Room::Now),
             None => {
-                self.rooms.insert(tag, (rq, txid));
+                let _ = self.rooms.insert_reserved(tag, (rq, txid));
                 Ok(fileserver::Room::Later)
             }
         }
@@ -1729,16 +1839,9 @@ impl FileBackend for Volume {
         after: &[u8],
         visit: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<(), i32> {
-        let names = self.fs.attr_list(node).map_err(|e| fstat(e, 0))?;
-        for n in names
-            .iter()
-            .filter(|n| after.is_empty() || n.as_slice() > after)
-        {
-            if !visit(n) {
-                break;
-            }
-        }
-        Ok(())
+        self.fs
+            .attr_visit(node, (!after.is_empty()).then_some(after), visit)
+            .map_err(|e| fstat(e, 0))
     }
 
     fn make_index(&mut self, ty: u8, name: &[u8]) -> Result<(), i32> {
@@ -1755,7 +1858,7 @@ impl FileBackend for Volume {
         &mut self,
         node: NodeId,
         q: &file::Query<'_>,
-        emit: &mut dyn FnMut(fileserver::QueryOut<'_>) -> Result<(), i32>,
+        reply: &mut fileserver::QueryReply,
     ) -> Result<(), i32> {
         let term = match q.term {
             file::QueryTerm::Eq(v) => Term::Eq(v),
@@ -1764,26 +1867,40 @@ impl FileBackend for Volume {
         let max = usize::try_from(q.max).unwrap_or(usize::MAX);
         // (a query by size or time sees the files that are dirty as they are now)
         self.take_figures();
-        let r = self
+        struct Into<'a>(&'a mut fileserver::QueryReply);
+        impl HitSink for Into<'_> {
+            fn hit(&mut self, id: u64, key: &[u8], path: &[u8]) -> bool {
+                self.0.hit(key, id, path)
+            }
+        }
+        let end = self
             .fs
-            .query(node, q.index, &term, q.after, max)
+            .query_visit(
+                node,
+                q.index,
+                &term,
+                q.after,
+                max,
+                &mut self.query_path,
+                &mut Into(reply),
+            )
             .map_err(|e| fstat(e, 0))?;
-        let hits: Vec<file::QueryHit> = r
-            .hits
-            .iter()
-            .map(|h| file::QueryHit {
-                key: &h.key,
-                id: h.id,
-                path: &h.path,
-            })
-            .collect();
-        let resume = r.resume.as_ref().map(|(k, id)| (k.as_slice(), *id));
-        emit(fileserver::QueryOut {
-            hits: &hits,
-            resume,
-            more: r.more,
-        })
+        reply.finish(end.resume(), end.more)
     }
+}
+
+/// What the volume has from the start and keeps: the page cache's copy buffers and the buffer a query builds paths in.
+fn startup_room(v: &mut Volume) -> Result<(), NoMemory> {
+    v.cache.reserve_buffers()?;
+    v.query_path.try_resize(file::MAX_IO, 0)
+}
+
+/// Why the volume could not be had, in words.
+fn said(what: &str, e: impl core::fmt::Debug) -> FString {
+    let mut s = FString::new();
+    // (with no memory for it the code alone says it)
+    let _ = try_format!(&mut s, "{what}: {e:?}");
+    s
 }
 
 #[no_mangle]
@@ -1825,12 +1942,12 @@ pub fn app_main() -> i32 {
         why!(3, "nothing to serve on");
     }
     // the mount table's options, as arguments: `ro` and `sub=<dir>`
-    let (mut readonly, mut sub): (bool, Option<alloc::vec::Vec<u8>>) = (false, None);
+    let (mut readonly, mut sub): (bool, Option<&[u8]>) = (false, None);
     for a in env.startup.args.iter().skip(1) {
         if a.as_slice() == b"ro" {
             readonly = true;
         } else if let Some(p) = a.strip_prefix(b"sub=") {
-            sub = Some(p.to_vec());
+            sub = Some(p);
         }
     }
     let Some(dev) = BlkDevice::open_in_loop(blk_ch) else {
@@ -1854,11 +1971,11 @@ pub fn app_main() -> i32 {
     let vol = match fsfmt::mount(dev) {
         Ok(v) => v,
         // not a doofs volume (or damaged beyond the older slots): fail closed
-        Err(e) => why!(5, alloc::format!("mount: {e:?}")),
+        Err(e) => why!(5, said("mount", e)),
     };
     let fs = match Fs::open(vol, limits) {
         Ok(f) => f,
-        Err(e) => why!(6, alloc::format!("open: {e:?}")),
+        Err(e) => why!(6, said("open", e)),
     };
     let p = sys::port_create();
     if p.status != 0 {
@@ -1889,8 +2006,8 @@ pub fn app_main() -> i32 {
         kernel: Kernel {
             pager: 0,
             requests: 0,
-            vmos: BTreeMap::new(),
-            lenders: BTreeMap::new(),
+            vmos: FMap::new(),
+            lenders: FMap::new(),
         },
         // (a tenth of the machine's memory may be dirty or promised for this volume: STR10)
         grants: Grants::new(
@@ -1900,16 +2017,20 @@ pub fn app_main() -> i32 {
                 .unwrap_or(machine.ram_pages / DIRTY_BUDGET_RAM_DIV),
         ),
         pass: false,
-        failing: BTreeSet::new(),
+        failing: FSet::new(),
         last_error: 0,
         dirty_since: None,
         clock,
         wall_offset: 0,
         wall_set: false,
         leak_said: false,
-        rooms: BTreeMap::new(),
+        rooms: FMap::new(),
         next_room: 0,
-        finished: Vec::new(),
+        holds: 0,
+        unfreed: FVec::new(),
+        unmade: FVec::new(),
+        made_name: FVec::new(),
+        query_path: FVec::new(),
         next_wall_sync: 0,
         memd: None,
         base: ROOT,
@@ -1919,6 +2040,7 @@ pub fn app_main() -> i32 {
             pr::ALL
         },
     };
+    startup_room(&mut volume).or_abort("the volume's buffers");
     volume
         .grants
         .set_lazy(env.var(b"LAZY_WRITEBACK") == Some(&b"1"[..]));
@@ -1955,7 +2077,7 @@ pub fn app_main() -> i32 {
         }
     }
     if let Some(path) = sub {
-        let Ok(comps) = rt::paths::components(&path) else {
+        let Ok(comps) = rt::paths::components(path) else {
             return 10;
         };
         let v = &mut server.srv.backend;

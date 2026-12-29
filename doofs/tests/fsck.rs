@@ -1,6 +1,12 @@
-use doofs::{fsck::check_fs, Fs};
+use doofs::Fs;
 use fsfmt::{mkfs, mount, MemDevice};
 use memfs::{AttrType, Limits};
+
+/// `check_fs`'s problems, as plain strings.
+fn check_fs<D: fsfmt::Device>(f: &mut doofs::Fs<D>) -> Vec<String> {
+    let found = doofs::fsck::check_fs(f).expect("memory for the check");
+    found.iter().map(|p| p.to_string()).collect()
+}
 
 fn fresh() -> Fs<MemDevice> {
     let mut d = MemDevice::new(300);
@@ -257,7 +263,7 @@ fn the_index_counter_and_definitions_are_checked() {
 /// key limit, with the byte a query's cursor appends.
 #[test]
 fn the_longest_index_entry_key_fits_the_tree() {
-    let k = doofs::attrs::k_index(u32::MAX, &[0u8; memfs::MAX_INDEX_VALUE], u64::MAX);
+    let k = doofs::attrs::k_index(u32::MAX, &[0u8; memfs::MAX_INDEX_VALUE], u64::MAX).unwrap();
     assert_eq!(k.len(), 1 + 4 + 2 * 255 + 2 + 8);
     assert!(k.len() < fsfmt::MAX_KEY);
 }

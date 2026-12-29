@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 
 use fileserver::{
-    Backend, Conn, Kind, Lent, Outcome, QueryOut, Req, Sent, Server, Token, Transport,
+    Backend, Conn, Kind, Lent, Outcome, QueryReply, Req, Sent, Server, Token, Transport,
 };
 use proto::file::{self, op, rights as pr, status, StatInfo};
 use std::collections::{BTreeMap, BTreeSet};
@@ -363,8 +363,12 @@ impl Backend for MemBackend {
         Ok(())
     }
 
-    fn conn_added(&mut self, node: u32) {
-        let _ = self.fs.retain(node);
+    fn conn_added(&mut self, node: u32) -> Result<(), i32> {
+        self.fs.retain(node).map_err(|e| err_status(e, 0))
+    }
+
+    fn conn_unadded(&mut self, node: u32) {
+        self.fs.release(node);
     }
 
     fn conn_closed(&mut self, conn: Conn<u32, ()>) {
@@ -513,8 +517,8 @@ impl Backend for MemBackend {
         self.fs.take_dead_handle()
     }
 
-    fn is_readonly(&mut self, node: u32) -> bool {
-        self.fs.is_readonly(node).unwrap_or(true)
+    fn is_readonly(&mut self, node: u32) -> Result<bool, i32> {
+        self.fs.is_readonly(node).map_err(|e| err_status(e, 0))
     }
 
     fn read_dir(
@@ -666,12 +670,7 @@ impl Backend for MemBackend {
             .map_err(|e| err_status(e, name.len()))
     }
 
-    fn query(
-        &mut self,
-        node: u32,
-        q: &file::Query<'_>,
-        emit: &mut dyn FnMut(QueryOut<'_>) -> Result<(), i32>,
-    ) -> Result<(), i32> {
+    fn query(&mut self, node: u32, q: &file::Query<'_>, reply: &mut QueryReply) -> Result<(), i32> {
         if self.bare {
             return Err(abi::status::Status::NotSupported.code());
         }
@@ -690,24 +689,19 @@ impl Backend for MemBackend {
                 max,
             )
             .map_err(|e| err_status(e, 0))?;
-        let hits: Vec<file::QueryHit<'_>> = r
-            .hits
-            .iter()
-            .map(|h| file::QueryHit {
-                key: &h.key,
-                id: u64::from(h.id),
-                path: &h.path,
-            })
-            .collect();
+        let mut taken = 0;
+        for h in r.hits.iter() {
+            if !reply.hit(&h.key, u64::from(h.id), &h.path) {
+                break;
+            }
+            taken += 1;
+        }
         let resume = r
             .resume
             .as_ref()
             .map(|(k, id)| (k.as_slice(), u64::from(*id)));
-        emit(QueryOut {
-            hits: &hits,
-            resume,
-            more: r.more,
-        })
+        let whole = taken == r.hits.len();
+        reply.finish(resume.filter(|_| whole), r.more || !whole)
     }
 }
 

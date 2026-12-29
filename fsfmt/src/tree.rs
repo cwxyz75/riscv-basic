@@ -3,10 +3,10 @@
 //! stays readable (none of its blocks is overwritten or reused) until it is released. No block is ever modified in place.
 
 use crate::device::Device;
-use crate::node::{Node, Ptr, CAP};
+use crate::node::{Kids, Leaf, Node, Ptr, CAP};
 use crate::pool::{Pool, PoolError};
 use crate::{MAX_KEY, MAX_VALUE};
-use alloc::vec::Vec;
+use falloc::{FVec, NoMemory};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TreeError {
@@ -25,6 +25,12 @@ impl From<PoolError> for TreeError {
     }
 }
 
+impl From<NoMemory> for TreeError {
+    fn from(_: NoMemory) -> TreeError {
+        TreeError::Pool(PoolError::NoMemory)
+    }
+}
+
 /// A committed root: the tree as it was when generation `gen` closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Snapshot {
@@ -33,21 +39,23 @@ pub struct Snapshot {
 }
 
 /// What `verify` found.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Verified {
     pub entries: usize,
     pub nodes: usize,
     /// Levels above the leaves (0: the root is a leaf).
     pub height: u8,
     /// Every block address the tree reaches, sorted.
-    pub reachable: Vec<u64>,
+    pub reachable: FVec<u64>,
 }
 
 /// A right sibling made by a split, with the bound that routes to it.
 /// Key/value pairs in key order.
-pub type Entries = Vec<(Vec<u8>, Vec<u8>)>;
+pub type Entries = Leaf;
+/// One entry of a tree: its key and its value.
+pub type Entry = (FVec<u8>, FVec<u8>);
 
-type Split = Option<(Vec<u8>, Ptr)>;
+type Split = Option<(FVec<u8>, Ptr)>;
 
 pub struct Tree {
     root: Option<Ptr>,
@@ -57,7 +65,7 @@ pub struct Tree {
 struct Ins {
     left: Ptr,
     split: Split,
-    old: Option<Vec<u8>>,
+    old: Option<FVec<u8>>,
     level: u8,
 }
 
@@ -68,17 +76,17 @@ enum Del {
 }
 
 /// The child of an internal node that covers `key`: the last bound at or below it among the second entry on, else the first.
-fn route(kids: &[(Vec<u8>, Ptr)], key: &[u8]) -> usize {
+fn route(kids: &[(FVec<u8>, Ptr)], key: &[u8]) -> usize {
     kids[1..].partition_point(|(b, _)| b.as_slice() <= key)
 }
 
-/// Where to cut `sizes` so both halves are non-empty and the larger is as small as it can be (so that both fit a block).
-fn cut(sizes: &[usize]) -> usize {
-    let total: usize = sizes.iter().sum();
+/// Where to cut the `n` entries of the given sizes so both halves are non-empty and the larger is as small as it can be (so that both fit a block).
+fn cut(n: usize, size: impl Fn(usize) -> usize) -> usize {
+    let total: usize = (0..n).map(&size).sum();
     let mut acc = 0;
     let (mut best, mut best_max) = (1, usize::MAX);
-    for (i, s) in sizes.iter().enumerate().take(sizes.len() - 1) {
-        acc += s;
+    for i in 0..n - 1 {
+        acc += size(i);
         let m = acc.max(total - acc);
         if m < best_max {
             best_max = m;
@@ -86,6 +94,18 @@ fn cut(sizes: &[usize]) -> usize {
         }
     }
     best
+}
+
+/// The entries of `v` from `at` on, moved out into a vector of their own (a refusal leaves `v` as it was).
+fn split_off<T>(v: &mut FVec<T>, at: usize) -> Result<FVec<T>, NoMemory> {
+    let mut right = FVec::try_with_capacity(v.len() - at)?;
+    while v.len() > at {
+        if let Some(x) = v.pop() {
+            right.try_push(x)?;
+        }
+    }
+    right.reverse();
+    Ok(right)
 }
 
 /// The most a node's block can hold of children (an internal node's entries are at least `2 + PTR_LEN` bytes: the first has no bound, the rest at least one byte). The tree's fan-out for [`meta_blocks`].
@@ -166,14 +186,14 @@ impl Tree {
     }
 
     /// Close the open generation: the tree as it is now is the snapshot, retained until `release`.
-    pub fn commit<D: Device>(&self, pool: &mut Pool<D>) -> Snapshot {
+    pub fn commit<D: Device>(&self, pool: &mut Pool<D>) -> Result<Snapshot, NoMemory> {
         let s = Snapshot {
             root: self.root,
             gen: pool.open_gen,
         };
-        pool.pin(s.gen);
+        pool.pin(s.gen)?;
         pool.open_gen += 1;
-        s
+        Ok(s)
     }
 
     /// Let go of a snapshot; its blocks may be reused by the next `reclaim`.
@@ -198,15 +218,16 @@ impl Tree {
         pool: &mut Pool<D>,
         root: Option<Ptr>,
         key: &[u8],
-    ) -> Result<Option<Vec<u8>>, TreeError> {
+    ) -> Result<Option<FVec<u8>>, TreeError> {
         let mut at = root;
         while let Some(p) = at {
             match pool.read_node(&p)? {
-                Node::Leaf(e) => {
+                Node::Leaf(mut e) => {
                     return Ok(e
                         .binary_search_by(|(k, _)| k.as_slice().cmp(key))
                         .ok()
-                        .map(|i| e[i].1.clone()))
+                        .and_then(|i| e.swap_remove(i))
+                        .map(|(_, v)| v))
                 }
                 Node::Internal { kids, .. } => at = Some(kids[route(&kids, key)].1),
             }
@@ -218,11 +239,77 @@ impl Tree {
         &self,
         pool: &mut Pool<D>,
         key: &[u8],
-    ) -> Result<Option<Vec<u8>>, TreeError> {
+    ) -> Result<Option<FVec<u8>>, TreeError> {
         Self::get_at(pool, self.root, key)
     }
 
-    /// The entries with `lo <= key < hi` (either bound optional), in key order, from the tree rooted at `root`.
+    /// Visit the entries with `lo <= key < hi` (either bound optional) of the tree rooted at `root`, in key order, until `f` answers `Ok(false)` or an
+    /// error. It allocates nothing beyond the nodes it reads, one per level (FA7). `f` is given the pool, to read with. **`f` may change the tree only if
+    /// `root` is a root that no block of is freed meanwhile** (the root a transaction began at: what it retires from there goes to the retired list, and
+    /// is reused only after a commit); otherwise take one entry at a time ([`Tree::first_in`]).
+    pub fn for_each_in<D: Device, E: From<TreeError>>(
+        pool: &mut Pool<D>,
+        root: Option<Ptr>,
+        lo: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        f: &mut impl FnMut(&mut Pool<D>, &[u8], &[u8]) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        if let Some(p) = root {
+            Self::visit_node(pool, &p, lo, hi, f)?;
+        }
+        Ok(())
+    }
+
+    fn visit_node<D: Device, E: From<TreeError>>(
+        pool: &mut Pool<D>,
+        p: &Ptr,
+        lo: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        f: &mut impl FnMut(&mut Pool<D>, &[u8], &[u8]) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        match pool.read_node(p).map_err(TreeError::from)? {
+            Node::Leaf(e) => {
+                for (k, v) in &e {
+                    if lo.is_none_or(|l| k.as_slice() >= l)
+                        && hi.is_none_or(|h| k.as_slice() < h)
+                        && !f(pool, k, v)?
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+            Node::Internal { kids, .. } => {
+                for i in 0..kids.len() {
+                    // keys of child i are below the next bound: skip it when they all fall below `lo`
+                    if let (Some(l), Some((nb, _))) = (lo, kids.get(i + 1)) {
+                        if nb.as_slice() <= l {
+                            continue;
+                        }
+                    }
+                    // and when its own bound is already at or past `hi`
+                    if i > 0 && hi.is_some_and(|h| kids[i].0.as_slice() >= h) {
+                        break;
+                    }
+                    if !Self::visit_node(pool, &kids[i].1, lo, hi, f)? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// The first entry with `lo <= key < hi`, copied out: a step of a walk that changes the tree under it.
+    pub fn first_in<D: Device>(
+        pool: &mut Pool<D>,
+        root: Option<Ptr>,
+        lo: Option<&[u8]>,
+        hi: Option<&[u8]>,
+    ) -> Result<Option<Entry>, TreeError> {
+        Ok(Self::range_limited(pool, root, lo, hi, 1)?.pop())
+    }
+
+    /// The entries with `lo <= key < hi`, collected. For a range the caller knows is short (and for tests and tools).
     pub fn range_at<D: Device>(
         pool: &mut Pool<D>,
         root: Option<Ptr>,
@@ -240,9 +327,12 @@ impl Tree {
         hi: Option<&[u8]>,
         limit: usize,
     ) -> Result<Entries, TreeError> {
-        let mut out = Vec::new();
-        if let Some(p) = root {
-            Self::range_node(pool, &p, lo, hi, limit, &mut out)?;
+        let mut out = Entries::new();
+        if limit > 0 {
+            Self::for_each_in::<D, TreeError>(pool, root, lo, hi, &mut |_, k, v| {
+                out.try_push((FVec::try_from_slice(k)?, FVec::try_from_slice(v)?))?;
+                Ok(out.len() < limit)
+            })?;
         }
         Ok(out)
     }
@@ -256,47 +346,6 @@ impl Tree {
         Self::range_at(pool, self.root, lo, hi)
     }
 
-    fn range_node<D: Device>(
-        pool: &mut Pool<D>,
-        p: &Ptr,
-        lo: Option<&[u8]>,
-        hi: Option<&[u8]>,
-        limit: usize,
-        out: &mut Entries,
-    ) -> Result<(), TreeError> {
-        match pool.read_node(p)? {
-            Node::Leaf(e) => {
-                for (k, v) in e {
-                    if out.len() >= limit {
-                        break;
-                    }
-                    if lo.is_none_or(|l| k.as_slice() >= l) && hi.is_none_or(|h| k.as_slice() < h) {
-                        out.push((k, v));
-                    }
-                }
-            }
-            Node::Internal { kids, .. } => {
-                for i in 0..kids.len() {
-                    if out.len() >= limit {
-                        break;
-                    }
-                    // keys of child i are below the next bound: skip it when they all fall below `lo`
-                    if let (Some(l), Some((nb, _))) = (lo, kids.get(i + 1)) {
-                        if nb.as_slice() <= l {
-                            continue;
-                        }
-                    }
-                    // and when its own bound is already at or past `hi`
-                    if i > 0 && hi.is_some_and(|h| kids[i].0.as_slice() >= h) {
-                        break;
-                    }
-                    Self::range_node(pool, &kids[i].1, lo, hi, limit, out)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     // ------------------------------------------------------------------------------------------------------ inserting
 
     /// Set `key` to `value`; returns the value it replaced.
@@ -305,15 +354,20 @@ impl Tree {
         pool: &mut Pool<D>,
         key: &[u8],
         value: &[u8],
-    ) -> Result<Option<Vec<u8>>, TreeError> {
+    ) -> Result<Option<FVec<u8>>, TreeError> {
         Self::check_kv(key, Some(value))?;
         let r = Self::ins(pool, self.root, key, value)?;
         self.root = Some(match r.split {
             None => r.left,
-            Some((bound, right)) => pool.write_node(&Node::Internal {
-                level: r.level + 1,
-                kids: alloc::vec![(Vec::new(), r.left), (bound, right)],
-            })?,
+            Some((bound, right)) => {
+                let mut kids = Kids::try_with_capacity(2)?;
+                kids.try_push((FVec::new(), r.left))?;
+                kids.try_push((bound, right))?;
+                pool.write_node(&Node::Internal {
+                    level: r.level + 1,
+                    kids,
+                })?
+            }
         });
         Ok(r.old)
     }
@@ -325,7 +379,9 @@ impl Tree {
         value: &[u8],
     ) -> Result<Ins, TreeError> {
         let Some(p) = at else {
-            let left = pool.write_node(&Node::Leaf(alloc::vec![(key.to_vec(), value.to_vec())]))?;
+            let mut e = Leaf::try_with_capacity(1)?;
+            e.try_push((FVec::try_from_slice(key)?, FVec::try_from_slice(value)?))?;
+            let left = pool.write_node(&Node::Leaf(e))?;
             return Ok(Ins {
                 left,
                 split: None,
@@ -336,14 +392,20 @@ impl Tree {
         match pool.read_node(&p)? {
             Node::Leaf(mut e) => {
                 let old = match e.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
-                    Ok(i) => Some(core::mem::replace(&mut e[i].1, value.to_vec())),
+                    Ok(i) => Some(core::mem::replace(
+                        &mut e[i].1,
+                        FVec::try_from_slice(value)?,
+                    )),
                     Err(i) => {
-                        e.insert(i, (key.to_vec(), value.to_vec()));
+                        e.try_insert(
+                            i,
+                            (FVec::try_from_slice(key)?, FVec::try_from_slice(value)?),
+                        )?;
                         None
                     }
                 };
                 let (left, split) = Self::write_leaf(pool, e)?;
-                pool.retire(&p);
+                pool.retire(&p)?;
                 Ok(Ins {
                     left,
                     split,
@@ -356,10 +418,10 @@ impl Tree {
                 let child = Self::ins(pool, Some(kids[i].1), key, value)?;
                 kids[i].1 = child.left;
                 if let Some((bound, right)) = child.split {
-                    kids.insert(i + 1, (bound, right));
+                    kids.try_insert(i + 1, (bound, right))?;
                 }
                 let (left, split) = Self::write_internal(pool, level, kids)?;
-                pool.retire(&p);
+                pool.retire(&p)?;
                 Ok(Ins {
                     left,
                     split,
@@ -371,10 +433,7 @@ impl Tree {
     }
 
     /// Write a leaf, or two if its entries do not fit one block; returns the left pointer and the right with its bound.
-    fn write_leaf<D: Device>(
-        pool: &mut Pool<D>,
-        e: Vec<(Vec<u8>, Vec<u8>)>,
-    ) -> Result<(Ptr, Split), TreeError> {
+    fn write_leaf<D: Device>(pool: &mut Pool<D>, e: Leaf) -> Result<(Ptr, Split), TreeError> {
         let node = Node::Leaf(e);
         if node.size() <= CAP {
             return Ok((pool.write_node(&node)?, None));
@@ -382,10 +441,9 @@ impl Tree {
         let Node::Leaf(mut e) = node else {
             unreachable!()
         };
-        let sizes: Vec<usize> = e.iter().map(|(k, v)| 4 + k.len() + v.len()).collect();
-        let at = cut(&sizes);
-        let right = e.split_off(at);
-        let bound = right[0].0.clone();
+        let at = cut(e.len(), |i| 4 + e[i].0.len() + e[i].1.len());
+        let right = split_off(&mut e, at)?;
+        let bound = right[0].0.try_clone()?;
         let l = pool.write_node(&Node::Leaf(e))?;
         let r = pool.write_node(&Node::Leaf(right))?;
         Ok((l, Some((bound, r))))
@@ -394,7 +452,7 @@ impl Tree {
     fn write_internal<D: Device>(
         pool: &mut Pool<D>,
         level: u8,
-        kids: Vec<(Vec<u8>, Ptr)>,
+        kids: Kids,
     ) -> Result<(Ptr, Split), TreeError> {
         let node = Node::Internal { level, kids };
         if node.size() <= CAP {
@@ -403,10 +461,9 @@ impl Tree {
         let Node::Internal { mut kids, .. } = node else {
             unreachable!()
         };
-        let sizes: Vec<usize> = kids.iter().map(|(k, _)| 34 + k.len()).collect();
-        let at = cut(&sizes);
-        let right = kids.split_off(at);
-        let bound = right[0].0.clone();
+        let at = cut(kids.len(), |i| 34 + kids[i].0.len());
+        let right = split_off(&mut kids, at)?;
+        let bound = right[0].0.try_clone()?;
         let l = pool.write_node(&Node::Internal { level, kids })?;
         let r = pool.write_node(&Node::Internal { level, kids: right })?;
         Ok((l, Some((bound, r))))
@@ -419,7 +476,7 @@ impl Tree {
         &mut self,
         pool: &mut Pool<D>,
         key: &[u8],
-    ) -> Result<Option<Vec<u8>>, TreeError> {
+    ) -> Result<Option<FVec<u8>>, TreeError> {
         Self::check_kv(key, None)?;
         let Some(root) = self.root else {
             return Ok(None);
@@ -434,7 +491,7 @@ impl Tree {
         while let Some(r) = self.root {
             match pool.read_node(&r)? {
                 Node::Internal { kids, .. } if kids.len() == 1 => {
-                    pool.retire(&r);
+                    pool.retire(&r)?;
                     self.root = Some(kids[0].1);
                 }
                 _ => break,
@@ -447,18 +504,18 @@ impl Tree {
         pool: &mut Pool<D>,
         p: &Ptr,
         key: &[u8],
-    ) -> Result<(Del, Option<Vec<u8>>), TreeError> {
+    ) -> Result<(Del, Option<FVec<u8>>), TreeError> {
         match pool.read_node(p)? {
             Node::Leaf(mut e) => {
                 let Ok(i) = e.binary_search_by(|(k, _)| k.as_slice().cmp(key)) else {
                     return Ok((Del::Unchanged, None));
                 };
-                let (_, old) = e.remove(i);
-                pool.retire(p);
+                let old = e.remove(i).map(|(_, v)| v);
+                pool.retire(p)?;
                 if e.is_empty() {
-                    return Ok((Del::Empty, Some(old)));
+                    return Ok((Del::Empty, old));
                 }
-                Ok((Del::Replaced(pool.write_node(&Node::Leaf(e))?), Some(old)))
+                Ok((Del::Replaced(pool.write_node(&Node::Leaf(e))?), old))
             }
             Node::Internal { level, mut kids } => {
                 let i = route(&kids, key);
@@ -473,7 +530,7 @@ impl Tree {
                         Self::merge_small(pool, &mut kids, i)?;
                     }
                 }
-                pool.retire(p);
+                pool.retire(p)?;
                 if kids.is_empty() {
                     return Ok((Del::Empty, old));
                 }
@@ -488,7 +545,7 @@ impl Tree {
     /// If child `i` is small and fits together with a neighbour in one block, merge them (two blocks retired, one written).
     fn merge_small<D: Device>(
         pool: &mut Pool<D>,
-        kids: &mut Vec<(Vec<u8>, Ptr)>,
+        kids: &mut Kids,
         i: usize,
     ) -> Result<(), TreeError> {
         if kids.len() < 2 {
@@ -510,13 +567,13 @@ impl Tree {
         }
         let merged = match (na, nb) {
             (Node::Leaf(mut x), Node::Leaf(y)) => {
-                x.extend(y);
+                x.try_extend(y)?;
                 Node::Leaf(x)
             }
             (Node::Internal { level, kids: mut x }, Node::Internal { kids: mut y, .. }) => {
                 // the right half's first bound becomes the parent's separator for it
-                y[0].0 = kids[b].0.clone();
-                x.extend(y);
+                y[0].0 = kids[b].0.try_clone()?;
+                x.try_extend(y)?;
                 Node::Internal { level, kids: x }
             }
             _ => return Err(TreeError::Structure("siblings of different kinds")),
@@ -527,8 +584,8 @@ impl Tree {
         }
         let p = pool.write_node(&merged)?;
         let (ra, rb) = (kids[a].1, kids[b].1);
-        pool.retire(&ra);
-        pool.retire(&rb);
+        pool.retire(&ra)?;
+        pool.retire(&rb)?;
         kids[a].1 = p;
         kids.remove(b);
         Ok(())
@@ -548,7 +605,7 @@ impl Tree {
             entries: 0,
             nodes: 0,
             height: 0,
-            reachable: Vec::new(),
+            reachable: FVec::new(),
         };
         if let Some(p) = root {
             let top = pool.read_node(&p)?;
@@ -587,7 +644,7 @@ impl Tree {
             return Err(TreeError::Structure("an empty node"));
         }
         v.nodes += 1;
-        v.reachable.push(p.addr);
+        v.reachable.try_push(p.addr)?;
         match node {
             Node::Leaf(e) => {
                 for (k, _) in &e {

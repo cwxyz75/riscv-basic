@@ -62,8 +62,6 @@ A crate or a daemon that links alloc today, with the ticket that converts it. Th
 because it left the closure, FA3; `kshared` is alloc-free). A row comes off in the change that converts its crate.
 
 - crate `proto` — FA8 (`proto::tty`)
-- crate `doofs` — FA7
-- crate `fsfmt` — FA7
 - crate `auth` — FA8 (with its own ROMix)
 - crate `netcore` — FA12
 - daemon `consoled` — FA8
@@ -77,7 +75,6 @@ because it left the closure, FA3; `kshared` is alloc-free). A row comes off in t
 - daemon `clockd` — FA8
 - daemon `rngd` — FA8
 - daemon `blkd` — FA8
-- daemon `fsd` — FA7
 - daemon `netd` — FA13
 - daemon `netdrv` — FA13
 - daemon `dhcpc` — FA13
@@ -96,7 +93,7 @@ the word `or_abort` in its files (comments and strings left out). A daemon's cou
 | devd | 1 |
 | devmgr | 0 |
 | dhcpc | 0 |
-| fsd | 2 |
+| fsd | 3 |
 | init | 2 |
 | launcher | 0 |
 | memd | 0 |

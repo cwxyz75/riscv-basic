@@ -13,7 +13,10 @@ fn main() {
         eprintln!("{path}: {e}");
         std::process::exit(2)
     });
-    let r = check(&mut dev);
+    let r = check(&mut dev).unwrap_or_else(|_| {
+        eprintln!("{path}: out of memory");
+        std::process::exit(2)
+    });
     for s in &r.slots {
         match &s.sb {
             Ok(sb) => println!(
@@ -89,5 +92,6 @@ fn fs_problems(path: &str) -> Result<Vec<String>, String> {
         max_meta: usize::MAX / 2,
     };
     let mut fs = doofs::Fs::open(vol, big).map_err(|e| format!("open: {e:?}"))?;
-    Ok(doofs::fsck::check_fs(&mut fs))
+    let found = doofs::fsck::check_fs(&mut fs).map_err(|_| "out of memory".to_string())?;
+    Ok(found.iter().map(|p| p.to_string()).collect())
 }

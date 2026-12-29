@@ -1,9 +1,15 @@
 //! Regression tests for reviews/2026-11-16-doofs-slice.md: a symlink is made whole or not at all at every fill level, a
 //! damaged volume with a parent cycle neither hangs a walk nor passes fsck, and values read from disk never overflow.
 
-use doofs::{fsck::check_fs, Fs, FsError};
+use doofs::{Fs, FsError};
 use fsfmt::{mkfs, mount, MemDevice};
 use memfs::{Error, Limits};
+
+/// `check_fs`'s problems, as plain strings.
+fn check_fs<D: fsfmt::Device>(f: &mut doofs::Fs<D>) -> Vec<String> {
+    let found = doofs::fsck::check_fs(f).expect("memory for the check");
+    found.iter().map(|p| p.to_string()).collect()
+}
 
 fn limits() -> Limits {
     Limits {

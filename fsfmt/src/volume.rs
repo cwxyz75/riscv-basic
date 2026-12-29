@@ -10,6 +10,7 @@ use crate::node::Ptr;
 use crate::pool::{Pool, PoolError};
 use crate::superblock::{self as sb, SbError, Superblock, LABEL_MAX, MIN_BLOCKS, SLOTS};
 use crate::tree::{Snapshot, Tree, TreeError, Verified};
+use falloc::{FVec, NoMemory};
 
 /// Key type byte of an extent entry: its value is the 32-byte pointer of a data block (the layer above owns the rest of the
 /// key). The volume must know it: the free map is what the tree and the extents do not reach.
@@ -22,24 +23,30 @@ pub fn verify_all<D: Device>(
     gen: u64,
 ) -> Result<Verified, TreeError> {
     let mut v = Tree::verify_at(pool, root, gen)?;
-    for (_, val) in Tree::range_at(pool, root, Some(&[KEY_EXTENT]), Some(&[KEY_EXTENT + 1]))? {
-        if val.len() != 32 {
-            return Err(TreeError::Structure("an extent value is not a pointer"));
-        }
-        let p = Ptr::decode(&val);
-        if p.gen > gen {
-            return Err(TreeError::Structure("a data block born after the snapshot"));
-        }
-        v.reachable.push(p.addr);
-    }
+    let reachable = &mut v.reachable;
+    Tree::for_each_in::<D, TreeError>(
+        pool,
+        root,
+        Some(&[KEY_EXTENT]),
+        Some(&[KEY_EXTENT + 1]),
+        &mut |_, _, val| {
+            if val.len() != 32 {
+                return Err(TreeError::Structure("an extent value is not a pointer"));
+            }
+            let p = Ptr::decode(val);
+            if p.gen > gen {
+                return Err(TreeError::Structure("a data block born after the snapshot"));
+            }
+            reachable.try_push(p.addr)?;
+            Ok(true)
+        },
+    )?;
     v.reachable.sort_unstable();
     if v.reachable.windows(2).any(|w| w[0] == w[1]) {
         return Err(TreeError::Structure("a block is reached twice"));
     }
     Ok(v)
 }
-use alloc::vec::Vec;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VolError {
     Dev(DevError),
@@ -52,6 +59,14 @@ pub enum VolError {
     NoValidSuperblock,
     /// The device is not the size the volume was made for.
     SizeMismatch,
+    /// An allocation was refused (FA7).
+    NoMemory,
+}
+
+impl From<NoMemory> for VolError {
+    fn from(_: NoMemory) -> VolError {
+        VolError::NoMemory
+    }
 }
 
 impl From<DevError> for VolError {
@@ -122,16 +137,16 @@ pub struct SlotReport {
     pub tree: Option<Result<(usize, usize), TreeError>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Report {
-    pub slots: Vec<SlotReport>,
+    pub slots: FVec<SlotReport>,
     /// The slot mount would use.
     pub chosen: Option<u64>,
     /// Blocks of the data region the chosen tree reaches / does not reach.
     pub reachable: u64,
     pub unreachable: u64,
     /// Problems beyond a torn slot (a tree that does not verify, a block outside the data region, mixed uuids...).
-    pub problems: Vec<&'static str>,
+    pub problems: FVec<&'static str>,
 }
 
 fn owner(uuid: &[u8; 16]) -> u64 {
@@ -194,21 +209,21 @@ pub fn probe<D: Device>(dev: &mut D) -> Option<Superblock> {
 }
 
 /// Read all slots, and walk each readable slot's tree. Changes nothing.
-pub fn check<D: Device>(dev: &mut D) -> Report {
+pub fn check<D: Device>(dev: &mut D) -> Result<Report, NoMemory> {
     let blocks = dev.blocks();
     let mut r = Report {
-        slots: Vec::new(),
+        slots: FVec::new(),
         chosen: None,
         reachable: 0,
         unreachable: 0,
-        problems: Vec::new(),
+        problems: FVec::new(),
     };
     if blocks < MIN_BLOCKS {
-        r.problems.push("device too small");
-        return r;
+        r.problems.try_push("device too small")?;
+        return Ok(r);
     }
     let (lo, hi) = sb::data_region(blocks);
-    let mut best: Option<(u64, u64, Vec<u64>)> = None; // (generation, slot, reachable)
+    let mut best: Option<(u64, u64, FVec<u64>)> = None; // (generation, slot, reachable)
     let mut uuid0: Option<[u8; 16]> = None;
     for i in 0..SLOTS {
         let addr = sb::slot_addr(i, blocks);
@@ -220,15 +235,14 @@ pub fn check<D: Device>(dev: &mut D) -> Report {
         let mut tree = None;
         if let Ok(s) = &sbr {
             if s.blocks != blocks {
-                r.problems.push("a slot records another device size");
+                r.problems.try_push("a slot records another device size")?;
             }
             match uuid0 {
                 None => uuid0 = Some(s.uuid),
-                Some(u) if u != s.uuid => r.problems.push("slots of different volumes"),
+                Some(u) if u != s.uuid => r.problems.try_push("slots of different volumes")?,
                 _ => {}
             }
-            let mut pool =
-                Pool::mounted(&mut *dev, owner(&s.uuid), s.generation + 1, hi, Vec::new());
+            let mut pool = Pool::mounted(&mut *dev, owner(&s.uuid), s.generation + 1, hi)?;
             let v = verify_all(&mut pool, s.root, s.generation);
             tree = Some(match &v {
                 Ok(v) => Ok((v.entries, v.nodes)),
@@ -237,18 +251,18 @@ pub fn check<D: Device>(dev: &mut D) -> Report {
             if let Ok(v) = v {
                 if v.reachable.iter().any(|&a| a < lo || a >= hi) {
                     r.problems
-                        .push("a tree reaches a block outside the data region");
+                        .try_push("a tree reaches a block outside the data region")?;
                 } else if best.as_ref().is_none_or(|(g, _, _)| s.generation > *g) {
                     best = Some((s.generation, i, v.reachable));
                 }
             }
         }
-        r.slots.push(SlotReport {
+        r.slots.try_push(SlotReport {
             slot: i,
             addr,
             sb: sbr,
             tree,
-        });
+        })?;
     }
     match best {
         Some((_, slot, reach)) => {
@@ -256,9 +270,9 @@ pub fn check<D: Device>(dev: &mut D) -> Report {
             r.reachable = reach.len() as u64;
             r.unreachable = (hi - lo) - r.reachable;
         }
-        None => r.problems.push("no slot holds a verifying tree"),
+        None => r.problems.try_push("no slot holds a verifying tree")?,
     }
-    r
+    Ok(r)
 }
 
 /// Mount: the newest slot whose tree verifies; the free map is everything that tree does not reach.
@@ -268,16 +282,16 @@ pub fn mount<D: Device>(mut dev: D) -> Result<Volume<D>, VolError> {
         return Err(VolError::TooSmall);
     }
     let (lo, hi) = sb::data_region(blocks);
-    let mut cands: Vec<Superblock> = Vec::new();
+    let mut cands: FVec<Superblock> = FVec::try_with_capacity(SLOTS as usize)?;
     for i in 0..SLOTS {
         let mut b = [0u8; BLOCK];
         if dev.read(sb::slot_addr(i, blocks), &mut b).is_ok() {
             if let Ok(s) = Superblock::decode(&b) {
-                cands.push(s);
+                cands.try_push(s)?;
             }
         }
     }
-    cands.sort_by_key(|s| core::cmp::Reverse(s.generation));
+    cands.sort_unstable_by_key(|s| core::cmp::Reverse(s.generation));
     let Some(newest) = cands.first().cloned() else {
         return Err(VolError::NoValidSuperblock);
     };
@@ -288,26 +302,24 @@ pub fn mount<D: Device>(mut dev: D) -> Result<Volume<D>, VolError> {
         .iter()
         .filter(|s| s.uuid == newest.uuid && s.blocks == blocks)
     {
-        let mut pool = Pool::mounted(dev, owner(&s.uuid), s.generation + 1, hi, Vec::new());
+        let mut pool = Pool::mounted(dev, owner(&s.uuid), s.generation + 1, hi)?;
         let walked = verify_all(&mut pool, s.root, s.generation);
         match walked {
             Ok(v) if v.reachable.iter().all(|&a| a >= lo && a < hi) => {
                 // reachable is sorted: the free map is the gaps
-                let mut free = Vec::new();
                 let mut it = v.reachable.iter().peekable();
-                for a in lo..hi {
-                    if it.peek() == Some(&&a) {
+                pool.set_free((lo..hi).filter(|a| {
+                    let used = it.peek() == Some(&a);
+                    if used {
                         it.next();
-                    } else {
-                        free.push(a);
                     }
-                }
-                pool.set_free(free);
+                    !used
+                }));
                 let last = Snapshot {
                     root: s.root,
                     gen: s.generation,
                 };
-                pool.pin(last.gen);
+                pool.pin(last.gen)?;
                 return Ok(Volume {
                     pool,
                     tree: Tree::from_snapshot(&last),
@@ -318,6 +330,8 @@ pub fn mount<D: Device>(mut dev: D) -> Result<Volume<D>, VolError> {
             }
             // a device that cannot be read is not a damaged volume: do not fall back to an older commit (finding 2)
             Err(TreeError::Pool(PoolError::Dev(e))) => return Err(VolError::Dev(e)),
+            // (nor is a shortage of memory)
+            Err(TreeError::Pool(PoolError::NoMemory)) => return Err(VolError::NoMemory),
             _ => dev = pool.dev,
         }
     }
@@ -351,7 +365,7 @@ impl<D: Device> Volume<D> {
             return Err(VolError::Dev(crate::DevError::Io));
         }
         self.pool.dev.flush()?;
-        let snap = self.tree.commit(&mut self.pool);
+        let snap = self.tree.commit(&mut self.pool)?;
         let blocks = self.pool.dev.blocks();
         let s = Superblock {
             uuid: self.uuid,
