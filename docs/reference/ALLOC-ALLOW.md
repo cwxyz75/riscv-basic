@@ -63,7 +63,6 @@ because it left the closure, FA3; `kshared` is alloc-free). A row comes off in t
 - crate `memfs` — FA6
 - crate `doofs` — FA7
 - crate `fsfmt` — FA7
-- crate `nettcp` — FA11
 - crate `netcore` — FA12
 - daemon `memfsd` — FA6
 - daemon `fsd` — FA7

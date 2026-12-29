@@ -497,6 +497,36 @@ fn both_ends_in_time_wait_with_unread_data_do_not_answer_each_others_acks() {
     }
 }
 
+/// FA11: a connection's untaken `Closed` does not swallow the abort that follows it. A connection in TIME-WAIT with unread data
+/// whose timer fires while there is no room to send keeps its `Closed` waiting; the owner's release then aborts it, and that end
+/// frees it (a `Closed` alone would keep the entry for bytes nobody will read).
+#[test]
+fn a_release_behind_an_untaken_closed_still_frees_the_connection() {
+    for release in [false, true] {
+        let mut n = Net::clean();
+        let (a, b) = connected(&mut n);
+        n.b.core.tcp_write(b, b"unread by a");
+        n.run_until("a has data", |n| n.a.core.tcp_readable(a) == 11);
+        n.run_for(500 * MS);
+        n.a.core.tcp_shutdown_write(a);
+        n.run_for(50 * MS);
+        n.b.core.tcp_shutdown_write(b);
+        n.run_for(50 * MS);
+        assert_eq!(n.a.core.tcp_info(a).map(|i| i.state), Some(State::TimeWait));
+        n.a.core.set_frame_budget(0);
+        n.now += nettcp::conn::TIME_WAIT + SEC;
+        frames(&mut n.a, n.now);
+        if release {
+            n.a.core.tcp_release(a, n.now);
+        } else {
+            n.a.core.tcp_abort(a);
+        }
+        n.a.core.set_frame_budget(usize::MAX);
+        n.run_for(3_600 * SEC);
+        assert_eq!(n.a.core.tcp_conn_count(), 0, "release={release}");
+    }
+}
+
 #[test]
 fn a_time_wait_record_answers_a_retransmitted_fin_and_waits_again() {
     let mut n = Net::clean();
@@ -1692,14 +1722,13 @@ static COUNTING: alloc_count::Counting = alloc_count::Counting;
 
 #[test]
 fn the_out_of_order_ranges_are_inside_the_charge() {
-    // the most a peer can make a receive buffer keep as ranges is charged with the buffer, a map slot each
-    assert!(nettcp::reasm::RANGE_SLOT_BYTES >= netcore::btree_slot_bytes(8));
+    // the most a peer can make a receive buffer keep as ranges is charged with the buffer: the room made for them
     for cap in [4096usize, 16 * 1024, 128 * 1024, 6 << 20] {
         let ring = nettcp::footprint::heap_footprint(cap);
         let all = nettcp::reasm::Reasm::charge_of(cap, 0);
         assert_eq!(
             all - ring,
-            nettcp::reasm::max_ranges(cap) * nettcp::reasm::RANGE_SLOT_BYTES
+            nettcp::reasm::ranges_footprint(nettcp::reasm::max_ranges(cap))
         );
     }
 }

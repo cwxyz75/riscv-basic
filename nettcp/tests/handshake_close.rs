@@ -94,7 +94,7 @@ fn a_rst_to_our_syn_refuses() {
     assert_eq!(a.state(), State::SynSent);
     feed(&mut a, &seg(RST | ACK, 0, 101, 0, b""), 0, &mut lim);
     assert_eq!(a.state(), State::Closed);
-    assert_eq!(a.take_events(), vec![Event::Reset(Reason::Refused)]);
+    assert_eq!(*a.take_events(), [Event::Reset(Reason::Refused)]);
 }
 
 /// RFC 9293 figure 12: the normal close sequence.
