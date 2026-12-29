@@ -108,6 +108,10 @@ jobs:
       - name: Warnings are errors (OD405)
         run: sh scripts/ci_deny_warnings.sh
       - run: cargo fmt --all -- --check
+      # FA0 (OD422): the alloc check with every third-party crate of the daemons' closure verified from its source. The `docs` job runs it without a
+      # registry (there it can only note "not verified"); here `cargo fetch` fills one and a crate that is not verified fails.
+      - name: The alloc check, strict (third-party sources verified)
+        run: make alloc-check-strict
       - name: Clippy on every host crate (the commit hook's `lint-host`)
         run: make lint-host
       # The feature gate builds the host tests and runs none (OD405); the epic gate runs kcore's here (about 2 minutes) and every other

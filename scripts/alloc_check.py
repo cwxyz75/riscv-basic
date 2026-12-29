@@ -14,7 +14,9 @@ This script computes what the `daemons` package links and holds it to `docs/refe
   * `into_box`, `from_box` and `try_to_vec` (falloc's calls whose types are `alloc`'s, which need no import to use) in a daemon or an alloc-free crate;
   * `or_abort` (the named startup helper): each daemon's count is printed, and may not rise above the table's.
 
-    alloc_check.py              check the tree (the commit hook and the feature gate run this)
+    alloc_check.py              check the tree (the commit hook and CI's `docs` job run this; a crate with no source in cargo's registry is only noted)
+    alloc_check.py --strict     the same, but a third-party crate that cannot be verified from its source is a failure (the feature gate: `make
+                                alloc-check-strict`, after `cargo fetch`, in CI's `host` job)
     alloc_check.py --report     also print the closure and every daemon's state
     alloc_check.py --self-test  plant each fault in a temporary tree and check that each fails (`make docs-check` runs this)
 
@@ -23,6 +25,7 @@ This script computes what the `daemons` package links and holds it to `docs/refe
 import contextlib
 import os
 import re
+import shutil
 import sys
 import tempfile
 
@@ -401,12 +404,21 @@ class Workspace:
         return want, third
 
     def third_party(self, names):
-        """Package (name, version) of the lock reachable from these third-party names."""
+        """(Package (name, version) of the lock reachable from these third-party names, the problems: a name the check cannot follow to a `source`,
+        as a `[patch]` to a local path leaves it, would otherwise drop out of the closure unverified)."""
         by_name = {}
         for p in self.lock:
-            if "source" in p:
-                by_name.setdefault(p["name"], []).append(p)
-        out, todo = {}, [p for n in sorted(names) for p in by_name.get(n, [])]
+            by_name.setdefault(p["name"], []).append(p)
+        bad = []
+
+        def find(spec):
+            parts = spec.split()
+            hit = [q for q in by_name.get(parts[0], []) if len(parts) < 2 or q["version"] == parts[1]]
+            if not hit or any("source" not in q and q["name"] not in self.crates for q in hit):
+                bad.append("third-party crate `%s` has no `source` in Cargo.lock (a `[patch]` or path override?): the check cannot verify it" % parts[0])
+            return [q for q in hit if "source" in q]
+
+        out, todo = {}, [p for n in sorted(names) for p in find(n)]
         while todo:
             p = todo.pop()
             k = (p["name"], p["version"])
@@ -414,11 +426,8 @@ class Workspace:
                 continue
             out[k] = p
             for d in p.get("dependencies", []):
-                parts = d.split()
-                for q in by_name.get(parts[0], []):
-                    if len(parts) < 2 or q["version"] == parts[1]:
-                        todo.append(q)
-        return out
+                todo += find(d)
+        return out, sorted(set(bad))
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -617,7 +626,7 @@ def alloc_imports(files, features):
 # ---------------------------------------------------------------------------------------------------------------------------------------------------------
 
 
-def check(root, report=False, registry=None):
+def check(root, report=False, registry=None, strict=False):
     """The problems of the tree at `root` (a list of lines; empty is a pass), and the report lines."""
     errs, rep = [], []
     ws = Workspace(root)
@@ -686,7 +695,8 @@ def check(root, report=False, registry=None):
             errs.append("%s names daemon `%s`, which has no file in daemons/src/bin" % (ALLOW, d))
 
     # 3. the third-party crates
-    pk = ws.third_party(third)
+    pk, bad = ws.third_party(third)
+    errs += bad
     for (name, ver), _ in sorted(pk.items()):
         w = white.get(name)
         if w is None:
@@ -716,7 +726,11 @@ def check(root, report=False, registry=None):
                 % (name, ver, os.path.relpath(hit[0], src), ", ".join(sorted(on.get((name, ver), set()))) or "none")
             )
     if unseen:
-        rep.append("note: no source in cargo's registry (of it, or of a crate that depends on it), so \"no alloc\" is not verified here: %s" % ", ".join("%s %s" % k for k in sorted(unseen)))
+        what = "no source in cargo's registry (of it, or of a crate that depends on it), so \"no alloc\" is not verified here: %s" % ", ".join("%s %s" % k for k in sorted(unseen))
+        if strict:
+            errs.append("%s (--strict: run `cargo fetch --locked` first)" % what)
+        else:
+            rep.append("note: " + what)
     rep[0] = "closure of %s: %d workspace crates, %d third-party packages" % (PACKAGE, len(members), len(pk))
     for name, sigs in sorted(ws.sigs.items()):
         why = white.get(name, ("", ""))[1]
@@ -813,6 +827,9 @@ def build(root, fault=None):
     if fault == "unlisted-tp":
         deps += 'unlisted = "9"\n'
         lock = lock.replace(' "tpleaf",\n', ' "tpleaf",\n "unlisted",\n')
+    if fault in ("no-source", "no-source-below"):
+        name = 'name = "%s"\nversion = "%s"\n' % (("tp", "1.2.3") if fault == "no-source" else ("tpleaf", "0.1.0"))
+        lock = lock.replace(name + 'source = "registry+https://github.com/rust-lang/crates.io-index"\n', name)
     if fault == "tp-version":
         lock = lock.replace('version = "1.2.3"', 'version = "1.2.4"')
     if fault == "alloc-daemon":
@@ -878,11 +895,13 @@ def build(root, fault=None):
 def self_test():
     ok = True
 
-    def run(fault):
+    def run(fault, strict=False, missing=()):
         with tempfile.TemporaryDirectory() as t:
             build(t, fault)
+            for m in missing:
+                shutil.rmtree(os.path.join(t, "registry", m))
             try:
-                return check(t, registry=[os.path.join(t, "registry")])[0]
+                return check(t, registry=[os.path.join(t, "registry")], strict=strict)[0]
             except Refuse as e:
                 return [str(e)]
 
@@ -922,6 +941,24 @@ def self_test():
     expect("tp-lib-path", "third-party crate `tpleaf 0.1.0` declares `extern crate alloc`")
     expect("or-abort-rise", "daemon `d2` has 2 `or_abort` sites")
     expect("or-abort-fall", "fewer than the table")
+    for fault, name in (("no-source", "tp"), ("no-source-below", "tpleaf")):  # a lock entry with no `source` is refused, not dropped
+        errs = run(fault, True)
+        if not any("`%s` has no `source`" % name in e for e in errs):
+            print("alloc_check self-test: %s: expected an error naming `%s`, got %r" % (fault, name, errs))
+            ok = False
+
+    # the registry: a missing source is a note without --strict and a failure with it (the crate's own, and one only asked for below it)
+    for missing, strict, needle in (
+        ((), True, None),
+        (("tp-1.2.3", "tpleaf-0.1.0"), False, None),
+        (("tp-1.2.3", "tpleaf-0.1.0"), True, "not verified here: tp 1.2.3, tpleaf 0.1.0"),
+        (("tpleaf-0.1.0",), True, "not verified here: tpleaf 0.1.0"),
+        (("tp-1.2.3",), True, "not verified here: tp 1.2.3, tpleaf 0.1.0"),
+    ):
+        errs = run(None, strict, missing)
+        if (errs != []) if needle is None else (len(errs) != 1 or needle not in errs[0]):
+            print("alloc_check self-test: registry without %r, strict=%s: expected %r, got %r" % (missing, strict, needle, errs))
+            ok = False
 
     # the small TOML reader against tomllib, on this repository's manifests and lock, where the interpreter has both
     try:
@@ -948,15 +985,16 @@ def self_test():
 def main(argv):
     if argv[1:] == ["--self-test"]:
         return self_test()
-    if argv[1:] not in ([], ["--report"]):
+    if argv[1:] not in ([], ["--report"], ["--strict"]):
         print(__doc__)
         return 2
     try:
-        errs, rep = check(ROOT, report=bool(argv[1:]))
+        report = argv[1:] == ["--report"]
+        errs, rep = check(ROOT, report=report, strict=argv[1:] == ["--strict"])
     except Refuse as e:
         print(e)
         return 1
-    for line in rep if argv[1:] else [r for r in rep if r.startswith("note")]:
+    for line in rep if report else [r for r in rep if r.startswith("note")]:
         print(line)
     if errs:
         print("alloc_check: the daemons' closure breaks the rule of docs/reference/ALLOC-ALLOW.md (OD422):")

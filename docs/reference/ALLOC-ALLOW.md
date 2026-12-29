@@ -16,13 +16,15 @@ kept by structure: **only the `falloc` crate declares `extern crate alloc`**, an
   is not `falloc`;
 - **a daemon links alloc** (its file in `daemons/src/bin/`, or a module it includes with `#[path]`);
 - **a whitelist line does not say "no alloc"**, or a third-party crate's source (in cargo's registry checkout, when it is there) declares `extern crate
-  alloc` under no `cfg` that the features the closure enables turn off (with no source, the report says which crates were not verified);
+  alloc` under no `cfg` that the features the closure enables turn off (with no source, the report says which crates were not verified; with `--strict`, the feature gate's form, that is a failure);
 - **a third-party crate is in the closure and not whitelisted**, or is at another version than its whitelist line says (a version bump is read, then written);
 - **a daemon or an alloc-free crate calls `into_box`, `from_box` or `try_to_vec`** (see "The calls that hand out `alloc` types");
 - **a daemon's `or_abort` count differs from its row of the table** below (it is printed for each daemon; a rise needs the table raised in the same change, so each
   site is found and reviewed; a fall needs it lowered).
 
-It runs in the commit hook (`scripts/hooks/pre-commit`, beside format, the docs check and clippy), in the feature gate (`make feature`: the `alloc-check` target, which CI runs as a step of its `docs` job, so that it never skips) and
+It runs in the commit hook (`scripts/hooks/pre-commit`, beside format, the docs check and clippy), in the feature gate (`make feature`: the `alloc-check` target, which CI runs as a step of its `docs` job, so that it never skips; and
+`alloc-check-strict`, `cargo fetch --locked` then `--strict`, which CI runs as a step of its `host` job on every pull request that changes code: the `docs` job has no
+cargo registry, so only the `host` step verifies every third-party crate from its source; a third-party name with no `source` in `Cargo.lock`, as a `[patch]` to a local path leaves it, fails either form) and
 by hand (`python3 scripts/alloc_check.py [--report]`; `--self-test` plants each fault in a temporary tree and checks that each one fails, and runs in `make docs-check`).
 There is no list of crates still to convert: FA13 emptied it and removed it, so any crate that links alloc in the closure fails. A path dependency that is not a workspace member, or a target table that names loom or shuttle in a form other than `cfg(loom)`, `cfg(shuttle)` or `cfg(any(...))` of them, is refused. Every file under `daemons/src` must be a daemon or be included by one with `#[path]`; the package has no lib target. `daemons/rust-toolchain.toml` must equal `init/`'s.
 
