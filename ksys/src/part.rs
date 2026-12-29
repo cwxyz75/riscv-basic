@@ -179,6 +179,11 @@ impl UserPart {
         t.vec_spare = Some(vec);
     }
 
+    /// The thread's set of kept calls (`UThread::calls`), made with the thread (WN2: a park takes no memory) and put in before the record is published.
+    pub fn set_calls(&mut self, calls: FBox<kcore::parkedset::ParkedSet>) {
+        self.state.get_mut().calls = Some(calls);
+    }
+
     /// The record is being published under `tid`: the lock's instance is the thread id, and a spawned thread's `a1` is its tid. Before anyone else can see it.
     pub fn published(&mut self, tid: Tid) {
         self.state.set_instance(tid as u32);

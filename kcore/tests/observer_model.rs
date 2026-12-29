@@ -1257,3 +1257,18 @@ fn edge_bindings_report_the_assertions_since_the_last_report() {
         "{cov:?}"
     );
 }
+
+/// WN2: a thread's own section has its two rooms of `OWN_NOTES` entries from the start and keeps them across calls; it has no room for thread ids or
+/// ports.
+#[test]
+fn a_threads_own_section_has_its_rooms_and_keeps_them() {
+    use kcore::observe::{Section, OWN_NOTES};
+    let mut s = Section::new_own().expect("memory");
+    assert!(s.own_of_thread() && !Section::new().own_of_thread());
+    for _ in 0..2 {
+        let a = s.answer();
+        assert!(a.gone().capacity() >= OWN_NOTES && a.release().capacity() >= OWN_NOTES);
+        assert_eq!((a.threads().capacity(), a.ports().capacity()), (0, 0));
+        s.clear_call();
+    }
+}

@@ -439,6 +439,10 @@ fn spawn_first(cx: &mut CallCx, pid: u64, process: Process, stack_top: u64, lib_
             p.set_spares(spares.fp, spares.vec);
         }
     }
+    // (WN2: and what its waits need, as `prepare_user_thread` makes for a spawned thread)
+    let wait = thread::prepare_wait_state();
+    #[allow(clippy::expect_used)] // INVARIANT: boot: no memory is a failure to start
+    let wait = wait.expect("memory for the first thread's wait record and section");
     // (the record is looked at in an epoch read section with interrupts off, as `with_process`; nothing else can end a process with no thread and no handle)
     with_process(pid, |p| {
         let mut g = p.lock();
@@ -451,7 +455,7 @@ fn spawn_first(cx: &mut CallCx, pid: u64, process: Process, stack_top: u64, lib_
             user_thread_main,
             0,
             clock,
-            part,
+            (part, wait),
         );
         shared.clocks.thread_started(clock);
         ksys::thread_registered_locked(

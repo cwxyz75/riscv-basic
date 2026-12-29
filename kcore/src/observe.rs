@@ -624,15 +624,31 @@ impl<T: Object> Shared<T> {
         Some(self.recs.take_matched(rec)).filter(|&w| w != 0)
     }
 
-    /// Admit a thread (ORG2, K22, pair P14): a free record from the stack, its state made fresh for `thread`, the admitted count up. The whole of it is one
-    /// compare-and-swap on the stack's head and stores to a record nobody else holds: no lock, no map. `NoMem` when every record is in use (the kernel's
+    /// Admit a thread (ORG2, K22, pair P14): [`Shared::obs_take`] and [`Shared::obs_bind`] in one. `NoMem` when every record is in use (the kernel's
     /// table is sized at boot for the thread backstop and never grows; the host tests size theirs).
     pub fn obs_admit(&self, thread: Tid) -> Result<u32, NoMem> {
-        let rec = self.recs.pop_free().ok_or(NoMem)?;
+        let rec = self.obs_take().ok_or(NoMem)?;
+        self.obs_bind(rec, thread);
+        Ok(rec)
+    }
+
+    /// A free record, taken off the stack for a thread that has no id yet (WN2: a user thread is made with its record): one compare-and-swap on the
+    /// stack's head, no lock, no map. It names no thread until [`Shared::obs_bind`]. `None` when every record is in use.
+    pub fn obs_take(&self) -> Option<u32> {
+        self.recs.pop_free()
+    }
+
+    /// The record [`Shared::obs_take`] gave is `thread`'s: its state made fresh, the admitted count up. Stores to a record nobody else holds.
+    pub fn obs_bind(&self, rec: u32, thread: Tid) {
         self.recs.set(rec, Rec::fresh(thread));
         self.recs.set_matched(rec, 0);
         self.obs_counters().threads.fetch_add(1, Relaxed);
-        Ok(rec)
+    }
+
+    /// [`Shared::obs_take`] under a guard that gives the record back if it is dropped before it is bound (a thread that was refused).
+    pub fn obs_hold(&self) -> Option<ObsHold<'_, T>> {
+        let rec = self.obs_take()?;
+        Some(ObsHold { shared: self, rec })
     }
 
     /// Retire the thread of record `rec` (not registered: `ObjsCx::obs_retire_rec` forgets first): its owed flag goes with it (a wake of a thread that ended
@@ -647,6 +663,28 @@ impl<T: Object> Shared<T> {
         self.recs.set(rec, Rec::fresh(u64::MAX));
         sat_dec(&self.obs_counters().threads);
         self.recs.push_free(rec);
+    }
+}
+
+/// A wait record taken for a thread that is not yet made ([`Shared::obs_hold`]): dropped, it goes back on the free stack; [`ObsHold::keep`] hands
+/// the index to the thread's record, which binds it where the id is known ([`Shared::obs_bind`]) and retires it at the thread's end.
+pub struct ObsHold<'a, T: Object> {
+    shared: &'a Shared<T>,
+    rec: u32,
+}
+
+impl<T: Object> ObsHold<'_, T> {
+    /// The index, which is no longer given back.
+    pub fn keep(self) -> u32 {
+        let rec = self.rec;
+        core::mem::forget(self);
+        rec
+    }
+}
+
+impl<T: Object> Drop for ObsHold<'_, T> {
+    fn drop(&mut self) {
+        self.shared.recs.push_free(self.rec);
     }
 }
 
@@ -949,7 +987,12 @@ pub struct Section {
     /// KSC6, K25: a creation of this call was refused for want of room that garbage may hold (set where the refusal is made, read by the call's `room_decide`).
     pub(crate) short: bool,
     spares: ChunkVec<Notify>,
+    /// The section is a thread's own, made with the thread for its waits (WN2; WN3 is the first to run a call on one).
+    own_of_thread: bool,
 }
+
+/// The room a thread's own section has for removed-handle notes and for references owed (`Section::new_own`, WN2).
+pub const OWN_NOTES: usize = 4;
 
 impl Section {
     /// A section answer with no room made (`ObjsCx::obs_enable` and `obs_admit` make it).
@@ -959,7 +1002,27 @@ impl Section {
             dying: crate::dying::Dying::new(),
             short: false,
             spares: ChunkVec::new(),
+            own_of_thread: false,
         }
+    }
+
+    /// A thread's own section (WN2), made in its box (KT13: a section is built on no caller's frame): room for [`OWN_NOTES`] removed-handle notes and
+    /// references owed, reserved once; none for thread ids or ports.
+    ///
+    /// # Errors
+    /// `NoMem` when the heap has no room for the box or the two rooms.
+    #[inline(never)]
+    pub fn new_own() -> Result<crate::fbox::FBox<Section>, NoMem> {
+        let mut s = crate::fbox::FBox::try_new_with(Section::new).map_err(|_| NoMem)?;
+        s.own_of_thread = true;
+        s.ans.gone.try_reserve(OWN_NOTES).map_err(|_| NoMem)?;
+        s.ans.release.try_reserve(OWN_NOTES).map_err(|_| NoMem)?;
+        Ok(s)
+    }
+
+    /// Whether the section is a thread's own ([`Section::new_own`]).
+    pub fn own_of_thread(&self) -> bool {
+        self.own_of_thread
     }
 
     /// The answer and `want` spares made roomy for `t` threads and `p` ports. A frame of its own (KT13).

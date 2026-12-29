@@ -4,23 +4,6 @@ use super::*;
 use kcore::observe::{ObsKind, Via};
 use kcore::pifutex::Owner;
 
-/// An R point of the blocking calls (T177): make the calling thread known to the observers, with room for everything it can register or be woken by.
-/// Idempotent; no memory is `NoMemory` and nothing has changed.
-pub(super) fn admit_caller(cx: &mut super::call::CallCx) -> Result<(), ReplyErr> {
-    let me = thread::current();
-    if thread::obs_rec(me).is_some() {
-        return Ok(());
-    }
-    let rec = cx
-        .objs()
-        .obs_admit(me)
-        .map_err(|_| (Status::NoMemory, None, None))?;
-    // (OSP4 part 3: the record cached in the thread's own, for the hot calls' registrations, `user::hot`, and for the registrations here: ORG2 (K22)
-    // keeps no map from a thread to its record; the call that admits writes it)
-    thread::set_obs_rec(me, Some(rec));
-    Ok(())
-}
-
 /// The call is awake: the room its section gave back for the sleep is made again, and the call waits for the memory when the heap has none (garbage may hold it: the
 /// collector is asked, then a preemption point, then 1 ms sleeps), because a removed-handle note the rest of the call makes must find its room (K22). A killed
 /// process stops waiting: its teardown ends the bindings of the handles it still holds. No lock is held here.
@@ -59,9 +42,9 @@ fn register_wait_kind(
     h: Handle,
     kind: ObsKind,
 ) -> thread::Registered {
-    // (a thread admitted before it waits: `admit_caller`, an R point of every blocking call)
+    // (a user thread is made with its record, WN2)
     let Some(rec) = thread::obs_rec(me) else {
-        debug_assert!(false, "a thread registers only after it is admitted");
+        debug_assert!(false, "a user thread has a wait record");
         return thread::Registered::Poll;
     };
     if matches!(
@@ -145,7 +128,6 @@ fn sleep_on_object(
     (h, mask, deadline): (Handle, u32, u64),
     min: u64,
 ) -> Result<Option<u32>, ReplyErr> {
-    admit_caller(cx)?;
     let me = thread::current();
     let (mut objs, caller) = cx.split();
     let handles = ksys::Handles::new(caller.handles);
@@ -1003,7 +985,6 @@ fn port_block(
     port: kcore::object::ObjId,
     deadline: u64,
 ) -> Result<bool, ReplyErr> {
-    admit_caller(cx)?;
     let reg = super::registry().ok_or((Status::BadState, None, None))?;
     let me = thread::current();
     let (mut objs, caller) = cx.split();
@@ -1077,7 +1058,7 @@ fn register_port_wait(
     filed: &core::cell::Cell<bool>,
 ) -> thread::Registered {
     let Some(rec) = rec else {
-        debug_assert!(false, "a thread registers only after it is admitted");
+        debug_assert!(false, "a user thread has a wait record");
         return thread::Registered::Poll;
     };
     // (a wait that goes round while still filed stays where it is: filing again would make it the most recent)
@@ -1390,11 +1371,10 @@ pub(super) fn channel_call_resume(cx: &mut super::call::CallCx, a: [u64; 6]) -> 
     r
 }
 
-/// The resume's work up to the reply (a frame of its own: KT13): admitted, the call found and registered again, the donation graph told, the reply waited for. The
+/// The resume's work up to the reply (a frame of its own: KT13): the call found and registered again, the donation graph told, the reply waited for. The
 /// wait registers on the record again, in the sleep, which also looks first: a reply that came while the call was parked is taken at once.
 #[inline(never)]
 fn resume_inner(cx: &mut super::call::CallCx, a: [u64; 6], call: &mut Option<ksys::Call>) -> Reply {
-    admit_caller(cx)?;
     let me = thread::current();
     let resumed = resume_begin(cx, me, a, call).map_err(|e| (e, None, None))?;
     thread::pi_call_resume(me, resumed.call_no, resumed.reader.unwrap_or(0));
@@ -1447,8 +1427,6 @@ fn channel_call_inner(
     staged: Option<ksys::Staged>,
     made: &mut Option<ksys::Call>,
 ) -> Reply {
-    // (before anything is sent: the wait below registers without allocating)
-    admit_caller(cx)?;
     let call = made.insert(call_send_free(cx, a, staged)?);
     // (the request is queued and this thread blocks next: the server it wakes, made now, runs on this hart, L24)
     super::wake::ask_sync_wake();
@@ -1467,18 +1445,10 @@ pub(super) fn call_finish(cx: &mut super::call::CallCx, call: &ksys::Call) {
         return;
     }
     release_held(cx, call.held());
-    let parked = thread::park_call(kcore::parkedset::ParkedRef {
+    let pushed = thread::park_call(kcore::parkedset::ParkedRef {
         end: call.end,
         id: call.id,
     });
-    let Ok(pushed) = parked else {
-        // (no memory for the thread's array: the call is not kept, and its record goes; a resume of its id is BAD_STATE)
-        let mut objs = cx.objs();
-        let mut mem = crate::vmofam::Session::call();
-        ipc::call_end(&mut objs.view(), call.end, call.id, mem.ledger());
-        objs.release_noted();
-        return;
-    };
     if let Some(old) = pushed {
         // (the call a fifth park pushed out: its record goes, its reply is freed with its handles closed, and a later reply to it is CALLER_GONE)
         let mut objs = cx.objs();
