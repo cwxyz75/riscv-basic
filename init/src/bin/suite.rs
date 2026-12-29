@@ -53825,6 +53825,16 @@ type VolmgrRig = (Fs, u64, Option<(u64, u64)>);
 /// The same; with `stand_in`, the volume manager's device-manager channel is the test's, and the third value is (the test's end of
 /// it, a connection to the real device manager): the test answers `OpenBlock` for the volume manager (`DevmgrStandIn`).
 fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig, Detail> {
+    start_volmgr_rig_opts(res, bi, stand_in, None)
+}
+
+/// The same; `own` puts the volume manager in a job of its own (the first handle) and gives it a control channel (the second, its end).
+fn start_volmgr_rig_opts(
+    res: u64,
+    bi: u64,
+    stand_in: bool,
+    own: Option<(u64, u64)>,
+) -> Result<VolmgrRig, Detail> {
     let root_j = root_job()?;
     let mj = job(root_j, u64::MAX, u64::MAX, u64::MAX)?;
     sys::handle_close(root_j);
@@ -53907,25 +53917,258 @@ fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig,
         offset: off,
         len,
     };
-    let s = Startup::with(
-        &[b"volmgr"],
-        &[],
-        &[],
-        &[
-            (Role::ServiceDevmgr, 0),
-            (Role::ServiceRegistry, 1),
-            (Role::BootImage, 2),
-        ],
-    )
-    .unwrap();
+    let roles = [
+        (Role::ServiceDevmgr, 0),
+        (Role::ServiceRegistry, 1),
+        (Role::BootImage, 2),
+        (Role::ServiceInit, 3),
+    ];
+    let mut handles = vec![vol_dm, publish.ch, bi_dup2];
+    let mut vj = mj;
+    if let Some((job, ctl)) = own {
+        handles.push(ctl);
+        vj = job;
+    }
+    let s = Startup::with(&[b"volmgr"], &[], &[], &roles[..handles.len()]).unwrap();
     image
         .spawn_in(
             &s.encode_inline().map_err(|_| msg_at(line!()))?,
-            &[vol_dm, publish.ch, bi_dup2],
-            mj,
+            &handles,
+            vj,
         )
         .map_err(|_| msg_at(line!()))?;
     Ok((root, mj, kept))
+}
+
+// --- A restart or a login refused for memory (FA9, OD422) ---------------------------------------
+
+/// One request on `volmgr`'s control channel: (status, the record).
+fn volmgr_call(ctl: u64, op: u8, extra: &[u8]) -> Result<(i32, Vec<u8>), Detail> {
+    static TXID: AtomicU32 = AtomicU32::new(0x7000);
+    let txid = TXID.fetch_add(1, Ordering::Relaxed);
+    let mut req = txid.to_le_bytes().to_vec();
+    req.extend_from_slice(&[op, 0, 0, 0]);
+    req.extend_from_slice(extra);
+    let mut b = [0u8; 128];
+    let (n, _) = rt::rpc::call(ctl, &req, &[], &mut b, &mut [], sys::clock_get() + 20_000)
+        .map_err(|_| msg_at(line!()))?;
+    ensure!(n >= 8 && b[..4] == txid.to_le_bytes(), "volmgr's reply");
+    Ok((
+        i32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        b[8..n].to_vec(),
+    ))
+}
+
+/// Volume `i` of `volmgr`'s status as (running, refused).
+fn volmgr_volume(ctl: u64, i: usize) -> Result<(bool, bool), Detail> {
+    let (status, v) = volmgr_call(ctl, 1, &[])?;
+    ensure_eq!(status, 0, "volmgr's status");
+    ensure!(v.len() >= 8 * (i + 1), "the status names the volume");
+    Ok((v[8 * i] != 0, v[8 * i + 1] != 0))
+}
+
+fn set_pages(job: u64, pages: u64) -> Outcome {
+    let mut limits = OPEN_LIMITS;
+    limits[2] = pages;
+    ensure_eq!(
+        st(sys::job_set_limits(job, &limits)),
+        Some(S::Ok),
+        "set the job's page limit"
+    );
+    Ok(())
+}
+
+fn a_restart_refused_for_memory_leaves_the_supervisor_running() -> Outcome {
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    if !pci_disks_present()? {
+        return Ok(());
+    }
+    {
+        let (mgr_ch, mgr, mj) = start_devmgr_in_job(res)?;
+        let mut guard = KillOnDrop(mj);
+        let blk = open_disk(mgr_ch, 1, 1)?;
+        let mut dev = rt::blk::BlkDevice::open(blk).ok_or_else(|| msg_at(line!()))?;
+        fsfmt::mkfs(&mut dev, FSD_UUID, "volmgrtest").map_err(|_| msg_at(line!()))?;
+        sys::handle_close(blk);
+        sys::handle_close(mgr_ch);
+        wait_ended(mgr, 3000)?;
+        sys::handle_close(mgr);
+        job_settled(mj, R::Processes, 0)?;
+        guard.0 = 0;
+        sys::handle_close(mj);
+    }
+    let bi = boot_image_vmo()?;
+    let root_j = root_job()?;
+    let vj = job(root_j, u64::MAX, u64::MAX, u64::MAX)?;
+    sys::handle_close(root_j);
+    let mut guard_v = KillOnDrop(vj);
+    let (ctl, ctl_theirs) = channel()?;
+    let (mut reg, mj, _) = start_volmgr_rig_opts(res, bi, false, Some((vj, ctl_theirs)))?;
+    let mut guard = KillOnDrop(mj);
+    let mut data = open_volume(&mut reg, b"vol-store", RW_DIR)?;
+    ensure_eq!(
+        data.mkdir(b"kept"),
+        Ok(()),
+        "make a directory on the volume"
+    );
+    ensure_eq!(data.sync(), Ok(()), "sync");
+    data.close();
+    ensure_eq!(
+        volmgr_volume(ctl, 0)?,
+        (true, false),
+        "served to begin with"
+    );
+    // the volume manager's job at its limit: its server is ended, and the restart is refused
+    set_pages(vj, 0)?;
+    ensure_eq!(volmgr_call(ctl, 2, &[0])?.0, 0, "the server is ended");
+    let until = sys::clock_get() + 15_000;
+    while volmgr_volume(ctl, 0)? != (false, true) {
+        ensure!(
+            sys::clock_get() < until,
+            "the volume is not reported down: restart refused for memory"
+        );
+        nap(50)?;
+    }
+    // (only the volume manager is left in its job)
+    usage_settles(vj, R::Processes, 1, 10_000)?;
+    // asked for while there is still no room: refused again, and `volmgr` still answers
+    ensure_eq!(
+        volmgr_call(ctl, 2, &[0])?.0,
+        S::NoMemory.code(),
+        "a restart asked for with no room"
+    );
+    ensure_eq!(volmgr_volume(ctl, 0)?, (false, true), "still down");
+    // room again: nothing restarts it by itself
+    set_pages(vj, u64::MAX)?;
+    nap(500)?;
+    ensure_eq!(volmgr_volume(ctl, 0)?, (false, true), "no retry of its own");
+    ensure_eq!(volmgr_call(ctl, 2, &[0])?.0, 0, "the restart asked for");
+    ensure_eq!(volmgr_volume(ctl, 0)?, (true, false), "served again");
+    let mut data = open_volume(&mut reg, b"vol-store", RW_DIR)?;
+    ensure!(data.stat(b"kept").is_ok(), "the volume's file is there");
+    data.close();
+    reg.close();
+    sys::handle_close(ctl);
+    for g in [&mut guard_v, &mut guard] {
+        sys::job_kill(g.0, -1);
+        job_settled(g.0, R::Processes, 0)?;
+        sys::handle_close(g.0);
+        g.0 = 0;
+    }
+    Ok(())
+}
+
+/// Read from the serial socket until one of `wants` is in what has arrived: which. A failure shows what did.
+fn serial_until(sock: u64, seen: &mut Vec<u8>, wants: &[&[u8]], ms: u64) -> Result<usize, Detail> {
+    let until = sys::clock_get() + ms;
+    loop {
+        for (i, w) in wants.iter().enumerate() {
+            if let Some(at) = seen.windows(w.len()).position(|x| x == *w) {
+                seen.drain(..at + w.len());
+                return Ok(i);
+            }
+        }
+        let mut b = [0u8; 256];
+        let r = sys::socket_read(sock, b.as_mut_ptr(), b.len());
+        match r.status() {
+            Some(S::Ok) if r.a1 > 0 => seen.extend_from_slice(&b[..r.a1]),
+            Some(S::ShouldWait) if sys::clock_get() < until => {
+                sys::object_wait(sock, sig::READABLE | sig::PEER_CLOSED, until);
+            }
+            _ => {
+                let mut d = Detail::new();
+                let tail = &seen[seen.len().saturating_sub(120)..];
+                let _ = core::fmt::Write::write_fmt(
+                    &mut d,
+                    format_args!(
+                        "no {:?}; the terminal ends {:?}",
+                        String::from_utf8_lossy(wants[0]),
+                        String::from_utf8_lossy(tail)
+                    ),
+                );
+                return Err(d);
+            }
+        }
+    }
+}
+
+fn a_login_refused_for_memory_leaves_sessiond_running() -> Outcome {
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let bi = boot_image_vmo()?;
+    let root_j = root_job()?;
+    // `sessiond` in one job, and the job it makes its sessions under in another, which is the one limited
+    let own = job(root_j, u64::MAX, u64::MAX, u64::MAX)?;
+    let sessions = job(root_j, u64::MAX, u64::MAX, u64::MAX)?;
+    sys::handle_close(root_j);
+    let mut guard_own = KillOnDrop(own);
+    let mut guard = KillOnDrop(sessions);
+    set_pages(sessions, 0)?;
+    let s = ok(sys::socket_create(), "socket_create")?;
+    let (mine, theirs) = (s.a1 as u64, s.a2 as u64);
+    let dup = |h: u64| ok(sys::handle_duplicate(h, Rights::SAME.0), "dup").map(|r| r.a1 as u64);
+    let hs = [dup(bi)?, theirs, dup(sessions)?, dup(res)?];
+    let (off, len) = image_entry(bi, b"bin/sessiond")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let startup = Startup::with(
+        &[b"sessiond"],
+        &[],
+        &[],
+        &[
+            (Role::BootImage, 0),
+            (Role::Serial, 1),
+            (Role::Job, 2),
+            (Role::Resource, 3),
+        ],
+    )
+    .unwrap();
+    let p = image
+        .spawn_in(
+            &startup.encode_inline().map_err(|_| msg_at(line!()))?,
+            &hs,
+            own,
+        )
+        .map_err(|_| msg_at(line!()))?;
+    let mut seen = Vec::new();
+    let refused: &[u8] = b"press Enter to try again";
+    let prompt: &[u8] = b"$ ";
+    serial_until(mine, &mut seen, &[refused], 30_000)?;
+    job_settled(sessions, R::Processes, 0)?;
+    // more room each time, until a session starts: every refusal on the way takes down what it had made
+    let mut in_session = false;
+    for pages in [16u64, 64, 256, 1024] {
+        set_pages(sessions, pages)?;
+        ensure_eq!(rt::io::write_all(mine, b"\r"), Ok(()), "press Enter");
+        if serial_until(mine, &mut seen, &[refused, prompt], 60_000)? == 1 {
+            in_session = true;
+            break;
+        }
+        job_settled(sessions, R::Processes, 0)?;
+    }
+    set_pages(sessions, u64::MAX)?;
+    if !in_session {
+        ensure_eq!(rt::io::write_all(mine, b"\r"), Ok(()), "press Enter");
+        serial_until(mine, &mut seen, &[prompt], 60_000)?;
+    }
+    ensure_eq!(rt::io::write_all(mine, b"halt\r"), Ok(()), "type halt");
+    wait_ended(p, 60_000)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        0,
+        "sessiond's exit code after halt"
+    );
+    sys::handle_close(p);
+    sys::handle_close(mine);
+    for g in [&mut guard_own, &mut guard] {
+        sys::job_kill(g.0, -1);
+        job_settled(g.0, R::Processes, 0)?;
+        sys::handle_close(g.0);
+        g.0 = 0;
+    }
+    Ok(())
 }
 
 /// How long the volume manager may take to publish a volume (T286, T209): its own budgets (`mounts::discovery`), added up for the
@@ -78589,6 +78832,10 @@ pub fn app_main() -> i32 {
             net_tests::rng_seeds_through_the_iommu,
         ),
         (
+            "net_a_restart_refused_for_memory_leaves_netsup_running",
+            net_tests::net_a_restart_refused_for_memory_leaves_netsup_running,
+        ),
+        (
             "c_sockets_over_the_stack",
             net_tests::c_sockets_over_the_stack,
         ),
@@ -79605,6 +79852,14 @@ pub fn app_main() -> i32 {
         (
             "clock_service_reports_the_rtc",
             clock_service_reports_the_rtc,
+        ),
+        (
+            "a_restart_refused_for_memory_leaves_the_supervisor_running",
+            a_restart_refused_for_memory_leaves_the_supervisor_running,
+        ),
+        (
+            "a_login_refused_for_memory_leaves_sessiond_running",
+            a_login_refused_for_memory_leaves_sessiond_running,
         ),
         (
             "volmgr_serves_volumes_by_the_table",

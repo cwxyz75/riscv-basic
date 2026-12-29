@@ -2,10 +2,10 @@
 name = "profile"
 version = "0.1.0"
 edition = "2021"
-description = "OS track: session profiles (USER-VIEW-SPEC sections 10 and 13, step UV5): a JSON document naming a user's table template, home, shell, identity values, program grants and quotas. Pure, no_std + alloc, host-tested."
+description = "OS track: session profiles (USER-VIEW-SPEC sections 10 and 13, step UV5): a JSON document naming a user's table template, home, shell, identity values, program grants and quotas. Pure, no_std, every allocation fallible (`falloc`, FA9), host-tested."
 
 [dependencies]
-data = { path = "../data" }
+falloc = { path = "../falloc" }
 shell-core = { path = "../shell-core" }
 names = { path = "../names" }
 mounts = { path = "../mounts" }
@@ -13,3 +13,6 @@ svc = { path = "../svc" }
 
 [dev-dependencies]
 proto = { path = "../proto" }
+# the oracle of `json` (tests/json_oracle.rs), and the failing allocator of the sweep (tests/alloc_fail.rs)
+data = { path = "../data" }
+failalloc = { path = "../failalloc" }

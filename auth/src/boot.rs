@@ -10,8 +10,6 @@
 //!   that profile only.
 //! * **Recovery** (resetting a credential) is honoured only when the physical console asked for it at this boot.
 
-use alloc::string::String;
-
 /// What the boot knows when it decides.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Facts<'a> {
@@ -28,11 +26,11 @@ pub struct Facts<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Plan {
+pub enum Plan<'a> {
     /// No profile exists: start the setup session and nothing else.
     Setup,
     /// Start this profile's session without a credential (logged).
-    Autologin(String),
+    Autologin(&'a str),
     /// Wait for a login through `authd`.
     Login,
     /// A login through `authd`, and the console may reset a credential (recovery).
@@ -41,14 +39,14 @@ pub enum Plan {
     Locked,
 }
 
-pub fn decide(f: &Facts) -> Plan {
+pub fn decide<'a>(f: &Facts<'a>) -> Plan<'a> {
     if f.profiles.is_empty() {
         return Plan::Setup;
     }
     if f.autologin_enabled {
         if let Some(p) = f.autologin_profile {
             if f.profiles.contains(&p) {
-                return Plan::Autologin(String::from(p));
+                return Plan::Autologin(p);
             }
         }
     }
@@ -86,7 +84,7 @@ impl Setup {
     }
 
     /// The name of the profile to create, or why not. After one success this is always `Gone`.
-    pub fn create(&mut self, name: &str) -> Result<String, SetupError> {
+    pub fn create<'a>(&mut self, name: &'a str) -> Result<&'a str, SetupError> {
         if self.done {
             return Err(SetupError::Gone);
         }
@@ -99,7 +97,7 @@ impl Setup {
             return Err(SetupError::BadName);
         }
         self.done = true;
-        Ok(String::from(name))
+        Ok(name)
     }
 
     pub fn exists(&self) -> bool {
@@ -134,7 +132,7 @@ mod tests {
     fn setup_creates_one_profile_then_is_gone() {
         let mut s = Setup::new();
         assert!(s.exists());
-        assert_eq!(s.create("alice"), Ok(String::from("alice")));
+        assert_eq!(s.create("alice"), Ok("alice"));
         assert!(!s.exists());
         assert_eq!(s.create("bob"), Err(SetupError::Gone));
         assert_eq!(s.create("alice"), Err(SetupError::Gone));
@@ -158,7 +156,7 @@ mod tests {
         // the manifest does not enable it: a login is required
         assert_eq!(decide(&f), Plan::Login);
         f.autologin_enabled = true;
-        assert_eq!(decide(&f), Plan::Autologin(String::from("alice")));
+        assert_eq!(decide(&f), Plan::Autologin("alice"));
         // marked profile missing from the volume
         f.autologin_profile = Some("carol");
         assert_eq!(decide(&f), Plan::Login);
