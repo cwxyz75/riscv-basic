@@ -113,7 +113,7 @@ in `ci.yml` leaves it out and puts back the Markdown that code reads. The docs c
    seed-heavy things go to tier 2 or 3, not into smoke.
 9. **Negative controls and mutation checks** guard a specific mechanism. A mutation check is run once per new test, by
    hand; the standing negative controls are tier 2 (`os-netd-oom-neg`, the
-   out-of-memory test of `netd`, among them: OD471).
+   out-of-memory test of `netd`, among them: OD472).
 10. **Independent oracles** (the upstream Lua suite, the C transcript against the host build, the BASIC golden corpus,
     real clients) stay in the suite, in smoke, while smoke fits its budget.
 11. **An intermittent failure of a kernel test is a defect until its cause is known** (OD140, OD160). A failure that

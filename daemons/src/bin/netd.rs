@@ -56,6 +56,8 @@ const PF_RW: u64 = 3;
 /// Loop bounds (NET-SPEC 8.1): at most this many receive frames, client messages and transmit frames per iteration.
 const N_RX: usize = 32;
 const M_TX: usize = 32;
+// the core's set-aside of frame slots counts the device's transmit ring (D38)
+const _: () = assert!(netcore::TX_RING_FRAMES == SLOTS);
 
 /// The largest reply that is built in the stack's own reply buffer: `GetArp` with a full neighbour table.
 const REPLY_MAX: usize = pn::REPLY_HEADER + 4 + 16 * pn::limits::ARP_MAX;

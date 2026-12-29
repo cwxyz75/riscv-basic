@@ -1416,6 +1416,11 @@ impl Conn {
 
     // ---------------------------------------------------------------- time
 
+    /// Is a reset waiting to be sent (the next [`Conn::poll`] gives it)?
+    pub fn owes_reset(&self) -> bool {
+        self.rst_pending.is_some()
+    }
+
     pub fn next_deadline(&self) -> Option<Instant> {
         [
             self.rtx_deadline,

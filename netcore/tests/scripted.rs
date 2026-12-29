@@ -448,6 +448,78 @@ fn the_frame_budget_drops_and_counts() {
     c.check_frame_bytes().unwrap();
 }
 
+/// D38 (option (c)): slots are set aside for the transmit ring (128) and the two loopback queues (128 each) that the queues of packets waiting
+/// for a neighbour may not take, so neighbours that never answer cannot hold the whole slab.
+#[test]
+fn silent_neighbours_leave_slots_for_the_wire_and_loopback() {
+    let slots = 1470;
+    let mut c = up();
+    learn_host(&mut c, PEER, 0);
+    c.set_frame_budget(slots * FRAME_SLOT_BYTES);
+    let (ep, _) = c.open_udp(0, None, false).unwrap();
+    let (_, port) = c.open_udp(0, None, false).unwrap();
+    // eleven silent neighbours, each sent more than its queue holds
+    let per = UNRES_QLEN_BYTES / FRAME_SLOT_BYTES;
+    for n in 0..11u8 {
+        for i in 0..per as u32 + 10 {
+            let _ = c.send_udp(ep, [10, 0, 2, 100 + n], 9, &[7; 100], i, 0);
+        }
+    }
+    assert_eq!(c.pending_len(), slots - 384, "their share and no more");
+    assert!(c.counters().frame_budget_drops > 0);
+    let dropped = c.counters().frame_budget_drops;
+    // the set-aside is there for the others: a resolved neighbour, and both loopback addresses
+    let queued = c.tx_queue_len();
+    assert_eq!(c.send_udp(ep, PEER, 9, b"wire", 0, 0), Ok(()));
+    assert_eq!(c.tx_queue_len(), queued + 1);
+    assert_eq!(c.send_udp(ep, MY_IP, port, b"own", 0, 0), Ok(()));
+    assert_eq!(c.send_udp(ep, [127, 0, 0, 1], port, b"lo", 0, 0), Ok(()));
+    assert_eq!(c.counters().frame_budget_drops, dropped);
+    // while the share is full: a neighbour being resolved with room in its queue gets nothing more, and a new one gets no entry
+    assert_eq!(c.resolving_len(), 8);
+    for n in [107u8, 110] {
+        assert_eq!(
+            c.send_udp(ep, [10, 0, 2, n], 9, b"x", 0, 0),
+            Err(SendError::NoBuffers)
+        );
+    }
+    assert_eq!(c.resolving_len(), 8);
+    // a queue at its own bound still drops its oldest and takes the new packet
+    let (pending, oldest) = (c.pending_len(), c.counters().arp_queue_dropped);
+    assert_eq!(c.send_udp(ep, [10, 0, 2, 100], 9, b"x", 0, 0), Ok(()));
+    assert_eq!(c.counters().arp_queue_dropped, oldest + 1);
+    assert_eq!(c.pending_len(), pending);
+    c.check_frame_bytes().unwrap();
+}
+
+/// D38: the set-aside is never more than half the slab, so that a small slab still queues for neighbours: a whole neighbour queue from
+/// twice its size up, and something on any slab.
+#[test]
+fn a_small_slab_keeps_half_for_the_neighbours() {
+    let per = UNRES_QLEN_BYTES / FRAME_SLOT_BYTES;
+    for (slots, share) in [
+        (1, 1),
+        (2, 1),
+        (25, 13),
+        (2 * per, per),
+        (768, 384),
+        (769, 385),
+    ] {
+        let mut c = up();
+        c.set_frame_budget(slots * FRAME_SLOT_BYTES);
+        let (ep, _) = c.open_udp(0, None, false).unwrap();
+        for n in 0..10u8 {
+            for i in 0..per as u32 {
+                let _ = c.send_udp(ep, [10, 0, 2, 100 + n], 9, &[7; 100], i, 0);
+                // (the ARP requests leave: only the waiting packets are counted here)
+                drain(&mut c, 0);
+            }
+        }
+        assert_eq!(c.pending_len(), share, "{slots} slots");
+        c.check_frame_bytes().unwrap();
+    }
+}
+
 #[test]
 fn a_lookup_examines_one_entry() {
     let mut c = up20();
