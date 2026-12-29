@@ -2450,7 +2450,8 @@ pub fn net_stream_quotas_and_bad_handles() -> Outcome {
         };
         // calls Connect with `h` and returns what the stack answered at once: Ok(()) the connect started, Err(status) it was refused (SKT1: a call)
         let try_connect = |mine: u64, h: u64| -> Result<Result<(), i32>, Detail> {
-            let msg = proto::net::encode_connect([10, 0, 2, 15], 7102, 0, 0);
+            let msg = proto::net::encode_connect([10, 0, 2, 15], 7102, 0, 0)
+                .map_err(|_| msg_at(line!()))?;
             let mut rep = [0u8; 64];
             let (n, _) = rt::rpc::call(mine, &msg, &[h], &mut rep, &mut [], t(10_000))
                 .map_err(|_| msg_at(line!()))?;
@@ -2543,7 +2544,8 @@ pub fn netd_refuses_a_socket_pair_that_carries_rights() -> Outcome {
             Ok(mine)
         };
         let try_connect = |mine: u64, h: u64| -> Result<Result<(), i32>, Detail> {
-            let msg = proto::net::encode_connect([10, 0, 2, 15], 7104, 0, 0);
+            let msg = proto::net::encode_connect([10, 0, 2, 15], 7104, 0, 0)
+                .map_err(|_| msg_at(line!()))?;
             let mut rep = [0u8; 64];
             let (n, _) = rt::rpc::call(mine, &msg, &[h], &mut rep, &mut [], t(10_000))
                 .map_err(|_| msg_at(line!()))?;
@@ -4180,7 +4182,7 @@ fn accept_by_hand(lch: u64) -> Result<(u64, u64, i32, Vec<u8>), Detail> {
     let (cmine, ctheirs) = channel()?;
     let pair = ok(sys::socket_create(), "socket_create")?;
     let (smine, stheirs) = (pair.a1 as u64, pair.a2 as u64);
-    let msg = proto::net::encode_accept(0, 0);
+    let msg = proto::net::encode_accept(0, 0).map_err(|_| msg_at(line!()))?;
     let mut rep = [0u8; 64];
     let (n, _) = rt::rpc::call(
         lch,
@@ -4206,7 +4208,7 @@ fn bit_up(lch: u64) -> bool {
 fn connect_by_hand(ch: u64, dst: [u8; 4], port: u16) -> Result<(u64, i32), Detail> {
     let sock = ok(sys::socket_create(), "socket_create")?;
     let (mine, theirs) = (sock.a1 as u64, sock.a2 as u64);
-    let msg = proto::net::encode_connect(dst, port, 0, 0);
+    let msg = proto::net::encode_connect(dst, port, 0, 0).map_err(|_| msg_at(line!()))?;
     let mut rep = [0u8; 64];
     let (n, _) = rt::rpc::call(
         ch,
@@ -4985,7 +4987,7 @@ fn hand_connect(net: &rt::net::Net, hand: &stream_proto::Hand, port: u16) -> Res
         )
         .map_err(|_| msg_at(line!()))?;
     ensure_eq!(status, pn::status::OK, "the endpoint is opened");
-    let msg = pn::encode_connect([10, 0, 2, 15], port, 0, 0);
+    let msg = pn::encode_connect([10, 0, 2, 15], port, 0, 0).map_err(|_| msg_at(line!()))?;
     let mut rep = [0u8; 64];
     let (n, _) = rt::rpc::call(
         mine,
@@ -5893,7 +5895,8 @@ pub fn net_a_plain_write_on_a_stream_endpoint_channel_is_a_violation() -> Outcom
         configure_static(&mut cfg)?;
         let mut net = f.connect(b"net")?;
         let (c, _s, _l) = pair(&mut net, 7403)?;
-        let o = proto::net::encode_set_option(proto::net::option::LINGER_ABORT, 1);
+        let o = proto::net::encode_set_option(proto::net::option::LINGER_ABORT, 1)
+            .map_err(|_| msg_at(line!()))?;
         let w = sys::channel_write(c.channel(), o.as_ptr(), o.len(), core::ptr::null(), 0);
         ensure_eq!(st(w), Some(S::Ok), "the plain write");
         ensure_eq!(

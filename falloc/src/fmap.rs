@@ -600,6 +600,10 @@ impl<K: Ord> FSet<K> {
     pub fn reserve(&mut self, n: usize) -> Result<(), NoMemory> {
         self.0.reserve(n)
     }
+    /// See [`FMap::fit_for`].
+    pub fn fit_for(&mut self, entries: usize) -> Result<(), NoMemory> {
+        self.0.fit_for(entries)
+    }
     pub fn try_insert(&mut self, k: K) -> Result<bool, NoMemory> {
         Ok(self.0.try_insert(k, ())?.is_none())
     }
