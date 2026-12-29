@@ -14,7 +14,7 @@
 #![no_std]
 #![no_main]
 
-use falloc::{FMap, FVec, NoMemory, Reserved};
+use falloc::{FMap, FVec, NoMemory, OrAbort, Reserved};
 use proto::file::{self, op, rights as pr, status};
 use proto::startup::Role;
 use rt::abi::signals;
@@ -74,6 +74,10 @@ struct Registry {
     all: View,
     /// No name: what a connection whose narrowed view is missing sees (never the full view).
     none: View,
+    /// Where a listing is built: its entries, and the reply that carries them. Reserved at startup to the largest page, so a listing takes no
+    /// room (`sessiond` lists the registry to sync the volumes when a session ends, FA0).
+    entries: FVec<u8>,
+    listing: FVec<u8>,
 }
 
 fn encode_reply(txid: u32, status: i32, a: u64, payload: &[u8]) -> Option<falloc::FVec<u8>> {
@@ -475,13 +479,14 @@ impl Service for Registry {
                     return self.send(rq, txid, denied, 0, &[]);
                 }
                 let after = req.payload;
-                // (built entry by entry into one buffer: a heap that cannot hold the page is NO_MEMORY, and the connection lives)
+                // (built entry by entry into the buffers reserved at startup: the largest page fits, so nothing here can be refused)
                 let page = file::dir_page(req.b);
-                let (mut out, mut n, mut refused) = (FVec::<u8>::new(), 0u64, false);
+                self.entries.clear();
+                let (out, mut n, mut refused) = (&mut self.entries, 0u64, false);
                 let seen = Self::view(&self.views, &self.all, &self.none, view);
                 self.dir
                     .visit_after(seen, after, 128, &mut |name| match file::push_entry(
-                        &mut out, page, false, false, 0, name,
+                        out, page, false, false, 0, name,
                     ) {
                         Err(_) => {
                             refused = true;
@@ -496,7 +501,17 @@ impl Service for Registry {
                 if refused {
                     return self.send(rq, txid, Status::NoMemory.code(), 0, &[]);
                 }
-                self.send(rq, txid, 0, n, &out);
+                self.listing.clear();
+                let reply = file::Reply {
+                    txid,
+                    status: 0,
+                    a: n,
+                    payload: &self.entries,
+                };
+                if reply.encode_into(&mut self.listing).is_err() {
+                    return self.send(rq, txid, Status::NoMemory.code(), 0, &[]);
+                }
+                let _ = self.core.reply_borrowed(rq, &self.listing);
             }
             op::CLONE => {
                 let ep = endpoint.expect("CLONE carries one handle");
@@ -666,6 +681,9 @@ pub fn app_main() -> i32 {
         next_view: 0,
         all: View::all(),
         none: View::none(),
+        entries: FVec::try_with_capacity(file::MAX_IO).or_abort("the listing's entries"),
+        listing: FVec::try_with_capacity(file::REPLY_HEADER + file::MAX_IO)
+            .or_abort("the listing's reply"),
     };
     // the service channel is the full directory connection, with every right
     if reg

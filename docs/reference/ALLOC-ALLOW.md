@@ -91,7 +91,7 @@ the word `or_abort` in its files (comments and strings left out). A daemon's cou
 | netdrv | 0 |
 | netsup | 6 |
 | procd | 1 |
-| registryd | 0 |
+| registryd | 2 |
 | rngd | 0 |
 | sessiond | 6 |
 | unixd | 0 |

@@ -711,6 +711,41 @@ impl<C> Core<C> {
         }
     }
 
+    /// [`Core::reply`] of bytes the server keeps: a call is answered from them **now**, and no room is taken (a listing built in buffers reserved at
+    /// startup is not refused at the end for a copy). A request that was written, not called, is answered by [`Core::reply_copy`].
+    pub fn reply_borrowed(&mut self, req: Req, bytes: &[u8]) -> Sent {
+        if req.rid == 0 {
+            return self.reply_copy(req, bytes, None);
+        }
+        // (in the order sent)
+        self.flush();
+        let Some(ch) = self.conns.get(req.key).map(|s| s.ch) else {
+            return Sent::Closed;
+        };
+        let r = sys::channel_reply(
+            ch,
+            req.rid,
+            bytes.as_ptr(),
+            bytes.len(),
+            core::ptr::null(),
+            0,
+        );
+        match r.status() {
+            Some(Status::Ok) => Sent::Sent,
+            Some(Status::CallerGone) => {
+                self.caller_gone += 1;
+                Sent::Sent
+            }
+            Some(s @ (Status::NoMemory | Status::Quota)) => {
+                self.refused(req.key, ch, req.rid, bytes, s, true)
+            }
+            _ => {
+                self.close_conn(req.key);
+                Sent::Closed
+            }
+        }
+    }
+
     /// How many requests were answered with a refusal's status because the kernel refused their reply for quota or memory ([`Core::reply`]).
     pub fn refusals_answered(&self) -> u64 {
         self.refusals

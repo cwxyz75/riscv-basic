@@ -41743,6 +41743,13 @@ fn fill_with_connections(what: &str, p: u64, j: u64, root: &mut Fs) -> Outcome {
         }
     };
     ensure_eq!(refused, S::NoMemory.code(), "{what}: a refusal for memory");
+    // (the registry's listing is built in room it has already: it answers while every connection more is refused)
+    if what == "registryd" {
+        ensure!(
+            root.read_dir_names(b"", &mut |_| {}).is_ok(),
+            "registryd lists with no memory"
+        );
+    }
     ensure!(
         sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 1).status != 0,
         "{what} did not end"
