@@ -36,6 +36,13 @@ impl<T> Mutex<T> {
         MutexGuard(self.0.lock())
     }
 
+    /// The lock if it is free now.
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
+        let g = self.0.try_lock()?;
+        taken();
+        Some(MutexGuard(g))
+    }
+
     /// Let go of a lock whose guard was forgotten (`fork`).
     ///
     /// # Safety

@@ -1,8 +1,10 @@
 #ifndef _OS_SIGNAL_H
 #define _OS_SIGNAL_H
+#include <stddef.h>
 #include <sys/types.h>
-/* Signal numbers follow Linux (riscv64) so ported software finds what it expects. Signals are delivered where a program waits
- * or calls the library, not asynchronously into a loop (S11, OD119, sig.rs): a blocking call a handler interrupted returns EINTR. */
+/* Signal numbers follow Linux (riscv64) so ported software finds what it expects. A fault's signal (SIGSEGV, SIGBUS, SIGILL, SIGTRAP) runs its
+ * handler on the faulting thread, on a frame of Linux's layout (<ucontext.h>, SGN3); other signals are delivered where a program waits or calls
+ * the library, not asynchronously into a loop (S11, OD119, sig.rs): a blocking call a handler interrupted returns EINTR. */
 typedef int sig_atomic_t;
 typedef void (*sighandler_t)(int);
 typedef unsigned long sigset_t;
@@ -43,6 +45,7 @@ typedef unsigned long sigset_t;
 #define SIGRTMAX 64
 #define NSIG 65
 #define SA_NOCLDSTOP 1
+#define SA_ONSTACK 0x08000000
 #define SA_SIGINFO 4
 #define SA_RESTART 0x10000000
 #define SA_NODEFER 0x40000000
@@ -51,13 +54,34 @@ typedef unsigned long sigset_t;
 #define SIG_UNBLOCK 1
 #define SIG_SETMASK 2
 #define SI_USER 0
+#define SEGV_MAPERR 1
+#define SEGV_ACCERR 2
+#define BUS_ADRALN 1
+#define BUS_ADRERR 2
+#define ILL_ILLOPC 1
+#define TRAP_BRKPT 1
+/* The alternate signal stack. */
+#define SS_ONSTACK 1
+#define SS_DISABLE 2
+#define MINSIGSTKSZ 4096
+#define SIGSTKSZ 16384
+typedef struct {
+    void *ss_sp;
+    int ss_flags;
+    size_t ss_size;
+} stack_t;
 typedef struct {
 int si_signo;
 int si_errno;
 int si_code;
 int _pad;
-int si_pid;
-unsigned si_uid;
+union {
+    struct {
+        int si_pid;
+        unsigned si_uid;
+    };
+    void *si_addr; /* a fault's address */
+};
 union {
 void *si_value;
 int si_status; /* SIGCHLD: the exit status, or the signal */
@@ -89,6 +113,7 @@ int sigwaitinfo(const sigset_t *set, siginfo_t *info);
 int sigtimedwait(const sigset_t *set, siginfo_t *info, const struct timespec *timeout);
 int pthread_sigmask(int how, const sigset_t *set, sigset_t *old);
 int sigsuspend(const sigset_t *mask);
+int sigaltstack(const stack_t *ss, stack_t *old);
 int sigemptyset(sigset_t *set);
 int sigfillset(sigset_t *set);
 int sigaddset(sigset_t *set, int sig);

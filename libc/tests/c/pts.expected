@@ -3,6 +3,9 @@ mmap/1-1: exit 0
 Got EINVAL when 'off' is not multiple of page size
 Test PASSED
 mmap/11-1: exit 0
+SIGBUS triggered
+Test PASSED
+mmap/11-2: exit 0
 Test PASSED
 mmap/12-1: exit 0
 Test PASSED
@@ -42,6 +45,12 @@ mmap/7-2: exit 0
 pa is a multiple of page_size
 Test PASSED
 mmap/9-1: exit 0
+Got SIGSEGV
+Test PASSED
+munmap/1-1: exit 0
+Got SIGSEGV
+Test PASSED
+munmap/1-2: exit 0
 Got EINVAL
 Test PASSED
 munmap/3-1: exit 0
@@ -54,4 +63,4 @@ munmap/8-1: exit 0
 Get EINVAL when len=0
 Test PASSED
 munmap/9-1: exit 0
-pts: 20 of 21 passed
+pts: 23 of 24 passed

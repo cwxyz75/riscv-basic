@@ -16,6 +16,7 @@ rt = { path = "../rt", features = ["heap"] }
 resolve = { path = "../resolve" }
 kshared = { path = "../kshared" }
 waitcore = { path = "../waitcore" }
+sigframe = { path = "../sigframe" }
 libm = "0.2"
 sockshim = { path = "../sockshim" }
 unixshim = { path = "../unixshim" }

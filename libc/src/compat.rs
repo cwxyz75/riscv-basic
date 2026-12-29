@@ -901,9 +901,8 @@ fn file_errno(st: i32, pf: u64, shared: bool, writable: bool) -> c_int {
 /// handle, which costs nothing, and the library keeps a read-only handle to the file's VMO (`src`) so an `mprotect` that adds write access can
 /// map a writable child in its place). The VMO handles are closed once the range is mapped: the mapping keeps them alive.
 ///
-/// The part of the range past the end of the file's VMO (whole pages past the file's length) is mapped as a placeholder nothing can touch, so that
-/// the addresses stay the mapping's; a touch ends the process, which is SIGBUS's place until SIG3 delivers it. A file that grows later does not
-/// grow into it.
+/// The part of the range past the end of the file's VMO (whole pages past the file's length) is mapped as a placeholder ([`past_end`]), so that
+/// the addresses stay the mapping's; a touch is SIGBUS (SGN3). A file that grows later does not grow into it.
 #[allow(clippy::too_many_arguments)]
 fn map_file(
     me: u64,
@@ -1079,11 +1078,7 @@ fn map_file(
     // no stretch of what was there is ever left as the placeholder while the file's part is refused
     if fixed && avail > 0 && avail < size {
         let tail = size - avail;
-        let v = rt::sys::vmo_create_bytes(tail as u64, 0, rt::abi::vmo_flags::RESERVE);
-        if v.status != 0 {
-            return Err(12); // (before anything is replaced)
-        }
-        let hv = Own(v.a1 as u64);
+        let (hv, hole_flags) = past_end(tail, pf)?; // (before anything is replaced)
         let (done, st) = replace(me, fv.0, addr, fvoff as usize, avail, pf_file);
         if done > 0 {
             cut(&mut maps, &mut gone, &mut rel, addr, addr + done);
@@ -1093,7 +1088,7 @@ fn map_file(
         if st != 0 {
             return Err(errno(st));
         }
-        let (d2, st2) = replace(me, hv.0, addr + avail, 0, tail, 0);
+        let (d2, st2) = replace(me, hv.0, addr + avail, 0, tail, hole_flags);
         if d2 > 0 {
             cut(
                 &mut maps,
@@ -1113,13 +1108,9 @@ fn map_file(
     // the whole range, or the part past the file when there is one, is a placeholder nothing can touch
     let mut base = addr;
     if avail < size {
-        let v = rt::sys::vmo_create_bytes(size as u64, 0, rt::abi::vmo_flags::RESERVE);
-        if v.status != 0 {
-            return Err(12);
-        }
-        let hv = Own(v.a1 as u64);
+        let (hv, hole_flags) = past_end(size, pf)?;
         if fixed {
-            let (done, st) = replace(me, hv.0, addr, 0, size, 0);
+            let (done, st) = replace(me, hv.0, addr, 0, size, hole_flags);
             if done > 0 {
                 cut(&mut maps, &mut gone, &mut rel, addr, addr + done);
                 maps.insert(hole_piece(addr, done));
@@ -1128,7 +1119,14 @@ fn map_file(
                 return Err(mem_errno(st));
             }
         } else {
-            let r = rt::sys::process_map(me, hv.0, 0, 0, size as u64, rt::abi::map_flags::ANYWHERE);
+            let r = rt::sys::process_map(
+                me,
+                hv.0,
+                0,
+                0,
+                size as u64,
+                hole_flags | rt::abi::map_flags::ANYWHERE,
+            );
             if r.status != 0 {
                 return Err(mem_errno(r.status));
             }
@@ -1172,6 +1170,27 @@ fn map_file(
         return Err(errno(st));
     }
     Ok(base)
+}
+
+/// The VMO a file mapping's pages past the end of the file are mapped from, `len` bytes of it, and the flags of that mapping: a pager's VMO whose
+/// pager is gone, so that a touch of it is a PAGER exception (SIGBUS, as on a host, caught or not; SGN3) and nothing is ever committed. A job
+/// that may make no pager gets memory nothing may touch instead (SIGSEGV).
+fn past_end(len: usize, pf: u64) -> Result<(Own, u64), c_int> {
+    let p = rt::sys::pager_create();
+    if p.status == 0 {
+        let v = rt::sys::pager_create_vmo(p.a1 as u64, 1, len as u64, 0);
+        // (the user end's last handle: the pager is dead from here)
+        rt::sys::handle_close(p.a2 as u64);
+        rt::sys::handle_close(p.a1 as u64);
+        if v.status == 0 {
+            return Ok((Own(v.a1 as u64), pf | rt::abi::map_flags::MAY_WAIT));
+        }
+    }
+    let v = rt::sys::vmo_create_bytes(len as u64, 0, rt::abi::vmo_flags::RESERVE);
+    if v.status != 0 {
+        return Err(12);
+    }
+    Ok((Own(v.a1 as u64), 0))
 }
 
 /// `MAP_FIXED`: `[at, at + len)` replaced by VMO `vmo` from `off` (`process_map` with REPLACE). A range the kernel will not replace at once
