@@ -32239,15 +32239,21 @@ fn sending_a_waited_handle_ends_a_siblings_wait() -> Outcome {
     Ok(())
 }
 
+static REFUSED_PORT: AtomicU32 = AtomicU32::new(0);
 static REFUSED_STOP: AtomicU32 = AtomicU32::new(0);
 static WAITS_WRONG: AtomicU32 = AtomicU32::new(0);
 static WAITS_WRONG_STATUS: AtomicU32 = AtomicU32::new(0);
 
-/// `arg` is an event handle nobody signals: short waits on it, each of which must end TIMED_OUT and not before its deadline.
+/// `arg` is an event or a port handle nobody signals (`REFUSED_PORT`): short waits on it, each of which must end TIMED_OUT and not before its
+/// deadline. (200: about one wait in three failed before the fix, and on one hart each wait costs a time slice, the writer never sleeping.)
 extern "C" fn worker_short_waits(arg: usize) -> ! {
-    for _ in 0..2000 {
+    for _ in 0..200 {
         let deadline = sys::clock_ns() + 100_000;
-        let r = sys::object_wait_ns(arg as u64, 1 << 24, deadline);
+        let r = if REFUSED_PORT.load(Ordering::SeqCst) != 0 {
+            sys::port_wait_ns(arg as u64, deadline)
+        } else {
+            sys::object_wait_ns(arg as u64, 1 << 24, deadline)
+        };
         if st(r) != Some(S::TimedOut) || sys::clock_ns() < deadline {
             WAITS_WRONG_STATUS.store(r.status as u32, Ordering::SeqCst);
             WAITS_WRONG.fetch_add(1, Ordering::SeqCst);
@@ -32257,11 +32263,40 @@ extern "C" fn worker_short_waits(arg: usize) -> ! {
     sys::thread_exit(0)
 }
 
+/// Sends naming `h` to the full queue of `a`'s peer, each refused, while a sibling makes short waits on `h`.
+fn refused_sends_under_waits(a: u64, h: u64) -> Outcome {
+    REFUSED_STOP.store(0, Ordering::SeqCst);
+    WAITS_WRONG.store(0, Ordering::SeqCst);
+    let t = new_thread(worker_short_waits, h as usize)?;
+    let hs = [h];
+    let end = sys::clock_get() + SLOW_MS;
+    let mut sent = Some(S::ShouldWait);
+    while REFUSED_STOP.load(Ordering::SeqCst) == 0
+        && sys::clock_get() < end
+        && sent == Some(S::ShouldWait)
+    {
+        sent = st(sys::channel_write(a, b"x".as_ptr(), 1, hs.as_ptr(), 1));
+    }
+    let r = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + SLOW_MS);
+    sys::handle_close(t);
+    ensure_eq!(sent, Some(S::ShouldWait), "a send to a full queue");
+    ensure_eq!(st(r), Some(S::Ok), "the waiter ended");
+    ensure!(
+        WAITS_WRONG.load(Ordering::SeqCst) == 0,
+        "{} waits ended wrongly, the last with status {}",
+        WAITS_WRONG.load(Ordering::SeqCst),
+        WAITS_WRONG_STATUS.load(Ordering::SeqCst) as i32
+    );
+    Ok(())
+}
+
 /// A send that is refused moves nothing, and a sibling's wait on the handle it named never notices: the write takes the
 /// handle out of the table before it finds the peer's queue full and puts it back, and a wait that looked between the two
-/// ended TIMED_OUT before its deadline (or BAD_HANDLE) on a handle the process never lost.
+/// ended TIMED_OUT before its deadline (or BAD_HANDLE) on a handle the process never lost. `object_wait` on an event,
+/// then `port_wait` on a port.
 fn a_refused_send_leaves_a_siblings_wait_alone() -> Outcome {
     let ev = event()?;
+    let p = port()?;
     let (a, b) = channel()?;
     let mut queued = 0;
     while st(sys::channel_write(
@@ -32275,27 +32310,12 @@ fn a_refused_send_leaves_a_siblings_wait_alone() -> Outcome {
         queued += 1;
         ensure!(queued < 100_000, "the queue never filled");
     }
-    REFUSED_STOP.store(0, Ordering::SeqCst);
-    WAITS_WRONG.store(0, Ordering::SeqCst);
-    let t = new_thread(worker_short_waits, ev as usize)?;
-    let hs = [ev];
-    let end = sys::clock_get() + SLOW_MS;
-    while REFUSED_STOP.load(Ordering::SeqCst) == 0 && sys::clock_get() < end {
-        ensure_eq!(
-            st(sys::channel_write(a, b"x".as_ptr(), 1, hs.as_ptr(), 1)),
-            Some(S::ShouldWait),
-            "a send to a full queue"
-        );
-    }
-    let r = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + SLOW_MS);
-    ensure_eq!(st(r), Some(S::Ok), "the waiter ended");
-    ensure!(
-        WAITS_WRONG.load(Ordering::SeqCst) == 0,
-        "{} waits ended wrongly, the last with status {}",
-        WAITS_WRONG.load(Ordering::SeqCst),
-        WAITS_WRONG_STATUS.load(Ordering::SeqCst) as i32
-    );
+    REFUSED_PORT.store(0, Ordering::SeqCst);
+    refused_sends_under_waits(a, ev)?;
+    REFUSED_PORT.store(1, Ordering::SeqCst);
+    refused_sends_under_waits(a, p)?;
     sys::handle_close(ev);
+    sys::handle_close(p);
     sys::handle_close(a);
     sys::handle_close(b);
     Ok(())

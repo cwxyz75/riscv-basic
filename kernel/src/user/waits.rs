@@ -112,9 +112,11 @@ fn interrupt_vector_of(
     h: u64,
 ) -> Option<ipc::VectorRef> {
     let handles = ksys::Handles::new(cx.ht());
-    ipc::interrupt_kind_of(reg, &handles, Handle(h), abi::rights::Rights::WAIT)
-        .ok()
-        .and_then(|(_, v)| v)
+    settled(cx.ht(), || {
+        ipc::interrupt_kind_of(reg, &handles, Handle(h), abi::rights::Rights::WAIT)
+    })
+    .ok()
+    .and_then(|(_, v)| v)
 }
 
 /// `look`, a look at the caller's table with no lock, made again under its `HT` when it answered BAD_HANDLE: a write that may still be refused takes the handles
@@ -978,16 +980,18 @@ fn port_of(
     reg: &kcore::object::Registry<ipc::KObj>,
     h: Handle,
 ) -> Option<kcore::object::ObjId> {
-    let handles = ksys::Handles::new(cx.ht());
-    ipc::resolve(
-        reg,
-        &handles,
-        h,
-        Some(abi::info::kind::PORT),
-        abi::rights::Rights::WAIT,
-    )
+    settled(cx.ht(), || {
+        let handles = ksys::Handles::new(cx.ht());
+        ipc::resolve(
+            reg,
+            &handles,
+            h,
+            Some(abi::info::kind::PORT),
+            abi::rights::Rights::WAIT,
+        )
+        .map(|r| r.id)
+    })
     .ok()
-    .map(|r| r.id)
 }
 
 /// One sleep of `port_wait_many` on port `h`, until the port wakes it, the thread is killed or interrupted, or the deadline. Whether the port woke it
@@ -1157,9 +1161,30 @@ pub(super) fn port_wait_many(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply
     ksys::port_wait_many_report(got, deadline, take_interrupt)
 }
 
-/// One poll of the port over the caller's table (no `HT`: the records are written holding none, OSP4 part 3) and space.
+/// One poll of the port over the caller's table (no `HT`: the records are written holding none, OSP4 part 3) and space, made again when its BAD_HANDLE was
+/// a sibling's write that had the handle out for a moment (`settled`; a poll that says BAD_HANDLE took nothing).
 #[inline(never)]
 fn port_poll_free(
+    cx: &mut super::call::CallCx,
+    h: Handle,
+    shape: (u64, usize, usize),
+) -> Result<usize, ReplyErr> {
+    loop {
+        let r = port_poll_once(cx, h, shape);
+        let put_back = matches!(r, Err((Status::BadHandle, ..)))
+            && settled(cx.ht(), || {
+                ipc::resolve_entry(&ksys::Handles::new(cx.ht()), h, abi::rights::Rights::WAIT)
+            })
+            .is_ok();
+        if !put_back {
+            return r;
+        }
+    }
+}
+
+/// [`port_poll_free`]'s poll (a frame of its own: KT13).
+#[inline(never)]
+fn port_poll_once(
     cx: &mut super::call::CallCx,
     h: Handle,
     (buf, cap, rec): (u64, usize, usize),
