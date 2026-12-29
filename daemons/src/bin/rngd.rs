@@ -24,7 +24,7 @@
 #![no_std]
 #![no_main]
 
-use falloc::{FVec, Reserved};
+use falloc::{FVec, OrAbort, Reserved};
 use proto::devmgr;
 use proto::random as pr;
 use proto::startup::Role;
@@ -270,6 +270,8 @@ struct Rngd {
     clients: u64,
     /// The first seed was asked for again after a failure.
     retried: bool,
+    /// The reply to a read is built here (room for the largest, taken at startup).
+    out: FVec<u8>,
 }
 
 /// A read that waits for the seed.
@@ -374,38 +376,29 @@ impl Rngd {
         }
     }
 
-    /// A reply with `status` and no bytes.
+    /// A reply with `status` and no bytes (on the stack: it needs no memory).
     fn reply_status(&mut self, rq: Req, txid: u32, status: i32) {
-        match pr::try_encode_reply(txid, status, &[]) {
-            Some(b) => {
-                let _ = self.core.reply(rq, b, None);
-            }
-            None => self.core.close_conn(rq.key),
-        }
+        let _ = self
+            .core
+            .reply_copy(rq, &pr::reply_header(txid, status), None);
     }
 
-    /// Answer a read from the seeded generator. (The buffer and the reply are built without an abort: a refusal is NO_MEMORY, or the end of this connection if
-    /// not even that fits.)
+    /// Answer a read from the seeded generator. The reply is built in the buffer reserved at startup (`out`), which holds the largest read, so no
+    /// read is refused for memory.
     fn serve(&mut self, rq: Req, txid: u32, n: usize) {
-        let reply = if let Ok(mut out) = FVec::try_with_capacity(n) {
-            out.try_resize(n, 0).reserved();
-            let r = if self.drbg.fill(&mut out) {
-                self.served += n as u64;
-                pr::try_encode_reply(txid, pr::status::OK, &out)
-            } else {
-                pr::try_encode_reply(txid, pr::status::NOT_SEEDED, &[])
-            };
-            out.fill(0);
-            r
-        } else {
-            pr::try_encode_reply(txid, pr::status::NO_MEMORY, &[])
+        self.out.clear();
+        self.out.try_resize(pr::REPLY_HEADER + n, 0).reserved();
+        let Some((head, bytes)) = self.out.split_at_mut_checked(pr::REPLY_HEADER) else {
+            return;
         };
-        match reply {
-            Some(b) => {
-                let _ = self.core.reply(rq, b, None);
-            }
-            None => self.core.close_conn(rq.key),
+        head.copy_from_slice(&pr::reply_header(txid, pr::status::OK));
+        if self.drbg.fill(bytes) {
+            self.served += n as u64;
+            let _ = self.core.reply_copy(rq, &self.out, None);
+        } else {
+            self.reply_status(rq, txid, pr::status::NOT_SEEDED);
         }
+        self.out.fill(0);
     }
 }
 
@@ -450,15 +443,7 @@ impl Service for Rngd {
         }
         let (txid, n) = match pr::decode_request(msg) {
             Ok(x) => x,
-            Err(Some(t)) => {
-                match pr::try_encode_reply(t, pr::status::BAD_REQUEST, &[]) {
-                    Some(b) => {
-                        let _ = self.core.reply(rq, b, None);
-                    }
-                    None => self.core.close_conn(key),
-                }
-                return;
-            }
+            Err(Some(t)) => return self.reply_status(rq, t, pr::status::BAD_REQUEST),
             Err(None) => return self.core.violation(key),
         };
         // a reseed is asked for in the background: nobody waits for it, and the seeded generator serves meanwhile
@@ -558,6 +543,7 @@ pub fn app_main() -> i32 {
         waiting: FVec::new(),
         clients: 0,
         retried: false,
+        out: FVec::try_with_capacity(pr::REPLY_HEADER + pr::MAX_READ).or_abort("the reply buffer"),
     };
     // the device's interrupt is an event of the port, and the first read is asked for now; the service publishes at once and answers when the seed comes
     if let Some(dev) = d.dev.as_ref() {

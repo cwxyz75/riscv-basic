@@ -1034,6 +1034,7 @@ impl Netd {
                     },
                 ) {
                     Ok(k) => {
+                        self.core.bare_replies(k);
                         self.eps.insert_reserved(ep, k).reserved();
                         self.opened(rq, txid, port);
                     }
@@ -1448,6 +1449,7 @@ impl Netd {
                 };
                 match self.core.try_add_conn(ch, account, Conn::Stream(boxed)) {
                     Ok(k) => {
+                        self.core.bare_replies(k);
                         if let Some(Conn::Stream(st)) = self.core.conn_mut(k) {
                             st.key = k;
                         }
@@ -1507,6 +1509,7 @@ impl Netd {
                     },
                 ) {
                     Ok(k) => {
+                        self.core.bare_replies(k);
                         self.listeners.insert_reserved(lid, k).reserved();
                         self.opened(rq, txid, local_port);
                     }
@@ -1877,7 +1880,10 @@ impl Netd {
             return refuse(self, pn::status::NO_MEMORY);
         };
         let skey = match self.core.try_add_conn(ch, account, Conn::Stream(boxed)) {
-            Ok(k) => k,
+            Ok(k) => {
+                self.core.bare_replies(k);
+                k
+            }
             Err(e) => {
                 put_back(self);
                 return refuse(self, status_of_refusal(e));

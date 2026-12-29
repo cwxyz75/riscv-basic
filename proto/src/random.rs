@@ -11,6 +11,7 @@ pub const OP_READ_NOWAIT: u16 = 2;
 /// The most one request may ask for.
 pub const MAX_READ: usize = 4096;
 pub const REQUEST_LEN: usize = 8;
+pub const REPLY_HEADER: usize = 8;
 
 pub mod status {
     pub const OK: i32 = 0;
@@ -82,11 +83,11 @@ pub fn encode_reply_into(
     e.done()
 }
 
-/// [`encode_reply`] without an abort: the reply, else the header alone with `NO_MEMORY`, else `None` (the caller ends the connection).
-pub fn try_encode_reply(txid: u32, status: i32, bytes: &[u8]) -> Option<FVec<u8>> {
-    encode_reply(txid, status, bytes)
-        .or_else(|_| encode_reply(txid, status::NO_MEMORY, &[]))
-        .ok()
+/// The header of a reply (its whole, when there are no bytes), on the stack: a refusal is made with no allocation.
+pub fn reply_header(txid: u32, status: i32) -> [u8; REPLY_HEADER] {
+    let t = txid.to_le_bytes();
+    let s = status.to_le_bytes();
+    [t[0], t[1], t[2], t[3], s[0], s[1], s[2], s[3]]
 }
 
 pub fn decode_reply(b: &[u8]) -> Option<(u32, i32, &[u8])> {

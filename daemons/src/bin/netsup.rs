@@ -229,7 +229,7 @@ fn claim_request(
         Ok((t, DStatus::Ok, Some(c))) if t == txid && nh == c.handles() => c,
         Ok((t, DStatus::NoDevice, _)) if t == txid => return Err(Fail::Code(13)),
         Ok((t, DStatus::Busy, _)) if t == txid => return Err(Fail::Code(14)),
-        Ok((t, DStatus::NoMemory, _)) if t == txid => return Err(Fail::Room),
+        Ok((t, DStatus::NoMemory | DStatus::Quota, _)) if t == txid => return Err(Fail::Room),
         Err(devmgr::DecodeError::NoMemory) => {
             close(&hs[..nh]);
             // (the message that follows a claim is dropped by the next request's read)
