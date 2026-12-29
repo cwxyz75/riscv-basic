@@ -363,12 +363,25 @@ fn parked(thread: u64) -> bool {
 
 fn answer(m: &[u64; 5], thread: u64, exception: u64) {
     let (how, kept) = fault_of(m, thread);
-    // (a process that is ending discards its exceptions: nothing to do about a refusal)
-    sys::exception_resume(exception, how);
-    sys::handle_close(exception);
     if !kept {
         sys::handle_close(thread);
     }
+    if how != rt::abi::exception::RETRY {
+        pass_on(exception);
+        return;
+    }
+    // The handler the resume starts may `fork` at once, and the child must not get a copy of the exception's handle: the table's lock, which
+    // `fork` holds over its copy, is held until it is closed. (A thread that is given a handler held no lock of the table's when it faulted.)
+    let _table = crate::sig::table();
+    // (a process that is ending discards its exceptions: nothing to do about a refusal)
+    sys::exception_resume(exception, how);
+    sys::handle_close(exception);
+}
+
+/// Offer an exception on as one nobody took: closing its unanswered handle does that, so there is no moment when the thread runs on and the handle is
+/// still here to be copied by a `fork`, and no lock is needed (the thread that faulted may hold the table's).
+fn pass_on(exception: u64) {
+    sys::handle_close(exception);
 }
 
 /// Answer the exception when its thread has parked: the port says (the signal thread waits for no one thread). With no room for that, the
@@ -394,10 +407,12 @@ fn wait_for_park(m: &[u64; 5], thread: u64, exception: u64) {
         if b.status == 0 {
             return;
         }
+        if let Some(me) = crate::compat::my_process() {
+            sys::process_unmap_range(me, page as u64, PAGE as u64);
+        }
     }
-    sys::exception_resume(exception, rt::abi::exception::NEXT);
-    sys::handle_close(exception);
     sys::handle_close(thread);
+    pass_on(exception);
 }
 
 /// The thread of a [`Pending`] exception has parked (or ended).

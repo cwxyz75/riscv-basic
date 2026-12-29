@@ -19,6 +19,7 @@
 //! through [`block_on`] or one of the waits here, which end as `cfmt::sigwait` says.
 
 use crate::errno;
+use crate::setjmp::{DEPTH_WORD, MASK_SAVED_WORD, MASK_WORD, PARKED_WORD};
 use core::ffi::{c_int, c_long};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use rt::abi::signals as sg;
@@ -276,11 +277,11 @@ extern "C" fn __os_setjmp_mark(env: *mut u64) -> c_int {
     // SAFETY: the two words of the caller's `jmp_buf` that follow the registers (`setjmp.rs`).
     unsafe {
         // (and the signal frames live below: a `siglongjmp` out of a handler drops its frame)
-        env.add(26).write(
+        env.add(PARKED_WORD).write(
             u64::from(me.nparked.load(Ordering::Relaxed))
                 | u64::from(me.frames.load(Ordering::Relaxed)) << 32,
         );
-        env.add(27)
+        env.add(DEPTH_WORD)
             .write(u64::from(me.depth.load(Ordering::Relaxed)));
     }
     0
@@ -290,16 +291,21 @@ extern "C" fn __os_setjmp_mark(env: *mut u64) -> c_int {
 /// the depth is the frame's.
 #[no_mangle]
 extern "C" fn __os_longjmp_mark(env: *const u64) {
-    // SAFETY: a `jmp_buf` is 30 words.
-    if unsafe { env.add(28).read() } != 0 {
+    // SAFETY: a `jmp_buf` is `JMP_BUF_WORDS` words.
+    if unsafe { env.add(MASK_SAVED_WORD).read() } != 0 {
         // (the entry is left before the jump: a signal the mask lets in is delivered first, as with glibc)
         let _entry = enter();
         // SAFETY: as above.
-        swap_blocked(unsafe { env.add(29).read() });
+        swap_blocked(unsafe { env.add(MASK_WORD).read() });
     }
     let me = me();
     // SAFETY: as in [`__os_setjmp_mark`].
-    let (word, depth) = unsafe { (env.add(26).read(), env.add(27).read() as u32) };
+    let (word, depth) = unsafe {
+        (
+            env.add(PARKED_WORD).read(),
+            env.add(DEPTH_WORD).read() as u32,
+        )
+    };
     let (parked, frames) = (word as u32, (word >> 32) as u32);
     if frames < me.frames.load(Ordering::Relaxed) {
         me.frames.store(frames, Ordering::Relaxed);
@@ -310,14 +316,14 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
     me.depth.store(depth, Ordering::Relaxed);
 }
 
-/// `sigsetjmp`'s half before the registers are saved: the mask, if asked, in words 28 and 29. Returns `env` (the macro names it once).
+/// `sigsetjmp`'s half before the registers are saved: the mask, if asked, in the words after the depth. Returns `env` (the macro names it once).
 #[no_mangle]
 extern "C" fn __os_sigsetjmp_mask(env: *mut u64, save: c_int) -> *mut u64 {
     let mask = me().mask.load(Ordering::Relaxed);
-    // SAFETY: a `jmp_buf` is 30 words.
+    // SAFETY: a `jmp_buf` is `JMP_BUF_WORDS` words.
     unsafe {
-        env.add(28).write(u64::from(save != 0));
-        env.add(29).write(mask);
+        env.add(MASK_SAVED_WORD).write(u64::from(save != 0));
+        env.add(MASK_WORD).write(mask);
     }
     env
 }

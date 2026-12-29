@@ -70099,7 +70099,7 @@ fn a_c_program_sets_close_on_exec_on_every_call_that_makes_a_descriptor() -> Out
 /// waits for a byte; the parent's read of the pipe ends (it hangs while the waiting child holds a copy, and the program's own 20-second bound ends the test), so does the far
 /// end of a socketpair the child held and did not close, the program ends 0 when told, a `vfork` child's `exec` lets go of nothing of its parent's, and a standard stream
 /// marked close-on-exec is not passed to a started program (the pipe's reader hears the end at once). The exit status names the step that failed (3: the 20-second bound; 10 to 19: the
-/// `fork` case, 40 to 49 the same after a `vfork`; 60 and up: the standard stream).
+/// `fork` case, 40 to 49 the same after a `vfork`; 71 to 75: the signal mask after a `vfork` child's `_exit`; 80 to 86: the standard stream).
 fn a_reader_sees_the_end_when_an_exec_ed_writer_exits() -> Outcome {
     let code = ctest_case_with(
         &[b"ctest", b"cloexec", b"exec", b"/tmp"],

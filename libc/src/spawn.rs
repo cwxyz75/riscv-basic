@@ -10,6 +10,7 @@
 
 use crate::errno;
 use crate::fd::{Entry, Passing, Spawned};
+use crate::setjmp::{JmpBuf, JMP_BUF_WORDS};
 use crate::sync::Mutex;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -913,7 +914,7 @@ unsafe fn current_env() -> Vec<Vec<u8>> {
 
 /// Where `vfork` was called (the `setjmp` layout), and which thread is a `vfork` child now (its owner id; 0 for none).
 #[no_mangle]
-pub static mut VFORK_BUF: [u64; 28] = [0; 28];
+pub static mut VFORK_BUF: JmpBuf = [0; JMP_BUF_WORDS];
 #[no_mangle]
 pub static VFORK_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 /// One `vfork` child at a time in a process: where it comes back to and what its end restores are single. Held from `vfork` until
