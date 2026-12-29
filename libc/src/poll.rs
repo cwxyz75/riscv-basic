@@ -339,6 +339,34 @@ impl State {
         Ok(())
     }
 
+    /// The signalfd registrations that a signal sent to the calling thread alone makes readable, which no event says. An edge one is named when
+    /// such a signal is new to it (kept in `seen_in`, which only stream ends' looks use otherwise).
+    fn own_signals(&mut self) -> Vec<Id> {
+        let own = crate::sig::own_pending();
+        let mut out = Vec::new();
+        let garbage = &mut self.garbage;
+        for (id, reg) in &mut self.regs {
+            let Desc::Special(s) = &reg.desc else {
+                continue;
+            };
+            if !reg.armed || reg.want() & POLLIN == 0 {
+                continue;
+            }
+            let Some(s) = s.upgrade() else { continue };
+            let bits = s.signal_mask().map_or(0, |m| m & own);
+            garbage.push(Held::Special(s));
+            let new = if reg.edge() {
+                bits & !reg.seen_in.replace(bits).unwrap_or(0)
+            } else {
+                bits
+            };
+            if new != 0 {
+                out.push(*id);
+            }
+        }
+        out
+    }
+
     fn prune(&mut self, port: u64) {
         if self.regs.len() < self.prune_at {
             return;
@@ -624,10 +652,12 @@ impl Set {
         let port = self.port();
         let mut wait_until = deadline;
         let mut found = Vec::new();
+        let own;
         {
             let mut st = self.state.lock();
             let r = self.take_marks(&mut st);
-            if !st.always.is_empty() || !st.due.is_empty() {
+            own = st.own_signals();
+            if !st.always.is_empty() || !st.due.is_empty() || !own.is_empty() {
                 wait_until = 0;
             }
             let garbage = core::mem::take(&mut st.garbage);
@@ -698,7 +728,7 @@ impl Set {
             crate::reactor::hear_child(kind, child);
         }
         let mut st = self.state.lock();
-        let r = self.report(&mut st, &keys, max, &mut found);
+        let r = self.report(&mut st, (&own, &keys), max, &mut found);
         let garbage = core::mem::take(&mut st.garbage);
         drop(st);
         drop(garbage);
@@ -710,7 +740,7 @@ impl Set {
     fn report(
         &self,
         st: &mut State,
-        keys: &[u64],
+        (own, keys): (&[Id], &[u64]),
         max: usize,
         found: &mut Vec<(u64, i16)>,
     ) -> Result<bool, c_int> {
@@ -730,6 +760,11 @@ impl Set {
             st.due_after = id;
             taken.insert(id);
             note(self.tell_one(st, id, found));
+        }
+        for &id in own {
+            if found.len() < max && taken.insert(id) {
+                note(self.tell_one(st, id, found));
+            }
         }
         for &k in keys {
             let Some(id) = st.binds.owner(k) else {

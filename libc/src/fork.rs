@@ -138,9 +138,10 @@ static PARENT_PID: AtomicU32 = AtomicU32::new(0);
 static REMAP_PTR: AtomicUsize = AtomicUsize::new(0);
 static REMAP_LEN: AtomicUsize = AtomicUsize::new(0);
 /// A `fork` is being made (a handler that forks again would deadlock on the plan: refused with `EAGAIN`).
+static IN_FORK: AtomicBool = AtomicBool::new(false);
+
 /// The library depth of `fork`'s caller, for the child.
 static FORK_DEPTH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-static IN_FORK: AtomicBool = AtomicBool::new(false);
 
 type Handler = Option<unsafe extern "C" fn()>;
 

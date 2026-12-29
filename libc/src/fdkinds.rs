@@ -294,6 +294,14 @@ impl Special {
         self.watchers.lock().add(set);
     }
 
+    /// The signals a signalfd reads; `None` for anything else.
+    pub(crate) fn signal_mask(&self) -> Option<u64> {
+        match &self.kind {
+            Kind::Signal(s) => Some(s.mask.load(Ordering::SeqCst)),
+            _ => None,
+        }
+    }
+
     /// What `poll` and epoll are told of it, asked for `want`.
     pub fn look(&self, want: i16) -> Look {
         let mut watch = Vec::new();
@@ -330,9 +338,6 @@ impl Special {
                 }
             }
             Kind::Signal(s) => {
-                // (the event says what the last thread to publish saw, a signal sent to it alone included: said again as this thread
-                // sees it, or a wait here would not sleep on another's)
-                crate::sig::publish_signals();
                 let event = s.event.load(Ordering::Acquire);
                 if want & POLLIN != 0 && event != 0 {
                     watch.push(Watch {

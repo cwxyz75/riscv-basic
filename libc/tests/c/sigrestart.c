@@ -3,6 +3,7 @@
  * case exits 0, or with the line of the check that failed (which it also prints). */
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <setjmp.h>
@@ -11,6 +12,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/random.h>
+#include <sys/signalfd.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -122,7 +126,9 @@ static void interrupted(int what, int flags, int after) {
 static void asks(int sig) {
     struct stat st;
     (void)sig;
+    unsigned char r[8];
     stat("/tmp", &st);
+    getrandom(r, sizeof r, 0); /* a wait of the library's own, which starts its marks afresh */
     __atomic_add_fetch(&hits, 1, __ATOMIC_SEQ_CST);
 }
 
@@ -197,6 +203,43 @@ static void futex_waits(void) {
         CHECK(pthread_join(t, &r) == 0);
         CHECK(r == &t && hits == 3);
     }
+}
+
+/* A signal sent to one thread makes its signalfd readable to that thread, in `poll` and in an epoll set, whatever another thread looked at between. */
+static int sfd;
+
+static void *looks(void *a) {
+    struct pollfd p = {sfd, POLLIN, 0};
+    CHECK(poll(&p, 1, 0) == 0);
+    return a;
+}
+
+static void signalfds(void) {
+    sigset_t set, old;
+    struct signalfd_siginfo info;
+    struct epoll_event ev = {EPOLLIN, {0}}, got;
+    struct pollfd p;
+    pthread_t t;
+    int ep;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    CHECK(pthread_sigmask(SIG_BLOCK, &set, &old) == 0);
+    CHECK((sfd = signalfd(-1, &set, 0)) >= 0);
+    CHECK((ep = epoll_create1(0)) >= 0);
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, sfd, &ev) == 0);
+    p.fd = sfd;
+    p.events = POLLIN;
+    CHECK(poll(&p, 1, 0) == 0 && epoll_wait(ep, &got, 1, 0) == 0);
+    CHECK(raise(SIGUSR1) == 0);
+    CHECK(pthread_create(&t, NULL, looks, NULL) == 0);
+    CHECK(pthread_join(t, NULL) == 0);
+    CHECK(poll(&p, 1, 2000) == 1);
+    CHECK(epoll_wait(ep, &got, 1, 2000) == 1);
+    CHECK(read(sfd, &info, sizeof info) == sizeof info && info.ssi_signo == SIGUSR1);
+    CHECK(poll(&p, 1, 0) == 0 && epoll_wait(ep, &got, 1, 0) == 0);
+    close(ep);
+    close(sfd);
+    CHECK(pthread_sigmask(SIG_SETMASK, &old, NULL) == 0);
 }
 
 /* A child of `fork` is in the program's code, outside the library, as its parent was. */
@@ -432,6 +475,7 @@ int sigrestart_test(const char *which, const char *dir) {
         write_once();
         two();
         futex_waits();
+        signalfds();
     } else if (!strcmp(which, "nested")) {
         nested();
     } else if (!strcmp(which, "jumps")) {

@@ -125,10 +125,10 @@ impl Drop for Held<'_> {
         // (before the lock goes: the guard inside is dropped after this)
         let pending = self.state.table.pending;
         PENDING.store(pending, Ordering::SeqCst);
-        // (a signalfd says what is pending for the process and for the thread that changes something)
-        let both = pending | me().pending.load(Ordering::SeqCst);
+        // (a signalfd's event says what is pending for the process, which every thread sees. What was sent to one thread alone is that thread's to
+        // find: its looks count it in, and a wait of a set asks before it sleeps, `poll.rs`)
         for s in &self.state.signalfds {
-            s.publish(both);
+            s.publish(pending);
         }
     }
 }
@@ -525,6 +525,11 @@ pub fn pending() -> u64 {
     PENDING.load(Ordering::SeqCst) | me().pending.load(Ordering::SeqCst)
 }
 
+/// The signals sent to the calling thread alone.
+pub(crate) fn own_pending() -> u64 {
+    me().pending.load(Ordering::SeqCst)
+}
+
 /// Take `sig` from the thread's set, or else the process's. The caller holds the table's lock.
 fn take_one(t: &mut Held<'_>, sig: c_int) {
     let me = me();
@@ -749,6 +754,8 @@ fn deliver_from(mut look: bool) -> Delivered {
             }
             f => {
                 me.mask.store(blocked, Ordering::Relaxed);
+                // (what the handlers before it made of the call, whatever this one does inside: a wait of its own clears the marks)
+                let heard = me.ran.load(Ordering::Relaxed);
                 // (the handler is the program's code: depth 0, and what it calls is an entry of its own)
                 callback(|| {
                     if flags & SA_SIGINFO != 0 {
@@ -767,8 +774,8 @@ fn deliver_from(mut look: bool) -> Delivered {
                 if flags & SA_RESTART == 0 {
                     out.restart = false;
                 }
-                me.ran.fetch_or(
-                    if flags & SA_RESTART == 0 { 3 } else { 1 },
+                me.ran.store(
+                    heard | if flags & SA_RESTART == 0 { 3 } else { 1 },
                     Ordering::Relaxed,
                 );
             }
