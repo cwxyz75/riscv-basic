@@ -24,6 +24,7 @@ pub mod launch;
 pub mod memd;
 pub mod net;
 pub mod netledger;
+pub mod pid;
 pub mod procfs;
 pub mod random;
 pub mod spawn;

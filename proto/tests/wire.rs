@@ -770,7 +770,7 @@ fn file_framing_errors() {
         );
     }
     assert_eq!(op::handles(op::LOCK_RIGHTS), Some(1));
-    assert_eq!(op::handles(41), None);
+    assert_eq!(op::handles(42), None);
     assert_eq!(file::op::handles(99), None);
 }
 
@@ -910,6 +910,7 @@ fn directory_entries_pack_and_unpack() {
 #[test]
 fn launch_golden_and_errors() {
     let sp = Spawn {
+        bound: false,
         txid: 1,
         image_offset: 0x10,
         image_len: 0x100,
@@ -930,10 +931,11 @@ fn launch_golden_and_errors() {
         Err(LaunchError::BadLength)
     );
     let mut bad_op = want.clone();
-    bad_op[4] = 2;
+    bad_op[4] = 3;
     assert_eq!(launch::decode_spawn(&bad_op), Err(LaunchError::BadOp));
     // OD247: the two bytes that were reserved carry the program's process allowance (0: the default, 256)
     let with = Spawn {
+        bound: false,
         processes: 16,
         ..sp.clone()
     };
@@ -949,6 +951,7 @@ fn launch_golden_and_errors() {
     huge[16..24].copy_from_slice(&(1u64 << 33).to_le_bytes());
     assert_eq!(launch::decode_spawn(&huge).unwrap().image_len, 1 << 33);
     let big_image = Spawn {
+        bound: false,
         image_len: 1 << 33,
         ..with.clone()
     };
@@ -970,31 +973,31 @@ fn launch_golden_and_errors() {
     );
     assert_eq!(launch::decode_reply(&[0u8; 7]), None);
     assert_eq!(launch::MAX_HANDLES, 253);
-    // AVR4: the reply, golden (txid 9, status -108, version 2), and what is refused
+    // AVR4: the reply, golden (txid 9, status -108, version 3), and what is refused
     assert_eq!(
         launch::encode_reply(9, -108).unwrap().to_vec(),
-        hex("09 00 00 00 94 ff ff ff 02 00 00 00")
+        hex("09 00 00 00 94 ff ff ff 03 00 00 00 00 00 00 00")
     );
     assert_eq!(
         launch::encode_reply(0x0102_0304, 0).unwrap().to_vec(),
-        hex("04 03 02 01 00 00 00 00 02 00 00 00")
+        hex("04 03 02 01 00 00 00 00 03 00 00 00 00 00 00 00")
     );
     assert_eq!(
-        launch::decode_reply(&hex("04 03 02 01 00 00 00 00 02 00 00 00")),
+        launch::decode_reply(&hex("04 03 02 01 00 00 00 00 03 00 00 00 00 00 00 00")),
         Some((0x0102_0304, 0))
     );
     // the old reply (`txid, status`, eight bytes) is refused, as is any other version or length
     assert_eq!(launch::decode_reply(&hex("09 00 00 00 94 ff ff ff")), None);
     assert_eq!(
-        launch::decode_reply(&hex("09 00 00 00 94 ff ff ff 01 00 00 00")),
+        launch::decode_reply(&hex("09 00 00 00 94 ff ff ff 02 00 00 00 00 00 00 00")),
         None
     );
     assert_eq!(
-        launch::decode_reply(&hex("09 00 00 00 94 ff ff ff 03 00 00 00")),
+        launch::decode_reply(&hex("09 00 00 00 94 ff ff ff 04 00 00 00 00 00 00 00")),
         None
     );
     assert_eq!(
-        launch::decode_reply(&hex("09 00 00 00 94 ff ff ff 02 00 00 00 00")),
+        launch::decode_reply(&hex("09 00 00 00 94 ff ff ff 03 00 00 00 00 00 00 00 00")),
         None
     );
     // success carries the process and the program's job; a refusal none
@@ -1810,7 +1813,8 @@ fn the_new_operations_have_numbers_handle_counts_and_kinds() {
         "MKSOCK carries the owner's handle (SKT6)"
     );
     assert_eq!(op::handles(40), Some(0), "CONNSOCK carries none");
-    assert_eq!(op::handles(41), None, "41 is not defined");
+    assert_eq!(op::handles(41), Some(0), "TAG carries none (SGN6)");
+    assert_eq!(op::handles(42), None, "42 is not defined");
     assert_eq!(
         [
             file::status::NO_ATTR,
@@ -2307,7 +2311,14 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
     // DSC2: the descriptor bundle (61 to 63, the standard streams' streams of STR9, are retired)
     assert_eq!(Role::from_u32(64), Some(Role::Descriptors));
     assert_eq!(Role::Descriptors.to_u32(), 64);
-    for retired in [61, 62, 63, 65] {
+    // SGN6: a process's connection to the process server, and a connection that is no process's
+    assert_eq!(Role::from_u32(65), Some(Role::Process));
+    assert_eq!(Role::from_u32(66), Some(Role::ServicePid));
+    assert_eq!(
+        (Role::Process.to_u32(), Role::ServicePid.to_u32()),
+        (65, 66)
+    );
+    for retired in [61, 62, 63, 67] {
         assert_eq!(Role::from_u32(retired), None);
     }
     assert_eq!(

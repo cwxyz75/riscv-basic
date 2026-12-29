@@ -171,6 +171,10 @@ pub enum Role {
     /// descriptions a C program passes to the program it starts (`fdbundle`). The shell and the launcher pass it on unread; the C library reads it to its end
     /// before `main`. Present only when the starter sent one.
     Descriptors = 64,
+    /// A process's own connection to the process server (SGN6, `proto::pid`): the server knows the process by it.
+    Process = 65,
+    /// A connection to the process server that is no process's: the launcher binds programs on it, `procd` reads through it.
+    ServicePid = 66,
 }
 
 /// The queues a driver's startup message can name an interrupt for: MSI-X's 2048 table entries less the configuration entry (hardware,
@@ -252,6 +256,8 @@ impl Role {
             Role::OwnJob => 59,
             Role::ServiceLaunchSecond => 60,
             Role::Descriptors => 64,
+            Role::Process => 65,
+            Role::ServicePid => 66,
             Role::DeviceIrqQueue(n) => DEVICE_IRQ_QUEUE_BASE + u32::from(n),
         }
     }
@@ -315,6 +321,8 @@ impl Role {
             59 => Role::OwnJob,
             60 => Role::ServiceLaunchSecond,
             64 => Role::Descriptors,
+            65 => Role::Process,
+            66 => Role::ServicePid,
             _ => return None,
         })
     }

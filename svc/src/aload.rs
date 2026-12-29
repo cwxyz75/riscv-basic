@@ -77,6 +77,11 @@ pub trait Env {
     fn handle_replace(&mut self, h: u64, rights: u32) -> Result<u64, i32>;
     fn process_kill(&mut self, proc: u64);
     fn close(&mut self, h: u64);
+    /// The last thing before `proc` is given its startup message and started (SGN6: it is bound to the process server). A non-zero status
+    /// refuses the start: everything made is released.
+    fn before_start(&mut self, _proc: u64) -> i32 {
+        0
+    }
 }
 
 /// The rights a launcher gives its caller on a started process: wait, inspect, end, stop and continue it, and pass the handle on; not START,
@@ -229,6 +234,10 @@ pub fn start_process<E: Env>(
     handles: &[u64],
     moved: &mut bool,
 ) -> Result<(), SpawnError> {
+    let gate = env.before_start(proc);
+    if gate != 0 {
+        return Err(sys_err(gate));
+    }
     let (mine, theirs) = env.channel_create().map_err(sys_err)?;
     let w = env.channel_write(mine, startup, handles);
     env.close(mine);
