@@ -967,14 +967,6 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         Ok(out)
     }
 
-    /// [`Server::reply_buf`] with the room for a whole page had before the listing starts: nothing is found that cannot be said.
-    fn page_buf(page: usize) -> Result<FVec<u8>, i32> {
-        let mut out = FVec::new();
-        out.try_reserve(file::REPLY_HEADER + page).map_err(nm)?;
-        out.try_resize(file::REPLY_HEADER, 0).map_err(nm)?;
-        Ok(out)
-    }
-
     /// Fill in the header of a reply built after it: the payload is what follows.
     fn finish(out: &mut FVec<u8>, txid: u32, a: u64) {
         let n = (out.len() - file::REPLY_HEADER) as u32;
@@ -1829,7 +1821,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         // (a page is at most this many entries: what is gathered at once)
         const PAGE_ENTRIES: usize = 128;
         let max = file::REPLY_HEADER + file::dir_page(b);
-        let mut out = match Self::page_buf(file::dir_page(b)) {
+        let mut out = match Self::reply_buf() {
             Ok(o) => o,
             Err(e) => return self.fail(rq, txid, e),
         };
@@ -1870,7 +1862,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
 
     /// `ATTR_LIST`: the names after the cookie that fit one reply; `a` says whether more remain.
     fn attr_list(&mut self, rq: Req, txid: u32, node: B::Node, after: &[u8]) {
-        let mut out = match Self::page_buf(file::MAX_IO) {
+        let mut out = match Self::reply_buf() {
             Ok(o) => o,
             Err(e) => return self.fail(rq, txid, e),
         };
@@ -1901,7 +1893,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
 
     /// `QUERY`: the backend searches and fills the reply as it goes.
     fn query(&mut self, rq: Req, txid: u32, node: B::Node, q: &file::Query<'_>) {
-        let out = match Self::page_buf(file::MAX_IO) {
+        let out = match Self::reply_buf() {
             Ok(o) => o,
             Err(e) => return self.fail(rq, txid, e),
         };
