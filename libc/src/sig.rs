@@ -431,7 +431,7 @@ fn is_initial(t: &SignalState) -> bool {
     t as *const SignalState as usize == INITIAL.load(Ordering::Relaxed)
 }
 
-/// A thread's mask was put back (a handler returned, a wait's temporary mask ended): the server's copy of the initial thread's follows it,
+/// A thread's mask was put back (a wait's temporary mask ended): the server's copy of the initial thread's follows it,
 /// whatever was said of the temporary one meanwhile.
 fn mask_restored(t: &SignalState) {
     if is_initial(t) {
@@ -439,6 +439,13 @@ fn mask_restored(t: &SignalState) {
         if BLOCKED.swap(mask, Ordering::Relaxed) != mask {
             crate::pids::publish();
         }
+    }
+}
+
+/// A handler returned: what it said of the initial thread's mask is over, and the server's copy is `kept` again, as before it.
+fn handler_returned(t: &SignalState, kept: u64) {
+    if is_initial(t) && BLOCKED.swap(kept, Ordering::Relaxed) != kept {
+        crate::pids::publish();
     }
 }
 
@@ -831,6 +838,7 @@ fn deliver_from(mut look: bool) -> Delivered {
         child_masks();
         if flags & SA_RESETHAND != 0 {
             child_sets(sig); // (a `vfork` child that took it has reset the disposition)
+            crate::pids::publish(); // (it is not caught any more, from before the handler runs)
         }
         if sig == SIGSTOP {
             // SIGSTOP cannot be caught, blocked or ignored (a blocked one never gets here: `take_ready` leaves it pending)
@@ -853,6 +861,8 @@ fn deliver_from(mut look: bool) -> Delivered {
                 me.mask.store(blocked, Ordering::Relaxed);
                 // (what the handlers before it made of the call, whatever this one does inside: a wait of its own clears the marks)
                 let heard = me.ran.load(Ordering::Relaxed);
+                // (what the server has of the mask, which is not the temporary one of a wait this signal ends)
+                let kept = BLOCKED.load(Ordering::Relaxed);
                 // (the handler is the program's code: depth 0, and what it calls is an entry of its own)
                 callback(|| {
                     if flags & SA_SIGINFO != 0 {
@@ -867,7 +877,7 @@ fn deliver_from(mut look: bool) -> Delivered {
                     }
                 });
                 me.mask.store(mask, Ordering::Relaxed);
-                mask_restored(me);
+                handler_returned(me, kept);
                 out.ran = true;
                 if flags & SA_RESTART == 0 {
                     out.restart = false;

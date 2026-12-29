@@ -315,9 +315,16 @@ fn serve(
     };
     // (`res` is given away: the session manager has the only other use of it)
     let r = res.a1 as u64;
-    let (Some(image), Some(ser), Some(j)) = (dup(image_vmo), dup(serial), dup(life.sessions))
-    else {
-        sys::handle_close(r);
+    let close = |hs: &[u64]| {
+        for &h in hs {
+            sys::handle_close(h);
+        }
+    };
+    let (image, ser, j) = (dup(image_vmo), dup(serial), dup(life.sessions));
+    let (Some(image), Some(ser), Some(j)) = (image, ser, j) else {
+        for h in [image, ser, j, Some(r)].into_iter().flatten() {
+            sys::handle_close(h);
+        }
         return 52;
     };
     // The memory policy (T322): `memd`, in the services' job, before the session manager. `init` holds its control channel, the only one that may mark
@@ -345,10 +352,11 @@ fn serve(
         &roles[..n + 1],
     )
     .or_abort("sessiond's startup message");
+    let handles = [image, ser, j, r, memd_attach.unwrap_or(0)];
     let Ok(bytes) = startup.encode_inline() else {
+        close(&handles[..n]);
         return 53;
     };
-    let handles = [image, ser, j, r, memd_attach.unwrap_or(0)];
     let spawned = spawn_registered(
         life.pidd,
         bin,
