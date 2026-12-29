@@ -42020,6 +42020,7 @@ fn devmgr_claim_out_of_memory() -> Outcome {
         }
         sys::handle_close(job);
         sys::handle_close(conn);
+        devmgr_claim_reply_refused(ch, &rng)?;
         // with the heap full of connections
         let conn = devmgr_connect(ch, 7)?;
         cap_pages(mj, rt::heap::CHUNK_PAGES as u64)?;
@@ -42049,6 +42050,101 @@ fn devmgr_claim_out_of_memory() -> Outcome {
     sys::handle_close(mgr);
     sys::handle_close(mj);
     sys::handle_close(res);
+    Ok(())
+}
+
+/// A claim whose reply the claimant's queued-data quota refuses is answered QUOTA, and holds nothing; the connection stays, and the claim is made once
+/// there is room. (The quota is raised 32 bytes at a time from a message's own cost, so some step refuses the claim's reply and takes the refusal.)
+fn devmgr_claim_reply_refused(ch: u64, rng: &[u8]) -> Outcome {
+    use proto::devmgr as dm;
+    let (root, j) = ipc_limited_job(64 * 1024)?;
+    let connect = || -> Result<u64, Detail> {
+        let r = ok(sys::channel_create_in(j), "a channel in the limited job")?;
+        let req = dm::encode_connect(9).map_err(|_| msg_at(line!()))?;
+        let a = answer_with_handle(ch, &req, r.a2 as u64)?;
+        ensure_eq!(dm::decode_reply(&a), Some((9, dm::Status::Ok)), "connected");
+        Ok(r.a1 as u64)
+    };
+    let limit = |bytes: u64| -> Outcome {
+        let mut words = OPEN_LIMITS;
+        words[5] = bytes;
+        ensure_eq!(
+            st(sys::job_set_limits(j, &words)),
+            Some(S::Ok),
+            "set the quota"
+        );
+        Ok(())
+    };
+    let mut conn = connect()?;
+    let (mut refused, mut unstarted) = (0u32, 0u32);
+    let mut bytes = 256u64;
+    loop {
+        ensure!(bytes < 32 * 1024, "the claim was never made");
+        limit(bytes)?;
+        bytes += 32;
+        let (job, send) = driver_job()?;
+        let w = sys::channel_write(conn, rng.as_ptr(), rng.len(), [send].as_ptr(), 1);
+        if st(w) != Some(S::Ok) {
+            sys::handle_close(send);
+            sys::handle_close(job);
+            continue;
+        }
+        let mut b = [0u8; 128];
+        let mut hs = [0u64; 16];
+        let mut read = || {
+            let _ = sys::object_wait(
+                conn,
+                sig::READABLE | sig::PEER_CLOSED,
+                sys::clock_get() + 5000,
+            );
+            sys::channel_read(conn, b.as_mut_ptr(), b.len(), hs.as_mut_ptr(), hs.len())
+        };
+        let r = read();
+        ensure_eq!(st(r), Some(S::Ok), "the claim is answered at {bytes}");
+        let status = dm::decode_claim_pci_reply(&b[..r.a1])
+            .map_err(|_| msg_at(line!()))?
+            .1;
+        for &h in &hs[..r.a2] {
+            sys::handle_close(h);
+        }
+        if status == dm::Status::Ok {
+            // (the message that says the device may start follows; a quota that took the reply and not this one leaves nothing to say it with, and the
+            // connection ends)
+            let mut s = [0u8; 16];
+            let _ = sys::object_wait(
+                conn,
+                sig::READABLE | sig::PEER_CLOSED,
+                sys::clock_get() + 5000,
+            );
+            let n = sys::channel_read(conn, s.as_mut_ptr(), s.len(), core::ptr::null_mut(), 0);
+            sys::handle_close(job);
+            if n.status == 0 {
+                break;
+            }
+            unstarted += 1;
+            sys::handle_close(conn);
+            limit(64 * 1024)?;
+            conn = connect()?;
+            continue;
+        }
+        ensure_eq!(status, dm::Status::Quota, "the refusal at {bytes}");
+        refused += 1;
+        // (the connection is there, and holds no claim)
+        limit(64 * 1024)?;
+        let (s, _, _) = claim_exchange(
+            conn,
+            9,
+            &dm::encode_claim_pci(9, 0).map_err(|_| msg_at(line!()))?,
+            None,
+        )?;
+        ensure_eq!(s, dm::Status::BadRequest, "the connection is served on");
+        sys::handle_close(job);
+    }
+    ensure!(refused > 0, "no claim's reply was refused");
+    println!("devmgr: a claim's reply refused {refused} times ({unstarted} without the start), then made");
+    sys::handle_close(conn);
+    sys::handle_close(j);
+    sys::handle_close(root);
     Ok(())
 }
 
@@ -42127,8 +42223,8 @@ fn fill_a_listener(what: &str, p: u64, j: u64, listener: u64, probe: &[u8]) -> O
 
 const TOO_LARGE_TXID: u32 = 7;
 
-/// With no page to grow by, a message of 60,000 bytes cannot be held by the server: it is answered `refused` (NO_MEMORY under its `txid`), on a
-/// client's connection and on the listener alike, and both go on being served.
+/// With no page to grow by and its heap filled with connections, a message of 60,000 bytes cannot be held by the server: it is answered `refused`
+/// (NO_MEMORY under its `txid`), on a client's connection and on the listener alike, and both go on being served.
 fn a_request_too_large_to_hold_is_refused(
     what: &str,
     j: u64,
@@ -42141,6 +42237,16 @@ fn a_request_too_large_to_hold_is_refused(
     let mut big = vec![0u8; 60_000];
     big[..4].copy_from_slice(&TOO_LARGE_TXID.to_le_bytes());
     cap_pages(j, 0)?;
+    let mut held = Vec::new();
+    loop {
+        ensure!(held.len() < 100_000, "{what} never ran out of memory");
+        let c = MemdRig::client(listener)?;
+        let answered = answer_of(c, probe)?.is_some();
+        held.push(c);
+        if !answered {
+            break;
+        }
+    }
     for (ch, which) in [(conn, "a connection"), (listener, "the listener")] {
         let got = answer_of(ch, &big)?;
         ensure_eq!(
@@ -42153,6 +42259,9 @@ fn a_request_too_large_to_hold_is_refused(
         answer_of(conn, probe)?.is_some(),
         "{what}: the connection is served on"
     );
+    for c in held {
+        sys::handle_close(c);
+    }
     uncap_pages(j)?;
     let again = MemdRig::client(listener)?;
     ensure!(
