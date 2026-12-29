@@ -12,3 +12,5 @@ word in T412's PR, and the decision is recorded in `docs/records/decisions.md`.
    carrying data or a FIN is acknowledged without a limit."
 2. In the limits table, the row "RSTs sent; challenge ACKs sent | 100 per second each, in all" reads two rows: "RSTs to no
    connection | 100 per second in all" and "limited replies of one connection | 10 per second".
+
+**Approved by the owner, 2026-12-29** (OD475). The line above saying it is not approved is superseded.
