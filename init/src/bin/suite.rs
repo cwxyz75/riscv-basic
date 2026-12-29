@@ -41645,17 +41645,32 @@ fn registryd_out_of_memory() -> Outcome {
     let mut procs = KillProcsOnDrop(vec![p]);
     let mut root = Fs::new(mine);
     ensure!(root.read_dir().is_ok(), "registryd is up");
-    fill_with_connections("registryd", p, j, &mut root)?;
-    // a narrowed view, shared by a clone, goes with the last of the two
-    let mut a = root.view(&[], RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    // a narrowed view, shared by a clone, lists its one name and no other after the connection it was made for has gone
+    let mut listeners = Vec::new();
+    for name in [&b"aa"[..], b"bb"] {
+        let (mine, theirs) = channel()?;
+        root.publish(name, theirs).map_err(|e| msg_e(e, line!()))?;
+        listeners.push(mine);
+    }
+    let mut a = root.view(&[b"aa"], RO_DIR).map_err(|e| msg_e(e, line!()))?;
     let mut b = a.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
     a.close();
-    ensure!(b.read_dir().is_ok(), "the clone keeps the view");
+    nap(20)?;
+    let list = b.read_dir().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        names(&list),
+        vec![b"aa".to_vec()],
+        "the clone keeps the view"
+    );
     b.close();
+    fill_with_connections("registryd", p, j, &mut root)?;
     procs.done(p);
     kill_process_and_wait(p, -1);
     sys::handle_close(p);
     root.close();
+    for h in listeners {
+        sys::handle_close(h);
+    }
     sys::handle_close(j);
     Ok(())
 }
@@ -41697,17 +41712,20 @@ fn devmgr_out_of_memory() -> Outcome {
     let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let (ch, mgr, mj) = start_devmgr_in_job(res)?;
     sys::handle_close(devmgr_connect(ch, 1)?);
+    // (each connection is bound to a job, as a driver's is: the binding's room is one more thing that can be refused)
+    let bound = server_job()?;
     cap_pages(mj, rt::heap::CHUNK_PAGES as u64)?;
     let connect = |txid: u32| -> Result<(u64, dm::Status), Detail> {
         let (c, theirs) = channel()?;
         let req = dm::encode_connect(txid).unwrap();
+        let job = ok(sys::handle_duplicate(bound, Rights::SAME.0), "dup the job")?.a1 as u64;
         ensure_eq!(
             st(sys::channel_write(
                 ch,
                 req.as_ptr(),
                 req.len(),
-                [theirs].as_ptr(),
-                1
+                [theirs, job].as_ptr(),
+                2
             )),
             Some(S::Ok),
             "send Connect"
@@ -41758,6 +41776,7 @@ fn devmgr_out_of_memory() -> Outcome {
     sys::handle_close(mgr);
     sys::handle_close(mj);
     sys::handle_close(res);
+    sys::handle_close(bound);
     Ok(())
 }
 

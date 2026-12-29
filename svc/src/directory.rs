@@ -127,6 +127,14 @@ impl View {
         }
     }
 
+    /// No name at all: what a connection whose view cannot be found may use.
+    pub fn none() -> View {
+        View {
+            names: Some(FSet::new()),
+            bytes: 0,
+        }
+    }
+
     pub fn allows(&self, name: &[u8]) -> bool {
         self.names.as_ref().is_none_or(|n| n.contains(name))
     }

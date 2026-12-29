@@ -17,7 +17,8 @@ pub struct Bad;
 /// The working memory a derivation needs: `B` (`p` blocks of `128 r` bytes), `V` (`N = 2^log_n` of them) and one more block of scratch. `None` for
 /// parameters scrypt refuses (`N` must be below `2^(16 r)`; nothing zero) or a size that does not fit.
 pub const fn work_bytes(log_n: u8, r: u32, p: u32) -> Option<usize> {
-    if log_n == 0 || log_n >= 40 || r == 0 || p == 0 || log_n as u64 >= 16 * r as u64 {
+    // (at most 2^32 blocks: Integerify reads one 32-bit word)
+    if log_n == 0 || log_n > 32 || r == 0 || p == 0 || log_n as u64 >= 16 * r as u64 {
         return None;
     }
     let blocks = (1u64 << log_n) + p as u64 + 1;

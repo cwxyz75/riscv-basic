@@ -72,6 +72,8 @@ struct Registry {
     next_view: u64,
     /// The full view.
     all: View,
+    /// No name: what a connection whose narrowed view is missing sees (never the full view).
+    none: View,
 }
 
 fn encode_reply(txid: u32, status: i32, a: u64, payload: &[u8]) -> Option<falloc::FVec<u8>> {
@@ -106,10 +108,15 @@ impl Registry {
     }
 
     /// The view numbered `id`.
-    fn view<'a>(views: &'a FMap<u64, Narrowed>, all: &'a View, id: Option<u64>) -> &'a View {
-        match id.and_then(|id| views.get(&id)) {
-            Some(n) => &n.view,
+    fn view<'a>(
+        views: &'a FMap<u64, Narrowed>,
+        all: &'a View,
+        none: &'a View,
+        id: Option<u64>,
+    ) -> &'a View {
+        match id {
             None => all,
+            Some(id) => views.get(&id).map_or(none, |n| &n.view),
         }
     }
 
@@ -125,7 +132,10 @@ impl Registry {
         let account = self.core.account_of(from).ok_or(svc::Refuse::NoSuchConn)?;
         // a view of its own takes a place in the map before the connection is made, so that nothing after the connection can fail
         let (id, view_bytes) = match &sees {
-            Sees::Same(id) => (*id, Self::view(&self.views, &self.all, *id).bytes()),
+            Sees::Same(id) => (
+                *id,
+                Self::view(&self.views, &self.all, &self.none, *id).bytes(),
+            ),
             Sees::New(v) => {
                 self.views
                     .reserve(1)
@@ -413,9 +423,11 @@ impl Service for Registry {
                     return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
                 };
                 let wait = req.a & file::registry::OPEN_WAIT != 0;
-                let route = self
-                    .dir
-                    .route(Self::view(&self.views, &self.all, view), name, wait);
+                let route = self.dir.route(
+                    Self::view(&self.views, &self.all, &self.none, view),
+                    name,
+                    wait,
+                );
                 match route {
                     Route::NotFound => {
                         sys::handle_close(ep);
@@ -466,7 +478,7 @@ impl Service for Registry {
                 // (built entry by entry into one buffer: a heap that cannot hold the page is NO_MEMORY, and the connection lives)
                 let page = file::dir_page(req.b);
                 let (mut out, mut n, mut refused) = (FVec::<u8>::new(), 0u64, false);
-                let seen = Self::view(&self.views, &self.all, view);
+                let seen = Self::view(&self.views, &self.all, &self.none, view);
                 self.dir
                     .visit_after(seen, after, 128, &mut |name| match file::push_entry(
                         &mut out, page, false, false, 0, name,
@@ -520,19 +532,20 @@ impl Service for Registry {
                     sys::handle_close(ep);
                     return self.send(rq, txid, Status::NoMemory.code(), 0, &[]);
                 };
-                let narrower = match Self::view(&self.views, &self.all, view).restrict(&names) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        sys::handle_close(ep);
-                        // a name that is not allowed (or not valid): a view cannot grant more than its parent
-                        let st = if e == svc::Refuse::NoMemory {
-                            Status::NoMemory.code()
-                        } else {
-                            status::BAD_REQUEST
-                        };
-                        return self.send(rq, txid, st, 0, &[]);
-                    }
-                };
+                let narrower =
+                    match Self::view(&self.views, &self.all, &self.none, view).restrict(&names) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            sys::handle_close(ep);
+                            // a name that is not allowed (or not valid): a view cannot grant more than its parent
+                            let st = if e == svc::Refuse::NoMemory {
+                                Status::NoMemory.code()
+                            } else {
+                                status::BAD_REQUEST
+                            };
+                            return self.send(rq, txid, st, 0, &[]);
+                        }
+                    };
                 match self.add(key, ep, Sees::New(narrower), req.rights) {
                     Ok(_) => self.send(rq, txid, 0, 2, &[]),
                     Err(e) => {
@@ -652,6 +665,7 @@ pub fn app_main() -> i32 {
         views: FMap::new(),
         next_view: 0,
         all: View::all(),
+        none: View::none(),
     };
     // the service channel is the full directory connection, with every right
     if reg

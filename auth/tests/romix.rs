@@ -101,6 +101,9 @@ fn agrees_with_the_scrypt_crate() {
 
 #[test]
 fn a_working_buffer_that_is_too_small_is_refused_and_a_used_one_is_wiped() {
+    // (Integerify reads 32 bits: more blocks than that would be a wrong hash, so there is no size for it)
+    assert!(work_bytes(32, 8, 1).is_some());
+    assert_eq!(work_bytes(33, 8, 1), None);
     let need = work_bytes(4, 8, 1).unwrap();
     assert_eq!(need, 128 * 8 * 16 + 256 * 8);
     let mut out = [0u8; 32];
