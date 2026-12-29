@@ -1283,7 +1283,7 @@ SHARD_D_TESTS = [
 # (the second round, 2026-12-27: eight of these and the four of `MOVED_FROM_B["i"]` went to shard `i`, the swap tests and the heavier of the rest, 74 of the 151 s of a developer's machine)
 
 # Shard f (the streams epic's gate, run 51744664572: smoke a was cancelled at its 10 minutes with 720 of about 950 tests done at 360 s of boot; the job's build takes 3.6 minutes, the boot of
-# a would have taken about 450 s): 86 mid-sized tests of what was left of shard a, 91 of its 249 s on a developer's machine (the same list is in `init/src/bin/suite.rs`). Shards b, c and d had no room
+# a would have taken about 450 s): 86 mid-sized tests (now about a third; the rest are shard m) of what was left of shard a, 91 of its 249 s on a developer's machine (the same list is in `init/src/bin/suite.rs`). Shards b, c and d had no room
 # (7.1, 7.9 and 9.9 minutes in that run). None of them is a test whose marker a boot of shard a looks for (the disks, the interrupt object, the transcripts, the I/O faults, the lock census's classes),
 # so the shard's checks are the plain ones, as shard c's and d's. The tests carry `fetch_the_program_image` with them.
 SHARD_F_TESTS = [

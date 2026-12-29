@@ -1336,7 +1336,7 @@ os-count-neg: os-user
 
 os-count-record: kernel-main
 	python3 scripts/bench_compare.py --provenance > target/count.tsv
-	OS_SHARD=k OS_KFAST=1 OS_SMP=1 OS_DISK=0 OS_ICOUNT="shift=0,sleep=off" OS_BENCH=target/count.tsv OS_BENCH_FULL=1 python3 scripts/os_boot_test.py $(OS_ELF)
+	OS_KSLICE=1/2 OS_SHARD=k OS_KFAST=1 OS_SMP=1 OS_DISK=0 OS_ICOUNT="shift=0,sleep=off" OS_BENCH=target/count.tsv OS_BENCH_FULL=1 python3 scripts/os_boot_test.py $(OS_ELF)
 	# (the `#@` lines name the machine and the QEMU the counts were measured on, T195: bench_compare says when a run's differ)
 	awk -F'\t' '/^#@ / || $$2 ~ /^count_/' target/count.tsv > bench/counts.tsv
 
