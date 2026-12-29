@@ -1210,11 +1210,6 @@ impl<'a, T: Object> View<'a, T> {
         crate::object::with_q_in(self.cells(), id, f)
     }
 
-    /// `f` on the slot of live object `id` under its lock.
-    pub(crate) fn with_slot<R>(&self, id: ObjId, f: impl FnOnce(&mut Slot<T>) -> R) -> Option<R> {
-        crate::object::with_slot_in(self.cells(), id, f)
-    }
-
     /// The observer state of a section, borrowed from the view.
     fn obs(&mut self) -> Obs<'_> {
         Obs {
