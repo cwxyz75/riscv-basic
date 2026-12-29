@@ -628,3 +628,4 @@ deletes the item's file from `work/` and appends its line here. The first rows a
 | 2026-12-29 | FA0 | "The falloc epic (umbrella): every daemon refuses with NO_MEMORY and keeps running; only the falloc crate links alloc, and a dependency check keeps it so" | Every daemon is on falloc and only falloc links alloc, held by the strict dependency check. (PR #1574 #1575) |
 | 2026-12-29 | T379 | "A fallible-allocation crate for the servers, a clippy ban on the infallible types, and the memfs/fs library rebuilt on it" | Done by FA0. (PR #1574) |
 | 2026-12-29 | D37 | S9-SPEC extension: listener Abort, NOT_LISTENING, LISTENER_SHUT | Adopted into S9-SPEC (amendment 2026-12-29, OD470); no code change. (PR #1539) |
+| 2026-12-29 | Q-WN6 | "channel_call, after its request was delivered, is refused the room to take the reply: what does it answer?" | Answer (a): the call is kept and answers NO_MEMORY with its id (OD474) (PR 1593) |
