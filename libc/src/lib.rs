@@ -42,6 +42,7 @@ mod reactor;
 mod search;
 mod setjmp;
 mod sig;
+mod sigthread;
 mod socket;
 mod spawn;
 mod start;

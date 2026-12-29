@@ -351,6 +351,9 @@ unsafe fn build(
     };
     let ppid = crate::sig::getpid() as u32;
 
+    // the signal thread is quiet from here to the child's start: it changes no memory of the process without the table's lock (SGN3)
+    let quiet = crate::sig::table();
+
     // ---- the plan: everything that allocates ----
     // (the list of regions is taken last: an allocation can make the heap map a new chunk or run, which the child would lack)
     crate::fd::fork_prepare()?;
@@ -432,6 +435,7 @@ unsafe fn build(
     if r.status != 0 {
         return Err(aborted(mem_errno(r.status)));
     }
+    drop(quiet);
     crate::fd::fork_release();
     Ok(pid)
 }
@@ -454,6 +458,9 @@ unsafe extern "C" fn os_fork_child_main(ctx: *mut Ctx, _a1: usize, lib: usize) -
         // nothing can be said: no call can be made
         core::arch::asm!("unimp", options(noreturn));
     }
+    // (before anything makes a handle: the signal thread's were copied; and the lock the parent held over the copy)
+    crate::sigthread::fork_child_close();
+    crate::sig::fork_child_unlock_table();
     IN_FORK.store(false, Ordering::SeqCst);
     let (pid, ppid) = (
         CHILD_PID.load(Ordering::SeqCst),

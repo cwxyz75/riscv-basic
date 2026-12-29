@@ -14,8 +14,8 @@
 //! * [`Kind::File`]: a mapping of a file server's VMO, or a PRIVATE child of it. **No handle is kept** (`vmo` is 0: the mapping holds the VMO
 //!   alive), and the library never decommits it (the file's pages are the server's). A private mapping made without write access keeps `src`,
 //!   a read-only handle to the file's VMO, so an `mprotect` that gives it write access can map a writable private child in its place.
-//! * [`Kind::Hole`]: the part of a file mapping past the end of the file's VMO, mapped as a range nothing can touch (a touch ends the
-//!   process, which is SIGBUS's place until SIG3 delivers it); it holds nothing and `mprotect` gives it no pages.
+//! * [`Kind::Hole`]: the part of a file mapping past the end of the file's VMO, mapped from a VMO whose pager is gone (a touch is SIGBUS,
+//!   SGN3); it holds nothing and `mprotect` gives it no pages.
 
 #![no_std]
 #![forbid(unsafe_code)]

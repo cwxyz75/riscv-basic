@@ -1,0 +1,7 @@
+[package]
+name = "sigframe"
+version = "0.1.0"
+edition = "2021"
+description = "SGN3: the bytes of Linux riscv64's rt_sigframe (pure; host-tested against the kernel headers' offsets)"
+
+[dependencies]

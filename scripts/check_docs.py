@@ -1553,7 +1553,8 @@ def old_file_paths_self_test():
 # outside the kernel's own crates and tests, by file, with the number of lines that name it and why. **No server passes it to map, into its own address space, a handle a client
 # sent**: a server reads a client's file with a read request or a stream, so `daemons/` names it nowhere. A new use, or a count that is not the listed one, fails the docs check.
 MAY_WAIT_USES = {
-    "libc/src/compat.rs": (2, "`mmap` of a file maps a File (a copy of it for a private mapping) and `mprotect` to writable maps a private copy of one: the program asked for the file's memory, and a touch that waits for the file's server is its own wait"),
+    "libc/src/compat.rs": (3, "`mmap` of a file maps a File (a copy of it for a private mapping) and `mprotect` to writable maps a private copy of one: the program asked for the file's memory, and a touch that waits for the file's server is its own wait; past the file's end a VMO of a pager already closed is mapped (SGN3), whose touch is a PAGER fault at once and waits for nothing"),
+    "libc/src/sigthread.rs": (1, "`__os_silent_pager`, the test hook of the SGN3 acceptance: memory of a pager that never answers, so that a thread of the test waits in its own page fault for ever, which is what the test is about"),
     "init/src/bin/crash.rs": (2, "the suite's test programs: `file_mapper` (a client mapping a File it was handed) and the MM9 pager reader (maps a pager's VMO and touches it to wait for the pager): each is a client that means to wait"),
 }
 # crates the check does not scan: the ABI's own definition, the kernel's crates (they name the flag to refuse it)
@@ -1606,14 +1607,14 @@ def check_may_wait():
 
 def may_wait_self_test():
     """Planted uses: a daemon's, an unlisted library's, a new crate's, a wrong count and a stale entry are refused; the listed uses, the kernel's crates, a tests/ directory and the suite pass."""
-    one = {"libc/src/compat.rs": "a MAY_WAIT\nb MAY_WAIT", "init/src/bin/crash.rs": "MAY_WAIT\nMAY_WAIT"}
+    one = {"libc/src/compat.rs": "a MAY_WAIT\nb MAY_WAIT\nc MAY_WAIT", "libc/src/sigthread.rs": "MAY_WAIT", "init/src/bin/crash.rs": "MAY_WAIT\nMAY_WAIT"}
     assert not may_wait_problems(one), "the listed uses pass"
     assert may_wait_problems({**one, "daemons/src/bin/fsd.rs": "map(abi::map_flags::MAY_WAIT)"}), "a daemon's use is refused"
     assert may_wait_problems({**one, "rt/src/new.rs": "x | MAY_WAIT"}), "an unlisted library use is refused"
     assert may_wait_problems({**one, "newcrate/src/lib.rs": "x | MAY_WAIT"}), "a crate that does not exist yet is scanned"
     assert may_wait_problems({**one, "shell/src/main.rs": "x | MAY_WAIT"}), "a program's use is refused"
-    assert may_wait_problems({**one, "libc/src/compat.rs": "a MAY_WAIT\nb MAY_WAIT\nc MAY_WAIT"}), "a third use in a listed file is refused"
-    assert may_wait_problems({"libc/src/compat.rs": "a MAY_WAIT\nb MAY_WAIT"}), "a stale entry is refused"
+    assert may_wait_problems({**one, "libc/src/compat.rs": "a MAY_WAIT\nb MAY_WAIT\nc MAY_WAIT\nd MAY_WAIT"}), "a fourth use in a listed file is refused"
+    assert may_wait_problems({"libc/src/compat.rs": "a MAY_WAIT\nb MAY_WAIT\nc MAY_WAIT"}), "a stale entry is refused"
     for ok_name in ("ksys/src/proc.rs", "kcore/src/ipc.rs", "abi/src/lib.rs", "kernel/src/x.rs", "ksys/tests/a.rs", "daemons/tests/a.rs",
                     "init/src/bin/suite.rs", "init/src/stream_tests.rs"):
         assert not may_wait_problems({**one, ok_name: "MAY_WAIT"}), f"{ok_name} is not scanned"

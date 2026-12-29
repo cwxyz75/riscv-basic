@@ -6,6 +6,7 @@
 #include <semaphore.h>
 #include <signal.h>
 #include <spawn.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -659,7 +660,18 @@ static int privatecut(const char *dir) {
 }
 
 /* STR24: ftruncate under a MAP_SHARED mapping in another process works (it was EBUSY on a memory file); the page the mapping holds that lies wholly past the new end is a SIGBUS for its toucher
- * (a host's rule: SIGBUS; here the PAGER fault ends the program until SGN3 delivers the signal), the page inside reads the file, and a growth afterwards reads zeros over everything cut. */
+ * (SIGBUS with BUS_ADRERR, caught or not: SGN3), the page inside reads the file, and a growth afterwards reads zeros over everything cut. */
+static sigjmp_buf cutback;
+static volatile sig_atomic_t cut_code;
+static void *volatile cut_addr;
+static void cut_bus(int sig, siginfo_t *si, void *uc) {
+    (void)sig;
+    (void)uc;
+    cut_code = si->si_code;
+    cut_addr = si->si_addr;
+    siglongjmp(cutback, 1);
+}
+
 static int truncmapped(const char *dir) {
     char path[256];
     int fd = privfile_make(dir, "forktrunc.dat", path, sizeof path);
@@ -679,7 +691,19 @@ static int truncmapped(const char *dir) {
         c = 'k';
         write(top[1], &c, 1);
         read(toc[0], &c, 1);
-        volatile char sink = m[2 * 4096]; /* a page wholly past the end: SIGBUS */
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_sigaction = cut_bus;
+        sa.sa_flags = SA_SIGINFO;
+        if (sigaction(SIGBUS, &sa, NULL)) _exit(5);
+        volatile char sink;
+        if (sigsetjmp(cutback, 1) == 0) {
+            sink = m[2 * 4096 + 9]; /* a page wholly past the end: SIGBUS */
+            _exit(6);
+        }
+        if (cut_code != BUS_ADRERR || cut_addr != (void *)(m + 2 * 4096 + 9)) _exit(7);
+        signal(SIGBUS, SIG_DFL);
+        sink = m[2 * 4096]; /* uncaught: ends us */
         (void)sink;
         _exit(0);
     }
@@ -692,7 +716,7 @@ static int truncmapped(const char *dir) {
     write(toc[1], &c, 1);
     int st = 0;
     if (waitpid(p, &st, 0) != p) return 8;
-    if (!WIFSIGNALED(st) || (WTERMSIG(st) != SIGBUS && WTERMSIG(st) != SIGSEGV)) return 9; /* SIGBUS once SGN3 delivers it; until then the PAGER exit reads as SIGSEGV (`fault_signal`) */
+    if (!WIFSIGNALED(st) || WTERMSIG(st) != SIGBUS) return 9;
     if (ftruncate(fd, 4 * 4096) != 0) return 10;
     char back[4096];
     if (pread(fd, back, sizeof back, 2 * 4096) != (ssize_t)sizeof back) return 11;

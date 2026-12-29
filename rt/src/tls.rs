@@ -18,7 +18,7 @@
 use crate::{set_thread_pointer, sys, thread_pointer};
 #[cfg(feature = "heap")]
 use core::alloc::GlobalAlloc as _;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use kshared::tls::{self, Module, ThreadLayout};
 
 /// The thread-specific values a [`Tcb`] keeps inline (the C library's `pthread_key_t` hot path); keys past these are in [`Posix::more`].
@@ -68,9 +68,15 @@ pub struct SignalState {
     pub pending: AtomicU64,
     /// When each of them was last sent to it, by a count of the process's (the C library's edge-triggered looks at a signalfd).
     pub stamp: [AtomicU64; 64],
-    pub altstack_sp: usize,
-    pub altstack_size: usize,
-    pub altstack_flags: u32,
+    /// The alternate signal stack (`sigaltstack`; SGN3): a size of 0 is none. The C library's signal thread reads it of a thread it has stopped.
+    pub altstack_sp: AtomicUsize,
+    pub altstack_size: AtomicUsize,
+    /// The save area the C library's signal thread made for this thread's frames (0: none; SGN3).
+    pub save: AtomicUsize,
+    /// The signal frames live on the thread's stacks (SGN3).
+    pub frames: AtomicU32,
+    /// The thread holds the lock of the C library's table of actions (SGN3): the signal thread then does not take it for a fault of this one.
+    pub table: AtomicU32,
     /// How many C library entries the thread is inside (0: the program's own code, or a sleep): no handler runs on the way out of an inner one.
     pub depth: AtomicU32,
     /// What handlers have run since the last clearing: bit 0 one ran, bit 1 one without `SA_RESTART` ran.
@@ -93,9 +99,11 @@ impl SignalState {
             mask: AtomicU64::new(0),
             pending: AtomicU64::new(0),
             stamp: [const { AtomicU64::new(0) }; 64],
-            altstack_sp: 0,
-            altstack_size: 0,
-            altstack_flags: 0,
+            altstack_sp: AtomicUsize::new(0),
+            altstack_size: AtomicUsize::new(0),
+            save: AtomicUsize::new(0),
+            frames: AtomicU32::new(0),
+            table: AtomicU32::new(0),
             depth: AtomicU32::new(0),
             ran: AtomicU32::new(0),
             held: AtomicU32::new(0),
@@ -322,6 +330,33 @@ unsafe fn init_block(
 /// What `tp` is for the thread of block `t`.
 pub fn tp_of(t: *mut Tcb) -> usize {
     t as usize + core::mem::size_of::<Tcb>()
+}
+
+/// The block below a stopped thread's `tp`, if one is there (the C library's signal thread looks for the block of a thread that faulted, SGN3): the
+/// magic word is probed with a call the kernel answers for any address, so a `tp` that names nothing is `None` and no fault.
+pub fn of_tp(tp: usize) -> Option<core::ptr::NonNull<Tcb>> {
+    let t = tp.checked_sub(core::mem::size_of::<Tcb>())?;
+    if t == 0 || t % core::mem::align_of::<Tcb>() != 0 {
+        return None;
+    }
+    let t = t as *mut Tcb;
+    // (a wait with a deadline that has passed: no sleep; an address that is not mapped is refused)
+    let magic = t
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(Tcb, magic))
+        .cast::<u32>();
+    let probe = sys::futex_wait(magic, 0, 0).status();
+    if !matches!(
+        probe,
+        Some(abi::status::Status::TimedOut | abi::status::Status::ShouldWait)
+    ) {
+        return None;
+    }
+    // SAFETY: the probe says the word is readable; the block below a `tp` is all one allocation.
+    if unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*t).magic)) } != MAGIC {
+        return None;
+    }
+    core::ptr::NonNull::new(t)
 }
 
 /// The calling thread's block: `None` for a thread with `tp` 0, or with a `tp` its creator chose that has no block below it (a creator that gives a thread a
@@ -563,6 +598,17 @@ pub unsafe fn free_thread(t: *mut Tcb) {
         mem,
         core::alloc::Layout::from_size_align_unchecked(size, align),
     );
+}
+
+/// In a `fork` child, after [`after_fork`]: give back the block of a thread of the parent's that is not here (the C library's signal thread, SGN3).
+/// It is on no list of this process, whatever its copied words say.
+///
+/// # Safety
+/// `t` was made by [`new_thread`] in the parent, was not freed there, and nothing in this process uses it.
+#[cfg(feature = "heap")]
+pub unsafe fn free_lost_thread(t: *mut Tcb) {
+    (*t).linked = false;
+    free_thread(t);
 }
 
 /// In a `fork` child: the calling thread is the only one. Called while nothing else can hold the lock (`fork` is refused with a second thread).

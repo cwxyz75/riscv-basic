@@ -16,6 +16,9 @@ int unlink(const char *path);
 char *getcwd(char *buf, size_t size);
 int chdir(const char *path);
 int access(const char *path, int mode);
+/* (mprotect is here: POSIX programs ask before they use it) */
+#define _POSIX_MEMORY_PROTECTION 200809L
+
 #define F_OK 0
 #define X_OK 1
 #define W_OK 2
