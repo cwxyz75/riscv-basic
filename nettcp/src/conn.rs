@@ -1111,10 +1111,8 @@ impl Conn {
             return;
         }
         if !reopen && !self.acceptable(s) {
-            // (N17: rate-limited, except for data, as Linux's `tcp_oow_rate_limited`)
-            if !s.has(tcp::RST)
-                && ((!s.payload.is_empty() && !s.has(tcp::SYN)) || challenge.allow(now))
-            {
+            // (N17: rate-limited, except for data and FIN, as Linux's `tcp_oow_rate_limited`)
+            if !s.has(tcp::RST) && ((s.seg_len() > 0 && !s.has(tcp::SYN)) || challenge.allow(now)) {
                 self.ack_now = true;
             }
             return;

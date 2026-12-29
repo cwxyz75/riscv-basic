@@ -337,7 +337,7 @@ fn an_abort_in_syn_received_still_closes_after_a_bad_ack() {
 }
 
 /// S9-SPEC N17: the answer to an unacceptable segment that takes no data, and the SYN-ACK a repeated SYN draws, are rate-limited.
-/// Data outside the window is always acknowledged (a sender whose ACK was lost, or a window probe, must hear where we are).
+/// Data or a FIN outside the window is always acknowledged (a sender whose ACK was lost, or a window probe, must hear where we are).
 #[test]
 fn answers_to_unacceptable_segments_and_repeated_syns_are_rate_limited() {
     let mut lim = limiter();
@@ -356,6 +356,10 @@ fn answers_to_unacceptable_segments_and_repeated_syns_are_rate_limited() {
     );
     assert_eq!(
         answered(&mut a, &seg(ACK, 90_000, 101, 8000, b"x"), &mut lim),
+        300
+    );
+    assert_eq!(
+        answered(&mut a, &seg(FIN | ACK, 90_000, 101, 8000, b""), &mut lim),
         300
     );
 
