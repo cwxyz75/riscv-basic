@@ -197,16 +197,25 @@ fn claim_request(
         sys::handle_close(j);
         return Err(refused(w.status, 10));
     }
+    // the next message of `txid`'s: a late one of an earlier request (one that was given up on) is dropped, its handles closed
     let read = |buf: &mut [u8], hs: &mut [u64]| {
-        let w = sys::object_wait(chan, signals::READABLE, sys::clock_get() + 5000);
-        if w.status != 0 {
-            return Err(Fail::Code(11));
+        let until = sys::clock_get() + 5000;
+        loop {
+            let w = sys::object_wait(chan, signals::READABLE, until);
+            if w.status != 0 {
+                return Err(refused(w.status, 11));
+            }
+            let r = sys::channel_read(chan, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), hs.len());
+            if r.status != 0 {
+                return Err(refused(r.status, 12));
+            }
+            if r.a1 >= 4 && buf[..4] == txid.to_le_bytes() {
+                return Ok((r.a1, r.a2));
+            }
+            for &h in &hs[..r.a2] {
+                sys::handle_close(h);
+            }
         }
-        let r = sys::channel_read(chan, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), hs.len());
-        if r.status != 0 {
-            return Err(refused(r.status, 12));
-        }
-        Ok((r.a1, r.a2))
     };
     let mut buf = [0u8; devmgr::MAX_CLAIM_REPLY];
     let mut hs = [0u64; rt::abi::limits::MAX_MSG_HANDLES];
@@ -223,8 +232,7 @@ fn claim_request(
         Ok((t, DStatus::NoMemory, _)) if t == txid => return Err(Fail::Room),
         Err(devmgr::DecodeError::NoMemory) => {
             close(&hs[..nh]);
-            // (the message that follows a claim is taken too, so that the next request's reply is not read behind it)
-            let _ = read(&mut [0u8; 16], &mut []);
+            // (the message that follows a claim is dropped by the next request's read)
             return Err(Fail::Heap);
         }
         _ => {
@@ -236,9 +244,12 @@ fn claim_request(
     let mut b = [0u8; 16];
     match read(&mut b, &mut []) {
         Ok((n, 0)) if devmgr::decode_claim_pci_started(&b[..n]) == Some(txid) => Ok((c, (hs, nh))),
-        _ => {
+        r => {
             close(&hs[..nh]);
-            Err(Fail::Code(15))
+            Err(match r {
+                Err(e) if e.is_refusal() => e,
+                _ => Fail::Code(15),
+            })
         }
     }
 }
@@ -693,6 +704,7 @@ pub fn app_main() -> i32 {
     // when each child's restart is due (room for the three there are)
     let mut pending: [Option<u64>; 3] = [None; 3];
     let mut down = false;
+    let mut deaf = false;
     loop {
         if down {
             // nothing restarts any more: the function, its domain and the DMA memory go back (IOMMU-SPEC 10.2)
@@ -832,6 +844,8 @@ pub fn app_main() -> i32 {
                         0,
                     );
                     if rd.status != 0 {
+                        // (a message too big for any request stays queued: the channel is not watched again)
+                        deaf |= rd.status == rt::abi::status::Status::BufferTooSmall.code();
                         break;
                     }
                     if rd.a1 < 8 {
@@ -893,6 +907,13 @@ pub fn app_main() -> i32 {
                                 }
                                 // a child whose restart was refused for memory: this asks for it again
                                 None if child.refused && !down => {
+                                    // (a restart that is still due for what this one starts is made by this one)
+                                    if which == 1 || (which == 0 && netd.proc.is_none()) {
+                                        pending[0] = None;
+                                        pending[1] = None;
+                                    } else {
+                                        pending[usize::from(which.min(2))] = None;
+                                    }
                                     let made = match which {
                                         0 if netd.proc.is_some() => {
                                             net.restart_driver(&mut drv, sup_end)
@@ -937,7 +958,9 @@ pub fn app_main() -> i32 {
                     }
                     return 0;
                 }
-                let _ = sys::port_rearm(port, 8);
+                if !deaf {
+                    let _ = sys::port_rearm(port, 8);
+                }
             }
             _ => {}
         }
@@ -1036,8 +1059,11 @@ impl Network<'_> {
             let w = sys::channel_write(sup_end, b"ctl".as_ptr(), 3, hs.as_ptr(), n);
             if w.status != 0 {
                 sys::handle_close(ctl_end);
-                drv.kill();
-                return Err(refused(w.status, 25));
+                if refusal::room(w.status) {
+                    drv.kill();
+                    return Err(Fail::Room);
+                }
+                // (the stack has ended, and its end is on the way: that restarts both)
             }
             Ok(())
         });
@@ -1058,6 +1084,7 @@ impl Network<'_> {
         dhcpc: &mut Child,
         sup_end: &mut u64,
     ) -> Result<(), Fail> {
+        netd.kill();
         drv.kill();
         let r = (|| {
             let (dp, ctl_end) = spawn_driver(self.held, self.drv_image)?;

@@ -166,6 +166,18 @@ fn fs_failed(e: rt::fs::FsError) -> StartError {
     }
 }
 
+/// A best-effort part of a session: refused for room, the login fails; failing otherwise, the session goes without it.
+fn optional<T>(r: Result<T, StartError>) -> Result<Option<T>, StartError> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(StartError::Memory) => Err(StartError::Memory),
+        Err(_) => Ok(None),
+    }
+}
+
+/// A best-effort part that has nothing to say (the service is not there, or did not answer).
+const WITHOUT: StartError = StartError::Ended;
+
 /// The most handles a start holds at once.
 const HELD: usize = 40;
 
@@ -266,7 +278,10 @@ impl Services<'_> {
         for (k, v) in extra {
             st.push_var(k, v)?;
         }
-        let bytes = st.encode_inline().map_err(|_| StartError::Code(32))?;
+        let bytes = st.encode_inline().map_err(|e| match e {
+            proto::startup::StartupError::NoMemory => StartError::Memory,
+            _ => StartError::Code(32),
+        })?;
         // (the services of a user's session are quiet and its shell is the user's: none holds a debug resource, HD4)
         let job = if name == b"memfsd" {
             self.memfsd_job
@@ -609,13 +624,9 @@ pub fn start_stack(
         }
     };
     // `/dev`: the device directory server, one connection for the shell (best effort)
-    let dev_conn = (|| -> Option<rt::fs::Fs> {
-        let (dev_mine, dev_theirs) = chan(b).ok()?;
-        keep(
-            services
-                .start(b, b"devd", &[(Role::ServiceFs, 0)], &[dev_theirs], &[])
-                .ok()?,
-        );
+    let dev_conn = optional((|| -> Result<rt::fs::Fs, StartError> {
+        let (dev_mine, dev_theirs) = chan(b)?;
+        keep(services.start(b, b"devd", &[(Role::ServiceFs, 0)], &[dev_theirs], &[])?);
         let mut d = rt::fs::Fs::new(dev_mine);
         let c = d
             .clone_conn(
@@ -623,20 +634,20 @@ pub fn start_stack(
                     | proto::file::rights::WRITE
                     | proto::file::rights::ENUMERATE,
             )
-            .ok();
+            .map_err(fs_failed);
         b.give(dev_mine);
         d.close();
         c
-    })();
+    })())?;
     if let Some(d) = &dev_conn {
         b.hold(d.ch);
     }
     // `/proc`: the process directory server (UV6). It gets the session job (to inspect, nothing else) and a control channel on
     // which the shell tells it about the programs it starts; the shell gets one connection to its root.
-    let proc_conn = (|| -> Option<(rt::fs::Fs, u64)> {
-        let (root_mine, root_theirs) = chan(b).ok()?;
-        let (ctl_mine, ctl_theirs) = chan(b).ok()?;
-        let job = dup(b, session, Rights::INSPECT.0 | Rights::TRANSFER.0, 38).ok()?;
+    let proc_conn = optional((|| -> Result<(rt::fs::Fs, u64), StartError> {
+        let (root_mine, root_theirs) = chan(b)?;
+        let (ctl_mine, ctl_theirs) = chan(b)?;
+        let job = dup(b, session, Rights::INSPECT.0 | Rights::TRANSFER.0, 38)?;
         let mut roles = [
             (Role::ServiceFs, 0),
             (Role::Job, 1),
@@ -654,19 +665,15 @@ pub fn start_stack(
                 3
             }
         };
-        keep(
-            services
-                .start(b, b"procd", &roles[..n], &hs[..n], &[])
-                .ok()?,
-        );
+        keep(services.start(b, b"procd", &roles[..n], &hs[..n], &[])?);
         let mut d = rt::fs::Fs::new(root_mine);
         let c = d
             .clone_conn(proto::file::rights::READ | proto::file::rights::ENUMERATE)
-            .ok();
+            .map_err(fs_failed);
         b.give(root_mine);
         d.close();
-        Some((c?, ctl_mine))
-    })();
+        Ok((c?, ctl_mine))
+    })())?;
     if let Some((c, _)) = &proc_conn {
         b.hold(c.ch); // (`ctl_mine` is held already)
     }
@@ -708,129 +715,114 @@ pub fn start_stack(
     // the volumes (FS-SPEC 5d, 5e): the device manager, the registry, the clock and the volume manager, best effort: a machine
     // with no disk, or a service that does not start, leaves the session without volumes and nothing else changed
     let with_volumes = matches!(term, Term::Serial(_) | Term::Backend(_));
-    let volumes = (|| -> Option<(rt::fs::Fs, rt::fs::Fs)> {
+    let volumes = optional((|| -> Result<(rt::fs::Fs, rt::fs::Fs), StartError> {
         if !with_volumes {
-            return None;
+            return Err(WITHOUT);
         }
-        let res = dup(b, powers.resource, Rights::SAME.0, 38).ok()?;
-        let (dm_mine, dm_theirs) = chan(b).ok()?;
+        let res = dup(b, powers.resource, Rights::SAME.0, 38)?;
+        let (dm_mine, dm_theirs) = chan(b)?;
         // the job the manager makes each driver's job under (IOMMU10): a child of the session's, to make jobs in and nothing more
-        let drivers = b.hold(made(sys::job_create(session, &sys::NO_LIMITS), 38).ok()?);
+        let drivers = b.hold(made(sys::job_create(session, &sys::NO_LIMITS), 38)?);
         mark_nonpaged(drivers);
-        if let Ok(dj) = made(sys::job_create(session, &sys::NO_LIMITS), 38) {
+        if let Some(dj) = optional(made(sys::job_create(session, &sys::NO_LIMITS), 38))? {
             mark_nonpaged(dj);
             services.devmgr_job = b.hold(dj);
         }
         let for_mgr = sys::handle_duplicate(drivers, Rights::MANAGE.0 | Rights::TRANSFER.0);
         b.close(drivers);
-        let for_mgr = b.hold(made(for_mgr, 38).ok()?);
-        let res_dup = dup(b, res, Rights::SAME.0, 38).ok()?;
-        let image_dup = dup(b, image_vmo, Rights::SAME.0, 34).ok()?;
-        keep(
-            services
-                .start(
-                    b,
-                    b"devmgr",
-                    &[
-                        (Role::Resource, 0),
-                        (Role::BootImage, 1),
-                        (Role::Job, 2),
-                        (Role::ServiceDevmgr, 3),
-                    ],
-                    &[res_dup, image_dup, for_mgr, dm_theirs],
-                    &[],
-                )
-                .ok()?,
-        );
+        let for_mgr = b.hold(made(for_mgr, 38)?);
+        let res_dup = dup(b, res, Rights::SAME.0, 38)?;
+        let image_dup = dup(b, image_vmo, Rights::SAME.0, 34)?;
+        keep(services.start(
+            b,
+            b"devmgr",
+            &[
+                (Role::Resource, 0),
+                (Role::BootImage, 1),
+                (Role::Job, 2),
+                (Role::ServiceDevmgr, 3),
+            ],
+            &[res_dup, image_dup, for_mgr, dm_theirs],
+            &[],
+        )?);
         b.close(res);
-        let (reg_mine, reg_theirs) = chan(b).ok()?;
-        keep(
-            services
-                .start(
-                    b,
-                    b"registryd",
-                    &[(Role::ServiceRegistry, 0)],
-                    &[reg_theirs],
-                    &[],
-                )
-                .ok()?,
-        );
+        let (reg_mine, reg_theirs) = chan(b)?;
+        keep(services.start(
+            b,
+            b"registryd",
+            &[(Role::ServiceRegistry, 0)],
+            &[reg_theirs],
+            &[],
+        )?);
         let mut reg = rt::fs::Fs::new(reg_mine);
         // `/svc/memd` (T322): the registry forwards the opens of it to this session's scope at `memd` (the volume servers register as pagers through it)
         if let Some((listener, _)) = &scope {
-            if let Ok(l) = dup(b, *listener, Rights::SAME.0, 38) {
+            if let Some(l) = optional(dup(b, *listener, Rights::SAME.0, 38))? {
                 b.give(l); // (a publish takes it, and closes it if it fails)
-                let _ = reg.publish(b"memd", l);
+                optional(reg.publish(b"memd", l).map_err(fs_failed))?;
             }
         }
         // the clock service is a second client of the device manager
-        let (cd_mine, cd_theirs) = chan(b).ok()?;
-        if !proto::devmgr::encode_connect(1).is_ok_and(|req| {
-            sys::channel_write(dm_mine, req.as_ptr(), req.len(), &cd_theirs, 1).status == 0
-        }) {
-            return None;
+        let (cd_mine, cd_theirs) = chan(b)?;
+        let req = proto::devmgr::encode_connect(1)?;
+        let w = sys::channel_write(dm_mine, req.as_ptr(), req.len(), &cd_theirs, 1);
+        if w.status != 0 {
+            return Err(refused(w.status, 30));
         }
         b.give(cd_theirs);
-        if sys::object_wait(dm_mine, rt::abi::signals::READABLE, sys::clock_get() + 3000).status
-            != 0
-        {
-            return None;
+        let w = sys::object_wait(dm_mine, rt::abi::signals::READABLE, sys::clock_get() + 3000);
+        if w.status != 0 {
+            return Err(refused(w.status, 30));
         }
         let mut rb = [0u8; 16];
         sys::channel_read(dm_mine, rb.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
-        let clock_pub = reg.clone_conn(proto::file::rights::ALL).ok()?;
+        let clock_pub = reg
+            .clone_conn(proto::file::rights::ALL)
+            .map_err(fs_failed)?;
         b.hold(clock_pub.ch);
-        keep(
-            services
-                .start(
-                    b,
-                    b"clockd",
-                    &[(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
-                    &[cd_mine, clock_pub.ch],
-                    &[],
-                )
-                .ok()?,
-        );
+        keep(services.start(
+            b,
+            b"clockd",
+            &[(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
+            &[cd_mine, clock_pub.ch],
+            &[],
+        )?);
         // the AF_UNIX record service (D31): a socket description that several processes hold has its state here
-        let unix_pub = reg.clone_conn(proto::file::rights::ALL).ok()?;
+        let unix_pub = reg
+            .clone_conn(proto::file::rights::ALL)
+            .map_err(fs_failed)?;
         b.hold(unix_pub.ch);
-        keep(
-            services
-                .start(
-                    b,
-                    b"unixd",
-                    &[(Role::ServiceRegistry, 0)],
-                    &[unix_pub.ch],
-                    &[],
-                )
-                .ok()?,
-        );
-        let vol_pub = reg.clone_conn(proto::file::rights::ALL).ok()?;
+        keep(services.start(
+            b,
+            b"unixd",
+            &[(Role::ServiceRegistry, 0)],
+            &[unix_pub.ch],
+            &[],
+        )?);
+        let vol_pub = reg
+            .clone_conn(proto::file::rights::ALL)
+            .map_err(fs_failed)?;
         b.hold(vol_pub.ch);
-        let image_dup = dup(b, image_vmo, Rights::SAME.0, 34).ok()?;
-        keep(
-            services
-                .start(
-                    b,
-                    b"volmgr",
-                    &[
-                        (Role::ServiceDevmgr, 0),
-                        (Role::ServiceRegistry, 1),
-                        (Role::BootImage, 2),
-                    ],
-                    &[dm_mine, vol_pub.ch, image_dup],
-                    &[],
-                )
-                .ok()?,
-        );
+        let image_dup = dup(b, image_vmo, Rights::SAME.0, 34)?;
+        keep(services.start(
+            b,
+            b"volmgr",
+            &[
+                (Role::ServiceDevmgr, 0),
+                (Role::ServiceRegistry, 1),
+                (Role::BootImage, 2),
+            ],
+            &[dm_mine, vol_pub.ch, image_dup],
+            &[],
+        )?);
         // the shell may open volumes and may not publish
         let sh_reg = reg
             .clone_conn(proto::file::rights::ALL & !proto::file::rights::PUBLISH)
-            .ok()?;
+            .map_err(fs_failed)?;
         b.hold(sh_reg.ch);
         // (`reg_mine` stays held until the stack takes the connection)
-        Some((reg, sh_reg))
-    })();
+        Ok((reg, sh_reg))
+    })())?;
     // (devmgr holds its job now, if it started; ours is not needed)
     if services.devmgr_job != 0 {
         b.close(services.devmgr_job);
@@ -1031,9 +1023,13 @@ pub fn supervise(
                             return code;
                         }
                     }
+                    // (a service that ended while starting, most likely for memory: the login fails, and is not tried again by a timer)
                     StartError::Ended => {
                         failures += 1;
-                        io::nap(50 * (1 + failures));
+                        console.say("login failed: the session could not start\r\n");
+                        if let Err(code) = console.wait_to_retry(autologin) {
+                            return code;
+                        }
                     }
                     StartError::Code(code) => return code,
                 }
@@ -1175,34 +1171,36 @@ impl Reply {
 }
 
 impl Authd {
-    /// One request, one reply, a `channel_call` made once with no deadline (a lost `authd` answers `gone`).
-    pub fn ask(&self, req: &str) -> Reply {
+    /// One request, one reply, a `channel_call` made once with no deadline (a lost `authd` answers `gone`). `NoMemory`: the call was refused
+    /// for room, which is no answer of `authd`'s.
+    pub fn ask(&self, req: &str) -> Result<Reply, NoMemory> {
         let mut buf = [0u8; 128];
         let n = match rt::rpc::call(self.ch, req.as_bytes(), &[], &mut buf, &mut [], u64::MAX) {
             Ok((n, _)) => n.min(buf.len()),
+            Err(e) if room(e.status()) => return Err(NoMemory),
             Err(_) => {
                 buf[..4].copy_from_slice(b"gone");
                 4
             }
         };
-        Reply { buf, n }
+        Ok(Reply { buf, n })
     }
 
     /// One credential set, `authd`'s only request that changes state: it carries a number first (OD208), which `authd` checks and nothing more
-    /// (this client waits for the reply without a timeout and never sends a request again). `NoMemory`: nothing was sent.
+    /// (this client waits for the reply without a timeout and never sends a request again).
     pub fn set(&self, name: &str, pw: &str) -> Result<Reply, NoMemory> {
         let id = self.next_id.get();
         self.next_id.set(id.wrapping_add(1).max(1));
         let mut req = FString::new();
         try_format!(&mut req, "set {id} {name} {pw}")?;
-        Ok(self.ask(&req))
+        self.ask(&req)
     }
 
-    pub fn count(&self) -> usize {
-        core::str::from_utf8(self.ask("count").bytes())
+    pub fn count(&self) -> Result<usize, NoMemory> {
+        Ok(core::str::from_utf8(self.ask("count")?.bytes())
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(0)
+            .unwrap_or(0))
     }
 }
 
@@ -1299,6 +1297,11 @@ impl Login {
     pub fn refused(&mut self, autologin: bool) -> Result<(), i32> {
         rt::sys::debug_write(b"sessiond: login failed: out of memory\n");
         self.say("login failed: out of memory\r\n");
+        self.wait_to_retry(autologin)
+    }
+
+    /// After a start that failed: the next one is the user's to ask for (nothing is tried again by itself).
+    pub fn wait_to_retry(&mut self, autologin: bool) -> Result<(), i32> {
         if autologin {
             self.say("press Enter to try again\r\n");
             let mut buf = [0u8; LINE_MAX];
@@ -1327,20 +1330,22 @@ fn prompt(
     console: &mut Login,
     authd: &Authd,
     profiles: &mut FVec<Loaded>,
-    plan: auth::boot::Plan,
+    step: Step,
 ) -> Result<Option<(usize, bool)>, LineError> {
     let find = |profiles: &FVec<Loaded>, name: &str| {
         profiles.iter().position(|l| *l.profile.name == *name)
     };
     let memory = |NoMemory| LineError::Memory;
-    match plan {
-        auth::boot::Plan::Autologin(n) => {
-            rt::println!("sessiond: autologin: {n}");
-            Ok(find(profiles, &n).map(|i| (i, true)))
+    match step {
+        Step::Autologin(i) => {
+            if let Some(l) = profiles.get(i) {
+                rt::println!("sessiond: autologin: {}", l.profile.name);
+            }
+            Ok(Some((i, true)))
         }
         // (the caller ends the manager for these two)
-        auth::boot::Plan::Locked => Ok(None),
-        auth::boot::Plan::Setup => {
+        Step::Locked => Ok(None),
+        Step::Setup => {
             // the setup session: it can create the first profile and its credential, and nothing else
             let mut setup = auth::boot::Setup::new();
             console.say("setup: this system has no users yet\r\n");
@@ -1351,12 +1356,12 @@ fn prompt(
                     continue;
                 };
                 // (the profile and its place are made before the credential, so that a refusal changes nothing)
-                let Some(l) = setup_profile(&name).map_err(memory)? else {
+                let Some(l) = setup_profile(name).map_err(memory)? else {
                     return Err(LineError::Exit(49));
                 };
                 profiles.try_reserve(1).map_err(memory)?;
                 let pw = console.line("password: ", true)?;
-                if authd.set(&name, &pw).map_err(memory)?.bytes() != b"ok" {
+                if authd.set(name, &pw).map_err(memory)?.bytes() != b"ok" {
                     console.say("the credential could not be set\r\n");
                     return Err(LineError::Exit(48));
                 }
@@ -1366,13 +1371,13 @@ fn prompt(
                 return Ok(Some((profiles.len() - 1, false)));
             }
         }
-        auth::boot::Plan::Login | auth::boot::Plan::LoginWithRecovery => {
+        Step::Login => {
             let name = console.line("login: ", false)?;
             if name.is_empty() {
                 return Ok(None);
             }
             if name == "!reset" {
-                if authd.ask("reset-allowed").bytes() != b"ok" {
+                if authd.ask("reset-allowed").map_err(memory)?.bytes() != b"ok" {
                     console.say(
                         "recovery refused: it needs the console's recovery request at boot\r\n",
                     );
@@ -1393,7 +1398,7 @@ fn prompt(
             let known = find(profiles, &name);
             let mut req = FString::new();
             try_format!(&mut req, "check {name} {pw}").map_err(memory)?;
-            if authd.ask(&req).bytes() == b"ok" {
+            if authd.ask(&req).map_err(memory)?.bytes() == b"ok" {
                 if let Some(i) = known {
                     rt::println!("sessiond: login: {name}");
                     return Ok(Some((i, false)));
@@ -1405,25 +1410,44 @@ fn prompt(
     }
 }
 
+/// What `auth::boot`'s plan comes to here.
+#[derive(Clone, Copy)]
+enum Step {
+    /// The profile at this index, without asking.
+    Autologin(usize),
+    Setup,
+    Login,
+    Locked,
+}
+
 /// The boot policy's facts now, and its plan.
 fn plan(
     authd: &Authd,
     profiles: &FVec<Loaded>,
     autologin_enabled: bool,
     recovery: bool,
-) -> Result<auth::boot::Plan, NoMemory> {
+) -> Result<Step, NoMemory> {
     let names = FVec::try_collect(profiles.iter().map(|l| l.profile.name.as_str()))?;
     let auto = match profile::pick_autologin(profiles.iter().map(|l| &l.profile)) {
         Ok(p) => p.map(|p| p.name.as_str()),
         Err(_) => None,
     };
-    Ok(auth::boot::decide(&auth::boot::Facts {
+    let decided = auth::boot::decide(&auth::boot::Facts {
         profiles: &names,
         autologin_profile: auto,
         autologin_enabled,
-        credentials: authd.count(),
+        credentials: authd.count()?,
         recovery_requested: recovery,
-    }))
+    });
+    Ok(match decided {
+        auth::boot::Plan::Autologin(n) => match names.iter().position(|&x| x == n) {
+            Some(i) => Step::Autologin(i),
+            None => Step::Locked,
+        },
+        auth::boot::Plan::Setup => Step::Setup,
+        auth::boot::Plan::Login | auth::boot::Plan::LoginWithRecovery => Step::Login,
+        auth::boot::Plan::Locked => Step::Locked,
+    })
 }
 
 /// Decide who gets a session now (the boot policy of `auth::boot`), prompting as the plan says: the profile's index, and whether it was logged in
@@ -1436,7 +1460,7 @@ pub fn choose_profile(
     recovery: bool,
 ) -> Result<(usize, bool), i32> {
     loop {
-        let plan = match plan(authd, profiles, autologin_enabled, recovery) {
+        let step = match plan(authd, profiles, autologin_enabled, recovery) {
             Ok(p) => p,
             // (nothing was asked: the next try waits for Enter)
             Err(NoMemory) => {
@@ -1444,11 +1468,11 @@ pub fn choose_profile(
                 continue;
             }
         };
-        if matches!(plan, auth::boot::Plan::Locked) {
+        if matches!(step, Step::Locked) {
             rt::sys::debug_write(b"sessiond: profiles exist but nobody can log in\n");
             return Err(45);
         }
-        match prompt(console, authd, profiles, plan) {
+        match prompt(console, authd, profiles, step) {
             Ok(Some(who)) => return Ok(who),
             Ok(None) => {}
             Err(LineError::Gone) => return Err(47),

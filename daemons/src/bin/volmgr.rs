@@ -115,7 +115,10 @@ fn open_block_retry(dm: u64, txid: &mut u32, index: u16) -> Result<Option<Opened
         let Some((st, h)) = open_block(dm, *txid, index)? else {
             return Ok(None);
         };
-        if d.opened(opened(st, h), sys::clock_get()) != discovery::Next::OpenAgain {
+        // (refused for memory: not asked again)
+        if st == devmgr::Status::NoMemory
+            || d.opened(opened(st, h), sys::clock_get()) != discovery::Next::OpenAgain
+        {
             return Ok(Some((st, h)));
         }
         if let Some(h) = h {
@@ -162,6 +165,10 @@ fn discover(dm: u64, txid: &mut u32, index: u16) -> Discovered {
             Ok(None) | Err(Fail::Room | Fail::Code(_)) => return Discovered::Lost,
             Err(Fail::Heap) => Err::<Opened, _>(NoMemory).or_abort("the request for a device"),
         };
+        if st == devmgr::Status::NoMemory {
+            say!("volmgr: device {index}: no memory to open it, ignored");
+            return Discovered::Ignored;
+        }
         match d.opened(opened(st, h), sys::clock_get()) {
             discovery::Next::OpenAgain => {
                 if let Some(h) = h {
@@ -467,11 +474,15 @@ fn control(
     volumes: &mut [Volume],
     reply: &mut FVec<u8>,
     s: &mut Serve,
-) {
+) -> bool {
     let mut b = [0u8; 16];
     loop {
         let rd = sys::channel_read(ctl, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
         if rd.status != 0 {
+            // (a message too big for any request stays queued: the channel is not watched again)
+            if rd.status == rt::abi::status::Status::BufferTooSmall.code() {
+                return false;
+            }
             break;
         }
         if rd.a1 < 8 {
@@ -502,9 +513,12 @@ fn control(
                     // (its end is seen on the port, and it is restarted as any that ends)
                     Some(v) => match v.proc {
                         Some(p) => {
+                            v.restarts = 0;
                             sys::process_kill(p, -3000);
                         }
                         None => {
+                            // (asked for by hand: its restarts are counted afresh)
+                            v.restarts = 0;
                             if let Err(e) = restart(dm, txid, port, v, i, s) {
                                 if e.is_refusal() {
                                     v.refuse();
@@ -524,6 +538,7 @@ fn control(
         }
         let _ = rt::service::answer(ctl, rd.a3 as u64, reply, &[]);
     }
+    sys::object_signals(ctl).a1 as u32 & signals::PEER_CLOSED == 0
 }
 
 #[no_mangle]
@@ -669,7 +684,7 @@ pub fn app_main() -> i32 {
         }
         if r.a1 as u64 == CONTROL {
             let Some(ctl) = ctl else { continue };
-            control(
+            let listen = control(
                 ctl,
                 dm,
                 &mut txid,
@@ -678,7 +693,7 @@ pub fn app_main() -> i32 {
                 &mut reply,
                 &mut serve,
             );
-            if sys::object_signals(ctl).a1 as u32 & signals::PEER_CLOSED == 0 {
+            if listen {
                 let _ = sys::port_rearm(port, CONTROL);
             }
             continue;

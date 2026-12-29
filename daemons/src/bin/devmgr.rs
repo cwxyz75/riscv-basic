@@ -326,6 +326,15 @@ impl pcicore::claim::Kernel for SysKernel {
     }
 }
 
+/// The answer to a call the kernel refused with `status`.
+fn failed_or_short(status: i32) -> Status {
+    if short_of_room(status) {
+        Status::NoMemory
+    } else {
+        Status::Failed
+    }
+}
+
 /// A BAR mapped in this process: (its register index, where, its span).
 type MappedBar = (u8, u64, u64);
 
@@ -1357,7 +1366,7 @@ impl DevMgr {
         }
         let job = sys::job_create(self.drivers, &sys::NO_LIMITS);
         if job.status != 0 {
-            return Err(Status::Failed);
+            return Err(failed_or_short(job.status));
         }
         let job = job.a1 as u64;
         let (claim, handles) = match self.claim_function(
@@ -1393,12 +1402,13 @@ impl DevMgr {
         claim: &devmgr::PciClaim,
         mut handles: Vec<u64>,
     ) -> Result<u64, Status> {
-        let fail = |hs: Vec<u64>| {
+        let refuse = |hs: Vec<u64>, st: Status| {
             for h in hs {
                 sys::handle_close(h);
             }
-            Err(Status::Failed)
+            Err(st)
         };
+        let fail = |hs: Vec<u64>| refuse(hs, Status::Failed);
         // the roles of the claim's handles: the BAR, the domain, the queue memory, the data buffer, the interrupts
         if claim.dma_pages.len() != 2 || handles.len() != claim.handles() {
             return fail(handles);
@@ -1417,20 +1427,30 @@ impl DevMgr {
         }
         let pair = sys::channel_create();
         if pair.status != 0 {
-            return fail(handles);
+            return refuse(handles, failed_or_short(pair.status));
         }
         let (mine, theirs) = (pair.a1 as u64, pair.a2 as u64);
         roles.push((Role::ServiceBlk, handles.len() as u32));
         handles.push(theirs);
-        let bytes = devmgr::encode_claim_arg(claim).ok().and_then(|arg| {
-            Startup::of(&[b"blkd", &arg], &roles)
-                .ok()?
-                .encode_inline()
-                .ok()
-        });
-        let (Some(bytes), Some(image)) = (bytes, self.image) else {
-            handles.push(mine);
-            return fail(handles);
+        let bytes = devmgr::encode_claim_arg(claim)
+            .map_err(|e| match e {
+                devmgr::EncodeError::NoMemory => Status::NoMemory,
+                _ => Status::Failed,
+            })
+            .and_then(|arg| {
+                let message =
+                    Startup::of(&[b"blkd", &arg], &roles).map_err(|_| Status::NoMemory)?;
+                message.encode_inline().map_err(|e| match e {
+                    proto::startup::StartupError::NoMemory => Status::NoMemory,
+                    _ => Status::Failed,
+                })
+            });
+        let (bytes, image) = match (bytes, self.image) {
+            (Ok(b), Some(i)) => (b, i),
+            (b, _) => {
+                handles.push(mine);
+                return refuse(handles, b.err().unwrap_or(Status::Failed));
+            }
         };
         // 6. bus mastering on before the driver runs (the device was reset at the claim and has no queue: it fetches nothing until
         // the driver, which maps its buffers itself, programs one)
@@ -1438,9 +1458,13 @@ impl DevMgr {
         // (exactly these handles: a driver gets no debug resource)
         let process = match image.spawn_exact(&bytes, &handles, job) {
             Ok(p) => p,
-            Err(_) => {
+            Err(e) => {
                 sys::handle_close(mine);
-                return Err(Status::Failed);
+                return Err(match e {
+                    rt::spawn::SpawnError::Sys(st) => failed_or_short(st),
+                    rt::spawn::SpawnError::ProcessLimit => Status::NoMemory,
+                    _ => Status::Failed,
+                });
             }
         };
         let port = self.core.port();
@@ -1451,10 +1475,11 @@ impl DevMgr {
         if let Some(c) = d.claim.as_mut() {
             c.owner = Owner::Driver { process, job };
         }
-        if sys::port_bind(port, process, signals::TERMINATED, DRIVER_KEY | i as u64).status != 0 {
+        let bound = sys::port_bind(port, process, signals::TERMINATED, DRIVER_KEY | i as u64);
+        if bound.status != 0 {
             let _ = sys::process_kill(process, -1);
             sys::handle_close(mine);
-            return Err(Status::Failed);
+            return Err(failed_or_short(bound.status));
         }
         Ok(mine)
     }
