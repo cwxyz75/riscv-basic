@@ -54,6 +54,10 @@ fn a_file_call_waits_for_a_slow_server_past_thirty_seconds() {
             );
         }
     }
+    assert!(
+        fs.contains("const NO_DEADLINE: u64 = u64::MAX;"),
+        "NO_DEADLINE is no deadline"
+    );
     // the request and the wait for a kept one are both there to have been looked at
     assert!(fs.contains(" call(self.ch"), "fs.rs sends its requests");
     assert!(
@@ -83,7 +87,7 @@ fn a_file_call_waits_for_a_slow_server_past_thirty_seconds() {
         !fs.contains("channel_call"),
         "fs.rs calls the kernel itself"
     );
-    // and rpc, with what the C library runs its calls through, hands the deadline it is given to the kernel: it reads no clock
+    // and rpc hands the deadline it is given to the kernel: it reads no clock (the C library's `Blocking` hook is given none)
     assert!(!code(RPC).contains("clock_get()"), "rpc.rs reads the clock");
     assert!(code(LAUNCH).contains("u64::MAX"));
 }
