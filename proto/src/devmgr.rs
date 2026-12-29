@@ -221,12 +221,32 @@ pub fn encode_list_pci_reply_into(
     txid: u32,
     entries: &[PciEntry],
 ) -> Result<(), EncodeError> {
-    if entries.len() > MAX_PCI_ENTRIES {
+    list_pci_reply(out, txid, entries.len(), entries.iter().copied())
+}
+
+/// A `ListPci` reply of the `n` entries the iterator gives, with no list of them made first: one reservation and the reply is written.
+pub fn encode_list_pci_reply_from(
+    txid: u32,
+    n: usize,
+    entries: impl Iterator<Item = PciEntry>,
+) -> Result<FVec<u8>, EncodeError> {
+    let mut out = FVec::new();
+    list_pci_reply(&mut out, txid, n, entries)?;
+    Ok(out)
+}
+
+fn list_pci_reply(
+    out: &mut FVec<u8>,
+    txid: u32,
+    n: usize,
+    entries: impl Iterator<Item = PciEntry>,
+) -> Result<(), EncodeError> {
+    if n > MAX_PCI_ENTRIES {
         return Err(EncodeError::Invalid);
     }
-    let mut b = Enc::new(out, 12 + PCI_ENTRY_LEN * entries.len())?;
-    b.u32(txid).i32(Status::Ok as i32).u32(entries.len() as u32);
-    for e in entries {
+    let mut b = Enc::new(out, 12 + PCI_ENTRY_LEN * n)?;
+    b.u32(txid).i32(Status::Ok as i32).u32(n as u32);
+    for e in entries.take(n) {
         b.u16(e.rid)
             .u16(e.vendor)
             .u16(e.device)

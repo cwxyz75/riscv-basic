@@ -584,11 +584,16 @@ impl<C> Core<C> {
                 held_answers: false,
             },
         )?;
-        if sys::port_bind(self.port, ch, signals::READABLE | signals::PEER_CLOSED, key).status != 0
-        {
+        let bound = sys::port_bind(self.port, ch, signals::READABLE | signals::PEER_CLOSED, key);
+        if bound.status != 0 {
             // (the state is dropped with the slot; the caller never got a key)
             self.conns.remove(&mut self.accounts, key);
-            return Err(svc::Refuse::Invalid);
+            // (the kernel's refusal of memory or quota for the binding is not a bad handle)
+            return Err(match bound.status() {
+                Some(Status::NoMemory) => svc::Refuse::NoMemory,
+                Some(Status::Quota) => svc::Refuse::Quota,
+                _ => svc::Refuse::Invalid,
+            });
         }
         // (room was made above: this cannot refuse)
         self.own.insert_reserved(koid).reserved();
@@ -702,6 +707,41 @@ impl<C> Core<C> {
                 // (refused for quota or memory: answered with the status; any other refusal ends the connection)
                 self.replied(p, s);
                 Delivered::No
+            }
+        }
+    }
+
+    /// [`Core::reply`] of bytes the server keeps: a call is answered from them **now**, and no room is taken (a listing built in buffers reserved at
+    /// startup is not refused at the end for a copy). A request that was written, not called, is answered by [`Core::reply_copy`].
+    pub fn reply_borrowed(&mut self, req: Req, bytes: &[u8]) -> Sent {
+        if req.rid == 0 {
+            return self.reply_copy(req, bytes, None);
+        }
+        // (in the order sent)
+        self.flush();
+        let Some(ch) = self.conns.get(req.key).map(|s| s.ch) else {
+            return Sent::Closed;
+        };
+        let r = sys::channel_reply(
+            ch,
+            req.rid,
+            bytes.as_ptr(),
+            bytes.len(),
+            core::ptr::null(),
+            0,
+        );
+        match r.status() {
+            Some(Status::Ok) => Sent::Sent,
+            Some(Status::CallerGone) => {
+                self.caller_gone += 1;
+                Sent::Sent
+            }
+            Some(s @ (Status::NoMemory | Status::Quota)) => {
+                self.refused(req.key, ch, req.rid, bytes, s, true)
+            }
+            _ => {
+                self.close_conn(req.key);
+                Sent::Closed
             }
         }
     }

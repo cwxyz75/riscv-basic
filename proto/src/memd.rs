@@ -419,30 +419,6 @@ impl Book {
         Some(s.job)
     }
 
-    /// How many marks, pagers and scopes there are, and what an entry of each costs a tree: a server asks its heap for the nodes of one more
-    /// before it adds one (D20).
-    pub fn marks_len(&self) -> usize {
-        self.marks.len()
-    }
-
-    pub fn pagers_len(&self) -> usize {
-        self.pagers.len()
-    }
-
-    pub fn scopes_len(&self) -> usize {
-        self.scopes.len()
-    }
-
-    /// The marks `scope` has offered.
-    pub fn scope_marks_len(&self, scope: Option<u32>) -> usize {
-        scope
-            .and_then(|s| self.scopes.get(&s))
-            .map_or(0, |s| s.marks.len())
-    }
-
-    pub const MARK_ENTRY: usize = 8 + core::mem::size_of::<Mark>();
-    pub const SCOPE_ENTRY: usize = 4 + core::mem::size_of::<Scope>();
-
     // ---- marks
 
     /// Mark the job `koid` (its handle `job`), offered by `scope` if any. `false` if that job is marked already (the caller closes its handle). Room

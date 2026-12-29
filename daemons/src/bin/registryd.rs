@@ -13,13 +13,8 @@
 //! still has opens to forward).
 #![no_std]
 #![no_main]
-// (the heap-probe API is deprecated by FA4 (OD422); this server converts in its own ticket, FA6-FA13, and keeps the probes until then)
-#![allow(deprecated)]
 
-extern crate alloc;
-
-use alloc::rc::Rc;
-use alloc::vec::Vec;
+use falloc::{FMap, FVec, NoMemory, OrAbort, Reserved};
 use proto::file::{self, op, rights as pr, status};
 use proto::startup::Role;
 use rt::abi::signals;
@@ -27,7 +22,7 @@ use rt::abi::status::Status;
 use rt::service::{self, Core, Req, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
-use svc::{AccountId, Directory, Pass, Pending, Room, Route, Sent, View};
+use svc::{AccountId, Directory, Pass, Pending, Route, Sent, View};
 
 /// The registry's total pool (OD84): connections (clients, views, and the published listeners' own slots are
 /// not connections) and held bytes.
@@ -46,18 +41,43 @@ const KEY_MASK: u64 = !(LISTENER_KEY | WRITABLE_KEY | PENDING_KEY);
 // at a million reuses a second (KERNEL-V1-SPEC 3.2), so the two do not meet.)
 
 struct Conn {
-    /// Shared, not copied: a request takes a count of it (the view may hold thousands of names).
-    view: Rc<View>,
+    /// The connection's view in `Registry::views` (`None`: the full view). Connections cloned from one another share it, each counted.
+    view: Option<u64>,
     rights: u32,
     /// The account charged for the view's names and what it was charged (held bytes, QDEF3); `closed` credits it.
     account: AccountId,
     view_bytes: u32,
 }
 
+/// A narrowed view and the connections that use it: it goes with the last of them. (Shared, not copied: a view may hold thousands of names.)
+struct Narrowed {
+    view: View,
+    users: u32,
+}
+
+/// What a new connection sees.
+enum Sees {
+    /// The view of the connection it is cloned from.
+    Same(Option<u64>),
+    /// A view of its own.
+    New(View),
+}
+
 struct Registry {
     core: Core<Conn>,
     /// name -> the listener channel handle
     dir: Directory<u64>,
+    /// The narrowed views, by the number the connections hold.
+    views: FMap<u64, Narrowed>,
+    next_view: u64,
+    /// The full view.
+    all: View,
+    /// No name: what a connection whose narrowed view is missing sees (never the full view).
+    none: View,
+    /// Where a listing is built: its entries, and the reply that carries them. Reserved at startup to the largest page, so a listing takes no
+    /// room (`sessiond` lists the registry to sync the volumes when a session ends, FA0).
+    entries: FVec<u8>,
+    listing: FVec<u8>,
 }
 
 fn encode_reply(txid: u32, status: i32, a: u64, payload: &[u8]) -> Option<falloc::FVec<u8>> {
@@ -91,38 +111,75 @@ impl Registry {
         sys::handle_close(h);
     }
 
-    /// A new connection to this registry for `endpoint`, with `view` and `rights`, charged to the account of
+    /// The view numbered `id`.
+    fn view<'a>(
+        views: &'a FMap<u64, Narrowed>,
+        all: &'a View,
+        none: &'a View,
+        id: Option<u64>,
+    ) -> &'a View {
+        match id {
+            None => all,
+            Some(id) => views.get(&id).map_or(none, |n| &n.view),
+        }
+    }
+
+    /// A new connection to this registry for `endpoint`, with `sees` and `rights`, charged to the account of
     /// `from`. An error if the runtime refuses it (not a channel, the account full, the heap): the handle stays the caller's.
     fn add(
         &mut self,
         from: u64,
         endpoint: u64,
-        view: Rc<View>,
+        sees: Sees,
         rights: u32,
     ) -> Result<u64, svc::Refuse> {
         let account = self.core.account_of(from).ok_or(svc::Refuse::NoSuchConn)?;
+        // a view of its own takes a place in the map before the connection is made, so that nothing after the connection can fail
+        let (id, view_bytes) = match &sees {
+            Sees::Same(id) => (
+                *id,
+                Self::view(&self.views, &self.all, &self.none, *id).bytes(),
+            ),
+            Sees::New(v) => {
+                self.views
+                    .reserve(1)
+                    .map_err(|NoMemory| svc::Refuse::NoMemory)?;
+                (Some(self.next_view), v.bytes())
+            }
+        };
         // the view's names are held for the connection that asked for them: charged to its account, and given back when the
         // connection that owns the view ends (or here, if it cannot be made)
-        let view_bytes = view.bytes();
         if view_bytes != 0 {
             self.core.accounts().can_charge_held(account, view_bytes)?;
-            if !service::HeapRoom.room(view_bytes as usize) {
-                return Err(svc::Refuse::NoMemory);
-            }
             self.core.accounts().charge_held(account, view_bytes)?;
         }
         let r = self.core.try_add_conn(
             endpoint,
             account,
             Conn {
-                view,
+                view: id,
                 rights,
                 account,
                 view_bytes,
             },
         );
-        if r.is_err() && view_bytes != 0 {
-            self.core.release_held(account, view_bytes);
+        match &r {
+            Err(_) if view_bytes != 0 => self.core.release_held(account, view_bytes),
+            Err(_) => {}
+            Ok(_) => match sees {
+                Sees::Same(id) => {
+                    if let Some(n) = id.and_then(|id| self.views.get_mut(&id)) {
+                        n.users += 1;
+                    }
+                }
+                Sees::New(view) => {
+                    self.views
+                        .insert_reserved(self.next_view, Narrowed { view, users: 1 })
+                        .map(drop)
+                        .reserved();
+                    self.next_view += 1;
+                }
+            },
         }
         r
     }
@@ -282,6 +339,14 @@ impl Service for Registry {
         if conn.view_bytes != 0 {
             self.core.release_held(conn.account, conn.view_bytes);
         }
+        if let Some(id) = conn.view {
+            if let Some(n) = self.views.get_mut(&id) {
+                n.users -= 1;
+                if n.users == 0 {
+                    self.views.remove(&id);
+                }
+            }
+        }
     }
 
     /// A listener closed (its name goes stale), a listener with held forwards is writable again, or the client of a held open closed its end.
@@ -348,7 +413,7 @@ impl Service for Registry {
                 .core
                 .conn(key)
                 .expect("a request came from a live connection");
-            (Rc::clone(&c.view), c.rights)
+            (c.view, c.rights)
         };
         match req.op {
             op::OPEN => {
@@ -362,7 +427,12 @@ impl Service for Registry {
                     return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
                 };
                 let wait = req.a & file::registry::OPEN_WAIT != 0;
-                match self.dir.route(&view, name, wait) {
+                let route = self.dir.route(
+                    Self::view(&self.views, &self.all, &self.none, view),
+                    name,
+                    wait,
+                );
+                match route {
                     Route::NotFound => {
                         sys::handle_close(ep);
                         self.send(rq, txid, status::NOT_FOUND, 0, &[]);
@@ -409,12 +479,14 @@ impl Service for Registry {
                     return self.send(rq, txid, denied, 0, &[]);
                 }
                 let after = req.payload;
-                // (built entry by entry into one buffer: a heap that cannot hold the page is NO_MEMORY, and the connection lives)
+                // (built entry by entry into the buffers reserved at startup: the largest page fits, so nothing here can be refused)
                 let page = file::dir_page(req.b);
-                let (mut out, mut n, mut refused) = (falloc::FVec::<u8>::new(), 0u64, false);
+                self.entries.clear();
+                let (out, mut n, mut refused) = (&mut self.entries, 0u64, false);
+                let seen = Self::view(&self.views, &self.all, &self.none, view);
                 self.dir
-                    .visit_after(&view, after, 128, &mut |name| match file::push_entry(
-                        &mut out, page, false, false, 0, name,
+                    .visit_after(seen, after, 128, &mut |name| match file::push_entry(
+                        out, page, false, false, 0, name,
                     ) {
                         Err(_) => {
                             refused = true;
@@ -429,7 +501,17 @@ impl Service for Registry {
                 if refused {
                     return self.send(rq, txid, Status::NoMemory.code(), 0, &[]);
                 }
-                self.send(rq, txid, 0, n, &out);
+                self.listing.clear();
+                let reply = file::Reply {
+                    txid,
+                    status: 0,
+                    a: n,
+                    payload: &self.entries,
+                };
+                if reply.encode_into(&mut self.listing).is_err() {
+                    return self.send(rq, txid, Status::NoMemory.code(), 0, &[]);
+                }
+                let _ = self.core.reply_borrowed(rq, &self.listing);
             }
             op::CLONE => {
                 let ep = endpoint.expect("CLONE carries one handle");
@@ -437,7 +519,7 @@ impl Service for Registry {
                     sys::handle_close(ep);
                     return self.send(rq, txid, denied, 0, &[]);
                 }
-                match self.add(key, ep, view, req.rights) {
+                match self.add(key, ep, Sees::Same(view), req.rights) {
                     Ok(_) => self.send(rq, txid, 0, 2, &[]),
                     Err(e) => {
                         sys::handle_close(ep);
@@ -455,30 +537,31 @@ impl Service for Registry {
                     sys::handle_close(ep);
                     return self.send(rq, txid, denied, 0, &[]);
                 }
-                // (the list of names is a pointer and a length each: built with `try_reserve`, and a heap that cannot hold it is NO_MEMORY)
-                let mut names: Vec<&[u8]> = Vec::new();
-                if !req.payload.is_empty() {
-                    let count = req.payload.iter().filter(|&&b| b == 0).count() + 1;
-                    if names.try_reserve_exact(count).is_err() {
-                        sys::handle_close(ep);
-                        return self.send(rq, txid, Status::NoMemory.code(), 0, &[]);
-                    }
-                    names.extend(req.payload.split(|&b| b == 0));
-                }
-                let narrower = match view.restrict(&names) {
-                    Ok(v) => Rc::new(v),
-                    Err(e) => {
-                        sys::handle_close(ep);
-                        // a name that is not allowed (or not valid): a view cannot grant more than its parent
-                        let st = if e == svc::Refuse::NoMemory {
-                            Status::NoMemory.code()
-                        } else {
-                            status::BAD_REQUEST
-                        };
-                        return self.send(rq, txid, st, 0, &[]);
-                    }
+                // (the list of names is a pointer and a length each: a heap that cannot hold it is NO_MEMORY)
+                let names: Result<FVec<&[u8]>, NoMemory> = if req.payload.is_empty() {
+                    Ok(FVec::new())
+                } else {
+                    FVec::try_collect(req.payload.split(|&b| b == 0))
                 };
-                match self.add(key, ep, narrower, req.rights) {
+                let Ok(names) = names else {
+                    sys::handle_close(ep);
+                    return self.send(rq, txid, Status::NoMemory.code(), 0, &[]);
+                };
+                let narrower =
+                    match Self::view(&self.views, &self.all, &self.none, view).restrict(&names) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            sys::handle_close(ep);
+                            // a name that is not allowed (or not valid): a view cannot grant more than its parent
+                            let st = if e == svc::Refuse::NoMemory {
+                                Status::NoMemory.code()
+                            } else {
+                                status::BAD_REQUEST
+                            };
+                            return self.send(rq, txid, st, 0, &[]);
+                        }
+                    };
+                match self.add(key, ep, Sees::New(narrower), req.rights) {
                     Ok(_) => self.send(rq, txid, 0, 2, &[]),
                     Err(e) => {
                         sys::handle_close(ep);
@@ -594,6 +677,13 @@ pub fn app_main() -> i32 {
             rt::service::Frame::File,
         ),
         dir: Directory::new(),
+        views: FMap::new(),
+        next_view: 0,
+        all: View::all(),
+        none: View::none(),
+        entries: FVec::try_with_capacity(file::MAX_IO).or_abort("the listing's entries"),
+        listing: FVec::try_with_capacity(file::REPLY_HEADER + file::MAX_IO)
+            .or_abort("the listing's reply"),
     };
     // the service channel is the full directory connection, with every right
     if reg
@@ -602,7 +692,7 @@ pub fn app_main() -> i32 {
             root_ch,
             svc::ROOT,
             Conn {
-                view: Rc::new(View::all()),
+                view: None,
                 rights: pr::ALL,
                 account: svc::ROOT,
                 view_bytes: 0,

@@ -6,7 +6,12 @@ use auth::service::Authd;
 use auth::{Params, Store};
 
 fn empty(recovery: bool) -> Authd {
-    Authd::new(Store::default(), Params::TEST, recovery)
+    Authd::new(Store::default(), Params::TEST, recovery).unwrap()
+}
+
+fn check(a: &Authd, name: &str, pw: &[u8]) -> bool {
+    a.store()
+        .check(name, pw, &mut vec![0; Params::TEST.work_bytes().unwrap()])
 }
 
 #[test]
@@ -14,12 +19,12 @@ fn a_set_sets_once_and_the_store_is_then_closed_without_recovery() {
     let mut a = empty(false);
     assert_eq!(a.handle(1, "set 7 ann secret"), "ok");
     assert_eq!(a.handle(2, "count"), "1", "one credential was set");
-    assert!(a.store().check("ann", b"secret"));
+    assert!(check(&a, "ann", b"secret"));
     // the store is no longer empty and recovery was not asked for: every later `set` is refused, whatever its number (the service remembers none)
     assert_eq!(a.handle(3, "set 7 ann secret"), "refused");
     assert_eq!(a.handle(4, "set 8 bob hunter2"), "refused");
     assert_eq!(a.handle(5, "count"), "1");
-    assert!(!a.store().check("bob", b"hunter2"));
+    assert!(!check(&a, "bob", b"hunter2"));
 }
 
 #[test]
@@ -32,7 +37,7 @@ fn a_set_without_a_number_is_refused_and_changes_nothing() {
     assert_eq!(a.handle(5, "count"), "0", "nothing was set");
     // a password with spaces keeps them
     assert_eq!(a.handle(6, "set 3 ann two words here"), "ok");
-    assert!(a.store().check("ann", b"two words here"));
+    assert!(check(&a, "ann", b"two words here"));
 }
 
 #[test]
@@ -42,8 +47,8 @@ fn recovery_resets_every_time_it_is_asked() {
     assert_eq!(a.handle(2, "set 2 ann second"), "ok");
     // the same number is a request like another: it acts again
     assert_eq!(a.handle(3, "set 1 ann first"), "ok");
-    assert!(a.store().check("ann", b"first"));
-    assert!(!a.store().check("ann", b"second"));
+    assert!(check(&a, "ann", b"first"));
+    assert!(!check(&a, "ann", b"second"));
 }
 
 #[test]

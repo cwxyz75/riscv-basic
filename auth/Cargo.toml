@@ -2,7 +2,14 @@
 name = "auth"
 version = "0.1.0"
 edition = "2021"
-description = "OS track: credential verifiers for authd (USER-VIEW-SPEC section 10.1, step UV5a): scrypt password records, constant-time verification and the credential store format. Pure, no_std + alloc, host-tested."
+description = "OS track: credential verifiers for authd (USER-VIEW-SPEC section 10.1, step UV5a): scrypt password records (its own ROMix), constant-time verification and the credential store format. Pure, no_std, every allocation fallible (falloc), host-tested."
 
 [dependencies]
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+salsa20 = { version = "0.10", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+falloc = { path = "../falloc" }
+
+[dev-dependencies]
 scrypt = { version = "0.11", default-features = false }
+failalloc = { path = "../failalloc" }

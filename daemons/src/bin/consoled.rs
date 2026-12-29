@@ -13,15 +13,16 @@
 //! take yet waits in `Tty`'s bounded queue (oldest dropped and counted); a line the client
 //! cannot take yet waits in a bounded buffer. The session ends (exit 0) when the client closes
 //! its terminal socket or the serial line goes away.
+//!
+//! All the room bytes wait in is reserved at startup (`proto::tty`'s rings): no byte of input or output asks for memory. The one thing that does
+//! is the list of the foreground job's processes, and a refusal there is the shell's `NO_MEMORY` reply.
 #![no_std]
 #![no_main]
 
-extern crate alloc;
-
-use alloc::vec::Vec;
+use falloc::{FVec, OrAbort, Reserved};
 use proto::console::{self as ctl, Control};
 use proto::startup::Role;
-use proto::tty::Tty;
+use proto::tty::{Ring, Tty};
 use rt::abi::signals;
 use rt::abi::status::Status;
 use rt::service;
@@ -57,16 +58,16 @@ struct Console {
     /// A backend that closes is a detach, not the end (UV7): the terminal keeps its job and its recent output.
     detachable: bool,
     term_ch: Option<u64>,
-    scroll: Vec<u8>,
+    scroll: Ring,
     tty_sock: u64,
     ctl_ch: Option<u64>,
     tty: Tty,
     /// Bytes taken from `tty` that the serial socket has not accepted yet.
-    serial_buf: Vec<u8>,
+    serial_buf: Ring,
     /// Lines (and 0x03/0x04) waiting for the client's socket.
-    deliver: Vec<u8>,
+    deliver: Ring,
     lost_input: u64,
-    jobs: Vec<u64>,
+    jobs: FVec<u64>,
     /// A foreground job is declared (`SetForeground` or `HoldForeground`): Ctrl-C is reported to the owner as `JobInterrupt`.
     fg_active: bool,
     serial_w_bound: bool,
@@ -89,12 +90,11 @@ impl Console {
     }
 
     fn clear_jobs(&mut self) {
-        for h in self.jobs.drain(..) {
+        // (the list is taken whole: a set that was large does not keep its room)
+        for h in core::mem::take(&mut self.jobs) {
             sys::handle_close(h);
         }
         self.fg_left = 0;
-        // (a set that was large does not keep its room)
-        self.jobs.shrink_to_fit();
     }
 
     fn kill_jobs(&self) {
@@ -108,22 +108,14 @@ impl Console {
         }
     }
 
-    /// Remember output for a backend that attaches later (the newest `SCROLL_CAP` bytes).
-    fn remember(&mut self, bytes: &[u8]) {
-        self.scroll.extend_from_slice(bytes);
-        if self.scroll.len() > SCROLL_CAP {
-            let cut = self.scroll.len() - SCROLL_CAP;
-            self.scroll.drain(..cut);
-        }
-    }
-
     /// Push queued output to the backend. Returns false when the backend is gone and cannot be detached.
     fn pump_serial(&mut self) -> bool {
+        let mut out = [0u8; 512];
         let Some(serial) = self.serial else {
-            // detached: the output is kept for whoever attaches next, and the job runs on
+            // detached: the output is kept (the newest of it) for whoever attaches next, and the job runs on
             while self.tty.has_output() {
-                let out = self.tty.take_out(512);
-                self.remember(&out);
+                let n = self.tty.take_out(&mut out);
+                self.scroll.push_newest(&out[..n]);
             }
             return true;
         };
@@ -132,14 +124,15 @@ impl Console {
                 if !self.tty.has_output() {
                     break;
                 }
-                self.serial_buf = self.tty.take_out(512);
-                let copy = self.serial_buf.clone();
-                self.remember(&copy);
+                let n = self.tty.take_out(&mut out);
+                self.serial_buf.push_newest(&out[..n]);
+                self.scroll.push_newest(&out[..n]);
             }
-            let r = sys::socket_write(serial, self.serial_buf.as_ptr(), self.serial_buf.len());
+            let next = self.serial_buf.front();
+            let r = sys::socket_write(serial, next.as_ptr(), next.len());
             match r.status() {
                 Some(Status::Ok) => {
-                    self.serial_buf.drain(..r.a1);
+                    self.serial_buf.consume(r.a1);
                 }
                 Some(Status::ShouldWait) => {
                     if !self.serial_w_bound {
@@ -200,16 +193,18 @@ impl Console {
         self.detach();
         self.serial = Some(socket);
         self.bind(K_SERIAL, socket, signals::READABLE | signals::PEER_CLOSED);
-        self.serial_buf = self.scroll.clone();
+        // (`detach` emptied the buffer, which has the room of the whole scroll)
+        self.scroll.copy_to(&mut self.serial_buf);
     }
 
     /// Push waiting lines to the client. Returns false when the client is gone.
     fn pump_tty(&mut self) -> bool {
         while !self.deliver.is_empty() {
-            let r = sys::socket_write(self.tty_sock, self.deliver.as_ptr(), self.deliver.len());
+            let next = self.deliver.front();
+            let r = sys::socket_write(self.tty_sock, next.as_ptr(), next.len());
             match r.status() {
                 Some(Status::Ok) => {
-                    self.deliver.drain(..r.a1);
+                    self.deliver.consume(r.a1);
                 }
                 Some(Status::ShouldWait) => {
                     if !self.tty_w_bound {
@@ -250,12 +245,8 @@ impl Console {
         let r = sys::socket_read(serial, buf.as_mut_ptr(), buf.len());
         match r.status() {
             Some(Status::Ok) => {
-                let input = self.tty.serial_in(&buf[..r.a1]);
-                if self.deliver.len() + input.deliver.len() <= DELIVER_CAP {
-                    self.deliver.extend_from_slice(&input.deliver);
-                } else {
-                    self.lost_input += input.deliver.len() as u64;
-                }
+                let input = self.tty.serial_in(&buf[..r.a1], &mut self.deliver);
+                self.lost_input += input.lost as u64;
                 // the bytes typed before a Ctrl-C reach the client before the event does (the shell, in raw mode, echoes what it
                 // reads: an event that overtook the byte before it printed `^C` ahead of that byte)
                 self.pump_tty();
@@ -306,9 +297,7 @@ impl Console {
     /// Push an event to the owner (best effort: a full or dead channel loses it).
     fn event(&self, e: ctl::Event) {
         if let Some(ch) = self.ctl_ch {
-            let Ok(bytes) = ctl::encode_event(e) else {
-                return;
-            };
+            let bytes = ctl::event_bytes(e);
             sys::channel_write(ch, bytes.as_ptr(), bytes.len(), core::ptr::null(), 0);
         }
     }
@@ -316,12 +305,8 @@ impl Console {
     /// The size query got no answer: what was held is ordinary input after all.
     fn query_timed_out(&mut self) {
         self.query_deadline = None;
-        let input = self.tty.cancel_query();
-        if self.deliver.len() + input.deliver.len() <= DELIVER_CAP {
-            self.deliver.extend_from_slice(&input.deliver);
-        } else {
-            self.lost_input += input.deliver.len() as u64;
-        }
+        let input = self.tty.cancel_query(&mut self.deliver);
+        self.lost_input += input.lost as u64;
         self.pump_tty();
         self.after_input(&input);
     }
@@ -379,7 +364,7 @@ impl Console {
                 self.fg_active = true;
                 // (no room to hold the handles: they are closed and the shell told, and the foreground is declared with nothing to end)
                 let st = if self.jobs.try_reserve(hs.len()).is_ok() {
-                    self.jobs.extend_from_slice(hs);
+                    self.jobs.try_extend_from_slice(hs).reserved();
                     0
                 } else {
                     for &h in hs {
@@ -399,7 +384,7 @@ impl Console {
                     None
                 };
                 match refusal {
-                    None => self.jobs.extend_from_slice(hs),
+                    None => self.jobs.try_extend_from_slice(hs).reserved(),
                     Some(_) => {
                         for &h in hs {
                             sys::handle_close(h);
@@ -593,14 +578,15 @@ pub fn app_main() -> i32 {
         serial: Some(serial),
         detachable: env.var(b"DETACHABLE") == Some(b"1"),
         term_ch: env.handle(Role::ServiceTerm),
-        scroll: Vec::new(),
+        scroll: Ring::try_new(SCROLL_CAP).or_abort("the scroll ring"),
         tty_sock,
         ctl_ch: Some(ctl_ch),
-        tty: Tty::new(OUT_CAP),
-        serial_buf: Vec::new(),
-        deliver: Vec::new(),
+        tty: Tty::new(OUT_CAP).or_abort("the line discipline"),
+        // (room for the whole scroll, which an attaching backend is shown)
+        serial_buf: Ring::try_new(SCROLL_CAP).or_abort("the serial ring"),
+        deliver: Ring::try_new(DELIVER_CAP).or_abort("the delivery ring"),
         lost_input: 0,
-        jobs: Vec::new(),
+        jobs: FVec::new(),
         fg_active: false,
         serial_w_bound: false,
         tty_w_bound: false,
