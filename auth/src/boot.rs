@@ -84,7 +84,7 @@ impl Setup {
     }
 
     /// The name of the profile to create, or why not. After one success this is always `Gone`.
-    pub fn create<'n>(&mut self, name: &'n str) -> Result<&'n str, SetupError> {
+    pub fn create<'a>(&mut self, name: &'a str) -> Result<&'a str, SetupError> {
         if self.done {
             return Err(SetupError::Gone);
         }

@@ -414,6 +414,7 @@ name = "init"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "auth",
  "basic",
  "basic-script",
  "falloc",
@@ -438,6 +439,7 @@ dependencies = [
  "rngcore",
  "rt",
  "shell-core",
+ "supervise",
  "svc",
  "virtio",
 ]
@@ -797,6 +799,8 @@ name = "profile"
 version = "0.1.0"
 dependencies = [
  "data",
+ "failalloc",
+ "falloc",
  "mounts",
  "names",
  "proto",

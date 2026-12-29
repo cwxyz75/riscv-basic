@@ -60,8 +60,6 @@ A crate a workspace manifest in the closure asks for directly carries `[direct: 
 A crate or a daemon that links alloc today, with the ticket that converts it. The list is the state of the tree when FA2 merged (after FA1 and FA3: `kcore` is not here
 because it left the closure, FA3; `kshared` is alloc-free). A row comes off in the change that converts its crate.
 
-- crate `data` — FA9 (sessiond serves it)
-- crate `profile` — FA9
 - crate `memfs` — FA6
 - crate `doofs` — FA7
 - crate `fsfmt` — FA7
@@ -69,10 +67,6 @@ because it left the closure, FA3; `kshared` is alloc-free). A row comes off in t
 - crate `netcore` — FA12
 - daemon `memfsd` — FA6
 - daemon `fsd` — FA7
-- daemon `init` — FA9
-- daemon `sessiond` — FA9 (`session.rs`)
-- daemon `volmgr` — FA9
-- daemon `netsup` — FA9 (its supervision), FA13 (its network parts)
 - daemon `netd` — FA13
 - daemon `netdrv` — FA13
 - daemon `dhcpc` — FA13
@@ -92,16 +86,23 @@ the word `or_abort` in its files (comments and strings left out). A daemon's cou
 | devmgr | 8 |
 | dhcpc | 0 |
 | fsd | 2 |
-| init | 5 |
+| init | 2 |
 | launcher | 0 |
 | memd | 0 |
 | memfsd | 0 |
 | netd | 0 |
 | netdrv | 0 |
-| netsup | 0 |
+| netsup | 6 |
 | procd | 1 |
 | registryd | 0 |
 | rngd | 0 |
-| sessiond | 0 |
+| sessiond | 6 |
 | unixd | 0 |
-| volmgr | 2 |
+| volmgr | 16 |
+
+The supervisors' sites (FA9), and why each may abort (all before the daemon serves or waits for anyone):
+
+- `init` (2): the startup messages of `memd` and of `sessiond`; without either there is no system.
+- `sessiond` (6, with `session.rs`): the boot image read whole and its table; a profile's text, its parse and the list of profiles; `authd`'s startup message. All before the first login is asked for. A login (`start_stack` and the prompts) has no site: it is refused.
+- `netsup` (6, with `refusal.rs`): the driver's argument, the `FAULT` entry (two) and the restart record, all built once for every later restart; the rig mode's claim message (test-only, one start); `refusal.rs`'s `at_startup`, which the first claim, driver and stack go through. A restart has no site: it is refused.
+- `volmgr` (16, with `refusal.rs`): discovery (the request for a device, the block channels, the labels, the list of volumes found and its copy, the plan), the mount table and the clock's view, each volume's record and the list of volumes, the first start of a volume's server, the status reply's room, and `refusal.rs`'s `at_startup` (counted with the file; `volmgr` does not call it). A restart has no site: it is refused.

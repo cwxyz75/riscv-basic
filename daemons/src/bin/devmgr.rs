@@ -284,29 +284,47 @@ struct SysKernel {
     res: u64,
     rid: u16,
     job: u64,
+    /// A call was refused for room (the job's quota, the machine's memory): the claim is answered `NoMemory`, so that a supervisor can tell it
+    /// from a device that does not work.
+    short: bool,
+}
+
+impl SysKernel {
+    /// `r`, noting a refusal for room.
+    fn seen(&mut self, r: rt::Ret) -> rt::Ret {
+        self.short |= short_of_room(r.status);
+        r
+    }
+}
+
+fn short_of_room(status: i32) -> bool {
+    status == rt::abi::status::Status::NoMemory.code()
+        || status == rt::abi::status::Status::Quota.code()
 }
 
 impl pcicore::claim::Kernel for SysKernel {
     fn set_io_limits(&mut self, pages: u64, vectors: u64) -> bool {
         // (the record replaces ALL of the job's own limits (the claim sets the driver job's limits; the job is the claimant's own, which could set them itself, and
         // the ancestors' limits still bound it): the claimed driver job is made for the driver and is documented to carry no limits of its own)
-        sys::job_set_limits_with(
+        let r = sys::job_set_limits_with(
             self.job,
             &sys::JobLimits::new(sys::NO_LIMITS).with_io(pages, vectors),
-        )
-        .status
-            == 0
+        );
+        self.seen(r).status == 0
     }
     fn domain_create(&mut self) -> Option<u64> {
         let r = sys::iodomain_create(self.res, u64::from(self.rid), self.job);
+        let r = self.seen(r);
         (r.status == 0).then_some(r.a1 as u64)
     }
     fn dma_create(&mut self, pages: u32) -> Option<u64> {
         let r = sys::vmo_create_dma_in(self.res, u64::from(pages), self.job);
+        let r = self.seen(r);
         (r.status == 0).then_some(r.a1 as u64)
     }
     fn grant(&mut self, domain: u64, index: u16) -> Option<(u64, u64)> {
         let r = sys::iodomain_grant_vector(domain, u64::from(index));
+        let r = self.seen(r);
         (r.status == 0).then_some((r.a1 as u64, r.a2 as u64))
     }
     fn domain_destroy(&mut self, domain: u64) -> bool {
@@ -314,6 +332,15 @@ impl pcicore::claim::Kernel for SysKernel {
     }
     fn close(&mut self, h: u64) {
         sys::handle_close(h);
+    }
+}
+
+/// The answer to a call the kernel refused with `status`.
+fn failed_or_short(status: i32) -> Status {
+    if short_of_room(status) {
+        Status::NoMemory
+    } else {
+        Status::Failed
     }
 }
 
@@ -372,6 +399,8 @@ struct PciDev {
     /// The BARs mapped here: the virtio structures', the MSI-X table's and the pending bits' (each once).
     maps: FVec<MappedBar>,
     claim: Option<PciClaimed>,
+    /// A re-claim released the old claim and could not make the new one: the connection (and job koid) that may ask `ReclaimNet` again (FA9).
+    lapsed: Option<(u64, u64)>,
 }
 
 /// Why a function is not claimable.
@@ -601,6 +630,7 @@ fn pci_enumerate(res: u64, me: u64, tree: &kshared::fdt::Fdt<'_>) -> Option<Pci>
                 access_platform: false,
                 maps,
                 claim: None,
+                lapsed: None,
             })
             .reserved();
             if func == 0 && !h.multifunction {
@@ -807,6 +837,7 @@ impl Pci {
             res,
             rid: d.bdf.rid(),
             job: 0,
+            short: false,
         };
         if !pcicore::claim::release(c.claim, &mut k) {
             print_teardown_failed(d.bdf, format_args!("iodomain_destroy"));
@@ -1174,16 +1205,25 @@ impl DevMgr {
                 .ok_or(Status::NoDevice)?;
             if what == ByClass::ReclaimNet {
                 let koid = sys::koids(job);
-                let held = pci.devs.get(i).and_then(|d| d.claim.as_ref());
-                if koid.status != 0
-                    || !held.is_some_and(|c| {
-                        matches!(c.owner, Owner::Conn(k) if k == key) && c.job == koid.a1 as u64
-                    })
-                {
+                if koid.status != 0 {
+                    return Err(Status::BadRequest);
+                }
+                let job_koid = koid.a1 as u64;
+                let dev = pci.devs.get(i);
+                let held = dev.and_then(|d| d.claim.as_ref()).is_some_and(|c| {
+                    matches!(c.owner, Owner::Conn(k) if k == key) && c.job == job_koid
+                });
+                // (or the claim an earlier re-claim of this connection released and could not remake)
+                let lapsed =
+                    dev.is_some_and(|d| d.claim.is_none() && d.lapsed == Some((key, job_koid)));
+                if !(held || lapsed) {
                     return Err(Status::BadRequest);
                 }
                 // the old claim goes first, in the release's order: nothing of it is kept (OD166 point 2)
                 pci.release(i, res);
+                if let Some(d) = pci.devs.get_mut(i) {
+                    d.lapsed = Some((key, job_koid));
+                }
             }
             let who = match what {
                 ByClass::ClaimRng => Claimant::Driver,
@@ -1276,7 +1316,12 @@ impl DevMgr {
             FVec::try_from_slice(plan.dma_pages).map_err(no_memory)?
         };
         // 2 to 4: the job's limits, the domain, the DMA VMOs, the vectors and the MSI-X table (all or nothing)
-        let mut k = SysKernel { res, rid, job };
+        let mut k = SysKernel {
+            res,
+            rid,
+            job,
+            short: false,
+        };
         let mut acc = DevAccess {
             cfg: d.cfg,
             maps: &d.maps,
@@ -1297,27 +1342,34 @@ impl DevMgr {
             Ok(c) => c,
             Err(e) => {
                 print_claim_failed(d.bdf, format_args!("{e:?}"));
-                return Err(match e {
-                    pcicore::claim::Failed::NoMemory => Status::NoMemory,
-                    _ => Status::Failed,
-                });
+                return Err(
+                    if k.short || matches!(e, pcicore::claim::Failed::NoMemory) {
+                        Status::NoMemory
+                    } else {
+                        Status::Failed
+                    },
+                );
             }
         };
         // 5. the driver's handles: the BAR with the virtio structures, its duplicate of the domain, its DMA VMOs (moved), and a
         // duplicate of each interrupt handle that waits and acknowledges only
+        let mut short = false;
         let made = (|| {
             let bar_vmo = sys::vmo_create_physical(res, bar.addr, bar.span);
+            short |= short_of_room(bar_vmo.status);
             if bar_vmo.status != 0 {
                 return Err("the BAR VMO");
             }
             give.try_push(bar_vmo.a1 as u64).reserved();
             let drv = sys::handle_duplicate(c.domain, who.domain_rights().0);
+            short |= short_of_room(drv.status);
             if drv.status != 0 {
                 return Err("the claimant's domain handle");
             }
             give.try_push(drv.a1 as u64).reserved();
             for &(_, h) in &c.irqs {
                 let r = sys::handle_duplicate(h, who.irq_rights().0);
+                short |= short_of_room(r.status);
                 if r.status != 0 {
                     return Err("an interrupt handle");
                 }
@@ -1332,7 +1384,11 @@ impl DevMgr {
             }
             let _ = pcicore::msix_disable(&m, &f.bars, &mut acc);
             pcicore::claim::release(c, &mut k);
-            return Err(Status::Failed);
+            return Err(if short {
+                Status::NoMemory
+            } else {
+                Status::Failed
+            });
         }
         irqs.try_extend(c.irqs.iter().map(|&(q, _)| devmgr::PciIrq {
             entry: q.entry(),
@@ -1363,6 +1419,7 @@ impl DevMgr {
             job: job_koid,
             claim: c,
         });
+        d.lapsed = None;
         Ok((claim, give))
     }
 
@@ -1387,7 +1444,7 @@ impl DevMgr {
         }
         let job = sys::job_create(self.drivers, &sys::NO_LIMITS);
         if job.status != 0 {
-            return Err(Status::Failed);
+            return Err(failed_or_short(job.status));
         }
         let job = job.a1 as u64;
         let (claim, handles) = match self.claim_function(
@@ -1467,7 +1524,7 @@ impl DevMgr {
         };
         let pair = sys::channel_create();
         if pair.status != 0 {
-            return fail(handles, Status::Failed);
+            return fail(handles, failed_or_short(pair.status));
         }
         let (mine, theirs) = (pair.a1 as u64, pair.a2 as u64);
         // (`claim_function` left room for it)
@@ -1478,9 +1535,13 @@ impl DevMgr {
         // (exactly these handles: a driver gets no debug resource)
         let process = match image.spawn_exact(&bytes, &handles, job) {
             Ok(p) => p,
-            Err(_) => {
+            Err(e) => {
                 sys::handle_close(mine);
-                return Err(Status::Failed);
+                return Err(match e {
+                    rt::spawn::SpawnError::Sys(st) => failed_or_short(st),
+                    rt::spawn::SpawnError::ProcessLimit => Status::NoMemory,
+                    _ => Status::Failed,
+                });
             }
         };
         let port = self.core.port();
@@ -1491,10 +1552,11 @@ impl DevMgr {
         if let Some(c) = d.claim.as_mut() {
             c.owner = Owner::Driver { process, job };
         }
-        if sys::port_bind(port, process, signals::TERMINATED, DRIVER_KEY | i as u64).status != 0 {
+        let bound = sys::port_bind(port, process, signals::TERMINATED, DRIVER_KEY | i as u64);
+        if bound.status != 0 {
             let _ = sys::process_kill(process, -1);
             sys::handle_close(mine);
-            return Err(Status::Failed);
+            return Err(failed_or_short(bound.status));
         }
         Ok(mine)
     }
@@ -1503,6 +1565,11 @@ impl DevMgr {
     fn drop_claims_of(&mut self, key: u64) {
         if let Some(pci) = self.pci.as_mut() {
             for i in 0..pci.devs.len() {
+                if let Some(d) = pci.devs.get_mut(i) {
+                    if d.lapsed.is_some_and(|(k, _)| k == key) {
+                        d.lapsed = None;
+                    }
+                }
                 if pci
                     .devs
                     .get(i)

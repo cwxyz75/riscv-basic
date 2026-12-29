@@ -838,7 +838,13 @@ impl Os {
                     .collect(),
             })
             .collect();
-        self.session_env = p.session_env();
+        let Ok(env) = p.session_env() else {
+            return false;
+        };
+        self.session_env = env
+            .iter()
+            .map(|(k, v)| (String::from(k.as_str()), String::from(v.as_str())))
+            .collect();
         self.spawn_grant = p.spawn;
         // (the account each program gets at the file servers follows the session's quota, QDEF2)
         self.quota = p.quota.clone();
