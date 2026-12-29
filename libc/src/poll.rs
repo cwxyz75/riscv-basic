@@ -35,6 +35,7 @@ use crate::errno;
 use crate::fd::{Entry, Stream};
 use crate::fdkinds::Special;
 use crate::socket::{SockObj, SockRef};
+use crate::sync::Mutex;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -44,7 +45,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use rt::abi::port_flags;
 use rt::abi::signals as sg;
 use rt::abi::status::Status;
-use rt::sync::Mutex;
 use rt::sys;
 use sockshim::errno::*;
 use sockshim::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLRDNORM, POLLWRNORM};
@@ -1276,6 +1276,7 @@ fn poll_list(list: &mut [PollFd], timeout_ms: c_int) -> Result<c_int, c_int> {
 /// changed costs a few system calls whatever their number.
 #[no_mangle]
 pub unsafe extern "C" fn poll(fds: *mut PollFd, nfds: u64, timeout_ms: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     if fds.is_null() && nfds > 0 {
         return fail(EFAULT);
     }
@@ -1309,6 +1310,7 @@ pub unsafe extern "C" fn select(
     e: *mut FdSet,
     tv: *const [i64; 2],
 ) -> c_int {
+    let _entry = crate::sig::enter();
     // (`n` over the soft limit, or over FD_SETSIZE if that is larger, is refused: Linux clamps instead, the OS tells; sets are read as
     // `n.div_ceil(64)` words)
     let n = match usize::try_from(n) {
@@ -1390,6 +1392,7 @@ pub struct EpollEvent {
 
 #[no_mangle]
 pub extern "C" fn epoll_create1(flags: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     if flags & !EPOLL_CLOEXEC != 0 {
         return fail(EINVAL);
     }
@@ -1402,6 +1405,7 @@ pub extern "C" fn epoll_create1(flags: c_int) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn epoll_create(size: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     if size <= 0 {
         return fail(EINVAL);
     }
@@ -1530,6 +1534,7 @@ pub unsafe extern "C" fn epoll_ctl(
     fd: c_int,
     event: *mut EpollEvent,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     let ev = if op == EPOLL_CTL_DEL {
         EpollEvent { events: 0, data: 0 }
     } else if event.is_null() {
@@ -1570,6 +1575,7 @@ pub unsafe extern "C" fn epoll_wait(
     maxevents: c_int,
     timeout_ms: c_int,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     if maxevents <= 0 {
         return fail(EINVAL);
     }
@@ -1615,6 +1621,7 @@ pub unsafe extern "C" fn epoll_pwait(
     timeout_ms: c_int,
     sigmask: *const u64,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     if sigmask.is_null() {
         return epoll_wait(epfd, events, maxevents, timeout_ms);
     }

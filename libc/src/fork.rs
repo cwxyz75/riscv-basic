@@ -32,12 +32,12 @@
 //! parent's process handle is the one whose closing ends a created process).
 
 use crate::errno;
+use crate::sync::Mutex;
 use alloc::vec::Vec;
 use core::arch::global_asm;
 use core::ffi::c_int;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use rt::abi::{child_flags, clone_mode, start_features, vmo_flags};
-use rt::sync::Mutex;
 use rt::sys;
 
 /// The registers `fork` saves: `ra`, `sp` (as the caller had it), `tp`, `gp`, `s0` to `s11`, `fs0` to `fs11`.
@@ -153,6 +153,7 @@ pub unsafe extern "C" fn pthread_atfork(
     parent: Handler,
     child: Handler,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     let mut t = ATFORK.lock();
     if t.try_reserve(1).is_err() {
         return 12;
@@ -167,7 +168,7 @@ fn handlers() -> Vec<(Handler, Handler, Handler)> {
 
 unsafe fn run(hs: impl Iterator<Item = Handler>) {
     for h in hs.flatten() {
-        h();
+        crate::sig::callback(|| h());
     }
 }
 
@@ -249,6 +250,7 @@ fn pid_of(h: u64) -> Option<u32> {
 
 #[no_mangle]
 unsafe extern "C" fn os_fork_parent(ctx: *mut Ctx) -> c_int {
+    let _entry = crate::sig::enter();
     if !crate::thread::single_threaded() {
         errno::set(38); // ENOSYS: not in a process with a second thread
         return -1;
@@ -440,6 +442,7 @@ fn by_ceiling(g: &Region) -> u64 {
 /// The child's first code (on a scratch stack below the saved registers, with the library's base in `a2`). Returns the saved registers' address.
 #[no_mangle]
 unsafe extern "C" fn os_fork_child_main(ctx: *mut Ctx, _a1: usize, lib: usize) -> *mut Ctx {
+    let _entry = crate::sig::enter();
     // (no call is possible until this: the copied table of entry points is the parent's library's)
     if !rt::library::init(lib) {
         // nothing can be said: no call can be made

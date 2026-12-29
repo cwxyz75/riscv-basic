@@ -11,9 +11,9 @@
 //! * The library's lock (`RAND`) guards only the connection it keeps: it is taken out for a call and put back, so a thread that waits for the seed holds nothing
 //!   another needs (another thread's call makes a connection of its own).
 use crate::errno;
+use crate::sync::Mutex;
 use core::ffi::c_void;
 use rt::random::{Random, RandomError};
-use rt::sync::Mutex;
 
 const GRND_NONBLOCK: u32 = 1;
 const GRND_RANDOM: u32 = 2;
@@ -24,6 +24,7 @@ static RAND: Mutex<Option<Random>> = Mutex::new(None);
 
 #[no_mangle]
 pub unsafe extern "C" fn getrandom(buf: *mut c_void, len: usize, flags: u32) -> isize {
+    let _entry = crate::sig::enter();
     if flags & !(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE) != 0
         || flags & (GRND_RANDOM | GRND_INSECURE) == (GRND_RANDOM | GRND_INSECURE)
     {
@@ -60,10 +61,20 @@ pub unsafe extern "C" fn getrandom(buf: *mut c_void, len: usize, flags: u32) -> 
         }
     };
     let out = core::slice::from_raw_parts_mut(buf as *mut u8, n);
-    let done = if nowait {
-        r.fill_nowait(out, u64::MAX)
-    } else {
-        r.fill(out, u64::MAX)
+    let done = loop {
+        crate::sig::clear_ran();
+        let done = if nowait {
+            r.fill_nowait(out, u64::MAX)
+        } else {
+            r.fill(out, u64::MAX)
+        };
+        if !matches!(done, Err(RandomError::Interrupted)) {
+            break done;
+        }
+        // (the handlers run; `SA_RESTART`'s, or none, and the request is made again. The late answer of this one is dropped by the next one's txid check)
+        if !crate::sig::restarts_after_wait() {
+            break done;
+        }
     };
     let (ret, keep) = match done {
         Ok(()) => (n as isize, true),
@@ -72,7 +83,7 @@ pub unsafe extern "C" fn getrandom(buf: *mut c_void, len: usize, flags: u32) -> 
             (-1, true)
         }
         Err(RandomError::Interrupted) => {
-            errno::set(4); // EINTR (the request is still the service's: its late answer is dropped by the next call's txid check)
+            errno::set(4); // EINTR
             (-1, true)
         }
         Err(RandomError::NotSeeded) => {

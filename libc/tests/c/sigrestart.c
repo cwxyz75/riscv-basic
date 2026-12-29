@@ -1,0 +1,350 @@
+/* `ctest sigrestart <case>` (SGN2): a signal lands at an exact point of a blocking call. This system only: `pthread_kill` is not here yet, and the
+ * program is the server of its own calls, both through the library's test hooks (`libc/src/testhooks.rs`). Each case is a test of the suite; a
+ * case exits 0, or with the line of the check that failed (which it also prints). */
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+int __os_signal_thread(pthread_t t, int sig);
+int __os_test_channel(uint64_t ends[2]);
+long long __os_test_call(uint64_t ch);
+long long __os_test_write(uint64_t ch, const void *buf, size_t len);
+long long __os_test_room(uint64_t ch);
+int __os_test_accept(uint64_t ch);
+uint64_t __os_test_read(uint64_t ch, uint64_t ms, uint32_t *txid);
+int __os_test_reply(uint64_t ch, uint64_t id, uint32_t txid, uint64_t a);
+int __os_test_waiting(uint64_t server);
+int __os_test_reply_accept(uint64_t server, uint64_t id);
+
+#define CHECK(x)                                                                                                                                       \
+    do {                                                                                                                                               \
+        if (!(x)) {                                                                                                                                    \
+            printf("FAIL line %d: %s (errno %d, hits %d)\n", __LINE__, #x, errno, hits);                                                               \
+            fflush(stdout);                                                                                                                            \
+            exit(1);                                                                                                                                   \
+        }                                                                                                                                              \
+    } while (0)
+
+static volatile int hits;
+static uint64_t ends[2];
+
+static void sleep_ms(long ms) {
+    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
+    nanosleep(&ts, NULL);
+}
+
+static void install(void (*h)(int), int flags) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = h;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = flags;
+    sigaction(SIGUSR1, &sa, NULL);
+}
+
+static void count(int sig) {
+    (void)sig;
+    __atomic_add_fetch(&hits, 1, __ATOMIC_SEQ_CST);
+}
+
+/* Wait (bounded) for the handler to have run `n` times. */
+static int heard(int n) {
+    for (int i = 0; i < 1000 && __atomic_load_n(&hits, __ATOMIC_SEQ_CST) < n; i++) sleep_ms(5);
+    return __atomic_load_n(&hits, __ATOMIC_SEQ_CST) == n;
+}
+
+/* One blocking call of another thread and what it answered. */
+struct call {
+    int what; /* 0 SYNC, 1 WRITE, 2 MAKE_ROOM, 3 ACCEPT */
+    volatile int done;
+    long long ret;
+    int err;
+};
+
+static void *caller(void *p) {
+    struct call *c = p;
+    errno = 0;
+    c->ret = c->what == 0   ? __os_test_call(ends[0])
+             : c->what == 1 ? __os_test_write(ends[0], "w", 1)
+             : c->what == 2 ? __os_test_room(ends[0])
+                            : __os_test_accept(ends[0]);
+    c->err = errno;
+    c->done = 1;
+    return NULL;
+}
+
+/* A signal before the server has read the request, and after: `whole` calls (MakeRoom) never fail; the others fail with EINTR only before, and
+ * only without SA_RESTART. The server sees the request exactly once, or not at all when the call failed. */
+static void interrupted(int what, int flags, int after) {
+    struct call c = {what, 0, 0, 0};
+    pthread_t t;
+    uint32_t tx = 0;
+    uint64_t id = 0;
+    int fails = !after && !flags && what != 2;
+    CHECK(__os_test_channel(ends) == 0);
+    hits = 0;
+    install(count, flags);
+    CHECK(pthread_create(&t, NULL, caller, &c) == 0);
+    if (after) {
+        CHECK((id = __os_test_read(ends[1], 5000, &tx)) != 0);
+    } else {
+        sleep_ms(100); /* the request is in the queue, unread */
+    }
+    CHECK(__os_signal_thread(t, SIGUSR1) == 0);
+    CHECK(heard(1)); /* the handler runs while the server still has not answered */
+    CHECK(fails || !c.done);
+    if (!after && !fails) CHECK((id = __os_test_read(ends[1], 5000, &tx)) != 0);
+    if (id) CHECK(__os_test_reply(ends[1], id, tx, 1) == 0);
+    CHECK(pthread_join(t, NULL) == 0);
+    if (fails) {
+        CHECK(c.ret == -1 && c.err == EINTR);
+    } else {
+        CHECK(c.ret == 1);
+    }
+    CHECK(__os_test_read(ends[1], 100, &tx) == 0); /* never sent twice */
+    CHECK(hits == 1);
+}
+
+static void write_once(void) {
+    for (int flags = 0; flags <= SA_RESTART; flags += SA_RESTART)
+        for (int after = 0; after < 2; after++) interrupted(1, flags, after);
+}
+
+static void room(void) {
+    for (int flags = 0; flags <= SA_RESTART; flags += SA_RESTART)
+        for (int after = 0; after < 2; after++) interrupted(2, flags, after);
+}
+
+/* The real write, on a server that has a budget of unwritten data (`DIRTY_PAGES`): signals all the time, every byte written once, no EINTR. */
+/* (past the server's limit of 32 dirty pages several times over, and small enough for the 6 MiB volume beside the blocks the grants promise) */
+#define BIG (96 * 4096 + 77)
+static char big[BIG], back[BIG];
+static volatile long wrote;
+static volatile int wrote_err, wrote_done;
+static int file_fd;
+
+static void *big_writer(void *a) {
+    errno = 0;
+    wrote = write(file_fd, big, BIG);
+    wrote_err = errno;
+    wrote_done = 1;
+    return a;
+}
+
+static void real_room(const char *dir) {
+    char path[256];
+    snprintf(path, sizeof path, "%s/room", dir);
+    for (int i = 0; i < BIG; i++) big[i] = (char)(i * 7 + i / 4096);
+    for (int flags = 0; flags <= SA_RESTART; flags += SA_RESTART) {
+        pthread_t t;
+        unlink(path);
+        CHECK((file_fd = open(path, O_RDWR | O_CREAT, 0600)) >= 0);
+        hits = 0;
+        wrote_done = 0;
+        install(count, flags);
+        CHECK(pthread_create(&t, NULL, big_writer, NULL) == 0);
+        while (!wrote_done) {
+            __os_signal_thread(t, SIGUSR1);
+            sleep_ms(2);
+        }
+        CHECK(pthread_join(t, NULL) == 0);
+        errno = wrote_err;
+        if (wrote != BIG) printf("flags %d: write of %d answered %ld after %d handlers\n", flags, BIG, wrote, hits);
+        CHECK(wrote == BIG);
+        CHECK(hits > 0);
+        CHECK(pread(file_fd, back, BIG, 0) == BIG && !memcmp(back, big, BIG));
+        close(file_fd);
+    }
+}
+
+/* Four file calls, each made by a handler that interrupted the one before; a fifth signal waits until one of them ends. */
+static long long nested_ret[5];
+static volatile int entered;
+
+static void nest(int sig) {
+    (void)sig;
+    int n = ++entered;
+    __atomic_add_fetch(&hits, 1, __ATOMIC_SEQ_CST);
+    if (n <= 4) nested_ret[n] = __os_test_call(ends[0]);
+}
+
+static void *nest_caller(void *a) {
+    nested_ret[0] = __os_test_call(ends[0]);
+    return a;
+}
+
+static void nested(void) {
+    pthread_t t;
+    uint32_t tx[5];
+    uint64_t id[5];
+    CHECK(__os_test_channel(ends) == 0);
+    hits = 0;
+    install(nest, SA_RESTART | SA_NODEFER);
+    CHECK(pthread_create(&t, NULL, nest_caller, NULL) == 0);
+    for (int i = 0; i < 3; i++) {
+        CHECK((id[i] = __os_test_read(ends[1], 5000, &tx[i])) != 0);
+        CHECK(__os_signal_thread(t, SIGUSR1) == 0);
+        CHECK(heard(i + 1));
+    }
+    CHECK((id[3] = __os_test_read(ends[1], 5000, &tx[3])) != 0);
+    CHECK(__os_signal_thread(t, SIGUSR1) == 0); /* four calls kept: this one waits */
+    sleep_ms(200);
+    CHECK(hits == 3);
+    CHECK(__os_test_reply(ends[1], id[3], tx[3], 13) == 0);
+    CHECK(heard(4)); /* delivered as the fourth ended */
+    CHECK((id[4] = __os_test_read(ends[1], 5000, &tx[4])) != 0);
+    CHECK(__os_test_reply(ends[1], id[4], tx[4], 14) == 0);
+    for (int i = 2; i >= 0; i--) CHECK(__os_test_reply(ends[1], id[i], tx[i], 10 + i) == 0);
+    CHECK(pthread_join(t, NULL) == 0);
+    for (int i = 0; i < 4; i++) CHECK(nested_ret[i] == 10 + i);
+    CHECK(nested_ret[4] == 14);
+}
+
+/* Handlers that leave by `longjmp`, out of a read and out of a call the server has. */
+static jmp_buf out_of;
+static volatile int rounds, in_read;
+static int pipe_fd[2];
+
+static void leave(int sig) {
+    (void)sig;
+    __atomic_add_fetch(&hits, 1, __ATOMIC_SEQ_CST);
+    longjmp(out_of, 1);
+}
+
+static void *jumper(void *a) {
+    char c;
+    for (rounds = 0; rounds < 10;) {
+        if (setjmp(out_of) == 0) {
+            in_read = 1;
+            read(pipe_fd[0], &c, 1);
+            return NULL; /* (nothing is ever written: not reached) */
+        }
+        rounds++;
+    }
+    for (rounds = 10; rounds < 20;) {
+        if (setjmp(out_of) == 0) {
+            __os_test_call(ends[0]);
+            return NULL;
+        }
+        rounds++;
+    }
+    install(count, 0);
+    in_read = 2;
+    errno = 0;
+    CHECK(read(pipe_fd[0], &c, 1) == -1 && errno == EINTR);
+    return a;
+}
+
+static void jumps(void) {
+    pthread_t t;
+    void *r = NULL;
+    uint32_t tx;
+    CHECK(__os_test_channel(ends) == 0);
+    CHECK(pipe(pipe_fd) == 0);
+    hits = 0;
+    install(leave, SA_NODEFER);
+    CHECK(pthread_create(&t, NULL, jumper, &t) == 0);
+    for (int i = 0; i < 10; i++) {
+        sleep_ms(20);
+        CHECK(__os_signal_thread(t, SIGUSR1) == 0);
+        CHECK(heard(i + 1));
+    }
+    for (int i = 10; i < 20; i++) {
+        CHECK(__os_test_read(ends[1], 5000, &tx) != 0); /* kept from here, and left to the kernel */
+        CHECK(__os_signal_thread(t, SIGUSR1) == 0);
+        CHECK(heard(i + 1));
+    }
+    for (int i = 0; i < 1000 && in_read != 2; i++) sleep_ms(5);
+    sleep_ms(50);
+    CHECK(__os_signal_thread(t, SIGUSR1) == 0);
+    CHECK(pthread_join(t, &r) == 0);
+    CHECK(r == &t && hits == 21);
+}
+
+/* A signal between the stack's read of an `Accept` and its answer: the connection matched to the call is the caller's. */
+static void accepted(void) {
+    struct call c = {3, 0, 0, 0};
+    pthread_t t;
+    uint32_t tx;
+    uint64_t id;
+    CHECK(__os_test_channel(ends) == 0);
+    CHECK(__os_test_waiting(ends[1]) == 0);
+    hits = 0;
+    install(count, 0);
+    CHECK(pthread_create(&t, NULL, caller, &c) == 0);
+    CHECK((id = __os_test_read(ends[1], 5000, &tx)) != 0);
+    CHECK(__os_signal_thread(t, SIGUSR1) == 0);
+    CHECK(heard(1));
+    CHECK(!c.done);
+    CHECK(__os_test_reply_accept(ends[1], id) == 0);
+    CHECK(pthread_join(t, NULL) == 0);
+    errno = c.err;
+    CHECK(c.ret == 0);
+    CHECK(__os_test_read(ends[1], 100, &tx) == 0);
+}
+
+/* A handler that allocates, delivered to a thread that does nothing but. */
+static volatile int stop;
+
+static void allocate(int sig) {
+    (void)sig;
+    char *p = malloc(3000);
+    if (p) memset(p, 1, 3000);
+    free(p);
+    __atomic_add_fetch(&hits, 1, __ATOMIC_SEQ_CST);
+}
+
+static void *churn(void *a) {
+    void *keep[16] = {0};
+    for (unsigned i = 0; !stop; i++) {
+        free(keep[i % 16]);
+        keep[i % 16] = malloc(1 + i * 37 % 5000);
+        if (!keep[i % 16]) return NULL;
+    }
+    for (int i = 0; i < 16; i++) free(keep[i]);
+    return a;
+}
+
+static void heap(void) {
+    pthread_t t;
+    void *r = NULL;
+    hits = 0;
+    stop = 0;
+    install(allocate, 0);
+    CHECK(pthread_create(&t, NULL, churn, &t) == 0);
+    for (int i = 0; i < 500 && hits < 100; i++) {
+        CHECK(__os_signal_thread(t, SIGUSR1) == 0);
+        sleep_ms(2);
+    }
+    stop = 1;
+    CHECK(pthread_join(t, &r) == 0);
+    CHECK(r == &t && hits > 10);
+}
+
+int sigrestart_test(const char *which, const char *dir) {
+    if (!strcmp(which, "room")) {
+        room();
+        real_room(dir);
+    } else if (!strcmp(which, "writeonce")) {
+        write_once();
+    } else if (!strcmp(which, "nested")) {
+        nested();
+    } else if (!strcmp(which, "jumps")) {
+        jumps();
+    } else if (!strcmp(which, "accept")) {
+        accepted();
+    } else if (!strcmp(which, "heap")) {
+        heap();
+    } else {
+        return 2;
+    }
+    return 0;
+}

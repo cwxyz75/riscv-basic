@@ -46,6 +46,7 @@ pub unsafe extern "C" fn getaddrinfo(
     hints: *const AddrInfo,
     res: *mut *mut AddrInfo,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     if res.is_null() {
         return EAI_SYSTEM;
     }
@@ -137,6 +138,7 @@ pub unsafe extern "C" fn getaddrinfo(
 
 #[no_mangle]
 pub unsafe extern "C" fn freeaddrinfo(mut ai: *mut AddrInfo) {
+    let _entry = crate::sig::enter();
     while !ai.is_null() {
         let b = Box::from_raw(ai);
         if !b.ai_addr.is_null() {

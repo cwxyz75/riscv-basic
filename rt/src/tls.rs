@@ -58,19 +58,55 @@ pub struct Posix {
     pub sleep: usize,
 }
 
-/// The per-thread signal state (SGN2 fills it; all zero until then).
+/// The per-thread signal state (SGN2): the C library's (`libc/src/sig.rs`). All zero is a thread that blocks and has nothing. Atomics because a signal
+/// handler runs on the thread in the middle of the code that uses them, and SGN4 writes `pending` from other threads.
 #[repr(C)]
 pub struct SignalState {
-    pub mask: u64,
+    /// The blocked set.
+    pub mask: AtomicU64,
+    /// The signals sent to this thread.
     pub pending: AtomicU64,
     pub altstack_sp: usize,
     pub altstack_size: usize,
     pub altstack_flags: u32,
-    pub depth: u32,
-    /// A handler without `SA_RESTART` ran.
-    pub restart: u32,
-    /// The ids of the calls the thread keeps parked (at most four).
-    pub parked: [u64; 4],
+    /// How many C library entries the thread is inside (0: the program's own code, or a sleep): no handler runs on the way out of an inner one.
+    pub depth: AtomicU32,
+    /// What handlers have run since the last clearing: bit 0 one ran, bit 1 one without `SA_RESTART` ran.
+    pub ran: AtomicU32,
+    /// The C library's locks the thread holds: no handler runs while it holds one.
+    pub held: AtomicU32,
+    /// A request of the current library call has been answered, so a later one is never given up for a signal.
+    pub effect: AtomicU32,
+    /// The ids of the calls the thread keeps parked (at most four), and how many.
+    pub parked: [AtomicU64; PARKED],
+    pub nparked: AtomicU32,
+}
+
+/// The calls a thread may keep parked (the kernel's limit).
+pub const PARKED: usize = 4;
+
+impl SignalState {
+    pub const fn new() -> Self {
+        SignalState {
+            mask: AtomicU64::new(0),
+            pending: AtomicU64::new(0),
+            altstack_sp: 0,
+            altstack_size: 0,
+            altstack_flags: 0,
+            depth: AtomicU32::new(0),
+            ran: AtomicU32::new(0),
+            held: AtomicU32::new(0),
+            effect: AtomicU32::new(0),
+            parked: [const { AtomicU64::new(0) }; PARKED],
+            nparked: AtomicU32::new(0),
+        }
+    }
+}
+
+impl Default for SignalState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// The thread control block: the `size_of::<Tcb>()` bytes below `tp`.

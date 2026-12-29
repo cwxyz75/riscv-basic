@@ -28,7 +28,7 @@ impl MbState {
     }
 }
 
-static SHARED: rt::sync::Mutex<State> = rt::sync::Mutex::new(State {
+static SHARED: crate::sync::Mutex<State> = crate::sync::Mutex::new(State {
     bytes: [0; 4],
     len: 0,
 });
@@ -44,6 +44,7 @@ pub unsafe extern "C" fn mbrtowc(
     n: usize,
     ps: *mut MbState,
 ) -> usize {
+    let _entry = crate::sig::enter();
     let mut shared = SHARED.lock();
     let mut st = if ps.is_null() { *shared } else { (*ps).load() };
     if s.is_null() {
@@ -106,6 +107,7 @@ pub unsafe extern "C" fn mbsinit(ps: *const MbState) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn mbrlen(s: *const c_char, n: usize, ps: *mut MbState) -> usize {
+    let _entry = crate::sig::enter();
     mbrtowc(core::ptr::null_mut(), s, n, ps)
 }
 
@@ -411,6 +413,7 @@ pub unsafe extern "C" fn mbrtoc32(
     n: usize,
     ps: *mut MbState,
 ) -> usize {
+    let _entry = crate::sig::enter();
     mbrtowc(pc as *mut c_int, s, n, ps)
 }
 

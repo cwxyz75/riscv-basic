@@ -10,6 +10,7 @@
 
 use crate::errno;
 use crate::fd::{Entry, Passing, Spawned};
+use crate::sync::Mutex;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_void, CStr};
@@ -17,7 +18,6 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use proto::file::status as ps;
 use rt::abi::rights::Rights;
 use rt::abi::signals;
-use rt::sync::Mutex;
 use rt::sync::Semaphore;
 use rt::sys;
 use waitcore::stops::{Report, Stops};
@@ -380,7 +380,7 @@ pub struct ShellError {
     /// request was taken back with its handles, and a caller may send it again.
     pub sent: bool,
     /// The call the shell had begun to read when the wait was interrupted (INTERRUPTED, CALL3), or whose reply could not be copied: [`shell_resume`] waits
-    /// for its reply again, and sends nothing. Nothing interrupts these calls until SIG4.
+    /// for its reply again, and sends nothing. The C library's `block_on` resumes a call that a signal interrupted itself (SGN2).
     #[allow(dead_code)] // (SIG4's restart reads it)
     pub kept: Option<u64>,
 }
@@ -430,7 +430,7 @@ pub fn shell_call(ch: u64, req: &[u8], hs: &[u64]) -> Result<(Vec<u8>, Option<u6
 }
 
 /// Wait again for the reply of the call `id` that a [`ShellError`] kept (`channel_call_resume`): it sends nothing.
-#[allow(dead_code)] // (nothing interrupts these calls until SIG4, which resumes them with this)
+#[allow(dead_code)] // (the C library's `block_on` resumes a kept call itself, SGN2)
 pub fn shell_resume(ch: u64, id: u64) -> Result<(Vec<u8>, Option<u64>), ShellError> {
     let mut buf = [0u8; 16];
     let mut got = [0u64; 1];
@@ -649,7 +649,7 @@ fn kill_sel(pid: c_int, sig: c_int, koid: u64) -> c_int {
         return -1;
     }
     if koid == 0 && crate::sig::own_pid() != 0 && pid as u32 == crate::sig::own_pid() {
-        return crate::sig::raise(sig);
+        return crate::sig::kill_self(sig);
     }
     let find = |g: &Children| {
         if koid != 0 {
@@ -826,7 +826,7 @@ unsafe fn current_env() -> Vec<Vec<u8>> {
 
 /// Where `vfork` was called (the `setjmp` layout), and which thread is a `vfork` child now (its owner id; 0 for none).
 #[no_mangle]
-pub static mut VFORK_BUF: [u64; 26] = [0; 26];
+pub static mut VFORK_BUF: [u64; 28] = [0; 28];
 #[no_mangle]
 pub static VFORK_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 /// One `vfork` child at a time in a process: where it comes back to and what its end restores are single. Held from `vfork` until
@@ -852,6 +852,7 @@ vfork:
 /// dispositions and the mask is its own, not its parent's.
 #[no_mangle]
 extern "C" fn vfork_prepare() {
+    let _entry = crate::sig::enter();
     // (undefined in POSIX; waiting for the turn this thread holds would hang it for good)
     assert!(!in_vfork_child(), "vfork called in a vfork child");
     assert!(
@@ -961,16 +962,19 @@ pub unsafe extern "C" fn execve(
     argv: *const *const c_char,
     envp: *const *const c_char,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     exec_with(file, argv, Some(envp))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn execv(file: *const c_char, argv: *const *const c_char) -> c_int {
+    let _entry = crate::sig::enter();
     exec_with(file, argv, None)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int {
+    let _entry = crate::sig::enter();
     exec_with(file, argv, None)
 }
 
@@ -980,6 +984,7 @@ pub unsafe extern "C" fn execvpe(
     argv: *const *const c_char,
     envp: *const *const c_char,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     exec_with(file, argv, Some(envp))
 }
 
@@ -1001,12 +1006,14 @@ pub struct FileActions {
 
 #[no_mangle]
 pub unsafe extern "C" fn posix_spawn_file_actions_init(fa: *mut FileActions) -> c_int {
+    let _entry = crate::sig::enter();
     (*fa).list = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(Vec::new()));
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn posix_spawn_file_actions_destroy(fa: *mut FileActions) -> c_int {
+    let _entry = crate::sig::enter();
     if !(*fa).list.is_null() {
         drop(alloc::boxed::Box::from_raw((*fa).list));
         (*fa).list = core::ptr::null_mut();
@@ -1032,6 +1039,7 @@ pub unsafe extern "C" fn posix_spawn_file_actions_adddup2(
     fd: c_int,
     to: c_int,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     if fd < 0 || to < 0 {
         return 9;
     }
@@ -1043,6 +1051,7 @@ pub unsafe extern "C" fn posix_spawn_file_actions_addclose(
     fa: *mut FileActions,
     fd: c_int,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     if fd < 0 {
         return 9;
     }
@@ -1059,6 +1068,7 @@ pub unsafe extern "C" fn posix_spawn_file_actions_addopen(
     flags: c_int,
     _mode: u32,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     if fd < 0 {
         return 9;
     }
@@ -1080,6 +1090,7 @@ pub unsafe extern "C" fn posix_spawn_file_actions_addchdir_np(
     fa: *mut FileActions,
     path: *const c_char,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     if path.is_null() {
         return 22;
     }
@@ -1151,6 +1162,7 @@ pub unsafe extern "C" fn posix_spawn(
     argv: *const *const c_char,
     envp: *const *const c_char,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     spawn_impl(pid, file, fa, argv, envp)
 }
 
@@ -1163,6 +1175,7 @@ pub unsafe extern "C" fn posix_spawnp(
     argv: *const *const c_char,
     envp: *const *const c_char,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     spawn_impl(pid, file, fa, argv, envp)
 }
 
@@ -1334,6 +1347,7 @@ fn wait_for(ask: Ask) -> Result<Option<(c_int, c_int)>, c_int> {
 
 #[no_mangle]
 pub unsafe extern "C" fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     let give = |found: c_int, st: c_int| {
         if !status.is_null() {
             *status = st;
@@ -1370,6 +1384,7 @@ const SIGCHLD: i32 = 17;
 /// A report is a `siginfo_t` (`si_signo` SIGCHLD, `si_code` CLD_*, `si_pid`, `si_uid`, `si_status`); with nothing to report under `WNOHANG` it is all zeros and the call returns 0.
 #[no_mangle]
 pub unsafe extern "C" fn waitid(idtype: c_int, id: u32, info: *mut u8, options: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     const KNOWN: c_int = WNOHANG | WEXITED | WUNTRACED | WCONTINUED | WNOWAIT;
     if options & !KNOWN != 0 || options & (WEXITED | WUNTRACED | WCONTINUED) == 0 {
         errno::set(22);
@@ -1581,6 +1596,7 @@ pub unsafe extern "C" fn wait4(
     options: c_int,
     ru: *mut c_void,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     let r = waitpid(pid, status, options);
     if r > 0 && !ru.is_null() {
         core::ptr::write_bytes(ru as *mut u8, 0, RUSAGE_BYTES);
@@ -1590,16 +1606,19 @@ pub unsafe extern "C" fn wait4(
 
 #[no_mangle]
 pub unsafe extern "C" fn wait3(status: *mut c_int, options: c_int, ru: *mut c_void) -> c_int {
+    let _entry = crate::sig::enter();
     wait4(-1, status, options, ru)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn wait(status: *mut c_int) -> c_int {
+    let _entry = crate::sig::enter();
     waitpid(-1, status, 0)
 }
 
 #[no_mangle]
 pub extern "C" fn kill(pid: c_int, sig: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     kill_pid(pid, sig)
 }
 
@@ -1618,6 +1637,7 @@ unsafe fn start_shell(cmd: *const c_char, actions: &[Action]) -> Result<(u64, c_
 /// start programs).
 #[no_mangle]
 pub unsafe extern "C" fn system(cmd: *const c_char) -> c_int {
+    let _entry = crate::sig::enter();
     if cmd.is_null() {
         return c_int::from(SPAWN_CH.load(Ordering::Relaxed) != 0);
     }
@@ -1645,6 +1665,7 @@ pub unsafe extern "C" fn system(cmd: *const c_char) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn popen(cmd: *const c_char, mode: *const c_char) -> *mut c_void {
+    let _entry = crate::sig::enter();
     let read = match CStr::from_ptr(mode).to_bytes().first() {
         Some(b'r') => true,
         Some(b'w') => false,
@@ -1702,6 +1723,7 @@ pub unsafe extern "C" fn popen(cmd: *const c_char, mode: *const c_char) -> *mut 
 
 #[no_mangle]
 pub unsafe extern "C" fn pclose(f: *mut c_void) -> c_int {
+    let _entry = crate::sig::enter();
     let pid = (*(f as *mut crate::file::File)).popen_pid;
     if pid == 0 {
         errno::set(22);

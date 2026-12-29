@@ -52,6 +52,7 @@
 use crate::descflags::{self, NONBLOCK, SHUT_RD, SHUT_WR};
 use crate::errno;
 use crate::poll::{Look, Watchers};
+use crate::sync::Mutex;
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use core::ffi::{c_int, c_void};
@@ -59,7 +60,6 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use rt::abi::signals as sig;
 use rt::fs::Fs;
 use rt::net::{Link, Listener, Net, NetError, Stream, Udp};
-use rt::sync::Mutex;
 use sockshim::errno::*;
 use sockshim::{opt, Kind, Linger, Local, SetOpt};
 use waitcore::bindset::Watch;
@@ -164,7 +164,7 @@ pub(crate) fn release_for_exec() {
     }
 }
 
-fn errno_of_net(e: NetError) -> c_int {
+pub(crate) fn errno_of_net(e: NetError) -> c_int {
     match e {
         NetError::Stack(s) => sockshim::errno_of_status(s),
         NetError::Sys(s) => sockshim::errno_of_kernel(s),
@@ -702,6 +702,7 @@ fn deadline_of(ms: u64) -> u64 {
 
 #[no_mangle]
 pub extern "C" fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     if domain == i32::from(unixshim::AF_UNIX) {
         return crate::unix::socket(ty, protocol);
     }
@@ -749,6 +750,7 @@ pub(crate) unsafe fn put_addr(addr: *mut c_void, len: *mut u32, a: ([u8; 4], u16
 
 #[no_mangle]
 pub unsafe extern "C" fn bind(fd: c_int, addr: *const c_void, len: u32) -> c_int {
+    let _entry = crate::sig::enter();
     if let Some(u) = crate::fd::unix_of(fd) {
         return crate::unix::bind(&u, addr, len);
     }
@@ -799,6 +801,7 @@ fn ensure_udp(sock: &SockObj) -> Result<(), c_int> {
 
 #[no_mangle]
 pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_int {
+    let _entry = crate::sig::enter();
     if let Some(u) = crate::fd::unix_of(fd) {
         return crate::unix::connect(&u, addr, len);
     }
@@ -977,6 +980,7 @@ fn size_receive_end(st: &Stream, stored: u32) {
 
 #[no_mangle]
 pub extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     if let Some(u) = crate::fd::unix_of(fd) {
         return crate::unix::listen(&u, backlog);
     }
@@ -1032,6 +1036,7 @@ pub extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn accept(fd: c_int, addr: *mut c_void, len: *mut u32) -> c_int {
+    let _entry = crate::sig::enter();
     accept4(fd, addr, len, 0)
 }
 
@@ -1042,6 +1047,7 @@ pub unsafe extern "C" fn accept4(
     len: *mut u32,
     flags: c_int,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     if let Some(u) = crate::fd::unix_of(fd) {
         return crate::unix::accept4(&u, addr, len, flags);
     }
@@ -1703,6 +1709,7 @@ pub unsafe extern "C" fn sendto(
     to: *const c_void,
     tolen: u32,
 ) -> isize {
+    let _entry = crate::sig::enter();
     if let Some(u) = crate::fd::unix_of(fd) {
         if !u.is_connected_stream() {
             let iov = [[buf as u64, n as u64]];
@@ -1729,11 +1736,13 @@ pub unsafe extern "C" fn sendto(
 
 #[no_mangle]
 pub unsafe extern "C" fn send(fd: c_int, buf: *const c_void, n: usize, flags: c_int) -> isize {
+    let _entry = crate::sig::enter();
     sendto(fd, buf, n, flags, core::ptr::null(), 0)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn recv(fd: c_int, buf: *mut c_void, n: usize, flags: c_int) -> isize {
+    let _entry = crate::sig::enter();
     recvfrom(
         fd,
         buf,
@@ -1753,6 +1762,7 @@ pub unsafe extern "C" fn recvfrom(
     from: *mut c_void,
     fromlen: *mut u32,
 ) -> isize {
+    let _entry = crate::sig::enter();
     let iov = [[buf as u64, n as u64]];
     if let Some(u) = crate::fd::unix_of(fd) {
         if !u.is_connected_stream() {
@@ -1822,6 +1832,7 @@ pub(crate) fn sock_count(sock: &SockRef, outq: bool, nsd: bool) -> Result<c_int,
 
 #[no_mangle]
 pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     if let Some(r) = crate::fd::pair_shutdown(fd, how) {
         return r;
     }
@@ -1919,6 +1930,7 @@ pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn getsockname(fd: c_int, addr: *mut c_void, len: *mut u32) -> c_int {
+    let _entry = crate::sig::enter();
     if let Some(u) = crate::fd::unix_of(fd) {
         return crate::unix::getsockname(&u, addr, len);
     }
@@ -1949,6 +1961,7 @@ pub unsafe extern "C" fn getsockname(fd: c_int, addr: *mut c_void, len: *mut u32
 
 #[no_mangle]
 pub unsafe extern "C" fn getpeername(fd: c_int, addr: *mut c_void, len: *mut u32) -> c_int {
+    let _entry = crate::sig::enter();
     if let Some(u) = crate::fd::unix_of(fd) {
         return crate::unix::getpeername(&u, addr, len);
     }
@@ -1982,6 +1995,7 @@ pub unsafe extern "C" fn setsockopt(
     val: *const c_void,
     len: u32,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     if let Some(u) = crate::fd::unix_of(fd) {
         return crate::unix::setsockopt(&u, level, name, val, len);
     }
@@ -2062,6 +2076,7 @@ pub unsafe extern "C" fn getsockopt(
     val: *mut c_void,
     len: *mut u32,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     if let Some(u) = crate::fd::unix_of(fd) {
         return crate::unix::getsockopt(&u, level, name, val, len);
     }

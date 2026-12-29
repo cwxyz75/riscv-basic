@@ -32,6 +32,7 @@ use crate::descflags::{Shared, NONBLOCK, SHUT_RD, SHUT_WR};
 use crate::errno;
 use crate::fd::{self, Entry};
 use crate::poll::{Look, Watchers};
+use crate::sync::Mutex;
 use crate::unixrec;
 use crate::unixrights::Bundle;
 use alloc::sync::{Arc, Weak};
@@ -41,7 +42,6 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use rt::abi::rights::Rights;
 use rt::abi::signals as sig;
 use rt::abi::status::Status;
-use rt::sync::Mutex;
 use sockshim::errno::*;
 use sockshim::Local;
 use unixshim::errno::EPROTOTYPE;
@@ -860,6 +860,7 @@ pub extern "C" fn __os_unix_name_wakes() -> core::ffi::c_ulong {
 /// Detach the description of `fd` from its record, as a service that failed a call does (a test makes it happen on demand). `0`, or `-1` for a descriptor that is not a Unix socket.
 #[no_mangle]
 pub extern "C" fn __os_unix_detach(fd: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     match crate::fd::unix_of(fd) {
         Some(u) => {
             u.detach();
@@ -876,6 +877,7 @@ static TEST_SERVER: AtomicU64 = AtomicU64::new(0);
 /// `0`, or `-1` for a descriptor that is not a Unix socket, one that has a record already, or no room.
 #[no_mangle]
 pub extern "C" fn __os_unix_test_record(fd: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     let Some(u) = crate::fd::unix_of(fd) else {
         return -1;
     };
@@ -940,6 +942,7 @@ pub extern "C" fn __os_unix_test_record_gone() {
 /// How many record handles the description keeps after detaches (a test reads it: each detach keeps its own). `-1` for a descriptor that is not a Unix socket.
 #[no_mangle]
 pub extern "C" fn __os_unix_retired_records(fd: c_int) -> core::ffi::c_long {
+    let _entry = crate::sig::enter();
     crate::fd::unix_of(fd).map_or(-1, |u| u.rec_old.lock().len() as core::ffi::c_long)
 }
 
@@ -947,6 +950,7 @@ pub extern "C" fn __os_unix_retired_records(fd: c_int) -> core::ffi::c_long {
 /// Unix socket or whose description has no record.
 #[no_mangle]
 pub extern "C" fn __os_unix_record_queue(fd: c_int) -> core::ffi::c_long {
+    let _entry = crate::sig::enter();
     let Some(u) = crate::fd::unix_of(fd) else {
         return -1;
     };

@@ -18,8 +18,8 @@ use alloc::vec::Vec;
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::sync::Mutex;
 use rt::abi::signals as sg;
-use rt::sync::Mutex;
 use rt::sys;
 use waitcore::bindset::Watch;
 use waitcore::{evcount, sigfd};
@@ -601,6 +601,7 @@ pub(crate) fn from_signal(mask: u64, nonblock: bool) -> Result<Arc<Special>, c_i
 
 #[no_mangle]
 pub extern "C" fn eventfd(initval: u32, flags: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     if flags & !(EFD_SEMAPHORE | O_NONBLOCK | O_CLOEXEC) != 0 {
         return fail(EINVAL) as c_int;
     }
@@ -626,6 +627,7 @@ pub extern "C" fn eventfd(initval: u32, flags: c_int) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn eventfd_read(fd: c_int, value: *mut u64) -> c_int {
+    let _entry = crate::sig::enter();
     if crate::fd::read(fd, value as *mut c_void, 8) == 8 {
         0
     } else {
@@ -635,6 +637,7 @@ pub unsafe extern "C" fn eventfd_read(fd: c_int, value: *mut u64) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn eventfd_write(fd: c_int, value: u64) -> c_int {
+    let _entry = crate::sig::enter();
     // SAFETY: 8 bytes of a local.
     let n = unsafe { crate::fd::write(fd, core::ptr::addr_of!(value) as *const c_void, 8) };
     if n == 8 {
@@ -714,6 +717,7 @@ fn setting(h: u64) -> Itimerspec {
 
 #[no_mangle]
 pub extern "C" fn timerfd_create(clockid: c_int, flags: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     if !matches!(clockid, CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME)
         || flags & !(O_NONBLOCK | O_CLOEXEC) != 0
     {
@@ -736,6 +740,7 @@ pub unsafe extern "C" fn timerfd_settime(
     value: *const Itimerspec,
     old: *mut Itimerspec,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     // (`TFD_TIMER_CANCEL_ON_SET` is refused: nothing tells of a step of the wall clock)
     if flags & !TFD_TIMER_ABSTIME != 0 {
         return fail(EINVAL) as c_int;
@@ -773,6 +778,7 @@ pub unsafe extern "C" fn timerfd_settime(
 
 #[no_mangle]
 pub unsafe extern "C" fn timerfd_gettime(fd: c_int, value: *mut Itimerspec) -> c_int {
+    let _entry = crate::sig::enter();
     let (_f, h) = match timer_of(fd) {
         Ok(x) => x,
         Err(e) => return fail(e) as c_int,
@@ -786,6 +792,7 @@ pub unsafe extern "C" fn timerfd_gettime(fd: c_int, value: *mut Itimerspec) -> c
 
 #[no_mangle]
 pub unsafe extern "C" fn signalfd(fd: c_int, mask: *const u64, flags: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
         return fail(EINVAL) as c_int;
     }
@@ -847,6 +854,7 @@ pub(crate) fn pidfd_of(fd: c_int) -> Result<PidView, c_int> {
 /// is none to hold, SGN7). `PIDFD_NONBLOCK` is the one flag; the descriptor is close-on-exec, as Linux's is.
 #[no_mangle]
 pub extern "C" fn pidfd_open(pid: c_int, flags: u32) -> c_int {
+    let _entry = crate::sig::enter();
     if flags & !(PIDFD_NONBLOCK as u32) != 0 || pid <= 0 {
         return fail(EINVAL) as c_int;
     }
@@ -867,6 +875,7 @@ pub extern "C" fn pidfd_send_signal(
     info: *const c_void,
     flags: u32,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     if flags != 0 || !info.is_null() {
         return fail(EINVAL) as c_int;
     }
@@ -898,6 +907,7 @@ pub unsafe extern "C" fn syscall(
     _e: usize,
     _f: usize,
 ) -> i64 {
+    let _entry = crate::sig::enter();
     match number {
         434 => pidfd_open(a as c_int, b as u32) as i64,
         424 => pidfd_send_signal(a as c_int, b as c_int, c as *const c_void, d as u32) as i64,
@@ -980,6 +990,7 @@ fn seals_of(vmo: u64) -> Result<u64, c_int> {
 /// are the kernel's and the offset is shared by every holder of the stream. Without `MFD_ALLOW_SEALING` it starts sealed against more seals (`F_SEAL_SEAL`), as Linux's does.
 #[no_mangle]
 pub unsafe extern "C" fn memfd_create(name: *const core::ffi::c_char, flags: u32) -> c_int {
+    let _entry = crate::sig::enter();
     if name.is_null() {
         return fail(14) as c_int; // EFAULT
     }
