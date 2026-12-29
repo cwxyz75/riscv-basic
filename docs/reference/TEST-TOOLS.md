@@ -571,6 +571,7 @@ to the end or the stall, as before, so that a vacuous guard or a later hang is s
 | Check | Tier | Where |
 |---|---|---|
 | `nettcp`, `netcore` TCP, `netwire::tcp`, the `netsim` lossy-link suite (reduced seeds), `dns`, `http1`, `sockshim`, `unixshim`, `rngcore` | 0 | `make test` |
+| `netcore/tests/falloc.rs`; `netcore/tests/simulation.rs` `two_cores_with_a_refusing_allocator_keep_every_property` | FA12: each operation of the network core with each of its allocations refused in turn (in process: the state is as before where the operation is all or nothing, and `check_frame_bytes` and `tcp_check_indices` pass; in a child process per allocation: none is infallible), the storm over a hostile link with allocations refused at random, and the send path with no heap allocation and one build per frame | 0 | `make test` |
 | `netcore/tests/smoltcp_peer.rs` (NET-SPEC H5, NLIM1): `netcore` against smoltcp's TCP over `netsim`, the independent peer for scaled windows that slirp cannot give (it negotiates none, S9-SPEC 3.2): both connect roles, 8 MiB each way by SHA-256 and by a byte model, more than 65,535 bytes in flight both ways, a lossy seed; smoltcp is a `[dev-dependencies]` entry of `netcore` only, never built for the target | 0 | `make test` |
 | the streams, sockets, random, fetch and `httpd` tests of the suite; `net_tcp_churn` in its short form | 1 | shard `b` |
 | the bulk TCP tests behind the lossy relay (`make os-boot-test-lossy`, `LOSSY_SEEDS`), `net_tcp_churn` at full length, the `##BENCH tcp_*` lines | 2 | `make os-boot-test-lossy`, `make os-bench` |

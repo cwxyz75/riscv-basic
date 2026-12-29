@@ -171,7 +171,7 @@ pub fn reported_buf(stored: u32, default: u32) -> i32 {
 
 /// What a record in an ordered map or set costs the heap: the node a lone entry of `entry` bytes (key and value) may need (11 entries and 12
 /// edges, and its header) is at least 5/11 full, so one record's share is that node over 5, and the nodes above it add at most a fifth;
-/// the same figure as `svc::ACCOUNT_BYTES` and `netcore::btree_slot_bytes`. Rounded up to a multiple of 8.
+/// the same figure as `svc::ACCOUNT_BYTES`. Rounded up to a multiple of 8.
 pub const fn btree_slot_bytes(entry: usize) -> usize {
     let node = 16 + 11 * entry + 12 * 8;
     let share = node / 5;
