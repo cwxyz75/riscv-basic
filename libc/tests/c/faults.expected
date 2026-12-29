@@ -12,10 +12,12 @@ resethand: the disposition is the default after: ok
 overflow: without an alternate stack the process ends with SIGSEGV: ok
 altstack: too small is ENOMEM: ok
 altstack: set: ok
+altstack: SS_ONSTACK in what is given is taken: ok
 overflow: caught twice on the alternate stack: ok
 overflow: SS_ONSTACK there, and no change is allowed: ok
 jump: siglongjmp put the mask back: ok
 jump: with no mask saved the handler's stays: ok
+jump: longjmp puts back a mask that sigsetjmp saved: ok
 raise: SA_ONSTACK runs on the alternate stack: ok
 bus: uncaught, a touch past the end of a file ends the process with SIGBUS: ok
 bus: caught, with si_code and si_addr: ok

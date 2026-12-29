@@ -23,7 +23,8 @@
 #ifndef STANDALONE
 #include <ucontext.h>
 int __os_sig_thread_running(void);
-int __os_sig_thread_crash(void);
+int __os_sig_thread_crash(int locked);
+int __os_sig_areas(void);
 int __os_thread_frames(pthread_t t);
 void *__os_silent_pager(size_t bytes);
 #endif
@@ -229,6 +230,8 @@ static int run(void) {
     stack_t tiny = {.ss_sp = altstack, .ss_flags = 0, .ss_size = 64};
     say("altstack: too small is ENOMEM", sigaltstack(&tiny, NULL) == -1 && errno == ENOMEM);
     say("altstack: set", set_alt() == 0);
+    stack_t echo = {.ss_sp = altstack, .ss_flags = SS_ONSTACK, .ss_size = sizeof altstack};
+    say("altstack: SS_ONSTACK in what is given is taken", sigaltstack(&echo, NULL) == 0);
     on(SIGSEGV, jump_out, SA_ONSTACK);
     hits = 0;
     for (int i = 0; i < 2; i++) {
@@ -244,6 +247,12 @@ static int run(void) {
     sigemptyset(&now);
     sigaddset(&now, SIGSEGV);
     sigprocmask(SIG_UNBLOCK, &now, NULL);
+    if (sigsetjmp(back, 1) == 0) {
+        sigprocmask(SIG_BLOCK, &now, NULL);
+        longjmp(back, 1);
+    }
+    sigprocmask(SIG_BLOCK, NULL, &now);
+    say("jump: longjmp puts back a mask that sigsetjmp saved", sigismember(&now, SIGSEGV) == 0);
 
     on(SIGUSR1, on_usr1, SA_ONSTACK);
     on_alt = 0;
@@ -306,7 +315,24 @@ static void spoil(int sig, siginfo_t *si, void *uc) {
     map_it(sig, si, uc);
 }
 
+/* changes what comes back: the mask and a floating-point register */
+static void change(int sig, siginfo_t *si, void *ucv) {
+    ucontext_t *uc = ucv;
+    skip(sig, si, ucv);
+    sigaddset(&uc->uc_sigmask, SIGUSR2);
+    uc->uc_mcontext.__fpregs.__d.__f[8] = 0x4141;
+}
+
 static int regs(void) {
+    stack_t wraps = {.ss_sp = (void *)~(uintptr_t)0xfff, .ss_flags = 0, .ss_size = 4 * SIGSTKSZ};
+    CHECK(sigaltstack(&wraps, NULL) == -1 && errno == ENOMEM);
+    CHECK(on(SIGILL, change, 0) == 0);
+    unsigned long f8;
+    sigset_t mask;
+    __asm__ volatile("fmv.d.x f8, zero\n.option push\n.option norvc\nunimp\n.option pop\nfmv.x.d %0, f8\n" : "=r"(f8) : : "a0", "f8");
+    sigprocmask(SIG_BLOCK, NULL, &mask);
+    CHECK(f8 == 0x4141 && sigismember(&mask, SIGUSR2));
+    hits = 0;
     CHECK(on(SIGILL, skip, 0) == 0 && on(SIGTRAP, skip, 0) == 0 && on(SIGSEGV, spoil, 0) == 0);
     register unsigned long a0 __asm__("a0") = 0;
     __asm__ volatile(".option push\n.option norvc\nunimp\n.option pop\n" : "+r"(a0));
@@ -429,6 +455,8 @@ static int threads(void) {
     CHECK(h[0] == 42 && mine == 1);
     stop_beating = 1;
     CHECK(pthread_join(t, NULL) == 0);
+    /* this thread's area stays; the ended thread's is gone */
+    CHECK(__os_sig_areas() == 1);
     return 0;
 }
 
@@ -536,10 +564,10 @@ static int nothing(void) {
     return 0;
 }
 
-static int crash(void) {
+static int crash(int locked) {
     CHECK(on(SIGSEGV, map_it, 0) == 0);
     handled_fault();
-    __os_sig_thread_crash();
+    __os_sig_thread_crash(locked);
     for (;;) pause();
 }
 
@@ -579,7 +607,8 @@ int faults_test(const char *which, const char *arg) {
     if (!strcmp(which, "forkinside")) return fork_inside();
     if (!strcmp(which, "second")) return second();
     if (!strcmp(which, "nothing")) return nothing();
-    if (!strcmp(which, "crash")) return crash();
+    if (!strcmp(which, "crash")) return crash(0);
+    if (!strcmp(which, "crashlocked")) return crash(1);
     if (!strcmp(which, "diskcaught")) return disk_store(arg, 1);
     if (!strcmp(which, "diskuncaught")) return disk_store(arg, 0);
     return 90;

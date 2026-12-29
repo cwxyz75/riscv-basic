@@ -381,9 +381,6 @@ unsafe fn build(
 ) -> Result<u32, c_int> {
     let ppid = crate::sig::getpid() as u32;
 
-    // the signal thread is quiet from here to the child's start: it changes no memory of the process without the table's lock (SGN3)
-    let quiet = crate::sig::table();
-
     // ---- the plan: everything that allocates ----
     // (the list of regions is taken last: an allocation can make the heap map a new chunk or run, which the child would lack)
     crate::fd::fork_prepare()?;
@@ -391,6 +388,8 @@ unsafe fn build(
         crate::fd::fork_abort();
         e
     };
+    // the signal thread is quiet from here to the child's start: it changes no memory of the process without the table's lock, and it uses no heap (SGN3)
+    let quiet = crate::sig::table();
     let pieces = crate::compat::pieces_for_fork();
     // the anonymous private VMOs: the child's own, one for each of the parent's handles (`made`, sorted by the parent's VMO, which the lookups
     // below and the child's `fork_child_fix` search)

@@ -98,7 +98,9 @@ struct Signals(Mutex<State>);
 
 /// (the entry is let go after the lock: fields drop in order)
 pub(crate) struct Held<'a> {
+    // (dropped in this order: the lock, then the word that says this thread has it, then the depth)
     state: crate::sync::MutexGuard<'a, State>,
+    _said: Said,
     _depth: Depth,
 }
 
@@ -107,8 +109,10 @@ impl Signals {
         let depth = Depth::raise();
         // (said before it is taken: a fault from here on is not delivered through a lock this thread has)
         me().table.fetch_add(1, Ordering::Release);
+        let said = Said;
         Held {
             state: self.0.lock(),
+            _said: said,
             _depth: depth,
         }
     }
@@ -137,6 +141,13 @@ impl Drop for Held<'_> {
         for s in &self.state.signalfds {
             s.publish(pending);
         }
+    }
+}
+
+struct Said;
+
+impl Drop for Said {
+    fn drop(&mut self) {
         me().table.fetch_sub(1, Ordering::Release);
     }
 }
@@ -279,6 +290,13 @@ extern "C" fn __os_setjmp_mark(env: *mut u64) -> c_int {
 /// the depth is the frame's.
 #[no_mangle]
 extern "C" fn __os_longjmp_mark(env: *const u64) {
+    // SAFETY: a `jmp_buf` is 30 words.
+    if unsafe { env.add(28).read() } != 0 {
+        // (the entry is left before the jump: a signal the mask lets in is delivered first, as with glibc)
+        let _entry = enter();
+        // SAFETY: as above.
+        swap_blocked(unsafe { env.add(29).read() });
+    }
     let me = me();
     // SAFETY: as in [`__os_setjmp_mark`].
     let (word, depth) = unsafe { (env.add(26).read(), env.add(27).read() as u32) };
@@ -292,28 +310,16 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
     me.depth.store(depth, Ordering::Relaxed);
 }
 
-/// `sigsetjmp`'s half before `setjmp`: the mask, if asked, in the two words behind the `jmp_buf`.
+/// `sigsetjmp`'s half before the registers are saved: the mask, if asked, in words 28 and 29. Returns `env` (the macro names it once).
 #[no_mangle]
-extern "C" fn __os_sigsetjmp_mask(env: *mut u64, save: c_int) {
+extern "C" fn __os_sigsetjmp_mask(env: *mut u64, save: c_int) -> *mut u64 {
     let mask = me().mask.load(Ordering::Relaxed);
-    // SAFETY: a `sigjmp_buf` is 30 words.
+    // SAFETY: a `jmp_buf` is 30 words.
     unsafe {
         env.add(28).write(u64::from(save != 0));
         env.add(29).write(mask);
     }
-}
-
-#[no_mangle]
-unsafe extern "C" fn siglongjmp(env: *mut u64, val: c_int) -> ! {
-    extern "C" {
-        fn longjmp(env: *mut u64, val: c_int) -> !;
-    }
-    if *env.add(28) != 0 {
-        // (the entry is left before the jump: a signal the mask lets in is delivered first)
-        let _entry = enter();
-        swap_blocked(*env.add(29));
-    }
-    longjmp(env, val)
+    env
 }
 
 // ---- blocking calls ----
@@ -429,17 +435,30 @@ fn child_masks() {
 
 /// The mask of the thread that called `vfork` (a `vfork` child runs on it).
 static VFORK_MASK: AtomicU64 = AtomicU64::new(0);
+/// Its alternate stack, likewise.
+static VFORK_ALTSTACK: (AtomicUsize, AtomicUsize) = (AtomicUsize::new(0), AtomicUsize::new(0));
 
 pub fn vfork_save() {
     CHILD_SET.store(0, Ordering::Relaxed);
     CHILD_MASKED.store(false, Ordering::Relaxed);
     VFORK_MASK.store(me().mask.load(Ordering::Relaxed), Ordering::Relaxed);
+    VFORK_ALTSTACK
+        .0
+        .store(me().altstack_sp.load(Ordering::Relaxed), Ordering::Relaxed);
+    VFORK_ALTSTACK.1.store(
+        me().altstack_size.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
     let now = *TABLE.lock();
     *VFORK_SAVED.lock() = Some(now);
 }
 
 pub fn vfork_restore() {
     if let Some(saved) = VFORK_SAVED.lock().take() {
+        me().altstack_sp
+            .store(VFORK_ALTSTACK.0.load(Ordering::Relaxed), Ordering::Relaxed);
+        me().altstack_size
+            .store(VFORK_ALTSTACK.1.load(Ordering::Relaxed), Ordering::Relaxed);
         let set = CHILD_SET.load(Ordering::Relaxed);
         let mut t = TABLE.lock();
         for s in 1..=64 {
@@ -962,6 +981,31 @@ fn on_alternate(sp: usize) -> bool {
     size != 0 && sp > ss && sp - ss <= size
 }
 
+/// Why `sigaltstack` would refuse this stack, if it would. The least size holds the frame, which grows with the vector registers, and leaves
+/// the handler 2 KiB.
+fn refused_alternate(sp: usize, size: usize, flags: c_int) -> Option<c_int> {
+    if flags & !(SS_DISABLE | SS_ONSTACK) != 0 || flags == SS_DISABLE | SS_ONSTACK {
+        return Some(22); // EINVAL
+    }
+    let least = MINSIGSTKSZ.max(sigframe::frame_size(crate::sigthread::vlenb()) + 2048);
+    if flags & SS_DISABLE == 0 && (size < least || sp.checked_add(size).is_none()) {
+        return Some(12); // ENOMEM
+    }
+    None
+}
+
+/// Make `t`'s alternate stack what a handler's `ucontext` says, if `sigaltstack` would take it.
+pub(crate) fn set_alternate(t: &SignalState, sp: usize, size: usize, flags: c_int) {
+    if refused_alternate(sp, size, flags).is_some() {
+        return;
+    }
+    let off = flags & SS_DISABLE != 0;
+    t.altstack_sp
+        .store(if off { 0 } else { sp }, Ordering::Relaxed);
+    t.altstack_size
+        .store(if off { 0 } else { size }, Ordering::Relaxed);
+}
+
 /// The top of the stack a handler with `flags` is to switch to, if it is to.
 fn alternate_stack(flags: c_int) -> Option<usize> {
     let me = me();
@@ -1040,12 +1084,8 @@ pub unsafe extern "C" fn sigaltstack(new: *const StackT, old: *mut StackT) -> c_
     if let Some(n) = new {
         let fail = if on {
             Some(1) // EPERM
-        } else if n.flags & !SS_DISABLE != 0 {
-            Some(22)
-        } else if n.flags & SS_DISABLE == 0 && n.size < MINSIGSTKSZ {
-            Some(12)
         } else {
-            None
+            refused_alternate(n.sp, n.size, n.flags)
         };
         if let Some(e) = fail {
             errno::set(e);

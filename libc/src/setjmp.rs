@@ -1,15 +1,19 @@
 //! `setjmp` / `longjmp`: save and restore `ra`, `sp`, `s0`-`s11` and the callee-saved floating-point
 //! registers `fs0`-`fs11` (the user ABI is lp64d since slice A: the compiler may keep a value in one
-//! across the call). `jmp_buf` is 28 doublewords in the header: the last two are the signal state of the frame (`sig::__os_setjmp_mark`: the parked
-//! calls and the library depth, SGN2), which `longjmp` puts back.
+//! across the call). `jmp_buf` is 30 doublewords in the header: after the registers, the signal state of the frame (`sig::__os_setjmp_mark`: the parked
+//! calls and the library depth, SGN2), which `longjmp` puts back, and whether `sigsetjmp` saved the mask, and the mask (SGN3).
 
 core::arch::global_asm!(
     r#"
     .section .text.setjmp,"ax",@progbits
     .globl setjmp
     .globl _setjmp
+    .globl __os_setjmp_keep
+    .globl siglongjmp
 setjmp:
 _setjmp:
+    sd zero, 224(a0)
+__os_setjmp_keep:
     sd ra,   0(a0)
     sd sp,   8(a0)
     sd s0,  16(a0)
@@ -40,6 +44,7 @@ _setjmp:
 
     .globl longjmp
     .globl _longjmp
+siglongjmp:
 longjmp:
 _longjmp:
     mv s0, a0

@@ -35,7 +35,6 @@ const HEADER: usize = 64;
 /// The key of the exception channel's binding (every other binding's key is an area's address).
 const KEY_EXC: u64 = 1;
 const OP_RETURN: u64 = 1;
-const OP_RELEASE: u64 = 2;
 const OP_CRASH: u64 = 3;
 /// [`Area::wait`] while the restorer sleeps.
 const WAITING: u32 = 1;
@@ -73,7 +72,7 @@ struct Area {
 const _: () = assert!(core::mem::size_of::<Area>() <= HEADER);
 
 /// The bytes of a vector register on this machine.
-fn vlenb() -> usize {
+pub(crate) fn vlenb() -> usize {
     let n: usize;
     // SAFETY: a read of a CSR user code may read (RVA23 has the vector unit).
     unsafe { core::arch::asm!("csrr {}, vlenb", out(reg) n, options(nomem, nostack)) };
@@ -209,7 +208,7 @@ fn install() -> Result<(), c_int> {
     let ch = r.a1 as u64;
     if WATCH.load(Ordering::Acquire) == 0 {
         let top = MEM.load(Ordering::Relaxed) + PAGE + WATCH_STACK;
-        // (a block of its own: it writes its line through the library)
+        // (a block of its own: it looks at the descriptor table for its line)
         let Ok(t) = rt::tls::new_thread() else {
             sys::handle_close(ch);
             return Err(EAGAIN);
@@ -270,14 +269,16 @@ extern "C" fn watch(_arg: usize, _tid: usize) -> ! {
             }
         }
         if m[1] == tid {
+            // (its line needs a lock of the library's: whoever faulted may hold the table's, so this thread takes none that waits)
             let mut line = rt::Buf::<160>::new();
             let _ = writeln!(
                 line,
                 "libc: the signal thread faulted (kind {}, pc {:#x}, address {:#x}): the process ends",
                 m[0], m[2], m[3]
             );
-            // SAFETY: the buffer's own bytes.
-            unsafe { write(2, line.as_bytes().as_ptr().cast(), line.as_bytes().len()) };
+            // (never left: a thread that leaves an entry looks for signals, with the table's lock)
+            crate::sig::me().depth.fetch_add(1, Ordering::Relaxed);
+            crate::fd::try_stderr(line.as_bytes());
             sys::exit(fault::exit_code(m[0] as u32));
         }
     }
@@ -301,9 +302,12 @@ extern "C" fn main(_arg: usize, _tid: usize) -> ! {
                 let area = p.payload[1] as usize as *mut Area;
                 match p.payload[0] {
                     OP_RETURN => returning(area),
-                    OP_RELEASE => release(area),
                     // SAFETY: the test hook asked for this thread to fault.
-                    OP_CRASH => unsafe { core::arch::asm!("unimp") },
+                    OP_CRASH => {
+                        // (with the table's lock, where most of this thread's work is done)
+                        let _table = (p.payload[1] != 0).then(crate::sig::table);
+                        unsafe { core::arch::asm!("unimp") }
+                    }
                     _ => {}
                 }
             } else if p.key == KEY_EXC {
@@ -620,8 +624,10 @@ fn returning(area: *mut Area) {
     // SAFETY: the area of a thread that is in its restorer, which is live.
     let a = unsafe { &*area };
     let thread = a.thread.load(Ordering::Acquire);
-    if sys::thread_suspend_flags(thread, rt::abi::suspend_flags::AT_USER).status != 0 {
-        return; // (the process is ending)
+    // (handle 0 would be this thread. Refused, the target would sleep in its restorer for ever; a process that is ending ends either way)
+    if thread == 0 || sys::thread_suspend_flags(thread, rt::abi::suspend_flags::AT_USER).status != 0
+    {
+        die(SIGSEGV);
     }
     // (after the suspend: the thread wakes from its wait and stops before it runs a line of user code)
     a.wait.store(0, Ordering::Release);
@@ -664,17 +670,12 @@ fn stopped(area: *mut Area) {
     target.depth.store(trailer.depth, Ordering::Relaxed);
     target.ran.store(trailer.ran, Ordering::Relaxed);
     target.effect.store(trailer.effect, Ordering::Relaxed);
-    let disabled = context.stack_flags & SS_DISABLE != 0;
-    target
-        .altstack_sp
-        .store(context.stack_sp as usize, Ordering::Relaxed);
-    target.altstack_size.store(
-        if disabled {
-            0
-        } else {
-            context.stack_size as usize
-        },
-        Ordering::Relaxed,
+    // (checked as `sigaltstack` checks it; a bad one is ignored, as on Linux)
+    crate::sig::set_alternate(
+        target,
+        context.stack_sp as usize,
+        context.stack_size as usize,
+        context.stack_flags,
     );
     a.busy.store(0, Ordering::Release);
     if let Some(sig) = table.due(target) {
@@ -701,11 +702,19 @@ fn stopped(area: *mut Area) {
     sys::thread_resume_flags(thread, rt::abi::suspend_flags::AT_USER);
 }
 
-/// A thread has ended: its area goes.
-fn release(area: *mut Area) {
+/// The calling thread ends: its area goes. On the thread itself, under the table's lock, so that nothing can be refused.
+pub(crate) fn thread_ends() {
+    let me = crate::sig::me();
+    if me.save.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let table = crate::sig::table();
-    sys::port_unbind(PORT.load(Ordering::Acquire), area as u64);
-    // SAFETY: an area of the list, which its thread has let go of.
+    let area = me.save.swap(0, Ordering::AcqRel) as *mut Area;
+    let port = PORT.load(Ordering::Acquire);
+    if port != 0 {
+        sys::port_unbind(port, area as u64);
+    }
+    // SAFETY: the calling thread's area, on the list.
     let (next, prev, len, thread) = unsafe {
         (
             (*area).next,
@@ -714,7 +723,7 @@ fn release(area: *mut Area) {
             (*area).thread.load(Ordering::Acquire),
         )
     };
-    // SAFETY: the neighbours are live areas; the list is this thread's under the table's lock.
+    // SAFETY: the neighbours are live areas; the list changes under the table's lock.
     unsafe {
         if prev == 0 {
             AREAS.store(next, Ordering::Release);
@@ -725,31 +734,18 @@ fn release(area: *mut Area) {
             (*(next as *mut Area)).prev = prev;
         }
     }
-    sys::handle_close(thread);
-    if let Some(me) = crate::compat::my_process() {
-        sys::process_unmap_range(me, area as u64, len as u64);
+    if thread != 0 {
+        sys::handle_close(thread);
+    }
+    if let Some(process) = crate::compat::my_process() {
+        sys::process_unmap_range(process, area as u64, len as u64);
     }
     drop(table);
-}
-
-/// The calling thread ends: tell the signal thread to drop its area.
-pub(crate) fn thread_ends() {
-    let me = crate::sig::me();
-    let area = me.save.swap(0, Ordering::AcqRel);
-    if area != 0 && running() {
-        // (refused, the area stays mapped: a page of a process at its limit)
-        sys::port_queue(
-            PORT.load(Ordering::Acquire),
-            0,
-            [OP_RELEASE, area as u64, 0, 0],
-        );
-    }
 }
 
 // ---- the stub and the restorer ----
 
 extern "C" {
-    fn write(fd: c_int, buf: *const c_void, n: usize) -> isize;
     fn __os_sigstub();
 }
 
@@ -879,10 +875,12 @@ pub(crate) fn fork_child(caught_fault: bool) {
         if h.status == 0 {
             // SAFETY: as above.
             unsafe { (*area).thread.store(h.a1 as u64, Ordering::Release) };
+        } else if me.frames.load(Ordering::Relaxed) != 0 {
+            die(SIGSEGV); // (a handler of this thread could never return)
         }
     }
     if live || caught_fault {
-        // (refused, a handler's return ends the child, and its faults end it as they did)
+        // (refused, a handler's return ends the child, its `port_queue` finding no port, and its faults end it as they did)
         let _ = need(caught_fault);
     }
 }
@@ -895,10 +893,24 @@ pub extern "C" fn __os_sig_thread_running() -> c_int {
     c_int::from(running())
 }
 
-/// Make the signal thread fault.
+/// Make the signal thread fault, with the action table's lock held if `locked`.
 #[no_mangle]
-pub extern "C" fn __os_sig_thread_crash() -> c_int {
-    sys::port_queue(PORT.load(Ordering::Acquire), 0, [OP_CRASH, 0, 0, 0]).status
+pub extern "C" fn __os_sig_thread_crash(locked: c_int) -> c_int {
+    let locked = u64::from(locked != 0);
+    sys::port_queue(PORT.load(Ordering::Acquire), 0, [OP_CRASH, locked, 0, 0]).status
+}
+
+/// How many threads have an area.
+#[no_mangle]
+pub extern "C" fn __os_sig_areas() -> c_int {
+    let _table = crate::sig::table();
+    let (mut n, mut at) = (0, AREAS.load(Ordering::Acquire));
+    while at != 0 {
+        n += 1;
+        // SAFETY: a live area of the list, which changes under the table's lock.
+        at = unsafe { (*(at as *const Area)).next };
+    }
+    n
 }
 
 /// The signal frames live on the stacks of the thread `t`.

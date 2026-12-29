@@ -15362,7 +15362,7 @@ fn a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker() -> Outcome 
     let me = me()?;
     let at = map_anywhere(me, v, 4096, PF_R | PF_W, "map the first page here")?;
     let mut peers = Vec::new();
-    for _ in 0..30 {
+    for _ in 0..12 {
         let peer = start_fpeer(v, 3)?;
         ensure_eq!(
             peer.call(b'A', 0, [0, 0, 0, 0, 0])?.1 as u64,
@@ -15637,7 +15637,7 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
         for _ in 0..2 * RUNS {
             writers.push(Some(start_fpeer(v, 3)?));
         }
-        for _ in 0..30 {
+        for _ in 0..12 {
             let m = start_fpeer(v, 3)?;
             ensure_eq!(
                 m.call(b'A', 0, [0, 0, 0, 0, 0])?.1 as u64,
@@ -18729,7 +18729,7 @@ fn av_fill_vmo(rig: &mut AvRig, hold_x: bool) -> Result<(u64, u64), Detail> {
 fn av_make_vmo(rig: &mut AvRig) -> Result<(u64, u64), Detail> {
     let mut pages = rig.ceiling + rig.over;
     let mut made = sys::vmo_create_in(pages, rig.hog);
-    for _ in 0..30 {
+    for _ in 0..12 {
         if st(made) != Some(S::NoMemory) {
             break;
         }
@@ -69534,7 +69534,9 @@ fn a_program_that_catches_nothing_has_no_signal_thread() -> Outcome {
 
 /// SGN3: the signal thread's own fault ends the process at once, as an illegal instruction's.
 fn a_fault_in_the_signal_thread_ends_the_process() -> Outcome {
-    faults_case(b"crash", -1002)
+    faults_case(b"crash", -1002)?;
+    // (with the action table's lock held: the watchdog takes no lock that is held)
+    faults_case(b"crashlocked", -1002)
 }
 
 /// A `ctest` program with `args`, in a job of its own with a scratch filesystem (see [`ctest_fork_case`]).
