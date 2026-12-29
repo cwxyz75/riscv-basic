@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: M
 epic: signals
-blocked_by: [FA0]
+blocked_by: []
 refs: [DL0, DL2, OD423, OD441, USER-VIEW-SPEC]
 ---
 

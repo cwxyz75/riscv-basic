@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: signals
-blocked_by: [FA0]
+blocked_by: []
 refs: [SGN0, OD392, OD435, OD441, S11-PROCSRV, T131, T136, USER-VIEW-SPEC]
 ---
 

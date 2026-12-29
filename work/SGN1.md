@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: H
 epic: signals
-blocked_by: [FA0]
+blocked_by: []
 refs: [SGN0, OD432, KERNEL-V1-SPEC, INVARIANTS, SYSCALLS]
 ---
 
