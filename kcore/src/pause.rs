@@ -204,6 +204,35 @@ pub fn covering_with<'a>(
     }
 }
 
+/// Whether a late timer interrupt shows that its hart executed nothing from before it was due: a thread spinning on the hart
+/// stamped `stamp_at` when `stamp_irqs` interrupts had been taken, the hart is taking its `irqs`th now, due at `due` (all times in
+/// counter cycles). The interrupt must be the first since the stamp (the kernel runs on a spinning thread's hart only by an
+/// interrupt, so it has run no code that could have held it), and the stamp at most `slack` younger than the deadline (a hart that
+/// went on spinning past it was not armed for it). A thread pinned to its hart, which never blocks while it stamps, is meant.
+pub fn was_not_run(stamp_at: u64, stamp_irqs: u64, irqs: u64, due: u64, slack: u64) -> bool {
+    irqs == stamp_irqs.wrapping_add(1) && stamp_at <= due.saturating_add(slack)
+}
+
+/// [`covering_with`], with the harts shown not to have run ([`was_not_run`], kept in `stopped`): such a lateness is a pause of the
+/// host on one hart alone too (the host runs each emulated hart on its own thread, and can leave one of them off its CPUs).
+pub fn covering_witnessed<'a>(
+    rings: impl IntoIterator<Item = &'a HartRing>,
+    overdue: &[u64],
+    stopped: impl IntoIterator<Item = &'a HartRing>,
+    start_us: u64,
+    end_us: u64,
+    bound_us: u64,
+) -> Cover {
+    let seen = covering_with(rings, overdue, start_us, end_us, bound_us);
+    if matches!(seen, Cover::Pause { .. }) {
+        return seen;
+    }
+    match worst_of(stopped, start_us, end_us) {
+        Some((hart, late_us)) if late_us > bound_us => Cover::Pause { hart, late_us },
+        _ => seen,
+    }
+}
+
 /// The length of `[a0, a1]` inside `[b0, b1]` (0 when they do not meet).
 pub fn overlap(a0: u64, a1: u64, b0: u64, b1: u64) -> u64 {
     a1.min(b1).saturating_sub(a0.max(b0))

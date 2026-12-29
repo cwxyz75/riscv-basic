@@ -5,9 +5,9 @@
 //! it, and the third such window in a row fails the test; a window with no such pause is always kept, however late its own sample.
 
 use kcore::pause::{
-    covering, covering_with, covers, decode, encode, overlap, pack, parse_stall_arg, paused_total,
-    rearm, unpack, worst_of, Cover, HartRing, Resampler, Verdict, FLOOR_US, MAX_COVERED_IN_A_ROW,
-    RING,
+    covering, covering_with, covering_witnessed, covers, decode, encode, overlap, pack,
+    parse_stall_arg, paused_total, rearm, unpack, was_not_run, worst_of, Cover, HartRing,
+    Resampler, Verdict, FLOOR_US, MAX_COVERED_IN_A_ROW, RING,
 };
 
 /// A small deterministic generator (xorshift64*), so a failing case can be replayed from its seed.
@@ -433,4 +433,55 @@ fn harts_overdue_now_count_as_late_inside_the_window() {
             late_us: 12_000
         }
     );
+}
+
+/// A hart starved by the host is one hart late, which `covering` cannot tell from a kernel that held interrupts off. A thread that
+/// spins on the hart can: the late interrupt is the first since its stamp, and the stamp is no younger than the deadline.
+#[test]
+fn a_hart_is_shown_not_to_have_run_only_by_its_first_interrupt_after_a_stamp_taken_before_the_deadline(
+) {
+    // (stamp at 100, due at 1_000, slack 10, stamped with 7 interrupts taken)
+    assert!(was_not_run(100, 7, 8, 1_000, 10));
+    assert!(was_not_run(1_010, 7, 8, 1_000, 10), "within the slack");
+    // the thread went on running past the deadline: the interrupt was not armed for then, the kernel's fault
+    assert!(!was_not_run(1_011, 7, 8, 1_000, 10));
+    // another interrupt came in between (an inter-hart one, or a switch's timer): the kernel ran, and may have held the hart
+    assert!(!was_not_run(100, 7, 9, 1_000, 10));
+    assert!(!was_not_run(100, 7, 7, 1_000, 10));
+    // the count wraps
+    assert!(was_not_run(100, u64::MAX, 0, 1_000, 10));
+}
+
+#[test]
+fn a_witnessed_stop_covers_a_window_on_one_hart_of_several() {
+    let late = [const { HartRing::new() }; 4];
+    let stopped = [const { HartRing::new() }; 4];
+    late[0].record(50_000, 30_000);
+    let cover = |stopped: &[HartRing], start, end| {
+        covering_witnessed(&late, &[], stopped, start, end, 4_000)
+    };
+    assert_eq!(
+        cover(&stopped, 40_000, 60_000),
+        Cover::OneHart {
+            hart: 0,
+            late_us: 30_000
+        },
+        "late alone and not shown stopped: not excused"
+    );
+    stopped[0].record(50_000, 30_000);
+    assert_eq!(
+        cover(&stopped, 40_000, 60_000),
+        Cover::Pause {
+            hart: 0,
+            late_us: 30_000
+        }
+    );
+    // not the window it was seen in, and not a stop shorter than the bound
+    assert_eq!(cover(&stopped, 60_000, 70_000), Cover::None);
+    let short = [const { HartRing::new() }; 4];
+    short[0].record(50_000, 4_000);
+    assert!(matches!(
+        cover(&short, 40_000, 60_000),
+        Cover::OneHart { .. }
+    ));
 }

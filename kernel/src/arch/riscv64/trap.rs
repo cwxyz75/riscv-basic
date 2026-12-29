@@ -842,6 +842,7 @@ fn claim_file() -> (bool, bool) {
 /// no lock unless the hart must switch; a device message goes to its interrupt object under that object's own lock (S6a-2, OSP7).
 #[inline(never)] // (as `ipi_trap`)
 fn external_trap(frame: &mut TrapFrame, from_user: bool) {
+    crate::pause::interrupted();
     let (ipi, devices) = claim_file();
     let online =
         crate::percpu::this().hart_state.load(Ordering::Acquire) == crate::percpu::HART_ONLINE;
