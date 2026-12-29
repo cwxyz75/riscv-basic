@@ -493,24 +493,38 @@ fn own_sender(code: i8) -> Sender {
 /// The count of the signals sent to a thread.
 static SENT: AtomicU64 = AtomicU64::new(0);
 
-/// Make `sig` pending for the thread whose state is `to`. One that is pending already keeps when it was sent.
-pub(crate) fn send_to(to: &SignalState, sig: c_int) {
+/// The next number of that count: later than every signal sent so far.
+pub(crate) fn sent_now() -> u64 {
+    SENT.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// [`send_to`] for a sender that holds nothing.
+pub(crate) fn send(to: &SignalState, sig: c_int) {
+    let t = TABLE.lock();
+    send_to(to, sig);
+    drop(t);
+}
+
+/// Make `sig` pending for the thread whose state is `to`. One that is pending already keeps when it was sent. The caller holds the table's lock:
+/// the number, the stamp and the bit are one step among senders.
+fn send_to(to: &SignalState, sig: c_int) {
     if to.pending.load(Ordering::SeqCst) & bit(sig) == 0 {
-        let now = SENT.fetch_add(1, Ordering::SeqCst) + 1;
+        let now = sent_now();
         to.stamp[sig as usize - 1].store(now, Ordering::SeqCst);
         to.pending.fetch_or(bit(sig), Ordering::SeqCst);
     }
 }
 
-/// The calling thread (a name for it), and when the newest of the signals of `mask` sent to it alone and still pending was sent (0: none is).
-pub(crate) fn own_newest(mask: u64) -> (usize, u64) {
+/// The calling thread (a name for it), and when the newest of the signals of `mask` sent to it alone and still pending was sent, or `since` if that
+/// is later (0: none is pending).
+pub(crate) fn own_newest((mask, since): (u64, u64)) -> (usize, u64) {
     let me = me();
     let own = me.pending.load(Ordering::SeqCst) & mask;
     let newest = (0..64)
         .filter(|&s| own & (1 << s) != 0)
         .map(|s| me.stamp[s].load(Ordering::SeqCst))
         .max()
-        .unwrap_or(0);
+        .map_or(0, |t| t.max(since));
     (core::ptr::from_ref(me) as usize, newest)
 }
 

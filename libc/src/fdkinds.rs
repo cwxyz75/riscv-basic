@@ -130,6 +130,8 @@ pub struct SignalSet {
     /// This process's event (a `fork` child is given another); 0: there was no room for one.
     event: AtomicU64,
     mask: AtomicU64,
+    /// When the mask was last changed, in the count of signals sent to threads: what is pending under the new one is told again from then (0: never).
+    since: AtomicU64,
     /// The signals of the mask that were pending when the event was last told.
     told: AtomicU64,
 }
@@ -294,10 +296,13 @@ impl Special {
         self.watchers.lock().add(set);
     }
 
-    /// The signals a signalfd reads; `None` for anything else.
-    pub(crate) fn signal_mask(&self) -> Option<u64> {
+    /// The signals a signalfd reads and when that was last changed ([`SignalSet`]); `None` for anything else.
+    pub(crate) fn signal_mask(&self) -> Option<(u64, u64)> {
         match &self.kind {
-            Kind::Signal(s) => Some(s.mask.load(Ordering::SeqCst)),
+            Kind::Signal(s) => Some((
+                s.mask.load(Ordering::SeqCst),
+                s.since.load(Ordering::SeqCst),
+            )),
             _ => None,
         }
     }
@@ -606,6 +611,7 @@ pub(crate) fn from_signal(mask: u64, nonblock: bool) -> Result<Arc<Special>, c_i
     let set = Arc::new(SignalSet {
         event: AtomicU64::new(e.a1 as u64),
         mask: AtomicU64::new(mask),
+        since: AtomicU64::new(0),
         told: AtomicU64::new(0),
     });
     crate::sig::watch_signals(set.clone());
@@ -825,7 +831,11 @@ pub unsafe extern "C" fn signalfd(fd: c_int, mask: *const u64, flags: c_int) -> 
         s.mask.store(mask, Ordering::SeqCst);
         // (a new mask tells of what is pending in it again, as Linux wakes the descriptor)
         s.told.store(0, Ordering::SeqCst);
+        s.since.store(crate::sig::sent_now(), Ordering::SeqCst);
         crate::sig::publish_signals();
+        // (a signal sent to one thread alone is on no event: the sets that hold this look at it again)
+        let sets = f.watchers.lock().list();
+        crate::poll::tell(sets, f.uid, true);
         return fd;
     }
     match from_signal(mask, flags & O_NONBLOCK != 0) {

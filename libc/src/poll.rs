@@ -357,7 +357,7 @@ impl State {
                 continue;
             }
             let Some(s) = s.upgrade() else { continue };
-            let (thread, newest) = crate::sig::own_newest(s.signal_mask().unwrap_or(0));
+            let (thread, newest) = crate::sig::own_newest(s.signal_mask().unwrap_or((0, 0)));
             garbage.push(Held::Special(s));
             let told = reg.own_told.get(&thread).copied().unwrap_or(0);
             if newest > if reg.edge() { told } else { 0 } {

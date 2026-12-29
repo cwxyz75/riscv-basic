@@ -18,7 +18,8 @@ use crate::errno;
 #[no_mangle]
 pub unsafe extern "C" fn __os_signal_thread(t: usize, sig: c_int) -> c_int {
     let t = t as *mut Tcb;
-    crate::sig::send_to(&(*t).signal, sig);
+    let _entry = crate::sig::enter();
+    crate::sig::send(&(*t).signal, sig);
     sys::thread_interrupt((*t).posix.handle.load(Ordering::SeqCst)).status
 }
 
@@ -28,7 +29,8 @@ pub unsafe extern "C" fn __os_signal_thread(t: usize, sig: c_int) -> c_int {
 /// As [`__os_signal_thread`].
 #[no_mangle]
 pub unsafe extern "C" fn __os_post_thread(t: usize, sig: c_int) {
-    crate::sig::send_to(&(*(t as *mut Tcb)).signal, sig);
+    let _entry = crate::sig::enter();
+    crate::sig::send(&(*(t as *mut Tcb)).signal, sig);
 }
 
 /// The calling thread's library depth: 0 in the program's own code.

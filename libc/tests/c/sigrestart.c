@@ -268,6 +268,18 @@ static void signalfds(void) {
         CHECK(read(sfd, &info, sizeof info) == sizeof info && read(other, &info, sizeof info) == sizeof info);
         close(edge);
         close(other);
+        /* a widened mask tells of the older signal it now covers */
+        CHECK((edge = epoll_create1(0)) >= 0);
+        CHECK(epoll_ctl(edge, EPOLL_CTL_ADD, sfd, &et) == 0);
+        CHECK(raise(SIGUSR2) == 0 && raise(SIGUSR1) == 0);
+        CHECK(epoll_wait(edge, &got, 1, 2000) == 1);
+        CHECK(read(sfd, &info, sizeof info) == sizeof info && info.ssi_signo == SIGUSR1);
+        sigaddset(&two, SIGUSR1);
+        CHECK(signalfd(sfd, &two, 0) == sfd);
+        CHECK(epoll_wait(edge, &got, 1, 2000) == 1);
+        CHECK(read(sfd, &info, sizeof info) == sizeof info && info.ssi_signo == SIGUSR2);
+        CHECK(signalfd(sfd, &set, 0) == sfd);
+        close(edge);
     }
     /* a blocking read is woken by what a handler that ran in it sent to the thread */
     {
