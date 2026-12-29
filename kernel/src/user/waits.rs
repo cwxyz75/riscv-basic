@@ -117,6 +117,23 @@ fn interrupt_vector_of(
         .and_then(|(_, v)| v)
 }
 
+/// `look`, a look at the caller's table with no lock, made again under its `HT` when it answered BAD_HANDLE: a write that may still be refused takes the handles
+/// it carries out of the table and puts them back (`HandleTable::detach_for_transfer`, `restore_transfer`), holding `HT` from the one to the other, so under `HT`
+/// a handle that is missing is gone. A wait must not end on the other answer: its handle was never lost.
+#[inline(never)]
+fn settled<T>(
+    ht: &klock::htcell::HtCell,
+    look: impl Fn() -> Result<T, Status>,
+) -> Result<T, Status> {
+    match look() {
+        Err(Status::BadHandle) => {
+            let _held = ht.lock();
+            look()
+        }
+        r => r,
+    }
+}
+
 /// `object_wait`'s sleep (a frame of its own: KT13): the signal word that ended the wait, read in the same step that decided it, or `None` when the wait ended any
 /// other way (the deadline, a kill, an interrupt).
 #[inline(never)]
@@ -141,34 +158,51 @@ fn sleep_on_object(
     // the step is over, and a wait whose condition held must not then report TIMED_OUT before its deadline (SYSCALLS.md: TIMED_OUT only when the deadline
     // arrived first). A mutation that woke the waiter wrote that word into its record (OLF5): it is the answer, with no look at the signal.
     let mut met: Option<u32> = None;
-    thread::wait_prepared(
-        || {
-            met = rec.and_then(|r| shared.obs_matched(r));
-            if met.is_some() {
-                return true;
-            }
-            if aspace.killed().is_some() || interrupted_now() {
-                return true;
-            }
-            match ipc::signals_of_min(reg, &handles, h, min) {
-                Ok(s) if s & mask != 0 => {
-                    met = Some(s);
-                    true
+    loop {
+        // (the handle did not resolve at the look: it is gone, **or** a sibling's write has it out of the table and may yet put it back)
+        let mut lost = false;
+        thread::wait_prepared(
+            || {
+                met = rec.and_then(|r| shared.obs_matched(r));
+                if met.is_some() {
+                    return true;
                 }
-                Ok(_) => false,
-                Err(_) => true,
-            }
-        },
-        || {
-            let kind = if min == 0 {
-                ObsKind::Mask(mask)
-            } else {
-                ObsKind::Count(mask, min)
-            };
-            register_wait_kind(&mut objs, &handles, me, h, kind)
-        },
-        deadline,
-    );
+                if aspace.killed().is_some() || interrupted_now() {
+                    return true;
+                }
+                match ipc::signals_of_min(reg, &handles, h, min) {
+                    Ok(s) if s & mask != 0 => {
+                        met = Some(s);
+                        true
+                    }
+                    Ok(_) => false,
+                    Err(_) => {
+                        lost = true;
+                        true
+                    }
+                }
+            },
+            || {
+                let kind = if min == 0 {
+                    ObsKind::Mask(mask)
+                } else {
+                    ObsKind::Count(mask, min)
+                };
+                register_wait_kind(&mut objs, &handles, me, h, kind)
+            },
+            deadline,
+        );
+        // (still there once no transfer is in progress: the wait goes on, its registration kept, so that no signal falls between)
+        if !lost
+            || thread::now_ns() >= deadline
+            || settled(caller.handles, || {
+                ipc::signals_of_min(reg, &handles, h, min)
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
     forget_wait(&mut objs, me);
     // (off every list now: a match that came at all, the deadline passing or a kill notwithstanding, has written its word, and it decides)
     if let Some(word) = rec.and_then(|r| shared.obs_take_matched(r)) {
@@ -216,10 +250,11 @@ fn wait_count_kind(
     reg: &kcore::object::Registry<ipc::KObj>,
     h: Handle,
 ) -> Result<(), ReplyErr> {
-    let handles = ksys::Handles::new(cx.ht());
-    let obj = ipc::resolve(reg, &handles, h, None, abi::rights::Rights::NONE)
-        .map(|r| r.id)
-        .map_err(|e| (e, None, None))?;
+    let obj = settled(cx.ht(), || {
+        let handles = ksys::Handles::new(cx.ht());
+        ipc::resolve(reg, &handles, h, None, abi::rights::Rights::NONE).map(|r| r.id)
+    })
+    .map_err(|e| (e, None, None))?;
     ipc::wait_count_check(reg.with_obj(obj, |o| matches!(o, ipc::KObj::Socket(_))))
         .map_err(|e| (e, None, None))
 }
@@ -248,12 +283,14 @@ fn wait_checked(
     a: [u64; 6],
     bytes: bool,
 ) -> Result<ksys::ObjectWait, ReplyErr> {
-    let handles = ksys::Handles::new(cx.ht());
-    if bytes {
-        ksys::object_wait_bytes_check(&handles, a)
-    } else {
-        ksys::object_wait_check(&handles, a)
-    }
+    settled(cx.ht(), || {
+        let handles = ksys::Handles::new(cx.ht());
+        if bytes {
+            ksys::object_wait_bytes_check(&handles, a)
+        } else {
+            ksys::object_wait_check(&handles, a)
+        }
+    })
     .map_err(|e| (e, None, None))
 }
 
@@ -265,7 +302,9 @@ fn signals_now(
     h: Handle,
     min: u64,
 ) -> Result<u32, Status> {
-    ipc::signals_of_min(reg, &ksys::Handles::new(cx.ht()), h, min)
+    settled(cx.ht(), || {
+        ipc::signals_of_min(reg, &ksys::Handles::new(cx.ht()), h, min)
+    })
 }
 
 /// `ksys::object_wait_report` over this thread's interrupt flag (a frame of its own: KT13).

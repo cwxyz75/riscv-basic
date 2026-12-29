@@ -1588,6 +1588,8 @@ fn object_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6], bytes: bool) -> 
     };
     let obj = match entry {
         Ok(e) => e.obj,
+        // (BAD_HANDLE may be a sibling's refused write that has the handle out for a moment: the full path looks again under `HT`)
+        Err(Status::BadHandle) => return Out::Fallback,
         Err(e) => return Out::Done(fail(e)),
     };
     if a[1] > u64::from(u32::MAX) || a[1] == 0 || (a[1] as u32) & !abi::signals::WAITABLE != 0 {
@@ -1598,9 +1600,9 @@ fn object_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6], bytes: bool) -> 
     let min = if bytes {
         match count_checks(cx, ans, h, obj, (mask, a[3], a[4])) {
             Ok(n) => n,
+            // (closed under the call by a sibling, or out of the table in a sibling's write: the full path says which)
+            Err(None | Some(Status::BadHandle)) => return Out::Fallback,
             Err(Some(e)) => return Out::Done(fail(e)),
-            // (closed under the call by a sibling: the full path says BAD_HANDLE)
-            Err(None) => return Out::Fallback,
         }
     } else {
         0

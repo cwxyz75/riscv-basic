@@ -32239,6 +32239,68 @@ fn sending_a_waited_handle_ends_a_siblings_wait() -> Outcome {
     Ok(())
 }
 
+static REFUSED_STOP: AtomicU32 = AtomicU32::new(0);
+static WAITS_WRONG: AtomicU32 = AtomicU32::new(0);
+static WAITS_WRONG_STATUS: AtomicU32 = AtomicU32::new(0);
+
+/// `arg` is an event handle nobody signals: short waits on it, each of which must end TIMED_OUT and not before its deadline.
+extern "C" fn worker_short_waits(arg: usize) -> ! {
+    for _ in 0..2000 {
+        let deadline = sys::clock_ns() + 100_000;
+        let r = sys::object_wait_ns(arg as u64, 1 << 24, deadline);
+        if st(r) != Some(S::TimedOut) || sys::clock_ns() < deadline {
+            WAITS_WRONG_STATUS.store(r.status as u32, Ordering::SeqCst);
+            WAITS_WRONG.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    REFUSED_STOP.store(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// A send that is refused moves nothing, and a sibling's wait on the handle it named never notices: the write takes the
+/// handle out of the table before it finds the peer's queue full and puts it back, and a wait that looked between the two
+/// ended TIMED_OUT before its deadline (or BAD_HANDLE) on a handle the process never lost.
+fn a_refused_send_leaves_a_siblings_wait_alone() -> Outcome {
+    let ev = event()?;
+    let (a, b) = channel()?;
+    let mut queued = 0;
+    while st(sys::channel_write(
+        a,
+        b"x".as_ptr(),
+        1,
+        core::ptr::null(),
+        0,
+    )) == Some(S::Ok)
+    {
+        queued += 1;
+        ensure!(queued < 100_000, "the queue never filled");
+    }
+    REFUSED_STOP.store(0, Ordering::SeqCst);
+    WAITS_WRONG.store(0, Ordering::SeqCst);
+    let t = new_thread(worker_short_waits, ev as usize)?;
+    let hs = [ev];
+    let end = sys::clock_get() + SLOW_MS;
+    while REFUSED_STOP.load(Ordering::SeqCst) == 0 && sys::clock_get() < end {
+        ensure_eq!(
+            st(sys::channel_write(a, b"x".as_ptr(), 1, hs.as_ptr(), 1)),
+            Some(S::ShouldWait),
+            "a send to a full queue"
+        );
+    }
+    let r = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + SLOW_MS);
+    ensure_eq!(st(r), Some(S::Ok), "the waiter ended");
+    ensure!(
+        WAITS_WRONG.load(Ordering::SeqCst) == 0,
+        "{} waits ended wrongly, the last with status {}",
+        WAITS_WRONG.load(Ordering::SeqCst),
+        WAITS_WRONG_STATUS.load(Ordering::SeqCst) as i32
+    );
+    sys::handle_close(ev);
+    sys::handle_close(a);
+    sys::handle_close(b);
+    Ok(())
+}
+
 fn replacing_a_handle_ends_a_siblings_wait() -> Outcome {
     let ev = event()?;
     WOKEN_STATUS.store(99, Ordering::SeqCst);
@@ -76476,6 +76538,10 @@ pub fn app_main() -> i32 {
         (
             "wake_baseline_bystanders_and_counters",
             wake_baseline_bystanders_and_counters,
+        ),
+        (
+            "a_refused_send_leaves_a_siblings_wait_alone",
+            a_refused_send_leaves_a_siblings_wait_alone,
         ),
         (
             "sending_a_waited_handle_ends_a_siblings_wait",

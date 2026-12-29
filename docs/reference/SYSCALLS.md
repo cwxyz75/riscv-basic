@@ -796,7 +796,8 @@ TIMED_OUT), but for a wait that a signal ended while the thread slept, which ans
 Rights: WAIT on `handle`. Blocking: until a signal in `mask` is set, the deadline, or the
 process is killed.
 Effects: none (waiting changes no signal).
-Errors, in order: BAD_HANDLE (also if the handle stops naming anything while waiting);
+Errors, in order: BAD_HANDLE (also if the handle stops naming anything while waiting; a sibling's write that names the handle and is refused,
+so that the handle stays, neither ends the wait nor refuses it: `a_refused_send_leaves_a_siblings_wait_alone`);
 ACCESS_DENIED (no WAIT right); INVALID_ARGS (`mask` is 0 or has
 a bit that is not a signal); TIMED_OUT (the deadline arrived first, or `deadline` was 0 and
 nothing in `mask` was set). A wait that a signal ended is OK, with the word that ended it as `observed`, even if another thread cleared the
