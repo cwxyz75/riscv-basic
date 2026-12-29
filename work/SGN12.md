@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: L
 epic: signals
-blocked_by: [SGN5, SGN8, SGN9, SGN11]
+blocked_by: [SGN5, SGN8, SGN9, SGN11, WN8]
 refs: [SGN0, SIG2, SIG3, SIG4, S11-PROCSRV, T137, T149, TEST-TOOLS]
 ---
 
