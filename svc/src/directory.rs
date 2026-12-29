@@ -49,9 +49,11 @@ pub fn entry_bytes(name: &[u8]) -> u32 {
 }
 
 /// Is `name` something that can be published? Non-empty, at most [`MAX_NAME`] bytes, printable ASCII without `/` or space
-/// (names are path components under `/svc`, matched exactly).
+/// (names are path components under `/svc`, matched exactly) and not `.` or `..`, which no listing may hold.
 pub fn valid_name(name: &[u8]) -> bool {
     !name.is_empty()
+        && name != b"."
+        && name != b".."
         && name.len() <= MAX_NAME
         && name.iter().all(|&b| (0x21..0x7f).contains(&b) && b != b'/')
 }
@@ -123,6 +125,14 @@ impl View {
     pub fn all() -> View {
         View {
             names: None,
+            bytes: 0,
+        }
+    }
+
+    /// No name at all: what a connection whose view cannot be found may use.
+    pub fn none() -> View {
+        View {
+            names: Some(FSet::new()),
             bytes: 0,
         }
     }

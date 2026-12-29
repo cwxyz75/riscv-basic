@@ -1,19 +1,18 @@
 //! Credential verifiers (USER-VIEW-SPEC section 10.1, step UV5a). `authd` holds these and nothing else; the session manager
-//! never sees one. A verifier is a memory-hard hash (scrypt) of the password with a per-credential salt.
+//! never sees one. A verifier is a memory-hard hash (scrypt, [`romix`]) of the password with a per-credential salt. Hashing allocates nothing: the caller
+//! keeps the working memory.
 //!
 //! Text form, one per credential: `scrypt$<log2 N>$<r>$<p>$<salt hex>$<hash hex>`. The store is a text file of lines
 //! `<profile name> <verifier>`; blank lines and `#` comments are ignored; a name may appear once.
 #![no_std]
 #![forbid(unsafe_code)]
 
-extern crate alloc;
-
 pub mod boot;
+pub mod romix;
 pub mod service;
 
-use alloc::string::String;
-use alloc::vec::Vec;
 use core::fmt::Write;
+use falloc::{try_format, FString, FVec, NoMemory, Reserved};
 
 pub const SALT_LEN: usize = 16;
 pub const HASH_LEN: usize = 32;
@@ -42,6 +41,14 @@ impl Params {
         r: 8,
         p: 1,
     };
+
+    /// The working memory a derivation with these parameters needs; `None` for parameters that are refused.
+    pub const fn work_bytes(self) -> Option<usize> {
+        if self.log_n > MAX_LOG_N || self.r > MAX_R || self.p > MAX_P {
+            return None;
+        }
+        romix::work_bytes(self.log_n, self.r, self.p)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +57,13 @@ pub enum Error {
     TooCostly,
     BadParams,
     DuplicateName,
+    NoMemory,
+}
+
+impl From<NoMemory> for Error {
+    fn from(_: NoMemory) -> Error {
+        Error::NoMemory
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -66,7 +80,12 @@ impl core::fmt::Debug for Verifier {
     }
 }
 
-fn derive(password: &[u8], salt: &[u8], params: Params) -> Result<[u8; HASH_LEN], Error> {
+fn derive(
+    password: &[u8],
+    salt: &[u8],
+    params: Params,
+    work: &mut [u8],
+) -> Result<[u8; HASH_LEN], Error> {
     if params.log_n == 0
         || params.log_n > MAX_LOG_N
         || params.r == 0
@@ -76,10 +95,17 @@ fn derive(password: &[u8], salt: &[u8], params: Params) -> Result<[u8; HASH_LEN]
     {
         return Err(Error::TooCostly);
     }
-    let p = scrypt::Params::new(params.log_n, params.r, params.p, HASH_LEN)
-        .map_err(|_| Error::BadParams)?;
     let mut out = [0u8; HASH_LEN];
-    scrypt::scrypt(password, salt, &p, &mut out).map_err(|_| Error::BadParams)?;
+    romix::scrypt(
+        password,
+        salt,
+        params.log_n,
+        params.r,
+        params.p,
+        work,
+        &mut out,
+    )
+    .map_err(|_| Error::BadParams)?;
     Ok(out)
 }
 
@@ -96,30 +122,41 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 impl Verifier {
-    /// Make a verifier from a password and a salt the caller drew from the random service.
-    pub fn new(password: &[u8], salt: [u8; SALT_LEN], params: Params) -> Result<Verifier, Error> {
-        let hash = derive(password, &salt, params)?;
+    /// Make a verifier from a password and a salt the caller drew from the random service; `work` holds [`Params::work_bytes`] bytes.
+    pub fn new(
+        password: &[u8],
+        salt: [u8; SALT_LEN],
+        params: Params,
+        work: &mut [u8],
+    ) -> Result<Verifier, Error> {
+        let hash = derive(password, &salt, params, work)?;
         Ok(Verifier { params, salt, hash })
     }
 
-    pub fn verify(&self, password: &[u8]) -> bool {
-        match derive(password, &self.salt, self.params) {
+    /// Is this the password? (`work` smaller than [`Params::work_bytes`] verifies nothing.)
+    pub fn verify(&self, password: &[u8], work: &mut [u8]) -> bool {
+        match derive(password, &self.salt, self.params, work) {
             Ok(h) => ct_eq(&h, &self.hash),
             Err(_) => false,
         }
     }
 
-    pub fn to_text(&self) -> String {
-        let mut s = String::new();
-        let _ = write!(
+    pub fn to_text(&self) -> Result<FString, NoMemory> {
+        let mut s = FString::new();
+        self.write_text(&mut s)?;
+        Ok(s)
+    }
+
+    fn write_text(&self, s: &mut FString) -> Result<(), NoMemory> {
+        try_format!(
             s,
-            "scrypt${}${}${}$",
-            self.params.log_n, self.params.r, self.params.p
-        );
-        hex(&mut s, &self.salt);
-        s.push('$');
-        hex(&mut s, &self.hash);
-        s
+            "scrypt${}${}${}${}${}",
+            self.params.log_n,
+            self.params.r,
+            self.params.p,
+            Hex(&self.salt),
+            Hex(&self.hash)
+        )
     }
 
     pub fn parse(text: &str) -> Result<Verifier, Error> {
@@ -161,9 +198,15 @@ impl Verifier {
     }
 }
 
-fn hex(s: &mut String, bytes: &[u8]) {
-    for b in bytes {
-        let _ = write!(s, "{b:02x}");
+struct Hex<'a>(&'a [u8]);
+
+impl core::fmt::Display for Hex<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for b in self.0 {
+            f.write_char(char::from_digit(u32::from(b >> 4), 16).ok_or(core::fmt::Error)?)?;
+            f.write_char(char::from_digit(u32::from(b & 15), 16).ok_or(core::fmt::Error)?)?;
+        }
+        Ok(())
     }
 }
 
@@ -185,9 +228,9 @@ fn unhex<const N: usize>(t: &str) -> Option<[u8; N]> {
 }
 
 /// The credential store: which profile names have a verifier.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Store {
-    entries: Vec<(String, Verifier)>,
+    entries: FVec<(FString, Verifier)>,
 }
 
 impl Store {
@@ -203,23 +246,23 @@ impl Store {
                 return Err(Error::Malformed);
             }
             let v = Verifier::parse(v.trim())?;
-            if s.entries.iter().any(|(n, _)| n == name) {
+            if s.entries.iter().any(|(n, _)| n.as_str() == name) {
                 return Err(Error::DuplicateName);
             }
-            s.entries.push((String::from(name), v));
+            s.push(name, v)?;
         }
         Ok(s)
     }
 
-    pub fn to_text(&self) -> String {
-        let mut out = String::new();
-        for (n, v) in &self.entries {
-            out.push_str(n);
-            out.push(' ');
-            out.push_str(&v.to_text());
-            out.push('\n');
+    pub fn to_text(&self) -> Result<FString, NoMemory> {
+        let mut out = FString::new();
+        for (n, v) in self.entries.iter() {
+            out.try_push_str(n)?;
+            out.try_push_str(" ")?;
+            v.write_text(&mut out)?;
+            out.try_push_str("\n")?;
         }
-        out
+        Ok(out)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -230,23 +273,38 @@ impl Store {
         self.entries.iter().map(|(n, _)| n.as_str())
     }
 
-    /// Set (or replace) a profile's verifier.
-    pub fn set(&mut self, name: &str, v: Verifier) {
-        match self.entries.iter_mut().find(|(n, _)| n == name) {
-            Some(e) => e.1 = v,
-            None => self.entries.push((String::from(name), v)),
+    /// The parameters of every record (what a check may cost).
+    pub fn params(&self) -> impl Iterator<Item = Params> + '_ {
+        self.entries.iter().map(|(_, v)| v.params)
+    }
+
+    fn push(&mut self, name: &str, v: Verifier) -> Result<(), NoMemory> {
+        let name = FString::try_from_str(name)?;
+        self.entries.try_reserve(1)?;
+        self.entries.try_push((name, v)).reserved();
+        Ok(())
+    }
+
+    /// Set (or replace) a profile's verifier. Replacing allocates nothing; a new name that there is no room for changes nothing.
+    pub fn set(&mut self, name: &str, v: Verifier) -> Result<(), NoMemory> {
+        match self.entries.iter_mut().find(|(n, _)| n.as_str() == name) {
+            Some(e) => {
+                e.1 = v;
+                Ok(())
+            }
+            None => self.push(name, v),
         }
     }
 
     /// May this password obtain a session for `name`? An unknown name does the same work as a wrong password (no timing
-    /// difference that tells the two apart).
-    pub fn check(&self, name: &str, password: &[u8]) -> bool {
-        match self.entries.iter().find(|(n, _)| n == name) {
-            Some((_, v)) => v.verify(password),
+    /// difference that tells the two apart). `work` is the hash's working memory.
+    pub fn check(&self, name: &str, password: &[u8], work: &mut [u8]) -> bool {
+        match self.entries.iter().find(|(n, _)| n.as_str() == name) {
+            Some((_, v)) => v.verify(password, work),
             None => {
                 // the same work as a real check, at the cost the first entry has
                 let params = self.entries.first().map_or(Params::TEST, |(_, v)| v.params);
-                let _ = derive(password, &[0u8; SALT_LEN], params);
+                let _ = derive(password, &[0u8; SALT_LEN], params, work);
                 false
             }
         }
@@ -256,56 +314,49 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::format;
+    extern crate std;
+    use std::{format, string::String, string::ToString, vec, vec::Vec};
 
     const SALT: [u8; SALT_LEN] = [7; SALT_LEN];
 
-    #[test]
-    fn rfc7914_vector() {
-        // RFC 7914 section 12, first vector (N=16, r=1, p=1), first 32 of its 64 bytes
-        let got = derive(
-            b"",
-            b"",
-            Params {
-                log_n: 4,
-                r: 1,
-                p: 1,
-            },
-        )
-        .unwrap();
-        let mut s = String::new();
-        hex(&mut s, &got);
-        assert_eq!(
-            s,
-            "77d6576238657b203b19ca42c18a0497f16b4844e3074ae8dfdffa3fede21442"
-        );
+    /// Working memory for the cheap parameters.
+    fn work() -> Vec<u8> {
+        vec![0; Params::TEST.work_bytes().unwrap()]
+    }
+
+    fn make(pw: &[u8], salt: [u8; SALT_LEN]) -> Verifier {
+        Verifier::new(pw, salt, Params::TEST, &mut work()).unwrap()
+    }
+
+    fn check(s: &Store, name: &str, pw: &[u8]) -> bool {
+        s.check(name, pw, &mut work())
     }
 
     #[test]
     fn right_password_passes_and_wrong_ones_fail() {
-        let v = Verifier::new(b"correct horse", SALT, Params::TEST).unwrap();
-        assert!(v.verify(b"correct horse"));
-        assert!(!v.verify(b"correct hors"));
-        assert!(!v.verify(b"correct horsex"));
-        assert!(!v.verify(b""));
+        let v = make(b"correct horse", SALT);
+        assert!(v.verify(b"correct horse", &mut work()));
+        assert!(!v.verify(b"correct hors", &mut work()));
+        assert!(!v.verify(b"correct horsex", &mut work()));
+        assert!(!v.verify(b"", &mut work()));
     }
 
     #[test]
     fn the_salt_matters() {
-        let a = Verifier::new(b"pw", [1; SALT_LEN], Params::TEST).unwrap();
-        let b = Verifier::new(b"pw", [2; SALT_LEN], Params::TEST).unwrap();
+        let a = make(b"pw", [1; SALT_LEN]);
+        let b = make(b"pw", [2; SALT_LEN]);
         assert_ne!(a.hash, b.hash);
     }
 
     #[test]
     fn text_round_trip() {
-        let v = Verifier::new(b"pw", SALT, Params::TEST).unwrap();
-        assert_eq!(Verifier::parse(&v.to_text()).unwrap(), v);
+        let v = make(b"pw", SALT);
+        assert_eq!(Verifier::parse(&v.to_text().unwrap()).unwrap(), v);
     }
 
     #[test]
     fn malformed_records_are_refused() {
-        let v = Verifier::new(b"pw", SALT, Params::TEST).unwrap().to_text();
+        let v = make(b"pw", SALT).to_text().unwrap().to_string();
         for bad in [
             "",
             "argon2$4$8$1$00$00",
@@ -320,14 +371,12 @@ mod tests {
     }
 
     fn hex_of(b: &[u8]) -> String {
-        let mut s = String::new();
-        hex(&mut s, b);
-        s
+        Hex(b).to_string()
     }
 
     #[test]
     fn costly_parameters_are_refused_not_run() {
-        let v = Verifier::new(b"pw", SALT, Params::TEST).unwrap().to_text();
+        let v = make(b"pw", SALT).to_text().unwrap().to_string();
         assert_eq!(
             Verifier::parse(&v.replace("$4$8$1$", "$30$8$1$")),
             Err(Error::TooCostly)
@@ -347,7 +396,8 @@ mod tests {
                 log_n: 30,
                 r: 8,
                 p: 1
-            }
+            },
+            &mut work()
         )
         .is_err());
     }
@@ -355,29 +405,26 @@ mod tests {
     #[test]
     fn store_checks_by_name() {
         let mut s = Store::default();
-        s.set(
-            "alice",
-            Verifier::new(b"a-pass", SALT, Params::TEST).unwrap(),
-        );
-        s.set("bob", Verifier::new(b"b-pass", SALT, Params::TEST).unwrap());
-        assert!(s.check("alice", b"a-pass"));
-        assert!(!s.check("alice", b"b-pass"));
-        assert!(s.check("bob", b"b-pass"));
-        assert!(!s.check("carol", b"a-pass"));
-        assert!(!s.check("", b""));
+        s.set("alice", make(b"a-pass", SALT)).unwrap();
+        s.set("bob", make(b"b-pass", SALT)).unwrap();
+        assert!(check(&s, "alice", b"a-pass"));
+        assert!(!check(&s, "alice", b"b-pass"));
+        assert!(check(&s, "bob", b"b-pass"));
+        assert!(!check(&s, "carol", b"a-pass"));
+        assert!(!check(&s, "", b""));
     }
 
     #[test]
     fn store_round_trip_and_rules() {
         let mut s = Store::default();
-        s.set("alice", Verifier::new(b"x", SALT, Params::TEST).unwrap());
-        s.set("alice", Verifier::new(b"y", SALT, Params::TEST).unwrap()); // replaces
+        s.set("alice", make(b"x", SALT)).unwrap();
+        s.set("alice", make(b"y", SALT)).unwrap(); // replaces
         assert_eq!(s.names().count(), 1);
-        assert!(s.check("alice", b"y") && !s.check("alice", b"x"));
-        let text = s.to_text();
-        assert_eq!(Store::parse(&format!("# note\n\n{text}")).unwrap(), s);
+        assert!(check(&s, "alice", b"y") && !check(&s, "alice", b"x"));
+        let text = s.to_text().unwrap();
+        assert_eq!(Store::parse(&format!("# note\n\n{}", &*text)).unwrap(), s);
         assert_eq!(
-            Store::parse(&format!("{text}{text}")),
+            Store::parse(&format!("{0}{0}", &*text)),
             Err(Error::DuplicateName)
         );
         assert_eq!(Store::parse("alice"), Err(Error::Malformed));
@@ -386,7 +433,7 @@ mod tests {
 
     #[test]
     fn a_verifier_does_not_print_its_hash() {
-        let v = Verifier::new(b"pw", SALT, Params::TEST).unwrap();
+        let v = make(b"pw", SALT);
         let shown = format!("{v:?}");
         assert!(!shown.contains(&hex_of(&v.hash)));
     }

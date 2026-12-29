@@ -125,10 +125,10 @@ pub fn static_from(names: &[&[u8]], cookie: &[u8]) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::file::DirEntry;
-    use alloc::collections::BTreeMap;
-    use alloc::format;
-    use alloc::string::String;
-    use alloc::vec::Vec;
+    use std::collections::BTreeMap;
+    use std::format;
+    use std::string::String;
+    use std::vec::Vec;
 
     /// One page, as the entries and the visits it took (the test's own: the server builds the bytes without a list of entries).
     struct Page {

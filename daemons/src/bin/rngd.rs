@@ -24,9 +24,7 @@
 #![no_std]
 #![no_main]
 
-extern crate alloc;
-
-use alloc::vec::Vec;
+use falloc::{FVec, Reserved};
 use proto::devmgr;
 use proto::random as pr;
 use proto::startup::Role;
@@ -267,7 +265,7 @@ struct Rngd {
     /// What a read gets, by whether the generator has its seed (`rngcore::gate`).
     gate: Gate,
     /// Reads that came before the seed and wait for it (`OP_READ`).
-    waiting: Vec<Waiting>,
+    waiting: FVec<Waiting>,
     /// Clients so far (the number of the next).
     clients: u64,
     /// The first seed was asked for again after a failure.
@@ -389,11 +387,8 @@ impl Rngd {
     /// Answer a read from the seeded generator. (The buffer and the reply are built without an abort: a refusal is NO_MEMORY, or the end of this connection if
     /// not even that fits.)
     fn serve(&mut self, rq: Req, txid: u32, n: usize) {
-        let mut out: Vec<u8> = Vec::new();
-        let reply = if out.try_reserve_exact(n).is_err() {
-            pr::try_encode_reply(txid, pr::status::NO_MEMORY, &[])
-        } else {
-            out.resize(n, 0);
+        let reply = if let Ok(mut out) = FVec::try_with_capacity(n) {
+            out.try_resize(n, 0).reserved();
             let r = if self.drbg.fill(&mut out) {
                 self.served += n as u64;
                 pr::try_encode_reply(txid, pr::status::OK, &out)
@@ -402,6 +397,8 @@ impl Rngd {
             };
             out.fill(0);
             r
+        } else {
+            pr::try_encode_reply(txid, pr::status::NO_MEMORY, &[])
         };
         match reply {
             Some(b) => {
@@ -486,12 +483,15 @@ impl Service for Rngd {
             {
                 self.reply_status(rq, txid, pr::status::NO_MEMORY)
             }
-            Admit::Hold => self.waiting.push(Waiting {
-                rq,
-                client,
-                txid,
-                n,
-            }),
+            Admit::Hold => self
+                .waiting
+                .try_push(Waiting {
+                    rq,
+                    client,
+                    txid,
+                    n,
+                })
+                .reserved(),
         }
     }
 
@@ -555,7 +555,7 @@ pub fn app_main() -> i32 {
         served: 0,
         inflight: None,
         gate: Gate::new(false),
-        waiting: Vec::new(),
+        waiting: FVec::new(),
         clients: 0,
         retried: false,
     };

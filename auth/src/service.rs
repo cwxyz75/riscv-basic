@@ -8,10 +8,57 @@
 //!   request again (OD421), so the service keeps no table of ids and the number is only checked**: a `set` without one is refused, and
 //!   every `set` that has one acts. A client that stopped waiting does not repeat it: it asks `count` or `check` for the state.
 //! * `reset-allowed` -> `ok` or `no`, `count` -> the number of credentials held: read-only.
+//!
+//! A reply is built in a fixed array ([`Reply`]) and the hash's working memory is reserved when the state is made, so a check allocates nothing: with no
+//! memory left it gives the right result. The one request that asks for memory is a `set` of a name the store does not hold: `no memory`, and nothing is
+//! changed.
 
 use crate::{Params, Store, Verifier, SALT_LEN};
-use alloc::format;
-use alloc::string::String;
+use core::fmt::Write;
+use falloc::{FVec, NoMemory};
+
+/// One reply: a short text held in place.
+#[derive(Clone, Copy, Debug)]
+pub struct Reply {
+    bytes: [u8; 20],
+    len: usize,
+}
+
+impl Reply {
+    fn new(args: core::fmt::Arguments<'_>) -> Reply {
+        let mut r = Reply {
+            bytes: [0; 20],
+            len: 0,
+        };
+        // (every reply is shorter than the array: the longest is a count of twenty digits)
+        let _ = r.write_fmt(args);
+        r
+    }
+
+    fn text(s: &str) -> Reply {
+        Reply::new(format_args!("{s}"))
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
+}
+
+impl Write for Reply {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let end = self.len + s.len();
+        let to = self.bytes.get_mut(self.len..end).ok_or(core::fmt::Error)?;
+        to.copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+impl PartialEq<&str> for Reply {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
 
 /// `authd`'s state: the credentials and how they are made.
 pub struct Authd {
@@ -19,16 +66,29 @@ pub struct Authd {
     params: Params,
     recovery: bool,
     salts: u64,
+    /// The hash's working memory, for the costliest parameters a request can meet: used by one request at a time (`authd` is one thread).
+    work: FVec<u8>,
 }
 
 impl Authd {
-    pub fn new(store: Store, params: Params, recovery: bool) -> Authd {
-        Authd {
+    /// The state, with its working memory: the most that `params` (what a `set` uses) or any record of `store` needs. Records only come from `store`
+    /// and from `set`, so no request needs more.
+    pub fn new(store: Store, params: Params, recovery: bool) -> Result<Authd, NoMemory> {
+        let need = store
+            .params()
+            .chain([params, Params::TEST])
+            .filter_map(Params::work_bytes)
+            .max()
+            .unwrap_or(0);
+        let mut work = FVec::try_with_capacity(need)?;
+        work.try_resize(need, 0)?;
+        Ok(Authd {
             store,
             params,
             recovery,
             salts: 0,
-        }
+            work,
+        })
     }
 
     pub fn store(&self) -> &Store {
@@ -52,7 +112,7 @@ impl Authd {
     }
 
     /// Answer one request (`now` is the clock, for salts).
-    pub fn handle(&mut self, now: u64, req: &str) -> String {
+    pub fn handle(&mut self, now: u64, req: &str) -> Reply {
         let (cmd, rest) = match req.split_once(' ') {
             Some((c, r)) => (c, Some(r)),
             None => (req, None),
@@ -60,13 +120,13 @@ impl Authd {
         match (cmd, rest) {
             ("check", Some(r)) => match r.split_once(' ') {
                 Some((name, pw)) => {
-                    if self.store.check(name, pw.as_bytes()) {
-                        "ok".into()
+                    if self.store.check(name, pw.as_bytes(), &mut self.work) {
+                        Reply::text("ok")
                     } else {
-                        "no".into()
+                        Reply::text("no")
                     }
                 }
-                None => "bad request".into(),
+                None => Reply::text("bad request"),
             },
             ("set", Some(r)) => {
                 let mut it = r.splitn(3, ' ');
@@ -74,36 +134,35 @@ impl Authd {
                     (Some(id), Some(name), Some(pw)) => match id.parse::<u32>() {
                         Ok(_id) => self.set(now, name, pw),
                         // the first argument is not a number: a `set` as it was before ids
-                        Err(_) => "refused".into(),
+                        Err(_) => Reply::text("refused"),
                     },
-                    _ => "refused".into(),
+                    _ => Reply::text("refused"),
                 }
             }
-            ("set", None) => "refused".into(),
+            ("set", None) => Reply::text("refused"),
             ("reset-allowed", None) => {
                 if self.may_set() {
-                    "ok".into()
+                    Reply::text("ok")
                 } else {
-                    "no".into()
+                    Reply::text("no")
                 }
             }
-            ("count", None) => format!("{}", self.store.names().count()),
-            _ => "bad request".into(),
+            ("count", None) => Reply::new(format_args!("{}", self.store.names().count())),
+            _ => Reply::text("bad request"),
         }
     }
 
-    fn set(&mut self, now: u64, name: &str, pw: &str) -> String {
+    fn set(&mut self, now: u64, name: &str, pw: &str) -> Reply {
         if !self.may_set() {
-            "refused".into()
-        } else {
-            let salt = self.salt(now, name);
-            match Verifier::new(pw.as_bytes(), salt, self.params) {
-                Ok(v) => {
-                    self.store.set(name, v);
-                    "ok".into()
-                }
-                Err(_) => "refused".into(),
-            }
+            return Reply::text("refused");
+        }
+        let salt = self.salt(now, name);
+        match Verifier::new(pw.as_bytes(), salt, self.params, &mut self.work) {
+            Ok(v) => match self.store.set(name, v) {
+                Ok(()) => Reply::text("ok"),
+                Err(NoMemory) => Reply::text("no memory"),
+            },
+            Err(_) => Reply::text("refused"),
         }
     }
 }
