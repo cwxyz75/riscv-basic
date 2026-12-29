@@ -9,16 +9,15 @@ use falloc::{FMap, NoMemory, Reserved};
 use svc::{AccountId, Accounts};
 
 /// Charge `bytes` to `account` for a listener's connection: a record (`buffers` false) whatever the pool's pressure, buffers only when the
-/// pool is not under pressure and the heap has room (`room`). A refusal changes nothing.
+/// pool is not under pressure (the buffers themselves are asked of the heap by the core, which can say no: FA13). A refusal changes nothing.
 fn admit(
     accounts: &mut Accounts,
     pressure: &mut Pressure,
     account: AccountId,
     bytes: u64,
     buffers: bool,
-    room: bool,
 ) -> bool {
-    if buffers && (pressure.is_on() || !room) {
+    if buffers && pressure.is_on() {
         return false;
     }
     if accounts.charge_stream(account, bytes).is_err() {
@@ -107,9 +106,8 @@ impl Ledger {
         account: AccountId,
         bytes: u64,
         buffers: bool,
-        room: bool,
     ) -> bool {
-        if self.reserve().is_err() || !admit(accounts, pressure, account, bytes, buffers, room) {
+        if self.reserve().is_err() || !admit(accounts, pressure, account, bytes, buffers) {
             return false;
         }
         self.owed += 1;

@@ -23,84 +23,10 @@ use crate::abi::status::Status;
 use crate::sys;
 use crate::PortPacket;
 use falloc::{FSet, FVec, NoMemory, OrAbort, Reserved};
-#[allow(deprecated)]
-// (`HeapRoom` below: the probe the servers not yet on falloc still call, until their own tickets, FA6-FA13)
-use svc::Room;
 use svc::{AccountId, Accounts, ConnTable, Limits};
 
 pub use proto::frame::Frame;
 use proto::frame::FRAME_MAX;
-
-/// Fallible admission against the real heap (QDEF2, D20, INVARIANTS SV1): can the heap grow by `bytes`? The caller asks for what its
-/// admission allocates (a record and the nodes a tree insert may split, `svc::split_bytes`), and a reply that may be large is built
-/// where it is, with `try_reserve` and a `NO_MEMORY` reply, so no slack is asked beyond it. The probe allocates `bytes` as blocks of
-/// at most a page and holds them all at once, then frees them: what the admission allocates is small blocks, cut from spans of single
-/// pages, and the heap shows that it can serve that many of them without a run of pages in one piece (D20: a contiguous probe was
-/// refused after a burst, with most of the heap's pages free in fragments). A null result is no.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct HeapRoom;
-
-/// The size of the blocks the probe holds at once.
-const PROBE_PIECE: usize = PAGE_BYTES;
-const PAGE_BYTES: usize = 4096;
-/// The most blocks held at once (the rest of a larger ask is one block).
-const PROBE_PIECES: usize = 32;
-
-#[allow(deprecated)]
-impl Room for HeapRoom {
-    fn room(&mut self, bytes: usize) -> bool {
-        // (whole pages: a tail of a few hundred bytes would be a block of a class whose span may be several pages)
-        let pieces = bytes.div_ceil(PROBE_PIECE);
-        if pieces > PROBE_PIECES {
-            // a large ask: the held pieces, and the rest in one block
-            let rest = bytes - PROBE_PIECES * PROBE_PIECE;
-            return self.room_blocks(PROBE_PIECE, PROBE_PIECES) && self.room_blocks(rest, 1);
-        }
-        self.room_blocks(PROBE_PIECE, pieces)
-    }
-
-    fn room_blocks(&mut self, size: usize, count: usize) -> bool {
-        let Ok(layout) = core::alloc::Layout::from_size_align(size.max(1), 16) else {
-            return false;
-        };
-        // (more than a batch is probed in batches: each is held at once, and the batches one after another)
-        let mut left = count;
-        while left > 0 {
-            let n = left.min(PROBE_PIECES);
-            if !Self::hold_and_free(layout, n) {
-                return false;
-            }
-            left -= n;
-        }
-        true
-    }
-}
-
-impl HeapRoom {
-    /// `count` (at most [`PROBE_PIECES`]) blocks of `layout` held at once, then freed: did the heap give them all?
-    fn hold_and_free(layout: core::alloc::Layout, count: usize) -> bool {
-        use crate::heap::HEAP;
-        use core::alloc::GlobalAlloc;
-        let mut held = [core::ptr::null_mut::<u8>(); PROBE_PIECES];
-        let mut got = 0;
-        // SAFETY: the layout has a non-zero size; each block is freed with that layout, once, and none is read or written.
-        // (`black_box`: the compiler may drop an allocation that is only freed again, and then the probe would ask the heap nothing.)
-        unsafe {
-            while got < count {
-                let p = core::hint::black_box(HEAP.alloc(layout));
-                if p.is_null() {
-                    break;
-                }
-                held[got] = p;
-                got += 1;
-            }
-            for &p in &held[..got] {
-                HEAP.dealloc(p, layout);
-            }
-        }
-        got == count
-    }
-}
 
 /// One request as the runtime read it: its connection and the **reply id** the kernel gave it (CALL2, `channel_read`'s `a3`), the token a reply is made with
 /// ([`Core::reply`]). `rid` is 0 for a message that was written, not called: its client reads the reply from its queue.
@@ -441,7 +367,7 @@ impl<C> Core<C> {
     }
 
     /// `would_admit`, with the reason for a refusal: `Quota` (an account on the chain is at its connection limit) or `NoMemory` (the
-    /// server's heap cannot grow by a connection, `HeapRoom`).
+    /// server's heap has no room for a connection's rows).
     pub fn admit(&mut self, account: AccountId) -> Result<(), svc::Refuse> {
         if let Some(full) = self.accounts.full_for_conn(account) {
             self.reap_closed(full)?;

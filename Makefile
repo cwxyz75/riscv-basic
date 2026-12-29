@@ -1121,6 +1121,13 @@ os-ktest-loader-neg: os-user
 	cd kernel && cargo build --features fault-loader-irq-on --target-dir ../target/os-fault-loader
 	OS_SHARD=k OS_SMP=1 python3 scripts/os_boot_test.py --neg $(OS_LOADER_IRQ_ELF) the_frame_ledger_is_exact_while_the_boot_loader_builds_a_program
 
+# FA13 (D20): the out-of-memory test of `netd` with a heap that refuses every allocation (`fault-alloc-refuse-every`) passes; the same test against a
+# `netd` whose reservations abort on a refusal fails. Two boots of the one test, run by hand: in neither smoke nor soak (only the owner adds it to a tier).
+.PHONY: os-netd-oom-neg
+os-netd-oom-neg: os-user
+	scripts/netd_oom_boot.sh fault-alloc-refuse-every
+	scripts/neg_control.sh "netd_out_of_memory_refuses_and_lives passed against a netd that aborts on a refused reservation" scripts/netd_oom_boot.sh fault-alloc-refuse-every,fault-netd-abort-on-refusal
+
 # The exhaustion boot (T255, OD216): a machine of 128 MiB at two harts, the kernel's own tests and then the one suite test that fills the machine's
 # commit (`user_memory_is_refused_before_the_kernel_runs_dry`, shard `x`). A targeted boot, run by hand: it is in neither smoke nor soak (only
 # the owner adds it to a tier). `os-ktest-exhaust-neg` is its negative control: a kernel whose heap takes headroom and runs without a charge
@@ -1536,7 +1543,7 @@ hooks:
 epic-bisect:
 	sh scripts/epic_bisect.sh $(or $(TARGET),os-ktest-4)
 
-# FA2 (OD422, docs/reference/ALLOC-ALLOW.md): the daemons' dependency closure links no alloc, apart from the not-yet list; no third-party crate that
+# FA2 (OD422, docs/reference/ALLOC-ALLOW.md): the daemons' dependency closure links no alloc (falloc aside); no third-party crate that
 # the whitelist does not name. Manifests and Cargo.lock only: no build, no network, well under a second. The commit hook, the feature gate and CI's `alloc check` run it.
 alloc-check:
 	python3 -I scripts/alloc_check.py

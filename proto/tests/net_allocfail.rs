@@ -311,9 +311,7 @@ fn a_ledger_under_failing_allocations_matches_the_model() {
             match rng.below(6) {
                 0 => {
                     let bytes = 1 + rng.below(100);
-                    match failing(at, || {
-                        l.admit(&mut a, &mut pressure, acc, bytes, false, true)
-                    }) {
+                    match failing(at, || l.admit(&mut a, &mut pressure, acc, bytes, false)) {
                         true => owed.push((next, bytes)),
                         false => {
                             refused += 1;

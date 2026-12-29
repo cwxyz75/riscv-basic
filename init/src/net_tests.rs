@@ -2000,6 +2000,180 @@ fn pair(
     Ok((c, s, l))
 }
 
+/// FA13 (OD422, OD433): `netd` in a job with four chunks of pages beyond what it started with. The test opens streams, listeners and datagram
+/// endpoints until one is refused for memory; the stack refuses and lives: the connections it has still carry bytes, `Query` and `Info` answer,
+/// an `Accept` of a connection already queued is served or refused `NO_MEMORY` with the connection left queued; after everything opened is
+/// closed, new ones are served again. (The datagrams `##refuse-alloc` and `##allow-alloc` mean something only to the negative control's `netd`,
+/// `fault-alloc-refuse-every`, which refuses every allocation between them; this one delivers them.)
+pub fn netd_out_of_memory_refuses_and_lives() -> Outcome {
+    const ME: [u8; 4] = [10, 0, 2, 15];
+    const NO_MEMORY: NetError = NetError::Stack(proto::net::status::NO_MEMORY);
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s8: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let sj = f.jobs[1];
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        // what is there before the memory runs short: a stream, a connection queued on its listener, two datagram endpoints
+        let (mut c, mut s, l) = pair(&mut net, 7300)?;
+        // (on a listener of its own: an accept queue is served oldest first, and the loop below accepts from `l`)
+        let lq = net
+            .listen_stream(7303, 4, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let mut queued = net
+            .connect_stream(ME, 7303, 0, 0, 0, t(5000))
+            .map_err(|_| msg_at(line!()))?;
+        // and what is closed while memory is short: a stream with bytes still to go out, a listener, an endpoint
+        let (c_spare, s_spare, l_spare) = pair(&mut net, 7304)?;
+        let e_spare = net
+            .open_udp(7305, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let a = net
+            .open_udp(7301, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let b = net
+            .open_udp(7302, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let (base, _) = job_use(sj, R::Pages)?;
+        let mut limits = OPEN_LIMITS;
+        limits[2] = base + 4 * rt::heap::CHUNK_PAGES as u64;
+        ensure_eq!(
+            st(sys::job_set_limits(sj, &limits)),
+            Some(S::Ok),
+            "netsup's pages are the baseline and four chunks more"
+        );
+        // (a call after the datagram: the stack has read it when the call is answered)
+        let switch = |m: &[u8]| -> Outcome {
+            a.send_to(ME, 7302, m).map_err(|_| msg_at(line!()))?;
+            a.query(false).map_err(|_| msg_at(line!()))?;
+            Ok(())
+        };
+        switch(b"##refuse-alloc")?;
+        let mut streams = Vec::new();
+        let mut listeners = Vec::new();
+        let mut endpoints = Vec::new();
+        let mut refused = Vec::new();
+        // (clients whose other end netd dropped for memory: a refusal at the last ACK of the handshake is a dropped segment, which no status
+        // says; the client's side stands, and nothing comes to be accepted)
+        let mut unanswered = Vec::new();
+        let dropped = |cfg: &rt::net::Net| -> Result<u64, Detail> {
+            let stats = cfg.stats(t(3000)).map_err(|_| msg_at(line!()))?;
+            Ok(counter(&stats, "tcp_no_memory"))
+        };
+        let mut seen = dropped(&cfg)?;
+        for i in 0..1000u16 {
+            match net.connect_stream(ME, 7300, 0, 0, 0, t(5000)) {
+                Ok(x) => match l.accept(t(1000)) {
+                    Ok(y) => streams.push((x, y)),
+                    Err(NetError::TimedOut) => {
+                        let now = dropped(&cfg)?;
+                        ensure!(
+                            now > seen,
+                            "a connection not accepted was dropped for memory"
+                        );
+                        seen = now;
+                        unanswered.push(x);
+                    }
+                    Err(e) => refused.push(e),
+                },
+                Err(e) => refused.push(e),
+            }
+            match net.listen_stream(8000 + i, 1, 0, t(3000)) {
+                Ok(x) => listeners.push(x),
+                Err(e) => refused.push(e),
+            }
+            match net.open_udp(0, 0, t(3000)) {
+                Ok(x) => endpoints.push(x),
+                Err(e) => refused.push(e),
+            }
+            if !refused.is_empty() {
+                break;
+            }
+        }
+        ensure!(!refused.is_empty(), "netd never ran out of memory");
+        for e in &refused {
+            ensure_eq!(*e, NO_MEMORY, "a refusal for memory");
+        }
+        // closes while memory is short: the stream drains, the listener and the endpoint go
+        let _ = c_spare.try_write(&[0xa5u8; 4096]);
+        drop(c_spare);
+        drop(s_spare);
+        drop(l_spare);
+        drop(e_spare);
+        // it lives: what it has still works
+        let carries = |c: &mut rt::net::Stream, s: &mut rt::net::Stream| -> Outcome {
+            let mut got = [0u8; 3000];
+            let sent = [0x5au8; 3000];
+            c.write_all(&sent, t(5000)).map_err(|_| msg_at(line!()))?;
+            read_exact(s, &mut got, t(5000)).map_err(|_| msg_at(line!()))?;
+            ensure!(got == sent, "the bytes sent are the bytes read");
+            Ok(())
+        };
+        carries(&mut c, &mut s)?;
+        a.send_to(ME, 7302, b"still").map_err(|_| msg_at(line!()))?;
+        let until = t(5000);
+        loop {
+            let d = b.recv(until).map_err(|_| msg_at(line!()))?;
+            if d.payload[..] == b"still"[..] {
+                break;
+            }
+        }
+        a.query(false).map_err(|_| msg_at(line!()))?;
+        c.query(false).map_err(|_| msg_at(line!()))?;
+        ensure!(net.info(t(3000)).is_ok(), "Info answers");
+        // the queued connection: served, or refused for memory and still queued
+        let early = match lq.accept(t(5000)) {
+            Ok(x) => Some(x),
+            Err(e) => {
+                ensure_eq!(e, NO_MEMORY, "an Accept refused for memory");
+                None
+            }
+        };
+        // everything comes back
+        drop(streams);
+        drop(unanswered);
+        drop(listeners);
+        drop(endpoints);
+        switch(b"##allow-alloc")?;
+        let until = t(8000);
+        let served = loop {
+            match early.is_some() {
+                true => break None,
+                false => match lq.accept(t(2000)) {
+                    Ok(x) => break Some(x),
+                    Err(e) => ensure!(sys::clock_get() < until, "the queued connection: {e:?}"),
+                },
+            }
+            nap(20)?;
+        };
+        let Some(mut q) = early.or(served) else {
+            return Err(msg_at(line!()));
+        };
+        carries(&mut queued, &mut q)?;
+        let (mut c2, mut s2, _l2) = loop {
+            match pair(&mut net, 7400) {
+                Ok(p) => break p,
+                Err(_) => ensure!(sys::clock_get() < until, "a new connection is served"),
+            }
+            nap(20)?;
+        };
+        carries(&mut c2, &mut s2)?;
+        ensure!(net.open_udp(0, 0, t(3000)).is_ok(), "and a new endpoint");
+        let (kids, down, _) = sup_status(&f).ok_or_else(|| msg_at(line!()))?;
+        ensure!(
+            !down && kids.iter().all(|k| k.1 == 0),
+            "nothing was restarted"
+        );
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
 /// Streams over loopback: echo in lockstep, a megabyte one way with both ends pumped from this thread, half-close, abort,
 /// refusal, the end-of-file rule, bad handles, and the quotas.
 pub fn net_streams_over_loopback() -> Outcome {

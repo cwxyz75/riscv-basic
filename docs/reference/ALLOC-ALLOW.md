@@ -3,7 +3,7 @@
 **Reference document, changed in place with the code.** The owner's rule (OD422, `work/FA0.md`) is that **a daemon refuses with NO_MEMORY and keeps running**.
 Rust's ordinary collections (`Vec::push`, `String`, `format!`, `Box::new`, `BTreeMap::insert`, `collect`) cannot report a refused allocation, so the rule is
 kept by structure: **only the `falloc` crate declares `extern crate alloc`**, and a daemon or a daemon's library that uses `falloc`'s types has no `Vec` or
-`format!` in scope to misuse. `scripts/alloc_check.py` reads this file; nothing else here is parsed except the three sections below, by their headings.
+`format!` in scope to misuse. `scripts/alloc_check.py` reads this file; nothing else here is parsed except the two sections below, by their headings.
 
 ## What is checked
 
@@ -13,10 +13,10 @@ kept by structure: **only the `falloc` crate declares `extern crate alloc`**, an
 
 - **a workspace crate in the closure links alloc**: any file of its `src/` contains `extern crate alloc`, `#[macro_use] extern crate alloc`, `::alloc::` or
   `alloc::` as the first segment of a path (comments and string literals are not read; `core::alloc::Layout` and `falloc::` are not matches), and the crate
-  is neither `falloc` nor on the not-yet list;
-- **a daemon links alloc** (its file in `daemons/src/bin/`, or a module it includes with `#[path]`), and is not on the not-yet list;
-- **a not-yet row is stale**: the crate (or daemon) no longer links alloc, or the crate left the closure. The row comes off in the change that made it so, so
-  the list only shrinks (the lock census's rule for a count that went down). A crate that is not in the closure is not on the list, whatever it links;
+  is not `falloc`;
+- **a daemon links alloc** (its file in `daemons/src/bin/`, or a module it includes with `#[path]`);
+- **a whitelist line does not say "no alloc"**, or a third-party crate's source (in cargo's registry checkout, when it is there) declares `extern crate
+  alloc` under no `cfg` that the features the closure enables turn off (with no source, the report says which crates were not verified);
 - **a third-party crate is in the closure and not whitelisted**, or is at another version than its whitelist line says (a version bump is read, then written);
 - **a daemon or an alloc-free crate calls `into_box`, `from_box` or `try_to_vec`** (see "The calls that hand out `alloc` types");
 - **a daemon's `or_abort` count differs from its row of the table** below (it is printed for each daemon; a rise needs the table raised in the same change, so each
@@ -24,18 +24,18 @@ kept by structure: **only the `falloc` crate declares `extern crate alloc`**, an
 
 It runs in the commit hook (`scripts/hooks/pre-commit`, beside format, the docs check and clippy), in the feature gate (`make feature`: the `alloc-check` target, which CI runs as a step of its `docs` job, so that it never skips) and
 by hand (`python3 scripts/alloc_check.py [--report]`; `--self-test` plants each fault in a temporary tree and checks that each one fails, and runs in `make docs-check`).
-The list goes to `main` with `falloc-core` and the `falloc` epic (FA13) empties it; the check then passes strictly. A row names the ticket that converts it, which must be a work item. A path dependency that is not a workspace member, or a target table that names loom or shuttle in a form other than `cfg(loom)`, `cfg(shuttle)` or `cfg(any(...))` of them, is refused. Every file under `daemons/src` must be a daemon or be included by one with `#[path]`; the package has no lib target. `daemons/rust-toolchain.toml` must equal `init/`'s.
+There is no list of crates still to convert: FA13 emptied it and removed it, so any crate that links alloc in the closure fails. A path dependency that is not a workspace member, or a target table that names loom or shuttle in a form other than `cfg(loom)`, `cfg(shuttle)` or `cfg(any(...))` of them, is refused. Every file under `daemons/src` must be a daemon or be included by one with `#[path]`; the package has no lib target. `daemons/rust-toolchain.toml` must equal `init/`'s.
 
 ## The calls that hand out `alloc` types
 
 `falloc` itself links alloc, and a few of its calls return a type of the `alloc` crate: `ChunkVec::try_to_vec` (a `Vec`), `FBox::into_box` and `FBox::from_box` (a
 `Box<[T; 1]>`; the kernel's swap store keeps one by its pointer). Naming the returned value needs no `alloc` import, so the import check cannot see a use. A daemon (and a
-crate in the closure that is not on the not-yet list) may not call them: a `Vec` or a `Box` that came out of them is a value whose growth, clone or drop-and-rebuild
+crate in the closure) may not call them: a `Vec` or a `Box` that came out of them is a value whose growth, clone or drop-and-rebuild
 allocates infallibly later. The check finds the three names as words in a file. A conversion that truly needs one (none does today) gets a line here and an exemption in the script.
 
 ## The third-party whitelist
 
-One line per crate: name, version (the line is stale when `Cargo.lock` moves), and why a daemon may link it: "no alloc", or what it allocates and why that is acceptable.
+One line per crate: name, version (the line is stale when `Cargo.lock` moves), and why a daemon may link it. Every crate here is alloc-free: its line says "no alloc", and the check verifies it from the source.
 A crate a workspace manifest in the closure asks for directly carries `[direct: default-features=on|off features=a,b|none]`, the request its reason was written for (a manifest that asks for more fails the check). `Cargo.lock` lists a crate's dependencies for every target, so a crate that only another target needs (here `libc`, through `cpufeatures`) is listed too.
 
 - `pbkdf2 0.12.2` — [direct: default-features=off features=hmac] no alloc: PBKDF2-HMAC writes into the caller's slice (`auth::romix`, FA8)
@@ -52,17 +52,8 @@ A crate a workspace manifest in the closure asks for directly carries `[direct: 
 - `subtle 2.6.1` — no alloc; under the hashes
 - `cfg-if 1.0.5` — no alloc (a macro); under the hashes
 - `cpufeatures 0.2.17` — no alloc; under the hashes. It reads CPU features on x86 and AArch64 only: nothing on the RISC-V user target
-- `libc 0.2.191` — not linked on the user target: `cpufeatures` asks for it on other targets, and `Cargo.lock` lists it
-- `version_check 0.9.5` — a build script's crate of `generic-array` and `typenum`: nothing of it is in a program
-
-## Not yet converted
-
-A crate or a daemon that links alloc today, with the ticket that converts it. The list is the state of the tree when FA2 merged (after FA1 and FA3: `kcore` is not here
-because it left the closure, FA3; `kshared` is alloc-free). A row comes off in the change that converts its crate.
-
-- daemon `netd` — FA13
-- daemon `netdrv` — FA13
-- daemon `dhcpc` — FA13
+- `libc 0.2.191` — no alloc: not linked on the user target, `cpufeatures` asks for it on other targets, and `Cargo.lock` lists it
+- `version_check 0.9.5` — no alloc in any program: a build script's crate of `generic-array` and `typenum`: nothing of it is in a program
 
 ## or_abort sites
 
@@ -83,8 +74,8 @@ the word `or_abort` in its files (comments and strings left out). A daemon's cou
 | launcher | 0 |
 | memd | 0 |
 | memfsd | 4 |
-| netd | 0 |
-| netdrv | 0 |
+| netd | 5 |
+| netdrv | 2 |
 | netsup | 6 |
 | procd | 1 |
 | registryd | 2 |
@@ -92,6 +83,8 @@ the word `or_abort` in its files (comments and strings left out). A daemon's cou
 | sessiond | 6 |
 | unixd | 0 |
 | volmgr | 16 |
+
+The network daemons' sites (FA13): `netd` (5): the buffers built at start-up (the piece buffer, the reply buffer, the datagram buffer, the ARP rows), and the one site of the negative control `fault-netd-abort-on-refusal`, which no shipped build compiles (`reservation`). `netdrv` (2): the free descriptors and the queues of slots that wait, made once at start-up.
 
 `rngd` (1): the buffer a read's reply is built in, made before the name is published.
 

@@ -6,6 +6,8 @@
 
 extern crate alloc;
 
+use falloc::{FMap, FSet, NoMemory};
+
 use alloc::vec::Vec;
 
 pub const MAX_HEAD: usize = 4096;
@@ -351,9 +353,9 @@ pub fn parse_response_head(buf: &[u8]) -> Result<ResponseHead, ResponseError> {
 #[derive(Default)]
 pub struct Deadlines {
     /// `(deadline, key)`, earliest first.
-    due: alloc::collections::BTreeSet<(u64, u64)>,
+    due: FSet<(u64, u64)>,
     /// Each key's current deadline (its row in `due`).
-    by_key: alloc::collections::BTreeMap<u64, u64>,
+    by_key: FMap<u64, u64>,
     ops: u64,
 }
 
@@ -362,15 +364,18 @@ impl Deadlines {
         Deadlines::default()
     }
 
-    /// Give `key` this deadline, replacing the one it had.
-    pub fn set(&mut self, key: u64, deadline: u64) {
+    /// Give `key` this deadline, replacing the one it had. `NoMemory` changes nothing.
+    pub fn set(&mut self, key: u64, deadline: u64) -> Result<(), NoMemory> {
+        self.by_key.reserve(1)?;
+        self.due.reserve(1)?;
         self.ops += 1;
-        if let Some(old) = self.by_key.insert(key, deadline) {
+        if let Some(old) = self.by_key.insert_reserved(key, deadline)? {
             self.ops += 1;
             self.due.remove(&(old, key));
         }
         self.ops += 1;
-        self.due.insert((deadline, key));
+        self.due.insert_reserved((deadline, key))?;
+        Ok(())
     }
 
     /// `key` has no deadline any more (a connection that ended).
@@ -384,23 +389,22 @@ impl Deadlines {
 
     /// The earliest deadline, if any key has one.
     pub fn next(&self) -> Option<u64> {
-        self.due.first().map(|&(d, _)| d)
+        self.due.iter().next().map(|&(d, _)| d)
     }
 
-    /// The keys whose deadline is `now` or earlier, earliest first. Each leaves the index (its owner sets a new deadline if it has one).
-    pub fn pop_due(&mut self, now: u64) -> Vec<u64> {
-        let mut out = Vec::new();
-        // (one look at the front to see whether anything is due; each key then costs its removal from the set and from the index, and the
-        // look at the next front, which is the same descent as that removal's, is not counted again)
-        self.ops += 1;
-        while self.due.first().is_some_and(|&(d, _)| d <= now) {
-            self.ops += 2;
-            if let Some((_, key)) = self.due.pop_first() {
-                self.by_key.remove(&key);
-                out.push(key);
-            }
-        }
-        out
+    /// The earliest key whose deadline is `now` or earlier: it leaves the index (its owner sets a new deadline if it has one). `None`: nothing
+    /// is due. A caller takes them one at a time until then.
+    pub fn pop_due(&mut self, now: u64) -> Option<u64> {
+        let first = self.due.iter().next().copied().filter(|&(d, _)| d <= now);
+        let Some((d, key)) = first else {
+            // (the look at the front that says nothing is due)
+            self.ops += 1;
+            return None;
+        };
+        self.ops += 2;
+        self.due.remove(&(d, key));
+        self.by_key.remove(&key);
+        Some(key)
     }
 
     pub fn len(&self) -> usize {
@@ -424,8 +428,8 @@ impl Deadlines {
     }
 
     #[doc(hidden)]
-    pub fn rows(&self) -> &alloc::collections::BTreeSet<(u64, u64)> {
-        &self.due
+    pub fn rows(&self) -> alloc::collections::BTreeSet<(u64, u64)> {
+        self.due.iter().copied().collect()
     }
 }
 
