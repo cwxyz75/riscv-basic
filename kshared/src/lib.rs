@@ -6,6 +6,7 @@
 //! * [`usync`]: the protocols of `rt::sync`'s mutex, condition variable and semaphore and the C library's read-write lock, over a futex;
 //! * [`ring`]: the user-space ring (SIO1) over shared memory;
 //! * [`elf`] and [`perms`]: the static ELF64 parser (headers, program headers, relocations, the ABI note) over a [`elf::Source`];
+//! * [`tls`]: the layout of ELF thread-local storage and of a thread's control block with it (DL5);
 //! * [`fdt`]: the device-tree reader: scans that borrow the blob, and [`fdt::Fdt`], a cursor over its nodes that allocates nothing;
 //! * [`iommutree`]: the platform IOMMU and the PCI hosts as the tree describes them.
 //!
@@ -37,4 +38,5 @@ pub mod iommutree;
 pub mod perms;
 pub mod ring;
 pub mod sync;
+pub mod tls;
 pub mod usync;

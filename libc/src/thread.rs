@@ -1,19 +1,18 @@
 //! Threads (S7c-3b, S7-SPEC section 5): `pthread` on the kernel's futexes and `thread_spawn` (task 9: the kernel provisions and frees the stack),
-//! per-thread `errno` and keys through a thread control block (TCB) that `tp` points to, and the
-//! big main stack.
+//! per-thread `errno` and keys through the thread control block (TCB, [`rt::tls::Tcb`]) that lies below `tp`
+//! (DL5), and the big main stack.
 //!
 //! The kernel saves and restores a user thread's `tp` across traps and starts a spawned thread with the
-//! `tp` it was given (the thread's TCB); `run_main` sets the main thread's, so library calls from a thread this
-//! library did not create fall back to process-wide state (a single static `errno`).
+//! `tp` it was given (its static TLS, past its TCB); library calls from a thread with no block fall back to
+//! process-wide state (a single static `errno`).
 
 use crate::errno::ERANGE;
-use alloc::boxed::Box;
-use core::arch::asm;
 use core::ffi::{c_char, c_int, c_long, c_void};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use rt::abi::signals;
 use rt::abi::status::Status;
 use rt::sync::Mutex;
+use rt::tls::{Tcb, KEYS};
 
 pub const EAGAIN: c_int = 11;
 pub const ENOMEM: c_int = 12;
@@ -23,8 +22,6 @@ pub const EDEADLK: c_int = 35;
 pub const EPERM: c_int = 1;
 pub const ETIMEDOUT: c_int = 110;
 
-/// Thread-specific values kept inline in the TCB (the hot path); keys past these are in `Tcb::more`. Not a limit.
-const KEYS: usize = 32;
 /// The default thread stack: 256 KiB (the kernel maps it in the stack arena, committed lazily, with a guard below).
 const STACK_BYTES: u64 = 256 * 1024;
 /// Threads this library made that have not ended (the main thread is not counted): a `fork` is refused while there is one.
@@ -50,34 +47,6 @@ pub fn single_threaded() -> bool {
 const EXITED: u32 = 1;
 const DETACHED: u32 = 2;
 
-#[repr(C)]
-pub struct Tcb {
-    /// First, so that `rt::start_arg` finds the thread's start argument through `tp` as it does for a thread that entered at `rt_start` (T244).
-    block: rt::ThreadBlock,
-    /// The kernel's id of the thread, once asked for (0: not yet; `my_tid`).
-    tid: AtomicU64,
-    me: *mut Tcb,
-    errno: c_int,
-    state: AtomicU32,
-    retval: *mut c_void,
-    /// The thread object's handle (0 for a detached thread): stored by the creator before the thread is resumed, so it is there from the
-    /// thread's first instruction.
-    handle: AtomicU64,
-    /// The handle `fork` waits on (and closes) once this thread has ended (see `EXITING`): a duplicate of `handle` for a joinable thread,
-    /// the thread's only handle for a detached one. 0 for the main thread.
-    fork_handle: u64,
-    start: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
-    arg: *mut c_void,
-    keys: [*mut c_void; KEYS],
-    /// The values of keys `KEYS..`, grown by `pthread_setspecific` (empty until the first such key is set); freed with the TCB.
-    more: alloc::vec::Vec<*mut c_void>,
-    main: bool,
-    /// The thread's `poll` set (`poll.rs`; 0: none yet).
-    poll: usize,
-    /// The thread's sleep port for a wait that is not a `poll` (`poll::NameWait`; 0: none yet): its own, so that the registrations of `poll` and the slots of a wait never share a port.
-    sleep: usize,
-}
-
 /// Who owns a lock: the thread's TCB address, or 1 for a thread without one (never 0, which means
 /// "unowned").
 pub(crate) fn owner_id() -> usize {
@@ -91,26 +60,18 @@ pub(crate) fn owner_id() -> usize {
 pub(crate) fn poll_slot() -> Option<*mut usize> {
     let t = tcb();
     // SAFETY: the thread's own block, which lives until the thread's end; only the field's address is taken.
-    (!t.is_null()).then(|| unsafe { core::ptr::addr_of_mut!((*t).poll) })
+    (!t.is_null()).then(|| unsafe { core::ptr::addr_of_mut!((*t).posix.poll) })
 }
 
 /// The calling thread's word for its sleep port (`poll.rs`); `None` for a thread with no control block.
 pub(crate) fn sleep_slot() -> Option<*mut usize> {
     let t = tcb();
     // SAFETY: the thread's own block, which lives until the thread's end; only the field's address is taken.
-    (!t.is_null()).then(|| unsafe { core::ptr::addr_of_mut!((*t).sleep) })
+    (!t.is_null()).then(|| unsafe { core::ptr::addr_of_mut!((*t).posix.sleep) })
 }
 
 fn tcb() -> *mut Tcb {
-    let p: usize;
-    // SAFETY: reads the thread pointer register.
-    unsafe { asm!("mv {}, tp", out(reg) p, options(nomem, nostack)) };
-    p as *mut Tcb
-}
-
-fn set_tcb(p: *mut Tcb) {
-    // SAFETY: writes the thread pointer register; nothing in Rust code here uses `tp`.
-    unsafe { asm!("mv tp, {}", in(reg) p as usize, options(nomem, nostack)) };
+    rt::tls::current().map_or(core::ptr::null_mut(), core::ptr::NonNull::as_ptr)
 }
 
 /// The fallback for a thread without a TCB: one racy int for the whole process.
@@ -123,41 +84,20 @@ pub fn errno_ptr() -> *mut c_int {
         core::ptr::addr_of_mut!(FALLBACK_ERRNO)
     } else {
         // SAFETY: a TCB made by this library lives until its thread is joined.
-        unsafe { core::ptr::addr_of_mut!((*t).errno) }
+        unsafe { core::ptr::addr_of_mut!((*t).posix.errno) }
     }
 }
 
-fn new_tcb(main: bool, handle: u64) -> *mut Tcb {
-    Box::into_raw(Box::new(Tcb {
-        block: rt::ThreadBlock::new(0),
-        tid: AtomicU64::new(0),
-        me: core::ptr::null_mut(),
-        errno: 0,
-        state: AtomicU32::new(0),
-        retval: core::ptr::null_mut(),
-        handle: AtomicU64::new(handle),
-        fork_handle: 0,
-        start: None,
-        arg: core::ptr::null_mut(),
-        keys: [core::ptr::null_mut(); KEYS],
-        more: alloc::vec::Vec::new(),
-        main,
-        poll: 0,
-        sleep: 0,
-    }))
-}
-
-/// Give the calling (main) thread its TCB.
+/// The calling (main) thread's block is the one the runtime's entry made (a creator that gave the thread its own `tp` left none: it gets one here).
 pub fn init_main_thread() {
-    let t = new_tcb(true, 0);
-    // SAFETY: fresh allocation. (The thread's start argument moves into its control block: `tp` is about to point to this one.)
-    unsafe {
-        (*t).me = t;
-        (*t).block.start_arg = rt::start_arg();
+    let mut t = tcb();
+    if t.is_null() {
+        // (start-up: without a block there is no `errno` and no `pthread_self`)
+        t = rt::tls::new_thread().expect("a block for the main thread");
+        rt::tls::set_current(core::ptr::NonNull::new(t));
     }
-    // (the entry's block is left behind: what it cached goes back)
-    rt::heap::retire_thread();
-    set_tcb(t);
+    // SAFETY: the calling thread's own block.
+    unsafe { (*t).posix.main = true };
 }
 
 // ---- thread creation ----
@@ -172,11 +112,12 @@ pub type PthreadT = usize;
 
 extern "C" fn thread_main(tcb_addr: usize, tid: usize) -> ! {
     let t = tcb_addr as *mut Tcb;
-    // SAFETY: `t` was filled by `pthread_create` before the thread started. (A new thread's `a1` is its kernel thread id.)
-    unsafe { (*t).tid.store(tid as u64, Ordering::Relaxed) };
-    set_tcb(t); // (the kernel already set `tp` from the spawn record; this is the same value)
-                // SAFETY: `t` was filled by `pthread_create` before the thread started.
-    let ret = unsafe { ((*t).start.expect("a thread has an entry"))((*t).arg) };
+    // SAFETY: `t` was filled by `pthread_create` before the thread started, and the kernel set `tp` past it from the spawn record. (A new thread's `a1` is
+    // its kernel thread id.)
+    let ret = unsafe {
+        (*t).posix.tid.store(tid as u64, Ordering::Relaxed);
+        ((*t).posix.start.expect("a thread has an entry"))((*t).posix.arg)
+    };
     // SAFETY: as above.
     unsafe { exit_thread(t, ret) }
 }
@@ -185,16 +126,18 @@ extern "C" fn thread_main(tcb_addr: usize, tid: usize) -> ! {
 /// already detached) or `pthread_detach` (if the thread had already exited). The kernel frees the stack.
 unsafe fn exit_thread(t: *mut Tcb, ret: *mut c_void) -> ! {
     crate::poll::retire_thread();
-    // The thread's cached blocks go back (LSC1), and `tp` lets go of the block before anyone else may free it (a detacher or a joiner, once EXITED is set).
+    // The thread leaves the list and gives back its slots of added modules (DL5), its cached blocks go back (LSC1), and `tp` lets go of the block before
+    // anyone else may free it (a detacher or a joiner, once EXITED is set).
+    rt::tls::detach_thread(t);
     rt::heap::retire_thread();
-    set_tcb(core::ptr::null_mut());
-    (*t).retval = ret;
-    let word = (*t).state.as_ptr();
-    let fork_handle = (*t).fork_handle;
-    let old = (*t).state.fetch_or(EXITED, Ordering::SeqCst);
+    rt::tls::set_current(None);
+    (*t).posix.retval = ret;
+    let word = (*t).posix.state.as_ptr();
+    let fork_handle = (*t).posix.fork_handle;
+    let old = (*t).posix.state.fetch_or(EXITED, Ordering::SeqCst);
     rt::sys::futex_wake(word, u32::MAX);
     if old & DETACHED != 0 {
-        drop(Box::from_raw(t));
+        rt::tls::free_thread(t);
     }
     // (counted until the last thing this thread does with the heap: `fork` is refused while it counts. The kernel's end of the thread, which frees its
     // stack, is the next instruction after that, so the thread's handle goes on `EXITING` first, and `fork` waits for its end there: no look again)
@@ -261,12 +204,15 @@ pub unsafe extern "C" fn pthread_create(
         return EINVAL;
     }
     let size = size.max(16 * 1024).next_multiple_of(4096);
-    let t = new_tcb(false, 0);
-    (*t).me = t;
-    (*t).start = Some(start);
-    (*t).arg = arg;
+    // the thread's one allocation: its TCB, its static TLS and every module's loaded now (DL5); refused, the creation is EAGAIN
+    let Ok(t) = rt::tls::new_thread() else {
+        *out = 0;
+        return EAGAIN;
+    };
+    (*t).posix.start = Some(start);
+    (*t).posix.arg = arg;
     if detached {
-        (*t).state.store(DETACHED, Ordering::SeqCst);
+        (*t).posix.state.store(DETACHED, Ordering::SeqCst);
     }
     // the creator's `pthread_t` is stored before the thread can run (a thread may read it at once)
     *out = t as PthreadT;
@@ -277,7 +223,7 @@ pub unsafe extern "C" fn pthread_create(
     let rec = rt::SpawnArgs {
         entry: thread_main as *const () as usize as u64,
         arg: t as u64,
-        tp: t as u64,
+        tp: rt::tls::tp_of(t) as u64,
         stack_bytes: size,
         flags: rt::abi::spawn::SUSPENDED,
         ..Default::default()
@@ -289,7 +235,7 @@ pub unsafe extern "C" fn pthread_create(
             .is_err()
         {
             drop(l);
-            drop(Box::from_raw(t));
+            rt::tls::free_thread(t);
             *out = 0;
             return EAGAIN;
         }
@@ -300,31 +246,31 @@ pub unsafe extern "C" fn pthread_create(
     rt::sys::handle_close(me);
     if r.status != 0 {
         OTHER_THREADS.fetch_sub(1, Ordering::SeqCst);
-        drop(Box::from_raw(t));
+        rt::tls::free_thread(t);
         *out = 0;
         return EAGAIN;
     }
     let handle = r.a1 as u64;
     if detached {
-        (*t).fork_handle = handle;
+        (*t).posix.fork_handle = handle;
     } else {
         let dup = rt::sys::handle_duplicate(handle, rt::abi::rights::Rights::SAME.0);
         if dup.status != 0 {
             // (the thread exists, suspended, and has to end: it is given an entry that returns, and is left detached to free its own record)
-            (*t).start = Some(abandoned);
-            (*t).state.store(DETACHED, Ordering::SeqCst);
-            (*t).fork_handle = handle;
+            (*t).posix.start = Some(abandoned);
+            (*t).posix.state.store(DETACHED, Ordering::SeqCst);
+            (*t).posix.fork_handle = handle;
             *out = 0;
             if rt::sys::thread_resume(handle).status != 0 {
                 // (it ended without running a line: its process is being killed; nothing else holds `t`)
                 OTHER_THREADS.fetch_sub(1, Ordering::SeqCst);
                 rt::sys::handle_close(handle);
-                drop(Box::from_raw(t));
+                rt::tls::free_thread(t);
             }
             return EAGAIN;
         }
-        (*t).fork_handle = dup.a1 as u64;
-        (*t).handle.store(handle, Ordering::SeqCst);
+        (*t).posix.fork_handle = dup.a1 as u64;
+        (*t).posix.handle.store(handle, Ordering::SeqCst);
     }
     let resumed = rt::sys::thread_resume(handle).status;
     if resumed == rt::abi::status::Status::BadState as i32 {
@@ -332,9 +278,9 @@ pub unsafe extern "C" fn pthread_create(
         OTHER_THREADS.fetch_sub(1, Ordering::SeqCst);
         rt::sys::handle_close(handle);
         if !detached {
-            rt::sys::handle_close((*t).fork_handle);
+            rt::sys::handle_close((*t).posix.fork_handle);
         }
-        drop(Box::from_raw(t));
+        rt::tls::free_thread(t);
         *out = 0;
         return EAGAIN;
     }
@@ -350,7 +296,7 @@ pub unsafe extern "C" fn pthread_create(
 /// The thread object's handle: in the TCB before the thread first runs (`pthread_create` resumes it only then), so whoever holds a joinable
 /// thread's `pthread_t` finds it there.
 unsafe fn handle_of(t: *mut Tcb) -> u64 {
-    let h = (*t).handle.load(Ordering::SeqCst);
+    let h = (*t).posix.handle.load(Ordering::SeqCst);
     // (a joinable thread without its handle is the hand-off broken: a thread ran before its creator stored it, T83 (7); the C transcript's
     // self-detaching threads end the program here if that ever comes back)
     assert!(h != 0, "a joinable thread has no handle in its TCB");
@@ -364,7 +310,7 @@ pub unsafe extern "C" fn pthread_join(th: PthreadT, retval: *mut *mut c_void) ->
         return EDEADLK;
     }
     loop {
-        let s = (*t).state.load(Ordering::SeqCst);
+        let s = (*t).posix.state.load(Ordering::SeqCst);
         if s & DETACHED != 0 {
             return EINVAL;
         }
@@ -372,7 +318,7 @@ pub unsafe extern "C" fn pthread_join(th: PthreadT, retval: *mut *mut c_void) ->
             break;
         }
         // (`pthread_join` has no ENOMEM in POSIX either: a refused wait ends the process naming the status, as `pthread_once`'s)
-        expect_wait(rt::sys::futex_wait((*t).state.as_ptr(), s, u64::MAX));
+        expect_wait(rt::sys::futex_wait((*t).posix.state.as_ptr(), s, u64::MAX));
     }
     // it announced its exit; wait until the thread object is really finished (its stack is freed by the kernel then)
     let handle = handle_of(t);
@@ -383,10 +329,10 @@ pub unsafe extern "C" fn pthread_join(th: PthreadT, retval: *mut *mut c_void) ->
         }
     }
     if !retval.is_null() {
-        *retval = (*t).retval;
+        *retval = (*t).posix.retval;
     }
     rt::sys::handle_close(handle);
-    drop(Box::from_raw(t));
+    rt::tls::free_thread(t);
     0
 }
 
@@ -394,16 +340,16 @@ pub unsafe extern "C" fn pthread_join(th: PthreadT, retval: *mut *mut c_void) ->
 pub unsafe extern "C" fn pthread_detach(th: PthreadT) -> c_int {
     let t = th as *mut Tcb;
     // (the thread's stack is the kernel's to free; its TCB is freed by whoever comes second: see `exit_thread`)
-    let old = (*t).state.fetch_or(DETACHED, Ordering::SeqCst);
+    let old = (*t).posix.state.fetch_or(DETACHED, Ordering::SeqCst);
     if old & DETACHED != 0 {
         return EINVAL; // already detached (a second detach, or a thread made detached): nothing to do
     }
-    if (*t).main {
+    if (*t).posix.main {
         return 0; // (the main thread has no handle, and its TCB lives as long as the process)
     }
     rt::sys::handle_close(handle_of(t));
     if old & EXITED != 0 {
-        drop(Box::from_raw(t));
+        rt::tls::free_thread(t);
     }
     0
 }
@@ -411,7 +357,7 @@ pub unsafe extern "C" fn pthread_detach(th: PthreadT) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn pthread_exit(ret: *mut c_void) -> ! {
     let t = tcb();
-    if t.is_null() || (*t).main {
+    if t.is_null() || (*t).posix.main {
         crate::stdlib::exit(0); // the last thread out ends the process
     }
     exit_thread(t, ret)
@@ -431,10 +377,10 @@ unsafe fn name_handle(t: *mut Tcb) -> Option<u64> {
     if t == tcb() {
         return Some(0);
     }
-    if (*t).main || (*t).state.load(Ordering::SeqCst) & DETACHED != 0 {
+    if (*t).posix.main || (*t).posix.state.load(Ordering::SeqCst) & DETACHED != 0 {
         return None;
     }
-    match (*t).handle.load(Ordering::SeqCst) {
+    match (*t).posix.handle.load(Ordering::SeqCst) {
         0 => None,
         h => Some(h),
     }
@@ -677,7 +623,7 @@ pub fn my_tid() -> u64 {
     let t = tcb();
     if !t.is_null() {
         // SAFETY: a TCB made by this library lives until its thread is joined.
-        let v = unsafe { (*t).tid.load(Ordering::Relaxed) };
+        let v = unsafe { (*t).posix.tid.load(Ordering::Relaxed) };
         if v != 0 {
             return v;
         }
@@ -685,7 +631,7 @@ pub fn my_tid() -> u64 {
     let id = rt::sys::thread_record(0).map_or(0, |r| r.tid);
     if !t.is_null() && id != 0 {
         // SAFETY: as above.
-        unsafe { (*t).tid.store(id, Ordering::Relaxed) };
+        unsafe { (*t).posix.tid.store(id, Ordering::Relaxed) };
     }
     id
 }
@@ -695,7 +641,7 @@ pub fn forget_tid() {
     let t = tcb();
     if !t.is_null() {
         // SAFETY: a TCB made by this library lives until its thread is joined.
-        unsafe { (*t).tid.store(0, Ordering::Relaxed) };
+        unsafe { (*t).posix.tid.store(0, Ordering::Relaxed) };
     }
 }
 
@@ -1408,9 +1354,9 @@ pub unsafe extern "C" fn pthread_key_create(key: *mut u32, _destructor: *const c
     if !t.is_null() {
         let i = i as usize;
         if i < KEYS {
-            (*t).keys[i] = core::ptr::null_mut();
+            (*t).posix.keys[i] = core::ptr::null_mut();
         } else {
-            let more = &mut *core::ptr::addr_of_mut!((*t).more);
+            let more = &mut *core::ptr::addr_of_mut!((*t).posix.more);
             if let Some(v) = more.get_mut(i - KEYS) {
                 *v = core::ptr::null_mut();
             }
@@ -1436,20 +1382,17 @@ pub unsafe extern "C" fn pthread_setspecific(key: u32, value: *const c_void) -> 
     }
     let i = key as usize;
     if i < KEYS {
-        (*t).keys[i] = value as *mut c_void;
+        (*t).posix.keys[i] = value as *mut c_void;
         return 0;
     }
     // (a key never made is refused before anything grows)
     if key >= KEYS_MADE.load(Ordering::Acquire) {
         return EINVAL;
     }
-    let more = &mut *core::ptr::addr_of_mut!((*t).more);
+    let more = &mut *core::ptr::addr_of_mut!((*t).posix.more);
     let at = i - KEYS;
-    if more.len() <= at {
-        if more.try_reserve(at + 1 - more.len()).is_err() {
-            return ENOMEM;
-        }
-        more.resize(at + 1, core::ptr::null_mut());
+    if more.len() <= at && more.try_resize(at + 1, core::ptr::null_mut()).is_err() {
+        return ENOMEM;
     }
     more[at] = value as *mut c_void;
     0
@@ -1463,9 +1406,9 @@ pub unsafe extern "C" fn pthread_getspecific(key: u32) -> *mut c_void {
     }
     let i = key as usize;
     if i < KEYS {
-        return (*t).keys[i];
+        return (*t).posix.keys[i];
     }
-    let more = &*core::ptr::addr_of!((*t).more);
+    let more = &*core::ptr::addr_of!((*t).posix.more);
     more.get(i - KEYS).copied().unwrap_or(core::ptr::null_mut())
 }
 
