@@ -5,12 +5,8 @@
 //! messages with transaction ids; an **endpoint channel** carries the datagram messages. Authority is which name a program's
 //! view contains, not an identity: the class of a connection decides which operations and flags it may use.
 
-// (`alloc` is named in this module only: FA10 and FA8 convert it, and the crate root no longer declares it)
-extern crate alloc;
-
-use crate::{rd_u16, rd_u32};
-use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::vec::Vec;
+use crate::{new_buf, rd_u16, rd_u32, Enc};
+use falloc::{FMap, FSet, FVec, NoMemory, Reserved};
 
 /// The three classes of authority (NET-SPEC 4.4), one registry name each.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -190,18 +186,18 @@ pub const fn round_charge(bytes: usize) -> usize {
     bytes.div_ceil(CHARGE_ROUND) * CHARGE_ROUND
 }
 
-/// What one socket the stack holds costs its two indexes (`HeldSocks`): a slot of `held` (koid and peer, 16 bytes) and one of `held_peers`
+/// What one socket the stack holds costs its two indexes (`HeldSocks`): a share of the chunks of `held` (koid and peer, 16 bytes) and of `peers`
 /// (8 bytes). Part of a stream's `CONN_BYTES`.
-pub const HELD_SOCK_BYTES: usize = btree_slot_bytes(16) + btree_slot_bytes(8);
+pub const HELD_SOCK_BYTES: usize = svc::fmap_entry_bytes(16) + svc::fmap_entry_bytes(8);
 
 /// The sockets the stack holds (S9-SPEC 8.3: a socket may serve one connection only), indexed: `admit` and `forget` each cost a few
 /// map operations whatever the number held, so a stack with no count on its connections never walks a list of them.
 #[derive(Default)]
 pub struct HeldSocks {
     /// Each held socket's koid to its peer's.
-    held: BTreeMap<u64, u64>,
+    held: FMap<u64, u64>,
     /// The peers of the held sockets.
-    peers: BTreeSet<u64>,
+    peers: FSet<u64>,
     /// Map operations made (a lookup, an insert or a removal each count one): what the step-count tests read.
     #[doc(hidden)]
     pub ops: u64,
@@ -221,29 +217,42 @@ impl HeldSocks {
         self.held.is_empty()
     }
 
-    /// Hold the socket `koid`, whose peer is `peer`: refused (`false`, nothing changes) for a socket already held, the peer of one held, or a
-    /// socket whose peer is held. At most 5 map operations.
-    pub fn admit(&mut self, koid: u64, peer: u64) -> bool {
+    /// Hold the socket `koid`, whose peer is `peer`: refused (`Ok(false)`, nothing changes) for a socket already held, the peer of one held, or a
+    /// socket whose peer is held; `NoMemory` (nothing changes) if the indexes cannot grow. At most 5 map operations.
+    pub fn admit(&mut self, koid: u64, peer: u64) -> Result<bool, NoMemory> {
         self.ops += 3;
         if self.held.contains_key(&koid)
             || self.peers.contains(&koid)
             || self.held.contains_key(&peer)
         {
-            return false;
+            return Ok(false);
         }
+        // (room in both before either is changed: the two inserts that follow cannot fail)
+        self.held.reserve(1)?;
+        self.peers.reserve(1)?;
         self.ops += 2;
-        self.held.insert(koid, peer);
-        self.peers.insert(peer);
-        true
+        self.held.insert_reserved(koid, peer).map(drop).reserved();
+        self.peers.insert_reserved(peer).map(drop).reserved();
+        Ok(true)
     }
 
-    /// Let go of the socket `koid` (not held: nothing happens). At most 2 map operations.
+    /// Let go of the socket `koid` (not held: nothing happens). At most 2 map operations; never allocates.
     pub fn forget(&mut self, koid: u64) {
         self.ops += 1;
         if let Some(peer) = self.held.remove(&koid) {
             self.ops += 1;
             self.peers.remove(&peer);
         }
+    }
+
+    /// The held sockets and their peers, by koid.
+    pub fn iter(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.held.iter().map(|(&k, &p)| (k, p))
+    }
+
+    /// The peers of the held sockets, in order.
+    pub fn peers(&self) -> impl Iterator<Item = u64> + '_ {
+        self.peers.iter().copied()
     }
 }
 
@@ -258,18 +267,34 @@ pub fn socket_kind_ok(shutdown: u64) -> bool {
 /// dearer does, so no want waits behind one it could pass. Every operation is one or two map steps.
 #[derive(Default, Debug)]
 pub struct Parked {
-    by_id: BTreeMap<u32, u64>,
-    by_cost: BTreeSet<(u64, u32)>,
+    by_id: FMap<u32, u64>,
+    by_cost: FSet<(u64, u32)>,
 }
 
 impl Parked {
-    /// `id` waits for `cost` bytes (replacing what it waited for).
-    pub fn park(&mut self, id: u32, cost: u64) {
-        if let Some(old) = self.by_id.insert(id, cost) {
+    /// Make room for `n` wants in all, kept until a smaller `n` is asked for: while no more than `n` connections are parked, `park` and
+    /// `unpark` allocate nothing, so a want cannot be lost for memory. The owner asks when it makes a connection (the core says a want once).
+    /// `NoMemory` changes no want.
+    pub fn fit(&mut self, n: usize) -> Result<(), NoMemory> {
+        self.by_id.fit_for(n)?;
+        self.by_cost.fit_for(n)
+    }
+
+    /// `id` waits for `cost` bytes (replacing what it waited for). `NoMemory` (nothing changes, an earlier want of `id` included) if the
+    /// indexes cannot grow.
+    pub fn park(&mut self, id: u32, cost: u64) -> Result<(), NoMemory> {
+        self.by_id.reserve(1)?;
+        self.by_cost.reserve(1)?;
+        if let Ok(Some(old)) = self.by_id.insert_reserved(id, cost) {
             self.by_cost.remove(&(old, id));
         }
-        self.by_cost.insert((cost, id));
+        self.by_cost
+            .insert_reserved((cost, id))
+            .map(drop)
+            .reserved();
+        Ok(())
     }
+    /// Never allocates.
     pub fn unpark(&mut self, id: u32) {
         if let Some(old) = self.by_id.remove(&id) {
             self.by_cost.remove(&(old, id));
@@ -277,7 +302,15 @@ impl Parked {
     }
     /// The want that costs least: `(cost, id)`.
     pub fn cheapest(&self) -> Option<(u64, u32)> {
-        self.by_cost.first().copied()
+        self.by_cost.iter().next().copied()
+    }
+    /// The wants, `(id, cost)` by id.
+    pub fn iter(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
+        self.by_id.iter().map(|(&i, &c)| (i, c))
+    }
+    /// The wants, `(cost, id)` cheapest first.
+    pub fn by_cost(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
+        self.by_cost.iter().copied()
     }
     pub fn len(&self) -> usize {
         self.by_id.len()
@@ -430,11 +463,28 @@ pub struct Malformed {
     pub txid: Option<u32>,
 }
 
-pub fn encode_request(txid: u32, flags: u16, r: &Request) -> Vec<u8> {
-    let mut b = Vec::new();
-    b.extend_from_slice(&txid.to_le_bytes());
-    let (op, body): (u16, Vec<u8>) = match r {
-        Request::Info => (op::INFO, Vec::new()),
+pub fn encode_request(txid: u32, flags: u16, r: &Request) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_request_into(out, txid, flags, r))
+}
+
+/// [`encode_request`] appended to a buffer the caller keeps (`NoMemory` leaves it as it was).
+pub fn encode_request_into(
+    out: &mut FVec<u8>,
+    txid: u32,
+    flags: u16,
+    r: &Request,
+) -> Result<(), NoMemory> {
+    let (op, len): (u16, usize) = match r {
+        Request::Info => (op::INFO, 0),
+        Request::Open { .. } => (op::OPEN, 24),
+        Request::SetConfig { .. } => (op::SET_CONFIG, 16),
+        Request::ClearConfig => (op::CLEAR_CONFIG, 0),
+        Request::GetArp => (op::GET_ARP, 0),
+        Request::GetStats => (op::GET_STATS, 0),
+    };
+    let mut e = Enc::new(out, REQUEST_HEADER + len)?;
+    e.u32(txid).u16(op).u16(flags);
+    match r {
         Request::Open {
             kind,
             local_port,
@@ -444,15 +494,13 @@ pub fn encode_request(txid: u32, flags: u16, r: &Request) -> Vec<u8> {
             snd_buf,
             rcv_buf,
         } => {
-            let mut v = Vec::new();
-            v.extend_from_slice(&kind.to_le_bytes());
-            v.extend_from_slice(&local_port.to_le_bytes());
-            v.extend_from_slice(local_addr);
-            v.extend_from_slice(&oflags.to_le_bytes());
-            v.extend_from_slice(&backlog.to_le_bytes());
-            v.extend_from_slice(&snd_buf.to_le_bytes());
-            v.extend_from_slice(&rcv_buf.to_le_bytes());
-            (op::OPEN, v)
+            e.u16(*kind)
+                .u16(*local_port)
+                .bytes(local_addr)
+                .u32(*oflags)
+                .u32(*backlog)
+                .u32(*snd_buf)
+                .u32(*rcv_buf);
         }
         Request::SetConfig {
             addr,
@@ -460,20 +508,13 @@ pub fn encode_request(txid: u32, flags: u16, r: &Request) -> Vec<u8> {
             gateway,
             dns,
         } => {
-            let mut v = Vec::new();
             for a in [addr, mask, gateway, dns] {
-                v.extend_from_slice(a);
+                e.bytes(a);
             }
-            (op::SET_CONFIG, v)
         }
-        Request::ClearConfig => (op::CLEAR_CONFIG, Vec::new()),
-        Request::GetArp => (op::GET_ARP, Vec::new()),
-        Request::GetStats => (op::GET_STATS, Vec::new()),
-    };
-    b.extend_from_slice(&op.to_le_bytes());
-    b.extend_from_slice(&flags.to_le_bytes());
-    b.extend_from_slice(&body);
-    b
+        _ => {}
+    }
+    e.done()
 }
 
 /// Decode a service request: `(txid, flags, request)`. Total: every other length or op is `Malformed`.
@@ -510,12 +551,27 @@ pub fn decode_request(b: &[u8]) -> Result<(u32, u16, Request), Malformed> {
     Ok((t, flags, req))
 }
 
-pub fn encode_reply(txid: u32, status: i32, body: &[u8]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(REPLY_HEADER + body.len());
-    b.extend_from_slice(&txid.to_le_bytes());
-    b.extend_from_slice(&status.to_le_bytes());
-    b.extend_from_slice(body);
-    b
+pub fn encode_reply(txid: u32, status: i32, body: &[u8]) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_reply_into(out, txid, status, body))
+}
+
+/// [`encode_reply`] appended to a buffer the caller keeps (`NoMemory` leaves it as it was).
+pub fn encode_reply_into(
+    out: &mut FVec<u8>,
+    txid: u32,
+    status: i32,
+    body: &[u8],
+) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, REPLY_HEADER + body.len())?;
+    e.u32(txid).i32(status).bytes(body);
+    e.done()
+}
+
+/// [`encode_reply`] without an abort: the reply, else the header alone with `NO_MEMORY`, else `None` (the caller ends the connection).
+pub fn try_encode_reply(txid: u32, status: i32, body: &[u8]) -> Option<FVec<u8>> {
+    encode_reply(txid, status, body)
+        .or_else(|_| encode_reply(txid, status::NO_MEMORY, &[]))
+        .ok()
 }
 
 /// `(txid, status, body)`; `None` for anything shorter than the header.
@@ -538,17 +594,22 @@ pub struct Info {
 
 pub const INFO_LEN: usize = 28;
 
-pub fn encode_info(i: &Info) -> Vec<u8> {
-    let mut b = Vec::with_capacity(INFO_LEN);
+pub fn encode_info(i: &Info) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_info_into(out, i))
+}
+
+/// [`encode_info`] appended to a buffer the caller keeps (`NoMemory` leaves it as it was).
+pub fn encode_info_into(out: &mut FVec<u8>, i: &Info) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, INFO_LEN)?;
     for a in [&i.addr, &i.mask, &i.gateway, &i.dns] {
-        b.extend_from_slice(a);
+        e.bytes(a);
     }
-    b.extend_from_slice(&i.mac);
-    b.extend_from_slice(&i.mtu.to_le_bytes());
-    b.push(u8::from(i.link));
-    b.push(u8::from(i.configured));
-    b.extend_from_slice(&[0, 0]);
-    b
+    e.bytes(&i.mac)
+        .u16(i.mtu)
+        .u8(u8::from(i.link))
+        .u8(u8::from(i.configured))
+        .bytes(&[0, 0]);
+    e.done()
 }
 
 pub fn decode_info(b: &[u8]) -> Option<Info> {
@@ -569,12 +630,28 @@ pub fn decode_info(b: &[u8]) -> Option<Info> {
 }
 
 /// The reply to `Open`: the binding made.
-pub fn encode_open_reply(port: u16, addr: [u8; 4]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(8);
-    b.extend_from_slice(&port.to_le_bytes());
-    b.extend_from_slice(&[0, 0]);
-    b.extend_from_slice(&addr);
-    b
+pub const OPEN_REPLY_LEN: usize = 8;
+
+/// The [`OPEN_REPLY_LEN`] bytes of an `Open` reply's body, for a server that reserved its reply before it made the endpoint.
+pub fn open_reply_bytes(port: u16, addr: [u8; 4]) -> [u8; OPEN_REPLY_LEN] {
+    let [p0, p1] = port.to_le_bytes();
+    let [a, b, c, d] = addr;
+    [p0, p1, 0, 0, a, b, c, d]
+}
+
+pub fn encode_open_reply(port: u16, addr: [u8; 4]) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_open_reply_into(out, port, addr))
+}
+
+/// [`encode_open_reply`] appended to a buffer the caller keeps (`NoMemory` leaves it as it was).
+pub fn encode_open_reply_into(
+    out: &mut FVec<u8>,
+    port: u16,
+    addr: [u8; 4],
+) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, OPEN_REPLY_LEN)?;
+    e.bytes(&open_reply_bytes(port, addr));
+    e.done()
 }
 
 pub fn decode_open_reply(b: &[u8]) -> Option<(u16, [u8; 4])> {
@@ -742,37 +819,99 @@ pub mod option {
 }
 
 /// `kind u8 | pad[3] | cookie u32 | dst_addr u32 | dst_port_or_seq u16 | pad u16 | payload`.
-pub fn encode_send_udp(cookie: u32, dst: [u8; 4], port: u16, payload: &[u8]) -> Vec<u8> {
-    let mut b = alloc::vec![ep::SEND_UDP, 0, 0, 0];
-    b.extend_from_slice(&cookie.to_le_bytes());
-    b.extend_from_slice(&dst);
-    b.extend_from_slice(&port.to_le_bytes());
-    b.extend_from_slice(&[0, 0]);
-    b.extend_from_slice(payload);
-    b
+pub fn encode_send_udp(
+    cookie: u32,
+    dst: [u8; 4],
+    port: u16,
+    payload: &[u8],
+) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_send_udp_into(out, cookie, dst, port, payload))
 }
 
-pub fn encode_send_echo(cookie: u32, dst: [u8; 4], seq: u16, payload: &[u8]) -> Vec<u8> {
-    let mut b = encode_send_udp(cookie, dst, seq, payload);
-    b[0] = ep::SEND_ECHO;
-    b
+/// [`encode_send_udp`] appended to a buffer the caller keeps (`NoMemory` leaves it as it was).
+pub fn encode_send_udp_into(
+    out: &mut FVec<u8>,
+    cookie: u32,
+    dst: [u8; 4],
+    port: u16,
+    payload: &[u8],
+) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, EP_SEND_HEADER + payload.len())?;
+    e.bytes(&[ep::SEND_UDP, 0, 0, 0])
+        .u32(cookie)
+        .bytes(&dst)
+        .u16(port)
+        .u16(0)
+        .bytes(payload);
+    e.done()
+}
+
+pub fn encode_send_echo(
+    cookie: u32,
+    dst: [u8; 4],
+    seq: u16,
+    payload: &[u8],
+) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_send_echo_into(out, cookie, dst, seq, payload))
+}
+
+/// [`encode_send_echo`] appended to a buffer the caller keeps (`NoMemory` leaves it as it was).
+pub fn encode_send_echo_into(
+    out: &mut FVec<u8>,
+    cookie: u32,
+    dst: [u8; 4],
+    seq: u16,
+    payload: &[u8],
+) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, EP_SEND_HEADER + payload.len())?;
+    e.bytes(&[ep::SEND_ECHO, 0, 0, 0])
+        .u32(cookie)
+        .bytes(&dst)
+        .u16(seq)
+        .u16(0)
+        .bytes(payload);
+    e.done()
 }
 
 pub const EP_SEND_HEADER: usize = 16;
 
 /// `Connect`: `op u8 | pad[3] | dst u32 | port u16 | pad u16 | snd_buf u32 | rcv_buf u32` (20 bytes).
-pub fn encode_connect(dst: [u8; 4], port: u16, snd_buf: u32, rcv_buf: u32) -> Vec<u8> {
-    let mut b = alloc::vec![ep::CONNECT, 0, 0, 0];
-    b.extend_from_slice(&dst);
-    b.extend_from_slice(&port.to_le_bytes());
-    b.extend_from_slice(&[0, 0]);
-    b.extend_from_slice(&snd_buf.to_le_bytes());
-    b.extend_from_slice(&rcv_buf.to_le_bytes());
-    b
+pub fn encode_connect(
+    dst: [u8; 4],
+    port: u16,
+    snd_buf: u32,
+    rcv_buf: u32,
+) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_connect_into(out, dst, port, snd_buf, rcv_buf))
 }
 
-pub fn encode_abort() -> Vec<u8> {
-    alloc::vec![ep::ABORT, 0, 0, 0]
+/// [`encode_connect`] appended to a buffer the caller keeps (`NoMemory` leaves it as it was).
+pub fn encode_connect_into(
+    out: &mut FVec<u8>,
+    dst: [u8; 4],
+    port: u16,
+    snd_buf: u32,
+    rcv_buf: u32,
+) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, 20)?;
+    e.bytes(&[ep::CONNECT, 0, 0, 0])
+        .bytes(&dst)
+        .u16(port)
+        .u16(0)
+        .u32(snd_buf)
+        .u32(rcv_buf);
+    e.done()
+}
+
+pub fn encode_abort() -> Result<FVec<u8>, NoMemory> {
+    new_buf(encode_abort_into)
+}
+
+/// [`encode_abort`] appended to a buffer the caller keeps (`NoMemory` leaves it as it was).
+pub fn encode_abort_into(out: &mut FVec<u8>) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, 4)?;
+    e.bytes(&[ep::ABORT, 0, 0, 0]);
+    e.done()
 }
 
 /// Whether the stack keeps `option` at `value`: `NODELAY` and `LINGER_ABORT` take 0 or 1, a buffer size 0 (the default) or one in `[BUF_MIN, BUF_SET_MAX]` (what
@@ -788,19 +927,30 @@ pub fn option_valid(option: u16, value: u32) -> bool {
 }
 
 /// `SetOption`: `op u8 | pad[3] | option u16 | pad u16 | value u32` (12 bytes).
-pub fn encode_set_option(option: u16, value: u32) -> Vec<u8> {
-    let mut b = alloc::vec![ep::SET_OPTION, 0, 0, 0];
-    b.extend_from_slice(&option.to_le_bytes());
-    b.extend_from_slice(&[0, 0]);
-    b.extend_from_slice(&value.to_le_bytes());
-    b
+pub fn encode_set_option(option: u16, value: u32) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_set_option_into(out, option, value))
+}
+
+/// [`encode_set_option`] appended to a buffer the caller keeps (`NoMemory` leaves it as it was).
+pub fn encode_set_option_into(out: &mut FVec<u8>, option: u16, value: u32) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, 12)?;
+    e.bytes(&[ep::SET_OPTION, 0, 0, 0])
+        .u16(option)
+        .u16(0)
+        .u32(value);
+    e.done()
 }
 
 /// `Query`: `op u8 | pad[3] | flags u32` (8 bytes); flag bit 0 takes the pending error.
-pub fn encode_query(take_error: bool) -> Vec<u8> {
-    let mut b = alloc::vec![ep::QUERY, 0, 0, 0];
-    b.extend_from_slice(&u32::from(take_error).to_le_bytes());
-    b
+pub fn encode_query(take_error: bool) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_query_into(out, take_error))
+}
+
+/// [`encode_query`] appended to a buffer the caller keeps (`NoMemory` leaves it as it was).
+pub fn encode_query_into(out: &mut FVec<u8>, take_error: bool) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, 8)?;
+    e.bytes(&[ep::QUERY, 0, 0, 0]).u32(u32::from(take_error));
+    e.done()
 }
 
 /// The user bit the stack sets on a **connected UDP endpoint's channel** (the client's end) when a port unreachable arrives for it (SKT5, NET-SPEC 7.2): the
@@ -811,21 +961,37 @@ pub mod udp_bits {
 }
 
 /// `ConnectUdp`: `op u8 | pad[3] | addr u32 | port u16 | flags u16` (12 bytes). `flags` bit 0 disconnects (`addr` and `port` are then 0).
-pub fn encode_connect_udp(peer: Option<([u8; 4], u16)>) -> Vec<u8> {
-    let mut b = alloc::vec![ep::CONNECT_UDP, 0, 0, 0];
+pub fn encode_connect_udp(peer: Option<([u8; 4], u16)>) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_connect_udp_into(out, peer))
+}
+
+/// [`encode_connect_udp`] appended to a buffer the caller keeps (`NoMemory` leaves it as it was).
+pub fn encode_connect_udp_into(
+    out: &mut FVec<u8>,
+    peer: Option<([u8; 4], u16)>,
+) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, 12)?;
     let ((addr, port), flags) = match peer {
         Some(p) => (p, 0u16),
         None => (([0; 4], 0), 1),
     };
-    b.extend_from_slice(&addr);
-    b.extend_from_slice(&port.to_le_bytes());
-    b.extend_from_slice(&flags.to_le_bytes());
-    b
+    e.bytes(&[ep::CONNECT_UDP, 0, 0, 0])
+        .bytes(&addr)
+        .u16(port)
+        .u16(flags);
+    e.done()
 }
 
 /// `WatchDrain`: `op u8 | pad[3]` (4 bytes).
-pub fn encode_watch_drain() -> Vec<u8> {
-    alloc::vec![ep::WATCH_DRAIN, 0, 0, 0]
+pub fn encode_watch_drain() -> Result<FVec<u8>, NoMemory> {
+    new_buf(encode_watch_drain_into)
+}
+
+/// [`encode_watch_drain`] appended to a buffer the caller keeps (`NoMemory` leaves it as it was).
+pub fn encode_watch_drain_into(out: &mut FVec<u8>) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, 4)?;
+    e.bytes(&[ep::WATCH_DRAIN, 0, 0, 0]);
+    e.done()
 }
 
 /// What `Query` answers about an endpoint (SKT1): the state of the stack's record of it, which is kept until its channel closes, the two addresses (zero
@@ -862,23 +1028,34 @@ pub mod query_state {
 
 pub const QUERY_REPLY_LEN: usize = 36;
 
+/// The [`QUERY_REPLY_LEN`] bytes of a [`QueryReply`], for a server that reserved its reply before it took what the reply says (the error).
+pub fn query_reply_bytes(q: &QueryReply) -> [u8; QUERY_REPLY_LEN] {
+    let mut b = [0u8; QUERY_REPLY_LEN];
+    b[0] = q.state;
+    b[1] = u8::from(q.nodelay) | u8::from(q.linger_abort) << 1;
+    b[4..8].copy_from_slice(&q.local.0);
+    b[8..10].copy_from_slice(&q.local.1.to_le_bytes());
+    b[10..12].copy_from_slice(&q.remote.1.to_le_bytes());
+    b[12..16].copy_from_slice(&q.remote.0);
+    b[16..20].copy_from_slice(&q.snd_buf.to_le_bytes());
+    b[20..24].copy_from_slice(&q.rcv_buf.to_le_bytes());
+    b[24..28].copy_from_slice(&q.error.to_le_bytes());
+    b[28..32].copy_from_slice(&q.unacked.to_le_bytes());
+    b[32..36].copy_from_slice(&q.unsent.to_le_bytes());
+    b
+}
+
 /// `state u8 | flags u8 (bit 0 nodelay, bit 1 linger_abort) | pad u16 | local_addr u32 | local_port u16 | remote_port u16 | remote_addr u32 |
 /// snd_buf u32 | rcv_buf u32 | error i32 | unacked u32 | unsent u32` (36 bytes).
-pub fn encode_query_reply(q: &QueryReply) -> Vec<u8> {
-    let mut b = Vec::with_capacity(QUERY_REPLY_LEN);
-    b.push(q.state);
-    b.push(u8::from(q.nodelay) | u8::from(q.linger_abort) << 1);
-    b.extend_from_slice(&[0, 0]);
-    b.extend_from_slice(&q.local.0);
-    b.extend_from_slice(&q.local.1.to_le_bytes());
-    b.extend_from_slice(&q.remote.1.to_le_bytes());
-    b.extend_from_slice(&q.remote.0);
-    b.extend_from_slice(&q.snd_buf.to_le_bytes());
-    b.extend_from_slice(&q.rcv_buf.to_le_bytes());
-    b.extend_from_slice(&q.error.to_le_bytes());
-    b.extend_from_slice(&q.unacked.to_le_bytes());
-    b.extend_from_slice(&q.unsent.to_le_bytes());
-    b
+pub fn encode_query_reply(q: &QueryReply) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_query_reply_into(out, q))
+}
+
+/// [`encode_query_reply`] appended to a buffer the caller keeps (`NoMemory` leaves it as it was).
+pub fn encode_query_reply_into(out: &mut FVec<u8>, q: &QueryReply) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, QUERY_REPLY_LEN)?;
+    e.bytes(&query_reply_bytes(q));
+    e.done()
 }
 
 pub fn decode_query_reply(b: &[u8]) -> Option<QueryReply> {
@@ -904,11 +1081,22 @@ pub fn decode_query_reply(b: &[u8]) -> Option<QueryReply> {
 
 /// The answer to a call on an endpoint channel (`Connect`, `Query`, `Accept`'s successor): `status i32 | body`. The call's reply id is its identity, so
 /// there is no `txid`.
-pub fn encode_ep_reply(status: i32, body: &[u8]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(4 + body.len());
-    b.extend_from_slice(&status.to_le_bytes());
-    b.extend_from_slice(body);
-    b
+pub fn encode_ep_reply(status: i32, body: &[u8]) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_ep_reply_into(out, status, body))
+}
+
+/// [`encode_ep_reply`] appended to a buffer the caller keeps (`NoMemory` leaves it as it was).
+pub fn encode_ep_reply_into(out: &mut FVec<u8>, status: i32, body: &[u8]) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, 4 + body.len())?;
+    e.i32(status).bytes(body);
+    e.done()
+}
+
+/// [`encode_ep_reply`] without an abort: the reply, else the status `NO_MEMORY` alone, else `None` (the caller ends the connection).
+pub fn try_encode_ep_reply(status: i32, body: &[u8]) -> Option<FVec<u8>> {
+    encode_ep_reply(status, body)
+        .or_else(|_| encode_ep_reply(status::NO_MEMORY, &[]))
+        .ok()
 }
 
 /// `(status, body)`; `None` for anything shorter than the status.
@@ -917,23 +1105,39 @@ pub fn decode_ep_reply(b: &[u8]) -> Option<(i32, &[u8])> {
 }
 
 /// `Accept`: `op u8 | pad[3] | snd_buf u32 | rcv_buf u32` (12 bytes).
-pub fn encode_accept(snd_buf: u32, rcv_buf: u32) -> Vec<u8> {
-    let mut b = alloc::vec![ep::ACCEPT, 0, 0, 0];
-    b.extend_from_slice(&snd_buf.to_le_bytes());
-    b.extend_from_slice(&rcv_buf.to_le_bytes());
-    b
+pub fn encode_accept(snd_buf: u32, rcv_buf: u32) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_accept_into(out, snd_buf, rcv_buf))
+}
+
+/// [`encode_accept`] appended to a buffer the caller keeps (`NoMemory` leaves it as it was).
+pub fn encode_accept_into(out: &mut FVec<u8>, snd_buf: u32, rcv_buf: u32) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, 12)?;
+    e.bytes(&[ep::ACCEPT, 0, 0, 0]).u32(snd_buf).u32(rcv_buf);
+    e.done()
 }
 
 pub const ACCEPT_REPLY_LEN: usize = 12;
 
 /// The body of an `Accept`'s `OK` answer: the connection's two addresses, `local_addr u32 | local_port u16 | remote_port u16 | remote_addr u32` (12 bytes).
-pub fn encode_accept_reply(local: ([u8; 4], u16), remote: ([u8; 4], u16)) -> Vec<u8> {
-    let mut b = Vec::with_capacity(ACCEPT_REPLY_LEN);
-    b.extend_from_slice(&local.0);
-    b.extend_from_slice(&local.1.to_le_bytes());
-    b.extend_from_slice(&remote.1.to_le_bytes());
-    b.extend_from_slice(&remote.0);
-    b
+pub fn encode_accept_reply(
+    local: ([u8; 4], u16),
+    remote: ([u8; 4], u16),
+) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_accept_reply_into(out, local, remote))
+}
+
+/// [`encode_accept_reply`] appended to a buffer the caller keeps (`NoMemory` leaves it as it was).
+pub fn encode_accept_reply_into(
+    out: &mut FVec<u8>,
+    local: ([u8; 4], u16),
+    remote: ([u8; 4], u16),
+) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, ACCEPT_REPLY_LEN)?;
+    e.bytes(&local.0)
+        .u16(local.1)
+        .u16(remote.1)
+        .bytes(&remote.0);
+    e.done()
 }
 
 /// The two addresses of an accept's reply: the listener's side (local) and the peer's (remote).
@@ -1078,34 +1282,81 @@ pub enum EpEvent<'a> {
 }
 
 /// `kind u8 | pad[3] | dropped u32 | src u32 | port_or_seq u16 | ttl u8 | pad u8 | payload`.
-pub fn encode_recv(dropped: u32, src: [u8; 4], port: u16, payload: &[u8]) -> Vec<u8> {
-    let mut b = alloc::vec![ep::RECV, 0, 0, 0];
-    b.extend_from_slice(&dropped.to_le_bytes());
-    b.extend_from_slice(&src);
-    b.extend_from_slice(&port.to_le_bytes());
-    b.extend_from_slice(&[0, 0]);
-    b.extend_from_slice(payload);
-    b
+pub fn encode_recv(
+    dropped: u32,
+    src: [u8; 4],
+    port: u16,
+    payload: &[u8],
+) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_recv_into(out, dropped, src, port, payload))
 }
 
-pub fn encode_echo_reply(dropped: u32, src: [u8; 4], seq: u16, ttl: u8, payload: &[u8]) -> Vec<u8> {
-    let mut b = alloc::vec![ep::ECHO_REPLY, 0, 0, 0];
-    b.extend_from_slice(&dropped.to_le_bytes());
-    b.extend_from_slice(&src);
-    b.extend_from_slice(&seq.to_le_bytes());
-    b.push(ttl);
-    b.push(0);
-    b.extend_from_slice(payload);
-    b
+/// [`encode_recv`] appended to a buffer the caller keeps (`NoMemory` leaves it as it was).
+pub fn encode_recv_into(
+    out: &mut FVec<u8>,
+    dropped: u32,
+    src: [u8; 4],
+    port: u16,
+    payload: &[u8],
+) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, EP_EVENT_HEADER + payload.len())?;
+    e.bytes(&[ep::RECV, 0, 0, 0])
+        .u32(dropped)
+        .bytes(&src)
+        .u16(port)
+        .u16(0)
+        .bytes(payload);
+    e.done()
 }
 
-pub fn encode_notice(code: u16, cookie: u32, detail: u32) -> Vec<u8> {
-    let mut b = alloc::vec![ep::NOTICE, 0, 0, 0];
-    b.extend_from_slice(&code.to_le_bytes());
-    b.extend_from_slice(&[0, 0]);
-    b.extend_from_slice(&cookie.to_le_bytes());
-    b.extend_from_slice(&detail.to_le_bytes());
-    b
+pub fn encode_echo_reply(
+    dropped: u32,
+    src: [u8; 4],
+    seq: u16,
+    ttl: u8,
+    payload: &[u8],
+) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_echo_reply_into(out, dropped, src, seq, ttl, payload))
+}
+
+/// [`encode_echo_reply`] appended to a buffer the caller keeps (`NoMemory` leaves it as it was).
+pub fn encode_echo_reply_into(
+    out: &mut FVec<u8>,
+    dropped: u32,
+    src: [u8; 4],
+    seq: u16,
+    ttl: u8,
+    payload: &[u8],
+) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, EP_EVENT_HEADER + payload.len())?;
+    e.bytes(&[ep::ECHO_REPLY, 0, 0, 0])
+        .u32(dropped)
+        .bytes(&src)
+        .u16(seq)
+        .u8(ttl)
+        .u8(0)
+        .bytes(payload);
+    e.done()
+}
+
+pub fn encode_notice(code: u16, cookie: u32, detail: u32) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_notice_into(out, code, cookie, detail))
+}
+
+/// [`encode_notice`] appended to a buffer the caller keeps (`NoMemory` leaves it as it was).
+pub fn encode_notice_into(
+    out: &mut FVec<u8>,
+    code: u16,
+    cookie: u32,
+    detail: u32,
+) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, 16)?;
+    e.bytes(&[ep::NOTICE, 0, 0, 0])
+        .u16(code)
+        .u16(0)
+        .u32(cookie)
+        .u32(detail);
+    e.done()
 }
 
 pub const EP_EVENT_HEADER: usize = 16;
@@ -1155,68 +1406,69 @@ pub fn decode_ep_event(b: &[u8]) -> Option<EpEvent<'_>> {
 /// One ARP table row: address, hardware address, age in milliseconds.
 pub type ArpRow = ([u8; 4], [u8; 6], u32);
 
-pub fn encode_arp(entries: &[ArpRow]) -> Vec<u8> {
-    let n = entries.len().min(limits::ARP_MAX);
-    let mut b = Vec::with_capacity(4 + 16 * n);
-    b.extend_from_slice(&(n as u32).to_le_bytes());
-    for (ip, mac, age) in &entries[..n] {
-        b.extend_from_slice(ip);
-        b.extend_from_slice(mac);
-        b.extend_from_slice(&[0, 0]);
-        b.extend_from_slice(&age.to_le_bytes());
-    }
-    b
+pub fn encode_arp(entries: &[ArpRow]) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_arp_into(out, entries))
 }
 
-pub fn decode_arp(b: &[u8]) -> Option<Vec<ArpRow>> {
+/// [`encode_arp`] appended to a buffer the caller keeps (`NoMemory` leaves it as it was).
+pub fn encode_arp_into(out: &mut FVec<u8>, entries: &[ArpRow]) -> Result<(), NoMemory> {
+    let n = entries.len().min(limits::ARP_MAX);
+    let mut e = Enc::new(out, 4 + 16 * n)?;
+    e.u32(n as u32);
+    for (ip, mac, age) in &entries[..n] {
+        e.bytes(ip).bytes(mac).u16(0).u32(*age);
+    }
+    e.done()
+}
+
+/// The rows of a `GetArp` answer, borrowed from the message (`None`: malformed).
+pub fn decode_arp(b: &[u8]) -> Option<impl Iterator<Item = ArpRow> + '_> {
     let n = rd_u32(b, 0)? as usize;
     if n > limits::ARP_MAX || b.len() != 4 + 16 * n {
         return None;
     }
-    (0..n)
-        .map(|i| {
-            let e = 4 + 16 * i;
-            Some((
-                b.get(e..e + 4)?.try_into().ok()?,
-                b.get(e + 4..e + 10)?.try_into().ok()?,
-                rd_u32(b, e + 12)?,
-            ))
-        })
-        .collect()
+    Some(b[4..].as_chunks::<16>().0.iter().map(|e| {
+        let mut row: ArpRow = ([0; 4], [0; 6], 0);
+        row.0.copy_from_slice(&e[0..4]);
+        row.1.copy_from_slice(&e[4..10]);
+        row.2 = u32::from_le_bytes([e[12], e[13], e[14], e[15]]);
+        row
+    }))
 }
 
 /// `GetStats`: a count, then `name_id u16, pad u16, value u64` entries (12 bytes each).
-pub fn encode_stats(pairs: &[(u16, u64)]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(4 + 12 * pairs.len());
-    b.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
-    for (id, v) in pairs {
-        b.extend_from_slice(&id.to_le_bytes());
-        b.extend_from_slice(&[0, 0]);
-        b.extend_from_slice(&v.to_le_bytes());
-    }
-    b
+pub fn encode_stats(pairs: &[(u16, u64)]) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_stats_into(out, pairs))
 }
 
-pub fn decode_stats(b: &[u8]) -> Option<Vec<(u16, u64)>> {
+/// [`encode_stats`] appended to a buffer the caller keeps (`NoMemory` leaves it as it was).
+pub fn encode_stats_into(out: &mut FVec<u8>, pairs: &[(u16, u64)]) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, 4 + 12 * pairs.len())?;
+    e.u32(pairs.len() as u32);
+    for (id, v) in pairs {
+        e.u16(*id).u16(0).u64(*v);
+    }
+    e.done()
+}
+
+/// The `(name_id, value)` pairs of a `GetStats` answer, borrowed from the message (`None`: malformed).
+pub fn decode_stats(b: &[u8]) -> Option<impl Iterator<Item = (u16, u64)> + '_> {
     let n = rd_u32(b, 0)? as usize;
     if n > 1024 || b.len() != 4 + 12 * n {
         return None;
     }
-    (0..n)
-        .map(|i| {
-            let e = 4 + 12 * i;
-            Some((
-                rd_u16(b, e)?,
-                u64::from_le_bytes(b.get(e + 4..e + 12)?.try_into().ok()?),
-            ))
-        })
-        .collect()
+    Some(b[4..].as_chunks::<12>().0.iter().map(|e| {
+        let mut v = [0u8; 8];
+        v.copy_from_slice(&e[4..12]);
+        (u16::from_le_bytes([e[0], e[1]]), u64::from_le_bytes(v))
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
+    use std::vec;
+    use std::vec::Vec;
 
     #[test]
     fn a_socket_made_to_carry_rights_is_not_served() {
@@ -1267,11 +1519,11 @@ mod tests {
             Request::GetArp,
             Request::GetStats,
         ] {
-            let b = encode_request(9, 0, &r);
+            let b = encode_request(9, 0, &r).unwrap();
             assert_eq!(decode_request(&b), Ok((9, 0, r)));
         }
         assert_eq!(
-            encode_request(7, 0, &Request::Info),
+            encode_request(7, 0, &Request::Info).unwrap(),
             [7, 0, 0, 0, 1, 0, 0, 0]
         );
         assert_eq!(
@@ -1287,7 +1539,8 @@ mod tests {
                     snd_buf: 0,
                     rcv_buf: 0,
                 }
-            ),
+            )
+            .unwrap(),
             [
                 1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0x61, 0x1e, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0x10, 0, 0, 0,
                 0, 0, 0, 0, 0, 0, 0
@@ -1324,7 +1577,8 @@ mod tests {
                 snd_buf: 0,
                 rcv_buf: 0,
             },
-        );
+        )
+        .unwrap();
         open.pop();
         assert_eq!(decode_request(&open), Err(Malformed { txid: Some(5) }));
     }
@@ -1341,22 +1595,22 @@ mod tests {
             link: true,
             configured: true,
         };
-        let b = encode_info(&i);
+        let b = encode_info(&i).unwrap();
         assert_eq!(b.len(), INFO_LEN);
         assert_eq!(decode_info(&b), Some(i));
         assert_eq!(decode_info(&b[..27]), None);
-        let r = encode_reply(3, status::QUOTA, &b);
+        let r = encode_reply(3, status::QUOTA, &b).unwrap();
         assert_eq!(decode_reply(&r), Some((3, status::QUOTA, &b[..])));
         assert_eq!(decode_reply(&[1, 2, 3]), None);
         assert_eq!(
-            decode_open_reply(&encode_open_reply(49152, [0; 4])),
+            decode_open_reply(&encode_open_reply(49152, [0; 4]).unwrap()),
             Some((49152, [0; 4]))
         );
     }
 
     #[test]
     fn endpoint_messages_round_trip() {
-        let s = encode_send_udp(5, [10, 0, 2, 2], 7, b"hello");
+        let s = encode_send_udp(5, [10, 0, 2, 2], 7, b"hello").unwrap();
         assert_eq!(
             decode_ep_request(&s),
             Some(EpRequest::SendUdp {
@@ -1366,7 +1620,7 @@ mod tests {
                 payload: b"hello"
             })
         );
-        let e = encode_send_echo(6, [10, 0, 2, 2], 3, b"x");
+        let e = encode_send_echo(6, [10, 0, 2, 2], 3, b"x").unwrap();
         assert_eq!(
             decode_ep_request(&e),
             Some(EpRequest::SendEcho {
@@ -1377,12 +1631,14 @@ mod tests {
             })
         );
         assert_eq!(
-            decode_ep_request(&encode_send_udp(1, [0; 4], 1, &vec![0; 1473])),
+            decode_ep_request(&encode_send_udp(1, [0; 4], 1, &vec![0; 1473]).unwrap()),
             None,
             "an oversize payload"
         );
-        assert!(decode_ep_request(&encode_send_udp(1, [0; 4], 1, &vec![0; 1472])).is_some());
-        let r = encode_recv(2, [10, 0, 2, 2], 4000, b"abc");
+        assert!(
+            decode_ep_request(&encode_send_udp(1, [0; 4], 1, &vec![0; 1472]).unwrap()).is_some()
+        );
+        let r = encode_recv(2, [10, 0, 2, 2], 4000, b"abc").unwrap();
         assert_eq!(
             decode_ep_event(&r),
             Some(EpEvent::Recv {
@@ -1392,7 +1648,7 @@ mod tests {
                 payload: b"abc"
             })
         );
-        let r = encode_echo_reply(0, [10, 0, 2, 2], 9, 64, b"pp");
+        let r = encode_echo_reply(0, [10, 0, 2, 2], 9, 64, b"pp").unwrap();
         assert_eq!(
             decode_ep_event(&r),
             Some(EpEvent::EchoReply {
@@ -1403,7 +1659,7 @@ mod tests {
                 payload: b"pp"
             })
         );
-        let n = encode_notice(notice::SEND_FAILED, 7, 5);
+        let n = encode_notice(notice::SEND_FAILED, 7, 5).unwrap();
         assert_eq!(
             decode_ep_event(&n),
             Some(EpEvent::Notice {
@@ -1434,19 +1690,22 @@ mod tests {
                 )
             })
             .collect();
-        let b = encode_arp(&rows);
+        let b = encode_arp(&rows).unwrap();
         assert_eq!(b.len(), 4 + 16 * ARP_MAX, "16,388 bytes");
         assert!(b.len() <= abi::limits::MAX_MSG_BYTES);
-        assert_eq!(decode_arp(&b), Some(rows.clone()));
+        assert_eq!(
+            decode_arp(&b).map(|r| r.collect::<Vec<_>>()),
+            Some(rows.clone())
+        );
         // a count of 1,025 is refused, whatever follows it
         let mut over = vec![0u8; 4 + 16 * (ARP_MAX + 1)];
         over[..4].copy_from_slice(&(ARP_MAX as u32 + 1).to_le_bytes());
-        assert_eq!(decode_arp(&over), None);
+        assert!(decode_arp(&over).is_none());
         // and an encoder given more than the table holds says only the table's worth
         let mut more = rows;
         more.push(([9; 4], [9; 6], 9));
         assert_eq!(
-            decode_arp(&encode_arp(&more)).map(|r| r.len()),
+            decode_arp(&encode_arp(&more).unwrap()).map(|r| r.count()),
             Some(ARP_MAX)
         );
     }
@@ -1457,16 +1716,24 @@ mod tests {
             ([10, 0, 2, 2], [1, 2, 3, 4, 5, 6], 1234u32),
             ([10, 0, 2, 3], [6, 5, 4, 3, 2, 1], 0),
         ];
-        assert_eq!(decode_arp(&encode_arp(&arp)), Some(arp));
-        assert_eq!(decode_arp(&[1, 0, 0, 0]), None, "a count with no entries");
         assert_eq!(
-            decode_arp(&[65, 0, 0, 0]),
-            None,
+            decode_arp(&encode_arp(&arp).unwrap()).map(|r| r.collect::<Vec<_>>()),
+            Some(arp)
+        );
+        assert!(
+            decode_arp(&[1, 0, 0, 0]).is_none(),
+            "a count with no entries"
+        );
+        assert!(
+            decode_arp(&[65, 0, 0, 0]).is_none(),
             "a count with no rows behind it"
         );
         let st = vec![(0u16, 5u64), (7, u64::MAX)];
-        assert_eq!(decode_stats(&encode_stats(&st)), Some(st));
-        assert_eq!(decode_stats(&[2, 0, 0, 0, 0]), None);
+        assert_eq!(
+            decode_stats(&encode_stats(&st).unwrap()).map(|r| r.collect::<Vec<_>>()),
+            Some(st)
+        );
+        assert!(decode_stats(&[2, 0, 0, 0, 0]).is_none());
     }
 
     #[test]
@@ -1491,7 +1758,9 @@ mod tests {
                     snd_buf: 6,
                     rcv_buf: 7,
                 },
-            ),
+            )
+            .unwrap()
+            .to_vec(),
             encode_request(
                 2,
                 0,
@@ -1501,12 +1770,14 @@ mod tests {
                     gateway: [3; 4],
                     dns: [4; 4],
                 },
-            ),
-            encode_send_udp(1, [1; 4], 5, b"payload"),
-            encode_recv(1, [1; 4], 5, b"payload"),
-            encode_notice(1, 2, 3),
-            encode_arp(&[([1; 4], [2; 6], 3)]),
-            encode_stats(&[(1, 2)]),
+            )
+            .unwrap()
+            .to_vec(),
+            encode_send_udp(1, [1; 4], 5, b"payload").unwrap().to_vec(),
+            encode_recv(1, [1; 4], 5, b"payload").unwrap().to_vec(),
+            encode_notice(1, 2, 3).unwrap().to_vec(),
+            encode_arp(&[([1; 4], [2; 6], 3)]).unwrap().to_vec(),
+            encode_stats(&[(1, 2)]).unwrap().to_vec(),
             encode_info(&Info {
                 addr: [1; 4],
                 mask: [2; 4],
@@ -1516,7 +1787,9 @@ mod tests {
                 mtu: 1500,
                 link: true,
                 configured: false,
-            }),
+            })
+            .unwrap()
+            .to_vec(),
         ];
         for _ in 0..60_000 {
             let n = (next() % 100) as usize;
@@ -1526,8 +1799,8 @@ mod tests {
             let _ = decode_ep_event(&b);
             let _ = decode_reply(&b);
             let _ = decode_info(&b);
-            let _ = decode_arp(&b);
-            let _ = decode_stats(&b);
+            let _ = decode_arp(&b).map(|r| r.count());
+            let _ = decode_stats(&b).map(|r| r.count());
             let _ = decode_open_reply(&b);
         }
         for v in &valid {
@@ -1538,8 +1811,8 @@ mod tests {
                     decode_ep_request(b),
                     decode_ep_event(b),
                     decode_info(b),
-                    decode_arp(b),
-                    decode_stats(b),
+                    decode_arp(b).map(|r| r.count()),
+                    decode_stats(b).map(|r| r.count()),
                 );
             }
             for _ in 0..5_000 {
@@ -1551,8 +1824,8 @@ mod tests {
                     decode_ep_request(&m),
                     decode_ep_event(&m),
                     decode_info(&m),
-                    decode_arp(&m),
-                    decode_stats(&m),
+                    decode_arp(&m).map(|r| r.count()),
+                    decode_stats(&m).map(|r| r.count()),
                 );
             }
         }

@@ -5,13 +5,11 @@
 //!
 //! **Encoders write into a reserved buffer** (FA4, OD422): `encode_x_into(&mut FVec<u8>, ..) -> Result<(), NoMemory>` reserves the message's exact size
 //! once and then writes, so a refused allocation answers `NoMemory` and leaves the buffer as it was; `encode_x(..) -> Result<FVec<u8>, NoMemory>` is the
-//! same into a new buffer. A decoder borrows the message and returns slices and iterators over it. Only `net`, `netledger` and `tty` still link `alloc` (FA10
-//! and FA8 convert them): every other module is plain `core` plus `falloc`.
+//! same into a new buffer. A decoder borrows the message and returns slices and iterators over it. Every module is plain `core` plus
+//! `falloc`.
 #![no_std]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate alloc;
 #[cfg(test)]
 extern crate std;
 

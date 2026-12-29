@@ -1186,7 +1186,7 @@ mod streams {
         }
         // a notice message with a retired code is still a well-formed `Notice` on the wire (the decoder does not know codes), and a request never has one
         for r in retired {
-            let n = pn::encode_notice(r, 0, 0);
+            let n = pn::encode_notice(r, 0, 0).unwrap();
             assert!(pn::decode_ep_request(&n).is_none());
         }
     }
@@ -1233,14 +1233,14 @@ mod streams {
 
     #[test]
     fn query_and_its_reply_match_their_goldens() {
-        assert_eq!(pn::encode_query(false), [20, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(pn::encode_query(true), [20, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(pn::encode_query(false).unwrap(), [20, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(pn::encode_query(true).unwrap(), [20, 0, 0, 0, 1, 0, 0, 0]);
         assert_eq!(
-            pn::decode_ep_request(&pn::encode_query(true)),
+            pn::decode_ep_request(&pn::encode_query(true).unwrap()),
             Some(EpRequest::Query { take_error: true })
         );
         assert_eq!(
-            pn::decode_ep_request(&pn::encode_query(false)),
+            pn::decode_ep_request(&pn::encode_query(false).unwrap()),
             Some(EpRequest::Query { take_error: false })
         );
         // (any other flag is refused, never half-read)
@@ -1250,16 +1250,16 @@ mod streams {
         assert_eq!(pn::ep::CONNECT_UDP, 22);
         assert_eq!(pn::udp_bits::ERROR, 1 << 24);
         assert_eq!(
-            pn::encode_connect_udp(Some(([10, 0, 2, 2], 53))),
+            pn::encode_connect_udp(Some(([10, 0, 2, 2], 53))).unwrap(),
             [22, 0, 0, 0, 10, 0, 2, 2, 53, 0, 0, 0]
         );
         assert_eq!(
-            pn::encode_connect_udp(None),
+            pn::encode_connect_udp(None).unwrap(),
             [22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]
         );
         for peer in [Some(([10, 0, 2, 2], 53)), Some(([0; 4], 0)), None] {
             assert_eq!(
-                pn::decode_ep_request(&pn::encode_connect_udp(peer)),
+                pn::decode_ep_request(&pn::encode_connect_udp(peer).unwrap()),
                 Some(EpRequest::ConnectUdp { peer })
             );
         }
@@ -1277,9 +1277,9 @@ mod streams {
             pn::decode_ep_request(&[22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
             None
         );
-        assert_eq!(pn::encode_watch_drain(), [21, 0, 0, 0]);
+        assert_eq!(pn::encode_watch_drain().unwrap(), [21, 0, 0, 0]);
         assert_eq!(
-            pn::decode_ep_request(&pn::encode_watch_drain()),
+            pn::decode_ep_request(&pn::encode_watch_drain().unwrap()),
             Some(EpRequest::WatchDrain)
         );
         let q = pn::QueryReply {
@@ -1294,7 +1294,7 @@ mod streams {
             unacked: 300,
             unsent: 100,
         };
-        let b = pn::encode_query_reply(&q);
+        let b = pn::encode_query_reply(&q).unwrap();
         assert_eq!(
             b,
             [
@@ -1307,22 +1307,22 @@ mod streams {
         for n in 0..b.len() {
             assert_eq!(pn::decode_query_reply(&b[..n]), None);
         }
-        let mut x = b.clone();
+        let mut x = b.to_vec();
         x[1] = 4;
         assert_eq!(pn::decode_query_reply(&x), None);
         // (the bytes not yet sent are part of the bytes not yet acknowledged)
-        let mut x = b.clone();
+        let mut x = b.to_vec();
         x[32] = 0x2d;
         x[33] = 1;
         assert_eq!(pn::decode_query_reply(&x), None);
-        let r = pn::encode_ep_reply(-3, &b);
+        let r = pn::encode_ep_reply(-3, &b).unwrap();
         assert_eq!(pn::decode_ep_reply(&r), Some((-3, &b[..])));
         assert_eq!(pn::decode_ep_reply(&[1, 2]), None);
     }
 
     #[test]
     fn requests_round_trip_and_match_their_goldens() {
-        let c = pn::encode_connect([10, 0, 2, 2], 8080, 16384, 32768);
+        let c = pn::encode_connect([10, 0, 2, 2], 8080, 16384, 32768).unwrap();
         assert_eq!(
             c,
             [16, 0, 0, 0, 10, 0, 2, 2, 0x90, 0x1f, 0, 0, 0, 0x40, 0, 0, 0, 0x80, 0, 0]
@@ -1336,19 +1336,22 @@ mod streams {
                 rcv_buf: 32768
             })
         );
-        assert_eq!(pn::encode_abort(), [17, 0, 0, 0]);
+        assert_eq!(pn::encode_abort().unwrap(), [17, 0, 0, 0]);
         assert_eq!(
-            pn::decode_ep_request(&pn::encode_abort()),
+            pn::decode_ep_request(&pn::encode_abort().unwrap()),
             Some(EpRequest::Abort)
         );
-        let o = pn::encode_set_option(pn::option::NODELAY, 1);
+        let o = pn::encode_set_option(pn::option::NODELAY, 1).unwrap();
         assert_eq!(o, [18, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
         // Abort and SetOption are calls (S9-SPEC 8.2, amendment 2026-12-26 (seventh)): answered at once with `status i32 | body`, and the body is empty. A stream's
         // endpoint channel carries calls and answers and nothing else.
-        assert_eq!(pn::encode_ep_reply(pn::status::OK, &[]), [0, 0, 0, 0]);
+        assert_eq!(
+            pn::encode_ep_reply(pn::status::OK, &[]).unwrap(),
+            [0, 0, 0, 0]
+        );
         assert_eq!(pn::decode_ep_reply(&[0, 0, 0, 0]), Some((0, &[][..])));
         assert_eq!(
-            pn::encode_ep_reply(pn::status::BAD_REQUEST, &[]),
+            pn::encode_ep_reply(pn::status::BAD_REQUEST, &[]).unwrap(),
             [1, 0, 0, 0]
         );
         assert_eq!(pn::decode_ep_reply(&[1, 0, 0, 0]), Some((1, &[][..])));
@@ -1377,7 +1380,7 @@ mod streams {
                 value: 1
             })
         );
-        let a = pn::encode_accept(0, 0);
+        let a = pn::encode_accept(0, 0).unwrap();
         assert_eq!(a, [19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(
             pn::decode_ep_request(&a),
@@ -1387,7 +1390,7 @@ mod streams {
             })
         );
         // the reply to it: two addresses (local, then remote)
-        let body = pn::encode_accept_reply(([10, 0, 2, 15], 80), ([10, 0, 2, 2], 51234));
+        let body = pn::encode_accept_reply(([10, 0, 2, 15], 80), ([10, 0, 2, 2], 51234)).unwrap();
         assert_eq!(body.len(), pn::ACCEPT_REPLY_LEN);
         assert_eq!(
             pn::decode_accept_reply(&body),
@@ -1399,12 +1402,12 @@ mod streams {
     #[test]
     fn the_stream_messages_are_total_over_every_truncation_and_bit_flip() {
         let msgs = [
-            pn::encode_connect([1, 2, 3, 4], 5, 6, 7),
-            pn::encode_abort(),
-            pn::encode_set_option(1, 1),
-            pn::encode_query(true),
-            pn::encode_watch_drain(),
-            pn::encode_accept(2, 3),
+            pn::encode_connect([1, 2, 3, 4], 5, 6, 7).unwrap(),
+            pn::encode_abort().unwrap(),
+            pn::encode_set_option(1, 1).unwrap(),
+            pn::encode_query(true).unwrap(),
+            pn::encode_watch_drain().unwrap(),
+            pn::encode_accept(2, 3).unwrap(),
         ];
         for m in &msgs {
             for n in 0..=m.len() {
@@ -1413,7 +1416,7 @@ mod streams {
             }
             for i in 0..m.len() {
                 for bit in 0..8 {
-                    let mut x = m.clone();
+                    let mut x = m.to_vec();
                     x[i] ^= 1 << bit;
                     let _ = pn::decode_ep_request(&x);
                     let _ = pn::decode_ep_event(&x);
@@ -1421,10 +1424,10 @@ mod streams {
             }
         }
         // a wrong length or a non-zero pad is refused, never half-read
-        let mut c = pn::encode_connect([1, 2, 3, 4], 5, 6, 7);
+        let mut c = pn::encode_connect([1, 2, 3, 4], 5, 6, 7).unwrap().to_vec();
         c.push(0);
         assert_eq!(pn::decode_ep_request(&c), None);
-        let mut c = pn::encode_connect([1, 2, 3, 4], 5, 6, 7);
+        let mut c = pn::encode_connect([1, 2, 3, 4], 5, 6, 7).unwrap();
         c[2] = 1;
         assert_eq!(pn::decode_ep_request(&c), None);
         assert_eq!(pn::decode_ep_request(&[16, 0, 0, 0]), None);
@@ -1433,7 +1436,7 @@ mod streams {
     #[test]
     fn notices_and_replies_with_stream_codes_decode() {
         for code in [1u16, 2, 3, 16, 17, 20] {
-            let b = pn::encode_notice(code, 5, 6);
+            let b = pn::encode_notice(code, 5, 6).unwrap();
             assert_eq!(
                 pn::decode_ep_event(&b),
                 Some(EpEvent::Notice {
@@ -1445,7 +1448,7 @@ mod streams {
         }
         for s in 10..=16 {
             assert_eq!(
-                pn::decode_reply(&pn::encode_reply(9, s, &[])),
+                pn::decode_reply(&pn::encode_reply(9, s, &[]).unwrap()),
                 Some((9, s, &[][..]))
             );
         }
@@ -1466,7 +1469,7 @@ mod streams {
         assert_eq!(pn::status::NO_MEMORY, 17);
         assert_eq!(pn::status::ABORTED, 18);
         assert_eq!(
-            pn::decode_reply(&pn::encode_reply(9, pn::status::NO_MEMORY, &[])),
+            pn::decode_reply(&pn::encode_reply(9, pn::status::NO_MEMORY, &[]).unwrap()),
             Some((9, 17, &[][..]))
         );
     }

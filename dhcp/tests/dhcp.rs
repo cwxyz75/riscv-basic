@@ -7,6 +7,63 @@ use netwire::{eth, ipv4, udp};
 const MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 const SERVER: [u8; 4] = [10, 0, 2, 2];
 
+/// An action with its payload copied out, so that a test can keep it across steps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Act {
+    Send {
+        payload: Vec<u8>,
+        to: Option<[u8; 4]>,
+    },
+    Configure(Lease),
+    Deconfigure,
+}
+
+fn owned(c: &Client, out: &Actions, n: usize) -> Vec<Act> {
+    assert_eq!(n, out.len(), "the count is what was written");
+    assert!(n <= MAX_ACTIONS);
+    out.iter()
+        .map(|a| match *a {
+            Action::Send { to } => Act::Send {
+                payload: c.payload().to_vec(),
+                to,
+            },
+            Action::Configure(l) => Act::Configure(l),
+            Action::Deconfigure => Act::Deconfigure,
+        })
+        .collect()
+}
+
+/// The client's steps, each into an array that still holds something from before.
+trait Steps {
+    fn go(&mut self, now: Instant) -> Vec<Act>;
+    fn restore(&mut self, lease: Lease, acquired: Instant, now: Instant) -> Vec<Act>;
+    fn packet(&mut self, payload: &[u8], now: Instant) -> Vec<Act>;
+    fn tick(&mut self, now: Instant) -> Vec<Act>;
+}
+
+impl Steps for Client {
+    fn go(&mut self, now: Instant) -> Vec<Act> {
+        let mut out = Actions::new();
+        let n = self.start(now, &mut out);
+        owned(self, &out, n)
+    }
+    fn restore(&mut self, lease: Lease, acquired: Instant, now: Instant) -> Vec<Act> {
+        let mut out = Actions::new();
+        let n = self.resume(lease, acquired, now, &mut out);
+        owned(self, &out, n)
+    }
+    fn packet(&mut self, payload: &[u8], now: Instant) -> Vec<Act> {
+        let mut out = Actions::new();
+        let n = self.on_packet(payload, now, &mut out);
+        owned(self, &out, n)
+    }
+    fn tick(&mut self, now: Instant) -> Vec<Act> {
+        let mut out = Actions::new();
+        let n = self.on_timer(now, &mut out);
+        owned(self, &out, n)
+    }
+}
+
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -55,11 +112,11 @@ fn reply(kind: u8, xid: u32, yiaddr: [u8; 4], lease: u32, t: Option<(u32, u32)>)
     b
 }
 
-fn sent(actions: &[Action]) -> Vec<(u8, Option<[u8; 4]>)> {
+fn sent(actions: &[Act]) -> Vec<(u8, Option<[u8; 4]>)> {
     actions
         .iter()
         .filter_map(|a| match a {
-            Action::Send { payload, to } => {
+            Act::Send { payload, to } => {
                 let m = wire::parse(payload).unwrap();
                 Some((m.summary().msg_type.unwrap(), *to))
             }
@@ -68,11 +125,11 @@ fn sent(actions: &[Action]) -> Vec<(u8, Option<[u8; 4]>)> {
         .collect()
 }
 
-fn first_send(actions: &[Action]) -> Vec<u8> {
+fn first_send(actions: &[Act]) -> Vec<u8> {
     actions
         .iter()
         .find_map(|a| match a {
-            Action::Send { payload, .. } => Some(payload.clone()),
+            Act::Send { payload, .. } => Some(payload.clone()),
             _ => None,
         })
         .expect("a send")
@@ -115,10 +172,10 @@ fn the_captured_exchange_drives_the_client_to_bound() {
     let xid = wire::parse(&msgs[0]).unwrap().xid;
 
     let mut c = Client::new(probe_mac, 1);
-    let start = c.start(0);
+    let start = c.go(0);
     assert_eq!(sent(&start), [(1, None)], "a broadcast DISCOVER");
     c.set_xid(xid);
-    let req = c.on_packet(&msgs[1], SEC);
+    let req = c.packet(&msgs[1], SEC);
     assert_eq!(c.state(), State::Requesting);
     assert_eq!(
         sent(&req),
@@ -131,10 +188,10 @@ fn the_captured_exchange_drives_the_client_to_bound() {
         (r.requested, r.server_id),
         (Some([10, 0, 2, 15]), Some([10, 0, 2, 2]))
     );
-    let ack = c.on_packet(&msgs[3], 2 * SEC);
+    let ack = c.packet(&msgs[3], 2 * SEC);
     assert_eq!(c.state(), State::Bound);
     let l = match &ack[..] {
-        [Action::Configure(l)] => *l,
+        [Act::Configure(l)] => *l,
         other => panic!("{other:?}"),
     };
     assert_eq!(l.addr, [10, 0, 2, 15]);
@@ -154,14 +211,14 @@ fn the_captured_exchange_drives_the_client_to_bound() {
 
 fn bound() -> (Client, Lease) {
     let mut c = Client::new(MAC, 5);
-    c.start(0);
+    c.go(0);
     let x = c.xid();
-    c.on_packet(&reply(wire::msg::OFFER, x, [10, 0, 2, 15], 100, None), SEC);
-    let a = c.on_packet(
+    c.packet(&reply(wire::msg::OFFER, x, [10, 0, 2, 15], 100, None), SEC);
+    let a = c.packet(
         &reply(wire::msg::ACK, x, [10, 0, 2, 15], 100, None),
         2 * SEC,
     );
-    let Action::Configure(l) = a[0] else { panic!() };
+    let Act::Configure(l) = a[0] else { panic!() };
     (c, l)
 }
 
@@ -170,31 +227,31 @@ fn renewing_at_t1_rebinding_at_t2_and_expiry() {
     let (mut c, l) = bound();
     assert_eq!((l.t1_s, l.t2_s), (50, 87));
     // nothing before T1
-    assert!(c.on_timer(2 * SEC + 49 * SEC).is_empty());
+    assert!(c.tick(2 * SEC + 49 * SEC).is_empty());
     // T1: a unicast REQUEST to the server naming the client's address in ciaddr
-    let r = c.on_timer(2 * SEC + 50 * SEC);
+    let r = c.tick(2 * SEC + 50 * SEC);
     assert_eq!(c.state(), State::Renewing);
     assert_eq!(sent(&r), [(3, Some(SERVER))]);
     assert_eq!(wire::parse(&first_send(&r)).unwrap().ciaddr, [10, 0, 2, 15]);
     // a renewal ACK returns to Bound with the clock restarted
     let x = c.xid();
-    let a = c.on_packet(
+    let a = c.packet(
         &reply(wire::msg::ACK, x, [10, 0, 2, 15], 100, None),
         60 * SEC,
     );
     assert_eq!(c.state(), State::Bound);
-    assert!(matches!(a[..], [Action::Configure(_)]));
+    assert!(matches!(a[..], [Act::Configure(_)]));
     // no answer at all: T2 rebinds with a broadcast, then expiry deconfigures and starts over
     let t2 = 60 * SEC + 87 * SEC;
     let mut now = 60 * SEC + 50 * SEC;
     let mut saw_rebind = false;
     while now < t2 + 20 * SEC {
-        let acts = c.on_timer(now);
+        let acts = c.tick(now);
         if c.state() == State::Rebinding {
             saw_rebind = true;
             assert!(sent(&acts).iter().all(|(k, to)| *k == 3 && to.is_none()) || acts.is_empty());
         }
-        if acts.iter().any(|a| matches!(a, Action::Deconfigure)) {
+        if acts.iter().any(|a| matches!(a, Act::Deconfigure)) {
             break;
         }
         now = c.next_deadline().unwrap().max(now + 1);
@@ -211,12 +268,12 @@ fn renewing_at_t1_rebinding_at_t2_and_expiry() {
 #[test]
 fn a_nak_returns_to_init_and_deconfigures_a_bound_client() {
     let (mut c, _) = bound();
-    let _ = c.on_timer(2 * SEC + 50 * SEC);
+    let _ = c.tick(2 * SEC + 50 * SEC);
     let x = c.xid();
-    let a = c.on_packet(&reply(wire::msg::NAK, x, [0; 4], 0, None), 60 * SEC);
-    assert_eq!(a, vec![Action::Deconfigure]);
+    let a = c.packet(&reply(wire::msg::NAK, x, [0; 4], 0, None), 60 * SEC);
+    assert_eq!(a, vec![Act::Deconfigure]);
     assert_eq!(c.state(), State::Init);
-    let again = c.on_timer(c.next_deadline().unwrap());
+    let again = c.tick(c.next_deadline().unwrap());
     assert_eq!(
         sent(&again),
         [(1, None)],
@@ -224,11 +281,11 @@ fn a_nak_returns_to_init_and_deconfigures_a_bound_client() {
     );
     // a NAK while still requesting has nothing to deconfigure
     let mut c = Client::new(MAC, 9);
-    c.start(0);
+    c.go(0);
     let x = c.xid();
-    c.on_packet(&reply(wire::msg::OFFER, x, [10, 0, 2, 15], 100, None), SEC);
+    c.packet(&reply(wire::msg::OFFER, x, [10, 0, 2, 15], 100, None), SEC);
     assert!(c
-        .on_packet(&reply(wire::msg::NAK, x, [0; 4], 0, None), 2 * SEC)
+        .packet(&reply(wire::msg::NAK, x, [0; 4], 0, None), 2 * SEC)
         .is_empty());
     assert_eq!(c.state(), State::Init);
 }
@@ -238,45 +295,45 @@ fn a_restart_resumes_from_a_stored_lease() {
     let (_, l) = bound();
     let mut c = Client::new(MAC, 77);
     // 10 s after acquisition: bound again, configured, renewing at the stored T1
-    let a = c.resume(l, 2 * SEC, 12 * SEC);
-    assert_eq!(a, vec![Action::Configure(l)]);
+    let a = c.restore(l, 2 * SEC, 12 * SEC);
+    assert_eq!(a, vec![Act::Configure(l)]);
     assert_eq!(c.state(), State::Bound);
     assert_eq!(c.next_deadline(), Some(2 * SEC + 50 * SEC));
     // an expired lease starts over
     let mut c = Client::new(MAC, 78);
-    let a = c.resume(l, 2 * SEC, 500 * SEC);
+    let a = c.restore(l, 2 * SEC, 500 * SEC);
     assert_eq!(sent(&a), [(1, None)]);
     // resuming after T1 renews at once
     let mut c = Client::new(MAC, 79);
-    let a = c.resume(l, 2 * SEC, 70 * SEC);
-    assert!(a.iter().any(|x| matches!(x, Action::Configure(_))));
+    let a = c.restore(l, 2 * SEC, 70 * SEC);
+    assert!(a.iter().any(|x| matches!(x, Act::Configure(_))));
     assert_eq!(sent(&a), [(3, Some(SERVER))]);
 }
 
 #[test]
 fn a_server_t1_t2_are_used_when_present_and_nonsense_is_replaced() {
     let mut c = Client::new(MAC, 3);
-    c.start(0);
+    c.go(0);
     let x = c.xid();
-    c.on_packet(
+    c.packet(
         &reply(wire::msg::OFFER, x, [10, 0, 2, 15], 1000, Some((100, 200))),
         SEC,
     );
-    let a = c.on_packet(
+    let a = c.packet(
         &reply(wire::msg::ACK, x, [10, 0, 2, 15], 1000, Some((100, 200))),
         SEC,
     );
-    let Action::Configure(l) = a[0] else { panic!() };
+    let Act::Configure(l) = a[0] else { panic!() };
     assert_eq!((l.t1_s, l.t2_s), (100, 200));
     let mut c = Client::new(MAC, 3);
-    c.start(0);
+    c.go(0);
     let x = c.xid();
-    c.on_packet(&reply(wire::msg::OFFER, x, [10, 0, 2, 15], 1000, None), SEC);
-    let a = c.on_packet(
+    c.packet(&reply(wire::msg::OFFER, x, [10, 0, 2, 15], 1000, None), SEC);
+    let a = c.packet(
         &reply(wire::msg::ACK, x, [10, 0, 2, 15], 1000, Some((900, 100))),
         SEC,
     );
-    let Action::Configure(l) = a[0] else { panic!() };
+    let Act::Configure(l) = a[0] else { panic!() };
     assert_eq!(
         (l.t1_s, l.t2_s),
         (500, 875),
@@ -287,11 +344,11 @@ fn a_server_t1_t2_are_used_when_present_and_nonsense_is_replaced() {
 #[test]
 fn packets_that_are_not_ours_or_not_valid_are_ignored() {
     let mut c = Client::new(MAC, 3);
-    c.start(0);
+    c.go(0);
     let x = c.xid();
     let offer = reply(wire::msg::OFFER, x, [10, 0, 2, 15], 100, None);
     assert!(
-        c.on_packet(
+        c.packet(
             &reply(
                 wire::msg::OFFER,
                 x.wrapping_add(1),
@@ -306,34 +363,34 @@ fn packets_that_are_not_ours_or_not_valid_are_ignored() {
     );
     let mut other = offer.clone();
     other[28] ^= 1; // another client's hardware address
-    assert!(c.on_packet(&other, SEC).is_empty());
+    assert!(c.packet(&other, SEC).is_empty());
     assert!(
-        c.on_packet(&offer[..100], SEC).is_empty(),
+        c.packet(&offer[..100], SEC).is_empty(),
         "a truncated message"
     );
     let mut garbage = offer.clone();
     garbage[236] = 0;
-    assert!(c.on_packet(&garbage, SEC).is_empty(), "a bad cookie");
+    assert!(c.packet(&garbage, SEC).is_empty(), "a bad cookie");
     assert_eq!(c.state(), State::Selecting, "nothing moved");
     // an offer with no address is no offer
     assert!(c
-        .on_packet(&reply(wire::msg::OFFER, x, [0; 4], 100, None), SEC)
+        .packet(&reply(wire::msg::OFFER, x, [0; 4], 100, None), SEC)
         .is_empty());
     // an ACK while selecting is out of place
     assert!(c
-        .on_packet(&reply(wire::msg::ACK, x, [10, 0, 2, 15], 100, None), SEC)
+        .packet(&reply(wire::msg::ACK, x, [10, 0, 2, 15], 100, None), SEC)
         .is_empty());
 }
 
 #[test]
 fn hostile_options_are_ignored_without_trouble() {
     let mut c = Client::new(MAC, 3);
-    c.start(0);
+    c.go(0);
     let x = c.xid();
     let mut m = reply(wire::msg::OFFER, x, [10, 0, 2, 15], 100, None);
     m.truncate(wire::FIXED);
     m.extend_from_slice(&[53, 1, 2, 54, 4, 10, 0, 2, 2, 51, 200, 1, 2]); // the lease option runs past the end
-    let a = c.on_packet(&m, SEC);
+    let a = c.packet(&m, SEC);
     assert_eq!(
         sent(&a),
         [(3, None)],
@@ -348,13 +405,13 @@ fn retransmissions_back_off_and_never_exceed_four_packets_in_ten_seconds() {
     let mut c = Client::new(MAC, 11);
     let mut times = vec![];
     let mut now = 0;
-    let mut a = c.start(now);
+    let mut a = c.go(now);
     for _ in 0..60 {
         if !a.is_empty() {
             times.push(now);
         }
         now = c.next_deadline().unwrap();
-        a = c.on_timer(now);
+        a = c.tick(now);
     }
     let gaps: Vec<u64> = times.windows(2).map(|w| w[1] - w[0]).collect();
     assert!(
@@ -383,18 +440,18 @@ fn a_nak_storm_cannot_make_the_client_spin() {
     let mut c = Client::new(MAC, 13);
     let mut now = 0;
     let mut packets = 0;
-    c.start(now);
+    c.go(now);
     for _ in 0..200 {
         let x = c.xid();
         // a server that offers and NAKs every request
         now += SEC / 10;
-        let a = c.on_packet(&reply(wire::msg::OFFER, x, [10, 0, 2, 15], 100, None), now);
+        let a = c.packet(&reply(wire::msg::OFFER, x, [10, 0, 2, 15], 100, None), now);
         packets += sent(&a).len();
         now += SEC / 10;
-        c.on_packet(&reply(wire::msg::NAK, c.xid(), [0; 4], 0, None), now);
+        c.packet(&reply(wire::msg::NAK, c.xid(), [0; 4], 0, None), now);
         if let Some(d) = c.next_deadline() {
             now = now.max(d);
-            packets += sent(&c.on_timer(now)).len();
+            packets += sent(&c.tick(now)).len();
         }
     }
     assert!(
@@ -414,11 +471,11 @@ fn arbitrary_packets_and_timers_never_panic_and_keep_the_rules() {
         let mut now = 0u64;
         let mut deadline_seen: Option<u64> = None;
         let mut sends: Vec<u64> = vec![];
-        let mut a = c.start(now);
+        let mut a = c.go(now);
         for step in 0..300 {
-            let mut record = |acts: &[Action], now: u64, st: State| {
+            let mut record = |acts: &[Act], now: u64, st: State| {
                 for x in acts {
-                    if let Action::Send { .. } = x {
+                    if let Act::Send { .. } = x {
                         sends.push(now);
                         let _ = st;
                     }
@@ -427,8 +484,8 @@ fn arbitrary_packets_and_timers_never_panic_and_keep_the_rules() {
             record(&a, now, c.state());
             now += rng.next() % (3 * SEC);
             a = match rng.next() % 8 {
-                0 | 1 => c.on_timer(now),
-                2 => c.on_packet(
+                0 | 1 => c.tick(now),
+                2 => c.packet(
                     &reply(
                         wire::msg::OFFER,
                         c.xid(),
@@ -438,7 +495,7 @@ fn arbitrary_packets_and_timers_never_panic_and_keep_the_rules() {
                     ),
                     now,
                 ),
-                3 => c.on_packet(
+                3 => c.packet(
                     &reply(
                         wire::msg::ACK,
                         c.xid(),
@@ -448,19 +505,19 @@ fn arbitrary_packets_and_timers_never_panic_and_keep_the_rules() {
                     ),
                     now,
                 ),
-                4 => c.on_packet(&reply(wire::msg::NAK, c.xid(), [0; 4], 0, None), now),
+                4 => c.packet(&reply(wire::msg::NAK, c.xid(), [0; 4], 0, None), now),
                 5 => {
                     let n = (rng.next() % 400) as usize;
                     let junk: Vec<u8> = (0..n).map(|_| rng.next() as u8).collect();
-                    c.on_packet(&junk, now)
+                    c.packet(&junk, now)
                 }
                 6 => {
                     let mut m = reply(wire::msg::ACK, c.xid(), [10, 0, 2, 15], 100, None);
                     let i = (rng.next() as usize) % m.len();
                     m[i] = rng.next() as u8;
-                    c.on_packet(&m, now)
+                    c.packet(&m, now)
                 }
-                _ => c.on_timer(c.next_deadline().unwrap_or(now).max(now)),
+                _ => c.tick(c.next_deadline().unwrap_or(now).max(now)),
             };
             if let Some(d) = c.next_deadline() {
                 // timers never go backwards past what has already happened: a deadline in the past is only the
@@ -484,4 +541,33 @@ fn arbitrary_packets_and_timers_never_panic_and_keep_the_rules() {
         // covered by the dedicated test; here only that nothing exploded
         assert!(sends.len() < 100_000);
     }
+}
+
+/// FA10: the client runs on fixed arrays and names no allocator.
+#[test]
+fn the_crate_links_no_alloc() {
+    let src = include_str!("../src/lib.rs");
+    assert!(!src.contains("extern crate alloc"));
+    assert!(!src.contains("alloc::"));
+}
+
+/// FA10: one payload buffer and four action slots are enough for the longest step, and a step replaces what the array held.
+#[test]
+fn a_step_replaces_what_the_array_held_and_resume_past_t2_fits() {
+    let (_, lease) = bound();
+    let mut c = Client::new(MAC, 3);
+    let mut out = Actions::new();
+    let late = u64::from(lease.t2_s) * SEC + SEC;
+    let n = c.resume(lease, 0, late, &mut out);
+    assert_eq!(n, 2, "configure and the rebinding request");
+    assert!(matches!(
+        out[..],
+        [Action::Configure(_), Action::Send { to: None }]
+    ));
+    assert_eq!(
+        wire::parse(c.payload()).unwrap().summary().msg_type,
+        Some(3)
+    );
+    assert_eq!(c.on_timer(late, &mut out), 0, "not due");
+    assert!(out.is_empty());
 }

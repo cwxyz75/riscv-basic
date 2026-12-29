@@ -348,7 +348,7 @@ mod tests {
             }
         }
         for n in 0..32 {
-            let _ = decode(&alloc::vec![0xa5u8; n], 1);
+            let _ = decode(&std::vec![0xa5u8; n], 1);
         }
     }
 

@@ -354,8 +354,8 @@ pub mod ring {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
-    use alloc::vec::Vec;
+    use std::vec;
+    use std::vec::Vec;
 
     #[test]
     fn golden_encodings() {

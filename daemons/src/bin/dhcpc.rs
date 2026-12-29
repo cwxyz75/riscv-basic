@@ -13,7 +13,7 @@ extern crate alloc;
 mod netblob;
 
 use alloc::format;
-use dhcp::{Action, Client, Lease};
+use dhcp::{Action, Actions, Client, Lease};
 use proto::startup::Role;
 use rt::fs::Fs;
 use rt::net::{Net, NetError, Udp};
@@ -31,17 +31,18 @@ fn dotted(a: [u8; 4]) -> alloc::string::String {
 }
 
 fn apply(
-    actions: alloc::vec::Vec<Action>,
+    actions: &[Action],
+    payload: &[u8],
     udp: &mut Udp,
     cfg: &mut Net,
     blob: &netblob::Blob,
     acquired_ns: u64,
 ) {
-    for a in actions {
+    for &a in actions {
         match a {
-            Action::Send { payload, to } => {
+            Action::Send { to } => {
                 let dst = to.unwrap_or([255; 4]);
-                let _ = udp.send_to(dst, netwire::dhcp::PORT_SERVER, &payload);
+                let _ = udp.send_to(dst, netwire::dhcp::PORT_SERVER, payload);
             }
             Action::Configure(l) => {
                 let _ = cfg.set_config(l.addr, l.mask, l.router, l.dns, sys::clock_get() + 3000);
@@ -122,7 +123,8 @@ pub fn app_main() -> i32 {
     };
     let mut client = Client::new(mac, sys::clock_get() ^ 0x5eed);
     let mut acquired_ns = now_ns();
-    let first = match blob.read_lease() {
+    let mut acts = Actions::new();
+    match blob.read_lease() {
         Some(l) => {
             acquired_ns = l.acquired_ns;
             let lease = Lease {
@@ -136,11 +138,20 @@ pub fn app_main() -> i32 {
                 t2_s: l.t2_s,
             };
             rt::println!("dhcpc: resuming a lease for {}", dotted(l.addr));
-            client.resume(lease, l.acquired_ns, now_ns())
+            client.resume(lease, l.acquired_ns, now_ns(), &mut acts);
         }
-        None => client.start(now_ns()),
-    };
-    apply(first, &mut udp, &mut cfg, &blob, acquired_ns);
+        None => {
+            client.start(now_ns(), &mut acts);
+        }
+    }
+    apply(
+        &acts,
+        client.payload(),
+        &mut udp,
+        &mut cfg,
+        &blob,
+        acquired_ns,
+    );
     loop {
         let now_t = sys::clock_get();
         let deadline = client
@@ -148,16 +159,30 @@ pub fn app_main() -> i32 {
             .map_or(now_t + 1000, |ns| ns.div_ceil(1_000_000).max(now_t));
         match udp.recv(deadline.min(now_t + 1000)) {
             Ok(d) => {
-                let acts = client.on_packet(&d.payload, now_ns());
+                client.on_packet(&d.payload, now_ns(), &mut acts);
                 if acts.iter().any(|a| matches!(a, Action::Configure(_))) {
                     acquired_ns = now_ns();
                 }
-                apply(acts, &mut udp, &mut cfg, &blob, acquired_ns);
+                apply(
+                    &acts,
+                    client.payload(),
+                    &mut udp,
+                    &mut cfg,
+                    &blob,
+                    acquired_ns,
+                );
             }
             Err(NetError::TimedOut) => {}
             Err(_) => return 8, // the stack went away: exit and let the supervisor restart us
         }
-        let acts = client.on_timer(now_ns());
-        apply(acts, &mut udp, &mut cfg, &blob, acquired_ns);
+        client.on_timer(now_ns(), &mut acts);
+        apply(
+            &acts,
+            client.payload(),
+            &mut udp,
+            &mut cfg,
+            &blob,
+            acquired_ns,
+        );
     }
 }

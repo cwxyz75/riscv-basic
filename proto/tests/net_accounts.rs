@@ -118,7 +118,7 @@ fn held_sockets_are_indexed() {
         let mut worst_admit = 0;
         for i in 0..n {
             let before = h.ops;
-            assert!(h.admit(2 * i, 2 * i + 1), "pair {i}");
+            assert!(h.admit(2 * i, 2 * i + 1).unwrap(), "pair {i}");
             worst_admit = worst_admit.max(h.ops - before);
         }
         assert_eq!(h.len() as u64, n);
@@ -130,7 +130,7 @@ fn held_sockets_are_indexed() {
             (9_000_003, mid, "a socket whose peer is held"),
         ] {
             let before = h.ops;
-            assert!(!h.admit(koid, peer), "{why}");
+            assert!(!h.admit(koid, peer).unwrap(), "{why}");
             worst_admit = worst_admit.max(h.ops - before);
         }
         assert_eq!(h.len() as u64, n, "a refusal changes nothing");
@@ -139,9 +139,9 @@ fn held_sockets_are_indexed() {
         let before = h.ops;
         h.forget(mid);
         worst_forget = worst_forget.max(h.ops - before);
-        assert!(h.admit(mid + 1, mid), "the peer, after the forget");
+        assert!(h.admit(mid + 1, mid).unwrap(), "the peer, after the forget");
         h.forget(mid + 1);
-        assert!(h.admit(mid, mid + 1), "the socket again");
+        assert!(h.admit(mid, mid + 1).unwrap(), "the socket again");
         // forgetting what is not held does nothing
         let before = h.ops;
         h.forget(77_777_777);
@@ -359,15 +359,15 @@ fn so_rcvbuf_stores_the_clamped_value_and_reports_twice_it() {
 fn a_parked_want_is_never_stuck_behind_a_dearer_one() {
     use proto::net::Parked;
     let mut p = Parked::default();
-    p.park(1, 512 * 1024);
-    p.park(2, 4096);
-    p.park(3, 64 * 1024);
+    p.park(1, 512 * 1024).unwrap();
+    p.park(2, 4096).unwrap();
+    p.park(3, 64 * 1024).unwrap();
     assert_eq!(
         p.cheapest(),
         Some((4096, 2)),
         "the cheapest first, whatever its id"
     );
-    p.park(2, 1 << 20); // (it wants more now)
+    p.park(2, 1 << 20).unwrap(); // (it wants more now)
     assert_eq!(p.cheapest(), Some((64 * 1024, 3)));
     p.unpark(3);
     p.unpark(3);
@@ -378,7 +378,7 @@ fn a_parked_want_is_never_stuck_behind_a_dearer_one() {
     assert!(p.is_empty() && p.cheapest().is_none());
     // many: still the cheapest, and the two maps agree
     for id in 0..10_000u32 {
-        p.park(id, u64::from((id * 7919) % 10_007) + 1);
+        p.park(id, u64::from((id * 7919) % 10_007) + 1).unwrap();
     }
     let (c, _) = p.cheapest().unwrap();
     assert_eq!(c, 1);
