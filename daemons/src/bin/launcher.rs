@@ -625,15 +625,22 @@ impl Launcher {
         drop(st);
         let bytes = service::try_copy(&launch::reply_pid_bytes(txid, pid));
         let hv = FVec::try_with_capacity(launch::REPLY_HANDLES);
-        let (0, Some(bytes), Ok(mut hv)) = (job.status, bytes, hv) else {
+        // (ours to end it with, if the reply cannot be given: the handles sent are gone with the attempt)
+        let kill = sys::handle_duplicate(proc, abi::rights::Rights::SAME.0);
+        let (0, 0, Some(bytes), Ok(mut hv)) = (job.status, kill.status, bytes, hv) else {
             // (nobody will have its handle: it is ended, not only closed, as the process server holds one too; its job goes with it)
             sys::process_kill(proc, -1);
             sys::handle_close(proc);
             if job.status == 0 {
                 sys::handle_close(job.a1 as u64);
             }
+            if kill.status == 0 {
+                sys::handle_close(kill.a1 as u64);
+            }
             let s = if job.status != 0 {
                 job.status
+            } else if kill.status != 0 {
+                kill.status
             } else {
                 no_memory
             };
@@ -641,7 +648,12 @@ impl Launcher {
         };
         hv.try_push(proc).reserved();
         hv.try_push(job.a1 as u64).reserved();
-        let _ = self.core.reply_handles(rq, bytes, hv);
+        // (a refusal tells the client that nothing started: the process server's handle would keep the program alive, so it is ended here.
+        // A caller that is gone counts as answered: its program is an orphan with its PID)
+        if self.core.reply_handles(rq, bytes, hv) != service::Sent::Sent {
+            sys::process_kill(kill.a1 as u64, -1);
+        }
+        sys::handle_close(kill.a1 as u64);
     }
 }
 
