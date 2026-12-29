@@ -772,6 +772,7 @@ fn window_trap(frame: &mut TrapFrame, cause: u64) {
         // (ODV1: a wake the hart still owes, from a queue made where no wake could be: one load when nothing is owed)
         crate::deferred::kick_owed();
     } else {
+        crate::pause::interrupted();
         let (ipi, devices) = claim_file();
         let reasons = if ipi { crate::smp::ipi_interrupt() } else { 0 };
         let mut ask = reasons & crate::percpu::IPI_RESCHED != 0 && crate::thread::reschedule_fast();
@@ -842,6 +843,7 @@ fn claim_file() -> (bool, bool) {
 /// no lock unless the hart must switch; a device message goes to its interrupt object under that object's own lock (S6a-2, OSP7).
 #[inline(never)] // (as `ipi_trap`)
 fn external_trap(frame: &mut TrapFrame, from_user: bool) {
+    crate::pause::interrupted();
     let (ipi, devices) = claim_file();
     let online =
         crate::percpu::this().hart_state.load(Ordering::Acquire) == crate::percpu::HART_ONLINE;

@@ -6,6 +6,12 @@ use doofs::{Fs, ROOT};
 use fsfmt::{check, mkfs, mount, Device, MemDevice, BLOCK};
 use memfs::Limits;
 
+/// `check_fs`'s problems, as plain strings.
+fn check_fs<D: fsfmt::Device>(f: &mut doofs::Fs<D>) -> Vec<String> {
+    let found = doofs::fsck::check_fs(f).expect("memory for the check");
+    found.iter().map(|p| p.to_string()).collect()
+}
+
 const BLOCKS: u64 = 160;
 
 fn contents() -> Vec<(&'static [u8], Vec<u8>)> {
@@ -50,7 +56,7 @@ fn probe(dev: MemDevice) -> &'static str {
         }
     }
     let _ = f.read_dir(ROOT, None, 100);
-    let _ = doofs::fsck::check_fs(&mut f);
+    let _ = check_fs(&mut f);
     outcome
 }
 
@@ -114,8 +120,8 @@ fn a_parent_cycle_is_reported_as_corrupt() {
     assert_eq!(f.rename(ROOT, b"x", b, b"moved"), Err(FsError::Corrupt));
     let _ = (x, leaf);
     assert_eq!(
-        f.query(ROOT, b"name", &Term::Eq(b"leaf".to_vec()), None, 10),
+        f.query(ROOT, b"name", &Term::Eq(b"leaf"), None, 10),
         Err(FsError::Corrupt)
     );
-    assert!(!doofs::fsck::check_fs(&mut f).is_empty());
+    assert!(!check_fs(&mut f).is_empty());
 }

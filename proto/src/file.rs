@@ -520,6 +520,15 @@ pub struct Reply<'a> {
     pub payload: &'a [u8],
 }
 
+/// A reply with no payload, on the stack: a server answers with it when it has no memory for an owned one.
+pub fn reply_header(txid: u32, status: i32, a: u64) -> [u8; REPLY_HEADER] {
+    let mut out = [0u8; REPLY_HEADER];
+    out[0..4].copy_from_slice(&txid.to_le_bytes());
+    out[4..8].copy_from_slice(&status.to_le_bytes());
+    out[8..16].copy_from_slice(&a.to_le_bytes());
+    out
+}
+
 impl Reply<'_> {
     /// The reply's bytes, or `NoMemory` (QDEF2, D20: a server builds a reply that may be large where it is built, and a refusal is an answer, not an abort).
     pub fn encode(&self) -> Result<FVec<u8>, FrameError> {
@@ -814,6 +823,44 @@ pub fn push_entry_kind(
     out.try_extend_from_slice(&id.to_le_bytes())?;
     out.try_extend_from_slice(&(name.len() as u16).to_le_bytes())?;
     out.try_extend_from_slice(name)?;
+    Ok(true)
+}
+
+/// Append one hit of a `QUERY` reply to `out`, which may grow to `max` bytes in all: `Ok(false)` if it would not fit ([`encode_hits_into`], one hit at a
+/// time, for a server that builds its reply as it finds them). One reservation: a refusal leaves `out` as it was.
+pub fn push_hit(
+    out: &mut FVec<u8>,
+    max: usize,
+    key: &[u8],
+    id: u64,
+    path: &[u8],
+) -> Result<bool, NoMemory> {
+    let need = 12 + key.len() + path.len();
+    if out.len() + need > max {
+        return Ok(false);
+    }
+    let mut e = Enc::new(out, need)?;
+    put16(&mut e, key);
+    e.u64(id);
+    put16(&mut e, path);
+    e.done()?;
+    Ok(true)
+}
+
+/// Append a `QUERY` reply's resume record to `out`, under the same terms as [`push_hit`].
+pub fn push_resume(
+    out: &mut FVec<u8>,
+    max: usize,
+    (key, id): Resume<'_>,
+) -> Result<bool, NoMemory> {
+    let need = 10 + key.len();
+    if out.len() + need > max {
+        return Ok(false);
+    }
+    let mut e = Enc::new(out, need)?;
+    put16(&mut e, key);
+    e.u64(id);
+    e.done()?;
     Ok(true)
 }
 

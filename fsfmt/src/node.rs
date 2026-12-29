@@ -9,7 +9,7 @@
 use crate::crc::crc32c;
 use crate::device::BLOCK;
 use crate::{MAX_KEY, MAX_VALUE};
-use alloc::vec::Vec;
+use falloc::{FVec, NoMemory};
 
 pub const MAGIC: u32 = 0xD00F_5E01;
 pub const HEADER: usize = 32;
@@ -60,19 +60,29 @@ pub enum NodeError {
     Header,
     /// The entries are malformed: out of bounds, too long, not in key order, bytes left over.
     Layout,
+    /// No memory to hold the node (FA7).
+    NoMemory,
 }
 
+impl From<NoMemory> for NodeError {
+    fn from(_: NoMemory) -> NodeError {
+        NodeError::NoMemory
+    }
+}
+
+/// A node's entries: `(key, value)` in key order.
+pub type Leaf = FVec<(FVec<u8>, FVec<u8>)>;
+/// An internal node's children: `(lower bound, child)` in order.
+pub type Kids = FVec<(FVec<u8>, Ptr)>;
+
 /// One node in memory.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Node {
     /// Sorted `(key, value)` entries.
-    Leaf(Vec<(Vec<u8>, Vec<u8>)>),
+    Leaf(Leaf),
     /// Sorted `(lower bound, child)` entries; `level` is the children's level plus one (1 above the leaves). Child `i` holds
     /// keys at or above its bound and below the next entry's; the first bound is not used for routing.
-    Internal {
-        level: u8,
-        kids: Vec<(Vec<u8>, Ptr)>,
-    },
+    Internal { level: u8, kids: Kids },
 }
 
 impl Node {
@@ -164,7 +174,7 @@ impl Node {
         let mut at = HEADER;
         let node = match (kind, level) {
             (KIND_LEAF, 0) => {
-                let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+                let mut entries = Leaf::new();
                 for _ in 0..count {
                     let head = block.get(at..at + 4).ok_or(NodeError::Layout)?;
                     let (kl, vl) = (
@@ -181,13 +191,13 @@ impl Node {
                     if entries.last().is_some_and(|(p, _)| p.as_slice() >= k) {
                         return Err(NodeError::Layout);
                     }
-                    entries.push((k.to_vec(), v.to_vec()));
+                    entries.try_push((FVec::try_from_slice(k)?, FVec::try_from_slice(v)?))?;
                     at += 4 + kl + vl;
                 }
                 Node::Leaf(entries)
             }
             (KIND_INTERNAL, l) if l >= 1 => {
-                let mut kids: Vec<(Vec<u8>, Ptr)> = Vec::new();
+                let mut kids = Kids::new();
                 for _ in 0..count {
                     let head = block.get(at..at + 2 + PTR_LEN).ok_or(NodeError::Layout)?;
                     let kl = u16::from_le_bytes([head[0], head[1]]) as usize;
@@ -202,7 +212,7 @@ impl Node {
                     if kids.len() >= 2 && kids.last().is_some_and(|(p, _)| p.as_slice() >= k) {
                         return Err(NodeError::Layout);
                     }
-                    kids.push((k.to_vec(), p));
+                    kids.try_push((FVec::try_from_slice(k)?, p))?;
                     at += 2 + PTR_LEN + kl;
                 }
                 Node::Internal { level: l, kids }

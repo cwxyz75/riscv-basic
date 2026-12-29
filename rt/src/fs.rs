@@ -151,6 +151,18 @@ fn with_buffers_or<R>(
     r
 }
 
+/// Take now the room the calling thread's calls use, for requests with a payload of up to a component's length: after it, such a call whose reply is read
+/// in place ([`Fs::read_dir_names`]) or has no payload ([`Fs::open`] of a directory, [`Fs::sync`]) takes no room. For a release path that must not be refused.
+pub fn reserve_buffers() -> Result<(), FsError> {
+    with_buffers(|b| {
+        b.req.clear();
+        b.req
+            .try_reserve(file::REQUEST_HEADER + file::MAX_COMPONENT)?;
+        b.rep.try_resize(file::MAX_MESSAGE, 0)?;
+        Ok(())
+    })
+}
+
 /// An answer's payload, copied out of the thread's reply buffer; the handle that came with it is closed if there is no room for the copy.
 fn answer_of(reply: Reply<'_>, handle: Option<u64>) -> Result<Answer, FsError> {
     match FVec::try_from_slice(reply.payload) {
@@ -1337,6 +1349,38 @@ impl Fs {
             }
             all.try_extend(page)?;
         }
+    }
+
+    /// The names of [`Fs::read_dir_page`]'s page after `cookie`, read where the reply landed: nothing is copied out, so it takes no room of its own
+    /// ([`reserve_buffers`]). `name` must make no call.
+    pub fn read_dir_names(
+        &mut self,
+        cookie: &[u8],
+        name: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), FsError> {
+        self.transact(
+            file::op::READDIR,
+            0,
+            0,
+            0,
+            0,
+            cookie,
+            None,
+            |reply, handle| {
+                if let Some(h) = handle {
+                    sys::handle_close(h);
+                }
+                if reply.status != 0 {
+                    return Err(FsError::Status(reply.status));
+                }
+                let entries =
+                    file::decode_entries(reply.payload).map_err(|_| FsError::Status(-4))?;
+                for e in entries {
+                    name(e.name);
+                }
+                Ok(())
+            },
+        )?
     }
 
     /// The entries after `cookie` (the last name seen; empty for the start) that fit `max` bytes of reply (0: the most a reply

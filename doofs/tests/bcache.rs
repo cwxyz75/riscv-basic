@@ -200,7 +200,7 @@ fn request(rng: &mut Rng) -> Req {
 fn run<D: Device>(fs: &mut Fs<D>, ids: &[NodeId], r: Req) -> Result<Vec<u8>, String> {
     let s = |e: doofs::FsError| format!("{e:?}");
     match r {
-        Req::Read(f, at, len) => fs.read(ids[f], at, len).map_err(s),
+        Req::Read(f, at, len) => fs.read(ids[f], at, len).map(|v| v.to_vec()).map_err(s),
         Req::Stat(f) => {
             let id = fs.lookup(ROOT, format!("f{f}").as_bytes()).map_err(s)?;
             assert_eq!(id, ids[f]);
@@ -250,7 +250,7 @@ fn differential(seed: u64, cap: usize, room: usize) -> (u64, u64) {
         match fs.vol.pool.dev.end(runs) {
             Some(w) => {
                 parks += 1;
-                parked.push(&mut fs.vol.pool.dev, w, r);
+                parked.push(&mut fs.vol.pool.dev, w, r).expect("room");
             }
             None => {
                 assert_eq!(got, run(&mut reference, &ids, r), "seed {seed}: {r:?}");
@@ -502,7 +502,7 @@ fn one_completion_makes_one_of_a_thousand_parked_requests_ready() {
         c.begin(0);
         assert!(c.read(addr, &mut buf).is_err());
         let w = c.end(0).expect("a miss");
-        parked.push(&mut c, w, addr);
+        parked.push(&mut c, w, addr).expect("room");
     }
     assert_eq!(parked.len(), 1000);
     assert!(!parked.any_ready(&mut c));
@@ -537,7 +537,7 @@ fn a_request_with_no_room_for_its_read_is_woken_by_a_read_that_ends() {
         c.begin(0);
         assert!(c.read(addr, &mut buf).is_err());
         let w = c.end(0).expect("a miss");
-        parked.push(&mut c, w, addr);
+        parked.push(&mut c, w, addr).expect("room");
     }
     // (the first got the disk's one place; the others have none)
     assert_eq!(c.reading(), 1);

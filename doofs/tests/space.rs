@@ -59,7 +59,7 @@ fn a_full_volume_refuses_cleanly_keeps_its_data_and_frees_on_delete() {
     let mut vol = f.into_volume();
     let v = verify_all(&mut vol.pool, vol.last.root, vol.last.gen).unwrap();
     assert!(v.entries > 0);
-    let rep = check(&mut vol.into_device());
+    let rep = check(&mut vol.into_device()).unwrap();
     assert!(rep.problems.is_empty(), "{:?}", rep.problems);
 }
 
@@ -320,7 +320,7 @@ fn rounds(f: &mut Fs<MemDevice>, files: &[u64], rng: &mut Rng, rounds: usize, wh
 fn finish(f: Fs<MemDevice>) {
     let mut vol = f.into_volume();
     verify_all(&mut vol.pool, vol.last.root, vol.last.gen).unwrap();
-    let rep = check(&mut vol.into_device());
+    let rep = check(&mut vol.into_device()).unwrap();
     assert!(rep.problems.is_empty(), "{:?}", rep.problems);
 }
 

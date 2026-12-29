@@ -68,7 +68,7 @@ jobs:
         with:
           fetch-depth: 0  # the append-only check of docs/records compares with origin/main
       - run: python3 scripts/check_docs.py
-      # FA2 (OD422, docs/reference/ALLOC-ALLOW.md): the daemons' closure links no alloc beyond the not-yet list, and holds no third-party crate the whitelist does
+      # FA2 (OD422, docs/reference/ALLOC-ALLOW.md): the daemons' closure links no alloc (falloc aside), and holds no third-party crate the whitelist does
       # not name. Python only (manifests and Cargo.lock), so it never skips: an edit of the list is a documentation change, and it is what the check reads.
       - name: The alloc check (the daemons' dependency closure)
         run: make alloc-check
@@ -108,6 +108,10 @@ jobs:
       - name: Warnings are errors (OD405)
         run: sh scripts/ci_deny_warnings.sh
       - run: cargo fmt --all -- --check
+      # FA0 (OD422): the alloc check with every third-party crate of the daemons' closure verified from its source. The `docs` job runs it without a
+      # registry (there it can only note "not verified"); here `cargo fetch` fills one and a crate that is not verified fails.
+      - name: The alloc check, strict (third-party sources verified)
+        run: make alloc-check-strict
       - name: Clippy on every host crate (the commit hook's `lint-host`)
         run: make lint-host
       # The feature gate builds the host tests and runs none (OD405); the epic gate runs kcore's here (about 2 minutes) and every other
@@ -738,7 +742,7 @@ jobs:
   # (red epic gate 47630980214: `a` alone ran past its 10 minutes), `a` is what is left; the harness checks each ran only its part), and the release smoke is a twelfth.
   # Budget: 10 minutes each (the docs check enforces it). The one job that held all of it took 9.6 minutes of its 10 on 2026-11-18;
   # a shard that nears the budget is split again by the same mechanism (TESTING.md, "Budgets").
-  # (The fail-demo check, when the harness changed, is the separate job `harness (fail-demo)`.)
+  # (The fail-demo check, when the harness changed, is the separate jobs `harness (fail-demo)`, `, part 2` and `, part 3`.)
   kernel:
     name: kernel (smoke a)
     needs: [changes, qemu]
@@ -2008,6 +2012,42 @@ jobs:
         if: steps.h.outputs.changed == 'true'
         run: |
           make os-boot-test-fail-demo-2
+
+  harness-fail-demo-3:
+    name: harness (fail-demo, part 3)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' && github.event_name == 'pull_request')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Did the harness change?
+        id: h
+        run: |
+          if git diff --name-only "origin/${{ github.base_ref }}...HEAD" | grep -qE '^(scripts/os_boot_test.py|Makefile)$'; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: The Open POSIX Test Suite sources (the kernel-only boot runs the fork cases, and the deliberate failure must be the one failure)
+        if: steps.h.outputs.changed == 'true'
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        if: steps.h.outputs.changed == 'true'
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        if: steps.h.outputs.changed == 'true'
+        with:
+          key: smoke
+      - name: Install QEMU
+        if: steps.h.outputs.changed == 'true'
+        uses: ./.github/actions/install-qemu
+      - name: fail-demo
+        if: steps.h.outputs.changed == 'true'
+        run: |
+          make os-boot-test-fail-demo-3
 
   # The home computer's boot, which only runs when home/ or something shared changed, and (since 2026-12-12) the OS track's two-hart kernel-only boot with the counters
   # near 2^32 (`os-ktest-2`), which runs when the OS changed: this job ran a little over a minute, and `kernel (ktest 4 harts, swap)`, where the boot was, was cancelled

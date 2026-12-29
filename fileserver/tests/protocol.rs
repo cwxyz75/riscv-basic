@@ -1881,7 +1881,8 @@ fn the_account_that_made_a_socket_node_pays_for_it_and_its_handle() {
     b.fs = memfs::Fs::new(memfs::Limits {
         max_nodes: 9,
         ..memfs::Limits::default()
-    });
+    })
+    .unwrap();
     let mut f = Fixture::with(b);
     let live = f.srv.backend.fs.node_count();
     let mut made = Vec::new();
@@ -1919,4 +1920,13 @@ fn the_account_that_made_a_socket_node_pays_for_it_and_its_handle() {
             .status,
         0
     );
+}
+
+/// The node a connection is to be on cannot be held (the disk failed, say): the open answers what failed, not that the request was bad.
+#[test]
+fn an_open_whose_node_cannot_be_held_answers_why() {
+    let mut f = Fixture::new();
+    f.srv.backend.hold_refusal = Some(-114);
+    let root = f.root;
+    assert_eq!(f.open(root, "file", 0, pr::READ), Err(-114));
 }

@@ -58,6 +58,7 @@ fn main() {
         "abi_conformance",
         "kfuzz",
         "init",
+        "initdemo",
         "crash",
         "hello",
         "launcher",
@@ -121,7 +122,7 @@ fn main() {
                 ),
             }
         }
-        if name != "suite" && name != "abi_conformance" && name != "kfuzz" {
+        if !matches!(name, "suite" | "abi_conformance" | "kfuzz" | "initdemo") {
             image_files.push((format!("bin/{name}").into_bytes(), bytes.clone()));
         }
         std::fs::write(out.join(format!("{name}.elf")), bytes).expect("write the embedded program");

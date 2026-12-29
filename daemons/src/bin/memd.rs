@@ -13,10 +13,6 @@
 //! Every decision is logged as one structured line (`memd: ...`) unless the parent asked for quiet (`QUIET=1`).
 #![no_std]
 #![no_main]
-// (the heap-probe API is deprecated by FA4 (OD422); this server converts in its own ticket, FA6-FA13, and keeps the probes until then)
-#![allow(deprecated)]
-
-extern crate alloc;
 
 use proto::memd::{self as pm, Act, Job, Level, Reactor, Stat};
 use proto::startup::Role;
@@ -25,7 +21,7 @@ use rt::abi::signals;
 use rt::service::{self, Core, Req, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
-use svc::{AccountId, Limits, Room};
+use svc::{AccountId, Limits};
 
 static QUIET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 macro_rules! say {
@@ -41,8 +37,6 @@ const PRESSURE_KEY: u64 = 1 << 63;
 const LEVELS: u32 = signals::PRESSURE_NORMAL | signals::PRESSURE_LOW | signals::PRESSURE_CRITICAL;
 // (There is no count of marks, scopes, clients or pagers: scopes and marks come only from trusted callers, a client is one connection of an account
 // of its own, and each insert asks the heap for room first; a pager is a registered client, so there are never more than there are clients.)
-/// What a scope costs the heap, a mark and a pager's entry in the set (a share of the nodes of the maps, and the key).
-const SCOPE_BYTES: usize = 256;
 /// The exit code a job ended by `memd` is given.
 const OOM_EXIT: i32 = -137;
 
@@ -118,13 +112,9 @@ impl Memd {
     }
 
     fn reply(&mut self, rq: Req, txid: u32, status: i32, payload: &[u8]) {
-        // (built without an abort: a reply that does not fit is NO_ROOM, and if not even that fits the connection ends)
-        match pm::try_encode_reply(txid, status, payload) {
-            Some(b) => {
-                let _ = self.core.reply(rq, b, None);
-            }
-            None => self.core.close_conn(rq.key),
-        }
+        // (built on the stack: a shortage of memory neither changes what is answered nor ends the connection)
+        let (b, n) = pm::reply_array(txid, status, payload);
+        let _ = self.core.reply_copy(rq, &b[..n], None);
     }
 
     /// The pass over the marks that a victim is chosen from, and the only place a mark is found ended: a marked job that has ended some other
@@ -192,11 +182,8 @@ impl Memd {
             at = Some(k);
             // (flushed here: inside a request a reply is kept back, and what was counted as sent must be what went; a write that failed closed the
             // connection)
-            let Ok(notice) = pm::encode_notice(level) else {
-                continue;
-            };
-            let sent_to = self.core.send(k, notice, None);
-            self.core.flush();
+            let (notice, n) = pm::reply_array(0, pm::status::OK, &[level as u8]);
+            let sent_to = self.core.send_borrowed(k, &notice[..n]);
             match sent_to {
                 Sent::Closed => {}
                 _ if !self.core.has_conn(k) => {}
@@ -259,15 +246,6 @@ impl Memd {
     /// Mark `job` (a handle this function owns). `false` if the heap has no room for the mark: the handle is closed and nothing changed.
     fn add_mark(&mut self, job: u64, scope: Option<u32>) -> bool {
         let koid = sys::koids(job).a1 as u64;
-        let nodes = svc::tree_ask(
-            &mut service::HeapRoom,
-            pm::Book::MARK_ENTRY,
-            self.book.marks_len(),
-        ) && svc::tree_ask(&mut service::HeapRoom, 8, self.book.scope_marks_len(scope));
-        if !nodes {
-            sys::handle_close(job);
-            return false;
-        }
         match self.book.add_mark(koid, job, scope) {
             Ok(true) => {}
             Ok(false) => {
@@ -446,12 +424,7 @@ impl Service for Memd {
                 Some(pages) => {
                     let Class::Client(scope) = class else { return };
                     let old = self.core.conn(key).and_then(|c| c.pager);
-                    // (a pager is a registered client, so there are at most as many as clients; its entry asks the heap)
-                    if old.is_none()
-                        && !svc::tree_ask(&mut service::HeapRoom, 8, self.book.pagers_len())
-                    {
-                        return self.reply(rq, txid, pm::status::NO_ROOM, &[]);
-                    }
+                    // (a pager is a registered client, so there are at most as many as clients; `pager_set` takes its entry's room first)
                     if let Some(c) = self.core.conn_mut(key) {
                         c.pager = Some(pages);
                     }
@@ -465,13 +438,12 @@ impl Service for Memd {
                     // a pager that registers while the level is bad is asked at once
                     let level = self.level();
                     if level != Level::Normal {
-                        if let Ok(n) = pm::encode_notice(level) {
-                            let _ = self.core.send(key, n, None);
-                            if let Some(c) = self.core.conn_mut(key) {
-                                c.noticed = true;
-                            }
-                            self.book.note_trim(Some(scope));
+                        let (notice, n) = pm::reply_array(0, pm::status::OK, &[level as u8]);
+                        let _ = self.core.send_borrowed(key, &notice[..n]);
+                        if let Some(c) = self.core.conn_mut(key) {
+                            c.noticed = true;
                         }
+                        self.book.note_trim(Some(scope));
                     }
                 }
                 None => self.reply(rq, txid, pm::status::BAD_REQUEST, &[]),
@@ -584,18 +556,8 @@ impl Memd {
             }
         };
         let listener = hs[0];
-        // (the scope's room first: its record, and its account, which `open_account` asks the heap for)
-        let account = if service::HeapRoom.room(SCOPE_BYTES)
-            && svc::tree_ask(
-                &mut service::HeapRoom,
-                pm::Book::SCOPE_ENTRY,
-                self.book.scopes_len(),
-            ) {
-            self.core.open_account(svc::ROOT, Limits::NONE).ok()
-        } else {
-            None
-        };
-        let Some(account) = account else {
+        // (the scope's account first; its record's room is taken by `Book::open_scope` below, and what was made before is undone if there is none)
+        let Ok(account) = self.core.open_account(svc::ROOT, Limits::NONE) else {
             for &h in hs {
                 sys::handle_close(h);
             }
@@ -618,25 +580,29 @@ impl Memd {
             noticed: false,
         };
         // (the listener is a connection of the scope's account, which then lives as long as the listener or a client of it)
-        let listener_key = match self.core.add_conn(listener, account, conn) {
-            Some(k) => {
+        let listener_key = match self.core.try_add_conn(listener, account, conn) {
+            Ok(k) => {
                 if let Some(c) = self.core.conn_mut(k) {
                     c.key = k;
                 }
                 k
             }
-            None => {
+            Err(why) => {
                 sys::handle_close(listener);
                 sys::handle_close(job);
                 if offered {
                     sys::handle_close(hs[2]);
                 }
                 let _ = self.core.accounts().close(account);
-                return self.reply(rq, txid, pm::status::BAD_HANDLE, &[]);
+                let st = match why {
+                    svc::Refuse::Invalid => pm::status::BAD_HANDLE,
+                    _ => pm::status::NO_ROOM,
+                };
+                return self.reply(rq, txid, st, &[]);
             }
         };
         let Ok(opened) = self.book.open_scope(job, account.0) else {
-            // (the probes above said there was room: the heap changed since; the listener's connection and its account go)
+            // (no room for the record: the job's handle, the listener's connection and its account go)
             sys::handle_close(job);
             if offered {
                 sys::handle_close(hs[2]);

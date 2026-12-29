@@ -312,10 +312,30 @@ pub(crate) fn retire_entry_thread() {
     }
 }
 
+/// FA13's negative control: while set, the heap refuses every allocation.
+#[cfg(feature = "fault-alloc-refuse-every")]
+static FAULT_REFUSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Refuse every allocation from now (`true`), or serve them again (`false`).
+#[cfg(feature = "fault-alloc-refuse-every")]
+pub fn fault_refuse(on: bool) {
+    FAULT_REFUSE.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
+fn refusing() -> bool {
+    #[cfg(feature = "fault-alloc-refuse-every")]
+    return FAULT_REFUSE.load(core::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(feature = "fault-alloc-refuse-every"))]
+    false
+}
+
 // SAFETY: blocks come from `heapcore`, which hands out each byte of the mapped range at most once until it is freed, aligned as
 // asked; memory is mapped before it is handed out. The host model checks both.
 unsafe impl GlobalAlloc for UserHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if refusing() {
+            return core::ptr::null_mut();
+        }
         heapcore::alloc(self, cache(), layout.size(), layout.align()) as *mut u8
     }
 
@@ -328,6 +348,9 @@ unsafe impl GlobalAlloc for UserHeap {
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         if heapcore::same_block(layout.size(), layout.align(), new_size) {
             return ptr;
+        }
+        if refusing() {
+            return core::ptr::null_mut();
         }
         let new = heapcore::alloc(self, cache(), new_size, layout.align()) as *mut u8;
         if !new.is_null() {

@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 
 use fileserver::{
-    Backend, Conn, Kind, Lent, Outcome, QueryOut, Req, Sent, Server, Token, Transport,
+    Backend, Conn, Kind, Lent, Outcome, QueryReply, Req, Sent, Server, Token, Transport,
 };
 use proto::file::{self, op, rights as pr, status, StatInfo};
 use std::collections::{BTreeMap, BTreeSet};
@@ -139,6 +139,11 @@ impl Transport<Conn<u32, ()>> for Model {
         Sent::Sent
     }
 
+    fn reply_copy(&mut self, rq: Req, bytes: &[u8], handle: Option<u64>) -> Sent {
+        exempt(|| self.replies.push((rq, bytes.to_vec(), handle)));
+        Sent::Sent
+    }
+
     fn close_handle(&mut self, handle: u64) {
         exempt(|| {
             self.closed_handles.insert(handle);
@@ -230,6 +235,8 @@ pub struct MemBackend {
     /// The model of the lenders (STR17): per node, the connections counted at its read and its write lender, the lenders made and closed (a lender is made when its
     /// count rises from 0 and closed when it falls to 0), and the handles that were answered.
     pub lent: BTreeMap<u32, [u32; 2]>,
+    /// What `conn_added` answers, instead of holding the node.
+    pub hold_refusal: Option<i32>,
     pub lenders_made: u32,
     pub lenders_closed: u32,
     /// Refuse an `open_data` that would make a new lender with this status (the server's job at its limit).
@@ -252,7 +259,7 @@ pub const STREAM_BASE: u64 = 9000;
 impl MemBackend {
     pub fn new() -> MemBackend {
         MemBackend {
-            fs: memfs::Fs::new(memfs::Limits::default()),
+            fs: memfs::Fs::new(memfs::Limits::default()).unwrap(),
             bare: false,
             miss: false,
             miss_wait: 0,
@@ -264,6 +271,7 @@ impl MemBackend {
             closed_conns: 0,
             streams: false,
             stream_refusal: None,
+            hold_refusal: None,
             stream_log: Vec::new(),
             lent: BTreeMap::new(),
             lenders_made: 0,
@@ -363,8 +371,15 @@ impl Backend for MemBackend {
         Ok(())
     }
 
-    fn conn_added(&mut self, node: u32) {
-        let _ = self.fs.retain(node);
+    fn conn_added(&mut self, node: u32) -> Result<(), i32> {
+        if let Some(st) = self.hold_refusal {
+            return Err(st);
+        }
+        self.fs.retain(node).map_err(|e| err_status(e, 0))
+    }
+
+    fn conn_unadded(&mut self, node: u32) {
+        self.fs.release(node);
     }
 
     fn conn_closed(&mut self, conn: Conn<u32, ()>) {
@@ -426,7 +441,7 @@ impl Backend for MemBackend {
 
     fn read_link(&mut self, node: u32, out: &mut FVec<u8>) -> Result<(), i32> {
         let t = self.fs.read_link(node).map_err(|e| err_status(e, 0))?;
-        out.try_extend_from_slice(&t).map_err(|_| -5)
+        out.try_extend_from_slice(t).map_err(|_| -5)
     }
 
     fn create_file(&mut self, dir: u32, name: &[u8]) -> Result<u32, i32> {
@@ -513,8 +528,8 @@ impl Backend for MemBackend {
         self.fs.take_dead_handle()
     }
 
-    fn is_readonly(&mut self, node: u32) -> bool {
-        self.fs.is_readonly(node).unwrap_or(true)
+    fn is_readonly(&mut self, node: u32) -> Result<bool, i32> {
+        self.fs.is_readonly(node).map_err(|e| err_status(e, 0))
     }
 
     fn read_dir(
@@ -549,9 +564,9 @@ impl Backend for MemBackend {
             kind: fileserver::kind_byte(kind_of(fs.kind(node).map_err(e)?)),
             size: fs.size(node).map_err(e)?,
             mtime: fs.mtime(node).map_err(e)?,
-            mode: file::attr_u32(attr(file::ATTR_POSIX_MODE).as_deref()),
-            uid: file::attr_u32(attr(file::ATTR_POSIX_UID).as_deref()),
-            gid: file::attr_u32(attr(file::ATTR_POSIX_GID).as_deref()),
+            mode: file::attr_u32(attr(file::ATTR_POSIX_MODE)),
+            uid: file::attr_u32(attr(file::ATTR_POSIX_UID)),
+            gid: file::attr_u32(attr(file::ATTR_POSIX_GID)),
             ino: u64::from(node) + 1,
             dev: VOLUME,
         })
@@ -623,7 +638,7 @@ impl Backend for MemBackend {
             .fs
             .attr_get(node, name)
             .map_err(|e| err_status(e, name.len()))?;
-        out.try_extend_from_slice(&v).map_err(|_| -5)?;
+        out.try_extend_from_slice(v).map_err(|_| -5)?;
         Ok(ty as u8)
     }
 
@@ -646,10 +661,7 @@ impl Backend for MemBackend {
             return Err(abi::status::Status::NotSupported.code());
         }
         let names = self.fs.attr_list(node).map_err(|e| err_status(e, 0))?;
-        for n in names
-            .iter()
-            .filter(|n| after.is_empty() || n.as_slice() > after)
-        {
+        for n in names.filter(|n| after.is_empty() || *n > after) {
             if !visit(n) {
                 break;
             }
@@ -669,21 +681,13 @@ impl Backend for MemBackend {
             .map_err(|e| err_status(e, name.len()))
     }
 
-    fn query(
-        &mut self,
-        node: u32,
-        q: &file::Query<'_>,
-        emit: &mut dyn FnMut(QueryOut<'_>) -> Result<(), i32>,
-    ) -> Result<(), i32> {
+    fn query(&mut self, node: u32, q: &file::Query<'_>, reply: &mut QueryReply) -> Result<(), i32> {
         if self.bare {
             return Err(abi::status::Status::NotSupported.code());
         }
         let term = match q.term {
-            file::QueryTerm::Eq(v) => memfs::Term::Eq(v.to_vec()),
-            file::QueryTerm::Range { lo, hi } => memfs::Term::Range {
-                lo: lo.map(<[u8]>::to_vec),
-                hi: hi.map(<[u8]>::to_vec),
-            },
+            file::QueryTerm::Eq(v) => memfs::Term::Eq(v),
+            file::QueryTerm::Range { lo, hi } => memfs::Term::Range { lo, hi },
         };
         let max = usize::try_from(q.max).unwrap_or(usize::MAX);
         let r = self
@@ -696,24 +700,19 @@ impl Backend for MemBackend {
                 max,
             )
             .map_err(|e| err_status(e, 0))?;
-        let hits: Vec<file::QueryHit<'_>> = r
-            .hits
-            .iter()
-            .map(|h| file::QueryHit {
-                key: &h.key,
-                id: u64::from(h.id),
-                path: &h.path,
-            })
-            .collect();
+        let mut taken = 0;
+        for h in r.hits.iter() {
+            if !reply.hit(&h.key, u64::from(h.id), &h.path) {
+                break;
+            }
+            taken += 1;
+        }
         let resume = r
             .resume
             .as_ref()
             .map(|(k, id)| (k.as_slice(), u64::from(*id)));
-        emit(QueryOut {
-            hits: &hits,
-            resume,
-            more: r.more,
-        })
+        let whole = taken == r.hits.len();
+        reply.finish(resume.filter(|_| whole), r.more || !whole)
     }
 }
 

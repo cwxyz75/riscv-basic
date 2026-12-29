@@ -2,19 +2,21 @@
 """FA2 (OD422, FA0): the dependency check that keeps the daemons free of `alloc`. No network and no build: it reads manifests and `Cargo.lock`.
 
 The owner's rule is that a daemon refuses with NO_MEMORY and keeps running. Rust's ordinary collections cannot report a refused allocation, so the rule is
-kept by structure: only the `falloc` crate declares `extern crate alloc`, and everything a daemon links is either alloc-free or on a list that only shrinks.
+kept by structure: only the `falloc` crate declares `extern crate alloc`, and everything else a daemon links is alloc-free.
 This script computes what the `daemons` package links and holds it to `docs/reference/ALLOC-ALLOW.md`:
 
   * the closure of `daemons/Cargo.toml` over normal dependencies (resolved features included; dev-dependencies, build-dependencies and `cfg(loom)` or
     `cfg(shuttle)` dependencies are not part of what the user target links);
-  * every workspace crate in the closure: no file of its `src/` may contain `extern crate alloc`, `::alloc::` or `alloc::`, unless the crate is `falloc` or is
-    on the not-yet list; a crate on the list that no longer links alloc (or left the closure) must come off it;
-  * every daemon (each `daemons/src/bin/*.rs` and the modules it includes with `#[path]`): the same, with the not-yet list's `daemon` rows;
-  * every third-party crate in the closure (from `Cargo.lock`): it must be on the whitelist, at the version its line says;
+  * every workspace crate in the closure: no file of its `src/` may contain `extern crate alloc`, `::alloc::` or `alloc::`, unless the crate is `falloc`;
+  * every daemon (each `daemons/src/bin/*.rs` and the modules it includes with `#[path]`): the same;
+  * every third-party crate in the closure (from `Cargo.lock`): it must be on the whitelist, at the version its line says, the line saying "no alloc"; and,
+    where cargo's registry holds its source, no `extern crate alloc` in it may be compiled with the features the closure enables;
   * `into_box`, `from_box` and `try_to_vec` (falloc's calls whose types are `alloc`'s, which need no import to use) in a daemon or an alloc-free crate;
   * `or_abort` (the named startup helper): each daemon's count is printed, and may not rise above the table's.
 
-    alloc_check.py              check the tree (the commit hook and the feature gate run this)
+    alloc_check.py              check the tree (the commit hook and CI's `docs` job run this; a crate with no source in cargo's registry is only noted)
+    alloc_check.py --strict     the same, but a third-party crate that cannot be verified from its source is a failure (the feature gate: `make
+                                alloc-check-strict`, after `cargo fetch`, in CI's `host` job)
     alloc_check.py --report     also print the closure and every daemon's state
     alloc_check.py --self-test  plant each fault in a temporary tree and check that each fails (`make docs-check` runs this)
 
@@ -23,6 +25,7 @@ This script computes what the `daemons` package links and holds it to `docs/refe
 import contextlib
 import os
 import re
+import shutil
 import sys
 import tempfile
 
@@ -371,42 +374,15 @@ class Workspace:
         want = {top: (set(), True)}  # crate -> (features asked for, default features on)
         third, enabled = set(), {}
         self.sigs = {}
+        self.requests = []
         changed = True
         while changed:
             changed = False
             third = set()
             for name in list(want):
                 feats, default = want[name]
-                table = self.crates[name]["man"].get("features", {})
                 deps = self.deps(name)
-                optional = {k for _, k, d in deps if d.get("optional")}
-                explicit = {e[4:] for fl in table.values() for e in fl if e.startswith("dep:")}
-                on = set(feats) | ({"default"} if default and "default" in table else set())
-                dep_on, dep_feats, weak = set(), {}, []
-                stack = list(on)
-                seen = set()
-                while stack:
-                    f = stack.pop()
-                    if f in seen:
-                        continue
-                    seen.add(f)
-                    if f in optional and f not in explicit:
-                        dep_on.add(f)  # the implicit feature of an optional dependency
-                    for e in table.get(f, []):
-                        if e.startswith("dep:"):
-                            dep_on.add(e[4:])
-                        elif "/" in e:
-                            d, ft = e.split("/", 1)
-                            if d.endswith("?"):
-                                weak.append((d[:-1], ft))
-                            else:
-                                dep_on.add(d)
-                                dep_feats.setdefault(d, set()).add(ft)
-                        else:
-                            stack.append(e)
-                for d, ft in weak:
-                    if d in dep_on or d not in optional:
-                        dep_feats.setdefault(d, set()).add(ft)
+                seen, dep_on, dep_feats = expand(self.crates[name]["man"].get("features", {}), deps, feats, default)
                 enabled[name] = seen
                 for pkg, key, d in deps:
                     if d.get("optional") and key not in dep_on:
@@ -421,17 +397,28 @@ class Workspace:
                             changed = True
                     else:
                         third.add(pkg)
-                        sig = "default-features=%s features=%s" % ("on" if d.get("default-features", True) else "off", ",".join(sorted(d.get("features", []))) or "none")
+                        asked = set(d.get("features", [])) | dep_feats.get(key, set())
+                        self.requests.append((pkg, frozenset(asked), d.get("default-features", True)))
+                        sig = "default-features=%s features=%s" % ("on" if d.get("default-features", True) else "off", ",".join(sorted(asked)) or "none")
                         self.sigs.setdefault(pkg, set()).add(sig)
         return want, third
 
     def third_party(self, names):
-        """Package (name, version) of the lock reachable from these third-party names."""
+        """(Package (name, version) of the lock reachable from these third-party names, the problems: a name the check cannot follow to a `source`,
+        as a `[patch]` to a local path leaves it, would otherwise drop out of the closure unverified)."""
         by_name = {}
         for p in self.lock:
-            if "source" in p:
-                by_name.setdefault(p["name"], []).append(p)
-        out, todo = {}, [p for n in sorted(names) for p in by_name.get(n, [])]
+            by_name.setdefault(p["name"], []).append(p)
+        bad = []
+
+        def find(spec):
+            parts = spec.split()
+            hit = [q for q in by_name.get(parts[0], []) if len(parts) < 2 or q["version"] == parts[1]]
+            if not hit or any("source" not in q and q["name"] not in self.crates for q in hit):
+                bad.append("third-party crate `%s` has no `source` in Cargo.lock (a `[patch]` or path override?): the check cannot verify it" % parts[0])
+            return [q for q in hit if "source" in q]
+
+        out, todo = {}, [p for n in sorted(names) for p in find(n)]
         while todo:
             p = todo.pop()
             k = (p["name"], p["version"])
@@ -439,11 +426,8 @@ class Workspace:
                 continue
             out[k] = p
             for d in p.get("dependencies", []):
-                parts = d.split()
-                for q in by_name.get(parts[0], []):
-                    if len(parts) < 2 or q["version"] == parts[1]:
-                        todo.append(q)
-        return out
+                todo += find(d)
+        return out, sorted(set(bad))
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -451,16 +435,16 @@ class Workspace:
 
 
 def parse_allow(root):
-    """(whitelist {name: (version, why)}, not-yet crates {name: why}, not-yet daemons {name: why}, or_abort {daemon: count}, problems)."""
+    """(whitelist {name: (version, why)}, or_abort {daemon: count}, problems)."""
     p = os.path.join(root, ALLOW)
     if not os.path.exists(p):
-        return {}, {}, {}, {}, ["%s is missing" % ALLOW]
-    white, crates, daemons, aborts, bad = {}, {}, {}, {}, []
+        return {}, {}, ["%s is missing" % ALLOW]
+    white, aborts, bad = {}, {}, []
     section = None
     for n, line in enumerate(read(p).splitlines(), 1):
         if line.startswith("## "):
             h = line[3:].lower()
-            section = "white" if "whitelist" in h else "notyet" if "not yet" in h else "abort" if "or_abort" in h else None
+            section = "white" if "whitelist" in h else "abort" if "or_abort" in h else None
             continue
         if section == "white" and line.startswith("- "):
             m = re.match(r"- `([A-Za-z0-9_.-]+) (\d[^`\s]*)` [\u2014-] (\S.*)$", line)
@@ -468,39 +452,188 @@ def parse_allow(root):
                 bad.append("%s:%d: a whitelist line is - `name version` \u2014 why: %r" % (ALLOW, n, line))
             else:
                 white[m.group(1)] = (m.group(2), m.group(3))
-        elif section == "notyet" and line.startswith("- "):
-            m = re.match(r"- (crate|daemon) `([A-Za-z0-9_.-]+)` [\u2014-] (\S.*)$", line)
-            if not m:
-                bad.append("%s:%d: a not-yet line is - crate|daemon `name` \u2014 the ticket that converts it: %r" % (ALLOW, n, line))
-            else:
-                (crates if m.group(1) == "crate" else daemons)[m.group(2)] = m.group(3)
+                if "no alloc" not in m.group(3):
+                    bad.append("%s:%d: the whitelist is of crates with no alloc: `%s`'s line does not say \"no alloc\"" % (ALLOW, n, m.group(1)))
         elif section == "abort" and line.startswith("|"):
             cells = [c.strip() for c in line.strip().strip("|").split("|")]
             if len(cells) == 2 and cells[1].isdigit():
                 aborts[cells[0].strip("`")] = int(cells[1])
-    return white, crates, daemons, aborts, bad
+    return white, aborts, bad
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------
+# A third-party crate's source: is an `extern crate alloc` in it compiled with the features the closure enables?
+
+
+def registry_dirs():
+    home = os.environ.get("CARGO_HOME") or os.path.join(os.path.expanduser("~"), ".cargo")
+    src = os.path.join(home, "registry", "src")
+    return [os.path.join(src, d) for d in sorted(os.listdir(src))] if os.path.isdir(src) else []
+
+
+def source_of(name, version, dirs):
+    for d in dirs:
+        p = os.path.join(d, "%s-%s" % (name, version))
+        if os.path.isfile(os.path.join(p, "Cargo.toml")):
+            return p
+    return None
+
+
+def manifest_of(src):
+    # (published manifests carry their descriptions as multi-line strings, which the small reader does not read; nothing here needs their text)
+    return parse_toml(re.sub(r'(?s)(\"\"\"|\'\'\').*?\1', '""', read(os.path.join(src, "Cargo.toml"))))
+
+
+def expand(table, deps, feats, default):
+    """One crate's features resolved: (the features on, the optional dependencies they turn on, {dependency key: features asked of it}). `deps` is
+    [(package, key, dependency table)]."""
+    optional = {k for _, k, d in deps if d.get("optional")}
+    explicit = {e[4:] for fl in table.values() for e in fl if e.startswith("dep:")}
+    stack = list(set(feats) | ({"default"} if default and "default" in table else set()))
+    seen, dep_on, dep_feats, weak = set(), set(), {}, []
+    while stack:
+        f = stack.pop()
+        if f in seen:
+            continue
+        seen.add(f)
+        if f in optional and f not in explicit:
+            dep_on.add(f)  # the implicit feature of an optional dependency
+        for e in table.get(f, []):
+            if e.startswith("dep:"):
+                dep_on.add(e[4:])
+            elif "/" in e:
+                d, ft = e.split("/", 1)
+                if d.endswith("?"):
+                    weak.append((d[:-1], ft))
+                else:
+                    dep_on.add(d)
+                    dep_feats.setdefault(d, set()).add(ft)
+                    # (cargo turns the feature of an optional dependency's own name on too, unless `dep:` hides it)
+                    if d in table or (d in optional and d not in explicit):
+                        stack.append(d)
+            else:
+                stack.append(e)
+    for d, ft in weak:
+        if d in dep_on or d not in optional:
+            dep_feats.setdefault(d, set()).add(ft)
+    return seen, dep_on, dep_feats
+
+
+def third_features(packages, requests, dirs):
+    """{(name, version): the features on} for the third-party packages whose source is there, from what the workspace asks of them."""
+    by_name = {}
+    for name, version in packages:
+        by_name.setdefault(name, []).append(version)
+    want = {}  # (name, version) -> (features, default)
+    todo = []
+
+    def ask(name, feats, default):
+        for v in by_name.get(name, []):
+            old = want.get((name, v))
+            new = (set(feats) | (old[0] if old else set()), default or bool(old and old[1]))
+            if old != new:
+                want[(name, v)] = new
+                todo.append((name, v))
+
+    for name, feats, default in requests:
+        ask(name, feats, default)
+    on = {}
+    while todo:
+        name, v = todo.pop()
+        src = source_of(name, v, dirs)
+        if not src:
+            continue
+        man = manifest_of(src)
+        # (every target's dependencies: a feature asked for on another target is taken as on, which can only refuse more)
+        tabs = [man.get("dependencies", {})] + [t.get("dependencies", {}) for t in man.get("target", {}).values()]
+        deps = [(d.get("package", k), k, d) for tab in tabs for k, d in ((k, {"version": d} if isinstance(d, str) else d) for k, d in tab.items())]
+        seen, dep_on, dep_feats = expand(man.get("features", {}), deps, *want[(name, v)])
+        on[(name, v)] = seen
+        for pkg, key, d in deps:
+            if d.get("optional") and key not in dep_on:
+                continue
+            ask(pkg, set(d.get("features", [])) | dep_feats.get(key, set()), d.get("default-features", True))
+    return on
+
+
+def cfg_holds(expr, features):
+    """A `cfg` predicate over features (`feature = "x"`, all, any, not, test): False only when the features decide it is off. Anything else is
+    unknown, also under `not`, so that it cannot hide an import."""
+    toks = re.findall(r'[A-Za-z_][A-Za-z0-9_]*|"[^"]*"|[(),=]', expr)
+
+    def pred(i):  # -> (True, False or None for unknown, the next token)
+        word = toks[i]
+        i += 1
+        if i < len(toks) and toks[i] == "(":
+            vals, i = [], i + 1
+            while toks[i] != ")":
+                v, i = pred(i)
+                vals.append(v)
+                if toks[i] == ",":
+                    i += 1
+            i += 1
+            if word == "all":
+                return (False if False in vals else None if None in vals else True), i
+            if word == "any":
+                return (True if True in vals else None if None in vals else False), i
+            if word == "not":
+                return (None if vals[0] is None else not vals[0]), i
+            return None, i
+        if i < len(toks) and toks[i] == "=":
+            val = toks[i + 1].strip('"')
+            return (val in features if word == "feature" else None), i + 2
+        return (False if word == "test" else None), i
+
+    return pred(0)[0] is not False
+
+
+def library_files(src):
+    """A crate's library sources: `src/`, and the directory of `[lib] path` when that is elsewhere."""
+    files = list(rust_files(os.path.join(src, "src")))
+    lib = manifest_of(src).get("lib", {}).get("path")
+    if lib:
+        root = os.path.normpath(os.path.join(src, lib))
+        if root not in files:
+            files += list(rust_files(os.path.dirname(root)))
+    return files
+
+
+def alloc_imports(files, features):
+    """The files that declare `extern crate alloc` under no `cfg` that the features turn off."""
+    out = []
+    for p in files:
+        text = strip_rust(read(p), strings=False)
+        for m in re.finditer(r"\bextern\s+crate\s+alloc\b", text):
+            # the attributes right above it
+            head = re.sub(r"\bpub(\s*\([^()]*\))?$", "", text[: m.start()].rstrip()).rstrip()
+            gated = False
+            while head.endswith("]"):
+                depth, i = 0, len(head) - 1
+                while i >= 0:
+                    depth += {"]": 1, "[": -1}.get(head[i], 0)
+                    if depth == 0:
+                        break
+                    i -= 1
+                attr = head[i + 1 : -1].strip()
+                if attr.startswith("cfg(") and not cfg_holds(attr[4:-1], features):
+                    gated = True
+                head = head[:i].rstrip().rstrip("#").rstrip()
+            if not gated:
+                out.append(p)
+    return out
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------------------------
 
 
-def check(root, report=False):
+def check(root, report=False, registry=None, strict=False):
     """The problems of the tree at `root` (a list of lines; empty is a pass), and the report lines."""
     errs, rep = [], []
     ws = Workspace(root)
     if PACKAGE not in ws.crates:
         return ["the workspace has no `%s` package" % PACKAGE], rep
-    white, nycrates, nydaemons, table, bad = parse_allow(root)
+    white, table, bad = parse_allow(root)
     errs += bad
-    for n_, why in list(nycrates.items()) + list(nydaemons.items()):
-        ids = re.findall(r"\b[A-Z]{1,5}\d+\b", why)
-        wdir = os.path.join(root, "work")
-        if not ids:
-            errs.append("not-yet row `%s` names no ticket (the one that converts it)" % n_)
-        elif os.path.isdir(wdir):
-            for i_ in ids:
-                if not os.path.exists(os.path.join(wdir, i_ + ".md")):
-                    errs.append("not-yet row `%s` names %s, which is not a work item (work/%s.md)" % (n_, i_, i_))
     rel = lambda p: os.path.relpath(p, root)
 
     pins = [os.path.join(root, d, "rust-toolchain.toml") for d in ("init", PACKAGE)]
@@ -522,20 +655,12 @@ def check(root, report=False):
             files += list(rust_files(os.path.dirname(os.path.join(cdir, lib))))
         alloc, hatch, _ = scan(files)
         linking[c] = alloc
-        if alloc and c not in nycrates:
+        if alloc:
             errs.append(
-                "crate `%s` links alloc (%s%s) and is in the daemons' closure: convert it to `falloc`, or (a crate that is not yet converted) add"
-                " `- crate `%s` \u2014 <the ticket that converts it>` to the not-yet list of %s" % (c, rel(alloc[0]), ", ..." if len(alloc) > 1 else "", c, ALLOW)
+                "crate `%s` links alloc (%s%s) and is in the daemons' closure: convert it to `falloc`" % (c, rel(alloc[0]), ", ..." if len(alloc) > 1 else "")
             )
-        if hatch and c not in nycrates:
+        if hatch:
             errs.append("crate `%s` uses `into_box`, `from_box` or `try_to_vec` (%s): they hand out `alloc` types" % (c, rel(hatch[0])))
-    for c in sorted(nycrates):
-        if c not in want:
-            errs.append("not-yet crate `%s` is not in the daemons' closure: take it off the list of %s" % (c, ALLOW))
-        elif c != EXEMPT and not linking.get(c):
-            errs.append("not-yet crate `%s` no longer links alloc: take it off the list of %s" % (c, ALLOW))
-    if EXEMPT in nycrates:
-        errs.append("`%s` is the one crate that links alloc by design; it is not on the not-yet list" % EXEMPT)
 
     # 2. the daemons' own files
     pdir = ws.crates[PACKAGE]["dir"]
@@ -554,15 +679,10 @@ def check(root, report=False):
         d = os.path.splitext(os.path.basename(b))[0]
         names.add(d)
         alloc, hatch, aborts = scan(module_files(b))
-        rep.append("daemon %-9s alloc=%-3s or_abort=%d%s" % (d, "yes" if alloc else "no", aborts, "  (not yet: %s)" % nydaemons[d] if d in nydaemons else ""))
-        if alloc and d not in nydaemons:
-            errs.append(
-                "daemon `%s` links alloc (%s): use `falloc`, or (a daemon not yet converted) add `- daemon `%s` \u2014 <ticket>` to the not-yet list of %s"
-                % (d, rel(alloc[0]), d, ALLOW)
-            )
-        if not alloc and d in nydaemons:
-            errs.append("not-yet daemon `%s` no longer links alloc: take it off the list of %s" % (d, ALLOW))
-        if hatch and d not in nydaemons:
+        rep.append("daemon %-9s alloc=%-3s or_abort=%d" % (d, "yes" if alloc else "no", aborts))
+        if alloc:
+            errs.append("daemon `%s` links alloc (%s): use `falloc`" % (d, rel(alloc[0])))
+        if hatch:
             errs.append("daemon `%s` uses `into_box`, `from_box` or `try_to_vec` (%s): they hand out `alloc` types" % (d, rel(hatch[0])))
         if d not in table:
             errs.append("daemon `%s` has no row in the or_abort table of %s (it has %d sites)" % (d, ALLOW, aborts))
@@ -570,18 +690,47 @@ def check(root, report=False):
             errs.append("daemon `%s` has %d `or_abort` sites, the table of %s says %d: each is a startup site to review; update the table in the same change" % (d, aborts, ALLOW, table[d]))
         elif aborts < table[d]:
             errs.append("daemon `%s` has %d `or_abort` sites, fewer than the table of %s says (%d): lower the table" % (d, aborts, ALLOW, table[d]))
-    for d in sorted(set(nydaemons) | set(table)):
+    for d in sorted(table):
         if d not in names:
             errs.append("%s names daemon `%s`, which has no file in daemons/src/bin" % (ALLOW, d))
 
     # 3. the third-party crates
-    pk = ws.third_party(third)
+    pk, bad = ws.third_party(third)
+    errs += bad
     for (name, ver), _ in sorted(pk.items()):
         w = white.get(name)
         if w is None:
             errs.append("third-party crate `%s %s` is in the daemons' closure and not on the whitelist of %s: justify it there, or do not depend on it" % (name, ver, ALLOW))
         elif w[0] != ver:
             errs.append("third-party crate `%s` is at %s in Cargo.lock and the whitelist of %s says %s: look at what changed, then write the new version" % (name, ver, ALLOW, w[0]))
+    dirs = registry_dirs() if registry is None else registry
+    on = third_features(list(pk), ws.requests, dirs)
+    # (a crate with no source hides what it asks of the crates below it, so none of those is verified either)
+    unseen = set()
+    todo = [k for k in pk if not source_of(k[0], k[1], dirs) or not library_files(source_of(k[0], k[1], dirs))]
+    while todo:
+        k = todo.pop()
+        if k in unseen:
+            continue
+        unseen.add(k)
+        for d in pk[k].get("dependencies", []):
+            parts = d.split()
+            todo += [q for q in pk if q[0] == parts[0] and (len(parts) < 2 or q[1] == parts[1])]
+    for name, ver in sorted(pk):
+        src = source_of(name, ver, dirs)
+        files = library_files(src) if src else []
+        hit = alloc_imports(files, on.get((name, ver), set()))
+        if hit:
+            errs.append(
+                "third-party crate `%s %s` declares `extern crate alloc` in %s with the features the closure enables (%s): it is not alloc-free"
+                % (name, ver, os.path.relpath(hit[0], src), ", ".join(sorted(on.get((name, ver), set()))) or "none")
+            )
+    if unseen:
+        what = "no source in cargo's registry (of it, or of a crate that depends on it), so \"no alloc\" is not verified here: %s" % ", ".join("%s %s" % k for k in sorted(unseen))
+        if strict:
+            errs.append("%s (--strict: run `cargo fetch --locked` first)" % what)
+        else:
+            rep.append("note: " + what)
     rep[0] = "closure of %s: %d workspace crates, %d third-party packages" % (PACKAGE, len(members), len(pk))
     for name, sigs in sorted(ws.sigs.items()):
         why = white.get(name, ("", ""))[1]
@@ -634,11 +783,6 @@ ALLOW_MD = """# The allow-list
 - `tp 1.2.3` \u2014 [direct: default-features=off features=none] no alloc
 - `tpleaf 0.1.0` \u2014 no alloc
 
-## Not yet converted
-
-- crate `old` \u2014 FA99
-- daemon `d2` \u2014 FA98
-
 ## or_abort sites
 
 | daemon | sites |
@@ -655,15 +799,15 @@ def build(root, fault=None):
         with open(p, "w", encoding="utf-8") as f:
             f.write(text)
 
-    members = ["daemons", "falloc", "good", "old", "bad", "gated"]
+    members = ["daemons", "falloc", "good", "bad", "gated"]
     w("Cargo.toml", "[workspace]\nmembers = [%s]\n" % ", ".join('"%s"' % m for m in members))
     lock = LOCK
-    deps = '\ngood = { path = "../good" }\nfalloc = { path = "../falloc" }\nold = { path = "../old" }\ntp = { version = "1", default-features = false }\n'
+    deps = '\ngood = { path = "../good" }\nfalloc = { path = "../falloc" }\ntp = { version = "1", default-features = false }\n'
     deps += 'gated = { path = "../gated", default-features = false }\n'
     tables = "\n[target.'cfg(any(loom, shuttle))'.dependencies]\nunlisted = \"9\"\n\n[target.'cfg(loom)'.dependencies]\nunlisted = \"9\"\n\n[dev-dependencies]\nbad = { path = \"../bad\" }\n"
     allow = ALLOW_MD
-    d1 = "#![no_std]\nuse falloc::FVec;\nfn main() {}\n"
-    d2 = 'extern crate alloc;\n#[path = "../m.rs"]\nmod m;\nfn main() { x.or_abort(); }\n'
+    d1 = '#![no_std]\n#[path = "../m.rs"]\nmod m;\nuse falloc::FVec;\nfn main() {}\n'
+    d2 = "#![no_std]\nfn main() { x.or_abort(); }\n"
     m = "// alloc:: in prose and \"alloc::vec\" in a string are nothing\nuse core::alloc::Layout;\n"
     good = "use falloc::FVec;\npub fn f() { let _ = core::alloc::Layout::new::<u8>(); }\n"
     gated_dep = '[dependencies]\nbad = { path = "../bad", optional = true }\n\n[features]\ndefault = []\nheap = ["dep:bad"]\n'
@@ -673,8 +817,6 @@ def build(root, fault=None):
         deps += 'ghost = { path = "../ghost" }\n'
     if fault == "tp-features":
         deps = deps.replace('tp = { version = "1", default-features = false }', 'tp = { version = "1", default-features = false, features = ["std"] }')
-    if fault == "left-closure":
-        deps = deps.replace('old = { path = "../old" }\n', "")
     if fault in ("feature-slash", "feature-weak"):
         deps = deps.replace('default-features = false }\n', 'features = ["heap"] }\n', 1) if False else deps.replace('gated = { path = "../gated", default-features = false }', 'gated = { path = "../gated", features = ["heap"] }')
         gated_dep = '[dependencies]\nbad = { path = "../bad", optional = true }\n\n[features]\nheap = ["%s"]\n' % ("bad/extra" if fault == "feature-slash" else "bad?/extra")
@@ -685,6 +827,9 @@ def build(root, fault=None):
     if fault == "unlisted-tp":
         deps += 'unlisted = "9"\n'
         lock = lock.replace(' "tpleaf",\n', ' "tpleaf",\n "unlisted",\n')
+    if fault in ("no-source", "no-source-below"):
+        name = 'name = "%s"\nversion = "%s"\n' % (("tp", "1.2.3") if fault == "no-source" else ("tpleaf", "0.1.0"))
+        lock = lock.replace(name + 'source = "registry+https://github.com/rust-lang/crates.io-index"\n', name)
     if fault == "tp-version":
         lock = lock.replace('version = "1.2.3"', 'version = "1.2.4"')
     if fault == "alloc-daemon":
@@ -693,26 +838,16 @@ def build(root, fault=None):
         d1 += "use alloc::vec::Vec;\n"
     if fault == "alloc-daemon-module":
         m += "use alloc::vec::Vec;\n"
-        d1 = '#[path = "../m.rs"]\nmod m;\n' + d1
     if fault == "hatch":
         d1 += "fn g(v: &ChunkVec<u8>) { let _ = v.try_to_vec(); }\n"
     if fault == "string-comment":
-        d1 = '#[path = "../m.rs"]\nmod m;\n' + d1
         m += "use alloc::vec::Vec;\n"
         d1 = d1.replace("fn main() {}", 'fn main() { let _s = "a/*b"; }')
         d1 = '#![no_std]\nfn first() { let _s = "a/*b"; }\n' + d1
-    if fault == "stale-crate":
-        allow = allow.replace("- crate `old` \u2014 FA99\n", "- crate `old` \u2014 FA99\n- crate `good` \u2014 FA97\n")
-    if fault == "stale-daemon":
-        d2 = '#[path = "../m.rs"]\nmod m;\nfn main() { x.or_abort(); }\n'
     if fault == "or-abort-rise":
         d2 += "fn h() { y.or_abort(); }\n"
     if fault == "or-abort-fall":
         d2 = d2.replace("x.or_abort()", "x")
-    if fault == "old-clean":
-        pass  # `old` listed and still linking alloc: passes
-    if fault == "falloc-exempt":
-        pass
     w("daemons/Cargo.toml", '[package]\nname = "daemons"\nversion = "0.1.0"\n\n[dependencies]' + deps + tables)
     w("daemons/src/bin/d1.rs", d1)
     w("daemons/src/bin/d2.rs", d2)
@@ -726,24 +861,47 @@ def build(root, fault=None):
     w("falloc/src/lib.rs", "extern crate alloc;\npub struct FVec;\n")
     w("good/Cargo.toml", '[package]\nname = "good"\nversion = "0.1.0"\n\n[dependencies]\nfalloc = { path = "../falloc" }\n')
     w("good/src/lib.rs", good)
-    w("old/Cargo.toml", '[package]\nname = "old"\nversion = "0.1.0"\n')
-    w("old/src/lib.rs", "extern crate alloc;\nuse alloc::vec::Vec;\n" if fault != "old-gone" else "pub fn f() {}\n")
     w("bad/Cargo.toml", '[package]\nname = "bad"\nversion = "0.1.0"\n')
     w("bad/src/lib.rs", "extern crate alloc;\n")
     w("gated/Cargo.toml", '[package]\nname = "gated"\nversion = "0.1.0"\n\n' + gated_dep)
     w("gated/src/lib.rs", "pub fn f() {}\n")
     w("Cargo.lock", lock)
+    if fault == "tp-says-nothing":
+        allow = allow.replace("- `tpleaf 0.1.0` \u2014 no alloc", "- `tpleaf 0.1.0` \u2014 small")
     w(ALLOW, allow)
+    # the registry: `tp` declares alloc behind its `heavy` feature only, and `tpleaf` behind `alloc`, which nothing asks for
+    w("registry/tp-1.2.3/Cargo.toml", '[package]\nname = "tp"\nversion = "1.2.3"\ndescription = """\ntwo\nlines"""\n\n[features]\nstd = []\n\n[dependencies.tpleaf]\nversion = "0.1"\n')
+    w("registry/tp-1.2.3/src/lib.rs", '#![no_std]\n// extern crate alloc; in prose\n#[cfg(feature = "heavy")]\n#[macro_use]\nextern crate alloc;\n')
+    leaf = '#![no_std]\n#[cfg(all(feature = "alloc", not(test)))]\nextern crate alloc;\n'
+    if fault == "tp-alloc":
+        leaf = "#![no_std]\nextern crate alloc;\n"
+    if fault == "tp-not-unknown":
+        leaf = '#![no_std]\n#[cfg(not(target_os = "windows"))]\nextern crate alloc;\n'
+    if fault == "tp-pub-gated":
+        leaf = '#![no_std]\n#[cfg(feature = "alloc")]\npub extern crate alloc;\n'
+    if fault == "tp-dep-slash":
+        leaf = '#![no_std]\n#[cfg(feature = "opt")]\nextern crate alloc;\n'
+    if fault == "tp-lib-path":
+        w("registry/tpleaf-0.1.0/lib/lib.rs", "#![no_std]\nextern crate alloc;\n")
+    leafman = '[package]\nname = "tpleaf"\nversion = "0.1.0"\n\n[features]\nalloc = []\n'
+    if fault == "tp-dep-slash":
+        leafman += 'default = ["opt/x"]\n\n[dependencies.opt]\nversion = "1"\noptional = true\n'
+    if fault == "tp-lib-path":
+        leafman += '\n[lib]\npath = "lib/lib.rs"\n'
+    w("registry/tpleaf-0.1.0/Cargo.toml", leafman)
+    w("registry/tpleaf-0.1.0/src/lib.rs", leaf)
 
 
 def self_test():
     ok = True
 
-    def run(fault):
+    def run(fault, strict=False, missing=()):
         with tempfile.TemporaryDirectory() as t:
             build(t, fault)
+            for m in missing:
+                shutil.rmtree(os.path.join(t, "registry", m))
             try:
-                return check(t)[0]
+                return check(t, registry=[os.path.join(t, "registry")], strict=strict)[0]
             except Refuse as e:
                 return [str(e)]
 
@@ -763,7 +921,6 @@ def self_test():
     expect("not-loom", "names loom or shuttle in a form")  # `cfg(not(loom))` is linked: refused, not skipped (only `cfg(loom)`, `cfg(shuttle)` and `any` of them are)
     expect("ghost", "not a workspace member")
     expect("tp-features", "[direct: default-features=off features=std]")
-    expect("left-closure", "not-yet crate `old` is not in the daemons' closure")
     expect("feature-slash", "crate `bad` links alloc")  # `dep/feature` turns an optional dependency on
     expect("feature-weak", None)  # `dep?/feature` does not
     expect("string-comment", "daemon `d1` links alloc")  # `/*` in a string is not a comment that hides a `#[path]` module
@@ -776,11 +933,32 @@ def self_test():
     expect("alloc-daemon-use", "daemon `d1` links alloc")
     expect("alloc-daemon-module", "daemon `d1` links alloc")  # a module the daemon includes with #[path]
     expect("hatch", "daemon `d1` uses `into_box`")
-    expect("stale-crate", "not-yet crate `good` no longer links alloc")
-    expect("old-gone", "not-yet crate `old` no longer links alloc")
-    expect("stale-daemon", "not-yet daemon `d2` no longer links alloc")
+    expect("tp-alloc", "third-party crate `tpleaf 0.1.0` declares `extern crate alloc`")
+    expect("tp-says-nothing", "does not say \"no alloc\"")
+    expect("tp-not-unknown", "third-party crate `tpleaf 0.1.0` declares `extern crate alloc`")
+    expect("tp-pub-gated", None)
+    expect("tp-dep-slash", "third-party crate `tpleaf 0.1.0` declares `extern crate alloc`")
+    expect("tp-lib-path", "third-party crate `tpleaf 0.1.0` declares `extern crate alloc`")
     expect("or-abort-rise", "daemon `d2` has 2 `or_abort` sites")
     expect("or-abort-fall", "fewer than the table")
+    for fault, name in (("no-source", "tp"), ("no-source-below", "tpleaf")):  # a lock entry with no `source` is refused, not dropped
+        errs = run(fault, True)
+        if not any("`%s` has no `source`" % name in e for e in errs):
+            print("alloc_check self-test: %s: expected an error naming `%s`, got %r" % (fault, name, errs))
+            ok = False
+
+    # the registry: a missing source is a note without --strict and a failure with it (the crate's own, and one only asked for below it)
+    for missing, strict, needle in (
+        ((), True, None),
+        (("tp-1.2.3", "tpleaf-0.1.0"), False, None),
+        (("tp-1.2.3", "tpleaf-0.1.0"), True, "not verified here: tp 1.2.3, tpleaf 0.1.0"),
+        (("tpleaf-0.1.0",), True, "not verified here: tpleaf 0.1.0"),
+        (("tp-1.2.3",), True, "not verified here: tp 1.2.3, tpleaf 0.1.0"),
+    ):
+        errs = run(None, strict, missing)
+        if (errs != []) if needle is None else (len(errs) != 1 or needle not in errs[0]):
+            print("alloc_check self-test: registry without %r, strict=%s: expected %r, got %r" % (missing, strict, needle, errs))
+            ok = False
 
     # the small TOML reader against tomllib, on this repository's manifests and lock, where the interpreter has both
     try:
@@ -807,15 +985,16 @@ def self_test():
 def main(argv):
     if argv[1:] == ["--self-test"]:
         return self_test()
-    if argv[1:] not in ([], ["--report"]):
+    if argv[1:] not in ([], ["--report"], ["--strict"]):
         print(__doc__)
         return 2
     try:
-        errs, rep = check(ROOT, report=bool(argv[1:]))
+        report = argv[1:] == ["--report"]
+        errs, rep = check(ROOT, report=report, strict=argv[1:] == ["--strict"])
     except Refuse as e:
         print(e)
         return 1
-    for line in rep if argv[1:] else [r for r in rep if r.startswith("note")]:
+    for line in rep if report else [r for r in rep if r.startswith("note")]:
         print(line)
     if errs:
         print("alloc_check: the daemons' closure breaks the rule of docs/reference/ALLOC-ALLOW.md (OD422):")

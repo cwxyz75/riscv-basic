@@ -41390,6 +41390,140 @@ fn memfsd_takes_more_than_200_connections_from_one_client() -> Outcome {
     Ok(())
 }
 
+/// FA6: `memfsd` in a job with four chunks of pages beyond what it started with. Files with short names are made (some moved) until a create is refused for memory,
+/// then every file is renamed to a name of 240 bytes (which the server must make room for before it lets go of the old one) until renames are refused too. A refused request changes nothing,
+/// and every file there was is listed afterwards under the name its last successful request gave it. The server lives.
+fn memfsd_renames_under_memory_pressure_lose_nothing() -> Outcome {
+    let rootj = root_job()?;
+    let mj = job(rootj, 1, 16, u64::MAX)?;
+    let (p, mut root, _bi) = start_memfsd_in(Some(mj))?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(tmp.mkdir(b"d"), Ok(()), "mkdir d");
+    let mut d = tmp
+        .open(b"d", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (base, _) = job_use(mj, R::Pages)?;
+    let budget = base + 4 * rt::heap::CHUNK_PAGES as u64;
+    ensure_eq!(
+        st(sys::job_set_limits(
+            mj,
+            &[
+                u64::MAX,
+                u64::MAX,
+                budget,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX
+            ]
+        )),
+        Some(S::Ok),
+        "the job's pages are the baseline and four chunks more"
+    );
+    let no_memory = S::NoMemory.code();
+    // (paths under tmp, each a file that is there)
+    let mut files: Vec<Vec<u8>> = Vec::new();
+    for i in 0.. {
+        ensure!(i < 8000, "memfsd never ran out of memory");
+        let name = format!("{i}").into_bytes();
+        // (no right: an open that asks for no stream makes no object)
+        match tmp.open(&name, pfl::CREATE, 0) {
+            Ok(f) => f.close(),
+            Err(e) => {
+                ensure_eq!(e.status(), no_memory, "a create refused for memory");
+                break;
+            }
+        }
+        files.push(name);
+        if i % 3 == 0 {
+            let to = format!("d/{i}").into_bytes();
+            match tmp.rename(&files[files.len() - 1], &to) {
+                Ok(()) => *files.last_mut().ok_or_else(|| msg_at(line!()))? = to,
+                Err(e) => ensure_eq!(e.status(), no_memory, "a move refused for memory"),
+            }
+        }
+    }
+    ensure!(files.len() > 100, "files were made: {}", files.len());
+    // Much longer names, in the same directory and across: each needs memory before the old name may go, more of it altogether than the job ever had.
+    let (mut moved, mut refused) = (0, 0);
+    for (i, file) in files.iter_mut().enumerate() {
+        let to = if i % 2 == 0 {
+            format!("{i:x>240}")
+        } else {
+            format!("d/{i:y>240}")
+        }
+        .into_bytes();
+        match tmp.rename(file, &to) {
+            Ok(()) => {
+                *file = to;
+                moved += 1;
+            }
+            Err(e) => {
+                ensure_eq!(e.status(), no_memory, "a rename refused for memory");
+                refused += 1;
+            }
+        }
+    }
+    ensure!(refused > 0, "no rename was refused ({moved} were done)");
+    ensure!(moved > 0, "no rename was done before the first refusal");
+    // (and replacements, with a little room given back first: the target goes only if the rename is done)
+    // (the longest names go, and the replacements are among the next longest: what is given back is in blocks of the size a replacement asks for)
+    files.sort_by_key(|f| core::cmp::Reverse(f.len()));
+    for gone in files.drain(..20) {
+        // (`unlink` takes one name, in the directory it is asked of)
+        let r = match gone.strip_prefix(b"d/") {
+            Some(name) => d.unlink(name),
+            None => tmp.unlink(&gone),
+        };
+        ensure_eq!(r, Ok(()), "an unlink needs no memory");
+    }
+    let mut replaced = 0;
+    for i in (0..40).step_by(2) {
+        match tmp.rename(&files[i], &files[i + 1]) {
+            // (the source's name is gone; the target's name now holds it)
+            Ok(()) => {
+                files[i] = Vec::new();
+                replaced += 1;
+            }
+            Err(e) => ensure_eq!(e.status(), no_memory, "a replacement refused for memory"),
+        }
+    }
+    ensure!(replaced > 0, "no replacement was done");
+    files.retain(|f| !f.is_empty());
+    ensure!(
+        sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 1).status != 0,
+        "memfsd did not end"
+    );
+    // (the limit is lifted to look: what is checked is what the refusals left behind, and a listing needs memory of its own)
+    ensure_eq!(
+        st(sys::job_set_limits(mj, &[u64::MAX; 8])),
+        Some(S::Ok),
+        "the limit is lifted"
+    );
+    let mut listed: Vec<Vec<u8>> = Vec::new();
+    let top = tmp.read_dir().map_err(|e| msg_e(e, line!()))?;
+    listed.extend(top.iter().filter(|e| !e.is_dir).map(|e| e.name.to_vec()));
+    let under = d.read_dir().map_err(|e| msg_e(e, line!()))?;
+    listed.extend(under.iter().map(|e| {
+        let mut n = b"d/".to_vec();
+        n.extend_from_slice(&e.name);
+        n
+    }));
+    listed.sort();
+    files.sort();
+    ensure_eq!(
+        listed.len(),
+        files.len(),
+        "as many files listed as there are"
+    );
+    ensure!(listed == files, "a file is missing or under another name");
+    println!("memfsd_renames_under_memory_pressure_lose_nothing: {} files, {moved} renames done and {refused} refused, {replaced} replaced", files.len());
+    Ok(())
+}
+
 /// QDEF2 (INVARIANTS SV1): `memfsd` in a job that has four chunks of pages beyond what it started with. A client with no limit of its own opens connections and
 /// accounts side by side until a reply is `NO_MEMORY` (not `QUOTA`: no account is full); the server refuses and lives (the requests that
 /// keep nothing are served), and when the client has closed everything it admits as many again.
@@ -41523,6 +41657,1087 @@ fn a_server_out_of_memory_refuses_and_lives() -> Outcome {
     }
     sys::handle_close(rootj);
     Ok(())
+}
+
+// --- The request-path daemons out of memory (FA8, OD422) -------------------------------------------------------------------------
+
+/// Spawn boot program `name` in job `j`, with the startup message `s` and the handles `hs` (tracked, so that a failed test does not leave it behind).
+fn spawn_in_job(name: &[u8], s: &[u8], hs: &[u64], j: u64) -> Result<u64, Detail> {
+    let bi = boot_image_vmo()?;
+    let mut path = b"bin/".to_vec();
+    path.extend_from_slice(name);
+    let (off, len) = image_entry(bi, &path)?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    image.spawn_in(s, hs, j).map(track).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn: {e:?}"));
+        d
+    })
+}
+
+/// A job of its own for one server.
+fn server_job() -> Result<u64, Detail> {
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX);
+    sys::handle_close(root);
+    j
+}
+
+/// Let job `j` hold at most the pages it holds now and `more` (its server's heap then has the free room of what it has, and that much).
+fn cap_pages(j: u64, more: u64) -> Outcome {
+    nap(20)?;
+    let pages = job_use(j, R::Pages)?.0 + more;
+    // (kernel bytes have no limit of their own here: derived from the pages limit they would be what is refused first, not the server's heap)
+    let mut words = [u64::MAX; 8];
+    words[2] = pages;
+    ensure_eq!(
+        st(sys::job_set_limits(j, &words)),
+        Some(S::Ok),
+        "cap the server's pages"
+    );
+    Ok(())
+}
+
+fn uncap_pages(j: u64) -> Outcome {
+    ensure_eq!(
+        st(sys::job_set_limits(j, &OPEN_LIMITS)),
+        Some(S::Ok),
+        "lift the cap"
+    );
+    Ok(())
+}
+
+/// Write `req` on `ch` and give the reply, or `None` if the server closed the connection with none.
+fn answer_of(ch: u64, req: &[u8]) -> Result<Option<Vec<u8>>, Detail> {
+    let w = sys::channel_write(ch, req.as_ptr(), req.len(), core::ptr::null(), 0);
+    if st(w) == Some(S::PeerClosed) {
+        return Ok(None);
+    }
+    ensure_eq!(st(w), Some(S::Ok), "write a request");
+    let w = sys::object_wait(
+        ch,
+        sig::READABLE | sig::PEER_CLOSED,
+        sys::clock_get() + 5000,
+    );
+    ensure_eq!(st(w), Some(S::Ok), "the server answers or closes");
+    let mut b = [0u8; 256];
+    let r = sys::channel_read(ch, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+    if r.status != 0 {
+        return Ok(None);
+    }
+    Ok(Some(b[..r.a1].to_vec()))
+}
+
+/// Fill the server of the file protocol behind `root`, in job `j`, with connections until it refuses: the refusal is NO_MEMORY, and when the
+/// connections are closed it admits one again.
+fn fill_with_connections(what: &str, p: u64, j: u64, root: &mut Fs) -> Outcome {
+    cap_pages(j, rt::heap::CHUNK_PAGES as u64)?;
+    let mut held: Vec<Fs> = Vec::new();
+    let refused = loop {
+        ensure!(held.len() < 100_000, "{what} never ran out of memory");
+        match root.clone_conn(RO_DIR) {
+            Ok(c) => held.push(c),
+            Err(e) => break e.status(),
+        }
+    };
+    ensure_eq!(refused, S::NoMemory.code(), "{what}: a refusal for memory");
+    // (the registry's listing is built in room it has already: it answers while every connection more is refused)
+    if what == "registryd" {
+        ensure!(
+            root.read_dir_names(b"", &mut |_| {}).is_ok(),
+            "registryd lists with no memory"
+        );
+    }
+    ensure!(
+        sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 1).status != 0,
+        "{what} did not end"
+    );
+    let n = held.len();
+    for c in held {
+        c.close();
+    }
+    let mut again = None;
+    for _ in 0..200 {
+        match root.clone_conn(RO_DIR) {
+            Ok(c) => {
+                again = Some(c);
+                break;
+            }
+            Err(_) => nap(10)?,
+        }
+    }
+    let mut c = again.ok_or_else(|| msg_at(line!()))?;
+    ensure!(c.read_dir().is_ok(), "{what} serves again after the closes");
+    c.close();
+    uncap_pages(j)?;
+    println!("{what}: refused after {n} connections, then served again");
+    Ok(())
+}
+
+fn registryd_out_of_memory() -> Outcome {
+    let j = server_job()?;
+    let (mine, theirs) = channel()?;
+    let s = Startup::with(&[b"registryd"], &[], &[], &[(Role::ServiceRegistry, 0)]).unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = spawn_in_job(b"registryd", &bytes, &[theirs], j)?;
+    let mut procs = KillProcsOnDrop(vec![p]);
+    let mut root = Fs::new(mine);
+    ensure!(root.read_dir().is_ok(), "registryd is up");
+    // a narrowed view, shared by a clone, lists its one name and no other after the connection it was made for has gone
+    let mut listeners = Vec::new();
+    for name in [&b"aa"[..], b"bb"] {
+        let (mine, theirs) = channel()?;
+        root.publish(name, theirs).map_err(|e| msg_e(e, line!()))?;
+        listeners.push(mine);
+    }
+    let mut a = root.view(&[b"aa"], RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let mut b = a.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    a.close();
+    nap(20)?;
+    let list = b.read_dir().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        names(&list),
+        vec![b"aa".to_vec()],
+        "the clone keeps the view"
+    );
+    b.close();
+    fill_with_connections("registryd", p, j, &mut root)?;
+    procs.done(p);
+    kill_process_and_wait(p, -1);
+    sys::handle_close(p);
+    root.close();
+    for h in listeners {
+        sys::handle_close(h);
+    }
+    sys::handle_close(j);
+    Ok(())
+}
+
+fn devd_and_procd_out_of_memory() -> Outcome {
+    for name in [&b"devd"[..], b"procd"] {
+        let j = server_job()?;
+        let (mine, theirs) = channel()?;
+        // (procd has a control channel, on which nothing is said)
+        let (ctl, ctl_theirs) = channel()?;
+        let mut hs = vec![theirs];
+        let mut roles = vec![(Role::ServiceFs, 0)];
+        if name == b"procd" {
+            hs.push(ctl_theirs);
+            roles.push((Role::ServiceProc, 1));
+        } else {
+            sys::handle_close(ctl_theirs);
+        }
+        let s = Startup::with(&[name], &[], &[], &roles).unwrap();
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        let p = spawn_in_job(name, &bytes, &hs, j)?;
+        let mut procs = KillProcsOnDrop(vec![p]);
+        let mut root = Fs::new(mine);
+        ensure!(root.read_dir().is_ok(), "the server is up");
+        let what = core::str::from_utf8(name).map_err(|_| msg_at(line!()))?;
+        fill_with_connections(what, p, j, &mut root)?;
+        procs.done(p);
+        kill_process_and_wait(p, -1);
+        sys::handle_close(p);
+        root.close();
+        sys::handle_close(ctl);
+        sys::handle_close(j);
+    }
+    Ok(())
+}
+
+fn devmgr_out_of_memory() -> Outcome {
+    use proto::devmgr as dm;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let (ch, mgr, mj) = start_devmgr_in_job(res)?;
+    sys::handle_close(devmgr_connect(ch, 1)?);
+    // (each connection is bound to a job, as a driver's is: the binding's room is one more thing that can be refused)
+    let bound = server_job()?;
+    cap_pages(mj, rt::heap::CHUNK_PAGES as u64)?;
+    let connect = |txid: u32| -> Result<(u64, dm::Status), Detail> {
+        let (c, theirs) = channel()?;
+        let req = dm::encode_connect(txid).unwrap();
+        let job = ok(sys::handle_duplicate(bound, Rights::SAME.0), "dup the job")?.a1 as u64;
+        ensure_eq!(
+            st(sys::channel_write(
+                ch,
+                req.as_ptr(),
+                req.len(),
+                [theirs, job].as_ptr(),
+                2
+            )),
+            Some(S::Ok),
+            "send Connect"
+        );
+        ensure_eq!(
+            st(sys::object_wait(ch, sig::READABLE, sys::clock_get() + 5000)),
+            Some(S::Ok),
+            "the manager answers Connect"
+        );
+        let mut rb = [0u8; 16];
+        let r = sys::channel_read(ch, rb.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
+        let (t, s) = dm::decode_reply(&rb[..r.a1]).ok_or_else(|| msg_at(line!()))?;
+        ensure_eq!(t, txid, "the reply answers the request");
+        Ok((c, s))
+    };
+    let mut held = Vec::new();
+    let refused = loop {
+        ensure!(held.len() < 100_000, "devmgr never ran out of memory");
+        let (c, s) = connect(2 + held.len() as u32)?;
+        held.push(c);
+        if s != dm::Status::Ok {
+            break s;
+        }
+    };
+    ensure_eq!(
+        refused,
+        dm::Status::NoMemory,
+        "devmgr: a refusal for memory"
+    );
+    let n = held.len();
+    for c in held {
+        sys::handle_close(c);
+    }
+    let mut served = false;
+    for i in 0..200 {
+        let (c, s) = connect(200_000 + i)?;
+        sys::handle_close(c);
+        if s == dm::Status::Ok {
+            served = true;
+            break;
+        }
+        nap(10)?;
+    }
+    ensure!(served, "devmgr connects again after the closes");
+    println!("devmgr: refused after {n} connections, then served again");
+    sys::handle_close(ch);
+    wait_ended(mgr, 5000)?;
+    sys::handle_close(mgr);
+    sys::handle_close(mj);
+    sys::handle_close(res);
+    sys::handle_close(bound);
+    Ok(())
+}
+
+/// Let job `j` hold the kernel bytes it holds now and `more`.
+fn cap_kernel_bytes(j: u64, more: u64) -> Outcome {
+    nap(20)?;
+    let mut words = OPEN_LIMITS;
+    words[6] = job_use(j, R::KernelBytes)?.0 + more;
+    ensure_eq!(
+        st(sys::job_set_limits(j, &words)),
+        Some(S::Ok),
+        "cap the server's kernel bytes"
+    );
+    Ok(())
+}
+
+/// What a job holds: its objects, kernel bytes and pages.
+fn job_holds(j: u64) -> Result<[u64; 3], Detail> {
+    Ok([
+        job_use(j, R::Objects)?.0,
+        job_use(j, R::KernelBytes)?.0,
+        job_use(j, R::Pages)?.0,
+    ])
+}
+
+/// The job holds `want` again (`job_holds`), waited for briefly: what a destroyed object held is credited in the background.
+fn job_holds_again(j: u64, want: [u64; 3], whose: &str) -> Outcome {
+    let until = sys::clock_get() + 5000;
+    loop {
+        let got = job_holds(j)?;
+        if got == want {
+            return Ok(());
+        }
+        ensure!(
+            sys::clock_get() < until,
+            "{whose} job holds {got:?} (objects, kernel bytes, pages), held {want:?} before"
+        );
+        nap(5)?;
+    }
+}
+
+/// The claim `req` on `conn`, with a new driver job: `Ok(true)` if it was made (and everything of it closed again here), `Ok(false)` if it was
+/// refused for memory, leaving the driver's job holding what it did before. Any other answer, or a connection closed, fails.
+fn try_a_claim(conn: u64, txid: u32, req: &[u8]) -> Result<bool, Detail> {
+    use proto::devmgr::Status as D;
+    let (job, send) = driver_job()?;
+    let empty = job_holds(job)?;
+    let r = claim_exchange(conn, txid, req, Some(send));
+    let made = match r {
+        Ok((D::Ok, _, hs)) => {
+            for h in hs {
+                sys::handle_close(h);
+            }
+            Ok(true)
+        }
+        Ok((D::NoMemory, _, _)) => {
+            job_holds_again(job, empty, "a refused claim: the driver's").map(|()| false)
+        }
+        Ok((s, _, _)) => {
+            println!("devmgr: a claim answered {s:?} at txid {txid}");
+            Err(msg_at(line!()))
+        }
+        Err(e) => Err(e),
+    };
+    sys::handle_close(job);
+    made
+}
+
+/// `devmgr`'s claim path with no memory: at every amount of kernel memory short of what a claim takes, the claim is answered NO_MEMORY, the
+/// connection stays, and nothing of the claim is left (the next one is not BUSY, and the manager's job and the driver's hold what they did
+/// before: the cap follows what the manager holds, so a leak would not show in the refusals); then it is made. The same for a re-claim, which
+/// may be asked again after any refusal. And with the manager's heap full.
+fn devmgr_claim_out_of_memory() -> Outcome {
+    use proto::devmgr as dm;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let (ch, mgr, mj) = start_devmgr_in_job(res)?;
+    let conn = devmgr_connect(ch, 1)?;
+    let rng = dm::encode_claim_pci(2, PCI_RNG_RID).map_err(|_| msg_at(line!()))?;
+    // (the boot with no PCI functions has nothing to claim)
+    let has_pci = !pci_list(conn, 3)?.iter().all(|e| e.rid == 0);
+    if has_pci {
+        // A connection to the manager, and what the manager's job holds with it and no claim: `warm` is claimed and dropped first, so that what
+        // the manager keeps once it has made such a claim (its heap, its handle table) is in the figure.
+        let settled_conn =
+            |warm: &[u8], warm_txid: u32, txid: u32| -> Result<(u64, [u64; 3]), Detail> {
+                let first = devmgr_connect(ch, txid)?;
+                ensure!(try_a_claim(first, warm_txid, warm)?, "the claim to warm up");
+                sys::handle_close(first);
+                let conn = devmgr_connect(ch, txid + 1)?;
+                for r in [R::Objects, R::KernelBytes, R::Pages] {
+                    usage_quiet(mj, r, 5000)?;
+                }
+                Ok((conn, job_holds(mj)?))
+            };
+        let sweep = |conn: u64, base: [u64; 3], what: &str, req: &[u8], txid: u32| -> Outcome {
+            let mut refusals = 0u32;
+            loop {
+                ensure!(refusals < 4096, "{what}: never made");
+                cap_kernel_bytes(mj, u64::from(refusals) * 256)?;
+                if try_a_claim(conn, txid, req)? {
+                    break;
+                }
+                job_holds_again(mj, base, "a refused claim: the manager's")?;
+                refusals += 1;
+            }
+            uncap_pages(mj)?;
+            ensure!(refusals > 0, "{what}: never refused");
+            println!("devmgr: {what} refused {refusals} times, then made");
+            Ok(())
+        };
+        sys::handle_close(conn);
+        let (conn, base) = settled_conn(&rng, 2, 20)?;
+        sweep(conn, base, "a claim", &rng, 2)?;
+        // (the claim is the connection's until it goes)
+        sys::handle_close(conn);
+        let net_warm = dm::encode_claim_net(31, 0).map_err(|_| msg_at(line!()))?;
+        // (`base`: with no claim, which is how a refused re-claim leaves the manager)
+        let (conn, base) = settled_conn(&net_warm, 31, 30)?;
+        let (job, send) = driver_job()?;
+        let empty = job_holds(job)?;
+        let again = ok(sys::handle_duplicate(job, Rights::SAME.0), "dup the job")?.a1 as u64;
+        let net = dm::encode_claim_net(5, 0).map_err(|_| msg_at(line!()))?;
+        let (s, _, hs) = claim_exchange(conn, 5, &net, Some(send))?;
+        ensure_eq!(s, dm::Status::Ok, "the network function is claimed");
+        for h in hs {
+            sys::handle_close(h);
+        }
+        let reclaim = dm::encode_reclaim_net(6, 0).map_err(|_| msg_at(line!()))?;
+        let mut send = Some(again);
+        let mut refusals = 0u32;
+        loop {
+            ensure!(refusals < 4096, "a re-claim: never made");
+            let next = ok(sys::handle_duplicate(job, Rights::SAME.0), "dup the job")?.a1 as u64;
+            cap_kernel_bytes(mj, u64::from(refusals) * 256)?;
+            let (s, _, hs) = claim_exchange(conn, 6, &reclaim, send.replace(next))?;
+            for h in hs {
+                sys::handle_close(h);
+            }
+            if s == dm::Status::Ok {
+                break;
+            }
+            ensure_eq!(s, dm::Status::NoMemory, "a re-claim refused for memory");
+            job_holds_again(mj, base, "a refused re-claim: the manager's")?;
+            job_holds_again(job, empty, "a refused re-claim: the driver's")?;
+            refusals += 1;
+        }
+        uncap_pages(mj)?;
+        println!("devmgr: a re-claim refused {refusals} times, then made");
+        if let Some(h) = send {
+            sys::handle_close(h);
+        }
+        sys::handle_close(job);
+        sys::handle_close(conn);
+        devmgr_claim_reply_refused(ch, &rng)?;
+        // with the heap full of connections
+        let conn = devmgr_connect(ch, 7)?;
+        cap_pages(mj, rt::heap::CHUNK_PAGES as u64)?;
+        let mut held = Vec::new();
+        loop {
+            ensure!(held.len() < 100_000, "devmgr never ran out of memory");
+            let (c, theirs) = channel()?;
+            let req = dm::encode_connect(8).map_err(|_| msg_at(line!()))?;
+            held.push(c);
+            let a = answer_with_handle(ch, &req, theirs)?;
+            if dm::decode_reply(&a) != Some((8, dm::Status::Ok)) {
+                break;
+            }
+        }
+        let made = try_a_claim(conn, 2, &rng)?;
+        println!("devmgr: with a full heap, a claim made: {made}");
+        for c in held {
+            sys::handle_close(c);
+        }
+        uncap_pages(mj)?;
+        sys::handle_close(conn);
+    } else {
+        sys::handle_close(conn);
+    }
+    sys::handle_close(ch);
+    wait_ended(mgr, 5000)?;
+    sys::handle_close(mgr);
+    sys::handle_close(mj);
+    sys::handle_close(res);
+    Ok(())
+}
+
+/// A claim whose reply the claimant's queued-data quota refuses is answered QUOTA, and holds nothing; the connection stays, and the claim is made once
+/// there is room. (The quota is raised 32 bytes at a time from a message's own cost, so some step refuses the claim's reply and takes the refusal.)
+fn devmgr_claim_reply_refused(ch: u64, rng: &[u8]) -> Outcome {
+    use proto::devmgr as dm;
+    let (root, j) = ipc_limited_job(64 * 1024)?;
+    let connect = || -> Result<u64, Detail> {
+        let r = ok(sys::channel_create_in(j), "a channel in the limited job")?;
+        let req = dm::encode_connect(9).map_err(|_| msg_at(line!()))?;
+        let a = answer_with_handle(ch, &req, r.a2 as u64)?;
+        ensure_eq!(dm::decode_reply(&a), Some((9, dm::Status::Ok)), "connected");
+        Ok(r.a1 as u64)
+    };
+    let limit = |bytes: u64| -> Outcome {
+        let mut words = OPEN_LIMITS;
+        words[5] = bytes;
+        ensure_eq!(
+            st(sys::job_set_limits(j, &words)),
+            Some(S::Ok),
+            "set the quota"
+        );
+        Ok(())
+    };
+    let mut conn = connect()?;
+    let (mut refused, mut unstarted) = (0u32, 0u32);
+    let mut bytes = 256u64;
+    loop {
+        ensure!(bytes < 32 * 1024, "the claim was never made");
+        limit(bytes)?;
+        bytes += 32;
+        let (job, send) = driver_job()?;
+        let w = sys::channel_write(conn, rng.as_ptr(), rng.len(), [send].as_ptr(), 1);
+        if st(w) != Some(S::Ok) {
+            sys::handle_close(send);
+            sys::handle_close(job);
+            continue;
+        }
+        let mut b = [0u8; 128];
+        let mut hs = [0u64; 16];
+        let mut read = || {
+            let _ = sys::object_wait(
+                conn,
+                sig::READABLE | sig::PEER_CLOSED,
+                sys::clock_get() + 5000,
+            );
+            sys::channel_read(conn, b.as_mut_ptr(), b.len(), hs.as_mut_ptr(), hs.len())
+        };
+        let r = read();
+        ensure_eq!(st(r), Some(S::Ok), "the claim is answered at {bytes}");
+        let status = dm::decode_claim_pci_reply(&b[..r.a1])
+            .map_err(|_| msg_at(line!()))?
+            .1;
+        for &h in &hs[..r.a2] {
+            sys::handle_close(h);
+        }
+        if status == dm::Status::Ok {
+            // (the message that says the device may start follows; a quota that took the reply and not this one leaves nothing to say it with, and the
+            // connection ends)
+            let mut s = [0u8; 16];
+            let _ = sys::object_wait(
+                conn,
+                sig::READABLE | sig::PEER_CLOSED,
+                sys::clock_get() + 5000,
+            );
+            let n = sys::channel_read(conn, s.as_mut_ptr(), s.len(), core::ptr::null_mut(), 0);
+            sys::handle_close(job);
+            if n.status == 0 {
+                break;
+            }
+            unstarted += 1;
+            sys::handle_close(conn);
+            limit(64 * 1024)?;
+            conn = connect()?;
+            continue;
+        }
+        ensure_eq!(status, dm::Status::Quota, "the refusal at {bytes}");
+        refused += 1;
+        // (the connection is there, and holds no claim)
+        limit(64 * 1024)?;
+        let (s, _, _) = claim_exchange(
+            conn,
+            9,
+            &dm::encode_claim_pci(9, 0).map_err(|_| msg_at(line!()))?,
+            None,
+        )?;
+        ensure_eq!(s, dm::Status::BadRequest, "the connection is served on");
+        sys::handle_close(job);
+    }
+    ensure!(refused > 0, "no claim's reply was refused");
+    println!("devmgr: a claim's reply refused {refused} times ({unstarted} without the start), then made");
+    sys::handle_close(conn);
+    sys::handle_close(j);
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// Write `req` with one handle on `ch` and give the reply.
+fn answer_with_handle(ch: u64, req: &[u8], h: u64) -> Result<Vec<u8>, Detail> {
+    ensure_eq!(
+        st(sys::channel_write(
+            ch,
+            req.as_ptr(),
+            req.len(),
+            [h].as_ptr(),
+            1
+        )),
+        Some(S::Ok),
+        "write a request"
+    );
+    ensure_eq!(
+        st(sys::object_wait(ch, sig::READABLE, sys::clock_get() + 5000)),
+        Some(S::Ok),
+        "the server answers"
+    );
+    let mut b = [0u8; 256];
+    let r = sys::channel_read(ch, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+    ensure_eq!(st(r), Some(S::Ok), "read the reply");
+    Ok(b[..r.a1].to_vec())
+}
+
+/// Connections made the way the registry makes them (a forwarded `Open` on `listener`), each asked `probe` once, until the server refuses one by
+/// closing it; then they are closed and it takes a new one.
+fn fill_a_listener(what: &str, p: u64, j: u64, listener: u64, probe: &[u8]) -> Outcome {
+    let first = MemdRig::client(listener)?;
+    ensure!(answer_of(first, probe)?.is_some(), "{what} is up");
+    sys::handle_close(first);
+    cap_pages(j, rt::heap::CHUNK_PAGES as u64)?;
+    let mut held = Vec::new();
+    loop {
+        ensure!(held.len() < 100_000, "{what} never ran out of memory");
+        let c = MemdRig::client(listener)?;
+        if answer_of(c, probe)?.is_none() {
+            sys::handle_close(c);
+            break;
+        }
+        held.push(c);
+    }
+    ensure!(
+        sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 1).status != 0,
+        "{what} did not end"
+    );
+    // (a connection that was admitted is never ended for memory: every one still answers, with the answer or with the refusal)
+    for (i, &c) in held.iter().enumerate() {
+        ensure!(
+            answer_of(c, probe)?.is_some(),
+            "{what}: connection {i} of {} was closed",
+            held.len()
+        );
+    }
+    let n = held.len();
+    for c in held {
+        sys::handle_close(c);
+    }
+    let mut served = false;
+    for _ in 0..200 {
+        let c = MemdRig::client(listener)?;
+        served = answer_of(c, probe)?.is_some();
+        sys::handle_close(c);
+        if served {
+            break;
+        }
+        nap(10)?;
+    }
+    ensure!(served, "{what} serves again after the closes");
+    uncap_pages(j)?;
+    println!("{what}: refused after {n} connections, then served again");
+    Ok(())
+}
+
+const LARGE_TXID: u32 = 7;
+
+/// With no page to grow by and its heap filled with connections, a server still reads a message of 60,000 bytes (into the buffer it took at startup)
+/// and answers `want` (it is no request) on a client's connection, drops it on the listener, and both go on being served.
+fn a_large_request_is_read_with_no_memory(
+    what: &str,
+    j: u64,
+    listener: u64,
+    probe: &[u8],
+    want: &[u8],
+) -> Outcome {
+    let conn = MemdRig::client(listener)?;
+    ensure!(answer_of(conn, probe)?.is_some(), "{what} is up");
+    let mut big = vec![0u8; 60_000];
+    big[..4].copy_from_slice(&LARGE_TXID.to_le_bytes());
+    cap_pages(j, 0)?;
+    let mut held = Vec::new();
+    loop {
+        ensure!(held.len() < 100_000, "{what} never ran out of memory");
+        let c = MemdRig::client(listener)?;
+        let answered = answer_of(c, probe)?.is_some();
+        held.push(c);
+        if !answered {
+            break;
+        }
+    }
+    let got = answer_of(conn, &big)?;
+    ensure_eq!(got.as_deref(), Some(want), "{what}: the answer");
+    // (on the listener it is no open: it is read and dropped, and the opens after it are served)
+    ensure_eq!(
+        st(sys::channel_write(
+            listener,
+            big.as_ptr(),
+            big.len(),
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "{what}: a large message on the listener"
+    );
+    ensure!(
+        answer_of(conn, probe)?.is_some(),
+        "{what}: the connection is served on"
+    );
+    for c in held {
+        sys::handle_close(c);
+    }
+    uncap_pages(j)?;
+    let again = MemdRig::client(listener)?;
+    ensure!(
+        answer_of(again, probe)?.is_some(),
+        "{what}: the listener is served on"
+    );
+    sys::handle_close(again);
+    sys::handle_close(conn);
+    Ok(())
+}
+
+fn clockd_and_rngd_out_of_memory() -> Outcome {
+    let requests = [
+        (
+            &b"clockd"[..],
+            proto::clock::encode_now(1).map_err(|_| msg_at(line!()))?,
+        ),
+        (
+            b"rngd",
+            proto::random::encode_read(1, 8).map_err(|_| msg_at(line!()))?,
+        ),
+    ];
+    for (name, probe) in requests {
+        let what = core::str::from_utf8(name).map_err(|_| msg_at(line!()))?;
+        let j = server_job()?;
+        // (no device manager: our end is closed, so the claim fails at once and the server serves without its device)
+        let (dm, dm_theirs) = channel()?;
+        sys::handle_close(dm);
+        // the test is the registry: it takes the listener the server publishes
+        let (reg, reg_theirs) = channel()?;
+        let s = Startup::with(
+            &[name],
+            &[],
+            &[],
+            &[(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
+        )
+        .unwrap();
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        let p = spawn_in_job(name, &bytes, &[dm_theirs, reg_theirs], j)?;
+        let mut procs = KillProcsOnDrop(vec![p]);
+        ensure_eq!(
+            st(sys::object_wait(
+                reg,
+                sig::READABLE,
+                sys::clock_get() + 10_000
+            )),
+            Some(S::Ok),
+            "the server publishes its name"
+        );
+        let mut buf = [0u8; 256];
+        let mut hs = [0u64; 1];
+        let r = sys::channel_read(reg, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), 1);
+        ensure!(r.status == 0 && r.a2 == 1, "a publish with the listener");
+        let req = proto::file::decode_request(&buf[..r.a1]).map_err(|_| msg_at(line!()))?;
+        let reply = proto::file::Reply {
+            txid: req.txid,
+            status: 0,
+            a: 0,
+            payload: &[],
+        }
+        .encode()
+        .map_err(|_| msg_at(line!()))?;
+        // (a publish is a call: it is answered by the reply id the read gave)
+        ensure_eq!(
+            st(rt::service::answer(reg, r.a3 as u64, &reply, &[])),
+            Some(S::Ok),
+            "the publish is answered"
+        );
+        let want = if name == b"clockd" {
+            proto::clock::encode_reply(LARGE_TXID, proto::clock::status::BAD_REQUEST, 0, 0)
+                .map_err(|_| msg_at(line!()))?
+                .to_vec()
+        } else {
+            proto::random::encode_reply(LARGE_TXID, proto::random::status::BAD_REQUEST, &[])
+                .map_err(|_| msg_at(line!()))?
+                .to_vec()
+        };
+        a_large_request_is_read_with_no_memory(what, j, hs[0], &probe, &want)?;
+        fill_a_listener(what, p, j, hs[0], &probe)?;
+        procs.done(p);
+        kill_process_and_wait(p, -1);
+        sys::handle_close(p);
+        for h in [hs[0], reg, j] {
+            sys::handle_close(h);
+        }
+    }
+    Ok(())
+}
+
+fn memd_out_of_memory() -> Outcome {
+    let mut rig = MemdRig::start(false)?;
+    let session = server_job()?;
+    let scope = rig.scope(session, None)?;
+    let probe =
+        proto::memd::encode_request(1, proto::memd::OP_STAT, &[]).map_err(|_| msg_at(line!()))?;
+    fill_a_listener("memd", rig.proc, rig.job, scope.listener, &probe)?;
+    sys::handle_close(scope.listener);
+    sys::handle_close(session);
+    Ok(())
+}
+
+/// `authd`: a password check under pressure gives the right result, a credential it cannot remember is `no memory`, and it takes one again.
+fn authd_out_of_memory() -> Outcome {
+    let j = server_job()?;
+    // (an image of its own, for the development images' cost: a full-cost hash per credential would take the test minutes)
+    let img = proto::bootimg::build(&[(&b"etc/boot"[..], &b"cost=test\n"[..])])
+        .map_err(|_| msg_at(line!()))?;
+    let image = vmo(img.len().div_ceil(4096) as u64)?;
+    ensure_eq!(
+        sys::vmo_write(image, 0, img.as_ptr(), img.len()).status,
+        0,
+        "write the image"
+    );
+    let (ch, theirs) = channel()?;
+    let s = startup_of_vecs(
+        vec![b"authd".to_vec()],
+        vec![b"RECOVERY=1".to_vec()],
+        vec![],
+        vec![(Role::ServiceAuth, 0), (Role::BootImage, 1)],
+    );
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = spawn_in_job(b"authd", &bytes, &[theirs, image], j)?;
+    let mut procs = KillProcsOnDrop(vec![p]);
+    let ask = |req: &str| -> Result<Vec<u8>, Detail> {
+        answer_of(ch, req.as_bytes())?.ok_or_else(|| msg_at(line!()))
+    };
+    ensure_eq!(ask("set 1 first secret")?, b"ok".to_vec(), "a credential");
+    cap_pages(j, rt::heap::CHUNK_PAGES as u64)?;
+    let mut n = 0u32;
+    let last = loop {
+        ensure!(n < 20_000, "authd never ran out of memory");
+        let r = ask(&format!("set 1 u{n:0>300} pw"))?;
+        if r != b"ok" {
+            break r;
+        }
+        n += 1;
+    };
+    ensure_eq!(last, b"no memory".to_vec(), "authd: a refusal for memory");
+    for (req, want) in [
+        ("check first secret", "ok"),
+        ("check first wrong", "no"),
+        ("check nobody secret", "no"),
+        ("set 2 first changed", "ok"),
+        ("check first changed", "ok"),
+    ] {
+        ensure_eq!(ask(req)?, want.as_bytes().to_vec(), "with no memory: {req}");
+    }
+    uncap_pages(j)?;
+    ensure_eq!(
+        ask("set 3 later pw")?,
+        b"ok".to_vec(),
+        "a new credential again"
+    );
+    ensure_eq!(ask("check later pw")?, b"ok".to_vec(), "and it is checked");
+    println!("authd: refused after {n} credentials, then served again");
+    procs.done(p);
+    kill_process_and_wait(p, -1);
+    sys::handle_close(p);
+    sys::handle_close(ch);
+    sys::handle_close(j);
+    Ok(())
+}
+
+/// `consoled`: a foreground set it cannot remember is NO_MEMORY, the terminal goes on, and a set is taken again. (Its rings are reserved at startup,
+/// so lines and output pass with no memory at all.)
+fn consoled_out_of_memory() -> Outcome {
+    use proto::console as pc;
+    let j = server_job()?;
+    let (serial, serial_theirs) = socket()?;
+    let (tty, tty_theirs) = socket()?;
+    let (ctl, ctl_theirs) = channel()?;
+    let s = Startup::with(
+        &[b"consoled"],
+        &[],
+        &[],
+        &[(Role::Serial, 0), (Role::Tty, 1), (Role::ServiceConsole, 2)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = spawn_in_job(
+        b"consoled",
+        &bytes,
+        &[serial_theirs, tty_theirs, ctl_theirs],
+        j,
+    )?;
+    let mut procs = KillProcsOnDrop(vec![p]);
+    let ev = event()?;
+    let ask = |txid: u32, c: pc::Control, handles: usize| -> Result<i32, Detail> {
+        let mut hs = Vec::new();
+        for _ in 0..handles {
+            hs.push(ok(sys::handle_duplicate(ev, Rights::SAME.0), "dup")?.a1 as u64);
+        }
+        let req = pc::encode(txid, c).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            st(sys::channel_write(
+                ctl,
+                req.as_ptr(),
+                req.len(),
+                hs.as_ptr(),
+                hs.len()
+            )),
+            Some(S::Ok),
+            "a control request"
+        );
+        ensure_eq!(
+            st(sys::object_wait(
+                ctl,
+                sig::READABLE,
+                sys::clock_get() + 5000
+            )),
+            Some(S::Ok),
+            "consoled answers"
+        );
+        let mut b = [0u8; 16];
+        let r = sys::channel_read(ctl, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+        let (t, status) = pc::decode_reply(&b[..r.a1]).ok_or_else(|| msg_at(line!()))?;
+        ensure_eq!(t, txid, "the reply answers the request");
+        Ok(status)
+    };
+    let line = |typed: &[u8], want: &[u8]| -> Outcome {
+        ensure_eq!(
+            sys::socket_write(serial, typed.as_ptr(), typed.len()).status,
+            0,
+            "type a line"
+        );
+        let mut got = Vec::new();
+        let until = sys::clock_get() + 5000;
+        while got.len() < want.len() {
+            ensure!(sys::clock_get() < until, "the line arrives");
+            let mut b = [0u8; 64];
+            let r = sys::socket_read(tty, b.as_mut_ptr(), b.len());
+            if r.status == 0 {
+                got.extend_from_slice(&b[..r.a1]);
+            } else {
+                nap(5)?;
+            }
+        }
+        ensure_eq!(got, want.to_vec(), "the line");
+        Ok(())
+    };
+    ensure_eq!(
+        ask(1, pc::Control::SetForeground, 1)?,
+        0,
+        "a foreground set"
+    );
+    line(b"one\r", b"one\n")?;
+    cap_pages(j, 0)?;
+    let mut n = 0u32;
+    let last = loop {
+        ensure!(n < 2_000, "consoled never ran out of memory");
+        let st = ask(2 + n, pc::Control::AddForeground, MAX_MSG_HANDLES)?;
+        if st != 0 {
+            break st;
+        }
+        n += 1;
+    };
+    ensure_eq!(last, S::NoMemory.code(), "consoled: a refusal for memory");
+    line(b"two\r", b"two\n")?;
+    ensure_eq!(ask(5000, pc::Control::ClearForeground, 0)?, 0, "cleared");
+    ensure_eq!(ask(5001, pc::Control::SetForeground, 4)?, 0, "a set again");
+    uncap_pages(j)?;
+    println!("consoled: refused after {n} messages of handles, then served again");
+    procs.done(p);
+    kill_process_and_wait(p, -1);
+    sys::handle_close(p);
+    for h in [serial, tty, ctl, ev, j] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// `bin/hello` with a second note segment of 1 MiB of empty notes (in place of its `PT_GNU_STACK` header): a program the loader must hold a megabyte of
+/// to read, so starting it needs that much of the launcher's heap. Returns the VMO that holds it and its length.
+fn program_with_long_notes() -> Result<(u64, u64), Detail> {
+    const NOTES: usize = 12 * 87_381;
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let at = (len as usize).next_multiple_of(8);
+    let mut b = vec![0u8; at + NOTES];
+    for (i, piece) in b[..len as usize].chunks_mut(32 * 1024).enumerate() {
+        let from = off + (i * 32 * 1024) as u64;
+        ensure_eq!(
+            sys::vmo_read(bi, from, piece.as_mut_ptr(), piece.len()).status,
+            0,
+            "read hello"
+        );
+    }
+    let word =
+        |b: &[u8], i: usize, n: usize| (0..n).rev().fold(0u64, |v, k| v << 8 | b[i + k] as u64);
+    let (table, count) = (word(&b, 32, 8) as usize, word(&b, 56, 2) as usize);
+    let stack = (0..count)
+        .map(|i| table + 56 * i)
+        .find(|&h| word(&b, h, 4) == 0x6474_e551)
+        .ok_or_else(|| msg_at(line!()))?;
+    b[stack..stack + 56].fill(0);
+    b[stack..stack + 4].copy_from_slice(&4u32.to_le_bytes()); // PT_NOTE
+    b[stack + 8..stack + 16].copy_from_slice(&(at as u64).to_le_bytes());
+    b[stack + 32..stack + 40].copy_from_slice(&(NOTES as u64).to_le_bytes());
+    let v = vmo(b.len().div_ceil(4096) as u64)?;
+    for (i, piece) in b.chunks(32 * 1024).enumerate() {
+        ensure_eq!(
+            sys::vmo_write(v, (i * 32 * 1024) as u64, piece.as_ptr(), piece.len()).status,
+            0,
+            "write the program"
+        );
+    }
+    Ok((v, b.len() as u64))
+}
+
+/// `launcher`: with no page to grow by, a program it must hold a megabyte of to read is refused with NO_MEMORY; a small one starts meanwhile and
+/// the large one after. (The launcher holds nothing for a client between requests, so it is the one request that is too large for its free room.)
+fn launcher_out_of_memory() -> Outcome {
+    let rig = start_launcher_rig()?;
+    let mut procs = KillProcsOnDrop(vec![rig.lp]);
+    let (off, len) = image_entry(rig.bi, b"bin/hello")?;
+    let (big, big_len) = program_with_long_notes()?;
+    let s = Startup::with(&[b"hello"], &[], &[], &[])
+        .unwrap()
+        .encode_inline()
+        .map_err(|_| msg_at(line!()))?;
+    let spawn = |txid: u32, image: u64, off: u64, len: u64| -> Result<i32, Detail> {
+        let (status, proc) = ask_launcher(rig.ch, image, txid, off, len, &s, &[])?;
+        if let Some(p) = proc {
+            wait_ended(p, 30_000)?;
+            sys::handle_close(p);
+        }
+        Ok(status)
+    };
+    ensure_eq!(spawn(1, rig.bi, off, len)?, 0, "the launcher is up");
+    cap_pages(rig.own, 0)?;
+    ensure_eq!(
+        spawn(2, big, 0, big_len)?,
+        S::NoMemory.code(),
+        "launcher: a refusal for memory"
+    );
+    ensure_eq!(
+        spawn(3, rig.bi, off, len)?,
+        0,
+        "a small program starts under the cap"
+    );
+    uncap_pages(rig.own)?;
+    ensure_eq!(spawn(4, big, 0, big_len)?, 0, "the large one starts after");
+    println!("launcher: a large program refused at the cap, then served");
+    procs.done(rig.lp);
+    kill_process_and_wait(rig.lp, -1);
+    for h in [big, rig.lp, rig.ch, rig.ch2, rig.programs, rig.own] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// `blkd`: with no page to grow by, a ring cannot be had (NO_MEMORY), the channel's reads go on, and a ring is had after.
+fn blkd_out_of_memory() -> Outcome {
+    let Some(rig) = blk_rig()? else {
+        return Ok(());
+    };
+    let d = rig.spawn()?;
+    let attach = |txid: u32| -> Result<blk::Status, Detail> {
+        let (status, ring) = blk_attach_by_hand(d.ch, txid, &[])?;
+        if ring != 0 {
+            sys::handle_close(ring);
+        }
+        Ok(status)
+    };
+    let read = |txid: u32| {
+        blk_call(
+            d.ch,
+            txid,
+            blk::Op::Read {
+                sector: 0,
+                count: blk::CHANNEL_IO_SECTORS,
+            },
+        )
+    };
+    ensure_eq!(read(1)?.0, blk::Status::Ok, "blkd is up");
+    cap_pages(d.job, 0)?;
+    ensure_eq!(
+        attach(2)?,
+        blk::Status::NoMemory,
+        "blkd: a refusal for memory"
+    );
+    ensure_eq!(read(3)?.0, blk::Status::Ok, "blkd reads under the cap");
+    uncap_pages(d.job)?;
+    ensure_eq!(attach(4)?, blk::Status::Ok, "blkd attaches a ring again");
+    println!("blkd: a ring refused at the cap, then served");
+    rig.release(d)
+}
+
+/// One daemon's out-of-memory case.
+type Case = (&'static str, fn() -> Outcome);
+
+/// FA8: every request-path daemon in a job whose pages are capped refuses with NO_MEMORY (where it holds state for a client that can fill it)
+/// and serves again; none ends.
+fn request_daemons_out_of_memory_refuse_and_live() -> Outcome {
+    // (each daemon is tried whatever the others did: one run says everything that is wrong)
+    let cases: [Case; 10] = [
+        ("registryd", registryd_out_of_memory),
+        ("devd and procd", devd_and_procd_out_of_memory),
+        ("devmgr", devmgr_out_of_memory),
+        ("devmgr claims", devmgr_claim_out_of_memory),
+        ("clockd and rngd", clockd_and_rngd_out_of_memory),
+        ("memd", memd_out_of_memory),
+        ("authd", authd_out_of_memory),
+        ("consoled", consoled_out_of_memory),
+        ("launcher", launcher_out_of_memory),
+        ("blkd", blkd_out_of_memory),
+    ];
+    let mut first = Ok(());
+    for (name, case) in cases {
+        if let Err(d) = case() {
+            println!(
+                "{name}: FAILED {}",
+                core::str::from_utf8(d.as_bytes()).unwrap_or("?")
+            );
+            first = first.and(Err(d));
+        }
+    }
+    first
 }
 
 /// QDEF2 (OD409): `ctest edquot` (`libc/tests/c/posix2.c`) writes past the file-bytes limit of the account it was started in. The launcher's
@@ -50402,6 +51617,24 @@ fn pci_claim(
     Detail,
 > {
     let req = proto::devmgr::encode_claim_pci(txid, rid).unwrap();
+    claim_exchange(ch, txid, &req, job)
+}
+
+/// Send the claim request `req` (its handle: the driver's `job`) and read what answers it: the reply with its handles and, for a claim made, the
+/// message that says the device may start.
+fn claim_exchange(
+    ch: u64,
+    txid: u32,
+    req: &[u8],
+    job: Option<u64>,
+) -> Result<
+    (
+        proto::devmgr::Status,
+        Option<proto::devmgr::PciClaim>,
+        Vec<u64>,
+    ),
+    Detail,
+> {
     let hs: Vec<u64> = job.into_iter().collect();
     ensure_eq!(
         st(sys::channel_write(
@@ -51824,6 +53057,164 @@ fn fsd_cache_is_bounded_by_its_job() -> Outcome {
     );
     rig.fsd_gone(p, fj)?;
     rig.finish()
+}
+
+/// FA7: `fsd` in a job that has two chunks of pages beyond what it started with. A client creates files, renames them, sets attributes, lists the directory and keeps
+/// connections open until a reply is `NO_MEMORY`, then unlinks held files and closes them while the limit still holds. `fsd` lives; with the limit lifted a fresh
+/// connection lists exactly the files whose operations were answered Ok, with their attributes; after `fsd` ends the volume has no orphan record (no refused release
+/// was forgotten), and a new `fsd` lists the same.
+fn fsd_out_of_memory_refuses_and_lives() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdoom")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut tmp = fsd_oom_dir(&mut root)?;
+    let (base, _) = job_use(fj, R::Pages)?;
+    let mut limits = OPEN_LIMITS;
+    limits[2] = base + 2 * rt::heap::CHUNK_PAGES as u64;
+    // (only pages: a limit of kernel bytes, derived or not, would refuse a connection's channel with QUOTA before the heap is short)
+    limits[6] = u64::MAX;
+    ok(sys::job_set_limits(fj, &limits), "the job's page limit")?;
+    let no_memory = S::NoMemory.code();
+    // the names that are there, each with whether it has its attribute; and the connections held, with their names
+    let mut files: Vec<(Vec<u8>, bool)> = Vec::new();
+    let mut held: Vec<(Vec<u8>, Fs)> = Vec::new();
+    let mut refusals = 0;
+    for i in 0.. {
+        ensure!(i < 3000, "fsd never ran out of memory");
+        if refusals >= 8 {
+            break;
+        }
+        let mut name = format!("file-{i:04}").into_bytes();
+        match tmp.open(&name, pfl::CREATE, prt::READ | prt::WRITE) {
+            Ok(mut f) => {
+                let mut attr = false;
+                if i % 4 == 0 {
+                    match f.attr_set(0, b"mark", &name) {
+                        Ok(()) => attr = true,
+                        Err(e) => {
+                            ensure_eq!(e.status(), no_memory, "an attribute refused for memory");
+                            refusals += 1;
+                        }
+                    }
+                }
+                if i % 3 == 0 {
+                    let to = format!("moved-{i:04}").into_bytes();
+                    match tmp.rename(&name, &to) {
+                        Ok(()) => name = to,
+                        Err(e) => {
+                            ensure_eq!(e.status(), no_memory, "a move refused for memory");
+                            refusals += 1;
+                        }
+                    }
+                }
+                files.push((name.clone(), attr));
+                held.push((name, f));
+            }
+            Err(e) => {
+                ensure_eq!(e.status(), no_memory, "a create refused for memory");
+                refusals += 1;
+            }
+        }
+        if i % 16 == 0 {
+            if let Err(e) = tmp.read_dir() {
+                ensure_eq!(e.status(), no_memory, "a listing refused for memory");
+                refusals += 1;
+            }
+        }
+    }
+    ensure!(files.len() > 20, "files were made: {}", files.len());
+    // (a held file unlinked and then closed is freed by the close: under the limit, the freeing may be refused and tried again later)
+    let mut unlinked = 0;
+    for (n, (name, f)) in held.into_iter().enumerate() {
+        if n % 2 == 0 {
+            match tmp.unlink(&name) {
+                Ok(()) => {
+                    files.retain(|(other, _)| *other != name);
+                    unlinked += 1;
+                }
+                Err(e) => ensure_eq!(e.status(), no_memory, "an unlink refused for memory"),
+            }
+        }
+        f.close();
+    }
+    ensure!(
+        sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 1).status != 0,
+        "fsd did not end"
+    );
+    ok(
+        sys::job_set_limits(fj, &OPEN_LIMITS),
+        "lift the job's limit",
+    )?;
+    fsd_oom_check(&mut root, &files)?;
+    tmp.close();
+    root.close();
+    wait_ended(p, 5000)?;
+    ensure_eq!(sys::process_exit_code(p).a1 as i64, 0, "fsd ends cleanly");
+    rig.fsd_gone(p, fj)?;
+    // the volume as it is on the disk (a mount by `fsfmt` alone reaps nothing)
+    rig.txid += 1;
+    let blk = open_disk(rig.mgr_ch, rig.txid, 1)?;
+    {
+        let dev = rt::blk::BlkDevice::open(blk).ok_or_else(|| msg_at(line!()))?;
+        let mut vol = fsfmt::mount(dev).map_err(|_| msg_at(line!()))?;
+        // (5: doofs's orphan records, an unlinked node that was still held)
+        let orphans = vol
+            .tree
+            .range(&mut vol.pool, Some(&[5]), Some(&[6]))
+            .map_err(|_| msg_at(line!()))?;
+        ensure_eq!(orphans.len(), 0, "no refused release was left behind");
+    }
+    rig.blk = blk;
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    fsd_oom_check(&mut root, &files)?;
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    println!(
+        "fsd_out_of_memory_refuses_and_lives: {} files left, {unlinked} unlinked under the limit, {refusals} refusals",
+        files.len()
+    );
+    rig.finish()
+}
+
+/// The directory `d` of the volume, made if it is not there.
+fn fsd_oom_dir(root: &mut Fs) -> Result<Fs, Detail> {
+    // (there already in the second look)
+    let _ = root.mkdir(b"d");
+    root.open(b"d", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))
+}
+
+/// A fresh connection lists exactly `files`, each with its attribute or without.
+fn fsd_oom_check(root: &mut Fs, files: &[(Vec<u8>, bool)]) -> Outcome {
+    let mut fresh = root.clone_conn(RW_DIR).map_err(|e| msg_e(e, line!()))?;
+    let mut dir = fsd_oom_dir(&mut fresh)?;
+    let mut listed: Vec<Vec<u8>> = dir
+        .read_dir()
+        .map_err(|e| msg_e(e, line!()))?
+        .iter()
+        .map(|e| e.name.to_vec())
+        .collect();
+    let mut want: Vec<Vec<u8>> = files.iter().map(|f| f.0.clone()).collect();
+    listed.sort();
+    want.sort();
+    ensure_eq!(
+        listed.len(),
+        want.len(),
+        "as many files listed as there are"
+    );
+    ensure!(listed == want, "a file is missing or under another name");
+    for (name, attr) in files {
+        let mut f = dir
+            .open(name, 0, prt::READ)
+            .map_err(|e| msg_e(e, line!()))?;
+        let names = f.attr_list().map_err(|e| msg_e(e, line!()))?;
+        ensure_eq!(names.len(), usize::from(*attr), "the attribute or none");
+        f.close();
+    }
+    dir.close();
+    fresh.close();
+    Ok(())
 }
 
 /// IOL3 (OD410): the files that have a VMO have no count of their own (it was 1024: the 1025th `GetVmo` was QUOTA). 1030 one-block files are each given a
@@ -53825,6 +55216,16 @@ type VolmgrRig = (Fs, u64, Option<(u64, u64)>);
 /// The same; with `stand_in`, the volume manager's device-manager channel is the test's, and the third value is (the test's end of
 /// it, a connection to the real device manager): the test answers `OpenBlock` for the volume manager (`DevmgrStandIn`).
 fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig, Detail> {
+    start_volmgr_rig_opts(res, bi, stand_in, None)
+}
+
+/// The same; `own` puts the volume manager in a job of its own (the first handle) and gives it a control channel (the second, its end).
+fn start_volmgr_rig_opts(
+    res: u64,
+    bi: u64,
+    stand_in: bool,
+    own: Option<(u64, u64)>,
+) -> Result<VolmgrRig, Detail> {
     let root_j = root_job()?;
     let mj = job(root_j, u64::MAX, u64::MAX, u64::MAX)?;
     sys::handle_close(root_j);
@@ -53907,25 +55308,258 @@ fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig,
         offset: off,
         len,
     };
-    let s = Startup::with(
-        &[b"volmgr"],
-        &[],
-        &[],
-        &[
-            (Role::ServiceDevmgr, 0),
-            (Role::ServiceRegistry, 1),
-            (Role::BootImage, 2),
-        ],
-    )
-    .unwrap();
+    let roles = [
+        (Role::ServiceDevmgr, 0),
+        (Role::ServiceRegistry, 1),
+        (Role::BootImage, 2),
+        (Role::ServiceInit, 3),
+    ];
+    let mut handles = vec![vol_dm, publish.ch, bi_dup2];
+    let mut vj = mj;
+    if let Some((job, ctl)) = own {
+        handles.push(ctl);
+        vj = job;
+    }
+    let s = Startup::with(&[b"volmgr"], &[], &[], &roles[..handles.len()]).unwrap();
     image
         .spawn_in(
             &s.encode_inline().map_err(|_| msg_at(line!()))?,
-            &[vol_dm, publish.ch, bi_dup2],
-            mj,
+            &handles,
+            vj,
         )
         .map_err(|_| msg_at(line!()))?;
     Ok((root, mj, kept))
+}
+
+// --- A restart or a login refused for memory (FA9, OD422) ---------------------------------------
+
+/// One request on `volmgr`'s control channel: (status, the record).
+fn volmgr_call(ctl: u64, op: u8, extra: &[u8]) -> Result<(i32, Vec<u8>), Detail> {
+    static TXID: AtomicU32 = AtomicU32::new(0x7000);
+    let txid = TXID.fetch_add(1, Ordering::Relaxed);
+    let mut req = txid.to_le_bytes().to_vec();
+    req.extend_from_slice(&[op, 0, 0, 0]);
+    req.extend_from_slice(extra);
+    let mut b = [0u8; 128];
+    let (n, _) = rt::rpc::call(ctl, &req, &[], &mut b, &mut [], sys::clock_get() + 20_000)
+        .map_err(|_| msg_at(line!()))?;
+    ensure!(n >= 8 && b[..4] == txid.to_le_bytes(), "volmgr's reply");
+    Ok((
+        i32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        b[8..n].to_vec(),
+    ))
+}
+
+/// Volume `i` of `volmgr`'s status as (running, refused).
+fn volmgr_volume(ctl: u64, i: usize) -> Result<(bool, bool), Detail> {
+    let (status, v) = volmgr_call(ctl, 1, &[])?;
+    ensure_eq!(status, 0, "volmgr's status");
+    ensure!(v.len() >= 8 * (i + 1), "the status names the volume");
+    Ok((v[8 * i] != 0, v[8 * i + 1] != 0))
+}
+
+fn set_pages(job: u64, pages: u64) -> Outcome {
+    let mut limits = OPEN_LIMITS;
+    limits[2] = pages;
+    ensure_eq!(
+        st(sys::job_set_limits(job, &limits)),
+        Some(S::Ok),
+        "set the job's page limit"
+    );
+    Ok(())
+}
+
+fn a_restart_refused_for_memory_leaves_the_supervisor_running() -> Outcome {
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    if !pci_disks_present()? {
+        return Ok(());
+    }
+    {
+        let (mgr_ch, mgr, mj) = start_devmgr_in_job(res)?;
+        let mut guard = KillOnDrop(mj);
+        let blk = open_disk(mgr_ch, 1, 1)?;
+        let mut dev = rt::blk::BlkDevice::open(blk).ok_or_else(|| msg_at(line!()))?;
+        fsfmt::mkfs(&mut dev, FSD_UUID, "volmgrtest").map_err(|_| msg_at(line!()))?;
+        sys::handle_close(blk);
+        sys::handle_close(mgr_ch);
+        wait_ended(mgr, 3000)?;
+        sys::handle_close(mgr);
+        job_settled(mj, R::Processes, 0)?;
+        guard.0 = 0;
+        sys::handle_close(mj);
+    }
+    let bi = boot_image_vmo()?;
+    let root_j = root_job()?;
+    let vj = job(root_j, u64::MAX, u64::MAX, u64::MAX)?;
+    sys::handle_close(root_j);
+    let mut guard_v = KillOnDrop(vj);
+    let (ctl, ctl_theirs) = channel()?;
+    let (mut reg, mj, _) = start_volmgr_rig_opts(res, bi, false, Some((vj, ctl_theirs)))?;
+    let mut guard = KillOnDrop(mj);
+    let mut data = open_volume(&mut reg, b"vol-store", RW_DIR)?;
+    ensure_eq!(
+        data.mkdir(b"kept"),
+        Ok(()),
+        "make a directory on the volume"
+    );
+    ensure_eq!(data.sync(), Ok(()), "sync");
+    data.close();
+    ensure_eq!(
+        volmgr_volume(ctl, 0)?,
+        (true, false),
+        "served to begin with"
+    );
+    // the volume manager's job at its limit: its server is ended, and the restart is refused
+    set_pages(vj, 0)?;
+    ensure_eq!(volmgr_call(ctl, 2, &[0])?.0, 0, "the server is ended");
+    let until = sys::clock_get() + 15_000;
+    while volmgr_volume(ctl, 0)? != (false, true) {
+        ensure!(
+            sys::clock_get() < until,
+            "the volume is not reported down: restart refused for memory"
+        );
+        nap(50)?;
+    }
+    // (only the volume manager is left in its job)
+    usage_settles(vj, R::Processes, 1, 10_000)?;
+    // asked for while there is still no room: refused again, and `volmgr` still answers
+    ensure_eq!(
+        volmgr_call(ctl, 2, &[0])?.0,
+        S::NoMemory.code(),
+        "a restart asked for with no room"
+    );
+    ensure_eq!(volmgr_volume(ctl, 0)?, (false, true), "still down");
+    // room again: nothing restarts it by itself
+    set_pages(vj, u64::MAX)?;
+    nap(500)?;
+    ensure_eq!(volmgr_volume(ctl, 0)?, (false, true), "no retry of its own");
+    ensure_eq!(volmgr_call(ctl, 2, &[0])?.0, 0, "the restart asked for");
+    ensure_eq!(volmgr_volume(ctl, 0)?, (true, false), "served again");
+    let mut data = open_volume(&mut reg, b"vol-store", RW_DIR)?;
+    ensure!(data.stat(b"kept").is_ok(), "the volume's file is there");
+    data.close();
+    reg.close();
+    sys::handle_close(ctl);
+    for g in [&mut guard_v, &mut guard] {
+        sys::job_kill(g.0, -1);
+        job_settled(g.0, R::Processes, 0)?;
+        sys::handle_close(g.0);
+        g.0 = 0;
+    }
+    Ok(())
+}
+
+/// Read from the serial socket until one of `wants` is in what has arrived: which. A failure shows what did.
+fn serial_until(sock: u64, seen: &mut Vec<u8>, wants: &[&[u8]], ms: u64) -> Result<usize, Detail> {
+    let until = sys::clock_get() + ms;
+    loop {
+        for (i, w) in wants.iter().enumerate() {
+            if let Some(at) = seen.windows(w.len()).position(|x| x == *w) {
+                seen.drain(..at + w.len());
+                return Ok(i);
+            }
+        }
+        let mut b = [0u8; 256];
+        let r = sys::socket_read(sock, b.as_mut_ptr(), b.len());
+        match r.status() {
+            Some(S::Ok) if r.a1 > 0 => seen.extend_from_slice(&b[..r.a1]),
+            Some(S::ShouldWait) if sys::clock_get() < until => {
+                sys::object_wait(sock, sig::READABLE | sig::PEER_CLOSED, until);
+            }
+            _ => {
+                let mut d = Detail::new();
+                let tail = &seen[seen.len().saturating_sub(120)..];
+                let _ = core::fmt::Write::write_fmt(
+                    &mut d,
+                    format_args!(
+                        "no {:?}; the terminal ends {:?}",
+                        String::from_utf8_lossy(wants[0]),
+                        String::from_utf8_lossy(tail)
+                    ),
+                );
+                return Err(d);
+            }
+        }
+    }
+}
+
+fn a_login_refused_for_memory_leaves_sessiond_running() -> Outcome {
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let bi = boot_image_vmo()?;
+    let root_j = root_job()?;
+    // `sessiond` in one job, and the job it makes its sessions under in another, which is the one limited
+    let own = job(root_j, u64::MAX, u64::MAX, u64::MAX)?;
+    let sessions = job(root_j, u64::MAX, u64::MAX, u64::MAX)?;
+    sys::handle_close(root_j);
+    let mut guard_own = KillOnDrop(own);
+    let mut guard = KillOnDrop(sessions);
+    set_pages(sessions, 0)?;
+    let s = ok(sys::socket_create(), "socket_create")?;
+    let (mine, theirs) = (s.a1 as u64, s.a2 as u64);
+    let dup = |h: u64| ok(sys::handle_duplicate(h, Rights::SAME.0), "dup").map(|r| r.a1 as u64);
+    let hs = [dup(bi)?, theirs, dup(sessions)?, dup(res)?];
+    let (off, len) = image_entry(bi, b"bin/sessiond")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let startup = Startup::with(
+        &[b"sessiond"],
+        &[],
+        &[],
+        &[
+            (Role::BootImage, 0),
+            (Role::Serial, 1),
+            (Role::Job, 2),
+            (Role::Resource, 3),
+        ],
+    )
+    .unwrap();
+    let p = image
+        .spawn_in(
+            &startup.encode_inline().map_err(|_| msg_at(line!()))?,
+            &hs,
+            own,
+        )
+        .map_err(|_| msg_at(line!()))?;
+    let mut seen = Vec::new();
+    let refused: &[u8] = b"press Enter to try again";
+    let prompt: &[u8] = b"$ ";
+    serial_until(mine, &mut seen, &[refused], 30_000)?;
+    job_settled(sessions, R::Processes, 0)?;
+    // more room each time, until a session starts: every refusal on the way takes down what it had made
+    let mut in_session = false;
+    for pages in [16u64, 64, 256, 1024] {
+        set_pages(sessions, pages)?;
+        ensure_eq!(rt::io::write_all(mine, b"\r"), Ok(()), "press Enter");
+        if serial_until(mine, &mut seen, &[refused, prompt], 60_000)? == 1 {
+            in_session = true;
+            break;
+        }
+        job_settled(sessions, R::Processes, 0)?;
+    }
+    set_pages(sessions, u64::MAX)?;
+    if !in_session {
+        ensure_eq!(rt::io::write_all(mine, b"\r"), Ok(()), "press Enter");
+        serial_until(mine, &mut seen, &[prompt], 60_000)?;
+    }
+    ensure_eq!(rt::io::write_all(mine, b"halt\r"), Ok(()), "type halt");
+    wait_ended(p, 60_000)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        0,
+        "sessiond's exit code after halt"
+    );
+    sys::handle_close(p);
+    sys::handle_close(mine);
+    for g in [&mut guard_own, &mut guard] {
+        sys::job_kill(g.0, -1);
+        job_settled(g.0, R::Processes, 0)?;
+        sys::handle_close(g.0);
+        g.0 = 0;
+    }
+    Ok(())
 }
 
 /// How long the volume manager may take to publish a volume (T286, T209): its own budgets (`mounts::discovery`), added up for the
@@ -62219,16 +63853,18 @@ extern "C" fn cd_server(_: usize) -> ! {
                 link: true,
                 configured: true,
             };
-            let body = proto::net::encode_info(&info);
-            let reply = proto::net::encode_reply(txid, 0, &body);
-            sys::channel_reply(
-                b,
-                r.a3 as u64,
-                reply.as_ptr(),
-                reply.len(),
-                core::ptr::null(),
-                0,
-            );
+            let reply = proto::net::encode_info(&info)
+                .and_then(|body| proto::net::encode_reply(txid, 0, &body));
+            if let Ok(reply) = reply {
+                sys::channel_reply(
+                    b,
+                    r.a3 as u64,
+                    reply.as_ptr(),
+                    reply.len(),
+                    core::ptr::null(),
+                    0,
+                );
+            }
         } else {
             sys::channel_reply(b, r.a3 as u64, req.as_ptr(), 4, core::ptr::null(), 0);
         }
@@ -68741,7 +70377,11 @@ fn a_server_whose_reply_is_refused_for_quota_answers_quota_and_keeps_the_connect
             for &h in handles {
                 sys::handle_close(h);
             }
-            if matches!(msg.get(4), Some(&1) | Some(&2)) {
+            if msg.get(4) == Some(&3) {
+                // (from here this connection's replies are a status and no txid)
+                self.core.bare_replies(req.key);
+            }
+            if matches!(msg.get(4), Some(&(1..=3))) {
                 // (a reply too big for the job's queued-data limit; kind 2 carries a handle, a grant the refusal must undo)
                 let mut v = alloc::vec![0xabu8; 40_000];
                 v[..4].copy_from_slice(&msg[..4]);
@@ -68880,6 +70520,11 @@ fn a_server_whose_reply_is_refused_for_quota_answers_quota_and_keeps_the_connect
         call(client, 0, 12),
         Ok(alloc::vec![12u8, 0, 0, 0, 0, 0, 0, 0]),
         "and the connection is served on"
+    );
+    ensure_eq!(
+        call(client, 3, 13),
+        Ok(S::Quota.code().to_le_bytes().to_vec()),
+        "a connection whose replies carry no txid is refused with the status alone"
     );
     sys::handle_close(client);
     ensure_eq!(
@@ -77175,6 +78820,14 @@ pub fn app_main() -> i32 {
             a_server_out_of_memory_refuses_and_lives,
         ),
         (
+            "request_daemons_out_of_memory_refuse_and_live",
+            request_daemons_out_of_memory_refuse_and_live,
+        ),
+        (
+            "memfsd_renames_under_memory_pressure_lose_nothing",
+            memfsd_renames_under_memory_pressure_lose_nothing,
+        ),
+        (
             "a_tmp_file_stops_at_its_accounts_bytes",
             a_tmp_file_stops_at_its_accounts_bytes,
         ),
@@ -78587,6 +80240,10 @@ pub fn app_main() -> i32 {
             net_tests::rng_seeds_through_the_iommu,
         ),
         (
+            "net_a_restart_refused_for_memory_leaves_netsup_running",
+            net_tests::net_a_restart_refused_for_memory_leaves_netsup_running,
+        ),
+        (
             "c_sockets_over_the_stack",
             net_tests::c_sockets_over_the_stack,
         ),
@@ -78611,6 +80268,10 @@ pub fn app_main() -> i32 {
             net_tests::net_fetch_from_a_host_server,
         ),
         ("net_httpd_for_the_host", net_tests::net_httpd_for_the_host),
+        (
+            "netd_out_of_memory_refuses_and_lives",
+            net_tests::netd_out_of_memory_refuses_and_lives,
+        ),
         (
             "consoled_holds_a_stalled_clients_lines_until_it_reads",
             consoled_holds_a_stalled_clients_lines_until_it_reads,
@@ -79043,6 +80704,10 @@ pub fn app_main() -> i32 {
         (
             "fsd_cache_is_bounded_by_its_job",
             fsd_cache_is_bounded_by_its_job,
+        ),
+        (
+            "fsd_out_of_memory_refuses_and_lives",
+            fsd_out_of_memory_refuses_and_lives,
         ),
         (
             "a_full_disk_is_enospc_at_the_write_never_after_it",
@@ -79605,6 +81270,14 @@ pub fn app_main() -> i32 {
             clock_service_reports_the_rtc,
         ),
         (
+            "a_restart_refused_for_memory_leaves_the_supervisor_running",
+            a_restart_refused_for_memory_leaves_the_supervisor_running,
+        ),
+        (
+            "a_login_refused_for_memory_leaves_sessiond_running",
+            a_login_refused_for_memory_leaves_sessiond_running,
+        ),
+        (
             "volmgr_serves_volumes_by_the_table",
             volmgr_serves_volumes_by_the_table,
         ),
@@ -79889,9 +81562,11 @@ pub fn app_main() -> i32 {
     ];
     // Shard `i` (12) is twelve of shard `d`'s tests, the swap tests and the heavier of the rest (the sockets epic's gate, 2026-12-27, run 52116714279: `kernel (smoke d)` was cut at its 10 minutes,
     // 213 s of build and 342 s of boot, 325 s of guest time in 31 tests): 74 of its 151 s on a developer's machine. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_I: [&str; 12] = [
+    const SHARD_I: [&str; 14] = [
         "a_fork_child_on_swap_sees_its_snapshot",
         "a_server_out_of_memory_refuses_and_lives",
+        "request_daemons_out_of_memory_refuse_and_live",
+        "memfsd_renames_under_memory_pressure_lose_nothing",
         "a_c_programs_mmap_rounds_leak_no_objects",
         "pi_lock_and_unlock_against_a_word_that_keeps_changing_finish_and_a_deadline_ends_the_lock",
         "a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails",
@@ -80272,7 +81947,7 @@ pub fn app_main() -> i32 {
     ];
     // Shard `m` (15) is the tests of what was shard `f` that run after its longest, all but the first 16 s of them (the sockets epic's gate, 2026-12-28: smoke f ran 587 of its 600 s).
     // The list is in `scripts/os_boot_test.py` too.
-    const SHARD_M: [&str; 60] = [
+    const SHARD_M: [&str; 61] = [
         "killed_fence_sleeper_leaves_the_family_list",
         "a_kernel_copy_into_a_range_being_replaced_waits_for_the_replace",
         "a_replacer_runs_at_the_priority_of_the_faulter_that_waits_for_it",
@@ -80319,6 +81994,7 @@ pub fn app_main() -> i32 {
         "a_read_only_open_cannot_write",
         "fsd_cache_stays_within_its_limit",
         "fsd_cache_is_bounded_by_its_job",
+        "fsd_out_of_memory_refuses_and_lives",
         "a_write_larger_than_the_dirty_budget_is_written_whole",
         "a_fast_writer_waits_for_the_disk_and_finishes",
         "two_writers_over_the_limit_both_finish",
@@ -80399,6 +82075,10 @@ pub fn app_main() -> i32 {
             continue;
         }
         if !in_slice(name) {
+            continue;
+        }
+        // (one test alone, for a negative control: `scripts/netd_oom_boot.sh` builds with this set)
+        if option_env!("OS_SUITE_ONLY").is_some_and(|only| only != *name) {
             continue;
         }
         if (shard == 1

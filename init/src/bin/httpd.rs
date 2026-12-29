@@ -10,16 +10,13 @@
 //! an accept (its job is full) stops it accepting until a connection ends.
 #![no_std]
 #![no_main]
-// (the heap-probe API is deprecated by FA4 (OD422); this server converts in its own ticket, FA6-FA13, and keeps the probes until then)
-#![allow(deprecated)]
-
 extern crate alloc;
 
 #[path = "../prog.rs"]
 mod prog;
 
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use falloc::{FMap, Reserved};
 use http1::{
     content_type, parse_request, path_segments, response_head, AcceptPause, Deadlines, Method,
 };
@@ -27,7 +24,6 @@ use proto::file::rights;
 use rt::abi::{port_flags, signals};
 use rt::fs::Fs;
 use rt::net::{Listener, Net, NetError, Stream};
-use rt::service::HeapRoom;
 use rt::sys;
 
 /// How long a connection may take to send a complete request head, from its accept. The peer's own retransmission decides how late a head can
@@ -195,19 +191,17 @@ struct Tables {
 impl Tables {
     /// File `id`'s deadline. `false`: the heap has no room for the two rows of the index, and the connection ends (a plain end).
     fn file(&mut self, id: u64, deadline: u64) -> bool {
-        let len = self.deadlines.len();
-        if !(svc::tree_ask(&mut HeapRoom, 16, len) && svc::tree_ask(&mut HeapRoom, 16, len)) {
+        if self.deadlines.set(id, deadline).is_err() {
             self.deadlines.remove(id);
             return false;
         }
-        self.deadlines.set(id, deadline);
         true
     }
 }
 
 struct Server {
     t: Tables,
-    conns: BTreeMap<u64, Conn>,
+    conns: FMap<u64, Conn>,
     next_id: u64,
     finished: u64,
     /// The job refused an accept: no more are asked for until a connection ends.
@@ -217,12 +211,9 @@ struct Server {
 }
 
 impl Server {
-    /// Is there room in the heap for one more connection's rows: its entry and its two rows of the deadline index?
-    fn room(&self) -> bool {
-        let len = self.conns.len();
-        svc::tree_ask(&mut HeapRoom, 8 + core::mem::size_of::<Conn>(), len)
-            && svc::tree_ask(&mut HeapRoom, 16, len)
-            && svc::tree_ask(&mut HeapRoom, 16, len)
+    /// Make room for one more connection's entry (its rows of the deadline index are made as they are filed). `false`: no memory.
+    fn room(&mut self) -> bool {
+        self.conns.reserve(1).is_ok()
     }
 
     /// Run connection `id` as far as it can go (it does what it can do now, never waits) and leave it waiting for an event, with its
@@ -396,19 +387,22 @@ impl Server {
                 Ok(s) => {
                     let id = self.next_id;
                     self.next_id += 1;
-                    self.conns.insert(
-                        id,
-                        Conn {
-                            s,
-                            started: now,
-                            buf: Vec::new(),
-                            phase: Phase::Head,
-                            rd_bound: false,
-                            rd_armed: false,
-                            wr_bound: false,
-                            wr_armed: false,
-                        },
-                    );
+                    // (room was made before the accept)
+                    self.conns
+                        .insert_reserved(
+                            id,
+                            Conn {
+                                s,
+                                started: now,
+                                buf: Vec::new(),
+                                phase: Phase::Head,
+                                rd_bound: false,
+                                rd_armed: false,
+                                wr_bound: false,
+                                wr_armed: false,
+                            },
+                        )
+                        .reserved();
                     self.serve(id, now);
                 }
                 // none waits (the bit is down): the port says when one does
@@ -508,7 +502,7 @@ pub fn app_main() -> i32 {
             www,
             deadlines: Deadlines::new(),
         },
-        conns: BTreeMap::new(),
+        conns: FMap::new(),
         next_id: 1,
         finished: 0,
         pause: AcceptPause::new(),
@@ -566,7 +560,7 @@ pub fn app_main() -> i32 {
             }
         }
         // the connections whose deadline has come
-        for id in srv.t.deadlines.pop_due(now) {
+        while let Some(id) = srv.t.deadlines.pop_due(now) {
             srv.serve(id, now);
         }
         // (a connection that ended makes room; the listener's event, or an unpaused server, takes what waits)

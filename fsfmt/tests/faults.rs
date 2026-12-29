@@ -81,7 +81,10 @@ fn failed_commits_do_not_wear_through_the_older_slots() {
     // the machine dies here: the volume mounts at the last good commit
     let mut m = mount(v.into_device()).unwrap();
     assert_eq!(
-        m.tree.get(&mut m.pool, b"keep").unwrap(),
+        m.tree
+            .get(&mut m.pool, b"keep")
+            .unwrap()
+            .map(|g| g.to_vec()),
         Some(b"me".to_vec())
     );
 }
@@ -131,10 +134,8 @@ fn long_keys_and_big_values_survive_splits_and_merges() {
             } else {
                 // a run of deletes
                 for m in n..(n + 1 + next() % 12) {
-                    assert_eq!(
-                        v.tree.delete(&mut v.pool, &key(m)).unwrap(),
-                        model.remove(&key(m))
-                    );
+                    let old = v.tree.delete(&mut v.pool, &key(m)).unwrap();
+                    assert_eq!(old.map(|o| o.to_vec()), model.remove(&key(m)));
                 }
             }
             if step % 250 == 0 {
@@ -143,7 +144,8 @@ fn long_keys_and_big_values_survive_splits_and_merges() {
             }
         }
         let all = v.tree.range(&mut v.pool, None, None).unwrap();
-        assert!(all.iter().map(|(k, x)| (k, x)).eq(model.iter()));
+        let got: Vec<_> = all.iter().map(|(k, x)| (k.to_vec(), x.to_vec())).collect();
+        assert_eq!(got, model.into_iter().collect::<Vec<_>>());
         let _ = Tree::new();
     }
 }

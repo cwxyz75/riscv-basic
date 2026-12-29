@@ -1,5 +1,7 @@
 //! S9 step 4a: TCP inside the core, two cores over a netsim link: connect, accept, data, close, refusals, orphans,
 //! loopback, restarts and a hostile link with many connections at once.
+mod common;
+use common::{CoreExt, Event};
 use netcore::*;
 use netsim::{Faults, Link};
 use nettcp::conn::State;
@@ -29,6 +31,10 @@ struct Gate {
     budget: Option<usize>,
     asked: Vec<(ListenerId, usize, Admit)>,
     refunds: Vec<usize>,
+}
+
+impl EventSink for Gate {
+    fn event(&mut self, _: netcore::Event<'_>) {}
 }
 
 impl Admission for Gate {
@@ -494,6 +500,36 @@ fn both_ends_in_time_wait_with_unread_data_do_not_answer_each_others_acks() {
             round < 4,
             "two connections in TIME-WAIT answer each other's ACKs for ever"
         );
+    }
+}
+
+/// FA11: a connection's untaken `Closed` does not swallow the abort that follows it. A connection in TIME-WAIT with unread data
+/// whose timer fires while there is no room to send keeps its `Closed` waiting; the owner's release then aborts it, and that end
+/// frees it (a `Closed` alone would keep the entry for bytes nobody will read).
+#[test]
+fn a_release_behind_an_untaken_closed_still_frees_the_connection() {
+    for release in [false, true] {
+        let mut n = Net::clean();
+        let (a, b) = connected(&mut n);
+        n.b.core.tcp_write(b, b"unread by a");
+        n.run_until("a has data", |n| n.a.core.tcp_readable(a) == 11);
+        n.run_for(500 * MS);
+        n.a.core.tcp_shutdown_write(a);
+        n.run_for(50 * MS);
+        n.b.core.tcp_shutdown_write(b);
+        n.run_for(50 * MS);
+        assert_eq!(n.a.core.tcp_info(a).map(|i| i.state), Some(State::TimeWait));
+        n.a.core.set_frame_budget(0);
+        n.now += nettcp::conn::TIME_WAIT + SEC;
+        frames(&mut n.a, n.now);
+        if release {
+            n.a.core.tcp_release(a, n.now);
+        } else {
+            n.a.core.tcp_abort(a);
+        }
+        n.a.core.set_frame_budget(usize::MAX);
+        n.run_for(3_600 * SEC);
+        assert_eq!(n.a.core.tcp_conn_count(), 0, "release={release}");
     }
 }
 
@@ -1401,8 +1437,8 @@ fn visits_with_no_room(conns: usize, by_budget: bool) -> (u64, u64) {
     let now = n.now;
     let (ep, _) = n.a.core.open_udp(0, None, false).unwrap();
     if by_budget {
-        let held = n.a.core.frame_bytes();
-        n.a.core.set_frame_budget(held + 1000); // (less than a frame of room)
+        let held = n.a.core.frames_held();
+        n.a.core.set_frame_budget(held * FRAME_SLOT_BYTES); // (no free slot)
     } else {
         for i in 0..TX_QUEUE_MAX as u32 {
             n.a.core.send_udp(ep, IP_B, 9, &[0; 10], i, now).unwrap();
@@ -1422,8 +1458,8 @@ fn visits_with_no_room(conns: usize, by_budget: bool) -> (u64, u64) {
     );
     // room for a few frames
     if by_budget {
-        let held = n.a.core.frame_bytes();
-        n.a.core.set_frame_budget(held + 8 * 1514);
+        let held = n.a.core.frames_held();
+        n.a.core.set_frame_budget((held + 8) * FRAME_SLOT_BYTES);
     } else {
         let mut dev = Dev::default();
         n.a.core.egress_with(&mut dev, now, 8, &mut n.a.gate);
@@ -1460,30 +1496,26 @@ fn a_full_transmit_queue_costs_no_visits() {
 }
 
 #[test]
-fn the_room_looked_for_is_what_an_unresolved_neighbour_would_cost() {
-    // the neighbour has been forgotten (sixty seconds without an answer): a segment is queued for ARP, which costs its packet and the
-    // overhead of its rows, more than a frame. Room for a frame and no more is not room.
+fn a_segment_for_a_forgotten_neighbour_waits_for_a_slot() {
+    // the neighbour has been forgotten (sixty seconds without an answer): a segment is queued for ARP. With no free slot the connection
+    // is not visited and nothing is sent into a drop.
     let mut n = Net::clean();
     let pairs = many_connected(&mut n, 1);
     let a = pairs[0].0;
     let now = n.now + 120_000 * MS;
     n.a.core.poll(now);
-    assert_eq!(n.a.core.frame_bytes(), 0);
-    n.a.core.set_frame_budget(1514 + 100);
+    assert_eq!(n.a.core.frames_held(), 0);
+    n.a.core.set_frame_budget(0);
     assert_eq!(n.a.core.tcp_write(a, &[7; 4096]), 4096);
     let v0 = n.a.core.tcp_visits();
     n.a.core.poll(now);
-    assert_eq!(
-        n.a.core.tcp_visits() - v0,
-        0,
-        "no room for a queued packet: no visit"
-    );
+    assert_eq!(n.a.core.tcp_visits() - v0, 0, "no slot: no visit");
     assert_eq!(
         n.a.core.counters().frame_budget_drops,
         0,
         "and nothing was sent into a drop"
     );
-    n.a.core.set_frame_budget(10_000);
+    n.a.core.set_frame_budget(8 * FRAME_SLOT_BYTES);
     n.a.core.poll(now);
     assert!(
         n.a.core.pending_len() > 0,
@@ -1692,14 +1724,13 @@ static COUNTING: alloc_count::Counting = alloc_count::Counting;
 
 #[test]
 fn the_out_of_order_ranges_are_inside_the_charge() {
-    // the most a peer can make a receive buffer keep as ranges is charged with the buffer, a map slot each
-    assert!(nettcp::reasm::RANGE_SLOT_BYTES >= netcore::btree_slot_bytes(8));
+    // the most a peer can make a receive buffer keep as ranges is charged with the buffer: the room made for them
     for cap in [4096usize, 16 * 1024, 128 * 1024, 6 << 20] {
         let ring = nettcp::footprint::heap_footprint(cap);
         let all = nettcp::reasm::Reasm::charge_of(cap, 0);
         assert_eq!(
             all - ring,
-            nettcp::reasm::max_ranges(cap) * nettcp::reasm::RANGE_SLOT_BYTES
+            nettcp::reasm::ranges_footprint(nettcp::reasm::max_ranges(cap))
         );
     }
 }
@@ -1965,37 +1996,6 @@ fn admission_is_asked_at_the_syn_and_at_establishment() {
 }
 
 #[test]
-fn a_connection_the_heap_cannot_buffer_hands_back_what_was_admitted() {
-    let mut n = Net::clean();
-    met(&mut n);
-    let l = n.b.core.tcp_listen(None, 80).unwrap();
-    let _ = l;
-    n.b.gate.budget = Some(1 << 30);
-    let before = n.b.gate.budget;
-    // a SYN whose record the heap cannot take (the probe says no) is dropped with nothing admitted
-    ROOM_REFUSES.with(|r| r.set(true));
-    n.b.core.set_node_room(Some(probe));
-    n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
-    n.run_for(100 * MS);
-    assert_eq!(n.b.core.tcp_conn_count(), 0);
-    assert!(n.b.core.counters().tcp_no_memory >= 1);
-    assert!(n.b.gate.asked.is_empty(), "the owner was not even asked");
-    assert_eq!(n.b.gate.budget, before);
-    // the heap is back: the SYN's retransmission is taken
-    ROOM_REFUSES.with(|r| r.set(false));
-    n.run_for(1_500 * MS);
-    assert_eq!(n.b.core.tcp_queued(l), 1);
-}
-
-thread_local! {
-    static ROOM_REFUSES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-fn probe(_size: usize, _count: usize) -> bool {
-    !ROOM_REFUSES.with(|r| r.get())
-}
-
-#[test]
 fn closing_a_listener_resets_its_queue_and_half_open() {
     let mut n = Net::clean();
     met(&mut n);
@@ -2149,88 +2149,6 @@ fn the_ids_of_connections_never_wrap_into_a_live_one() {
     n.b.core.tcp_check_indices().unwrap();
 }
 
-#[test]
-fn a_heap_with_no_room_refuses_what_would_grow_a_table_and_never_aborts() {
-    let mut n = Net::clean();
-    met(&mut n);
-    let l = n.b.core.tcp_listen(None, 80).unwrap();
-    n.b.core.set_node_room(Some(probe));
-    n.a.core.set_node_room(Some(probe));
-    ROOM_REFUSES.with(|r| r.set(true));
-    // an active open
-    assert_eq!(
-        n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now),
-        Err(ConnectError::NoMemory)
-    );
-    // a listener
-    assert_eq!(n.b.core.tcp_listen(None, 90), Err(ListenError::NoMemory));
-    ROOM_REFUSES.with(|r| r.set(false));
-    // everything works again, and a TIME-WAIT record the heap cannot take is not kept
-    let c = n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
-    n.b.post(l, 1, cfg()).unwrap();
-    n.run_for(20 * MS);
-    n.b.absorb();
-    let (_, b, _) = accepted(&n.b)[0];
-    n.a.core.tcp_shutdown_write(c);
-    n.run_for(20 * MS);
-    ROOM_REFUSES.with(|r| r.set(true));
-    n.b.core.tcp_shutdown_write(b);
-    n.run_for(100 * MS);
-    ROOM_REFUSES.with(|r| r.set(false));
-    n.run_for(100 * MS);
-    // (a closed first, so its record is the one the heap refused: none was kept, the refusal counted, and a close with room keeps it)
-    assert_eq!(n.a.core.tcp_time_wait_count(), 0, "no record was kept");
-    assert!(
-        n.a.core.counters().tcp_no_memory >= 1,
-        "the refusal was counted"
-    );
-    n.b.post(l, 2, cfg()).unwrap();
-    let c2 = n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
-    n.run_for(20 * MS);
-    n.b.absorb();
-    let b2 = accepted(&n.b).last().unwrap().1;
-    n.a.core.tcp_shutdown_write(c2);
-    n.run_for(20 * MS);
-    n.b.core.tcp_shutdown_write(b2);
-    n.run_for(100 * MS);
-    assert_eq!(
-        n.a.core.tcp_time_wait_count(),
-        1,
-        "with room the record is kept"
-    );
-    // an orphan is a row of its own: with no room the release is a reset, a plain end, not an abort
-    n.b.post(l, 3, cfg()).unwrap();
-    let c3 = n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
-    n.run_for(20 * MS);
-    n.b.absorb();
-    ROOM_REFUSES.with(|r| r.set(true));
-    n.a.core.tcp_release(c3, n.now);
-    assert_eq!(n.a.core.tcp_orphan_count(), 0, "no orphan row without room");
-    ROOM_REFUSES.with(|r| r.set(false));
-    let c4 = n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
-    n.b.post(l, 4, cfg()).unwrap();
-    n.run_for(20 * MS);
-    n.a.core.tcp_release(c4, n.now);
-    assert_eq!(n.a.core.tcp_orphan_count(), 1, "with room it is an orphan");
-    n.run_for(100 * MS);
-    // a row of the set of timers: a write starts the retransmission timer; with no room for its row the connection is reset instead
-    let c5 = n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
-    n.b.post(l, 5, cfg()).unwrap();
-    n.run_for(20 * MS);
-    let no_memory = n.a.core.counters().tcp_no_memory;
-    ROOM_REFUSES.with(|r| r.set(true));
-    assert_eq!(n.a.core.tcp_write(c5, b"data"), 4);
-    n.run_for(20 * MS);
-    ROOM_REFUSES.with(|r| r.set(false));
-    n.run_for(100 * MS);
-    assert!(
-        n.a.core.counters().tcp_no_memory > no_memory,
-        "the refused timer row was counted"
-    );
-    n.a.core.tcp_check_indices().unwrap();
-    n.b.core.tcp_check_indices().unwrap();
-}
-
 /// A SYN|ACK repeating the opening SYN's sequence number, with the right ACK, is taken as the peer's retransmission while the connection has
 /// no rings: it does not finish the handshake, so the buffers are never skipped past the owner's admission (and a debug build never
 /// panics on a connection with no rings that is established).
@@ -2306,33 +2224,6 @@ fn a_queued_connection_the_peer_resets_leaves_the_queue_and_the_rest_keep_their_
     n.b.absorb();
     let got = accepted(&n.b);
     assert_eq!(got.len(), 2);
-    n.b.core.tcp_check_indices().unwrap();
-}
-
-#[test]
-fn a_heap_with_no_room_for_a_queue_row_resets_the_connection_that_would_have_waited() {
-    let mut n = Net::clean();
-    met(&mut n);
-    let l = n.b.core.tcp_listen_with(None, 80, 4, cfg()).unwrap();
-    n.b.core.set_node_room(Some(probe));
-    n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
-    let syn = frames(&mut n.a, n.now);
-    deliver(&mut n.b, &syn, n.now);
-    let synack = frames(&mut n.b, n.now);
-    deliver(&mut n.a, &synack, n.now);
-    let ack = frames(&mut n.a, n.now);
-    let before = n.b.core.counters().tcp_no_memory;
-    ROOM_REFUSES.with(|r| r.set(true));
-    n.b.core.ingress_with(&ack[0], n.now, &mut n.b.gate);
-    ROOM_REFUSES.with(|r| r.set(false));
-    n.run_for(100 * MS);
-    assert!(
-        n.b.core.counters().tcp_no_memory > before,
-        "the refusal was counted"
-    );
-    assert_eq!(n.b.core.tcp_queued(l), 0);
-    assert_eq!(n.b.core.tcp_half_open(l), 0);
-    assert_eq!(n.b.core.tcp_conn_count(), 0, "the connection ended");
     n.b.core.tcp_check_indices().unwrap();
 }
 

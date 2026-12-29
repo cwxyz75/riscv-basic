@@ -10,12 +10,16 @@
 //! timing tests: a wake that the scheduler delayed after an interrupt taken on time (no pause), from a wake that came late because the
 //! interrupt itself came late (a pause).
 //!
-//! What tells the two apart is that a pause of the host stops every vCPU at once: a window counts as covered only when two harts took
+//! What tells the two apart is that a pause of the whole emulator stops every vCPU at once: a window counts as covered only when two harts took
 //! an interrupt that late inside it (`kcore::pause::covering`; on a one-hart machine the one hart), while a kernel that holds
-//! interrupts off, waits for a lock in the timer handler or delays a wake does it on one hart. Two helpers keep every hart able to be
-//! late: after taking a timer interrupt a hart arms a sentinel 1 ms ahead until its handler arms the next event, and while a test
+//! interrupts off, waits for a lock in the timer handler or delays a wake does it on one hart. The host can also leave one vCPU's
+//! thread off its CPUs and run the others (seen with the busy hart of a timing test: every other one idle). That counts only where
+//! it is shown: a thread spinning on the hart stamps it (`ran`), and at the first interrupt since a stamp the time since it is time
+//! in which the hart executed nothing (`kcore::pause::stopped_for`).
+//! Two helpers keep every hart able to be late: after taking a timer interrupt a hart arms a sentinel 1 ms ahead until its handler arms the next event, and while a test
 //! watches (`watch`) every hart keeps a deadline at most 1 ms ahead (a heartbeat). The recording runs in every kernel (one `time` read
-//! and a few relaxed atomics per arm); only the readout is for test kernels: `debug_stat` 216 to 218 (SYSCALLS.md).
+//! and a few relaxed atomics per arm, a counter per interrupt);
+//! only the readout is for test kernels: `debug_stat` 216 to 218 (SYSCALLS.md).
 
 use crate::percpu::Table;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -26,11 +30,27 @@ use kcore::pause::HartRing;
 /// raised it or a later one (a lateness is never overstated).
 static ARMED: Table<AtomicU64> = Table::new(AtomicU64::new(u64::MAX), || AtomicU64::new(u64::MAX));
 static RINGS: Table<HartRing> = Table::new(HartRing::new(), HartRing::new);
+/// The stops each hart was shown to have made (`kcore::pause::stopped_for`): (arrival, microseconds not run).
+static STOPPED: Table<HartRing> = Table::new(HartRing::new(), HartRing::new);
+/// The timer and external interrupts each hart has taken: with `ran`'s stamp, whether the kernel ran on the hart since.
+static IRQS: Table<AtomicU64> = Table::new(AtomicU64::new(0), || AtomicU64::new(0));
+/// `ran`'s last two stamps on each hart with no interrupt between them: the time (counter cycles) of the earlier one (`u64::MAX`:
+/// there is none) and of the later, and `IRQS` then.
+static RAN_PREV: Table<AtomicU64> =
+    Table::new(AtomicU64::new(u64::MAX), || AtomicU64::new(u64::MAX));
+static RAN_AT: Table<AtomicU64> = Table::new(AtomicU64::new(0), || AtomicU64::new(0));
+static RAN_IRQS: Table<AtomicU64> =
+    Table::new(AtomicU64::new(u64::MAX), || AtomicU64::new(u64::MAX));
 
 /// Size the per-hart tables (OD279).
 pub fn size_for(harts: usize) {
     ARMED.init(harts);
     RINGS.init(harts);
+    STOPPED.init(harts);
+    IRQS.init(harts);
+    RAN_PREV.init(harts);
+    RAN_AT.init(harts);
+    RAN_IRQS.init(harts);
 }
 /// While a timing test measures (until this `now_ns` time), every hart arms its timer at most `HEARTBEAT_NS` ahead (`cap`), so a hart
 /// that the host stops is late for an interrupt whatever it was doing: without it a hart that runs a thread with nothing else armed
@@ -46,10 +66,14 @@ fn hart() -> usize {
     crate::percpu::this().index.load(Ordering::Relaxed)
 }
 
+fn record_in(ring: &HartRing, now: u64, cycles: u64) {
+    let us = crate::timer::ns_from_cycles(cycles) / 1000;
+    ring.record(crate::timer::ns_at(now) / 1000, us);
+}
+
 fn record(h: usize, now: u64, late_cycles: u64) {
-    let late_us = crate::timer::ns_from_cycles(late_cycles) / 1000;
     if let Some(r) = RINGS.try_get(h) {
-        r.record(crate::timer::ns_at(now) / 1000, late_us);
+        record_in(r, now, late_cycles);
     }
 }
 
@@ -69,12 +93,69 @@ pub fn armed(cycles: u64) {
     }
 }
 
+/// This hart has taken an interrupt (`timer_taken` calls it for the timer's, the external one's handlers for theirs): count it,
+/// and keep what it shows the hart not to have run (`ran`). Interrupts are off. The kernel's few instructions from the trap's entry
+/// to here, and anything firmware did in machine mode since the stamp, count into the stop: neither is seen by the count.
+pub fn interrupted() {
+    let h = hart();
+    let Some(n) = IRQS.try_get(h) else {
+        return;
+    };
+    // (its own hart writes it, with interrupts off)
+    let irqs = n.load(Ordering::Relaxed).wrapping_add(1);
+    n.store(irqs, Ordering::SeqCst);
+    if WATCH_UNTIL.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let (Some(prev), Some(at), Some(stamped), Some(stopped)) = (
+        RAN_PREV.try_get(h),
+        RAN_AT.try_get(h),
+        RAN_IRQS.try_get(h),
+        STOPPED.try_get(h),
+    ) else {
+        return;
+    };
+    // (the earlier stamp: a hart stopped inside `ran` before it read the clock writes a later one that is already past the stop. A
+    // hart that was running would have stamped many times since, so the earlier of its last two is then as young as the later)
+    let stamp = prev.load(Ordering::SeqCst).min(at.load(Ordering::SeqCst));
+    let now = crate::timer::now();
+    let cycles = kcore::pause::stopped_for(stamp, stamped.load(Ordering::SeqCst), irqs, now);
+    if cycles > 0 {
+        record_in(stopped, now, cycles);
+    }
+}
+
+/// The calling thread is running on its hart now. Only for a thread that is pinned to its hart and spins without blocking while a
+/// timing test watches (the latency test's load): see `kcore::pause::stopped_for`.
+pub fn ran() {
+    let h = hart();
+    if let (Some(n), Some(prev), Some(at), Some(stamped)) = (
+        IRQS.try_get(h),
+        RAN_PREV.try_get(h),
+        RAN_AT.try_get(h),
+        RAN_IRQS.try_get(h),
+    ) {
+        // (the count before the time: an interrupt taken between the two leaves the stamp with a count that no later one follows.
+        // `SeqCst`, so that the compiler keeps the order the handler relies on)
+        let count = n.load(Ordering::SeqCst);
+        let before = if stamped.load(Ordering::SeqCst) == count {
+            at.load(Ordering::SeqCst)
+        } else {
+            u64::MAX
+        };
+        prev.store(before, Ordering::SeqCst);
+        at.store(crate::timer::now(), Ordering::SeqCst);
+        stamped.store(count, Ordering::SeqCst);
+    }
+}
+
 /// This hart has just taken its timer interrupt (called first in the trap handler's timer branch, before any lock is taken: a wait
 /// for a lock is the kernel's delay, not the interrupt's). Records how late it came, then arms a sentinel `SENTINEL_NS` ahead until
 /// the handler arms the real next event (every path of the timer branch does, `thread::program_timer`): a hart stopped between the two
 /// would otherwise have nothing armed to be late for. (The stalls of the host-stall injector were seen to land just there, between a
 /// taken interrupt and the re-arm, again and again: three of three undetected stalls in one boot of the planted-delay kernel.)
 pub fn timer_taken() {
+    interrupted();
     let h = hart();
     let now = crate::timer::now();
     let Some(a) = ARMED.try_get(h) else {
@@ -99,6 +180,12 @@ pub fn timer_taken() {
 /// lone thread with nothing armed, or idles with nothing armed, would otherwise not re-arm until something else woke it. This hart
 /// re-arms at its next switch or interrupt.
 pub fn watch(ns: u64) {
+    if ns != 0 {
+        // (a stamp of an earlier measurement proves nothing about this one)
+        for stamped in RAN_IRQS.iter() {
+            stamped.store(u64::MAX, Ordering::SeqCst);
+        }
+    }
     WATCH_UNTIL.store(
         if ns == 0 {
             0
@@ -131,14 +218,15 @@ fn rings() -> impl Iterator<Item = &'static HartRing> {
 }
 
 /// Whether a pause covers `[start_ns, end_ns]` (the `now_ns` clock) for a test whose bound is `bound_us`: seen on two harts (on a
-/// one-hart machine, the one), `kcore::pause::covering_with`. Besides the interrupts already taken late, a hart that is late **now**
+/// one-hart machine, the one), or on one hart shown not to have run, `kcore::pause::covering_witnessed`. Besides the interrupts already taken late, a hart that is late **now**
 /// counts (`overdue_now`): a test judges its window as it ends, when a hart that the host still has stopped has not yet taken the
 /// interrupt that would record it (T287).
 pub fn covering(start_ns: u64, end_ns: u64, bound_us: u64) -> kcore::pause::Cover {
     let overdue = overdue_now();
-    kcore::pause::covering_with(
+    kcore::pause::covering_witnessed(
         rings(),
         &overdue,
+        STOPPED.iter().take(crate::smp::started().max(1)),
         start_ns / 1000,
         end_ns.div_ceil(1000),
         bound_us,

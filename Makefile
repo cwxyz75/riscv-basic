@@ -15,7 +15,7 @@ DISK_FLAGS    := -global virtio-mmio.force-legacy=false -drive file=$(DISK),if=n
 
 
 .PHONY: os-boot-test-sbi-console os-boot-test-entropy os-boot-test-loadaddr os-latency os-bench os-boot-test-overflow fetch-third-party libc-gap
-.PHONY: os-models-pager-swap-2 os-models-objects-holds-2 os-count-2 os-ktest-shuffle-3 os-ktest-shuffle-4 os-boot-test-smoke-m os-boot-test-fail-demo-2 os-models-fence-hview os-models-loom-core os-models-loom-waits os-models-loom-waits-2 os-models-loom-observers os-count-neg os-models-ledger os-models-ledger-2 os-models-machine os-models-jobs-swap os-models-objects os-models-objects-slots os-models-objects-slots-2 os-models-objects-ptab os-models-objects-ptab-2 os-models-objects-inflight os-models-objects-sweep os-ktest-window-neg os-boot-neg-avr6 os-boot-avr2 os-boot-avr3 os-boot-avr45 os-ktest-loader-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-shuttle-controls os-models-host-controls os-models-host-controls-rest os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex os-models-futex-model os-models-futex-requeue os-models-aread os-models-pager-swap os-models-pager-swap-2 os-models-port-waits os-models-shuttle-controls-2 os-models-host-controls-2 os-models-futex-requeue-2 os-models-aread-host os-models-loom-observers-controls os-models-objects-ttab os-models-objects-holds os-models-objects-holds-2 feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main kernel-fail lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-2 os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c os-boot-test-smoke-g os-boot-test-smoke-h os-boot-test-smoke-i os-boot-test-smoke-j os-boot-test-smoke-l docs-check alloc-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-shell-image os-repl-image os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check os-boot-test-smoke-d os-boot-test-smoke-f os-ktest-4-2 os-ktest-4-swap-2 os-ktest-4-swap-3 os-ktest-4-swap-4 os-ktest-4-swap-3 os-ktest-4-swap-4 os-ktest-4-3 os-ktest-4-4 os-ktest-release-2 os-ktest-release-3 os-ktest-release-4 os-ktest-release-content-2 os-ktest-release-content-3 os-ktest-release-content-4 os-ktest-shuffle-2 os-ktest-small-2
+.PHONY: os-models-pager-swap-2 os-models-objects-holds-2 os-count-2 os-ktest-shuffle-3 os-ktest-shuffle-4 os-boot-test-smoke-m os-boot-test-fail-demo-2 os-boot-test-fail-demo-3 os-models-fence-hview os-models-loom-core os-models-loom-waits os-models-loom-waits-2 os-models-loom-observers os-count-neg os-models-ledger os-models-ledger-2 os-models-machine os-models-jobs-swap os-models-objects os-models-objects-slots os-models-objects-slots-2 os-models-objects-ptab os-models-objects-ptab-2 os-models-objects-inflight os-models-objects-sweep os-ktest-window-neg os-boot-neg-avr6 os-boot-avr2 os-boot-avr3 os-boot-avr45 os-ktest-loader-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-shuttle-controls os-models-host-controls os-models-host-controls-rest os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex os-models-futex-model os-models-futex-requeue os-models-aread os-models-pager-swap os-models-pager-swap-2 os-models-port-waits os-models-shuttle-controls-2 os-models-host-controls-2 os-models-futex-requeue-2 os-models-aread-host os-models-loom-observers-controls os-models-objects-ttab os-models-objects-holds os-models-objects-holds-2 feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main kernel-fail lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-2 os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c os-boot-test-smoke-g os-boot-test-smoke-h os-boot-test-smoke-i os-boot-test-smoke-j os-boot-test-smoke-l docs-check alloc-check alloc-check-strict os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-shell-image os-repl-image os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check os-boot-test-smoke-d os-boot-test-smoke-f os-ktest-4-2 os-ktest-4-swap-2 os-ktest-4-swap-3 os-ktest-4-swap-4 os-ktest-4-swap-3 os-ktest-4-swap-4 os-ktest-4-3 os-ktest-4-4 os-ktest-release-2 os-ktest-release-3 os-ktest-release-4 os-ktest-release-content-2 os-ktest-release-content-3 os-ktest-release-content-4 os-ktest-shuffle-2 os-ktest-small-2
 
 help:
 	@echo "make test       host tests for the home-computer crates (no QEMU needed)"
@@ -30,6 +30,7 @@ help:
 	@echo "make os-boot-test OS track: boot the kernel headlessly, check its structured output"
 	@echo "make hooks      install the commit hook (format, docs check, alloc check, clippy); once per clone"
 	@echo "make alloc-check the daemons' dependency closure links no alloc beyond docs/reference/ALLOC-ALLOW.md (FA2)"
+	@echo "make alloc-check-strict  the same after cargo fetch; a crate with no source to verify fails (the feature gate)"
 	@echo "make feature    the feature gate: what CI runs on a pull request into an epic branch (builds only: no tests, no QEMU)"
 	@echo "make check      the epic gate (smoke): what CI runs on a pull request into main"
 
@@ -1121,6 +1122,13 @@ os-ktest-loader-neg: os-user
 	cd kernel && cargo build --features fault-loader-irq-on --target-dir ../target/os-fault-loader
 	OS_SHARD=k OS_SMP=1 python3 scripts/os_boot_test.py --neg $(OS_LOADER_IRQ_ELF) the_frame_ledger_is_exact_while_the_boot_loader_builds_a_program
 
+# FA13 (D20): the out-of-memory test of `netd` with a heap that refuses every allocation (`fault-alloc-refuse-every`) passes; the same test against a
+# `netd` whose reservations abort on a refusal fails. Two boots of the one test, run by hand: in neither smoke nor soak (only the owner adds it to a tier).
+.PHONY: os-netd-oom-neg
+os-netd-oom-neg: os-user
+	scripts/netd_oom_boot.sh fault-alloc-refuse-every
+	scripts/neg_control.sh "netd_out_of_memory_refuses_and_lives passed against a netd that aborts on a refused reservation" scripts/netd_oom_boot.sh fault-alloc-refuse-every,fault-netd-abort-on-refusal
+
 # The exhaustion boot (T255, OD216): a machine of 128 MiB at two harts, the kernel's own tests and then the one suite test that fills the machine's
 # commit (`user_memory_is_refused_before_the_kernel_runs_dry`, shard `x`). A targeted boot, run by hand: it is in neither smoke nor soak (only
 # the owner adds it to a tier). `os-ktest-exhaust-neg` is its negative control: a kernel whose heap takes headroom and runs without a charge
@@ -1172,11 +1180,13 @@ os-boot-test-main: kernel
 # unoptimised kernel and went silent for longer than the stall limit)
 # (it builds the fail-demo kernel alone, not the other kernels of `kernel`: with them its job ran past its 10 minutes on the obj0-lifecycle
 # epic's gate, TESTING.md, Budgets)
-# (two slices since 2026-12-28, two CI jobs: TESTING.md, Budgets; the deliberate failure is a kernel test, so each slice must detect it)
+# (three slices since 2026-12-29, three CI jobs: TESTING.md, Budgets; the deliberate failure is in every boot, so each slice must detect it)
 os-boot-test-fail-demo: kernel-fail
-	OS_KSLICE=0/2 OS_SHARD=k OS_KFAST=1 OS_SMP=1 python3 scripts/os_boot_test.py --fail-demo $(OS_FAIL_ELF)
+	OS_KSLICE=0/3 OS_SHARD=k OS_KFAST=1 OS_SMP=1 python3 scripts/os_boot_test.py --fail-demo $(OS_FAIL_ELF)
 os-boot-test-fail-demo-2: kernel-fail
-	OS_KSLICE=1/2 OS_SHARD=k OS_KFAST=1 OS_SMP=1 python3 scripts/os_boot_test.py --fail-demo $(OS_FAIL_ELF)
+	OS_KSLICE=1/3 OS_SHARD=k OS_KFAST=1 OS_SMP=1 python3 scripts/os_boot_test.py --fail-demo $(OS_FAIL_ELF)
+os-boot-test-fail-demo-3: kernel-fail
+	OS_KSLICE=2/3 OS_SHARD=k OS_KFAST=1 OS_SMP=1 python3 scripts/os_boot_test.py --fail-demo $(OS_FAIL_ELF)
 
 os-boot-test-rr: kernel
 	python3 scripts/os_boot_test.py --rr $(OS_RR_ELF)
@@ -1536,16 +1546,22 @@ hooks:
 epic-bisect:
 	sh scripts/epic_bisect.sh $(or $(TARGET),os-ktest-4)
 
-# FA2 (OD422, docs/reference/ALLOC-ALLOW.md): the daemons' dependency closure links no alloc, apart from the not-yet list; no third-party crate that
+# FA2 (OD422, docs/reference/ALLOC-ALLOW.md): the daemons' dependency closure links no alloc (falloc aside); no third-party crate that
 # the whitelist does not name. Manifests and Cargo.lock only: no build, no network, well under a second. The commit hook, the feature gate and CI's `alloc check` run it.
 alloc-check:
 	python3 -I scripts/alloc_check.py
+
+# The feature gate's form (FA0, OD422): every third-party crate of the daemons' closure is verified from its source, which `cargo fetch` puts in the
+# registry; a crate that cannot be verified fails. CI runs it in the `host` job (`alloc-check`, above, is the hook's and the `docs` job's).
+alloc-check-strict:
+	cargo fetch --locked
+	python3 -I scripts/alloc_check.py --strict
 
 # Tier 0, the feature gate (OD144, OD405, TESTING.md): what a pull request into an epic branch must pass. Format, the docs check, clippy,
 # and a build of everything with warnings as errors in CI: the host crates' tests (built, not run), the OS kernel with its user programs, the
 # home kernel, the optimised system image, the kernel against the AArch64 stub. No test runs and nothing starts QEMU (the docs check refuses both).
 # CI runs it (the `host` and `build` jobs); it is not a local routine.
-FEATURE_TARGETS := fmt-check docs-check alloc-check lint compile-tests os-aarch64-check build os-release
+FEATURE_TARGETS := fmt-check docs-check alloc-check alloc-check-strict lint compile-tests os-aarch64-check build os-release
 feature: $(FEATURE_TARGETS)
 
 # Tier 1, the epic gate (OD144, OD405, TESTING.md): what an epic branch must pass before it merges into main. The feature gate, the host tests and

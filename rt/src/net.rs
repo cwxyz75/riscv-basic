@@ -135,8 +135,8 @@ impl Net {
         deadline: u64,
     ) -> Result<(i32, FVec<u8>), NetError> {
         let txid = self.txid.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        let req = pn::encode_request(txid, 0, r);
-        let Some(mut rep) = reply_buffer() else {
+        // (the request and the room for the reply, both before anything is sent)
+        let (Ok(req), Some(mut rep)) = (pn::encode_request(txid, 0, r), reply_buffer()) else {
             for &h in send {
                 sys::handle_close(h);
             }
@@ -221,17 +221,14 @@ impl Net {
 
     pub fn arp(&self, deadline: u64) -> Result<FVec<pn::ArpRow>, NetError> {
         let b = self.ok(&Request::GetArp, None, deadline)?;
-        // (`proto::net`'s decoders still build an `alloc` vector, until FA10: its rows move into ours)
-        Ok(FVec::try_collect(
-            pn::decode_arp(&b).ok_or(NetError::Garbled)?,
-        )?)
+        let rows = FVec::try_collect(pn::decode_arp(&b).ok_or(NetError::Garbled)?)?;
+        Ok(rows)
     }
 
     pub fn stats(&self, deadline: u64) -> Result<FVec<(u16, u64)>, NetError> {
         let b = self.ok(&Request::GetStats, None, deadline)?;
-        Ok(FVec::try_collect(
-            pn::decode_stats(&b).ok_or(NetError::Garbled)?,
-        )?)
+        let rows = FVec::try_collect(pn::decode_stats(&b).ok_or(NetError::Garbled)?)?;
+        Ok(rows)
     }
 
     fn open_endpoint(
@@ -387,7 +384,7 @@ impl Udp {
     /// Send a datagram. Fire and forget: a later failure (no route) arrives as a `Notice` from `recv`.
     pub fn send_to(&self, dst: [u8; 4], port: u16, payload: &[u8]) -> Result<(), NetError> {
         let cookie = self.cookie.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        send_msg(self.ch, &pn::encode_send_udp(cookie, dst, port, payload))
+        send_msg(self.ch, &pn::encode_send_udp(cookie, dst, port, payload)?)
     }
 
     /// The next datagram, waiting until `deadline`: a try and an `object_wait` (the C library waits through its own wait instead, which hears signals).
@@ -512,7 +509,7 @@ impl Udp {
     /// `Query`: the stack's record of the endpoint (a call, answered at once): the binding, the peer if connected and the pending error. With `take_error` the
     /// error is taken, once for every holder of the endpoint, and the error bit goes down ([`Udp::error_pending`]).
     pub fn query(&self, take_error: bool) -> Result<pn::QueryReply, NetError> {
-        let (status, body) = ep_call(self.ch, &pn::encode_query(take_error), &[], u64::MAX)?;
+        let (status, body) = ep_call(self.ch, &pn::encode_query(take_error)?, &[], u64::MAX)?;
         if status != 0 {
             return Err(NetError::Stack(status));
         }
@@ -521,7 +518,7 @@ impl Udp {
 
     /// Connect to `peer`, or (`None`) disconnect (a call, answered at once): from then on the stack delivers only the peer's datagrams (NET-SPEC 6.6).
     pub fn connect(&self, peer: Option<([u8; 4], u16)>) -> Result<(), NetError> {
-        let (status, _) = ep_call(self.ch, &pn::encode_connect_udp(peer), &[], u64::MAX)?;
+        let (status, _) = ep_call(self.ch, &pn::encode_connect_udp(peer)?, &[], u64::MAX)?;
         match status {
             0 => Ok(()),
             s => Err(NetError::Stack(s)),
@@ -563,7 +560,7 @@ impl Echo {
         self.cookie = self.cookie.wrapping_add(1);
         send_msg(
             self.ch,
-            &pn::encode_send_echo(self.cookie, dst, seq, payload),
+            &pn::encode_send_echo(self.cookie, dst, seq, payload)?,
         )?;
         loop {
             let b = next_event(self.ch, deadline)?;
@@ -639,7 +636,12 @@ impl Net {
             return Err(NetError::Sys(pair.status));
         }
         let (mine, theirs) = (pair.a1 as u64, pair.a2 as u64);
-        let msg = pn::encode_connect(dst, port, snd_buf, rcv_buf);
+        let Ok(msg) = pn::encode_connect(dst, port, snd_buf, rcv_buf) else {
+            sys::handle_close(mine);
+            sys::handle_close(theirs);
+            sys::handle_close(ch);
+            return Err(NoMemory.into());
+        };
         // (a call: on a failed send the handle is closed here, on a sent one the stack owns it, and says at once whether the connect started)
         let started = ep_call(ch, &msg, &[theirs], deadline);
         match started {
@@ -748,7 +750,7 @@ impl Listener {
     /// End the listening for every holder (`shutdown(SHUT_RD)` of a listening socket, SC3): the stack resets the connections that waited and frees the port, and every holder's
     /// `accept` (a blocked one wakes) fails with `Stack(NOT_LISTENING)`. A call, answered once it is in force; idempotent.
     pub fn shutdown(&self) -> Result<(), NetError> {
-        match ep_call_with(self.ch, &pn::encode_abort(), &[], u64::MAX, true)? {
+        match ep_call_with(self.ch, &pn::encode_abort()?, &[], u64::MAX, true)? {
             (0, _) => Ok(()),
             (status, _) => Err(NetError::Stack(status)),
         }
@@ -784,6 +786,8 @@ impl Listener {
                 NetError::WouldBlock
             });
         }
+        // (the request is made before anything that would have to be closed again)
+        let msg = pn::encode_accept(self.bufs.0, self.bufs.1)?;
         let chan = sys::channel_create();
         if chan.status != 0 {
             return Err(NetError::Sys(chan.status));
@@ -796,7 +800,6 @@ impl Listener {
             return Err(NetError::Sys(pair.status));
         }
         let (smine, stheirs) = (pair.a1 as u64, pair.a2 as u64);
-        let msg = pn::encode_accept(self.bufs.0, self.bufs.1);
         self.calls.fetch_add(1, Ordering::Relaxed);
         // (a call: the stack owns the two halves once it has read the request, and closes them if it takes no connection)
         match ep_call_raw(self.ch, &msg, &[ctheirs, stheirs], u64::MAX, true) {
@@ -978,7 +981,7 @@ impl Stream {
     /// `Query`: the stack's record of the connection (a call, answered at once). With `take_error` the pending error is taken in the stack, once for every
     /// holder of the socket.
     pub fn query(&self, take_error: bool) -> Result<pn::QueryReply, NetError> {
-        let (status, body) = ep_call(self.ch, &pn::encode_query(take_error), &[], u64::MAX)?;
+        let (status, body) = ep_call(self.ch, &pn::encode_query(take_error)?, &[], u64::MAX)?;
         if status != 0 {
             return Err(NetError::Stack(status));
         }
@@ -1203,7 +1206,7 @@ impl Stream {
     /// `Abort`: reset the connection now. A call, answered at once with a status: when it returns `Ok` the reset is in force in the stack (the RESET bit and the RST segment follow in its pass; it is idempotent, so
     /// a connection already over answers `Ok` too). A stack that cannot be asked fails plainly, with nothing done.
     pub fn abort(&self) -> Result<(), NetError> {
-        match ep_call_with(self.ch, &pn::encode_abort(), &[], u64::MAX, true)? {
+        match ep_call_with(self.ch, &pn::encode_abort()?, &[], u64::MAX, true)? {
             (0, _) => Ok(()),
             (status, _) => Err(NetError::Stack(status)),
         }
@@ -1215,7 +1218,7 @@ impl Stream {
         // (an interrupt after the stack read the call is waited out: the answer comes at once, and a caller that gave up on it could not know whether the option is in force)
         match ep_call_with(
             self.ch,
-            &pn::encode_set_option(option, value),
+            &pn::encode_set_option(option, value)?,
             &[],
             u64::MAX,
             true,
@@ -1228,7 +1231,7 @@ impl Stream {
     /// `WatchDrain`: the stack raises `bits::DRAINED` on the socket once the peer has acknowledged every byte it holds. Nothing is shut down.
     /// A call: the stack clears a bit left by an earlier drain before it answers, so the bit that rises next is this one's.
     pub fn watch_drain(&self) -> Result<(), NetError> {
-        match ep_call(self.ch, &pn::encode_watch_drain(), &[], u64::MAX)? {
+        match ep_call(self.ch, &pn::encode_watch_drain()?, &[], u64::MAX)? {
             (0, _) => Ok(()),
             (status, _) => Err(NetError::Stack(status)),
         }

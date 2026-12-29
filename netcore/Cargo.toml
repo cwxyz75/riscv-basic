@@ -7,8 +7,16 @@ description = "OS track S8: the pure network core (interface, ARP, IPv4, ICMP ec
 [dependencies]
 netwire = { path = "../netwire" }
 nettcp = { path = "../nettcp" }
+svc = { path = "../svc" }
+falloc = { path = "../falloc" }
+
+[features]
+# The index and frame-count oracles (`Core::check_frame_bytes`, `tcp_check_indices`): tests only, never in the daemon's build (FA12).
+oracle = []
 
 [dev-dependencies]
+failalloc = { path = "../failalloc" }
+netcore = { path = ".", features = ["oracle"] }
 netsim = { path = "../netsim" }
 rngcore = { path = "../rngcore" }
 # The independent TCP peer of NET-SPEC H5 and OD411: a test-only dependency, never built for the target. Window scaling

@@ -35,7 +35,9 @@ fn hashes_match_python() {
             eprintln!("python3 with scrypt is not available: skipped");
             return;
         };
-        let v = Verifier::new(pw.as_bytes(), salt, Params { log_n, r, p }).unwrap();
+        let params = Params { log_n, r, p };
+        let mut work = vec![0; params.work_bytes().unwrap()];
+        let v = Verifier::new(pw.as_bytes(), salt, params, &mut work).unwrap();
         let got: String = v.hash.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(got, want, "{pw:?}");
         checked += 1;

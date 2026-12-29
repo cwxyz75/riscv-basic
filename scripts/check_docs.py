@@ -38,7 +38,7 @@ SOAK_SPLIT = {"os-boot-test": ["os-boot-test-main", "os-boot-test-rr", "os-boot-
 # Targets besides the smoke ones that ci.yml may run: parts of a smoke target that CI runs as their own jobs.
 # (the smoke boot is three parallel jobs, one per shard of the suite, and the release smoke is a fourth: OD121)
 GATE_EXTRA = {"lint-host", "os-boot-test-main", "os-boot-test-smoke-a", "os-boot-test-smoke-b", "os-boot-test-smoke-c", "os-boot-test-smoke-d", "os-boot-test-smoke-f", "os-boot-test-smoke-g", "os-boot-test-smoke-h", "os-boot-test-smoke-i", "os-boot-test-smoke-j", "os-boot-test-smoke-l", "os-boot-test-smoke-m", "os-ktest-small", "os-ktest-small-2", "os-ktest-2", "os-ktest-4", "os-ktest-4-2", "os-ktest-4-3", "os-ktest-4-4", "os-ktest-4-swap", "os-ktest-4-swap-2", "os-ktest-4-swap-3", "os-ktest-4-swap-4", "os-count-2", "os-ktest-big", "os-ktest-big-threads", "lint-target",
-              "os-boot-test-fail-demo", "os-boot-test-fail-demo-2"}  # the harness check, when the harness itself changed
+              "os-boot-test-fail-demo", "os-boot-test-fail-demo-2", "os-boot-test-fail-demo-3"}  # the harness check, when the harness itself changed
 # What in a recipe means "this starts the emulator" (or a script that does).
 BOOTS_RE = re.compile(r"qemu-system|\$\(QEMU\)|os_boot_test\.py|os_repeat\.py|chaos\.py|_test\.py")
 SMOKE_IF = "needs.changes.outputs.smoke == 'true'"
@@ -574,6 +574,16 @@ def ci_changes_problems(ci):
             out.append(f"ci.yml: job {name}'s `if:` does not test what `changes` found (SFU1)")
         if name != TOOL_BUILD_JOB and re.search(r"needs:.*\bqemu\b", job) and "needs.qemu.result == 'success'" not in c:
             out.append(f"ci.yml: job {name} needs `qemu` but its `if:` does not require `needs.qemu.result == 'success'` (!cancelled() would run it after a failed tool build)")
+    # FA0: the strict alloc check runs on every pull request that changes code, in `host`, unconditionally (the `docs` job has no cargo registry)
+    h = jobs.get("host", "")
+    # (comment lines out first; the step is exactly its name and its run line, so no `if:`, shell or other key can disarm it)
+    live = "\n".join(l for l in h.splitlines() if l.strip() and not l.lstrip().startswith("#"))
+    steps = [[l.strip() for l in s.splitlines()] for s in re.split(r"^      - ", live, flags=re.M)[1:]]
+    strict = [s for s in steps if len(s) == 2 and s[0].startswith("name: ") and s[1] == "run: make alloc-check-strict"]
+    hif = re.search(r"^    if:\s*(.*)$", h, re.M)
+    if (not strict or re.search(r"^    continue-on-error", h, re.M)
+            or not hif or hif.group(1).strip() != f"${{{{ !cancelled() && ({_FC} || {_O}docs_only != 'true') }}}}"):
+        out.append("ci.yml: the `host` job must run `make alloc-check-strict` in a step with no `if:` of its own, on every pull request that changes code (FA0)")
     d = jobs.get("docs", "")
     if d and (re.search(r"^    if:", d, re.M) or re.search(r"^    needs:", d, re.M)):
         out.append("ci.yml: the `docs` job must never skip: no `if:` and no `needs:` (SFU1)")
@@ -622,6 +632,16 @@ def ci_changes_allowlist_problems():
     return out
 
 
+# FA0: what `alloc-check-strict` runs, exactly: without `--strict`, or with make told to ignore a failure, the gate would stay green on an unverified crate.
+ALLOC_STRICT_RECIPE = "\tcargo fetch --locked\n\tpython3 -I scripts/alloc_check.py --strict\n"
+
+
+def alloc_strict_problems(makefile):
+    if make_rules(makefile).get("alloc-check-strict", ([], ""))[1] != ALLOC_STRICT_RECIPE or "alloc-check-strict" not in make_var(makefile, "FEATURE_TARGETS"):
+        return ["Makefile: `alloc-check-strict` must be a feature target whose recipe is exactly `cargo fetch --locked` then `alloc_check.py --strict` (FA0)"]
+    return []
+
+
 def ci_changes_self_test():
     """Plant each failure in a copy of ci.yml: the rules refuse it. Then the script's own self-test."""
     ci = read(".github/workflows/ci.yml")
@@ -650,6 +670,20 @@ def ci_changes_self_test():
     plant("a shallow `docs` checkout", dj, dj.replace("fetch-depth: 0", "fetch-depth: 1"), "fetch-depth: 0")
     plant("the docs check run in `host` too", host, host + "      - run: python3 scripts/check_docs.py\n", "runs the docs check")
     ch = jobs["changes"]
+    strict = "      - name: The alloc check, strict (third-party sources verified)\n        run: make alloc-check-strict\n"
+    plant("a `host` job without the strict alloc check", strict, "", "alloc-check-strict")
+    plant("a strict alloc check run only in the epic gate", strict, strict.replace("        run:", f"        if: ${{{{ {SMOKE_IF} }}}}\n        run:"), "alloc-check-strict")
+    plant("a strict alloc check that swallows a failure", strict, strict.replace("strict\n", "strict || true\n"), "alloc-check-strict")
+    plant("a strict alloc check commented out", strict, "".join("      #" + l[6:] + "\n" for l in strict.splitlines()), "alloc-check-strict")
+    plant("a strict alloc check that is only a comment", strict, strict.replace("run: make", "run: 'true'  # make"), "alloc-check-strict")
+    plant("a strict alloc check switched off by its first key", strict, strict.replace("- name:", "- if: false\n        name:"), "alloc-check-strict")
+    makefile = read("Makefile")
+    if alloc_strict_problems(makefile):
+        raise SystemExit("the Makefile fails the FA0 rule: " + "; ".join(alloc_strict_problems(makefile)))
+    for what, old, new_ in (("no `--strict`", "alloc_check.py --strict", "alloc_check.py"), ("an ignored failure", "\tpython3 -I scripts/alloc_check.py --strict", "\t-python3 -I scripts/alloc_check.py --strict"),
+                            ("no feature target", " alloc-check-strict lint", " lint")):
+        if makefile.count(old) != 1 or not alloc_strict_problems(makefile.replace(old, new_)):
+            raise SystemExit(f"self-test: the FA0 rule does not refuse {what}")
     plant("a `changes` job that does not run the script", ch, ch.replace("scripts/ci_changes.py", "true"), "must run scripts/ci_changes.py")
     plant("a `changes` job that does not export `docs_only`", ch, ch.replace("docs_only", "doc_only"), "export `docs_only`")
     plant("no `docs` job", dj, "", "`docs` is missing")
@@ -790,7 +824,7 @@ ATOMICS = {
     "kernel/src/stalldiag.rs": (21, "the stall report (T324 follow-up): diagnostics only, read and written racily by the harts' idle loops, a heartbeat flag per hart and the console output counts it compares; KSC5 (OD279): the per-hart tables are `percpu::Table`s sized at boot"),
     "kcore/src/quiesce.rs": (16, "MLK1, OD344: `Gate`, the protocol that stops every other hart for the frame ledger's audit: the owner word (taken by compare-and-swap `SeqCst`: one stopper at a time), the hold flag (stored `SeqCst` before the generation is bumped and before the messages are sent, read by each stopped hart in its wait), the generation counter, and each hart's acknowledgement (a `&AtomicU64` the caller owns, stored `SeqCst` by the stopped hart and read by the stopper); the flag and the online flags are both `SeqCst`, so a hart that comes up meanwhile either is asked or stops itself (`park_if_held`); modelled under loom and shuttle by `kcore/tests/quiesce_concurrency.rs`, with the negative controls `fault-quiesce-no-wait` and `fault-quiesce-generation-first`"),
     "kernel/src/quiesce.rs": (4, "MLK1, OD344: the per-hart acknowledgement table of `kcore::quiesce::Gate` (`ACKS`, one `AtomicU64` a hart, sized at boot, stored by the stopped hart and read by the stopper through the gate); the protocol itself is `kcore/src/quiesce.rs`"),
-    "kernel/src/pause.rs": (8, "T284 pause detector: each hart's armed deadline (written by that hart only), its sample ring, the heartbeat's end time and the sentinel's length (diagnostics only); KSC5 (OD279): the armed table is a `percpu::Table`, sized at boot"),
+    "kernel/src/pause.rs": (20, "T284 pause detector: each hart's armed deadline (written by that hart only), its sample ring, the heartbeat's end time and the sentinel's length (diagnostics only); OD469: each hart's count of interrupts taken and the times and count of `ran`'s last two stamps and the ring of stops they show, written by that hart only (but `watch`, which forgets every hart's stamps before it measures: a racing stamp is then this measurement's own) (the stamp by a thread, the rest in its trap handler; `SeqCst` for the order between them; a torn stamp excuses nothing); KSC5 (OD279): the tables are `percpu::Table`s, sized at boot"),
     "kernel/src/user/lifecycle.rs": (8, "the number of threads with suspend state (EX1): a copy of the table's size, read with no lock by `thread::block` so that a kernel thread that blocks holding a lock the big lock must not be taken under pays one load; the table itself is under the big lock; and the kernel thread waiting for teardowns (T308: one word, written by the waiter under the big lock and read by a teardown's end under it); OSP7: the number of threads with a register write pending (`PENDING_REGS`, a copy of the table's count written under the big lock with the suspend count, read with no lock by the return to user mode: a thread's own pending write is stored before the thread returns, so the return that must apply it sees it)"),
     "kernel/src/smp.rs": (23, "hart bring-up and IPI flags, the two counters of instruction-cache synchronisations (PL7), and the lock-exclusion test's deadline (T266); the boot hart's ASID width, stored once before the secondaries start and compared by each as it starts (T205 (4)); KSC5 (OD279): the secondary boot stacks' top table (a leaked array of atomics sized at boot) and the rfence order's pointer and length"),
     "kernel/src/arch/riscv64/iommu.rs": (22, "the IOMMU's on flag (set once at boot after the directory denies every device, read by `build_windows`) and its counters (IOMMU-SPEC 7.3: faults, dropped lines, overflows, the last fault, fence timeouts; the commands are the store's, under the lock; statistics read by `debug_stat` 150 to 157); `Direct` reads and writes the directory and the tables as `AtomicU64` words because the IOMMU reads them while the kernel writes them; the queues and the directory themselves are under the IOMMU lock (class Iommu); `UNFINISHED` (IOMMU6), a destruction begun and not ended as last seen by the store: written only under the IOMMU lock (by a last-handle close, and by `drain` after it settled the destructions), read with no lock by `drain`'s fast path; a stale true costs one settle, and a close's own write of true cannot be overtaken by a stale false because both writes are made under the lock"),
@@ -1622,7 +1656,7 @@ def main():
 
     problems += check_layout() + check_links() + check_specs() + check_records_append_only()
 
-    problems += ci_changes_problems(read(".github/workflows/ci.yml")) + ci_changes_allowlist_problems()
+    problems += ci_changes_problems(read(".github/workflows/ci.yml")) + ci_changes_allowlist_problems() + alloc_strict_problems(read("Makefile"))
     problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_display_names() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals() + negative_control_problems(read("Makefile")) + check_boot_kthreads() + check_obj_access() + check_ht_around() + check_no_retry() + check_may_wait() + check_old_file_paths()
     if problems:
         print("docs check FAILED:")

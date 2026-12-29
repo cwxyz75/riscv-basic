@@ -2,9 +2,12 @@
 //! a range of an index set with a work budget, and a heap refusal is `NoMemory`. The step counts are taken at two sizes: the work follows what is
 //! asked for, not what the tree holds.
 
+#[path = "common/owned.rs"]
+mod owned;
 use memfs::{
     AttrType, Error, Fs, Limits, NodeId, Store, StoreError, Term, QUERY_BUDGET, ROOT, ROOT_OWNER,
 };
+use owned::{Owned, OwnedTerm};
 
 fn big() -> Limits {
     Limits {
@@ -33,7 +36,7 @@ struct Dry;
 impl Store for Dry {
     type File = ();
     fn new_file(&mut self) {}
-    fn read(&self, _: &(), _: usize, _: usize, _: usize) -> Option<Vec<u8>> {
+    fn read(&self, _: &(), _: usize, _: usize, _: usize) -> Option<falloc::FVec<u8>> {
         None
     }
     fn write(&mut self, _: &mut (), _: usize, _: usize, _: &[u8]) -> Result<(), StoreError> {
@@ -50,7 +53,7 @@ impl Store for Dry {
 
 #[test]
 fn a_refusal_of_memory_is_no_memory_not_quota() {
-    let mut fs = Fs::with_store(Limits::default(), Dry);
+    let mut fs = Fs::with_store(Limits::default(), Dry).unwrap();
     let f = fs.create_file(ROOT, b"f").unwrap();
     assert_eq!(fs.write(f, 0, b"x"), Err(Error::NoMemory));
     assert_eq!(fs.set_size(f, 10), Err(Error::NoMemory));
@@ -58,14 +61,15 @@ fn a_refusal_of_memory_is_no_memory_not_quota() {
     let mut fs = Fs::new(Limits {
         max_nodes: 2,
         ..Limits::default()
-    });
+    })
+    .unwrap();
     fs.create_file(ROOT, b"a").unwrap();
     assert_eq!(fs.create_file(ROOT, b"b"), Err(Error::Quota));
 }
 
 /// `n` files in the root owned by the root owner, then an account that owns one file.
 fn root_files_and_one_account(n: usize) -> (Fs, memfs::OwnerId, NodeId) {
-    let mut fs = Fs::new(big());
+    let mut fs = Fs::new(big()).unwrap();
     for i in 0..n {
         fs.create_file(ROOT, format!("f{i}").as_bytes()).unwrap();
     }
@@ -102,7 +106,7 @@ fn releasing_an_owner_visits_only_its_own_files() {
 
 #[test]
 fn an_owner_chain_dies_into_the_heir_with_every_file() {
-    let mut fs = Fs::new(big());
+    let mut fs = Fs::new(big()).unwrap();
     let a = fs.owner_open(ROOT_OWNER, 0).unwrap();
     let b = fs.owner_open(a, 0).unwrap();
     let mut ids = Vec::new();
@@ -135,7 +139,7 @@ fn an_owner_chain_dies_into_the_heir_with_every_file() {
 
 /// `n` files in the root, `tagged` of them with an indexed attribute inside `dir`, and `outside` more outside it.
 fn tagged_tree(n_plain: usize, tagged_below: usize, tagged_outside: usize) -> (Fs, NodeId) {
-    let mut fs = Fs::new(big());
+    let mut fs = Fs::new(big()).unwrap();
     fs.make_index(b"tag", AttrType::U64).unwrap();
     let dir = fs.mkdir(ROOT, b"dir").unwrap();
     let other = fs.mkdir(ROOT, b"other").unwrap();
@@ -162,13 +166,7 @@ fn a_query_visits_what_matches_not_what_the_tree_holds() {
         let (fs, dir) = tagged_tree(n, 10, 0);
         let before = fs.steps();
         let r = fs
-            .query(
-                dir,
-                b"tag",
-                &Term::Eq(7u64.to_le_bytes().to_vec()),
-                None,
-                1000,
-            )
+            .query(dir, b"tag", &Term::Eq(&7u64.to_le_bytes()), None, 1000)
             .unwrap();
         assert_eq!(r.hits.len(), 10);
         assert!(!r.more && r.resume.is_none());
@@ -182,12 +180,16 @@ fn a_query_visits_what_matches_not_what_the_tree_holds() {
 #[test]
 fn a_query_stops_at_its_budget_with_a_cursor_and_resumes() {
     let (fs, dir) = tagged_tree(0, 3, 20_000);
-    let term = Term::Eq(7u64.to_le_bytes().to_vec());
+    let term = Term::Eq(&7u64.to_le_bytes());
     let before = fs.steps();
     let first = fs.query(dir, b"tag", &term, None, 1000).unwrap();
     let spent = fs.steps() - before;
     assert!(first.more, "the budget ran out");
-    let cursor = first.resume.clone().expect("a resume cursor");
+    let cursor = first
+        .resume
+        .as_ref()
+        .map(|(k, i)| (k.to_vec(), *i))
+        .expect("a resume cursor");
     assert!(
         spent <= QUERY_BUDGET as u64 + 8,
         "{spent} steps in one call"
@@ -207,8 +209,9 @@ fn a_query_stops_at_its_budget_with_a_cursor_and_resumes() {
         }
         after = r
             .resume
-            .clone()
-            .or_else(|| r.hits.last().map(|h| (h.key.clone(), h.id)))
+            .as_ref()
+            .map(|(k, i)| (k.to_vec(), *i))
+            .or_else(|| r.hits.last().map(|h| (h.key.to_vec(), h.id)))
             .unwrap();
     }
     assert_eq!(hits, 3);
@@ -238,7 +241,7 @@ fn all_nodes(fs: &Fs) -> Vec<NodeId> {
     while i < out.len() {
         let d = out[i];
         i += 1;
-        if let Ok(es) = fs.read_dir(d, None, usize::MAX) {
+        if let Ok(es) = fs.dir_list(d, None, usize::MAX) {
             for (n, _) in es {
                 out.push(fs.lookup(d, &n).unwrap());
             }
@@ -266,13 +269,18 @@ fn paged(
                 page,
             )
             .unwrap();
-        got.extend(r.hits.iter().map(|h| (h.key.clone(), h.id, h.path.clone())));
+        got.extend(
+            r.hits
+                .iter()
+                .map(|h| (h.key.to_vec(), h.id, h.path.to_vec())),
+        );
         if !r.more {
             return got;
         }
         after = r
             .resume
-            .or_else(|| r.hits.last().map(|h| (h.key.clone(), h.id)));
+            .map(|(k, i)| (k.to_vec(), i))
+            .or_else(|| r.hits.last().map(|h| (h.key.to_vec(), h.id)));
     }
 }
 
@@ -283,13 +291,13 @@ fn query_paged_to_the_end_equals_the_scan_of_every_node() {
     let mut matched = 0;
     for seed in 1..=200u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-        let mut fs = Fs::new(big());
+        let mut fs = Fs::new(big()).unwrap();
         for step in 0..120 {
             let nodes = all_nodes(&fs);
             let dirs: Vec<NodeId> = nodes
                 .iter()
                 .copied()
-                .filter(|&n| fs.read_dir(n, None, 1).is_ok())
+                .filter(|&n| fs.dir_list(n, None, 1).is_ok())
                 .collect();
             let pick = |rng: &mut Rng, v: &[NodeId]| v[rng.below(v.len() as u64) as usize];
             fs.set_time(rng.below(6));
@@ -351,7 +359,7 @@ fn query_paged_to_the_end_equals_the_scan_of_every_node() {
             let dirs: Vec<NodeId> = nodes
                 .iter()
                 .copied()
-                .filter(|&n| fs.read_dir(n, None, 1).is_ok())
+                .filter(|&n| fs.dir_list(n, None, 1).is_ok())
                 .collect();
             for index in [&b"name"[..], b"size", b"mtime", b"x", b"y"] {
                 let dir = pick(&mut rng, &dirs);
@@ -363,13 +371,14 @@ fn query_paged_to_the_end_equals_the_scan_of_every_node() {
                     }
                 };
                 let term = match rng.below(3) {
-                    0 => Term::Eq(v(&mut rng)),
-                    1 => Term::Range { lo: None, hi: None },
-                    _ => Term::Range {
+                    0 => OwnedTerm::Eq(v(&mut rng)),
+                    1 => OwnedTerm::Range { lo: None, hi: None },
+                    _ => OwnedTerm::Range {
                         lo: Some(v(&mut rng)),
                         hi: Some(v(&mut rng)),
                     },
                 };
+                let term = term.term();
                 let want = fs.query_by_scan(dir, index, &term);
                 let ctx = format!(
                     "seed {seed} step {step} index {:?} dir {dir} {term:?}",
@@ -385,8 +394,10 @@ fn query_paged_to_the_end_equals_the_scan_of_every_node() {
                         );
                     }
                     Ok(want) => {
-                        let want: Vec<_> =
-                            want.into_iter().map(|h| (h.key, h.id, h.path)).collect();
+                        let want: Vec<_> = want
+                            .iter()
+                            .map(|h| (h.key.to_vec(), h.id, h.path.to_vec()))
+                            .collect();
                         matched += want.len();
                         for page in [1000, 3] {
                             assert_eq!(
@@ -408,7 +419,7 @@ fn query_paged_to_the_end_equals_the_scan_of_every_node() {
 
 #[test]
 fn a_table_of_owners_that_cannot_grow_answers_no_memory_and_is_unchanged() {
-    let mut fs = Fs::new(Limits::default());
+    let mut fs = Fs::new(Limits::default()).unwrap();
     let a = fs.owner_open(ROOT_OWNER, 0).unwrap();
     let before = fs.owner_count();
     fs.refuse_owner_growth(true);
@@ -430,7 +441,7 @@ fn a_table_of_owners_that_cannot_grow_answers_no_memory_and_is_unchanged() {
 fn make_index_visits_the_nodes_that_have_the_attribute_not_every_node() {
     let mut visited = Vec::new();
     for n in [1_000, 100_000] {
-        let mut fs = Fs::new(big());
+        let mut fs = Fs::new(big()).unwrap();
         for i in 0..n {
             fs.create_file(ROOT, format!("p{i}").as_bytes()).unwrap();
         }
@@ -443,13 +454,7 @@ fn make_index_visits_the_nodes_that_have_the_attribute_not_every_node() {
         fs.make_index(b"tag", AttrType::U64).unwrap();
         visited.push(fs.steps() - before);
         let r = fs
-            .query(
-                ROOT,
-                b"tag",
-                &Term::Eq(1u64.to_le_bytes().to_vec()),
-                None,
-                1000,
-            )
+            .query(ROOT, b"tag", &Term::Eq(&1u64.to_le_bytes()), None, 1000)
             .unwrap();
         assert_eq!(r.hits.len(), 10, "the back-fill found them");
     }
@@ -462,7 +467,7 @@ fn make_index_visits_the_nodes_that_have_the_attribute_not_every_node() {
 fn the_spare_lists_are_walked_for_their_own_owner_only() {
     let (mut victim_steps, mut release_steps) = (Vec::new(), Vec::new());
     for n in [1_000usize, 50_000] {
-        let mut fs = Fs::new(big());
+        let mut fs = Fs::new(big()).unwrap();
         fs.set_held_limit(1 << 40);
         // `n` files of the root owner, each with a grant of its own to spare (a grant over a byte that is used)
         for i in 0..n {

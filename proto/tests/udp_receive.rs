@@ -8,8 +8,8 @@ static A: failalloc::Failing = failalloc::Failing;
 #[test]
 fn a_received_datagram_allocates_nothing() {
     let payload: Vec<u8> = (0..1400u32).map(|i| i as u8).collect();
-    let msg = pn::encode_recv(3, [10, 0, 2, 2], 4000, &payload);
-    let notice = pn::encode_notice(pn::notice::SEND_FAILED, 7, 3);
+    let msg = pn::encode_recv(3, [10, 0, 2, 2], 4000, &payload).unwrap();
+    let notice = pn::encode_notice(pn::notice::SEND_FAILED, 7, 3).unwrap();
     let mut buf = [0u8; 2048];
     failalloc::arm();
     for _ in 0..10_000 {
@@ -33,7 +33,7 @@ fn a_received_datagram_allocates_nothing() {
 #[test]
 fn a_short_buffer_gets_what_fits_and_the_real_length() {
     let payload: Vec<u8> = (0..100u8).collect();
-    let msg = pn::encode_recv(0, [1, 2, 3, 4], 9, &payload);
+    let msg = pn::encode_recv(0, [1, 2, 3, 4], 9, &payload).unwrap();
     let mut buf = [0xeeu8; 10];
     assert_eq!(
         pn::take_datagram(&msg, &mut buf),
@@ -51,7 +51,7 @@ fn a_short_buffer_gets_what_fits_and_the_real_length() {
         Taken::Datagram { len: 100, .. }
     ));
     // an empty datagram
-    let msg = pn::encode_recv(0, [1, 2, 3, 4], 9, &[]);
+    let msg = pn::encode_recv(0, [1, 2, 3, 4], 9, &[]).unwrap();
     assert!(matches!(
         pn::take_datagram(&msg, &mut buf),
         Taken::Datagram { len: 0, .. }

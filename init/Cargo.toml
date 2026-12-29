@@ -27,6 +27,9 @@ kfuzz-gen = { path = "../kfuzz-gen" }
 shell-core = { path = "../shell-core" }
 ish = { path = "../ish" }
 profile = { path = "../profile" }
+# `initdemo` compiles the session manager's code (`daemons/src/session.rs`)
+auth = { path = "../auth" }
+supervise = { path = "../supervise" }
 netring = { path = "../netring" }
 netwire = { path = "../netwire" }
 netcore = { path = "../netcore" }

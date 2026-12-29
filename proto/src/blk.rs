@@ -218,12 +218,17 @@ pub fn encode_reply_into(
     e.done()
 }
 
-/// [`encode_reply`] without an abort: the reply, else the header alone with `NO_MEMORY` (a reply that cannot be built is refused, and the
-/// connection lives), else `None` (not even the header fits: the caller ends the connection).
-pub fn try_encode_reply(txid: u32, status: Status, body: &[u8]) -> Option<FVec<u8>> {
-    encode_reply(txid, status, body)
-        .or_else(|_| encode_reply(txid, Status::NoMemory, &[]))
-        .ok()
+/// The longest reply [`short_reply`] builds: the header and a word (an attach's).
+pub const SHORT_REPLY: usize = REPLY_HEADER + 4;
+
+/// A reply whose body is at most a word, on the stack (no allocation): the buffer and how much of it is the reply. A longer body is left out.
+pub fn short_reply(txid: u32, status: Status, body: &[u8]) -> ([u8; SHORT_REPLY], usize) {
+    let mut out = [0u8; SHORT_REPLY];
+    let n = if body.len() <= 4 { body.len() } else { 0 };
+    out[0..4].copy_from_slice(&txid.to_le_bytes());
+    out[4..8].copy_from_slice(&(status as i32).to_le_bytes());
+    out[8..8 + n].copy_from_slice(body.get(..n).unwrap_or(&[]));
+    (out, REPLY_HEADER + n)
 }
 
 pub fn encode_info(i: &Info) -> Result<FVec<u8>, NoMemory> {
@@ -354,8 +359,8 @@ pub mod ring {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
-    use alloc::vec::Vec;
+    use std::vec;
+    use std::vec::Vec;
 
     #[test]
     fn golden_encodings() {

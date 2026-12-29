@@ -1,5 +1,15 @@
 use profile::*;
 
+fn pairs(v: &[(falloc::FString, falloc::FString)]) -> Vec<(&str, &str)> {
+    v.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect()
+}
+
+fn mounts(v: &[Mount]) -> Vec<(&str, &str, Rights)> {
+    v.iter()
+        .map(|m| (m.path.as_str(), m.volume.as_str(), m.rights.clone()))
+        .collect()
+}
+
 const ALICE: &str = r#"{ "name": "alice", "uid": 1000, "gid": 100, "home": "homes/alice", "shell": "sh",
   "env": { "EDITOR": "kilo" },
   "programs": { "ls": { "root": true, "mounts": [ { "path": "/mnt/store", "volume": "store", "rights": "rw" } ] },
@@ -19,7 +29,7 @@ fn a_full_profile_parses() {
         ),
         ("alice", 1000, 100, "homes/alice", "sh")
     );
-    assert_eq!(p.env, [("EDITOR".to_string(), "kilo".to_string())]);
+    assert_eq!(pairs(&p.env), [("EDITOR", "kilo")]);
     assert_eq!(
         p.quota,
         Some(Quota {
@@ -31,24 +41,13 @@ fn a_full_profile_parses() {
     let ls = p.grant("ls").unwrap();
     assert!(ls.root);
     assert_eq!(
-        ls.mounts,
-        [Mount {
-            path: "/mnt/store".into(),
-            volume: "store".into(),
-            rights: Rights::ReadWrite
-        }]
+        mounts(&ls.mounts),
+        [("/mnt/store", "store", Rights::ReadWrite)]
     );
     // defaults: the path is /mnt/<volume>, rights are read-only, no root
     let cat = p.grant("cat").unwrap();
     assert!(!cat.root);
-    assert_eq!(
-        cat.mounts,
-        [Mount {
-            path: "/mnt/store".into(),
-            volume: "store".into(),
-            rights: Rights::Read
-        }]
-    );
+    assert_eq!(mounts(&cat.mounts), [("/mnt/store", "store", Rights::Read)]);
     assert!(p.grant("echo").is_none());
 }
 
@@ -60,16 +59,18 @@ fn defaults_and_the_identity_the_libc_synthesizes() {
         (1001, "sh", false, None)
     );
     assert_eq!(
-        p.session_env(),
+        pairs(&p.session_env().unwrap()),
         [
             ("USER", "bob"),
             ("HOME", "/home"),
             ("UID", "1001"),
             ("GID", "1001")
         ]
-        .map(|(a, b)| (a.to_string(), b.to_string()))
     );
-    assert_eq!(p.passwd_line(), "bob:x:1001:1001:bob:/home:/bin/sh\n");
+    assert_eq!(
+        p.passwd_line().unwrap().as_str(),
+        "bob:x:1001:1001:bob:/home:/bin/sh\n"
+    );
 }
 
 #[test]
@@ -207,22 +208,16 @@ fn exactly_one_autologin_and_distinct_homes() {
         mk("b", "homes/b", false),
         mk("c", "homes/c", true),
     );
-    assert_eq!(pick_autologin(std::slice::from_ref(&b)).unwrap(), None);
-    assert_eq!(
-        pick_autologin(&[a.clone(), b.clone()])
-            .unwrap()
-            .unwrap()
-            .name,
-        "a"
-    );
-    assert!(pick_autologin(&[a.clone(), c]).is_err());
-    assert!(check_homes_distinct(&[a.clone(), b.clone()]).is_ok());
-    assert!(check_homes_distinct(&[a.clone(), mk("d", "homes/a", false)]).is_err());
+    assert_eq!(pick_autologin([&b]).unwrap(), None);
+    assert_eq!(pick_autologin([&a, &b]).unwrap().unwrap().name, "a");
+    assert!(pick_autologin([&a, &c]).is_err());
+    assert!(check_homes_distinct([&a, &b]).is_ok());
+    assert!(check_homes_distinct([&a, &mk("d", "homes/a", false)]).is_err());
     assert!(
-        check_homes_distinct(&[mk("e", "homes", false), a]).is_err(),
+        check_homes_distinct([&mk("e", "homes", false), &a]).is_err(),
         "one home inside another"
     );
-    assert!(check_homes_distinct(&[b]).is_ok());
+    assert!(check_homes_distinct([&b]).is_ok());
 }
 
 #[test]
@@ -392,7 +387,7 @@ fn a_program_mount_may_name_a_volume_of_251_bytes() {
         r#"{{"name":"a","uid":1,"home":"h","programs":{{"ls":{{"mounts":[{{"volume":"{long}"}}]}}}}}}"#
     );
     let p = Profile::parse(&ok).unwrap();
-    assert_eq!(p.programs[0].1.mounts[0].volume, long);
+    assert_eq!(p.programs[0].1.mounts[0].volume, long.as_str());
     let bad = ok.replace(&long, &"v".repeat(252));
     assert!(Profile::parse(&bad).is_err());
 }

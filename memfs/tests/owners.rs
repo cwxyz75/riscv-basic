@@ -2,7 +2,10 @@
 //! of its own) and every ancestor's bound the bytes of its files. Written from the rule, not from the code: a write past the limit is `Quota` and changes nothing; another owner is not
 //! affected; deleting or shrinking gives the bytes back; an owner nothing holds is gone.
 
+#[path = "common/owned.rs"]
+mod owned;
 use memfs::{Error, Fs, Limits, OwnerId, ROOT, ROOT_OWNER};
+use owned::Owned;
 
 const CHUNK: usize = 64 * 1024;
 
@@ -15,7 +18,8 @@ fn small() -> Fs {
         max_bytes: POOL,
         max_file: POOL,
         max_meta: 1024 * 1024,
-    });
+    })
+    .unwrap();
     fs.set_held_limit(POOL);
     fs
 }
@@ -143,7 +147,7 @@ fn an_owner_nothing_living_holds_is_gone_and_its_files_pass_up() {
         before,
         "and so is its parent, with the file still there"
     );
-    assert_eq!(fs.read(f, 0, 10), Ok(b"data".to_vec()));
+    assert_eq!(fs.read_v(f, 0, 10), Ok(b"data".to_vec()));
     // the file is the root's now, and its charge is still on the root
     assert_eq!(fs.owner_usage(ROOT_OWNER).unwrap().0, 16 * 1024);
     // an owner id is never reused
@@ -334,7 +338,8 @@ fn the_table_of_owners_has_no_count_of_its_own_and_a_gone_owner_has_no_room() {
     let mut fs = Fs::new(Limits {
         max_nodes: 100,
         ..Limits::default()
-    });
+    })
+    .unwrap();
     for _ in 0..2000 {
         fs.owner_open(ROOT_OWNER, 0).expect("an owner is made");
     }
@@ -683,7 +688,8 @@ mod grants {
             max_bytes: POOL,
             max_file: 5 * REAL_CHUNK,
             max_meta: 1024 * 1024,
-        });
+        })
+        .unwrap();
         let f = fs.create_file(ROOT, b"f").unwrap();
         assert_eq!(
             fs.grant(f, 0, 5 * REAL_CHUNK as u64 + 1),

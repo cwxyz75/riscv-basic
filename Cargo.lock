@@ -25,7 +25,12 @@ checksum = "bfdc70193dadb9d7287fa4b633f15f90c876915b31f6af17da307fc59c9859a8"
 name = "auth"
 version = "0.1.0"
 dependencies = [
+ "failalloc",
+ "falloc",
+ "pbkdf2",
+ "salsa20",
  "scrypt",
+ "sha2",
 ]
 
 [[package]]
@@ -235,6 +240,8 @@ name = "doofs"
 version = "0.1.0"
 dependencies = [
  "doofs",
+ "failalloc",
+ "falloc",
  "fsfmt",
  "memfs",
  "proto",
@@ -303,6 +310,10 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 [[package]]
 name = "fsfmt"
 version = "0.1.0"
+dependencies = [
+ "failalloc",
+ "falloc",
+]
 
 [[package]]
 name = "funty"
@@ -403,12 +414,16 @@ dependencies = [
 [[package]]
 name = "http1"
 version = "0.1.0"
+dependencies = [
+ "falloc",
+]
 
 [[package]]
 name = "init"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "auth",
  "basic",
  "basic-script",
  "falloc",
@@ -433,6 +448,7 @@ dependencies = [
  "rngcore",
  "rt",
  "shell-core",
+ "supervise",
  "svc",
  "virtio",
 ]
@@ -639,7 +655,11 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 name = "memfs"
 version = "0.1.0"
 dependencies = [
+ "failalloc",
+ "falloc",
+ "heapcore",
  "memfs",
+ "nettcp",
  "proto",
 ]
 
@@ -660,11 +680,15 @@ version = "0.1.0"
 name = "netcore"
 version = "0.1.0"
 dependencies = [
+ "failalloc",
+ "falloc",
+ "netcore",
  "netsim",
  "nettcp",
  "netwire",
  "rngcore",
  "smoltcp",
+ "svc",
 ]
 
 [[package]]
@@ -684,10 +708,11 @@ version = "0.1.0"
 name = "nettcp"
 version = "0.1.0"
 dependencies = [
+ "failalloc",
+ "falloc",
  "heapcore",
  "netsim",
  "netwire",
- "svc",
 ]
 
 [[package]]
@@ -792,6 +817,8 @@ name = "profile"
 version = "0.1.0"
 dependencies = [
  "data",
+ "failalloc",
+ "falloc",
  "mounts",
  "names",
  "proto",

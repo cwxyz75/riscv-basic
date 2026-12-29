@@ -1,7 +1,7 @@
 //! NLIM3: every charge and refund of a listener's connections (the record at the SYN, the buffers at the last ACK, the move to the
 //! accepting stream, the release), against the account and the pool, with the pool whole at the end of every history.
 use proto::net::Pressure;
-use proto::netledger::{admit, release, Charge, Ledger, Refused};
+use proto::netledger::{release, Charge, Ledger, Refused};
 use svc::{Accounts, Limits, ROOT};
 
 fn limits(pool_bytes: u64) -> Limits {
@@ -28,33 +28,29 @@ fn used(a: &Accounts) -> u64 {
 
 #[test]
 fn a_record_is_admitted_whatever_the_pressure_and_buffers_are_not() {
+    let mut l = Ledger::new();
     let (mut a, mut p) = world(3_000);
     let acc = a.open(ROOT, client()).unwrap();
     assert!(
-        admit(&mut a, &mut p, acc, 2_100, false, true),
+        l.admit(&mut a, &mut p, acc, 2_100, false),
         "a record, under the pool"
     );
     assert!(p.is_on(), "the pool is over two thirds");
     assert!(
-        admit(&mut a, &mut p, acc, 100, false, true),
+        l.admit(&mut a, &mut p, acc, 100, false),
         "a record under pressure"
     );
     assert!(
-        !admit(&mut a, &mut p, acc, 100, true, true),
+        !l.admit(&mut a, &mut p, acc, 100, true),
         "buffers are not, under pressure"
     );
     assert_eq!(used(&a), 2_200, "and the refusal changed nothing");
     release(&mut a, &mut p, acc, 2_200);
     assert_eq!(used(&a), 0);
     assert!(!p.is_on());
+    assert!(l.admit(&mut a, &mut p, acc, 100, true));
     assert!(
-        !admit(&mut a, &mut p, acc, 100, true, false),
-        "buffers are not, with no room in the heap"
-    );
-    assert_eq!(used(&a), 0);
-    assert!(admit(&mut a, &mut p, acc, 100, true, true));
-    assert!(
-        !admit(&mut a, &mut p, acc, 5_000, false, true),
+        !l.admit(&mut a, &mut p, acc, 5_000, false),
         "nothing beyond the pool"
     );
     assert_eq!(used(&a), 100);
@@ -65,7 +61,7 @@ fn a_connection_is_charged_its_record_then_its_buffers_and_all_goes_back_at_rele
     let (mut a, mut p) = world(1 << 20);
     let acc = a.open(ROOT, client()).unwrap();
     let mut l = Ledger::new();
-    assert!(admit(&mut a, &mut p, acc, 300, false, true));
+    assert!(l.admit(&mut a, &mut p, acc, 300, false));
     l.admitted(7, acc, 300);
     assert_eq!(
         l.get(7),
@@ -75,7 +71,7 @@ fn a_connection_is_charged_its_record_then_its_buffers_and_all_goes_back_at_rele
             held_over: 300
         })
     );
-    assert!(admit(&mut a, &mut p, acc, 5_000, true, true));
+    assert!(l.admit(&mut a, &mut p, acc, 5_000, true));
     l.admitted(7, acc, 5_000);
     assert_eq!(
         l.get(7),
@@ -101,7 +97,7 @@ fn a_connection_that_was_never_accepted_goes_back_whole_from_the_record_alone() 
     let (mut a, mut p) = world(1 << 20);
     let acc = a.open(ROOT, client()).unwrap();
     let mut l = Ledger::new();
-    assert!(admit(&mut a, &mut p, acc, 300, false, true));
+    assert!(l.admit(&mut a, &mut p, acc, 300, false));
     l.admitted(1, acc, 300);
     l.released(&mut a, &mut p, 1);
     assert_eq!(
@@ -119,9 +115,9 @@ fn accepting_charges_the_caller_and_ends_the_listeners_charge_at_the_match() {
         a.open(ROOT, client()).unwrap(),
     );
     let mut l = Ledger::new();
-    assert!(admit(&mut a, &mut p, lacc, 300, false, true));
+    assert!(l.admit(&mut a, &mut p, lacc, 300, false));
     l.admitted(5, lacc, 300);
-    assert!(admit(&mut a, &mut p, lacc, 4_000, true, true));
+    assert!(l.admit(&mut a, &mut p, lacc, 4_000, true));
     l.admitted(5, lacc, 4_000);
     assert_eq!(used(&a), 4_300, "while it queues the listener pays for it");
     let moved = l.accepted(&mut a, &mut p, 5, sacc, 300).unwrap();
@@ -156,9 +152,9 @@ fn an_accept_whose_caller_cannot_be_charged_changes_nothing_and_release_still_re
     let lacc = a.open(ROOT, client()).unwrap();
     let small = a.open(ROOT, limits(100)).unwrap();
     let mut l = Ledger::new();
-    assert!(admit(&mut a, &mut p, lacc, 300, false, true));
+    assert!(l.admit(&mut a, &mut p, lacc, 300, false));
     l.admitted(9, lacc, 300);
-    assert!(admit(&mut a, &mut p, lacc, 4_000, true, true));
+    assert!(l.admit(&mut a, &mut p, lacc, 4_000, true));
     l.admitted(9, lacc, 4_000);
     assert_eq!(
         l.accepted(&mut a, &mut p, 9, small, 300),
@@ -190,10 +186,10 @@ fn a_pool_full_of_queued_connections_still_accepts_one() {
     );
     let mut l = Ledger::new();
     for c in 0..3u32 {
-        assert!(admit(&mut a, &mut p, lacc, 300, false, true));
+        assert!(l.admit(&mut a, &mut p, lacc, 300, false));
         l.admitted(c, lacc, 300);
     }
-    assert!(!admit(&mut a, &mut p, sacc, 300, false, true), "full");
+    assert!(!l.admit(&mut a, &mut p, sacc, 300, false), "full");
     assert!(l.accepted(&mut a, &mut p, 0, sacc, 300).is_ok());
     assert_eq!(used(&a), 900, "the queue's record became the stream's");
     assert_eq!(l.get(1).unwrap().account, lacc, "the others still queue");
@@ -208,9 +204,9 @@ fn an_accept_whose_caller_has_gone_puts_the_connection_back_as_it_was() {
         a.open(ROOT, client()).unwrap(),
     );
     let mut l = Ledger::new();
-    assert!(admit(&mut a, &mut p, lacc, 300, false, true));
+    assert!(l.admit(&mut a, &mut p, lacc, 300, false));
     l.admitted(2, lacc, 300);
-    assert!(admit(&mut a, &mut p, lacc, 2_000, true, true));
+    assert!(l.admit(&mut a, &mut p, lacc, 2_000, true));
     l.admitted(2, lacc, 2_000);
     let before = Charge {
         account: lacc,
@@ -246,7 +242,7 @@ fn random_histories_leave_the_pool_whole() {
         for step in 0..60u32 {
             match next() % 4 {
                 0 => {
-                    if admit(&mut a, &mut p, acc, 300, false, true) {
+                    if l.admit(&mut a, &mut p, acc, 300, false) {
                         l.admitted(step, acc, 300);
                         alive.push(step);
                     }
@@ -254,7 +250,7 @@ fn random_histories_leave_the_pool_whole() {
                 1 => {
                     if let Some(&c) = alive.last() {
                         if l.get(c).is_some_and(|x| x.buffers == 0)
-                            && admit(&mut a, &mut p, acc, 1_000, true, next() % 5 != 0)
+                            && l.admit(&mut a, &mut p, acc, 1_000, true)
                         {
                             l.admitted(c, acc, 1_000);
                         }
@@ -313,10 +309,10 @@ fn an_accept_refused_for_the_pool_says_pool() {
     let lacc = a.open(ROOT, client()).unwrap();
     let sacc = a.open(ROOT, client()).unwrap();
     let mut l = Ledger::new();
-    assert!(admit(&mut a, &mut p, lacc, 300, false, true));
+    assert!(l.admit(&mut a, &mut p, lacc, 300, false));
     l.admitted(3, lacc, 300);
     // (another account holds most of what is left)
-    assert!(admit(&mut a, &mut p, sacc, 600, false, true));
+    assert!(l.admit(&mut a, &mut p, sacc, 600, false));
     assert_eq!(
         l.accepted(&mut a, &mut p, 3, sacc, 900),
         Err(Refused::Pool),

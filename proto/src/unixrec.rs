@@ -163,6 +163,14 @@ pub fn encode_info(txid: u32) -> Result<FVec<u8>, NoMemory> {
     new_buf(|out| header(out, txid, op::INFO, 0, 0)?.done())
 }
 
+/// The bytes of [`encode_status`], with no allocation.
+pub fn status_bytes(txid: u32, status: i32) -> [u8; REPLY_HEADER] {
+    let mut out = [0u8; REPLY_HEADER];
+    out[0..4].copy_from_slice(&txid.to_le_bytes());
+    out[4..8].copy_from_slice(&status.to_le_bytes());
+    out
+}
+
 /// A reply that carries no state: `txid | status`.
 pub fn encode_status(txid: u32, status: i32) -> Result<FVec<u8>, NoMemory> {
     new_buf(|out| {
@@ -170,6 +178,14 @@ pub fn encode_status(txid: u32, status: i32) -> Result<FVec<u8>, NoMemory> {
         e.u32(txid).i32(status);
         e.done()
     })
+}
+
+/// The bytes of [`encode_ver`], with no allocation.
+pub fn ver_bytes(txid: u32, ver: u64) -> [u8; REPLY_HEADER + 8] {
+    let mut out = [0u8; REPLY_HEADER + 8];
+    out[0..REPLY_HEADER].copy_from_slice(&status_bytes(txid, status::OK));
+    out[REPLY_HEADER..].copy_from_slice(&ver.to_le_bytes());
+    out
 }
 
 /// An `OK` reply with the record's version (`Claim`, `Commit`, and `Make`'s version 1).
@@ -292,7 +308,7 @@ mod tests {
             decode_request(&encode_make(3, 1, b"").unwrap()),
             Err(Some(3))
         );
-        let long = alloc::vec![0u8; MAX_BODY + 1];
+        let long = std::vec![0u8; MAX_BODY + 1];
         assert_eq!(
             decode_request(&encode_make(3, 1, &long).unwrap()),
             Err(Some(3))
@@ -305,7 +321,7 @@ mod tests {
             decode_request(&encode_commit(3, b"").unwrap()),
             Err(Some(3))
         );
-        let max = alloc::vec![0u8; MAX_BODY];
+        let max = std::vec![0u8; MAX_BODY];
         assert!(decode_request(&encode_make(3, 1, &max).unwrap()).is_ok());
         assert!(decode_request(&encode_commit(3, &max).unwrap()).is_ok());
         assert_eq!(decode_request(&[1, 0, 0, 0, 99, 0, 0, 0]), Err(Some(1)));
@@ -355,7 +371,7 @@ mod tests {
         assert_eq!(&m[..4], b"UXR1");
         assert_eq!(&m[4..12], &7u64.to_le_bytes());
         // the longest state fits PARKED_MAX
-        let max = alloc::vec![9u8; MAX_BODY];
+        let max = std::vec![9u8; MAX_BODY];
         let m = encode_parked(u64::MAX, &max).unwrap();
         assert_eq!(m.len(), PARKED_MAX);
         assert_eq!(decode_parked(&m), Some((u64::MAX, &max[..])));
@@ -367,7 +383,7 @@ mod tests {
         assert_eq!(decode_parked(&bad), None);
         let reply = encode_ver(1, 2).unwrap();
         assert_eq!(decode_parked(&reply), None);
-        let long = alloc::vec![0u8; MAX_BODY + 1];
+        let long = std::vec![0u8; MAX_BODY + 1];
         assert_eq!(decode_parked(&encode_parked(1, &long).unwrap()), None);
     }
 

@@ -2,12 +2,33 @@
 //! and delay, a random mix of sends, receives and endpoint opens and closes. Properties: every delivered datagram
 //! equals one that was sent, none reaches the wrong endpoint, ARP converges once frames get through, and no table or
 //! queue ever exceeds its bound. A failing seed is printed and reproduces exactly (`SEED=n cargo test`).
+mod common;
+use common::{CoreExt, Event};
 use netcore::*;
 use netsim::{Faults, Link, Rng};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAC: [[u8; 6]; 2] = [[0x52, 0x54, 0, 0, 0, 1], [0x52, 0x54, 0, 0, 0, 2]];
 const IP: [[u8; 4]; 2] = [[10, 0, 2, 15], [10, 0, 2, 20]];
+
+#[global_allocator]
+static ALLOCATOR: failalloc::Failing = failalloc::Failing;
+
+/// Run one call of the core; in a run with a refusing allocator (`storm`), one call in three has an allocation refused (and sometimes every one
+/// after it).
+fn call<T>(storm: &mut Option<Rng>, f: impl FnOnce() -> T) -> T {
+    let Some(rng) = storm else { return f() };
+    if rng.below(3) != 0 {
+        return f();
+    }
+    failalloc::start(1 + rng.below(3) as usize);
+    failalloc::set_persist(rng.below(4) == 0);
+    failalloc::arm();
+    let r = f();
+    failalloc::disarm();
+    failalloc::set_persist(false);
+    r
+}
 
 /// What each node of the storm may hold in frames.
 const FRAME_BUDGET: usize = 64 * 1024;
@@ -26,6 +47,8 @@ struct World {
     /// every datagram sent: (from node, to port, payload)
     sent: BTreeSet<(usize, u16, Vec<u8>)>,
     delivered: u64,
+    /// The source of refused allocations, in a run that has them.
+    storm: Option<Rng>,
 }
 
 struct Wire<'a> {
@@ -35,7 +58,9 @@ struct Wire<'a> {
 }
 impl Device for Wire<'_> {
     fn tx(&mut self, frame: &[u8]) -> bool {
+        failalloc::EXEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.link.send(self.from, self.now, frame);
+        failalloc::EXEMPT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
 }
@@ -67,6 +92,7 @@ impl World {
             now: 0,
             sent: BTreeSet::new(),
             delivered: 0,
+            storm: None,
         }
     }
 
@@ -126,7 +152,9 @@ impl World {
     fn pump(&mut self, ctx: &str) {
         for _ in 0..4 {
             for (to, frame) in self.link.due(self.now) {
-                let ev = self.nodes[to].core.ingress(&frame, self.now);
+                let core = &mut self.nodes[to].core;
+                let now = self.now;
+                let ev = call(&mut self.storm, || core.ingress(&frame, now));
                 self.apply(to, ev, ctx);
             }
             for i in 0..2 {
@@ -135,7 +163,9 @@ impl World {
                     from: i,
                     now: self.now,
                 };
-                let (_, ev) = self.nodes[i].core.egress(&mut w, self.now, 1000);
+                let core = &mut self.nodes[i].core;
+                let now = self.now;
+                let (_, ev) = call(&mut self.storm, || core.egress(&mut w, now, 1000));
                 self.apply(i, ev, ctx);
             }
             self.bounds(ctx);
@@ -156,7 +186,7 @@ impl World {
                 panic!("{ctx}: the frame counts disagree with the queues: {e}");
             }
             assert!(
-                n.core.frame_bytes() <= FRAME_BUDGET,
+                n.core.frames_held() <= FRAME_BUDGET / FRAME_SLOT_BYTES,
                 "{ctx}: frames held over the budget"
             );
             assert_eq!(
@@ -168,7 +198,7 @@ impl World {
     }
 }
 
-fn run_seed(seed: u64, steps: usize) -> u64 {
+fn run_seed(seed: u64, steps: usize, refusing: bool) -> u64 {
     let mut rng = Rng::new(seed);
     let faults = Faults {
         loss_pct: rng.below(30),
@@ -179,6 +209,7 @@ fn run_seed(seed: u64, steps: usize) -> u64 {
         ..Faults::NONE
     };
     let mut w = World::new(seed, faults);
+    w.storm = refusing.then(|| Rng::new(seed ^ 0xfa11));
     let mut counter = 0u32;
     for step in 0..steps {
         let ctx = format!("seed {seed} step {step} faults {faults:?}");
@@ -191,13 +222,15 @@ fn run_seed(seed: u64, steps: usize) -> u64 {
                 } else {
                     7000 + rng.below(6) as u16
                 };
-                if let Ok((ep, p)) = w.nodes[i].core.open_udp(port, None, false) {
+                let core = &mut w.nodes[i].core;
+                let opened = call(&mut w.storm, || core.open_udp(port, None, false));
+                if let Ok((ep, p)) = opened {
                     assert!(
                         w.nodes[i].ports.values().all(|&q| q != p),
                         "{ctx}: port {p} bound twice"
                     );
                     w.nodes[i].ports.insert(ep, p);
-                } else {
+                } else if opened != Err(BindError::NoMemory) {
                     assert!(
                         w.nodes[i].ports.values().any(|&q| q == port),
                         "{ctx}: a bind failed for a free port"
@@ -208,12 +241,14 @@ fn run_seed(seed: u64, steps: usize) -> u64 {
                 let eps: Vec<EpId> = w.nodes[i].ports.keys().copied().collect();
                 if !eps.is_empty() {
                     let ep = eps[rng.below(eps.len() as u64) as usize];
-                    w.nodes[i].core.close(ep);
+                    let core = &mut w.nodes[i].core;
+                    call(&mut w.storm, || core.close(ep));
                     w.nodes[i].ports.remove(&ep);
                 }
             }
             3 => {
-                if let Ok((ep, _)) = w.nodes[i].core.open_echo(false) {
+                let core = &mut w.nodes[i].core;
+                if let Ok((ep, _)) = call(&mut w.storm, || core.open_echo(false)) {
                     w.nodes[i].echoes.insert(ep);
                 }
             }
@@ -227,16 +262,20 @@ fn run_seed(seed: u64, steps: usize) -> u64 {
                     payload.extend((0..len).map(|k| (k as u8) ^ (counter as u8)));
                     w.sent.insert((i, dport, payload.clone()));
                     let now = w.now;
-                    let _ = w.nodes[i]
-                        .core
-                        .send_udp(ep, IP[1 - i], dport, &payload, counter, now);
+                    let core = &mut w.nodes[i].core;
+                    let _ = call(&mut w.storm, || {
+                        core.send_udp(ep, IP[1 - i], dport, &payload, counter, now)
+                    });
                 }
             }
             8 => {
                 let eps: Vec<EpId> = w.nodes[i].echoes.iter().copied().collect();
                 if let Some(&ep) = eps.get(rng.below(eps.len().max(1) as u64) as usize) {
                     let now = w.now;
-                    let _ = w.nodes[i].core.send_echo(ep, IP[1 - i], 1, b"ping", 0, now);
+                    let core = &mut w.nodes[i].core;
+                    let _ = call(&mut w.storm, || {
+                        core.send_echo(ep, IP[1 - i], 1, b"ping", 0, now)
+                    });
                 }
             }
             _ => {}
@@ -247,6 +286,7 @@ fn run_seed(seed: u64, steps: usize) -> u64 {
     // convergence: with the faults off and time to settle, a fresh datagram each way is delivered (ARP converged)
     let ctx = format!("seed {seed} settle");
     w.link.faults = Faults::NONE;
+    w.storm = None;
     let t = w.now + 10 * SEC;
     w.run_to(t, &ctx);
     for i in 0..2 {
@@ -286,7 +326,7 @@ fn two_cores_over_a_hostile_link_keep_every_property() {
     };
     let mut total = 0;
     for seed in from..to {
-        total += run_seed(seed, 150);
+        total += run_seed(seed, 150, false);
     }
     if to - from > 100 {
         assert!(
@@ -296,17 +336,29 @@ fn two_cores_over_a_hostile_link_keep_every_property() {
     }
 }
 
+/// The same storm with allocations refused at random in the core's calls: every property holds, and once the refusals stop a datagram each way
+/// is delivered.
+#[test]
+fn two_cores_with_a_refusing_allocator_keep_every_property() {
+    let mut total = 0;
+    for seed in 1..301 {
+        total += run_seed(seed, 150, true);
+    }
+    assert!(total > 2_000, "too little was delivered ({total})");
+}
+
 #[test]
 #[ignore = "tier 2: 20,000 seeds (cargo test --release -- --ignored)"]
 fn the_long_simulation() {
     for seed in 1000..21_000 {
-        let _ = run_seed(seed, 150);
+        let _ = run_seed(seed, 150, false);
     }
 }
 
 // ---- a long fat link (OD411): scaled windows and autotuned buffers fill it ----
 
 mod lfn {
+    use crate::common::CoreExt;
     use netcore::*;
     use netsim::{Faults, Link};
     use rngcore::sha256::Sha256;
@@ -644,7 +696,10 @@ fn frame_counts_seed(seed: u64) -> u64 {
         if let Err(e) = core.check_frame_bytes() {
             panic!("{ctx}: {e}");
         }
-        assert!(core.frame_bytes() <= budget, "{ctx}: over the budget");
+        assert!(
+            core.frames_held() <= budget / FRAME_SLOT_BYTES,
+            "{ctx}: over the budget"
+        );
         assert!(core.tx_queue_len() <= TX_QUEUE_MAX, "{ctx}");
         assert!(core.arp_len() + core.resolving_len() <= NEIGH_MAX, "{ctx}");
         if !big && rng.below(100) == 0 {

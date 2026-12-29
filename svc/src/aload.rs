@@ -339,7 +339,7 @@ pub fn map_sync<E: Env, S: Source + ?Sized>(
     let at = place(env, proc, parsed, job)?;
     let mut piece: FVec<u8> = FVec::new();
     if piece.try_reserve_exact(COPY_PIECE).is_err() || piece.try_resize(COPY_PIECE, 0).is_err() {
-        return Err(SpawnError::TooBig);
+        return Err(sys_err(abi::status::Status::NoMemory.code()));
     }
     for seg in &parsed.segments {
         let (vmo, pages, lead) = make_segment(env, seg, &at, job)?;
@@ -629,7 +629,7 @@ impl Machine {
                 }
                 let n = bytes.len() as u64;
                 if !self.resident.insert(at, bytes) {
-                    return self.fail(env, SpawnError::TooBig);
+                    return self.fail(env, sys_err(abi::status::Status::NoMemory.code()));
                 }
                 self.held += n;
                 self.parse(env)

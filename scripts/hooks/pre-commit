@@ -10,7 +10,7 @@ unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_PREFIX
 [ -n "$staged" ] || exit 0
 make -s fmt-check || { echo "pre-commit: formatting (run: make fmt)"; exit 1; }
 make -s docs-check || { echo "pre-commit: the docs check failed"; exit 1; }
-# FA2: the daemons' dependency closure links no alloc beyond the not-yet list (docs/reference/ALLOC-ALLOW.md); manifests only, well under a second
+# FA2: the daemons' dependency closure links no alloc (docs/reference/ALLOC-ALLOW.md); manifests only, well under a second
 make -s alloc-check || { echo "pre-commit: the alloc check failed (docs/reference/ALLOC-ALLOW.md)"; exit 1; }
 if printf '%s\n' "$staged" | grep -qE '\.(rs|toml|lock|S|ld|c|h)$|(^|/)Makefile$'; then
     make -s lint || { echo "pre-commit: clippy failed"; exit 1; }

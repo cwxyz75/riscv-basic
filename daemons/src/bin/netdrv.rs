@@ -29,13 +29,10 @@
 #![no_std]
 #![no_main]
 
-extern crate alloc;
-
 #[path = "../netshm.rs"]
 mod netshm;
 
-use alloc::collections::VecDeque;
-use alloc::vec::Vec;
+use falloc::{FDeque, FVec, OrAbort, Reserved};
 use netring::{
     ctl, msg, must_signal, stat, validate, Entry, Pool, Ring, RingId, Slot, FRAME_MAX, HDR_LEN,
     SLOTS, SLOT_SIZE,
@@ -198,12 +195,12 @@ struct Drv {
     tx: Pool,
     /// Receive: the slot each descriptor carries (`NO_SLOT` when it is free), the free descriptors, and the slots waiting for one.
     rx_slot_of: [u32; SLOTS],
-    rx_free: Vec<u16>,
-    rx_wait: VecDeque<u32>,
+    rx_free: FVec<u16>,
+    rx_wait: FDeque<u32>,
     /// Transmit: the same, a waiting slot with its frame's length.
     tx_slot_of: [u32; SLOTS],
-    tx_free: Vec<u16>,
-    tx_wait: VecDeque<(u32, u16)>,
+    tx_free: FVec<u16>,
+    tx_wait: FDeque<(u32, u16)>,
     txid: u32,
     /// Negative control (`FAULT=bad-slot`, first generation only): publish a slot number out of range, once.
     fault_bad_slot: bool,
@@ -223,7 +220,8 @@ impl Drv {
 
     /// Hand a receive slot to the device: now when the ring has a free descriptor, else when one is freed (`fill_rx`).
     fn post_rx(&mut self, slot: u32) {
-        self.rx_wait.push_back(slot);
+        // (room for every slot was made at start-up: a slot is in one place at a time, so this cannot refuse)
+        self.rx_wait.try_push_back(slot).reserved();
         self.fill_rx();
     }
 
@@ -232,7 +230,7 @@ impl Drv {
         while !self.rx_wait.is_empty() {
             let Some(d) = self.rx_free.pop() else { break };
             let Some(slot) = self.rx_wait.pop_front() else {
-                self.rx_free.push(d);
+                self.rx_free.try_push(d).reserved();
                 break;
             };
             let at = qbase(0) + DESC + 16 * usize::from(d);
@@ -257,7 +255,7 @@ impl Drv {
         while !self.tx_wait.is_empty() {
             let Some(d) = self.tx_free.pop() else { break };
             let Some((slot, len)) = self.tx_wait.pop_front() else {
-                self.tx_free.push(d);
+                self.tx_free.try_push(d).reserved();
                 break;
             };
             let at = qbase(1) + DESC + 16 * usize::from(d);
@@ -302,7 +300,7 @@ impl Drv {
                 Some(x) if desc < u32::from(self.qsize) && *x != NO_SLOT => {
                     let slot = *x;
                     *x = NO_SLOT;
-                    self.rx_free.push(desc as u16);
+                    self.rx_free.try_push(desc as u16).reserved();
                     slot
                 }
                 _ => return Err(self.violation("the device used a descriptor out of range")),
@@ -353,7 +351,7 @@ impl Drv {
                 Some(x) if desc < u32::from(self.qsize) && *x != NO_SLOT => {
                     let slot = *x;
                     *x = NO_SLOT;
-                    self.tx_free.push(desc as u16);
+                    self.tx_free.try_push(desc as u16).reserved();
                     slot
                 }
                 _ => return Err(self.violation("the device completed a transmit out of range")),
@@ -418,7 +416,7 @@ impl Drv {
                     .mv(e.slot, Slot::StackFree, Slot::DeviceHas)
                     .map_err(|_| self.violation("tx_ready named a slot the stack did not own"))?;
                 // (on the ring now if a descriptor is free, else when a completion frees one)
-                self.tx_wait.push_back((e.slot, e.len));
+                self.tx_wait.try_push_back((e.slot, e.len)).reserved();
                 moved = true;
             }
             sent |= self.fill_tx();
@@ -612,6 +610,18 @@ fn reset(t: &mut virtio::PciTransport<Bar>) -> Result<(), i32> {
         .map_err(|_| EXIT_RESET)
 }
 
+/// Every descriptor of a queue of `qsize`, free, the lowest on top. (Start-up: a driver with no room for its lists ends.)
+fn free_descriptors(qsize: u16) -> FVec<u16> {
+    FVec::try_collect((0..qsize).rev()).or_abort("netdrv: the free descriptors")
+}
+
+/// An empty queue with room for every slot.
+fn waiting_slots<T>() -> FDeque<T> {
+    let mut q = FDeque::new();
+    q.try_reserve(SLOTS).or_abort("netdrv: the slots that wait");
+    q
+}
+
 #[no_mangle]
 pub fn app_main() -> i32 {
     let env = match startup::read() {
@@ -789,11 +799,11 @@ fn run(
         qsize,
         rx_io: io.rx,
         rx_slot_of: [NO_SLOT; SLOTS],
-        rx_free: (0..qsize).rev().collect(),
-        rx_wait: VecDeque::new(),
+        rx_free: free_descriptors(qsize),
+        rx_wait: waiting_slots(),
         tx_slot_of: [NO_SLOT; SLOTS],
-        tx_free: (0..qsize).rev().collect(),
-        tx_wait: VecDeque::new(),
+        tx_free: free_descriptors(qsize),
+        tx_wait: waiting_slots(),
         rx_avail: 0,
         rx_seen: 0,
         tx_avail: 0,
