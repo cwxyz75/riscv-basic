@@ -45,6 +45,7 @@ pub mod spawn;
 #[cfg(feature = "heap")]
 pub mod startup;
 pub mod svc;
+pub mod tls;
 
 /// The debug resource this process holds (HD4): `sys::debug_write` and `sys::debug_stat` use it. A program gets it from its startup message
 /// (`Role::Debug`), and the kernel's `init` and test harness are started with one in theirs (AC1); without one the two calls are refused and print nothing.
@@ -2254,6 +2255,21 @@ pub mod sys {
     pub fn thread_resume(thread: u64) -> Ret {
         syscall(THREAD_RESUME, [thread as usize, 0, 0, 0, 0, 0])
     }
+    /// `thread_suspend` with its flags word (SGN1, `abi::suspend_flags`): `AT_USER` stops the thread only at its return to user code.
+    pub fn thread_suspend_flags(thread: u64, flags: u64) -> Ret {
+        syscall(
+            THREAD_SUSPEND,
+            [thread as usize, flags as usize, 0, 0, 0, 0],
+        )
+    }
+    /// `thread_resume` of the count `flags` names.
+    pub fn thread_resume_flags(thread: u64, flags: u64) -> Ret {
+        syscall(THREAD_RESUME, [thread as usize, flags as usize, 0, 0, 0, 0])
+    }
+    /// A handle to the calling thread (SGN1): `a1`.
+    pub fn thread_self() -> Ret {
+        syscall(THREAD_SELF, [0; 6])
+    }
     /// Read a stopped thread's registers into `buf` (EX1): `kind` is `abi::thread_state::GENERAL`, `FP` or `VECTOR`; `len` is exactly the layout's size.
     pub fn thread_read_state(thread: u64, kind: u64, buf: *mut u8, len: usize) -> Ret {
         syscall(
@@ -2274,9 +2290,9 @@ pub mod sys {
         syscall(THREAD_INTERRUPT, [thread as usize, 0, 0, 0, 0, 0])
     }
     pub fn thread_exit(code: i32) -> ! {
-        // (the cached blocks of a thread that entered at `rt_start` go back, LSC1; the C library retires its own threads' caches itself)
+        // (the cached blocks of a thread that entered at `rt_start` go back, LSC1; the C library retires its own threads' blocks itself)
         #[cfg(feature = "heap")]
-        crate::heap::retire_entry_thread();
+        crate::tls::retire_entry_thread();
         syscall(THREAD_EXIT, [code as usize, 0, 0, 0, 0, 0]);
         loop {
             core::hint::spin_loop();
@@ -2545,50 +2561,20 @@ extern "C" fn rt_start(arg: usize, _bootstrap: usize, library_base: usize) -> ! 
             sys::exit(EXIT_ABI_MISMATCH);
         }
     }
-    // (T244: the argument is the thread's own: kept in a block on its stack, which `tp` points to unless the creator gave the thread a `tp` of its own)
-    let block = ThreadBlock::new(arg);
+    // (T244: the argument is the thread's own: kept in the thread's control block, which `tp` points past (DL5) unless the creator gave the thread a `tp` of
+    // its own)
     if thread_pointer() == 0 {
-        set_thread_pointer(&block as *const ThreadBlock as usize);
+        tls::enter(arg, run_app)
     }
-    core::hint::black_box(&block);
+    run_app()
+}
+
+/// The program's `app_main`, then the exit with its result.
+extern "C" fn run_app() -> ! {
     // SAFETY: `app_main` is defined by the program being linked, with this signature.
     let code = unsafe { app_main() };
     sys::exit(code)
 }
-
-/// What `tp` points to in a thread that entered at `rt_start` (T244): the start argument the kernel passed in `a0`, per thread. A C library that takes `tp` over for its
-/// own thread control block begins that block with one (`oslibc`'s `Tcb`), so `start_arg` goes on answering for the thread that was started at the entry, and the
-/// allocator finds the thread's cache (LSC1). A creator that gives a thread a `tp` of its own points it at memory of its own (the first word of which is read), or
-/// the thread neither allocates nor asks for its start argument.
-#[repr(C)]
-pub struct ThreadBlock {
-    /// [`THREAD_BLOCK_MAGIC`]: what says the block is one (a `tp` a creator chose for its own purposes is not read).
-    pub magic: usize,
-    /// The start argument.
-    pub start_arg: usize,
-    /// The thread's cache of small blocks (`heap`).
-    #[cfg(feature = "heap")]
-    pub cache: core::cell::UnsafeCell<heap::ThreadCache>,
-    /// The thread's file message buffers (`fs`), kept from call to call (LSC2).
-    #[cfg(feature = "heap")]
-    pub(crate) buffers: core::cell::UnsafeCell<fs::BufferSlot>,
-}
-
-impl ThreadBlock {
-    pub const fn new(start_arg: usize) -> ThreadBlock {
-        ThreadBlock {
-            magic: THREAD_BLOCK_MAGIC,
-            start_arg,
-            #[cfg(feature = "heap")]
-            cache: core::cell::UnsafeCell::new(heap::ThreadCache::new()),
-            #[cfg(feature = "heap")]
-            buffers: core::cell::UnsafeCell::new(None),
-        }
-    }
-}
-
-/// The first word of a [`ThreadBlock`].
-pub const THREAD_BLOCK_MAGIC: usize = 0x7274_5f74_6862_6c6b;
 
 fn thread_pointer() -> usize {
     let tp: usize;
@@ -2598,8 +2584,8 @@ fn thread_pointer() -> usize {
 }
 
 fn set_thread_pointer(tp: usize) {
-    // SAFETY: writes the thread pointer register, which nothing in Rust code here uses; the kernel saves and restores it for each thread.
-    unsafe { core::arch::asm!("mv tp, {}", in(reg) tp, options(nomem, nostack)) };
+    // SAFETY: writes the thread pointer register, which only thread-local accesses use; the kernel saves and restores it for each thread.
+    unsafe { core::arch::asm!("mv tp, {}", in(reg) tp, options(nostack)) };
 }
 
 /// The exit code of a program whose ABI does not fit the kernel it runs on, found by `rt_start` (AC1b, P10). Outside the range libc reads as "killed by a signal" (-2001 to -2064: -2003 is Ctrl-\\) and the fault range (-1000 to -1100).
@@ -2617,20 +2603,8 @@ static ABI_NOTE: AbiNote = AbiNote(abi::version::note(abi::version::MAJOR, abi::
 /// The start argument the kernel passed in `a0` to the calling thread when it entered at the program's entry (`rt_start`): each thread's own, however many were
 /// started with other arguments (T244). 0 for a thread that did not enter there, or that was started with a `tp` of its own.
 pub fn start_arg() -> usize {
-    let tp = thread_pointer();
-    if tp == 0 {
-        return 0;
-    }
-    // SAFETY: a `tp` that is not 0 is a block `rt_start` made on this thread's stack (alive for as long as `app_main` runs), a C library's control block, which begins with
-    // the same two words, or a value its creator chose for the thread (checked by the magic word: a creator that gives a thread a `tp` points it at memory of its own).
-    unsafe {
-        let block = tp as *const ThreadBlock;
-        if core::ptr::read_volatile(&(*block).magic) == THREAD_BLOCK_MAGIC {
-            core::ptr::read_volatile(&(*block).start_arg)
-        } else {
-            0
-        }
-    }
+    // SAFETY: the calling thread's own block.
+    tls::current().map_or(0, |t| unsafe { (*t.as_ptr()).start_arg })
 }
 
 #[panic_handler]

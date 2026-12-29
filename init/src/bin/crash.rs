@@ -1298,9 +1298,49 @@ pub fn app_main() -> i32 {
             }
             return marker as i32;
         }
+        // DL5: threads at the program's entry on one caller's stack, one after the other, then a module's TLS added: each block left the list with its
+        // thread, or the second would be linked to itself and the walk would not end
+        175 => return entry_threads_on_one_stack(),
+        176 => rt::sys::thread_exit(0),
         _ => {}
     }
     0
+}
+
+/// DL5: mode 175 (0: as expected).
+fn entry_threads_on_one_stack() -> i32 {
+    extern "C" {
+        fn _start();
+    }
+    const BYTES: u64 = 8 * 4096;
+    let me = rt::sys::process_self();
+    let v = rt::sys::vmo_create(BYTES / 4096);
+    if me.status != 0 || v.status != 0 {
+        return 1;
+    }
+    let (me, v) = (me.a1 as u64, v.a1 as u64);
+    let m = rt::sys::process_map_anywhere(me, v, 0, BYTES, 3);
+    if m.status != 0 {
+        return 2;
+    }
+    for _ in 0..2 {
+        let entry = _start as *const () as u64;
+        let t = rt::sys::thread_on_stack(me, entry, m.a1 as u64 + BYTES, 176);
+        if t.status != 0 {
+            return 3;
+        }
+        let until = rt::sys::clock_get() + 30_000;
+        let w = rt::sys::object_wait(t.a1 as u64, rt::abi::signals::TERMINATED, until);
+        rt::sys::handle_close(t.a1 as u64);
+        if w.status != 0 {
+            return 4;
+        }
+    }
+    static IMAGE: [u8; 8] = [1; 8];
+    match rt::tls::add_module(&IMAGE, 64, 16, 0) {
+        Ok(_) => 0,
+        Err(_) => 5,
+    }
 }
 
 /// IOMMU12, the hostile-driver matrix: a driver process that holds exactly the handles it is sent (a device claim's, in the driver's

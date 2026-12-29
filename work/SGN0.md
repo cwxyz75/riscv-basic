@@ -60,12 +60,26 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 | SGN9 | A true `exec`: the same PID, one process | SGN7 |
 | SGN10 | The terminal: foreground group, keys, hang-up, the escape key | SGN7 |
 | SGN11 | The shell's jobs by events; background reads and writes of the terminal | SGN10 |
-| SGN12 | The Open POSIX signal and timer groups, and the old items closed | SGN5, SGN8, SGN9, SGN11 |
+| SGN12 | The Open POSIX signal and timer groups, and the old items closed | SGN5, SGN8, SGN9, SGN11, WN8 |
+| WN1 | Kernel: a wake past an answer's room goes on the answer's chain; no scan of all records | — |
+| WN2 | Kernel: a thread is made with its wait record, its own section and its kept-call set | — |
+| WN3 | Kernel: a wait runs on its thread's own section and is never refused for memory | WN1, WN2 |
+| WN4 | Kernel: `port_wait_many` delivers from the stack | — |
+| WN5 | Kernel: the calls that make nothing cannot be refused at entry (spec amendment) | WN3 |
+| WN6 | Kernel: `channel_call` never waits for room after its request is sent | WN3, Q-WN6 |
+| WN7 | Supervisors and `rt::io` tell a failed wait from a closed terminal | WN3, WN4, WN5 |
+| WN8 | Exhaustion tests end to end, signals included; T354 and documents; Q-FA9 closed | WN5, WN6, WN7, SGN4 |
 
 **Order.** Fault signals first, as OD391 says: SGN1, DL5, SGN2, SGN3. SGN6 can run beside them.
 
+**The wait guarantee (Q-FA9): a call that makes nothing never answers NO_MEMORY, and waiting makes nothing.** WN1, WN2 and WN4
+start at once and beside SGN2; WN1 and WN2 both touch `kcore/src/observe.rs` (different functions) and are merged one after the
+other. Then WN3, then WN5 and WN6 (both change `waits.rs` and `call.rs`: one at a time), then WN7. WN8 comes after SGN4. SGN3 and
+SGN4 do not wait for these: a signal is delivered without them, and with them it is delivered when the heap refuses. Kernel tickets
+WN1, WN2, WN3, WN5 and WN6 each run one lock-census boot and get a Fable review and their own PR.
+
 **Place in the sequence:** after `falloc`, so the process server is built on fallible types; before `dynlink`, whose `libos.so` fixes a versioned surface over libc, the thread block and the signal frame.
 
-**Spec amendments this epic needs:** KERNEL-V1-SPEC 3.6 (SGN1), USER-VIEW-SPEC (terminal, sessions, `/proc`, section 15), S4-SPEC (the startup role and the launcher), S7-SPEC (the thread block). The owner approved them, with the sentences they change in specs this list does not name, and they are in the specs as amendments dated 2026-12-20 (OD443; the drafts are `docs/records/spec-drafts-2026-12-20.md`). Tickets build what they say.
+**Spec amendments this epic needs:** KERNEL-V1-SPEC 3.6 (SGN1), USER-VIEW-SPEC (terminal, sessions, `/proc`, section 15), S4-SPEC (the startup role and the launcher), S7-SPEC (the thread block). The owner approved them, with the sentences they change in specs this list does not name, and they are in the specs as amendments dated 2026-12-20 (OD443; the drafts are `docs/records/spec-drafts-2026-12-20.md`). Tickets build what they say. **Also needed and not yet approved:** KERNEL-V1-SPEC 3.6 and 4.2 for the wait guarantee (WN5, WN6): `docs/records/spec-draft-2026-12-29-wait-guarantee.md`.
 
 **Done when** SIG4's acceptance holds: `alarm` stops a loop; a SIGSEGV handler repairs a mapping and returns; Ctrl-C ends a three-process pipeline and not the shell; Ctrl-Z stops it and `fg` resumes it; `kill(-pgrp)` reaches every member.

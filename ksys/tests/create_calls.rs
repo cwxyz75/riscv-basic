@@ -1213,6 +1213,17 @@ mod payer {
                     ksys::pager::pager_create(&mut self.us, &mut self.jobs, 1, [job, 0, 0, 0, 0, 0])
                         .map(|_| ())
                 }
+                "thread_self" => {
+                    // (the caller: a thread of process 1 with no thread object, as a process's first thread)
+                    if self.us.with_thread(10, |_| ()).is_none() {
+                        self.us.add_thread(10, 1, None).unwrap();
+                    }
+                    let parts = self.us.parts;
+                    let p = self.us.shared.procs.get(&1).unwrap();
+                    let objs = &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec);
+                    ksys::thread_self(parts, objs, &p.handles, &mut self.jobs, (1, p.job), 10)
+                        .map(|_| ())
+                }
                 "thread_spawn" => {
                     self.record(&[CODE, 7, 0x1234, 0, 0, 0, 0]);
                     ksys::thread_spawn_sections(
@@ -1503,7 +1514,7 @@ fn makes(call: &str) -> Option<Makes> {
         "interrupt_create" => KernelKind(d::INTERRUPT),
         "resource_dtb" => KernelKind(d::VMO),
         // (the swap resource: a derived grant; a process's own view of itself)
-        "resource_swap" | "process_self" => Unpoliced,
+        "resource_swap" | "process_self" | "thread_self" => Unpoliced,
         "debug_write"
         | "process_exit"
         | "thread_yield"
@@ -1708,8 +1719,8 @@ fn every_creating_call_is_refused_by_a_job_that_denies_its_kind() {
             }
             Makes::Unpoliced => {
                 // (no bit stops it: every kind denied above B, and it is made)
-                // (`process_self` is the caller's own view: its job, A, denies every kind)
-                let got = if call == "process_self" {
+                // (`process_self` and `thread_self` are the caller's own view: its job, A, denies every kind)
+                let got = if call == "process_self" || call == "thread_self" {
                     R::new(abi::deny::KNOWN, 0).run(&call, 0)
                 } else {
                     run_below(&call, abi::deny::KNOWN).0
@@ -1803,7 +1814,7 @@ fn listed(want: &[(&str, usize)]) -> Vec<(String, usize)> {
 }
 
 /// T329: a charge no policy covers is made only where SYSCALLS.md "Creation policies" says (the kernel's own objects, charged to the root; `process_self`'s
-/// view; the exception room and the thread object the kernel makes for an exception; the swap resource). A new unpoliced payer in the kernel's code (by any
+/// view; the exception room and the thread object the kernel makes for an exception; `thread_self`'s; the swap resource). A new unpoliced payer in the kernel's code (by any
 /// spelling that names `unpoliced`) fails this until it is listed here and there.
 #[test]
 fn every_unpoliced_charge_is_a_listed_one() {
@@ -1818,7 +1829,8 @@ fn every_unpoliced_charge_is_a_listed_one() {
             ("kernel/src/user/timers.rs", 1), // (the boot self-test's timer in the kernel's own table: `probe::make`, charged to the root; `timer_create` itself is policed)
             ("ksys/src/exception.rs", 2),
             ("ksys/src/proc.rs", 2),
-            ("ksys/src/roots.rs", 1), // (JBO1: the root job's one object, made once at boot, the kernel's own, charged to the root)
+            ("ksys/src/roots.rs", 1),
+            ("ksys/src/thread.rs", 1), // (JBO1: the root job's one object, made once at boot, the kernel's own, charged to the root)
         ]),
         "the unpoliced charges of the kernel's code"
     );

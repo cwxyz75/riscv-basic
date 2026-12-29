@@ -450,6 +450,10 @@ pub mod rights {
                 | Self::WAIT.0
                 | Self::SET_NAME.0,
         );
+        /// What `thread_self` gives (SGN1): every thread right but SET_NAME.
+        pub const THREAD_SELF: Rights = Rights(
+            Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::MANAGE.0 | Self::INSPECT.0 | Self::WAIT.0,
+        );
         /// A job: create children and processes in it (MANAGE), set limits (SET_LIMITS), end everything in it (KILL), read usage (INSPECT), wait for its
         /// processes to be gone (WAIT: `NO_PROCESSES`, T308).
         pub const JOB: Rights = Rights(
@@ -1362,6 +1366,9 @@ pub mod signals {
     /// bits are per object kind (the bit is a free one of a socket's; bit 14 and the other bits OQ6 retired stay unused).
     pub const WRITE_SHUT: u32 = 1 << 15;
     // (bit 14 was PREFIX_FREE, a channel end's "no read of a prefix holds a message" level, until the one-queue sockets removed the side channel it served (OQ6, OD464): retired, never reused)
+    /// A thread is parked at its return to user code by `thread_suspend` (SGN1, ABI 41.1; level: up from the park, down when the thread leaves it; never set
+    /// with TERMINATED). `thread_write_state` works on a thread that shows it. Signal bits are per object kind: this one is a thread's.
+    pub const STOPPED_AT_USER: u32 = 1 << 16;
     /// User signals: bits 24 to 31, changed only by `object_signal` (an object's own) and `object_signal_peer` (the other end's of a channel or socket).
     pub const USER_MASK: u32 = 0xff00_0000;
     /// Every signal a wait or a port binding may name.
@@ -1380,6 +1387,7 @@ pub mod signals {
         | SIGNALED
         | NO_HOLDERS
         | WRITE_SHUT
+        | STOPPED_AT_USER
         | USER_MASK;
 }
 
@@ -1727,6 +1735,8 @@ pub mod syscall {
         /// A kernel counter by index (a measuring aid for the boot-time suite, like `DEBUG_WRITE`).
         /// `debug_stat(debug, which)`: needs a debug resource handle with INSPECT (HD4).
         DEBUG_STAT = 4,
+        /// `thread_self() -> handle` (SGN1, ABI 41.1): a handle to the calling thread ([`crate::Rights::THREAD_SELF`]).
+        THREAD_SELF = 6,
         HANDLE_CLOSE = 10,
         HANDLE_DUPLICATE = 11,
         HANDLE_REPLACE = 12,
@@ -1839,9 +1849,10 @@ pub mod syscall {
         PROCESS_CLONE_REGION = 69,
         /// `process_clone_handles(source, target)`: copy the source's handles that have DUPLICATE into the same slots of the target's empty table (OD235 (5)).
         PROCESS_CLONE_HANDLES = 99,
-        /// Raise a thread's suspend count: it stops at its next return to user mode (EX1).
+        /// `thread_suspend(thread, flags)`: raise one of the thread's two suspend counts ([`suspend_flags`]): it stops at its next return to user mode, and,
+        /// with no flag, also where it is if it is blocked in a call (EX1, SGN1).
         THREAD_SUSPEND = 74,
-        /// Lower it; at 0 the thread runs again.
+        /// `thread_resume(thread, flags)`: lower the count the flag names.
         THREAD_RESUME = 75,
         /// Read a stopped thread's registers.
         THREAD_READ_STATE = 76,
@@ -2047,6 +2058,14 @@ pub mod user {
     /// The end of the stack arena. Nothing the kernel places (an ANYWHERE mapping, a program's image, the system library, a stack) lands in
     /// `[STACK_ARENA_END, TOP)`: those addresses are only ever mapped where a program names them (T272).
     pub const STACK_ARENA_END: u64 = crate::arch::USER_STACK_ARENA_END;
+}
+
+/// The flags of `thread_suspend` and `thread_resume` (SGN1, ABI 41.1): which of the thread's two counts.
+pub mod suspend_flags {
+    /// The count that stops the thread only at its return to user code; without it, the count that stops it wherever it is.
+    pub const AT_USER: u64 = 1 << 0;
+    /// Every bit this version defines.
+    pub const ALL: u64 = AT_USER;
 }
 
 /// `socket_create`'s flags (the second argument, after the job; OQ1, OD464, the one-queue plan 2.2). Accepted by the kernel since OQ2 (another bit is INVALID_ARGS).

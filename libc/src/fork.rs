@@ -490,6 +490,8 @@ unsafe extern "C" fn os_fork_child_main(ctx: *mut Ctx, _a1: usize, lib: usize) -
         core::slice::from_raw_parts(p as *const (u64, u64), n)
     };
     rt::heap::HEAP.after_fork();
+    // (the list of threads is the parent's: only this one is here, DL5)
+    rt::tls::after_fork();
     // (the thread control block is the parent's copy, with the parent's thread's kernel id in it)
     crate::thread::forget_tid();
     crate::compat::fork_child_fix(remap);

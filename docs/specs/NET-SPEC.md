@@ -943,3 +943,13 @@ It changes item 5 of the amendment of 2026-12-20 (second), where it says "loopba
 
 1. A UDP datagram that the stack sends to itself (127.0.0.0/8 or one of its own addresses) and finds no endpoint for is refused in the same pass, with no frame: the error is raised on the sender's endpoint. **No limit applies.**
 2. A port unreachable that goes to the wire is limited as the earlier amendment says: per peer (a burst of six, then one a second, a table of 1024 peers) and 1000 a second in all. Section 10's row is unchanged.
+
+## Amendment 2026-12-29: frame slots set aside from the neighbour queues (D38; OD471) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-29: the owner chose option (c) of D38 and approved one amendment to this spec describing the rule. The approval covers this amendment and no other. An agent may not amend a spec without it.**
+
+It adds to item 2 of the amendment of 2026-12-15 (the frame budget and the neighbour queues), and replaces that item's words "there is no total of its own" about the neighbour queues: together they now have one.
+
+1. **Slots of the frame budget are set aside for the transmit queue and loopback: the packets waiting for neighbours, all queues together, may not take them.** The set-aside is **384** slots: 128 for the transmit queue (the slots of the device's transmit ring) and 128 for each of the two loopback queues (TCP and UDP). On a budget of fewer than 768 slots it is half the budget, rounded down. The neighbour queues' share is the budget less the set-aside.
+2. A packet that would wait for a neighbour while the share is full is dropped and counted (`frame_budget_drops`), and its send answers `NoBuffers`, as with no free slot; a TCP connection whose next hop is unresolved sends nothing meanwhile and waits for room. Each neighbour's queue keeps its bound of 212,992 bytes; a queue at that bound still drops its oldest to take the new packet.
+3. The set-aside is a floor for the others, not a cap on them: the transmit and loopback queues may use any free slot, up to their own bounds of 1000 frames each.
