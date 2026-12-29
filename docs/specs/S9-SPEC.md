@@ -1774,3 +1774,13 @@ It changes item 2 of the amendment of 2026-12-20 (DSC3) and the `socketpair` lin
 1. `shutdown(SHUT_RD)` on a TCP stream, a `socketpair` or a connected AF_UNIX stream is `socket_shutdown` with READ. Every holder of either end sees it in the socket's signals. No user bit and no flag of the description event is used.
 2. On a TCP stream the stack discards what arrives after it and keeps the connection (as BSD does).
 3. Message sockets are unchanged: their `SHUT_RD` and `SHUT_WR` are the description event's.
+
+## Amendment 2026-12-29: ending a listener (D37, SC3, OD467, OD470) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-29** ("Adopt the change as already implemented by adjusting the specs (approved)", answering D37). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It adds to sections 8.1 to 8.4 what SC3 built, so that `shutdown(SHUT_RD)` of a listening TCP socket ends the listening for every holder, as on Linux.
+
+1. **Section 8.4, ending a listener.** `Abort` (17) is also a call on a listener's channel, with no handle. When it is applied, the connections in the accept queue are reset and released, the port is free, the listener's charge is returned, and the listener is *shut*; a second `Abort` is answered `OK` and does nothing. A written `Abort` that is not a call is a protocol violation, as on a stream. A shut listener answers every `Accept` with the status `NotListening`, closes the two handles it carried, and takes no connection. A client takes `NotListening`, and no other status, for the end of the listening.
+2. **Section 8.3, the listener's bits.** User bit 0 is `LISTENER_WAITING`; user bit 1 (`1 << 25`) is `LISTENER_SHUT`. When a listener is shut, the stack sets both, bit 1 for good and bit 0 so that it stays up whatever the queue holds (it then means "a call will be answered at once", and the answer is `NotListening`). Neither is cleared again. A holder that sees bit 1 sees a socket that is not listening.
+3. **Status table (sections 8.1 and 8.2):** `NotListening = 20` (the C library's `EINVAL`).
