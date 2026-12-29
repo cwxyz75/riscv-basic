@@ -6,7 +6,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 thread_local! {
-    /// The footprint of this thread's live blocks, and the allocations it has made.
+    /// Allocated less freed on this thread, as footprints, modulo 2^N (see [`since`]), and the allocations it has made.
     static LIVE: Cell<usize> = const { Cell::new(0) };
     static MADE: Cell<usize> = const { Cell::new(0) };
 }
