@@ -6,15 +6,15 @@
 //! musl does: the heap has no ceiling of its own, memory is the limit. This file is the machine under it: the lock, the words of
 //! memory, `vmo_create` with `process_map`, and where a thread's cache is.
 //!
-//! **A thread's cache** is in its [`ThreadBlock`] (T244), which `tp` points to: the block `rt_start` makes for the first thread,
-//! or the C library's thread control block. A thread with no block (one started with `thread_spawn` and no `tp`, or a `tp` of its
+//! **A thread's cache** is in its control block ([`Tcb`], T244), below where `tp` points (DL5). A thread with no block (one started with `thread_spawn` and no `tp`, or a `tp` of its
 //! creator's own) allocates from the central part, under the lock.
 //!
 //! **Memory is charged when it is mapped** (`vmo_create` charges the whole size, OD192), so exhaustion (the job's page limit, the
 //! machine's commit limit) is a null return from the allocator and never a fault on first touch. A chunk or a large run with nothing
 //! live in it goes back (`process_unmap`), except one of each, kept for the next request.
 
-use crate::{sys, ThreadBlock, THREAD_BLOCK_MAGIC};
+use crate::sys;
+use crate::tls::Tcb;
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicU64, Ordering};
 use heapcore::{Central, Env, MapError};
@@ -248,23 +248,11 @@ impl Env for UserHeap {
     }
 }
 
-/// The calling thread's block, if `tp` points to one.
-fn block<'a>() -> Option<&'a ThreadBlock> {
-    let tp = crate::thread_pointer();
-    if tp == 0 {
-        return None;
-    }
-    // SAFETY: a `tp` that is not 0 is a thread block of this thread's (`rt_start`'s, on its stack, or a C library's control block,
-    // which begins with one) or memory of the thread's own that its creator chose (the contract of `ThreadBlock`); the magic word
-    // says which. The cache in a block is touched only by its thread, which is in one allocator call at a time: the allocator does
+/// The calling thread's block, if it has one.
+fn block<'a>() -> Option<&'a Tcb> {
+    // SAFETY: the calling thread's own block. The cache in it is touched only by its thread, which is in one allocator call at a time: the allocator does
     // not call itself and no signal handler runs inside it (handlers run where a program waits or calls the library, OD119).
-    unsafe {
-        let block = tp as *const ThreadBlock;
-        if core::ptr::read(core::ptr::addr_of!((*block).magic)) != THREAD_BLOCK_MAGIC {
-            return None;
-        }
-        Some(&*block)
-    }
+    crate::tls::current().map(|t| unsafe { &*t.as_ptr() })
 }
 
 /// The calling thread's cache, if it has a block.
@@ -294,21 +282,6 @@ pub fn retire_thread() {
     drop(take_buffers());
     if let Some(cache) = cache() {
         heapcore::retire(&HEAP, cache);
-    }
-}
-
-/// `sys::thread_exit` of a thread whose block is the one `rt_start` made, on its own stack above the caller. Any other `tp` is not
-/// looked into: a creator's value that is no address is left alone, and a C library's block is in the heap, below every stack (the
-/// library retires it itself).
-pub(crate) fn retire_entry_thread() {
-    let probe = 0u8;
-    let sp = core::ptr::addr_of!(probe) as usize;
-    let tp = crate::thread_pointer();
-    // (KLIM4: a thread has no stack maximum of its own but the arena's, so the block `rt_start` made is above the stack pointer and inside the stack arena, as
-    // the stack is: a value outside the arena is a creator's or a C library's)
-    let arena = abi::user::STACK_ARENA_BASE as usize..abi::user::STACK_ARENA_END as usize;
-    if tp > sp && arena.contains(&sp) && arena.contains(&tp) {
-        retire_thread();
     }
 }
 

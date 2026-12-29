@@ -6,6 +6,8 @@
 #![no_main]
 // Test failures carry a fixed 200-byte message buffer by design (there is no allocator).
 #![allow(clippy::result_large_err)]
+// (DL5's test of `#[thread_local]`; user space is built on the pinned nightly)
+#![feature(thread_local)]
 
 extern crate alloc;
 
@@ -67673,6 +67675,278 @@ fn a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault() -> Outcome {
     Ok(())
 }
 
+// ---- DL5: ELF thread-local storage ----
+
+#[thread_local]
+static TL_VALUE: core::cell::Cell<u64> = core::cell::Cell::new(0x5eed);
+#[thread_local]
+static TL_ZERO: core::cell::Cell<[u8; 300]> = core::cell::Cell::new([0; 300]);
+#[repr(align(64))]
+struct TlAligned(core::cell::Cell<u64>);
+#[thread_local]
+static TL_ALIGNED: TlAligned = TlAligned(core::cell::Cell::new(7));
+
+/// Words the TLS tests' threads meet on: a count that only goes up.
+static TL_ARRIVED: AtomicU32 = AtomicU32::new(0);
+static TL_GO: AtomicU32 = AtomicU32::new(0);
+static TL_MODULE: AtomicU64 = AtomicU64::new(0);
+static TL_BAD: AtomicU64 = AtomicU64::new(0);
+static TL_ADDR: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Sleep until `word` reaches `at_least` (30 s: a lost wake fails instead of hanging).
+fn tl_wait(word: &AtomicU32, at_least: u32) {
+    let until = sys::clock_get() + 30_000;
+    loop {
+        let v = word.load(Ordering::SeqCst);
+        if v >= at_least {
+            return;
+        }
+        if sys::clock_get() >= until {
+            TL_BAD.fetch_or(1 << 63, Ordering::SeqCst);
+            return;
+        }
+        sys::futex_wait(word.as_ptr(), v, until);
+    }
+}
+
+fn tl_arrive(word: &AtomicU32) {
+    word.fetch_add(1, Ordering::SeqCst);
+    sys::futex_wake(word.as_ptr(), u32::MAX);
+}
+
+/// The bits of what is wrong with the calling thread's fresh thread-local variables.
+fn tl_fresh() -> u64 {
+    let at = core::hint::black_box(core::ptr::addr_of!(TL_ALIGNED) as usize);
+    u64::from(TL_VALUE.get() != 0x5eed)
+        | u64::from(TL_ZERO.get() != [0; 300]) << 1
+        | u64::from(TL_ALIGNED.0.get() != 7) << 2
+        | u64::from(at % 64 != 0) << 3
+}
+
+extern "C" fn tl_worker(k: usize) {
+    let mut bad = tl_fresh() | u64::from(rt::start_arg() != k) << 4;
+    TL_ADDR[k].store(core::ptr::addr_of!(TL_VALUE) as u64, Ordering::SeqCst);
+    TL_VALUE.set(100 + k as u64);
+    TL_ZERO.set([k as u8 + 1; 300]);
+    TL_ALIGNED.0.set(1000 + k as u64);
+    tl_arrive(&TL_ARRIVED);
+    tl_wait(&TL_ARRIVED, 8);
+    bad |= u64::from(TL_VALUE.get() != 100 + k as u64) << 5
+        | u64::from(TL_ZERO.get() != [k as u8 + 1; 300]) << 6
+        | u64::from(TL_ALIGNED.0.get() != 1000 + k as u64) << 7;
+    TL_BAD.fetch_or(bad, Ordering::SeqCst);
+}
+
+fn tl_join(h: u64) -> Outcome {
+    let w = sys::object_wait(h, signals::TERMINATED, sys::clock_get() + 30_000);
+    ensure_eq!(w.status, 0, "a thread ended");
+    sys::handle_close(h);
+    Ok(())
+}
+
+/// (more than an entry thread puts on its stack, so the suite's main thread has its block from the heap)
+#[thread_local]
+static TL_BIG: [core::cell::Cell<u8>; 80 * 1024] = [const { core::cell::Cell::new(0) }; 80 * 1024];
+
+/// DL5: a thread that entered at the program's entry leaves the list of threads when it ends, so its stack can be used again (mode 175 of the child).
+fn an_entry_threads_tls_block_leaves_the_list_with_it() -> Outcome {
+    let (p, mine) = launch(175)?;
+    wait_ended(p, 500)?;
+    let r = sys::process_exit_code(p);
+    ensure_eq!((r.status, r.a1 as i64), (0, 0), "the child");
+    sys::handle_close(p);
+    sys::handle_close(mine);
+    Ok(())
+}
+
+/// DL5: static TLS too large for the main thread's stack is in a block of the heap's, and every thread has its own.
+fn large_static_tls_is_per_thread() -> Outcome {
+    let last = TL_BIG.len() - 1;
+    ensure_eq!(TL_BIG[last].get(), 0, "zero at the start");
+    TL_BIG[last].set(7);
+    TL_BAD.store(0, Ordering::SeqCst);
+    tl_join(rt::tls::spawn(tl_big_worker, 0).map_err(|_| msg_at(line!()))?)?;
+    ensure_eq!(TL_BAD.load(Ordering::SeqCst), 0, "the thread's copy");
+    ensure_eq!(TL_BIG[last].get(), 7, "this thread's copy");
+    Ok(())
+}
+
+extern "C" fn tl_big_worker(_: usize) {
+    let last = TL_BIG.len() - 1;
+    TL_BAD.fetch_or(u64::from(TL_BIG[last].get() != 0), Ordering::SeqCst);
+    TL_BIG[last].set(9);
+}
+
+/// DL5: each of 8 threads of a Rust program sees its own `#[thread_local]` variables (initialised ones, zero ones and one aligned to 64), and the spawner's
+/// are not touched.
+fn a_rust_thread_local_is_per_thread() -> Outcome {
+    TL_BAD.store(0, Ordering::SeqCst);
+    TL_ARRIVED.store(0, Ordering::SeqCst);
+    ensure_eq!(tl_fresh(), 0, "the main thread's initial values");
+    TL_VALUE.set(1);
+    let mut hs = [0u64; 8];
+    for (k, h) in hs.iter_mut().enumerate() {
+        *h = rt::tls::spawn(tl_worker, k).map_err(|_| msg_at(line!()))?;
+    }
+    for h in hs {
+        tl_join(h)?;
+    }
+    ensure_eq!(TL_BAD.load(Ordering::SeqCst), 0, "a thread saw another's");
+    ensure_eq!(TL_VALUE.get(), 1, "the main thread's value is its own");
+    let mine = core::ptr::addr_of!(TL_VALUE) as u64;
+    for (k, a) in TL_ADDR.iter().enumerate() {
+        let a = a.load(Ordering::SeqCst);
+        ensure!(
+            a != mine && TL_ADDR[..k].iter().all(|b| b.load(Ordering::SeqCst) != a),
+            "two threads share a variable"
+        );
+    }
+    TL_VALUE.set(0x5eed);
+    Ok(())
+}
+
+/// The image of the modules the tests add.
+static TL_IMAGE: [u8; 8] = *b"dl5image";
+
+/// The calling thread's block of the module `id`, through `__tls_get_addr`.
+fn tl_block(id: u64) -> *mut u8 {
+    // (the offset a `DTPREL` word holds for the block's first byte)
+    let index = rt::tls::TlsIndex {
+        module: id as usize,
+        offset: 0usize.wrapping_sub(0x800),
+    };
+    // SAFETY: the module was added before this thread learned its id.
+    unsafe { rt::tls::__tls_get_addr(&index) }
+}
+
+/// The calling thread's fresh block of the 64-byte module `id`, aligned to 64: its image, then zero.
+fn tl_fresh_block(id: u64) -> bool {
+    let p = tl_block(id);
+    // SAFETY: the block is 64 bytes of this thread's.
+    let b = unsafe { core::slice::from_raw_parts(p, 64) };
+    (p as usize) % 64 == 0 && b[..8] == TL_IMAGE && b[8..].iter().all(|&x| x == 0)
+}
+
+extern "C" fn tl_dynamic_worker(k: usize) {
+    tl_arrive(&TL_ARRIVED);
+    tl_wait(&TL_GO, 1);
+    let id = TL_MODULE.load(Ordering::SeqCst);
+    let mut bad = u64::from(!tl_fresh_block(id)) | u64::from(TL_VALUE.get() != 0x5eed) << 1;
+    let p = tl_block(id);
+    // SAFETY: this thread's own block.
+    unsafe { p.add(32).write_volatile(k as u8 + 1) };
+    tl_arrive(&TL_ARRIVED);
+    tl_wait(&TL_ARRIVED, 8);
+    // SAFETY: as above.
+    bad |= u64::from(unsafe { p.add(32).read_volatile() } != k as u8 + 1) << 2;
+    TL_BAD.fetch_or(bad, Ordering::SeqCst);
+}
+
+extern "C" fn tl_late_worker(_: usize) {
+    let id = TL_MODULE.load(Ordering::SeqCst);
+    TL_BAD.fetch_or(u64::from(!tl_fresh_block(id)) << 3, Ordering::SeqCst);
+}
+
+/// DL5: a module's TLS added while threads run (what `dlopen` does, DL7) is in every thread, each with its own copy, and in a thread made afterwards.
+fn a_tls_module_added_later_reaches_every_thread() -> Outcome {
+    TL_BAD.store(0, Ordering::SeqCst);
+    TL_ARRIVED.store(0, Ordering::SeqCst);
+    TL_GO.store(0, Ordering::SeqCst);
+    let mut hs = [0u64; 4];
+    for (k, h) in hs.iter_mut().enumerate() {
+        *h = rt::tls::spawn(tl_dynamic_worker, k).map_err(|_| msg_at(line!()))?;
+    }
+    tl_wait(&TL_ARRIVED, 4);
+    let id = rt::tls::add_module(&TL_IMAGE, 64, 64, 0x40).map_err(|_| msg_at(line!()))? as u64;
+    TL_MODULE.store(id, Ordering::SeqCst);
+    tl_arrive(&TL_GO);
+    for h in hs {
+        tl_join(h)?;
+    }
+    ensure!(tl_fresh_block(id), "the adding thread's own block");
+    tl_join(rt::tls::spawn(tl_late_worker, 0).map_err(|_| msg_at(line!()))?)?;
+    ensure_eq!(
+        TL_BAD.load(Ordering::SeqCst),
+        0,
+        "a thread's block of the module"
+    );
+    Ok(())
+}
+
+extern "C" fn tl_waiting_worker(_: usize) {
+    tl_arrive(&TL_ARRIVED);
+    tl_wait(&TL_GO, 1);
+    let id = TL_MODULE.load(Ordering::SeqCst);
+    TL_BAD.fetch_or(
+        u64::from(!tl_fresh_block(id - 1)) | u64::from(!tl_fresh_block(id)) << 1,
+        Ordering::SeqCst,
+    );
+}
+
+/// DL5 (OD441 (3)): a module whose threads' blocks the heap refuses is not added: no thread gets any of it, the next module takes the id, and every
+/// thread lives on.
+fn a_tls_module_under_a_refused_allocation_is_not_installed() -> Outcome {
+    TL_BAD.store(0, Ordering::SeqCst);
+    TL_ARRIVED.store(0, Ordering::SeqCst);
+    TL_GO.store(0, Ordering::SeqCst);
+    let add = |memsz| rt::tls::add_module(&TL_IMAGE, memsz, 64, 0x40);
+    let first = add(64).map_err(|_| msg_at(line!()))?;
+    let mut hs = [0u64; 3];
+    for (k, h) in hs.iter_mut().enumerate() {
+        *h = rt::tls::spawn(tl_waiting_worker, k).map_err(|_| msg_at(line!()))?;
+    }
+    tl_wait(&TL_ARRIVED, 3);
+    // (a tebibyte a thread: more than the machine can commit)
+    ensure_eq!(add(1 << 40), Err(S::NoMemory), "refused");
+    let next = add(64).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(next, first + 1, "the refused module took no id");
+    TL_MODULE.store(next as u64, Ordering::SeqCst);
+    tl_arrive(&TL_GO);
+    for h in hs {
+        tl_join(h)?;
+    }
+    ensure_eq!(TL_BAD.load(Ordering::SeqCst), 0, "a thread's blocks");
+    Ok(())
+}
+
+/// DL5: a C program's `_Thread_local` variables (the local-exec and general-dynamic models) and `errno` are each of 8 threads' own; its transcript is a
+/// host's (`tls.expected`, `scripts/posix_tests.py --tls-c`).
+fn a_c_programs_thread_locals_are_per_thread() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/tls.expected");
+    children_run(&[b"ctest", b"tls"], u64::MAX, WANT, 0)
+}
+
+/// DL5: `pthread_create` whose thread block the heap refuses, in a job with no pages left, is EAGAIN; the threads there are live on, and with the memory
+/// back a thread is made. The program is `ctest tls nomem`.
+fn pthread_create_under_a_refused_tls_allocation_fails_with_eagain() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, image_footprint(image)? + 2048)?;
+    let s = Startup::with(&[b"ctest", b"tls", b"nomem"], &[], &[], &[]).unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image
+        .spawn_in(&bytes, &[], j)
+        .map_err(|_| msg_at(line!()))?;
+    wait_ended(p, 30_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    job_settled(j, R::Pages, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    ensure_eq!(
+        code,
+        0,
+        "ctest tls nomem exits 0 (3: not EAGAIN, 4: the older thread, 5/6: no thread again; -1001: a fault; 99: no C compiler)"
+    );
+    Ok(())
+}
+
 /// QDEF1: 1500 rounds of mapping a file, writing, unmapping and refusing leave no object behind. A program has no limit of its own, so `ctest mmap leak`
 /// (`leak_test` in `mmap.c`) runs in a job of 256 objects, which a leaked VMO or handle per round would run out; it exits 0 when no round failed.
 fn a_c_programs_mmap_rounds_leak_no_objects() -> Outcome {
@@ -79578,6 +79852,34 @@ pub fn app_main() -> i32 {
             "a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault",
             a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault,
         ),
+        (
+            "an_entry_threads_tls_block_leaves_the_list_with_it",
+            an_entry_threads_tls_block_leaves_the_list_with_it,
+        ),
+        (
+            "large_static_tls_is_per_thread",
+            large_static_tls_is_per_thread,
+        ),
+        (
+            "a_rust_thread_local_is_per_thread",
+            a_rust_thread_local_is_per_thread,
+        ),
+        (
+            "a_tls_module_added_later_reaches_every_thread",
+            a_tls_module_added_later_reaches_every_thread,
+        ),
+        (
+            "a_tls_module_under_a_refused_allocation_is_not_installed",
+            a_tls_module_under_a_refused_allocation_is_not_installed,
+        ),
+        (
+            "a_c_programs_thread_locals_are_per_thread",
+            a_c_programs_thread_locals_are_per_thread,
+        ),
+        (
+            "pthread_create_under_a_refused_tls_allocation_fails_with_eagain",
+            pthread_create_under_a_refused_tls_allocation_fails_with_eagain,
+        ),
         ("a_c_program_names_its_threads", a_c_program_names_its_threads),
         (
             "pressure_rises_and_falls_with_the_commit",
@@ -81947,7 +82249,7 @@ pub fn app_main() -> i32 {
     ];
     // Shard `m` (15) is the tests of what was shard `f` that run after its longest, all but the first 16 s of them (the sockets epic's gate, 2026-12-28: smoke f ran 587 of its 600 s).
     // The list is in `scripts/os_boot_test.py` too.
-    const SHARD_M: [&str; 61] = [
+    const SHARD_M: [&str; 68] = [
         "killed_fence_sleeper_leaves_the_family_list",
         "a_kernel_copy_into_a_range_being_replaced_waits_for_the_replace",
         "a_replacer_runs_at_the_priority_of_the_faulter_that_waits_for_it",
@@ -82009,6 +82311,13 @@ pub fn app_main() -> i32 {
         "a_cut_file_never_shows_old_blocks",
         "killing_fsd_fails_the_mapped_reader_with_a_pager_fault",
         "read_requests_are_bounded_by_quota_alone",
+        "an_entry_threads_tls_block_leaves_the_list_with_it",
+        "large_static_tls_is_per_thread",
+        "a_rust_thread_local_is_per_thread",
+        "a_tls_module_added_later_reaches_every_thread",
+        "a_tls_module_under_a_refused_allocation_is_not_installed",
+        "a_c_programs_thread_locals_are_per_thread",
+        "pthread_create_under_a_refused_tls_allocation_fails_with_eagain",
     ];
     /// The names of the Kernel tests, one per line (comments start with `#`); the harness reads the same file.
     const KERNEL_TESTS: &str = include_str!("../../ktests.txt");
