@@ -679,6 +679,10 @@ pub fn app_main() -> i32 {
         signals::READABLE | signals::PEER_CLOSED,
         8,
     );
+    // (the parent's end alone, under a key of its own: still watched once key 8 is unbound)
+    if sys::port_bind(port, ctl_parent, signals::PEER_CLOSED, 9).status != 0 {
+        return 20;
+    }
     if bind(port, &mut drv, 0).is_err() || bind(port, &mut netd, 1).is_err() {
         return 20;
     }
@@ -832,7 +836,7 @@ pub fn app_main() -> i32 {
                     }
                 }
             }
-            8 => {
+            8 | 9 => {
                 // the control channel: Status and Restart
                 let mut b = [0u8; 32];
                 loop {
@@ -958,7 +962,10 @@ pub fn app_main() -> i32 {
                     }
                     return 0;
                 }
-                if !deaf {
+                // (a level binding left with its message unread would be reported for ever)
+                if deaf {
+                    let _ = sys::port_unbind(port, 8);
+                } else {
                     let _ = sys::port_rearm(port, 8);
                 }
             }
@@ -1059,11 +1066,11 @@ impl Network<'_> {
             let w = sys::channel_write(sup_end, b"ctl".as_ptr(), 3, hs.as_ptr(), n);
             if w.status != 0 {
                 sys::handle_close(ctl_end);
-                if refusal::room(w.status) {
+                // (a stack that has ended: its exit is on the way, and restarts both)
+                if w.status != rt::abi::status::Status::PeerClosed.code() {
                     drv.kill();
-                    return Err(Fail::Room);
+                    return Err(refused(w.status, 25));
                 }
-                // (the stack has ended, and its end is on the way: that restarts both)
             }
             Ok(())
         });

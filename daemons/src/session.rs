@@ -336,22 +336,19 @@ static ATTACH_TXID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU3
 
 /// Open this session's scope at `memd` (T322): its listener (the registry publishes `/svc/memd` with it), its job (for the figures the session's `/proc`
 /// and `free` show) and the job it offers for marking (`init`'s manifest policy decides whether `memd` honours it). Returns the listener's other end,
-/// and a connection to `memd` for `procd`. `None` with no `memd`, or if it refuses.
-fn open_scope(attach: u64, session: u64, apps: u64) -> Option<(u64, u64)> {
+/// and a connection to `memd` for `procd`. An error for want of room fails the login; any other leaves the session without a scope.
+fn open_scope(attach: u64, session: u64, apps: u64) -> Result<(u64, u64), StartError> {
     use proto::memd as pm;
     use rt::abi::rights::Rights;
     use rt::sys;
-    let dup = |h: u64, r: u32| {
-        let d = sys::handle_duplicate(h, r);
-        (d.status == 0).then_some(d.a1 as u64)
-    };
+    let dup = |h: u64, r: u32| made(sys::handle_duplicate(h, r), 38);
     let c = sys::channel_create();
     if c.status != 0 {
-        return None;
+        return Err(refused(c.status, 30));
     }
     let (l_mine, l_theirs) = (c.a1 as u64, c.a2 as u64);
     let hs = [
-        Some(l_mine),
+        Ok(l_mine),
         dup(
             session,
             Rights::INSPECT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
@@ -364,27 +361,35 @@ fn open_scope(attach: u64, session: u64, apps: u64) -> Option<(u64, u64)> {
                 | Rights::DUPLICATE.0,
         ),
     ];
-    if hs.iter().any(Option::is_none) {
+    if let Some(e) = hs.iter().find_map(|h| h.as_ref().err().copied()) {
         for h in hs.into_iter().flatten() {
             sys::handle_close(h);
         }
         sys::handle_close(l_theirs);
-        return None;
+        return Err(e);
     }
     let hs = hs.map(|h| h.unwrap_or(0));
     let txid = ATTACH_TXID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     // (the handles go with the request; a failed call leaves them with this one)
-    if !pm::encode_request(txid, pm::OP_SCOPE, &[1]).is_ok_and(|req| {
-        sys::channel_write(attach, req.as_ptr(), req.len(), hs.as_ptr(), hs.len()).status == 0
-    }) {
+    let sent = match pm::encode_request(txid, pm::OP_SCOPE, &[1]) {
+        Ok(req) => {
+            let w = sys::channel_write(attach, req.as_ptr(), req.len(), hs.as_ptr(), hs.len());
+            match w.status {
+                0 => Ok(()),
+                s => Err(refused(s, 38)),
+            }
+        }
+        Err(_) => Err(StartError::Memory),
+    };
+    if let Err(e) = sent {
         for h in hs {
             sys::handle_close(h);
         }
         sys::handle_close(l_theirs);
-        return None;
+        return Err(e);
     }
     let until = sys::clock_get() + 2000;
-    let mut ok = false;
+    let mut answer = Err(WITHOUT);
     let mut buf = [0u8; 64];
     while sys::object_wait(attach, rt::abi::signals::READABLE, until).status == 0 {
         let r = sys::channel_read(
@@ -399,20 +404,24 @@ fn open_scope(attach: u64, session: u64, apps: u64) -> Option<(u64, u64)> {
         }
         if let Some(rep) = pm::decode_reply(&buf[..r.a1]) {
             if rep.txid == txid {
-                ok = rep.status == pm::status::OK;
+                answer = match rep.status {
+                    pm::status::OK => Ok(()),
+                    pm::status::NO_ROOM => Err(StartError::Memory),
+                    _ => Err(WITHOUT),
+                };
                 break;
             }
         }
     }
-    if !ok {
+    if let Err(e) = answer {
         sys::handle_close(l_theirs);
-        return None;
+        return Err(e);
     }
     // the connection for `procd`: an open forwarded the way the registry forwards one
     let c = sys::channel_create();
     if c.status != 0 {
         sys::handle_close(l_theirs);
-        return None;
+        return Err(refused(c.status, 30));
     }
     let (c_mine, c_theirs) = (c.a1 as u64, c.a2 as u64);
     let open = proto::file::Request {
@@ -425,16 +434,23 @@ fn open_scope(attach: u64, session: u64, apps: u64) -> Option<(u64, u64)> {
         payload: &[],
     }
     .encode();
-    let sent = open.as_ref().is_ok_and(|open| {
-        sys::channel_write(l_theirs, open.as_ptr(), open.len(), [c_theirs].as_ptr(), 1).status == 0
-    });
-    if !sent {
+    let sent = match &open {
+        Ok(open) => {
+            let w = sys::channel_write(l_theirs, open.as_ptr(), open.len(), [c_theirs].as_ptr(), 1);
+            match w.status {
+                0 => Ok(()),
+                s => Err(refused(s, 38)),
+            }
+        }
+        Err(_) => Err(StartError::Memory),
+    };
+    if let Err(e) = sent {
         sys::handle_close(c_theirs);
         sys::handle_close(c_mine);
         sys::handle_close(l_theirs);
-        return None;
+        return Err(e);
     }
-    Some((l_theirs, c_mine))
+    Ok((l_theirs, c_mine))
 }
 
 pub fn start_stack(
@@ -529,9 +545,10 @@ pub fn start_stack(
     // (the launcher gets the right to make jobs and processes under `apps`, nothing more)
     let apps_for_launcher = sys::handle_duplicate(apps, Rights::MANAGE.0 | Rights::TRANSFER.0);
     // the memory policy (T322): this session's scope at `memd`; the programs' job is offered for `oom: kill`, which `init`'s manifest policy may honour
-    let scope = powers
-        .memd_attach
-        .and_then(|a| open_scope(a, session, apps));
+    let scope = match powers.memd_attach {
+        Some(a) => optional(open_scope(a, session, apps))?,
+        None => None,
+    };
     // (an error that ends the start closes both ends of the scope's connections, so that `memd` drops the scope and its mark)
     if let Some((listener, conn)) = &scope {
         b.hold(*listener);
@@ -612,7 +629,8 @@ pub fn start_stack(
     );
     b.give(root.ch);
     root.close();
-    if let Ok(t) = &tmp_conn {
+    let tmp_conn = optional(tmp_conn.map_err(fs_failed))?;
+    if let Some(t) = &tmp_conn {
         b.hold(t.ch);
     }
     let mut others = [0u64; OTHERS];
@@ -775,7 +793,18 @@ pub fn start_stack(
             return Err(refused(w.status, 30));
         }
         let mut rb = [0u8; 16];
-        sys::channel_read(dm_mine, rb.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
+        let r = sys::channel_read(dm_mine, rb.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
+        if r.status != 0 {
+            return Err(refused(r.status, 30));
+        }
+        // (refused for room, the device manager closed the clock's end: the login fails rather than go without a clock unsaid)
+        use proto::devmgr::Status as Dm;
+        if matches!(
+            proto::devmgr::decode_reply(&rb[..r.a1]),
+            Some((_, Dm::NoMemory | Dm::Quota))
+        ) {
+            return Err(StartError::Memory);
+        }
         let clock_pub = reg
             .clone_conn(proto::file::rights::ALL)
             .map_err(fs_failed)?;
@@ -859,7 +888,7 @@ pub fn start_stack(
     if let Some(r) = &sh_registry {
         add(Role::ServiceRegistry, r.ch);
     }
-    if let Ok(t) = &tmp_conn {
+    if let Some(t) = &tmp_conn {
         add(Role::TmpDir, t.ch);
     }
     add(Role::FsRoot, programs_root.ch);
@@ -1024,8 +1053,8 @@ pub fn supervise(
                         }
                     }
                     // (a service that ended while starting, most likely for memory: the login fails, and is not tried again by a timer)
+                    // (not counted against `failures`: every further try is the user's own)
                     StartError::Ended => {
-                        failures += 1;
                         console.say("login failed: the session could not start\r\n");
                         if let Err(code) = console.wait_to_retry(autologin) {
                             return code;

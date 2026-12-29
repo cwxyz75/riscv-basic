@@ -90,19 +90,27 @@ fn open_block(dm: u64, txid: u32, index: u16) -> Result<Option<Opened>, Fail> {
             false => Ok(None),
         };
     }
-    if sys::object_wait(dm, signals::READABLE, sys::clock_get() + 5000).status != 0 {
-        return Ok(None);
+    let until = sys::clock_get() + 5000;
+    loop {
+        if sys::object_wait(dm, signals::READABLE, until).status != 0 {
+            return Ok(None);
+        }
+        let mut buf = [0u8; 64];
+        let mut hs = [0u64; 2];
+        let r = sys::channel_read(dm, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), hs.len());
+        if r.status != 0 {
+            return Ok(None);
+        }
+        // (a late reply to a request that was given up on is dropped, its handles closed)
+        if r.a1 >= 4 && buf[..4] != txid.to_le_bytes() {
+            for &h in &hs[..r.a2.min(hs.len())] {
+                sys::handle_close(h);
+            }
+            continue;
+        }
+        return Ok(devmgr::decode_reply(&buf[..r.a1])
+            .map(|(_, status)| (status, (r.a2 == 1).then_some(hs[0]))));
     }
-    let mut buf = [0u8; 64];
-    let mut hs = [0u64; 2];
-    let r = sys::channel_read(dm, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), hs.len());
-    if r.status != 0 {
-        return Ok(None);
-    }
-    Ok(match devmgr::decode_reply(&buf[..r.a1]) {
-        Some((t, status)) if t == txid => Some((status, (r.a2 == 1).then_some(hs[0]))),
-        _ => None,
-    })
 }
 
 type Opened = (devmgr::Status, Option<u64>);
@@ -693,8 +701,11 @@ pub fn app_main() -> i32 {
                 &mut reply,
                 &mut serve,
             );
+            // (a level binding: one left bound with its message unread, or its peer gone, would be reported for ever)
             if listen {
                 let _ = sys::port_rearm(port, CONTROL);
+            } else {
+                let _ = sys::port_unbind(port, CONTROL);
             }
             continue;
         }
