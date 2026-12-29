@@ -404,12 +404,21 @@ class Workspace:
         return want, third
 
     def third_party(self, names):
-        """Package (name, version) of the lock reachable from these third-party names."""
+        """(Package (name, version) of the lock reachable from these third-party names, the problems: a name the check cannot follow to a `source`,
+        as a `[patch]` to a local path leaves it, would otherwise drop out of the closure unverified)."""
         by_name = {}
         for p in self.lock:
-            if "source" in p:
-                by_name.setdefault(p["name"], []).append(p)
-        out, todo = {}, [p for n in sorted(names) for p in by_name.get(n, [])]
+            by_name.setdefault(p["name"], []).append(p)
+        bad = []
+
+        def find(spec):
+            parts = spec.split()
+            hit = [q for q in by_name.get(parts[0], []) if len(parts) < 2 or q["version"] == parts[1]]
+            if not hit or any("source" not in q and q["name"] not in self.crates for q in hit):
+                bad.append("third-party crate `%s` has no `source` in Cargo.lock (a `[patch]` or path override?): the check cannot verify it" % parts[0])
+            return [q for q in hit if "source" in q]
+
+        out, todo = {}, [p for n in sorted(names) for p in find(n)]
         while todo:
             p = todo.pop()
             k = (p["name"], p["version"])
@@ -417,11 +426,8 @@ class Workspace:
                 continue
             out[k] = p
             for d in p.get("dependencies", []):
-                parts = d.split()
-                for q in by_name.get(parts[0], []):
-                    if len(parts) < 2 or q["version"] == parts[1]:
-                        todo.append(q)
-        return out
+                todo += find(d)
+        return out, sorted(set(bad))
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -689,7 +695,8 @@ def check(root, report=False, registry=None, strict=False):
             errs.append("%s names daemon `%s`, which has no file in daemons/src/bin" % (ALLOW, d))
 
     # 3. the third-party crates
-    pk = ws.third_party(third)
+    pk, bad = ws.third_party(third)
+    errs += bad
     for (name, ver), _ in sorted(pk.items()):
         w = white.get(name)
         if w is None:
@@ -820,6 +827,9 @@ def build(root, fault=None):
     if fault == "unlisted-tp":
         deps += 'unlisted = "9"\n'
         lock = lock.replace(' "tpleaf",\n', ' "tpleaf",\n "unlisted",\n')
+    if fault in ("no-source", "no-source-below"):
+        name = 'name = "%s"\nversion = "%s"\n' % (("tp", "1.2.3") if fault == "no-source" else ("tpleaf", "0.1.0"))
+        lock = lock.replace(name + 'source = "registry+https://github.com/rust-lang/crates.io-index"\n', name)
     if fault == "tp-version":
         lock = lock.replace('version = "1.2.3"', 'version = "1.2.4"')
     if fault == "alloc-daemon":
@@ -931,6 +941,11 @@ def self_test():
     expect("tp-lib-path", "third-party crate `tpleaf 0.1.0` declares `extern crate alloc`")
     expect("or-abort-rise", "daemon `d2` has 2 `or_abort` sites")
     expect("or-abort-fall", "fewer than the table")
+    for fault, name in (("no-source", "tp"), ("no-source-below", "tpleaf")):  # a lock entry with no `source` is refused, not dropped
+        errs = run(fault, True)
+        if not any("`%s` has no `source`" % name in e for e in errs):
+            print("alloc_check self-test: %s: expected an error naming `%s`, got %r" % (fault, name, errs))
+            ok = False
 
     # the registry: a missing source is a note without --strict and a failure with it (the crate's own, and one only asked for below it)
     for missing, strict, needle in (

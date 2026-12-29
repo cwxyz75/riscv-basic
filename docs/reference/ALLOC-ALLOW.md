@@ -24,7 +24,7 @@ kept by structure: **only the `falloc` crate declares `extern crate alloc`**, an
 
 It runs in the commit hook (`scripts/hooks/pre-commit`, beside format, the docs check and clippy), in the feature gate (`make feature`: the `alloc-check` target, which CI runs as a step of its `docs` job, so that it never skips; and
 `alloc-check-strict`, `cargo fetch --locked` then `--strict`, which CI runs as a step of its `host` job on every pull request that changes code: the `docs` job has no
-cargo registry, so only there is every third-party crate verified from its source) and
+cargo registry, so only the `host` step verifies every third-party crate from its source; a third-party name with no `source` in `Cargo.lock`, as a `[patch]` to a local path leaves it, fails either form) and
 by hand (`python3 scripts/alloc_check.py [--report]`; `--self-test` plants each fault in a temporary tree and checks that each one fails, and runs in `make docs-check`).
 There is no list of crates still to convert: FA13 emptied it and removed it, so any crate that links alloc in the closure fails. A path dependency that is not a workspace member, or a target table that names loom or shuttle in a form other than `cfg(loom)`, `cfg(shuttle)` or `cfg(any(...))` of them, is refused. Every file under `daemons/src` must be a daemon or be included by one with `#[path]`; the package has no lib target. `daemons/rust-toolchain.toml` must equal `init/`'s.
 
