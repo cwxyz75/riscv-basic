@@ -98,12 +98,12 @@ pub use thread::{
     charge_thread, charge_thread_sized, clamp_prio, credit_thread, credit_thread_sized,
     initial_general, part_resume, part_suspend, process_start, process_start_abandoned,
     process_start_commit, process_start_record, process_start_reserve, process_start_room_fit,
-    process_start_room_off, process_start_unmap, spawn_pre, thread_blocks, thread_is_suspended,
-    thread_registered_by_spawner, thread_registered_locked, thread_resume, thread_spawn,
-    thread_spawn_locked, thread_spawn_plan, thread_spawn_planned, thread_spawn_pre,
-    thread_spawn_record, thread_spawn_sections, thread_state_target, thread_stop_pending,
-    thread_suspend, thread_suspend_forget, thread_unparked, total_threads, Spawn, SpawnErr,
-    SpawnRecord, StartRecord, KSTACK_PAGES, SPAWN_SLICED,
+    process_start_room_off, process_start_unmap, spawn_pre, suspend_flags, thread_blocks,
+    thread_is_suspended, thread_registered_by_spawner, thread_registered_locked, thread_resume,
+    thread_self, thread_spawn, thread_spawn_locked, thread_spawn_plan, thread_spawn_planned,
+    thread_spawn_pre, thread_spawn_record, thread_spawn_sections, thread_state_target,
+    thread_stop_pending, thread_suspend, thread_suspend_forget, thread_unparked, total_threads,
+    Spawn, SpawnErr, SpawnRecord, StartRecord, KSTACK_PAGES, SPAWN_SLICED,
 };
 pub use vmo::{
     commit_right, vmo_and_rights, vmo_call, vmo_commit_resolved, vmo_create_hot_args,

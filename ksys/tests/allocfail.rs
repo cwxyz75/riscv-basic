@@ -1373,13 +1373,35 @@ fn uscenarios() -> Vec<UScenario> {
                     w.us.add_thread(5, 2, Some(obj)).unwrap();
                     h
                 };
-                ksys::thread_suspend(&mut w.us, 1, 7, h.0).unwrap();
+                ksys::thread_suspend(&mut w.us, 1, 7, h.0, 0).unwrap();
                 (
-                    |w, h| ksys::thread_resume(&mut w.us, 1, 7, h).map(|_| ()),
+                    |w, h| ksys::thread_resume(&mut w.us, 1, 7, h, 0).map(|_| ()),
                     h.0,
                 )
             },
             class: Class::N,
+            teardown: |w| {
+                w.us.unregister_thread(5, &mut w.jobs);
+            },
+        },
+        // SGN1: `thread_self` of a thread with no object (a process's first): the handle's room, the object and its charge
+        UScenario {
+            name: "thread_self",
+            created: true,
+            setup: |w| {
+                w.us.add_thread(5, 2, None).unwrap();
+                (
+                    |w, _| {
+                        let p = w.us.shared.procs.get(&2).unwrap();
+                        let parts = w.us.parts;
+                        let objs = &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec);
+                        ksys::thread_self(parts, objs, &p.handles, &mut w.jobs, (2, p.job), 5)
+                            .map(|_| ())
+                    },
+                    0,
+                )
+            },
+            class: Class::R,
             teardown: |w| {
                 w.us.unregister_thread(5, &mut w.jobs);
             },

@@ -822,9 +822,23 @@ fn the_thread_topic_is_the_state_the_exit_code_the_cpu_time_the_tid_and_the_prio
             timer_slack: 63,
         }
     );
-    ipc::thread_set_suspended(&mut w.objs.cx(), o, true);
+    ipc::thread_set_stop(
+        &mut w.objs.cx(),
+        o,
+        kcore::suspend::Words {
+            suspended: true,
+            at_user: false,
+        },
+    );
     assert_eq!(rec(&mut w).state, info::state::SUSPENDED);
-    ipc::thread_set_suspended(&mut w.objs.cx(), o, false);
+    ipc::thread_set_stop(
+        &mut w.objs.cx(),
+        o,
+        kcore::suspend::Words {
+            suspended: false,
+            at_user: false,
+        },
+    );
     // it ends: its final time and code from the object, no priorities (the scheduler has forgotten it)
     w.procs.get(&2).unwrap().lock().live_tids.remove(&9);
     ipc::thread_cpu_final(&mut w.objs.cx(), Some(o), None, 4321);

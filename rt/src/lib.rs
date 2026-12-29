@@ -2253,6 +2253,21 @@ pub mod sys {
     pub fn thread_resume(thread: u64) -> Ret {
         syscall(THREAD_RESUME, [thread as usize, 0, 0, 0, 0, 0])
     }
+    /// `thread_suspend` with its flags word (SGN1, `abi::suspend_flags`): `AT_USER` stops the thread only at its return to user code.
+    pub fn thread_suspend_flags(thread: u64, flags: u64) -> Ret {
+        syscall(
+            THREAD_SUSPEND,
+            [thread as usize, flags as usize, 0, 0, 0, 0],
+        )
+    }
+    /// `thread_resume` of the count `flags` names.
+    pub fn thread_resume_flags(thread: u64, flags: u64) -> Ret {
+        syscall(THREAD_RESUME, [thread as usize, flags as usize, 0, 0, 0, 0])
+    }
+    /// A handle to the calling thread (SGN1): `a1`.
+    pub fn thread_self() -> Ret {
+        syscall(THREAD_SELF, [0; 6])
+    }
     /// Read a stopped thread's registers into `buf` (EX1): `kind` is `abi::thread_state::GENERAL`, `FP` or `VECTOR`; `len` is exactly the layout's size.
     pub fn thread_read_state(thread: u64, kind: u64, buf: *mut u8, len: usize) -> Ret {
         syscall(

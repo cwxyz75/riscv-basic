@@ -391,7 +391,7 @@ os-models-loom-waits:
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'a set after the publish was not caught by shared_loom' cargo test -p waitcore --release --test shared_loom --target-dir target/neg-loom -- --ignored --exact neg_a_set_made_after_the_publish_without_a_swap_is_lost
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'a share with no ring was not caught by shared_loom' cargo test -p waitcore --release --test shared_loom --target-dir target/neg-loom -- --ignored --exact neg_a_share_that_does_not_ring_leaves_the_reader_asleep
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test futex_shared_concurrency --test pifutex_concurrency --test donate_concurrency --test usync_concurrency --target-dir target/loom
-	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test park_concurrency --test fp_claim_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --test thread_flags_concurrency --target-dir target/loom
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test park_concurrency --test fp_claim_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --test thread_flags_concurrency --test suspend_concurrency --target-dir target/loom
 
 # The second part of `os-models-loom-waits` (from the FP claim's controls on), a CI job of its own (`models (loom, waits, 2)`) since 2026-12-28 (TESTING.md, Budgets).
 os-models-loom-waits-2:

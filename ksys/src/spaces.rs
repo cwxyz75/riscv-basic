@@ -110,6 +110,7 @@ pub fn call_spaces_with(
         // (PRIVATE and SNAPSHOT: a SNAPSHOT's write-protect is a walk a space at a time after the call's section, T335 C)
         nr::VMO_CREATE_CHILD | nr::FILE_COPY => SpaceNeed::None,
         nr::PROCESS_SELF
+        | nr::THREAD_SELF
         | nr::MEMORY_PRESSURE_CREATE
         | nr::RESOURCE_SWAP
         | nr::PROCESS_CLONE_HANDLES

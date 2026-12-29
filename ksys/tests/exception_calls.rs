@@ -759,12 +759,12 @@ fn thread_resume_does_not_release_a_thread_stopped_for_an_exception() {
     let (_, h) = w.read(ch);
     // `thread_resume` from the handler: the thread is not suspended (BAD_STATE) and stays stopped
     assert_eq!(
-        ksys::thread_resume(&mut w.us, 1, 7, h[0].0),
+        ksys::thread_resume(&mut w.us, 1, 7, h[0].0, 0),
         Err(Status::BadState)
     );
     assert!(ksys::thread_is_suspended(&w.us, 5));
     // a `thread_suspend` on top, then RETRY: still stopped until the suspend is resumed
-    ksys::thread_suspend(&mut w.us, 1, 7, h[0].0).unwrap();
+    ksys::thread_suspend(&mut w.us, 1, 7, h[0].0, 0).unwrap();
     assert_eq!(
         exception::exception_resume(&mut w.us, &mut w.jobs, 1, h[1].0, abi::exception::RETRY),
         Ok(Resolved::Retry {
@@ -773,7 +773,10 @@ fn thread_resume_does_not_release_a_thread_stopped_for_an_exception() {
         }),
         "stopped by the suspend still"
     );
-    assert_eq!(ksys::thread_resume(&mut w.us, 1, 7, h[0].0), Ok((5, true)));
+    assert_eq!(
+        ksys::thread_resume(&mut w.us, 1, 7, h[0].0, 0),
+        Ok((5, true))
+    );
     // an exception that is not the one the thread is stopped for does nothing: a later fault, then the old (resolved) one's drop
     assert!(exception::deliver(
         &mut w.us,

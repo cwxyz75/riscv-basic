@@ -1162,8 +1162,9 @@ pub(super) fn killed_now() -> Option<i32> {
 }
 
 /// Where a stopped process stops, a suspended thread stops (`thread_suspend`, EX1) and a killed one dies: the calling thread's return to user
-/// mode. A thread of a process that `process_suspend` stopped, or whose own suspend count is above 0, sleeps here (woken by id, like a
-/// futex sleeper) until `process_resume`, `thread_resume` or a kill; a killed process ends here too. SUSPENDED rises when the thread parks.
+/// mode. A thread of a process that `process_suspend` stopped, or with either of its suspend counts above 0 (SGN1), sleeps here (woken by id, like a
+/// futex sleeper) until `process_resume`, `thread_resume` or a kill; a killed process ends here too. SUSPENDED and STOPPED_AT_USER rise when the thread
+/// parks.
 /// No lock (OLF2): the marks are atomics of the process's cell and the thread's own flags, the thread's own `THREAD` is taken only when it owes a stop,
 /// and nothing is held across the sleep. A pass after a sleep starts again with the publication of the process. Returns with interrupts as they were,
 /// and with no switch point since the pass's publication.
@@ -1186,8 +1187,8 @@ pub(super) fn park_while_stopped() {
             || {
                 killed_now().is_some()
                 || (!stopped_now() && !suspended_now())
-                // (resumed and suspended again before this thread ran: it parks afresh, which raises SUSPENDED)
-                || (suspended_now() && stop_pending_own())
+                // (resumed and suspended again before this thread ran: it parks afresh, which raises the signals)
+                || park_pending_own()
             },
             || thread::Registered::Yes,
             u64::MAX,
@@ -1214,8 +1215,8 @@ fn publish_and_look() -> (Option<i32>, bool) {
     })
 }
 
-/// The calling thread, suspended, reached the return to user mode: it parks, and SUSPENDED rises in the thread's own hold if it was not up (`THREAD`
-/// before the object's lock, as `suspend_blocks`).
+/// The calling thread, suspended, reached the return to user mode: it parks, and SUSPENDED and STOPPED_AT_USER rise in the thread's own hold if they
+/// were not up (`THREAD` before the object's lock, as `suspend_blocks`).
 fn at_return_own() {
     let Some(p) = thread::own_part() else {
         return;
@@ -1223,11 +1224,10 @@ fn at_return_own() {
     irq::off(|| {
         let mut g = p.lock();
         let obj = g.obj;
-        let at = g.suspend_mut().map(|s| s.return_to_user());
-        if at == Some(kcore::suspend::AtReturn::Park { raise: true }) {
+        let at = g.suspend_mut().map(|s| (s.return_to_user(), s.words()));
+        if let Some((kcore::suspend::AtReturn::Park { raise: true }, words)) = at {
             if let Some(obj) = obj {
-                let _ =
-                    super::wake::with_irq_view(|v| ipc::hot::thread_set_suspended(v, obj, true));
+                let _ = super::wake::with_irq_view(|v| ipc::hot::thread_set_stop(v, obj, words));
             }
         }
     });
@@ -1244,34 +1244,49 @@ fn set_parked(on: bool) {
     with_own(|t| t.parked = on);
 }
 
-/// Is the calling thread suspended with SUSPENDED not up (a resume and a new suspend came before it ran: `ksys::thread_stop_pending` on its own part)?
-/// Not while it has an exception pending: it is then on its way to the park its fault ends in, and stops nowhere else.
-fn stop_pending_own() -> bool {
+/// Is the calling thread to stop at a wait's head and SUSPENDED not up (a resume and a new suspend came before it ran: `Suspend::head_pending`)? Only
+/// the anywhere count asks for that stop (SGN1), and none is owed while it has an exception pending: it is then on its way to the park its fault ends in,
+/// and stops nowhere else.
+fn head_pending_own() -> bool {
     thread::stop_owed_own()
-        && with_own(|t| t.suspend().is_some_and(|s| s.may_block() && !s.stopped())).unwrap_or(false)
+        && with_own(|t| t.suspend().is_some_and(|s| s.head_pending())).unwrap_or(false)
+}
+
+/// Does the calling thread, in the park at the return, owe a signal it has not raised (`Suspend::park_pending`)?
+fn park_pending_own() -> bool {
+    thread::stop_owed_own()
+        && with_own(|t| t.suspend().is_some_and(|s| s.park_pending())).unwrap_or(false)
 }
 
 /// A thread that has prepared to block and finds this true was suspended after its look at the flag in `suspend_blocks` and has not recorded its stop: it must not
 /// sleep, but cancel its preparation and go round (the head of its wait raises SUSPENDED). The suspender's wake is lost on a thread that has not prepared yet, so this
 /// look, made after the preparation, is what closes the window (TTB3: the lock-free suspend has no big lock to make its sample and the target's sleep one step).
+/// The `AT_USER` count is not looked at (SGN1): a thread with only that stop pending sleeps on.
 ///
 /// A killed thread owes no stop: `suspend_blocks` records none for it, and a wait that went round for one would never look at its condition, which is
 /// where it sees the kill.
 pub(crate) fn suspend_unrecorded() -> bool {
-    stop_pending_own() && killed_now().is_none()
+    head_pending_own() && killed_now().is_none()
 }
 
-/// Is the calling thread suspended (`thread_suspend`: its count is above 0)? Its own flag first: one load when nothing is, no lock.
+/// Is the calling thread to stay out of user mode (`thread_suspend`: a count is above 0; or an exception)? Its own flag first: one load when nothing is,
+/// no lock.
 pub(super) fn suspended_now() -> bool {
     thread::stop_owed_own()
         && with_own(|t| t.suspend().is_some_and(|s| s.active())).unwrap_or(false)
+}
+
+/// Is the calling thread to stop where it is, at a wait's head (`Suspend::may_block`: the anywhere count)?
+fn blocked_by_suspend_now() -> bool {
+    thread::stop_owed_own()
+        && with_own(|t| t.suspend().is_some_and(|s| s.may_block())).unwrap_or(false)
 }
 
 /// The entries of `suspend_blocks` that found the thread's `stop_owed` flag set (`debug_stat` 359): the suite's positive control that the raise path ran.
 pub(super) static SUSPEND_BLOCKS_FLAGGED: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
-/// The head of a blocking call's wait loop (`thread::wait_prepared`): a thread that was suspended **stops here** (OLF4: SUSPENDED rises, raised by the
+/// The head of a blocking call's wait loop (`thread::wait_prepared`): a thread that was suspended with no flag (the anywhere count) **stops here** (OLF4: SUSPENDED rises, raised by the
 /// thread itself) and sleeps until it is resumed or killed; its call then goes on, so every wait looks at its condition only after. **No object lock**
 /// (TTB3, re-review major 1: it is step 1 of every wait): it reads its own `stop_owed` flag; only when that is set it takes its own `THREAD` to record
 /// "stopped in its call" and, inside that same hold, raises SUSPENDED in one take of the object's lock through the interrupt view (`THREAD` before `OBJ`:
@@ -1295,9 +1310,10 @@ pub(crate) fn suspend_blocks() {
         thread::wait_unstopping(
             || {
                 killed_now().is_some()
-                    || !suspended_now()
+                    // (the anywhere count is 0: the stop in the call is over, whatever the `AT_USER` count)
+                    || !blocked_by_suspend_now()
                     // (resumed and suspended again before this thread ran: it stops afresh, which raises SUSPENDED)
-                    || stop_pending_own()
+                    || head_pending_own()
             },
             || thread::Registered::Yes,
             u64::MAX,
@@ -1314,8 +1330,8 @@ fn leave_held(p: &ksys::part::UserPart) {
         let obj = g.obj;
         if g.suspend_mut().is_some_and(|s| s.abandon_held()) {
             if let Some(obj) = obj {
-                let _ =
-                    super::wake::with_irq_view(|v| ipc::hot::thread_set_suspended(v, obj, false));
+                let words = g.suspend_mut().map(|s| s.words()).unwrap_or_default();
+                let _ = super::wake::with_irq_view(|v| ipc::hot::thread_set_stop(v, obj, words));
             }
         }
     });
@@ -1331,9 +1347,10 @@ fn stop_in_call(p: &ksys::part::UserPart) -> bool {
         match g.suspend_mut() {
             Some(s) => {
                 if s.blocks() {
+                    let words = s.words();
                     if let Some(obj) = obj {
                         let _ = super::wake::with_irq_view(|v| {
-                            ipc::hot::thread_set_suspended(v, obj, true)
+                            ipc::hot::thread_set_stop(v, obj, words)
                         });
                     }
                 }
