@@ -402,7 +402,8 @@ fn a_bind_that_cannot_be_made_leaves_the_handle_with_its_caller() {
     assert_eq!(fs.socket_count(), 2);
     // a metadata limit that takes the node but not its mode attribute: the bind takes the node out again, as a bind that never was
     let mut seen_attr_failure = false;
-    for max_meta in 0..400 {
+    // (the heap the tree holds counts: the node fits some limits that its mode attribute does not)
+    for max_meta in 0..8000 {
         let limits = Limits {
             max_meta,
             ..Limits::default()
@@ -416,7 +417,7 @@ fn a_bind_that_cannot_be_made_leaves_the_handle_with_its_caller() {
                 assert_eq!(e, Error::Quota);
                 assert_eq!(fs.lookup(ROOT, b"s"), Err(Error::NotFound));
                 assert_eq!(fs.node_count(), 1, "the failed bind left no node behind");
-                assert_eq!(fs.meta_used(), 0);
+                assert_eq!(fs.meta_counted(), 0);
                 assert_eq!(fs.socket_count(), 0);
                 assert_eq!(fs.take_dead_handle(), None, "the handle was never taken");
                 seen_attr_failure |= Fs::new(limits).unwrap().create_file(ROOT, b"s").is_ok();
@@ -905,7 +906,7 @@ fn names_and_nodes_are_charged_so_the_tree_cannot_outgrow_its_budget() {
         }
     }
     assert!(
-        made < 8192 && made > 5000,
+        made < 8192 && made > 1000,
         "the meta budget stops it early: {made}"
     );
     assert!(fs.meta_used() <= Limits::default().max_meta);
@@ -913,13 +914,17 @@ fn names_and_nodes_are_charged_so_the_tree_cannot_outgrow_its_budget() {
     let mut first = format!("{:05}", 0).into_bytes();
     first.resize(255, b'n');
     fs.unlink(ROOT, &first).unwrap();
-    let before = fs.meta_used();
+    let before = fs.meta_counted();
     let mut again = format!("{:05}", 99999).into_bytes();
     again.resize(255, b'n');
     assert!(fs.mkdir(ROOT, &again).is_ok());
-    assert_eq!(fs.meta_used(), before + 255 + 112);
-    // short names are cheap: the node limit is what stops them
-    let mut fs = Fs::new(Limits::default()).unwrap();
+    assert_eq!(fs.meta_counted(), before + 255 + 112);
+    // short names are cheap: the node limit is what stops them, where the heap they take (about 640 bytes each) is within the budget
+    let mut fs = Fs::new(Limits {
+        max_meta: 16 * 1024 * 1024,
+        ..Limits::default()
+    })
+    .unwrap();
     let mut n = 0;
     while fs.create_file(ROOT, format!("{n}").as_bytes()).is_ok() {
         n += 1;

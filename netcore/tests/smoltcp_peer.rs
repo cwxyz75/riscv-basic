@@ -4,6 +4,8 @@
 //!
 //! The peer sits at the far end of the link and speaks IP (smoltcp's `medium-ip`); the adapter at that end answers ARP for it
 //! and strips or adds the Ethernet header.
+mod common;
+use common::CoreExt;
 use netcore::*;
 use netsim::{Faults, Link};
 use netwire::{arp, eth, tcp};

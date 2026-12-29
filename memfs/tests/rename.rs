@@ -110,20 +110,26 @@ fn errors() {
 
 #[test]
 fn name_bytes_are_charged_to_the_quota() {
+    // (what the tree holds with `d` and `f`, as an unlimited one says, and a little more: a short name's growth fits, a long one's does not)
+    let max_meta = {
+        let mut probe = Fs::new(Limits::default()).unwrap();
+        let d = probe.mkdir(ROOT, b"d").unwrap();
+        probe.create_file(d, b"f").unwrap();
+        probe.meta_used() + 600
+    };
     let limits = Limits {
-        // two nodes of 112 bytes overhead, the names `d` and `f`, and room for `f` to grow by 9 bytes
-        max_meta: 112 * 2 + 2 + 9,
+        max_meta,
         ..Limits::default()
     };
     let mut fs = Fs::new(limits).unwrap();
-    let d = fs.mkdir(ROOT, b"d").unwrap(); // 1 + 112
-    let f = fs.create_file(d, b"f").unwrap(); // 1 + 112
-                                              // growing the name by 9 bytes still fits (the budget has exactly 9 bytes to spare) ...
+    let d = fs.mkdir(ROOT, b"d").unwrap();
+    let f = fs.create_file(d, b"f").unwrap();
+    // growing the name within its heap block costs nothing more ...
     fs.rename(d, b"f", d, b"123456789a").unwrap();
     assert_eq!(fs.lookup(d, b"123456789a"), Ok(f));
-    // ... one more byte does not
+    // ... a name of 250 bytes needs blocks the budget has not
     assert_eq!(
-        fs.rename(d, b"123456789a", d, b"123456789ab"),
+        fs.rename(d, b"123456789a", d, &[b'n'; 250]),
         Err(Error::Quota)
     );
     assert_eq!(
@@ -131,9 +137,7 @@ fn name_bytes_are_charged_to_the_quota() {
         Ok(f),
         "a refused rename changes nothing"
     );
-    // shrinking gives the bytes back
     fs.rename(d, b"123456789a", d, b"f").unwrap();
-    fs.rename(d, b"f", d, b"123456789a").unwrap();
 }
 
 /// T192: a node's name is kept with it (a query asks for it of every node), so a rename must change it, and an unlinked node has none.

@@ -41470,7 +41470,9 @@ fn memfsd_renames_under_memory_pressure_lose_nothing() -> Outcome {
     ensure!(refused > 0, "no rename was refused ({moved} were done)");
     ensure!(moved > 0, "no rename was done before the first refusal");
     // (and replacements, with a little room given back first: the target goes only if the rename is done)
-    for gone in files.split_off(files.len() - 20) {
+    // (the longest names go, and the replacements are among the next longest: what is given back is in blocks of the size a replacement asks for)
+    files.sort_by_key(|f| core::cmp::Reverse(f.len()));
+    for gone in files.drain(..20) {
         // (`unlink` takes one name, in the directory it is asked of)
         let r = match gone.strip_prefix(b"d/") {
             Some(name) => d.unlink(name),

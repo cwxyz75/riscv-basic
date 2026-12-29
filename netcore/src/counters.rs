@@ -7,18 +7,22 @@ macro_rules! counters {
         pub struct Counters { $(pub $name: u64,)* }
 
         impl Counters {
+            /// How many counters there are.
+            pub const COUNT: usize = [$(stringify!($name)),*].len();
+
             /// `(name id, name, value)` in a fixed order: the id is the position, stable across builds of one version.
-            pub fn pairs(&self) -> alloc::vec::Vec<(u16, &'static str, u64)> {
-                let mut v = alloc::vec::Vec::new();
+            pub fn pairs(&self) -> [(u16, &'static str, u64); Self::COUNT] {
                 let mut i = 0u16;
-                $( v.push((i, stringify!($name), self.$name)); i += 1; )*
-                let _ = i;
-                v
+                [$({
+                    let p = (i, stringify!($name), self.$name);
+                    i += 1;
+                    let _ = i;
+                    p
+                }),*]
             }
         }
     };
 }
-
 counters!(
     rx_frames,
     rx_runt,

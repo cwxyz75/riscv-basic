@@ -1918,7 +1918,10 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 Err(e) => return Err(e.into()),
             }
         };
-        let kind = self.backend.kind(target)?;
+        let kind = match self.backend.kind(target) {
+            Ok(k) => k,
+            Err(e) => return Err(self.undo(made, e)),
+        };
         let is_dir = kind == Kind::Dir;
         // a socket is reached with CONNSOCK (an open of one is refused: the node a create made is not this: it is a file)
         if kind == Kind::Socket && fl & NODE_ONLY == 0 {

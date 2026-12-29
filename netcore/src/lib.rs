@@ -1,28 +1,27 @@
 //! The network stack's pure core (NET-SPEC section 6): one interface with an address, an ARP cache and its pending
-//! queues, UDP and ICMP-echo endpoints, token-bucket rate limits, timers and counters. `no_std` (plus `alloc` for the
-//! bounded tables), no `unsafe`, **no clock** (time is an opaque monotonic nanosecond [`Instant`] the caller passes in),
+//! queues, UDP and ICMP-echo endpoints, token-bucket rate limits, timers and counters. `no_std`, `falloc` for every table
+//! (FA12: every allocation is a `try_*` call that may refuse; an operation that touches several indexes reserves in all of
+//! them before it changes any) and a slab of frames ([`slab`]), no `unsafe`, **no clock** (time is an opaque monotonic nanosecond [`Instant`] the caller passes in),
 //! no blocking, and every packet is validated before it is used: nothing here allocates in proportion to a value a
 //! packet claims (a frame is copied only up to the bytes actually present, at most one MTU).
 //!
-//! The adapter (`netd`) feeds frames to [`Core::ingress`], applies the returned [`Event`]s, calls [`Core::egress`] to
+//! The adapter (`netd`) feeds frames to [`Core::ingress_with`], applies the [`Event`]s as its [`EventSink`] is told them, calls [`Core::egress_with`] to
 //! push built frames into free transmit slots through the [`Device`] trait, and sleeps until [`Core::next_deadline`].
 #![no_std]
 #![forbid(unsafe_code)]
 
-extern crate alloc;
-
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
-use alloc::string::String;
-use alloc::vec;
-use alloc::vec::Vec;
 use core::mem::size_of;
+use falloc::{FMap, FSet, NoMemory, Reserved};
 use netwire::{arp, dhcp, eth, icmp, ipv4, udp, Ip, Mac, WireError, BROADCAST_IP, BROADCAST_MAC};
-use room::{tree_room, trees_room};
+use slab::{Queue, Slab, ETH, L4, NONE};
 
 pub mod counters;
-mod room;
+#[cfg(any(test, feature = "oracle"))]
+mod oracle;
+mod slab;
 pub mod tcp;
 pub use counters::Counters;
+pub use slab::FRAME_SLOT_BYTES;
 pub use tcp::*;
 
 /// A monotonic time in nanoseconds (opaque to the core).
@@ -40,13 +39,9 @@ pub const ECHO_MAX: usize = MTU - 20 - 8;
 /// The neighbour table's size, resolved and resolving entries together (Linux's `gc_thresh3`, which counts the incomplete ones too; NLIM4).
 pub const NEIGH_MAX: usize = 1024;
 pub const ARP_ENTRY_LIFE: Instant = 60 * SEC;
-/// What an unresolved neighbour may hold of queued packets, in bytes (Linux's `unres_qlen_bytes`, 212,992): past it the oldest is dropped.
+/// What an unresolved neighbour may hold of queued packets, in bytes of their slots (Linux's `unres_qlen_bytes`, 212,992, counts a packet's
+/// `truesize` too): past it the oldest is dropped.
 pub const UNRES_QLEN_BYTES: usize = 212_992;
-/// What a queued packet costs beyond its length: its record and its two rows (the neighbour's queue and the endpoint index), rounded up to 64.
-pub const PENDING_OVERHEAD: usize = (core::mem::size_of::<Pending>()
-    + tcp::btree_slot_bytes(core::mem::size_of::<u64>() + core::mem::size_of::<Pending>())
-    + tcp::btree_slot_bytes(core::mem::size_of::<(EpId, u64)>() + core::mem::size_of::<Ip>()))
-.next_multiple_of(64);
 pub const ARP_RETRY: [Instant; 3] = [SEC, SEC, SEC];
 pub const ECHO_REPLIES_PER_SEC: u32 = 100;
 /// Port unreachables sent as frames in a second, to all peers together (Linux's `icmp_msgs_per_sec`).
@@ -61,6 +56,10 @@ pub const PEER_LIMITS_MAX: usize = 1024;
 pub const EPHEMERAL: (u16, u16) = (49152, 65535);
 /// Frames waiting for transmit slots (Linux's `txqueuelen`, 1000; beyond this, new ones are dropped and counted).
 pub const TX_QUEUE_MAX: usize = 1000;
+
+/// The most slots netd's slab has ([`Core::reserve_frames`]): as many as a full transmit queue, both loopback queues and as much again waiting for
+/// neighbours.
+pub const FRAME_SLOTS_MAX: usize = 4 * TX_QUEUE_MAX;
 
 /// Status codes shared with `proto::net` (NET-SPEC 7.1).
 pub mod status {
@@ -103,6 +102,16 @@ impl Config {
     }
 }
 
+/// The least key of a set (a copy, so that the set is free to change).
+fn first<K: Ord + Copy>(set: &FSet<K>) -> Option<K> {
+    set.iter().next().copied()
+}
+
+/// The least key of a map.
+fn first_key<K: Ord + Copy, V>(map: &FMap<K, V>) -> Option<K> {
+    map.first_key_value().map(|(&k, _)| k)
+}
+
 /// Where to put frames: the transmit side of the driver rings.
 pub trait Device {
     /// Hand a complete Ethernet frame (at most 1514 bytes) to the device. False: no free slot, try again later.
@@ -112,20 +121,22 @@ pub trait Device {
 /// An endpoint handle: stable until closed, never reused while live.
 pub type EpId = u32;
 
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Event {
+/// What the stack tells its owner as it happens. A payload is a slice of the frame being processed: the owner encodes it straight into what it
+/// sends on, and nothing of it is kept.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Event<'a> {
     Deliver {
         ep: EpId,
         src: Ip,
         src_port: u16,
-        payload: Vec<u8>,
+        payload: &'a [u8],
     },
     EchoReply {
         ep: EpId,
         src: Ip,
         seq: u16,
         ttl: u8,
-        payload: Vec<u8>,
+        payload: &'a [u8],
     },
     /// A port unreachable came back for the **connected** UDP endpoint `ep`: its pending error is `ConnRefused` (take it with [`Core::take_udp_error`]).
     /// One event for each, also when the error is already pending, so a watcher bound to the endpoint's bit sees every arrival.
@@ -139,13 +150,23 @@ pub enum Event {
     },
 }
 
+/// Where events go: the owner is told each as it happens, so the core keeps no list of them.
+pub trait EventSink {
+    fn event(&mut self, e: Event<'_>);
+}
+
+/// What the core's passes ask of their owner: its [`Admission`] of passive connections and its [`EventSink`].
+pub trait Owner: Admission + EventSink {}
+
+impl<T: Admission + EventSink> Owner for T {}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SendError {
     Refused,
     TooBig,
     NoRoute,
     NotConfigured,
-    /// The neighbour table is full of neighbours being resolved (ENOBUFS).
+    /// The neighbour table is full of neighbours being resolved, or there is no free frame slot (ENOBUFS).
     NoBuffers,
     /// The heap has no room for what the send would queue (ENOMEM).
     NoMemory,
@@ -169,6 +190,8 @@ impl SendError {
 pub enum BindError {
     AddrInUse,
     NoPorts,
+    /// The heap has no room for the endpoint's rows: nothing was made.
+    NoMemory,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -185,6 +208,8 @@ struct Endpoint {
     remote: Option<(Ip, u16)>,
     /// A port unreachable came back from the peer and `Query` has not taken it.
     refused: bool,
+    /// The newest of its packets that wait for a neighbour (a list threaded through the slots), or `NONE`.
+    pending: u32,
 }
 
 /// What the stack knows of a UDP endpoint, for `Query` (NET-SPEC 7.2).
@@ -206,8 +231,8 @@ struct PeerLimit {
 
 /// What a UDP or echo endpoint costs the heap: its record, and its row in the port (or identifier) index. The owner adds its own state.
 pub const fn endpoint_record_bytes() -> usize {
-    tcp::btree_slot_bytes(size_of::<EpId>() + size_of::<Endpoint>())
-        + tcp::btree_slot_bytes(size_of::<u16>() + size_of::<EpId>())
+    svc::fmap_entry_bytes(size_of::<(EpId, Endpoint)>())
+        + svc::fmap_entry_bytes(size_of::<(u16, EpId)>())
 }
 
 struct ArpEntry {
@@ -215,24 +240,11 @@ struct ArpEntry {
     expires: Instant,
 }
 
-struct Pending {
-    packet: Vec<u8>,
-    cookie: Option<(EpId, u32)>,
-}
-
-/// A neighbour being resolved: its requests so far, when the next is due, and the packets waiting for it, numbered by a counter that only
-/// grows (the oldest is the first), with their lengths summed in `bytes`.
+/// A neighbour being resolved: its requests so far, when the next is due, and the packets waiting for it, oldest first.
 struct Resolving {
     requests: u8,
     next: Instant,
-    queue: BTreeMap<u64, Pending>,
-    bytes: usize,
-}
-
-/// What a frame held in a queue of the core counts against the frame budget: a frame of the transmit queue or a loopback queue is its
-/// length; a packet waiting for a neighbour is its length and [`PENDING_OVERHEAD`].
-const fn pending_cost(packet_len: usize) -> usize {
-    packet_len + PENDING_OVERHEAD
+    queue: Queue,
 }
 
 struct Bucket {
@@ -270,35 +282,34 @@ pub struct Core {
     link: bool,
     /// The resolved neighbours, and the same ordered by when they expire (the front is the next to go: an expired one is popped when the
     /// table is looked at, a full table gives up the soonest).
-    arp: BTreeMap<Ip, ArpEntry>,
-    arp_expiry: BTreeSet<(Instant, Ip)>,
+    arp: FMap<Ip, ArpEntry>,
+    arp_expiry: FSet<(Instant, Ip)>,
     /// The neighbours being resolved, and their next request times ordered.
-    resolving: BTreeMap<Ip, Resolving>,
-    resolve_timers: BTreeSet<(Instant, Ip)>,
-    /// Each queued packet that carries a cookie (a UDP or echo send), by its endpoint and number, with its neighbour: a close reads only these.
-    pending_by_ep: BTreeMap<(EpId, u64), Ip>,
-    next_seq: u64,
-    /// Bytes of every frame the core holds (transmit queue, queued packets with their overhead, both loopback queues), and the packets
-    /// waiting for a neighbour: running counts, adjusted at every enqueue and dequeue (never a sum).
-    frame_bytes: usize,
+    resolving: FMap<Ip, Resolving>,
+    resolve_timers: FSet<(Instant, Ip)>,
+    /// The packets waiting for a neighbour: a running count, adjusted at every enqueue and dequeue (never a sum).
     pending_frames: usize,
-    frame_budget: usize,
     neigh_visits: u64,
-    endpoints: BTreeMap<EpId, Endpoint>,
+    /// Every frame held: the transmit queue, the packets waiting for a neighbour and both loopback queues.
+    slab: Slab,
+    /// The frames built in a slot (each is one copy of its payload in): a test's count.
+    #[cfg(any(test, feature = "oracle"))]
+    built: u64,
+    endpoints: FMap<EpId, Endpoint>,
     /// The UDP endpoint of a port, and the echo endpoint of an ICMP identifier: a datagram finds its endpoint in one look (T332).
-    udp_ports: BTreeMap<u16, EpId>,
-    idents: BTreeMap<u16, EpId>,
+    udp_ports: FMap<u16, EpId>,
+    idents: FMap<u16, EpId>,
     next_ep: EpId,
     next_port: u16,
     next_ident: u16,
     ip_id: u16,
-    outq: VecDeque<Vec<u8>>,
+    outq: Queue,
     echo_bucket: Bucket,
     /// All the port unreachables sent as frames, whoever the peer.
     unreach_bucket: Bucket,
     /// The port-unreachable allowance of each peer, and the same by when each was last used (the front is the one to forget).
-    peer_limits: BTreeMap<Ip, PeerLimit>,
-    peer_order: BTreeSet<(Instant, Ip)>,
+    peer_limits: FMap<Ip, PeerLimit>,
+    peer_order: FSet<(Instant, Ip)>,
     /// Looks at the endpoint index (one for each datagram received), for the test that the cost does not grow with the endpoints.
     counters: Counters,
     tcp: tcp::Tcp,
@@ -310,28 +321,27 @@ impl Core {
             mac,
             cfg: None,
             link: false,
-            arp: BTreeMap::new(),
-            arp_expiry: BTreeSet::new(),
-            resolving: BTreeMap::new(),
-            resolve_timers: BTreeSet::new(),
-            pending_by_ep: BTreeMap::new(),
-            next_seq: 0,
-            frame_bytes: 0,
+            arp: FMap::new(),
+            arp_expiry: FSet::new(),
+            resolving: FMap::new(),
+            resolve_timers: FSet::new(),
             pending_frames: 0,
-            frame_budget: usize::MAX,
             neigh_visits: 0,
-            endpoints: BTreeMap::new(),
-            udp_ports: BTreeMap::new(),
-            idents: BTreeMap::new(),
+            slab: Slab::new(),
+            #[cfg(any(test, feature = "oracle"))]
+            built: 0,
+            endpoints: FMap::new(),
+            udp_ports: FMap::new(),
+            idents: FMap::new(),
             next_ep: 1,
             next_port: EPHEMERAL.0,
             next_ident: 1,
             ip_id: 1,
-            outq: VecDeque::new(),
+            outq: Queue::new(),
             echo_bucket: Bucket::new(ECHO_REPLIES_PER_SEC),
             unreach_bucket: Bucket::new(UNREACHABLES_PER_SEC),
-            peer_limits: BTreeMap::new(),
-            peer_order: BTreeSet::new(),
+            peer_limits: FMap::new(),
+            peer_order: FSet::new(),
             counters: Counters::default(),
             tcp: tcp::Tcp::new(),
         }
@@ -371,105 +381,47 @@ impl Core {
     pub fn tx_queue_len(&self) -> usize {
         self.outq.len()
     }
-    /// The bytes of every frame the core holds (the transmit queue, the packets waiting for a neighbour with their overhead, and the
-    /// loopback queues): a running count, `O(1)`.
-    pub fn frame_bytes(&self) -> usize {
-        self.frame_bytes
+    /// The frames the core holds (the transmit queue, the packets waiting for a neighbour and the loopback queues): a running count, `O(1)`.
+    pub fn frames_held(&self) -> usize {
+        self.slab.used()
     }
-    /// Bound the bytes of frames the core holds; past it a new frame is dropped and counted (`frame_budget_drops`). The default is no bound.
+    /// Bound the frames the core holds to what `bytes` pays for, a slot each ([`FRAME_SLOT_BYTES`]); past it a new frame is dropped and counted
+    /// (`frame_budget_drops`). The slots are made as they are first needed; the default is no bound.
     pub fn set_frame_budget(&mut self, bytes: usize) {
-        self.frame_budget = bytes;
+        self.slab.limit(bytes / FRAME_SLOT_BYTES);
+    }
+    /// Make the frame slab now: as many slots as `bytes` pays for, at most [`FRAME_SLOTS_MAX`], so that no frame ever allocates. Returns what they
+    /// cost the heap (what the owner charges; never more than `bytes`; 0: no slot, a stack that can send nothing).
+    pub fn reserve_frames(&mut self, bytes: usize) -> Result<usize, NoMemory> {
+        let (slots, cost) = slab::plan(bytes, FRAME_SLOTS_MAX);
+        self.slab.reserve(slots)?;
+        Ok(cost)
+    }
+    /// The frames built so far (a test's count: a frame is built once, in its slot, and moved between queues without a copy).
+    #[cfg(any(test, feature = "oracle"))]
+    #[doc(hidden)]
+    pub fn frames_built(&self) -> u64 {
+        self.built
+    }
+    fn note_built(&mut self) {
+        #[cfg(any(test, feature = "oracle"))]
+        {
+            self.built += 1;
+        }
     }
     /// Neighbour rows and queued packets read so far by the neighbour table (a test's step count, as `tcp_visits` is).
     pub fn neigh_visits(&self) -> u64 {
         self.neigh_visits
     }
     /// The ARP table as `(ip, mac, age_ms)` for `GetArp`, in address order (a neighbour that has expired is not listed).
-    pub fn arp_table(&self, now: Instant) -> Vec<(Ip, Mac, u32)> {
+    pub fn arp_table(&self, now: Instant) -> impl Iterator<Item = (Ip, Mac, u32)> + '_ {
         self.arp
             .iter()
-            .filter(|(_, e)| e.expires > now)
-            .map(|(&ip, e)| {
+            .filter(move |(_, e)| e.expires > now)
+            .map(move |(&ip, e)| {
                 let age = ARP_ENTRY_LIFE.saturating_sub(e.expires.saturating_sub(now)) / MS;
                 (ip, e.mac, age.min(u64::from(u32::MAX)) as u32)
             })
-            .collect()
-    }
-
-    /// Is there room for a frame of `bytes` more under the frame budget?
-    pub(crate) fn frame_room(&self, bytes: usize) -> bool {
-        self.frame_bytes.saturating_add(bytes) <= self.frame_budget
-    }
-
-    /// Both running counts against a scan of every queue, and the indices of the neighbour table against what they index (a test's oracle,
-    /// as `tcp_check_indices` is; never called by the stack).
-    #[doc(hidden)]
-    pub fn check_frame_bytes(&self) -> Result<(), String> {
-        use alloc::format;
-        let mut bytes = self.outq.iter().map(Vec::len).sum::<usize>();
-        let mut frames = 0usize;
-        let mut rows = 0usize;
-        for (ip, r) in &self.resolving {
-            let mut sum = 0;
-            for (seq, p) in &r.queue {
-                sum += p.packet.len();
-                frames += 1;
-                bytes += pending_cost(p.packet.len());
-                if let Some((ep, _)) = p.cookie {
-                    rows += 1;
-                    if self.pending_by_ep.get(&(ep, *seq)) != Some(ip) {
-                        return Err(format!("packet {seq} of {ip:?} has no row of its endpoint"));
-                    }
-                }
-            }
-            if sum != r.bytes {
-                return Err(format!(
-                    "neighbour {ip:?} says {} bytes, holds {sum}",
-                    r.bytes
-                ));
-            }
-            if r.queue.is_empty() {
-                return Err(format!("neighbour {ip:?} is resolving with nothing queued"));
-            }
-            if !self.resolve_timers.contains(&(r.next, *ip)) {
-                return Err(format!("neighbour {ip:?} has no timer row"));
-            }
-        }
-        if rows != self.pending_by_ep.len() {
-            return Err(format!(
-                "{} endpoint rows for {rows} packets with a cookie",
-                self.pending_by_ep.len()
-            ));
-        }
-        if self.resolve_timers.len() != self.resolving.len() {
-            return Err(format!(
-                "{} timer rows for {} neighbours",
-                self.resolve_timers.len(),
-                self.resolving.len()
-            ));
-        }
-        if self.arp_expiry.len() != self.arp.len()
-            || self
-                .arp
-                .iter()
-                .any(|(ip, e)| !self.arp_expiry.contains(&(e.expires, *ip)))
-        {
-            return Err(String::from("the expiry order and the table disagree"));
-        }
-        bytes += self.tcp_loopback_bytes();
-        if frames != self.pending_frames {
-            return Err(format!(
-                "pending_frames says {}, the queues hold {frames}",
-                self.pending_frames
-            ));
-        }
-        if bytes != self.frame_bytes {
-            return Err(format!(
-                "frame_bytes says {}, the queues hold {bytes}",
-                self.frame_bytes
-            ));
-        }
-        Ok(())
     }
 
     // ---- configuration and link ----
@@ -498,31 +450,36 @@ impl Core {
         self.drop_resolving();
     }
 
-    /// Forget every neighbour being resolved and what waits for it.
+    /// Forget every neighbour being resolved and what waits for it. Allocates nothing.
     fn drop_resolving(&mut self) {
-        let held: usize = self
-            .resolving
-            .values()
-            .flat_map(|r| r.queue.values())
-            .map(|p| pending_cost(p.packet.len()))
-            .sum();
-        self.frame_bytes -= held;
-        self.pending_frames = 0;
-        self.resolving.clear();
+        while let Some(ip) = first_key(&self.resolving) {
+            let Some(mut r) = self.resolving.remove(&ip) else {
+                break;
+            };
+            while let Some(i) = self.slab.pop_front(&mut r.queue) {
+                self.account_pending_gone(i);
+                self.slab.release(i);
+            }
+        }
         self.resolve_timers.clear();
-        self.pending_by_ep.clear();
     }
 
-    /// The link went up or down. Down: everything queued is dropped. Returns a `LinkDown`/`LinkUp` notice for every
+    /// Drop every frame of the transmit queue.
+    fn drop_outq(&mut self) {
+        while let Some(i) = self.slab.pop_front(&mut self.outq) {
+            self.slab.release(i);
+        }
+    }
+
+    /// The link went up or down. Down: everything queued is dropped. Says a `LinkDown`/`LinkUp` notice for every
     /// endpoint.
-    pub fn link(&mut self, up: bool) -> Vec<Event> {
+    pub fn link_with(&mut self, up: bool, sink: &mut dyn EventSink) {
         if self.link == up {
-            return Vec::new();
+            return;
         }
         self.link = up;
         if !up {
-            self.frame_bytes -= self.outq.iter().map(Vec::len).sum::<usize>();
-            self.outq.clear();
+            self.drop_outq();
             self.drop_resolving();
         }
         let code = if up {
@@ -530,15 +487,14 @@ impl Core {
         } else {
             notice::LINK_DOWN
         };
-        self.endpoints
-            .keys()
-            .map(|&ep| Event::Notice {
+        for &ep in self.endpoints.keys() {
+            sink.event(Event::Notice {
                 ep,
                 code,
                 cookie: 0,
                 detail: 0,
-            })
-            .collect()
+            });
+        }
     }
 
     // ---- endpoints ----
@@ -556,6 +512,9 @@ impl Core {
         addr: Option<Ip>,
         privileged: bool,
     ) -> Result<(EpId, u16), BindError> {
+        // (room for both rows before anything is chosen or made)
+        self.reserve_endpoint(false)
+            .map_err(|_| BindError::NoMemory)?;
         let port = if port == 0 {
             let span = u32::from(EPHEMERAL.1 - EPHEMERAL.0) + 1;
             let mut found = None;
@@ -575,17 +534,34 @@ impl Core {
             port
         };
         let id = self.fresh_id();
-        self.endpoints.insert(
-            id,
-            Endpoint {
-                kind: Kind::Udp { port, addr },
-                privileged,
-                remote: None,
-                refused: false,
-            },
-        );
-        self.udp_ports.insert(port, id);
+        self.insert_endpoint(id, Kind::Udp { port, addr }, privileged);
+        self.udp_ports.insert_reserved(port, id).reserved();
         Ok((id, port))
+    }
+
+    /// Room for one more endpoint in the table and in the index it goes under.
+    fn reserve_endpoint(&mut self, echo: bool) -> Result<(), NoMemory> {
+        self.endpoints.reserve(1)?;
+        if echo {
+            self.idents.reserve(1)
+        } else {
+            self.udp_ports.reserve(1)
+        }
+    }
+
+    fn insert_endpoint(&mut self, id: EpId, kind: Kind, privileged: bool) {
+        self.endpoints
+            .insert_reserved(
+                id,
+                Endpoint {
+                    kind,
+                    privileged,
+                    remote: None,
+                    refused: false,
+                    pending: NONE,
+                },
+            )
+            .reserved();
     }
 
     /// Connect a UDP endpoint to one remote address and port, or (`None`) disconnect it (NET-SPEC 6.6). From then on only that peer's datagrams are
@@ -646,26 +622,39 @@ impl Core {
             Some(stamp) => {
                 self.peer_order.remove(&(stamp, peer));
             }
-            None if self.peer_limits.len() >= PEER_LIMITS_MAX => {
-                if let Some(&(stamp, oldest)) = self.peer_order.iter().next() {
-                    self.peer_order.remove(&(stamp, oldest));
-                    self.peer_limits.remove(&oldest);
+            None => {
+                // (a peer that cannot be remembered is told nothing: a limit that forgets is no limit; asked before one is forgotten)
+                if self.peer_limits.reserve(1).is_err()
+                    || self.peer_order.fit_for(self.peer_limits.len() + 1).is_err()
+                {
+                    return false;
+                }
+                if self.peer_limits.len() >= PEER_LIMITS_MAX {
+                    if let Some((stamp, oldest)) = first(&self.peer_order) {
+                        self.peer_order.remove(&(stamp, oldest));
+                        self.peer_limits.remove(&oldest);
+                    }
                 }
             }
-            None => {}
         }
         let allowed = tokens >= SEC;
         if allowed {
             tokens -= SEC;
         }
-        self.peer_limits
-            .insert(peer, PeerLimit { tokens, stamp: now });
-        self.peer_order.insert((now, peer));
+        let limit = PeerLimit { tokens, stamp: now };
+        match self.peer_limits.get_mut(&peer) {
+            Some(l) => *l = limit,
+            None => self.peer_limits.insert_reserved(peer, limit).reserved(),
+        }
+        // (the row taken out above, or the room fitted for a new peer)
+        self.peer_order.insert_reserved((now, peer)).reserved();
         allowed
     }
 
     /// An ICMP echo endpoint. Returns its id and the ICMP identifier the core chose (unique among live endpoints).
     pub fn open_echo(&mut self, privileged: bool) -> Result<(EpId, u16), BindError> {
+        self.reserve_endpoint(true)
+            .map_err(|_| BindError::NoMemory)?;
         let mut ident = None;
         for _ in 0..=u16::MAX {
             let c = self.next_ident;
@@ -677,16 +666,8 @@ impl Core {
         }
         let ident = ident.ok_or(BindError::NoPorts)?;
         let id = self.fresh_id();
-        self.endpoints.insert(
-            id,
-            Endpoint {
-                kind: Kind::Echo { ident },
-                privileged,
-                remote: None,
-                refused: false,
-            },
-        );
-        self.idents.insert(ident, id);
+        self.insert_endpoint(id, Kind::Echo { ident }, privileged);
+        self.idents.insert_reserved(ident, id).reserved();
         Ok((id, ident))
     }
 
@@ -700,50 +681,66 @@ impl Core {
         }
     }
 
-    /// Close an endpoint: the port or identifier is free at once and any send still waiting for ARP is forgotten.
+    /// Close an endpoint: the port or identifier is free at once and any send still waiting for ARP is forgotten. Allocates nothing.
     pub fn close(&mut self, ep: EpId) {
-        match self.endpoints.remove(&ep).map(|e| e.kind) {
-            Some(Kind::Udp { port, .. }) => {
+        let Some(e) = self.endpoints.remove(&ep) else {
+            return;
+        };
+        match e.kind {
+            Kind::Udp { port, .. } => {
                 self.udp_ports.remove(&port);
             }
-            Some(Kind::Echo { ident }) => {
+            Kind::Echo { ident } => {
                 self.idents.remove(&ident);
             }
-            None => {}
         }
-        // only the closing endpoint's own packets are read: its rows in the index, and each packet in its neighbour's queue
-        while let Some((&(_, seq), &ip)) = self.pending_by_ep.range((ep, 0)..=(ep, u64::MAX)).next()
-        {
-            self.neigh_visits += 1;
-            if self.remove_pending(ip, seq).is_none() {
-                self.pending_by_ep.remove(&(ep, seq)); // (cannot happen: the row never outlives its packet)
-            }
+        // only the closing endpoint's own packets are read: its list, and each packet out of its neighbour's queue
+        let mut i = e.pending;
+        while i != NONE {
+            let (next, ip) = (self.slab.get(i).own_next, self.slab.get(i).hop);
+            // (the list goes with the endpoint: the packet names no owner any more)
+            self.slab.get_mut(i).owner = None;
+            self.remove_pending(ip, i, true);
+            i = next;
         }
     }
 
-    /// Take packet `seq` out of the queue of the neighbour `ip`, with its row, its bytes and its place in the counts. A neighbour left with
-    /// nothing queued is forgotten.
-    fn remove_pending(&mut self, ip: Ip, seq: u64) -> Option<Pending> {
+    /// Take slot `i` out of the queue of the neighbour `ip`, with its place in the counts, and free it. With `forget`, a neighbour
+    /// left with nothing queued is forgotten.
+    fn remove_pending(&mut self, ip: Ip, i: u32, forget: bool) {
         self.neigh_visits += 1;
-        let r = self.resolving.get_mut(&ip)?;
-        let p = r.queue.remove(&seq)?;
-        r.bytes -= p.packet.len();
+        let Some(r) = self.resolving.get_mut(&ip) else {
+            return;
+        };
+        self.slab.unlink(&mut r.queue, i);
         let (empty, next) = (r.queue.is_empty(), r.next);
-        self.account_pending_gone(seq, &p);
-        if empty {
+        self.account_pending_gone(i);
+        self.slab.release(i);
+        if forget && empty {
             self.resolving.remove(&ip);
             self.resolve_timers.remove(&(next, ip));
         }
-        Some(p)
     }
 
-    /// The counts and the endpoint row of a packet that has left its queue.
-    fn account_pending_gone(&mut self, seq: u64, p: &Pending) {
-        if let Some((ep, _)) = p.cookie {
-            self.pending_by_ep.remove(&(ep, seq));
-        }
+    /// The counts and the endpoint's list, for a slot that has left its neighbour's queue.
+    fn account_pending_gone(&mut self, i: u32) {
         self.pending_frames -= 1;
-        self.frame_bytes -= pending_cost(p.packet.len());
+        let (owner, prev, next) = {
+            let s = self.slab.get(i);
+            (s.owner, s.own_prev, s.own_next)
+        };
+        let Some((ep, _)) = owner else { return };
+        match prev {
+            NONE => {
+                if let Some(e) = self.endpoints.get_mut(&ep) {
+                    e.pending = next;
+                }
+            }
+            p => self.slab.get_mut(p).own_next = next,
+        }
+        if next != NONE {
+            self.slab.get_mut(next).own_prev = prev;
+        }
     }
 
     fn endpoint(&self, ep: EpId) -> Option<&Endpoint> {
@@ -793,11 +790,46 @@ impl Core {
             None if privileged && dst == BROADCAST_IP => [0; 4],
             None => return Err(SendError::NotConfigured),
         };
-        let mut d = vec![0u8; udp::HEADER + payload.len()];
-        let n =
-            udp::write(&mut d, src, dst, port, dst_port, payload).map_err(|_| SendError::TooBig)?;
-        d.truncate(n);
-        self.send_ip(ep, cookie, src, dst, ipv4::PROTO_UDP, d, broadcast, now)
+        // a datagram to ourselves (our own address or 127.x) is delivered on the next poll and never reaches the device
+        let to_self = !broadcast && (dst[0] == 127 || self.cfg.is_some_and(|c| c.addr == dst));
+        let len = udp::HEADER + payload.len();
+        let write = |b: &mut [u8]| {
+            // (the buffer is the datagram's length and the payload fits it: it cannot fail)
+            let _ = udp::write(b, src, dst, port, dst_port, payload);
+        };
+        if to_self {
+            return self.loop_udp(src, dst, len, write);
+        }
+        self.send_ip(
+            (ep, cookie),
+            src,
+            dst,
+            ipv4::PROTO_UDP,
+            len,
+            write,
+            broadcast,
+            now,
+        )
+    }
+
+    /// Queue a datagram to ourselves on the UDP loopback queue, built in its slot.
+    fn loop_udp(
+        &mut self,
+        src: Ip,
+        dst: Ip,
+        len: usize,
+        write: impl FnOnce(&mut [u8]),
+    ) -> Result<(), SendError> {
+        if self.tcp.udp_loop.len() >= tcp::LOOPBACK_QUEUE {
+            self.counters.tcp_loopback_dropped += 1;
+            return Ok(());
+        }
+        let Some(i) = self.packet_slot(src, dst, ipv4::PROTO_UDP, len, write) else {
+            self.counters.frame_budget_drops += 1;
+            return Err(SendError::NoBuffers);
+        };
+        self.slab.push_back(&mut self.tcp.udp_loop, i);
+        Ok(())
     }
 
     /// Send an ICMP echo request from an echo endpoint (the identifier is the endpoint's).
@@ -818,44 +850,39 @@ impl Core {
             return Err(SendError::TooBig);
         }
         let src = self.cfg.ok_or(SendError::NotConfigured)?.addr;
-        let mut m = vec![0u8; icmp::HEADER + payload.len()];
-        let n =
-            icmp::write_echo(&mut m, false, ident, seq, payload).map_err(|_| SendError::TooBig)?;
-        m.truncate(n);
-        self.send_ip(ep, cookie, src, dst, ipv4::PROTO_ICMP, m, false, now)
+        self.send_ip(
+            (ep, cookie),
+            src,
+            dst,
+            ipv4::PROTO_ICMP,
+            icmp::HEADER + payload.len(),
+            |b| {
+                let _ = icmp::write_echo(b, false, ident, seq, payload);
+            },
+            false,
+            now,
+        )
     }
 
+    /// Send a transport message of `len` bytes, which `write` writes, to `dst`: broadcast, or to the next hop.
     #[allow(clippy::too_many_arguments)]
     fn send_ip(
         &mut self,
-        ep: EpId,
-        cookie: u32,
+        cookie: (EpId, u32),
         src: Ip,
         dst: Ip,
         proto: u8,
-        payload: Vec<u8>,
+        len: usize,
+        write: impl FnOnce(&mut [u8]),
         broadcast: bool,
         now: Instant,
     ) -> Result<(), SendError> {
-        // a datagram to ourselves (our own address or 127.x) is delivered on the next poll and never reaches the device
-        if proto == ipv4::PROTO_UDP
-            && !broadcast
-            && (dst[0] == 127 || self.cfg.is_some_and(|c| c.addr == dst))
-        {
-            if self.tcp.udp_loop.len() >= tcp::LOOPBACK_QUEUE {
-                self.counters.tcp_loopback_dropped += 1;
-            } else if !self.frame_room(payload.len()) {
-                self.counters.frame_budget_drops += 1;
-            } else {
-                self.frame_bytes += payload.len();
-                self.tcp.udp_loop.push_back((src, dst, payload));
-            }
-            return Ok(());
-        }
-        let packet = self.ip_packet(src, dst, proto, 64, &payload);
         if broadcast {
-            self.queue_frame(BROADCAST_MAC, eth::ETHERTYPE_IPV4, &packet);
-            return Ok(());
+            return if self.queue_ip(BROADCAST_MAC, src, dst, proto, len, write) {
+                Ok(())
+            } else {
+                Err(SendError::NoBuffers)
+            };
         }
         let cfg = self.cfg.ok_or(SendError::NotConfigured)?;
         let next_hop = if cfg.on_link(dst) {
@@ -865,70 +892,111 @@ impl Core {
         } else {
             return Err(SendError::NoRoute);
         };
-        self.route(next_hop, packet, Some((ep, cookie)), now)
+        self.route(next_hop, src, dst, proto, len, write, Some(cookie), now)
     }
 
-    fn ip_packet(&mut self, src: Ip, dst: Ip, proto: u8, ttl: u8, payload: &[u8]) -> Vec<u8> {
+    /// A slot holding an IPv4 packet of `len` transport bytes, built in place: the header, and what `write` puts after it. The Ethernet header
+    /// is written when the frame goes to a queue for the wire. `None`: no free slot.
+    fn packet_slot(
+        &mut self,
+        src: Ip,
+        dst: Ip,
+        proto: u8,
+        len: usize,
+        write: impl FnOnce(&mut [u8]),
+    ) -> Option<u32> {
+        let i = self.slab.alloc(L4 + len)?;
         let id = self.ip_id;
         self.ip_id = self.ip_id.wrapping_add(1);
         let h = ipv4::Header {
             tos: 0,
             id,
             flags_frag: ipv4::FLAG_DF,
-            ttl,
+            ttl: 64,
             proto,
             src,
             dst,
         };
-        let mut p = vec![0u8; ipv4::HEADER + payload.len()];
-        if ipv4::write_header(&mut p, &h, payload.len()).is_ok() {
-            p[ipv4::HEADER..].copy_from_slice(payload);
-        }
-        p
+        let data = &mut self.slab.get_mut(i).data;
+        let _ = ipv4::write_header(&mut data[ETH..L4 + len], &h, len);
+        write(&mut data[L4..L4 + len]);
+        self.note_built();
+        Some(i)
     }
 
-    /// Deliver an IP packet to the next hop: use the cache, or queue it and start resolving. A refusal (`NoBuffers`: the table is full of
-    /// neighbours being resolved; `NoMemory`: the heap has no room for the queued packet's rows) drops the packet; the frame queues' own
-    /// drops (the transmit queue, the byte budget) are counted and say nothing, as a device queue's do.
+    /// May a frame of `len` bytes go on the transmit queue? A refusal is counted.
+    fn tx_open(&mut self, len: usize) -> bool {
+        if !self.link {
+            self.counters.tx_link_down += 1;
+        } else if self.outq.len() >= TX_QUEUE_MAX {
+            self.counters.tx_queue_full += 1;
+        } else if len > eth::FRAME_MAX {
+            self.counters.tx_too_big += 1;
+        } else {
+            return true;
+        }
+        false
+    }
+
+    /// The slot's Ethernet header and padding, and onto the transmit queue.
+    fn finish_frame(&mut self, i: u32, dst: Mac, ethertype: u16) {
+        let s = self.slab.get_mut(i);
+        // (a short frame is padded to the minimum: the slot's bytes past what was written are zero or are zeroed here)
+        let used = usize::from(s.len);
+        if used < 60 {
+            s.data[used..60].fill(0);
+            s.len = 60;
+        }
+        let _ = eth::write_header(&mut s.data, dst, self.mac, ethertype);
+        self.slab.push_back(&mut self.outq, i);
+    }
+
+    /// Put an IP packet on the transmit queue for `mac`. `false` only when there is no free slot (the other refusals are a device queue's,
+    /// counted and said to nobody).
+    fn queue_ip(
+        &mut self,
+        mac: Mac,
+        src: Ip,
+        dst: Ip,
+        proto: u8,
+        len: usize,
+        write: impl FnOnce(&mut [u8]),
+    ) -> bool {
+        if !self.tx_open((L4 + len).max(60)) {
+            return true;
+        }
+        let Some(i) = self.packet_slot(src, dst, proto, len, write) else {
+            self.counters.frame_budget_drops += 1;
+            return false;
+        };
+        self.finish_frame(i, mac, eth::ETHERTYPE_IPV4);
+        true
+    }
+
+    /// Deliver an IP packet to the next hop: use the cache, or queue it and start resolving. Everything that can refuse is asked before
+    /// anything changes. A refusal (`NoBuffers`: the table is full of neighbours being resolved, or there is no free slot; `NoMemory`: the
+    /// heap has no room for a new neighbour's rows) drops the packet; the transmit queue's own drops are counted and say nothing, as a device
+    /// queue's do.
+    #[allow(clippy::too_many_arguments)]
     fn route(
         &mut self,
         next_hop: Ip,
-        packet: Vec<u8>,
+        src: Ip,
+        dst: Ip,
+        proto: u8,
+        len: usize,
+        write: impl FnOnce(&mut [u8]),
         cookie: Option<(EpId, u32)>,
         now: Instant,
     ) -> Result<(), SendError> {
         if let Some(mac) = self.lookup(next_hop, now) {
-            self.queue_frame(mac, eth::ETHERTYPE_IPV4, &packet);
-            return Ok(());
+            return if self.queue_ip(mac, src, dst, proto, len, write) {
+                Ok(())
+            } else {
+                Err(SendError::NoBuffers)
+            };
         }
-        let cost = pending_cost(packet.len());
         let new = !self.resolving.contains_key(&next_hop);
-        // (everything that can refuse is asked before anything changes: a refused send costs the table nothing)
-        let room = self.tcp.room;
-        let queue_row = size_of::<u64>() + size_of::<Pending>();
-        let qlen = self.resolving.get(&next_hop).map_or(0, |r| r.queue.len());
-        let enough = tree_room(room, queue_row, qlen)
-            && (cookie.is_none()
-                || tree_room(
-                    room,
-                    size_of::<(EpId, u64)>() + size_of::<Ip>(),
-                    self.pending_by_ep.len(),
-                ))
-            && (!new
-                || trees_room(
-                    room,
-                    &[
-                        (
-                            size_of::<Ip>() + size_of::<Resolving>(),
-                            self.resolving.len(),
-                        ),
-                        (size_of::<(Instant, Ip)>(), self.resolve_timers.len()),
-                    ],
-                ));
-        if !enough {
-            self.counters.arp_no_memory += 1;
-            return Err(SendError::NoMemory);
-        }
         // a neighbour being resolved counts toward the table as a resolved one does (Linux counts the incomplete ones): a full table gives
         // up the resolved entry that expires soonest, and with none left refuses the new neighbour
         let full = self.arp.len() + self.resolving.len() >= NEIGH_MAX;
@@ -936,92 +1004,84 @@ impl Core {
             self.counters.arp_table_full += 1;
             return Err(SendError::NoBuffers);
         }
-        // the queue holds at most `UNRES_QLEN_BYTES`: the oldest packets are dropped to make room for this one
-        while self
+        if new
+            && (self.resolving.reserve(1).is_err()
+                || self
+                    .resolve_timers
+                    .fit_for(self.resolving.len() + 1)
+                    .is_err())
+        {
+            self.counters.arp_no_memory += 1;
+            return Err(SendError::NoMemory);
+        }
+        // a neighbour's queue holds at most `UNRES_QLEN_BYTES` of slots: the oldest packets are dropped to make room for this one
+        while let Some(i) = self
             .resolving
             .get(&next_hop)
-            .is_some_and(|r| r.bytes + packet.len() > UNRES_QLEN_BYTES && !r.queue.is_empty())
+            .filter(|r| (r.queue.len() + 1) * FRAME_SLOT_BYTES > UNRES_QLEN_BYTES)
+            .and_then(|r| r.queue.front())
         {
-            let Some(seq) = self
-                .resolving
-                .get(&next_hop)
-                .and_then(|r| r.queue.keys().next().copied())
-            else {
-                break;
-            };
-            self.remove_pending_keep(next_hop, seq);
+            self.remove_pending(next_hop, i, false);
             self.counters.arp_queue_dropped += 1;
         }
-        if !self.frame_room(cost) {
+        // (a packet dropped above freed its slot, so a refusal here has changed nothing)
+        let Some(i) = self.packet_slot(src, dst, proto, len, write) else {
             self.counters.frame_budget_drops += 1;
-            self.forget_if_empty(next_hop);
-            return Ok(());
-        }
+            return Err(SendError::NoBuffers);
+        };
         if new {
             if full {
                 self.evict_soonest();
             }
-            self.resolving.insert(
-                next_hop,
-                Resolving {
-                    requests: 0,
-                    next: now,
-                    queue: BTreeMap::new(),
-                    bytes: 0,
-                },
-            );
-            self.resolve_timers.insert((now, next_hop));
+            self.resolving
+                .insert_reserved(
+                    next_hop,
+                    Resolving {
+                        requests: 0,
+                        next: now,
+                        queue: Queue::new(),
+                    },
+                )
+                .reserved();
+            self.resolve_timers
+                .insert_reserved((now, next_hop))
+                .reserved();
         }
-        let seq = self.next_seq;
-        self.next_seq += 1;
         let Some(r) = self.resolving.get_mut(&next_hop) else {
+            self.slab.release(i);
             return Ok(()); // (cannot happen: the neighbour is there, made above)
         };
-        r.bytes += packet.len();
         let first = r.requests == 0;
-        r.queue.insert(seq, Pending { packet, cookie });
+        self.slab.push_back(&mut r.queue, i);
+        let s = self.slab.get_mut(i);
+        s.hop = next_hop;
+        s.owner = cookie;
         if let Some((ep, _)) = cookie {
-            self.pending_by_ep.insert((ep, seq), next_hop);
+            if let Some(e) = self.endpoints.get_mut(&ep) {
+                let head = core::mem::replace(&mut e.pending, i);
+                self.slab.get_mut(i).own_next = head;
+                if head != NONE {
+                    self.slab.get_mut(head).own_prev = i;
+                }
+            }
         }
         self.pending_frames += 1;
-        self.frame_bytes += cost;
         if first {
             self.arp_request(next_hop, now);
         }
         Ok(())
     }
 
-    /// Forget a neighbour that has nothing queued.
-    fn forget_if_empty(&mut self, ip: Ip) {
-        if self.resolving.get(&ip).is_some_and(|r| r.queue.is_empty()) {
-            if let Some(r) = self.resolving.remove(&ip) {
-                self.resolve_timers.remove(&(r.next, ip));
-            }
-        }
-    }
-
     /// Give up the resolved neighbour that expires soonest. False when there is none.
     fn evict_soonest(&mut self) -> bool {
         self.neigh_visits += 1;
-        let Some((_, ip)) = self.arp_expiry.pop_first() else {
+        let Some((t, ip)) = first(&self.arp_expiry) else {
             return false;
         };
+        self.arp_expiry.remove(&(t, ip));
         self.arp.remove(&ip);
         self.counters.arp_evictions += 1;
         true
-    }
-
-    /// As `remove_pending`, but the neighbour stays even if its queue is left empty (the caller is about to queue another packet).
-    fn remove_pending_keep(&mut self, ip: Ip, seq: u64) {
-        self.neigh_visits += 1;
-        let Some(r) = self.resolving.get_mut(&ip) else {
-            return;
-        };
-        let Some(p) = r.queue.remove(&seq) else {
-            return;
-        };
-        r.bytes -= p.packet.len();
-        self.account_pending_gone(seq, &p);
     }
 
     /// Send the next ARP request for the neighbour `ip` and set its timer for the one after.
@@ -1034,8 +1094,9 @@ impl Core {
         let old = r.next;
         r.next = now + ARP_RETRY[idx];
         let next = r.next;
+        // (the set is fitted for every neighbour: the row taken out leaves room for the one put in)
         self.resolve_timers.remove(&(old, ip));
-        self.resolve_timers.insert((next, ip));
+        self.resolve_timers.insert_reserved((next, ip)).reserved();
         let Some(cfg) = self.cfg else { return };
         let req = arp::Arp {
             op: arp::OP_REQUEST,
@@ -1049,47 +1110,27 @@ impl Core {
     }
 
     fn send_arp(&mut self, dst: Mac, a: &arp::Arp) {
-        let mut p = [0u8; arp::LEN];
-        if arp::write(&mut p, a).is_ok() {
-            self.queue_frame(dst, eth::ETHERTYPE_ARP, &p);
-        }
-    }
-
-    fn queue_frame(&mut self, dst: Mac, ethertype: u16, payload: &[u8]) {
-        if !self.link {
-            self.counters.tx_link_down += 1;
+        if !self.tx_open(60) {
             return;
         }
-        if self.outq.len() >= TX_QUEUE_MAX {
-            self.counters.tx_queue_full += 1;
-            return;
-        }
-        let len = (eth::HEADER + payload.len()).max(60);
-        if len > eth::FRAME_MAX {
-            self.counters.tx_too_big += 1;
-            return;
-        }
-        if !self.frame_room(len) {
+        let Some(i) = self.slab.alloc(ETH + arp::LEN) else {
             self.counters.frame_budget_drops += 1;
             return;
-        }
-        let mut f = vec![0u8; len];
-        if eth::write_header(&mut f, dst, self.mac, ethertype).is_ok() {
-            f[eth::HEADER..eth::HEADER + payload.len()].copy_from_slice(payload);
-            self.frame_bytes += len;
-            self.outq.push_back(f);
-        }
+        };
+        let _ = arp::write(&mut self.slab.get_mut(i).data[ETH..], a);
+        self.note_built();
+        self.finish_frame(i, dst, eth::ETHERTYPE_ARP);
     }
 
     // ---- the ARP cache ----
 
     /// Pop the neighbours that have expired from the front of the expiry order (each costs one visit; the rest of the table is not read).
     fn expire_neighbours(&mut self, now: Instant) {
-        while let Some(&(t, ip)) = self.arp_expiry.first() {
+        while let Some((t, ip)) = first(&self.arp_expiry) {
             if t > now {
                 break;
             }
-            self.arp_expiry.pop_first();
+            self.arp_expiry.remove(&(t, ip));
             self.arp.remove(&ip);
             self.neigh_visits += 1;
         }
@@ -1101,9 +1142,9 @@ impl Core {
         self.arp.get(&ip).map(|e| e.mac)
     }
 
-    fn learn(&mut self, ip: Ip, mac: Mac, now: Instant) -> Vec<Event> {
+    fn learn(&mut self, ip: Ip, mac: Mac, now: Instant) {
         let Some(cfg) = self.cfg else {
-            return Vec::new();
+            return;
         };
         // only addresses on our subnet, never a broadcast or multicast sender
         if !cfg.on_link(ip)
@@ -1112,7 +1153,7 @@ impl Core {
             || ip == cfg.subnet_broadcast()
             || mac[0] & 1 == 1
         {
-            return Vec::new();
+            return;
         }
         self.expire_neighbours(now);
         self.neigh_visits += 1;
@@ -1121,19 +1162,14 @@ impl Core {
             e.mac = mac;
             let old = core::mem::replace(&mut e.expires, expires);
             self.arp_expiry.remove(&(old, ip));
-            self.arp_expiry.insert((expires, ip));
+            self.arp_expiry.insert_reserved((expires, ip)).reserved();
         } else {
-            // (the heap is asked first: a refusal leaves everything as it was, and what waited is sent when the next answer comes, or
+            // (room for both rows first: a refusal leaves everything as it was, and what waited is sent when the next answer comes, or
             // fails when its time is up)
-            let room = self.tcp.room;
-            if !tree_room(
-                room,
-                size_of::<Ip>() + size_of::<ArpEntry>(),
-                self.arp.len(),
-            ) || !tree_room(room, size_of::<(Instant, Ip)>(), self.arp_expiry.len())
+            if self.arp.reserve(1).is_err() || self.arp_expiry.fit_for(self.arp.len() + 1).is_err()
             {
                 self.counters.arp_no_memory += 1;
-                return Vec::new();
+                return;
             }
             // (a neighbour that was being resolved becomes a resolved one: it makes room for itself)
             let waiting = self.resolving.remove(&ip);
@@ -1143,30 +1179,36 @@ impl Core {
             if self.arp.len() + self.resolving.len() >= NEIGH_MAX && !self.evict_soonest() {
                 // (only neighbours being resolved are left, and this is not one of them)
                 self.counters.arp_table_full += 1;
-                return Vec::new();
+                return;
             }
-            self.arp.insert(ip, ArpEntry { mac, expires });
-            self.arp_expiry.insert((expires, ip));
+            self.arp
+                .insert_reserved(ip, ArpEntry { mac, expires })
+                .reserved();
+            self.arp_expiry.insert_reserved((expires, ip)).reserved();
             // anything waiting for this address goes out now, oldest first
             if let Some(r) = waiting {
                 self.flush(mac, r);
             }
-            return Vec::new();
+            return;
         }
         // anything waiting for this address goes out now
         if let Some(r) = self.resolving.remove(&ip) {
             self.resolve_timers.remove(&(r.next, ip));
             self.flush(mac, r);
         }
-        Vec::new()
     }
 
     /// Send what waited for a neighbour that has been resolved: every packet leaves the queue, oldest first, and its place in the counts.
-    fn flush(&mut self, mac: Mac, r: Resolving) {
-        for (seq, p) in r.queue {
+    /// The packets are already in their slots: they move to the transmit queue.
+    fn flush(&mut self, mac: Mac, mut r: Resolving) {
+        while let Some(i) = self.slab.pop_front(&mut r.queue) {
             self.neigh_visits += 1;
-            self.account_pending_gone(seq, &p);
-            self.queue_frame(mac, eth::ETHERTYPE_IPV4, &p.packet);
+            self.account_pending_gone(i);
+            if self.tx_open(usize::from(self.slab.get(i).len).max(60)) {
+                self.finish_frame(i, mac, eth::ETHERTYPE_IPV4);
+            } else {
+                self.slab.release(i);
+            }
         }
     }
 
@@ -1183,23 +1225,18 @@ impl Core {
     }
 
     fn earliest_with(&self, tcp: Option<Instant>) -> Option<Instant> {
-        [self.resolve_timers.first().map(|t| t.0), tcp]
+        [self.resolve_timers.iter().next().map(|t| t.0), tcp]
             .into_iter()
             .flatten()
             .min()
     }
 
     /// Run the timers due at `now` (ARP retries; after the third unanswered request the queue is dropped and each
-    /// cookie-tagged send gets a `NoRoute` notice).
-    pub fn poll(&mut self, now: Instant) -> Vec<Event> {
-        self.poll_with(now, &mut Unlimited)
-    }
-
-    /// `poll` with the owner's admission of passive connections (loopback segments are delivered here).
-    pub fn poll_with(&mut self, now: Instant, adm: &mut dyn Admission) -> Vec<Event> {
-        let mut events = self.tcp_poll(now, adm);
+    /// cookie-tagged send gets a `NoRoute` notice), with the owner's admission of passive connections (loopback segments are delivered here).
+    pub fn poll_with(&mut self, now: Instant, owner: &mut dyn Owner) {
+        self.tcp_poll(now, owner);
         // the neighbours whose request is due: another request, or after the last the packets are given up
-        while let Some(&(t, ip)) = self.resolve_timers.first() {
+        while let Some((t, ip)) = first(&self.resolve_timers) {
             if t > now {
                 break;
             }
@@ -1212,110 +1249,85 @@ impl Core {
                 self.arp_request(ip, now);
                 continue;
             }
-            self.resolve_timers.pop_first();
-            let Some(r) = self.resolving.remove(&ip) else {
+            self.resolve_timers.remove(&(t, ip));
+            let Some(mut r) = self.resolving.remove(&ip) else {
                 continue;
             };
             self.counters.arp_failed += 1;
-            for (seq, p) in r.queue {
+            while let Some(i) = self.slab.pop_front(&mut r.queue) {
                 self.neigh_visits += 1;
-                self.account_pending_gone(seq, &p);
-                if let Some((ep, cookie)) = p.cookie {
-                    events.push(Event::Notice {
+                self.account_pending_gone(i);
+                if let Some((ep, cookie)) = self.slab.get(i).owner {
+                    owner.event(Event::Notice {
                         ep,
                         code: notice::SEND_FAILED,
                         cookie,
                         detail: status::NO_ROUTE as u32,
                     });
                 }
+                self.slab.release(i);
             }
         }
-        events
     }
 
     /// Push at most `max` built frames into the device, running the timers first. Returns how many went out.
-    pub fn egress(
-        &mut self,
-        dev: &mut impl Device,
-        now: Instant,
-        max: usize,
-    ) -> (usize, Vec<Event>) {
-        self.egress_with(dev, now, max, &mut Unlimited)
-    }
-
-    /// `egress` with the owner's admission of passive connections (loopback segments are delivered by its timers pass).
     pub fn egress_with(
         &mut self,
         dev: &mut impl Device,
         now: Instant,
         max: usize,
-        adm: &mut dyn Admission,
-    ) -> (usize, Vec<Event>) {
-        let events = self.poll_with(now, adm);
+        owner: &mut dyn Owner,
+    ) -> usize {
+        self.poll_with(now, owner);
         let mut sent = 0;
         while sent < max {
-            let Some(f) = self.outq.front() else { break };
-            if !dev.tx(f) {
+            let Some(i) = self.outq.front() else { break };
+            if !dev.tx(self.slab.frame(i)) {
                 break;
             }
             self.counters.tx_frames += 1;
-            if let Some(f) = self.outq.pop_front() {
-                self.frame_bytes -= f.len();
-            }
-            // (a queue that has been emptied gives its room back: a burst does not leave a thousand slots held)
-            if self.outq.is_empty() && self.outq.capacity() > 64 {
-                self.outq = VecDeque::new();
-            }
+            self.slab.unlink(&mut self.outq, i);
+            self.slab.release(i);
             sent += 1;
         }
-        (sent, events)
+        sent
     }
 
     // ---- receive ----
 
-    /// Process one received frame. The first failing check drops it and counts exactly one counter (6.3).
-    pub fn ingress(&mut self, frame: &[u8], now: Instant) -> Vec<Event> {
-        self.ingress_with(frame, now, &mut Unlimited)
-    }
-
-    /// `ingress` with the owner's admission of passive connections (a SYN, and the last ACK of a handshake, ask it for their bytes).
-    pub fn ingress_with(
-        &mut self,
-        frame: &[u8],
-        now: Instant,
-        adm: &mut dyn Admission,
-    ) -> Vec<Event> {
+    /// Process one received frame, with the owner's admission of passive connections (a SYN, and the last ACK of a handshake, ask it for
+    /// their bytes). The first failing check drops it and counts exactly one counter (6.3).
+    pub fn ingress_with(&mut self, frame: &[u8], now: Instant, owner: &mut dyn Owner) {
         self.counters.rx_frames += 1;
         if !self.link || frame.len() < eth::HEADER {
             self.counters.rx_runt += 1;
-            return Vec::new();
+            return;
         }
         let Ok(e) = eth::parse(frame) else {
             self.counters.rx_runt += 1;
-            return Vec::new();
+            return;
         };
         if e.dst != self.mac && e.dst != BROADCAST_MAC {
             self.counters.rx_not_for_us += 1;
-            return Vec::new();
+            return;
         }
         match e.ethertype {
             eth::ETHERTYPE_ARP => self.rx_arp(e.payload, now),
-            eth::ETHERTYPE_IPV4 => self.rx_ipv4(e.src, e.dst == BROADCAST_MAC, e.payload, now, adm),
-            _ => {
-                self.counters.rx_unknown_ethertype += 1;
-                Vec::new()
+            eth::ETHERTYPE_IPV4 => {
+                self.rx_ipv4(e.src, e.dst == BROADCAST_MAC, e.payload, now, owner)
             }
+            _ => self.counters.rx_unknown_ethertype += 1,
         }
     }
 
-    fn rx_arp(&mut self, p: &[u8], now: Instant) -> Vec<Event> {
+    fn rx_arp(&mut self, p: &[u8], now: Instant) {
         let Ok(a) = arp::parse(p) else {
             self.counters.rx_arp_malformed += 1;
-            return Vec::new();
+            return;
         };
         let Some(cfg) = self.cfg else {
             self.counters.rx_arp_unconfigured += 1;
-            return Vec::new();
+            return;
         };
         // learn from anything addressed to us, requests and replies alike
         if a.tpa == cfg.addr {
@@ -1332,7 +1344,6 @@ impl Core {
             self.counters.arp_replies_sent += 1;
             self.send_arp(a.sha, &reply);
         }
-        Vec::new()
     }
 
     fn rx_ipv4(
@@ -1341,32 +1352,32 @@ impl Core {
         l2_broadcast: bool,
         p: &[u8],
         now: Instant,
-        adm: &mut dyn Admission,
-    ) -> Vec<Event> {
+        owner: &mut dyn Owner,
+    ) {
         let ip = match ipv4::parse(p) {
             Ok(ip) => ip,
             Err(WireError::BadChecksum) => {
                 self.counters.rx_ip_checksum += 1;
-                return Vec::new();
+                return;
             }
             Err(WireError::Fragment) => {
                 self.counters.rx_fragment += 1;
-                return Vec::new();
+                return;
             }
             Err(_) => {
                 self.counters.rx_ip_malformed += 1;
-                return Vec::new();
+                return;
             }
         };
         let h = ip.header;
         if h.ttl == 0 {
             self.counters.rx_ttl += 1;
-            return Vec::new();
+            return;
         }
         // a packet from the wire that says it is from the loopback is a lie (the loopback never reaches here: it enters at `rx_udp` from the poll)
         if h.src[0] == 127 {
             self.counters.rx_martian += 1;
-            return Vec::new();
+            return;
         }
         let accepted = match self.cfg {
             Some(c) => h.dst == c.addr || h.dst == BROADCAST_IP || h.dst == c.subnet_broadcast(),
@@ -1379,35 +1390,30 @@ impl Core {
         };
         if !accepted {
             self.counters.rx_ip_not_for_us += 1;
-            return Vec::new();
+            return;
         }
         match h.proto {
-            ipv4::PROTO_ICMP => self.rx_icmp(src_mac, &h, ip.payload, now),
+            ipv4::PROTO_ICMP => self.rx_icmp(src_mac, &h, ip.payload, now, owner),
             ipv4::PROTO_UDP => self.rx_udp(
                 src_mac,
                 &h,
                 &p[..ip.header_len + ip.payload.len()],
                 ip.header_len,
                 now,
+                owner,
             ),
             // the dispatch point for TCP (S9). Until a TCP layer exists a segment is, honestly, an unknown protocol.
-            ipv4::PROTO_TCP => {
-                self.rx_tcp_segment(&h, ip.payload, now, adm);
-                Vec::new()
-            }
-            _ => {
-                self.counters.rx_unknown_protocol += 1;
-                Vec::new()
-            }
+            ipv4::PROTO_TCP => self.rx_tcp_segment(&h, ip.payload, now, owner),
+            _ => self.counters.rx_unknown_protocol += 1,
         }
     }
 
     /// A destination-unreachable quotes the start of a packet *we sent*: the IP header and the first 8 bytes of its
     /// payload. Pass it to the transport named by the quoted protocol, which is the only layer that knows what the
     /// quoted ports mean. In S8 the UDP and TCP hooks only count; S9's TCP uses its hook for hard errors (RFC 5927).
-    fn rx_icmp_error(&mut self, code: u8, quoted: &[u8]) -> Vec<Event> {
+    fn rx_icmp_error(&mut self, code: u8, quoted: &[u8], sink: &mut dyn EventSink) {
         let Some(cfg) = self.cfg else {
-            return Vec::new();
+            return;
         };
         let ihl = usize::from(quoted.first().map_or(0, |b| b & 0x0f)) * 4;
         // the quoted packet must look like one of ours: IPv4, a whole header, our source address, and room for the ports
@@ -1417,7 +1423,7 @@ impl Core {
             && (quoted[12..16] == cfg.addr || quoted[12] == 127);
         if !ours {
             self.counters.icmp_error_malformed += 1;
-            return Vec::new();
+            return;
         }
         let ports = &quoted[ihl..ihl + 4];
         let (src_port, dst_port) = (
@@ -1426,97 +1432,94 @@ impl Core {
         );
         let dst: Ip = [quoted[16], quoted[17], quoted[18], quoted[19]];
         match quoted[9] {
-            ipv4::PROTO_UDP => self.udp_error(src_port, dst, dst_port, code),
+            ipv4::PROTO_UDP => self.udp_error(src_port, dst, dst_port, code, sink),
             ipv4::PROTO_TCP => self.tcp_error(src_port, dst, dst_port, code),
-            _ => {
-                self.counters.icmp_error_other_protocol += 1;
-                Vec::new()
-            }
+            _ => self.counters.icmp_error_other_protocol += 1,
         }
     }
 
     /// The UDP layer's hook: our datagram from `src_port` to `dst:dst_port` drew an unreachable of `code`.
     /// Only a port unreachable for a **connected** endpoint whose peer is the quoted destination is an error of the endpoint (NET-SPEC 6.5); any other
     /// is counted only.
-    fn udp_error(&mut self, src_port: u16, dst: Ip, dst_port: u16, code: u8) -> Vec<Event> {
+    fn udp_error(
+        &mut self,
+        src_port: u16,
+        dst: Ip,
+        dst_port: u16,
+        code: u8,
+        sink: &mut dyn EventSink,
+    ) {
         self.counters.icmp_error_udp += 1;
         if code != icmp::CODE_PORT_UNREACHABLE {
-            return Vec::new();
+            return;
         }
         let Some(&ep) = self.udp_ports.get(&src_port) else {
-            return Vec::new();
+            return;
         };
-        match self.endpoints.get_mut(&ep) {
-            Some(e) if e.remote == Some((dst, dst_port)) => {
+        if let Some(e) = self.endpoints.get_mut(&ep) {
+            if e.remote == Some((dst, dst_port)) {
                 e.refused = true;
-                vec![Event::UdpError { ep }]
+                sink.event(Event::UdpError { ep });
             }
-            _ => Vec::new(),
         }
     }
 
     /// The TCP layer's hook (S9 fills it in).
-    fn tcp_error(&mut self, src_port: u16, dst: Ip, dst_port: u16, _code: u8) -> Vec<Event> {
+    fn tcp_error(&mut self, src_port: u16, dst: Ip, dst_port: u16, _code: u8) {
         self.counters.icmp_error_tcp += 1;
         self.tcp_soft_error(src_port, dst, dst_port);
-        Vec::new()
     }
 
-    fn rx_icmp(&mut self, src_mac: Mac, h: &ipv4::Header, body: &[u8], now: Instant) -> Vec<Event> {
+    fn rx_icmp(
+        &mut self,
+        src_mac: Mac,
+        h: &ipv4::Header,
+        body: &[u8],
+        now: Instant,
+        sink: &mut dyn EventSink,
+    ) {
         let m = match icmp::parse(body) {
             Ok(m) => m,
             Err(_) => {
                 self.counters.rx_icmp_malformed += 1;
-                return Vec::new();
+                return;
             }
         };
         match m.kind {
             icmp::TYPE_ECHO_REQUEST => {
                 // only unicast to our own address is answered, never a broadcast (no amplification)
                 let Some(cfg) = self.cfg else {
-                    return Vec::new();
+                    return;
                 };
                 if h.dst != cfg.addr || m.body.len() > ECHO_MAX {
                     self.counters.icmp_echo_ignored += 1;
-                    return Vec::new();
+                    return;
                 }
                 if !self.echo_bucket.take(now) {
                     self.counters.icmp_echo_rate_limited += 1;
-                    return Vec::new();
+                    return;
                 }
-                let mut r = vec![0u8; icmp::HEADER + m.body.len()];
-                if let Ok(n) = icmp::write_echo(&mut r, true, m.id, m.seq, m.body) {
-                    r.truncate(n);
-                    let packet = self.ip_packet(cfg.addr, h.src, ipv4::PROTO_ICMP, 64, &r);
-                    self.counters.icmp_echo_replies_sent += 1;
-                    self.queue_frame(src_mac, eth::ETHERTYPE_IPV4, &packet);
-                }
-                Vec::new()
+                let len = icmp::HEADER + m.body.len();
+                self.counters.icmp_echo_replies_sent += 1;
+                self.queue_ip(src_mac, cfg.addr, h.src, ipv4::PROTO_ICMP, len, |b| {
+                    let _ = icmp::write_echo(b, true, m.id, m.seq, m.body);
+                });
             }
-            icmp::TYPE_ECHO_REPLY => {
-                let ep = self.idents.get(&m.id).copied();
-                match ep {
-                    Some(ep) => vec![Event::EchoReply {
-                        ep,
-                        src: h.src,
-                        seq: m.seq,
-                        ttl: h.ttl,
-                        payload: m.body.to_vec(),
-                    }],
-                    None => {
-                        self.counters.icmp_unmatched += 1;
-                        Vec::new()
-                    }
-                }
-            }
+            icmp::TYPE_ECHO_REPLY => match self.idents.get(&m.id) {
+                Some(&ep) => sink.event(Event::EchoReply {
+                    ep,
+                    src: h.src,
+                    seq: m.seq,
+                    ttl: h.ttl,
+                    payload: m.body,
+                }),
+                None => self.counters.icmp_unmatched += 1,
+            },
             icmp::TYPE_UNREACHABLE => {
                 self.counters.icmp_unreachable_received += 1;
-                self.rx_icmp_error(m.code, m.body)
+                self.rx_icmp_error(m.code, m.body, sink)
             }
-            _ => {
-                self.counters.icmp_other += 1;
-                Vec::new()
-            }
+            _ => self.counters.icmp_other += 1,
         }
     }
 
@@ -1527,13 +1530,14 @@ impl Core {
         whole: &[u8],
         header_len: usize,
         now: Instant,
-    ) -> Vec<Event> {
+        sink: &mut dyn EventSink,
+    ) {
         let payload = whole.get(header_len..).unwrap_or(&[]);
         let u = match udp::parse(payload, h.src, h.dst) {
             Ok(u) => u,
             Err(_) => {
                 self.counters.rx_udp_malformed += 1;
-                return Vec::new();
+                return;
             }
         };
         // one look: the endpoint of the port (a port has one), then its own address and peer
@@ -1548,47 +1552,49 @@ impl Core {
                 .is_some_and(|r| r != (h.src, u.src_port))
             {
                 self.counters.udp_filtered += 1;
-                return Vec::new();
+                return;
             }
             if u.payload.len() > UDP_MAX {
                 self.counters.rx_udp_malformed += 1;
-                return Vec::new();
+                return;
             }
             self.counters.udp_delivered += 1;
-            return vec![Event::Deliver {
+            sink.event(Event::Deliver {
                 ep,
                 src: h.src,
                 src_port: u.src_port,
-                payload: u.payload.to_vec(),
-            }];
+                payload: u.payload,
+            });
+            return;
         }
         // no endpoint: a port unreachable, rate limited, never for a broadcast destination
         self.counters.udp_no_port += 1;
         let Some(cfg) = self.cfg else {
-            return Vec::new();
+            return;
         };
         let broadcast = h.dst == BROADCAST_IP || h.dst == cfg.subnet_broadcast();
         if broadcast {
-            return Vec::new();
+            return;
         }
         let quoted = whole.get(..whole.len().min(header_len + 8)).unwrap_or(&[]);
         // a datagram we sent to ourselves (loopback, or our own address) is refused in the same breath: the error is the sender's, with no frame, so nothing
         // is limited (Linux does not limit the loopback either: a client retrying against a dead local server is refused every time)
         if src_mac == self.mac && (h.src[0] == 127 || cfg.addr == h.src) {
             self.counters.icmp_unreachable_sent += 1;
-            return self.rx_icmp_error(icmp::CODE_PORT_UNREACHABLE, quoted);
+            self.rx_icmp_error(icmp::CODE_PORT_UNREACHABLE, quoted, sink);
+            return;
         }
         // a frame: per peer, and in all (Linux's `icmp_msgs_per_sec`), so that a flood of spoofed sources is no reflector
         if !self.unreach_bucket.take(now) || !self.unreachable_allowed(h.src, now) {
             self.counters.icmp_unreachable_rate_limited += 1;
-            return Vec::new();
+            return;
         }
         let mut m = [0u8; icmp::HEADER + 28];
         if let Ok(n) = icmp::write_unreachable(&mut m, icmp::CODE_PORT_UNREACHABLE, quoted) {
-            let packet = self.ip_packet(cfg.addr, h.src, ipv4::PROTO_ICMP, 64, &m[..n]);
             self.counters.icmp_unreachable_sent += 1;
-            self.queue_frame(src_mac, eth::ETHERTYPE_IPV4, &packet);
+            self.queue_ip(src_mac, cfg.addr, h.src, ipv4::PROTO_ICMP, n, |b| {
+                b.copy_from_slice(&m[..n]);
+            });
         }
-        Vec::new()
     }
 }
