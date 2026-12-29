@@ -266,3 +266,72 @@ fn a_segment_for_no_connection_draws_the_two_forms_of_reset() {
         "never in answer to a RST"
     );
 }
+
+/// RFC 9293 3.10.7.3 (figure 8, an old duplicate SYN): in SYN-SENT an unacceptable ACK is answered with `<SEQ=SEG.ACK><CTL=RST>` and
+/// the connection stays in SYN-SENT; the right SYN-ACK still finishes the handshake.
+#[test]
+fn a_bad_ack_in_syn_sent_is_reset_and_the_connect_goes_on() {
+    let mut lim = limiter();
+    let mut a = Conn::connect(tuple_a(), 100, cfg(), 0);
+    out_segs(&mut a, 0);
+    for bad in [
+        seg(SYN | ACK, 300, 90, 8000, b""),
+        seg(ACK, 300, 500, 8000, b""),
+    ] {
+        feed(&mut a, &bad, 0, &mut lim);
+        let r = out_segs(&mut a, 0);
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].flags, r[0].seq), (RST, bad.ack));
+        assert_eq!(a.state(), State::SynSent);
+        assert!(a.take_events().is_empty());
+        assert_eq!(a.next_deadline(), Some(1000 * MS), "the SYN timer runs on");
+    }
+    feed(&mut a, &seg(SYN | ACK, 300, 101, 8000, b""), 0, &mut lim);
+    assert_eq!(a.state(), State::Established);
+    assert!(a.take_events().contains(&Event::Connected));
+}
+
+/// RFC 9293 3.10.7.4: in SYN-RECEIVED an unacceptable ACK is answered with a RST and the state is kept (with and without rings).
+#[test]
+fn a_bad_ack_in_syn_received_is_reset_and_the_handshake_goes_on() {
+    for unbuffered in [false, true] {
+        let mut lim = limiter();
+        let syn = encode(&seg(SYN, 100, 0, 8000, b""), A, B, 40000, 80);
+        let parsed = tcp::parse(&syn, A, B).unwrap();
+        let mut b = if unbuffered {
+            Conn::try_accept_unbuffered(tuple_b(), &parsed, 300, cfg(), 0).unwrap()
+        } else {
+            Conn::accept(tuple_b(), &parsed, 300, cfg(), 0)
+        };
+        out_segs(&mut b, 0);
+        for bad in [300, 302] {
+            feed(&mut b, &seg(ACK, 101, bad, 8000, b""), 0, &mut lim);
+            let r = out_segs(&mut b, 0);
+            assert_eq!(r.len(), 1);
+            assert_eq!((r[0].flags, r[0].seq), (RST, bad));
+            assert_eq!(b.state(), State::SynReceived);
+            assert!(b.take_events().is_empty());
+        }
+        assert!(b.provide_buffers());
+        feed(&mut b, &seg(ACK, 101, 301, 8000, b""), 0, &mut lim);
+        assert_eq!(b.state(), State::Established);
+        assert!(b.take_events().contains(&Event::Connected));
+    }
+}
+
+/// An abort's reset ends the connection, and a bad segment heard before it is sent does not replace it with a reply.
+#[test]
+fn an_abort_in_syn_received_still_closes_after_a_bad_ack() {
+    let mut lim = limiter();
+    let syn = encode(&seg(SYN, 100, 0, 8000, b""), A, B, 40000, 80);
+    let parsed = tcp::parse(&syn, A, B).unwrap();
+    let mut b = Conn::accept(tuple_b(), &parsed, 300, cfg(), 0);
+    out_segs(&mut b, 0);
+    b.abort();
+    feed(&mut b, &seg(ACK, 101, 900, 8000, b""), 0, &mut lim);
+    assert!(b.owes_reset());
+    let r = out_segs(&mut b, 0);
+    assert_eq!(r.len(), 1);
+    assert_eq!((r[0].flags, r[0].seq), (RST, 301));
+    assert_eq!(b.state(), State::Closed);
+}

@@ -301,7 +301,10 @@ pub struct Conn {
     /// RFC 6298 5.5: the segments after the first are sent again as the window allows, not one a timeout each).
     gbn_next: Option<u32>,
     probe_pending: bool,
-    rst_pending: Option<(u32, u32, bool)>,
+    /// The reset that ends the connection (`abort`): `SEQ`, sent once, after which the connection is Closed.
+    rst_pending: Option<u32>,
+    /// The sequence number of a reset owed in reply to a bad ACK (RFC 9293 3.10.7.3 and 3.10.7.4): it changes no state.
+    rst_reply: Option<u32>,
     ack_now: bool,
     // ---- timers ----
     rto: Rto,
@@ -391,6 +394,7 @@ impl Conn {
             gbn_next: None,
             probe_pending: false,
             rst_pending: None,
+            rst_reply: None,
             ack_now: false,
             rto: Rto::new(),
             rtx_deadline: None,
@@ -829,7 +833,7 @@ impl Conn {
                 self.state = State::Closed;
             }
             _ => {
-                self.rst_pending = Some((self.snd_nxt, 0, false));
+                self.rst_pending = Some(self.snd_nxt);
             }
         }
         self.rtx_deadline = None;
@@ -1019,7 +1023,7 @@ impl Conn {
         if s.has(tcp::ACK) {
             if seq::le(s.ack, self.iss) || seq::gt(s.ack, self.snd_nxt) {
                 if !s.has(tcp::RST) {
-                    self.rst_pending = Some((s.ack, 0, false));
+                    self.rst_reply = Some(s.ack);
                 }
                 return;
             }
@@ -1139,7 +1143,7 @@ impl Conn {
                 self.rtx_count = 0;
                 self.established(now);
             } else {
-                self.rst_pending = Some((s.ack, 0, false));
+                self.rst_reply = Some(s.ack);
                 return;
             }
         } else {
@@ -1416,7 +1420,7 @@ impl Conn {
 
     // ---------------------------------------------------------------- time
 
-    /// Is a reset waiting to be sent (the next [`Conn::poll`] gives it)?
+    /// Is the reset that ends the connection waiting to be sent (the next [`Conn::poll`] gives it)?
     pub fn owes_reset(&self) -> bool {
         self.rst_pending.is_some()
     }
@@ -1561,6 +1565,21 @@ impl Conn {
         Some(n)
     }
 
+    /// A bare RST with sequence number `seq_no`.
+    fn build_rst(&mut self, seq_no: u32, out: &mut [u8]) -> Option<usize> {
+        let h = Header {
+            src_port: self.tuple.lport,
+            dst_port: self.tuple.rport,
+            seq: seq_no,
+            ack: 0,
+            flags: tcp::RST,
+            window: 0,
+        };
+        let n = tcp::write(out, self.tuple.local, self.tuple.remote, &h, &[], &[]).ok()?;
+        self.stats.segs_out += 1;
+        Some(n)
+    }
+
     /// The options of our SYN or SYN-ACK: the MSS, and the window scale if we offer it.
     fn syn_options(&self) -> ([u8; OPTIONS_MAX], usize) {
         let mut o = [0; OPTIONS_MAX];
@@ -1585,19 +1604,15 @@ impl Conn {
     /// header). Call until it returns `None`.
     pub fn poll(&mut self, now: Instant, out: &mut [u8]) -> Option<usize> {
         self.autotune_rcv(now);
-        if let Some((seq_no, ack, has_ack)) = self.rst_pending.take() {
-            let h = Header {
-                src_port: self.tuple.lport,
-                dst_port: self.tuple.rport,
-                seq: seq_no,
-                ack,
-                flags: tcp::RST | if has_ack { tcp::ACK } else { 0 },
-                window: 0,
-            };
-            let n = tcp::write(out, self.tuple.local, self.tuple.remote, &h, &[], &[]).ok()?;
+        if let Some(seq_no) = self.rst_pending.take() {
+            // (a reply still owed is moot: the connection is over)
+            self.rst_reply = None;
+            let n = self.build_rst(seq_no, out)?;
             self.state = State::Closed;
-            self.stats.segs_out += 1;
             return Some(n);
+        }
+        if let Some(seq_no) = self.rst_reply.take() {
+            return self.build_rst(seq_no, out);
         }
         if self.state == State::Closed {
             return None;
