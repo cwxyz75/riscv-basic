@@ -1571,6 +1571,71 @@ fn pn_status(v: i32) -> i32 {
     v
 }
 
+/// FA9 (OD422): the stack's process killed while `netsup`'s job has no room: `netsup` stays up and says the stack is down, restart refused for
+/// memory; it does not try again by itself; a restart asked for after the room is back brings the stack up.
+pub fn net_a_restart_refused_for_memory_leaves_netsup_running() -> Outcome {
+    let Some(mut f) = start_full_with(false)? else {
+        sys::debug_write(b"s8: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let sj = f.jobs[1];
+        // (running, refused) of the stack, and whether the network is marked down
+        let stack = |f: &Full| -> Result<(bool, bool, bool), Detail> {
+            let b = sup_call(f, 1, &[]).ok_or_else(|| msg_at(line!()))?;
+            ensure!(b.len() >= 8 + 99, "netsup's status says what was refused");
+            Ok((b[8 + 9] != 0, b[8 + 97] != 0, b[35] != 0))
+        };
+        let restart = |f: &Full| -> Result<i32, Detail> {
+            let b = sup_call(f, 2, &[1]).ok_or_else(|| msg_at(line!()))?;
+            Ok(i32::from_le_bytes([b[4], b[5], b[6], b[7]]))
+        };
+        let pages = |n: u64| -> Outcome {
+            let mut limits = OPEN_LIMITS;
+            limits[2] = n;
+            ensure_eq!(
+                st(sys::job_set_limits(sj, &limits)),
+                Some(S::Ok),
+                "set netsup's page limit"
+            );
+            Ok(())
+        };
+        ensure_eq!(stack(&f)?, (true, false, false), "up to begin with");
+        pages(0)?;
+        ensure_eq!(restart(&f)?, 0, "the stack is ended");
+        let until = t(15_000);
+        while stack(&f)? != (false, true, false) {
+            ensure!(
+                sys::clock_get() < until,
+                "the stack is not reported down: restart refused for memory"
+            );
+            nap(50)?;
+        }
+        ensure_eq!(
+            restart(&f)?,
+            S::NoMemory.code(),
+            "a restart asked for with no room"
+        );
+        pages(u64::MAX)?;
+        nap(1000)?;
+        ensure_eq!(stack(&f)?, (false, true, false), "no retry of its own");
+        ensure_eq!(restart(&f)?, 0, "the restart asked for");
+        ensure_eq!(stack(&f)?, (true, false, false), "the stack is back");
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        let mut echo = net.open_echo(t(5000)).map_err(|_| msg_at(line!()))?;
+        ensure!(
+            echo.ping([10, 0, 2, 2], 1, b"a", t(3000)).is_ok(),
+            "the network works again"
+        );
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
 /// Q11, Q12 and Q13: killing each of the three processes under traffic leaves a working network within a bounded time.
 pub fn net_children_restart() -> Outcome {
     let Some(mut f) = start_full_with(true)? else {
