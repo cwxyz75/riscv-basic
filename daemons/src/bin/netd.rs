@@ -32,8 +32,8 @@ use alloc::vec::Vec;
 use falloc::{FVec, NoMemory, Reserved};
 use netcore::{AcceptBit, BitAction};
 use netcore::{
-    Admission, Admit, Config, ConnId, Core as Net, Device, EpId, Event, FailReason, ListenerId,
-    ResetReason, TcpConfig, TcpEvent,
+    Admission, Admit, Config, ConnId, Core as Net, Device, EpId, Event, EventSink, FailReason,
+    ListenerId, ResetReason, TcpConfig, TcpEvent,
 };
 use netring::{
     ctl, msg, must_signal, stat, state, validate, Entry, Pool, Ring, RingId, Slot, FRAME_MAX,
@@ -164,6 +164,9 @@ const CONN_BYTES: u64 = {
     ) as u64
 };
 
+// (a listener is charged the same: the core's record of it and its tables' first blocks are within it)
+const _: () = assert!(netcore::listener_record_bytes() as u64 <= CONN_BYTES);
+
 /// What a UDP or echo endpoint keeps: the core's record and its index row, netd's row of it, and its connection in the service runtime's
 /// table. Rounded up to a multiple of 64.
 const ENDPOINT_BYTES: u64 = pn::round_charge(
@@ -263,7 +266,8 @@ fn sock_key(key: u64, which: u64) -> u64 {
     KEY_SOCK | (key << 1) | which
 }
 
-/// What a listener's owner answers the core at a SYN and at a handshake's last ACK (OD411): the bytes are charged to the listener's account
+/// What the core's calls ask of their owner: what each event is for (the clients' endpoints), and, as their [`Admission`], what a listener's
+/// owner answers the core at a SYN and at a handshake's last ACK (OD411): the bytes are charged to the listener's account
 /// in the stream pool, a record whatever the pool's pressure (the SYN costs a record and no buffer), buffers only when the pool is not under
 /// pressure and the heap has room for them, as a growth. Built over the fields it needs, so that the core can be called with it.
 struct Gate<'a> {
@@ -272,6 +276,79 @@ struct Gate<'a> {
     charged: &'a mut Ledger,
     parked: &'a mut pn::Parked,
     pressure: &'a mut Pressure,
+    eps: &'a BTreeMap<EpId, u64>,
+}
+
+impl EventSink for Gate<'_> {
+    fn event(&mut self, ev: Event<'_>) {
+        match ev {
+            Event::Deliver {
+                ep,
+                src,
+                src_port,
+                payload,
+            } => self.deliver(ep, |d| pn::encode_recv(d, src, src_port, payload)),
+            Event::EchoReply {
+                ep,
+                src,
+                seq,
+                ttl,
+                payload,
+            } => self.deliver(ep, |d| pn::encode_echo_reply(d, src, seq, ttl, payload)),
+            // a port unreachable for a connected UDP endpoint: its error bit goes up on the client's end of its channel (a level; `Query` lowers it),
+            // set again at each arrival so that a binding with EDGE hears every one
+            // (the event is told as the core raises the error, with no request handled between: no bit is ever left with no error behind)
+            Event::UdpError { ep } => {
+                let ch = self.eps.get(&ep).and_then(|&key| self.core.channel_of(key));
+                if let Some(ch) = ch {
+                    let _ = sys::object_signal_peer(ch, 0, pn::udp_bits::ERROR);
+                }
+            }
+            Event::Notice {
+                ep,
+                code,
+                cookie,
+                detail,
+            } => {
+                if let Some(&key) = self.eps.get(&ep) {
+                    if let Ok(n) = pn::encode_notice(code, cookie, detail) {
+                        let _ = self.core.send_datagram(key, &n);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Gate<'_> {
+    /// One datagram to an endpoint's channel: if the client has no room it is dropped and counted, never waited for.
+    fn deliver(&mut self, ep: EpId, encode: impl FnOnce(u32) -> Result<FVec<u8>, NoMemory>) {
+        let Some(&key) = self.eps.get(&ep) else {
+            return;
+        };
+        let dropped = match self.core.conn(key) {
+            Some(Conn::Endpoint { dropped, .. }) => *dropped,
+            _ => return,
+        };
+        // (no memory for the message is a datagram dropped, counted as one the client had no room for)
+        let sent = match encode(dropped) {
+            Ok(bytes) => self.core.send_datagram(key, &bytes),
+            Err(NoMemory) => Sent::Held,
+        };
+        match sent {
+            Sent::Sent => {
+                if let Some(Conn::Endpoint { dropped, .. }) = self.core.conn_mut(key) {
+                    *dropped = 0;
+                }
+            }
+            Sent::Held => {
+                if let Some(Conn::Endpoint { dropped, .. }) = self.core.conn_mut(key) {
+                    *dropped = dropped.saturating_add(1);
+                }
+            }
+            Sent::Closed | Sent::Refused => {}
+        }
+    }
 }
 
 impl Admission for Gate<'_> {
@@ -329,12 +406,7 @@ fn try_box<T>(v: T) -> Result<Box<T>, T> {
     }
 }
 
-/// The core's probe of the heap before a table grows (netd's own `HeapRoom`).
-fn heap_room(size: usize, count: usize) -> bool {
-    svc::Room::room_blocks(&mut service::HeapRoom, size, count)
-}
-
-/// The core's calls that can meet a SYN or a handshake's last ACK take the listener's owner as the gate.
+/// The core's calls take netd as their owner: the events, and the gate of a listener at a SYN or a handshake's last ACK.
 macro_rules! gate {
     ($d:expr) => {
         Gate {
@@ -343,6 +415,7 @@ macro_rules! gate {
             charged: &mut $d.charged,
             parked: &mut $d.parked,
             pressure: &mut $d.pressure,
+            eps: &$d.eps,
         }
     };
 }
@@ -505,8 +578,7 @@ impl Netd {
     fn detach(&mut self) {
         if self.link != Link::Detached {
             self.link = Link::Detached;
-            let ev = self.net.link(false);
-            self.apply(ev);
+            self.net.link_with(false, &mut gate!(self));
         }
     }
 
@@ -540,12 +612,10 @@ impl Netd {
                         let at = msg::encode_attach(1, generation);
                         let _ = sys::channel_write(ch, at.as_ptr(), at.len(), core::ptr::null(), 0);
                         self.link = Link::Attached(generation);
-                        let ev = self.net.link(link);
-                        self.apply(ev);
+                        self.net.link_with(link, &mut gate!(self));
                     }
                     Some((_, msg::Msg::Link { link })) => {
-                        let ev = self.net.link(link);
-                        self.apply(ev);
+                        self.net.link_with(link, &mut gate!(self));
                     }
                     _ => self.violation(),
                 },
@@ -601,8 +671,7 @@ impl Netd {
                 self.detach();
             }
             // nothing to move: sleep until an event or the next timer (not a busy loop while there is no driver)
-            let ev = self.net.poll_with(now_ns(), &mut gate!(self));
-            self.apply(ev);
+            self.net.poll_with(now_ns(), &mut gate!(self));
             self.drain_tcp();
             let moved = self.pump_streams();
             self.drain_tcp();
@@ -668,8 +737,7 @@ impl Netd {
                 for (i, b) in f.iter_mut().enumerate().take(n) {
                     *b = rx_byte(base + HDR_LEN + i);
                 }
-                let ev = self.net.ingress_with(&f[..n], now, &mut gate!(self));
-                self.apply(ev);
+                self.net.ingress_with(&f[..n], now, &mut gate!(self));
             }
             if self
                 .ring(RingId::RxFree)
@@ -694,7 +762,7 @@ impl Netd {
         // what the streams' buffers want (a grant opens a window the egress then tells the peer of)
         self.grant_growth();
         // frames to send, at most M per pass
-        let (published, ev) = {
+        let published = {
             let mut dev = TxDev {
                 shm: self.shm,
                 free: &mut self.tx_free,
@@ -702,10 +770,9 @@ impl Netd {
                 published: false,
             };
             let mut gate = gate!(self);
-            let (_, ev) = self.net.egress_with(&mut dev, now, M_TX, &mut gate);
-            (dev.published, ev)
+            self.net.egress_with(&mut dev, now, M_TX, &mut gate);
+            dev.published
         };
-        self.apply(ev);
         self.drain_tcp();
         if published {
             moved = true;
@@ -743,80 +810,6 @@ impl Netd {
             let _ = sys::channel_write(ch, at.as_ptr(), at.len(), core::ptr::null(), 0);
         }
         self.detach();
-    }
-
-    // ---- delivering to clients ----
-
-    fn apply(&mut self, events: Vec<Event>) {
-        for ev in events {
-            match ev {
-                Event::Deliver {
-                    ep,
-                    src,
-                    src_port,
-                    payload,
-                } => self.deliver(ep, |d| pn::encode_recv(d, src, src_port, &payload)),
-                Event::EchoReply {
-                    ep,
-                    src,
-                    seq,
-                    ttl,
-                    payload,
-                } => self.deliver(ep, |d| pn::encode_echo_reply(d, src, seq, ttl, &payload)),
-                // a port unreachable for a connected UDP endpoint: its error bit goes up on the client's end of its channel (a level; `Query` lowers it),
-                // set again at each arrival so that a binding with EDGE hears every one
-                // (only while the error is still pending in the core: a `Query` that took it since leaves no bit with no error behind. The event and this
-                // raise are in one pass, with no request handled between, and this check keeps it so if that ever changes)
-                Event::UdpError { ep } => {
-                    let pending = self.net.udp_record(ep).is_some_and(|r| r.error);
-                    let ch = self.eps.get(&ep).and_then(|&key| self.core.channel_of(key));
-                    if let (true, Some(ch)) = (pending, ch) {
-                        let _ = sys::object_signal_peer(ch, 0, pn::udp_bits::ERROR);
-                    }
-                }
-                Event::Notice {
-                    ep,
-                    code,
-                    cookie,
-                    detail,
-                } => {
-                    if let Some(&key) = self.eps.get(&ep) {
-                        if let Ok(n) = pn::encode_notice(code, cookie, detail) {
-                            let _ = self.core.send_datagram(key, &n);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// One datagram to an endpoint's channel: if the client has no room it is dropped and counted, never waited for.
-    fn deliver(&mut self, ep: EpId, encode: impl FnOnce(u32) -> Result<FVec<u8>, NoMemory>) {
-        let Some(&key) = self.eps.get(&ep) else {
-            return;
-        };
-        let dropped = match self.core.conn(key) {
-            Some(Conn::Endpoint { dropped, .. }) => *dropped,
-            _ => return,
-        };
-        // (no memory for the message is a datagram dropped, counted as one the client had no room for)
-        let sent = match encode(dropped) {
-            Ok(bytes) => self.core.send_datagram(key, &bytes),
-            Err(NoMemory) => Sent::Held,
-        };
-        match sent {
-            Sent::Sent => {
-                if let Some(Conn::Endpoint { dropped, .. }) = self.core.conn_mut(key) {
-                    *dropped = 0;
-                }
-            }
-            Sent::Held => {
-                if let Some(Conn::Endpoint { dropped, .. }) = self.core.conn_mut(key) {
-                    *dropped = dropped.saturating_add(1);
-                }
-            }
-            Sent::Closed | Sent::Refused => {}
-        }
     }
 
     // ---- clients ----
@@ -963,6 +956,10 @@ impl Netd {
                         close_all(hs);
                         return self.reply(rq, txid, pn::status::ADDR_IN_USE, &[]);
                     }
+                    Err(netcore::BindError::NoMemory) => {
+                        close_all(hs);
+                        return self.reply(rq, txid, pn::status::NO_MEMORY, &[]);
+                    }
                     Err(netcore::BindError::NoPorts) => {
                         close_all(hs);
                         return self.reply(rq, txid, pn::status::NO_BUFFERS, &[]);
@@ -1044,15 +1041,10 @@ impl Netd {
                 if class != Class::Config {
                     return self.reply(rq, txid, pn::status::REFUSED, &[]);
                 }
-                // (the table's rows and the reply are built here: a heap with no room for them is a plain refusal, not an abort)
-                if !svc::Room::room(
-                    &mut rt::service::HeapRoom,
-                    2 * (4 + 24 * pn::limits::ARP_MAX),
-                ) {
-                    return self.reply(rq, txid, pn::status::NO_MEMORY, &[]);
-                }
-                let t = self.net.arp_table(now_ns());
-                self.reply_body(rq, txid, pn::encode_arp(&t));
+                // (the table's rows are copied out and the reply built here: a heap with no room for them is a plain refusal)
+                let reply = FVec::try_collect(self.net.arp_table(now_ns()))
+                    .and_then(|t| pn::encode_arp(&t));
+                self.reply_body(rq, txid, reply);
             }
             Request::GetStats => {
                 if class != Class::Config {
@@ -2076,7 +2068,7 @@ impl Netd {
     /// costs two comparisons.
     fn grant_growth(&mut self) {
         if self.net.tcp_has_wants() {
-            for (id, snd, rcv) in self.net.take_tcp_buffer_wants() {
+            while let Some((id, snd, rcv)) = self.net.next_tcp_buffer_want() {
                 self.try_grow(id, snd, rcv, true);
             }
         }
@@ -2102,14 +2094,8 @@ impl Netd {
     }
 
     fn drain_tcp(&mut self) {
-        loop {
-            let events = self.net.take_tcp_events();
-            if events.is_empty() {
-                break;
-            }
-            for ev in events {
-                self.tcp_event(ev);
-            }
+        while let Some(ev) = self.net.next_tcp_event() {
+            self.tcp_event(ev);
         }
     }
 
@@ -2345,7 +2331,7 @@ impl Netd {
 
     /// The streams of the connections that segments have arrived for are ready.
     fn take_ready_conns(&mut self) {
-        for id in self.net.take_tcp_ready() {
+        while let Some(id) = self.net.next_tcp_ready() {
             if let Some(&key) = self.streams.get(&id) {
                 self.ready_stream(key);
             }
@@ -2881,24 +2867,25 @@ pub fn app_main() -> i32 {
         max_orphans: usize::try_from(budget.max_orphans).unwrap_or(usize::MAX),
         max_tw: usize::try_from(budget.max_tw).unwrap_or(usize::MAX),
     });
-    // The frames the core may hold (queued packets, the transmit queue, the loopback queues) are bounded by an eighth of the pool, charged to the
-    // pool now: its arithmetic stays exact, and a datagram storm to neighbours that do not answer cannot grow the stack past its budget.
+    // The frames the core may hold (queued packets, the transmit queue, the loopback queues) are slots of one slab, made now from at most an
+    // eighth of the pool and charged to the pool: its arithmetic stays exact, and a datagram storm to neighbours that do not answer cannot grow
+    // the stack past its budget. (Startup: a stack with no room for them ends.)
+    let Ok(frames) = d
+        .net
+        .reserve_frames(usize::try_from(budget.frames).unwrap_or(usize::MAX))
+    else {
+        return EXIT_NO_BUDGET;
+    };
     if d.core
         .accounts()
-        .charge_stream(svc::ROOT, budget.frames)
+        .charge_stream(svc::ROOT, frames as u64)
         .is_err()
     {
         return EXIT_NO_BUDGET;
     }
-    d.net
-        .set_frame_budget(usize::try_from(budget.frames).unwrap_or(usize::MAX));
     d.note_pool();
-    rt::println!(
-        "netd: frame budget {} bytes (an eighth of the pool)",
-        budget.frames
-    );
+    rt::println!("netd: frame slab {frames} bytes (at most an eighth of the pool)");
     d.net.set_conn_bytes(CONN_BYTES as usize);
-    d.net.set_node_room(Some(heap_room));
     rt::println!(
         "netd: pool {} bytes (limit in force {} pages, used {}, ram {} pages), {} orphans, {} TIME-WAIT",
         budget.pool,

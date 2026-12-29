@@ -1,4 +1,6 @@
 //! H4 of NET-SPEC 12.1: scripted packet tests. Exact frames in, exact frames and events out, with a controlled clock.
+mod common;
+use common::{CoreExt, Event};
 use netcore::*;
 use netwire::{arp, eth, icmp, ipv4, udp, BROADCAST_IP, BROADCAST_MAC};
 
@@ -276,7 +278,7 @@ fn the_neighbour_table_holds_1024_and_evicts_the_soonest_to_expire() {
     learn_host(&mut c, host(NEIGH_MAX), 2000 * MS);
     assert_eq!(c.arp_len(), NEIGH_MAX, "never above the bound");
     assert_eq!(c.counters().arp_evictions, 1);
-    let table = c.arp_table(2000 * MS);
+    let table: Vec<_> = c.arp_table(2000 * MS).collect();
     assert_eq!(table.len(), NEIGH_MAX);
     assert!(
         !table.iter().any(|e| e.0 == host(0)),
@@ -325,7 +327,7 @@ fn an_unresolved_neighbour_queues_212992_bytes_and_drops_the_oldest() {
         .collect();
     assert_eq!(sent, (300 - fit as u16..300).collect::<Vec<_>>());
     assert_eq!(c.pending_len(), 0);
-    assert_eq!(c.frame_bytes(), 0);
+    assert_eq!(c.frames_held(), 0);
     c.check_frame_bytes().unwrap();
 }
 
@@ -341,7 +343,7 @@ fn a_table_full_of_resolving_entries_refuses_a_new_one() {
     }
     assert_eq!(c.pending_len(), NEIGH_MAX);
     assert_eq!(c.counters().arp_table_full, 0);
-    let before = c.frame_bytes();
+    let before = c.frames_held();
     assert_eq!(
         c.send_udp(ep, host(NEIGH_MAX), 9, b"x", 0, 0),
         Err(SendError::NoBuffers),
@@ -349,7 +351,7 @@ fn a_table_full_of_resolving_entries_refuses_a_new_one() {
     );
     assert_eq!(c.counters().arp_table_full, 1);
     assert_eq!(c.pending_len(), NEIGH_MAX, "its packet was not kept");
-    assert_eq!(c.frame_bytes(), before);
+    assert_eq!(c.frames_held(), before);
     // a neighbour already being resolved still takes packets
     c.send_udp(ep, host(5), 9, b"y", 0, 0).unwrap();
     assert_eq!(c.pending_len(), NEIGH_MAX + 1);
@@ -371,44 +373,6 @@ fn a_table_full_of_resolving_entries_refuses_a_new_one() {
     c.check_frame_bytes().unwrap();
 }
 
-/// What the heap says to `set_node_room`'s probe (a plain function cannot capture).
-static HEAP_HAS_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-fn heap_probe(_size: usize, _count: usize) -> bool {
-    HEAP_HAS_ROOM.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-#[test]
-fn a_heap_with_no_room_refuses_a_send_and_an_answer_and_changes_nothing() {
-    use std::sync::atomic::Ordering::SeqCst;
-    let mut c = up();
-    c.set_node_room(Some(heap_probe));
-    let (ep, _) = c.open_udp(0, None, false).unwrap();
-    HEAP_HAS_ROOM.store(false, SeqCst);
-    assert_eq!(
-        c.send_udp(ep, PEER, 9, b"x", 1, 0),
-        Err(SendError::NoMemory),
-        "ENOMEM, not an abort"
-    );
-    assert_eq!(c.counters().arp_no_memory, 1);
-    assert_eq!(
-        (c.pending_len(), c.resolving_len(), c.frame_bytes()),
-        (0, 0, 0)
-    );
-    HEAP_HAS_ROOM.store(true, SeqCst);
-    c.send_udp(ep, PEER, 9, b"x", 1, 0).unwrap();
-    drain(&mut c, 0);
-    // the answer comes while the heap has no room for its row: not learned, the packet still waits, and nothing is lost
-    HEAP_HAS_ROOM.store(false, SeqCst);
-    learn_host(&mut c, PEER, 10);
-    assert_eq!((c.arp_len(), c.resolving_len(), c.pending_len()), (0, 1, 1));
-    c.check_frame_bytes().unwrap();
-    HEAP_HAS_ROOM.store(true, SeqCst);
-    learn_host(&mut c, PEER, 20);
-    assert_eq!((c.arp_len(), c.resolving_len(), c.pending_len()), (1, 0, 0));
-    assert_eq!(drain(&mut c, 20).len(), 1, "the packet went out");
-    c.check_frame_bytes().unwrap();
-}
-
 #[test]
 fn the_tx_queue_holds_1000_frames() {
     assert_eq!(TX_QUEUE_MAX, 1000);
@@ -420,46 +384,53 @@ fn the_tx_queue_holds_1000_frames() {
     }
     assert_eq!(c.tx_queue_len(), 1000);
     assert_eq!(c.counters().tx_queue_full, 100);
-    assert_eq!(c.frame_bytes(), 1000 * (14 + 20 + 8 + 100));
+    assert_eq!(c.frames_held(), 1000);
     c.check_frame_bytes().unwrap();
     let mut d = Dev::default();
     c.egress(&mut d, 0, 2000);
     assert_eq!(d.sent.len(), 1000);
-    assert_eq!(c.frame_bytes(), 0);
+    assert_eq!(c.frames_held(), 0);
 }
 
 #[test]
 fn the_frame_budget_drops_and_counts() {
     let mut c = up();
     learn_host(&mut c, PEER, 0);
-    // a frame of a 1,000-byte datagram is 14 + 20 + 8 + 1000 = 1042 bytes: nine fit in 10,000
-    c.set_frame_budget(10_000);
+    // every frame held takes one slot, whatever its length: nine slots
+    c.set_frame_budget(9 * FRAME_SLOT_BYTES);
     let (ep, _) = c.open_udp(0, None, false).unwrap();
     for i in 0..12u32 {
-        c.send_udp(ep, PEER, 9, &[1; 1000], i, 0).unwrap();
+        let r = c.send_udp(ep, PEER, 9, &[1; 1000], i, 0);
+        // (a send with a cookie is told: netd turns it into `SendFailed`)
+        assert_eq!(
+            r,
+            if i < 9 {
+                Ok(())
+            } else {
+                Err(SendError::NoBuffers)
+            }
+        );
     }
     assert_eq!(c.tx_queue_len(), 9);
     assert_eq!(c.counters().frame_budget_drops, 3);
-    assert_eq!(c.frame_bytes(), 9 * 1042);
+    assert_eq!(c.frames_held(), 9);
     c.check_frame_bytes().unwrap();
-    // an unresolved neighbour's packets count, each with its overhead
+    // nor does a neighbour being resolved get one
     let far = [10, 0, 2, 90];
-    c.send_udp(ep, far, 9, &[2; 100], 0, 0).unwrap();
-    let kept = c.frame_bytes();
-    // (its ARP request is a 60-byte frame, and the datagram's packet is 20 + 8 + 100 bytes)
-    assert_eq!(kept, 9 * 1042 + 60 + 128 + PENDING_OVERHEAD);
-    assert_eq!(c.pending_len(), 1);
-    // frames leave: the room comes back
+    assert_eq!(
+        c.send_udp(ep, far, 9, &[2; 100], 0, 0),
+        Err(SendError::NoBuffers)
+    );
+    assert_eq!((c.pending_len(), c.resolving_len()), (0, 0));
+    // frames leave: the slots come back
     let mut d = Dev::default();
     c.egress(&mut d, 0, 100);
-    assert_eq!(d.sent.len(), 10);
-    assert_eq!(c.frame_bytes(), 128 + PENDING_OVERHEAD);
-    c.send_udp(ep, PEER, 9, &[1; 1000], 0, 1).unwrap();
-    assert_eq!(
-        c.counters().frame_budget_drops,
-        3,
-        "room again: no new drop"
-    );
+    assert_eq!(d.sent.len(), 9);
+    assert_eq!(c.frames_held(), 0);
+    let dropped = c.counters().frame_budget_drops;
+    c.send_udp(ep, far, 9, &[2; 100], 0, 1).unwrap();
+    assert_eq!(c.frames_held(), 2, "the packet and its ARP request");
+    assert_eq!(c.counters().frame_budget_drops, dropped, "room again");
     c.check_frame_bytes().unwrap();
 }
 
@@ -512,16 +483,15 @@ fn close_reads(neighbours: usize) -> (u64, u64) {
         }
     }
     assert_eq!(c.pending_len(), 51 * neighbours);
-    let bytes_before = c.frame_bytes();
-    let b_bytes = neighbours * (20 + 8 + 1 + PENDING_OVERHEAD);
+    let frames_before = c.frames_held();
     let visits = c.neigh_visits();
     c.close(b);
     let read = c.neigh_visits() - visits;
     assert_eq!(c.pending_len(), 50 * neighbours, "only B's packets went");
     assert_eq!(
-        bytes_before - c.frame_bytes(),
-        b_bytes,
-        "the frame total fell by exactly B's packets"
+        frames_before - c.frames_held(),
+        neighbours,
+        "exactly B's slots came free"
     );
     c.check_frame_bytes().unwrap();
     // every A packet is still queued, in order: an answer sends them oldest first

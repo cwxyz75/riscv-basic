@@ -662,6 +662,9 @@ version = "0.1.0"
 name = "netcore"
 version = "0.1.0"
 dependencies = [
+ "failalloc",
+ "falloc",
+ "netcore",
  "netsim",
  "nettcp",
  "netwire",
