@@ -180,7 +180,7 @@ fn with_answer(f: impl FnOnce(&mut kcore::observe::View<'_, ipc::KObj>)) {
     let (Some(shared), Some(timers)) = (obj_shared(), super::hot::hot_timers()) else {
         return;
     };
-    // (the answer's room is the kernel's own, as `kernel_write`'s: a wake past it is owed on its record and made by `take_owed` below)
+    // (the answer's room is the kernel's own, as `kernel_write`'s: a wake past it goes on the answer's chain and is made by `drain_wakes` below)
     let Ok(mut ans) = crate::heap::nofail(|| {
         kcore::fbox::FBox::try_new_with(kcore::observe::Answer::new).map_err(|_| Status::NoMemory)
     }) else {
@@ -197,9 +197,7 @@ fn with_answer(f: impl FnOnce(&mut kcore::observe::View<'_, ipc::KObj>)) {
     if !ans.is_empty() {
         crate::heap::nofail(|| {
             ans.threads().slices().for_each(super::wake::wake_ids);
-            if ans.owed() {
-                shared.take_owed(&mut |t| super::wake::wake_ids(&[t]));
-            }
+            ans.drain_wakes(shared.recs(), &mut |t| super::wake::wake_ids(&[t]));
         });
         ans.clear();
     }
@@ -253,7 +251,7 @@ fn kernel_write(end: ObjId, msg: &[u8]) -> Result<(), Status> {
     };
     // (AVR1: the request's staging is the kernel's own, from the class-N reserve (KT9): a refusal of the write is for a full queue or a closed peer only, so a
     // request is never left unsent for want of 40 bytes of heap, with no tick to try it again. The answer's room for wakes is best effort: a wake past it
-    // is owed on its record and made by `take_owed` below, none is lost)
+    // goes on the answer's chain and is made by `drain_wakes` below, none is lost)
     let (data, mut ans) = crate::heap::nofail(|| -> Result<_, Status> {
         let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         data.try_reserve_exact(msg.len())
@@ -273,9 +271,7 @@ fn kernel_write(end: ObjId, msg: &[u8]) -> Result<(), Status> {
     if !ans.is_empty() {
         crate::heap::nofail(|| {
             ans.threads().slices().for_each(super::wake::wake_ids);
-            if ans.owed() {
-                shared.take_owed(&mut |t| super::wake::wake_ids(&[t]));
-            }
+            ans.drain_wakes(shared.recs(), &mut |t| super::wake::wake_ids(&[t]));
         });
         ans.clear();
     }

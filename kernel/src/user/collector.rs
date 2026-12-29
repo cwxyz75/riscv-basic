@@ -394,9 +394,7 @@ fn deliver(
     if !ans.is_empty() {
         crate::heap::nofail(|| {
             ans.threads().slices().for_each(thread::wake_many);
-            if ans.owed() {
-                shared.take_owed(&mut |t| thread::wake_many(&[t]));
-            }
+            ans.drain_wakes(shared.recs(), &mut |t| thread::wake_many(&[t]));
         });
         debug_assert!(
             !ans.needs_full_after(),

@@ -72,6 +72,9 @@ count-visits = ["falloc/count-visits"]
 # kick is never made, the lift's reset is a plain store, a helper is refused while the worker runs an item
 # ORG2's negative controls (each must fail its test): the observer free stack's head without its tag (`observer_concurrency`, shuttle), ...
 fault-obs-stack-no-tag = []
+# WN1's negative control (`observer_concurrency`, the wake chain must fail with it): the append to an answer's chain claims a record that is on another
+# answer's chain already, and rewrites its link
+fault-wake-chain-no-flag = []
 # SIO1's negative controls (`ring_concurrency`, loom and shuttle, must fail with each): the producer reads the consumer's waiting flag before it publishes,
 # and a side that says it sleeps does not look again
 fault-ring-flag-early = ["kshared/fault-ring-flag-early"]

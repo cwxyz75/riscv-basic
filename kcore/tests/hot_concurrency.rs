@@ -384,12 +384,10 @@ fn wake(w: &World, ids: &[u64]) {
     }
 }
 
-/// The wakes of a hot call's answer: the threads it names, and those it owed (`Shared::take_owed`).
-fn act(w: &World, ans: &Answer) {
+/// The wakes of a hot call's answer: the threads it names, and those on its chain (`Answer::drain_wakes`).
+fn act(w: &World, ans: &mut Answer) {
     let mut ids: Vec<u64> = ans.threads().iter().copied().collect();
-    if ans.owed() {
-        w.shared.take_owed(&mut |t| ids.push(t));
-    }
+    ans.drain_wakes(w.shared.recs(), &mut |t| ids.push(t));
     wake(w, &ids);
 }
 
@@ -469,7 +467,7 @@ fn writer(w: Arc<World>, mut jobs: Jobs) {
             wake(&w, &[WAITER]);
         }
     } else {
-        act(&w, &ans);
+        act(&w, &mut ans);
     }
     finished(&w);
 }

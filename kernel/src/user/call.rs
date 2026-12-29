@@ -242,7 +242,7 @@ fn settle(reg: &kcore::object::Registry<ipc::KObj>, sec: &mut FBox<Section>) {
 }
 
 /// A section for work that cannot be refused (a thread's end, a teardown, a cleanup, a payment): the hart's spare, or a new one from the class-N
-/// reserve. Its room for wakes is made if there is memory for it: a wake past the room is owed on its record and made by `take_owed`.
+/// reserve. Its room for wakes is made if there is memory for it: a wake past the room goes on the answer's chain (`wake_answer`).
 #[allow(clippy::expect_used)] // INVARIANT: a section is small, and the class-N reserve is there for what cannot be refused (KT9)
 pub(super) fn ending_section() -> FBox<Section> {
     let mut sec = take_section().unwrap_or_else(|| {
@@ -348,9 +348,13 @@ pub(super) fn wake_answer(
                     thread::wake_many(s);
                 }
             }
-            if ans.owed() {
-                reg.shared().take_owed(&mut |t| thread::wake_many(&[t]));
-            }
+            ans.drain_wakes(reg.shared().recs(), &mut |t| {
+                if sync {
+                    thread::wake_many_sync(&[t]);
+                } else {
+                    thread::wake_many(&[t]);
+                }
+            });
         })
     });
     ans.clear();
