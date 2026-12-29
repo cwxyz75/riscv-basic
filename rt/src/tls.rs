@@ -66,6 +66,8 @@ pub struct SignalState {
     pub mask: AtomicU64,
     /// The signals sent to this thread.
     pub pending: AtomicU64,
+    /// When each of them was last sent to it, by a count of the process's (the C library's edge-triggered looks at a signalfd).
+    pub stamp: [AtomicU64; 64],
     pub altstack_sp: usize,
     pub altstack_size: usize,
     pub altstack_flags: u32,
@@ -90,6 +92,7 @@ impl SignalState {
         SignalState {
             mask: AtomicU64::new(0),
             pending: AtomicU64::new(0),
+            stamp: [const { AtomicU64::new(0) }; 64],
             altstack_sp: 0,
             altstack_size: 0,
             altstack_flags: 0,

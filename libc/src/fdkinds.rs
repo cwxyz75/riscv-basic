@@ -400,7 +400,11 @@ impl Special {
 
     /// Sleep until `object` has one of `mask`; `Err(errno)`.
     fn sleep(object: u64, mask: u32) -> Result<(), c_int> {
-        match crate::sig::wait_any(&[(object, mask)], u64::MAX, true) {
+        Self::slept(crate::sig::wait_any(&[(object, mask)], u64::MAX, true))
+    }
+
+    fn slept(w: Wait) -> Result<(), c_int> {
+        match w {
             Wait::Interrupted => Err(EINTR),
             Wait::NoRoom => Err(ENOMEM),
             _ => Ok(()),
@@ -546,7 +550,10 @@ unsafe fn read_signals(s: &SignalSet, out: *mut u8, n: usize, flags: &Shared) ->
         if event == 0 {
             return fail(ENOMEM); // (no room for one in this `fork` child)
         }
-        if let Err(e) = Special::sleep(event, READABLE) {
+        if let Err(e) = Special::slept(crate::sig::wait_signalfd(
+            &[(event, READABLE)],
+            s.mask.load(Ordering::SeqCst),
+        )) {
             return fail(e);
         }
     }

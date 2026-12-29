@@ -490,6 +490,30 @@ fn own_sender(code: i8) -> Sender {
     }
 }
 
+/// The count of the signals sent to a thread.
+static SENT: AtomicU64 = AtomicU64::new(0);
+
+/// Make `sig` pending for the thread whose state is `to`. One that is pending already keeps when it was sent.
+pub(crate) fn send_to(to: &SignalState, sig: c_int) {
+    if to.pending.load(Ordering::SeqCst) & bit(sig) == 0 {
+        let now = SENT.fetch_add(1, Ordering::SeqCst) + 1;
+        to.stamp[sig as usize - 1].store(now, Ordering::SeqCst);
+        to.pending.fetch_or(bit(sig), Ordering::SeqCst);
+    }
+}
+
+/// The calling thread (a name for it), and when the newest of the signals of `mask` sent to it alone and still pending was sent (0: none is).
+pub(crate) fn own_newest(mask: u64) -> (usize, u64) {
+    let me = me();
+    let own = me.pending.load(Ordering::SeqCst) & mask;
+    let newest = (0..64)
+        .filter(|&s| own & (1 << s) != 0)
+        .map(|s| me.stamp[s].load(Ordering::SeqCst))
+        .max()
+        .unwrap_or(0);
+    (core::ptr::from_ref(me) as usize, newest)
+}
+
 /// A signal for the calling thread (`raise`, `abort`, `SIGPIPE`).
 fn post_thread(sig: c_int, code: i8) {
     let me = me();
@@ -501,7 +525,7 @@ fn post_thread(sig: c_int, code: i8) {
             Ordering::Relaxed,
         );
     }
-    me.pending.fetch_or(bit(sig), Ordering::SeqCst);
+    send_to(me, sig);
     drop(t);
 }
 
@@ -852,19 +876,25 @@ pub enum Wait {
 /// Wait until one of `items` (object, signal mask) is ready, `deadline` (absolute ms; `u64::MAX` for never) passes, or a
 /// signal's handler has run. With `restart`, a handler installed with `SA_RESTART` does not end the wait.
 pub fn wait_any(items: &[(u64, u32)], deadline: u64, restart: bool) -> Wait {
-    wait_from(None, items, &[], deadline, restart)
+    wait_from(None, items, &[], 0, deadline, restart)
+}
+
+/// [`wait_any`] for a read of a signalfd over `mask`: also over (`Ready`) once a signal of the mask is pending for the calling thread alone,
+/// which nothing that can be slept on says (a handler that runs here may send it).
+pub fn wait_signalfd(items: &[(u64, u32)], mask: u64) -> Wait {
+    wait_from(None, items, &[], mask, u64::MAX, true)
 }
 
 /// [`wait_any`], where item `i` waits for READABLE as **`bytes[i]` queued bytes** (D32; 0 or past the end of `bytes`: the object's own READABLE). The count is carried by the
 /// wait (`object_wait_bytes`, or the port binding the wait makes), never written to the object, so a thread that is killed or leaves by `siglongjmp` in the wait leaves nothing.
 pub fn wait_any_bytes(items: &[(u64, u32)], bytes: &[u64], deadline: u64, restart: bool) -> Wait {
-    wait_from(None, items, bytes, deadline, restart)
+    wait_from(None, items, bytes, 0, deadline, restart)
 }
 
 /// Wait until something was recorded after the count `seen` (`reactor::changes`, read before the caller looked at its
 /// children): then `Wait::Ready(0)`. Otherwise as [`wait_any`].
 pub fn wait_change(seen: u64, deadline: u64, restart: bool) -> Wait {
-    wait_from(Some(seen), &[], &[], deadline, restart)
+    wait_from(Some(seen), &[], &[], 0, deadline, restart)
 }
 
 /// The sleeps a blocking call of this process went to (a wait that found its condition ready is not one), and the objects they named: what a test reads with `__os_sleeps` and
@@ -888,6 +918,7 @@ fn wait_from(
     change: Option<u64>,
     items: &[(u64, u32)],
     bytes: &[u64],
+    own: u64,
     deadline: u64,
     restart: bool,
 ) -> Wait {
@@ -911,6 +942,9 @@ fn wait_from(
             if step(Answer::Wait, call, ran) == Step::Eintr {
                 return Wait::Interrupted;
             }
+        }
+        if own_pending() & own != 0 {
+            return Wait::Ready(0);
         }
         if change.is_some_and(|c| crate::reactor::changes() != c) {
             return Wait::Ready(0);

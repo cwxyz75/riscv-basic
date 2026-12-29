@@ -194,6 +194,8 @@ struct Reg {
     /// The marks of the look that last told POLLIN, and POLLOUT (edge registrations of stream ends; see [`Look::marks`]): the same count again is no new event.
     seen_in: Option<u64>,
     seen_out: Option<u64>,
+    /// For an edge registration of a signalfd, by thread: when the newest signal sent to that thread alone that it was told of was sent.
+    own_told: BTreeMap<usize, u64>,
 }
 
 impl Reg {
@@ -339,13 +341,15 @@ impl State {
         Ok(())
     }
 
-    /// The signalfd registrations that a signal sent to the calling thread alone makes readable, which no event says. An edge one is named when
-    /// such a signal is new to it (kept in `seen_in`, which only stream ends' looks use otherwise).
+    /// The signalfd registrations that a signal sent to the calling thread alone makes readable, which no event says. An edge one is named
+    /// while such a signal was sent after what this thread was last told of it ([`State::told_own`]). A thread with none looks at nothing.
     fn own_signals(&mut self) -> Vec<Id> {
-        let own = crate::sig::own_pending();
         let mut out = Vec::new();
+        if crate::sig::own_pending() == 0 {
+            return out;
+        }
         let garbage = &mut self.garbage;
-        for (id, reg) in &mut self.regs {
+        for (id, reg) in &self.regs {
             let Desc::Special(s) = &reg.desc else {
                 continue;
             };
@@ -353,18 +357,32 @@ impl State {
                 continue;
             }
             let Some(s) = s.upgrade() else { continue };
-            let bits = s.signal_mask().map_or(0, |m| m & own);
+            let (thread, newest) = crate::sig::own_newest(s.signal_mask().unwrap_or(0));
             garbage.push(Held::Special(s));
-            let new = if reg.edge() {
-                bits & !reg.seen_in.replace(bits).unwrap_or(0)
-            } else {
-                bits
-            };
-            if new != 0 {
+            let told = reg.own_told.get(&thread).copied().unwrap_or(0);
+            if newest > if reg.edge() { told } else { 0 } {
                 out.push(*id);
             }
         }
         out
+    }
+
+    /// Registration `id` is being reported to the calling thread: what was sent to it alone is told with it.
+    fn told_own(&mut self, id: Id) {
+        let Some(reg) = self.regs.get_mut(&id) else {
+            return;
+        };
+        let Desc::Special(s) = &reg.desc else {
+            return;
+        };
+        let Some(s) = s.upgrade() else { return };
+        if let (true, Some(mask)) = (reg.edge(), s.signal_mask()) {
+            let (thread, newest) = crate::sig::own_newest(mask);
+            if newest != 0 {
+                reg.own_told.insert(thread, newest);
+            }
+        }
+        self.garbage.push(Held::Special(s));
     }
 
     fn prune(&mut self, port: u64) {
@@ -870,6 +888,7 @@ impl Set {
             reg.armed = false;
             st.unbind(port, id);
         }
+        st.told_own(id);
         found.push(out);
         Ok(false)
     }
@@ -1238,6 +1257,7 @@ fn ask(set: &Set, weak: &Weak<Set>, asks: &BTreeMap<u64, Ask>) -> Result<(), c_i
                         told: 0,
                         seen_in: None,
                         seen_out: None,
+                        own_told: BTreeMap::new(),
                     },
                 );
             }
@@ -1478,6 +1498,7 @@ fn ctl(set: &Arc<Set>, op: c_int, fd: c_int, held: Held, ev: EpollEvent) -> Resu
                         told: 0,
                         seen_in: None,
                         seen_out: None,
+                        own_told: BTreeMap::new(),
                     },
                 );
                 st.arm(port, id, true).inspect_err(|_| {
@@ -1502,6 +1523,7 @@ fn ctl(set: &Arc<Set>, op: c_int, fd: c_int, held: Held, ev: EpollEvent) -> Resu
                     r.told = 0;
                     r.seen_in = None;
                     r.seen_out = None;
+                    r.own_told.clear();
                 }
                 st.arm(port, id, true)
             }

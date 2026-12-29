@@ -214,6 +214,11 @@ static void *looks(void *a) {
     return a;
 }
 
+static void sends(int sig) {
+    (void)sig;
+    raise(SIGUSR1);
+}
+
 static void signalfds(void) {
     sigset_t set, old;
     struct signalfd_siginfo info;
@@ -238,6 +243,42 @@ static void signalfds(void) {
     CHECK(read(sfd, &info, sizeof info) == sizeof info && info.ssi_signo == SIGUSR1);
     CHECK(poll(&p, 1, 0) == 0 && epoll_wait(ep, &got, 1, 0) == 0);
     close(ep);
+    /* edge-triggered: each sending is told, one read and sent again with no wait between too, and one that did not fit is told at the next */
+    {
+        sigset_t two;
+        int other, edge;
+        struct epoll_event et = {EPOLLIN | EPOLLET, {0}};
+        sigemptyset(&two);
+        sigaddset(&two, SIGUSR2);
+        CHECK(pthread_sigmask(SIG_BLOCK, &two, NULL) == 0);
+        CHECK((other = signalfd(-1, &two, 0)) >= 0);
+        CHECK((edge = epoll_create1(0)) >= 0);
+        CHECK(epoll_ctl(edge, EPOLL_CTL_ADD, sfd, &et) == 0);
+        CHECK(epoll_ctl(edge, EPOLL_CTL_ADD, other, &et) == 0);
+        CHECK(epoll_wait(edge, &got, 1, 0) == 0);
+        for (int i = 0; i < 2; i++) {
+            CHECK(raise(SIGUSR1) == 0);
+            CHECK(epoll_wait(edge, &got, 1, 2000) == 1);
+            CHECK(read(sfd, &info, sizeof info) == sizeof info);
+        }
+        CHECK(raise(SIGUSR1) == 0 && raise(SIGUSR2) == 0);
+        CHECK(epoll_wait(edge, &got, 1, 2000) == 1);
+        CHECK(epoll_wait(edge, &got, 1, 2000) == 1);
+        CHECK(epoll_wait(edge, &got, 1, 0) == 0);
+        CHECK(read(sfd, &info, sizeof info) == sizeof info && read(other, &info, sizeof info) == sizeof info);
+        close(edge);
+        close(other);
+    }
+    /* a blocking read is woken by what a handler that ran in it sent to the thread */
+    {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_handler = sends;
+        sa.sa_flags = SA_RESTART;
+        CHECK(sigaction(SIGALRM, &sa, NULL) == 0);
+        alarm(1);
+        CHECK(read(sfd, &info, sizeof info) == sizeof info && info.ssi_signo == SIGUSR1);
+    }
     close(sfd);
     CHECK(pthread_sigmask(SIG_SETMASK, &old, NULL) == 0);
 }
