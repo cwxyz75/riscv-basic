@@ -164,6 +164,10 @@ pub trait Env {
     fn prepare_park(&self, w: Self::Waker);
     /// Sleep until unparked or `deadline` passes. May return early.
     fn park(&self, w: Self::Waker, deadline: u64);
+    /// Whether a signal's interrupt ended the last [`Env::wait_port`] or [`Env::park`] (asked once after each).
+    fn interrupted(&self) -> bool {
+        false
+    }
     /// Locked.
     fn unpark(&self, w: Self::Waker);
     fn expired(&self, deadline: u64) -> bool;
@@ -360,6 +364,8 @@ pub fn wait_bytes<E: Env>(
                 env.park(waker, deadline);
             }
         }
+        // (a signal's interrupt ended the sleep: the caller looks at its signals, and waits again if it is to)
+        let interrupted = sleep && env.interrupted();
         sleep = true;
         let done = env.locked(|s| {
             leads = *s.leader.get_or_insert(serial) == serial;
@@ -376,7 +382,7 @@ pub fn wait_bytes<E: Env>(
                 .and_then(|w| w.ready);
             let done = if let Some(i) = ready {
                 Some(Outcome::Ready(i))
-            } else if news(env) {
+            } else if news(env) || interrupted {
                 Some(Outcome::Changed)
             } else if env.expired(deadline) {
                 Some(Outcome::Timeout)

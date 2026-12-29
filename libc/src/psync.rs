@@ -6,6 +6,7 @@
 //! each wake names the kind it wants (the protocol is `kshared::usync`'s).
 
 use crate::errno;
+use crate::sync::Mutex;
 use crate::thread::{deadline_of_ptr, wait_on, wake_on, Timespec};
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_uint, c_void};
@@ -13,7 +14,6 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use kshared::usync;
 use rt::abi::futex_flags::SHARED;
 use rt::abi::status::Status;
-use rt::sync::Mutex;
 
 const EBUSY: c_int = 16;
 const EINVAL: c_int = 22;
@@ -464,11 +464,17 @@ unsafe fn sem_take(s: *mut Sem, wait: Wait) -> c_int {
             Wait::Until(ms) => ms,
         };
         (*s).word.fetch_add(SEM_WAITER, Ordering::SeqCst);
+        crate::sig::clear_ran();
         let r = wait_on((*s).futex(), 0, deadline, flags);
         (*s).word.fetch_sub(SEM_WAITER, Ordering::SeqCst);
         match crate::thread::wait_result(r) {
             Ok(Status::TimedOut) => {
                 errno::set(ETIMEDOUT);
+                return -1;
+            }
+            // (`sem_wait` is EINTR after any handler, `SA_RESTART` or not: USER-VIEW-SPEC "EINTR")
+            Ok(Status::Interrupted) if !crate::sig::ran_no_handler() => {
+                errno::set(4);
                 return -1;
             }
             Ok(_) => {}
@@ -593,6 +599,7 @@ const O_TRUNC: c_int = 0x200;
 /// (`EINVAL` for any other bit); the name is `/NAME` as for `sem_open`.
 #[no_mangle]
 pub unsafe extern "C" fn shm_open(name: *const c_char, oflag: c_int, mode: c_uint) -> c_int {
+    let _entry = crate::sig::enter();
     let (path, _) = match named_path_in(name, b"/tmp/shm.") {
         Ok(p) => p,
         Err(e) => {
@@ -614,6 +621,7 @@ pub unsafe extern "C" fn shm_open(name: *const c_char, oflag: c_int, mode: c_uin
 /// `shm_unlink(name)`: remove the name; mappings and descriptors already made keep the object. `ENOENT` for a name nobody made.
 #[no_mangle]
 pub unsafe extern "C" fn shm_unlink(name: *const c_char) -> c_int {
+    let _entry = crate::sig::enter();
     match named_path_in(name, b"/tmp/shm.") {
         Ok((path, _)) => crate::fd::unlink(path.as_ptr() as *const c_char),
         Err(e) => {
@@ -699,6 +707,7 @@ pub unsafe extern "C" fn sem_open(
     _mode: c_uint,
     value: c_uint,
 ) -> *mut Sem {
+    let _entry = crate::sig::enter();
     let failed = core::ptr::null_mut();
     let (path, key) = match named_path(name) {
         Ok(p) => p,
@@ -797,6 +806,7 @@ pub unsafe extern "C" fn sem_open(
 /// Close one open of a named semaphore: the last close in the process unmaps it. `-1` (`EINVAL`) for a pointer `sem_open` did not return.
 #[no_mangle]
 pub unsafe extern "C" fn sem_close(s: *mut Sem) -> c_int {
+    let _entry = crate::sig::enter();
     let mut table = NAMED.lock();
     let Some(at) = table.iter().position(|n| n.sem == s as usize) else {
         errno::set(EINVAL);
@@ -813,6 +823,7 @@ pub unsafe extern "C" fn sem_close(s: *mut Sem) -> c_int {
 /// Remove a name: later opens do not find it (the semaphore lives on for those that have it open). `ENOENT` for a name nobody made.
 #[no_mangle]
 pub unsafe extern "C" fn sem_unlink(name: *const c_char) -> c_int {
+    let _entry = crate::sig::enter();
     let (path, key) = match named_path(name) {
         Ok(p) => p,
         Err(e) => {

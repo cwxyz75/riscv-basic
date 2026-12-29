@@ -27,6 +27,7 @@ pub(crate) mod locks;
 use crate::descflags::{Shared, NONBLOCK};
 use crate::errno;
 use crate::poll::{Look, Watchers};
+use crate::sync::Mutex;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_long, c_void};
@@ -36,7 +37,6 @@ use proto::file::{flags as pf, rights, status as ps, MAX_IO};
 use rt::abi::rights::Rights;
 use rt::abi::status::Status;
 use rt::fs::Fs;
-use rt::sync::Mutex;
 use sockshim::{Kind, Local};
 use waitcore::bindset::Watch;
 
@@ -294,7 +294,7 @@ impl File {
             } else {
                 off + done as u64
             };
-            let r = rt::sys::stream_xfer(self.stream, false, rest.as_mut_ptr(), rest.len(), at);
+            let r = rt::rpc::stream_xfer(self.stream, false, rest.as_mut_ptr(), rest.len(), at);
             if r.status != 0 {
                 return if done == 0 {
                     Err(stream_err(r.status))
@@ -328,7 +328,7 @@ impl File {
                 off + done as u64
             };
             let r =
-                rt::sys::stream_xfer(self.stream, true, rest.as_ptr() as *mut u8, rest.len(), at);
+                rt::rpc::stream_xfer(self.stream, true, rest.as_ptr() as *mut u8, rest.len(), at);
             if r.status != 0 {
                 match room.after(self.ch, self.stream, r.status, r.a2, at, rest.len()) {
                     Ok(true) => continue,
@@ -796,6 +796,7 @@ pub unsafe extern "C" fn socketpair(
     protocol: c_int,
     fds: *mut c_int,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     const AF_UNIX: c_int = 1;
     if domain != AF_UNIX {
         errno::set(97); // EAFNOSUPPORT
@@ -843,9 +844,9 @@ pub(crate) fn errno_of(status: i32) -> c_int {
         -19 => 28,          // ENOSPC: NoSpace, a stream write that a full volume refused (STR10)
         -20 => 105, // ENOBUFS: Budget, a write the server's own budget of unwritten data refused (STR10)
         -9 => 27,   // EFBIG: TOO_BIG, a stream write past the largest size a file may have
-        -14 => 4,   // EINTR: a stream call that a signal interrupted (no byte had moved)
+        -14 | -18 => 4, // EINTR: a call that a signal interrupted (no byte had moved), or whose request was not read (NOT_DELIVERED)
         -5 | -15 => 12, // ENOMEM: NO_MEMORY and QUOTA (OD188)
-        _ => 5,     // EIO
+        _ => 5,         // EIO
     }
 }
 
@@ -1072,6 +1073,7 @@ pub const AT_FDCWD: c_int = -100;
 
 #[no_mangle]
 pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, _mode: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     open_bytes(path_or!(path, -1), flags)
 }
 
@@ -1213,6 +1215,7 @@ pub unsafe extern "C" fn openat(
     flags: c_int,
     _mode: c_int,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     let p = path_or!(path, -1);
     if p.first() == Some(&b'/') || dirfd == AT_FDCWD {
         return open_bytes(p, flags);
@@ -1244,6 +1247,7 @@ fn open_cwd(table: Option<&pathres::Table>, p: &[u8]) -> Result<(Fs, pathres::Co
 /// `chdir`: open the directory (following links), make it the cwd and remember its path.
 #[no_mangle]
 pub unsafe extern "C" fn chdir(path: *const c_char) -> c_int {
+    let _entry = crate::sig::enter();
     let p = path_or!(path, -1);
     match open_cwd(None, p) {
         Ok((fs, abs)) => {
@@ -1276,6 +1280,7 @@ pub(crate) fn adopt_cwd(h: u64, path: &[u8]) {
 /// `getcwd`: the cwd as an absolute path string; `ENOENT` if the program was not told its cwd.
 #[no_mangle]
 pub unsafe extern "C" fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char {
+    let _entry = crate::sig::enter();
     let cwd = TABLE.lock().cwd.clone();
     let Some(cwd) = cwd else {
         errno::set(2);
@@ -1293,6 +1298,7 @@ pub unsafe extern "C" fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn close(fd: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     let e = usize::try_from(fd).ok().and_then(|i| FDS.lock().take(i));
     match e {
         // (dropped with no lock held: the last descriptor of a description closes it; a call another thread is inside holds it
@@ -1334,11 +1340,13 @@ fn read_probe() {
 /// How often this process has taken the allocator's central lock (a test reads it).
 #[no_mangle]
 pub extern "C" fn __os_heap_central_takes() -> core::ffi::c_ulong {
+    let _entry = crate::sig::enter();
     rt::heap::HEAP.central_takes() as core::ffi::c_ulong
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
+    let _entry = crate::sig::enter();
     let Some(entry) = lookup(fd) else {
         errno::set(9);
         return -1;
@@ -1426,6 +1434,7 @@ fn write_at(ch: u64, off: u64, data: &[u8]) -> Result<usize, i32> {
 
 #[no_mangle]
 pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize {
+    let _entry = crate::sig::enter();
     let data: &[u8] = if n == 0 {
         &[]
     } else {
@@ -1693,6 +1702,9 @@ pub(crate) fn writev_file<'a>(
             ];
             let r = rt::sys::stream_writev(f.stream, args.as_ptr(), rt::abi::stream::ARGS_BYTES);
             if r.status != 0 {
+                if rt::rpc::ran_handlers(r.status) {
+                    continue;
+                }
                 match room.after(
                     f.ch,
                     f.stream,
@@ -1778,6 +1790,7 @@ fn write_at_end(ch: u64, data: &[u8]) -> Result<(usize, u64), i32> {
 /// `pread`: read at `off` of a file without moving the descriptor's offset (`ESPIPE` for a stream or a socket).
 #[no_mangle]
 pub unsafe extern "C" fn pread(fd: c_int, buf: *mut c_void, n: usize, off: c_long) -> isize {
+    let _entry = crate::sig::enter();
     if off < 0 {
         errno::set(22);
         return -1;
@@ -1811,6 +1824,7 @@ pub unsafe extern "C" fn pread(fd: c_int, buf: *mut c_void, n: usize, off: c_lon
 /// `pwrite`: write at `off` of a file without moving the descriptor's offset (and without appending: the offset is the offset).
 #[no_mangle]
 pub unsafe extern "C" fn pwrite(fd: c_int, buf: *const c_void, n: usize, off: c_long) -> isize {
+    let _entry = crate::sig::enter();
     if off < 0 {
         errno::set(22);
         return -1;
@@ -1848,6 +1862,7 @@ pub const SEEK_END: c_int = 2;
 
 #[no_mangle]
 pub extern "C" fn lseek(fd: c_int, off: c_long, whence: c_int) -> c_long {
+    let _entry = crate::sig::enter();
     let Some(f) = file(fd) else {
         errno::set(if fd < 3 { 29 } else { 9 }); // ESPIPE / EBADF
         return -1;
@@ -1894,6 +1909,7 @@ pub extern "C" fn lseek(fd: c_int, off: c_long, whence: c_int) -> c_long {
 /// `ftruncate`: set the size of an open file (the server grows with zeros or cuts).
 #[no_mangle]
 pub extern "C" fn ftruncate(fd: c_int, len: c_long) -> c_int {
+    let _entry = crate::sig::enter();
     let Some(f) = file(fd) else {
         errno::set(22);
         return -1;
@@ -1921,6 +1937,7 @@ pub extern "C" fn ftruncate(fd: c_int, len: c_long) -> c_int {
 /// a socket has nothing to commit.
 #[no_mangle]
 pub extern "C" fn fsync(fd: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     match lookup(fd) {
         Some(Entry::File(f)) if f.vmo != 0 => 0, // (a memfd has nothing to commit)
         Some(Entry::File(f)) => match conn(f.ch).sync() {
@@ -1937,6 +1954,7 @@ pub extern "C" fn fsync(fd: c_int) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn fdatasync(fd: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     fsync(fd)
 }
 
@@ -2166,12 +2184,14 @@ impl Spawned {
 /// two-way, so a pipe is one used one way).
 #[no_mangle]
 pub unsafe extern "C" fn pipe(fds: *mut c_int) -> c_int {
+    let _entry = crate::sig::enter();
     pipe2(fds, 0)
 }
 
 /// `pipe2`: `pipe` with `O_CLOEXEC` (both descriptors close-on-exec) and `O_NONBLOCK` (both ends non-blocking). Packet mode (`O_DIRECT`) is not here: `EINVAL`.
 #[no_mangle]
 pub unsafe extern "C" fn pipe2(fds: *mut c_int, flags: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     const O_NONBLOCK: c_int = 0o4000;
     if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
         errno::set(22);
@@ -2254,6 +2274,7 @@ pub fn vfork_leave() {
 /// defaults.
 #[no_mangle]
 pub extern "C" fn fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
+    let _entry = crate::sig::enter();
     // F_GETLK, F_SETLK, F_SETLKW (STR13): record locks held through the file's server (`locks.rs`); `arg` is the pointer to the `struct flock`.
     if (5..=7).contains(&cmd) {
         return locks::fcntl_lock(fd, cmd, arg);
@@ -2474,6 +2495,7 @@ pub fn is_tty(fd: c_int) -> bool {
 
 #[no_mangle]
 pub extern "C" fn isatty(fd: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     let tty = is_tty(fd);
     if !tty {
         errno::set(25); // ENOTTY
@@ -2509,6 +2531,7 @@ fn with_parent<R>(
 
 #[no_mangle]
 pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
+    let _entry = crate::sig::enter();
     unlink_b(path_or!(path, -1))
 }
 
@@ -2524,11 +2547,13 @@ pub(crate) fn unlink_b(p: &[u8]) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
+    let _entry = crate::sig::enter();
     unlink(path)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn mkdir(path: *const c_char, mode: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     mkdir_b(path_or!(path, -1), mode)
 }
 
@@ -2775,6 +2800,7 @@ fn pc_value(name: c_int) -> core::ffi::c_long {
 /// `pathconf`: `path` is resolved as `stat` does and fails as `stat` would; then the figure for `name`.
 #[no_mangle]
 pub unsafe extern "C" fn pathconf(path: *const c_char, name: c_int) -> core::ffi::c_long {
+    let _entry = crate::sig::enter();
     let mut st = core::mem::MaybeUninit::<Stat>::zeroed();
     if stat_path(path, st.as_mut_ptr(), false) != 0 {
         return -1;
@@ -2785,6 +2811,7 @@ pub unsafe extern "C" fn pathconf(path: *const c_char, name: c_int) -> core::ffi
 /// `fpathconf`: `EBADF` for a descriptor that is not open, else the figure for `name`.
 #[no_mangle]
 pub extern "C" fn fpathconf(fd: c_int, name: c_int) -> core::ffi::c_long {
+    let _entry = crate::sig::enter();
     if lookup(fd).is_none() {
         errno::set(9); // EBADF
         return -1;
@@ -2794,11 +2821,13 @@ pub extern "C" fn fpathconf(fd: c_int, name: c_int) -> core::ffi::c_long {
 
 #[no_mangle]
 pub unsafe extern "C" fn stat(path: *const c_char, out: *mut Stat) -> c_int {
+    let _entry = crate::sig::enter();
     stat_path(path, out, false)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lstat(path: *const c_char, out: *mut Stat) -> c_int {
+    let _entry = crate::sig::enter();
     stat_path(path, out, true)
 }
 
@@ -2886,6 +2915,7 @@ unsafe fn memfd_stat(f: &File, out: *mut Stat) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
+    let _entry = crate::sig::enter();
     match lookup(fd) {
         Some(Entry::File(f)) if f.vmo != 0 => memfd_stat(&f, out),
         Some(Entry::File(f)) => match conn(f.ch).fstat() {
@@ -2984,6 +3014,7 @@ fn set_posix(path: &[u8], name: &[u8], value: u64) -> Result<(), i32> {
 
 #[no_mangle]
 pub unsafe extern "C" fn chmod(path: *const c_char, mode: u32) -> c_int {
+    let _entry = crate::sig::enter();
     chmod_b(path_or!(path, -1), mode)
 }
 
@@ -2997,6 +3028,7 @@ pub(crate) fn chmod_b(p: &[u8], mode: u32) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn chown(path: *const c_char, uid: c_int, gid: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     chown_b(path_or!(path, -1), uid, gid)
 }
 
@@ -3018,6 +3050,7 @@ pub(crate) fn chown_b(p: &[u8], uid: c_int, gid: c_int) -> c_int {
 /// `fchmod`: the descriptor's own connection is used, so it needs write access (a read-only descriptor gets `EACCES`).
 #[no_mangle]
 pub extern "C" fn fchmod(fd: c_int, mode: u32) -> c_int {
+    let _entry = crate::sig::enter();
     match lookup(fd) {
         Some(Entry::File(f)) if f.vmo != 0 => 0, // (a memfd keeps no mode of its own)
         Some(Entry::Socket(_) | Entry::Unix(_)) => 0, // (nor does a socket's descriptor, as on Linux)
@@ -3038,6 +3071,7 @@ pub extern "C" fn fchmod(fd: c_int, mode: u32) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn fchown(fd: c_int, uid: c_int, gid: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     match lookup(fd) {
         Some(Entry::File(f)) if f.vmo != 0 => 0,
         Some(Entry::Socket(_) | Entry::Unix(_)) => 0,
@@ -3074,6 +3108,7 @@ pub const X_OK: c_int = 1;
 /// execute bit is advisory data, read as such (`PATH` lookup, `test -x`).
 #[no_mangle]
 pub unsafe extern "C" fn access(path: *const c_char, mode: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     access_b(path_or!(path, -1), mode)
 }
 
@@ -3093,6 +3128,7 @@ pub(crate) unsafe fn access_b(p: &[u8], mode: c_int) -> c_int {
 /// `readlink`: the target text of a symlink, not NUL-terminated, truncated to `size`.
 #[no_mangle]
 pub unsafe extern "C" fn readlink(path: *const c_char, buf: *mut c_char, size: usize) -> isize {
+    let _entry = crate::sig::enter();
     readlink_b(path_or!(path, -1), buf, size)
 }
 
@@ -3111,6 +3147,7 @@ pub(crate) unsafe fn readlink_b(p: &[u8], buf: *mut c_char, size: usize) -> isiz
 /// `symlink`: the server refuses a target that is absolute or climbs above the connection root (`EINVAL`).
 #[no_mangle]
 pub unsafe extern "C" fn symlink(target: *const c_char, linkpath: *const c_char) -> c_int {
+    let _entry = crate::sig::enter();
     symlink_b(path_or!(target, -1), path_or!(linkpath, -1))
 }
 
@@ -3135,6 +3172,7 @@ pub extern "C" fn link(_old: *const c_char, _new: *const c_char) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn rename(from: *const c_char, to: *const c_char) -> c_int {
+    let _entry = crate::sig::enter();
     rename_b(path_or!(from, -1), path_or!(to, -1))
 }
 

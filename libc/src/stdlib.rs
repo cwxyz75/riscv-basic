@@ -1,10 +1,10 @@
 //! `<stdlib.h>`: allocation, number parsing (over `cfmt`), `qsort`/`bsearch`, `rand`, `exit`.
 
 use crate::errno;
+use crate::sync::Mutex;
 use alloc::alloc::{alloc, dealloc, realloc as rust_realloc, Layout};
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_long, c_longlong, c_ulong, c_ulonglong, c_void};
-use rt::sync::Mutex;
 
 /// Every block carries, in the 16 bytes below the pointer handed out, the size asked for and the alignment (16 unless
 /// `posix_memalign` and its kin asked for more), so `free` and `realloc` need nothing else. The block itself is `rt`'s allocator's
@@ -44,6 +44,7 @@ unsafe fn header(p: *mut c_void) -> (usize, usize) {
 
 #[no_mangle]
 pub extern "C" fn malloc(n: usize) -> *mut c_void {
+    let _entry = crate::sig::enter();
     let p = allocate(n, HEADER);
     if p.is_null() {
         errno::set(errno::ENOMEM);
@@ -53,6 +54,7 @@ pub extern "C" fn malloc(n: usize) -> *mut c_void {
 
 #[no_mangle]
 pub extern "C" fn calloc(count: usize, size: usize) -> *mut c_void {
+    let _entry = crate::sig::enter();
     let Some(n) = count.checked_mul(size) else {
         errno::set(errno::ENOMEM);
         return core::ptr::null_mut();
@@ -67,6 +69,7 @@ pub extern "C" fn calloc(count: usize, size: usize) -> *mut c_void {
 
 #[no_mangle]
 pub unsafe extern "C" fn free(p: *mut c_void) {
+    let _entry = crate::sig::enter();
     if p.is_null() {
         return;
     }
@@ -79,6 +82,7 @@ pub unsafe extern "C" fn free(p: *mut c_void) {
 
 #[no_mangle]
 pub unsafe extern "C" fn realloc(p: *mut c_void, n: usize) -> *mut c_void {
+    let _entry = crate::sig::enter();
     if p.is_null() {
         return malloc(n);
     }
@@ -113,6 +117,7 @@ pub unsafe extern "C" fn realloc(p: *mut c_void, n: usize) -> *mut c_void {
 /// `aligned_alloc` (C11): `align` a power of two, else `EINVAL`.
 #[no_mangle]
 pub extern "C" fn aligned_alloc(align: usize, n: usize) -> *mut c_void {
+    let _entry = crate::sig::enter();
     if !align.is_power_of_two() {
         errno::set(errno::EINVAL);
         return core::ptr::null_mut();
@@ -126,12 +131,14 @@ pub extern "C" fn aligned_alloc(align: usize, n: usize) -> *mut c_void {
 
 #[no_mangle]
 pub extern "C" fn memalign(align: usize, n: usize) -> *mut c_void {
+    let _entry = crate::sig::enter();
     aligned_alloc(align, n)
 }
 
 /// `posix_memalign`: the error is the result (`errno` is left alone), and `*out` is written only on success.
 #[no_mangle]
 pub unsafe extern "C" fn posix_memalign(out: *mut *mut c_void, align: usize, n: usize) -> c_int {
+    let _entry = crate::sig::enter();
     if !align.is_power_of_two() || !align.is_multiple_of(core::mem::size_of::<*mut c_void>()) {
         return errno::EINVAL;
     }
@@ -322,6 +329,7 @@ static ATEXIT: Mutex<Vec<extern "C" fn()>> = Mutex::new(Vec::new());
 /// Register `f` to run at exit. No count (OD406): the list grows with memory, and a refusal (-1) is the allocator's.
 #[no_mangle]
 pub extern "C" fn atexit(f: extern "C" fn()) -> c_int {
+    let _entry = crate::sig::enter();
     let mut list = ATEXIT.lock();
     if list.try_reserve(1).is_err() {
         return -1;
@@ -333,10 +341,11 @@ pub extern "C" fn atexit(f: extern "C" fn()) -> c_int {
 /// Run the registered handlers, last registered first (each at most once). One entry is popped under the lock and called
 /// with the lock released, so a handler may register another, which runs next (as glibc's).
 pub fn run_atexit() {
+    let _entry = crate::sig::enter();
     loop {
         let f = ATEXIT.lock().pop();
         match f {
-            Some(f) => f(),
+            Some(f) => crate::sig::callback(f),
             None => break,
         }
     }
@@ -344,6 +353,7 @@ pub fn run_atexit() {
 
 #[no_mangle]
 pub extern "C" fn exit(code: c_int) -> ! {
+    let _entry = crate::sig::enter();
     run_atexit();
     crate::file::flush_all();
     rt::sys::exit(code)
@@ -351,11 +361,13 @@ pub extern "C" fn exit(code: c_int) -> ! {
 
 #[no_mangle]
 pub extern "C" fn _Exit(code: c_int) -> ! {
+    let _entry = crate::sig::enter();
     rt::sys::exit(code)
 }
 
 #[no_mangle]
 pub extern "C" fn abort() -> ! {
+    let _entry = crate::sig::enter();
     crate::sig::abort_signal()
 }
 
@@ -382,6 +394,7 @@ pub unsafe extern "C" fn getenv(name: *const c_char) -> *mut c_char {
 
 #[no_mangle]
 pub unsafe extern "C" fn __assert_fail(expr: *const c_char, file: *const c_char, line: c_int) -> ! {
+    let _entry = crate::sig::enter();
     let mut msg: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
     msg.extend_from_slice(b"assertion failed: ");
     msg.extend_from_slice(text(expr));

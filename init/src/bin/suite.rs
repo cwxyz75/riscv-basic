@@ -68833,6 +68833,116 @@ fn ctest_cases_on_fsd(label: &str, topic: &[u8], cases: &[&[u8]]) -> Outcome {
     rig.finish()
 }
 
+/// SGN2: one case of `libc/tests/c/sigrestart.c`, a signal at an exact point of a blocking call. The program prints the check that failed.
+fn sigrestart_case(case: &[u8]) -> Outcome {
+    let (code, out) = ctest_case_out(
+        &[b"ctest", b"sigrestart", case, b"/tmp"],
+        u64::MAX,
+        None,
+        true,
+        true,
+    )?;
+    if code != 0 {
+        println!("{}", String::from_utf8_lossy(&out));
+    }
+    ensure_eq!(code, 0, "ctest sigrestart");
+    Ok(())
+}
+
+/// SGN2 (OD454): `MakeRoom` interrupted before and after the server read it, with and without `SA_RESTART`: the handler runs while the server has
+/// not answered, the request is made once and nothing is `EINTR`. Then a real write over `fsd`'s budget under a stream of signals: every byte once.
+fn a_handler_runs_while_its_write_waits_for_room() -> Outcome {
+    sigrestart_case(b"room")?;
+    let Some(mut rig) = DiskRig::start("sigroom")? else {
+        return Ok(());
+    };
+    // (the volume is the 6 MiB disk: a budget of 16 pages (a limit of 32) keeps the promises small and MAKE_ROOM is asked many times)
+    let (fsd, mut root, fj) = rig.fsd(&["DIRTY_PAGES=16", "LAZY_WRITEBACK=1"])?;
+    root.mkdir(b"t").map_err(|e| msg_e(e, line!()))?;
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let rootj = root_job()?;
+    let j = job(rootj, u64::MAX, u64::MAX, u64::MAX);
+    sys::handle_close(rootj);
+    let j = j?;
+    let slash = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let dot = root
+        .open(b"t", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let tmp = root
+        .open(b"t", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let args: [&[u8]; 4] = [b"ctest", b"sigrestart", b"room", b"/tmp"];
+    let (out_mine, out_theirs) = socket()?;
+    let s = Startup::with(
+        &args,
+        &[],
+        &[(b"/", 0), (b".", 1), (b"/tmp", 2)],
+        &[(Role::Stdout, 3)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image
+        .spawn_in(&bytes, &[slash.ch, dot.ch, tmp.ch, out_theirs], j)
+        .map_err(|_| msg_at(line!()))?;
+    wait_ended(p, 120_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    if code != 0 {
+        println!("{}", String::from_utf8_lossy(&read_to_end(out_mine)?));
+    }
+    sys::handle_close(out_mine);
+    ensure_eq!(code, 0, "ctest sigrestart room on fsd");
+    sys::handle_close(p);
+    job_settled(j, R::Processes, 0)?;
+    sys::handle_close(j);
+    root.close();
+    sys::process_kill(fsd, 0);
+    rig.fsd_gone(fsd, fj)?;
+    rig.finish()
+}
+
+/// SGN2: a file write interrupted before the server read it is sent again, or is `EINTR` and not sent; after, it is resumed. Never twice.
+fn an_interrupted_file_write_is_never_sent_twice() -> Outcome {
+    sigrestart_case(b"writeonce")
+}
+
+/// SGN2: four file calls kept by one thread, each from a handler over the one before; the fifth signal waits, and none is lost.
+fn four_nested_file_calls_in_handlers_lose_none() -> Outcome {
+    sigrestart_case(b"nested")
+}
+
+/// SGN2: handlers that leave a blocked `read`, and a kept call, by `longjmp`, ten times each, and signals are still heard.
+fn ten_siglongjmps_out_of_a_blocked_read_still_hear_signals() -> Outcome {
+    sigrestart_case(b"jumps")
+}
+
+/// SGN2: a signal between the stack's read of an `Accept` and its answer.
+fn an_interrupt_between_netds_read_and_its_answer_loses_no_connection() -> Outcome {
+    sigrestart_case(b"accept")
+}
+
+/// SGN2: a handler that allocates is never run inside the allocator.
+fn a_handler_may_allocate_while_the_heap_is_busy() -> Outcome {
+    sigrestart_case(b"heap")
+}
+
+/// SGN2: every blocking call with and without `SA_RESTART`, the host's own run of the same file being the oracle (`eintr.expected`).
+fn a_c_programs_blocking_calls_end_as_the_hosts_under_a_handler() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/eintr.expected");
+    let (code, out) = ctest_case_out(&[b"ctest", b"eintr", b"/tmp"], u64::MAX, None, true, true)?;
+    if code != 0 || out != WANT.as_bytes() {
+        println!("{}", String::from_utf8_lossy(&out));
+    }
+    ensure_eq!(code, 0, "ctest eintr");
+    ensure!(out == WANT.as_bytes(), "the host's transcript");
+    Ok(())
+}
+
 /// A `ctest` program with `args`, in a job of its own with a scratch filesystem (see [`ctest_fork_case`]).
 fn ctest_case_in(args: &[&[u8]], extra_pages: u64, ipc_bytes: Option<u64>) -> Result<i64, Detail> {
     ctest_case_with(args, extra_pages, ipc_bytes, false)
@@ -80345,6 +80455,34 @@ pub fn app_main() -> i32 {
             a_c_programs_thread_locals_are_per_thread,
         ),
         (
+            "a_handler_runs_while_its_write_waits_for_room",
+            a_handler_runs_while_its_write_waits_for_room,
+        ),
+        (
+            "an_interrupted_file_write_is_never_sent_twice",
+            an_interrupted_file_write_is_never_sent_twice,
+        ),
+        (
+            "four_nested_file_calls_in_handlers_lose_none",
+            four_nested_file_calls_in_handlers_lose_none,
+        ),
+        (
+            "ten_siglongjmps_out_of_a_blocked_read_still_hear_signals",
+            ten_siglongjmps_out_of_a_blocked_read_still_hear_signals,
+        ),
+        (
+            "an_interrupt_between_netds_read_and_its_answer_loses_no_connection",
+            an_interrupt_between_netds_read_and_its_answer_loses_no_connection,
+        ),
+        (
+            "a_handler_may_allocate_while_the_heap_is_busy",
+            a_handler_may_allocate_while_the_heap_is_busy,
+        ),
+        (
+            "a_c_programs_blocking_calls_end_as_the_hosts_under_a_handler",
+            a_c_programs_blocking_calls_end_as_the_hosts_under_a_handler,
+        ),
+        (
             "pthread_create_under_a_refused_tls_allocation_fails_with_eagain",
             pthread_create_under_a_refused_tls_allocation_fails_with_eagain,
         ),
@@ -82737,7 +82875,7 @@ pub fn app_main() -> i32 {
     ];
     // Shard `m` (15) is the tests of what was shard `f` that run after its longest, all but the first 16 s of them (the sockets epic's gate, 2026-12-28: smoke f ran 587 of its 600 s).
     // The list is in `scripts/os_boot_test.py` too.
-    const SHARD_M: [&str; 68] = [
+    const SHARD_M: [&str; 75] = [
         "killed_fence_sleeper_leaves_the_family_list",
         "a_kernel_copy_into_a_range_being_replaced_waits_for_the_replace",
         "a_replacer_runs_at_the_priority_of_the_faulter_that_waits_for_it",
@@ -82806,6 +82944,13 @@ pub fn app_main() -> i32 {
         "a_tls_module_under_a_refused_allocation_is_not_installed",
         "a_c_programs_thread_locals_are_per_thread",
         "pthread_create_under_a_refused_tls_allocation_fails_with_eagain",
+        "a_handler_runs_while_its_write_waits_for_room",
+        "an_interrupted_file_write_is_never_sent_twice",
+        "four_nested_file_calls_in_handlers_lose_none",
+        "ten_siglongjmps_out_of_a_blocked_read_still_hear_signals",
+        "an_interrupt_between_netds_read_and_its_answer_loses_no_connection",
+        "a_handler_may_allocate_while_the_heap_is_busy",
+        "a_c_programs_blocking_calls_end_as_the_hosts_under_a_handler",
     ];
     /// The names of the Kernel tests, one per line (comments start with `#`); the harness reads the same file.
     const KERNEL_TESTS: &str = include_str!("../../ktests.txt");
