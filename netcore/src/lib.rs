@@ -60,6 +60,24 @@ pub const TX_QUEUE_MAX: usize = 1000;
 /// The most slots netd's slab has ([`Core::reserve_frames`]): as many as a full transmit queue, both loopback queues and as much again waiting for
 /// neighbours.
 pub const FRAME_SLOTS_MAX: usize = 4 * TX_QUEUE_MAX;
+/// The slots of the device's transmit ring (`netring::SLOTS`, which netd checks): the most frames the device can be holding.
+pub const TX_RING_FRAMES: usize = 128;
+/// The slots set aside that the queues of packets waiting for a neighbour may not take (D38, OD471), so that silent neighbours cannot fill the
+/// slab: a transmit ring's worth for the transmit queue, and as many for each of the two loopback queues (TCP's and UDP's), which every poll
+/// empties. 3 × 128 = 384. See [`neighbour_share`].
+pub const FRAME_SET_ASIDE: usize = 3 * TX_RING_FRAMES;
+
+/// Of a slab of `slots`, how many the neighbour queues may hold together: all but [`FRAME_SET_ASIDE`], which is never more than half of a small
+/// slab. Each neighbour is bounded by [`UNRES_QLEN_BYTES`] besides.
+pub const fn neighbour_share(slots: usize) -> usize {
+    let half = slots / 2;
+    slots
+        - if half < FRAME_SET_ASIDE {
+            half
+        } else {
+            FRAME_SET_ASIDE
+        }
+}
 
 /// Status codes shared with `proto::net` (NET-SPEC 7.1).
 pub mod status {
@@ -974,7 +992,7 @@ impl Core {
     }
 
     /// Deliver an IP packet to the next hop: use the cache, or queue it and start resolving. Everything that can refuse is asked before
-    /// anything changes. A refusal (`NoBuffers`: the table is full of neighbours being resolved, or there is no free slot; `NoMemory`: the
+    /// anything changes. A refusal (`NoBuffers`: the table is full of neighbours being resolved, or there is no free slot, or the neighbour queues hold their share; `NoMemory`: the
     /// heap has no room for a new neighbour's rows) drops the packet; the transmit queue's own drops are counted and say nothing, as a device
     /// queue's do.
     #[allow(clippy::too_many_arguments)]
@@ -1024,8 +1042,13 @@ impl Core {
             self.remove_pending(next_hop, i, false);
             self.counters.arp_queue_dropped += 1;
         }
+        // the neighbour queues together leave the set-aside to the transmit queue and loopback (a packet dropped above left room for this one)
+        let share_full = self.share_full();
         // (a packet dropped above freed its slot, so a refusal here has changed nothing)
-        let Some(i) = self.packet_slot(src, dst, proto, len, write) else {
+        let Some(i) = (!share_full)
+            .then(|| self.packet_slot(src, dst, proto, len, write))
+            .flatten()
+        else {
             self.counters.frame_budget_drops += 1;
             return Err(SendError::NoBuffers);
         };
@@ -1070,6 +1093,11 @@ impl Core {
             self.arp_request(next_hop, now);
         }
         Ok(())
+    }
+
+    /// Do the packets waiting for neighbours hold all of their share of the slab ([`neighbour_share`])?
+    fn share_full(&self) -> bool {
+        self.pending_frames >= neighbour_share(self.slab.limit_slots())
     }
 
     /// Give up the resolved neighbour that expires soonest. False when there is none.
@@ -1234,7 +1262,6 @@ impl Core {
     /// Run the timers due at `now` (ARP retries; after the third unanswered request the queue is dropped and each
     /// cookie-tagged send gets a `NoRoute` notice), with the owner's admission of passive connections (loopback segments are delivered here).
     pub fn poll_with(&mut self, now: Instant, owner: &mut dyn Owner) {
-        self.tcp_poll(now, owner);
         // the neighbours whose request is due: another request, or after the last the packets are given up
         while let Some((t, ip)) = first(&self.resolve_timers) {
             if t > now {
@@ -1268,6 +1295,8 @@ impl Core {
                 self.slab.release(i);
             }
         }
+        // (after the neighbours: a connection that waits for the share has first pick of the slots a given-up one frees, before any client can)
+        self.tcp_poll(now, owner);
     }
 
     /// Push at most `max` built frames into the device, running the timers first. Returns how many went out.
