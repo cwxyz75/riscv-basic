@@ -771,7 +771,7 @@ fn print_claim_failed(bdf: Bdf, what: core::fmt::Arguments<'_>) {
     say(format_args!("## devmgr: pci {bdf} claim failed {what}\n"));
 }
 
-/// The end of a `claim failed` line whose kernel call was refused for quota or memory: the harness tells such a refusal, which a test
+/// The end of a `claim failed` line that is answered NO_MEMORY for want of quota or memory (a kernel call's, or the manager's heap): the harness tells such a refusal, which a test
 /// may provoke, from a failure for any other reason (a domain the function still has, say).
 fn no_room(short: bool) -> &'static str {
     if short {
@@ -1372,14 +1372,13 @@ impl DevMgr {
         ) {
             Ok(c) => c,
             Err(e) => {
-                print_claim_failed(d.bdf, format_args!("{e:?}{}", no_room(k.short)));
-                return Err(
-                    if k.short || matches!(e, pcicore::claim::Failed::NoMemory) {
-                        Status::NoMemory
-                    } else {
-                        Status::Failed
-                    },
-                );
+                let short = k.short || matches!(e, pcicore::claim::Failed::NoMemory);
+                print_claim_failed(d.bdf, format_args!("{e:?}{}", no_room(short)));
+                return Err(if short {
+                    Status::NoMemory
+                } else {
+                    Status::Failed
+                });
             }
         };
         // 5. the driver's handles: the BAR with the virtio structures, its duplicate of the domain, its DMA VMOs (moved), and a

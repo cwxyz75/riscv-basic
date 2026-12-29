@@ -263,11 +263,13 @@ RNG_PCI_IDS = "1af4:1044"
 # re-claims it can reach (at the driver's own exit, at the stack's restart, and at the restart the test asks for with still no room).
 # FA8: the second caps `devmgr`'s own job's kernel bytes 256 bytes higher at a time until a claim of the entropy function and a re-claim
 # of the network function are made, so what is refused is what `devmgr` makes for itself (how many steps that is follows the kernel's
-# object sizes: no count), and the test fails unless both are made in the end.
+# object sizes: no count), and the test fails unless both are made in the end. Its last step fills `devmgr`'s heap, where the claim's own
+# lists may be what is refused (`NoMemory`). A step charged to the driver's job (the domain, DMA, vectors) is not listed: it can be refused
+# only if `devmgr`'s handle table has to grow during a sweep, which it does not; such a line is for someone to look at.
 NO_ROOM_CLAIMS = {
     "net_a_restart_refused_for_memory_leaves_netsup_running": ({NET_PCI_IDS}, {"Domain (no room)"}, 3),
     "request_daemons_out_of_memory_refuse_and_live": ({RNG_PCI_IDS, NET_PCI_IDS}, {
-        "the BAR VMO (no room)", "the claimant's domain handle (no room)", "an interrupt handle (no room)"}, None),
+        "the BAR VMO (no room)", "the claimant's domain handle (no room)", "an interrupt handle (no room)", "NoMemory (no room)"}, None),
 }
 
 
