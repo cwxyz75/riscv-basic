@@ -475,11 +475,20 @@ fn silent_neighbours_leave_slots_for_the_wire_and_loopback() {
     assert_eq!(c.send_udp(ep, MY_IP, port, b"own", 0, 0), Ok(()));
     assert_eq!(c.send_udp(ep, [127, 0, 0, 1], port, b"lo", 0, 0), Ok(()));
     assert_eq!(c.counters().frame_budget_drops, dropped);
-    // a neighbour already being resolved gets nothing more while the share is full
-    assert_eq!(
-        c.send_udp(ep, [10, 0, 2, 110], 9, b"x", 0, 0),
-        Err(SendError::NoBuffers)
-    );
+    // while the share is full: a neighbour being resolved with room in its queue gets nothing more, and a new one gets no entry
+    assert_eq!(c.resolving_len(), 8);
+    for n in [107u8, 110] {
+        assert_eq!(
+            c.send_udp(ep, [10, 0, 2, n], 9, b"x", 0, 0),
+            Err(SendError::NoBuffers)
+        );
+    }
+    assert_eq!(c.resolving_len(), 8);
+    // a queue at its own bound still drops its oldest and takes the new packet
+    let (pending, oldest) = (c.pending_len(), c.counters().arp_queue_dropped);
+    assert_eq!(c.send_udp(ep, [10, 0, 2, 100], 9, b"x", 0, 0), Ok(()));
+    assert_eq!(c.counters().arp_queue_dropped, oldest + 1);
+    assert_eq!(c.pending_len(), pending);
     c.check_frame_bytes().unwrap();
 }
 

@@ -948,8 +948,8 @@ It changes item 5 of the amendment of 2026-12-20 (second), where it says "loopba
 
 **This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-29: the owner chose option (c) of D38 and approved one amendment to this spec describing the rule. The approval covers this amendment and no other. An agent may not amend a spec without it.**
 
-It adds to item 2 of the amendment of 2026-12-15 (the frame budget and the neighbour queues), and replaces nothing but its consequence that the neighbour queues together could hold every frame slot.
+It adds to item 2 of the amendment of 2026-12-15 (the frame budget and the neighbour queues), and replaces that item's words "there is no total of its own" about the neighbour queues: together they now have one.
 
 1. **Slots of the frame budget are set aside for the transmit queue and loopback: the packets waiting for neighbours, all queues together, may not take them.** The set-aside is **384** slots: 128 for the transmit queue (the slots of the device's transmit ring) and 128 for each of the two loopback queues (TCP and UDP). On a budget of fewer than 768 slots it is half the budget, rounded down. The neighbour queues' share is the budget less the set-aside.
-2. A packet that would wait for a neighbour while the share is full is dropped and counted (`frame_budget_drops`), and its send answers `NoBuffers`, as with no free slot. Each neighbour's queue keeps its bound of 212,992 bytes; a queue at that bound still drops its oldest to take the new packet.
+2. A packet that would wait for a neighbour while the share is full is dropped and counted (`frame_budget_drops`), and its send answers `NoBuffers`, as with no free slot; a TCP connection whose next hop is unresolved sends nothing meanwhile and waits for room. Each neighbour's queue keeps its bound of 212,992 bytes; a queue at that bound still drops its oldest to take the new packet.
 3. The set-aside is a floor for the others, not a cap on them: the transmit and loopback queues may use any free slot, up to their own bounds of 1000 frames each.

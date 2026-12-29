@@ -62,7 +62,7 @@ pub const TX_QUEUE_MAX: usize = 1000;
 pub const FRAME_SLOTS_MAX: usize = 4 * TX_QUEUE_MAX;
 /// The slots of the device's transmit ring (`netring::SLOTS`, which netd checks): the most frames the device can be holding.
 pub const TX_RING_FRAMES: usize = 128;
-/// The slots set aside that the queues of packets waiting for a neighbour may not take (D38, OD461), so that silent neighbours cannot fill the
+/// The slots set aside that the queues of packets waiting for a neighbour may not take (D38, OD470), so that silent neighbours cannot fill the
 /// slab: a transmit ring's worth for the transmit queue, and as many for each of the two loopback queues (TCP's and UDP's), which every poll
 /// empties. 3 × 128 = 384. See [`neighbour_share`].
 pub const FRAME_SET_ASIDE: usize = 3 * TX_RING_FRAMES;
@@ -992,7 +992,7 @@ impl Core {
     }
 
     /// Deliver an IP packet to the next hop: use the cache, or queue it and start resolving. Everything that can refuse is asked before
-    /// anything changes. A refusal (`NoBuffers`: the table is full of neighbours being resolved, or there is no free slot; `NoMemory`: the
+    /// anything changes. A refusal (`NoBuffers`: the table is full of neighbours being resolved, or there is no free slot, or the neighbour queues hold their share; `NoMemory`: the
     /// heap has no room for a new neighbour's rows) drops the packet; the transmit queue's own drops are counted and say nothing, as a device
     /// queue's do.
     #[allow(clippy::too_many_arguments)]
@@ -1043,7 +1043,7 @@ impl Core {
             self.counters.arp_queue_dropped += 1;
         }
         // the neighbour queues together leave the set-aside to the transmit queue and loopback (a packet dropped above left room for this one)
-        let share_full = self.pending_frames >= neighbour_share(self.slab.limit_slots());
+        let share_full = self.share_full();
         // (a packet dropped above freed its slot, so a refusal here has changed nothing)
         let Some(i) = (!share_full)
             .then(|| self.packet_slot(src, dst, proto, len, write))
@@ -1093,6 +1093,11 @@ impl Core {
             self.arp_request(next_hop, now);
         }
         Ok(())
+    }
+
+    /// Do the packets waiting for neighbours hold all of their share of the slab ([`neighbour_share`])?
+    fn share_full(&self) -> bool {
+        self.pending_frames >= neighbour_share(self.slab.limit_slots())
     }
 
     /// Give up the resolved neighbour that expires soonest. False when there is none.

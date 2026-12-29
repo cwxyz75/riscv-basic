@@ -1524,6 +1524,52 @@ fn a_segment_for_a_forgotten_neighbour_waits_for_a_slot() {
     n.a.core.check_frame_bytes().unwrap();
 }
 
+/// D38: with the neighbour queues' share full, a connection whose neighbour is unresolved is not polled (nothing is sent into a drop) and does
+/// not ask for another pass; it goes out when the share has room.
+#[test]
+fn a_segment_waits_while_the_neighbour_share_is_full() {
+    let mut n = Net::clean();
+    let pairs = many_connected(&mut n, 1);
+    let a = pairs[0].0;
+    let now = n.now + 120_000 * MS;
+    n.a.core.poll(now);
+    assert_eq!(n.a.core.frames_held(), 0);
+    n.a.core.set_frame_budget(20 * FRAME_SLOT_BYTES); // a share of 10
+    let (ep, _) = n.a.core.open_udp(0, None, false).unwrap();
+    let mut silent = IP_B;
+    silent[3] = 200;
+    for i in 0..10 {
+        n.a.core.send_udp(ep, silent, 9, b"x", i, now).unwrap();
+    }
+    assert_eq!(n.a.core.tcp_write(a, &[7; 4096]), 4096);
+    let v0 = n.a.core.tcp_visits();
+    n.a.core.poll(now);
+    assert_eq!(n.a.core.tcp_visits() - v0, 0, "no share: no visit");
+    assert_eq!(
+        n.a.core.counters().frame_budget_drops,
+        0,
+        "and nothing was sent into a drop"
+    );
+    assert_ne!(
+        n.a.core.next_deadline(),
+        Some(0),
+        "and no pass is asked for"
+    );
+    // the silent neighbour is given up after three requests: the connection is asked for, and its segments wait for ARP
+    for s in 1..=3 {
+        n.a.core.poll(now + s * 1000 * MS);
+    }
+    assert_eq!(
+        n.a.core.next_deadline(),
+        Some(0),
+        "room: a pass is asked for"
+    );
+    n.a.core.poll(now + 3000 * MS);
+    assert!(n.a.core.pending_len() > 0);
+    assert_eq!(n.a.core.counters().frame_budget_drops, 0);
+    n.a.core.check_frame_bytes().unwrap();
+}
+
 /// The timer index, the orphan set and the work queue against the scans they replace: random application calls on many
 /// connections over a link that loses, duplicates, reorders and corrupts. After every step the index says what a scan of
 /// every connection says, and a pass over every connection sends nothing that the queue had not already sent.
