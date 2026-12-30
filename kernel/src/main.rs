@@ -22,6 +22,7 @@ mod arch;
 mod census;
 mod chaos;
 mod console;
+mod copy;
 mod deferred;
 mod dtb;
 mod entropy;

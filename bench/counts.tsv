@@ -20,6 +20,9 @@
 # 2026-12-30: `count_c_stdio_getc` and `_putc` added, the C library's cost of one byte through a stream's buffer (`ctest stdiocost`, user-space instructions
 # of the pinned toolchain's build and clang's loop, so no runner figure to wait for): 89 and 116 with the byte path outside the library entry, 315 and 458
 # with an entry a call (SGN2 as first built). Measured on a laptop under `-icount shift=0`.
+# 2026-12-30: `count_vmo_write_read_64k` added, 64 KiB written into a VMO and read back: what the kernel's copies between its memory and
+# frames cost (`kernel/src/copy.rs`). 1549981 with the word accesses of `PhysMem` it replaced, 506853 with it. Counted on a laptop with
+# `-icount`, where the other rows' counts came within 3 % of these figures' machine.
 #@ machine: Linux x86_64 AMD EPYC 7763 64-Core Processor
 #@ qemu: 11.1.3
 smp1	count_handle_dup_close	11738	instr
@@ -31,3 +34,4 @@ smp1	count_futex_wake_no_waiter	1116	instr
 smp1	count_channel_call_round_trip	142911	instr
 smp1	count_c_stdio_getc	89	instr
 smp1	count_c_stdio_putc	116	instr
+smp1	count_vmo_write_read_64k	506853	instr
