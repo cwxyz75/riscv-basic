@@ -23030,7 +23030,7 @@ fn a_thousand_signals_to_a_stopped_program_are_not_lost_as_a_set() -> Outcome {
     // (bounded: a server that wrote for ever fails here)
     for _ in 0..10_000 {
         match rt::pid::pushed(p.conn) {
-            Some(rt::pid::Push::Signal(s)) => got |= 1 << (s - 1),
+            Some(rt::pid::Push::Signal { sig, .. }) => got |= 1 << (sig - 1),
             Some(_) => {}
             None if got & sent == sent || sys::clock_get() >= until => break,
             None => {
@@ -23064,9 +23064,9 @@ fn a_thousand_signals_to_a_stopped_program_are_not_lost_as_a_set() -> Outcome {
     let until = sys::clock_get() + 5000;
     for _ in 0..10_000 {
         match rt::pid::pushed(q.conn) {
-            Some(rt::pid::Push::Signal(s)) => {
+            Some(rt::pid::Push::Signal { sig, .. }) => {
                 n += 1;
-                late |= s == 12;
+                late |= sig == 12;
             }
             Some(_) => {}
             None if late || sys::clock_get() >= until => break,
@@ -23179,20 +23179,23 @@ fn a_push_refused_for_room_is_asked_for() -> Outcome {
         rt::pid::take(conn, &asked, &mut |p| got.push(p)).is_ok(),
         "asked again"
     );
-    ensure_eq!(got, [rt::pid::Push::Signal(USR1)], "what was held");
+    ensure!(
+        matches!(got[..], [rt::pid::Push::Signal { sig: USR1, .. }]),
+        "what was held: {got:?}"
+    );
     ensure!(rt::pid::ack(conn, 1 << (USR1 - 1)), "taken");
     pid_signal(shell.conn, held.pid, USR1).map_err(|e| pid_err(e, line!()))?;
     ok(
         sys::object_wait(conn, signals::READABLE, sys::clock_get() + 5000),
         "written again",
     )?;
-    ensure_eq!(
-        (
-            rt::pid::pushed(conn),
-            sys::object_signals(conn).a1 as u32 & ASK
-        ),
-        (Some(rt::pid::Push::Signal(USR1)), 0),
-        "written, and nothing to ask"
+    let (wrote, ask) = (
+        rt::pid::pushed(conn),
+        sys::object_signals(conn).a1 as u32 & ASK,
+    );
+    ensure!(
+        matches!(wrote, Some(rt::pid::Push::Signal { sig: USR1, .. })) && ask == 0,
+        "written, and nothing to ask: {wrote:?} {ask:#x}"
     );
     Ok(())
 }
@@ -23558,7 +23561,10 @@ fn a_signal_between_prepare_and_commit_is_delivered_once() -> Outcome {
     rt::pid::sets(old.conn, usr1 | usr2, 0, 0).map_err(|e| pid_err(e, line!()))?;
     ensure_eq!(pid_signal(sender.conn, old.pid, 12), Ok(d::KEPT), "sent");
     ensure!(
-        matches!(pid_next_push(old.conn), Some(rt::pid::Push::Signal(12))),
+        matches!(
+            pid_next_push(old.conn),
+            Some(rt::pid::Push::Signal { sig: 12, .. })
+        ),
         "pushed, and not acknowledged"
     );
     // (the koid that names the PID, which its parent goes on using)
@@ -23585,7 +23591,7 @@ fn a_signal_between_prepare_and_commit_is_delivered_once() -> Outcome {
     let mut got = Vec::new();
     for _ in 0..3 {
         match pid_next_push(fresh) {
-            Some(rt::pid::Push::Signal(s)) => got.push(s),
+            Some(rt::pid::Push::Signal { sig, .. }) => got.push(sig),
             _ => return Err(msg_at(line!())),
         }
     }

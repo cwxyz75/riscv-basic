@@ -694,6 +694,7 @@ fn child_sender(pid: c_int, code: i8, status: u8) -> crate::sig::Sender {
         pid: pid as u32,
         code,
         status,
+        value: 0,
     }
 }
 
@@ -1316,6 +1317,17 @@ pub fn kill_pid(pid: c_int, sig: c_int) -> c_int {
     if pid > 0 && crate::spawn::over_already(pid) {
         return 0;
     }
+    // (a real-time signal for one process queues; with no memory of this process's for it, it is sent as one instance)
+    if pid > 0 && sig >= cfmt::sigrt::FIRST {
+        match rt::pid::queue(pidd, pid as u32, sig as u32, 0, 0) {
+            Ok(_) => return 0,
+            Err(e) if queue_errno(e) != 11 => {
+                errno::set(queue_errno(e));
+                return -1;
+            }
+            Err(_) => {}
+        }
+    }
     match rt::pid::kill(pidd, pid, sig as u32) {
         Ok(_) => {
             // (one of the signals may be for this process: it is taken before `kill` returns)
@@ -1337,6 +1349,18 @@ fn kill_errno(e: i32) -> c_int {
         proto::pid::status::NO_PROCESS => 3,
         proto::pid::status::PERMISSION => 1,
         proto::pid::status::NO_MEMORY => 12,
+        _ => 22,
+    }
+}
+
+/// The errno of a `QUEUE` the server refused.
+pub(crate) fn queue_errno(e: i32) -> c_int {
+    use proto::pid::status;
+    match e {
+        status::NO_PROCESS => 3,
+        status::PERMISSION => 1,
+        status::LIMIT | status::NO_MEMORY => 11,
+        -15 | -5 => 11,
         _ => 22,
     }
 }
@@ -1682,7 +1706,10 @@ unsafe fn exec_in_place(
         Ok((h, _)) => h,
         Err(e) => return failed(e),
     };
-    let pending = crate::sig::take_all_pending();
+    let pending = match crate::sig::take_all_pending(pidd) {
+        Ok(p) => p,
+        Err(e) => return failed(e),
+    };
     let strings = proc_strings(&args, &env);
     match rt::pid::exec_commit(pidd, h, blocked, pending, strings) {
         // (no exit handlers, no flushing: this program is gone, and the new one has the PID)

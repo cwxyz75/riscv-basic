@@ -20,6 +20,11 @@
 use core::cell::Cell;
 use falloc::{FMap, FSet, NoMemory};
 
+mod queue;
+pub use queue::{
+    NoStash, Record, Sent, Siginfo, Stash, BATCH, RT_BITS, RT_FIRST, RT_LAST, SI_QUEUE, SI_USER,
+};
+
 pub type Pid = u32;
 /// PIDs are `1..PID_LIMIT`; they rise and wrap past the ones in use.
 pub const PID_LIMIT: Pid = 1 << 22;
@@ -131,6 +136,11 @@ pub enum Message {
         child: Pid,
         pgrp: Pid,
     },
+    /// `n` queued real-time signals `sig` from one sender ([`Table::records`]). They stay queued until [`Table::ack`].
+    Queued {
+        sig: u32,
+        n: u32,
+    },
     /// Something is owed to a connection that is [held](Table::hold): nothing is written to it; its holder is told to ask
     /// ([`Table::fetch`]). Telling takes no memory.
     Ask,
@@ -188,6 +198,20 @@ struct Entry<T> {
     ignored: u64,
     blocked: u64,
     pending: u64,
+    /// The `siginfo` of each pending standard signal: the first one's.
+    info: [Siginfo; RT_FIRST as usize],
+    /// The real-time signals pending with no record (raised for a group, a scope or by the server): one of each, and who raised the
+    /// last; those of them written as such; and the ones with records queued.
+    bare: u64,
+    bare_sender: Pid,
+    sent_bare: u64,
+    queued_sigs: u64,
+    /// It has had a stash (room to discard them is kept), is on the queue of those to discard, and what of it is to be discarded:
+    /// these signals' records numbered below `purge_before`.
+    has_queue: bool,
+    purge_queued: bool,
+    purge_mask: u64,
+    purge_before: u64,
     /// Of the pending ones, those written to the connection and not acknowledged, and those sent again since.
     sent: u64,
     again: u64,
@@ -282,7 +306,8 @@ pub struct Info {
     pub pending: u64,
 }
 
-pub struct Table<T> {
+pub struct Table<T, Q = NoStash> {
+    queues: queue::Queues<Q>,
     entries: FMap<Pid, Entry<T>>,
     groups: FMap<Pid, Group>,
     sessions: FMap<Pid, Session>,
@@ -320,9 +345,17 @@ macro_rules! push_front {
 }
 
 impl<T> Table<T> {
-    /// A table with `init` (PID 1) in the root scope, leading the first session.
+    /// A table with `init` (PID 1) in the root scope, leading the first session, that queues nothing.
     pub fn new(init: T) -> Result<Table<T>, Error> {
+        Table::with_queues(init)
+    }
+}
+
+impl<T, Q: Stash> Table<T, Q> {
+    /// A table as [`Table::new`] makes it, whose real-time signals queue in stashes of `Q`.
+    pub fn with_queues(init: T) -> Result<Table<T, Q>, Error> {
         let mut t = Table {
+            queues: queue::Queues::new(),
             entries: FMap::new(),
             groups: FMap::new(),
             sessions: FMap::new(),
@@ -390,6 +423,15 @@ impl<T> Table<T> {
                 ignored: 0,
                 blocked: 0,
                 pending: 0,
+                info: [Siginfo::default(); RT_FIRST as usize],
+                bare: 0,
+                bare_sender: 0,
+                sent_bare: 0,
+                queued_sigs: 0,
+                has_queue: false,
+                purge_queued: false,
+                purge_mask: 0,
+                purge_before: 0,
                 sent: 0,
                 again: 0,
                 image: true,
@@ -647,6 +689,15 @@ impl<T> Table<T> {
                 ignored,
                 blocked,
                 pending: 0,
+                info: [Siginfo::default(); RT_FIRST as usize],
+                bare: 0,
+                bare_sender: 0,
+                sent_bare: 0,
+                queued_sigs: 0,
+                has_queue: false,
+                purge_queued: false,
+                purge_mask: 0,
+                purge_before: 0,
                 sent: 0,
                 again: 0,
                 image: !fork,
@@ -777,8 +828,15 @@ impl<T> Table<T> {
         e.again = 0;
         e.tell = 0;
         e.execing = false;
+        (e.bare, e.sent_bare, e.queued_sigs) = (0, 0, 0);
+        let discard = (e.has_queue && !e.purge_queued).then_some((e.serial, pid));
+        e.purge_queued |= e.has_queue;
         let (scope, ppid, autoreap, has_children) =
             (e.scope, e.ppid, e.autoreap, e.child_head != 0);
+        if let Some(item) = discard {
+            // (room was made with the first stash)
+            let _ = self.queues.push_purge(item);
+        }
         self.unready(pid);
         if was_running {
             self.count(scope, 0, -1, 0);
@@ -933,7 +991,7 @@ impl<T> Table<T> {
 
     /// Are there children to move.
     pub fn busy(&self) -> bool {
-        self.orphaning != 0
+        self.orphaning != 0 || self.queues.busy()
     }
 
     /// Move at most `max` orphans to their new parents: whether more are left.
@@ -988,7 +1046,8 @@ impl<T> Table<T> {
                 self.mark_ready(child);
             }
         }
-        self.orphaning != 0
+        let purging = self.purge_step(left);
+        self.orphaning != 0 || purging
     }
 
     /// The starter of the leader of `dead`'s session, or `init`.
@@ -1022,6 +1081,9 @@ impl<T> Table<T> {
         if watch && was != is {
             self.add_news(ppid, pid, news::INT);
         }
+        // (POSIX: ignoring a pending signal discards it, unless it is blocked)
+        let gone = ignored & !blocked & RT_BITS;
+        self.discard(pid, gone);
         self.mark_ready(pid);
         Ok(())
     }
@@ -1039,6 +1101,21 @@ impl<T> Table<T> {
         caller: Pid,
         target: Pid,
         sig: u32,
+    ) -> Result<(Disposition, Act), Error> {
+        let info = Siginfo {
+            sender: caller,
+            code: SI_USER,
+            value: 0,
+        };
+        self.signal_as(caller, target, sig, info)
+    }
+
+    fn signal_as(
+        &mut self,
+        caller: Pid,
+        target: Pid,
+        sig: u32,
+        info: Siginfo,
     ) -> Result<(Disposition, Act), Error> {
         if sig > 64 {
             return Err(Error::BadArgument);
@@ -1060,7 +1137,49 @@ impl<T> Table<T> {
         } else {
             Disposition::Default
         };
-        Ok((told, self.raise(target, sig)))
+        self.note(target, sig, info);
+        Ok((told, self.act_on(target, sig)))
+    }
+
+    /// What `siginfo` is to say of `sig`, about to be raised: the first of a pending standard signal is kept.
+    fn note(&mut self, pid: Pid, sig: u32, info: Siginfo) {
+        let Some(e) = self.entry_mut(pid) else {
+            return;
+        };
+        if sig >= RT_FIRST {
+            e.bare_sender = info.sender;
+            return;
+        }
+        let b = bit(sig);
+        if e.pending & b == 0 || e.sent & b != 0 && e.again & b == 0 {
+            e.info[sig as usize] = info;
+        }
+    }
+
+    /// The `siginfo` of a signal written as [`Message::Signal`].
+    pub fn siginfo(&self, pid: Pid, sig: u32) -> Siginfo {
+        self.entry(pid)
+            .map_or(Siginfo::default(), |e| match e.info.get(sig as usize) {
+                Some(&i) => i,
+                None => Siginfo {
+                    sender: e.bare_sender,
+                    code: SI_USER,
+                    value: 0,
+                },
+            })
+    }
+
+    /// Signal `sig` for `target`, raised by `caller` (a walk of a group or a scope).
+    pub fn raise_from(&mut self, caller: Pid, target: Pid, sig: u32) -> Act {
+        if (1..=64).contains(&sig) {
+            let info = Siginfo {
+                sender: caller,
+                code: SI_USER,
+                value: 0,
+            };
+            self.note(target, sig, info);
+        }
+        self.act_on(target, sig)
     }
 
     // ---- exec (SGN9): another process takes this one's place under its PID ----
@@ -1105,8 +1224,10 @@ impl<T> Table<T> {
         e.caught = 0;
         e.blocked = blocked & !never;
         e.pending |= pending & !never;
-        e.sent = 0;
-        e.again = 0;
+        // (queued records stay: what the old image was written of them and did not acknowledge is written to the new one. A
+        // real-time signal handed over as a bit is one with no record)
+        e.bare |= pending & RT_BITS;
+        (e.sent, e.sent_bare, e.again) = (0, 0, 0);
         // (the new connection has been refused nothing, and has fetched nothing)
         (e.held, e.full, e.fetched, e.last_fetched) = (false, false, 0, None);
         e.image = true;
@@ -1116,6 +1237,7 @@ impl<T> Table<T> {
         if watch && was != is {
             self.add_news(ppid, pid, news::INT);
         }
+        self.batches_unwritten(pid);
         self.mark_ready(pid);
         Ok(())
     }
@@ -1128,6 +1250,10 @@ impl<T> Table<T> {
     /// Signal `sig` (1 to 64) for `target`, whoever sent it: POSIX's actions for the sets the process told. A caught or blocked signal is
     /// pending until the connection's holder acknowledges it ([`Table::next_message`], [`Table::ack`]).
     pub fn raise(&mut self, target: Pid, sig: u32) -> Act {
+        self.raise_from(0, target, sig)
+    }
+
+    fn act_on(&mut self, target: Pid, sig: u32) -> Act {
         if sig == 0 || sig > 64 || target == INIT {
             return Act::Nothing;
         }
@@ -1141,6 +1267,7 @@ impl<T> Table<T> {
             State::Reserved => {
                 if e.ignored & b == 0 || e.blocked & b != 0 {
                     e.pending |= b;
+                    e.bare |= b & RT_BITS;
                 }
                 return Act::Nothing;
             }
@@ -1160,6 +1287,7 @@ impl<T> Table<T> {
                 e.again |= b;
             }
             e.pending |= b;
+            e.bare |= b & RT_BITS;
         }
         let (ignored, stopped) = (e.ignored & b != 0, e.stopped);
         if sig == SIGCONT {
@@ -1190,6 +1318,7 @@ impl<T> Table<T> {
             // (POSIX: a stopped process acts on nothing but SIGKILL until it goes on)
             if let Some(e) = self.entry_mut(target) {
                 e.pending |= b;
+                e.bare |= b & RT_BITS;
             }
             return Act::Nothing;
         }
@@ -1219,8 +1348,13 @@ impl<T> Table<T> {
         } else {
             open.trailing_zeros() + 1
         };
-        e.pending &= !bit(sig);
-        Some(self.raise(pid, sig))
+        let (b, ignored) = (bit(sig), e.ignored);
+        e.pending &= !b;
+        e.bare &= !b;
+        if e.queued_sigs & b != 0 && ignored & b != 0 {
+            self.discard(pid, b);
+        }
+        Some(self.act_on(pid, sig))
     }
 
     /// The connection's holder has taken the signals of `mask`.
@@ -1229,9 +1363,37 @@ impl<T> Table<T> {
             return;
         };
         let taken = mask & e.sent;
+        // (of the real-time ones: those written with no record, and those written as records)
+        let bare = taken & e.sent_bare;
+        let mut batches = taken & RT_BITS & !bare;
+        e.bare &= !(bare & !e.again);
+        e.sent_bare &= !bare;
         e.sent &= !taken;
-        e.pending &= !(taken & !e.again);
+        e.pending &= !(taken & !RT_BITS & !e.again);
         e.again &= !taken;
+        e.pending = e.pending & !bare | (e.queued_sigs | e.bare) & bare;
+        while batches != 0 {
+            let sig = batches.trailing_zeros() + 1;
+            batches &= batches - 1;
+            self.batch_taken(pid, sig);
+        }
+        self.mark_ready(pid);
+    }
+
+    /// The holder gives back the batch of `sig` that was written to it, having taken the first `taken` records of it (an `exec`:
+    /// its program's copy goes with it). Those go; the rest is written again.
+    pub fn returned(&mut self, pid: Pid, sig: u32, taken: u32) {
+        if !(RT_FIRST..=RT_LAST).contains(&sig) {
+            return;
+        }
+        let Some(e) = self.entry_mut(pid) else {
+            return;
+        };
+        if e.sent & bit(sig) == 0 || e.sent_bare & bit(sig) != 0 {
+            return;
+        }
+        e.sent &= !bit(sig);
+        self.batch_returned(pid, sig, taken);
         self.mark_ready(pid);
     }
 
@@ -1605,9 +1767,15 @@ impl<T> Table<T> {
         if e.execing {
             return None;
         }
-        let open = e.pending & !e.sent & (e.caught | e.blocked);
+        // (a signal whose records are being discarded waits until that is done)
+        let open = e.pending & !e.sent & (e.caught | e.blocked) & !(e.purge_mask & !e.bare);
         if open != 0 {
-            return Some(Message::Signal(open.trailing_zeros() + 1));
+            let sig = open.trailing_zeros() + 1;
+            if sig < RT_FIRST || e.bare & bit(sig) != 0 {
+                return Some(Message::Signal(sig));
+            }
+            let n = self.batch(e.serial, sig);
+            return Some(Message::Queued { sig, n });
         }
         if e.tell & tell::PPID != 0 {
             let seen = self.in_view(e.scope, e.ppid);
@@ -1702,7 +1870,14 @@ impl<T> Table<T> {
             Message::Signal(s) => {
                 if let Some(e) = self.entry_mut(pid) {
                     e.sent |= bit(s);
+                    e.sent_bare |= bit(s) & RT_BITS;
                 }
+            }
+            Message::Queued { sig, n } => {
+                if let Some(e) = self.entry_mut(pid) {
+                    e.sent |= bit(sig);
+                }
+                self.batch_written(pid, sig, n);
             }
             Message::Ppid(_) | Message::Pgrp(_) => {
                 let what = if matches!(m, Message::Ppid(_)) {

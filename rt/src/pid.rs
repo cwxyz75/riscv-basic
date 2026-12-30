@@ -423,6 +423,27 @@ fn oneway(ch: u64, req: &Request) -> bool {
         || plain(ch, req, &[]).is_ok()
 }
 
+/// `sigqueue` (`code`: `SI_QUEUE`, or `SI_USER` for `kill`) of the real-time signal `sig` to `pid`, with `value`. The first of a
+/// signal to a target is sent with a stash, which is made here so that it, and every record queued in it, is memory of this program's
+/// job. An error is `pidd`'s status (`LIMIT`: this program cannot pay for one more) or a kernel status.
+pub fn queue(ch: u64, pid_of: u32, sig: u32, code: i32, value: u64) -> Result<u32, i32> {
+    let mut req = Request {
+        a: pid_of,
+        b: sig,
+        x: [value, u64::from(code as u32), 0],
+        ..Request::new(op::QUEUE)
+    };
+    match plain(ch, &req, &[]) {
+        Ok(r) => Ok(r.a),
+        Err(pid::status::NEED_STASH) => {
+            let (tx, rx) = pair()?;
+            req.flags = pid::queue::STASH;
+            plain(ch, &req, &[tx, rx]).map(|r| r.a)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// The signals of `mask` are taken (recorded as pending here): written and not answered.
 pub fn ack(ch: u64, mask: u64) -> bool {
     oneway(
@@ -434,10 +455,35 @@ pub fn ack(ch: u64, mask: u64) -> bool {
     )
 }
 
+/// The batch of `sig` written here is given back, `taken` records of it used ([`op::RETURN`]): written and not answered.
+pub fn give_back(ch: u64, sig: u32, taken: u32) -> bool {
+    oneway(
+        ch,
+        &Request {
+            x: [u64::from(sig), u64::from(taken), 0],
+            ..Request::new(op::RETURN)
+        },
+    )
+}
+
 /// What the server wrote unasked (`proto::pid::push`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Push {
-    Signal(u32),
+    /// A signal and what `siginfo` says of it: the sender's PID (0: none), `si_code` and the value.
+    Signal {
+        sig: u32,
+        sender: u32,
+        code: i32,
+        value: u64,
+    },
+    /// Queued real-time signals of one sender, oldest first: the first `n` of `records`. They are the server's until `ACK` of the
+    /// signal's bit.
+    Queued {
+        sig: u32,
+        sender: u32,
+        n: u32,
+        records: Records,
+    },
     Ppid(u32),
     Pgrp(u32),
     Exited {
@@ -464,27 +510,71 @@ pub enum Push {
     },
 }
 
+/// One queued signal: `si_code` and the value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Record {
+    pub code: i32,
+    pub value: u64,
+}
+
+/// The records of one message.
+pub type Records = [Record; pid::BATCH_BYTES / pid::RECORD_BYTES];
+
 /// The next thing the server wrote to the connection `ch`, if there is one. Never blocks.
 pub fn pushed(ch: u64) -> Option<Push> {
     loop {
-        let mut b = [0u8; pid::REPLY_BYTES];
+        let mut b = [0u8; pid::MAX_REPLY_BYTES];
         let r = sys::channel_read(ch, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
         if r.status != 0 {
             return None;
         }
-        let Some(m) = Reply::decode(&b[..r.a1.min(b.len())]) else {
+        let len = r.a1.min(b.len());
+        let Some(m) = Reply::decode(&b[..len]) else {
             continue;
         };
-        if let Some(p) = push_of(m.status, m.a, m.b, m.x[0] != 0, [m.x[1], m.x[2]]) {
+        let records = &b[pid::REPLY_BYTES.min(len)..len];
+        if let Some(p) = push_of(m.status, m.a, m.b, m.x[0] != 0, [m.x[1], m.x[2]], records) {
             return Some(p);
         }
     }
 }
 
-fn push_of(kind: i32, a: u32, b: u32, released: bool, koid: [u32; 2]) -> Option<Push> {
+/// The push of `kind` with the words `a`, `b`, `released` and `koid` (a value, or a count, in other kinds) and the records after them.
+fn push_of(
+    kind: i32,
+    a: u32,
+    b: u32,
+    released: bool,
+    koid: [u32; 2],
+    after: &[u8],
+) -> Option<Push> {
     use pid::push as p;
     Some(match kind {
-        p::SIGNAL => Push::Signal(a),
+        p::SIGNAL => Push::Signal {
+            sig: a & 0xff,
+            sender: b,
+            code: i32::from((a >> 8) as u8 as i8),
+            value: u64::from(koid[0]) | u64::from(koid[1]) << 32,
+        },
+        p::QUEUED => {
+            let mut records = Records::default();
+            let mut n = 0;
+            for (out, c) in records
+                .iter_mut()
+                .zip(after.chunks_exact(pid::RECORD_BYTES))
+            {
+                out.code = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                out.value =
+                    u64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]);
+                n += 1;
+            }
+            Push::Queued {
+                sig: a,
+                sender: b,
+                n,
+                records,
+            }
+        }
         p::PPID => Push::Ppid(a),
         p::PGRP => Push::Pgrp(a),
         p::EXITED => Push::Exited {
@@ -508,20 +598,20 @@ fn push_of(kind: i32, a: u32, b: u32, released: bool, koid: [u32; 2]) -> Option<
 /// message and the new count, `None` when there is nothing more. An error is a refusal of the call, with nothing lost: the next ask
 /// is given what this one was to have had.
 pub fn fetch(ch: u64, have: u32) -> Result<Option<(Push, u32)>, i32> {
-    let r = plain(
-        ch,
-        &Request {
-            x: [u64::from(have), 0, 0],
-            ..Request::new(op::FETCH)
-        },
-        &[],
-    )?;
+    let mut rep = [0u8; pid::MAX_REPLY_BYTES];
+    let req = Request {
+        x: [u64::from(have), 0, 0],
+        ..Request::new(op::FETCH)
+    };
+    let (r, _, after) = call(ch, &req, &[], &mut [], &mut rep)?;
+    let after = &rep[pid::REPLY_BYTES..pid::REPLY_BYTES + after];
     let push = push_of(
         (r.a & !(1 << 31)) as i32,
         r.b,
         r.x[0],
         r.a >> 31 != 0,
         [r.x[1], r.x[2]],
+        after,
     );
     Ok(push.map(|p| (p, r.x[3])))
 }

@@ -476,6 +476,10 @@ unsafe fn sem_take(s: *mut Sem, wait: Wait) -> c_int {
             Wait::Forever => u64::MAX,
             Wait::Until(ms) => ms,
         };
+        if crate::sig::cannot_hear() {
+            errno::set(12);
+            return -1;
+        }
         (*s).word.fetch_add(SEM_WAITER, Ordering::SeqCst);
         crate::sig::clear_ran();
         let r = wait_on((*s).futex(), 0, deadline, flags);

@@ -43,6 +43,15 @@
 //! **The PID's koid** is the koid of the first process bound to it: it names the PID for as long as the entry lives, whatever `exec`s
 //! it makes (`SIGNAL` with [`signal::KOID`]).
 //!
+//! | `QUEUE` | a process | with [`queue::STASH`], a new stash: the two ends of a channel the caller made | `flags`, `a`: PID, `b`: signal (34 to 64, or 0 to ask), `x[0]`: the value, `x[1]`: `si_code` (0 `SI_USER`, -1 `SI_QUEUE`) | `a`: [`disposition`]; [`status::NEED_STASH`], [`status::LIMIT`] |
+//!
+//! **Queued real-time signals** (SGN8). `sigqueue` of a signal the target catches or blocks puts a record in the target's queue. The
+//! records of one sender for one target and signal are messages in a **stash**: a channel the sender made, whose two ends it hands to
+//! the server with the first one ([`status::NEED_STASH`] says one is wanted), so that the kernel charges each queued record to the
+//! sender's job and refuses at its limit ([`status::LIMIT`], EAGAIN). The server writes up to 32 of them in one [`push::QUEUED`], and
+//! the next message of that signal once it is acknowledged (`ACK` of the signal's bit), when the records leave the stash and the
+//! charge returns.
+//!
 //! **What the server writes to a process's connection** unasked (the replies to its calls are never in the queue, so whatever is there to
 //! read is one of these): a [`Reply`] with `txid` 0 and `status` a [`push`] code. A signal stays pending until the process says `ACK`; if
 //! the connection has no room the server writes when it has (WRITABLE): nothing is dropped.
@@ -100,6 +109,10 @@ pub mod op {
     pub const EXEC_COMMIT: u16 = 25;
     pub const EXEC_ABORT: u16 = 26;
     pub const EXEC_WHO: u16 = 27;
+    pub const QUEUE: u16 = 28;
+    /// `x[0]` a real-time signal, `x[1]` how many records of the batch of it that was written here were taken: the batch is given
+    /// back (before `EXEC_COMMIT`). Written and not answered.
+    pub const RETURN: u16 = 29;
 }
 
 /// The flags of `EXEC_COMMIT`.
@@ -112,6 +125,17 @@ pub mod exec {
 /// "ask me" ([`op::FETCH`]). The holder clears it before it asks.
 pub const ASK: u32 = 1 << 24;
 
+/// The flags of `QUEUE`.
+pub mod queue {
+    /// The request carries a new stash: the writing end, then the reading end.
+    pub const STASH: u16 = 1;
+}
+
+/// The bytes of one record of a [`push::QUEUED`]: `si_code` (4 bytes), 4 of zero, the value (8).
+pub const RECORD_BYTES: usize = 16;
+/// The bytes of the most records one message carries.
+pub const BATCH_BYTES: usize = 32 * RECORD_BYTES;
+
 /// The flags of `SIGNAL`.
 pub mod signal {
     /// Only if the PID is still the process with this koid (a `pidfd`).
@@ -122,7 +146,8 @@ pub mod signal {
 
 /// The `status` of what the server writes unasked.
 pub mod push {
-    /// `a`: the signal.
+    /// `a`: the signal in the low byte and its `si_code` (an `i8`) in the next, `b`: the sender's PID (0: none), `x[1]` and `x[2]`:
+    /// the low and high halves of the value.
     pub const SIGNAL: i32 = 1;
     /// `a`: the new parent (0: not in view).
     pub const PPID: i32 = 2;
@@ -140,6 +165,9 @@ pub mod push {
     pub const INT: i32 = 7;
     /// `a`: the child, `b`: its process group now.
     pub const MOVED: i32 = 8;
+    /// Queued real-time signals of one sender: `a`: the signal, `b`: the sender's PID, `x[1]`: how many; then that many records of
+    /// [`super::RECORD_BYTES`].
+    pub const QUEUED: i32 = 9;
 }
 
 /// The flags of `HELLO`.
@@ -181,6 +209,10 @@ pub mod status {
     pub const PERMISSION: i32 = 7;
     /// `SETPGID` of a child that runs its own image (EACCES).
     pub const ACCESS: i32 = 8;
+    /// `QUEUE`: send a stash with the request.
+    pub const NEED_STASH: i32 = 9;
+    /// `QUEUE`: the sender cannot pay for one more queued signal (EAGAIN).
+    pub const LIMIT: i32 = 10;
 }
 
 pub mod disposition {

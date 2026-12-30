@@ -52,15 +52,44 @@ pub fn drain() -> bool {
     crate::sig::quietly(|| {
         let _one = DRAIN.lock();
         let (mut any, mut taken) = (false, 0u64);
+        let was_refused = ASKED.refused();
         let asked = rt::pid::take(conn, &ASKED, &mut |p| {
             use rt::pid::Push;
             any = true;
             match p {
-                Push::Signal(s) => {
-                    if (1..=64).contains(&s) {
-                        taken |= 1 << (s - 1);
-                        crate::sig::post(s as core::ffi::c_int);
+                Push::Signal {
+                    sig,
+                    sender,
+                    code,
+                    value,
+                } => {
+                    if (1..=64).contains(&sig) {
+                        taken |= 1 << (sig - 1);
+                        let from = crate::sig::Sender {
+                            pid: sender,
+                            code: code as i8,
+                            status: 0,
+                            value,
+                        };
+                        crate::sig::post_from(sig as core::ffi::c_int, from);
                     }
+                }
+                // (acknowledged when the program has taken the last of them: the server holds the next until then)
+                Push::Queued {
+                    sig,
+                    sender,
+                    n,
+                    records,
+                } => {
+                    let records = records
+                        .iter()
+                        .take(n as usize)
+                        .map(|r| cfmt::sigrt::Record {
+                            code: r.code,
+                            pid: sender,
+                            value: r.value,
+                        });
+                    crate::sig::post_batch(sig.min(64) as core::ffi::c_int, records);
                 }
                 Push::Ppid(p) => crate::pids::set_ppid(p),
                 Push::Pgrp(g) => crate::pids::set_pgrp(g),
@@ -78,6 +107,10 @@ pub fn drain() -> bool {
         });
         if asked.is_err() {
             crate::spawn::refused();
+            // (once: a thread that looks asks again, and must not wake the others each time)
+            if !was_refused {
+                crate::sig::rouse();
+            }
             any = true;
         }
         // (recorded here: the server forgets them now)
@@ -91,6 +124,14 @@ pub fn drain() -> bool {
         }
         any
     })
+}
+
+/// Say that the batches of the signals of `mask` are taken (or told with the next acknowledgement that the server takes).
+pub(crate) fn acknowledge(mask: u64) {
+    let conn = crate::pids::conn();
+    if conn != 0 && mask != 0 && !crate::spawn::in_vfork_child() && !rt::pid::ack(conn, mask) {
+        UNACKED.fetch_or(mask, Ordering::SeqCst);
+    }
 }
 
 /// Whether an ask is refused and not yet made good: a wait for what the server holds calls [`check`], which asks again, and if it is still

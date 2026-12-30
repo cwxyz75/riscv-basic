@@ -72,7 +72,10 @@ static TABLE: Signals = Signals(Mutex::new(State {
     signalfds: Vec::new(),
     threads: Threads::new(),
     timers: Timers::new(),
+    rt: cfmt::sigrt::Queue::new(),
 }));
+/// The signals whose batch from the server has been taken whole and is to be acknowledged: said as the table's lock is let go.
+static ACK_OWED: AtomicU64 = AtomicU64::new(0);
 /// Whether `SIGCHLD` has a handler: a sleep then listens for children too (`reactor.rs`).
 static CHILD_CAUGHT: AtomicBool = AtomicBool::new(false);
 
@@ -101,6 +104,8 @@ struct State {
     signalfds: Vec<Arc<SignalSet>>,
     threads: Threads,
     timers: Timers,
+    /// The queued real-time signals that are here (`cfmt::sigrt`); the pending sets say which have any.
+    rt: cfmt::sigrt::Queue,
 }
 
 impl Held<'_> {
@@ -118,6 +123,18 @@ pub(crate) struct Held<'a> {
     state: crate::sync::MutexGuard<'a, State>,
     _said: Said,
     _depth: Depth,
+    _ack: Acknowledge,
+}
+
+/// Says what [`ACK_OWED`] holds, once the lock is gone (fields drop in order).
+struct Acknowledge;
+
+impl Drop for Acknowledge {
+    fn drop(&mut self) {
+        if ACK_OWED.load(Ordering::Relaxed) != 0 {
+            crate::reactor::acknowledge(ACK_OWED.swap(0, Ordering::SeqCst));
+        }
+    }
 }
 
 impl Signals {
@@ -130,6 +147,7 @@ impl Signals {
             state: self.0.lock(),
             _said: said,
             _depth: depth,
+            _ack: Acknowledge,
         }
     }
 }
@@ -800,12 +818,53 @@ pub fn sets() -> (u64, u64, u64) {
     (caught, ignored, blocked_by_all() & !caught)
 }
 
-/// The signals pending for this thread and the process, taken: an `exec` hands them to the new program.
-pub(crate) fn take_all_pending() -> u64 {
+/// The signals pending for this thread and the process, taken: an `exec` hands them to the new program. Queued real-time ones
+/// are the server's to keep: its batches are given back to it, and the program's own are queued there, with their values. Err:
+/// the errno of a queue the server refused (what it did not take is still here).
+pub(crate) fn take_all_pending(pidd: u64) -> Result<u64, c_int> {
+    let mine = queue_of(me());
     let mut t = TABLE.lock();
-    let bits = t.pending | me().pending.swap(0, Ordering::SeqCst);
+    let mut given = 0u64;
+    let mut refused = None;
+    t.state.rt.give_back(|sig, taken| {
+        given |= bit(sig);
+        if !rt::pid::give_back(pidd, sig as u32, taken) {
+            refused = Some(12);
+        }
+    });
+    // (one sent to the thread and not blocked by the others would meet its default in the server: it stays a bit)
+    let safe = caught(&t) | blocked_by_all();
+    while let Some((sig, to, record)) = t.state.rt.oldest_local(mine) {
+        if refused.is_some() || safe & bit(sig) == 0 {
+            break;
+        }
+        let me = crate::pids::pid();
+        match rt::pid::queue(pidd, me, sig as u32, record.code, record.value) {
+            Ok(_) => {
+                t.state.rt.drop_local(sig, to);
+                given |= bit(sig);
+            }
+            Err(e) => refused = Some(crate::spawn::queue_errno(e)),
+        }
+    }
+    if let Some(e) = refused {
+        return Err(e);
+    }
+    let mut bits = t.pending | me().pending.swap(0, Ordering::SeqCst);
+    // (what the server now holds is not said again as a bit: that would be one more)
+    let mut left = given;
+    while left != 0 {
+        let sig = left.trailing_zeros() as c_int + 1;
+        left &= left - 1;
+        if !t.state.rt.more(sig, 0)
+            && !t.state.rt.more(sig, mine)
+            && !crate::ptimer::any_waiting(sig)
+        {
+            bits &= !bit(sig);
+        }
+    }
     t.pending = 0;
-    bits
+    Ok(bits)
 }
 
 /// What the `exec` that started this program kept: `blocked` is the calling (initial) thread's mask and `ignored` are ignored. Before the
@@ -844,6 +903,8 @@ pub fn fork_child() {
     let (caught_fault, caught_any) = {
         let mut t = TABLE.lock();
         t.pending = 0;
+        t.state.rt.clear();
+        ACK_OWED.store(0, Ordering::SeqCst);
         crate::sigsend::fork_child(&mut t);
         crate::ptimer::fork_child(t.timers());
         (t.catches_a_fault(), caught(&t) != 0)
@@ -857,19 +918,137 @@ pub fn own_pid() -> u32 {
     crate::pids::pid()
 }
 
-/// Who sent a pending signal, for `signalfd`: the sender's process (0: the system, or passed on by the shell) and, for `SIGCHLD`,
-/// why (`CLD_*`) and the child's status.
+/// Who sent a pending signal: the sender's process (0: the system, or passed on by the shell), `si_code` (`SI_*`, or `CLD_*`),
+/// for `SIGCHLD` the child's status, and `sigqueue`'s value.
 #[derive(Clone, Copy, Default)]
 pub struct Sender {
     pub pid: u32,
     pub code: i8,
     pub status: u8,
+    pub value: u64,
 }
 
 /// The sender of each pending signal, packed; written under the table's lock as the signal becomes pending (a signal that is
 /// pending already keeps its first, as on Linux).
 static SENDERS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+/// The value of each, beside it (`si_value`: the child's status for `SIGCHLD`).
+static VALUES: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 
+fn say_sender(sig: c_int, from: Sender) {
+    let packed =
+        u64::from(from.pid) | u64::from(from.code as u8) << 32 | u64::from(from.status) << 40;
+    SENDERS[sig as usize - 1].store(packed, Ordering::Relaxed);
+    let value = if sig == SIGCHLD {
+        u64::from(from.status)
+    } else {
+        from.value
+    };
+    VALUES[sig as usize - 1].store(value, Ordering::Relaxed);
+}
+
+/// What `siginfo` says of an instance of a signal that has been taken, and the timer's count if a timer raised it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Instance {
+    pub(crate) code: i32,
+    pub(crate) pid: u32,
+    pub(crate) status: u8,
+    pub(crate) value: u64,
+    pub(crate) timer: Option<crate::ptimer::Taken>,
+}
+
+impl Instance {
+    fn of_sender(sig: c_int) -> Instance {
+        let packed = SENDERS[sig as usize - 1].load(Ordering::Relaxed);
+        Instance {
+            pid: packed as u32,
+            code: i32::from((packed >> 32) as u8 as i8),
+            status: (packed >> 40) as u8,
+            value: VALUES[sig as usize - 1].load(Ordering::Relaxed),
+            timer: None,
+        }
+    }
+
+    fn of_timer(timer: crate::ptimer::Taken) -> Instance {
+        Instance {
+            code: i32::from(SI_TIMER),
+            value: timer.value as u64,
+            timer: Some(timer),
+            ..Instance::default()
+        }
+    }
+}
+
+/// A thread's name in the queue of real-time signals.
+fn queue_of(t: &SignalState) -> u64 {
+    core::ptr::from_ref(t) as usize as u64
+}
+
+/// Take one instance of `sig`, whose bit has just been taken from a pending set: that of the thread `target` (`from`: its id, for
+/// its timers) or the process's (`None`). A real-time one with more behind it is pending again, where it was. The caller holds the table's lock, the same hold
+/// as the taking.
+pub(crate) fn instance(
+    t: &mut Held<'_>,
+    sig: c_int,
+    from: Option<u64>,
+    target: &SignalState,
+) -> Instance {
+    if sig < cfmt::sigrt::FIRST {
+        return match crate::ptimer::taken_in(t.timers(), sig, from) {
+            Some(timer) => Instance::of_timer(timer),
+            None => Instance::of_sender(sig),
+        };
+    }
+    let to = from.map_or(0, |_| queue_of(target));
+    let timer = crate::ptimer::oldest_waiting(t.timers(), sig, from);
+    let got = match t.state.rt.take(sig, to, timer.map(|w| w.0)) {
+        cfmt::sigrt::Taken::Record { record, batch_done } => {
+            if batch_done {
+                ACK_OWED.fetch_or(bit(sig), Ordering::SeqCst);
+            }
+            Instance {
+                code: record.code,
+                pid: record.pid,
+                value: record.value,
+                ..Instance::default()
+            }
+        }
+        cfmt::sigrt::Taken::Timer => timer
+            .and_then(|w| crate::ptimer::take_one_timer(t.timers(), sig, w.1))
+            .map_or_else(|| Instance::of_sender(sig), Instance::of_timer),
+        cfmt::sigrt::Taken::Bare | cfmt::sigrt::Taken::Nothing => Instance::of_sender(sig),
+    };
+    if t.state.rt.more(sig, to) || crate::ptimer::oldest_waiting(t.timers(), sig, from).is_some() {
+        match from {
+            Some(_) => {
+                target.pending.fetch_or(bit(sig), Ordering::SeqCst);
+            }
+            None => {
+                t.pending |= bit(sig);
+                PENDING.store(t.pending, Ordering::SeqCst);
+                crate::sigsend::route(t, sig);
+            }
+        }
+    }
+    got
+}
+
+/// A batch of queued real-time signals from the server, of one sender: pending for the process. It is acknowledged when the
+/// program has taken the last of it, and the server sends the next then.
+pub(crate) fn post_batch(sig: c_int, records: impl Iterator<Item = cfmt::sigrt::Record>) {
+    let mut t = TABLE.lock();
+    if t.state.rt.set_batch(sig, records, sent_now()) {
+        t.pending |= bit(sig);
+        PENDING.store(t.pending, Ordering::SeqCst);
+        crate::sigsend::route(&mut t, sig);
+    } else if (cfmt::sigrt::FIRST..=cfmt::sigrt::LAST).contains(&sig) {
+        ACK_OWED.fetch_or(bit(sig), Ordering::SeqCst);
+    }
+}
+
+/// The thread `target` ends: what was queued for it goes.
+pub(crate) fn drop_queued(h: &mut Held<'_>, target: &SignalState) {
+    h.state.rt.drop_thread(queue_of(target));
+}
 /// Make `sig` pending for the process (it is delivered at the next check of a thread that does not block it).
 pub fn post(sig: c_int) {
     post_from(sig, Sender::default());
@@ -881,6 +1060,8 @@ pub fn post_from(sig: c_int, from: Sender) {
     if (1..=64).contains(&sig) {
         let mut t = TABLE.lock();
         make_pending(&mut t, sig, from);
+        // (raised with no record: one instance of a real-time one)
+        t.state.rt.raise_bare(sig);
         crate::sigsend::route(&mut t, sig);
     }
 }
@@ -893,9 +1074,7 @@ pub(crate) fn post_held(t: &mut Held<'_>, sig: c_int) {
 
 fn make_pending(t: &mut Held<'_>, sig: c_int, from: Sender) {
     if t.pending & bit(sig) == 0 {
-        let packed =
-            u64::from(from.pid) | u64::from(from.code as u8) << 32 | u64::from(from.status) << 40;
-        SENDERS[sig as usize - 1].store(packed, Ordering::Relaxed);
+        say_sender(sig, from);
     }
     t.pending |= bit(sig);
     // (published before a thread's mask is read to route it: a thread that blocks it meanwhile then sees it pending, and reroutes)
@@ -915,6 +1094,7 @@ pub(crate) fn poke_for(h: &Held<'_>, t: &SignalState, bits: u64) {
 
 /// `si_code`s of a signal a process makes for itself.
 const SI_USER: i8 = 0;
+const SI_QUEUE: i8 = -1;
 const SI_TKILL: i8 = -6;
 pub(crate) const SI_TIMER: i8 = -2;
 
@@ -926,7 +1106,7 @@ fn own_sender(code: i8) -> Sender {
     Sender {
         pid,
         code,
-        status: 0,
+        ..Sender::default()
     }
 }
 
@@ -977,16 +1157,60 @@ pub(crate) fn own_newest((mask, since): (u64, u64)) -> (usize, u64) {
 /// A signal for the calling thread (`raise`, `abort`, `SIGPIPE`).
 fn post_thread(sig: c_int, code: i8) {
     let me = me();
-    let t = TABLE.lock();
+    let mut t = TABLE.lock();
+    let from = own_sender(code);
     if me.pending.load(Ordering::SeqCst) & bit(sig) == 0 {
-        let from = own_sender(code);
-        SENDERS[sig as usize - 1].store(
-            u64::from(from.pid) | u64::from(from.code as u8) << 32,
-            Ordering::Relaxed,
-        );
+        say_sender(sig, from);
     }
+    // (with no room for a record, it is pending with no more than the sender's word of it)
+    let _ = queue_thread(&mut t, me, sig, from);
     send_to_thread(me, sig);
     drop(t);
+}
+
+/// Queue a real-time signal for the thread `target`, if it is one it keeps: blocked or caught. False: no memory.
+#[must_use]
+fn queue_thread(t: &mut Held<'_>, target: &SignalState, sig: c_int, from: Sender) -> bool {
+    if sig < cfmt::sigrt::FIRST
+        || target.mask.load(Ordering::SeqCst) & bit(sig) == 0 && t.handler[sig as usize] <= SIG_IGN
+    {
+        return true;
+    }
+    let record = cfmt::sigrt::Record {
+        code: i32::from(from.code),
+        pid: from.pid,
+        value: from.value,
+    };
+    t.state
+        .rt
+        .push_local(sig, queue_of(target), record, sent_now())
+}
+
+/// Queue a signal of the program's own for itself (`sigqueue`, `kill`): pending for the process, and delivered here if this thread
+/// does not block it. False: no memory (a real-time one with no record).
+fn queue_self(sig: c_int, from: Sender) -> bool {
+    let queued = {
+        let mut t = TABLE.lock();
+        let record = cfmt::sigrt::Record {
+            code: i32::from(from.code),
+            pid: from.pid,
+            value: from.value,
+        };
+        let queued = sig < cfmt::sigrt::FIRST || t.state.rt.push_local(sig, 0, record, sent_now());
+        if queued {
+            make_pending(&mut t, sig, from);
+            // (a caller that can take it does, before the call returns)
+            if me().mask.load(Ordering::Relaxed) & bit(sig) != 0 {
+                crate::sigsend::route(&mut t, sig);
+            }
+        }
+        queued
+    };
+    if queued {
+        crate::reactor::changed();
+        deliver();
+    }
+    queued
 }
 
 /// `kill` of the process by itself: sent to the process, and delivered here if this thread does not block it.
@@ -999,16 +1223,12 @@ pub fn kill_self(sig: c_int) -> c_int {
         return -1;
     }
     let from = own_sender(SI_USER);
-    {
-        let mut t = TABLE.lock();
-        make_pending(&mut t, sig, from);
-        // (a caller that can take it does, before `kill` returns)
-        if me().mask.load(Ordering::Relaxed) & bit(sig) != 0 {
-            crate::sigsend::route(&mut t, sig);
-        }
+    if !queue_self(sig, from) {
+        // (`kill` does not fail for want of memory: one instance with no record)
+        post_from(sig, from);
+        crate::reactor::changed();
+        deliver();
     }
-    crate::reactor::changed();
-    deliver();
     0
 }
 
@@ -1058,7 +1278,7 @@ pub fn renew_signalfds() {
 }
 
 /// Take the lowest pending signal of `mask`, if there is one (`signalfd`'s read).
-pub(crate) fn take_pending(mask: u64) -> Option<(c_int, Sender, Option<crate::ptimer::Taken>)> {
+pub(crate) fn take_pending(mask: u64) -> Option<(c_int, Instance)> {
     crate::reactor::check();
     let mut t = TABLE.lock();
     let m = (t.pending | me().pending.load(Ordering::SeqCst)) & mask;
@@ -1067,22 +1287,9 @@ pub(crate) fn take_pending(mask: u64) -> Option<(c_int, Sender, Option<crate::pt
     }
     let sig = m.trailing_zeros() as c_int + 1;
     let from = take_one(&mut t, sig);
-    let packed = SENDERS[sig as usize - 1].load(Ordering::Relaxed);
-    // (under the same hold as the taking: an expiry that comes after pends the signal again, with its own timer's mark)
-    let timer = crate::ptimer::taken_in(t.timers(), sig, from);
+    let got = instance(&mut t, sig, from, me());
     drop(t);
-    let mut from = Sender {
-        pid: packed as u32,
-        code: (packed >> 32) as u8 as i8,
-        status: (packed >> 40) as u8,
-    };
-    if timer.is_some() {
-        from = Sender {
-            code: SI_TIMER,
-            ..Sender::default()
-        };
-    }
-    Some((sig, from, timer))
+    Some((sig, got))
 }
 
 /// Block exactly `mask` (`SIGKILL` and `SIGSTOP` never): the mask that was.
@@ -1245,8 +1452,8 @@ fn deliver_from(mut look: bool) -> Delivered {
             // (a timer's signal is being taken: what gathered meanwhile is its overrun, and it may raise the signal again. Under the same hold)
             ready.map(|r| {
                 let from = (mine & !own & bit(r.sig) != 0).then(crate::thread::my_tid);
-                let timer = crate::ptimer::taken_in(t.timers(), r.sig, from);
-                (r, blocked, timer)
+                let got = instance(&mut t, r.sig, from, me);
+                (r, blocked, got)
             })
         };
         let Some((
@@ -1257,7 +1464,7 @@ fn deliver_from(mut look: bool) -> Delivered {
                 old_blocked: _,
             },
             blocked,
-            timer,
+            got,
         )) = taken
         else {
             return out;
@@ -1310,11 +1517,7 @@ fn deliver_from(mut look: bool) -> Delivered {
                             // SAFETY: a function pointer the program registered with `sigaction` and `SA_SIGINFO`: three arguments.
                             let f: extern "C" fn(c_int, *const SigInfo, *const core::ffi::c_void) =
                                 unsafe { core::mem::transmute(f) };
-                            f(
-                                sig,
-                                &SigInfo::new(sig).of_timer(timer.map(|t| t.value)),
-                                core::ptr::null(),
-                            );
+                            f(sig, &SigInfo::of(sig, &got), core::ptr::null());
                         } else {
                             // SAFETY: a function pointer the program registered with `signal` or `sigaction`.
                             let f: extern "C" fn(c_int) = unsafe { core::mem::transmute(f) };
@@ -1593,6 +1796,28 @@ pub extern "C" fn __os_sleep_objects() -> u64 {
     SLEEP_OBJECTS.load(Ordering::Relaxed)
 }
 
+/// The server holds a signal and the ask for it is refused for want of memory: a call that would sleep while the program waits for
+/// signals (a handler, a signalfd) answers `ENOMEM`, as nothing else makes it hear. Asks again first.
+pub(crate) fn cannot_hear() -> bool {
+    if !crate::reactor::refused() {
+        return false;
+    }
+    crate::reactor::check();
+    crate::reactor::refused() && waits_for_signals(&TABLE.lock())
+}
+
+fn waits_for_signals(t: &Held<'_>) -> bool {
+    caught(t) != 0 || !t.state.signalfds.is_empty()
+}
+
+/// An ask has just been refused: every thread asleep looks, and finds that it cannot hear ([`cannot_hear`]).
+pub(crate) fn rouse() {
+    let mut t = TABLE.lock();
+    if waits_for_signals(&t) {
+        crate::sigsend::rouse(&mut t);
+    }
+}
+
 fn wait_from(
     change: Option<(&AtomicU32, u32)>,
     items: &[(u64, u32)],
@@ -1636,6 +1861,9 @@ fn wait_from(
         let until = watch.mono();
         if sys::clock_get() >= until {
             return Wait::Timeout;
+        }
+        if cannot_hear() {
+            return Wait::NoRoom;
         }
         sleep_gap();
         SLEEPS.fetch_add(1, Ordering::Relaxed);
@@ -2102,13 +2330,13 @@ impl SigInfo {
         }
     }
 
-    /// The signal of a `timer_create`d timer: `si_code` `SI_TIMER` and the timer's `sigev_value`.
-    fn of_timer(mut self, value: Option<usize>) -> Self {
-        if let Some(v) = value {
-            self.si_code = c_int::from(SI_TIMER);
-            self.si_value = v;
-        }
-        self
+    /// What the taken instance says.
+    fn of(sig: c_int, got: &Instance) -> Self {
+        let mut s = SigInfo::new(sig);
+        s.si_code = got.code;
+        s.si_pid = got.pid as c_int;
+        s.si_value = got.value as usize;
+        s
     }
 }
 
@@ -2147,8 +2375,14 @@ fn discard_ignored(t: &mut Held<'_>, sig: c_int) {
     let me = me();
     let mine = me.pending.load(Ordering::SeqCst);
     let mut own = mine;
+    let had = t.pending & bit(sig) != 0 || mine & bit(sig) != 0;
     t.discard_ignored(sig, &mut own, me.mask.load(Ordering::Relaxed));
     me.pending.fetch_and(!(mine & !own), Ordering::SeqCst);
+    // (what was queued goes with the bits it lost)
+    let left = t.pending & bit(sig) != 0 || own & bit(sig) != 0;
+    if had && !left && t.state.rt.discard(sig, queue_of(me)) {
+        ACK_OWED.fetch_or(bit(sig), Ordering::SeqCst);
+    }
 }
 
 /// [`discard_ignored`], and the timers whose signal it dropped are armed to report again. The caller holds the table's lock.
@@ -2610,7 +2844,7 @@ pub extern "C" fn killpg(pgrp: c_int, sig: c_int) -> c_int {
 /// Take the lowest-numbered pending signal in `set` (they should be blocked), waiting until `deadline` (absolute ms; `u64::MAX`
 /// for ever, 0 for a look only): the signal, and a timer's value if it was one's. The errno: `EINTR` (a handler ran first), `EAGAIN`
 /// (the time passed first), `ENOMEM` (what the server holds cannot be asked for).
-fn wait_for(set: u64, deadline: u64) -> Result<(c_int, Option<usize>), c_int> {
+fn wait_for(set: u64, deadline: u64) -> Result<(c_int, Instance), c_int> {
     let wanted = set & !(bit(SIGKILL) | bit(SIGSTOP));
     loop {
         // (read before the pending set is looked at: a signal posted after this ends the wait below)
@@ -2622,10 +2856,7 @@ fn wait_for(set: u64, deadline: u64) -> Result<(c_int, Option<usize>), c_int> {
             (ready != 0).then(|| {
                 let n = ready.trailing_zeros() as c_int + 1;
                 let from = take_one(&mut t, n);
-                (
-                    n,
-                    crate::ptimer::taken_in(t.timers(), n, from).map(|t| t.value),
-                )
+                (n, instance(&mut t, n, from, me()))
             })
         };
         if let Some(got) = got {
@@ -2692,9 +2923,9 @@ pub unsafe extern "C" fn sigtimedwait(
         rt::sys::clock_get() + (s as u64) * 1000 + (ns as u64).div_ceil(1_000_000) + 1
     };
     match wait_for(*set, deadline) {
-        Ok((n, timer)) => {
+        Ok((n, got)) => {
             if !info.is_null() {
-                *info = SigInfo::new(n).of_timer(timer);
+                *info = SigInfo::of(n, &got);
             }
             n
         }
@@ -2731,9 +2962,94 @@ pub unsafe extern "C" fn pthread_kill(th: usize, sig: c_int) -> c_int {
     if core::ptr::eq(target, me()) {
         send_self(sig);
     } else {
-        send_other(TABLE.lock(), target, sig, false);
+        send_other_thread(TABLE.lock(), target, sig, own_sender(SI_TKILL));
     }
     0
+}
+
+/// `pthread_sigqueue`: [`pthread_kill`] with a value, `si_code` `SI_QUEUE`. A real-time signal queues; EAGAIN with no memory for it.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_sigqueue(th: usize, sig: c_int, value: usize) -> c_int {
+    let _entry = crate::sig::enter();
+    let t = th as *const rt::tls::Tcb;
+    if t.is_null() {
+        return 3; // ESRCH
+    }
+    if sig != 0 && !valid(sig) {
+        return 22;
+    }
+    if sig == 0 {
+        return 0;
+    }
+    // SAFETY: a `pthread_t` of a thread that has not been joined.
+    let target = unsafe { &*core::ptr::addr_of!((*t).signal) };
+    let from = Sender {
+        value: value as u64,
+        ..own_sender(SI_QUEUE)
+    };
+    let mine = core::ptr::eq(target, me());
+    let mut h = TABLE.lock();
+    if target.gone.load(Ordering::SeqCst) != 0 {
+        return 0;
+    }
+    if target.pending.load(Ordering::SeqCst) & bit(sig) == 0 {
+        say_sender(sig, from);
+    }
+    if !queue_thread(&mut h, target, sig, from) {
+        return 11; // EAGAIN
+    }
+    if mine {
+        send_to_thread(target, sig);
+        drop(h);
+        crate::reactor::changed();
+        deliver();
+    } else {
+        send_other(h, target, sig, false);
+    }
+    0
+}
+
+/// `sigqueue`: a signal with a value, `si_code` `SI_QUEUE`, for a process. A real-time signal queues, in order, as memory of the
+/// sender's: EAGAIN when it cannot pay for one more.
+#[no_mangle]
+pub extern "C" fn sigqueue(pid: c_int, sig: c_int, value: usize) -> c_int {
+    let _entry = crate::sig::enter();
+    let fail = |e: c_int| {
+        errno::set(e);
+        -1
+    };
+    if sig != 0 && !valid(sig) {
+        return fail(22);
+    }
+    if pid <= 0 {
+        return fail(3); // ESRCH
+    }
+    let from = Sender {
+        value: value as u64,
+        ..own_sender(SI_QUEUE)
+    };
+    if pid == getpid() {
+        return if sig == 0 || queue_self(sig, from) {
+            0
+        } else {
+            fail(11)
+        };
+    }
+    let conn = crate::pids::conn();
+    if conn == 0 {
+        // (with no process server a value goes to nobody but oneself)
+        return crate::spawn::kill_pid(pid, sig);
+    }
+    match rt::pid::queue(
+        conn,
+        pid as u32,
+        sig as u32,
+        i32::from(SI_QUEUE),
+        from.value,
+    ) {
+        Ok(_) => 0,
+        Err(e) => fail(crate::spawn::queue_errno(e)),
+    }
 }
 
 /// `tgkill`: [`pthread_kill`] by kernel thread id, in this process only.
@@ -2756,7 +3072,7 @@ pub extern "C" fn tgkill(tgid: c_int, tid: c_int, sig: c_int) -> c_int {
         // (the thread is found and sent to under one take of the lock, which keeps it alive)
         if let Some(t) = crate::sigsend::by_tid(&mut h, tid as u64) {
             if sig != 0 {
-                send_other(h, t, sig, false);
+                send_other_thread(h, t, sig, own_sender(SI_TKILL));
             }
             return 0;
         }
@@ -2787,16 +3103,20 @@ pub(crate) fn stepped() {
     crate::sigsend::interrupt_sleepers(&mut h);
 }
 
+/// `pthread_kill`'s and `tgkill`'s signal for another thread.
+fn send_other_thread(mut h: Held<'_>, target: &SignalState, sig: c_int, from: Sender) {
+    if target.gone.load(Ordering::SeqCst) == 0 {
+        if target.pending.load(Ordering::SeqCst) & bit(sig) == 0 {
+            say_sender(sig, from);
+        }
+        // (with no room for a record, it is pending with no more than the sender's word of it)
+        let _ = queue_thread(&mut h, target, sig, from);
+    }
+    send_other(h, target, sig, false);
+}
+
 /// A signal for another thread: under the lock `h`, which is what keeps `target` alive.
 fn send_other(mut h: Held<'_>, target: &SignalState, sig: c_int, timer: bool) {
-    if target.gone.load(Ordering::SeqCst) == 0
-        && target.pending.load(Ordering::SeqCst) & bit(sig) == 0
-    {
-        SENDERS[sig as usize - 1].store(
-            u64::from(getpid() as u32) | u64::from(SI_TKILL as u8) << 32,
-            Ordering::Relaxed,
-        );
-    }
     let stop = crate::sigsend::send_thread(&mut h, target, sig, timer);
     // (a timer's signal that stops is taken by the stopping: its report is armed again)
     if stop && timer {

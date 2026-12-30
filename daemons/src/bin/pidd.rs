@@ -24,7 +24,8 @@
 
 use falloc::{FDeque, FMap, FSet, FVec, OrAbort, Reserved};
 use pidtable::{
-    flags, Act, Disposition, Error, Message, Pid, ScopeId, State, Table, Target, INIT, ROOT_SCOPE,
+    flags, Act, Disposition, Error, Message, Pid, Record, ScopeId, Sent, State, Table, Target,
+    INIT, ROOT_SCOPE, SI_QUEUE, SI_USER,
 };
 use proto::pid::{self, disposition, op, push, status, Reply, Request};
 use proto::startup::Role;
@@ -53,6 +54,76 @@ const WRITES_A_TURN: usize = 256;
 /// The orphans moved in one turn of the loop.
 const ORPHANS_A_TURN: usize = 256;
 const HOLD_TIMEOUT: u64 = 30_000;
+
+/// The bytes of a record as it is queued in a stash: its number, `si_code` and the value.
+const STASHED_BYTES: usize = 24;
+
+/// The queue of one sender's signals for one target (SGN8): a channel **the sender made**, both ends held here, so that each record
+/// queued in it is memory of the sender's job (the kernel charges a queued message to the receiving end's job) and the server holds
+/// none. Nothing waits on it, so that both its ends are here holds up nothing (SV2). What the sender does to it through a duplicate of
+/// an end it kept changes its own signals only.
+struct Chan {
+    /// Where records are written, and where they queue.
+    tx: u64,
+    rx: u64,
+}
+
+impl pidtable::Stash for Chan {
+    fn push(&mut self, r: Record) -> bool {
+        let mut b = [0u8; STASHED_BYTES];
+        b[0..8].copy_from_slice(&r.seq.to_le_bytes());
+        b[8..12].copy_from_slice(&r.code.to_le_bytes());
+        b[16..24].copy_from_slice(&r.value.to_le_bytes());
+        sys::channel_write(self.tx, b.as_ptr(), b.len(), core::ptr::null(), 0).status == 0
+    }
+
+    fn read(&self, max: u32, f: &mut dyn FnMut(Record)) {
+        let mut from = 0;
+        for _ in 0..max {
+            let mut b = [0u8; STASHED_BYTES];
+            let r = sys::channel_peek_dup_from(
+                self.rx,
+                b.as_mut_ptr(),
+                b.len(),
+                core::ptr::null_mut(),
+                0,
+                from,
+            );
+            if r.status != 0 || r.a1 != b.len() {
+                return;
+            }
+            from = (r.a2 as u64 >> rt::abi::channel_read_flags::SERIAL_SHIFT) + 1;
+            let word = |at: usize| u64::from_le_bytes(core::array::from_fn(|i| b[at + i]));
+            // (only the two codes a sender may give: a forged one is SI_QUEUE)
+            let code = if word(8) as u32 as i32 == SI_USER {
+                SI_USER
+            } else {
+                SI_QUEUE
+            };
+            f(Record {
+                seq: word(0),
+                code,
+                value: word(16),
+            });
+        }
+    }
+
+    fn pop(&mut self, n: u32) {
+        let mut b = [0u8; STASHED_BYTES];
+        for _ in 0..n {
+            sys::channel_read(self.rx, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+        }
+    }
+}
+
+impl Drop for Chan {
+    fn drop(&mut self) {
+        sys::handle_close(self.tx);
+        sys::handle_close(self.rx);
+    }
+}
+
+type Processes = Table<Data, Chan>;
 
 #[derive(Clone, Copy)]
 enum Conn {
@@ -98,7 +169,7 @@ struct Data {
 
 struct Pidd {
     core: Core<Conn>,
-    table: Table<Data>,
+    table: Processes,
     /// The bind tokens in use, by the koid of the end the client holds.
     tokens: FMap<u64, Pid>,
     /// Our ends of those channels, by koid. Together with the ends of the connections they are the channel ends held here: **no channel has
@@ -200,7 +271,7 @@ impl Gone<'_> {
 /// Run `f` on the table, releasing what the entries it lets go held.
 fn with_table<R>(
     s: &mut Pidd,
-    f: impl FnOnce(&mut Table<Data>, &mut dyn FnMut(Pid, Data)) -> R,
+    f: impl FnOnce(&mut Processes, &mut dyn FnMut(Pid, Data)) -> R,
 ) -> R {
     let mut gone = Gone {
         core: &mut s.core,
@@ -230,6 +301,15 @@ fn status_of(e: Error) -> i32 {
     }
 }
 
+fn disposition_of(d: Disposition) -> u32 {
+    match d {
+        Disposition::Exists => disposition::EXISTS,
+        Disposition::Ignored => disposition::IGNORED,
+        Disposition::Kept => disposition::KEPT,
+        Disposition::Default => disposition::DEFAULT,
+    }
+}
+
 /// Whether `vmo` holds `len` bytes that no client's pager stands behind.
 fn plain_memory(vmo: u64, len: u64) -> bool {
     use rt::abi::info::vmo_info_flags as f;
@@ -247,10 +327,16 @@ fn handles_of(r: &Request) -> Option<usize> {
         op::BIND => Some(if r.x[0] > 0 { 3 } else { 2 }),
         op::BINDER | op::VIEWER | op::TICKET | op::WHO | op::EXEC_PREPARE => Some(1),
         op::EXEC_COMMIT => Some(1 + usize::from(r.flags & pid::exec::STRINGS != 0)),
+        op::QUEUE => Some(if r.flags & pid::queue::STASH != 0 {
+            2
+        } else {
+            0
+        }),
         op::SETPGID
         | op::SETSID
         | op::GETPG
         | op::ACK
+        | op::RETURN
         | op::PIDFD
         | op::EXEC_ABORT
         | op::EXEC_WHO
@@ -734,7 +820,9 @@ impl Pidd {
     /// What `m` is written as: its kind, its two words, whether a child's entry is gone with it, and the koid of that child's process.
     fn words(&self, m: Message) -> (i32, u32, u32, bool, u64) {
         match m {
+            // (its sender and value are added by `words_of`)
             Message::Signal(s) => (push::SIGNAL, s, 0, false, 0),
+            Message::Queued { sig, n } => (push::QUEUED, sig, 0, false, u64::from(n)),
             Message::Ppid(p) => (push::PPID, p, 0, false, 0),
             Message::Pgrp(p) => (push::PGRP, p, 0, false, 0),
             Message::Exited {
@@ -752,6 +840,79 @@ impl Pidd {
             // (never written)
             Message::Ask => (0, 0, 0, false, 0),
         }
+    }
+
+    /// [`Self::words`] of `m` as owed to `pid`, with what `siginfo` says of a signal; the records of a queued one go into `records`,
+    /// and how many bytes of it they take.
+    fn words_of(
+        &self,
+        pid: Pid,
+        m: Message,
+        records: &mut [u8; pid::BATCH_BYTES],
+    ) -> ((i32, u32, u32, bool, u64), usize) {
+        let mut w = self.words(m);
+        let mut len = 0;
+        match m {
+            Message::Signal(s) => {
+                let i = self.table.siginfo(pid, s);
+                (w.1, w.2, w.4) = (s | u32::from(i.code as u8) << 8, i.sender, i.value);
+            }
+            Message::Queued { sig, n } => {
+                w.2 = self.table.records(pid, sig, n, &mut |r| {
+                    if let Some(out) = records.get_mut(len..len + pid::RECORD_BYTES) {
+                        out[0..4].copy_from_slice(&r.code.to_le_bytes());
+                        out[4..8].fill(0);
+                        out[8..16].copy_from_slice(&r.value.to_le_bytes());
+                        len += pid::RECORD_BYTES;
+                    }
+                });
+                w.4 = (len / pid::RECORD_BYTES) as u64;
+            }
+            _ => {}
+        }
+        (w, len)
+    }
+
+    /// `QUEUE`: the handles of a new stash, if any, are consumed.
+    fn queue(&mut self, rq: Req, r: &Request, me: Pid, hs: &[u64]) {
+        let txid = r.txid;
+        let mut stash = None;
+        if let [tx, rx] = *hs {
+            let chan = Chan { tx, rx };
+            // (the two ends of one channel, neither the other end of one that is held here: that one would never say PEER_CLOSED)
+            let (a, b) = (sys::koids(tx), sys::koids(rx));
+            let pair = a.status == 0 && b.status == 0 && a.a1 == b.a2 && a.a2 == b.a1;
+            let channel = |h| sys::handle_basic(h).is_ok_and(|i| i.kind == kind::CHANNEL);
+            let held = |k: usize| self.core.serves(k as u64) || self.ends.contains(&(k as u64));
+            if !pair || !channel(tx) || !channel(rx) || held(a.a1) || held(b.a1) {
+                return self.reply(rq, txid, status::BAD_REQUEST, Answer::default());
+            }
+            // (no fixed count: the sender's job bounds what is queued)
+            if sys::channel_set_capacity(rx, 1 << 62).status != 0 {
+                return self.reply(rq, txid, status::DENIED, Answer::default());
+            }
+            stash = Some(chan);
+        }
+        let sent = self
+            .table
+            .sigqueue(me, r.a, r.b, r.x[1] as u32 as i32, r.x[0], &mut stash);
+        let (st, a) = match sent {
+            Ok(Sent::Queued) => (status::OK, disposition::KEPT),
+            Ok(Sent::Told(d, act)) => {
+                self.act(r.a, act);
+                (status::OK, disposition_of(d))
+            }
+            Ok(Sent::NeedStash) => (status::NEED_STASH, 0),
+            Ok(Sent::Limit) => (status::LIMIT, 0),
+            Err(e) => (status_of(e), 0),
+        };
+        // (what it queued for itself is in its connection before the answer)
+        self.pump();
+        let ans = Answer {
+            a,
+            ..Answer::default()
+        };
+        self.reply(rq, txid, st, ans);
     }
 
     /// Write what is owed to the connections, as far as they have room. One whose write is refused for memory or quota, which no event
@@ -776,8 +937,10 @@ impl Pidd {
                 with_table(self, |t, gone| t.written(pid, m, gone));
                 continue;
             }
-            let (status, a, b, released, koid) = self.words(m);
-            let bytes = Reply {
+            let mut out = [0u8; pid::MAX_REPLY_BYTES];
+            let mut records = [0u8; pid::BATCH_BYTES];
+            let ((status, a, b, released, koid), len) = self.words_of(pid, m, &mut records);
+            let head = Reply {
                 txid: 0,
                 status,
                 a,
@@ -785,6 +948,9 @@ impl Pidd {
                 x: [u32::from(released), koid as u32, (koid >> 32) as u32, 0],
             }
             .to_bytes();
+            out[..head.len()].copy_from_slice(&head);
+            out[head.len()..head.len() + len].copy_from_slice(&records[..len]);
+            let bytes = &out[..head.len() + len];
             use rt::abi::status::Status;
             match sys::channel_write(ch, bytes.as_ptr(), bytes.len(), core::ptr::null(), 0).status()
             {
@@ -833,7 +999,7 @@ impl Pidd {
             }
             w.found = true;
             if w.sig != 0 {
-                let a = self.table.raise(p, w.sig);
+                let a = self.table.raise_from(w.caller, p, w.sig);
                 self.act(p, a);
             }
         }
@@ -885,12 +1051,7 @@ impl Pidd {
                 Ok((d, a)) => {
                     self.act(to, a);
                     self.pump();
-                    let a = match d {
-                        Disposition::Exists => disposition::EXISTS,
-                        Disposition::Ignored => disposition::IGNORED,
-                        Disposition::Kept => disposition::KEPT,
-                        Disposition::Default => disposition::DEFAULT,
-                    };
+                    let a = disposition_of(d);
                     self.reply(
                         rq,
                         txid,
@@ -1271,6 +1432,7 @@ impl Pidd {
                 done(self, res.map_err(status_of));
             }
             op::SIGNAL => self.signal(rq, &r, me, scope),
+            op::QUEUE => self.queue(rq, &r, me, hs),
             op::SETPGID => {
                 let res = self.table.setpgid(me, r.a, r.b);
                 self.pump();
@@ -1307,6 +1469,13 @@ impl Pidd {
             }
             op::ACK => {
                 self.table.ack(me, r.x[0]);
+                if rq.rid != 0 {
+                    done(self, Ok(()));
+                }
+            }
+            op::RETURN => {
+                self.table
+                    .returned(me, r.x[0].min(64) as u32, r.x[1].min(64) as u32);
                 if rq.rid != 0 {
                     done(self, Ok(()));
                 }
@@ -1382,15 +1551,17 @@ impl Pidd {
                 let have = r.x[0] as u32;
                 let mut got = (None, have);
                 with_table(self, |t, gone| got = t.fetch(me, have, gone));
-                let ans = got.0.map_or_else(Answer::default, |m| {
-                    let (kind, a, b, released, koid) = self.words(m);
-                    Answer {
+                let mut records = [0u8; pid::BATCH_BYTES];
+                let (ans, len) = got.0.map_or_else(Default::default, |m| {
+                    let ((kind, a, b, released, koid), len) = self.words_of(me, m, &mut records);
+                    let ans = Answer {
                         a: kind as u32 | u32::from(released) << 31,
                         b: a,
                         x: [b, koid as u32, (koid >> 32) as u32, got.1],
-                    }
+                    };
+                    (ans, len)
                 });
-                self.reply(rq, txid, status::OK, ans);
+                self.reply_with(rq, txid, ans, &records[..len], &[]);
             }
             op::LISTEN => {
                 let res = self.listen(me, hs[0], hs[1]);
@@ -1621,7 +1792,7 @@ pub fn app_main() -> i32 {
             HOLD_TIMEOUT,
             rt::service::Frame::Short,
         ),
-        table: Table::new(Data::default())
+        table: Table::with_queues(Data::default())
             .map_err(|_| falloc::NoMemory)
             .or_abort("the process table"),
         tokens: FMap::new(),
