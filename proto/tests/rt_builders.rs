@@ -139,8 +139,13 @@ fn a_required_role_that_cannot_be_added_is_a_refusal() {
     assert_eq!(clock(&msg, &hs, None).err(), Some(RoleRefused::NoHandle));
     // no handle slot left
     let full: Vec<u64> = (1..=proto::startup::MAX_HANDLES as u64).collect();
-    let dirs: Vec<(&[u8], u32)> = (0..full.len() - 1)
-        .map(|n| (&b"/d"[..], n as u32))
+    let names: Vec<Vec<u8>> = (0..full.len() - 1)
+        .map(|n| format!("/d{n}").into_bytes())
+        .collect();
+    let dirs: Vec<(&[u8], u32)> = names
+        .iter()
+        .enumerate()
+        .map(|(n, d)| (&d[..], n as u32))
         .collect();
     let m = Startup::with(
         &[b"p"],

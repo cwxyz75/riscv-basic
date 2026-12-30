@@ -806,30 +806,38 @@ pub fn start_stack(
     let volumes = optional((|| -> Result<(rt::fs::Fs, rt::fs::Fs), StartError> {
         let res = dup(b, powers.resource, Rights::SAME.0, 38)?;
         let (dm_mine, dm_theirs) = chan(b)?;
-        // the job the manager makes each driver's job under (IOMMU10): a child of the session's, to make jobs in and nothing more
-        let drivers = b.hold(made(sys::job_create(session, &sys::NO_LIMITS), 38)?);
-        mark_nonpaged(drivers);
-        if let Some(dj) = optional(made(sys::job_create(session, &sys::NO_LIMITS), 38))? {
-            mark_nonpaged(dj);
-            services.devmgr_job = b.hold(dj);
-        }
-        let for_mgr = sys::handle_duplicate(drivers, Rights::MANAGE.0 | Rights::TRANSFER.0);
-        b.close(drivers);
-        let for_mgr = b.hold(made(for_mgr, 38)?);
+        // the job the manager makes each driver's job under (IOMMU10): a child of the session's, to make jobs in and nothing more. A session on a
+        // socket gives none, and its manager then leaves the bus alone: it is for the real-time clock only
+        let for_mgr = if with_volumes {
+            let drivers = b.hold(made(sys::job_create(session, &sys::NO_LIMITS), 38)?);
+            mark_nonpaged(drivers);
+            if let Some(dj) = optional(made(sys::job_create(session, &sys::NO_LIMITS), 38))? {
+                mark_nonpaged(dj);
+                services.devmgr_job = b.hold(dj);
+            }
+            let for_mgr = sys::handle_duplicate(drivers, Rights::MANAGE.0 | Rights::TRANSFER.0);
+            b.close(drivers);
+            Some(b.hold(made(for_mgr, 38)?))
+        } else {
+            None
+        };
         let res_dup = dup(b, res, Rights::SAME.0, 38)?;
         let image_dup = dup(b, image_vmo, Rights::SAME.0, 34)?;
-        keep(services.start(
-            b,
-            b"devmgr",
-            &[
-                (Role::Resource, 0),
-                (Role::BootImage, 1),
-                (Role::Job, 2),
-                (Role::ServiceDevmgr, 3),
-            ],
-            &[res_dup, image_dup, for_mgr, dm_theirs],
-            &[],
-        )?);
+        let roles = [
+            (Role::Resource, 0),
+            (Role::BootImage, 1),
+            (Role::ServiceDevmgr, 2),
+            (Role::Job, 3),
+        ];
+        let mut give = [res_dup, image_dup, dm_theirs, 0];
+        let n = match for_mgr {
+            Some(j) => {
+                give[3] = j;
+                4
+            }
+            None => 3,
+        };
+        keep(services.start(b, b"devmgr", &roles[..n], &give[..n], &[])?);
         b.close(res);
         let (reg_mine, reg_theirs) = chan(b)?;
         keep(services.start(

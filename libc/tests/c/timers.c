@@ -136,6 +136,22 @@ static void blocked_and_ignored(void) {
     catch(SIGRTMIN);
     until(&rts, heard + 3);
     CHECK(timer_delete(t) == 0);
+
+    /* a thread's own periodic timer, ignored while it expires, is heard once its signal is blocked and waited for */
+    CHECK(signal(SIGRTMIN, SIG_IGN) != SIG_ERR);
+    struct sigevent ev = {0};
+    ev.sigev_notify = SIGEV_THREAD_ID;
+    ev.sigev_signo = SIGRTMIN;
+    ev.sigev_value.sival_int = 78;
+    ev.sigev_notify_thread_id = gettid();
+    CHECK(timer_create(CLOCK_MONOTONIC, &ev, &t) == 0);
+    arm(t, 0, 10 * MS, 10 * MS);
+    nap(100);
+    CHECK(pthread_sigmask(SIG_BLOCK, &set, 0) == 0);
+    CHECK(sigtimedwait(&set, &si, &bound) == SIGRTMIN && si.si_code == SI_TIMER && si.si_value.sival_int == 78);
+    CHECK(timer_delete(t) == 0);
+    CHECK(pthread_sigmask(SIG_UNBLOCK, &set, 0) == 0);
+    catch(SIGRTMIN);
 }
 
 static int alarm_test(void) {

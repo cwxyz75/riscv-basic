@@ -1668,14 +1668,16 @@ pub fn app_main() -> i32 {
         Err(startup::EnvError::NoMessage) => return EXIT_NO_STARTUP,
         Err(_) => return EXIT_BAD_STARTUP,
     };
-    let (Some(res), Some(bi), Some(drivers), Some(chan)) = (
+    let (Some(res), Some(bi), Some(chan)) = (
         env.handle(Role::Resource),
         env.handle(Role::BootImage),
-        env.handle(Role::Job),
         env.handle(Role::ServiceDevmgr),
     ) else {
         return 3;
     };
+    // (with no job to make drivers in, the manager is for the real-time clock alone: it must not touch the bus, whose devices another manager may
+    // be driving. Enumerating resets every one of them)
+    let drivers = env.handle(Role::Job);
     let me = sys::process_self().a1 as u64;
     let Some(blob) = read_dtb(res, me) else {
         return 4;
@@ -1698,7 +1700,7 @@ pub fn app_main() -> i32 {
             }
         }
     }
-    let mut pci = pci_enumerate(res, me, &tree);
+    let mut pci = drivers.and_then(|_| pci_enumerate(res, me, &tree));
     let image = rt::spawn::boot_entry(bi, b"bin/blkd");
     let p = sys::port_create();
     if p.status != 0 {
@@ -1718,7 +1720,7 @@ pub fn app_main() -> i32 {
             rt::service::Frame::Devmgr,
         ),
         res,
-        drivers,
+        drivers: drivers.unwrap_or(0),
         bound: FVec::new(),
         rtcs,
         image,

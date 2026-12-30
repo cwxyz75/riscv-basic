@@ -198,7 +198,8 @@ impl Held<'_> {
     }
 
     /// The lowest signal pending for `target` (stopped, its mask restored) that has a handler and may run now, taken from the pending sets.
-    pub(crate) fn due(&mut self, target: &SignalState) -> Option<c_int> {
+    /// With it, if it was the thread's own and a timer waits, the thread's id (`ptimer::taken_in`).
+    pub(crate) fn due(&mut self, target: &SignalState) -> Option<(c_int, Option<u64>)> {
         if target.depth.load(Ordering::SeqCst) != 0
             || target.held.load(Ordering::Relaxed) != 0
             || target.nparked.load(Ordering::Relaxed) as usize >= PARKED
@@ -212,12 +213,14 @@ impl Held<'_> {
             return None;
         }
         let sig = open.trailing_zeros() as c_int + 1;
-        if own & bit(sig) != 0 {
+        let from = if own & bit(sig) != 0 {
             target.pending.fetch_and(!bit(sig), Ordering::SeqCst);
+            Some(crate::sigsend::tid_of(self, target))
         } else {
             self.pending &= !bit(sig);
-        }
-        Some(sig)
+            None
+        };
+        Some((sig, from))
     }
 }
 
@@ -975,13 +978,15 @@ pub(crate) fn own_pending() -> u64 {
     me().pending.load(Ordering::SeqCst)
 }
 
-/// Take `sig` from the thread's set, or else the process's. The caller holds the table's lock.
-fn take_one(t: &mut Held<'_>, sig: c_int) {
+/// Take `sig` from the thread's set, or else the process's. The caller holds the table's lock. The calling thread's id if it was the thread's.
+fn take_one(t: &mut Held<'_>, sig: c_int) -> Option<u64> {
     let me = me();
     if me.pending.load(Ordering::SeqCst) & bit(sig) != 0 {
         me.pending.fetch_and(!bit(sig), Ordering::SeqCst);
+        Some(crate::thread::my_tid())
     } else {
         t.pending &= !bit(sig);
+        None
     }
 }
 
@@ -1017,10 +1022,10 @@ pub(crate) fn take_pending(mask: u64) -> Option<(c_int, Sender, Option<crate::pt
         return None;
     }
     let sig = m.trailing_zeros() as c_int + 1;
-    take_one(&mut t, sig);
+    let from = take_one(&mut t, sig);
     let packed = SENDERS[sig as usize - 1].load(Ordering::Relaxed);
     // (under the same hold as the taking: an expiry that comes after pends the signal again, with its own timer's mark)
-    let timer = crate::ptimer::taken_in(t.timers(), sig);
+    let timer = crate::ptimer::taken_in(t.timers(), sig, from);
     drop(t);
     let mut from = Sender {
         pid: packed as u32,
@@ -1126,7 +1131,8 @@ fn deliver_from(mut look: bool) -> Delivered {
             me.pending.fetch_and(!(mine & !own), Ordering::SeqCst);
             // (a timer's signal is being taken: what gathered meanwhile is its overrun, and it may raise the signal again. Under the same hold)
             ready.map(|r| {
-                let timer = crate::ptimer::taken_in(t.timers(), r.sig);
+                let from = (mine & !own & bit(r.sig) != 0).then(crate::thread::my_tid);
+                let timer = crate::ptimer::taken_in(t.timers(), r.sig, from);
                 (r, blocked, timer)
             })
         };
@@ -2028,6 +2034,21 @@ fn discard_ignored(t: &mut Held<'_>, sig: c_int) {
     me.pending.fetch_and(!(mine & !own), Ordering::SeqCst);
 }
 
+/// [`discard_ignored`], and the timers whose signal it dropped are armed to report again. The caller holds the table's lock.
+fn discard_and_rearm(t: &mut Held<'_>, sig: c_int) {
+    let had = (
+        t.pending & bit(sig) != 0,
+        me().pending.load(Ordering::SeqCst) & bit(sig) != 0,
+    );
+    discard_ignored(t, sig);
+    if had.0 && t.pending & bit(sig) == 0 {
+        crate::ptimer::taken_in(t.timers(), sig, None);
+    }
+    if had.1 && me().pending.load(Ordering::SeqCst) & bit(sig) == 0 {
+        crate::ptimer::taken_in(t.timers(), sig, Some(crate::thread::my_tid()));
+    }
+}
+
 /// The children that have ended are recorded under the disposition of `SIGCHLD` they ended under, before it changes.
 fn before_disposition(sig: c_int) {
     if sig == SIGCHLD {
@@ -2067,21 +2088,17 @@ pub unsafe extern "C" fn sigaction(
     };
     if let Some((handler, mask, flags)) = new {
         child_sets(sig);
-        discard_ignored(&mut t, sig);
+        discard_and_rearm(&mut t, sig);
         t.handler[sig as usize] = handler;
         t.mask[sig as usize] = mask;
         t.flags[sig as usize] = flags;
     }
-    let gone = (t.pending | me().pending.load(Ordering::SeqCst)) & bit(sig) == 0;
     let now = (
         t.handler[sig as usize],
         t.mask[sig as usize],
         t.flags[sig as usize],
     );
     drop(t);
-    if gone {
-        crate::ptimer::taken(sig); // (a timer's signal dropped with the old disposition)
-    }
     if !act.is_null() && !told_of(sig, now, (was.handler, was.mask, was.flags)) {
         errno::set(12);
         return -1;
@@ -2125,15 +2142,11 @@ pub extern "C" fn signal(sig: c_int, h: Handler) -> Handler {
     let old = t.handler[sig as usize];
     let was = (old, t.mask[sig as usize], t.flags[sig as usize]);
     child_sets(sig);
-    discard_ignored(&mut t, sig);
+    discard_and_rearm(&mut t, sig);
     t.handler[sig as usize] = h;
     t.mask[sig as usize] = 0;
     t.flags[sig as usize] = SA_RESTART;
-    let gone = (t.pending | me().pending.load(Ordering::SeqCst)) & bit(sig) == 0;
     drop(t);
-    if gone {
-        crate::ptimer::taken(sig);
-    }
     if !told_of(sig, (h, 0, SA_RESTART), was) {
         errno::set(12);
         return SIG_ERR;
@@ -2423,8 +2436,11 @@ fn wait_for(set: u64, deadline: u64) -> Result<(c_int, Option<usize>), bool> {
             let ready = (t.pending | me().pending.load(Ordering::SeqCst)) & wanted;
             (ready != 0).then(|| {
                 let n = ready.trailing_zeros() as c_int + 1;
-                take_one(&mut t, n);
-                (n, crate::ptimer::taken_in(t.timers(), n).map(|t| t.value))
+                let from = take_one(&mut t, n);
+                (
+                    n,
+                    crate::ptimer::taken_in(t.timers(), n, from).map(|t| t.value),
+                )
             })
         };
         if let Some(got) = got {
@@ -2523,7 +2539,7 @@ pub unsafe extern "C" fn pthread_kill(th: usize, sig: c_int) -> c_int {
     if core::ptr::eq(target, me()) {
         send_self(sig);
     } else {
-        send_other(TABLE.lock(), target, sig);
+        send_other(TABLE.lock(), target, sig, false);
     }
     0
 }
@@ -2548,7 +2564,7 @@ pub extern "C" fn tgkill(tgid: c_int, tid: c_int, sig: c_int) -> c_int {
         // (the thread is found and sent to under one take of the lock, which keeps it alive)
         if let Some(t) = crate::sigsend::by_tid(&mut h, tid as u64) {
             if sig != 0 {
-                send_other(h, t, sig);
+                send_other(h, t, sig, false);
             }
             return 0;
         }
@@ -2564,10 +2580,10 @@ fn send_self(sig: c_int) {
     deliver();
 }
 
-/// `SIGEV_THREAD_ID`: a timer's signal for the thread with kernel id `tid` (one that has ended takes none).
-pub(crate) fn send_tid_held(mut h: Held<'static>, sig: c_int, tid: u64) {
+/// A timer's signal for the thread `tid` (`sigsend::send_thread`), under the lock the signal thread holds.
+pub(crate) fn send_timer_held(mut h: Held<'static>, sig: c_int, tid: u64) {
     if let Some(t) = crate::sigsend::by_tid(&mut h, tid) {
-        send_other(h, t, sig);
+        send_other(h, t, sig, true);
     }
 }
 
@@ -2580,7 +2596,7 @@ pub(crate) fn stepped() {
 }
 
 /// A signal for another thread: under the lock `h`, which is what keeps `target` alive.
-fn send_other(mut h: Held<'_>, target: &SignalState, sig: c_int) {
+fn send_other(mut h: Held<'_>, target: &SignalState, sig: c_int, timer: bool) {
     if target.gone.load(Ordering::SeqCst) == 0
         && target.pending.load(Ordering::SeqCst) & bit(sig) == 0
     {
@@ -2589,7 +2605,7 @@ fn send_other(mut h: Held<'_>, target: &SignalState, sig: c_int) {
             Ordering::Relaxed,
         );
     }
-    let stop = crate::sigsend::send_thread(&mut h, target, sig);
+    let stop = crate::sigsend::send_thread(&mut h, target, sig, timer);
     drop(h);
     if stop {
         crate::spawn::stop_self(sig);

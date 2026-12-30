@@ -620,9 +620,9 @@ fn deliver(t: &SignalState) {
     } else {
         area
     };
-    if let Some(sig) = table.due(t) {
+    if let Some((sig, from)) = table.due(t) {
         // (a timer's signal is being taken here as in `deliver_from`: its count is read, and it may raise the signal again)
-        let timer = crate::ptimer::taken_in(table.timers(), sig);
+        let timer = crate::ptimer::taken_in(table.timers(), sig, from);
         let info = sigframe::Info {
             signo: sig,
             errno: 0,
@@ -1047,8 +1047,8 @@ fn stopped(area: *mut Area) {
         {
             target.poke.store(1, Ordering::SeqCst);
         }
-        if let Some(sig) = table.due(target) {
-            let timer = crate::ptimer::taken_in(table.timers(), sig);
+        if let Some((sig, from)) = table.due(target) {
+            let timer = crate::ptimer::taken_in(table.timers(), sig, from);
             let info = sigframe::Info {
                 signo: sig,
                 errno: 0,

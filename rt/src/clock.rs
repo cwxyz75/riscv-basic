@@ -49,7 +49,8 @@ impl Clock {
     /// [`Clock::connect`] with the right to set the clock: refused by the registry for a view without WRITE.
     pub fn connect_to_set(svc: &mut Fs) -> Result<Clock, ClockError> {
         use proto::file::rights::{READ, WRITE};
-        match svc.open(b"clock", 0, READ | WRITE) {
+        // (no wait for a name that is not there: nothing restarts the service, and a set must end)
+        match svc.open_plain(b"clock", 0, READ | WRITE) {
             Ok(f) => Ok(Clock { ch: f.ch, txid: 0 }),
             Err(e) => Err(ClockError::Sys(e.status())),
         }
