@@ -140,6 +140,7 @@ pub fn a_host_stall_is_seen_by_the_guest() -> Outcome {
     let give_up = thread::now_ns() + (4 * period + 1000) * 1_000_000;
     let (mut jumps, mut best) = (0u32, kcore::pause::Cover::None);
     crate::pause::watch((4 * period + 2000) * 1_000_000);
+    let mut told_apart = false;
     let seen = loop {
         if thread::now_ns() >= give_up {
             break None;
@@ -152,12 +153,100 @@ pub fn a_host_stall_is_seen_by_the_guest() -> Outcome {
         }
         jumps += 1;
         match crate::pause::covering(start, end, ms * 1000 / 2) {
-            kcore::pause::Cover::Pause { hart, late_us } => break Some((hart, late_us)),
+            kcore::pause::Cover::Pause { hart, late_us } => {
+                // (and told apart from a kernel section: some hart's record of the stall says it was not held by the kernel. A
+                // stall that landed in a section with interrupts off reads as that section, so another is waited for)
+                told_apart = host_record(ms * 1000 / 2);
+                if told_apart {
+                    break Some((hart, late_us));
+                }
+            }
             other => best = other,
         }
     };
     crate::pause::watch(0);
-    stall_verdict(seen, ms, jumps, best)
+    stall_verdict(seen.filter(|_| told_apart), ms, jumps, best)
+}
+
+/// Is there a record of a late interrupt, at least `min_us` late, that puts it on the host? Prints it.
+#[inline(never)]
+fn host_record(min_us: u64) -> bool {
+    use kcore::pause::LateKind;
+    let found = crate::pause::lates().find(|(_, l)| {
+        l.late_us > min_us && matches!(l.kind, LateKind::Halted | LateKind::Running)
+    });
+    if let Some((h, l)) = &found {
+        crate::pause::say(*h, l.late_us);
+    }
+    found.is_some()
+}
+
+/// The pause detector's records (T284): a planted section of 6 ms with interrupts off is named as one, taken where interrupts are
+/// turned on again; a planted handler of 6 ms (an inter-hart interrupt to this hart) is named as that handler, though the pc is
+/// the ordinary code it returned to.
+pub fn a_late_timer_interrupt_names_what_held_it() -> Outcome {
+    use kcore::pause::LateKind;
+    crate::pause::watch(5_000 * 1_000_000);
+    let found = late_of(LateKind::SectionEnd, || {
+        crate::arch::irq::off(|| {
+            let until = thread::now_ns() + 6 * MS;
+            while thread::now_ns() < until {
+                core::hint::spin_loop();
+            }
+        });
+    })
+    .and_then(|()| {
+        late_of(LateKind::TrapExit, || {
+            crate::arch::irq::off(|| {
+                crate::smp::send_ipi(
+                    crate::percpu::this().index.load(SeqCst),
+                    crate::percpu::IPI_LATE_PLANT,
+                )
+            });
+            let until = thread::now_ns() + 8 * MS;
+            while thread::now_ns() < until {
+                core::hint::spin_loop();
+            }
+        })
+    });
+    crate::pause::watch(0);
+    found
+}
+
+/// Run `plant` on a hart with a heartbeat armed and find this thread's late interrupt of `want` in the records. A host stall at the
+/// same moment can only lengthen it; one that changes what the pc shows is tried again.
+#[inline(never)]
+fn late_of(want: kcore::pause::LateKind, plant: impl Fn()) -> Outcome {
+    let me = thread::current() as u64;
+    let mine = || {
+        crate::pause::lates()
+            .filter(|(_, l)| l.thread == me && l.late_us >= 4_000 && l.kind == want)
+            .count()
+    };
+    for _ in 0..3 {
+        // (the sleep re-arms this hart's timer with the heartbeat)
+        thread::sleep_ns(2 * MS);
+        let before = mine();
+        plant();
+        if let Some((h, l)) = crate::pause::lates()
+            .find(|(_, l)| l.thread == me && l.late_us >= 4_000 && l.kind == want)
+        {
+            if mine() > before || before == 0 {
+                crate::pause::say(h, l.late_us);
+                return Ok(());
+            }
+        }
+    }
+    Err(not_recorded(want, me))
+}
+
+#[inline(never)]
+fn not_recorded(want: kcore::pause::LateKind, me: u64) -> String {
+    let said: Vec<_> = crate::pause::lates()
+        .filter(|(_, l)| l.thread == me)
+        .map(|(h, l)| crate::pause::describe(h, &l))
+        .collect();
+    format!("no late interrupt of the planted delay was recorded as {want:?}; this thread's records: {said:?}")
 }
 
 /// `hoststall=<ms>:<period>` from the kernel line, with a stall of at least 5 ms.
@@ -1159,7 +1248,8 @@ mod priority {
         };
         if let Some((h, us)) = kcore::pause::decode(ONE_HART.load(SeqCst)) {
             said.push_str(&format!(
-                "; a timer interrupt {us} us late on hart {h} alone (not taken for a pause of the host: no other hart saw it, and the hart was not shown to be stopped)"
+                "; a timer interrupt {us} us late on hart {h} alone (not taken for a pause of the host: no other hart saw it, and the hart was not shown to be stopped); {}",
+                crate::pause::late_line(h, us)
             ));
         }
         said
@@ -1278,6 +1368,10 @@ pub const TESTS: &[Test] = &[
     (
         "idle_runs_when_nothing_else_does",
         idle_runs_when_nothing_else_does,
+    ),
+    (
+        "a_late_timer_interrupt_names_what_held_it",
+        a_late_timer_interrupt_names_what_held_it,
     ),
     (
         "wake_before_block_is_not_lost",

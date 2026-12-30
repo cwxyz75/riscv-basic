@@ -483,3 +483,121 @@ fn a_witnessed_stop_covers_a_window_on_one_hart_of_several() {
         Cover::OneHart { .. }
     ));
 }
+
+mod late {
+    use kcore::pause::{late_kind, sets_sie, Late, LateFacts, LateKind, LateRing, LATE_RECORDS};
+
+    /// `csrsi sstatus, 2`
+    const CSRSI_SIE: u32 = 0x1001_6073;
+
+    #[test]
+    fn only_setting_sie_turns_interrupts_on() {
+        assert!(sets_sie(CSRSI_SIE));
+        assert!(sets_sie(0x1001_62f3)); // csrrsi t0, sstatus, 2
+        assert!(!sets_sie(0x1001_7073)); // csrci sstatus, 2
+        assert!(!sets_sie(0x1002_6073)); // csrsi sstatus, 4
+        assert!(!sets_sie(0x1401_6073)); // csrsi sscratch, 2
+        assert!(!sets_sie(0x1000_22f3)); // csrr t0, sstatus
+        assert!(!sets_sie(0x1002_a073)); // csrs sstatus, t0 (the FP and SUM bits)
+        assert!(!sets_sie(0x0000_0073)); // ecall
+    }
+
+    fn facts() -> LateFacts {
+        LateFacts {
+            due: 1000,
+            pc: 0x80,
+            resume_pc: 0x40,
+            resume_at: 500,
+            halt_in: 100,
+            halt_out: 200,
+            ..LateFacts::default()
+        }
+    }
+
+    #[test]
+    fn what_held_it() {
+        let f = facts();
+        assert_eq!(late_kind(&f), LateKind::Running);
+        assert_eq!(
+            late_kind(&LateFacts {
+                before: CSRSI_SIE,
+                ..f
+            }),
+            LateKind::SectionEnd
+        );
+        // (user code cannot turn interrupts off)
+        assert_eq!(
+            late_kind(&LateFacts {
+                before: CSRSI_SIE,
+                user: true,
+                ..f
+            }),
+            LateKind::Running
+        );
+        assert_eq!(
+            late_kind(&LateFacts { before: 0x73, ..f }),
+            LateKind::Firmware
+        );
+        // due while the trap's handler ran, taken where it returned to
+        assert_eq!(
+            late_kind(&LateFacts {
+                pc: 0x40,
+                resume_at: 1500,
+                ..f
+            }),
+            LateKind::TrapExit
+        );
+        // the same pc, but due after the return: a loop that came back to it
+        assert_eq!(late_kind(&LateFacts { pc: 0x40, ..f }), LateKind::Running);
+        // due after the return, elsewhere
+        assert_eq!(
+            late_kind(&LateFacts {
+                resume_at: 1500,
+                ..f
+            }),
+            LateKind::Running
+        );
+        // due inside the halt, taken where the idle loop turns interrupts on
+        assert_eq!(
+            late_kind(&LateFacts {
+                halt_out: 2000,
+                halt_in: 900,
+                before: CSRSI_SIE,
+                ..f
+            }),
+            LateKind::Halted
+        );
+    }
+
+    #[test]
+    fn the_ring_keeps_the_last_records() {
+        let ring = LateRing::new();
+        assert_eq!(ring.records().count(), 0);
+        for n in 1..=LATE_RECORDS as u64 + 2 {
+            ring.record(&Late {
+                at_us: n,
+                late_us: n,
+                pc: 2 * n,
+                ra: 3 * n,
+                thread: 4 * n,
+                user: n % 2 == 0,
+                kind: LateKind::SectionEnd,
+                cause: 5,
+                a7: 6,
+            });
+        }
+        let kept: Vec<_> = ring.records().collect();
+        assert_eq!(kept.len(), LATE_RECORDS);
+        assert_eq!(kept.iter().map(|l| l.late_us).min(), Some(3));
+        let last = ring.latest().unwrap();
+        assert_eq!(last.late_us, LATE_RECORDS as u64 + 2);
+        assert_eq!(
+            (last.pc, last.ra, last.thread, last.user),
+            (20, 30, 40, true)
+        );
+        assert_eq!(
+            (last.kind, last.cause, last.a7),
+            (LateKind::SectionEnd, 5, 6)
+        );
+    }
+}

@@ -317,3 +317,154 @@ pub fn parse_stall_arg(value: &str) -> Option<(u64, u64)> {
     let (ms, period) = (ms.parse::<u64>().ok()?, period.parse::<u64>().ok()?);
     (ms > 0 && period > 0).then_some((ms, period))
 }
+
+/// What a late timer interrupt found (`counter` cycles for the times): enough to say what kept the hart from taking it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LateFacts {
+    /// When the interrupt fell due.
+    pub due: u64,
+    /// The pc the interrupt was taken at.
+    pub pc: u64,
+    /// It was taken from user mode.
+    pub user: bool,
+    /// The pc the hart's last return from a trap went to, and when.
+    pub resume_pc: u64,
+    pub resume_at: u64,
+    /// The last halt of the idle loop (`wfi` or the firmware's suspend): when it began and ended.
+    pub halt_in: u64,
+    pub halt_out: u64,
+    /// The instruction before `pc` in kernel code (0 from user mode, or not read).
+    pub before: u32,
+}
+
+/// What held the interrupt up, as far as the hart's own records say.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LateKind {
+    /// It fell due while the hart was halted: nothing held it, the hart was not run.
+    Halted,
+    /// It fell due inside a trap handler (interrupts off) and was taken at the first instruction after the return.
+    TrapExit,
+    /// It was taken at the instruction that turns interrupts on again: the section before it held them off.
+    SectionEnd,
+    /// It was taken just after a call into the firmware.
+    Firmware,
+    /// It was taken in the middle of ordinary code with interrupts on: the host did not run the hart.
+    Running,
+    /// It was never taken: the hart, interrupts off, programmed a new deadline over one already long past.
+    Rearmed,
+}
+
+/// `wfi`/`ecall` are compared whole; `csrrsi` on `sstatus` with the `SIE` bit is how the kernel turns interrupts on (`irq::enable`).
+const ECALL: u32 = 0x0000_0073;
+
+/// Does `insn` set `sstatus.SIE` (`csrrsi rd, sstatus, imm` with bit 1 of the immediate)?
+pub const fn sets_sie(insn: u32) -> bool {
+    insn & 0x7f == 0x73 && (insn >> 12) & 7 == 6 && insn >> 20 == 0x100 && (insn >> 16) & 1 == 1
+}
+
+/// The rule. A halt comes first (the interrupt that ends it is taken at the instruction that turns interrupts on, after it); then
+/// the return from a trap, whose handler ran with interrupts off with the interrupt already due.
+pub fn late_kind(f: &LateFacts) -> LateKind {
+    if f.due >= f.halt_in && f.due <= f.halt_out {
+        LateKind::Halted
+    } else if f.pc == f.resume_pc && f.due <= f.resume_at {
+        LateKind::TrapExit
+    } else if !f.user && sets_sie(f.before) {
+        LateKind::SectionEnd
+    } else if !f.user && f.before == ECALL {
+        LateKind::Firmware
+    } else {
+        LateKind::Running
+    }
+}
+
+/// The late interrupts a hart keeps.
+pub const LATE_RECORDS: usize = 8;
+
+/// One late timer interrupt.
+#[derive(Clone, Copy, Debug)]
+pub struct Late {
+    /// When it was taken (microseconds, the clock of the harts' other samples).
+    pub at_us: u64,
+    pub late_us: u64,
+    pub pc: u64,
+    pub ra: u64,
+    pub thread: u64,
+    pub user: bool,
+    pub kind: LateKind,
+    /// The last trap's `scause` and `a7` (for [`LateKind::TrapExit`]).
+    pub cause: u64,
+    pub a7: u64,
+}
+
+#[derive(Default)]
+struct LateSlot([AtomicU64; 8]);
+
+/// One hart's last [`LATE_RECORDS`] late timer interrupts. One writer (the hart, interrupts off); a reader on another hart may see a
+/// record half replaced (a diagnostic, read after the window it describes).
+pub struct LateRing {
+    slots: [LateSlot; LATE_RECORDS],
+    next: AtomicUsize,
+}
+
+impl LateRing {
+    #[allow(clippy::large_stack_frames)] // KT13: a const fn that builds a static at compile time; no run-time frame
+    #[allow(clippy::new_without_default)] // (as `HartRing`)
+    pub const fn new() -> LateRing {
+        LateRing {
+            slots: [const { LateSlot([const { AtomicU64::new(0) }; 8]) }; LATE_RECORDS],
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn record(&self, l: &Late) {
+        let i = self.next.load(Ordering::Relaxed) % LATE_RECORDS;
+        if let Some(LateSlot(s)) = self.slots.get(i) {
+            let flags = l.kind as u64 | u64::from(l.user) << 8;
+            let words = [
+                l.late_us, l.pc, l.ra, l.thread, flags, l.cause, l.a7, l.at_us,
+            ];
+            for (slot, v) in s.iter().zip(words) {
+                slot.store(v, Ordering::Release);
+            }
+        }
+        self.next
+            .store(i.wrapping_add(1) % LATE_RECORDS, Ordering::Release);
+    }
+
+    /// The kept records, in no order.
+    pub fn records(&self) -> impl Iterator<Item = Late> + '_ {
+        self.slots.iter().filter_map(Self::read)
+    }
+
+    /// The last record made.
+    pub fn latest(&self) -> Option<Late> {
+        let next = self.next.load(Ordering::Acquire);
+        let i = next.wrapping_add(LATE_RECORDS - 1) % LATE_RECORDS;
+        self.slots.get(i).and_then(Self::read)
+    }
+
+    fn read(LateSlot(s): &LateSlot) -> Option<Late> {
+        let [late_us, pc, ra, thread, flags, cause, a7, at_us] =
+            core::array::from_fn(|i| s.get(i).map_or(0, |v| v.load(Ordering::Acquire)));
+        let kind = match flags & 0xff {
+            0 => LateKind::Halted,
+            1 => LateKind::TrapExit,
+            2 => LateKind::SectionEnd,
+            3 => LateKind::Firmware,
+            5 => LateKind::Rearmed,
+            _ => LateKind::Running,
+        };
+        (late_us != 0).then_some(Late {
+            at_us,
+            late_us,
+            pc,
+            ra,
+            thread,
+            user: flags >> 8 & 1 != 0,
+            kind,
+            cause,
+            a7,
+        })
+    }
+}
