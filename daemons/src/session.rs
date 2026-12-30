@@ -12,6 +12,7 @@
 use falloc::{try_format, FString, FVec, NoMemory, OrAbort};
 use proto::startup::Role;
 use rt::io;
+use supervise::console::{LineReader, ReadEnd, Serial};
 
 /// A named entry of the boot image.
 pub fn image_entry<'a>(
@@ -1319,6 +1320,8 @@ const LINE_MAX: usize = 200;
 pub enum LineError {
     /// The terminal is gone.
     Gone,
+    /// The serial line's read failed with this status (WN7): a defect, not a terminal that left.
+    Failed(i32),
     Memory,
     /// The manager ends, with this code.
     Exit(i32),
@@ -1327,19 +1330,39 @@ pub enum LineError {
 /// The login prompts, on the serial line (before the console server of a session exists, and after it is gone).
 pub struct Login {
     pub serial: u64,
-    /// Read and not yet used: `pending[at..len]`.
-    pending: [u8; 64],
-    at: usize,
-    len: usize,
+    reader: LineReader,
+}
+
+/// The serial socket as the line reader takes it.
+struct SerialSocket(u64);
+
+impl Serial for SerialSocket {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, i32> {
+        io::read(self.0, buf).map_err(|e| match e {
+            io::IoError::PeerClosed => rt::abi::status::Status::PeerClosed.code(),
+            io::IoError::NoMemory => rt::abi::status::Status::NoMemory.code(),
+            io::IoError::Other(s) => s,
+        })
+    }
+
+    fn echo(&mut self, text: &str) {
+        let _ = io::write_all(self.0, text.as_bytes());
+    }
+}
+
+/// The code the manager ends with when there are no more lines; a read that failed is said, with its status.
+fn end_of_lines(e: ReadEnd) -> i32 {
+    if let ReadEnd::Failed(status) = e {
+        rt::println!("sessiond: the console's read failed: status {status}");
+    }
+    e.exit_code()
 }
 
 impl Login {
     pub fn new(serial: u64) -> Login {
         Login {
             serial,
-            pending: [0; 64],
-            at: 0,
-            len: 0,
+            reader: LineReader::new(),
         }
     }
 
@@ -1347,60 +1370,26 @@ impl Login {
         let _ = io::write_all(self.serial, text.as_bytes());
     }
 
-    /// One line into `out`, its length (echoed unless `secret`); `None` when the terminal is gone. Takes no room.
-    fn read_line(&mut self, secret: bool, out: &mut [u8; LINE_MAX]) -> Option<usize> {
-        let mut n = 0;
-        loop {
-            if self.at == self.len {
-                match io::read(self.serial, &mut self.pending) {
-                    Ok(0) | Err(_) => return None,
-                    Ok(got) => {
-                        self.at = 0;
-                        self.len = got;
-                    }
-                }
-            }
-            let b = self.pending[self.at];
-            self.at += 1;
-            match b {
-                b'\r' | b'\n' => {
-                    // (a \n straight after \r belongs to the same Enter)
-                    if b == b'\r' && self.at < self.len && self.pending[self.at] == b'\n' {
-                        self.at += 1;
-                    }
-                    self.say("\r\n");
-                    return Some(n);
-                }
-                0x7f | 0x08 => {
-                    if n > 0 {
-                        n -= 1;
-                        if !secret {
-                            self.say("\x08 \x08");
-                        }
-                    }
-                }
-                b if b >= 0x20 && n < LINE_MAX => {
-                    out[n] = b;
-                    n += 1;
-                    if !secret {
-                        self.say(core::str::from_utf8(&[b]).unwrap_or("?"));
-                    }
-                }
-                _ => {}
-            }
-        }
+    /// One line into `out`, its length (echoed unless `secret`). Takes no room.
+    fn read_line(&mut self, secret: bool, out: &mut [u8; LINE_MAX]) -> Result<usize, LineError> {
+        self.reader
+            .read_line(&mut SerialSocket(self.serial), secret, out)
+            .map_err(|e| match e {
+                ReadEnd::Gone => LineError::Gone,
+                ReadEnd::Failed(status) => LineError::Failed(status),
+            })
     }
 
     /// Show `prompt`, read one line (echoed unless `secret`).
     pub fn line(&mut self, prompt: &str, secret: bool) -> Result<FString, LineError> {
         self.say(prompt);
         let mut buf = [0u8; LINE_MAX];
-        let n = self.read_line(secret, &mut buf).ok_or(LineError::Gone)?;
+        let n = self.read_line(secret, &mut buf)?;
         lossy(&buf[..n]).map_err(|NoMemory| LineError::Memory)
     }
 
     /// A login was refused for room: said, and, where nothing else would wait for the user (an autologin), Enter is what asks for it again.
-    /// `Err` is the manager's exit code (the terminal is gone).
+    /// `Err` is the manager's exit code (the terminal is gone, or its read failed).
     pub fn refused(&mut self, autologin: bool) -> Result<(), i32> {
         rt::sys::debug_write(b"sessiond: login failed: out of memory\n");
         self.say("login failed: out of memory\r\n");
@@ -1412,7 +1401,11 @@ impl Login {
         if autologin {
             self.say("press Enter to try again\r\n");
             let mut buf = [0u8; LINE_MAX];
-            self.read_line(false, &mut buf).ok_or(47)?;
+            match self.read_line(false, &mut buf) {
+                Ok(_) => {}
+                Err(LineError::Failed(s)) => return Err(end_of_lines(ReadEnd::Failed(s))),
+                Err(_) => return Err(end_of_lines(ReadEnd::Gone)),
+            }
         }
         Ok(())
     }
@@ -1470,7 +1463,7 @@ fn prompt(
                 let pw = console.line("password: ", true)?;
                 if authd.set(name, &pw).map_err(memory)?.bytes() != b"ok" {
                     console.say("the credential could not be set\r\n");
-                    return Err(LineError::Exit(48));
+                    return Err(LineError::Exit(44));
                 }
                 profiles.try_push(l).map_err(memory)?;
                 console.say("setup: done\r\n");
@@ -1582,7 +1575,8 @@ pub fn choose_profile(
         match prompt(console, authd, profiles, step) {
             Ok(Some(who)) => return Ok(who),
             Ok(None) => {}
-            Err(LineError::Gone) => return Err(47),
+            Err(LineError::Gone) => return Err(end_of_lines(ReadEnd::Gone)),
+            Err(LineError::Failed(s)) => return Err(end_of_lines(ReadEnd::Failed(s))),
             Err(LineError::Exit(code)) => return Err(code),
             // (the next round prompts, and so waits for the user)
             Err(LineError::Memory) => console.refused(false)?,

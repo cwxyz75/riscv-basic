@@ -101,7 +101,9 @@ pub fn app_main() -> i32 {
     loop {
         let w = sys::object_wait(ch, signals::READABLE | signals::PEER_CLOSED, u64::MAX);
         if w.status != 0 {
-            return 0;
+            // (a wait that failed (WN7) is not the client leaving)
+            rt::println!("authd: a wait failed: status {}", w.status);
+            return 7;
         }
         let mut buf = [0u8; 512];
         let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
