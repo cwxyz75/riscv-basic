@@ -1545,13 +1545,25 @@ pub(crate) fn fork_child_close() {
     }
 }
 
-/// Test hook (T417): the next `fork` child finds every allocation of the kernel's for it refused when it starts its signal thread (a
-/// `fault-alloc` kernel; nothing on any other).
+/// Test hook (T417): the next `fork` child finds every allocation of the kernel's for it refused when it makes what it needs for signals (a
+/// `fault-alloc` kernel; nothing on any other). With 2 it also takes its first thread's handle as refused, which no refusal of memory makes of
+/// a table with a free slot.
 static CHILD_REFUSED: AtomicU32 = AtomicU32::new(0);
 
 #[no_mangle]
 pub extern "C" fn __os_test_refuse_fork_child(on: c_int) {
-    CHILD_REFUSED.store(u32::from(on != 0), Ordering::SeqCst);
+    CHILD_REFUSED.store(on as u32, Ordering::SeqCst);
+}
+
+/// Test hook (T417), in the parent of a `fork` that failed with the child refused: hold it here until the child has ended, if it will
+/// while the parent does nothing for it, and until the news of that has had time to arrive (it must not: the child waits to be killed).
+pub(crate) fn hold_for_a_refused_child(child: u64) {
+    if CHILD_REFUSED.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    if sys::object_wait(child, sg::TERMINATED, sys::clock_get() + 500).status == 0 {
+        crate::thread::sleep(1);
+    }
 }
 
 /// In a `fork` child, its heap and thread list made its own: drop the parent's thread's memory but the calling thread's area, and start a thread of
@@ -1587,6 +1599,12 @@ pub(crate) fn fork_child(caught_fault: bool, caught_any: bool) -> bool {
         }
     }
     let live = me.frames.load(Ordering::Relaxed) != 0;
+    // (the test's refusals start here, at the first handle the child makes for signals)
+    let refused = CHILD_REFUSED.load(Ordering::SeqCst);
+    if refused != 0 {
+        sys::debug_stat2(447, 1);
+        sys::debug_stat2(208, 1);
+    }
     if own != 0 {
         let area = own as *mut Area;
         // SAFETY: the calling thread's area, copied.
@@ -1600,18 +1618,14 @@ pub(crate) fn fork_child(caught_fault: bool, caught_any: bool) -> bool {
         }
         AREAS.store(own, Ordering::Release);
         let h = sys::thread_self();
-        if h.status == 0 {
+        if h.status == 0 && refused != 2 {
             // SAFETY: as above.
             unsafe { (*area).thread.store(h.a1 as u64, Ordering::Release) };
-        } else if me.frames.load(Ordering::Relaxed) != 0 {
-            die(SIGSEGV); // (a handler of this thread could never return)
+        } else if live {
+            return false; // (a handler of this thread could never return)
         }
     }
     if live || caught_fault || caught_any {
-        if CHILD_REFUSED.load(Ordering::SeqCst) != 0 {
-            sys::debug_stat2(447, 1);
-            sys::debug_stat2(208, 1);
-        }
         return need(caught_fault).is_ok();
     }
     true
