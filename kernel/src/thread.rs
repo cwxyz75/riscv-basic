@@ -182,6 +182,10 @@ pub struct ThreadRec {
     /// The thread's own section (WN2; `Section::new_own`), for its waits: made with a user thread, `None` for a kernel thread. **Taken and put back only by the thread
     /// itself** (`own_sec_take`, `own_sec_put`, interrupts off), as `user`; dropped with the record.
     own_sec: UnsafeCell<Option<kcore::fbox::FBox<kcore::observe::Section>>>,
+    /// Debug builds: the thread's call holds a section of its hart's (`CallCx`), so it may not sleep for something a program controls. Written and read
+    /// by the thread itself.
+    #[cfg(debug_assertions)]
+    hart_section: core::sync::atomic::AtomicBool,
     /// The list of destructions the thread's call has begun and not finished (ORG1, `kcore::dying::Dying`: head, ready, mask), kept between its sections: **the thread's
     /// own**, read and written only by the thread itself (a section installs it into the registry when it opens and takes it out when it ends, `user::call::with_section`),
     /// so no hart reads another thread's list. `Relaxed`: the switch orders one hart's write before the next hart's read.
@@ -277,6 +281,8 @@ impl ThreadRec {
             user_pid: AtomicU64::new(0),
             obs_rec: AtomicU32::new(u32::MAX),
             own_sec: UnsafeCell::new(None),
+            #[cfg(debug_assertions)]
+            hart_section: core::sync::atomic::AtomicBool::new(false),
             paying: core::sync::atomic::AtomicBool::new(false),
             dying: [
                 AtomicU32::new(kcore::object::NIL),
@@ -1368,7 +1374,8 @@ fn hart_change(
             return Err(Status::TimedOut);
         }
         crate::smp::send_ipi(v, crate::percpu::IPI_RESCHED);
-        sleep_ns(100_000);
+        // (the hart leaves by the scheduler's own work)
+        bounded_sleep(|| sleep_ns(100_000));
     }
     if !online {
         // (ODV1, defensive: an offline hart stays in its idle loop and keeps arming and serving the starvation bound itself, so nothing is lost here; the other online
@@ -1702,6 +1709,52 @@ pub fn own_sec_take() -> Option<kcore::fbox::FBox<kcore::observe::Section>> {
         // SAFETY: the running thread's own record, with interrupts off: only the thread itself reads or writes `own_sec` once the record is published.
         unsafe { (*running_rec().own_sec.get()).take() }
     })
+}
+
+/// Note that the calling thread's call holds (`true`) or no longer holds a section of its hart's (`call::CallCx`). Debug builds only.
+pub fn hold_hart_section(held: bool) {
+    #[cfg(debug_assertions)]
+    crate::irq::off(|| {
+        running_rec()
+            .hart_section
+            .store(held, core::sync::atomic::Ordering::Relaxed)
+    });
+    #[cfg(not(debug_assertions))]
+    let _ = held;
+}
+
+/// **No call sleeps holding a section of its hart's** (`CallCx::park`): such a section has room for a wake of every thread there is, and a program decides
+/// how long the sleep is and how many threads are in it. Asked at every point a thread blocks.
+#[track_caller]
+fn assert_no_hart_section() {
+    // (two negative controls keep the hart's section through a sleep on purpose, for their own test to catch)
+    #[cfg(debug_assertions)]
+    if !cfg!(any(
+        feature = "fault-wait-on-hart-section",
+        feature = "fault-wake-waits-for-room"
+    )) {
+        let held = crate::irq::off(|| {
+            running_rec()
+                .hart_section
+                .load(core::sync::atomic::Ordering::Relaxed)
+        });
+        assert!(!held, "a call sleeps holding a section of its hart's");
+    }
+}
+
+/// Run `f`, whose sleeps end by the kernel's own work or the machine's (a deferred worker's completion, a device's answer) and not when a program
+/// likes: a call holding a section of its hart's may make them.
+pub fn bounded_sleep<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(debug_assertions)]
+    let held = crate::irq::off(|| {
+        running_rec()
+            .hart_section
+            .swap(false, core::sync::atomic::Ordering::Relaxed)
+    });
+    let r = f();
+    #[cfg(debug_assertions)]
+    hold_hart_section(held);
+    r
 }
 
 /// The section [`own_sec_take`] gave goes back to the calling thread's record.
@@ -2682,6 +2735,7 @@ pub fn park_state(tid: Tid) -> Option<kcore::park::ParkState> {
 /// the wake had already arrived (a test reads it, `wake_before_block_is_not_lost`: a fact about the call, not about the clock).
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn block() -> bool {
+    assert_no_hart_section();
     // (MM8) a page the call made visible or replaced may be shown stale through other mappings until the call ends; a thread that sleeps
     // inside it would leave them so for as long as it sleeps
     crate::user::cow_sync();
@@ -2717,6 +2771,7 @@ pub fn wake_counted(tid: Tid) -> bool {
 /// end before its deadline.
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 fn sleep_until(deadline: u64) {
+    assert_no_hart_section();
     loop {
         let done = irq::off(|| {
             if now_ns() >= deadline {
@@ -3291,6 +3346,7 @@ pub enum Registered {
 /// with no suspend state and no copy-on-write sync pending, and `ready` says when something else has happened: the running process's attention word moved).
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn wait_deadline_futex_quiet(mut ready: impl FnMut() -> bool, deadline: u64) -> bool {
+    assert_no_hart_section();
     let mut slept = false;
     loop {
         let _ = sched().prepare_block_on(hart());
@@ -3373,6 +3429,7 @@ fn wait_at(
     mut register: impl FnMut() -> Registered,
     deadline: u64,
 ) -> Waited {
+    assert_no_hart_section();
     let mut slept = false;
     let mut met_run = 0u32;
     loop {

@@ -599,6 +599,8 @@ pub(super) fn xfer_call(cx: &mut super::call::CallCx, writing: bool, a: [u64; 6]
         Ok(s) => s,
         Err(e) => return bad(e),
     };
+    // (nothing past here collects anything, and what follows waits for pagers and for other threads: the hart's section goes back now)
+    let _ = cx.park();
     let (vec, offset) = match read_vector(cell, a) {
         Ok(v) => v,
         Err(e) => return bad(e),
@@ -1502,6 +1504,8 @@ pub(super) fn set_size_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply 
     if let Err(e) = retain_vmo(id) {
         return bad(e);
     }
+    // (as `xfer_call`: the steps wait for pagers, and nothing past here collects anything)
+    let _ = cx.park();
     let r = set_size_steps(id, a[1]);
     if r.is_ok() {
         grant_wake(id);

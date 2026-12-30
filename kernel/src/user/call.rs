@@ -28,6 +28,9 @@ pub(super) fn own_cell(pid: u64) -> Option<(*const klock::htcell::HtCell, JobId)
     r
 }
 
+/// What [`CallCx::park`] left to put back.
+pub(super) struct Parked(Option<kcore::object::RoomWait>);
+
 /// What one converted call knows of itself.
 pub(super) struct CallCx {
     /// The calling process (0: a kernel thread's context).
@@ -79,6 +82,10 @@ impl CallCx {
     /// [`call_end`] ends a call (what it owes is paid before the sleep, not after it), and the caller's process is the one already found, so nothing can
     /// refuse. A thread with no own section to give (a defect) keeps the one it has.
     pub(super) fn go_to_own(&mut self) {
+        if self.sec().own_of_thread() {
+            self.wake_now();
+            return;
+        }
         let Some(own) = thread::own_sec_take() else {
             debug_assert!(false, "a user thread in a wait has its own section");
             return;
@@ -88,6 +95,35 @@ impl CallCx {
         }
         self.sec = Some(begin_section(own));
         self.room = kcore::object::RoomWait::default();
+    }
+
+    /// **Before a sleep that waits for something a program controls** (a pager's page or leave, a walk's fence, a REPLACE's end, a reply, the room swap
+    /// makes): the call holds nothing of its hart's and nothing that grows with the machine while it sleeps (WN3 for every such sleep, not only a wait's).
+    /// The section it is on is ended as [`call_end`] ends a call, so what it collected is settled and not dropped, and the call goes on over its thread's
+    /// own. [`CallCx::unpark`] after the wait, only if the call still has to collect what an own section cannot. Nothing is refused here.
+    #[must_use]
+    pub(super) fn park(&mut self) -> Parked {
+        if self.pid == 0 || self.sec().own_of_thread() {
+            self.wake_before_waiting();
+            return Parked(None);
+        }
+        let room = self.room;
+        self.go_to_own();
+        #[cfg(feature = "fault-alloc")]
+        crate::heap::faultalloc::at_parked_wait();
+        Parked(Some(room))
+    }
+
+    /// After the wait of [`CallCx::park`]: a section with a call's full rooms again, for a call that is **about to be made again from its saved arguments**
+    /// (it has had no effect). `Err`: there is none to be had; the call is still on its own section and answers NO_MEMORY.
+    pub(super) fn unpark(&mut self, parked: Parked) -> Result<(), kcore::fmap::NoMem> {
+        let Some(room) = parked.0 else {
+            return Ok(());
+        };
+        self.go_to_full()?;
+        // (the wait for room that the section before decided on is still the call's: U5, `room_restart`)
+        self.room = room;
+        Ok(())
     }
 
     /// The call leaves its thread's own section for one with the rooms a reply's take needs (WN6: up to `MAX_MSG_HANDLES` notes, where the own
@@ -110,6 +146,7 @@ impl CallCx {
             end_section(own);
         }
         self.sec = Some(begin_section(sec));
+        thread::hold_hart_section(true);
         self.room = kcore::object::RoomWait::default();
         Ok(())
     }
@@ -140,7 +177,7 @@ impl CallCx {
                         tries = tries.saturating_add(1);
                         irq::window();
                     } else {
-                        thread::sleep_ns(1_000_000);
+                        thread::bounded_sleep(|| thread::sleep_ns(1_000_000));
                     }
                 }
                 r => return r,
@@ -269,6 +306,7 @@ impl Caller {
     }
 
     fn with(self, sec: FBox<Section>) -> CallCx {
+        thread::hold_hart_section(!sec.own_of_thread());
         let sec = begin_section(sec);
         CallCx {
             pid: self.pid,
@@ -460,11 +498,15 @@ fn end_section(mut sec: FBox<Section>) {
         super::collector::kick();
     }
     let _ = pay(&mut sec, false);
+    let harts = !sec.own_of_thread();
     // (KLIM1: a destruction that freed a job's record left its slot for the collector's unlink; the setter cannot kick, so the end of the payment does)
     if super::collector::unlinks_pending() {
         super::collector::kick();
     }
     give_section(sec);
+    if harts {
+        thread::hold_hart_section(false);
+    }
     // (the reaps of the deaths of watched peers and the teardowns kills left: no call does the work another call left, WOB2; and the heap's safe point. Not on a
     // page fault's path (OMM3, X7: a pager wait's tick that closed a dead pager's end): that work takes windows and locks, and is left to the next call's
     // tail)

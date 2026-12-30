@@ -2051,11 +2051,14 @@ fn supply_pause_hook(prog: &ksys::pager::SupplyProgress) {
         SUPPLY_PAUSED.fetch_add(1, Ordering::SeqCst);
         // (asleep in 1 ms naps, not spinning: the suite runs busy threads beside it, and a test hook is no reason to hold a hart)
         while SUPPLY_GO.swap(0, Ordering::SeqCst) == 0 && super::lifecycle::killed_now().is_none() {
-            thread::wait_unstopping(
-                || SUPPLY_GO.load(Ordering::SeqCst) != 0,
-                || thread::Registered::Yes,
-                thread::now_ns().saturating_add(1_000_000),
-            );
+            // (a test's hook: the call keeps what it holds, as a preempted one would)
+            thread::bounded_sleep(|| {
+                thread::wait_unstopping(
+                    || SUPPLY_GO.load(Ordering::SeqCst) != 0,
+                    || thread::Registered::Yes,
+                    thread::now_ns().saturating_add(1_000_000),
+                )
+            });
         }
     }
     #[cfg(all(feature = "release", not(feature = "release-suite")))]
@@ -2073,6 +2076,8 @@ pub(super) fn pager_supply_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Re
     if let Err(e) = supply_begin(cx, a, &mut call) {
         return bad(e);
     }
+    // (the walk and the moves below wait for another call's fence and for a swap read, and collect nothing into the call's section: it goes back now)
+    let _ = cx.park();
     walk_run(call.walk);
     let mut prog = ksys::pager::SupplyProgress::default();
     // (T389: a source page out on swap is waited for here, between two parts of the supply, holding the source's mark: nothing swaps it out meanwhile. The area's death, a failed read
