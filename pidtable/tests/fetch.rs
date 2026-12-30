@@ -103,7 +103,7 @@ impl World {
             }
             Message::Ask => panic!("Ask is never a message"),
             Message::Stopped { child, .. } => self.heard[child as usize % 64] = true,
-            Message::Continued { child } => self.heard[child as usize % 64] = false,
+            Message::Continued { child, .. } => self.heard[child as usize % 64] = false,
             _ => {}
         }
     }
