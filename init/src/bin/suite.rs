@@ -22470,15 +22470,15 @@ fn a_program_can_signal_what_it_started() -> Outcome {
         (&c, &shell),
     ] {
         ensure_eq!(
-            pid_signal(from.conn, to.pid, 15),
+            pid_signal(from.conn, to.pid, 28),
             Ok(d::DEFAULT),
             "a signal between programs of one scope"
         );
     }
-    rt::pid::sets(c.conn, 1 << 14, 0, 0).map_err(|e| pid_err(e, line!()))?;
-    ensure_eq!(pid_signal(shell.conn, c.pid, 15), Ok(d::KEPT), "caught");
-    rt::pid::sets(c.conn, 0, 1 << 14, 0).map_err(|e| pid_err(e, line!()))?;
-    ensure_eq!(pid_signal(shell.conn, c.pid, 15), Ok(d::IGNORED), "ignored");
+    rt::pid::sets(c.conn, 1 << 27, 0, 0).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(pid_signal(shell.conn, c.pid, 28), Ok(d::KEPT), "caught");
+    rt::pid::sets(c.conn, 0, 1 << 27, 0).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(pid_signal(shell.conn, c.pid, 28), Ok(d::IGNORED), "ignored");
     ensure_eq!(pid_signal(shell.conn, c.pid, 0), Ok(d::EXISTS), "asked");
     ensure_eq!(
         pid_signal(shell.conn, 4000, 0),
@@ -22490,7 +22490,7 @@ fn a_program_can_signal_what_it_started() -> Outcome {
     // (a program's start tells its sets in the one call, in place of what the server had: the library's start)
     rt::pid::hello_with_sets(c.conn, 0, 0, 0).map_err(|e| pid_err(e, line!()))?;
     ensure_eq!(
-        pid_signal(shell.conn, c.pid, 15),
+        pid_signal(shell.conn, c.pid, 28),
         Ok(d::DEFAULT),
         "not ignored"
     );
@@ -22535,7 +22535,7 @@ fn a_starter_sees_and_signals_into_the_scope_it_made() -> Outcome {
     let own = pids.child(confined.conn, 0, None)?;
     for target in [confined.pid, own.pid] {
         ensure_eq!(
-            pid_signal(starter.conn, target, 15),
+            pid_signal(starter.conn, target, 28),
             Ok(proto::pid::disposition::DEFAULT),
             "into the scope"
         );

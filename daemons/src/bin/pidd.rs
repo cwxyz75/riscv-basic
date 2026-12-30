@@ -13,13 +13,20 @@
 //! **When a process ends** its entry's children go to the starter of its session's leader, a slice a turn of the loop, and it stays until its parent
 //! says `REAP` (`pidtable`). An entry that goes takes its connection with it, so that no connection ever speaks for a PID that has gone.
 //!
+//! **Signals** (SGN7). The server applies each signal's default, and `SIGKILL`, `SIGSTOP` and `SIGCONT`, with the process handle; a caught or
+//! blocked one is written to the process's connection and stays pending until it says `ACK`. A child's end, stop and going on are written to its
+//! parent's. What is owed is bits in the table, written as there is room: a client that does not read holds up nothing and grows nothing.
+//! A signal to a group or to everyone goes to at most [`MEMBERS_A_TURN`] members a turn of the loop, other requests served between.
+//!
 //! Handles: `ServicePid` (init's connection). It never waits for a client, and a refused allocation is `NO_MEMORY` to the caller.
 #![no_std]
 #![no_main]
 
-use falloc::{FMap, FSet, FVec, OrAbort, Reserved};
-use pidtable::{flags, Disposition, Error, Pid, ScopeId, State, Table, INIT, ROOT_SCOPE};
-use proto::pid::{self, disposition, op, status, Reply, Request};
+use falloc::{FDeque, FMap, FSet, FVec, OrAbort, Reserved};
+use pidtable::{
+    flags, Act, Disposition, Error, Message, Pid, ScopeId, State, Table, Target, INIT, ROOT_SCOPE,
+};
+use proto::pid::{self, disposition, op, push, status, Reply, Request};
 use proto::startup::Role;
 use rt::abi::info::kind;
 use rt::abi::rights::{ProcessRights, Rights};
@@ -33,6 +40,16 @@ const POOL: Limits = Limits::NONE;
 /// Port keys: a process handle bound for TERMINATED, or a bind token's end bound for PEER_CLOSED, each with the PID in the low bits.
 const PROC_KEY: u64 = 1 << 63;
 const TOKEN_KEY: u64 = 1 << 63 | 1 << 62;
+/// The process's STOPPED and RESUMED; the room of a connection that was full; a ticket's end (the low bits its number).
+const STOP_KEY: u64 = 1 << 63 | 1 << 61;
+const ROOM_KEY: u64 = 1 << 63 | 1 << 60;
+const TICKET_KEY: u64 = 1 << 63 | 1 << 59;
+const KIND: u64 = 0x1f << 59;
+/// The members of a group or a scope signalled in one turn of the loop, and the messages written in one.
+const MEMBERS_A_TURN: usize = 256;
+const WRITES_A_TURN: usize = 256;
+/// How long after a write refused for memory or quota it is made again (no event says that either is back).
+const RETRY: u64 = 20_000_000;
 /// The orphans moved in one turn of the loop.
 const ORPHANS_A_TURN: usize = 256;
 const HOLD_TIMEOUT: u64 = 30_000;
@@ -74,6 +91,34 @@ struct Pidd {
     ends: FSet<u64>,
     /// The processes bound, by koid: no process has two entries.
     procs: FMap<u64, Pid>,
+    /// The signals to a group or a scope that are not done: one for each call that waits (never more than its callers' threads).
+    walks: FDeque<Walk>,
+    /// The tickets not asked about, by the koid of the end the client holds, and that koid by the ticket's number.
+    tickets: FMap<u64, Ticket>,
+    ticket_numbers: FMap<u64, u64>,
+    next_ticket: u64,
+    /// The connections a write to which was refused for memory or quota, and when to try them again.
+    refused: FSet<Pid>,
+    retry_at: u64,
+}
+
+struct Walk {
+    rq: Req,
+    txid: u32,
+    caller: Pid,
+    target: Target,
+    sig: u32,
+    after: Pid,
+    found: bool,
+}
+
+struct Ticket {
+    /// Our end of the channel whose other end is the ticket.
+    end: u64,
+    /// The koid of our end.
+    end_koid: u64,
+    number: u64,
+    pid: Pid,
 }
 
 /// What an entry that is gone held: closed, unbound and out of the maps, and its connection ended (`released` of `pidtable`).
@@ -93,7 +138,9 @@ impl Gone<'_> {
             self.tokens.remove(&d.token_koid);
             self.ends.remove(&d.token_end);
         }
+        sys::port_unbind(port, ROOM_KEY | u64::from(pid));
         if d.proc != 0 {
+            sys::port_unbind(port, STOP_KEY | u64::from(pid));
             sys::port_unbind(port, PROC_KEY | u64::from(pid));
             sys::handle_close(d.proc);
             self.procs.remove(&d.koid);
@@ -134,6 +181,8 @@ fn status_of(e: Error) -> i32 {
         Error::TooDeep => status::TOO_DEEP,
         Error::Full => status::FULL,
         Error::BadArgument => status::BAD_REQUEST,
+        Error::Permission => status::PERMISSION,
+        Error::Access => status::ACCESS,
     }
 }
 
@@ -152,8 +201,13 @@ fn handles_of(r: &Request) -> Option<usize> {
     match r.op {
         op::RESERVE => Some(2),
         op::BIND => Some(if r.x[0] > 0 { 3 } else { 2 }),
-        op::BINDER | op::VIEWER => Some(1),
-        op::HELLO
+        op::BINDER | op::VIEWER | op::TICKET | op::WHO => Some(1),
+        op::SETPGID
+        | op::SETSID
+        | op::GETPG
+        | op::ACK
+        | op::PIDFD
+        | op::HELLO
         | op::SETS
         | op::SIGNAL
         | op::REAP
@@ -324,7 +378,8 @@ impl Pidd {
                 | Rights::INSPECT.0
                 | Rights::DUPLICATE.0
                 | Rights::TRANSFER.0
-                | ProcessRights::KILL.bits(),
+                | ProcessRights::KILL.bits()
+                | ProcessRights::SUSPEND.bits(),
         );
         let Ok(basic) = sys::handle_basic(proc) else {
             return fail(status::DENIED);
@@ -365,7 +420,19 @@ impl Pidd {
                 status::DENIED
             });
         }
+        let stops = sys::port_bind_flags(
+            self.core.port(),
+            proc,
+            signals::STOPPED | signals::RESUMED,
+            STOP_KEY | u64::from(pid),
+            rt::abi::port_flags::EDGE,
+        );
+        if stops.status != 0 {
+            sys::port_unbind(self.core.port(), PROC_KEY | u64::from(pid));
+            return fail(status::NO_MEMORY);
+        }
         if self.table.bind(pid).is_err() {
+            sys::port_unbind(self.core.port(), STOP_KEY | u64::from(pid));
             sys::port_unbind(self.core.port(), PROC_KEY | u64::from(pid));
             return fail(status::DENIED);
         }
@@ -390,7 +457,272 @@ impl Pidd {
             self.ends.remove(&d.token_end);
             d.token = 0;
         }
+        // (what was sent to the reservation)
+        self.held(pid);
         Ok(pid)
+    }
+
+    /// Do to the process what the table says.
+    fn act(&mut self, pid: Pid, act: Act) {
+        let Some(proc) = self.table.data(pid).map(|d| d.proc).filter(|&p| p != 0) else {
+            return;
+        };
+        // (a process that is ending refuses all three, and its end is on its way)
+        match act {
+            Act::Nothing => {}
+            Act::Kill(code) => {
+                sys::process_kill(proc, code);
+            }
+            Act::Suspend => {
+                sys::process_suspend(proc);
+            }
+            Act::Resume => {
+                sys::process_resume(proc);
+                self.held(pid);
+            }
+        }
+    }
+
+    /// Apply what was kept for a process until it could act (at most one pass over its 64 signals).
+    fn held(&mut self, pid: Pid) {
+        for _ in 0..64 {
+            match self.table.held(pid) {
+                Some(a) => self.act(pid, a),
+                None => return,
+            }
+        }
+    }
+
+    /// Write what is owed to the connections, as far as they have room.
+    fn pump(&mut self) {
+        // (a kept reply is in no queue with these, and `kill` of the caller itself must find its signal there when it is answered)
+        for _ in 0..WRITES_A_TURN {
+            let Some((pid, m)) = self.table.next_message() else {
+                return;
+            };
+            let Some(ch) = self
+                .table
+                .data(pid)
+                .and_then(|d| self.core.channel_of(d.conn))
+            else {
+                self.table.blocked(pid);
+                continue;
+            };
+            let (status, a, b, x0) = match m {
+                Message::Signal(s) => (push::SIGNAL, s, 0, 0),
+                Message::Ppid(p) => (push::PPID, p, 0, 0),
+                Message::Pgrp(p) => (push::PGRP, p, 0, 0),
+                Message::Exited {
+                    child,
+                    code,
+                    released,
+                } => (push::EXITED, child, code as u32, u32::from(released)),
+                Message::Stopped { child, sig } => (push::STOPPED, child, sig, 0),
+                Message::Continued { child } => (push::CONTINUED, child, 0, 0),
+                Message::Int { child, handled } => (push::INT, child, u32::from(handled), 0),
+            };
+            let bytes = Reply {
+                txid: 0,
+                status,
+                a,
+                b,
+                x: [x0, 0, 0, 0],
+            }
+            .to_bytes();
+            use rt::abi::status::Status;
+            match sys::channel_write(ch, bytes.as_ptr(), bytes.len(), core::ptr::null(), 0).status()
+            {
+                Some(Status::Ok) => with_table(self, |t, gone| t.written(pid, m, gone)),
+                Some(Status::ShouldWait) => {
+                    self.table.blocked(pid);
+                    let key = ROOM_KEY | u64::from(pid);
+                    sys::port_unbind(self.core.port(), key);
+                    let w = sys::port_bind_flags(
+                        self.core.port(),
+                        ch,
+                        signals::WRITABLE,
+                        key,
+                        rt::abi::port_flags::ONESHOT,
+                    );
+                    if w.status != 0 {
+                        self.retry(pid);
+                    }
+                }
+                Some(Status::NoMemory | Status::Quota) => {
+                    self.table.blocked(pid);
+                    self.retry(pid);
+                }
+                // (the client has gone)
+                _ => self.table.blocked(pid),
+            }
+        }
+    }
+
+    fn retry(&mut self, pid: Pid) {
+        // (a set that cannot grow leaves the connection until its next request: `request` says it is writable)
+        if self.refused.try_insert(pid).is_ok() && self.retry_at == 0 {
+            self.retry_at = sys::clock_get().saturating_add(RETRY);
+        }
+    }
+
+    /// One slice of the oldest walk; the answer when it is done.
+    fn walk(&mut self) {
+        let Some(mut w) = self.walks.pop_front() else {
+            return;
+        };
+        let mut members = [0u32; MEMBERS_A_TURN];
+        let mut n = 0;
+        let next = self
+            .table
+            .walk(w.target, w.after, MEMBERS_A_TURN, &mut |p| {
+                members[n] = p;
+                n += 1;
+            });
+        for &p in &members[..n] {
+            // (everyone is everyone but the sender; a group's member out of the sender's view is not there for it)
+            if matches!(w.target, Target::Scope(_)) && (p == w.caller || p == INIT)
+                || !self.table.sees(w.caller, p)
+            {
+                continue;
+            }
+            w.found = true;
+            if w.sig != 0 {
+                let a = self.table.raise(p, w.sig);
+                self.act(p, a);
+            }
+        }
+        match next {
+            Some(c) => {
+                w.after = c;
+                // (room was made when it was taken off)
+                if self.walks.try_push_back(w).is_err() {
+                    debug_assert!(false, "a walk put back");
+                }
+            }
+            None => {
+                self.pump();
+                let st = if w.found {
+                    status::OK
+                } else {
+                    status::NO_PROCESS
+                };
+                self.reply(w.rq, w.txid, st, Answer::default());
+            }
+        }
+    }
+
+    /// `SIGNAL`: one process at once, a group or everyone by turns.
+    fn signal(&mut self, rq: Req, r: &Request, me: Pid, scope: ScopeId) {
+        let txid = r.txid;
+        let fail = |s: &mut Pidd, st: i32| s.reply(rq, txid, st, Answer::default());
+        if r.b > 64 {
+            return fail(self, status::BAD_REQUEST);
+        }
+        let to = r.a as i32;
+        if to > 0 {
+            if r.flags & pid::signal::KOID != 0
+                && self.table.data(to as Pid).map(|d| d.koid) != Some(r.x[0])
+            {
+                return fail(self, status::NO_PROCESS);
+            }
+            return match self.table.signal(me, to as Pid, r.b) {
+                Ok((d, a)) => {
+                    self.act(to as Pid, a);
+                    self.pump();
+                    let a = match d {
+                        Disposition::Exists => disposition::EXISTS,
+                        Disposition::Ignored => disposition::IGNORED,
+                        Disposition::Kept => disposition::KEPT,
+                        Disposition::Default => disposition::DEFAULT,
+                    };
+                    self.reply(
+                        rq,
+                        txid,
+                        status::OK,
+                        Answer {
+                            a,
+                            ..Answer::default()
+                        },
+                    );
+                }
+                Err(e) => fail(self, status_of(e)),
+            };
+        }
+        let target = match to {
+            0 => Target::Group(self.table.info(me).map_or(0, |i| i.pgid)),
+            -1 => Target::Scope(scope),
+            g => Target::Group(g.unsigned_abs()),
+        };
+        // (only a call can be answered after its turns, and only calls bound how many there are)
+        if rq.rid == 0 {
+            return;
+        }
+        let w = Walk {
+            rq,
+            txid,
+            caller: me,
+            target,
+            sig: r.b,
+            after: 0,
+            found: false,
+        };
+        if self.walks.try_push_back(w).is_err() {
+            fail(self, status::NO_MEMORY);
+        }
+    }
+
+    /// `TICKET`: the handle is consumed.
+    fn ticket(&mut self, me: Pid, ch: u64) -> Result<(), i32> {
+        let fail = |e: i32| {
+            sys::handle_close(ch);
+            Err(e)
+        };
+        let Some((end_koid, koid)) = self.free_end(ch) else {
+            return fail(status::BAD_REQUEST);
+        };
+        if koid == 0 || self.tickets.contains_key(&koid) || self.tokens.contains_key(&koid) {
+            return fail(status::BAD_REQUEST);
+        }
+        if self.tickets.reserve(1).is_err()
+            || self.ticket_numbers.reserve(1).is_err()
+            || self.ends.try_insert(end_koid).is_err()
+        {
+            return fail(status::NO_MEMORY);
+        }
+        let number = self.next_ticket;
+        self.next_ticket += 1;
+        let b = sys::port_bind(
+            self.core.port(),
+            ch,
+            signals::PEER_CLOSED,
+            TICKET_KEY | number,
+        );
+        if b.status != 0 {
+            self.ends.remove(&end_koid);
+            return fail(status::NO_MEMORY);
+        }
+        let t = Ticket {
+            end: ch,
+            end_koid,
+            number,
+            pid: me,
+        };
+        self.tickets.insert_reserved(koid, t).map(drop).reserved();
+        self.ticket_numbers
+            .insert_reserved(number, koid)
+            .map(drop)
+            .reserved();
+        Ok(())
+    }
+
+    /// The ticket whose client end has this koid, gone from the books.
+    fn take_ticket(&mut self, koid: u64) -> Option<Pid> {
+        let t = self.tickets.remove(&koid)?;
+        self.ticket_numbers.remove(&t.number);
+        self.ends.remove(&t.end_koid);
+        sys::port_unbind(self.core.port(), TICKET_KEY | t.number);
+        sys::handle_close(t.end);
+        Some(t.pid)
     }
 
     /// `BINDER` and `VIEWER`: a connection for a system service.
@@ -571,6 +903,9 @@ impl Pidd {
                 );
             }
             op::HELLO => {
+                if r.flags & pid::hello::NO_EVENTS != 0 {
+                    self.table.no_events(me);
+                }
                 if r.flags & pid::hello::SETS != 0 {
                     if let Err(e) = self.table.set_sets(me, r.x[0], r.x[1], r.x[2]) {
                         return done(self, Err(status_of(e)));
@@ -594,19 +929,16 @@ impl Pidd {
                 let res = self.table.set_sets(me, r.x[0], r.x[1], r.x[2]);
                 done(self, res.map_err(status_of));
             }
-            op::SIGNAL => {
-                let (st, a) = match self.table.signal(me, r.a, r.b) {
-                    Ok(d) => (
-                        status::OK,
-                        match d {
-                            Disposition::Exists => disposition::EXISTS,
-                            Disposition::Ignored => disposition::IGNORED,
-                            Disposition::Kept => disposition::KEPT,
-                            Disposition::Default => disposition::DEFAULT,
-                        },
-                    ),
-                    Err(e) => (status_of(e), 0),
-                };
+            op::SIGNAL => self.signal(rq, &r, me, scope),
+            op::SETPGID => {
+                let res = self.table.setpgid(me, r.a, r.b);
+                self.pump();
+                done(self, res.map_err(status_of));
+            }
+            op::SETSID => {
+                let res = self.table.setsid(me).map_err(status_of);
+                let st = res.err().unwrap_or(status::OK);
+                let a = res.unwrap_or(0);
                 self.reply(
                     rq,
                     txid,
@@ -616,6 +948,68 @@ impl Pidd {
                         ..Answer::default()
                     },
                 );
+            }
+            op::GETPG => {
+                let of = if r.a == 0 { me } else { r.a };
+                match self.table.info(of).filter(|_| self.table.sees(me, of)) {
+                    Some(i) => {
+                        let ans = Answer {
+                            a: 0,
+                            b: 0,
+                            x: [i.pgid, i.sid, 0, 0],
+                        };
+                        self.reply(rq, txid, status::OK, ans);
+                    }
+                    None => done(self, Err(status::NO_PROCESS)),
+                }
+            }
+            op::ACK => {
+                self.table.ack(me, r.x[0]);
+                if rq.rid != 0 {
+                    done(self, Ok(()));
+                }
+            }
+            op::PIDFD => {
+                let proc = self
+                    .table
+                    .data(r.a)
+                    .filter(|_| self.table.sees(me, r.a))
+                    .map(|d| d.proc)
+                    .filter(|&p| p != 0);
+                let Some(proc) = proc else {
+                    return done(self, Err(status::NO_PROCESS));
+                };
+                let d = sys::handle_duplicate(
+                    proc,
+                    Rights::INSPECT.0 | Rights::WAIT.0 | Rights::TRANSFER.0,
+                );
+                if d.status != 0 {
+                    return done(self, Err(status::NO_MEMORY));
+                }
+                self.reply_with(rq, txid, Answer::default(), &[], &[d.a1 as u64]);
+            }
+            op::TICKET => {
+                let res = self.ticket(me, hs[0]);
+                done(self, res);
+            }
+            op::WHO => {
+                let ids = sys::koids(hs[0]);
+                let pid = (ids.status == 0)
+                    .then(|| self.take_ticket(ids.a1 as u64))
+                    .flatten();
+                close_all(hs);
+                match pid.filter(|&p| self.table.sees(me, p)) {
+                    Some(a) => self.reply(
+                        rq,
+                        txid,
+                        status::OK,
+                        Answer {
+                            a,
+                            ..Answer::default()
+                        },
+                    ),
+                    None => done(self, Err(status::NO_PROCESS)),
+                }
             }
             op::REAP => {
                 with_table(self, |t, gone| t.reap(me, r.a, gone));
@@ -679,7 +1073,14 @@ impl Service for Pidd {
             close_all(hs);
             return self.reply(rq, r.txid, status::BAD_REQUEST, Answer::default());
         }
+        if let Conn::Process(p) = conn {
+            // (a client that asks has read, or has room by now)
+            if self.refused.remove(&p) {
+                self.table.writable(p);
+            }
+        }
         self.serve(rq, r, conn, hs);
+        self.pump();
     }
 
     /// The connection of a process that has ended (or whose holder closed it): the entry stays.
@@ -687,24 +1088,68 @@ impl Service for Pidd {
 
     fn other_event(&mut self, key: u64, observed: u32) {
         let pid = key as u32;
-        if key & TOKEN_KEY == TOKEN_KEY {
-            if observed & signals::PEER_CLOSED != 0 {
-                // (the token is closed unused: the reservation goes)
-                with_table(self, |t, gone| t.cancel(pid, gone));
+        match key & KIND {
+            k if k == TOKEN_KEY & KIND => {
+                if observed & signals::PEER_CLOSED != 0 {
+                    // (the token is closed unused: the reservation goes)
+                    with_table(self, |t, gone| t.cancel(pid, gone));
+                }
             }
-        } else if key & PROC_KEY == PROC_KEY && observed & signals::TERMINATED != 0 {
-            self.ended(pid);
+            k if k == PROC_KEY & KIND => {
+                if observed & signals::TERMINATED != 0 {
+                    self.ended(pid);
+                }
+            }
+            k if k == STOP_KEY & KIND => {
+                // (someone with a handle stopped it or let it go on; both bits are levels)
+                if observed & signals::STOPPED != 0 {
+                    self.table.stopped(pid, true);
+                } else if observed & signals::RESUMED != 0 {
+                    self.table.stopped(pid, false);
+                    self.held(pid);
+                }
+            }
+            k if k == ROOM_KEY & KIND => {
+                sys::port_unbind(self.core.port(), key);
+                self.table.writable(pid);
+            }
+            k if k == TICKET_KEY & KIND => {
+                if let Some(&koid) = self.ticket_numbers.get(&(key & !KIND)) {
+                    self.take_ticket(koid);
+                }
+            }
+            _ => {}
         }
+        self.pump();
     }
 
     fn next_deadline(&mut self) -> Option<u64> {
-        self.table.busy().then_some(0)
+        if self.table.busy() || self.table.owed() || !self.walks.is_empty() {
+            Some(0)
+        } else {
+            (self.retry_at != 0).then_some(self.retry_at)
+        }
     }
 
     fn tick(&mut self) {
         if self.table.busy() {
             with_table(self, |t, gone| t.step(ORPHANS_A_TURN, gone));
         }
+        self.walk();
+        if self.retry_at != 0 && sys::clock_get() >= self.retry_at {
+            self.retry_at = 0;
+            for _ in 0..WRITES_A_TURN {
+                let Some(&p) = self.refused.iter().next() else {
+                    break;
+                };
+                self.refused.remove(&p);
+                self.table.writable(p);
+            }
+            if !self.refused.is_empty() {
+                self.retry_at = sys::clock_get();
+            }
+        }
+        self.pump();
     }
 }
 
@@ -737,6 +1182,12 @@ pub fn app_main() -> i32 {
         tokens: FMap::new(),
         ends: FSet::new(),
         procs: FMap::new(),
+        walks: FDeque::new(),
+        tickets: FMap::new(),
+        ticket_numbers: FMap::new(),
+        next_ticket: 1,
+        refused: FSet::new(),
+        retry_at: 0,
     };
     let Some(key) = d.core.add_conn(root, svc::ROOT, Conn::Process(INIT)) else {
         return 5;

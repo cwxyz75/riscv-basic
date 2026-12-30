@@ -1,8 +1,8 @@
 //! The process server's protocol (SGN6): what a process, a launcher and `procd` ask `pidd`.
 //!
 //! **The server knows its caller by the connection the request came on.** No message carries a PID as proof: a PID in a request names a
-//! target, and the answer is as the caller's connection may see it. A request is a `channel_call` of [`REQUEST_BYTES`] bytes (`REAP`
-//! alone is written and not answered). **The client makes the channels** a reservation and a viewer need and gives the server its ends,
+//! target, and the answer is as the caller's connection may see it. A request is a `channel_call` of [`REQUEST_BYTES`] bytes (`REAP` and
+//! `ACK` are written and not answered). **The client makes the channels** a reservation and a viewer need and gives the server its ends,
 //! so that the kernel objects are charged to the client.
 //!
 //! Request: `txid:u32, op:u16, flags:u16, a:u32, b:u32, x:u64 * 3`. Reply: `txid:u32, status:i32, a:u32, b:u32, x:u32 * 4`, then for
@@ -14,7 +14,7 @@
 //! | `BIND` | a process or a binder | the token, a process handle with KILL, then the strings' VMO if `x[0] > 0` | `a`: argc, `b`: envc, `x[0]`: the strings' bytes | `a`: PID |
 //! | `HELLO` | a process | | `flags`; with [`hello::SETS`], `x`: caught, ignored, blocked (as `SETS`, before the answer) | `a`: PID, `b`: parent; `x`: group, session, depth |
 //! | `SETS` | a process | | `x`: caught, ignored, blocked | |
-//! | `SIGNAL` | a process | | `a`: PID, `b`: signal | `a`: [`disposition`] |
+//! | `SIGNAL` | a process | | `a`: the target as `kill` takes it (a PID, 0: the caller's group, -1: everyone in view but the caller, -g: group g), `b`: signal (0: ask only); with [`signal::KOID`], `x[0]`: the process's koid | `a`: [`disposition`] (one PID's) |
 //! | `REAP` | a process | | `a`: PID | none |
 //! | `BINDER` | a process | the server's end of a binder's connection | | |
 //! | `VIEWER` | a process | the server's end of a viewer's connection | `a`: the PID whose scope it sees | |
@@ -22,6 +22,17 @@
 //! | `SUMMARY` | a viewer or a process | | `x[0]`: as scope | `a`: running, `b`: known, `x[0]`: the last PID |
 //! | `INFO` | a viewer or a process | | `b`: PID, `x[0]`: as scope | `a`: [`state`], `b`: exit code; `x`: parent, argc, envc, strings' bytes; handles (a viewer's alone): the process (INSPECT), then the strings' VMO if it has strings |
 //! | `SCOPE` | a viewer or a process | | `b`: PID, `x[0]`: as scope | `x[0]`, `x[1]`: the PID's scope, low and high |
+//! | `SETPGID` | a process | | `a`: PID (0: the caller), `b`: group (0: the PID's own) | |
+//! | `SETSID` | a process | | | `a`: the session |
+//! | `GETPG` | a process | | `a`: PID (0: the caller) | `x`: group, session |
+//! | `ACK` | a process | | `x[0]`: the signals taken | none |
+//! | `PIDFD` | a process | | `a`: PID | handle: the process (INSPECT, WAIT) |
+//! | `TICKET` | a process | the server's end of a ticket | | |
+//! | `WHO` | a process | the ticket | | `a`: the PID that asked for it, if the caller's view holds it |
+//!
+//! **What the server writes to a process's connection** unasked (the replies to its calls are never in the queue, so whatever is there to
+//! read is one of these): a [`Reply`] with `txid` 0 and `status` a [`push`] code. A signal stays pending until the process says `ACK`; if
+//! the connection has no room the server writes when it has (WRITABLE): nothing is dropped.
 //!
 //! **As scope** (0: the connection's own): look with the narrower view of a scope nested in the connection's (`procd`, for the process a
 //! `/proc` connection is tagged with).
@@ -54,12 +65,45 @@ pub mod op {
     pub const SUMMARY: u16 = 10;
     pub const INFO: u16 = 11;
     pub const SCOPE: u16 = 12;
+    pub const SETPGID: u16 = 13;
+    pub const SETSID: u16 = 14;
+    pub const GETPG: u16 = 15;
+    pub const ACK: u16 = 16;
+    pub const PIDFD: u16 = 17;
+    pub const TICKET: u16 = 18;
+    pub const WHO: u16 = 19;
+}
+
+/// The flags of `SIGNAL`.
+pub mod signal {
+    /// Only if the PID is still the process with this koid (a `pidfd`).
+    pub const KOID: u16 = 1;
+}
+
+/// The `status` of what the server writes unasked.
+pub mod push {
+    /// `a`: the signal.
+    pub const SIGNAL: i32 = 1;
+    /// `a`: the new parent (0: not in view).
+    pub const PPID: i32 = 2;
+    /// `a`: the new process group.
+    pub const PGRP: i32 = 3;
+    /// `a`: the child, `b`: its exit code, `x[0]`: 1 if its entry is gone (the parent ignores SIGCHLD).
+    pub const EXITED: i32 = 4;
+    /// `a`: the child, `b`: the signal that stopped it.
+    pub const STOPPED: i32 = 5;
+    /// `a`: the child.
+    pub const CONTINUED: i32 = 6;
+    /// `a`: the child (reserved with [`super::reserve::WATCH_INT`]), `b`: 1 if it now handles or ignores SIGINT.
+    pub const INT: i32 = 7;
 }
 
 /// The flags of `HELLO`.
 pub mod hello {
     /// The request carries the caller's signal sets: a program's start is one call.
     pub const SETS: u16 = 1;
+    /// The caller reads no events of its children (it waits on their handles): it is written none but [`super::push::INT`].
+    pub const NO_EVENTS: u16 = 2;
 }
 
 /// The flags of `RESERVE` (those of `pidtable`).
@@ -72,6 +116,8 @@ pub mod reserve {
     pub const NEW_SESSION: u16 = 4;
     /// The server reaps it when it ends.
     pub const AUTOREAP: u16 = 8;
+    /// Tell the parent when the child starts or stops handling SIGINT.
+    pub const WATCH_INT: u16 = 16;
 }
 
 /// Statuses (0 is success).
@@ -87,6 +133,10 @@ pub mod status {
     pub const BAD_REQUEST: i32 = 5;
     /// The handle does not give the right (a process without KILL, a token the server did not make), or the connection may not ask this.
     pub const DENIED: i32 = 6;
+    /// POSIX's EPERM.
+    pub const PERMISSION: i32 = 7;
+    /// `SETPGID` of a child that runs its own image (EACCES).
+    pub const ACCESS: i32 = 8;
 }
 
 pub mod disposition {

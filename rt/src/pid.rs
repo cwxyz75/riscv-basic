@@ -24,6 +24,7 @@ pub fn kernel_status(e: i32) -> i32 {
     match e {
         pid::status::NO_MEMORY => Status::NoMemory.code(),
         pid::status::DENIED | pid::status::BAD_REQUEST => Status::AccessDenied.code(),
+        pid::status::PERMISSION | pid::status::ACCESS => Status::AccessDenied.code(),
         pid::status::NO_PROCESS => Status::InvalidArgs.code(),
         pid::status::TOO_DEEP | pid::status::FULL => Status::Quota.code(),
         e => e,
@@ -176,6 +177,15 @@ pub fn bind(ch: u64, token: u64, proc: u64, strings: Option<Strings>) -> Result<
     plain(ch, &req, &send[..n]).map(|r| r.a)
 }
 
+/// [`hello`] that also asks to be written no events of children (a program that waits on their handles).
+pub fn hello_no_events(ch: u64) -> Result<Hello, i32> {
+    let req = Request {
+        flags: pid::hello::NO_EVENTS,
+        ..Request::new(op::HELLO)
+    };
+    greet(ch, &req)
+}
+
 /// Who this connection is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Hello {
@@ -220,7 +230,7 @@ pub fn sets(ch: u64, caught: u64, ignored: u64, blocked: u64) -> Result<(), i32>
     plain(ch, &req, &[]).map(|_| ())
 }
 
-/// Signal `sig` (0: only ask) to `pid`: what it comes to (`proto::pid::disposition`).
+/// Signal `sig` (0: only ask) to `pid`: it is applied, and what it came to is answered (`proto::pid::disposition`).
 pub fn signal(ch: u64, pid: u32, sig: u32) -> Result<u32, i32> {
     let req = Request {
         a: pid,
@@ -230,14 +240,156 @@ pub fn signal(ch: u64, pid: u32, sig: u32) -> Result<u32, i32> {
     plain(ch, &req, &[]).map(|r| r.a)
 }
 
+/// `kill(to, sig)` as POSIX reads `to` (a PID, 0: the caller's group, -1: everyone in view, -g: group g); the disposition for one PID.
+pub fn kill(ch: u64, to: i32, sig: u32) -> Result<u32, i32> {
+    signal(ch, to as u32, sig)
+}
+
+/// [`signal`] to `pid` only if it is still the process whose koid is `koid` (a `pidfd`).
+pub fn signal_koid(ch: u64, pid: u32, sig: u32, koid: u64) -> Result<u32, i32> {
+    let req = Request {
+        flags: pid::signal::KOID,
+        a: pid,
+        b: sig,
+        x: [koid, 0, 0],
+        ..Request::new(op::SIGNAL)
+    };
+    plain(ch, &req, &[]).map(|r| r.a)
+}
+
+pub fn setpgid(ch: u64, pid_of: u32, pgid: u32) -> Result<(), i32> {
+    let req = Request {
+        a: pid_of,
+        b: pgid,
+        ..Request::new(op::SETPGID)
+    };
+    plain(ch, &req, &[]).map(|_| ())
+}
+
+/// The new session's number.
+pub fn setsid(ch: u64) -> Result<u32, i32> {
+    plain(ch, &Request::new(op::SETSID), &[]).map(|r| r.a)
+}
+
+/// `(group, session)` of `pid_of` (0: the caller).
+pub fn getpg(ch: u64, pid_of: u32) -> Result<(u32, u32), i32> {
+    let req = Request {
+        a: pid_of,
+        ..Request::new(op::GETPG)
+    };
+    plain(ch, &req, &[]).map(|r| (r.x[0], r.x[1]))
+}
+
+/// A process handle (INSPECT, WAIT) on a process in view.
+pub fn pidfd(ch: u64, pid_of: u32) -> Result<u64, i32> {
+    let req = Request {
+        a: pid_of,
+        ..Request::new(op::PIDFD)
+    };
+    let mut rep = [0u8; pid::REPLY_BYTES];
+    let mut got = [0u64; 1];
+    let (_, n, _) = call(ch, &req, &[], &mut got, &mut rep)?;
+    if n == 1 {
+        Ok(got[0])
+    } else {
+        Err(Status::InvalidArgs.code())
+    }
+}
+
+/// A one-use ticket that says who asked for it: what [`who`] takes.
+pub fn ticket(ch: u64) -> Result<u64, i32> {
+    connection(ch, &Request::new(op::TICKET))
+}
+
+/// The PID that asked for `ticket` (consumed).
+pub fn who(ch: u64, ticket: u64) -> Result<u32, i32> {
+    plain(ch, &Request::new(op::WHO), &[ticket]).map(|r| r.a)
+}
+
+fn oneway(ch: u64, req: &Request) {
+    let b = req.to_bytes();
+    sys::channel_write(ch, b.as_ptr(), b.len(), core::ptr::null(), 0);
+}
+
+/// The signals of `mask` are taken (recorded as pending here): written and not answered.
+pub fn ack(ch: u64, mask: u64) {
+    oneway(
+        ch,
+        &Request {
+            x: [mask, 0, 0],
+            ..Request::new(op::ACK)
+        },
+    );
+}
+
+/// What the server wrote unasked (`proto::pid::push`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Push {
+    Signal(u32),
+    Ppid(u32),
+    Pgrp(u32),
+    Exited {
+        child: u32,
+        code: i32,
+        released: bool,
+    },
+    Stopped {
+        child: u32,
+        sig: u32,
+    },
+    Continued {
+        child: u32,
+    },
+    Int {
+        child: u32,
+        handled: bool,
+    },
+}
+
+/// The next thing the server wrote to the connection `ch`, if there is one. Never blocks.
+pub fn pushed(ch: u64) -> Option<Push> {
+    use pid::push as p;
+    loop {
+        let mut b = [0u8; pid::REPLY_BYTES];
+        let r = sys::channel_read(ch, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+        if r.status != 0 {
+            return None;
+        }
+        let Some(m) = Reply::decode(&b[..r.a1.min(b.len())]) else {
+            continue;
+        };
+        return Some(match m.status {
+            p::SIGNAL => Push::Signal(m.a),
+            p::PPID => Push::Ppid(m.a),
+            p::PGRP => Push::Pgrp(m.a),
+            p::EXITED => Push::Exited {
+                child: m.a,
+                code: m.b as i32,
+                released: m.x[0] != 0,
+            },
+            p::STOPPED => Push::Stopped {
+                child: m.a,
+                sig: m.b,
+            },
+            p::CONTINUED => Push::Continued { child: m.a },
+            p::INT => Push::Int {
+                child: m.a,
+                handled: m.b != 0,
+            },
+            _ => continue,
+        });
+    }
+}
+
 /// The child `pid` has been waited for: written and not answered.
 pub fn reap(ch: u64, pid: u32) {
-    let b = Request {
-        a: pid,
-        ..Request::new(op::REAP)
-    }
-    .to_bytes();
-    sys::channel_write(ch, b.as_ptr(), b.len(), core::ptr::null(), 0);
+    oneway(
+        ch,
+        &Request {
+            a: pid,
+            ..Request::new(op::REAP)
+        },
+    );
 }
 
 fn connection(ch: u64, req: &Request) -> Result<u64, i32> {
