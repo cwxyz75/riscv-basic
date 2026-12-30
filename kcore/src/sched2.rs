@@ -1128,9 +1128,8 @@ impl<N: Class> HartRq<N> {
         let mut changed = false;
         match self.threads.get(&tid).map(|t| t.state) {
             Some(State::Running) => {
-                if let Some(mut t) = self.threads.remove(&tid) {
-                    changed |= self.demote_if_exhausted(&mut t);
-                    self.threads.insert(tid, t);
+                if let Some(t) = self.threads.get_mut(&tid) {
+                    changed |= Self::demote_at(t, self.jobs.as_ref(), &mut self.demoted, self.now);
                 }
             }
             Some(State::Runnable)
@@ -1160,12 +1159,8 @@ impl<N: Class> HartRq<N> {
     }
 
     /// Demote `t` (a thread that is running or about to be queued) if its base is real-time and its job has used its budget in this
-    /// window. The thread is not in a class queue. Returns whether it was demoted.
-    fn demote_if_exhausted(&mut self, t: &mut ThreadSched) -> bool {
-        Self::demote_at(t, self.jobs.as_ref(), &mut self.demoted, self.now)
-    }
-
-    /// [`HartRq::demote_if_exhausted`] over the fields it uses, for a record that is still in `threads`.
+    /// window. The thread is not in a class queue. Returns whether it was demoted. (Over the fields it uses: the record stays in
+    /// `threads`.)
     fn demote_at(
         t: &mut ThreadSched,
         jobs: Option<&alloc::sync::Arc<crate::jobsched::JobSchedTable>>,
@@ -1224,16 +1219,22 @@ impl<N: Class> HartRq<N> {
         any
     }
 
-    fn charge_job(&self, t: &ThreadSched, ran: Time) {
-        if let Some(j) = &self.jobs {
+    fn charge_job(
+        jobs: Option<&crate::jobsched::JobSchedTable>,
+        hart: usize,
+        t: &ThreadSched,
+        ran: Time,
+        now: Time,
+    ) {
+        if let Some(j) = jobs {
             // (real-time time is what a thread of real-time **base** priority runs *in the band*: a demoted thread runs as a normal one, and
             // counting it would keep the figure growing for the rest of the window after the budget is spent)
             j.charge_on(
-                self.hart,
+                hart,
                 t.job(),
                 ran,
                 band(t.base.prio) == Band::Rt && t.demoted_window == 0,
-                self.now,
+                now,
             );
         }
     }
@@ -1664,15 +1665,15 @@ impl<N: Class> HartRq<N> {
         }
         self.now += dt;
         if let Some(c) = self.cur.filter(|&c| Some(c) != self.idle) {
-            if let Some(mut t) = self.threads.remove(&c) {
+            // (changed where it is, as `class_enqueue`'s: taken out and put back, the tree is rebalanced under this, on every charge)
+            if let Some(t) = self.threads.get_mut(&c) {
                 t.cpu += dt;
                 t.slice_left = t.slice_left.saturating_sub(dt);
-                self.charge_job(&t, dt);
+                Self::charge_job(self.jobs.as_deref(), self.hart, t, dt, self.now);
                 // (OF2: a thread with no CPU timer and no process clock pays this test and nothing else: an allocation-free, lock-free hook)
                 if t.cpu_alarm != crate::cpuclock::NEVER || t.pclock != 0 {
-                    self.cpu_note(&t, c, dt);
+                    Self::cpu_note(&mut self.cpu_hit, self.clocks.as_deref(), t, c, dt);
                 }
-                self.threads.insert(c, t);
             }
         }
         let ran = self.cur.filter(|&c| Some(c) != self.idle);
@@ -1682,13 +1683,18 @@ impl<N: Class> HartRq<N> {
     /// OF2's hook on a charge: thread `t` (`tid`) ran `dt` more. Adds it to its process's clock, and records in the hart's hit the subject whose clock has
     /// reached its alarm (K19: the timer interrupt then takes the buckets of those subjects, not every one). A frame of its own (KT13).
     #[inline(never)]
-    fn cpu_note(&mut self, t: &ThreadSched, tid: Tid, dt: Time) {
+    fn cpu_note(
+        hit: &mut crate::cpuclock::CpuHits,
+        clocks: Option<&crate::cpuclock::ClockTable>,
+        t: &ThreadSched,
+        tid: Tid,
+        dt: Time,
+    ) {
         if t.cpu >= t.cpu_alarm {
-            self.cpu_hit.add(crate::cpuclock::Subject::Thread(tid));
+            hit.add(crate::cpuclock::Subject::Thread(tid));
         }
-        if self.clocks.as_ref().is_some_and(|c| c.charge(t.pclock, dt)) {
-            self.cpu_hit
-                .add(crate::cpuclock::Subject::Process(t.pclock));
+        if clocks.is_some_and(|c| c.charge(t.pclock, dt)) {
+            hit.add(crate::cpuclock::Subject::Process(t.pclock));
         }
     }
 
@@ -1828,16 +1834,19 @@ impl<N: Class> HartRq<N> {
     #[allow(clippy::expect_used)] // INVARIANT: the thread that ran, and the current one, exist
     fn account_ran(&mut self, c: Tid, dt: Time) {
         let now = self.now;
-        let mut t = self.threads.remove(&c).expect("the thread that ran exists");
+        let t = self
+            .threads
+            .get_mut(&c)
+            .expect("the thread that ran exists");
         let rotate = match band(t.eff) {
-            Band::Rt => self.rt.account(&mut t, dt, now),
-            _ => self.normal.account(&mut t, dt, now),
+            Band::Rt => self.rt.account(t, dt, now),
+            _ => self.normal.account(t, dt, now),
         };
-        self.charge_job(&t, dt);
+        Self::charge_job(self.jobs.as_deref(), self.hart, t, dt, now);
         if t.cpu_alarm != crate::cpuclock::NEVER || t.pclock != 0 {
-            self.cpu_note(&t, c, dt); // (OF2: the same hook as `charge`'s)
+            // (OF2: the same hook as `charge`'s)
+            Self::cpu_note(&mut self.cpu_hit, self.clocks.as_deref(), t, c, dt);
         }
-        self.threads.insert(c, t);
         if rotate {
             self.rotate_ran(c);
         }

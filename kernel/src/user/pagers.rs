@@ -719,8 +719,9 @@ pub(super) fn swap_answer(
 /// The last handle to a pager went (`wake::destroyed`'s arm, M45): `ksys::pager::pager_destroyed` with no `OBJ0`. A frame of its own (KT13: the body is
 /// large).
 #[inline(never)]
-pub(super) fn pager_destroyed(o: ipc::KObj) {
-    let ipc::KObj::Pager(p) = o else { return };
+pub(super) fn pager_destroyed(mut o: ipc::KObj) {
+    // (by reference from here: a copy of the pager's body is one more in this frame, which the deepest destructions are under, KT13)
+    let ipc::KObj::Pager(p) = &mut o else { return };
     if let Some(mut env) = KernelEnv::new() {
         let mut mem = crate::vmofam::Session::local();
         ksys::pager::pager_destroyed(&mut env, &mut mem, p);
