@@ -36,7 +36,7 @@ fn no_operation_of_a_made_terminal_allocates() {
     set_persist(true);
     arm();
     for m in 0..=mode::ALL {
-        t.set_mode(m);
+        t.set_mode(m, &mut deliver);
         for _ in 0..3 {
             // more than the queue and the delivery ring hold, so bytes are dropped and the notice is made
             t.client_out(b"a line of output that fills the queue and then some more of it\n\n");

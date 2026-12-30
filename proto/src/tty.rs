@@ -293,14 +293,26 @@ impl Tty {
         self.mode
     }
 
-    /// Change the mode (undefined bits are ignored). Whatever was half-edited is dropped.
-    pub fn set_mode(&mut self, m: u8) {
+    /// Change the mode (undefined bits are ignored). **Typed input is not lost** (SGN11): a half-edited line that leaves canonical mode is ordinary
+    /// input of the new mode and goes to `deliver`, as typed so far, with no newline; a change that stays canonical keeps the line being edited.
+    /// Returns the bytes there was no room for (all of the line or none of it goes in).
+    pub fn set_mode(&mut self, m: u8, deliver: &mut Ring) -> usize {
         let m = m & mode::ALL;
-        if m != self.mode {
-            self.mode = m;
-            self.editor = LineEditorN::new();
-            self.fresh = true;
+        let leaves = self.mode & mode::ICANON != 0 && m & mode::ICANON == 0;
+        self.mode = m;
+        if !leaves {
+            return 0;
         }
+        let mut input = Input::default();
+        let mark = deliver.len();
+        let mut sink = Sink::new(deliver);
+        for &c in self.editor.line() {
+            sink.push(c);
+        }
+        sink.finish(mark, &mut input);
+        self.editor = LineEditorN::new();
+        self.fresh = true;
+        input.lost
     }
 
     /// `(cols, rows)`.
@@ -509,6 +521,7 @@ mod tests {
     extern crate std;
     use super::*;
     use std::string::String;
+    use std::vec;
     use std::vec::Vec;
 
     /// What a chunk of input did: the flags, and what it delivered.
@@ -750,7 +763,7 @@ mod tests {
                 (0x1a, ttysig::TSTP),
             ] {
                 let mut t = tty(1024);
-                t.set_mode(m);
+                switch(&mut t, m);
                 let i = feed(&mut t, &[b'a', key, b'b', b'\r']);
                 if m & mode::ISIG != 0 {
                     assert_eq!(i.signals, signal, "mode {m} key {key}");
@@ -773,7 +786,7 @@ mod tests {
     fn the_escape_key_is_taken_in_every_mode_and_no_program_sees_it() {
         for m in 0..=mode::ALL {
             let mut t = tty(1024);
-            t.set_mode(m);
+            switch(&mut t, m);
             let i = feed(&mut t, b"a\x1db\r");
             assert_eq!(i.signals, ttysig::KILL, "mode {m}");
             // (nothing else changes: the bytes around it are delivered as they are)
@@ -898,7 +911,7 @@ mod tests {
 
     fn raw() -> Tty {
         let mut t = tty(1024);
-        t.set_mode(mode::RAW);
+        switch(&mut t, mode::RAW);
         t
     }
 
@@ -914,7 +927,7 @@ mod tests {
     #[test]
     fn cbreak_echoes_and_signals_without_a_byte() {
         let mut t = tty(1024);
-        t.set_mode(mode::CBREAK);
+        switch(&mut t, mode::CBREAK);
         let i = feed(&mut t, b"ab\rc\x03def");
         assert_eq!(i.deliver, b"ab\rc"); // the key delivers nothing, the type-ahead is dropped
         assert_eq!(i.signals, ttysig::INT);
@@ -933,15 +946,37 @@ mod tests {
         assert_eq!(feed(&mut t, b"ok\r").deliver, b"ok\n");
     }
 
+    /// The mode changed, and what it delivered of itself.
+    fn switch(t: &mut Tty, m: u8) -> Vec<u8> {
+        let mut ring = Ring::try_new(64).unwrap();
+        assert_eq!(t.set_mode(m, &mut ring), 0);
+        let mut out = vec![0; ring.len()];
+        ring.read(&mut out);
+        out
+    }
+
     #[test]
-    fn switching_modes_drops_a_half_edited_line_and_back_again_is_cooked() {
+    fn a_half_typed_line_is_not_lost_by_a_mode_switch() {
         let mut t = tty(1024);
-        feed(&mut t, b"half");
-        t.set_mode(mode::RAW);
-        t.set_mode(mode::COOKED);
+        feed(&mut t, b"ec");
+        // (the shell takes the terminal for its own line editor: what was typed is its to read)
+        assert_eq!(switch(&mut t, mode::RAW), b"ec");
+        assert_eq!(feed(&mut t, b"ho").deliver, b"ho");
+        // and nothing of it comes out again
+        assert_eq!(switch(&mut t, mode::COOKED), b"");
         assert_eq!(feed(&mut t, b"ok\r").deliver, b"ok\n");
-        t.set_mode(0xff); // undefined bits are ignored
+        // a change that stays canonical keeps the line being edited
+        feed(&mut t, b"ha");
+        assert_eq!(switch(&mut t, mode::ICANON), b"");
+        assert_eq!(feed(&mut t, b"lf\r").deliver, b"half\n");
+        switch(&mut t, 0xff); // undefined bits are ignored
         assert_eq!(t.mode(), mode::ALL);
+        // no room: the line goes whole or not at all
+        let mut t = tty(1024);
+        feed(&mut t, b"long");
+        let mut small = Ring::try_new(2).unwrap();
+        assert_eq!(t.set_mode(mode::RAW, &mut small), 4);
+        assert!(small.is_empty());
     }
 
     #[test]
@@ -1023,7 +1058,7 @@ mod tests {
     fn any_bytes_in_any_mode_during_a_query_are_handled() {
         for m in 0..=mode::ALL {
             let mut t = tty(64);
-            t.set_mode(m);
+            switch(&mut t, m);
             for a in 0..=255u8 {
                 t.query_size();
                 for b in [0x1b, b'[', b'1', b';', b'R', 0x03, a] {

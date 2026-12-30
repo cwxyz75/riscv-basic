@@ -358,7 +358,7 @@ impl Console {
         let hs = &handles[..nh];
         match ctl::decode(&bytes[..nb], nh) {
             Ok((txid, Control::SetMode(m))) => {
-                self.tty.set_mode(m);
+                self.set_mode(m);
                 self.reply(ch, rid, txid, 0);
             }
             Ok((txid, Control::GetMode)) => {
@@ -448,7 +448,14 @@ impl Console {
             sys::handle_close(ch);
         }
         // nobody owns the terminal any more: back to the plain line discipline
-        self.tty.set_mode(proto::console::mode::COOKED);
+        self.set_mode(proto::console::mode::COOKED);
+    }
+
+    /// Change the line discipline: a half-typed line that leaves canonical mode is the client's to read (before the reply, so that a
+    /// shell that has been answered finds it).
+    fn set_mode(&mut self, m: u8) {
+        self.lost_input += self.tty.set_mode(m, &mut self.deliver) as u64;
+        self.pump_tty();
     }
 
     /// Best effort at the end of the session: let the serial line take what is queued.
