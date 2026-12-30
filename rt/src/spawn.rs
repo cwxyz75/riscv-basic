@@ -419,6 +419,10 @@ impl aload::Env for SysEnv {
     fn before_start(&mut self, proc: u64) -> i32 {
         self.gate.as_mut().map_or(0, |g| g.pass(proc))
     }
+    fn has_an_ender(&mut self, _proc: u64) -> bool {
+        // (the process server, which holds the right to end what is bound to it and no right to start it)
+        self.gate.is_some()
+    }
 }
 
 /// Where the kernel would put `bytes` of address space in `proc`: map a RESERVE VMO ANYWHERE and note the address; the caller unmaps it (the reservation

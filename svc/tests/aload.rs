@@ -41,6 +41,9 @@ struct Fake {
     quota: bool,
     /// What `before_start` answers (SGN6).
     refuse_start: i32,
+    /// `process_start` answers BAD_STATE, and whether someone else may have ended the process (OD493).
+    cannot_start: bool,
+    ender: bool,
 }
 
 const FAIL: i32 = -7;
@@ -201,6 +204,9 @@ impl Env for Fake {
         if self.trip() {
             return FAIL;
         }
+        if self.cannot_start {
+            return abi::status::Status::BadState.code();
+        }
         assert!(self.procs.contains_key(&p) && self.open.remove(&arg).is_some());
         self.started = Some((entry, stack_top));
         0
@@ -219,6 +225,10 @@ impl Env for Fake {
     fn before_start(&mut self, p: u64) -> i32 {
         assert!(self.procs.contains_key(&p) && self.started.is_none() && self.sent.is_none());
         self.refuse_start
+    }
+    fn has_an_ender(&mut self, p: u64) -> bool {
+        assert!(self.procs.contains_key(&p));
+        self.ender
     }
     fn process_kill(&mut self, p: u64) {
         self.killed.push(p);
@@ -947,6 +957,32 @@ fn a_refused_start_gate_starts_nothing_and_leaves_nothing() {
     assert_eq!(r, Err(SpawnError::Sys(-13)));
     assert!(env.started.is_none() && env.sent.is_none());
     assert!(env.is_clean());
+}
+
+/// A program that a signal ended between its binding and its start was started: its caller is handed the process, and finds it ended.
+/// A process that would not start for any other reason is still a failed start.
+#[test]
+fn a_program_a_signal_ended_before_it_ran_was_started() {
+    let img = exec_image(22, 0x800, 0x100, 0);
+    for ender in [true, false] {
+        let mut env = Fake::new();
+        (env.cannot_start, env.ender) = (true, ender);
+        let hs = with_handles(&mut env);
+        let r = spawn_sync(&mut env, &img[..], STARTUP, &hs, 7);
+        assert!(env.started.is_none());
+        match r {
+            Ok(p) => {
+                assert!(ender);
+                assert!(env.killed.is_empty());
+                env.close(p);
+            }
+            Err(e) => {
+                assert!(!ender);
+                assert_eq!(e, SpawnError::Sys(abi::status::Status::BadState.code()));
+            }
+        }
+        assert!(env.is_clean());
+    }
 }
 
 #[test]
