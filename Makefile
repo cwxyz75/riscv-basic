@@ -1120,7 +1120,7 @@ os-ktest-window-neg: os-user
 # WN4, WN2, WN3: the suite's heap-refusal tests (`port_wait_many`'s delivery; a thread's first wait; a call kept at its park; the waits) alone, on a `fault-alloc`
 # kernel at two and four harts, and WN3's negative control (`fault-wait-on-hart-section`: a wait on the hart's section must fail) and WN5's (`fault-nothing-entry-refuses`: a call that makes nothing refused at entry must fail) (the suite built for those tests; the last line puts the ordinary user programs back).
 HEAP_REFUSAL_ELF := target/os-fault-alloc/$(KERNEL_TARGET)/debug/kernel
-HEAP_REFUSAL_TESTS := fetch_the_program_image,port_wait_takes_packets_with_the_heap_refusing,a_threads_first_wait_admits_nothing,a_kept_call_is_kept_with_the_heap_refusing,a_wait_is_never_refused_for_memory,a_woken_wait_makes_no_allocation,a_hart_keeps_its_spare_while_a_thread_sleeps,calls_that_make_nothing_are_never_refused,a_stopped_thread_can_be_resumed_with_the_heap_refusing,a_binding_ends_with_a_handle_sent_by_reply_wait
+HEAP_REFUSAL_TESTS := fetch_the_program_image,port_wait_takes_packets_with_the_heap_refusing,a_threads_first_wait_admits_nothing,a_kept_call_is_kept_with_the_heap_refusing,a_wait_is_never_refused_for_memory,a_woken_wait_makes_no_allocation,a_hart_keeps_its_spare_while_a_thread_sleeps,calls_that_make_nothing_are_never_refused,a_stopped_thread_can_be_resumed_with_the_heap_refusing,a_binding_ends_with_a_handle_sent_by_reply_wait,a_binding_ends_with_a_handle_sent_by_channel_call
 os-ktest-heap-refusal: os-user
 	OS_SUITE_ONLY=$(HEAP_REFUSAL_TESTS) scripts/user_cargo.sh build
 	touch target/user/riscv64gc-unknown-riscv-os/debug/suite

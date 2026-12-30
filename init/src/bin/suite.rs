@@ -6994,6 +6994,65 @@ fn a_binding_ends_with_a_handle_sent_by_reply_wait() -> Outcome {
     Ok(())
 }
 
+static WN5_SENT: AtomicU64 = AtomicU64::new(0);
+
+/// The client of [`a_binding_ends_with_a_handle_sent_by_channel_call`]: one `channel_call` on `channel` that sends [`WN5_SENT`].
+extern "C" fn wn5_caller(channel: usize) -> ! {
+    let sent = [WN5_SENT.load(Ordering::SeqCst)];
+    let mut reply = [0u8; 8];
+    let mut got = [0u64; 1];
+    let args = CallArgs {
+        req_bytes: b"c".as_ptr() as u64,
+        req_handles: sent.as_ptr() as u64,
+        req_nbytes: 1,
+        req_nhandles: 1,
+        rep_bytes: reply.as_mut_ptr() as u64,
+        rep_handles: got.as_mut_ptr() as u64,
+        rep_max_bytes: 8,
+        rep_max_handles: 1,
+        deadline: sys::clock_get() + 3000,
+    };
+    let r = sys::channel_call(channel as u64, &args);
+    sys::thread_exit(i32::from(r.status != 0))
+}
+
+/// A handle sent by a `channel_call` on the full path ends the bindings made through it at the send, not when the reply ends the call.
+fn a_binding_ends_with_a_handle_sent_by_channel_call() -> Outcome {
+    let (p, e) = (port()?, event()?);
+    let other = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+    ensure_eq!(st(sys::port_bind(p, e, WN3_BIT, 7)), Some(S::Ok), "bind");
+    let (a, b) = channel()?;
+    WN5_SENT.store(e, Ordering::SeqCst);
+    // (a `fault-alloc` kernel: the call takes the full path; any other kernel runs whichever path it takes)
+    let selectable = sweep_stat(203, 0) != 0;
+    if selectable {
+        sweep_stat(444, 1);
+    }
+    let t = new_thread(wn5_caller, a as usize)?;
+    wait_signal(b, sig::READABLE, 1000, "the request arrives")?;
+    let mut request = [0u8; 8];
+    let mut got = [0u64; 1];
+    let r = ok(
+        sys::channel_read(b, request.as_mut_ptr(), 8, got.as_mut_ptr(), 1),
+        "read the request",
+    )?;
+    // (the request is read and not answered: the caller is inside its call)
+    let gone = wn5_binding_gone(p, other, "channel_call");
+    if selectable {
+        sweep_stat(444, 0);
+    }
+    ok(
+        sys::channel_reply(b, r.a3 as u64, b"r".as_ptr(), 1, core::ptr::null(), 0),
+        "reply",
+    )?;
+    wait_signal(t, sig::TERMINATED, 3000, "the caller ends")?;
+    gone?;
+    for h in [p, other, got[0], t, a, b] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 /// The socket calls that make nothing: a read, a read into a vector (one that the hot path leaves to the full one for its size), and a shutdown.
 fn wn5_socket_calls(full: bool) -> Outcome {
     let (a, b) = socket()?;
@@ -80763,6 +80822,10 @@ pub fn app_main() -> i32 {
         (
             "a_binding_ends_with_a_handle_sent_by_reply_wait",
             a_binding_ends_with_a_handle_sent_by_reply_wait,
+        ),
+        (
+            "a_binding_ends_with_a_handle_sent_by_channel_call",
+            a_binding_ends_with_a_handle_sent_by_channel_call,
         ),
         (
             "a_stopped_thread_can_be_resumed_with_the_heap_refusing",

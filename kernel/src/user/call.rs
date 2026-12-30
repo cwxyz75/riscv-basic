@@ -188,12 +188,29 @@ impl CallCx {
     }
 
     /// Make the wakes the call has collected now (a `channel_call` wakes the server before it sleeps for the reply): every woken thread is runnable before any of
-    /// them runs. The wakes alone: the notes of removed handles and the references owed stay for the section's end (`settle`), which ends what was
-    /// made through those handles.
+    /// them runs; the call's end finds the answer empty. With notes of removed handles or references owed in it, the wakes alone are made and those
+    /// stay for the section's end (`settle`), which ends what was made through those handles.
     #[allow(clippy::expect_used)] // INVARIANT: `CallCx::new` found the registry
     pub(super) fn wake_now(&mut self) {
         let reg = registry().expect("the registry");
-        wake_threads(reg, self.objs().answer());
+        let mut objs = self.objs();
+        let ans = objs.answer();
+        if ans.gone().is_empty() && ans.release().is_empty() {
+            wake_answer(reg, ans);
+        } else {
+            wake_threads(reg, ans);
+        }
+    }
+
+    /// The send half of a call that goes on to sleep on this section ends: what was made through the handles it sent ends now (at the send, as for
+    /// a `channel_write`), what that owes is paid, and the wakes are made, with no room for them kept through the sleep. A frame of its own (KT13).
+    #[inline(never)]
+    #[allow(clippy::expect_used)] // INVARIANT: `CallCx::new` found the registry, and the section is taken out only by `call_end`
+    pub(super) fn end_send(&mut self) {
+        let reg = registry().expect("the registry");
+        let sec = self.sec.as_mut().expect("the call's section");
+        settle(reg, sec);
+        pay(sec, false);
     }
 
     /// The registry with the call's section: what the calls over objects take.
