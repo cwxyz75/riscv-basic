@@ -247,7 +247,8 @@ impl Depth {
 
 impl Drop for Depth {
     fn drop(&mut self) {
-        me().depth.fetch_sub(1, Ordering::Relaxed);
+        // (`SeqCst`, as an entry's drop: a stop that found the depth raised resumes the thread, and `deliver_from` looks again after this)
+        me().depth.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -321,9 +322,19 @@ pub(crate) extern "C" fn flush() {
 
 /// Call back into the program from inside an entry (a comparison, an `atexit` function, ...): the program's code is at depth 0.
 pub(crate) fn callback<R>(f: impl FnOnce() -> R) -> R {
+    callback_after(0, f)
+}
+
+/// [`callback`], where a delivery has seen the signals of `seen` pending and leaves them for later, to keep their order: they run after the handler,
+/// also when it waits for one of them. Only what was sent since brings a delivery here, which then takes all that is open, those too.
+fn callback_after<R>(seen: u64, f: impl FnOnce() -> R) -> R {
     let me = me();
-    let depth = me.depth.swap(0, Ordering::Relaxed);
+    let depth = me.depth.swap(0, Ordering::SeqCst);
     let effect = me.effect.load(Ordering::Relaxed);
+    // (what was sent while the depth was raised: its stop resumed this thread, and the program's code may run long before the next look)
+    if pending() & !me.mask.load(Ordering::Relaxed) & !seen != 0 {
+        flush();
+    }
     let r = f();
     me.depth.store(depth, Ordering::Relaxed);
     me.effect.store(effect, Ordering::Relaxed);
@@ -364,6 +375,8 @@ pub(crate) fn fork_child_depth(depth: u32) {
     me.depth.store(depth, Ordering::Relaxed);
     me.effect.store(0, Ordering::Relaxed);
     me.ran.store(0, Ordering::Relaxed);
+    // (the child's own signals sent since it cleared its parent's: their stops found the depth raised)
+    flush();
 }
 
 // ---- jumps ----
@@ -448,6 +461,8 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
     }
     // (a jump out of a server call leaves what an asynchronous cancellation waited for: nothing else would look again)
     crate::cancel::act_if_async();
+    // (what was sent while the depth was raised, here or in the entry the jump leaves behind)
+    flush();
 }
 
 /// `sigsetjmp`'s half before the registers are saved: the mask, if asked, in the words after the depth. Returns `env` (the macro names it once).
@@ -1514,6 +1529,20 @@ fn deliver_from(mut look: bool) -> Delivered {
     let me = me();
     // (entered from inside an entry, whose frames are above: a handler run here ends nothing of them)
     let inner = me.depth.load(Ordering::Relaxed) > 0;
+    loop {
+        let left = deliver_pass(look, inner, &mut out);
+        // (what was sent after the pass's last look, while its depth was still raised: the stop for it found a thread inside the library and resumed
+        // it, so nobody else delivers it. An inner one leaves that to the entry around it)
+        if inner || pending() & !me.mask.load(Ordering::Relaxed) & !left == 0 {
+            return out;
+        }
+        look = false;
+    }
+}
+
+/// One pass of [`deliver_from`], inside the library: the signals it saw and left (a kept call's limit, or all of them under a lock).
+fn deliver_pass(mut look: bool, inner: bool, out: &mut Delivered) -> u64 {
+    let me = me();
     let _depth = Depth::raise();
     // (the look: what is posted from here on finds the word set, and the next sleep does not begin)
     me.poke.swap(0, Ordering::SeqCst);
@@ -1528,7 +1557,10 @@ fn deliver_from(mut look: bool) -> Delivered {
         }
         let mask = me.mask.load(Ordering::Relaxed);
         if pending() & !mask == 0 {
-            return out;
+            if !inner && out.ran {
+                test_gap(&LEAVE_GAP_OF);
+            }
+            return 0;
         }
         if me.held.load(Ordering::Relaxed) != 0 {
             let t = TABLE.lock();
@@ -1543,8 +1575,10 @@ fn deliver_from(mut look: bool) -> Delivered {
                 me.ran
                     .fetch_or(if out.restart { 1 } else { 3 }, Ordering::Relaxed);
             }
-            return out;
+            return u64::MAX;
         }
+        // (what is pending and stays so: what is sent after the lock is let go is not among it)
+        let seen;
         let taken = {
             let mut t = TABLE.lock();
             // (a thread with four calls parked runs no more handlers until one ends, so that none of them is abandoned: OD454)
@@ -1558,11 +1592,13 @@ fn deliver_from(mut look: bool) -> Delivered {
             let ready = t.take_ready(&mut own, &mut blocked, SA_NODEFER, SA_RESETHAND);
             me.pending.fetch_and(!(mine & !own), Ordering::SeqCst);
             // (a timer's signal is being taken: what gathered meanwhile is its overrun, and it may raise the signal again. Under the same hold)
-            ready.map(|r| {
+            let taken = ready.map(|r| {
                 let from = (mine & !own & bit(r.sig) != 0).then(crate::thread::my_tid);
                 let got = instance(&mut t, r.sig, from, me);
                 (r, blocked, got)
-            })
+            });
+            seen = t.pending | me.pending.load(Ordering::SeqCst);
+            taken
         };
         let Some((
             cfmt::sigtab::Ready {
@@ -1575,7 +1611,7 @@ fn deliver_from(mut look: bool) -> Delivered {
             got,
         )) = taken
         else {
-            return out;
+            return seen & !mask;
         };
         if flags & SA_RESETHAND != 0 {
             child_sets(sig); // (a `vfork` child that took it has reset the disposition)
@@ -1619,7 +1655,7 @@ fn deliver_from(mut look: bool) -> Delivered {
                 }
                 // (the handler is the program's code: depth 0, and what it calls is an entry of its own)
                 me.nest.fetch_add(1, Ordering::Relaxed);
-                callback(|| {
+                callback_after(seen, || {
                     let mut call = || {
                         if flags & SA_SIGINFO != 0 {
                             // SAFETY: a function pointer the program registered with `sigaction` and `SA_SIGINFO`: three arguments.
@@ -2088,6 +2124,18 @@ static GAP_OF: AtomicUsize = AtomicUsize::new(0);
 static GAP_FLAG: AtomicUsize = AtomicUsize::new(0);
 static GAP_MS: AtomicU64 = AtomicU64::new(0);
 
+/// The same, after a delivery's last look, before the library is left ([`leave_gap`]).
+static LEAVE_GAP_OF: AtomicUsize = AtomicUsize::new(0);
+
+/// `sig` is made pending for the calling thread inside an entry, which is then left: the delivery this arms the pause of is an outermost one.
+pub(crate) fn leave_gap(entered: *mut c_int, ms: u64, sig: c_int) {
+    let _entry = enter();
+    GAP_FLAG.store(entered as usize, Ordering::SeqCst);
+    GAP_MS.store(ms, Ordering::SeqCst);
+    LEAVE_GAP_OF.store(me() as *const SignalState as usize, Ordering::SeqCst);
+    send_quiet(me(), sig);
+}
+
 pub(crate) fn set_sleep_gap(entered: *mut c_int, ms: u64) {
     GAP_FLAG.store(entered as usize, Ordering::SeqCst);
     GAP_MS.store(ms, Ordering::SeqCst);
@@ -2097,8 +2145,13 @@ pub(crate) fn set_sleep_gap(entered: *mut c_int, ms: u64) {
 /// Where the gap lies: after the look, before the sleep. The naps here are plain waits, which take an interrupt that comes: what was sent in the
 /// gap is left to the poke word.
 fn sleep_gap() {
+    test_gap(&GAP_OF);
+}
+
+/// Sleep here if `of` names the calling thread, once.
+fn test_gap(of: &AtomicUsize) {
     let mine = me() as *const SignalState as usize;
-    if GAP_OF
+    if of
         .compare_exchange(mine, 0, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
