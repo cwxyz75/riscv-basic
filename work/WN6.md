@@ -66,3 +66,14 @@ Do not hold reply rooms across the sleep. Do not retry the refit. Do not end a c
 - One lock-census boot. **Fable review, own PR.**
 
 The spec text for the owner's approval is `docs/records/spec-draft-2026-12-29-wait-guarantee.md`.
+
+## Decision on the blocker (manager, 2026-12-30)
+
+The ticket's step 2 and step 5 did not cover two things found in the code, and these replace them (inside OD474's words):
+
+- A fifth kept call still ends the oldest, through `ipc::call_end_owed`: its unread reply's references go on the call's dying list, which needs no
+  room for a note.
+- The refit is made only when there is a reply to take: the take itself refuses a reply its section has no room for. An end with no reply needs none.
+- `call_cold` waits on the thread's own section and leaves it only to take a reply.
+- The kernel end's wait (`kobjects.rs`) takes no reply and no longer waits for memory.
+- libc resumes a NO_MEMORY with a kept id once.

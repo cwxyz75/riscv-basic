@@ -32,7 +32,7 @@ use rt::tls::{SignalState, PARKED};
 
 use crate::sigsend::Threads;
 use crate::sync::Mutex;
-use cfmt::sigwait::{step, Answer, Call, Ran, Step};
+use cfmt::sigwait::{short_of_memory, step, Answer, Call, Ran, Short, Step};
 
 pub type Handler = usize;
 pub const SIG_DFL: Handler = 0;
@@ -454,6 +454,8 @@ fn block_on(
     // (a call made by a handler leaves what the call it interrupted has heard as it was)
     let outer = me.ran.load(Ordering::Relaxed);
     let mut kept = first;
+    // whether the call was already resumed for a NO_MEMORY that kept it (WN6)
+    let mut resumed_for_memory = false;
     // the place of this call's id among the parked ones
     let mut slot: Option<usize> = None;
     let r = loop {
@@ -495,6 +497,29 @@ fn block_on(
                 if !whole && me.effect.load(Ordering::Relaxed) == 0 && crate::cancel::interrupts() {
                     break Err(CallError::Interrupted(id));
                 }
+            }
+            // (WN6: NO_MEMORY with the call's id: the request was delivered and the call is kept, the kernel having had no room to take the reply. It
+            // is resumed as for INTERRUPTED, which sends nothing, and only once; a resume refused at its own entry answers no id, and the call is
+            // still said to be kept, so that nothing takes its request for unsent: `cfmt::sigwait::short_of_memory`)
+            Err(CallError::Kept(s, id)) if s == Status::NoMemory.code() => {
+                match short_of_memory(true, kept.is_some(), resumed_for_memory) {
+                    Short::Resume => {
+                        resumed_for_memory = true;
+                        kept = Some(id);
+                    }
+                    _ => break Err(CallError::Kept(s, id)),
+                }
+            }
+            Err(CallError::Status(s)) if s == Status::NoMemory.code() => {
+                break Err(
+                    match (
+                        short_of_memory(false, kept.is_some(), resumed_for_memory),
+                        kept,
+                    ) {
+                        (Short::Kept, Some(id)) => CallError::Kept(s, id),
+                        _ => CallError::Status(s),
+                    },
+                );
             }
             Err(CallError::Status(s)) if kept.is_none() && s == Status::NotDelivered.code() => {
                 deliver_from(true);
