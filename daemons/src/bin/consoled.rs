@@ -47,6 +47,7 @@ const K_TTY: u64 = 3;
 const K_TTY_W: u64 = 4;
 const K_CTL: u64 = 5;
 const K_TERM: u64 = 6;
+const K_GEN: u64 = 7;
 /// What the terminal remembers of its recent output, to show a backend that attaches later.
 const SCROLL_CAP: usize = 8 * 1024;
 
@@ -268,6 +269,19 @@ impl Console {
         }
     }
 
+    /// The process server rang the foreground group's generation on the terminal's channel (SGN11): the bit is set on the clients' end of the
+    /// terminal socket, where a reader that looked at the terminal's page before this waits for it and looks again.
+    fn on_gen(&self) {
+        use proto::pid::ttygen;
+        let Some(k) = self.keys else {
+            return;
+        };
+        let now = sys::object_signals(k).a1 as u32 & ttygen::ALL;
+        if now != 0 {
+            sys::object_signal_peer(self.tty_sock, ttygen::ALL, now);
+        }
+    }
+
     /// Have the process server signal the foreground group (`proto::pid::ttysig`). The bits are kept until it takes them: nothing
     /// is queued, so nothing can be full or refused for memory.
     fn signal(&self, bits: u32) {
@@ -358,7 +372,7 @@ impl Console {
         let hs = &handles[..nh];
         match ctl::decode(&bytes[..nb], nh) {
             Ok((txid, Control::SetMode(m))) => {
-                self.tty.set_mode(m);
+                self.set_mode(m);
                 self.reply(ch, rid, txid, 0);
             }
             Ok((txid, Control::GetMode)) => {
@@ -448,7 +462,14 @@ impl Console {
             sys::handle_close(ch);
         }
         // nobody owns the terminal any more: back to the plain line discipline
-        self.tty.set_mode(proto::console::mode::COOKED);
+        self.set_mode(proto::console::mode::COOKED);
+    }
+
+    /// Change the line discipline: a half-typed line that leaves canonical mode is the client's to read (before the reply, so that a
+    /// shell that has been answered finds it).
+    fn set_mode(&mut self, m: u8) {
+        self.lost_input += self.tty.set_mode(m, &mut self.deliver) as u64;
+        self.pump_tty();
     }
 
     /// Best effort at the end of the session: let the serial line take what is queued.
@@ -539,6 +560,21 @@ pub fn app_main() -> i32 {
     if let Some(t) = c.term_ch {
         c.bind(K_TERM, t, signals::READABLE | signals::PEER_CLOSED);
     }
+    if let Some(k) = c.keys {
+        // (one edge-triggered binding for good: each ring is reported, whichever bits were up before it)
+        let bound = sys::port_bind_flags(
+            c.port,
+            k,
+            proto::pid::ttygen::ALL,
+            K_GEN,
+            rt::abi::port_flags::EDGE,
+        );
+        if bound.status != 0 {
+            return 1;
+        }
+        // (a ring before the binding)
+        c.on_gen();
+    }
     loop {
         let mut deadline = u64::MAX;
         if let Some(q) = c.query_deadline {
@@ -552,6 +588,10 @@ pub fn app_main() -> i32 {
                     K_SERIAL => c.on_serial(),
                     K_TTY => c.on_tty(),
                     K_TERM => c.on_term(),
+                    K_GEN => {
+                        c.on_gen();
+                        true
+                    }
                     K_CTL => {
                         if observed & signals::READABLE != 0 {
                             c.on_ctl();

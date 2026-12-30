@@ -202,7 +202,7 @@ struct Pidd {
     ticket_numbers: FMap<u64, u64>,
     next_ticket: u64,
     /// Our end of each terminal's channel (`proto::pid::ttysig`), by the terminal, and its koid.
-    terminals: FMap<TermId, (u64, u64)>,
+    terminals: FMap<TermId, Terminal>,
     /// Who listens, by the koid of the channel end listened on, and that koid by the record's number (from `next_ticket`'s).
     listeners: FMap<u64, Listener>,
     listener_numbers: FMap<u64, u64>,
@@ -368,9 +368,22 @@ fn handles_of(r: &Request) -> Option<usize> {
         | op::INFO
         | op::SCOPE
         | op::TCSETPGRP
-        | op::TCGETPGRP => Some(0),
+        | op::TCGETPGRP
+        | op::TTYPAGE
+        | op::TTYCHECK
+        | op::TTYSET => Some(0),
         _ => None,
     }
+}
+
+/// A terminal: the server's end of its channel, the koid of that end, and the page its session's processes read ([`pid::ttypage`]).
+struct Terminal {
+    ch: u64,
+    end_koid: u64,
+    page: u64,
+    /// How often the foreground group has changed, and what the page says.
+    gen: u32,
+    shown: (Pid, bool),
 }
 
 /// An answer: the four words and, for the others, the handles and payload.
@@ -1247,6 +1260,16 @@ impl Pidd {
         if self.terminals.reserve(1).is_err() || self.ends.try_insert(end_koid).is_err() {
             return fail(status::NO_MEMORY);
         }
+        let page = sys::vmo_create(1);
+        if page.status != 0 {
+            self.ends.remove(&end_koid);
+            return fail(status::NO_MEMORY);
+        }
+        let page = page.a1 as u64;
+        let fail = |e: i32| {
+            sys::handle_close(page);
+            fail(e)
+        };
         let term = match self.table.open_terminal(leader) {
             Ok(t) => t,
             Err(e) => {
@@ -1265,11 +1288,48 @@ impl Pidd {
             self.ends.remove(&end_koid);
             return fail(status::NO_MEMORY);
         }
+        let made = Terminal {
+            ch,
+            end_koid,
+            page,
+            gen: 0,
+            shown: (0, false),
+        };
         self.terminals
-            .insert_reserved(term, (ch, end_koid))
+            .insert_reserved(term, made)
             .map(drop)
             .reserved();
+        self.show_ttys();
         Ok(())
+    }
+
+    /// Write what has changed of the terminals into their pages, and ring the generation's bit on `consoled`'s end, which mirrors it to the
+    /// readers asleep on the terminal. Done before a caller that changed it is answered, so that the job it starts finds the page saying so.
+    fn show_ttys(&mut self) {
+        use proto::pid::{ttygen, ttypage};
+        while let Some(term) = self.table.take_changed() {
+            let now = self.table.tty_state(term);
+            let Some(t) = self.terminals.get_mut(&term) else {
+                continue;
+            };
+            if t.shown == now {
+                continue;
+            }
+            let moved = t.shown.0 != now.0;
+            t.shown = now;
+            let write = |at: usize, v: u32| {
+                // (the page is this server's own, committed by the first write and never taken away: a refusal of that write leaves a
+                // reader to ask, which it does whenever the page says it is in the background)
+                sys::vmo_write_all(t.page, at as u64, &v.to_le_bytes());
+            };
+            write(ttypage::FG, now.0);
+            write(ttypage::TOSTOP, u32::from(now.1));
+            if moved {
+                t.gen = t.gen.wrapping_add(1);
+                // (after the group is written: a reader looks at the bits first)
+                sys::object_signal_peer(t.ch, ttygen::ALL, ttygen::bits(t.gen));
+            }
+        }
     }
 
     /// `LISTEN`: both handles are consumed.
@@ -1337,7 +1397,10 @@ impl Pidd {
     /// The terminal's channel has something to say: the keys pressed on it, a hang-up, or its end.
     fn terminal_signals(&mut self, term: TermId) {
         use proto::pid::ttysig;
-        let Some(&(ch, end_koid)) = self.terminals.get(&term) else {
+        let Some(&Terminal {
+            ch, end_koid, page, ..
+        }) = self.terminals.get(&term)
+        else {
             return;
         };
         let seen = sys::object_signals(ch).a1 as u32;
@@ -1366,6 +1429,7 @@ impl Pidd {
             sys::port_unbind(self.core.port(), TTY_KEY | term);
             sys::handle_close(ch);
             self.ends.remove(&end_koid);
+            sys::handle_close(page);
             self.terminals.remove(&term);
             self.table.close_terminal(term);
         }
@@ -1848,7 +1912,10 @@ impl Pidd {
                     .table
                     .tcsetpgrp(me, r.a, r.flags & pid::tcset::BLOCKS_TTOU != 0)
                 {
-                    Ok(Tcset::Set(_)) => done(self, Ok(())),
+                    Ok(Tcset::Set(_)) => {
+                        self.show_ttys();
+                        done(self, Ok(()))
+                    }
                     Ok(Tcset::Background) => {
                         // (before the answer: a caller that SIGTTOU stops parks as its call returns, and one that catches it finds it there)
                         self.signal_groups();
@@ -1857,6 +1924,45 @@ impl Pidd {
                     }
                     Err(e) => done(self, Err(status_of(e))),
                 }
+            }
+            op::TTYCHECK => {
+                let res = self.table.tty_check(
+                    me,
+                    r.flags & pid::ttycheck::WRITE != 0,
+                    r.flags & pid::ttycheck::BLOCKS != 0,
+                );
+                match res {
+                    Ok(false) => done(self, Ok(())),
+                    Ok(true) => {
+                        // (before the answer, as for `TCSETPGRP`)
+                        self.signal_groups();
+                        self.pump();
+                        done(self, Err(status::BACKGROUND));
+                    }
+                    Err(e) => done(self, Err(status_of(e))),
+                }
+            }
+            op::TTYSET => {
+                let res = self.table.set_tostop(me, r.a != 0).map_err(status_of);
+                self.show_ttys();
+                done(self, res);
+            }
+            op::TTYPAGE => {
+                let term = match self.table.tty_of(me) {
+                    Ok(t) => t,
+                    Err(e) => return done(self, Err(status_of(e))),
+                };
+                let Some(page) = self.terminals.get(&term).map(|t| t.page) else {
+                    return done(self, Err(status::NO_TERMINAL));
+                };
+                let view = sys::handle_duplicate(
+                    page,
+                    Rights::READ.0 | rt::abi::rights::VmoRights::MAP.bits() | Rights::TRANSFER.0,
+                );
+                if view.status != 0 {
+                    return done(self, Err(status::NO_MEMORY));
+                }
+                self.reply_with(rq, txid, Answer::default(), &[], &[view.a1 as u64]);
             }
             op::TCGETPGRP => {
                 let res = self.table.tcgetpgrp(me).map_err(status_of);
@@ -2072,6 +2178,7 @@ impl Service for Pidd {
             with_table(self, |t, gone| t.step(ORPHANS_A_TURN, gone));
         }
         self.signal_groups();
+        self.show_ttys();
         self.walk();
         self.pump();
     }

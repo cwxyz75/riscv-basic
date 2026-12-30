@@ -146,21 +146,25 @@ impl Supervisor {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionEnd {
     Halt,
-    /// The shell ended (exit, Ctrl-D, crash), or `consoled` left cleanly because the shell's console closed.
+    /// The shell ended (exit, Ctrl-D, crash), or a server of the session left cleanly because the shell's connections to it closed.
     ShellEnded,
     ServiceDied,
 }
 
 pub const KEY_SHELL: u64 = 0;
 pub const KEY_CONSOLED: u64 = 1;
+pub const KEY_LAUNCHER: u64 = 2;
+pub const KEY_MEMFSD: u64 = 3;
 pub const KEY_HALT: u64 = 9;
 
-/// `consoled_exit` is the exit code of `consoled` when the key says it ended and it has ended (`None` when it cannot be read).
-pub fn session_end(key: u64, consoled_exit: Option<u64>) -> SessionEnd {
+/// `exit` is the exit code of the server the key names, when it has ended (`None` when it cannot be read). Each of them ends with 0 only
+/// once its last client has gone, which is the shell ending: its handles close a moment before the shell itself is reported ended, and a port
+/// reports the oldest ready thing first (T418).
+pub fn session_end(key: u64, exit: Option<u64>) -> SessionEnd {
     match key {
         KEY_HALT => SessionEnd::Halt,
         KEY_SHELL => SessionEnd::ShellEnded,
-        KEY_CONSOLED if consoled_exit == Some(0) => SessionEnd::ShellEnded,
+        KEY_CONSOLED | KEY_LAUNCHER | KEY_MEMFSD if exit == Some(0) => SessionEnd::ShellEnded,
         _ => SessionEnd::ServiceDied,
     }
 }

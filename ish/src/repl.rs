@@ -30,6 +30,9 @@ pub fn run_interactive<H: Host>(sh: &mut Shell<H>) -> i32 {
         } else {
             CONTINUATION
         });
+        if pending.is_empty() {
+            sh.host.notices();
+        }
         let p = ed.begin();
         write(sh, &p);
         let line = 'read: loop {

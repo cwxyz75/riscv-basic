@@ -25378,6 +25378,223 @@ fn consoled_holds_no_process_handle() -> Outcome {
     Ok(())
 }
 
+impl Terminal {
+    /// The C program `ctest signals <mode…>` as a child of the leader's, its terminal the console server's: it takes a group of its own and reads
+    /// (`reader`) or writes (`writer`).
+    fn program(&self, mode: &[&[u8]]) -> Result<Registered, Detail> {
+        let bi = boot_image_vmo()?;
+        let (off, len) = image_entry(bi, b"bin/ctest")?;
+        let image = rt::spawn::ImageRef {
+            vmo: bi,
+            offset: off,
+            len,
+        };
+        let mut r = rt::pid::reserve(self.leader.conn, 0).map_err(|e| pid_err(e, line!()))?;
+        let mut args: Vec<&[u8]> = vec![b"ctest", b"signals"];
+        args.extend_from_slice(mode);
+        let s = Startup::with(
+            &args,
+            &[b"STDIN=tty", b"STDOUT=tty"],
+            &[],
+            &[(Role::Stdin, 0), (Role::Stdout, 1), (Role::Process, 2)],
+        )
+        .unwrap();
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        let mut hs = [0u64; 3];
+        for h in &mut hs[..2] {
+            *h = ok(
+                sys::handle_duplicate(self._tty, Rights::SAME.0),
+                "dup the tty",
+            )?
+            .a1 as u64;
+        }
+        hs[2] = r.take_conn();
+        let process = image.spawn(&bytes, &hs).map(track).map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+            d
+        })?;
+        rt::pid::bind(self.leader.conn, r.take_token(), process, None)
+            .map_err(|e| pid_err(e, line!()))?;
+        Ok(Registered {
+            pid: r.pid,
+            conn: 0,
+            process,
+        })
+    }
+
+    /// Wait until the console has sent `want` down the serial line.
+    fn hears(&self, said: &mut Vec<u8>, want: &[u8]) -> Outcome {
+        while !said.windows(want.len()).any(|w| w == want) {
+            wait_signal(self.serial, sig::READABLE, 5000, "the program speaks")?;
+            let mut b = [0u8; 256];
+            let r = ok(sys::socket_read(self.serial, b.as_mut_ptr(), 256), "read")?;
+            said.extend_from_slice(&b[..r.a1]);
+        }
+        Ok(())
+    }
+
+    fn type_line(&self, line: &[u8]) -> Outcome {
+        for &b in line {
+            self.type_byte(b)?;
+        }
+        Ok(())
+    }
+
+    /// A stopped reader is made the foreground and continued, reads the line that waited for it and ends well.
+    fn resume(&self, reader: &Registered) -> Outcome {
+        rt::pid::tcsetpgrp(self.leader.conn, reader.pid, false).map_err(|e| pid_err(e, line!()))?;
+        rt::pid::signal(self.leader.conn, reader.pid, 18).map_err(|e| pid_err(e, line!()))?;
+        wait_signal(reader.process, sig::TERMINATED, 5000, "the reader ends")?;
+        ensure_eq!(
+            sys::process_exit_code(reader.process).a1 as i64,
+            0,
+            "it read the line"
+        );
+        Ok(())
+    }
+}
+
+/// SGN11 (POSIX job control): a program that reads the terminal from a background group is stopped by SIGTTIN; it takes none of the input,
+/// which is there for it when it is made the foreground and continued.
+fn a_background_reader_stops_with_sigttin() -> Outcome {
+    let t = Terminal::start()?;
+    let front = t.job(1)?;
+    t.foreground(&front)?;
+    let reader = t.program(&[b"reader"])?;
+    wait_signal(reader.process, sig::STOPPED, 5000, "the reader stopped")?;
+    t.type_line(b"x\r")?;
+    let mut said = Vec::new();
+    t.hears(&mut said, b"reading")?;
+    ensure!(
+        sys::object_wait(reader.process, sig::TERMINATED, 0).status != 0,
+        "a stopped reader reads nothing"
+    );
+    t.resume(&reader)?;
+    t.hears(&mut said, b"read x errno 0")?;
+    for h in [t.serial, t.ctl, t.term] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// SGN11: under `TOSTOP` a write from a background group is stopped by SIGTTOU before any of it goes out, and goes out when the group is made
+/// the foreground and continued.
+fn a_background_writer_stops_under_tostop() -> Outcome {
+    let t = Terminal::start()?;
+    let front = t.job(1)?;
+    t.foreground(&front)?;
+    rt::pid::tostop(t.leader.conn, true).map_err(|e| pid_err(e, line!()))?;
+    let writer = t.program(&[b"writer"])?;
+    wait_signal(writer.process, sig::STOPPED, 5000, "the writer stopped")?;
+    ensure!(
+        sys::object_wait(t.serial, sig::READABLE, sys::clock_get() + 200).status != 0,
+        "nothing of it was written"
+    );
+    t.resume(&writer)?;
+    let mut said = Vec::new();
+    t.hears(&mut said, b"written")?;
+    for h in [t.serial, t.ctl, t.term] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// SGN11: a reader that waits in the foreground and loses the terminal is woken by the change (no poll) and stops with SIGTTIN; what is typed
+/// after goes to the new foreground, not to it, and it reads when it has the terminal back.
+fn a_reader_that_loses_the_terminal_stops() -> Outcome {
+    let t = Terminal::start()?;
+    let front = t.job(1)?;
+    let reader = t.program(&[b"reader", b"held"])?;
+    wait_signal(
+        reader.process,
+        sig::STOPPED,
+        5000,
+        "the reader stopped itself",
+    )?;
+    rt::pid::tcsetpgrp(t.leader.conn, reader.pid, false).map_err(|e| pid_err(e, line!()))?;
+    rt::pid::signal(t.leader.conn, reader.pid, 18).map_err(|e| pid_err(e, line!()))?;
+    wait_signal(reader.process, sig::RESUMED, 5000, "the reader goes on")?;
+    let mut said = Vec::new();
+    t.hears(&mut said, b"reading")?;
+    // (time for it to reach its wait; one that had not yet would be stopped at its first ask, and the test would hold all the same)
+    nap(200)?;
+    t.foreground(&front)?;
+    wait_signal(reader.process, sig::STOPPED, 5000, "the reader stopped")?;
+    t.type_line(b"x\r")?;
+    ensure!(
+        sys::object_wait(reader.process, sig::TERMINATED, 0).status != 0,
+        "a stopped reader reads nothing"
+    );
+    t.resume(&reader)?;
+    t.hears(&mut said, b"read x errno 0")?;
+    for h in [t.serial, t.ctl, t.term] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// SGN11: an interactive shell with nothing to do waits for events and makes no system call: the CPU time of its process does not move in ten
+/// seconds (a system call, a poll or a timer's wake would move it).
+fn an_idle_shell_makes_no_system_call_for_ten_seconds() -> Outcome {
+    let t = Terminal::start()?;
+    let (_mp, root, bi) = start_memfsd()?;
+    let (off, len) = image_entry(bi, b"bin/sh")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let mut r = rt::pid::reserve(t.leader.conn, 0).map_err(|e| pid_err(e, line!()))?;
+    let s = Startup::with(
+        &[b"sh"],
+        &[],
+        &[],
+        &[
+            (Role::Tty, 0),
+            (Role::ServiceFs, 1),
+            (Role::ServiceLaunch, 2),
+            (Role::ServiceConsole, 3),
+            (Role::Process, 4),
+        ],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let tty = ok(sys::handle_duplicate(t._tty, Rights::SAME.0), "dup the tty")?.a1 as u64;
+    let (launch, launch_theirs) = channel()?;
+    let ctl = ok(sys::handle_duplicate(t.ctl, Rights::SAME.0), "dup ctl")?.a1 as u64;
+    let shell = image
+        .spawn(&bytes, &[tty, root.ch, launch_theirs, ctl, r.take_conn()])
+        .map(track)
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn sh: {e:?}"));
+            d
+        })?;
+    let _kill = KillProcsOnDrop(vec![shell]);
+    rt::pid::bind(t.leader.conn, r.take_token(), shell, None).map_err(|e| pid_err(e, line!()))?;
+    let mut said = Vec::new();
+    t.hears(&mut said, b"$ ")?;
+    // (what the start still has to hear: the console's answers, the terminal's size)
+    nap(1_000)?;
+    let cpu0 = ok(sys::process_cpu_ns(shell), "the shell's CPU time")?.a1 as u64;
+    nap(10_000)?;
+    let cpu1 = ok(sys::process_cpu_ns(shell), "the shell's CPU time")?.a1 as u64;
+    ensure_eq!(
+        cpu1 - cpu0,
+        0,
+        "the idle shell ran (ns of CPU in ten seconds)"
+    );
+    ensure!(
+        sys::object_wait(shell, sig::TERMINATED, 0).status != 0,
+        "and it is still there"
+    );
+    for h in [t.serial, t.term, launch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 /// SGN10: a hang-up (the backend's, or the serial line closing) is SIGHUP to the foreground group and the session's leader, and the owner is told;
 /// the console server ends when the owner lets go of the control channel, not before and on no timer.
 fn a_hangup_signals_the_foreground_and_the_console_waits_for_its_owner() -> Outcome {
@@ -84727,6 +84944,22 @@ pub fn app_main() -> i32 {
             a_hangup_signals_the_foreground_and_the_console_waits_for_its_owner,
         ),
         (
+            "an_idle_shell_makes_no_system_call_for_ten_seconds",
+            an_idle_shell_makes_no_system_call_for_ten_seconds,
+        ),
+        (
+            "a_background_reader_stops_with_sigttin",
+            a_background_reader_stops_with_sigttin,
+        ),
+        (
+            "a_background_writer_stops_under_tostop",
+            a_background_writer_stops_under_tostop,
+        ),
+        (
+            "a_reader_that_loses_the_terminal_stops",
+            a_reader_that_loses_the_terminal_stops,
+        ),
+        (
             "sh_reports_no_memory_when_it_cannot_watch_a_pipe",
             sh_reports_no_memory_when_it_cannot_watch_a_pipe,
         ),
@@ -86390,7 +86623,7 @@ pub fn app_main() -> i32 {
     ];
     // Shard `m` (15) is the tests of what was shard `f` that run after its longest, all but the first 16 s of them (the sockets epic's gate, 2026-12-28: smoke f ran 587 of its 600 s).
     // The list is in `scripts/os_boot_test.py` too.
-    const SHARD_M: [&str; 95] = [
+    const SHARD_M: [&str; 99] = [
         "a_spinning_thread_runs_a_handler",
         "two_threads_signalling_a_third_lose_nothing",
         "a_signal_between_the_check_and_the_sleep_is_not_lost",
@@ -86435,6 +86668,10 @@ pub fn app_main() -> i32 {
         "consoled_holds_a_stalled_clients_lines_until_it_reads",
         "consoled_loses_no_output_to_a_spent_quota",
         "a_hangup_signals_the_foreground_and_the_console_waits_for_its_owner",
+        "an_idle_shell_makes_no_system_call_for_ten_seconds",
+        "a_background_reader_stops_with_sigttin",
+        "a_reader_that_loses_the_terminal_stops",
+        "a_background_writer_stops_under_tostop",
         "sh_reports_no_memory_when_it_cannot_watch_a_pipe",
         "a_net_call_with_no_deadline_waits_for_the_stack",
         "thousands_of_threads_come_and_go",

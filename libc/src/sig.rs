@@ -1468,6 +1468,11 @@ pub fn deliver() -> Delivered {
     deliver_from(true)
 }
 
+/// Whether the calling thread holds a lock of the library's, under which no handler runs.
+pub(crate) fn lock_held() -> bool {
+    me().held.load(Ordering::Relaxed) != 0
+}
+
 /// The signals that have a handler.
 fn caught(t: &Table) -> u64 {
     (1..=64)

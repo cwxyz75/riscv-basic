@@ -30,6 +30,7 @@ mod fdkinds;
 mod file;
 mod fork;
 mod glob;
+mod jobctl;
 mod lowat;
 mod math;
 mod misc;

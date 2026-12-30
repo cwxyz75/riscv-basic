@@ -384,6 +384,36 @@ pub fn tcsetpgrp(ch: u64, pgid: u32, blocks_ttou: bool) -> Result<(), i32> {
     plain(ch, &req, &[]).map(|_| ())
 }
 
+/// The page of the caller's terminal ([`pid::ttypage`]): a VMO to map and read (SGN11).
+pub fn ttypage(ch: u64) -> Result<u64, i32> {
+    let mut got = [0u64; 1];
+    let mut rep = [0u8; pid::REPLY_BYTES];
+    let (_, n, _) = call(ch, &Request::new(op::TTYPAGE), &[], &mut got, &mut rep)?;
+    if n != 1 {
+        return Err(Status::InvalidArgs.code());
+    }
+    Ok(got[0])
+}
+
+/// May the caller read (or `write`) its terminal? `BACKGROUND`: SIGTTIN (SIGTTOU) was sent to the caller's group; ask again once it goes on.
+pub fn ttycheck(ch: u64, write: bool, blocks: bool) -> Result<(), i32> {
+    let req = Request {
+        flags: if write { pid::ttycheck::WRITE } else { 0 }
+            | if blocks { pid::ttycheck::BLOCKS } else { 0 },
+        ..Request::new(op::TTYCHECK)
+    };
+    plain(ch, &req, &[]).map(|_| ())
+}
+
+/// Set the terminal's `TOSTOP` flag.
+pub fn tostop(ch: u64, on: bool) -> Result<(), i32> {
+    let req = Request {
+        a: u32::from(on),
+        ..Request::new(op::TTYSET)
+    };
+    plain(ch, &req, &[]).map(|_| ())
+}
+
 /// The foreground group of the caller's terminal.
 pub fn tcgetpgrp(ch: u64) -> Result<u32, i32> {
     plain(ch, &Request::new(op::TCGETPGRP), &[]).map(|r| r.a)
