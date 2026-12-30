@@ -1358,7 +1358,9 @@ fn call_record_in<M: PhysMem>(
     ptr: u64,
     request: bool,
 ) -> Result<CallRecord, Status> {
-    let rec = copy_from_user_in(space, mem, ptr, abi::CHANNEL_CALL_ARGS_BYTES)?;
+    // (on the stack: a resume reads the record with the heap refusing, WN8)
+    let mut rec = [0u8; abi::CHANNEL_CALL_ARGS_BYTES];
+    kcore::usercopy::copy_from_user_into_in(space, mem, ptr, &mut rec)?;
     let r = CallRecord {
         req_bytes: le64(&rec, 0),
         req_handles: le64(&rec, 8),

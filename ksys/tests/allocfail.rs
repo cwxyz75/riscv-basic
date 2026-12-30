@@ -2711,6 +2711,11 @@ fn nscenarios() -> Vec<NScenario> {
                 [x, abi::socket_shutdown_how::BOTH, 0, 0, 0, 0],
             )
         }),
+        // (WN8: a signal's delivery arms the binding of the thread's stop again)
+        n("nothing_port_rearm", |w| {
+            let (p, _) = n_bound(w, 3);
+            (nr::PORT_REARM, [p, 2, 0, 0, 0, 0])
+        }),
         n("nothing_port_unbind", |w| {
             let (p, _) = n_bound(w, 3);
             (nr::PORT_UNBIND, [p, 2, 0, 0, 0, 0])
