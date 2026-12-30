@@ -43,6 +43,13 @@ pub unsafe extern "C" fn __os_sleep_gap(entered: *mut c_int, ms: c_int) {
     crate::sig::set_sleep_gap(entered, ms as u64);
 }
 
+/// `debug_stat` `which` with `arg` for the calling thread (WN8: a `fault-alloc` kernel's controls, the program having the debug resource its parent
+/// passed on). 0 where the kernel has no such selector.
+#[no_mangle]
+pub extern "C" fn __os_test_debug_stat(which: u64, arg: u64) -> u64 {
+    sys::debug_stat2(which, arg)
+}
+
 /// The calling thread's library depth: 0 in the program's own code.
 #[no_mangle]
 pub extern "C" fn __os_test_depth() -> c_int {

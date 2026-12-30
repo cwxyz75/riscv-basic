@@ -224,7 +224,7 @@ pub mod fp {
         unimplemented!()
     }
     pub const FP_STATE_LEN: usize = 33 * 8;
-    pub fn read_fp(t: &ksys::UThread, out: &mut alloc::vec::Vec<u8>) {
+    pub fn read_fp(t: &ksys::UThread, out: &mut [u8; FP_STATE_LEN]) {
         unimplemented!()
     }
     pub fn write_fp(t: &mut ksys::UThread, tid: u64, w: &[u64; 33]) -> bool {
@@ -233,13 +233,10 @@ pub mod fp {
     pub fn vec_state_len() -> usize {
         unimplemented!()
     }
-    pub fn read_vec(t: &ksys::UThread, out: &mut alloc::vec::Vec<u8>) {
+    pub fn read_vec(t: &ksys::UThread, at: usize, out: &mut [u8]) {
         unimplemented!()
     }
-    pub fn vec_regs(bytes: &[u8]) -> Option<kcore::fp::VecRegs> {
-        unimplemented!()
-    }
-    pub fn write_vec(t: &mut ksys::UThread, tid: u64, regs: &kcore::fp::VecRegs) -> bool {
+    pub fn write_vec(t: &mut ksys::UThread, tid: u64, at: usize, data: &[u8]) -> bool {
         unimplemented!()
     }
     pub fn apply_written(tid: u64, frame: &mut TrapFrame, fp: bool, vec: bool) {

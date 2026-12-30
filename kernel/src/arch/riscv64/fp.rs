@@ -852,18 +852,16 @@ pub fn vector_vlenb() -> Option<usize> {
     (n > 0).then_some(n)
 }
 
-/// The thread's FP state in the layout of `abi::thread_state::FP` (f0 to f31, then fcsr), zeros for a thread that never used the unit, appended to
-/// `out`, whose capacity holds it (the caller reserves it before it takes the thread's lock). `t` is the thread's locked part; the thread is stopped:
-/// its last trap saved what it had in the unit.
-pub fn read_fp(t: &UThread, out: &mut alloc::vec::Vec<u8>) {
-    match t.fp.as_deref().and_then(|t| t.regs()) {
-        Some(r) => {
-            for w in &r.f {
-                out.extend_from_slice(&w.to_le_bytes());
-            }
-            out.extend_from_slice(&u64::from(r.fcsr).to_le_bytes());
+/// The thread's FP state in the layout of `abi::thread_state::FP` (f0 to f31, then fcsr), zeros for a thread that never used the unit, into `out`
+/// (on the caller's stack: nothing is allocated, WN8). `t` is the thread's locked part; the thread is stopped: its last trap saved what it had in
+/// the unit.
+pub fn read_fp(t: &UThread, out: &mut [u8; FP_STATE_LEN]) {
+    out.fill(0);
+    if let Some(r) = t.fp.as_deref().and_then(|t| t.regs()) {
+        let words = r.f.iter().copied().chain([u64::from(r.fcsr)]);
+        for (o, w) in out.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+            *o = w.to_le_bytes();
         }
-        None => out.resize(FP_STATE_LEN, 0),
     }
 }
 
@@ -905,48 +903,45 @@ pub fn vec_state_len() -> usize {
     32usize.saturating_add(vlenb().saturating_mul(32))
 }
 
-/// The thread's vector state in the layout of `abi::thread_state::VECTOR`: vtype, vl, vstart, vcsr, then v0 to v31 (`vlenb` bytes each), into `out`,
-/// whose capacity holds `vec_state_len` bytes (the caller reserves it before it takes the thread's lock). `t` as in `read_fp`.
-pub fn read_vec(t: &UThread, out: &mut alloc::vec::Vec<u8>) {
-    out.clear();
-    match t.vec.as_deref().and_then(|t| t.regs()) {
-        Some(r) => {
-            for w in [r.vtype, r.vl, r.vstart, r.vcsr] {
-                out.extend_from_slice(&w.to_le_bytes());
-            }
-            out.extend_from_slice(&r.v);
+/// The bytes of the vector layout's header: vtype, vl, vstart, vcsr.
+const VEC_HEADER: usize = 32;
+
+/// The bytes `at .. at + out.len()` of the thread's vector state in the layout of `abi::thread_state::VECTOR`: vtype, vl, vstart, vcsr, then v0 to
+/// v31 (`vlenb` bytes each). `at + out.len()` is at most `vec_state_len`, and a piece that starts at 0 holds the whole header. Nothing is allocated
+/// (WN8). `t` as in `read_fp`.
+pub fn read_vec(t: &UThread, at: usize, out: &mut [u8]) {
+    out.fill(0);
+    let Some(r) = t.vec.as_deref().and_then(|t| t.regs()) else {
+        return;
+    };
+    let mut head = 0;
+    if at == 0 {
+        for (o, w) in out
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip([r.vtype, r.vl, r.vstart, r.vcsr])
+        {
+            *o = w.to_le_bytes();
         }
-        None => out.resize(vec_state_len(), 0),
+        head = VEC_HEADER.min(out.len());
+    }
+    let from = (at + head).saturating_sub(VEC_HEADER);
+    let n = out.len() - head;
+    if let Some(src) = r.v.get(from..from + n) {
+        out[head..].copy_from_slice(src);
     }
 }
 
-/// The registers `bytes` (the layout of `read_vec`, of exactly `vec_state_len` bytes) as a register file, made before the thread's lock is taken.
-/// `None` when there is no memory.
-pub fn vec_regs(bytes: &[u8]) -> Option<VecRegs> {
-    let word = |i: usize| {
-        let mut b = [0u8; 8];
-        b.copy_from_slice(&bytes[i * 8..i * 8 + 8]);
-        u64::from_le_bytes(b)
-    };
-    let mut v = alloc::vec::Vec::new();
-    v.try_reserve_exact(bytes.len().saturating_sub(32)).ok()?;
-    v.extend_from_slice(&bytes[32..]);
-    Some(VecRegs {
-        v,
-        vtype: word(0),
-        vl: word(1),
-        vstart: word(2),
-        vcsr: word(3),
-    })
-}
-
-/// Write the thread's vector state. As `write_fp`; `regs` must be a whole register file of this machine (`vec_regs` of `vec_state_len` bytes), else false.
-pub fn write_vec(t: &mut UThread, tid: u64, regs: &VecRegs) -> bool {
+/// Write the bytes `at .. at + data.len()` of the thread's vector state (the layout and the pieces of `read_vec`). Allocates nothing: a thread that
+/// has no state takes the spare made with it. False only for a thread with no spare record, or a piece outside the layout.
+pub fn write_vec(t: &mut UThread, tid: u64, at: usize, data: &[u8]) -> bool {
     debug_assert!(
         crate::lockcheck::thread_held(tid),
         "a write without the thread's lock"
     );
-    if regs.v.len() != vlenb().saturating_mul(32) {
+    let head = if at == 0 { VEC_HEADER } else { 0 };
+    if data.len() < head || at + data.len() > vec_state_len() || (at != 0 && at < VEC_HEADER) {
         return false;
     }
     let made = t.vec.is_none();
@@ -962,11 +957,19 @@ pub fn write_vec(t: &mut UThread, tid: u64, regs: &VecRegs) -> bool {
         return false;
     };
     let ok = u.write_regs(&VTOKENS, |r| {
-        r.v.copy_from_slice(&regs.v);
-        r.vstart = regs.vstart;
-        r.vcsr = regs.vcsr;
-        r.vl = regs.vl;
-        r.vtype = regs.vtype;
+        if at == 0 {
+            let word = |i: usize| {
+                let mut b = [0u8; 8];
+                b.copy_from_slice(&data[i * 8..i * 8 + 8]);
+                u64::from_le_bytes(b)
+            };
+            (r.vtype, r.vl, r.vstart, r.vcsr) = (word(0), word(1), word(2), word(3));
+        }
+        let from = at + head - VEC_HEADER;
+        let n = data.len() - head;
+        if let Some(dst) = r.v.get_mut(from..from + n) {
+            dst.copy_from_slice(&data[head..]);
+        }
     });
     publish_bufs(t, tid);
     ok

@@ -32,6 +32,7 @@ uint64_t __os_test_read(uint64_t ch, uint64_t ms, uint32_t *txid);
 int __os_test_reply(uint64_t ch, uint64_t id, uint32_t txid, uint64_t a);
 int __os_test_waiting(uint64_t server);
 int __os_test_reply_accept(uint64_t server, uint64_t id);
+uint64_t __os_test_debug_stat(uint64_t which, uint64_t arg);
 
 #define CHECK(x)                                                                                                                                       \
     do {                                                                                                                                               \
@@ -520,6 +521,48 @@ static void heap(void) {
     CHECK(r == &t && hits > 10);
 }
 
+/* WN8: a call ended by a handler is resumed with every allocation the kernel makes for the caller refused from the wake that ends it on (a
+ * `fault-alloc` kernel; on any other the same call runs with memory): the server sees one request, and the resume takes the reply. On the hot path
+ * and on the full one. */
+/* (and, from the handler, no section at entry: the handler's return and the resume run with none, WN5) */
+static void count_refused(int sig) {
+    count(sig);
+    __os_test_debug_stat(447, 1);
+}
+
+static void *armed_caller(void *p) {
+    __os_test_debug_stat(449, 0);
+    return caller(p);
+}
+
+static void refused(void) {
+    int faults = __os_test_debug_stat(203, 0) != 0;
+    for (int full = 0; full < 2; full++) {
+        struct call c = {0, 0, 0, 0};
+        pthread_t t;
+        uint32_t tx = 0;
+        uint64_t id = 0;
+        CHECK(__os_test_channel(ends) == 0);
+        hits = 0;
+        install(faults ? count_refused : count, 0);
+        if (faults) __os_test_debug_stat(444, full);
+        CHECK(pthread_create(&t, NULL, faults ? armed_caller : caller, &c) == 0);
+        CHECK((id = __os_test_read(ends[1], 5000, &tx)) != 0);
+        sleep_ms(20); /* (the caller sleeps) */
+        CHECK(__os_signal_thread(t, SIGUSR1) == 0);
+        CHECK(heard(1));
+        sleep_ms(20); /* (and has resumed) */
+        CHECK(!c.done);
+        CHECK(__os_test_reply(ends[1], id, tx, 1) == 0);
+        for (int i = 0; i < 1000 && !c.done; i++) sleep_ms(2);
+        __os_test_debug_stat(201, 0);
+        CHECK(c.done && c.ret == 1);
+        CHECK(pthread_join(t, NULL) == 0);
+        CHECK(__os_test_read(ends[1], 100, &tx) == 0); /* one request */
+    }
+    if (faults) printf("with the heap refusing\n");
+}
+
 int sigrestart_test(const char *which, const char *dir) {
     if (!strcmp(which, "room")) {
         room();
@@ -535,6 +578,8 @@ int sigrestart_test(const char *which, const char *dir) {
         jumps();
     } else if (!strcmp(which, "accept")) {
         accepted();
+    } else if (!strcmp(which, "refused")) {
+        refused();
     } else if (!strcmp(which, "heap")) {
         forked();
         heap();

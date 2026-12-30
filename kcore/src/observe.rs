@@ -787,7 +787,7 @@ pub(crate) enum ReplyRoom {
     Made,
     /// The section gave its room back for a sleep ([`Section::idle`]) and has not been fitted since: only a reply with no handle is taken.
     Given,
-    /// A thread's own section: room for four notes, so no reply is ever taken on it.
+    /// A thread's own section: room for four notes, so only a reply with no handle is taken on it (it needs none, WN8).
     Own,
 }
 
@@ -796,8 +796,7 @@ impl ReplyRoom {
     pub(crate) fn takes(self, handles: usize) -> bool {
         match self {
             ReplyRoom::Made => true,
-            ReplyRoom::Given => handles == 0,
-            ReplyRoom::Own => false,
+            ReplyRoom::Given | ReplyRoom::Own => handles == 0,
         }
     }
 }
