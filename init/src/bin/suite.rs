@@ -75933,10 +75933,21 @@ fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
     }
     let mut got = Vec::new();
     let mut buf = [0u8; 4096];
+    // (the groups that run cases side by side say as each starts and ends: said on the console as it comes, so that a case that hangs the
+    // run is named by the log; the cases' own output stays out of it)
+    let named = group.first() == Some(&b"signals".as_slice());
+    let mut said = 0;
     loop {
         match rt::io::read(out_mine, &mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+        while let Some(end) = got[said..].iter().position(|&b| b == b'\n') {
+            let line = &got[said..said + end + 1];
+            if named && line.ends_with(b": start\n") || named && line.ends_with(b": exit 0\n") {
+                let _ = sys::debug_write(line);
+            }
+            said += end + 1;
         }
     }
     wait_ended(p, 120_000)?;
@@ -76006,11 +76017,11 @@ fn open_posix_signal_cases(half: &[u8], ran: usize) -> Outcome {
 }
 
 fn open_posix_signal_cases_pass() -> Outcome {
-    open_posix_signal_cases(b"0", 302)
+    open_posix_signal_cases(b"0", 307)
 }
 
 fn open_posix_signal_cases_pass_second_half() -> Outcome {
-    open_posix_signal_cases(b"1", 302)
+    open_posix_signal_cases(b"1", 307)
 }
 
 /// Where `split_stack_probe` found its stack: (base, bytes), and 1 when it split it.

@@ -15,6 +15,7 @@ mmap/24-2     prints its limit and the addresses it was given, which differ per 
 munmap/10-1   a shell script
 munmap/2-1    maps /dev/zero (MAP_PRIVATE): a device server's file has no VMO, so ENODEV; MAP_ANONYMOUS is how memory is asked for here
 munmap/7-1    a shell script
+fork/1-1      creates its semaphore with a mode that gives the owner no access (O_RDWR as the mode) and opens it a second time: an unprivileged Linux host answers EACCES, so there is no transcript (it passes here: a named semaphore's mode is not enforced, one user)
 fork/17-1     needs sched_setscheduler (the C library has no scheduling policies)
 fork/17-2     the same
 fork/19-1     needs mq_open (POSIX message queues are not in the C library)

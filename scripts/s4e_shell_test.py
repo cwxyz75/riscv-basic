@@ -867,6 +867,12 @@ def sec_job_pipeline(s):
     step(b"fg\n", [b"$ fg", b"spin | cat"], "and fg resumes it")
     s.wait_for_prompt = False
     time.sleep(0.5)
+    # (had `fg` not resumed it, the shell would have said it is stopped before the key's echo)
+    step(b"\x1a", [b"^Z", stopped], "it was running: Ctrl-Z stops it a third time")
+    s.wait_for_prompt = True
+    step(b"fg\n", [b"$ fg", b"spin | cat"], "fg for the last time")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
     step(b"\x03", [b"^C", b"[exit -2002]", b"[exit -2002]"], "Ctrl-C ends every stage")
     s.wait_for_prompt = True
     step(b"print (len (jobs))\n", [b"$ print (len (jobs))", b"0"], "the table is empty")
