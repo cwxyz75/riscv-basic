@@ -126,6 +126,33 @@ static void attributes(void) {
 #endif
 }
 
+/* a condition variable's clock (T334): a timed wait is against the clock its attribute names */
+static void condition_clock(void) {
+    pthread_condattr_t ca;
+    pthread_cond_t c;
+    pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    clockid_t id = -1;
+    struct timespec t, now;
+    pthread_condattr_init(&ca);
+    CHECK(pthread_condattr_getclock(&ca, &id) == 0 && id == CLOCK_REALTIME, "a condition attribute's clock is CLOCK_REALTIME by default");
+    CHECK(pthread_condattr_setclock(&ca, CLOCK_PROCESS_CPUTIME_ID) == EINVAL, "a CPU-time clock is EINVAL");
+    CHECK(pthread_condattr_setclock(&ca, CLOCK_MONOTONIC) == 0 && pthread_condattr_setpshared(&ca, PTHREAD_PROCESS_SHARED) == 0
+          && pthread_condattr_getclock(&ca, &id) == 0 && id == CLOCK_MONOTONIC, "CLOCK_MONOTONIC is set, and stays when the attribute is shared");
+    pthread_cond_init(&c, &ca);
+    pthread_mutex_lock(&m);
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    t.tv_nsec += 20 * 1000000;
+    if (t.tv_nsec >= 1000000000) { t.tv_sec++; t.tv_nsec -= 1000000000; }
+    int rc;
+    while ((rc = pthread_cond_timedwait(&c, &m, &t)) == 0) {}
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    CHECK(rc == ETIMEDOUT && (now.tv_sec > t.tv_sec || (now.tv_sec == t.tv_sec && now.tv_nsec >= t.tv_nsec)), "a timed wait ends at its monotonic time");
+    t.tv_nsec = 1000000000;
+    CHECK(pthread_cond_timedwait(&c, &m, &t) == EINVAL && pthread_mutex_unlock(&m) == 0, "a time of too many nanoseconds is EINVAL, with the mutex held");
+    pthread_cond_destroy(&c);
+    pthread_condattr_destroy(&ca);
+}
+
 /* a shared mutex between a process and its child */
 static void shared_mutex(void) {
     pthread_mutexattr_t a;
@@ -721,6 +748,7 @@ int pshared_test(void) {
     }
     memset(sh, 0, sizeof *sh);
     attributes();
+    condition_clock();
     shared_mutex();
     shared_condition();
     shared_broadcast();

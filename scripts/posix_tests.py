@@ -535,14 +535,19 @@ def group_self_test():
         assert len(l.split(None, 1)) == 2, f"a skipped case without its reason: {l}"
         assert l.split()[0].split("/")[0] in {e.lstrip("?") for e in entries}, f"a skipped case of a directory that is not listed: {l}"
     # SGN12: the signal and timer groups' lists, which `ctest pts signals` and `ctest pts timers` run by their verdicts: every case left out says why, and no
-    # reason is that it waits for later work
-    for name in ("signals", "timers"):
+    # reason is that it waits for later work; T334: the process-shared group's list by the same rule
+    for name in ("signals", "timers", "pshared"):
         entries = _lines(os.path.join(ROOT, "libc", "tests", "c", f"pts.{name}.list"))
         assert entries and len(set(entries)) == len(entries), f"pts.{name}.list is empty or names a directory twice"
         for l in _lines(os.path.join(ROOT, "libc", "tests", "c", f"pts.{name}.skipped")):
             assert len(l.split(None, 1)) == 2, f"a skipped case without its reason: {l}"
             assert not re.search(r"\b(later|deferred|not yet|todo)\b", l, re.I), f"a reason that is \"later\": {l}"
-            assert l.split()[0].split("/")[0] in entries, f"a skipped case of a directory that is not listed: {l}"
+            assert l.split()[0].split("/")[0] in {e.lstrip("?") for e in entries}, f"a skipped case of a directory that is not listed: {l}"
+    # T334: a case whose verdict alone is compared (`pts.c`, `verdict_only`) is a case that runs
+    with open(RUNNER) as f:
+        names = re.findall(r'"([a-z_0-9]+/[0-9-]+)"', f.read().split("static int verdict_only", 1)[1].split("\n}", 1)[0])
+    skip = {l.split()[0] for l in _lines(PSHARED_SKIPPED)}
+    assert names and not set(names) & skip, f"a case is both skipped and run by its verdict: {set(names) & skip}"
     assert pshared_c_expected_shape(), "pshared.expected is not a transcript"
 
 

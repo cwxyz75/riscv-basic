@@ -1178,7 +1178,8 @@ pub unsafe extern "C" fn pthread_mutex_consistent(m: *mut Mutex_) -> c_int {
 
 /// A condition variable (`pthread_cond_t`, 16 bytes). A waiter sleeps on `seq`; a signal changes it and wakes one; a broadcast changes it, wakes one and **requeues the rest onto the
 /// mutex's word** (`futex_requeue`), so that they do not all wake to fight for the lock the broadcaster still holds. `state`: bit 0 process-shared, bit 1 the mutex word below may
-/// be requeued onto, the waiters counted from bit 8 (a signal or a broadcast with no waiter makes no call). `mutex`: the address of the lock word of the mutex the waiters hold
+/// be requeued onto, bit 2 a destroy waits, bit 3 the clock of
+/// timed waits is the monotonic one, the waiters counted from bit 8 (a signal or a broadcast with no waiter makes no call). `mutex`: the address of the lock word of the mutex the waiters hold
 /// (for a shared condition variable the distance from the condition variable, valid in any process that maps both in one region).
 #[repr(C)]
 pub struct Cond {
@@ -1190,14 +1191,26 @@ pub struct Cond {
 const C_SHARED: u32 = 1;
 const C_REQUEUE: u32 = 2;
 const C_DESTROY: u32 = 4;
+/// The condition variable's timed waits are against `CLOCK_MONOTONIC` (`pthread_condattr_setclock`).
+const C_MONOTONIC: u32 = 8;
 const C_WAITER: u32 = 0x100;
+
+/// `pthread_condattr_t`: bit 0 process-shared, bit 1 the monotonic clock.
+const A_SHARED: c_int = 1;
+const A_MONOTONIC: c_int = 2;
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_cond_init(c: *mut Cond, attr: *const c_int) -> c_int {
     (*c).seq.store(0, Ordering::Relaxed);
-    let shared = !attr.is_null() && *attr & 1 != 0;
-    (*c).state
-        .store(if shared { C_SHARED } else { 0 }, Ordering::Relaxed);
+    let attr = if attr.is_null() { 0 } else { *attr };
+    let mut state = 0;
+    if attr & A_SHARED != 0 {
+        state |= C_SHARED;
+    }
+    if attr & A_MONOTONIC != 0 {
+        state |= C_MONOTONIC;
+    }
+    (*c).state.store(state, Ordering::Relaxed);
     (*c).mutex.store(0, Ordering::Relaxed);
     0
 }
@@ -1229,7 +1242,7 @@ pub extern "C" fn pthread_condattr_destroy(_a: *mut c_int) -> c_int {
 pub unsafe extern "C" fn pthread_condattr_setpshared(a: *mut c_int, shared: c_int) -> c_int {
     match shared {
         0 | 1 => {
-            *a = (*a & !1) | shared;
+            *a = (*a & !A_SHARED) | shared;
             0
         }
         _ => EINVAL,
@@ -1237,7 +1250,30 @@ pub unsafe extern "C" fn pthread_condattr_setpshared(a: *mut c_int, shared: c_in
 }
 #[no_mangle]
 pub unsafe extern "C" fn pthread_condattr_getpshared(a: *const c_int, shared: *mut c_int) -> c_int {
-    *shared = *a & 1;
+    *shared = *a & A_SHARED;
+    0
+}
+
+const CLOCK_REALTIME: c_int = 0;
+const CLOCK_MONOTONIC: c_int = 1;
+
+/// The clock of the timed waits: `CLOCK_REALTIME` (the default) or `CLOCK_MONOTONIC`; any other is EINVAL, as on Linux (a CPU-time clock too).
+#[no_mangle]
+pub unsafe extern "C" fn pthread_condattr_setclock(a: *mut c_int, clock: c_int) -> c_int {
+    match clock {
+        CLOCK_REALTIME => *a &= !A_MONOTONIC,
+        CLOCK_MONOTONIC => *a |= A_MONOTONIC,
+        _ => return EINVAL,
+    }
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn pthread_condattr_getclock(a: *const c_int, clock: *mut c_int) -> c_int {
+    *clock = if *a & A_MONOTONIC != 0 {
+        CLOCK_MONOTONIC
+    } else {
+        CLOCK_REALTIME
+    };
     0
 }
 
@@ -1367,6 +1403,17 @@ fn deadline_of(ts: &Timespec) -> u64 {
     crate::wallclock::real_deadline(ts.tv_sec, ts.tv_nsec)
 }
 
+/// An absolute `CLOCK_MONOTONIC` time as a deadline of the library's waits: untagged milliseconds of the monotonic clock (rounded up; never the
+/// value that means no deadline, and never one with the wall-clock tag).
+fn monotonic_deadline_of(ts: &Timespec) -> u64 {
+    let ms = ts
+        .tv_sec
+        .saturating_mul(1000)
+        .saturating_add((ts.tv_nsec as i64 + 999_999) / 1_000_000)
+        .clamp(1, i64::MAX);
+    ms as u64
+}
+
 /// `deadline_of` for the C library's other modules (semaphores, barriers, read-write locks): the caller's `timespec` pointer.
 pub(crate) unsafe fn deadline_of_ptr(ts: *const Timespec) -> u64 {
     deadline_of(&*ts)
@@ -1379,7 +1426,16 @@ pub unsafe extern "C" fn pthread_cond_timedwait(
     abs: *const Timespec,
 ) -> c_int {
     let _point = crate::cancel::point();
-    cond_wait(c, m, deadline_of(&*abs))
+    let abs = &*abs;
+    if !(0..1_000_000_000).contains(&abs.tv_nsec) {
+        return EINVAL; // (as glibc: refused with the mutex still held)
+    }
+    let deadline = if (*c).state.load(Ordering::Relaxed) & C_MONOTONIC != 0 {
+        monotonic_deadline_of(abs)
+    } else {
+        deadline_of(abs)
+    };
+    cond_wait(c, m, deadline)
 }
 
 #[no_mangle]

@@ -76,6 +76,8 @@ int pthread_condattr_init(pthread_condattr_t *a);
 int pthread_condattr_destroy(pthread_condattr_t *a);
 int pthread_condattr_setpshared(pthread_condattr_t *a, int pshared);
 int pthread_condattr_getpshared(const pthread_condattr_t *a, int *pshared);
+int pthread_condattr_setclock(pthread_condattr_t *a, clockid_t clock);
+int pthread_condattr_getclock(const pthread_condattr_t *a, clockid_t *clock);
 int pthread_cond_init(pthread_cond_t *c, const pthread_condattr_t *a);
 int pthread_cond_destroy(pthread_cond_t *c);
 int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m);
