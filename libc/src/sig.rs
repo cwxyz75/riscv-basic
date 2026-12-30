@@ -377,6 +377,9 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
     } else {
         me.cancel.fetch_and(!crate::cancel::POINT, Ordering::SeqCst);
     }
+    // (what a left call made of a cancellation ends with it; the request stays for the next point)
+    me.cancel
+        .fetch_and(!crate::cancel::ACTING, Ordering::SeqCst);
     // (a jump out of a handler leaves its mask in force where the frame saved none, and a fault's handler that is jumped out of does not
     // return: the server is told what is so)
     let mask = me.mask.load(Ordering::Relaxed);
@@ -1184,6 +1187,8 @@ fn deliver_from(mut look: bool) -> Delivered {
                     }
                 });
                 me.calling.store(calling, Ordering::SeqCst);
+                // (what the handler's own calls left is not the interrupted function's)
+                me.cancel.fetch_and(!of_call, Ordering::SeqCst);
                 me.cancel.fetch_or(point, Ordering::SeqCst);
                 me.mask.store(mask, Ordering::SeqCst);
                 crate::sigsend::masks_changed(blocked);

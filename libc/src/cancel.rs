@@ -43,6 +43,11 @@ pub(crate) fn async_due(cancel: u32) -> bool {
 
 /// A wait of the library's: is it to end because the thread is to be cancelled? From then on the thread is acting.
 pub(crate) fn interrupts() -> bool {
+    // (a wait of a handler run over a call's frames ends for no cancellation, which could not act there: the call acts as the handler
+    // returns. Ended, a handler that retries would never sleep again)
+    if crate::sig::me().calling.load(Ordering::SeqCst) != 0 {
+        return false;
+    }
     let w = word();
     let c = w.load(Ordering::SeqCst);
     if c & DISABLED != 0 {
