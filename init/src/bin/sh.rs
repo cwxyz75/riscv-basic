@@ -164,11 +164,8 @@ struct Os {
     stops: BTreeMap<u32, u32>,
     /// The jobs something happened to since the last prompt (by number).
     job_news: Vec<u32>,
-    /// The statuses of background programs reaped for their notice, for a `wait` that asks later.
-    done: BTreeMap<u32, i32>,
-    /// The programs being started are a background pipeline's, and its job once one of them is running.
-    background: bool,
-    background_job: Option<u32>,
+    /// Programs of disowned jobs: reaped as they end, and nothing is said of them.
+    disowned: alloc::collections::BTreeSet<u32>,
     /// Programs may start programs (OD118): the default; each program's channel is below.
     spawn_grant: bool,
     /// The spawn channel of each running program, by pid, and the programs started by programs (the handle of each, by pid, indexed by the chain's root).
@@ -907,6 +904,10 @@ impl Os {
 
     /// Something happened to program `pid`: the job it is in may have stopped, gone on or ended.
     fn job_changed(&mut self, pid: u32) {
+        if self.disowned.contains(&pid) {
+            self.reap_disowned(pid);
+            return;
+        }
         let Some(at) = self.job_table.iter().position(|e| e.pids.contains(&pid)) else {
             return;
         };
@@ -916,6 +917,17 @@ impl Os {
         e.running = !stopped;
         e.told &= stopped;
         self.job_news.push(e.id);
+    }
+
+    /// A program of a disowned job that has ended is reaped; one still running is left.
+    fn reap_disowned(&mut self, pid: u32) {
+        if self.ended(pid).is_some() {
+            self.disowned.remove(&pid);
+            self.stops.remove(&pid);
+            if let Some(h) = self.procs.remove(&pid) {
+                self.reap(pid, h);
+            }
+        }
     }
 
     /// Whether none of `pids` runs and some of them is stopped.
@@ -930,45 +942,6 @@ impl Os {
             }
         }
         any
-    }
-
-    /// The status of a program the shell no longer holds (a background one reaped for its notice; -1: not one).
-    fn gone_status(&mut self, pid: u32) -> i32 {
-        self.done.remove(&pid).unwrap_or(-1)
-    }
-
-    /// Program `pid` of a background pipeline has started: it is a job of the table's (the first of the pipeline makes it).
-    fn join_background(&mut self, pid: u32) {
-        if !self.background || !self.job_control() {
-            return;
-        }
-        let running = self
-            .background_job
-            .and_then(|id| self.job_table.iter_mut().find(|e| e.id == id));
-        if let Some(e) = running {
-            e.pids.push(pid);
-            return;
-        }
-        let id = self.next_job;
-        self.next_job += 1;
-        self.background_job = Some(id);
-        self.job_table.push(JobEntry {
-            id,
-            pids: alloc::vec![pid],
-            pgrp: self.stage_group,
-            running: true,
-            mode: None,
-            told: false,
-        });
-    }
-
-    /// Program `pid` has been waited for: it leaves its job, and an empty job goes.
-    fn leave_job(&mut self, pid: u32) {
-        self.stops.remove(&pid);
-        for e in &mut self.job_table {
-            e.pids.retain(|&p| p != pid);
-        }
-        self.job_table.retain(|e| !e.pids.is_empty());
     }
 
     /// Say what has happened to jobs behind: one that ended (and reap it) or stopped, once each. Only the jobs with news are looked at.
@@ -1004,7 +977,6 @@ impl Os {
             self.stops.remove(&p);
             if let Some(h) = self.procs.remove(&p) {
                 status = self.reap(p, h);
-                self.done.insert(p, status);
             }
         }
         status
@@ -3083,7 +3055,6 @@ impl Host for Os {
         for (_, p) in self.pumps_out.range_mut(first_pump..) {
             p.owner = id;
         }
-        self.join_background(id);
         self.attach_broker(id, id);
         if let Some(n) = tmp {
             self.tmp_of.insert(id, n);
@@ -3094,7 +3065,7 @@ impl Host for Os {
     fn wait(&mut self, pid: Pid) -> i32 {
         // (the pid stays in `procs` until the program is reaped: a program of its chain may still ask the shell to end it)
         if !self.procs.contains_key(&pid.0) {
-            return self.gone_status(pid.0);
+            return -1;
         }
         let h = loop {
             self.serve();
@@ -3116,7 +3087,7 @@ impl Host for Os {
         };
         self.service_pumps();
         self.procs.remove(&pid.0);
-        self.leave_job(pid.0);
+        self.stops.remove(&pid.0);
         let code = self.reap(pid.0, h);
         self.drain_pumps(pid.0);
         code
@@ -3125,13 +3096,10 @@ impl Host for Os {
     fn try_wait(&mut self, pid: Pid) -> Option<i32> {
         self.serve();
         self.poll_ctl();
-        if !self.procs.contains_key(&pid.0) {
-            return self.done.remove(&pid.0);
-        }
         let h = self.ended(pid.0)?;
         self.service_pumps();
         self.procs.remove(&pid.0);
-        self.leave_job(pid.0);
+        self.stops.remove(&pid.0);
         Some(self.reap(pid.0, h))
     }
 
@@ -3139,7 +3107,7 @@ impl Host for Os {
         loop {
             for (i, p) in pids.iter().enumerate() {
                 if !self.procs.contains_key(&p.0) {
-                    return Some((i, self.gone_status(p.0)));
+                    return Some((i, -1));
                 }
                 if let Some(st) = self.try_wait(*p) {
                     self.drain_pumps(p.0);
@@ -3163,7 +3131,7 @@ impl Host for Os {
 
     fn wait_timeout(&mut self, pid: Pid, ms: u64) -> WaitOutcome {
         if !self.procs.contains_key(&pid.0) {
-            return WaitOutcome::Done(self.gone_status(pid.0));
+            return WaitOutcome::Done(-1);
         }
         // (the user's own time; `u64::MAX` is no limit)
         let deadline = sys::clock_get().saturating_add(ms);
@@ -3174,12 +3142,12 @@ impl Host for Os {
                 return WaitOutcome::Interrupted;
             }
             if !self.procs.contains_key(&pid.0) {
-                return WaitOutcome::Done(self.gone_status(pid.0));
+                return WaitOutcome::Done(-1);
             }
             if let Some(h) = self.ended(pid.0) {
                 self.service_pumps();
                 self.procs.remove(&pid.0);
-                self.leave_job(pid.0);
+                self.stops.remove(&pid.0);
                 let code = self.reap(pid.0, h);
                 self.drain_pumps(pid.0);
                 return WaitOutcome::Done(code);
@@ -3203,7 +3171,7 @@ impl Host for Os {
         }
     }
 
-    fn job_disown(&mut self, id: Option<u32>) -> Result<Vec<Pid>, String> {
+    fn job_disown(&mut self, id: Option<u32>) -> Result<(), String> {
         let at = match id {
             Some(i) => self.job_table.iter().position(|e| e.id == i),
             None => self.job_table.len().checked_sub(1),
@@ -3214,13 +3182,12 @@ impl Host for Os {
                 None => String::from("no jobs"),
             });
         };
-        Ok(self
-            .job_table
-            .remove(at)
-            .pids
-            .into_iter()
-            .map(Pid)
-            .collect())
+        let pids = self.job_table.remove(at).pids;
+        for &p in &pids {
+            self.disowned.insert(p);
+            self.reap_disowned(p);
+        }
+        Ok(())
     }
 
     fn pipe(&mut self) -> Result<(Stream, Stream), HostError> {
@@ -3576,7 +3543,6 @@ impl Host for Os {
     }
 
     fn pipeline(&mut self, foreground: bool) {
-        (self.background, self.background_job) = (!foreground, None);
         if self.job_control() {
             self.settle_terminal();
             self.stage_fg = foreground;
@@ -4052,9 +4018,7 @@ pub fn app_main() -> i32 {
         news: 0,
         stops: BTreeMap::new(),
         job_news: Vec::new(),
-        done: BTreeMap::new(),
-        background: false,
-        background_job: None,
+        disowned: alloc::collections::BTreeSet::new(),
         spawn_grant: true,
         chains: shell_core::chains::Chains::new(),
         pending_broker: None,

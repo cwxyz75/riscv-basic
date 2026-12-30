@@ -164,9 +164,8 @@ pub trait Host {
     /// The shell is about to prompt: say what has happened to jobs behind since it last did (a job that ended is said once and
     /// forgotten).
     fn notices(&mut self) {}
-    /// Forget job `id` (the newest if `None`): it is no longer listed or told of. Its programs are answered, for the caller to
-    /// leave running when the shell ends.
-    fn job_disown(&mut self, _id: Option<u32>) -> Result<Vec<Pid>, String> {
+    /// Forget job `id` (the newest if `None`): it is no longer listed or told of; its programs run on.
+    fn job_disown(&mut self, _id: Option<u32>) -> Result<(), String> {
         Err(String::from("no job control here"))
     }
     /// Let job `id` (the newest if `None`) go on. For the foreground the host takes the terminal back for it and returns its
