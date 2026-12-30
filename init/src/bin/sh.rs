@@ -555,6 +555,10 @@ impl Os {
         if self.interactive && self.raw {
             self.control(Control::SetMode(ctl::mode::COOKED), &[]);
             self.raw = false;
+            // (a Ctrl-C from while the terminal was raw was not echoed: it is heard as the shell's, which says `^C`. One from
+            // here on is echoed by the console server)
+            let news = self.owner_news();
+            self.hear(news);
         }
     }
 
