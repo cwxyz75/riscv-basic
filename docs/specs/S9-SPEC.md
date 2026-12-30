@@ -1796,3 +1796,9 @@ It adds to sections 8.1 to 8.4 what SC3 built, so that `shutdown(SHUT_RD)` of a 
    carrying data or a FIN is acknowledged without a limit."
 2. In the limits table, the row "RSTs sent; challenge ACKs sent | 100 per second each, in all" reads two rows: "RSTs to no
    connection | 100 per second in all" and "limited replies of one connection | 10 per second".
+
+## Amendment 2026-12-29 (second): the memory table's row of fixed tables names no challenge-ACK limiter (OD475, OD478, Q-S9MEM) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-29** ("Yes, append it", answering the text below). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+In the memory table, the row "TIME-WAIT records, the loopback queue, challenge-ACK and RST limiters" reads "TIME-WAIT records, the loopback queue and the RST limiter"; a connection's own reply limiter is part of its record.
