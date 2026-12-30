@@ -758,3 +758,9 @@ It changes the descriptor bundle's record of an AF_UNIX socket (S9-SPEC 9.4, as 
 **This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("You may change the specs as you've described", on the one-queue plan whose amendment text is in `docs/records/onequeue-plan-2026-12-26.md`). The approval covers this amendment and no other. An agent may not amend a spec without it.
 
 It changes the amendment of 2026-12-20 (second) and that of 2026-12-26 (second). The record of a connected AF_UNIX stream (role 3) carries **one** handle, its socket, where it carried two. The record's handle `R`, when bit 7 is set, is still the last. `fdbundle`'s `VERSION` is raised.
+
+## Amendment 2026-12-30: the rights of `ClockStep` (OD487) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-30** ("Yes", on the text below). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+**The clock roles (item 4 of the amendment of 2026-12-20 (fifth)).** `ClockStep` is given with WAIT, DUPLICATE and TRANSFER, not WAIT only: TRANSFER because the event arrives in the startup message, and DUPLICATE so that `fork` copies it. No program can raise it.
