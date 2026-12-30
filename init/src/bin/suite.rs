@@ -8124,7 +8124,7 @@ fn reply_and_wait_of_a_killed_server_stops_waiting() -> Outcome {
 /// onto its caller's, L24), and the reply's wake puts the client back on its own hart only when no hart runs less urgent work (SCHED-SMP-SPEC 4.4: rule
 /// 3 needs the client above the server, which runs at the client's priority, DC1; rule 4 sends it to an idle hart, and the pair moves from hart to hart,
 /// meeting the other pair's run queues on the way). So the harts beyond the two pairs' run a spinner each, at the pairs' priority: no hart is idle, the
-/// reply's wake queues the client on its last hart (rule 5) and each pair stays on one hart (once settled: for tens of milliseconds after the second pair starts a pair may be split, so the windows go on until one is quiet, T381). On one hart there is nothing beside the pair to share with:
+/// reply's wake queues the client on its last hart (rule 5) and each pair stays on one hart (this thread's hart stays busy between windows too: see the probe, T381). On one hart there is nothing beside the pair to share with:
 /// the test is skipped, with a line.
 fn pairs_on_different_harts_share_no_lock() -> Outcome {
     static STOP: AtomicU32 = AtomicU32::new(0);
@@ -8206,12 +8206,18 @@ fn two_pairs_share_no_lock() -> Outcome {
                 Some(S::Ok),
                 "probe the client"
             );
-            ensure!(
-                sys::object_wait(mc, sig::READABLE, deadline).status == 0,
-                "the client answers a probe"
-            );
+            // (by reads that do not wait, T381: a wait would leave this hart idle, and a wake places a thread on an idle hart when its own runs work as urgent
+            // (SCHED-SMP-SPEC 4.4 rule 4), so the other pair's client would often come here, and the answer would then wake this thread on the hart that pair
+            // had left: the next window's first call would find this pair split and take the run queue of the other pair's hart, window after window)
             let mut n = [0u8; 8];
-            let r = sys::channel_read(mc, n.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+            let r = loop {
+                let r = sys::channel_read(mc, n.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+                if st(r) != Some(S::ShouldWait) {
+                    break r;
+                }
+                ensure!(sys::clock_get() < deadline, "the client answers a probe");
+                core::hint::spin_loop();
+            };
             ensure_eq!((r.status, r.a1), (0, 8), "the client's count");
             Ok(u64::from_le_bytes(n))
         };
@@ -8232,13 +8238,9 @@ fn two_pairs_share_no_lock() -> Outcome {
         let mut least_contended: Option<[u64; LockTakes::CLASSES]> = None;
         let mut counted = 0u32;
         let mut quiet_at = None;
-        // (T381: the pairs do not start on harts of their own: for a while after the second pair is up, one of them is split across two harts or shares a hart with
-        // the other, and each call of a split pair takes the run queue of the other hart, which the other pair's own take finds held. How long that lasts is a matter of
-        // the scheduler's time (ticks, slices), not of calls: 0 to 5 windows of eight calls, about 25 ms each, on a host loaded four times over (the same on `main`),
-        // and eight did not reach its end on the epic gate's runners twice. So the windows go on until one is quiet, within the budget: the least over more windows
-        // is the same claim, and a pair that always shares a lock is still never quiet)
-        for attempt in 0..128 {
-            if counted >= 64 || sys::clock_get() >= until {
+        // (eight counted windows: the least over them. One may be contended: the first, the pairs still finding their harts, or now and then a later one)
+        for attempt in 0..64 {
+            if counted >= 8 || sys::clock_get() >= until {
                 break;
             }
             let c0 = probe(sys::clock_get() + 5000)?;
@@ -8277,7 +8279,7 @@ fn two_pairs_share_no_lock() -> Outcome {
         ensure!(
             counted > 0,
             "no window had the second pair in it ({}; it made fewer than {PROGRESS} calls within eight calls of the first)",
-            if sys::clock_get() >= until { "out of time" } else { "128 tries" }
+            if sys::clock_get() >= until { "out of time" } else { "64 tries" }
         );
         Ok(least_contended)
     })();
