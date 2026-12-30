@@ -266,13 +266,57 @@ pub fn stop_myself(ch: u64, sig: u32) -> Result<(), i32> {
     plain(ch, &req, &[]).map(|_| ())
 }
 
-/// Signals to the caller are its child `child`'s from now on (the wait of an `exec`).
-pub fn forward(ch: u64, child: u32) -> Result<(), i32> {
-    let req = Request {
-        a: child,
-        ..Request::new(op::FORWARD)
+// ---- exec (SGN9) ----
+
+/// `EXEC_PREPARE`: the new program's connection, to be its `Role::ProcessExec`. The server keeps this process's signals until
+/// [`exec_commit`] or [`exec_abort`]. The handle is the caller's: closing it unused ends the `exec` too.
+pub fn exec_prepare(ch: u64) -> Result<u64, i32> {
+    connection(ch, &Request::new(op::EXEC_PREPARE))
+}
+
+/// `EXEC_COMMIT`: `proc` (given away, with the rights [`bind`] asks for) takes this process's place under its PID, with `strings` for
+/// `/proc` (their VMO given away too). `blocked` is the mask it starts with and `pending` the signals taken and not delivered. After
+/// `Ok` this process has no PID and no connection: it ends.
+pub fn exec_commit(
+    ch: u64,
+    proc: u64,
+    blocked: u64,
+    pending: u64,
+    strings: Option<Strings>,
+) -> Result<(), i32> {
+    let mut req = Request {
+        x: [blocked, pending, 0],
+        ..Request::new(op::EXEC_COMMIT)
     };
-    plain(ch, &req, &[]).map(|_| ())
+    let mut send = [proc, 0];
+    let mut n = 1;
+    if let Some(s) = strings {
+        req.flags = pid::exec::STRINGS;
+        req.a = s.argc;
+        req.b = s.envc;
+        req.x[2] = s.len;
+        send[1] = s.vmo;
+        n = 2;
+    }
+    plain(ch, &req, &send[..n]).map(|_| ())
+}
+
+/// The `exec` is given up: what was kept is this process's again.
+pub fn exec_abort(ch: u64) -> Result<(), i32> {
+    plain(ch, &Request::new(op::EXEC_ABORT), &[]).map(|_| ())
+}
+
+/// The PID that is replacing itself, asked by whoever holds the new program's connection `conn` (from [`exec_prepare`]).
+pub fn exec_who(ch: u64, conn: u64) -> Result<u32, i32> {
+    let ids = sys::koids(conn);
+    if ids.status != 0 {
+        return Err(ids.status);
+    }
+    let req = Request {
+        x: [ids.a2 as u64, 0, 0],
+        ..Request::new(op::EXEC_WHO)
+    };
+    plain(ch, &req, &[]).map(|r| r.a)
 }
 
 pub fn setpgid(ch: u64, pid_of: u32, pgid: u32) -> Result<(), i32> {
@@ -300,15 +344,20 @@ pub fn getpg(ch: u64, pid_of: u32) -> Result<(u32, u32), i32> {
 
 /// A process handle (INSPECT, WAIT) on a process in view.
 pub fn pidfd(ch: u64, pid_of: u32) -> Result<u64, i32> {
+    pidfd_named(ch, pid_of).map(|(h, _)| h)
+}
+
+/// [`pidfd`] with the PID's koid: the first process's, which names the PID whatever `exec`s it makes ([`signal_koid`]).
+pub fn pidfd_named(ch: u64, pid_of: u32) -> Result<(u64, u64), i32> {
     let req = Request {
         a: pid_of,
         ..Request::new(op::PIDFD)
     };
     let mut rep = [0u8; pid::REPLY_BYTES];
     let mut got = [0u64; 1];
-    let (_, n, _) = call(ch, &req, &[], &mut got, &mut rep)?;
+    let (r, n, _) = call(ch, &req, &[], &mut got, &mut rep)?;
     if n == 1 {
-        Ok(got[0])
+        Ok((got[0], u64::from(r.x[0]) | u64::from(r.x[1]) << 32))
     } else {
         Err(Status::InvalidArgs.code())
     }

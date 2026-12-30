@@ -23062,15 +23062,15 @@ fn a_program_out_of_scope_cannot_be_signalled() -> Outcome {
         let t = rt::pid::ticket(a.conn, at).map_err(|e| pid_err(e, line!()))?;
         ensure_eq!(rt::pid::who(pids.conn, t, end), want, "who a ticket names");
     }
-    // A process that handed its signals on is still ended by what none can catch.
-    let parent = pids.child(a.conn, 0, None)?;
-    let decoy = pids.child(parent.conn, 0, None)?;
-    rt::pid::forward(parent.conn, decoy.pid).map_err(|e| pid_err(e, line!()))?;
-    pid_signal(a.conn, parent.pid, 9).map_err(|e| pid_err(e, line!()))?;
+    // A process with an `exec` prepared, whose signals are kept, is still ended by what none can catch.
+    let held = pids.child(a.conn, 0, None)?;
+    let fresh = rt::pid::exec_prepare(held.conn).map_err(|e| pid_err(e, line!()))?;
+    pid_signal(a.conn, held.pid, 9).map_err(|e| pid_err(e, line!()))?;
     ensure!(
-        pid_ended_with(&parent, -1)? && pid_ended_with(&decoy, -1)?,
-        "made immune by handing its signals on"
+        pid_ended_with(&held, -1)?,
+        "made immune by preparing an exec"
     );
+    sys::handle_close(fresh);
     Ok(())
 }
 
@@ -23089,6 +23089,159 @@ fn two_threads_in_waitpid_get_one_child_each() -> Outcome {
         "two threads in waitpid get one child each: 1\nthen ECHILD: 1\n",
         0,
     )
+}
+
+/// SGN9: `exec.c`'s transcript, held to the host's own run by `posix_tests.py`: the suite runs one case of it at a time.
+fn exec_case(case: &str) -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/exec.expected");
+    let mut want = Vec::new();
+    for line in WANT.lines().filter(|l| l.split(':').next() == Some(case)) {
+        want.extend_from_slice(line.as_bytes());
+        want.push(b'\n');
+    }
+    ensure!(!want.is_empty(), "exec.expected has no line of the case");
+    exec_run(case, &want)
+}
+
+fn exec_run(case: &str, want: &[u8]) -> Outcome {
+    let args: [&[u8]; 3] = [b"ctest", b"exec", case.as_bytes()];
+    let (code, got) = ctest_case_out(&args, u64::MAX, None, true, true)?;
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    if got != want {
+        return Err(detail(&format!(
+            "exit {code}; printed {:?}",
+            String::from_utf8_lossy(&got[..got.len().min(400)])
+        )));
+    }
+    ensure_eq!(code, 0, "the program's exit code");
+    Ok(())
+}
+
+fn exec_keeps_the_pid_the_parent_and_the_group() -> Outcome {
+    exec_case("keeps")
+}
+
+fn a_failed_exec_changes_nothing() -> Outcome {
+    exec_case("failed")
+}
+
+fn a_vfork_child_that_execs_leaves_its_parent_running() -> Outcome {
+    exec_case("vfork")
+}
+
+fn a_signal_sent_during_exec_reaches_the_new_program() -> Outcome {
+    exec_case("signal")
+}
+
+fn fcntl_locks_survive_exec() -> Outcome {
+    exec_case("locks")
+}
+
+fn a_chain_of_100_execs_holds_one_process() -> Outcome {
+    exec_case("chain")
+}
+
+fn a_c_program_execs_a_rust_one() -> Outcome {
+    exec_run(
+        "rust",
+        b"args=hello from-c\nrust: a Rust program takes the C program's place: 1\n",
+    )
+}
+
+/// The next thing the server pushed on `conn` within five seconds; `None` if it pushed nothing.
+fn pid_next_push(conn: u64) -> Option<rt::pid::Push> {
+    let w = sys::object_wait(conn, signals::READABLE, sys::clock_get() + 5000);
+    (w.status == 0).then(|| rt::pid::pushed(conn)).flatten()
+}
+
+/// SGN9: from `EXEC_PREPARE` the server keeps a PID's signals and pushes none; the commit gives them to the new program's connection, once. The
+/// old process's end is then not the PID's.
+fn a_signal_between_prepare_and_commit_is_delivered_once() -> Outcome {
+    use proto::pid::disposition as d;
+    let usr1 = 1u64 << 9;
+    let pids = PidRig::start()?;
+    let sender = pids.child(pids.conn, 0, None)?;
+    let old = pids.child(sender.conn, 0, None)?;
+    rt::pid::sets(old.conn, usr1, 0, 0).map_err(|e| pid_err(e, line!()))?;
+    let fresh = rt::pid::exec_prepare(old.conn).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(pid_signal(sender.conn, old.pid, 10), Ok(d::KEPT), "kept");
+    ensure!(
+        rt::pid::pushed(old.conn).is_none(),
+        "the old connection was told after PREPARE"
+    );
+    let new = never_started()?;
+    let kept = ok(
+        sys::handle_duplicate(new, rt::abi::rights::Rights::SAME.0),
+        "duplicate",
+    )?
+    .a1 as u64;
+    // (the new program starts with it blocked, as an `exec` keeps the mask: its action would otherwise end it)
+    rt::pid::exec_commit(old.conn, new, usr1, 0, None).map_err(|e| pid_err(e, line!()))?;
+    ensure!(
+        matches!(pid_next_push(fresh), Some(rt::pid::Push::Signal(10))),
+        "the new program's connection has the signal"
+    );
+    ensure!(rt::pid::pushed(fresh).is_none(), "and has it once");
+    sys::process_kill(old.process, 0);
+    ensure_eq!(
+        pid_signal(sender.conn, old.pid, 0),
+        Ok(d::EXISTS),
+        "the PID is the new process's"
+    );
+    sys::process_kill(kept, 0);
+    for h in [kept, fresh, old.conn, old.process] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// SGN9: a caller that dies before the commit takes the program it started with it: its `HELLO`, held until then, fails.
+fn a_caller_killed_before_the_commit_leaves_no_process() -> Outcome {
+    let pids = PidRig::start()?;
+    let sender = pids.child(pids.conn, 0, None)?;
+    let old = pids.child(sender.conn, 0, None)?;
+    let fresh = rt::pid::exec_prepare(old.conn).map_err(|e| pid_err(e, line!()))?;
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let (_in_mine, in_theirs) = socket()?;
+    let (_out_mine, out_theirs) = socket()?;
+    let startup = startup_of_vecs(
+        vec![b"hello".to_vec()],
+        vec![],
+        vec![],
+        vec![(Role::Stdin, 0), (Role::Stdout, 1), (Role::ProcessExec, 2)],
+    );
+    let bytes = startup.encode_inline().map_err(|_| msg_at(line!()))?;
+    let root = root_job()?;
+    let p = image
+        .spawn_in(&bytes, &[in_theirs, out_theirs, fresh], root)
+        .map_err(|_| detail("spawn hello"))?;
+    sys::handle_close(root);
+    nap(20)?;
+    ensure_eq!(
+        sys::object_signals(p).a1 as u32 & signals::TERMINATED,
+        0,
+        "the program waits for the commit"
+    );
+    sys::process_kill(old.process, 0);
+    sys::handle_close(old.conn);
+    wait_ended(p, 5000)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        i64::from(rt::startup::EXIT_NO_STARTUP),
+        "the program ended for want of the commit"
+    );
+    sys::handle_close(p);
+    sys::handle_close(old.process);
+    Ok(())
 }
 
 /// SGN6: the scope a starter made is nested in its own: it sees and signals into it.
@@ -68456,19 +68609,26 @@ fn serve_spawns(
 ) -> Result<u32, Detail> {
     let mut buf = vec![0u8; proto::spawn::MAX_BYTES];
     let mut served = 0;
+    // (SGN9: a program that took another's place has a spawn channel of its own, served beside the first)
+    let first = ch;
+    let mut channels = vec![ch];
     loop {
-        let w = sys::object_wait(
-            ch,
-            signals::READABLE | signals::PEER_CLOSED,
-            sys::clock_get() + 120_000_000_000,
-        );
-        ensure_eq!(w.status, 0, "a spawn request or the end of the program");
+        if channels.is_empty() {
+            return Ok(served);
+        }
+        let ch = ready_channel(&channels)?;
         let mut hs = [0u64; proto::spawn::MAX_HANDLES];
         let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), hs.len());
         match r.status() {
             Some(S::Ok) => {}
             Some(S::ShouldWait) => continue,
-            Some(S::PeerClosed) => return Ok(served),
+            Some(S::PeerClosed) => {
+                channels.retain(|&c| c != ch);
+                if ch != first {
+                    sys::handle_close(ch);
+                }
+                continue;
+            }
             s => {
                 let mut d = Detail::new();
                 let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn channel: {s:?}"));
@@ -68511,6 +68671,33 @@ fn serve_spawns(
             next += 1;
         }
         let mut give: Vec<u64> = hs[..nhs].to_vec();
+        // (SGN9: an `exec`: the program is started on the connection that came with the request, with a spawn channel of its own, and is not
+        // bound: the caller commits it)
+        if req.exec {
+            // (nothing is left of the programs before it: the first, one that forked, the new one and one that is just ending)
+            let (processes, _) = job_use(j, R::Processes)?;
+            ensure!(processes <= 4, "processes left behind by exec");
+        }
+        if req.prog == b"nosuch" {
+            for h in give {
+                sys::handle_close(h);
+            }
+            let status = proto::file::status::NOT_FOUND;
+            let m = proto::spawn::encode_reply(req.txid, status, 0).unwrap();
+            ensure_eq!(
+                rt::service::answer(ch, r.a3 as u64, &m, &[]).status,
+                0,
+                "the refusal"
+            );
+            continue;
+        }
+        if req.exec {
+            roles.push((Role::ProcessExec, next as u32));
+            let (mine, theirs) = channel()?;
+            channels.push(mine);
+            roles.push((Role::ServiceSpawn, give.len() as u32));
+            give.push(theirs);
+        }
         let mut token = None;
         if req.pid {
             token = Some(give.remove(next + 1));
@@ -68530,7 +68717,18 @@ fn serve_spawns(
         );
         // (strings over the inline limit go in a VMO charged to the child's job, as the shell does)
         let (bytes, give) = rt::startup::pack(&s, fv64(&give), j).map_err(|_| msg_at(line!()))?;
-        let p = image.spawn_in(&bytes, &give, j).map_err(|e| {
+        // (SGN9: `hello`, a Rust program, is what a C program starts in its own place)
+        let mut started = image;
+        if req.exec && req.prog == b"hello" {
+            let bi = boot_image_vmo()?;
+            let (offset, len) = image_entry(bi, b"bin/hello")?;
+            started = rt::spawn::ImageRef {
+                vmo: bi,
+                offset,
+                len,
+            };
+        }
+        let p = started.spawn_in(&bytes, &give, j).map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn {served}: {e:?}"));
             d
@@ -68547,6 +68745,7 @@ fn serve_spawns(
         };
         // (`exitsame` children all get one pid: two number spaces, a shell's and `fork`'s, can give the same)
         let pid = match req.args.clone().nth(2) {
+            _ if req.exec => 0,
             Some(a) if a == b"exitsame" => 77,
             _ => registered.unwrap_or(sys::koids(p).a1 as u32),
         };
@@ -68558,6 +68757,27 @@ fn serve_spawns(
         );
         served += 1;
     }
+}
+
+/// The first of `channels` with a request, or closed.
+fn ready_channel(channels: &[u64]) -> Result<u64, Detail> {
+    let mask = signals::READABLE | signals::PEER_CLOSED;
+    let deadline = sys::clock_get() + 120_000_000_000;
+    if let [one] = channels {
+        let w = sys::object_wait(*one, mask, deadline);
+        ensure_eq!(w.status, 0, "a spawn request or the end of the program");
+        return Ok(*one);
+    }
+    let p = port()?;
+    let waited = (|| {
+        for (i, &c) in channels.iter().enumerate() {
+            ok(sys::port_bind(p, c, mask, i as u64), "port_bind")?;
+        }
+        let w = ok(sys::port_wait(p, deadline), "a spawn request")?;
+        channels.get(w.a1).copied().ok_or_else(|| msg_at(line!()))
+    })();
+    sys::handle_close(p);
+    waited
 }
 
 /// LSC5 (OD280, OD377): `ctest children` (`libc/tests/c/children.c`): 200 `posix_spawn` children bound once to the C library's signal port,
@@ -70837,7 +71057,7 @@ fn ctest_case_bundle(
     }
     // (who is at the other end of a socket is the process server's to say: SGN7)
     let pids = match args.get(1) {
-        Some(&b"scm") => Some(PidRig::start()?),
+        Some(&b"scm") | Some(&b"exec") => Some(PidRig::start()?),
         _ => None,
     };
     let mut reservation = match &pids {
@@ -82549,6 +82769,42 @@ pub fn app_main() -> i32 {
         (
             "two_threads_in_waitpid_get_one_child_each",
             two_threads_in_waitpid_get_one_child_each,
+        ),
+        (
+            "exec_keeps_the_pid_the_parent_and_the_group",
+            exec_keeps_the_pid_the_parent_and_the_group,
+        ),
+        (
+            "a_failed_exec_changes_nothing",
+            a_failed_exec_changes_nothing,
+        ),
+        (
+            "a_vfork_child_that_execs_leaves_its_parent_running",
+            a_vfork_child_that_execs_leaves_its_parent_running,
+        ),
+        (
+            "a_signal_between_prepare_and_commit_is_delivered_once",
+            a_signal_between_prepare_and_commit_is_delivered_once,
+        ),
+        (
+            "a_c_program_execs_a_rust_one",
+            a_c_program_execs_a_rust_one,
+        ),
+        (
+            "fcntl_locks_survive_exec",
+            fcntl_locks_survive_exec,
+        ),
+        (
+            "a_caller_killed_before_the_commit_leaves_no_process",
+            a_caller_killed_before_the_commit_leaves_no_process,
+        ),
+        (
+            "a_signal_sent_during_exec_reaches_the_new_program",
+            a_signal_sent_during_exec_reaches_the_new_program,
+        ),
+        (
+            "a_chain_of_100_execs_holds_one_process",
+            a_chain_of_100_execs_holds_one_process,
         ),
         (
             "a_job_in_the_default_confined_namespace_is_in_the_shells_scope",

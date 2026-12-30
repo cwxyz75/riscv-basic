@@ -26,10 +26,22 @@
 //! | `SETSID` | a process | | | `a`: the session |
 //! | `GETPG` | a process | | `a`: PID (0: the caller) | `x`: group, session |
 //! | `ACK` | a process | | `x[0]`: the signals taken | none |
-//! | `PIDFD` | a process | | `a`: PID | handle: the process (INSPECT, WAIT) |
+//! | `PIDFD` | a process | | `a`: PID | handle: the process (INSPECT, WAIT, TRANSFER); `x[0]`, `x[1]`: the PID's koid, low and high (below) |
 //! | `TICKET` | a process | the server's end of a ticket | `x[0]`: the koid of the end the ticket is to arrive at | |
 //! | `WHO` | a process | the ticket | `x[0]`: the koid of the end it arrived at | `a`: the PID that asked for it, if it was for that end, it still lives and the caller's view holds it |
-//! | `FORWARD` | a process | | `a`: a child's PID: signals to the caller are the child's from now on | |
+//! | `EXEC_PREPARE` | a process | the server's end of the new program's connection | | |
+//! | `EXEC_COMMIT` | a process | the new process (with `BIND`'s rights), then its strings' VMO with [`exec::STRINGS`] | `flags`; `a`: argc, `b`: envc, `x[0]`: the new program's blocked set, `x[1]`: the signals the caller had taken and not delivered, `x[2]`: the strings' bytes | |
+//! | `EXEC_ABORT` | a process | | | |
+//! | `EXEC_WHO` | a process | | `x[0]`: the koid of the server's end of a connection `EXEC_PREPARE` gave | `a`: the PID that is replacing itself, if the caller's view holds it |
+//!
+//! **`exec`.** Between `EXEC_PREPARE` and the end of the exec the server keeps what is sent to the caller and writes nothing to a
+//! connection of it, but for what ends or stops the process. The new program's `HELLO` on the connection of `EXEC_PREPARE` is held until
+//! `EXEC_COMMIT`, and that connection serves nothing else before. `EXEC_COMMIT` puts the new process under the PID: the caller's
+//! connection is closed after the reply, caught signals are at their default, and the new program is answered. A caller that ends first,
+//! an `EXEC_ABORT`, or a commit that is refused and followed by one, closes the new connection: its `HELLO` fails and it ends.
+//!
+//! **The PID's koid** is the koid of the first process bound to it: it names the PID for as long as the entry lives, whatever `exec`s
+//! it makes (`SIGNAL` with [`signal::KOID`]).
 //!
 //! **What the server writes to a process's connection** unasked (the replies to its calls are never in the queue, so whatever is there to
 //! read is one of these): a [`Reply`] with `txid` 0 and `status` a [`push`] code. A signal stays pending until the process says `ACK`; if
@@ -73,7 +85,16 @@ pub mod op {
     pub const PIDFD: u16 = 17;
     pub const TICKET: u16 = 18;
     pub const WHO: u16 = 19;
-    pub const FORWARD: u16 = 20;
+    pub const EXEC_PREPARE: u16 = 20;
+    pub const EXEC_COMMIT: u16 = 21;
+    pub const EXEC_ABORT: u16 = 22;
+    pub const EXEC_WHO: u16 = 23;
+}
+
+/// The flags of `EXEC_COMMIT`.
+pub mod exec {
+    /// The request's second handle is the new program's strings.
+    pub const STRINGS: u16 = 1;
 }
 
 /// The flags of `SIGNAL`.

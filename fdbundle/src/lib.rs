@@ -220,6 +220,42 @@ pub enum Body<'a> {
     Alias { of: u32 },
     /// The working directory (1 handle: its connection) and its path from the root. No numbers.
     Cwd { path: &'a [u8] },
+    /// What an `exec` keeps of the process's own state (SGN9): the signal mask and the ignored signals (bit `n - 1` for signal `n`) and the
+    /// file-creation mask. No handles, no numbers.
+    Kept {
+        blocked: u64,
+        ignored: u64,
+        umask: u32,
+    },
+    /// An `fcntl` lock owner (STR13): the file it locks, what it may lock and whether the receiver releases it at once (a descriptor of the file
+    /// was close-on-exec). 1 handle: the owner's channel. No numbers.
+    LockOwner {
+        dev: u64,
+        ino: u64,
+        can: u32,
+        release: bool,
+    },
+    /// The event whose koid is the process's deadlock token (1 handle). No numbers.
+    LockToken,
+    /// A child that has not been waited for: its PID, group and process koid, where it is in its life ([`child`]) and the number that goes with
+    /// that (the stop signal, or the exit code). 1 handle (its process) unless it has ended. No numbers.
+    Child {
+        pid: u32,
+        pgrp: u32,
+        koid: u64,
+        state: u8,
+        value: i32,
+    },
+}
+
+/// The states of a [`Body::Child`].
+pub mod child {
+    pub const RUNNING: u8 = 0;
+    /// Stopped, and no `waitpid` has been told.
+    pub const STOPPED: u8 = 1;
+    pub const STOPPED_TOLD: u8 = 2;
+    pub const CONTINUED: u8 = 3;
+    pub const ENDED: u8 = 4;
 }
 
 const K_FILE: u16 = 1;
@@ -234,6 +270,10 @@ const K_CWD: u16 = 9;
 const K_PID: u16 = 10;
 const K_MEMFD: u16 = 11;
 const K_UNIX: u16 = 12;
+const K_KEPT: u16 = 14;
+const K_LOCK_OWNER: u16 = 15;
+const K_LOCK_TOKEN: u16 = 16;
+const K_CHILD: u16 = 17;
 
 /// The longest `struct sockaddr_un` a record carries (the family and 108 bytes of path).
 pub const MAX_UNIX_ADDR: usize = 110;
@@ -246,10 +286,12 @@ pub struct UnixOpts {
     pub rcvbuf: u32,
     pub sndbuf: u32,
     pub reuse: bool,
+    /// Not an option: the peer's PID as this description has resolved it (`SO_PEERCRED`; 0: not known).
+    pub peer_pid: u32,
 }
 
 /// The bytes the options take in a record.
-const UNIX_OPTS_BYTES: usize = 25;
+const UNIX_OPTS_BYTES: usize = 29;
 
 /// How many handles an AF_UNIX record of `role` holds (the shared flags' event not counted), or `None` for a role that does not exist, in a record of this build's header [`VERSION`]
 /// ([`unix_role_handles_at`]). The roles: 0 a socket that was only made, 1 bound, 2 listening
@@ -524,6 +566,7 @@ impl Writer {
                 put(&mut b, &opts.rcvbuf.to_le_bytes())?;
                 put(&mut b, &opts.sndbuf.to_le_bytes())?;
                 put(&mut b, &[u8::from(opts.reuse)])?;
+                put(&mut b, &opts.peer_pid.to_le_bytes())?;
                 put(&mut b, local)?;
                 put(&mut b, p)?;
                 K_UNIX
@@ -558,9 +601,13 @@ impl Writer {
                 K_SOCKET
             }
             Body::Epoll => K_EPOLL,
-            Body::EpollRegs { .. } | Body::Alias { .. } | Body::Cwd { .. } => {
-                return Err(Error::Invalid)
-            }
+            Body::EpollRegs { .. }
+            | Body::Alias { .. }
+            | Body::Cwd { .. }
+            | Body::Kept { .. }
+            | Body::LockOwner { .. }
+            | Body::LockToken
+            | Body::Child { .. } => return Err(Error::Invalid),
         };
         let first = numbers.len().min(MAX_NUMBERS);
         self.record(kind, flags, &numbers[..first], &b, handles)?;
@@ -592,6 +639,53 @@ impl Writer {
             return Err(Error::TooBig);
         }
         self.record(K_CWD, 0, &[], path, &[handle])
+    }
+
+    /// A record of no numbers about the process itself: [`Body::Kept`], [`Body::LockOwner`], [`Body::LockToken`] or [`Body::Child`], with
+    /// its `handles`.
+    pub fn process(&mut self, body: &Body<'_>, handles: &[u64]) -> Result<(), Error> {
+        let mut b = Vec::new();
+        let kind = match *body {
+            Body::Kept {
+                blocked,
+                ignored,
+                umask,
+            } => {
+                put(&mut b, &blocked.to_le_bytes())?;
+                put(&mut b, &ignored.to_le_bytes())?;
+                put(&mut b, &umask.to_le_bytes())?;
+                K_KEPT
+            }
+            Body::LockOwner {
+                dev,
+                ino,
+                can,
+                release,
+            } => {
+                put(&mut b, &dev.to_le_bytes())?;
+                put(&mut b, &ino.to_le_bytes())?;
+                put(&mut b, &can.to_le_bytes())?;
+                put(&mut b, &[u8::from(release)])?;
+                K_LOCK_OWNER
+            }
+            Body::LockToken => K_LOCK_TOKEN,
+            Body::Child {
+                pid,
+                pgrp,
+                koid,
+                state,
+                value,
+            } => {
+                put(&mut b, &pid.to_le_bytes())?;
+                put(&mut b, &pgrp.to_le_bytes())?;
+                put(&mut b, &koid.to_le_bytes())?;
+                put(&mut b, &[state])?;
+                put(&mut b, &value.to_le_bytes())?;
+                K_CHILD
+            }
+            _ => return Err(Error::Invalid),
+        };
+        self.record(kind, 0, &[], &b, handles)
     }
 
     /// The messages, in order.
@@ -803,6 +897,10 @@ impl Decoder {
             K_ALIAS => (handles.is_empty(), 0, true),
             K_EPOLL_REGS => (handles.is_empty(), 0, false),
             K_CWD => (handles.len() == 1, 0, false),
+            K_KEPT => (handles.is_empty(), 0, false),
+            K_LOCK_OWNER | K_LOCK_TOKEN => (handles.len() == 1, 0, false),
+            // (a child has its process handle exactly until it has ended: the state is checked against the count below)
+            K_CHILD => (handles.len() <= 1, 0, false),
             _ => return false,
         };
         if !nh_ok || flags & !flag_mask != 0 || (nnum == 0) == wants_numbers {
@@ -812,6 +910,11 @@ impl Decoder {
             Some(b) => b,
             None => return false,
         };
+        if let Body::Child { state, .. } = body {
+            if handles.len() != usize::from(state != child::ENDED) {
+                return false;
+            }
+        }
         if let Body::Socket(k) = &body {
             if handles.len() != k.kind.handles() {
                 return false;
@@ -914,7 +1017,7 @@ impl Decoder {
                     || ln > MAX_UNIX_ADDR
                     || pn > MAX_UNIX_ADDR
                     || b.len() != 5 + UNIX_OPTS_BYTES + ln + pn
-                    || b[5 + UNIX_OPTS_BYTES - 1] > 1
+                    || b[5 + 24] > 1
                 {
                     return None;
                 }
@@ -931,6 +1034,7 @@ impl Decoder {
                         rcvbuf: rd_u32(b, o + 16),
                         sndbuf: rd_u32(b, o + 20),
                         reuse: b[o + 24] == 1,
+                        peer_pid: rd_u32(b, o + 25),
                     },
                 }
             }
@@ -1009,6 +1113,45 @@ impl Decoder {
                     return None;
                 }
                 Body::Cwd { path: b }
+            }
+            K_KEPT => {
+                if b.len() != 20 {
+                    return None;
+                }
+                Body::Kept {
+                    blocked: rd_u64(b, 0),
+                    ignored: rd_u64(b, 8),
+                    umask: rd_u32(b, 16),
+                }
+            }
+            K_LOCK_OWNER => {
+                if b.len() != 21 || b[20] > 1 {
+                    return None;
+                }
+                Body::LockOwner {
+                    dev: rd_u64(b, 0),
+                    ino: rd_u64(b, 8),
+                    can: rd_u32(b, 16),
+                    release: b[20] == 1,
+                }
+            }
+            K_LOCK_TOKEN => {
+                if !b.is_empty() {
+                    return None;
+                }
+                Body::LockToken
+            }
+            K_CHILD => {
+                if b.len() != 21 || b[16] > child::ENDED {
+                    return None;
+                }
+                Body::Child {
+                    pid: rd_u32(b, 0),
+                    pgrp: rd_u32(b, 4),
+                    koid: rd_u64(b, 8),
+                    state: b[16],
+                    value: rd_u32(b, 17) as i32,
+                }
             }
             _ => return None,
         })

@@ -373,6 +373,16 @@ pub(crate) fn send(p: &mut Passing) -> Result<u64, c_int> {
             made.keep(h)?;
             w.cwd(&path, h).map_err(error)?;
         }
+        if let Some(k) = &p.keep {
+            let body = Body::Kept {
+                blocked: k.blocked,
+                ignored: k.ignored,
+                umask: k.umask,
+            };
+            w.process(&body, &[]).map_err(error)?;
+            fd::locks::pass(&k.release, &mut |h| made.dup(h, Rights::SAME.0), &mut w)?;
+            crate::spawn::pass_children(&mut |h| made.dup(h, Rights::SAME.0), &mut w)?;
+        }
         Ok(())
     })();
     if let Err(e) = built {
@@ -787,7 +797,11 @@ fn take(
                     nonblock,
                     e.flags & bf::UNIX_SHUT_RD != 0,
                     e.flags & bf::UNIX_SHUT_WR != 0,
-                    *opts,
+                    // (a peer named by another program over a socket is not taken: it says nothing this process can believe)
+                    fdbundle::UnixOpts {
+                        peer_pid: if sink.inherits() { opts.peer_pid } else { 0 },
+                        ..*opts
+                    },
                 )
                 .ok_or(())?,
             )
@@ -809,6 +823,52 @@ fn take(
             v.extend(regs.iter());
             later.try_reserve(1).map_err(|_| ())?;
             later.push(Later::Regs(*set, v));
+            return Ok(());
+        }
+        // (what an `exec` keeps of the process itself: never from another program over a socket)
+        Body::Kept {
+            blocked,
+            ignored,
+            umask,
+        } => {
+            if !sink.inherits() {
+                return Err(());
+            }
+            crate::sig::inherit(*blocked, *ignored);
+            fd::UMASK.store(*umask & 0o777, core::sync::atomic::Ordering::Relaxed);
+            return Ok(());
+        }
+        Body::LockOwner {
+            dev,
+            ino,
+            can,
+            release,
+        } => {
+            if !sink.inherits() {
+                return Err(());
+            }
+            fd::locks::inherit_owner(*dev, *ino, *can, *release, e.handles[0]);
+            return Ok(());
+        }
+        Body::LockToken => {
+            if !sink.inherits() {
+                return Err(());
+            }
+            fd::locks::inherit_token(e.handles[0]);
+            return Ok(());
+        }
+        Body::Child {
+            pid,
+            pgrp,
+            koid,
+            state,
+            value,
+        } => {
+            if !sink.inherits() {
+                return Err(());
+            }
+            let h = e.handles.first().copied().unwrap_or(0);
+            crate::spawn::inherit_child(*pid, *pgrp, *koid, h, *state, *value);
             return Ok(());
         }
         Body::Cwd { path } => {

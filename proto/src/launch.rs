@@ -9,6 +9,9 @@ pub const OP_SPAWN: u16 = 1;
 /// A `Spawn` whose element 1 is a **bind token** of the process server (SGN6): the launcher makes the program known to `pidd` with it before
 /// the program starts, and does not start a program it cannot bind. The startup message's handle indices count from element 2.
 pub const OP_SPAWN_BOUND: u16 = 2;
+/// A `Spawn` whose element 1 is a **job** (MANAGE and TRANSFER): the program is started in it and no job is made (SGN9: the new image of an
+/// `exec` starts in its caller's job). The handle comes back in the reply, moved: after the process on success, alone on a refusal.
+pub const OP_SPAWN_IN_JOB: u16 = 3;
 
 /// Handles a `Spawn` may carry: the image VMO plus at most the startup message's.
 pub const MAX_HANDLES: usize = abi::limits::MAX_MSG_HANDLES;
@@ -52,6 +55,8 @@ pub struct Spawn<'a> {
     pub startup: &'a [u8],
     /// Element 1 of the handles is a bind token ([`OP_SPAWN_BOUND`]).
     pub bound: bool,
+    /// Element 1 of the handles is a job ([`OP_SPAWN_IN_JOB`]); not with `bound`.
+    pub in_job: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +88,11 @@ impl Spawn<'_> {
         let mut e =
             Enc::new(out, HEADER + self.startup.len()).map_err(|_| LaunchError::NoMemory)?;
         e.u32(self.txid)
-            .u16(if self.bound { OP_SPAWN_BOUND } else { OP_SPAWN })
+            .u16(match (self.bound, self.in_job) {
+                (true, _) => OP_SPAWN_BOUND,
+                (_, true) => OP_SPAWN_IN_JOB,
+                _ => OP_SPAWN,
+            })
             .u16(self.processes)
             .u64(self.image_offset)
             .u64(self.image_len)
@@ -97,7 +106,10 @@ pub fn decode_spawn(b: &[u8]) -> Result<Spawn<'_>, LaunchError> {
     if b.len() < HEADER {
         return Err(LaunchError::TooShort);
     }
-    if !matches!(rd_u16(b, 4), Some(OP_SPAWN) | Some(OP_SPAWN_BOUND)) {
+    if !matches!(
+        rd_u16(b, 4),
+        Some(OP_SPAWN) | Some(OP_SPAWN_BOUND) | Some(OP_SPAWN_IN_JOB)
+    ) {
         return Err(LaunchError::BadOp);
     }
     let image_offset = rd_u64(b, 8).ok_or(LaunchError::TooShort)?;
@@ -120,6 +132,7 @@ pub fn decode_spawn(b: &[u8]) -> Result<Spawn<'_>, LaunchError> {
         processes: rd_u16(b, 6).ok_or(LaunchError::TooShort)?,
         startup: &b[HEADER..],
         bound: rd_u16(b, 4) == Some(OP_SPAWN_BOUND),
+        in_job: rd_u16(b, 4) == Some(OP_SPAWN_IN_JOB),
     })
 }
 

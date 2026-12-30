@@ -1,7 +1,7 @@
 //! SGN7: groups, sessions, stand-ins and signals under random operations. After each: a group's members are those that say they are in it,
 //! a caller reaches only what it sees, what cannot be caught acts on the process named, and nothing is kept that nobody will act on.
 
-use pidtable::{flags, Act, Pid, State, Table, Target, INIT};
+use pidtable::{flags, Pid, State, Table, Target, INIT};
 use std::collections::{BTreeMap, BTreeSet};
 
 struct Rng(u64);
@@ -92,31 +92,22 @@ fn groups_sessions_stand_ins_and_signals_under_churn() {
                     let _ = t.setsid(a);
                 }
                 4 => {
-                    let named = t.info(b).map(|i| i.state);
                     let seen = t.sees(a, b);
-                    let dest = t.destination(b);
                     let sent = t.signal(a, b, sig);
                     assert!(
                         sent.is_err() || seen,
                         "seed {seed} step {step}: an unseen signal"
                     );
-                    // (what `pidd` does with the process named, when the signal went on to another)
-                    if sent.is_ok()
-                        && dest != b
-                        && sig == 9
-                        && named == Some(State::Running)
-                        && b != INIT
-                    {
-                        assert_eq!(
-                            t.raise(b, sig),
-                            Act::Kill(-1),
-                            "seed {seed} step {step}: immune"
-                        );
+                }
+                5 => match rng.next(3) {
+                    0 => {
+                        let _ = t.exec_prepare(a);
                     }
-                }
-                5 => {
-                    let _ = t.forward(a, b);
-                }
+                    1 => {
+                        let _ = t.exec_commit(a, sig.into(), 0);
+                    }
+                    _ => t.exec_abort(a),
+                },
                 6 => t.stopped(a, rng.next(2) == 0),
                 7 => {
                     let mask = |rng: &mut Rng| rng.next(1 << 20);

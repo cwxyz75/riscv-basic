@@ -3017,6 +3017,8 @@ impl UnixObj {
             rcvbuf: self.rcvbuf.load(Ordering::Relaxed),
             sndbuf: self.sndbuf.load(Ordering::Relaxed),
             reuse: self.reuse.load(Ordering::Relaxed),
+            // (resolved now if it was not: the ticket is this process's to use)
+            peer_pid: self.cred.lock().pid(),
         }
     }
 
@@ -3026,6 +3028,9 @@ impl UnixObj {
         self.rcvbuf.store(o.rcvbuf, Ordering::Relaxed);
         self.sndbuf.store(o.sndbuf, Ordering::Relaxed);
         self.reuse.store(o.reuse, Ordering::Relaxed);
+        if o.peer_pid != 0 {
+            *self.cred.lock() = Cred::Known(o.peer_pid);
+        }
     }
 }
 

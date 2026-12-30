@@ -416,6 +416,7 @@ pub(crate) fn bundle_of(fds: &[c_int]) -> Result<(Bundle, Vec<Arc<fd::File>>), c
         appends: Vec::new(),
         entries,
         cwd: None,
+        keep: None,
     };
     let h = crate::bundle::send(&mut p)?;
     Ok((Bundle(h), core::mem::take(&mut p.appends)))

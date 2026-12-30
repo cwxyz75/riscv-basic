@@ -1,0 +1,299 @@
+/* SGN9: `exec` keeps the process: its PID, parent and group, its children, its mask and ignored signals, what is pending, its file-creation mask
+ * and its record locks. Run as `ctest exec <case>` (the suite) and, with -DSTANDALONE, on the host, where every case but `rust` runs and prints
+ * what `exec.expected` holds. Each line begins with its case. */
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static const char *self;
+
+static void say(const char *line, int ok) {
+    printf("%s: %d\n", line, ok);
+    fflush(stdout);
+}
+
+static volatile sig_atomic_t heard;
+static void on_signal(int s) { (void)s; heard++; }
+
+static void handle(int sig, void (*f)(int)) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = f;
+    sigemptyset(&sa.sa_mask);
+    sigaction(sig, &sa, NULL);
+}
+
+static void (*disposition(int sig))(int) {
+    struct sigaction sa;
+    sigaction(sig, NULL, &sa);
+    return sa.sa_handler;
+}
+
+static sigset_t only(int sig) {
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, sig);
+    return s;
+}
+
+/* `exec` of this program as `ctest exec <mode> <numbers>`; returns only if it failed */
+static void again(const char *mode, int n, const int *nums) {
+    char text[6][24], *av[10];
+    int a = 0;
+    av[a++] = (char *)self;
+    av[a++] = "exec";
+    av[a++] = (char *)mode;
+    for (int i = 0; i < n && i < 6; i++) {
+        snprintf(text[i], sizeof text[i], "%d", nums[i]);
+        av[a++] = text[i];
+    }
+    av[a] = NULL;
+    fflush(stdout);
+    execv(self, av);
+}
+
+/* the status of child `p`, ended with a code (-1: anything else) */
+static int code_of(pid_t p) {
+    int st = 0;
+    if (waitpid(p, &st, 0) != p || !WIFEXITED(st)) return -1;
+    return WEXITSTATUS(st);
+}
+
+static void keeps(void) {
+    pid_t c = fork();
+    if (c == 0) {
+        int fd[2];
+        if (setpgid(0, 0) || pipe(fd)) _exit(1);
+        umask(027);
+        pid_t gc = fork();
+        if (gc == 0) {
+            char b;
+            close(fd[1]);
+            _exit(read(fd[0], &b, 1) == 0 ? 9 : 1);
+        }
+        close(fd[0]);
+        int nums[] = {getpid(), getppid(), getpgrp(), gc, fd[1]};
+        again("report", 5, nums);
+        _exit(127);
+    }
+    int code = code_of(c);
+    say("keeps: the parent sees one end, the new program's", code == 7 && waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+}
+
+static int report(int argc, char **argv) {
+    if (argc < 8) return 2;
+    say("keeps: the same pid, parent and group", getpid() == atoi(argv[3]) && getppid() == atoi(argv[4]) && getpgrp() == atoi(argv[5]));
+    say("keeps: the file-creation mask", umask(022) == 027);
+    close(atoi(argv[7])); /* (the child from before ends) */
+    say("keeps: a child from before is still waited for", code_of(atoi(argv[6])) == 9);
+    return 7;
+}
+
+static char big[100001];
+
+static void failed(void) {
+    pid_t c = fork();
+    if (c == 0) {
+        sigset_t usr1 = only(SIGUSR1);
+        handle(SIGUSR1, on_signal);
+        int fd = open("exec.f", O_RDWR | O_CREAT, 0600);
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+        pid_t me = getpid();
+        char *none[] = {"nothing", NULL};
+        int ok = execv("/no/such/program", none) == -1 && errno == ENOENT;
+        ok = ok && execv("/bin/nosuch", none) == -1 && errno == ENOENT;
+        /* (3 MB in strings each under the limit of one: too much here and on the host) */
+        memset(big, 'x', sizeof big - 1);
+        static char *huge[34];
+        for (int i = 0; i < 32; i++) huge[i] = big;
+        ok = ok && execv(self, huge) == -1 && errno == E2BIG;
+        say("failed: ENOENT and E2BIG", ok);
+        kill(me, SIGUSR1);
+        say("failed: the pid, the handler and the descriptor are as before", getpid() == me && heard == 1 && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
+        sigprocmask(SIG_BLOCK, &usr1, NULL);
+        pid_t k = fork();
+        if (k == 0) _exit(kill(me, SIGUSR1) ? 1 : 0);
+        int got = 0;
+        say("failed: a signal from another still arrives", code_of(k) == 0 && sigwait(&usr1, &got) == 0 && got == SIGUSR1);
+        unlink("exec.f");
+        _exit(0);
+    }
+    say("failed: the program ran on to its own end", code_of(c) == 0);
+}
+
+static void vforked(void) {
+    handle(SIGUSR1, on_signal);
+    pid_t me = getpid();
+    pid_t v = vfork();
+    if (v == 0) {
+        char *av[] = {(char *)self, "exec", "exit", "5", NULL};
+        execv(self, av);
+        _exit(127);
+    }
+    int code = code_of(v);
+    heard = 0;
+    kill(me, SIGUSR1);
+    say("vfork: the program started is a child", code == 5 && v != me);
+    say("vfork: the parent runs on under its own pid", getpid() == me && heard == 1);
+    handle(SIGUSR1, SIG_DFL);
+}
+
+/* The parent signals while the child is somewhere in its `exec`: blocked, the signal is the new program's to take. */
+static void signalled(void) {
+    int good = 0;
+    for (int i = 0; i < 8; i++) {
+        int ready[2];
+        if (pipe(ready)) return;
+        pid_t c = fork();
+        if (c == 0) {
+            sigset_t usr1 = only(SIGUSR1);
+            sigprocmask(SIG_BLOCK, &usr1, NULL);
+            handle(SIGUSR2, SIG_IGN);
+            handle(SIGHUP, on_signal);
+            if (i & 1) raise(SIGUSR1); /* (one already pending, on the odd rounds) */
+            if (write(ready[1], "r", 1) != 1) _exit(1);
+            again("sig", 0, NULL);
+            _exit(127);
+        }
+        char b;
+        if (read(ready[0], &b, 1) != 1) return;
+        kill(c, SIGUSR2);
+        if (!(i & 1)) kill(c, SIGUSR1);
+        good += code_of(c) == 0;
+        close(ready[0]);
+        close(ready[1]);
+    }
+    say("signal: the mask and the ignored signals are kept, caught ones are not, and what was pending or sent arrives", good == 8);
+}
+
+static int sig_stage(void) {
+    sigset_t usr1 = only(SIGUSR1), now, pending;
+    int got = 0;
+    sigprocmask(SIG_BLOCK, NULL, &now);
+    if (!sigismember(&now, SIGUSR1)) return 3;
+    if (disposition(SIGUSR2) != SIG_IGN) return 4;
+    if (disposition(SIGHUP) != SIG_DFL) return 5;
+    alarm(20); /* (a signal that was lost ends the wait, and the program) */
+    if (sigwait(&usr1, &got) || got != SIGUSR1) return 6;
+    alarm(0);
+    sigpending(&pending);
+    return sigismember(&pending, SIGUSR1) ? 7 : 0;
+}
+
+static int lock(int fd, int cmd, struct flock *l) {
+    memset(l, 0, sizeof *l);
+    l->l_type = F_WRLCK;
+    l->l_whence = SEEK_SET;
+    return fcntl(fd, cmd, l);
+}
+
+static void locks(void) {
+    int ready[2], go[2];
+    if (pipe(ready) || pipe(go)) return;
+    pid_t c = fork();
+    if (c == 0) {
+        struct flock l;
+        close(ready[0]);
+        close(go[1]);
+        int a = open("exec.a", O_RDWR | O_CREAT, 0600), b = open("exec.b", O_RDWR | O_CREAT, 0600);
+        fcntl(b, F_SETFD, FD_CLOEXEC);
+        if (lock(a, F_SETLK, &l) || lock(b, F_SETLK, &l)) _exit(1);
+        int nums[] = {ready[1], go[0]};
+        again("holds", 2, nums);
+        _exit(127);
+    }
+    close(ready[1]);
+    close(go[0]);
+    char x;
+    if (read(ready[0], &x, 1) != 1) return;
+    int a = open("exec.a", O_RDWR), b = open("exec.b", O_RDWR);
+    struct flock l;
+    say("locks: the lock of a descriptor that crossed is still the process's", lock(a, F_GETLK, &l) == 0 && l.l_type == F_WRLCK && l.l_pid == c);
+    say("locks: that of a close-on-exec one is released", lock(b, F_GETLK, &l) == 0 && l.l_type == F_UNLCK);
+    close(go[1]);
+    say("locks: and it goes with the process", code_of(c) == 0 && lock(a, F_GETLK, &l) == 0 && l.l_type == F_UNLCK);
+    close(ready[0]);
+    unlink("exec.a");
+    unlink("exec.b");
+}
+
+static int holds(int argc, char **argv) {
+    char b;
+    if (argc < 5 || write(atoi(argv[3]), "r", 1) != 1) return 1;
+    return read(atoi(argv[4]), &b, 1) == 0 ? 0 : 1;
+}
+
+static void chain(void) {
+    pid_t c = fork();
+    if (c == 0) {
+        int nums[] = {100, getpid()};
+        again("hop", 2, nums);
+        _exit(127);
+    }
+    say("chain: the parent waits once", code_of(c) == 0 && waitpid(-1, NULL, WNOHANG) == -1);
+}
+
+static int hop(int argc, char **argv) {
+    if (argc < 5) return 1;
+    int n = atoi(argv[3]), pid = atoi(argv[4]);
+    if (n > 0) {
+        int nums[] = {n - 1, pid};
+        again("hop", 2, nums);
+        return 127;
+    }
+    say("chain: 100 execs, one pid", getpid() == pid);
+    return 0;
+}
+
+/* (the suite alone: a Rust program in this one's place, which says its arguments, copies its input and ends with their count) */
+static void rust(void) {
+    pid_t c = fork();
+    if (c == 0) {
+        int fd[2];
+        if (pipe(fd)) _exit(1);
+        dup2(fd[0], 0);
+        close(fd[0]);
+        close(fd[1]);
+        char *av[] = {"hello", "from-c", NULL};
+        execv("/bin/hello", av);
+        _exit(127);
+    }
+    say("rust: a Rust program takes the C program's place", code_of(c) == 2);
+}
+
+int
+#ifdef STANDALONE
+main(int argc, char **argv)
+#else
+exec_test(int argc, char **argv)
+#endif
+{
+#ifdef STANDALONE
+    self = argv[0];
+    if (argc > 1 && strcmp(argv[1], "exec")) return 99;
+#else
+    self = "/bin/ctest";
+#endif
+    const char *mode = argc > 2 ? argv[2] : "all";
+    if (!strcmp(mode, "report")) return report(argc, argv);
+    if (!strcmp(mode, "exit")) return argc > 3 ? atoi(argv[3]) : 1;
+    if (!strcmp(mode, "sig")) return sig_stage();
+    if (!strcmp(mode, "holds")) return holds(argc, argv);
+    if (!strcmp(mode, "hop")) return hop(argc, argv);
+    alarm(120);
+    static const struct {
+        const char *name;
+        void (*run)(void);
+    } cases[] = {{"keeps", keeps}, {"failed", failed}, {"vfork", vforked}, {"signal", signalled}, {"locks", locks}, {"chain", chain}};
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++)
+        if (!strcmp(mode, "all") || !strcmp(mode, cases[i].name)) cases[i].run();
+    if (!strcmp(mode, "rust")) rust();
+    return 0;
+}

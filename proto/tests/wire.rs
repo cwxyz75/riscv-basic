@@ -911,6 +911,7 @@ fn directory_entries_pack_and_unpack() {
 fn launch_golden_and_errors() {
     let sp = Spawn {
         bound: false,
+        in_job: false,
         txid: 1,
         image_offset: 0x10,
         image_len: 0x100,
@@ -936,6 +937,7 @@ fn launch_golden_and_errors() {
     // OD247: the two bytes that were reserved carry the program's process allowance (0: the default, 256)
     let with = Spawn {
         bound: false,
+        in_job: false,
         processes: 16,
         ..sp.clone()
     };
@@ -952,6 +954,7 @@ fn launch_golden_and_errors() {
     assert_eq!(launch::decode_spawn(&huge).unwrap().image_len, 1 << 33);
     let big_image = Spawn {
         bound: false,
+        in_job: false,
         image_len: 1 << 33,
         ..with.clone()
     };
@@ -2318,7 +2321,10 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
         (Role::Process.to_u32(), Role::ServicePid.to_u32()),
         (65, 66)
     );
-    for retired in [61, 62, 63, 67] {
+    // SGN9: the `Process` connection of a program an `exec` started
+    assert_eq!(Role::from_u32(67), Some(Role::ProcessExec));
+    assert_eq!(Role::ProcessExec.to_u32(), 67);
+    for retired in [61, 62, 63, 68] {
         assert_eq!(Role::from_u32(retired), None);
     }
     assert_eq!(

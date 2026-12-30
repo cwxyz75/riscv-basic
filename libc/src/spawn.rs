@@ -649,6 +649,77 @@ fn expect_not(pid: c_int) {
     }
 }
 
+/// The children an `exec` in place hands to the new program (they are the PID's): each that has not been waited for. `dup` makes the handle
+/// that goes with one that runs.
+pub(crate) fn pass_children(
+    dup: &mut dyn FnMut(u64) -> Result<u64, c_int>,
+    w: &mut fdbundle::Writer,
+) -> Result<(), c_int> {
+    use fdbundle::child;
+    let g = CHILDREN.lock();
+    let mut one = |c: &Child, state: u8, value: i32, hs: &[u64]| {
+        let body = fdbundle::Body::Child {
+            pid: c.pid as u32,
+            pgrp: c.pgrp as u32,
+            koid: c.koid,
+            state,
+            value,
+        };
+        w.process(&body, hs).map_err(|_| 12 as c_int)
+    };
+    // (the ended ones in the order they ended, which `waitpid` answers in)
+    let mut s = g.done.head;
+    while s != 0 {
+        if let Some(c) = g.all.get(&s).filter(|c| !c.gone) {
+            one(c, child::ENDED, c.done.unwrap_or(0), &[])?;
+        }
+        s = g.next(On::Done, s);
+    }
+    for c in g.all.values().filter(|c| !c.gone && c.done.is_none()) {
+        // (one another thread is starting has no handle yet: it dies with this program's threads)
+        if c.h == 0 {
+            continue;
+        }
+        let (state, value) = match c.stop {
+            Stop::Running => (child::RUNNING, 0),
+            Stop::Stopped { sig, told: false } => (child::STOPPED, i32::from(sig)),
+            Stop::Stopped { sig, told: true } => (child::STOPPED_TOLD, i32::from(sig)),
+            Stop::Continued => (child::CONTINUED, 0),
+        };
+        one(c, state, value, &[dup(c.h)?])?;
+    }
+    Ok(())
+}
+
+/// One of them, in the new program; `h` is its from here on (0 for one that has ended).
+pub(crate) fn inherit_child(pid: u32, pgrp: u32, koid: u64, h: u64, state: u8, value: i32) {
+    use fdbundle::child;
+    let mut g = CHILDREN.lock();
+    let done = (state == child::ENDED).then_some(value);
+    let serial = g.insert(pid as c_int, h, koid, done, 0);
+    let pgrp = pgrp as c_int;
+    let was = g.all.get_mut(&serial).map(|c| {
+        c.stop = match state {
+            child::STOPPED | child::STOPPED_TOLD => Stop::Stopped {
+                sig: value as u8,
+                told: state == child::STOPPED_TOLD,
+            },
+            child::CONTINUED => Stop::Continued,
+            _ => Stop::Running,
+        };
+        core::mem::replace(&mut c.pgrp, pgrp)
+    });
+    if let Some(was) = was {
+        g.by_group.remove(&(was, serial));
+        g.by_group.insert((pgrp, serial));
+    }
+    match state {
+        child::ENDED => g.push(On::Done, serial),
+        child::STOPPED | child::CONTINUED => g.tell(serial),
+        _ => {}
+    }
+}
+
 /// Take a child this process has just started, by its process handle `h` and pid `pid` (0: one is made up): its pid and number. A
 /// `fork` parent holds its child like a program it started: `waitpid`, `kill` and `SIGCHLD` see it.
 pub fn adopt_child(pid: c_int, h: u64) -> (c_int, u64) {
@@ -934,6 +1005,26 @@ pub fn is_limits(v: &[u8]) -> bool {
         .is_some_and(|rest| rest.first() == Some(&b'='))
 }
 
+/// What a true `exec` keeps besides the descriptors and the working directory.
+pub(crate) struct Keep {
+    pub(crate) blocked: u64,
+    pub(crate) ignored: u64,
+    pub(crate) umask: u32,
+    /// The files (`st_dev`, `st_ino`) whose record locks the `exec` releases.
+    pub(crate) release: Vec<(u64, u64)>,
+}
+
+/// The connection of an `exec` in place that no request has taken yet: closing it gives the `exec` up.
+struct Unsent(u64);
+
+impl Drop for Unsent {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            sys::handle_close(self.0);
+        }
+    }
+}
+
 /// Start `prog` with what `passing` gives it: the three standard streams in the startup message (for a program that reads those) and every descriptor
 /// that crosses in a bundle (for the C library, which reads it before `main`). The process handle and the pid, or an `errno`. `passing` is spent.
 fn start(
@@ -941,6 +1032,7 @@ fn start(
     argv: &[Vec<u8>],
     env: &[Vec<u8>],
     mut passing: Passing,
+    mut exec: Unsent,
 ) -> Result<(u64, c_int), c_int> {
     let ch = SPAWN_CH.load(Ordering::Relaxed);
     if ch == 0 {
@@ -1020,7 +1112,11 @@ fn start(
     // inherits the signal sets the server has of this process)
     let pidd = crate::pids::conn();
     let mut reserved = 0;
-    if pidd != 0 {
+    // (an `exec` in place keeps the PID: its connection goes where a new process's registration does)
+    let in_place = exec.0 != 0;
+    if in_place {
+        hs.push(core::mem::take(&mut exec.0));
+    } else if pidd != 0 {
         crate::pids::publish();
         match rt::pid::reserve(pidd, 0) {
             Ok(mut r) => {
@@ -1043,7 +1139,12 @@ fn start(
         }
     };
     let e: Vec<&[u8]> = env2.iter().map(|v| v.as_slice()).collect();
-    let req = match proto::spawn::encode_registered(txid, prog, &a, &e, true, pidd != 0) {
+    let encoded = if in_place {
+        proto::spawn::encode_exec(txid, prog, &a, &e, true)
+    } else {
+        proto::spawn::encode_registered(txid, prog, &a, &e, true, pidd != 0)
+    };
+    let req = match encoded {
         Ok(r) => r,
         Err(_) => {
             // E2BIG: the duplicated handles were not sent
@@ -1375,7 +1476,96 @@ unsafe fn exec_start(
     };
     // the program is named by the file; `argv[0]` is what the program sees (an applet name, usually). Every descriptor not marked close-on-exec crosses (a
     // standard stream marked close-on-exec is not passed: the program sees it closed), and so does the working directory.
-    start(&name, &args, &env, Spawned::of_table()?.passing()?)
+    start(
+        &name,
+        &args,
+        &env,
+        Spawned::of_table()?.passing()?,
+        Unsent(0),
+    )
+}
+
+/// The program's strings for `/proc`: each argument and then each environment string, its length before it.
+fn proc_strings(args: &[Vec<u8>], env: &[Vec<u8>]) -> Option<rt::pid::Strings> {
+    let len: usize = args.iter().chain(env).map(|s| 4 + s.len()).sum();
+    let mut block = Vec::new();
+    block.try_reserve_exact(len).ok()?;
+    for s in args.iter().chain(env) {
+        block.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        block.extend_from_slice(s);
+    }
+    Some(rt::pid::Strings {
+        vmo: strings_vmo(&block).ok()?,
+        argc: args.len() as u32,
+        envc: env.len() as u32,
+        len: len as u64,
+    })
+}
+
+/// The true `exec` (SGN9): the program is started on a connection `EXEC_PREPARE` gave, its `HELLO` is held, and `EXEC_COMMIT` puts it in this
+/// process's place under its PID; this process then ends. Returns only with the `errno` of a failure, which has changed nothing.
+unsafe fn exec_in_place(
+    pidd: u64,
+    file: *const c_char,
+    argv: *const *const c_char,
+    envp: Option<*const *const c_char>,
+) -> c_int {
+    let pid_errno = |e: i32| mapcore::fork::mem_errno(rt::pid::kernel_status(e));
+    if file.is_null() || argv.is_null() {
+        return 14;
+    }
+    let planned = || -> Result<_, c_int> {
+        let (name, args) = plan(CStr::from_ptr(file).to_bytes(), string_array(argv), 0)?;
+        let env = match envp {
+            Some(e) => string_array(e),
+            None => current_env(),
+        };
+        let spawned = Spawned::of_table()?;
+        let release = crate::fd::locks::released_by(spawned.closing_on_exec())?;
+        let passing = spawned.passing()?;
+        Ok((name, args, env, passing, release))
+    };
+    let (name, args, env, mut passing, release) = match planned() {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let conn = match rt::pid::exec_prepare(pidd) {
+        Ok(c) => Unsent(c),
+        Err(e) => return pid_errno(e),
+    };
+    // (from here the server pushes nothing: what it had pushed is taken now, so that the signals and the children passed on are whole)
+    crate::reactor::drain();
+    let (_, ignored, _) = crate::sig::sets();
+    let blocked = crate::sig::me().mask.load(Ordering::Relaxed);
+    passing.keep = Some(Keep {
+        blocked,
+        ignored,
+        umask: crate::fd::UMASK.load(Ordering::Relaxed),
+        release,
+    });
+    let failed = |e: c_int| {
+        // (what the server kept is this process's again. An answer of BAD_REQUEST is an exec it has given up itself)
+        let _ = rt::pid::exec_abort(pidd);
+        crate::reactor::drain();
+        e
+    };
+    let h = match start(&name, &args, &env, passing, conn) {
+        Ok((h, _)) => h,
+        Err(e) => return failed(e),
+    };
+    let pending = crate::sig::take_all_pending();
+    let strings = proc_strings(&args, &env);
+    match rt::pid::exec_commit(pidd, h, blocked, pending, strings) {
+        // (no exit handlers, no flushing: this program is gone, and the new one has the PID)
+        Ok(()) => sys::exit(0),
+        Err(e) => {
+            for sig in (1..=64).filter(|s| pending & (1 << (s - 1)) != 0) {
+                crate::sig::post(sig);
+            }
+            // (the program that was started hears its `HELLO` fail as the connection closes, and ends)
+            failed(pid_errno(e))
+        }
+    }
 }
 
 unsafe fn exec_with(
@@ -1383,6 +1573,12 @@ unsafe fn exec_with(
     argv: *const *const c_char,
     envp: Option<*const *const c_char>,
 ) -> c_int {
+    let pidd = crate::pids::conn();
+    // (a `vfork` child is its parent: its `exec` starts a child, and must not move the parent's PID)
+    if pidd != 0 && !in_vfork_child() {
+        errno::set(exec_in_place(pidd, file, argv, envp));
+        return -1;
+    }
     match exec_start(file, argv, envp) {
         Err(e) => {
             errno::set(e);
@@ -1393,18 +1589,9 @@ unsafe fn exec_with(
                 let (pid, _) = adopt_child(pid, h);
                 vfork_return(Ok(pid))
             }
-            // not a `vfork` child: this process becomes the program (it runs, and this one ends with its status); what is
-            // sent to this process meanwhile is the program's, so it is passed on. The program has started, so what this process
-            // held is let go of: the program has its own (a pipe's reader must see the end when the program closes it). Not before:
-            // a start that failed changes nothing, and not in a `vfork` child, which is its parent.
-            let pidd = crate::pids::conn();
-            // (what the server holds for this process goes with the signals to come; what is already recorded here is passed on)
-            if pidd != 0 && rt::pid::forward(pidd, pid as u32).is_ok() {
-                crate::reactor::drain();
-                while let Some((sig, _)) = crate::sig::take_pending(!(1 << (SIGCHLD - 1))) {
-                    let _ = rt::pid::kill(pidd, pid as c_int, sig as u32);
-                }
-            }
+            // **No process server** (a test's program): there is no PID to move, so this process waits for the program and ends with its
+            // status. The program has started, so what this process held is let go of: the program has its own (a pipe's reader must see the
+            // end when the program closes it).
             crate::fd::release_for_exec();
             loop {
                 match crate::sig::wait_any(&[(h, signals::TERMINATED)], u64::MAX, true) {
@@ -1611,7 +1798,7 @@ unsafe fn spawn_impl(
         Ok(p) => p,
         Err(e) => return e,
     };
-    match start(&name, &args, &string_array(envp), passing) {
+    match start(&name, &args, &string_array(envp), passing, Unsent(0)) {
         Ok((h, spid)) => {
             let (p, _) = adopt_child(spid, h);
             if !pid.is_null() {
@@ -2072,7 +2259,7 @@ unsafe fn start_shell(cmd: *const c_char, actions: &[Action]) -> Result<(u64, c_
     let argv: Vec<Vec<u8>> =
         alloc::vec![b"busybox".to_vec(), b"hush".to_vec(), b"-c".to_vec(), line];
     let passing = passing_for(Some(actions))?;
-    start(b"busybox", &argv, &current_env(), passing)
+    start(b"busybox", &argv, &current_env(), passing, Unsent(0))
 }
 
 /// `system`: run the command with `hush` and wait; a null command asks whether there is a shell (there is, if this program may
