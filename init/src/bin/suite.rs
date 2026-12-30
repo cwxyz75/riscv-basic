@@ -7596,6 +7596,20 @@ fn a_caught_fault_with_the_signal_thread_refused_ends_the_process() -> Outcome {
     Ok(())
 }
 
+/// OD493: a `fork` child that a signal ends before it has run was made: `fork` answers its PID, and `waitpid` the signal. (With a PID of a
+/// process server's: only a child that has one can be ended by anything but its parent.)
+fn a_child_a_signal_ends_in_fork_was_made() -> Outcome {
+    children_run(
+        &[b"ctest", b"faults", b"killed", b"registered"],
+        u64::MAX,
+        "killed with its PID, a handler: made 1, stopped 0, exited -1, by signal 9\n\
+         killed before its start, a handler: made 1, stopped 0, exited -1, by signal 9\n\
+         killed with its PID: made 1, stopped 0, exited -1, by signal 9\n\
+         killed before its start: made 1, stopped 0, exited -1, by signal 9\n",
+        0,
+    )
+}
+
 /// WN8 (acceptance): a call ended by a handler is restarted with the heap refusing: one request at the server, the reply taken by the resume.
 fn an_interrupted_call_is_restarted_with_the_heap_refusing() -> Outcome {
     wn8_ctest(&[b"ctest", b"sigrestart", b"refused", b"/tmp"], "")
@@ -70229,8 +70243,11 @@ fn serve_spawns(
         // (a start in flight at its caller's `exec`: the program that asked has ended, and the one started is bound and runs, as with a
         // shell's launcher)
         let st = rt::service::answer(ch, r.a3 as u64, &m, &[p]).status;
-        // (the kernel closes the handle of a reply nobody waits for)
-        if st != S::CallerGone.code() {
+        // (an asker that has ended is one of two answers, by how far its end had got (`channel_reply`, SYSCALLS.md): CALLER_GONE, and the
+        // kernel closed the handle, or PEER_CLOSED, once its handles were closed, and the handle is still this server's)
+        if st == S::PeerClosed.code() {
+            sys::handle_close(p);
+        } else if st != S::CallerGone.code() {
             ensure_eq!(st, 0, "the spawn reply");
         }
         served += 1;
@@ -84782,6 +84799,10 @@ pub fn app_main() -> i32 {
         (
             "two_threads_that_exec_make_one_program",
             two_threads_that_exec_make_one_program,
+        ),
+        (
+            "a_child_a_signal_ends_in_fork_was_made",
+            a_child_a_signal_ends_in_fork_was_made,
         ),
         ("alarm_is_the_pids_over_an_exec", alarm_is_the_pids_over_an_exec),
         (
