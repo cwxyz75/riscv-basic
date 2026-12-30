@@ -151,4 +151,15 @@ unsigned alarm(unsigned seconds);
 int sigisemptyset(const sigset_t *set);
 int sigpending(sigset_t *set);
 int pause(void);
+/* (XSI, obsolescent: the Open POSIX cases use them) */
+static inline int sighold(int sig) {
+    sigset_t s;
+    sigemptyset(&s);
+    return sigaddset(&s, sig) ? -1 : sigprocmask(SIG_BLOCK, &s, 0);
+}
+static inline int sigrelse(int sig) {
+    sigset_t s;
+    sigemptyset(&s);
+    return sigaddset(&s, sig) ? -1 : sigprocmask(SIG_UNBLOCK, &s, 0);
+}
 #endif
