@@ -246,17 +246,6 @@ pub struct RwLock {
     reserved: u32,
 }
 
-impl RwLock {
-    /// `PTHREAD_RWLOCK_INITIALIZER`, for a lock of the library's own.
-    pub(crate) const fn new() -> RwLock {
-        RwLock {
-            word: AtomicU64::new(0),
-            flags: 0,
-            reserved: 0,
-        }
-    }
-}
-
 // (the futex word is the low half of `word`)
 const _: () = assert!(cfg!(target_endian = "little"));
 
