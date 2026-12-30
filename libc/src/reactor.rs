@@ -15,8 +15,10 @@
 //!
 //! **Locks.** `DRAIN` (one reader of the connection at a time, so that what it says is recorded in the order it was written). The order is
 //! `DRAIN`, then `spawn`'s `CHILDREN`, then `sig`'s `VFORK_SAVED`, then `sig`'s `TABLE` (each may be taken with those before it held, none
-//! with one after it). Nothing that holds `CHILDREN` or `TABLE` calls into this module, but for [`refused`], one load. Nothing under `DRAIN` waits for a client or for time: the
-//! calls made under it (an `ACK` whose write was refused, and `CHILDREN`'s pages) are answered at once.
+//! with one after it). Nothing that holds `CHILDREN` or `TABLE` calls into this module, but for [`refused`], one load, and
+//! [`acknowledge`], one write that waits for nothing. Nothing under `DRAIN` waits for a client or for time: the
+//! calls made under it (an `ACK` whose write was refused or whose answer says what it let through has been written, and
+//! `CHILDREN`'s pages) are answered at once.
 
 use crate::sync::Mutex;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -66,47 +68,166 @@ pub fn drain() -> bool {
     }
     crate::sig::quietly(|| {
         let _one = DRAIN.lock();
-        let (mut any, mut taken) = (false, 0u64);
-        let asked = rt::pid::take(conn, &ASKED, &mut |p| {
-            use rt::pid::Push;
-            any = true;
-            match p {
-                Push::Signal(s) => {
-                    if (1..=64).contains(&s) {
-                        taken |= 1 << (s - 1);
-                        crate::sig::post(s as core::ffi::c_int);
-                    }
+        take_in(conn)
+    })
+}
+
+/// [`drain`]'s reading and acknowledging, with `DRAIN` held.
+fn take_in(conn: u64) -> bool {
+    let (any, taken) = read(conn);
+    // (recorded here: the server forgets them now)
+    // (one the server could not be told is told with the next)
+    let taken = taken | UNACKED.swap(0, Ordering::SeqCst);
+    if taken != 0 && !rt::pid::ack(conn, taken) {
+        UNACKED.fetch_or(taken, Ordering::SeqCst);
+    }
+    any
+}
+
+/// Read what the server has written, with `DRAIN` held: whether it wrote anything, and the signals to say are taken.
+fn read(conn: u64) -> (bool, u64) {
+    let (mut any, mut taken) = (false, 0u64);
+    let was_refused = ASKED.refused();
+    let asked = rt::pid::take(conn, &ASKED, &mut |p| {
+        use rt::pid::Push;
+        any = true;
+        match p {
+            Push::Signal {
+                sig,
+                sender,
+                code,
+                value,
+            } => {
+                if (1..=64).contains(&sig) {
+                    taken |= 1 << (sig - 1);
+                    let from = crate::sig::Sender {
+                        pid: sender,
+                        code: code as i8,
+                        status: 0,
+                        value,
+                    };
+                    crate::sig::post_from(sig as core::ffi::c_int, from);
                 }
-                Push::Ppid(p) => crate::pids::set_ppid(p),
-                Push::Pgrp(g) => crate::pids::set_pgrp(g),
-                Push::Exited {
-                    child,
-                    code,
-                    released,
-                    koid,
-                } => crate::spawn::child_exited(child, code, released, koid),
-                Push::Stopped { child, sig, turn } => {
-                    crate::spawn::child_stopped(child, sig as u8, turn)
-                }
-                Push::Continued { child, turn } => crate::spawn::child_continued(child, turn),
-                Push::Gone { child } => crate::spawn::child_gone(child),
-                Push::Moved { child, pgrp } => crate::spawn::child_moved(child, pgrp),
             }
-        });
-        if asked.is_err() {
-            crate::spawn::refused();
-            any = true;
+            // (acknowledged when the program has taken the last of them: the server holds the next until then)
+            Push::Queued {
+                sig,
+                sender,
+                n,
+                records,
+                more,
+            } => {
+                let records = records
+                    .iter()
+                    .take(n as usize)
+                    .map(|r| cfmt::sigrt::Record {
+                        code: r.code,
+                        pid: sender,
+                        value: r.value,
+                    });
+                crate::sig::post_batch(sig.min(64) as core::ffi::c_int, records, more);
+            }
+            Push::Ppid(p) => crate::pids::set_ppid(p),
+            Push::Pgrp(g) => crate::pids::set_pgrp(g),
+            Push::Exited {
+                child,
+                code,
+                released,
+                koid,
+            } => crate::spawn::child_exited(child, code, released, koid),
+            Push::Stopped { child, sig, turn } => {
+                crate::spawn::child_stopped(child, sig as u8, turn)
+            }
+            Push::Continued { child, turn } => crate::spawn::child_continued(child, turn),
+            Push::Gone { child } => crate::spawn::child_gone(child),
+            Push::Moved { child, pgrp } => crate::spawn::child_moved(child, pgrp),
         }
-        // (recorded here: the server forgets them now)
-        // (one the server could not be told is told with the next)
-        let taken = taken | UNACKED.swap(0, Ordering::SeqCst);
-        if taken != 0 && !rt::pid::ack(conn, taken) {
-            UNACKED.fetch_or(taken, Ordering::SeqCst);
+    });
+    if asked.is_err() {
+        crate::spawn::refused();
+        // (once: a thread that looks asks again, and must not wake the others each time)
+        if !was_refused {
+            crate::sig::rouse();
         }
-        if any {
-            changed();
+        any = true;
+    }
+    if any {
+        changed();
+    }
+    (any, taken)
+}
+
+/// Say that the batches of the signals of `mask` are taken: written, or else told with the next acknowledgement the server takes
+/// ([`unacked`]). It waits for nothing, so the signal table's lock may be held (and a `vfork` child says it for its parent, whose
+/// queue it took from).
+pub(crate) fn acknowledge(mask: u64) {
+    let conn = crate::pids::conn();
+    if conn != 0 && !rt::pid::try_ack(conn, mask) {
+        UNACKED.fetch_or(mask, Ordering::SeqCst);
+    }
+}
+
+/// The signals of which the server may hold more behind a batch that has been taken whole, and those being asked for now.
+static EXPECTING: AtomicU64 = AtomicU64::new(0);
+static ASKING: AtomicU64 = AtomicU64::new(0);
+
+/// A batch of `sig`'s bit has been taken whole: there may be more.
+pub(crate) fn expect(bit: u64) {
+    EXPECTING.fetch_or(bit, Ordering::SeqCst);
+}
+
+/// A batch of `sig`'s bit has arrived.
+pub(crate) fn arrived(bit: u64) {
+    EXPECTING.fetch_and(!bit, Ordering::SeqCst);
+    // (it was heard that the last was taken: saying so again would take this one)
+    UNACKED.fetch_and(!bit, Ordering::SeqCst);
+}
+
+/// The server may hold more of a signal whose batch is taken: it is asked for, and has arrived when this returns, so that the
+/// signal chosen next is the lowest of all that are pending. Not with the table's lock held.
+pub(crate) fn catch_up() {
+    if EXPECTING.load(Ordering::SeqCst) | ASKING.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    ask(false);
+}
+
+/// What the server writes once it has done with what was written to it is here when this returns.
+pub(crate) fn settle() {
+    ask(true);
+}
+
+/// Under `DRAIN`, so that no handler runs on this thread meanwhile (one would be run, and not counted, inside the call) and
+/// another thread that would choose a signal waits for the answer.
+fn ask(always: bool) {
+    let conn = crate::pids::conn();
+    if conn == 0 || crate::spawn::in_vfork_child() {
+        return;
+    }
+    crate::sig::quietly(|| {
+        let _one = DRAIN.lock();
+        // (`ASKING` is set before `EXPECTING` is cleared: who sees neither has nothing to wait for)
+        ASKING.store(EXPECTING.load(Ordering::SeqCst), Ordering::SeqCst);
+        let was = EXPECTING.swap(0, Ordering::SeqCst);
+        ASKING.fetch_or(was, Ordering::SeqCst);
+        if was != 0 || always {
+            // (read first: a batch already here clears what need not be said of it, and said again it would take that one.
+            // Only read: an acknowledgement written now could be noted as unheard and then said twice)
+            let mine = if UNACKED.load(Ordering::SeqCst) != 0 {
+                read(conn).1
+            } else {
+                0
+            };
+            // (with what the server could not be told, or it sends nothing more of those)
+            let taken = mine | UNACKED.swap(0, Ordering::SeqCst);
+            if !rt::pid::sync(conn, taken) {
+                UNACKED.fetch_or(taken, Ordering::SeqCst);
+                EXPECTING.fetch_or(was, Ordering::SeqCst);
+            }
+            // (refused or not: what is already written is taken in)
+            take_in(conn);
         }
-        any
+        ASKING.store(0, Ordering::SeqCst);
     })
 }
 
@@ -212,6 +333,8 @@ pub fn ring() {
 /// In a `fork` child: the copied handles are closed; it makes its own.
 pub fn fork_child() {
     UNACKED.store(0, Ordering::SeqCst);
+    EXPECTING.store(0, Ordering::SeqCst);
+    ASKING.store(0, Ordering::SeqCst);
     ASKED.reset();
     let bell = BELL_EVENT.swap(0, Ordering::SeqCst);
     if bell != 0 {

@@ -23368,7 +23368,7 @@ fn a_thousand_signals_to_a_stopped_program_are_not_lost_as_a_set() -> Outcome {
     // (bounded: a server that wrote for ever fails here)
     for _ in 0..10_000 {
         match rt::pid::pushed(p.conn) {
-            Some(rt::pid::Push::Signal(s)) => got |= 1 << (s - 1),
+            Some(rt::pid::Push::Signal { sig, .. }) => got |= 1 << (sig - 1),
             Some(_) => {}
             None if got & sent == sent || sys::clock_get() >= until => break,
             None => {
@@ -23402,9 +23402,9 @@ fn a_thousand_signals_to_a_stopped_program_are_not_lost_as_a_set() -> Outcome {
     let until = sys::clock_get() + 5000;
     for _ in 0..10_000 {
         match rt::pid::pushed(q.conn) {
-            Some(rt::pid::Push::Signal(s)) => {
+            Some(rt::pid::Push::Signal { sig, .. }) => {
                 n += 1;
-                late |= s == 12;
+                late |= sig == 12;
             }
             Some(_) => {}
             None if late || sys::clock_get() >= until => break,
@@ -23517,21 +23517,109 @@ fn a_push_refused_for_room_is_asked_for() -> Outcome {
         rt::pid::take(conn, &asked, &mut |p| got.push(p)).is_ok(),
         "asked again"
     );
-    ensure_eq!(got, [rt::pid::Push::Signal(USR1)], "what was held");
+    ensure!(
+        matches!(got[..], [rt::pid::Push::Signal { sig: USR1, .. }]),
+        "what was held: {got:?}"
+    );
     ensure!(rt::pid::ack(conn, 1 << (USR1 - 1)), "taken");
     pid_signal(shell.conn, held.pid, USR1).map_err(|e| pid_err(e, line!()))?;
     ok(
         sys::object_wait(conn, signals::READABLE, sys::clock_get() + 5000),
         "written again",
     )?;
-    ensure_eq!(
-        (
-            rt::pid::pushed(conn),
-            sys::object_signals(conn).a1 as u32 & ASK
-        ),
-        (Some(rt::pid::Push::Signal(USR1)), 0),
-        "written, and nothing to ask"
+    let (wrote, ask) = (
+        rt::pid::pushed(conn),
+        sys::object_signals(conn).a1 as u32 & ASK,
     );
+    ensure!(
+        matches!(wrote, Some(rt::pid::Push::Signal { sig: USR1, .. })) && ask == 0,
+        "written, and nothing to ask: {wrote:?} {ask:#x}"
+    );
+    Ok(())
+}
+
+/// What `conn` is next written of queued or bare signals: the values of signal 34 are added to `got`, and they are acknowledged.
+fn pid_queued(conn: u64, got: &mut Vec<u64>, want: usize) -> Result<(), Detail> {
+    let until = sys::clock_get() + 5000;
+    for _ in 0..10_000 {
+        if got.len() >= want {
+            return Ok(());
+        }
+        match rt::pid::pushed(conn) {
+            Some(rt::pid::Push::Queued {
+                sig: 34,
+                n,
+                records,
+                ..
+            }) => {
+                got.extend(records.iter().take(n as usize).map(|r| r.value));
+                rt::pid::ack(conn, 1 << 33);
+            }
+            Some(_) => {}
+            None if sys::clock_get() >= until => break,
+            None => {
+                sys::object_wait(conn, signals::READABLE, until);
+            }
+        }
+    }
+    Err(detail("the queued signals were not all written"))
+}
+
+/// SGN8: a queued signal is memory of its sender's: at its limit `sigqueue` is refused, the target is as able to be signalled as
+/// before and gets what was queued, and what it takes is the sender's again.
+fn a_sender_at_its_limit_gets_eagain_and_the_target_is_unhurt() -> Outcome {
+    use proto::pid::{op, queue, status, Reply, Request};
+    let pids = PidRig::start()?;
+    let shell = pids.child(pids.conn, 0, None)?;
+    let target = pids.child(shell.conn, 0, None)?;
+    rt::pid::sets(target.conn, 1 << 33, 0, 0).map_err(|e| pid_err(e, line!()))?;
+    // (the sender's queued signals are charged where its stash is made: a job of its own here)
+    let (_root, job) = ipc_limited_job(u64::MAX)?;
+    let c = ok(sys::channel_create_in(job), "a stash in the job")?;
+    let mut rep = [0u8; proto::pid::REPLY_BYTES];
+    let mut req = Request {
+        a: target.pid,
+        b: 34,
+        x: [0, u64::from(-1i32 as u32), 0],
+        ..Request::new(op::QUEUE)
+    };
+    req.flags = queue::STASH;
+    let (n, _) = rt::rpc::call_whole(
+        shell.conn,
+        &req.to_bytes(),
+        &[c.a1 as u64, c.a2 as u64],
+        &mut rep,
+        &mut [],
+        sys::clock_get() + 5000,
+    )
+    .map_err(|_| detail("QUEUE with its stash"))?;
+    ensure_eq!(
+        Reply::decode(&rep[..n]).map(|r| r.status),
+        Some(status::OK),
+        "the first"
+    );
+    let mut limits = OPEN_LIMITS;
+    limits[5] = job_use(job, R::IpcBytes)?.0 + 64 * 1024;
+    ok(sys::job_set_limits(job, &limits), "the job's IPC limit")?;
+    let send = |v: u64| rt::pid::queue(shell.conn, target.pid, 34, -1, v);
+    let mut queued = 1u64;
+    let refused = loop {
+        match send(queued) {
+            Ok(_) if queued < 10_000 => queued += 1,
+            other => break other,
+        }
+    };
+    ensure_eq!(refused, Err(status::LIMIT), "at the limit, after {queued}");
+    ensure!(queued > 8, "the limit is no fixed count: {queued}");
+    // (another sender is not hurt, and nor is the target)
+    let other = pids.child(shell.conn, 0, None)?;
+    rt::pid::queue(other.conn, target.pid, 34, -1, 1_000_000).map_err(|e| pid_err(e, line!()))?;
+    let mut got = Vec::new();
+    pid_queued(target.conn, &mut got, queued as usize + 1)?;
+    let mut want: Vec<u64> = (0..queued).collect();
+    want.push(1_000_000);
+    ensure_eq!(got, want, "every one queued, in order");
+    send(queued).map_err(|e| pid_err(e, line!()))?;
     Ok(())
 }
 
@@ -23900,7 +23988,10 @@ fn a_signal_between_prepare_and_commit_is_delivered_once() -> Outcome {
     rt::pid::sets(old.conn, usr1 | usr2, 0, 0).map_err(|e| pid_err(e, line!()))?;
     ensure_eq!(pid_signal(sender.conn, old.pid, 12), Ok(d::KEPT), "sent");
     ensure!(
-        matches!(pid_next_push(old.conn), Some(rt::pid::Push::Signal(12))),
+        matches!(
+            pid_next_push(old.conn),
+            Some(rt::pid::Push::Signal { sig: 12, .. })
+        ),
         "pushed, and not acknowledged"
     );
     // (the koid that names the PID, which its parent goes on using)
@@ -23927,7 +24018,7 @@ fn a_signal_between_prepare_and_commit_is_delivered_once() -> Outcome {
     let mut got = Vec::new();
     for _ in 0..3 {
         match pid_next_push(fresh) {
-            Some(rt::pid::Push::Signal(s)) => got.push(s),
+            Some(rt::pid::Push::Signal { sig, .. }) => got.push(sig),
             _ => return Err(msg_at(line!())),
         }
     }
@@ -71789,6 +71880,31 @@ fn sigasync_case(case: &[u8], want: &str) -> Outcome {
     Ok(())
 }
 
+/// SGN8: one case of `libc/tests/c/sigrt.c`, which prints exactly `want`.
+fn sigrt_case(case: &[u8], want: &str) -> Outcome {
+    let (code, out) = ctest_case_out(&[b"ctest", b"sigrt", case], u64::MAX, None, true, true)?;
+    if code != 0 || out != want.as_bytes() {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "ctest sigrt");
+    ensure!(out == want.as_bytes(), "the transcript");
+    Ok(())
+}
+
+/// SGN8: `sigqueue`, `pthread_sigqueue` and real-time signals as on Linux (`sigrt.expected`): order, values, senders, a `signalfd`,
+/// timers, and what is queued carried across `exec`.
+fn a_c_programs_queued_signals_are_as_the_hosts() -> Outcome {
+    sigrt_case(b"run", include_str!("../../../libc/tests/c/sigrt.expected"))
+}
+
+/// SGN8: ten thousand queued signals, sent faster than they are taken, arrive once each, in order.
+fn ten_thousand_queued_signals_arrive_in_order() -> Outcome {
+    sigrt_case(
+        b"many",
+        "ten thousand: 10000 of 10000 in order\nten thousand: left -1 errno 1\n",
+    )
+}
+
 /// SGN4: `pthread_kill` of a thread that never enters the library runs the handler on it.
 fn a_spinning_thread_runs_a_handler() -> Outcome {
     sigasync_case(
@@ -72066,9 +72182,8 @@ fn ctest_case_bundle(
     }
     // (who is at the other end of a socket is the process server's to say: SGN7)
     let pids = match (args.get(1), args.get(2)) {
-        (Some(&b"scm") | Some(&b"exec"), _) | (_, Some(&b"abandoned") | Some(&b"lostspawn")) => {
-            Some(PidRig::start()?)
-        }
+        (Some(&b"scm") | Some(&b"exec") | Some(&b"sigrt"), _)
+        | (_, Some(&b"abandoned") | Some(&b"lostspawn")) => Some(PidRig::start()?),
         _ => None,
     };
     let mut reservation = match &pids {
@@ -75602,7 +75717,7 @@ fn open_posix_fork_cases_match_the_host() -> Outcome {
     Ok(())
 }
 
-/// SGN4: the Open POSIX Test Suite's `pthread_kill`, `pthread_cancel` and `sigsuspend` cases (`pts.signals.list`), each in a forked child: every
+/// SGN4, SGN8: the Open POSIX Test Suite's signal cases (`pts.signals.list`), each in a forked child: every
 /// one passes, by its own verdict.
 fn open_posix_signal_cases_pass() -> Outcome {
     let got = run_pts(b"signals")?;
@@ -75614,7 +75729,7 @@ fn open_posix_signal_cases_pass() -> Outcome {
             failed = true;
         }
     }
-    let all = got.lines().any(|l| l == "pts: 19 of 19 passed");
+    let all = got.lines().any(|l| l == "pts: 40 of 40 passed");
     if failed || !all {
         for line in got.lines() {
             println!("{line}");
@@ -83837,6 +83952,18 @@ pub fn app_main() -> i32 {
         (
             "a_push_refused_for_room_is_asked_for",
             a_push_refused_for_room_is_asked_for,
+        ),
+        (
+            "a_c_programs_queued_signals_are_as_the_hosts",
+            a_c_programs_queued_signals_are_as_the_hosts,
+        ),
+        (
+            "ten_thousand_queued_signals_arrive_in_order",
+            ten_thousand_queued_signals_arrive_in_order,
+        ),
+        (
+            "a_sender_at_its_limit_gets_eagain_and_the_target_is_unhurt",
+            a_sender_at_its_limit_gets_eagain_and_the_target_is_unhurt,
         ),
         (
             "a_listen_needs_a_life_of_its_own",

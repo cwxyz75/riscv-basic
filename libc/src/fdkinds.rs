@@ -579,15 +579,14 @@ unsafe fn read_signals(s: &SignalSet, out: *mut u8, n: usize, flags: &Shared) ->
     loop {
         let mut done = 0;
         while done < room {
-            let Some((signo, from, timer)) =
-                crate::sig::take_pending(s.mask.load(Ordering::SeqCst))
+            let Some((signo, from)) = crate::sig::take_pending(s.mask.load(Ordering::SeqCst))
             else {
                 break;
             };
             let info = Siginfo {
                 signo: signo as u32,
                 errno: 0,
-                code: i32::from(from.code),
+                code: from.code,
                 pid: from.pid,
                 uid: if from.pid != 0 {
                     crate::compat::getuid()
@@ -597,12 +596,12 @@ unsafe fn read_signals(s: &SignalSet, out: *mut u8, n: usize, flags: &Shared) ->
                 fd: 0,
                 tid: 0,
                 band: 0,
-                overrun: timer.map_or(0, |t| t.overrun as u32),
+                overrun: from.timer.map_or(0, |t| t.overrun as u32),
                 trapno: 0,
                 status: i32::from(from.status),
                 rest: {
-                    // (`ssi_int` and `ssi_ptr`: a timer's value)
-                    let value = timer.map_or(0, |t| t.value) as u64;
+                    // (`ssi_int` and `ssi_ptr`: `sigqueue`'s value, or a timer's)
+                    let value = if signo == 17 { 0 } else { from.value };
                     let mut rest = [0; 84];
                     rest[..4].copy_from_slice(&(value as u32).to_le_bytes());
                     rest[4..12].copy_from_slice(&value.to_le_bytes());

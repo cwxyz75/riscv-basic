@@ -152,6 +152,7 @@ pub(crate) fn unregister(t: &SignalState, tid: u64) {
     t.gone.store(1, Ordering::SeqCst);
     let listed = t.listed.swap(0, Ordering::SeqCst);
     let at = name(t);
+    crate::sig::drop_queued(&mut h, t);
     let threads = h.threads();
     // (the first thread was never registered for the lists, nor one whose registration was refused: neither gives up room it did not take)
     if !crate::sig::is_initial(t) && threads.tids.get(&tid) == Some(&at) {
@@ -311,6 +312,30 @@ pub(crate) fn send_thread(h: &mut Held<'_>, t: &SignalState, sig: c_int, timer: 
         kick(t, !blocked);
     }
     false
+}
+
+/// The signals of `bits` are no longer pending for any thread.
+pub(crate) fn clear_pending(h: &mut Held<'_>, bits: u64) {
+    for &at in h.threads().tids.values() {
+        // SAFETY: a thread on the map is alive under the lock.
+        unsafe { state(at) }
+            .pending
+            .fetch_and(!bits, Ordering::SeqCst);
+    }
+}
+
+/// Interrupt every thread but this one: each looks again.
+pub(crate) fn rouse(h: &mut Held<'_>) {
+    let me = name(crate::sig::me());
+    for &at in h.threads().tids.values().filter(|&&at| at != me) {
+        // SAFETY: a thread on the map is alive under the lock.
+        let t = unsafe { state(at) };
+        t.poke.swap(1, Ordering::SeqCst);
+        let handle = t.handle.load(Ordering::SeqCst);
+        if handle != 0 {
+            sys::thread_interrupt(handle);
+        }
+    }
 }
 
 /// Interrupt every thread asleep until a wall-clock time (`SignalState::realwait`): its sleep ends, and it looks at the clock again.

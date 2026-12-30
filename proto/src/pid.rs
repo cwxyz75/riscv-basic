@@ -27,7 +27,7 @@
 //! | `SETPGID` | a process | | `a`: PID (0: the caller), `b`: group (0: the PID's own) | |
 //! | `SETSID` | a process | | | `a`: the session |
 //! | `GETPG` | a process | | `a`: PID (0: the caller) | `x`: group, session |
-//! | `ACK` | a process | | `x[0]`: the signals taken | none |
+//! | `ACK` | a process | | `x[0]`: the signals taken; asked as a call it is answered after what it let through is written | none |
 //! | `PIDFD` | a process | | `a`: PID | handle: the process (INSPECT, WAIT, TRANSFER, DUPLICATE); `x[0]`, `x[1]`: the PID's koid, low and high (below) |
 //! | `TICKET` | a process | the server's end of a ticket | `x[0]`: the koid of the end the ticket is to arrive at | |
 //! | `WHO` | a process | the ticket | `x[0]`: the koid of the end it arrived at | `a`: the PID that asked for it, if it was for that end, it still lives and the caller's view holds it |
@@ -53,6 +53,16 @@
 //!
 //! **The PID's koid** is the koid of the first process bound to it: it names the PID for as long as the entry lives, whatever `exec`s
 //! it makes (`SIGNAL` with [`signal::KOID`]).
+//!
+//! | `QUEUE` | a process | with [`queue::STASH`], a new stash: the two ends of a channel the caller made | `flags`, `a`: PID, `b`: signal (0 to ask; one below 34 is not queued: the first pending one keeps its value), `x[0]`: the value, `x[1]`: `si_code` (0 `SI_USER`, -1 `SI_QUEUE`) | `a`: [`disposition`]; [`status::NEED_STASH`], [`status::LIMIT`] |
+//! | `RETURN` | a process | | `x[0]`: a real-time signal, `x[1]`: how many records of the batch of it written here were taken: the batch is given back (before `EXEC_COMMIT`) | none |
+//!
+//! **Queued real-time signals** (SGN8). `sigqueue` of a signal the target catches or blocks puts a record in the target's queue. The
+//! records of one sender for one target and signal are messages in a **stash**: a channel the sender made, whose two ends it hands to
+//! the server with the first one ([`status::NEED_STASH`] says one is wanted), so that the kernel charges each queued record to the
+//! sender's job and refuses at its limit ([`status::LIMIT`], EAGAIN). The server writes up to 32 of them in one [`push::QUEUED`], and
+//! the next message of that signal once it is acknowledged (`ACK` of the signal's bit), when the records leave the stash and the
+//! charge returns.
 //!
 //! **What the server writes to a process's connection** unasked (the replies to its calls are never in the queue, so whatever is there to
 //! read is one of these): a [`Reply`] with `txid` 0 and `status` a [`push`] code. A signal stays pending until the process says `ACK`; if
@@ -115,9 +125,13 @@ pub mod op {
     pub const CHILDREN: u16 = 28;
     /// A child that ended without ever being a process, under the PID the caller reserved for it.
     pub const ENDED: u16 = 29;
-    pub const TERMINAL: u16 = 30;
-    pub const TCSETPGRP: u16 = 31;
-    pub const TCGETPGRP: u16 = 32;
+    pub const QUEUE: u16 = 30;
+    /// `x[0]` a real-time signal, `x[1]` how many records of the batch of it that was written here were taken: the batch is given
+    /// back (before `EXEC_COMMIT`). Written and not answered.
+    pub const RETURN: u16 = 31;
+    pub const TERMINAL: u16 = 32;
+    pub const TCSETPGRP: u16 = 33;
+    pub const TCGETPGRP: u16 = 34;
 }
 
 /// **The terminal's channel** (SGN10): one end is `consoled`'s, the other `pidd`'s ([`op::TERMINAL`]). No message is written on it. `consoled`
@@ -214,6 +228,17 @@ pub mod exec {
 /// "ask me" ([`op::FETCH`]). The holder clears it before it asks.
 pub const ASK: u32 = 1 << 24;
 
+/// The flags of `QUEUE`.
+pub mod queue {
+    /// The request carries a new stash: the writing end, then the reading end.
+    pub const STASH: u16 = 1;
+}
+
+/// The bytes of one record of a [`push::QUEUED`]: `si_code` (4 bytes), 4 of zero, the value (8).
+pub const RECORD_BYTES: usize = 16;
+/// The bytes of the most records one message carries.
+pub const BATCH_BYTES: usize = 32 * RECORD_BYTES;
+
 /// The flags of `SIGNAL`.
 pub mod signal {
     /// Only if the PID is still the process with this koid (a `pidfd`).
@@ -224,7 +249,8 @@ pub mod signal {
 
 /// The `status` of what the server writes unasked.
 pub mod push {
-    /// `a`: the signal.
+    /// `a`: the signal in the low byte and its `si_code` (an `i8`) in the next, `b`: the sender's PID (0: none), `x[1]` and `x[2]`:
+    /// the low and high halves of the value.
     pub const SIGNAL: i32 = 1;
     /// `a`: the new parent (0: not in view).
     pub const PPID: i32 = 2;
@@ -243,6 +269,9 @@ pub mod push {
     pub const MOVED: i32 = 8;
     /// `a`: a reservation `CHILDREN` told of that was not used: there is no such child.
     pub const GONE: i32 = 9;
+    /// Queued real-time signals of one sender: `a`: the signal, `b`: the sender's PID, `x[1]`: how many; then that many records of
+    /// [`super::RECORD_BYTES`]. `x[0]`: 1 if more of the signal are queued behind these (written once these are acknowledged).
+    pub const QUEUED: i32 = 10;
 }
 
 /// The flags of `HELLO`.
@@ -285,12 +314,16 @@ pub mod status {
     pub const PERMISSION: i32 = 7;
     /// `SETPGID` of a child that runs its own image (EACCES).
     pub const ACCESS: i32 = 8;
+    /// `QUEUE`: send a stash with the request.
+    pub const NEED_STASH: i32 = 9;
+    /// `QUEUE`: the sender cannot pay for one more queued signal (EAGAIN).
+    pub const LIMIT: i32 = 10;
     /// The caller's session has no controlling terminal (ENOTTY).
-    pub const NO_TERMINAL: i32 = 9;
+    pub const NO_TERMINAL: i32 = 11;
     /// `TCSETPGRP` from a background group: SIGTTOU was sent to it; ask again once it goes on (EINTR where it is caught).
-    pub const BACKGROUND: i32 = 10;
+    pub const BACKGROUND: i32 = 12;
     /// `TCSETPGRP` from an orphaned background group, which no signal could ever set going again (EIO).
-    pub const ORPHANED: i32 = 11;
+    pub const ORPHANED: i32 = 13;
 }
 
 /// Flags of [`op::TCSETPGRP`].
