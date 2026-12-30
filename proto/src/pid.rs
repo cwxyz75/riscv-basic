@@ -85,10 +85,21 @@ pub mod op {
     pub const PIDFD: u16 = 17;
     pub const TICKET: u16 = 18;
     pub const WHO: u16 = 19;
-    pub const EXEC_PREPARE: u16 = 20;
-    pub const EXEC_COMMIT: u16 = 21;
-    pub const EXEC_ABORT: u16 = 22;
-    pub const EXEC_WHO: u16 = 23;
+    // (20 was `FORWARD`, gone with a true `exec`)
+    /// Ask for what the server holds for this connection (after [`super::ASK`]): `x[0]` is how many messages the caller has had this
+    /// way. The reply is the next one ([`super::push`]'s status in `a`, bit 31 of it a released child; what the push has in `a`, `b`
+    /// and `x[0]` to `x[2]` is in `b`, `x[0]` and `x[1..=2]`) and in `x[3]` the number with it; `a` 0 when there is nothing.
+    pub const FETCH: u16 = 21;
+    /// The caller listens on a channel. Handles: a duplicate of its receiving end (which shows it holds it; the server takes its koid
+    /// and closes it) and one end of a channel whose other end the caller keeps while it listens. A second `LISTEN` on the same end
+    /// replaces the first.
+    pub const LISTEN: u16 = 22;
+    /// Who listens on the channel end of koid `x[0]` (the peer of the end a connector holds): `a`, or `NO_PROCESS`.
+    pub const LISTENER: u16 = 23;
+    pub const EXEC_PREPARE: u16 = 24;
+    pub const EXEC_COMMIT: u16 = 25;
+    pub const EXEC_ABORT: u16 = 26;
+    pub const EXEC_WHO: u16 = 27;
 }
 
 /// The flags of `EXEC_COMMIT`.
@@ -96,6 +107,10 @@ pub mod exec {
     /// The request's second handle is the new program's strings.
     pub const STRINGS: u16 = 1;
 }
+
+/// The user signal bit the server raises on the connection's holder's end when it cannot write to it for want of memory or quota:
+/// "ask me" ([`op::FETCH`]). The holder clears it before it asks.
+pub const ASK: u32 = 1 << 24;
 
 /// The flags of `SIGNAL`.
 pub mod signal {
@@ -113,7 +128,8 @@ pub mod push {
     pub const PPID: i32 = 2;
     /// `a`: the new process group.
     pub const PGRP: i32 = 3;
-    /// `a`: the child, `b`: its exit code, `x[0]`: 1 if its entry is gone (the parent ignores SIGCHLD).
+    /// `a`: the child, `b`: its exit code, `x[0]`: 1 if its entry is gone (the parent ignores SIGCHLD), `x[1]` and `x[2]`: the low
+    /// and high halves of the koid of its process, which names it to `REAP` (its PID may be another's by then).
     pub const EXITED: i32 = 4;
     /// `a`: the child, `b`: the signal that stopped it.
     pub const STOPPED: i32 = 5;

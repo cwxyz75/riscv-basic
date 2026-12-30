@@ -636,7 +636,7 @@ impl Set {
         };
         let mut st = self.state.lock();
         if !st.channel && channel != 0 {
-            edge(channel, sg::READABLE, KEY_CHANNEL)?;
+            edge(channel, crate::reactor::HEARS, KEY_CHANNEL)?;
             st.channel = true;
         }
         // (with one thread, nobody starts a child while it sleeps)
@@ -1680,12 +1680,15 @@ unsafe fn with_mask(sigmask: *const u64, wait: impl FnOnce() -> c_int) -> c_int 
         return wait();
     }
     // SAFETY: the caller's set.
-    let old = crate::sig::swap_blocked(unsafe { *sigmask });
+    let held = match crate::sig::mask_for_wait(unsafe { *sigmask }) {
+        Ok(h) => h,
+        Err(e) => return fail(e),
+    };
     let mut r = wait();
     if r == 0 && crate::sig::deliver().ran {
         r = fail(EINTR);
     }
-    crate::sig::restore_blocked(old);
+    crate::sig::mask_after_wait(held);
     r
 }
 

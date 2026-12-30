@@ -347,7 +347,8 @@ extern "C" fn __os_setjmp_mark(env: *mut u64) -> c_int {
         env.add(DEPTH_WORD).write(
             u64::from(me.depth.load(Ordering::Relaxed))
                 | u64::from(me.calling.load(Ordering::Relaxed)) << 32
-                | u64::from(me.cancel.load(Ordering::Relaxed) & crate::cancel::POINT != 0) << 33,
+                | u64::from(me.cancel.load(Ordering::Relaxed) & crate::cancel::POINT != 0) << 33
+                | u64::from(me.nest.load(Ordering::Relaxed)) << 34,
         );
     }
     0
@@ -357,6 +358,19 @@ extern "C" fn __os_setjmp_mark(env: *mut u64) -> c_int {
 /// the depth is the frame's.
 #[no_mangle]
 extern "C" fn __os_longjmp_mark(env: *const u64) {
+    // (a jump to where no more handlers run than when a wait under a mask of its own began leaves that wait for good, whether or not the
+    // mask is saved; one inside a handler the wait ran does not. Nothing is told here: what follows tells the mask then in force)
+    // SAFETY: a `jmp_buf` is `JMP_BUF_WORDS` words.
+    let (frames, nest) = unsafe {
+        (
+            (env.add(PARKED_WORD).read() >> 32) as u32,
+            (env.add(DEPTH_WORD).read() >> 34) as u32,
+        )
+    };
+    if frames + nest <= me().masked_at.load(Ordering::Relaxed) {
+        me().masked_was.store(0, Ordering::SeqCst);
+    }
+    me().nest.store(nest, Ordering::Relaxed);
     // SAFETY: a `jmp_buf` is `JMP_BUF_WORDS` words.
     if unsafe { env.add(MASK_SAVED_WORD).read() } != 0 {
         // (the entry is left before the jump: a signal the mask lets in is delivered first, as with glibc)
@@ -663,6 +677,8 @@ pub(crate) fn is_initial(t: &SignalState) -> bool {
 
 /// Count `t` as blocking `mask`. True if a signal is now blocked by all that was not, or the other way.
 fn count(t: &SignalState, mask: u64) -> bool {
+    // (under a call's temporary mask, what the mask that comes back blocks is told as blocked too: [`mask_for_wait`])
+    let mask = mask | t.masked_was.load(Ordering::SeqCst);
     // (a `vfork` child's mask is undone when it goes: nothing of it is counted)
     if crate::spawn::in_vfork_child() {
         return false;
@@ -1072,6 +1088,75 @@ pub fn swap_blocked(mask: u64) -> u64 {
     old
 }
 
+/// The signals whose default, not caught and not ignored, ends or stops the program: those of which the server must be told.
+fn default_acts() -> u64 {
+    use cfmt::sigtab::Action;
+    let t = TABLE.lock();
+    (1..=64)
+        .filter(|&s| {
+            t.handler[s as usize] == SIG_DFL
+                && !matches!(
+                    cfmt::sigtab::default_action(s),
+                    Action::Ignore | Action::Continue
+                )
+        })
+        .fold(0, |set, s| set | bit(s))
+}
+
+/// The mask of a call that waits under one of its own, and what was there: [`mask_after_wait`] puts it back.
+pub struct WaitMask {
+    old: u64,
+    temp: u64,
+    was: u64,
+}
+
+/// Block exactly `mask` for a call that waits (`sigsuspend`, `ppoll` and the like). **The server is never told of less than the mask that
+/// comes back**: it is told what either blocks, so that putting the old one back can leave it holding too much (it then sends the program
+/// what it would have acted on, and the program acts) and never too little. So a call that only lets signals in tells it nothing, and one that
+/// blocks more, which it cannot be told of, is refused (`ENOMEM`) with the mask as it was.
+pub fn mask_for_wait(mask: u64) -> Result<WaitMask, c_int> {
+    let me = me();
+    let old = me.mask.load(Ordering::SeqCst);
+    let temp = mask & !(bit(SIGKILL) | bit(SIGSTOP));
+    // (a signal let in whose default acts is held by the server while this waits, and sent: someone must read that)
+    let server = crate::pids::conn() != 0 && !crate::spawn::in_vfork_child();
+    if server && old & !temp & default_acts() != 0 {
+        crate::sigthread::need(false).map_err(|_| 12)?;
+    }
+    let was = me.masked_was.fetch_or(old, Ordering::SeqCst);
+    if was == 0 {
+        me.masked_at.store(
+            me.frames.load(Ordering::Relaxed) + me.nest.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+    }
+    me.mask.store(temp, Ordering::SeqCst);
+    crate::sigsend::masks_changed(old);
+    let held = WaitMask { old, temp, was };
+    if recount(me) && !crate::pids::publish() {
+        mask_after_wait(held);
+        return Err(12);
+    }
+    if old & !temp != 0 {
+        crate::reactor::check();
+    }
+    Ok(held)
+}
+
+/// Put back the mask [`mask_for_wait`] found. The errno of the call the mask was for stays.
+pub fn mask_after_wait(held: WaitMask) {
+    let e = errno::get();
+    let me = me();
+    me.mask.store(held.old, Ordering::SeqCst);
+    me.masked_was.store(held.was, Ordering::SeqCst);
+    crate::sigsend::masks_changed(held.temp);
+    mask_changed();
+    if held.temp & !held.old != 0 {
+        crate::reactor::check();
+    }
+    errno::set(e);
+}
+
 /// What `deliver` did.
 pub struct Delivered {
     /// At least one handler ran.
@@ -1191,6 +1276,8 @@ fn deliver_from(mut look: bool) -> Delivered {
                 }
             }
             f => {
+                // (a wait for a child that this thread is inside is not looking while the handler runs: what it was woken for is another's)
+                crate::spawn::abandon_waits();
                 me.mask.store(blocked, Ordering::SeqCst);
                 crate::sigsend::masks_changed(mask);
                 mask_changed();
@@ -1205,6 +1292,7 @@ fn deliver_from(mut look: bool) -> Delivered {
                     me.calling.store(1, Ordering::SeqCst);
                 }
                 // (the handler is the program's code: depth 0, and what it calls is an entry of its own)
+                me.nest.fetch_add(1, Ordering::Relaxed);
                 callback(|| {
                     let mut call = || {
                         if flags & SA_SIGINFO != 0 {
@@ -1227,6 +1315,7 @@ fn deliver_from(mut look: bool) -> Delivered {
                         None => call(),
                     }
                 });
+                me.nest.fetch_sub(1, Ordering::Relaxed);
                 me.calling.store(calling, Ordering::SeqCst);
                 // (what the handler's own calls left is not the interrupted function's)
                 me.cancel.fetch_and(!of_call, Ordering::SeqCst);
@@ -1604,7 +1693,7 @@ fn sleep_on_several(
             }
         }
         let conn = crate::pids::conn();
-        if reads && !room(sys::port_bind(port, conn, sg::READABLE, OTHER_KEY)) {
+        if reads && !room(sys::port_bind(port, conn, crate::reactor::HEARS, OTHER_KEY)) {
             break 'wait Some(Wait::NoRoom);
         }
         if children && !crate::spawn::bind_children(port, OTHER_KEY) {
@@ -2233,10 +2322,16 @@ pub unsafe extern "C" fn sigpending(set: *mut u64) -> c_int {
 pub unsafe extern "C" fn sigsuspend(mask: *const u64) -> c_int {
     let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
-    let old = swap_blocked(*mask);
-    while !matches!(wait_any(&[], u64::MAX, false), Wait::Interrupted) {}
-    restore_blocked(old);
-    errno::set(EINTR);
+    let held = match mask_for_wait(*mask) {
+        Ok(h) => h,
+        Err(e) => {
+            errno::set(e);
+            return -1;
+        }
+    };
+    let why = wait_for_a_handler();
+    mask_after_wait(held);
+    errno::set(why);
     -1
 }
 
@@ -2244,9 +2339,29 @@ pub unsafe extern "C" fn sigsuspend(mask: *const u64) -> c_int {
 pub extern "C" fn pause() -> c_int {
     let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
-    while !matches!(wait_any(&[], u64::MAX, false), Wait::Interrupted) {}
-    errno::set(EINTR);
+    errno::set(wait_for_a_handler());
     -1
+}
+
+/// `pause` and `sigsuspend`: until a handler has run (`EINTR`), or what the server holds for this process cannot be asked for (`ENOMEM`).
+fn wait_for_a_handler() -> c_int {
+    loop {
+        // (read before the look: what it, or another thread's, brings after this ends the wait below)
+        let change = crate::reactor::changes();
+        crate::reactor::check();
+        // (what is due runs, whatever else could not be asked for: read first, so that a refusal that comes with a signal after the
+        // delivery is found by the next pass, which the refusal wakes)
+        let refused = crate::reactor::refused();
+        if deliver().ran {
+            return EINTR;
+        }
+        if refused {
+            return 12;
+        }
+        if matches!(wait_change(change, u64::MAX, false), Wait::Interrupted) {
+            return EINTR;
+        }
+    }
 }
 
 #[no_mangle]
@@ -2433,9 +2548,9 @@ pub extern "C" fn killpg(pgrp: c_int, sig: c_int) -> c_int {
 }
 
 /// Take the lowest-numbered pending signal in `set` (they should be blocked), waiting until `deadline` (absolute ms; `u64::MAX`
-/// for ever, 0 for a look only): the signal, and a timer's value if it was one's. `Err(true)`: a handler ran first; `Err(false)`: the time
-/// passed first.
-fn wait_for(set: u64, deadline: u64) -> Result<(c_int, Option<usize>), bool> {
+/// for ever, 0 for a look only): the signal, and a timer's value if it was one's. The errno: `EINTR` (a handler ran first), `EAGAIN`
+/// (the time passed first), `ENOMEM` (what the server holds cannot be asked for).
+fn wait_for(set: u64, deadline: u64) -> Result<(c_int, Option<usize>), c_int> {
     let wanted = set & !(bit(SIGKILL) | bit(SIGSTOP));
     loop {
         // (read before the pending set is looked at: a signal posted after this ends the wait below)
@@ -2453,15 +2568,18 @@ fn wait_for(set: u64, deadline: u64) -> Result<(c_int, Option<usize>), bool> {
         if let Some(got) = got {
             return Ok(got);
         }
+        if crate::reactor::refused() {
+            return Err(12);
+        }
         let now = rt::sys::clock_get();
         if now >= deadline {
-            return Err(false);
+            return Err(11);
         }
         // (a signal another thread raises rings the change bell (`raise`): the wait has no tick, only the caller's own deadline, NR13)
         if matches!(wait_change(change, deadline, false), Wait::Interrupted) {
             // (the handler was another signal's; `wanted` is looked at once more before the answer)
             if pending() & wanted == 0 || crate::cancel::interrupts() {
-                return Err(true);
+                return Err(EINTR);
             }
         }
     }
@@ -2476,9 +2594,13 @@ pub unsafe extern "C" fn sigwait(set: *const u64, sig: *mut c_int) -> c_int {
     let _ = crate::sigthread::need(false);
     // (`sigwait` has no EINTR: a handler of another signal runs and the wait goes on)
     loop {
-        if let Ok((n, _)) = wait_for(*set, u64::MAX) {
-            *sig = n;
-            return 0;
+        match wait_for(*set, u64::MAX) {
+            Ok((n, _)) => {
+                *sig = n;
+                return 0;
+            }
+            Err(12) => return 12,
+            Err(_) => {}
         }
         if crate::cancel::interrupts() {
             return EINTR; // (the thread ends as this returns)
@@ -2513,8 +2635,8 @@ pub unsafe extern "C" fn sigtimedwait(
             }
             n
         }
-        Err(interrupted) => {
-            errno::set(if interrupted { EINTR } else { 11 });
+        Err(e) => {
+            errno::set(e);
             -1
         }
     }

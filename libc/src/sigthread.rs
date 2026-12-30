@@ -207,7 +207,7 @@ fn start() -> Result<(), c_int> {
     // SAFETY: the block is new and no thread runs with it yet.
     unsafe { (*t).signal.mask.store(u64::MAX, Ordering::Relaxed) };
     let conn = crate::pids::conn();
-    if conn != 0 && sys::port_bind(port, conn, sg::READABLE, KEY_CHAN).status != 0 {
+    if conn != 0 && sys::port_bind(port, conn, crate::reactor::HEARS, KEY_CHAN).status != 0 {
         return fail(mem);
     }
     // (the wall clock's steps: what is armed or asleep for a wall-clock time is turned again)

@@ -1,6 +1,9 @@
 /* SGN9: `exec` keeps the process: its PID, parent and group, its children, its mask and ignored signals, what is pending, its file-creation mask
  * and its record locks. Run as `ctest exec <case>` (the suite) and, with -DSTANDALONE, on the host, where every case but `rust` runs and prints
  * what `exec.expected` holds. Each line begins with its case. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE /* (`struct ucred` on Linux) */
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -10,8 +13,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #ifndef STANDALONE
@@ -318,6 +323,43 @@ static void threads(void) {
     say("threads: one that execs while another starts and waits for programs", good == 4);
 }
 
+/* A listening socket crosses: whoever connects afterwards still learns the PID that listens. */
+static void listens(void) {
+    int ready[2];
+    struct sockaddr_un a;
+    memset(&a, 0, sizeof a);
+    a.sun_family = AF_UNIX;
+    strcpy(a.sun_path, "exec.sock");
+    unlink(a.sun_path);
+    if (pipe(ready)) return;
+    pid_t c = fork();
+    if (c == 0) {
+        int l = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (bind(l, (struct sockaddr *)&a, sizeof a) || listen(l, 1)) _exit(1);
+        int nums[] = {ready[1], l};
+        again("accepts", 2, nums);
+        _exit(127);
+    }
+    close(ready[1]);
+    char x;
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    int ok = read(ready[0], &x, 1) == 1 && connect(s, (struct sockaddr *)&a, sizeof a) == 0;
+#ifdef SO_PEERCRED
+    struct ucred u;
+    socklen_t n = sizeof u;
+    ok = ok && getsockopt(s, SOL_SOCKET, SO_PEERCRED, &u, &n) == 0 && u.pid == c;
+#endif
+    say("listener: its peers learn the same pid after an exec", ok && code_of(c) == 0);
+    close(s);
+    close(ready[0]);
+    unlink(a.sun_path);
+}
+
+static int accepts(int argc, char **argv) {
+    if (argc < 5 || write(atoi(argv[3]), "r", 1) != 1) return 1;
+    return accept(atoi(argv[4]), NULL, NULL) >= 0 ? 0 : 1;
+}
+
 static void reap_any(int s) {
     (void)s;
     int e = errno;
@@ -472,6 +514,7 @@ exec_test(int argc, char **argv)
     if (!strcmp(mode, "hop")) return hop(argc, argv);
     if (!strcmp(mode, "late")) return late();
     if (!strcmp(mode, "alarmed")) return alarmed(argc, argv);
+    if (!strcmp(mode, "accepts")) return accepts(argc, argv);
     if (!strcmp(mode, "job")) {
         again("job2", 0, NULL);
         return 1;
@@ -485,7 +528,7 @@ exec_test(int argc, char **argv)
         const char *name;
         void (*run)(void);
     } cases[] = {{"keeps", keeps}, {"failed", failed}, {"vfork", vforked}, {"signal", signalled}, {"locks", locks}, {"chain", chain},
-                 {"twice", twice}, {"threads", threads}, {"alarm", alarms}, {"handlers", handlers}};
+                 {"twice", twice}, {"threads", threads}, {"alarm", alarms}, {"handlers", handlers}, {"listener", listens}};
     for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++)
         if (!strcmp(mode, "all") || !strcmp(mode, cases[i].name)) cases[i].run();
     if (!strcmp(mode, "rust")) rust();

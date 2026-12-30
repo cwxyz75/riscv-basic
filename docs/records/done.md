@@ -630,3 +630,4 @@ deletes the item's file from `work/` and appends its line here. The first rows a
 | 2026-12-29 | D37 | S9-SPEC extension: listener Abort, NOT_LISTENING, LISTENER_SHUT | Adopted into S9-SPEC (amendment 2026-12-29, OD470); no code change. (PR #1539) |
 | 2026-12-29 | Q-WN6 | "channel_call, after its request was delivered, is refused the room to take the reply: what does it answer?" | Answer (a): the call is kept and answers NO_MEMORY with its id (OD474) (PR 1593) |
 | 2026-12-29 | Q-S9MEM | "S9-SPEC memory table: the row naming challenge-ACK limiters as a fixed table is stale since OD475" | The owner approved the correction; appended to S9-SPEC (OD478) (PR #1605) |
+| 2026-12-30 | Q-SGNPUSH | A message pidd cannot write for want of memory or quota has no event that ends the refusal; what should wake the program | Option A (manager, 2026-12-30): pidd holds what it cannot write and raises a signal bit; the client clears it and fetches (OD482). |

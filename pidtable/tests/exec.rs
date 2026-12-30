@@ -250,3 +250,20 @@ fn a_signal_during_an_exec_is_the_new_images() {
     t.exec_commit(f, 0, 0).unwrap();
     assert_eq!(t.setpgid(p, f, f), Err(pidtable::Error::Access));
 }
+
+/// A connection held for want of room (`ASK`) is handed nothing while its process is in an `exec`, and the new one starts written to.
+#[test]
+fn a_held_connection_is_handed_nothing_during_an_exec_and_the_new_one_is_written_to() {
+    let mut t = Table::new(()).unwrap();
+    let p = t.reserve(INIT, 0, ()).unwrap();
+    t.bind(p).unwrap();
+    t.set_sets(p, bit(USR1), 0, 0).unwrap();
+    while t.held(p).is_some() {}
+    t.signal(INIT, p, USR1).unwrap();
+    t.hold(p);
+    t.exec_prepare(p).unwrap();
+    assert_eq!(t.fetch(p, 0, &mut |_, _| {}), (None, 0));
+    assert!(t.next_message().is_none());
+    t.exec_commit(p, bit(USR1), 0).unwrap();
+    assert_eq!(t.next_message(), Some((p, Message::Signal(USR1))));
+}

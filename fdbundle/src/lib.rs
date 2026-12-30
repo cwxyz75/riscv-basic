@@ -237,6 +237,8 @@ pub enum Body<'a> {
     },
     /// The event whose koid is the process's deadlock token (1 handle). No numbers.
     LockToken,
+    /// A listening socket's registration with the process server, which an `exec` keeps (1 handle: the end it watches). No numbers.
+    Listening,
     /// A child that has not been waited for: its PID, group and process koid, where it is in its life ([`child`]) and the number that goes with
     /// that (the stop signal, or the exit code). 1 handle (its process) unless it has ended. No numbers.
     Child {
@@ -277,6 +279,7 @@ const K_KEPT: u16 = 15;
 const K_LOCK_OWNER: u16 = 16;
 const K_LOCK_TOKEN: u16 = 17;
 const K_CHILD: u16 = 18;
+const K_LISTENING: u16 = 19;
 
 /// The longest `struct sockaddr_un` a record carries (the family and 108 bytes of path).
 pub const MAX_UNIX_ADDR: usize = 110;
@@ -611,6 +614,7 @@ impl Writer {
             | Body::Kept { .. }
             | Body::LockOwner { .. }
             | Body::LockToken
+            | Body::Listening
             | Body::Child { .. } => return Err(Error::Invalid),
         };
         let first = numbers.len().min(MAX_NUMBERS);
@@ -673,6 +677,7 @@ impl Writer {
                 K_LOCK_OWNER
             }
             Body::LockToken => K_LOCK_TOKEN,
+            Body::Listening => K_LISTENING,
             Body::Child {
                 pid,
                 pgrp,
@@ -910,7 +915,7 @@ impl Decoder {
             K_EPOLL_REGS => (handles.is_empty(), 0, false),
             K_CWD => (handles.len() == 1, 0, false),
             K_KEPT => (handles.is_empty(), 0, false),
-            K_LOCK_OWNER | K_LOCK_TOKEN => (handles.len() == 1, 0, false),
+            K_LOCK_OWNER | K_LOCK_TOKEN | K_LISTENING => (handles.len() == 1, 0, false),
             // (a child has its process handle exactly until it has ended: the state is checked against the count below)
             K_CHILD => (handles.len() <= 1, 0, false),
             K_ALARM => (handles.is_empty(), 0, false),
@@ -1153,6 +1158,12 @@ impl Decoder {
                     return None;
                 }
                 Body::LockToken
+            }
+            K_LISTENING => {
+                if !b.is_empty() {
+                    return None;
+                }
+                Body::Listening
             }
             K_CHILD => {
                 if b.len() != 21 || b[16] > child::ENDED {

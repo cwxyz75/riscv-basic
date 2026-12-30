@@ -374,6 +374,15 @@ pub(crate) fn send(p: &mut Passing) -> Result<u64, c_int> {
             w.cwd(&path, h).map_err(error)?;
         }
         if let Some(k) = &p.keep {
+            // (who listens: a registration for each listening socket that crosses, and those carried here before)
+            let listening = p.entries.iter().filter_map(|(_, e)| match e {
+                Entry::Unix(u) => Some(u.life()).filter(|&h| h != 0),
+                _ => None,
+            });
+            for h in listening.chain(crate::unix::kept_lives()) {
+                let h = made.dup(h, Rights::SAME.0)?;
+                w.process(&Body::Listening, &[h]).map_err(error)?;
+            }
             let body = Body::Kept {
                 blocked: k.blocked,
                 ignored: k.ignored,
@@ -853,6 +862,13 @@ fn take(
                 return Err(());
             }
             fd::locks::inherit_owner(*dev, *ino, *can, *release, e.handles[0]);
+            return Ok(());
+        }
+        Body::Listening => {
+            if !sink.inherits() {
+                return Err(());
+            }
+            crate::unix::keep_life(e.handles[0]);
             return Ok(());
         }
         Body::LockToken => {

@@ -42,7 +42,11 @@ fn name(b: &Body<'_>) -> String {
         Body::EpollRegs { set, regs } => format!("regs {set} {}", regs.len()),
         Body::Alias { of } => format!("alias {of}"),
         Body::Cwd { path } => format!("cwd {}", String::from_utf8_lossy(path)),
-        Body::Kept { .. } | Body::LockOwner { .. } | Body::LockToken | Body::Child { .. } => {
+        Body::Kept { .. }
+        | Body::LockOwner { .. }
+        | Body::LockToken
+        | Body::Listening
+        | Body::Child { .. } => {
             format!("{b:?}")
         }
         Body::Alarm { value, period } => format!("alarm {value} {period}"),
@@ -1034,6 +1038,7 @@ fn the_records_an_exec_keeps_go_round() {
             vec![20],
         ),
         (Body::LockToken, vec![21]),
+        (Body::Listening, vec![23]),
         (
             Body::Child {
                 pid: 9,

@@ -18,3 +18,7 @@ a blocked SIGTERM from another process stays pending: 1
 and sigwait takes it: 1
 a stop and a going on are reported: 1
 a default signal ends a program that does nothing about it: 1
+a waiter in a handler holds up no other: 1
+and takes the next child itself: 1
+a default signal let in by sigsuspend ends the program: 1
+one blocked by sigsuspend waits until it is over: 1

@@ -160,12 +160,42 @@ pub struct UnixObj {
     rec_ver: AtomicU64,
     /// The serial, in the queue of `R`, of the newest message this copy has looked at: the next look begins above it (one syscall when nothing was parked since).
     rec_serial: AtomicU64,
+    /// While this socket listens: the end whose closing tells the process server that it no longer does (0: none).
+    listening: AtomicU64,
     /// Who is at the other end (`SO_PEERCRED`), and whether `SO_PASSCRED` was set.
     cred: Mutex<Cred>,
     passcred: AtomicBool,
 }
 
+/// The listening sockets' registrations an `exec` carried here (SGN9), kept while this process lives: the process server names the PID
+/// for a connector as long as one is held, as Linux keeps the listener's credentials over `exec`. 0: a free slot.
+static KEPT_LIVES: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+/// Keep the registration handle `h` (closed if there is no slot: connectors then do not learn who listens).
+pub(crate) fn keep_life(h: u64) {
+    let kept = KEPT_LIVES.iter().any(|s| {
+        s.compare_exchange(0, h, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    });
+    if !kept {
+        rt::sys::handle_close(h);
+    }
+}
+
+/// The registrations carried here before.
+pub(crate) fn kept_lives() -> impl Iterator<Item = u64> {
+    KEPT_LIVES
+        .iter()
+        .map(|s| s.load(Ordering::SeqCst))
+        .filter(|&h| h != 0)
+}
+
 impl UnixObj {
+    /// The registration to carry over an `exec` (0: this socket does not listen).
+    pub(crate) fn life(&self) -> u64 {
+        self.listening.load(Ordering::SeqCst)
+    }
+
     fn new(ty: Ty, nonblock: bool, state: State, owned: Vec<u64>) -> Arc<UnixObj> {
         Arc::new(UnixObj {
             ty,
@@ -184,6 +214,7 @@ impl UnixObj {
             rec_old: Mutex::new(Vec::new()),
             rec_ver: AtomicU64::new(0),
             rec_serial: AtomicU64::new(0),
+            listening: AtomicU64::new(0),
             cred: Mutex::new(Cred::Unknown),
             passcred: AtomicBool::new(false),
             st: Mutex::new(Inner {
@@ -301,6 +332,10 @@ impl Drop for UnixObj {
             rt::sys::handle_close(h);
         }
         Scratch::discard(self.scratch.get_mut());
+        let life = *self.listening.get_mut();
+        if life != 0 {
+            rt::sys::handle_close(life);
+        }
         // (this holder's handle of the record: the record goes with the last)
         let r = *self.rec.get_mut();
         for &r in self.rec_old.get_mut().iter().chain(core::iter::once(&r)) {
@@ -1128,8 +1163,8 @@ fn probe() -> Result<(), c_int> {
             .into_iter()
             .enumerate()
         {
-            // (a connect's ticket and the channel its answer comes on ride with it: SGN7)
-            let n = kind.handles() + 2;
+            // (a connect's ticket rides with it: SGN7)
+            let n = kind.handles() + 1;
             let mut hs = [0u64; 3];
             let mut made = 0;
             for slot in hs.iter_mut().take(n) {
@@ -1353,6 +1388,16 @@ pub fn listen(u: &UnixRef, backlog: c_int) -> c_int {
     if rt::sys::channel_set_capacity(rd, cap).status != 0 {
         return fail(ENOBUFS);
     }
+    // (who listens, for those who connect from now on: before they are let)
+    match crate::peercred::listening(rd) {
+        Ok(h) => {
+            let old = u.listening.swap(h, Ordering::SeqCst);
+            if old != 0 {
+                rt::sys::handle_close(old);
+            }
+        }
+        Err(_) => return fail(ENOBUFS),
+    }
     // (the "listening" bit: for those who hold the write end)
     if rt::sys::object_signal_peer(rd, 0, bits::LISTENING).status != 0 {
         return fail(ENOBUFS);
@@ -1517,18 +1562,13 @@ fn connect_stream(u: &UnixRef, a: &Addr, w: u64) -> Result<(), c_int> {
                 (c.a1 as u64, 0)
             }
         };
-        // the ticket that names this process, and the end on which the accepting side answers with its own
+        // (the peer is the listener: asked before the hello is sent, as a server may accept it and stop listening at once)
+        let peer = crate::peercred::listener(w);
+        // the ticket that names this process to who accepts
         let mut n = kind.handles();
-        let mut answer = Cred::Unknown;
         if let Some(t) = crate::peercred::ticket(w) {
-            let c = rt::sys::channel_create();
-            if c.status == 0 {
-                answer = Cred::Reply(c.a1 as u64);
-                (hs[n], hs[n + 1]) = (t, c.a2 as u64);
-                n += 2;
-            } else {
-                rt::sys::handle_close(t);
-            }
+            hs[n] = t;
+            n += 1;
         }
         let r = rt::sys::channel_write(w, hello.as_ptr(), hello.len(), hs.as_ptr(), n);
         if r.status != 0 {
@@ -1598,7 +1638,10 @@ fn connect_stream(u: &UnixRef, a: &Addr, w: u64) -> Result<(), c_int> {
             }
         }
         drop(g);
-        *u.cred.lock() = answer;
+        *u.cred.lock() = match peer {
+            0 => Cred::Unknown,
+            p => Cred::Known(p),
+        };
         u.finish(claim)?;
         u.changed();
         return Ok(());
@@ -1624,7 +1667,7 @@ pub unsafe fn accept4(u: &UnixRef, addr: *mut c_void, len: *mut u32, flags: c_in
     };
     let new = loop {
         match take_hello(rd) {
-            Ok(Some((kind, from, [conn, ticket, answer]))) => {
+            Ok(Some((kind, from, [conn, ticket]))) => {
                 let made = build_accepted(
                     u,
                     kind,
@@ -1633,15 +1676,6 @@ pub unsafe fn accept4(u: &UnixRef, addr: *mut c_void, len: *mut u32, flags: c_in
                     conn,
                     flags & sockshim::SOCK_NONBLOCK != 0,
                 );
-                if answer != 0 {
-                    // (who accepted: the connector asks when it wants to know)
-                    if let (Ok(_), Some(t)) = (&made, crate::peercred::ticket(answer)) {
-                        if rt::sys::channel_write(answer, core::ptr::null(), 0, &t, 1).status != 0 {
-                            rt::sys::handle_close(t);
-                        }
-                    }
-                    rt::sys::handle_close(answer);
-                }
                 match &made {
                     Ok(n) if ticket != 0 => {
                         *n.cred.lock() = Cred::Ticket(ticket, crate::peercred::koid(rd));
@@ -1684,7 +1718,7 @@ pub unsafe fn accept4(u: &UnixRef, addr: *mut c_void, len: *mut u32, flags: c_in
 }
 
 /// One hello from the listener's channel: `Ok(None)` when none waits. A message that is not a hello (anything may be written to the node) is dropped, its handles closed.
-fn take_hello(rd: u64) -> Result<Option<(HelloKind, Addr, [u64; 3])>, c_int> {
+fn take_hello(rd: u64) -> Result<Option<(HelloKind, Addr, [u64; 2])>, c_int> {
     loop {
         let mut b = [0u8; unixshim::HELLO_BYTES];
         let mut hs = [0u64; rt::abi::limits::MAX_MSG_HANDLES];
@@ -1696,11 +1730,11 @@ fn take_hello(rd: u64) -> Result<Option<(HelloKind, Addr, [u64; 3])>, c_int> {
                 let ok = (r.a1 == unixshim::HELLO_BYTES)
                     .then(|| unixshim::decode_hello(&b))
                     .flatten()
-                    // (with the connector's ticket and the answer's end, or neither)
-                    .filter(|(k, _)| k.handles() == nh || k.handles() + 2 == nh);
+                    // (with the connector's ticket or without it)
+                    .filter(|(k, _)| k.handles() == nh || k.handles() + 1 == nh);
                 match ok {
                     Some((k, from)) => {
-                        let mut out = [0u64; 3];
+                        let mut out = [0u64; 2];
                         out[..nh].copy_from_slice(got);
                         return Ok(Some((k, from, out)));
                     }
