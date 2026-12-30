@@ -13,9 +13,37 @@ use proto::startup::Role;
 use rt::io;
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 
+#[path = "../../../daemons/src/init_stack.rs"]
+mod init_stack;
 #[path = "../../../daemons/src/session.rs"]
 mod session;
 use session::*;
+
+/// The processes `pidd` knows at which the `pidd-restart` command's aid makes it die: more than a session at its prompt has (init, `memd`,
+/// `sessiond`, the shell), so that the script says when, by starting programs.
+const KILL_AT: u32 = 12;
+
+/// The `pidd-restart` command's hand on `init`'s supervision: the process server is made to die once, when [`KILL_AT`] processes run.
+struct KillPidd {
+    killed: bool,
+}
+
+impl init_stack::Aid for KillPidd {
+    fn wake(&mut self) -> u64 {
+        if self.killed {
+            u64::MAX
+        } else {
+            rt::sys::clock_get() + 100
+        }
+    }
+
+    fn look(&mut self, pidd: u64, pidd_proc: u64) {
+        if rt::pid::summary(pidd, 0).is_ok_and(|(running, ..)| running >= KILL_AT) {
+            rt::sys::process_kill(pidd_proc, -1);
+            self.killed = true;
+        }
+    }
+}
 
 /// Read the boot image table through the VMO: (header, then entries) as `proto::bootimg::parse`
 /// wants contiguous bytes, so read the whole image (the REPL's test images are small) into the heap.
@@ -167,6 +195,11 @@ pub fn app_main() -> i32 {
                 if line.as_slice() == b"detach" {
                     // test aid for UV7: a terminal backend that closes and a new one that attaches
                     return detach_test(serial, image_vmo, &img, &entries);
+                }
+                if line.as_slice() == b"pidd-restart" {
+                    // test aid for SGN6: `init`'s own supervision, with a process server that dies under a running session
+                    let mut aid = KillPidd { killed: false };
+                    return init_stack::run_sessiond(serial, image_vmo, false, &mut aid);
                 }
                 if line.as_slice() == b"quit" {
                     let _ = io::write_all(serial, b"bye\r\n");
