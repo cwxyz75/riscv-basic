@@ -59,6 +59,18 @@ enum Conn {
     Process(Pid),
     Binder,
     Viewer(ScopeId),
+    /// The connection `EXEC_PREPARE` of the PID was given, the `n`th of all: it serves `HELLO` alone, and holds it.
+    Exec(Pid, u64),
+}
+
+/// An `exec` between `EXEC_PREPARE` and its end.
+struct Exec {
+    /// The new program's connection, and the koid of our end of it.
+    key: u64,
+    end: u64,
+    n: u64,
+    /// The new program's `HELLO`, not yet answered.
+    hello: Option<(Req, u32)>,
 }
 
 /// What the server keeps of an entry beside what `pidtable` does.
@@ -67,6 +79,9 @@ struct Data {
     /// The process (0 while reserved, and for init).
     proc: u64,
     koid: u64,
+    /// The koid of the first process bound: the PID's name whatever `exec`s it makes.
+    ident: u64,
+    exec: Option<Exec>,
     /// The key of its connection (0 once that has closed).
     conn: u64,
     /// Our end of the channel whose other end is the bind token (0 once used), and the token's koid.
@@ -89,8 +104,15 @@ struct Pidd {
     /// Our ends of those channels, by koid. Together with the ends of the connections they are the channel ends held here: **no channel has
     /// both its ends among them**, for it would never say `PEER_CLOSED`, and what hangs on that (a reservation, a connection) would stay.
     ends: FSet<u64>,
-    /// The processes bound, by koid: no process has two entries.
+    /// The processes bound, by koid (and by the PID's own, [`Data::ident`]): no process has two entries.
     procs: FMap<u64, Pid>,
+    /// The `exec`s under way, by the koid of our end of their connection.
+    execs: FMap<u64, Pid>,
+    next_exec: u64,
+    /// The old connection of an `exec` just committed: closed once the caller is answered.
+    close_after: u64,
+    /// The process an `exec` has replaced, to be ended once its caller is answered (0: none).
+    kill_after: u64,
     /// The signals to a group or a scope that are not done: one for each call that waits (never more than its callers' threads).
     walks: FDeque<Walk>,
     /// The tickets not asked about, by the koid of the end the client holds, and that koid by the ticket's number.
@@ -141,6 +163,7 @@ struct Gone<'a> {
     tokens: &'a mut FMap<u64, Pid>,
     ends: &'a mut FSet<u64>,
     procs: &'a mut FMap<u64, Pid>,
+    execs: &'a mut FMap<u64, Pid>,
 }
 
 impl Gone<'_> {
@@ -158,6 +181,12 @@ impl Gone<'_> {
             sys::port_unbind(port, PROC_KEY | u64::from(pid));
             sys::handle_close(d.proc);
             self.procs.remove(&d.koid);
+            self.procs.remove(&d.ident);
+        }
+        // (the new program's `HELLO` fails, and it ends)
+        if let Some(x) = d.exec {
+            self.execs.remove(&x.end);
+            self.core.close_conn(x.key);
         }
         if d.strings != 0 {
             sys::handle_close(d.strings);
@@ -178,6 +207,7 @@ fn with_table<R>(
         tokens: &mut s.tokens,
         ends: &mut s.ends,
         procs: &mut s.procs,
+        execs: &mut s.execs,
     };
     f(&mut s.table, &mut |pid, d| gone.drop_entry(pid, d))
 }
@@ -215,13 +245,15 @@ fn handles_of(r: &Request) -> Option<usize> {
     match r.op {
         op::RESERVE | op::LISTEN => Some(2),
         op::BIND => Some(if r.x[0] > 0 { 3 } else { 2 }),
-        op::BINDER | op::VIEWER | op::TICKET | op::WHO => Some(1),
+        op::BINDER | op::VIEWER | op::TICKET | op::WHO | op::EXEC_PREPARE => Some(1),
+        op::EXEC_COMMIT => Some(1 + usize::from(r.flags & pid::exec::STRINGS != 0)),
         op::SETPGID
         | op::SETSID
         | op::GETPG
         | op::ACK
         | op::PIDFD
-        | op::FORWARD
+        | op::EXEC_ABORT
+        | op::EXEC_WHO
         | op::FETCH
         | op::LISTENER
         | op::HELLO
@@ -285,7 +317,7 @@ impl Pidd {
                 (!matches!(i.state, State::Exited(_))).then_some((i.scope, Some(p)))
             }
             Conn::Viewer(s) => Some((s, None)),
-            Conn::Binder => None,
+            Conn::Binder | Conn::Exec(..) => None,
         }
     }
 
@@ -389,25 +421,9 @@ impl Pidd {
         let Some(pid) = found else {
             return fail(status::DENIED);
         };
-        // (a process handle that may end it: a handle that only looks cannot say which process a PID is; and one that can be waited on,
-        // looked at and passed on, which is what is done with it)
-        let needed = u64::from(
-            Rights::WAIT.0
-                | Rights::INSPECT.0
-                | Rights::DUPLICATE.0
-                | Rights::TRANSFER.0
-                | ProcessRights::KILL.bits()
-                | ProcessRights::SUSPEND.bits(),
-        );
-        let Ok(basic) = sys::handle_basic(proc) else {
+        let Some(basic) = self.bindable(proc) else {
             return fail(status::DENIED);
         };
-        if basic.kind != kind::PROCESS
-            || basic.rights & needed != needed
-            || self.procs.contains_key(&basic.koid)
-        {
-            return fail(status::DENIED);
-        }
         let Ok(len) = u32::try_from(r.x[0]) else {
             return fail(status::BAD_REQUEST);
         };
@@ -462,7 +478,7 @@ impl Pidd {
         let port = self.core.port();
         // (the binding of our end of the token goes before that end does)
         if let Some(d) = self.table.data_mut(pid) {
-            (d.proc, d.koid) = (proc, basic.koid);
+            (d.proc, d.koid, d.ident) = (proc, basic.koid, basic.koid);
             if strings != 0 {
                 if d.strings != 0 {
                     sys::handle_close(d.strings);
@@ -478,6 +494,210 @@ impl Pidd {
         // (what was sent to the reservation)
         self.held(pid);
         Ok(pid)
+    }
+
+    /// The facts of a process handle a PID may be given to: one that may end it (a handle that only looks cannot say which process a PID
+    /// is), that can be waited on, looked at and passed on, and whose process has no entry.
+    fn bindable(&self, proc: u64) -> Option<rt::abi::info::HandleBasic> {
+        let needed = u64::from(
+            Rights::WAIT.0
+                | Rights::INSPECT.0
+                | Rights::DUPLICATE.0
+                | Rights::TRANSFER.0
+                | ProcessRights::KILL.bits()
+                | ProcessRights::SUSPEND.bits(),
+        );
+        sys::handle_basic(proc).ok().filter(|b| {
+            b.kind == kind::PROCESS
+                && b.rights & needed == needed
+                && !self.procs.contains_key(&b.koid)
+        })
+    }
+
+    /// End an `exec` that was not committed: the new program's connection closes, and the caller is told what was kept.
+    fn drop_exec(&mut self, pid: Pid) {
+        if let Some(x) = self.table.data_mut(pid).and_then(|d| d.exec.take()) {
+            self.execs.remove(&x.end);
+            self.core.close_conn(x.key);
+            self.table.exec_abort(pid);
+        }
+    }
+
+    /// `EXEC_PREPARE`: `conn` (consumed) is the server's end of the new program's connection.
+    fn exec_prepare(&mut self, me: Pid, conn: u64) -> Result<(), i32> {
+        self.drop_exec(me);
+        let fail = |e: i32| {
+            sys::handle_close(conn);
+            Err(e)
+        };
+        let Some((end, _)) = self.free_end(conn).filter(|(e, _)| !self.ends.contains(e)) else {
+            return fail(status::BAD_REQUEST);
+        };
+        if self.execs.reserve(1).is_err() {
+            return fail(status::NO_MEMORY);
+        }
+        if let Err(e) = self.table.exec_prepare(me) {
+            return fail(status_of(e));
+        }
+        let n = self.next_exec;
+        self.next_exec += 1;
+        let Ok(key) = self.core.try_add_conn(conn, svc::ROOT, Conn::Exec(me, n)) else {
+            self.table.exec_abort(me);
+            return fail(status::NO_MEMORY);
+        };
+        if let Some(d) = self.table.data_mut(me) {
+            d.exec = Some(Exec {
+                key,
+                end,
+                n,
+                hello: None,
+            });
+        }
+        self.execs.insert_reserved(end, me).map(drop).reserved();
+        Ok(())
+    }
+
+    /// Watch `proc` as the process of `pid`: its end, and its stops.
+    fn watch(&mut self, pid: Pid, proc: u64) -> bool {
+        let port = self.core.port();
+        let end = sys::port_bind(port, proc, signals::TERMINATED, PROC_KEY | u64::from(pid));
+        if end.status != 0 {
+            return false;
+        }
+        let stops = sys::port_bind_flags(
+            port,
+            proc,
+            signals::STOPPED | signals::RESUMED,
+            STOP_KEY | u64::from(pid),
+            rt::abi::port_flags::EDGE,
+        );
+        if stops.status != 0 {
+            sys::port_unbind(port, PROC_KEY | u64::from(pid));
+            return false;
+        }
+        true
+    }
+
+    /// `EXEC_COMMIT`: the process of the first handle takes the caller's place under its PID. The handles are consumed. Whatever is
+    /// refused leaves the caller and its PID as they were.
+    fn exec_commit(&mut self, me: Pid, r: &Request, hs: &[u64]) -> Result<(), i32> {
+        let proc = hs[0];
+        let strings = hs.get(1).copied().unwrap_or(0);
+        let fail = |e: i32| {
+            close_all(hs);
+            Err(e)
+        };
+        // (no SIGKILL has been answered, and the caller has not ended)
+        let Some(old) = self
+            .table
+            .data(me)
+            .filter(|d| d.exec.is_some() && self.table.may_commit(me))
+            .map(|d| d.proc)
+        else {
+            return fail(status::DENIED);
+        };
+        let ended = |p: u64| sys::object_signals(p).a1 as u32 & signals::TERMINATED != 0;
+        if old == 0 || ended(old) {
+            return fail(status::DENIED);
+        }
+        let Some(basic) = self.bindable(proc).filter(|_| !ended(proc)) else {
+            return fail(status::DENIED);
+        };
+        let Ok(len) = u32::try_from(r.x[2]) else {
+            return fail(status::BAD_REQUEST);
+        };
+        let readable = u64::from(Rights::READ.0 | Rights::DUPLICATE.0);
+        if strings != 0
+            && !(sys::handle_basic(strings).is_ok_and(|b| b.rights & readable == readable)
+                && plain_memory(strings, r.x[2]))
+        {
+            return fail(status::DENIED);
+        }
+        if self.procs.reserve(1).is_err() {
+            return fail(status::NO_MEMORY);
+        }
+        // (the keys are the PID's: the old process's bindings go before the new one's are made, and come back if those are refused)
+        let port = self.core.port();
+        sys::port_unbind(port, STOP_KEY | u64::from(me));
+        sys::port_unbind(port, PROC_KEY | u64::from(me));
+        if !self.watch(me, proc) {
+            if !self.watch(me, old) {
+                // (none rather than one whose end nobody would see)
+                sys::process_kill(old, -2009);
+                self.drop_exec(me);
+                with_table(self, |t, gone| t.exit(me, -2009, gone));
+            }
+            return fail(status::NO_MEMORY);
+        }
+        // (cannot be refused: `may_commit` was asked above, and nothing has been served since)
+        let committed = self.table.exec_commit(me, r.x[0], r.x[1]).is_ok();
+        let Some(d) = self.table.data_mut(me).filter(|_| committed) else {
+            sys::port_unbind(port, STOP_KEY | u64::from(me));
+            sys::port_unbind(port, PROC_KEY | u64::from(me));
+            self.watch(me, old);
+            return fail(status::DENIED);
+        };
+        if d.koid != d.ident {
+            self.procs.remove(&d.koid);
+        }
+        (d.proc, d.koid) = (proc, basic.koid);
+        if d.strings != 0 {
+            sys::handle_close(d.strings);
+        }
+        (d.strings, d.argc, d.envc, d.len) = (strings, r.a, r.b, len);
+        let exec = d.exec.take();
+        let was = d.conn;
+        if let Some(x) = &exec {
+            d.conn = x.key;
+        }
+        // (the server ends it, once it is answered: one live process whatever became of it meanwhile, stopped or not answered)
+        self.kill_after = old;
+        self.procs
+            .insert_reserved(basic.koid, me)
+            .map(drop)
+            .reserved();
+        if let Some(x) = exec {
+            self.execs.remove(&x.end);
+            if let Some(c) = self.core.conn_mut(x.key) {
+                *c = Conn::Process(me);
+            }
+            // (the old connection's: the new one has room, and nothing of it was fetched)
+            sys::port_unbind(port, ROOM_KEY | u64::from(me));
+            self.table.writable(me);
+            // (a stop that came meanwhile is the new process's too, before it runs on)
+            if self.table.is_stopped(me) {
+                sys::process_suspend(proc);
+            }
+            if let Some((rq, txid)) = x.hello {
+                self.hello(rq, txid, me);
+            }
+        }
+        // (what is now neither caught nor blocked is acted on)
+        self.held(me);
+        // (the caller is answered by the request's own path; its connection goes after that)
+        self.close_after = was;
+        Ok(())
+    }
+
+    /// The answer of `HELLO`.
+    fn hello(&mut self, rq: Req, txid: u32, me: Pid) {
+        let Some(scope) = self.table.info(me).map(|i| i.scope) else {
+            return;
+        };
+        let (pgid, sid) = self.table.groups_of(me, me);
+        let ans = self
+            .table
+            .info(me)
+            .map_or_else(Answer::default, |i| Answer {
+                a: i.pid,
+                b: if self.table.in_view(scope, i.ppid) {
+                    i.ppid
+                } else {
+                    0
+                },
+                x: [pgid, sid, u32::from(i.depth), 0],
+            });
+        self.reply(rq, txid, status::OK, ans);
     }
 
     /// Do to the process what the table says.
@@ -605,11 +825,9 @@ impl Pidd {
                 n += 1;
             });
         for &p in &members[..n] {
-            // (everyone is not the sender; a member out of its view is not there for it; one that stands for a child is left to the child,
-            // which is in the walk itself)
+            // (everyone is not the sender; a member out of its view is not there for it)
             if matches!(w.target, Target::Scope(_)) && (p == w.caller || p == INIT)
                 || !self.table.sees(w.caller, p)
-                || self.table.stands_for(p).is_some() && !pidtable::unblockable(w.sig)
             {
                 continue;
             }
@@ -665,13 +883,7 @@ impl Pidd {
         if let Some(to) = one {
             return match self.table.signal(me, to, r.b) {
                 Ok((d, a)) => {
-                    let dest = self.table.destination(to);
-                    self.act(dest, a);
-                    // (the process named too, for what it cannot prevent: `forward` makes no program immune)
-                    if dest != to && pidtable::unblockable(r.b) {
-                        let a = self.table.raise(to, r.b);
-                        self.act(to, a);
-                    }
+                    self.act(to, a);
                     self.pump();
                     let a = match d {
                         Disposition::Exists => disposition::EXISTS,
@@ -977,6 +1189,18 @@ impl Pidd {
         let done = |s: &mut Pidd, res: Result<(), i32>| {
             s.reply(rq, txid, res.err().unwrap_or(status::OK), Answer::default());
         };
+        if let Conn::Exec(p, n) = conn {
+            // (held until the commit; anything else, a second one included, is refused)
+            let x = self
+                .table
+                .data_mut(p)
+                .and_then(|d| d.exec.as_mut())
+                .filter(|x| x.n == n && x.hello.is_none() && r.op == op::HELLO && rq.rid != 0);
+            return match x {
+                Some(x) => x.hello = Some((rq, txid)),
+                None => denied(self),
+            };
+        }
         if let Conn::Binder = conn {
             if r.op != op::BIND {
                 return denied(self);
@@ -1036,20 +1260,7 @@ impl Pidd {
                         return done(self, Err(status_of(e)));
                     }
                 }
-                let (pgid, sid) = self.table.groups_of(me, me);
-                let ans = self
-                    .table
-                    .info(me)
-                    .map_or_else(Answer::default, |i| Answer {
-                        a: i.pid,
-                        b: if self.table.in_view(scope, i.ppid) {
-                            i.ppid
-                        } else {
-                            0
-                        },
-                        x: [pgid, sid, u32::from(i.depth), 0],
-                    });
-                self.reply(rq, txid, status::OK, ans);
+                self.hello(rq, txid, me);
                 // (what was kept and is in no set now is acted on: a signal unblocked before it was written)
                 self.held(me);
             }
@@ -1101,36 +1312,71 @@ impl Pidd {
                 }
             }
             op::PIDFD => {
-                let proc = self
+                let found = self
                     .table
                     .data(r.a)
                     .filter(|_| self.table.sees(me, r.a))
-                    .map(|d| d.proc)
-                    .filter(|&p| p != 0);
-                let Some(proc) = proc else {
+                    .filter(|d| d.proc != 0)
+                    .map(|d| (d.proc, d.ident));
+                let Some((proc, ident)) = found else {
                     return done(self, Err(status::NO_PROCESS));
                 };
                 let d = sys::handle_duplicate(
                     proc,
-                    Rights::INSPECT.0 | Rights::WAIT.0 | Rights::TRANSFER.0,
+                    // (DUPLICATE: a pidfd goes to a program its holder starts)
+                    Rights::INSPECT.0 | Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
                 );
                 if d.status != 0 {
                     return done(self, Err(status::NO_MEMORY));
                 }
-                self.reply_with(rq, txid, Answer::default(), &[], &[d.a1 as u64]);
+                let ans = Answer {
+                    x: [ident as u32, (ident >> 32) as u32, 0, 0],
+                    ..Answer::default()
+                };
+                self.reply_with(rq, txid, ans, &[], &[d.a1 as u64]);
             }
-            op::FORWARD => {
-                let res = self.table.forward(me, r.a);
-                if let Ok(mut moved) = res {
-                    let dest = self.table.destination(r.a);
-                    while moved != 0 {
-                        let sig = moved.trailing_zeros() + 1;
-                        moved &= moved - 1;
-                        let a = self.table.raise(dest, sig);
-                        self.act(dest, a);
-                    }
+            op::EXEC_PREPARE => {
+                let res = self.exec_prepare(me, hs[0]);
+                done(self, res);
+            }
+            op::EXEC_COMMIT => {
+                let res = self.exec_commit(me, &r, hs);
+                done(self, res);
+                let replaced = core::mem::take(&mut self.kill_after);
+                if replaced != 0 {
+                    sys::process_kill(replaced, 0);
+                    sys::handle_close(replaced);
                 }
-                done(self, res.map(drop).map_err(status_of));
+                let old = core::mem::take(&mut self.close_after);
+                if old != 0 {
+                    self.core.close_conn(old);
+                }
+            }
+            op::EXEC_ABORT => {
+                self.drop_exec(me);
+                // (before the answer: what was kept is there as the call returns)
+                self.held(me);
+                self.pump();
+                done(self, Ok(()));
+            }
+            op::EXEC_WHO => {
+                match self
+                    .execs
+                    .get(&r.x[0])
+                    .copied()
+                    .filter(|&p| self.table.sees(me, p))
+                {
+                    Some(a) => self.reply(
+                        rq,
+                        txid,
+                        status::OK,
+                        Answer {
+                            a,
+                            ..Answer::default()
+                        },
+                    ),
+                    None => done(self, Err(status::NO_PROCESS)),
+                }
             }
             op::FETCH => {
                 let have = r.x[0] as u32;
@@ -1197,7 +1443,11 @@ impl Pidd {
             }
             op::REAP => {
                 // (the process the client names by its koid, not whatever has the number now)
-                let other = r.x[0] != 0 && self.table.data(r.a).is_some_and(|d| d.koid != r.x[0]);
+                let other = r.x[0] != 0
+                    && self
+                        .table
+                        .data(r.a)
+                        .is_some_and(|d| d.koid != r.x[0] && d.ident != r.x[0]);
                 if !other {
                     with_table(self, |t, gone| t.reap(me, r.a, gone));
                 }
@@ -1238,6 +1488,7 @@ impl Pidd {
             return;
         }
         sys::port_unbind(self.core.port(), PROC_KEY | u64::from(pid));
+        self.drop_exec(pid);
         with_table(self, |t, gone| t.exit(pid, code.a1 as i64 as i32, gone));
     }
 }
@@ -1269,8 +1520,21 @@ impl Service for Pidd {
         self.pump();
     }
 
-    /// The connection of a process that has ended (or whose holder closed it): the entry stays.
-    fn closed(&mut self, _conn: Conn) {}
+    /// The connection of a process that has ended (or whose holder closed it): the entry stays. A new program's, closed before the commit
+    /// (it could not be started, or it ended), ends the `exec`.
+    fn closed(&mut self, conn: Conn) {
+        if let Conn::Exec(p, n) = conn {
+            if self
+                .table
+                .data(p)
+                .is_some_and(|d| d.exec.as_ref().is_some_and(|x| x.n == n))
+            {
+                self.drop_exec(p);
+                self.held(p);
+                self.pump();
+            }
+        }
+    }
 
     fn other_event(&mut self, key: u64, observed: u32) {
         let pid = key as u32;
@@ -1363,6 +1627,10 @@ pub fn app_main() -> i32 {
         tokens: FMap::new(),
         ends: FSet::new(),
         procs: FMap::new(),
+        execs: FMap::new(),
+        next_exec: 1,
+        close_after: 0,
+        kill_after: 0,
         walks: FDeque::new(),
         tickets: FMap::new(),
         ticket_numbers: FMap::new(),

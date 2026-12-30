@@ -227,17 +227,13 @@ fn send_process(h: &mut Held<'_>, t: &SignalState, sig: c_int) {
     kick(t, h.handler[sig as usize] > SIG_IGN);
 }
 
-/// `sig` is pending for the process: give it to a thread that can take it. With none it stays pending, and the call that unblocks it takes it (or
-/// `sigwait`, which the change bell wakes).
-pub(crate) fn route(h: &mut Held<'_>, sig: c_int) {
-    if h.pending & bit(sig) == 0 || rt::tls::current().is_none() || crate::spawn::in_vfork_child() {
-        return;
-    }
+/// A thread that does not block `sig`, if there is one: the first thread if it can, else one of those listed as having it unblocked.
+pub(crate) fn open_thread<'a>(h: &mut Held<'_>, sig: c_int) -> Option<&'a SignalState> {
     let first = crate::sig::initial();
     let open = |t: &SignalState| {
         t.gone.load(Ordering::SeqCst) == 0 && t.mask.load(Ordering::SeqCst) & bit(sig) == 0
     };
-    let target = match first {
+    match first {
         Some(t) if open(t) => Some(t),
         _ => h
             .threads()
@@ -259,8 +255,16 @@ pub(crate) fn route(h: &mut Held<'_>, sig: c_int) {
             })
             // SAFETY: as above.
             .map(|at| unsafe { state(at) }),
-    };
-    let Some(t) = target else {
+    }
+}
+
+/// `sig` is pending for the process: give it to a thread that can take it. With none it stays pending, and the call that unblocks it takes it (or
+/// `sigwait`, which the change bell wakes).
+pub(crate) fn route(h: &mut Held<'_>, sig: c_int) {
+    if h.pending & bit(sig) == 0 || rt::tls::current().is_none() || crate::spawn::in_vfork_child() {
+        return;
+    }
+    let Some(t) = open_thread(h, sig) else {
         return;
     };
     let mine = name(t) == name(crate::sig::me());
@@ -280,26 +284,32 @@ pub(crate) fn route(h: &mut Held<'_>, sig: c_int) {
 }
 
 /// `sig` (0: nothing) for the thread `t` alone, from `pthread_kill` and `tgkill`. True: the default action stops the process, which the caller
-/// does with no lock held.
-pub(crate) fn send_thread(h: &mut Held<'_>, t: &SignalState, sig: c_int) -> bool {
+/// does with no lock held. A timer's (`timer`) is made pending even if it is ignored: its taking arms the timer's report again, and the thread's
+/// next entry to the library takes it and drops it.
+pub(crate) fn send_thread(h: &mut Held<'_>, t: &SignalState, sig: c_int, timer: bool) -> bool {
     if sig == 0 || t.gone.load(Ordering::SeqCst) != 0 {
         return false;
     }
     let blocked = t.mask.load(Ordering::SeqCst) & bit(sig) != 0;
+    let mut ignored = false;
     if !blocked {
         use cfmt::sigtab::Action;
         match h.handler[sig as usize] {
+            SIG_IGN if timer => ignored = true,
             SIG_IGN => return false,
             SIG_DFL => match cfmt::sigtab::default_action(sig) {
                 Action::Terminate | Action::Abort => crate::sig::terminate(sig),
                 Action::Stop => return true,
+                Action::Ignore | Action::Continue if timer => ignored = true,
                 Action::Ignore | Action::Continue => return false,
             },
             _ => {}
         }
     }
     crate::sig::send_to_thread(t, sig);
-    kick(t, !blocked);
+    if !ignored {
+        kick(t, !blocked);
+    }
     false
 }
 
@@ -322,6 +332,16 @@ pub(crate) fn interrupt_sleepers(h: &mut Held<'_>) {
 pub(crate) fn by_tid<'a>(h: &mut Held<'_>, tid: u64) -> Option<&'a SignalState> {
     // SAFETY: a thread on the map is alive under the lock.
     h.threads().tids.get(&tid).map(|&at| unsafe { state(at) })
+}
+
+/// The kernel id of the thread whose state is `t` (0, which no thread has, if it is not on the map).
+pub(crate) fn tid_of(h: &mut Held<'_>, t: &SignalState) -> u64 {
+    let at = name(t);
+    h.threads()
+        .tids
+        .iter()
+        .find_map(|(&tid, &a)| (a == at).then_some(tid))
+        .unwrap_or(0)
 }
 
 /// A blocking read of the signalfd set at `set` begins (`on`) or ends on the calling thread. False: no room.

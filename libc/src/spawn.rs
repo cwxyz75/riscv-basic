@@ -10,10 +10,15 @@
 
 use crate::errno;
 use crate::fd::{Entry, Passing, Spawned};
+use crate::psync::{
+    pthread_rwlock_init, pthread_rwlock_rdlock, pthread_rwlock_tryrdlock, pthread_rwlock_unlock,
+    pthread_rwlock_wrlock, RwLock,
+};
 use crate::setjmp::{JmpBuf, JMP_BUF_WORDS};
 use crate::sync::Mutex;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_void, CStr};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use proto::file::status as ps;
@@ -479,6 +484,59 @@ pub(crate) fn fork_lock() -> impl Sized {
 pub(crate) fn fork_child_unlock() {
     // SAFETY: the calling thread is the copy of the one that holds it (its guard is the parent's and is never dropped here).
     unsafe { CHILDREN.force_unlock() };
+    // (the parent's `fork` held the gate, and another of its threads may have been waiting at it: the child's starts open)
+    crate::sync::given();
+    // SAFETY: the static lock, in a process with one thread.
+    unsafe { pthread_rwlock_init(GATE.0.get(), core::ptr::null()) };
+}
+
+/// The gate between an `exec` in place and what makes or takes a child (SGN9). It protects the set of children an `exec` hands over: a
+/// start holds it for reading until the child is in the table (`posix_spawn`, `system`, `popen`, `fork`, a `vfork` child's `exec`),
+/// `waitpid` while it takes one, and an `exec` for writing from before the children are handed over until it fails or the process ends,
+/// so that what is handed over is whole and a second `exec` waits for the first. Order: before `reactor`'s `DRAIN`, [`CHILDREN`] and
+/// `sig`'s locks; never taken with one of them held, nor twice by a thread. A thread that holds it or waits for it runs no handler, as
+/// with the library's other locks, so none calls in again or jumps out. One per process, taken once per start, wait look and `exec`.
+struct Gate(UnsafeCell<RwLock>);
+// SAFETY: the lock is used only through the `pthread_rwlock_*` calls, which are made for any thread.
+unsafe impl Sync for Gate {}
+static GATE: Gate = Gate(UnsafeCell::new(RwLock::new()));
+
+/// The gate, held for reading or writing.
+pub(crate) struct Held;
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // SAFETY: the static lock, held by this guard.
+        unsafe { pthread_rwlock_unlock(GATE.0.get()) };
+        crate::sync::given();
+    }
+}
+
+/// Held by what makes or takes a child.
+pub(crate) fn children_held() -> Held {
+    crate::sync::taken();
+    // SAFETY: the static lock. (It fails only past 2^29 readers, which there are no threads for.)
+    unsafe { pthread_rwlock_rdlock(GATE.0.get()) };
+    Held
+}
+
+/// [`children_held`] if no `exec` holds or waits for the gate: what a call that must not block takes.
+fn children_try_held() -> Option<Held> {
+    crate::sync::taken();
+    // SAFETY: the static lock.
+    if unsafe { pthread_rwlock_tryrdlock(GATE.0.get()) } == 0 {
+        return Some(Held);
+    }
+    crate::sync::given();
+    None
+}
+
+/// Held by an `exec` in place.
+fn exec_held() -> Held {
+    crate::sync::taken();
+    // SAFETY: the static lock.
+    unsafe { pthread_rwlock_wrlock(GATE.0.get()) };
+    Held
 }
 
 /// The number the next child will have.
@@ -659,6 +717,77 @@ fn expect_not(pid: c_int) {
     }
 }
 
+/// The children an `exec` in place hands to the new program (they are the PID's): each that has not been waited for. `dup` makes the handle
+/// that goes with one that runs.
+pub(crate) fn pass_children(
+    dup: &mut dyn FnMut(u64) -> Result<u64, c_int>,
+    w: &mut fdbundle::Writer,
+) -> Result<(), c_int> {
+    use fdbundle::child;
+    let g = CHILDREN.lock();
+    let mut one = |c: &Child, state: u8, value: i32, hs: &[u64]| {
+        let body = fdbundle::Body::Child {
+            pid: c.pid as u32,
+            pgrp: c.pgrp as u32,
+            koid: c.koid,
+            state,
+            value,
+        };
+        w.process(&body, hs).map_err(|_| 12 as c_int)
+    };
+    // (the ended ones in the order they ended, which `waitpid` answers in)
+    let mut s = g.done.head;
+    while s != 0 {
+        if let Some(c) = g.all.get(&s).filter(|c| !c.gone) {
+            one(c, child::ENDED, c.done.unwrap_or(0), &[])?;
+        }
+        s = g.next(On::Done, s);
+    }
+    for c in g.all.values().filter(|c| !c.gone && c.done.is_none()) {
+        // (none is being started: a start holds the gate. One with no handle never ran)
+        if c.h == 0 {
+            continue;
+        }
+        let (state, value) = match c.stop {
+            Stop::Running => (child::RUNNING, 0),
+            Stop::Stopped { sig, told: false } => (child::STOPPED, i32::from(sig)),
+            Stop::Stopped { sig, told: true } => (child::STOPPED_TOLD, i32::from(sig)),
+            Stop::Continued => (child::CONTINUED, 0),
+        };
+        one(c, state, value, &[dup(c.h)?])?;
+    }
+    Ok(())
+}
+
+/// One of them, in the new program; `h` is its from here on (0 for one that has ended).
+pub(crate) fn inherit_child(pid: u32, pgrp: u32, koid: u64, h: u64, state: u8, value: i32) {
+    use fdbundle::child;
+    let mut g = CHILDREN.lock();
+    let done = (state == child::ENDED).then_some(value);
+    let serial = g.insert(pid as c_int, h, koid, done, 0);
+    let pgrp = pgrp as c_int;
+    let was = g.all.get_mut(&serial).map(|c| {
+        c.stop = match state {
+            child::STOPPED | child::STOPPED_TOLD => Stop::Stopped {
+                sig: value as u8,
+                told: state == child::STOPPED_TOLD,
+            },
+            child::CONTINUED => Stop::Continued,
+            _ => Stop::Running,
+        };
+        core::mem::replace(&mut c.pgrp, pgrp)
+    });
+    if let Some(was) = was {
+        g.by_group.remove(&(was, serial));
+        g.by_group.insert((pgrp, serial));
+    }
+    match state {
+        child::ENDED => g.push(On::Done, serial),
+        child::STOPPED | child::CONTINUED => g.tell(serial),
+        _ => {}
+    }
+}
+
 /// Take a child this process has just started, by its process handle `h` and pid `pid` (0: one is made up): its pid and number. A
 /// `fork` parent holds its child like a program it started: `waitpid`, `kill` and `SIGCHLD` see it.
 pub fn adopt_child(pid: c_int, h: u64) -> (c_int, u64) {
@@ -720,19 +849,25 @@ fn forget_pid(pid: c_int, koid: u64) {
     if pidd == 0 {
         return;
     }
-    let tell = |word: u64| {
-        let pid = (word as u32) & (proto::pid::PID_LIMIT - 1);
-        if !rt::pid::reap(pidd, pid, word >> PID_BITS) {
-            keep_unreaped(word);
-        }
-    };
+    flush_unreaped(pidd);
+    tell_reaped(pidd, unreaped(pid as u32, koid));
+}
+
+/// Tell the server of the children waited for that it could not be told of.
+fn flush_unreaped(pidd: u64) {
     for slot in &UNREAPED {
         let word = slot.swap(0, Ordering::SeqCst);
         if word != 0 {
-            tell(word);
+            tell_reaped(pidd, word);
         }
     }
-    tell(unreaped(pid as u32, koid));
+}
+
+fn tell_reaped(pidd: u64, word: u64) {
+    let pid = (word as u32) & (proto::pid::PID_LIMIT - 1);
+    if !rt::pid::reap(pidd, pid, word >> PID_BITS) {
+        keep_unreaped(word);
+    }
 }
 
 /// (With all 16 taken the server is refusing everything: the entry stays until this process ends.)
@@ -960,6 +1095,26 @@ pub fn is_limits(v: &[u8]) -> bool {
         .is_some_and(|rest| rest.first() == Some(&b'='))
 }
 
+/// What a true `exec` keeps besides the descriptors and the working directory.
+pub(crate) struct Keep {
+    pub(crate) blocked: u64,
+    pub(crate) ignored: u64,
+    pub(crate) umask: u32,
+    /// The files (`st_dev`, `st_ino`) whose record locks the `exec` releases.
+    pub(crate) release: Vec<(u64, u64)>,
+}
+
+/// The connection of an `exec` in place that no request has taken yet: closing it gives the `exec` up.
+struct Unsent(u64);
+
+impl Drop for Unsent {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            sys::handle_close(self.0);
+        }
+    }
+}
+
 /// Start `prog` with what `passing` gives it: the three standard streams in the startup message (for a program that reads those) and every descriptor
 /// that crosses in a bundle (for the C library, which reads it before `main`). The process handle and the pid, or an `errno`. `passing` is spent.
 fn start(
@@ -967,6 +1122,7 @@ fn start(
     argv: &[Vec<u8>],
     env: &[Vec<u8>],
     mut passing: Passing,
+    mut exec: Unsent,
 ) -> Result<(u64, c_int), c_int> {
     let ch = SPAWN_CH.load(Ordering::Relaxed);
     if ch == 0 {
@@ -1046,7 +1202,11 @@ fn start(
     // inherits the signal sets the server has of this process)
     let pidd = crate::pids::conn();
     let mut reserved = 0;
-    if pidd != 0 {
+    // (an `exec` in place keeps the PID: its connection goes where a new process's registration does)
+    let in_place = exec.0 != 0;
+    if in_place {
+        hs.push(core::mem::take(&mut exec.0));
+    } else if pidd != 0 {
         crate::pids::publish();
         match rt::pid::reserve(pidd, 0) {
             Ok(mut r) => {
@@ -1070,7 +1230,12 @@ fn start(
         }
     };
     let e: Vec<&[u8]> = env2.iter().map(|v| v.as_slice()).collect();
-    let req = match proto::spawn::encode_registered(txid, prog, &a, &e, true, pidd != 0) {
+    let encoded = if in_place {
+        proto::spawn::encode_exec(txid, prog, &a, &e, true)
+    } else {
+        proto::spawn::encode_registered(txid, prog, &a, &e, true, pidd != 0)
+    };
+    let req = match encoded {
         Ok(r) => r,
         Err(_) => {
             // E2BIG: the duplicated handles were not sent
@@ -1391,7 +1556,7 @@ unsafe fn exec_start(
     file: *const c_char,
     argv: *const *const c_char,
     envp: Option<*const *const c_char>,
-) -> Result<(u64, c_int), c_int> {
+) -> Result<(u64, c_int, Option<Held>), c_int> {
     if file.is_null() || argv.is_null() {
         return Err(14);
     }
@@ -1410,11 +1575,126 @@ unsafe fn exec_start(
         crate::ptimer::alarm_take()
     };
     passing.alarm = alarm;
-    let started = start(&name, &args, &env, passing);
+    // (a `vfork` child's program is its parent's child: held from the start until it is in the table)
+    let gate = in_vfork_child().then(children_held);
+    let started = start(&name, &args, &env, passing, Unsent(0));
     if let (Err(_), Some((deadline, period))) = (&started, alarm) {
         crate::ptimer::alarm_inherit(deadline, period);
     }
-    started
+    started.map(|(h, pid)| (h, pid, gate))
+}
+
+/// The program's strings for `/proc`: each argument and then each environment string, its length before it.
+fn proc_strings(args: &[Vec<u8>], env: &[Vec<u8>]) -> Option<rt::pid::Strings> {
+    let len: usize = args.iter().chain(env).map(|s| 4 + s.len()).sum();
+    let mut block = Vec::new();
+    block.try_reserve_exact(len).ok()?;
+    for s in args.iter().chain(env) {
+        block.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        block.extend_from_slice(s);
+    }
+    // (the server keeps it, to show it: with the rights a new VMO has)
+    let v = sys::vmo_create_bytes(len as u64, 0, 0);
+    if v.status != 0 {
+        return None;
+    }
+    let vmo = v.a1 as u64;
+    if sys::vmo_write_all(vmo, 0, &block) != 0 {
+        sys::handle_close(vmo);
+        return None;
+    }
+    Some(rt::pid::Strings {
+        vmo,
+        argc: args.len() as u32,
+        envc: env.len() as u32,
+        len: len as u64,
+    })
+}
+
+/// The true `exec` (SGN9): the program is started on a connection `EXEC_PREPARE` gave, its `HELLO` is held, and `EXEC_COMMIT` puts it in this
+/// process's place under its PID; this process then ends. Returns only with the `errno` of a failure, which has changed nothing.
+unsafe fn exec_in_place(
+    pidd: u64,
+    file: *const c_char,
+    argv: *const *const c_char,
+    envp: Option<*const *const c_char>,
+) -> c_int {
+    let pid_errno = |e: i32| mapcore::fork::mem_errno(rt::pid::kernel_status(e));
+    if file.is_null() || argv.is_null() {
+        return 14;
+    }
+    let planned = || -> Result<_, c_int> {
+        let (name, args) = plan(CStr::from_ptr(file).to_bytes(), string_array(argv), 0)?;
+        let env = match envp {
+            Some(e) => string_array(e),
+            None => current_env(),
+        };
+        let spawned = Spawned::of_table()?;
+        let release = crate::fd::locks::released_by(spawned.closing_on_exec())?;
+        let passing = spawned.passing()?;
+        Ok((name, args, env, passing, release))
+    };
+    let (name, args, env, mut passing, release) = match planned() {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    // (another thread's `exec` waits here until this one has failed; if it succeeds, the process ends. Taken once the program's
+    // memory has been read)
+    let _gate = exec_held();
+    let conn = match rt::pid::exec_prepare(pidd) {
+        Ok(c) => Unsent(c),
+        Err(e) => return pid_errno(e),
+    };
+    // (from here the server pushes nothing: what it had pushed is taken now, so that the signals and the children passed on are whole)
+    crate::reactor::drain();
+    // (children waited for that the server was not told of: told now, as the list goes with this image)
+    flush_unreaped(pidd);
+    // (what the server holds and could not be asked for, and what it could not be told, would go with this image: a plain failure)
+    if crate::reactor::refused()
+        || crate::reactor::unacked()
+        || UNREAPED.iter().any(|s| s.load(Ordering::SeqCst) != 0)
+    {
+        let _ = rt::pid::exec_abort(pidd);
+        crate::reactor::drain();
+        return 12;
+    }
+    let (_, ignored, _) = crate::sig::sets();
+    let blocked = crate::sig::me().mask.load(Ordering::Relaxed);
+    // (the alarm is the PID's: stopped here, armed by the program once it has the PID, or armed again if it never does, so it fires once)
+    let alarm = crate::ptimer::alarm_take();
+    passing.alarm = alarm;
+    passing.keep = Some(Keep {
+        blocked,
+        ignored,
+        umask: crate::fd::UMASK.load(Ordering::Relaxed),
+        release,
+    });
+    let failed = |e: c_int| {
+        // (what the server kept is this process's again. An answer of BAD_REQUEST is an exec it has given up itself)
+        let _ = rt::pid::exec_abort(pidd);
+        if let Some((deadline, period)) = alarm {
+            crate::ptimer::alarm_inherit(deadline, period);
+        }
+        crate::reactor::drain();
+        e
+    };
+    let h = match start(&name, &args, &env, passing, conn) {
+        Ok((h, _)) => h,
+        Err(e) => return failed(e),
+    };
+    let pending = crate::sig::take_all_pending();
+    let strings = proc_strings(&args, &env);
+    match rt::pid::exec_commit(pidd, h, blocked, pending, strings) {
+        // (no exit handlers, no flushing: this program is gone, and the new one has the PID)
+        Ok(()) => sys::exit(0),
+        Err(e) => {
+            for sig in (1..=64).filter(|s| pending & (1 << (s - 1)) != 0) {
+                crate::sig::post(sig);
+            }
+            // (the program that was started hears its `HELLO` fail as the connection closes, and ends)
+            failed(pid_errno(e))
+        }
+    }
 }
 
 unsafe fn exec_with(
@@ -1422,30 +1702,29 @@ unsafe fn exec_with(
     argv: *const *const c_char,
     envp: Option<*const *const c_char>,
 ) -> c_int {
+    let pidd = crate::pids::conn();
+    // (a `vfork` child is its parent: its `exec` starts a child, and must not move the parent's PID)
+    if pidd != 0 && !in_vfork_child() {
+        errno::set(exec_in_place(pidd, file, argv, envp));
+        return -1;
+    }
     match exec_start(file, argv, envp) {
         Err(e) => {
             errno::set(e);
             -1
         }
-        Ok((h, pid)) => {
+        Ok((h, pid, gate)) => {
             if in_vfork_child() {
                 let (pid, _) = adopt_child(pid, h);
+                // (let go of before the jump)
+                drop(gate);
                 vfork_return(Ok(pid))
             }
-            // not a `vfork` child: this process becomes the program (it runs, and this one ends with its status); what is
-            // sent to this process meanwhile is the program's, so it is passed on. The program has started, so what this process
-            // held is let go of: the program has its own (a pipe's reader must see the end when the program closes it). Not before:
-            // a start that failed changes nothing, and not in a `vfork` child, which is its parent.
+            // **No process server** (a test's program): there is no PID to move, so this process waits for the program and ends with its
+            // status. The program has started, so what this process held is let go of: the program has its own (a pipe's reader must see the
+            // end when the program closes it).
             // (this process's timers are over: `alarm`'s time is the program's now)
             crate::ptimer::release_for_exec();
-            let pidd = crate::pids::conn();
-            // (what the server holds for this process goes with the signals to come; what is already recorded here is passed on)
-            if pidd != 0 && rt::pid::forward(pidd, pid as u32).is_ok() {
-                crate::reactor::drain();
-                while let Some((sig, _, _)) = crate::sig::take_pending(!(1 << (SIGCHLD - 1))) {
-                    let _ = rt::pid::kill(pidd, pid as c_int, sig as u32);
-                }
-            }
             crate::fd::release_for_exec();
             loop {
                 match crate::sig::wait_any(&[(h, signals::TERMINATED)], u64::MAX, true) {
@@ -1652,9 +1931,13 @@ unsafe fn spawn_impl(
         Ok(p) => p,
         Err(e) => return e,
     };
-    match start(&name, &args, &string_array(envp), passing) {
+    let env = string_array(envp);
+    let gate = children_held();
+    match start(&name, &args, &env, passing, Unsent(0)) {
         Ok((h, spid)) => {
             let (p, _) = adopt_child(spid, h);
+            // (let go of before the program's memory is written)
+            drop(gate);
             if !pid.is_null() {
                 *pid = p;
             }
@@ -1740,6 +2023,16 @@ struct Ask {
 fn wait_for(ask: Ask) -> Result<Option<(c_int, c_int)>, c_int> {
     // (a child taken may leave another for a waiter asleep)
     let look = || {
+        // (not while an `exec` hands the children over: the program would be told of one this call reports. A call that must not
+        // block finds nothing to report meanwhile)
+        let _gate = if ask.options & WNOHANG != 0 {
+            match children_try_held() {
+                Some(gate) => gate,
+                None => return Look::Wait,
+            }
+        } else {
+            children_held()
+        };
         let mut g = CHILDREN.lock();
         g.purge();
         let found = g.look(ask, true);
@@ -1980,7 +2273,8 @@ const SIGINFO_BYTES: usize = 128;
 
 // ---- pidfd (DSC5) ----
 
-/// What a `pidfd` is made of: the process handle (a duplicate, 0 if the child was over and its handle gone when it was made), the pid and the koid.
+/// What a `pidfd` is made of: the process handle (a duplicate, 0 if the child was over and its handle gone when it was made), the pid and the
+/// koid that names the PID whatever `exec`s it makes (its first process's).
 pub struct PidRef {
     pub handle: u64,
     pub pid: c_int,
@@ -2024,8 +2318,7 @@ pub fn pid_open(pid: c_int) -> Result<PidRef, c_int> {
     if pidd == 0 {
         return Err(3);
     }
-    let handle = rt::pid::pidfd(pidd, pid as u32).map_err(kill_errno)?;
-    let koid = sys::koids(handle).a1 as u64;
+    let (handle, koid) = rt::pid::pidfd_named(pidd, pid as u32).map_err(kill_errno)?;
     Ok(PidRef { handle, pid, koid })
 }
 
@@ -2045,18 +2338,18 @@ pub fn pid_signal(p: &PidRef, sig: c_int) -> c_int {
         errno::set(22);
         return -1;
     }
+    // (the handle's process may have ended by an `exec`, so only the server says whether the PID has: without one, the handle does)
     let over = p.handle == 0 || sys::object_signals(p.handle).a1 as u32 & signals::TERMINATED != 0;
-    if over {
-        // (not yet waited for, by us or by its parent: a signal to it does nothing)
-        let pidd = crate::pids::conn();
-        if child_pid.is_some() || pidd != 0 && rt::pid::signal_koid(pidd, 0, p.koid).is_ok() {
-            return 0;
-        }
-        errno::set(3);
-        return -1;
-    }
     let pidd = crate::pids::conn();
     if pidd == 0 {
+        if over {
+            // (a child not yet waited for: a signal to it does nothing)
+            if child_pid.is_some() {
+                return 0;
+            }
+            errno::set(3);
+            return -1;
+        }
         return match child_pid {
             Some(pid) => kill_child(pid, sig),
             None => {
@@ -2067,6 +2360,8 @@ pub fn pid_signal(p: &PidRef, sig: c_int) -> c_int {
     }
     match rt::pid::signal_koid(pidd, sig as u32, p.koid) {
         Ok(_) => 0,
+        // (over, and not yet waited for by this process: the server may have let it go)
+        Err(_) if over && child_pid.is_some() => 0,
         Err(e) => {
             errno::set(kill_errno(e));
             -1
@@ -2114,12 +2409,17 @@ pub extern "C" fn kill(pid: c_int, sig: c_int) -> c_int {
 // ---- system and popen: the command goes to the compat shell (BusyBox `hush`, work item T139) ----
 
 /// Start `busybox hush -c cmd` with the descriptors `actions` makes of the caller's (as `posix_spawn` with those file actions would).
-unsafe fn start_shell(cmd: *const c_char, actions: &[Action]) -> Result<(u64, c_int), c_int> {
+/// With the gate, which the caller holds until the child is in the table: taken after the program's memory is read, so that a bad
+/// pointer faults with it free.
+unsafe fn start_shell(cmd: *const c_char, actions: &[Action]) -> Result<(u64, c_int, Held), c_int> {
     let line = CStr::from_ptr(cmd).to_bytes().to_vec();
     let argv: Vec<Vec<u8>> =
         alloc::vec![b"busybox".to_vec(), b"hush".to_vec(), b"-c".to_vec(), line];
     let passing = passing_for(Some(actions))?;
-    start(b"busybox", &argv, &current_env(), passing)
+    let env = current_env();
+    let gate = children_held();
+    let (h, pid) = start(b"busybox", &argv, &env, passing, Unsent(0))?;
+    Ok((h, pid, gate))
 }
 
 /// `system`: run the command with `hush` and wait; a null command asks whether there is a shell (there is, if this program may
@@ -2132,8 +2432,9 @@ pub unsafe extern "C" fn system(cmd: *const c_char) -> c_int {
         return c_int::from(SPAWN_CH.load(Ordering::Relaxed) != 0);
     }
     match start_shell(cmd, &[]) {
-        Ok((h, pid)) => {
+        Ok((h, pid, gate)) => {
             let (pid, _) = adopt_child(pid, h);
+            drop(gate);
             let mut status = 0;
             if waitpid(pid, &mut status, 0) < 0 {
                 return -1;
@@ -2179,8 +2480,9 @@ pub unsafe extern "C" fn popen(cmd: *const c_char, mode: *const c_char) -> *mut 
     let started = start_shell(cmd, &actions);
     crate::fd::close(theirs);
     match started {
-        Ok((h, pid)) => {
+        Ok((h, pid, gate)) => {
             let (pid, _) = adopt_child(pid, h);
+            drop(gate);
             let f = crate::file::fdopen(mine, mode);
             if f.is_null() {
                 crate::fd::close(mine);

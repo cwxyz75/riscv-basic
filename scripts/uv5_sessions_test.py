@@ -89,6 +89,8 @@ def main():
         b"bob| bob's notes",
         b'bob| 1 ["cat: /homes/alice/secret.txt: not found"]',
         b"bob| 1",
+        # a socket session has the machine's clock (FS-SPEC 7): the year is not the monotonic clock's 1970
+        re.compile(rb"bob\| 20[2-9]\d"),
         b"bob| PID STATE COMMAND", re.compile(rb"bob\| \d+ R sh"), re.compile(rb"bob\| \d+ R ps"),
         b"bob status 0",
     ]

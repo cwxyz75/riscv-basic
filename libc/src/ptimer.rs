@@ -85,6 +85,8 @@ struct Timer {
     overrun: c_int,
     /// Its signal is pending and its expirations not yet taken.
     waiting: bool,
+    /// Expirations of a waiting timer that a step of the clock had to take before it armed the timer again.
+    carry: u64,
     /// `SIGEV_THREAD`: an expiry whose thread the notifier has not made yet.
     due: bool,
 }
@@ -122,6 +124,18 @@ impl Timers {
             fds: Vec::new(),
             next: FIRST_ID,
         }
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.list.len()
+    }
+
+    /// The thread the `i`th timer's signal waits on, if it is `sig` sent to one thread and not yet taken.
+    pub(crate) fn waiting_on_thread(&self, i: usize, sig: c_int) -> Option<u64> {
+        self.list.get(i).and_then(|t| match t.notify {
+            Notify::ThreadId(s, tid) if s == sig && t.waiting => Some(tid),
+            _ => None,
+        })
     }
 
     fn at(&mut self, id: u64) -> Option<&mut Timer> {
@@ -174,14 +188,17 @@ fn signal_of(n: Notify) -> Option<c_int> {
 fn make(id: u64, clock: Clock, notify: Notify, value: usize) -> Result<Timer, c_int> {
     // (the port must exist before the table's lock is taken; a `vfork` child makes none)
     crate::sigthread::need(false).map_err(|_| EAGAIN)?;
+    make_on_port(id, clock, notify, value)
+}
+
+/// [`make`] once the signal thread's port is there. Its calls do not wait, so a caller may hold the table's lock.
+fn make_on_port(id: u64, clock: Clock, notify: Notify, value: usize) -> Result<Timer, c_int> {
     let r = sys::timer_create();
     if r.status != 0 {
         return Err(EAGAIN);
     }
     let handle = r.a1 as u64;
-    if !matches!(notify, Notify::Quiet)
-        && !crate::sigthread::watch_object(handle, sg::SIGNALED, key(id))
-    {
+    if !matches!(notify, Notify::Quiet) && !crate::sigthread::watch_timer(handle, key(id)) {
         sys::handle_close(handle);
         return Err(EAGAIN);
     }
@@ -194,6 +211,7 @@ fn make(id: u64, clock: Clock, notify: Notify, value: usize) -> Result<Timer, c_
         real: None,
         overrun: 0,
         waiting: false,
+        carry: 0,
         due: false,
     })
 }
@@ -220,7 +238,15 @@ fn left(t: &Timer) -> (u64, u64) {
 
 /// Arm (`value` 0: disarm) with a time that is absolute on the timer's clock if `abs`. False if the kernel refused.
 fn arm(t: &mut Timer, abs: bool, value: u64, period: u64) -> bool {
+    let done = set(t, abs, value, period);
+    // (after the set, which lowers the signal of the setting before)
+    crate::sigthread::rearm_timer(key(t.id));
+    done
+}
+
+fn set(t: &mut Timer, abs: bool, value: u64, period: u64) -> bool {
     t.waiting = false;
+    t.carry = 0;
     t.due = false;
     t.overrun = 0;
     t.real = None;
@@ -321,9 +347,18 @@ fn wait_to_be_taken(timers: &mut Timers, id: u64, sig: c_int) {
     }
 }
 
+/// The reports of a timer the signal thread has had: what a test reads to say that a blocked periodic signal costs no wake at each period.
+static REPORTS: AtomicU64 = AtomicU64::new(0);
+
+#[no_mangle]
+pub extern "C" fn __os_timer_reports() -> u64 {
+    REPORTS.load(Ordering::Relaxed)
+}
+
 /// The signal thread was told that the timer of `key` has expirations. The signal is made pending under the same hold of the lock as the mark that it
 /// waits to be taken, so no taking falls between.
 pub(crate) fn fired(key: u64) {
+    REPORTS.fetch_add(1, Ordering::Relaxed);
     let id = key & !KEY_TIMER;
     let mut h = crate::sig::table();
     let Some(t) = h.timers().at(id) else {
@@ -335,6 +370,7 @@ pub(crate) fn fired(key: u64) {
     };
     // (a report of a setting that is gone: there is nothing to take)
     if r.expirations == 0 {
+        crate::sigthread::rearm_timer(key);
         return;
     }
     // (the kernel fires the timers on a thread that ends, whatever their time; POSIX's are simply gone. A real expiry is never before its time)
@@ -342,6 +378,7 @@ pub(crate) fn fired(key: u64) {
         let cpu = sys::thread_cpu_ns(th);
         if cpu.status != 0 || (cpu.a1 as u64) < r.deadline {
             sys::timer_take(handle);
+            crate::sigthread::rearm_timer(key);
             return;
         }
     }
@@ -355,14 +392,13 @@ pub(crate) fn fired(key: u64) {
         Notify::ThreadId(s, tid) => {
             if crate::sigsend::by_tid(&mut h, tid).is_some() {
                 wait_to_be_taken(h.timers(), id, s);
-                crate::sig::send_tid_held(h, s, tid);
-            } else {
-                // (the thread has ended: its signal is nobody's)
-                sys::timer_take(handle);
+                crate::sig::send_timer_held(h, s, tid);
             }
+            // (else the thread has ended: its signal is nobody's, and the binding stays disarmed so a periodic one wakes nobody)
         }
         Notify::Thread(..) => {
             let n = sys::timer_take(handle).a1 as u64;
+            crate::sigthread::rearm_timer(key);
             if let Some(t) = h.timers().at(id) {
                 // (the notifier has not made the last one's thread: these are that call's overrun too)
                 let over = if t.due {
@@ -396,6 +432,10 @@ pub(crate) fn stepped() {
             continue;
         };
         t.real = Some(new);
+        // (arming lowers the count, and a signal that is pending has it still to tell)
+        if t.waiting {
+            t.carry = t.carry.saturating_add(sys::timer_take(t.handle).a1 as u64);
+        }
         rearm(t.handle, &old, &new);
     }
     for f in &mut timers.fds {
@@ -440,29 +480,36 @@ fn rearm(handle: u64, old: &Params, new: &Params) {
 
 // ---- the taking of a signal ----
 
-/// `sig` has been taken (by a handler, a wait or a `signalfd`, or dropped): take the expirations of the timers that raised it. The first one's
-/// value, for `siginfo_t`.
-pub(crate) fn taken(sig: c_int) -> Option<Taken> {
-    if WAITING.load(Ordering::SeqCst) & bit(sig) == 0 {
-        return None;
-    }
-    let mut h = crate::sig::table();
-    taken_in(h.timers(), sig)
+/// A timer waits for the taking of `sig`.
+pub(crate) fn any_waiting(sig: c_int) -> bool {
+    WAITING.load(Ordering::SeqCst) & bit(sig) != 0
 }
 
-/// [`taken`] by one who holds the table's lock (the signal thread, which builds the frame under it).
-pub(crate) fn taken_in(timers: &mut Timers, sig: c_int) -> Option<Taken> {
+/// `sig` has been taken from a pending set (by a handler, a wait or a `signalfd`, or dropped): take the expirations of the timers that raised it
+/// there, the process's set (`from`: `None`) or a thread's alone (its id). The first one's value, for `siginfo_t`. The caller holds the table's lock,
+/// the same hold as the taking: an expiry that comes after pends the signal again, with its own timer's mark.
+pub(crate) fn taken_in(timers: &mut Timers, sig: c_int, from: Option<u64>) -> Option<Taken> {
     if WAITING.load(Ordering::SeqCst) & bit(sig) == 0 {
         return None;
     }
-    WAITING.fetch_and(!bit(sig), Ordering::SeqCst);
     let mut taken = None;
+    let mut others = false;
     for t in &mut timers.list {
         if !t.waiting || signal_of(t.notify) != Some(sig) {
             continue;
         }
+        let to = match t.notify {
+            Notify::ThreadId(_, tid) => Some(tid),
+            _ => None,
+        };
+        if to != from {
+            others = true;
+            continue;
+        }
         t.waiting = false;
-        let n = sys::timer_take(t.handle).a1 as u64;
+        let n = (sys::timer_take(t.handle).a1 as u64).saturating_add(core::mem::take(&mut t.carry));
+        // (after the taking: the next expiry raises the signal again)
+        crate::sigthread::rearm_timer(key(t.id));
         if n != 0 {
             t.overrun = (n - 1).min(DELAYTIMER_MAX) as c_int;
             // (`alarm` and `setitimer` have no value to tell)
@@ -473,6 +520,9 @@ pub(crate) fn taken_in(timers: &mut Timers, sig: c_int) -> Option<Taken> {
                 }));
             }
         }
+    }
+    if !others {
+        WAITING.fetch_and(!bit(sig), Ordering::SeqCst);
     }
     taken
 }
@@ -494,18 +544,15 @@ fn need_builtin(id: u64, clock: Clock, notify: Notify) -> Result<(), c_int> {
     if crate::sig::table().timers().at(id).is_some() {
         return Ok(());
     }
-    let t = make(id, clock, notify, 0)?;
+    crate::sigthread::need(false).map_err(|_| EAGAIN)?;
     let mut h = crate::sig::table();
     let timers = h.timers();
-    // (another thread may have made it meanwhile)
+    // (another thread may have made it meanwhile; made under the lock, so two never bind the one key)
     if timers.at(id).is_some() {
-        close(&t);
-    } else if timers.list.try_reserve(1).is_err() {
-        close(&t);
-        return Err(EAGAIN);
-    } else {
-        timers.list.push(t);
+        return Ok(());
     }
+    timers.list.try_reserve(1).map_err(|_| EAGAIN)?;
+    timers.list.push(make_on_port(id, clock, notify, 0)?);
     Ok(())
 }
 

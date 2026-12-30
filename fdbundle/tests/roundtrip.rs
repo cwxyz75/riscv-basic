@@ -42,6 +42,13 @@ fn name(b: &Body<'_>) -> String {
         Body::EpollRegs { set, regs } => format!("regs {set} {}", regs.len()),
         Body::Alias { of } => format!("alias {of}"),
         Body::Cwd { path } => format!("cwd {}", String::from_utf8_lossy(path)),
+        Body::Kept { .. }
+        | Body::LockOwner { .. }
+        | Body::LockToken
+        | Body::Listening { .. }
+        | Body::Child { .. } => {
+            format!("{b:?}")
+        }
         Body::Alarm { value, period } => format!("alarm {value} {period}"),
     }
 }
@@ -878,6 +885,7 @@ fn an_af_unix_socket_round_trips_with_the_handles_its_role_has() {
                 rcvbuf: 65536,
                 sndbuf: 4096,
                 reuse: true,
+                peer_pid: 7,
             },
         },
         &[10, 12],
@@ -921,7 +929,7 @@ fn an_af_unix_socket_round_trips_with_the_handles_its_role_has() {
     assert_eq!(s.accepted.len(), 3);
     assert_eq!(
         s.accepted[0].2,
-        "unix 1 3 UnixOpts { rcv_ms: 1500, snd_ms: 250, rcvbuf: 65536, sndbuf: 4096, reuse: true } \u{1}\0/run/a \u{1}\0/run/b"
+        "unix 1 3 UnixOpts { rcv_ms: 1500, snd_ms: 250, rcvbuf: 65536, sndbuf: 4096, reuse: true, peer_pid: 7 } \u{1}\0/run/a \u{1}\0/run/b"
     );
     // (the event is the entry's own field, not one of its handles)
     assert_eq!(s.accepted[0].3, vec![10]);
@@ -1006,4 +1014,92 @@ fn a_message_without_the_records_whose_handles_were_skipped() {
     assert!(without_skipped(&b[..10], &[1, 2, 3]).is_none());
     assert!(without_skipped(&b, &[1]).is_none());
     assert!(without_skipped(&[0u8; 8], &[]).is_none());
+}
+
+#[test]
+fn the_records_an_exec_keeps_go_round() {
+    use fdbundle::child;
+    let kept = [
+        (
+            Body::Kept {
+                blocked: 5,
+                ignored: 1 << 63,
+                umask: 0o27,
+            },
+            vec![],
+        ),
+        (
+            Body::LockOwner {
+                dev: 1,
+                ino: u64::MAX,
+                can: 3,
+                release: true,
+            },
+            vec![20],
+        ),
+        (Body::LockToken, vec![21]),
+        (Body::Listening { at: 5 }, vec![23]),
+        (
+            Body::Child {
+                pid: 9,
+                pgrp: 4,
+                koid: 77,
+                state: child::STOPPED,
+                value: 19,
+            },
+            vec![22],
+        ),
+        (
+            Body::Child {
+                pid: 10,
+                pgrp: 4,
+                koid: 78,
+                state: child::ENDED,
+                value: -2009,
+            },
+            vec![],
+        ),
+    ];
+    let mut w = Writer::new();
+    for (body, hs) in &kept {
+        w.process(body, hs).unwrap();
+    }
+    let mut d = Decoder::new();
+    let mut got = Vec::new();
+    for m in w.finish().unwrap() {
+        d.message(
+            &m.bytes,
+            &m.handles,
+            &mut |e| {
+                got.push((format!("{:?}", e.body), e.handles.to_vec()));
+                Ok(())
+            },
+            &mut |h| panic!("handle {h} refused"),
+        );
+    }
+    let want: Vec<_> = kept
+        .iter()
+        .map(|(b, h)| (format!("{b:?}"), h.clone()))
+        .collect();
+    assert_eq!(got, want);
+    // a running child with no process handle, and an ended one with one, are refused
+    for (state, hs) in [(child::RUNNING, vec![]), (child::ENDED, vec![30])] {
+        let mut w = Writer::new();
+        let body = Body::Child {
+            pid: 1,
+            pgrp: 1,
+            koid: 1,
+            state,
+            value: 0,
+        };
+        w.process(&body, &hs).unwrap();
+        for m in w.finish().unwrap() {
+            Decoder::new().message(
+                &m.bytes,
+                &m.handles,
+                &mut |_| panic!("accepted"),
+                &mut |_| {},
+            );
+        }
+    }
 }

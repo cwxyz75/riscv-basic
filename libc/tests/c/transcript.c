@@ -883,6 +883,8 @@ int prefork_test(int argc, char **argv);
 int pidfd_test(int argc, char **argv);
 int groups_test(int argc, char **argv);
 #define RUN_GROUPS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "groups") == 0)
+int exec_test(int argc, char **argv);
+#define RUN_EXEC(argc, argv) ((argc) > 1 && strcmp((argv)[1], "exec") == 0)
 #define RUN_PIDFD(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pidfd") == 0)
 int pids_test(int argc, char **argv);
 #define RUN_PIDS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pids") == 0)
@@ -991,6 +993,8 @@ static int prefork_test(int argc, char **argv) { (void)argc; (void)argv; return 
 static int pidfd_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_PIDFD(argc, argv) 0
 #define RUN_GROUPS(argc, argv) 0
+static int exec_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_EXEC(argc, argv) 0
 static int pids_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_PIDS(argc, argv) 0
 static int memfd_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
@@ -1101,6 +1105,7 @@ int main(int argc, char **argv) {
     if (RUN_PREFORK(argc, argv)) return prefork_test(argc, argv);
     if (RUN_PIDFD(argc, argv)) return pidfd_test(argc, argv);
     if (RUN_GROUPS(argc, argv)) return groups_test(argc, argv);
+    if (RUN_EXEC(argc, argv)) return exec_test(argc, argv);
     if (RUN_PIDS(argc, argv)) return pids_test(argc, argv);
     if (RUN_MEMFD(argc, argv)) return memfd_test(argc, argv);
     if (RUN_MSGS(argc, argv)) return msgs_test(argc, argv);

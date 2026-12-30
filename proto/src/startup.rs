@@ -174,6 +174,9 @@ pub enum Role {
     Clock = 67,
     /// SGN5: the event `clockd` signals at each step of the clock (`proto::clock::STEP_SIGNAL`).
     ClockStep = 68,
+    /// A `Process` connection of a program that an `exec` started (SGN9): `rt::startup` makes the `HELLO` on it, which is answered when
+    /// the exec is committed, before anything else is done with the program, and then knows it as [`Role::Process`].
+    ProcessExec = 69,
 }
 
 /// The queues a driver's startup message can name an interrupt for: MSI-X's 2048 table entries less the configuration entry (hardware,
@@ -257,6 +260,7 @@ impl Role {
             Role::ServicePid => 66,
             Role::Clock => 67,
             Role::ClockStep => 68,
+            Role::ProcessExec => 69,
             Role::DeviceIrqQueue(n) => DEVICE_IRQ_QUEUE_BASE + u32::from(n),
         }
     }
@@ -322,6 +326,7 @@ impl Role {
             66 => Role::ServicePid,
             67 => Role::Clock,
             68 => Role::ClockStep,
+            69 => Role::ProcessExec,
             _ => return None,
         })
     }
@@ -941,6 +946,44 @@ fn get_str<'a>(b: &'a [u8], at: &mut usize) -> Result<&'a [u8], StartupError> {
     let bytes = b.get(start..end).ok_or(StartupError::Truncated)?;
     *at = end;
     Ok(bytes)
+}
+
+/// Why a role that a program must have could not be added ([`with_required_role`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoleRefused {
+    NoMemory,
+    /// The message has no room for one more role and handle.
+    NoRoom,
+    /// `make` gave no handle.
+    NoHandle,
+}
+
+/// [`with_role_handle`] for a role the program must not start without (SGN5: the clock's): a refusal where that one gives the message back as it
+/// was. A message that does not decode (the program refuses it itself) and one that names the role already are still given back.
+pub fn with_required_role(
+    startup: &[u8],
+    handles: &[u64],
+    role: Role,
+    make: impl FnOnce() -> Option<u64>,
+) -> Result<(FVec<u8>, FVec<u64>), RoleRefused> {
+    let mut no_handle = false;
+    let (bytes, hs) = with_role_handle(startup, handles, role, || {
+        let h = make();
+        no_handle = h.is_none();
+        h
+    })
+    .map_err(|_| RoleRefused::NoMemory)?;
+    if hs.len() > handles.len() {
+        return Ok((bytes, hs));
+    }
+    if no_handle {
+        return Err(RoleRefused::NoHandle);
+    }
+    match Startup::decode_head(startup, handles.len()) {
+        Ok(h) if h.handle_of(role).is_none() => Err(RoleRefused::NoRoom),
+        Err(StartupError::NoMemory) => Err(RoleRefused::NoMemory),
+        _ => Ok((bytes, hs)),
+    }
 }
 
 /// A startup message and its handles with one more role added (HD4: the debug resource; moved here from `rt::spawn` so that the builder is host-tested under

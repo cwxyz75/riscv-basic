@@ -742,7 +742,7 @@ const SESSION_SCRIPTS: &[(&str, &str, &str)] = &[
     (
         "bob",
         "bob",
-        "print $env.USER $env.UID\ncat notes.txt\nr = run { \"out\": \"capture\" } cat /homes/alice/secret.txt\nprint $r.status $r.out\nset r = run { \"out\": \"capture\" } cat /home/secret.txt\nprint $r.status\nps\n",
+        "print $env.USER $env.UID\ncat notes.txt\nr = run { \"out\": \"capture\" } cat /homes/alice/secret.txt\nprint $r.status $r.out\nset r = run { \"out\": \"capture\" } cat /home/secret.txt\nprint $r.status\nlua -e \"local t=os.clock() while os.date('%Y')=='1970' and os.clock()-t<5 do end print(os.date('%Y'))\"\nps\n",
     ),
     // alice's quota (32 MiB, 16 processes: `bootfs/etc/profiles/alice.json`) bounds her programs and nothing else does (QDEF1): a bomb of processes and of
     // threads, a hog of memory and one of queued data are each refused at the quota, the same the second time, and a pipe works afterwards; a program that opens `/proc` files without closing them meets its own account's limit on `procd` (STR12: 1 MiB of renderings, a page each) and is refused with the disk-quota message
