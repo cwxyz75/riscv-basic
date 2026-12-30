@@ -24,6 +24,7 @@ use core::task::Poll;
 use falloc::{FMap, FVec, Reserved};
 use proto::file::status;
 use proto::launch;
+use proto::startup::RoleRefused;
 use proto::startup::{Head, Role, Startup, StartupError};
 use rt::abi;
 use rt::abi::signals;
@@ -200,6 +201,8 @@ struct Start {
     bound: Option<Bound>,
     /// The PID the program was bound with (0: none).
     pid: u32,
+    /// `job` is the asker's (SGN9): no job was made, and it goes back in the reply.
+    in_job: bool,
     /// SGN5: the launcher's views of the clock page and the step event, of which each program is given duplicates.
     clock: ClockViews,
 }
@@ -262,22 +265,25 @@ impl Start {
         txid: u32,
         msg: &[u8],
         hs: &[u64],
-    ) -> Result<(Start, Next), i32> {
+    ) -> Result<(Start, Next), (i32, u64)> {
         let no_memory = abi::status::Status::NoMemory.code();
         // (the copies the start owns are asked of the heap before anything is made: a refusal is NO_MEMORY and the connection lives)
         // (element 1 of a bound request is its token: it is the start's, not the program's)
         let bound = launch::decode_spawn(msg).is_ok_and(|r| r.bound);
-        let token_at = usize::from(bound && hs.len() > 1);
-        let token = if token_at == 1 { hs[1] } else { 0 };
+        let in_job = launch::decode_spawn(msg).is_ok_and(|r| r.in_job);
+        let token_at = usize::from((bound || in_job) && hs.len() > 1);
+        let token = if bound && token_at == 1 { hs[1] } else { 0 };
+        let job = if in_job && token_at == 1 { hs[1] } else { 0 };
         let Ok(fwd) = FVec::try_from_slice(hs.get(1 + token_at..).unwrap_or(&[])) else {
-            close_all(hs);
-            return Err(no_memory);
+            close_all_but_job(hs, job);
+            return Err((no_memory, job));
         };
         let mut st = Start {
             rq,
             txid,
             stage: Stage::Idle,
-            job: 0,
+            job,
+            in_job,
             image_vmo: hs.first().copied().unwrap_or(0),
             image: spawn::ImageRef {
                 vmo: 0,
@@ -299,7 +305,32 @@ impl Start {
             pid: 0,
             clock,
         };
-        // (from here every handle is the start's: a refusal drops it)
+        // (from here every handle is the start's: a refusal drops it, but for the asker's job, which goes back)
+        match st.prepare(jobs, pidd, token, msg, hs) {
+            Ok(next) => Ok((st, next)),
+            Err(e) => Err((e, st.take_borrowed_job())),
+        }
+    }
+
+    /// The asker's job, taken from the start to be sent back (0: the job is the start's own, and goes with it).
+    fn take_borrowed_job(&mut self) -> u64 {
+        if self.in_job {
+            core::mem::take(&mut self.job)
+        } else {
+            0
+        }
+    }
+
+    fn prepare(
+        &mut self,
+        jobs: u64,
+        pidd: u64,
+        token: u64,
+        msg: &[u8],
+        hs: &[u64],
+    ) -> Result<Next, i32> {
+        let no_memory = abi::status::Status::NoMemory.code();
+        let st = self;
         let req = launch::decode_spawn(msg).map_err(|_| status::BAD_REQUEST)?;
         // Element 0 is the image VMO; the rest are forwarded and must all be named by the
         // startup message (an unnamed handle would be authority handed over by mistake).
@@ -308,7 +339,7 @@ impl Start {
             StartupError::NoMemory => no_memory,
             _ => status::BAD_REQUEST,
         };
-        if hs.is_empty() || (req.bound && token == 0) {
+        if hs.is_empty() || (req.bound && token == 0) || (req.in_job && st.job == 0) {
             return Err(status::BAD_REQUEST);
         }
         // (a program that cannot be bound is not started)
@@ -346,20 +377,23 @@ impl Start {
                 .and_then(|&(_, i)| st.fwd.get(i as usize).copied())
                 .unwrap_or(0);
         }
-        // Every program gets a job of its own under the launcher's (S4.5): it can make no more processes than its allowance (OD247) and no jobs, and
-        // everything else is bounded by the job above and the machine (OD406: no per-program count or quota of the launcher's own).
-        let (words, deny) = launch::program_limits(req.processes);
-        let j = sys::job_create_with(jobs, &sys::JobLimits::new(words).with_deny(deny));
-        if j.status != 0 {
-            return Err(j.status);
-        }
-        st.job = j.a1 as u64;
-        // Policy (SCHED-SMP-SPEC 4.9): a program runs in the normal band and may raise itself only to 20, with no
-        // real-time budget. (Without this every job inherits the root's 63.)
-        // (the ceiling of the pager's priority, 21, rests on this cap (OD395): a program whose job could not be capped is not started)
-        let sched = sys::job_set_sched(st.job, PROGRAM_MAX_PRIO, 0, 1024);
-        if sched.status != 0 {
-            return Err(sched.status);
+        // (an `exec`'s new image starts in its caller's job, as it is)
+        if !st.in_job {
+            // Every program gets a job of its own under the launcher's (S4.5): it can make no more processes than its allowance (OD247) and no jobs, and
+            // everything else is bounded by the job above and the machine (OD406: no per-program count or quota of the launcher's own).
+            let (words, deny) = launch::program_limits(req.processes);
+            let j = sys::job_create_with(jobs, &sys::JobLimits::new(words).with_deny(deny));
+            if j.status != 0 {
+                return Err(j.status);
+            }
+            st.job = j.a1 as u64;
+            // Policy (SCHED-SMP-SPEC 4.9): a program runs in the normal band and may raise itself only to 20, with no
+            // real-time budget. (Without this every job inherits the root's 63.)
+            // (the ceiling of the pager's priority, 21, rests on this cap (OD395): a program whose job could not be capped is not started)
+            let sched = sys::job_set_sched(st.job, PROGRAM_MAX_PRIO, 0, 1024);
+            if sched.status != 0 {
+                return Err(sched.status);
+            }
         }
         // (LLIM3: the strings of a request over the inline limit are in a VMO the sender made, in its own job: they are copied into one of the new program's job, so
         // the program pays for what it was given, and the sender's is closed at once. The copy is a read request a piece at a time, charged to the program's job,
@@ -386,8 +420,7 @@ impl Start {
             st.inline_strings(startup.head_len)?;
             st.begin_load()?;
         }
-        let next = st.first();
-        Ok((st, next))
+        Ok(st.first())
     }
 
     /// A bound program's inline strings are put in a VMO of its job for `pidd` to keep.
@@ -426,8 +459,7 @@ impl Start {
             });
             rt::pid::Gate::new(b.pidd, core::mem::take(&mut b.token), strings, b.proc_ns)
         });
-        // (every program holds the clock page and its step event, from here: SGN5. A handle that cannot be duplicated leaves the program without,
-        // and its wall clock is then the monotonic one)
+        // (every program holds the clock page and its step event, from here: SGN5. One that cannot be given them is not started)
         let (fwd, startup) = self.with_clock(fwd)?;
         match Load::start(self.image, &startup, &fwd, self.job, gate) {
             Ok(l) => {
@@ -449,15 +481,20 @@ impl Start {
             if own == 0 {
                 continue;
             }
-            let made = proto::startup::with_role_handle(&startup, &fwd, role, || {
+            let made = proto::startup::with_required_role(&startup, &fwd, role, || {
                 let d = sys::handle_duplicate(own, rt::abi::rights::Rights::SAME.0);
                 (d.status == 0).then_some(d.a1 as u64)
             });
             match made {
                 Ok((bytes, hs)) => (startup, fwd) = (bytes, hs),
-                Err(_) => {
+                Err(e) => {
                     close_all(&fwd);
-                    return Err(abi::status::Status::NoMemory.code());
+                    return Err(match e {
+                        RoleRefused::NoRoom => status::ARG_TOO_BIG,
+                        RoleRefused::NoMemory | RoleRefused::NoHandle => {
+                            abi::status::Status::NoMemory.code()
+                        }
+                    });
                 }
             }
         }
@@ -548,11 +585,39 @@ impl Start {
     }
 }
 
+/// [`close_all`], sparing the asker's job (0: none), which is sent back to it.
+fn close_all_but_job(hs: &[u64], job: u64) {
+    for &h in hs {
+        if h != job {
+            sys::handle_close(h);
+        }
+    }
+}
+
 impl Launcher {
     fn reply(&mut self, rq: Req, txid: u32, status: i32) {
         let _ = self
             .core
             .reply_copy(rq, &launch::reply_bytes(txid, status), None);
+    }
+
+    /// A refusal, with the asker's job sent back if the request brought one (`job` 0: none).
+    fn refuse(&mut self, rq: Req, txid: u32, status: i32, job: u64) {
+        if job == 0 {
+            return self.reply(rq, txid, status);
+        }
+        let bytes = service::try_copy(&launch::reply_bytes(txid, status));
+        match (bytes, FVec::try_with_capacity(1)) {
+            (Some(bytes), Ok(mut hv)) => {
+                hv.try_push(job).reserved();
+                let _ = self.core.reply_handles(rq, bytes, hv);
+            }
+            // (no memory for the reply with it: the job handle is lost to its owner, who reads it as none)
+            _ => {
+                sys::handle_close(job);
+                self.reply(rq, txid, status);
+            }
+        }
     }
 
     /// Begin one request: everything up to the first read runs here, and then the connection is parked (read no more, as a request waits for its answer), the
@@ -562,13 +627,15 @@ impl Launcher {
         let txid = proto::file::peek_txid(msg).unwrap_or(0);
         // (the map's room is made before anything else is: the insert below cannot fail)
         if self.pending.reserve(1).is_err() {
-            close_all(hs);
-            return self.reply(rq, txid, abi::status::Status::NoMemory.code());
+            let in_job = launch::decode_spawn(msg).is_ok_and(|r| r.in_job);
+            let job = hs.get(1).copied().filter(|_| in_job).unwrap_or(0);
+            close_all_but_job(hs, job);
+            return self.refuse(rq, txid, abi::status::Status::NoMemory.code(), job);
         }
         let (start, next) = match Start::begin(self.jobs, self.pidd, self.clock, rq, txid, msg, hs)
         {
             Ok(x) => x,
-            Err(st) => return self.reply(rq, txid, st),
+            Err((st, job)) => return self.refuse(rq, txid, st, job),
         };
         let id = self.next;
         self.next += 1;
@@ -651,17 +718,30 @@ impl Launcher {
     fn answer(&mut self, st: Start, res: Result<u64, i32>) {
         let (rq, txid) = (st.rq, st.txid);
         let no_memory = abi::status::Status::NoMemory.code();
+        let mut st = st;
         let proc = match res {
             Ok(p) => p,
             Err(s) => {
+                let job = st.take_borrowed_job();
                 drop(st);
-                return self.reply(rq, txid, s);
+                return self.refuse(rq, txid, s, job);
             }
         };
-        let job = sys::handle_duplicate(
-            st.job,
-            abi::rights::Rights::MANAGE.0 | abi::rights::Rights::TRANSFER.0,
-        );
+        // (the asker's job is moved back as it came; one made here is duplicated, and ours is closed with the start)
+        let borrowed = st.take_borrowed_job();
+        let job = if borrowed != 0 {
+            rt::Ret {
+                status: 0,
+                a1: borrowed as usize,
+                a2: 0,
+                a3: 0,
+            }
+        } else {
+            sys::handle_duplicate(
+                st.job,
+                abi::rights::Rights::MANAGE.0 | abi::rights::Rights::TRANSFER.0,
+            )
+        };
         // (the program holds its job now; ours, and the image's handle, are closed with the start)
         let pid = st.pid;
         drop(st);
@@ -673,7 +753,7 @@ impl Launcher {
             // (nobody will have its handle: it is ended, not only closed, as the process server holds one too; its job goes with it)
             sys::process_kill(proc, -1);
             sys::handle_close(proc);
-            if job.status == 0 {
+            if job.status == 0 && borrowed == 0 {
                 sys::handle_close(job.a1 as u64);
             }
             if kill.status == 0 {
@@ -686,7 +766,7 @@ impl Launcher {
             } else {
                 no_memory
             };
-            return self.reply(rq, txid, s);
+            return self.refuse(rq, txid, s, borrowed);
         };
         hv.try_push(proc).reserved();
         hv.try_push(job.a1 as u64).reserved();

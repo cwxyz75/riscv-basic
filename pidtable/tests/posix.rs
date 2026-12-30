@@ -316,29 +316,6 @@ fn signals_to_a_reservation_are_not_dropped() {
     }
 }
 
-/// A process that waits for a child as its `exec` hands on what is sent to it, `SIGKILL` too, down a chain; only for its own child.
-#[test]
-fn signals_to_a_stand_in_reach_the_child() {
-    let mut t = Table::new(()).unwrap();
-    let p = run(&mut t, INIT, 0);
-    let a = run(&mut t, p, flags::FORK);
-    let b = run(&mut t, a, 0);
-    let c = run(&mut t, b, 0);
-    assert_eq!(t.forward(p, b), Err(Error::NoProcess));
-    t.forward(a, b).unwrap();
-    t.forward(b, c).unwrap();
-    assert_eq!(t.destination(a), c);
-    assert_eq!(t.signal(p, a, KILL).unwrap().1, Act::Kill(-1));
-    // (what can be caught is the child's alone; what cannot reaches the process named too: no program makes itself immune)
-    assert_eq!(
-        (t.raise(a, TERM), t.raise(b, TERM)),
-        (Act::Nothing, Act::Nothing)
-    );
-    assert_eq!(t.raise(a, KILL), Act::Kill(-1));
-    t.exit(c, 0, &mut |_, _| {});
-    assert_eq!(t.destination(a), b);
-}
-
 /// A signal stays pending until the holder of the connection says it has it; one sent again meanwhile is delivered again; a full
 /// connection is offered nothing until it has room, and nothing is lost.
 #[test]
@@ -497,29 +474,4 @@ fn a_group_outside_the_scope_is_not_there() {
     assert_eq!(t.setpgid(boxed, 0, 0), Ok(()));
     assert_eq!(t.groups_of(boxed, boxed).0, boxed);
     assert_eq!(t.setpgid(shell, job, boxed), Ok(()));
-}
-
-/// An `exec`: what was pending for the old image is the new program's, and `SIGCONT` to the one named does not run the old one's handler.
-#[test]
-fn pending_signals_go_with_an_exec() {
-    let mut t = Table::new(()).unwrap();
-    let p = run(&mut t, INIT, 0);
-    let a = run(&mut t, p, flags::FORK);
-    t.set_sets(a, bit(CONT), 0, bit(TERM)).unwrap();
-    let b = run(&mut t, a, 0);
-    t.set_sets(b, 0, 0, bit(TERM)).unwrap();
-    assert_eq!(t.raise(a, TERM), Act::Nothing);
-    assert_eq!(t.forward(a, b), Ok(bit(TERM)));
-    assert_eq!(t.info(a).unwrap().pending & bit(TERM), 0);
-    // (one already written to the old image is its to pass on, not the server's too)
-    let e = run(&mut t, p, flags::FORK);
-    t.set_sets(e, bit(INT), 0, 0).unwrap();
-    let f = run(&mut t, e, 0);
-    t.raise(e, INT);
-    messages(&mut t);
-    assert_eq!(t.forward(e, f), Ok(0));
-    assert_ne!(t.info(e).unwrap().pending & bit(INT), 0);
-    t.stopped(a, true);
-    assert_eq!(t.raise(a, CONT), Act::Resume);
-    assert_eq!(t.info(a).unwrap().pending & bit(CONT), 0);
 }

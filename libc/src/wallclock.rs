@@ -150,20 +150,41 @@ impl Drop for Watch {
     }
 }
 
-/// `clock_settime` (and `settimeofday`): through `clockd`, for a program whose view of `/svc` lets it write `clock`; `EPERM` otherwise.
+/// `clock_settime` (and `settimeofday`): through `clockd`, for a program whose view of `/svc` lets it write `clock`. `EPERM` for one that may
+/// not; `ENOMEM` for a refusal for room; `EIO` if the service is gone or does not answer as one. The call ends with the reply or with the
+/// service (its end of the channel closes): there is no deadline.
 pub(crate) fn set(ns: u64) -> Result<(), c_int> {
+    const EPERM: c_int = 1;
+    const EIO: c_int = 5;
+    const ENOMEM: c_int = 12;
+    let room = |s: i32| {
+        use abi::status::Status;
+        s == Status::NoMemory.code() || s == Status::Quota.code() || s == proto::file::status::QUOTA
+    };
+    let of = |e: rt::clock::ClockError| match e {
+        rt::clock::ClockError::Sys(s) if room(s) => ENOMEM,
+        _ => EIO,
+    };
     let svc = crate::socket::SVC.load(Ordering::Relaxed);
     if svc == 0 {
-        return Err(1);
+        return Err(EPERM);
     }
     let _entry = crate::sig::enter();
     let mut fs = rt::fs::Fs::new(svc);
-    let Ok(mut clock) = rt::clock::Clock::connect_to_set(&mut fs) else {
-        return Err(1);
-    };
-    match clock.set(ns, sys::clock_get() + 3000) {
+    let mut clock = rt::clock::Clock::connect_to_set(&mut fs).map_err(|e| match e {
+        // (no `clock` in the view, or one it may not write)
+        rt::clock::ClockError::Sys(s)
+            if s == proto::file::status::NOT_FOUND
+                || s == abi::status::Status::AccessDenied.code() =>
+        {
+            EPERM
+        }
+        e => of(e),
+    })?;
+    match clock.set(ns, u64::MAX) {
         Ok(true) => Ok(()),
-        _ => Err(1),
+        Ok(false) => Err(EPERM),
+        Err(e) => Err(of(e)),
     }
 }
 

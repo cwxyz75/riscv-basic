@@ -26,13 +26,25 @@
 //! | `SETSID` | a process | | | `a`: the session |
 //! | `GETPG` | a process | | `a`: PID (0: the caller) | `x`: group, session |
 //! | `ACK` | a process | | `x[0]`: the signals taken | none |
-//! | `PIDFD` | a process | | `a`: PID | handle: the process (INSPECT, WAIT) |
+//! | `PIDFD` | a process | | `a`: PID | handle: the process (INSPECT, WAIT, TRANSFER, DUPLICATE); `x[0]`, `x[1]`: the PID's koid, low and high (below) |
 //! | `TICKET` | a process | the server's end of a ticket | `x[0]`: the koid of the end the ticket is to arrive at | |
 //! | `WHO` | a process | the ticket | `x[0]`: the koid of the end it arrived at | `a`: the PID that asked for it, if it was for that end, it still lives and the caller's view holds it |
-//! | `FORWARD` | a process | | `a`: a child's PID: signals to the caller are the child's from now on | |
 //! | `TERMINAL` | a root-scope process (`sessiond`) | the server's end of the terminal's channel ([`ttysig`]) | `a`: the PID of a session leader: its session gets the terminal (`TIOCSCTTY`), its group the foreground | |
 //! | `TCSETPGRP` | a process | | `a`: a group of the caller's session: it is the terminal's foreground group; flags [`tcset`] | |
 //! | `TCGETPGRP` | a process | | | `a`: the foreground group (0: not in view) |
+//! | `EXEC_PREPARE` | a process | the server's end of the new program's connection | | |
+//! | `EXEC_COMMIT` | a process | the new process (with `BIND`'s rights), then its strings' VMO with [`exec::STRINGS`] | `flags`; `a`: argc, `b`: envc, `x[0]`: the new program's blocked set, `x[1]`: the signals the caller had taken and not delivered, `x[2]`: the strings' bytes | |
+//! | `EXEC_ABORT` | a process | | | |
+//! | `EXEC_WHO` | a process | | `x[0]`: the koid of the server's end of a connection `EXEC_PREPARE` gave | `a`: the PID that is replacing itself, if the caller's view holds it |
+//!
+//! **`exec`.** Between `EXEC_PREPARE` and the end of the exec the server keeps what is sent to the caller and writes nothing to a
+//! connection of it, but for what ends or stops the process. The new program's `HELLO` on the connection of `EXEC_PREPARE` is held until
+//! `EXEC_COMMIT`, and that connection serves nothing else before. `EXEC_COMMIT` puts the new process under the PID: the caller's
+//! connection is closed after the reply, caught signals are at their default, and the new program is answered. A caller that ends first,
+//! an `EXEC_ABORT`, or a commit that is refused and followed by one, closes the new connection: its `HELLO` fails and it ends.
+//!
+//! **The PID's koid** is the koid of the first process bound to it: it names the PID for as long as the entry lives, whatever `exec`s
+//! it makes (`SIGNAL` with [`signal::KOID`]).
 //!
 //! **What the server writes to a process's connection** unasked (the replies to its calls are never in the queue, so whatever is there to
 //! read is one of these): a [`Reply`] with `txid` 0 and `status` a [`push`] code. A signal stays pending until the process says `ACK`; if
@@ -76,10 +88,24 @@ pub mod op {
     pub const PIDFD: u16 = 17;
     pub const TICKET: u16 = 18;
     pub const WHO: u16 = 19;
-    pub const FORWARD: u16 = 20;
-    pub const TERMINAL: u16 = 21;
-    pub const TCSETPGRP: u16 = 22;
-    pub const TCGETPGRP: u16 = 23;
+    // (20 was `FORWARD`, gone with a true `exec`)
+    /// Ask for what the server holds for this connection (after [`super::ASK`]): `x[0]` is how many messages the caller has had this
+    /// way. The reply is the next one ([`super::push`]'s status in `a`, bit 31 of it a released child; what the push has in `a`, `b`
+    /// and `x[0]` to `x[2]` is in `b`, `x[0]` and `x[1..=2]`) and in `x[3]` the number with it; `a` 0 when there is nothing.
+    pub const FETCH: u16 = 21;
+    /// The caller listens on a channel. Handles: a duplicate of its receiving end (which shows it holds it; the server takes its koid
+    /// and closes it) and one end of a channel whose other end the caller keeps while it listens. A second `LISTEN` on the same end
+    /// replaces the first.
+    pub const LISTEN: u16 = 22;
+    /// Who listens on the channel end of koid `x[0]` (the peer of the end a connector holds): `a`, or `NO_PROCESS`.
+    pub const LISTENER: u16 = 23;
+    pub const EXEC_PREPARE: u16 = 24;
+    pub const EXEC_COMMIT: u16 = 25;
+    pub const EXEC_ABORT: u16 = 26;
+    pub const EXEC_WHO: u16 = 27;
+    pub const TERMINAL: u16 = 28;
+    pub const TCSETPGRP: u16 = 29;
+    pub const TCGETPGRP: u16 = 30;
 }
 
 /// **The terminal's channel** (SGN10): one end is `consoled`'s, the other `pidd`'s ([`op::TERMINAL`]). No message is written on it. `consoled`
@@ -95,6 +121,16 @@ pub mod ttysig {
     pub const KILL: u32 = 1 << 28;
     pub const ALL: u32 = HUP | INT | QUIT | TSTP | KILL;
 }
+
+/// The flags of `EXEC_COMMIT`.
+pub mod exec {
+    /// The request's second handle is the new program's strings.
+    pub const STRINGS: u16 = 1;
+}
+
+/// The user signal bit the server raises on the connection's holder's end when it cannot write to it for want of memory or quota:
+/// "ask me" ([`op::FETCH`]). The holder clears it before it asks.
+pub const ASK: u32 = 1 << 24;
 
 /// The flags of `SIGNAL`.
 pub mod signal {
@@ -112,7 +148,9 @@ pub mod push {
     pub const PPID: i32 = 2;
     /// `a`: the new process group.
     pub const PGRP: i32 = 3;
-    /// `a`: the child, `b`: its exit code, `x[0]`: 1 if its entry is gone (the parent ignores SIGCHLD).
+    /// `a`: the child, `b`: its exit code, `x[0]`: 1 if its entry is gone (the parent ignores SIGCHLD), `x[1]` and `x[2]`: the low
+    /// and high halves of the koid of its process (the latest, after an `exec`: `REAP` takes that or the PID's koid), which names it to
+    /// `REAP` (its PID may be another's by then).
     pub const EXITED: i32 = 4;
     /// `a`: the child, `b`: the signal that stopped it.
     pub const STOPPED: i32 = 5;

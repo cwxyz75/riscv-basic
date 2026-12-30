@@ -40,14 +40,50 @@ pub fn spawn_via(
     processes: u16,
     token: u64,
 ) -> Result<Launched, i32> {
+    let extra = if token != 0 {
+        Extra::Token(token)
+    } else {
+        Extra::None
+    };
     let r = send(
-        ch, image_vmo, offset, len, startup, forward, txid, processes, token,
+        ch, image_vmo, offset, len, startup, forward, txid, processes, extra,
     );
     // (a token that did not go is closed here; one that went names nothing)
     if r.is_err() && token != 0 {
         sys::handle_close(token);
     }
     r
+}
+
+/// [`spawn_via`] into the job `job` (MANAGE and TRANSFER; SGN9, an `exec`): no job is made and the program is bound to no PID. The job
+/// handle is given away and answered back: in [`Launched::job`], or beside the refusal (where the call did not give it back, the value
+/// names nothing, and closing it is harmless).
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_in_job(
+    ch: u64,
+    image_vmo: u64,
+    offset: u64,
+    len: u64,
+    startup: &Startup,
+    forward: &[u64],
+    txid: u32,
+    processes: u16,
+    job: u64,
+) -> Result<Launched, (i32, u64)> {
+    let mut back = job;
+    let extra = Extra::Job(&mut back);
+    send(
+        ch, image_vmo, offset, len, startup, forward, txid, processes, extra,
+    )
+    .map_err(|e| (e, back))
+}
+
+/// The handle between the image and the program's.
+enum Extra<'a> {
+    None,
+    Token(u64),
+    /// Replaced by the one that comes back with a refusal.
+    Job(&'a mut u64),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -60,8 +96,13 @@ fn send(
     forward: &[u64],
     txid: u32,
     processes: u16,
-    token: u64,
+    mut extra: Extra,
 ) -> Result<Launched, i32> {
+    let (token, in_job) = match &extra {
+        Extra::None => (0, false),
+        Extra::Token(t) => (*t, false),
+        Extra::Job(j) => (**j, true),
+    };
     // (LLIM3: strings over the inline limit go in a VMO of ours, which travels with the other handles: the launcher forwards it and never reads it)
     // (room for the strings' VMO handle `pack` may add is made here with the copy: `pack` then cannot refuse for want of it)
     let mut own: FVec<u64> = FVec::try_with_capacity(forward.len().saturating_add(1))
@@ -75,7 +116,8 @@ fn send(
         image_len: len,
         processes,
         startup: &startup_bytes,
-        bound: token != 0,
+        bound: token != 0 && !in_job,
+        in_job,
     }
     .encode()
     .map_err(|e| {
@@ -130,8 +172,11 @@ fn send(
             job: h[1],
             pid: launch::reply_pid(&buf[..len]),
         }),
-        Some((_, status)) if status != 0 && nhandles == 0 => {
-            close_handles();
+        Some((_, status)) if status != 0 && nhandles == 0 => Err(status),
+        Some((_, status)) if status != 0 && nhandles == 1 && in_job => {
+            if let Extra::Job(j) = &mut extra {
+                **j = h[0];
+            }
             Err(status)
         }
         _ => {

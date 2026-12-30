@@ -309,6 +309,8 @@ unsafe fn fork_inner(ctx: *mut Ctx) -> c_int {
             }
         }
     }
+    // (to the end of the parent's part: an `exec` of another thread hands the child over whole)
+    let _gate = crate::spawn::children_held();
     let created = sys::process_create();
     if created.status != 0 {
         // (QUOTA, the job's process limit, is EAGAIN; no memory is ENOMEM)
@@ -358,9 +360,10 @@ unsafe fn fork_inner(ctx: *mut Ctx) -> c_int {
                 crate::spawn::forget_child(serial);
             }
             sys::process_kill(child, -1);
+            let koid = sys::koids(child).a1 as u64;
             sys::handle_close(child);
             if let Some(r) = &reserved {
-                rt::pid::reap(pidd, r.pid);
+                rt::pid::reap(pidd, r.pid, koid);
             }
             for &(_, new) in &made {
                 sys::handle_close(new);

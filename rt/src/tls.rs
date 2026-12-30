@@ -112,6 +112,13 @@ pub struct SignalState {
     /// Counts the wakes for a child this thread has had (it sleeps on it), and how many waits for one it is inside.
     pub child_word: AtomicU32,
     pub child_waits: AtomicU32,
+    /// Inside a call that waits under a mask of its own (`sigsuspend`, `ppoll`): the mask that was. The process server is told as
+    /// blocked what both block, so that it is never told of less than the mask the call puts back.
+    pub masked_was: AtomicU64,
+    /// The handlers running when the outermost such wait began (`frames` and `nest` together): a `longjmp` to as few leaves it.
+    pub masked_at: AtomicU32,
+    /// The handlers the library itself has called and not had back.
+    pub nest: AtomicU32,
     /// The signals the C library counts this thread as not blocking, in its count of who could take each (SGN7).
     pub counted: AtomicU64,
     /// The ids of the calls the thread keeps parked (at most four), and how many.
@@ -153,6 +160,9 @@ impl SignalState {
             counted: AtomicU64::new(0),
             child_word: AtomicU32::new(0),
             child_waits: AtomicU32::new(0),
+            masked_was: AtomicU64::new(0),
+            masked_at: AtomicU32::new(0),
+            nest: AtomicU32::new(0),
         }
     }
 }

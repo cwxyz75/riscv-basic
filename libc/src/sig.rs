@@ -198,7 +198,8 @@ impl Held<'_> {
     }
 
     /// The lowest signal pending for `target` (stopped, its mask restored) that has a handler and may run now, taken from the pending sets.
-    pub(crate) fn due(&mut self, target: &SignalState) -> Option<c_int> {
+    /// With it, if it was the thread's own and a timer waits, the thread's id (`ptimer::taken_in`).
+    pub(crate) fn due(&mut self, target: &SignalState) -> Option<(c_int, Option<u64>)> {
         if target.depth.load(Ordering::SeqCst) != 0
             || target.held.load(Ordering::Relaxed) != 0
             || target.nparked.load(Ordering::Relaxed) as usize >= PARKED
@@ -212,12 +213,19 @@ impl Held<'_> {
             return None;
         }
         let sig = open.trailing_zeros() as c_int + 1;
-        if own & bit(sig) != 0 {
+        let from = if own & bit(sig) != 0 {
             target.pending.fetch_and(!bit(sig), Ordering::SeqCst);
+            // (the walk for the id only when a timer asks for it)
+            Some(if crate::ptimer::any_waiting(sig) {
+                crate::sigsend::tid_of(self, target)
+            } else {
+                0
+            })
         } else {
             self.pending &= !bit(sig);
-        }
-        Some(sig)
+            None
+        };
+        Some((sig, from))
     }
 }
 
@@ -347,7 +355,8 @@ extern "C" fn __os_setjmp_mark(env: *mut u64) -> c_int {
         env.add(DEPTH_WORD).write(
             u64::from(me.depth.load(Ordering::Relaxed))
                 | u64::from(me.calling.load(Ordering::Relaxed)) << 32
-                | u64::from(me.cancel.load(Ordering::Relaxed) & crate::cancel::POINT != 0) << 33,
+                | u64::from(me.cancel.load(Ordering::Relaxed) & crate::cancel::POINT != 0) << 33
+                | u64::from(me.nest.load(Ordering::Relaxed)) << 34,
         );
     }
     0
@@ -357,6 +366,19 @@ extern "C" fn __os_setjmp_mark(env: *mut u64) -> c_int {
 /// the depth is the frame's.
 #[no_mangle]
 extern "C" fn __os_longjmp_mark(env: *const u64) {
+    // (a jump to where no more handlers run than when a wait under a mask of its own began leaves that wait for good, whether or not the
+    // mask is saved; one inside a handler the wait ran does not. Nothing is told here: what follows tells the mask then in force)
+    // SAFETY: a `jmp_buf` is `JMP_BUF_WORDS` words.
+    let (frames, nest) = unsafe {
+        (
+            (env.add(PARKED_WORD).read() >> 32) as u32,
+            (env.add(DEPTH_WORD).read() >> 34) as u32,
+        )
+    };
+    if frames + nest <= me().masked_at.load(Ordering::Relaxed) {
+        me().masked_was.store(0, Ordering::SeqCst);
+    }
+    me().nest.store(nest, Ordering::Relaxed);
     // SAFETY: a `jmp_buf` is `JMP_BUF_WORDS` words.
     if unsafe { env.add(MASK_SAVED_WORD).read() } != 0 {
         // (the entry is left before the jump: a signal the mask lets in is delivered first, as with glibc)
@@ -663,6 +685,8 @@ pub(crate) fn is_initial(t: &SignalState) -> bool {
 
 /// Count `t` as blocking `mask`. True if a signal is now blocked by all that was not, or the other way.
 fn count(t: &SignalState, mask: u64) -> bool {
+    // (under a call's temporary mask, what the mask that comes back blocks is told as blocked too: [`mask_for_wait`])
+    let mask = mask | t.masked_was.load(Ordering::SeqCst);
     // (a `vfork` child's mask is undone when it goes: nothing of it is counted)
     if crate::spawn::in_vfork_child() {
         return false;
@@ -779,6 +803,29 @@ pub fn sets() -> (u64, u64, u64) {
     }
     // (a caught signal is sent to this process blocked or not: saying it is blocked would only be more to say)
     (caught, ignored, blocked_by_all() & !caught)
+}
+
+/// The signals pending for this thread and the process, taken: an `exec` hands them to the new program.
+pub(crate) fn take_all_pending() -> u64 {
+    let mut t = TABLE.lock();
+    let bits = t.pending | me().pending.swap(0, Ordering::SeqCst);
+    t.pending = 0;
+    bits
+}
+
+/// What the `exec` that started this program kept: `blocked` is the calling (initial) thread's mask and `ignored` are ignored. Before the
+/// server is told of anything ([`crate::pids::init`]).
+pub(crate) fn inherit(blocked: u64, ignored: u64) {
+    {
+        let mut t = TABLE.lock();
+        for s in 1..=64 {
+            if ignored & bit(s) != 0 {
+                t.handler[s as usize] = SIG_IGN;
+            }
+        }
+        me().mask.store(blocked, Ordering::Relaxed);
+    }
+    recount(me());
 }
 
 /// In a `fork` child: nothing is pending, no `alarm` runs (POSIX), and only the calling thread is counted. The handler table and the mask are
@@ -980,13 +1027,15 @@ pub(crate) fn own_pending() -> u64 {
     me().pending.load(Ordering::SeqCst)
 }
 
-/// Take `sig` from the thread's set, or else the process's. The caller holds the table's lock.
-fn take_one(t: &mut Held<'_>, sig: c_int) {
+/// Take `sig` from the thread's set, or else the process's. The caller holds the table's lock. The calling thread's id if it was the thread's.
+fn take_one(t: &mut Held<'_>, sig: c_int) -> Option<u64> {
     let me = me();
     if me.pending.load(Ordering::SeqCst) & bit(sig) != 0 {
         me.pending.fetch_and(!bit(sig), Ordering::SeqCst);
+        Some(crate::thread::my_tid())
     } else {
         t.pending &= !bit(sig);
+        None
     }
 }
 
@@ -1022,10 +1071,10 @@ pub(crate) fn take_pending(mask: u64) -> Option<(c_int, Sender, Option<crate::pt
         return None;
     }
     let sig = m.trailing_zeros() as c_int + 1;
-    take_one(&mut t, sig);
+    let from = take_one(&mut t, sig);
     let packed = SENDERS[sig as usize - 1].load(Ordering::Relaxed);
     // (under the same hold as the taking: an expiry that comes after pends the signal again, with its own timer's mark)
-    let timer = crate::ptimer::taken_in(t.timers(), sig);
+    let timer = crate::ptimer::taken_in(t.timers(), sig, from);
     drop(t);
     let mut from = Sender {
         pid: packed as u32,
@@ -1052,6 +1101,75 @@ pub fn swap_blocked(mask: u64) -> u64 {
         crate::reactor::check();
     }
     old
+}
+
+/// The signals whose default, not caught and not ignored, ends or stops the program: those of which the server must be told.
+fn default_acts() -> u64 {
+    use cfmt::sigtab::Action;
+    let t = TABLE.lock();
+    (1..=64)
+        .filter(|&s| {
+            t.handler[s as usize] == SIG_DFL
+                && !matches!(
+                    cfmt::sigtab::default_action(s),
+                    Action::Ignore | Action::Continue
+                )
+        })
+        .fold(0, |set, s| set | bit(s))
+}
+
+/// The mask of a call that waits under one of its own, and what was there: [`mask_after_wait`] puts it back.
+pub struct WaitMask {
+    old: u64,
+    temp: u64,
+    was: u64,
+}
+
+/// Block exactly `mask` for a call that waits (`sigsuspend`, `ppoll` and the like). **The server is never told of less than the mask that
+/// comes back**: it is told what either blocks, so that putting the old one back can leave it holding too much (it then sends the program
+/// what it would have acted on, and the program acts) and never too little. So a call that only lets signals in tells it nothing, and one that
+/// blocks more, which it cannot be told of, is refused (`ENOMEM`) with the mask as it was.
+pub fn mask_for_wait(mask: u64) -> Result<WaitMask, c_int> {
+    let me = me();
+    let old = me.mask.load(Ordering::SeqCst);
+    let temp = mask & !(bit(SIGKILL) | bit(SIGSTOP));
+    // (a signal let in whose default acts is held by the server while this waits, and sent: someone must read that)
+    let server = crate::pids::conn() != 0 && !crate::spawn::in_vfork_child();
+    if server && old & !temp & default_acts() != 0 {
+        crate::sigthread::need(false).map_err(|_| 12)?;
+    }
+    let was = me.masked_was.fetch_or(old, Ordering::SeqCst);
+    if was == 0 {
+        me.masked_at.store(
+            me.frames.load(Ordering::Relaxed) + me.nest.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+    }
+    me.mask.store(temp, Ordering::SeqCst);
+    crate::sigsend::masks_changed(old);
+    let held = WaitMask { old, temp, was };
+    if recount(me) && !crate::pids::publish() {
+        mask_after_wait(held);
+        return Err(12);
+    }
+    if old & !temp != 0 {
+        crate::reactor::check();
+    }
+    Ok(held)
+}
+
+/// Put back the mask [`mask_for_wait`] found. The errno of the call the mask was for stays.
+pub fn mask_after_wait(held: WaitMask) {
+    let e = errno::get();
+    let me = me();
+    me.mask.store(held.old, Ordering::SeqCst);
+    me.masked_was.store(held.was, Ordering::SeqCst);
+    crate::sigsend::masks_changed(held.temp);
+    mask_changed();
+    if held.temp & !held.old != 0 {
+        crate::reactor::check();
+    }
+    errno::set(e);
 }
 
 /// What `deliver` did.
@@ -1131,7 +1249,8 @@ fn deliver_from(mut look: bool) -> Delivered {
             me.pending.fetch_and(!(mine & !own), Ordering::SeqCst);
             // (a timer's signal is being taken: what gathered meanwhile is its overrun, and it may raise the signal again. Under the same hold)
             ready.map(|r| {
-                let timer = crate::ptimer::taken_in(t.timers(), r.sig);
+                let from = (mine & !own & bit(r.sig) != 0).then(crate::thread::my_tid);
+                let timer = crate::ptimer::taken_in(t.timers(), r.sig, from);
                 (r, blocked, timer)
             })
         };
@@ -1173,6 +1292,8 @@ fn deliver_from(mut look: bool) -> Delivered {
                 }
             }
             f => {
+                // (a wait for a child that this thread is inside is not looking while the handler runs: what it was woken for is another's)
+                crate::spawn::abandon_waits();
                 me.mask.store(blocked, Ordering::SeqCst);
                 crate::sigsend::masks_changed(mask);
                 mask_changed();
@@ -1187,6 +1308,7 @@ fn deliver_from(mut look: bool) -> Delivered {
                     me.calling.store(1, Ordering::SeqCst);
                 }
                 // (the handler is the program's code: depth 0, and what it calls is an entry of its own)
+                me.nest.fetch_add(1, Ordering::Relaxed);
                 callback(|| {
                     let mut call = || {
                         if flags & SA_SIGINFO != 0 {
@@ -1209,6 +1331,7 @@ fn deliver_from(mut look: bool) -> Delivered {
                         None => call(),
                     }
                 });
+                me.nest.fetch_sub(1, Ordering::Relaxed);
                 me.calling.store(calling, Ordering::SeqCst);
                 // (what the handler's own calls left is not the interrupted function's)
                 me.cancel.fetch_and(!of_call, Ordering::SeqCst);
@@ -1586,7 +1709,7 @@ fn sleep_on_several(
             }
         }
         let conn = crate::pids::conn();
-        if reads && !room(sys::port_bind(port, conn, sg::READABLE, OTHER_KEY)) {
+        if reads && !room(sys::port_bind(port, conn, crate::reactor::HEARS, OTHER_KEY)) {
             break 'wait Some(Wait::NoRoom);
         }
         if children && !crate::spawn::bind_children(port, OTHER_KEY) {
@@ -2033,6 +2156,61 @@ fn discard_ignored(t: &mut Held<'_>, sig: c_int) {
     me.pending.fetch_and(!(mine & !own), Ordering::SeqCst);
 }
 
+/// [`discard_ignored`], and the timers whose signal it dropped are armed to report again. The caller holds the table's lock.
+fn discard_and_rearm(t: &mut Held<'_>, sig: c_int) {
+    let had = (
+        t.pending & bit(sig) != 0,
+        me().pending.load(Ordering::SeqCst) & bit(sig) != 0,
+    );
+    discard_ignored(t, sig);
+    if had.0 && t.pending & bit(sig) == 0 {
+        crate::ptimer::taken_in(t.timers(), sig, None);
+    }
+    if had.1 && me().pending.load(Ordering::SeqCst) & bit(sig) == 0 {
+        crate::ptimer::taken_in(t.timers(), sig, Some(crate::thread::my_tid()));
+    }
+    // (a timer's signal can be pending, ignored, on a thread other than this one: it was discarded when it came)
+    let ignored = match t.handler[sig as usize] {
+        SIG_IGN => true,
+        SIG_DFL => matches!(
+            cfmt::sigtab::default_action(sig),
+            cfmt::sigtab::Action::Ignore | cfmt::sigtab::Action::Continue
+        ),
+        _ => false,
+    };
+    // (a `vfork` child's dispositions are its own, and the threads and timers it would look at are its parent's)
+    if !ignored || crate::spawn::in_vfork_child() {
+        return;
+    }
+    // (and for the process, with the caller blocking it: if another thread did not, it was discarded too)
+    if t.pending & bit(sig) != 0 && crate::sigsend::open_thread(t, sig).is_some() {
+        t.pending &= !bit(sig);
+        crate::ptimer::taken_in(t.timers(), sig, None);
+    }
+    if !crate::ptimer::any_waiting(sig) {
+        return;
+    }
+    for i in 0..t.timers().count() {
+        let Some(tid) = t.timers().waiting_on_thread(i, sig) else {
+            continue;
+        };
+        let Some(target) = crate::sigsend::by_tid(t, tid) else {
+            continue;
+        };
+        if target.mask.load(Ordering::SeqCst) & bit(sig) == 0 {
+            target.pending.fetch_and(!bit(sig), Ordering::SeqCst);
+            crate::ptimer::taken_in(t.timers(), sig, Some(tid));
+        }
+    }
+}
+
+/// A handler is new: a signal still pending for the process (a stop's by default wakes no thread for good) goes to a thread that can take it.
+fn offer_to_handler(t: &mut Held<'_>, sig: c_int) {
+    if t.handler[sig as usize] > SIG_IGN {
+        crate::sigsend::route(t, sig);
+    }
+}
+
 /// The children that have ended are recorded under the disposition of `SIGCHLD` they ended under, before it changes.
 fn before_disposition(sig: c_int) {
     if sig == SIGCHLD {
@@ -2072,21 +2250,18 @@ pub unsafe extern "C" fn sigaction(
     };
     if let Some((handler, mask, flags)) = new {
         child_sets(sig);
-        discard_ignored(&mut t, sig);
+        discard_and_rearm(&mut t, sig);
         t.handler[sig as usize] = handler;
         t.mask[sig as usize] = mask;
         t.flags[sig as usize] = flags;
+        offer_to_handler(&mut t, sig);
     }
-    let gone = (t.pending | me().pending.load(Ordering::SeqCst)) & bit(sig) == 0;
     let now = (
         t.handler[sig as usize],
         t.mask[sig as usize],
         t.flags[sig as usize],
     );
     drop(t);
-    if gone {
-        crate::ptimer::taken(sig); // (a timer's signal dropped with the old disposition)
-    }
     if !act.is_null() && !told_of(sig, now, (was.handler, was.mask, was.flags)) {
         errno::set(12);
         return -1;
@@ -2130,15 +2305,12 @@ pub extern "C" fn signal(sig: c_int, h: Handler) -> Handler {
     let old = t.handler[sig as usize];
     let was = (old, t.mask[sig as usize], t.flags[sig as usize]);
     child_sets(sig);
-    discard_ignored(&mut t, sig);
+    discard_and_rearm(&mut t, sig);
     t.handler[sig as usize] = h;
     t.mask[sig as usize] = 0;
     t.flags[sig as usize] = SA_RESTART;
-    let gone = (t.pending | me().pending.load(Ordering::SeqCst)) & bit(sig) == 0;
+    offer_to_handler(&mut t, sig);
     drop(t);
-    if gone {
-        crate::ptimer::taken(sig);
-    }
     if !told_of(sig, (h, 0, SA_RESTART), was) {
         errno::set(12);
         return SIG_ERR;
@@ -2215,10 +2387,16 @@ pub unsafe extern "C" fn sigpending(set: *mut u64) -> c_int {
 pub unsafe extern "C" fn sigsuspend(mask: *const u64) -> c_int {
     let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
-    let old = swap_blocked(*mask);
-    while !matches!(wait_any(&[], u64::MAX, false), Wait::Interrupted) {}
-    restore_blocked(old);
-    errno::set(EINTR);
+    let held = match mask_for_wait(*mask) {
+        Ok(h) => h,
+        Err(e) => {
+            errno::set(e);
+            return -1;
+        }
+    };
+    let why = wait_for_a_handler();
+    mask_after_wait(held);
+    errno::set(why);
     -1
 }
 
@@ -2226,9 +2404,29 @@ pub unsafe extern "C" fn sigsuspend(mask: *const u64) -> c_int {
 pub extern "C" fn pause() -> c_int {
     let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
-    while !matches!(wait_any(&[], u64::MAX, false), Wait::Interrupted) {}
-    errno::set(EINTR);
+    errno::set(wait_for_a_handler());
     -1
+}
+
+/// `pause` and `sigsuspend`: until a handler has run (`EINTR`), or what the server holds for this process cannot be asked for (`ENOMEM`).
+fn wait_for_a_handler() -> c_int {
+    loop {
+        // (read before the look: what it, or another thread's, brings after this ends the wait below)
+        let change = crate::reactor::changes();
+        crate::reactor::check();
+        // (what is due runs, whatever else could not be asked for: read first, so that a refusal that comes with a signal after the
+        // delivery is found by the next pass, which the refusal wakes)
+        let refused = crate::reactor::refused();
+        if deliver().ran {
+            return EINTR;
+        }
+        if refused {
+            return 12;
+        }
+        if matches!(wait_change(change, u64::MAX, false), Wait::Interrupted) {
+            return EINTR;
+        }
+    }
 }
 
 #[no_mangle]
@@ -2415,9 +2613,9 @@ pub extern "C" fn killpg(pgrp: c_int, sig: c_int) -> c_int {
 }
 
 /// Take the lowest-numbered pending signal in `set` (they should be blocked), waiting until `deadline` (absolute ms; `u64::MAX`
-/// for ever, 0 for a look only): the signal, and a timer's value if it was one's. `Err(true)`: a handler ran first; `Err(false)`: the time
-/// passed first.
-fn wait_for(set: u64, deadline: u64) -> Result<(c_int, Option<usize>), bool> {
+/// for ever, 0 for a look only): the signal, and a timer's value if it was one's. The errno: `EINTR` (a handler ran first), `EAGAIN`
+/// (the time passed first), `ENOMEM` (what the server holds cannot be asked for).
+fn wait_for(set: u64, deadline: u64) -> Result<(c_int, Option<usize>), c_int> {
     let wanted = set & !(bit(SIGKILL) | bit(SIGSTOP));
     loop {
         // (read before the pending set is looked at: a signal posted after this ends the wait below)
@@ -2428,22 +2626,28 @@ fn wait_for(set: u64, deadline: u64) -> Result<(c_int, Option<usize>), bool> {
             let ready = (t.pending | me().pending.load(Ordering::SeqCst)) & wanted;
             (ready != 0).then(|| {
                 let n = ready.trailing_zeros() as c_int + 1;
-                take_one(&mut t, n);
-                (n, crate::ptimer::taken_in(t.timers(), n).map(|t| t.value))
+                let from = take_one(&mut t, n);
+                (
+                    n,
+                    crate::ptimer::taken_in(t.timers(), n, from).map(|t| t.value),
+                )
             })
         };
         if let Some(got) = got {
             return Ok(got);
         }
+        if crate::reactor::refused() {
+            return Err(12);
+        }
         let now = rt::sys::clock_get();
         if now >= deadline {
-            return Err(false);
+            return Err(11);
         }
         // (a signal another thread raises rings the change bell (`raise`): the wait has no tick, only the caller's own deadline, NR13)
         if matches!(wait_change(change, deadline, false), Wait::Interrupted) {
             // (the handler was another signal's; `wanted` is looked at once more before the answer)
             if pending() & wanted == 0 || crate::cancel::interrupts() {
-                return Err(true);
+                return Err(EINTR);
             }
         }
     }
@@ -2458,9 +2662,13 @@ pub unsafe extern "C" fn sigwait(set: *const u64, sig: *mut c_int) -> c_int {
     let _ = crate::sigthread::need(false);
     // (`sigwait` has no EINTR: a handler of another signal runs and the wait goes on)
     loop {
-        if let Ok((n, _)) = wait_for(*set, u64::MAX) {
-            *sig = n;
-            return 0;
+        match wait_for(*set, u64::MAX) {
+            Ok((n, _)) => {
+                *sig = n;
+                return 0;
+            }
+            Err(12) => return 12,
+            Err(_) => {}
         }
         if crate::cancel::interrupts() {
             return EINTR; // (the thread ends as this returns)
@@ -2495,8 +2703,8 @@ pub unsafe extern "C" fn sigtimedwait(
             }
             n
         }
-        Err(interrupted) => {
-            errno::set(if interrupted { EINTR } else { 11 });
+        Err(e) => {
+            errno::set(e);
             -1
         }
     }
@@ -2528,7 +2736,7 @@ pub unsafe extern "C" fn pthread_kill(th: usize, sig: c_int) -> c_int {
     if core::ptr::eq(target, me()) {
         send_self(sig);
     } else {
-        send_other(TABLE.lock(), target, sig);
+        send_other(TABLE.lock(), target, sig, false);
     }
     0
 }
@@ -2553,7 +2761,7 @@ pub extern "C" fn tgkill(tgid: c_int, tid: c_int, sig: c_int) -> c_int {
         // (the thread is found and sent to under one take of the lock, which keeps it alive)
         if let Some(t) = crate::sigsend::by_tid(&mut h, tid as u64) {
             if sig != 0 {
-                send_other(h, t, sig);
+                send_other(h, t, sig, false);
             }
             return 0;
         }
@@ -2569,10 +2777,10 @@ fn send_self(sig: c_int) {
     deliver();
 }
 
-/// `SIGEV_THREAD_ID`: a timer's signal for the thread with kernel id `tid` (one that has ended takes none).
-pub(crate) fn send_tid_held(mut h: Held<'static>, sig: c_int, tid: u64) {
+/// A timer's signal for the thread `tid` (`sigsend::send_thread`), under the lock the signal thread holds.
+pub(crate) fn send_timer_held(mut h: Held<'static>, sig: c_int, tid: u64) {
     if let Some(t) = crate::sigsend::by_tid(&mut h, tid) {
-        send_other(h, t, sig);
+        send_other(h, t, sig, true);
     }
 }
 
@@ -2585,7 +2793,7 @@ pub(crate) fn stepped() {
 }
 
 /// A signal for another thread: under the lock `h`, which is what keeps `target` alive.
-fn send_other(mut h: Held<'_>, target: &SignalState, sig: c_int) {
+fn send_other(mut h: Held<'_>, target: &SignalState, sig: c_int, timer: bool) {
     if target.gone.load(Ordering::SeqCst) == 0
         && target.pending.load(Ordering::SeqCst) & bit(sig) == 0
     {
@@ -2594,7 +2802,12 @@ fn send_other(mut h: Held<'_>, target: &SignalState, sig: c_int) {
             Ordering::Relaxed,
         );
     }
-    let stop = crate::sigsend::send_thread(&mut h, target, sig);
+    let stop = crate::sigsend::send_thread(&mut h, target, sig, timer);
+    // (a timer's signal that stops is taken by the stopping: its report is armed again)
+    if stop && timer {
+        let tid = crate::sigsend::tid_of(&mut h, target);
+        crate::ptimer::taken_in(h.timers(), sig, Some(tid));
+    }
     drop(h);
     if stop {
         crate::spawn::stop_self(sig);

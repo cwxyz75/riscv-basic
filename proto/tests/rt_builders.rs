@@ -6,7 +6,7 @@ use abi::status::Status;
 use failalloc::sweep_eq;
 use falloc::{FVec, NoMemory};
 use proto::frame::{Frame, FRAME_MAX};
-use proto::startup::{with_role_handle, Role, Startup};
+use proto::startup::{with_required_role, with_role_handle, Role, RoleRefused, Startup};
 
 #[global_allocator]
 static A: failalloc::Failing = failalloc::Failing;
@@ -128,6 +128,38 @@ fn a_message_that_cannot_be_extended_is_copied_as_it_is() {
         |_| (),
     );
     assert!(s.refusals > 0, "{s:?}");
+}
+
+#[test]
+fn a_required_role_that_cannot_be_added_is_a_refusal() {
+    let (msg, hs) = inline_msg();
+    let clock =
+        |m: &[u8], h: &[u64], made: Option<u64>| with_required_role(m, h, Role::Clock, || made);
+    assert_eq!(clock(&msg, &hs, Some(99)).unwrap().1.len(), hs.len() + 1);
+    assert_eq!(clock(&msg, &hs, None).err(), Some(RoleRefused::NoHandle));
+    // no handle slot left
+    let full: Vec<u64> = (1..=proto::startup::MAX_HANDLES as u64).collect();
+    let names: Vec<Vec<u8>> = (0..full.len() - 1)
+        .map(|n| format!("/d{n}").into_bytes())
+        .collect();
+    let dirs: Vec<(&[u8], u32)> = names
+        .iter()
+        .enumerate()
+        .map(|(n, d)| (&d[..], n as u32))
+        .collect();
+    let m = Startup::with(
+        &[b"p"],
+        &[],
+        &dirs,
+        &[(Role::Stdout, full.len() as u32 - 1)],
+    )
+    .unwrap()
+    .encode_inline()
+    .unwrap();
+    assert_eq!(clock(&m, &full, Some(99)).err(), Some(RoleRefused::NoRoom));
+    // already named, and a message that does not decode: given back
+    assert!(with_required_role(&msg, &hs, Role::Stdout, || panic!("made a handle")).is_ok());
+    assert!(clock(b"junk", &hs, Some(99)).is_ok());
 }
 
 #[test]

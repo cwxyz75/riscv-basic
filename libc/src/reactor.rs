@@ -6,11 +6,16 @@
 //! program with more threads and something to hear starts the signal thread, and each waiter then sleeps on a word of its own
 //! (`spawn.rs`), so that an event wakes the one it is for.
 //!
+//! **What the server cannot write** for want of memory or quota it holds, and raises [`proto::pid::ASK`] on this end: whoever reads the
+//! connection asks for it (`rt::pid::take`: the bit is cleared, then it asks), so every wait on the connection waits for the bit too. An
+//! ask that is itself refused stays noted ([`refused`]): a call that waits for what the server holds answers `ENOMEM`, and the next look
+//! asks again. Nothing is asked again by time.
+//!
 //! **No process server** (a kernel test's program): there is no connection; a child is heard of by its process handle (`spawn::scan_all`).
 //!
 //! **Locks.** `DRAIN` (one reader of the connection at a time, so that what it says is recorded in the order it was written). The order is
 //! `DRAIN`, then `spawn`'s `CHILDREN`, then `sig`'s `VFORK_SAVED`, then `sig`'s `TABLE` (each may be taken with those before it held, none
-//! with one after it). Nothing that holds `CHILDREN` or `TABLE` calls into this module. Nothing under `DRAIN` waits for a client or for time: the
+//! with one after it). Nothing that holds `CHILDREN` or `TABLE` calls into this module, but for [`refused`], one load. Nothing under `DRAIN` waits for a client or for time: the
 //! one call made under it (an `ACK` whose write was refused) is answered at once.
 
 use crate::sync::Mutex;
@@ -18,6 +23,10 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use rt::sys;
 
 static DRAIN: Mutex<()> = Mutex::new(());
+/// What is kept of asking for what the server holds.
+static ASKED: rt::pid::Asked = rt::pid::Asked::new();
+/// What a wait on the connection wakes for.
+pub const HEARS: u32 = rt::abi::signals::READABLE | proto::pid::ASK;
 /// The signals taken that the server has not been told of (it refused the write).
 static UNACKED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// A count of the changes recorded (`sigwait`'s waiters sleep on it).
@@ -43,7 +52,7 @@ pub fn drain() -> bool {
     crate::sig::quietly(|| {
         let _one = DRAIN.lock();
         let (mut any, mut taken) = (false, 0u64);
-        while let Some(p) = rt::pid::pushed(conn) {
+        let asked = rt::pid::take(conn, &ASKED, &mut |p| {
             use rt::pid::Push;
             any = true;
             match p {
@@ -59,11 +68,16 @@ pub fn drain() -> bool {
                     child,
                     code,
                     released,
-                } => crate::spawn::child_exited(child, code, released),
+                    koid,
+                } => crate::spawn::child_exited(child, code, released, koid),
                 Push::Stopped { child, sig } => crate::spawn::child_stopped(child, sig as u8),
                 Push::Continued { child } => crate::spawn::child_continued(child),
                 Push::Moved { child, pgrp } => crate::spawn::child_moved(child, pgrp),
             }
+        });
+        if asked.is_err() {
+            crate::spawn::refused();
+            any = true;
         }
         // (recorded here: the server forgets them now)
         // (one the server could not be told is told with the next)
@@ -78,6 +92,17 @@ pub fn drain() -> bool {
     })
 }
 
+/// Whether an ask is refused and not yet made good: a wait for what the server holds calls [`check`], which asks again, and if it is still
+/// so answers `ENOMEM`.
+pub fn refused() -> bool {
+    ASKED.refused()
+}
+
+/// Whether the server still has to be told that signals were taken (it refused to be).
+pub fn unacked() -> bool {
+    UNACKED.load(Ordering::SeqCst) != 0
+}
+
 /// A look for signals: with no process server, at the children (only with a handler of `SIGCHLD` to run).
 pub fn look() {
     if crate::pids::conn() == 0 {
@@ -88,7 +113,8 @@ pub fn look() {
 /// What there is to hear, for a call that asks: unless the signal thread hears it. With no process server, the children are looked at.
 pub fn check() {
     // (a signal the server was not told is taken is not sent again until it is: told now, whoever reads the connection)
-    if UNACKED.load(Ordering::SeqCst) != 0 {
+    // (and an ask that was refused is made again at any look, the signal thread's to read or not: no bit says so)
+    if UNACKED.load(Ordering::SeqCst) != 0 || ASKED.refused() {
         drain();
     }
     if crate::pids::conn() == 0 {
@@ -124,12 +150,7 @@ pub fn reads_here() -> bool {
 /// Sleep until `word` is no longer `seen`, or `until`; the thread may be woken for anything, and looks again.
 pub fn sleep(word: &AtomicU32, seen: u32, until: u64) {
     if reads_here() {
-        sys::object_wait_c(
-            crate::sig::poke(),
-            crate::pids::conn(),
-            rt::abi::signals::READABLE,
-            until,
-        );
+        sys::object_wait_c(crate::sig::poke(), crate::pids::conn(), HEARS, until);
         drain();
     } else {
         sys::futex_wait_c(crate::sig::poke(), word.as_ptr(), seen, until, 0, 0);
@@ -173,6 +194,7 @@ pub fn ring() {
 /// In a `fork` child: the copied handles are closed; it makes its own.
 pub fn fork_child() {
     UNACKED.store(0, Ordering::SeqCst);
+    ASKED.reset();
     let bell = BELL_EVENT.swap(0, Ordering::SeqCst);
     if bell != 0 {
         sys::handle_close(bell);

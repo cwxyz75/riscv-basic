@@ -2079,6 +2079,8 @@ pub(crate) struct Passing {
     /// Files with no stream that the bundle shares by appending: the start sets append on them once it has succeeded (a refused start changes nothing).
     pub(crate) appends: Vec<Arc<File>>,
     pub(crate) entries: Vec<(usize, Entry)>,
+    /// What only an `exec` in place keeps (SGN9).
+    pub(crate) keep: Option<crate::spawn::Keep>,
     pub(crate) cwd: Option<(Vec<u8>, u64)>,
     /// `exec` only: `alarm`'s next expiry on the monotonic clock and its interval, which the program takes over (ns).
     pub(crate) alarm: Option<(u64, u64)>,
@@ -2124,6 +2126,14 @@ impl Spawned {
             t: t.map_err(table_errno)?,
             cwd: None,
             names,
+        })
+    }
+
+    /// The files that are close-on-exec: an `exec` releases the record locks on them.
+    pub(crate) fn closing_on_exec(&self) -> impl Iterator<Item = &File> {
+        self.t.iter().filter_map(|(i, e)| match e {
+            Entry::File(f) if self.t.cloexec(i) == Some(true) => Some(&**f),
+            _ => None,
         })
     }
 
@@ -2211,6 +2221,7 @@ impl Spawned {
             appends: Vec::new(),
             entries,
             cwd: None,
+            keep: None,
             alarm: None,
         };
         let own = self.cwd.as_ref().map(|(c, h)| (c.clone(), *h));
@@ -2756,7 +2767,7 @@ pub const S_IFSOCK: u32 = 0o140_000;
 pub static DEFAULT_UID: AtomicU32 = AtomicU32::new(1000);
 pub static DEFAULT_GID: AtomicU32 = AtomicU32::new(1000);
 /// The file-creation mask (`umask`).
-static UMASK: AtomicU32 = AtomicU32::new(0o022);
+pub(crate) static UMASK: AtomicU32 = AtomicU32::new(0o022);
 
 fn fnv(parts: &[Vec<u8>]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
