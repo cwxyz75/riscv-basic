@@ -7,7 +7,7 @@
 //! look at their words again and turn it again.
 
 use core::ffi::{c_int, c_void};
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use clockmodel::page::{Page, Params};
 use rt::sys;
@@ -20,6 +20,9 @@ const NS_PER_MS: u64 = 1_000_000;
 
 /// The page, mapped (0: none).
 static PAGE: AtomicUsize = AtomicUsize::new(0);
+/// The last reading of each generation, for a reader that finds the writer in the middle: a copy of the page, written by one thread at a time.
+static SEEN: Page = Page::new();
+static SEEING: AtomicBool = AtomicBool::new(false);
 /// The step event (0: none).
 static STEP: AtomicU64 = AtomicU64::new(0);
 
@@ -36,13 +39,16 @@ pub(crate) fn init(vmo: u64, step: u64) {
         sys::handle_close(vmo);
     }
     STEP.store(step, Ordering::Release);
+    params(); // (a first reading, kept)
 }
 
 pub(crate) fn step_event() -> u64 {
     STEP.load(Ordering::Acquire)
 }
 
-/// The page as it is. With no page, or one whose writer stopped half way (it died: there is no other way), the unset clock.
+/// The page as it is; with no page, the unset clock. A reader that finds the writer in the middle looks a few times more (its five stores block on
+/// nothing) and then answers with the last reading, so a writer that is preempted, or died, holds nobody up: the step event that follows its write
+/// has the sleepers look again.
 pub(crate) fn params() -> Params {
     let at = PAGE.load(Ordering::Acquire);
     if at == 0 {
@@ -50,18 +56,26 @@ pub(crate) fn params() -> Params {
     }
     // SAFETY: the page mapped by `init`, readable for the life of the process; `Page` is four atomic words at its start.
     let page = unsafe { &*(at as *const Page) };
-    // (the writer is a few stores long and never blocks between them: a few looks see past it, and a yield lets it run on a loaded machine)
-    for turn in 0..1000 {
+    for _ in 0..100 {
         if let Some(p) = page.try_read() {
+            keep(p);
             return p;
         }
-        if turn > 100 {
-            sys::thread_yield();
-        } else {
-            core::hint::spin_loop();
-        }
+        core::hint::spin_loop();
     }
-    Params::default()
+    SEEN.try_read().unwrap_or_default()
+}
+
+fn keep(p: Params) {
+    if SEEN
+        .try_read()
+        .is_some_and(|s| s.generation == p.generation)
+        || SEEING.swap(true, Ordering::Acquire)
+    {
+        return;
+    }
+    SEEN.write(p);
+    SEEING.store(false, Ordering::Release);
 }
 
 /// The wall time, nanoseconds since the epoch.
@@ -92,7 +106,7 @@ pub(crate) fn watch(deadline: u64) -> Watch {
             let _ = crate::sigthread::need(false);
         }
         // (said before the page is read: a step after the read finds the mark)
-        crate::sig::me().realwait.store(1, Ordering::SeqCst);
+        crate::sig::me().realwait.fetch_add(1, Ordering::SeqCst);
     }
     Watch { deadline, real }
 }
@@ -116,7 +130,7 @@ impl Watch {
 impl Drop for Watch {
     fn drop(&mut self) {
         if self.real {
-            crate::sig::me().realwait.store(0, Ordering::SeqCst);
+            crate::sig::me().realwait.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }

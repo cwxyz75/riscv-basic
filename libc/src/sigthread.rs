@@ -569,7 +569,7 @@ fn deliver(t: &SignalState) {
             errno: 0,
             code: timer.map_or(0, |_| crate::sig::SI_TIMER.into()),
             value: 0,
-            sigval: timer.map_or(0, |v| v as u64),
+            sigval: timer.map_or(0, |t| t.value as u64),
         };
         let mark = mark_of(&table, sig);
         let Some(mut regs) = push(area, t, &mut table, &info, &g, &f, v, mark) else {
@@ -993,7 +993,7 @@ fn stopped(area: *mut Area) {
                 errno: 0,
                 code: timer.map_or(0, |_| crate::sig::SI_TIMER.into()),
                 value: 0,
-                sigval: timer.map_or(0, |v| v as u64),
+                sigval: timer.map_or(0, |t| t.value as u64),
             };
             let mark = mark_of(&table, sig);
             let Some(regs) = push(area, target, &mut table, &info, &g, &f, v, mark) else {

@@ -793,6 +793,12 @@ pub fn post_from(sig: c_int, from: Sender) {
     }
 }
 
+/// [`post`] by one who holds the table's lock (and calls `reactor::changed()` once it has let go).
+pub(crate) fn post_held(t: &mut Held<'_>, sig: c_int) {
+    make_pending(t, sig, Sender::default());
+    crate::sigsend::route(t, sig);
+}
+
 fn make_pending(t: &mut Held<'_>, sig: c_int, from: Sender) {
     if t.pending & bit(sig) == 0 {
         let packed =
@@ -958,7 +964,7 @@ pub fn renew_signalfds() {
 }
 
 /// Take the lowest pending signal of `mask`, if there is one (`signalfd`'s read).
-pub fn take_pending(mask: u64) -> Option<(c_int, Sender)> {
+pub(crate) fn take_pending(mask: u64) -> Option<(c_int, Sender, Option<crate::ptimer::Taken>)> {
     crate::reactor::check();
     let mut t = TABLE.lock();
     let m = (t.pending | me().pending.load(Ordering::SeqCst)) & mask;
@@ -974,13 +980,14 @@ pub fn take_pending(mask: u64) -> Option<(c_int, Sender)> {
         code: (packed >> 32) as u8 as i8,
         status: (packed >> 40) as u8,
     };
-    if crate::ptimer::taken(sig).is_some() {
+    let timer = crate::ptimer::taken(sig);
+    if timer.is_some() {
         from = Sender {
             code: SI_TIMER,
             ..Sender::default()
         };
     }
-    Some((sig, from))
+    Some((sig, from, timer))
 }
 
 /// Move what the shell has sent into the pending set: true if it sent anything.
@@ -1161,7 +1168,11 @@ fn deliver_from(mut look: bool) -> Delivered {
                             // SAFETY: a function pointer the program registered with `sigaction` and `SA_SIGINFO`: three arguments.
                             let f: extern "C" fn(c_int, *const SigInfo, *const core::ffi::c_void) =
                                 unsafe { core::mem::transmute(f) };
-                            f(sig, &SigInfo::new(sig).of_timer(timer), core::ptr::null());
+                            f(
+                                sig,
+                                &SigInfo::new(sig).of_timer(timer.map(|t| t.value)),
+                                core::ptr::null(),
+                            );
                         } else {
                             // SAFETY: a function pointer the program registered with `signal` or `sigaction`.
                             let f: extern "C" fn(c_int) = unsafe { core::mem::transmute(f) };
@@ -1344,6 +1355,9 @@ pub unsafe extern "C" fn sigaltstack(new: *const StackT, old: *mut StackT) -> c_
 fn needs_thread(sig: c_int, handler: Handler) -> Result<(), c_int> {
     if handler > SIG_IGN {
         crate::sigthread::need(matches!(sig, 4 | 5 | 7 | 8 | 11))?;
+        if sig == 14 {
+            crate::ptimer::need_alarm()?;
+        }
     }
     Ok(())
 }
@@ -1364,6 +1378,11 @@ pub fn child_stopped_or_continued(from: Sender) {
     if sigchld_action().1 & SA_NOCLDSTOP == 0 {
         post_from(SIGCHLD, from);
     }
+}
+
+/// Whether `sig` has a handler.
+pub(crate) fn has_handler(sig: c_int) -> bool {
+    TABLE.lock().handler[sig as usize] > SIG_IGN
 }
 
 /// The process's handler and flags for `SIGCHLD`: the parent's, not those a `vfork` child has set on its way to `exec`.
@@ -2229,7 +2248,7 @@ fn wait_for(set: u64, deadline: u64) -> Result<(c_int, Option<usize>), bool> {
             })
         };
         if let Some(n) = got {
-            return Ok((n, crate::ptimer::taken(n)));
+            return Ok((n, crate::ptimer::taken(n).map(|t| t.value)));
         }
         let now = rt::sys::clock_get();
         if now >= deadline {
@@ -2366,8 +2385,7 @@ fn send_self(sig: c_int) {
 }
 
 /// `SIGEV_THREAD_ID`: a timer's signal for the thread with kernel id `tid` (one that has ended takes none).
-pub(crate) fn send_tid(sig: c_int, tid: u64) {
-    let mut h = TABLE.lock();
+pub(crate) fn send_tid_held(mut h: Held<'static>, sig: c_int, tid: u64) {
     if let Some(t) = crate::sigsend::by_tid(&mut h, tid) {
         send_other(h, t, sig);
     }

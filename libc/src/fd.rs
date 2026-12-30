@@ -2080,7 +2080,7 @@ pub(crate) struct Passing {
     pub(crate) appends: Vec<Arc<File>>,
     pub(crate) entries: Vec<(usize, Entry)>,
     pub(crate) cwd: Option<(Vec<u8>, u64)>,
-    /// `exec` only: the time left on `alarm` and its interval, which the program takes over (ns).
+    /// `exec` only: `alarm`'s next expiry on the monotonic clock and its interval, which the program takes over (ns).
     pub(crate) alarm: Option<(u64, u64)>,
 }
 

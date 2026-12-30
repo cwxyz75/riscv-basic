@@ -1002,10 +1002,17 @@ unsafe fn exec_start(
     // standard stream marked close-on-exec is not passed: the program sees it closed), and so does the working directory.
     let mut passing = Spawned::of_table()?.passing()?;
     // (`alarm` runs on in the program; a `vfork` child has none of its own)
-    if !in_vfork_child() {
-        passing.alarm = crate::ptimer::alarm_left();
+    let alarm = if in_vfork_child() {
+        None
+    } else {
+        crate::ptimer::alarm_take()
+    };
+    passing.alarm = alarm;
+    let started = start(&name, &args, &env, passing);
+    if let (Err(_), Some((deadline, period))) = (&started, alarm) {
+        crate::ptimer::alarm_inherit(deadline, period);
     }
-    start(&name, &args, &env, passing)
+    started
 }
 
 unsafe fn exec_with(

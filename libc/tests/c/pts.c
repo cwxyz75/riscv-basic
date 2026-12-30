@@ -77,10 +77,8 @@ static pid_t start_forked(const struct pts_case *c) {
     return pid;
 }
 
-static int wait_forked(const struct pts_case *c, pid_t pid) {
-    if (pid < 0) return -1;
-    int st = 0;
-    if (waitpid(pid, &st, 0) != pid) {
+static int report(const struct pts_case *c, pid_t pid, int st) {
+    if (pid <= 0) {
         printf("%s: wait failed\n", c->name);
         return -1;
     }
@@ -88,6 +86,12 @@ static int wait_forked(const struct pts_case *c, pid_t pid) {
     printf("%s: %s %d\n", c->name, WIFEXITED(st) ? "exit" : "ended", WIFEXITED(st) ? WEXITSTATUS(st) : WTERMSIG(st));
     fflush(stdout);
     return code;
+}
+
+static int wait_forked(const struct pts_case *c, pid_t pid) {
+    if (pid < 0) return -1;
+    int st = 0;
+    return report(c, waitpid(pid, &st, 0) == pid ? pid : -1, st);
 }
 
 static int run_forked(const struct pts_case *c) {
@@ -102,31 +106,39 @@ static int run_forked(const struct pts_case *c) {
 static int runs_alone(const char *name) {
     return strncmp(name, "clock_settime/", 14) == 0 || strncmp(name, "timer_gettime/", 14) == 0;
 }
+
+/* One of the `n` running cases, whichever ends first, is reported and leaves the list (the output keeps coming while others sleep). */
+static void wait_one(const struct pts_case **cases, pid_t *pids, int *n, int *passed) {
+    int st = 0;
+    pid_t pid = waitpid(-1, &st, 0);
+    for (int i = 0; i < *n; i++) {
+        if (pids[i] != pid && pid > 0) continue;
+        if (report(cases[i], pid, st) == 0) (*passed)++;
+        cases[i] = cases[*n - 1];
+        pids[i] = pids[*n - 1];
+        (*n)--;
+        return;
+    }
+}
+
 static void run_timers(int *passed, int *ran) {
     setvbuf(stdout, NULL, _IONBF, 0);
     for (int alone = 0; alone < 2; alone++) {
         const struct pts_case *cases[TOGETHER];
         pid_t pids[TOGETHER];
-        int head = 0, n = 0, width = alone ? 1 : TOGETHER;
+        int n = 0, width = alone ? 1 : TOGETHER;
         for (int i = 0; i < pts_ncases; i++) {
             const struct pts_case *c = &pts_cases[i];
             if (group_of(c->name) != G_TIMERS || runs_alone(c->name) != alone) continue;
-            if (n == width) {
-                if (wait_forked(cases[head], pids[head]) == 0) (*passed)++;
-                head = (head + 1) % TOGETHER;
-                n--;
-            }
-            int at = (head + n) % TOGETHER;
+            if (n == width) wait_one(cases, pids, &n, passed);
             printf("%s: start\n", c->name);
-            cases[at] = c;
-            pids[at] = start_forked(c);
             (*ran)++;
-            n++;
+            pid_t pid = start_forked(c);
+            if (pid < 0) continue;
+            cases[n] = c;
+            pids[n++] = pid;
         }
-        for (; n > 0; n--) {
-            if (wait_forked(cases[head], pids[head]) == 0) (*passed)++;
-            head = (head + 1) % TOGETHER;
-        }
+        while (n > 0) wait_one(cases, pids, &n, passed);
     }
 }
 

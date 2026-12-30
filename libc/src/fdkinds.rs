@@ -527,7 +527,8 @@ unsafe fn read_signals(s: &SignalSet, out: *mut u8, n: usize, flags: &Shared) ->
     loop {
         let mut done = 0;
         while done < room {
-            let Some((signo, from)) = crate::sig::take_pending(s.mask.load(Ordering::SeqCst))
+            let Some((signo, from, timer)) =
+                crate::sig::take_pending(s.mask.load(Ordering::SeqCst))
             else {
                 break;
             };
@@ -544,10 +545,17 @@ unsafe fn read_signals(s: &SignalSet, out: *mut u8, n: usize, flags: &Shared) ->
                 fd: 0,
                 tid: 0,
                 band: 0,
-                overrun: 0,
+                overrun: timer.map_or(0, |t| t.overrun as u32),
                 trapno: 0,
                 status: i32::from(from.status),
-                rest: [0; 84],
+                rest: {
+                    // (`ssi_int` and `ssi_ptr`: a timer's value)
+                    let value = timer.map_or(0, |t| t.value) as u64;
+                    let mut rest = [0; 84];
+                    rest[..4].copy_from_slice(&(value as u32).to_le_bytes());
+                    rest[4..12].copy_from_slice(&value.to_le_bytes());
+                    rest
+                },
             };
             // SAFETY: the caller's contract: `done < room` records fit in `out`, at any alignment.
             unsafe { (out as *mut Siginfo).add(done).write_unaligned(info) };
@@ -730,6 +738,11 @@ fn setting(h: u64) -> Itimerspec {
         interval: timespec(0),
         value: timespec(0),
     };
+    if let Some((left, period)) = crate::ptimer::fd_left(h) {
+        s.value = timespec(left);
+        s.interval = timespec(period);
+        return s;
+    }
     if let Ok(i) = sys::timer_record(h) {
         if i.armed != 0 {
             let now = sys::clock_ns();

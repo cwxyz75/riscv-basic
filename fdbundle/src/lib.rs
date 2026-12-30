@@ -220,7 +220,7 @@ pub enum Body<'a> {
     Alias { of: u32 },
     /// The working directory (1 handle: its connection) and its path from the root. No numbers.
     Cwd { path: &'a [u8] },
-    /// The time left on `alarm` and its interval, in nanoseconds (SGN5: what `exec` hands the program). No handle, no number.
+    /// `alarm`'s next expiry on the monotonic clock and its interval, in nanoseconds (SGN5: what `exec` hands the program). No handle, no number.
     Alarm { value: u64, period: u64 },
 }
 

@@ -56988,7 +56988,7 @@ fn open_posix_timer_and_clock_cases_pass() -> Outcome {
             failed = true;
         }
     }
-    let all = got.lines().any(|l| l == "pts: 88 of 88 passed");
+    let all = got.lines().any(|l| l == "pts: 87 of 87 passed");
     ensure_eq!(code, 0, "ctest pts timers");
     ensure!(!failed && all, "every case passes");
     Ok(())
@@ -57029,7 +57029,9 @@ fn alarm_stops_a_loop() -> Outcome {
          timer_create: sigwait takes it\n\
          timer_create: a CPU-time clock runs with the processor\n\
          timer_create: SIGEV_THREAD runs the function\n\
-         timer_create: SIGEV_NONE counts down\n",
+         timer_create: SIGEV_NONE counts down\n\
+         timer_create: a thread's end fires nothing\n\
+         signalfd: a timer's signal and its value\n",
     )?;
     let out = ctest_case_out(&[b"ctest", b"timers", b"exec"], u64::MAX, None, true, true)?;
     timers_check(
@@ -84197,7 +84199,8 @@ pub fn app_main() -> i32 {
     ];
     // Shard `f` (9) was 86 mid-sized tests (about a third stay; the rest are shard `m`) of what was left of shard `a` (the streams epic's gate, run 51744664572: smoke a was cancelled at its 10 minutes; 91 of a's 249 s on a developer's machine).
     // The list is in `scripts/os_boot_test.py` too. None of them is a test whose marker the boot script looks for in shard `a`.
-    const SHARD_F: [&str; 27] = [
+    const SHARD_F: [&str; 28] = [
+        "open_posix_timer_and_clock_cases_pass",
         "a_net_request_lends_its_priority_to_the_stack",
         "servers_a_test_leaves_do_not_use_up_the_cells",
         "two_shells_append_to_one_log",
@@ -84696,7 +84699,7 @@ pub fn app_main() -> i32 {
     ];
     // Shard `m` (15) is the tests of what was shard `f` that run after its longest, all but the first 16 s of them (the sockets epic's gate, 2026-12-28: smoke f ran 587 of its 600 s).
     // The list is in `scripts/os_boot_test.py` too.
-    const SHARD_M: [&str; 96] = [
+    const SHARD_M: [&str; 95] = [
         "a_spinning_thread_runs_a_handler",
         "two_threads_signalling_a_third_lose_nothing",
         "a_signal_between_the_check_and_the_sleep_is_not_lost",
@@ -84788,7 +84791,6 @@ pub fn app_main() -> i32 {
         "a_program_that_catches_nothing_has_no_signal_thread",
         "a_fault_in_the_signal_thread_ends_the_process",
         "a_c_programs_fault_handlers_are_as_the_hosts",
-        "open_posix_timer_and_clock_cases_pass",
         "alarm_stops_a_loop",
         "a_step_of_the_clock_wakes_an_absolute_sleeper_on_time",
         "the_wall_clock_costs_no_system_call",

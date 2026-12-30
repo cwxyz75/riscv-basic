@@ -180,7 +180,7 @@ fn optional<T>(r: Result<T, StartError>) -> Result<Option<T>, StartError> {
 const WITHOUT: StartError = StartError::Ended;
 
 /// The most handles a start holds at once.
-const HELD: usize = 40;
+const HELD: usize = 48;
 
 /// What a start has made and not yet handed on. Its drop closes every handle still here and, unless the start succeeded, first ends the session's job
 /// (and with it every process started in it): a start that is refused leaves nothing behind.

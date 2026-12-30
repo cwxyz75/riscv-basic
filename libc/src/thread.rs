@@ -44,6 +44,12 @@ pub fn single_threaded() -> bool {
     OTHER_THREADS.load(Ordering::SeqCst) == 0
 }
 
+/// A thread the library made for itself and that lasts as long as the process (the timers' notifier) is not one of the program's: `fork` goes on
+/// beside it.
+pub(crate) fn not_the_programs() {
+    OTHER_THREADS.fetch_sub(1, Ordering::SeqCst);
+}
+
 const EXITED: u32 = 1;
 const DETACHED: u32 = 2;
 

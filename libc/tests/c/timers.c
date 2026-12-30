@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/signalfd.h>
 #include <sys/time.h>
 #include <sys/timerfd.h>
 #include <sys/types.h>
@@ -99,6 +100,14 @@ static void arm(timer_t t, int flags, long long value, long long every) {
     CHECK(timer_settime(t, flags, &s, 0) == 0);
 }
 
+/* a thread arms a timer on its own processor time and ends long before it */
+static void *arms_and_ends(void *out) {
+    timer_t t = make(CLOCK_THREAD_CPUTIME_ID, SIGEV_SIGNAL, SIGALRM, 0);
+    arm(t, 0, 10 * SEC, 0);
+    *(timer_t *)out = t;
+    return 0;
+}
+
 static int alarm_test(void) {
     catch(SIGALRM);
     CHECK(alarm(1) == 0);
@@ -176,6 +185,31 @@ static int alarm_test(void) {
     CHECK(timer_gettime(t, &left) == 0 && left.it_value.tv_sec >= 3 && left.it_value.tv_sec <= 5);
     CHECK(timer_delete(t) == 0);
     printf("timer_create: SIGEV_NONE counts down\n");
+
+    int heard = atomic_load(&alarms);
+    pthread_t th;
+    CHECK(pthread_create(&th, 0, arms_and_ends, &t) == 0 && pthread_join(th, 0) == 0);
+    nap(200);
+    CHECK(atomic_load(&alarms) == heard);
+    CHECK(timer_delete(t) == 0);
+    printf("timer_create: a thread's end fires nothing\n");
+
+    sigemptyset(&set);
+    sigaddset(&set, SIGRTMIN);
+    CHECK(pthread_sigmask(SIG_BLOCK, &set, 0) == 0);
+    int fd = signalfd(-1, &set, 0);
+    CHECK(fd >= 0);
+    t = make(CLOCK_MONOTONIC, SIGEV_SIGNAL, SIGRTMIN, 9);
+    arm(t, 0, 20 * MS, 0);
+    struct signalfd_siginfo si;
+    CHECK(read(fd, &si, sizeof si) == sizeof si);
+    CHECK(si.ssi_code == SI_TIMER && si.ssi_int == 9 && si.ssi_ptr == 9 && si.ssi_overrun == 0);
+    CHECK(close(fd) == 0 && timer_delete(t) == 0);
+    CHECK(pthread_sigmask(SIG_UNBLOCK, &set, 0) == 0);
+    printf("signalfd: a timer's signal and its value\n");
+
+    struct timespec soon = ts(MS);
+    CHECK(clock_nanosleep(CLOCK_REALTIME_COARSE, TIMER_ABSTIME, &soon, 0) == ENOTSUP);
     return 0;
 }
 
