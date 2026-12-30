@@ -7269,7 +7269,55 @@ fn wn5_task_calls(full: bool) -> Outcome {
     for h in [e, t, p, mine, j, q, m, eh, ch.get()] {
         sys::handle_close(h);
     }
-    Ok(())
+    wn8_state_calls(full)
+}
+
+/// WN8: the calls a signal's delivery makes on the stopped thread, and the one that arms its stop's binding again, make nothing either.
+fn wn8_state_calls(full: bool) -> Outcome {
+    let (t, _) = ex1_spawn(ex1_spin_a1, 0)?;
+    ex1_pause(2)?;
+    ensure_eq!(st(sys::thread_suspend(t)), Some(S::Ok), "suspend");
+    wait_signal(t, sig::SUSPENDED, 2000, "the thread stops")?;
+    let mut v = Vec::new();
+    for vlenb in [16usize, 32, 64, 128, 256] {
+        let mut b = vec![0u8; 32 + 32 * vlenb];
+        if st(sys::thread_read_state(t, VECK, b.as_mut_ptr(), b.len())) == Some(S::Ok) {
+            v = b;
+            break;
+        }
+    }
+    ensure!(!v.is_empty(), "the machine has a vector unit");
+    let (mut g, mut f) = ([0u64; 32], [0u64; 33]);
+    let (gp, fp) = (g.as_mut_ptr().cast::<u8>(), f.as_mut_ptr().cast::<u8>());
+    for (kind, at, len) in [
+        (1, gp, 256),
+        (FPK, fp, 264),
+        (VECK, v.as_mut_ptr(), v.len()),
+    ] {
+        wn5_ok("thread_read_state", full, || {
+            sys::thread_read_state(t, kind, at, len)
+        })?;
+        wn5_ok("thread_write_state", full, || {
+            sys::thread_write_state(t, kind, at, len)
+        })?;
+    }
+    let (port, e) = (port()?, event()?);
+    ensure_eq!(
+        st(sys::port_bind_flags(
+            port,
+            e,
+            sig::SIGNALED,
+            1,
+            rt::abi::port_flags::ONESHOT
+        )),
+        Some(S::Ok),
+        "bind"
+    );
+    wn5_ok("port_rearm", full, || sys::port_rearm(port, 1))?;
+    for h in [port, e] {
+        sys::handle_close(h);
+    }
+    olf2_release(t)
 }
 
 /// WN5 (acceptance): a call that makes nothing is never refused for memory, on the hot path or the full one. (On a `fault-alloc` kernel; without one
@@ -7321,6 +7369,187 @@ fn a_stopped_thread_can_be_resumed_with_the_heap_refusing() -> Outcome {
     wait_signal(t, sig::TERMINATED, 3000, "the resumed thread ends")?;
     sys::handle_close(t);
     sys::handle_close(e);
+    Ok(())
+}
+
+/// WN8: the supervisor of `a_supervisor_loop_survives_a_refusing_heap`: its port, the handle of the one child it watches, what it says a round is
+/// done on, and its counts (waits that returned, restarts refused).
+static WN8_PORT: AtomicU64 = AtomicU64::new(0);
+static WN8_CHILD: AtomicU64 = AtomicU64::new(0);
+static WN8_ROUND: AtomicU64 = AtomicU64::new(0);
+static WN8_WAKES: AtomicU64 = AtomicU64::new(0);
+static WN8_REFUSED: AtomicU64 = AtomicU64::new(0);
+static WN8_WRONG: AtomicU64 = AtomicU64::new(0);
+const WN8_ROUNDS: u64 = 200;
+const WN8_DONE: u32 = 1 << 24;
+
+/// A child of the supervisor's: a process that is never started, bound to the port for its end.
+fn wn8_child(port: u64, key: u64) -> Result<u64, S> {
+    let r = sys::process_create();
+    if r.status != 0 {
+        return Err(st(r).unwrap_or(S::BadState));
+    }
+    let p = r.a1 as u64;
+    let b = sys::port_bind(port, p, sig::TERMINATED, key);
+    if b.status != 0 {
+        sys::handle_close(p);
+        return Err(st(b).unwrap_or(S::BadState));
+    }
+    Ok(p)
+}
+
+/// The shape of a daemon's supervisor loop (volmgr's): wait for the child's end, take it apart, start it again; refused the restart, say so and
+/// wait again. Armed (`arg` 1, a `fault-alloc` kernel): every allocation of its own is refused from before its first wait.
+extern "C" fn wn8_supervisor(arg: usize) -> ! {
+    let port = WN8_PORT.load(Ordering::SeqCst);
+    let mut packets = [rt::PortPacket::default(); 4];
+    if arg != 0 {
+        // (and no section at entry: what still works is what needs none, WN5)
+        sweep_stat(447, 1);
+        sweep_stat(208, 1);
+    }
+    loop {
+        let r = sys::port_wait_many(port, &mut packets, sys::clock_get() + 10_000);
+        WN8_WAKES.fetch_add(1, Ordering::SeqCst);
+        if r.status != 0 || r.a1 != 1 {
+            WN8_WRONG.store(1 + r.status as u64, Ordering::SeqCst);
+            break;
+        }
+        let key = packets[0].key;
+        // (a key above the rounds is the test's: stop)
+        if key > WN8_ROUNDS {
+            break;
+        }
+        let child = WN8_CHILD.swap(0, Ordering::SeqCst);
+        if sys::port_unbind(port, key).status != 0 || sys::handle_close(child).status != 0 {
+            WN8_WRONG.store(100, Ordering::SeqCst);
+            break;
+        }
+        // (the restart makes a process: refused while armed, the child's next one once disarmed)
+        match wn8_child(port, WN8_ROUNDS) {
+            Ok(p) => {
+                WN8_CHILD.store(p, Ordering::SeqCst);
+            }
+            Err(S::NoMemory) => {
+                WN8_REFUSED.fetch_add(1, Ordering::SeqCst);
+            }
+            Err(_) => {
+                WN8_WRONG.store(101, Ordering::SeqCst);
+                break;
+            }
+        }
+        sys::object_signal(WN8_ROUND.load(Ordering::SeqCst), 0, WN8_DONE);
+    }
+    sweep_stat(201, 0);
+    sys::object_signal(WN8_ROUND.load(Ordering::SeqCst), 0, WN8_DONE);
+    sys::thread_exit(0)
+}
+
+/// One round: the child given to the supervisor ends, and the supervisor says it has dealt with that.
+fn wn8_round(done: u64) -> Outcome {
+    let child = WN8_CHILD.load(Ordering::SeqCst);
+    ensure_eq!(
+        st(sys::process_kill(child, 0)),
+        Some(S::Ok),
+        "the child ends"
+    );
+    wait_signal(done, WN8_DONE, 3000, "the supervisor's round")?;
+    sys::object_signal(done, WN8_DONE, 0);
+    Ok(())
+}
+
+/// WN8 (acceptance): a supervisor's loop with the heap refusing: 200 rounds of wait, child exits, restart refused, back to the wait. It never exits
+/// and never spins (a wait returns once a round), and it starts the child again once disarmed. (On a `fault-alloc` kernel; without one the same
+/// rounds run unarmed and every restart succeeds.)
+fn a_supervisor_loop_survives_a_refusing_heap() -> Outcome {
+    let faults = sweep_stat(203, 0) != 0;
+    let (port, done) = (port()?, event()?);
+    WN8_PORT.store(port, Ordering::SeqCst);
+    WN8_ROUND.store(done, Ordering::SeqCst);
+    for c in [&WN8_WAKES, &WN8_REFUSED, &WN8_WRONG] {
+        c.store(0, Ordering::SeqCst);
+    }
+    let t = new_thread(wn8_supervisor, usize::from(faults))?;
+    let mut key = 0;
+    for round in 0..WN8_ROUNDS {
+        // (the child of a restart that was refused is the test's to give, as the retry's success would be: made here, with memory)
+        if WN8_CHILD.load(Ordering::SeqCst) == 0 {
+            let p = wn8_child(port, round).map_err(|e| detail(&format!("child: {e:?}")))?;
+            WN8_CHILD.store(p, Ordering::SeqCst);
+            key = round;
+        }
+        wn8_round(done)?;
+        ensure_eq!(
+            WN8_WRONG.load(Ordering::SeqCst),
+            0,
+            "round {} (key {})",
+            round,
+            key
+        );
+    }
+    let want = if faults { WN8_ROUNDS } else { 0 };
+    ensure_eq!(WN8_REFUSED.load(Ordering::SeqCst), want, "restarts refused");
+    ensure_eq!(
+        WN8_WAKES.load(Ordering::SeqCst),
+        WN8_ROUNDS,
+        "a wait a round"
+    );
+    // (disarmed, the next end of a child is answered with a new one)
+    sweep_stat(201, 0);
+    if WN8_CHILD.load(Ordering::SeqCst) == 0 {
+        let p = wn8_child(port, 0).map_err(|e| detail(&format!("child: {e:?}")))?;
+        WN8_CHILD.store(p, Ordering::SeqCst);
+    }
+    wn8_round(done)?;
+    ensure_eq!(
+        WN8_REFUSED.load(Ordering::SeqCst),
+        want,
+        "not refused once disarmed"
+    );
+    let again = WN8_CHILD.load(Ordering::SeqCst);
+    ensure!(again != 0, "the child was started again");
+    // (it ends: the last child's end with a key no round has)
+    sys::port_queue(port, WN8_ROUNDS + 1, [0; 4]);
+    wait_signal(t, sig::TERMINATED, 3000, "the supervisor ends")?;
+    sys::process_kill(again, 0);
+    for h in [again, t, port, done] {
+        sys::handle_close(h);
+    }
+    if faults {
+        println!("suite: a supervisor ran with the heap refusing");
+    }
+    Ok(())
+}
+
+/// WN8 (acceptance): a signal is delivered with the heap refusing (`ctest sigasync refused`, which says so itself on a `fault-alloc` kernel).
+fn a_signal_is_delivered_with_the_heap_refusing() -> Outcome {
+    wn8_ctest(
+        &[b"ctest", b"sigasync", b"refused"],
+        "refused the signal thread: ran 200\nrefused the watchdog: ran 200\nrefused the target: ran 200\n",
+    )
+}
+
+/// WN8 (acceptance): a call ended by a handler is restarted with the heap refusing: one request at the server, the reply taken by the resume.
+fn an_interrupted_call_is_restarted_with_the_heap_refusing() -> Outcome {
+    wn8_ctest(&[b"ctest", b"sigrestart", b"refused", b"/tmp"], "")
+}
+
+/// A WN8 case of `ctest`: exit 0, and `want` with, on a `fault-alloc` kernel, the line that says the refusals were on.
+fn wn8_ctest(args: &[&[u8]], want: &str) -> Outcome {
+    let (code, out) = ctest_case_out(args, u64::MAX, None, true, true)?;
+    let faults = sweep_stat(203, 0) != 0;
+    let mut want = String::from(want);
+    if faults {
+        want.push_str("with the heap refusing\n");
+    }
+    if code != 0 || out != want.as_bytes() {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "ctest");
+    ensure!(out == want.as_bytes(), "the transcript");
+    if faults {
+        println!("suite: ctest ran with the heap refusing");
+    }
     Ok(())
 }
 
@@ -82324,6 +82553,18 @@ pub fn app_main() -> i32 {
         (
             "a_stopped_thread_can_be_resumed_with_the_heap_refusing",
             a_stopped_thread_can_be_resumed_with_the_heap_refusing,
+        ),
+        (
+            "a_supervisor_loop_survives_a_refusing_heap",
+            a_supervisor_loop_survives_a_refusing_heap,
+        ),
+        (
+            "a_signal_is_delivered_with_the_heap_refusing",
+            a_signal_is_delivered_with_the_heap_refusing,
+        ),
+        (
+            "an_interrupted_call_is_restarted_with_the_heap_refusing",
+            an_interrupted_call_is_restarted_with_the_heap_refusing,
         ),
         (
             "port_wait_many_takes_a_batch_in_order",

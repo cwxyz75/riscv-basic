@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,8 @@
 
 #ifndef STANDALONE
 extern void __os_sleep_gap(volatile int *entered, int ms);
+extern uint64_t __os_test_debug_stat(uint64_t which, uint64_t arg);
+extern int __os_test_refuse_library_thread(int watchdog);
 #endif
 
 #define CHECK(x)                                                                \
@@ -357,6 +360,50 @@ static void gap(void) {
                atomic_load(&err) == EINTR, atomic_load(&usr1s) == before + 1);
     }
 }
+
+static void *armed_spinner(void *arg) {
+    if (arg) {
+        __os_test_debug_stat(447, 1);
+        __os_test_debug_stat(208, 1);
+    }
+    return spinner(0);
+}
+
+// WN8: `pthread_kill` of a thread that only computes runs its handler with every allocation the kernel makes for one of the delivery's threads
+// refused (a `fault-alloc` kernel; on any other the same three deliveries run with memory): the signal thread, the watchdog, then the target
+// itself, whose handler must also return: 200 deliveries each, the first of them a thread's first (what it needs was made with it).
+static void refused(void) {
+    static const char *const who[] = {"the signal thread", "the watchdog", "the target"};
+    int faults = __os_test_debug_stat(203, 0) != 0;
+    catch(SIGUSR1, 0);
+    if (faults)
+        __os_test_debug_stat(444, 1);
+    for (int actor = 0; actor < 3; actor++) {
+        atomic_store(&stop_spinning, 0);
+        int before = atomic_load(&usr1s);
+        pthread_t t = start(armed_spinner, (void *)(long)(faults && actor == 2));
+        nap(20);
+        if (faults && actor < 2)
+            CHECK(__os_test_refuse_library_thread(actor) == 0);
+        /* 200 deliveries to the one thread, each handler run and returned from before the next (a signal not yet taken would merge) */
+        int ran = 0;
+        for (int round = 0; round < 200 && ran == round; round++) {
+            CHECK(pthread_kill(t, SIGUSR1) == 0);
+            for (int i = 0; i < 2000 && atomic_load(&usr1s) == before + round; i++)
+                nap(1);
+            ran = atomic_load(&usr1s) - before;
+        }
+        // (back in its loop: the last handler has returned)
+        nap(20);
+        __os_test_debug_stat(201, 0);
+        atomic_store(&stop_spinning, 1);
+        printf("refused %s: ran %d\n", who[actor], ran);
+        CHECK(ran == 200);
+        CHECK(pthread_join(t, 0) == 0);
+    }
+    if (faults)
+        printf("with the heap refusing\n");
+}
 #endif
 
 int sigasync_test(const char *what) {
@@ -370,6 +417,8 @@ int sigasync_test(const char *what) {
         gap();
     } else if (!strcmp(what, "count")) {
         count();
+    } else if (!strcmp(what, "refused")) {
+        refused();
 #endif
     } else {
         spin();
