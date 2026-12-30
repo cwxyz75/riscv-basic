@@ -42,6 +42,7 @@ fn name(b: &Body<'_>) -> String {
         Body::EpollRegs { set, regs } => format!("regs {set} {}", regs.len()),
         Body::Alias { of } => format!("alias {of}"),
         Body::Cwd { path } => format!("cwd {}", String::from_utf8_lossy(path)),
+        Body::Alarm { value, period } => format!("alarm {value} {period}"),
     }
 }
 
@@ -214,6 +215,39 @@ fn registrations_read_back_as_written() {
         );
     }
     assert_eq!(back, regs);
+}
+
+#[test]
+fn the_alarm_left_reads_back_and_a_short_one_is_refused() {
+    let mut w = Writer::new();
+    w.alarm(5_000_000_000, 1_000_000).unwrap();
+    let msgs = w.finish().unwrap();
+    let mut got = Vec::new();
+    for m in &msgs {
+        Decoder::new().message(
+            &m.bytes,
+            &m.handles,
+            &mut |e| {
+                if let Body::Alarm { value, period } = e.body {
+                    got.push((value, period));
+                }
+                Ok(())
+            },
+            &mut |_| panic!("nothing to close"),
+        );
+    }
+    assert_eq!(got, [(5_000_000_000, 1_000_000)]);
+    // (a time left of 0 is no alarm: refused, not handed on)
+    let mut w = Writer::new();
+    w.alarm(0, 1_000_000).unwrap();
+    for m in &w.finish().unwrap() {
+        Decoder::new().message(
+            &m.bytes,
+            &m.handles,
+            &mut |_| panic!("a record with no time left"),
+            &mut |_| {},
+        );
+    }
 }
 
 #[test]

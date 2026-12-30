@@ -10,6 +10,9 @@
 //! **A delivery needs no kernel memory** (WN8): the save area, the handle and the binding that reports the thread's stop are made with the thread
 //! (or when this thread starts), and what the watchdog and a handler's return ask of it is said with a word in the area and `object_signal`.
 //!
+//! Its timers' and the wall clock's work is `ptimer`'s and `sig::stepped`; a `SIGEV_THREAD` expiry only wakes the notifier, a thread of the
+//! library's that makes the program's thread.
+//!
 //! It takes no lock but the action table's and uses no heap. It blocks every signal. A thread is stopped only at its return to user code
 //! (`abi::suspend_flags::AT_USER`), never in a call.
 //!
@@ -45,11 +48,12 @@ const KEY_EXC: u64 = 1;
 const KEY_CHAN: u64 = 3;
 const OP_DELIVER: u64 = 2;
 const OP_CRASH: u64 = 3;
-const OP_ALARM: u64 = 4;
 /// Test hook (WN8): the signal thread, or with `payload[1]` the watchdog, has every allocation of the kernel's for it refused from now on.
 const OP_REFUSE: u64 = 5;
 /// Test hook: the word [`__os_test_refuse_library_thread`] waits on.
 static REFUSING: AtomicU32 = AtomicU32::new(0);
+/// The key of the wall clock's step event (an area's address has bit 62 clear, and a timer's key has bit 63).
+const KEY_STEP: u64 = 1 << 62;
 /// On the watchdog's port: the signal thread stopped.
 const KEY_CRASH: u64 = 1;
 /// On the watchdog's port: a thread's stop, the address of its `SignalState` with this bit.
@@ -70,6 +74,9 @@ static CHANNEL: AtomicU64 = AtomicU64::new(0);
 static EVENT: AtomicU64 = AtomicU64::new(0);
 static BLOCK: AtomicUsize = AtomicUsize::new(0);
 static WATCH_BLOCK: AtomicUsize = AtomicUsize::new(0);
+/// The timers' notifier (`ptimer`): its block, and its stack's mapping (a guard page under it).
+static NOTE_BLOCK: AtomicUsize = AtomicUsize::new(0);
+static NOTE_MEM: AtomicUsize = AtomicUsize::new(0);
 /// The one mapping of the two stacks and the vector scratch.
 static MEM: AtomicUsize = AtomicUsize::new(0);
 static MEM_LEN: AtomicUsize = AtomicUsize::new(0);
@@ -225,7 +232,24 @@ fn start() -> Result<(), c_int> {
         }
         fail(mem)
     };
-    if !asked || (conn != 0 && sys::port_bind(port, conn, sg::READABLE, KEY_CHAN).status != 0) {
+    if !asked
+        || (conn != 0 && sys::port_bind(port, conn, crate::reactor::HEARS, KEY_CHAN).status != 0)
+    {
+        return failed(mem);
+    }
+    // (the wall clock's steps: what is armed or asleep for a wall-clock time is turned again)
+    let step = crate::wallclock::step_event();
+    if step != 0
+        && sys::port_bind_flags(
+            port,
+            step,
+            proto::clock::STEP_SIGNAL,
+            KEY_STEP,
+            rt::abi::port_flags::EDGE,
+        )
+        .status
+            != 0
+    {
         return failed(mem);
     }
     // (the pages the signal thread writes at its first delivery are touched now: a first use would take a fault, and with it memory, WN8)
@@ -253,6 +277,54 @@ fn start() -> Result<(), c_int> {
         // SAFETY: a registered thread's block: it leaves the map, under this lock, before it is freed.
         prepare(&mut table, unsafe { &*(at as *const SignalState) });
     }
+    Ok(())
+}
+
+/// Start the timers' notifier, once: a third library thread, with every signal blocked, which `fork` drops as it does the other two.
+pub(crate) fn need_notifier(entry: extern "C" fn(usize, usize) -> !) -> Result<(), c_int> {
+    if NOTE_BLOCK.load(Ordering::Acquire) != 0 {
+        return Ok(());
+    }
+    if crate::spawn::in_vfork_child() {
+        return Err(EAGAIN);
+    }
+    let _one = START.lock();
+    if NOTE_BLOCK.load(Ordering::Acquire) != 0 {
+        return Ok(());
+    }
+    let me = crate::compat::my_process().ok_or(EAGAIN)?;
+    let Ok(t) = rt::tls::new_thread() else {
+        return Err(EAGAIN);
+    };
+    let len = PAGE + STACK;
+    let fail = |mem: usize| {
+        if mem != 0 {
+            sys::process_unmap_range(me, mem as u64, len as u64);
+        }
+        // SAFETY: the block was made above and no thread ran with it.
+        unsafe { rt::tls::free_thread(t) };
+        Err(EAGAIN)
+    };
+    let Some(mem) = map(me, len) else {
+        return fail(0);
+    };
+    if sys::process_protect(me, mem as u64, PAGE as u64, 0).status != 0 {
+        return fail(mem);
+    }
+    // SAFETY: the block is new and no thread runs with it yet.
+    unsafe { (*t).signal.mask.store(u64::MAX, Ordering::Relaxed) };
+    let Some((thread, _)) = spawn(
+        me,
+        entry as *const () as usize,
+        mem + len,
+        rt::tls::tp_of(t),
+    ) else {
+        return fail(mem);
+    };
+    NOTE_MEM.store(mem, Ordering::Relaxed);
+    NOTE_BLOCK.store(t as usize, Ordering::Release);
+    sys::thread_resume(thread);
+    sys::handle_close(thread);
     Ok(())
 }
 
@@ -514,12 +586,11 @@ fn crashed() -> ! {
     die(SIGSEGV)
 }
 
-/// An alarm was set or cleared: the signal thread waits for it too.
-pub(crate) fn alarm_changed() {
+/// Bind `object` to the signal thread's port by `key`, told of every time `mask` is asserted on it. False if there is no thread or no room.
+pub(crate) fn watch_object(object: u64, mask: u32, key: u64) -> bool {
     let port = PORT.load(Ordering::Acquire);
-    if port != 0 {
-        sys::port_queue(port, 0, [OP_ALARM, 0, 0, 0]);
-    }
+    port != 0
+        && sys::port_bind_flags(port, object, mask, key, rt::abi::port_flags::EDGE).status == 0
 }
 
 /// Test hook (WN8): every class-R allocation the kernel makes for the calling thread fails from here on (a `fault-alloc` kernel; nothing on any
@@ -556,19 +627,10 @@ extern "C" fn main(_arg: usize, _tid: usize) -> ! {
     let port = PORT.load(Ordering::Acquire);
     loop {
         let mut packets = [rt::PortPacket::default(); 8];
-        let alarm = crate::sig::alarm_deadline();
-        let r = sys::port_wait_many(
-            port,
-            &mut packets,
-            if alarm == 0 { u64::MAX } else { alarm },
-        );
+        let r = sys::port_wait_many(port, &mut packets, u64::MAX);
         if r.status != 0 {
             match r.status() {
                 Some(rt::abi::status::Status::Interrupted) => continue,
-                Some(rt::abi::status::Status::TimedOut) => {
-                    crate::sig::check_alarm();
-                    continue;
-                }
                 _ => die(SIGSEGV),
             }
         }
@@ -588,6 +650,10 @@ extern "C" fn main(_arg: usize, _tid: usize) -> ! {
                     OP_REFUSE => refuse_me(),
                     _ => {}
                 }
+            } else if p.key & crate::ptimer::KEY_TIMER != 0 {
+                crate::ptimer::fired(p.key);
+            } else if p.key == KEY_STEP {
+                crate::sig::stepped();
             } else if p.key == KEY_EXC {
                 faults();
             } else if p.key == KEY_CHAN {
@@ -661,11 +727,14 @@ fn deliver(t: &SignalState) {
         area
     };
     if let Some(sig) = table.due(t) {
+        // (a timer's signal is being taken here as in `deliver_from`: its count is read, and it may raise the signal again)
+        let timer = crate::ptimer::taken_in(table.timers(), sig);
         let info = sigframe::Info {
             signo: sig,
             errno: 0,
-            code: 0,
+            code: timer.map_or(0, |_| crate::sig::SI_TIMER.into()),
             value: 0,
+            sigval: timer.map_or(0, |t| t.value as u64),
         };
         let mark = mark_of(&table, sig);
         let Some(mut regs) = push(area, t, &mut table, &info, &g, &f, v, mark) else {
@@ -868,6 +937,7 @@ fn fault_of(m: &[u64; 5], thread: u64) -> (u64, bool) {
         errno: 0,
         code,
         value,
+        sigval: 0,
     };
     let Some(mut regs) = push(area, target, &mut table, &info, &g, &f, v, 0) else {
         die(SIGSEGV);
@@ -1143,11 +1213,13 @@ fn stopped(area: *mut Area) {
             target.poke.store(1, Ordering::SeqCst);
         }
         if let Some(sig) = table.due(target) {
+            let timer = crate::ptimer::taken_in(table.timers(), sig);
             let info = sigframe::Info {
                 signo: sig,
                 errno: 0,
-                code: 0,
+                code: timer.map_or(0, |_| crate::sig::SI_TIMER.into()),
                 value: 0,
+                sigval: timer.map_or(0, |t| t.value as u64),
             };
             let mark = mark_of(&table, sig);
             let Some(regs) = push(area, target, &mut table, &info, &g, &f, v, mark) else {
@@ -1330,7 +1402,11 @@ pub(crate) fn fork_child(caught_fault: bool, caught_any: bool) {
     if mem != 0 {
         sys::process_unmap_range(process, mem as u64, MEM_LEN.load(Ordering::Relaxed) as u64);
     }
-    for block in [&BLOCK, &WATCH_BLOCK] {
+    let note = NOTE_MEM.swap(0, Ordering::AcqRel);
+    if note != 0 {
+        sys::process_unmap_range(process, note as u64, (PAGE + STACK) as u64);
+    }
+    for block in [&BLOCK, &WATCH_BLOCK, &NOTE_BLOCK] {
         let t = block.swap(0, Ordering::AcqRel) as *mut Tcb;
         if !t.is_null() {
             // SAFETY: the block of a thread of the parent's, which no thread here uses.

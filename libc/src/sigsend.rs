@@ -303,6 +303,21 @@ pub(crate) fn send_thread(h: &mut Held<'_>, t: &SignalState, sig: c_int) -> bool
     false
 }
 
+/// Interrupt every thread asleep until a wall-clock time (`SignalState::realwait`): its sleep ends, and it looks at the clock again.
+pub(crate) fn interrupt_sleepers(h: &mut Held<'_>) {
+    for &at in h.threads().tids.values() {
+        // SAFETY: a thread on the map is alive under the lock.
+        let t = unsafe { state(at) };
+        if t.realwait.load(Ordering::SeqCst) != 0 {
+            t.poke.swap(1, Ordering::SeqCst);
+            let handle = t.handle.load(Ordering::SeqCst);
+            if handle != 0 {
+                sys::thread_interrupt(handle);
+            }
+        }
+    }
+}
+
 /// The state of the thread with kernel id `tid`.
 pub(crate) fn by_tid<'a>(h: &mut Held<'_>, tid: u64) -> Option<&'a SignalState> {
     // SAFETY: a thread on the map is alive under the lock.

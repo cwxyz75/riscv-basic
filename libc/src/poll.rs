@@ -23,7 +23,7 @@
 //! `__os_epoll_looked` counts them, `ctest pollmany`).
 //!
 //! **Signals.** A set's port also binds, edge-triggered, what there is to hear beside its descriptors (the process server's connection when
-//! there is no signal thread; with no server, the children) and a bell for `alarm` set by another thread: a thread asleep on its set is
+//! there is no signal thread; with no server, the children) and a bell for a child started by another thread: a thread asleep on its set is
 //! woken, records what happened and runs the handler.
 //!
 //! **Locks.** `Set::state`, one per set: the registrations and bindings; held over binds and looks, never over a wait, a handler or a
@@ -558,12 +558,7 @@ impl Set {
             }
             // SAFETY: no handler ran, so no fork gave the set up.
             let this = unsafe { &*this };
-            let alarm = crate::sig::alarm_deadline();
-            let until = if alarm != 0 {
-                deadline.min(alarm)
-            } else {
-                deadline
-            };
+            let until = deadline;
             let mut packets = [rt::PortPacket::default(); 8];
             let r = sys::port_wait_many_c(crate::sig::poke(), this.port(), &mut packets, until);
             match r.status() {
@@ -641,10 +636,10 @@ impl Set {
         };
         let mut st = self.state.lock();
         if !st.channel && channel != 0 {
-            edge(channel, sg::READABLE, KEY_CHANNEL)?;
+            edge(channel, crate::reactor::HEARS, KEY_CHANNEL)?;
             st.channel = true;
         }
-        // (with one thread, nobody sets an alarm while it sleeps)
+        // (with one thread, nobody starts a child while it sleeps)
         if !st.bell && !crate::thread::single_threaded() {
             let bell = crate::reactor::bell().ok_or(ENOMEM)?;
             edge(bell, crate::reactor::BELL, KEY_BELL)?;
@@ -910,12 +905,7 @@ impl Set {
             // SAFETY: no handler ran, so no fork gave the set up.
             let this = unsafe { &*this };
             interest(this)?;
-            let alarm = crate::sig::alarm_deadline();
-            let until = if alarm != 0 {
-                deadline.min(alarm)
-            } else {
-                deadline
-            };
+            let until = deadline;
             let (found, again) = this.collect(until, max)?;
             if !found.is_empty()
                 || (!again
@@ -1690,12 +1680,15 @@ unsafe fn with_mask(sigmask: *const u64, wait: impl FnOnce() -> c_int) -> c_int 
         return wait();
     }
     // SAFETY: the caller's set.
-    let old = crate::sig::swap_blocked(unsafe { *sigmask });
+    let held = match crate::sig::mask_for_wait(unsafe { *sigmask }) {
+        Ok(h) => h,
+        Err(e) => return fail(e),
+    };
     let mut r = wait();
     if r == 0 && crate::sig::deliver().ran {
         r = fail(EINTR);
     }
-    crate::sig::restore_blocked(old);
+    crate::sig::mask_after_wait(held);
     r
 }
 

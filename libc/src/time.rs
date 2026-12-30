@@ -1,5 +1,4 @@
-//! `<time.h>` over `cfmt::time` (UTC only: there is no time zone database and no RTC yet, so
-//! wall-clock time is the time since boot).
+//! `<time.h>` over `cfmt::time` (UTC only: there is no time zone database). The wall clock is `wallclock`'s page.
 
 use core::ffi::{c_char, c_int, c_long};
 
@@ -53,7 +52,7 @@ fn from_c(t: &Tm) -> cfmt::time::Tm {
 
 #[no_mangle]
 pub extern "C" fn time(out: *mut TimeT) -> TimeT {
-    let t = (rt::sys::clock_get() / 1000) as TimeT; // seconds since boot
+    let t = (crate::wallclock::real_ns() / 1_000_000_000) as TimeT;
     if !out.is_null() {
         // SAFETY: the caller's time_t.
         unsafe { *out = t };
@@ -64,7 +63,9 @@ pub extern "C" fn time(out: *mut TimeT) -> TimeT {
 #[no_mangle]
 pub extern "C" fn clock() -> c_long {
     // the process's CPU time (AB6), in CLOCKS_PER_SEC = 1,000,000 units
-    (rt::sys::process_cpu_ns(rt::sys::process_self().a1 as u64).a1 as u64 / 1000) as c_long
+    // (the handle is the cached one: `process_self` makes a new handle each call)
+    let me = crate::compat::my_process().unwrap_or(0);
+    (rt::sys::process_cpu_ns(me).a1 as u64 / 1000) as c_long
 }
 
 #[no_mangle]

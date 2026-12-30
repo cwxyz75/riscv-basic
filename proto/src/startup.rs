@@ -170,6 +170,10 @@ pub enum Role {
     Process = 65,
     /// A connection to the process server that is no process's: the launcher binds programs on it, `procd` reads through it.
     ServicePid = 66,
+    /// SGN5: a read-only view of `clockd`'s clock page (`clockmodel::page`); `clockd`'s own, writable.
+    Clock = 67,
+    /// SGN5: the event `clockd` signals at each step of the clock (`proto::clock::STEP_SIGNAL`).
+    ClockStep = 68,
 }
 
 /// The queues a driver's startup message can name an interrupt for: MSI-X's 2048 table entries less the configuration entry (hardware,
@@ -251,6 +255,8 @@ impl Role {
             Role::Descriptors => 64,
             Role::Process => 65,
             Role::ServicePid => 66,
+            Role::Clock => 67,
+            Role::ClockStep => 68,
             Role::DeviceIrqQueue(n) => DEVICE_IRQ_QUEUE_BASE + u32::from(n),
         }
     }
@@ -314,6 +320,8 @@ impl Role {
             64 => Role::Descriptors,
             65 => Role::Process,
             66 => Role::ServicePid,
+            67 => Role::Clock,
+            68 => Role::ClockStep,
             _ => return None,
         })
     }

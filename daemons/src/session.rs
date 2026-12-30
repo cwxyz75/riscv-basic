@@ -180,7 +180,7 @@ fn optional<T>(r: Result<T, StartError>) -> Result<Option<T>, StartError> {
 const WITHOUT: StartError = StartError::Ended;
 
 /// The most handles a start holds at once.
-const HELD: usize = 40;
+const HELD: usize = 48;
 
 /// What a start has made and not yet handed on. Its drop closes every handle still here and, unless the start succeeded, first ends the session's job
 /// (and with it every process started in it): a start that is refused leaves nothing behind.
@@ -586,6 +586,26 @@ pub fn start_stack(
     b.close(apps);
     let apps_for_launcher = b.hold(made(apps_for_launcher, 39)?);
     let binder = b.hold(rt::pid::binder(powers.pidd).map_err(pid_refused)?);
+    // the clock page and its step event (SGN5): made here, since the launcher starts before `clockd`. `clockd` is given them to write and signal,
+    // the launcher a read-only view and the event's WAIT, which it passes on to every program.
+    let clock_page = b.hold(made(sys::vmo_create(1), 39)?);
+    let clock_step = b.hold(made(sys::event_create(), 39)?);
+    let page_view = dup(
+        b,
+        clock_page,
+        Rights::READ.0
+            | rt::abi::rights::VmoRights::MAP.bits()
+            | Rights::DUPLICATE.0
+            | Rights::TRANSFER.0
+            | Rights::INSPECT.0,
+        39,
+    )?;
+    let step_view = dup(
+        b,
+        clock_step,
+        Rights::WAIT.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0 | Rights::INSPECT.0,
+        39,
+    )?;
     let launcher = services.start(
         b,
         b"launcher",
@@ -593,8 +613,16 @@ pub fn start_stack(
             (Role::ServiceLaunch, 0),
             (Role::Job, 1),
             (Role::ServicePid, 2),
+            (Role::Clock, 3),
+            (Role::ClockStep, 4),
         ],
-        &[launch_theirs, apps_for_launcher, binder],
+        &[
+            launch_theirs,
+            apps_for_launcher,
+            binder,
+            page_view,
+            step_view,
+        ],
         &[],
     )?;
     // the filesystem: init clones one connection for the shell and lets go of the root
@@ -851,8 +879,13 @@ pub fn start_stack(
         keep(services.start(
             b,
             b"clockd",
-            &[(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
-            &[cd_mine, clock_pub.ch],
+            &[
+                (Role::ServiceDevmgr, 0),
+                (Role::ServiceRegistry, 1),
+                (Role::Clock, 2),
+                (Role::ClockStep, 3),
+            ],
+            &[cd_mine, clock_pub.ch, clock_page, clock_step],
             &[],
         )?);
         // the AF_UNIX record service (D31): a socket description that several processes hold has its state here
@@ -1156,7 +1189,12 @@ pub fn supervise(
             }
         }
         // (the orphans of the session's programs are this process's to reap, as the process server says they end: SGN7)
-        let r = sys::port_bind(port, powers.pidd, signals::READABLE, KEY_ORPHANS);
+        let r = sys::port_bind(
+            port,
+            powers.pidd,
+            signals::READABLE | proto::pid::ASK,
+            KEY_ORPHANS,
+        );
         if r.status != 0 {
             unwatched = r.status;
         }
@@ -1171,12 +1209,13 @@ pub fn supervise(
             }
             continue;
         }
+        let asked = rt::pid::Asked::new();
         let r = loop {
             let r = sys::port_wait(port, u64::MAX);
             if r.status != 0 || r.a1 as u64 != KEY_ORPHANS {
                 break r;
             }
-            reap_orphans(powers.pidd);
+            reap_orphans(powers.pidd, &asked);
         };
         sys::handle_close(port);
         if r.status != 0 {
@@ -1589,15 +1628,17 @@ const KEY_ORPHANS: u64 = 10;
 
 /// What the process server has said: each child of this process's that has ended and waits to be reaped is (the programs that outlived
 /// the one that started them).
-fn reap_orphans(pidd: u64) {
-    while let Some(p) = rt::pid::pushed(pidd) {
+fn reap_orphans(pidd: u64, asked: &rt::pid::Asked) {
+    // (an ask refused for room is made again at the next word of the server's)
+    let _ = rt::pid::take(pidd, asked, &mut |p| {
         if let rt::pid::Push::Exited {
             child,
             released: false,
+            koid,
             ..
         } = p
         {
-            rt::pid::reap(pidd, child);
+            rt::pid::reap(pidd, child, koid);
         }
-    }
+    });
 }

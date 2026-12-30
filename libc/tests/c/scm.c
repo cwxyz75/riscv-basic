@@ -631,7 +631,14 @@ static void credentials(void) {
     }
     int s = accept(l, NULL, NULL), st = -1;
     CHECKQ(s >= 0 && peer_is(s, child), "an accepted socket's peer is the process that connected");
-    CHECKQ(write(go[1], "g", 1) == 1 && waitpid(child, &st, 0) == child && st == 0, "the connecting socket's peer is the process that accepted");
+    /* the other way round: the connector's peer is whoever listened, before the accept and after the listener is closed, whoever accepts */
+    int c = socket(AF_UNIX, SOCK_STREAM, 0), st2 = -1;
+    CHECKQ(c >= 0 && connect(c, (struct sockaddr *)&a, al) == 0 && peer_is(c, parent), "a connector's peer is the listener from connect on");
+    pid_t acceptor = fork();
+    if (acceptor == 0) _exit(accept(l, NULL, NULL) >= 0 ? 0 : 1);
+    CHECKQ(waitpid(acceptor, &st2, 0) == acceptor && st2 == 0 && peer_is(c, parent), "and still is when another process has accepted");
+    close(c);
+    CHECKQ(write(go[1], "g", 1) == 1 && waitpid(child, &st, 0) == child && st == 0, "the connecting socket's peer is the process that listened");
     close(s);
     close(l);
     close(go[0]);

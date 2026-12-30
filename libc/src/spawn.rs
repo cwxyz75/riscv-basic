@@ -308,7 +308,7 @@ impl Children {
             sys::handle_close(c.h);
             c.h = 0;
         }
-        let pid = c.pid;
+        let (pid, koid) = (c.pid, c.koid);
         let status = wait_status(code);
         let (why, status) = if status & 0x7f == 0 {
             (CLD_EXITED, status >> 8)
@@ -327,7 +327,7 @@ impl Children {
             self.push(On::Gone, serial);
             self.let_go += 1;
             if !released {
-                forget_pid(pid);
+                forget_pid(pid, koid);
             }
         }
     }
@@ -387,9 +387,9 @@ impl Children {
                 if let Some(c) = self.all.get(&serial) {
                     let found = Look::Found(c.pid, wait_status(c.done.unwrap_or(0)));
                     if take {
-                        let pid = c.pid;
+                        let (pid, koid) = (c.pid, c.koid);
                         self.remove(serial);
-                        forget_pid(pid);
+                        forget_pid(pid, koid);
                     }
                     return found;
                 }
@@ -438,21 +438,30 @@ impl Children {
                     takes: !w.ask.nowait,
                 },
             },
-            |w| {
-                // SAFETY: an entry is on the list only while its thread lives, and this is under the list's lock.
-                let Some(t) = (unsafe { w.thread.as_ref() }) else {
-                    return;
-                };
-                t.child_word.fetch_add(1, Ordering::SeqCst);
-                sys::futex_wake(t.child_word.as_ptr(), u32::MAX);
-                if w.interrupted {
-                    t.poke.swap(1, Ordering::SeqCst);
-                    crate::sigsend::kick(t, false);
-                }
-            },
+            |w| rouse(&w),
         );
         self.waiters = waiters;
     }
+}
+
+/// Wake the thread of a waiter. Under the list's lock.
+fn rouse(w: &Waiter) {
+    // SAFETY: an entry is on the list only while its thread lives, and this is under the list's lock.
+    let Some(t) = (unsafe { w.thread.as_ref() }) else {
+        return;
+    };
+    t.child_word.fetch_add(1, Ordering::SeqCst);
+    sys::futex_wake(t.child_word.as_ptr(), u32::MAX);
+    if w.interrupted {
+        t.poke.swap(1, Ordering::SeqCst);
+        crate::sigsend::kick(t, false);
+    }
+}
+
+/// What the server holds for this process could not be asked for: every wait for a child looks again, and answers `ENOMEM` if it has
+/// nothing.
+pub(crate) fn refused() {
+    CHILDREN.lock().waiters.iter().for_each(rouse);
 }
 
 /// Guards the table of children. One per process; taken where a child is started, heard of, signalled or waited for. A signal check
@@ -493,14 +502,14 @@ pub fn has_children() -> bool {
 }
 
 /// The server says child `pid` has ended. One this process does not know is an orphan it has adopted: nothing waits for it here.
-pub fn child_exited(pid: u32, code: i32, released: bool) {
+pub fn child_exited(pid: u32, code: i32, released: bool, koid: u64) {
     let mut g = CHILDREN.lock();
     match g.living(pid as c_int) {
         Some(serial) => {
             g.over(serial, code, released);
             g.wake();
         }
-        None if !released => forget_pid(pid as c_int),
+        None if !released => forget_pid(pid as c_int, koid),
         None => {}
     }
 }
@@ -603,13 +612,14 @@ pub fn scan_if_caught() {
 /// No process server: bind every child that runs on `port`, for what it has next to say. False: there is no room.
 pub(crate) fn bind_children(port: u64, key: u64) -> bool {
     let mut ok = true;
-    for c in CHILDREN.lock().all.values().filter(|c| c.h != 0) {
+    // (a port takes one binding a key: each child has its own, from `key` up)
+    for (n, c) in (0u64..).zip(CHILDREN.lock().all.values().filter(|c| c.h != 0)) {
         let other = if matches!(c.stop, Stop::Stopped { .. }) {
             signals::RESUMED
         } else {
             signals::STOPPED
         };
-        ok &= sys::port_bind(port, c.h, signals::TERMINATED | other, key).status == 0;
+        ok &= sys::port_bind(port, c.h, signals::TERMINATED | other, key + n).status == 0;
     }
     ok
 }
@@ -689,30 +699,46 @@ pub fn forget_child(serial: u64) {
     CHILDREN.lock().remove(serial);
 }
 
-/// The children waited for that the server could not be told of (it refused the write and the call), to be told with the next.
-static UNREAPED: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
+/// The children waited for that the server could not be told of (it refused the write and the call), to be told with the next: each a
+/// PID and the koid of its process ([`unreaped`]), so that a later telling cannot free another process given the number since.
+static UNREAPED: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+const PID_BITS: u32 = proto::pid::PID_LIMIT.trailing_zeros();
+
+/// A PID and a koid in one word. (A koid that does not fit, after 2^42 objects, is left out: the PID alone then names it.)
+fn unreaped(pid: u32, koid: u64) -> u64 {
+    let koid = if koid >> (64 - PID_BITS) == 0 {
+        koid
+    } else {
+        0
+    };
+    koid << PID_BITS | u64::from(pid)
+}
 
 /// A child has been waited for (or will not be): the process server lets go of its entry.
-fn forget_pid(pid: c_int) {
+fn forget_pid(pid: c_int, koid: u64) {
     let pidd = crate::pids::conn();
     if pidd == 0 {
         return;
     }
+    let tell = |word: u64| {
+        let pid = (word as u32) & (proto::pid::PID_LIMIT - 1);
+        if !rt::pid::reap(pidd, pid, word >> PID_BITS) {
+            keep_unreaped(word);
+        }
+    };
     for slot in &UNREAPED {
-        let p = slot.swap(0, Ordering::SeqCst);
-        if p != 0 && !rt::pid::reap(pidd, p) {
-            keep_unreaped(p);
+        let word = slot.swap(0, Ordering::SeqCst);
+        if word != 0 {
+            tell(word);
         }
     }
-    if !rt::pid::reap(pidd, pid as u32) {
-        keep_unreaped(pid as u32);
-    }
+    tell(unreaped(pid as u32, koid));
 }
 
 /// (With all 16 taken the server is refusing everything: the entry stays until this process ends.)
-fn keep_unreaped(pid: u32) {
+fn keep_unreaped(word: u64) {
     let _ = UNREAPED.iter().any(|s| {
-        s.compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst)
+        s.compare_exchange(0, word, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     });
 }
@@ -1039,7 +1065,8 @@ fn start(
     let gone = move || {
         if reserved != 0 {
             expect_not(reserved as c_int);
-            rt::pid::reap(pidd, reserved);
+            // (just reserved, by this thread: the number is still its own)
+            rt::pid::reap(pidd, reserved, 0);
         }
     };
     let e: Vec<&[u8]> = env2.iter().map(|v| v.as_slice()).collect();
@@ -1375,7 +1402,19 @@ unsafe fn exec_start(
     };
     // the program is named by the file; `argv[0]` is what the program sees (an applet name, usually). Every descriptor not marked close-on-exec crosses (a
     // standard stream marked close-on-exec is not passed: the program sees it closed), and so does the working directory.
-    start(&name, &args, &env, Spawned::of_table()?.passing()?)
+    let mut passing = Spawned::of_table()?.passing()?;
+    // (`alarm` runs on in the program; a `vfork` child has none of its own)
+    let alarm = if in_vfork_child() {
+        None
+    } else {
+        crate::ptimer::alarm_take()
+    };
+    passing.alarm = alarm;
+    let started = start(&name, &args, &env, passing);
+    if let (Err(_), Some((deadline, period))) = (&started, alarm) {
+        crate::ptimer::alarm_inherit(deadline, period);
+    }
+    started
 }
 
 unsafe fn exec_with(
@@ -1397,11 +1436,13 @@ unsafe fn exec_with(
             // sent to this process meanwhile is the program's, so it is passed on. The program has started, so what this process
             // held is let go of: the program has its own (a pipe's reader must see the end when the program closes it). Not before:
             // a start that failed changes nothing, and not in a `vfork` child, which is its parent.
+            // (this process's timers are over: `alarm`'s time is the program's now)
+            crate::ptimer::release_for_exec();
             let pidd = crate::pids::conn();
             // (what the server holds for this process goes with the signals to come; what is already recorded here is passed on)
             if pidd != 0 && rt::pid::forward(pidd, pid as u32).is_ok() {
                 crate::reactor::drain();
-                while let Some((sig, _)) = crate::sig::take_pending(!(1 << (SIGCHLD - 1))) {
+                while let Some((sig, _, _)) = crate::sig::take_pending(!(1 << (SIGCHLD - 1))) {
                     let _ = rt::pid::kill(pidd, pid as c_int, sig as u32);
                 }
             }
@@ -1716,6 +1757,8 @@ fn wait_for(ask: Ask) -> Result<Option<(c_int, c_int)>, c_int> {
         match look() {
             Look::Found(p, st) => return Ok(Some((p, st))),
             Look::None => return Err(10), // ECHILD
+            // (what the server holds of the children cannot be had: the call says so)
+            Look::Wait if crate::reactor::refused() => return Err(12),
             Look::Wait if ask.options & WNOHANG != 0 => return Ok(None),
             Look::Wait => {}
         }
@@ -1743,6 +1786,10 @@ fn sleep_for_a_child(ask: Ask) -> Result<crate::sig::Wait, c_int> {
         let mut g = CHILDREN.lock();
         // (looked at again with the lock, so that nothing recorded since the look is slept through)
         if !matches!(g.look(ask, false), Look::Wait) {
+            return Ok(crate::sig::Wait::Ready(0));
+        }
+        // (an ask refused since the caller looked rouses only the listed, under this lock: asked again instead)
+        if crate::reactor::refused() {
             return Ok(crate::sig::Wait::Ready(0));
         }
         if g.waiters.try_reserve(1).is_err() {
