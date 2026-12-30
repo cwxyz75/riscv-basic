@@ -1550,7 +1550,10 @@ fn fault_alloc_stat(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
             return Some(0);
         }
         448 => {
-            let own = crate::thread::own_sec_take()?;
+            // (the call is on that section itself, a hart with none to spare: no count, and not a zero)
+            let Some(own) = crate::thread::own_sec_take() else {
+                return Some(u64::MAX);
+            };
             let short = own.gone_short();
             crate::thread::own_sec_put(own);
             return Some(u64::from(short));
