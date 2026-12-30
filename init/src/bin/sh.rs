@@ -2122,27 +2122,33 @@ impl Os {
         self.service_pumps();
         for n in self.pumps_out.keys().copied().collect::<Vec<_>>() {
             if let Some(mut p) = self.pumps_out.remove(&n) {
-                self.store_pump(&mut p);
-                self.pumps_out.insert(n, p);
+                if self.store_pump(&mut p) {
+                    self.pumps_out.insert(n, p);
+                } else {
+                    // (said once: what writes on finds nobody reading)
+                    sys::handle_close(p.rd);
+                }
             }
         }
     }
 
-    /// Put what a pump holds into its file; a failure is said, and until a part is in, the whole is kept for the next try.
-    fn store_pump(&mut self, p: &mut PumpOut) {
+    /// Put what a pump holds into its file. `false`: it could not be, which has been said; nothing is tried again (part of it may
+    /// be in).
+    fn store_pump(&mut self, p: &mut PumpOut) -> bool {
         // (nothing to add: a file removed since is not made again)
         if p.stored && p.buf.is_empty() {
-            return;
+            return true;
         }
         core::mem::swap(&mut self.cwd_path, &mut p.dir);
-        match self.store(&p.path, &p.buf, p.append) {
-            Ok(()) => {
-                (p.stored, p.append) = (true, true);
-                p.buf.clear();
-            }
-            Err(e) => self.say(format!("sh: {}: {}\r\n", p.path, e.message()).as_bytes()),
-        }
+        let done = self.store(&p.path, &p.buf, p.append);
         core::mem::swap(&mut self.cwd_path, &mut p.dir);
+        if let Err(e) = &done {
+            self.say(format!("sh: {}: {}\r\n", p.path, e.message()).as_bytes());
+        } else {
+            (p.stored, p.append) = (true, true);
+            p.buf.clear();
+        }
+        done.is_ok()
     }
 
     /// Feed the program that reads a file; the pump ends with the data (or the reader).
