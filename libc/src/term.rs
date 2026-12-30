@@ -1,7 +1,7 @@
 //! The terminal for programs (T124): `tcgetattr`, `tcsetattr`, `ioctl(TIOCGWINSZ)`, `tcflush`. A program does not hold the console
 //! server's control channel: it asks the shell that started it (`proto::spawn::OP_TERM`), which answers a program of the foreground
-//! job and puts the mode back when the job ends. The three flags the console server has (`ICANON`, `ECHO`, `ISIG`) are the whole
-//! of what `c_lflag` can say; the rest of `struct termios` is the usual raw-terminal answer. `VMIN` and `VTIME` are kept here and
+//! job and puts the mode back when the job ends. The three flags the console server has (`ICANON`, `ECHO`, `ISIG`) and `TOSTOP`,
+//! which the process server keeps (SGN11, `jobctl.rs`), are the whole of what `c_lflag` can say; the rest of `struct termios` is the usual raw-terminal answer. `VMIN` and `VTIME` are kept here and
 //! used by `read` on the terminal when `ICANON` is off.
 //!
 //! The foreground process group (`tcgetpgrp`, `tcsetpgrp`, `TIOCGPGRP`, `TIOCSPGRP`; SGN10) is the process server's, for the
@@ -16,6 +16,8 @@ use proto::spawn::{TERM_GET_MODE, TERM_GET_SIZE, TERM_SET_MODE};
 const ISIG: u32 = 0o1;
 const ICANON: u32 = 0o2;
 const ECHO: u32 = 0o10;
+/// Kept by the process server, in the terminal's page (SGN11).
+const TOSTOP: u32 = 0o400;
 const VTIME: usize = 5;
 const VMIN: usize = 6;
 
@@ -66,6 +68,13 @@ pub unsafe extern "C" fn tcgetattr(fd: c_int, t: *mut Termios) -> c_int {
             return -1;
         }
     };
+    let tostop = match crate::jobctl::tostop() {
+        Ok(on) => on,
+        Err(e) => {
+            errno::set(e);
+            return -1;
+        }
+    };
     let mut cc = [0u8; 32];
     cc[0] = 3; // VINTR ^C
     cc[1] = 0x1c; // VQUIT
@@ -83,6 +92,7 @@ pub unsafe extern "C" fn tcgetattr(fd: c_int, t: *mut Termios) -> c_int {
         c_cflag: 0o60 | 0o200,   // CS8 | CREAD
         c_lflag: (if m & mode::ISIG != 0 { ISIG } else { 0 })
             | (if m & mode::ICANON != 0 { ICANON } else { 0 })
+            | (if tostop { TOSTOP } else { 0 })
             | (if m & mode::ECHO != 0 { ECHO } else { 0 }),
         c_line: 0,
         c_cc: cc,
@@ -103,6 +113,10 @@ pub unsafe extern "C" fn tcsetattr(fd: c_int, _actions: c_int, t: *const Termios
         | (if l & ICANON != 0 { mode::ICANON } else { 0 })
         | (if l & ECHO != 0 { mode::ECHO } else { 0 });
     if let Err(e) = crate::spawn::term_via_shell(TERM_SET_MODE, u32::from(m)) {
+        errno::set(e);
+        return -1;
+    }
+    if let Err(e) = crate::jobctl::set_tostop(l & TOSTOP != 0) {
         errno::set(e);
         return -1;
     }
