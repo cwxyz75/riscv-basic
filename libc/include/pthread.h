@@ -8,14 +8,15 @@ typedef struct { unsigned long stacksize; int detached; } pthread_attr_t;
 /* `state`: a plain mutex's 0/1/2 word is its low 32 bits; a priority-inheritance mutex's is the 64-bit PI lock word (owner tid in bits 0-61, owner-died bit 62, waiters bit 63) */
 typedef struct { unsigned long state; unsigned kind, count; unsigned long owner; } pthread_mutex_t;
 typedef struct { unsigned kind; } pthread_mutexattr_t;
-/* seq, state (bit 0 process-shared, bit 1 a broadcast may requeue onto the mutex, the waiters counted from bit 8), the mutex's lock word */
+/* seq, state (bit 0 process-shared, bit 1 a broadcast may requeue onto the mutex, bit 2 a destroy waits, bit 3 timed waits are on CLOCK_MONOTONIC, the waiters counted from
+ * bit 8), the mutex's lock word */
 typedef struct { unsigned seq, state; unsigned long mutex; } pthread_cond_t;
 typedef int pthread_condattr_t;
 typedef struct { unsigned in_use, lock, arrived, count, gen, flags; unsigned long reserved; } pthread_barrier_t;
 typedef struct { unsigned pshared; } pthread_barrierattr_t;
 /* the state (low 32 bits: bit 31 a writer holds, bit 30 a writer waits, the rest readers) and the sleepers counted (readers from bit 32, writers from
- * bit 48) in one word, flags (bit 0 process-shared, bits 1-2 the kind) */
-typedef struct { unsigned long word; unsigned flags, reserved; } pthread_rwlock_t;
+ * bit 48) in one word, flags (bit 0 process-shared, bits 1-2 the kind), the thread id of the writer */
+typedef struct { unsigned long word; unsigned flags, writer; } pthread_rwlock_t;
 typedef struct { unsigned pshared; } pthread_rwlockattr_t;
 typedef unsigned pthread_once_t;
 typedef unsigned pthread_key_t;

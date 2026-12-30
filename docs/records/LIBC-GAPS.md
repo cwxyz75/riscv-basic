@@ -173,7 +173,7 @@ Built: `EPOLLET`, with or without `EPOLLONESHOT`, for every descriptor epoll tak
 Built, for the cases the group had left out: `setpwent`, `getpwent`, `endpwent` (the database is the session's one user), `sysconf` of `_SC_MAPPED_FILES`,
 `_SC_THREAD_STACK_MIN`, `_SC_THREAD_PROCESS_SHARED` and `_SC_CLOCK_SELECTION`, `PTHREAD_STACK_MIN`, `pthread_condattr_setclock` and `getclock` (`CLOCK_MONOTONIC`
 is honoured by `pthread_cond_timedwait`), EINVAL for a `pthread_cond_timedwait` time of bad nanoseconds, and EDEADLK for a lock call by the thread that holds a
-read-write lock's write side. 32 cases more run; `pts.pshared.skipped` says why the other 12 do not.
+read-write lock's write side (and EINVAL for a timed lock's bad nanoseconds). 32 cases more run; `pts.pshared.skipped` says why the other 12 do not.
 
 Found and not changed. A program of the system's own (`/bin/ls`, not BusyBox's applet) that a C program `exec`s with its standard output redirected to a file or
 `/dev/null` ends 1: only a C library program takes a descriptor. `pthread_setschedparam` and `sched_get_priority_min` are not built (SCHED-SMP-SPEC 5.9 maps the

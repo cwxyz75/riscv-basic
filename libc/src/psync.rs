@@ -243,8 +243,9 @@ fn unlock(w: &AtomicU32, flags: u64) {
 pub struct RwLock {
     word: AtomicU64,
     flags: u32,
-    /// The kernel's id of the thread that holds the write lock (0: none has it), so that the holder's next lock call is `EDEADLK`, as glibc's. Only
-    /// that thread writes its own id here, after it has the lock and before it lets go, so a thread that reads its own id holds the lock.
+    /// The kernel's id of the thread that has the write lock (0: none has it), so that the holder's next lock call is `EDEADLK`, as glibc's. A thread
+    /// writes its own id here after it has the lock, and the unlock that releases a write lock clears it first (whoever calls it), so a thread that
+    /// reads its own id holds the lock. The low 32 bits of the id: ids are never used again, and two alike are 2^32 threads apart.
     writer: AtomicU32,
 }
 
@@ -351,6 +352,10 @@ unsafe fn wr_lock(l: *mut RwLock, wait: Wait) -> c_int {
     rc
 }
 
+unsafe fn valid_nanoseconds(abs: *const Timespec) -> bool {
+    (0..1_000_000_000).contains(&(*abs).tv_nsec)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn pthread_rwlock_rdlock(l: *mut RwLock) -> c_int {
     rd_lock(l, Wait::Forever)
@@ -361,6 +366,9 @@ pub unsafe extern "C" fn pthread_rwlock_tryrdlock(l: *mut RwLock) -> c_int {
 }
 #[no_mangle]
 pub unsafe extern "C" fn pthread_rwlock_timedrdlock(l: *mut RwLock, abs: *const Timespec) -> c_int {
+    if !valid_nanoseconds(abs) {
+        return EINVAL; // (as glibc: before anything else)
+    }
     rd_lock(l, Wait::Until(deadline_of_ptr(abs)))
 }
 #[no_mangle]
@@ -373,6 +381,9 @@ pub unsafe extern "C" fn pthread_rwlock_trywrlock(l: *mut RwLock) -> c_int {
 }
 #[no_mangle]
 pub unsafe extern "C" fn pthread_rwlock_timedwrlock(l: *mut RwLock, abs: *const Timespec) -> c_int {
+    if !valid_nanoseconds(abs) {
+        return EINVAL;
+    }
     wr_lock(l, Wait::Until(deadline_of_ptr(abs)))
 }
 
@@ -380,8 +391,9 @@ pub unsafe extern "C" fn pthread_rwlock_timedwrlock(l: *mut RwLock, abs: *const 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_rwlock_unlock(l: *mut RwLock) -> c_int {
     let flags = (*l).flags;
-    // (before the release, so that the next writer's id is stored after this)
-    if holds_write(l) {
+    // (before the release, so that the next writer's id is stored after this; by the word and not the caller, so that an unlock by a thread that
+    // does not hold it, which POSIX leaves undefined, leaves no holder's id on a free lock)
+    if (*l).word.load(Ordering::Relaxed) as u32 & usync::RW_WRITER != 0 {
         (*l).writer.store(0, Ordering::Relaxed);
     }
     if usync::rw_unlock(

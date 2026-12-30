@@ -97,9 +97,8 @@ static int verdict_only(const char *name) {
     static const char *const names[] = {
         "sem_unlink/2-2",             "sem_init/7-1",               "pthread_rwlock_destroy/3-1", "pthread_cond_broadcast/4-2",
         "pthread_cond_signal/4-2",    "pthread_cond_timedwait/4-3", "pthread_cond_wait/4-1",      "pthread_cond_broadcast/2-3",
-        "pthread_cond_destroy/2-1",   "pthread_cond_signal/1-2",    "pthread_cond_timedwait/2-4", "pthread_cond_timedwait/2-5",
-        "pthread_cond_timedwait/2-6", "pthread_cond_timedwait/2-7", "pthread_cond_timedwait/4-2", "pthread_cond_wait/2-2",
-        "pthread_cond_wait/2-3",
+        "pthread_cond_destroy/2-1",   "pthread_cond_signal/1-2",    "pthread_cond_timedwait/2-4",
+        "pthread_cond_timedwait/2-7", "pthread_cond_wait/2-2",
     };
     for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++)
         if (strcmp(name, names[i]) == 0) return 1;
