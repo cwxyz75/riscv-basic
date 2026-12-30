@@ -3778,7 +3778,9 @@ impl Host for Os {
         // (those placed after another key was typed: the group's signal had come and gone, and the job would never be all stopped, or
         // part of it would outlive the key. One placed just before the key was heard may get it twice, as with Ctrl-C)
         for (from, (_, sig)) in keys.into_iter().zip(GROUP_KEYS) {
-            if let Some(from) = from {
+            // (no stop once the terminal is gone: the job has just been continued to end of its hang-up, and nobody would continue one
+            // stopped now)
+            if let Some(from) = from.filter(|_| sig != 20 || !self.hung) {
                 for &p in self.fg_members.iter().skip(from) {
                     rt::pid::kill(self.pidd, p as i32, sig).ok();
                 }

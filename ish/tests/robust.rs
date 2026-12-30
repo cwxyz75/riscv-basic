@@ -183,3 +183,19 @@ fn a_hostile_data_expression_is_bounded() {
     assert_ne!(st, 0, "an enormous range must be refused");
     assert_eq!(sh.run_script("print (len (range 100000))"), 0);
 }
+
+/// The host sends on what was typed while a job was being started once it is told the job is all there (OD491): it is told for
+/// every pipeline of programs, one whose output the shell's own stages read included.
+#[test]
+fn every_pipeline_of_programs_is_told_of_as_started() {
+    for (script, programs) in [
+        ("seq 3 | upper-stdin\n", 2),
+        ("seq 3 | upper-stdin | each @ l do print $l end\n", 2),
+        ("seq 3 | take 1\n", 1),
+    ] {
+        let mut sh = Shell::new(FakeHost::new());
+        sh.run_script(script);
+        let told: Vec<usize> = sh.host.jobs_started.iter().map(Vec::len).collect();
+        assert_eq!(told, [programs], "{script}");
+    }
+}

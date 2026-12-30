@@ -561,6 +561,13 @@ impl<H: Host> Shell<H> {
                 return Err(e);
             }
         };
+        // (as a pipeline of programs alone: the job is all there, and a key typed while it was being started reaches all of it)
+        if let Err(e) = self.begin_job(&pids) {
+            self.host.close(rd);
+            let rs: Vec<Stream> = drains.iter().map(|(s, _)| *s).collect();
+            self.close_all(&rs);
+            return Err(e);
+        }
         let src = LineSrc::Stream {
             s: rd,
             buf: Vec::new(),

@@ -64,6 +64,8 @@ pub struct FakeHost {
     pub interrupt_in_wait: bool,
     /// Every program started, in order, with its arguments.
     pub log: Vec<Vec<String>>,
+    /// The programs of each pipeline that was made the foreground job ([`Host::started`]).
+    pub jobs_started: Vec<Vec<u32>>,
     confined: Vec<Vec<(String, String)>>,
     /// What the terminal will give, in order (then it is gone).
     pub term_in: VecDeque<TermIn>,
@@ -112,6 +114,7 @@ impl FakeHost {
             now_ms: 0,
             interrupt_in_wait: false,
             log: Vec::new(),
+            jobs_started: Vec::new(),
             confined: Vec::new(),
             term_in: VecDeque::new(),
             interrupt_after_polls: 0,
@@ -569,6 +572,11 @@ impl Host for FakeHost {
 
     fn unconfine(&mut self) {
         self.confined.pop();
+    }
+
+    fn started(&mut self, pids: &[Pid]) -> bool {
+        self.jobs_started.push(pids.iter().map(|p| p.0).collect());
+        true
     }
 
     fn kill(&mut self, pid: Pid) {
