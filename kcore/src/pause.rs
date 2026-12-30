@@ -319,7 +319,7 @@ pub fn parse_stall_arg(value: &str) -> Option<(u64, u64)> {
 }
 
 /// What a late timer interrupt found (`counter` cycles for the times): enough to say what kept the hart from taking it.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)] // (no `Debug`: its frame is over the budget)
 pub struct LateFacts {
     /// When the interrupt fell due.
     pub due: u64,
@@ -327,9 +327,14 @@ pub struct LateFacts {
     pub pc: u64,
     /// It was taken from user mode.
     pub user: bool,
-    /// The pc the hart's last return from a trap went to, and when.
+    /// When the interrupt was taken.
+    pub taken: u64,
+    /// How long after a halt's end an interrupt that fell due in it may be taken and still be the halt's.
+    pub slack: u64,
+    /// The pc the hart's last return from a trap went to, when it was, and when that trap began (0: a thread's first entry).
     pub resume_pc: u64,
     pub resume_at: u64,
+    pub resume_in: u64,
     /// The last halt of the idle loop (`wfi` or the firmware's suspend): when it began and ended.
     pub halt_in: u64,
     pub halt_out: u64,
@@ -362,12 +367,14 @@ pub const fn sets_sie(insn: u32) -> bool {
     insn & 0x7f == 0x73 && (insn >> 12) & 7 == 6 && insn >> 20 == 0x100 && (insn >> 16) & 1 == 1
 }
 
-/// The rule. A halt comes first (the interrupt that ends it is taken at the instruction that turns interrupts on, after it); then
-/// the return from a trap, whose handler ran with interrupts off with the interrupt already due.
+/// The rule. A halt comes first (the interrupt that ends it is taken at the instruction that turns interrupts on, after it), but
+/// only if it was taken soon after: the idle loop's own work after the halt is the kernel's. Then the return from a trap whose
+/// handler ran with interrupts off while the interrupt fell due. One already due when that trap began was held by what was before
+/// it (another interrupt taken first where interrupts came on), which the instruction before the pc shows.
 pub fn late_kind(f: &LateFacts) -> LateKind {
-    if f.due >= f.halt_in && f.due <= f.halt_out {
+    if f.due >= f.halt_in && f.due <= f.halt_out && f.taken.saturating_sub(f.halt_out) <= f.slack {
         LateKind::Halted
-    } else if f.pc == f.resume_pc && f.due <= f.resume_at {
+    } else if f.pc == f.resume_pc && f.due >= f.resume_in && f.due <= f.resume_at {
         LateKind::TrapExit
     } else if !f.user && sets_sie(f.before) {
         LateKind::SectionEnd
@@ -382,7 +389,7 @@ pub fn late_kind(f: &LateFacts) -> LateKind {
 pub const LATE_RECORDS: usize = 8;
 
 /// One late timer interrupt.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Late {
     /// When it was taken (microseconds, the clock of the harts' other samples).
     pub at_us: u64,
@@ -395,10 +402,12 @@ pub struct Late {
     /// The last trap's `scause` and `a7` (for [`LateKind::TrapExit`]).
     pub cause: u64,
     pub a7: u64,
+    /// The thread the hart switched from after the interrupt fell due, plus one (0: it did not switch).
+    pub from: u64,
 }
 
 #[derive(Default)]
-struct LateSlot([AtomicU64; 8]);
+struct LateSlot([AtomicU64; 9]);
 
 /// One hart's last [`LATE_RECORDS`] late timer interrupts. One writer (the hart, interrupts off); a reader on another hart may see a
 /// record half replaced (a diagnostic, read after the window it describes).
@@ -412,7 +421,7 @@ impl LateRing {
     #[allow(clippy::new_without_default)] // (as `HartRing`)
     pub const fn new() -> LateRing {
         LateRing {
-            slots: [const { LateSlot([const { AtomicU64::new(0) }; 8]) }; LATE_RECORDS],
+            slots: [const { LateSlot([const { AtomicU64::new(0) }; 9]) }; LATE_RECORDS],
             next: AtomicUsize::new(0),
         }
     }
@@ -422,7 +431,7 @@ impl LateRing {
         if let Some(LateSlot(s)) = self.slots.get(i) {
             let flags = l.kind as u64 | u64::from(l.user) << 8;
             let words = [
-                l.late_us, l.pc, l.ra, l.thread, flags, l.cause, l.a7, l.at_us,
+                l.late_us, l.pc, l.ra, l.thread, flags, l.cause, l.a7, l.at_us, l.from,
             ];
             for (slot, v) in s.iter().zip(words) {
                 slot.store(v, Ordering::Release);
@@ -445,7 +454,7 @@ impl LateRing {
     }
 
     fn read(LateSlot(s): &LateSlot) -> Option<Late> {
-        let [late_us, pc, ra, thread, flags, cause, a7, at_us] =
+        let [late_us, pc, ra, thread, flags, cause, a7, at_us, from] =
             core::array::from_fn(|i| s.get(i).map_or(0, |v| v.load(Ordering::Acquire)));
         let kind = match flags & 0xff {
             0 => LateKind::Halted,
@@ -465,6 +474,7 @@ impl LateRing {
             kind,
             cause,
             a7,
+            from,
         })
     }
 }

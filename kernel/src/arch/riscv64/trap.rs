@@ -264,6 +264,11 @@ trap_entry:
     sd   t0, 16(sp)              # the user's sp
     csrw sscratch, zero          # in the kernel now: a trap here is a kernel trap
 3:
+    # (T284, test kernels: when this trap began, kept in its own frame's unused x0 slot, so that nested traps keep their own)
+    .if {record}
+    csrr t0, time
+    sd   t0, 0(sp)
+    .endif
     csrr t0, sepc
     sd   t0, 256(sp)
     csrr t0, scause
@@ -287,6 +292,8 @@ trap_epilogue:                   # a frame at sp (also entered by `enter_user_fr
     sd   t1, {resume_cause}(tp)
     ld   t1, 136(sp)
     sd   t1, {resume_a7}(tp)
+    ld   t1, 0(sp)
+    sd   t1, {resume_in}(tp)
     .endif
     ld   t0, 280(sp)
     csrw sstatus, t0
@@ -366,6 +373,7 @@ trap_epilogue:                   # a frame at sp (also entered by `enter_user_fr
     resume_at = const core::mem::offset_of!(crate::percpu::PerHart, resume_at),
     resume_cause = const core::mem::offset_of!(crate::percpu::PerHart, resume_cause),
     resume_a7 = const core::mem::offset_of!(crate::percpu::PerHart, resume_a7),
+    resume_in = const core::mem::offset_of!(crate::percpu::PerHart, resume_in),
 );
 
 extern "C" {

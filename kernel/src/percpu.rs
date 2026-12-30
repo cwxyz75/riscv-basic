@@ -277,6 +277,10 @@ pub struct PerHart {
     pub resume_at: AtomicU64,
     pub resume_cause: AtomicU64,
     pub resume_a7: AtomicU64,
+    pub resume_in: AtomicU64,
+    /// (T284, test kernels) The hart's last switch: when, and the thread it left.
+    pub switch_at: AtomicU64,
+    pub switch_from: AtomicU64,
     /// (T284, test kernels) The idle loop's last halt: when it began and ended (`time` counter).
     pub halt_in: AtomicU64,
     pub halt_out: AtomicU64,
@@ -609,6 +613,9 @@ impl PerHart {
             resume_at: AtomicU64::new(0),
             resume_cause: AtomicU64::new(0),
             resume_a7: AtomicU64::new(0),
+            resume_in: AtomicU64::new(0),
+            switch_at: AtomicU64::new(0),
+            switch_from: AtomicU64::new(0),
             halt_in: AtomicU64::new(0),
             halt_out: AtomicU64::new(0),
             index: AtomicUsize::new(0),

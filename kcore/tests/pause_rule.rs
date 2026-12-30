@@ -506,6 +506,8 @@ mod late {
         LateFacts {
             due: 1000,
             pc: 0x80,
+            taken: 3000,
+            slack: 100,
             resume_pc: 0x40,
             resume_at: 500,
             halt_in: 100,
@@ -562,10 +564,33 @@ mod late {
             late_kind(&LateFacts {
                 halt_out: 2000,
                 halt_in: 900,
+                taken: 2050,
                 before: CSRSI_SIE,
                 ..f
             }),
             LateKind::Halted
+        );
+        // due in the halt, but taken long after it: the idle loop's own work held it
+        assert_eq!(
+            late_kind(&LateFacts {
+                halt_out: 2000,
+                halt_in: 900,
+                taken: 8000,
+                before: CSRSI_SIE,
+                ..f
+            }),
+            LateKind::SectionEnd
+        );
+        // already due when the trap began (another interrupt was taken first where interrupts came on): the section's
+        assert_eq!(
+            late_kind(&LateFacts {
+                pc: 0x40,
+                resume_in: 1200,
+                resume_at: 1500,
+                before: CSRSI_SIE,
+                ..f
+            }),
+            LateKind::SectionEnd
         );
     }
 
@@ -584,6 +609,7 @@ mod late {
                 kind: LateKind::SectionEnd,
                 cause: 5,
                 a7: 6,
+                from: 7,
             });
         }
         let kept: Vec<_> = ring.records().collect();

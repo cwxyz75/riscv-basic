@@ -140,7 +140,7 @@ pub fn a_host_stall_is_seen_by_the_guest() -> Outcome {
     let give_up = thread::now_ns() + (4 * period + 1000) * 1_000_000;
     let (mut jumps, mut best) = (0u32, kcore::pause::Cover::None);
     crate::pause::watch((4 * period + 2000) * 1_000_000);
-    let mut told_apart = false;
+    let (mut told_apart, mut unattributed) = (false, 0u32);
     let seen = loop {
         if thread::now_ns() >= give_up {
             break None;
@@ -156,24 +156,38 @@ pub fn a_host_stall_is_seen_by_the_guest() -> Outcome {
             kcore::pause::Cover::Pause { hart, late_us } => {
                 // (and told apart from a kernel section: some hart's record of the stall says it was not held by the kernel. A
                 // stall that landed in a section with interrupts off reads as that section, so another is waited for)
-                told_apart = host_record(ms * 1000 / 2);
+                told_apart = host_record(ms * 1000 / 2, start, end);
                 if told_apart {
                     break Some((hart, late_us));
                 }
+                unattributed += 1;
             }
             other => best = other,
         }
     };
     crate::pause::watch(0);
-    stall_verdict(seen.filter(|_| told_apart), ms, jumps, best)
+    if !told_apart && unattributed > 0 {
+        return Err(not_told_apart(unattributed));
+    }
+    stall_verdict(seen, ms, jumps, best)
 }
 
-/// Is there a record of a late interrupt, at least `min_us` late, that puts it on the host? Prints it.
 #[inline(never)]
-fn host_record(min_us: u64) -> bool {
+fn not_told_apart(stalls: u32) -> String {
+    format!(
+        "{stalls} stalls were seen as pauses, but no late interrupt's record put one on the host"
+    )
+}
+
+/// Is there a record of a late interrupt taken in `[start, end]` (nanoseconds), at least `min_us` late, that puts it on the host?
+/// Prints it.
+#[inline(never)]
+fn host_record(min_us: u64, start: u64, end: u64) -> bool {
     use kcore::pause::LateKind;
     let found = crate::pause::lates().find(|(_, l)| {
-        l.late_us > min_us && matches!(l.kind, LateKind::Halted | LateKind::Running)
+        (start / 1000..=end.div_ceil(1000)).contains(&l.at_us)
+            && l.late_us > min_us
+            && matches!(l.kind, LateKind::Halted | LateKind::Running)
     });
     if let Some((h, l)) = &found {
         crate::pause::say(*h, l.late_us);

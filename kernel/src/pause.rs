@@ -196,6 +196,7 @@ pub fn timer_taken(at: &Interrupted) {
 
 /// Keep what a late timer interrupt found (`at`: none, it was re-armed over and never taken). Interrupts are off, on hart `h`
 /// itself. Nothing is done but the comparison when it is not late.
+#[inline(never)] // (a frame of its own: this is under the trap handler and every re-arm)
 fn note_late(h: usize, late_cycles: u64, at: Option<&Interrupted>, due: u64) {
     if !cfg!(feature = "test-knobs") {
         return;
@@ -215,6 +216,9 @@ fn note_late(h: usize, late_cycles: u64, at: Option<&Interrupted>, due: u64) {
                 due,
                 pc: at.pc,
                 user: at.user,
+                taken: crate::timer::now(),
+                slack: crate::timer::cycles_from_ns(HALT_SLACK_NS),
+                resume_in: me.resume_in.load(Ordering::Relaxed),
                 resume_pc: me.resume_pc.load(Ordering::Relaxed),
                 resume_at: me.resume_at.load(Ordering::Relaxed),
                 halt_in: me.halt_in.load(Ordering::Relaxed),
@@ -239,6 +243,11 @@ fn note_late(h: usize, late_cycles: u64, at: Option<&Interrupted>, due: u64) {
         kind,
         cause,
         a7: me.resume_a7.load(Ordering::Relaxed),
+        from: if me.switch_at.load(Ordering::Relaxed) >= due {
+            me.switch_from.load(Ordering::Relaxed).wrapping_add(1)
+        } else {
+            0
+        },
     });
 }
 
@@ -250,6 +259,15 @@ fn instruction_before(pc: u64) -> u32 {
     unsafe {
         u32::from(core::ptr::read_volatile(at))
             | u32::from(core::ptr::read_volatile(at.wrapping_add(1))) << 16
+    }
+}
+
+/// The hart is switching from thread `from` (interrupts off).
+pub fn switching(from: u64) {
+    if cfg!(feature = "test-knobs") {
+        let me = crate::percpu::this();
+        me.switch_from.store(from, Ordering::Relaxed);
+        me.switch_at.store(crate::timer::now(), Ordering::Relaxed);
     }
 }
 
@@ -292,6 +310,13 @@ pub fn describe(hart: usize, l: &Late) -> String {
         where_said(&mut s, l);
     }
     verdict_said(&mut s, l);
+    if l.from != 0 {
+        let _ = write!(
+            s,
+            "; the hart switched from thread {} after it fell due, so the section may be that thread's",
+            l.from - 1
+        );
+    }
     s
 }
 
@@ -313,7 +338,7 @@ fn where_said(s: &mut String, l: &Late) {
 #[inline(never)]
 fn verdict_said(s: &mut String, l: &Late) {
     match l.kind {
-        LateKind::Halted => s.push_str("HOST: it fell due while the hart was halted, nothing held it"),
+        LateKind::Halted => s.push_str("HOST: it fell due while the hart was halted (the idle loop's wait or the firmware's suspend), nothing held it"),
         LateKind::Running => s.push_str("HOST: taken in the middle of ordinary code with interrupts on"),
         LateKind::Firmware => s.push_str("FIRMWARE: taken just after a call into it"),
         LateKind::SectionEnd => s.push_str(
@@ -500,6 +525,9 @@ pub fn armed_report() -> alloc::string::String {
     }
     out
 }
+
+/// An interrupt that fell due in a halt is the halt's only if it is taken this soon after it.
+const HALT_SLACK_NS: u64 = 1_000_000;
 
 /// Samples less late than this are not counted by `paused_in`: the emulator's ordinary lateness is a hart that ran.
 const PAUSED_MIN_US: u64 = 2_000;

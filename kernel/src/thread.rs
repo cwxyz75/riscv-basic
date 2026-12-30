@@ -2215,6 +2215,7 @@ fn reschedule() {
         .store(false, Ordering::Relaxed);
     // First, tell the harts that should look at the run queues (a wake or a priority change on
     // this hart found something better for them). They are poked, never changed from here.
+    let leaving = crate::percpu::this().running.load(Ordering::Relaxed);
     let Some((old, new)) = pick_next() else {
         finish_switch();
         return;
@@ -2229,6 +2230,7 @@ fn reschedule() {
     // and reads the process's marks after that; a kick that is over-sent is harmless, and none is lost)
     kcore::attention::leave(&crate::percpu::this().cur_pid);
     crate::latency::switch_out();
+    crate::pause::switching(leaving);
     // The thread it leaves is in transit (`Sched2::displaced`: any state) until the incoming thread's `switch_done`, so no other hart can wake-and-run it, pull
     // it or reap it before its context is saved.
     // (AC6: the window counts of this thread's call stay with the thread, on its stack; the hart starts the next thread at 0)
