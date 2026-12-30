@@ -357,6 +357,8 @@ pub enum LateKind {
     Running,
     /// It was never taken: the hart, interrupts off, programmed a new deadline over one already long past.
     Rearmed,
+    /// It was already due when the last trap began, and was taken where that trap returned to: an earlier trap or section held it.
+    HeldBefore,
 }
 
 /// `wfi`/`ecall` are compared whole; `csrrsi` on `sstatus` with the `SIE` bit is how the kernel turns interrupts on (`irq::enable`).
@@ -368,14 +370,21 @@ pub const fn sets_sie(insn: u32) -> bool {
 }
 
 /// The rule. A halt comes first (the interrupt that ends it is taken at the instruction that turns interrupts on, after it), but
-/// only if it was taken soon after: the idle loop's own work after the halt is the kernel's. Then the return from a trap whose
-/// handler ran with interrupts off while the interrupt fell due. One already due when that trap began was held by what was before
-/// it (another interrupt taken first where interrupts came on), which the instruction before the pc shows.
+/// only if it was taken soon after: the idle loop's own work after the halt is the kernel's. Then an interrupt already due when the
+/// hart last returned from a trap, taken where it returned to: the trap's handler if it fell due inside it, else what came before
+/// (the section that ends there, or an earlier trap: another interrupt was taken first). Never the host's: the kernel had not
+/// let the interrupt in since it fell due.
 pub fn late_kind(f: &LateFacts) -> LateKind {
     if f.due >= f.halt_in && f.due <= f.halt_out && f.taken.saturating_sub(f.halt_out) <= f.slack {
         LateKind::Halted
-    } else if f.pc == f.resume_pc && f.due >= f.resume_in && f.due <= f.resume_at {
-        LateKind::TrapExit
+    } else if f.pc == f.resume_pc && f.due <= f.resume_at {
+        if f.due >= f.resume_in {
+            LateKind::TrapExit
+        } else if !f.user && sets_sie(f.before) {
+            LateKind::SectionEnd
+        } else {
+            LateKind::HeldBefore
+        }
     } else if !f.user && sets_sie(f.before) {
         LateKind::SectionEnd
     } else if !f.user && f.before == ECALL {
@@ -462,6 +471,7 @@ impl LateRing {
             2 => LateKind::SectionEnd,
             3 => LateKind::Firmware,
             5 => LateKind::Rearmed,
+            6 => LateKind::HeldBefore,
             _ => LateKind::Running,
         };
         (late_us != 0).then_some(Late {

@@ -106,7 +106,7 @@ pub fn armed(cycles: u64) {
         a.store(due, Ordering::Relaxed);
         if missed > 0 {
             record(h, now, missed);
-            note_late(h, missed, None, now);
+            note_late(h, missed, None, now.saturating_sub(missed));
         }
     }
 }
@@ -349,6 +349,9 @@ fn verdict_said(s: &mut String, l: &Late) {
             trap_said(s, l);
             s.push_str(", taken at the first instruction after its return (or the host stopped the hart inside it)");
         }
+        LateKind::HeldBefore => s.push_str(
+            "KERNEL suspected: already due when the last trap began and taken where it returned to, so an earlier trap or section held it off (or the host stopped the hart there)",
+        ),
         LateKind::Rearmed => {
             s.push_str("KERNEL suspected: never taken, re-armed over with interrupts off (or the host stopped the hart there); the last return from a trap was from ");
             trap_said(s, l);

@@ -581,6 +581,19 @@ mod late {
             }),
             LateKind::SectionEnd
         );
+        // already due when the trap began, returned to user mode or to code after no `csrsi`: held before it, never the host's
+        for user in [true, false] {
+            assert_eq!(
+                late_kind(&LateFacts {
+                    pc: 0x40,
+                    resume_in: 1200,
+                    resume_at: 1500,
+                    user,
+                    ..f
+                }),
+                LateKind::HeldBefore
+            );
+        }
         // already due when the trap began (another interrupt was taken first where interrupts came on): the section's
         assert_eq!(
             late_kind(&LateFacts {
