@@ -22889,6 +22889,32 @@ fn pid_signal(from: u64, pid: u32, sig: u32) -> Result<u32, i32> {
     rt::pid::signal(from, pid, sig)
 }
 
+/// SV2: a `fork` whose parent is killed before it starts the child, which the process server holds by then, leaves no child. (A program it has a
+/// launcher start is not its `fork`'s: it is left.)
+fn a_fork_child_never_started_ends_with_its_parent() -> Outcome {
+    let pids = PidRig::start()?;
+    let parent = pids.child(pids.conn, 0, None)?;
+    let forked = pids.child(parent.conn, proto::pid::reserve::FORK, None)?;
+    // (reserved after it, not a `fork`: the server must not take this one for the child it is to end)
+    let other = pids.child(parent.conn, 0, None)?;
+    sys::process_kill(parent.process, -1);
+    ensure!(
+        sys::object_wait(
+            forked.process,
+            rt::abi::signals::TERMINATED,
+            sys::clock_get() + 5000
+        )
+        .status
+            == 0,
+        "the child the parent never started is ended"
+    );
+    ensure!(
+        sys::object_signals(other.process).a1 as u32 & rt::abi::signals::TERMINATED == 0,
+        "a program that is not the parent's fork is left"
+    );
+    Ok(())
+}
+
 /// SGN6: the programs a program starts (a shell's jobs) see and signal each other and it, by the PIDs the server gave; what the signal comes to
 /// is the target's own sets.
 fn a_program_can_signal_what_it_started() -> Outcome {
@@ -71852,8 +71878,8 @@ fn ctest_case_bundle(
         give.push(b);
     }
     // (who is at the other end of a socket is the process server's to say: SGN7)
-    let pids = match args.get(1) {
-        Some(&b"scm") | Some(&b"exec") => Some(PidRig::start()?),
+    let pids = match (args.get(1), args.get(2)) {
+        (Some(&b"scm") | Some(&b"exec"), _) | (_, Some(&b"abandoned")) => Some(PidRig::start()?),
         _ => None,
     };
     let mut reservation = match &pids {
@@ -71933,6 +71959,10 @@ fn ctest_case_bundle(
             sys::process_kill(p, 0);
             wait_ended(p, 20_000)?;
         }
+    }
+    // (a child the program abandoned is ended while the process server still holds its handle on it)
+    if args.get(2) == Some(&&b"abandoned"[..]) {
+        job_settled(j, R::Processes, 0)?;
     }
     // (the process server ends first: it holds a handle on each process, which the job's counts are read after)
     drop(pids);
@@ -75243,6 +75273,26 @@ fn a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing() -> Outcome {
         code,
         0,
         "ctest fork limit exits 0 (1: no mapping, 2: a fork the job cannot pay for was not ENOMEM, 3: the parent lost its pages, 4: munmap, 5: no fork once the memory was back, 6: that child)"
+    );
+    Ok(())
+}
+
+/// SV2: a `fork` that is refused after its child was bound to the process server ends the child, which the server's handle would keep for good: `ctest fork
+/// abandoned` in a job filled, each try with two pages less in it, so that forks are refused at one step after another.
+fn a_refused_fork_ends_the_child_the_process_server_holds() -> Outcome {
+    // (room for a child's copy of the image and then some, as `ctest fork limit`)
+    let bi = boot_image_vmo()?;
+    let (offset, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset,
+        len,
+    };
+    let code = ctest_fork_case(b"abandoned", image_footprint(image)? + 1024)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork abandoned exits 0 (2: munmap, 3: that child, 4: not ENOMEM or EAGAIN, 5: a child to wait for, 6: no fork ever worked, 8: a refused fork's child still holds the pipe, 9: too few refusals)"
     );
     Ok(())
 }
@@ -83316,6 +83366,14 @@ pub fn app_main() -> i32 {
         (
             "a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing",
             a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing,
+        ),
+        (
+            "a_fork_child_never_started_ends_with_its_parent",
+            a_fork_child_never_started_ends_with_its_parent,
+        ),
+        (
+            "a_refused_fork_ends_the_child_the_process_server_holds",
+            a_refused_fork_ends_the_child_the_process_server_holds,
         ),
         (
             "a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails",

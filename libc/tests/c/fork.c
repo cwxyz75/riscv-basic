@@ -282,6 +282,38 @@ static int limit(void) {
     return wait_code(p) == 0 ? 0 : 6;
 }
 
+/* A fork that is refused leaves nothing behind, at whichever step it is refused (the suite runs this with a process server, which holds a handle on a child
+ * once it is bound: closing ours does not end it). The job is filled, and each try is made with two pages less in it, so that each fork is refused further
+ * along; the child of a refused one holds every descriptor, the write end of the pipe among them, until it is ended. */
+static int abandoned(void) {
+    enum { STEP = 2, MOST = 4096 };
+    int end[2], refusals = 0;
+    if (pipe(end) || fcntl(end[0], F_SETFL, O_NONBLOCK)) return 1;
+    for (long n = MOST; n >= 0; n -= STEP) {
+        char *m = n ? mmap(NULL, n * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : NULL;
+        if (m == MAP_FAILED) continue;
+        errno = 0;
+        pid_t p = fork();
+        if (p == 0) _exit(0);
+        int refused = p < 0 && (errno == EAGAIN || errno == ENOMEM);
+        if (n && munmap(m, n * 4096)) return 2;
+        if (p > 0) {
+            if (wait_code(p) != 0) return 3;
+            break;
+        }
+        if (!refused) return 4;
+        if (waitpid(-1, NULL, WNOHANG) != -1 || errno != ECHILD) return 5;
+        refusals++;
+        if (!n) return 6;
+    }
+    close(end[1]);
+    char c;
+    ssize_t got = -1;
+    for (int i = 0; i < 500 && (got = read(end[0], &c, 1)) != 0; i++) usleep(10000);
+    if (got != 0) return 8;
+    return refusals >= 3 ? 0 : 9;
+}
+
 /* A program whose job allows one process (OD247: a profile entry lowered it) gets EAGAIN from fork, every time, and keeps its memory. */
 static int refused(void) {
     static char mark = 5;
@@ -745,6 +777,7 @@ int fork_test(const char *which, const char *dir) {
     if (!strcmp(which, "killed")) return killed();
     if (!strcmp(which, "threaded")) return threaded();
     if (!strcmp(which, "limit")) return limit();
+    if (!strcmp(which, "abandoned")) return abandoned();
     if (!strcmp(which, "forkrace")) return forkrace();
     if (!strcmp(which, "semrace")) return semrace();
     if (!strcmp(which, "contwait")) return contwait();

@@ -154,7 +154,8 @@ pub mod hello {
 pub mod reserve {
     /// A new scope nested in the caller's.
     pub const NEW_SCOPE: u16 = 1;
-    /// A `fork`: the child starts with the caller's caught, ignored and blocked sets.
+    /// A `fork`: the child starts with the caller's caught, ignored and blocked sets. Only the caller starts it: if the caller ends first
+    /// and the process bound was never started, the server ends it.
     pub const FORK: u16 = 2;
     /// A new session and process group.
     pub const NEW_SESSION: u16 = 4;

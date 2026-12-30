@@ -1308,6 +1308,8 @@ impl Os {
             let st = rt::service::answer(ch, rid, &m, hv).status;
             if st != 0 && st != Status::CallerGone.code() {
                 if let Some(x) = h {
+                    // (nothing was delivered, so the caller has no program: it is ended, not only let go of, SV2, as the launcher does)
+                    sys::process_kill(x, -1);
                     sys::handle_close(x);
                 }
             }

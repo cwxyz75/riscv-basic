@@ -823,9 +823,16 @@ pub fn adopt_child(pid: c_int, h: u64) -> (c_int, u64) {
     (pid, serial)
 }
 
-/// A `fork` that failed after its child was taken.
-pub fn forget_child(serial: u64) {
-    CHILDREN.lock().remove(serial);
+/// A `fork` that failed after its child was taken: the child is off the table and its process handle is the caller's again, to end
+/// it with (0: it is over already, and the handle closed).
+pub(crate) fn take_back_child(serial: u64) -> u64 {
+    let mut g = CHILDREN.lock();
+    let h = g
+        .all
+        .get_mut(&serial)
+        .map_or(0, |c| core::mem::take(&mut c.h));
+    g.remove(serial);
+    h
 }
 
 /// The children waited for that the server could not be told of (it refused the write and the call), to be told with the next: each a
@@ -844,7 +851,7 @@ fn unreaped(pid: u32, koid: u64) -> u64 {
 }
 
 /// A child has been waited for (or will not be): the process server lets go of its entry.
-fn forget_pid(pid: c_int, koid: u64) {
+pub(crate) fn forget_pid(pid: c_int, koid: u64) {
     let pidd = crate::pids::conn();
     if pidd == 0 {
         return;
@@ -1691,7 +1698,9 @@ unsafe fn exec_in_place(
             for sig in (1..=64).filter(|s| pending & (1 << (s - 1)) != 0) {
                 crate::sig::post(sig);
             }
-            // (the program that was started hears its `HELLO` fail as the connection closes, and ends)
+            // (the program that was started is ended, SV2: it hears its `HELLO` fail too, as the connection closes)
+            sys::process_kill(h, -1);
+            sys::handle_close(h);
             failed(pid_errno(e))
         }
     }
