@@ -9,7 +9,7 @@ use abi::syscall as nr;
 pub enum Entry {
     /// The call makes something: NO_MEMORY at entry is its answer as it is its body's.
     Makes,
-    /// The call makes nothing: never refused at entry, and its body never answers NO_MEMORY.
+    /// The call makes nothing: never refused at entry, and its body never answers NO_MEMORY for the heap (SYSCALLS.md names what may).
     Nothing,
     /// The call may sleep: it takes the thread's own section at entry (WN3).
     Waits,

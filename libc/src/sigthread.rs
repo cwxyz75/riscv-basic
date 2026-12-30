@@ -98,7 +98,7 @@ struct Area {
     /// The frame is on its way: from the signal thread's write until the stub has copied it, and from the restorer's start until the state is back.
     busy: AtomicU32,
     wait: AtomicU32,
-    /// The watchdog left the thread stopped for the signal thread to deliver to.
+    /// How many stops the watchdog left for the signal thread to deliver at (each holds a count of the thread's).
     deliver: AtomicU32,
     /// The signal thread asked the thread, which is in its restorer, to stop (it alone reads and writes this).
     expect: AtomicU32,
@@ -475,8 +475,13 @@ fn resolve(t: &SignalState) {
         )
     } else {
         // SAFETY: the area of a thread that is stopped, which only the thread itself unmaps.
-        unsafe { (*area).deliver.store(1, Ordering::SeqCst) };
-        ask()
+        unsafe { (*area).deliver.fetch_add(1, Ordering::SeqCst) };
+        let told = ask();
+        if told.status != 0 {
+            // SAFETY: as above.
+            unsafe { (*area).deliver.fetch_sub(1, Ordering::SeqCst) };
+        }
+        told
     };
     if told.status != 0 {
         resume();
@@ -498,11 +503,12 @@ fn asked() {
             // SAFETY: a listed area is live under the table's lock.
             let a = unsafe { &*at };
             if a.wait.load(Ordering::Acquire) == WAITING {
-                found = Some((at, false));
+                found = Some((at, 0));
                 break;
             }
-            if a.deliver.swap(0, Ordering::SeqCst) != 0 {
-                found = Some((at, true));
+            let n = a.deliver.swap(0, Ordering::SeqCst);
+            if n != 0 {
+                found = Some((at, n));
                 break;
             }
             at = a.next as *mut Area;
@@ -511,9 +517,15 @@ fn asked() {
         match found {
             None => return,
             // (the area and its thread stay: the thread sleeps in its restorer)
-            Some((area, false)) => returning(area),
-            // SAFETY: the watchdog left the thread stopped for this one, so its block is alive.
-            Some((area, true)) => deliver(unsafe { &*(*area).target }),
+            Some((area, 0)) => returning(area),
+            // (each stop left for this thread holds a count of the target's: a delivery, and its resume, for each)
+            Some((area, stops)) => {
+                // SAFETY: the watchdog left the thread stopped for this one, so its block is alive.
+                let target = unsafe { &*(*area).target };
+                for _ in 0..stops {
+                    deliver(target);
+                }
+            }
         }
     }
 }
@@ -1158,6 +1170,18 @@ fn stopped(area: *mut Area) {
     // SAFETY: listed, under the table's lock.
     let a = unsafe { &*area };
     if a.expect.swap(0, Ordering::Relaxed) == 0 {
+        return;
+    }
+    // (the report may be of an earlier stop, queued before this return was asked for: only the level says the thread is at its return now. If
+    // not, the binding armed again reports when it is)
+    let r = sys::object_signals(a.thread.load(Ordering::Acquire));
+    if r.status != 0 || r.a1 as u32 & sg::STOPPED_AT_USER == 0 {
+        a.expect.store(1, Ordering::Relaxed);
+        if sys::port_rearm(PORT.load(Ordering::Acquire), area as u64).status != 0
+            && !bind_stop(area)
+        {
+            die(SIGSEGV);
+        }
         return;
     }
     // SAFETY: the area's target lives while the thread does, and the thread is stopped.

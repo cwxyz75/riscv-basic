@@ -50,15 +50,18 @@ fn apply_pending_regs(frame: &mut crate::trap::TrapFrame) {
     let Some(p) = pending else {
         return;
     };
-    if !frame.is_from_user() {
-        return; // (a kernel frame: nothing was written for it)
-    }
+    let user = frame.is_from_user();
     if let Some(g) = p.general {
-        frame.set_general(&g);
+        if user {
+            frame.set_general(&g);
+        }
         // (the box goes back for the next write, WN8)
         if let Some(part) = thread::own_part() {
             part.lock().regs_spare = Some(g);
         }
+    }
+    if !user {
+        return; // (a kernel frame: nothing was written for it)
     }
     crate::fp::apply_written(thread::current(), frame, p.fp, p.vec);
 }

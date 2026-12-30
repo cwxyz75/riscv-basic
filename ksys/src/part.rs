@@ -307,7 +307,7 @@ impl Locked<'_> {
     }
 
     /// The pending GENERAL image, to be written whole: in the box it has, else the thread's spare (`regs_spare`). A box is allocated only for a
-    /// thread that was made with no starting image (the boot loader's): NO_MEMORY then, without memory.
+    /// thread that was made with no starting image (a host test's bare thread): NO_MEMORY then, without memory.
     pub fn pending_general(&mut self) -> Result<&mut [u64; 32], Status> {
         let image = match self
             .g
