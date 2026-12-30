@@ -106,6 +106,8 @@ struct Os {
     /// The programs of the shell's own that catch or ignore SIGINT (the process server says so, SGN7): Ctrl-C is passed on to them as a
     /// signal, and the console server does not end them.
     handles_int: BTreeSet<u32>,
+    /// What it keeps of asking the process server for what it could not write.
+    asked: rt::pid::Asked,
     jobs: u64,
     /// The private directory just made for the program being started (taken by `spawn`).
     new_tmp: Option<Vec<u8>>,
@@ -695,20 +697,18 @@ impl Os {
     /// does. (What else it says of the shell itself is not kept.)
     fn read_pushes(&mut self) {
         let mut changed = false;
-        // (a few per pass: the connection stays readable, and comes round again behind what else is ready)
-        for _ in 0..8 {
-            let Some(p) = rt::pid::pushed(self.pidd) else {
-                break;
-            };
+        let (handles, fg) = (&mut self.handles_int, &self.fg_pids);
+        // (an ask refused for room is made again at the next word of the server's)
+        let _ = rt::pid::take(self.pidd, &self.asked, &mut |p| {
             if let rt::pid::Push::Int { child, handled } = p {
                 let was = if handled {
-                    !self.handles_int.insert(child)
+                    !handles.insert(child)
                 } else {
-                    self.handles_int.remove(&child)
+                    handles.remove(&child)
                 };
-                changed |= was != handled && self.fg_pids.contains(&child);
+                changed |= was != handled && fg.contains(&child);
             }
-        }
+        });
         if changed && self.interactive {
             self.register_foreground();
         }
@@ -864,6 +864,7 @@ impl Os {
         if code == KILLED {
             self.killed = true;
         }
+        let koid = sys::koids(h).a1 as u64;
         sys::handle_close(h);
         self.orphan_chain(pid);
         self.handles_int.remove(&pid);
@@ -871,7 +872,7 @@ impl Os {
         self.cleanup_tmp(pid);
         // (waited for: the process server lets its entry go; one the shell did not start is its starter's to reap)
         if self.pidd != 0 {
-            rt::pid::reap(self.pidd, pid);
+            rt::pid::reap(self.pidd, pid, koid);
         }
         code
     }
@@ -2457,7 +2458,7 @@ impl Os {
                 close_all(&forward);
                 // (the launcher may have bound it before it failed: that entry is let go)
                 if own_pid != 0 && self.pidd != 0 {
-                    rt::pid::reap(self.pidd, own_pid);
+                    rt::pid::reap(self.pidd, own_pid, 0);
                 }
                 if e == proto::file::status::ABI_MISMATCH {
                     // (the requester's `posix_spawn` says ENOEXEC, AC1b)
@@ -2515,9 +2516,10 @@ impl Host for Os {
             != 0
         {
             sys::process_kill(h, -1);
+            let koid = sys::koids(h).a1 as u64;
             sys::handle_close(h);
             if self.pidd != 0 {
-                rt::pid::reap(self.pidd, id);
+                rt::pid::reap(self.pidd, id, koid);
             }
             if let Some(b) = self.pending_broker.take() {
                 b.close();
@@ -3340,7 +3342,7 @@ pub fn app_main() -> i32 {
                 .fold(0u64, |m, s| m | 1 << (s - 1));
             rt::pid::sets(pidd, 0, ignored, 0).ok();
         }
-        if sys::port_bind(port, pidd, signals::READABLE, KEY_SIG).status != 0 {
+        if sys::port_bind(port, pidd, signals::READABLE | proto::pid::ASK, KEY_SIG).status != 0 {
             return 5;
         }
     }
@@ -3366,6 +3368,7 @@ pub fn app_main() -> i32 {
         proc_root: env.handle(Role::ProcDir).map(Fs::new),
         pidd,
         handles_int: BTreeSet::new(),
+        asked: rt::pid::Asked::new(),
         jobs: 0,
         new_tmp: None,
         tmp_of: BTreeMap::new(),
