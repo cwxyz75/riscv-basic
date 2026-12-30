@@ -61,18 +61,23 @@ impl ClockModel {
         self.params.generation = self.params.generation.wrapping_add(1);
     }
 
-    /// The hardware clock says it is `wall` at monotonic time `mono`: a step if it is [`STEP_MIN`] or more away, and nothing once the time has
-    /// been set by a client ([`set`](Self::set) outranks the device). True if the clock stepped.
-    pub fn sync(&mut self, wall: u64, mono: u64) -> bool {
+    /// The hardware clock was read as `wall` somewhere between the monotonic times `before` and `after`: a step if it is [`STEP_MIN`] or more
+    /// outside what the clock said over that span, and nothing once the time has been set by a client ([`set`](Self::set) outranks the device).
+    /// The span is how a reader that was held up between the two clocks does not step the clock by the delay. True if the clock stepped.
+    pub fn sync(&mut self, wall: u64, before: u64, after: u64) -> bool {
         if self.quality == Quality::Synced {
             return false;
         }
         let first = self.quality == Quality::Unset;
         self.quality = Quality::FromRtc;
-        if !first && self.now(mono).abs_diff(wall) < STEP_MIN {
+        let off = self
+            .now(before)
+            .saturating_sub(wall)
+            .max(wall.saturating_sub(self.now(after)));
+        if !first && off < STEP_MIN {
             return false;
         }
-        self.step(wall, mono);
+        self.step(wall, before + after.saturating_sub(before) / 2);
         true
     }
 
