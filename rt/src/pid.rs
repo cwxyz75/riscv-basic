@@ -115,6 +115,16 @@ impl Drop for Reservation {
 
 /// `RESERVE(flags)` on the parent's connection (the channels are made here, so that they are the caller's to pay for).
 pub fn reserve(ch: u64, flags: u16) -> Result<Reservation, i32> {
+    reserve_with(ch, flags, 0)
+}
+
+/// [`reserve`] of a child that starts a chain (D39) numbered `chain`: this connection is written [`Push::ChainEnded`] when no process
+/// of it lives. The caller must be in no chain itself.
+pub fn reserve_chain(ch: u64, flags: u16, chain: u64) -> Result<Reservation, i32> {
+    reserve_with(ch, flags | pid::reserve::CHAIN, chain)
+}
+
+fn reserve_with(ch: u64, flags: u16, chain: u64) -> Result<Reservation, i32> {
     let (conn, conn_server) = pair()?;
     let (token, token_server) = match pair() {
         Ok(p) => p,
@@ -131,6 +141,7 @@ pub fn reserve(ch: u64, flags: u16) -> Result<Reservation, i32> {
     };
     let req = Request {
         flags,
+        x: [chain, 0, 0],
         ..Request::new(op::RESERVE)
     };
     made.pid = plain(ch, &req, &[conn_server, token_server])?.a;
@@ -569,6 +580,10 @@ pub enum Push {
         child: u32,
         turn: u32,
     },
+    /// No process of the chain this connection started ([`reserve_chain`]) lives (D39).
+    ChainEnded {
+        chain: u64,
+    },
     Gone {
         child: u32,
     },
@@ -662,6 +677,9 @@ fn push_of(
             turn: koid[0],
         },
         p::GONE => Push::Gone { child: a },
+        p::CHAIN_ENDED => Push::ChainEnded {
+            chain: u64::from(koid[0]) | u64::from(koid[1]) << 32,
+        },
         p::MOVED => Push::Moved { child: a, pgrp: b },
         _ => return None,
     })

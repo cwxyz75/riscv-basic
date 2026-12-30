@@ -10,7 +10,7 @@
 //!
 //! | op | from | handles | `flags`, `a`, `b`, `x` | reply |
 //! |---|---|---|---|---|
-//! | `RESERVE` | a process | the server's ends of the child's connection and of the bind token | `flags` | `a`: PID |
+//! | `RESERVE` | a process | the server's ends of the child's connection and of the bind token | `flags`; with [`reserve::CHAIN`], `x[0]`: the chain's number | `a`: PID |
 //! | `BIND` | a process or a binder | the token, a process handle with KILL, then the strings' VMO if `x[0] > 0` | `a`: argc, `b`: envc, `x[0]`: the strings' bytes | `a`: PID |
 //! | `HELLO` | a process | | `flags`; with [`hello::SETS`], `x`: caught, ignored, blocked (as `SETS`, before the answer) | `a`: PID, `b`: parent; `x`: group, session, depth |
 //! | `SETS` | a process | | `x`: caught, ignored, blocked | |
@@ -63,6 +63,12 @@
 //! sender's job and refuses at its limit ([`status::LIMIT`], EAGAIN). The server writes up to 32 of them in one [`push::QUEUED`], and
 //! the next message of that signal once it is acknowledged (`ACK` of the signal's bit), when the records leave the stash and the
 //! charge returns.
+//!
+//! **Chains** (D39). A process that is in no chain may start one with its child ([`reserve::CHAIN`]; one in a chain is refused,
+//! `PERMISSION`). The child and everything reserved under it, by `fork`, `posix_spawn` or a request to a shell, are the chain's members,
+//! across `exec`, a new group or session and a change of parent. A reservation is a member until it is bound and ends or is given up.
+//! When no member lives, the one that started the chain is written [`push::CHAIN_ENDED`] with its number, once (it asks to be told
+//! whatever it said of its children's events). A starter that has ended is told nothing.
 //!
 //! **What the server writes to a process's connection** unasked (the replies to its calls are never in the queue, so whatever is there to
 //! read is one of these): a [`Reply`] with `txid` 0 and `status` a [`push`] code. A signal stays pending until the process says `ACK`; if
@@ -272,6 +278,9 @@ pub mod push {
     /// Queued real-time signals of one sender: `a`: the signal, `b`: the sender's PID, `x[1]`: how many; then that many records of
     /// [`super::RECORD_BYTES`]. `x[0]`: 1 if more of the signal are queued behind these (written once these are acknowledged).
     pub const QUEUED: i32 = 10;
+    /// `x[1]` and `x[2]`: the low and high halves of the number of a chain the caller started ([`super::reserve::CHAIN`]) that has no
+    /// live member left (D39).
+    pub const CHAIN_ENDED: i32 = 11;
 }
 
 /// The flags of `HELLO`.
@@ -295,6 +304,8 @@ pub mod reserve {
     pub const AUTOREAP: u16 = 8;
     /// The new process ignores and blocks nothing, whatever its parent does.
     pub const DEFAULTS: u16 = 16;
+    /// The child starts a chain (D39), numbered `x[0]` by the caller.
+    pub const CHAIN: u16 = 32;
 }
 
 /// Statuses (0 is success).

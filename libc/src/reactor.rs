@@ -140,6 +140,8 @@ fn read(conn: u64) -> (bool, u64) {
             }
             Push::Continued { child, turn } => crate::spawn::child_continued(child, turn),
             Push::Gone { child } => crate::spawn::child_gone(child),
+            // (a C program starts no chain: the shell does)
+            Push::ChainEnded { .. } => {}
             Push::Moved { child, pgrp } => crate::spawn::child_moved(child, pgrp),
         }
     });

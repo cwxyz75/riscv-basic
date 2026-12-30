@@ -12,6 +12,11 @@
 //! children go to the starter of its session's leader, a slice at a time ([`Table::step`]), and it stays (`Exited`) until its parent
 //! [`Table::reap`]s it, unless the parent ignores SIGCHLD, it was reserved with `AUTOREAP`, or it was itself left an orphan.
 //!
+//! **Chains** (D39). A process of no chain may start one ([`Table::reserve_chain`]): the new process and every process made under it
+//! are its members, whatever `exec`, `setsid`, `setpgid` or a change of parent does, and a member can start none, so none leaves. A
+//! reservation is a member until it is bound and ended or given up. When the last has gone its maker is owed
+//! [`Message::ChainEnded`], from room made with the chain.
+//!
 //! Every mutating operation that can allocate does so before it changes anything: a refusal leaves the table as it was. `exit`,
 //! `cancel`, `reap` and `step` allocate nothing.
 #![no_std]
@@ -64,7 +69,9 @@ pub mod flags {
     pub const AUTOREAP: u16 = 8;
     /// The new process ignores and blocks nothing, whatever its parent does (a shell's programs, for what an interactive shell ignores).
     pub const DEFAULTS: u16 = 16;
-    pub const ALL: u16 = 31;
+    /// The new process starts a **chain** ([`super::Table::reserve_chain`], D39): it and every process made under it are counted.
+    pub const CHAIN: u16 = 32;
+    pub const ALL: u16 = 63;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +226,10 @@ pub enum Message {
     Gone {
         child: Pid,
     },
+    /// The chain this process started with the number `tag` ([`Table::reserve_chain`]) has no live member left (D39).
+    ChainEnded {
+        tag: u64,
+    },
     /// Something is owed to a connection that is [held](Table::hold): nothing is written to it; its holder is told to ask
     /// ([`Table::fetch`]). Telling takes no memory.
     Ask,
@@ -339,7 +350,24 @@ struct Entry<T> {
     queued: bool,
     /// Counted in its scopes' totals.
     bound: bool,
+    /// The chain it is a live member of (0: none; [`Table::leave_chain`] clears it), and the ended chains it made and has not been
+    /// written of, oldest first ([`Chain::next`]).
+    chain: u64,
+    ended_head: u64,
+    ended_tail: u64,
     data: T,
+}
+
+struct Chain {
+    /// Who hears of its end, and which entry of that number it is ([`Entry::serial`]).
+    maker: Pid,
+    serial: u64,
+    /// The maker's number for it.
+    tag: u64,
+    /// The entries that are `Running`, or reserved and not given up.
+    members: u32,
+    /// The next on the maker's list of ended chains.
+    next: u64,
 }
 
 struct Group {
@@ -426,6 +454,8 @@ pub struct Table<T, Q = NoStash> {
     groups: FMap<Pid, Group>,
     sessions: FMap<Pid, Session>,
     scopes: FMap<ScopeId, Scope>,
+    chains: FMap<u64, Chain>,
+    next_chain: u64,
     next_pid: Pid,
     next_scope: ScopeId,
     orphaning: Pid,
@@ -480,6 +510,8 @@ impl<T, Q: Stash> Table<T, Q> {
             groups: FMap::new(),
             sessions: FMap::new(),
             scopes: FMap::new(),
+            chains: FMap::new(),
+            next_chain: 1,
             next_pid: INIT + 1,
             next_scope: ROOT_SCOPE + 1,
             orphaning: 0,
@@ -584,10 +616,18 @@ impl<T, Q: Stash> Table<T, Q> {
                 orphaning: 0,
                 queued: false,
                 bound: true,
+                chain: 0,
+                ended_head: 0,
+                ended_tail: 0,
                 data: init,
             },
         );
         Ok(t)
+    }
+
+    /// The chains the table holds: those with a member, and those ended whose maker has not been written to.
+    pub fn chains(&self) -> usize {
+        self.chains.len()
     }
 
     /// Records touched so far (a test shows that a call costs the same with many processes as with few).
@@ -698,6 +738,11 @@ impl<T, Q: Stash> Table<T, Q> {
 
     /// A new entry, a child of `parent`: its PID. `data` is dropped on a refusal.
     pub fn reserve(&mut self, parent: Pid, fl: u16, data: T) -> Result<Pid, Error> {
+        self.reserve_chain(parent, fl, 0, data)
+    }
+
+    /// [`Table::reserve`], with `tag` the number of the chain that [`flags::CHAIN`] starts.
+    pub fn reserve_chain(&mut self, parent: Pid, fl: u16, tag: u64, data: T) -> Result<Pid, Error> {
         if fl & !flags::ALL != 0 {
             return Err(Error::BadArgument);
         }
@@ -706,6 +751,12 @@ impl<T, Q: Stash> Table<T, Q> {
             return Err(Error::NoProcess);
         }
         let (mut pgid, mut sid, pscope) = (p.pgid, p.sid, p.scope);
+        let (mut chain, parent_serial) = (p.chain, p.serial);
+        let new_chain = fl & flags::CHAIN != 0;
+        // (a member of one cannot leave it: its maker would be told it has ended while what it made lives)
+        if new_chain && chain != 0 {
+            return Err(Error::Permission);
+        }
         let fork = fl & flags::FORK != 0;
         let keep = fl & flags::DEFAULTS == 0;
         let caught = if fork && keep { p.caught } else { 0 };
@@ -742,6 +793,9 @@ impl<T, Q: Stash> Table<T, Q> {
         if new_scope {
             self.scopes.reserve(1)?;
             new_subtree.reserve(1)?;
+        }
+        if new_chain {
+            self.chains.reserve(1)?;
         }
 
         // (from here nothing can refuse)
@@ -780,6 +834,23 @@ impl<T, Q: Stash> Table<T, Q> {
         }
         let serial = self.next_serial;
         self.next_serial += 1;
+        if new_chain {
+            chain = self.next_chain;
+            self.next_chain += 1;
+            let _ = self.chains.insert_reserved(
+                chain,
+                Chain {
+                    maker: parent,
+                    serial: parent_serial,
+                    tag,
+                    members: 0,
+                    next: 0,
+                },
+            );
+        }
+        if let Some(c) = self.chains.get_mut(&chain) {
+            c.members += 1;
+        }
         if fl & flags::NEW_SESSION != 0 {
             (pgid, sid) = (pid, pid);
             let starter_serial = self.entry(parent).map_or(0, |e| e.serial);
@@ -851,6 +922,9 @@ impl<T, Q: Stash> Table<T, Q> {
                 orphaning: 0,
                 queued: false,
                 bound: false,
+                chain,
+                ended_head: 0,
+                ended_tail: 0,
                 data,
             },
         );
@@ -923,6 +997,57 @@ impl<T, Q: Stash> Table<T, Q> {
         }
     }
 
+    /// `pid` is no longer a live member of its chain (once: it has ended, or its reservation is given up). The maker of a chain left
+    /// with none is owed the news; one that has gone takes the record with it.
+    fn leave_chain(&mut self, pid: Pid) {
+        let Some(e) = self.entry_mut(pid) else {
+            return;
+        };
+        let id = core::mem::take(&mut e.chain);
+        let Some(c) = self.chains.get_mut(&id) else {
+            return;
+        };
+        c.members = c.members.saturating_sub(1);
+        if c.members != 0 {
+            return;
+        }
+        let (maker, serial) = (c.maker, c.serial);
+        let Some(tail) = self
+            .entry(maker)
+            .filter(|m| m.serial == serial && !matches!(m.state, State::Exited(_)))
+            .map(|m| m.ended_tail)
+        else {
+            self.chains.remove(&id);
+            return;
+        };
+        if let Some(t) = self.chains.get_mut(&tail) {
+            t.next = id;
+        }
+        if let Some(m) = self.entry_mut(maker) {
+            if tail == 0 {
+                m.ended_head = id;
+            }
+            m.ended_tail = id;
+        }
+        self.mark_ready(maker);
+    }
+
+    /// The oldest ended chain on `maker`'s list goes: it has been written of, or its maker is no more.
+    fn pop_ended(&mut self, maker: Pid) {
+        let Some(head) = self.entry(maker).map(|m| m.ended_head) else {
+            return;
+        };
+        let Some(c) = self.chains.remove(&head) else {
+            return;
+        };
+        if let Some(m) = self.entry_mut(maker) {
+            m.ended_head = c.next;
+            if c.next == 0 {
+                m.ended_tail = 0;
+            }
+        }
+    }
+
     /// The reservation was not used. A parent that had it [listed](Table::children_page) is told ([`Message::Gone`]) before the entry goes.
     pub fn cancel(&mut self, pid: Pid, released: &mut dyn FnMut(Pid, T)) {
         let Some(e) = self.entry(pid).filter(|e| e.state == State::Reserved) else {
@@ -930,6 +1055,7 @@ impl<T, Q: Stash> Table<T, Q> {
         };
         let (ppid, listed) = (e.ppid, e.listed);
         if listed && self.entry(ppid).is_some_and(|p| !p.no_events) {
+            self.leave_chain(pid);
             self.add_news(ppid, pid, news::GONE);
         } else {
             self.end(pid, None, released);
@@ -951,6 +1077,7 @@ impl<T, Q: Stash> Table<T, Q> {
         if let Some(e) = self.entry_mut(pid) {
             (e.state, e.code, e.bound) = (State::Exited(code), code, true);
         }
+        self.leave_chain(pid);
         self.count(scope, 1, 0, pid);
         if was_link {
             self.check_orphaned(pgid);
@@ -1081,6 +1208,10 @@ impl<T, Q: Stash> Table<T, Q> {
             let _ = self.queues.push_purge(item);
         }
         self.unready(pid);
+        while self.entry(pid).is_some_and(|e| e.ended_head != 0) {
+            self.pop_ended(pid);
+        }
+        self.leave_chain(pid);
         if was_stopped {
             if let Some(g) = self.groups.get_mut(&pgid) {
                 g.stopped = g.stopped.saturating_sub(1);
@@ -2368,6 +2499,9 @@ impl<T, Q: Stash> Table<T, Q> {
         if e.tell & tell::PGRP != 0 {
             return Some(Message::Pgrp(self.groups_of(pid, pid).0));
         }
+        if let Some(c) = self.chains.get(&e.ended_head) {
+            return Some(Message::ChainEnded { tag: c.tag });
+        }
         let child = e.news_head;
         if child == 0 {
             return None;
@@ -2452,6 +2586,7 @@ impl<T, Q: Stash> Table<T, Q> {
     pub fn written(&mut self, pid: Pid, m: Message, released: &mut dyn FnMut(Pid, T)) {
         match m {
             Message::Ask => self.unready(pid),
+            Message::ChainEnded { .. } => self.pop_ended(pid),
             Message::Gone { child } => self.end(child, None, released),
             Message::Signal(s) => {
                 if let Some(e) = self.entry_mut(pid) {
