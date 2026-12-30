@@ -11,8 +11,8 @@
 use crate::errno;
 use crate::fd::{Entry, Passing, Spawned};
 use crate::psync::{
-    pthread_rwlock_init, pthread_rwlock_rdlock, pthread_rwlock_unlock, pthread_rwlock_wrlock,
-    RwLock,
+    pthread_rwlock_init, pthread_rwlock_rdlock, pthread_rwlock_tryrdlock, pthread_rwlock_unlock,
+    pthread_rwlock_wrlock, RwLock,
 };
 use crate::setjmp::{JmpBuf, JMP_BUF_WORDS};
 use crate::sync::Mutex;
@@ -476,69 +476,58 @@ pub(crate) fn fork_child_unlock() {
     // SAFETY: the calling thread is the copy of the one that holds it (its guard is the parent's and is never dropped here).
     unsafe { CHILDREN.force_unlock() };
     // (the parent's `fork` held the gate, and another of its threads may have been waiting at it: the child's starts open)
-    GATE_OWNER.store(0, Ordering::Release);
+    crate::sync::given();
     // SAFETY: the static lock, in a process with one thread.
     unsafe { pthread_rwlock_init(GATE.0.get(), core::ptr::null()) };
 }
 
-/// The gate between an `exec` in place and what makes or takes a child (SGN9): a start holds it for reading until the child is in the
-/// table, `waitpid` while it takes one, and an `exec` for writing from before the children are handed over until it fails or the
-/// process ends, so that what is handed over is whole and a second `exec` waits for the first.
+/// The gate between an `exec` in place and what makes or takes a child (SGN9). It protects the set of children an `exec` hands over: a
+/// start holds it for reading until the child is in the table (`posix_spawn`, `system`, `popen`, `fork`, a `vfork` child's `exec`),
+/// `waitpid` while it takes one, and an `exec` for writing from before the children are handed over until it fails or the process ends,
+/// so that what is handed over is whole and a second `exec` waits for the first. Order: before `reactor`'s `DRAIN`, [`CHILDREN`] and
+/// `sig`'s locks; never taken with one of them held, nor twice by a thread. A thread that holds it or waits for it runs no handler, as
+/// with the library's other locks, so none calls in again or jumps out. One per process, taken once per start, wait look and `exec`.
 struct Gate(UnsafeCell<RwLock>);
 // SAFETY: the lock is used only through the `pthread_rwlock_*` calls, which are made for any thread.
 unsafe impl Sync for Gate {}
 static GATE: Gate = Gate(UnsafeCell::new(RwLock::new()));
-/// The thread that holds it for writing (its signal block's address; 0: none). What that thread itself does meanwhile (a signal
-/// handler's) is not stopped by it.
-static GATE_OWNER: AtomicUsize = AtomicUsize::new(0);
 
-/// The gate, held (`false`: not taken, the caller's own `exec` holds it).
-pub(crate) struct Held(bool);
+/// The gate, held for reading or writing.
+pub(crate) struct Held;
 
 impl Drop for Held {
     fn drop(&mut self) {
-        if self.0 {
-            // SAFETY: the static lock, held by this guard.
-            unsafe { pthread_rwlock_unlock(GATE.0.get()) };
-        }
+        // SAFETY: the static lock, held by this guard.
+        unsafe { pthread_rwlock_unlock(GATE.0.get()) };
+        crate::sync::given();
     }
-}
-
-fn this_thread() -> usize {
-    crate::sig::me() as *const _ as usize
 }
 
 /// Held by what makes or takes a child.
 pub(crate) fn children_held() -> Held {
-    if GATE_OWNER.load(Ordering::Acquire) == this_thread() {
-        return Held(false);
-    }
+    crate::sync::taken();
+    // SAFETY: the static lock. (It fails only past 2^29 readers, which there are no threads for.)
+    unsafe { pthread_rwlock_rdlock(GATE.0.get()) };
+    Held
+}
+
+/// [`children_held`] if no `exec` holds or waits for the gate: what a call that must not block takes.
+fn children_try_held() -> Option<Held> {
+    crate::sync::taken();
     // SAFETY: the static lock.
-    Held(unsafe { pthread_rwlock_rdlock(GATE.0.get()) } == 0)
-}
-
-/// Held by an `exec` in place. `None`: this thread holds it already (an `exec` from a handler that interrupted an `exec`).
-struct ExecGate {
-    _held: Held,
-}
-
-impl ExecGate {
-    fn take() -> Option<ExecGate> {
-        if GATE_OWNER.load(Ordering::Acquire) == this_thread() {
-            return None;
-        }
-        // SAFETY: the static lock.
-        let held = unsafe { pthread_rwlock_wrlock(GATE.0.get()) } == 0;
-        GATE_OWNER.store(this_thread(), Ordering::Release);
-        Some(ExecGate { _held: Held(held) })
+    if unsafe { pthread_rwlock_tryrdlock(GATE.0.get()) } == 0 {
+        return Some(Held);
     }
+    crate::sync::given();
+    None
 }
 
-impl Drop for ExecGate {
-    fn drop(&mut self) {
-        // (before the lock is let go of, which the field's drop does)
-        GATE_OWNER.store(0, Ordering::Release);
-    }
+/// Held by an `exec` in place.
+fn exec_held() -> Held {
+    crate::sync::taken();
+    // SAFETY: the static lock.
+    unsafe { pthread_rwlock_wrlock(GATE.0.get()) };
+    Held
 }
 
 /// The number the next child will have.
@@ -1601,9 +1590,7 @@ unsafe fn exec_in_place(
         return 14;
     }
     // (another thread's `exec` waits here until this one has failed; if it succeeds, the process ends)
-    let Some(_gate) = ExecGate::take() else {
-        return 11;
-    };
+    let _gate = exec_held();
     let planned = || -> Result<_, c_int> {
         let (name, args) = plan(CStr::from_ptr(file).to_bytes(), string_array(argv), 0)?;
         let env = match envp {
@@ -1675,6 +1662,8 @@ unsafe fn exec_with(
         errno::set(exec_in_place(pidd, file, argv, envp));
         return -1;
     }
+    // (a `vfork` child's program is its parent's child: held from the start until it is in the table, and let go of before the jump)
+    let gate = in_vfork_child().then(children_held);
     match exec_start(file, argv, envp) {
         Err(e) => {
             errno::set(e);
@@ -1683,6 +1672,7 @@ unsafe fn exec_with(
         Ok((h, pid)) => {
             if in_vfork_child() {
                 let (pid, _) = adopt_child(pid, h);
+                drop(gate);
                 vfork_return(Ok(pid))
             }
             // **No process server** (a test's program): there is no PID to move, so this process waits for the program and ends with its
@@ -1985,8 +1975,16 @@ struct Ask {
 fn wait_for(ask: Ask) -> Result<Option<(c_int, c_int)>, c_int> {
     // (a child taken may leave another for a waiter asleep)
     let look = || {
-        // (not while an `exec` hands the children over: the program would be told of one this call reports)
-        let _gate = children_held();
+        // (not while an `exec` hands the children over: the program would be told of one this call reports. A call that must not
+        // block finds nothing to report meanwhile)
+        let _gate = if ask.options & WNOHANG != 0 {
+            match children_try_held() {
+                Some(gate) => gate,
+                None => return Look::Wait,
+            }
+        } else {
+            children_held()
+        };
         let mut g = CHILDREN.lock();
         g.purge();
         let found = g.look(ask, true);

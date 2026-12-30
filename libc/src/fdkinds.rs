@@ -208,13 +208,23 @@ impl PidFd {
         if h == 0 || self.pid == 0 || pidd == 0 || !ended(h) {
             return h;
         }
-        let Ok((new, koid)) = rt::pid::pidfd_named(pidd, self.pid as u32) else {
-            return h;
-        };
-        if koid != self.koid || ended(new) {
+        // (the one the server names may have been replaced in turn: asked again while it names another that is over)
+        let mut last = sys::koids(h).a1;
+        let new = loop {
+            let Ok((new, koid)) = rt::pid::pidfd_named(pidd, self.pid as u32) else {
+                return h;
+            };
+            let named = sys::koids(new).a1;
+            if koid != self.koid || named == last {
+                sys::handle_close(new);
+                return h;
+            }
+            if !ended(new) {
+                break new;
+            }
             sys::handle_close(new);
-            return h;
-        }
+            last = named;
+        };
         let mut retired = self.retired.lock();
         let kept = retired.try_reserve(1).is_ok();
         if !kept

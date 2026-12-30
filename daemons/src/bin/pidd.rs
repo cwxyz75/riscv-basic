@@ -1243,7 +1243,8 @@ impl Pidd {
                 };
                 let d = sys::handle_duplicate(
                     proc,
-                    Rights::INSPECT.0 | Rights::WAIT.0 | Rights::TRANSFER.0,
+                    // (DUPLICATE: a pidfd goes to a program its holder starts)
+                    Rights::INSPECT.0 | Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
                 );
                 if d.status != 0 {
                     return done(self, Err(status::NO_MEMORY));

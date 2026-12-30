@@ -26,7 +26,7 @@
 //! | `SETSID` | a process | | | `a`: the session |
 //! | `GETPG` | a process | | `a`: PID (0: the caller) | `x`: group, session |
 //! | `ACK` | a process | | `x[0]`: the signals taken | none |
-//! | `PIDFD` | a process | | `a`: PID | handle: the process (INSPECT, WAIT, TRANSFER); `x[0]`, `x[1]`: the PID's koid, low and high (below) |
+//! | `PIDFD` | a process | | `a`: PID | handle: the process (INSPECT, WAIT, TRANSFER, DUPLICATE); `x[0]`, `x[1]`: the PID's koid, low and high (below) |
 //! | `TICKET` | a process | the server's end of a ticket | `x[0]`: the koid of the end the ticket is to arrive at | |
 //! | `WHO` | a process | the ticket | `x[0]`: the koid of the end it arrived at | `a`: the PID that asked for it, if it was for that end, it still lives and the caller's view holds it |
 //! | `EXEC_PREPARE` | a process | the server's end of the new program's connection | | |

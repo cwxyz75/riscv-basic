@@ -8,8 +8,9 @@ pub struct Mutex<T>(rt::sync::Mutex<T>);
 
 pub struct MutexGuard<'a, T>(rt::sync::MutexGuard<'a, T>);
 
+/// Count a lock the thread holds, or is about to wait for: no handler runs on it until [`given`].
 #[track_caller]
-fn taken() {
+pub(crate) fn taken() {
     let me = crate::sig::me();
     // (a thread with no thread block runs no handler, and cannot be asked: a thread past `tls::set_current(None)` on its way out among them)
     debug_assert!(
@@ -19,7 +20,7 @@ fn taken() {
     me.held.fetch_add(1, Ordering::Relaxed);
 }
 
-fn given() {
+pub(crate) fn given() {
     crate::sig::me().held.fetch_sub(1, Ordering::Relaxed);
 }
 

@@ -1622,7 +1622,10 @@ impl Os {
                         return false;
                     };
                     // (an `exec` before this one that has not been taken up yet is, now: only the last is kept by PID)
-                    if !self.adopt_job(p) {
+                    // (by the table it is in: a `fork` child of a program is in neither)
+                    if self.procs.contains_key(&p) {
+                        self.adopt_job(p);
+                    } else if self.chains.desc(p).is_some() {
                         self.adopt_desc(p);
                     }
                     self.forget_exec(p);

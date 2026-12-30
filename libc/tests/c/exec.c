@@ -6,6 +6,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +17,8 @@
 #ifndef STANDALONE
 long syscall(long, ...);
 #endif
+
+extern char **environ;
 
 static const char *self;
 
@@ -277,6 +280,17 @@ static void *exec_six(void *arg) {
     _exit(127); /* (an `exec` that fails takes the process with it) */
 }
 
+static void *start_and_wait(void *arg) {
+    char *av[] = {(char *)self, "exec", "exit", "0", NULL};
+    (void)arg;
+    for (int i = 0; i < 3; i++) { /* (the other thread's `exec` ends this one, wherever it has got to) */
+        pid_t k;
+        if (posix_spawn(&k, self, NULL, NULL, av, environ) == 0) waitpid(k, NULL, 0);
+    }
+    pause();
+    return NULL;
+}
+
 static void threads(void) {
     int good = 0;
     for (int i = 0; i < 4; i++) {
@@ -290,6 +304,18 @@ static void threads(void) {
         good += code_of(c) == 6;
     }
     say("threads: two that exec at once make one program", good == 4);
+    good = 0;
+    for (int i = 0; i < 4; i++) {
+        pid_t c = fork();
+        if (c == 0) {
+            pthread_t t[2];
+            if (pthread_create(&t[0], NULL, start_and_wait, NULL) || pthread_create(&t[1], NULL, exec_six, NULL)) _exit(1);
+            pthread_join(t[1], NULL);
+            _exit(2);
+        }
+        good += code_of(c) == 6;
+    }
+    say("threads: one that execs while another starts and waits for programs", good == 4);
 }
 
 static void alarms(void) {
@@ -335,6 +361,15 @@ static void pidfds(void) {
     char x;
     if (p.fd < 0 || read(ready[0], &x, 1) != 1) return;
     int running = poll(&p, 1, 200) == 0;
+    /* (the descriptor goes on to a program, with the handle it has now) */
+    pid_t k = fork();
+    if (k == 0) {
+        fcntl(p.fd, F_SETFD, 0);
+        int nums[] = {0};
+        again("exit", 1, nums);
+        _exit(1);
+    }
+    running = running && code_of(k) == 0;
     int sent = syscall(424, p.fd, SIGTERM, NULL, 0) == 0;
     int st = 0;
     int ended = waitpid(c, &st, 0) == c && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM;

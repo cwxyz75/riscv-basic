@@ -16,4 +16,5 @@ chain: 100 execs, one pid: 1
 chain: the parent waits once: 1
 twice: two forked children exec, and the first again: 1
 threads: two that exec at once make one program: 1
+threads: one that execs while another starts and waits for programs: 1
 alarm: kept by a failed exec, and the new program's, once: 1
