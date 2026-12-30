@@ -602,42 +602,56 @@ unsafe fn build(
     let find = |at: u64| mapcore::fork::piece_at(&pieces, at, &mut ());
 
     // ---- from here to the child's start nothing allocates or frees ----
-    let r = sys::process_clone_handles(me, child);
-    if r.status != 0 {
-        return Err(aborted(mem_errno(r.status)));
-    }
-    for g in &regs {
-        let share = |why: u64| sys::process_clone_region(me, child, g.base, why);
-        let r = if let Some(p) = find(g.base) {
-            match p.kind {
-                mapcore::Kind::Anon { shared: true }
-                | mapcore::Kind::File { shared: true }
-                | mapcore::Kind::Hole => share(clone_mode::SHARE),
-                mapcore::Kind::Anon { shared: false } => {
-                    let new = mapcore::fork::made_for(made, p.vmo, &mut ());
-                    sys::process_map(child, new, g.base, g.off, g.len, g.perms)
-                }
-                mapcore::Kind::File { shared: false } => share(by_ceiling(g)),
-            }
-        } else {
-            share(by_ceiling(g))
-        };
+    let clone_and_start = || -> Result<(), i32> {
+        let r = sys::process_clone_handles(me, child);
         if r.status != 0 {
-            return Err(aborted(mem_errno(r.status)));
+            return Err(r.status);
         }
-    }
-    let sp = ((ctx as usize).wrapping_sub(4096) & !15) as u64;
-    crate::sigthread::stop_an_unstarted_child(child);
-    let r = sys::process_start_features(
-        child,
-        os_fork_child_entry as *const () as usize as u64,
-        sp,
-        0,
-        ctx as u64,
-        start_features::NO_BOOTSTRAP,
-    );
-    if r.status != 0 {
-        return Err(aborted(mem_errno(r.status)));
+        for g in &regs {
+            let share = |why: u64| sys::process_clone_region(me, child, g.base, why);
+            let r = if let Some(p) = find(g.base) {
+                match p.kind {
+                    mapcore::Kind::Anon { shared: true }
+                    | mapcore::Kind::File { shared: true }
+                    | mapcore::Kind::Hole => share(clone_mode::SHARE),
+                    mapcore::Kind::Anon { shared: false } => {
+                        let new = mapcore::fork::made_for(made, p.vmo, &mut ());
+                        sys::process_map(child, new, g.base, g.off, g.len, g.perms)
+                    }
+                    mapcore::Kind::File { shared: false } => share(by_ceiling(g)),
+                }
+            } else {
+                share(by_ceiling(g))
+            };
+            if r.status != 0 {
+                return Err(r.status);
+            }
+        }
+        let sp = ((ctx as usize).wrapping_sub(4096) & !15) as u64;
+        crate::sigthread::stop_an_unstarted_child(child);
+        let r = sys::process_start_features(
+            child,
+            os_fork_child_entry as *const () as usize as u64,
+            sp,
+            0,
+            ctx as u64,
+            start_features::NO_BOOTSTRAP,
+        );
+        if r.status != 0 {
+            return Err(r.status);
+        }
+        Ok(())
+    };
+    // (the child has its PID from the start of this: a signal to it may end it at any step, and every step then answers BAD_STATE. Such a
+    // child was made, and has ended of the signal, OD493; BAD_STATE for a child that lives is a failure like any other)
+    if let Err(status) = clone_and_start() {
+        let ended = CHILD_CONN.load(Ordering::SeqCst) != 0
+            && status == rt::abi::status::Status::BadState.code()
+            // (changes nothing: a child that lives is refused for the address)
+            && sys::process_unmap(child, 1).status == status;
+        if !ended {
+            return Err(aborted(mem_errno(status)));
+        }
     }
     drop(quiet);
     drop(children);

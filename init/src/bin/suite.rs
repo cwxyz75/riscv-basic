@@ -70227,8 +70227,11 @@ fn serve_spawns(
         // (a start in flight at its caller's `exec`: the program that asked has ended, and the one started is bound and runs, as with a
         // shell's launcher)
         let st = rt::service::answer(ch, r.a3 as u64, &m, &[p]).status;
-        // (the kernel closes the handle of a reply nobody waits for)
-        if st != S::CallerGone.code() {
+        // (an asker that has ended is one of two answers, by how far its end had got (`channel_reply`, SYSCALLS.md): CALLER_GONE, and the
+        // kernel closed the handle, or PEER_CLOSED, once its handles were closed, and the handle is still this server's)
+        if st == S::PeerClosed.code() {
+            sys::handle_close(p);
+        } else if st != S::CallerGone.code() {
             ensure_eq!(st, 0, "the spawn reply");
         }
         served += 1;
