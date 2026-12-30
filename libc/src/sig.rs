@@ -2176,6 +2176,13 @@ fn discard_and_rearm(t: &mut Held<'_>, sig: c_int) {
     }
 }
 
+/// A handler is new: a signal still pending for the process (a stop's by default wakes no thread for good) goes to a thread that can take it.
+fn offer_to_handler(t: &mut Held<'_>, sig: c_int) {
+    if t.handler[sig as usize] > SIG_IGN {
+        crate::sigsend::route(t, sig);
+    }
+}
+
 /// The children that have ended are recorded under the disposition of `SIGCHLD` they ended under, before it changes.
 fn before_disposition(sig: c_int) {
     if sig == SIGCHLD {
@@ -2219,6 +2226,7 @@ pub unsafe extern "C" fn sigaction(
         t.handler[sig as usize] = handler;
         t.mask[sig as usize] = mask;
         t.flags[sig as usize] = flags;
+        offer_to_handler(&mut t, sig);
     }
     let now = (
         t.handler[sig as usize],
@@ -2273,6 +2281,7 @@ pub extern "C" fn signal(sig: c_int, h: Handler) -> Handler {
     t.handler[sig as usize] = h;
     t.mask[sig as usize] = 0;
     t.flags[sig as usize] = SA_RESTART;
+    offer_to_handler(&mut t, sig);
     drop(t);
     if !told_of(sig, (h, 0, SA_RESTART), was) {
         errno::set(12);
