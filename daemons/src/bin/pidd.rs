@@ -313,6 +313,7 @@ impl Pidd {
             || token_koid == conn_end
             || token_koid == 0
             || self.tokens.contains_key(&token_koid)
+            || self.ends.contains(&token_end)
         {
             return fail(status::BAD_REQUEST);
         }

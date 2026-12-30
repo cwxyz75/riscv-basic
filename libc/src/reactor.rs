@@ -15,7 +15,7 @@
 //!
 //! **Locks.** `DRAIN` (one reader of the connection at a time, so that what it says is recorded in the order it was written). The order is
 //! `DRAIN`, then `spawn`'s `CHILDREN`, then `sig`'s `VFORK_SAVED`, then `sig`'s `TABLE` (each may be taken with those before it held, none
-//! with one after it). Nothing that holds `CHILDREN` or `TABLE` calls into this module. Nothing under `DRAIN` waits for a client or for time: the
+//! with one after it). Nothing that holds `CHILDREN` or `TABLE` calls into this module, but for [`refused`], one load. Nothing under `DRAIN` waits for a client or for time: the
 //! one call made under it (an `ACK` whose write was refused) is answered at once.
 
 use crate::sync::Mutex;

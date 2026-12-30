@@ -2326,11 +2326,13 @@ fn wait_for_a_handler() -> c_int {
         // (read before the look: what it, or another thread's, brings after this ends the wait below)
         let change = crate::reactor::changes();
         crate::reactor::check();
-        // (what is due runs, whatever else could not be asked for)
+        // (what is due runs, whatever else could not be asked for: read first, so that a refusal that comes with a signal after the
+        // delivery is found by the next pass, which the refusal wakes)
+        let refused = crate::reactor::refused();
         if deliver().ran {
             return EINTR;
         }
-        if crate::reactor::refused() {
+        if refused {
             return 12;
         }
         if matches!(wait_change(change, u64::MAX, false), Wait::Interrupted) {
