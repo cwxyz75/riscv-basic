@@ -2317,6 +2317,8 @@ pub unsafe extern "C" fn getrlimit(resource: c_int, rlim: *mut [u64; 2]) -> c_in
 /// what `getrlimit` says is accepted (nothing changes) and any other value is `EPERM`: only the job's maker can change a limit.
 #[no_mangle]
 pub unsafe extern "C" fn setrlimit(resource: c_int, rlim: *const [u64; 2]) -> c_int {
+    // (RLIMIT_CPU takes the signal table's lock and may start the watchdog)
+    let _entry = crate::sig::enter();
     let mut cur = [0u64; 2];
     if getrlimit(resource, &mut cur) != 0 {
         return -1;

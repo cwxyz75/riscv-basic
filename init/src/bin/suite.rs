@@ -72299,14 +72299,15 @@ fn two_threads_signalling_a_third_lose_nothing() -> Outcome {
 }
 
 /// SGN4: a signal sent between a thread's look for signals and its sleep (a hook widens the gap) ends the sleep: `pause`, `read`, `sigsuspend`; and one
-/// sent after the last look of a delivery, before the library is left, is delivered to a thread that then calls nothing.
+/// sent after the last look of a delivery, before the library is left, is delivered to a thread that then calls nothing; so is one left pending at a `longjmp` or a callback.
 fn a_signal_between_the_check_and_the_sleep_is_not_lost() -> Outcome {
     sigasync_case(
         b"gap",
         "sent between the check and the sleep, wait 0: -1 EINTR 1, ran 1\n\
          sent between the check and the sleep, wait 1: -1 EINTR 1, ran 1\n\
          sent between the check and the sleep, wait 2: -1 EINTR 1, ran 1\n\
-         sent as the library was left: ran 1\n",
+         sent as the library was left: ran 1\n\
+         left pending: after a jump ran 1, in a callback ran 1\n",
     )
 }
 

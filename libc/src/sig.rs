@@ -322,9 +322,18 @@ pub(crate) extern "C" fn flush() {
 
 /// Call back into the program from inside an entry (a comparison, an `atexit` function, ...): the program's code is at depth 0.
 pub(crate) fn callback<R>(f: impl FnOnce() -> R) -> R {
+    callback_after(0, f)
+}
+
+/// [`callback`], where a delivery has seen the signals of `seen` pending and leaves them for later.
+fn callback_after<R>(seen: u64, f: impl FnOnce() -> R) -> R {
     let me = me();
-    let depth = me.depth.swap(0, Ordering::Relaxed);
+    let depth = me.depth.swap(0, Ordering::SeqCst);
     let effect = me.effect.load(Ordering::Relaxed);
+    // (what was sent while the depth was raised: its stop resumed this thread, and the program's code may run long before the next look)
+    if pending() & !me.mask.load(Ordering::Relaxed) & !seen != 0 {
+        flush();
+    }
     let r = f();
     me.depth.store(depth, Ordering::Relaxed);
     me.effect.store(effect, Ordering::Relaxed);
@@ -365,6 +374,8 @@ pub(crate) fn fork_child_depth(depth: u32) {
     me.depth.store(depth, Ordering::Relaxed);
     me.effect.store(0, Ordering::Relaxed);
     me.ran.store(0, Ordering::Relaxed);
+    // (the child's own signals sent since it cleared its parent's: their stops found the depth raised)
+    flush();
 }
 
 // ---- jumps ----
@@ -449,6 +460,8 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
     }
     // (a jump out of a server call leaves what an asynchronous cancellation waited for: nothing else would look again)
     crate::cancel::act_if_async();
+    // (what was sent while the depth was raised, here or in the entry the jump leaves behind)
+    flush();
 }
 
 /// `sigsetjmp`'s half before the registers are saved: the mask, if asked, in the words after the depth. Returns `env` (the macro names it once).
@@ -1563,7 +1576,8 @@ fn deliver_pass(mut look: bool, inner: bool, out: &mut Delivered) -> u64 {
             }
             return u64::MAX;
         }
-        let mut left = 0;
+        // (what is pending and stays so: what is sent after the lock is let go is not among it)
+        let seen;
         let taken = {
             let mut t = TABLE.lock();
             // (a thread with four calls parked runs no more handlers until one ends, so that none of them is abandoned: OD454)
@@ -1576,16 +1590,14 @@ fn deliver_pass(mut look: bool, inner: bool, out: &mut Delivered) -> u64 {
             let (mut own, mut blocked) = (mine, mask | excluded);
             let ready = t.take_ready(&mut own, &mut blocked, SA_NODEFER, SA_RESETHAND);
             me.pending.fetch_and(!(mine & !own), Ordering::SeqCst);
-            if ready.is_none() {
-                // (under the lock: what is sent after this is not among them)
-                left = (t.pending | me.pending.load(Ordering::SeqCst)) & !mask;
-            }
             // (a timer's signal is being taken: what gathered meanwhile is its overrun, and it may raise the signal again. Under the same hold)
-            ready.map(|r| {
+            let taken = ready.map(|r| {
                 let from = (mine & !own & bit(r.sig) != 0).then(crate::thread::my_tid);
                 let got = instance(&mut t, r.sig, from, me);
                 (r, blocked, got)
-            })
+            });
+            seen = t.pending | me.pending.load(Ordering::SeqCst);
+            taken
         };
         let Some((
             cfmt::sigtab::Ready {
@@ -1598,7 +1610,7 @@ fn deliver_pass(mut look: bool, inner: bool, out: &mut Delivered) -> u64 {
             got,
         )) = taken
         else {
-            return left;
+            return seen & !mask;
         };
         if flags & SA_RESETHAND != 0 {
             child_sets(sig); // (a `vfork` child that took it has reset the disposition)
@@ -1642,7 +1654,7 @@ fn deliver_pass(mut look: bool, inner: bool, out: &mut Delivered) -> u64 {
                 }
                 // (the handler is the program's code: depth 0, and what it calls is an entry of its own)
                 me.nest.fetch_add(1, Ordering::Relaxed);
-                callback(|| {
+                callback_after(seen, || {
                     let mut call = || {
                         if flags & SA_SIGINFO != 0 {
                             // SAFETY: a function pointer the program registered with `sigaction` and `SA_SIGINFO`: three arguments.

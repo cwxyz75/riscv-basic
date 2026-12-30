@@ -2,6 +2,8 @@
 // --sigasync-c`, `sigasync.expected`); `spin`, `two` and `gap` are the suite's (`gap` widens, with a hook of this library's, the time between a
 // thread's look for signals and its sleep).
 #define _GNU_SOURCE
+#include <search.h>
+#include <setjmp.h>
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
@@ -19,6 +21,8 @@
 #ifndef STANDALONE
 extern void __os_sleep_gap(volatile int *entered, int ms);
 extern void __os_leave_gap(volatile int *entered, int ms, int sig);
+extern void __os_pend_quietly(int sig);
+extern void tdestroy(void *root, void (*free_node)(void *));
 extern uint64_t __os_test_debug_stat(uint64_t which, uint64_t arg);
 extern int __os_test_refuse_library_thread(int watchdog);
 #endif
@@ -392,6 +396,35 @@ static void leaving_gap(void) {
     printf("sent as the library was left: ran %d\n", atomic_load(&left_saw));
 }
 
+static int node_before;
+static volatile int node_saw;
+
+static int node_cmp(const void *a, const void *b) {
+    return a < b ? -1 : a > b;
+}
+
+static void node_free(void *key) {
+    (void)key;
+    node_saw = atomic_load(&usr2s) != node_before;
+}
+
+// A signal left pending with no look to come is delivered when the program's code runs again: after a jump, and in a callback.
+static void unlooked(void) {
+    jmp_buf env;
+    int before = atomic_load(&usr2s);
+    if (!setjmp(env)) {
+        __os_pend_quietly(SIGUSR2);
+        longjmp(env, 1);
+    }
+    int jumped = atomic_load(&usr2s) != before;
+    void *root = 0;
+    CHECK(tsearch((void *)1, &root, node_cmp) != 0);
+    node_before = atomic_load(&usr2s);
+    __os_pend_quietly(SIGUSR2);
+    tdestroy(root, node_free);
+    printf("left pending: after a jump ran %d, in a callback ran %d\n", jumped, node_saw);
+}
+
 static void *armed_spinner(void *arg) {
     if (arg) {
         __os_test_debug_stat(447, 1);
@@ -455,6 +488,7 @@ int sigasync_test(const char *what) {
     } else if (!strcmp(what, "gap")) {
         gap();
         leaving_gap();
+        unlooked();
     } else if (!strcmp(what, "count")) {
         count();
     } else if (!strcmp(what, "refused")) {
