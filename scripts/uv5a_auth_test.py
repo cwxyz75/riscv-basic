@@ -87,7 +87,11 @@ def login(s, name, password, what):
     s.lines_are([b"login: " + name], what)
     s.at(b"password: ", what)
     s.say(password + b"\n")
-    s.lines_are([b"password: "], what)  # (the password is not echoed)
+    # (the password is not echoed. The session manager logs a login on the kernel's console, which may get there before the terminal's
+    # server has written the end of the prompt's line: two writers, one serial line)
+    got = s.next_line(what)
+    if got not in (b"password: ", b"password: sessiond: login: " + name):
+        fail(s, f"{what}: expected the password prompt's line, got {got!r}")
 
 
 def refused_login(s, name, password, what):
