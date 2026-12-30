@@ -352,7 +352,7 @@ def attempt(unmet, check, *args, **kwargs):
     the ones after it (each would cost a run of the gate to find)."""
     try:
         check(*args, **kwargs)
-    except (SystemExit, subprocess.TimeoutExpired, AssertionError) as e:
+    except (SystemExit, subprocess.TimeoutExpired, AssertionError, OSError, UnicodeDecodeError) as e:
         unmet.append(str(e))
 
 
@@ -597,6 +597,13 @@ def self_test():
     for n in cases():
         k, _, t = n.partition("/")
         assert k in ("mmap", "munmap", "fork", "pthread_atfork") and t, n
+    if fetched():
+        for n in cases():
+            assert os.path.isfile(os.path.join(SRC, "conformance", "interfaces", n + ".c")), n
+        if os.path.exists(PSHARED_EXPECTED):
+            # (the group is validated, and so built and run, once its transcript is committed)
+            for n in pshared_cases():
+                assert os.path.isfile(os.path.join(SRC, "conformance", "interfaces", n + ".c")), n
     # (from here every transcript is compared before any failure is said)
     unmet = []
     for check in (malloc_c_expected, fdthreads_c_expected, files_c_expected, sockets_c_expected, rwlock_c_expected, tls_c_expected, wait_self_test):
@@ -608,12 +615,6 @@ def self_test():
             raise SystemExit("\n".join(unmet))
         print("posix_tests: sources not fetched; list only")
         return
-    for n in cases():
-        assert os.path.isfile(os.path.join(SRC, "conformance", "interfaces", n + ".c")), n
-    if os.path.exists(PSHARED_EXPECTED):
-        # (the group is validated, and so built and run, once its transcript is committed)
-        for n in pshared_cases():
-            assert os.path.isfile(os.path.join(SRC, "conformance", "interfaces", n + ".c")), n
     if linux():
         attempt(unmet, pts_expected)
         attempt(unmet, pts_expected, True)

@@ -114,6 +114,7 @@ static pid_t start_forked(const struct pts_case *c) {
     pid_t pid = fork();
     if (pid < 0) {
         printf("%s: fork failed, errno %d\n", c->name, errno);
+        fflush(stdout);
         return -1;
     }
     if (pid == 0) {
@@ -127,6 +128,7 @@ static pid_t start_forked(const struct pts_case *c) {
 static int report(const struct pts_case *c, pid_t pid, int st) {
     if (pid <= 0) {
         printf("%s: wait failed\n", c->name);
+        fflush(stdout);
         return -1;
     }
     int code = WIFEXITED(st) ? WEXITSTATUS(st) : 100;
@@ -355,9 +357,9 @@ int pts_test(int argc, char **argv) {
     int timers = argc > 2 && strcmp(argv[2], "timers") == 0;
     if (forks || signals || timers) {
         /* (the cases of these groups run in children forked from this program and inherit its stream. Its buffering is set here, before anything
-         * is written: `setvbuf` on a stream already written to is undefined, and after it glibc writes the next line at once, so a line a case
+         * is written: `setvbuf` on a stream already written to is undefined, and after it glibc wrote a case's first line out early, so one
          * printed before its own `fork` came out once where the buffer's copy comes out twice. The runner flushes before every fork and after
-         * every verdict.) */
+         * every line of its own.) */
         static char buf[1 << 14];
         setvbuf(stdout, buf, _IOFBF, sizeof buf);
     }
