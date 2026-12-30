@@ -109,6 +109,11 @@ pub struct SignalState {
     pub cleanup: AtomicUsize,
     /// SGN5: the thread sleeps (or is about to) until a wall-clock time: the signal thread interrupts it at a step of the clock.
     pub realwait: AtomicU32,
+    /// Counts the wakes for a child this thread has had (it sleeps on it), and how many waits for one it is inside.
+    pub child_word: AtomicU32,
+    pub child_waits: AtomicU32,
+    /// The signals the C library counts this thread as not blocking, in its count of who could take each (SGN7).
+    pub counted: AtomicU64,
     /// The ids of the calls the thread keeps parked (at most four), and how many.
     pub parked: [AtomicU64; PARKED],
     pub nparked: AtomicU32,
@@ -145,6 +150,9 @@ impl SignalState {
             awaiting: AtomicU64::new(0),
             listed: AtomicU64::new(0),
             cleanup: AtomicUsize::new(0),
+            counted: AtomicU64::new(0),
+            child_word: AtomicU32::new(0),
+            child_waits: AtomicU32::new(0),
         }
     }
 }

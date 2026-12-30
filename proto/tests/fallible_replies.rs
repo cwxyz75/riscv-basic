@@ -76,8 +76,8 @@ fn one_encoder_of_every_protocol_is_all_or_nothing() {
         devmgr::encode_list_pci_reply_into(b, 1, &entries).map_err(|_| NoMemory)
     });
     // spawn
-    sweep_into(&spawn::encode_signal(1, 2, 3).unwrap(), |b| {
-        spawn::encode_signal_into(b, 1, 2, 3)
+    sweep_into(&spawn::encode_term(1, 2, 3).unwrap(), |b| {
+        spawn::encode_term_into(b, 1, 2, 3)
     });
     // file
     let reply = file::Reply {

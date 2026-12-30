@@ -35,6 +35,9 @@ pub fn init(conn: u64) {
         PPID.store(h.ppid, Ordering::Relaxed);
         PGRP.store(h.pgid, Ordering::Relaxed);
     });
+    // (what was kept for this program before it started)
+    crate::reactor::drain();
+    crate::sig::deliver();
 }
 
 /// The connection to the server (0: none).
@@ -55,21 +58,66 @@ pub fn pgrp() -> u32 {
     PGRP.load(Ordering::Relaxed)
 }
 
-/// Tell the server what this process catches, ignores and blocks, if it has changed. (A server that cannot take it now is told at the next
-/// change or `fork`.)
-pub fn publish() {
+/// The server has said this process has a new parent (the old one ended).
+pub fn set_ppid(p: u32) {
+    PPID.store(p, Ordering::Relaxed);
+}
+
+/// The process group is `g` now.
+pub fn set_pgrp(g: u32) {
+    PGRP.store(g, Ordering::Relaxed);
+}
+
+/// `fork` holds what was told over the copy of the memory: the signal thread takes it. Order: before `reactor`'s `DRAIN` and `sig`'s `TABLE`.
+pub(crate) fn fork_lock() -> impl Sized {
+    TOLD.lock()
+}
+
+/// In a `fork` child: let go of it.
+pub(crate) fn fork_child_unlock() {
+    // SAFETY: the calling thread is the copy of the one that holds it (its guard is the parent's and is never dropped here).
+    unsafe { TOLD.force_unlock() };
+}
+
+/// Tell the server what this process catches, ignores and blocks, if it has changed. False: it could not be told (it is at the next
+/// change or `fork`).
+pub fn publish() -> bool {
     let c = conn();
     // (a `vfork` child's changes are undone when it goes: they are the program's it starts, not this process's)
     if c == 0 || crate::spawn::in_vfork_child() {
-        return;
+        return true;
     }
     crate::sig::quietly(|| {
         let mut told = TOLD.lock();
         let now = crate::sig::sets();
-        if *told != now && rt::pid::sets(c, now.0, now.1, now.2).is_ok() {
+        if *told == now {
+            return true;
+        }
+        let ok = rt::pid::sets(c, now.0, now.1, now.2).is_ok();
+        if ok {
             *told = now;
         }
-    });
+        ok
+    })
+}
+
+/// [`publish`] by the signal thread: not if another thread is telling, which it would wait for. False: it has not been told.
+pub fn try_publish() -> bool {
+    let c = conn();
+    if c == 0 {
+        return true;
+    }
+    let Some(mut told) = TOLD.try_lock() else {
+        return false;
+    };
+    let now = crate::sig::sets();
+    if *told != now {
+        if rt::pid::sets(c, now.0, now.1, now.2).is_err() {
+            return false;
+        }
+        *told = now;
+    }
+    true
 }
 
 /// A `fork` child: the connection that was reserved for it in place of its parent's, which it closes (its copy), and its numbers.

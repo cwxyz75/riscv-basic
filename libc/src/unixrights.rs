@@ -430,6 +430,7 @@ pub(crate) unsafe fn sendmsg(
     name: *const c_void,
     namelen: u32,
     fds: &[c_int],
+    cred: bool,
 ) -> isize {
     let fail = |e: c_int| -> isize {
         errno::set(e);
@@ -467,7 +468,11 @@ pub(crate) unsafe fn sendmsg(
             Err(e) => fail(e),
         }
     } else {
-        crate::unix::send_msg_rights(&u, iov, flags, name, namelen, bundle)
+        let with = crate::unix::Ancillary {
+            rights: Some(bundle),
+            cred,
+        };
+        crate::unix::send_msg_ancillary(&u, iov, flags, name, namelen, with)
     };
     if r >= 0 {
         // (what was sent: a file with no stream of its own is written at its end by both sides from now on)

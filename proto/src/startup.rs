@@ -128,9 +128,6 @@ pub enum Role {
     /// The channel a program asks the shell on to start another program (UV8, OD118): `proto::spawn`. Present only when the
     /// starter granted it; a child's own grant is never wider than its parent's.
     ServiceSpawn = 41,
-    /// The channel a program receives signals on (S11, OD119): the shell writes one message per signal, the program's libc
-    /// reads it where the program waits. Present whenever the program has a spawn grant.
-    SignalChannel = 42,
     /// A debug resource (HD4): the authority to write to the kernel's console and read its counters. Given only to the programs that need it (the
     /// kernel sends one to `init` and the test harness's programs, AC1; no call makes one); a program without one cannot print through `debug_write` or
     /// forge a `##TEST` line.
@@ -245,7 +242,6 @@ impl Role {
             Role::ProcDir => 39,
             Role::ServiceTerm => 40,
             Role::ServiceSpawn => 41,
-            Role::SignalChannel => 42,
             Role::Debug => 43,
             Role::DeviceIrqConfig => 44,
             Role::DeviceDomain => 53,
@@ -311,7 +307,6 @@ impl Role {
             39 => Role::ProcDir,
             40 => Role::ServiceTerm,
             41 => Role::ServiceSpawn,
-            42 => Role::SignalChannel,
             43 => Role::Debug,
             44 => Role::DeviceIrqConfig,
             53 => Role::DeviceDomain,

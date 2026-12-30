@@ -2,7 +2,7 @@
 //! reaps and reparenting, the scope view against a climb of the parent chain, the work count and the allocation sweep.
 
 use pidtable::{
-    flags, Disposition, Error, Pid, ScopeId, State, Table, INIT, MAX_DEPTH, ROOT_SCOPE,
+    flags, Disposition, Error, Message, Pid, ScopeId, State, Table, INIT, MAX_DEPTH, ROOT_SCOPE,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -82,6 +82,7 @@ impl Model {
         let p = self.procs.get_mut(&pid).unwrap();
         p.state = State::Exited(code.unwrap_or(0));
         let (ppid, sid, auto) = (p.ppid, p.sid, p.autoreap);
+        // (a parent that ignores SIGCHLD: the child goes as it ends)
         let ignored = self.procs.get(&ppid).is_some_and(|x| x.ignores_chld);
         let heir = self.starter.get(&sid).copied().unwrap_or(INIT);
         let heir = match self.procs.get(&heir) {
@@ -95,10 +96,13 @@ impl Model {
             .map(|(k, _)| *k)
             .collect();
         for k in kids {
+            // (`init` hears of no children: what goes to it is reaped as it ends; any other heir reaps what it is told of, unless it
+            // ignores SIGCHLD)
+            let heir_ignores = self.procs.get(&heir).is_some_and(|h| h.ignores_chld);
             let c = self.procs.get_mut(&k).unwrap();
             c.ppid = heir;
-            c.autoreap = true;
-            if matches!(c.state, State::Exited(_)) {
+            c.autoreap |= heir == INIT;
+            if matches!(c.state, State::Exited(_)) && (heir == INIT || heir_ignores) {
                 self.remove(k);
             }
         }
@@ -191,9 +195,16 @@ fn check(t: &Table<()>, m: &Model) {
     }
 }
 
+/// The list work done, and everything owed to the connections written and acknowledged.
 fn drain(t: &mut Table<()>, rng: &mut Rng) {
     while t.busy() {
         t.step(1 + rng.next(3) as usize, &mut |_, _| {});
+    }
+    while let Some((pid, m)) = t.next_message() {
+        t.written(pid, m, &mut |_, _| {});
+        if let Message::Signal(s) = m {
+            t.ack(pid, 1 << (s - 1));
+        }
     }
 }
 
@@ -344,30 +355,34 @@ fn a_new_scope_past_depth_32_is_refused_and_leaves_nothing() {
     t.reserve(at, 0, ()).unwrap();
 }
 
+fn told(t: &mut Table<()>, caller: Pid, target: Pid, sig: u32) -> Result<Disposition, Error> {
+    t.signal(caller, target, sig).map(|x| x.0)
+}
+
 #[test]
 fn signals_follow_the_sets() {
     let mut t = Table::new(()).unwrap();
     let a = t.reserve(INIT, 0, ()).unwrap();
     t.bind(a).unwrap();
     let term = 1u64 << 14;
-    assert_eq!(t.signal(INIT, a, 15), Ok(Disposition::Default));
+    assert_eq!(told(&mut t, INIT, a, 15), Ok(Disposition::Default));
     t.set_sets(a, term, 1 << 1, 1 << 9).unwrap();
     let child = t.reserve(a, flags::FORK, ()).unwrap();
     let started = t.reserve(a, 0, ()).unwrap();
     // (not bound yet: all but an ignored signal is kept, whatever the default)
-    assert_eq!(t.signal(a, started, 15), Ok(Disposition::Kept));
-    assert_eq!(t.signal(a, started, 9), Ok(Disposition::Kept));
-    assert_eq!(t.signal(a, started, 2), Ok(Disposition::Ignored));
+    assert_eq!(told(&mut t, a, started, 15), Ok(Disposition::Kept));
+    assert_eq!(told(&mut t, a, started, 9), Ok(Disposition::Kept));
+    assert_eq!(told(&mut t, a, started, 2), Ok(Disposition::Ignored));
     assert_eq!(t.info(started).unwrap().pending, term | 1 << 8);
     t.bind(started).unwrap();
     // (kept before the bind)
-    assert_eq!(t.signal(a, child, 15), Ok(Disposition::Kept));
+    assert_eq!(told(&mut t, a, child, 15), Ok(Disposition::Kept));
     assert_eq!(t.info(child).unwrap().pending, term);
-    assert_eq!(t.signal(a, started, 15), Ok(Disposition::Default));
-    assert_eq!(t.signal(a, started, 2), Ok(Disposition::Ignored));
-    assert_eq!(t.signal(a, started, 10), Ok(Disposition::Kept));
+    assert_eq!(told(&mut t, a, started, 15), Ok(Disposition::Default));
+    assert_eq!(told(&mut t, a, started, 2), Ok(Disposition::Ignored));
+    assert_eq!(told(&mut t, a, started, 10), Ok(Disposition::Kept));
     t.bind(child).unwrap();
-    assert_eq!(t.signal(a, child, 9), Ok(Disposition::Default));
+    assert_eq!(told(&mut t, a, child, 9), Ok(Disposition::Default));
 }
 
 /// The same table, grown to `n` processes: what a registration and a lookup touch.

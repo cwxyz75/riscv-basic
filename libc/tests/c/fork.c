@@ -541,10 +541,12 @@ static int sigwaitevent(void) {
     return used < 60 ? 0 : 3;
 }
 
-/* NR13 (8): a call to the shell has no deadline. The suite answers a signal request after 31 s, past the 30 s the library used to give up at (ETIMEDOUT): the
- * call waits for its reply and succeeds. (`kill` of a pid that is no child of this program goes to the shell.) */
+/* NR13 (8): a call to the shell has no deadline. The suite answers a start request after 31 s, past the 30 s the library used to give up at (ETIMEDOUT):
+ * the call waits for its reply, which says there is no such program. */
 static int shellwait(void) {
-    return kill(12345, SIGUSR1) == 0 ? 0 : 1;
+    char *av[] = {(char *)"nothing", NULL};
+    pid_t p;
+    return posix_spawn(&p, "/bin/nothing", NULL, NULL, av, NULL) == ENOENT ? 0 : 1;
 }
 
 /* STR23 (OD446): `fork` of a process with a writable private mapping of a file, over a disk file and over a /tmp file alike (the suite runs it on both): it worked over /tmp and was ENOMEM over a

@@ -907,8 +907,8 @@ pub(crate) fn pidfd_of(fd: c_int) -> Result<PidView, c_int> {
     }
 }
 
-/// `pidfd_open(pid, flags)`: a descriptor for a child of this process (`ESRCH` for any other process: until the process server can give a handle to a process that is not a child, there
-/// is none to hold, SGN7). `PIDFD_NONBLOCK` is the one flag; the descriptor is close-on-exec, as Linux's is.
+/// `pidfd_open(pid, flags)`: a descriptor for a child of this process, or for another in view (the process server gives the handle, SGN7; `ESRCH` out of view).
+/// `PIDFD_NONBLOCK` is the one flag; the descriptor is close-on-exec, as Linux's is.
 #[no_mangle]
 pub extern "C" fn pidfd_open(pid: c_int, flags: u32) -> c_int {
     let _entry = crate::sig::enter();

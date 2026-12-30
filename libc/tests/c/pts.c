@@ -130,7 +130,7 @@ static void run_timers(int *passed, int *ran) {
         for (int i = 0; i < pts_ncases; i++) {
             const struct pts_case *c = &pts_cases[i];
             if (group_of(c->name) != G_TIMERS || runs_alone(c->name) != alone) continue;
-            if (n == width) wait_one(cases, pids, &n, passed);
+            while (n == width) wait_one(cases, pids, &n, passed); /* (a wait may find none of them) */
             printf("%s: start\n", c->name);
             (*ran)++;
             pid_t pid = start_forked(c);

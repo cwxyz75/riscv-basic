@@ -2,11 +2,5 @@
 timer_create/9-1 `exec`s /bin/sleep, which the suite's memory filesystem does not hold
 timer_getoverrun/2-3 needs _POSIX_REALTIME_SIGNALS: the C library's real-time signals are not queued
 clock_getcpuclockid/5-1 needs setuid and setgid (the C library has one user)
-clock_nanosleep/9-1 the parent signals a forked child: `kill` of another process is SGN7's
-clock_nanosleep/10-1 as clock_nanosleep/9-1
-nanosleep/3-1 as clock_nanosleep/9-1
-nanosleep/5-2 as clock_nanosleep/9-1
-nanosleep/7-1 as clock_nanosleep/9-1
-nanosleep/7-2 as clock_nanosleep/9-1
 clock_getcpuclockid/1-2 asks for a forked child's CPU clock: `clock_getcpuclockid` answers for the caller's own process only
 clock_gettime/4-1 spins for about 100 s of processor time in `clock` calls under the emulator, more than the suite's boots have; the clock it reads is `clock_gettime`'s, which the other cases cover

@@ -65,7 +65,7 @@ pub fn run_main() -> i32 {
         env.var(b"STDOUT") == Some(&b"tty"[..]),
     );
     crate::spawn::init(env.handle(Role::ServiceSpawn).unwrap_or(0));
-    crate::sig::init(env.handle(Role::SignalChannel).unwrap_or(0));
+    crate::sig::init();
     crate::wallclock::init(
         env.handle(Role::Clock).unwrap_or(0),
         env.handle(Role::ClockStep).unwrap_or(0),

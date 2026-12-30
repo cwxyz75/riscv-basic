@@ -25,8 +25,8 @@
 #define CHILDREN 200
 #define EXITERS 50
 #define READS_PER_EXIT 20
-/* a blocked read of a pipe: the try, the signals, the binding, the wait, the unbinding, the signals, and (DSC3) one `object_signals` of the description's event for its
- * flags, since the fork made the pipe's description shared: a read that finds bytes still makes one call */
+/* a blocked read of a pipe: the try, the wait on the pipe itself, and (DSC3) one `object_signals` of the description's event for its flags, since the
+ * fork made the pipe's description shared, with room for what a signal that arrives costs: a read that finds bytes still makes one call */
 #define BLOCKED_READ_CALLS 8
 
 extern char **environ;
@@ -191,9 +191,9 @@ static int fork_child_calls(int fd) {
     return n < 100 ? (int)n : 100;
 }
 
-/* (on the OS only) a process with a signal channel, as a shell's programs have, whose job has no object left for a signal port:
- * a wait that must hear signals beside its objects is refused, a read of one object needs none for its signals (the handler's thread
- * hears them), one for signals alone sleeps on the channel, and a child that cannot be watched is not started */
+/* (on the OS only) a process whose job has no object left for a port: a wait that must have one for its two objects is refused, a read
+ * of one object needs none for its signals (the handler's thread hears them), one for signals alone sleeps on its own word, a child that
+ * cannot be started is refused, and one that can is waited for with no object more (the process server says when it ends) */
 static int no_room(const char *self) {
     int quiet[2], st = 0, n = 0;
     static int made[400][2];
@@ -211,23 +211,19 @@ static int no_room(const char *self) {
     alarm(1);
     r = pause();
     printf("a wait for a signal alone sleeps until the alarm: %d\n", r == -1 && errno == EINTR && alarms == 2);
-    /* (a start needs objects for the descriptors it passes before it needs one for the child's watch: with none left it is refused there, ENOMEM, and the child is
-     * not started either. Pipe ends are given back one at a time until the descriptors fit and the watch does not. The pipes are close-on-exec, so a start
-     * passes none of them: what it needs does not change with what is given back, and no step is larger than the watch's need, so none passes over that point,
-     * wherever what else the process holds (SGN3's signal thread) puts it) */
+    /* (a start needs objects for the descriptors it passes: with none left it is refused, and the child is not started. Pipe ends are given back one at a
+     * time until the descriptors fit. The pipes are close-on-exec, so a start passes none of them: what it needs does not change with what is given back) */
     pid_t k = -1;
-    int seen = 0, given = 0;
-    for (; given < 2 * n && !seen; given++) {
+    int given = 0, refused = 0;
+    for (; given < 2 * n && k < 0; given++) {
         k = spawn_child(self, "stay", 0, quiet[0], -1);
-        if (k != -1 || errno == EAGAIN) seen = 1;
-        else {
-            close(made[given / 2][given % 2]);
-        }
+        if (k >= 0) break;
+        if (!refused) refused = (errno == EAGAIN || errno == ENOMEM || errno == EMFILE) && waitpid(-1, &st, WNOHANG) == -1 && errno == ECHILD;
+        close(made[given / 2][given % 2]);
     }
-    int refused = k == -1 && errno == EAGAIN;
-    if (!refused) printf("DEBUG after %d pipe ends given back: pid %d, errno %d\n", given, (int)k, errno);
-    printf("a child that cannot be watched is not started: %d\n", refused);
-    printf("and is no child: %d\n", waitpid(-1, &st, WNOHANG) == -1 && errno == ECHILD);
+    printf("a child that cannot be started is refused, and is no child: %d\n", refused);
+    int ok = k > 0 && kill(k, SIGKILL) == 0 && waitpid(k, &st, 0) == k && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL;
+    printf("it starts once its descriptors fit, and is waited for: %d\n", ok);
     return 0;
 }
 

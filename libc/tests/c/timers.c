@@ -214,12 +214,24 @@ static int alarm_test(void) {
 }
 
 static int alarmexec_test(const char *self) {
+    int status;
+    /* (a wait for any child that sleeps with two of them running: with no process server it watches both at once) */
+    for (int i = 0; i < 2; i++) {
+        pid_t c = fork();
+        CHECK(c >= 0);
+        if (c == 0) {
+            struct timespec d = ts(50 * MS);
+            nanosleep(&d, 0);
+            _exit(0);
+        }
+    }
+    for (int i = 0; i < 2; i++)
+        CHECK(waitpid(-1, &status, 0) > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     CHECK(alarm(30) == 0);
     pid_t p = fork();
     CHECK(p >= 0);
     if (p == 0)
         _exit(alarm(0) == 0 ? 0 : 1);
-    int status;
     CHECK(waitpid(p, &status, 0) == p && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     printf("fork: the child has no alarm\n");
     fflush(stdout);

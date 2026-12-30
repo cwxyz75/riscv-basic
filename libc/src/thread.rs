@@ -132,6 +132,7 @@ unsafe fn exit_thread(t: *mut Tcb, ret: *mut c_void) -> ! {
     destroy_specifics(t);
     // (never left: the thread ends)
     let _entry = crate::sig::enter();
+    crate::spawn::abandon_waits();
     crate::sigsend::unregister(&(*t).signal, crate::thread::my_tid());
     crate::sigthread::thread_ends();
     crate::poll::retire_thread();
@@ -316,14 +317,8 @@ pub unsafe extern "C" fn pthread_create(
         (*t).posix.fork_handle = dup.a1 as u64;
         (*t).posix.handle.store(handle, Ordering::SeqCst);
     }
-    // (signals: the first thread has a handle by now, the new one has a handle of the library's and is listed before it runs, and with a
-    // shell's channel there is a signal thread to read it while every thread sleeps on its own object)
+    // (signals: the first thread has a handle by now, and the new one has a handle of the library's and is listed before it runs)
     crate::sigsend::first_thread();
-    if crate::sig::channel() != 0 {
-        let e = crate::errno::get();
-        let _ = crate::sigthread::need(false);
-        crate::errno::set(e);
-    }
     let own = rt::sys::handle_duplicate(handle, rt::abi::rights::Rights::SAME.0);
     let listed = own.status == 0
         && crate::sigsend::register(&(*t).signal, own.a1 as u64, r.a2 as u64).is_ok();
