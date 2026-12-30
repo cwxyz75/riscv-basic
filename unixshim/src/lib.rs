@@ -223,6 +223,9 @@ pub const WIRE_VERSION: u8 = HELLO_VERSION_ONE_QUEUE;
 /// The version byte of a datagram's header (it did not change with the hello: OQ3).
 pub const DGRAM_VERSION: u8 = 1;
 
+/// A datagram's header whose message's **last handle is the sender's ticket** (`SCM_CREDENTIALS`, SGN7): [`DGRAM_VERSION`]'s layout.
+pub const DGRAM_WITH_TICKET: u8 = 2;
+
 /// The first version byte of a hello of the **one-queue design** (OQ3, OD464): a stream's hello carries one handle, its socket end, where version 1's carried two (the socket end and the side
 /// channel).
 pub const HELLO_VERSION_ONE_QUEUE: u8 = 2;
@@ -337,7 +340,7 @@ pub fn encode_dgram_header(from: &Addr, out: &mut Vec<u8>) -> Result<(), i32> {
 /// A datagram message read back: the sender's address and where the bytes start, or `None` for a message no sender here would make (a holder of the node's handle may write
 /// anything: the receiver drops it).
 pub fn decode_dgram(b: &[u8]) -> Option<(Addr, usize)> {
-    if b.len() < 4 || b[0] != DGRAM_VERSION {
+    if b.len() < 4 || (b[0] != DGRAM_VERSION && b[0] != DGRAM_WITH_TICKET) {
         return None;
     }
     let n = usize::from(u16::from_le_bytes([b[2], b[3]]));

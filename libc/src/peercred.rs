@@ -1,0 +1,85 @@
+//! `SO_PEERCRED` and `SCM_CREDENTIALS` (SGN7, SKT8 item 7). The kernel does not vouch for a sender, so the process server does: the one to be named
+//! gets a one-use **ticket** from its own connection (`TICKET`) and gives it to the other side, which asks who got it (`WHO`) when it first wants
+//! to know. A stream's or sequenced-packet's `connect` sends its ticket in the hello, with the end of a channel on which `accept` answers with its
+//! own. The uid and gid are the session's (the asker's own) and are **not authority**.
+
+use crate::pids;
+
+/// Who is at the other end of a socket.
+pub(crate) enum Cred {
+    /// Nobody known: not connected, or the other side had no process server, or the socket came from another process.
+    Unknown,
+    /// This process's number.
+    Known(u32),
+    /// The other side's ticket, not asked about yet.
+    Ticket(u64),
+    /// The end of the channel on which the other side's ticket comes when it accepts.
+    Reply(u64),
+}
+
+impl Drop for Cred {
+    fn drop(&mut self) {
+        if let Cred::Ticket(h) | Cred::Reply(h) = *self {
+            rt::sys::handle_close(h);
+        }
+    }
+}
+
+impl Cred {
+    /// The other side's PID, 0 when it is not known (yet).
+    pub(crate) fn pid(&mut self) -> u32 {
+        if let Cred::Reply(ch) = *self {
+            let mut h = [0u64; 1];
+            let r = rt::sys::channel_read(ch, core::ptr::null_mut(), 0, h.as_mut_ptr(), 1);
+            if r.status == 0 && r.a2 == 1 {
+                *self = Cred::Ticket(h[0]);
+            } else if r.status == rt::abi::status::Status::ShouldWait.code() {
+                return 0;
+            } else {
+                *self = Cred::Unknown;
+            }
+        }
+        if let Cred::Ticket(t) = *self {
+            // (`WHO` consumes the ticket: it is no longer this value's to close)
+            core::mem::forget(core::mem::replace(self, Cred::Unknown));
+            let pid = who(t);
+            if pid != 0 {
+                *self = Cred::Known(pid);
+            }
+        }
+        match *self {
+            Cred::Known(p) => p,
+            _ => 0,
+        }
+    }
+}
+
+/// A ticket that names this process; none where there is no process server.
+pub(crate) fn ticket() -> Option<u64> {
+    match pids::conn() {
+        0 => None,
+        pidd => rt::pid::ticket(pidd).ok(),
+    }
+}
+
+/// Who got the ticket `t`, which is consumed; 0 when the server does not say.
+pub(crate) fn who(t: u64) -> u32 {
+    match pids::conn() {
+        0 => {
+            rt::sys::handle_close(t);
+            0
+        }
+        pidd => rt::pid::who(pidd, t).unwrap_or(0),
+    }
+}
+
+/// The `struct ucred` of `pid`: `{pid, uid, gid}`, with Linux's answer (0, -1, -1) for a peer not known.
+pub(crate) fn ucred(pid: u32) -> [u32; 3] {
+    if pid == 0 {
+        return [0, u32::MAX, u32::MAX];
+    }
+    // (one session, one user: the peer's are the asker's)
+    // SAFETY: neither takes a pointer.
+    let (uid, gid) = unsafe { (crate::compat::getuid(), crate::compat::getgid()) };
+    [pid, uid, gid]
+}

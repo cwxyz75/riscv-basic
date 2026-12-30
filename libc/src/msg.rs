@@ -1,7 +1,7 @@
 //! `sendmsg`, `recvmsg`, `sendmmsg` and `recvmmsg` (SKT4): the vectored socket calls, each a loop over the one-message calls of `socket.rs` (`send_fd`, `recv_fd`), which move a
 //! message's segments in one `socket_writev` or `socket_readv`. **Ancillary data** (SKT8) is `SCM_RIGHTS` over AF_UNIX (`unixrights.rs`, `unixshim::streamrights`): a `sendmsg` whose control
-//! holds one sends the descriptors with the message, and a `recvmsg` with room for them installs them. Any other control message of `SOL_SOCKET` is `EINVAL` (`SCM_CREDENTIALS` too,
-//! until the process server vouches for a sender, SGN6), and a `recvmsg` of another socket returns `msg_controllen` 0. `readv` and `writev` are in `search.rs`.
+//! holds one sends the descriptors with the message, and a `recvmsg` with room for them installs them. `SCM_CREDENTIALS` must say the sender's own numbers (else `EPERM`) and is vouched
+//! for by the process server (`peercred.rs`). Any other control message of `SOL_SOCKET` is `EINVAL`, and a `recvmsg` of another socket returns `msg_controllen` 0. `readv` and `writev` are in `search.rs`.
 
 use crate::errno;
 use crate::socket::{
@@ -56,24 +56,51 @@ unsafe fn send_one(fd: c_int, m: &MsgHdr, flags: c_int) -> isize {
         Ok(v) => v,
         Err(e) => return failn(e),
     };
-    // (the control messages: `SCM_RIGHTS` of descriptors, which another kind of socket does not know)
+    // (the control messages: `SCM_RIGHTS` of descriptors and `SCM_CREDENTIALS`, which another kind of socket does not know)
+    let mut cred = false;
     if !m.msg_control.is_null() && m.msg_controllen != 0 {
         // (a length no slice can have is `EINVAL`, as Linux's `msg_controllen` bound is)
         if m.msg_controllen > isize::MAX as usize {
             return failn(EINVAL);
         }
         let ctl = core::slice::from_raw_parts(m.msg_control as *const u8, m.msg_controllen);
-        match unixshim::rights::parse_control(ctl) {
-            Ok(fds) if !fds.is_empty() => {
-                return crate::unixrights::sendmsg(fd, iov, flags, m.msg_name, m.msg_namelen, &fds)
-            }
-            Ok(_) => {}
+        let fds = match unixshim::rights::parse_control(ctl) {
+            Ok(fds) => fds,
             Err(e) => return failn(e),
+        };
+        if let Some(said) = unixshim::rights::control_creds(ctl) {
+            if crate::fd::unix_of(fd).is_none() {
+                return failn(EINVAL);
+            }
+            // (a sender says only what it is: another's numbers are refused)
+            if said != crate::peercred::ucred(crate::sig::getpid() as u32) {
+                return failn(1); // (EPERM)
+            }
+            cred = true;
+        }
+        if !fds.is_empty() {
+            return crate::unixrights::sendmsg(
+                fd,
+                iov,
+                flags,
+                m.msg_name,
+                m.msg_namelen,
+                &fds,
+                cred,
+            );
         }
     }
     if let Some(u) = crate::fd::unix_of(fd) {
         if !u.is_connected_stream() {
-            return crate::unix::send_msg(&u, iov, flags, m.msg_name, m.msg_namelen);
+            let with = crate::unix::Ancillary { rights: None, cred };
+            return crate::unix::send_msg_ancillary(
+                &u,
+                iov,
+                flags,
+                m.msg_name,
+                m.msg_namelen,
+                with,
+            );
         }
     }
     let to = if m.msg_name.is_null() || m.msg_namelen == 0 {
@@ -99,6 +126,7 @@ const MSG_CMSG_CLOEXEC: c_int = 0x4000_0000;
 /// of it. `cut`: a `MSG_PEEK` met rights, which stay queued and are not given. A message that had rights and no room for them closes them and says `MSG_CTRUNC`, as Linux does.
 unsafe fn give_control(
     m: &mut MsgHdr,
+    creds: Option<[u32; 3]>,
     rights: Option<crate::unixrights::Bundle>,
     cut: bool,
     flags: c_int,
@@ -110,15 +138,29 @@ unsafe fn give_control(
     };
     m.msg_controllen = 0;
     let mut cut = cut;
+    // (the credentials first, as Linux's `scm_recv` puts them, and the descriptors in what is left)
+    let mut before = 0;
+    if let Some(c) = creds {
+        let out = if room == 0 {
+            &mut [][..]
+        } else {
+            core::slice::from_raw_parts_mut(m.msg_control as *mut u8, room)
+        };
+        let (used, c) = unixshim::rights::write_creds(out, c);
+        before = used;
+        cut |= c;
+        m.msg_controllen = used;
+    }
+    let room = room - before;
     if let Some(b) = rights {
         let (fds, c) =
             crate::bundle::receive_rights(b.into_raw(), room, flags & MSG_CMSG_CLOEXEC != 0);
         cut |= c;
         if !fds.is_empty() {
             let used = unixshim::rights::plan_control(room, fds.len()).used;
-            let out = core::slice::from_raw_parts_mut(m.msg_control as *mut u8, used);
+            let out = core::slice::from_raw_parts_mut((m.msg_control as *mut u8).add(before), used);
             unixshim::rights::write_control(out, &fds);
-            m.msg_controllen = used;
+            m.msg_controllen = before + used;
         }
     }
     if cut {
@@ -137,7 +179,12 @@ unsafe fn recv_one(fd: c_int, m: &mut MsgHdr, flags: c_int) -> isize {
                 crate::unix::recv_msg_full(&u, iov, flags, m.msg_name, &mut m.msg_namelen);
             if r >= 0 {
                 m.msg_flags = if info.truncated { MSG_TRUNC } else { 0 };
-                give_control(m, info.rights, info.cut, flags);
+                // (the sender's own word where its message carried one, else the connection's)
+                let creds = u.passes_cred().then(|| match info.sender {
+                    0 => u.peer_cred(),
+                    p => crate::peercred::ucred(p),
+                });
+                give_control(m, creds, info.rights, info.cut, flags);
             }
             return r;
         }
@@ -151,7 +198,8 @@ unsafe fn recv_one(fd: c_int, m: &mut MsgHdr, flags: c_int) -> isize {
             if r >= 0 {
                 m.msg_flags = 0;
                 m.msg_namelen = 0;
-                give_control(m, got.rights, got.cut, flags);
+                let creds = (r > 0 && u.passes_cred()).then(|| u.peer_cred());
+                give_control(m, creds, got.rights, got.cut, flags);
             }
             return r;
         }

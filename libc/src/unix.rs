@@ -31,6 +31,7 @@
 use crate::descflags::{Shared, NONBLOCK, SHUT_RD, SHUT_WR};
 use crate::errno;
 use crate::fd::{self, Entry};
+use crate::peercred::Cred;
 use crate::poll::{Look, Watchers};
 use crate::sync::Mutex;
 use crate::unixrec;
@@ -46,6 +47,9 @@ use sockshim::errno::*;
 use sockshim::Local;
 use unixshim::errno::EPROTOTYPE;
 use unixshim::{bits, Addr, HelloKind, MsgKind, Ty};
+
+const SO_PASSCRED: c_int = 16;
+const SO_PEERCRED: c_int = 17;
 use waitcore::bindset::Watch;
 
 const NEVER: u64 = u64::MAX;
@@ -156,6 +160,9 @@ pub struct UnixObj {
     rec_ver: AtomicU64,
     /// The serial, in the queue of `R`, of the newest message this copy has looked at: the next look begins above it (one syscall when nothing was parked since).
     rec_serial: AtomicU64,
+    /// Who is at the other end (`SO_PEERCRED`), and whether `SO_PASSCRED` was set.
+    cred: Mutex<Cred>,
+    passcred: AtomicBool,
 }
 
 impl UnixObj {
@@ -177,6 +184,8 @@ impl UnixObj {
             rec_old: Mutex::new(Vec::new()),
             rec_ver: AtomicU64::new(0),
             rec_serial: AtomicU64::new(0),
+            cred: Mutex::new(Cred::Unknown),
+            passcred: AtomicBool::new(false),
             st: Mutex::new(Inner {
                 state,
                 owned,
@@ -992,6 +1001,10 @@ pub unsafe fn socketpair(ty: c_int, protocol: c_int, fds: *mut c_int) -> c_int {
         Err(e) => return fail(e),
     };
     let (a, b) = ends;
+    // (both ends are this process's)
+    for end in [&a, &b] {
+        *end.cred.lock() = Cred::Known(crate::sig::getpid() as u32);
+    }
     let cloexec = ty & sockshim::SOCK_CLOEXEC != 0;
     let first = match fd::install_cx(Entry::Unix(a), cloexec) {
         Ok(n) => n,
@@ -1115,9 +1128,11 @@ fn probe() -> Result<(), c_int> {
             .into_iter()
             .enumerate()
         {
-            let mut hs = [0u64; 2];
+            // (a connect's ticket and the channel its answer comes on ride with it: SGN7)
+            let n = kind.handles() + 2;
+            let mut hs = [0u64; 3];
             let mut made = 0;
-            for slot in hs.iter_mut().take(kind.handles()) {
+            for slot in hs.iter_mut().take(n) {
                 let e = rt::sys::event_create();
                 if e.status != 0 {
                     for &h in &hs[..made] {
@@ -1128,8 +1143,7 @@ fn probe() -> Result<(), c_int> {
                 *slot = e.a1 as u64;
                 made += 1;
             }
-            let wr =
-                rt::sys::channel_write(w, hello.as_ptr(), hello.len(), hs.as_ptr(), kind.handles());
+            let wr = rt::sys::channel_write(w, hello.as_ptr(), hello.len(), hs.as_ptr(), n);
             if wr.status != 0 {
                 for &h in &hs[..made] {
                     rt::sys::handle_close(h);
@@ -1142,10 +1156,10 @@ fn probe() -> Result<(), c_int> {
             HELLO_COST[i].store(cost, Ordering::Relaxed);
             // (take the message out again, closing what it carried)
             let mut b = [0u8; unixshim::HELLO_BYTES];
-            let mut got = [0u64; 2];
-            let rd = rt::sys::channel_read(r, b.as_mut_ptr(), b.len(), got.as_mut_ptr(), 2);
+            let mut got = [0u64; 3];
+            let rd = rt::sys::channel_read(r, b.as_mut_ptr(), b.len(), got.as_mut_ptr(), 3);
             if rd.status == 0 {
-                for &h in &got[..rd.a2.min(2)] {
+                for &h in &got[..rd.a2.min(3)] {
                     rt::sys::handle_close(h);
                 }
             }
@@ -1487,7 +1501,7 @@ fn connect_stream(u: &UnixRef, a: &Addr, w: u64) -> Result<(), c_int> {
             continue;
         }
         // the connector pays for what it makes
-        let mut hs = [0u64; 2];
+        let mut hs = [0u64; 3];
         let (mine, theirs) = match kind {
             HelloKind::Stream => {
                 let (s0, s1) = make_stream_halves()?;
@@ -1503,7 +1517,19 @@ fn connect_stream(u: &UnixRef, a: &Addr, w: u64) -> Result<(), c_int> {
                 (c.a1 as u64, 0)
             }
         };
-        let n = kind.handles();
+        // the ticket that names this process, and the end on which the accepting side answers with its own
+        let mut n = kind.handles();
+        let mut answer = Cred::Unknown;
+        if let Some(t) = crate::peercred::ticket() {
+            let c = rt::sys::channel_create();
+            if c.status == 0 {
+                answer = Cred::Reply(c.a1 as u64);
+                (hs[n], hs[n + 1]) = (t, c.a2 as u64);
+                n += 2;
+            } else {
+                rt::sys::handle_close(t);
+            }
+        }
         let r = rt::sys::channel_write(w, hello.as_ptr(), hello.len(), hs.as_ptr(), n);
         if r.status != 0 {
             // (nothing was sent: what was made is closed)
@@ -1572,6 +1598,7 @@ fn connect_stream(u: &UnixRef, a: &Addr, w: u64) -> Result<(), c_int> {
             }
         }
         drop(g);
+        *u.cred.lock() = answer;
         u.finish(claim)?;
         u.changed();
         return Ok(());
@@ -1597,15 +1624,32 @@ pub unsafe fn accept4(u: &UnixRef, addr: *mut c_void, len: *mut u32, flags: c_in
     };
     let new = loop {
         match take_hello(rd) {
-            Ok(Some((kind, from, hs))) => {
-                break build_accepted(
+            Ok(Some((kind, from, [conn, ticket, answer]))) => {
+                let made = build_accepted(
                     u,
                     kind,
                     &listener,
                     from,
-                    hs,
+                    conn,
                     flags & sockshim::SOCK_NONBLOCK != 0,
                 );
+                if answer != 0 {
+                    // (who accepted: the connector asks when it wants to know)
+                    if let (Ok(_), Some(t)) = (&made, crate::peercred::ticket()) {
+                        if rt::sys::channel_write(answer, core::ptr::null(), 0, &t, 1).status != 0 {
+                            rt::sys::handle_close(t);
+                        }
+                    }
+                    rt::sys::handle_close(answer);
+                }
+                match &made {
+                    Ok(n) if ticket != 0 => *n.cred.lock() = Cred::Ticket(ticket),
+                    _ if ticket != 0 => {
+                        rt::sys::handle_close(ticket);
+                    }
+                    _ => {}
+                }
+                break made;
             }
             Ok(None) => {
                 if nonblock {
@@ -1638,7 +1682,7 @@ pub unsafe fn accept4(u: &UnixRef, addr: *mut c_void, len: *mut u32, flags: c_in
 }
 
 /// One hello from the listener's channel: `Ok(None)` when none waits. A message that is not a hello (anything may be written to the node) is dropped, its handles closed.
-fn take_hello(rd: u64) -> Result<Option<(HelloKind, Addr, [u64; 2])>, c_int> {
+fn take_hello(rd: u64) -> Result<Option<(HelloKind, Addr, [u64; 3])>, c_int> {
     loop {
         let mut b = [0u8; unixshim::HELLO_BYTES];
         let mut hs = [0u64; rt::abi::limits::MAX_MSG_HANDLES];
@@ -1650,10 +1694,11 @@ fn take_hello(rd: u64) -> Result<Option<(HelloKind, Addr, [u64; 2])>, c_int> {
                 let ok = (r.a1 == unixshim::HELLO_BYTES)
                     .then(|| unixshim::decode_hello(&b))
                     .flatten()
-                    .filter(|(k, _)| k.handles() == nh);
+                    // (with the connector's ticket and the answer's end, or neither)
+                    .filter(|(k, _)| k.handles() == nh || k.handles() + 2 == nh);
                 match ok {
                     Some((k, from)) => {
-                        let mut out = [0u64; 2];
+                        let mut out = [0u64; 3];
                         out[..nh].copy_from_slice(got);
                         return Ok(Some((k, from, out)));
                     }
@@ -1696,16 +1741,18 @@ fn build_accepted(
     kind: HelloKind,
     listener: &Addr,
     from: Addr,
-    hs: [u64; 2],
+    conn: u64,
     nonblock: bool,
 ) -> Result<UnixRef, c_int> {
     match kind {
         HelloKind::Stream => {
             let u = UnixObj::new(Ty::Stream, nonblock, State::Fresh, Vec::new());
-            let s = fd::pair_stream(hs[0], nonblock, u.uid);
+            let s = fd::pair_stream(conn, nonblock, u.uid);
             // (T410: an accepted socket inherits the listener's mark, as on Linux)
             let lw = l.lowat.load(Ordering::Relaxed);
             u.lowat.store(lw, Ordering::Relaxed);
+            u.passcred
+                .store(l.passcred.load(Ordering::Relaxed), Ordering::Relaxed);
             if lw > 1 {
                 let _ = crate::lowat::set(s.h, lw as i32);
             }
@@ -1720,18 +1767,28 @@ fn build_accepted(
             l.ty,
             nonblock,
             State::Msg(MsgEnd {
-                rx: hs[0],
-                tx: hs[0],
+                rx: conn,
+                tx: conn,
                 pair: true,
                 local: listener.clone(),
                 peer: Some(from),
             }),
-            alloc::vec![hs[0]],
+            alloc::vec![conn],
         )),
     }
 }
 
 impl UnixObj {
+    /// The peer's `struct ucred`.
+    pub(crate) fn peer_cred(&self) -> [u32; 3] {
+        let pid = self.cred.lock().pid();
+        crate::peercred::ucred(pid)
+    }
+
+    pub(crate) fn passes_cred(&self) -> bool {
+        self.passcred.load(Ordering::Relaxed)
+    }
+
     fn peer_addr(&self) -> Option<Addr> {
         match &self.st.lock().state {
             State::Stream(e) => Some(e.peer.clone()),
@@ -1793,6 +1850,13 @@ pub unsafe fn setsockopt(
         core::slice::from_raw_parts(val as *const u8, (len as usize).min(64))
     };
     use sockshim::SetOpt;
+    if level == sockshim::opt::SOL_SOCKET && name == SO_PASSCRED {
+        if bytes.len() < 4 {
+            return fail(EINVAL);
+        }
+        u.passcred.store(bytes[..4] != [0; 4], Ordering::Relaxed);
+        return 0;
+    }
     match sockshim::set_option(level, name, bytes) {
         // (a connected stream's reads and writes are the descriptor code's: the timeouts are given to it too)
         Ok(SetOpt::RcvTimeoutMs(ms)) => {
@@ -1866,7 +1930,15 @@ pub unsafe fn getsockopt(
         *len = 16;
         return 0;
     }
+    if name == SO_PEERCRED {
+        let c = u.peer_cred();
+        let room = (*len as usize).min(core::mem::size_of_val(&c));
+        core::ptr::copy_nonoverlapping(c.as_ptr() as *const u8, val as *mut u8, room);
+        *len = room as u32;
+        return 0;
+    }
     let v: i32 = match name {
+        SO_PASSCRED => i32::from(u.passcred.load(Ordering::Relaxed)),
         SO_TYPE => u.ty.socket_type(),
         SO_ERROR => 0,
         SO_ACCEPTCONN => i32::from(matches!(u.state(), State::Listening { .. })),
@@ -1933,6 +2005,15 @@ const MSG_TRUNC: c_int = 0x20;
 const MSG_DONTWAIT: c_int = 0x40;
 const MSG_NOSIGNAL: c_int = 0x4000;
 
+/// What rides with a message beside its bytes.
+#[derive(Default)]
+pub(crate) struct Ancillary {
+    /// The bundle of rights (SKT8).
+    pub(crate) rights: Option<Bundle>,
+    /// The sender said who it is (`SCM_CREDENTIALS`, SGN7): a ticket rides with the record.
+    pub(crate) cred: bool,
+}
+
 /// What a `recvmsg` learns beside its bytes (`socket::RecvInfo`'s unix half).
 #[derive(Default)]
 pub struct UnixInfo {
@@ -1942,11 +2023,13 @@ pub struct UnixInfo {
     /// The bundle of rights that came with the message (SKT8), and whether a `MSG_PEEK` met rights that stay queued.
     pub(crate) rights: Option<Bundle>,
     pub(crate) cut: bool,
+    /// The sender's PID by the ticket its message carried (0: it carried none, or nothing is asked).
+    pub(crate) sender: u32,
 }
 
 /// Send `iov` on `u` (`send`, `sendto`, `sendmsg`, `write`): to `to` for a datagram socket that names one.
 pub unsafe fn sendv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, to: Option<Addr>) -> isize {
-    sendv_with(u, iov, flags, to, None)
+    sendv_with(u, iov, flags, to, Ancillary::default())
 }
 
 /// [`sendv`] of a message that carries rights (SKT8): a message socket's record holds the bundle's handle. The bundle is closed unless the message is sent.
@@ -1955,14 +2038,14 @@ pub(crate) unsafe fn sendv_with(
     iov: &[[u64; 2]],
     flags: c_int,
     to: Option<Addr>,
-    rights: Option<Bundle>,
+    with: Ancillary,
 ) -> isize {
     let Some(total) = crate::sig::iov_total(iov) else {
         return failn(EINVAL);
     };
     let dontwait = flags & MSG_DONTWAIT != 0;
     let nosignal = flags & MSG_NOSIGNAL != 0;
-    let r = send_inner(u, iov, total, dontwait, to, rights);
+    let r = send_inner(u, iov, total, dontwait, to, with);
     if r < 0 && errno::get() == EPIPE && u.ty != Ty::Dgram && !nosignal {
         crate::sig::sigpipe();
         errno::set(EPIPE);
@@ -1976,7 +2059,7 @@ unsafe fn send_inner(
     total: usize,
     dontwait: bool,
     to: Option<Addr>,
-    rights: Option<Bundle>,
+    with: Ancillary,
 ) -> isize {
     // (the state is copied and the use of its write end counted at one hold: a reconnect then keeps the end open until this send is over)
     let (st, used) = {
@@ -1987,7 +2070,7 @@ unsafe fn send_inner(
         }
         (g.state.clone(), used)
     };
-    let r = send_inner_with(u, st, iov, total, dontwait, to, rights);
+    let r = send_inner_with(u, st, iov, total, dontwait, to, with);
     if used {
         u.st.lock().release();
     }
@@ -2001,7 +2084,7 @@ unsafe fn send_inner_with(
     total: usize,
     dontwait: bool,
     to: Option<Addr>,
-    rights: Option<Bundle>,
+    with: Ancillary,
 ) -> isize {
     let m = match &st {
         State::Msg(m) => Some(m),
@@ -2047,7 +2130,7 @@ unsafe fn send_inner_with(
         u.ty == Ty::Dgram,
         // (the peer's `shutdown(SHUT_RD)` is told by the bit on the end of the connected peer, not on the end of another name)
         m.is_some_and(|m| m.pair) && !own_tx,
-        rights,
+        with,
     );
     if own_tx {
         rt::sys::handle_close(tx);
@@ -2079,8 +2162,9 @@ unsafe fn send_to_channel(
     dontwait: bool,
     datagram: bool,
     pair: bool,
-    mut rights: Option<Bundle>,
+    with: Ancillary,
 ) -> isize {
+    let mut rights = with.rights;
     if total > unixshim::DGRAM_MAX {
         return failn(EMSGSIZE);
     }
@@ -2098,6 +2182,15 @@ unsafe fn send_to_channel(
     if let Err(e) = unixshim::encode_dgram_header(local, &mut msg) {
         return failn(e);
     }
+    // (who sends, when the sender says so: a ticket the receiver asks about, last of the message's handles)
+    let mut ticket = if with.cred {
+        crate::peercred::ticket().map_or(Cred::Unknown, Cred::Ticket)
+    } else {
+        Cred::Unknown
+    };
+    if matches!(ticket, Cred::Ticket(_)) {
+        msg[0] = unixshim::DGRAM_WITH_TICKET;
+    }
     // (the bytes are gathered by the kernel: a bad address is EFAULT, as on Linux)
     let head = msg.len();
     msg.resize(head + total, 0);
@@ -2113,20 +2206,25 @@ unsafe fn send_to_channel(
             return failn(EPIPE);
         }
         // (the bundle's handle rides in the record: sent whole or not at all, so a send that waits and tries again does not send the rights twice)
-        let hs = [rights.as_ref().map_or(0, |b| b.0)];
-        let r = rt::sys::channel_write(
-            tx,
-            msg.as_ptr(),
-            msg.len(),
-            hs.as_ptr(),
-            usize::from(rights.is_some()),
-        );
+        let mut hs = [0u64; 2];
+        let mut n = 0;
+        if let Some(b) = &rights {
+            hs[n] = b.0;
+            n += 1;
+        }
+        if let Cred::Ticket(t) = ticket {
+            hs[n] = t;
+            n += 1;
+        }
+        let r = rt::sys::channel_write(tx, msg.as_ptr(), msg.len(), hs.as_ptr(), n);
         match Status::from_code(r.status) {
             Some(Status::Ok) => {
                 if let Some(b) = rights.take() {
                     // (the channel's now)
                     let _ = b.into_raw();
                 }
+                // (and the ticket)
+                core::mem::forget(core::mem::replace(&mut ticket, Cred::Unknown));
                 return total as isize;
             }
             Some(Status::ShouldWait) => {
@@ -2159,6 +2257,8 @@ struct Record {
     rights: Option<Bundle>,
     /// A peek met a record that has rights: they stay queued.
     pending: bool,
+    /// The sender's ticket, if the message carried one.
+    sender: Cred,
 }
 
 /// Take one record from `rx`: its sender and bytes, and the bundle that rode with it; `peek` leaves it queued. `Ok(None)`: none waits. A record no sender here would write is dropped (anything
@@ -2191,10 +2291,18 @@ fn take_record(rx: u64, peek: bool) -> Result<Option<Record>, c_int> {
                         continue;
                     }
                     buf.truncate(n);
+                    let ticketed = buf.first() == Some(&unixshim::DGRAM_WITH_TICKET);
                     match unixshim::decode_dgram(&buf) {
                         Some((from, at)) => {
                             buf.drain(..at);
-                            // (the first handle is the bundle; any other is not the sender's: closed)
+                            // (the last handle is the ticket, if the header says so; the first of the rest is the bundle; any other is not
+                            // the sender's: closed)
+                            let mut nh = nh;
+                            let mut sender = Cred::Unknown;
+                            if ticketed && nh > 0 {
+                                nh -= 1;
+                                sender = Cred::Ticket(hs[nh]);
+                            }
                             for &h in hs.iter().take(nh).skip(1) {
                                 rt::sys::handle_close(h);
                             }
@@ -2202,7 +2310,8 @@ fn take_record(rx: u64, peek: bool) -> Result<Option<Record>, c_int> {
                                 from,
                                 data: buf,
                                 rights: (nh > 0).then(|| Bundle(hs[0])),
-                                pending: peek && r.a2 > 0,
+                                pending: peek && r.a2 > usize::from(ticketed),
+                                sender,
                             }));
                         }
                         None => {
@@ -2328,6 +2437,7 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
                 data,
                 rights,
                 pending,
+                mut sender,
             })) => {
                 let n = match scatter(u, &data, iov) {
                     Ok(n) => n,
@@ -2336,6 +2446,9 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
                 // (a message that has rights gives them whether or not its bytes were all read)
                 info.rights = rights;
                 info.cut = pending;
+                if u.passes_cred() {
+                    info.sender = sender.pid();
+                }
                 info.from = if from == Addr::Unnamed {
                     Vec::new()
                 } else {
@@ -2402,19 +2515,19 @@ pub(crate) unsafe fn send_msg(
     name: *const c_void,
     namelen: u32,
 ) -> isize {
-    send_msg_with(u, iov, flags, name, namelen, None)
+    send_msg_with(u, iov, flags, name, namelen, Ancillary::default())
 }
 
-/// [`send_msg`] with a bundle of rights (SKT8), which is closed unless the message is sent.
-pub(crate) unsafe fn send_msg_rights(
+/// [`send_msg`] with a bundle of rights (SKT8), which is closed unless the message is sent, or with the sender's credentials.
+pub(crate) unsafe fn send_msg_ancillary(
     u: &UnixRef,
     iov: &[[u64; 2]],
     flags: c_int,
     name: *const c_void,
     namelen: u32,
-    rights: Bundle,
+    with: Ancillary,
 ) -> isize {
-    send_msg_with(u, iov, flags, name, namelen, Some(rights))
+    send_msg_with(u, iov, flags, name, namelen, with)
 }
 
 unsafe fn send_msg_with(
@@ -2423,7 +2536,7 @@ unsafe fn send_msg_with(
     flags: c_int,
     name: *const c_void,
     namelen: u32,
-    rights: Option<Bundle>,
+    with: Ancillary,
 ) -> isize {
     let (dontwait, nosignal) = match crate::socket::send_flags(flags) {
         Ok(f) => f,
@@ -2442,7 +2555,7 @@ unsafe fn send_msg_with(
         iov,
         if dontwait { MSG_DONTWAIT } else { 0 } | if nosignal { MSG_NOSIGNAL } else { 0 },
         to,
-        rights,
+        with,
     )
 }
 

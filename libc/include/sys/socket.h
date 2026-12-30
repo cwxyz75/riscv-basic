@@ -57,8 +57,8 @@ struct sockaddr { sa_family_t sa_family; char sa_data[14]; };
 struct linger { int l_onoff; int l_linger; };
 /* sendmsg and recvmsg (SKT4): the vectored calls. Ancillary data (SKT8) is SCM_RIGHTS over AF_UNIX: up to SCM_MAX_FD descriptors of any kind but an epoll set (EINVAL) travel with a
  * message, and arrive as new descriptors at the lowest free numbers (MSG_CMSG_CLOEXEC: close-on-exec); a control buffer too small cuts them (MSG_CTRUNC). A stream's message carries at
- * least one byte. SO_PEERCRED, SO_PASSCRED and SCM_CREDENTIALS are not here yet (ENOPROTOOPT, EINVAL: the process server vouches for a sender, SGN6); a sender's uid and gid will be the
- * session's and are not authority. */
+ * least one byte. SO_PEERCRED names the peer and SCM_CREDENTIALS a message's sender, both as the process server vouches for them; the uid and gid are the
+ * session's and are **not authority**. A sender's credentials travel with a message only when it sends them (SCM_CREDENTIALS), else SO_PASSCRED gives the connection's peer. */
 struct msghdr {
     void *msg_name;
     socklen_t msg_namelen;
