@@ -34,6 +34,9 @@
 //! | `TERMINAL` | a root-scope process (`sessiond`) | the server's end of the terminal's channel ([`ttysig`]) | `a`: the PID of a session leader: its session gets the terminal (`TIOCSCTTY`), its group the foreground | |
 //! | `TCSETPGRP` | a process | | `a`: a group of the caller's session: it is the terminal's foreground group; flags [`tcset`] | |
 //! | `TCGETPGRP` | a process | | | `a`: the foreground group (0: not in view) |
+//! | `TTYPAGE` | a process | | | the reply's handle: the terminal's page ([`ttypage`]), to map and read |
+//! | `TTYCHECK` | a process | | flags [`ttycheck`] | status [`status::BACKGROUND`]: SIGTTIN or SIGTTOU was sent to the caller's group |
+//! | `TTYSET` | a process | | `a`: `TOSTOP`, 0 or 1 | |
 //! | `EXEC_PREPARE` | a process | the server's end of the new program's connection | | |
 //! | `EXEC_COMMIT` | a process | the new process (with `BIND`'s rights), then its strings' VMO with [`exec::STRINGS`] | `flags`; `a`: argc, `b`: envc, `x[0]`: the new program's blocked set, `x[1]`: the signals the caller had taken and not delivered, `x[2]`: the strings' bytes | |
 //! | `EXEC_ABORT` | a process | | | |
@@ -132,6 +135,12 @@ pub mod op {
     pub const TERMINAL: u16 = 32;
     pub const TCSETPGRP: u16 = 33;
     pub const TCGETPGRP: u16 = 34;
+    /// The terminal's page (SGN11).
+    pub const TTYPAGE: u16 = 35;
+    /// May a background caller read or write the terminal (SGN11)?
+    pub const TTYCHECK: u16 = 36;
+    /// Set the terminal's `TOSTOP` flag (SGN11).
+    pub const TTYSET: u16 = 37;
 }
 
 /// **The terminal's channel** (SGN10): one end is `consoled`'s, the other `pidd`'s ([`op::TERMINAL`]). No message is written on it. `consoled`
@@ -326,6 +335,54 @@ pub mod status {
     pub const ORPHANED: i32 = 13;
 }
 
+/// **The terminal's page** (SGN11): 32-bit words `pidd` writes and every process of the terminal's session may map and read. A terminal client
+/// compares [`ttypage::FG`] with its own group before a read (and a write under [`ttypage::TOSTOP`]): an agreement, as job control is, not a lock.
+pub mod ttypage {
+    /// The foreground group (0: none).
+    pub const FG: usize = 0;
+    /// Whether a background write stops the job.
+    pub const TOSTOP: usize = 4;
+    pub const BYTES: usize = 8;
+}
+
+/// The count of the foreground group's changes, as the user bits of the terminal's channel and socket carry it: the `gen % COUNT`th
+/// of the sets of four of the eight bits. Any two differ in a bit each has and the other lacks, so a wait for [`wake`](ttygen::wake)
+/// ends at whatever count comes next (short of `COUNT` changes unseen by the console server, which copies them).
+pub mod ttygen {
+    /// Every user bit of a channel or socket.
+    pub const ALL: u32 = 0xff00_0000;
+    /// The sets of four of eight.
+    pub const COUNT: u32 = 70;
+
+    /// The bits of generation `gen`.
+    pub const fn bits(gen: u32) -> u32 {
+        let mut left = gen % COUNT;
+        let mut set = 0u32;
+        loop {
+            if set.count_ones() == 4 {
+                if left == 0 {
+                    return set << 24;
+                }
+                left -= 1;
+            }
+            set += 1;
+        }
+    }
+
+    /// What a reader that saw `seen` of the bits on its end, **before** it looked at the page, waits for: a bit that was not up.
+    pub const fn wake(seen: u32) -> u32 {
+        ALL & !seen
+    }
+}
+
+/// Flags of [`op::TTYCHECK`].
+pub mod ttycheck {
+    /// A write (SIGTTOU, only under `TOSTOP`); without it a read (SIGTTIN).
+    pub const WRITE: u16 = 1;
+    /// The calling thread blocks the signal: a read is then refused and a write let through.
+    pub const BLOCKS: u16 = 2;
+}
+
 /// Flags of [`op::TCSETPGRP`].
 pub mod tcset {
     /// The calling thread blocks SIGTTOU: from the background the call is let through and no signal is sent.
@@ -471,5 +528,23 @@ mod tests {
         let mut refused = [0u8; 8];
         refused[4..8].copy_from_slice(&(-5i32).to_le_bytes());
         assert_eq!(Reply::decode(&refused).map(|r| r.status), Some(-5));
+    }
+}
+
+#[cfg(test)]
+mod ttygen_tests {
+    use super::ttygen::{bits, wake, ALL, COUNT};
+
+    #[test]
+    fn a_wait_ends_at_any_other_count_and_not_at_the_one_seen() {
+        for a in 0..COUNT {
+            assert_eq!(bits(a).count_ones(), 4);
+            assert_eq!(bits(a) & !ALL, 0);
+            assert_eq!(bits(a) & wake(bits(a)), 0);
+            for b in 0..COUNT {
+                assert_eq!(a == b, bits(b) & wake(bits(a)) == 0, "{a} {b}");
+            }
+        }
+        assert_eq!(bits(COUNT), bits(0));
     }
 }

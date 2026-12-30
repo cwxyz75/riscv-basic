@@ -403,11 +403,11 @@ impl Host for FakeHost {
         }
         match self.statuses.get(&pid.0) {
             None => WaitOutcome::Done(-1),
-            Some(&(_, ends)) if ends != u64::MAX && ends <= self.now_ms + ms => {
+            Some(&(_, ends)) if ends != u64::MAX && ends <= self.now_ms.saturating_add(ms) => {
                 WaitOutcome::Done(self.wait(pid))
             }
             Some(_) => {
-                self.now_ms += ms;
+                self.now_ms = self.now_ms.saturating_add(ms);
                 WaitOutcome::Timeout
             }
         }

@@ -52,9 +52,9 @@ pub enum WaitOutcome {
     Interrupted,
 }
 
-/// What `wait` answers for a program the terminal stopped (Ctrl-Z): 128 + SIGTSTP. The host has put it in its job table (`jobs`,
+/// What `wait` answers for a program the terminal stopped (Ctrl-Z): no exit status (the host reports a program that ends with that number as one more). The host has put it in its job table (`jobs`,
 /// `fg` and `bg`); the shell neither waits for the rest of the pipeline nor reports a failure.
-pub const STOPPED_STATUS: i32 = 148;
+pub const STOPPED_STATUS: i32 = i32::MIN;
 
 /// One entry of the host's job table: a pipeline the terminal stopped, or that `bg` set running again.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,6 +160,13 @@ pub trait Host {
     /// The job table: stopped jobs and jobs `bg` set running (oldest first). Done jobs are listed once and forgotten.
     fn job_list(&mut self) -> Vec<JobLine> {
         Vec::new()
+    }
+    /// The shell is about to prompt: say what has happened to jobs behind since it last did (a job that ended is said once and
+    /// forgotten).
+    fn notices(&mut self) {}
+    /// Forget job `id` (the newest if `None`): it is no longer listed or told of; its programs run on.
+    fn job_disown(&mut self, _id: Option<u32>) -> Result<(), String> {
+        Err(String::from("no job control here"))
     }
     /// Let job `id` (the newest if `None`) go on. For the foreground the host takes the terminal back for it and returns its
     /// stages: the shell waits for them. For the background it returns them too, and does not wait.

@@ -357,8 +357,8 @@ impl<H: Host> Shell<H> {
                         WaitOutcome::Interrupted => return Err(self.interrupt_failure()),
                     },
                     None => loop {
-                        // slices, so an interrupt can end the wait
-                        match self.host.wait_timeout(main, 100) {
+                        // (no limit: an interrupt ends the wait)
+                        match self.host.wait_timeout(main, u64::MAX) {
                             WaitOutcome::Done(st) => {
                                 j.borrow_mut().statuses[idx] = Some(st);
                                 break;
@@ -456,6 +456,14 @@ impl<H: Host> Shell<H> {
             self.host.finished();
             waited?;
         }
+        Ok(Val::Null)
+    }
+
+    /// `disown`: the shell forgets the job, and leaves it running when it ends.
+    pub(crate) fn disown_job(&mut self, id: Option<u32>) -> Res<Val> {
+        self.host
+            .job_disown(id)
+            .map_err(|m| error(&format!("disown: {m}")))?;
         Ok(Val::Null)
     }
 

@@ -1252,16 +1252,18 @@ pub fn supervise(
             stop_stack(stack);
             return 42;
         }
-        // A port reports the oldest ready thing first, and `consoled` ends (code 0) when the shell's console closes, a moment
-        // before the shell itself is reported ended: that order is the shell ending, not a service dying.
-        let consoled_exit = match (r.a1 as u64, stack.consoled) {
-            (supervise::KEY_CONSOLED, Some(c)) => {
-                let e = sys::process_exit_code(c);
-                (e.status == 0).then_some(e.a1 as u64)
-            }
+        // the exit code of the server that ended, if one did (the order of the reports is not the order of the ends: `session_end`)
+        let ended = match r.a1 as u64 {
+            supervise::KEY_CONSOLED => stack.consoled,
+            supervise::KEY_LAUNCHER => Some(stack.launcher),
+            supervise::KEY_MEMFSD => Some(stack.memfsd),
             _ => None,
         };
-        let end = supervise::session_end(r.a1 as u64, consoled_exit);
+        let exit = ended.and_then(|p| {
+            let e = sys::process_exit_code(p);
+            (e.status == 0).then_some(e.a1 as u64)
+        });
+        let end = supervise::session_end(r.a1 as u64, exit);
         match end {
             supervise::SessionEnd::Halt => {
                 // `halt`: leave only if the message really was a halt
@@ -1285,7 +1287,12 @@ pub fn supervise(
                 stop_stack(stack);
             }
             supervise::SessionEnd::ServiceDied => {
-                sys::debug_write(b"sessiond: a service died, restarting the session\n");
+                // (which one and how, so that a surprise names itself)
+                rt::println!(
+                    "sessiond: a service died, restarting the session (watch {}, exit {:?})",
+                    r.a1,
+                    exit.map(|e| e as i64)
+                );
                 failures += 1;
                 stop_stack(stack);
             }
