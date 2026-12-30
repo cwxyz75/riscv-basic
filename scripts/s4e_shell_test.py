@@ -29,6 +29,8 @@ TRACE = bool(os.environ.get("S4_TRACE"))
 def fail(session, msg):
     print(f"s4e shell test FAILED: {msg}")
     print(f"last lines: {[l[:80] for l in session.seen[-8:]]}")
+    # (a verdict that failed is further back than the last lines: the run is not to be repeated to learn which)
+    print(f"failed: {[l for l in session.seen if b' FAIL' in l or b'panic' in l]}")
     print(f"partial line: {getattr(session, 'partial', None)!r}")
     # what the machine said after the failing step (a service that died, a fault): without it a failure cannot be attributed
     time.sleep(4)
