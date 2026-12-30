@@ -1543,6 +1543,18 @@ fn fault_alloc_stat(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
             crate::heap::faultalloc::arm_at_wait_half();
             return Some(0);
         }
+        // (WN5) 447: the calling thread's calls find no section for their context at entry (`a2` = 1), until 201 or 447 with 0 (`debug_stat` itself
+        // excepted); 448: the removed-handle notes and references its own section found no room for, since the thread began
+        447 => {
+            crate::heap::faultalloc::set_no_section(a[2] != 0);
+            return Some(0);
+        }
+        448 => {
+            let own = crate::thread::own_sec_take()?;
+            let short = own.gone_short();
+            crate::thread::own_sec_put(own);
+            return Some(u64::from(short));
+        }
         445 => {
             return Some(
                 crate::heap::faultalloc::SECTIONS_MADE.load(core::sync::atomic::Ordering::Relaxed),
@@ -2379,7 +2391,9 @@ fn deliver_fault(f: &ksys::exception::Fault) -> bool {
         return false;
     };
     // (no section: the process is being torn down, or a thread killed while it waited for memory: the thread ends)
-    let Ok(mut cx) = super::call::CallCx::new_patient() else {
+    // (the thread's own section when the heap has none, WN5; a thread with none out to give waits for one)
+    let Ok(mut cx) = super::call::CallCx::new().or_else(|_| super::call::CallCx::own_or_patient())
+    else {
         return false;
     };
     let delivered = offer_fault(cx.sec(), pid, tid, f);
@@ -2415,6 +2429,15 @@ pub(super) fn status_ret(frame: &mut crate::trap::TrapFrame, s: Status) {
     frame.set_return(s.code() as i64 as u64, None, None);
 }
 
+/// After a call's body (WN5): what it woke on its thread's own section is woken before the preemption points and sleeps that may follow (the retries,
+/// a need). A frame of its own, outside the body's: what is above the body is as deep as a kernel stack gets (KT13).
+#[inline(never)]
+fn wake_own(cx: Option<&mut super::call::CallCx>) {
+    if let Some(cx) = cx {
+        cx.wake_before_waiting();
+    }
+}
+
 /// The call, then the retries a refusal for room or a walk's fence asks for (a frame of its own: KT13, the copies of the arguments the retries take).
 #[inline(never)]
 fn dispatch_and_retry(
@@ -2424,11 +2447,13 @@ fn dispatch_and_retry(
     mut cx: Option<&mut super::call::CallCx>,
 ) {
     dispatch_call(frame, n, a, cx.as_deref_mut());
+    wake_own(cx.as_deref_mut());
     // (OMM4, owner answer 1: a call refused for room while a drain is pending helps the drain to the goal its refusal set, then is made again once, before
     // the reclaim pass below)
     if help_after_refusal(frame, n, a) {
         crate::irq::window();
         dispatch_call(frame, n, a, cx.as_deref_mut());
+        wake_own(cx.as_deref_mut());
     }
     // (T321, OD153: a commit the machine refused is tried once more after one reclaim pass, with nothing held; T324: with swap attached, and the commit
     // refused for want of frames, again for each write that completes, until the commit is made or nothing more can be written out)
@@ -2438,6 +2463,7 @@ fn dispatch_and_retry(
         // (KW1: a preemption point between two tries, whatever the room-making in between waited for)
         crate::irq::window();
         dispatch_call(frame, n, a, cx.as_deref_mut());
+        wake_own(cx.as_deref_mut());
     }
     // (T335 C, OD283, OD284: a call a walk over a VMO's mappings held off was refused with nothing changed; the thread sleeps until that walk ends,
     // lending the walker its priority, and makes the call again, so the caller never sees it. NR1, MM9: so does a call that met a page of a pager's VMO that
@@ -2450,15 +2476,18 @@ fn dispatch_and_retry(
     loop {
         if need_restart(frame) {
             dispatch_call(frame, n, a, cx.as_deref_mut());
+            wake_own(cx.as_deref_mut());
             // (a call made again goes through the reclaim retries again too)
             let mut tries = 0u32;
             while tries < super::calls::SWAP_RETRIES && retry_after_reclaim(frame, n, a, tries) {
                 tries = tries.saturating_add(1);
                 crate::irq::window();
                 dispatch_call(frame, n, a, cx.as_deref_mut());
+                wake_own(cx.as_deref_mut());
             }
         } else if room_restart(frame, n, cx.as_deref_mut()) {
             dispatch_call(frame, n, a, cx.as_deref_mut());
+            wake_own(cx.as_deref_mut());
         } else {
             break;
         }
@@ -2466,15 +2495,12 @@ fn dispatch_and_retry(
 }
 
 /// The context of a call that runs with no `OBJ0` (ORG4), made into `cx`; the call is refused (a process that is being torn down, no memory for its section) with the
-/// status. A wait that can sleep and moves no handle runs on its thread's own section and is not refused (WN3). A frame of its own (KT13).
+/// status. What may be refused for memory here is `ksys::entry`'s to say (WN3, WN5): a call that sleeps runs on its thread's own section, and a call that
+/// makes nothing runs there when the heap has no other. A frame of its own (KT13).
 #[inline(never)]
 fn begin_cx(n: usize, a: &[u64; 6], cx: &mut Option<super::call::CallCx>) -> Result<(), Status> {
     // (negative control `fault-wait-on-hart-section`: a wait takes the hart's section as any call does, is refused for memory and waits for it to wake)
-    if matches!(
-        n,
-        nr::OBJECT_WAIT | nr::OBJECT_WAIT_BYTES | nr::PORT_WAIT_MANY
-    ) && !cfg!(feature = "fault-wait-on-hart-section")
-    {
+    if ksys::entry(n, a) == ksys::Entry::Waits && !cfg!(feature = "fault-wait-on-hart-section") {
         *cx = super::call::CallCx::own();
         if cx.is_some() {
             return Ok(());
@@ -2482,9 +2508,50 @@ fn begin_cx(n: usize, a: &[u64; 6], cx: &mut Option<super::call::CallCx>) -> Res
         debug_assert!(false, "a user thread in a wait has its own section");
     }
     if free_of_obj0(n, a) || mem_route(n, a) {
-        *cx = Some(super::call::CallCx::new()?);
+        // (`debug_stat` 447, a `fault-alloc` kernel's test: the calling thread finds no section here)
+        #[cfg(feature = "fault-alloc")]
+        let made = if n != nr::DEBUG_STAT && crate::heap::faultalloc::no_section() {
+            Err(Status::NoMemory)
+        } else {
+            super::call::CallCx::new()
+        };
+        #[cfg(not(feature = "fault-alloc"))]
+        let made = super::call::CallCx::new();
+        match made {
+            Ok(made) => *cx = Some(made),
+            Err(refused) => refused_at_entry(n, a, refused, cx)?,
+        }
     }
     Ok(())
+}
+
+/// A call's context was refused at its entry: a call that makes nothing (`ksys::Entry::Nothing`, WN5) runs on its thread's own section, any other stays
+/// refused. A frame of its own (KT13).
+#[inline(never)]
+#[cold]
+fn refused_at_entry(
+    n: usize,
+    a: &[u64; 6],
+    refused: Status,
+    cx: &mut Option<super::call::CallCx>,
+) -> Result<(), Status> {
+    // (negative control `fault-nothing-entry-refuses`: a call that makes nothing is refused for memory as any call is)
+    if refused != Status::NoMemory
+        || ksys::entry(n, a) != ksys::Entry::Nothing
+        || cfg!(feature = "fault-nothing-entry-refuses")
+    {
+        return Err(refused);
+    }
+    *cx = super::call::CallCx::own();
+    debug_assert!(
+        cx.is_some(),
+        "a user thread in a call that makes nothing has its own section"
+    );
+    if cx.is_some() {
+        Ok(())
+    } else {
+        Err(refused)
+    }
 }
 
 /// The end of a call that ran with no `OBJ0`: the growth of the caller's table settled under its `HT` (MM5, A8), then `call_end`. A frame of its own (KT13).
@@ -2674,13 +2741,16 @@ fn dispatch_call(
         // (OMM3: the memory calls keep their routes, `syscall_special` and `direct_call`, over the call's context)
         Some(cx) if mem_route(n, &a) => {
             if !syscall_special(frame, n, a, Some(&mut *cx)) {
-                match direct_call(n, a, Some(cx)) {
+                match direct_call(n, a, Some(&mut *cx)) {
                     Some(r) => reply(frame, r),
                     None => reply(frame, fail(Status::BadSyscall)),
                 }
             }
         }
-        Some(cx) => free_object_call(cx, frame, n, a),
+        Some(cx) => {
+            free_object_call(cx, frame, n, a);
+            // (a refusal that waits and makes the call again follows: `dispatch_and_retry`)
+        }
         None => {
             if !syscall_special(frame, n, a, None) {
                 match direct_call(n, a, None) {
@@ -3600,6 +3670,8 @@ pub(super) fn finish_read_free(
     d: ksys::Deferred,
     lent: &mut Option<kcore::ipc::CallTag>,
 ) -> Option<Reply> {
+    // (the copy takes preemption points)
+    cx.wake_before_waiting();
     if let Err(e) = copy_deferred(&d) {
         ksys::deferred_abort(&mut cx.objs(), d);
         return Some(Err((e, None, None)));

@@ -3429,18 +3429,30 @@ pub fn channel_reply_in(
 /// freed: the end's job's charge given back, its handles released (left to the full path, `Answer::release`). A request still in the server's
 /// queue stays there; the reply to it will say CALLER_GONE. Ending a call that has no record (it ended already, or its end went) does nothing.
 pub fn call_end(v: &mut View<'_, KObj>, end: ObjId, id: u64, jobs: &mut dyn JobsAt) {
-    call_end_if(v, end, id, jobs, false);
+    for e in call_end_take(v, end, id, jobs, false) {
+        v.answer().push_release(e.obj);
+    }
 }
 
-/// [`call_end`], ending the call only if it is parked when the record is taken out (`parked_only`): the abandon of a handle close, whose list of ids was made in an
-/// earlier take, finds a call a resume has taken back since still alive.
-fn call_end_if(
+/// The references of `owed` (a freed reply's handles) released one at a time (a frame of its own: KT13).
+fn release_each(reg: &mut Kobjs, owed: Vec<Entry>) {
+    for e in owed {
+        reg.answer().push_release(e.obj);
+        reg.release_noted();
+    }
+}
+
+/// [`call_end`]'s take: the record removed and the reply's charge given back; what it returns are the reply's entries, whose references are now owed.
+/// `parked_only`: the call is ended only if it is parked when the record is taken out: the abandon of a handle close, whose list of ids was made in an
+/// earlier take, finds a call a resume has taken back since still alive. A frame of its own (KT13).
+#[inline(never)]
+fn call_end_take(
     v: &mut View<'_, KObj>,
     end: ObjId,
     id: u64,
     jobs: &mut dyn JobsAt,
     parked_only: bool,
-) {
+) -> Vec<Entry> {
     let mut ended = crate::observe::CallEnded::new();
     ended.parked_only = parked_only;
     let found = v.call_remove(end, id, &mut ended, &mut |j, cost| {
@@ -3449,20 +3461,16 @@ fn call_end_if(
             jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost as u64));
         }
     });
-    if !found {
-        return;
+    if !found || ended.cost == 0 {
+        return Vec::new();
     }
-    if ended.cost != 0 {
-        let shared = v.shared();
-        for e in &ended.reply.handles {
-            shared.infl_out(e.obj);
-            shared.shade(e.obj);
-            v.answer().push_release(e.obj);
-        }
-        // (the bytes are freed here, after the end's lock: `call_remove` moved the reply out whole)
-        ended.reply.handles.clear();
+    let shared = v.shared();
+    for e in &ended.reply.handles {
+        shared.infl_out(e.obj);
+        shared.shade(e.obj);
     }
-    drop(ended);
+    // (the bytes are freed here, after the end's lock: `call_remove` moved the reply out whole)
+    core::mem::take(&mut ended.reply.handles)
 }
 
 /// What an interrupt of a `channel_call` found its call at (CALL3, OD421).
@@ -3764,7 +3772,7 @@ const ABANDON_BATCH: usize = 16;
 /// CALLER_GONE. The end's own list of parked calls is walked, in takes of at most [`ABANDON_VISIT`] records, and nothing else of the end's calls: an end with none
 /// parked costs one look.
 fn abandon_through(
-    v: &mut View<'_, KObj>,
+    reg: &mut Kobjs,
     jobs: &mut dyn JobsAt,
     obj: ObjId,
     gone: &alloc::collections::BTreeSet<(ObjId, u64, u64)>,
@@ -3774,7 +3782,7 @@ fn abandon_through(
         let mut ids = [0u64; ABANDON_BATCH];
         let mut found = 0usize;
         let mut next = 0u64;
-        let seen = v.with_obj(obj, |o| {
+        let seen = reg.view().with_obj(obj, |o| {
             let map = o.call_map_ref()?;
             // (a cursor that names no parked record any more starts the walk again: what was ended is gone from the list, so the walk goes on)
             let mut cur = if cursor != 0 && map.get(&cursor).is_some_and(CallRec::is_parked) {
@@ -3801,7 +3809,8 @@ fn abandon_through(
             return;
         }
         for &id in ids.iter().take(found) {
-            call_end_if(v, obj, id, jobs, true);
+            let owed = call_end_take(&mut reg.view(), obj, id, jobs, true);
+            release_each(reg, owed);
         }
         if next == 0 {
             return;
@@ -6142,13 +6151,30 @@ pub fn socket_claim_in(
     h: Handle,
     max: usize,
 ) -> Result<ReadClaim, HotError> {
-    socket_claim_rights_in(v, table, h, max, None)
+    // (the hot path's: a view that may not allocate leaves an end with a rights record queued to the full path)
+    let records = v.may_grow();
+    let (me, peer) = socket_claim_end(v, table, h, max)?;
+    socket_claim_make(v, (me, peer), max, None, records)
+}
+
+/// The end a claim of `max` bytes names: the read's errors, and TOO_BIG.
+fn socket_claim_end(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    max: usize,
+) -> Result<(ObjId, Option<ObjId>), HotError> {
+    let ends = socket_read_end(v, table, h)?;
+    if max > SOCKET_IO_MAX {
+        return Err(Status::TooBig.into());
+    }
+    Ok(ends)
 }
 
 /// [`socket_claim_in`] of a read that asked for RIGHTS when `room` is `Some` (OQ2, OD464): `room` is whether the caller's table has room for one handle (made before the call).
 /// A read of an end that holds rights records is **bounded** whether it asks or not: it ends at the end of the span of the first record whose first byte it takes, so it takes at
-/// most one (`RightsQ::bound`). A read that would take a record when `room` is `Some(false)` is QUOTA with nothing taken. A read of an end with a record queued is the full
-/// path's (a hot view finds `Full(Refused)` before it takes anything): a record's handle moves into a table, or is closed on the call's dying list.
+/// most one (`RightsQ::bound`). A read that would take a record when `room` is `Some(false)` is QUOTA with nothing taken. This is the full path's claim: it takes a
+/// record whatever section it runs on (a thread's own, WN5, has room for the one reference a read can owe), where [`socket_claim_in`], the hot path's, does not.
 pub fn socket_claim_rights_in(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
@@ -6156,11 +6182,8 @@ pub fn socket_claim_rights_in(
     max: usize,
     room: Option<bool>,
 ) -> Result<ReadClaim, HotError> {
-    let (me, peer) = socket_read_end(v, table, h)?;
-    if max > SOCKET_IO_MAX {
-        return Err(Status::TooBig.into());
-    }
-    socket_claim_make(v, (me, peer), max, room)
+    let (me, peer) = socket_claim_end(v, table, h, max)?;
+    socket_claim_make(v, (me, peer), max, room, true)
 }
 
 /// The claim of a read of `max` bytes at the end `me` (a frame of its own: KT13).
@@ -6170,6 +6193,7 @@ fn socket_claim_make(
     (me, peer): (ObjId, Option<ObjId>),
     max: usize,
     room: Option<bool>,
+    records: bool,
 ) -> Result<ReadClaim, HotError> {
     if max == 0 {
         return Ok(ReadClaim {
@@ -6183,7 +6207,7 @@ fn socket_claim_make(
     }
     // (the claim's room is made before any lock)
     let mut claim = Claim::new();
-    let (n, hit) = socket_claim_take(v, (me, peer), max, room, &mut claim)?;
+    let (n, hit) = socket_claim_take(v, (me, peer), max, (room, records), &mut claim)?;
     Ok(ReadClaim {
         obj: me,
         claim,
@@ -6221,14 +6245,14 @@ fn socket_claim_take(
     v: &mut View<'_, KObj>,
     (me, peer): (ObjId, Option<ObjId>),
     max: usize,
-    room: Option<bool>,
+    (room, records): (Option<bool>, bool),
     claim: &mut Claim,
 ) -> Result<(usize, bool), HotError> {
-    v.with_pair_settled(me, peer, |cx, ms, y| {
+    v.with_pair_settled(me, peer, |_, ms, y| {
         let Some(KObj::Socket(s)) = ms.obj.as_mut() else {
             return refused(Err(Status::BadHandle.into()));
         };
-        let (max, hit) = match rights_bound(s, max, cx.may_grow) {
+        let (max, hit) = match rights_bound(s, max, records) {
             Ok(b) => b,
             Err(e) => return refused(Err(e)),
         };
@@ -6269,12 +6293,12 @@ fn socket_claim_take(
 
 /// What a read of up to `max` bytes (above 0) of the end `s` may deliver for its rights records (OQ2, the end's lock held): `(bytes, hit)`, `hit` when the ask reaches the first byte of
 /// the front record, the bytes ending at the end of that record's span (**a candidate**: the bytes the queue delivers may stop short of it, `record_reached`). An end with no
-/// record is `(max, false)` and costs one test. A view that may not allocate (a hot call) gets `Full(Refused)` for an end with a record queued, before anything is taken.
-fn rights_bound(s: &SocketEnd, max: usize, may_grow: bool) -> Result<(usize, bool), HotError> {
+/// record is `(max, false)` and costs one test. A caller that takes no record (`records` false: a hot call) gets `Full(Refused)` for an end with one queued, before anything is taken.
+fn rights_bound(s: &SocketEnd, max: usize, records: bool) -> Result<(usize, bool), HotError> {
     let Some(q) = s.rights.as_ref().filter(|q| !q.is_empty()) else {
         return Ok((max, false));
     };
-    if !may_grow {
+    if !records {
         return Err(HotError::Full(Full::Refused));
     }
     let front = s.buf.front_pos();
@@ -6445,7 +6469,7 @@ pub fn socket_claim(
     h: Handle,
     max: usize,
 ) -> Result<ReadClaim, Status> {
-    socket_claim_in(&mut reg.view(), table, h, max).map_err(HotError::own)
+    socket_claim_rights(reg, table, h, max, None)
 }
 
 /// `socket_claim_rights_in` on the registry's own view (OQ2): the claim of a read that asked for RIGHTS when `room` is `Some`.
@@ -7828,7 +7852,7 @@ pub fn end_bindings_made_through(
         last = Some(obj);
         end_object_bindings(&mut reg.view(), jobs, obj, &gone);
         // (the parked calls made through a removed handle of this end, CALL3)
-        abandon_through(&mut reg.view(), jobs, obj, &gone);
+        abandon_through(reg, jobs, obj, &gone);
     }
 }
 

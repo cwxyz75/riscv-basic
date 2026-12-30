@@ -6,14 +6,14 @@ use super::{fail, h, status_reply, Ctx, Deferred, DeferredRead, Reply, OUTSIDE_C
 use abi::limits::SOCKET_IO_MAX;
 use abi::rights::Rights;
 use abi::status::Status;
-use alloc::boxed::Box;
 use alloc::vec::Vec;
-use kcore::iov::{parse_args, parse_iov, Cursor, Iov, VecArgs};
+use kcore::iov::{parse_args, parse_entry, parse_iov, Cursor, Iov, VecArgs};
 use kcore::ipc;
 use kcore::pagetable::PhysMem;
 use kcore::sockbuf::PAGE;
 use kcore::usercopy::{
-    copy_from_user_append_in, copy_from_user_in, copy_to_user_in, verify_writable_in,
+    copy_from_user_append_in, copy_from_user_in, copy_from_user_into_in, copy_to_user_in,
+    verify_writable_in,
 };
 
 /// `n` bytes of the caller's memory at `at` (a frame of its own: KT13).
@@ -22,14 +22,13 @@ fn user_bytes<M: PhysMem>(c: &mut Ctx<'_, M>, at: u64, n: usize) -> Result<Vec<u
     copy_from_user_in(c.aspace, &mut *c.mem, at, n)
 }
 
-/// The record of a vectored call and its vector, read from the caller's memory once: the flags, the buffers and their total length (TOO_BIG above
+/// The record of a vectored write and its vector, read from the caller's memory once: the flags, the buffers and their total length (TOO_BIG above
 /// `SOCKET_IO_MAX`). INVALID_ARGS: the record's size, its version, a count above `IOV_MAX`, memory that is not the caller's. A frame of its own (KT13).
 #[inline(never)]
 fn read_vector<M: PhysMem>(
     a: &[u64; 6],
     c: &mut Ctx<'_, M>,
     known: u64,
-    write: bool,
 ) -> Result<(u64, Vec<Iov>, usize), Status> {
     if a[2] != abi::socket_vec::ARGS_BYTES as u64 {
         return Err(Status::InvalidArgs);
@@ -40,7 +39,7 @@ fn read_vector<M: PhysMem>(
     if flags & !known != 0 {
         return Err(Status::InvalidArgs);
     }
-    let (entries, total) = read_entries(c, (iov, count), flags, write)?;
+    let (entries, total) = read_entries(c, (iov, count), flags)?;
     Ok((flags, entries, total))
 }
 
@@ -50,7 +49,6 @@ fn read_entries<M: PhysMem>(
     c: &mut Ctx<'_, M>,
     (iov, count): (u64, usize),
     flags: u64,
-    write: bool,
 ) -> Result<(Vec<Iov>, usize), Status> {
     let mut entries: Vec<Iov> = Vec::new();
     entries
@@ -62,7 +60,7 @@ fn read_entries<M: PhysMem>(
     let raw = user_bytes(c, iov, count.saturating_mul(abi::socket_vec::IOV_BYTES))?;
     let total = match parse_iov(&raw, SOCKET_IO_MAX, &mut entries) {
         // (ATOMIC with more than PIPE_BUF bytes is INVALID_ARGS, which comes before TOO_BIG)
-        Err(Status::TooBig) if flags & abi::socket_write_flags::ATOMIC != 0 && write => {
+        Err(Status::TooBig) if flags & abi::socket_write_flags::ATOMIC != 0 => {
             return Err(Status::InvalidArgs)
         }
         r => r?,
@@ -185,7 +183,7 @@ fn write_prelude<M: PhysMem>(
 ) -> Result<(u64, Vec<Iov>, usize), Status> {
     if vectored {
         ipc::socket_check(&c.objs, &c.handles, h(a, 0), Rights::WRITE)?;
-        let (flags, iov, total) = read_vector(a, c, abi::socket_write_flags::ALL, true)?;
+        let (flags, iov, total) = read_vector(a, c, abi::socket_write_flags::ALL)?;
         ipc::socket_write_args(total, flags)?;
         if a[3] != 0 {
             // (OQ2, in the documented order: the joined length (a handle is placed at a byte's position, so an empty write has none), then the carried handle's
@@ -238,21 +236,18 @@ fn gather<M: PhysMem>(c: &mut Ctx<'_, M>, iov: &[Iov], total: usize) -> Result<V
 /// (or the deferral of a big one), the commit; with PEEK the bytes are copied and nothing is claimed.
 #[inline(never)]
 pub(crate) fn read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>, vectored: bool) -> Reply {
-    let (flags, iov, max) = match read_prelude(a, c, vectored) {
+    // (held here and passed by reference: the frames below are deep, KT13)
+    let mut segs = Segs::Few([Iov { ptr: 0, len: 0 }; FEW], 0);
+    let (flags, max) = match read_prelude(a, c, vectored, &mut segs) {
         Ok(v) => v,
         Err(e) => return fail(e),
     };
-    let one = [Iov {
-        ptr: a[1],
-        len: a[2],
-    }];
-    let segs: &[Iov] = if vectored { &iov } else { &one };
     // (OQ2: RIGHTS asks for the handle of the record the read takes, as the call's third result)
     let want = flags & abi::socket_read_flags::RIGHTS != 0;
     if flags & abi::socket_read_flags::PEEK != 0 {
-        return peek(a, c, segs, max, want);
+        return peek(a, c, segs.as_slice(), max, want);
     }
-    read_claimed(a, c, (segs, max), (vectored, want))
+    read_claimed(a, c, (&mut segs, max), (vectored, want))
 }
 
 /// Room for the handle a read with RIGHTS may take, made before anything is claimed (OQ2, H7): `Some(true)` when the table has a free slot and the memory for it. A
@@ -272,16 +267,16 @@ fn rights_room<M: PhysMem>(c: &mut Ctx<'_, M>, want: bool) -> Result<Option<bool
 fn read_claimed<M: PhysMem>(
     a: &[u64; 6],
     c: &mut Ctx<'_, M>,
-    (iov, max): (&[Iov], usize),
+    (segs, max): (&mut Segs, usize),
     (vectored, want): (bool, bool),
 ) -> Reply {
     let room = match rights_room(c, want) {
         Ok(r) => r,
         Err(e) => return fail(e),
     };
-    let mut claim = match read_copy(a, c, (iov, max), (vectored, room)) {
+    let mut claim = match read_copy(a, c, (segs.as_slice(), max), room) {
         Ok(ReadCopied::Done(claim)) => claim,
-        Ok(ReadCopied::Deferred(claim, iov)) => return defer(a, c, claim, iov, vectored),
+        Ok(ReadCopied::Deferred(claim)) => return defer(a, c, claim, vectored.then_some(segs)),
         Err(e) => return fail(e),
     };
     commit_read(c, &mut claim, want)
@@ -326,20 +321,132 @@ pub(crate) fn rights_handle(
     }
 }
 
-/// The checks of a read before its claim: the flags, the buffers and their total (a frame of its own: KT13).
+/// How many buffers of a vector a read keeps when the heap has no room for all of them (WN5: `socket_readv` makes nothing, so it is not refused).
+const FEW: usize = 8;
+
+/// The entries of a vector read from the caller's memory at a time.
+const CHUNK: usize = 16;
+
+/// The buffers a read delivers to: the whole vector on the heap, or, when the heap has none for it (and for a plain read's one buffer), a few
+/// held here. A read cut to a few is a short read: at most `OUTSIDE_COPY_MIN - 1` bytes, so it is never deferred and needs no list to keep.
+enum Segs {
+    All(Vec<Iov>),
+    Few([Iov; FEW], usize),
+}
+
+impl Segs {
+    fn as_slice(&self) -> &[Iov] {
+        match self {
+            Segs::All(v) => v,
+            Segs::Few(f, n) => f.get(..*n).unwrap_or_default(),
+        }
+    }
+
+    /// The vector on the heap, moved out for a deferred read.
+    fn take_all(&mut self) -> Option<alloc::boxed::Box<[Iov]>> {
+        match core::mem::replace(self, Segs::Few([Iov { ptr: 0, len: 0 }; FEW], 0)) {
+            // (the room was made exactly and every entry kept: no allocation)
+            Segs::All(v) => Some(v.into_boxed_slice()),
+            Segs::Few(..) => None,
+        }
+    }
+
+    /// Keep `e` if there is room (an empty buffer takes no bytes: a few keeps none).
+    fn push(&mut self, e: Iov) {
+        match self {
+            Segs::All(v) => v.push(e), // (room for every entry was made)
+            Segs::Few(f, n) => {
+                if e.len != 0 {
+                    if let Some(slot) = f.get_mut(*n) {
+                        *slot = e;
+                        *n = n.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The checks of a read before its claim: the flags, the buffers and the most bytes it may deliver (a frame of its own: KT13).
 #[inline(never)]
 fn read_prelude<M: PhysMem>(
     a: &[u64; 6],
     c: &mut Ctx<'_, M>,
     vectored: bool,
-) -> Result<(u64, Vec<Iov>, usize), Status> {
-    if vectored {
-        ipc::socket_check(&c.objs, &c.handles, h(a, 0), Rights::READ)?;
-        let (flags, iov, max) = read_vector(a, c, abi::socket_read_flags::ALL, false)?;
-        Ok((flags, iov, max))
-    } else {
-        Ok((0, Vec::new(), a[2] as usize))
+    segs: &mut Segs,
+) -> Result<(u64, usize), Status> {
+    if !vectored {
+        segs.push(Iov {
+            ptr: a[1],
+            len: a[2],
+        });
+        return Ok((0, a[2] as usize));
     }
+    ipc::socket_check(&c.objs, &c.handles, h(a, 0), Rights::READ)?;
+    if a[2] != abi::socket_vec::ARGS_BYTES as u64 {
+        return Err(Status::InvalidArgs);
+    }
+    let mut rec = [0u8; abi::socket_vec::ARGS_BYTES];
+    copy_from_user_into_in(c.aspace, &mut *c.mem, a[1], &mut rec)?;
+    let VecArgs { iov, count, flags } = parse_args(&rec, a[2])?;
+    // (an unknown flag is INVALID_ARGS before the vector is looked at, as the plain call's flags are)
+    if flags & !abi::socket_read_flags::ALL != 0 {
+        return Err(Status::InvalidArgs);
+    }
+    let max = read_segs(c, (iov, count), segs)?;
+    Ok((flags, max))
+}
+
+/// `n` (at most [`CHUNK`]) entries of a vector at `at`, kept in `segs`: the bytes they name (a frame of its own: KT13).
+#[inline(never)]
+fn read_chunk<M: PhysMem>(
+    c: &mut Ctx<'_, M>,
+    (at, n): (u64, usize),
+    segs: &mut Segs,
+) -> Result<usize, Status> {
+    let mut raw = [0u8; CHUNK * abi::socket_vec::IOV_BYTES];
+    let part =
+        (raw.get_mut(..n.saturating_mul(abi::socket_vec::IOV_BYTES))).ok_or(Status::InvalidArgs)?;
+    copy_from_user_into_in(c.aspace, &mut *c.mem, at, part)?;
+    let mut total = 0usize;
+    for e in part.as_chunks::<{ abi::socket_vec::IOV_BYTES }>().0 {
+        let e = parse_entry(e)?;
+        total = total.saturating_add(usize::try_from(e.len).unwrap_or(usize::MAX));
+        segs.push(e);
+    }
+    Ok(total)
+}
+
+/// The `count` entries of a read's vector at `iov`, checked a chunk at a time, and the most bytes the read may deliver to those it kept (a frame
+/// of its own: KT13). The errors are the write's: memory that is not the caller's or a buffer past the address space INVALID_ARGS, and, once every
+/// entry was looked at, a total above `SOCKET_IO_MAX` TOO_BIG.
+#[inline(never)]
+fn read_segs<M: PhysMem>(
+    c: &mut Ctx<'_, M>,
+    (iov, count): (u64, usize),
+    segs: &mut Segs,
+) -> Result<usize, Status> {
+    let mut all: Vec<Iov> = Vec::new();
+    if all.try_reserve_exact(count).is_ok() {
+        *segs = Segs::All(all);
+    }
+    let (mut total, mut done) = (0usize, 0usize);
+    while done < count {
+        let n = CHUNK.min(count.saturating_sub(done));
+        let at = iov.saturating_add(done.saturating_mul(abi::socket_vec::IOV_BYTES) as u64);
+        total = total.saturating_add(read_chunk(c, (at, n), segs)?);
+        done = done.saturating_add(n);
+    }
+    if total > SOCKET_IO_MAX {
+        return Err(Status::TooBig);
+    }
+    let max = match segs {
+        Segs::All(_) => total,
+        Segs::Few(..) => (segs.as_slice().iter())
+            .fold(0u64, |sum, e| sum.saturating_add(e.len))
+            .min(OUTSIDE_COPY_MIN.saturating_sub(1) as u64) as usize,
+    };
+    Ok(max)
 }
 
 /// A big read left for the caller to copy with no lock held (a frame of its own: KT13).
@@ -348,15 +455,16 @@ fn defer<M: PhysMem>(
     a: &[u64; 6],
     c: &mut Ctx<'_, M>,
     claim: ipc::ReadClaim,
-    iov: Box<[Iov]>,
-    vectored: bool,
+    segs: Option<&mut Segs>,
 ) -> Reply {
     let n = claim.n();
     c.deferred = Some(Deferred {
         bytes_at: a[1],
         handles_at: 0,
         read: DeferredRead::Socket(claim),
-        iov: vectored.then_some(iov),
+        // (a plain read's one buffer is `a[1]`: the deferred copy knows it by `bytes_at`; a vector's are moved into it. A read cut to a few
+        // buffers is below `OUTSIDE_COPY_MIN`, so it is never here)
+        iov: segs.and_then(Segs::take_all),
     });
     Ok((Some(n as u64), None))
 }
@@ -365,8 +473,8 @@ fn defer<M: PhysMem>(
 enum ReadCopied {
     /// The bytes were copied out: the claim is for the commit.
     Done(ipc::ReadClaim),
-    /// A big read left for the caller to copy with no lock held (`Deferred`), with the buffers it goes to.
-    Deferred(ipc::ReadClaim, Box<[Iov]>),
+    /// A big read left for the caller to copy with no lock held (`Deferred`).
+    Deferred(ipc::ReadClaim),
 }
 
 /// The claim and the copy of a socket read (OD161: what a read would deliver is checked against the destinations and copied out before anything is
@@ -377,10 +485,10 @@ fn read_copy<M: PhysMem>(
     a: &[u64; 6],
     c: &mut Ctx<'_, M>,
     (iov, max): (&[Iov], usize),
-    (vectored, room): (bool, Option<bool>),
+    room: Option<bool>,
 ) -> Result<ReadCopied, Status> {
     let claim = ipc::socket_claim_rights(&mut c.objs, &c.handles, h(a, 0), max, room)?;
-    copy_claimed(c, claim, (iov, vectored))
+    copy_claimed(c, claim, iov)
 }
 
 /// The copy of a read's claim (a frame of its own: KT13): see `read_copy`.
@@ -388,7 +496,7 @@ fn read_copy<M: PhysMem>(
 fn copy_claimed<M: PhysMem>(
     c: &mut Ctx<'_, M>,
     mut claim: ipc::ReadClaim,
-    (iov, vectored): (&[Iov], bool),
+    iov: &[Iov],
 ) -> Result<ReadCopied, Status> {
     let n = claim.n();
     if let Err(e) = verify_destinations(c, iov, n) {
@@ -396,33 +504,13 @@ fn copy_claimed<M: PhysMem>(
         return Err(e);
     }
     if c.defer_out && n >= OUTSIDE_COPY_MIN {
-        // (a plain read's one buffer is `a[1]`: the deferred copy knows it by `bytes_at`; a vector's are kept)
-        let kept: Box<[Iov]> = if vectored {
-            match boxed(iov) {
-                Some(b) => b,
-                None => {
-                    ipc::socket_abort(&mut c.objs, &mut claim);
-                    return Err(Status::NoMemory);
-                }
-            }
-        } else {
-            Box::default()
-        };
-        return Ok(ReadCopied::Deferred(claim, kept));
+        return Ok(ReadCopied::Deferred(claim));
     }
     if let Err(e) = copy_out(c, &claim, iov) {
         ipc::socket_abort(&mut c.objs, &mut claim);
         return Err(e);
     }
     Ok(ReadCopied::Done(claim))
-}
-
-/// A copy of the buffers on the heap, or `None` when it has no room.
-fn boxed(iov: &[Iov]) -> Option<Box<[Iov]>> {
-    let mut v: Vec<Iov> = Vec::new();
-    v.try_reserve_exact(iov.len()).ok()?;
-    v.extend_from_slice(iov);
-    Some(v.into_boxed_slice())
 }
 
 /// The first `n` bytes of the joined buffers could be written (nothing is). A frame of its own (KT13).
@@ -497,9 +585,33 @@ fn peek_run<M: PhysMem>(
 ) -> Result<(usize, Option<kcore::handle::Entry>), Status> {
     let mut buf: Vec<u8> = Vec::new();
     if buf.try_reserve_exact(PAGE).is_err() {
-        return Err(Status::NoMemory);
+        return peek_small(a, c, iov, max);
     }
     buf.resize(PAGE, 0);
+    peek_slices(a, c, iov, max, &mut buf)
+}
+
+/// [`peek_run`] with the heap refusing its page: the same peek in smaller slices (WN5: a peek makes nothing).
+#[inline(never)]
+fn peek_small<M: PhysMem>(
+    a: &[u64; 6],
+    c: &mut Ctx<'_, M>,
+    iov: &[Iov],
+    max: usize,
+) -> Result<(usize, Option<kcore::handle::Entry>), Status> {
+    let mut buf = [0u8; 512];
+    peek_slices(a, c, iov, max, &mut buf)
+}
+
+/// The peek of [`peek_run`] through `buf`, a slice of it at a time (a frame of its own: KT13).
+#[inline(never)]
+fn peek_slices<M: PhysMem>(
+    a: &[u64; 6],
+    c: &mut Ctx<'_, M>,
+    iov: &[Iov],
+    max: usize,
+    buf: &mut [u8],
+) -> Result<(usize, Option<kcore::handle::Entry>), Status> {
     let mut cur = Cursor::new(iov);
     let mut pos = 0u64;
     let (objs, handles, aspace, mem) = (&mut c.objs, &c.handles, &mut *c.aspace, &mut *c.mem);
@@ -513,7 +625,7 @@ fn peek_run<M: PhysMem>(
         pos = pos.saturating_add(bytes.len() as u64);
         Ok(())
     };
-    ipc::socket_peek_rights(objs, handles, h(a, 0), max, &mut buf, &mut copy)
+    ipc::socket_peek_rights(objs, handles, h(a, 0), max, buf, &mut copy)
 }
 
 /// The third result of a peek with RIGHTS: the duplicate of the record's handle, 0, or `PEEK_REFUSED`. A frame of its own (KT13).

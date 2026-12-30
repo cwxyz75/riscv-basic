@@ -67,6 +67,14 @@ impl CallCx {
         Some(caller.with(thread::own_sec_take()?))
     }
 
+    /// The wakes a call on the thread's own section has collected are made now: its section has no room for thread ids, so they wait on the
+    /// answer's chain (WN3), and the call is about to sleep, take a preemption point or be made again.
+    pub(super) fn wake_before_waiting(&mut self) {
+        if self.sec().own_of_thread() {
+            self.wake_now();
+        }
+    }
+
     /// The call goes on over the calling thread's own section (WN3: `channel_reply_wait`'s wait half): the section it has been on is ended first, as
     /// [`call_end`] ends a call (what it owes is paid before the sleep, not after it), and the caller's process is the one already found, so nothing can
     /// refuse. A thread with no own section to give (a defect) keeps the one it has.
@@ -80,6 +88,13 @@ impl CallCx {
         }
         self.sec = Some(begin_section(own));
         self.room = kcore::object::RoomWait::default();
+    }
+
+    /// The context for the end of something that has happened (a fault to deliver, a call to finish, WN5) when [`CallCx::new`] was refused: the
+    /// thread's own section ([`CallCx::own`]) at once, [`CallCx::new_patient`]'s wait only for a thread with none to give. The caller calls
+    /// `new` itself first: it is deep (KT13).
+    pub(super) fn own_or_patient() -> Result<CallCx, Status> {
+        CallCx::own().map_or_else(CallCx::new_patient, Ok)
     }
 
     /// `new` for the end of a call that has been answered (a hot call the full path finishes, a queued request's reply half): what it owes cannot be dropped for want

@@ -85,6 +85,14 @@ written against the library alone that checks this reference; `syscall-tests.tsv
 | TIMED_OUT | -12 | a wait reached its deadline. A `channel_call` or `channel_call_resume` sets `a1` on every TIMED_OUT: 1 when the request was taken back unread with its handles in their slots, else 0 (IPK5) |
 | BAD_SYSCALL | -13 | no such call number (through `sys_raw`) |
 
+**Refused for memory at entry (WN3, WN5).** Before it does anything a call needs a context, and one table says which calls may be refused it (`ksys::entry`, INVARIANTS HP2).
+These are never refused it, so for them no NO_MEMORY means "the heap had nothing for the call to begin": `object_wait`, `object_wait_bytes`, `port_wait_many` (WN3) and
+`handle_close`, `object_signals`, `object_signal`, `object_signal_peer`, `timer_cancel`, `socket_read`, `socket_readv`, `socket_shutdown`, `port_unbind`, `thread_suspend`,
+`thread_resume`, `thread_interrupt`, `process_suspend`, `process_resume`, `job_kill`, `exception_resume`, `interrupt_ack` (WN5: they make nothing). What such a call still
+answers NO_MEMORY for is said at the call: a page of the caller's memory that cannot be committed for a copy (as a page fault), `socket_readv`'s room for the one handle of
+`socket_read_flags::RIGHTS` or for a PEEK's duplicate, and `thread_suspend`'s limit of its counts. Every other call may answer NO_MEMORY with nothing done. Tests:
+`calls_that_make_nothing_are_never_refused`, `a_stopped_thread_can_be_resumed_with_the_heap_refusing` (suite), `ksys/tests/allocfail.rs`, `ksys/tests/entry.rs`.
+
 ### Rights
 
 A right is a bit in a handle's rights mask. A handle can hold any subset of the rights its object kind defines; rights can only be removed, never added
@@ -1897,13 +1905,16 @@ Remove up to `max` bytes from the own queue into `buffer`. Rights: READ. `max` a
 `SOCKET_IO_MAX`. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; TOO_BIG; then, if
 `max` > 0 and the queue is empty: PEER_CLOSED (the peer is gone: end of stream) or
 SHOULD_WAIT (also while another read holds the end's pages out); INVALID_ARGS (the destination is not writable user memory; nothing is removed); NO_MEMORY (no memory to
-commit a page of the destination, or for the kernel's claim of a read; nothing is removed); the pager's own status for a page of the destination in a pager's VMO that it failed, PEER_CLOSED for a pager that died (the kernel waits for the page and makes the call again: see `pager_create_vmo`, NR1).
+commit a page of the destination; nothing is removed; the read itself is never refused for the heap, "Refused for memory at entry"); the pager's own status for a page of the destination in a pager's VMO that it failed, PEER_CLOSED for a pager that died (the kernel waits for the page and makes the call again: see `pager_create_vmo`, NR1).
 The pages are taken in one take of the end's lock (at most 17; the list that holds them is made before the lock, and when the heap has none for it the end's own, made with the end, serves: **a read never fails for the heap**), copied with no lock, and only then unlinked (OD161, "Copying from and to user memory"): a failed copy, at any point, leaves
 every byte queued, and a stream is never reordered. Pages read whole go back to the heap and are credited to the maker after the locks are let go.
 `max` 0 is OK with `read` 0.
 
 ### socket_readv(socket, args, size) -> status, read, rights
 ### socket_writev(socket, args, size, rights) -> status, written
+
+**A `socket_readv` the heap cannot keep the vector of (WN5)** is not refused: it is a short read, into the first 8 buffers that are not empty and of at most 1,023 bytes
+(`OUTSIDE_COPY_MIN` - 1). The vector is checked whole all the same, with the same errors. A PEEK is cut short the same way.
 
 **Rights in the stream** (OQ2, OD464 to OD467; the plan is `docs/records/onequeue-plan-2026-12-26.md`). On a pair made with RIGHTS (`socket_create`), `socket_writev`'s fourth word (a3) is **a handle to carry**, 0 for none, and `socket_readv`'s flag `abi::socket_read_flags::RIGHTS` asks for the handle of the record a read takes, as the call's **third result (a2)**. The handle rides in the stream **at its place**: a record `{position, span, entry}` is queued in the receiving end's ring with the write's first byte in **one take of the pair's locks, with at least one byte, or nothing**. Rules:
 - **Write** (a3 not 0). Errors in the order the code checks them: those of the plain call up to the vector and the joined length (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED, INVALID_ARGS, TOO_BIG); INVALID_ARGS (**a write of no bytes has no place for a handle**); BAD_HANDLE (the carried handle names nothing); ACCESS_DENIED (it lacks TRANSFER); NOT_SUPPORTED (the pair was made without RIGHTS); then BAD_STATE (this end shut down), PEER_CLOSED (the peer is gone: **a write after the peer closed is PEER_CLOSED, whether or not it carries a handle**), SHOULD_WAIT (**the peer's ring is full** (nothing is queued, no byte and no record), or the write's own room as for the plain call), NO_MEMORY (a write that carries a handle has no OD440 reserve path: with the heap out it is NO_MEMORY and the handle stays). **The handle leaves the caller's table only when the write succeeds** (the route is resolved from the table first, so a socket may be sent over itself); any refusal leaves it where it was. The record's reference is counted in flight, then shaded (IF1, SW1), under the end's lock. The write takes the same locks as a plain write. A write refused after the end's reserve page was claimed (a full ring, a shut write side) gives the page back. **A big write that carries a handle is staged like any other** (T215: its bytes are gathered before the call's locks; the staged write is the ledger's `socket_write` of the joined bytes with the handle kept beside them, `Staged::handles`, and it queues the record with the bytes in one take, with the same errors in the same order); a big read with RIGHTS is copied outside the locks and its commit returns the handle as the third result (tests: `a_staged_write_carries_its_handle` (ksys), the suite's `a_socket_carries_a_handle_at_its_place_in_the_stream` with a 5000-byte write and read, and `big_with_rights` of `libc/tests/c/scm.c`).

@@ -24,6 +24,8 @@ extern crate alloc;
 pub use kcore::refuse;
 pub mod aread;
 mod create;
+mod entry;
+pub use entry::{entry, Entry};
 mod handles;
 pub mod stream;
 pub use handles::{call_tables, reads_handles_only, Handles, TableNeed};
