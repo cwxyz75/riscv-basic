@@ -105,8 +105,6 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: TEMPORARY, reverted before merge (the shell test's host transcripts, on a Linux host)
-        run: FETCH_ONLY=posixtest make fetch-third-party && python3 scripts/posix_tests.py --self-test
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
