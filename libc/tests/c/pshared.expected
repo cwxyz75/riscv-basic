@@ -16,6 +16,11 @@ ok: and robust when set
 ok: a bad robust value is EINVAL
 ok: the protocol is none by default
 ok: and priority inheritance when set
+ok: a condition attribute's clock is CLOCK_REALTIME by default
+ok: a CPU-time clock is EINVAL
+ok: CLOCK_MONOTONIC is set, and stays when the attribute is shared
+ok: a timed wait ends at its monotonic time
+ok: a time of too many nanoseconds is EINVAL, with the mutex held
 ok: a shared mutex is made
 ok: a shared mutex keeps two processes' increments exact
 ok: trylock of a shared mutex another process holds is EBUSY

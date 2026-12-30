@@ -10,6 +10,9 @@ ok: a writer's unlock gives the lock to the waiting writer before the readers th
 ok: and then every waiting reader has it, all at once
 ok: a timed write lock that the readers outlast is ETIMEDOUT
 ok: and the reader it held back has the lock once it gave up, though a reader held it all along
+ok: the writer's own second lock of either kind is EDEADLK
+ok: and its try is EBUSY
+ok: a timed lock with too many nanoseconds is EINVAL
 ok: a written lock refuses a try of either kind
 ok: and a timed lock of either kind times out
 ok: the writer lets go
