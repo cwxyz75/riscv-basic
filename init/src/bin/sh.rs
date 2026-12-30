@@ -57,8 +57,6 @@ enum Obj {
 /// A program's standard output redirected to a file: the shell holds the read end of a socket the program writes to and stores
 /// what arrives when the program (every writer) is gone (UV8 follow-up, T126 item 2).
 struct PumpOut {
-    /// The program it was made for (0 until it has started).
-    owner: u32,
     rd: u64,
     path: String,
     append: bool,
@@ -166,6 +164,10 @@ struct Os {
     job_news: Vec<u32>,
     /// Programs of disowned jobs: reaped as they end, and nothing is said of them.
     disowned: alloc::collections::BTreeSet<u32>,
+    /// Waited-for programs whose stop has been said.
+    said_stopped: alloc::collections::BTreeSet<u32>,
+    /// The console server's channel has closed, and that has been said.
+    ctl_gone: bool,
     /// Programs may start programs (OD118): the default; each program's channel is below.
     spawn_grant: bool,
     /// The spawn channel of each running program, by pid, and the programs started by programs (the handle of each, by pid, indexed by the chain's root).
@@ -619,7 +621,7 @@ impl Os {
 
     /// Take the news off the terminal's channel, and its events: what woke the port on [`KEY_CTL`], or what is there now.
     fn collect_ctl(&mut self) {
-        if !self.interactive {
+        if !self.interactive || self.ctl_gone {
             return;
         }
         let bits = sys::object_signals(self.ctl).a1 as u32 & ctl::owner::ALL;
@@ -648,6 +650,7 @@ impl Os {
             }
             // (the console server is gone: the terminal is too)
             if !matches!(r.status(), Some(Status::ShouldWait)) {
+                self.ctl_gone = true;
                 self.unwatch(KEY_CTL);
                 self.hung = true;
                 self.news |= ctl::owner::HANGUP;
@@ -701,6 +704,13 @@ impl Os {
     }
 
     fn stopped(&self, pid: u32) -> bool {
+        // (an ask for the server's word refused for room: nothing asks again until the next look, so the handle says)
+        if self.asked.refused() {
+            return self
+                .procs
+                .get(&pid)
+                .is_some_and(|&h| sys::object_signals(h).a1 as u32 & signals::STOPPED != 0);
+        }
         self.stops.contains_key(&pid)
     }
 
@@ -893,10 +903,12 @@ impl Os {
             _ => {}
         });
         for (child, sig) in heard {
-            if sig != 0 {
+            // (one already reaped leaves nothing behind for a later program of the same number)
+            if sig != 0 && self.procs.contains_key(&child) {
                 self.stops.insert(child, sig);
             } else {
                 self.stops.remove(&child);
+                self.said_stopped.remove(&child);
             }
             self.job_changed(child);
         }
@@ -970,6 +982,18 @@ impl Os {
         }
     }
 
+    /// A program that is being waited for and is in no job of the table's (a `spawn`ed one) has been stopped: said once, or its
+    /// wait would be silent.
+    fn say_stopped(&mut self, pid: u32) {
+        if self.stopped(pid)
+            && !self.job_table.iter().any(|e| e.pids.contains(&pid))
+            && self.said_stopped.insert(pid)
+        {
+            let name = self.job_name(&[pid]);
+            self.say(format!("sh: {name}: stopped\r\n").as_bytes());
+        }
+    }
+
     /// Reap every program of an ended job, keeping each status for a later `wait`; the job's is its last program's.
     fn reap_job(&mut self, pids: &[u32]) -> i32 {
         let mut status = 0;
@@ -980,18 +1004,6 @@ impl Os {
             }
         }
         status
-    }
-
-    /// Wait until the output of program `pid` that the shell is storing in a file has all been stored: the end of its stream says
-    /// every writer of it is gone. An interrupt or a hang-up gives the wait up; the pump stays served.
-    fn drain_pumps(&mut self, pid: u32) {
-        while self.pumps_out.values().any(|p| p.owner == pid) {
-            self.poll_ctl();
-            if self.interrupt || self.hung {
-                return;
-            }
-            self.idle(&[], u64::MAX);
-        }
     }
 
     /// A lone Ctrl-D typed while a job ran, which the job did not read, is not the shell's end (T34). Anything typed with it is kept as
@@ -1874,13 +1886,33 @@ impl Os {
         }
     }
 
+    /// [`Os::idle`] on one input alone: `false`, having slept not at all, if it cannot be watched.
+    fn idle_input(&mut self, h: u64) -> bool {
+        if !self.watch(h, signals::READABLE | signals::PEER_CLOSED, KEY_WAIT) {
+            return false;
+        }
+        self.pump(self.sleep_until(u64::MAX));
+        self.unwatch(KEY_WAIT);
+        true
+    }
+
     /// Wait for the program of `h`, the rest of its job (an end, a stop, a going on), the terminal's news or what there is to serve.
     fn idle_on_job(&mut self, h: u64) {
         let mut on = alloc::vec![(h, signals::TERMINATED)];
+        let refused = self.asked.refused();
         for p in self.fg_members.clone() {
             let runs = self.runs(p);
-            if let Some(&m) = self.procs.get(&p).filter(|&&m| runs && m != h) {
-                on.push((m, signals::TERMINATED));
+            let Some(&m) = self.procs.get(&p).filter(|_| runs) else {
+                continue;
+            };
+            // (with the server's word not had, a stop or going on is waited for on the handle)
+            let next = match (refused, self.stopped(p)) {
+                (false, _) => 0,
+                (true, true) => signals::RESUMED,
+                (true, false) => signals::STOPPED,
+            };
+            if m != h || next != 0 {
+                on.push((m, signals::TERMINATED | next));
             }
         }
         self.idle(&on, u64::MAX);
@@ -1947,7 +1979,6 @@ impl Os {
             return None;
         };
         let out = PumpOut {
-            owner: 0,
             rd: mine,
             path: path.clone(),
             append: *append,
@@ -3013,7 +3044,6 @@ impl Host for Os {
         // programs read the terminal through the console server's line editor
         self.go_cooked();
         self.new_tmp = None;
-        let first_pump = self.next_pump;
         let started = self.start(argv, env, io);
         let tmp = self.new_tmp.take();
         let (h, id) = match started {
@@ -3052,9 +3082,6 @@ impl Host for Os {
         }
         self.procs.insert(id, h);
         self.cmdlines.insert(id, argv.join(" "));
-        for (_, p) in self.pumps_out.range_mut(first_pump..) {
-            p.owner = id;
-        }
         self.attach_broker(id, id);
         if let Some(n) = tmp {
             self.tmp_of.insert(id, n);
@@ -3088,9 +3115,7 @@ impl Host for Os {
         self.service_pumps();
         self.procs.remove(&pid.0);
         self.stops.remove(&pid.0);
-        let code = self.reap(pid.0, h);
-        self.drain_pumps(pid.0);
-        code
+        self.reap(pid.0, h)
     }
 
     fn try_wait(&mut self, pid: Pid) -> Option<i32> {
@@ -3110,13 +3135,15 @@ impl Host for Os {
                     return Some((i, -1));
                 }
                 if let Some(st) = self.try_wait(*p) {
-                    self.drain_pumps(p.0);
                     return Some((i, st));
                 }
             }
             self.poll_ctl();
             if self.take_interrupt() || self.hung {
                 return None;
+            }
+            for p in pids {
+                self.say_stopped(p.0);
             }
             // (every one of them, and what else the shell serves: an end, a stop, the terminal)
             let on: Vec<(u64, u32)> = pids
@@ -3149,7 +3176,6 @@ impl Host for Os {
                 self.procs.remove(&pid.0);
                 self.stops.remove(&pid.0);
                 let code = self.reap(pid.0, h);
-                self.drain_pumps(pid.0);
                 return WaitOutcome::Done(code);
             }
             if sys::clock_get() >= deadline {
@@ -3159,6 +3185,7 @@ impl Host for Os {
                 continue;
             };
             // (one that the terminal has stopped is waited for all the same, and said so)
+            self.say_stopped(pid.0);
             self.tell_jobs();
             self.idle(&[(h, signals::TERMINATED)], deadline);
         }
@@ -3240,7 +3267,9 @@ impl Host for Os {
                         if self.hung || self.interrupt {
                             return Ok(0);
                         }
-                        self.idle(&[(h, signals::READABLE | signals::PEER_CLOSED)], u64::MAX);
+                        if !self.idle_input(h) {
+                            return Err(no_memory());
+                        }
                     }
                     Some(Status::PeerClosed) => return Ok(0),
                     _ => return Err(HostError::Other(String::from("read failed"))),
@@ -3694,6 +3723,8 @@ impl Host for Os {
         } else {
             self.signal_job(pgrp, &pids, 18);
             self.job_table[at].running = true;
+            // (a stop that follows is told again, even if the server says only the stop)
+            self.job_table[at].told = false;
             let name = self.job_name(&self.job_table[at].pids);
             let id = self.job_table[at].id;
             self.say(format!("[{id}]+  {name} &\r\n").as_bytes());
@@ -4019,6 +4050,8 @@ pub fn app_main() -> i32 {
         stops: BTreeMap::new(),
         job_news: Vec::new(),
         disowned: alloc::collections::BTreeSet::new(),
+        said_stopped: alloc::collections::BTreeSet::new(),
+        ctl_gone: false,
         spawn_grant: true,
         chains: shell_core::chains::Chains::new(),
         pending_broker: None,

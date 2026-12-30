@@ -340,28 +340,38 @@ pub mod status {
 pub mod ttypage {
     /// The foreground group (0: none).
     pub const FG: usize = 0;
-    /// Counts the changes of [`FG`]: written after it, read before it.
-    pub const GEN: usize = 4;
     /// Whether a background write stops the job.
-    pub const TOSTOP: usize = 8;
-    pub const BYTES: usize = 12;
+    pub const TOSTOP: usize = 4;
+    pub const BYTES: usize = 8;
 }
 
-/// **The terminal's generation bits** (SGN11): `pidd` sets the one of [`ttygen::bit`] (clearing the rest) on `consoled`'s end of the terminal's
-/// channel after each change of the foreground group, and `consoled` mirrors it on the clients' end of the terminal socket. A reader asleep on the
-/// socket waits also for [`ttygen::wake`], and so looks at the page again.
+/// The count of the foreground group's changes, as the user bits of the terminal's channel and socket carry it: the `gen % COUNT`th
+/// of the sets of four of the eight bits. Any two differ in a bit each has and the other lacks, so a wait for [`wake`](ttygen::wake)
+/// ends at whatever count comes next (short of `COUNT` changes unseen by the console server, which copies them).
 pub mod ttygen {
     /// Every user bit of a channel or socket.
     pub const ALL: u32 = 0xff00_0000;
+    /// The sets of four of eight.
+    pub const COUNT: u32 = 70;
 
-    /// The bit of generation `gen`.
-    pub const fn bit(gen: u32) -> u32 {
-        1 << (24 + gen % 8)
+    /// The bits of generation `gen`.
+    pub const fn bits(gen: u32) -> u32 {
+        let mut left = gen % COUNT;
+        let mut set = 0u32;
+        loop {
+            if set.count_ones() == 4 {
+                if left == 0 {
+                    return set << 24;
+                }
+                left -= 1;
+            }
+            set += 1;
+        }
     }
 
-    /// What a reader that read generation `gen` and saw `seen` of the bits on its end before that waits for: a bit that neither names.
-    pub const fn wake(gen: u32, seen: u32) -> u32 {
-        ALL & !bit(gen) & !seen
+    /// What a reader that saw `seen` of the bits on its end, **before** it looked at the page, waits for: a bit that was not up.
+    pub const fn wake(seen: u32) -> u32 {
+        ALL & !seen
     }
 }
 
@@ -518,5 +528,23 @@ mod tests {
         let mut refused = [0u8; 8];
         refused[4..8].copy_from_slice(&(-5i32).to_le_bytes());
         assert_eq!(Reply::decode(&refused).map(|r| r.status), Some(-5));
+    }
+}
+
+#[cfg(test)]
+mod ttygen_tests {
+    use super::ttygen::{bits, wake, ALL, COUNT};
+
+    #[test]
+    fn a_wait_ends_at_any_other_count_and_not_at_the_one_seen() {
+        for a in 0..COUNT {
+            assert_eq!(bits(a).count_ones(), 4);
+            assert_eq!(bits(a) & !ALL, 0);
+            assert_eq!(bits(a) & wake(bits(a)), 0);
+            for b in 0..COUNT {
+                assert_eq!(a == b, bits(b) & wake(bits(a)) == 0, "{a} {b}");
+            }
+        }
+        assert_eq!(bits(COUNT), bits(0));
     }
 }

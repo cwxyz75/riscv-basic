@@ -340,7 +340,12 @@ int signals_test(int argc, char **argv) {
         printf("read %c errno %d\n", n > 0 ? line[0] : '-', n < 0 ? errno : 0);
         return n > 0 && line[0] == 'x' ? 0 : 1;
     }
-    /* TOSTOP on or off (SGN11), and a write that it stops from the background */
+    /* a write under TOSTOP (set by the suite) from a group of its own, which the suite leaves in the background (SGN11): it stops with SIGTTOU */
+    if (argc > 2 && strcmp(argv[2], "writer") == 0) {
+        setpgid(0, 0);
+        return write(1, "written\n", 8) == 8 ? 0 : 1;
+    }
+    /* TOSTOP on or off (SGN11) */
     if (argc > 3 && strcmp(argv[2], "tostop") == 0) {
         struct termios t;
         if (tcgetattr(0, &t) != 0) return 1;

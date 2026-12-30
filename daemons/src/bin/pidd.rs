@@ -1317,9 +1317,8 @@ impl Pidd {
             write(ttypage::TOSTOP, u32::from(now.1));
             if moved {
                 t.gen = t.gen.wrapping_add(1);
-                // (after the group: a reader reads the count first)
-                write(ttypage::GEN, t.gen);
-                sys::object_signal_peer(t.ch, ttygen::ALL, ttygen::bit(t.gen));
+                // (after the group is written: a reader looks at the bits first)
+                sys::object_signal_peer(t.ch, ttygen::ALL, ttygen::bits(t.gen));
             }
         }
     }
