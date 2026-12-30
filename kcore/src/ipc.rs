@@ -8069,6 +8069,8 @@ fn full_round<C: ?Sized>(
     copy: impl FnOnce(&[PortItem], &mut C) -> Result<(), Status>,
     ledger: impl FnOnce(&mut C) -> &mut dyn JobsAt,
 ) -> Result<usize, HotError> {
+    // (the caller pruned what one call prunes: more dead bindings than that, or one that died since, do not refuse the poll)
+    round.pruned = true;
     hot::port_poll(&mut reg.view(), table, port, want, round, cx, copy, ledger)
 }
 

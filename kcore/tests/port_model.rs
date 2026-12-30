@@ -963,3 +963,45 @@ fn queueing_a_packet_settles_the_port_so_its_waiters_wake() {
     );
     w.reg.cx().recycle_notify(n);
 }
+
+/// WN3: a poll over the registry's own view is not refused for the dead bindings one call's pruning leaves (it prunes at most `RELEASE_UNITS`): it takes
+/// what is ready, here nothing and then the one live binding, and later calls prune the rest.
+#[test]
+fn a_poll_of_a_port_with_more_dead_bindings_than_one_call_prunes_is_not_refused() {
+    let n = kcore::object::RELEASE_UNITS + 50;
+    let mut jobs = Jobs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
+    reg.obs_enable().unwrap();
+    let mut table = HandleTable::new(4000);
+    let port = ipc::port_create(&mut reg, &mut table).unwrap();
+    let live = ipc::event_create(&mut reg, &mut table).unwrap();
+    let evs: Vec<Handle> = (0..n)
+        .map(|_| ipc::event_create(&mut reg, &mut table).unwrap())
+        .collect();
+    for (key, &e) in evs.iter().chain([&live]).enumerate() {
+        ipc::port_bind_flags_in(
+            &mut reg,
+            &table,
+            port,
+            e,
+            u64::from(MASK),
+            key as u64,
+            0,
+            &mut jobs,
+        )
+        .unwrap();
+    }
+    for e in evs {
+        table.close(&mut reg, e).unwrap();
+    }
+    while !reg.release_step(kcore::object::RELEASE_UNITS) {}
+    let got = ipc::port_poll_many_in(&mut reg, &table, port, &mut jobs, 8, true).unwrap();
+    assert!(got.is_empty(), "nothing is ready: {got:?}");
+    ipc::object_signal(&mut reg, &table, live, 0, MASK).unwrap();
+    let got = ipc::port_poll_many_in(&mut reg, &table, port, &mut jobs, 8, true).unwrap();
+    assert!(
+        matches!(got[..], [PortItem::Signal { key, .. }] if key == n as u64),
+        "the live binding: {got:?}"
+    );
+}
