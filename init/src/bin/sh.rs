@@ -151,6 +151,8 @@ struct Os {
     /// Ctrl-C was typed as the foreground job was being started: the programs of `fg_members` from this index on have not had it,
     /// and get SIGINT when all of the job is there.
     early_int: Option<usize>,
+    /// The same for the other keys that signal the foreground group ([`GROUP_KEYS`]).
+    early_keys: [Option<usize>; GROUP_KEYS.len()],
     /// A Ctrl-C was typed that the console server did not echo: the shell shows it if it reports it.
     unechoed: bool,
     /// The stages of the foreground pipeline are being started.
@@ -601,6 +603,14 @@ fn host_err(e: impl Into<i32>) -> HostError {
     }
 }
 
+/// The keys, besides Ctrl-C, that signal the foreground group, as the terminal tells of them, and their signals: the escape, Ctrl-\\ and
+/// Ctrl-Z. A program of a job that is being started when one is typed has not had it.
+const GROUP_KEYS: [(u32, u32); 3] = [
+    (ctl::owner::ESCAPE, 9),
+    (ctl::owner::QUIT, 3),
+    (ctl::owner::SUSPEND, 20),
+];
+
 /// One entry of the shell's job table: a pipeline the terminal stopped, or one `bg` let go on.
 struct JobEntry {
     id: u32,
@@ -693,6 +703,13 @@ impl Os {
                 self.interrupt = true;
             }
         }
+        if self.starting {
+            for (at, (bit, _)) in self.early_keys.iter_mut().zip(GROUP_KEYS) {
+                if news & bit != 0 {
+                    at.get_or_insert(self.fg_members.len());
+                }
+            }
+        }
         // (the escape key: the terminal has ended the foreground group; a program of the job's that has left the group is ended
         // here, by its handle)
         if news & ctl::owner::ESCAPE != 0 && self.foreground_runs() {
@@ -765,8 +782,8 @@ impl Os {
                     Ok(()) => {
                         self.fg_group = pid;
                         self.fg_members.clear();
-                        if self.early_int.is_some() {
-                            self.early_int = Some(0);
+                        for at in self.early_keys.iter_mut().chain([&mut self.early_int]) {
+                            *at = at.map(|_| 0);
                         }
                         // (a Ctrl-C from before the group had the terminal reached the shell alone: the job gets it when it
                         // is all there)
@@ -3729,6 +3746,7 @@ impl Host for Os {
             self.stage_fg = foreground;
             self.stage_group = if foreground { self.fg_group } else { 0 };
             (self.starting, self.early_int) = (foreground, None);
+            self.early_keys = [None; GROUP_KEYS.len()];
         }
     }
 
@@ -3740,6 +3758,7 @@ impl Host for Os {
         self.poll_ctl();
         self.starting = false;
         let typed = self.early_int.take();
+        let keys = core::mem::take(&mut self.early_keys);
         let all = self.interrupt;
         // (the hang-up came while it was being started: the terminal's SIGHUP may have found the shell's group only)
         if self.hung {
@@ -3754,6 +3773,17 @@ impl Host for Os {
         } else if let Some(from) = typed {
             for &p in self.fg_members.iter().skip(from) {
                 rt::pid::kill(self.pidd, p as i32, 2).ok();
+            }
+        }
+        // (those placed after another key was typed: the group's signal had come and gone, and the job would never be all stopped, or
+        // part of it would outlive the key. One placed just before the key was heard may get it twice, as with Ctrl-C)
+        for (from, (_, sig)) in keys.into_iter().zip(GROUP_KEYS) {
+            // (no stop once the terminal is gone: the job has just been continued to end of its hang-up, and nobody would continue one
+            // stopped now)
+            if let Some(from) = from.filter(|_| sig != 20 || !self.hung) {
+                for &p in self.fg_members.iter().skip(from) {
+                    rt::pid::kill(self.pidd, p as i32, sig).ok();
+                }
             }
         }
         // (once, whichever way it was heard: only one that nobody has shown)
@@ -3839,6 +3869,7 @@ impl Host for Os {
             .map(|p| (Pid(*p), self.cmdlines.get(p).cloned().unwrap_or_default()))
             .collect();
         (self.starting, self.early_int, self.unechoed) = (false, None, false);
+        self.early_keys = [None; GROUP_KEYS.len()];
         if foreground {
             // the terminal is the job's again. The group it was filed under may hold none of it any more (its first stage ended, and
             // the rest took groups of their own): then it is one that a running program of the job is in
@@ -3887,6 +3918,7 @@ impl Host for Os {
     fn finished(&mut self) {
         self.resumed_job = None;
         (self.starting, self.early_int, self.unechoed) = (false, None, false);
+        self.early_keys = [None; GROUP_KEYS.len()];
         self.settle_terminal();
         // (a Ctrl-C that reached the job is not the next command's)
         self.owner_news();
@@ -4210,6 +4242,7 @@ pub fn app_main() -> i32 {
         stage_group: 0,
         stage_fg: false,
         early_int: None,
+        early_keys: [None; GROUP_KEYS.len()],
         unechoed: false,
         starting: false,
         consuming: 0,
