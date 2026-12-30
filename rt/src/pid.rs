@@ -465,9 +465,13 @@ pub fn try_ack(ch: u64, mask: u64) -> bool {
     sys::channel_write(ch, b.as_ptr(), b.len(), core::ptr::null(), 0).status == 0
 }
 
-/// Answered once the server has done with what was written to it before, and has written what that let it (an empty `ACK` as a call).
-pub fn sync(ch: u64) -> bool {
-    plain(ch, &Request::new(op::ACK), &[]).is_ok()
+/// [`ack`] as a call: answered once the server has done with it and what was written before, and has written what that let it.
+pub fn sync(ch: u64, mask: u64) -> bool {
+    let req = Request {
+        x: [mask, 0, 0],
+        ..Request::new(op::ACK)
+    };
+    plain(ch, &req, &[]).is_ok()
 }
 
 /// The batch of `sig` written here is given back, `taken` records of it used ([`op::RETURN`]): written and not answered.

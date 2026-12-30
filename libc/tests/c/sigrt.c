@@ -244,6 +244,24 @@ static void ignoring(void) {
     none_left("ignored");
     CHECK(signal(R(1), SIG_DFL) != SIG_ERR);
     CHECK(signal(SIGUSR1, SIG_DFL) != SIG_ERR);
+    // (more than come at once, and from another process)
+    fflush(stdout);
+    pid_t p = fork();
+    CHECK(p >= 0);
+    if (p == 0) {
+        for (int i = 0; i < 40; i++) {
+            union sigval v;
+            v.sival_int = i;
+            CHECK(sigqueue(getppid(), R(1), v) == 0);
+        }
+        _exit(0);
+    }
+    int st;
+    CHECK(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    CHECK(signal(R(1), SIG_IGN) != SIG_ERR);
+    none_left("ignored forty");
+    CHECK(signal(R(1), SIG_DFL) != SIG_ERR);
+    none_left("ignored forty");
 }
 
 static void timers(void) {

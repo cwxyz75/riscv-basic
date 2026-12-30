@@ -80,6 +80,8 @@ struct Local {
     to: u64,
     seq: u64,
     record: Record,
+    /// Held back from the taking while an `exec` takes it along ([`Queue::hold_local`]).
+    held: bool,
 }
 
 pub struct Queue {
@@ -139,7 +141,12 @@ impl Queue {
         if local.try_reserve(1).is_err() {
             return false;
         }
-        local.push_back(Local { to, seq, record });
+        local.push_back(Local {
+            to,
+            seq,
+            record,
+            held: false,
+        });
         true
     }
 
@@ -157,7 +164,7 @@ impl Queue {
             return Taken::Nothing;
         };
         let batch = (to == 0 && self.batch[i].holds()).then_some(self.batch[i].seq);
-        let at = self.local[i].iter().position(|l| l.to == to);
+        let at = self.local[i].iter().position(|l| l.to == to && !l.held);
         let local = at.and_then(|p| self.local[i].get(p)).map(|l| l.seq);
         let oldest = [batch, local, timer].into_iter().flatten().min();
         match oldest {
@@ -194,16 +201,16 @@ impl Queue {
             return false;
         };
         to == 0 && (self.batch[i].holds() || self.bare & bit(sig) != 0)
-            || self.local[i].iter().any(|l| l.to == to)
+            || self.local[i].iter().any(|l| l.to == to && !l.held)
     }
 
-    /// Every instance of `sig` for the process and for the thread `tid` (its name here) goes (it is ignored now). True: a batch of
-    /// the server's was among them, to be acknowledged.
-    pub fn discard(&mut self, sig: i32, tid: u64) -> bool {
+    /// Every instance of `sig` goes, for whatever thread (it is ignored now). True: a batch of the server's was among them, to
+    /// be acknowledged.
+    pub fn discard(&mut self, sig: i32) -> bool {
         let Some(i) = index(sig) else {
             return false;
         };
-        self.local[i].retain(|l| l.to != 0 && l.to != tid);
+        self.local[i].clear();
         self.bare &= !bit(sig);
         let b = &mut self.batch[i];
         let held = b.holds();
@@ -244,20 +251,28 @@ impl Queue {
     }
 
     /// The oldest of the program's own of the lowest signal that is for the process or for the thread `tid`, with whose it is:
-    /// what an `exec` takes along.
-    pub fn oldest_local(&self, tid: u64) -> Option<(i32, u64, Record)> {
-        self.local.iter().enumerate().find_map(|(i, q)| {
-            q.iter()
-                .find(|l| l.to == 0 || l.to == tid)
-                .map(|l| (FIRST + i as i32, l.to, l.record))
+    /// what an `exec` takes along. It is held back from the taking until [`Queue::done_local`].
+    pub fn hold_local(&mut self, tid: u64) -> Option<(i32, u64, Record)> {
+        self.local.iter_mut().enumerate().find_map(|(i, q)| {
+            q.iter_mut()
+                .find(|l| !l.held && (l.to == 0 || l.to == tid))
+                .map(|l| {
+                    l.held = true;
+                    (FIRST + i as i32, l.to, l.record)
+                })
         })
     }
 
-    /// [`Queue::oldest_local`] has been taken along.
-    pub fn drop_local(&mut self, sig: i32, to: u64) {
-        if let Some(i) = index(sig) {
-            if let Some(at) = self.local[i].iter().position(|l| l.to == to) {
-                self.local[i].remove(at);
+    /// The one of `sig` held back has been taken along (`gone`), or is still the program's.
+    pub fn done_local(&mut self, sig: i32, gone: bool) {
+        let Some(q) = index(sig).map(|i| &mut self.local[i]) else {
+            return;
+        };
+        if let Some(at) = q.iter().position(|l| l.held) {
+            if gone {
+                q.remove(at);
+            } else if let Some(l) = q.get_mut(at) {
+                l.held = false;
             }
         }
     }
@@ -365,9 +380,9 @@ mod tests {
         assert!(q.push_local(34, 0x10u64, rec(2), 2));
         assert!(q.push_local(35, 0x10u64, rec(3), 3));
         assert!(q.push_local(35, 0, rec(4), 4));
-        assert!(q.discard(34, 0x10));
+        assert!(q.discard(34));
         assert!(!q.more(34, 0) && !q.more(34, 0x10u64));
-        assert!(!q.discard(34, 0x10));
+        assert!(!q.discard(34));
         q.drop_thread(0x10u64);
         assert!(!q.more(35, 0x10u64) && q.more(35, 0));
         q.clear();
@@ -401,6 +416,26 @@ mod tests {
         q.hold_back(|_, _| {});
         q.given(34, true);
         assert!(!q.more(34, 0));
+    }
+
+    #[test]
+    fn a_held_local_is_not_taken_and_what_is_removed_is_that_one() {
+        let mut q = Queue::new();
+        assert!(q.push_local(34, 0, rec(1), 1));
+        assert!(q.push_local(34, 0, rec(2), 2));
+        let (sig, to, record) = q.hold_local(0x10).unwrap();
+        assert_eq!((sig, to, record), (34, 0, rec(1)));
+        assert_eq!(values(&mut q, 34, 0), [2]);
+        assert!(!q.more(34, 0));
+        q.done_local(34, false);
+        assert_eq!(values(&mut q, 34, 0), [1]);
+        assert!(q.push_local(34, 0, rec(3), 3));
+        assert!(q.hold_local(0x10).is_some());
+        q.done_local(34, true);
+        assert!(!q.more(34, 0));
+        assert!(q.push_local(34, 0x20, rec(4), 4));
+        assert!(!q.discard(34));
+        assert!(!q.more(34, 0x20));
     }
 
     #[test]

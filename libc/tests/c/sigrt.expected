@@ -26,6 +26,8 @@ vfork: RT+0 code -1 self 1 value 51
 vfork: RT+0 code -1 self 1 value 52
 vfork: left -1 errno 1
 ignored: left -1 errno 1
+ignored forty: left -1 errno 1
+ignored forty: left -1 errno 1
 timer: code -2 value 7
 timer: code -2 value 9
 timer: left -1 errno 1

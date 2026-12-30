@@ -523,6 +523,7 @@ fn asked() {
                 // SAFETY: the watchdog left the thread stopped for this one, so its block is alive.
                 let target = unsafe { &*(*area).target };
                 for _ in 0..stops {
+                    crate::reactor::catch_up();
                     deliver(target);
                 }
             }
@@ -658,7 +659,7 @@ extern "C" fn main(_arg: usize, _tid: usize) -> ! {
                 match p.payload[0] {
                     // SAFETY: the watchdog's: a thread it left stopped for this one, so its block is alive.
                     OP_DELIVER => {
-                        crate::sig::catch_up();
+                        crate::reactor::catch_up();
                         deliver(unsafe { &*(p.payload[1] as usize as *const SignalState) })
                     }
                     // SAFETY: the test hook asked for this thread to fault.
