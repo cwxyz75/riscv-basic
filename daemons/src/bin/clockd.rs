@@ -7,7 +7,8 @@
 //! slewing): a correction of the device's of `clockmodel::STEP_MIN` or more, and every `Set`.
 //!
 //! Handles: `ServiceDevmgr` (to claim the device), `ServiceRegistry` (a connection with PUBLISH, to publish `clock`), and, from whoever starts
-//! the programs that read them, `Clock` (the page's VMO, writable) and `ClockStep` (the event, SIGNAL).
+//! the programs that read them, `Clock` (the page's VMO, writable), `ClockStep` (the event, SIGNAL) and `Ready` (a channel:
+//! one byte after the first reading of the device).
 #![no_std]
 #![no_main]
 
@@ -237,7 +238,7 @@ pub fn app_main() -> i32 {
     let page = env.handle(Role::Clock).and_then(|vmo| {
         let me = sys::process_self().a1 as u64;
         let mapped = sys::process_map(me, vmo, PAGE_VA, 0, 4096, 3).status == 0;
-        // SAFETY: the page just mapped, readable and writable for the life of the process; `Page` is four atomic words at its start.
+        // SAFETY: the page just mapped, readable and writable for the life of the process; `Page` is seven atomic words at its start.
         mapped.then(|| unsafe { &*(PAGE_VA as usize as *const Page) })
     });
     let step = env.handle(Role::ClockStep).unwrap_or(0);
@@ -262,6 +263,11 @@ pub fn app_main() -> i32 {
         step,
     };
     d.resync();
+    // the page holds the time (or there is no device to have it from): say so to whoever waits to start programs
+    if let Some(ready) = env.handle(Role::Ready) {
+        let _ = sys::channel_write(ready, b"r".as_ptr(), 1, core::ptr::null(), 0);
+        sys::handle_close(ready);
+    }
     // publish `clock` (a published name is served as a listener: forwarded opens arrive on `mine`)
     let mut fs = rt::fs::Fs::new(registry);
     let c = sys::channel_create();

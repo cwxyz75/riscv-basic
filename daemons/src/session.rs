@@ -900,6 +900,8 @@ pub fn start_stack(
             .clone_conn(proto::file::rights::ALL)
             .map_err(fs_failed)?;
         b.hold(clock_pub.ch);
+        // (what `clockd` says, once, when the clock page holds the time)
+        let (ready_mine, ready_theirs) = chan(b)?;
         keep(services.start(
             b,
             b"clockd",
@@ -908,10 +910,22 @@ pub fn start_stack(
                 (Role::ServiceRegistry, 1),
                 (Role::Clock, 2),
                 (Role::ClockStep, 3),
+                (Role::Ready, 4),
             ],
-            &[cd_mine, clock_pub.ch, clock_page, clock_step],
+            &[cd_mine, clock_pub.ch, clock_page, clock_step, ready_theirs],
             &[],
         )?);
+        // no program of the session is to run before the clock is set (the shell is started below): wait for the first publication, or for the end of
+        // a `clockd` that will never make it (its end of the channel closes with it)
+        let w = sys::object_wait(
+            ready_mine,
+            rt::abi::signals::READABLE | rt::abi::signals::PEER_CLOSED,
+            u64::MAX,
+        );
+        b.close(ready_mine);
+        if w.status != 0 {
+            return Err(refused(w.status, 30));
+        }
         if !with_volumes {
             // (the services end when their first client goes: held as long as the session, and closed with it)
             keep(dm_mine);
