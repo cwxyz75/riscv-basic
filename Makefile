@@ -1412,7 +1412,7 @@ os-count-2: suite-sources kernel-main
 OS_FUTEXWALK_ELF := target/os-fault-futexwalk/$(KERNEL_TARGET)/debug/kernel
 os-count-neg: os-user
 	cd kernel && cargo build --features fault-futex-leave-walks-all --target-dir ../target/os-fault-futexwalk
-	OS_NEG_DETAIL="futex_sleepers_elsewhere/own_sleeper_adds" OS_SHARD=k OS_KFAST=1 OS_SMP=1 OS_DISK=0 OS_ICOUNT="shift=0,sleep=off" python3 scripts/os_boot_test.py --neg $(OS_FUTEXWALK_ELF) cost_does_not_grow_with_the_number_of_objects
+	OS_NEG_DETAIL="futex_sleepers_elsewhere/per_own_sleeper" OS_SHARD=k OS_KFAST=1 OS_SMP=1 OS_DISK=0 OS_ICOUNT="shift=0,sleep=off" python3 scripts/os_boot_test.py --neg $(OS_FUTEXWALK_ELF) cost_does_not_grow_with_the_number_of_objects
 
 os-count-record: suite-sources kernel-main
 	python3 scripts/bench_compare.py --provenance > target/count.tsv
