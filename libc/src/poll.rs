@@ -558,7 +558,9 @@ impl Set {
             }
             // SAFETY: no handler ran, so no fork gave the set up.
             let this = unsafe { &*this };
-            let until = deadline;
+            // (with no way to hear of a signal the wait does not sleep: a last look, and `ENOMEM`)
+            let cannot = deadline != 0 && crate::sig::cannot_hear();
+            let until = if cannot { 0 } else { deadline };
             let mut packets = [rt::PortPacket::default(); 8];
             let r = sys::port_wait_many_c(crate::sig::poke(), this.port(), &mut packets, until);
             match r.status() {
@@ -575,6 +577,9 @@ impl Set {
                     }
                 }
                 Some(Status::TimedOut) => {
+                    if cannot {
+                        return Err(ENOMEM);
+                    }
                     if deadline != NEVER && sys::clock_get() >= deadline {
                         return Err(EAGAIN);
                     }
@@ -683,6 +688,11 @@ impl Set {
             drop(garbage);
             r?;
         }
+        // (with no way to hear of a signal the wait does not sleep: what is ready now, or `ENOMEM`)
+        let cannot = wait_until != 0 && crate::sig::cannot_hear();
+        if cannot {
+            wait_until = 0;
+        }
         // the port's ready bindings, in batches until one comes round again (a level one goes to the back as it is told)
         let mut keys: Vec<u64> = Vec::new();
         let mut seen: BTreeSet<u64> = BTreeSet::new();
@@ -739,7 +749,10 @@ impl Set {
         let garbage = core::mem::take(&mut st.garbage);
         drop(st);
         drop(garbage);
-        r.map(|again| (found, again))
+        match r {
+            Ok(false) if cannot && found.is_empty() => Err(ENOMEM),
+            r => r.map(|again| (found, again)),
+        }
     }
 
     /// The report of a look: the edges no binding will say, the owners of `keys`, then what is true with no signal; of the first

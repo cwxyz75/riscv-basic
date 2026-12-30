@@ -476,7 +476,10 @@ pub extern "C" fn sysconf(name: c_int) -> core::ffi::c_long {
         87 => i32::MAX as core::ffi::c_long, // _SC_ATEXIT_MAX: a list, as glibc's
         11 | 138 | 139 | 149 => 200809, // _SC_TIMERS, _SC_CPUTIME, _SC_THREAD_CPUTIME, _SC_MONOTONIC_CLOCK (SGN5)
         26 => i32::MAX as core::ffi::c_long, // _SC_DELAYTIMER_MAX
-        74 => -1,                       // _SC_THREAD_KEYS_MAX: no limit (-1 with errno untouched)
+        9 => 200809,                    // _SC_REALTIME_SIGNALS (SGN8)
+        31 => (cfmt::sigrt::LAST - cfmt::sigrt::FIRST + 1) as core::ffi::c_long, // _SC_RTSIG_MAX
+        34 => -1, // _SC_SIGQUEUE_MAX: no fixed count, a queued signal is memory of its sender's
+        74 => -1, // _SC_THREAD_KEYS_MAX: no limit (-1 with errno untouched)
         83 | 84 => rt::library::page().map_or(1, |p| p.harts_online.max(1)) as core::ffi::c_long, // _SC_NPROCESSORS_CONF, _ONLN
         _ => {
             crate::errno::set(22);

@@ -54,7 +54,9 @@ typedef unsigned long sigset_t;
 #define SIG_UNBLOCK 1
 #define SIG_SETMASK 2
 #define SI_USER 0
+#define SI_QUEUE (-1)
 #define SI_TIMER (-2)
+#define SI_TKILL (-6)
 #define SIGEV_SIGNAL 0
 #define SIGEV_NONE 1
 #define SIGEV_THREAD 2
@@ -136,6 +138,8 @@ int pthread_sigmask(int how, const sigset_t *set, sigset_t *old);
 int sigsuspend(const sigset_t *mask);
 typedef unsigned long pthread_t;
 int pthread_kill(pthread_t thread, int sig);
+int sigqueue(pid_t pid, int sig, const union sigval value);
+int pthread_sigqueue(pthread_t thread, int sig, const union sigval value);
 int tgkill(pid_t tgid, pid_t tid, int sig);
 int sigaltstack(const stack_t *ss, stack_t *old);
 int sigemptyset(sigset_t *set);
@@ -147,4 +151,15 @@ unsigned alarm(unsigned seconds);
 int sigisemptyset(const sigset_t *set);
 int sigpending(sigset_t *set);
 int pause(void);
+/* (XSI, obsolescent: the Open POSIX cases use them) */
+static inline int sighold(int sig) {
+    sigset_t s;
+    sigemptyset(&s);
+    return sigaddset(&s, sig) ? -1 : sigprocmask(SIG_BLOCK, &s, 0);
+}
+static inline int sigrelse(int sig) {
+    sigset_t s;
+    sigemptyset(&s);
+    return sigaddset(&s, sig) ? -1 : sigprocmask(SIG_UNBLOCK, &s, 0);
+}
 #endif

@@ -101,6 +101,18 @@ pub fn publish() -> bool {
     })
 }
 
+/// `exec`: tell the server that `mask`, the calling thread's, is blocked (it alone goes on). The next [`publish`] tells it the
+/// process's again. False: it could not be told.
+pub(crate) fn tell_mask(mask: u64) -> bool {
+    let c = conn();
+    crate::sig::quietly(|| {
+        let mut told = TOLD.lock();
+        let now = crate::sig::sets();
+        *told = (u64::MAX, u64::MAX, u64::MAX);
+        rt::pid::sets(c, now.0, now.1, (now.2 | mask) & !now.0).is_ok()
+    })
+}
+
 /// [`publish`] by the signal thread: not if another thread is telling, which it would wait for. False: it has not been told.
 pub fn try_publish() -> bool {
     let c = conn();

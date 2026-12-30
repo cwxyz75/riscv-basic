@@ -19,6 +19,7 @@ int access(const char *path, int mode);
 /* (mprotect is here: POSIX programs ask before they use it) */
 #define _POSIX_MEMORY_PROTECTION 200809L
 #define _POSIX_TIMERS 200809L
+#define _POSIX_REALTIME_SIGNALS 200809L
 #define _POSIX_MONOTONIC_CLOCK 200809L
 #define _POSIX_CPUTIME 200809L
 #define _POSIX_THREAD_CPUTIME 200809L
@@ -112,6 +113,9 @@ long fpathconf(int fd, int name);
 #define _SC_NPROCESSORS_ONLN 84
 #define _SC_ATEXIT_MAX 87
 #define _SC_SEM_NSEMS_MAX 32 /* -1: no limit */
+#define _SC_REALTIME_SIGNALS 9
+#define _SC_RTSIG_MAX 31
+#define _SC_SIGQUEUE_MAX 34 /* -1: no limit but the sender's memory */
 #define _SC_SEM_VALUE_MAX 33
 #define _SC_TIMERS 11
 #define _SC_DELAYTIMER_MAX 26

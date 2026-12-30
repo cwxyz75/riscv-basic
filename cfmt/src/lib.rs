@@ -14,6 +14,7 @@ pub mod mb;
 mod parse;
 mod printf;
 pub mod scan;
+pub mod sigrt;
 pub mod sigtab;
 pub mod sigwait;
 pub mod time;
