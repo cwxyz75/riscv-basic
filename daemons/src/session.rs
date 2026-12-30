@@ -585,6 +585,26 @@ pub fn start_stack(
     b.close(apps);
     let apps_for_launcher = b.hold(made(apps_for_launcher, 39)?);
     let binder = b.hold(rt::pid::binder(powers.pidd).map_err(pid_refused)?);
+    // the clock page and its step event (SGN5): made here, since the launcher starts before `clockd`. `clockd` is given them to write and signal,
+    // the launcher a read-only view and the event's WAIT, which it passes on to every program.
+    let clock_page = b.hold(made(sys::vmo_create(1), 39)?);
+    let clock_step = b.hold(made(sys::event_create(), 39)?);
+    let page_view = dup(
+        b,
+        clock_page,
+        Rights::READ.0
+            | rt::abi::rights::VmoRights::MAP.bits()
+            | Rights::DUPLICATE.0
+            | Rights::TRANSFER.0
+            | Rights::INSPECT.0,
+        39,
+    )?;
+    let step_view = dup(
+        b,
+        clock_step,
+        Rights::WAIT.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0 | Rights::INSPECT.0,
+        39,
+    )?;
     let launcher = services.start(
         b,
         b"launcher",
@@ -592,8 +612,16 @@ pub fn start_stack(
             (Role::ServiceLaunch, 0),
             (Role::Job, 1),
             (Role::ServicePid, 2),
+            (Role::Clock, 3),
+            (Role::ClockStep, 4),
         ],
-        &[launch_theirs, apps_for_launcher, binder],
+        &[
+            launch_theirs,
+            apps_for_launcher,
+            binder,
+            page_view,
+            step_view,
+        ],
         &[],
     )?;
     // the filesystem: init clones one connection for the shell and lets go of the root
@@ -850,8 +878,13 @@ pub fn start_stack(
         keep(services.start(
             b,
             b"clockd",
-            &[(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
-            &[cd_mine, clock_pub.ch],
+            &[
+                (Role::ServiceDevmgr, 0),
+                (Role::ServiceRegistry, 1),
+                (Role::Clock, 2),
+                (Role::ClockStep, 3),
+            ],
+            &[cd_mine, clock_pub.ch, clock_page, clock_step],
             &[],
         )?);
         // the AF_UNIX record service (D31): a socket description that several processes hold has its state here

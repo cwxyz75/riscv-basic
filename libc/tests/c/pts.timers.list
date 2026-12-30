@@ -1,0 +1,15 @@
+# The directories of the Open POSIX Test Suite that `ctest pts timers` runs (SGN5): every `.c` is a case, except those `pts.timers.skipped`
+# names. Read as `pts.pshared.list` is (`init/build.rs`'s `pts_group`).
+timer_create
+timer_delete
+timer_getoverrun
+timer_gettime
+timer_settime
+clock
+clock_getcpuclockid
+clock_getres
+clock_gettime
+clock_nanosleep
+clock_settime
+nanosleep
+time

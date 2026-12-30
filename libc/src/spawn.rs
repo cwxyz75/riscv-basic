@@ -1000,7 +1000,12 @@ unsafe fn exec_start(
     };
     // the program is named by the file; `argv[0]` is what the program sees (an applet name, usually). Every descriptor not marked close-on-exec crosses (a
     // standard stream marked close-on-exec is not passed: the program sees it closed), and so does the working directory.
-    start(&name, &args, &env, Spawned::of_table()?.passing()?)
+    let mut passing = Spawned::of_table()?.passing()?;
+    // (`alarm` runs on in the program; a `vfork` child has none of its own)
+    if !in_vfork_child() {
+        passing.alarm = crate::ptimer::alarm_left();
+    }
+    start(&name, &args, &env, passing)
 }
 
 unsafe fn exec_with(
@@ -1028,6 +1033,8 @@ unsafe fn exec_with(
             // held is let go of: the program has its own (a pipe's reader must see the end when the program closes it). Not before:
             // a start that failed changes nothing, and not in a `vfork` child, which is its parent.
             FORWARD_TO.store(pid as u32, Ordering::Relaxed);
+            // (this process's timers are over: `alarm`'s time is the program's now)
+            crate::ptimer::release_for_exec();
             crate::fd::release_for_exec();
             loop {
                 match crate::sig::wait_any(&[(h, signals::TERMINATED)], u64::MAX, true) {

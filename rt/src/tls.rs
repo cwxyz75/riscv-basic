@@ -107,6 +107,8 @@ pub struct SignalState {
     pub listed: AtomicU64,
     /// The thread's cleanup handlers, the newest first (`pthread_cleanup_push`; the records lie on the thread's stack).
     pub cleanup: AtomicUsize,
+    /// SGN5: the thread sleeps (or is about to) until a wall-clock time: the signal thread interrupts it at a step of the clock.
+    pub realwait: AtomicU32,
     /// The ids of the calls the thread keeps parked (at most four), and how many.
     pub parked: [AtomicU64; PARKED],
     pub nparked: AtomicU32,
@@ -136,6 +138,7 @@ impl SignalState {
             cancel: AtomicU32::new(0),
             calling: AtomicU32::new(0),
             library: AtomicU32::new(0),
+            realwait: AtomicU32::new(0),
             stop: AtomicU32::new(0),
             gone: AtomicU32::new(0),
             handle: AtomicU64::new(0),

@@ -419,6 +419,14 @@ Each becomes a row above, with its check, in the change that builds its mechanis
 | SG3 | **A thread on the signal table's lists or maps is alive while the table's lock is held**: it takes itself off under the lock before it ends. Choosing a thread walks no list of all threads | `libc/src/sigsend.rs` `unregister`; `waitcore/tests/choose.rs` |
 | SG4 | **A cancellation ends a thread only outside the library** (no entry, no library lock, no server call of an entry, `calling`, which a handler run over an entry's frames keeps set; a jump out of them looks again), and not in a call that has moved data or taken a lock: that call returns it and the request waits for the next point | `libc/src/cancel.rs` `settle`, `point`; `a_cancelled_thread_runs_its_cleanups` |
 
+## Timers and the wall clock (SGN5; the C library's and `clockd`'s; the design: OD480)
+
+| # | Invariant | How it is enforced |
+|---|---|---|
+| CK1 | **A reader of the clock page never mixes two generations.** `clockd` is its one writer and a program's view is read-only; the fields are written under a sequence count and a reader that saw it odd or changed reads again | `clockmodel/src/page.rs`; `clockmodel/tests/page_loom.rs` (loom; it fails with the second read of the count left out) |
+| CK2 | **The wall clock moves only forward between steps, and every step is followed by the step event.** The page is written before the event is raised, so whoever hears reads the new one; a sleeper says it sleeps on a wall-clock time before it reads the page | `daemons/src/bin/clockd.rs` `stepped`; `libc/src/wallclock.rs` `watch`; `a_step_of_the_clock_wakes_an_absolute_sleeper_on_time` |
+| CK3 | **Only a holder of a `WRITE` view of `/svc/clock` sets the clock** (the registry forwards no right the view lacks) | `clockd.rs` (`may_set`); `date_prints_the_hosts_day` |
+
 ## Process rules
 
 - No `unsafe` outside the hardware-facing kernel binary; each block has a

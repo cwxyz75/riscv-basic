@@ -121,6 +121,9 @@ dependencies = [
 [[package]]
 name = "clockmodel"
 version = "0.1.0"
+dependencies = [
+ "loom",
+]
 
 [[package]]
 name = "console"
@@ -741,6 +744,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "cfmt",
+ "clockmodel",
  "falloc",
  "fdbundle",
  "fdtable",

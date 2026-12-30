@@ -44,9 +44,25 @@ static int run_one(const char *self, const char *name) {
     return code;
 }
 
+/* The cases of `fork` and `pthread_atfork` run in the suite (a program the launcher starts has a job of one process, so it cannot fork: S4-SPEC 4.5b),
+ * with `ctest pts fork`; the shell test runs the others with `ctest pts`, and the process-shared group (OF5: the `pthread_*` and `sem_*` directories named by
+ * `pts.pshared.list`) with `ctest pts pshared`. The signal and cancellation group (SGN4: the directories `pts.signals.list` names) runs in the suite too,
+ * with `ctest pts signals`; its oracle is each case's own verdict, what a case prints being in part a time. */
+enum { G_MAIN, G_FORK, G_PSHARED, G_SIGNALS, G_TIMERS };
+
+static int group_of(const char *name) {
+    if (strncmp(name, "pthread_kill/", 13) == 0 || strncmp(name, "pthread_cancel/", 15) == 0 || strncmp(name, "sigsuspend/", 11) == 0)
+        return G_SIGNALS;
+    if (strncmp(name, "timer_", 6) == 0 || strncmp(name, "clock", 5) == 0 || strncmp(name, "nanosleep/", 10) == 0 || strncmp(name, "time/", 5) == 0)
+        return G_TIMERS;
+    if (strncmp(name, "fork/", 5) == 0 || strncmp(name, "pthread_atfork/", 15) == 0) return G_FORK;
+    if (strncmp(name, "pthread_", 8) == 0 || strncmp(name, "sem_", 4) == 0) return G_PSHARED;
+    return G_MAIN;
+}
+
 /* A case of the fork group is run in a forked child (no `posix_spawn`: the suite has no shell to ask), which is `fork`'s own use: it ends with the
  * case's verdict as its exit status, and what it printed is flushed at its exit as it would be from `main`. */
-static int run_forked(const struct pts_case *c) {
+static pid_t start_forked(const struct pts_case *c) {
     fflush(stdout);
     pid_t pid = fork();
     if (pid < 0) {
@@ -58,6 +74,11 @@ static int run_forked(const struct pts_case *c) {
         setvbuf(stdout, buf, _IOFBF, sizeof buf);
         exit(c->fn());
     }
+    return pid;
+}
+
+static int wait_forked(const struct pts_case *c, pid_t pid) {
+    if (pid < 0) return -1;
     int st = 0;
     if (waitpid(pid, &st, 0) != pid) {
         printf("%s: wait failed\n", c->name);
@@ -69,18 +90,44 @@ static int run_forked(const struct pts_case *c) {
     return code;
 }
 
-/* The cases of `fork` and `pthread_atfork` run in the suite (a program the launcher starts has a job of one process, so it cannot fork: S4-SPEC 4.5b),
- * with `ctest pts fork`; the shell test runs the others with `ctest pts`, and the process-shared group (OF5: the `pthread_*` and `sem_*` directories named by
- * `pts.pshared.list`) with `ctest pts pshared`. The signal and cancellation group (SGN4: the directories `pts.signals.list` names) runs in the suite too,
- * with `ctest pts signals`; its oracle is each case's own verdict, what a case prints being in part a time. */
-enum { G_MAIN, G_FORK, G_PSHARED, G_SIGNALS };
+static int run_forked(const struct pts_case *c) {
+    return wait_forked(c, start_forked(c));
+}
 
-static int group_of(const char *name) {
-    if (strncmp(name, "pthread_kill/", 13) == 0 || strncmp(name, "pthread_cancel/", 15) == 0 || strncmp(name, "sigsuspend/", 11) == 0)
-        return G_SIGNALS;
-    if (strncmp(name, "fork/", 5) == 0 || strncmp(name, "pthread_atfork/", 15) == 0) return G_FORK;
-    if (strncmp(name, "pthread_", 8) == 0 || strncmp(name, "sem_", 4) == 0) return G_PSHARED;
-    return G_MAIN;
+/* The timer and clock group (SGN5): its cases mostly sleep, so up to `TOGETHER` of them run at once, each waited for in turn. Those that
+ * set the clock (`clock_settime`), which the others would be disturbed by, and those that hold a time left to tens of milliseconds
+ * (`timer_gettime`), run alone and after the others. A case's name is said as it starts, for a run
+ * that stops there. */
+#define TOGETHER 8
+static int runs_alone(const char *name) {
+    return strncmp(name, "clock_settime/", 14) == 0 || strncmp(name, "timer_gettime/", 14) == 0;
+}
+static void run_timers(int *passed, int *ran) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    for (int alone = 0; alone < 2; alone++) {
+        const struct pts_case *cases[TOGETHER];
+        pid_t pids[TOGETHER];
+        int head = 0, n = 0, width = alone ? 1 : TOGETHER;
+        for (int i = 0; i < pts_ncases; i++) {
+            const struct pts_case *c = &pts_cases[i];
+            if (group_of(c->name) != G_TIMERS || runs_alone(c->name) != alone) continue;
+            if (n == width) {
+                if (wait_forked(cases[head], pids[head]) == 0) (*passed)++;
+                head = (head + 1) % TOGETHER;
+                n--;
+            }
+            int at = (head + n) % TOGETHER;
+            printf("%s: start\n", c->name);
+            cases[at] = c;
+            pids[at] = start_forked(c);
+            (*ran)++;
+            n++;
+        }
+        for (; n > 0; n--) {
+            if (wait_forked(cases[head], pids[head]) == 0) (*passed)++;
+            head = (head + 1) % TOGETHER;
+        }
+    }
 }
 
 int pts_test(int argc, char **argv) {
@@ -110,9 +157,11 @@ int pts_test(int argc, char **argv) {
     int forks = argc > 2 && strcmp(argv[2], "fork") == 0;
     /* (the signal group runs in forked children too: the suite has no shell to ask) */
     int signals = argc > 2 && strcmp(argv[2], "signals") == 0;
-    int want = forks ? G_FORK : signals ? G_SIGNALS : argc > 2 && strcmp(argv[2], "pshared") == 0 ? G_PSHARED : G_MAIN;
+    int timers = argc > 2 && strcmp(argv[2], "timers") == 0;
+    int want = forks ? G_FORK : signals ? G_SIGNALS : timers ? G_TIMERS : argc > 2 && strcmp(argv[2], "pshared") == 0 ? G_PSHARED : G_MAIN;
     int passed = 0, ran = 0;
-    for (int i = 0; i < pts_ncases; i++) {
+    if (timers) run_timers(&passed, &ran);
+    for (int i = 0; i < pts_ncases && !timers; i++) {
         if (group_of(pts_cases[i].name) != want) continue;
         ran++;
         if ((forks || signals ? run_forked(&pts_cases[i]) : run_one(argv[0], pts_cases[i].name)) == 0) passed++;

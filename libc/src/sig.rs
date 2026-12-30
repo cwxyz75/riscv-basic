@@ -22,7 +22,7 @@
 
 use crate::errno;
 use crate::setjmp::{DEPTH_WORD, MASK_SAVED_WORD, MASK_WORD, PARKED_WORD};
-use core::ffi::{c_int, c_long};
+use core::ffi::c_int;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use rt::abi::signals as sg;
 use rt::abi::status::Status;
@@ -43,7 +43,6 @@ pub const SIG_ERR: Handler = usize::MAX;
 pub const SIGKILL: c_int = 9;
 pub const SIGSTOP: c_int = 19;
 const SA_NOCLDSTOP: c_int = 1;
-pub const SIGALRM: c_int = 14;
 const SA_SIGINFO: c_int = 4;
 pub(crate) const SA_RESTART: c_int = 0x1000_0000;
 pub(crate) const SA_NODEFER: c_int = 0x4000_0000;
@@ -61,10 +60,8 @@ const EINTR: c_int = 4;
 pub const SIGNALED_BASE: i32 = -2000;
 
 static CHAN: AtomicU64 = AtomicU64::new(0);
-/// The absolute time (ms) the pending `alarm` fires, 0 for none, and its repeat interval (0 for none).
-static ALARM_AT: AtomicU64 = AtomicU64::new(0);
-static ALARM_EVERY: AtomicU64 = AtomicU64::new(0);
 
+use crate::ptimer::Timers;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use cfmt::sigtab::SigTable as Table;
@@ -77,6 +74,7 @@ static TABLE: Signals = Signals(Mutex::new(State {
     table: Table::new(),
     signalfds: Vec::new(),
     threads: Threads::new(),
+    timers: Timers::new(),
 }));
 /// Whether `SIGCHLD` has a handler: a sleep then listens for children too (`reactor.rs`).
 static CHILD_CAUGHT: AtomicBool = AtomicBool::new(false);
@@ -100,6 +98,14 @@ struct State {
     table: Table,
     signalfds: Vec<Arc<SignalSet>>,
     threads: Threads,
+    timers: Timers,
+}
+
+impl Held<'_> {
+    /// The process's timers (`ptimer`).
+    pub(crate) fn timers(&mut self) -> &mut Timers {
+        &mut self.state.timers
+    }
 }
 
 struct Signals(Mutex<State>);
@@ -728,8 +734,6 @@ pub fn fork_child() {
     if ch != 0 {
         sys::handle_close(ch);
     }
-    ALARM_AT.store(0, Ordering::Relaxed);
-    ALARM_EVERY.store(0, Ordering::Relaxed);
     let me = me();
     me.pending.store(0, Ordering::SeqCst);
     me.nparked.store(0, Ordering::Relaxed);
@@ -744,10 +748,12 @@ pub fn fork_child() {
         let mut t = TABLE.lock();
         t.pending = 0;
         crate::sigsend::fork_child(&mut t);
+        crate::ptimer::fork_child(t.timers());
         (t.catches_a_fault(), caught(&t) != 0)
     };
     *VFORK_SAVED.lock() = None;
     crate::sigthread::fork_child(caught_fault, caught_any);
+    crate::ptimer::fork_child_limits();
 }
 
 pub fn own_pid() -> u32 {
@@ -778,7 +784,7 @@ pub fn post(sig: c_int) {
 }
 
 /// [`post`], with who sent it. (It rings no bell: the reactor posts from under its lock, where the waiters are told by its own bookkeeping; any other poster
-/// must call `reactor::changed()` after it, as `raise` and `check_alarm` do, for a `sigwait` to hear.)
+/// must call `reactor::changed()` after it, as `raise` and the signal thread do, for a `sigwait` to hear.)
 pub fn post_from(sig: c_int, from: Sender) {
     if (1..=64).contains(&sig) {
         let mut t = TABLE.lock();
@@ -812,6 +818,7 @@ pub(crate) fn poke_for(h: &Held<'_>, t: &SignalState, bits: u64) {
 /// `si_code`s of a signal a process makes for itself.
 const SI_USER: i8 = 0;
 const SI_TKILL: i8 = -6;
+pub(crate) const SI_TIMER: i8 = -2;
 
 fn own_sender(code: i8) -> Sender {
     let pid = match own_pid() {
@@ -953,7 +960,6 @@ pub fn renew_signalfds() {
 /// Take the lowest pending signal of `mask`, if there is one (`signalfd`'s read).
 pub fn take_pending(mask: u64) -> Option<(c_int, Sender)> {
     crate::reactor::check();
-    check_alarm();
     let mut t = TABLE.lock();
     let m = (t.pending | me().pending.load(Ordering::SeqCst)) & mask;
     if m == 0 {
@@ -962,14 +968,19 @@ pub fn take_pending(mask: u64) -> Option<(c_int, Sender)> {
     let sig = m.trailing_zeros() as c_int + 1;
     take_one(&mut t, sig);
     let packed = SENDERS[sig as usize - 1].load(Ordering::Relaxed);
-    Some((
-        sig,
-        Sender {
-            pid: packed as u32,
-            code: (packed >> 32) as u8 as i8,
-            status: (packed >> 40) as u8,
-        },
-    ))
+    drop(t);
+    let mut from = Sender {
+        pid: packed as u32,
+        code: (packed >> 32) as u8 as i8,
+        status: (packed >> 40) as u8,
+    };
+    if crate::ptimer::taken(sig).is_some() {
+        from = Sender {
+            code: SI_TIMER,
+            ..Sender::default()
+        };
+    }
+    Some((sig, from))
 }
 
 /// Move what the shell has sent into the pending set: true if it sent anything.
@@ -990,31 +1001,6 @@ pub fn drain_channel() -> bool {
             any = true;
         }
     }
-}
-
-/// `alarm` or `setitimer` expired: post SIGALRM, and re-arm an interval timer.
-pub(crate) fn check_alarm() {
-    let at = ALARM_AT.load(Ordering::Relaxed);
-    if at == 0 || sys::clock_get() < at {
-        return;
-    }
-    let every = ALARM_EVERY.load(Ordering::Relaxed);
-    let next = if every == 0 { 0 } else { at + every };
-    // (one of the threads that find it due posts it)
-    if ALARM_AT
-        .compare_exchange(at, next, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
-    }
-    post(SIGALRM);
-    // (a blocked SIGALRM runs nothing, but a `sigwait` for it is waiting for exactly this: tell the waiters; callers hold no reactor lock)
-    crate::reactor::changed();
-}
-
-/// When the alarm that is set expires, in milliseconds of `clock_get` (0: none).
-pub fn alarm_deadline() -> u64 {
-    ALARM_AT.load(Ordering::SeqCst)
 }
 
 /// Block exactly `mask` (`SIGKILL` and `SIGSTOP` never): the mask that was.
@@ -1070,7 +1056,6 @@ fn deliver_from(mut look: bool) -> Delivered {
             crate::reactor::check();
         }
         look = true;
-        check_alarm();
         // a process waiting for the program it `exec`'d passes its signals on to it
         let fwd = crate::spawn::FORWARD_TO.load(Ordering::Relaxed);
         if fwd != 0 {
@@ -1131,6 +1116,8 @@ fn deliver_from(mut look: bool) -> Delivered {
         else {
             return out;
         };
+        // (a timer's signal is being taken: what gathered meanwhile is its overrun, and it may raise the signal again)
+        let timer = crate::ptimer::taken(sig);
         if flags & SA_RESETHAND != 0 {
             child_sets(sig); // (a `vfork` child that took it has reset the disposition)
             crate::pids::publish(); // (it is not caught any more, from before the handler runs)
@@ -1174,7 +1161,7 @@ fn deliver_from(mut look: bool) -> Delivered {
                             // SAFETY: a function pointer the program registered with `sigaction` and `SA_SIGINFO`: three arguments.
                             let f: extern "C" fn(c_int, *const SigInfo, *const core::ffi::c_void) =
                                 unsafe { core::mem::transmute(f) };
-                            f(sig, &SigInfo::new(sig), core::ptr::null());
+                            f(sig, &SigInfo::new(sig).of_timer(timer), core::ptr::null());
                         } else {
                             // SAFETY: a function pointer the program registered with `signal` or `sigaction`.
                             let f: extern "C" fn(c_int) = unsafe { core::mem::transmute(f) };
@@ -1508,16 +1495,12 @@ fn wait_from(
         if change.is_some_and(|c| crate::reactor::changes() != c) {
             return Wait::Ready(0);
         }
-        let now = sys::clock_get();
-        if now >= deadline {
+        // (a wall-clock deadline is turned again each time round: a step of the clock interrupts the sleep)
+        let watch = crate::wallclock::watch(deadline);
+        let until = watch.mono();
+        if sys::clock_get() >= until {
             return Wait::Timeout;
         }
-        let alarm = ALARM_AT.load(Ordering::Relaxed);
-        let until = if alarm != 0 {
-            deadline.min(alarm)
-        } else {
-            deadline
-        };
         sleep_gap();
         SLEEPS.fetch_add(1, Ordering::Relaxed);
         SLEEP_OBJECTS.fetch_add(items.len() as u64, Ordering::Relaxed);
@@ -1932,6 +1915,15 @@ impl SigInfo {
             _rest: [0; 96],
         }
     }
+
+    /// The signal of a `timer_create`d timer: `si_code` `SI_TIMER` and the timer's `sigev_value`.
+    fn of_timer(mut self, value: Option<usize>) -> Self {
+        if let Some(v) = value {
+            self.si_code = c_int::from(SI_TIMER);
+            self.si_value = v;
+        }
+        self
+    }
 }
 
 /// `abort`: raise SIGABRT with it unblocked, so a handler runs; if that returns (or the signal was ignored) the disposition goes
@@ -2018,7 +2010,11 @@ pub unsafe extern "C" fn sigaction(
         t.flags[sig as usize] = flags;
     }
     let int_handled = t.handler[2] != SIG_DFL;
+    let gone = (t.pending | me().pending.load(Ordering::SeqCst)) & bit(sig) == 0;
     drop(t);
+    if gone {
+        crate::ptimer::taken(sig); // (a timer's signal dropped with the old disposition)
+    }
     if !act.is_null() {
         crate::pids::publish();
     }
@@ -2050,7 +2046,11 @@ pub extern "C" fn signal(sig: c_int, h: Handler) -> Handler {
     t.handler[sig as usize] = h;
     t.mask[sig as usize] = 0;
     t.flags[sig as usize] = SA_RESTART;
+    let gone = (t.pending | me().pending.load(Ordering::SeqCst)) & bit(sig) == 0;
     drop(t);
+    if gone {
+        crate::ptimer::taken(sig);
+    }
     crate::pids::publish();
     if sig == 2 {
         notify_int(h != SIG_DFL);
@@ -2110,7 +2110,6 @@ pub unsafe extern "C" fn sigprocmask(how: c_int, set: *const u64, old: *mut u64)
 pub unsafe extern "C" fn sigpending(set: *mut u64) -> c_int {
     let _entry = crate::sig::enter();
     crate::reactor::check();
-    check_alarm();
     *set = pending() & me().mask.load(Ordering::Relaxed);
     0
 }
@@ -2181,105 +2180,6 @@ pub unsafe extern "C" fn sigisemptyset(set: *const u64) -> c_int {
     c_int::from(*set == 0)
 }
 
-fn remaining_ms() -> u64 {
-    let at = ALARM_AT.load(Ordering::Relaxed);
-    if at == 0 {
-        return 0;
-    }
-    at.saturating_sub(sys::clock_get())
-}
-
-#[no_mangle]
-pub extern "C" fn alarm(seconds: u32) -> u32 {
-    let _entry = crate::sig::enter();
-    if seconds != 0 {
-        let _ = crate::sigthread::need(false);
-    }
-    let left = remaining_ms().div_ceil(1000) as u32;
-    ALARM_EVERY.store(0, Ordering::Relaxed);
-    ALARM_AT.store(
-        if seconds == 0 {
-            0
-        } else {
-            sys::clock_get() + u64::from(seconds) * 1000
-        },
-        Ordering::SeqCst,
-    );
-    crate::reactor::ring();
-    crate::sigthread::alarm_changed();
-    left
-}
-
-#[repr(C)]
-pub struct Timeval {
-    sec: c_long,
-    usec: c_long,
-}
-
-#[repr(C)]
-pub struct Itimerval {
-    interval: Timeval,
-    value: Timeval,
-}
-
-fn tv_ms(t: &Timeval) -> u64 {
-    (t.sec.max(0) as u64) * 1000 + (t.usec.max(0) as u64).div_ceil(1000)
-}
-
-fn ms_tv(ms: u64) -> Timeval {
-    Timeval {
-        sec: (ms / 1000) as c_long,
-        usec: ((ms % 1000) * 1000) as c_long,
-    }
-}
-
-/// `setitimer(ITIMER_REAL, ...)`: the same deadline as `alarm`, with an interval. The other timers are not supported.
-#[no_mangle]
-pub unsafe extern "C" fn setitimer(
-    which: c_int,
-    new: *const Itimerval,
-    old: *mut Itimerval,
-) -> c_int {
-    if which != 0 {
-        errno::set(22);
-        return -1;
-    }
-    if !old.is_null() {
-        *old = Itimerval {
-            interval: ms_tv(ALARM_EVERY.load(Ordering::Relaxed)),
-            value: ms_tv(remaining_ms()),
-        };
-    }
-    if !new.is_null() {
-        let v = tv_ms(&(*new).value);
-        if v != 0 {
-            let _entry = crate::sig::enter();
-            let _ = crate::sigthread::need(false);
-        }
-        ALARM_EVERY.store(tv_ms(&(*new).interval), Ordering::Relaxed);
-        ALARM_AT.store(
-            if v == 0 { 0 } else { sys::clock_get() + v },
-            Ordering::SeqCst,
-        );
-        crate::reactor::ring();
-        crate::sigthread::alarm_changed();
-    }
-    0
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn getitimer(which: c_int, cur: *mut Itimerval) -> c_int {
-    if which != 0 {
-        errno::set(22);
-        return -1;
-    }
-    *cur = Itimerval {
-        interval: ms_tv(ALARM_EVERY.load(Ordering::Relaxed)),
-        value: ms_tv(remaining_ms()),
-    };
-    0
-}
-
 #[no_mangle]
 pub extern "C" fn getpid() -> c_int {
     match own_pid() {
@@ -2311,22 +2211,25 @@ pub extern "C" fn getpgrp() -> c_int {
 }
 
 /// Take the lowest-numbered pending signal in `set` (they should be blocked), waiting until `deadline` (absolute ms; `u64::MAX`
-/// for ever, 0 for a look only). `Err(true)`: a handler ran first; `Err(false)`: the time passed first.
-fn wait_for(set: u64, deadline: u64) -> Result<c_int, bool> {
+/// for ever, 0 for a look only): the signal, and a timer's value if it was one's. `Err(true)`: a handler ran first; `Err(false)`: the time
+/// passed first.
+fn wait_for(set: u64, deadline: u64) -> Result<(c_int, Option<usize>), bool> {
     let wanted = set & !(bit(SIGKILL) | bit(SIGSTOP));
     loop {
         // (read before the pending set is looked at: a signal posted after this ends the wait below)
         let seen = crate::reactor::changes();
         crate::reactor::check();
-        check_alarm();
-        {
+        let got = {
             let mut t = TABLE.lock();
             let ready = (t.pending | me().pending.load(Ordering::SeqCst)) & wanted;
-            if ready != 0 {
+            (ready != 0).then(|| {
                 let n = ready.trailing_zeros() as c_int + 1;
                 take_one(&mut t, n);
-                return Ok(n);
-            }
+                n
+            })
+        };
+        if let Some(n) = got {
+            return Ok((n, crate::ptimer::taken(n)));
         }
         let now = rt::sys::clock_get();
         if now >= deadline {
@@ -2351,7 +2254,7 @@ pub unsafe extern "C" fn sigwait(set: *const u64, sig: *mut c_int) -> c_int {
     let _ = crate::sigthread::need(false);
     // (`sigwait` has no EINTR: a handler of another signal runs and the wait goes on)
     loop {
-        if let Ok(n) = wait_for(*set, u64::MAX) {
+        if let Ok((n, _)) = wait_for(*set, u64::MAX) {
             *sig = n;
             return 0;
         }
@@ -2382,9 +2285,9 @@ pub unsafe extern "C" fn sigtimedwait(
         rt::sys::clock_get() + (s as u64) * 1000 + (ns as u64).div_ceil(1_000_000) + 1
     };
     match wait_for(*set, deadline) {
-        Ok(n) => {
+        Ok((n, timer)) => {
             if !info.is_null() {
-                *info = SigInfo::new(n);
+                *info = SigInfo::new(n).of_timer(timer);
             }
             n
         }
@@ -2460,6 +2363,22 @@ fn send_self(sig: c_int) {
     post_thread(sig, SI_TKILL);
     crate::reactor::changed();
     deliver();
+}
+
+/// `SIGEV_THREAD_ID`: a timer's signal for the thread with kernel id `tid` (one that has ended takes none).
+pub(crate) fn send_tid(sig: c_int, tid: u64) {
+    let mut h = TABLE.lock();
+    if let Some(t) = crate::sigsend::by_tid(&mut h, tid) {
+        send_other(h, t, sig);
+    }
+}
+
+/// The wall clock has stepped (the signal thread): the timers armed for a wall-clock time are turned again, and each thread asleep until one is
+/// interrupted, to turn its own. (The one walk of the threads, made once a step.)
+pub(crate) fn stepped() {
+    crate::ptimer::stepped();
+    let mut h = TABLE.lock();
+    crate::sigsend::interrupt_sleepers(&mut h);
 }
 
 /// A signal for another thread: under the lock `h`, which is what keeps `target` alive.

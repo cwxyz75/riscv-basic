@@ -220,6 +220,8 @@ pub enum Body<'a> {
     Alias { of: u32 },
     /// The working directory (1 handle: its connection) and its path from the root. No numbers.
     Cwd { path: &'a [u8] },
+    /// The time left on `alarm` and its interval, in nanoseconds (SGN5: what `exec` hands the program). No handle, no number.
+    Alarm { value: u64, period: u64 },
 }
 
 const K_FILE: u16 = 1;
@@ -234,6 +236,7 @@ const K_CWD: u16 = 9;
 const K_PID: u16 = 10;
 const K_MEMFD: u16 = 11;
 const K_UNIX: u16 = 12;
+const K_ALARM: u16 = 14;
 
 /// The longest `struct sockaddr_un` a record carries (the family and 108 bytes of path).
 pub const MAX_UNIX_ADDR: usize = 110;
@@ -558,7 +561,7 @@ impl Writer {
                 K_SOCKET
             }
             Body::Epoll => K_EPOLL,
-            Body::EpollRegs { .. } | Body::Alias { .. } | Body::Cwd { .. } => {
+            Body::EpollRegs { .. } | Body::Alias { .. } | Body::Cwd { .. } | Body::Alarm { .. } => {
                 return Err(Error::Invalid)
             }
         };
@@ -592,6 +595,14 @@ impl Writer {
             return Err(Error::TooBig);
         }
         self.record(K_CWD, 0, &[], path, &[handle])
+    }
+
+    /// The time left on `alarm` and its interval, ns (`value` 0 is no alarm, and is not written).
+    pub fn alarm(&mut self, value: u64, period: u64) -> Result<(), Error> {
+        let mut b = [0u8; 16];
+        b[..8].copy_from_slice(&value.to_le_bytes());
+        b[8..].copy_from_slice(&period.to_le_bytes());
+        self.record(K_ALARM, 0, &[], &b, &[])
     }
 
     /// The messages, in order.
@@ -803,6 +814,7 @@ impl Decoder {
             K_ALIAS => (handles.is_empty(), 0, true),
             K_EPOLL_REGS => (handles.is_empty(), 0, false),
             K_CWD => (handles.len() == 1, 0, false),
+            K_ALARM => (handles.is_empty(), 0, false),
             _ => return false,
         };
         if !nh_ok || flags & !flag_mask != 0 || (nnum == 0) == wants_numbers {
@@ -1009,6 +1021,15 @@ impl Decoder {
                     return None;
                 }
                 Body::Cwd { path: b }
+            }
+            K_ALARM => {
+                if b.len() != 16 || rd_u64(b, 0) == 0 {
+                    return None;
+                }
+                Body::Alarm {
+                    value: rd_u64(b, 0),
+                    period: rd_u64(b, 8),
+                }
             }
             _ => return None,
         })

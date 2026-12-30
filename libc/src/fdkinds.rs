@@ -42,6 +42,8 @@ const O_CLOEXEC: c_int = 0o2000000;
 
 const EFD_SEMAPHORE: c_int = 1;
 const TFD_TIMER_ABSTIME: c_int = 1;
+const TFD_TIMER_CANCEL_ON_SET: c_int = 2;
+const ECANCELED: c_int = 125;
 
 const CLOCK_REALTIME: c_int = 0;
 const CLOCK_MONOTONIC: c_int = 1;
@@ -215,6 +217,7 @@ impl Drop for Special {
         match &self.kind {
             Kind::Event(_) => {}
             Kind::Timer(h) => {
+                crate::ptimer::fd_closed(*h);
                 sys::handle_close(*h);
             }
             Kind::Signal(s) => crate::sig::unwatch_signals(s),
@@ -430,7 +433,12 @@ impl Special {
         loop {
             let got = match &self.kind {
                 Kind::Event(c) => evcount::take(c, c.semaphore),
-                Kind::Timer(h) => Some(sys::timer_take(*h).a1 as u64).filter(|&k| k != 0),
+                Kind::Timer(h) => {
+                    if crate::ptimer::fd_cancelled(*h) {
+                        return fail(ECANCELED);
+                    }
+                    Some(sys::timer_take(*h).a1 as u64).filter(|&k| k != 0)
+                }
                 Kind::Signal(_) => return fail(EBADF),
                 Kind::Pid(_) => return fail(EINVAL), // (a pidfd is not read: Linux's answer)
             };
@@ -766,11 +774,10 @@ pub unsafe extern "C" fn timerfd_settime(
     old: *mut Itimerspec,
 ) -> c_int {
     let _entry = crate::sig::enter();
-    // (`TFD_TIMER_CANCEL_ON_SET` is refused: nothing tells of a step of the wall clock)
-    if flags & !TFD_TIMER_ABSTIME != 0 {
+    if flags & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 {
         return fail(EINVAL) as c_int;
     }
-    let (_f, h) = match timer_of(fd) {
+    let (f, h) = match timer_of(fd) {
         Ok(x) => x,
         Err(e) => return fail(e) as c_int,
     };
@@ -780,19 +787,27 @@ pub unsafe extern "C" fn timerfd_settime(
         return fail(EINVAL) as c_int;
     };
     let was = setting(h);
-    let r = if value_ns == 0 {
-        sys::timer_cancel(h)
-    } else {
-        // (the C library has no wall clock: CLOCK_REALTIME is the monotonic one, as `clock_gettime` says)
-        let deadline = if flags & TFD_TIMER_ABSTIME != 0 {
-            value_ns
+    // (an absolute time on the wall clock is armed on the monotonic one, and turned again at each step; `TFD_TIMER_CANCEL_ON_SET`, which is for
+    // such a time alone, has the step cancel it instead, as Linux)
+    let real = (f.clock == CLOCK_REALTIME && flags & TFD_TIMER_ABSTIME != 0 && value_ns != 0)
+        .then_some((value_ns, period, flags & TFD_TIMER_CANCEL_ON_SET != 0));
+    if let Err(e) = crate::ptimer::fd_arm(h, real) {
+        return fail(e) as c_int;
+    }
+    if real.is_none() {
+        let r = if value_ns == 0 {
+            sys::timer_cancel(h)
         } else {
-            sys::clock_ns().saturating_add(value_ns).min(u64::MAX - 1)
+            let deadline = if flags & TFD_TIMER_ABSTIME != 0 {
+                value_ns
+            } else {
+                sys::clock_ns().saturating_add(value_ns).min(u64::MAX - 1)
+            };
+            sys::timer_set(h, deadline, period, rt::abi::timer::SLACK_KEEP)
         };
-        sys::timer_set(h, deadline, period, rt::abi::timer::SLACK_KEEP)
-    };
-    if r.status != 0 {
-        return fail(ENOMEM) as c_int;
+        if r.status != 0 {
+            return fail(ENOMEM) as c_int;
+        }
     }
     if !old.is_null() {
         // SAFETY: the caller's `itimerspec`.

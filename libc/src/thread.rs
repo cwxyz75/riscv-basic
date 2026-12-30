@@ -189,6 +189,35 @@ extern "C" fn abandoned(_: *mut c_void) -> *mut c_void {
     core::ptr::null_mut()
 }
 
+/// A detached thread with a stack of `stack` bytes (0: the default), with the caller's signal mask: false if there is no room. (A timer's
+/// `SIGEV_THREAD`.)
+pub(crate) fn start_detached(
+    f: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    arg: *mut c_void,
+    stack: u64,
+) -> bool {
+    let attr = Attr {
+        stacksize: stack,
+        detached: 1,
+    };
+    let mut t: PthreadT = 0;
+    // SAFETY: a local `pthread_t` and attribute object.
+    unsafe { pthread_create(&mut t, &attr, f, arg) == 0 }
+}
+
+/// The stack size an attribute object asks for (0: none, or no object).
+///
+/// # Safety
+/// `a` is null or an initialised `pthread_attr_t`.
+pub(crate) unsafe fn stack_size_of(a: *const Attr) -> u64 {
+    if a.is_null() {
+        0
+    } else {
+        // SAFETY: the caller's.
+        unsafe { (*a).stacksize }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn pthread_create(
     out: *mut PthreadT,
@@ -655,18 +684,17 @@ pub(crate) fn wait_flags(
         0
     };
     let poke = crate::sig::poke();
-    let r = rt::sys::futex_wait_c(poke, w.as_ptr(), expected, deadline, flags | bitset, bits);
+    let watch = crate::wallclock::watch(deadline);
+    let until = watch.mono();
+    let mut r = rt::sys::futex_wait_c(poke, w.as_ptr(), expected, until, flags | bitset, bits);
     if shared && r.status() == Some(Status::BadState) {
         SHARED_REFUSED.store(true, Ordering::SeqCst);
-        return heard(rt::sys::futex_wait_c(
-            poke,
-            w.as_ptr(),
-            expected,
-            deadline,
-            bitset,
-            bits,
-        ));
+        r = rt::sys::futex_wait_c(poke, w.as_ptr(), expected, until, bitset, bits);
     }
+    if r.status() == Some(Status::TimedOut) && !watch.reached() {
+        r.status = Status::Interrupted.code(); // (the clock was set back meanwhile: the caller looks again)
+    }
+    drop(watch);
     heard(r)
 }
 
@@ -909,7 +937,13 @@ unsafe fn pi_lock(m: *mut Mutex_, wait: Wait) -> c_int {
         };
         let before = w.load(Ordering::SeqCst);
         // (through the cancellable stub: a signal posted since the thread last looked is not slept past)
-        let r = rt::sys::futex_lock_pi_c(crate::sig::poke(), w.as_ptr(), deadline, flags);
+        let watch = crate::wallclock::watch(deadline);
+        let r = rt::sys::futex_lock_pi_c(crate::sig::poke(), w.as_ptr(), watch.mono(), flags);
+        let early = r.status() == Some(Status::TimedOut) && !watch.reached();
+        drop(watch);
+        if early {
+            continue;
+        }
         match r.status() {
             Some(Status::Ok) => return pi_acquired(m, tid, false),
             Some(Status::TimedOut) => {
@@ -1292,13 +1326,10 @@ pub struct Timespec {
     pub tv_nsec: c_long,
 }
 
-/// An absolute `CLOCK_REALTIME` time as a millisecond deadline for `rt::sys` (time since boot is the wall clock here).
+/// An absolute `CLOCK_REALTIME` time as a deadline of the library's waits: milliseconds of wall time, tagged (`wallclock::REAL`); the places that
+/// sleep turn it into a monotonic one (`wallclock::watch`).
 fn deadline_of(ts: &Timespec) -> u64 {
-    let ms = ts
-        .tv_sec
-        .saturating_mul(1000)
-        .saturating_add((ts.tv_nsec + 999_999) / 1_000_000); // (rounded up: a timed wait must not end before the time)
-    ms.max(1) as u64
+    crate::wallclock::real_deadline(ts.tv_sec, ts.tv_nsec)
 }
 
 /// `deadline_of` for the C library's other modules (semaphores, barriers, read-write locks): the caller's `timespec` pointer.
@@ -1623,11 +1654,10 @@ pub extern "C" fn sched_yield() -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn clock_gettime(clock: c_int, ts: *mut Timespec) -> c_int {
-    // CLOCK_PROCESS_CPUTIME_ID (2) and CLOCK_THREAD_CPUTIME_ID (3) are the CPU time of the process and of the calling thread (AB6)
-    let ns = match clock {
-        2 => rt::sys::process_cpu_ns(rt::sys::process_self().a1 as u64).a1 as u64,
-        3 => rt::sys::thread_cpu_ns(0).a1 as u64,
-        _ => rt::sys::clock_ns(),
+    // (CLOCK_REALTIME is the clock page and the monotonic clock: no system call, SGN5)
+    let Some(ns) = crate::ptimer::clock_now(clock) else {
+        crate::errno::set(22);
+        return -1;
     };
     (*ts).tv_sec = (ns / 1_000_000_000) as i64;
     (*ts).tv_nsec = (ns % 1_000_000_000) as c_long;
@@ -1646,6 +1676,10 @@ fn sleep_until(deadline: u64) -> u64 {
 pub unsafe extern "C" fn nanosleep(req: *const Timespec, rem: *mut Timespec) -> c_int {
     let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
+    if (*req).tv_sec < 0 || !(0..1_000_000_000).contains(&(*req).tv_nsec) {
+        crate::errno::set(22); // EINVAL
+        return -1;
+    }
     let ms = (*req)
         .tv_sec
         .saturating_mul(1000)

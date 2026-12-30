@@ -1,0 +1,1017 @@
+//! The process's timers (SGN5; USER-VIEW-SPEC, "Timers"): `alarm`, `setitimer`, `timer_create` and the CPU-time limit each are **one kernel timer**,
+//! bound by a key to the signal thread's port (EDGE), which marks the signal pending when it expires. The expirations are taken when the signal is
+//! taken (by a handler, a `sigwait` or a `signalfd`), so that what gathered meanwhile is its overrun, and the next expiry after that raises the
+//! object's signal again. CPU-time timers are kernel CPU clocks' (`timer_set_cpu`). A timer on `CLOCK_REALTIME` with an absolute time, and a
+//! timerfd armed so, is armed on the monotonic clock and **turned again at each step** of the wall clock.
+//!
+//! The table is part of the signal table's state (its lock: `sig::table`), so `fork` finds it still. A `fork` child has no timer; `exec` hands the
+//! time left on `alarm` to the program.
+
+use alloc::vec::Vec;
+use core::ffi::{c_int, c_void};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use clockmodel::page::{reconvert, Params};
+use rt::abi::signals as sg;
+use rt::sys;
+
+use crate::errno;
+use crate::thread::Timespec;
+use crate::wallclock;
+
+/// The bit of a port key that says it is a timer's (no address has it).
+pub(crate) const KEY_TIMER: u64 = 1 << 63;
+
+const NS: u64 = 1_000_000_000;
+const SIGALRM: c_int = 14;
+const SIGXCPU: c_int = 24;
+const SIGVTALRM: c_int = 26;
+const SIGPROF: c_int = 27;
+const EINVAL: c_int = 22;
+const EAGAIN: c_int = 11;
+const ENOTSUP: c_int = 95;
+const DELAYTIMER_MAX: u64 = i32::MAX as u64;
+
+const CLOCK_REALTIME: c_int = 0;
+const CLOCK_MONOTONIC: c_int = 1;
+const CLOCK_PROCESS_CPUTIME_ID: c_int = 2;
+const CLOCK_THREAD_CPUTIME_ID: c_int = 3;
+const CLOCK_BOOTTIME: c_int = 7;
+pub(crate) const TIMER_ABSTIME: c_int = 1;
+
+const SIGEV_SIGNAL: c_int = 0;
+const SIGEV_NONE: c_int = 1;
+const SIGEV_THREAD: c_int = 2;
+const SIGEV_THREAD_ID: c_int = 4;
+
+/// The timers that are no `timer_t`: `setitimer`'s three and the CPU limit's two. The ids of `timer_create` start after them.
+const ITIMER_REAL: u64 = 1;
+const ITIMER_VIRTUAL: u64 = 2;
+const ITIMER_PROF: u64 = 3;
+const CPU_SOFT: u64 = 4;
+const CPU_HARD: u64 = 5;
+const FIRST_ID: u64 = 16;
+
+#[derive(Clone, Copy)]
+enum Clock {
+    /// The monotonic clock, and the wall clock for a time that is not absolute.
+    Mono,
+    Real,
+    ProcessCpu,
+    /// A thread's, by a handle to it (the table's own).
+    ThreadCpu(u64),
+}
+
+#[derive(Clone, Copy)]
+enum Notify {
+    Signal(c_int),
+    ThreadId(c_int, u64),
+    /// `SIGEV_THREAD`: the function, and the new thread's stack size (0: the default).
+    Thread(extern "C" fn(usize), u64),
+    /// `SIGEV_NONE`.
+    Quiet,
+    /// The hard CPU limit: the process is killed.
+    Kill,
+}
+
+struct Timer {
+    id: u64,
+    handle: u64,
+    clock: Clock,
+    notify: Notify,
+    value: usize,
+    /// The clock page an absolute wall-clock time was turned under (`None`: nothing for a step to do).
+    real: Option<Params>,
+    overrun: c_int,
+    /// Its signal is pending and its expirations not yet taken.
+    waiting: bool,
+}
+
+/// A timerfd armed with an absolute wall-clock time, or one to be told of a step (`TFD_TIMER_CANCEL_ON_SET`).
+struct Fd {
+    handle: u64,
+    /// The next expiry on the monotonic clock is read from the timer; this is the page it was turned under.
+    under: Params,
+    /// The absolute wall time asked for and the period, to arm it again after a cancel.
+    wall: u64,
+    period: u64,
+    cancel_on_set: bool,
+    cancelled: bool,
+}
+
+pub(crate) struct Timers {
+    list: Vec<Timer>,
+    fds: Vec<Fd>,
+    next: u64,
+}
+
+impl Timers {
+    pub(crate) const fn new() -> Timers {
+        Timers {
+            list: Vec::new(),
+            fds: Vec::new(),
+            next: FIRST_ID,
+        }
+    }
+
+    fn at(&mut self, id: u64) -> Option<&mut Timer> {
+        self.list.iter_mut().find(|t| t.id == id)
+    }
+}
+
+/// The signals some timer waits to have taken: what a delivery looks at before it takes the table's lock.
+static WAITING: AtomicU64 = AtomicU64::new(0);
+/// The CPU limit, seconds (`u64::MAX`: none).
+static CPU_LIMIT: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(u64::MAX)];
+
+fn bit(sig: c_int) -> u64 {
+    1u64 << (sig - 1)
+}
+
+/// The CPU time, in ns, of the clock.
+fn cpu_now(clock: Clock) -> u64 {
+    match clock {
+        Clock::ProcessCpu => {
+            sys::process_cpu_ns(crate::compat::my_process().unwrap_or(0)).a1 as u64
+        }
+        Clock::ThreadCpu(h) => sys::thread_cpu_ns(h).a1 as u64,
+        _ => sys::clock_ns(),
+    }
+}
+
+fn signal_of(n: Notify) -> Option<c_int> {
+    match n {
+        Notify::Signal(s) | Notify::ThreadId(s, _) => Some(s),
+        _ => None,
+    }
+}
+
+// ---- one timer ----
+
+/// A new timer with `id`, its object bound to the signal thread's port (not armed). The errno of a refusal.
+fn make(id: u64, clock: Clock, notify: Notify, value: usize) -> Result<Timer, c_int> {
+    // (the port must exist before the table's lock is taken; a `vfork` child makes none)
+    crate::sigthread::need(false).map_err(|_| EAGAIN)?;
+    let r = sys::timer_create();
+    if r.status != 0 {
+        return Err(EAGAIN);
+    }
+    let handle = r.a1 as u64;
+    if !matches!(notify, Notify::Quiet)
+        && !crate::sigthread::watch_object(handle, sg::SIGNALED, key(id))
+    {
+        sys::handle_close(handle);
+        return Err(EAGAIN);
+    }
+    Ok(Timer {
+        id,
+        handle,
+        clock,
+        notify,
+        value,
+        real: None,
+        overrun: 0,
+        waiting: false,
+    })
+}
+
+fn key(id: u64) -> u64 {
+    KEY_TIMER | id
+}
+
+/// `(time left, interval)` in ns; a timer that is not armed has none left.
+fn left(t: &Timer) -> (u64, u64) {
+    let Ok(r) = sys::timer_record(t.handle) else {
+        return (0, 0);
+    };
+    if r.armed == 0 {
+        return (0, r.period);
+    }
+    let now = cpu_now(t.clock);
+    let mut next = r.deadline;
+    if next <= now && r.period != 0 {
+        next = next.saturating_add(((now - next) / r.period + 1).saturating_mul(r.period));
+    }
+    (next.saturating_sub(now).max(1), r.period)
+}
+
+/// Arm (`value` 0: disarm) with a time that is absolute on the timer's clock if `abs`. False if the kernel refused.
+fn arm(t: &mut Timer, abs: bool, value: u64, period: u64) -> bool {
+    t.waiting = false;
+    t.overrun = 0;
+    t.real = None;
+    if value == 0 {
+        return sys::timer_cancel(t.handle).status == 0;
+    }
+    let at = |base: u64| {
+        if abs {
+            value
+        } else {
+            base.saturating_add(value).min(u64::MAX - 1)
+        }
+    };
+    match t.clock {
+        Clock::Mono => sys::timer_set(t.handle, at(sys::clock_ns()).max(1), period, 0).status == 0,
+        Clock::Real => {
+            let deadline = if abs {
+                let p = wallclock::params();
+                t.real = Some(p);
+                p.mono_of(value)
+            } else {
+                at(sys::clock_ns())
+            };
+            sys::timer_set(t.handle, deadline.max(1), period, 0).status == 0
+        }
+        Clock::ProcessCpu => {
+            let Some(me) = crate::compat::my_process() else {
+                return false;
+            };
+            sys::timer_set_cpu(t.handle, 2, me, at(cpu_now(t.clock)).max(1), period).status == 0
+        }
+        Clock::ThreadCpu(h) => {
+            sys::timer_set_cpu(t.handle, 1, h, at(cpu_now(t.clock)).max(1), period).status == 0
+        }
+    }
+}
+
+fn close(t: &Timer) {
+    sys::handle_close(t.handle);
+    if let Clock::ThreadCpu(h) = t.clock {
+        sys::handle_close(h);
+    }
+}
+
+// ---- the signal thread's side ----
+
+extern "C" fn notify_thread(arg: *mut c_void) -> *mut c_void {
+    // SAFETY: the box `spawn_notify` made for this thread.
+    let call = unsafe { alloc::boxed::Box::from_raw(arg.cast::<(extern "C" fn(usize), usize)>()) };
+    (call.0)(call.1);
+    core::ptr::null_mut()
+}
+
+/// Run `f(value)` on a thread made for it (detached, every signal blocked: the signal thread's mask, which it inherits).
+fn spawn_notify(f: extern "C" fn(usize), value: usize, stack: u64) {
+    let arg = alloc::boxed::Box::into_raw(alloc::boxed::Box::new((f, value)));
+    if !crate::thread::start_detached(notify_thread, arg.cast(), stack) {
+        // (no room for a thread: this expiry's notification is lost, as on Linux)
+        // SAFETY: no thread took the box.
+        drop(unsafe { alloc::boxed::Box::from_raw(arg) });
+    }
+}
+
+/// What an expiry asks of the signal thread once the table is let go of.
+enum Do {
+    Nothing,
+    Post(c_int),
+    Send(c_int, u64),
+    Spawn(extern "C" fn(usize), usize, u64),
+    Kill,
+}
+
+/// The signal thread was told that the timer of `key` has expirations.
+pub(crate) fn fired(key: u64) {
+    let id = key & !KEY_TIMER;
+    let what = {
+        let mut h = crate::sig::table();
+        match h.timers().at(id) {
+            // (a report of a setting that is gone: there is nothing to take)
+            Some(t) if sys::timer_record(t.handle).map_or(0, |r| r.expirations) == 0 => Do::Nothing,
+            Some(t) => match t.notify {
+                Notify::Signal(s) => {
+                    t.waiting = true;
+                    WAITING.fetch_or(bit(s), Ordering::SeqCst);
+                    Do::Post(s)
+                }
+                Notify::ThreadId(s, tid) => {
+                    t.waiting = true;
+                    WAITING.fetch_or(bit(s), Ordering::SeqCst);
+                    Do::Send(s, tid)
+                }
+                Notify::Thread(f, stack) => {
+                    let n = sys::timer_take(t.handle).a1 as u64;
+                    t.overrun = n.saturating_sub(1).min(DELAYTIMER_MAX) as c_int;
+                    Do::Spawn(f, t.value, stack)
+                }
+                Notify::Quiet => Do::Nothing,
+                Notify::Kill => Do::Kill,
+            },
+            None => Do::Nothing,
+        }
+    };
+    match what {
+        Do::Nothing => {}
+        Do::Post(s) => {
+            crate::sig::post(s);
+            crate::reactor::changed();
+        }
+        Do::Send(s, tid) => {
+            crate::sig::send_tid(s, tid);
+            crate::reactor::changed();
+        }
+        Do::Spawn(f, value, stack) => spawn_notify(f, value, stack),
+        Do::Kill => crate::sig::terminate(9),
+    }
+}
+
+/// The wall clock has stepped: arm again what was armed for a wall-clock time, and cancel what asked to be told.
+pub(crate) fn stepped() {
+    let new = wallclock::params();
+    let mut h = crate::sig::table();
+    let timers = h.timers();
+    for t in &mut timers.list {
+        let Some(old) = t.real else {
+            continue;
+        };
+        t.real = Some(new);
+        rearm(t.handle, &old, &new);
+    }
+    for f in &mut timers.fds {
+        let old = core::mem::replace(&mut f.under, new);
+        if old.generation == new.generation {
+            continue;
+        }
+        if f.cancel_on_set {
+            f.cancelled = true;
+            // (readable now: the read says ECANCELED)
+            sys::timer_set(f.handle, 1, 0, rt::abi::timer::SLACK_KEEP);
+        } else {
+            rearm(f.handle, &old, &new);
+        }
+    }
+}
+
+/// An armed timer's next expiry (for a periodic one, the first not yet taken), turned again: one that is past under the new clock fires at once,
+/// with the periods the step passed over counted.
+fn rearm(handle: u64, old: &Params, new: &Params) {
+    let Ok(r) = sys::timer_record(handle) else {
+        return;
+    };
+    if r.armed == 0 {
+        return;
+    }
+    sys::timer_set(
+        handle,
+        reconvert(r.deadline, old, new).max(1),
+        r.period,
+        rt::abi::timer::SLACK_KEEP,
+    );
+}
+
+// ---- the taking of a signal ----
+
+/// `sig` has been taken (by a handler, a wait or a `signalfd`, or dropped): take the expirations of the timers that raised it. The first one's
+/// value, for `siginfo_t`.
+pub(crate) fn taken(sig: c_int) -> Option<usize> {
+    if WAITING.load(Ordering::SeqCst) & bit(sig) == 0 {
+        return None;
+    }
+    let mut h = crate::sig::table();
+    taken_in(h.timers(), sig)
+}
+
+/// [`taken`] by one who holds the table's lock (the signal thread, which builds the frame under it).
+pub(crate) fn taken_in(timers: &mut Timers, sig: c_int) -> Option<usize> {
+    if WAITING.load(Ordering::SeqCst) & bit(sig) == 0 {
+        return None;
+    }
+    WAITING.fetch_and(!bit(sig), Ordering::SeqCst);
+    let mut value = None;
+    for t in &mut timers.list {
+        if !t.waiting || signal_of(t.notify) != Some(sig) {
+            continue;
+        }
+        t.waiting = false;
+        let n = sys::timer_take(t.handle).a1 as u64;
+        if n != 0 {
+            t.overrun = (n - 1).min(DELAYTIMER_MAX) as c_int;
+            // (`alarm` and `setitimer` have no value to tell)
+            if t.id >= FIRST_ID {
+                value = value.or(Some(t.value));
+            }
+        }
+    }
+    value
+}
+
+// ---- alarm, setitimer and the CPU limit ----
+
+fn itimer_of(which: c_int) -> Option<(u64, Clock, c_int)> {
+    Some(match which {
+        0 => (ITIMER_REAL, Clock::Mono, SIGALRM),
+        // (the kernel counts a thread's CPU time whole: the virtual timer is the profiling one with its own signal)
+        1 => (ITIMER_VIRTUAL, Clock::ProcessCpu, SIGVTALRM),
+        2 => (ITIMER_PROF, Clock::ProcessCpu, SIGPROF),
+        _ => return None,
+    })
+}
+
+/// Set the built-in timer `id` to `value` and `period` (ns, relative unless `abs`): what it had. A timer is made at its first use and kept.
+fn set_builtin(
+    id: u64,
+    clock: Clock,
+    notify: Notify,
+    abs: bool,
+    value: u64,
+    period: u64,
+) -> Result<(u64, u64), c_int> {
+    let have = crate::sig::table().timers().at(id).is_some();
+    let new = if !have && value != 0 {
+        Some(make(id, clock, notify, 0)?)
+    } else {
+        None
+    };
+    let mut h = crate::sig::table();
+    let timers = h.timers();
+    if let Some(t) = new {
+        // (another thread may have made it meanwhile)
+        if timers.at(id).is_some() || timers.list.try_reserve(1).is_err() {
+            close(&t);
+        } else {
+            timers.list.push(t);
+        }
+    }
+    let Some(t) = timers.at(id) else {
+        return if value == 0 { Ok((0, 0)) } else { Err(EAGAIN) };
+    };
+    let was = left(t);
+    if !arm(t, abs, value, if value == 0 { 0 } else { period }) {
+        return Err(EAGAIN);
+    }
+    Ok(was)
+}
+
+fn builtin_left(id: u64) -> (u64, u64) {
+    let mut h = crate::sig::table();
+    h.timers().at(id).map_or((0, 0), |t| left(t))
+}
+
+#[no_mangle]
+pub extern "C" fn alarm(seconds: u32) -> u32 {
+    let _entry = crate::sig::enter();
+    let was = set_builtin(
+        ITIMER_REAL,
+        Clock::Mono,
+        Notify::Signal(SIGALRM),
+        false,
+        u64::from(seconds) * NS,
+        0,
+    )
+    .map_or(0, |w| w.0);
+    was.div_ceil(NS).min(u64::from(u32::MAX)) as u32
+}
+
+/// What `exec` hands the program it starts: the time left on `alarm` (`setitimer(ITIMER_REAL)`) and its interval.
+pub(crate) fn alarm_left() -> Option<(u64, u64)> {
+    let (value, period) = builtin_left(ITIMER_REAL);
+    (value != 0).then_some((value, period))
+}
+
+/// The program started by `exec` takes it over (start-up).
+pub(crate) fn alarm_inherit(value: u64, period: u64) {
+    let _ = set_builtin(
+        ITIMER_REAL,
+        Clock::Mono,
+        Notify::Signal(SIGALRM),
+        false,
+        value,
+        period,
+    );
+}
+
+/// `exec` has started the program: this process's timers are over (POSIX).
+pub(crate) fn release_for_exec() {
+    let mut h = crate::sig::table();
+    for t in &mut h.timers().list {
+        arm(t, false, 0, 0);
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Timeval {
+    sec: i64,
+    usec: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Itimerval {
+    interval: Timeval,
+    value: Timeval,
+}
+
+fn tv_ns(t: &Timeval) -> Option<u64> {
+    let s = u64::try_from(t.sec).ok()?;
+    let u = u64::try_from(t.usec).ok().filter(|&u| u < 1_000_000)?;
+    Some(s.saturating_mul(NS).saturating_add(u * 1000))
+}
+
+fn ns_tv(ns: u64) -> Timeval {
+    let us = ns.div_ceil(1000);
+    Timeval {
+        sec: (us / 1_000_000) as i64,
+        usec: (us % 1_000_000) as i64,
+    }
+}
+
+fn pair_tv((value, period): (u64, u64)) -> Itimerval {
+    Itimerval {
+        interval: ns_tv(period),
+        value: ns_tv(value),
+    }
+}
+
+fn fail(e: c_int) -> c_int {
+    errno::set(e);
+    -1
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn setitimer(
+    which: c_int,
+    new: *const Itimerval,
+    old: *mut Itimerval,
+) -> c_int {
+    let _entry = crate::sig::enter();
+    let Some((id, clock, sig)) = itimer_of(which) else {
+        return fail(EINVAL);
+    };
+    let was = if new.is_null() {
+        builtin_left(id)
+    } else {
+        // SAFETY: the caller's `itimerval`.
+        let n = unsafe { *new };
+        let (Some(value), Some(period)) = (tv_ns(&n.value), tv_ns(&n.interval)) else {
+            return fail(EINVAL);
+        };
+        match set_builtin(id, clock, Notify::Signal(sig), false, value, period) {
+            Ok(w) => w,
+            Err(e) => return fail(e),
+        }
+    };
+    if !old.is_null() {
+        // SAFETY: the caller's `itimerval`.
+        unsafe { *old = pair_tv(was) };
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn getitimer(which: c_int, cur: *mut Itimerval) -> c_int {
+    let _entry = crate::sig::enter();
+    let Some((id, ..)) = itimer_of(which) else {
+        return fail(EINVAL);
+    };
+    let v = builtin_left(id);
+    // SAFETY: the caller's `itimerval`.
+    unsafe { *cur = pair_tv(v) };
+    0
+}
+
+/// `RLIMIT_CPU`: the soft and hard limits in seconds (`u64::MAX`: none).
+pub(crate) fn cpu_limits() -> (u64, u64) {
+    (
+        CPU_LIMIT[0].load(Ordering::Relaxed),
+        CPU_LIMIT[1].load(Ordering::Relaxed),
+    )
+}
+
+/// `setrlimit(RLIMIT_CPU)`: `SIGXCPU` at the soft limit and every second after it, and the process killed at the hard one. The hard one only goes
+/// down.
+pub(crate) fn set_cpu_limits(soft: u64, hard: u64) -> Result<(), c_int> {
+    if soft > hard {
+        return Err(EINVAL);
+    }
+    if hard > CPU_LIMIT[1].load(Ordering::Relaxed) {
+        return Err(1);
+    }
+    CPU_LIMIT[0].store(soft, Ordering::Relaxed);
+    CPU_LIMIT[1].store(hard, Ordering::Relaxed);
+    arm_cpu_limits()
+}
+
+fn arm_cpu_limits() -> Result<(), c_int> {
+    let (soft, hard) = cpu_limits();
+    // (a limit of no seconds is due at once)
+    let at = |s: u64| {
+        if s == u64::MAX {
+            0
+        } else {
+            s.saturating_mul(NS).max(1)
+        }
+    };
+    set_builtin(
+        CPU_SOFT,
+        Clock::ProcessCpu,
+        Notify::Signal(SIGXCPU),
+        true,
+        at(soft),
+        NS,
+    )?;
+    set_builtin(CPU_HARD, Clock::ProcessCpu, Notify::Kill, true, at(hard), 0)?;
+    Ok(())
+}
+
+// ---- timer_create and its family ----
+
+#[repr(C)]
+pub struct SigEvent {
+    value: usize,
+    signo: c_int,
+    notify: c_int,
+    /// `sigev_notify_thread_id`, or the function (its first 4 bytes, read as the id only for `SIGEV_THREAD_ID`).
+    un: [usize; 6],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Itimerspec {
+    interval: [i64; 2],
+    value: [i64; 2],
+}
+
+pub(crate) fn ns_of(t: [i64; 2]) -> Option<u64> {
+    let s = u64::try_from(t[0]).ok()?;
+    let n = u64::try_from(t[1]).ok().filter(|&n| n < NS)?;
+    Some(s.saturating_mul(NS).saturating_add(n))
+}
+
+fn spec((value, period): (u64, u64)) -> Itimerspec {
+    let t = |ns: u64| [(ns / NS) as i64, (ns % NS) as i64];
+    Itimerspec {
+        interval: t(period),
+        value: t(value),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn timer_create(
+    clockid: c_int,
+    event: *const SigEvent,
+    out: *mut u64,
+) -> c_int {
+    let _entry = crate::sig::enter();
+    // SAFETY: the caller's `sigevent` (null: SIGALRM, with the timer's id for its value).
+    let ev = (!event.is_null()).then(|| unsafe { &*event });
+    let notify = match ev {
+        None => Notify::Signal(SIGALRM),
+        Some(e) => match e.notify {
+            SIGEV_NONE => Notify::Quiet,
+            SIGEV_SIGNAL | SIGEV_THREAD_ID if !(1..=64).contains(&e.signo) => return fail(EINVAL),
+            SIGEV_SIGNAL => Notify::Signal(e.signo),
+            SIGEV_THREAD_ID => Notify::ThreadId(e.signo, e.un[0] as u32 as u64),
+            SIGEV_THREAD => {
+                if e.un[0] == 0 {
+                    return fail(EINVAL);
+                }
+                // SAFETY: a function the program named, of one `union sigval`.
+                let f: extern "C" fn(usize) = unsafe { core::mem::transmute(e.un[0]) };
+                let attr = e.un[1] as *const crate::thread::Attr;
+                // SAFETY: the caller's attribute object, or null.
+                let stack = unsafe { crate::thread::stack_size_of(attr) };
+                Notify::Thread(f, stack)
+            }
+            _ => return fail(EINVAL),
+        },
+    };
+    let clock = match clockid {
+        CLOCK_REALTIME => Clock::Real,
+        CLOCK_MONOTONIC | CLOCK_BOOTTIME => Clock::Mono,
+        CLOCK_PROCESS_CPUTIME_ID => Clock::ProcessCpu,
+        CLOCK_THREAD_CPUTIME_ID => {
+            let h = sys::thread_self();
+            if h.status != 0 {
+                return fail(EAGAIN);
+            }
+            Clock::ThreadCpu(h.a1 as u64)
+        }
+        _ => return fail(EINVAL),
+    };
+    let id = {
+        let mut h = crate::sig::table();
+        let t = h.timers();
+        t.next += 1;
+        t.next
+    };
+    let value = ev.map_or(id as usize, |e| e.value);
+    let t = match make(id, clock, notify, value) {
+        Ok(t) => t,
+        Err(e) => {
+            if let Clock::ThreadCpu(h) = clock {
+                sys::handle_close(h);
+            }
+            return fail(e);
+        }
+    };
+    {
+        let mut h = crate::sig::table();
+        let timers = h.timers();
+        if timers.list.try_reserve(1).is_err() {
+            close(&t);
+            return fail(EAGAIN);
+        }
+        timers.list.push(t);
+    }
+    // (the program's memory is written with no lock held)
+    // SAFETY: the caller's `timer_t`.
+    unsafe { *out = id };
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn timer_delete(id: u64) -> c_int {
+    let _entry = crate::sig::enter();
+    let gone = {
+        let mut h = crate::sig::table();
+        let timers = h.timers();
+        match timers
+            .list
+            .iter()
+            .position(|t| t.id == id && id >= FIRST_ID)
+        {
+            Some(i) => Some(timers.list.swap_remove(i)),
+            None => None,
+        }
+    };
+    match gone {
+        Some(t) => {
+            close(&t);
+            0
+        }
+        None => fail(EINVAL),
+    }
+}
+
+/// `f` of the `timer_create`d timer `id`.
+fn with_timer<R>(id: u64, f: impl FnOnce(&mut Timer) -> R) -> Option<R> {
+    let mut h = crate::sig::table();
+    h.timers().at(id).filter(|_| id >= FIRST_ID).map(f)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn timer_settime(
+    id: u64,
+    flags: c_int,
+    new: *const Itimerspec,
+    old: *mut Itimerspec,
+) -> c_int {
+    let _entry = crate::sig::enter();
+    // SAFETY: the caller's `itimerspec`.
+    let n = unsafe { *new };
+    let value = ns_of(n.value);
+    // (the interval of a disarming is not looked at)
+    let period = if value == Some(0) {
+        Some(0)
+    } else {
+        ns_of(n.interval)
+    };
+    let (Some(value), Some(period)) = (value, period) else {
+        return fail(EINVAL);
+    };
+    let r = with_timer(id, |t| {
+        let was = left(t);
+        arm(t, flags & TIMER_ABSTIME != 0, value, period).then_some(was)
+    });
+    match r {
+        Some(Some(was)) => {
+            if !old.is_null() {
+                // SAFETY: the caller's `itimerspec`.
+                unsafe { *old = spec(was) };
+            }
+            0
+        }
+        Some(None) => fail(EINVAL),
+        None => fail(EINVAL),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn timer_gettime(id: u64, cur: *mut Itimerspec) -> c_int {
+    let _entry = crate::sig::enter();
+    match with_timer(id, |t| left(t)) {
+        Some(v) => {
+            // SAFETY: the caller's `itimerspec`.
+            unsafe { *cur = spec(v) };
+            0
+        }
+        None => fail(EINVAL),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn timer_getoverrun(id: u64) -> c_int {
+    let _entry = crate::sig::enter();
+    match with_timer(id, |t| t.overrun) {
+        Some(n) => n,
+        None => fail(EINVAL),
+    }
+}
+
+// ---- timerfd ----
+
+/// `timerfd_settime`: with `Some((wall, period, cancel_on_set))`, an absolute wall-clock time, the timer is armed here (under the lock a step's
+/// turning takes, so no step falls between) and remembered; with `None` it is forgotten, and the caller arms or disarms it. The status of the arming.
+pub(crate) fn fd_arm(handle: u64, real: Option<(u64, u64, bool)>) -> Result<(), c_int> {
+    if real.is_some() {
+        // (the signal thread hears the step)
+        crate::sigthread::need(false).map_err(|_| EAGAIN)?;
+    }
+    let mut h = crate::sig::table();
+    let fds = &mut h.timers().fds;
+    fds.retain(|f| f.handle != handle);
+    let Some((wall, period, cancel_on_set)) = real else {
+        return Ok(());
+    };
+    if fds.try_reserve(1).is_err() {
+        return Err(12);
+    }
+    let under = wallclock::params();
+    let due = under.mono_of(wall).max(1);
+    if sys::timer_set(handle, due, period, rt::abi::timer::SLACK_KEEP).status != 0 {
+        return Err(12);
+    }
+    fds.push(Fd {
+        handle,
+        under,
+        wall,
+        period,
+        cancel_on_set,
+        cancelled: false,
+    });
+    Ok(())
+}
+
+/// The descriptor is closed.
+pub(crate) fn fd_closed(handle: u64) {
+    crate::sig::table()
+        .timers()
+        .fds
+        .retain(|f| f.handle != handle);
+}
+
+/// A read of the timerfd: whether a step has cancelled it since (the read is then `ECANCELED`, and the timer is armed as it was asked again).
+pub(crate) fn fd_cancelled(handle: u64) -> bool {
+    let mut h = crate::sig::table();
+    let Some(f) = h.timers().fds.iter_mut().find(|f| f.handle == handle) else {
+        return false;
+    };
+    if !core::mem::take(&mut f.cancelled) {
+        return false;
+    }
+    let due = f.under.mono_of(f.wall).max(1);
+    sys::timer_cancel(handle);
+    sys::timer_take(handle);
+    if f.period != 0 || due > sys::clock_ns() {
+        sys::timer_set(handle, due, f.period, rt::abi::timer::SLACK_KEEP);
+    }
+    true
+}
+
+// ---- fork ----
+
+/// In a `fork` child (the table's lock held): no timer is its own. The handles it was given to the parent's are closed; a timerfd's stays with
+/// its descriptor, which is shared.
+pub(crate) fn fork_child(t: &mut Timers) {
+    for x in t.list.drain(..) {
+        close(&x);
+    }
+    t.fds.clear();
+    WAITING.store(0, Ordering::SeqCst);
+}
+
+/// In a `fork` child, its signal thread's turn: a CPU limit is inherited (and the child's CPU time starts at nothing).
+pub(crate) fn fork_child_limits() {
+    if cpu_limits().1 != u64::MAX || cpu_limits().0 != u64::MAX {
+        let _ = arm_cpu_limits();
+    }
+}
+
+// ---- clocks ----
+
+/// The clock's time in ns, or `None` for a clock there is not.
+pub(crate) fn clock_now(clock: c_int) -> Option<u64> {
+    Some(match clock {
+        CLOCK_REALTIME | 5 => wallclock::real_ns(), // (5: REALTIME_COARSE)
+        CLOCK_MONOTONIC | CLOCK_BOOTTIME | 4 | 6 => sys::clock_ns(), // (4: MONOTONIC_RAW, 6: MONOTONIC_COARSE)
+        CLOCK_PROCESS_CPUTIME_ID => cpu_now(Clock::ProcessCpu),
+        CLOCK_THREAD_CPUTIME_ID => sys::thread_cpu_ns(0).a1 as u64,
+        _ => return None,
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn clock_getres(clock: c_int, res: *mut Timespec) -> c_int {
+    if !(0..=7).contains(&clock) {
+        return fail(EINVAL);
+    }
+    if !res.is_null() {
+        // SAFETY: the caller's `timespec`.
+        unsafe {
+            (*res).tv_sec = 0;
+            (*res).tv_nsec = 1;
+        }
+    }
+    0
+}
+
+/// The clock of another process's CPU time is not had (no handle to it); the caller's own is.
+#[no_mangle]
+pub unsafe extern "C" fn clock_getcpuclockid(pid: c_int, clock: *mut c_int) -> c_int {
+    if pid != 0 && pid != crate::sig::getpid() {
+        // (the error is the answer, not `errno`: ESRCH for no such process, EPERM for one that is not the caller)
+        return if pid > 0 && crate::spawn::kill(pid, 0) == 0 {
+            1
+        } else {
+            3
+        };
+    }
+    // SAFETY: the caller's `clockid_t`.
+    unsafe { *clock = CLOCK_PROCESS_CPUTIME_ID };
+    0
+}
+
+/// `clock_nanosleep`: the error number is the answer (POSIX), not `errno`.
+#[no_mangle]
+pub unsafe extern "C" fn clock_nanosleep(
+    clock: c_int,
+    flags: c_int,
+    req: *const Timespec,
+    rem: *mut Timespec,
+) -> c_int {
+    let _point = crate::cancel::point();
+    let _entry = crate::sig::enter();
+    // SAFETY: the caller's `timespec`.
+    let (sec, nsec) = unsafe { ((*req).tv_sec, (*req).tv_nsec) };
+    if clock == CLOCK_THREAD_CPUTIME_ID {
+        return EINVAL;
+    }
+    let Some(now) = clock_now(clock) else {
+        return EINVAL;
+    };
+    if !(0..NS as i64).contains(&nsec) {
+        return EINVAL;
+    }
+    let abs = flags & TIMER_ABSTIME != 0;
+    let asked = if sec < 0 {
+        if abs {
+            0
+        } else {
+            return EINVAL;
+        }
+    } else {
+        (sec as u64).saturating_mul(NS).saturating_add(nsec as u64)
+    };
+    let ms = |ns: u64| ns.div_ceil(1_000_000);
+    let wait = if clock == CLOCK_PROCESS_CPUTIME_ID {
+        return cpu_sleep(if abs {
+            asked
+        } else {
+            now.saturating_add(asked)
+        });
+    } else if clock == CLOCK_REALTIME && abs {
+        ms(asked).max(1) | wallclock::REAL
+    } else if abs {
+        ms(asked)
+    } else if asked == 0 {
+        0
+    } else {
+        // (+1: `clock_get` floors, so the sleep is never short)
+        sys::clock_get() + ms(asked) + 1
+    };
+    if !matches!(
+        crate::sig::wait_any(&[], wait, false),
+        crate::sig::Wait::Interrupted
+    ) {
+        return 0;
+    }
+    if !abs && !rem.is_null() {
+        let left = wait.saturating_sub(sys::clock_get());
+        // SAFETY: the caller's `timespec`.
+        unsafe {
+            (*rem).tv_sec = (left / 1000) as i64;
+            (*rem).tv_nsec = ((left % 1000) * 1_000_000) as _;
+        }
+    }
+    4 // EINTR
+}
+
+/// Sleep until the process's CPU time is `until` ns: a CPU clock's timer is waited for, so it takes other threads running to end.
+fn cpu_sleep(until: u64) -> c_int {
+    let Some(me) = crate::compat::my_process() else {
+        return ENOTSUP;
+    };
+    let r = sys::timer_create();
+    if r.status != 0 {
+        return EAGAIN;
+    }
+    let h = r.a1 as u64;
+    let set = sys::timer_set_cpu(h, 2, me, until.max(1), 0).status == 0;
+    let w = set.then(|| crate::sig::wait_any(&[(h, sg::SIGNALED)], u64::MAX, false));
+    sys::handle_close(h);
+    match w {
+        Some(crate::sig::Wait::Interrupted) => 4,
+        Some(crate::sig::Wait::NoRoom) | None => EAGAIN,
+        _ => 0,
+    }
+}

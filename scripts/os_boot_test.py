@@ -1372,7 +1372,7 @@ SHARD_H_TESTS = [
 SHARD_M_TESTS = [
     "a_spinning_thread_runs_a_handler", "two_threads_signalling_a_third_lose_nothing", "a_signal_between_the_check_and_the_sleep_is_not_lost", "a_sleeping_read_and_a_contended_mutex_take_no_sleep_list", "a_c_programs_asynchronous_signals_are_as_the_hosts", "a_cancelled_thread_runs_its_cleanups", "open_posix_signal_cases_pass",
     "a_signal_onto_a_stack_whose_pager_is_silent_stops_only_that_thread", "fp_and_vector_registers_survive_a_handler", "a_fault_in_one_thread_leaves_the_others_running", "fork_works_with_a_signal_thread",
-    "a_fork_inside_a_handler_returns_in_both", "a_second_signal_during_the_return_is_handled", "a_program_that_catches_nothing_has_no_signal_thread", "a_fault_in_the_signal_thread_ends_the_process", "a_c_programs_fault_handlers_are_as_the_hosts",
+    "a_fork_inside_a_handler_returns_in_both", "a_second_signal_during_the_return_is_handled", "a_program_that_catches_nothing_has_no_signal_thread", "a_fault_in_the_signal_thread_ends_the_process", "a_c_programs_fault_handlers_are_as_the_hosts", "alarm_stops_a_loop", "a_step_of_the_clock_wakes_an_absolute_sleeper_on_time", "the_wall_clock_costs_no_system_call", "date_prints_the_hosts_day", "open_posix_timer_and_clock_cases_pass",
     "killed_fence_sleeper_leaves_the_family_list", "a_kernel_copy_into_a_range_being_replaced_waits_for_the_replace",
     "a_replacer_runs_at_the_priority_of_the_faulter_that_waits_for_it", "a_protect_held_off_by_a_replace_waits_and_succeeds",
     "a_replace_held_off_by_an_unmap_waits_and_succeeds", "a_decommit_runs_at_the_priority_of_the_call_it_holds_off",

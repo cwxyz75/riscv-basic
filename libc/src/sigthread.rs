@@ -7,7 +7,9 @@
 //! [`__os_sigreturn`], which copies it back, queues a packet and sleeps. So a stack that cannot be written, or whose pager never answers, stops
 //! that thread alone, and the signal thread waits for no one thread: every wait of its is on its port.
 //!
-//! It takes no lock but the action table's and uses no heap. It blocks every signal. A thread is stopped only at its return to user code
+//! Its timers' and the wall clock's work is `ptimer`'s and `sig::stepped`; a `SIGEV_THREAD` expiry makes a thread.
+//!
+//! It takes no lock but the action table's (and, to make a `SIGEV_THREAD` thread, those a thread's start takes) and otherwise uses no heap. It blocks every signal. A thread is stopped only at its return to user code
 //! (`abi::suspend_flags::AT_USER`), never in a call.
 //!
 //! **The watchdog**, a second thread with a port of its own, takes no lock at all. It resolves every stop a sender asked for: a thread inside
@@ -43,7 +45,8 @@ const KEY_CHAN: u64 = 3;
 const OP_RETURN: u64 = 1;
 const OP_DELIVER: u64 = 2;
 const OP_CRASH: u64 = 3;
-const OP_ALARM: u64 = 4;
+/// The key of the wall clock's step event (an area's address has bit 62 clear, and a timer's key has bit 63).
+const KEY_STEP: u64 = 1 << 62;
 /// On the watchdog's port: the signal thread stopped.
 const KEY_CRASH: u64 = 1;
 /// On the watchdog's port: a thread's stop, the address of its `SignalState` with this bit.
@@ -201,6 +204,21 @@ fn start() -> Result<(), c_int> {
     unsafe { (*t).signal.mask.store(u64::MAX, Ordering::Relaxed) };
     let chan = crate::sig::channel();
     if chan != 0 && sys::port_bind(port, chan, sg::READABLE, KEY_CHAN).status != 0 {
+        return fail(mem);
+    }
+    // (the wall clock's steps: what is armed or asleep for a wall-clock time is turned again)
+    let step = crate::wallclock::step_event();
+    if step != 0
+        && sys::port_bind_flags(
+            port,
+            step,
+            proto::clock::STEP_SIGNAL,
+            KEY_STEP,
+            rt::abi::port_flags::EDGE,
+        )
+        .status
+            != 0
+    {
         return fail(mem);
     }
     let Some((thread, tid)) = spawn(me, main as *const () as usize, top, rt::tls::tp_of(t)) else {
@@ -430,12 +448,11 @@ fn crashed() -> ! {
     die(SIGSEGV)
 }
 
-/// An alarm was set or cleared: the signal thread waits for it too.
-pub(crate) fn alarm_changed() {
+/// Bind `object` to the signal thread's port by `key`, told of every time `mask` is asserted on it. False if there is no thread or no room.
+pub(crate) fn watch_object(object: u64, mask: u32, key: u64) -> bool {
     let port = PORT.load(Ordering::Acquire);
-    if port != 0 {
-        sys::port_queue(port, 0, [OP_ALARM, 0, 0, 0]);
-    }
+    port != 0
+        && sys::port_bind_flags(port, object, mask, key, rt::abi::port_flags::EDGE).status == 0
 }
 
 /// The signal thread.
@@ -447,19 +464,10 @@ extern "C" fn main(_arg: usize, _tid: usize) -> ! {
     let port = PORT.load(Ordering::Acquire);
     loop {
         let mut packets = [rt::PortPacket::default(); 8];
-        let alarm = crate::sig::alarm_deadline();
-        let r = sys::port_wait_many(
-            port,
-            &mut packets,
-            if alarm == 0 { u64::MAX } else { alarm },
-        );
+        let r = sys::port_wait_many(port, &mut packets, u64::MAX);
         if r.status != 0 {
             match r.status() {
                 Some(rt::abi::status::Status::Interrupted) => continue,
-                Some(rt::abi::status::Status::TimedOut) => {
-                    crate::sig::check_alarm();
-                    continue;
-                }
                 _ => die(SIGSEGV),
             }
         }
@@ -479,6 +487,10 @@ extern "C" fn main(_arg: usize, _tid: usize) -> ! {
                     }
                     _ => {}
                 }
+            } else if p.key & crate::ptimer::KEY_TIMER != 0 {
+                crate::ptimer::fired(p.key);
+            } else if p.key == KEY_STEP {
+                crate::sig::stepped();
             } else if p.key == KEY_EXC {
                 faults();
             } else if p.key == KEY_CHAN {
@@ -550,11 +562,14 @@ fn deliver(t: &SignalState) {
         area
     };
     if let Some(sig) = table.due(t) {
+        // (a timer's signal is being taken here as in `deliver_from`: its count is read, and it may raise the signal again)
+        let timer = crate::ptimer::taken_in(table.timers(), sig);
         let info = sigframe::Info {
             signo: sig,
             errno: 0,
-            code: 0,
+            code: timer.map_or(0, |_| crate::sig::SI_TIMER.into()),
             value: 0,
+            sigval: timer.map_or(0, |v| v as u64),
         };
         let mark = mark_of(&table, sig);
         let Some(mut regs) = push(area, t, &mut table, &info, &g, &f, v, mark) else {
@@ -757,6 +772,7 @@ fn fault_of(m: &[u64; 5], thread: u64) -> (u64, bool) {
         errno: 0,
         code,
         value,
+        sigval: 0,
     };
     let Some(mut regs) = push(area, target, &mut table, &info, &g, &f, v, 0) else {
         die(SIGSEGV);
@@ -971,11 +987,13 @@ fn stopped(area: *mut Area) {
             target.poke.store(1, Ordering::SeqCst);
         }
         if let Some(sig) = table.due(target) {
+            let timer = crate::ptimer::taken_in(table.timers(), sig);
             let info = sigframe::Info {
                 signo: sig,
                 errno: 0,
-                code: 0,
+                code: timer.map_or(0, |_| crate::sig::SI_TIMER.into()),
                 value: 0,
+                sigval: timer.map_or(0, |v| v as u64),
             };
             let mark = mark_of(&table, sig);
             let Some(regs) = push(area, target, &mut table, &info, &g, &f, v, mark) else {

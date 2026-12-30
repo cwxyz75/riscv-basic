@@ -54,6 +54,26 @@ typedef unsigned long sigset_t;
 #define SIG_UNBLOCK 1
 #define SIG_SETMASK 2
 #define SI_USER 0
+#define SI_TIMER (-2)
+#define SIGEV_SIGNAL 0
+#define SIGEV_NONE 1
+#define SIGEV_THREAD 2
+#define SIGEV_THREAD_ID 4
+union sigval { int sival_int; void *sival_ptr; };
+/* (Linux's layout; `sigev_notify_attributes` is a `pthread_attr_t *`) */
+struct sigevent {
+    union sigval sigev_value;
+    int sigev_signo;
+    int sigev_notify;
+    union {
+        int sigev_notify_thread_id;
+        struct {
+            void (*sigev_notify_function)(union sigval);
+            void *sigev_notify_attributes;
+        };
+        char _pad[48];
+    };
+};
 #define SEGV_MAPERR 1
 #define SEGV_ACCERR 2
 #define BUS_ADRALN 1
@@ -83,7 +103,7 @@ union {
     void *si_addr; /* a fault's address */
 };
 union {
-void *si_value;
+union sigval si_value;
 int si_status; /* SIGCHLD: the exit status, or the signal */
 };
 char _rest[96];

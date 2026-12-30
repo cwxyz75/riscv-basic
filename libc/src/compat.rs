@@ -474,7 +474,9 @@ pub extern "C" fn sysconf(name: c_int) -> core::ffi::c_long {
         33 => 0x7fff_ffff, // _SC_SEM_VALUE_MAX
         5 => 16, // _SC_STREAM_MAX: what POSIX guarantees (FOPEN_MAX), not a cap: streams are a list (OD406)
         87 => i32::MAX as core::ffi::c_long, // _SC_ATEXIT_MAX: a list, as glibc's
-        74 => -1, // _SC_THREAD_KEYS_MAX: no limit (-1 with errno untouched)
+        11 | 138 | 139 | 149 => 200809, // _SC_TIMERS, _SC_CPUTIME, _SC_THREAD_CPUTIME, _SC_MONOTONIC_CLOCK (SGN5)
+        26 => i32::MAX as core::ffi::c_long, // _SC_DELAYTIMER_MAX
+        74 => -1,                       // _SC_THREAD_KEYS_MAX: no limit (-1 with errno untouched)
         83 | 84 => rt::library::page().map_or(1, |p| p.harts_online.max(1)) as core::ffi::c_long, // _SC_NPROCESSORS_CONF, _ONLN
         _ => {
             crate::errno::set(22);
@@ -1777,12 +1779,6 @@ pub unsafe extern "C" fn __cpu_count(set: *const u64) -> c_int {
     (0..16).map(|i| (*set.add(i)).count_ones() as c_int).sum()
 }
 
-#[no_mangle]
-pub extern "C" fn clock_settime(_clock: c_int, _ts: *const c_void) -> c_int {
-    crate::errno::set(1); // EPERM: the clock is set by the clock service, not by a program
-    -1
-}
-
 /// Not built (work item T134): a program that parses dates with a format gets `NULL`.
 #[no_mangle]
 pub extern "C" fn strptime(
@@ -2302,7 +2298,13 @@ pub unsafe extern "C" fn getrlimit(resource: c_int, rlim: *mut [u64; 2]) -> c_in
             return 0;
         }
         3 => abi::user::STACK_RESERVE_PAGES * 4096, // RLIMIT_STACK: the main stack the spawner made (KLIM4; LLIM4)
-        0 | 1 | 2 | 9 => u64::MAX,                  // CPU, FSIZE, DATA, AS
+        0 => {
+            // RLIMIT_CPU (SGN5)
+            let (soft, hard) = crate::ptimer::cpu_limits();
+            *rlim = [soft, hard];
+            return 0;
+        }
+        1 | 2 | 9 => u64::MAX, // FSIZE, DATA, AS
         _ => {
             crate::errno::set(22);
             return -1;
@@ -2320,8 +2322,14 @@ pub unsafe extern "C" fn setrlimit(resource: c_int, rlim: *const [u64; 2]) -> c_
     if getrlimit(resource, &mut cur) != 0 {
         return -1;
     }
-    if resource == 7 {
-        return match crate::fd::set_limits((*rlim)[0], (*rlim)[1]) {
+    if resource == 7 || resource == 0 {
+        let (soft, hard) = ((*rlim)[0], (*rlim)[1]);
+        let set = if resource == 7 {
+            crate::fd::set_limits(soft, hard)
+        } else {
+            crate::ptimer::set_cpu_limits(soft, hard)
+        };
+        return match set {
             Ok(()) => 0,
             Err(e) => {
                 crate::errno::set(e);

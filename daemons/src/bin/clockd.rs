@@ -1,9 +1,13 @@
 //! `clockd`: the wall-clock service (FS-SPEC section 7, step C1). It claims the real-time clock from the device manager (a
 //! goldfish RTC on QEMU `virt`: nanoseconds since the epoch in two registers), keeps a `clockmodel` that combines each reading
-//! with the monotonic clock (so the answer never goes backwards and a correction is slewed), re-reads it every minute, and
-//! serves `/svc/clock` (`proto::clock`). With no RTC the quality is `Unset` and the time counts from the epoch at boot.
+//! with the monotonic clock, re-reads it every minute, and serves `/svc/clock` (`proto::clock`): `Now`, and `Set` for a connection opened with
+//! WRITE (SGN5). With no RTC the quality is `Unset` and the wall time is the monotonic time.
 //!
-//! Handles: `ServiceDevmgr` (to claim the device), `ServiceRegistry` (a connection with PUBLISH, to publish `clock`).
+//! It writes the **clock page** every program reads (`clockmodel::page`) and signals the **step event** each time the clock jumps (there is no
+//! slewing): a correction of the device's of `clockmodel::STEP_MIN` or more, and every `Set`.
+//!
+//! Handles: `ServiceDevmgr` (to claim the device), `ServiceRegistry` (a connection with PUBLISH, to publish `clock`), and, from whoever starts
+//! the programs that read them, `Clock` (the page's VMO, writable) and `ClockStep` (the event, SIGNAL).
 #![no_std]
 #![no_main]
 
@@ -17,6 +21,7 @@ macro_rules! say {
     };
 }
 
+use clockmodel::page::Page;
 use clockmodel::{ClockModel, Quality};
 use proto::clock as pc;
 use proto::devmgr;
@@ -27,6 +32,7 @@ use rt::sys;
 use svc::Limits;
 
 const RTC_VA: u64 = 0x600_0000;
+const PAGE_VA: u64 = 0x601_0000;
 const PF_R: u64 = 1;
 /// Goldfish RTC registers: reading TIME_LOW latches TIME_HIGH.
 const TIME_LOW: usize = 0x00;
@@ -36,7 +42,7 @@ const RESYNC: u64 = 60_000;
 
 enum Conn {
     Listener,
-    Client,
+    Client { may_set: bool },
 }
 
 /// Nanoseconds from the monotonic clock (the kernel's own unit).
@@ -59,15 +65,31 @@ struct Clockd {
     model: ClockModel,
     rtc: bool,
     next_sync: u64,
+    /// The clock page, mapped writable, if this clockd was given one.
+    page: Option<&'static Page>,
+    /// The step event (0: none).
+    step: u64,
 }
 
 impl Clockd {
     fn resync(&mut self) {
         if self.rtc {
             let wall = read_rtc();
-            self.model.sync(wall, mono_ns(), Quality::FromRtc);
+            if self.model.sync(wall, mono_ns()) {
+                self.stepped();
+            }
         }
         self.next_sync = sys::clock_get() + RESYNC;
+    }
+
+    /// The clock has jumped: the page first, then the event, so that whoever is told reads the new one.
+    fn stepped(&mut self) {
+        if let Some(p) = self.page {
+            p.write(self.model.params());
+        }
+        if self.step != 0 {
+            sys::object_signal(self.step, 0, pc::STEP_SIGNAL);
+        }
     }
 }
 
@@ -90,21 +112,27 @@ impl Service for Clockd {
         let key = rq.key;
         if matches!(self.core.conn(key), Some(Conn::Listener)) {
             // a forwarded Open: the client's endpoint becomes a connection in an account of its own
-            let ok = proto::file::decode_request(msg)
-                .is_ok_and(|r| r.op == proto::file::op::OPEN && r.payload.is_empty())
-                && hs.len() == 1;
-            if !ok {
+            let open = proto::file::decode_request(msg)
+                .ok()
+                .filter(|r| r.op == proto::file::op::OPEN && r.payload.is_empty());
+            let (Some(open), 1) = (open, hs.len()) else {
                 for &h in hs {
                     sys::handle_close(h);
                 }
                 return;
-            }
+            };
+            // (the registry forwards only rights the view the open came through holds)
+            let may_set = open.rights & proto::file::rights::WRITE != 0;
             let limits = Limits::NONE;
             let Ok(account) = self.core.open_account(svc::ROOT, limits) else {
                 sys::handle_close(hs[0]);
                 return;
             };
-            if self.core.add_conn(hs[0], account, Conn::Client).is_none() {
+            if self
+                .core
+                .add_conn(hs[0], account, Conn::Client { may_set })
+                .is_none()
+            {
                 sys::handle_close(hs[0]);
                 let _ = self.core.accounts().close(account);
             }
@@ -113,8 +141,9 @@ impl Service for Clockd {
         for &h in hs {
             sys::handle_close(h);
         }
-        let txid = match pc::decode_request(msg) {
-            Ok(t) => t,
+        let may_set = matches!(self.core.conn(key), Some(Conn::Client { may_set: true }));
+        let (txid, request) = match pc::decode_request(msg) {
+            Ok(r) => r,
             Err(Some(t)) => {
                 let _ = self.core.reply_copy(
                     rq,
@@ -125,9 +154,18 @@ impl Service for Clockd {
             }
             Err(None) => return self.core.violation(key),
         };
+        let mut status = pc::status::OK;
+        if let pc::Request::Set(wall) = request {
+            if may_set {
+                self.model.set(wall, mono_ns());
+                self.stepped();
+            } else {
+                status = pc::status::DENIED;
+            }
+        }
         let reply = pc::reply_bytes(
             txid,
-            pc::status::OK,
+            status,
             self.model.now(mono_ns()),
             quality_code(self.model.quality()),
         );
@@ -194,6 +232,14 @@ pub fn app_main() -> i32 {
             }
         }
     }
+    // the page and the step event, from whoever gives the programs their views of them (absent: `Now` and `Set` alone)
+    let page = env.handle(Role::Clock).and_then(|vmo| {
+        let me = sys::process_self().a1 as u64;
+        let mapped = sys::process_map(me, vmo, PAGE_VA, 0, 4096, 3).status == 0;
+        // SAFETY: the page just mapped, readable and writable for the life of the process; `Page` is four atomic words at its start.
+        mapped.then(|| unsafe { &*(PAGE_VA as usize as *const Page) })
+    });
+    let step = env.handle(Role::ClockStep).unwrap_or(0);
     let p = sys::port_create();
     if p.status != 0 {
         return 5;
@@ -208,9 +254,11 @@ pub fn app_main() -> i32 {
             30_000,
             rt::service::Frame::Clock,
         ),
-        model: ClockModel::unset(mono_ns()),
+        model: ClockModel::unset(),
         rtc,
         next_sync: 0,
+        page,
+        step,
     };
     d.resync();
     // publish `clock` (a published name is served as a listener: forwarded opens arrive on `mine`)

@@ -5,7 +5,7 @@
  * still runs adds a link to the parent's copy-on-write chain, which the kernel holds to 64, INVARIANTS COW3.)
  *
  * On the OS it also counts the system calls of one blocking pipe read (the C library's own counter): the same number with 200
- * live children as with none, 7 (measured). (The read blocks for certain: nothing is ever written to its pipe, and `alarm` ends
+ * live children as with none. (The read blocks for certain: nothing is ever written to its pipe, and `alarm` ends
  * it, so the count holds the whole path: the read, the signal check before it, the bind, the sleep, the look after it and the
  * unbind, and the alarm's handler's end.) */
 #include <poll.h>
