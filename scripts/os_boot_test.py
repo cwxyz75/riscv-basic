@@ -2532,7 +2532,7 @@ def one_test(kernel, test, must_fail=False):
     summary = f"{test}: {what} ({kernel}; ran {mine}, status {status}, timed out {timed_out}, panics {panics[:1]})"
     try:
         os.makedirs("target/fail-logs", exist_ok=True)
-        with open(f"target/fail-logs/one-{test}-{int(time.time())}.log", "w") as lf:
+        with open(f"target/fail-logs/one-{test[:100]}-{int(time.time())}.log", "w") as lf:
             lf.write(summary + "\n--- serial output ---\n" + text)
     except OSError:
         pass

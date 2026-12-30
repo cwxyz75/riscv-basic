@@ -2535,10 +2535,13 @@ fn refused_at_entry(
     refused: Status,
     cx: &mut Option<super::call::CallCx>,
 ) -> Result<(), Status> {
+    // (a `fault-alloc` kernel's `debug_stat` is the test's own control, the disarming among it: a hart with no spare must not refuse it)
+    let control = cfg!(feature = "fault-alloc") && n == nr::DEBUG_STAT;
     // (negative control `fault-nothing-entry-refuses`: a call that makes nothing is refused for memory as any call is)
     if refused != Status::NoMemory
-        || ksys::entry(n, a) != ksys::Entry::Nothing
-        || cfg!(feature = "fault-nothing-entry-refuses")
+        || (!control
+            && (ksys::entry(n, a) != ksys::Entry::Nothing
+                || cfg!(feature = "fault-nothing-entry-refuses")))
     {
         return Err(refused);
     }
