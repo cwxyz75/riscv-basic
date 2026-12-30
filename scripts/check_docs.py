@@ -1488,6 +1488,39 @@ def no_retry_self_test():
     return 4
 
 
+# SGN11: the shell waits for events. No nap, no sleep and no wait capped by the clock is in it: the one deadline it makes is the user's own (`wait --timeout`,
+# `saturating_add(ms)`); the `sleep` builtin is ish's (`ish/src`), not the shell program's.
+SHELL_WAITS = re.compile(r"\b(nap|sleep|sleep_ms|nanosleep)\s*\(|clock_(get|ns)\(\)\s*(\+|\.(saturating|checked|wrapping)_add\((?!ms\)))|\b(port_wait|object_wait)\([^;]*,\s*[0-9]*[1-9][0-9_]*\s*\)")
+SHELL_SOURCE = "init/src/bin/sh.rs"
+
+
+def shell_waits(text):
+    """One problem per line of the shell that names a nap, a sleep or a capped wait (comments aside)."""
+    out = []
+    for n, line in enumerate(text.splitlines(), 1):
+        if SHELL_WAITS.search(line.split("//")[0]):
+            out.append(f"{SHELL_SOURCE}:{n}: the shell waits for events (SGN11): no nap, sleep or capped wait: {line.strip()}")
+    return out
+
+
+def check_shell_waits():
+    return shell_waits(read(SHELL_SOURCE))
+
+
+def shell_waits_self_test():
+    """Planted lines: each way of capping a wait is refused, and an event's wait passes."""
+    bad = ("io::nap(2);", "rt::io::nap(5000);", "sys::sleep(1);", "self.pump(sys::clock_get() + 20);", "let until = deadline.min(sys::clock_get() + 100);",
+           "let d = sys::clock_get().saturating_add(2000);", "sys::object_wait(h, signals::TERMINATED, 50);", "sys::port_wait(p, 1_000)")
+    for line in bad:
+        assert shell_waits(line), f"not refused: {line}"
+    good = ("// nap(2) is gone", "sys::object_wait(h, signals::TERMINATED, 0).status", "sys::port_wait(self.port, deadline)", "sys::port_wait(self.port, 0)",
+            "let deadline = sys::clock_get().saturating_add(ms);", "if sys::clock_get() >= deadline {", "sys::object_wait(c, signals::PEER_CLOSED, u64::MAX);")
+    for line in good:
+        assert not shell_waits(line), f"refused: {line}"
+    assert check_shell_waits() == [], f"the real tree: {check_shell_waits()}"
+    return len(bad) + len(good)
+
+
 # STR11: the file paths that STR10 made dead are gone and stay gone: the client-held file data of SIO4 (`rt::direct`, its `FileState` page, `op::DATA_VMO`) and the
 # append by message (`op::APPEND`: an append is the stream's `APPEND` flag). The reference documents and every source file are scanned; the decision log, the work items and the
 # specs (`docs/records`, `work`, `docs/specs`) are history and are not, and this script names the words to look for.
@@ -1658,7 +1691,7 @@ def main():
     problems += check_layout() + check_links() + check_specs() + check_records_append_only()
 
     problems += ci_changes_problems(read(".github/workflows/ci.yml")) + ci_changes_allowlist_problems() + alloc_strict_problems(read("Makefile"))
-    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_display_names() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals() + negative_control_problems(read("Makefile")) + check_boot_kthreads() + check_obj_access() + check_ht_around() + check_no_retry() + check_may_wait() + check_old_file_paths()
+    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_display_names() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals() + negative_control_problems(read("Makefile")) + check_boot_kthreads() + check_obj_access() + check_ht_around() + check_no_retry() + check_may_wait() + check_old_file_paths() + check_shell_waits()
     if problems:
         print("docs check FAILED:")
         for p in problems:
@@ -1683,5 +1716,6 @@ if __name__ == "__main__":
         print(f"object-access rule self-test passed ({obj_access_self_test()} planted cases)")
         print(f"old-file-paths rule self-test passed ({old_file_paths_self_test()} planted cases)")
         print(f"MAY_WAIT rule self-test passed ({may_wait_self_test()} planted cases)")
+        print(f"shell-waits rule self-test passed ({shell_waits_self_test()} planted cases)")
         sys.exit(dispatch_self_test())
     sys.exit(main())
