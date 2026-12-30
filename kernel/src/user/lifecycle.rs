@@ -1017,7 +1017,8 @@ fn leave_record(
 fn abandon_parked(s: &mut ksys::ProcCx<'_>, parked: &mut kcore::parkedset::ParkedSet) {
     for r in parked.drain() {
         let objs = &mut s.objs();
-        ipc::call_end(&mut objs.view(), r.end, r.id, &mut kmem::lazy_jobs());
+        // (WN6: a call kept after a refused refit has an unread reply, and the section of a thread's end may have no room for a note of its handles)
+        ipc::call_end_owed(objs, r.end, r.id, &mut kmem::lazy_jobs());
         objs.release_noted();
     }
 }

@@ -1397,3 +1397,13 @@ It adds to sections 3.6 and 4.7.
 
 3. **Section 3.1's API design principles** (the amendment of 2026-12-03) gain one line: "NO_MEMORY and QUOTA are answers to a
    request to make something. A program that is refused can always close, signal and wait."
+
+## Amendment 2026-12-29 (second): a call woken from a wait does not wait for room (Q-WN6, OD474) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-29** (the text of `docs/records/spec-draft-2026-12-29-wait-guarantee.md`, approved as written; this is its item 4, numbered as there). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+4. **The amendment of 2026-12-21 (fifth), "a call never waits for room"**, gains item 4:
+
+   "4. A call woken from a wait does not wait for room either. `channel_call`, refused the room to take a reply after its request
+   was delivered, keeps the call and answers NO_MEMORY with the call's id; `channel_call_resume` takes the reply. A kept call is
+   never lost for want of memory."
