@@ -314,6 +314,13 @@ static int abandoned(void) {
     return refusals >= 3 ? 0 : 9;
 }
 
+/* A `posix_spawn` that is told its start failed (the suite binds the program first): it returns an error. */
+static int lostspawn(void) {
+    char *av[] = {"lost", NULL};
+    pid_t p;
+    return posix_spawn(&p, "lost", NULL, NULL, av, environ) ? 0 : 1;
+}
+
 /* A program whose job allows one process (OD247: a profile entry lowered it) gets EAGAIN from fork, every time, and keeps its memory. */
 static int refused(void) {
     static char mark = 5;
@@ -778,6 +785,7 @@ int fork_test(const char *which, const char *dir) {
     if (!strcmp(which, "threaded")) return threaded();
     if (!strcmp(which, "limit")) return limit();
     if (!strcmp(which, "abandoned")) return abandoned();
+    if (!strcmp(which, "lostspawn")) return lostspawn();
     if (!strcmp(which, "forkrace")) return forkrace();
     if (!strcmp(which, "semrace")) return semrace();
     if (!strcmp(which, "contwait")) return contwait();

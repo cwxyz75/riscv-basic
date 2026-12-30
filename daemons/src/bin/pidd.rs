@@ -94,8 +94,9 @@ struct Data {
     argc: u32,
     envc: u32,
     len: u32,
-    /// The child of its last `RESERVE(FORK)` (0: none): until it is started, only this process can start it.
-    forking: Pid,
+    /// The child of its last `RESERVE(FORK)`, and which entry of that number it is (0: none): until it is started, only this process
+    /// can start it.
+    forking: (Pid, u64),
 }
 
 struct Pidd {
@@ -406,8 +407,9 @@ impl Pidd {
             .map(drop)
             .reserved();
         if fl & flags::FORK != 0 {
+            let serial = self.table.serial(pid);
             if let Some(d) = self.table.data_mut(parent) {
-                d.forking = pid;
+                d.forking = (pid, serial);
             }
         }
         Ok(pid)
@@ -1503,17 +1505,25 @@ impl Pidd {
     /// `parent` has ended. A `fork` child it never started never will be, and our handle keeps it, with every handle it was given: it
     /// is ended (SV2). (One that was only reserved goes as its token closes with the parent.)
     fn end_unstarted(&mut self, parent: Pid) {
-        let Some(child) = self.table.data(parent).map(|d| d.forking) else {
+        let Some((child, serial)) = self.table.data(parent).map(|d| d.forking) else {
             return;
         };
         // (the number may be another's by now)
-        if self.table.info(child).is_none_or(|i| i.ppid != parent) {
+        if self.table.serial(child) != serial {
             return;
         }
         let Some(proc) = self.table.data(child).map(|d| d.proc).filter(|&p| p != 0) else {
             return;
         };
-        if sys::process_record(proc).is_ok_and(|r| r.state == rt::abi::info::state::NEW) {
+        // (one stopped before it was started says SUSPENDED, and has run for no time)
+        use rt::abi::info::state;
+        let unstarted = sys::process_record(proc)
+            .is_ok_and(|r| r.state == state::NEW || r.state == state::SUSPENDED && r.cpu_ns == 0);
+        if unstarted {
+            // (nobody is told of a child that never was)
+            with_table(self, |t, gone| {
+                t.reap(parent, child, gone);
+            });
             sys::process_kill(proc, -1);
         }
     }

@@ -1228,12 +1228,15 @@ fn start(
             }
         }
     }
-    // (a program that does not start leaves no entry: one never bound goes when its token closes, one bound and ended is reaped here)
+    // (a program that does not start leaves no entry and nothing running: one never bound goes when its token closes; one bound is reaped
+    // and killed here, for a failure that was not the shell's answer (a reply there was no memory to take) can leave it running)
     let gone = move || {
         if reserved != 0 {
             expect_not(reserved as c_int);
             // (just reserved, by this thread: the number is still its own)
             rt::pid::reap(pidd, reserved, 0);
+            // (kept for a program still being loaded, and acted on as it is bound)
+            let _ = rt::pid::signal(pidd, reserved, 9);
         }
     };
     let e: Vec<&[u8]> = env2.iter().map(|v| v.as_slice()).collect();
@@ -1698,9 +1701,7 @@ unsafe fn exec_in_place(
             for sig in (1..=64).filter(|s| pending & (1 << (s - 1)) != 0) {
                 crate::sig::post(sig);
             }
-            // (the program that was started is ended, SV2: it hears its `HELLO` fail too, as the connection closes)
-            sys::process_kill(h, -1);
-            sys::handle_close(h);
+            // (the program that was started hears its `HELLO` fail as the connection closes, and ends: its handle went with the call)
             failed(pid_errno(e))
         }
     }
