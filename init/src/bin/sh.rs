@@ -59,7 +59,11 @@ enum Obj {
 struct PumpOut {
     rd: u64,
     path: String,
+    /// The working directory `path` was given in.
+    dir: Vec<u8>,
     append: bool,
+    /// Part of it is in the file: what follows is added to it.
+    stored: bool,
     buf: Vec<u8>,
 }
 
@@ -908,6 +912,8 @@ impl Os {
             // (one already reaped leaves nothing behind for a later program of the same number)
             if sig != 0 && self.procs.contains_key(&child) {
                 self.stops.insert(child, sig);
+                // (a going on and a new stop may arrive as the stop alone)
+                self.said_stopped.remove(&child);
             } else {
                 self.forget_stop(child);
             }
@@ -995,11 +1001,14 @@ impl Os {
             return Some(0);
         }
         let mut bound = 0;
-        let procs: Vec<(u32, u64)> = self.procs.iter().map(|(&p, &h)| (p, h)).collect();
-        for (pid, h) in procs {
+        for pid in self.procs.keys().copied().collect::<Vec<_>>() {
             if !self.runs(pid) {
                 continue;
             }
+            // (read after `runs`, which takes up the new handle of one that has replaced itself by `exec`)
+            let Some(&h) = self.procs.get(&pid) else {
+                continue;
+            };
             let next = if self.stopped(pid) {
                 signals::RESUMED
             } else {
@@ -2012,7 +2021,9 @@ impl Os {
         let out = PumpOut {
             rd: mine,
             path: path.clone(),
+            dir: self.cwd_path.clone(),
             append: *append,
+            stored: false,
             buf: Vec::new(),
         };
         // (no room to watch the pump: the file is not redirected)
@@ -2098,9 +2109,9 @@ impl Os {
             }
         }
         if ended {
-            if let Some(p) = self.pumps_out.remove(&n) {
+            if let Some(mut p) = self.pumps_out.remove(&n) {
                 sys::handle_close(p.rd);
-                self.store_reporting(&p.path, &p.buf, p.append);
+                self.store_pump(&mut p);
             }
         }
     }
@@ -2110,16 +2121,28 @@ impl Os {
     fn settle_pumps(&mut self) {
         self.service_pumps();
         for n in self.pumps_out.keys().copied().collect::<Vec<_>>() {
-            let Some(p) = self.pumps_out.get_mut(&n) else {
-                continue;
-            };
-            let bytes = core::mem::take(&mut p.buf);
-            let append = core::mem::replace(&mut p.append, true);
-            if !append || !bytes.is_empty() {
-                let path = p.path.clone();
-                self.store_reporting(&path, &bytes, append);
+            if let Some(mut p) = self.pumps_out.remove(&n) {
+                self.store_pump(&mut p);
+                self.pumps_out.insert(n, p);
             }
         }
+    }
+
+    /// Put what a pump holds into its file; a failure is said, and until a part is in, the whole is kept for the next try.
+    fn store_pump(&mut self, p: &mut PumpOut) {
+        // (nothing to add: a file removed since is not made again)
+        if p.stored && p.buf.is_empty() {
+            return;
+        }
+        core::mem::swap(&mut self.cwd_path, &mut p.dir);
+        match self.store(&p.path, &p.buf, p.append) {
+            Ok(()) => {
+                (p.stored, p.append) = (true, true);
+                p.buf.clear();
+            }
+            Err(e) => self.say(format!("sh: {}: {}\r\n", p.path, e.message()).as_bytes()),
+        }
+        core::mem::swap(&mut self.cwd_path, &mut p.dir);
     }
 
     /// Feed the program that reads a file; the pump ends with the data (or the reader).
@@ -3808,6 +3831,7 @@ impl Host for Os {
     }
 
     fn halt(&mut self) {
+        self.settle_pumps();
         // ask init to end the session, then wait to be stopped
         if sys::channel_write(self.init_ch, b"halt".as_ptr(), 4, core::ptr::null(), 0).status == 0 {
             // (the session is stopped, this shell with it, or whoever was asked lets go of the channel)
@@ -4137,5 +4161,7 @@ pub fn app_main() -> i32 {
     // it, and the switch to raw mode discards what that editor holds: the first characters of the first command were lost, `sh: o: not found` for `echo release`)
     sh.host.go_raw();
     sh.host.say(BANNER);
-    ish::repl::run_interactive(&mut sh)
+    let code = ish::repl::run_interactive(&mut sh);
+    sh.host.settle_pumps();
+    code
 }
