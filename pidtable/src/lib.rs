@@ -14,7 +14,8 @@
 //!
 //! **Chains** (D39). A process of no chain may start one ([`Table::reserve_chain`]): the new process and every process made under it
 //! are its members, whatever `exec`, `setsid`, `setpgid` or a change of parent does, and a member can start none, so none leaves. A
-//! reservation is a member until it is bound and ended or given up. When the last has gone its maker is owed
+//! reservation is a member until it is bound and ended or given up, and one given up reserves nothing more. A process starts chains
+//! only while it runs, and no more than [`MAX_CHAINS`] held at once. When the last has gone its maker is owed
 //! [`Message::ChainEnded`], from room made with the chain.
 //!
 //! Every mutating operation that can allocate does so before it changes anything: a refusal leaves the table as it was. `exit`,
@@ -32,6 +33,9 @@ pub use queue::{
 };
 
 pub type Pid = u32;
+/// The most chains one process has started and the table still holds: those with a member and those ended that it has not been
+/// written of. A record is the server's memory, so one that does not read cannot have it grow without end.
+pub const MAX_CHAINS: u32 = 4096;
 /// PIDs are `1..PID_LIMIT`; they rise and wrap past the ones in use.
 pub const PID_LIMIT: Pid = 1 << 22;
 /// The deepest a scope may be (the root's depth is 0), Linux's limit for nested PID namespaces.
@@ -356,6 +360,8 @@ struct Entry<T> {
     chain: u64,
     ended_head: u64,
     ended_tail: u64,
+    /// How many chain records name it as maker ([`MAX_CHAINS`]).
+    chains_made: u32,
     data: T,
 }
 
@@ -629,6 +635,7 @@ impl<T, Q: Stash> Table<T, Q> {
                 chain: 0,
                 ended_head: 0,
                 ended_tail: 0,
+                chains_made: 0,
                 data: init,
             },
         );
@@ -757,15 +764,20 @@ impl<T, Q: Stash> Table<T, Q> {
             return Err(Error::BadArgument);
         }
         let p = self.entry(parent).ok_or(Error::NoProcess)?;
-        if matches!(p.state, State::Exited(_)) {
+        // (a reservation given up that its parent has not heard of yet is still here, and is in no chain any more)
+        if matches!(p.state, State::Exited(_)) || p.news & news::GONE != 0 {
             return Err(Error::NoProcess);
         }
         let (mut pgid, mut sid, pscope) = (p.pgid, p.sid, p.scope);
         let (mut chain, parent_serial) = (p.chain, p.serial);
         let new_chain = fl & flags::CHAIN != 0;
-        // (a member of one cannot leave it: its maker would be told it has ended while what it made lives)
-        if new_chain && chain != 0 {
+        // (a member of one cannot leave it: its maker would be told it has ended while what it made lives. And only a process that
+        // runs starts one: it is the one that can hear of it)
+        if new_chain && (chain != 0 || p.state != State::Running) {
             return Err(Error::Permission);
+        }
+        if new_chain && p.chains_made >= MAX_CHAINS {
+            return Err(Error::Full);
         }
         let fork = fl & flags::FORK != 0;
         let keep = fl & flags::DEFAULTS == 0;
@@ -857,6 +869,9 @@ impl<T, Q: Stash> Table<T, Q> {
                     next: 0,
                 },
             );
+            if let Some(p) = self.entry_mut(parent) {
+                p.chains_made += 1;
+            }
         }
         if let Some(c) = self.chains.get_mut(&chain) {
             c.members += 1;
@@ -937,6 +952,7 @@ impl<T, Q: Stash> Table<T, Q> {
                 chain,
                 ended_head: 0,
                 ended_tail: 0,
+                chains_made: 0,
                 data,
             },
         );
@@ -1053,6 +1069,7 @@ impl<T, Q: Stash> Table<T, Q> {
             return;
         };
         if let Some(m) = self.entry_mut(maker) {
+            m.chains_made -= 1;
             m.ended_head = c.next;
             if c.next == 0 {
                 m.ended_tail = 0;
@@ -1077,10 +1094,13 @@ impl<T, Q: Stash> Table<T, Q> {
     /// `parent`'s reservation `pid` stands for a child that ended with `code` without ever being a process (a `vfork` child whose `exec`
     /// failed): an ended child, that the parent has not to be told of. `false` if it is no reservation of `parent`.
     pub fn end_reserved(&mut self, parent: Pid, pid: Pid, code: i32) -> bool {
-        let Some(e) = self
-            .entry_mut(pid)
-            .filter(|e| parent != 0 && e.ppid == parent && e.state == State::Reserved)
-        else {
+        let Some(e) = self.entry_mut(pid).filter(|e| {
+            // (nor one given up already, which its parent is yet to be told of)
+            parent != 0
+                && e.ppid == parent
+                && e.state == State::Reserved
+                && e.news & news::GONE == 0
+        }) else {
             return false;
         };
         let (scope, pgid) = (e.scope, e.pgid);
@@ -2713,7 +2733,11 @@ impl<T, Q: Stash> Table<T, Q> {
         match m {
             Message::Ask => self.unready(pid),
             Message::ChainEnded { .. } => self.pop_ended(pid),
-            Message::Gone { child } => self.end(child, None, released),
+            // (told: it leaves the list now, though its entry stays while what was reserved under it is moved)
+            Message::Gone { child } => {
+                self.drop_news(child);
+                self.end(child, None, released);
+            }
             Message::Signal(s) => {
                 if let Some(e) = self.entry_mut(pid) {
                     e.sent |= bit(s);
