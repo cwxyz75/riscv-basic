@@ -174,6 +174,8 @@ pub(crate) fn expect(bit: u64) {
 /// A batch of `sig`'s bit has arrived.
 pub(crate) fn arrived(bit: u64) {
     EXPECTING.fetch_and(!bit, Ordering::SeqCst);
+    // (it was heard that the last was taken: saying so again would take this one)
+    UNACKED.fetch_and(!bit, Ordering::SeqCst);
 }
 
 /// The server may hold more of a signal whose batch is taken: it is asked for, and has arrived when this returns, so that the
@@ -206,12 +208,12 @@ fn ask(always: bool) {
         if was != 0 || always {
             // (with what the server could not be told, or it sends nothing more of those)
             let taken = UNACKED.swap(0, Ordering::SeqCst);
-            if rt::pid::sync(conn, taken) {
-                take_in(conn);
-            } else {
+            if !rt::pid::sync(conn, taken) {
                 UNACKED.fetch_or(taken, Ordering::SeqCst);
                 EXPECTING.fetch_or(was, Ordering::SeqCst);
             }
+            // (refused or not: what is already written is taken in)
+            take_in(conn);
         }
         ASKING.store(0, Ordering::SeqCst);
     })

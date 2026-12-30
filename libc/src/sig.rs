@@ -803,13 +803,16 @@ pub fn sets() -> (u64, u64, u64) {
     (caught, ignored, blocked_by_all() & !caught)
 }
 
-/// `sig`'s bits go where nothing that can be taken is behind them.
-fn unpend(t: &mut Held<'_>, sig: c_int, mine: u64) {
-    if !t.state.rt.more(sig, 0) && !crate::ptimer::any_waiting(sig) {
+/// What was held back of `sig` for the thread `to` (0: the process) is not pending there, unless more that can be taken is
+/// behind it: a bit of another's, with or without a record, stays.
+fn unpend(t: &mut Held<'_>, sig: c_int, to: u64) {
+    if t.state.rt.more(sig, to) || crate::ptimer::any_waiting(sig) {
+        return;
+    }
+    if to == 0 {
         t.pending &= !bit(sig);
         PENDING.store(t.pending, Ordering::SeqCst);
-    }
-    if !t.state.rt.more(sig, mine) && !crate::ptimer::any_waiting(sig) {
+    } else {
         me().pending.fetch_and(!bit(sig), Ordering::SeqCst);
     }
 }
@@ -849,12 +852,11 @@ pub(crate) fn take_all_pending(pidd: u64) -> Result<u64, c_int> {
         // (held back: not pending here meanwhile, or a wait would be given a signal with nothing behind it)
         for (i, b) in batches.iter().enumerate() {
             if b.is_some() {
-                unpend(&mut t, i as c_int + 1, mine);
+                unpend(&mut t, i as c_int + 1, 0);
             }
         }
         (me().mask.load(Ordering::SeqCst), t.state.rt.locals(mine))
     };
-    let mut given = 0u64;
     let mut refused = None;
     for (i, taken) in batches.iter().enumerate() {
         let Some(taken) = *taken else { continue };
@@ -862,9 +864,7 @@ pub(crate) fn take_all_pending(pidd: u64) -> Result<u64, c_int> {
         let gone = refused.is_none() && rt::pid::give_back(pidd, sig as u32, taken);
         let mut t = TABLE.lock();
         t.state.rt.given(sig, gone);
-        if gone {
-            given |= bit(sig);
-        } else {
+        if !gone {
             refused = Some(12);
             still_ours(&mut t, sig, 0);
         }
@@ -880,7 +880,14 @@ pub(crate) fn take_all_pending(pidd: u64) -> Result<u64, c_int> {
             break;
         }
         // (held back while it is queued: nobody else takes it, and what goes is that one)
-        let next = TABLE.lock().state.rt.hold_local(mine);
+        let next = {
+            let mut t = TABLE.lock();
+            let next = t.state.rt.hold_local(mine);
+            if let Some((sig, to, _)) = next {
+                unpend(&mut t, sig, to);
+            }
+            next
+        };
         let Some((sig, to, record)) = next else { break };
         let queued = rt::pid::queue(
             pidd,
@@ -891,34 +898,16 @@ pub(crate) fn take_all_pending(pidd: u64) -> Result<u64, c_int> {
         );
         let mut t = TABLE.lock();
         t.state.rt.done_local(sig, queued.is_ok());
-        match queued {
-            Ok(_) => {
-                unpend(&mut t, sig, mine);
-                given |= bit(sig);
-            }
-            Err(e) => {
-                refused = Some(crate::spawn::queue_errno(e));
-                still_ours(&mut t, sig, to);
-            }
+        if let Err(e) = queued {
+            refused = Some(crate::spawn::queue_errno(e));
+            still_ours(&mut t, sig, to);
         }
     }
     if let Some(e) = refused {
         return Err(e);
     }
     let mut t = TABLE.lock();
-    let mut bits = t.pending | me().pending.swap(0, Ordering::SeqCst);
-    // (what the server now holds is not said again as a bit: that would be one more)
-    let mut left = given;
-    while left != 0 {
-        let sig = left.trailing_zeros() as c_int + 1;
-        left &= left - 1;
-        if !t.state.rt.more(sig, 0)
-            && !t.state.rt.more(sig, mine)
-            && !crate::ptimer::any_waiting(sig)
-        {
-            bits &= !bit(sig);
-        }
-    }
+    let bits = t.pending | me().pending.swap(0, Ordering::SeqCst);
     t.pending = 0;
     Ok(bits)
 }
