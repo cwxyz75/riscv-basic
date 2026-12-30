@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 int stdiocost_test(const char *what);
@@ -91,7 +92,14 @@ static int catch_up(FILE *f, const struct drain *d, long puts) {
     sigemptyset(&usr1);
     sigaddset(&usr1, SIGUSR1);
     if (pthread_sigmask(SIG_BLOCK, &usr1, &old) != 0 || fflush(f) != 0) return 0;
-    while (d->a + d->b + d->other < puts + hits) sched_yield();
+    /* (bounded: a stream that lost a byte never gets there) */
+    struct timespec from, now;
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    while (d->a + d->b + d->other < puts + hits) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec - from.tv_sec > 10) return 0;
+        sched_yield();
+    }
     return pthread_sigmask(SIG_SETMASK, &old, 0) == 0;
 }
 
