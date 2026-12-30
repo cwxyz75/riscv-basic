@@ -743,6 +743,8 @@ def sec_basics(s):
     s.prompt()
     step(b"busybox echo after\n", [b"$ busybox echo after", b"after"], "a program after an interrupted read runs")
     # the key typed with the command: it is pending when the read starts
+    s.prompt()
+    s.wait_for_prompt = False
     s.p.stdin.write(b"lines\n\x03")
     s.p.stdin.flush()
     s.wait_for_prompt = False
