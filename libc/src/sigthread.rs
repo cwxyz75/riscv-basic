@@ -1547,7 +1547,8 @@ pub(crate) fn fork_child_close() {
 
 /// Test hook (T417): the next `fork` child finds every allocation of the kernel's for it refused when it makes what it needs for signals (a
 /// `fault-alloc` kernel; nothing on any other). With 2 it also takes its first thread's handle as refused, which no refusal of memory makes of
-/// a table with a free slot.
+/// a table with a free slot. With 4 the child is stopped (`process_suspend`, as every stop is) before it starts;
+/// with 8 it ends there, and its parent looks only when the news of that has been heard.
 static CHILD_REFUSED: AtomicU32 = AtomicU32::new(0);
 
 #[no_mangle]
@@ -1558,11 +1559,27 @@ pub extern "C" fn __os_test_refuse_fork_child(on: c_int) {
 /// Test hook (T417), in the parent of a `fork` that failed with the child refused: hold it here until the child has ended, if it will
 /// while the parent does nothing for it, and until the news of that has had time to arrive (it must not: the child waits to be killed).
 pub(crate) fn hold_for_a_refused_child(child: u64) {
-    if CHILD_REFUSED.load(Ordering::SeqCst) == 0 {
+    if CHILD_REFUSED.load(Ordering::SeqCst) & 3 == 0 {
         return;
     }
     if sys::object_wait(child, sg::TERMINATED, sys::clock_get() + 500).status == 0 {
         crate::thread::sleep(1);
+    }
+}
+
+/// Test hook (T417), in the parent of a `fork`, before it waits to hear of the child.
+pub(crate) fn hold_for_a_dead_child(child: u64) {
+    if CHILD_REFUSED.load(Ordering::SeqCst) & 8 != 0
+        && sys::object_wait(child, sg::TERMINATED, sys::clock_get() + 5000).status == 0
+    {
+        crate::thread::sleep(1);
+    }
+}
+
+/// Test hook (T417), in the parent before the child starts: a child that is stopped runs nothing until it is continued.
+pub(crate) fn stop_an_unstarted_child(child: u64) {
+    if CHILD_REFUSED.load(Ordering::SeqCst) & 4 != 0 {
+        sys::process_suspend(child);
     }
 }
 
@@ -1600,7 +1617,11 @@ pub(crate) fn fork_child(caught_fault: bool, caught_any: bool) -> bool {
     }
     let live = me.frames.load(Ordering::Relaxed) != 0;
     // (the test's refusals start here, at the first handle the child makes for signals)
-    let refused = CHILD_REFUSED.load(Ordering::SeqCst);
+    let mode = CHILD_REFUSED.load(Ordering::SeqCst);
+    if mode & 8 != 0 {
+        sys::exit(7);
+    }
+    let refused = mode & 3;
     if refused != 0 {
         sys::debug_stat2(447, 1);
         sys::debug_stat2(208, 1);

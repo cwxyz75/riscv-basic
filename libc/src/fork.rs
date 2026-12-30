@@ -396,13 +396,16 @@ unsafe fn fork_inner(
 }
 
 /// What the child of a `fork` that needs a signal thread says of it (T417): signals raised on a channel, and the port on which the parent hears
-/// them or the child's end. Made before the child's handles are cloned and its memory copied, so that the child has all three; each closes
-/// the other's end, so that each hears if the other is gone.
+/// them, the child's end or its stop. Made before the child's handles are cloned and its memory copied, so that the child has the channel's
+/// ends and the port; each closes the other's end, so that each hears if the other is gone.
 struct Report {
     /// The parent's end, and the child's.
     ours: u64,
     theirs: u64,
     port: u64,
+    /// A handle of its own to the child's process: the table of children closes the other when it hears of the child's end, and a binding
+    /// ends with the handle it was made through. (A handle to the target itself is not cloned into it.)
+    child: u64,
 }
 
 /// The child's copies of the three handles: how it answers.
@@ -419,6 +422,7 @@ impl Report {
             ours: 0,
             theirs: 0,
             port: 0,
+            child: 0,
         };
         let ch = sys::channel_create();
         if ch.status != 0 {
@@ -430,11 +434,20 @@ impl Report {
             return Err(12);
         }
         r.port = port.a1 as u64;
+        let dup = sys::handle_duplicate(child, rt::abi::rights::Rights::SAME.0);
+        if dup.status != 0 {
+            return Err(12);
+        }
+        r.child = dup.a1 as u64;
         let bound = |object: u64, mask: u32, key: u64| {
             sys::port_bind_flags(r.port, object, mask, key, 0).status == 0
         };
         if !bound(r.ours, CHILD_READY | CHILD_FAILED, 1)
-            || !bound(child, rt::abi::signals::TERMINATED, 2)
+            || !bound(
+                r.child,
+                rt::abi::signals::TERMINATED | rt::abi::signals::STOPPED,
+                2,
+            )
         {
             return Err(12);
         }
@@ -444,22 +457,39 @@ impl Report {
         Ok(r)
     }
 
-    /// Wait for the child's answer or its end, one of which is certain; false if it said it has no signal thread. (A child that something
-    /// else ended first was made: the parent hears of its end as of any. A wait is never refused for memory.)
-    fn ready(&mut self) -> bool {
+    /// Wait for the child's answer, its end or its stop: false if it said it has no signal thread. A child that something else ended first
+    /// was made, and so was one that is stopped before it answers (as `fork` answers for a child stopped at once): should it find no room
+    /// for its thread when it is continued, it ends itself, killed. So `fork` waits for nothing that may never come. (A wait is never
+    /// refused for memory.)
+    fn ready(&mut self, child: u64) -> bool {
         sys::handle_close(core::mem::take(&mut self.theirs));
+        crate::sigthread::hold_for_a_dead_child(child);
         loop {
             let mut packets = [rt::PortPacket::default(); 2];
             let r = sys::port_wait_many(self.port, &mut packets, u64::MAX);
             match r.status() {
-                Some(rt::abi::status::Status::Ok) => break,
+                Some(rt::abi::status::Status::Ok) => {}
                 // (a signal of the parent's own, which it takes when the call is done)
-                Some(rt::abi::status::Status::Interrupted) => {}
+                Some(rt::abi::status::Status::Interrupted) => continue,
                 _ => return false,
             }
+            // (the child's state first and its answer second: an answer written before it stopped or ended is seen)
+            let state = sys::object_signals(self.child);
+            let said = sys::object_signals(self.ours);
+            if said.status != 0 {
+                return true;
+            }
+            if said.a1 as u32 & CHILD_FAILED != 0 {
+                return false;
+            }
+            let over = rt::abi::signals::TERMINATED | rt::abi::signals::STOPPED;
+            if said.a1 as u32 & CHILD_READY != 0
+                || (state.status == 0 && state.a1 as u32 & over != 0)
+            {
+                return true;
+            }
+            // (stopped and continued again before it was looked at)
         }
-        let said = sys::object_signals(self.ours);
-        said.status != 0 || said.a1 as u32 & CHILD_FAILED == 0
     }
 }
 
@@ -468,7 +498,7 @@ impl Drop for Report {
         REPORT_OURS.store(0, Ordering::SeqCst);
         REPORT_THEIRS.store(0, Ordering::SeqCst);
         REPORT_PORT.store(0, Ordering::SeqCst);
-        for h in [self.ours, self.theirs, self.port] {
+        for h in [self.ours, self.theirs, self.port, self.child] {
             if h != 0 {
                 sys::handle_close(h);
             }
@@ -476,8 +506,9 @@ impl Drop for Report {
     }
 }
 
-/// In the child: tell a parent that waits whether the signal thread is there, and if it is not, stay here until the parent ends this process
-/// (a child that ended by itself could be told of as one that ran) or is itself gone.
+/// In the child: tell a parent that waits whether the signal thread is there. If it is not, stay here until the parent ends this process (a
+/// child that ended by itself could be told of as one that ran), or until the parent has gone on or gone: it counted this child as made if
+/// it found it stopped, and this one then ends killed, which is nobody's answer of the program's.
 fn report(ready: bool) {
     let (ours, theirs, port) = (
         REPORT_OURS.swap(0, Ordering::SeqCst),
@@ -496,7 +527,7 @@ fn report(ready: bool) {
         while sys::object_wait(theirs, rt::abi::signals::PEER_CLOSED, u64::MAX).status()
             == Some(rt::abi::status::Status::Interrupted)
         {}
-        sys::exit(1);
+        sys::exit(crate::sig::SIGNALED_BASE - crate::sig::SIGKILL);
     }
     sys::handle_close(theirs);
 }
@@ -596,6 +627,7 @@ unsafe fn build(
         }
     }
     let sp = ((ctx as usize).wrapping_sub(4096) & !15) as u64;
+    crate::sigthread::stop_an_unstarted_child(child);
     let r = sys::process_start_features(
         child,
         os_fork_child_entry as *const () as usize as u64,
@@ -614,7 +646,7 @@ unsafe fn build(
     crate::fd::fork_release();
     // (no lock of the library's is held while waiting)
     notifier.take();
-    if report.as_mut().is_some_and(|r| !r.ready()) {
+    if report.as_mut().is_some_and(|r| !r.ready(child)) {
         return Err(12);
     }
     Ok(pid)
