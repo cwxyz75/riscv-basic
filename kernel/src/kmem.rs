@@ -40,6 +40,32 @@ impl PhysMem for DirectMap {
         // SAFETY: as for `read_u64`.
         unsafe { write_volatile((crate::kmem::direct_base() + pa) as *mut u64, value) }
     }
+
+    // (not the trait's own, which assemble a word of the caller's slice from its bytes: `crate::copy`)
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `read_u64`
+    fn read_bytes(&self, pa: u64, out: &mut [u8]) {
+        // SAFETY: the callers pass bytes of frames that `init` direct-maps read-write, as for `read_u64`; `out` is kernel memory, which
+        // overlaps no frame of theirs.
+        unsafe {
+            crate::copy::copy_bytes(
+                (crate::kmem::direct_base() + pa) as *const u8,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        }
+    }
+
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `read_u64`
+    fn write_bytes(&mut self, pa: u64, data: &[u8]) {
+        // SAFETY: as for `read_bytes`.
+        unsafe {
+            crate::copy::copy_bytes(
+                data.as_ptr(),
+                (crate::kmem::direct_base() + pa) as *mut u8,
+                data.len(),
+            )
+        }
+    }
 }
 
 /// Physical memory through the direct map for a walk that takes no lock (T82, the trap path's `stale_entry`): a read outside the usable RAM the direct map

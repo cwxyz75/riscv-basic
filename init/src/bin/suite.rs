@@ -80303,6 +80303,28 @@ fn counted(name: &str, n: u64, mut f: impl FnMut() -> Result<(), Detail>) -> Res
     Ok(count_line(name, instret() - t0, n))
 }
 
+/// 64 KiB written into a VMO and read back: what the kernel's copies of a program's bytes cost (a program's start copies its image so).
+fn count_vmo_copy(n: u64) -> Result<u64, Detail> {
+    const BYTES: usize = 64 * 1024;
+    let h = ok(sys::vmo_create(16), "vmo_create")?.a1 as u64;
+    let mut buf = vec![7u8; BYTES];
+    let per = counted("vmo_write_read_64k", n, || {
+        ensure_eq!(
+            sys::vmo_write(h, 0, buf.as_ptr(), BYTES).status,
+            0,
+            "vmo_write"
+        );
+        ensure_eq!(
+            sys::vmo_read(h, 0, buf.as_mut_ptr(), BYTES).status,
+            0,
+            "vmo_read"
+        );
+        Ok(())
+    })?;
+    sys::handle_close(h);
+    Ok(per)
+}
+
 fn count_channel_call(n: u64) -> Result<u64, Detail> {
     let (mine, theirs) = channel()?;
     let server = new_thread(bench_call_server, theirs as usize)?;
@@ -80399,6 +80421,7 @@ fn instruction_counts_report() -> Outcome {
     })?;
     count_channel_call(n)?;
     count_c_stdio()?;
+    count_vmo_copy(n)?;
     Ok(())
 }
 
