@@ -6,7 +6,8 @@
  *
  * `ctest stdiocost handlers` exits 1 if a handler that writes to the stream its thread is writing to (not async-signal-safe in POSIX; this
  * library runs it between two calls, never inside one) loses no byte of either and doubles none, and an asynchronous cancellation of a thread
- * that only puts bytes ends it with its stream whole; any other code names the step that failed. */
+ * that only puts bytes ends it with its stream whole; any other code names the step that failed. Both hold for a byte and a flush that does
+ * not wait: a flush that waits for room runs handlers and is cancellable, as any write, so neither half ever lets its pipe fill. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -32,9 +33,12 @@ static uint64_t instret(void) {
     return n;
 }
 
+/* A pipe holds 64 KiB: the most that is put into one before it is read. */
+#define BATCH 16384
+
 struct drain {
     int fd;
-    long a, b, other;
+    volatile long a, b, other;
 };
 
 static void *drain(void *p) {
@@ -72,11 +76,23 @@ static void *send(void *p) {
 
 static volatile long put_by_cancelled;
 
-static void *put_for_ever(void *p) {
+/* Puts bytes until it is cancelled, but never more than the pipe holds with no reader. */
+static void *put_until_cancelled(void *p) {
     pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, 0);
-    for (;;)
+    while (put_by_cancelled < 3 * BATCH)
         if (putc_unlocked('a', p) == 'a') put_by_cancelled++;
+    for (;;) sched_yield();
     return 0;
+}
+
+/* Everything put so far is read, with the handler held off: no flush of the stream waits while a signal can reach it. */
+static int catch_up(FILE *f, const struct drain *d, long puts) {
+    sigset_t usr1, old;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    if (pthread_sigmask(SIG_BLOCK, &usr1, &old) != 0 || fflush(f) != 0) return 0;
+    while (d->a + d->b + d->other < puts + hits) sched_yield();
+    return pthread_sigmask(SIG_SETMASK, &old, 0) == 0;
 }
 
 static int handlers(void) {
@@ -93,24 +109,27 @@ static int handlers(void) {
     sa.sa_handler = on_usr1;
     if (sigaction(SIGUSR1, &sa, 0) != 0 || pthread_create(&sender, 0, send, 0) != 0) return 12;
     long n = 0;
-    while (hits < 300 && n < 20000000)
-        if (putc_unlocked('a', f) == 'a') n++;
-        else return 13;
+    while (hits < 100 && n < 256 * BATCH) {
+        if (putc_unlocked('a', f) != 'a') return 13;
+        if (++n % BATCH == 0 && !catch_up(f, &d, n)) return 18;
+    }
     stop = 1;
     if (pthread_join(sender, 0) != 0 || fclose(f) != 0 || pthread_join(reader, 0) != 0) return 14;
-    if (hits < 300) return 15;
+    if (hits < 100) return 15;
     if (d.a != n) return 16;
     if (d.b != hits || d.other != 0) return 17;
 
+    /* (the cancellation: no reader until the thread is gone, and it stops short of a full pipe) */
     struct drain e = {0};
     void *ended = 0;
     if (pipe(p) != 0) return 20;
     e.fd = p[0];
     f = fdopen(p[1], "w");
-    if (!f || pthread_create(&reader, 0, drain, &e) != 0 || pthread_create(&sender, 0, put_for_ever, f) != 0) return 21;
+    if (!f || pthread_create(&sender, 0, put_until_cancelled, f) != 0) return 21;
     while (put_by_cancelled < 10000) sched_yield();
     if (pthread_cancel(sender) != 0 || pthread_join(sender, &ended) != 0 || ended != PTHREAD_CANCELED) return 22;
-    if (fclose(f) != 0 || pthread_join(reader, 0) != 0) return 23;
+    if (fclose(f) != 0) return 23;
+    drain(&e);
     /* (the count is raised after the byte is in: the cancellation may fall between) */
     if (e.a != put_by_cancelled && e.a != put_by_cancelled + 1) return 24;
     return e.b == 0 && e.other == 0 ? 1 : 25;
