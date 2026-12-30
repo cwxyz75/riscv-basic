@@ -16,7 +16,6 @@ use rt::abi::signals as sg;
 use rt::sys;
 use rt::tls::SignalState;
 use waitcore::choose::Choose;
-use waitcore::sigpoke;
 
 use crate::sig::{Held, SIG_DFL, SIG_IGN};
 
@@ -171,16 +170,10 @@ pub(crate) fn unregister(t: &SignalState, tid: u64) {
         threads.reading.remove(&(at, set));
         threads.readers.remove(&(set, at));
     }
-    // A stop asked for and not yet resolved (no other can be asked: the lock is held): taken back first, while the watchdog still
-    // resolves it, so that a thread that parks on the way here is resumed by one of the two; then the word and the binding.
-    // (the handle stays in the block until then: the watchdog reads it there)
+    // A stop asked for and not yet resolved (no other can be asked: the lock is held) is taken back.
+    // (the handle stays in the block until then)
     let handle = t.handle.load(Ordering::SeqCst);
-    if t.stop.load(Ordering::SeqCst) == sigpoke::PENDING {
-        sys::thread_resume_flags(handle, rt::abi::suspend_flags::AT_USER);
-        if sigpoke::release_stop(&t.stop) {
-            crate::sigthread::unbind_stop(t);
-        }
-    }
+    crate::sigthread::take_back_stop(t);
     crate::sigthread::drop_area(&mut h, t);
     t.handle.store(0, Ordering::SeqCst);
     if handle != 0 {
@@ -203,7 +196,6 @@ pub(crate) fn fork_child(h: &mut Held<'_>) {
         sys::handle_close(old);
     }
     me.listed.store(0, Ordering::SeqCst);
-    me.stop.store(sigpoke::IDLE, Ordering::SeqCst);
 }
 
 /// Tell the thread `t` to look: the word, then the interrupt. With `run` (a handler or an asynchronous cancellation is to run wherever it is) it is

@@ -858,6 +858,8 @@ pub(crate) fn take_back_child(serial: u64) -> u64 {
         .get_mut(&serial)
         .map_or(0, |c| core::mem::take(&mut c.h));
     g.remove(serial);
+    // (a thread may wait for a child while the `fork` waits to hear of this one)
+    g.wake();
     h
 }
 

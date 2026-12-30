@@ -149,7 +149,7 @@ fn a_mask_change_loses_nothing() {
 fn a_stop_against_the_depth_delivers_once() {
     model(|| {
         let depth = Arc::new(AtomicU32::new(1));
-        let stop = Arc::new(AtomicU32::new(sigpoke::IDLE));
+        let stop = Arc::new(AtomicU64::new(0));
         let t = Target::new();
         // (the target is stopped while the resolver reads it: the lock is the CPU it does not have)
         let cpu = Arc::new(Mutex::new(()));
@@ -183,7 +183,7 @@ fn a_stop_against_the_depth_delivers_once() {
 #[test]
 fn a_send_that_finds_the_stop_pending_is_seen() {
     model(|| {
-        let stop = Arc::new(AtomicU32::new(sigpoke::IDLE));
+        let stop = Arc::new(AtomicU64::new(0));
         let t = Target::new();
         // (a thread is stopped once: its resolvers follow one another)
         let cpu = Arc::new(Mutex::new(()));
@@ -236,4 +236,58 @@ fn an_exit_leaves_the_signal_pending() {
         sender.join().unwrap();
         assert_eq!(taken ^ process.load(Ordering::SeqCst), A);
     });
+}
+
+/// A record whose stop word a resolver that holds nothing reads: its first thread is stopped, ends, and the record serves a second whose
+/// stop is asked for and not yet made. A late report of the first must not take the second's stop. `generations`: whether the resolver
+/// takes only the word it looked at.
+fn a_late_report(generations: bool) {
+    let stop = Arc::new(AtomicU64::new(0));
+    // (which of the two threads is stopped)
+    let first = Arc::new(AtomicU32::new(0));
+    let resolver = {
+        let (stop, first) = (stop.clone(), first.clone());
+        thread::spawn(move || {
+            let Some(word) = sigpoke::armed_stop(&stop, 0, 16) else {
+                return;
+            };
+            if first.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            let taken = if generations {
+                sigpoke::take_stop(&stop, word).then_some(word)
+            } else {
+                let now = stop.load(Ordering::SeqCst);
+                sigpoke::release_stop(&stop).then_some(now)
+            };
+            if let Some(taken) = taken {
+                assert_eq!(
+                    sigpoke::generation(taken),
+                    sigpoke::generation(word),
+                    "the stop of a thread not seen to be stopped was taken"
+                );
+            }
+        })
+    };
+    assert!(sigpoke::claim_stop(&stop));
+    first.store(1, Ordering::SeqCst);
+    sigpoke::arm_stop(&stop);
+    // (the thread's end takes the stop back, and the record is another's)
+    sigpoke::release_stop(&stop);
+    first.store(0, Ordering::SeqCst);
+    sigpoke::retire_stop(&stop);
+    assert!(sigpoke::claim_stop(&stop));
+    sigpoke::arm_stop(&stop);
+    resolver.join().unwrap();
+}
+
+#[test]
+fn a_late_report_takes_no_other_threads_stop() {
+    model(|| a_late_report(true));
+}
+
+#[test]
+#[ignore = "a negative control (os-models)"]
+fn neg_a_release_without_the_generation_takes_another_threads_stop() {
+    model(|| a_late_report(false));
 }

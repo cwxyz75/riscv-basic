@@ -934,7 +934,7 @@ pub(crate) fn inherit(blocked: u64, ignored: u64) {
 
 /// In a `fork` child: nothing is pending, no `alarm` runs (POSIX), and only the calling thread is counted. The handler table and the mask are
 /// the parent's, as they must be.
-pub fn fork_child() {
+pub fn fork_child() -> bool {
     TELL.store(false, Ordering::Relaxed);
     for n in &UNBLOCKED {
         n.store(0, Ordering::SeqCst);
@@ -959,8 +959,15 @@ pub fn fork_child() {
         (t.catches_a_fault(), caught(&t) != 0)
     };
     *VFORK_SAVED.lock() = None;
-    crate::sigthread::fork_child(caught_fault, caught_any);
+    let ready = crate::sigthread::fork_child(caught_fault, caught_any);
     crate::ptimer::fork_child_limits();
+    ready
+}
+
+/// Whether the child of a `fork` made now needs its signal thread before it runs on: a handler is caught, or one is running. Under the
+/// table's lock.
+pub(crate) fn fork_needs_thread(t: &Held<'_>) -> bool {
+    me().frames.load(Ordering::Relaxed) != 0 || t.catches_a_fault() || caught(t) != 0
 }
 
 pub fn own_pid() -> u32 {
