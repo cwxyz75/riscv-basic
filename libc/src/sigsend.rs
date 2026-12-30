@@ -35,6 +35,11 @@ pub(crate) struct Threads {
 }
 
 impl Threads {
+    /// The threads of `tids`, as the addresses of their states.
+    pub(crate) fn states(&self) -> impl Iterator<Item = usize> + '_ {
+        self.tids.values().copied()
+    }
+
     pub(crate) const fn new() -> Threads {
         Threads {
             choose: Choose::new(),
@@ -117,6 +122,7 @@ pub(crate) fn first_thread() {
     let mut h = crate::sig::table();
     let _ = h.threads().tids.try_insert(tid, name(me));
     me.handle.store(r.a1 as u64, Ordering::SeqCst);
+    crate::sigthread::prepare(&mut h, me);
 }
 
 /// A thread `pthread_create` made, before it first runs: its state, `handle` (which is this module's from now) and id. `ENOMEM`: there is no room
@@ -130,6 +136,8 @@ pub(crate) fn register(t: &SignalState, handle: u64, tid: u64) -> Result<(), c_i
         return Err(ENOMEM);
     }
     t.handle.store(handle, Ordering::SeqCst);
+    // (what a delivery to it needs is made now, so that none needs memory: WN8)
+    crate::sigthread::prepare(&mut h, t);
     list(&mut h, t);
     drop(h);
     if crate::sig::recount(t) {
@@ -172,6 +180,7 @@ pub(crate) fn unregister(t: &SignalState, tid: u64) {
             crate::sigthread::unbind_stop(t);
         }
     }
+    crate::sigthread::drop_area(&mut h, t);
     t.handle.store(0, Ordering::SeqCst);
     if handle != 0 {
         sys::handle_close(handle);

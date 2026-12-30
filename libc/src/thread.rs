@@ -134,7 +134,6 @@ unsafe fn exit_thread(t: *mut Tcb, ret: *mut c_void) -> ! {
     let _entry = crate::sig::enter();
     crate::spawn::abandon_waits();
     crate::sigsend::unregister(&(*t).signal, crate::thread::my_tid());
-    crate::sigthread::thread_ends();
     crate::poll::retire_thread();
     // The thread leaves the list and gives back its slots of added modules (DL5), its cached blocks go back (LSC1), and `tp` lets go of the block before
     // anyone else may free it (a detacher or a joiner, once EXITED is set).

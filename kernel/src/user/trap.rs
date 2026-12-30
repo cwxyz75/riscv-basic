@@ -55,6 +55,10 @@ fn apply_pending_regs(frame: &mut crate::trap::TrapFrame) {
     }
     if let Some(g) = p.general {
         frame.set_general(&g);
+        // (the box goes back for the next write, WN8)
+        if let Some(part) = thread::own_part() {
+            part.lock().regs_spare = Some(g);
+        }
     }
     crate::fp::apply_written(thread::current(), frame, p.fp, p.vec);
 }

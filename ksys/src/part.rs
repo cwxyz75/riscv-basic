@@ -11,6 +11,7 @@
 //! an atomic of its own: stored, then the thread is woken by id; the sleeper prepared its park before it looked, PK1). They replace the three global
 //! counts and their mirrors.
 
+use abi::status::Status;
 use core::ops::{Deref, DerefMut};
 use kcore::fbox::FBox;
 use kcore::sched::Tid;
@@ -19,10 +20,10 @@ use klock::aslock::HookMachine;
 use klock::{Class, Guard, Spin};
 
 /// What `thread_write_state` leaves for a parked thread to apply to its own frame when it wakes.
-#[derive(Default, Clone, Copy)]
+#[derive(Default)]
 pub struct PendingRegs {
-    /// A new GENERAL image.
-    pub general: Option<[u64; 32]>,
+    /// A new GENERAL image, in the box of the thread's starting image (`UThread::regs_spare`).
+    pub general: Option<FBox<[u64; 32]>>,
     /// FP state was written: the frame's FS says Initial so the return loads it.
     pub fp: bool,
     /// Vector state was written.
@@ -40,7 +41,10 @@ pub struct UThread {
     /// `thread_write_state` act on it, and the thread starts from it. Made by the spawner.
     pub initial_regs: Option<FBox<[u64; 32]>>,
     /// Register writes for a thread parked at the return to user mode, applied by the thread itself to its own frame when it wakes (EX1).
-    pending_regs: Option<FBox<PendingRegs>>,
+    /// (WN8: nothing is allocated for it, so `thread_write_state` is never refused for memory.)
+    pending_regs: Option<PendingRegs>,
+    /// The box of the starting image once the thread has started from it, kept for a pending GENERAL write (WN8).
+    pub regs_spare: Option<FBox<[u64; 32]>>,
     /// The exception serial the thread waits for, if it is stopped for one (EX2).
     pub exc_pending: Option<u64>,
     /// Asleep in the park at the return to user mode, so that a suspend that finds it there knows it is not blocked in a call.
@@ -101,7 +105,7 @@ impl UThread {
     }
     /// The register writes left for the thread (read only: changes go through [`Locked`], which keeps `regs_owed`).
     pub fn pending_regs(&self) -> Option<&PendingRegs> {
-        self.pending_regs.as_deref()
+        self.pending_regs.as_ref()
     }
 }
 
@@ -293,21 +297,29 @@ impl Locked<'_> {
     pub fn take_pending_regs(&mut self) -> Option<PendingRegs> {
         let p = self.g.pending_regs.take()?;
         self.part.regs_owed.store(false, Ordering::Release);
-        Some(p.into_inner())
+        Some(p)
     }
 
-    /// The pending register writes, made if there are none (an allocation: NO_MEMORY when it fails).
-    pub fn pending_regs_entry(&mut self) -> Result<&mut PendingRegs, abi::status::Status> {
-        if self.g.pending_regs.is_none() {
-            let b =
-                FBox::try_new(PendingRegs::default()).map_err(|_| abi::status::Status::NoMemory)?;
-            self.g.pending_regs = Some(b);
-            self.part.regs_owed.store(true, Ordering::Release);
-        }
-        self.g
+    /// The pending register writes, empty ones if there are none (nothing is allocated).
+    pub fn pending_regs_entry(&mut self) -> &mut PendingRegs {
+        self.part.regs_owed.store(true, Ordering::Release);
+        self.g.pending_regs.get_or_insert_with(PendingRegs::default)
+    }
+
+    /// The pending GENERAL image, to be written whole: in the box it has, else the thread's spare (`regs_spare`). A box is allocated only for a
+    /// thread that was made with no starting image (the boot loader's): NO_MEMORY then, without memory.
+    pub fn pending_general(&mut self) -> Result<&mut [u64; 32], Status> {
+        let image = match self
+            .g
             .pending_regs
-            .as_deref_mut()
-            .ok_or(abi::status::Status::BadState)
+            .as_mut()
+            .and_then(|p| p.general.take())
+            .or_else(|| self.g.regs_spare.take())
+        {
+            Some(image) => image,
+            None => FBox::try_new([0; 32]).map_err(|_| Status::NoMemory)?,
+        };
+        Ok(self.pending_regs_entry().general.insert(image))
     }
 }
 

@@ -17,10 +17,13 @@ pub enum Entry {
 
 /// The entry of call `n` with argument registers `a`. A call not listed makes something. (The futex calls take no section and are not asked about.)
 /// `socket_readv`'s flags are in the caller's memory, not in `a`: it is `Nothing`, and one that asks for RIGHTS may still be refused by its body
-/// for the handle it makes.
+/// for the handle it makes. `channel_call_resume` waits (it sends nothing): a reply with handles needs a section of its own, and refused one the call
+/// stays kept and the answer is NO_MEMORY with its id (WN6).
 pub fn entry(n: usize, _a: &[u64; 6]) -> Entry {
     match n {
-        nr::OBJECT_WAIT | nr::OBJECT_WAIT_BYTES | nr::PORT_WAIT_MANY => Entry::Waits,
+        nr::OBJECT_WAIT | nr::OBJECT_WAIT_BYTES | nr::PORT_WAIT_MANY | nr::CHANNEL_CALL_RESUME => {
+            Entry::Waits
+        }
         nr::HANDLE_CLOSE
         | nr::OBJECT_SIGNALS
         | nr::OBJECT_SIGNAL
@@ -30,6 +33,9 @@ pub fn entry(n: usize, _a: &[u64; 6]) -> Entry {
         | nr::SOCKET_READV
         | nr::SOCKET_SHUTDOWN
         | nr::PORT_UNBIND
+        | nr::PORT_REARM
+        | nr::THREAD_READ_STATE
+        | nr::THREAD_WRITE_STATE
         | nr::THREAD_SUSPEND
         | nr::THREAD_RESUME
         | nr::THREAD_INTERRUPT

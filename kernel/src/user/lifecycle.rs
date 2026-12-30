@@ -117,6 +117,16 @@ fn entry_frame_of(ts: &ksys::ThreadStart) -> *const crate::trap::TrapFrame {
     // again only by this hart's own `enter_user_frame` (T242), so this is the one reference to it while it lives. (Written in place, not built on the
     // stack and copied: KT13.)
     let slot = unsafe { &mut *ENTRY_FRAMES.get(hart).0.get() };
+    load_image(ts, slot);
+    crate::fp::mark_present(thread::current(), slot);
+    crate::fp::return_to_user(slot);
+    slot as *const crate::trap::TrapFrame
+}
+
+/// `slot` loaded with the image the thread starts from; the image's box is kept for a pending GENERAL write, so that none allocates one (WN8).
+/// A frame of its own (KT13).
+#[inline(never)]
+fn load_image(ts: &ksys::ThreadStart, slot: &mut crate::trap::TrapFrame) {
     // (the thread's own part, its own lock: no object lock, TTB3)
     let written = thread::own_part().and_then(|p| p.lock().initial_regs.take());
     let made;
@@ -128,9 +138,15 @@ fn entry_frame_of(ts: &ksys::ThreadStart) -> *const crate::trap::TrapFrame {
         }
     };
     *slot = crate::trap::TrapFrame::from_general(image);
-    crate::fp::mark_present(thread::current(), slot);
-    crate::fp::return_to_user(slot);
-    slot as *const crate::trap::TrapFrame
+    keep_image(written);
+}
+
+/// The starting image's box kept by the calling thread (`UThread::regs_spare`). A frame of its own (KT13).
+#[inline(never)]
+fn keep_image(image: Option<kcore::fbox::FBox<[u64; 32]>>) {
+    if let (Some(image), Some(part)) = (image, thread::own_part()) {
+        part.lock().regs_spare = Some(image);
+    }
 }
 
 /// The registers a thread starts from when no image was written for it: its entry, stack, arguments and thread pointer.
