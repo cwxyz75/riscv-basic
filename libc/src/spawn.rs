@@ -540,7 +540,9 @@ fn listed_child(g: &mut Children, r: proto::pid::child::Record) {
         let word = s.load(Ordering::SeqCst);
         word != 0 && word as u32 & (proto::pid::PID_LIMIT - 1) == r.pid
     };
-    if UNREAPED.iter().any(waited) || g.with(pid).any(|s| g.all.get(&s).is_some_and(|c| !c.local)) {
+    // (those let go and not yet freed among them)
+    let mut had = g.by_pid.range((pid, 0)..=(pid, u64::MAX));
+    if had.any(|&(_, s)| g.all.get(&s).is_some_and(|c| !c.local)) || UNREAPED.iter().any(waited) {
         return;
     }
     let done = (r.state == child::ENDED).then_some(r.code);
@@ -2119,6 +2121,10 @@ fn wait_for(ask: Ask) -> Result<Option<(c_int, c_int)>, c_int> {
         let mut marked = None;
         let found = {
             let mut g = CHILDREN.lock();
+            // (no child is taken while the list is incomplete: a walk that is asked again would bring back one that was)
+            if children_owed() {
+                return Look::Wait;
+            }
             g.purge();
             let found = g.look(ask, true);
             if let Look::Found(pid, status) = found {

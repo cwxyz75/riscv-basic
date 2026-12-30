@@ -853,7 +853,7 @@ impl<T> Table<T> {
 
     /// The children `parent` had at its last [`Table::exec_commit`] (none it has made since), at most `max` a call, from the one `cursor` names (0, or a number that is no child of it any more: from
     /// the first, and the caller may be given some again): each as it is now. The answer is the cursor to go on from (0: no more). No
-    /// child is made between the calls of one walk (its parent is single-threaded), so none is missed.
+    /// child made before the `exec` joins the list during a walk, and none made after is answered, so none is missed.
     pub fn children_page(
         &mut self,
         parent: Pid,

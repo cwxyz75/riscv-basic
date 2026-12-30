@@ -46,7 +46,7 @@
 //! is now. A reservation it is told of that is then not used is [`push::GONE`]. A stop or a going on has a number, the one after the last
 //! (in the push's `x[1]` and the record); what is written with an older number than a process has heard of is stale. One it has waited
 //! for it says so ([`reap::TOOK`]), and no later program is told of that one again. A walk may answer a child twice (a `CHILDREN` from a
-//! cursor that is gone starts over); it misses none, for no child is made between the calls of the one thread a new program has.
+//! cursor that is gone starts over); it misses none, for those answered are the ones made before the `exec`.
 //!
 //! **The PID's koid** is the koid of the first process bound to it: it names the PID for as long as the entry lives, whatever `exec`s
 //! it makes (`SIGNAL` with [`signal::KOID`]).
