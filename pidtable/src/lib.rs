@@ -81,6 +81,32 @@ impl From<NoMemory> for Error {
     }
 }
 
+/// A child as its parent's next image is told of it (`Table::children_page`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Child {
+    pub pid: Pid,
+    pub pgrp: Pid,
+    /// Which of its stops and goings on was the last ([`Table::turn`]): one written to the parent with an older number is stale.
+    pub turn: u32,
+    pub state: ChildState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildState {
+    /// Reserved and not yet bound: it becomes a process, or it is [`Message::Gone`].
+    Reserved,
+    Running,
+    /// `told`: the parent has [taken](Table::took) this stop. `turn` names it.
+    Stopped {
+        sig: u32,
+        told: bool,
+    },
+    /// It went on, and the parent has not taken that.
+    Continued,
+    /// Ended and not reaped.
+    Ended(i32),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Reserved,
@@ -117,9 +143,12 @@ pub enum Message {
     Stopped {
         child: Pid,
         sig: u32,
+        /// Which of its stops and goings on this is ([`Table::turn`]).
+        turn: u32,
     },
     Continued {
         child: Pid,
+        turn: u32,
     },
     /// A child of a `WATCH_INT` reservation now handles (or ignores) SIGINT, or no longer does.
     Int {
@@ -130,6 +159,10 @@ pub enum Message {
     Moved {
         child: Pid,
         pgrp: Pid,
+    },
+    /// A reservation that was [listed](Table::children_page) to its parent was not used: there is no such child.
+    Gone {
+        child: Pid,
     },
     /// Something is owed to a connection that is [held](Table::hold): nothing is written to it; its holder is told to ask
     /// ([`Table::fetch`]). Telling takes no memory.
@@ -150,6 +183,7 @@ mod news {
     pub const CONT: u8 = 4;
     pub const INT: u8 = 8;
     pub const MOVED: u8 = 16;
+    pub const GONE: u8 = 32;
 }
 
 mod tell {
@@ -195,6 +229,14 @@ struct Entry<T> {
     image: bool,
     stopped: bool,
     stop_sig: u8,
+    /// Counts its stops and goings on, and whether its parent has taken the last one (`Table::took`).
+    turn: u32,
+    took: bool,
+    /// The entries below this [`Entry::serial`] were made before its last `exec`: its children among them are what
+    /// [`Table::children_page`] answers.
+    before: u64,
+    /// Listed to its parent while reserved: an unused one is then told of.
+    listed: bool,
     code: i32,
     /// What it has to tell its parent (`news`), and its place on the parent's list of such children.
     news: u8,
@@ -395,6 +437,10 @@ impl<T> Table<T> {
                 image: true,
                 stopped: false,
                 stop_sig: 0,
+                turn: 0,
+                took: false,
+                before: 0,
+                listed: false,
                 code: 0,
                 news: 0,
                 news_link: Link::default(),
@@ -652,6 +698,10 @@ impl<T> Table<T> {
                 image: !fork,
                 stopped: false,
                 stop_sig: 0,
+                turn: 0,
+                took: false,
+                before: 0,
+                listed: false,
                 code: 0,
                 news: 0,
                 news_link: Link::default(),
@@ -747,11 +797,113 @@ impl<T> Table<T> {
         }
     }
 
-    /// The reservation was not used.
+    /// The reservation was not used. A parent that had it [listed](Table::children_page) is told ([`Message::Gone`]) before the entry goes.
     pub fn cancel(&mut self, pid: Pid, released: &mut dyn FnMut(Pid, T)) {
-        if self.entry(pid).is_some_and(|e| e.state == State::Reserved) {
+        let Some(e) = self.entry(pid).filter(|e| e.state == State::Reserved) else {
+            return;
+        };
+        let (ppid, listed) = (e.ppid, e.listed);
+        if listed && self.entry(ppid).is_some_and(|p| !p.no_events) {
+            self.add_news(ppid, pid, news::GONE);
+        } else {
             self.end(pid, None, released);
         }
+    }
+
+    /// `parent`'s reservation `pid` stands for a child that ended with `code` without ever being a process (a `vfork` child whose `exec`
+    /// failed): an ended child, that the parent has not to be told of. `false` if it is no reservation of `parent`.
+    pub fn end_reserved(&mut self, parent: Pid, pid: Pid, code: i32) -> bool {
+        let Some(e) = self
+            .entry_mut(pid)
+            .filter(|e| parent != 0 && e.ppid == parent && e.state == State::Reserved)
+        else {
+            return false;
+        };
+        (e.state, e.code, e.bound) = (State::Exited(code), code, true);
+        let scope = e.scope;
+        self.count(scope, 1, 0, pid);
+        true
+    }
+
+    /// The parent has waited for the stop or going on `turn` of its child `pid`: a later image of it is not told of that one again.
+    pub fn took(&mut self, parent: Pid, pid: Pid, turn: u32) {
+        let Some(e) = self
+            .entry_mut(pid)
+            .filter(|e| e.ppid == parent && e.turn == turn)
+        else {
+            return;
+        };
+        e.took = true;
+        // (it knows: one it heard from the list is not then written to it as well)
+        let (news, left) = (e.news, e.news & !(news::STOP | news::CONT));
+        if left == news {
+            return;
+        }
+        if left == 0 {
+            self.drop_news(pid);
+        } else if let Some(e) = self.entry_mut(pid) {
+            e.news = left;
+        }
+    }
+
+    /// Which stop or going on of `pid` is the last.
+    pub fn turn(&self, pid: Pid) -> u32 {
+        self.entry(pid).map_or(0, |e| e.turn)
+    }
+
+    /// The children `parent` had at its last [`Table::exec_commit`] (none it has made since), at most `max` a call, from the one `cursor` names (0, or a number that is no child of it any more: from
+    /// the first, and the caller may be given some again): each as it is now. The answer is the cursor to go on from (0: no more). No
+    /// child made before the `exec` joins the list during a walk, and none made after is answered, so none is missed.
+    pub fn children_page(
+        &mut self,
+        parent: Pid,
+        cursor: Pid,
+        max: usize,
+        f: &mut dyn FnMut(Child),
+    ) -> Pid {
+        let Some(p) = self.entry(parent) else {
+            return 0;
+        };
+        let (head, ignores, before) = (p.child_head, p.ignored & bit(SIGCHLD) != 0, p.before);
+        let mut at = match self.entry(cursor) {
+            Some(c) if cursor != 0 && c.ppid == parent => cursor,
+            _ => head,
+        };
+        for _ in 0..max {
+            self.touch();
+            let Some(c) = self.entry_mut(at) else {
+                return 0;
+            };
+            let next = c.sibling.next;
+            let state = match c.state {
+                _ if c.serial >= before => None,
+                State::Reserved if c.news & news::GONE != 0 => None,
+                State::Reserved => {
+                    c.listed = true;
+                    Some(ChildState::Reserved)
+                }
+                // (one to be told of as released, and then gone: it is nothing to wait for)
+                State::Exited(_) if ignores && c.news & news::EXIT != 0 => None,
+                State::Exited(code) => Some(ChildState::Ended(code)),
+                State::Running if c.stopped => Some(ChildState::Stopped {
+                    sig: u32::from(c.stop_sig),
+                    told: c.took,
+                }),
+                State::Running if c.turn != 0 && !c.took => Some(ChildState::Continued),
+                State::Running => Some(ChildState::Running),
+            };
+            if let Some(state) = state {
+                let (pgrp, turn) = (c.pgid, c.turn);
+                f(Child {
+                    pid: at,
+                    pgrp,
+                    turn,
+                    state,
+                });
+            }
+            at = next;
+        }
+        at
     }
 
     /// The process ended. Its children are moved by [`Table::step`].
@@ -963,6 +1115,8 @@ impl<T> Table<T> {
             }
             left -= 1;
             let heir = self.heir(sid, dead);
+            // (a reservation that was to be told of as unused goes: the parent to tell is no more)
+            let unused = self.entry(child).is_some_and(|c| c.news & news::GONE != 0);
             self.drop_news(child);
             let unwanted = self.entry(heir).is_none_or(|h| {
                 h.no_events || h.state != State::Running && h.ignored & bit(SIGCHLD) != 0
@@ -978,7 +1132,9 @@ impl<T> Table<T> {
             c.tell |= tell::PPID;
             self.unlink_child(dead, link);
             self.link_child(heir, child);
-            if exited {
+            if unused {
+                self.end(child, None, released);
+            } else if exited {
                 if unwanted {
                     self.release(child, released);
                 } else {
@@ -1100,6 +1256,7 @@ impl<T> Table<T> {
             return Err(Error::Permission);
         }
         let never = bit(SIGKILL) | bit(SIGSTOP);
+        let before = self.next_serial;
         let e = self.entry_mut(pid).ok_or(Error::NoProcess)?;
         let was = (e.caught | e.ignored) & bit(SIGINT) != 0;
         e.caught = 0;
@@ -1111,6 +1268,7 @@ impl<T> Table<T> {
         (e.held, e.full, e.fetched, e.last_fetched) = (false, false, 0, None);
         e.image = true;
         e.execing = false;
+        e.before = before;
         let is = e.ignored & bit(SIGINT) != 0;
         let (watch, ppid) = (e.watch_int, e.ppid);
         if watch && was != is {
@@ -1245,6 +1403,7 @@ impl<T> Table<T> {
         }
         e.stopped = stopped;
         e.stop_sig = sig as u8;
+        (e.turn, e.took) = (e.turn.wrapping_add(1), false);
         let ppid = e.ppid;
         self.add_news(ppid, pid, if stopped { news::STOP } else { news::CONT });
         true
@@ -1622,7 +1781,9 @@ impl<T> Table<T> {
         }
         let ignores = e.ignored & bit(SIGCHLD) != 0;
         let c = self.entry(child)?;
-        Some(if c.news & news::MOVED != 0 {
+        Some(if c.news & news::GONE != 0 {
+            Message::Gone { child }
+        } else if c.news & news::MOVED != 0 {
             // (before its end, which says nothing of the group)
             Message::Moved {
                 child,
@@ -1643,9 +1804,13 @@ impl<T> Table<T> {
             Message::Stopped {
                 child,
                 sig: u32::from(c.stop_sig),
+                turn: c.turn,
             }
         } else {
-            Message::Continued { child }
+            Message::Continued {
+                child,
+                turn: c.turn,
+            }
         })
     }
 
@@ -1699,6 +1864,7 @@ impl<T> Table<T> {
     pub fn written(&mut self, pid: Pid, m: Message, released: &mut dyn FnMut(Pid, T)) {
         match m {
             Message::Ask => self.unready(pid),
+            Message::Gone { child } => self.end(child, None, released),
             Message::Signal(s) => {
                 if let Some(e) = self.entry_mut(pid) {
                     e.sent |= bit(s);
@@ -1725,7 +1891,7 @@ impl<T> Table<T> {
                 }
             }
             Message::Stopped { child, .. }
-            | Message::Continued { child }
+            | Message::Continued { child, .. }
             | Message::Int { child, .. }
             | Message::Moved { child, .. } => {
                 let what = match m {

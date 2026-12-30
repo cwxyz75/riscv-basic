@@ -23779,6 +23779,10 @@ fn a_listener_is_named_after_an_exec() -> Outcome {
     exec_case("listener")
 }
 
+fn an_execs_program_waits_for_the_children_from_before() -> Outcome {
+    exec_case("children")
+}
+
 fn a_pidfd_follows_its_pid_over_an_exec() -> Outcome {
     exec_run("pidfd", b"pidfd: it follows the pid over an exec: 1\n")
 }
@@ -69726,9 +69730,14 @@ fn serve_spawns(
         // (SGN9: an `exec`: the program is started on the connection that came with the request, with a spawn channel of its own, and is not
         // bound: the caller commits it)
         if req.exec {
-            // (nothing is left of the programs before it: the first, one that forked, the new one and one that is just ending)
+            // (nothing is left of the programs before it: the first, one that forked, the new one and one that is just ending. The
+            // children case has its children alive across its `exec`: up to nine more)
             let (processes, _) = job_use(j, R::Processes)?;
-            ensure!(processes <= 4, "processes left behind by exec");
+            let most = match req.args.clone().nth(2) {
+                Some(a) if a == b"kids" => 13,
+                _ => 4,
+            };
+            ensure!(processes <= most, "processes left behind by exec");
         }
         if req.prog == b"nosuch" {
             for h in give {
@@ -69796,11 +69805,13 @@ fn serve_spawns(
             _ => registered.unwrap_or(sys::koids(p).a1 as u32),
         };
         let m = proto::spawn::encode_reply(req.txid, 0, pid).unwrap();
-        ensure_eq!(
-            rt::service::answer(ch, r.a3 as u64, &m, &[p]).status,
-            0,
-            "the spawn reply"
-        );
+        // (a start in flight at its caller's `exec`: the program that asked has ended, and the one started is bound and runs, as with a
+        // shell's launcher)
+        let st = rt::service::answer(ch, r.a3 as u64, &m, &[p]).status;
+        // (the kernel closes the handle of a reply nobody waits for)
+        if st != S::CallerGone.code() {
+            ensure_eq!(st, 0, "the spawn reply");
+        }
         served += 1;
     }
 }
@@ -83881,6 +83892,10 @@ pub fn app_main() -> i32 {
         (
             "a_listener_is_named_after_an_exec",
             a_listener_is_named_after_an_exec,
+        ),
+        (
+            "an_execs_program_waits_for_the_children_from_before",
+            an_execs_program_waits_for_the_children_from_before,
         ),
         (
             "a_pidfd_follows_its_pid_over_an_exec",

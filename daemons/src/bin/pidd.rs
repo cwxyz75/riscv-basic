@@ -24,9 +24,10 @@
 
 use falloc::{FDeque, FMap, FSet, FVec, OrAbort, Reserved};
 use pidtable::{
-    flags, Act, Disposition, Error, Message, Pid, ScopeId, State, Table, Target, INIT, ROOT_SCOPE,
+    flags, Act, Child, ChildState, Disposition, Error, Message, Pid, ScopeId, State, Table, Target,
+    INIT, ROOT_SCOPE,
 };
-use proto::pid::{self, disposition, op, push, status, Reply, Request};
+use proto::pid::{self, child, disposition, op, push, status, Reply, Request};
 use proto::startup::Role;
 use rt::abi::info::kind;
 use rt::abi::rights::{ProcessRights, Rights};
@@ -256,6 +257,8 @@ fn handles_of(r: &Request) -> Option<usize> {
         | op::EXEC_WHO
         | op::FETCH
         | op::LISTENER
+        | op::CHILDREN
+        | op::ENDED
         | op::HELLO
         | op::SETS
         | op::SIGNAL
@@ -745,8 +748,14 @@ impl Pidd {
                 let koid = self.table.data(child).map_or(0, |d| d.koid);
                 (push::EXITED, child, code as u32, released, koid)
             }
-            Message::Stopped { child, sig } => (push::STOPPED, child, sig, false, 0),
-            Message::Continued { child } => (push::CONTINUED, child, 0, false, 0),
+            // (in the place of a koid: the number of the stop or going on)
+            Message::Stopped { child, sig, turn } => {
+                (push::STOPPED, child, sig, false, u64::from(turn))
+            }
+            Message::Continued { child, turn } => {
+                (push::CONTINUED, child, 0, false, u64::from(turn))
+            }
+            Message::Gone { child } => (push::GONE, child, 0, false, 0),
             Message::Int { child, handled } => (push::INT, child, u32::from(handled), false, 0),
             Message::Moved { child, pgrp } => (push::MOVED, child, pgrp, false, 0),
             // (never written)
@@ -1441,6 +1450,29 @@ impl Pidd {
                     None => done(self, Err(status::NO_PROCESS)),
                 }
             }
+            op::CHILDREN => self.children(rq, txid, me, r.a),
+            op::ENDED => {
+                if !self.table.end_reserved(me, r.a, r.b as i32) {
+                    return done(self, Err(status::NO_PROCESS));
+                }
+                // (there is nothing to bind: the token goes)
+                let port = self.core.port();
+                if let Some(d) = self.table.data_mut(r.a).filter(|d| d.token != 0) {
+                    sys::port_unbind(port, TOKEN_KEY | u64::from(r.a));
+                    sys::handle_close(d.token);
+                    self.tokens.remove(&d.token_koid);
+                    self.ends.remove(&d.token_end);
+                    d.token = 0;
+                }
+                done(self, Ok(()));
+            }
+            op::REAP if r.flags & pid::reap::TOOK != 0 => {
+                self.table.took(me, r.a, r.x[1] as u32);
+                // (written, not called: nothing to answer)
+                if rq.rid != 0 {
+                    done(self, Ok(()));
+                }
+            }
             op::REAP => {
                 // (the process the client names by its koid, not whatever has the number now)
                 let other = r.x[0] != 0
@@ -1476,6 +1508,52 @@ impl Pidd {
             }
             _ => denied(self),
         }
+    }
+
+    /// `CHILDREN`: a page of `me`'s children from `cursor`.
+    fn children(&mut self, rq: Req, txid: u32, me: Pid, cursor: Pid) {
+        let none = Child {
+            pid: 0,
+            pgrp: 0,
+            turn: 0,
+            state: ChildState::Running,
+        };
+        let mut page = [none; child::PER_REPLY];
+        let mut n = 0;
+        let next = self
+            .table
+            .children_page(me, cursor, child::PER_REPLY, &mut |c| {
+                page[n] = c;
+                n += 1;
+            });
+        let mut payload = [0u8; child::PER_REPLY * child::BYTES];
+        for (c, out) in page[..n]
+            .iter()
+            .zip(payload.as_chunks_mut::<{ child::BYTES }>().0)
+        {
+            let mut rec = child::Record {
+                pid: c.pid,
+                pgrp: c.pgrp,
+                turn: c.turn,
+                koid: self.table.data(c.pid).map_or(0, |d| d.ident),
+                ..child::Record::default()
+            };
+            match c.state {
+                ChildState::Reserved | ChildState::Running => rec.state = child::RUNNING,
+                ChildState::Stopped { sig, told } => {
+                    (rec.state, rec.sig, rec.told) = (child::STOPPED, sig as u8, told);
+                }
+                ChildState::Continued => rec.state = child::CONTINUED,
+                ChildState::Ended(code) => (rec.state, rec.code) = (child::ENDED, code),
+            }
+            *out = rec.to_bytes();
+        }
+        let ans = Answer {
+            a: n as u32,
+            b: 0,
+            x: [next, 0, 0, 0],
+        };
+        self.reply_with(rq, txid, ans, &payload[..n * child::BYTES], &[]);
     }
 
     /// The process `pid` ended.
@@ -1541,6 +1619,8 @@ impl Service for Pidd {
         match key & KIND {
             k if k == TOKEN_KEY & KIND => {
                 if observed & signals::PEER_CLOSED != 0 {
+                    // (once: an entry that stays to tell its parent of this is not heard of again)
+                    sys::port_unbind(self.core.port(), key);
                     // (the token is closed unused: the reservation goes)
                     with_table(self, |t, gone| t.cancel(pid, gone));
                 }

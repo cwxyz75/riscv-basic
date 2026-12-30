@@ -240,27 +240,8 @@ pub enum Body<'a> {
     /// The registration with the process server of the listening socket at descriptor `at`, which an `exec` keeps (1 handle: the end the
     /// server watches). No numbers.
     Listening { at: u32 },
-    /// A child that has not been waited for: its PID, group and process koid, where it is in its life ([`child`]) and the number that goes with
-    /// that (the stop signal, or the exit code). 1 handle (its process) unless it has ended. No numbers.
-    Child {
-        pid: u32,
-        pgrp: u32,
-        koid: u64,
-        state: u8,
-        value: i32,
-    },
     /// `alarm`'s next expiry on the monotonic clock and its interval, in nanoseconds (SGN5: what `exec` hands the program). No handle, no number.
     Alarm { value: u64, period: u64 },
-}
-
-/// The states of a [`Body::Child`].
-pub mod child {
-    pub const RUNNING: u8 = 0;
-    /// Stopped, and no `waitpid` has been told.
-    pub const STOPPED: u8 = 1;
-    pub const STOPPED_TOLD: u8 = 2;
-    pub const CONTINUED: u8 = 3;
-    pub const ENDED: u8 = 4;
 }
 
 const K_FILE: u16 = 1;
@@ -279,7 +260,7 @@ const K_ALARM: u16 = 14;
 const K_KEPT: u16 = 15;
 const K_LOCK_OWNER: u16 = 16;
 const K_LOCK_TOKEN: u16 = 17;
-const K_CHILD: u16 = 18;
+// (18 was a child's record: the process server says what children an `exec`'s program has)
 const K_LISTENING: u16 = 19;
 
 /// The longest `struct sockaddr_un` a record carries (the family and 108 bytes of path).
@@ -615,8 +596,7 @@ impl Writer {
             | Body::Kept { .. }
             | Body::LockOwner { .. }
             | Body::LockToken
-            | Body::Listening { .. }
-            | Body::Child { .. } => return Err(Error::Invalid),
+            | Body::Listening { .. } => return Err(Error::Invalid),
         };
         let first = numbers.len().min(MAX_NUMBERS);
         self.record(kind, flags, &numbers[..first], &b, handles)?;
@@ -650,7 +630,7 @@ impl Writer {
         self.record(K_CWD, 0, &[], path, &[handle])
     }
 
-    /// A record of no numbers about the process itself: [`Body::Kept`], [`Body::LockOwner`], [`Body::LockToken`] or [`Body::Child`], with
+    /// A record of no numbers about the process itself: [`Body::Kept`], [`Body::LockOwner`], [`Body::LockToken`] or [`Body::Listening`], with
     /// its `handles`.
     pub fn process(&mut self, body: &Body<'_>, handles: &[u64]) -> Result<(), Error> {
         let mut b = Vec::new();
@@ -681,20 +661,6 @@ impl Writer {
             Body::Listening { at } => {
                 put(&mut b, &at.to_le_bytes())?;
                 K_LISTENING
-            }
-            Body::Child {
-                pid,
-                pgrp,
-                koid,
-                state,
-                value,
-            } => {
-                put(&mut b, &pid.to_le_bytes())?;
-                put(&mut b, &pgrp.to_le_bytes())?;
-                put(&mut b, &koid.to_le_bytes())?;
-                put(&mut b, &[state])?;
-                put(&mut b, &value.to_le_bytes())?;
-                K_CHILD
             }
             _ => return Err(Error::Invalid),
         };
@@ -920,8 +886,6 @@ impl Decoder {
             K_CWD => (handles.len() == 1, 0, false),
             K_KEPT => (handles.is_empty(), 0, false),
             K_LOCK_OWNER | K_LOCK_TOKEN | K_LISTENING => (handles.len() == 1, 0, false),
-            // (a child has its process handle exactly until it has ended: the state is checked against the count below)
-            K_CHILD => (handles.len() <= 1, 0, false),
             K_ALARM => (handles.is_empty(), 0, false),
             _ => return false,
         };
@@ -932,11 +896,6 @@ impl Decoder {
             Some(b) => b,
             None => return false,
         };
-        if let Body::Child { state, .. } = body {
-            if handles.len() != usize::from(state != child::ENDED) {
-                return false;
-            }
-        }
         if let Body::Socket(k) = &body {
             if handles.len() != k.kind.handles() {
                 return false;
@@ -1168,18 +1127,6 @@ impl Decoder {
                     return None;
                 }
                 Body::Listening { at: rd_u32(b, 0) }
-            }
-            K_CHILD => {
-                if b.len() != 21 || b[16] > child::ENDED {
-                    return None;
-                }
-                Body::Child {
-                    pid: rd_u32(b, 0),
-                    pgrp: rd_u32(b, 4),
-                    koid: rd_u64(b, 8),
-                    state: b[16],
-                    value: rd_u32(b, 17) as i32,
-                }
             }
             K_ALARM => {
                 if b.len() != 16 || rd_u64(b, 0) == 0 {
