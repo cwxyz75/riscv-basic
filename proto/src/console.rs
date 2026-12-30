@@ -186,7 +186,11 @@ pub mod owner {
     pub const HANGUP: u32 = 1 << 26;
     /// The `INTERRUPT` set with this was not echoed (`ECHO` off): an owner that reports the key is the one to show `^C`.
     pub const SILENT: u32 = 1 << 27;
-    pub const ALL: u32 = INTERRUPT | ESCAPE | HANGUP | SILENT;
+    /// QUIT and SUSP were typed with `ISIG` on. The foreground group has had its signal: these are for an owner that is still starting
+    /// that group, whose members placed since have not.
+    pub const QUIT: u32 = 1 << 28;
+    pub const SUSPEND: u32 = 1 << 29;
+    pub const ALL: u32 = INTERRUPT | ESCAPE | HANGUP | SILENT | QUIT | SUSPEND;
 }
 
 /// What the terminal writes to its owner on the control channel, unasked.

@@ -705,10 +705,15 @@ def sec_basics(s):
     name = b"[2]+  Stopped  " + piped
     step(piped + b"\n", [b"$ " + piped, b"ready"], "a three-process pipeline with a grandchild")
     s.wait_for_prompt = False
+    # (at once: `ready` is the first program's, and the shell is still starting the others, which the key's signal does not find)
+    step(b"\x1a", [b"^Z", name], "Ctrl-Z while the pipeline is being started stops all of it")
+    s.wait_for_prompt = True
+    step(b"fg\n", [b"$ fg", piped], "fg gives it the terminal again")
+    s.wait_for_prompt = False
     time.sleep(0.5)
     step(b"\x1a", [b"^Z", name], "Ctrl-Z stops the whole job")
     s.wait_for_prompt = True
-    step(b"fg\n", [b"$ fg", piped], "fg gives it the terminal again")
+    step(b"fg\n", [b"$ fg", piped], "and fg brings it back again")
     s.wait_for_prompt = False
     time.sleep(0.5)
     step(b"\x03", [b"^C"] + [b"[exit -2002]"] * 3, "Ctrl-C ends the three stages and not the shell")
