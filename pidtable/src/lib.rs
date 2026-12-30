@@ -1059,24 +1059,20 @@ impl<T> Table<T> {
     }
 
     /// `caller` waits for its child `child` in its own place: signals to it are the child's from now on.
-    pub fn forward(&mut self, caller: Pid, child: Pid) -> Result<(), Error> {
+    /// The answer is what was pending and not yet given to the caller, which stays pending over an `exec`: the sender of this raises it on
+    /// [`Table::destination`] of `child`. What was written to the caller it passes on itself.
+    pub fn forward(&mut self, caller: Pid, child: Pid) -> Result<u64, Error> {
         if self.entry(child).is_none_or(|c| c.ppid != caller) {
             return Err(Error::NoProcess);
         }
         let mut moved = 0;
         if let Some(e) = self.entry_mut(caller) {
             e.stands_for = child;
-            // (what is pending stays pending over an `exec`, sent to the old image or not)
-            moved = e.pending & !bit(SIGCHLD);
-            e.pending &= !moved;
-            e.sent &= !moved;
+            moved = ((e.pending & !e.sent) | e.again) & !bit(SIGCHLD);
+            e.pending &= !(moved & !e.sent);
             e.again &= !moved;
         }
-        if let Some(c) = self.entry_mut(child) {
-            c.pending |= moved;
-        }
-        self.mark_ready(child);
-        Ok(())
+        Ok(moved)
     }
 
     /// Where a signal for `target` goes: along the children stood for. (Each step is a live process its own `exec` made, so the chain is as

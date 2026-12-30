@@ -1040,7 +1040,16 @@ impl Pidd {
             }
             op::FORWARD => {
                 let res = self.table.forward(me, r.a);
-                done(self, res.map_err(status_of));
+                if let Ok(mut moved) = res {
+                    let dest = self.table.destination(r.a);
+                    while moved != 0 {
+                        let sig = moved.trailing_zeros() + 1;
+                        moved &= moved - 1;
+                        let a = self.table.raise(dest, sig);
+                        self.act(dest, a);
+                    }
+                }
+                done(self, res.map(drop).map_err(status_of));
             }
             op::TICKET => {
                 let res = self.ticket(me, hs[0], r.x[0]);

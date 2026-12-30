@@ -512,9 +512,16 @@ fn pending_signals_go_with_an_exec() {
     let b = run(&mut t, a, 0);
     t.set_sets(b, 0, 0, bit(TERM)).unwrap();
     assert_eq!(t.raise(a, TERM), Act::Nothing);
-    t.forward(a, b).unwrap();
+    assert_eq!(t.forward(a, b), Ok(bit(TERM)));
     assert_eq!(t.info(a).unwrap().pending & bit(TERM), 0);
-    assert_ne!(t.info(b).unwrap().pending & bit(TERM), 0);
+    // (one already written to the old image is its to pass on, not the server's too)
+    let e = run(&mut t, p, flags::FORK);
+    t.set_sets(e, bit(INT), 0, 0).unwrap();
+    let f = run(&mut t, e, 0);
+    t.raise(e, INT);
+    messages(&mut t);
+    assert_eq!(t.forward(e, f), Ok(0));
+    assert_ne!(t.info(e).unwrap().pending & bit(INT), 0);
     t.stopped(a, true);
     assert_eq!(t.raise(a, CONT), Act::Resume);
     assert_eq!(t.info(a).unwrap().pending & bit(CONT), 0);

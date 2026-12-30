@@ -2352,8 +2352,9 @@ pub extern "C" fn getppid() -> c_int {
 #[no_mangle]
 pub extern "C" fn getpgrp() -> c_int {
     crate::reactor::check();
+    // (a group made outside the program's scope has no number here: 0, which `kill(-getpgrp())` takes for the caller's own group)
     match crate::pids::pgrp() {
-        0 => 1,
+        0 if crate::pids::conn() == 0 => 1,
         p => p as c_int,
     }
 }
