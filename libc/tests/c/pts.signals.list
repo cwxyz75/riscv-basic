@@ -1,0 +1,5 @@
+# The directories of the Open POSIX Test Suite that `ctest pts signals` runs (SGN4): every `.c` is a case, except those `pts.signals.skipped`
+# names. Read as `pts.pshared.list` is (`init/build.rs`'s `pts_group`).
+pthread_kill
+pthread_cancel
+sigsuspend

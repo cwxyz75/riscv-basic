@@ -173,6 +173,7 @@ unsafe fn recv_one(fd: c_int, m: &mut MsgHdr, flags: c_int) -> isize {
 
 #[no_mangle]
 pub unsafe extern "C" fn sendmsg(fd: c_int, msg: *const MsgHdr, flags: c_int) -> isize {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     if msg.is_null() {
         return failn(EFAULT);
@@ -182,6 +183,7 @@ pub unsafe extern "C" fn sendmsg(fd: c_int, msg: *const MsgHdr, flags: c_int) ->
 
 #[no_mangle]
 pub unsafe extern "C" fn recvmsg(fd: c_int, msg: *mut MsgHdr, flags: c_int) -> isize {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     if msg.is_null() {
         return failn(EFAULT);

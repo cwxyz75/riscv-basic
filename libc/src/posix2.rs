@@ -298,6 +298,7 @@ pub unsafe extern "C" fn rindex(s: *const c_char, c: c_int) -> *mut c_char {
 
 #[no_mangle]
 pub unsafe extern "C" fn creat(path: *const c_char, mode: c_int) -> c_int {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     // O_WRONLY | O_CREAT | O_TRUNC
     fd::open(path, 1 | 0x40 | 0x200, mode)

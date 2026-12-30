@@ -73,8 +73,9 @@ pub fn set_blocking(f: Blocking) {
 static INTERRUPTED: core::sync::atomic::AtomicPtr<()> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
-/// Install what runs the handlers when a wait that no signal ends (a file stream's, for the disk) is interrupted.
-pub fn set_interrupted(f: fn()) {
+/// Install what runs the handlers when a wait that no signal ends (a file stream's, for the disk) is interrupted; it answers whether the call is
+/// to be made again (false: the thread is cancelled, and the call ends with INTERRUPTED).
+pub fn set_interrupted(f: fn() -> bool) {
     INTERRUPTED.store(f as *mut (), core::sync::atomic::Ordering::Release);
 }
 
@@ -90,15 +91,14 @@ pub fn stream_xfer(stream: u64, write: bool, ptr: *mut u8, len: usize, at: u64) 
 }
 
 /// For a file stream call that answered `status` having moved nothing: if it was interrupted and the program installed [`set_interrupted`], runs the
-/// handlers and returns true: the caller makes the call again.
+/// handlers and returns true if the caller is to make the call again.
 pub fn ran_handlers(status: i32) -> bool {
     let f = INTERRUPTED.load(core::sync::atomic::Ordering::Acquire);
     if status != Status::Interrupted.code() || f.is_null() {
         return false;
     }
-    // SAFETY: the only value stored is a `fn()` (`set_interrupted`).
-    unsafe { core::mem::transmute::<*mut (), fn()>(f)() };
-    true
+    // SAFETY: the only value stored is a `fn() -> bool` (`set_interrupted`).
+    unsafe { core::mem::transmute::<*mut (), fn() -> bool>(f)() }
 }
 
 fn run(
@@ -175,16 +175,26 @@ fn exchange(
         deadline,
     };
     let first = request.is_none().then_some(id);
-    run(whole, first, &mut |kept| match kept {
-        None => finish(sys::channel_call(ch, &args)),
-        Some(id) => {
+    run(whole, first, &mut |kept| {
+        if kept.is_some() {
             args.req_bytes = 0;
             args.req_handles = 0;
             args.req_nbytes = 0;
             args.req_nhandles = 0;
-            finish(sys::channel_call_resume(ch, id, &args))
         }
+        // (through the cancellable stub: a signal or a cancellation posted since the thread last looked is not slept past, SGN4)
+        finish(sys::channel_call_c(poke_word(), ch, kept, &args))
     })
+}
+
+/// The calling thread's poke word (`SignalState`), or a word that is never set for a thread with no block.
+fn poke_word() -> *const u32 {
+    static NEVER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    match crate::tls::current() {
+        // SAFETY: the block lives as long as the calling thread.
+        Some(t) => unsafe { core::ptr::addr_of!((*t.as_ptr()).signal.poke) }.cast(),
+        None => NEVER.as_ptr(),
+    }
 }
 
 fn finish(r: crate::Ret) -> Result<(usize, usize), CallError> {

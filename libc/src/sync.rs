@@ -8,6 +8,7 @@ pub struct Mutex<T>(rt::sync::Mutex<T>);
 
 pub struct MutexGuard<'a, T>(rt::sync::MutexGuard<'a, T>);
 
+#[track_caller]
 fn taken() {
     let me = crate::sig::me();
     // (a thread with no thread block runs no handler, and cannot be asked: a thread past `tls::set_current(None)` on its way out among them)
@@ -31,12 +32,14 @@ impl<T> Mutex<T> {
         self.0.get_mut()
     }
 
+    #[track_caller]
     pub fn lock(&self) -> MutexGuard<'_, T> {
         taken();
         MutexGuard(self.0.lock())
     }
 
     /// The lock if it is free now.
+    #[track_caller]
     pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
         let g = self.0.try_lock()?;
         taken();

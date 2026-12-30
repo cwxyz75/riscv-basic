@@ -131,3 +131,11 @@ sys_stream_readv
 sys_stream_writev
 sys_stream_seek
 sys_stream_set_flags
+sys_object_wait_c
+sys_object_wait_bytes_c
+sys_port_wait_many_c
+sys_futex_wait_c
+sys_futex_lock_pi_c
+sys_channel_call_c
+sys_channel_call_resume_c
+sys_cancel_table

@@ -6,7 +6,9 @@
 //! `read`, `write` and `waitpid` but never `sleep`, `pause`, `sigsuspend` or `poll`). `alarm` and `setitimer` are deadlines
 //! the same waits honour. A default action that ends the program ends it with the exit code `-2000 - signal`, which
 //! `waitpid` reports as "killed by that signal"; SIGKILL is the shell ending the process (a program cannot catch it).
-//! Not here yet: signals into a loop that never waits.
+//!
+//! **A thread that runs** (SGN4): a signal reaches it wherever it is. The sender (`sigsend.rs`) pokes and interrupts it, and the signal thread
+//! delivers to one that runs the program's own code.
 //!
 //! **Faults** (SGN3): a fault's signal is the signal thread's (`sigthread.rs`), which runs the handler on the thread that faulted, on a frame of
 //! Linux's layout, wherever it was.
@@ -21,13 +23,14 @@
 use crate::errno;
 use crate::setjmp::{DEPTH_WORD, MASK_SAVED_WORD, MASK_WORD, PARKED_WORD};
 use core::ffi::{c_int, c_long};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use rt::abi::signals as sg;
 use rt::abi::status::Status;
 use rt::rpc::CallError;
 use rt::sys;
 use rt::tls::{SignalState, PARKED};
 
+use crate::sigsend::Threads;
 use crate::sync::Mutex;
 use cfmt::sigwait::{step, Answer, Call, Ran, Step};
 use waitcore::Outcome;
@@ -42,7 +45,7 @@ pub const SIGSTOP: c_int = 19;
 const SA_NOCLDSTOP: c_int = 1;
 pub const SIGALRM: c_int = 14;
 const SA_SIGINFO: c_int = 4;
-const SA_RESTART: c_int = 0x1000_0000;
+pub(crate) const SA_RESTART: c_int = 0x1000_0000;
 pub(crate) const SA_NODEFER: c_int = 0x4000_0000;
 pub(crate) const SA_RESETHAND: c_int = 0x8000_0000u32 as c_int;
 pub(crate) const SA_ONSTACK: c_int = 0x0800_0000;
@@ -73,7 +76,10 @@ use crate::fdkinds::SignalSet;
 static TABLE: Signals = Signals(Mutex::new(State {
     table: Table::new(),
     signalfds: Vec::new(),
+    threads: Threads::new(),
 }));
+/// Whether `SIGCHLD` has a handler: a sleep then listens for children too (`reactor.rs`).
+static CHILD_CAUGHT: AtomicBool = AtomicBool::new(false);
 /// The process's pending signals (what is passed on to an `exec`'d program too).
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
@@ -93,6 +99,7 @@ pub(crate) fn me() -> &'static SignalState {
 struct State {
     table: Table,
     signalfds: Vec<Arc<SignalSet>>,
+    threads: Threads,
 }
 
 struct Signals(Mutex<State>);
@@ -137,6 +144,10 @@ impl Drop for Held<'_> {
         // (before the lock goes: the guard inside is dropped after this)
         let pending = self.state.table.pending;
         PENDING.store(pending, Ordering::SeqCst);
+        CHILD_CAUGHT.store(
+            self.state.table.handler[SIGCHLD as usize] > SIG_IGN,
+            Ordering::SeqCst,
+        );
         // (a signalfd's event says what is pending for the process, which every thread sees. What was sent to one thread alone is that thread's to
         // find: its looks count it in, and a wait of a set asks before it sleeps, `poll.rs`)
         for s in &self.state.signalfds {
@@ -166,6 +177,11 @@ pub(crate) fn fork_child_unlock_table() {
 }
 
 impl Held<'_> {
+    /// The live threads (`sigsend.rs`).
+    pub(crate) fn threads(&mut self) -> &mut Threads {
+        &mut self.state.threads
+    }
+
     /// Whether a fault's signal is caught.
     pub(crate) fn catches_a_fault(&self) -> bool {
         [4, 5, 7, 8, 11]
@@ -175,7 +191,7 @@ impl Held<'_> {
 
     /// The lowest signal pending for `target` (stopped, its mask restored) that has a handler and may run now, taken from the pending sets.
     pub(crate) fn due(&mut self, target: &SignalState) -> Option<c_int> {
-        if target.depth.load(Ordering::Relaxed) != 0
+        if target.depth.load(Ordering::SeqCst) != 0
             || target.held.load(Ordering::Relaxed) != 0
             || target.nparked.load(Ordering::Relaxed) as usize >= PARKED
         {
@@ -224,6 +240,13 @@ pub(crate) fn enter() -> Entry {
     let me = me();
     if me.depth.fetch_add(1, Ordering::Relaxed) == 0 {
         me.effect.store(0, Ordering::Relaxed);
+        // (what a call that is no cancellation point moved is over)
+        if me.cancel.load(Ordering::Relaxed) & (crate::cancel::MOVED | crate::cancel::POINT)
+            == crate::cancel::MOVED
+        {
+            me.cancel
+                .fetch_and(!crate::cancel::MOVED, Ordering::Relaxed);
+        }
     }
     Entry(())
 }
@@ -231,23 +254,47 @@ pub(crate) fn enter() -> Entry {
 impl Drop for Entry {
     fn drop(&mut self) {
         let me = me();
-        if me.depth.fetch_sub(1, Ordering::Relaxed) != 1 || me.held.load(Ordering::Relaxed) != 0 {
+        // (`SeqCst`: a stop that found the depth raised resumes the thread, which must then see what was posted)
+        if me.depth.fetch_sub(1, Ordering::SeqCst) != 1 || me.held.load(Ordering::Relaxed) != 0 {
             return;
         }
-        // (a `vfork` child tells the server nothing, and leaves what is owed to its parent)
-        if OWED.load(Ordering::Relaxed)
-            && !crate::spawn::in_vfork_child()
-            && OWED.swap(false, Ordering::Acquire)
-        {
-            crate::pids::publish();
-        }
-        let open = (PENDING.load(Ordering::SeqCst) | me.pending.load(Ordering::SeqCst))
-            & !me.mask.load(Ordering::Relaxed);
-        if open != 0 {
-            let e = errno::get();
-            deliver_from(false);
-            errno::set(e);
-        }
+        leaving();
+    }
+}
+
+/// The calling thread is back outside the library: deliver what became deliverable inside it, and end it if it is to be cancelled at once.
+fn leaving() {
+    let me = me();
+    // (a `vfork` child tells the server nothing, and leaves what is owed to its parent)
+    if OWED.load(Ordering::Relaxed)
+        && !crate::spawn::in_vfork_child()
+        && OWED.swap(false, Ordering::Acquire)
+    {
+        crate::pids::publish();
+    }
+    let open = (PENDING.load(Ordering::SeqCst) | me.pending.load(Ordering::SeqCst))
+        & !me.mask.load(Ordering::Relaxed);
+    if open != 0 {
+        let e = errno::get();
+        deliver_from(false);
+        errno::set(e);
+    }
+    // (a handler's frame may be set up inside a server call of an entry, whose frames are above: it ends there first)
+    if crate::cancel::async_due(me.cancel.load(Ordering::SeqCst))
+        && me.calling.load(Ordering::SeqCst) == 0
+    {
+        crate::cancel::act();
+    }
+    // (a call that is no cancellation point itself, a stream's of `stdio`, over one that is)
+    crate::cancel::settle();
+}
+
+/// What the signal stub calls once it has let go of its frame's area, and the heap as it lets go of a thread that was poked inside it: what was
+/// sent meanwhile is delivered now.
+pub(crate) extern "C" fn flush() {
+    let me = me();
+    if me.depth.load(Ordering::SeqCst) == 0 && me.held.load(Ordering::Relaxed) == 0 {
+        leaving();
     }
 }
 
@@ -288,8 +335,11 @@ extern "C" fn __os_setjmp_mark(env: *mut u64) -> c_int {
             u64::from(me.nparked.load(Ordering::Relaxed))
                 | u64::from(me.frames.load(Ordering::Relaxed)) << 32,
         );
-        env.add(DEPTH_WORD)
-            .write(u64::from(me.depth.load(Ordering::Relaxed)));
+        env.add(DEPTH_WORD).write(
+            u64::from(me.depth.load(Ordering::Relaxed))
+                | u64::from(me.calling.load(Ordering::Relaxed)) << 32
+                | u64::from(me.cancel.load(Ordering::Relaxed) & crate::cancel::POINT != 0) << 33,
+        );
     }
     0
 }
@@ -307,12 +357,8 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
     }
     let me = me();
     // SAFETY: as in [`__os_setjmp_mark`].
-    let (word, depth) = unsafe {
-        (
-            env.add(PARKED_WORD).read(),
-            env.add(DEPTH_WORD).read() as u32,
-        )
-    };
+    let (word, inside) = unsafe { (env.add(PARKED_WORD).read(), env.add(DEPTH_WORD).read()) };
+    let depth = inside as u32;
     let (parked, frames) = (word as u32, (word >> 32) as u32);
     let dropped = frames < me.frames.load(Ordering::Relaxed);
     if dropped {
@@ -322,12 +368,26 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
         me.nparked.store(parked, Ordering::Relaxed);
     }
     me.depth.store(depth, Ordering::Relaxed);
+    // (a cancellation point and a server call are as they were at the `setjmp`: a jump out of a handler that interrupted them leaves them, one
+    // inside the handler does not)
+    me.calling
+        .store((inside >> 32) as u32 & 1, Ordering::SeqCst);
+    if inside >> 33 & 1 != 0 {
+        me.cancel.fetch_or(crate::cancel::POINT, Ordering::SeqCst);
+    } else {
+        me.cancel.fetch_and(!crate::cancel::POINT, Ordering::SeqCst);
+    }
+    // (what a left call made of a cancellation ends with it; the request stays for the next point)
+    me.cancel
+        .fetch_and(!crate::cancel::ACTING, Ordering::SeqCst);
     // (a jump out of a handler leaves its mask in force where the frame saved none, and a fault's handler that is jumped out of does not
     // return: the server is told what is so)
     let mask = me.mask.load(Ordering::Relaxed);
     if dropped || (is_initial(me) && BLOCKED.load(Ordering::Relaxed) != mask) {
         frame_returns(mask);
     }
+    // (a jump out of a server call leaves what an asynchronous cancellation waited for: nothing else would look again)
+    crate::cancel::act_if_async();
 }
 
 /// `sigsetjmp`'s half before the registers are saved: the mask, if asked, in the words after the depth. Returns `env` (the macro names it once).
@@ -388,11 +448,24 @@ fn block_on(
     let r = loop {
         me.ran.store(0, Ordering::Relaxed);
         let depth = me.depth.load(Ordering::Relaxed);
-        if me.held.load(Ordering::Relaxed) == 0 {
-            me.depth.store(0, Ordering::Relaxed);
+        // (the place this call's id would be parked in is taken for as long as a handler can run while the call is made)
+        let open = me.held.load(Ordering::Relaxed) == 0;
+        let n = me.nparked.load(Ordering::Relaxed);
+        let reserved = open && slot.is_none() && (n as usize) < PARKED;
+        if reserved {
+            me.nparked.store(n + 1, Ordering::SeqCst);
+        }
+        let calling = me.calling.load(Ordering::Relaxed);
+        if open {
+            me.calling.store(1, Ordering::SeqCst);
+            me.depth.store(0, Ordering::SeqCst);
         }
         let r = attempt(kept);
-        me.depth.store(depth, Ordering::Relaxed);
+        me.depth.store(depth, Ordering::SeqCst);
+        me.calling.store(calling, Ordering::SeqCst);
+        if reserved {
+            me.nparked.store(n, Ordering::SeqCst);
+        }
         match r {
             Err(CallError::Interrupted(id)) => {
                 if slot.is_none() {
@@ -407,6 +480,10 @@ fn block_on(
                 }
                 deliver_from(true);
                 kept = Some(id);
+                // (a cancelled thread leaves a call that has done nothing for it; the kernel keeps the id until a fifth park or its end)
+                if !whole && me.effect.load(Ordering::Relaxed) == 0 && crate::cancel::interrupts() {
+                    break Err(CallError::Interrupted(id));
+                }
             }
             Err(CallError::Status(s)) if kept.is_none() && s == Status::NotDelivered.code() => {
                 deliver_from(true);
@@ -415,7 +492,9 @@ fn block_on(
                 } else {
                     Call::Restartable
                 };
-                if step(Answer::NotDelivered, call, ran_of(me)) != Step::Send {
+                if step(Answer::NotDelivered, call, ran_of(me)) != Step::Send
+                    || (call == Call::Restartable && crate::cancel::interrupts())
+                {
                     break r;
                 }
             }
@@ -538,9 +617,23 @@ pub fn init(chan: u64) {
     rt::rpc::set_blocking(block_on);
     rt::rpc::set_interrupted(|| {
         deliver();
+        !crate::cancel::interrupts()
     });
+    rt::heap::set_poked(flush_if_outside);
     initial_is_me();
     CHAN.store(chan, Ordering::Relaxed);
+}
+
+/// What the heap calls as it lets go of a thread that was poked while it was in it.
+fn flush_if_outside() {
+    flush();
+}
+
+/// The first thread's signal state.
+pub(crate) fn initial() -> Option<&'static SignalState> {
+    let at = INITIAL.load(Ordering::Relaxed) as *const SignalState;
+    // SAFETY: the first thread's block lives as long as the process.
+    (!at.is_null()).then(|| unsafe { &*at })
 }
 
 /// The initial thread's signal state and the mask it last set: what the process server is told is blocked. Masks are per thread, and
@@ -554,7 +647,7 @@ fn initial_is_me() {
     BLOCKED.store(me.mask.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 
-fn is_initial(t: &SignalState) -> bool {
+pub(crate) fn is_initial(t: &SignalState) -> bool {
     t as *const SignalState as usize == INITIAL.load(Ordering::Relaxed)
 }
 
@@ -596,8 +689,11 @@ static OWED: AtomicBool = AtomicBool::new(false);
 
 /// Put back the mask [`swap_blocked`] answered.
 pub fn restore_blocked(old: u64) {
+    // (telling the process server is a call of its own: the errno of the call the mask was for stays)
+    let e = errno::get();
     swap_blocked(old);
     mask_restored(me());
+    errno::set(e);
 }
 
 /// Run `f`, a call of the library's own inside another (or at its edge): signals are not delivered as it is left, and it is no effect of
@@ -637,15 +733,21 @@ pub fn fork_child() {
     let me = me();
     me.pending.store(0, Ordering::SeqCst);
     me.nparked.store(0, Ordering::Relaxed);
-    let caught_fault = {
-        let mut t = TABLE.lock();
-        t.pending = 0;
-        t.catches_a_fault()
-    };
-    *VFORK_SAVED.lock() = None;
+    me.poke.store(0, Ordering::SeqCst);
+    me.cancel.fetch_and(
+        crate::cancel::DISABLED | crate::cancel::ASYNC,
+        Ordering::SeqCst,
+    );
     // (the thread that forked is the child's initial thread)
     initial_is_me();
-    crate::sigthread::fork_child(caught_fault);
+    let (caught_fault, caught_any) = {
+        let mut t = TABLE.lock();
+        t.pending = 0;
+        crate::sigsend::fork_child(&mut t);
+        (t.catches_a_fault(), caught(&t) != 0)
+    };
+    *VFORK_SAVED.lock() = None;
+    crate::sigthread::fork_child(caught_fault, caught_any);
 }
 
 pub fn own_pid() -> u32 {
@@ -680,14 +782,31 @@ pub fn post(sig: c_int) {
 pub fn post_from(sig: c_int, from: Sender) {
     if (1..=64).contains(&sig) {
         let mut t = TABLE.lock();
-        if t.pending & bit(sig) == 0 {
-            let packed = u64::from(from.pid)
-                | u64::from(from.code as u8) << 32
-                | u64::from(from.status) << 40;
-            SENDERS[sig as usize - 1].store(packed, Ordering::Relaxed);
-        }
-        t.pending |= bit(sig);
+        make_pending(&mut t, sig, from);
+        crate::sigsend::route(&mut t, sig);
     }
+}
+
+fn make_pending(t: &mut Held<'_>, sig: c_int, from: Sender) {
+    if t.pending & bit(sig) == 0 {
+        let packed =
+            u64::from(from.pid) | u64::from(from.code as u8) << 32 | u64::from(from.status) << 40;
+        SENDERS[sig as usize - 1].store(packed, Ordering::Relaxed);
+    }
+    t.pending |= bit(sig);
+    // (published before a thread's mask is read to route it: a thread that blocks it meanwhile then sees it pending, and reroutes)
+    PENDING.store(t.pending, Ordering::SeqCst);
+}
+
+/// The process's pending set, as the last change of the table left it.
+pub(crate) fn process_pending() -> u64 {
+    PENDING.load(Ordering::SeqCst)
+}
+
+/// Mark the process's signals `bits` for the thread `t` to look at (the table's lock is held).
+pub(crate) fn poke_for(h: &Held<'_>, t: &SignalState, bits: u64) {
+    PENDING.store(h.pending, Ordering::SeqCst);
+    waitcore::sigpoke::post(&PENDING, &t.poke, bits);
 }
 
 /// `si_code`s of a signal a process makes for itself.
@@ -714,21 +833,27 @@ pub(crate) fn sent_now() -> u64 {
     SENT.fetch_add(1, Ordering::SeqCst) + 1
 }
 
-/// [`send_to`] for a sender that holds nothing.
-pub(crate) fn send(to: &SignalState, sig: c_int) {
-    let t = TABLE.lock();
-    send_to(to, sig);
-    drop(t);
+/// Make `sig` pending for the thread whose state is `to`, and poke it. One that is pending already keeps when it was sent. The caller holds the
+/// table's lock: the number, the stamp and the bit are one step among senders.
+pub(crate) fn send_to_thread(to: &SignalState, sig: c_int) {
+    mark_thread(to, sig);
+    waitcore::sigpoke::post(&to.pending, &to.poke, bit(sig));
 }
 
-/// Make `sig` pending for the thread whose state is `to`. One that is pending already keeps when it was sent. The caller holds the table's lock:
-/// the number, the stamp and the bit are one step among senders.
-fn send_to(to: &SignalState, sig: c_int) {
+/// [`send_to_thread`] with no poke: the signal is due with the next wait that ends.
+fn mark_thread(to: &SignalState, sig: c_int) {
     if to.pending.load(Ordering::SeqCst) & bit(sig) == 0 {
         let now = sent_now();
         to.stamp[sig as usize - 1].store(now, Ordering::SeqCst);
         to.pending.fetch_or(bit(sig), Ordering::SeqCst);
     }
+}
+
+/// [`mark_thread`] for a sender that holds nothing (a test hook).
+pub(crate) fn send_quiet(to: &SignalState, sig: c_int) {
+    let t = TABLE.lock();
+    mark_thread(to, sig);
+    drop(t);
 }
 
 /// The calling thread (a name for it), and when the newest of the signals of `mask` sent to it alone and still pending was sent, or `since` if that
@@ -755,7 +880,7 @@ fn post_thread(sig: c_int, code: i8) {
             Ordering::Relaxed,
         );
     }
-    send_to(me, sig);
+    send_to_thread(me, sig);
     drop(t);
 }
 
@@ -768,7 +893,15 @@ pub fn kill_self(sig: c_int) -> c_int {
         errno::set(22);
         return -1;
     }
-    post_from(sig, own_sender(SI_USER));
+    let from = own_sender(SI_USER);
+    {
+        let mut t = TABLE.lock();
+        make_pending(&mut t, sig, from);
+        // (a caller that can take it does, before `kill` returns)
+        if me().mask.load(Ordering::Relaxed) & bit(sig) != 0 {
+            crate::sigsend::route(&mut t, sig);
+        }
+    }
     crate::reactor::changed();
     deliver();
     0
@@ -804,9 +937,10 @@ pub fn unwatch_signals(s: &Arc<SignalSet>) {
     TABLE.lock().state.signalfds.retain(|x| !Arc::ptr_eq(x, s));
 }
 
-/// A signalfd's mask has changed: publish again (the lock's release does).
-pub fn publish_signals() {
-    drop(TABLE.lock());
+/// A signalfd's mask has changed: publish again (the lock's release does), and have the threads asleep in its read look at it.
+pub fn publish_signals(s: &Arc<SignalSet>) {
+    let mut t = TABLE.lock();
+    crate::sigsend::mask_of_set_changed(&mut t, Arc::as_ptr(s) as usize);
 }
 
 /// In a `fork` child, before its pending signals are cleared: each signalfd gets an event of this process's own.
@@ -859,13 +993,20 @@ pub fn drain_channel() -> bool {
 }
 
 /// `alarm` or `setitimer` expired: post SIGALRM, and re-arm an interval timer.
-fn check_alarm() {
+pub(crate) fn check_alarm() {
     let at = ALARM_AT.load(Ordering::Relaxed);
     if at == 0 || sys::clock_get() < at {
         return;
     }
     let every = ALARM_EVERY.load(Ordering::Relaxed);
-    ALARM_AT.store(if every == 0 { 0 } else { at + every }, Ordering::Relaxed);
+    let next = if every == 0 { 0 } else { at + every };
+    // (one of the threads that find it due posts it)
+    if ALARM_AT
+        .compare_exchange(at, next, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
     post(SIGALRM);
     // (a blocked SIGALRM runs nothing, but a `sigwait` for it is waiting for exactly this: tell the waiters; callers hold no reactor lock)
     crate::reactor::changed();
@@ -878,8 +1019,11 @@ pub fn alarm_deadline() -> u64 {
 
 /// Block exactly `mask` (`SIGKILL` and `SIGSTOP` never): the mask that was.
 pub fn swap_blocked(mask: u64) -> u64 {
-    me().mask
-        .swap(mask & !(bit(SIGKILL) | bit(SIGSTOP)), Ordering::Relaxed)
+    let old = me()
+        .mask
+        .swap(mask & !(bit(SIGKILL) | bit(SIGSTOP)), Ordering::SeqCst);
+    crate::sigsend::masks_changed(old);
+    old
 }
 
 /// What `deliver` did.
@@ -890,7 +1034,7 @@ pub struct Delivered {
     pub restart: bool,
 }
 
-fn terminate(sig: c_int) -> ! {
+pub(crate) fn terminate(sig: c_int) -> ! {
     rt::sys::exit(SIGNALED_BASE - sig)
 }
 
@@ -915,7 +1059,11 @@ fn deliver_from(mut look: bool) -> Delivered {
         restart: true,
     };
     let me = me();
+    // (entered from inside an entry, whose frames are above: a handler run here ends nothing of them)
+    let inner = me.depth.load(Ordering::Relaxed) > 0;
     let _depth = Depth::raise();
+    // (the look: what is posted from here on finds the word set, and the next sleep does not begin)
+    me.poke.swap(0, Ordering::SeqCst);
     loop {
         // (what the shell has sent and what the children have done: a poll of the process's port, whatever their number)
         if look {
@@ -1005,11 +1153,20 @@ fn deliver_from(mut look: bool) -> Delivered {
                 }
             }
             f => {
-                me.mask.store(blocked, Ordering::Relaxed);
+                me.mask.store(blocked, Ordering::SeqCst);
+                crate::sigsend::masks_changed(mask);
+                // (the handler's own waits are not the interrupted function's cancellation points, and its calls end nothing of that function's)
+                let of_call = crate::cancel::POINT | crate::cancel::ACTING | crate::cancel::MOVED;
+                let point = me.cancel.fetch_and(!of_call, Ordering::SeqCst) & of_call;
                 // (what the handlers before it made of the call, whatever this one does inside: a wait of its own clears the marks)
                 let heard = me.ran.load(Ordering::Relaxed);
                 // (what the server has of the mask, which is not the temporary one of a wait this signal ends)
                 let kept = BLOCKED.load(Ordering::Relaxed);
+                // (no asynchronous cancellation acts in the handler over a call's frames: it waits for them to be left)
+                let calling = me.calling.load(Ordering::SeqCst);
+                if inner {
+                    me.calling.store(1, Ordering::SeqCst);
+                }
                 // (the handler is the program's code: depth 0, and what it calls is an entry of its own)
                 callback(|| {
                     let mut call = || {
@@ -1029,7 +1186,12 @@ fn deliver_from(mut look: bool) -> Delivered {
                         None => call(),
                     }
                 });
-                me.mask.store(mask, Ordering::Relaxed);
+                me.calling.store(calling, Ordering::SeqCst);
+                // (what the handler's own calls left is not the interrupted function's)
+                me.cancel.fetch_and(!of_call, Ordering::SeqCst);
+                me.cancel.fetch_or(point, Ordering::SeqCst);
+                me.mask.store(mask, Ordering::SeqCst);
+                crate::sigsend::masks_changed(blocked);
                 handler_returned(me, kept);
                 out.ran = true;
                 if flags & SA_RESTART == 0 {
@@ -1268,25 +1430,25 @@ pub enum Wait {
 /// Wait until one of `items` (object, signal mask) is ready, `deadline` (absolute ms; `u64::MAX` for never) passes, or a
 /// signal's handler has run. With `restart`, a handler installed with `SA_RESTART` does not end the wait.
 pub fn wait_any(items: &[(u64, u32)], deadline: u64, restart: bool) -> Wait {
-    wait_from(None, items, &[], 0, deadline, restart)
+    wait_from(None, items, &[], None, deadline, restart)
 }
 
 /// [`wait_any`] for a read of a signalfd over `mask`: also over (`Ready`) once a signal of the mask is pending for the calling thread alone,
 /// which nothing that can be slept on says (a handler that runs here may send it).
-pub fn wait_signalfd(items: &[(u64, u32)], mask: u64) -> Wait {
-    wait_from(None, items, &[], mask, u64::MAX, true)
+pub fn wait_signalfd(items: &[(u64, u32)], mask: &AtomicU64) -> Wait {
+    wait_from(None, items, &[], Some(mask), u64::MAX, true)
 }
 
 /// [`wait_any`], where item `i` waits for READABLE as **`bytes[i]` queued bytes** (D32; 0 or past the end of `bytes`: the object's own READABLE). The count is carried by the
 /// wait (`object_wait_bytes`, or the port binding the wait makes), never written to the object, so a thread that is killed or leaves by `siglongjmp` in the wait leaves nothing.
 pub fn wait_any_bytes(items: &[(u64, u32)], bytes: &[u64], deadline: u64, restart: bool) -> Wait {
-    wait_from(None, items, bytes, 0, deadline, restart)
+    wait_from(None, items, bytes, None, deadline, restart)
 }
 
 /// Wait until something was recorded after the count `seen` (`reactor::changes`, read before the caller looked at its
 /// children): then `Wait::Ready(0)`. Otherwise as [`wait_any`].
 pub fn wait_change(seen: u64, deadline: u64, restart: bool) -> Wait {
-    wait_from(Some(seen), &[], &[], 0, deadline, restart)
+    wait_from(Some(seen), &[], &[], None, deadline, restart)
 }
 
 /// The sleeps a blocking call of this process went to (a wait that found its condition ready is not one), and the objects they named: what a test reads with `__os_sleeps` and
@@ -1310,7 +1472,7 @@ fn wait_from(
     change: Option<u64>,
     items: &[(u64, u32)],
     bytes: &[u64],
-    own: u64,
+    own: Option<&AtomicU64>,
     deadline: u64,
     restart: bool,
 ) -> Wait {
@@ -1335,7 +1497,12 @@ fn wait_from(
                 return Wait::Interrupted;
             }
         }
-        if own_pending() & own != 0 {
+        // (and the cancellation of this thread ends it, after the handlers)
+        if crate::cancel::interrupts() {
+            return Wait::Interrupted;
+        }
+        // (the set's mask is read again each time: another thread may have widened it)
+        if own.is_some_and(|m| own_pending() & m.load(Ordering::SeqCst) != 0) {
             return Wait::Ready(0);
         }
         if change.is_some_and(|c| crate::reactor::changes() != c) {
@@ -1351,9 +1518,21 @@ fn wait_from(
         } else {
             deadline
         };
+        sleep_gap();
         SLEEPS.fetch_add(1, Ordering::Relaxed);
         SLEEP_OBJECTS.fetch_add(items.len() as u64, Ordering::Relaxed);
-        if let (&[(h, m)], true) = (items, crate::reactor::nothing_else(items)) {
+        // **Nothing but the object to hear** (SGN4, OD399 (1)): a signal interrupts this thread itself, so the sleep is on the object alone, with
+        // no list of sleepers and no process-wide lock. A child that runs under a `SIGCHLD` handler, and the shell's channel with no signal thread
+        // to read it, still want the port.
+        let direct = change.is_none()
+            && items.len() <= 1
+            && (channel() == 0 || crate::sigthread::running())
+            && !(CHILD_CAUGHT.load(Ordering::SeqCst) && crate::spawn::has_children());
+        if direct && items.is_empty() {
+            sys::futex_wait_c(poke(), poke(), 0, until, 0, 0);
+            continue;
+        }
+        if let (&[(h, m)], true) = (items, direct || crate::reactor::nothing_else(items)) {
             if let Some(w) = sleep_on(h, m, bytes.first().copied().unwrap_or(0), until) {
                 return w;
             }
@@ -1368,11 +1547,10 @@ fn wait_from(
                 let ch = channel();
                 match items {
                     [] if ch != 0 => {
-                        sys::object_wait(ch, sg::READABLE, until);
+                        sys::object_wait_c(poke(), ch, sg::READABLE, until);
                     }
                     [] => {
-                        let never = AtomicU32::new(0);
-                        sys::futex_wait(never.as_ptr(), 0, until);
+                        sys::futex_wait_c(poke(), poke(), 0, until, 0, 0);
                     }
                     &[(h, m)] if ch == 0 && !crate::spawn::has_children() => {
                         if let Some(w) = sleep_on(h, m, bytes.first().copied().unwrap_or(0), until)
@@ -1398,17 +1576,53 @@ pub(crate) fn probe_bytes(h: u64, mask: u32, need: u64) -> bool {
     sys::object_wait_bytes(h, mask, need as u32, flags, 0).status() == Some(Status::Ok)
 }
 
+/// A test's hook ([`set_sleep_gap`]): the thread, its flag and the milliseconds.
+static GAP_OF: AtomicUsize = AtomicUsize::new(0);
+static GAP_FLAG: AtomicUsize = AtomicUsize::new(0);
+static GAP_MS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn set_sleep_gap(entered: *mut c_int, ms: u64) {
+    GAP_FLAG.store(entered as usize, Ordering::SeqCst);
+    GAP_MS.store(ms, Ordering::SeqCst);
+    GAP_OF.store(me() as *const SignalState as usize, Ordering::SeqCst);
+}
+
+/// Where the gap lies: after the look, before the sleep. The naps here are plain waits, which take an interrupt that comes: what was sent in the
+/// gap is left to the poke word.
+fn sleep_gap() {
+    let mine = me() as *const SignalState as usize;
+    if GAP_OF
+        .compare_exchange(mine, 0, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let flag = GAP_FLAG.load(Ordering::SeqCst) as *mut c_int;
+    // SAFETY: the hook's caller keeps it writable.
+    unsafe { flag.write_volatile(1) };
+    let until = sys::clock_get() + GAP_MS.load(Ordering::SeqCst);
+    let never = core::sync::atomic::AtomicU32::new(0);
+    while sys::clock_get() < until {
+        sys::futex_wait(never.as_ptr(), 0, until);
+    }
+}
+
+/// The address of the calling thread's poke word, for a sleep through a cancellable stub.
+pub(crate) fn poke() -> *const u32 {
+    me().poke.as_ptr()
+}
+
 /// Sleep on one object: `None` to look again (the deadline passed, or the sleep was interrupted).
 fn sleep_on(h: u64, mask: u32, need: u64, until: u64) -> Option<Wait> {
     let r = if need == 0 {
-        sys::object_wait(h, mask, until)
+        sys::object_wait_c(poke(), h, mask, until)
     } else {
         let flags = if need & waitcore::CAPPED != 0 {
             rt::abi::wait_flags::CAPPED
         } else {
             0
         };
-        sys::object_wait_bytes(h, mask, need as u32, flags, until)
+        sys::object_wait_bytes_c(poke(), h, mask, need as u32, flags, until)
     };
     match r.status() {
         Some(Status::TimedOut | Status::Interrupted) => None,
@@ -1539,7 +1753,12 @@ pub fn stream_readv(
     loop {
         let r = sys::socket_xferv(h, false, iov, flags);
         match r.status() {
-            Some(Status::Ok) => return Ok(r.a1),
+            Some(Status::Ok) => {
+                if r.a1 != 0 && !peek {
+                    crate::cancel::moved();
+                }
+                return Ok(r.a1);
+            }
             Some(Status::PeerClosed) => return Ok(0),
             Some(Status::ShouldWait) => {
                 if gate.flags() & NONBLOCK != 0 {
@@ -1648,6 +1867,9 @@ pub fn stream_writev_rights(
         match r.status() {
             Some(Status::Ok) => {
                 done += r.a1;
+                if r.a1 != 0 {
+                    crate::cancel::moved();
+                }
                 // (the record is queued with the bytes this call wrote: the handle is the socket's now)
                 *rights = 0;
             }
@@ -1873,7 +2095,8 @@ pub unsafe extern "C" fn sigprocmask(how: c_int, set: *const u64, old: *mut u64)
                 return -1;
             }
         }
-        me.mask.store(mask, Ordering::Relaxed);
+        let was = me.mask.swap(mask, Ordering::SeqCst);
+        crate::sigsend::masks_changed(was);
     }
     if !set.is_null() && is_initial(me) {
         BLOCKED.store(mask, Ordering::Relaxed);
@@ -1894,17 +2117,18 @@ pub unsafe extern "C" fn sigpending(set: *mut u64) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn sigsuspend(mask: *const u64) -> c_int {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     let old = swap_blocked(*mask);
     while !matches!(wait_any(&[], u64::MAX, false), Wait::Interrupted) {}
-    me().mask.store(old, Ordering::Relaxed);
-    mask_restored(me());
+    restore_blocked(old);
     errno::set(EINTR);
     -1
 }
 
 #[no_mangle]
 pub extern "C" fn pause() -> c_int {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     while !matches!(wait_any(&[], u64::MAX, false), Wait::Interrupted) {}
     errno::set(EINTR);
@@ -1982,6 +2206,7 @@ pub extern "C" fn alarm(seconds: u32) -> u32 {
         Ordering::SeqCst,
     );
     crate::reactor::ring();
+    crate::sigthread::alarm_changed();
     left
 }
 
@@ -2037,6 +2262,7 @@ pub unsafe extern "C" fn setitimer(
             Ordering::SeqCst,
         );
         crate::reactor::ring();
+        crate::sigthread::alarm_changed();
     }
     0
 }
@@ -2109,7 +2335,7 @@ fn wait_for(set: u64, deadline: u64) -> Result<c_int, bool> {
         // (a signal another thread raises rings the change bell (`raise`): the wait has no tick, only the caller's own deadline, NR13)
         if matches!(wait_change(seen, deadline, false), Wait::Interrupted) {
             // (the handler was another signal's; `wanted` is looked at once more before the answer)
-            if pending() & wanted == 0 {
+            if pending() & wanted == 0 || crate::cancel::interrupts() {
                 return Err(true);
             }
         }
@@ -2119,14 +2345,18 @@ fn wait_for(set: u64, deadline: u64) -> Result<c_int, bool> {
 /// `sigwait`: wait for a signal in `set`.
 #[no_mangle]
 pub unsafe extern "C" fn sigwait(set: *const u64, sig: *mut c_int) -> c_int {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
-    // (the thread `sigwait` starts is for what SGN4 delivers: one that cannot be started leaves the wait as it is)
+    // (the signal thread reads the shell's channel while this waits: one that cannot be started leaves the wait as it is)
     let _ = crate::sigthread::need(false);
     // (`sigwait` has no EINTR: a handler of another signal runs and the wait goes on)
     loop {
         if let Ok(n) = wait_for(*set, u64::MAX) {
             *sig = n;
             return 0;
+        }
+        if crate::cancel::interrupts() {
+            return EINTR; // (the thread ends as this returns)
         }
     }
 }
@@ -2139,6 +2369,7 @@ pub unsafe extern "C" fn sigtimedwait(
     info: *mut SigInfo,
     timeout: *const [i64; 2],
 ) -> c_int {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     let deadline = if timeout.is_null() {
         u64::MAX
@@ -2166,6 +2397,86 @@ pub unsafe extern "C" fn sigtimedwait(
 
 #[no_mangle]
 pub unsafe extern "C" fn sigwaitinfo(set: *const u64, info: *mut SigInfo) -> c_int {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     sigtimedwait(set, info, core::ptr::null())
+}
+
+/// `pthread_kill`: a signal for one thread of this process. A thread that has ended and is not yet joined takes none (and the call succeeds).
+#[no_mangle]
+pub unsafe extern "C" fn pthread_kill(th: usize, sig: c_int) -> c_int {
+    let _entry = crate::sig::enter();
+    let t = th as *const rt::tls::Tcb;
+    if t.is_null() {
+        return 3; // ESRCH
+    }
+    if sig != 0 && !valid(sig) {
+        return 22;
+    }
+    // SAFETY: a `pthread_t` of a thread that has not been joined.
+    let target = unsafe { &*core::ptr::addr_of!((*t).signal) };
+    if sig == 0 {
+        return 0;
+    }
+    if core::ptr::eq(target, me()) {
+        send_self(sig);
+    } else {
+        send_other(TABLE.lock(), target, sig);
+    }
+    0
+}
+
+/// `tgkill`: [`pthread_kill`] by kernel thread id, in this process only.
+#[no_mangle]
+pub extern "C" fn tgkill(tgid: c_int, tid: c_int, sig: c_int) -> c_int {
+    let _entry = crate::sig::enter();
+    if (sig != 0 && !valid(sig)) || tgid <= 0 || tid <= 0 {
+        errno::set(22);
+        return -1;
+    }
+    if tgid == getpid() {
+        // (the caller itself first: a thread with no handle is on no list)
+        if tid as u64 == crate::thread::my_tid() {
+            if sig != 0 {
+                send_self(sig);
+            }
+            return 0;
+        }
+        let mut h = TABLE.lock();
+        // (the thread is found and sent to under one take of the lock, which keeps it alive)
+        if let Some(t) = crate::sigsend::by_tid(&mut h, tid as u64) {
+            if sig != 0 {
+                send_other(h, t, sig);
+            }
+            return 0;
+        }
+    }
+    errno::set(3); // ESRCH
+    -1
+}
+
+/// A signal for the calling thread from `pthread_kill`: delivered before the call returns, unless blocked.
+fn send_self(sig: c_int) {
+    post_thread(sig, SI_TKILL);
+    crate::reactor::changed();
+    deliver();
+}
+
+/// A signal for another thread: under the lock `h`, which is what keeps `target` alive.
+fn send_other(mut h: Held<'_>, target: &SignalState, sig: c_int) {
+    if target.gone.load(Ordering::SeqCst) == 0
+        && target.pending.load(Ordering::SeqCst) & bit(sig) == 0
+    {
+        SENDERS[sig as usize - 1].store(
+            u64::from(getpid() as u32) | u64::from(SI_TKILL as u8) << 32,
+            Ordering::Relaxed,
+        );
+    }
+    let stop = crate::sigsend::send_thread(&mut h, target, sig);
+    drop(h);
+    if stop {
+        crate::spawn::stop_self();
+    }
+    // (tell the threads that wait for a signal: `sigwait` and the like sleep on the change bell)
+    crate::reactor::changed();
 }

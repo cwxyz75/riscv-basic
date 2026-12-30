@@ -801,6 +801,7 @@ fn ensure_udp(sock: &SockObj) -> Result<(), c_int> {
 
 #[no_mangle]
 pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_int {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     if let Some(u) = crate::fd::unix_of(fd) {
         return crate::unix::connect(&u, addr, len);
@@ -1036,6 +1037,7 @@ pub extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn accept(fd: c_int, addr: *mut c_void, len: *mut u32) -> c_int {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     accept4(fd, addr, len, 0)
 }
@@ -1047,6 +1049,7 @@ pub unsafe extern "C" fn accept4(
     len: *mut u32,
     flags: c_int,
 ) -> c_int {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     if let Some(u) = crate::fd::unix_of(fd) {
         return crate::unix::accept4(&u, addr, len, flags);
@@ -1328,6 +1331,9 @@ pub fn sock_recvv(
                 match st.try_readv(part, fl.peek) {
                     Ok(n) => {
                         done += n;
+                        if n != 0 && !fl.peek {
+                            crate::cancel::moved();
+                        }
                         if n == 0 || !all || done >= total {
                             return done as isize;
                         }
@@ -1521,6 +1527,9 @@ pub fn sock_sendv(
                 match st.try_writev(part) {
                     Ok(n) => {
                         done += n;
+                        if n != 0 {
+                            crate::cancel::moved();
+                        }
                         // (the mode is asked only when there is more to send: what a nonblocking send takes is what fits)
                         if done < total && nonblock() {
                             break;
@@ -1709,6 +1718,7 @@ pub unsafe extern "C" fn sendto(
     to: *const c_void,
     tolen: u32,
 ) -> isize {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     if let Some(u) = crate::fd::unix_of(fd) {
         if !u.is_connected_stream() {
@@ -1736,12 +1746,14 @@ pub unsafe extern "C" fn sendto(
 
 #[no_mangle]
 pub unsafe extern "C" fn send(fd: c_int, buf: *const c_void, n: usize, flags: c_int) -> isize {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     sendto(fd, buf, n, flags, core::ptr::null(), 0)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn recv(fd: c_int, buf: *mut c_void, n: usize, flags: c_int) -> isize {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     recvfrom(
         fd,
@@ -1762,6 +1774,7 @@ pub unsafe extern "C" fn recvfrom(
     from: *mut c_void,
     fromlen: *mut u32,
 ) -> isize {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     let iov = [[buf as u64, n as u64]];
     if let Some(u) = crate::fd::unix_of(fd) {

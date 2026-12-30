@@ -1119,6 +1119,7 @@ pub const AT_FDCWD: c_int = -100;
 
 #[no_mangle]
 pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, _mode: c_int) -> c_int {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     open_bytes(path_or!(path, -1), flags)
 }
@@ -1261,6 +1262,7 @@ pub unsafe extern "C" fn openat(
     flags: c_int,
     _mode: c_int,
 ) -> c_int {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     let p = path_or!(path, -1);
     if p.first() == Some(&b'/') || dirfd == AT_FDCWD {
@@ -1344,6 +1346,7 @@ pub unsafe extern "C" fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn close(fd: c_int) -> c_int {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     let e = usize::try_from(fd).ok().and_then(|i| FDS.lock().take(i));
     match e {
@@ -1392,6 +1395,7 @@ pub extern "C" fn __os_heap_central_takes() -> core::ffi::c_ulong {
 
 #[no_mangle]
 pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     let Some(entry) = lookup(fd) else {
         errno::set(9);
@@ -1480,6 +1484,7 @@ fn write_at(ch: u64, off: u64, data: &[u8]) -> Result<usize, i32> {
 
 #[no_mangle]
 pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     let data: &[u8] = if n == 0 {
         &[]
@@ -1836,6 +1841,7 @@ fn write_at_end(ch: u64, data: &[u8]) -> Result<(usize, u64), i32> {
 /// `pread`: read at `off` of a file without moving the descriptor's offset (`ESPIPE` for a stream or a socket).
 #[no_mangle]
 pub unsafe extern "C" fn pread(fd: c_int, buf: *mut c_void, n: usize, off: c_long) -> isize {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     if off < 0 {
         errno::set(22);
@@ -1870,6 +1876,7 @@ pub unsafe extern "C" fn pread(fd: c_int, buf: *mut c_void, n: usize, off: c_lon
 /// `pwrite`: write at `off` of a file without moving the descriptor's offset (and without appending: the offset is the offset).
 #[no_mangle]
 pub unsafe extern "C" fn pwrite(fd: c_int, buf: *const c_void, n: usize, off: c_long) -> isize {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     if off < 0 {
         errno::set(22);
@@ -1983,6 +1990,7 @@ pub extern "C" fn ftruncate(fd: c_int, len: c_long) -> c_int {
 /// a socket has nothing to commit.
 #[no_mangle]
 pub extern "C" fn fsync(fd: c_int) -> c_int {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     match lookup(fd) {
         Some(Entry::File(f)) if f.vmo != 0 => 0, // (a memfd has nothing to commit)
@@ -2000,6 +2008,7 @@ pub extern "C" fn fsync(fd: c_int) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn fdatasync(fd: c_int) -> c_int {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     fsync(fd)
 }
@@ -2320,6 +2329,8 @@ pub fn vfork_leave() {
 /// defaults.
 #[no_mangle]
 pub extern "C" fn fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
+    // F_SETLKW is a cancellation point (POSIX).
+    let _point = (cmd == 7).then(crate::cancel::point);
     let _entry = crate::sig::enter();
     // F_GETLK, F_SETLK, F_SETLKW (STR13): record locks held through the file's server (`locks.rs`); `arg` is the pointer to the `struct flock`.
     if (5..=7).contains(&cmd) {

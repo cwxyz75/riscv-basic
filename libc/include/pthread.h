@@ -119,6 +119,24 @@ int pthread_once(pthread_once_t *once, void (*f)(void));
 #define PTHREAD_CANCEL_ASYNCHRONOUS 1
 int pthread_setcancelstate(int state, int *oldstate);
 int pthread_setcanceltype(int type, int *oldtype);
+#define PTHREAD_CANCELED ((void *)-1)
+int pthread_cancel(pthread_t thread);
+void pthread_testcancel(void);
+/* The record a pushed handler lies in, on the thread's stack. */
+struct __os_cleanup {
+    struct __os_cleanup *__next;
+    void (*__routine)(void *);
+    void *__arg;
+};
+void __os_cleanup_push(struct __os_cleanup *record, void (*routine)(void *), void *arg);
+void __os_cleanup_pop(struct __os_cleanup *record, int execute);
+#define pthread_cleanup_push(routine, arg)                                      \
+    do {                                                                        \
+        struct __os_cleanup __cleanup;                                          \
+        __os_cleanup_push(&__cleanup, (routine), (arg))
+#define pthread_cleanup_pop(execute)                                            \
+        __os_cleanup_pop(&__cleanup, (execute));                                \
+    } while (0)
 int pthread_atfork(void (*prepare)(void), void (*parent)(void), void (*child)(void));
 int pthread_key_create(pthread_key_t *key, void (*destructor)(void *));
 int pthread_key_delete(pthread_key_t key);

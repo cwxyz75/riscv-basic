@@ -20,6 +20,8 @@ every case with `main` renamed, runs it, and prints the transcript the OS's `cte
     posix_tests.py --sockets-c        print the host's transcript of `libc/tests/c/sockets_threads.c` (the threaded part of `ctest sockets`)
     posix_tests.py --epoll-c          print the host's transcript of `libc/tests/c/epoll.c` (`ctest epoll`, a test of the suite; a Linux host's)
     posix_tests.py --pollmany-c       print the host's transcript of `libc/tests/c/pollmany.c` (`ctest pollmany`, a test of the suite; a Linux host's)
+    posix_tests.py --sigasync-c       print the host's transcript of `libc/tests/c/sigasync.c` (`ctest sigasync run`, SGN4; `sigasync.expected`)
+    posix_tests.py --cancel-c         print the host's transcript of `libc/tests/c/cancel.c` (`ctest cancel`, SGN4; `cancel.expected`)
     posix_tests.py --faults-c         print the host's transcript of `libc/tests/c/faults.c` (`ctest faults run`, SGN3; `faults.expected`)
     posix_tests.py --eintr-c          print the host's transcript of `libc/tests/c/eintr.c` (`ctest eintr`, SGN2; `eintr.expected`)
     posix_tests.py --fdkinds-c        print the host's transcript of `libc/tests/c/fdkinds.c` (`ctest fdkinds`, a test of the suite; a Linux host's)
@@ -349,6 +351,9 @@ def wait_self_test():
     wait_c_expected("eintr")
     # SGN3: what a fault's handler is given and may do (Linux is the oracle; it is not run on another host)
     wait_c_expected("faults")
+    # SGN4: asynchronous delivery and cancellation (Linux is the oracle)
+    wait_c_expected("sigasync", "run")
+    wait_c_expected("cancel")
     # SKT5: connected UDP, peek, truncation and the refusal of a closed port (Linux is the oracle)
     wait_c_expected("udp")
     wait_c_expected("pollmany")
@@ -554,6 +559,10 @@ if __name__ == "__main__":
         print("\n".join(host_sockets_c_transcript()))
     elif "--eintr-c" in sys.argv:
         print("\n".join(host_wait_c_transcript("eintr")))
+    elif "--sigasync-c" in sys.argv:
+        print("\n".join(host_wait_c_transcript("sigasync", "run")))
+    elif "--cancel-c" in sys.argv:
+        print("\n".join(host_wait_c_transcript("cancel")))
     elif "--faults-c" in sys.argv:
         print("\n".join(host_wait_c_transcript("faults")))
     elif "--epoll-c" in sys.argv:

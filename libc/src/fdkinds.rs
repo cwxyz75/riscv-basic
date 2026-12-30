@@ -555,10 +555,14 @@ unsafe fn read_signals(s: &SignalSet, out: *mut u8, n: usize, flags: &Shared) ->
         if event == 0 {
             return fail(ENOMEM); // (no room for one in this `fork` child)
         }
-        if let Err(e) = Special::slept(crate::sig::wait_signalfd(
-            &[(event, READABLE)],
-            s.mask.load(Ordering::SeqCst),
-        )) {
+        // (registered while it sleeps: a change of the set's mask by another thread wakes it)
+        let set = s as *const SignalSet as usize;
+        if !crate::sigsend::reading(set, true) {
+            return fail(ENOMEM);
+        }
+        let slept = Special::slept(crate::sig::wait_signalfd(&[(event, READABLE)], &s.mask));
+        crate::sigsend::reading(set, false);
+        if let Err(e) = slept {
             return fail(e);
         }
     }
@@ -832,7 +836,7 @@ pub unsafe extern "C" fn signalfd(fd: c_int, mask: *const u64, flags: c_int) -> 
         // (a new mask tells of what is pending in it again, as Linux wakes the descriptor)
         s.told.store(0, Ordering::SeqCst);
         s.since.store(crate::sig::sent_now(), Ordering::SeqCst);
-        crate::sig::publish_signals();
+        crate::sig::publish_signals(s);
         // (a signal sent to one thread alone is on no event: the sets that hold this look at it again)
         let sets = f.watchers.lock().list();
         crate::poll::tell(sets, f.uid, true);
