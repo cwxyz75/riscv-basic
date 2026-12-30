@@ -338,9 +338,9 @@ impl<H: Host> Shell<H> {
             if let Some(r) = prev_read {
                 self.host.close(r);
             }
-            for (pid, _) in &pids {
-                self.host.kill(*pid);
-            }
+            // (a job's own group goes with it, J6; a foreground stage has none recorded, so only the program is ended)
+            let started: Vec<_> = pids.iter().map(|(p, _)| *p).collect();
+            self.host.kill_job(&started);
             for (pid, _) in &pids {
                 self.host.wait(*pid);
             }
