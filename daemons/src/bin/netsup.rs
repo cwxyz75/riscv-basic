@@ -44,6 +44,7 @@ use rt::abi::rights::{DomainRights, Rights, VmoRights};
 use rt::abi::signals;
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
+use supervise::wait::{woken, Woken};
 use supervise::{Action, Policy, Supervisor};
 
 #[path = "../netshm.rs"]
@@ -491,6 +492,16 @@ fn stack_handles(h: &Held, ctl_end: u64) -> Result<Handles, Fail> {
     Ok(v)
 }
 
+/// The exit code for a wait that failed (WN7).
+const EXIT_WAIT: i32 = 30;
+
+/// A wait failed: said, and the code the supervisor ends with. The wait cannot be refused (WN3), so this is a defect, and the next wait would fail
+/// the same way at once.
+fn wait_failed(status: i32) -> i32 {
+    rt::println!("##NETSUP a wait failed: status {status}");
+    EXIT_WAIT
+}
+
 #[no_mangle]
 pub fn app_main() -> i32 {
     let env = match startup::read() {
@@ -642,6 +653,10 @@ pub fn app_main() -> i32 {
         // supervise nothing more: wait until the driver ends or the parent goes away
         loop {
             let w = sys::object_wait(p, signals::TERMINATED, sys::clock_get() + 200);
+            if let Err(status) = woken(w.status) {
+                sys::process_kill(p, -1);
+                return wait_failed(status);
+            }
             if w.status == 0 && w.a1 as u32 & signals::TERMINATED != 0 {
                 let code = sys::process_exit_code(p).a1 as i32;
                 rt::println!("##NETSUP child=netdrv exit={code}");
@@ -716,6 +731,16 @@ pub fn app_main() -> i32 {
         }
         let deadline = pending.iter().flatten().copied().min().unwrap_or(u64::MAX);
         let r = sys::port_wait(port, deadline);
+        let woke = match woken(r.status) {
+            Ok(w) => w,
+            Err(status) => {
+                // (nothing can be watched any more: the children do not run on unsupervised)
+                for c in [&mut drv, &mut netd, &mut dhcpc] {
+                    c.kill();
+                }
+                return wait_failed(status);
+            }
+        };
         let now2 = sys::clock_get();
         // restarts that are due
         let mut due = [false; 3];
@@ -751,7 +776,7 @@ pub fn app_main() -> i32 {
                 }
             }
         }
-        if r.status != 0 {
+        if woke == Woken::TimedOut {
             continue;
         }
         let key = r.a1 as u64;
@@ -1313,7 +1338,11 @@ fn rig_mode(h: &Held, parent: u64) -> i32 {
     let domain = h.dev.borrow().domain;
     loop {
         let w = sys::object_wait(domain, signals::DEVICE_FAULT, sys::clock_get() + 100);
-        if w.status == 0 {
+        let woke = match woken(w.status) {
+            Ok(woke) => woke,
+            Err(status) => return wait_failed(status),
+        };
+        if woke == Woken::Ready {
             loop {
                 let r = sys::iodomain_fault_read(domain);
                 if r.status != 0 {

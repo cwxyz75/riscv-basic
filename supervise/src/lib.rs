@@ -6,6 +6,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod console;
+pub mod wait;
+
 use falloc::{FVec, NoMemory, Reserved};
 
 pub type Time = u64;
