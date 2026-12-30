@@ -2097,9 +2097,9 @@ fn a_reply_with_no_handle_needs_no_room() {
 }
 
 #[test]
-fn a_threads_own_section_takes_no_reply() {
+fn a_threads_own_section_takes_no_reply_with_a_handle() {
     let mut w = world();
-    let (_, call, _) = answered_call(&mut w, 0, 1);
+    let (_, call, _) = answered_call(&mut w, 1, 1);
     let mut own = kcore::observe::Section::new_own().unwrap();
     std::mem::swap(&mut w.us.sec, &mut *own);
     assert_eq!(
@@ -2107,6 +2107,17 @@ fn a_threads_own_section_takes_no_reply() {
         Err((Status::NoMemory, None, None))
     );
     assert!(w.us.sec.answer().take_refused() && !call.kept.get());
+}
+
+/// WN8: a reply with no handle leaves no note, so the own section takes it as it is (a resumed call with the heap refusing).
+#[test]
+fn a_threads_own_section_takes_a_reply_with_no_handle() {
+    let mut w = world();
+    let (_, call, _) = answered_call(&mut w, 0, 1);
+    let mut own = kcore::observe::Section::new_own().unwrap();
+    std::mem::swap(&mut w.us.sec, &mut *own);
+    assert_eq!(call_reply(&mut w, &call, false), Ok((Some(4), Some(0))));
+    assert!(!w.us.sec.answer().take_refused());
 }
 
 /// A reply another read holds cannot be kept: the caller waits for that read again. A killed caller's call ends and waits for nothing.
