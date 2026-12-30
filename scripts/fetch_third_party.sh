@@ -28,7 +28,11 @@ while read -r name url file sha; do
     mirror="https://sources.buildroot.net/$name/$file"
     if ! curl -fsSL --retry 2 --connect-timeout 20 --max-time 300 -o "$f.part" "$url"; then
       echo "fetch: $name <- $url failed; trying $mirror"
-      curl -fsSL --retry 2 --connect-timeout 20 --max-time 300 -o "$f.part" "$mirror"
+      if ! curl -fsSL --retry 2 --connect-timeout 20 --max-time 300 -o "$f.part" "$mirror"; then
+        rm -f "$f.part"
+        echo "fetch: FAILED to download $name from $url and from $mirror" >&2
+        exit 1
+      fi
     fi
     mv "$f.part" "$f"
   fi
@@ -43,11 +47,14 @@ while read -r name url file sha; do
     echo "fetch: $name $file ok"
   fi
   if [ ! -d "$dir/src" ]; then
-    mkdir -p "$dir/src"
+    # (unpacked aside and moved into place, so an unpacking that was cut short is not taken for the sources)
+    rm -rf "$dir/src.part"
+    mkdir -p "$dir/src.part"
     case "$file" in
-      *.tar.gz|*.tar.bz2|*.tar.xz) tar -xf "$f" -C "$dir/src" --strip-components=1 ;;
-      *.zip) unzip -q "$f" -d "$dir/src" ;;
-      *) cp "$f" "$dir/src/$file" ;;
+      *.tar.gz|*.tar.bz2|*.tar.xz) tar -xf "$f" -C "$dir/src.part" --strip-components=1 ;;
+      *.zip) unzip -q "$f" -d "$dir/src.part" ;;
+      *) cp "$f" "$dir/src.part/$file" ;;
     esac
+    mv "$dir/src.part" "$dir/src"
   fi
 done < "$manifest"

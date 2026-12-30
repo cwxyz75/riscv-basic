@@ -882,6 +882,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -910,6 +912,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2

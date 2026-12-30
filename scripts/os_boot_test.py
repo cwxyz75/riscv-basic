@@ -1300,6 +1300,8 @@ SHARD_C_PREREQ = "fetch_the_program_image"
 # (the same list is in `init/src/bin/suite.rs`). None of them is a test whose marker a boot of shard a looks for (the disks, the interrupt object, the transcripts), so the shard's checks are
 # the plain ones, as shard c's. The tests carry `fetch_the_program_image` with them like shard c does.
 SHARD_D_TESTS = [
+    # (SGN's signal tests, moved from shard a on 2026-12-30: smoke a was cancelled at its 10 minutes on the signals gate, run 52770927033)
+    "a_refused_fork_ends_the_child_the_process_server_holds", "a_thousand_signals_to_a_stopped_program_are_not_lost_as_a_set",
     "a_c_program_passes_linux_sized_arguments", "fenced_writers_wake_at_the_walks_end_on_four_harts", "channel_call_takes_two_sections",
     "diagnostics_take_no_global_lock", "a_c_program_polls_1000_pipes_at_a_constant_cost", "memory_calls_take_no_global_lock", "a_fork_bomb_stops_at_the_allowance",
     "jobs_do_not_leak", "a_call_lends_its_priority_to_the_server", "a_thread_spawned_during_a_process_channel_install_is_covered",
@@ -1361,6 +1363,8 @@ SHARD_G_TESTS = [
 # on its first boot: it asks for a handle in a slot above 65,536 and found one below, in a table that had not been through `process_clone_handles_takes_windows_in_slices` first).
 # The same list is in `init/src/bin/suite.rs`.
 SHARD_H_TESTS = [
+    # (SGN9's chain of execs, moved from shard a on 2026-12-30: run 52770927033)
+    "a_chain_of_100_execs_holds_one_process",
     # (from shard f: smoke f took 561 of its 600 s on the sockets epic's gate, run 52423673952, this test 83 s of its 134 s of guest time; smoke h took 285 s)
     "memfsd_tmp_is_sized_from_the_ram_of_the_machine",
     "launcher_gives_each_program_its_own_account_on_fsd", "a_store_through_a_shared_mapping_reaches_the_disk",
@@ -1394,7 +1398,7 @@ SHARD_M_TESTS = [
     "an_idle_shell_makes_no_system_call_for_ten_seconds", "a_background_reader_stops_with_sigttin", "a_reader_that_loses_the_terminal_stops", "a_background_writer_stops_under_tostop", "sh_reports_no_memory_when_it_cannot_watch_a_pipe",
     "a_net_call_with_no_deadline_waits_for_the_stack", "thousands_of_threads_come_and_go", "a_disk_file_reads_the_same_through_read_and_a_mapping",
     "a_store_during_writeback_is_written_again", "an_unlinked_disk_file_keeps_its_data_for_the_holder_of_its_vmo", "a_read_only_open_cannot_write",
-    "fsd_cache_stays_within_its_limit", "fsd_cache_is_bounded_by_its_job", "fsd_out_of_memory_refuses_and_lives", "a_write_larger_than_the_dirty_budget_is_written_whole",
+    "fsd_cache_stays_within_its_limit", "fsd_cache_is_bounded_by_its_job", "a_write_larger_than_the_dirty_budget_is_written_whole",
     "a_fast_writer_waits_for_the_disk_and_finishes", "two_writers_over_the_limit_both_finish",
     "a_granted_writer_that_is_killed_does_not_hold_up_the_second_writer", "two_writers_asking_together_over_the_limit_both_finish",
     "a_writer_at_its_jobs_limit_copies_a_file_larger_than_the_limit", "a_steady_writer_does_not_starve_another_of_room",
@@ -1418,6 +1422,10 @@ SHARD_I_TESTS = [
 # down, a user of the images of the hello, conformance and fuzzer programs (shard a fetches them), a test about what the whole run left behind (`*_left_*`, `survives_init`), or a Lua test, so the
 # shard's checks are the plain ones, as shard g's. The same list is in `init/src/bin/suite.rs`.
 SHARD_J_TESTS = [
+    # (from shard m: smoke m took 512 s without its Open POSIX cases, run 52770927033; this test 69 s of it)
+    "fsd_out_of_memory_refuses_and_lives",
+    # (SGN's signal and exec tests, moved from shard a on 2026-12-30: run 52770927033)
+    "a_shell_job_that_execs_is_waited_for_to_its_end", "ten_thousand_queued_signals_arrive_in_order",
     "handle_calls_take_no_memory_lock", "object_calls_take_no_global_lock", "object_create_and_close_take_no_global_lock", "section_ends_take_no_heap",
     "ledger_charges_take_no_global_lock", "process_churn_takes_no_ancestor_job_lock", "ledger_paths_take_no_job_lock", "user_copies_take_no_global_lock",
     "full_path_calls_take_no_thread_table_lock", "switches_and_wakes_take_no_global_lock", "vmo_calls_take_no_global_lock", "faults_take_palloc_only_per_batch",

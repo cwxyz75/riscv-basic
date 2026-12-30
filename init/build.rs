@@ -143,7 +143,11 @@ fn build_c_archive(name: &str, sources: &[PathBuf], extra: &[String]) -> Option<
         if !ok {
             panic!("{} did not compile", src.display());
         }
-        watch(src);
+        // (a source this script wrote itself, under `OUT_DIR`, is newer than the run that wrote it: watched, it would have the script run and
+        // the whole crate compile again on every build. What it is made from is watched.)
+        if !src.starts_with(out.parent()?) {
+            watch(src);
+        }
         objs.push(obj);
     }
     let archive = out.join(format!("lib{name}.a"));
@@ -532,6 +536,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CC_RISCV");
     println!("cargo:rerun-if-changed=../libc/include");
     println!("cargo:rustc-check-cfg=cfg(have_c)");
+    println!("cargo:rustc-check-cfg=cfg(have_pts)");
     println!("cargo:rustc-check-cfg=cfg(have_lua)");
     println!("cargo:rustc-check-cfg=cfg(have_busybox)");
     println!("cargo:rustc-check-cfg=cfg(have_kilo)");
@@ -541,6 +546,7 @@ fn main() {
         println!("cargo:rustc-cfg=have_c");
         println!("cargo:rustc-link-arg-bin=ctest={}", archive.display());
         if let Some(p) = build_pts(&dir) {
+            println!("cargo:rustc-cfg=have_pts");
             // (`pts.c` names the table weakly, which pulls nothing out of an archive: take every member)
             println!("cargo:rustc-link-arg-bin=ctest=--whole-archive");
             println!("cargo:rustc-link-arg-bin=ctest={}", p.display());
