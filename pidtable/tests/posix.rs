@@ -501,3 +501,21 @@ fn a_group_outside_the_scope_is_not_there() {
     assert_eq!(t.groups_of(boxed, boxed).0, boxed);
     assert_eq!(t.setpgid(shell, job, boxed), Ok(()));
 }
+
+/// An `exec`: what was pending for the old image is the new program's, and `SIGCONT` to the one named does not run the old one's handler.
+#[test]
+fn pending_signals_go_with_an_exec() {
+    let mut t = Table::new(()).unwrap();
+    let p = run(&mut t, INIT, 0);
+    let a = run(&mut t, p, flags::FORK);
+    t.set_sets(a, bit(CONT), 0, bit(TERM)).unwrap();
+    let b = run(&mut t, a, 0);
+    t.set_sets(b, 0, 0, bit(TERM)).unwrap();
+    assert_eq!(t.raise(a, TERM), Act::Nothing);
+    t.forward(a, b).unwrap();
+    assert_eq!(t.info(a).unwrap().pending & bit(TERM), 0);
+    assert_ne!(t.info(b).unwrap().pending & bit(TERM), 0);
+    t.stopped(a, true);
+    assert_eq!(t.raise(a, CONT), Act::Resume);
+    assert_eq!(t.info(a).unwrap().pending & bit(CONT), 0);
+}

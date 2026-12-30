@@ -1063,9 +1063,19 @@ impl<T> Table<T> {
         if self.entry(child).is_none_or(|c| c.ppid != caller) {
             return Err(Error::NoProcess);
         }
+        let mut moved = 0;
         if let Some(e) = self.entry_mut(caller) {
             e.stands_for = child;
+            // (what is pending stays pending over an `exec`, sent to the old image or not)
+            moved = e.pending & !bit(SIGCHLD);
+            e.pending &= !moved;
+            e.sent &= !moved;
+            e.again &= !moved;
         }
+        if let Some(c) = self.entry_mut(child) {
+            c.pending |= moved;
+        }
+        self.mark_ready(child);
         Ok(())
     }
 
@@ -1092,11 +1102,8 @@ impl<T> Table<T> {
     /// pending until the connection's holder acknowledges it ([`Table::next_message`], [`Table::ack`]).
     pub fn raise(&mut self, target: Pid, sig: u32) -> Act {
         // (what cannot be caught or blocked is never passed on in place of the process named: it cannot be made immune by `forward`)
-        if sig == 0
-            || sig > 64
-            || target == INIT
-            || self.stands_for(target).is_some() && !unblockable(sig)
-        {
+        let stands_in = self.stands_for(target).is_some();
+        if sig == 0 || sig > 64 || target == INIT || stands_in && !unblockable(sig) {
             return Act::Nothing;
         }
         let Some(e) = self.entry_mut(target) else {
@@ -1122,7 +1129,9 @@ impl<T> Table<T> {
             e.pending &= !(bit(SIGCONT) & !e.sent);
             e.again &= !bit(SIGCONT);
         }
-        let handled = (e.caught | e.blocked) & b != 0 && sig != SIGKILL && sig != SIGSTOP;
+        // (the process named for one that stands in for it only does what none can prevent: the signal itself is the child's)
+        let handled =
+            !stands_in && (e.caught | e.blocked) & b != 0 && sig != SIGKILL && sig != SIGSTOP;
         if handled {
             if e.sent & b != 0 {
                 e.again |= b;
@@ -1245,15 +1254,19 @@ impl<T> Table<T> {
         if sid != my_sid || sid == pid {
             return Err(Error::Permission);
         }
-        if old == pgid {
-            return Ok(());
-        }
         // (a group made in a scope the caller does not see is not there for it)
         let exists = self
             .groups
             .get(&pgid)
             .filter(|g| pgid == pid || self.group_sees(caller, g))
             .map(|g| g.sid);
+        if old == pgid {
+            return if pgid == pid || exists.is_some() {
+                Ok(())
+            } else {
+                Err(Error::Permission)
+            };
+        }
         match exists {
             Some(s) if s == sid => {
                 self.groups
@@ -1281,6 +1294,13 @@ impl<T> Table<T> {
     fn group_sees(&self, caller: Pid, group: &Group) -> bool {
         self.entry(caller)
             .is_some_and(|e| self.scope_in_view(e.scope, group.scope))
+    }
+
+    /// Whether `caller` sees the group `pgid` (one made in its scope or one nested in it).
+    pub fn sees_group(&self, caller: Pid, pgid: Pid) -> bool {
+        self.groups
+            .get(&pgid)
+            .is_some_and(|g| self.group_sees(caller, g))
     }
 
     /// `pid`'s group and session as `caller` may know them: 0 for one made in a scope it does not see.
@@ -1554,7 +1574,7 @@ impl<T> Table<T> {
             return Some(Message::Ppid(if seen { e.ppid } else { 0 }));
         }
         if e.tell & tell::PGRP != 0 {
-            return Some(Message::Pgrp(e.pgid));
+            return Some(Message::Pgrp(self.groups_of(pid, pid).0));
         }
         let child = e.news_head;
         if child == 0 {

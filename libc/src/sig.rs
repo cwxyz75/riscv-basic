@@ -272,8 +272,9 @@ fn leaving() {
     if OWED.load(Ordering::Relaxed)
         && !crate::spawn::in_vfork_child()
         && OWED.swap(false, Ordering::Acquire)
+        && !crate::pids::publish()
     {
-        crate::pids::publish();
+        OWED.store(true, Ordering::Release);
     }
     let open = (PENDING.load(Ordering::SeqCst) | me.pending.load(Ordering::SeqCst))
         & !me.mask.load(Ordering::Relaxed);
@@ -663,8 +664,8 @@ pub(crate) fn recount(t: &SignalState) -> bool {
 
 /// The calling thread's mask has changed: the server is told if it matters to it.
 fn mask_changed() {
-    if recount(me()) {
-        crate::pids::publish();
+    if recount(me()) && !crate::pids::publish() {
+        OWED.store(true, Ordering::Release);
     }
 }
 
@@ -703,7 +704,9 @@ pub(crate) fn frame_returns(mask: u64) {
         OWED.store(true, Ordering::Release);
         return;
     }
-    crate::pids::publish();
+    if !crate::pids::publish() {
+        OWED.store(true, Ordering::Release);
+    }
 }
 
 /// The server has not been told of a change made where no lock could be taken: it is told as the outermost entry is left.
@@ -1120,7 +1123,10 @@ fn deliver_from(mut look: bool) -> Delivered {
         };
         if flags & SA_RESETHAND != 0 {
             child_sets(sig); // (a `vfork` child that took it has reset the disposition)
-            crate::pids::publish(); // (it is not caught any more, from before the handler runs)
+                             // (it is not caught any more, from before the handler runs)
+            if !crate::pids::publish() {
+                OWED.store(true, Ordering::Release);
+            }
         }
         if sig == SIGSTOP {
             // SIGSTOP cannot be caught, blocked or ignored (a blocked one never gets here: `take_ready` leaves it pending)
@@ -2027,14 +2033,13 @@ pub unsafe extern "C" fn sigaction(
         t.mask[sig as usize] = mask;
         t.flags[sig as usize] = flags;
     }
+    let now = (
+        t.handler[sig as usize],
+        t.mask[sig as usize],
+        t.flags[sig as usize],
+    );
     drop(t);
-    // (the server acts on what it was told: a handler it cannot be told of is not installed, or a signal would end the process for it)
-    if !act.is_null() && !crate::pids::publish() {
-        let mut t = TABLE.lock();
-        t.handler[sig as usize] = was.handler;
-        t.mask[sig as usize] = was.mask;
-        t.flags[sig as usize] = was.flags;
-        drop(t);
+    if !act.is_null() && !told_of(sig, now, (was.handler, was.mask, was.flags)) {
         errno::set(12);
         return -1;
     }
@@ -2042,6 +2047,23 @@ pub unsafe extern "C" fn sigaction(
         *old = was;
     }
     0
+}
+
+/// Tell the server of the disposition of `sig` just set to `now` (handler, mask, flags). It acts on what it was told, so a change it cannot
+/// be told of is undone (to `was`, unless another thread has changed it since), and told again later: else a signal could end a process for
+/// the handler it has. False then.
+fn told_of(sig: c_int, now: (usize, u64, i32), was: (usize, u64, i32)) -> bool {
+    if crate::pids::publish() {
+        return true;
+    }
+    let mut t = TABLE.lock();
+    let i = sig as usize;
+    if (t.handler[i], t.mask[i], t.flags[i]) == now {
+        (t.handler[i], t.mask[i], t.flags[i]) = was;
+    }
+    drop(t);
+    OWED.store(true, Ordering::Release);
+    false
 }
 
 #[no_mangle]
@@ -2058,22 +2080,14 @@ pub extern "C" fn signal(sig: c_int, h: Handler) -> Handler {
     before_disposition(sig);
     let mut t = TABLE.lock();
     let old = t.handler[sig as usize];
+    let was = (old, t.mask[sig as usize], t.flags[sig as usize]);
     child_sets(sig);
     discard_ignored(&mut t, sig);
     t.handler[sig as usize] = h;
     t.mask[sig as usize] = 0;
     t.flags[sig as usize] = SA_RESTART;
-    let (mask, flags) = (t.mask[sig as usize], t.flags[sig as usize]);
     drop(t);
-    if !crate::pids::publish() {
-        let mut t = TABLE.lock();
-        if t.handler[sig as usize] == h
-            && t.mask[sig as usize] == mask
-            && t.flags[sig as usize] == flags
-        {
-            t.handler[sig as usize] = old;
-        }
-        drop(t);
+    if !told_of(sig, (h, 0, SA_RESTART), was) {
         errno::set(12);
         return SIG_ERR;
     }
@@ -2120,6 +2134,14 @@ pub unsafe extern "C" fn sigprocmask(how: c_int, set: *const u64, old: *mut u64)
         let was = me.mask.swap(mask, Ordering::SeqCst);
         crate::sigsend::masks_changed(was);
         mask_changed();
+        // (what is newly blocked and the server could not be told of would still take its default action there)
+        if mask & !was != 0 && OWED.load(Ordering::Acquire) && !crate::pids::publish() {
+            me.mask.store(was, Ordering::SeqCst);
+            crate::sigsend::masks_changed(mask);
+            mask_changed();
+            errno::set(12);
+            return -1;
+        }
         // (what this unblocks may be at the server's connection)
         if was & !mask != 0 {
             crate::reactor::check();

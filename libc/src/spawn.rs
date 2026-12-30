@@ -95,6 +95,8 @@ struct Child {
 /// A thread asleep in a wait for a child: what it waits for and how it is woken. The word it sleeps on is in its control block, which
 /// lasts as long as the thread; an entry is gone before that ([`abandon_waits`]).
 struct Waiter {
+    /// Which wait this is (a thread may be in several, one in a handler run inside another).
+    id: u64,
     ask: Ask,
     thread: *const rt::tls::SignalState,
     /// It may sleep where only an interrupt wakes it (on the connection, or on the children's handles).
@@ -750,6 +752,9 @@ pub fn fork_child() {
     let me = crate::sig::me();
     me.child_waits.store(0, Ordering::SeqCst);
     me.child_word.fetch_add(1, Ordering::SeqCst);
+    for slot in &UNREAPED {
+        slot.store(0, Ordering::SeqCst);
+    }
     for c in old.all.values() {
         for h in [c.h, c.held] {
             if h != 0 {
@@ -1043,6 +1048,7 @@ fn start(
         Err(_) => {
             // E2BIG: the duplicated handles were not sent
             close_made(&hs);
+            gone();
             return Err(7);
         }
     };
@@ -1057,6 +1063,7 @@ fn start(
             }
             Err(e) => {
                 close_made(&hs);
+                gone();
                 return Err(e);
             }
         },
@@ -1391,8 +1398,9 @@ unsafe fn exec_with(
             // held is let go of: the program has its own (a pipe's reader must see the end when the program closes it). Not before:
             // a start that failed changes nothing, and not in a `vfork` child, which is its parent.
             let pidd = crate::pids::conn();
+            // (what the server holds for this process goes with the signals to come; what is already recorded here is passed on)
             if pidd != 0 && rt::pid::forward(pidd, pid as u32).is_ok() {
-                // (what is pending and blocked here stays pending over an `exec`: it is the program's)
+                crate::reactor::drain();
                 while let Some((sig, _)) = crate::sig::take_pending(!(1 << (SIGCHLD - 1))) {
                     let _ = rt::pid::kill(pidd, pid as c_int, sig as u32);
                 }
@@ -1730,7 +1738,7 @@ fn sleep_for_a_child(ask: Ask) -> Result<crate::sig::Wait, c_int> {
         crate::sigsend::first_thread();
     }
     let me = crate::sig::me();
-    let seen;
+    let (seen, id);
     {
         let mut g = CHILDREN.lock();
         // (looked at again with the lock, so that nothing recorded since the look is slept through)
@@ -1742,7 +1750,9 @@ fn sleep_for_a_child(ask: Ask) -> Result<crate::sig::Wait, c_int> {
         }
         seen = me.child_word.load(Ordering::SeqCst);
         me.child_waits.fetch_add(1, Ordering::SeqCst);
+        id = NEXT_SERIAL.fetch_add(1, Ordering::SeqCst);
         g.waiters.push(Waiter {
+            id,
             ask,
             thread: me,
             interrupted,
@@ -1752,8 +1762,8 @@ fn sleep_for_a_child(ask: Ask) -> Result<crate::sig::Wait, c_int> {
     let woken = crate::sig::wait_change((&me.child_word, seen), u64::MAX, true);
     {
         let mut g = CHILDREN.lock();
-        // (its own entry, the newest: a handler run in the wait may have waited too, and left none)
-        if let Some(i) = g.waiters.iter().rposition(|w| core::ptr::eq(w.thread, me)) {
+        // (its own entry; gone already if a wake took it)
+        if let Some(i) = g.waiters.iter().position(|w| w.id == id) {
             g.waiters.swap_remove(i);
         }
         // (a jump or the thread's end took the count with the entry)
@@ -1761,7 +1771,7 @@ fn sleep_for_a_child(ask: Ask) -> Result<crate::sig::Wait, c_int> {
             .child_waits
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
         // (woken for a child and not to look: the wake is another's)
-        if crate::cancel::interrupts() {
+        if crate::cancel::interrupts() || matches!(woken, crate::sig::Wait::NoRoom) {
             g.wake();
         }
     }

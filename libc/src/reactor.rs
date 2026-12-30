@@ -10,7 +10,8 @@
 //!
 //! **Locks.** `DRAIN` (one reader of the connection at a time, so that what it says is recorded in the order it was written). The order is
 //! `DRAIN`, then `spawn`'s `CHILDREN`, then `sig`'s `VFORK_SAVED`, then `sig`'s `TABLE` (each may be taken with those before it held, none
-//! with one after it). Nothing that holds `CHILDREN` or `TABLE` calls into this module. Nothing that blocks is done under `DRAIN`.
+//! with one after it). Nothing that holds `CHILDREN` or `TABLE` calls into this module. Nothing under `DRAIN` waits for a client or for time: the
+//! one call made under it (an `ACK` whose write was refused) is answered at once.
 
 use crate::sync::Mutex;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -87,6 +88,10 @@ pub fn look() {
 
 /// What there is to hear, for a call that asks: unless the signal thread hears it. With no process server, the children are looked at.
 pub fn check() {
+    // (a signal the server was not told is taken is not sent again until it is: told now, whoever reads the connection)
+    if UNACKED.load(Ordering::SeqCst) != 0 {
+        drain();
+    }
     if crate::pids::conn() == 0 {
         // (with a handler or without: a `SIGCHLD` that is blocked must be seen pending)
         if !crate::spawn::in_vfork_child() {
@@ -168,6 +173,7 @@ pub fn ring() {
 
 /// In a `fork` child: the copied handles are closed; it makes its own.
 pub fn fork_child() {
+    UNACKED.store(0, Ordering::SeqCst);
     let bell = BELL_EVENT.swap(0, Ordering::SeqCst);
     if bell != 0 {
         sys::handle_close(bell);

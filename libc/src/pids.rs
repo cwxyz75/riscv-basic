@@ -101,7 +101,7 @@ pub fn publish() -> bool {
     })
 }
 
-/// [`publish`] by the signal thread: not if another thread is telling (false), which it would wait for.
+/// [`publish`] by the signal thread: not if another thread is telling, which it would wait for. False: it has not been told.
 pub fn try_publish() -> bool {
     let c = conn();
     if c == 0 {
@@ -111,7 +111,10 @@ pub fn try_publish() -> bool {
         return false;
     };
     let now = crate::sig::sets();
-    if *told != now && rt::pid::sets(c, now.0, now.1, now.2).is_ok() {
+    if *told != now {
+        if rt::pid::sets(c, now.0, now.1, now.2).is_err() {
+            return false;
+        }
         *told = now;
     }
     true

@@ -564,7 +564,7 @@ impl Pidd {
     }
 
     fn retry(&mut self, pid: Pid) {
-        // (a set that cannot grow leaves the connection until its next request: `request` says it is writable)
+        // (a set that cannot grow leaves the connection until its next request, which always says it is writable)
         let _ = self.refused.try_insert(pid);
     }
 
@@ -691,7 +691,9 @@ impl Pidd {
         let target = match to {
             0 => Target::Group(self.table.info(me).map_or(0, |i| i.pgid)),
             -1 => Target::Scope(scope),
-            g => Target::Group(g.unsigned_abs()),
+            // (a group the caller names must be one it sees, whoever of it it sees)
+            g if self.table.sees_group(me, g.unsigned_abs()) => Target::Group(g.unsigned_abs()),
+            _ => return fail(self, status::NO_PROCESS),
         };
         // (only a call can be answered after its turns, and only calls bound how many there are)
         if rq.rid == 0 {
@@ -972,9 +974,9 @@ impl Pidd {
             }
             op::SETS => {
                 let res = self.table.set_sets(me, r.x[0], r.x[1], r.x[2]);
-                done(self, res.map_err(status_of));
-                // (after the answer: it may end or stop the caller)
+                // (before the answer: what a signal unblocked here does is done as the call returns)
                 self.held(me);
+                done(self, res.map_err(status_of));
             }
             op::SIGNAL => self.signal(rq, &r, me, scope),
             op::SETPGID => {
@@ -1129,10 +1131,9 @@ impl Service for Pidd {
             return self.reply(rq, r.txid, status::BAD_REQUEST, Answer::default());
         }
         if let Conn::Process(p) = conn {
-            // (a client that asks has read, or has room by now)
-            if self.refused.remove(&p) {
-                self.table.writable(p);
-            }
+            // (a client that asks has read, or has room by now; whether or not the set of the refused could hold it)
+            self.refused.remove(&p);
+            self.table.writable(p);
         }
         self.serve(rq, r, conn, hs);
         self.again();
