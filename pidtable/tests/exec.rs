@@ -607,7 +607,8 @@ fn children_over_exec_at_random_moments() {
     );
 }
 
-// ---- a refused `ACK`, `REAP` or ask during an `exec`: the C library gives the `exec` up (`ENOMEM`) and tells the server again ----
+// ---- a refused `ACK`, `REAP` or ask during an `exec`: the table's side only ----
+// The C library gives such an `exec` up (`ENOMEM`), because of what these show. No test here makes a refusal or runs the library.
 
 /// A running parent and, of it, a running process that blocks `USR1`.
 fn parent_and_one() -> (Table<()>, Pid, Pid) {
@@ -667,7 +668,7 @@ fn a_signal_whose_ack_was_refused_stays_with_the_image_that_took_it() {
 }
 
 #[test]
-fn a_child_whose_reap_was_refused_is_reaped_before_the_next_exec() {
+fn a_child_not_yet_reaped_is_listed_to_the_next_image_and_once_reaped_to_none() {
     let (mut t, parent, c) = parent_and_one();
     t.exit(c, 7, &mut |_, _| {});
     assert_eq!(written_to(&mut t, parent).len(), 1);
