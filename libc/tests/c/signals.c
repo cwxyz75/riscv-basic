@@ -350,8 +350,8 @@ int signals_test(int argc, char **argv) {
     /* a program that leaves the job's group for one of its own and takes the terminal with it (SGN10): `fg` still finds it */
     if (argc > 2 && strcmp(argv[2], "own-group") == 0) {
         signal(SIGTTOU, SIG_IGN);
-        if (setpgid(0, 0) != 0) { printf("setpgid %d\n", errno); return 1; }
-        if (tcsetpgrp(2, getpgrp()) != 0) { printf("tcsetpgrp %d\n", errno); return 1; }
+        if (setpgid(0, 0) != 0) { fprintf(stderr, "setpgid %d\n", errno); return 1; }
+        if (tcsetpgrp(2, getpgrp()) != 0) { fprintf(stderr, "tcsetpgrp %d\n", errno); return 1; }
         write(2, "own\n", 4);
         for (;;) pause();
     }
