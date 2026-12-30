@@ -7942,6 +7942,8 @@ pub fn port_unbind_core(
     key: u64,
 ) -> Result<(), Status> {
     prune_port(v, jobs, port_obj);
+    // (the slice may have left this key's binding dead: it is no key, `prune_key`)
+    prune_key(v, jobs, port_obj, key);
     loop {
         // (take 1: the binding's slot, its generation and its object, by its key; let go. Take 2, in `remove_binding`: its object's lock and the port's under
         // it, which look again at the slot's generation and the key and end it. A mismatch means another call bound or unbound that key between the takes
@@ -8178,6 +8180,7 @@ pub fn port_rearm_core(
     key: u64,
 ) -> Result<(), Status> {
     prune_port(v, jobs, port_obj);
+    prune_key(v, jobs, port_obj, key);
     let (at, obj) = with_port_v(v, port_obj, |p| {
         let at = p.find_key(key).ok_or(Status::InvalidArgs)?;
         Ok((at, p.binding(at).ok_or(Status::InvalidArgs)?.obj))

@@ -965,10 +965,11 @@ fn queueing_a_packet_settles_the_port_so_its_waiters_wake() {
 }
 
 /// WN3: a poll over the registry's own view is not refused for the dead bindings one call's pruning leaves (it prunes at most `RELEASE_UNITS`): it takes
-/// what is ready, here nothing and then the one live binding, and later calls prune the rest.
+/// what is ready, the one live binding, with dead ones still to prune; and a dead binding left so is no key to `port_rearm` or `port_unbind`.
 #[test]
 fn a_poll_of_a_port_with_more_dead_bindings_than_one_call_prunes_is_not_refused() {
-    let n = kcore::object::RELEASE_UNITS + 50;
+    // (each call below prunes `RELEASE_UNITS`: enough for the three of them to leave some)
+    let n = 3 * kcore::object::RELEASE_UNITS + 50;
     let mut jobs = Jobs::new();
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
@@ -996,12 +997,25 @@ fn a_poll_of_a_port_with_more_dead_bindings_than_one_call_prunes_is_not_refused(
         table.close(&mut reg, e).unwrap();
     }
     while !reg.release_step(kcore::object::RELEASE_UNITS) {}
-    let got = ipc::port_poll_many_in(&mut reg, &table, port, &mut jobs, 8, true).unwrap();
-    assert!(got.is_empty(), "nothing is ready: {got:?}");
     ipc::object_signal(&mut reg, &table, live, 0, MASK).unwrap();
     let got = ipc::port_poll_many_in(&mut reg, &table, port, &mut jobs, 8, true).unwrap();
     assert!(
         matches!(got[..], [PortItem::Signal { key, .. }] if key == n as u64),
         "the live binding: {got:?}"
     );
+    // (the chain is newest first or oldest first: a key from each end, one of them still dead and unpruned)
+    for key in [0, n as u64 - 1] {
+        assert_eq!(
+            ipc::port_rearm_in(&mut reg, &table, port, key, &mut jobs),
+            Err(Status::InvalidArgs),
+            "rearm of dead key {key}"
+        );
+        assert_eq!(
+            ipc::port_unbind_in(&mut reg, &table, port, key, &mut jobs),
+            Err(Status::InvalidArgs),
+            "unbind of dead key {key}"
+        );
+    }
+    let po = table.get(port).unwrap().obj;
+    ipc::port_audit(&reg, po).unwrap();
 }
