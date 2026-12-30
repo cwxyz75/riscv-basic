@@ -1,7 +1,8 @@
-# Draft spec amendments of 2026-12-30: wall-clock timers in the kernel (D41), and wording that no longer matches the `signals` epic
+# Spec amendments of 2026-12-30, as drafted and approved: wall-clock timers in the kernel (D41), and wording that no longer matches the `signals` epic
 
-**Not in any spec yet.** These are drafts for the owner's review. No spec file changes until the owner approves the text; then each goes
-to the end of its spec, word for word, with an approval paragraph. Specs and code were read on `origin/epic/signals` (8ac666e93). Nothing was run.
+**Approved by the owner, 2026-12-30** ("The other spec drafts are all approved."), as reported by the coordinating session, with the recommended answers to the six questions
+below (option A in draft 8). "Other" sets apart the texts on standard streams, which are not here. Each amendment goes to the end of its spec, word for word, with an approval paragraph
+(OD494 to OD496). Specs and code were read on `origin/epic/signals` (8ac666e93). Nothing was run.
 
 In each draft, a block quote under "Today" is the spec's own sentence, and the text between the lines is the proposed amendment.
 
