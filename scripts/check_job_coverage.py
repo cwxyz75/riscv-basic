@@ -203,6 +203,7 @@ def prebuilt_jobs(ci, makefile, action):
     bad = []
     blocks = {m.group(1): m.group(0) for m in re.finditer(r"^  ([a-z0-9-]+):\n(?:(?:    .*|  #.*)?\n)+", ci, re.M)}
     rules, variables = make_rules(makefile), make_vars(makefile)
+    built_for = {}  # {build job: (its target, the build commands of the targets that boot its images)}
     first = re.search(r"steps:\n((?:    .*\n|\n)*?)    - (?:name: [^\n]*\n      )?uses: actions/download-artifact", action)
     if not first or 'prebuilt_kernels.py result "$RESULT"' not in first.group(1) or "RESULT: ${{ inputs.result }}" not in first.group(1):
         bad.append("prebuilt-kernels: the first step must check the build job's result")
@@ -233,9 +234,9 @@ def prebuilt_jobs(ci, makefile, action):
             bad.append(f"ci.yml: {name}: it must `need` {dep}, and run (`!cancelled() &&`, without a condition on {dep}) so that it fails rather than being skipped")
         build = re.sub(r"(?m)^\s*#.*\n", "", blocks.get(dep, ""))
         pack = re.search(r"prebuilt_kernels\.py pack kernels\.tar (.*)$", build, re.M)
-        made = re.findall(r"^      - run: make ([\w-]+)$", build, re.M)
-        if "continue-on-error" in build or len(made) != 1:
-            bad.append(f"ci.yml: {dep} must run one `make` target, and forgive no step")
+        made = re.findall(r"^(?:      - |        )run: make ([\w-]+)$", build, re.M)
+        if "continue-on-error" in build or re.search(r"^\s*(?:- )?env:", build, re.M) or len(made) != 1:
+            bad.append(f"ci.yml: {dep} must run one `make` target, set no `env:` and forgive no step")
             continue
         if not pack or f"name: kernels-{art}\n" not in build or "needs: changes\n" not in build or "needs.changes.outputs.home == 'true'" not in build:
             bad.append(f"ci.yml: {name}: {dep} must pack and upload kernels-{art}, and run for every change one of its boot jobs runs for")
@@ -257,6 +258,7 @@ def prebuilt_jobs(ci, makefile, action):
                 bad.append(f"ci.yml: {name}: `make {run.group(1)}` must not run after the prebuilt-kernels step failed")
             builds, elves = booted_without_building(run.group(1), rules, variables, set())
             # (the build job's commands must hold the target's own, in the same order: the image it boots is the one it would have built here)
+            built_for.setdefault(dep, (made[0], set()))[1].update(build_commands(run.group(1), rules, set()))
             have = iter(build_commands(made[0], rules, set()))
             missing = [c for c in build_commands(run.group(1), rules, set()) if c not in have]
             if missing:
@@ -268,6 +270,11 @@ def prebuilt_jobs(ci, makefile, action):
                 bad.append(f"ci.yml: {name}: `make {run.group(1)}` boots {sorted(elves - packed)}, which {dep} does not pack")
         if not booted:
             bad.append(f"ci.yml: {name}: no `make` step after the prebuilt-kernels step")
+    # (and nothing else: a command no boot target has could write over an image one of them boots)
+    for dep, (target, wanted) in sorted(built_for.items()):
+        extra = [c for c in build_commands(target, rules, set()) if c not in wanted]
+        if extra:
+            bad.append(f"Makefile: `make {target}` ({dep}) builds with {extra}, which no target that boots its images runs")
     return bad
 
 
@@ -290,6 +297,9 @@ def prebuilt_self_test(ci, makefile, action):
         "a feature the build job lacks": (ci, makefile.replace("\tcd kernel && cargo build --features latency-trace --target-dir ../target/os-kbig\n", "\ttrue\n", 1), action),
         "another seed in the build job": (ci, makefile.replace("\tcd kernel && ABI_SHUFFLE_SEED=ab8-seed ", "\tcd kernel && ", 1), action),
         "a forgiven build job": (ci.replace("    name: kernel (build)\n", "    name: kernel (build)\n    continue-on-error: true\n"), makefile, action),
+        "a command of the build job's own": (ci, makefile.replace("os-prebuild: suite-sources kernel-main\n", "os-prebuild: suite-sources kernel-main\n\tcd kernel && cargo build --features fail-demo\n"), action),
+        "a second step in the build job": (ci.replace("      - run: make os-prebuild\n", "      - run: make os-prebuild\n      - name: more\n        run: make kernel-fail\n"), makefile, action),
+        "an environment of the build job's own": (ci.replace("      - run: make os-prebuild\n", "      - run: make os-prebuild\n        env:\n          KERNEL_LMA: '0x80600000'\n"), makefile, action),
         "a forgiven step": (ci, makefile, action + "      continue-on-error: true\n"),
     }
     for why, (c, m, a) in cases.items():
