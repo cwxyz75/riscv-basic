@@ -210,6 +210,7 @@ fn build_c_tests(dir: &str) -> Option<PathBuf> {
             Path::new(dir).join("../libc/tests/c/faults.c"),
             Path::new(dir).join("../libc/tests/c/sigasync.c"),
             Path::new(dir).join("../libc/tests/c/cancel.c"),
+            Path::new(dir).join("../libc/tests/c/timers.c"),
         ],
         &["-Wall".to_string()],
     )
@@ -251,6 +252,12 @@ fn build_pts(dir: &str) -> Option<PathBuf> {
     watch(&signals);
     watch(&signals_skipped);
     names.extend(pts_group(&root, &signals, &signals_skipped));
+    // SGN5: the timer and clock group: `ctest pts timers`
+    let timers = Path::new(dir).join("../libc/tests/c/pts.timers.list");
+    let timers_skipped = Path::new(dir).join("../libc/tests/c/pts.timers.skipped");
+    watch(&timers);
+    watch(&timers_skipped);
+    names.extend(pts_group(&root, &timers, &timers_skipped));
     let out = PathBuf::from(std::env::var("OUT_DIR").ok()?).join("pts_src");
     std::fs::create_dir_all(&out).ok()?;
     let mut files = Vec::new();
@@ -263,7 +270,7 @@ fn build_pts(dir: &str) -> Option<PathBuf> {
         std::fs::write(
             &w,
             format!(
-                "#include <time.h>\n#define localtime(t) ((struct tm *)0)\n#define main pts_main_{i}\n#include \"{}\"\n#undef main\n",
+                "#include <time.h>\n#define localtime(t) ((struct tm *)0)\n#define tst_process_state_wait3 pts_wait3_{i}\n#define main pts_main_{i}\n#include \"{}\"\n#undef main\n",
                 src.display()
             ),
         )

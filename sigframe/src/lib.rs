@@ -74,6 +74,8 @@ pub struct Info {
     pub errno: i32,
     pub code: i32,
     pub value: u64,
+    /// The word at offset 24: a timer's `si_value` (SGN5).
+    pub sigval: u64,
 }
 
 /// The parts of the `ucontext` that are not registers.
@@ -143,6 +145,7 @@ pub fn write(
     put32(f, 4, info.errno as u32);
     put32(f, 8, info.code as u32);
     put(f, 16, info.value);
+    put(f, 24, info.sigval);
     put(f, UC + UC_FLAGS, context.flags);
     put(f, UC + UC_LINK, context.link);
     put(f, UC + UC_STACK, context.stack_sp);

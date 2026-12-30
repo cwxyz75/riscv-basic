@@ -2321,10 +2321,14 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
         (Role::Process.to_u32(), Role::ServicePid.to_u32()),
         (65, 66)
     );
+    // SGN5: the read-only clock page and the step event
+    assert_eq!(Role::from_u32(67), Some(Role::Clock));
+    assert_eq!(Role::from_u32(68), Some(Role::ClockStep));
+    assert_eq!((Role::Clock.to_u32(), Role::ClockStep.to_u32()), (67, 68));
     // SGN9: the `Process` connection of a program an `exec` started
-    assert_eq!(Role::from_u32(67), Some(Role::ProcessExec));
-    assert_eq!(Role::ProcessExec.to_u32(), 67);
-    for retired in [61, 62, 63, 68] {
+    assert_eq!(Role::from_u32(69), Some(Role::ProcessExec));
+    assert_eq!(Role::ProcessExec.to_u32(), 69);
+    for retired in [61, 62, 63, 70] {
         assert_eq!(Role::from_u32(retired), None);
     }
     assert_eq!(

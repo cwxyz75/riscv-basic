@@ -1,9 +1,8 @@
 #ifndef _OS_SYS_TIMERFD_H
 #define _OS_SYS_TIMERFD_H
-/* Linux's timerfd (EPL2, OD280), with its numbers, over a kernel timer. CLOCK_MONOTONIC, CLOCK_BOOTTIME and CLOCK_REALTIME are
- * accepted; the C library has no wall clock yet, so CLOCK_REALTIME reads as CLOCK_MONOTONIC does (as `clock_gettime` says).
- * TFD_TIMER_CANCEL_ON_SET is EINVAL: there is no notice of a step of the wall clock. A program started with `posix_spawn` or `exec`
- * does not get one. */
+/* Linux's timerfd (EPL2, OD280), with its numbers, over a kernel timer. CLOCK_MONOTONIC, CLOCK_BOOTTIME and CLOCK_REALTIME. An absolute
+ * CLOCK_REALTIME time is turned again at each step of the wall clock by the process that armed it (SGN5); TFD_TIMER_CANCEL_ON_SET has the step
+ * cancel it (the read is ECANCELED), in that process. */
 #include <time.h>
 
 #define TFD_NONBLOCK 04000

@@ -10,6 +10,16 @@ SIGUSR1 and SIGUSR2 are pending, we can fork
 Test passed
 fork/12-1: exit 0
 [??:??:??]
+All interval timers are set.
+[??:??:??]
+All interval timers are set.
+[??:??:??]
+Test passed
+fork/13-1: exit 0
+[??:??:??]
+Test passed
+fork/18-1: exit 0
+[??:??:??]
 Test passed
 fork/3-1: exit 0
 [??:??:??]
@@ -22,4 +32,4 @@ Test PASSED
 pthread_atfork/1-1: exit 0
 Test PASSED
 pthread_atfork/2-1: exit 0
-pts: 6 of 6 passed
+pts: 8 of 8 passed

@@ -1,10 +1,16 @@
-//! The wall-clock model (FS-SPEC section 7). `clockd` reads a hardware RTC and the kernel's monotonic clock together
-//! (`sync`) and answers `now(mono)` from them. The answer **never goes backwards**: if a later reading says the clock was
-//! ahead of the truth, the surplus is slewed away at half speed (the answer advances at least half as fast as real time
-//! until the surplus is gone) instead of stepping back. A forward correction is applied at once. All arithmetic is
-//! saturating or in `u128`, so it holds for any value a `u64` of nanoseconds can carry.
+//! The wall-clock model (FS-SPEC section 7). `clockd` reads a hardware RTC and the kernel's monotonic clock together and publishes the result as
+//! the clock page ([`page`]), from which every program computes the time. Between steps the time never goes backwards; a correction is a **step**,
+//! a new generation of the page, which the programs are told of (SGN5: no slewing). A reading that differs from the page by less than
+//! [`STEP_MIN`] is left alone.
 #![no_std]
 #![forbid(unsafe_code)]
+
+pub mod page;
+
+use page::Params;
+
+/// A reading of the source closer to the clock than this changes nothing: the RTC and the monotonic clock are read one after the other.
+pub const STEP_MIN: u64 = 100_000_000;
 
 /// How far to trust the time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,30 +19,25 @@ pub enum Quality {
     Unset,
     /// Read from a hardware clock.
     FromRtc,
-    /// Set by a time-synchronisation client.
+    /// Set by a client that may, or by a time-synchronisation one.
     Synced,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct ClockModel {
-    /// Wall nanoseconds at `mono0`, per the latest reading.
-    base: u64,
-    mono0: u64,
-    /// Nanoseconds by which answers run ahead of `base + (mono - mono0)`, still to be slewed away.
-    ahead: u64,
-    /// The monotonic time `ahead` was last reduced at.
-    last_mono: u64,
+    params: Params,
     quality: Quality,
 }
 
 impl ClockModel {
-    /// A clock with no source: `now(m)` is `m` (counting from the epoch at boot).
-    pub fn unset(mono: u64) -> ClockModel {
+    /// A clock with no source: the wall time is the monotonic time.
+    pub fn unset() -> ClockModel {
         ClockModel {
-            base: 0,
-            mono0: mono,
-            ahead: 0,
-            last_mono: mono,
+            params: Params {
+                generation: 0,
+                offset: 0,
+                ppb: 0,
+            },
             quality: Quality::Unset,
         }
     }
@@ -45,31 +46,39 @@ impl ClockModel {
         self.quality
     }
 
-    fn estimate(&self, mono: u64) -> u64 {
-        self.base.saturating_add(mono.saturating_sub(self.mono0))
+    /// What the page is to say.
+    pub fn params(&self) -> Params {
+        self.params
     }
 
-    /// Surplus left at `mono` after slewing from `last_mono`.
-    fn ahead_at(&self, mono: u64) -> u64 {
-        let dt = mono.saturating_sub(self.last_mono);
-        self.ahead.saturating_sub(dt / 2)
-    }
-
-    /// The wall time at monotonic time `mono` (which must not go backwards between calls; if it does the answer holds).
+    /// The wall time at monotonic time `mono`.
     pub fn now(&self, mono: u64) -> u64 {
-        let mono = mono.max(self.last_mono);
-        self.estimate(mono).saturating_add(self.ahead_at(mono))
+        self.params.wall(mono)
     }
 
-    /// A reading: the source says it is `wall` at monotonic time `mono`. `quality` is `FromRtc` or `Synced`.
-    pub fn sync(&mut self, wall: u64, mono: u64, quality: Quality) {
-        let mono = mono.max(self.last_mono);
-        let shown = self.now(mono);
-        self.base = wall;
-        self.mono0 = mono;
-        self.last_mono = mono;
-        self.quality = quality;
-        // behind what clients have seen: keep the difference as a surplus to slew; ahead of it: step forward
-        self.ahead = shown.saturating_sub(wall);
+    fn step(&mut self, wall: u64, mono: u64) {
+        self.params.offset = self.params.offset_for(wall, mono);
+        self.params.generation = self.params.generation.wrapping_add(1);
+    }
+
+    /// The hardware clock says it is `wall` at monotonic time `mono`: a step if it is [`STEP_MIN`] or more away, and nothing once the time has
+    /// been set by a client ([`set`](Self::set) outranks the device). True if the clock stepped.
+    pub fn sync(&mut self, wall: u64, mono: u64) -> bool {
+        if self.quality == Quality::Synced {
+            return false;
+        }
+        let first = self.quality == Quality::Unset;
+        self.quality = Quality::FromRtc;
+        if !first && self.now(mono).abs_diff(wall) < STEP_MIN {
+            return false;
+        }
+        self.step(wall, mono);
+        true
+    }
+
+    /// `clock_settime`: it is `wall` at monotonic time `mono`. Always a step.
+    pub fn set(&mut self, wall: u64, mono: u64) {
+        self.quality = Quality::Synced;
+        self.step(wall, mono);
     }
 }

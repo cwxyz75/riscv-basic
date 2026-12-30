@@ -603,13 +603,14 @@ pub fn scan_if_caught() {
 /// No process server: bind every child that runs on `port`, for what it has next to say. False: there is no room.
 pub(crate) fn bind_children(port: u64, key: u64) -> bool {
     let mut ok = true;
-    for c in CHILDREN.lock().all.values().filter(|c| c.h != 0) {
+    // (a port takes one binding a key: each child has its own, from `key` up)
+    for (n, c) in (0u64..).zip(CHILDREN.lock().all.values().filter(|c| c.h != 0)) {
         let other = if matches!(c.stop, Stop::Stopped { .. }) {
             signals::RESUMED
         } else {
             signals::STOPPED
         };
-        ok &= sys::port_bind(port, c.h, signals::TERMINATED | other, key).status == 0;
+        ok &= sys::port_bind(port, c.h, signals::TERMINATED | other, key + n).status == 0;
     }
     ok
 }
@@ -1476,13 +1477,19 @@ unsafe fn exec_start(
     };
     // the program is named by the file; `argv[0]` is what the program sees (an applet name, usually). Every descriptor not marked close-on-exec crosses (a
     // standard stream marked close-on-exec is not passed: the program sees it closed), and so does the working directory.
-    start(
-        &name,
-        &args,
-        &env,
-        Spawned::of_table()?.passing()?,
-        Unsent(0),
-    )
+    let mut passing = Spawned::of_table()?.passing()?;
+    // (`alarm` runs on in the program; a `vfork` child has none of its own)
+    let alarm = if in_vfork_child() {
+        None
+    } else {
+        crate::ptimer::alarm_take()
+    };
+    passing.alarm = alarm;
+    let started = start(&name, &args, &env, passing, Unsent(0));
+    if let (Err(_), Some((deadline, period))) = (&started, alarm) {
+        crate::ptimer::alarm_inherit(deadline, period);
+    }
+    started
 }
 
 /// The program's strings for `/proc`: each argument and then each environment string, its length before it.
@@ -1547,6 +1554,9 @@ unsafe fn exec_in_place(
     crate::reactor::drain();
     let (_, ignored, _) = crate::sig::sets();
     let blocked = crate::sig::me().mask.load(Ordering::Relaxed);
+    // (the alarm is the PID's: stopped here, armed by the program once it has the PID, or armed again if it never does, so it fires once)
+    let alarm = crate::ptimer::alarm_take();
+    passing.alarm = alarm;
     passing.keep = Some(Keep {
         blocked,
         ignored,
@@ -1556,6 +1566,9 @@ unsafe fn exec_in_place(
     let failed = |e: c_int| {
         // (what the server kept is this process's again. An answer of BAD_REQUEST is an exec it has given up itself)
         let _ = rt::pid::exec_abort(pidd);
+        if let Some((deadline, period)) = alarm {
+            crate::ptimer::alarm_inherit(deadline, period);
+        }
         crate::reactor::drain();
         e
     };
@@ -1602,6 +1615,8 @@ unsafe fn exec_with(
             // **No process server** (a test's program): there is no PID to move, so this process waits for the program and ends with its
             // status. The program has started, so what this process held is let go of: the program has its own (a pipe's reader must see the
             // end when the program closes it).
+            // (this process's timers are over: `alarm`'s time is the program's now)
+            crate::ptimer::release_for_exec();
             crate::fd::release_for_exec();
             loop {
                 match crate::sig::wait_any(&[(h, signals::TERMINATED)], u64::MAX, true) {

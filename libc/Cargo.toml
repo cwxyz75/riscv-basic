@@ -10,6 +10,7 @@ name = "oslibc"
 [dependencies]
 abi = { path = "../abi" }
 cfmt = { path = "../cfmt" }
+clockmodel = { path = "../clockmodel" }
 proto = { path = "../proto" }
 falloc = { path = "../falloc" }
 rt = { path = "../rt", features = ["heap"] }
