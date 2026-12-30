@@ -426,7 +426,9 @@ impl<H: Host> Shell<H> {
                 which.push(i);
             }
         }
-        let (k, st) = self.host.wait_any(&pids);
+        let Some((k, st)) = self.host.wait_any(&pids) else {
+            return Err(self.interrupt_failure());
+        };
         let jref = &jobs[which[k]];
         {
             let mut s = jref.borrow_mut();

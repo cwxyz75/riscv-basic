@@ -728,6 +728,20 @@ def sec_basics(s):
     time.sleep(0.5)
     step(b"\x03", [b"^C", b"[exit -2002]"], "and Ctrl-C reaches it")
     s.wait_for_prompt = True
+    # Ctrl-C while the shell's own command reads the terminal ends that command, and nothing that is started after it
+    s.p.stdin.write(b"lines\n")
+    s.p.stdin.flush()
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    s.p.stdin.write(b"\x03")
+    s.p.stdin.flush()
+    for want in (b"$ lines", b"^C"):
+        line = s.next_line("Ctrl-C ends the builtin's read")
+        if line != want:
+            fail(s, f"an interrupted read: expected {want!r}, got {line!r}")
+    s.wait_for_prompt = True
+    s.prompt()
+    step(b"busybox echo after\n", [b"$ busybox echo after", b"after"], "a program after an interrupted read runs")
     step(b"ctest signals foreground\n", [b"$ ctest signals foreground", b"foreground 1 1", b"own group 0", b"no such group 1"], "tcgetpgrp and tcsetpgrp of a C program")
     # SGN10 (OD436): the escape key ends a program that turned ISIG off and blocked every signal; at the prompt it does nothing
     step(b"ctest signals deaf\n", [b"$ ctest signals deaf", b"deaf"], "a program in raw mode that blocks every signal")

@@ -117,8 +117,9 @@ pub trait Host {
     fn wait(&mut self, pid: Pid) -> i32;
     /// The status of a program that has ended (and forget it), `None` while it runs.
     fn try_wait(&mut self, pid: Pid) -> Option<i32>;
-    /// Wait for the first of the programs to end: its index in `pids` and its status (which is forgotten).
-    fn wait_any(&mut self, pids: &[Pid]) -> (usize, i32);
+    /// Wait for the first of the programs to end: its index in `pids` and its status (which is forgotten). `None`: an interrupt or a
+    /// hang-up ended the wait, and every program is as it was.
+    fn wait_any(&mut self, pids: &[Pid]) -> Option<(usize, i32)>;
     /// Wait at most `ms` milliseconds; an interrupt ends the wait early.
     fn wait_timeout(&mut self, pid: Pid, ms: u64) -> WaitOutcome;
 

@@ -252,7 +252,7 @@ impl Console {
         let mut told = 0;
         if keys & ttysig::INT != 0 {
             told |= owner::INTERRUPT;
-            if self.tty.mode() & ctl::mode::ECHO == 0 {
+            if self.tty.mode() & (ctl::mode::ECHO | ctl::mode::ICANON) == 0 {
                 told |= owner::SILENT;
             }
         }

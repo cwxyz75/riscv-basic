@@ -395,7 +395,11 @@ impl<H: Host> Shell<H> {
         let mut chunk = [0u8; 4096];
         loop {
             match self.host.read(self.io.stdin, &mut chunk) {
-                Ok(0) => break,
+                // (a host ends the input for an interrupt as well)
+                Ok(0) => {
+                    self.poll_interrupt()?;
+                    break;
+                }
                 Ok(n) => {
                     if bytes.len() + n > self.cap {
                         return Err(error("input too large"));

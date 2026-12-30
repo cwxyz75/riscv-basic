@@ -154,6 +154,8 @@ struct Os {
     consuming: u32,
     /// The terminal hung up: no more is read from it, and the shell ends when its foreground job has.
     hung: bool,
+    /// [`Host::interrupted`] has said the hang-up.
+    hung_said: bool,
     /// Programs may start programs (OD118): the default; each program's channel is below.
     spawn_grant: bool,
     /// The spawn channel of each running program, by pid, and the programs started by programs (the handle of each, by pid, indexed by the chain's root).
@@ -612,7 +614,10 @@ impl Os {
         }
         // (kept whoever looked: it is said once)
         self.hung |= bits & ctl::owner::HANGUP != 0;
-        self.unechoed |= bits & ctl::owner::SILENT != 0;
+        // (of the last interrupt heard: an earlier one has had its say)
+        if bits & ctl::owner::INTERRUPT != 0 {
+            self.unechoed = bits & ctl::owner::SILENT != 0;
+        }
         bits
     }
 
@@ -776,6 +781,10 @@ impl Os {
         for p in &self.fg_members {
             if let Some(&h) = self.procs.get(p) {
                 sys::process_kill(h, -1);
+                // (one that replaced itself by `exec` and left the group)
+                if self.execs.contains_key(p) {
+                    rt::pid::kill(self.pidd, *p as i32, 9).ok();
+                }
             }
         }
     }
@@ -2929,16 +2938,20 @@ impl Host for Os {
         Some(self.reap(pid.0, h))
     }
 
-    fn wait_any(&mut self, pids: &[Pid]) -> (usize, i32) {
+    fn wait_any(&mut self, pids: &[Pid]) -> Option<(usize, i32)> {
         // there is no wait-for-many call yet (work/): look at each, then sleep a little
         loop {
             for (i, p) in pids.iter().enumerate() {
-                if self.hung || !self.procs.contains_key(&p.0) {
-                    return (i, -1);
+                if !self.procs.contains_key(&p.0) {
+                    return Some((i, -1));
                 }
                 if let Some(st) = self.try_wait(*p) {
-                    return (i, st);
+                    return Some((i, st));
                 }
+            }
+            self.poll_ctl();
+            if core::mem::take(&mut self.interrupt) || self.hung {
+                return None;
             }
             io::nap(2);
         }
@@ -3344,8 +3357,10 @@ impl Host for Os {
 
     fn interrupted(&mut self) -> bool {
         self.poll_ctl();
-        // (a hang-up is said for good: a script that caught the interrupt hears it again)
-        core::mem::take(&mut self.interrupt) || self.hung
+        // (a hang-up is one interrupt here, so that a second look while cleaning up does not take it for a second one (J9); the waits
+        // and reads look at `hung` themselves)
+        core::mem::take(&mut self.interrupt)
+            || (self.hung && !core::mem::replace(&mut self.hung_said, true))
     }
 
     fn pipeline(&mut self, foreground: bool) {
@@ -3816,6 +3831,7 @@ pub fn app_main() -> i32 {
         starting: false,
         consuming: 0,
         hung: false,
+        hung_said: false,
         spawn_grant: true,
         chains: shell_core::chains::Chains::new(),
         pending_broker: None,

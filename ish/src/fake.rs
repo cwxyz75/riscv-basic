@@ -384,7 +384,7 @@ impl Host for FakeHost {
         }
     }
 
-    fn wait_any(&mut self, pids: &[Pid]) -> (usize, i32) {
+    fn wait_any(&mut self, pids: &[Pid]) -> Option<(usize, i32)> {
         let mut best: Option<(usize, u64)> = None;
         for (i, p) in pids.iter().enumerate() {
             let ends = self.statuses.get(&p.0).map_or(0, |&(_, e)| e);
@@ -394,7 +394,7 @@ impl Host for FakeHost {
         }
         let (i, _) = best.unwrap_or((0, 0));
         let st = self.wait(pids[i]);
-        (i, st)
+        Some((i, st))
     }
 
     fn wait_timeout(&mut self, pid: Pid, ms: u64) -> WaitOutcome {
