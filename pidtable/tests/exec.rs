@@ -606,3 +606,108 @@ fn children_over_exec_at_random_moments() {
         "{execs} {waits} {gone} {vfork_ends}"
     );
 }
+
+// ---- a refused `ACK`, `REAP` or ask during an `exec`: the table's side only ----
+// The C library gives such an `exec` up (`ENOMEM`), because of what these show. No test here makes a refusal or runs the library.
+
+/// A running parent and, of it, a running process that blocks `USR1`.
+fn parent_and_one() -> (Table<()>, Pid, Pid) {
+    let mut t = Table::new(()).unwrap();
+    let parent = t.reserve(INIT, 0, ()).unwrap();
+    t.bind(parent).unwrap();
+    let c = t.reserve(parent, 0, ()).unwrap();
+    t.bind(c).unwrap();
+    t.set_sets(c, 0, 0, bit(USR1)).unwrap();
+    (t, parent, c)
+}
+
+/// Write everything owed, and say what was written to `to`.
+fn written_to(t: &mut Table<()>, to: Pid) -> Vec<Message> {
+    let mut out = Vec::new();
+    for _ in 0..64 {
+        let Some((pid, m)) = t.next_message() else {
+            return out;
+        };
+        t.written(pid, m, &mut |_, _| {});
+        if pid == to {
+            out.push(m);
+        }
+    }
+    panic!("the writing ends");
+}
+
+fn listed(t: &mut Table<()>, parent: Pid) -> Vec<(Pid, ChildState)> {
+    let mut out = Vec::new();
+    let next = t.children_page(parent, 0, 8, &mut |c| out.push((c.pid, c.state)));
+    assert_eq!(next, 0);
+    out
+}
+
+#[test]
+fn a_signal_whose_ack_was_refused_stays_with_the_image_that_took_it() {
+    let (mut t, _, c) = parent_and_one();
+    t.raise(c, USR1);
+    assert_eq!(written_to(&mut t, c), [Message::Signal(USR1)]);
+    // the `ACK` is refused: the `exec` is given up, and nothing is written again to the image that has the signal
+    t.exec_prepare(c).unwrap();
+    t.exec_abort(c);
+    assert_eq!(written_to(&mut t, c), []);
+    assert_ne!(t.info(c).unwrap().pending & bit(USR1), 0);
+    // told then, the next `exec` has nothing of it to deliver a second time
+    t.ack(c, bit(USR1));
+    t.exec_prepare(c).unwrap();
+    t.exec_commit(c, bit(USR1), 0).unwrap();
+    assert_eq!(written_to(&mut t, c), []);
+    assert_eq!(t.info(c).unwrap().pending, 0);
+    // (a commit with the `ACK` still owed would have: which is why there is none)
+    t.raise(c, USR1);
+    assert_eq!(written_to(&mut t, c), [Message::Signal(USR1)]);
+    t.exec_prepare(c).unwrap();
+    t.exec_commit(c, bit(USR1), 0).unwrap();
+    assert_eq!(written_to(&mut t, c), [Message::Signal(USR1)]);
+}
+
+#[test]
+fn a_child_not_yet_reaped_is_listed_to_the_next_image_and_once_reaped_to_none() {
+    let (mut t, parent, c) = parent_and_one();
+    t.exit(c, 7, &mut |_, _| {});
+    assert_eq!(written_to(&mut t, parent).len(), 1);
+    // waited for, and the `REAP` refused: the `exec` is given up, for a later image would be given the child again
+    t.exec_prepare(parent).unwrap();
+    t.exec_abort(parent);
+    assert_eq!(written_to(&mut t, parent), []);
+    t.exec_prepare(parent).unwrap();
+    t.exec_commit(parent, 0, 0).unwrap();
+    assert_eq!(listed(&mut t, parent), [(c, ChildState::Ended(7))]);
+    // told, it is gone for every image after
+    assert!(t.reap(parent, c, &mut |_, _| {}));
+    t.exec_prepare(parent).unwrap();
+    t.exec_commit(parent, 0, 0).unwrap();
+    assert_eq!(listed(&mut t, parent), []);
+}
+
+#[test]
+fn what_a_refused_ask_left_held_comes_once_after_a_failed_exec_or_a_committed_one() {
+    for commit in [false, true] {
+        let (mut t, _, c) = parent_and_one();
+        t.raise(c, USR1);
+        // (no room to write it: held, to be asked for, and the asking refused)
+        t.hold(c);
+        t.exec_prepare(c).unwrap();
+        assert_eq!(t.fetch(c, 0, &mut |_, _| {}), (None, 0));
+        assert_eq!(written_to(&mut t, c), []);
+        if commit {
+            t.exec_commit(c, bit(USR1), 0).unwrap();
+            // the new connection was refused nothing: it is written
+            assert_eq!(written_to(&mut t, c), [Message::Signal(USR1)]);
+            assert_eq!(t.fetch(c, 0, &mut |_, _| {}), (None, 0));
+        } else {
+            t.exec_abort(c);
+            assert_eq!(written_to(&mut t, c), [Message::Ask]);
+            let got = t.fetch(c, 0, &mut |_, _| {});
+            assert_eq!(got, (Some(Message::Signal(USR1)), 1));
+            assert_eq!(t.fetch(c, 1, &mut |_, _| {}), (None, 1));
+            assert_eq!(written_to(&mut t, c), []);
+        }
+    }
+}

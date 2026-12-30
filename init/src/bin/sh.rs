@@ -1338,19 +1338,20 @@ impl Os {
         let txid = proto::file::peek_txid(msg).unwrap_or(0);
         // (set when the asker's broker, and with it its channel, was closed for want of room: nothing is written to a number that may be reused)
         let gone = core::cell::Cell::new(false);
+        // (a program whose asker cannot be given it is ended, not only let go of: SV2, as the launcher does)
+        let end = |h: Option<u64>| {
+            if let Some(x) = h {
+                sys::process_kill(x, -1);
+                sys::handle_close(x);
+            }
+        };
         let reply = |status: i32, pid: u32, h: Option<u64>| {
             if gone.get() {
-                if let Some(x) = h {
-                    sys::handle_close(x);
-                }
-                return;
+                return end(h);
             }
             let Ok(m) = proto::spawn::encode_reply(txid, status, pid) else {
-                // (no heap for the 16 bytes: the request stays unanswered and its caller times out; a handle is not left)
-                if let Some(x) = h {
-                    sys::handle_close(x);
-                }
-                return;
+                // (no heap for the 16 bytes: the request stays unanswered; the program is not left)
+                return end(h);
             };
             let hv: &[u64] = match &h {
                 Some(x) => core::slice::from_ref(x),
@@ -1359,9 +1360,7 @@ impl Os {
             // (a call that has ended, CALLER_GONE, had the handles closed by the kernel)
             let st = rt::service::answer(ch, rid, &m, hv).status;
             if st != 0 && st != Status::CallerGone.code() {
-                if let Some(x) = h {
-                    sys::handle_close(x);
-                }
+                end(h);
             }
         };
         // (LLIM3: the strings of a request over the inline limit are in a VMO, its fourth handle: read here, once, and the handle closed)
@@ -2830,6 +2829,8 @@ impl Os {
                 // (the launcher may have bound it before it failed: that entry is let go)
                 if own_pid != 0 && self.pidd != 0 {
                     rt::pid::reap(self.pidd, own_pid, 0);
+                    // (a reply there was no memory to take leaves it running: it is killed)
+                    let _ = rt::pid::signal(self.pidd, own_pid, 9);
                 }
                 if e == proto::file::status::ABI_MISMATCH {
                     // (the requester's `posix_spawn` says ENOEXEC, AC1b)

@@ -31,8 +31,9 @@
 //! **What is shared and what is not.** Handles are the same objects (a pipe or a connection to a file server is one for both; file requests are
 //! `channel_call`s that pick their own replies, `rt::fs`, `spawn.rs`), open files share their offsets (a file's stream is the same object in both, `fd.rs`), `MAP_SHARED` mappings are the same
 //! pages. Everything else is copied at the moment of the call: memory, the signal handlers and mask (pending signals and alarms are not), the
-//! environment, the buffers of standard I/O. **Sockets** (`socket()`) are inherited like any descriptor (SKT3): a connection, a listener and a datagram endpoint are handles of the stack's own objects, the same for both processes, and the stack's record of them (addresses, error, options) is the same too. The flags (`O_NONBLOCK`, `shutdown(SHUT_RD)`) are the description's event, shared. What a process remembers of a socket (the time-outs, a positive `SO_LINGER` time) is copied: each side's own after the `fork`. The connection to the network stack is shared (the kernel gives each call its own reply); **A `fork` from a signal handler** that interrupted a call holding one of a socket's locks (`ctl`, `shared`, `rx`, `tx`) gives the child that lock held: if the child uses that socket inside the handler it waits for ever, as the parent would (a `fork` is refused with a second thread, so no other thread can hold one); pipes and standard streams are handles and work. A child that outlives its parent is ended with it (the
-//! parent's process handle is the one whose closing ends a created process).
+//! environment, the buffers of standard I/O. **Sockets** (`socket()`) are inherited like any descriptor (SKT3): a connection, a listener and a datagram endpoint are handles of the stack's own objects, the same for both processes, and the stack's record of them (addresses, error, options) is the same too. The flags (`O_NONBLOCK`, `shutdown(SHUT_RD)`) are the description's event, shared. What a process remembers of a socket (the time-outs, a positive `SO_LINGER` time) is copied: each side's own after the `fork`. The connection to the network stack is shared (the kernel gives each call its own reply); **A `fork` from a signal handler** that interrupted a call holding one of a socket's locks (`ctl`, `shared`, `rx`, `tx`) gives the child that lock held: if the child uses that socket inside the handler it waits for ever, as the parent would (a `fork` is refused with a second thread, so no other thread can hold one); pipes and standard streams are handles and work. A child that outlives its parent is ended with it where
+//! there is no process server (the parent's process handle is the one whose closing ends a created process); with one, which holds a handle on a
+//! bound child and so keeps it, a `fork` that fails kills the child it made (SV2), and the server ends one its parent never started.
 
 use crate::errno;
 use crate::sync::Mutex;
@@ -316,6 +317,7 @@ unsafe fn fork_inner(ctx: *mut Ctx) -> c_int {
         return -1;
     }
     let child = created.a1 as u64;
+    let koid = sys::koids(child).a1 as u64;
     // the child is in the table before it runs (what the server then says of it finds it), and before the memory it is a copy of is taken
     let number = reserved.as_ref().map(|r| r.pid).or_else(|| pid_of(child));
     let watched = number
@@ -353,15 +355,17 @@ unsafe fn fork_inner(ctx: *mut Ctx) -> c_int {
             pid as c_int
         }
         Err(e) => {
-            // nothing of the child is left: it never ran, and its process ends with its handle
-            if let Ok((_, serial)) = watched {
-                crate::spawn::forget_child(serial);
-            }
-            sys::process_kill(child, -1);
-            let koid = sys::koids(child).a1 as u64;
-            sys::handle_close(child);
+            // Nothing of the child is left (SV2): a bound one is held by the process server, so closing our handle would not end it,
+            // and it holds every handle of ours. It is killed while the handle is still ours.
+            let h = watched.map_or(child, |(_, serial)| crate::spawn::take_back_child(serial));
+            // (told before the kill, so that the server lets the entry go as it sees the end, with no `SIGCHLD` for a child that never
+            // was; told of one that is over already too)
             if let Some(r) = &reserved {
-                rt::pid::reap(pidd, r.pid, koid);
+                crate::spawn::forget_pid(r.pid as c_int, koid);
+            }
+            if h != 0 {
+                sys::process_kill(h, -1);
+                sys::handle_close(h);
             }
             for &(_, new) in &made {
                 sys::handle_close(new);
