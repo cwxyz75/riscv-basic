@@ -168,6 +168,19 @@ pub struct UnixObj {
 }
 
 impl UnixObj {
+    /// The registration to carry over an `exec` (0: this socket does not listen).
+    pub(crate) fn life(&self) -> u64 {
+        self.listening.load(Ordering::SeqCst)
+    }
+
+    /// Take the registration an `exec` carried here: kept as long as this socket is, and replaced by a `listen` of its own.
+    pub(crate) fn adopt_life(&self, h: u64) {
+        let old = self.listening.swap(h, Ordering::SeqCst);
+        if old != 0 {
+            rt::sys::handle_close(old);
+        }
+    }
+
     fn new(ty: Ty, nonblock: bool, state: State, owned: Vec<u64>) -> Arc<UnixObj> {
         Arc::new(UnixObj {
             ty,
@@ -3023,6 +3036,8 @@ impl UnixObj {
             rcvbuf: self.rcvbuf.load(Ordering::Relaxed),
             sndbuf: self.sndbuf.load(Ordering::Relaxed),
             reuse: self.reuse.load(Ordering::Relaxed),
+            // (resolved now if it was not: the ticket is this process's to use)
+            peer_pid: self.cred.lock().pid(),
         }
     }
 
@@ -3032,6 +3047,9 @@ impl UnixObj {
         self.rcvbuf.store(o.rcvbuf, Ordering::Relaxed);
         self.sndbuf.store(o.sndbuf, Ordering::Relaxed);
         self.reuse.store(o.reuse, Ordering::Relaxed);
+        if o.peer_pid != 0 {
+            *self.cred.lock() = Cred::Known(o.peer_pid);
+        }
     }
 }
 

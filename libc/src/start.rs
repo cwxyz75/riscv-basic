@@ -70,7 +70,6 @@ pub fn run_main() -> i32 {
         env.handle(Role::Clock).unwrap_or(0),
         env.handle(Role::ClockStep).unwrap_or(0),
     );
-    crate::pids::init(env.handle(Role::Process).unwrap_or(0));
     crate::socket::SVC.store(env.namespace(b"/svc").unwrap_or(0), Ordering::Relaxed);
     // the namespace table: every absolute prefix with its handle, and the cwd as a path (the `PWD` the parent set) plus handle
     let mut table = pathres::Table::default();
@@ -112,6 +111,9 @@ pub fn run_main() -> i32 {
             }
         }
     }
+    // (after the bundle: what an `exec` kept, the mask and the ignored signals among it, is in place before the server hears of them and before
+    // anything it kept for this program is delivered)
+    crate::pids::init(env.handle(Role::Process).unwrap_or(0));
     if let Some(v) = env.var(crate::fd::LIMITS_ENV.as_bytes()) {
         crate::fd::inherit_limits(v);
     }

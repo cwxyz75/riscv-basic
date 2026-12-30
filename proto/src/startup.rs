@@ -174,6 +174,9 @@ pub enum Role {
     Clock = 67,
     /// SGN5: the event `clockd` signals at each step of the clock (`proto::clock::STEP_SIGNAL`).
     ClockStep = 68,
+    /// A `Process` connection of a program that an `exec` started (SGN9): `rt::startup` makes the `HELLO` on it, which is answered when
+    /// the exec is committed, before anything else is done with the program, and then knows it as [`Role::Process`].
+    ProcessExec = 69,
 }
 
 /// The queues a driver's startup message can name an interrupt for: MSI-X's 2048 table entries less the configuration entry (hardware,
@@ -257,6 +260,7 @@ impl Role {
             Role::ServicePid => 66,
             Role::Clock => 67,
             Role::ClockStep => 68,
+            Role::ProcessExec => 69,
             Role::DeviceIrqQueue(n) => DEVICE_IRQ_QUEUE_BASE + u32::from(n),
         }
     }
@@ -322,6 +326,7 @@ impl Role {
             66 => Role::ServicePid,
             67 => Role::Clock,
             68 => Role::ClockStep,
+            69 => Role::ProcessExec,
             _ => return None,
         })
     }

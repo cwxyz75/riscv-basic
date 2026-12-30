@@ -911,6 +911,7 @@ fn directory_entries_pack_and_unpack() {
 fn launch_golden_and_errors() {
     let sp = Spawn {
         bound: false,
+        in_job: false,
         txid: 1,
         image_offset: 0x10,
         image_len: 0x100,
@@ -930,12 +931,17 @@ fn launch_golden_and_errors() {
         launch::decode_spawn(&want[..29]),
         Err(LaunchError::BadLength)
     );
+    // SGN9: op 3 is a program in the job the request carries
+    let mut in_job = want.clone();
+    in_job[4] = 3;
+    assert_eq!(launch::decode_spawn(&in_job).map(|s| s.in_job), Ok(true));
     let mut bad_op = want.clone();
-    bad_op[4] = 3;
+    bad_op[4] = 4;
     assert_eq!(launch::decode_spawn(&bad_op), Err(LaunchError::BadOp));
     // OD247: the two bytes that were reserved carry the program's process allowance (0: the default, 256)
     let with = Spawn {
         bound: false,
+        in_job: false,
         processes: 16,
         ..sp.clone()
     };
@@ -952,6 +958,7 @@ fn launch_golden_and_errors() {
     assert_eq!(launch::decode_spawn(&huge).unwrap().image_len, 1 << 33);
     let big_image = Spawn {
         bound: false,
+        in_job: false,
         image_len: 1 << 33,
         ..with.clone()
     };
@@ -2322,7 +2329,10 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
     assert_eq!(Role::from_u32(67), Some(Role::Clock));
     assert_eq!(Role::from_u32(68), Some(Role::ClockStep));
     assert_eq!((Role::Clock.to_u32(), Role::ClockStep.to_u32()), (67, 68));
-    for retired in [61, 62, 63, 69] {
+    // SGN9: the `Process` connection of a program an `exec` started
+    assert_eq!(Role::from_u32(69), Some(Role::ProcessExec));
+    assert_eq!(Role::ProcessExec.to_u32(), 69);
+    for retired in [61, 62, 63, 70] {
         assert_eq!(Role::from_u32(retired), None);
     }
     assert_eq!(

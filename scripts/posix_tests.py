@@ -391,6 +391,7 @@ def wait_self_test():
     # (`ctest children` has its stop and continue lines: the host's run of it is the oracle there too)
     children_c_expected()
     groups_c_expected()
+    exec_c_expected()
 
 
 def host_rwlock_c_transcript():
@@ -469,6 +470,14 @@ def groups_c_expected():
     if live != want:
         raise SystemExit("groups.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
     return want
+
+
+def exec_c_expected():
+    """`exec.expected`, which the suite compares each `ctest exec` case with and which the host's run must still agree with (SGN9)."""
+    want = committed("exec.expected")
+    live = host_c_transcript("exec.c")
+    if live != want:
+        raise SystemExit("exec.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
 
 
 def host_c_transcript(name):

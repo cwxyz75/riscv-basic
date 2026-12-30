@@ -800,6 +800,29 @@ pub fn sets() -> (u64, u64, u64) {
     (caught, ignored, blocked_by_all() & !caught)
 }
 
+/// The signals pending for this thread and the process, taken: an `exec` hands them to the new program.
+pub(crate) fn take_all_pending() -> u64 {
+    let mut t = TABLE.lock();
+    let bits = t.pending | me().pending.swap(0, Ordering::SeqCst);
+    t.pending = 0;
+    bits
+}
+
+/// What the `exec` that started this program kept: `blocked` is the calling (initial) thread's mask and `ignored` are ignored. Before the
+/// server is told of anything ([`crate::pids::init`]).
+pub(crate) fn inherit(blocked: u64, ignored: u64) {
+    {
+        let mut t = TABLE.lock();
+        for s in 1..=64 {
+            if ignored & bit(s) != 0 {
+                t.handler[s as usize] = SIG_IGN;
+            }
+        }
+        me().mask.store(blocked, Ordering::Relaxed);
+    }
+    recount(me());
+}
+
 /// In a `fork` child: nothing is pending, no `alarm` runs (POSIX), and only the calling thread is counted. The handler table and the mask are
 /// the parent's, as they must be.
 pub fn fork_child() {

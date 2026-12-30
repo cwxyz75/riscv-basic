@@ -99,6 +99,11 @@ pub fn refused() -> bool {
     ASKED.refused()
 }
 
+/// Whether the server still has to be told that signals were taken (it refused to be).
+pub fn unacked() -> bool {
+    UNACKED.load(Ordering::SeqCst) != 0
+}
+
 /// A look for signals: with no process server, at the children (only with a handler of `SIGCHLD` to run).
 pub fn look() {
     if crate::pids::conn() == 0 {

@@ -37,7 +37,6 @@ const SIGTTIN: u32 = 21;
 const SIGTTOU: u32 = 22;
 const SIGURG: u32 = 23;
 const SIGWINCH: u32 = 28;
-/// The longest chain of processes standing for their children that a signal follows.
 /// The exit code of a process a signal's default action ends is `SIGNALED_BASE - signal` (OD122); SIGKILL's is -1.
 pub const SIGNALED_BASE: i32 = -2000;
 
@@ -205,8 +204,10 @@ struct Entry<T> {
     /// What it has to be told (`tell`).
     tell: u8,
     watch_int: bool,
-    /// The child that signals to this process go to (it waits for that program as its `exec`, until SGN9 makes that the process itself).
-    stands_for: Pid,
+    /// Between [`Table::exec_prepare`] and the end of that `exec`: nothing is written to a connection of it.
+    execing: bool,
+    /// An act that ends it has been answered: no `exec` is committed for it any more.
+    killed: bool,
     /// It wants no events of its children (they go as they end): `init`, `sessiond` and the shell, which watch by handles or not at all.
     no_events: bool,
     /// Its place on the queue of connections with something to be written, whether it is on it, and whether its connection is full.
@@ -263,11 +264,6 @@ struct Scope {
     total: u32,
     running: u32,
     last: Pid,
-}
-
-/// `SIGKILL`, `SIGSTOP` and `SIGCONT`: what they do to a process no program can prevent.
-pub fn unblockable(sig: u32) -> bool {
-    matches!(sig, SIGKILL | SIGSTOP | SIGCONT)
 }
 
 /// The snapshot of an entry.
@@ -406,7 +402,8 @@ impl<T> Table<T> {
                 news_tail: 0,
                 tell: 0,
                 watch_int: false,
-                stands_for: 0,
+                execing: false,
+                killed: false,
                 no_events: true,
                 ready: Link::default(),
                 queued_ready: false,
@@ -662,7 +659,8 @@ impl<T> Table<T> {
                 news_tail: 0,
                 tell: 0,
                 watch_int: fl & flags::WATCH_INT != 0,
-                stands_for: 0,
+                execing: false,
+                killed: false,
                 no_events: false,
                 ready: Link::default(),
                 queued_ready: false,
@@ -778,6 +776,7 @@ impl<T> Table<T> {
         e.sent = 0;
         e.again = 0;
         e.tell = 0;
+        e.execing = false;
         let (scope, ppid, autoreap, has_children) =
             (e.scope, e.ppid, e.autoreap, e.child_head != 0);
         self.unready(pid);
@@ -1047,7 +1046,6 @@ impl<T> Table<T> {
         if !self.sees(caller, target) {
             return Err(Error::NoProcess);
         }
-        let target = self.destination(target);
         let e = self.entry(target).ok_or(Error::NoProcess)?;
         if sig == 0 {
             return Ok((Disposition::Exists, Act::Nothing));
@@ -1065,42 +1063,61 @@ impl<T> Table<T> {
         Ok((told, self.raise(target, sig)))
     }
 
-    /// The child that signals to `pid` are for, if it stands for one that has not ended.
-    pub fn stands_for(&self, pid: Pid) -> Option<Pid> {
-        let to = self.entry(pid)?.stands_for;
-        let c = self.entry(to)?;
-        (c.ppid == pid && !matches!(c.state, State::Exited(_))).then_some(to)
-    }
+    // ---- exec (SGN9): another process takes this one's place under its PID ----
 
-    /// `caller` waits for its child `child` in its own place: signals to it are the child's from now on.
-    /// The answer is what was pending and not yet given to the caller, which stays pending over an `exec`: the sender of this raises it on
-    /// [`Table::destination`] of `child`. What was written to the caller it passes on itself.
-    pub fn forward(&mut self, caller: Pid, child: Pid) -> Result<u64, Error> {
-        if self.entry(child).is_none_or(|c| c.ppid != caller) {
+    /// `caller` is about to have another process in its place. Until [`Table::exec_commit`] or [`Table::exec_abort`] what is sent to it is
+    /// kept and nothing is written to a connection of it. A second call starts the `exec` again.
+    pub fn exec_prepare(&mut self, pid: Pid) -> Result<(), Error> {
+        if pid == INIT {
+            return Err(Error::Permission);
+        }
+        let e = self.entry_mut(pid).ok_or(Error::NoProcess)?;
+        if e.state != State::Running {
             return Err(Error::NoProcess);
         }
-        let mut moved = 0;
-        if let Some(e) = self.entry_mut(caller) {
-            e.stands_for = child;
-            moved = ((e.pending & !e.sent) | e.again) & !bit(SIGCHLD);
-            e.pending &= !(moved & !e.sent);
-            e.again &= !moved;
-        }
-        Ok(moved)
+        e.execing = true;
+        Ok(())
     }
 
-    /// Where a signal for `target` goes: along the children stood for. (Each step is a live process its own `exec` made, so the chain is as
-    /// long as the program's memory paid for; a step is from a parent to its child, so there is no cycle.)
-    pub fn destination(&self, target: Pid) -> Pid {
-        let mut at = target;
-        for _ in 0..self.entries.len() {
-            let Some(next) = self.stands_for(at) else {
-                break;
-            };
-            self.touch();
-            at = next;
+    /// The `exec` failed: the process is as it was, and is told what was kept.
+    pub fn exec_abort(&mut self, pid: Pid) {
+        if let Some(e) = self.entry_mut(pid).filter(|e| e.execing) {
+            e.execing = false;
+            self.mark_ready(pid);
         }
-        at
+    }
+
+    /// Whether an `exec` of `pid` can still be committed.
+    pub fn may_commit(&self, pid: Pid) -> bool {
+        self.entry(pid)
+            .is_some_and(|e| e.execing && !e.killed && e.state == State::Running)
+    }
+
+    /// The new process has the PID. Caught signals are at their default, `blocked` is the mask it starts with and `pending` what the old
+    /// image had taken and not delivered. What is pending and not blocked is acted on by [`Table::held`], which the caller runs next.
+    pub fn exec_commit(&mut self, pid: Pid, blocked: u64, pending: u64) -> Result<(), Error> {
+        if !self.may_commit(pid) {
+            return Err(Error::Permission);
+        }
+        let never = bit(SIGKILL) | bit(SIGSTOP);
+        let e = self.entry_mut(pid).ok_or(Error::NoProcess)?;
+        let was = (e.caught | e.ignored) & bit(SIGINT) != 0;
+        e.caught = 0;
+        e.blocked = blocked & !never;
+        e.pending |= pending & !never;
+        e.sent = 0;
+        e.again = 0;
+        // (the new connection has been refused nothing, and has fetched nothing)
+        (e.held, e.full, e.fetched, e.last_fetched) = (false, false, 0, None);
+        e.image = true;
+        e.execing = false;
+        let is = e.ignored & bit(SIGINT) != 0;
+        let (watch, ppid) = (e.watch_int, e.ppid);
+        if watch && was != is {
+            self.add_news(ppid, pid, news::INT);
+        }
+        self.mark_ready(pid);
+        Ok(())
     }
 
     /// Which entry of all that ever had its number `pid` is (0: none).
@@ -1111,9 +1128,7 @@ impl<T> Table<T> {
     /// Signal `sig` (1 to 64) for `target`, whoever sent it: POSIX's actions for the sets the process told. A caught or blocked signal is
     /// pending until the connection's holder acknowledges it ([`Table::next_message`], [`Table::ack`]).
     pub fn raise(&mut self, target: Pid, sig: u32) -> Act {
-        // (what cannot be caught or blocked is never passed on in place of the process named: it cannot be made immune by `forward`)
-        let stands_in = self.stands_for(target).is_some();
-        if sig == 0 || sig > 64 || target == INIT || stands_in && !unblockable(sig) {
+        if sig == 0 || sig > 64 || target == INIT {
             return Act::Nothing;
         }
         let Some(e) = self.entry_mut(target) else {
@@ -1139,9 +1154,7 @@ impl<T> Table<T> {
             e.pending &= !(bit(SIGCONT) & !e.sent);
             e.again &= !bit(SIGCONT);
         }
-        // (the process named for one that stands in for it only does what none can prevent: the signal itself is the child's)
-        let handled =
-            !stands_in && (e.caught | e.blocked) & b != 0 && sig != SIGKILL && sig != SIGSTOP;
+        let handled = (e.caught | e.blocked) & b != 0 && sig != SIGKILL && sig != SIGSTOP;
         if handled {
             if e.sent & b != 0 {
                 e.again |= b;
@@ -1160,6 +1173,7 @@ impl<T> Table<T> {
             return Act::Nothing;
         }
         if sig == SIGKILL {
+            e.killed = true;
             return Act::Kill(-1);
         }
         if sig != SIGSTOP && (ignored || matches!(sig, SIGCHLD | SIGURG | SIGWINCH)) {
@@ -1178,6 +1192,9 @@ impl<T> Table<T> {
                 e.pending |= b;
             }
             return Act::Nothing;
+        }
+        if let Some(e) = self.entry_mut(target) {
+            e.killed = true;
         }
         Act::Kill(SIGNALED_BASE - sig as i32)
     }
@@ -1585,6 +1602,9 @@ impl<T> Table<T> {
     /// The first thing owed to `pid`'s connection.
     fn owed_of(&self, pid: Pid) -> Option<Message> {
         let e = self.entry(pid)?;
+        if e.execing {
+            return None;
+        }
         let open = e.pending & !e.sent & (e.caught | e.blocked);
         if open != 0 {
             return Some(Message::Signal(open.trailing_zeros() + 1));
@@ -1650,12 +1670,13 @@ impl<T> Table<T> {
         let Some(e) = self.entry(pid) else {
             return (None, have);
         };
-        let (held, count, last) = (e.held, e.fetched, e.last_fetched);
+        let (held, count, last, execing) = (e.held, e.fetched, e.last_fetched, e.execing);
         if have != count && last.is_some() {
             return (last, count);
         }
         // (a connection that is written to is handed nothing here: what was written to it before the ask must be taken first)
-        if !held {
+        // (one in an `exec` is handed nothing either: what is owed is the new program's, or comes back with the `exec`'s failure)
+        if !held || execing {
             // (what it is owed stays listed to be written)
             return (None, count);
         }

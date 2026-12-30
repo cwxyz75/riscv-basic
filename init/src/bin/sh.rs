@@ -16,8 +16,10 @@ extern crate alloc;
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use ish::host::{
     Host, HostError, JobLine, JobRun, OpenMode, Pid, ProcIo, Stream, TermIn, WaitOutcome,
     STOPPED_STATUS,
@@ -150,6 +152,15 @@ struct Os {
     chains: shell_core::chains::Chains<Broker, u64>,
     /// The broker made for the program being started (attached to its pid by the caller).
     pending_broker: Option<Broker>,
+    /// A PID that asked for an `exec` (SGN9), to the chain id its new program is held under and a handle to that program: when the old
+    /// process ends and the process server's PID is that program, the handle is the PID's from then on.
+    execs: BTreeMap<u32, (u32, u64)>,
+    /// The chain ids of those new programs, to the PIDs.
+    exec_ids: BTreeMap<u32, u32>,
+    /// The programs stopped through the process server, which is then what lets them go on.
+    pid_stopped: BTreeSet<u32>,
+    /// The next chain id of an `exec`: above every PID, so that it is none.
+    next_exec: u32,
 }
 
 /// A volume granted to a trusted program (`/etc/trusted`, FS-SPEC section 6): the volume's name in the mount table, the
@@ -295,6 +306,26 @@ impl Accts {
     fn none() -> Accts {
         Accts::default()
     }
+    /// Connections of its own in the accounts of `of` (`Clone`, which makes no account below them).
+    fn share(&mut self, of: &mut Accts) -> Result<(), i32> {
+        let same = |c: &mut Fs| {
+            match c.clone_conn_bare(PROGRAM_RIGHTS) {
+                Err(e) if e.status() == Status::AccessDenied.code() => {
+                    c.clone_conn_bare(rights::READ | rights::ENUMERATE)
+                }
+                other => other,
+            }
+            .map_err(|e| e.status())
+        };
+        self.mem = of.mem.as_mut().map(same).transpose()?;
+        self.proc = of.proc.as_mut().map(same).transpose()?;
+        for (name, c) in &mut of.vols {
+            let c = same(c)?;
+            self.vols.push((name.clone(), c));
+        }
+        Ok(())
+    }
+
     fn close(self) {
         if let Some(m) = self.mem {
             m.close();
@@ -332,8 +363,21 @@ struct Broker {
     /// The program's spawn request whose strings a read request (charged to the program's job, no thread) is reading from its VMO (T377, AVR5): the channel is not read again until it is answered.
     pending: Option<PendingSpawn>,
     /// The program's job (AVR4: the launcher's answer gave it, with MANAGE and TRANSFER only), the payer of what the shell reads on the program's behalf. 0 until the
-    /// start has been answered. Closed with the broker, which is when the program is reaped.
-    job: u64,
+    /// start has been answered. Shared with the programs an `exec` of the program, or of a `fork` child of it, started in it (SGN9);
+    /// closed with the last of their brokers.
+    job: Rc<Job>,
+}
+
+/// A program's job, by the handle the launcher gave (0: none yet).
+#[derive(Default)]
+struct Job(Cell<u64>);
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        if self.0.get() != 0 {
+            sys::handle_close(self.0.get());
+        }
+    }
 }
 
 /// A spawn request waiting for its strings (T377, AVR5). The VMO is the program's, and its pager (or its own page that went to swap) may take as long as it likes, so the
@@ -377,9 +421,6 @@ impl Broker {
         // (a pending request is dropped first: its read request is charged to the job, which is closed after)
         self.pending = None;
         close_all(&[self.ch]);
-        if self.job != 0 {
-            sys::handle_close(self.job);
-        }
         self.accts.close();
     }
 }
@@ -594,6 +635,9 @@ impl Os {
     /// Ctrl-Z reached a running job (SIG2): stop every program of the foreground job (`process_suspend`) and keep them as a job
     /// of the table. `false` if there is nothing to stop.
     fn stop_foreground(&mut self) -> bool {
+        for pid in self.fg_pids.clone() {
+            self.ended(pid);
+        }
         let pids: Vec<u32> = self
             .fg_pids
             .iter()
@@ -605,6 +649,10 @@ impl Os {
         }
         for p in &pids {
             sys::process_suspend(self.procs[p]);
+            // (one that is replacing itself by `exec`: whichever process has the PID)
+            if self.execs.contains_key(p) && rt::pid::kill(self.pidd, *p as i32, 19).is_ok() {
+                self.pid_stopped.insert(*p);
+            }
         }
         // the program's terminal mode goes with the job: `fg` puts it back
         let mode = self
@@ -639,6 +687,9 @@ impl Os {
         for pid in self.fg_pids.clone() {
             if let Some(&h) = self.procs.get(&pid) {
                 sys::process_kill(h, -2003);
+                if self.execs.contains_key(&pid) {
+                    rt::pid::kill(self.pidd, pid as i32, 9).ok();
+                }
             }
         }
     }
@@ -870,6 +921,8 @@ impl Os {
         self.handles_int.remove(&pid);
         self.drop_broker(pid);
         self.cleanup_tmp(pid);
+        self.forget_exec(pid);
+        self.pid_stopped.remove(&pid);
         // (waited for: the process server lets its entry go; one the shell did not start is its starter's to reap)
         if self.pidd != 0 {
             rt::pid::reap(self.pidd, pid, koid);
@@ -929,6 +982,95 @@ impl Os {
             sys::handle_close(h);
         }
         self.forget_program(id);
+        // (a PID the shell holds nothing of, a forked child, has no old process for the shell to see end)
+        if let Some(p) = self.exec_ids.remove(&id) {
+            if !self.procs.contains_key(&p) && self.chains.desc(p).is_none() {
+                self.forget_exec(p);
+            }
+        }
+    }
+
+    fn forget_exec(&mut self, pid: u32) {
+        if let Some((id, h)) = self.execs.remove(&pid) {
+            self.exec_ids.remove(&id);
+            sys::handle_close(h);
+        }
+    }
+
+    /// The process the shell holds for `pid` has ended: the handle of the one that has taken its place under the PID by `exec`, if one
+    /// has (SGN9). The old process's end is then not the program's: only the process server's PID says whose it is.
+    fn adopt(&mut self, pid: u32) -> Option<u64> {
+        let &(id, new) = self.execs.get(&pid)?;
+        let now = rt::pid::pidfd(self.pidd, pid).ok()?;
+        let same = sys::koids(now).a1 == sys::koids(new).a1;
+        sys::handle_close(now);
+        if !same {
+            return None;
+        }
+        self.execs.remove(&pid);
+        self.exec_ids.remove(&id);
+        Some(new)
+    }
+
+    /// [`Os::adopt`] for a program of the shell's own: its handle, its end's watch and the console server's list are the new process's.
+    fn adopt_job(&mut self, pid: u32) -> bool {
+        let Some(new) = self.adopt(pid) else {
+            return false;
+        };
+        self.unwatch(KEY_PROC | u64::from(pid));
+        if let Some(old) = self.procs.insert(pid, new) {
+            sys::handle_close(old);
+        }
+        // (no room to watch it: `wait` still looks at the handle)
+        let _ = sys::port_bind_flags(
+            self.port,
+            new,
+            signals::TERMINATED,
+            KEY_PROC | u64::from(pid),
+            abi_oneshot(),
+        );
+        if self.interactive && self.fg_pids.contains(&pid) {
+            self.register_foreground();
+        }
+        true
+    }
+
+    /// [`Os::adopt`] for a program a program started: its handle and its end's watch are the new process's.
+    fn adopt_desc(&mut self, id: u32) -> bool {
+        let Some(new) = self.adopt(id) else {
+            return false;
+        };
+        let key = KEY_DESC | u64::from(id);
+        self.unwatch(key);
+        let Some(old) = self.chains.forget_desc(id) else {
+            sys::handle_close(new);
+            return true;
+        };
+        sys::handle_close(old);
+        let root = self.chains.broker(id).map_or(0, |b| b.root);
+        // (no room to record or watch it: it runs on, unknown to the shell)
+        match self.chains.insert_desc(id, root, new) {
+            Ok(()) => {
+                let _ = self.watch(new, signals::TERMINATED, key);
+            }
+            Err((_, h)) => {
+                sys::handle_close(h);
+            }
+        }
+        true
+    }
+
+    /// The handle of a program of the shell's own that has ended: `None` while it runs, under the handle it had or a later one.
+    fn ended(&mut self, pid: u32) -> Option<u64> {
+        loop {
+            let h = *self.procs.get(&pid)?;
+            if sys::object_wait(h, signals::TERMINATED, 0).status != 0 {
+                return None;
+            }
+            if !self.adopt_job(pid) {
+                return Some(h);
+            }
+        }
     }
 
     /// A started program has ended: what it started and left running goes on, belonging to no job (a Ctrl-C, a hangup and the
@@ -1019,10 +1161,14 @@ impl Os {
             KEY_BROKER => self.serve_broker(id),
             KEY_TASK => self.advance_pending(id),
             KEY_SIG => self.read_pushes(),
-            KEY_DESC if observed & signals::TERMINATED != 0 => self.forget_desc(id),
+            KEY_DESC if observed & signals::TERMINATED != 0 => {
+                if !self.adopt_desc(id) {
+                    self.forget_desc(id);
+                }
+            }
             // (the root of a chain has ended, whether or not the shell has waited for it yet)
             KEY_PROC if observed & signals::TERMINATED != 0 => {
-                if self.chains.has_chain(id) {
+                if !self.adopt_job(id) && self.chains.has_chain(id) {
                     self.orphan_chain(id);
                 }
             }
@@ -1200,7 +1346,7 @@ impl Os {
                         let streams = hs[..hs.len() - 1].to_vec();
                         let len = head.strings_len;
                         let key = u64::from(asker);
-                        let payer = self.chains.broker(asker).map_or(0, |b| b.job);
+                        let payer = self.chains.broker(asker).map_or(0, |b| b.job.0.get());
                         let refuse = |st: i32, keep: bool| {
                             sys::handle_close(vmo);
                             close_all(&streams);
@@ -1326,7 +1472,7 @@ impl Os {
             0
         };
         let root = self.chains.broker(asker).map_or(0, |b| b.root);
-        if self.pidd != 0 && !req.pid {
+        if self.pidd != 0 && !req.pid && !req.exec {
             close_all(hs);
             reply(proto::file::status::BAD_REQUEST, 0, None);
             return true;
@@ -1356,11 +1502,36 @@ impl Os {
         self.new_tmp = None;
         // (SGN6: the asker's own reservation of the new program's PID: its connection to the process server and the bind token. Made after
         // the last refusal that closes the handles itself, as it closes them when dropped)
-        let registration = req.pid.then(|| rt::pid::Reservation {
+        let registration = (req.pid || req.exec).then(|| rt::pid::Reservation {
             pid: 0,
             conn: extra.next().unwrap_or(0),
-            token: extra.next().unwrap_or(0),
+            token: if req.pid {
+                extra.next().unwrap_or(0)
+            } else {
+                0
+            },
         });
+        // (SGN9: who is replacing itself is the process server's word for the connection sent, never the requester's)
+        let exec_of = match (req.exec, &registration) {
+            (true, Some(r)) => match rt::pid::exec_who(self.pidd, r.conn) {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    // (the connection and the token are among `hs`: closed once)
+                    if let Some(mut r) = registration {
+                        r.take_conn();
+                        r.take_token();
+                    }
+                    close_all(hs);
+                    if let Err((_, b)) = self.chains.insert_broker(asker, b) {
+                        b.close();
+                        return false;
+                    }
+                    reply(proto::file::status::BAD_REQUEST, 0, None);
+                    return true;
+                }
+            },
+            _ => None,
+        };
         let started = self.start_with(
             &prog,
             &argv,
@@ -1368,6 +1539,7 @@ impl Os {
             Stdio::Handles([hs[0], hs[1], hs[2]], bundle),
             Some(&mut b),
             registration,
+            exec_of,
         );
         // (the broker was taken out above, so the table has room for it again; if it has not, the program's broker is closed: it can start no more)
         if let Err((_, b)) = self.chains.insert_broker(asker, b) {
@@ -1390,7 +1562,14 @@ impl Os {
                 };
                 reply(st, 0, None);
             }
-            Ok((ph, id)) => {
+            Ok((ph, mut id)) => {
+                if exec_of.is_some() {
+                    id = self.next_exec;
+                    self.next_exec = self
+                        .next_exec
+                        .checked_add(1)
+                        .unwrap_or(proto::pid::PID_LIMIT);
+                }
                 if let Err((_, ph)) = self.chains.insert_desc(id, root, ph) {
                     // (no room to record the program: it is ended and refused, as a start the machine has no room for)
                     if let Some(b) = self.pending_broker.take() {
@@ -1410,6 +1589,12 @@ impl Os {
                 // (a root that has ended meanwhile ends its chain: its binding is disarmed once it has fired)
                 sys::port_rearm(self.port, KEY_PROC | u64::from(root));
                 self.attach_broker(id, root);
+                if exec_of.is_some() {
+                    let job = self.chains.broker(asker).map(|b| b.job.clone());
+                    if let (Some(job), Some(to)) = (job, self.chains.broker_mut(id)) {
+                        to.job = job;
+                    }
+                }
                 if let Some(t) = tmp {
                     self.tmp_of.insert(id, t);
                 }
@@ -1423,12 +1608,34 @@ impl Os {
                                 | Rights::INSPECT.0
                                 | ProcessRights::KILL.bits()
                                 | ProcessRights::SUSPEND.bits()
-                                | Rights::TRANSFER.0,
+                                | Rights::TRANSFER.0
+                                // (an `exec`'s caller gives it to the process server, which asks for this)
+                                | exec_of.map_or(0, |_| Rights::DUPLICATE.0),
                         )
                     })
                     .flatten();
+                let give = give.filter(|_| {
+                    let Some(p) = exec_of else {
+                        return true;
+                    };
+                    // (held until the PID is seen to be this program, or the caller to go on without it)
+                    let Some(h) = dup(ph, Rights::SAME.0) else {
+                        return false;
+                    };
+                    // (an `exec` before this one that has not been taken up yet is, now: only the last is kept by PID)
+                    // (by the table it is in: a `fork` child of a program is in neither)
+                    if self.procs.contains_key(&p) {
+                        self.adopt_job(p);
+                    } else if self.chains.desc(p).is_some() {
+                        self.adopt_desc(p);
+                    }
+                    self.forget_exec(p);
+                    self.execs.insert(p, (id, h));
+                    self.exec_ids.insert(id, p);
+                    true
+                });
                 match give {
-                    Some(g) => reply(0, id, Some(g)),
+                    Some(g) => reply(0, if exec_of.is_some() { 0 } else { id }, Some(g)),
                     None => {
                         sys::process_kill(ph, -1);
                         self.forget_desc(id);
@@ -1688,11 +1895,20 @@ impl Os {
             .iter()
             .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
             .collect();
-        self.start_with(&bytes[0], &bytes, &envb, Stdio::Streams(io), None, None)
+        self.start_with(
+            &bytes[0],
+            &bytes,
+            &envb,
+            Stdio::Streams(io),
+            None,
+            None,
+            None,
+        )
     }
 
     /// Start a program. `parent` is the broker of the program that asked (a spawn request, OD118): the new program gets
     /// only what that program also holds, at no wider rights, and its working directory.
+    #[allow(clippy::too_many_arguments)]
     fn start_with(
         &mut self,
         prog: &[u8],
@@ -1701,6 +1917,8 @@ impl Os {
         stdio: Stdio,
         mut parent: Option<&mut Broker>,
         registration: Option<rt::pid::Reservation>,
+        // SGN9: the PID this start is the `exec` of; then `registration` holds its new connection and no token.
+        exec_of: Option<u32>,
     ) -> Result<(u64, u32), HostError> {
         // The program's account on the memory filesystem: made from the shell's full root, or (a program started by a program)
         // from its starter's own account, so that it is charged to it and the starter's limit holds for all that it starts.
@@ -1713,6 +1931,15 @@ impl Os {
             ..Accts::default()
         };
         let l = accts.limits;
+        // (an `exec`'s program takes its caller's place: it uses the caller's accounts, so that a chain of them goes no deeper)
+        if let (Some(_), Some(p)) = (exec_of, parent.as_deref_mut()) {
+            if let Err(e) = accts.share(&mut p.accts) {
+                drop_stdio(stdio);
+                accts.close();
+                return Err(refused("the program's accounts", e));
+            }
+            return self.finish_start(prog, argv, env, stdio, parent, registration, exec_of, accts);
+        }
         let minted = match parent.as_deref_mut() {
             Some(p) => p.accts.mem.as_mut(),
             None => self.full_root.as_mut(),
@@ -1751,7 +1978,32 @@ impl Os {
             }
             _ => {}
         }
-        let r = self.start_inner(prog, argv, env, stdio, parent, registration, &mut accts);
+        self.finish_start(prog, argv, env, stdio, parent, registration, exec_of, accts)
+    }
+
+    /// [`Os::start_with`] with the program's accounts made.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_start(
+        &mut self,
+        prog: &[u8],
+        argv: &[Vec<u8>],
+        env: &[(Vec<u8>, Vec<u8>)],
+        stdio: Stdio,
+        parent: Option<&mut Broker>,
+        registration: Option<rt::pid::Reservation>,
+        exec_of: Option<u32>,
+        mut accts: Accts,
+    ) -> Result<(u64, u32), HostError> {
+        let r = self.start_inner(
+            prog,
+            argv,
+            env,
+            stdio,
+            parent,
+            registration,
+            exec_of,
+            &mut accts,
+        );
         match (&r, self.pending_broker.as_mut()) {
             // the broker keeps the program's accounts for its children
             (Ok(_), Some(b)) => b.accts = accts,
@@ -1868,6 +2120,7 @@ impl Os {
         stdio: Stdio,
         mut parent: Option<&mut Broker>,
         registration: Option<rt::pid::Reservation>,
+        exec_of: Option<u32>,
         accts: &mut Accts,
     ) -> Result<(u64, u32), HostError> {
         let allow: Option<Vec<Held>> = match parent.as_ref().map(|p| held_copy(&p.mounts)) {
@@ -2390,7 +2643,7 @@ impl Os {
                 confined: confined.clone(),
                 tmp: chain_tmp.clone(),
                 pending: None,
-                job: 0,
+                job: Rc::new(Job::default()),
             });
         }
         // the program's PID (SGN6): the requester's own reservation, or one of the shell's, with a scope of its own for what `confine` runs (the
@@ -2419,7 +2672,10 @@ impl Os {
             ),
         };
         if startup
-            .push_role(Role::Process, forward.len() as u32)
+            .push_role(
+                exec_of.map_or(Role::Process, |_| Role::ProcessExec),
+                forward.len() as u32,
+            )
             .is_err()
         {
             refuse_room!("the program's roles", Status::NoMemory.code());
@@ -2428,26 +2684,65 @@ impl Os {
         let own_pid = registration.pid;
         forward.push(registration.take_conn());
         self.txid = self.txid.wrapping_add(1);
-        let r = rt::launch::spawn_via(
-            self.launch,
-            vmo,
-            offset,
-            len,
-            &startup,
-            &forward,
-            self.txid,
-            processes.unwrap_or(0),
-            registration.take_token(),
-        );
+        let r = match exec_of {
+            None => rt::launch::spawn_via(
+                self.launch,
+                vmo,
+                offset,
+                len,
+                &startup,
+                &forward,
+                self.txid,
+                processes.unwrap_or(0),
+                registration.take_token(),
+            ),
+            // (the launcher binds nothing, so the program's `/proc` connection is tagged here; its job is its caller's)
+            Some(p) => {
+                let tagged = startup
+                    .namespace
+                    .iter()
+                    .find(|(path, _)| path[..] == *b"/proc")
+                    .and_then(|&(_, i)| forward.get(i as usize))
+                    .map_or(0, |&h| rt::pid::tag(h, p));
+                // (lent to the call, which gives it back; the shell is in it until then)
+                let job = parent.as_deref().map(|b| b.job.clone()).unwrap_or_default();
+                let own = job.0.take();
+                if tagged != 0 || own == 0 {
+                    job.0.set(own);
+                    Err(Status::NoMemory.code())
+                } else {
+                    rt::launch::spawn_in_job(
+                        self.launch,
+                        vmo,
+                        offset,
+                        len,
+                        &startup,
+                        &forward,
+                        self.txid,
+                        processes.unwrap_or(0),
+                        own,
+                    )
+                    .inspect(|l| {
+                        job.0.set(l.job);
+                    })
+                    .map_err(|(e, back)| {
+                        job.0.set(back);
+                        e
+                    })
+                }
+            }
+        };
         sys::handle_close(vmo);
         match r {
             Ok(l) => {
                 // (the program's job: kept in its broker, to pay for what the shell reads for it; a program with no spawn channel asks for nothing)
                 match self.pending_broker.as_mut() {
-                    Some(b) => b.job = l.job,
-                    None => {
+                    // (an `exec`'s job is its caller's: the broker is given the caller's share of it once it is in the table)
+                    Some(b) if exec_of.is_none() => b.job.0.set(l.job),
+                    None if exec_of.is_none() => {
                         sys::handle_close(l.job);
                     }
+                    _ => {}
                 }
                 Ok((l.proc, l.pid))
             }
@@ -2540,22 +2835,25 @@ impl Host for Os {
 
     fn wait(&mut self, pid: Pid) -> i32 {
         // (the pid stays in `procs` until the program is reaped: a program of its chain may still ask the shell to end it)
-        let Some(&h) = self.procs.get(&pid.0) else {
+        if !self.procs.contains_key(&pid.0) {
             return -1;
-        };
-        loop {
+        }
+        let h = loop {
             self.serve();
             // (what the console server says about Ctrl-C reaches the programs that handle it; not while the shell edits a line:
             // there the terminal read takes its own events)
             self.poll_ctl();
-            if sys::object_wait(h, signals::TERMINATED, 0).status == 0 {
-                break;
+            if let Some(h) = self.ended(pid.0) {
+                break h;
             }
             if core::mem::take(&mut self.stop_req) && self.stop_foreground() {
                 return STOPPED_STATUS;
             }
-            self.idle(&[h], u64::MAX);
-        }
+            let Some(&now) = self.procs.get(&pid.0) else {
+                return -1;
+            };
+            self.idle(&[now], u64::MAX);
+        };
         self.service_pumps();
         self.procs.remove(&pid.0);
         self.reap(pid.0, h)
@@ -2564,10 +2862,7 @@ impl Host for Os {
     fn try_wait(&mut self, pid: Pid) -> Option<i32> {
         self.serve();
         self.poll_ctl();
-        let h = *self.procs.get(&pid.0)?;
-        if sys::object_wait(h, signals::TERMINATED, 0).status != 0 {
-            return None;
-        }
+        let h = self.ended(pid.0)?;
         self.procs.remove(&pid.0);
         Some(self.reap(pid.0, h))
     }
@@ -2588,9 +2883,9 @@ impl Host for Os {
     }
 
     fn wait_timeout(&mut self, pid: Pid, ms: u64) -> WaitOutcome {
-        let Some(&h) = self.procs.get(&pid.0) else {
+        if !self.procs.contains_key(&pid.0) {
             return WaitOutcome::Done(-1);
-        };
+        }
         let deadline = sys::clock_get() + ms;
         loop {
             self.serve();
@@ -2600,7 +2895,11 @@ impl Host for Os {
             }
             let now = sys::clock_get();
             let slice = deadline.min(now + 20);
-            if sys::object_wait(h, signals::TERMINATED, slice).status == 0 {
+            let Some(&now_h) = self.procs.get(&pid.0) else {
+                return WaitOutcome::Done(-1);
+            };
+            sys::object_wait(now_h, signals::TERMINATED, slice);
+            if let Some(h) = self.ended(pid.0) {
                 self.procs.remove(&pid.0);
                 return WaitOutcome::Done(self.reap(pid.0, h));
             }
@@ -3011,11 +3310,10 @@ impl Host for Os {
                 continue;
             }
             // a job in the background: done once every program of it has ended (then reaped and forgotten)
-            let ended = e.pids.iter().all(|p| {
-                self.procs
-                    .get(p)
-                    .is_none_or(|&h| sys::object_wait(h, signals::TERMINATED, 0).status == 0)
-            });
+            let ended = e
+                .pids
+                .iter()
+                .all(|&p| !self.procs.contains_key(&p) || self.ended(p).is_some());
             if ended {
                 let mut status = 0;
                 for p in &e.pids {
@@ -3066,6 +3364,9 @@ impl Host for Os {
         for p in &self.job_table[at].pids {
             if let Some(&h) = self.procs.get(p) {
                 sys::process_resume(h);
+            }
+            if self.pid_stopped.remove(p) {
+                rt::pid::kill(self.pidd, *p as i32, 18).ok();
             }
         }
         let stages: Vec<(Pid, String)> = self.job_table[at]
@@ -3118,6 +3419,9 @@ impl Host for Os {
     fn kill(&mut self, pid: Pid) {
         if let Some(&h) = self.procs.get(&pid.0) {
             sys::process_kill(h, -1);
+            if self.execs.contains_key(&pid.0) {
+                rt::pid::kill(self.pidd, pid.0 as i32, 9).ok();
+            }
         }
     }
 
@@ -3393,6 +3697,10 @@ pub fn app_main() -> i32 {
         spawn_grant: true,
         chains: shell_core::chains::Chains::new(),
         pending_broker: None,
+        execs: BTreeMap::new(),
+        exec_ids: BTreeMap::new(),
+        pid_stopped: BTreeSet::new(),
+        next_exec: proto::pid::PID_LIMIT,
     };
     let mut os = os;
     let profile_loaded = env
