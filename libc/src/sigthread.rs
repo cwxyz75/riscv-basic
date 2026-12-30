@@ -500,11 +500,18 @@ fn crashed() -> ! {
     die(SIGSEGV)
 }
 
-/// Bind `object` to the signal thread's port by `key`, told of every time `mask` is asserted on it. False if there is no thread or no room.
-pub(crate) fn watch_object(object: u64, mask: u32, key: u64) -> bool {
+/// Bind a timer by `key`: told once that it is signalled, and again after [`rearm_timer`] while it is. So a periodic timer whose signal waits to
+/// be taken wakes nobody at each period. False if there is no thread or no room.
+pub(crate) fn watch_timer(timer: u64, key: u64) -> bool {
     let port = PORT.load(Ordering::Acquire);
     port != 0
-        && sys::port_bind_flags(port, object, mask, key, rt::abi::port_flags::EDGE).status == 0
+        && sys::port_bind_flags(port, timer, sg::SIGNALED, key, rt::abi::port_flags::ONESHOT).status
+            == 0
+}
+
+/// Listen for `key`'s timer again (a level binding: one that expired meanwhile is reported at once).
+pub(crate) fn rearm_timer(key: u64) {
+    sys::port_rearm(PORT.load(Ordering::Acquire), key);
 }
 
 /// The signal thread.
@@ -613,9 +620,9 @@ fn deliver(t: &SignalState) {
     } else {
         area
     };
-    if let Some(sig) = table.due(t) {
+    if let Some((sig, from)) = table.due(t) {
         // (a timer's signal is being taken here as in `deliver_from`: its count is read, and it may raise the signal again)
-        let timer = crate::ptimer::taken_in(table.timers(), sig);
+        let timer = crate::ptimer::taken_in(table.timers(), sig, from);
         let info = sigframe::Info {
             signo: sig,
             errno: 0,
@@ -1040,8 +1047,8 @@ fn stopped(area: *mut Area) {
         {
             target.poke.store(1, Ordering::SeqCst);
         }
-        if let Some(sig) = table.due(target) {
-            let timer = crate::ptimer::taken_in(table.timers(), sig);
+        if let Some((sig, from)) = table.due(target) {
+            let timer = crate::ptimer::taken_in(table.timers(), sig, from);
             let info = sigframe::Info {
                 signo: sig,
                 errno: 0,

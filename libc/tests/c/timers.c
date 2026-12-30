@@ -108,6 +108,86 @@ static void *arms_and_ends(void *out) {
     return 0;
 }
 
+extern unsigned long __os_timer_reports(void);
+
+static atomic_int target_tid, parked_heard;
+static void parked_handler(int sig) {
+    (void)sig;
+    atomic_fetch_add(&parked_heard, 1);
+}
+static void *parked(void *arg) {
+    (void)arg;
+    atomic_store(&target_tid, gettid());
+    while (atomic_load(&parked_heard) < 3) pause();
+    return 0;
+}
+
+/* A thread's periodic timer that expired while ignored is heard again once another thread installs a handler, the thread itself asleep. */
+static void ignored_then_caught(void) {
+    pthread_t th;
+    CHECK(signal(SIGRTMIN, SIG_IGN) != SIG_ERR);
+    CHECK(pthread_create(&th, 0, parked, 0) == 0);
+    while (!atomic_load(&target_tid)) nap(1);
+    struct sigevent ev = {0};
+    ev.sigev_notify = SIGEV_THREAD_ID;
+    ev.sigev_signo = SIGRTMIN;
+    ev.sigev_notify_thread_id = atomic_load(&target_tid);
+    timer_t t;
+    CHECK(timer_create(CLOCK_MONOTONIC, &ev, &t) == 0);
+    arm(t, 0, 10 * MS, 10 * MS);
+    nap(100);
+    CHECK(signal(SIGRTMIN, parked_handler) != SIG_ERR);
+    until(&parked_heard, 3); /* (the timer still runs, so a `pause` begun after the third is woken too) */
+    CHECK(pthread_join(th, 0) == 0);
+    CHECK(timer_delete(t) == 0);
+    CHECK(signal(SIGRTMIN, SIG_IGN) != SIG_ERR);
+    catch(SIGRTMIN);
+}
+
+/* A periodic timer whose signal is blocked, or ignored, costs no wake at each period, and is heard again once the signal is taken or caught. */
+static void blocked_and_ignored(void) {
+    timer_t t = make(CLOCK_MONOTONIC, SIGEV_SIGNAL, SIGRTMIN, 77);
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGRTMIN);
+    CHECK(pthread_sigmask(SIG_BLOCK, &set, 0) == 0);
+    unsigned long before = __os_timer_reports();
+    arm(t, 0, 10 * MS, 10 * MS);
+    nap(300);
+    CHECK(__os_timer_reports() - before <= 2);
+    siginfo_t si;
+    struct timespec bound = {5, 0};
+    CHECK(sigtimedwait(&set, &si, &bound) == SIGRTMIN && si.si_code == SI_TIMER);
+    CHECK(timer_getoverrun(t) >= 10);
+    CHECK(sigtimedwait(&set, &si, &bound) == SIGRTMIN && si.si_code == SI_TIMER);
+    CHECK(signal(SIGRTMIN, SIG_IGN) != SIG_ERR);
+    CHECK(pthread_sigmask(SIG_UNBLOCK, &set, 0) == 0);
+    nap(50);
+    before = __os_timer_reports();
+    nap(200);
+    CHECK(__os_timer_reports() - before <= 2);
+    int heard = atomic_load(&rts);
+    catch(SIGRTMIN);
+    until(&rts, heard + 3);
+    CHECK(timer_delete(t) == 0);
+
+    /* a thread's own periodic timer, ignored while it expires, is heard once its signal is blocked and waited for */
+    CHECK(signal(SIGRTMIN, SIG_IGN) != SIG_ERR);
+    struct sigevent ev = {0};
+    ev.sigev_notify = SIGEV_THREAD_ID;
+    ev.sigev_signo = SIGRTMIN;
+    ev.sigev_value.sival_int = 78;
+    ev.sigev_notify_thread_id = gettid();
+    CHECK(timer_create(CLOCK_MONOTONIC, &ev, &t) == 0);
+    arm(t, 0, 10 * MS, 10 * MS);
+    nap(100);
+    CHECK(pthread_sigmask(SIG_BLOCK, &set, 0) == 0);
+    CHECK(sigtimedwait(&set, &si, &bound) == SIGRTMIN && si.si_code == SI_TIMER && si.si_value.sival_int == 78);
+    CHECK(timer_delete(t) == 0);
+    CHECK(pthread_sigmask(SIG_UNBLOCK, &set, 0) == 0);
+    catch(SIGRTMIN);
+}
+
 static int alarm_test(void) {
     catch(SIGALRM);
     CHECK(alarm(1) == 0);
@@ -207,6 +287,8 @@ static int alarm_test(void) {
     CHECK(close(fd) == 0 && timer_delete(t) == 0);
     CHECK(pthread_sigmask(SIG_UNBLOCK, &set, 0) == 0);
     printf("signalfd: a timer's signal and its value\n");
+    blocked_and_ignored();
+    ignored_then_caught();
 
     struct timespec soon = ts(MS);
     CHECK(clock_nanosleep(CLOCK_REALTIME_COARSE, TIMER_ABSTIME, &soon, 0) == ENOTSUP);

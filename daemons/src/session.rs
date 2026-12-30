@@ -587,7 +587,8 @@ pub fn start_stack(
     let apps_for_launcher = b.hold(made(apps_for_launcher, 39)?);
     let binder = b.hold(rt::pid::binder(powers.pidd).map_err(pid_refused)?);
     // the clock page and its step event (SGN5): made here, since the launcher starts before `clockd`. `clockd` is given them to write and signal,
-    // the launcher a read-only view and the event's WAIT, which it passes on to every program.
+    // the launcher a read-only view and the event's WAIT, which it passes on to every program. A program's event also has TRANSFER (its starter's
+    // message could not carry it without) and DUPLICATE (`process_clone_handles` gives a `fork` child only the handles that have it); neither raises it.
     let clock_page = b.hold(made(sys::vmo_create(1), 39)?);
     let clock_step = b.hold(made(sys::event_create(), 39)?);
     let page_view = dup(
@@ -603,7 +604,7 @@ pub fn start_stack(
     let step_view = dup(
         b,
         clock_step,
-        Rights::WAIT.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0 | Rights::INSPECT.0,
+        Rights::WAIT.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0,
         39,
     )?;
     let launcher = services.start(
@@ -794,42 +795,49 @@ pub fn start_stack(
         Term::Socket(h) => (None, h, None),
     };
     // the volumes (FS-SPEC 5d, 5e): the device manager, the registry, the clock and the volume manager, best effort: a machine
-    // with no disk, or a service that does not start, leaves the session without volumes and nothing else changed
+    // with no disk, or a service that does not start, leaves the session without volumes and nothing else changed. A session on a socket has
+    // the clock alone (FS-SPEC 7: every program holds the page and the event): the device manager for the real-time clock and the registry
+    // `clockd` publishes to, whose channels stay here. The shell is given neither, so its programs cannot set the clock or reach a device.
     let with_volumes = matches!(term, Term::Serial(_) | Term::Backend(_));
     if with_volumes {
         // (`stop_stack` syncs the volumes and must not be refused room: it is taken now, and a login it is refused for fails)
         rt::fs::reserve_buffers().map_err(fs_failed)?;
     }
     let volumes = optional((|| -> Result<(rt::fs::Fs, rt::fs::Fs), StartError> {
-        if !with_volumes {
-            return Err(WITHOUT);
-        }
         let res = dup(b, powers.resource, Rights::SAME.0, 38)?;
         let (dm_mine, dm_theirs) = chan(b)?;
-        // the job the manager makes each driver's job under (IOMMU10): a child of the session's, to make jobs in and nothing more
-        let drivers = b.hold(made(sys::job_create(session, &sys::NO_LIMITS), 38)?);
-        mark_nonpaged(drivers);
-        if let Some(dj) = optional(made(sys::job_create(session, &sys::NO_LIMITS), 38))? {
-            mark_nonpaged(dj);
-            services.devmgr_job = b.hold(dj);
-        }
-        let for_mgr = sys::handle_duplicate(drivers, Rights::MANAGE.0 | Rights::TRANSFER.0);
-        b.close(drivers);
-        let for_mgr = b.hold(made(for_mgr, 38)?);
+        // the job the manager makes each driver's job under (IOMMU10): a child of the session's, to make jobs in and nothing more. A session on a
+        // socket gives none, and its manager then leaves the bus alone: it is for the real-time clock only
+        let for_mgr = if with_volumes {
+            let drivers = b.hold(made(sys::job_create(session, &sys::NO_LIMITS), 38)?);
+            mark_nonpaged(drivers);
+            if let Some(dj) = optional(made(sys::job_create(session, &sys::NO_LIMITS), 38))? {
+                mark_nonpaged(dj);
+                services.devmgr_job = b.hold(dj);
+            }
+            let for_mgr = sys::handle_duplicate(drivers, Rights::MANAGE.0 | Rights::TRANSFER.0);
+            b.close(drivers);
+            Some(b.hold(made(for_mgr, 38)?))
+        } else {
+            None
+        };
         let res_dup = dup(b, res, Rights::SAME.0, 38)?;
         let image_dup = dup(b, image_vmo, Rights::SAME.0, 34)?;
-        keep(services.start(
-            b,
-            b"devmgr",
-            &[
-                (Role::Resource, 0),
-                (Role::BootImage, 1),
-                (Role::Job, 2),
-                (Role::ServiceDevmgr, 3),
-            ],
-            &[res_dup, image_dup, for_mgr, dm_theirs],
-            &[],
-        )?);
+        let roles = [
+            (Role::Resource, 0),
+            (Role::BootImage, 1),
+            (Role::ServiceDevmgr, 2),
+            (Role::Job, 3),
+        ];
+        let mut give = [res_dup, image_dup, dm_theirs, 0];
+        let n = match for_mgr {
+            Some(j) => {
+                give[3] = j;
+                4
+            }
+            None => 3,
+        };
+        keep(services.start(b, b"devmgr", &roles[..n], &give[..n], &[])?);
         b.close(res);
         let (reg_mine, reg_theirs) = chan(b)?;
         keep(services.start(
@@ -841,7 +849,7 @@ pub fn start_stack(
         )?);
         let mut reg = rt::fs::Fs::new(reg_mine);
         // `/svc/memd` (T322): the registry forwards the opens of it to this session's scope at `memd` (the volume servers register as pagers through it)
-        if let Some((listener, _)) = &scope {
+        if let Some((listener, _)) = scope.as_ref().filter(|_| with_volumes) {
             if let Some(l) = optional(dup(b, *listener, Rights::SAME.0, 38))? {
                 b.give(l); // (a publish takes it, and closes it if it fails)
                 optional(reg.publish(b"memd", l).map_err(fs_failed))?;
@@ -888,6 +896,12 @@ pub fn start_stack(
             &[cd_mine, clock_pub.ch, clock_page, clock_step],
             &[],
         )?);
+        if !with_volumes {
+            // (the services end when their first client goes: held as long as the session, and closed with it)
+            keep(dm_mine);
+            keep(reg.ch);
+            return Err(WITHOUT);
+        }
         // the AF_UNIX record service (D31): a socket description that several processes hold has its state here
         let unix_pub = reg
             .clone_conn(proto::file::rights::ALL)

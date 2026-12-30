@@ -6,6 +6,7 @@
  * `ctest pts` starts each test as a process (`ctest pts one NAME`), reads what it printed and prints `NAME: exit CODE` and the output; the same
  * program built for the host prints the same transcript, which is compared (the method of `signals.c`, OD119). Without the sources the cases are
  * missing and the program says so and exits 99. */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,7 +67,7 @@ static pid_t start_forked(const struct pts_case *c) {
     fflush(stdout);
     pid_t pid = fork();
     if (pid < 0) {
-        printf("%s: fork failed\n", c->name);
+        printf("%s: fork failed, errno %d\n", c->name, errno);
         return -1;
     }
     if (pid == 0) {
@@ -98,13 +99,16 @@ static int run_forked(const struct pts_case *c) {
     return wait_forked(c, start_forked(c));
 }
 
-/* The timer and clock group (SGN5): its cases mostly sleep, so up to `TOGETHER` of them run at once, each waited for in turn. Those that
- * set the clock (`clock_settime`), which the others would be disturbed by, and those that hold a time left to tens of milliseconds
- * (`timer_gettime`), run alone and after the others. A case's name is said as it starts, for a run
+/* The timer and clock group (SGN5): its cases mostly sleep, so the suite runs it in four parts at once, each a program of its own.
+ * `wide` is the cases that can run side by side, up to `TOGETHER` of them at once. `gettime` is those that hold a time left to tens of
+ * milliseconds (`timer_gettime`), one at a time. `set-a` and `set-b` are those that set the clock (`clock_settime`), one at a time and every
+ * other one: each of the two has a clock of its own, so that no case sees another's setting. A case's name is said as it starts, for a run
  * that stops there. */
-#define TOGETHER 8
-static int runs_alone(const char *name) {
-    return strncmp(name, "clock_settime/", 14) == 0 || strncmp(name, "timer_gettime/", 14) == 0;
+#define TOGETHER 10 /* (each is a copy of this program: the machine's memory holds a score or so) */
+/* 0: `wide`; 1: `gettime`; 2: `set-a` and `set-b`. */
+static int kind_of(const char *name) {
+    if (strncmp(name, "clock_settime/", 14) == 0) return 2;
+    return strncmp(name, "timer_gettime/", 14) == 0;
 }
 
 /* One of the `n` running cases, whichever ends first, is reported and leaves the list (the output keeps coming while others sleep). */
@@ -121,25 +125,26 @@ static void wait_one(const struct pts_case **cases, pid_t *pids, int *n, int *pa
     }
 }
 
-static void run_timers(int *passed, int *ran) {
+static void run_timers(const char *part, int *passed, int *ran) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    for (int alone = 0; alone < 2; alone++) {
-        const struct pts_case *cases[TOGETHER];
-        pid_t pids[TOGETHER];
-        int n = 0, width = alone ? 1 : TOGETHER;
-        for (int i = 0; i < pts_ncases; i++) {
-            const struct pts_case *c = &pts_cases[i];
-            if (group_of(c->name) != G_TIMERS || runs_alone(c->name) != alone) continue;
-            while (n == width) wait_one(cases, pids, &n, passed); /* (a wait may find none of them) */
-            printf("%s: start\n", c->name);
-            (*ran)++;
-            pid_t pid = start_forked(c);
-            if (pid < 0) continue;
-            cases[n] = c;
-            pids[n++] = pid;
-        }
-        while (n > 0) wait_one(cases, pids, &n, passed);
+    int kind = strcmp(part, "wide") == 0 ? 0 : strcmp(part, "gettime") == 0 ? 1 : 2;
+    int half = strcmp(part, "set-b") == 0, sets = 0;
+    const struct pts_case *cases[TOGETHER];
+    pid_t pids[TOGETHER];
+    int n = 0, width = kind == 0 ? TOGETHER : 1;
+    for (int i = 0; i < pts_ncases; i++) {
+        const struct pts_case *c = &pts_cases[i];
+        if (group_of(c->name) != G_TIMERS || kind_of(c->name) != kind) continue;
+        if (kind == 2 && sets++ % 2 != half) continue;
+        while (n == width) wait_one(cases, pids, &n, passed); /* (a wait may find none of them) */
+        printf("%s: start\n", c->name);
+        (*ran)++;
+        pid_t pid = start_forked(c);
+        if (pid < 0) continue;
+        cases[n] = c;
+        pids[n++] = pid;
     }
+    while (n > 0) wait_one(cases, pids, &n, passed);
 }
 
 int pts_test(int argc, char **argv) {
@@ -172,7 +177,7 @@ int pts_test(int argc, char **argv) {
     int timers = argc > 2 && strcmp(argv[2], "timers") == 0;
     int want = forks ? G_FORK : signals ? G_SIGNALS : timers ? G_TIMERS : argc > 2 && strcmp(argv[2], "pshared") == 0 ? G_PSHARED : G_MAIN;
     int passed = 0, ran = 0;
-    if (timers) run_timers(&passed, &ran);
+    if (timers) run_timers(argc > 3 ? argv[3] : "wide", &passed, &ran);
     for (int i = 0; i < pts_ncases && !timers; i++) {
         if (group_of(pts_cases[i].name) != want) continue;
         ran++;

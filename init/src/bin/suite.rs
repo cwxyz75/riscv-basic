@@ -57501,6 +57501,18 @@ fn timers_with_a_clock(case: &[u8], may_set: bool) -> Result<(i64, Vec<u8>), Det
 
 /// [`timers_with_a_clock`], for any `ctest` command, with `/` (read-only) and `.` (`/tmp`) too and `ms` to end in.
 fn ctest_with_a_clock(args: &[&[u8]], may_set: bool, ms: u64) -> Result<(i64, Vec<u8>), Detail> {
+    ctests_with_clocks(&[(args, 0)], may_set, ms)?
+        .pop()
+        .ok_or_else(|| msg_at(line!()))
+}
+
+/// Several `ctest` commands at once, each `(arguments, clock)`: a clock is a page, a step event and a clock service of its own, numbered from 0,
+/// all with one device manager. What each ended with and printed, in order; a `pts` command runs under a process server shared by them.
+fn ctests_with_clocks(
+    programs: &[(&[&[u8]], usize)],
+    may_set: bool,
+    ms: u64,
+) -> Result<Vec<(i64, Vec<u8>)>, Detail> {
     use rt::clock::Clock;
     let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let bi = boot_image_vmo()?;
@@ -57508,138 +57520,189 @@ fn ctest_with_a_clock(args: &[&[u8]], may_set: bool, ms: u64) -> Result<(i64, Ve
     let mj = job(root_j, u64::MAX, u64::MAX, u64::MAX)?;
     sys::handle_close(root_j);
     let (dm_mine, dm_theirs) = channel()?;
-    let mgr = spawn_devmgr(res, bi, dm_theirs, mj, mj)?;
-    let page = vmo(1)?;
-    let step = ok(sys::event_create(), "event_create")?.a1 as u64;
+    let mut procs = vec![spawn_devmgr(res, bi, dm_theirs, mj, mj)?];
     let rights = if may_set {
         prt::READ | proto::file::rights::WRITE
     } else {
         prt::READ
     };
-    let (mut view, mut procs) = start_clockd_with(bi, mj, dm_mine, Some((page, step)), rights)?;
-    procs.push(mgr);
-    // (the clock service has read the RTC and written the page once it answers)
-    let mut probe = view.clone_conn(rights).map_err(|e| msg_e(e, line!()))?;
-    let mut c = Clock::connect(&mut probe).map_err(|_| msg_at(line!()))?;
-    c.now(sys::clock_get() + 8000)
-        .map_err(|_| msg_at(line!()))?;
-    drop(c);
-    let page_view = ok(
-        sys::handle_duplicate(
-            page,
-            Rights::READ.0 | VmoRights::MAP.bits() | Rights::TRANSFER.0,
-        ),
-        "the read-only view",
-    )?
-    .a1 as u64;
-    let step_view = ok(
-        sys::handle_duplicate(
-            step,
-            Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
-        ),
-        "the event",
-    )?
-    .a1 as u64;
+    let mut clocks = Vec::new();
+    for _ in 0..=programs.iter().map(|p| p.1).max().unwrap_or(0) {
+        // (a connection to the device manager for this clock service: it is every one's first client's)
+        let (cd_mine, cd_theirs) = channel()?;
+        let req = proto::devmgr::encode_connect(1).map_err(|_| msg_at(line!()))?;
+        ok(
+            sys::channel_write(dm_mine, req.as_ptr(), req.len(), &cd_theirs, 1),
+            "connect",
+        )?;
+        ok(
+            sys::object_wait(dm_mine, sig::READABLE, sys::clock_get() + 8000),
+            "the connection",
+        )?;
+        let mut reply = [0u8; 16];
+        ok(
+            sys::channel_read(dm_mine, reply.as_mut_ptr(), 16, core::ptr::null_mut(), 0),
+            "the reply",
+        )?;
+        let page = vmo(1)?;
+        let step = ok(sys::event_create(), "event_create")?.a1 as u64;
+        let (mut view, started) = start_clockd_with(bi, mj, cd_mine, Some((page, step)), rights)?;
+        procs.extend(started);
+        // (the clock service has read the RTC and written the page once it answers)
+        let mut probe = view.clone_conn(rights).map_err(|e| msg_e(e, line!()))?;
+        let mut c = Clock::connect(&mut probe).map_err(|_| msg_at(line!()))?;
+        c.now(sys::clock_get() + 8000)
+            .map_err(|_| msg_at(line!()))?;
+        drop(c);
+        clocks.push((view, page, step));
+    }
     let (off, len) = image_entry(bi, b"bin/ctest")?;
     let image = rt::spawn::ImageRef {
         vmo: bi,
         offset: off,
         len,
     };
-    let (out_mine, out_theirs) = socket()?;
     let (fsd, mut fsroot, _bi) = start_memfsd()?;
-    let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
-    let dot = fsroot
-        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
-        .map_err(|e| msg_e(e, line!()))?;
+    procs.push(fsd);
     // (the Open POSIX cases signal the children they fork: by a process server of the test's own, SGN7)
-    let pids = match args.get(1) {
+    let pids = match programs.first().and_then(|p| p.0.get(1)) {
         Some(&b"pts") => Some(PidRig::start()?),
         _ => None,
     };
-    let mut reservation = match &pids {
-        Some(r) => Some(rt::pid::reserve(r.conn, 0).map_err(|e| pid_err(e, line!()))?),
-        None => None,
-    };
-    let mut give = vec![view.ch, out_theirs, page_view, step_view, slash.ch, dot.ch];
-    let mut roles = vec![(Role::Stdout, 1), (Role::Clock, 2), (Role::ClockStep, 3)];
-    if let Some(r) = reservation.as_mut() {
-        roles.push((Role::Process, give.len() as u32));
-        give.push(r.take_conn());
+    let port = ok(sys::port_create(), "port_create")?.a1 as u64;
+    let mut running = Vec::new();
+    for (i, &(args, clock)) in programs.iter().enumerate() {
+        let (ref mut view, page, step) = clocks[clock];
+        let view = view.clone_conn(rights).map_err(|e| msg_e(e, line!()))?;
+        let page_view = ok(
+            sys::handle_duplicate(
+                page,
+                Rights::READ.0 | VmoRights::MAP.bits() | Rights::TRANSFER.0,
+            ),
+            "the read-only view",
+        )?
+        .a1 as u64;
+        let step_view = ok(
+            sys::handle_duplicate(
+                step,
+                Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
+            ),
+            "the event",
+        )?
+        .a1 as u64;
+        let (out_mine, out_theirs) = socket()?;
+        let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+        let dot = fsroot
+            .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+            .map_err(|e| msg_e(e, line!()))?;
+        let mut reservation = match &pids {
+            Some(r) => Some(rt::pid::reserve(r.conn, 0).map_err(|e| pid_err(e, line!()))?),
+            None => None,
+        };
+        let mut give = vec![view.ch, out_theirs, page_view, step_view, slash.ch, dot.ch];
+        let mut roles = vec![(Role::Stdout, 1), (Role::Clock, 2), (Role::ClockStep, 3)];
+        if let Some(r) = reservation.as_mut() {
+            roles.push((Role::Process, give.len() as u32));
+            give.push(r.take_conn());
+        }
+        let s = Startup::with(args, &[], &[(b"/svc", 0), (b"/", 4), (b".", 5)], &roles).unwrap();
+        let p = image
+            .spawn_in(&s.encode_inline().map_err(|_| msg_at(line!()))?, &give, mj)
+            .map_err(|_| msg_at(line!()))?;
+        if let (Some(rig), Some(r)) = (&pids, reservation.as_mut()) {
+            rt::pid::bind(rig.conn, r.take_token(), p, None).map_err(|e| pid_err(e, line!()))?;
+        }
+        ok(
+            sys::port_bind(port, out_mine, sig::READABLE | sig::PEER_CLOSED, i as u64),
+            "port_bind",
+        )?;
+        running.push((p, out_mine, Vec::new(), String::new()));
     }
-    let s = Startup::with(args, &[], &[(b"/svc", 0), (b"/", 4), (b".", 5)], &roles).unwrap();
-    let p = image
-        .spawn_in(&s.encode_inline().map_err(|_| msg_at(line!()))?, &give, mj)
-        .map_err(|_| msg_at(line!()))?;
-    if let (Some(rig), Some(r)) = (&pids, reservation.as_mut()) {
-        rt::pid::bind(rig.conn, r.take_token(), p, None).map_err(|e| pid_err(e, line!()))?;
-    }
-    // (what it prints is read as it runs: the socket holds less than a group's transcript; a program silent for `ms` is stuck, and what it
-    // had said is printed)
-    let mut printed = Vec::new();
-    let mut said = String::new();
+    // (what they print is read as they run: a socket holds less than a group's transcript; programs all silent for `ms` are stuck, and what
+    // they had said is printed)
+    let mut open = running.len();
     let mut buf = [0u8; 512];
-    loop {
-        let r = sys::socket_read(out_mine, buf.as_mut_ptr(), buf.len());
-        match st(r) {
-            Some(S::Ok) => {
-                printed.extend_from_slice(&buf[..r.a1]);
-                // (said as it comes: a long quiet run is not the boot's harness's stall, and a stuck one shows where)
-                said += &String::from_utf8_lossy(&buf[..r.a1]);
-                while let Some(at) = said.find('\n') {
-                    println!("{}", &said[..at]);
-                    said.drain(..=at);
-                }
+    while open > 0 {
+        let w = sys::port_wait(port, sys::clock_get() + ms);
+        if w.status != 0 {
+            for r in &running {
+                sys::process_kill(r.0, 0);
             }
-            Some(S::PeerClosed) => break,
-            Some(S::ShouldWait) => {
-                let w = sys::object_wait(
-                    out_mine,
-                    sig::READABLE | sig::PEER_CLOSED,
-                    sys::clock_get() + ms,
-                );
-                if w.status != 0 {
-                    sys::process_kill(p, 0);
-                    return Err(detail("the program stopped talking"));
+            return Err(detail("the program stopped talking"));
+        }
+        let (_, out, printed, said) = &mut running[w.a1];
+        loop {
+            let r = sys::socket_read(*out, buf.as_mut_ptr(), buf.len());
+            match st(r) {
+                Some(S::Ok) => {
+                    printed.extend_from_slice(&buf[..r.a1]);
+                    // (said as it comes: a long quiet run is not the boot's harness's stall, and a stuck one shows where)
+                    *said += &String::from_utf8_lossy(&buf[..r.a1]);
+                    while let Some(at) = said.find('\n') {
+                        println!("{}", &said[..at]);
+                        said.drain(..=at);
+                    }
                 }
+                Some(S::ShouldWait) => break,
+                Some(S::PeerClosed) => {
+                    // (closing the handle ends its binding)
+                    sys::handle_close(*out);
+                    open -= 1;
+                    break;
+                }
+                other => ensure!(false, "read: {other:?}"),
             }
-            other => ensure!(false, "read: {other:?}"),
         }
     }
-    wait_ended(p, ms)?;
-    procs.push(fsd);
-    let code = sys::process_exit_code(p).a1 as i64;
-    sys::handle_close(p);
-    sys::handle_close(out_mine);
+    let mut done = Vec::new();
+    for (p, _, printed, _) in running {
+        wait_ended(p, ms)?;
+        let code = sys::process_exit_code(p).a1 as i64;
+        sys::handle_close(p);
+        ensure!(
+            code != 99,
+            "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+        );
+        done.push((code, printed));
+    }
     drop(pids);
     for h in procs {
         sys::process_kill(h, 0);
         wait_ended(h, 20_000)?;
     }
+    sys::handle_close(port);
+    sys::handle_close(dm_mine);
     sys::handle_close(mj);
     sys::handle_close(res);
-    ensure!(
-        code != 99,
-        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
-    );
-    Ok((code, printed))
+    Ok(done)
 }
 
 /// SGN5: the Open POSIX Test Suite's timer and clock cases (`pts.timers.list`), each in a forked child, with a clock of its own to set: every
 /// one passes, by its own verdict.
 fn open_posix_timer_and_clock_cases_pass() -> Outcome {
-    let (code, out) = ctest_with_a_clock(&[b"ctest", b"pts", b"timers"], true, 120_000)?;
-    let got = core::str::from_utf8(&out).map_err(|_| msg_at(line!()))?;
-    let mut failed = false;
-    for line in got.lines() {
-        let verdict = line.contains(": exit ") || line.contains(": ended ");
-        if verdict && !line.ends_with(": exit 0") {
-            failed = true;
+    // (four parts at once, `libc/tests/c/pts.c`; those that set the clock have a clock to each part that does)
+    let runs = ctests_with_clocks(
+        &[
+            (&[b"ctest", b"pts", b"timers", b"wide"], 0),
+            (&[b"ctest", b"pts", b"timers", b"gettime"], 0),
+            (&[b"ctest", b"pts", b"timers", b"set-a"], 1),
+            (&[b"ctest", b"pts", b"timers", b"set-b"], 2),
+        ],
+        true,
+        120_000,
+    )?;
+    let (mut passed, mut failed) = (0, false);
+    for (code, out) in runs {
+        ensure_eq!(code, 0, "ctest pts timers");
+        let got = core::str::from_utf8(&out).map_err(|_| msg_at(line!()))?;
+        for line in got.lines() {
+            let verdict = line.contains(": exit ") || line.contains(": ended ");
+            failed |= verdict && !line.ends_with(": exit 0");
+            passed += usize::from(verdict);
         }
     }
-    let all = got.lines().any(|l| l == "pts: 93 of 93 passed");
-    ensure_eq!(code, 0, "ctest pts timers");
-    ensure!(!failed && all, "every case passes");
+    ensure!(!failed, "every case passes");
+    ensure_eq!(passed, 93, "every case ran");
     Ok(())
 }
 

@@ -943,6 +943,44 @@ fn get_str<'a>(b: &'a [u8], at: &mut usize) -> Result<&'a [u8], StartupError> {
     Ok(bytes)
 }
 
+/// Why a role that a program must have could not be added ([`with_required_role`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoleRefused {
+    NoMemory,
+    /// The message has no room for one more role and handle.
+    NoRoom,
+    /// `make` gave no handle.
+    NoHandle,
+}
+
+/// [`with_role_handle`] for a role the program must not start without (SGN5: the clock's): a refusal where that one gives the message back as it
+/// was. A message that does not decode (the program refuses it itself) and one that names the role already are still given back.
+pub fn with_required_role(
+    startup: &[u8],
+    handles: &[u64],
+    role: Role,
+    make: impl FnOnce() -> Option<u64>,
+) -> Result<(FVec<u8>, FVec<u64>), RoleRefused> {
+    let mut no_handle = false;
+    let (bytes, hs) = with_role_handle(startup, handles, role, || {
+        let h = make();
+        no_handle = h.is_none();
+        h
+    })
+    .map_err(|_| RoleRefused::NoMemory)?;
+    if hs.len() > handles.len() {
+        return Ok((bytes, hs));
+    }
+    if no_handle {
+        return Err(RoleRefused::NoHandle);
+    }
+    match Startup::decode_head(startup, handles.len()) {
+        Ok(h) if h.handle_of(role).is_none() => Err(RoleRefused::NoRoom),
+        Err(StartupError::NoMemory) => Err(RoleRefused::NoMemory),
+        _ => Ok((bytes, hs)),
+    }
+}
+
 /// A startup message and its handles with one more role added (HD4: the debug resource; moved here from `rt::spawn` so that the builder is host-tested under
 /// the failing allocator, FA5): the message and handles as copies **owned by the caller** (room made for all of it first), with `role` naming the handle
 /// `make` gave, **if** the message can be extended (a head that decodes, that has no such role and that still fits) **and** `make` gave one; otherwise
