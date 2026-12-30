@@ -94,7 +94,7 @@ answers NO_MEMORY for is said at the call: a page of the caller's memory that ca
 `socket_read_flags::RIGHTS` or for a PEEK's duplicate, and `thread_suspend`'s limit of its counts. Every other call may answer NO_MEMORY with nothing done. Tests:
 `calls_that_make_nothing_are_never_refused`, `a_stopped_thread_can_be_resumed_with_the_heap_refusing` (suite), `ksys/tests/allocfail.rs`, `ksys/tests/entry.rs`.
 **Refused for memory after a wait.** A call that waits for a pager's page, a walk's fence or a REPLACE's end keeps nothing of its hart's through the wait and takes its context again to be made again from its saved
-arguments. Refused it then, it answers NO_MEMORY with nothing done, as at entry; the calls listed above are not refused. `channel_call` is not refused here: its request is sent, and its reply is taken on its
+arguments. Refused it then, it answers NO_MEMORY with nothing done, as at entry; the calls listed above are not refused. A commit or a write refused for memory that waits for swap to make room keeps nothing either: after that wait it can answer NO_MEMORY with nothing done. `channel_call` is not refused here: its request is sent, and its reply is taken on its
 thread's own section (`a_call_that_waited_for_a_page_is_refused_only_with_nothing_done`).
 
 ### Rights

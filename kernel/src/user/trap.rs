@@ -2496,7 +2496,6 @@ fn dispatch_and_retry(
     // again, so the caller sees QUOTA or NO_MEMORY only when such a pass freed nothing. It is in this loop, so that a call made again for room that then meets a need
     // is made again for that too)
     // (by the number alone, with a zero array: the arguments' own address taken costs the trap handler's frame 48 bytes, KT13)
-    // (by the number alone, with a zero array: the arguments' own address taken costs the trap handler's frame 48 bytes, KT13)
     let makes_nothing = ksys::entry(n, &[0; 6]) == ksys::Entry::Nothing;
     loop {
         if need_restart(frame, makes_nothing, cx.as_deref_mut()) {

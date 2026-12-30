@@ -302,7 +302,8 @@ fn close_kernel_end(h: Handle) {
                 // (a close on a page fault's path (a pager's death found there): a switch point, X7)
                 super::calls::slice_point();
             }
-            Err(_) => thread::bounded_sleep(|| thread::sleep_ns(1_000_000)),
+            // (until memory comes back, which programs decide; the call that destroyed the pager may still hold its section: D42)
+            Err(_) => thread::sleep_keeping_section(|| thread::sleep_ns(1_000_000)),
         }
     };
     // (no preemption point between the close and the delivery of its wakes, on a kernel thread either: `Answer::drain_wakes`)

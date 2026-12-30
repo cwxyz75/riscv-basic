@@ -1162,26 +1162,36 @@ impl<N: Class> HartRq<N> {
     /// Demote `t` (a thread that is running or about to be queued) if its base is real-time and its job has used its budget in this
     /// window. The thread is not in a class queue. Returns whether it was demoted.
     fn demote_if_exhausted(&mut self, t: &mut ThreadSched) -> bool {
-        let Some(j) = self.jobs.as_ref() else {
+        Self::demote_at(t, self.jobs.as_ref(), &mut self.demoted, self.now)
+    }
+
+    /// [`HartRq::demote_if_exhausted`] over the fields it uses, for a record that is still in `threads`.
+    fn demote_at(
+        t: &mut ThreadSched,
+        jobs: Option<&alloc::sync::Arc<crate::jobsched::JobSchedTable>>,
+        demoted: &mut BTreeSet<Tid>,
+        now: Time,
+    ) -> bool {
+        let Some(j) = jobs else {
             return false;
         };
         if t.demoted_window != 0 || band(t.base.prio) != Band::Rt || band(t.eff) != Band::Rt {
             return false;
         }
-        if !j.exhausted(t.job(), self.now) {
+        if !j.exhausted(t.job(), now) {
             return false;
         }
         t.undemoted = t.eff;
         t.eff = DEMOTED_PRIO;
-        t.demoted_window = (self.now / RT_WINDOW).saturating_add(1);
+        t.demoted_window = (now / RT_WINDOW).saturating_add(1);
         t.slice_left = TIMESLICE;
-        self.demoted.insert(t.tid);
+        demoted.insert(t.tid);
         true
     }
 
     /// Put a thread back after its window is over (a lazy check at enqueue, like the spec says).
-    fn undemote_if_over(&self, t: &mut ThreadSched) {
-        if t.demoted_window != 0 && t.demoted_window != (self.now / RT_WINDOW).saturating_add(1) {
+    fn undemote_if_over(t: &mut ThreadSched, now: Time) {
+        if t.demoted_window != 0 && t.demoted_window != (now / RT_WINDOW).saturating_add(1) {
             t.eff = t.undemoted.max(t.base.prio);
             t.demoted_window = 0;
         }
@@ -1298,33 +1308,34 @@ impl<N: Class> HartRq<N> {
         tid
     }
 
+    // (the record is changed where it is: taken out of the map and put back, its removal rebalances the tree and frees a node under
+    // this call, some 1.9 KiB of kernel stack at the bottom of a thread's spawn, KT13)
     #[allow(clippy::expect_used, clippy::unreachable)] // INVARIANT: the thread was found in `threads` by every caller before this call
     fn class_enqueue(&mut self, tid: Tid, how: Enq) {
-        let mut t = self.threads.remove(&tid).expect("thread exists");
+        let now = self.now;
+        let t = self.threads.get_mut(&tid).expect("thread exists");
         if RT_ENFORCE {
-            self.undemote_if_over(&mut t);
-            self.demote_if_exhausted(&mut t);
+            Self::undemote_if_over(t, now);
+            Self::demote_at(t, self.jobs.as_ref(), &mut self.demoted, now);
             if t.demoted_window != 0 {
                 self.demoted.insert(tid); // (it may have come from another hart: this one ends the demotion at the window's end)
             }
         }
         match band(t.eff) {
-            Band::Rt => self.rt.enqueue(&mut t, how, self.now),
-            Band::Normal => self.normal.enqueue(&mut t, how, self.now),
+            Band::Rt => self.rt.enqueue(t, how, now),
+            Band::Normal => self.normal.enqueue(t, how, now),
             Band::Idle => unreachable!("the idle thread is never queued"),
         }
-        self.threads.insert(tid, t);
     }
 
     #[allow(clippy::expect_used)] // INVARIANT: the thread was found in `threads` by every caller before this call
     fn class_dequeue(&mut self, tid: Tid, why: Deq) {
-        let mut t = self.threads.remove(&tid).expect("thread exists");
+        let t = self.threads.get_mut(&tid).expect("thread exists");
         match band(t.eff) {
-            Band::Rt => self.rt.dequeue(&mut t, why, self.now),
-            Band::Normal => self.normal.dequeue(&mut t, why, self.now),
+            Band::Rt => self.rt.dequeue(t, why, self.now),
+            Band::Normal => self.normal.dequeue(t, why, self.now),
             Band::Idle => {}
         }
-        self.threads.insert(tid, t);
     }
 
     /// Strict precedence (core mechanism, not policy): RT, then normal, then idle. Rejects a pick that is not a
