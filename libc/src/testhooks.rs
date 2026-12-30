@@ -33,6 +33,13 @@ pub unsafe extern "C" fn __os_post_thread(t: usize, sig: c_int) {
     crate::sig::send_quiet(&(*(t as *mut Tcb)).signal, sig);
 }
 
+/// Make `sig` pending for the calling thread and look at nothing: as it is after a stop that found the thread inside the library, with no look
+/// left to come before the library is left.
+#[no_mangle]
+pub extern "C" fn __os_pend_quietly(sig: c_int) {
+    crate::sig::send_quiet(crate::sig::me(), sig);
+}
+
 /// The next wait of the calling thread that sleeps first sets `*entered` and waits `ms` more, taking whatever interrupt comes meanwhile: the
 /// gap between its look for signals and its sleep, as wide as a sender needs (`sig::sleep_gap`).
 ///
@@ -41,6 +48,15 @@ pub unsafe extern "C" fn __os_post_thread(t: usize, sig: c_int) {
 #[no_mangle]
 pub unsafe extern "C" fn __os_sleep_gap(entered: *mut c_int, ms: c_int) {
     crate::sig::set_sleep_gap(entered, ms as u64);
+}
+
+/// `sig` is delivered to the calling thread as the library is left, and that delivery sleeps `ms` after its last look for signals, with `entered` set.
+///
+/// # Safety
+/// `entered` stays writable until then.
+#[no_mangle]
+pub unsafe extern "C" fn __os_leave_gap(entered: *mut c_int, ms: c_int, sig: c_int) {
+    crate::sig::leave_gap(entered, ms as u64, sig);
 }
 
 /// `debug_stat` `which` with `arg` for the calling thread (WN8: a `fault-alloc` kernel's controls, the program having the debug resource its parent

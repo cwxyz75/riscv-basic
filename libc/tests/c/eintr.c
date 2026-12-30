@@ -225,17 +225,25 @@ static void flocks(int flags, const char *path) {
     close(told[1]);
 }
 
-/* A write to a file, with a timer going off all the time: each byte lands once. */
+/* A write to a file, with a signal for each one, due at a time that moves across the call: each byte lands once. The timer is one-shot, armed before the write
+ * and not again until its signal has been handled, so every arming is delivered and at most one is under way. It is never periodic: where a delivery takes
+ * longer than the period, a periodic one can leave the next signal pending at every handler's return, and the program then runs handlers for ever without
+ * another instruction of its own (as it would on Linux, with a period short enough). */
 static void once(int flags, const char *path) {
     unlink(path);
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
     arm(flags);
-    struct itimerval it = {{0, 1000}, {0, 1000}};
+    struct itimerval it = {{0, 0}, {0, 0}};
     setitimer(ITIMER_REAL, &it, NULL);
+    hits = 0;
     long wrote = 0;
     for (int i = 0; i < 300; i++) {
+        it.it_value.tv_usec = 1 + i * 7 % 1000;
+        setitimer(ITIMER_REAL, &it, NULL);
         long n = write(fd, "x", 1);
         if (n == 1) wrote++;
+        while (hits == i) {
+        }
     }
     struct itimerval off = {{0, 0}, {0, 0}};
     setitimer(ITIMER_REAL, &off, NULL);
