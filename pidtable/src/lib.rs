@@ -132,6 +132,9 @@ pub enum Message {
         child: Pid,
         pgrp: Pid,
     },
+    /// Something is owed to a connection that is [held](Table::hold): nothing is written to it; its holder is told to ask
+    /// ([`Table::fetch`]). Telling takes no memory.
+    Ask,
 }
 
 /// What a walk goes over (`Table::walk`).
@@ -210,6 +213,11 @@ struct Entry<T> {
     ready: Link<Pid>,
     queued_ready: bool,
     full: bool,
+    /// A write to the connection was refused for room: nothing is written to it until its holder has fetched everything owed.
+    held: bool,
+    /// How many messages the holder has fetched, and the last of them (sent again if the holder says it did not get it).
+    fetched: u32,
+    last_fetched: Option<Message>,
     autoreap: bool,
     /// Reaped (or to be) while its children were still being moved: it goes when they are.
     doomed: bool,
@@ -403,6 +411,9 @@ impl<T> Table<T> {
                 ready: Link::default(),
                 queued_ready: false,
                 full: false,
+                held: false,
+                fetched: 0,
+                last_fetched: None,
                 autoreap: false,
                 doomed: false,
                 child_head: 0,
@@ -656,6 +667,9 @@ impl<T> Table<T> {
                 ready: Link::default(),
                 queued_ready: false,
                 full: false,
+                held: false,
+                fetched: 0,
+                last_fetched: None,
                 autoreap: fl & flags::AUTOREAP != 0,
                 doomed: false,
                 child_head: 0,
@@ -1560,6 +1574,16 @@ impl<T> Table<T> {
     }
 
     fn message_of(&self, pid: Pid) -> Option<Message> {
+        let m = self.owed_of(pid)?;
+        Some(if self.entry(pid)?.held {
+            Message::Ask
+        } else {
+            m
+        })
+    }
+
+    /// The first thing owed to `pid`'s connection.
+    fn owed_of(&self, pid: Pid) -> Option<Message> {
         let e = self.entry(pid)?;
         let open = e.pending & !e.sent & (e.caught | e.blocked);
         if open != 0 {
@@ -1605,9 +1629,51 @@ impl<T> Table<T> {
         })
     }
 
-    /// `m` of [`Table::next_message`] was written.
+    /// A write to the connection of `pid` was refused for memory or quota, which no event says is back: what it is owed stays here, to
+    /// be fetched. [`Table::next_message`] answers [`Message::Ask`] for it until [`Table::fetch`] finds nothing left.
+    pub fn hold(&mut self, pid: Pid) {
+        if let Some(e) = self.entry_mut(pid) {
+            (e.held, e.full) = (true, false);
+        }
+        self.mark_ready(pid);
+    }
+
+    /// The holder of `pid`'s connection asks for what is owed, one message a call; `have` is how many it has had this way. The answer is
+    /// the message (which counts as written) and the number with it. A holder whose `have` is behind did not get the last answer and is
+    /// given it again. `None`: nothing is owed, and the connection is written to again.
+    pub fn fetch(
+        &mut self,
+        pid: Pid,
+        have: u32,
+        released: &mut dyn FnMut(Pid, T),
+    ) -> (Option<Message>, u32) {
+        let Some(e) = self.entry(pid) else {
+            return (None, have);
+        };
+        let (held, count, last) = (e.held, e.fetched, e.last_fetched);
+        if have != count && last.is_some() {
+            return (last, count);
+        }
+        // (a connection that is written to is handed nothing here: what was written to it before the ask must be taken first)
+        let Some(m) = self.owed_of(pid).filter(|_| held) else {
+            self.unready(pid);
+            if let Some(e) = self.entry_mut(pid) {
+                e.held = false;
+            }
+            return (None, count);
+        };
+        self.written(pid, m, released);
+        let count = count.wrapping_add(1);
+        if let Some(e) = self.entry_mut(pid) {
+            (e.fetched, e.last_fetched) = (count, Some(m));
+        }
+        (Some(m), count)
+    }
+
+    /// `m` of [`Table::next_message`] was written (or, [`Message::Ask`], its holder told).
     pub fn written(&mut self, pid: Pid, m: Message, released: &mut dyn FnMut(Pid, T)) {
         match m {
+            Message::Ask => self.unready(pid),
             Message::Signal(s) => {
                 if let Some(e) = self.entry_mut(pid) {
                     e.sent |= bit(s);

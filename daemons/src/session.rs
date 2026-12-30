@@ -1156,7 +1156,12 @@ pub fn supervise(
             }
         }
         // (the orphans of the session's programs are this process's to reap, as the process server says they end: SGN7)
-        let r = sys::port_bind(port, powers.pidd, signals::READABLE, KEY_ORPHANS);
+        let r = sys::port_bind(
+            port,
+            powers.pidd,
+            signals::READABLE | proto::pid::ASK,
+            KEY_ORPHANS,
+        );
         if r.status != 0 {
             unwatched = r.status;
         }
@@ -1171,12 +1176,13 @@ pub fn supervise(
             }
             continue;
         }
+        let asked = rt::pid::Asked::new();
         let r = loop {
             let r = sys::port_wait(port, u64::MAX);
             if r.status != 0 || r.a1 as u64 != KEY_ORPHANS {
                 break r;
             }
-            reap_orphans(powers.pidd);
+            reap_orphans(powers.pidd, &asked);
         };
         sys::handle_close(port);
         if r.status != 0 {
@@ -1589,15 +1595,17 @@ const KEY_ORPHANS: u64 = 10;
 
 /// What the process server has said: each child of this process's that has ended and waits to be reaped is (the programs that outlived
 /// the one that started them).
-fn reap_orphans(pidd: u64) {
-    while let Some(p) = rt::pid::pushed(pidd) {
+fn reap_orphans(pidd: u64, asked: &rt::pid::Asked) {
+    // (an ask refused for room is made again at the next word of the server's)
+    let _ = rt::pid::take(pidd, asked, &mut |p| {
         if let rt::pid::Push::Exited {
             child,
             released: false,
+            koid,
             ..
         } = p
         {
-            rt::pid::reap(pidd, child);
+            rt::pid::reap(pidd, child, koid);
         }
-    }
+    });
 }

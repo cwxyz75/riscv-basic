@@ -44,6 +44,8 @@ const TOKEN_KEY: u64 = 1 << 63 | 1 << 62;
 const STOP_KEY: u64 = 1 << 63 | 1 << 61;
 const ROOM_KEY: u64 = 1 << 63 | 1 << 60;
 const TICKET_KEY: u64 = 1 << 63 | 1 << 59;
+/// The end a listener keeps (the low bits its number).
+const LISTEN_KEY: u64 = 1 << 63 | 1 << 60 | 1 << 59;
 const KIND: u64 = 0x1f << 59;
 /// The members of a group or a scope signalled in one turn of the loop, and the messages written in one.
 const MEMBERS_A_TURN: usize = 256;
@@ -95,10 +97,19 @@ struct Pidd {
     tickets: FMap<u64, Ticket>,
     ticket_numbers: FMap<u64, u64>,
     next_ticket: u64,
-    /// The connections a write to which was refused for memory or quota, and when to try them again.
-    refused: FSet<Pid>,
-    /// The one of `refused` tried last.
-    tried: Pid,
+    /// Who listens, by the koid of the channel end listened on, and that koid by the record's number (from `next_ticket`'s).
+    listeners: FMap<u64, Listener>,
+    listener_numbers: FMap<u64, u64>,
+}
+
+struct Listener {
+    /// Our end of the channel whose other end the listener keeps.
+    end: u64,
+    /// The koid of our end.
+    end_koid: u64,
+    number: u64,
+    pid: Pid,
+    serial: u64,
 }
 
 struct Walk {
@@ -202,7 +213,7 @@ fn plain_memory(vmo: u64, len: u64) -> bool {
 /// How many handles a request carries.
 fn handles_of(r: &Request) -> Option<usize> {
     match r.op {
-        op::RESERVE => Some(2),
+        op::RESERVE | op::LISTEN => Some(2),
         op::BIND => Some(if r.x[0] > 0 { 3 } else { 2 }),
         op::BINDER | op::VIEWER | op::TICKET | op::WHO => Some(1),
         op::SETPGID
@@ -211,6 +222,8 @@ fn handles_of(r: &Request) -> Option<usize> {
         | op::ACK
         | op::PIDFD
         | op::FORWARD
+        | op::FETCH
+        | op::LISTENER
         | op::HELLO
         | op::SETS
         | op::SIGNAL
@@ -497,7 +510,31 @@ impl Pidd {
         }
     }
 
-    /// Write what is owed to the connections, as far as they have room.
+    /// What `m` is written as: its kind, its two words, whether a child's entry is gone with it, and the koid of that child's process.
+    fn words(&self, m: Message) -> (i32, u32, u32, bool, u64) {
+        match m {
+            Message::Signal(s) => (push::SIGNAL, s, 0, false, 0),
+            Message::Ppid(p) => (push::PPID, p, 0, false, 0),
+            Message::Pgrp(p) => (push::PGRP, p, 0, false, 0),
+            Message::Exited {
+                child,
+                code,
+                released,
+            } => {
+                let koid = self.table.data(child).map_or(0, |d| d.koid);
+                (push::EXITED, child, code as u32, released, koid)
+            }
+            Message::Stopped { child, sig } => (push::STOPPED, child, sig, false, 0),
+            Message::Continued { child } => (push::CONTINUED, child, 0, false, 0),
+            Message::Int { child, handled } => (push::INT, child, u32::from(handled), false, 0),
+            Message::Moved { child, pgrp } => (push::MOVED, child, pgrp, false, 0),
+            // (never written)
+            Message::Ask => (0, 0, 0, false, 0),
+        }
+    }
+
+    /// Write what is owed to the connections, as far as they have room. One whose write is refused for memory or quota, which no event
+    /// says is back, is held: it is told by a signal bit, which takes none, to ask (`FETCH`).
     fn pump(&mut self) {
         // (a kept reply is in no queue with these, and `kill` of the caller itself must find its signal there when it is answered)
         for _ in 0..WRITES_A_TURN {
@@ -512,26 +549,19 @@ impl Pidd {
                 self.table.blocked(pid);
                 continue;
             };
-            let (status, a, b, x0) = match m {
-                Message::Signal(s) => (push::SIGNAL, s, 0, 0),
-                Message::Ppid(p) => (push::PPID, p, 0, 0),
-                Message::Pgrp(p) => (push::PGRP, p, 0, 0),
-                Message::Exited {
-                    child,
-                    code,
-                    released,
-                } => (push::EXITED, child, code as u32, u32::from(released)),
-                Message::Stopped { child, sig } => (push::STOPPED, child, sig, 0),
-                Message::Continued { child } => (push::CONTINUED, child, 0, 0),
-                Message::Int { child, handled } => (push::INT, child, u32::from(handled), 0),
-                Message::Moved { child, pgrp } => (push::MOVED, child, pgrp, 0),
-            };
+            if m == Message::Ask {
+                // (a client that has gone, or that kept the right from the server, hears nothing)
+                sys::object_signal_peer(ch, 0, pid::ASK);
+                with_table(self, |t, gone| t.written(pid, m, gone));
+                continue;
+            }
+            let (status, a, b, released, koid) = self.words(m);
             let bytes = Reply {
                 txid: 0,
                 status,
                 a,
                 b,
-                x: [x0, 0, 0, 0],
+                x: [u32::from(released), koid as u32, (koid >> 32) as u32, 0],
             }
             .to_bytes();
             use rt::abi::status::Status;
@@ -550,41 +580,14 @@ impl Pidd {
                         rt::abi::port_flags::ONESHOT,
                     );
                     if w.status != 0 {
-                        self.retry(pid);
+                        self.table.hold(pid);
                     }
                 }
-                Some(Status::NoMemory | Status::Quota) => {
-                    self.table.blocked(pid);
-                    self.retry(pid);
-                }
+                Some(Status::NoMemory | Status::Quota) => self.table.hold(pid),
                 // (the client has gone)
                 _ => self.table.blocked(pid),
             }
         }
-    }
-
-    fn retry(&mut self, pid: Pid) {
-        // (a set that cannot grow leaves the connection until its next request, which always says it is writable)
-        let _ = self.refused.try_insert(pid);
-    }
-
-    /// A write refused for memory or quota has no event that says either is back, and nothing here waits for time (CONCURRENCY 2): each
-    /// event served tries one of the refused connections again, in turn, and a connection's own request tries its own.
-    fn again(&mut self) {
-        let Some(&p) = self
-            .refused
-            .range((
-                core::ops::Bound::Excluded(self.tried),
-                core::ops::Bound::Unbounded,
-            ))
-            .next()
-            .or_else(|| self.refused.iter().next())
-        else {
-            return;
-        };
-        self.tried = p;
-        self.refused.remove(&p);
-        self.table.writable(p);
     }
 
     /// One slice of the oldest walk; the answer when it is done.
@@ -767,6 +770,68 @@ impl Pidd {
         sys::port_unbind(self.core.port(), TICKET_KEY | t.number);
         sys::handle_close(t.end);
         Some((t.pid, t.serial, t.at))
+    }
+
+    /// `LISTEN`: both handles are consumed.
+    fn listen(&mut self, me: Pid, held: u64, life: u64) -> Result<(), i32> {
+        let ids = sys::koids(held);
+        let channel = sys::handle_basic(held).is_ok_and(|b| b.kind == kind::CHANNEL);
+        // (what shows that the caller holds the end; the server keeps none of it, or the channel would never be seen to close)
+        sys::handle_close(held);
+        let fail = |e: i32| {
+            sys::handle_close(life);
+            Err(e)
+        };
+        let koid = ids.a1 as u64;
+        let Some((end_koid, peer)) = self.free_end(life) else {
+            return fail(status::BAD_REQUEST);
+        };
+        if ids.status != 0 || !channel || koid == 0 || peer == koid {
+            return fail(status::BAD_REQUEST);
+        }
+        self.unlisten(koid);
+        if self.listeners.reserve(1).is_err()
+            || self.listener_numbers.reserve(1).is_err()
+            || self.ends.try_insert(end_koid).is_err()
+        {
+            return fail(status::NO_MEMORY);
+        }
+        let number = self.next_ticket;
+        self.next_ticket += 1;
+        let b = sys::port_bind(
+            self.core.port(),
+            life,
+            signals::PEER_CLOSED,
+            LISTEN_KEY | number,
+        );
+        if b.status != 0 {
+            self.ends.remove(&end_koid);
+            return fail(status::NO_MEMORY);
+        }
+        let l = Listener {
+            end: life,
+            end_koid,
+            number,
+            pid: me,
+            serial: self.table.serial(me),
+        };
+        self.listeners.insert_reserved(koid, l).map(drop).reserved();
+        self.listener_numbers
+            .insert_reserved(number, koid)
+            .map(drop)
+            .reserved();
+        Ok(())
+    }
+
+    /// Forget who listens on the end of koid `koid`.
+    fn unlisten(&mut self, koid: u64) {
+        let Some(l) = self.listeners.remove(&koid) else {
+            return;
+        };
+        self.listener_numbers.remove(&l.number);
+        self.ends.remove(&l.end_koid);
+        sys::port_unbind(self.core.port(), LISTEN_KEY | l.number);
+        sys::handle_close(l.end);
     }
 
     /// `BINDER` and `VIEWER`: a connection for a system service.
@@ -1051,6 +1116,43 @@ impl Pidd {
                 }
                 done(self, res.map(drop).map_err(status_of));
             }
+            op::FETCH => {
+                let have = r.x[0] as u32;
+                let mut got = (None, have);
+                with_table(self, |t, gone| got = t.fetch(me, have, gone));
+                let ans = got.0.map_or_else(Answer::default, |m| {
+                    let (kind, a, b, released, koid) = self.words(m);
+                    Answer {
+                        a: kind as u32 | u32::from(released) << 31,
+                        b: a,
+                        x: [b, koid as u32, (koid >> 32) as u32, got.1],
+                    }
+                });
+                self.reply(rq, txid, status::OK, ans);
+            }
+            op::LISTEN => {
+                let res = self.listen(me, hs[0], hs[1]);
+                done(self, res);
+            }
+            op::LISTENER => {
+                let pid = self
+                    .listeners
+                    .get(&r.x[0])
+                    .filter(|l| self.table.serial(l.pid) == l.serial && self.table.sees(me, l.pid))
+                    .map(|l| l.pid);
+                match pid {
+                    Some(a) => self.reply(
+                        rq,
+                        txid,
+                        status::OK,
+                        Answer {
+                            a,
+                            ..Answer::default()
+                        },
+                    ),
+                    None => done(self, Err(status::NO_PROCESS)),
+                }
+            }
             op::TICKET => {
                 let res = self.ticket(me, hs[0], r.x[0]);
                 done(self, res);
@@ -1078,7 +1180,11 @@ impl Pidd {
                 }
             }
             op::REAP => {
-                with_table(self, |t, gone| t.reap(me, r.a, gone));
+                // (the process the client names by its koid, not whatever has the number now)
+                let other = r.x[0] != 0 && self.table.data(r.a).is_some_and(|d| d.koid != r.x[0]);
+                if !other {
+                    with_table(self, |t, gone| t.reap(me, r.a, gone));
+                }
                 // (written, not called: nothing to answer)
                 if rq.rid != 0 {
                     done(self, Ok(()));
@@ -1140,12 +1246,10 @@ impl Service for Pidd {
             return self.reply(rq, r.txid, status::BAD_REQUEST, Answer::default());
         }
         if let Conn::Process(p) = conn {
-            // (a client that asks has read, or has room by now; whether or not the set of the refused could hold it)
-            self.refused.remove(&p);
+            // (a client that asks has read, or has room by now)
             self.table.writable(p);
         }
         self.serve(rq, r, conn, hs);
-        self.again();
         self.pump();
     }
 
@@ -1182,6 +1286,11 @@ impl Service for Pidd {
                 sys::port_unbind(self.core.port(), key);
                 self.table.writable(pid);
             }
+            k if k == LISTEN_KEY & KIND => {
+                if let Some(&koid) = self.listener_numbers.get(&(key & !KIND)) {
+                    self.unlisten(koid);
+                }
+            }
             k if k == TICKET_KEY & KIND => {
                 if let Some(&koid) = self.ticket_numbers.get(&(key & !KIND)) {
                     self.take_ticket(koid);
@@ -1189,7 +1298,6 @@ impl Service for Pidd {
             }
             _ => {}
         }
-        self.again();
         self.pump();
     }
 
@@ -1243,8 +1351,8 @@ pub fn app_main() -> i32 {
         tickets: FMap::new(),
         ticket_numbers: FMap::new(),
         next_ticket: 1,
-        refused: FSet::new(),
-        tried: 0,
+        listeners: FMap::new(),
+        listener_numbers: FMap::new(),
     };
     let Some(key) = d.core.add_conn(root, svc::ROOT, Conn::Process(INIT)) else {
         return 5;

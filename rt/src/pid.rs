@@ -6,7 +6,9 @@
 
 use crate::sys;
 use abi::rights::{ProcessRights, Rights};
+use abi::signals;
 use abi::status::Status;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use proto::pid::{self, op, Reply, Request};
 
 /// What the handle of a process that is bound may do: `pidd` waits for its end, names it, and (SGN7) signals and stops it.
@@ -332,6 +334,38 @@ pub fn who(ch: u64, ticket: u64, at: u64) -> Result<u32, i32> {
     plain(ch, &req, &[ticket]).map(|r| r.a)
 }
 
+/// The caller listens on the channel end `rx` ([`pid::op::LISTEN`]): the end to keep while it does.
+pub fn listen(ch: u64, rx: u64) -> Result<u64, i32> {
+    let d = sys::handle_duplicate(rx, Rights::SAME.0);
+    if d.status != 0 {
+        return Err(d.status);
+    }
+    let held = d.a1 as u64;
+    let (ours, theirs) = match pair() {
+        Ok(p) => p,
+        Err(e) => {
+            sys::handle_close(held);
+            return Err(e);
+        }
+    };
+    match plain(ch, &Request::new(op::LISTEN), &[held, theirs]) {
+        Ok(_) => Ok(ours),
+        Err(e) => {
+            sys::handle_close(ours);
+            Err(e)
+        }
+    }
+}
+
+/// The PID that listens on the channel end of koid `koid`.
+pub fn listener(ch: u64, koid: u64) -> Result<u32, i32> {
+    let req = Request {
+        x: [koid, 0, 0],
+        ..Request::new(op::LISTENER)
+    };
+    plain(ch, &req, &[]).map(|r| r.a)
+}
+
 /// Written and not answered; a write that is refused is made as a call, which is answered. False: neither was taken, and the caller
 /// keeps what it had to say.
 fn oneway(ch: u64, req: &Request) -> bool {
@@ -361,6 +395,8 @@ pub enum Push {
         child: u32,
         code: i32,
         released: bool,
+        /// Of its process (0: it never ran).
+        koid: u64,
     },
     Stopped {
         child: u32,
@@ -381,7 +417,6 @@ pub enum Push {
 
 /// The next thing the server wrote to the connection `ch`, if there is one. Never blocks.
 pub fn pushed(ch: u64) -> Option<Push> {
-    use pid::push as p;
     loop {
         let mut b = [0u8; pid::REPLY_BYTES];
         let r = sys::channel_read(ch, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
@@ -391,39 +426,135 @@ pub fn pushed(ch: u64) -> Option<Push> {
         let Some(m) = Reply::decode(&b[..r.a1.min(b.len())]) else {
             continue;
         };
-        return Some(match m.status {
-            p::SIGNAL => Push::Signal(m.a),
-            p::PPID => Push::Ppid(m.a),
-            p::PGRP => Push::Pgrp(m.a),
-            p::EXITED => Push::Exited {
-                child: m.a,
-                code: m.b as i32,
-                released: m.x[0] != 0,
-            },
-            p::STOPPED => Push::Stopped {
-                child: m.a,
-                sig: m.b,
-            },
-            p::CONTINUED => Push::Continued { child: m.a },
-            p::INT => Push::Int {
-                child: m.a,
-                handled: m.b != 0,
-            },
-            p::MOVED => Push::Moved {
-                child: m.a,
-                pgrp: m.b,
-            },
-            _ => continue,
-        });
+        if let Some(p) = push_of(m.status, m.a, m.b, m.x[0] != 0, [m.x[1], m.x[2]]) {
+            return Some(p);
+        }
     }
 }
 
-/// The child `pid` has been waited for: written and not answered.
-pub fn reap(ch: u64, pid: u32) -> bool {
+fn push_of(kind: i32, a: u32, b: u32, released: bool, koid: [u32; 2]) -> Option<Push> {
+    use pid::push as p;
+    Some(match kind {
+        p::SIGNAL => Push::Signal(a),
+        p::PPID => Push::Ppid(a),
+        p::PGRP => Push::Pgrp(a),
+        p::EXITED => Push::Exited {
+            child: a,
+            code: b as i32,
+            released,
+            koid: u64::from(koid[0]) | u64::from(koid[1]) << 32,
+        },
+        p::STOPPED => Push::Stopped { child: a, sig: b },
+        p::CONTINUED => Push::Continued { child: a },
+        p::INT => Push::Int {
+            child: a,
+            handled: b != 0,
+        },
+        p::MOVED => Push::Moved { child: a, pgrp: b },
+        _ => return None,
+    })
+}
+
+/// Ask for what the server holds (it raised [`pid::ASK`] on `ch`); `have` is how many this connection has had this way. The next
+/// message and the new count, `None` when there is nothing more. An error is a refusal of the call, with nothing lost: the next ask
+/// is given what this one was to have had.
+pub fn fetch(ch: u64, have: u32) -> Result<Option<(Push, u32)>, i32> {
+    let r = plain(
+        ch,
+        &Request {
+            x: [u64::from(have), 0, 0],
+            ..Request::new(op::FETCH)
+        },
+        &[],
+    )?;
+    let push = push_of(
+        (r.a & !(1 << 31)) as i32,
+        r.b,
+        r.x[0],
+        r.a >> 31 != 0,
+        [r.x[1], r.x[2]],
+    );
+    Ok(push.map(|p| (p, r.x[3])))
+}
+
+/// What the reader of a connection keeps of its asking ([`take`]).
+pub struct Asked {
+    /// The messages had by [`fetch`].
+    have: AtomicU32,
+    /// An ask was refused: it is made again at the reader's next look, whether or not the bit is up.
+    refused: AtomicBool,
+}
+
+impl Asked {
+    pub const fn new() -> Asked {
+        Asked {
+            have: AtomicU32::new(0),
+            refused: AtomicBool::new(false),
+        }
+    }
+
+    /// For a connection of its own (a `fork` child's).
+    pub fn reset(&self) {
+        self.have.store(0, Ordering::SeqCst);
+        self.refused.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Default for Asked {
+    fn default() -> Asked {
+        Asked::new()
+    }
+}
+
+/// Everything the server has for the connection `ch` (one reader at a time): what it wrote, and, if it says it could not write ([`pid::ASK`],
+/// or an ask of ours was refused), what it holds. The bit is cleared **before** the asking: what is owed after the last answer raises it
+/// again. Never waits for anything but the server's answers. An error: the ask was refused for room, and nothing is lost.
+pub fn take(ch: u64, asked: &Asked, f: &mut dyn FnMut(Push)) -> Result<(), i32> {
+    loop {
+        // (one call says both, and nothing more is made when there is nothing: a look costs what a read of the empty queue did. What was
+        // written before the server raised the bit is in a look that sees the bit)
+        let up = sys::object_signals(ch);
+        let up = if up.status == 0 { up.a1 as u32 } else { 0 };
+        // (what was written first: the server writes nothing while it holds something)
+        if up & signals::READABLE != 0 {
+            while let Some(p) = pushed(ch) {
+                f(p);
+            }
+        }
+        if !asked.refused.load(Ordering::SeqCst) && up & pid::ASK == 0 {
+            return Ok(());
+        }
+        sys::object_signal(ch, pid::ASK, 0);
+        loop {
+            match fetch(ch, asked.have.load(Ordering::SeqCst)) {
+                Ok(Some((p, have))) => {
+                    asked.have.store(have, Ordering::SeqCst);
+                    f(p);
+                }
+                Ok(None) => {
+                    asked.refused.store(false, Ordering::SeqCst);
+                    break;
+                }
+                Err(e) => {
+                    let room = [Status::NoMemory, Status::Quota, Status::ShouldWait]
+                        .iter()
+                        .any(|s| s.code() == e);
+                    asked.refused.store(room, Ordering::SeqCst);
+                    return if room { Err(e) } else { Ok(()) };
+                }
+            }
+        }
+    }
+}
+
+/// The child `pid` of process koid `koid` (0: not known) has been waited for: written and not answered. A child of that number that is
+/// another process is left.
+pub fn reap(ch: u64, pid: u32, koid: u64) -> bool {
     oneway(
         ch,
         &Request {
             a: pid,
+            x: [koid, 0, 0],
             ..Request::new(op::REAP)
         },
     )

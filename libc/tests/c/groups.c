@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t heard;
@@ -135,6 +136,100 @@ static void two_waiters(void) {
     printf("then ECHILD: %d\n", waitpid(-1, &st, 0) == -1 && errno == ECHILD);
 }
 
+/* a thread that is in a handler when a child ends does not hold up another that waits for one (the handler waits for that other) */
+static volatile sig_atomic_t taken, in_handler;
+static void until_taken(int s) {
+    (void)s;
+    in_handler = 1;
+    struct timespec ms = {0, 1000000};
+    for (int i = 0; i < 5000 && !taken; i++) nanosleep(&ms, NULL);
+    in_handler = taken ? 2 : 3;
+}
+
+static void *wait_and_say(void *arg) {
+    void *r = wait_any(arg);
+    taken = 1;
+    return r;
+}
+
+static void in_a_handler(void) {
+    int go[2][2];
+    pid_t c[2];
+    struct timespec pause = {0, 100000000};
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = until_taken;
+    sa.sa_flags = SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGUSR1, &sa, NULL);
+    for (int i = 0; i < 2; i++) {
+        if (pipe(go[i])) return;
+        c[i] = fork();
+        if (c[i] == 0) {
+            char b;
+            _exit(read(go[i][0], &b, 1) == 1 ? 0 : 1);
+        }
+    }
+    pthread_t a, b;
+    void *ra = 0, *rb = 0;
+    /* (`a` waits first: it is the one a wake would choose) */
+    pthread_create(&a, NULL, wait_any, NULL);
+    nanosleep(&pause, NULL);
+    pthread_create(&b, NULL, wait_and_say, NULL);
+    nanosleep(&pause, NULL);
+    pthread_kill(a, SIGUSR1);
+    while (!in_handler) nanosleep(&pause, NULL);
+    if (write(go[0][1], "g", 1) != 1) return;
+    pthread_join(b, &rb);
+    printf("a waiter in a handler holds up no other: %d\n", in_handler != 3 && (pid_t)(long)rb == c[0]);
+    if (write(go[1][1], "g", 1) != 1) return;
+    pthread_join(a, &ra);
+    printf("and takes the next child itself: %d\n", (pid_t)(long)ra == c[1]);
+}
+
+/* `sigsuspend` under a mask of its own: a signal it lets in whose default ends the program does, and one it blocks waits until it is
+ * over, though the mask before let it in */
+static void suspended(void) {
+    int fds[2], st = 0;
+    struct timespec pause = {0, 100000000};
+    sigset_t term, none, usr1;
+    sigemptyset(&term);
+    sigaddset(&term, SIGTERM);
+    sigemptyset(&none);
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    pid_t c = fork();
+    if (c == 0) {
+        sigprocmask(SIG_BLOCK, &term, NULL);
+        sigsuspend(&none);
+        _exit(0);
+    }
+    nanosleep(&pause, NULL);
+    kill(c, SIGTERM);
+    printf("a default signal let in by sigsuspend ends the program: %d\n", waitpid(c, &st, 0) == c && killed_by(st, SIGTERM));
+    if (pipe(fds)) return;
+    c = fork();
+    if (c == 0) {
+        handle(SIGUSR1, on_usr1);
+        sigprocmask(SIG_BLOCK, &usr1, NULL);
+        if (write(fds[1], "r", 1) != 1) _exit(1);
+        sigsuspend(&term); /* (lets SIGUSR1 in and keeps SIGTERM out) */
+        if (heard == 1 && write(fds[1], "h", 1) != 1) _exit(1);
+        for (;;) pause.tv_sec = 0, nanosleep(&pause, NULL);
+    }
+    char b = 0;
+    if (read(fds[0], &b, 1) != 1) return;
+    nanosleep(&pause, NULL);
+    kill(c, SIGTERM);
+    nanosleep(&pause, NULL);
+    int alive = waitpid(c, &st, WNOHANG) == 0;
+    kill(c, SIGUSR1);
+    int ended = waitpid(c, &st, 0) == c && killed_by(st, SIGTERM);
+    close(fds[1]);
+    b = 0;
+    printf("one blocked by sigsuspend waits until it is over: %d\n", alive && ended && read(fds[0], &b, 1) == 1 && b == 'h');
+}
+
 /* a process whose parent ends is given another, which `getppid` says */
 static void orphan(void) {
     int fds[2], st = 0;
@@ -190,7 +285,7 @@ main(int argc, char **argv)
 groups_test(int argc, char **argv)
 #endif
 {
-    void (*const cases[])(void) = {group, session, own_group, two_waiters, orphan, blocked, defaults};
+    void (*const cases[])(void) = {group, session, own_group, two_waiters, orphan, blocked, defaults, in_a_handler, suspended};
     /* (`two`: the two waiters alone) */
     unsigned first = argc > 1 && strcmp(argv[argc - 1], "two") == 0 ? 3 : 0, last = first ? 4 : sizeof cases / sizeof *cases;
     for (unsigned i = first; i < last; i++) {

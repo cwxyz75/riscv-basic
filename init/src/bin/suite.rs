@@ -22626,7 +22626,7 @@ fn procd_lists_more_than_a_page_of_programs() -> Outcome {
         "an ended program is Z"
     );
     for p in &programs {
-        rt::pid::reap(rig.pids.conn, p.pid);
+        rt::pid::reap(rig.pids.conn, p.pid, 0);
     }
     let fixed: Vec<Vec<u8>> = core::iter::once(b"1".to_vec())
         .chain(proto::procfs::SYS_NAMES.iter().map(|n| n.to_vec()))
@@ -22968,6 +22968,173 @@ fn pid_end_told(conn: u64) -> Result<(u32, bool), Detail> {
     Err(detail("no child's end was told"))
 }
 
+/// SGN7 (Q-SGNPUSH): what `pidd` cannot write for want of quota it holds, raising the ask bit on the client's end; an ask that is itself
+/// refused loses nothing, and after the answers the connection is written to again.
+fn a_push_refused_for_room_is_asked_for() -> Outcome {
+    use proto::pid::{disposition, op, Reply, Request, ASK};
+    let pids = PidRig::start()?;
+    let shell = pids.child(pids.conn, 0, None)?;
+    // (a connection whose queue is charged to a job of its own)
+    let (_root, job) = ipc_limited_job(u64::MAX)?;
+    let c = ok(sys::channel_create_in(job), "a channel in the job")?;
+    let (conn, server) = (c.a1 as u64, c.a2 as u64);
+    let t = ok(sys::channel_create(), "the token")?;
+    let mut rep = [0u8; proto::pid::REPLY_BYTES];
+    let until = sys::clock_get() + 5000;
+    let (n, _) = rt::rpc::call_whole(
+        shell.conn,
+        &Request::new(op::RESERVE).to_bytes(),
+        &[server, t.a2 as u64],
+        &mut rep,
+        &mut [],
+        until,
+    )
+    .map_err(|_| detail("RESERVE"))?;
+    let pid = Reply::decode(&rep[..n]).ok_or_else(|| detail("a reply"))?.a;
+    let process = never_started()?;
+    rt::pid::bind(shell.conn, t.a1 as u64, process, None).map_err(|e| pid_err(e, line!()))?;
+    let held = Registered { pid, conn, process };
+    const USR1: u32 = 10;
+    rt::pid::sets(conn, 1 << (USR1 - 1), 0, 0).map_err(|e| pid_err(e, line!()))?;
+    let limit = |ipc: u64| {
+        let mut limits = OPEN_LIMITS;
+        limits[5] = ipc;
+        ok(sys::job_set_limits(job, &limits), "the job's IPC limit")
+    };
+    limit(job_use(job, R::IpcBytes)?.0)?;
+    ensure_eq!(
+        pid_signal(shell.conn, held.pid, USR1),
+        Ok(disposition::KEPT),
+        "a signal the program catches"
+    );
+    ok(
+        sys::object_wait(conn, ASK, sys::clock_get() + 5000),
+        "the bit that says to ask",
+    )?;
+    ensure_eq!(
+        sys::object_signals(conn).a1 as u32 & signals::READABLE,
+        0,
+        "nothing could be written"
+    );
+    let asked = rt::pid::Asked::new();
+    let mut got = Vec::new();
+    ensure!(
+        rt::pid::take(conn, &asked, &mut |p| got.push(p)).is_err() && got.is_empty(),
+        "an ask that is refused too: {got:?}"
+    );
+    limit(u64::MAX)?;
+    ensure!(
+        rt::pid::take(conn, &asked, &mut |p| got.push(p)).is_ok(),
+        "asked again"
+    );
+    ensure_eq!(got, [rt::pid::Push::Signal(USR1)], "what was held");
+    ensure!(rt::pid::ack(conn, 1 << (USR1 - 1)), "taken");
+    pid_signal(shell.conn, held.pid, USR1).map_err(|e| pid_err(e, line!()))?;
+    ok(
+        sys::object_wait(conn, signals::READABLE, sys::clock_get() + 5000),
+        "written again",
+    )?;
+    ensure_eq!(
+        (
+            rt::pid::pushed(conn),
+            sys::object_signals(conn).a1 as u32 & ASK
+        ),
+        (Some(rt::pid::Push::Signal(USR1)), 0),
+        "written, and nothing to ask"
+    );
+    Ok(())
+}
+
+static TURNS_KILLER: AtomicU64 = AtomicU64::new(0);
+static TURNS_GROUP: AtomicU32 = AtomicU32::new(0);
+static TURNS_ANSWER: AtomicU32 = AtomicU32::new(u32::MAX);
+
+extern "C" fn turns_kill(_arg: usize) -> ! {
+    let r = rt::pid::kill(
+        TURNS_KILLER.load(Ordering::SeqCst),
+        -(TURNS_GROUP.load(Ordering::SeqCst) as i32),
+        9,
+    );
+    TURNS_ANSWER.store(r.err().unwrap_or(0) as u32, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// SGN7: a signal to a group of several hundred is done in turns, with other clients' requests served between. The server is stopped
+/// while the signal and, behind more connections than one wait takes, a request that moves two members out of the group are queued: the
+/// request is then served after the first turn (the lowest member, moved, had been signalled) and before the last (the highest, moved,
+/// never is).
+fn others_are_served_between_the_turns_of_a_groups_signal() -> Outcome {
+    use proto::pid::{op, reserve::FORK, Request};
+    const MEMBERS: usize = 600;
+    let pids = PidRig::start()?;
+    let parent = pids.child(pids.conn, 0, None)?;
+    let killer = pids.child(pids.conn, 0, None)?;
+    let join = |pid: u32, group: u32| {
+        rt::pid::setpgid(parent.conn, pid, group).map_err(|e| pid_err(e, line!()))
+    };
+    let leader = rt::pid::reserve(parent.conn, FORK).map_err(|e| pid_err(e, line!()))?;
+    join(leader.pid, 0)?;
+    let first = pids.child(parent.conn, FORK, None)?;
+    join(first.pid, leader.pid)?;
+    let mut members = Vec::new();
+    for _ in 0..MEMBERS {
+        let r = rt::pid::reserve(parent.conn, FORK).map_err(|e| pid_err(e, line!()))?;
+        join(r.pid, leader.pid)?;
+        members.push(r);
+    }
+    let last = pids.child(parent.conn, FORK, None)?;
+    join(last.pid, leader.pid)?;
+    TURNS_KILLER.store(killer.conn, Ordering::SeqCst);
+    TURNS_GROUP.store(leader.pid, Ordering::SeqCst);
+    TURNS_ANSWER.store(u32::MAX, Ordering::SeqCst);
+    let pidd = pids._procs.0[0];
+    ok(sys::process_suspend(pidd), "pidd stopped")?;
+    ok(
+        sys::object_wait(pidd, signals::SUSPENDED, sys::clock_get() + 5000),
+        "pidd is stopped",
+    )?;
+    let thread = new_thread(turns_kill, 0)?;
+    nap(100)?;
+    let write = |conn: u64, r: Request| {
+        let b = r.to_bytes();
+        ok(
+            sys::channel_write(conn, b.as_ptr(), b.len(), core::ptr::null(), 0),
+            "a request",
+        )
+    };
+    // (more connections than one wait takes, so that the request behind them is served on the next)
+    for m in members.iter().take(24) {
+        write(m.conn, Request::new(op::GETPG))?;
+    }
+    for pid in [first.pid, last.pid] {
+        write(
+            parent.conn,
+            Request {
+                a: pid,
+                ..Request::new(op::SETPGID)
+            },
+        )?;
+    }
+    ok(sys::process_resume(pidd), "pidd goes on")?;
+    ok(
+        sys::object_wait(thread, signals::TERMINATED, sys::clock_get() + 30_000),
+        "the signal is answered",
+    )?;
+    sys::handle_close(thread);
+    ensure_eq!(TURNS_ANSWER.load(Ordering::SeqCst), 0, "the signal");
+    ensure!(
+        pid_ended_with(&first, -1)?,
+        "the lowest member was signalled before the request was served"
+    );
+    nap(20)?;
+    ensure_eq!(
+        sys::object_signals(last.process).a1 as u32 & signals::TERMINATED,
+        0,
+        "the highest had left when its turn came"
+    );
+    Ok(())
+}
+
 /// SGN7: a program whose parent ends becomes the child of its session's starter, which is told when it ends and reaps it.
 fn an_orphan_is_reaped() -> Outcome {
     let pids = PidRig::start()?;
@@ -22982,7 +23149,19 @@ fn an_orphan_is_reaped() -> Outcome {
         (middle.pid, false),
         "a parent is told of its child"
     );
-    rt::pid::reap(leader.conn, middle.pid);
+    // (a child is reaped by its number and its process's koid: a word about an earlier holder of the number frees nothing)
+    let koid = sys::koids(middle.process).a1 as u64;
+    rt::pid::reap(leader.conn, middle.pid, koid + 1);
+    ensure!(
+        pid_signal(leader.conn, middle.pid, 0).is_ok(),
+        "another process's koid reaps nothing"
+    );
+    rt::pid::reap(leader.conn, middle.pid, koid);
+    ensure_eq!(
+        pid_signal(leader.conn, middle.pid, 0),
+        Err(proto::pid::status::NO_PROCESS),
+        "reaped by its own"
+    );
     let until = sys::clock_get() + 5000;
     loop {
         let h = rt::pid::hello(grandchild.conn).map_err(|e| pid_err(e, line!()))?;
@@ -23001,7 +23180,7 @@ fn an_orphan_is_reaped() -> Outcome {
         (grandchild.pid, false),
         "the starter is told of the orphan's end"
     );
-    rt::pid::reap(starter.conn, grandchild.pid);
+    rt::pid::reap(starter.conn, grandchild.pid, 0);
     ensure_eq!(
         pid_signal(starter.conn, grandchild.pid, 0),
         Err(proto::pid::status::NO_PROCESS),
@@ -68514,13 +68693,7 @@ fn serve_spawns(
         let mut token = None;
         if req.pid {
             token = Some(give.remove(next + 1));
-            // (the 200 of `ctest children` make no call of the process server's: the connection is let go, for the room two hundred of them
-            // would take; each is bound all the same, so its end is told by events)
-            if req.args.clone().nth(1) == Some(b"children".as_slice()) {
-                sys::handle_close(give.remove(next));
-            } else {
-                roles.push((Role::Process, next as u32));
-            }
+            roles.push((Role::Process, next as u32));
         }
         let s = startup_of_vecs(
             req.args.clone().map(|a| a.to_vec()).collect(),
@@ -82533,6 +82706,14 @@ pub fn app_main() -> i32 {
         (
             "a_thousand_signals_to_a_stopped_program_are_not_lost_as_a_set",
             a_thousand_signals_to_a_stopped_program_are_not_lost_as_a_set,
+        ),
+        (
+            "a_push_refused_for_room_is_asked_for",
+            a_push_refused_for_room_is_asked_for,
+        ),
+        (
+            "others_are_served_between_the_turns_of_a_groups_signal",
+            others_are_served_between_the_turns_of_a_groups_signal,
         ),
         (
             "an_orphan_is_reaped",

@@ -6,6 +6,11 @@
 //! program with more threads and something to hear starts the signal thread, and each waiter then sleeps on a word of its own
 //! (`spawn.rs`), so that an event wakes the one it is for.
 //!
+//! **What the server cannot write** for want of memory or quota it holds, and raises [`proto::pid::ASK`] on this end: whoever reads the
+//! connection asks for it (`rt::pid::take`: the bit is cleared, then it asks), so every wait on the connection waits for the bit too. An
+//! ask that is itself refused is counted ([`refusals`]): a call that waits for what the server holds answers `ENOMEM`, and the next look
+//! asks again. Nothing is asked again by time.
+//!
 //! **No process server** (a kernel test's program): there is no connection; a child is heard of by its process handle (`spawn::scan_all`).
 //!
 //! **Locks.** `DRAIN` (one reader of the connection at a time, so that what it says is recorded in the order it was written). The order is
@@ -18,6 +23,12 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use rt::sys;
 
 static DRAIN: Mutex<()> = Mutex::new(());
+/// What is kept of asking for what the server holds.
+static ASKED: rt::pid::Asked = rt::pid::Asked::new();
+/// The asks that were refused for room.
+static REFUSALS: AtomicU32 = AtomicU32::new(0);
+/// What a wait on the connection wakes for.
+pub const HEARS: u32 = rt::abi::signals::READABLE | proto::pid::ASK;
 /// The signals taken that the server has not been told of (it refused the write).
 static UNACKED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// A count of the changes recorded (`sigwait`'s waiters sleep on it).
@@ -43,7 +54,7 @@ pub fn drain() -> bool {
     crate::sig::quietly(|| {
         let _one = DRAIN.lock();
         let (mut any, mut taken) = (false, 0u64);
-        while let Some(p) = rt::pid::pushed(conn) {
+        let asked = rt::pid::take(conn, &ASKED, &mut |p| {
             use rt::pid::Push;
             any = true;
             match p {
@@ -59,12 +70,18 @@ pub fn drain() -> bool {
                     child,
                     code,
                     released,
-                } => crate::spawn::child_exited(child, code, released),
+                    koid,
+                } => crate::spawn::child_exited(child, code, released, koid),
                 Push::Stopped { child, sig } => crate::spawn::child_stopped(child, sig as u8),
                 Push::Continued { child } => crate::spawn::child_continued(child),
                 Push::Moved { child, pgrp } => crate::spawn::child_moved(child, pgrp),
                 Push::Int { .. } => {}
             }
+        });
+        if asked.is_err() {
+            REFUSALS.fetch_add(1, Ordering::SeqCst);
+            crate::spawn::refused();
+            any = true;
         }
         // (recorded here: the server forgets them now)
         // (one the server could not be told is told with the next)
@@ -77,6 +94,12 @@ pub fn drain() -> bool {
         }
         any
     })
+}
+
+/// A count of the asks refused for room: a wait for what the server holds reads it before it looks, and one that finds it moved on
+/// answers `ENOMEM`.
+pub fn refusals() -> u32 {
+    REFUSALS.load(Ordering::SeqCst)
 }
 
 /// A look for signals: with no process server, at the children (only with a handler of `SIGCHLD` to run).
@@ -125,12 +148,7 @@ pub fn reads_here() -> bool {
 /// Sleep until `word` is no longer `seen`, or `until`; the thread may be woken for anything, and looks again.
 pub fn sleep(word: &AtomicU32, seen: u32, until: u64) {
     if reads_here() {
-        sys::object_wait_c(
-            crate::sig::poke(),
-            crate::pids::conn(),
-            rt::abi::signals::READABLE,
-            until,
-        );
+        sys::object_wait_c(crate::sig::poke(), crate::pids::conn(), HEARS, until);
         drain();
     } else {
         sys::futex_wait_c(crate::sig::poke(), word.as_ptr(), seen, until, 0, 0);
@@ -174,6 +192,7 @@ pub fn ring() {
 /// In a `fork` child: the copied handles are closed; it makes its own.
 pub fn fork_child() {
     UNACKED.store(0, Ordering::SeqCst);
+    ASKED.reset();
     let bell = BELL_EVENT.swap(0, Ordering::SeqCst);
     if bell != 0 {
         sys::handle_close(bell);

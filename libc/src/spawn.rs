@@ -308,7 +308,7 @@ impl Children {
             sys::handle_close(c.h);
             c.h = 0;
         }
-        let pid = c.pid;
+        let (pid, koid) = (c.pid, c.koid);
         let status = wait_status(code);
         let (why, status) = if status & 0x7f == 0 {
             (CLD_EXITED, status >> 8)
@@ -327,7 +327,7 @@ impl Children {
             self.push(On::Gone, serial);
             self.let_go += 1;
             if !released {
-                forget_pid(pid);
+                forget_pid(pid, koid);
             }
         }
     }
@@ -387,9 +387,9 @@ impl Children {
                 if let Some(c) = self.all.get(&serial) {
                     let found = Look::Found(c.pid, wait_status(c.done.unwrap_or(0)));
                     if take {
-                        let pid = c.pid;
+                        let (pid, koid) = (c.pid, c.koid);
                         self.remove(serial);
-                        forget_pid(pid);
+                        forget_pid(pid, koid);
                     }
                     return found;
                 }
@@ -438,21 +438,30 @@ impl Children {
                     takes: !w.ask.nowait,
                 },
             },
-            |w| {
-                // SAFETY: an entry is on the list only while its thread lives, and this is under the list's lock.
-                let Some(t) = (unsafe { w.thread.as_ref() }) else {
-                    return;
-                };
-                t.child_word.fetch_add(1, Ordering::SeqCst);
-                sys::futex_wake(t.child_word.as_ptr(), u32::MAX);
-                if w.interrupted {
-                    t.poke.swap(1, Ordering::SeqCst);
-                    crate::sigsend::kick(t, false);
-                }
-            },
+            |w| rouse(&w),
         );
         self.waiters = waiters;
     }
+}
+
+/// Wake the thread of a waiter. Under the list's lock.
+fn rouse(w: &Waiter) {
+    // SAFETY: an entry is on the list only while its thread lives, and this is under the list's lock.
+    let Some(t) = (unsafe { w.thread.as_ref() }) else {
+        return;
+    };
+    t.child_word.fetch_add(1, Ordering::SeqCst);
+    sys::futex_wake(t.child_word.as_ptr(), u32::MAX);
+    if w.interrupted {
+        t.poke.swap(1, Ordering::SeqCst);
+        crate::sigsend::kick(t, false);
+    }
+}
+
+/// What the server holds for this process could not be asked for: every wait for a child looks again, and answers `ENOMEM` if it has
+/// nothing.
+pub(crate) fn refused() {
+    CHILDREN.lock().waiters.iter().for_each(rouse);
 }
 
 /// Guards the table of children. One per process; taken where a child is started, heard of, signalled or waited for. A signal check
@@ -493,14 +502,14 @@ pub fn has_children() -> bool {
 }
 
 /// The server says child `pid` has ended. One this process does not know is an orphan it has adopted: nothing waits for it here.
-pub fn child_exited(pid: u32, code: i32, released: bool) {
+pub fn child_exited(pid: u32, code: i32, released: bool, koid: u64) {
     let mut g = CHILDREN.lock();
     match g.living(pid as c_int) {
         Some(serial) => {
             g.over(serial, code, released);
             g.wake();
         }
-        None if !released => forget_pid(pid as c_int),
+        None if !released => forget_pid(pid as c_int, koid),
         None => {}
     }
 }
@@ -689,30 +698,46 @@ pub fn forget_child(serial: u64) {
     CHILDREN.lock().remove(serial);
 }
 
-/// The children waited for that the server could not be told of (it refused the write and the call), to be told with the next.
-static UNREAPED: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
+/// The children waited for that the server could not be told of (it refused the write and the call), to be told with the next: each a
+/// PID and the koid of its process ([`unreaped`]), so that a later telling cannot free another process given the number since.
+static UNREAPED: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+const PID_BITS: u32 = proto::pid::PID_LIMIT.trailing_zeros();
+
+/// A PID and a koid in one word. (A koid that does not fit, after 2^42 objects, is left out: the PID alone then names it.)
+fn unreaped(pid: u32, koid: u64) -> u64 {
+    let koid = if koid >> (64 - PID_BITS) == 0 {
+        koid
+    } else {
+        0
+    };
+    koid << PID_BITS | u64::from(pid)
+}
 
 /// A child has been waited for (or will not be): the process server lets go of its entry.
-fn forget_pid(pid: c_int) {
+fn forget_pid(pid: c_int, koid: u64) {
     let pidd = crate::pids::conn();
     if pidd == 0 {
         return;
     }
+    let tell = |word: u64| {
+        let pid = (word as u32) & (proto::pid::PID_LIMIT - 1);
+        if !rt::pid::reap(pidd, pid, word >> PID_BITS) {
+            keep_unreaped(word);
+        }
+    };
     for slot in &UNREAPED {
-        let p = slot.swap(0, Ordering::SeqCst);
-        if p != 0 && !rt::pid::reap(pidd, p) {
-            keep_unreaped(p);
+        let word = slot.swap(0, Ordering::SeqCst);
+        if word != 0 {
+            tell(word);
         }
     }
-    if !rt::pid::reap(pidd, pid as u32) {
-        keep_unreaped(pid as u32);
-    }
+    tell(unreaped(pid as u32, koid));
 }
 
 /// (With all 16 taken the server is refusing everything: the entry stays until this process ends.)
-fn keep_unreaped(pid: u32) {
+fn keep_unreaped(word: u64) {
     let _ = UNREAPED.iter().any(|s| {
-        s.compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst)
+        s.compare_exchange(0, word, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     });
 }
@@ -1039,7 +1064,8 @@ fn start(
     let gone = move || {
         if reserved != 0 {
             expect_not(reserved as c_int);
-            rt::pid::reap(pidd, reserved);
+            // (just reserved, by this thread: the number is still its own)
+            rt::pid::reap(pidd, reserved, 0);
         }
     };
     let e: Vec<&[u8]> = env2.iter().map(|v| v.as_slice()).collect();
@@ -1707,6 +1733,7 @@ fn wait_for(ask: Ask) -> Result<Option<(c_int, c_int)>, c_int> {
         }
         found
     };
+    let refusals = crate::reactor::refusals();
     loop {
         if crate::pids::conn() == 0 {
             scan_all();
@@ -1716,6 +1743,8 @@ fn wait_for(ask: Ask) -> Result<Option<(c_int, c_int)>, c_int> {
         match look() {
             Look::Found(p, st) => return Ok(Some((p, st))),
             Look::None => return Err(10), // ECHILD
+            // (what the server holds of the children cannot be had: the call says so)
+            Look::Wait if crate::reactor::refusals() != refusals => return Err(12),
             Look::Wait if ask.options & WNOHANG != 0 => return Ok(None),
             Look::Wait => {}
         }
