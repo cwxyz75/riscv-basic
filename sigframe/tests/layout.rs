@@ -66,6 +66,7 @@ fn every_field_is_where_linux_reads_it() {
         errno: 0,
         code: 2,
         value: 0xdead_0000,
+        sigval: 0,
     };
     let context = Context {
         stack_sp: 0x4000,

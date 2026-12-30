@@ -13,7 +13,11 @@ struct tm {
 #define CLOCK_MONOTONIC 1
 #define CLOCK_PROCESS_CPUTIME_ID 2
 #define CLOCK_THREAD_CPUTIME_ID 3
+#define CLOCK_MONOTONIC_RAW 4
+#define CLOCK_REALTIME_COARSE 5
+#define CLOCK_MONOTONIC_COARSE 6
 #define CLOCK_BOOTTIME 7
+#define TIMER_ABSTIME 1
 struct timespec { time_t tv_sec; long tv_nsec; };
 struct itimerspec { struct timespec it_interval; struct timespec it_value; };
 typedef int clockid_t;
@@ -31,6 +35,17 @@ time_t timegm(struct tm *tm);
 size_t strftime(char *buf, size_t max, const char *fmt, const struct tm *tm);
 char *strptime(const char *s, const char *fmt, struct tm *tm);
 int clock_settime(clockid_t clock, const struct timespec *ts);
+int clock_getres(clockid_t clock, struct timespec *res);
+int clock_nanosleep(clockid_t clock, int flags, const struct timespec *req, struct timespec *rem);
+int clock_getcpuclockid(int pid, clockid_t *clock);
+/* Timers (SGN5): each is a kernel timer; its signal is delivered by the C library's signal thread. */
+typedef void *timer_t;
+struct sigevent;
+int timer_create(clockid_t clock, struct sigevent *event, timer_t *timer);
+int timer_delete(timer_t timer);
+int timer_settime(timer_t timer, int flags, const struct itimerspec *value, struct itimerspec *old);
+int timer_gettime(timer_t timer, struct itimerspec *value);
+int timer_getoverrun(timer_t timer);
 char *ctime(const time_t *t);
 char *asctime(const struct tm *tm);
 #endif

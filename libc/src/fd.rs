@@ -87,21 +87,27 @@ pub fn set_limits(soft: u64, hard: u64) -> Result<(), c_int> {
 /// which it starts with anyway. (Taken out of the environment again by the started program's start-up.)
 pub fn limits_env() -> Option<Vec<u8>> {
     let (soft, hard) = limits();
-    if (soft, hard) == (DEFAULT_SOFT as u64, HARD_LIMIT as u64) {
+    let (cpu_soft, cpu_hard) = crate::ptimer::cpu_limits();
+    if (soft, hard) == (DEFAULT_SOFT as u64, HARD_LIMIT as u64)
+        && (cpu_soft, cpu_hard) == (u64::MAX, u64::MAX)
+    {
         return None;
     }
-    Some(alloc::format!("{LIMITS_ENV}={soft}:{hard}").into_bytes())
+    Some(alloc::format!("{LIMITS_ENV}={soft}:{hard}:{cpu_soft}:{cpu_hard}").into_bytes())
 }
 
-/// Take the limits a parent passed on (`soft:hard`); anything else leaves the defaults.
+/// Take the limits a parent passed on (`soft:hard:cpu soft:cpu hard`); anything else leaves the defaults.
 pub fn inherit_limits(v: &[u8]) {
     let parsed = core::str::from_utf8(v).ok().and_then(|v| {
-        let (soft, hard) = v.split_once(':')?;
-        Some((soft.parse::<u64>().ok()?, hard.parse::<u64>().ok()?))
+        let mut n = v.split(':').map(|x| x.parse::<u64>().ok());
+        Some((n.next()??, n.next()??, n.next()??, n.next()??))
     });
-    if let Some((soft, hard)) = parsed {
+    if let Some((soft, hard, cpu_soft, cpu_hard)) = parsed {
         // (a hard limit above the library's own is not one: `set_limits` refuses it)
         let _ = set_limits(soft, hard);
+        if cpu_hard != u64::MAX || cpu_soft != u64::MAX {
+            let _ = crate::ptimer::set_cpu_limits(cpu_soft, cpu_hard);
+        }
     }
 }
 
@@ -2074,6 +2080,8 @@ pub(crate) struct Passing {
     pub(crate) appends: Vec<Arc<File>>,
     pub(crate) entries: Vec<(usize, Entry)>,
     pub(crate) cwd: Option<(Vec<u8>, u64)>,
+    /// `exec` only: `alarm`'s next expiry on the monotonic clock and its interval, which the program takes over (ns).
+    pub(crate) alarm: Option<(u64, u64)>,
 }
 
 impl Drop for Passing {
@@ -2203,6 +2211,7 @@ impl Spawned {
             appends: Vec::new(),
             entries,
             cwd: None,
+            alarm: None,
         };
         let own = self.cwd.as_ref().map(|(c, h)| (c.clone(), *h));
         let (comps, h) = match own {

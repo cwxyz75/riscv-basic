@@ -373,6 +373,9 @@ pub(crate) fn send(p: &mut Passing) -> Result<u64, c_int> {
             made.keep(h)?;
             w.cwd(&path, h).map_err(error)?;
         }
+        if let Some((value, period)) = p.alarm {
+            w.alarm(value, period).map_err(error)?;
+        }
         Ok(())
     })();
     if let Err(e) = built {
@@ -481,6 +484,7 @@ pub(crate) fn seal(msgs: &[fdbundle::Message]) -> Result<u64, c_int> {
 enum Later {
     Regs(u32, Vec<Reg>),
     Cwd(Vec<u8>, u64),
+    Alarm(u64, u64),
 }
 
 /// Where a bundle's descriptions go: a started program's own table at the numbers the records name, or (SCM_RIGHTS, SKT8) a table of the receive's own, whose numbers are the
@@ -613,6 +617,7 @@ pub(crate) fn receive(h: u64) -> bool {
                 fd::adopt_cwd(h, &path);
                 cwd = true;
             }
+            Later::Alarm(value, period) => crate::ptimer::alarm_inherit(value, period),
         }
     }
     cwd
@@ -809,6 +814,15 @@ fn take(
             v.extend(regs.iter());
             later.try_reserve(1).map_err(|_| ())?;
             later.push(Later::Regs(*set, v));
+            return Ok(());
+        }
+        Body::Alarm { value, period } => {
+            // (from a starter alone: a peer that passes rights sets no timer here)
+            if !sink.inherits() {
+                return Err(());
+            }
+            later.try_reserve(1).map_err(|_| ())?;
+            later.push(Later::Alarm(*value, *period));
             return Ok(());
         }
         Body::Cwd { path } => {

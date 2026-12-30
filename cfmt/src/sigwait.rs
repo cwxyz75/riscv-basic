@@ -65,8 +65,44 @@ pub const fn step(answer: Answer, call: Call, ran: Ran) -> Step {
     }
 }
 
+/// What to do with a call that answered NO_MEMORY (WN6): with its id it was delivered and is kept, the kernel having had no room to take the reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Short {
+    /// `channel_call_resume`, which sends nothing.
+    Resume,
+    /// ENOMEM, the call staying kept: nothing may take its request for unsent, or send it again.
+    Kept,
+    /// ENOMEM as answered: there is no kept call.
+    Fail,
+}
+
+/// `id`: the answer carried the call's id. `kept`: the thread was following a kept call of this request. `resumed`: it was already resumed once
+/// for want of memory (it is not resumed again: no loop on a heap that stays full).
+pub const fn short_of_memory(id: bool, kept: bool, resumed: bool) -> Short {
+    match (id, kept, resumed) {
+        (true, _, false) => Short::Resume,
+        (true, _, true) | (false, true, _) => Short::Kept,
+        (false, false, _) => Short::Fail,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_call_kept_for_want_of_memory_is_resumed_once_and_never_sent_again() {
+        use super::{short_of_memory, Short};
+        // the first NO_MEMORY with an id, from the call or from a resume of an interrupted one
+        assert_eq!(short_of_memory(true, false, false), Short::Resume);
+        assert_eq!(short_of_memory(true, true, false), Short::Resume);
+        // the second
+        assert_eq!(short_of_memory(true, true, true), Short::Kept);
+        // the resume refused at its own entry: no id, the call still kept
+        assert_eq!(short_of_memory(false, true, true), Short::Kept);
+        assert_eq!(short_of_memory(false, true, false), Short::Kept);
+        // refused before anything was sent
+        assert_eq!(short_of_memory(false, false, false), Short::Fail);
+    }
+
     use super::Answer::*;
     use super::Call::*;
     use super::Ran::*;

@@ -603,13 +603,14 @@ pub fn scan_if_caught() {
 /// No process server: bind every child that runs on `port`, for what it has next to say. False: there is no room.
 pub(crate) fn bind_children(port: u64, key: u64) -> bool {
     let mut ok = true;
-    for c in CHILDREN.lock().all.values().filter(|c| c.h != 0) {
+    // (a port takes one binding a key: each child has its own, from `key` up)
+    for (n, c) in (0u64..).zip(CHILDREN.lock().all.values().filter(|c| c.h != 0)) {
         let other = if matches!(c.stop, Stop::Stopped { .. }) {
             signals::RESUMED
         } else {
             signals::STOPPED
         };
-        ok &= sys::port_bind(port, c.h, signals::TERMINATED | other, key).status == 0;
+        ok &= sys::port_bind(port, c.h, signals::TERMINATED | other, key + n).status == 0;
     }
     ok
 }
@@ -1375,7 +1376,19 @@ unsafe fn exec_start(
     };
     // the program is named by the file; `argv[0]` is what the program sees (an applet name, usually). Every descriptor not marked close-on-exec crosses (a
     // standard stream marked close-on-exec is not passed: the program sees it closed), and so does the working directory.
-    start(&name, &args, &env, Spawned::of_table()?.passing()?)
+    let mut passing = Spawned::of_table()?.passing()?;
+    // (`alarm` runs on in the program; a `vfork` child has none of its own)
+    let alarm = if in_vfork_child() {
+        None
+    } else {
+        crate::ptimer::alarm_take()
+    };
+    passing.alarm = alarm;
+    let started = start(&name, &args, &env, passing);
+    if let (Err(_), Some((deadline, period))) = (&started, alarm) {
+        crate::ptimer::alarm_inherit(deadline, period);
+    }
+    started
 }
 
 unsafe fn exec_with(
@@ -1397,11 +1410,13 @@ unsafe fn exec_with(
             // sent to this process meanwhile is the program's, so it is passed on. The program has started, so what this process
             // held is let go of: the program has its own (a pipe's reader must see the end when the program closes it). Not before:
             // a start that failed changes nothing, and not in a `vfork` child, which is its parent.
+            // (this process's timers are over: `alarm`'s time is the program's now)
+            crate::ptimer::release_for_exec();
             let pidd = crate::pids::conn();
             // (what the server holds for this process goes with the signals to come; what is already recorded here is passed on)
             if pidd != 0 && rt::pid::forward(pidd, pid as u32).is_ok() {
                 crate::reactor::drain();
-                while let Some((sig, _)) = crate::sig::take_pending(!(1 << (SIGCHLD - 1))) {
+                while let Some((sig, _, _)) = crate::sig::take_pending(!(1 << (SIGCHLD - 1))) {
                     let _ = rt::pid::kill(pidd, pid as c_int, sig as u32);
                 }
             }

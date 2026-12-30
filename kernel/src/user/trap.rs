@@ -1558,6 +1558,11 @@ fn fault_alloc_stat(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
             crate::thread::own_sec_put(own);
             return Some(u64::from(short));
         }
+        // (WN6) 449: every class-R allocation is refused from the calling thread's next `channel_call` wake on
+        449 => {
+            crate::heap::faultalloc::arm_at_call_wake();
+            return Some(0);
+        }
         445 => {
             return Some(
                 crate::heap::faultalloc::SECTIONS_MADE.load(core::sync::atomic::Ordering::Relaxed),
