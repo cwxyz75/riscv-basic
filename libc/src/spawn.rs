@@ -1647,13 +1647,17 @@ unsafe fn exec_in_place(
     };
     // (from here the server pushes nothing: what it had pushed is taken now, so that the signals and the children passed on are whole)
     crate::reactor::drain();
-    // (what the server holds and could not be asked for would be lost with this image: a plain failure instead)
-    if crate::reactor::refused() {
-        let _ = rt::pid::exec_abort(pidd);
-        return 12;
-    }
     // (children waited for that the server was not told of: told now, as the list goes with this image)
     flush_unreaped(pidd);
+    // (what the server holds and could not be asked for, and what it could not be told, would go with this image: a plain failure)
+    if crate::reactor::refused()
+        || crate::reactor::unacked()
+        || UNREAPED.iter().any(|s| s.load(Ordering::SeqCst) != 0)
+    {
+        let _ = rt::pid::exec_abort(pidd);
+        crate::reactor::drain();
+        return 12;
+    }
     let (_, ignored, _) = crate::sig::sets();
     let blocked = crate::sig::me().mask.load(Ordering::Relaxed);
     // (the alarm is the PID's: stopped here, armed by the program once it has the PID, or armed again if it never does, so it fires once)

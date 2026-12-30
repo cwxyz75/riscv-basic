@@ -374,14 +374,20 @@ pub(crate) fn send(p: &mut Passing) -> Result<u64, c_int> {
             w.cwd(&path, h).map_err(error)?;
         }
         if let Some(k) = &p.keep {
-            // (who listens: a registration for each listening socket that crosses, and those carried here before)
-            let listening = p.entries.iter().filter_map(|(_, e)| match e {
-                Entry::Unix(u) => Some(u.life()).filter(|&h| h != 0),
-                _ => None,
-            });
-            for h in listening.chain(crate::unix::kept_lives()) {
-                let h = made.dup(h, Rights::SAME.0)?;
-                w.process(&Body::Listening, &[h]).map_err(error)?;
+            // (who listens: each listening socket that crosses takes its registration with it, once whatever its numbers)
+            let mut sent: Vec<u64> = Vec::new();
+            for (n, e) in &p.entries {
+                let (Entry::Unix(u), Ok(at)) = (e, u32::try_from(*n)) else {
+                    continue;
+                };
+                let life = u.life();
+                if life == 0 || at >= fdbundle::MAX_NUMBER || sent.contains(&life) {
+                    continue;
+                }
+                sent.try_reserve(1).map_err(|_| 12)?;
+                sent.push(life);
+                let h = made.dup(life, Rights::SAME.0)?;
+                w.process(&Body::Listening { at }, &[h]).map_err(error)?;
             }
             let body = Body::Kept {
                 blocked: k.blocked,
@@ -504,6 +510,7 @@ enum Later {
     Regs(u32, Vec<Reg>),
     Cwd(Vec<u8>, u64),
     Alarm(u64, u64),
+    Listening(u32, u64),
 }
 
 /// Where a bundle's descriptions go: a started program's own table at the numbers the records name, or (SCM_RIGHTS, SKT8) a table of the receive's own, whose numbers are the
@@ -637,6 +644,12 @@ pub(crate) fn receive(h: u64) -> bool {
                 cwd = true;
             }
             Later::Alarm(value, period) => crate::ptimer::alarm_inherit(value, period),
+            Later::Listening(at, life) => match fd::unix_of(at as c_int) {
+                Some(u) => u.adopt_life(life),
+                None => {
+                    sys::handle_close(life);
+                }
+            },
         }
     }
     cwd
@@ -864,11 +877,12 @@ fn take(
             fd::locks::inherit_owner(*dev, *ino, *can, *release, e.handles[0]);
             return Ok(());
         }
-        Body::Listening => {
+        Body::Listening { at } => {
             if !sink.inherits() {
                 return Err(());
             }
-            crate::unix::keep_life(e.handles[0]);
+            later.try_reserve(1).map_err(|_| ())?;
+            later.push(Later::Listening(*at, e.handles[0]));
             return Ok(());
         }
         Body::LockToken => {

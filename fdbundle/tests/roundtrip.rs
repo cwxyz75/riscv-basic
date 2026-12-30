@@ -45,7 +45,7 @@ fn name(b: &Body<'_>) -> String {
         Body::Kept { .. }
         | Body::LockOwner { .. }
         | Body::LockToken
-        | Body::Listening
+        | Body::Listening { .. }
         | Body::Child { .. } => {
             format!("{b:?}")
         }
@@ -1038,7 +1038,7 @@ fn the_records_an_exec_keeps_go_round() {
             vec![20],
         ),
         (Body::LockToken, vec![21]),
-        (Body::Listening, vec![23]),
+        (Body::Listening { at: 5 }, vec![23]),
         (
             Body::Child {
                 pid: 9,

@@ -237,8 +237,9 @@ pub enum Body<'a> {
     },
     /// The event whose koid is the process's deadlock token (1 handle). No numbers.
     LockToken,
-    /// A listening socket's registration with the process server, which an `exec` keeps (1 handle: the end it watches). No numbers.
-    Listening,
+    /// The registration with the process server of the listening socket at descriptor `at`, which an `exec` keeps (1 handle: the end the
+    /// server watches). No numbers.
+    Listening { at: u32 },
     /// A child that has not been waited for: its PID, group and process koid, where it is in its life ([`child`]) and the number that goes with
     /// that (the stop signal, or the exit code). 1 handle (its process) unless it has ended. No numbers.
     Child {
@@ -614,7 +615,7 @@ impl Writer {
             | Body::Kept { .. }
             | Body::LockOwner { .. }
             | Body::LockToken
-            | Body::Listening
+            | Body::Listening { .. }
             | Body::Child { .. } => return Err(Error::Invalid),
         };
         let first = numbers.len().min(MAX_NUMBERS);
@@ -677,7 +678,10 @@ impl Writer {
                 K_LOCK_OWNER
             }
             Body::LockToken => K_LOCK_TOKEN,
-            Body::Listening => K_LISTENING,
+            Body::Listening { at } => {
+                put(&mut b, &at.to_le_bytes())?;
+                K_LISTENING
+            }
             Body::Child {
                 pid,
                 pgrp,
@@ -1160,10 +1164,10 @@ impl Decoder {
                 Body::LockToken
             }
             K_LISTENING => {
-                if !b.is_empty() {
+                if b.len() != 4 {
                     return None;
                 }
-                Body::Listening
+                Body::Listening { at: rd_u32(b, 0) }
             }
             K_CHILD => {
                 if b.len() != 21 || b[16] > child::ENDED {

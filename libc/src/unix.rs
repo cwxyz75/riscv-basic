@@ -167,33 +167,18 @@ pub struct UnixObj {
     passcred: AtomicBool,
 }
 
-/// The listening sockets' registrations an `exec` carried here (SGN9), kept while this process lives: the process server names the PID
-/// for a connector as long as one is held, as Linux keeps the listener's credentials over `exec`. 0: a free slot.
-static KEPT_LIVES: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
-
-/// Keep the registration handle `h` (closed if there is no slot: connectors then do not learn who listens).
-pub(crate) fn keep_life(h: u64) {
-    let kept = KEPT_LIVES.iter().any(|s| {
-        s.compare_exchange(0, h, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-    });
-    if !kept {
-        rt::sys::handle_close(h);
-    }
-}
-
-/// The registrations carried here before.
-pub(crate) fn kept_lives() -> impl Iterator<Item = u64> {
-    KEPT_LIVES
-        .iter()
-        .map(|s| s.load(Ordering::SeqCst))
-        .filter(|&h| h != 0)
-}
-
 impl UnixObj {
     /// The registration to carry over an `exec` (0: this socket does not listen).
     pub(crate) fn life(&self) -> u64 {
         self.listening.load(Ordering::SeqCst)
+    }
+
+    /// Take the registration an `exec` carried here: kept as long as this socket is, and replaced by a `listen` of its own.
+    pub(crate) fn adopt_life(&self, h: u64) {
+        let old = self.listening.swap(h, Ordering::SeqCst);
+        if old != 0 {
+            rt::sys::handle_close(old);
+        }
     }
 
     fn new(ty: Ty, nonblock: bool, state: State, owned: Vec<u64>) -> Arc<UnixObj> {

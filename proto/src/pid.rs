@@ -129,7 +129,8 @@ pub mod push {
     /// `a`: the new process group.
     pub const PGRP: i32 = 3;
     /// `a`: the child, `b`: its exit code, `x[0]`: 1 if its entry is gone (the parent ignores SIGCHLD), `x[1]` and `x[2]`: the low
-    /// and high halves of the koid of its process, which names it to `REAP` (its PID may be another's by then).
+    /// and high halves of the koid of its process (the latest, after an `exec`: `REAP` takes that or the PID's koid), which names it to
+    /// `REAP` (its PID may be another's by then).
     pub const EXITED: i32 = 4;
     /// `a`: the child, `b`: the signal that stopped it.
     pub const STOPPED: i32 = 5;
