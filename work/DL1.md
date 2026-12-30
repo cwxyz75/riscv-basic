@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: dynlink
-blocked_by: [DL4, DL5, DL6]
+blocked_by: [DL4, DL6]
 refs: [DL0, DL4, DL5, DL6, OD423, OD128, OD141, KERNEL-V1-SPEC, USER-VIEW-SPEC, AC1b, MM8, MM9, S11-MMAP, OD454]
 ---
 
