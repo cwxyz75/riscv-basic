@@ -58519,7 +58519,7 @@ fn open_posix_timer_and_clock_cases_pass() -> Outcome {
         }
     }
     ensure!(!failed, "every case passes");
-    ensure_eq!(passed, 93, "every case ran");
+    ensure_eq!(passed, 94, "every case ran");
     Ok(())
 }
 
@@ -75870,7 +75870,7 @@ fn a_failed_spawn_ends_the_program_the_process_server_holds() -> Outcome {
 }
 
 /// `ctest pts GROUP` in a job with no limits: what it printed.
-fn run_pts(group: &[u8]) -> Result<Vec<u8>, Detail> {
+fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
     let image = rt::spawn::ImageRef {
@@ -75886,31 +75886,37 @@ fn run_pts(group: &[u8]) -> Result<Vec<u8>, Detail> {
     let dot = fsroot
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
+    // (`/tmp` of its own as well: a case's named semaphore or shared memory object is a file there)
+    let tmp = fsroot
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut argv: Vec<&[u8]> = vec![b"ctest", b"pts"];
+    argv.extend_from_slice(group);
     let s = Startup::with(
-        &[b"ctest", b"pts", group],
+        &argv,
         &[],
-        &[(b"/", 1), (b".", 2)],
+        &[(b"/", 1), (b".", 2), (b"/tmp", 3)],
         &[(Role::Stdout, 0)],
     )
     .unwrap();
     // (the signal cases signal the children they fork: by a process server of the test's own, SGN7)
-    let pids = match group {
-        b"signals" => Some(PidRig::start()?),
+    let pids = match group.first() {
+        Some(&b"signals") => Some(PidRig::start()?),
         _ => None,
     };
     let mut reservation = match &pids {
         Some(r) => Some(rt::pid::reserve(r.conn, 0).map_err(|e| pid_err(e, line!()))?),
         None => None,
     };
-    let mut give = vec![out_theirs, slash.ch, dot.ch];
+    let mut give = vec![out_theirs, slash.ch, dot.ch, tmp.ch];
     let s = match reservation.as_mut() {
         Some(r) => {
             give.push(r.take_conn());
             Startup::with(
-                &[b"ctest", b"pts", group],
+                &argv,
                 &[],
-                &[(b"/", 1), (b".", 2)],
-                &[(Role::Stdout, 0), (Role::Process, 3)],
+                &[(b"/", 1), (b".", 2), (b"/tmp", 3)],
+                &[(Role::Stdout, 0), (Role::Process, 4)],
             )
             .unwrap()
         }
@@ -75927,10 +75933,21 @@ fn run_pts(group: &[u8]) -> Result<Vec<u8>, Detail> {
     }
     let mut got = Vec::new();
     let mut buf = [0u8; 4096];
+    // (the groups that run cases side by side say as each starts and ends: said on the console as it comes, so that a case that hangs the
+    // run is named by the log; the cases' own output stays out of it)
+    let named = group.first() == Some(&b"signals".as_slice());
+    let mut said = 0;
     loop {
         match rt::io::read(out_mine, &mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+        while let Some(end) = got[said..].iter().position(|&b| b == b'\n') {
+            let line = &got[said..said + end + 1];
+            if named && line.ends_with(b": start\n") || named && line.ends_with(b": exit 0\n") {
+                let _ = sys::debug_write(line);
+            }
+            said += end + 1;
         }
     }
     wait_ended(p, 120_000)?;
@@ -75956,7 +75973,7 @@ fn run_pts(group: &[u8]) -> Result<Vec<u8>, Detail> {
 /// here and not in the shell test: each case is a forked child of the runner, in a job with no limits (a launcher program has 256 processes, OD247, and
 /// its own object quota, which the many children of this run would reach). The cases that are not run, and why, are in `libc/tests/c/pts.skipped`.
 fn open_posix_fork_cases_match_the_host() -> Outcome {
-    let got = run_pts(b"fork")?;
+    let got = run_pts(&[b"fork"])?;
     let want = include_str!("../../../libc/tests/c/pts.fork.expected");
     let got = core::str::from_utf8(&got).map_err(|_| msg_at(line!()))?;
     for (n, (g, w)) in got.lines().zip(want.lines()).enumerate() {
@@ -75977,26 +75994,34 @@ fn open_posix_fork_cases_match_the_host() -> Outcome {
     Ok(())
 }
 
-/// SGN4, SGN8: the Open POSIX Test Suite's signal cases (`pts.signals.list`), each in a forked child: every
-/// one passes, by its own verdict.
-fn open_posix_signal_cases_pass() -> Outcome {
-    let got = run_pts(b"signals")?;
+/// SGN4, SGN8, SGN12: the Open POSIX Test Suite's signal cases (`pts.signals.list`), each in a forked child: every one passes, by its own
+/// verdict. They run in two halves (every other case), each a test of its own in its own boot (TESTING.md, Budgets); `ran` is the number of
+/// cases of the half, so that a case lost from the list or the build fails.
+fn open_posix_signal_cases(half: &[u8], ran: usize) -> Outcome {
+    let got = run_pts(&[b"signals", half, b"2"])?;
     let got = core::str::from_utf8(&got).map_err(|_| msg_at(line!()))?;
-    let mut failed = false;
+    let (mut passed, mut failed) = (0, false);
     for line in got.lines() {
         let verdict = line.contains(": exit ") || line.contains(": ended ");
-        if verdict && !line.ends_with(": exit 0") {
-            failed = true;
-        }
+        failed |= verdict && !line.ends_with(": exit 0");
+        passed += usize::from(verdict);
     }
-    let all = got.lines().any(|l| l == "pts: 40 of 40 passed");
-    if failed || !all {
+    if failed || passed != ran {
         for line in got.lines() {
             println!("{line}");
         }
     }
-    ensure!(!failed && all, "every case of the group passes");
+    ensure!(!failed, "every case passes");
+    ensure_eq!(passed, ran, "every case ran");
     Ok(())
+}
+
+fn open_posix_signal_cases_pass() -> Outcome {
+    open_posix_signal_cases(b"0", 307)
+}
+
+fn open_posix_signal_cases_pass_second_half() -> Outcome {
+    open_posix_signal_cases(b"1", 307)
 }
 
 /// Where `split_stack_probe` found its stack: (base, bytes), and 1 when it split it.
@@ -84049,6 +84074,10 @@ pub fn app_main() -> i32 {
         ("a_cancelled_thread_runs_its_cleanups", a_cancelled_thread_runs_its_cleanups),
         ("open_posix_signal_cases_pass", open_posix_signal_cases_pass),
         (
+            "open_posix_signal_cases_pass_second_half",
+            open_posix_signal_cases_pass_second_half,
+        ),
+        (
             "pthread_create_under_a_refused_tls_allocation_fails_with_eagain",
             pthread_create_under_a_refused_tls_allocation_fails_with_eagain,
         ),
@@ -86123,8 +86152,9 @@ pub fn app_main() -> i32 {
     ];
     // Shard `f` (9) was 86 mid-sized tests (about a third stay; the rest are shard `m`) of what was left of shard `a` (the streams epic's gate, run 51744664572: smoke a was cancelled at its 10 minutes; 91 of a's 249 s on a developer's machine).
     // The list is in `scripts/os_boot_test.py` too. None of them is a test whose marker the boot script looks for in shard `a`.
-    const SHARD_F: [&str; 28] = [
+    const SHARD_F: [&str; 29] = [
         "open_posix_timer_and_clock_cases_pass",
+        "open_posix_signal_cases_pass_second_half",
         "a_net_request_lends_its_priority_to_the_stack",
         "servers_a_test_leaves_do_not_use_up_the_cells",
         "two_shells_append_to_one_log",

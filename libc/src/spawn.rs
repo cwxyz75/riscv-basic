@@ -2203,10 +2203,12 @@ fn wait_for(ask: Ask) -> Result<Option<(c_int, c_int)>, c_int> {
             Look::Wait => {}
         }
         if let crate::sig::Wait::Interrupted = sleep_for_a_child(ask)? {
-            // (the signal may be the news of this child's end: it is then reported, as the call's answer comes first)
+            // (the signal may be the news of this child's end: it is then reported, as the call's answer comes first; and with no child left
+            // to wait for, as under `SA_NOCLDWAIT`, the answer is that)
             return match look() {
                 Some(Look::Found(p, st)) => Ok(Some((p, st))),
-                _ => Err(4), // EINTR
+                Some(Look::None) => Err(10), // ECHILD
+                _ => Err(4),                 // EINTR
             };
         }
     }

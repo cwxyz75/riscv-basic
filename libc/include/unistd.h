@@ -126,5 +126,7 @@ int tcsetpgrp(int fd, pid_t pgrp);
 pid_t tcgetpgrp(int fd);
 int setpgid(pid_t pid, pid_t pgid);
 pid_t getpgrp(void);
+/* (XSI, obsolescent: the Open POSIX cases use it) */
+static inline int setpgrp(void) { return setpgid(0, 0); }
 pid_t getpgid(pid_t pid);
 #endif

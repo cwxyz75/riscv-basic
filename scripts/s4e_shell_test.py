@@ -7,7 +7,7 @@ what is typed after the prompt, so a command shows up as `$ <command>` on one li
 with nothing typed yet is unterminated and joins the next thing printed (`$ ^C`).
 
 Usage: s4e_shell_test.py INTERACTIVE_KERNEL_ELF [--part N] [--break-expectation]
-Three parts, each a boot of its own (`S4_PART=N` is the same as `--part N`; the default runs all three one after the other).
+Four parts, each a boot of its own (`S4_PART=N` is the same as `--part N`; the default runs all four one after the other).
 `S4_TRACE=1` prints when each step began and how long it took.
 """
 # 100 spawns may take at most this many times the calibration step below. A healthy kernel measures 4.1 to 4.2 (locally); the old bound of
@@ -847,6 +847,37 @@ def sec_basics(s):
     step(b"echo once\n", [b"$ echo once", b"once"], "and only once")
 
 
+def sec_job_pipeline(s):
+    """SGN12 (SIG4's acceptance): a pipeline that spins is stopped, resumed and interrupted as one job. A part of its own, which CI runs at two and at four harts."""
+    step = s.step
+    stopped = b"[1]+  Stopped  spin | cat"
+    step(b"spin | cat\n", [b"$ spin | cat", b"spinning"], "a spinning pipeline")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    step(b"\x1a", [b"^Z", stopped], "Ctrl-Z stops it")
+    s.wait_for_prompt = True
+    step(b"print (jobs)\n", [b"$ print (jobs)", b'[{"id":1,"state":"Stopped","name":"spin | cat"}]'], "jobs lists it stopped")
+    step(b"bg\n", [b"$ bg", b"[1]+  spin | cat &"], "bg resumes it behind")
+    step(b"print (jobs)\n", [b"$ print (jobs)", b'[{"id":1,"state":"Running","name":"spin | cat"}]'], "jobs shows it running")
+    step(b"fg\n", [b"$ fg", b"spin | cat"], "fg brings it to the foreground")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    step(b"\x1a", [b"^Z", stopped], "Ctrl-Z stops it again")
+    s.wait_for_prompt = True
+    step(b"fg\n", [b"$ fg", b"spin | cat"], "and fg resumes it")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    # (had `fg` not resumed it, the shell would have said it is stopped before the key's echo)
+    step(b"\x1a", [b"^Z", stopped], "it was running: Ctrl-Z stops it a third time")
+    s.wait_for_prompt = True
+    step(b"fg\n", [b"$ fg", b"spin | cat"], "fg for the last time")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    step(b"\x03", [b"^C", b"[exit -2002]", b"[exit -2002]"], "Ctrl-C ends every stage")
+    s.wait_for_prompt = True
+    step(b"print (len (jobs))\n", [b"$ print (len (jobs))", b"0"], "the table is empty")
+
+
 def sec_busybox(s):
     step = s.step
     step_re = lambda send, want, what: expect_re(s, send, want, what)
@@ -1153,6 +1184,10 @@ def sec_libc_signals_mmap(s):
         step(b"ctest pts\n", [b"$ ctest pts"] + pts, "the Open POSIX Test Suite's mmap and munmap tests: the verdict of each as on a Linux host")
     else:
         print("the Open POSIX Test Suite is not fetched (make fetch-third-party): its step is skipped", flush=True)
+    # SGN12: the two signal and timer cases that `exec` another program, which the suite has none to give them (their verdicts alone)
+    if posix_tests.fetched():
+        step(b"ctest pts programs\n", [b"$ ctest pts programs", b"Test PASSED", b"sigaltstack/9-1: exit 0", b"timer_create/9-1: exit 0", b"pts: 2 of 2 passed"],
+             "the Open POSIX cases that exec: an alternate stack is gone and a timer deleted in the new program")
 
 
 def sec_pshared(s):
@@ -1454,14 +1489,15 @@ NEEDS.update({
     sec_rwlock_chain: ["rwlock"],
 })
 
-# The shell test is three parts, each a boot of its own with its own disk volume, run by three CI jobs (`kernel (shell test)`, `(shell
-# test, part 2)`, `(shell test, part 3)`: TESTING.md, "Budgets"): one session took 19 minutes of a runner's 20. A part is a list of sections;
+# The shell test is four parts, each a boot of its own with its own disk volume, run by three CI jobs (`kernel (shell test)`, `(shell
+# test, part 2)`, `(shell test, part 3)`, which runs part 4 too, at two and at four harts: TESTING.md, "Budgets"): one session took 19 minutes of a runner's 20. A part is a list of sections;
 # a section needs nothing another leaves behind (a variable of the shell, a file in /tmp or on the volume), so they can be moved between parts.
 # Balance by `S4_TRACE=1` (the time each step began and took).
 PARTS = [
     [sec_basics, sec_libc_signals_mmap, sec_threads, sec_limits],
     [sec_busybox, sec_rwlock_chain, sec_env_proc, sec_session],
     [sec_files_paths, sec_pshared],
+    [sec_job_pipeline],
 ]
 
 

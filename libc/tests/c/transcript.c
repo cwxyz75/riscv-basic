@@ -801,7 +801,7 @@ int signals_test(int argc, char **argv);
 int mmap_test(int argc, char **argv);
 #define RUN_MMAP(argc, argv) ((argc) > 1 && strcmp((argv)[1], "mmap") == 0)
 int pts_test(int argc, char **argv);
-#define RUN_PTS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pts") == 0)
+#define RUN_PTS(argc, argv) ((argc) > 1 && (strcmp((argv)[1], "pts") == 0 || (strcmp((argv)[1], "verify") == 0 && getenv("PTS_CASE"))))
 int posix2_test(void);
 #define RUN_POSIX2(argc, argv) ((argc) > 1 && strcmp((argv)[1], "posix2") == 0)
 int edquot_test(void);

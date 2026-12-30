@@ -45,6 +45,7 @@ typedef unsigned long sigset_t;
 #define SIGRTMAX 64
 #define NSIG 65
 #define SA_NOCLDSTOP 1
+#define SA_NOCLDWAIT 2
 #define SA_ONSTACK 0x08000000
 #define SA_SIGINFO 4
 #define SA_RESTART 0x10000000
@@ -161,5 +162,16 @@ static inline int sigrelse(int sig) {
     sigset_t s;
     sigemptyset(&s);
     return sigaddset(&s, sig) ? -1 : sigprocmask(SIG_UNBLOCK, &s, 0);
+}
+static inline int sigignore(int sig) {
+    struct sigaction act = {0};
+    act.sa_handler = SIG_IGN;
+    return sigaction(sig, &act, 0);
+}
+/* (XSI's: the calling thread's mask with `sig` taken out, for the wait) */
+static inline int sigpause(int sig) {
+    sigset_t s;
+    if (pthread_sigmask(SIG_BLOCK, 0, &s) || sigdelset(&s, sig)) return -1;
+    return sigsuspend(&s);
 }
 #endif

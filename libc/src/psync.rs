@@ -575,22 +575,25 @@ struct Named {
 
 static NAMED: Mutex<Vec<Named>> = Mutex::new(Vec::new());
 
-/// `/tmp/sem.NAME` for a semaphore `name` (`/NAME`, one slash, first, then at least one character), NUL terminated; the errno if the name is no good.
+/// `/tmp/sem.NAME` for a semaphore `name` (`/NAME` or `NAME`: at least one character, no slash but leading ones), NUL terminated; the errno if the name is no good.
 fn named_path(name: *const c_char) -> Result<(Vec<u8>, Vec<u8>), c_int> {
     named_path_in(name, b"/tmp/sem.")
 }
 
-/// `prefix` and the name's part after its slash, NUL terminated (`named_path`'s rule, for another family of names).
+/// `prefix` and the name without its leading slashes, NUL terminated (`named_path`'s rule, for another family of names).
 fn named_path_in(name: *const c_char, prefix: &[u8]) -> Result<(Vec<u8>, Vec<u8>), c_int> {
     if name.is_null() {
         return Err(EINVAL);
     }
     // SAFETY: the caller's NUL-terminated string.
     let bytes = unsafe { core::ffi::CStr::from_ptr(name) }.to_bytes();
-    if bytes.len() < 2 || bytes[0] != b'/' || bytes[1..].contains(&b'/') {
+    // (as glibc: the slashes a name begins with are not part of it, and a name with none is the same object)
+    let start = bytes.iter().position(|&c| c != b'/').unwrap_or(bytes.len());
+    let rest = &bytes[start..];
+    if rest.is_empty() || rest.contains(&b'/') {
         return Err(EINVAL);
     }
-    if bytes.len() - 1 > NAME_MAX - 4 {
+    if rest.len() > NAME_MAX - 4 {
         return Err(ENAMETOOLONG);
     }
     let mut path = Vec::new();
@@ -598,9 +601,9 @@ fn named_path_in(name: *const c_char, prefix: &[u8]) -> Result<(Vec<u8>, Vec<u8>
         return Err(ENOMEM);
     }
     path.extend_from_slice(prefix);
-    path.extend_from_slice(&bytes[1..]);
+    path.extend_from_slice(rest);
     path.push(0);
-    Ok((path, bytes.to_vec()))
+    Ok((path, rest.to_vec()))
 }
 
 const O_RDWR: c_int = 2;

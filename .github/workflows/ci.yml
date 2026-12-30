@@ -74,6 +74,9 @@ jobs:
         run: make alloc-check
       - run: python3 scripts/work.py check
       - run: python3 scripts/check_docs.py --self-test
+      # Every test the CI jobs are to run is in a job, once: kcore's host test files in the two `host` jobs, and the suite's in the shards (the commit
+      # hook runs this too).
+      - run: python3 scripts/check_job_coverage.py
       - run: python3 -I scripts/alloc_check.py --self-test
       - run: python3 scripts/ci_changes.py --self-test
 
@@ -1952,6 +1955,10 @@ jobs:
         run: |
           make os-shell-image
           python3 scripts/s4e_shell_test.py target/os-interactive/riscv64gc-unknown-none-elf/debug/kernel --part 3
+      - name: Part 4 of the shell test, the spinning pipeline stopped, resumed and interrupted, at two and at four harts (SGN12)
+        run: |
+          OS_SMP=2 python3 scripts/s4e_shell_test.py target/os-interactive/riscv64gc-unknown-none-elf/debug/kernel --part 4
+          OS_SMP=4 python3 scripts/s4e_shell_test.py target/os-interactive/riscv64gc-unknown-none-elf/debug/kernel --part 4
 
   # If the harness itself changed (scripts/os_boot_test.py or the Makefile), prove it still sees a failure: a kernel built with a
   # deliberate fault must fail the boot test. Its own job, so its minutes do not come out of the smoke job's budget.
