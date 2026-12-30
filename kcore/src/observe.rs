@@ -1149,6 +1149,11 @@ impl Section {
         Ok(())
     }
 
+    /// Whether the section gave its room back for a sleep and has not been fitted since (WN6).
+    pub fn room_given(&self) -> bool {
+        self.ans.room == ReplyRoom::Given
+    }
+
     /// The call is about to sleep: its room for wakes goes back to the heap until it wakes (`Answer::shrink_room`). A thread's own section keeps what
     /// it has (WN3): it is the thread's for its life, and a woken wait makes nothing.
     pub fn idle(&mut self) {

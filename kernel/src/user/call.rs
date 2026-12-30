@@ -95,6 +95,11 @@ impl CallCx {
     /// be had, and the call is still on its own section. No wait and no second try.
     #[inline(never)]
     pub(super) fn go_to_full(&mut self) -> Result<(), kcore::fmap::NoMem> {
+        // (`debug_stat` 447, a `fault-alloc` kernel's test: the calling thread finds no section here)
+        #[cfg(feature = "fault-alloc")]
+        if crate::heap::faultalloc::no_section() {
+            return Err(kcore::fmap::NoMem);
+        }
         let reg = registry().ok_or(kcore::fmap::NoMem)?;
         let mut sec = take_section().ok_or(kcore::fmap::NoMem)?;
         if sec.fit_call(reg.shared()).is_err() {
@@ -380,6 +385,13 @@ pub(super) fn give_section(mut s: FBox<Section>) {
     if s.own_of_thread() {
         thread::own_sec_put(s);
         return;
+    }
+    // (WN6: a call that slept and had no reply to take made no refit. The spare is made whole again if there is memory for it at once, so that a
+    // thread's end or a teardown that takes it has its notes' room)
+    if s.room_given() {
+        if let Some(reg) = registry() {
+            let _ = s.fit_call(reg.shared());
+        }
     }
     drop(irq::off(|| crate::percpu::this().cold_sec.put(s)));
 }
