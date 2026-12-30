@@ -10,7 +10,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::{c_int, c_void};
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use clockmodel::page::{reconvert, Params};
 use rt::abi::signals as sg;
@@ -212,6 +212,9 @@ fn make_on_port(id: u64, clock: Clock, notify: Notify, value: usize) -> Result<T
         sys::handle_close(handle);
         return Err(EAGAIN);
     }
+    if matches!(notify, Notify::Signal(_) | Notify::ThreadId(..)) {
+        SIGNALS.store(true, Ordering::SeqCst);
+    }
     Ok(Timer {
         id,
         handle,
@@ -369,10 +372,61 @@ pub extern "C" fn __os_timer_reports() -> u64 {
     REPORTS.load(Ordering::Relaxed)
 }
 
+/// A timer that raises a signal has been made (until then a look has nothing to ask).
+static SIGNALS: AtomicBool = AtomicBool::new(false);
+
+/// What a test hook makes the signal thread wait before it hears a report, in milliseconds.
+static HOLD_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The signal thread's next reports are heard late by `ms` each (0: at once).
+#[no_mangle]
+pub extern "C" fn __os_timer_hold(ms: u64) {
+    HOLD_MS.store(ms, Ordering::SeqCst);
+}
+
+/// A report on the signal thread's port.
+pub(crate) fn reported(key: u64) {
+    REPORTS.fetch_add(1, Ordering::Relaxed);
+    let ms = HOLD_MS.load(Ordering::SeqCst);
+    if ms != 0 {
+        let until = sys::clock_get() + ms;
+        let never = AtomicU32::new(0);
+        while sys::clock_get() < until {
+            sys::futex_wait(never.as_ptr(), 0, until);
+        }
+    }
+    fired(key);
+}
+
+/// An expired timer's signal is pending from its expiry, whether or not the signal thread has had its turn: called by what asks which signals are
+/// pending (an unblocking, `sigpending`, a wait), which would otherwise miss one that is due. One record call for each timer that raises a signal and
+/// is not pending already.
+pub(crate) fn catch_up() {
+    if !SIGNALS.load(Ordering::SeqCst) || crate::spawn::in_vfork_child() {
+        return;
+    }
+    // (one at a time: `fired` takes the lock itself, and may let go of it to interrupt a thread)
+    let mut after = 0;
+    loop {
+        let due = crate::sig::table()
+            .timers()
+            .list
+            .iter()
+            .filter(|t| t.id > after && !t.waiting && signal_of(t.notify).is_some())
+            .filter(|t| sys::timer_record(t.handle).is_ok_and(|r| r.expirations != 0))
+            .map(|t| t.id)
+            .min();
+        let Some(id) = due else {
+            return;
+        };
+        after = id;
+        fired(key(id));
+    }
+}
+
 /// The signal thread was told that the timer of `key` has expirations. The signal is made pending under the same hold of the lock as the mark that it
 /// waits to be taken, so no taking falls between.
-pub(crate) fn fired(key: u64) {
-    REPORTS.fetch_add(1, Ordering::Relaxed);
+fn fired(key: u64) {
     let id = key & !KEY_TIMER;
     let mut h = crate::sig::table();
     let Some(t) = h.timers().at(id) else {

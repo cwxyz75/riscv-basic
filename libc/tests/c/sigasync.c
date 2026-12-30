@@ -17,11 +17,14 @@
 #include <sys/signalfd.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/wait.h>
+#include <sys/resource.h>
 
 #ifndef STANDALONE
 extern void __os_sleep_gap(volatile int *entered, int ms);
 extern void __os_leave_gap(volatile int *entered, int ms, int sig);
 extern void __os_pend_quietly(int sig);
+extern void __os_timer_hold(unsigned long long ms);
 extern void tdestroy(void *root, void (*free_node)(void *));
 extern uint64_t __os_test_debug_stat(uint64_t which, uint64_t arg);
 extern int __os_test_refuse_library_thread(int watchdog);
@@ -425,6 +428,95 @@ static void unlooked(void) {
     printf("left pending: after a jump ran %d, in a callback ran %d\n", jumped, node_saw);
 }
 
+// An expired timer's signal is pending although the signal thread has not heard of it (a hook holds it): to `sigpending`, to an unblocking, and to a
+// `sigtimedwait` that does not wait. The first two are open_posix `timer_getoverrun/2-2`'s shape.
+static void due_timer(void) {
+    catch(SIGUSR2, 0);
+    block(SIG_BLOCK, SIGUSR2);
+    struct sigevent ev = {0};
+    ev.sigev_notify = SIGEV_SIGNAL;
+    ev.sigev_signo = SIGUSR2;
+    timer_t tid;
+    CHECK(timer_create(CLOCK_MONOTONIC, &ev, &tid) == 0);
+    struct itimerspec its = {{0, 1}, {0, 2000000}};
+    __os_timer_hold(500);
+    int before = atomic_load(&usr2s);
+    CHECK(timer_settime(tid, 0, &its, 0) == 0);
+    nap(3);
+    sigset_t set;
+    CHECK(sigpending(&set) == 0);
+    int pending = sigismember(&set, SIGUSR2);
+    block(SIG_UNBLOCK, SIGUSR2);
+    int ran = atomic_load(&usr2s) != before;
+    int overran = timer_getoverrun(tid) > 0;
+    block(SIG_BLOCK, SIGUSR2);
+    its.it_interval.tv_nsec = 0;
+    CHECK(timer_settime(tid, 0, &its, 0) == 0);
+    nap(3);
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR2);
+    struct timespec none = {0, 0};
+    int waited = sigtimedwait(&set, 0, &none) == SIGUSR2;
+    CHECK(timer_delete(tid) == 0);
+    __os_timer_hold(0);
+    block(SIG_UNBLOCK, SIGUSR2);
+    printf("a timer that is due: sigpending %d, ran %d, overran %d, sigtimedwait %d\n", pending, ran, overran, waited);
+}
+
+// A `fork` child's and a `vfork` parent's signals left pending with no look to come, `setrlimit` with one, and a `fork` from an atfork parent handler.
+static int in_fork_child, forked_again;
+
+static void child_pends(void) {
+    if (in_fork_child)
+        __os_pend_quietly(SIGUSR2);
+}
+
+static void parent_forks(void) {
+    if (forked_again++ == 0) {
+        pid_t p = fork();
+        if (p == 0)
+            _exit(0);
+        forked_again = 1 + (p > 0 && waitpid(p, 0, 0) == p);
+    }
+}
+
+static void unlooked_more(void) {
+    int before = atomic_load(&usr2s);
+    CHECK(pthread_atfork(0, 0, child_pends) == 0);
+    in_fork_child = 1;
+    pid_t p = fork();
+    if (p == 0)
+        _exit(atomic_load(&usr2s) != before ? 0 : 1);
+    in_fork_child = 0;
+    int status = -1;
+    CHECK(p > 0 && waitpid(p, &status, 0) == p);
+    int child = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+
+    before = atomic_load(&usr2s);
+    pid_t v = vfork();
+    if (v == 0) {
+        __os_pend_quietly(SIGUSR2);
+        _exit(0);
+    }
+    int parent = atomic_load(&usr2s) != before;
+    CHECK(v > 0 && waitpid(v, 0, 0) == v);
+
+    struct rlimit cpu;
+    CHECK(getrlimit(RLIMIT_CPU, &cpu) == 0);
+    before = atomic_load(&usr2s);
+    __os_pend_quietly(SIGUSR2);
+    CHECK(setrlimit(RLIMIT_CPU, &cpu) == 0);
+    int limit = atomic_load(&usr2s) != before;
+
+    CHECK(pthread_atfork(0, parent_forks, 0) == 0);
+    pid_t q = fork();
+    if (q == 0)
+        _exit(0);
+    CHECK(q > 0 && waitpid(q, 0, 0) == q);
+    printf("also: a fork child ran %d, a vfork parent ran %d, setrlimit ran %d, fork from an atfork handler %d\n", child, parent, limit,
+           forked_again == 2);
+}
+
 static void *armed_spinner(void *arg) {
     if (arg) {
         __os_test_debug_stat(447, 1);
@@ -489,6 +581,8 @@ int sigasync_test(const char *what) {
         gap();
         leaving_gap();
         unlooked();
+        due_timer();
+        unlooked_more();
     } else if (!strcmp(what, "count")) {
         count();
     } else if (!strcmp(what, "refused")) {

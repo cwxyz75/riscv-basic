@@ -72318,7 +72318,8 @@ fn two_threads_signalling_a_third_lose_nothing() -> Outcome {
 }
 
 /// SGN4: a signal sent between a thread's look for signals and its sleep (a hook widens the gap) ends the sleep: `pause`, `read`, `sigsuspend`; and one
-/// sent after the last look of a delivery, before the library is left, is delivered to a thread that then calls nothing; so is one left pending at a `longjmp` or a callback.
+/// sent after the last look of a delivery, before the library is left, is delivered to a thread that then calls nothing; so is one left pending at a `longjmp`, a callback, a
+/// `fork` child, a `vfork` parent's return or a `setrlimit`; and an expired timer's is pending before the signal thread has heard of it.
 fn a_signal_between_the_check_and_the_sleep_is_not_lost() -> Outcome {
     sigasync_case(
         b"gap",
@@ -72326,7 +72327,9 @@ fn a_signal_between_the_check_and_the_sleep_is_not_lost() -> Outcome {
          sent between the check and the sleep, wait 1: -1 EINTR 1, ran 1\n\
          sent between the check and the sleep, wait 2: -1 EINTR 1, ran 1\n\
          sent as the library was left: ran 1\n\
-         left pending: after a jump ran 1, in a callback ran 1\n",
+         left pending: after a jump ran 1, in a callback ran 1\n\
+         a timer that is due: sigpending 1, ran 1, overran 1, sigtimedwait 1\n\
+         also: a fork child ran 1, a vfork parent ran 1, setrlimit ran 1, fork from an atfork handler 1\n",
     )
 }
 
