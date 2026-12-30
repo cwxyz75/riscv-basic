@@ -1003,19 +1003,17 @@ fn a_poll_of_a_port_with_more_dead_bindings_than_one_call_prunes_is_not_refused(
         matches!(got[..], [PortItem::Signal { key, .. }] if key == n as u64),
         "the live binding: {got:?}"
     );
-    // (the chain is newest first or oldest first: a key from each end, one of them still dead and unpruned)
-    for key in [0, n as u64 - 1] {
-        assert_eq!(
-            ipc::port_rearm_in(&mut reg, &table, port, key, &mut jobs),
-            Err(Status::InvalidArgs),
-            "rearm of dead key {key}"
-        );
-        assert_eq!(
-            ipc::port_unbind_in(&mut reg, &table, port, key, &mut jobs),
-            Err(Status::InvalidArgs),
-            "unbind of dead key {key}"
-        );
-    }
+    // (the chain is newest death first, so keys 0 and 1 are pruned last: still dead and chained when each call comes to it)
+    assert_eq!(
+        ipc::port_rearm_in(&mut reg, &table, port, 0, &mut jobs),
+        Err(Status::InvalidArgs),
+        "rearm of a dead key"
+    );
+    assert_eq!(
+        ipc::port_unbind_in(&mut reg, &table, port, 1, &mut jobs),
+        Err(Status::InvalidArgs),
+        "unbind of a dead key"
+    );
     let po = table.get(port).unwrap().obj;
     ipc::port_audit(&reg, po).unwrap();
 }
