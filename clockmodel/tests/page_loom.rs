@@ -24,7 +24,9 @@ fn a_reader_never_mixes_two_generations() {
         let writer = {
             let page = page.clone();
             thread::spawn(move || {
+                // (two writes: the second goes into the copy the reader may be in)
                 page.write(params(2));
+                page.write(params(3));
             })
         };
         let mut last = 0;
@@ -39,6 +41,6 @@ fn a_reader_never_mixes_two_generations() {
             }
         }
         writer.join().unwrap();
-        assert_eq!(page.try_read(), Some(params(2)));
+        assert_eq!(page.try_read(), Some(params(3)));
     });
 }

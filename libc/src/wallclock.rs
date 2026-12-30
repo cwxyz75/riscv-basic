@@ -7,7 +7,7 @@
 //! look at their words again and turn it again.
 
 use core::ffi::{c_int, c_void};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use clockmodel::page::{Page, Params};
 use rt::sys;
@@ -20,12 +20,6 @@ const NS_PER_MS: u64 = 1_000_000;
 
 /// The page, mapped (0: none).
 static PAGE: AtomicUsize = AtomicUsize::new(0);
-/// The last reading of each generation, for a reader that finds the writer in the middle: copies of the page, the one not in use written by one
-/// thread at a time.
-static SEEN: [Page; 2] = [Page::new(), Page::new()];
-/// The one of the two that holds a whole reading.
-static SEEN_AT: AtomicUsize = AtomicUsize::new(0);
-static SEEING: AtomicBool = AtomicBool::new(false);
 /// The step event (0: none).
 static STEP: AtomicU64 = AtomicU64::new(0);
 
@@ -42,48 +36,22 @@ pub(crate) fn init(vmo: u64, step: u64) {
         sys::handle_close(vmo);
     }
     STEP.store(step, Ordering::Release);
-    params(); // (a first reading, kept)
 }
 
 pub(crate) fn step_event() -> u64 {
     STEP.load(Ordering::Acquire)
 }
 
-/// The page as it is; with no page, the unset clock. A reader that finds the writer in the middle looks a few times more (its five stores block on
-/// nothing) and then answers with the last reading, so a writer that is preempted, or died, holds nobody up: the step event that follows its write
-/// has the sleepers look again.
+/// The page as it is; with no page, the unset clock. The library keeps nothing of it: a `fork` or a jump out of a reader leaves nothing behind,
+/// and a `clockd` that is preempted, or died, in the middle of a write holds nobody up.
 pub(crate) fn params() -> Params {
     let at = PAGE.load(Ordering::Acquire);
     if at == 0 {
         return Params::default();
     }
-    // SAFETY: the page mapped by `init`, readable for the life of the process; `Page` is four atomic words at its start.
+    // SAFETY: the page mapped by `init`, readable for the life of the process; `Page` is seven atomic words at its start.
     let page = unsafe { &*(at as *const Page) };
-    for _ in 0..100 {
-        if let Some(p) = page.try_read() {
-            keep(p);
-            return p;
-        }
-        core::hint::spin_loop();
-    }
-    last().unwrap_or_default()
-}
-
-/// The last reading kept (`None` before the first).
-fn last() -> Option<Params> {
-    // (the slot in use is rewritten only after the other has taken its place, so a few looks find a whole one)
-    (0..100).find_map(|_| SEEN[SEEN_AT.load(Ordering::Acquire)].try_read())
-}
-
-fn keep(p: Params) {
-    if last().is_some_and(|s| s.generation == p.generation) || SEEING.swap(true, Ordering::Acquire)
-    {
-        return;
-    }
-    let other = 1 - SEEN_AT.load(Ordering::Relaxed);
-    SEEN[other].write(p);
-    SEEN_AT.store(other, Ordering::Release);
-    SEEING.store(false, Ordering::Release);
+    page.read()
 }
 
 /// The wall time, nanoseconds since the epoch.

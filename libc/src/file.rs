@@ -209,6 +209,39 @@ impl File {
         r
     }
 
+    /// The next byte, if all that [`File::getc`] would do is take it from the buffer.
+    #[inline]
+    fn take_buffered(&mut self) -> Option<c_int> {
+        if self.ungot >= 0 || self.wlen != 0 || self.rpos >= self.rlen {
+            return None;
+        }
+        // SAFETY: `rpos < rlen <= cap`.
+        let c = unsafe { *self.buf.add(self.rpos) };
+        self.rpos += 1;
+        Some(c_int::from(c))
+    }
+
+    /// Put `c` in the buffer, if that is all [`File::put`] would do with it: the stream is writing already, the buffer is not filled by it, and
+    /// its buffering asks for no write. False: nothing was done.
+    #[inline]
+    fn put_buffered(&mut self, c: u8) -> bool {
+        let mode = self.mode();
+        // (`wlen != 0`: there is a buffer and the stream may be written; the rest is what `put` looks at before it copies)
+        if self.wlen == 0
+            || self.wlen + 1 >= self.cap
+            || self.ungot >= 0
+            || self.rlen > self.rpos
+            || mode == 2
+            || (mode == 1 && c == b'\n')
+        {
+            return false;
+        }
+        // SAFETY: `wlen + 1 < cap`.
+        unsafe { *self.buf.add(self.wlen) = c };
+        self.wlen += 1;
+        true
+    }
+
     /// The next byte, or EOF.
     fn getc(&mut self) -> c_int {
         if self.ungot >= 0 {
@@ -537,22 +570,52 @@ pub unsafe extern "C" fn fread(p: *mut c_void, size: usize, n: usize, f: *mut Fi
     n
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn fgetc(f: *mut File) -> c_int {
+// The calls that move one byte: a byte the buffer has, or has room for, takes no lock and allocates nothing, so it is no entry (SGN2), only
+// [`crate::sig::unseen`]: a handler (which may use the same stream, flush it at `exit`, or leave by `siglongjmp`) finds it before or after the
+// byte. Anything else is an entry, and looks at the stream again.
+
+/// # Safety
+/// `f` is a live stream.
+#[inline]
+unsafe fn get_byte(f: *mut File) -> c_int {
+    // (a bad `f` faults here, in the program's call and not as a fault inside the library, which no handler is given)
+    core::ptr::read_volatile(core::ptr::addr_of!((*f).flags));
+    if let Some(c) = crate::sig::unseen(|| (*f).take_buffered()) {
+        return c;
+    }
     let _entry = crate::sig::enter();
     (*f).getc()
+}
+
+/// # Safety
+/// `f` is a live stream.
+#[inline]
+unsafe fn put_byte(c: c_int, f: *mut File) -> c_int {
+    core::ptr::read_volatile(core::ptr::addr_of!((*f).flags));
+    if crate::sig::unseen(|| (*f).put_buffered(c as u8)) {
+        return c & 0xff;
+    }
+    let _entry = crate::sig::enter();
+    if (*f).put(&[c as u8]) {
+        c & 0xff
+    } else {
+        EOF
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fgetc(f: *mut File) -> c_int {
+    get_byte(f)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn getc(f: *mut File) -> c_int {
-    let _entry = crate::sig::enter();
-    (*f).getc()
+    get_byte(f)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn getchar() -> c_int {
-    let _entry = crate::sig::enter();
-    (*std_stream(0)).getc()
+    get_byte(std_stream(0))
 }
 
 #[no_mangle]
@@ -613,24 +676,17 @@ pub unsafe extern "C" fn puts(s: *const c_char) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn fputc(c: c_int, f: *mut File) -> c_int {
-    let _entry = crate::sig::enter();
-    if (*f).put(&[c as u8]) {
-        c & 0xff
-    } else {
-        EOF
-    }
+    put_byte(c, f)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn putc(c: c_int, f: *mut File) -> c_int {
-    let _entry = crate::sig::enter();
-    fputc(c, f)
+    put_byte(c, f)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn putchar(c: c_int) -> c_int {
-    let _entry = crate::sig::enter();
-    fputc(c, std_stream(1))
+    put_byte(c, std_stream(1))
 }
 
 #[no_mangle]
@@ -719,7 +775,6 @@ pub unsafe extern "C" fn setvbuf(
 
 #[no_mangle]
 pub unsafe extern "C" fn setbuf(f: *mut File, buf: *mut c_char) {
-    let _entry = crate::sig::enter();
     setvbuf(f, buf, if buf.is_null() { 2 } else { 0 }, BUFSIZ);
 }
 
@@ -790,6 +845,5 @@ pub unsafe extern "C" fn vfprintf(f: *mut File, fmt: *const c_char, ap: *const u
 
 #[no_mangle]
 pub unsafe extern "C" fn vprintf(fmt: *const c_char, ap: *const u64) -> c_int {
-    let _entry = crate::sig::enter();
     vfprintf(std_stream(1), fmt, ap)
 }

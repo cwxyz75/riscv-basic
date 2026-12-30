@@ -307,7 +307,6 @@ pub unsafe extern "C" fn creat(path: *const c_char, mode: c_int) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn ftello(f: *mut crate::file::File) -> i64 {
-    let _entry = crate::sig::enter();
     crate::file::ftell(f) as i64
 }
 

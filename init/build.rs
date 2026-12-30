@@ -216,6 +216,7 @@ fn build_c_tests(dir: &str) -> Option<PathBuf> {
             Path::new(dir).join("../libc/tests/c/sigrt.c"),
             Path::new(dir).join("../libc/tests/c/cancel.c"),
             Path::new(dir).join("../libc/tests/c/timers.c"),
+            Path::new(dir).join("../libc/tests/c/stdiocost.c"),
         ],
         &["-Wall".to_string()],
     )
@@ -478,6 +479,13 @@ fn build_busybox(dir: &str) -> Option<PathBuf> {
         .collect();
     watch(&root.join("busybox/files.txt"));
     watch(&root.join("busybox/gen"));
+    // BusyBox must measure intervals on CLOCK_MONOTONIC, not on the wall clock, which steps (`clockd`, `clock_settime`): a regenerated
+    // configuration that lost the option is refused here.
+    let autoconf = std::fs::read_to_string(root.join("busybox/gen/autoconf.h")).ok()?;
+    assert!(
+        autoconf.contains("#define ENABLE_MONOTONIC_SYSCALL 1"),
+        "BusyBox without CONFIG_MONOTONIC_SYSCALL: see scripts/busybox_configure.sh"
+    );
     // objects of different directories can share a file name (`md5_sha1_sum`, `ls`): build_c_archive names objects by stem
     let _ = &files;
     build_c_archive(

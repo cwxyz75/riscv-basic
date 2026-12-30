@@ -836,6 +836,8 @@ int limits_test(int argc, char **argv);
 #define RUN_LIMITS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "limits") == 0)
 int tls_test(int argc, char **argv);
 #define RUN_TLS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "tls") == 0)
+int stdiocost_test(const char *what);
+#define RUN_STDIOCOST(argc, argv) ((argc) > 2 && strcmp((argv)[1], "stdiocost") == 0)
 int eintr_test(int argc, char **argv);
 int sigrt_test(const char *what, const char *path);
 #define RUN_SIGRT(argc, argv) ((argc) > 2 && strcmp((argv)[1], "sigrt") == 0)
@@ -967,6 +969,8 @@ static int rwlock_test(void) { return 0; }
 #define RUN_RWLOCK(argc, argv) 0
 static int tls_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_TLS(argc, argv) 0
+static int stdiocost_test(const char *what) { (void)what; return 0; }
+#define RUN_STDIOCOST(argc, argv) 0
 static int files_test(const char *dir) { (void)dir; return 0; }
 #define RUN_FILES(argc, argv) 0
 static int locks_test(const char *which, const char *dir) { (void)which; (void)dir; return 0; }
@@ -1093,6 +1097,7 @@ int main(int argc, char **argv) {
     if (RUN_FDTHREADS(argc, argv)) return fdthreads_test(argc, argv);
     if (RUN_LIMITS(argc, argv)) return limits_test(argc, argv);
     if (RUN_TLS(argc, argv)) return tls_test(argc, argv);
+    if (RUN_STDIOCOST(argc, argv)) return stdiocost_test(argv[2]);
     if (RUN_FAULTS(argc, argv)) return faults_test(argv[2], argc > 3 ? argv[3] : "/tmp");
     if (RUN_SIGRESTART(argc, argv)) return sigrestart_test(argv[2], argc > 3 ? argv[3] : "/tmp");
     if (RUN_EINTR(argc, argv)) return eintr_test(argc, argv);

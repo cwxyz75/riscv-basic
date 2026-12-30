@@ -72261,7 +72261,14 @@ fn a_c_programs_asynchronous_signals_are_as_the_hosts() -> Outcome {
     sigasync_case(
         b"run",
         include_str!("../../../libc/tests/c/sigasync.expected"),
-    )
+    )?;
+    // (no host oracle: a handler that uses its thread's stream is not async-signal-safe there; here it runs between two calls, never inside)
+    ensure_eq!(
+        c_stdio_exit(b"handlers")?,
+        1,
+        "a stream under handlers and an asynchronous cancellation"
+    );
+    Ok(())
 }
 
 /// SGN4 (T56): cancellation at blocking calls, deferred and asynchronous: the cleanup handlers and key destructors run, as on Linux
@@ -80550,6 +80557,28 @@ fn counted(name: &str, n: u64, mut f: impl FnMut() -> Result<(), Detail>) -> Res
     Ok(count_line(name, instret() - t0, n))
 }
 
+/// 64 KiB written into a VMO and read back: what the kernel's copies of a program's bytes cost (a program's start copies its image so).
+fn count_vmo_copy(n: u64) -> Result<u64, Detail> {
+    const BYTES: usize = 64 * 1024;
+    let h = ok(sys::vmo_create(16), "vmo_create")?.a1 as u64;
+    let mut buf = vec![7u8; BYTES];
+    let per = counted("vmo_write_read_64k", n, || {
+        ensure_eq!(
+            sys::vmo_write(h, 0, buf.as_ptr(), BYTES).status,
+            0,
+            "vmo_write"
+        );
+        ensure_eq!(
+            sys::vmo_read(h, 0, buf.as_mut_ptr(), BYTES).status,
+            0,
+            "vmo_read"
+        );
+        Ok(())
+    })?;
+    sys::handle_close(h);
+    Ok(per)
+}
+
 fn count_channel_call(n: u64) -> Result<u64, Detail> {
     let (mine, theirs) = channel()?;
     let server = new_thread(bench_call_server, theirs as usize)?;
@@ -80645,7 +80674,42 @@ fn instruction_counts_report() -> Outcome {
         Ok(())
     })?;
     count_channel_call(n)?;
+    count_c_stdio()?;
+    count_vmo_copy(n)?;
     Ok(())
+}
+
+/// What the C library's `getc_unlocked` and `putc_unlocked` cost a byte that the buffer has or has room for: `ctest stdiocost` measures itself
+/// (libc/tests/c/stdiocost.c) and exits with the figure.
+fn count_c_stdio() -> Outcome {
+    for (name, what) in [("c_stdio_getc", &b"getc"[..]), ("c_stdio_putc", b"putc")] {
+        let per = c_stdio_exit(what)?;
+        ensure!(per > 0, "ctest stdiocost failed: exit {per}");
+        count_line(name, per as u64, 1);
+    }
+    Ok(())
+}
+
+/// The exit code of `ctest stdiocost WHAT`, run with no service.
+fn c_stdio_exit(what: &[u8]) -> Result<i64, Detail> {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let j = job(root_job()?, u64::MAX, u64::MAX, u64::MAX)?;
+    let s = Startup::with(&[b"ctest", b"stdiocost", what], &[], &[], &[]).unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image
+        .spawn_in(&bytes, &[], j)
+        .map_err(|_| msg_at(line!()))?;
+    wait_ended(p, 60_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    sys::handle_close(j);
+    Ok(code)
 }
 
 // --- The cost of an operation does not grow with what the system holds (T192 part 2, OD155 (3)) --------------------------

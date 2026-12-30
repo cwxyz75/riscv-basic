@@ -27,31 +27,48 @@ fn wfi_returns_with_interrupts_masked() -> Result<(), String> {
 }
 
 static RT_ARRIVED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-/// Which harts ran a probe (a flag for each hart: a table sized for the machine, OD279).
+/// Which harts held a probe (a flag for each hart: a table sized for the machine, OD279).
 static RT_HARTS: percpu::Table<core::sync::atomic::AtomicBool> =
     percpu::Table::new(core::sync::atomic::AtomicBool::new(false), || {
         core::sync::atomic::AtomicBool::new(false)
     });
 static RT_WAIT_FAILED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-fn rt_probe(n: usize) {
-    RT_HARTS
-        .get(percpu::this().index.load(Ordering::Relaxed))
-        .store(true, Ordering::SeqCst);
+/// Count this probe in and spin until the count of all the probes' arrivals is `all`: whether it was before `deadline`.
+fn rt_meet(all: usize, deadline: u64) -> bool {
     RT_ARRIVED.fetch_add(1, Ordering::SeqCst);
-    let deadline = thread::ticks() + 2000; // (well above the watchdog's 500 ms)
-    while RT_ARRIVED.load(Ordering::SeqCst) < n {
-        if thread::ticks() > deadline {
+    while RT_ARRIVED.load(Ordering::SeqCst) < all {
+        if RT_WAIT_FAILED.load(Ordering::SeqCst) || thread::ticks() > deadline {
             RT_WAIT_FAILED.store(true, Ordering::SeqCst);
-            return;
+            return false;
         }
         core::hint::spin_loop();
     }
+    true
+}
+
+fn rt_probe(n: usize) {
+    // (the bound of a failing run, well above the watchdog's 500 ms)
+    let deadline = thread::ticks() + 2000;
+    // (interrupts on until every probe has run: a spawn may still need an answer from a hart that already has one)
+    if !rt_meet(n, deadline) {
+        return;
+    }
+    // With interrupts off and no call that blocks, a probe keeps its hart until it is done here: `n` counted in at once
+    // are `n` threads running on `n` harts at the same moment. (A hart noted on the way says nothing of that: the thread can be
+    // moved after, and its hart taken by another.)
+    crate::irq::off(|| {
+        RT_HARTS
+            .get(percpu::this().index.load(Ordering::Relaxed))
+            .store(true, Ordering::SeqCst);
+        // (each counts in a second time: `2 * n` is every probe here)
+        rt_meet(2 * n, deadline);
+    });
 }
 
 /// SCHED-SMP-SPEC task 11: as many real-time threads as there are harts, all above the thread that starts them, all free to
-/// run anywhere, take every hart at once (each waits for the others to arrive, so one hart running two of them in turn would
-/// time out): the push marks and pulls spread them, and the starting thread is preempted to make room.
+/// run anywhere, hold every hart at once (each waits, keeping its hart, for the others to do the same, so one hart with two of
+/// them would time out): the push marks and pulls spread them, and the starting thread is preempted to make room.
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn rt_threads_take_the_harts() -> Result<(), String> {
     let n = smp::started();
@@ -73,7 +90,9 @@ fn rt_threads_take_the_harts() -> Result<(), String> {
     }
     if RT_WAIT_FAILED.load(Ordering::SeqCst) {
         return Err(format!(
-            "the real-time threads did not run at once on {n} harts (harts used: {:?}; ipis {:?}; timer {:?}; online {:?})",
+            "the real-time threads did not run at once on {n} harts ({} of {} arrivals; harts held: {:?}; ipis {:?}; timer {:?}; online {:?})",
+            RT_ARRIVED.load(Ordering::SeqCst),
+            2 * n,
             rt_harts_used(),
             (0..n).map(|i| percpu::hart(i).resched_ipis.load(Ordering::SeqCst)).collect::<alloc::vec::Vec<_>>(),
             (0..n).map(|i| percpu::hart(i).timer_ticks.load(Ordering::SeqCst)).collect::<alloc::vec::Vec<_>>(),
@@ -82,12 +101,12 @@ fn rt_threads_take_the_harts() -> Result<(), String> {
     }
     let used = rt_harts_used();
     if used.len() != n {
-        return Err(format!("{n} threads ran on harts {used:?}"));
+        return Err(format!("{n} threads held harts {used:?}"));
     }
     Ok(())
 }
 
-/// The harts a probe ran on, lowest first.
+/// The harts a probe held, lowest first.
 fn rt_harts_used() -> alloc::vec::Vec<usize> {
     RT_HARTS
         .iter()

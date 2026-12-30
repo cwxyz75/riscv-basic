@@ -7,7 +7,8 @@
 //! slewing): a correction of the device's of `clockmodel::STEP_MIN` or more, and every `Set`.
 //!
 //! Handles: `ServiceDevmgr` (to claim the device), `ServiceRegistry` (a connection with PUBLISH, to publish `clock`), and, from whoever starts
-//! the programs that read them, `Clock` (the page's VMO, writable) and `ClockStep` (the event, SIGNAL).
+//! the programs that read them, `Clock` (the page's VMO, writable), `ClockStep` (the event, SIGNAL) and `Ready` (a channel:
+//! the call on it is answered after the first reading of the device).
 #![no_std]
 #![no_main]
 
@@ -74,8 +75,9 @@ struct Clockd {
 impl Clockd {
     fn resync(&mut self) {
         if self.rtc {
+            let before = mono_ns();
             let wall = read_rtc();
-            if self.model.sync(wall, mono_ns()) {
+            if self.model.sync(wall, before, mono_ns()) {
                 self.stepped();
             }
         }
@@ -203,29 +205,32 @@ pub fn app_main() -> i32 {
     ) else {
         return 3;
     };
-    // claim the clock device (none: the service still runs, with quality Unset)
-    let mut rtc = false;
-    let sent = devmgr::encode_claim_rtc(1, 0).is_ok_and(|req| {
-        sys::channel_write(devmgr_ch, req.as_ptr(), req.len(), core::ptr::null(), 0).status == 0
-    });
-    if sent {
+    // whoever waits for the clock to be set (`sessiond`, which starts the shell after) calls on `Ready`. The call is read first, so that the
+    // caller lends its priority to all of what follows (DC1), and answered once the page holds the time
+    let ready = env.handle(Role::Ready).and_then(|ch| {
         let w = sys::object_wait(
-            devmgr_ch,
-            rt::abi::signals::READABLE,
-            sys::clock_get() + 3000,
+            ch,
+            rt::abi::signals::READABLE | rt::abi::signals::PEER_CLOSED,
+            u64::MAX,
         );
-        if w.status == 0 {
-            let mut b = [0u8; 16];
-            let mut hs = [0u64; 2];
-            let r = sys::channel_read(
-                devmgr_ch,
-                b.as_mut_ptr(),
-                b.len(),
-                hs.as_mut_ptr(),
-                hs.len(),
-            );
-            if r.status == 0 && r.a2 == 1 {
-                if let Some((_, devmgr::Status::Ok)) = devmgr::decode_reply(&b[..r.a1]) {
+        let mut b = [0u8; 4];
+        let r = sys::channel_read(ch, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+        if w.status != 0 || r.status != 0 {
+            // (never to be answered: closed, so the caller's call ends)
+            sys::handle_close(ch);
+            return None;
+        }
+        Some((ch, r.a3 as u64))
+    });
+    // claim the clock device (none: the service still runs, with quality Unset). The device manager answers or dies: no deadline, or a slow one
+    // would leave the clock unset for as long as this service lives
+    let mut rtc = false;
+    if let Ok(req) = devmgr::encode_claim_rtc(1, 0) {
+        let mut b = [0u8; 16];
+        let mut hs = [0u64; 2];
+        if let Ok((n, got)) = rt::rpc::call(devmgr_ch, &req, &[], &mut b, &mut hs, u64::MAX) {
+            if got == 1 {
+                if let Some((_, devmgr::Status::Ok)) = devmgr::decode_reply(&b[..n]) {
                     let me = sys::process_self().a1 as u64;
                     rtc = sys::process_map(me, hs[0], RTC_VA, 0, 4096, PF_R).status == 0;
                 }
@@ -236,7 +241,7 @@ pub fn app_main() -> i32 {
     let page = env.handle(Role::Clock).and_then(|vmo| {
         let me = sys::process_self().a1 as u64;
         let mapped = sys::process_map(me, vmo, PAGE_VA, 0, 4096, 3).status == 0;
-        // SAFETY: the page just mapped, readable and writable for the life of the process; `Page` is four atomic words at its start.
+        // SAFETY: the page just mapped, readable and writable for the life of the process; `Page` is seven atomic words at its start.
         mapped.then(|| unsafe { &*(PAGE_VA as usize as *const Page) })
     });
     let step = env.handle(Role::ClockStep).unwrap_or(0);
@@ -261,6 +266,13 @@ pub fn app_main() -> i32 {
         step,
     };
     d.resync();
+    // the page holds the time (or there is no device to have it from). With no page to say it in (refused for room), the call ends unanswered
+    if let Some((ch, id)) = ready {
+        if d.page.is_some() {
+            sys::channel_reply(ch, id, b"r".as_ptr(), 1, core::ptr::null(), 0);
+        }
+        sys::handle_close(ch);
+    }
     // publish `clock` (a published name is served as a listener: forwarded opens arrive on `mine`)
     let mut fs = rt::fs::Fs::new(registry);
     let c = sys::channel_create();

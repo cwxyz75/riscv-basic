@@ -122,10 +122,11 @@ static void failed(void) {
         char *none[] = {"nothing", NULL};
         int ok = execv("/no/such/program", none) == -1 && errno == ENOENT;
         ok = ok && execv("/bin/nosuch", none) == -1 && errno == ENOENT;
-        /* (3 MB in strings each under the limit of one: too much here and on the host) */
+        /* (6.4 MB in strings each under the limit of one: too much here, and on Linux under any stack limit: its bound is a quarter of RLIMIT_STACK
+         * and never over 6 MB; 3 MB was within it on a CI host with a larger stack limit) */
         memset(big, 'x', sizeof big - 1);
-        static char *huge[34];
-        for (int i = 0; i < 32; i++) huge[i] = big;
+        static char *huge[66];
+        for (int i = 0; i < 64; i++) huge[i] = big;
         ok = ok && execv(self, huge) == -1 && errno == E2BIG;
         say("failed: ENOENT and E2BIG", ok);
         kill(me, SIGUSR1);
