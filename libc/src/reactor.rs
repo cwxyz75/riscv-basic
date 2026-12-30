@@ -72,8 +72,20 @@ pub fn drain() -> bool {
     })
 }
 
-/// [`drain`]'s reading, with `DRAIN` held.
+/// [`drain`]'s reading and acknowledging, with `DRAIN` held.
 fn take_in(conn: u64) -> bool {
+    let (any, taken) = read(conn);
+    // (recorded here: the server forgets them now)
+    // (one the server could not be told is told with the next)
+    let taken = taken | UNACKED.swap(0, Ordering::SeqCst);
+    if taken != 0 && !rt::pid::ack(conn, taken) {
+        UNACKED.fetch_or(taken, Ordering::SeqCst);
+    }
+    any
+}
+
+/// Read what the server has written, with `DRAIN` held: whether it wrote anything, and the signals to say are taken.
+fn read(conn: u64) -> (bool, u64) {
     let (mut any, mut taken) = (false, 0u64);
     let was_refused = ASKED.refused();
     let asked = rt::pid::take(conn, &ASKED, &mut |p| {
@@ -140,16 +152,10 @@ fn take_in(conn: u64) -> bool {
         }
         any = true;
     }
-    // (recorded here: the server forgets them now)
-    // (one the server could not be told is told with the next)
-    let taken = taken | UNACKED.swap(0, Ordering::SeqCst);
-    if taken != 0 && !rt::pid::ack(conn, taken) {
-        UNACKED.fetch_or(taken, Ordering::SeqCst);
-    }
     if any {
         changed();
     }
-    any
+    (any, taken)
 }
 
 /// Say that the batches of the signals of `mask` are taken: written, or else told with the next acknowledgement the server takes
@@ -206,12 +212,15 @@ fn ask(always: bool) {
         let was = EXPECTING.swap(0, Ordering::SeqCst);
         ASKING.fetch_or(was, Ordering::SeqCst);
         if was != 0 || always {
-            // (read first: a batch already here clears what need not be said of it, and said again it would take that one)
-            if UNACKED.load(Ordering::SeqCst) != 0 {
-                take_in(conn);
-            }
+            // (read first: a batch already here clears what need not be said of it, and said again it would take that one.
+            // Only read: an acknowledgement written now could be noted as unheard and then said twice)
+            let mine = if UNACKED.load(Ordering::SeqCst) != 0 {
+                read(conn).1
+            } else {
+                0
+            };
             // (with what the server could not be told, or it sends nothing more of those)
-            let taken = UNACKED.swap(0, Ordering::SeqCst);
+            let taken = mine | UNACKED.swap(0, Ordering::SeqCst);
             if !rt::pid::sync(conn, taken) {
                 UNACKED.fetch_or(taken, Ordering::SeqCst);
                 EXPECTING.fetch_or(was, Ordering::SeqCst);
