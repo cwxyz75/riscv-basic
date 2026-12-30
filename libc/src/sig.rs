@@ -347,7 +347,8 @@ extern "C" fn __os_setjmp_mark(env: *mut u64) -> c_int {
         env.add(DEPTH_WORD).write(
             u64::from(me.depth.load(Ordering::Relaxed))
                 | u64::from(me.calling.load(Ordering::Relaxed)) << 32
-                | u64::from(me.cancel.load(Ordering::Relaxed) & crate::cancel::POINT != 0) << 33,
+                | u64::from(me.cancel.load(Ordering::Relaxed) & crate::cancel::POINT != 0) << 33
+                | u64::from(me.nest.load(Ordering::Relaxed)) << 34,
         );
     }
     0
@@ -357,15 +358,19 @@ extern "C" fn __os_setjmp_mark(env: *mut u64) -> c_int {
 /// the depth is the frame's.
 #[no_mangle]
 extern "C" fn __os_longjmp_mark(env: *const u64) {
-    // (a jump to a frame no deeper than where a wait under a mask of its own began leaves that wait for good, whether or not the mask is
-    // saved; one inside a handler the wait ran does not)
+    // (a jump to where no more handlers run than when a wait under a mask of its own began leaves that wait for good, whether or not the
+    // mask is saved; one inside a handler the wait ran does not. Nothing is told here: what follows tells the mask then in force)
     // SAFETY: a `jmp_buf` is `JMP_BUF_WORDS` words.
-    if (unsafe { env.add(PARKED_WORD).read() } >> 32) as u32
-        <= me().masked_at.load(Ordering::Relaxed)
-        && me().masked_was.swap(0, Ordering::SeqCst) != 0
-    {
-        mask_changed();
+    let (frames, nest) = unsafe {
+        (
+            (env.add(PARKED_WORD).read() >> 32) as u32,
+            (env.add(DEPTH_WORD).read() >> 34) as u32,
+        )
+    };
+    if frames + nest <= me().masked_at.load(Ordering::Relaxed) {
+        me().masked_was.store(0, Ordering::SeqCst);
     }
+    me().nest.store(nest, Ordering::Relaxed);
     // SAFETY: a `jmp_buf` is `JMP_BUF_WORDS` words.
     if unsafe { env.add(MASK_SAVED_WORD).read() } != 0 {
         // (the entry is left before the jump: a signal the mask lets in is delivered first, as with glibc)
@@ -1097,8 +1102,10 @@ pub fn mask_for_wait(mask: u64) -> Result<WaitMask, c_int> {
     }
     let was = me.masked_was.fetch_or(old, Ordering::SeqCst);
     if was == 0 {
-        me.masked_at
-            .store(me.frames.load(Ordering::Relaxed), Ordering::Relaxed);
+        me.masked_at.store(
+            me.frames.load(Ordering::Relaxed) + me.nest.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
     }
     me.mask.store(temp, Ordering::SeqCst);
     crate::sigsend::masks_changed(old);
@@ -1262,6 +1269,7 @@ fn deliver_from(mut look: bool) -> Delivered {
                     me.calling.store(1, Ordering::SeqCst);
                 }
                 // (the handler is the program's code: depth 0, and what it calls is an entry of its own)
+                me.nest.fetch_add(1, Ordering::Relaxed);
                 callback(|| {
                     let mut call = || {
                         if flags & SA_SIGINFO != 0 {
@@ -1284,6 +1292,7 @@ fn deliver_from(mut look: bool) -> Delivered {
                         None => call(),
                     }
                 });
+                me.nest.fetch_sub(1, Ordering::Relaxed);
                 me.calling.store(calling, Ordering::SeqCst);
                 // (what the handler's own calls left is not the interrupted function's)
                 me.cancel.fetch_and(!of_call, Ordering::SeqCst);
@@ -2317,6 +2326,10 @@ fn wait_for_a_handler() -> c_int {
         // (read before the look: what it, or another thread's, brings after this ends the wait below)
         let change = crate::reactor::changes();
         crate::reactor::check();
+        // (what is due runs, whatever else could not be asked for)
+        if deliver().ran {
+            return EINTR;
+        }
         if crate::reactor::refused() {
             return 12;
         }

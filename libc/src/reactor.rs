@@ -25,7 +25,6 @@ use rt::sys;
 static DRAIN: Mutex<()> = Mutex::new(());
 /// What is kept of asking for what the server holds.
 static ASKED: rt::pid::Asked = rt::pid::Asked::new();
-/// The asks that were refused for room.
 /// What a wait on the connection wakes for.
 pub const HEARS: u32 = rt::abi::signals::READABLE | proto::pid::ASK;
 /// The signals taken that the server has not been told of (it refused the write).

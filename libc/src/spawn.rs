@@ -1788,6 +1788,10 @@ fn sleep_for_a_child(ask: Ask) -> Result<crate::sig::Wait, c_int> {
         if !matches!(g.look(ask, false), Look::Wait) {
             return Ok(crate::sig::Wait::Ready(0));
         }
+        // (an ask refused since the caller looked rouses only the listed, under this lock: asked again instead)
+        if crate::reactor::refused() {
+            return Ok(crate::sig::Wait::Ready(0));
+        }
         if g.waiters.try_reserve(1).is_err() {
             return Err(12);
         }

@@ -725,7 +725,11 @@ impl Pidd {
         let Some((end_koid, koid)) = self.free_end(ch) else {
             return fail(status::BAD_REQUEST);
         };
-        if koid == 0 || self.tickets.contains_key(&koid) || self.tokens.contains_key(&koid) {
+        if koid == 0
+            || self.tickets.contains_key(&koid)
+            || self.tokens.contains_key(&koid)
+            || self.ends.contains(&end_koid)
+        {
             return fail(status::BAD_REQUEST);
         }
         if self.tickets.reserve(1).is_err()
