@@ -209,6 +209,7 @@ fn build_c_tests(dir: &str) -> Option<PathBuf> {
             Path::new(dir).join("../libc/tests/c/sigrestart.c"),
             Path::new(dir).join("../libc/tests/c/faults.c"),
             Path::new(dir).join("../libc/tests/c/sigasync.c"),
+            Path::new(dir).join("../libc/tests/c/sigrt.c"),
             Path::new(dir).join("../libc/tests/c/cancel.c"),
             Path::new(dir).join("../libc/tests/c/timers.c"),
         ],

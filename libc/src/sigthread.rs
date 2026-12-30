@@ -607,6 +607,7 @@ fn asked() {
                 // SAFETY: the watchdog left the thread stopped for this one, so its block is alive.
                 let target = unsafe { &*(*area).target };
                 for _ in 0..stops {
+                    crate::reactor::catch_up();
                     deliver(target);
                 }
             }
@@ -830,15 +831,8 @@ fn deliver(t: &SignalState) {
         area
     };
     if let Some((sig, from)) = table.due(t) {
-        // (a timer's signal is being taken here as in `deliver_from`: its count is read, and it may raise the signal again)
-        let timer = crate::ptimer::taken_in(table.timers(), sig, from);
-        let info = sigframe::Info {
-            signo: sig,
-            errno: 0,
-            code: timer.map_or(0, |_| crate::sig::SI_TIMER.into()),
-            value: 0,
-            sigval: timer.map_or(0, |t| t.value as u64),
-        };
+        // (the instance is taken here as in `deliver_from`: a timer's count is read, and either may raise the signal again)
+        let info = info_of(sig, &crate::sig::instance(&mut table, sig, from, t));
         let mark = mark_of(&table, sig);
         let Some(mut regs) = push(area, t, &mut table, &info, &g, &f, v, mark) else {
             die(SIGSEGV);
@@ -850,6 +844,17 @@ fn deliver(t: &SignalState) {
     }
     drop(table);
     resume();
+}
+
+/// The `siginfo` of a taken instance: at offset 16 the sender's `si_pid` (`si_uid` 0), at 24 `si_value` (`SIGCHLD`'s `si_status`).
+fn info_of(sig: c_int, got: &crate::sig::Instance) -> sigframe::Info {
+    sigframe::Info {
+        signo: sig,
+        errno: 0,
+        code: got.code,
+        value: u64::from(got.pid),
+        sigval: got.value,
+    }
 }
 
 /// What a handler's run makes of the call it interrupts (`SignalState::ran`).
@@ -1365,14 +1370,7 @@ fn stopped(area: *mut Area) {
             target.poke.store(1, Ordering::SeqCst);
         }
         if let Some((sig, from)) = table.due(target) {
-            let timer = crate::ptimer::taken_in(table.timers(), sig, from);
-            let info = sigframe::Info {
-                signo: sig,
-                errno: 0,
-                code: timer.map_or(0, |_| crate::sig::SI_TIMER.into()),
-                value: 0,
-                sigval: timer.map_or(0, |t| t.value as u64),
-            };
+            let info = info_of(sig, &crate::sig::instance(&mut table, sig, from, target));
             let mark = mark_of(&table, sig);
             let Some(regs) = push(area, target, &mut table, &info, &g, &f, v, mark) else {
                 die(SIGSEGV);

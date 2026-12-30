@@ -85,6 +85,8 @@ struct Timer {
     overrun: c_int,
     /// Its signal is pending and its expirations not yet taken.
     waiting: bool,
+    /// The arrival's number of that (`sig::sent_now`): a real-time signal's instances are taken in order of arrival.
+    since: u64,
     /// Expirations of a waiting timer that a step of the clock had to take before it armed the timer again.
     carry: u64,
     /// `SIGEV_THREAD`: an expiry whose thread the notifier has not made yet.
@@ -211,6 +213,7 @@ fn make_on_port(id: u64, clock: Clock, notify: Notify, value: usize) -> Result<T
         real: None,
         overrun: 0,
         waiting: false,
+        since: 0,
         carry: 0,
         due: false,
     })
@@ -342,6 +345,9 @@ extern "C" fn notifier(_arg: usize, _tid: usize) -> ! {
 /// Mark that `id`'s signal is pending with its expirations to be taken (the table's lock is held).
 fn wait_to_be_taken(timers: &mut Timers, id: u64, sig: c_int) {
     if let Some(t) = timers.at(id) {
+        if !t.waiting {
+            t.since = crate::sig::sent_now();
+        }
         t.waiting = true;
         WAITING.fetch_or(bit(sig), Ordering::SeqCst);
     }
@@ -498,33 +504,67 @@ pub(crate) fn taken_in(timers: &mut Timers, sig: c_int, from: Option<u64>) -> Op
         if !t.waiting || signal_of(t.notify) != Some(sig) {
             continue;
         }
-        let to = match t.notify {
-            Notify::ThreadId(_, tid) => Some(tid),
-            _ => None,
-        };
-        if to != from {
+        if thread_of(t.notify) != from {
             others = true;
             continue;
         }
-        t.waiting = false;
-        let n = (sys::timer_take(t.handle).a1 as u64).saturating_add(core::mem::take(&mut t.carry));
-        // (after the taking: the next expiry raises the signal again)
-        crate::sigthread::rearm_timer(key(t.id));
-        if n != 0 {
-            t.overrun = (n - 1).min(DELAYTIMER_MAX) as c_int;
-            // (`alarm` and `setitimer` have no value to tell)
-            if t.id >= FIRST_ID {
-                taken = taken.or(Some(Taken {
-                    value: t.value,
-                    overrun: t.overrun,
-                }));
-            }
-        }
+        let this = take_expirations(t);
+        taken = taken.or(this);
     }
     if !others {
         WAITING.fetch_and(!bit(sig), Ordering::SeqCst);
     }
     taken
+}
+
+/// The oldest timer waiting for the taking of `sig` from the process's set (`from`: `None`) or a thread's: its arrival and id.
+pub(crate) fn oldest_waiting(timers: &Timers, sig: c_int, from: Option<u64>) -> Option<(u64, u64)> {
+    if !any_waiting(sig) {
+        return None;
+    }
+    timers
+        .list
+        .iter()
+        .filter(|t| t.waiting && signal_of(t.notify) == Some(sig) && thread_of(t.notify) == from)
+        .map(|t| (t.since, t.id))
+        .min()
+}
+
+/// Take the expirations of the timer `id` alone: each timer's expiry of a real-time signal is an instance of its own.
+pub(crate) fn take_one_timer(timers: &mut Timers, sig: c_int, id: u64) -> Option<Taken> {
+    let taken = timers.at(id).and_then(take_expirations);
+    if !timers
+        .list
+        .iter()
+        .any(|t| t.waiting && signal_of(t.notify) == Some(sig))
+    {
+        WAITING.fetch_and(!bit(sig), Ordering::SeqCst);
+    }
+    taken
+}
+
+fn thread_of(notify: Notify) -> Option<u64> {
+    match notify {
+        Notify::ThreadId(_, tid) => Some(tid),
+        _ => None,
+    }
+}
+
+/// The signal of `t` is taken: its expirations, and what they tell.
+fn take_expirations(t: &mut Timer) -> Option<Taken> {
+    t.waiting = false;
+    let n = (sys::timer_take(t.handle).a1 as u64).saturating_add(core::mem::take(&mut t.carry));
+    // (after the taking: the next expiry raises the signal again)
+    crate::sigthread::rearm_timer(key(t.id));
+    if n == 0 {
+        return None;
+    }
+    t.overrun = (n - 1).min(DELAYTIMER_MAX) as c_int;
+    // (`alarm` and `setitimer` have no value to tell)
+    (t.id >= FIRST_ID).then_some(Taken {
+        value: t.value,
+        overrun: t.overrun,
+    })
 }
 
 // ---- alarm, setitimer and the CPU limit ----
@@ -1195,12 +1235,11 @@ pub unsafe extern "C" fn clock_nanosleep(
         // (+1: `clock_get` floors, so the sleep is never short)
         sys::clock_get() + ms(asked) + 1
     };
-    if !matches!(
-        crate::sig::wait_any(&[], wait, false),
-        crate::sig::Wait::Interrupted
-    ) {
-        return 0;
-    }
+    let ended = match crate::sig::wait_any(&[], wait, false) {
+        crate::sig::Wait::Interrupted => 4, // EINTR
+        crate::sig::Wait::NoRoom => 12,
+        _ => return 0,
+    };
     if !abs && !rem.is_null() {
         let left = wait.saturating_sub(sys::clock_get());
         // SAFETY: the caller's `timespec`.
@@ -1209,7 +1248,7 @@ pub unsafe extern "C" fn clock_nanosleep(
             (*rem).tv_nsec = ((left % 1000) * 1_000_000) as _;
         }
     }
-    4 // EINTR
+    ended
 }
 
 /// Sleep until the process's CPU time is `until` ns: a CPU clock's timer is waited for, so it takes other threads running to end.
@@ -1227,7 +1266,8 @@ fn cpu_sleep(until: u64) -> c_int {
     sys::handle_close(h);
     match w {
         Some(crate::sig::Wait::Interrupted) => 4,
-        Some(crate::sig::Wait::NoRoom) | None => EAGAIN,
+        Some(crate::sig::Wait::NoRoom) => 12,
+        None => EAGAIN,
         _ => 0,
     }
 }

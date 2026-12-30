@@ -21,6 +21,7 @@ every case with `main` renamed, runs it, and prints the transcript the OS's `cte
     posix_tests.py --epoll-c          print the host's transcript of `libc/tests/c/epoll.c` (`ctest epoll`, a test of the suite; a Linux host's)
     posix_tests.py --pollmany-c       print the host's transcript of `libc/tests/c/pollmany.c` (`ctest pollmany`, a test of the suite; a Linux host's)
     posix_tests.py --sigasync-c       print the host's transcript of `libc/tests/c/sigasync.c` (`ctest sigasync run`, SGN4; `sigasync.expected`)
+    posix_tests.py --sigrt-c          print the host's transcript of `libc/tests/c/sigrt.c` (`ctest sigrt run`, SGN8; `sigrt.expected`)
     posix_tests.py --cancel-c         print the host's transcript of `libc/tests/c/cancel.c` (`ctest cancel`, SGN4; `cancel.expected`)
     posix_tests.py --faults-c         print the host's transcript of `libc/tests/c/faults.c` (`ctest faults run`, SGN3; `faults.expected`)
     posix_tests.py --eintr-c          print the host's transcript of `libc/tests/c/eintr.c` (`ctest eintr`, SGN2; `eintr.expected`)
@@ -353,6 +354,8 @@ def wait_self_test():
     wait_c_expected("faults")
     # SGN4: asynchronous delivery and cancellation (Linux is the oracle)
     wait_c_expected("sigasync", "run")
+    # SGN8: queued real-time signals and `sigqueue` (Linux is the oracle)
+    wait_c_expected("sigrt", "run")
     wait_c_expected("cancel")
     # SKT5: connected UDP, peek, truncation and the refusal of a closed port (Linux is the oracle)
     wait_c_expected("udp")
@@ -591,6 +594,8 @@ if __name__ == "__main__":
         print("\n".join(host_sockets_c_transcript()))
     elif "--eintr-c" in sys.argv:
         print("\n".join(host_wait_c_transcript("eintr")))
+    elif "--sigrt-c" in sys.argv:
+        print("\n".join(host_wait_c_transcript("sigrt", "run")))
     elif "--sigasync-c" in sys.argv:
         print("\n".join(host_wait_c_transcript("sigasync", "run")))
     elif "--cancel-c" in sys.argv:

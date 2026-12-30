@@ -3,3 +3,6 @@
 pthread_kill
 pthread_cancel
 sigsuspend
+sigqueue
+sigtimedwait
+sigwaitinfo

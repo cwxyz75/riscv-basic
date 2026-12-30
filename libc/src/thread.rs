@@ -1698,10 +1698,18 @@ pub unsafe extern "C" fn clock_gettime(clock: c_int, ts: *mut Timespec) -> c_int
     0
 }
 
-/// Sleep until `deadline` (ms): the milliseconds left if a signal's handler ran first, else 0.
+/// Sleep until `deadline` (ms): the milliseconds left if a signal's handler ran first (`errno` `EINTR`) or the sleep could not be
+/// made (`ENOMEM`), else 0.
 fn sleep_until(deadline: u64) -> u64 {
     match crate::sig::wait_any(&[], deadline, false) {
-        crate::sig::Wait::Interrupted => deadline.saturating_sub(rt::sys::clock_get()),
+        crate::sig::Wait::Interrupted => {
+            crate::errno::set(4); // EINTR
+            deadline.saturating_sub(rt::sys::clock_get())
+        }
+        crate::sig::Wait::NoRoom => {
+            crate::errno::set(12);
+            deadline.saturating_sub(rt::sys::clock_get()).max(1)
+        }
         _ => 0,
     }
 }
@@ -1728,7 +1736,6 @@ pub unsafe extern "C" fn nanosleep(req: *const Timespec, rem: *mut Timespec) -> 
         (*rem).tv_nsec = ((left % 1000) * 1_000_000) as c_long;
     }
     if left > 0 {
-        crate::errno::set(4); // EINTR
         return -1;
     }
     0
@@ -1746,7 +1753,6 @@ pub extern "C" fn usleep(us: u32) -> c_int {
     let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     if sleep_until(rt::sys::clock_get() + u64::from(us).div_ceil(1000) + 1) > 0 {
-        crate::errno::set(4);
         return -1;
     }
     0

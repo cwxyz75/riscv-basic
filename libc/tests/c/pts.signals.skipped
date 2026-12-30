@@ -1,1 +1,6 @@
-# Cases of `pts.signals.list` that do not run, and why (the first word of a line is the case). None.
+# Cases of `pts.signals.list` that do not run, and why (the first word of a line is the case).
+sigqueue/3-1 needs a second user to switch to (getpwent, setuid): this system has one
+sigqueue/12-1 the same
+sigqueue/9-1 calls setuid, which the library does not have (one user); its limit is optional and SIGQUEUE_MAX is -1
+sigwaitinfo/3-1 waits for a signal that is not blocked, which POSIX leaves undefined (here its handler runs and the wait is EINTR; Linux returns it from the wait)
+sigwaitinfo/6-1 wants SI_USER of `raise`, which is SI_TKILL, here as on Linux (`sigrt.expected`)
