@@ -568,7 +568,9 @@ impl<H: Host> Shell<H> {
             eof: false,
             lossy: false,
         };
+        self.host.consuming(true);
         let (res, stopped_early) = self.run_consumers_inner(src, consumers, mode);
+        self.host.consuming(false);
         self.host.close(rd);
         self.drain_all(drains);
         let waited = self.wait_all(&pids, stopped_early);

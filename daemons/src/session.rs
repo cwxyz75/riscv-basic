@@ -603,7 +603,8 @@ pub fn start_stack(
     let step_view = dup(
         b,
         clock_step,
-        Rights::WAIT.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0 | Rights::INSPECT.0,
+        // (an event has no INSPECT: asking for it is ACCESS_DENIED)
+        Rights::WAIT.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0,
         39,
     )?;
     let launcher = services.start(

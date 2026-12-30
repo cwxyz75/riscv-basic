@@ -1,14 +1,11 @@
 //! The shell (S4e, S4-SPEC section 8; step SH4): `ish`, the native shell (`SHELL-SPEC.md`), running on this machine. It reads
 //! lines from the console server's terminal socket and runs each with the `ish` evaluator over [`Os`], the host: starting a
 //! program means the launcher with only what it needs (STDIN/STDOUT/STDERR, a read-only working directory, `/dev`, a private
-//! `/tmp`, and for the programs named in `/etc/trusted` a read-only root and their volumes), and the stages of a pipeline
-//! are registered with the console server as the foreground job so Ctrl-C reaches them.
+//! `/tmp`, and for the programs named in `/etc/trusted` a read-only root and their volumes). The stages of a pipeline are one
+//! process group, and the foreground one is given the terminal (`tcsetpgrp`), so that its keys signal the whole of it (SGN10).
 //!
 //! The S4e behaviour the suite checks is kept by the evaluator's compatibility profile (`legacy`: `sh:` messages, one
 //! `[exit N]` per failed stage, `cd` printing its own errors); work/ records what it papers over.
-//!
-//! Known gap (work item T31): a Ctrl-C between a stage starting and the registration being acknowledged is handled by reading
-//! ahead after the registration, not by the specified start gate.
 #![no_std]
 #![no_main]
 
@@ -142,8 +139,13 @@ struct Os {
     /// The group the stages of the pipeline being started join (0: the next stage makes one), and whether it is the foreground one.
     stage_group: u32,
     stage_fg: bool,
-    /// Ctrl-C was typed as the foreground job was being started: its group gets SIGINT when all of it is there.
-    early_int: bool,
+    /// Ctrl-C was typed as the foreground job was being started: the programs of `fg_members` from this index on have not had it,
+    /// and get SIGINT when all of the job is there.
+    early_int: Option<usize>,
+    /// The stages of the foreground pipeline are being started.
+    starting: bool,
+    /// How deep the shell's own code is in consuming the output of the foreground job (`Host::consuming`).
+    consuming: u32,
     /// The terminal hung up: no more is read from it, and the shell ends when its foreground job has.
     hung: bool,
     /// Programs may start programs (OD118): the default; each program's channel is below.
@@ -565,14 +567,21 @@ impl Os {
         if bits != 0 {
             sys::object_signal(self.ctl, bits, 0);
         }
+        // (kept whoever looked: it is said once)
+        self.hung |= bits & ctl::owner::HANGUP != 0;
         bits
     }
 
     /// Act on the terminal's news while something runs.
     fn hear(&mut self, news: u32) {
         // (a job that has the terminal has had its SIGINT from it: the key is news for the shell only when its own code runs)
-        if news & ctl::owner::INTERRUPT != 0 && !self.foreground_runs() {
-            self.interrupt = true;
+        if news & ctl::owner::INTERRUPT != 0 {
+            if self.starting {
+                self.early_int.get_or_insert(self.fg_members.len());
+            }
+            if !self.foreground_runs() {
+                self.interrupt = true;
+            }
         }
         // (the escape key: the terminal has ended the foreground group; a program of the job's that has left the group is ended
         // here, by its handle)
@@ -580,7 +589,7 @@ impl Os {
             self.kill_foreground();
         }
         if news & ctl::owner::HANGUP != 0 {
-            (self.hung, self.interrupt) = (true, true);
+            self.interrupt = true;
         }
     }
 
@@ -631,7 +640,7 @@ impl Os {
     fn take_terminal(&mut self) {
         if self.fg_group != 0 {
             // (the shell ignores SIGTTOU, so it takes it from the background)
-            rt::pid::tcsetpgrp(self.pidd, self.pid).ok();
+            rt::pid::tcsetpgrp(self.pidd, self.pid, false).ok();
             self.fg_group = 0;
             self.fg_members.clear();
         }
@@ -645,31 +654,70 @@ impl Os {
     }
 
     /// A program of the pipeline being started, not yet made (the process server has its reservation): it joins the pipeline's
-    /// group, or leads a new one, which gets the terminal if this is the foreground pipeline.
-    fn place(&mut self, pid: u32) {
+    /// group, or leads a new one, which gets the terminal if this is the foreground pipeline. An error: it could not be given its
+    /// place, and is not to be started (no key would reach it).
+    fn place(&mut self, pid: u32) -> Result<(), i32> {
         // (a group whose members have all gone cannot be joined: this one leads another)
         if self.stage_group == 0 || rt::pid::setpgid(self.pidd, pid, self.stage_group).is_err() {
-            if rt::pid::setpgid(self.pidd, pid, pid).is_err() {
-                return;
-            }
+            rt::pid::setpgid(self.pidd, pid, pid)?;
             self.stage_group = pid;
-            if self.stage_fg && rt::pid::tcsetpgrp(self.pidd, pid).is_ok() {
-                self.fg_group = pid;
-                self.fg_members.clear();
-                // (a Ctrl-C from before the group had the terminal reached the shell alone: the job gets it when it is all there)
-                let news = self.owner_news();
-                self.early_int |= news & ctl::owner::INTERRUPT != 0;
-                self.hear(news & !ctl::owner::INTERRUPT);
+            if self.stage_fg {
+                match rt::pid::tcsetpgrp(self.pidd, pid, false) {
+                    Ok(()) => {
+                        self.fg_group = pid;
+                        self.fg_members.clear();
+                        if self.early_int.is_some() {
+                            self.early_int = Some(0);
+                        }
+                        // (a Ctrl-C from before the group had the terminal reached the shell alone: the job gets it when it
+                        // is all there)
+                        let news = self.owner_news();
+                        if news & ctl::owner::INTERRUPT != 0 {
+                            self.early_int.get_or_insert(0);
+                        }
+                        self.hear(news & !ctl::owner::INTERRUPT);
+                    }
+                    // (a shell with no terminal: its jobs have groups and no foreground)
+                    Err(proto::pid::status::NO_TERMINAL) => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
-        if self.stage_fg {
+        if self.stage_fg && self.fg_group != 0 {
+            // (a Ctrl-C heard here went to the programs before this one, and not to it)
+            let news = self.owner_news();
+            self.hear(news);
             self.fg_members.push(pid);
+        }
+        Ok(())
+    }
+
+    /// A foreground job the terminal has stopped goes on, when it cannot be left stopped: the shell's own code is reading it.
+    fn keep_going(&mut self) {
+        self.poll_ctl();
+        if self.fg_group != 0 && self.job_stopped() {
+            self.signal_job(self.fg_group, &self.fg_members, 18);
+        }
+    }
+
+    /// `sig` to a job: its group, and each of its programs, which may have left it or outlived it.
+    fn signal_job(&self, pgrp: u32, pids: &[u32], sig: u32) {
+        if pgrp != 0 {
+            rt::pid::kill(self.pidd, -(pgrp as i32), sig).ok();
+        }
+        for &p in pids {
+            if self.runs(p) {
+                rt::pid::kill(self.pidd, p as i32, sig).ok();
+            }
         }
     }
 
     /// SIGKILL to the foreground job.
     fn kill_foreground(&mut self) {
-        rt::pid::kill(self.pidd, -(self.fg_group as i32), 9).ok();
+        // (never 0: that is the caller's own group, the shell's)
+        if self.fg_group != 0 {
+            rt::pid::kill(self.pidd, -(self.fg_group as i32), 9).ok();
+        }
         for p in &self.fg_members {
             if let Some(&h) = self.procs.get(p) {
                 sys::process_kill(h, -1);
@@ -2437,8 +2485,8 @@ impl Os {
         // (the shell's own reservation: a requester's says 0, and its entry is the requester's to let go)
         let own_pid = registration.pid;
         // (before the program is made, so that a key typed from here on reaches it: what is sent to a reservation is kept)
-        if parent.is_none() && self.job_control() {
-            self.place(own_pid);
+        if parent.is_none() && self.job_control() && self.place(own_pid).is_err() {
+            refuse_room!("a process group", Status::NoMemory.code());
         }
         forward.push(registration.take_conn());
         self.txid = self.txid.wrapping_add(1);
@@ -2563,8 +2611,11 @@ impl Host for Os {
                 break;
             }
             if self.fg_members.contains(&pid.0) && self.job_stopped() {
-                self.keep_stopped_job();
-                return STOPPED_STATUS;
+                if self.consuming == 0 {
+                    self.keep_stopped_job();
+                    return STOPPED_STATUS;
+                }
+                self.keep_going();
             }
             self.idle_on_job(h);
         }
@@ -2660,8 +2711,27 @@ impl Host for Os {
                 _ => return Err(HostError::Other(String::from("not readable"))),
             },
         };
+        // the terminal: its news is heard meanwhile, and a hang-up is its end
         if s.0 == 0 {
-            return io::read(h, buf).map_err(|_| HostError::Other(String::from("read failed")));
+            loop {
+                let r = sys::socket_read(h, buf.as_mut_ptr(), buf.len());
+                match r.status() {
+                    Some(Status::Ok) => return Ok(r.a1),
+                    Some(Status::ShouldWait) => {
+                        self.poll_ctl();
+                        if self.hung {
+                            return Ok(0);
+                        }
+                        let mut on = alloc::vec![(h, signals::READABLE | signals::PEER_CLOSED)];
+                        if self.interactive {
+                            on.push((self.ctl, ctl::owner::ALL));
+                        }
+                        self.idle(&on, u64::MAX);
+                    }
+                    Some(Status::PeerClosed) => return Ok(0),
+                    _ => return Err(HostError::Other(String::from("read failed"))),
+                }
+            }
         }
         // a pipe: the shell keeps serving the programs that feed it while it waits for them
         loop {
@@ -2669,6 +2739,7 @@ impl Host for Os {
             match r.status() {
                 Some(Status::Ok) => return Ok(r.a1),
                 Some(Status::ShouldWait) => {
+                    self.keep_going();
                     if !self.serve_wait(h, signals::READABLE | signals::PEER_CLOSED) {
                         return Err(no_memory());
                     }
@@ -2723,6 +2794,7 @@ impl Host for Os {
                 }
                 return Err(no_memory());
             }
+            self.keep_going();
             self.pump(sys::clock_get() + 20);
             for i in 0..bound {
                 self.unwatch(KEY_WAIT | i as u64);
@@ -2754,6 +2826,7 @@ impl Host for Os {
             match r.status() {
                 Some(Status::Ok) => at += r.a1,
                 Some(Status::ShouldWait) => {
+                    self.keep_going();
                     if !self.serve_wait(h, signals::WRITABLE | signals::PEER_CLOSED) {
                         return Err(no_memory());
                     }
@@ -2977,6 +3050,7 @@ impl Host for Os {
             self.settle_terminal();
             self.stage_fg = foreground;
             self.stage_group = if foreground { self.fg_group } else { 0 };
+            (self.starting, self.early_int) = (foreground, None);
         }
     }
 
@@ -2986,18 +3060,34 @@ impl Host for Os {
         }
         // A Ctrl-C from before the job had the terminal reached the shell alone: the group gets it now that all of it is there.
         self.poll_ctl();
-        let typed = core::mem::take(&mut self.early_int);
-        if typed || self.interrupt {
+        self.starting = false;
+        let typed = self.early_int.take();
+        // (the hang-up came while it was being started: the terminal's SIGHUP may have found the shell's group only)
+        if self.hung {
+            self.signal_job(self.fg_group, &self.fg_members, 1);
+            self.signal_job(self.fg_group, &self.fg_members, 18);
+            self.interrupt = false;
+        } else if self.interrupt {
             // (in raw mode the console server does not echo it)
-            if self.interrupt {
-                self.say(b"^C\r\n");
-            }
+            self.say(b"^C\r\n");
             self.interrupt = false;
             if self.fg_group != 0 {
                 rt::pid::kill(self.pidd, -(self.fg_group as i32), 2).ok();
             }
+        } else if let Some(from) = typed {
+            for &p in self.fg_members.iter().skip(from) {
+                rt::pid::kill(self.pidd, p as i32, 2).ok();
+            }
         }
         true
+    }
+
+    fn consuming(&mut self, on: bool) {
+        self.consuming = if on {
+            self.consuming + 1
+        } else {
+            self.consuming.saturating_sub(1)
+        };
     }
 
     fn job_list(&mut self) -> Vec<JobLine> {
@@ -3067,29 +3157,47 @@ impl Host for Os {
         if !foreground && self.job_table[at].running {
             return Err(format!("{}: already running", self.job_table[at].id));
         }
-        let pgrp = self.job_table[at].pgrp;
-        let stages: Vec<(Pid, String)> = self.job_table[at]
-            .pids
+        let (mut pgrp, pids) = (self.job_table[at].pgrp, self.job_table[at].pids.clone());
+        let stages: Vec<(Pid, String)> = pids
             .iter()
             .map(|p| (Pid(*p), self.cmdlines.get(p).cloned().unwrap_or_default()))
             .collect();
         if foreground {
+            // the terminal is the job's again. The group it was filed under may be gone (its leader ended, and the rest had
+            // taken groups of their own): then it is one that a program of the job is in now
+            if rt::pid::tcsetpgrp(self.pidd, pgrp, false).is_err() {
+                let other = pids.iter().filter(|&&p| self.runs(p)).find_map(|&p| {
+                    let g = rt::pid::getpg(self.pidd, p).ok()?.0;
+                    rt::pid::tcsetpgrp(self.pidd, g, false).ok().map(|()| g)
+                });
+                match other {
+                    Some(g) => pgrp = g,
+                    None if pids.iter().any(|&p| self.runs(p)) => {
+                        return Err(format!(
+                            "{}: cannot be given the terminal",
+                            self.job_table[at].id
+                        ));
+                    }
+                    // (all of it has ended: it is only waited for)
+                    None => pgrp = 0,
+                }
+            }
             let e = self.job_table.remove(at);
             self.resumed_job = Some(e.id);
-            // the terminal is the job's again, in the mode it left it
-            if rt::pid::tcsetpgrp(self.pidd, pgrp).is_ok() {
-                self.fg_group = pgrp;
+            self.fg_group = pgrp;
+            if pgrp != 0 {
                 self.fg_members.clone_from(&e.pids);
             }
             self.go_cooked();
+            // (in the mode it left it)
             if let Some(m) = e.mode {
                 self.control(Control::SetMode(m), &[]);
             }
             let name = self.job_name(&e.pids);
             self.say(format!("{name}\r\n").as_bytes());
-            rt::pid::kill(self.pidd, -(pgrp as i32), 18).ok();
+            self.signal_job(pgrp, &pids, 18);
         } else {
-            rt::pid::kill(self.pidd, -(pgrp as i32), 18).ok();
+            self.signal_job(pgrp, &pids, 18);
             self.job_table[at].running = true;
             let name = self.job_name(&self.job_table[at].pids);
             let id = self.job_table[at].id;
@@ -3100,6 +3208,7 @@ impl Host for Os {
 
     fn finished(&mut self) {
         self.resumed_job = None;
+        self.starting = false;
         // a program's redirected output arrives a moment after it ends: let the files be stored before the next command
         let until = sys::clock_get() + 2000;
         while self.has_pumps() && sys::clock_get() < until {
@@ -3393,7 +3502,9 @@ pub fn app_main() -> i32 {
         fg_members: Vec::new(),
         stage_group: 0,
         stage_fg: false,
-        early_int: false,
+        early_int: None,
+        starting: false,
+        consuming: 0,
         hung: false,
         spawn_grant: true,
         chains: shell_core::chains::Chains::new(),

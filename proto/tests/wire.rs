@@ -2309,7 +2309,7 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
     assert_eq!((Role::Clock.to_u32(), Role::ClockStep.to_u32()), (67, 68));
     assert_eq!(Role::from_u32(69), Some(Role::Terminal));
     assert_eq!(Role::Terminal.to_u32(), 69);
-    for retired in [61, 62, 63, 69] {
+    for retired in [61, 62, 63, 70] {
         assert_eq!(Role::from_u32(retired), None);
     }
     assert_eq!(

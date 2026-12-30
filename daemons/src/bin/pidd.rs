@@ -1210,16 +1210,21 @@ impl Pidd {
                 let res = self.terminal(me, r.a, hs[0]);
                 done(self, res);
             }
-            op::TCSETPGRP => match self.table.tcsetpgrp(me, r.a) {
-                Ok(Tcset::Set(_)) => done(self, Ok(())),
-                Ok(Tcset::Background) => {
-                    // (before the answer: a caller that SIGTTOU stops parks as its call returns, and one that catches it finds it there)
-                    self.signal_groups();
-                    self.pump();
-                    done(self, Err(status::BACKGROUND));
+            op::TCSETPGRP => {
+                match self
+                    .table
+                    .tcsetpgrp(me, r.a, r.flags & pid::tcset::BLOCKS_TTOU != 0)
+                {
+                    Ok(Tcset::Set(_)) => done(self, Ok(())),
+                    Ok(Tcset::Background) => {
+                        // (before the answer: a caller that SIGTTOU stops parks as its call returns, and one that catches it finds it there)
+                        self.signal_groups();
+                        self.pump();
+                        done(self, Err(status::BACKGROUND));
+                    }
+                    Err(e) => done(self, Err(status_of(e))),
                 }
-                Err(e) => done(self, Err(status_of(e))),
-            },
+            }
             op::TCGETPGRP => {
                 let res = self.table.tcgetpgrp(me).map_err(status_of);
                 let st = res.err().unwrap_or(status::OK);

@@ -169,7 +169,7 @@ pub extern "C" fn tcsetpgrp(fd: c_int, pgrp: c_int) -> c_int {
     loop {
         // (the server must know what this process does with SIGTTOU as it is now)
         crate::pids::publish();
-        match rt::pid::tcsetpgrp(conn, pgrp as u32) {
+        match rt::pid::tcsetpgrp(conn, pgrp as u32, crate::sig::thread_blocks(SIGTTOU)) {
             Ok(()) => return 0,
             Err(proto::pid::status::BACKGROUND) => {
                 let caught = crate::sig::sets().0 & (1 << (SIGTTOU - 1)) != 0;

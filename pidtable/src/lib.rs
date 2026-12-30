@@ -959,6 +959,10 @@ impl<T> Table<T> {
         let Some(g) = self.groups.remove(&pgid) else {
             return;
         };
+        // (the number is free again: a terminal that still held it would reach whatever group, of whatever session, gets it next)
+        if let Some(s) = self.sessions.get_mut(&g.sid).filter(|s| s.fg == pgid) {
+            s.fg = 0;
+        }
         if g.link.prev != 0 {
             if let Some(x) = self.groups.get_mut(&g.link.prev) {
                 x.link.next = g.link.next;
@@ -1565,11 +1569,15 @@ impl<T> Table<T> {
         self.sessions.get(&sid).map(|s| (sid, s.fg))
     }
 
-    /// The caller's terminal and its foreground group (0: one the caller does not see).
+    /// The caller's terminal and its foreground group (0: one the caller does not see; [`PID_LIMIT`], a number no group has, when
+    /// the foreground group is gone).
     pub fn tcgetpgrp(&self, caller: Pid) -> Result<Pid, Error> {
         let sid = self.entry(caller).ok_or(Error::NoProcess)?.sid;
         let s = self.sessions.get(&sid).filter(|s| s.term != 0);
         let fg = s.ok_or(Error::NoTerminal)?.fg;
+        if fg == 0 {
+            return Ok(PID_LIMIT);
+        }
         let hidden = self
             .groups
             .get(&fg)
@@ -1578,10 +1586,12 @@ impl<T> Table<T> {
     }
 
     /// `caller` makes `pgrp` the foreground group of its session's terminal. From the background it gets SIGTTOU unless it ignores or
-    /// blocks that signal (POSIX).
-    pub fn tcsetpgrp(&mut self, caller: Pid, pgrp: Pid) -> Result<Tcset, Error> {
+    /// blocks that signal (POSIX). `blocks`: the calling thread blocks it, which the sets alone do not say (a caught signal is never
+    /// reported blocked, and `blocked` is what every thread blocks).
+    pub fn tcsetpgrp(&mut self, caller: Pid, pgrp: Pid, blocks: bool) -> Result<Tcset, Error> {
         let e = self.entry(caller).ok_or(Error::NoProcess)?;
-        let (sid, own, quiet) = (e.sid, e.pgid, (e.ignored | e.blocked) & bit(SIGTTOU) != 0);
+        let quiet = blocks || (e.ignored | e.blocked) & bit(SIGTTOU) != 0;
+        let (sid, own) = (e.sid, e.pgid);
         let s = self.sessions.get(&sid).filter(|s| s.term != 0);
         let (term, fg) = s.map(|s| (s.term, s.fg)).ok_or(Error::NoTerminal)?;
         if pgrp == 0 || pgrp >= PID_LIMIT {
@@ -1599,7 +1609,14 @@ impl<T> Table<T> {
             if self.orphaned(caller, own) {
                 return Err(Error::Orphaned);
             }
-            self.queue_due(own, due::TTOU);
+            // (one that is on its way is not sent again, or the group would stop anew just after it went on)
+            if self
+                .groups
+                .get(&own)
+                .is_some_and(|g| (g.due | g.doing) & due::TTOU == 0)
+            {
+                self.queue_due(own, due::TTOU);
+            }
             return Ok(Tcset::Background);
         }
         if let Some(s) = self.sessions.get_mut(&sid) {

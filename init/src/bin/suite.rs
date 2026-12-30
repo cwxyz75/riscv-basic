@@ -22915,13 +22915,13 @@ fn tcsetpgrp_refuses_a_group_of_another_session() -> Outcome {
         "the leader's group first"
     );
     ensure_eq!(
-        rt::pid::tcsetpgrp(a.conn, mine.pid),
+        rt::pid::tcsetpgrp(a.conn, mine.pid, false),
         Ok(()),
         "a group of the session"
     );
     for other in [b.pid, theirs.pid, 1, 100_000] {
         ensure_eq!(
-            rt::pid::tcsetpgrp(mine.conn, other),
+            rt::pid::tcsetpgrp(mine.conn, other, false),
             Err(status::PERMISSION),
             "a group of another session, or none"
         );
@@ -22937,7 +22937,7 @@ fn tcsetpgrp_refuses_a_group_of_another_session() -> Outcome {
         "the other's is its own"
     );
     ensure_eq!(
-        rt::pid::tcsetpgrp(behind.conn, behind.pid),
+        rt::pid::tcsetpgrp(behind.conn, behind.pid, false),
         Err(status::BACKGROUND),
         "a background group is sent SIGTTOU"
     );
@@ -24379,7 +24379,7 @@ impl Terminal {
     }
 
     fn foreground(&self, job: &[Registered]) -> Outcome {
-        rt::pid::tcsetpgrp(self.leader.conn, job[0].pid).map_err(|e| pid_err(e, line!()))?;
+        rt::pid::tcsetpgrp(self.leader.conn, job[0].pid, false).map_err(|e| pid_err(e, line!()))?;
         Ok(())
     }
 

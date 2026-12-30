@@ -314,9 +314,14 @@ pub fn terminal(ch: u64, leader: u32) -> Result<u64, i32> {
 }
 
 /// Make group `pgid` the foreground group of the caller's terminal. `BACKGROUND`: SIGTTOU was sent to the caller's group and nothing changed.
-pub fn tcsetpgrp(ch: u64, pgid: u32) -> Result<(), i32> {
+pub fn tcsetpgrp(ch: u64, pgid: u32, blocks_ttou: bool) -> Result<(), i32> {
     let req = Request {
         a: pgid,
+        flags: if blocks_ttou {
+            pid::tcset::BLOCKS_TTOU
+        } else {
+            0
+        },
         ..Request::new(op::TCSETPGRP)
     };
     plain(ch, &req, &[]).map(|_| ())

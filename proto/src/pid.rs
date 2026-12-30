@@ -31,7 +31,7 @@
 //! | `WHO` | a process | the ticket | `x[0]`: the koid of the end it arrived at | `a`: the PID that asked for it, if it was for that end, it still lives and the caller's view holds it |
 //! | `FORWARD` | a process | | `a`: a child's PID: signals to the caller are the child's from now on | |
 //! | `TERMINAL` | a root-scope process (`sessiond`) | the server's end of the terminal's channel ([`ttysig`]) | `a`: the PID of a session leader: its session gets the terminal (`TIOCSCTTY`), its group the foreground | |
-//! | `TCSETPGRP` | a process | | `a`: a group of the caller's session: it is the terminal's foreground group | |
+//! | `TCSETPGRP` | a process | | `a`: a group of the caller's session: it is the terminal's foreground group; flags [`tcset`] | |
 //! | `TCGETPGRP` | a process | | | `a`: the foreground group (0: not in view) |
 //!
 //! **What the server writes to a process's connection** unasked (the replies to its calls are never in the queue, so whatever is there to
@@ -168,6 +168,12 @@ pub mod status {
     pub const BACKGROUND: i32 = 10;
     /// `TCSETPGRP` from an orphaned background group, which no signal could ever set going again (EIO).
     pub const ORPHANED: i32 = 11;
+}
+
+/// Flags of [`op::TCSETPGRP`].
+pub mod tcset {
+    /// The calling thread blocks SIGTTOU: from the background the call is let through and no signal is sent.
+    pub const BLOCKS_TTOU: u16 = 1;
 }
 
 pub mod disposition {

@@ -688,6 +688,46 @@ def sec_basics(s):
     step(b"\x03", [b"^C"] + [b"[exit -2002]"] * 3, "Ctrl-C ends the three stages and not the shell")
     s.wait_for_prompt = True
     expect_re(s, b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R ps")], "the grandchild is ended too")
+    # a job whose own output the shell is reading cannot be left stopped (nothing would read it on): Ctrl-Z does not wedge the shell,
+    # neither for a captured command nor for a command run for each line of one
+    step(b"print (busybox sleep 100)\n", [b"$ print (busybox sleep 100)"], "a captured command")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    step(b"\x1a", [b"^Z"], "Ctrl-Z does not stop it for good")
+    time.sleep(0.5)
+    step(b"\x03", [b"^C", b"[exit -2002]"], "and Ctrl-C ends it")
+    s.wait_for_prompt = True
+    step(b"spin | each @ l do busybox sleep 2 end\n", [b"$ spin | each @ l do busybox sleep 2 end"], "a command for each line")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    step(b"\x1a", [], "Ctrl-Z while the inner command runs")
+    time.sleep(0.5)
+    step(b"\x03", [], "Ctrl-C ends the pipeline")
+    for _ in range(4):
+        line = s.next_line("the end of the pipeline")
+        if line not in (b"^Z", b"^C"):
+            break
+    if line != b"[exit -2002]":
+        fail(s, f"each under Ctrl-Z: expected [exit -2002], got {line!r}")
+    s.wait_for_prompt = True
+    step(b"echo not wedged\n", [b"$ echo not wedged", b"not wedged"], "the shell reads on")
+    # the group a job was filed under is gone (its first stage ended) and the other stage has made one of its own: `fg` still finds it
+    step(b"busybox echo x | ctest signals own-group\n", [b"$ busybox echo x | ctest signals own-group", b"own"], "a program that takes the terminal for a group of its own")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    expect_stopped = re.compile(rb"\[\d+\]\+  Stopped  ctest signals own-group")
+    s.p.stdin.write(b"\x1a")
+    s.p.stdin.flush()
+    for want in (b"^Z", expect_stopped):
+        line = s.next_line("Ctrl-Z stops it")
+        if not (line == want if isinstance(want, bytes) else want.fullmatch(line)):
+            fail(s, f"own-group: expected {want!r}, got {line!r}")
+    s.wait_for_prompt = True
+    step(b"fg\n", [b"$ fg", b"ctest signals own-group"], "fg gives it the terminal")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    step(b"\x03", [b"^C", b"[exit -2002]"], "and Ctrl-C reaches it")
+    s.wait_for_prompt = True
     step(b"ctest signals foreground\n", [b"$ ctest signals foreground", b"foreground 1 1", b"own group 0", b"no such group 1"], "tcgetpgrp and tcsetpgrp of a C program")
     # SGN10 (OD436): the escape key ends a program that turned ISIG off and blocked every signal; at the prompt it does nothing
     step(b"ctest signals deaf\n", [b"$ ctest signals deaf", b"deaf"], "a program in raw mode that blocks every signal")
