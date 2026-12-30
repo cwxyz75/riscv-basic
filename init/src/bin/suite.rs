@@ -6640,6 +6640,9 @@ extern "C" fn wn3_refused_waiter(case: usize) -> ! {
             sweep_stat(446, 0);
         } else {
             sweep_stat(208, 1);
+            // (and no section for a context on the hart: a spare with room enough would let a wait that takes one pass with nothing allocated; a wait
+            // on its thread's own section asks for none)
+            sweep_stat(447, 1);
         }
     }
     let (status, a) = wn3_wait(case, deadline);
