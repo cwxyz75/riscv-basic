@@ -40,6 +40,7 @@ mod pids;
 mod poll;
 mod posix2;
 mod psync;
+mod ptimer;
 mod random;
 mod reactor;
 mod search;
@@ -61,6 +62,7 @@ mod time;
 mod unix;
 mod unixrec;
 mod unixrights;
+mod wallclock;
 mod wchar;
 
 pub use start::run_main;

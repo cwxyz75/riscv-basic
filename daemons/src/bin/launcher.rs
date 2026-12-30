@@ -97,6 +97,7 @@ struct Launcher {
     jobs: u64,
     /// The connection to `pidd` programs are bound on (0: none, and a request with a token is refused).
     pidd: u64,
+    clock: ClockViews,
 }
 
 impl Service for Launcher {
@@ -199,6 +200,15 @@ struct Start {
     bound: Option<Bound>,
     /// The PID the program was bound with (0: none).
     pid: u32,
+    /// SGN5: the launcher's views of the clock page and the step event, of which each program is given duplicates.
+    clock: ClockViews,
+}
+
+/// SGN5: the read-only view of the clock page and the step event (WAIT) the launcher was given (0: none).
+#[derive(Clone, Copy, Default)]
+struct ClockViews {
+    page: u64,
+    step: u64,
 }
 
 /// The bind token of a request (0 once the load has it) and what `/proc` is to show of the program.
@@ -247,6 +257,7 @@ impl Start {
     fn begin(
         jobs: u64,
         pidd: u64,
+        clock: ClockViews,
         rq: Req,
         txid: u32,
         msg: &[u8],
@@ -286,6 +297,7 @@ impl Start {
                 proc_ns: 0,
             }),
             pid: 0,
+            clock,
         };
         // (from here every handle is the start's: a refusal drops it)
         let req = launch::decode_spawn(msg).map_err(|_| status::BAD_REQUEST)?;
@@ -414,13 +426,42 @@ impl Start {
             });
             rt::pid::Gate::new(b.pidd, core::mem::take(&mut b.token), strings, b.proc_ns)
         });
-        match Load::start(self.image, &self.startup, &fwd, self.job, gate) {
+        // (every program holds the clock page and its step event, from here: SGN5. A handle that cannot be duplicated leaves the program without,
+        // and its wall clock is then the monotonic one)
+        let (fwd, startup) = self.with_clock(fwd)?;
+        match Load::start(self.image, &startup, &fwd, self.job, gate) {
             Ok(l) => {
                 self.stage = Stage::Image(l);
                 Ok(())
             }
             Err(e) => Err(status_of(e)),
         }
+    }
+
+    /// The startup message and handles with the clock's two roles added (a client that named one of them itself keeps its own).
+    fn with_clock(&mut self, fwd: FVec<u64>) -> Result<(FVec<u64>, FVec<u8>), i32> {
+        let mut fwd = fwd;
+        let mut startup = core::mem::take(&mut self.startup);
+        for (role, own) in [
+            (Role::Clock, self.clock.page),
+            (Role::ClockStep, self.clock.step),
+        ] {
+            if own == 0 {
+                continue;
+            }
+            let made = proto::startup::with_role_handle(&startup, &fwd, role, || {
+                let d = sys::handle_duplicate(own, rt::abi::rights::Rights::SAME.0);
+                (d.status == 0).then_some(d.a1 as u64)
+            });
+            match made {
+                Ok((bytes, hs)) => (startup, fwd) = (bytes, hs),
+                Err(_) => {
+                    close_all(&fwd);
+                    return Err(abi::status::Status::NoMemory.code());
+                }
+            }
+        }
+        Ok((fwd, startup))
     }
 
     /// What the first step says: see [`Start::drive`].
@@ -524,7 +565,8 @@ impl Launcher {
             close_all(hs);
             return self.reply(rq, txid, abi::status::Status::NoMemory.code());
         }
-        let (start, next) = match Start::begin(self.jobs, self.pidd, rq, txid, msg, hs) {
+        let (start, next) = match Start::begin(self.jobs, self.pidd, self.clock, rq, txid, msg, hs)
+        {
             Ok(x) => x,
             Err(st) => return self.reply(rq, txid, st),
         };
@@ -689,6 +731,10 @@ pub fn app_main() -> i32 {
         next: 1,
         jobs,
         pidd: env.handle(Role::ServicePid).unwrap_or(0),
+        clock: ClockViews {
+            page: env.handle(Role::Clock).unwrap_or(0),
+            step: env.handle(Role::ClockStep).unwrap_or(0),
+        },
     };
     if launcher.core.add_conn(ch, svc::ROOT, ()).is_none() {
         return 9;

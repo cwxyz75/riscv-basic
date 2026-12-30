@@ -4,12 +4,19 @@ use crate::{new_buf, rd_u16, rd_u32, rd_u64, Enc};
 use falloc::{FVec, NoMemory};
 
 pub const OP_NOW: u16 = 1;
+/// `clock_settime` (SGN5): `txid u32 | op u16 | 0 u16 | nanoseconds u64`. The connection must have been opened with the WRITE right.
+pub const OP_SET: u16 = 2;
 pub const REQUEST_LEN: usize = 8;
+pub const SET_LEN: usize = 16;
+/// The bit of the clock step event that is set at each step (one of `abi::signals::USER_MASK`; nobody clears it: a waiter binds EDGE).
+pub const STEP_SIGNAL: u32 = 1 << 24;
 pub const REPLY_LEN: usize = 24;
 
 pub mod status {
     pub const OK: i32 = 0;
     pub const BAD_REQUEST: i32 = 1;
+    /// The connection was not opened with the right to set the clock.
+    pub const DENIED: i32 = 2;
 }
 
 /// How far to trust the time (mirrors `clockmodel::Quality`).
@@ -33,13 +40,35 @@ pub fn encode_now_into(out: &mut FVec<u8>, txid: u32) -> Result<(), NoMemory> {
     e.done()
 }
 
-/// `Ok(txid)` for a well-formed `Now`; `Err(Some(txid))` for a malformed request that had one.
-pub fn decode_request(b: &[u8]) -> Result<u32, Option<u32>> {
+/// What a request asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Request {
+    Now,
+    Set(u64),
+}
+
+pub fn set_bytes(txid: u32, nanos: u64) -> [u8; SET_LEN] {
+    let mut b = [0u8; SET_LEN];
+    b[0..4].copy_from_slice(&txid.to_le_bytes());
+    b[4..6].copy_from_slice(&OP_SET.to_le_bytes());
+    b[8..16].copy_from_slice(&nanos.to_le_bytes());
+    b
+}
+
+/// `Ok((txid, request))` for a well-formed one; `Err(Some(txid))` for a malformed request that had one.
+pub fn decode_request(b: &[u8]) -> Result<(u32, Request), Option<u32>> {
     let txid = rd_u32(b, 0);
-    if b.len() != REQUEST_LEN || rd_u16(b, 4) != Some(OP_NOW) || rd_u16(b, 6) != Some(0) {
+    let Some(t) = txid else {
+        return Err(None);
+    };
+    if rd_u16(b, 6) != Some(0) {
         return Err(txid);
     }
-    txid.ok_or(None)
+    match (rd_u16(b, 4), b.len()) {
+        (Some(OP_NOW), REQUEST_LEN) => Ok((t, Request::Now)),
+        (Some(OP_SET), SET_LEN) => rd_u64(b, 8).map(|n| (t, Request::Set(n))).ok_or(txid),
+        _ => Err(txid),
+    }
 }
 
 pub fn encode_reply(txid: u32, status: i32, nanos: u64, quality: u8) -> Result<FVec<u8>, NoMemory> {
@@ -83,7 +112,12 @@ mod tests {
     #[test]
     fn requests_and_replies_round_trip() {
         assert_eq!(encode_now(7).unwrap().to_vec(), [7, 0, 0, 0, 1, 0, 0, 0]);
-        assert_eq!(decode_request(&encode_now(7).unwrap()), Ok(7));
+        assert_eq!(
+            decode_request(&encode_now(7).unwrap()),
+            Ok((7, Request::Now))
+        );
+        assert_eq!(decode_request(&set_bytes(8, 99)), Ok((8, Request::Set(99))));
+        assert_eq!(decode_request(&set_bytes(8, 99)[..15]), Err(Some(8)));
         assert_eq!(decode_request(&[5, 0, 0, 0, 9, 0, 0, 0]), Err(Some(5)));
         assert_eq!(decode_request(&[5, 0, 0, 0, 1, 0, 1, 0]), Err(Some(5)));
         assert_eq!(decode_request(&[1, 2]), Err(None));

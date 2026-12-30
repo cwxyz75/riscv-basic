@@ -2,6 +2,13 @@
 name = "clockmodel"
 version = "0.1.0"
 edition = "2021"
-description = "OS track: the pure wall-clock model of clockd (FS-SPEC section 7): an RTC reading plus the monotonic clock gives UTC nanoseconds that never go backwards for a client, slewing a backward correction away. No I/O."
+description = "OS track: the pure wall-clock model of clockd and the clock page every program reads (FS-SPEC section 7; SGN5): {generation, offset, frequency correction} under a sequence count, and the conversions over it. No I/O."
 
 [dependencies]
+
+[target.'cfg(loom)'.dependencies]
+# (the clock page's sequence count, `tests/page_loom.rs`)
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

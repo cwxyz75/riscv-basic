@@ -18,6 +18,10 @@ int chdir(const char *path);
 int access(const char *path, int mode);
 /* (mprotect is here: POSIX programs ask before they use it) */
 #define _POSIX_MEMORY_PROTECTION 200809L
+#define _POSIX_TIMERS 200809L
+#define _POSIX_MONOTONIC_CLOCK 200809L
+#define _POSIX_CPUTIME 200809L
+#define _POSIX_THREAD_CPUTIME 200809L
 
 #define F_OK 0
 #define X_OK 1
@@ -109,6 +113,11 @@ long fpathconf(int fd, int name);
 #define _SC_ATEXIT_MAX 87
 #define _SC_SEM_NSEMS_MAX 32 /* -1: no limit */
 #define _SC_SEM_VALUE_MAX 33
+#define _SC_TIMERS 11
+#define _SC_DELAYTIMER_MAX 26
+#define _SC_MONOTONIC_CLOCK 149
+#define _SC_CPUTIME 138
+#define _SC_THREAD_CPUTIME 139
 int tcsetpgrp(int fd, pid_t pgrp);
 pid_t tcgetpgrp(int fd);
 int setpgid(pid_t pid, pid_t pgid);
