@@ -215,7 +215,12 @@ pub fn app_main() -> i32 {
         );
         let mut b = [0u8; 4];
         let r = sys::channel_read(ch, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
-        (w.status == 0 && r.status == 0).then_some((ch, r.a3 as u64))
+        if w.status != 0 || r.status != 0 {
+            // (never to be answered: closed, so the caller's call ends)
+            sys::handle_close(ch);
+            return None;
+        }
+        Some((ch, r.a3 as u64))
     });
     // claim the clock device (none: the service still runs, with quality Unset). The device manager answers or dies: no deadline, or a slow one
     // would leave the clock unset for as long as this service lives

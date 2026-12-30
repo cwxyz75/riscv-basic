@@ -877,9 +877,8 @@ pub fn start_stack(
         // (a call: the device manager answers or dies, so there is no deadline, which would cost the session its clock on a slow machine)
         let mut rb = [0u8; 16];
         let answer = rt::rpc::call(dm_mine, &req, &[cd_theirs], &mut rb, &mut [], u64::MAX);
-        if !answer.is_err_and(|e| e.not_sent()) {
-            b.give(cd_theirs);
-        }
+        // (sent or not: PEER_CLOSED does not say which, and a handle value is never used again, so closing a gone one does nothing)
+        b.close(cd_theirs);
         let n = match answer {
             Ok((n, _)) => n,
             Err(e) => return Err(refused(e.status(), 30)),
