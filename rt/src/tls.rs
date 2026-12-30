@@ -107,6 +107,9 @@ pub struct SignalState {
     pub listed: AtomicU64,
     /// The thread's cleanup handlers, the newest first (`pthread_cleanup_push`; the records lie on the thread's stack).
     pub cleanup: AtomicUsize,
+    /// Counts the wakes for a child this thread has had (it sleeps on it), and how many waits for one it is inside.
+    pub child_word: AtomicU32,
+    pub child_waits: AtomicU32,
     /// The signals the C library counts this thread as not blocking, in its count of who could take each (SGN7).
     pub counted: AtomicU64,
     /// The ids of the calls the thread keeps parked (at most four), and how many.
@@ -145,6 +148,8 @@ impl SignalState {
             listed: AtomicU64::new(0),
             cleanup: AtomicUsize::new(0),
             counted: AtomicU64::new(0),
+            child_word: AtomicU32::new(0),
+            child_waits: AtomicU32::new(0),
         }
     }
 }

@@ -314,30 +314,41 @@ pub fn pidfd(ch: u64, pid_of: u32) -> Result<u64, i32> {
     }
 }
 
-/// A one-use ticket that says who asked for it: what [`who`] takes.
-pub fn ticket(ch: u64) -> Result<u64, i32> {
-    connection(ch, &Request::new(op::TICKET))
+/// A one-use ticket that says who asked for it, to whoever receives it at the end whose koid is `at`: what [`who`] takes.
+pub fn ticket(ch: u64, at: u64) -> Result<u64, i32> {
+    let req = Request {
+        x: [at, 0, 0],
+        ..Request::new(op::TICKET)
+    };
+    connection(ch, &req)
 }
 
-/// The PID that asked for `ticket` (consumed).
-pub fn who(ch: u64, ticket: u64) -> Result<u32, i32> {
-    plain(ch, &Request::new(op::WHO), &[ticket]).map(|r| r.a)
+/// The PID that asked for `ticket` (consumed), which arrived at the end whose koid is `at`.
+pub fn who(ch: u64, ticket: u64, at: u64) -> Result<u32, i32> {
+    let req = Request {
+        x: [at, 0, 0],
+        ..Request::new(op::WHO)
+    };
+    plain(ch, &req, &[ticket]).map(|r| r.a)
 }
 
-fn oneway(ch: u64, req: &Request) {
+/// Written and not answered; a write that is refused is made as a call, which is answered. False: neither was taken, and the caller
+/// keeps what it had to say.
+fn oneway(ch: u64, req: &Request) -> bool {
     let b = req.to_bytes();
-    sys::channel_write(ch, b.as_ptr(), b.len(), core::ptr::null(), 0);
+    sys::channel_write(ch, b.as_ptr(), b.len(), core::ptr::null(), 0).status == 0
+        || plain(ch, req, &[]).is_ok()
 }
 
 /// The signals of `mask` are taken (recorded as pending here): written and not answered.
-pub fn ack(ch: u64, mask: u64) {
+pub fn ack(ch: u64, mask: u64) -> bool {
     oneway(
         ch,
         &Request {
             x: [mask, 0, 0],
             ..Request::new(op::ACK)
         },
-    );
+    )
 }
 
 /// What the server wrote unasked (`proto::pid::push`).
@@ -408,14 +419,14 @@ pub fn pushed(ch: u64) -> Option<Push> {
 }
 
 /// The child `pid` has been waited for: written and not answered.
-pub fn reap(ch: u64, pid: u32) {
+pub fn reap(ch: u64, pid: u32) -> bool {
     oneway(
         ch,
         &Request {
             a: pid,
             ..Request::new(op::REAP)
         },
-    );
+    )
 }
 
 fn connection(ch: u64, req: &Request) -> Result<u64, i32> {

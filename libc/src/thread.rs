@@ -132,6 +132,7 @@ unsafe fn exit_thread(t: *mut Tcb, ret: *mut c_void) -> ! {
     destroy_specifics(t);
     // (never left: the thread ends)
     let _entry = crate::sig::enter();
+    crate::spawn::abandon_waits();
     crate::sigsend::unregister(&(*t).signal, crate::thread::my_tid());
     crate::sigthread::thread_ends();
     crate::poll::retire_thread();

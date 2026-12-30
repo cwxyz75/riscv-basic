@@ -22888,6 +22888,65 @@ fn a_thousand_signals_to_a_stopped_program_are_not_lost_as_a_set() -> Outcome {
     }
     ensure_eq!(got & sent, sent, "every signal sent is told of");
     rt::pid::ack(p.conn, got);
+
+    // A connection that is full (the least capacity, filled by signals acknowledged and never read): what does not fit is written when
+    // there is room, and what is unblocked before it was written is acted on.
+    let q = pids.child(shell.conn, 0, None)?;
+    ensure_eq!(
+        sys::channel_set_capacity(q.conn, 74_344).status,
+        0,
+        "the least capacity"
+    );
+    let (usr1, usr2, term) = (1u64 << 9, 1u64 << 11, 1u64 << 14);
+    rt::pid::sets(q.conn, usr1 | usr2, 0, term).map_err(|e| pid_err(e, line!()))?;
+    let fill = || -> Result<(), Detail> {
+        for _ in 0..2000 {
+            pid_signal(shell.conn, q.pid, 10).map_err(|e| pid_err(e, line!()))?;
+            rt::pid::ack(q.conn, usr1);
+        }
+        Ok(())
+    };
+    fill()?;
+    pid_signal(shell.conn, q.pid, 12).map_err(|e| pid_err(e, line!()))?;
+    let (mut n, mut late) = (0u32, false);
+    let until = sys::clock_get() + 5000;
+    for _ in 0..10_000 {
+        match rt::pid::pushed(q.conn) {
+            Some(rt::pid::Push::Signal(s)) => {
+                n += 1;
+                late |= s == 12;
+            }
+            Some(_) => {}
+            None if late || sys::clock_get() >= until => break,
+            None => {
+                sys::object_wait(q.conn, signals::READABLE, until);
+            }
+        }
+    }
+    ensure!(late, "what a full connection refused was never written");
+    ensure!(n < 2000, "the connection never filled: {n} messages");
+    // (full again: the blocked signal cannot be written, so the unblocking finds it still the server's)
+    rt::pid::ack(q.conn, usr2);
+    fill()?;
+    pid_signal(shell.conn, q.pid, 15).map_err(|e| pid_err(e, line!()))?;
+    rt::pid::sets(q.conn, usr1 | usr2, 0, 0).map_err(|e| pid_err(e, line!()))?;
+    ensure!(
+        pid_ended_with(&q, -2015)?,
+        "a signal kept while blocked is acted on once it is not"
+    );
+
+    // Stops and goings on close together leave the server knowing what the process is: it can still be ended.
+    let r = pids.child(shell.conn, 0, None)?;
+    for _ in 0..50 {
+        pid_signal(shell.conn, r.pid, 19).map_err(|e| pid_err(e, line!()))?;
+        pid_signal(shell.conn, r.pid, 18).map_err(|e| pid_err(e, line!()))?;
+    }
+    nap(20)?;
+    pid_signal(shell.conn, r.pid, 15).map_err(|e| pid_err(e, line!()))?;
+    ensure!(
+        pid_ended_with(&r, -2015)?,
+        "the server took a running process for stopped"
+    );
     Ok(())
 }
 
@@ -22989,6 +23048,28 @@ fn a_program_out_of_scope_cannot_be_signalled() -> Outcome {
     ensure!(
         pid_ended_with(&inner, -1)?,
         "a nested scope's program is ended"
+    );
+    // A group made outside the scope is neither joined nor named.
+    rt::pid::setpgid(a.conn, 0, 0).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(
+        rt::pid::setpgid(b.conn, 0, a.pid),
+        Err(proto::pid::status::PERMISSION),
+        "joined"
+    );
+    // A ticket names its maker to who receives it at the end it was made for, and to nobody else.
+    let at = sys::koids(b.conn).a1 as u64;
+    for (end, want) in [(at, Ok(a.pid)), (at + 1, Err(NO_PROCESS))] {
+        let t = rt::pid::ticket(a.conn, at).map_err(|e| pid_err(e, line!()))?;
+        ensure_eq!(rt::pid::who(pids.conn, t, end), want, "who a ticket names");
+    }
+    // A process that handed its signals on is still ended by what none can catch.
+    let parent = pids.child(a.conn, 0, None)?;
+    let decoy = pids.child(parent.conn, 0, None)?;
+    rt::pid::forward(parent.conn, decoy.pid).map_err(|e| pid_err(e, line!()))?;
+    pid_signal(a.conn, parent.pid, 9).map_err(|e| pid_err(e, line!()))?;
+    ensure!(
+        pid_ended_with(&parent, -1)? && pid_ended_with(&decoy, -1)?,
+        "made immune by handing its signals on"
     );
     Ok(())
 }

@@ -68,21 +68,37 @@ pub fn set_pgrp(g: u32) {
     PGRP.store(g, Ordering::Relaxed);
 }
 
-/// Tell the server what this process catches, ignores and blocks, if it has changed. (A server that cannot take it now is told at the next
-/// change or `fork`.)
-pub fn publish() {
+/// `fork` holds what was told over the copy of the memory: the signal thread takes it. Order: before `reactor`'s `DRAIN` and `sig`'s `TABLE`.
+pub(crate) fn fork_lock() -> impl Sized {
+    TOLD.lock()
+}
+
+/// In a `fork` child: let go of it.
+pub(crate) fn fork_child_unlock() {
+    // SAFETY: the calling thread is the copy of the one that holds it (its guard is the parent's and is never dropped here).
+    unsafe { TOLD.force_unlock() };
+}
+
+/// Tell the server what this process catches, ignores and blocks, if it has changed. False: it could not be told (it is at the next
+/// change or `fork`).
+pub fn publish() -> bool {
     let c = conn();
     // (a `vfork` child's changes are undone when it goes: they are the program's it starts, not this process's)
     if c == 0 || crate::spawn::in_vfork_child() {
-        return;
+        return true;
     }
     crate::sig::quietly(|| {
         let mut told = TOLD.lock();
         let now = crate::sig::sets();
-        if *told != now && rt::pid::sets(c, now.0, now.1, now.2).is_ok() {
+        if *told == now {
+            return true;
+        }
+        let ok = rt::pid::sets(c, now.0, now.1, now.2).is_ok();
+        if ok {
             *told = now;
         }
-    });
+        ok
+    })
 }
 
 /// [`publish`] by the signal thread: not if another thread is telling (false), which it would wait for.

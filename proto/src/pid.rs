@@ -27,8 +27,8 @@
 //! | `GETPG` | a process | | `a`: PID (0: the caller) | `x`: group, session |
 //! | `ACK` | a process | | `x[0]`: the signals taken | none |
 //! | `PIDFD` | a process | | `a`: PID | handle: the process (INSPECT, WAIT) |
-//! | `TICKET` | a process | the server's end of a ticket | | |
-//! | `WHO` | a process | the ticket | | `a`: the PID that asked for it, if the caller's view holds it |
+//! | `TICKET` | a process | the server's end of a ticket | `x[0]`: the koid of the end the ticket is to arrive at | |
+//! | `WHO` | a process | the ticket | `x[0]`: the koid of the end it arrived at | `a`: the PID that asked for it, if it was for that end, it still lives and the caller's view holds it |
 //! | `FORWARD` | a process | | `a`: a child's PID: signals to the caller are the child's from now on | |
 //!
 //! **What the server writes to a process's connection** unasked (the replies to its calls are never in the queue, so whatever is there to

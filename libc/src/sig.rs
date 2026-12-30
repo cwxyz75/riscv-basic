@@ -358,6 +358,8 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
         // SAFETY: as above.
         restore_blocked(unsafe { env.add(MASK_WORD).read() });
     }
+    // (a jump out of a handler may leave a wait for a child behind)
+    crate::spawn::abandon_waits();
     let me = me();
     // SAFETY: as in [`__os_setjmp_mark`].
     let (word, inside) = unsafe { (env.add(PARKED_WORD).read(), env.add(DEPTH_WORD).read()) };
@@ -2026,8 +2028,15 @@ pub unsafe extern "C" fn sigaction(
         t.flags[sig as usize] = flags;
     }
     drop(t);
-    if !act.is_null() {
-        crate::pids::publish();
+    // (the server acts on what it was told: a handler it cannot be told of is not installed, or a signal would end the process for it)
+    if !act.is_null() && !crate::pids::publish() {
+        let mut t = TABLE.lock();
+        t.handler[sig as usize] = was.handler;
+        t.mask[sig as usize] = was.mask;
+        t.flags[sig as usize] = was.flags;
+        drop(t);
+        errno::set(12);
+        return -1;
     }
     if !old.is_null() {
         *old = was;
@@ -2054,8 +2063,20 @@ pub extern "C" fn signal(sig: c_int, h: Handler) -> Handler {
     t.handler[sig as usize] = h;
     t.mask[sig as usize] = 0;
     t.flags[sig as usize] = SA_RESTART;
+    let (mask, flags) = (t.mask[sig as usize], t.flags[sig as usize]);
     drop(t);
-    crate::pids::publish();
+    if !crate::pids::publish() {
+        let mut t = TABLE.lock();
+        if t.handler[sig as usize] == h
+            && t.mask[sig as usize] == mask
+            && t.flags[sig as usize] == flags
+        {
+            t.handler[sig as usize] = old;
+        }
+        drop(t);
+        errno::set(12);
+        return SIG_ERR;
+    }
     old
 }
 

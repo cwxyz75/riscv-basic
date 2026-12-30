@@ -329,10 +329,12 @@ fn signals_to_a_stand_in_reach_the_child() {
     t.forward(b, c).unwrap();
     assert_eq!(t.destination(a), c);
     assert_eq!(t.signal(p, a, KILL).unwrap().1, Act::Kill(-1));
+    // (what can be caught is the child's alone; what cannot reaches the process named too: no program makes itself immune)
     assert_eq!(
-        (t.raise(a, KILL), t.raise(b, TERM)),
+        (t.raise(a, TERM), t.raise(b, TERM)),
         (Act::Nothing, Act::Nothing)
     );
+    assert_eq!(t.raise(a, KILL), Act::Kill(-1));
     t.exit(c, 0, &mut |_, _| {});
     assert_eq!(t.destination(a), b);
 }
@@ -480,4 +482,22 @@ fn a_large_group_is_walked_in_turns() {
         }
     }
     assert_eq!((turns, n), (40, 10_000));
+}
+
+/// A program in a scope of its own can neither join nor probe for a group made outside it, and is told no number of one.
+#[test]
+fn a_group_outside_the_scope_is_not_there() {
+    let mut t = Table::new(()).unwrap();
+    let (_, shell, job) = session(&mut t);
+    t.setpgid(shell, job, 0).unwrap();
+    let boxed = run(&mut t, shell, flags::NEW_SCOPE);
+    // (the same refusal as for a number no group has)
+    assert_eq!(t.setpgid(boxed, 0, job), Err(Error::Permission));
+    assert_eq!(t.setpgid(boxed, 0, 3999), Err(Error::Permission));
+    assert_eq!(t.groups_of(boxed, boxed), (0, 0));
+    assert_eq!(t.groups_of(shell, boxed).1, shell);
+    // (its own group, and those nested in it, it has)
+    assert_eq!(t.setpgid(boxed, 0, 0), Ok(()));
+    assert_eq!(t.groups_of(boxed, boxed).0, boxed);
+    assert_eq!(t.setpgid(shell, job, boxed), Ok(()));
 }

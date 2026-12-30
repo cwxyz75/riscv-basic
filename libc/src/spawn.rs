@@ -21,6 +21,7 @@ use rt::abi::rights::Rights;
 use rt::abi::signals;
 use rt::sync::Semaphore;
 use rt::sys;
+use waitcore::wake::Say;
 
 static SPAWN_CH: AtomicU64 = AtomicU64::new(0);
 /// Transaction numbers for requests.
@@ -91,13 +92,13 @@ struct Child {
     gone: bool,
 }
 
-/// A thread asleep in a wait for a child: what it waits for and how it is woken. Its word is on its stack, and it takes itself off the
-/// list before it leaves.
+/// A thread asleep in a wait for a child: what it waits for and how it is woken. The word it sleeps on is in its control block, which
+/// lasts as long as the thread; an entry is gone before that ([`abandon_waits`]).
 struct Waiter {
     ask: Ask,
-    word: *const AtomicU32,
-    /// The thread, if it sleeps where only an interrupt wakes it (on the connection, or on the children's handles).
     thread: *const rt::tls::SignalState,
+    /// It may sleep where only an interrupt wakes it (on the connection, or on the children's handles).
+    interrupted: bool,
 }
 
 /// The children, by a number of their own (the order they were started in: a pid of the server's and a made-up one are numbers of two
@@ -105,6 +106,8 @@ struct Waiter {
 struct Children {
     all: BTreeMap<u64, Child>,
     by_pid: BTreeSet<(c_int, u64)>,
+    /// The children not let go, by process group (`waitpid(-pgrp)` asks whether there is one).
+    by_group: BTreeSet<(c_int, u64)>,
     /// The children by the koid of their process (DSC5): `waitid(P_PIDFD)` and `pidfd_send_signal` find the child a pidfd names without a walk.
     by_koid: BTreeMap<u64, u64>,
     done: List,
@@ -124,6 +127,7 @@ impl Children {
         Children {
             all: BTreeMap::new(),
             by_pid: BTreeSet::new(),
+            by_group: BTreeSet::new(),
             by_koid: BTreeMap::new(),
             done: List { head: 0, tail: 0 },
             held: List { head: 0, tail: 0 },
@@ -153,6 +157,7 @@ impl Children {
             },
         );
         self.by_pid.insert((pid, serial));
+        self.by_group.insert((crate::pids::pgrp() as c_int, serial));
         if koid != 0 {
             self.by_koid.insert(koid, serial);
         }
@@ -267,6 +272,7 @@ impl Children {
         }
         let c = self.all.remove(&serial)?;
         self.by_pid.remove(&(c.pid, serial));
+        self.by_group.remove(&(c.pgrp, serial));
         if c.koid != 0 && self.by_koid.get(&c.koid) == Some(&serial) {
             self.by_koid.remove(&c.koid);
         }
@@ -313,6 +319,8 @@ impl Children {
             self.unlink(On::Done, serial);
             if let Some(c) = self.all.get_mut(&serial) {
                 c.gone = true;
+                let pgrp = c.pgrp;
+                self.by_group.remove(&(pgrp, serial));
             }
             self.push(On::Gone, serial);
             self.let_go += 1;
@@ -338,7 +346,7 @@ impl Children {
             Sel::Any => self.all.len() > self.let_go,
             Sel::Pid(p) => self.with(p).next().is_some(),
             Sel::Koid(k) => self.by_koid.contains_key(&k),
-            Sel::Group(_) => self.all.values().any(|c| self.selects(c, sel)),
+            Sel::Group(g) => self.by_group.range((g, 0)..=(g, u64::MAX)).next().is_some(),
         }
     }
 
@@ -416,31 +424,32 @@ impl Children {
         Look::Wait
     }
 
-    /// Wake the waiters something has happened for: one that has a child to take, and every one that has none left to wait for.
+    /// Wake the waiters something has happened for (`waitcore::wake`, which its model checks).
     fn wake(&mut self) {
-        let (mut i, mut given) = (0, false);
-        while i < self.waiters.len() {
-            let ask = self.waiters[i].ask;
-            let mine = match self.look(ask, false) {
-                Look::Wait => false,
-                Look::None => true,
-                Look::Found(..) => !core::mem::replace(&mut given, true),
-            };
-            if !mine {
-                i += 1;
-                continue;
-            }
-            let w = self.waiters.swap_remove(i);
-            // SAFETY: the waiter is in its wait until it has taken this lock again.
-            unsafe {
-                (*w.word).store(1, Ordering::SeqCst);
-                sys::futex_wake((*w.word).as_ptr(), 1);
-                if let Some(t) = w.thread.as_ref() {
+        let mut waiters = core::mem::take(&mut self.waiters);
+        waitcore::wake::wake(
+            &mut waiters,
+            |w| match self.look(w.ask, false) {
+                Look::Wait => Say::Wait,
+                Look::None => Say::None,
+                Look::Found(..) => Say::Found {
+                    takes: !w.ask.nowait,
+                },
+            },
+            |w| {
+                // SAFETY: an entry is on the list only while its thread lives, and this is under the list's lock.
+                let Some(t) = (unsafe { w.thread.as_ref() }) else {
+                    return;
+                };
+                t.child_word.fetch_add(1, Ordering::SeqCst);
+                sys::futex_wake(t.child_word.as_ptr(), u32::MAX);
+                if w.interrupted {
                     t.poke.swap(1, Ordering::SeqCst);
                     crate::sigsend::kick(t, false);
                 }
-            }
-        }
+            },
+        );
+        self.waiters = waiters;
     }
 }
 
@@ -534,8 +543,13 @@ pub fn child_continued(pid: u32) {
 pub fn child_moved(pid: u32, pgrp: u32) {
     let mut g = CHILDREN.lock();
     if let Some(serial) = g.living(pid as c_int) {
-        if let Some(c) = g.all.get_mut(&serial) {
-            c.pgrp = pgrp as c_int;
+        let mut old = None;
+        if let Some(c) = g.all.get_mut(&serial).filter(|c| !c.gone) {
+            old = Some(core::mem::replace(&mut c.pgrp, pgrp as c_int));
+        }
+        if let Some(old) = old {
+            g.by_group.remove(&(old, serial));
+            g.by_group.insert((pgrp as c_int, serial));
         }
         g.wake();
     }
@@ -673,12 +687,32 @@ pub fn forget_child(serial: u64) {
     CHILDREN.lock().remove(serial);
 }
 
+/// The children waited for that the server could not be told of (it refused the write and the call), to be told with the next.
+static UNREAPED: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
+
 /// A child has been waited for (or will not be): the process server lets go of its entry.
 fn forget_pid(pid: c_int) {
     let pidd = crate::pids::conn();
-    if pidd != 0 {
-        rt::pid::reap(pidd, pid as u32);
+    if pidd == 0 {
+        return;
     }
+    for slot in &UNREAPED {
+        let p = slot.swap(0, Ordering::SeqCst);
+        if p != 0 && !rt::pid::reap(pidd, p) {
+            keep_unreaped(p);
+        }
+    }
+    if !rt::pid::reap(pidd, pid as u32) {
+        keep_unreaped(pid as u32);
+    }
+}
+
+/// (With all 16 taken the server is refusing everything: the entry stays until this process ends.)
+fn keep_unreaped(pid: u32) {
+    let _ = UNREAPED.iter().any(|s| {
+        s.compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    });
 }
 
 /// The number of a child that never ran, and what holds it (0: nothing): a reservation of the process server's, so that no other
@@ -712,6 +746,10 @@ fn ended_child(code: i32) -> c_int {
 /// requests to the shell go on the channel it shares with its parent, each call getting its own reply.
 pub fn fork_child() {
     let old = core::mem::replace(&mut *CHILDREN.lock(), Children::new());
+    // (a `fork` in a handler run inside a wait for a child: the entry is gone with the parent's table, so that wait looks again)
+    let me = crate::sig::me();
+    me.child_waits.store(0, Ordering::SeqCst);
+    me.child_word.fetch_add(1, Ordering::SeqCst);
     for c in old.all.values() {
         for h in [c.h, c.held] {
             if h != 0 {
@@ -1353,8 +1391,11 @@ unsafe fn exec_with(
             // held is let go of: the program has its own (a pipe's reader must see the end when the program closes it). Not before:
             // a start that failed changes nothing, and not in a `vfork` child, which is its parent.
             let pidd = crate::pids::conn();
-            if pidd != 0 {
-                let _ = rt::pid::forward(pidd, pid as u32);
+            if pidd != 0 && rt::pid::forward(pidd, pid as u32).is_ok() {
+                // (what is pending and blocked here stays pending over an `exec`: it is the program's)
+                while let Some((sig, _)) = crate::sig::take_pending(!(1 << (SIGCHLD - 1))) {
+                    let _ = rt::pid::kill(pidd, pid as c_int, sig as u32);
+                }
             }
             crate::fd::release_for_exec();
             loop {
@@ -1688,7 +1729,8 @@ fn sleep_for_a_child(ask: Ask) -> Result<crate::sig::Wait, c_int> {
     if interrupted {
         crate::sigsend::first_thread();
     }
-    let word = AtomicU32::new(0);
+    let me = crate::sig::me();
+    let seen;
     {
         let mut g = CHILDREN.lock();
         // (looked at again with the lock, so that nothing recorded since the look is slept through)
@@ -1698,26 +1740,50 @@ fn sleep_for_a_child(ask: Ask) -> Result<crate::sig::Wait, c_int> {
         if g.waiters.try_reserve(1).is_err() {
             return Err(12);
         }
+        seen = me.child_word.load(Ordering::SeqCst);
+        me.child_waits.fetch_add(1, Ordering::SeqCst);
         g.waiters.push(Waiter {
             ask,
-            word: &word,
-            thread: if interrupted {
-                crate::sig::me()
-            } else {
-                core::ptr::null()
-            },
+            thread: me,
+            interrupted,
         });
     }
     // (a continue someone else makes is told of too: the wait has no deadline, NR13)
-    let woken = crate::sig::wait_change((&word, 0), u64::MAX, true);
-    CHILDREN
-        .lock()
-        .waiters
-        .retain(|w| !core::ptr::eq(w.word, &word));
+    let woken = crate::sig::wait_change((&me.child_word, seen), u64::MAX, true);
+    {
+        let mut g = CHILDREN.lock();
+        // (its own entry, the newest: a handler run in the wait may have waited too, and left none)
+        if let Some(i) = g.waiters.iter().rposition(|w| core::ptr::eq(w.thread, me)) {
+            g.waiters.swap_remove(i);
+        }
+        // (a jump or the thread's end took the count with the entry)
+        let _ = me
+            .child_waits
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        // (woken for a child and not to look: the wake is another's)
+        if crate::cancel::interrupts() {
+            g.wake();
+        }
+    }
     match woken {
         crate::sig::Wait::NoRoom => Err(12),
         w => Ok(w),
     }
+}
+
+/// The calling thread leaves its waits for a child without returning from them (a `longjmp` out of a handler, its end): its entries go,
+/// a wait it is still inside looks again, and whatever it was woken for is another's.
+pub(crate) fn abandon_waits() {
+    let me = crate::sig::me();
+    if me.child_waits.swap(0, Ordering::SeqCst) == 0 {
+        return;
+    }
+    crate::sig::quietly(|| {
+        let mut g = CHILDREN.lock();
+        g.waiters.retain(|w| !core::ptr::eq(w.thread, me));
+        me.child_word.fetch_add(1, Ordering::SeqCst);
+        g.wake();
+    });
 }
 
 #[no_mangle]
@@ -1924,8 +1990,10 @@ pub fn pid_signal(p: &PidRef, sig: c_int) -> c_int {
     }
     let over = p.handle == 0 || sys::object_signals(p.handle).a1 as u32 & signals::TERMINATED != 0;
     if over {
-        if child_pid.is_some() {
-            return 0; // (not yet waited for: a signal to it does nothing)
+        // (not yet waited for, by us or by its parent: a signal to it does nothing)
+        let pidd = crate::pids::conn();
+        if child_pid.is_some() || pidd != 0 && rt::pid::signal_koid(pidd, 0, p.koid).is_ok() {
+            return 0;
         }
         errno::set(3);
         return -1;

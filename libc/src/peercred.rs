@@ -11,15 +11,15 @@ pub(crate) enum Cred {
     Unknown,
     /// This process's number.
     Known(u32),
-    /// The other side's ticket, not asked about yet.
-    Ticket(u64),
+    /// The other side's ticket, not asked about yet, and the koid of the end it arrived at.
+    Ticket(u64, u64),
     /// The end of the channel on which the other side's ticket comes when it accepts.
     Reply(u64),
 }
 
 impl Drop for Cred {
     fn drop(&mut self) {
-        if let Cred::Ticket(h) | Cred::Reply(h) = *self {
+        if let Cred::Ticket(h, _) | Cred::Reply(h) = *self {
             rt::sys::handle_close(h);
         }
     }
@@ -32,17 +32,17 @@ impl Cred {
             let mut h = [0u64; 1];
             let r = rt::sys::channel_read(ch, core::ptr::null_mut(), 0, h.as_mut_ptr(), 1);
             if r.status == 0 && r.a2 == 1 {
-                *self = Cred::Ticket(h[0]);
+                *self = Cred::Ticket(h[0], koid(ch));
             } else if r.status == rt::abi::status::Status::ShouldWait.code() {
                 return 0;
             } else {
                 *self = Cred::Unknown;
             }
         }
-        if let Cred::Ticket(t) = *self {
+        if let Cred::Ticket(t, at) = *self {
             // (`WHO` consumes the ticket: it is no longer this value's to close)
             core::mem::forget(core::mem::replace(self, Cred::Unknown));
-            let pid = who(t);
+            let pid = who(t, at);
             if pid != 0 {
                 *self = Cred::Known(pid);
             }
@@ -54,22 +54,33 @@ impl Cred {
     }
 }
 
-/// A ticket that names this process; none where there is no process server.
-pub(crate) fn ticket() -> Option<u64> {
-    match pids::conn() {
-        0 => None,
-        pidd => rt::pid::ticket(pidd).ok(),
+/// The koid of `end` (0: not to be had).
+pub(crate) fn koid(end: u64) -> u64 {
+    let r = rt::sys::koids(end);
+    if r.status == 0 {
+        r.a1 as u64
+    } else {
+        0
     }
 }
 
-/// Who got the ticket `t`, which is consumed; 0 when the server does not say.
-pub(crate) fn who(t: u64) -> u32 {
+/// A ticket that names this process to who receives it at the other end of `to`; none where there is no process server.
+pub(crate) fn ticket(to: u64) -> Option<u64> {
+    let r = rt::sys::koids(to);
+    match pids::conn() {
+        pidd if pidd != 0 && r.status == 0 => rt::pid::ticket(pidd, r.a2 as u64).ok(),
+        _ => None,
+    }
+}
+
+/// Who got the ticket `t`, which is consumed and arrived at the end of koid `at`; 0 when the server does not say.
+pub(crate) fn who(t: u64, at: u64) -> u32 {
     match pids::conn() {
         0 => {
             rt::sys::handle_close(t);
             0
         }
-        pidd => rt::pid::who(pidd, t).unwrap_or(0),
+        pidd => rt::pid::who(pidd, t, at).unwrap_or(0),
     }
 }
 

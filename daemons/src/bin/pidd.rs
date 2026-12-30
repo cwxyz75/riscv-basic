@@ -48,8 +48,6 @@ const KIND: u64 = 0x1f << 59;
 /// The members of a group or a scope signalled in one turn of the loop, and the messages written in one.
 const MEMBERS_A_TURN: usize = 256;
 const WRITES_A_TURN: usize = 256;
-/// How long after a write refused for memory or quota it is made again (no event says that either is back).
-const RETRY: u64 = 20_000_000;
 /// The orphans moved in one turn of the loop.
 const ORPHANS_A_TURN: usize = 256;
 const HOLD_TIMEOUT: u64 = 30_000;
@@ -99,7 +97,8 @@ struct Pidd {
     next_ticket: u64,
     /// The connections a write to which was refused for memory or quota, and when to try them again.
     refused: FSet<Pid>,
-    retry_at: u64,
+    /// The one of `refused` tried last.
+    tried: Pid,
 }
 
 struct Walk {
@@ -119,6 +118,10 @@ struct Ticket {
     end_koid: u64,
     number: u64,
     pid: Pid,
+    /// The entry that asked ([`Table::serial`]): a number given again is another process.
+    serial: u64,
+    /// The koid of the end it is to arrive at: asked about from anywhere else it names nobody.
+    at: u64,
 }
 
 /// What an entry that is gone held: closed, unbound and out of the maps, and its connection ended (`released` of `pidtable`).
@@ -562,9 +565,26 @@ impl Pidd {
 
     fn retry(&mut self, pid: Pid) {
         // (a set that cannot grow leaves the connection until its next request: `request` says it is writable)
-        if self.refused.try_insert(pid).is_ok() && self.retry_at == 0 {
-            self.retry_at = sys::clock_get().saturating_add(RETRY);
-        }
+        let _ = self.refused.try_insert(pid);
+    }
+
+    /// A write refused for memory or quota has no event that says either is back, and nothing here waits for time (CONCURRENCY 2): each
+    /// event served tries one of the refused connections again, in turn, and a connection's own request tries its own.
+    fn again(&mut self) {
+        let Some(&p) = self
+            .refused
+            .range((
+                core::ops::Bound::Excluded(self.tried),
+                core::ops::Bound::Unbounded,
+            ))
+            .next()
+            .or_else(|| self.refused.iter().next())
+        else {
+            return;
+        };
+        self.tried = p;
+        self.refused.remove(&p);
+        self.table.writable(p);
     }
 
     /// One slice of the oldest walk; the answer when it is done.
@@ -585,7 +605,7 @@ impl Pidd {
             // which is in the walk itself)
             if matches!(w.target, Target::Scope(_)) && (p == w.caller || p == INIT)
                 || !self.table.sees(w.caller, p)
-                || self.table.stands_for(p).is_some()
+                || self.table.stands_for(p).is_some() && !pidtable::unblockable(w.sig)
             {
                 continue;
             }
@@ -641,7 +661,13 @@ impl Pidd {
         if let Some(to) = one {
             return match self.table.signal(me, to, r.b) {
                 Ok((d, a)) => {
-                    self.act(self.table.destination(to), a);
+                    let dest = self.table.destination(to);
+                    self.act(dest, a);
+                    // (the process named too, for what it cannot prevent: `forward` makes no program immune)
+                    if dest != to && pidtable::unblockable(r.b) {
+                        let a = self.table.raise(to, r.b);
+                        self.act(to, a);
+                    }
                     self.pump();
                     let a = match d {
                         Disposition::Exists => disposition::EXISTS,
@@ -686,7 +712,7 @@ impl Pidd {
     }
 
     /// `TICKET`: the handle is consumed.
-    fn ticket(&mut self, me: Pid, ch: u64) -> Result<(), i32> {
+    fn ticket(&mut self, me: Pid, ch: u64, at: u64) -> Result<(), i32> {
         let fail = |e: i32| {
             sys::handle_close(ch);
             Err(e)
@@ -720,6 +746,8 @@ impl Pidd {
             end_koid,
             number,
             pid: me,
+            serial: self.table.serial(me),
+            at,
         };
         self.tickets.insert_reserved(koid, t).map(drop).reserved();
         self.ticket_numbers
@@ -730,13 +758,13 @@ impl Pidd {
     }
 
     /// The ticket whose client end has this koid, gone from the books.
-    fn take_ticket(&mut self, koid: u64) -> Option<Pid> {
+    fn take_ticket(&mut self, koid: u64) -> Option<(Pid, u64, u64)> {
         let t = self.tickets.remove(&koid)?;
         self.ticket_numbers.remove(&t.number);
         self.ends.remove(&t.end_koid);
         sys::port_unbind(self.core.port(), TICKET_KEY | t.number);
         sys::handle_close(t.end);
-        Some(t.pid)
+        Some((t.pid, t.serial, t.at))
     }
 
     /// `BINDER` and `VIEWER`: a connection for a system service.
@@ -925,6 +953,7 @@ impl Pidd {
                         return done(self, Err(status_of(e)));
                     }
                 }
+                let (pgid, sid) = self.table.groups_of(me, me);
                 let ans = self
                     .table
                     .info(me)
@@ -935,13 +964,17 @@ impl Pidd {
                         } else {
                             0
                         },
-                        x: [i.pgid, i.sid, u32::from(i.depth), 0],
+                        x: [pgid, sid, u32::from(i.depth), 0],
                     });
                 self.reply(rq, txid, status::OK, ans);
+                // (what was kept and is in no set now is acted on: a signal unblocked before it was written)
+                self.held(me);
             }
             op::SETS => {
                 let res = self.table.set_sets(me, r.x[0], r.x[1], r.x[2]);
                 done(self, res.map_err(status_of));
+                // (after the answer: it may end or stop the caller)
+                self.held(me);
             }
             op::SIGNAL => self.signal(rq, &r, me, scope),
             op::SETPGID => {
@@ -966,11 +999,12 @@ impl Pidd {
             op::GETPG => {
                 let of = if r.a == 0 { me } else { r.a };
                 match self.table.info(of).filter(|_| self.table.sees(me, of)) {
-                    Some(i) => {
+                    Some(_) => {
+                        let (pgid, sid) = self.table.groups_of(me, of);
                         let ans = Answer {
                             a: 0,
                             b: 0,
-                            x: [i.pgid, i.sid, 0, 0],
+                            x: [pgid, sid, 0, 0],
                         };
                         self.reply(rq, txid, status::OK, ans);
                     }
@@ -1007,7 +1041,7 @@ impl Pidd {
                 done(self, res.map_err(status_of));
             }
             op::TICKET => {
-                let res = self.ticket(me, hs[0]);
+                let res = self.ticket(me, hs[0], r.x[0]);
                 done(self, res);
             }
             op::WHO => {
@@ -1016,6 +1050,9 @@ impl Pidd {
                     .then(|| self.take_ticket(ids.a1 as u64))
                     .flatten();
                 close_all(hs);
+                let pid = pid
+                    .filter(|&(p, serial, at)| at == r.x[0] && self.table.serial(p) == serial)
+                    .map(|t| t.0);
                 match pid.filter(|&p| self.table.sees(me, p)) {
                     Some(a) => self.reply(
                         rq,
@@ -1098,6 +1135,7 @@ impl Service for Pidd {
             }
         }
         self.serve(rq, r, conn, hs);
+        self.again();
         self.pump();
     }
 
@@ -1119,12 +1157,15 @@ impl Service for Pidd {
                 }
             }
             k if k == STOP_KEY & KIND => {
-                // (someone with a handle stopped it or let it go on; both bits are levels)
-                if observed & signals::STOPPED != 0 {
-                    self.table.stopped(pid, true);
-                } else if observed & signals::RESUMED != 0 {
-                    self.table.stopped(pid, false);
-                    self.held(pid);
+                // (someone with a handle stopped it or let it go on. A packet's bits are all that rose since the last one, so both may be
+                // there: what it is now is asked, never taken from the packet)
+                let proc = self.table.data(pid).map_or(0, |d| d.proc);
+                if observed & (signals::STOPPED | signals::RESUMED) != 0 && proc != 0 {
+                    let stopped = sys::object_signals(proc).a1 as u32 & signals::STOPPED != 0;
+                    self.table.stopped(pid, stopped);
+                    if !stopped {
+                        self.held(pid);
+                    }
                 }
             }
             k if k == ROOM_KEY & KIND => {
@@ -1138,6 +1179,7 @@ impl Service for Pidd {
             }
             _ => {}
         }
+        self.again();
         self.pump();
     }
 
@@ -1145,7 +1187,7 @@ impl Service for Pidd {
         if self.table.busy() || self.table.owed() || !self.walks.is_empty() {
             Some(0)
         } else {
-            (self.retry_at != 0).then_some(self.retry_at)
+            None
         }
     }
 
@@ -1154,19 +1196,6 @@ impl Service for Pidd {
             with_table(self, |t, gone| t.step(ORPHANS_A_TURN, gone));
         }
         self.walk();
-        if self.retry_at != 0 && sys::clock_get() >= self.retry_at {
-            self.retry_at = 0;
-            for _ in 0..WRITES_A_TURN {
-                let Some(&p) = self.refused.iter().next() else {
-                    break;
-                };
-                self.refused.remove(&p);
-                self.table.writable(p);
-            }
-            if !self.refused.is_empty() {
-                self.retry_at = sys::clock_get();
-            }
-        }
         self.pump();
     }
 }
@@ -1205,7 +1234,7 @@ pub fn app_main() -> i32 {
         ticket_numbers: FMap::new(),
         next_ticket: 1,
         refused: FSet::new(),
-        retry_at: 0,
+        tried: 0,
     };
     let Some(key) = d.core.add_conn(root, svc::ROOT, Conn::Process(INIT)) else {
         return 5;

@@ -1,5 +1,5 @@
 //! The pure parts of the C library's waiting: the bindings of a `poll` set (`bindset`), the choice of a thread for a signal (`choose`),
-//! a signal's poke word (`sigpoke`), the `eventfd` (`evcount`), the `signalfd`'s edges (`sigfd`) and the flags of a shared open description
+//! a signal's poke word (`sigpoke`), which waiter for a child an event wakes (`wake`), the `eventfd` (`evcount`), the `signalfd`'s edges (`sigfd`) and the flags of a shared open description
 //! (`shared`).
 
 #![no_std]
@@ -13,6 +13,7 @@ pub mod evcount;
 pub mod shared;
 pub mod sigfd;
 pub mod sigpoke;
+pub mod wake;
 
 /// How binding an object to the port went.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

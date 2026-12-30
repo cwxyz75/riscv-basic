@@ -390,6 +390,7 @@ unsafe fn build(
     };
     // the signal thread is quiet from here to the child's start: it changes no memory of the process without the table's lock, and it uses no heap (SGN3)
     // (the connection's reader and the table of children are let go of too: the signal thread takes all three)
+    let told = crate::pids::fork_lock();
     let drain = crate::reactor::fork_lock();
     let children = crate::spawn::fork_lock();
     let quiet = crate::sig::table();
@@ -470,6 +471,7 @@ unsafe fn build(
     drop(quiet);
     drop(children);
     drop(drain);
+    drop(told);
     crate::fd::fork_release();
     Ok(pid)
 }
@@ -497,6 +499,7 @@ unsafe extern "C" fn os_fork_child_main(ctx: *mut Ctx, _a1: usize, lib: usize) -
     crate::sig::fork_child_unlock_table();
     crate::spawn::fork_child_unlock();
     crate::reactor::fork_child_unlock();
+    crate::pids::fork_child_unlock();
     IN_FORK.store(false, Ordering::SeqCst);
     let (pid, ppid) = (
         CHILD_PID.load(Ordering::SeqCst),

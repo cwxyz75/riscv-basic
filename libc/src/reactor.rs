@@ -17,6 +17,8 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use rt::sys;
 
 static DRAIN: Mutex<()> = Mutex::new(());
+/// The signals taken that the server has not been told of (it refused the write).
+static UNACKED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// A count of the changes recorded (`sigwait`'s waiters sleep on it).
 static CHANGES: AtomicU32 = AtomicU32::new(0);
 
@@ -64,8 +66,10 @@ pub fn drain() -> bool {
             }
         }
         // (recorded here: the server forgets them now)
-        if taken != 0 {
-            rt::pid::ack(conn, taken);
+        // (one the server could not be told is told with the next)
+        let taken = taken | UNACKED.swap(0, Ordering::SeqCst);
+        if taken != 0 && !rt::pid::ack(conn, taken) {
+            UNACKED.fetch_or(taken, Ordering::SeqCst);
         }
         if any {
             changed();

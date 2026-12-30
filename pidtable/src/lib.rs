@@ -38,7 +38,6 @@ const SIGTTOU: u32 = 22;
 const SIGURG: u32 = 23;
 const SIGWINCH: u32 = 28;
 /// The longest chain of processes standing for their children that a signal follows.
-const FORWARDS: usize = 64;
 /// The exit code of a process a signal's default action ends is `SIGNALED_BASE - signal` (OD122); SIGKILL's is -1.
 pub const SIGNALED_BASE: i32 = -2000;
 
@@ -227,6 +226,8 @@ struct Entry<T> {
 
 struct Group {
     sid: Pid,
+    /// The scope it was made in (its leader's): a process that does not see that scope does not see the group.
+    scope: ScopeId,
     /// In order of PID, so that a walk that is sliced goes on from a number whatever has left or joined meanwhile.
     members: FSet<Pid>,
     /// The session's other groups.
@@ -254,6 +255,11 @@ struct Scope {
     total: u32,
     running: u32,
     last: Pid,
+}
+
+/// `SIGKILL`, `SIGSTOP` and `SIGCONT`: what they do to a process no program can prevent.
+pub fn unblockable(sig: u32) -> bool {
+    matches!(sig, SIGKILL | SIGSTOP | SIGCONT)
 }
 
 /// The snapshot of an entry.
@@ -362,6 +368,7 @@ impl<T> Table<T> {
             INIT,
             Group {
                 sid: INIT,
+                scope: ROOT_SCOPE,
                 members,
                 link: Link::default(),
             },
@@ -613,6 +620,7 @@ impl<T> Table<T> {
                 pid,
                 Group {
                     sid: pid,
+                    scope,
                     members: new_members,
                     link: Link::default(),
                 },
@@ -1061,10 +1069,11 @@ impl<T> Table<T> {
         Ok(())
     }
 
-    /// Where a signal for `target` goes: along the children stood for.
+    /// Where a signal for `target` goes: along the children stood for. (Each step is a live process its own `exec` made, so the chain is as
+    /// long as the program's memory paid for; a step is from a parent to its child, so there is no cycle.)
     pub fn destination(&self, target: Pid) -> Pid {
         let mut at = target;
-        for _ in 0..FORWARDS {
+        for _ in 0..self.entries.len() {
             let Some(next) = self.stands_for(at) else {
                 break;
             };
@@ -1074,10 +1083,20 @@ impl<T> Table<T> {
         at
     }
 
+    /// Which entry of all that ever had its number `pid` is (0: none).
+    pub fn serial(&self, pid: Pid) -> u64 {
+        self.entry(pid).map_or(0, |e| e.serial)
+    }
+
     /// Signal `sig` (1 to 64) for `target`, whoever sent it: POSIX's actions for the sets the process told. A caught or blocked signal is
     /// pending until the connection's holder acknowledges it ([`Table::next_message`], [`Table::ack`]).
     pub fn raise(&mut self, target: Pid, sig: u32) -> Act {
-        if sig == 0 || sig > 64 || target == INIT || self.stands_for(target).is_some() {
+        // (what cannot be caught or blocked is never passed on in place of the process named: it cannot be made immune by `forward`)
+        if sig == 0
+            || sig > 64
+            || target == INIT
+            || self.stands_for(target).is_some() && !unblockable(sig)
+        {
             return Act::Nothing;
         }
         let Some(e) = self.entry_mut(target) else {
@@ -1229,7 +1248,12 @@ impl<T> Table<T> {
         if old == pgid {
             return Ok(());
         }
-        let exists = self.groups.get(&pgid).map(|g| g.sid);
+        // (a group made in a scope the caller does not see is not there for it)
+        let exists = self
+            .groups
+            .get(&pgid)
+            .filter(|g| pgid == pid || self.group_sees(caller, g))
+            .map(|g| g.sid);
         match exists {
             Some(s) if s == sid => {
                 self.groups
@@ -1254,6 +1278,28 @@ impl<T> Table<T> {
         Ok(())
     }
 
+    fn group_sees(&self, caller: Pid, group: &Group) -> bool {
+        self.entry(caller)
+            .is_some_and(|e| self.scope_in_view(e.scope, group.scope))
+    }
+
+    /// `pid`'s group and session as `caller` may know them: 0 for one made in a scope it does not see.
+    pub fn groups_of(&self, caller: Pid, pid: Pid) -> (Pid, Pid) {
+        let Some(e) = self.entry(pid) else {
+            return (0, 0);
+        };
+        let seen = |g: Pid| {
+            self.groups
+                .get(&g)
+                .is_some_and(|g| self.group_sees(caller, g))
+        };
+        // (a session is as visible as its leader's group)
+        (
+            if seen(e.pgid) { e.pgid } else { 0 },
+            if seen(e.sid) { e.sid } else { 0 },
+        )
+    }
+
     /// Tell `pid`'s parent its group has changed (a parent that waits for a group's children).
     fn moved(&mut self, pid: Pid) {
         if let Some(ppid) = self.entry(pid).map(|e| e.ppid) {
@@ -1273,6 +1319,7 @@ impl<T> Table<T> {
 
     /// A new group `pid` of session `sid`, with `pid` in it.
     fn new_group(&mut self, pid: Pid, sid: Pid) -> Result<(), Error> {
+        let scope = self.entry(pid).ok_or(Error::NoProcess)?.scope;
         self.groups.reserve(1)?;
         let mut members = FSet::new();
         members.try_insert(pid)?;
@@ -1281,6 +1328,7 @@ impl<T> Table<T> {
             pid,
             Group {
                 sid,
+                scope,
                 members,
                 link: Link { prev: 0, next },
             },
@@ -1312,6 +1360,7 @@ impl<T> Table<T> {
         self.groups.reserve(1)?;
         let mut members = FSet::new();
         members.try_insert(pid)?;
+        let scope = self.entry(pid).ok_or(Error::NoProcess)?.scope;
         self.leave_group(pid, old);
         let _ = self.sessions.insert_reserved(
             pid,
@@ -1325,6 +1374,7 @@ impl<T> Table<T> {
             pid,
             Group {
                 sid: pid,
+                scope,
                 members,
                 link: Link::default(),
             },

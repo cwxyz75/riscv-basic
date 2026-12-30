@@ -1520,7 +1520,7 @@ fn connect_stream(u: &UnixRef, a: &Addr, w: u64) -> Result<(), c_int> {
         // the ticket that names this process, and the end on which the accepting side answers with its own
         let mut n = kind.handles();
         let mut answer = Cred::Unknown;
-        if let Some(t) = crate::peercred::ticket() {
+        if let Some(t) = crate::peercred::ticket(w) {
             let c = rt::sys::channel_create();
             if c.status == 0 {
                 answer = Cred::Reply(c.a1 as u64);
@@ -1635,7 +1635,7 @@ pub unsafe fn accept4(u: &UnixRef, addr: *mut c_void, len: *mut u32, flags: c_in
                 );
                 if answer != 0 {
                     // (who accepted: the connector asks when it wants to know)
-                    if let (Ok(_), Some(t)) = (&made, crate::peercred::ticket()) {
+                    if let (Ok(_), Some(t)) = (&made, crate::peercred::ticket(answer)) {
                         if rt::sys::channel_write(answer, core::ptr::null(), 0, &t, 1).status != 0 {
                             rt::sys::handle_close(t);
                         }
@@ -1643,7 +1643,9 @@ pub unsafe fn accept4(u: &UnixRef, addr: *mut c_void, len: *mut u32, flags: c_in
                     rt::sys::handle_close(answer);
                 }
                 match &made {
-                    Ok(n) if ticket != 0 => *n.cred.lock() = Cred::Ticket(ticket),
+                    Ok(n) if ticket != 0 => {
+                        *n.cred.lock() = Cred::Ticket(ticket, crate::peercred::koid(rd));
+                    }
                     _ if ticket != 0 => {
                         rt::sys::handle_close(ticket);
                     }
@@ -2184,11 +2186,11 @@ unsafe fn send_to_channel(
     }
     // (who sends, when the sender says so: a ticket the receiver asks about, last of the message's handles)
     let mut ticket = if with.cred {
-        crate::peercred::ticket().map_or(Cred::Unknown, Cred::Ticket)
+        crate::peercred::ticket(tx).map_or(Cred::Unknown, |t| Cred::Ticket(t, 0))
     } else {
         Cred::Unknown
     };
-    if matches!(ticket, Cred::Ticket(_)) {
+    if matches!(ticket, Cred::Ticket(..)) {
         msg[0] = unixshim::DGRAM_WITH_TICKET;
     }
     // (the bytes are gathered by the kernel: a bad address is EFAULT, as on Linux)
@@ -2212,7 +2214,7 @@ unsafe fn send_to_channel(
             hs[n] = b.0;
             n += 1;
         }
-        if let Cred::Ticket(t) = ticket {
+        if let Cred::Ticket(t, _) = ticket {
             hs[n] = t;
             n += 1;
         }
@@ -2301,7 +2303,7 @@ fn take_record(rx: u64, peek: bool) -> Result<Option<Record>, c_int> {
                             let mut sender = Cred::Unknown;
                             if ticketed && nh > 0 {
                                 nh -= 1;
-                                sender = Cred::Ticket(hs[nh]);
+                                sender = Cred::Ticket(hs[nh], crate::peercred::koid(rx));
                             }
                             for &h in hs.iter().take(nh).skip(1) {
                                 rt::sys::handle_close(h);

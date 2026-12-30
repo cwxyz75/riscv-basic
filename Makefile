@@ -384,6 +384,8 @@ os-models-loom-core:
 # on CI: ticket about 1, usync about 1, park 1.3 to 1.7)
 os-models-loom-waits:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test ticket_concurrency --target-dir target/loom
+	# SGN7: which waiter for a child an event wakes (`waitcore::wake`)
+	RUSTFLAGS="--cfg loom" cargo test -p waitcore --release --test wake_loom --target-dir target/loom
 	# EPL2: the C library's eventfd (`waitcore::evcount`: a counter and the two bits that follow it)
 	RUSTFLAGS="--cfg loom" cargo test -p waitcore --release --test evcount_loom --target-dir target/loom
 	# SGN4: a signal against a thread's check before it sleeps, its depth, a mask change and its end, and the negative control of the stub's check
