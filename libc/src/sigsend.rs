@@ -160,13 +160,15 @@ pub(crate) fn unregister(t: &SignalState, tid: u64) {
     }
     // A stop asked for and not yet resolved (no other can be asked: the lock is held): taken back first, while the watchdog still
     // resolves it, so that a thread that parks on the way here is resumed by one of the two; then the word and the binding.
-    let handle = t.handle.swap(0, Ordering::SeqCst);
+    // (the handle stays in the block until then: the watchdog reads it there)
+    let handle = t.handle.load(Ordering::SeqCst);
     if t.stop.load(Ordering::SeqCst) == sigpoke::PENDING {
         sys::thread_resume_flags(handle, rt::abi::suspend_flags::AT_USER);
         if sigpoke::release_stop(&t.stop) {
             crate::sigthread::unbind_stop(t);
         }
     }
+    t.handle.store(0, Ordering::SeqCst);
     if handle != 0 {
         sys::handle_close(handle);
     }

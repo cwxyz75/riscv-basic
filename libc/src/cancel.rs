@@ -86,6 +86,13 @@ fn outside() -> bool {
         && me.calling.load(Ordering::SeqCst) == 0
 }
 
+/// An asynchronous cancellation that waited for the thread to leave the library.
+pub(crate) fn act_if_async() {
+    if async_due(word().load(Ordering::SeqCst)) && outside() {
+        act();
+    }
+}
+
 /// End the calling thread as cancelled. Only [`outside`] the library.
 pub(crate) fn act() -> ! {
     let w = word();

@@ -93,6 +93,8 @@ pub struct SignalState {
     /// The thread is inside a server call of a library entry, where `depth` reads 0 so that handlers may run: it is not to be cancelled
     /// there, the entry's frames being above it.
     pub calling: AtomicU32,
+    /// A thread of the C library's own (the signal thread, its watchdog).
+    pub library: AtomicU32,
     /// A stop of this thread has been asked for and not resolved (`sigpoke::PENDING`).
     pub stop: AtomicU32,
     /// The thread has ended its part: a signal for it is dropped.
@@ -133,6 +135,7 @@ impl SignalState {
             poke: AtomicU32::new(0),
             cancel: AtomicU32::new(0),
             calling: AtomicU32::new(0),
+            library: AtomicU32::new(0),
             stop: AtomicU32::new(0),
             gone: AtomicU32::new(0),
             handle: AtomicU64::new(0),

@@ -68016,7 +68016,7 @@ fn a_c_program_waits_for_200_children_by_events() -> Outcome {
     children_run(
         &[b"ctest", b"children", b"nomem"],
         100,
-        "out of objects: 1\na read that must hear signals too is refused: 1\na wait for a signal alone sleeps until the alarm: 1\na child that cannot be watched is not started: 1\nand is no child: 1\n",
+        "out of objects: 1\na wait on two that must hear signals too is refused: 1\na read of one needs no object for its signals, and the alarm ends it: 1\na wait for a signal alone sleeps until the alarm: 1\na child that cannot be watched is not started: 1\nand is no child: 1\n",
         1,
     )
 }
@@ -73595,7 +73595,16 @@ fn two_processes_opening_one_new_named_semaphore_both_see_it_whole() -> Outcome 
 /// S11-FORK, COW2: a fork the job cannot pay for is `ENOMEM`, three times in a row, with the parent's memory intact and nothing left behind; once the
 /// memory is given back the fork works.
 fn a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing() -> Outcome {
-    let code = ctest_fork_case(b"limit", 2048)?;
+    // (the child's copy of the image is charged whole, its code included, so the room beyond the program's own pages grows with the image)
+    let bi = boot_image_vmo()?;
+    let (offset, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset,
+        len,
+    };
+    let pages = image_footprint(image)?;
+    let code = ctest_fork_case(b"limit", pages + 1024)?;
     ensure_eq!(
         code,
         0,

@@ -366,6 +366,7 @@ fn resolve(t: &SignalState) {
 
 /// The watchdog.
 extern "C" fn watch(_arg: usize, _tid: usize) -> ! {
+    crate::sig::me().library.store(1, Ordering::Relaxed);
     let port = WATCH_PORT.load(Ordering::Acquire);
     loop {
         let mut packets = [rt::PortPacket::default(); 4];
@@ -439,6 +440,10 @@ pub(crate) fn alarm_changed() {
 
 /// The signal thread.
 extern "C" fn main(_arg: usize, _tid: usize) -> ! {
+    // A thread of the library's, inside it for good: what it does for the program's signals takes the library's locks, and no handler
+    // runs on it.
+    crate::sig::me().depth.fetch_add(1, Ordering::Relaxed);
+    crate::sig::me().library.store(1, Ordering::Relaxed);
     let port = PORT.load(Ordering::Acquire);
     loop {
         let mut packets = [rt::PortPacket::default(); 8];
@@ -926,9 +931,10 @@ fn stopped(area: *mut Area) {
         die(SIGSEGV);
     };
     let blockable = !((1u64 << (crate::sig::SIGKILL - 1)) | (1u64 << (crate::sig::SIGSTOP - 1)));
+    let handlers = target.mask.load(Ordering::Relaxed);
     target
         .mask
-        .store(context.sigmask & blockable, Ordering::Relaxed);
+        .store(context.sigmask & blockable, Ordering::SeqCst);
     target.frames.fetch_sub(1, Ordering::Relaxed);
     target.depth.store(trailer.depth, Ordering::Relaxed);
     target.ran.store(trailer.ran, Ordering::Relaxed);
@@ -943,18 +949,40 @@ fn stopped(area: *mut Area) {
     a.busy.store(0, Ordering::Release);
     // (the frame's mask is back: what it lets in may have been given up on while the handler ran)
     crate::sigsend::list(&mut table, target);
-    if let Some(sig) = table.due(target) {
-        let info = sigframe::Info {
-            signo: sig,
-            errno: 0,
-            code: 0,
-            value: 0,
-        };
-        let mark = mark_of(&table, sig);
-        let Some(regs) = push(area, target, &mut table, &info, &g, &f, v, mark) else {
-            die(SIGSEGV);
-        };
-        g = regs;
+    // (and what it blocks again, pending for the process, goes to another thread)
+    crate::sigsend::reroute(&mut table, context.sigmask & blockable & !handlers);
+    // (an asynchronous cancellation that found the thread in the restorer is acted on now)
+    if crate::cancel::async_due(target.cancel.load(Ordering::SeqCst))
+        && target.depth.load(Ordering::SeqCst) == 0
+        && target.calling.load(Ordering::SeqCst) == 0
+    {
+        target
+            .cancel
+            .fetch_or(crate::cancel::DISABLED, Ordering::SeqCst);
+        g[1] = (g[1] - 1024) & !15;
+        g[31] = crate::cancel::__os_cancel_now as *const () as u64;
+    } else {
+        // (a cancellation not acted on here, a server call of which is under the frame: the handler may have used up the poke that
+        // was to end that call's sleep)
+        let c = target.cancel.load(Ordering::SeqCst);
+        if c & (crate::cancel::ASKED | crate::cancel::DISABLED) == crate::cancel::ASKED
+            && c & (crate::cancel::POINT | crate::cancel::ASYNC) != 0
+        {
+            target.poke.store(1, Ordering::SeqCst);
+        }
+        if let Some(sig) = table.due(target) {
+            let info = sigframe::Info {
+                signo: sig,
+                errno: 0,
+                code: 0,
+                value: 0,
+            };
+            let mark = mark_of(&table, sig);
+            let Some(regs) = push(area, target, &mut table, &info, &g, &f, v, mark) else {
+                die(SIGSEGV);
+            };
+            g = regs;
+        }
     }
     let (fp, flen) = float_bytes(&mut f);
     let (gp, glen) = general_bytes(&mut g);

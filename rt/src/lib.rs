@@ -162,7 +162,7 @@ impl Ret {
 pub fn syscall(number: usize, args: [usize; 6]) -> Ret {
     // (a load of a word that is written once, unless a test asked for the count)
     if COUNTING.load(Ordering::Relaxed) {
-        SYSCALLS.fetch_add(1, Ordering::Relaxed);
+        count_one();
     }
     call(library::entry(number), number, args)
 }
@@ -171,7 +171,7 @@ pub fn syscall(number: usize, args: [usize; 6]) -> Ret {
 /// is that of a call interrupted before it began. Only a call of `libsys::CANCELLABLE`.
 pub fn syscall_c(number: usize, poke: *const u32, args: [usize; 6]) -> Ret {
     if COUNTING.load(Ordering::Relaxed) {
-        SYSCALLS.fetch_add(1, Ordering::Relaxed);
+        count_one();
     }
     // (`a6` is the word's address: the wrapper reads it, and the kernel ignores it)
     call(library::cancellable(number), poke as usize, args)
@@ -179,6 +179,18 @@ pub fn syscall_c(number: usize, poke: *const u32, args: [usize; 6]) -> Ret {
 
 static COUNTING: AtomicBool = AtomicBool::new(false);
 static SYSCALLS: AtomicU64 = AtomicU64::new(0);
+
+/// One call of the program's: the C library's own threads (the signal thread and its watchdog, `SignalState::library`), whose calls are
+/// there or not with the timing of a signal, are not counted.
+#[cold]
+fn count_one() {
+    let library = tls::current()
+        // SAFETY: the block lives as long as the calling thread.
+        .is_some_and(|t| unsafe { (*t.as_ptr()).signal.library.load(Ordering::Relaxed) != 0 });
+    if !library {
+        SYSCALLS.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// The system calls this process has made through [`syscall`] since the first call of this function, which starts the count: a test
 /// takes two readings and subtracts.

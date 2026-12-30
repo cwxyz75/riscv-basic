@@ -240,6 +240,13 @@ pub(crate) fn enter() -> Entry {
     let me = me();
     if me.depth.fetch_add(1, Ordering::Relaxed) == 0 {
         me.effect.store(0, Ordering::Relaxed);
+        // (what a call that is no cancellation point moved is over)
+        if me.cancel.load(Ordering::Relaxed) & (crate::cancel::MOVED | crate::cancel::POINT)
+            == crate::cancel::MOVED
+        {
+            me.cancel
+                .fetch_and(!crate::cancel::MOVED, Ordering::Relaxed);
+        }
     }
     Entry(())
 }
@@ -272,7 +279,10 @@ fn leaving() {
         deliver_from(false);
         errno::set(e);
     }
-    if crate::cancel::async_due(me.cancel.load(Ordering::SeqCst)) {
+    // (a handler's frame may be set up inside a server call of an entry, whose frames are above: it ends there first)
+    if crate::cancel::async_due(me.cancel.load(Ordering::SeqCst))
+        && me.calling.load(Ordering::SeqCst) == 0
+    {
         crate::cancel::act();
     }
     // (a call that is no cancellation point itself, a stream's of `stdio`, over one that is)
@@ -325,8 +335,11 @@ extern "C" fn __os_setjmp_mark(env: *mut u64) -> c_int {
             u64::from(me.nparked.load(Ordering::Relaxed))
                 | u64::from(me.frames.load(Ordering::Relaxed)) << 32,
         );
-        env.add(DEPTH_WORD)
-            .write(u64::from(me.depth.load(Ordering::Relaxed)));
+        env.add(DEPTH_WORD).write(
+            u64::from(me.depth.load(Ordering::Relaxed))
+                | u64::from(me.calling.load(Ordering::Relaxed)) << 32
+                | u64::from(me.cancel.load(Ordering::Relaxed) & crate::cancel::POINT != 0) << 33,
+        );
     }
     0
 }
@@ -344,12 +357,8 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
     }
     let me = me();
     // SAFETY: as in [`__os_setjmp_mark`].
-    let (word, depth) = unsafe {
-        (
-            env.add(PARKED_WORD).read(),
-            env.add(DEPTH_WORD).read() as u32,
-        )
-    };
+    let (word, inside) = unsafe { (env.add(PARKED_WORD).read(), env.add(DEPTH_WORD).read()) };
+    let depth = inside as u32;
     let (parked, frames) = (word as u32, (word >> 32) as u32);
     let dropped = frames < me.frames.load(Ordering::Relaxed);
     if dropped {
@@ -359,15 +368,23 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
         me.nparked.store(parked, Ordering::Relaxed);
     }
     me.depth.store(depth, Ordering::Relaxed);
-    // (a jump out of a handler that interrupted a cancellation point or a server call has left both)
-    me.calling.store(0, Ordering::SeqCst);
-    me.cancel.fetch_and(!crate::cancel::POINT, Ordering::SeqCst);
+    // (a cancellation point and a server call are as they were at the `setjmp`: a jump out of a handler that interrupted them leaves them, one
+    // inside the handler does not)
+    me.calling
+        .store((inside >> 32) as u32 & 1, Ordering::SeqCst);
+    if inside >> 33 & 1 != 0 {
+        me.cancel.fetch_or(crate::cancel::POINT, Ordering::SeqCst);
+    } else {
+        me.cancel.fetch_and(!crate::cancel::POINT, Ordering::SeqCst);
+    }
     // (a jump out of a handler leaves its mask in force where the frame saved none, and a fault's handler that is jumped out of does not
     // return: the server is told what is so)
     let mask = me.mask.load(Ordering::Relaxed);
     if dropped || (is_initial(me) && BLOCKED.load(Ordering::Relaxed) != mask) {
         frame_returns(mask);
     }
+    // (a jump out of a server call leaves what an asynchronous cancellation waited for: nothing else would look again)
+    crate::cancel::act_if_async();
 }
 
 /// `sigsetjmp`'s half before the registers are saved: the mask, if asked, in the words after the depth. Returns `env` (the macro names it once).
@@ -1039,6 +1056,8 @@ fn deliver_from(mut look: bool) -> Delivered {
         restart: true,
     };
     let me = me();
+    // (entered from inside an entry, whose frames are above: a handler run here ends nothing of them)
+    let inner = me.depth.load(Ordering::Relaxed) > 0;
     let _depth = Depth::raise();
     // (the look: what is posted from here on finds the word set, and the next sleep does not begin)
     me.poke.swap(0, Ordering::SeqCst);
@@ -1140,6 +1159,11 @@ fn deliver_from(mut look: bool) -> Delivered {
                 let heard = me.ran.load(Ordering::Relaxed);
                 // (what the server has of the mask, which is not the temporary one of a wait this signal ends)
                 let kept = BLOCKED.load(Ordering::Relaxed);
+                // (no asynchronous cancellation acts in the handler over a call's frames: it waits for them to be left)
+                let calling = me.calling.load(Ordering::SeqCst);
+                if inner {
+                    me.calling.store(1, Ordering::SeqCst);
+                }
                 // (the handler is the program's code: depth 0, and what it calls is an entry of its own)
                 callback(|| {
                     let mut call = || {
@@ -1159,6 +1183,7 @@ fn deliver_from(mut look: bool) -> Delivered {
                         None => call(),
                     }
                 });
+                me.calling.store(calling, Ordering::SeqCst);
                 me.cancel.fetch_or(point, Ordering::SeqCst);
                 me.mask.store(mask, Ordering::SeqCst);
                 crate::sigsend::masks_changed(blocked);
