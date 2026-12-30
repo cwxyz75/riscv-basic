@@ -7,11 +7,11 @@
 #[cfg(not(loom))]
 use core::hint::spin_loop;
 #[cfg(not(loom))]
-use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{fence, AtomicU64, Ordering};
 #[cfg(loom)]
 use loom::hint::spin_loop;
 #[cfg(loom)]
-use loom::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use loom::sync::atomic::{fence, AtomicU64, Ordering};
 
 const BILLION: i128 = 1_000_000_000;
 /// The largest frequency correction believed, in parts per thousand million (Linux's `MAXFREQ` is 500 ppm).
@@ -86,21 +86,18 @@ pub fn reconvert(mono: u64, old: &Params, new: &Params) -> u64 {
     new.mono_of(old.wall(mono))
 }
 
-/// The page itself. Its layout is the shared memory's: four 8-byte words at its start.
+/// One copy of the parameters in the page.
 #[repr(C)]
-pub struct Page {
-    /// Odd while the writer is between its two halves.
-    seq: AtomicU64,
+struct Slot {
     generation: AtomicU64,
     offset: AtomicU64,
     ppb: AtomicU64,
 }
 
-impl Page {
+impl Slot {
     #[cfg(not(loom))]
-    pub const fn new() -> Page {
-        Page {
-            seq: AtomicU64::new(0),
+    const fn new() -> Slot {
+        Slot {
             generation: AtomicU64::new(0),
             offset: AtomicU64::new(0),
             ppb: AtomicU64::new(0),
@@ -108,45 +105,81 @@ impl Page {
     }
 
     #[cfg(loom)]
-    pub fn new() -> Page {
-        Page {
-            seq: AtomicU64::new(0),
+    fn new() -> Slot {
+        Slot {
             generation: AtomicU64::new(0),
             offset: AtomicU64::new(0),
             ppb: AtomicU64::new(0),
         }
     }
+}
+
+/// The page itself. Its layout is the shared memory's: the sequence count and two copies of the parameters at its start. The count's low bit
+/// says which copy is the published one; the writer fills the other and then publishes it by counting up. So there is a whole reading to be had
+/// whatever the writer is doing, one that was stopped or died half way through included, and a reader keeps nothing of its own.
+#[repr(C)]
+pub struct Page {
+    seq: AtomicU64,
+    slots: [Slot; 2],
+}
+
+impl Page {
+    #[cfg(not(loom))]
+    pub const fn new() -> Page {
+        Page {
+            seq: AtomicU64::new(0),
+            slots: [Slot::new(), Slot::new()],
+        }
+    }
+
+    #[cfg(loom)]
+    pub fn new() -> Page {
+        Page {
+            seq: AtomicU64::new(0),
+            slots: [Slot::new(), Slot::new()],
+        }
+    }
 
     /// Publish `p`. There is one writer (`clockd`).
     pub fn write(&self, p: Params) {
-        let s = self.seq.load(Ordering::Relaxed) | 1;
-        self.seq.store(s, Ordering::Relaxed);
+        let next = self.fill(p);
+        self.seq.store(next, Ordering::Release);
+    }
+
+    /// Put `p` in the copy that is not published, and say the count that publishes it.
+    fn fill(&self, p: Params) -> u64 {
+        let next = self.seq.load(Ordering::Relaxed).wrapping_add(1);
+        let slot = &self.slots[(next & 1) as usize];
+        // (a reader that sees any of these stores also sees that the count has left the one it read this copy under)
         fence(Ordering::Release);
-        self.generation.store(p.generation, Ordering::Relaxed);
-        self.offset.store(p.offset as u64, Ordering::Relaxed);
-        self.ppb.store(p.ppb as u64, Ordering::Relaxed);
-        self.seq.store(s.wrapping_add(1), Ordering::Release);
+        slot.generation.store(p.generation, Ordering::Relaxed);
+        slot.offset.store(p.offset as u64, Ordering::Relaxed);
+        slot.ppb.store(p.ppb as u64, Ordering::Relaxed);
+        next
     }
 
-    /// One look: the page as one generation left it, or `None` if the writer was in the middle of it. A reader writes nothing.
+    /// One look: the published reading, or `None` if the writer published another during the look. A reader writes nothing.
     pub fn try_read(&self) -> Option<Params> {
-        self.try_read_at().map(|(_, p)| p)
-    }
-
-    /// [`try_read`](Self::try_read) with the sequence count the reading was made at. It only grows, a restarted writer's too (it goes on from
-    /// the page's), so it says which of two readings is the newer.
-    pub fn try_read_at(&self) -> Option<(u64, Params)> {
         let before = self.seq.load(Ordering::Acquire);
-        if before & 1 != 0 {
-            return None;
-        }
+        let slot = &self.slots[(before & 1) as usize];
         let p = Params {
-            generation: self.generation.load(Ordering::Relaxed),
-            offset: self.offset.load(Ordering::Relaxed) as i64,
-            ppb: self.ppb.load(Ordering::Relaxed) as i64,
+            generation: slot.generation.load(Ordering::Relaxed),
+            offset: slot.offset.load(Ordering::Relaxed) as i64,
+            ppb: slot.ppb.load(Ordering::Relaxed) as i64,
         };
         fence(Ordering::Acquire);
-        (self.seq.load(Ordering::Relaxed) == before).then_some((before, p))
+        (self.seq.load(Ordering::Relaxed) == before).then_some(p)
+    }
+
+    /// The published reading. It looks again only when the writer published during the look, so it waits for nobody: a writer that is stopped
+    /// or dead costs it nothing.
+    pub fn read(&self) -> Params {
+        loop {
+            if let Some(p) = self.try_read() {
+                return p;
+            }
+            spin_loop();
+        }
     }
 }
 
@@ -157,76 +190,30 @@ impl Default for Page {
     }
 }
 
-/// The newest reading a program's threads have made of the page, for one that finds the writer in the middle: two copies, the one not in use
-/// written by one thread at a time. Nobody waits: a thread that finds another one keeping does not keep.
-pub struct Last {
-    seen: [Page; 2],
-    /// The one of the two that holds a whole reading.
-    at: AtomicUsize,
-    /// The sequence count of that reading.
-    seq: AtomicU64,
-    keeping: AtomicBool,
-}
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
 
-impl Last {
-    #[cfg(not(loom))]
-    pub const fn new() -> Last {
-        Last {
-            seen: [Page::new(), Page::new()],
-            at: AtomicUsize::new(0),
-            seq: AtomicU64::new(0),
-            keeping: AtomicBool::new(false),
+    fn params(g: u64) -> Params {
+        Params {
+            generation: g,
+            offset: g as i64,
+            ppb: 0,
         }
     }
 
-    #[cfg(loom)]
-    pub fn new() -> Last {
-        Last {
-            seen: [Page::new(), Page::new()],
-            at: AtomicUsize::new(0),
-            seq: AtomicU64::new(0),
-            keeping: AtomicBool::new(false),
+    #[test]
+    fn a_writer_that_stops_half_way_leaves_the_last_reading() {
+        let page = Page::new();
+        assert_eq!(page.read(), Params::default());
+        for g in 1..4 {
+            page.write(params(g));
+            // filled and never published: the writer died
+            page.fill(params(g + 100));
+            assert_eq!(page.try_read(), Some(params(g)));
         }
-    }
-
-    /// Keep `p`, read at sequence count `seq`, unless what is kept is as new: a thread that was held up after its reading does not put it
-    /// over a newer one.
-    pub fn keep(&self, seq: u64, p: Params) {
-        // (Acquire: a thread that finds its reading already kept by another must also see the slot it went to)
-        if seq <= self.seq.load(Ordering::Acquire) || self.keeping.swap(true, Ordering::Acquire) {
-            return;
-        }
-        if seq > self.seq.load(Ordering::Relaxed) {
-            let other = 1 - self.at.load(Ordering::Relaxed);
-            self.seen[other].write(p);
-            self.at.store(other, Ordering::Release);
-            self.seq.store(seq, Ordering::Release);
-        }
-        self.keeping.store(false, Ordering::Release);
-    }
-
-    /// The kept reading (the unset clock before the first).
-    pub fn get(&self) -> Params {
-        // (the slot in use is rewritten only after the other has taken its place, so a few looks find a whole one)
-        (0..100)
-            .find_map(|_| {
-                let at = self.at.load(Ordering::Acquire);
-                // (a slot read under an index that has moved on may hold a reading not yet published: the next look would go back from it)
-                let p = self.seen[at]
-                    .try_read()
-                    .filter(|_| self.at.load(Ordering::Relaxed) == at);
-                if p.is_none() {
-                    spin_loop();
-                }
-                p
-            })
-            .unwrap_or_default()
-    }
-}
-
-#[cfg(not(loom))]
-impl Default for Last {
-    fn default() -> Last {
-        Last::new()
+        // and a restarted writer goes on from the page
+        page.write(params(9));
+        assert_eq!(page.read(), params(9));
     }
 }

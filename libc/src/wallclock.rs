@@ -9,7 +9,7 @@
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use clockmodel::page::{Last, Page, Params};
+use clockmodel::page::{Page, Params};
 use rt::sys;
 
 use crate::errno;
@@ -20,8 +20,6 @@ const NS_PER_MS: u64 = 1_000_000;
 
 /// The page, mapped (0: none).
 static PAGE: AtomicUsize = AtomicUsize::new(0);
-/// The newest reading, for a reader that finds the writer in the middle.
-static SEEN: Last = Last::new();
 /// The step event (0: none).
 static STEP: AtomicU64 = AtomicU64::new(0);
 
@@ -38,31 +36,22 @@ pub(crate) fn init(vmo: u64, step: u64) {
         sys::handle_close(vmo);
     }
     STEP.store(step, Ordering::Release);
-    params(); // (a first reading, kept)
 }
 
 pub(crate) fn step_event() -> u64 {
     STEP.load(Ordering::Acquire)
 }
 
-/// The page as it is; with no page, the unset clock. A reader that finds the writer in the middle looks a few times more (its five stores block on
-/// nothing) and then answers with the last reading, so a writer that is preempted, or died, holds nobody up: the step event that follows its write
-/// has the sleepers look again.
+/// The page as it is; with no page, the unset clock. The library keeps nothing of it: a `fork` or a jump out of a reader leaves nothing behind,
+/// and a `clockd` that is preempted, or died, in the middle of a write holds nobody up.
 pub(crate) fn params() -> Params {
     let at = PAGE.load(Ordering::Acquire);
     if at == 0 {
         return Params::default();
     }
-    // SAFETY: the page mapped by `init`, readable for the life of the process; `Page` is four atomic words at its start.
+    // SAFETY: the page mapped by `init`, readable for the life of the process; `Page` is seven atomic words at its start.
     let page = unsafe { &*(at as *const Page) };
-    for _ in 0..100 {
-        if let Some((seq, p)) = page.try_read_at() {
-            SEEN.keep(seq, p);
-            return p;
-        }
-        core::hint::spin_loop();
-    }
-    SEEN.get()
+    page.read()
 }
 
 /// The wall time, nanoseconds since the epoch.

@@ -117,7 +117,8 @@ pub enum Role {
     /// A connection to the `/dev` server's root (UV2).
     DevDir = 35,
     /// A channel a volume server writes one byte to once it has mounted its volume and is ready to serve (`volmgr` publishes
-    /// the volume's names only then; a server that exits first closes it).
+    /// the volume's names only then; a server that exits first closes it). `clockd` is instead called on it: it answers after its first reading of the
+    /// clock device, and `sessiond` starts the shell only then.
     Ready = 36,
     /// The channel `authd` serves (UV5a): one request, one reply, in text.
     ServiceAuth = 37,
