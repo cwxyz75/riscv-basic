@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod chains;
+pub mod keys;
 
 use falloc::{FVec, NoMemory};
 

@@ -82,6 +82,12 @@ pub trait Env {
     fn before_start(&mut self, _proc: u64) -> i32 {
         0
     }
+    /// Whether [`Env::before_start`] gave someone the power to end `proc`. Its start is then BAD_STATE only because they have (a signal to
+    /// its PID, OD493; the process's teardown may still be under way, so there is nothing to look at yet): such a program was started, as far
+    /// as its starter is told. It has ended, of that signal.
+    fn has_an_ender(&mut self, _proc: u64) -> bool {
+        false
+    }
 }
 
 /// The rights a launcher gives its caller on a started process: wait, inspect, end, stop and continue it, and pass the handle on; not START,
@@ -249,6 +255,9 @@ pub fn start_process<E: Env>(
     let started = env.process_start(proc, entry, stack_top, theirs);
     if started != 0 {
         env.close(theirs);
+        if started == abi::status::Status::BadState.code() && env.has_an_ender(proc) {
+            return Ok(());
+        }
         return Err(sys_err(started));
     }
     Ok(())

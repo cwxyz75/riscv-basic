@@ -718,6 +718,13 @@ def sec_basics(s):
     time.sleep(0.5)
     step(b"\x03", [b"^C"] + [b"[exit -2002]"] * 3, "Ctrl-C ends the three stages and not the shell")
     s.wait_for_prompt = True
+    # (the later stages read nothing: one that found the end of its input before the key reached it would end with 0, and say nothing)
+    sleepers = b"ctest signals with-child | busybox sleep 100 | busybox sleep 100"
+    step(sleepers + b"\n", [b"$ " + sleepers, b"ready"], "a pipeline whose later stages do not read")
+    s.wait_for_prompt = False
+    # (at once, as the Ctrl-Z above: a program the key ends before it runs has ended of the signal, and its start has not failed)
+    step(b"\x1c", [b"^\\"] + [b"[exit -2003]"] * 3, "Ctrl-backslash while it is being started ends all three stages")
+    s.wait_for_prompt = True
     expect_re(s, b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R ps")], "the grandchild is ended too")
     # a job whose own output the shell is reading cannot be left stopped (nothing would read it on): Ctrl-Z does not wedge the shell,
     # neither for a captured command nor for a command run for each line of one
