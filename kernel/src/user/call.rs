@@ -373,7 +373,10 @@ pub(super) fn ending_section() -> FBox<Section> {
         crate::heap::nofail(|| FBox::try_new_with(Section::new).ok()).expect("a section")
     });
     if let Some(reg) = registry() {
-        let _ = sec.fit_call(reg.shared());
+        if sec.fit_call(reg.shared()).is_err() {
+            // (the work cannot be refused, and closes handles that ports may bind through: their notes' room comes from the class-N reserve, T417)
+            let _ = crate::heap::nofail(|| sec.fit_notes());
+        }
     }
     sec
 }

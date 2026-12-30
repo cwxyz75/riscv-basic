@@ -1148,6 +1148,19 @@ impl Section {
         Ok(())
     }
 
+    /// The part of [`fit_call`](Self::fit_call) that nothing can do without: room for the removed-handle notes and the references owed of a teardown's
+    /// slice. A wake with no room goes on a chain; a note with none is lost. Allocates only to grow.
+    ///
+    /// # Errors
+    /// `NoMem` when the heap has no room.
+    pub fn fit_notes(&mut self) -> Result<(), NoMem> {
+        self.fit_gone()?;
+        self.ans
+            .release
+            .try_reserve(MAX_MSG_HANDLES.saturating_sub(self.ans.release.len()))
+            .map_err(|_| NoMem)
+    }
+
     /// Whether the section gave its room back for a sleep and has not been fitted since (WN6).
     pub fn room_given(&self) -> bool {
         self.ans.room == ReplyRoom::Given
