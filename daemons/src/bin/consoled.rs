@@ -260,6 +260,12 @@ impl Console {
         if keys & ttysig::KILL != 0 {
             told |= owner::ESCAPE;
         }
+        if keys & ttysig::QUIT != 0 {
+            told |= owner::QUIT;
+        }
+        if keys & ttysig::TSTP != 0 {
+            told |= owner::SUSPEND;
+        }
         // (the owner first: its news is there before any job can have ended of the signal)
         self.tell(told);
         self.signal(keys);

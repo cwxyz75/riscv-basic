@@ -7,6 +7,8 @@
 // exits 99, so the suite reports the missing toolchain instead of the build failing.
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 
 /// `cargo:rerun-if-changed` for `path`, or, when it does not exist (a fetched source this job did not fetch), for its nearest existing
 /// ancestor: cargo counts a missing path as changed, so a bare line for one reruns this script and recompiles the crate on every build (a second
@@ -105,6 +107,34 @@ fn archivers(clang: &str) -> Vec<String> {
     v
 }
 
+/// How many compilers may still be started: cargo's `NUM_JOBS` of them at once, over every archive (`main` builds the archives side by side).
+static COMPILERS: (Mutex<Option<usize>>, Condvar) = (Mutex::new(None), Condvar::new());
+
+/// Run `f` as one of the `NUM_JOBS` compilers at work.
+fn compiling<T>(f: impl FnOnce() -> T) -> T {
+    let (lock, freed) = &COMPILERS;
+    let jobs = || {
+        std::env::var("NUM_JOBS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(1)
+            .max(1)
+    };
+    let mut free = lock
+        .lock()
+        .expect("no compiler thread panics with the lock held");
+    while *free.get_or_insert_with(jobs) == 0 {
+        free = freed.wait(free).expect("as above");
+    }
+    *free = free.map(|n| n - 1);
+    drop(free);
+    let done = f();
+    let mut free = lock.lock().expect("as above");
+    *free = free.map(|n| n + 1);
+    freed.notify_one();
+    done
+}
+
 /// Compile `sources` with the cross clang (flags shared by every C program here) into objects under
 /// `OUT_DIR/<name>/` and archive them as `lib<name>.a`.
 fn build_c_archive(name: &str, sources: &[PathBuf], extra: &[String]) -> Option<PathBuf> {
@@ -112,43 +142,67 @@ fn build_c_archive(name: &str, sources: &[PathBuf], extra: &[String]) -> Option<
     let dir = std::env::var("CARGO_MANIFEST_DIR").ok()?;
     let out = PathBuf::from(std::env::var("OUT_DIR").ok()?).join(name);
     std::fs::create_dir_all(&out).ok()?;
-    let mut objs = Vec::new();
-    for src in sources {
+    let march = march_for(&clang);
+    let compile = |src: &PathBuf| {
         // (named by the whole path: BusyBox has a `time.c` in two directories)
         let stem = src
             .with_extension("")
             .to_string_lossy()
             .replace(['/', '\\', ':'], "_");
         let obj = out.join(format!("{stem}.o"));
-        let ok = Command::new(&clang)
-            .args(["--target=riscv64-unknown-elf"])
-            .arg(format!("-march={}", march_for(&clang)))
-            .args([
-                "-mabi=lp64d",
-                "-ffreestanding",
-                "-nostdlibinc",
-                "-fPIE",
-                "-fno-stack-protector",
-                "-O2",
-            ])
-            .args(extra)
-            .arg(format!("-I{dir}/../libc/include"))
-            .arg("-c")
-            .arg(src)
-            .arg("-o")
-            .arg(&obj)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let ok = compiling(|| {
+            Command::new(&clang)
+                .args(["--target=riscv64-unknown-elf"])
+                .arg(format!("-march={march}"))
+                .args([
+                    "-mabi=lp64d",
+                    "-ffreestanding",
+                    "-nostdlibinc",
+                    "-fPIE",
+                    "-fno-stack-protector",
+                    "-O2",
+                ])
+                .args(extra)
+                .arg(format!("-I{dir}/../libc/include"))
+                .arg("-c")
+                .arg(src)
+                .arg("-o")
+                .arg(&obj)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        });
         if !ok {
             panic!("{} did not compile", src.display());
         }
-        // (a source this script wrote itself, under `OUT_DIR`, is newer than the run that wrote it: watched, it would have the script run and
-        // the whole crate compile again on every build. What it is made from is watched.)
-        if !src.starts_with(out.parent()?) {
-            watch(src);
+        obj
+    };
+    // (the objects are archived in the order of `sources`, whichever compile ends first)
+    let next = AtomicUsize::new(0);
+    let objs: Vec<Mutex<Option<PathBuf>>> = sources.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..sources.len().min(64) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(src) = sources.get(i) else { break };
+                *objs[i].lock().expect("one thread a source") = Some(compile(src));
+            });
         }
-        objs.push(obj);
+    });
+    let objs: Vec<PathBuf> = objs
+        .into_iter()
+        .map(|o| {
+            o.into_inner()
+                .ok()
+                .flatten()
+                .expect("every source compiled")
+        })
+        .collect();
+    // (a source this script wrote itself, under `OUT_DIR`, is newer than the run that wrote it: watched, it would have the script run and
+    // the whole crate compile again on every build. What it is made from is watched.)
+    let generated = out.parent()?;
+    for src in sources.iter().filter(|s| !s.starts_with(generated)) {
+        watch(src);
     }
     let archive = out.join(format!("lib{name}.a"));
     let _ = std::fs::remove_file(&archive);
@@ -551,38 +605,63 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(have_kilo)");
     println!("cargo:rustc-check-cfg=cfg(have_sqlite)");
     println!("cargo:rustc-check-cfg=cfg(have_gzip)");
-    if let Some(archive) = build_c_tests(&dir) {
+    // (the archives are built side by side, the compilers of all of them bounded by `compiling`; what cargo is told is told in this order)
+    let (tests, pts, lua, sqlite, forkbomb, gzip, kilo, busybox) = std::thread::scope(|s| {
+        let dir = dir.as_str();
+        let pts = s.spawn(move || build_pts(dir));
+        let lua = s.spawn(move || build_lua(dir));
+        let sqlite = s.spawn(move || build_sqlite(dir));
+        let forkbomb = s.spawn(move || build_forkbomb(dir));
+        let gzip = s.spawn(move || build_gzip(dir));
+        let kilo = s.spawn(move || build_kilo(dir));
+        let busybox = s.spawn(move || build_busybox(dir));
+        let tests = build_c_tests(dir);
+        let join = |h: std::thread::ScopedJoinHandle<'_, Option<PathBuf>>| {
+            h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+        };
+        (
+            tests,
+            join(pts),
+            join(lua),
+            join(sqlite),
+            join(forkbomb),
+            join(gzip),
+            join(kilo),
+            join(busybox),
+        )
+    });
+    if let Some(archive) = tests {
         println!("cargo:rustc-cfg=have_c");
         println!("cargo:rustc-link-arg-bin=ctest={}", archive.display());
-        if let Some(p) = build_pts(&dir) {
+        if let Some(p) = pts {
             println!("cargo:rustc-cfg=have_pts");
             // (`pts.c` names the table weakly, which pulls nothing out of an archive: take every member)
             println!("cargo:rustc-link-arg-bin=ctest=--whole-archive");
             println!("cargo:rustc-link-arg-bin=ctest={}", p.display());
             println!("cargo:rustc-link-arg-bin=ctest=--no-whole-archive");
         }
-        if let Some(lua) = build_lua(&dir) {
+        if let Some(lua) = lua {
             println!("cargo:rustc-cfg=have_lua");
             println!("cargo:rustc-link-arg-bin=lua={}", lua.display());
         }
-        if let Some(q) = build_sqlite(&dir) {
+        if let Some(q) = sqlite {
             println!("cargo:rustc-cfg=have_sqlite");
             println!("cargo:rustc-link-arg-bin=sqlite3={}", q.display());
             println!("cargo:rustc-link-arg-bin=sqlite3=--error-limit=0");
         }
-        if let Some(f) = build_forkbomb(&dir) {
+        if let Some(f) = forkbomb {
             println!("cargo:rustc-link-arg-bin=forkbomb={}", f.display());
         }
-        if let Some(g) = build_gzip(&dir) {
+        if let Some(g) = gzip {
             println!("cargo:rustc-cfg=have_gzip");
             println!("cargo:rustc-link-arg-bin=gzip={}", g.display());
             println!("cargo:rustc-link-arg-bin=gzip=--error-limit=0");
         }
-        if let Some(k) = build_kilo(&dir) {
+        if let Some(k) = kilo {
             println!("cargo:rustc-cfg=have_kilo");
             println!("cargo:rustc-link-arg-bin=kilo={}", k.display());
         }
-        if let Some(bb) = build_busybox(&dir) {
+        if let Some(bb) = busybox {
             println!("cargo:rustc-cfg=have_busybox");
             println!("cargo:rustc-link-arg-bin=busybox={}", bb.display());
             println!("cargo:rustc-link-arg-bin=busybox=--error-limit=0");
