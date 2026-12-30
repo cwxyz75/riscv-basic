@@ -5,9 +5,13 @@
 //! Wall time = monotonic + offset + monotonic * correction / 10^9. Time goes back only at a step, which is a new generation.
 
 #[cfg(not(loom))]
-use core::sync::atomic::{fence, AtomicU64, Ordering};
+use core::hint::spin_loop;
+#[cfg(not(loom))]
+use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(loom)]
-use loom::sync::atomic::{fence, AtomicU64, Ordering};
+use loom::hint::spin_loop;
+#[cfg(loom)]
+use loom::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 const BILLION: i128 = 1_000_000_000;
 /// The largest frequency correction believed, in parts per thousand million (Linux's `MAXFREQ` is 500 ppm).
@@ -126,6 +130,12 @@ impl Page {
 
     /// One look: the page as one generation left it, or `None` if the writer was in the middle of it. A reader writes nothing.
     pub fn try_read(&self) -> Option<Params> {
+        self.try_read_at().map(|(_, p)| p)
+    }
+
+    /// [`try_read`](Self::try_read) with the sequence count the reading was made at. It only grows, a restarted writer's too (it goes on from
+    /// the page's), so it says which of two readings is the newer.
+    pub fn try_read_at(&self) -> Option<(u64, Params)> {
         let before = self.seq.load(Ordering::Acquire);
         if before & 1 != 0 {
             return None;
@@ -136,7 +146,7 @@ impl Page {
             ppb: self.ppb.load(Ordering::Relaxed) as i64,
         };
         fence(Ordering::Acquire);
-        (self.seq.load(Ordering::Relaxed) == before).then_some(p)
+        (self.seq.load(Ordering::Relaxed) == before).then_some((before, p))
     }
 }
 
@@ -144,5 +154,79 @@ impl Page {
 impl Default for Page {
     fn default() -> Page {
         Page::new()
+    }
+}
+
+/// The newest reading a program's threads have made of the page, for one that finds the writer in the middle: two copies, the one not in use
+/// written by one thread at a time. Nobody waits: a thread that finds another one keeping does not keep.
+pub struct Last {
+    seen: [Page; 2],
+    /// The one of the two that holds a whole reading.
+    at: AtomicUsize,
+    /// The sequence count of that reading.
+    seq: AtomicU64,
+    keeping: AtomicBool,
+}
+
+impl Last {
+    #[cfg(not(loom))]
+    pub const fn new() -> Last {
+        Last {
+            seen: [Page::new(), Page::new()],
+            at: AtomicUsize::new(0),
+            seq: AtomicU64::new(0),
+            keeping: AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(loom)]
+    pub fn new() -> Last {
+        Last {
+            seen: [Page::new(), Page::new()],
+            at: AtomicUsize::new(0),
+            seq: AtomicU64::new(0),
+            keeping: AtomicBool::new(false),
+        }
+    }
+
+    /// Keep `p`, read at sequence count `seq`, unless what is kept is as new: a thread that was held up after its reading does not put it
+    /// over a newer one.
+    pub fn keep(&self, seq: u64, p: Params) {
+        // (Acquire: a thread that finds its reading already kept by another must also see the slot it went to)
+        if seq <= self.seq.load(Ordering::Acquire) || self.keeping.swap(true, Ordering::Acquire) {
+            return;
+        }
+        if seq > self.seq.load(Ordering::Relaxed) {
+            let other = 1 - self.at.load(Ordering::Relaxed);
+            self.seen[other].write(p);
+            self.at.store(other, Ordering::Release);
+            self.seq.store(seq, Ordering::Release);
+        }
+        self.keeping.store(false, Ordering::Release);
+    }
+
+    /// The kept reading (the unset clock before the first).
+    pub fn get(&self) -> Params {
+        // (the slot in use is rewritten only after the other has taken its place, so a few looks find a whole one)
+        (0..100)
+            .find_map(|_| {
+                let at = self.at.load(Ordering::Acquire);
+                // (a slot read under an index that has moved on may hold a reading not yet published: the next look would go back from it)
+                let p = self.seen[at]
+                    .try_read()
+                    .filter(|_| self.at.load(Ordering::Relaxed) == at);
+                if p.is_none() {
+                    spin_loop();
+                }
+                p
+            })
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(not(loom))]
+impl Default for Last {
+    fn default() -> Last {
+        Last::new()
     }
 }

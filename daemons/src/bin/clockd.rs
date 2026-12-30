@@ -74,8 +74,9 @@ struct Clockd {
 impl Clockd {
     fn resync(&mut self) {
         if self.rtc {
+            let before = mono_ns();
             let wall = read_rtc();
-            if self.model.sync(wall, mono_ns()) {
+            if self.model.sync(wall, before, mono_ns()) {
                 self.stepped();
             }
         }

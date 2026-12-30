@@ -7,9 +7,9 @@
 //! look at their words again and turn it again.
 
 use core::ffi::{c_int, c_void};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use clockmodel::page::{Page, Params};
+use clockmodel::page::{Last, Page, Params};
 use rt::sys;
 
 use crate::errno;
@@ -20,12 +20,8 @@ const NS_PER_MS: u64 = 1_000_000;
 
 /// The page, mapped (0: none).
 static PAGE: AtomicUsize = AtomicUsize::new(0);
-/// The last reading of each generation, for a reader that finds the writer in the middle: copies of the page, the one not in use written by one
-/// thread at a time.
-static SEEN: [Page; 2] = [Page::new(), Page::new()];
-/// The one of the two that holds a whole reading.
-static SEEN_AT: AtomicUsize = AtomicUsize::new(0);
-static SEEING: AtomicBool = AtomicBool::new(false);
+/// The newest reading, for a reader that finds the writer in the middle.
+static SEEN: Last = Last::new();
 /// The step event (0: none).
 static STEP: AtomicU64 = AtomicU64::new(0);
 
@@ -60,30 +56,13 @@ pub(crate) fn params() -> Params {
     // SAFETY: the page mapped by `init`, readable for the life of the process; `Page` is four atomic words at its start.
     let page = unsafe { &*(at as *const Page) };
     for _ in 0..100 {
-        if let Some(p) = page.try_read() {
-            keep(p);
+        if let Some((seq, p)) = page.try_read_at() {
+            SEEN.keep(seq, p);
             return p;
         }
         core::hint::spin_loop();
     }
-    last().unwrap_or_default()
-}
-
-/// The last reading kept (`None` before the first).
-fn last() -> Option<Params> {
-    // (the slot in use is rewritten only after the other has taken its place, so a few looks find a whole one)
-    (0..100).find_map(|_| SEEN[SEEN_AT.load(Ordering::Acquire)].try_read())
-}
-
-fn keep(p: Params) {
-    if last().is_some_and(|s| s.generation == p.generation) || SEEING.swap(true, Ordering::Acquire)
-    {
-        return;
-    }
-    let other = 1 - SEEN_AT.load(Ordering::Relaxed);
-    SEEN[other].write(p);
-    SEEN_AT.store(other, Ordering::Release);
-    SEEING.store(false, Ordering::Release);
+    SEEN.get()
 }
 
 /// The wall time, nanoseconds since the epoch.
