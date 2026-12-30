@@ -14,7 +14,7 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -37,7 +37,6 @@ use shell_core::{may_pass_on, Held};
 const BANNER: &[u8] = b"riscv-os S4 ready\n";
 const HELP: &str =
     "builtins: cd pwd exit help halt\nprograms: ls cat echo probe spin hog bomb ipchog\n";
-const KILLED: i32 = -130;
 
 /// What a `Stream` the shell hands to `ish` stands for (0, 1 and 2 are the terminal).
 enum Obj {
@@ -103,9 +102,6 @@ struct Os {
     proc_root: Option<Fs>,
     /// The shell's connection to the process server (SGN6; 0: none, and then it starts no program): what it starts is reserved on it.
     pidd: u64,
-    /// The programs of the shell's own that catch or ignore SIGINT (the process server says so, SGN7): Ctrl-C is passed on to them as a
-    /// signal, and the console server does not end them.
-    handles_int: BTreeSet<u32>,
     jobs: u64,
     /// The private directory just made for the program being started (taken by `spawn`).
     new_tmp: Option<Vec<u8>>,
@@ -121,11 +117,8 @@ struct Os {
     /// Pipelines the terminal stopped (Ctrl-Z) or `bg` set running again (SIG2): the job table of `jobs`, `fg` and `bg`.
     job_table: Vec<JobEntry>,
     next_job: u32,
-    /// Ctrl-Z arrived (the console server's `JobStop`): the wait for the foreground job stops it.
-    stop_req: bool,
     /// The number of the job `fg` brought back: if it is stopped again it keeps its number.
     resumed_job: Option<u32>,
-    killed: bool,
     /// The session's profile (UV5): its program grants replace `/etc/trusted`, and its identity is in every program's environment.
     session_env: Vec<(String, String)>,
     /// The profile's quota (none without a profile or without a `quota` key): what each program's account at a file server may use.
@@ -140,8 +133,19 @@ struct Os {
     late_interrupt: bool,
     /// There is a console server: interactive mode.
     interactive: bool,
-    /// The pids of the foreground job (the stages of the running pipeline), for Ctrl-C.
-    fg_pids: Vec<u32>,
+    /// The shell's own PID and group.
+    pid: u32,
+    /// The process group that has the terminal in place of the shell's (0: the shell's has it), and the programs of the shell's in
+    /// it, which make up the foreground job.
+    fg_group: u32,
+    fg_members: Vec<u32>,
+    /// The group the stages of the pipeline being started join (0: the next stage makes one), and whether it is the foreground one.
+    stage_group: u32,
+    stage_fg: bool,
+    /// Ctrl-C was typed as the foreground job was being started: its group gets SIGINT when all of it is there.
+    early_int: bool,
+    /// The terminal hung up: no more is read from it, and the shell ends when its foreground job has.
+    hung: bool,
     /// Programs may start programs (OD118): the default; each program's channel is below.
     spawn_grant: bool,
     /// The spawn channel of each running program, by pid, and the programs started by programs (the handle of each, by pid, indexed by the chain's root).
@@ -523,6 +527,8 @@ fn host_err(e: impl Into<i32>) -> HostError {
 struct JobEntry {
     id: u32,
     pids: Vec<u32>,
+    /// Its process group.
+    pgrp: u32,
     running: bool,
     /// The terminal mode the program had set when it was stopped.
     mode: Option<u8>,
@@ -536,6 +542,7 @@ impl Os {
     /// Put the terminal in raw mode, where the shell edits the line itself and Ctrl-C is an event (no echo, no line
     /// editing in the console server).
     fn go_raw(&mut self) {
+        self.settle_terminal();
         if self.interactive && !self.raw {
             self.raw = self.control(Control::SetMode(ctl::mode::ISIG), &[]);
         }
@@ -549,61 +556,149 @@ impl Os {
         }
     }
 
-    /// Look at the control channel without waiting: an interrupt event sets the flag.
+    /// The terminal's news (`proto::console::owner`), taken.
+    fn owner_news(&mut self) -> u32 {
+        if !self.interactive {
+            return 0;
+        }
+        let bits = sys::object_signals(self.ctl).a1 as u32 & ctl::owner::ALL;
+        if bits != 0 {
+            sys::object_signal(self.ctl, bits, 0);
+        }
+        bits
+    }
+
+    /// Act on the terminal's news while something runs.
+    fn hear(&mut self, news: u32) {
+        // (a job that has the terminal has had its SIGINT from it: the key is news for the shell only when its own code runs)
+        if news & ctl::owner::INTERRUPT != 0 && !self.foreground_runs() {
+            self.interrupt = true;
+        }
+        // (the escape key: the terminal has ended the foreground group; a program of the job's that has left the group is ended
+        // here, by its handle)
+        if news & ctl::owner::ESCAPE != 0 && self.foreground_runs() {
+            self.kill_foreground();
+        }
+        if news & ctl::owner::HANGUP != 0 {
+            (self.hung, self.interrupt) = (true, true);
+        }
+    }
+
+    /// Look at the terminal without waiting.
     fn poll_ctl(&mut self) {
         if !self.interactive {
             return;
         }
-        loop {
-            let mut rb = [0u8; 16];
-            let r = sys::channel_read(
-                self.ctl,
-                rb.as_mut_ptr(),
-                rb.len(),
-                core::ptr::null_mut(),
-                0,
-            );
-            if r.status != 0 {
+        let news = self.owner_news();
+        self.hear(news);
+        // (the window's size is asked for when it is wanted: what says it changed is only read off the channel)
+        let mut rb = [0u8; 16];
+        while sys::channel_read(
+            self.ctl,
+            rb.as_mut_ptr(),
+            rb.len(),
+            core::ptr::null_mut(),
+            0,
+        )
+        .status
+            == 0
+        {}
+    }
+
+    /// Whether programs get process groups of their own and the terminal.
+    fn job_control(&self) -> bool {
+        self.interactive && self.pidd != 0
+    }
+
+    /// Whether `pid` is a program of the shell's that has not ended.
+    fn runs(&self, pid: u32) -> bool {
+        self.procs
+            .get(&pid)
+            .is_some_and(|&h| sys::object_wait(h, signals::TERMINATED, 0).status != 0)
+    }
+
+    fn stopped(&self, pid: u32) -> bool {
+        self.procs
+            .get(&pid)
+            .is_some_and(|&h| sys::object_signals(h).a1 as u32 & signals::STOPPED != 0)
+    }
+
+    fn foreground_runs(&self) -> bool {
+        self.fg_members.iter().any(|&p| self.runs(p))
+    }
+
+    /// The terminal is the shell's again.
+    fn take_terminal(&mut self) {
+        if self.fg_group != 0 {
+            // (the shell ignores SIGTTOU, so it takes it from the background)
+            rt::pid::tcsetpgrp(self.pidd, self.pid).ok();
+            self.fg_group = 0;
+            self.fg_members.clear();
+        }
+    }
+
+    /// Take the terminal back if the foreground job has ended.
+    fn settle_terminal(&mut self) {
+        if !self.foreground_runs() {
+            self.take_terminal();
+        }
+    }
+
+    /// A program of the pipeline being started, not yet made (the process server has its reservation): it joins the pipeline's
+    /// group, or leads a new one, which gets the terminal if this is the foreground pipeline.
+    fn place(&mut self, pid: u32) {
+        // (a group whose members have all gone cannot be joined: this one leads another)
+        if self.stage_group == 0 || rt::pid::setpgid(self.pidd, pid, self.stage_group).is_err() {
+            if rt::pid::setpgid(self.pidd, pid, pid).is_err() {
                 return;
             }
-            match ctl::decode_event(&rb[..r.a1]) {
-                Some(ctl::Event::Interrupt) => self.interrupt = true,
-                Some(ctl::Event::JobInterrupt) => self.sigint_foreground(),
-                Some(ctl::Event::JobQuit) => self.quit_foreground(),
-                Some(ctl::Event::JobStop) => self.stop_req = true,
-                Some(ctl::Event::Hangup) => self.hangup_foreground(),
-                _ => {}
+            self.stage_group = pid;
+            if self.stage_fg && rt::pid::tcsetpgrp(self.pidd, pid).is_ok() {
+                self.fg_group = pid;
+                self.fg_members.clear();
+                // (a Ctrl-C from before the group had the terminal reached the shell alone: the job gets it when it is all there)
+                let news = self.owner_news();
+                self.early_int |= news & ctl::owner::INTERRUPT != 0;
+                self.hear(news & !ctl::owner::INTERRUPT);
+            }
+        }
+        if self.stage_fg {
+            self.fg_members.push(pid);
+        }
+    }
+
+    /// SIGKILL to the foreground job.
+    fn kill_foreground(&mut self) {
+        rt::pid::kill(self.pidd, -(self.fg_group as i32), 9).ok();
+        for p in &self.fg_members {
+            if let Some(&h) = self.procs.get(p) {
+                sys::process_kill(h, -1);
             }
         }
     }
 
-    /// Ctrl-C reached a running job: the console server has ended the programs on the list it was given; the ones that handle
-    /// SIGINT were kept off it, and get the signal here.
-    fn sigint_foreground(&mut self) {
-        // (the console server also leaves the byte 0x03 on the terminal to wake an idle shell: it is swallowed when the job ends)
-        self.killed = true;
-        for pid in self.fg_pids.clone() {
-            if self.handles_int.contains(&pid) {
-                rt::pid::kill(self.pidd, pid as i32, 2).ok();
+    /// Whether the terminal has stopped the foreground job (SIG2): none of it runs and some of it is stopped.
+    fn job_stopped(&self) -> bool {
+        let mut any = false;
+        for &p in &self.fg_members {
+            if self.runs(p) {
+                if !self.stopped(p) {
+                    return false;
+                }
+                any = true;
             }
         }
+        any
     }
 
-    /// Ctrl-Z reached a running job (SIG2): stop every program of the foreground job (`process_suspend`) and keep them as a job
-    /// of the table. `false` if there is nothing to stop.
-    fn stop_foreground(&mut self) -> bool {
+    /// Keep the stopped foreground job in the job table and take the terminal back.
+    fn keep_stopped_job(&mut self) {
         let pids: Vec<u32> = self
-            .fg_pids
+            .fg_members
             .iter()
             .copied()
             .filter(|p| self.procs.contains_key(p))
             .collect();
-        if pids.is_empty() {
-            return false;
-        }
-        for p in &pids {
-            sys::process_suspend(self.procs[p]);
-        }
         // the program's terminal mode goes with the job: `fg` puts it back
         let mode = self
             .control_query(Control::GetMode)
@@ -617,10 +712,11 @@ impl Os {
         self.job_table.push(JobEntry {
             id,
             pids,
+            pgrp: self.fg_group,
             running: false,
             mode,
         });
-        true
+        self.take_terminal();
     }
 
     fn job_name(&self, pids: &[u32]) -> String {
@@ -631,86 +727,13 @@ impl Os {
         names.join(" | ")
     }
 
-    /// Ctrl-\\ reached a running job: the console server has ended the programs on the list it was given, and the shell ends the
-    /// rest, handlers or not (the key does not ask the program: a program that holds Ctrl-C off cannot hold the console, T149).
-    fn quit_foreground(&mut self) {
-        for pid in self.fg_pids.clone() {
-            if let Some(&h) = self.procs.get(&pid) {
-                sys::process_kill(h, -2003);
-            }
-        }
-    }
-
-    /// The terminal hung up while a job runs: SIGHUP to every program of the foreground job and of what it started. The process server
-    /// applies it: the default ends a program (killed by SIGHUP, `-2001`), a handler runs, one that ignores it stays, as under `nohup`.
-    /// The console server ends the session on the event of the last program's end, with no grace timer, and kills what is left when the
-    /// shell lets go of the control channel.
-    fn hangup_foreground(&mut self) {
-        // (each program of the job, and what its chain has started: looked up by pid, never a walk of every program)
-        for &root in &self.fg_pids {
-            let chain = self.chains.chain(root).collect::<Vec<u32>>();
-            for pid in core::iter::once(root).chain(chain) {
-                rt::pid::kill(self.pidd, pid as i32, 1).ok();
-            }
-        }
-    }
-
-    /// The programs of the foreground job that do not handle SIGINT: what the console server may end on Ctrl-C.
-    fn register_foreground(&mut self) -> bool {
-        let job_rights = ProcessRights::KILL.bits() | Rights::WAIT.0 | Rights::TRANSFER.0;
-        let hs: Vec<u64> = self
-            .fg_pids
-            .iter()
-            .filter(|&pid| !self.handles_int.contains(pid))
-            .filter_map(|pid| self.procs.get(pid).copied())
-            .collect();
-        let dups: Vec<u64> = hs.iter().filter_map(|&p| dup(p, job_rights)).collect();
-        if dups.len() != hs.len() {
-            close_all(&dups);
-            return false;
-        }
-        if dups.is_empty() {
-            // (a job runs, and none of it is for the console server to end)
-            return self.control(Control::HoldForeground, &[]);
-        }
-        // The first message of handles a message carries replaces the set and the rest are added to it, so a job of any number of programs
-        // (a pipeline of hundreds of stages) is wholly Ctrl-C's. A chunk that fails closes the duplicates not yet sent.
-        let mut sent = 0;
-        for (i, chunk) in dups.chunks(rt::abi::limits::MAX_MSG_HANDLES).enumerate() {
-            let what = if i == 0 {
-                Control::SetForeground
-            } else {
-                Control::AddForeground
-            };
-            sent += chunk.len();
-            if !self.control(what, chunk) {
-                close_all(&dups[sent..]);
-                return false;
-            }
-        }
-        true
-    }
-
-    /// What the process server has said (never blocks): that a program of the shell's now catches or ignores SIGINT, or no longer
-    /// does. (What else it says of the shell itself is not kept.)
+    /// What the process server has said (never blocks). The shell watches its programs by their handles, so nothing of it is kept.
     fn read_pushes(&mut self) {
-        let mut changed = false;
         // (a few per pass: the connection stays readable, and comes round again behind what else is ready)
         for _ in 0..8 {
-            let Some(p) = rt::pid::pushed(self.pidd) else {
+            if rt::pid::pushed(self.pidd).is_none() {
                 break;
-            };
-            if let rt::pid::Push::Int { child, handled } = p {
-                let was = if handled {
-                    !self.handles_int.insert(child)
-                } else {
-                    self.handles_int.remove(&child)
-                };
-                changed |= was != handled && self.fg_pids.contains(&child);
             }
-        }
-        if changed && self.interactive {
-            self.register_foreground();
         }
     }
 
@@ -726,33 +749,6 @@ impl Os {
         }
     }
 
-    /// After a Ctrl-C killed a job the console server also sends the one-byte 0x03 that wakes an
-    /// idle shell; this shell has already reported, so swallow it (bounded wait).
-    fn swallow_interrupt(&mut self) {
-        let deadline = sys::clock_get() + 500;
-        loop {
-            if let Some(i) = self.inbuf.iter().position(|&b| b == 0x03) {
-                self.inbuf.remove(i);
-                return;
-            }
-            if sys::clock_get() >= deadline {
-                return;
-            }
-            let w = sys::object_wait(self.tty, signals::READABLE | signals::PEER_CLOSED, deadline);
-            if w.status != 0 {
-                return;
-            }
-            let mut buf = [0u8; 64];
-            let r = sys::socket_read(self.tty, buf.as_mut_ptr(), buf.len());
-            match r.status() {
-                Some(Status::Ok) => self.inbuf.extend_from_slice(&buf[..r.a1]),
-                Some(Status::ShouldWait) => {}
-                _ => return,
-            }
-        }
-    }
-
-    /// Register (or clear, with no handles) the foreground job; true when acknowledged.
     /// `GetMode` and `GetSize`: the console server's answer (its reply carries a value).
     fn control_query(&mut self, what: Control) -> Option<u32> {
         self.txid = self.txid.wrapping_add(1);
@@ -861,12 +857,8 @@ impl Os {
         } else {
             -1
         };
-        if code == KILLED {
-            self.killed = true;
-        }
         sys::handle_close(h);
         self.orphan_chain(pid);
-        self.handles_int.remove(&pid);
         self.drop_broker(pid);
         self.cleanup_tmp(pid);
         // (waited for: the process server lets its entry go; one the shell did not start is its starter's to reap)
@@ -1277,7 +1269,7 @@ impl Os {
                 // the terminal belongs to the foreground job: a program of its chains may read and set the mode and read the
                 // size; the shell puts the mode back when the job ends
                 let root = self.chains.broker(asker).map_or(0, |b| b.root);
-                let (st, v) = if !self.interactive || !self.fg_pids.contains(&root) {
+                let (st, v) = if !self.interactive || !self.fg_members.contains(&root) {
                     (proto::file::status::BAD_REQUEST, 0)
                 } else {
                     match what {
@@ -1442,11 +1434,11 @@ impl Os {
 
     /// Sleep until something the shell serves happens: a program ends (`extra`, and the ones programs started), a program sends a spawn request, a pump
     /// has news, or `deadline` (capped, so that what the shell does not watch, the console server's events, is looked at too); what is ready is served.
-    fn idle(&mut self, extra: &[u64], deadline: u64) {
+    fn idle(&mut self, extra: &[(u64, u32)], deadline: u64) {
         let until = deadline.min(sys::clock_get() + 100);
         let mut bound = 0;
-        for (i, &h) in extra.iter().enumerate() {
-            if self.watch(h, signals::TERMINATED, KEY_WAIT | i as u64) {
+        for (i, &(h, mask)) in extra.iter().enumerate() {
+            if self.watch(h, mask, KEY_WAIT | i as u64) {
                 bound = i + 1;
             }
         }
@@ -1454,6 +1446,25 @@ impl Os {
         for i in 0..bound {
             self.unwatch(KEY_WAIT | i as u64);
         }
+    }
+
+    /// Wait for the program of `h`, the rest of its job (an end, a stop, a going on), the terminal's news or what there is to serve.
+    fn idle_on_job(&mut self, h: u64) {
+        let mut on = alloc::vec![(h, signals::TERMINATED)];
+        if self.interactive {
+            on.push((self.ctl, ctl::owner::ALL));
+        }
+        for &p in &self.fg_members {
+            if let Some(&m) = self.procs.get(&p).filter(|_| self.runs(p)) {
+                let next = if self.stopped(p) {
+                    signals::RESUMED
+                } else {
+                    signals::STOPPED
+                };
+                on.push((m, signals::TERMINATED | next));
+            }
+        }
+        self.idle(&on, u64::MAX);
     }
 
     fn add_obj(&mut self, o: Obj) -> Stream {
@@ -2403,9 +2414,9 @@ impl Os {
                 } else {
                     0
                 };
-                // (a program of the shell's own: it is told what it does about Ctrl-C)
+                // (a program of the shell's own: what the shell ignores for itself it does not)
                 if parent.is_none() {
-                    flags |= proto::pid::reserve::WATCH_INT;
+                    flags |= proto::pid::reserve::DEFAULTS;
                 }
                 match rt::pid::reserve(self.pidd, flags) {
                     Ok(r) => r,
@@ -2425,6 +2436,10 @@ impl Os {
         }
         // (the shell's own reservation: a requester's says 0, and its entry is the requester's to let go)
         let own_pid = registration.pid;
+        // (before the program is made, so that a key typed from here on reaches it: what is sent to a reservation is kept)
+        if parent.is_none() && self.job_control() {
+            self.place(own_pid);
+        }
         forward.push(registration.take_conn());
         self.txid = self.txid.wrapping_add(1);
         let r = rt::launch::spawn_via(
@@ -2543,16 +2558,15 @@ impl Host for Os {
         };
         loop {
             self.serve();
-            // (what the console server says about Ctrl-C reaches the programs that handle it; not while the shell edits a line:
-            // there the terminal read takes its own events)
             self.poll_ctl();
             if sys::object_wait(h, signals::TERMINATED, 0).status == 0 {
                 break;
             }
-            if core::mem::take(&mut self.stop_req) && self.stop_foreground() {
+            if self.fg_members.contains(&pid.0) && self.job_stopped() {
+                self.keep_stopped_job();
                 return STOPPED_STATUS;
             }
-            self.idle(&[h], u64::MAX);
+            self.idle_on_job(h);
         }
         self.service_pumps();
         self.procs.remove(&pid.0);
@@ -2864,6 +2878,9 @@ impl Host for Os {
         if !self.inbuf.is_empty() {
             return TermIn::Bytes(core::mem::take(&mut self.inbuf));
         }
+        if self.hung {
+            return TermIn::Gone;
+        }
         // an interrupt that came with typed bytes: if the command those bytes made did not take it (`interrupted`, a wait), it is
         // for the line being edited
         if core::mem::take(&mut self.late_interrupt) && core::mem::take(&mut self.interrupt) {
@@ -2879,7 +2896,7 @@ impl Host for Os {
             }
             let ctl_watched = self.watch(
                 self.ctl,
-                signals::READABLE | signals::PEER_CLOSED,
+                signals::READABLE | signals::PEER_CLOSED | ctl::owner::ALL,
                 KEY_WAIT | 2,
             );
             // (a background job may ask for a program, or write a redirected file, while the shell waits for a key: they are on the port too, and
@@ -2892,7 +2909,25 @@ impl Host for Os {
             if w != 0 && w != Status::TimedOut.code() {
                 return TermIn::Gone;
             }
-            // the control channel first: an interrupt event is not typed text
+            // the terminal's news first: an interrupt is not typed text. (At the prompt the escape key is nothing: the shell's group is
+            // never its target, and there is no job.)
+            let news = self.owner_news();
+            if news & ctl::owner::HANGUP != 0 {
+                self.hung = true;
+                return TermIn::Gone;
+            }
+            if news & ctl::owner::INTERRUPT != 0 {
+                // what was typed before the Ctrl-C comes first (the news travels apart from the bytes the console server wrote
+                // to the terminal socket ahead of it)
+                self.read_ahead();
+                if self.inbuf.is_empty() {
+                    return TermIn::Interrupt;
+                }
+                // (`interrupt` is what a command that runs now sees, so a Ctrl-C typed with the command still ends it)
+                self.interrupt = true;
+                self.late_interrupt = true;
+                return TermIn::Bytes(core::mem::take(&mut self.inbuf));
+            }
             let mut rb = [0u8; 16];
             let c = sys::channel_read(
                 self.ctl,
@@ -2901,24 +2936,7 @@ impl Host for Os {
                 core::ptr::null_mut(),
                 0,
             );
-            if c.status == 0 {
-                match ctl::decode_event(&rb[..c.a1]) {
-                    Some(ctl::Event::Interrupt) => {
-                        // what was typed before the Ctrl-C comes first (the event travels on its own channel and can be
-                        // read before bytes the console server wrote to the terminal socket ahead of it)
-                        self.read_ahead();
-                        if self.inbuf.is_empty() {
-                            return TermIn::Interrupt;
-                        }
-                        // (`interrupt` is what a command that runs now sees, so a Ctrl-C typed with the command still ends it)
-                        self.interrupt = true;
-                        self.late_interrupt = true;
-                        return TermIn::Bytes(core::mem::take(&mut self.inbuf));
-                    }
-                    Some(ctl::Event::Hangup) => return TermIn::Gone,
-                    _ => {}
-                }
-            } else if !matches!(c.status(), Some(Status::ShouldWait)) {
+            if c.status != 0 && !matches!(c.status(), Some(Status::ShouldWait)) {
                 return TermIn::Gone; // the console server closed the channel
             }
             let mut buf = [0u8; 256];
@@ -2954,41 +2972,29 @@ impl Host for Os {
         core::mem::take(&mut self.interrupt)
     }
 
-    fn started(&mut self, pids: &[Pid]) -> bool {
-        if !self.interactive {
-            return true; // no console server: nothing to register with
+    fn pipeline(&mut self, foreground: bool) {
+        if self.job_control() {
+            self.settle_terminal();
+            self.stage_fg = foreground;
+            self.stage_group = if foreground { self.fg_group } else { 0 };
         }
-        // register the job (duplicates with only KILL|WAIT|TRANSFER; not the programs that handle SIGINT)
-        let hs: Vec<u64> = pids
-            .iter()
-            .filter_map(|p| self.procs.get(&p.0).copied())
-            .collect();
-        self.fg_pids = pids.iter().map(|p| p.0).collect();
-        let registered = if hs.len() == pids.len() && !hs.is_empty() {
-            self.register_foreground()
-        } else {
-            false
-        };
-        if !registered {
-            // Without a registration Ctrl-C could not reach the job and the wait would never end: do not run it.
-            return false;
+    }
+
+    fn started(&mut self, _pids: &[Pid]) -> bool {
+        if !self.job_control() {
+            return true;
         }
-        // A Ctrl-C typed before the registration was acknowledged reached the console server while it had no job to kill,
-        // but its 0x03 byte is already waiting on the terminal: honour it now (this closes the start-gate race, T31).
-        self.read_ahead();
+        // A Ctrl-C from before the job had the terminal reached the shell alone: the group gets it now that all of it is there.
         self.poll_ctl();
-        let early = self.inbuf.iter().position(|&b| b == 0x03);
-        if let Some(i) = early {
-            self.inbuf.remove(i);
-        }
-        if early.is_some() || self.interrupt {
-            // (in raw mode the console server reports the interrupt as an event and does not echo it)
+        let typed = core::mem::take(&mut self.early_int);
+        if typed || self.interrupt {
+            // (in raw mode the console server does not echo it)
             if self.interrupt {
                 self.say(b"^C\r\n");
             }
             self.interrupt = false;
-            for &p in &hs {
-                sys::process_kill(p, KILLED);
+            if self.fg_group != 0 {
+                rt::pid::kill(self.pidd, -(self.fg_group as i32), 2).ok();
             }
         }
         true
@@ -3061,11 +3067,7 @@ impl Host for Os {
         if !foreground && self.job_table[at].running {
             return Err(format!("{}: already running", self.job_table[at].id));
         }
-        for p in &self.job_table[at].pids {
-            if let Some(&h) = self.procs.get(p) {
-                sys::process_resume(h);
-            }
-        }
+        let pgrp = self.job_table[at].pgrp;
         let stages: Vec<(Pid, String)> = self.job_table[at]
             .pids
             .iter()
@@ -3075,13 +3077,19 @@ impl Host for Os {
             let e = self.job_table.remove(at);
             self.resumed_job = Some(e.id);
             // the terminal is the job's again, in the mode it left it
+            if rt::pid::tcsetpgrp(self.pidd, pgrp).is_ok() {
+                self.fg_group = pgrp;
+                self.fg_members.clone_from(&e.pids);
+            }
             self.go_cooked();
             if let Some(m) = e.mode {
                 self.control(Control::SetMode(m), &[]);
             }
             let name = self.job_name(&e.pids);
             self.say(format!("{name}\r\n").as_bytes());
+            rt::pid::kill(self.pidd, -(pgrp as i32), 18).ok();
         } else {
+            rt::pid::kill(self.pidd, -(pgrp as i32), 18).ok();
             self.job_table[at].running = true;
             let name = self.job_name(&self.job_table[at].pids);
             let id = self.job_table[at].id;
@@ -3091,7 +3099,6 @@ impl Host for Os {
     }
 
     fn finished(&mut self) {
-        self.stop_req = false;
         self.resumed_job = None;
         // a program's redirected output arrives a moment after it ends: let the files be stored before the next command
         let until = sys::clock_get() + 2000;
@@ -3101,15 +3108,10 @@ impl Host for Os {
                 io::nap(2);
             }
         }
-        if self.interactive {
-            self.control(Control::ClearForeground, &[]);
-        }
-        self.fg_pids.clear();
-        if self.killed {
-            self.killed = false;
-            self.swallow_interrupt();
-        }
-        self.interrupt = false;
+        self.settle_terminal();
+        // (a Ctrl-C that reached the job is not the next command's)
+        self.owner_news();
+        self.interrupt = self.hung;
         self.go_raw();
     }
 
@@ -3330,12 +3332,15 @@ pub fn app_main() -> i32 {
     // the process server: the shell waits for its programs by their handles, so it is told of no child's end; an interactive one is
     // not ended by what is sent to its group (Ctrl-C's signals are its jobs' to take)
     let pidd = env.handle(Role::Process).unwrap_or(0);
+    let mut own_pid = 0;
     if pidd != 0 {
-        if rt::pid::hello_no_events(pidd).is_err() {
+        let Ok(me) = rt::pid::hello_no_events(pidd) else {
             return 6;
-        }
+        };
+        own_pid = me.pid;
         if ctl_ch.is_some() {
-            let ignored = [2u32, 3, 15, 20, 21, 22]
+            // (SIGHUP too: the shell is told of a hang-up and ends when its foreground job has)
+            let ignored = [1u32, 2, 3, 15, 20, 21, 22]
                 .iter()
                 .fold(0u64, |m, s| m | 1 << (s - 1));
             rt::pid::sets(pidd, 0, ignored, 0).ok();
@@ -3365,7 +3370,6 @@ pub fn app_main() -> i32 {
         dev: env.handle(Role::DevDir).map(Fs::new),
         proc_root: env.handle(Role::ProcDir).map(Fs::new),
         pidd,
-        handles_int: BTreeSet::new(),
         jobs: 0,
         new_tmp: None,
         tmp_of: BTreeMap::new(),
@@ -3377,16 +3381,20 @@ pub fn app_main() -> i32 {
         cmdlines: BTreeMap::new(),
         job_table: Vec::new(),
         next_job: 1,
-        stop_req: false,
         resumed_job: None,
-        killed: false,
         session_env: Vec::new(),
         confined: Vec::new(),
         raw: false,
         interrupt: false,
         late_interrupt: false,
         interactive: ctl_ch.is_some(),
-        fg_pids: Vec::new(),
+        pid: own_pid,
+        fg_group: 0,
+        fg_members: Vec::new(),
+        stage_group: 0,
+        stage_fg: false,
+        early_int: false,
+        hung: false,
         spawn_grant: true,
         chains: shell_core::chains::Chains::new(),
         pending_broker: None,

@@ -30,6 +30,9 @@
 //! | `TICKET` | a process | the server's end of a ticket | `x[0]`: the koid of the end the ticket is to arrive at | |
 //! | `WHO` | a process | the ticket | `x[0]`: the koid of the end it arrived at | `a`: the PID that asked for it, if it was for that end, it still lives and the caller's view holds it |
 //! | `FORWARD` | a process | | `a`: a child's PID: signals to the caller are the child's from now on | |
+//! | `TERMINAL` | a root-scope process (`sessiond`) | the server's end of the terminal's channel ([`ttysig`]) | `a`: the PID of a session leader: its session gets the terminal (`TIOCSCTTY`), its group the foreground | |
+//! | `TCSETPGRP` | a process | | `a`: a group of the caller's session: it is the terminal's foreground group | |
+//! | `TCGETPGRP` | a process | | | `a`: the foreground group (0: not in view) |
 //!
 //! **What the server writes to a process's connection** unasked (the replies to its calls are never in the queue, so whatever is there to
 //! read is one of these): a [`Reply`] with `txid` 0 and `status` a [`push`] code. A signal stays pending until the process says `ACK`; if
@@ -74,6 +77,23 @@ pub mod op {
     pub const TICKET: u16 = 18;
     pub const WHO: u16 = 19;
     pub const FORWARD: u16 = 20;
+    pub const TERMINAL: u16 = 21;
+    pub const TCSETPGRP: u16 = 22;
+    pub const TCGETPGRP: u16 = 23;
+}
+
+/// **The terminal's channel** (SGN10): one end is `consoled`'s, the other `pidd`'s ([`op::TERMINAL`]). No message is written on it. `consoled`
+/// sets these user bits on `pidd`'s end (`object_signal_peer`, which is never refused and never full, so a key's signal is never lost) and
+/// `pidd` clears them and sends the signal to the terminal's foreground process group. A bit set twice before `pidd` looks is one signal.
+pub mod ttysig {
+    /// The terminal hung up: SIGHUP to the session's leader and the foreground group, then SIGCONT to their stopped members.
+    pub const HUP: u32 = 1 << 24;
+    pub const INT: u32 = 1 << 25;
+    pub const QUIT: u32 = 1 << 26;
+    pub const TSTP: u32 = 1 << 27;
+    /// The escape key: SIGKILL to the foreground group, never to the session leader's.
+    pub const KILL: u32 = 1 << 28;
+    pub const ALL: u32 = HUP | INT | QUIT | TSTP | KILL;
 }
 
 /// The flags of `SIGNAL`.
@@ -98,9 +118,8 @@ pub mod push {
     pub const STOPPED: i32 = 5;
     /// `a`: the child.
     pub const CONTINUED: i32 = 6;
-    /// `a`: the child (reserved with [`super::reserve::WATCH_INT`]), `b`: 1 if it now handles or ignores SIGINT.
-    pub const INT: i32 = 7;
     /// `a`: the child, `b`: its process group now.
+    /// (7 was the report of a child that handles SIGINT, retired by SGN10.)
     pub const MOVED: i32 = 8;
 }
 
@@ -108,7 +127,7 @@ pub mod push {
 pub mod hello {
     /// The request carries the caller's signal sets: a program's start is one call.
     pub const SETS: u16 = 1;
-    /// The caller reads no events of its children (it waits on their handles): it is written none but [`super::push::INT`].
+    /// The caller reads no events of its children (it waits on their handles): it is written none.
     pub const NO_EVENTS: u16 = 2;
 }
 
@@ -122,8 +141,8 @@ pub mod reserve {
     pub const NEW_SESSION: u16 = 4;
     /// The server reaps it when it ends.
     pub const AUTOREAP: u16 = 8;
-    /// Tell the parent when the child starts or stops handling SIGINT.
-    pub const WATCH_INT: u16 = 16;
+    /// The new process ignores and blocks nothing, whatever its parent does.
+    pub const DEFAULTS: u16 = 16;
 }
 
 /// Statuses (0 is success).
@@ -143,6 +162,12 @@ pub mod status {
     pub const PERMISSION: i32 = 7;
     /// `SETPGID` of a child that runs its own image (EACCES).
     pub const ACCESS: i32 = 8;
+    /// The caller's session has no controlling terminal (ENOTTY).
+    pub const NO_TERMINAL: i32 = 9;
+    /// `TCSETPGRP` from a background group: SIGTTOU was sent to it; ask again once it goes on (EINTR where it is caught).
+    pub const BACKGROUND: i32 = 10;
+    /// `TCSETPGRP` from an orphaned background group, which no signal could ever set going again (EIO).
+    pub const ORPHANED: i32 = 11;
 }
 
 pub mod disposition {

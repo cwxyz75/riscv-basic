@@ -210,6 +210,7 @@ impl<H: Host> Shell<H> {
             let last_out = self.sink_stream(&out_sink, &mut drains, &mut to_close)?;
             let err = self.sink_stream(&err_sink, &mut drains, &mut to_close)?;
             let stdin = self.io.stdin;
+            self.host.pipeline(false);
             let started = self.start_ext(&resolved, stdin, last_out, err);
             self.close_all(&to_close);
             let pids = match started {

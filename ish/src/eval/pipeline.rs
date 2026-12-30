@@ -489,6 +489,7 @@ impl<H: Host> Shell<H> {
         let err_sink = self.io.stderr.clone();
         let last_out = self.sink_stream(&out_sink, &mut drains, &mut to_close)?;
         let err = self.sink_stream(&err_sink, &mut drains, &mut to_close)?;
+        self.host.pipeline(true);
         let started = self.start_ext(&ext, first_in, last_out, err);
         self.close_all(&to_close);
         if feed.is_some() {
@@ -544,6 +545,7 @@ impl<H: Host> Shell<H> {
             .map_err(|e| error(&format!("cannot make a pipe: {}", e.message())))?;
         let err_sink = self.io.stderr.clone();
         let err = self.sink_stream(&err_sink, &mut drains, &mut to_close)?;
+        self.host.pipeline(true);
         let started = self.start_ext(&ext, first_in, wr, err);
         self.host.close(wr);
         self.close_all(&to_close);

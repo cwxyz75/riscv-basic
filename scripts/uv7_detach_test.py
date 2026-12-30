@@ -39,6 +39,7 @@ def main():
         b"detach| reattached: the screen state is shown again",
         b"detach| the new backend's Ctrl-C reached the job",
         b"detach| the shell answers the new backend",
+        b"detach| hangup: SIGHUP ended the job",
         b"detach| hangup: acknowledged, the shell ended",
         b"detach| job processes after the hangup: 0",
     ]

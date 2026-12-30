@@ -249,6 +249,18 @@ fn spawn_defaults_to_granted_and_can_be_turned_off() {
         p("").unwrap().spawn,
         "the grant is on unless the profile says otherwise"
     );
+    // the escape key (OD436): Ctrl-] unless the profile names another control key, or none
+    assert_eq!(p("").unwrap().escape_key, Some(0x1d));
+    assert_eq!(p(r#","escape_key":"^]""#).unwrap().escape_key, Some(0x1d));
+    assert_eq!(p(r#","escape_key":"^^""#).unwrap().escape_key, Some(0x1e));
+    assert_eq!(p(r#","escape_key":"^x""#).unwrap().escape_key, Some(0x18));
+    assert_eq!(p(r#","escape_key":"none""#).unwrap().escape_key, None);
+    for bad in [
+        r#""x""#, r#""^""#, r#""^1""#, r#""^@""#, r#""^H""#, r#""^I""#, r#""^J""#, r#""^M""#,
+        r#""^[""#, r#""^AB""#, r#""""#, "29", "false",
+    ] {
+        assert!(p(&format!(r#","escape_key":{bad}"#)).is_err(), "{bad}");
+    }
     assert!(p(r#","spawn":true"#).unwrap().spawn);
     assert!(!p(r#","spawn":false"#).unwrap().spawn);
     assert!(p(r#","spawn":"no""#).is_err(), "a string is not a boolean");

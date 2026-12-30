@@ -369,20 +369,17 @@ fn a_signal_is_pending_until_acknowledged() {
     assert_eq!(messages(&mut t), [(p, Message::Signal(INT)), (p, m)]);
 }
 
-/// A shell hears when a child starts or stops handling SIGINT.
+/// A shell's own programs start with nothing ignored or blocked, whatever it ignores for itself.
 #[test]
-fn a_watching_parent_hears_who_handles_sigint() {
+fn a_reservation_with_defaults_takes_no_set_from_its_parent() {
     let mut t = Table::new(()).unwrap();
     let sh = run(&mut t, INIT, 0);
-    t.no_events(sh);
-    let a = run(&mut t, sh, flags::WATCH_INT);
-    let told = |handled| [(sh, Message::Int { child: a, handled })];
-    t.set_sets(a, bit(INT), 0, 0).unwrap();
-    assert_eq!(messages(&mut t), told(true));
-    t.set_sets(a, bit(INT), 0, bit(TERM)).unwrap();
-    assert_eq!(messages(&mut t), []);
-    t.set_sets(a, 0, 0, 0).unwrap();
-    assert_eq!(messages(&mut t), told(false));
+    t.set_sets(sh, 0, bit(INT), bit(TERM)).unwrap();
+    let kept = run(&mut t, sh, 0);
+    let fresh = run(&mut t, sh, flags::DEFAULTS);
+    let sets = |p| (t.info(p).unwrap().ignored, t.info(p).unwrap().blocked);
+    assert_eq!(sets(kept), (bit(INT), bit(TERM)));
+    assert_eq!(sets(fresh), (0, 0));
 }
 
 fn crowd(t: &mut Table<()>, n: usize) -> Vec<Pid> {

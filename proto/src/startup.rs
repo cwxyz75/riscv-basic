@@ -170,6 +170,9 @@ pub enum Role {
     Process = 65,
     /// A connection to the process server that is no process's: the launcher binds programs on it, `procd` reads through it.
     ServicePid = 66,
+    /// The console server's end of its terminal's channel to the process server (SGN10, `proto::pid::ttysig`): it may set the
+    /// signal bits there and nothing else.
+    Terminal = 67,
 }
 
 /// The queues a driver's startup message can name an interrupt for: MSI-X's 2048 table entries less the configuration entry (hardware,
@@ -251,6 +254,7 @@ impl Role {
             Role::Descriptors => 64,
             Role::Process => 65,
             Role::ServicePid => 66,
+            Role::Terminal => 67,
             Role::DeviceIrqQueue(n) => DEVICE_IRQ_QUEUE_BASE + u32::from(n),
         }
     }
@@ -314,6 +318,7 @@ impl Role {
             64 => Role::Descriptors,
             65 => Role::Process,
             66 => Role::ServicePid,
+            67 => Role::Terminal,
             _ => return None,
         })
     }

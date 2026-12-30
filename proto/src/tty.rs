@@ -6,13 +6,15 @@
 //!   delivers). Each finished line is delivered to the client with its `\n`.
 //! - **Ctrl-D (0x04)** at an empty line delivers the single byte `0x04` (the shell treats it
 //!   as `exit`); in the middle of a line it is ignored.
-//! - **Ctrl-C** asks the caller to kill the foreground set (`Input::kill`), discards the rest
-//!   of the bytes that arrived with it (type-ahead), echoes `^C\r\n` and delivers the single
-//!   byte `0x03` so the shell can reprint its prompt.
+//! - **Signal keys** (OD263): with `ISIG`, INTR (Ctrl-C), QUIT (Ctrl-\\) and SUSP (Ctrl-Z) name a signal for the
+//!   terminal's foreground process group (`Input::signals`, the bits of [`ttysig`]). **A signal key is never data**: nothing is
+//!   delivered for it, the half-edited line is dropped and so is the type-ahead behind it (further signal keys in it
+//!   still count). Without `ISIG` they are ordinary bytes.
+//! - **The escape key** (OD436): [`ESCAPE`] (Ctrl-]) unless [`Tty::set_escape`] names another or none. It is taken before any
+//!   mode and before the size-report matcher, so no program sees it or can turn it off: it only raises [`ttysig::KILL`].
 //! - **Modes** (step UV4): [`Tty::set_mode`] switches between cooked (the above), cbreak and raw (`console_mode` flags
 //!   `ICANON`, `ECHO`, `ISIG`). Without `ICANON` every byte is delivered as it arrives, escape sequences included, with no
-//!   editing; `ECHO` echoes it; with `ISIG` Ctrl-C is an interrupt (`Input::interrupt` and `kill`, no byte, type-ahead
-//!   discarded) and without it the byte 0x03 is data. In canonical mode Ctrl-C always kills and delivers 0x03, as above.
+//!   editing; `ECHO` echoes it.
 //! - **Window size**: 80x24 until told otherwise ([`Tty::set_size`]); [`Tty::query_size`] asks the host terminal with a
 //!   cursor-position report, and the `ESC [ rows ; cols R` answer is consumed (never delivered) only while a query is
 //!   pending; anything else that starts like it is replayed as ordinary input.
@@ -23,6 +25,7 @@
 //! Everything it holds is in fixed room reserved when it is made ([`Tty::new`], [`Ring::try_new`]): no byte of input or output asks for memory.
 
 use crate::console::mode;
+use crate::pid::ttysig;
 use console::{Event, LineEditorN};
 use core::fmt::Write;
 use falloc::{FVec, NoMemory};
@@ -164,14 +167,9 @@ const REPORT_MAX: usize = 32;
 pub struct Input {
     /// Bytes for the client that there was no room for: what one chunk of input delivers goes in whole or not at all.
     pub lost: usize,
-    /// Ctrl-C was seen: kill the foreground set.
-    pub kill: bool,
-    /// Ctrl-C was seen with signals on and the terminal not canonical: tell the owner (no byte is delivered).
-    pub interrupt: bool,
-    /// Ctrl-\\ was seen with signals on: end the foreground set outright (SIGQUIT's key; the job is not asked, T149).
-    pub quit: bool,
-    /// Ctrl-Z was seen with signals on: stop the foreground job (the shell does it; nothing is delivered).
-    pub stop: bool,
+    /// The signal keys seen ([`ttysig`] bits): each is for the terminal's foreground process group. Keys pressed twice are
+    /// one bit, as pending signals are.
+    pub signals: u32,
     /// A size report answered the pending query: `(cols, rows)`.
     pub resized: Option<(u16, u16)>,
 }
@@ -247,7 +245,12 @@ impl<'a> Sink<'a> {
     }
 }
 
+/// The escape key unless the profile names another (OD436): Ctrl-].
+pub const ESCAPE: u8 = 0x1d;
+
 pub struct Tty {
+    /// The key that is taken before any mode and ends the foreground job (`None`: there is none).
+    escape: Option<u8>,
     editor: LineEditorN<CANON_MAX>,
     /// Nothing is being edited (the line is empty), so Ctrl-D means end of input.
     fresh: bool,
@@ -264,6 +267,7 @@ impl Tty {
     /// `cap` is the most bytes held for the serial line; the room is reserved here.
     pub fn new(cap: usize) -> Result<Tty, NoMemory> {
         Ok(Tty {
+            escape: Some(ESCAPE),
             editor: LineEditorN::new(),
             fresh: true,
             out: Out {
@@ -278,6 +282,11 @@ impl Tty {
             report: [0; REPORT_MAX],
             report_len: 0,
         })
+    }
+
+    /// The escape key. It is set by whoever starts the terminal: no request of its owner or of a program reaches it.
+    pub fn set_escape(&mut self, key: Option<u8>) {
+        self.escape = key;
     }
 
     pub fn mode(&self) -> u8 {
@@ -327,15 +336,17 @@ impl Tty {
         self.query_pending
     }
 
-    /// Bytes read from the serial line. What they deliver to the client (lines with their `\n`, `0x04`, `0x03`) is put at the end of `deliver`,
+    /// Bytes read from the serial line. What they deliver to the client (lines with their `\n`, `0x04`) is put at the end of `deliver`,
     /// all of it or, if it does not fit, none of it (`Input::lost`).
     pub fn serial_in(&mut self, bytes: &[u8], deliver: &mut Ring) -> Input {
         let mut input = Input::default();
         let mark = deliver.len();
         let mut sink = Sink::new(deliver);
         for &b in bytes {
-            if input.kill || input.quit || input.stop {
-                break; // type-ahead behind a Ctrl-C, Ctrl-\\ or Ctrl-Z is discarded
+            // (before the matcher and whatever the mode: OD436)
+            if Some(b) == self.escape {
+                input.signals |= ttysig::KILL;
+                continue;
             }
             self.byte(b, &mut input, &mut sink);
         }
@@ -398,38 +409,28 @@ impl Tty {
     }
 
     fn plain(&mut self, b: u8, input: &mut Input, sink: &mut Sink<'_>) {
-        if input.kill || input.quit || input.stop {
-            return;
-        }
-        if b == 0x1a && self.mode & mode::ISIG != 0 {
-            if self.mode & mode::ECHO != 0 {
-                self.out.push(b"^Z\r\n");
+        let key = match b {
+            0x03 => Some((ttysig::INT, &b"^C\r\n"[..])),
+            0x1c => Some((ttysig::QUIT, &b"^\\\r\n"[..])),
+            0x1a => Some((ttysig::TSTP, &b"^Z\r\n"[..])),
+            _ => None,
+        };
+        if let Some((signal, echo)) = key.filter(|_| self.mode & mode::ISIG != 0) {
+            // (in canonical mode the line is echoed as it is edited, whatever `ECHO` says)
+            if self.mode & (mode::ECHO | mode::ICANON) != 0 {
+                self.out.push(echo);
             }
-            // (a half-typed line is dropped, as for Ctrl-C)
+            // (a half-typed line is dropped)
             self.editor = LineEditorN::new();
             self.fresh = true;
-            input.stop = true;
+            input.signals |= signal;
             return;
         }
-        if b == 0x1c && self.mode & mode::ISIG != 0 {
-            if self.mode & mode::ECHO != 0 {
-                self.out.push(b"^\\\r\n");
-            }
-            // (a half-typed line is dropped, as for Ctrl-C)
-            self.editor = LineEditorN::new();
-            self.fresh = true;
-            input.quit = true;
+        // (type-ahead behind a signal key is discarded)
+        if input.signals & (ttysig::INT | ttysig::QUIT | ttysig::TSTP) != 0 {
             return;
         }
         if self.mode & mode::ICANON == 0 {
-            if b == 0x03 && self.mode & mode::ISIG != 0 {
-                if self.mode & mode::ECHO != 0 {
-                    self.out.push(b"^C\r\n");
-                }
-                input.kill = true;
-                input.interrupt = true;
-                return;
-            }
             sink.push(b);
             if self.mode & mode::ECHO != 0 {
                 if b == b'\r' || b == b'\n' {
@@ -438,6 +439,10 @@ impl Tty {
                     self.out.push(&[b]);
                 }
             }
+            return;
+        }
+        // (without `ISIG` Ctrl-C is a control byte the editor has no use for)
+        if b == 0x03 {
             return;
         }
         if b == 0x04 {
@@ -457,11 +462,8 @@ impl Tty {
                 sink.push(b'\n');
                 self.fresh = true;
             }
-            Event::Break => {
-                input.kill = true;
-                sink.push(0x03);
-                self.fresh = true;
-            }
+            // (never: 0x03 is taken above)
+            Event::Break => self.fresh = true,
         }
     }
 
@@ -607,7 +609,7 @@ mod tests {
         let mut t = tty(1024);
         let i = feed(&mut t, b"ls -l\r");
         assert_eq!(i.deliver, b"ls -l\n");
-        assert!(!i.kill);
+        assert_eq!(i.signals, 0);
         assert_eq!(drain(&mut t), "ls -l\r\n");
     }
 
@@ -717,28 +719,104 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_kills_discards_type_ahead_echoes_and_wakes_the_shell() {
+    fn ctrl_c_signals_discards_type_ahead_and_echoes_and_is_no_byte() {
         let mut t = tty(1024);
         let i = feed(&mut t, b"abc\x03def\rghi\r");
-        assert!(i.kill);
-        assert_eq!(i.deliver, [0x03]); // one byte, nothing from the type-ahead
+        assert_eq!(i.signals, ttysig::INT);
+        assert_eq!(i.deliver, b""); // no byte, nothing from the type-ahead
         assert_eq!(drain(&mut t), "abc^C\r\n");
         // the editor is clean afterwards
         assert_eq!(feed(&mut t, b"ok\r").deliver, b"ok\n");
     }
 
     #[test]
-    fn ctrl_c_at_an_empty_prompt_still_reports() {
+    fn signal_keys_behind_one_another_are_all_kept() {
+        // (only data is type-ahead: a key's signal is never lost, the escape key's above all)
         let mut t = tty(1024);
-        let i = feed(&mut t, b"\x03");
-        assert!(i.kill);
-        assert_eq!(i.deliver, [0x03]);
+        let i = feed(&mut t, b"\x03x\r\x1c\x1a\x1d");
+        assert_eq!(
+            i.signals,
+            ttysig::INT | ttysig::QUIT | ttysig::TSTP | ttysig::KILL
+        );
+        assert_eq!(i.deliver, b"");
+    }
+
+    #[test]
+    fn each_signal_key_in_each_mode_gives_the_signal_or_the_byte() {
+        for m in 0..=mode::ALL {
+            for (key, signal) in [
+                (0x03u8, ttysig::INT),
+                (0x1c, ttysig::QUIT),
+                (0x1a, ttysig::TSTP),
+            ] {
+                let mut t = tty(1024);
+                t.set_mode(m);
+                let i = feed(&mut t, &[b'a', key, b'b', b'\r']);
+                if m & mode::ISIG != 0 {
+                    assert_eq!(i.signals, signal, "mode {m} key {key}");
+                    // (what was delivered before the key stays; nothing of the key or behind it)
+                    let want: &[u8] = if m & mode::ICANON != 0 { b"" } else { b"a" };
+                    assert_eq!(i.deliver, want, "mode {m} key {key}");
+                } else if m & mode::ICANON != 0 {
+                    assert_eq!(i.signals, 0, "mode {m} key {key}");
+                    // (a control byte the editor has no use for)
+                    assert_eq!(i.deliver, b"ab\n", "mode {m} key {key}");
+                } else {
+                    assert_eq!(i.signals, 0, "mode {m} key {key}");
+                    assert_eq!(i.deliver, [b'a', key, b'b', b'\r'], "mode {m} key {key}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_escape_key_is_taken_in_every_mode_and_no_program_sees_it() {
+        for m in 0..=mode::ALL {
+            let mut t = tty(1024);
+            t.set_mode(m);
+            let i = feed(&mut t, b"a\x1db\r");
+            assert_eq!(i.signals, ttysig::KILL, "mode {m}");
+            // (nothing else changes: the bytes around it are delivered as they are)
+            let want: &[u8] = if m & mode::ICANON != 0 {
+                b"ab\n"
+            } else {
+                b"ab\r"
+            };
+            assert_eq!(i.deliver, want, "mode {m}");
+            assert!(!drain(&mut t).contains(']'), "mode {m}: not echoed");
+        }
+        // inside a size report too
+        let mut t = raw();
+        t.query_size();
+        let i = feed(&mut t, b"\x1b[24;\x1d80R");
+        assert_eq!(
+            (i.signals, i.resized),
+            (ttysig::KILL, Some((80, 24))),
+            "{i:?}"
+        );
+    }
+
+    #[test]
+    fn the_escape_key_can_be_another_or_none() {
+        let mut t = raw();
+        t.set_escape(Some(0x1e));
+        let i = feed(&mut t, b"\x1d\x1e");
+        assert_eq!(i.signals, ttysig::KILL);
+        assert_eq!(i.deliver, b"\x1d");
+        t.set_escape(None);
+        let i = feed(&mut t, b"\x1d\x1e");
+        assert_eq!(i.signals, 0);
+        assert_eq!(i.deliver, b"\x1d\x1e");
+        // one that is also a signal key is the escape key
+        let mut t = tty(1024);
+        t.set_escape(Some(0x03));
+        assert_eq!(feed(&mut t, b"\x03").signals, ttysig::KILL);
     }
 
     #[test]
     fn ctrl_d_after_ctrl_c_is_end_of_input() {
         let mut t = tty(1024);
-        assert_eq!(feed(&mut t, b"ab\x03").deliver, [0x03]);
+        feed(&mut t, b"x\x03");
         assert_eq!(feed(&mut t, b"\x04").deliver, [0x04]);
     }
 
@@ -829,82 +907,30 @@ mod tests {
         let mut t = raw();
         let i = feed(&mut t, b"a\x7f\x1b[A\x04\r\x15");
         assert_eq!(i.deliver, b"a\x7f\x1b[A\x04\r\x15");
-        assert!(!i.kill && !i.interrupt);
+        assert_eq!(i.signals, 0);
         assert_eq!(drain(&mut t), "");
     }
 
     #[test]
-    fn raw_mode_without_signals_delivers_ctrl_c_as_data() {
-        let mut t = raw();
-        let i = feed(&mut t, b"x\x03y");
-        assert_eq!(i.deliver, b"x\x03y");
-        assert!(!i.kill && !i.interrupt);
-    }
-
-    #[test]
-    fn cbreak_echoes_and_interrupts_without_a_byte() {
+    fn cbreak_echoes_and_signals_without_a_byte() {
         let mut t = tty(1024);
         t.set_mode(mode::CBREAK);
         let i = feed(&mut t, b"ab\rc\x03def");
-        assert_eq!(i.deliver, b"ab\rc"); // the interrupt delivers nothing, the type-ahead is dropped
-        assert!(i.kill && i.interrupt);
+        assert_eq!(i.deliver, b"ab\rc"); // the key delivers nothing, the type-ahead is dropped
+        assert_eq!(i.signals, ttysig::INT);
         assert_eq!(drain(&mut t), "ab\r\nc^C\r\n");
         // and later input works
         assert_eq!(feed(&mut t, b"z").deliver, b"z");
     }
 
     #[test]
-    fn canonical_ctrl_c_is_not_an_interrupt_event() {
+    fn the_quit_and_stop_keys_are_echoed() {
         let mut t = tty(1024);
-        let i = feed(&mut t, b"\x03");
-        assert!(i.kill && !i.interrupt);
-        assert_eq!(i.deliver, [0x03]);
-        assert_eq!(drain(&mut t), "^C\r\n");
-        // canonical without ECHO or ISIG bits dropped is still line-edited (ICANON alone)
-        t.set_mode(mode::ICANON);
-        assert_eq!(feed(&mut t, b"hi\r").deliver, b"hi\n");
-        assert_eq!(drain(&mut t), "hi\r\n"); // the editor echoes in canonical mode
-    }
-
-    #[test]
-    fn ctrl_backslash_is_a_quit_in_cooked_and_cbreak_and_data_without_signals() {
-        // cooked: the key asks the console server to end the foreground set, echoes `^\`, delivers nothing and drops type-ahead
-        let mut t = tty(1024);
-        let i = feed(&mut t, b"ab\x1cxyz");
-        assert!(i.quit && !i.kill && !i.interrupt);
-        assert_eq!(i.deliver, b""); // the half-typed line is gone too
+        assert_eq!(feed(&mut t, b"ab\x1c").signals, ttysig::QUIT);
         assert_eq!(drain(&mut t), "ab^\\\r\n");
-        assert_eq!(feed(&mut t, b"ok\r").deliver, b"ok\n"); // and the editor works afterwards
-                                                            // cbreak with signals on: the same
-        let mut t = tty(1024);
-        t.set_mode(mode::CBREAK);
-        let i = feed(&mut t, b"a\x1cb");
-        assert!(i.quit && !i.kill);
-        assert_eq!(i.deliver, b"a");
-        // raw, or ICANON alone: no ISIG, so the byte is data
-        let mut t = raw();
-        let i = feed(&mut t, b"x\x1cy");
-        assert!(!i.quit);
-        assert_eq!(i.deliver, b"x\x1cy");
-    }
-
-    #[test]
-    fn ctrl_z_is_a_stop_request_with_signals_on_and_data_without() {
-        let mut t = tty(1024);
-        let i = feed(&mut t, b"ab\x1azz");
-        assert!(i.stop && !i.kill && !i.quit && !i.interrupt);
-        assert_eq!(i.deliver, b""); // the half-typed line and the type-ahead are gone
-        assert_eq!(drain(&mut t), "ab^Z\r\n");
+        assert_eq!(feed(&mut t, b"cd\x1a").signals, ttysig::TSTP);
+        assert_eq!(drain(&mut t), "cd^Z\r\n");
         assert_eq!(feed(&mut t, b"ok\r").deliver, b"ok\n");
-        let mut t = tty(1024);
-        t.set_mode(mode::CBREAK);
-        let i = feed(&mut t, b"a\x1ab");
-        assert!(i.stop);
-        assert_eq!(i.deliver, b"a");
-        let mut t = raw();
-        let i = feed(&mut t, b"x\x1ay");
-        assert!(!i.stop);
-        assert_eq!(i.deliver, b"x\x1ay");
     }
 
     #[test]

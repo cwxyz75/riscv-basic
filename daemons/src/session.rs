@@ -742,25 +742,40 @@ pub fn start_stack(
             let (tty_console, tty_sh) = (b.hold(tty.a1 as u64), b.hold(tty.a2 as u64));
             let (ctl_console, ctl_sh) = chan(b)?;
             let serial_dup = dup(b, serial, Rights::SAME.0, 37)?;
-            let mut roles = [
+            // (the terminal is the shell's session's (SGN10): the console server gets the end of a channel to the process server
+            // that can only raise that terminal's keys, and the escape key, which nothing in the session can change)
+            let keys = b.hold(rt::pid::terminal(powers.pidd, shell.pid).map_err(pid_refused)?);
+            let roles = [
                 (Role::Serial, 0),
                 (Role::Tty, 1),
                 (Role::ServiceConsole, 2),
-                (Role::ServiceTerm, 3),
+                (Role::Terminal, 3),
+                (Role::ServiceTerm, 4),
             ];
-            let mut hs = [serial_dup, tty_console, ctl_console, 0];
-            let mut n = 3;
-            let mut env: &[(&[u8], &[u8])] = &[];
+            let mut hs = [serial_dup, tty_console, ctl_console, keys, 0];
+            let mut n = 4;
+            let mut digits = [0u8; 3];
+            let mut at = digits.len();
+            let mut key = who.profile.escape_key.unwrap_or(0);
+            loop {
+                at -= 1;
+                digits[at] = b'0' + key % 10;
+                key /= 10;
+                if key == 0 {
+                    break;
+                }
+            }
+            let mut env: [(&[u8], &[u8]); 2] = [(b"ESCAPE_KEY", &digits[at..]), (b"", b"")];
+            let mut vars = 1;
             if matches!(term, Term::Backend(_)) {
                 let (mine, theirs) = chan(b)?;
                 term_init = Some(mine);
-                hs[3] = theirs;
-                n = 4;
-                env = &[(b"DETACHABLE", b"1")];
-            } else {
-                roles[3] = (Role::ServiceConsole, 2);
+                hs[4] = theirs;
+                n = 5;
+                env[1] = (b"DETACHABLE", b"1");
+                vars = 2;
             }
-            let consoled = services.start(b, b"consoled", &roles[..n], &hs[..n], env)?;
+            let consoled = services.start(b, b"consoled", &roles[..n], &hs[..n], &env[..vars])?;
             (Some(consoled), tty_sh, Some(ctl_sh))
         }
         Term::Socket(h) => (None, h, None),

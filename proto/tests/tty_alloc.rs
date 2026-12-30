@@ -40,7 +40,7 @@ fn no_operation_of_a_made_terminal_allocates() {
         for _ in 0..3 {
             // more than the queue and the delivery ring hold, so bytes are dropped and the notice is made
             t.client_out(b"a line of output that fills the queue and then some more of it\n\n");
-            let _ = t.serial_in(b"typed\x7f line\r\x04\x1ab\x1c\x03", &mut deliver);
+            let _ = t.serial_in(b"typed\x7f line\r\x04\x1ab\x1c\x03\x1d", &mut deliver);
             let _ = t.serial_in(&[b'x'; 100], &mut deliver);
             let _ = t.serial_in(b"\r", &mut deliver);
             t.query_size();

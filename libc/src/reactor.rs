@@ -63,7 +63,6 @@ pub fn drain() -> bool {
                 Push::Stopped { child, sig } => crate::spawn::child_stopped(child, sig as u8),
                 Push::Continued { child } => crate::spawn::child_continued(child),
                 Push::Moved { child, pgrp } => crate::spawn::child_moved(child, pgrp),
-                Push::Int { .. } => {}
             }
         }
         // (recorded here: the server forgets them now)
