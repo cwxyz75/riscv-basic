@@ -1,0 +1,149 @@
+/* What a byte through a stream costs, and that nothing can find one half moved.
+ *
+ * `ctest stdiocost getc` and `... putc` exit with the retired instructions of one `getc_unlocked` or `putc_unlocked` whose byte the buffer
+ * has or has room for (the loop around it included): the suite's `instruction_counts_report` reports them, and `make os-count` compares them
+ * with bench/counts.tsv. The counter is exact only under `-icount`; elsewhere the figure is printed and means nothing.
+ *
+ * `ctest stdiocost handlers` exits 1 if a handler that writes to the stream its thread is writing to (not async-signal-safe in POSIX; this
+ * library runs it between two calls, never inside one) loses no byte of either and doubles none, and an asynchronous cancellation of a thread
+ * that only puts bytes ends it with its stream whole; any other code names the step that failed. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+int stdiocost_test(const char *what);
+
+#define BYTES 4000 /* less than a stream's buffer: no call into the system inside the window */
+#define WINDOWS 8
+
+static uint64_t instret(void) {
+    uint64_t n = 0;
+#ifdef __riscv
+    /* (the kernel opens the counter to user mode in test builds only) */
+    __asm__ volatile("rdinstret %0" : "=r"(n));
+#endif
+    return n;
+}
+
+struct drain {
+    int fd;
+    long a, b, other;
+};
+
+static void *drain(void *p) {
+    struct drain *d = p;
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(d->fd, buf, sizeof buf)) > 0)
+        for (ssize_t i = 0; i < n; i++) {
+            if (buf[i] == 'a') d->a++;
+            else if (buf[i] == 'b') d->b++;
+            else d->other++;
+        }
+    return 0;
+}
+
+static FILE *volatile shared;
+static volatile sig_atomic_t hits, stop;
+static pthread_t writer;
+
+static void on_usr1(int sig) {
+    (void)sig;
+    if (putc_unlocked('b', shared) == 'b') hits++;
+}
+
+/* One signal at a time: the next when the handler has run. */
+static void *send(void *p) {
+    (void)p;
+    while (!stop) {
+        int seen = hits;
+        if (pthread_kill(writer, SIGUSR1) != 0) break;
+        while (!stop && hits == seen) sched_yield();
+    }
+    return 0;
+}
+
+static volatile long put_by_cancelled;
+
+static void *put_for_ever(void *p) {
+    pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, 0);
+    for (;;)
+        if (putc_unlocked('a', p) == 'a') put_by_cancelled++;
+    return 0;
+}
+
+static int handlers(void) {
+    int p[2];
+    pthread_t reader, sender;
+    struct drain d = {0};
+    if (pipe(p) != 0) return 10;
+    d.fd = p[0];
+    FILE *f = fdopen(p[1], "w");
+    if (!f || pthread_create(&reader, 0, drain, &d) != 0) return 11;
+    shared = f;
+    writer = pthread_self();
+    struct sigaction sa = {0};
+    sa.sa_handler = on_usr1;
+    if (sigaction(SIGUSR1, &sa, 0) != 0 || pthread_create(&sender, 0, send, 0) != 0) return 12;
+    long n = 0;
+    while (hits < 300 && n < 20000000)
+        if (putc_unlocked('a', f) == 'a') n++;
+        else return 13;
+    stop = 1;
+    if (pthread_join(sender, 0) != 0 || fclose(f) != 0 || pthread_join(reader, 0) != 0) return 14;
+    if (hits < 300) return 15;
+    if (d.a != n) return 16;
+    if (d.b != hits || d.other != 0) return 17;
+
+    struct drain e = {0};
+    void *ended = 0;
+    if (pipe(p) != 0) return 20;
+    e.fd = p[0];
+    f = fdopen(p[1], "w");
+    if (!f || pthread_create(&reader, 0, drain, &e) != 0 || pthread_create(&sender, 0, put_for_ever, f) != 0) return 21;
+    while (put_by_cancelled < 10000) sched_yield();
+    if (pthread_cancel(sender) != 0 || pthread_join(sender, &ended) != 0 || ended != PTHREAD_CANCELED) return 22;
+    if (fclose(f) != 0 || pthread_join(reader, 0) != 0) return 23;
+    /* (the count is raised after the byte is in: the cancellation may fall between) */
+    if (e.a != put_by_cancelled && e.a != put_by_cancelled + 1) return 24;
+    return e.b == 0 && e.other == 0 ? 1 : 25;
+}
+
+/* The least of the windows: a timer interrupt inside one only adds to it. */
+int stdiocost_test(const char *what) {
+    if (strcmp(what, "handlers") == 0) return handlers();
+    static char bytes[BYTES + 1], sink[BYTES + 2];
+    int p[2];
+    memset(bytes, 'x', sizeof bytes);
+    if (pipe(p) != 0) return 0;
+    int put = strcmp(what, "putc") == 0;
+    FILE *f = fdopen(p[put], put ? "w" : "r");
+    if (!f) return 0;
+    uint64_t least = UINT64_MAX;
+    for (int w = 0; w < WINDOWS; w++) {
+        /* (the first byte is the call that fills or takes the buffer) */
+        if (put) {
+            if (putc_unlocked('x', f) != 'x') return 0;
+        } else {
+            if (write(p[1], bytes, BYTES + 1) != BYTES + 1 || getc_unlocked(f) != 'x') return 0;
+        }
+        int ok = 1;
+        uint64_t t0 = instret();
+        if (put)
+            for (int i = 0; i < BYTES; i++) ok &= putc_unlocked('x', f) == 'x';
+        else
+            for (int i = 0; i < BYTES; i++) ok &= getc_unlocked(f) == 'x';
+        uint64_t t = instret() - t0;
+        if (!ok) return 0;
+        if (t < least) least = t;
+        if (put && (fflush(f) != 0 || read(p[0], sink, sizeof sink) != BYTES + 1)) return 0;
+    }
+    return (int)(least / BYTES);
+}

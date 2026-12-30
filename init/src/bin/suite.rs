@@ -72201,7 +72201,14 @@ fn a_c_programs_asynchronous_signals_are_as_the_hosts() -> Outcome {
     sigasync_case(
         b"run",
         include_str!("../../../libc/tests/c/sigasync.expected"),
-    )
+    )?;
+    // (no host oracle: a handler that uses its thread's stream is not async-signal-safe there; here it runs between two calls, never inside)
+    ensure_eq!(
+        c_stdio_exit(b"handlers")?,
+        1,
+        "a stream under handlers and an asynchronous cancellation"
+    );
+    Ok(())
 }
 
 /// SGN4 (T56): cancellation at blocking calls, deferred and asynchronous: the cleanup handlers and key destructors run, as on Linux
@@ -80302,7 +80309,41 @@ fn instruction_counts_report() -> Outcome {
         Ok(())
     })?;
     count_channel_call(n)?;
+    count_c_stdio()?;
     Ok(())
+}
+
+/// What the C library's `getc_unlocked` and `putc_unlocked` cost a byte that the buffer has or has room for: `ctest stdiocost` measures itself
+/// (libc/tests/c/stdiocost.c) and exits with the figure.
+fn count_c_stdio() -> Outcome {
+    for (name, what) in [("c_stdio_getc", &b"getc"[..]), ("c_stdio_putc", b"putc")] {
+        let per = c_stdio_exit(what)?;
+        ensure!(per > 0, "ctest stdiocost failed: exit {per}");
+        count_line(name, per as u64, 1);
+    }
+    Ok(())
+}
+
+/// The exit code of `ctest stdiocost WHAT`, run with no service.
+fn c_stdio_exit(what: &[u8]) -> Result<i64, Detail> {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let j = job(root_job()?, u64::MAX, u64::MAX, u64::MAX)?;
+    let s = Startup::with(&[b"ctest", b"stdiocost", what], &[], &[], &[]).unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image
+        .spawn_in(&bytes, &[], j)
+        .map_err(|_| msg_at(line!()))?;
+    wait_ended(p, 60_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    sys::handle_close(j);
+    Ok(code)
 }
 
 // --- The cost of an operation does not grow with what the system holds (T192 part 2, OD155 (3)) --------------------------

@@ -1,5 +1,5 @@
 //! The small POSIX and GNU functions BusyBox and other ported software call that are thin glue over what the library already
-//! has (UV8): the `*_unlocked` stdio names (this library takes one lock per call, so they are the plain ones), `dprintf`,
+//! has (UV8): the `*_unlocked` stdio names (a stream has no lock of its own, so they are the plain ones), `dprintf`,
 //! `vasprintf`, `getopt`, `dirname`, a few string functions and `dup2` for the standard streams.
 
 use core::ffi::{c_char, c_int, c_void};
@@ -27,34 +27,30 @@ extern "C" {
 
 // ---- stdio names ----
 
+// (each only forwards: the function it calls enters the library if it needs to)
+
 #[no_mangle]
 pub unsafe extern "C" fn getc_unlocked(f: *mut c_void) -> c_int {
-    let _entry = crate::sig::enter();
     getc(f)
 }
 #[no_mangle]
 pub unsafe extern "C" fn getchar_unlocked() -> c_int {
-    let _entry = crate::sig::enter();
     getchar()
 }
 #[no_mangle]
 pub unsafe extern "C" fn putc_unlocked(c: c_int, f: *mut c_void) -> c_int {
-    let _entry = crate::sig::enter();
     putc(c, f)
 }
 #[no_mangle]
 pub unsafe extern "C" fn putchar_unlocked(c: c_int) -> c_int {
-    let _entry = crate::sig::enter();
     putchar(c)
 }
 #[no_mangle]
 pub unsafe extern "C" fn fputs_unlocked(s: *const c_char, f: *mut c_void) -> c_int {
-    let _entry = crate::sig::enter();
     fputs(s, f)
 }
 #[no_mangle]
 pub unsafe extern "C" fn fgets_unlocked(s: *mut c_char, n: c_int, f: *mut c_void) -> *mut c_char {
-    let _entry = crate::sig::enter();
     fgets(s, n, f)
 }
 #[no_mangle]
@@ -506,7 +502,6 @@ pub unsafe extern "C" fn strndup(s: *const c_char, n: usize) -> *mut c_char {
 
 #[no_mangle]
 pub unsafe extern "C" fn fseeko(f: *mut c_void, off: i64, whence: c_int) -> c_int {
-    let _entry = crate::sig::enter();
     fseek(f, off, whence)
 }
 
