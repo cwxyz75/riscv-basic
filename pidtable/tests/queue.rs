@@ -284,7 +284,7 @@ fn a_real_time_signal_raised_with_no_record_is_one_instance() {
 }
 
 #[test]
-fn ignoring_and_ending_give_every_charge_back_and_a_blocked_one_is_kept() {
+fn ignoring_and_ending_give_every_charge_back() {
     let mut t = T::with_queues(()).unwrap();
     let (x, to) = (process(&mut t, INIT), process(&mut t, INIT));
     let a = account(u32::MAX);
@@ -293,10 +293,10 @@ fn ignoring_and_ending_give_every_charge_back_and_a_blocked_one_is_kept() {
         send(&mut t, x, to, 34, v, &a);
         send(&mut t, x, to, 35, v, &a);
     }
-    // (ignored but blocked: kept)
+    // (ignored from now on: discarded, blocked or not)
     t.set_sets(to, 0, bit(34), bit(34) | bit(35)).unwrap();
     settle(&mut t);
-    assert_eq!(a.borrow().used, 100);
+    assert_eq!(a.borrow().used, 50);
     assert!(take(&mut t, to).is_some());
     t.set_sets(to, 0, bit(34), 0).unwrap();
     t.set_sets(to, bit(34), 0, 0).unwrap();
@@ -567,4 +567,57 @@ fn queued_signals_survive_an_exec_in_order_once_each() {
         assert_eq!(got, (0..50).collect::<Vec<_>>(), "abort {abort}");
         assert_eq!((ax.borrow().used, ay.borrow().used), (0, 0));
     }
+}
+
+#[test]
+fn a_later_ignoring_does_not_widen_the_discarding_of_an_earlier_one() {
+    let mut t = T::with_queues(()).unwrap();
+    let (x, to) = (process(&mut t, INIT), process(&mut t, INIT));
+    let a = account(u32::MAX);
+    t.set_sets(to, bit(34) | bit(35), 0, 0).unwrap();
+    for v in 0..600 {
+        send(&mut t, x, to, 34, v, &a);
+    }
+    send(&mut t, x, to, 35, 0, &a);
+    t.set_sets(to, bit(35), bit(34), 0).unwrap();
+    // (some of the discarding is done, not all)
+    t.step(8, &mut |_, _| {});
+    t.set_sets(to, bit(34) | bit(35), 0, 0).unwrap();
+    assert_eq!(send(&mut t, x, to, 34, 7777, &a), Sent::Queued);
+    t.set_sets(to, bit(34), bit(35), 0).unwrap();
+    settle(&mut t);
+    let mut left = Vec::new();
+    while let Some((sig, _, v)) = take(&mut t, to) {
+        left.extend(v.into_iter().map(|v| (sig, v)));
+        t.ack(to, bit(sig));
+    }
+    assert!(left.contains(&(34, 7777)), "{left:?}");
+    assert!(!left.iter().any(|&(sig, _)| sig == 35));
+    assert_eq!(a.borrow().used, 0);
+}
+
+#[test]
+fn a_batch_says_whether_more_are_behind_it() {
+    let mut t = T::with_queues(()).unwrap();
+    let (x, y, to) = (
+        process(&mut t, INIT),
+        process(&mut t, INIT),
+        process(&mut t, INIT),
+    );
+    let (a, b) = (account(u32::MAX), account(u32::MAX));
+    t.set_sets(to, bit(34), 0, 0).unwrap();
+    for v in 0..u64::from(BATCH) {
+        send(&mut t, x, to, 34, v, &a);
+    }
+    assert!(!t.behind(to, 34, BATCH));
+    send(&mut t, x, to, 34, 100, &a);
+    assert!(t.behind(to, 34, BATCH));
+    assert!(t.behind(to, 34, BATCH - 1));
+    let (_, _, v) = take(&mut t, to).unwrap();
+    assert_eq!(v.len(), BATCH as usize);
+    t.ack(to, bit(34));
+    assert!(!t.behind(to, 34, 1));
+    // (another sender's, later, is behind too)
+    send(&mut t, y, to, 34, 200, &b);
+    assert!(t.behind(to, 34, 1));
 }

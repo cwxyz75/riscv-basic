@@ -1696,6 +1696,7 @@ unsafe fn exec_in_place(
     let failed = |e: c_int| {
         // (what the server kept is this process's again. An answer of BAD_REQUEST is an exec it has given up itself)
         let _ = rt::pid::exec_abort(pidd);
+        crate::pids::publish();
         if let Some((deadline, period)) = alarm {
             crate::ptimer::alarm_inherit(deadline, period);
         }

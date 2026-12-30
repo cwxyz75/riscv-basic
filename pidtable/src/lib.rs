@@ -21,6 +21,7 @@ use core::cell::Cell;
 use falloc::{FMap, FSet, NoMemory};
 
 mod queue;
+use queue::RT_COUNT;
 pub use queue::{
     NoStash, Record, Sent, Siginfo, Stash, BATCH, RT_BITS, RT_FIRST, RT_LAST, SI_QUEUE, SI_USER,
 };
@@ -201,9 +202,9 @@ struct Entry<T> {
     /// The `siginfo` of each pending standard signal: the first one's.
     info: [Siginfo; RT_FIRST as usize],
     /// The real-time signals pending with no record (raised for a group, a scope or by the server): one of each, and who raised the
-    /// last; those of them written as such; and the ones with records queued.
+    /// last of each; those of them written as such; and the ones with records queued.
     bare: u64,
-    bare_sender: Pid,
+    bare_sender: [Pid; RT_COUNT],
     sent_bare: u64,
     queued_sigs: u64,
     /// It has had a stash (room to discard them is kept), is on the queue of those to discard, and what of it is to be discarded:
@@ -211,7 +212,7 @@ struct Entry<T> {
     has_queue: bool,
     purge_queued: bool,
     purge_mask: u64,
-    purge_before: u64,
+    purge_before: [u64; RT_COUNT],
     /// Of the pending ones, those written to the connection and not acknowledged, and those sent again since.
     sent: u64,
     again: u64,
@@ -425,13 +426,13 @@ impl<T, Q: Stash> Table<T, Q> {
                 pending: 0,
                 info: [Siginfo::default(); RT_FIRST as usize],
                 bare: 0,
-                bare_sender: 0,
+                bare_sender: [0; RT_COUNT],
                 sent_bare: 0,
                 queued_sigs: 0,
                 has_queue: false,
                 purge_queued: false,
                 purge_mask: 0,
-                purge_before: 0,
+                purge_before: [0; RT_COUNT],
                 sent: 0,
                 again: 0,
                 image: true,
@@ -691,13 +692,13 @@ impl<T, Q: Stash> Table<T, Q> {
                 pending: 0,
                 info: [Siginfo::default(); RT_FIRST as usize],
                 bare: 0,
-                bare_sender: 0,
+                bare_sender: [0; RT_COUNT],
                 sent_bare: 0,
                 queued_sigs: 0,
                 has_queue: false,
                 purge_queued: false,
                 purge_mask: 0,
-                purge_before: 0,
+                purge_before: [0; RT_COUNT],
                 sent: 0,
                 again: 0,
                 image: !fork,
@@ -1073,6 +1074,10 @@ impl<T, Q: Stash> Table<T, Q> {
         let never = bit(SIGKILL) | bit(SIGSTOP);
         let e = self.entry_mut(pid).ok_or(Error::NoProcess)?;
         let was = (e.caught | e.ignored) & bit(SIGINT) != 0;
+        // (POSIX: a signal that is now ignored and was not is discarded, blocked or not)
+        let newly = ignored & !never & !e.ignored;
+        e.pending &= !(newly & !RT_BITS);
+        e.again &= !(newly & !RT_BITS);
         e.caught = caught & !never;
         e.ignored = ignored & !never;
         e.blocked = blocked & !never;
@@ -1081,8 +1086,8 @@ impl<T, Q: Stash> Table<T, Q> {
         if watch && was != is {
             self.add_news(ppid, pid, news::INT);
         }
-        // (POSIX: ignoring a pending signal discards it, unless it is blocked)
-        let gone = ignored & !blocked & RT_BITS;
+        // (the queued ones; and what was kept for a mask that no longer blocks it)
+        let gone = (newly | ignored & !blocked) & RT_BITS;
         self.discard(pid, gone);
         self.mark_ready(pid);
         Ok(())
@@ -1147,7 +1152,7 @@ impl<T, Q: Stash> Table<T, Q> {
             return;
         };
         if sig >= RT_FIRST {
-            e.bare_sender = info.sender;
+            e.bare_sender[(sig - RT_FIRST) as usize] = info.sender;
             return;
         }
         let b = bit(sig);
@@ -1162,7 +1167,10 @@ impl<T, Q: Stash> Table<T, Q> {
             .map_or(Siginfo::default(), |e| match e.info.get(sig as usize) {
                 Some(&i) => i,
                 None => Siginfo {
-                    sender: e.bare_sender,
+                    sender: e
+                        .bare_sender
+                        .get(sig.wrapping_sub(RT_FIRST) as usize)
+                        .map_or(0, |&s| s),
                     code: SI_USER,
                     value: 0,
                 },
@@ -1750,6 +1758,11 @@ impl<T, Q: Stash> Table<T, Q> {
                 None => self.unready(pid),
             }
         }
+    }
+
+    /// The first thing owed to `pid`'s connection, whatever its place among the others.
+    pub fn message_for(&self, pid: Pid) -> Option<Message> {
+        self.message_of(pid)
     }
 
     fn message_of(&self, pid: Pid) -> Option<Message> {

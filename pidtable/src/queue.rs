@@ -29,6 +29,7 @@ pub const RT_LAST: u32 = 64;
 /// The most records one message carries.
 pub const BATCH: u32 = 32;
 /// The bits of the real-time signals.
+pub(crate) const RT_COUNT: usize = (RT_LAST - RT_FIRST + 1) as usize;
 pub const RT_BITS: u64 = !((1 << (RT_FIRST - 1)) - 1);
 
 pub const SI_USER: i32 = 0;
@@ -50,6 +51,10 @@ pub trait Stash {
     fn read(&self, max: u32, f: &mut dyn FnMut(Record));
     /// The first `n` are done with.
     fn pop(&mut self, n: u32);
+    /// The names of what is held of this stash, for [`Table::holds_end`] (none: zeros).
+    fn koids(&self) -> [u64; 2] {
+        [0, 0]
+    }
 }
 
 /// A table that queues nothing.
@@ -96,6 +101,8 @@ struct Held<Q> {
     sender: Pid,
     sender_serial: u64,
     count: u32,
+    /// [`Stash::koids`].
+    ends: [u64; 2],
     /// The number of the oldest record.
     head: u64,
     /// How many of the front ones are written and not acknowledged.
@@ -113,6 +120,8 @@ pub(crate) struct Queues<Q> {
     purge: FDeque<(u64, Pid)>,
     /// The targets that have had a stash and are not done with: the room `purge` needs.
     armed: usize,
+    /// The koids of the ends of the stashes held ([`Stash::koids`]).
+    ends: FSet<u64>,
 }
 
 impl<Q> Queues<Q> {
@@ -125,6 +134,7 @@ impl<Q> Queues<Q> {
             next_seq: 1,
             purge: FDeque::new(),
             armed: 0,
+            ends: FSet::new(),
         }
     }
 
@@ -152,6 +162,9 @@ impl<Q> Queues<Q> {
         if let Some(h) = self.stashes.remove(&id) {
             self.order.remove(&(h.target, h.sig, h.head, id));
             self.by_sender.remove(&(h.target, h.sig, h.sender_serial));
+            for k in h.ends {
+                self.ends.remove(&k);
+            }
         }
     }
 }
@@ -225,7 +238,7 @@ impl<T, Q: Stash> Table<T, Q> {
             if !h.q.push(Record { seq, code, value }) {
                 return Ok(Sent::Limit);
             }
-            h.count += 1;
+            h.count = h.count.saturating_add(1);
             self.queues.next_seq += 1;
         } else {
             if stash.is_none() {
@@ -236,6 +249,7 @@ impl<T, Q: Stash> Table<T, Q> {
             self.queues.stashes.reserve(1)?;
             self.queues.order.reserve(1)?;
             self.queues.by_sender.reserve(1)?;
+            self.queues.ends.reserve(2)?;
             if !armed {
                 let room = self.queues.armed + 1 - self.queues.purge.len();
                 self.queues.purge.try_reserve(room)?;
@@ -250,6 +264,10 @@ impl<T, Q: Stash> Table<T, Q> {
             self.queues.next_seq += 1;
             let id = self.queues.next_id;
             self.queues.next_id += 1;
+            let ends = q.koids();
+            for k in ends {
+                let _ = self.queues.ends.insert_reserved(k);
+            }
             let _ = self.queues.stashes.insert_reserved(
                 id,
                 Held {
@@ -259,6 +277,7 @@ impl<T, Q: Stash> Table<T, Q> {
                     sender: caller,
                     sender_serial,
                     count: 1,
+                    ends,
                     head: seq,
                     inflight: 0,
                 },
@@ -309,6 +328,20 @@ impl<T, Q: Stash> Table<T, Q> {
                 h.inflight = n.min(h.count);
             }
         }
+    }
+
+    /// Whether records of `sig` for `pid` are queued behind the batch of `n` of the oldest stash.
+    pub fn behind(&self, pid: Pid, sig: u32, n: u32) -> bool {
+        self.queues
+            .first(self.serial(pid), sig)
+            .is_some_and(|(id, next)| {
+                next != u64::MAX || self.queues.stashes.get(&id).is_some_and(|h| h.count > n)
+            })
+    }
+
+    /// Whether the channel end of `koid` is one of a stash held.
+    pub fn holds_end(&self, koid: u64) -> bool {
+        self.queues.ends.contains(&koid)
     }
 
     /// The records of the batch of `n` for `pid` and `sig` (a message is made from them): the sender.
@@ -378,7 +411,14 @@ impl<T, Q: Stash> Table<T, Q> {
             return;
         }
         e.purge_mask |= mask;
-        e.purge_before = before;
+        let mut left = mask;
+        while left != 0 {
+            let sig = left.trailing_zeros() + 1;
+            left &= left - 1;
+            if let Some(b) = e.purge_before.get_mut((sig - RT_FIRST) as usize) {
+                *b = before;
+            }
+        }
         if !e.purge_queued {
             e.purge_queued = true;
             let item = (e.serial, pid);
@@ -400,7 +440,7 @@ impl<T, Q: Stash> Table<T, Q> {
                 .filter(|e| e.serial == serial && !matches!(e.state, State::Exited(_)));
             let (live, mut mask, before) = match alive {
                 Some(e) => (true, e.purge_mask, e.purge_before),
-                None => (false, crate::queue::RT_BITS, u64::MAX),
+                None => (false, crate::queue::RT_BITS, [u64::MAX; RT_COUNT]),
             };
             let mut found = None;
             while mask != 0 && found.is_none() {
@@ -410,7 +450,10 @@ impl<T, Q: Stash> Table<T, Q> {
                     .queues
                     .first(serial, sig)
                     .map(|(id, _)| (sig, id))
-                    .filter(|(_, id)| self.queues.stashes.get(id).is_some_and(|h| h.head < before));
+                    .filter(|(_, id)| {
+                        let upto = before.get((sig - RT_FIRST) as usize).map_or(0, |&b| b);
+                        self.queues.stashes.get(id).is_some_and(|h| h.head < upto)
+                    });
             }
             match found {
                 // (all of it goes with the stash)

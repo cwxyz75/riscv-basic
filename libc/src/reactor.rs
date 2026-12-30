@@ -15,7 +15,8 @@
 //!
 //! **Locks.** `DRAIN` (one reader of the connection at a time, so that what it says is recorded in the order it was written). The order is
 //! `DRAIN`, then `spawn`'s `CHILDREN`, then `sig`'s `VFORK_SAVED`, then `sig`'s `TABLE` (each may be taken with those before it held, none
-//! with one after it). Nothing that holds `CHILDREN` or `TABLE` calls into this module, but for [`refused`], one load. Nothing under `DRAIN` waits for a client or for time: the
+//! with one after it). Nothing that holds `CHILDREN` or `TABLE` calls into this module, but for [`refused`], one load, and
+//! [`acknowledge`], one write that waits for nothing. Nothing under `DRAIN` waits for a client or for time: the
 //! one call made under it (an `ACK` whose write was refused) is answered at once.
 
 use crate::sync::Mutex;
@@ -80,6 +81,7 @@ pub fn drain() -> bool {
                     sender,
                     n,
                     records,
+                    more,
                 } => {
                     let records = records
                         .iter()
@@ -89,7 +91,7 @@ pub fn drain() -> bool {
                             pid: sender,
                             value: r.value,
                         });
-                    crate::sig::post_batch(sig.min(64) as core::ffi::c_int, records);
+                    crate::sig::post_batch(sig.min(64) as core::ffi::c_int, records, more);
                 }
                 Push::Ppid(p) => crate::pids::set_ppid(p),
                 Push::Pgrp(g) => crate::pids::set_pgrp(g),
@@ -126,11 +128,22 @@ pub fn drain() -> bool {
     })
 }
 
-/// Say that the batches of the signals of `mask` are taken (or told with the next acknowledgement that the server takes).
+/// Say that the batches of the signals of `mask` are taken: written, or else told with the next acknowledgement the server takes
+/// ([`unacked`]). It waits for nothing, so the signal table's lock may be held (and a `vfork` child says it for its parent, whose
+/// queue it took from).
 pub(crate) fn acknowledge(mask: u64) {
     let conn = crate::pids::conn();
-    if conn != 0 && mask != 0 && !crate::spawn::in_vfork_child() && !rt::pid::ack(conn, mask) {
+    if conn != 0 && !rt::pid::try_ack(conn, mask) {
         UNACKED.fetch_or(mask, Ordering::SeqCst);
+    }
+}
+
+/// What the server writes once it has done with what was written to it is here when this returns.
+pub(crate) fn sync() {
+    let conn = crate::pids::conn();
+    if conn != 0 {
+        crate::sig::quietly(|| rt::pid::sync(conn));
+        drain();
     }
 }
 

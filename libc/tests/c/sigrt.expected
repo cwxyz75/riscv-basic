@@ -19,13 +19,21 @@ thread: RT+3 code -1 self 1 value 32
 thread: left -1 errno 1
 child: 100 of 100 in order
 child: left -1 errno 1
+batches: 41 of 41 in order
+batches: left -1 errno 1
+vfork: RT+0 code -1 self 1 value 50
+vfork: RT+0 code -1 self 1 value 51
+vfork: RT+0 code -1 self 1 value 52
+vfork: left -1 errno 1
+ignored: left -1 errno 1
 timer: code -2 value 7
 timer: code -2 value 9
 timer: left -1 errno 1
 errors: -1 1
 errors: -1 1
 errors: 0
-exec: RT+0 code -1 self 1 value 41
-exec: RT+0 code -1 self 1 value 42
+before exec: RT+0 code -1 self 0 value 40
+exec: RT+0 code -1 self 0 value 41
+exec: RT+0 code -1 self 0 value 42
 exec: RT+0 code -1 self 1 value 43
 exec: left -1 errno 1

@@ -455,6 +455,21 @@ pub fn ack(ch: u64, mask: u64) -> bool {
     )
 }
 
+/// [`ack`] that is written or not at all (never a call): false if refused for memory or quota.
+pub fn try_ack(ch: u64, mask: u64) -> bool {
+    let b = Request {
+        x: [mask, 0, 0],
+        ..Request::new(op::ACK)
+    }
+    .to_bytes();
+    sys::channel_write(ch, b.as_ptr(), b.len(), core::ptr::null(), 0).status == 0
+}
+
+/// Answered once the server has done with what was written to it before, and has written what that let it (an empty `ACK` as a call).
+pub fn sync(ch: u64) -> bool {
+    plain(ch, &Request::new(op::ACK), &[]).is_ok()
+}
+
 /// The batch of `sig` written here is given back, `taken` records of it used ([`op::RETURN`]): written and not answered.
 pub fn give_back(ch: u64, sig: u32, taken: u32) -> bool {
     oneway(
@@ -468,6 +483,8 @@ pub fn give_back(ch: u64, sig: u32, taken: u32) -> bool {
 
 /// What the server wrote unasked (`proto::pid::push`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// (the records go by value: who reads the connection may be the signal thread, which allocates nothing)
+#[allow(clippy::large_enum_variant)]
 pub enum Push {
     /// A signal and what `siginfo` says of it: the sender's PID (0: none), `si_code` and the value.
     Signal {
@@ -483,6 +500,8 @@ pub enum Push {
         sender: u32,
         n: u32,
         records: Records,
+        /// More of the signal are queued behind these.
+        more: bool,
     },
     Ppid(u32),
     Pgrp(u32),
@@ -561,7 +580,7 @@ fn push_of(
             let mut n = 0;
             for (out, c) in records
                 .iter_mut()
-                .zip(after.chunks_exact(pid::RECORD_BYTES))
+                .zip(after.as_chunks::<{ pid::RECORD_BYTES }>().0)
             {
                 out.code = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                 out.value =
@@ -573,6 +592,7 @@ fn push_of(
                 sender: b,
                 n,
                 records,
+                more: released,
             }
         }
         p::PPID => Push::Ppid(a),

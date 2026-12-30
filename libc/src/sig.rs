@@ -74,8 +74,9 @@ static TABLE: Signals = Signals(Mutex::new(State {
     timers: Timers::new(),
     rt: cfmt::sigrt::Queue::new(),
 }));
-/// The signals whose batch from the server has been taken whole and is to be acknowledged: said as the table's lock is let go.
-static ACK_OWED: AtomicU64 = AtomicU64::new(0);
+/// The signals of which the server may hold more behind a batch that has been taken whole: asked for before the next is chosen
+/// ([`catch_up`]).
+static EXPECTING: AtomicU64 = AtomicU64::new(0);
 /// Whether `SIGCHLD` has a handler: a sleep then listens for children too (`reactor.rs`).
 static CHILD_CAUGHT: AtomicBool = AtomicBool::new(false);
 
@@ -123,18 +124,6 @@ pub(crate) struct Held<'a> {
     state: crate::sync::MutexGuard<'a, State>,
     _said: Said,
     _depth: Depth,
-    _ack: Acknowledge,
-}
-
-/// Says what [`ACK_OWED`] holds, once the lock is gone (fields drop in order).
-struct Acknowledge;
-
-impl Drop for Acknowledge {
-    fn drop(&mut self) {
-        if ACK_OWED.load(Ordering::Relaxed) != 0 {
-            crate::reactor::acknowledge(ACK_OWED.swap(0, Ordering::SeqCst));
-        }
-    }
 }
 
 impl Signals {
@@ -147,7 +136,6 @@ impl Signals {
             state: self.0.lock(),
             _said: said,
             _depth: depth,
-            _ack: Acknowledge,
         }
     }
 }
@@ -819,29 +807,59 @@ pub fn sets() -> (u64, u64, u64) {
 }
 
 /// The signals pending for this thread and the process, taken: an `exec` hands them to the new program. Queued real-time ones
-/// are the server's to keep: its batches are given back to it, and the program's own are queued there, with their values. Err:
-/// the errno of a queue the server refused (what it did not take is still here).
+/// are the server's to keep: its batches are given back to it, and the program's own are queued there, with their values. No
+/// lock of the library's is held over a call to the server (a signal that interrupts one takes the table's). Err: an errno; what
+/// the server did not take is still here.
 pub(crate) fn take_all_pending(pidd: u64) -> Result<u64, c_int> {
     let mine = queue_of(me());
-    let mut t = TABLE.lock();
+    // what of the server's batches is here, held back from the other threads until it is the server's again
+    let mut batches = [None::<u32>; 64];
+    let (mask, locals) = {
+        // (with the connection's reader held, an acknowledgement it could not write is noted: what was written was written)
+        let _one = crate::reactor::fork_lock();
+        let mut t = TABLE.lock();
+        if crate::reactor::unacked() {
+            return Err(12);
+        }
+        t.state
+            .rt
+            .hold_back(|sig, taken| batches[sig as usize - 1] = Some(taken));
+        (me().mask.load(Ordering::SeqCst), t.state.rt.locals(mine))
+    };
     let mut given = 0u64;
     let mut refused = None;
-    t.state.rt.give_back(|sig, taken| {
-        given |= bit(sig);
-        if !rt::pid::give_back(pidd, sig as u32, taken) {
+    for (i, taken) in batches.iter().enumerate() {
+        let Some(taken) = *taken else { continue };
+        let sig = i as c_int + 1;
+        let gone = refused.is_none() && rt::pid::give_back(pidd, sig as u32, taken);
+        TABLE.lock().state.rt.given(sig, gone);
+        if gone {
+            given |= bit(sig);
+        } else {
             refused = Some(12);
         }
-    });
-    // (one sent to the thread and not blocked by the others would meet its default in the server: it stays a bit)
-    let safe = caught(&t) | blocked_by_all();
-    while let Some((sig, to, record)) = t.state.rt.oldest_local(mine) {
-        if refused.is_some() || safe & bit(sig) == 0 {
+    }
+    // (this thread alone goes on into the new program: what it blocks is what is blocked for what follows, so that nothing
+    // queued here meets a default in the server)
+    if refused.is_none() && locals != 0 && !crate::pids::tell_mask(mask) {
+        refused = Some(12);
+    }
+    // (as many as there were: another thread's that come now go with the program)
+    for _ in 0..locals {
+        if refused.is_some() {
             break;
         }
-        let me = crate::pids::pid();
-        match rt::pid::queue(pidd, me, sig as u32, record.code, record.value) {
+        let next = TABLE.lock().state.rt.oldest_local(mine);
+        let Some((sig, to, record)) = next else { break };
+        match rt::pid::queue(
+            pidd,
+            crate::pids::pid(),
+            sig as u32,
+            record.code,
+            record.value,
+        ) {
             Ok(_) => {
-                t.state.rt.drop_local(sig, to);
+                TABLE.lock().state.rt.drop_local(sig, to);
                 given |= bit(sig);
             }
             Err(e) => refused = Some(crate::spawn::queue_errno(e)),
@@ -850,6 +868,7 @@ pub(crate) fn take_all_pending(pidd: u64) -> Result<u64, c_int> {
     if let Some(e) = refused {
         return Err(e);
     }
+    let mut t = TABLE.lock();
     let mut bits = t.pending | me().pending.swap(0, Ordering::SeqCst);
     // (what the server now holds is not said again as a bit: that would be one more)
     let mut left = given;
@@ -904,7 +923,7 @@ pub fn fork_child() {
         let mut t = TABLE.lock();
         t.pending = 0;
         t.state.rt.clear();
-        ACK_OWED.store(0, Ordering::SeqCst);
+        EXPECTING.store(0, Ordering::SeqCst);
         crate::sigsend::fork_child(&mut t);
         crate::ptimer::fork_child(t.timers());
         (t.catches_a_fault(), caught(&t) != 0)
@@ -1001,9 +1020,16 @@ pub(crate) fn instance(
     let to = from.map_or(0, |_| queue_of(target));
     let timer = crate::ptimer::oldest_waiting(t.timers(), sig, from);
     let got = match t.state.rt.take(sig, to, timer.map(|w| w.0)) {
-        cfmt::sigrt::Taken::Record { record, batch_done } => {
+        cfmt::sigrt::Taken::Record {
+            record,
+            batch_done,
+            more: _,
+        } => {
             if batch_done {
-                ACK_OWED.fetch_or(bit(sig), Ordering::SeqCst);
+                // (under the lock: what is said of a batch is said in the order it was done, before an `exec` looks)
+                crate::reactor::acknowledge(bit(sig));
+                // (whatever the batch said: more may have been queued since it was written)
+                EXPECTING.fetch_or(bit(sig), Ordering::SeqCst);
             }
             Instance {
                 code: record.code,
@@ -1034,14 +1060,36 @@ pub(crate) fn instance(
 
 /// A batch of queued real-time signals from the server, of one sender: pending for the process. It is acknowledged when the
 /// program has taken the last of it, and the server sends the next then.
-pub(crate) fn post_batch(sig: c_int, records: impl Iterator<Item = cfmt::sigrt::Record>) {
+pub(crate) fn post_batch(
+    sig: c_int,
+    records: impl Iterator<Item = cfmt::sigrt::Record>,
+    more: bool,
+) {
     let mut t = TABLE.lock();
-    if t.state.rt.set_batch(sig, records, sent_now()) {
+    if (cfmt::sigrt::FIRST..=cfmt::sigrt::LAST).contains(&sig) {
+        EXPECTING.fetch_and(!bit(sig), Ordering::SeqCst);
+    }
+    if t.state.rt.set_batch(sig, records, sent_now(), more) {
         t.pending |= bit(sig);
         PENDING.store(t.pending, Ordering::SeqCst);
         crate::sigsend::route(&mut t, sig);
     } else if (cfmt::sigrt::FIRST..=cfmt::sigrt::LAST).contains(&sig) {
-        ACK_OWED.fetch_or(bit(sig), Ordering::SeqCst);
+        crate::reactor::acknowledge(bit(sig));
+        if more {
+            EXPECTING.fetch_or(bit(sig), Ordering::SeqCst);
+        }
+    }
+}
+
+/// The server may hold more of a signal whose batch is taken: it is asked for, and has arrived when this returns, so that the signal
+/// chosen next is the lowest of all that are pending. Not with the table's lock held.
+pub(crate) fn catch_up() {
+    if EXPECTING.load(Ordering::SeqCst) == 0 || crate::spawn::in_vfork_child() {
+        return;
+    }
+    // (swapped first: the call below delivers nothing and asks only once)
+    if EXPECTING.swap(0, Ordering::SeqCst) != 0 {
+        crate::reactor::sync();
     }
 }
 
@@ -1280,6 +1328,7 @@ pub fn renew_signalfds() {
 /// Take the lowest pending signal of `mask`, if there is one (`signalfd`'s read).
 pub(crate) fn take_pending(mask: u64) -> Option<(c_int, Instance)> {
     crate::reactor::check();
+    catch_up();
     let mut t = TABLE.lock();
     let m = (t.pending | me().pending.load(Ordering::SeqCst)) & mask;
     if m == 0 {
@@ -1289,6 +1338,8 @@ pub(crate) fn take_pending(mask: u64) -> Option<(c_int, Instance)> {
     let from = take_one(&mut t, sig);
     let got = instance(&mut t, sig, from, me());
     drop(t);
+    // (what is behind a batch this finished is here for a `poll` that does not wait)
+    catch_up();
     Some((sig, got))
 }
 
@@ -1418,6 +1469,9 @@ fn deliver_from(mut look: bool) -> Delivered {
             crate::reactor::look();
         }
         look = true;
+        if me.held.load(Ordering::Relaxed) == 0 {
+            catch_up();
+        }
         let mask = me.mask.load(Ordering::Relaxed);
         if pending() & !mask == 0 {
             return out;
@@ -1799,11 +1853,12 @@ pub extern "C" fn __os_sleep_objects() -> u64 {
 /// The server holds a signal and the ask for it is refused for want of memory: a call that would sleep while the program waits for
 /// signals (a handler, a signalfd) answers `ENOMEM`, as nothing else makes it hear. Asks again first.
 pub(crate) fn cannot_hear() -> bool {
-    if !crate::reactor::refused() {
+    let deaf = || crate::reactor::refused() || crate::reactor::unacked();
+    if !deaf() {
         return false;
     }
     crate::reactor::check();
-    crate::reactor::refused() && waits_for_signals(&TABLE.lock())
+    deaf() && waits_for_signals(&TABLE.lock())
 }
 
 fn waits_for_signals(t: &Held<'_>) -> bool {
@@ -2380,8 +2435,40 @@ fn discard_ignored(t: &mut Held<'_>, sig: c_int) {
     me.pending.fetch_and(!(mine & !own), Ordering::SeqCst);
     // (what was queued goes with the bits it lost)
     let left = t.pending & bit(sig) != 0 || own & bit(sig) != 0;
-    if had && !left && t.state.rt.discard(sig, queue_of(me)) {
-        ACK_OWED.fetch_or(bit(sig), Ordering::SeqCst);
+    // (a `vfork` child's dispositions are its own: what is queued is its parent's)
+    if had && !left && !crate::spawn::in_vfork_child() && t.state.rt.discard(sig, queue_of(me)) {
+        crate::reactor::acknowledge(bit(sig));
+    }
+}
+
+/// `sig`'s new disposition ignores it: what is pending of it is discarded, blocked or not (POSIX). The caller holds the table's lock.
+fn drop_if_ignored(t: &mut Held<'_>, sig: c_int) {
+    let ignored = match t.handler[sig as usize] {
+        SIG_IGN => true,
+        SIG_DFL => matches!(
+            cfmt::sigtab::default_action(sig),
+            cfmt::sigtab::Action::Ignore
+        ),
+        _ => false,
+    };
+    if !ignored || crate::spawn::in_vfork_child() {
+        return;
+    }
+    let me = me();
+    t.pending &= !bit(sig);
+    PENDING.store(t.pending, Ordering::SeqCst);
+    me.pending.fetch_and(!bit(sig), Ordering::SeqCst);
+    crate::sigsend::clear_pending(t, bit(sig));
+    if t.state.rt.discard(sig, queue_of(me)) {
+        crate::reactor::acknowledge(bit(sig));
+    }
+    // (a timer whose signal went reports its next expiry)
+    crate::ptimer::taken_in(t.timers(), sig, None);
+    crate::ptimer::taken_in(t.timers(), sig, Some(crate::thread::my_tid()));
+    for i in 0..t.timers().count() {
+        if let Some(tid) = t.timers().waiting_on_thread(i, sig) {
+            crate::ptimer::taken_in(t.timers(), sig, Some(tid));
+        }
     }
 }
 
@@ -2483,6 +2570,7 @@ pub unsafe extern "C" fn sigaction(
         t.handler[sig as usize] = handler;
         t.mask[sig as usize] = mask;
         t.flags[sig as usize] = flags;
+        drop_if_ignored(&mut t, sig);
         offer_to_handler(&mut t, sig);
     }
     let now = (
@@ -2538,6 +2626,7 @@ pub extern "C" fn signal(sig: c_int, h: Handler) -> Handler {
     t.handler[sig as usize] = h;
     t.mask[sig as usize] = 0;
     t.flags[sig as usize] = SA_RESTART;
+    drop_if_ignored(&mut t, sig);
     offer_to_handler(&mut t, sig);
     drop(t);
     if !told_of(sig, (h, 0, SA_RESTART), was) {
@@ -2608,6 +2697,7 @@ pub unsafe extern "C" fn sigprocmask(how: c_int, set: *const u64, old: *mut u64)
 pub unsafe extern "C" fn sigpending(set: *mut u64) -> c_int {
     let _entry = crate::sig::enter();
     crate::reactor::check();
+    catch_up();
     *set = pending() & me().mask.load(Ordering::Relaxed);
     0
 }
@@ -2643,6 +2733,7 @@ fn wait_for_a_handler() -> c_int {
         // (read before the look: what it, or another thread's, brings after this ends the wait below)
         let change = crate::reactor::changes();
         crate::reactor::check();
+        catch_up();
         // (what is due runs, whatever else could not be asked for: read first, so that a refusal that comes with a signal after the
         // delivery is found by the next pass, which the refusal wakes)
         let refused = crate::reactor::refused();
@@ -2850,6 +2941,7 @@ fn wait_for(set: u64, deadline: u64) -> Result<(c_int, Instance), c_int> {
         // (read before the pending set is looked at: a signal posted after this ends the wait below)
         let change = crate::reactor::changes();
         crate::reactor::check();
+        catch_up();
         let got = {
             let mut t = TABLE.lock();
             let ready = (t.pending | me().pending.load(Ordering::SeqCst)) & wanted;

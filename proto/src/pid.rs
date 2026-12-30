@@ -25,7 +25,7 @@
 //! | `SETPGID` | a process | | `a`: PID (0: the caller), `b`: group (0: the PID's own) | |
 //! | `SETSID` | a process | | | `a`: the session |
 //! | `GETPG` | a process | | `a`: PID (0: the caller) | `x`: group, session |
-//! | `ACK` | a process | | `x[0]`: the signals taken | none |
+//! | `ACK` | a process | | `x[0]`: the signals taken; asked as a call it is answered after what it let through is written | none |
 //! | `PIDFD` | a process | | `a`: PID | handle: the process (INSPECT, WAIT, TRANSFER, DUPLICATE); `x[0]`, `x[1]`: the PID's koid, low and high (below) |
 //! | `TICKET` | a process | the server's end of a ticket | `x[0]`: the koid of the end the ticket is to arrive at | |
 //! | `WHO` | a process | the ticket | `x[0]`: the koid of the end it arrived at | `a`: the PID that asked for it, if it was for that end, it still lives and the caller's view holds it |
@@ -43,7 +43,7 @@
 //! **The PID's koid** is the koid of the first process bound to it: it names the PID for as long as the entry lives, whatever `exec`s
 //! it makes (`SIGNAL` with [`signal::KOID`]).
 //!
-//! | `QUEUE` | a process | with [`queue::STASH`], a new stash: the two ends of a channel the caller made | `flags`, `a`: PID, `b`: signal (34 to 64, or 0 to ask), `x[0]`: the value, `x[1]`: `si_code` (0 `SI_USER`, -1 `SI_QUEUE`) | `a`: [`disposition`]; [`status::NEED_STASH`], [`status::LIMIT`] |
+//! | `QUEUE` | a process | with [`queue::STASH`], a new stash: the two ends of a channel the caller made | `flags`, `a`: PID, `b`: signal (0 to ask; one below 34 is not queued: the first pending one keeps its value), `x[0]`: the value, `x[1]`: `si_code` (0 `SI_USER`, -1 `SI_QUEUE`) | `a`: [`disposition`]; [`status::NEED_STASH`], [`status::LIMIT`] |
 //!
 //! **Queued real-time signals** (SGN8). `sigqueue` of a signal the target catches or blocks puts a record in the target's queue. The
 //! records of one sender for one target and signal are messages in a **stash**: a channel the sender made, whose two ends it hands to
@@ -166,7 +166,7 @@ pub mod push {
     /// `a`: the child, `b`: its process group now.
     pub const MOVED: i32 = 8;
     /// Queued real-time signals of one sender: `a`: the signal, `b`: the sender's PID, `x[1]`: how many; then that many records of
-    /// [`super::RECORD_BYTES`].
+    /// [`super::RECORD_BYTES`]. `x[0]`: 1 if more of the signal are queued behind these (written once these are acknowledged).
     pub const QUEUED: i32 = 9;
 }
 

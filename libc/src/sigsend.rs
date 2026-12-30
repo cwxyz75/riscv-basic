@@ -314,6 +314,16 @@ pub(crate) fn send_thread(h: &mut Held<'_>, t: &SignalState, sig: c_int, timer: 
     false
 }
 
+/// The signals of `bits` are no longer pending for any thread.
+pub(crate) fn clear_pending(h: &mut Held<'_>, bits: u64) {
+    for &at in h.threads().tids.values() {
+        // SAFETY: a thread on the map is alive under the lock.
+        unsafe { state(at) }
+            .pending
+            .fetch_and(!bits, Ordering::SeqCst);
+    }
+}
+
 /// Interrupt every thread but this one: each looks again.
 pub(crate) fn rouse(h: &mut Held<'_>) {
     let me = name(crate::sig::me());

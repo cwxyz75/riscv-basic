@@ -66,6 +66,8 @@ struct Chan {
     /// Where records are written, and where they queue.
     tx: u64,
     rx: u64,
+    /// The ends' koids, for [`Table::holds_end`].
+    koids: [u64; 2],
 }
 
 impl pidtable::Stash for Chan {
@@ -106,6 +108,10 @@ impl pidtable::Stash for Chan {
                 value: word(16),
             });
         }
+    }
+
+    fn koids(&self) -> [u64; 2] {
+        self.koids
     }
 
     fn pop(&mut self, n: u32) {
@@ -411,8 +417,11 @@ impl Pidd {
     fn free_end(&self, ch: u64) -> Option<(u64, u64)> {
         let ids = sys::koids(ch);
         let (own, peer) = (ids.a1 as u64, ids.a2 as u64);
-        (ids.status == 0 && !self.core.serves(peer) && !self.ends.contains(&peer))
-            .then_some((own, peer))
+        (ids.status == 0
+            && !self.core.serves(peer)
+            && !self.ends.contains(&peer)
+            && !self.table.holds_end(peer))
+        .then_some((own, peer))
     }
 
     /// `RESERVE`: a child of `parent`. The handles are consumed.
@@ -867,6 +876,8 @@ impl Pidd {
                     }
                 });
                 w.4 = (len / pid::RECORD_BYTES) as u64;
+                // (the last of this batch is not the last queued: the client looks for the next before it goes on)
+                w.3 = self.table.behind(pid, sig, n);
             }
             _ => {}
         }
@@ -878,12 +889,19 @@ impl Pidd {
         let txid = r.txid;
         let mut stash = None;
         if let [tx, rx] = *hs {
-            let chan = Chan { tx, rx };
             // (the two ends of one channel, neither the other end of one that is held here: that one would never say PEER_CLOSED)
             let (a, b) = (sys::koids(tx), sys::koids(rx));
+            let chan = Chan {
+                tx,
+                rx,
+                koids: [a.a1 as u64, b.a1 as u64],
+            };
             let pair = a.status == 0 && b.status == 0 && a.a1 == b.a2 && a.a2 == b.a1;
             let channel = |h| sys::handle_basic(h).is_ok_and(|i| i.kind == kind::CHANNEL);
-            let held = |k: usize| self.core.serves(k as u64) || self.ends.contains(&(k as u64));
+            let held = |k: usize| {
+                let k = k as u64;
+                self.core.serves(k) || self.ends.contains(&k) || self.table.holds_end(k)
+            };
             if !pair || !channel(tx) || !channel(rx) || held(a.a1) || held(b.a1) {
                 return self.reply(rq, txid, status::BAD_REQUEST, Answer::default());
             }
@@ -923,58 +941,80 @@ impl Pidd {
             let Some((pid, m)) = self.table.next_message() else {
                 return;
             };
-            let Some(ch) = self
-                .table
-                .data(pid)
-                .and_then(|d| self.core.channel_of(d.conn))
-            else {
-                self.table.blocked(pid);
-                continue;
+            self.write(pid, m);
+        }
+    }
+
+    /// Write `pid` what is owed to it, ahead of the others: the answer that follows finds it there.
+    fn pump_for(&mut self, pid: Pid) {
+        for _ in 0..WRITES_A_TURN {
+            // (a connection that would not take the last one says so: it is not tried again)
+            let Some(m) = self.table.message_for(pid) else {
+                return;
             };
-            if m == Message::Ask {
-                // (a client that has gone, or that kept the right from the server, hears nothing)
-                sys::object_signal_peer(ch, 0, pid::ASK);
-                with_table(self, |t, gone| t.written(pid, m, gone));
-                continue;
-            }
-            let mut out = [0u8; pid::MAX_REPLY_BYTES];
-            let mut records = [0u8; pid::BATCH_BYTES];
-            let ((status, a, b, released, koid), len) = self.words_of(pid, m, &mut records);
-            let head = Reply {
-                txid: 0,
-                status,
-                a,
-                b,
-                x: [u32::from(released), koid as u32, (koid >> 32) as u32, 0],
-            }
-            .to_bytes();
-            out[..head.len()].copy_from_slice(&head);
-            out[head.len()..head.len() + len].copy_from_slice(&records[..len]);
-            let bytes = &out[..head.len() + len];
-            use rt::abi::status::Status;
-            match sys::channel_write(ch, bytes.as_ptr(), bytes.len(), core::ptr::null(), 0).status()
-            {
-                Some(Status::Ok) => with_table(self, |t, gone| t.written(pid, m, gone)),
-                Some(Status::ShouldWait) => {
-                    self.table.blocked(pid);
-                    let key = ROOM_KEY | u64::from(pid);
-                    sys::port_unbind(self.core.port(), key);
-                    let w = sys::port_bind_flags(
-                        self.core.port(),
-                        ch,
-                        signals::WRITABLE,
-                        key,
-                        rt::abi::port_flags::ONESHOT,
-                    );
-                    if w.status != 0 {
-                        self.table.hold(pid);
-                    }
-                }
-                Some(Status::NoMemory | Status::Quota) => self.table.hold(pid),
-                // (the client has gone)
-                _ => self.table.blocked(pid),
+            if !self.write(pid, m) {
+                return;
             }
         }
+    }
+
+    /// Write `m` to `pid`'s connection. False: nothing more is to be written to it now.
+    fn write(&mut self, pid: Pid, m: Message) -> bool {
+        let Some(ch) = self
+            .table
+            .data(pid)
+            .and_then(|d| self.core.channel_of(d.conn))
+        else {
+            self.table.blocked(pid);
+            return false;
+        };
+        if m == Message::Ask {
+            // (a client that has gone, or that kept the right from the server, hears nothing)
+            sys::object_signal_peer(ch, 0, pid::ASK);
+            with_table(self, |t, gone| t.written(pid, m, gone));
+            // (nothing more until it has asked)
+            return false;
+        }
+        let mut out = [0u8; pid::MAX_REPLY_BYTES];
+        let mut records = [0u8; pid::BATCH_BYTES];
+        let ((status, a, b, released, koid), len) = self.words_of(pid, m, &mut records);
+        let head = Reply {
+            txid: 0,
+            status,
+            a,
+            b,
+            x: [u32::from(released), koid as u32, (koid >> 32) as u32, 0],
+        }
+        .to_bytes();
+        out[..head.len()].copy_from_slice(&head);
+        out[head.len()..head.len() + len].copy_from_slice(&records[..len]);
+        let bytes = &out[..head.len() + len];
+        use rt::abi::status::Status;
+        match sys::channel_write(ch, bytes.as_ptr(), bytes.len(), core::ptr::null(), 0).status() {
+            Some(Status::Ok) => {
+                with_table(self, |t, gone| t.written(pid, m, gone));
+                return true;
+            }
+            Some(Status::ShouldWait) => {
+                self.table.blocked(pid);
+                let key = ROOM_KEY | u64::from(pid);
+                sys::port_unbind(self.core.port(), key);
+                let w = sys::port_bind_flags(
+                    self.core.port(),
+                    ch,
+                    signals::WRITABLE,
+                    key,
+                    rt::abi::port_flags::ONESHOT,
+                );
+                if w.status != 0 {
+                    self.table.hold(pid);
+                }
+            }
+            Some(Status::NoMemory | Status::Quota) => self.table.hold(pid),
+            // (the client has gone)
+            _ => self.table.blocked(pid),
+        }
+        false
     }
 
     /// One slice of the oldest walk; the answer when it is done.
@@ -1470,6 +1510,8 @@ impl Pidd {
             op::ACK => {
                 self.table.ack(me, r.x[0]);
                 if rq.rid != 0 {
+                    // (asked as a call: what the acknowledgement let through is in the connection before the answer)
+                    self.pump_for(me);
                     done(self, Ok(()));
                 }
             }

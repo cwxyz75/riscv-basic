@@ -191,6 +191,61 @@ static void from_a_child(void) {
     none_left("child");
 }
 
+// More of one signal than come at once, and one of a higher number behind them: taken without waiting, the lower number is still
+// all taken first.
+static void batches(void) {
+    fflush(stdout);
+    pid_t p = fork();
+    CHECK(p >= 0);
+    if (p == 0) {
+        for (int i = 0; i <= 40; i++) {
+            union sigval v;
+            v.sival_int = i;
+            CHECK(sigqueue(getppid(), R(i == 40), v) == 0);
+        }
+        _exit(0);
+    }
+    int st;
+    CHECK(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    sigset_t s = the_set();
+    struct timespec zero = {0, 0};
+    int in_order = 0;
+    for (int i = 0; i <= 40; i++) {
+        siginfo_t si;
+        int sig = sigtimedwait(&s, &si, &zero);
+        in_order += sig == R(i == 40) && si.si_value.sival_int == i;
+    }
+    printf("batches: %d of 41 in order\n", in_order);
+    none_left("batches");
+}
+
+// What a `vfork` child ignores is its own affair: the parent still has its queue.
+static void across_vfork(void) {
+    for (int i = 0; i < 3; i++)
+        queue(R(0), 50 + i);
+    pid_t p = vfork();
+    if (p == 0) {
+        signal(R(0), SIG_IGN);
+        _exit(0);
+    }
+    CHECK(p > 0);
+    int st;
+    CHECK(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    take("vfork", 3, 1);
+    none_left("vfork");
+}
+
+// Ignored is discarded, though blocked.
+static void ignoring(void) {
+    queue(R(1), 60);
+    queue(SIGUSR1, 61);
+    CHECK(signal(R(1), SIG_IGN) != SIG_ERR);
+    CHECK(signal(SIGUSR1, SIG_IGN) != SIG_ERR);
+    none_left("ignored");
+    CHECK(signal(R(1), SIG_DFL) != SIG_ERR);
+    CHECK(signal(SIGUSR1, SIG_DFL) != SIG_ERR);
+}
+
 static void timers(void) {
     timer_t t[2];
     for (int i = 0; i < 2; i++) {
@@ -229,10 +284,23 @@ static void errors(void) {
     printf("errors: %d\n", sigqueue(getpid(), 0, v));
 }
 
-// Queued, blocked, and carried across an `exec`.
+// Queued, blocked, and carried across an `exec`: from a child, one of them taken before, and one of this program's own behind.
 static void across_exec(void) {
-    for (int i = 1; i <= 3; i++)
-        queue(R(0), 40 + i);
+    fflush(stdout);
+    pid_t p = fork();
+    CHECK(p >= 0);
+    if (p == 0) {
+        for (int i = 40; i <= 42; i++) {
+            union sigval v;
+            v.sival_int = i;
+            CHECK(sigqueue(getppid(), R(0), v) == 0);
+        }
+        _exit(0);
+    }
+    int st;
+    CHECK(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    take("before exec", 1, 1);
+    queue(R(0), 43);
     fflush(stdout);
     char *av[] = {(char *)self, "sigrt", "after", 0};
     execv(self, av);
@@ -284,6 +352,9 @@ int sigrt_test(const char *what, const char *path) {
     kill_and_raise();
     to_a_thread();
     from_a_child();
+    batches();
+    across_vfork();
+    ignoring();
     timers();
     errors();
     across_exec();
