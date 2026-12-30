@@ -320,11 +320,14 @@ pub unsafe extern "C" fn mkostemp(tmpl: *mut c_char, flags: c_int) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn pthread_sigmask(how: c_int, set: *const u64, old: *mut u64) -> c_int {
     let _entry = crate::sig::enter();
+    let was = crate::errno::get();
     if crate::sig::sigprocmask(how, set, old) == 0 {
-        0
-    } else {
-        22
+        return 0;
     }
+    // (returned, not left in `errno`)
+    let e = crate::errno::get();
+    crate::errno::set(was);
+    e
 }
 
 /// The C locale only: nothing to read.

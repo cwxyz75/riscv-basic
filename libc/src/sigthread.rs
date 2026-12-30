@@ -199,8 +199,8 @@ fn start() -> Result<(), c_int> {
     let top = mem + PAGE + WATCH_STACK + PAGE + STACK;
     // SAFETY: the block is new and no thread runs with it yet.
     unsafe { (*t).signal.mask.store(u64::MAX, Ordering::Relaxed) };
-    let chan = crate::sig::channel();
-    if chan != 0 && sys::port_bind(port, chan, sg::READABLE, KEY_CHAN).status != 0 {
+    let conn = crate::pids::conn();
+    if conn != 0 && sys::port_bind(port, conn, sg::READABLE, KEY_CHAN).status != 0 {
         return fail(mem);
     }
     let Some((thread, tid)) = spawn(me, main as *const () as usize, top, rt::tls::tp_of(t)) else {
@@ -482,14 +482,14 @@ extern "C" fn main(_arg: usize, _tid: usize) -> ! {
             } else if p.key == KEY_EXC {
                 faults();
             } else if p.key == KEY_CHAN {
-                if crate::sig::drain_channel() {
-                    crate::reactor::changed();
-                }
+                crate::reactor::drain();
             } else if p.key & PENDING_KEY != 0 {
                 parked_now(p.key);
             } else {
                 stopped(p.key as usize as *mut Area);
             }
+            // (a mask this thread wrote may be news to the process server)
+            crate::sig::tell_if_owed();
         }
     }
 }
@@ -866,6 +866,7 @@ fn push(
         crate::sig::reset_by_delivery(target, sig);
     }
     target.mask.store(blocked, Ordering::SeqCst);
+    crate::sig::recount_for(target);
     // (what the handler's mask newly blocks and was pending for the process goes to another thread)
     crate::sigsend::reroute(table, blocked & !old);
     target.depth.store(0, Ordering::Relaxed);
@@ -935,6 +936,7 @@ fn stopped(area: *mut Area) {
     target
         .mask
         .store(context.sigmask & blockable, Ordering::SeqCst);
+    crate::sig::recount_for(target);
     target.frames.fetch_sub(1, Ordering::Relaxed);
     target.depth.store(trailer.depth, Ordering::Relaxed);
     target.ran.store(trailer.ran, Ordering::Relaxed);

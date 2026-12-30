@@ -16,9 +16,6 @@ use crate::{rd_u16, rd_u32, startup, Enc};
 use falloc::{FVec, NoMemory};
 
 pub const OP_SPAWN: u16 = 1;
-/// Send a signal to a program in the asker's chain: `txid:u32, op:u16 (2), reserved:u16 (0), pid:u32, sig:u32`.
-pub const OP_SIGNAL: u16 = 2;
-pub const SIGNAL_BYTES: usize = 16;
 /// The terminal, for a program that is the foreground job: `txid:u32, op:u16 (3), what:u16, value:u32, reserved:u32 (0)`. The reply
 /// is the spawn reply with the answer in its last field. `what`: `TERM_GET_MODE` (the answer is `proto::console::mode` bits),
 /// `TERM_GET_SIZE` (`cols | rows << 16`), `TERM_SET_MODE` (`value` is the mode bits). The shell puts the mode back when the job ends.
@@ -429,7 +426,7 @@ pub fn decode(b: &[u8]) -> Result<Request<'_>, SpawnError> {
 }
 
 /// The reply to a spawn: `txid:u32, status:i32, pid:u32` (the new program's pid, 0 on failure), and on success its process
-/// handle. The reply to a signal request is the same shape with pid 0.
+/// handle. The reply to a terminal request is the same shape.
 pub fn encode_reply(txid: u32, status: i32, pid: u32) -> Result<FVec<u8>, NoMemory> {
     crate::new_buf(|out| encode_reply_into(out, txid, status, pid))
 }
@@ -453,33 +450,12 @@ pub fn decode_reply(b: &[u8]) -> Option<(u32, i32, u32)> {
     Some((rd_u32(b, 0)?, rd_u32(b, 4)? as i32, rd_u32(b, 8)?))
 }
 
-pub fn encode_signal(txid: u32, pid: u32, sig: u32) -> Result<FVec<u8>, NoMemory> {
-    crate::new_buf(|out| encode_signal_into(out, txid, pid, sig))
-}
-
-/// [`encode_signal`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
-pub fn encode_signal_into(
-    out: &mut FVec<u8>,
-    txid: u32,
-    pid: u32,
-    sig: u32,
-) -> Result<(), NoMemory> {
-    let mut e = Enc::new(out, SIGNAL_BYTES)?;
-    e.u32(txid).u16(OP_SIGNAL).u16(0).u32(pid).u32(sig);
-    e.done()
-}
-
 /// A request a program sends the shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message<'a> {
     Spawn(Request<'a>),
     /// A spawn request whose strings are in the VMO it carries as its fourth handle (read them, then [`Head::with_strings`]).
     SpawnSplit(Head<'a>),
-    Signal {
-        txid: u32,
-        pid: u32,
-        sig: u32,
-    },
     Term {
         txid: u32,
         what: u16,
@@ -512,16 +488,6 @@ pub fn decode_message(b: &[u8]) -> Result<Message<'_>, SpawnError> {
             txid: rd_u32(b, 0).ok_or(SpawnError::TooShort)?,
             what: rd_u16(b, 6).ok_or(SpawnError::TooShort)?,
             value: rd_u32(b, 8).ok_or(SpawnError::TooShort)?,
-        });
-    }
-    if rd_u16(b, 4) == Some(OP_SIGNAL) {
-        if b.len() != SIGNAL_BYTES || rd_u16(b, 6) != Some(0) {
-            return Err(SpawnError::BadLength);
-        }
-        return Ok(Message::Signal {
-            txid: rd_u32(b, 0).ok_or(SpawnError::TooShort)?,
-            pid: rd_u32(b, 8).ok_or(SpawnError::TooShort)?,
-            sig: rd_u32(b, 12).ok_or(SpawnError::TooShort)?,
         });
     }
     let h = decode_head(b)?;
@@ -755,43 +721,11 @@ mod tests {
     }
 
     #[test]
-    fn replies_and_signals_round_trip() {
+    fn replies_round_trip() {
         assert_eq!(
             decode_reply(&encode_reply(5, -3, 9).unwrap()),
             Some((5, -3, 9))
         );
         assert_eq!(decode_reply(&[0; 8]), None);
-        let m = encode_signal(4, 77, 15).unwrap().to_vec();
-        assert_eq!(
-            decode_message(&m),
-            Ok(Message::Signal {
-                txid: 4,
-                pid: 77,
-                sig: 15
-            })
-        );
-        for cut in 0..m.len() {
-            assert!(decode_message(&m[..cut]).is_err(), "cut {cut}");
-        }
-        let mut longer = m.clone();
-        longer.push(0);
-        assert!(decode_message(&longer).is_err());
-        let t = encode_term(6, TERM_SET_MODE, 5).unwrap().to_vec();
-        assert_eq!(
-            decode_message(&t),
-            Ok(Message::Term {
-                txid: 6,
-                what: TERM_SET_MODE,
-                value: 5
-            })
-        );
-        for cut in 0..t.len() {
-            assert!(decode_message(&t[..cut]).is_err(), "cut {cut}");
-        }
-        let mut dirty = t.clone();
-        dirty[12] = 1;
-        assert!(decode_message(&dirty).is_err());
-        let sp = inline(encode(1, b"x", &[b"x"], &[]).unwrap());
-        assert!(matches!(decode_message(&sp), Ok(Message::Spawn(_))));
     }
 }

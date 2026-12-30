@@ -14,7 +14,7 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -103,6 +103,9 @@ struct Os {
     proc_root: Option<Fs>,
     /// The shell's connection to the process server (SGN6; 0: none, and then it starts no program): what it starts is reserved on it.
     pidd: u64,
+    /// The programs of the shell's own that catch or ignore SIGINT (the process server says so, SGN7): Ctrl-C is passed on to them as a
+    /// signal, and the console server does not end them.
+    handles_int: BTreeSet<u32>,
     jobs: u64,
     /// The private directory just made for the program being started (taken by `spawn`).
     new_tmp: Option<Vec<u8>>,
@@ -192,11 +195,11 @@ const KEY_SHIFT: u32 = 60;
 const KEY_WAIT: u64 = 1 << KEY_SHIFT;
 /// A program's spawn channel (READABLE, PEER_CLOSED; PEER_CLOSED only while a request waits for its strings).
 const KEY_BROKER: u64 = 2 << KEY_SHIFT;
-/// A program's signal channel (READABLE).
+/// The connection to the process server (READABLE): what it says of the shell's programs.
 const KEY_SIG: u64 = 3 << KEY_SHIFT;
 /// A program a program started (TERMINATED).
 const KEY_DESC: u64 = 4 << KEY_SHIFT;
-/// A program the shell started (TERMINATED, once): its chain ends with it.
+/// A program the shell started (TERMINATED, once): what it leaves running is its chain's no more.
 const KEY_PROC: u64 = 5 << KEY_SHIFT;
 /// An output pump's socket (READABLE, PEER_CLOSED), and an input pump's (WRITABLE, PEER_CLOSED).
 const KEY_PUMP_OUT: u64 = 6 << KEY_SHIFT;
@@ -319,15 +322,11 @@ struct Broker {
     accts: Accts,
     /// Each mount in the program's namespace, whether it is writable and what it is made from.
     mounts: Vec<Held>,
-    /// The shell's end of the channel the program receives signals on (S11, OD119).
-    sig: u64,
     /// The `confine` grants the program was started under: what its children are confined to, not the shell's present block.
     confined: Option<Vec<(String, String)>>,
     /// The private `/tmp` directory of this chain (its root's: what a program starts, it shares it, so a script's files are
     /// visible to the programs it runs).
     tmp: Option<Vec<u8>>,
-    /// The program has said it handles SIGINT (a handler or ignoring it): Ctrl-C is passed on to it as a signal.
-    handles_int: bool,
     /// The program's spawn request whose strings a read request (charged to the program's job, no thread) is reading from its VMO (T377, AVR5): the channel is not read again until it is answered.
     pending: Option<PendingSpawn>,
     /// The program's job (AVR4: the launcher's answer gave it, with MANAGE and TRANSFER only), the payer of what the shell reads on the program's behalf. 0 until the
@@ -375,7 +374,7 @@ impl Broker {
     fn close(mut self) {
         // (a pending request is dropped first: its read request is charged to the job, which is closed after)
         self.pending = None;
-        close_all(&[self.ch, self.sig]);
+        close_all(&[self.ch]);
         if self.job != 0 {
             sys::handle_close(self.job);
         }
@@ -584,8 +583,8 @@ impl Os {
         // (the console server also leaves the byte 0x03 on the terminal to wake an idle shell: it is swallowed when the job ends)
         self.killed = true;
         for pid in self.fg_pids.clone() {
-            if let Some(b) = self.chains.broker(pid).filter(|b| b.handles_int) {
-                sys::channel_write(b.sig, [2u8].as_ptr(), 1, core::ptr::null(), 0);
+            if self.handles_int.contains(&pid) {
+                rt::pid::kill(self.pidd, pid as i32, 2).ok();
             }
         }
     }
@@ -642,26 +641,16 @@ impl Os {
         }
     }
 
-    /// The terminal hung up while a job runs. SIGHUP's default action ends the program, so the shell ends (killed by SIGHUP, `-2001`) every program of the
-    /// foreground job that has not said it handles signals (a program that never reads its signal channel, as the `rt` programs do, could not act on the
-    /// byte, and nothing else would end it); a program that has said it handles SIGINT is sent SIGHUP on its signal channel, and its handler or the default
-    /// action ends it at its next wait (one that ignores the hangup stays, as under `nohup`). The console server ends the session on the event of the last
-    /// program's end, with no grace timer, and kills what is left when the shell lets go of the control channel.
+    /// The terminal hung up while a job runs: SIGHUP to every program of the foreground job and of what it started. The process server
+    /// applies it: the default ends a program (killed by SIGHUP, `-2001`), a handler runs, one that ignores it stays, as under `nohup`.
+    /// The console server ends the session on the event of the last program's end, with no grace timer, and kills what is left when the
+    /// shell lets go of the control channel.
     fn hangup_foreground(&mut self) {
         // (each program of the job, and what its chain has started: looked up by pid, never a walk of every program)
         for &root in &self.fg_pids {
             let chain = self.chains.chain(root).collect::<Vec<u32>>();
             for pid in core::iter::once(root).chain(chain) {
-                match self.chains.broker(pid) {
-                    Some(b) if b.handles_int => {
-                        sys::channel_write(b.sig, [1u8].as_ptr(), 1, core::ptr::null(), 0);
-                    }
-                    _ => {
-                        if let Some(&h) = self.procs.get(&pid) {
-                            sys::process_kill(h, -2001);
-                        }
-                    }
-                }
+                rt::pid::kill(self.pidd, pid as i32, 1).ok();
             }
         }
     }
@@ -672,7 +661,7 @@ impl Os {
         let hs: Vec<u64> = self
             .fg_pids
             .iter()
-            .filter(|&&pid| !self.chains.broker(pid).is_some_and(|b| b.handles_int))
+            .filter(|&pid| !self.handles_int.contains(pid))
             .filter_map(|pid| self.procs.get(pid).copied())
             .collect();
         let dups: Vec<u64> = hs.iter().filter_map(|&p| dup(p, job_rights)).collect();
@@ -702,30 +691,22 @@ impl Os {
         true
     }
 
-    /// What a program has said to the shell on its signal channel (never blocks): that it handles SIGINT, or no longer does.
-    fn read_notes(&mut self, pid: u32) {
-        let Some(b) = self.chains.broker_mut(pid) else {
-            return;
-        };
+    /// What the process server has said (never blocks): that a program of the shell's now catches or ignores SIGINT, or no longer
+    /// does. (What else it says of the shell itself is not kept.)
+    fn read_pushes(&mut self) {
         let mut changed = false;
-        // (a few messages per pass, and room for a message that carries handles: a program's note is three bytes, anything else
-        // is read and dropped so that it does not keep the channel readable)
+        // (a few per pass: the connection stays readable, and comes round again behind what else is ready)
         for _ in 0..8 {
-            let mut m = [0u8; 64];
-            let mut hs = [0u64; 8];
-            let r = sys::channel_read(b.sig, m.as_mut_ptr(), m.len(), hs.as_mut_ptr(), hs.len());
-            if r.status != 0 {
+            let Some(p) = rt::pid::pushed(self.pidd) else {
                 break;
-            }
-            for &h in &hs[..r.a2 as usize] {
-                sys::handle_close(h);
-            }
-            if r.a1 == 3 && m[0] == b'H' && m[1] == 2 {
-                let now = m[2] != 0;
-                if now != b.handles_int {
-                    b.handles_int = now;
-                    changed |= self.fg_pids.contains(&pid);
-                }
+            };
+            if let rt::pid::Push::Int { child, handled } = p {
+                let was = if handled {
+                    !self.handles_int.insert(child)
+                } else {
+                    self.handles_int.remove(&child)
+                };
+                changed |= was != handled && self.fg_pids.contains(&child);
             }
         }
         if changed && self.interactive {
@@ -884,7 +865,8 @@ impl Os {
             self.killed = true;
         }
         sys::handle_close(h);
-        self.end_chain(pid);
+        self.orphan_chain(pid);
+        self.handles_int.remove(&pid);
         self.drop_broker(pid);
         self.cleanup_tmp(pid);
         // (waited for: the process server lets its entry go; one the shell did not start is its starter's to reap)
@@ -914,7 +896,7 @@ impl Os {
                 b.ch,
                 signals::READABLE | signals::PEER_CLOSED,
                 KEY_BROKER | id,
-            ) && self.watch(b.sig, signals::READABLE, KEY_SIG | id);
+            );
             if watched {
                 // (no room for the table entry: the broker's handles are closed, as when no room to watch them)
                 if let Err((_, b)) = self.chains.insert_broker(pid, b) {
@@ -948,12 +930,14 @@ impl Os {
         self.forget_program(id);
     }
 
-    /// A started program has ended: whatever it started and left running ends with it (there are no orphans).
-    fn end_chain(&mut self, root: u32) {
+    /// A started program has ended: what it started and left running goes on, belonging to no job (a Ctrl-C, a hangup and the
+    /// terminal are the jobs').
+    fn orphan_chain(&mut self, root: u32) {
         while let Some((id, h)) = self.chains.pop_chain(root) {
-            sys::process_kill(h, -1);
-            sys::handle_close(h);
-            self.forget_program(id);
+            if let Err((_, h)) = self.chains.insert_desc(id, 0, h) {
+                sys::handle_close(h); // (no room to keep it: it runs on, unknown to the shell)
+                self.forget_program(id);
+            }
         }
     }
 
@@ -1033,12 +1017,12 @@ impl Os {
         match key & (0xf << KEY_SHIFT) {
             KEY_BROKER => self.serve_broker(id),
             KEY_TASK => self.advance_pending(id),
-            KEY_SIG => self.read_notes(id),
+            KEY_SIG => self.read_pushes(),
             KEY_DESC if observed & signals::TERMINATED != 0 => self.forget_desc(id),
-            // (the root of a chain has ended, whether or not the shell has waited for it yet: what it started does not outlive it)
+            // (the root of a chain has ended, whether or not the shell has waited for it yet)
             KEY_PROC if observed & signals::TERMINATED != 0 => {
                 if self.chains.has_chain(id) {
-                    self.end_chain(id);
+                    self.orphan_chain(id);
                 }
             }
             KEY_PUMP_OUT => self.service_pump_out(id),
@@ -1314,74 +1298,6 @@ impl Os {
                     }
                 };
                 reply(st, v, None);
-                return true;
-            }
-            Ok(proto::spawn::Message::Signal { pid, sig, .. }) => {
-                close_all(hs);
-                // a signal goes to a program of the asker's own chain (itself, what it started, what started it): the
-                // shell writes the number to the program's signal channel; it is delivered where that program waits
-                let root = self.chains.broker(asker).map_or(0, |b| b.root);
-                let target = self
-                    .chains
-                    .broker(pid)
-                    .filter(|b| b.root == root)
-                    .map(|b| b.sig);
-                let st = match target {
-                    Some(_) if sig == 9 => {
-                        // SIGKILL is not a message: the shell ends the process (it holds the handle of everything in
-                        // its chains)
-                        match self
-                            .procs
-                            .get(&pid)
-                            .copied()
-                            .or_else(|| self.chains.desc(pid).copied())
-                        {
-                            Some(h) => {
-                                sys::process_kill(h, -1);
-                                0
-                            }
-                            None => proto::file::status::NOT_FOUND,
-                        }
-                    }
-                    Some(_) if sig == 19 || sig == 18 => {
-                        // SIGSTOP and SIGCONT are not messages either: the shell suspends or resumes the process (SIG2, OD123); a
-                        // SIGCONT also goes to the program's signal channel, so that a handler runs where it waits
-                        let h = self
-                            .procs
-                            .get(&pid)
-                            .copied()
-                            .or_else(|| self.chains.desc(pid).copied());
-                        match h {
-                            Some(h) => {
-                                if sig == 19 {
-                                    sys::process_suspend(h);
-                                } else {
-                                    sys::process_resume(h);
-                                    if let Some(t) = target {
-                                        sys::channel_write(
-                                            t,
-                                            [18u8].as_ptr(),
-                                            1,
-                                            core::ptr::null(),
-                                            0,
-                                        );
-                                    }
-                                }
-                                0
-                            }
-                            None => proto::file::status::NOT_FOUND,
-                        }
-                    }
-                    Some(_) if sig == 0 => 0,
-                    Some(t) if (1..=64).contains(&sig) => {
-                        // (a full queue drops it: a signal that is already waiting coalesces with this one)
-                        sys::channel_write(t, [sig as u8].as_ptr(), 1, core::ptr::null(), 0);
-                        0
-                    }
-                    Some(_) => proto::file::status::BAD_REQUEST,
-                    None => proto::file::status::NOT_FOUND,
-                };
-                reply(st, 0, None);
                 return true;
             }
             // (the arguments are over Linux's ARG_MAX or a string over MAX_ARG_STRLEN: the requester's `E2BIG`; the channel is fine)
@@ -2453,45 +2369,28 @@ impl Os {
                 // (a program that is owed a spawn channel is not started without one)
                 refuse_room!("the program's spawn channel", c.status);
             }
+            let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
+            if startup
+                .push_role(Role::ServiceSpawn, forward.len() as u32)
+                .is_err()
             {
-                let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
-                let sg = sys::channel_create();
-                match sg.status {
-                    0 => {
-                        if startup
-                            .push_role(Role::ServiceSpawn, forward.len() as u32)
-                            .is_err()
-                            || startup
-                                .push_role(Role::SignalChannel, forward.len() as u32 + 1)
-                                .is_err()
-                        {
-                            close_all(&[mine, theirs, sg.a1 as u64, sg.a2 as u64]);
-                            refuse_room!("the program's roles", Status::NoMemory.code());
-                        }
-                        forward.push(theirs);
-                        forward.push(sg.a2 as u64);
-                        self.pending_broker = Some(Broker {
-                            sig: sg.a1 as u64,
-                            pid: 0,
-                            root: 0,
-                            ch: mine,
-                            processes,
-                            accts: Accts::none(),
-                            cwd_path: cwd_path.clone(),
-                            mounts: held,
-                            confined: confined.clone(),
-                            tmp: chain_tmp.clone(),
-                            handles_int: false,
-                            pending: None,
-                            job: 0,
-                        });
-                    }
-                    _ => {
-                        close_all(&[mine, theirs]);
-                        refuse_room!("the program's signal channel", sg.status);
-                    }
-                }
+                close_all(&[mine, theirs]);
+                refuse_room!("the program's roles", Status::NoMemory.code());
             }
+            forward.push(theirs);
+            self.pending_broker = Some(Broker {
+                pid: 0,
+                root: 0,
+                ch: mine,
+                processes,
+                accts: Accts::none(),
+                cwd_path: cwd_path.clone(),
+                mounts: held,
+                confined: confined.clone(),
+                tmp: chain_tmp.clone(),
+                pending: None,
+                job: 0,
+            });
         }
         // the program's PID (SGN6): the requester's own reservation, or one of the shell's, with a scope of its own for what `confine` runs (the
         // default confined namespace makes none). The connection is the program's `Role::Process`; the token goes to the launcher.
@@ -2499,11 +2398,15 @@ impl Os {
             Some(r) => r,
             None if self.pidd != 0 => {
                 let new_scope = parent.is_none() && confined.is_some();
-                let flags = if new_scope {
+                let mut flags = if new_scope {
                     proto::pid::reserve::NEW_SCOPE
                 } else {
                     0
                 };
+                // (a program of the shell's own: it is told what it does about Ctrl-C)
+                if parent.is_none() {
+                    flags |= proto::pid::reserve::WATCH_INT;
+                }
                 match rt::pid::reserve(self.pidd, flags) {
                     Ok(r) => r,
                     Err(e) => refuse_room!("a PID", rt::pid::kernel_status(e)),
@@ -3424,6 +3327,23 @@ pub fn app_main() -> i32 {
     let Ok(cwd) = root.open(b"home", flags::DIRECTORY, rights::READ | rights::ENUMERATE) else {
         return 4;
     };
+    // the process server: the shell waits for its programs by their handles, so it is told of no child's end; an interactive one is
+    // not ended by what is sent to its group (Ctrl-C's signals are its jobs' to take)
+    let pidd = env.handle(Role::Process).unwrap_or(0);
+    if pidd != 0 {
+        if rt::pid::hello_no_events(pidd).is_err() {
+            return 6;
+        }
+        if ctl_ch.is_some() {
+            let ignored = [2u32, 3, 15, 20, 21, 22]
+                .iter()
+                .fold(0u64, |m, s| m | 1 << (s - 1));
+            rt::pid::sets(pidd, 0, ignored, 0).ok();
+        }
+        if sys::port_bind(port, pidd, signals::READABLE, KEY_SIG).status != 0 {
+            return 5;
+        }
+    }
     let os = Os {
         port,
         pumps_out: BTreeMap::new(),
@@ -3444,7 +3364,8 @@ pub fn app_main() -> i32 {
         tmp: env.handle(Role::TmpDir).map(Fs::new),
         dev: env.handle(Role::DevDir).map(Fs::new),
         proc_root: env.handle(Role::ProcDir).map(Fs::new),
-        pidd: env.handle(Role::Process).unwrap_or(0),
+        pidd,
+        handles_int: BTreeSet::new(),
         jobs: 0,
         new_tmp: None,
         tmp_of: BTreeMap::new(),

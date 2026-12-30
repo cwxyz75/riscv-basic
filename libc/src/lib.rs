@@ -35,6 +35,7 @@ mod math;
 mod misc;
 mod msg;
 mod netdb;
+mod peercred;
 mod pids;
 mod poll;
 mod posix2;

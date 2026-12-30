@@ -21,7 +21,7 @@ const fn align8(n: usize) -> usize {
 // ---------------------------------------------------------------------------------------------------------- control messages
 
 /// The descriptor numbers of the `SCM_RIGHTS` messages in `ctl` (the control buffer of a `sendmsg`), in order. Linux's `__scm_send`: a message of another level is skipped, one of
-/// `SOL_SOCKET` that is not `SCM_RIGHTS` is `EINVAL` (`SCM_CREDENTIALS` too, until the process server vouches for a sender, SGN6), so is a length that is wrong or a count
+/// `SOL_SOCKET` that is neither `SCM_RIGHTS` nor a whole `SCM_CREDENTIALS` is `EINVAL`, so is a length that is wrong or a count
 /// past [`SCM_MAX_FD`].
 pub fn parse_control(ctl: &[u8]) -> Result<Vec<i32>, i32> {
     let mut fds: Vec<i32> = Vec::new();
@@ -33,7 +33,12 @@ pub fn parse_control(ctl: &[u8]) -> Result<Vec<i32>, i32> {
         if len < CMSG_HDR || len > ctl.len() - at {
             return Err(EINVAL);
         }
-        if level == SOL_SOCKET {
+        if level == SOL_SOCKET && kind == SCM_CREDENTIALS {
+            // (a `struct ucred`: what it says is [`control_creds`]'s)
+            if len != CMSG_HDR + UCRED {
+                return Err(EINVAL);
+            }
+        } else if level == SOL_SOCKET {
             if kind != SCM_RIGHTS {
                 return Err(EINVAL);
             }
@@ -52,6 +57,48 @@ pub fn parse_control(ctl: &[u8]) -> Result<Vec<i32>, i32> {
         at += align8(len);
     }
     Ok(fds)
+}
+
+/// The bytes of a `struct ucred`: `{pid, uid, gid}`.
+pub const UCRED: usize = 12;
+
+/// The `struct ucred` of the last `SCM_CREDENTIALS` message of `ctl`, which [`parse_control`] has taken.
+pub fn control_creds(ctl: &[u8]) -> Option<[u32; 3]> {
+    let mut found = None;
+    let mut at = 0usize;
+    while at + CMSG_HDR <= ctl.len() {
+        let len = u64::from_ne_bytes(ctl[at..at + 8].try_into().ok()?) as usize;
+        if len < CMSG_HDR || len > ctl.len() - at {
+            break;
+        }
+        let level = i32::from_ne_bytes(ctl[at + 8..at + 12].try_into().ok()?);
+        let kind = i32::from_ne_bytes(ctl[at + 12..at + 16].try_into().ok()?);
+        if level == SOL_SOCKET && kind == SCM_CREDENTIALS && len == CMSG_HDR + UCRED {
+            let word = |i: usize| {
+                let b = &ctl[at + CMSG_HDR + 4 * i..at + CMSG_HDR + 4 * i + 4];
+                b.try_into().map(u32::from_ne_bytes).ok()
+            };
+            found = Some([word(0)?, word(1)?, word(2)?]);
+        }
+        at += align8(len);
+    }
+    found
+}
+
+/// Write the `SCM_CREDENTIALS` message of `ucred` into `out`: the bytes it takes of the buffer, and whether it was cut (`MSG_CTRUNC`; a cut
+/// one is not written).
+pub fn write_creds(out: &mut [u8], ucred: [u32; 3]) -> (usize, bool) {
+    let len = CMSG_HDR + UCRED;
+    if out.len() < len {
+        return (0, true);
+    }
+    out[..8].copy_from_slice(&(len as u64).to_ne_bytes());
+    out[8..12].copy_from_slice(&SOL_SOCKET.to_ne_bytes());
+    out[12..16].copy_from_slice(&SCM_CREDENTIALS.to_ne_bytes());
+    for (i, w) in ucred.iter().enumerate() {
+        out[CMSG_HDR + 4 * i..CMSG_HDR + 4 * i + 4].copy_from_slice(&w.to_ne_bytes());
+    }
+    (align8(len).min(out.len()), false)
 }
 
 /// What a `recvmsg` with `room` bytes of control buffer does with `have` descriptors that arrived.

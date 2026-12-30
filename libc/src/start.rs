@@ -65,7 +65,7 @@ pub fn run_main() -> i32 {
         env.var(b"STDOUT") == Some(&b"tty"[..]),
     );
     crate::spawn::init(env.handle(Role::ServiceSpawn).unwrap_or(0));
-    crate::sig::init(env.handle(Role::SignalChannel).unwrap_or(0));
+    crate::sig::init();
     crate::pids::init(env.handle(Role::Process).unwrap_or(0));
     crate::socket::SVC.store(env.namespace(b"/svc").unwrap_or(0), Ordering::Relaxed);
     // the namespace table: every absolute prefix with its handle, and the cwd as a path (the `PWD` the parent set) plus handle
