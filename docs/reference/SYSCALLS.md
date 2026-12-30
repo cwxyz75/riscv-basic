@@ -646,7 +646,9 @@ interrupt it arms a sentinel 1 ms ahead until the handler arms its next event.
   an online hart other than the caller's whose armed interrupt fell due more than `a3` ago and has not been taken (the window ends now,
   so its span meets it), since a hart the host still has stopped when the window is judged has taken nothing that would record it. Like a
   late sample, an overdue hart may instead be one running with interrupts off (a lock holder and a hart spinning for it): two such
-  harts are counted as a pause, the blind spot of the two-hart rule, which only the three-in-a-row rule catches.
+  harts are counted as a pause, the blind spot of the two-hart rule, which only the three-in-a-row rule catches. When the answer is a
+  pause, or one hart alone was that late, the kernel also prints a `##LATEIRQ` line on the console: what that hart's late interrupt
+  interrupted (`work/T284.md` says how to read it).
 - 217: `a2` as for 216; how long the harts were not taking their timer interrupts inside the window, summed over the harts, counting
   only samples at least 2 ms late (microseconds).
 - 218 is the one selector with an effect, kept small and bounded (the debug resource is the trusted boot-time suite's, HD4; its handle
