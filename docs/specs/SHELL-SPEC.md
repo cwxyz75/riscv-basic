@@ -574,3 +574,12 @@ It changes section 9 (its paragraph "Terminal") and the amendment of 2026-11-18 
 
 6. **`fg` and `bg` take a `spawn` job as well as a number.** `bg $job` lets a stopped job run on. `fg $job` also gives it the terminal and waits for it; `wait $job` gives its result afterwards. Each is an error that says why when it cannot be done: the job has ended, `bg` of a job
    that is running, or `fg` in a shell that has no terminal.
+
+## Amendment 2026-12-30 (second): what a redirection gives a program — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-30**: asked "Do you approve the six redirection amendments as written?", with the dead end's two choices put to them (a write dropped, or refused with an error), the owner answered "Approve as written", on the drafts in `docs/records/spec-drafts-2026-12-30-streams.md` (draft 6). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+R1 gains: "A redirection to or from a file gives a started program the open file itself, as its descriptor 0, 1 or 2 (S4-SPEC,
+amendment of 2026-12-30 (seventh)): the file holds what the program has written while the program still runs, `>>` appends each write
+at the end, and the program can ask the file's size and move in it. A shell callee's redirection reads and writes the same open file.
+The shell opens the file before it starts the command; if it cannot, the command is not started."

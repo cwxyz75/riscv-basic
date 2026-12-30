@@ -473,3 +473,17 @@ It changes sections 1 and 5.
    - The same list's "`signal.h` (`signal` records and returns `SIG_DFL`, `raise` aborts)": `signal.h` is the POSIX interface of USER-VIEW-SPEC section 4, as amended today. `setjmp.h` also has `sigsetjmp` and `siglongjmp`, which save and restore the mask.
 
 8. **The wall clock (section 5).** "wall time is `clock_get` plus an offset of 0 (no RTC yet, documented)" and "`CLOCK_REALTIME`, which is time since boot" are replaced. `CLOCK_REALTIME` is the wall clock, read from `clockd`'s page with no system call (FS-SPEC 7, as amended today). A timed wait against it turns the absolute time into a monotonic one, and turns it again when the clock steps.
+
+## Amendment 2026-12-30: a description is the terminal if its record says so — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-30**: asked "Do you approve the six redirection amendments as written?", with the dead end's two choices put to them (a write dropped, or refused with an error), the owner answered "Approve as written", on the drafts in `docs/records/spec-drafts-2026-12-30-streams.md` (draft 4). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+1. "`isatty(fd)` is true when `fd`'s description is the terminal: a standard stream the shell marked with `STDIN=tty` or `STDOUT=tty`,
+   or an inherited description whose record says it is the terminal, at any number" becomes "`isatty(fd)` is true when `fd`'s description
+   is the terminal: an inherited description whose record says so, at any number". A `dup` of the terminal is the terminal, as before.
+
+2. Each of descriptors 0, 1 and 2 is the terminal or not by its own record. Standard error does not go by standard output.
+
+3. The environment strings `STDIN=tty`, `STDOUT=tty` and `STDERR=tty` are withdrawn. No program sets them and none reads them; a
+   program that finds one in its environment gives it no meaning. The role `Stderr` is withdrawn with `STDIN` and `STDOUT` (S4-SPEC,
+   amendment of 2026-12-30 (sixth)).

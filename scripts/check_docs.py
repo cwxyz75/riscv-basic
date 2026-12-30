@@ -800,8 +800,9 @@ LIVING = ["CLAUDE.md", "README.md", "docs/README.md", "docs/specs", "docs/refere
 RETIRED = {"ROADMAP.md": "work/ (open items) or docs/records/roadmap-2026-11-18.md (history)",
            "TIDY-UP.md": "work/ (tidy items) or docs/records/done.md (closed ones)"}
 # Words that say how far the build has got. A spec describes the end state (owner, 2026-11-18): progress belongs in work/.
+# ("the command is not started" says what the shell does, not how far the work is: SHELL-SPEC, amendment 2026-12-30 (second).)
 PROGRESS = re.compile(r"(?i)\b(nothing (here )?is built|nothing in it is built|not built yet|not yet built|is not built|are not built|"
-                      r"not started|built on 20\d\d|built in step|steps? \d+(?: (?:to|and) \d+)? (?:is|are) (?:built|done)|"
+                      r"(?<!command is )not started|built on 20\d\d|built in step|steps? \d+(?: (?:to|and) \d+)? (?:is|are) (?:built|done)|"
                       r"\bas built\b|^status:)", re.M)
 
 
