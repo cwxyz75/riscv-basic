@@ -640,6 +640,18 @@ static int unheard_child(const char *name, int mode) {
     return 0;
 }
 
+// A child that a signal ends before it has run was made (OD493), however far its making had got: with a handler caught, so that the child
+// would need a signal thread and the parent has one, and with none.
+static int killed_in_fork(void) {
+    CHECK(signal(SIGCHLD, count_chld) != SIG_ERR);
+    CHECK(unheard_child("killed with its PID, a handler", 16) == 0);
+    CHECK(unheard_child("killed before its start, a handler", 32) == 0);
+    CHECK(signal(SIGCHLD, SIG_DFL) != SIG_ERR);
+    CHECK(unheard_child("killed with its PID", 16) == 0);
+    CHECK(unheard_child("killed before its start", 32) == 0);
+    return 0;
+}
+
 // A `fault-alloc` kernel only. An ordinary delivery with the signal thread refused leaves fault handling in place (no message waits, so
 // nothing is lost). A fault whose message it cannot read (its handles need memory) reaches no handler and ends the process by its signal, as
 // Linux does when it cannot set up a handler's frame: an illegal instruction here, so that the signal thread's own death would not pass.
@@ -750,6 +762,7 @@ int faults_test(const char *which, const char *arg) {
     if (!strcmp(which, "second")) return second();
     if (!strcmp(which, "nothing")) return nothing();
     if (!strcmp(which, "refused")) return refused_fault();
+    if (!strcmp(which, "killed")) return killed_in_fork();
     if (!strcmp(which, "crash")) return crash(0);
     if (!strcmp(which, "crashlocked")) return crash(1);
     if (!strcmp(which, "diskcaught")) return disk_store(arg, 1);

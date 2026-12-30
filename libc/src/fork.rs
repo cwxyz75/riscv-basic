@@ -321,6 +321,10 @@ unsafe fn fork_inner(
     }
     let child = created.a1 as u64;
     let koid = sys::koids(child).a1 as u64;
+    // (a handle of this call's own to make the child by: the table's is closed when the signal thread hears that the child has ended, which
+    // a signal may bring about from the moment it has its PID)
+    let own = sys::handle_duplicate(child, rt::abi::rights::Rights::SAME.0);
+    let own = if own.status == 0 { own.a1 as u64 } else { 0 };
     // the child is in the table before it runs (what the server then says of it finds it), and before the memory it is a copy of is taken
     let number = reserved.as_ref().map(|r| r.pid).or_else(|| pid_of(child));
     let watched = number
@@ -335,11 +339,15 @@ unsafe fn fork_inner(
         None => Ok(()),
     };
     CHILD_CONN.store(reserved.as_ref().map_or(0, |r| r.conn), Ordering::SeqCst);
+    if own != 0 && bound.is_ok() {
+        crate::sigthread::end_an_unstarted_child(own, 16);
+    }
     // (this call's, not `build`'s: closing it lets a child that has no signal thread end by itself, so it is closed only once nothing of
     // such a child is left to be told of)
     let mut report = None;
     let built = match watched.and_then(|w| bound.map(|()| w)) {
-        Ok((pid, _)) => build(me, child, pid as u32, ctx, &mut made, notifier, &mut report),
+        Ok(_) if own == 0 => Err(12),
+        Ok((pid, _)) => build(me, own, pid as u32, ctx, &mut made, notifier, &mut report),
         Err(e) => Err(e),
     };
     // (the child's connection is the child's: ours is closed when the reservation is dropped, below)
@@ -359,10 +367,14 @@ unsafe fn fork_inner(
                     core::ptr::slice_from_raw_parts_mut(p as *mut (u64, u64), made.len()),
                 ));
             }
+            sys::handle_close(own);
             pid as c_int
         }
         Err(e) => {
             crate::sigthread::hold_for_a_refused_child(child);
+            if own != 0 {
+                sys::handle_close(own);
+            }
             // Nothing of the child is left (SV2): a bound one is held by the process server, so closing our handle would not end it,
             // and it holds every handle of ours. It is killed while the handle is still ours.
             let h = watched.map_or(child, |(_, serial)| crate::spawn::take_back_child(serial));
@@ -629,6 +641,7 @@ unsafe fn build(
         }
         let sp = ((ctx as usize).wrapping_sub(4096) & !15) as u64;
         crate::sigthread::stop_an_unstarted_child(child);
+        crate::sigthread::end_an_unstarted_child(child, 32);
         let r = sys::process_start_features(
             child,
             os_fork_child_entry as *const () as usize as u64,

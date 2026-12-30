@@ -1556,7 +1556,8 @@ pub(crate) fn fork_child_close() {
 /// Test hook (T417): the next `fork` child finds every allocation of the kernel's for it refused when it makes what it needs for signals (a
 /// `fault-alloc` kernel; nothing on any other). With 2 it also takes its first thread's handle as refused, which no refusal of memory makes of
 /// a table with a free slot. With 4 the child is stopped (`process_suspend`, as every stop is) before it starts;
-/// with 8 it ends there, and its parent looks only when the news of that has been heard.
+/// with 8 it ends there, and its parent looks only when the news of that has been heard. With 16 or 32 it is ended before it has run
+/// ([`end_an_unstarted_child`]).
 static CHILD_REFUSED: AtomicU32 = AtomicU32::new(0);
 
 #[no_mangle]
@@ -1580,6 +1581,18 @@ pub(crate) fn hold_for_a_dead_child(child: u64) {
     if CHILD_REFUSED.load(Ordering::SeqCst) & 8 != 0
         && sys::object_wait(child, sg::TERMINATED, sys::clock_get() + 5000).status == 0
     {
+        crate::thread::sleep(1);
+    }
+}
+
+/// Test hook (OD493), in the parent of a `fork`: the child is ended, as `SIGKILL` ends it, with 16 as soon as it has its PID (and the parent
+/// goes on once the news of that has had time to arrive), with 32 just before it would start.
+pub(crate) fn end_an_unstarted_child(child: u64, at: u32) {
+    if CHILD_REFUSED.load(Ordering::SeqCst) & at == 0 {
+        return;
+    }
+    sys::process_kill(child, crate::sig::SIGNALED_BASE - crate::sig::SIGKILL);
+    if at == 16 && sys::object_wait(child, sg::TERMINATED, sys::clock_get() + 5000).status == 0 {
         crate::thread::sleep(1);
     }
 }
