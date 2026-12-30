@@ -1,7 +1,7 @@
 # Spec amendments of 2026-12-30, as drafted and approved: wall-clock timers in the kernel (D41), and wording that no longer matches the `signals` epic
 
-**Approved by the owner, 2026-12-30** ("The other spec drafts are all approved."), as reported by the coordinating session, with the recommended answers to the six questions
-below (option A in draft 8). "Other" sets apart the texts on standard streams, which are not here. Each amendment goes to the end of its spec, word for word, with an approval paragraph
+**Approved by the owner, 2026-12-30** ("The other spec drafts are all approved."), as reported by the coordinating session, with the recommended answers to questions 1 to 5
+below (option A in draft 8). One sentence was dropped from draft 9 at the owner's word (question 6). "Other" sets apart the texts on standard streams, which are not here. Each amendment goes to the end of its spec, word for word, with an approval paragraph
 (OD494 to OD496). Specs and code were read on `origin/epic/signals` (8ac666e93). Nothing was run.
 
 In each draft, a block quote under "Today" is the spec's own sentence, and the text between the lines is the proposed amendment.
@@ -30,8 +30,8 @@ In each draft, a block quote under "Today" is the spec's own sentence, and the t
 4. **Do sleeps until a time of day stay in the C library (draft 2)?** They belong to one thread, which cannot be passed on, so they have none of D41's
    problems. *Recommended:* they stay.
 5. **How does a script continue a stopped `spawn` job (draft 8)?** *Recommended:* `fg` and `bg` take the job as well as a number.
-6. **Inside `confine`, may a program write in the working directory when no grant covers it (draft 9)?** *Recommended:* no, as today: `confine`
-   gives what it names.
+6. **Inside `confine`, may a program write in the working directory when no grant covers it (draft 9)?** *Answered by the owner, 2026-12-30:* the general rule, with no
+   exception. The recommendation was no, and draft 9's item 2 had a sentence that said so; asked whether to drop it, the owner answered "Yes, drop it".
 
 Also for the owner's information, not a question: **draft 9 alone does not let a script write in `/home`**, because `/home` is part of the
 read-only boot image. See draft 9, "What it does and does not reach".
@@ -393,8 +393,7 @@ writable. **The spec's rule does not even hold for all children today:** a progr
 1. **The rule.** What a program may do at a place follows from what is mounted for it there, and with what rights. A place is mounted writable, the working directory included, unless the place is itself read-only (the boot image, the tree of `/dev`, `/proc`) or the program's starter
    may not write there.
 
-2. **What is mounted by name keeps the rights it names.** A grant of `confine` and a volume in `/etc/trusted` are mounted as written, and the `/` that `/etc/trusted` gives stays read-only. Inside `confine` the working directory has the rights of the grant that
-   covers it, and is read-only if none does.
+2. **What is mounted by name keeps the rights it names.** A grant of `confine` and a volume in `/etc/trusted` are mounted as written, and the `/` that `/etc/trusted` gives stays read-only.
 
 3. **Sentences replaced.**
    - Section 4, the row of `ls`, `cat`, `echo`: "`CWD` (fresh read-only connection)" becomes "`CWD` (fresh connection, with the rights of item 1)", and its last column, "READ+ENUMERATE", becomes "`CWD`: as item 1".
@@ -442,9 +441,8 @@ An `ish` script is run by the shell itself (`ish/src/repl.rs:93`), so its progra
 
 1. `start_inner` asks for WRITE and CREATE on `.` as well, and falls back to READ and ENUMERATE when the server says the place is read-only. Any other failure ends the start, as now.
 2. For a program started by a program, it asks only if the starter's own `.` is recorded as writable.
-3. Inside `confine`, it asks only if a `rw` grant covers the directory.
-4. `ns_push` records whether `.` is writable, so that the next program down is held to it.
-5. `table()` shows `.` as `rw` or `r` as it is, and with it `ns` and what `confine` may grant.
+3. `ns_push` records whether `.` is writable, so that the next program down is held to it.
+4. `table()` shows `.` as `rw` or `r` as it is, and with it `ns` and what `confine` may grant.
 
 **Files are paid for.** The connection is opened from the program's own account (`mem_conn`, `sh.rs:2390`), so the server charges what is made on it to that account and to each account above it. When the program ends, its files pass to the session's programs' account
 (OD198). All of them together have 6 MiB. If a program has no account, the shell's read-only root is used, and the fallback of step 1 applies.
