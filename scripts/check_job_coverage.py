@@ -11,6 +11,8 @@ This reads what CI runs (`.github/workflows/ci.yml`: the jobs and their `make` t
   * kernel-only boots (`OS_SHARD=k`): the jobs of one kernel and machine (the same kernel binary, harts, RAM, `kfast`, release content) are the
     parts of one boot (its `OS_KPART` halves and `OS_KSLICE` slices): together they run every Kernel test that boot runs, each in exactly one of them.
 
+It also checks the feature gate's build of the host tests, which is in two halves in two jobs (`compile_test_parts`).
+
 `--list` prints every test of the suite with the jobs that run it. Exit status 1 on any violation.
 """
 import fnmatch
@@ -105,14 +107,47 @@ def compile_test_parts(makefile):
     m = re.search(r"^compile-tests:(.*)$", makefile, re.M)
     if not m or m.group(1).split() != ["compile-tests-kcore", "compile-tests-rest"]:
         bad.append("Makefile: `compile-tests` must be exactly `compile-tests-kcore compile-tests-rest`")
-    ci = open(os.path.join(ROOT, ".github/workflows/ci.yml")).read()
     for half, var in (("compile-tests-kcore", "COMPILE_PKGS_KCORE"), ("compile-tests-rest", "COMPILE_PKGS_REST")):
         if not re.search(rf"^{half}:\n\tcargo test --no-run \$\({var}\)$", makefile, re.M):
             bad.append(f"Makefile: `{half}` must be `cargo test --no-run $({var})`")
-        steps = [s for s in re.split(r"^      - ", ci, flags=re.M) if re.search(rf"run: make {half}$", s, re.M)]
-        if len(steps) != 1 or "if: ${{ needs.changes.outputs.smoke != 'true' }}" not in steps[0]:
-            bad.append(f"ci.yml: `make {half}` must run in exactly one step, on the feature gate (`smoke != 'true'`)")
+    return bad + compile_test_steps(open(os.path.join(ROOT, ".github/workflows/ci.yml")).read())
+
+
+def compile_test_steps(ci):
+    """Each half is a live step of its own job, after the job's warnings-are-errors step, and both jobs run on every change that is not documentation."""
+    bad = []
+    job_if = "if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}"
+    for job, half in (("host", "compile-tests-kcore"), ("build-release", "compile-tests-rest")):
+        m = re.search(rf"^  {job}:\n((?:(?:    .*)?\n)+)", ci, re.M)
+        # (comment lines out first)
+        live = "\n".join(l for l in (m.group(1) if m else "").split("\n") if l.strip() and not l.lstrip().startswith("#"))
+        head, *steps = re.split(r"^      - ", live, flags=re.M)
+        steps = [[l.strip() for l in s.split("\n") if l.strip()] for s in steps]
+        deny = [i for i, s in enumerate(steps) if "run: sh scripts/ci_deny_warnings.sh" in s and not any(l.startswith("if:") for l in s)]
+        build = [i for i, s in enumerate(steps) if len(s) == 5 and s[0].startswith("name: ") and s[1:] ==
+                 ["if: ${{ needs.changes.outputs.smoke != 'true' }}", "env:", "CARGO_PROFILE_DEV_DEBUG: '0'", f"run: make {half}"]]
+        if f"    {job_if}" not in head.split("\n") or "continue-on-error" in live or len(build) != 1 or not deny or deny[0] > build[0]:
+            bad.append(f"ci.yml: job {job} must run `make {half}` in one feature-gate step, after ci_deny_warnings.sh, with no `continue-on-error`, under `{job_if}`")
     return bad
+
+
+def compile_test_self_test():
+    """The faults `compile_test_steps` must refuse, planted in the real ci.yml."""
+    ci = open(os.path.join(ROOT, ".github/workflows/ci.yml")).read()
+    assert compile_test_steps(ci) == [], compile_test_steps(ci)
+    release = ci[ci.index("\n  build-release:\n"):ci.index("\n  kernel:\n")]
+    step = release[release.index("      - name: Build the host tests"):release.index("make compile-tests-rest\n") + len("make compile-tests-rest\n")]
+    plants = {
+        "the step commented out": release.replace(step, "".join("# " + l for l in step.splitlines(True))),
+        "the step gone": release.replace(step, ""),
+        "the job limited to the OS track": release.replace("needs.changes.outputs.docs_only != 'true'", "needs.changes.outputs.os == 'true'"),
+        "a failure swallowed": release.replace("        run: make compile-tests-rest", "        continue-on-error: true\n        run: make compile-tests-rest"),
+        "warnings not errors": release.replace("run: sh scripts/ci_deny_warnings.sh", "run: true"),
+    }
+    for what, text in plants.items():
+        assert text != release and compile_test_steps(ci.replace(release, text)), f"not refused: {what}"
+    moved = ci.replace(release, release.replace(step, "")).replace("\n  build:\n", "\n" + step + "\n  build:\n")
+    assert compile_test_steps(moved), "not refused: the step in another job"
 
 
 def main():
@@ -128,6 +163,7 @@ def main():
         for target in targets:
             for env, elf in boots_of(target, makefile, variables):
                 runs.append((job, target, env, elf, tests_of_boot(env)))
+    compile_test_self_test()
     bad = kcore_test_files() + compile_test_parts(makefile)
     who = {n: [] for n in suite}
     for job, _, _, _, tests in runs:
