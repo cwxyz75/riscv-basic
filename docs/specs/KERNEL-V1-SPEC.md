@@ -1407,3 +1407,45 @@ It adds to sections 3.6 and 4.7.
    "4. A call woken from a wait does not wait for room either. `channel_call`, refused the room to take a reply after its request
    was delivered, keeps the call and answers NO_MEMORY with the call's id; `channel_call_resume` takes the reply. A kept call is
    never lost for want of memory."
+
+## Amendment 2026-12-30: a timer can be armed for a time of day, and the kernel turns it when the clock is set (D41) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-30** ("The other spec drafts are all approved.", on the drafts in `docs/records/spec-drafts-2026-12-30-signals.md`, draft 1, with its recommended answers). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes section 3.6, as amended on 2026-12-03.
+
+1. **The sentence replaced.** "The wall clock is not a kernel clock: a program that wants a wall-clock deadline arms a monotonic timer and re-arms
+   it when `clockd`'s clock steps." becomes: "The kernel does not know the time of day and tells it to nobody. It keeps what a **clock** object says about
+   how wall time follows from the monotonic clock, and uses it for one thing: to turn the timers armed on that clock."
+
+2. **A clock is a kernel object.** `clock_create(job)` makes one, charged to the job, with a creation policy of its own. It holds an offset and a
+   frequency correction, both 0 at first. Its handle has DUPLICATE, TRANSFER, WAIT, INSPECT and SET.
+   - `clock_set(clock, record)` needs **SET**. The versioned record holds the offset, the frequency correction and flags. The flag `STEP` says that the time jumped.
+   - With `STEP`, the clock's signal STEPPED is raised. Every step is an edge.
+   - The holder of SET decides who may set the clock. The kernel adds no other rule.
+
+3. **A timer can be armed on a clock.** `timer_set` takes the clock `CLOCK_WALL`, with the clock object as its subject (INSPECT). The deadline and the period are
+   in wall time.
+   - The timer keeps the wall deadline it was given. The time at which it fires is always worked out from that, never from an earlier result.
+   - It holds no reference to the clock. If the clock object ends, the timer fires when the clock last said.
+   - The TIMER topic shows the wall deadline.
+
+4. **`clock_set` turns the timers.** When it returns, every timer armed on the clock fires by the new setting, whoever holds the timer.
+   - A timer never fires before its wall deadline. One whose deadline has passed by the new setting fires at once.
+   - An expiry that is already signalled stays signalled.
+   - A timer set, taken or moved to another hart while a `clock_set` runs is placed by the new setting or turned by the call. None is missed.
+   - The call allocates nothing. Its work is in bounded slices, with a preemption point between them, and it finishes even if its caller is killed.
+
+5. **`CANCEL_ON_SET`** is a flag of `timer_set` for a timer on a clock. A step raises the timer's signal.
+   - The next `timer_take`, by any holder, answers that the timer was cancelled. It says so once for a step, and the timer stays set for its time.
+   - An expiry that was not yet taken is given by the `timer_take` after that.
+   - A `timer_set` with the flag, on a timer that has such an answer outstanding, arms the timer and gives the answer.
+
+6. **A timer's holders are equal.** What a timer is set for is kept in the timer. It crosses `process_clone_handles`, a channel and a started program with the
+   handle, and nothing else has to be handed over. A new `timer_set` by any holder replaces all of it.
+
+7. **Locks.** There is no new lock class, and the lock order is unchanged. A timer armed on a clock is in its hart's queue like any other. No call takes two harts'
+   queues, or a clock's lock and a timer's, at once.
+
+8. **Checked by:** a reference model of the timer with a clock; the schedule explorers, with `clock_set` against set, take, cancel, close, expiry
+   and a hart going offline; and suite tests in which the arming process ends before the step.

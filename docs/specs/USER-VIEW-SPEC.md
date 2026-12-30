@@ -660,3 +660,23 @@ It changes the amendment of 2026-12-26: `/svc/unix` keeps the state of a shared 
 **This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("yes", accepting the recommendations of the split-conduits audit, `docs/records/split-conduits-audit-2026-12-26.md`, including TCP `SHUT_RD` discarding what arrives and the change to the frozen kernel spec under the epic's one ABI bump). The approval covers this amendment and no other. An agent may not amend a spec without it.
 
 It changes the sentence "`O_NONBLOCK` and the read half's shut state are bits of one kernel event": for a stream (TCP, `socketpair`, connected AF_UNIX) only `O_NONBLOCK` is a bit of the description's event; the read half's shut state is the socket's (S9-SPEC, amendment 2026-12-26 (eighth)). For message sockets both stay bits of the event.
+
+## Amendment 2026-12-30: `pidd` writes the terminal's page (OD488) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-30** ("The other spec drafts are all approved.", on the drafts in `docs/records/spec-drafts-2026-12-30-signals.md`, draft 4). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+In item 6 of the amendment of 2026-12-20 (third), "`consoled` publishes the terminal's foreground group in a read-only page each client maps." becomes "`pidd`, which keeps the
+terminal's foreground group, writes it in a read-only page each client of the terminal maps."
+
+## Amendment 2026-12-30 (second): the kernel memory a quota allows — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-30** ("The other spec drafts are all approved.", on the drafts in `docs/records/spec-drafts-2026-12-30-signals.md`, draft 6). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+In item 1 of the amendment of 2026-12-15, "pages, the kernel memory and queued data they cause (an eighth each), and their processes" becomes: "pages; the queued data they cause, an eighth of the memory; the kernel
+memory they cause, the larger of an eighth of the memory and 1 MiB for each process the quota allows; and their processes".
+
+## Amendment 2026-12-30 (third): the rights of the default namespace (Q12) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-30** ("The other spec drafts are all approved.", on the drafts in `docs/records/spec-drafts-2026-12-30-signals.md`, draft 9). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+Q12 gains, after "(`null`, `zero`, `urandom`, `tty`)": "Each is mounted with the right to write unless the place is itself read-only or the program's starter may not write there (S4-SPEC, amendment of 2026-12-30 (fifth))."

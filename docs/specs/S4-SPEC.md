@@ -764,3 +764,56 @@ It changes the amendment of 2026-12-20 (second) and that of 2026-12-26 (second).
 **This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-30** ("Yes", on the text below). The approval covers this amendment and no other. An agent may not amend a spec without it.
 
 **The clock roles (item 4 of the amendment of 2026-12-20 (fifth)).** `ClockStep` is given with WAIT, DUPLICATE and TRANSFER, not WAIT only: TRANSFER because the event arrives in the startup message, and DUPLICATE so that `fork` copies it. No program can raise it.
+
+## Amendment 2026-12-30 (second): `ClockStep` names the clock object (D41) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-30** ("The other spec drafts are all approved.", on the drafts in `docs/records/spec-drafts-2026-12-30-signals.md`, draft 3). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+The role `ClockStep` (item 4 of the amendment of 2026-12-20 (fifth), and the amendment of 2026-12-30) names the session's clock object (KERNEL-V1-SPEC, amendment of
+2026-12-30), whose signal is the step event. It is given with WAIT, DUPLICATE, TRANSFER and INSPECT: INSPECT is what arming a timer on it needs. No program is given SET,
+so no program can set the clock or raise the signal.
+
+## Amendment 2026-12-30 (third): the terminal's session and foreground group are kept by `pidd` (OD486, OD488) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-30** ("The other spec drafts are all approved.", on the drafts in `docs/records/spec-drafts-2026-12-30-signals.md`, draft 4). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes items 5 and 6 of the amendment of 2026-12-20 (fifth).
+
+1. The first bullet of item 5 becomes: "`pidd` keeps, for each terminal, its session and its foreground process group. `consoled` holds, for each terminal, one end of a channel to
+   `pidd` on which it writes no message. It raises one of five signals there: interrupt, quit, suspend, kill and hang-up. `pidd` sends the matching signal to the terminal's
+   foreground group, and for a hang-up to the session's leader too. Raising one is never refused, and one raised twice before `pidd` acts counts once, as a pending POSIX signal does."
+
+2. The fourth bullet, "through `pidd`, which checks that the group is in the terminal's session and tells `consoled`", becomes "through `pidd`, which checks that the group is
+   in the terminal's session".
+
+3. The fifth bullet becomes: "`pidd` writes the foreground group in a read-only page that each of the terminal's clients maps. `consoled` passes on to its clients that the page has changed."
+
+4. Item 5 gains: "`consoled` tells the shell of a key's signal before the group is sent it. A program of the pipeline that is started after the key was typed is sent the signal by the shell."
+
+5. In item 6, "a connection to `pidd` that may signal only its terminal's session" becomes "for each terminal, a channel to `pidd` on which it can only report a key or a hang-up", and
+   "consoled holds no process handle, and may signal only its terminal's session" becomes "consoled holds no process handle and names no process or group".
+
+## Amendment 2026-12-30 (fourth): what `ipchog` prints — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-30** ("The other spec drafts are all approved.", on the drafts in `docs/records/spec-drafts-2026-12-30-signals.md`, draft 5). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+In section S4.5b, "`ipchog` fills sockets and makes events until refused (`ipchog: queued 192 KiB`, then a count of events), twice with identical results" becomes: "in a session with a quota, `ipchog`
+queues messages, fills sockets and makes events until each is refused (`ipchog: queued N KiB in messages`, `ipchog: queued N KiB in sockets`, `ipchog: made N events`). A second run
+queues the same amount in messages, and the same in sockets and events together to within 32 KiB, an event counting as half a KiB".
+
+## Amendment 2026-12-30 (fifth): a program may write where it can see — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-30** ("The other spec drafts are all approved.", on the drafts in `docs/records/spec-drafts-2026-12-30-signals.md`, draft 9, less one sentence of its item 2, "Inside `confine` the working directory has the rights of the grant that covers it, and is read-only if none does.": asked "Should I drop the working-directory sentence about `confine` from the spec text?", the owner answered "Yes, drop it"). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+1. **The rule.** What a program may do at a place follows from what is mounted for it there, and with what rights. A place is mounted writable, the working directory included, unless the place is itself read-only (the boot image, the tree of `/dev`, `/proc`) or the program's starter
+   may not write there.
+
+2. **What is mounted by name keeps the rights it names.** A grant of `confine` and a volume in `/etc/trusted` are mounted as written, and the `/` that `/etc/trusted` gives stays read-only.
+
+3. **Sentences replaced.**
+   - Section 4, the row of `ls`, `cat`, `echo`: "`CWD` (fresh read-only connection)" becomes "`CWD` (fresh connection, with the rights of item 1)", and its last column, "READ+ENUMERATE", becomes "`CWD`: as item 1".
+   - Section 4, the row of `sh` gains: "a second root connection to memfs, all rights but PUBLISH, from which its programs' connections are made".
+   - Section 8: "a fresh read-only `CWD` connection (`"."`)" becomes "a fresh `CWD` connection (`"."`) with the rights of the amendment of 2026-12-30 (fifth)".
+   - Section 14: "read-only child `CWD`" leaves the list, and default 2, "A child's `CWD` is read-only.", becomes "A child may write in its `CWD` where its starter may and the place is not read-only."
+
+4. **Who pays.** What a program makes in its working directory is charged to its own account on the file server, as in its `/tmp`.
