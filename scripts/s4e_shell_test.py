@@ -880,7 +880,6 @@ def sec_busybox(s):
         if line != b"[exit -2002]" or ended > 20:
             fail(s, f"Ctrl-C during the start of a pipeline: {line!r} ({ended})")
     s.wait_for_prompt = True
-    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R ps")], "none of them is left either")
     step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R ps")], "none of the twenty is left")
     # a 1000-byte line typed to a program in canonical mode comes back whole
     step(b"cat\n", [b"$ cat"], "cat reads the terminal")
@@ -1193,8 +1192,11 @@ def sec_env_proc(s):
     spid = rows[3].split()[0]
     confined = b'confine { "/home": "r" } do busybox kill -TERM ' + spid + b" end"
     step_re(confined + b"\n", [b"$ " + confined, re.compile(rb"kill: can't kill pid \d+: No such process"), b"[exit 1]"], "a program cannot signal one outside its scope")
-    step(b"kill $j2\n", [b"$ kill $j2"], "end it")
+    step(b"busybox kill -TERM " + spid + b"\n", [b"$ busybox kill -TERM " + spid], "a program of the same scope ends it")
     step(b"set r = wait $j2\n", [b"$ set r = wait $j2"], "wait for it")
+    # a pipeline that fails to start inside a foreground pipeline shares its group: only the stages of its own that started are ended
+    outer = b"busybox hush -c 'echo a; sleep 2; echo b' | each @ l do try do busybox sleep 1 | nosuch end catch e do print $l end end"
+    step(outer + b"\n", [b"$ " + outer, b"a", b"b"], "the outer pipeline lives through an inner one that could not start")
 
     # /proc (UV6): each file read by a real program (`ps`, `free`, `nproc`, `cat`); only this session's programs are listed
     cpus = os.environ.get("OS_SMP", "1").encode()
