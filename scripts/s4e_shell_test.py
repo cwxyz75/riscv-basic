@@ -728,6 +728,28 @@ def sec_basics(s):
     time.sleep(0.5)
     step(b"\x03", [b"^C", b"[exit -2002]"], "and Ctrl-C reaches it")
     s.wait_for_prompt = True
+    # the same with the stages the other way round: the first group lives on only in a stage that has ended and is not yet reaped
+    step(b"ctest signals own-group | busybox true\n", [b"$ ctest signals own-group | busybox true", b"own"], "the first stage takes the terminal for a group of its own")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    s.p.stdin.write(b"\x1a")
+    s.p.stdin.flush()
+    for want in (b"^Z", re.compile(rb"\[\d+\]\+  Stopped  ctest signals own-group.*")):
+        line = s.next_line("Ctrl-Z stops it")
+        if not (line == want if isinstance(want, bytes) else want.fullmatch(line)):
+            fail(s, f"own-group first: expected {want!r}, got {line!r}")
+    s.wait_for_prompt = True
+    s.prompt()
+    s.p.stdin.write(b"fg\n")
+    s.p.stdin.flush()
+    for want in (b"$ fg", re.compile(rb"ctest signals own-group.*")):
+        line = s.next_line("fg again")
+        if not (line == want if isinstance(want, bytes) else want.fullmatch(line)):
+            fail(s, f"own-group first, fg: expected {want!r}, got {line!r}")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    step(b"\x03", [b"^C", b"[exit -2002]"], "and Ctrl-C reaches it")
+    s.wait_for_prompt = True
     step(b"ctest signals foreground\n", [b"$ ctest signals foreground", b"foreground 1 1", b"own group 0", b"no such group 1"], "tcgetpgrp and tcsetpgrp of a C program")
     # SGN10 (OD436): the escape key ends a program that turned ISIG off and blocked every signal; at the prompt it does nothing
     step(b"ctest signals deaf\n", [b"$ ctest signals deaf", b"deaf"], "a program in raw mode that blocks every signal")

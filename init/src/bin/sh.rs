@@ -684,7 +684,7 @@ impl Os {
             }
         }
         if self.stage_fg && self.fg_group != 0 {
-            // (a Ctrl-C heard here went to the programs before this one, and not to it)
+            // (a Ctrl-C heard here went to the programs before this one; this one may have had it too, if it was typed since it joined)
             let news = self.owner_news();
             self.hear(news);
             self.fg_members.push(pid);
@@ -695,7 +695,12 @@ impl Os {
     /// A foreground job the terminal has stopped goes on, when it cannot be left stopped: the shell's own code is reading it.
     fn keep_going(&mut self) {
         self.poll_ctl();
-        if self.fg_group != 0 && self.job_stopped() {
+        // (only a stop of the foreground group, which is what a key makes: a program that left the group and was stopped for using
+        // the terminal from the background would stop again at once)
+        let in_group = |&p: &u32| {
+            self.runs(p) && rt::pid::getpg(self.pidd, p).is_ok_and(|g| g.0 == self.fg_group)
+        };
+        if self.fg_group != 0 && self.job_stopped() && self.fg_members.iter().any(in_group) {
             self.signal_job(self.fg_group, &self.fg_members, 18);
         }
     }
@@ -706,7 +711,9 @@ impl Os {
             rt::pid::kill(self.pidd, -(pgrp as i32), sig).ok();
         }
         for &p in pids {
-            if self.runs(p) {
+            // (once each: those still in the group have had it)
+            let had = pgrp != 0 && rt::pid::getpg(self.pidd, p).is_ok_and(|g| g.0 == pgrp);
+            if !had && self.runs(p) {
                 rt::pid::kill(self.pidd, p as i32, sig).ok();
             }
         }
@@ -2639,7 +2646,7 @@ impl Host for Os {
         // there is no wait-for-many call yet (work/): look at each, then sleep a little
         loop {
             for (i, p) in pids.iter().enumerate() {
-                if !self.procs.contains_key(&p.0) {
+                if self.hung || !self.procs.contains_key(&p.0) {
                     return (i, -1);
                 }
                 if let Some(st) = self.try_wait(*p) {
@@ -2658,7 +2665,7 @@ impl Host for Os {
         loop {
             self.serve();
             self.poll_ctl();
-            if core::mem::take(&mut self.interrupt) {
+            if core::mem::take(&mut self.interrupt) || self.hung {
                 return WaitOutcome::Interrupted;
             }
             let now = sys::clock_get();
@@ -2713,13 +2720,15 @@ impl Host for Os {
         };
         // the terminal: its news is heard meanwhile, and a hang-up is its end
         if s.0 == 0 {
+            let interrupted = self.interrupt;
             loop {
                 let r = sys::socket_read(h, buf.as_mut_ptr(), buf.len());
                 match r.status() {
                     Some(Status::Ok) => return Ok(r.a1),
                     Some(Status::ShouldWait) => {
                         self.poll_ctl();
-                        if self.hung {
+                        // (a Ctrl-C ends the input, and the command then finds itself interrupted)
+                        if self.hung || (self.interrupt && !interrupted) {
                             return Ok(0);
                         }
                         let mut on = alloc::vec![(h, signals::READABLE | signals::PEER_CLOSED)];
@@ -3042,7 +3051,8 @@ impl Host for Os {
 
     fn interrupted(&mut self) -> bool {
         self.poll_ctl();
-        core::mem::take(&mut self.interrupt)
+        // (a hang-up is said for good: a script that caught the interrupt hears it again)
+        core::mem::take(&mut self.interrupt) || self.hung
     }
 
     fn pipeline(&mut self, foreground: bool) {
@@ -3162,25 +3172,24 @@ impl Host for Os {
             .iter()
             .map(|p| (Pid(*p), self.cmdlines.get(p).cloned().unwrap_or_default()))
             .collect();
+        (self.starting, self.early_int) = (false, None);
         if foreground {
-            // the terminal is the job's again. The group it was filed under may be gone (its leader ended, and the rest had
-            // taken groups of their own): then it is one that a program of the job is in now
-            if rt::pid::tcsetpgrp(self.pidd, pgrp, false).is_err() {
-                let other = pids.iter().filter(|&&p| self.runs(p)).find_map(|&p| {
-                    let g = rt::pid::getpg(self.pidd, p).ok()?.0;
-                    rt::pid::tcsetpgrp(self.pidd, g, false).ok().map(|()| g)
-                });
-                match other {
-                    Some(g) => pgrp = g,
-                    None if pids.iter().any(|&p| self.runs(p)) => {
-                        return Err(format!(
-                            "{}: cannot be given the terminal",
-                            self.job_table[at].id
-                        ));
-                    }
-                    // (all of it has ended: it is only waited for)
-                    None => pgrp = 0,
-                }
+            // the terminal is the job's again. The group it was filed under may hold none of it any more (its first stage ended, and
+            // the rest took groups of their own): then it is one that a running program of the job is in
+            let groups: Vec<u32> = pids
+                .iter()
+                .filter(|&&p| self.runs(p))
+                .filter_map(|&p| Some(rt::pid::getpg(self.pidd, p).ok()?.0))
+                .collect();
+            if !groups.contains(&pgrp) {
+                // (0: all of it has ended, and it is only waited for)
+                pgrp = groups.first().copied().unwrap_or(0);
+            }
+            if pgrp != 0 && rt::pid::tcsetpgrp(self.pidd, pgrp, false).is_err() {
+                return Err(format!(
+                    "{}: cannot be given the terminal",
+                    self.job_table[at].id
+                ));
             }
             let e = self.job_table.remove(at);
             self.resumed_job = Some(e.id);
@@ -3208,7 +3217,7 @@ impl Host for Os {
 
     fn finished(&mut self) {
         self.resumed_job = None;
-        self.starting = false;
+        (self.starting, self.early_int) = (false, None);
         // a program's redirected output arrives a moment after it ends: let the files be stored before the next command
         let until = sys::clock_get() + 2000;
         while self.has_pumps() && sys::clock_get() < until {
