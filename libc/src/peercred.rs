@@ -1,7 +1,8 @@
 //! `SO_PEERCRED` and `SCM_CREDENTIALS` (SGN7, SKT8 item 7). The kernel does not vouch for a sender, so the process server does: the one to be named
 //! gets a one-use **ticket** from its own connection (`TICKET`) and gives it to the other side, which asks who got it (`WHO`) when it first wants
-//! to know. A stream's or sequenced-packet's `connect` sends its ticket in the hello, with the end of a channel on which `accept` answers with its
-//! own. The uid and gid are the session's (the asker's own) and are **not authority**.
+//! to know. A stream's or sequenced-packet's `connect` sends its ticket in the hello. **A connector's peer is the listener**, as on Linux,
+//! from `connect` on: `listen` registers the channel end it listens on (`LISTEN`), and `connect` asks who registered the peer of the end it
+//! writes to (`LISTENER`). The uid and gid are the session's (the asker's own) and are **not authority**.
 
 use crate::pids;
 
@@ -13,13 +14,11 @@ pub(crate) enum Cred {
     Known(u32),
     /// The other side's ticket, not asked about yet, and the koid of the end it arrived at.
     Ticket(u64, u64),
-    /// The end of the channel on which the other side's ticket comes when it accepts.
-    Reply(u64),
 }
 
 impl Drop for Cred {
     fn drop(&mut self) {
-        if let Cred::Ticket(h, _) | Cred::Reply(h) = *self {
+        if let Cred::Ticket(h, _) = *self {
             rt::sys::handle_close(h);
         }
     }
@@ -28,17 +27,6 @@ impl Drop for Cred {
 impl Cred {
     /// The other side's PID, 0 when it is not known (yet).
     pub(crate) fn pid(&mut self) -> u32 {
-        if let Cred::Reply(ch) = *self {
-            let mut h = [0u64; 1];
-            let r = rt::sys::channel_read(ch, core::ptr::null_mut(), 0, h.as_mut_ptr(), 1);
-            if r.status == 0 && r.a2 == 1 {
-                *self = Cred::Ticket(h[0], koid(ch));
-            } else if r.status == rt::abi::status::Status::ShouldWait.code() {
-                return 0;
-            } else {
-                *self = Cred::Unknown;
-            }
-        }
         if let Cred::Ticket(t, at) = *self {
             // (`WHO` consumes the ticket: it is no longer this value's to close)
             core::mem::forget(core::mem::replace(self, Cred::Unknown));
@@ -70,6 +58,24 @@ pub(crate) fn ticket(to: u64) -> Option<u64> {
     match pids::conn() {
         pidd if pidd != 0 && r.status == 0 => rt::pid::ticket(pidd, r.a2 as u64).ok(),
         _ => None,
+    }
+}
+
+/// The calling process listens on the end `rx`: the handle to keep while it does (0: there is no process server). An error: the server
+/// could not be told.
+pub(crate) fn listening(rx: u64) -> Result<u64, i32> {
+    match pids::conn() {
+        0 => Ok(0),
+        pidd => rt::pid::listen(pidd, rx),
+    }
+}
+
+/// Who listens at the other end of `to` (0: not known).
+pub(crate) fn listener(to: u64) -> u32 {
+    let r = rt::sys::koids(to);
+    match pids::conn() {
+        pidd if pidd != 0 && r.status == 0 => rt::pid::listener(pidd, r.a2 as u64).unwrap_or(0),
+        _ => 0,
     }
 }
 
