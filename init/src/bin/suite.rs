@@ -25494,6 +25494,67 @@ fn a_reader_that_loses_the_terminal_stops() -> Outcome {
     Ok(())
 }
 
+/// SGN11: an interactive shell with nothing to do waits for events and makes no system call: the CPU time of its process does not move in ten
+/// seconds (a system call, a poll or a timer's wake would move it).
+fn an_idle_shell_makes_no_system_call_for_ten_seconds() -> Outcome {
+    let t = Terminal::start()?;
+    let (_mp, root, bi) = start_memfsd()?;
+    let (off, len) = image_entry(bi, b"bin/sh")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let mut r = rt::pid::reserve(t.leader.conn, 0).map_err(|e| pid_err(e, line!()))?;
+    let s = Startup::with(
+        &[b"sh"],
+        &[],
+        &[],
+        &[
+            (Role::Tty, 0),
+            (Role::ServiceFs, 1),
+            (Role::ServiceLaunch, 2),
+            (Role::ServiceConsole, 3),
+            (Role::Process, 4),
+        ],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let tty = ok(sys::handle_duplicate(t._tty, Rights::SAME.0), "dup the tty")?.a1 as u64;
+    let (launch, launch_theirs) = channel()?;
+    let ctl = ok(sys::handle_duplicate(t.ctl, Rights::SAME.0), "dup ctl")?.a1 as u64;
+    let shell = image
+        .spawn(&bytes, &[tty, root.ch, launch_theirs, ctl, r.take_conn()])
+        .map(track)
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn sh: {e:?}"));
+            d
+        })?;
+    let _kill = KillProcsOnDrop(vec![shell]);
+    rt::pid::bind(t.leader.conn, r.take_token(), shell, None).map_err(|e| pid_err(e, line!()))?;
+    let mut said = Vec::new();
+    t.hears(&mut said, b"$ ")?;
+    // (what the start still has to hear: the console's answers, the terminal's size)
+    nap(1_000)?;
+    let cpu0 = ok(sys::process_cpu_ns(shell), "the shell's CPU time")?.a1 as u64;
+    nap(10_000)?;
+    let cpu1 = ok(sys::process_cpu_ns(shell), "the shell's CPU time")?.a1 as u64;
+    ensure_eq!(
+        cpu1 - cpu0,
+        0,
+        "the idle shell ran (ns of CPU in ten seconds)"
+    );
+    ensure!(
+        sys::object_wait(shell, sig::TERMINATED, 0).status != 0,
+        "and it is still there"
+    );
+    for h in [t.serial, t.term, launch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 /// SGN10: a hang-up (the backend's, or the serial line closing) is SIGHUP to the foreground group and the session's leader, and the owner is told;
 /// the console server ends when the owner lets go of the control channel, not before and on no timer.
 fn a_hangup_signals_the_foreground_and_the_console_waits_for_its_owner() -> Outcome {
@@ -84843,6 +84904,10 @@ pub fn app_main() -> i32 {
             a_hangup_signals_the_foreground_and_the_console_waits_for_its_owner,
         ),
         (
+            "an_idle_shell_makes_no_system_call_for_ten_seconds",
+            an_idle_shell_makes_no_system_call_for_ten_seconds,
+        ),
+        (
             "a_background_reader_stops_with_sigttin",
             a_background_reader_stops_with_sigttin,
         ),
@@ -86514,7 +86579,7 @@ pub fn app_main() -> i32 {
     ];
     // Shard `m` (15) is the tests of what was shard `f` that run after its longest, all but the first 16 s of them (the sockets epic's gate, 2026-12-28: smoke f ran 587 of its 600 s).
     // The list is in `scripts/os_boot_test.py` too.
-    const SHARD_M: [&str; 97] = [
+    const SHARD_M: [&str; 98] = [
         "a_spinning_thread_runs_a_handler",
         "two_threads_signalling_a_third_lose_nothing",
         "a_signal_between_the_check_and_the_sleep_is_not_lost",
@@ -86559,6 +86624,7 @@ pub fn app_main() -> i32 {
         "consoled_holds_a_stalled_clients_lines_until_it_reads",
         "consoled_loses_no_output_to_a_spent_quota",
         "a_hangup_signals_the_foreground_and_the_console_waits_for_its_owner",
+        "an_idle_shell_makes_no_system_call_for_ten_seconds",
         "a_background_reader_stops_with_sigttin",
         "a_reader_that_loses_the_terminal_stops",
         "sh_reports_no_memory_when_it_cannot_watch_a_pipe",
