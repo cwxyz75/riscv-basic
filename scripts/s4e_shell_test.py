@@ -676,7 +676,7 @@ def sec_basics(s):
 
     # SGN10: a job is one process group, the terminal's foreground group: a pipeline of three with a program's child in it
     piped = b"ctest signals with-child | busybox cat | busybox cat"
-    name = b"[1]+  Stopped  " + piped
+    name = b"[2]+  Stopped  " + piped
     step(piped + b"\n", [b"$ " + piped, b"ready"], "a three-process pipeline with a grandchild")
     s.wait_for_prompt = False
     time.sleep(0.5)

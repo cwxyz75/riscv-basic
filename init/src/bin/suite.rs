@@ -24183,6 +24183,8 @@ impl Terminal {
     fn start() -> Result<Terminal, Detail> {
         let pids = PidRig::start()?;
         let leader = pids.child(pids.conn, proto::pid::reserve::NEW_SESSION, None)?;
+        // (as a shell: it takes the terminal back from a job's group while it is in the background)
+        rt::pid::sets(leader.conn, 0, 1 << (22 - 1), 0).map_err(|e| pid_err(e, line!()))?;
         let keys = rt::pid::terminal(pids.conn, leader.pid).map_err(|e| pid_err(e, line!()))?;
         let (serial, serial_theirs) = socket()?;
         let (tty, tty_theirs) = socket()?;
@@ -24316,7 +24318,6 @@ fn consoled_holds_no_process_handle() -> Outcome {
     );
     let job = t.job(2)?;
     t.foreground(&behind)?;
-    rt::pid::sets(t.leader.conn, 0, 1 << (22 - 1), 0).map_err(|e| pid_err(e, line!()))?;
     t.foreground(&job)?;
     t.type_byte(0x1d)?;
     ends_with(&job, -1)?;
