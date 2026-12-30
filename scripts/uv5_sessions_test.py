@@ -33,8 +33,9 @@ base.fail = fail
 
 def check_quota_session(s):
     """QDEF1: alice's quota (32 MiB, 16 processes) bounds her programs and nothing else does. A process bomb is refused with -15 and so is a thread bomb
-    (by the session's kernel bytes: no count of threads limits it), a memory hog stops at no more than 32 MiB, a queued-data hog at no more than a
-    quarter of... an eighth of it (4 MiB), each the same the second time, and a pipe works after them."""
+    (by the session's kernel bytes: no count of threads limits it), a memory hog stops at no more than 32 MiB, a queued-data hog queues no more in messages than an
+    eighth of it (4 MiB of IPC bytes) and no more in sockets than its kernel bytes (16 MiB, 1 MiB for each of 16 processes: a socket's data is
+    its maker's kernel bytes, OD429), each the same the second time, and a pipe works after them."""
     lines = []
     while True:
         l = s.next_line("the quota session")
@@ -54,13 +55,14 @@ def check_quota_session(s):
         fail(s, f"the hog: wanted the same figure twice, at no more than 32 MiB, got {hogs}")
     if text.count(b"survived") != 1:
         fail(s, "the shell did not survive the hog")
-    ipc = re.findall(rb'"ipchog: queued (\d+) KiB","ipchog: made (\d+) events"' , text)
-    # The queued figure is exact. The event figure is the count of events made before the session's handle table is refused its next growth chunk
-    # (1024 slots, 24576 bytes, charged between calls) or its objects run out, and the room left at that point moves in steps of 4096 bytes from run to
-    # run (T388, unexplained: present on the epic too). Two such steps are 8192 bytes, about 16 events at ~512 bytes each, so the second figure may
-    # differ from the first by 16 events. A leak between the runs of more than ~8 KiB still fails.
-    if len(ipc) != 2 or ipc[0][0] != ipc[1][0] or abs(int(ipc[0][1]) - int(ipc[1][1])) > 16 or not 1 <= int(ipc[0][0]) <= 4096 or int(ipc[0][1]) < 1:
-        fail(s, f"ipchog: wanted the same queued figure twice (at no more than 4096 KiB) and event figures within 16 of each other, got {ipc}")
+    ipc = re.findall(rb'"ipchog: queued (\d+) KiB in messages","ipchog: queued (\d+) KiB in sockets","ipchog: made (\d+) events"', text)
+    # The message figure is exact, and close to its limit (the limit is what stopped it). The other two are what was left of the session's kernel bytes, and
+    # that moves in steps of 4096 bytes from run to run (T388, unexplained): two such steps are 8 KiB of socket data, or about 16 events at ~512 bytes each.
+    # A leak between the runs of more than ~8 KiB still fails.
+    if len(ipc) != 2 or ipc[0][0] != ipc[1][0] or not 3072 <= int(ipc[0][0]) <= 4096 \
+            or abs(int(ipc[0][1]) - int(ipc[1][1])) > 8 or not 1 <= int(ipc[0][1]) <= 16384 \
+            or abs(int(ipc[0][2]) - int(ipc[1][2])) > 16:
+        fail(s, f"ipchog: wanted the same figures twice (messages at 3072 to 4096 KiB, sockets at no more than 16384 KiB within 8, events within 16), got {ipc}")
     pf = re.findall(rb'procfd: refused at (\d+) \S+: Disk quota exceeded', text)
     if len(pf) != 1 or not 2 <= int(pf[0]) <= 300:
         fail(s, f"procfd: wanted one program refused by its /proc account with the quota message at 2 to 300 files, got {pf} in {text[-400:]!r}")
