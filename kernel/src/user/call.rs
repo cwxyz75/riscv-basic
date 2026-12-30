@@ -373,7 +373,11 @@ pub(super) fn ending_section() -> FBox<Section> {
         crate::heap::nofail(|| FBox::try_new_with(Section::new).ok()).expect("a section")
     });
     if let Some(reg) = registry() {
-        let _ = sec.fit_call(reg.shared());
+        if sec.fit_call(reg.shared()).is_err() {
+            // (the work cannot be refused, and closes handles that ports may bind through: room for some notes comes from the class-N reserve,
+            // and a teardown's slice is no bigger than that, T417)
+            crate::heap::nofail(|| sec.fit_notes()).expect("room for a few notes");
+        }
     }
     sec
 }

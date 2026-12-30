@@ -5,18 +5,25 @@
 //! after the look finds the stub, whatever took the kernel's sticky interrupt in between.
 //!
 //! A thread that runs the program's own code is stopped at its return to user mode. One stop is asked for at a time ([`claim_stop`]);
-//! whoever resolves it lets go of it first ([`release_stop`]) and only then reads the thread ([`at_stop`]), so that a sender that found
-//! the stop pending had posted before the read. `tests/sigpoke_loom.rs` checks both.
+//! whoever resolves it lets go of it first and only then reads the thread ([`at_stop`]), so that a sender that found the stop pending had
+//! posted before the read.
+//!
+//! The stop word lives in a record that outlives its thread and is used again for another, and it carries the record's **generation**: a
+//! report of a stop, made by a binding that is older than the sender's asking, may be acted on late. The resolver takes only a stop that
+//! is armed (the sender's suspend is in force) and whose word is still the one it looked at ([`take_stop`]), so it never takes the stop of
+//! the record's next thread on a look at the last one. `tests/sigpoke_loom.rs` checks all of it.
 
 #[cfg(not(loom))]
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 #[cfg(loom)]
 use loom::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// The stop word: no stop is asked for.
-pub const IDLE: u32 = 0;
-/// A stop has been asked for and not yet resolved.
-pub const PENDING: u32 = 1;
+/// A bit of the stop word: a stop is asked for and not yet resolved.
+pub const PENDING: u64 = 1;
+/// A bit of the stop word: the asker's suspend is in force, so the thread stays stopped once it stops.
+pub const ARMED: u64 = 2;
+/// The rest of the word is the record's generation, in steps of this.
+const GENERATION: u64 = 4;
 
 /// Mark the signals `bits` for the thread: the set first, then the word its stubs read. The caller then interrupts the thread.
 pub fn post(pending: &AtomicU64, poke: &AtomicU32, bits: u64) {
@@ -38,14 +45,49 @@ pub fn stub_sleeps(poke: &AtomicU32) -> bool {
 }
 
 /// Ask for a stop: false if one is pending already (its resolver sees what the caller posted).
-pub fn claim_stop(stop: &AtomicU32) -> bool {
-    // (a swap, not a compare: it writes either way, so the resolver's swap reads it and sees what was posted before it)
-    stop.swap(PENDING, Ordering::SeqCst) == IDLE
+pub fn claim_stop(stop: &AtomicU64) -> bool {
+    // (a read-modify-write that writes either way: the resolver's sees it, and with it what was posted before it)
+    stop.fetch_or(PENDING, Ordering::SeqCst) & PENDING == 0
 }
 
-/// Let go of the pending stop: true if it was pending (the caller then owns the thread's resume).
-pub fn release_stop(stop: &AtomicU32) -> bool {
-    stop.swap(IDLE, Ordering::SeqCst) == PENDING
+/// The claimed stop's suspend has been made.
+pub fn arm_stop(stop: &AtomicU64) {
+    stop.fetch_or(ARMED, Ordering::SeqCst);
+}
+
+/// Let go of the pending stop: true if it was pending (the caller then owns the thread's resume). For the holders of what keeps the thread
+/// from ending; a resolver that holds nothing uses [`take_stop`].
+pub fn release_stop(stop: &AtomicU64) -> bool {
+    stop.fetch_and(!(PENDING | ARMED), Ordering::SeqCst) & PENDING != 0
+}
+
+/// The word, if a stop of the generation `gen` (as [`generation`] gives it, in `bits` low bits) is armed in it.
+pub fn armed_stop(stop: &AtomicU64, gen: u64, bits: u32) -> Option<u64> {
+    let word = stop.load(Ordering::SeqCst);
+    let same = (generation(word) ^ gen) & ((1 << bits) - 1) == 0;
+    (same && word & (PENDING | ARMED) == PENDING | ARMED).then_some(word)
+}
+
+/// Let go of the armed stop [`armed_stop`] showed, if the word has not changed since: true if the caller now owns the thread's resume.
+pub fn take_stop(stop: &AtomicU64, word: u64) -> bool {
+    stop.compare_exchange(
+        word,
+        word & !(PENDING | ARMED),
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    )
+    .is_ok()
+}
+
+/// The generation of the record's word.
+pub fn generation(word: u64) -> u64 {
+    word / GENERATION
+}
+
+/// The record's thread is gone: the next generation, with no stop asked for.
+pub fn retire_stop(stop: &AtomicU64) {
+    let next = generation(stop.load(Ordering::SeqCst)).wrapping_add(1);
+    stop.store(next.wrapping_mul(GENERATION), Ordering::SeqCst);
 }
 
 /// What to do with a thread stopped for a signal.

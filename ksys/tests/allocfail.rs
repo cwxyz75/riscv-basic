@@ -1361,6 +1361,68 @@ fn uscenarios() -> Vec<UScenario> {
             class: Class::Best,
             teardown: |w| exc_teardown(w, 5),
         },
+        // T417: a covered thread with a binding on it ends: its room's handle to it goes, which is nobody's to bind through, so no note is made of it
+        // (the section has no room for one and none can be had)
+        UScenario {
+            name: "covered_thread_with_a_binding_ends",
+            created: false,
+            setup: |w| {
+                w.us.add_thread(5, 2, None).unwrap();
+                let ch = exception_channel_on(w, false);
+                deliver_once(w, 0).unwrap();
+                let p = w.us.shared.procs.get(&1).unwrap();
+                let mut objs = kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec);
+                let r = kcore::ipc::channel_read_in(
+                    &mut objs,
+                    p.handles.held_mut(),
+                    abi::Handle(ch),
+                    64,
+                    4,
+                    &mut w.jobs,
+                )
+                .unwrap();
+                let th = r.handles[0];
+                let port = kcore::ipc::port_create_in(
+                    &mut objs,
+                    p.handles.held_mut(),
+                    &mut kcore::ipc::Quota::new(
+                        &mut w.jobs,
+                        kcore::job::Payer::unpoliced(kcore::job::JobId::ROOT),
+                    ),
+                )
+                .unwrap();
+                kcore::ipc::port_bind_flags_in(
+                    &mut objs,
+                    p.handles.held_mut(),
+                    port,
+                    th,
+                    abi::signals::TERMINATED.into(),
+                    1,
+                    0,
+                    &mut w.jobs,
+                )
+                .unwrap();
+                // (as a thread's own section of a kernel call that could be given no room: what it holds goes back)
+                let _ = w.us.sec.answer().take_gone();
+                (
+                    |w, _| {
+                        w.us.unregister_thread(5, &mut w.jobs)
+                            .map(|_| ())
+                            .ok_or(abi::status::Status::BadState)
+                    },
+                    0,
+                )
+            },
+            class: Class::Best,
+            teardown: |w| {
+                if let Some(h) = w.us.shared.procs.get(&2).unwrap().lock().exc_channel.take() {
+                    let _ = w.us.shared.ktable.lock().close(
+                        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+                        h,
+                    );
+                }
+            },
+        },
         // `thread_resume` of a suspended thread allocates nothing
         UScenario {
             name: "thread_resume",

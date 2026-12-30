@@ -323,6 +323,8 @@ pub struct ExcRoom {
     /// The job charged for the room: the thread's process's.
     job: JobId,
     /// The kernel's handle to the thread's object (`None` until the room is installed on its thread, or when there was no object to hold).
+    /// Its value is held here and nowhere else: a delivery reads its object (`ipc::exception_send`), and nothing hands it out, waits through it or
+    /// binds through it, so it is closed with `close_private`.
     th: Option<Handle>,
     /// The levels it is made for: as many slots charged (`SLOT_BYTES` each), and as many objects to keep paid for.
     depth: u32,
@@ -597,7 +599,7 @@ pub fn room_install(
         }
     });
     if let Some(h) = stray {
-        let _ = shared.ktable.with_table_mut(|t| t.close(objs, h));
+        let _ = shared.ktable.with_table_mut(|t| t.close_private(objs, h));
         give_handle(us, tid);
     }
     room
@@ -680,7 +682,7 @@ fn give_handle(us: &mut ProcCx<'_>, tid: Tid) {
         }
     });
     if let Some(h) = handle {
-        let _ = shared.ktable.with_table_mut(|t| t.close(objs, h));
+        let _ = shared.ktable.with_table_mut(|t| t.close_private(objs, h));
     }
 }
 
@@ -708,7 +710,7 @@ pub fn room_release(
     if let Some(th) = room.th {
         // (the kernel's table, locked here unless the call holds it: a room with no handle yet, the one a refused spawn undoes, needs none, so the call
         // that is inside an address-space section takes nothing)
-        let _ = ktable.with_table_mut(|t| t.close(objs, th));
+        let _ = ktable.with_table_mut(|t| t.close_private(objs, th));
     }
 }
 
@@ -865,7 +867,7 @@ fn refill_handle(us: &mut ProcCx<'_>, jobs: &mut dyn JobsAt, tid: Tid) {
         }
     });
     if let Some(h) = handle {
-        let _ = shared.ktable.with_table_mut(|t| t.close(objs, h));
+        let _ = shared.ktable.with_table_mut(|t| t.close_private(objs, h));
     }
     if lost {
         give_handle(us, tid);
@@ -1163,7 +1165,9 @@ fn keep_piece(
 fn release_piece(us: &mut ProcCx<'_>, jobs: &mut dyn JobsAt, mut p: Piece) {
     let shared = us.shared;
     if let Some(h) = p.stray.take() {
-        let _ = shared.ktable.with_table_mut(|t| t.close(&mut us.objs(), h));
+        let _ = shared
+            .ktable
+            .with_table_mut(|t| t.close_private(&mut us.objs(), h));
         give_handle(us, p.tid);
     }
     if let Some(room) = p.room.take() {

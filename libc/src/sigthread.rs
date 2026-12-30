@@ -18,7 +18,9 @@
 //!
 //! **The watchdog**, a second thread with a port of its own, takes no lock at all. It resolves every stop a sender asked for: a thread inside
 //! the library is resumed (it delivers as it leaves), one that runs the program's code is handed to the signal thread, which may then take the
-//! table's lock: whoever holds that lock is inside the library, and so is resumed here. It also waits for the signal thread's SUSPENDED signal
+//! table's lock: whoever holds that lock is inside the library, and so is resumed here. A thread's stop is reported
+//! by a binding made with its area and armed by each sender, so that asking makes nothing (T417); the area carries the stop's word and a
+//! generation, and is never unmapped, so that a late report is seen for what it is. It also waits for the signal thread's SUSPENDED signal
 //! and, on a fault of that thread's (which would wait on the exception channel it reads itself), ends the process with a line on the standard
 //! error that names the fault.
 
@@ -46,7 +48,6 @@ const HEADER: usize = 64;
 const KEY_EXC: u64 = 1;
 /// The key of the shell's signal channel's binding.
 const KEY_CHAN: u64 = 3;
-const OP_DELIVER: u64 = 2;
 const OP_CRASH: u64 = 3;
 /// Test hook (WN8): the signal thread, or with `payload[1]` the watchdog, has every allocation of the kernel's for it refused from now on.
 const OP_REFUSE: u64 = 5;
@@ -56,7 +57,7 @@ static REFUSING: AtomicU32 = AtomicU32::new(0);
 const KEY_STEP: u64 = 1 << 62;
 /// On the watchdog's port: the signal thread stopped.
 const KEY_CRASH: u64 = 1;
-/// On the watchdog's port: a thread's stop, the address of its `SignalState` with this bit.
+/// On the watchdog's port: a thread's stop, the address of its area with this bit, and the area's generation above it ([`stop_key`]).
 const KEY_STOP: u64 = 4;
 /// The key of [`EVENT`]'s binding: an area asks for something.
 const KEY_ASK: u64 = 5;
@@ -71,6 +72,8 @@ static TID: AtomicU64 = AtomicU64::new(0);
 static WATCH: AtomicU64 = AtomicU64::new(0);
 static WATCH_PORT: AtomicU64 = AtomicU64::new(0);
 static CHANNEL: AtomicU64 = AtomicU64::new(0);
+/// The exception channel `unreadable` closed, for a `fork` child to close its copy (a handle value is not reused).
+static RETIRED: AtomicU64 = AtomicU64::new(0);
 static EVENT: AtomicU64 = AtomicU64::new(0);
 static BLOCK: AtomicUsize = AtomicUsize::new(0);
 static WATCH_BLOCK: AtomicUsize = AtomicUsize::new(0);
@@ -102,7 +105,13 @@ struct Area {
     deliver: AtomicU32,
     /// The signal thread asked the thread, which is in its restorer, to stop (it alone reads and writes this).
     expect: AtomicU32,
+    /// The stop a sender asked for, with the area's generation (`waitcore::sigpoke`). In the area and not the thread's block: the watchdog
+    /// reads it of a report that may be old, and **an area is never unmapped**, only used again for another thread.
+    stop: AtomicU64,
 }
+
+/// The areas of ended threads, linked by `next` (changed under the table's lock).
+static FREE: AtomicUsize = AtomicUsize::new(0);
 
 const _: () = assert!(core::mem::size_of::<Area>() <= HEADER);
 
@@ -359,6 +368,14 @@ fn watcher() -> Result<(), c_int> {
     WATCH.store(w, Ordering::Relaxed);
     WATCH_PORT.store(port, Ordering::Release);
     sys::thread_resume(w);
+    // (the areas made before the port: an area made from here on binds itself)
+    let _table = crate::sig::table();
+    let mut at = AREAS.load(Ordering::Acquire) as *mut Area;
+    while !at.is_null() {
+        bind_watch(at);
+        // SAFETY: a listed area is live under the table's lock.
+        at = unsafe { (*at).next as *mut Area };
+    }
     Ok(())
 }
 
@@ -404,47 +421,130 @@ fn die(sig: c_int) -> ! {
 const SIGSEGV: c_int = 11;
 
 /// Ask the thread of `t` (not the caller) to stop at its return to user code; the watchdog resolves it. One stop at a time: whoever resolves it
-/// sees what was posted before this.
+/// sees what was posted before this. The caller holds the table's lock. **Nothing is made** (T417): the binding that reports the stop was made
+/// with the thread's area and is armed again here.
 pub(crate) fn stop(t: &SignalState, handle: u64) {
     let port = WATCH_PORT.load(Ordering::Acquire);
-    if port == 0 || !waitcore::sigpoke::claim_stop(&t.stop) {
+    if port == 0 {
+        return;
+    }
+    // (a thread whose area could not be made with it: made now, or it delivers at its next call)
+    let area = area_of(t);
+    if area.is_null() {
+        return;
+    }
+    // SAFETY: an area is never unmapped, and this one is `t`'s while the table's lock is held.
+    let a = unsafe { &*area };
+    if !waitcore::sigpoke::claim_stop(&a.stop) {
         return;
     }
     if sys::thread_suspend_flags(handle, rt::abi::suspend_flags::AT_USER).status != 0 {
         // (it has ended)
-        waitcore::sigpoke::release_stop(&t.stop);
+        waitcore::sigpoke::release_stop(&a.stop);
         return;
     }
-    let b = sys::port_bind_flags(
-        port,
-        handle,
-        crate::sigsend::STOPPED,
-        core::ptr::from_ref(t) as u64 | KEY_STOP,
-        rt::abi::port_flags::ONESHOT,
-    );
-    if b.status != 0 && waitcore::sigpoke::release_stop(&t.stop) {
-        // (no room: the thread delivers at its next call)
+    waitcore::sigpoke::arm_stop(&a.stop);
+    if sys::port_rearm(port, stop_key(area)).status != 0
+        && !bind_watch(area)
+        && waitcore::sigpoke::release_stop(&a.stop)
+    {
+        // (no binding could be made with the thread or now: it delivers at its next call)
         sys::thread_resume_flags(handle, rt::abi::suspend_flags::AT_USER);
     }
 }
 
-/// The thread of `t` ends with a stop unresolved: drop its binding.
-pub(crate) fn unbind_stop(t: &SignalState) {
-    sys::port_unbind(
-        WATCH_PORT.load(Ordering::Acquire),
-        core::ptr::from_ref(t) as u64 | KEY_STOP,
-    );
+/// The area of the thread of `t`, made now if it has none; null if it cannot be. Under the table's lock.
+fn area_of(t: &SignalState) -> *mut Area {
+    let area = t.save.load(Ordering::Acquire) as *mut Area;
+    let handle = t.handle.load(Ordering::SeqCst);
+    if !area.is_null() || handle == 0 || t.gone.load(Ordering::SeqCst) != 0 || !running() {
+        return area;
+    }
+    let dup = sys::handle_duplicate(handle, rt::abi::rights::Rights::SAME.0);
+    if dup.status != 0 {
+        return core::ptr::null_mut();
+    }
+    new_area(t, dup.a1 as u64).unwrap_or_else(|| {
+        sys::handle_close(dup.a1 as u64);
+        core::ptr::null_mut()
+    })
 }
 
-/// The thread of `t` has stopped. Takes no lock: it may be the holder of any.
-fn resolve(t: &SignalState) {
-    use waitcore::sigpoke::{at_stop, release_stop, Resolve};
-    unbind_stop(t);
-    // (let go of first and read after: a sender that found the stop pending had posted before)
-    if !release_stop(&t.stop) {
+/// The bits of an area's generation that its stop binding's key carries, above the address.
+const KEY_GEN_BITS: u32 = 16;
+const KEY_GEN_SHIFT: u32 = 64 - KEY_GEN_BITS;
+
+/// The key of the stop binding of `area` on the watchdog's port.
+fn stop_key(area: *mut Area) -> u64 {
+    // SAFETY: an area is never unmapped.
+    let word = unsafe { (*area).stop.load(Ordering::SeqCst) };
+    area as u64 | KEY_STOP | waitcore::sigpoke::generation(word) << KEY_GEN_SHIFT
+}
+
+/// The binding that tells the watchdog the thread of `area` has stopped at its return. Made with the area; `ONESHOT`, armed again by each
+/// sender ([`stop`]).
+fn bind_watch(area: *mut Area) -> bool {
+    let port = WATCH_PORT.load(Ordering::Acquire);
+    // SAFETY: a live area.
+    let thread = unsafe { (*area).thread.load(Ordering::Acquire) };
+    port != 0
+        && thread != 0
+        && sys::port_bind_flags(
+            port,
+            thread,
+            crate::sigsend::STOPPED,
+            stop_key(area),
+            rt::abi::port_flags::ONESHOT,
+        )
+        .status
+            == 0
+}
+
+/// The thread of `t` ends with a stop unresolved: take it back. Under the table's lock.
+pub(crate) fn take_back_stop(t: &SignalState) {
+    let area = t.save.load(Ordering::Acquire) as *mut Area;
+    if area.is_null() {
         return;
     }
-    let handle = t.handle.load(Ordering::SeqCst);
+    // SAFETY: `t`'s area, under the table's lock.
+    let a = unsafe { &*area };
+    if a.stop.load(Ordering::SeqCst) & waitcore::sigpoke::PENDING != 0 {
+        // (resumed first, while the watchdog may still resolve it: a thread that parks on the way here is resumed by one of the two)
+        sys::thread_resume_flags(
+            a.thread.load(Ordering::Acquire),
+            rt::abi::suspend_flags::AT_USER,
+        );
+        waitcore::sigpoke::release_stop(&a.stop);
+    }
+}
+
+/// The binding of `key` reported its thread stopped. Takes no lock: that thread may be the holder of any. The report may be old, or of a stop
+/// that is not a sender's (a handler's return): only an armed stop of this generation whose thread is stopped now is taken, and any other
+/// is left to whoever made it.
+fn resolve(key: u64) {
+    use waitcore::sigpoke::{armed_stop, at_stop, take_stop, Resolve};
+    let area = (key & ((1 << KEY_GEN_SHIFT) - 1) & !(PAGE as u64 - 1)) as *mut Area;
+    // SAFETY: an area is never unmapped once it has a binding.
+    let a = unsafe { &*area };
+    let Some(word) = armed_stop(&a.stop, key >> KEY_GEN_SHIFT, KEY_GEN_BITS) else {
+        return;
+    };
+    let handle = a.thread.load(Ordering::Acquire);
+    let level = sys::object_signals(handle);
+    if level.status != 0 {
+        return;
+    }
+    if level.a1 as u32 & sg::STOPPED_AT_USER == 0 {
+        // (an old report used up the arming: it reports when the sender's suspend has taken)
+        sys::port_rearm(WATCH_PORT.load(Ordering::Acquire), key);
+        return;
+    }
+    // (let go of first and read after: a sender that found the stop pending had posted before)
+    if !take_stop(&a.stop, word) {
+        return;
+    }
+    // SAFETY: the area's target lives while its thread does, and the thread is stopped until this resumes it.
+    let t = unsafe { &*a.target };
     let resume = || {
         sys::thread_resume_flags(handle, rt::abi::suspend_flags::AT_USER);
     };
@@ -465,25 +565,9 @@ fn resolve(t: &SignalState) {
     if at_stop(t.depth.load(Ordering::SeqCst), other) == Resolve::Resume {
         return resume();
     }
-    let area = t.save.load(Ordering::Acquire) as *mut Area;
-    let told = if area.is_null() {
-        // (a thread whose area could not be made with it: a packet, which takes memory)
-        sys::port_queue(
-            PORT.load(Ordering::Acquire),
-            0,
-            [OP_DELIVER, core::ptr::from_ref(t) as u64, 0, 0],
-        )
-    } else {
-        // SAFETY: the area of a thread that is stopped, which only the thread itself unmaps.
-        unsafe { (*area).deliver.fetch_add(1, Ordering::SeqCst) };
-        let told = ask();
-        if told.status != 0 {
-            // SAFETY: as above.
-            unsafe { (*area).deliver.fetch_sub(1, Ordering::SeqCst) };
-        }
-        told
-    };
-    if told.status != 0 {
+    a.deliver.fetch_add(1, Ordering::SeqCst);
+    if ask().status != 0 {
+        a.deliver.fetch_sub(1, Ordering::SeqCst);
         resume();
     }
 }
@@ -546,7 +630,7 @@ extern "C" fn watch(_arg: usize, _tid: usize) -> ! {
         }
         for p in &packets[..r.a1] {
             if p.kind == rt::abi::port_packet::USER && p.payload[0] == OP_REFUSE {
-                refuse_me();
+                refuse_me(false);
             } else if p.key == KEY_CRASH {
                 // (a stop of the whole process, job control's, raises SUSPENDED too, and is over when this runs: a fault is not)
                 let t = sys::object_signals(THREAD.load(Ordering::Acquire));
@@ -558,8 +642,7 @@ extern "C" fn watch(_arg: usize, _tid: usize) -> ! {
                 }
                 crashed();
             } else if p.key & KEY_STOP != 0 {
-                // SAFETY: the packet says the thread is stopped at its return, and it stays so until this resumes it: its block is alive.
-                resolve(unsafe { &*((p.key & !KEY_STOP) as usize as *const SignalState) });
+                resolve(p.key);
             }
         }
     }
@@ -615,20 +698,25 @@ pub(crate) fn rearm_timer(key: u64) {
 
 /// Test hook (WN8): every class-R allocation the kernel makes for the calling thread fails from here on (a `fault-alloc` kernel; nothing on any
 /// other), until some thread's `debug_stat` 201.
-fn refuse_me() {
+fn refuse_me(back: bool) {
     // (and no section at entry: a call is what it says it is, or it is refused, WN5)
-    sys::debug_stat2(447, 1);
-    sys::debug_stat2(208, 1);
+    sys::debug_stat2(447, u64::from(!back));
+    sys::debug_stat2(if back { 201 } else { 208 }, 1);
     REFUSING.store(1, Ordering::SeqCst);
     sys::futex_wake(REFUSING.as_ptr(), 1);
 }
 
-/// Test hook (WN8): [`refuse_me`] on the signal thread, or with `watchdog` on the watchdog; returns once it is armed.
+/// Test hook (WN8): [`refuse_me`] on the signal thread (`who` 0) or the watchdog (1), or take it back on the signal thread (2); returns once
+/// that is done.
 #[no_mangle]
-pub extern "C" fn __os_test_refuse_library_thread(watchdog: c_int) -> c_int {
-    let port = if watchdog != 0 { &WATCH_PORT } else { &PORT };
+pub extern "C" fn __os_test_refuse_library_thread(who: c_int) -> c_int {
+    let port = if who == 1 { &WATCH_PORT } else { &PORT };
     REFUSING.store(0, Ordering::SeqCst);
-    let q = sys::port_queue(port.load(Ordering::Acquire), 0, [OP_REFUSE, 0, 0, 0]);
+    let q = sys::port_queue(
+        port.load(Ordering::Acquire),
+        0,
+        [OP_REFUSE, u64::from(who == 2), 0, 0],
+    );
     for _ in 0..100 {
         if q.status != 0 || REFUSING.load(Ordering::SeqCst) != 0 {
             return q.status;
@@ -657,18 +745,13 @@ extern "C" fn main(_arg: usize, _tid: usize) -> ! {
         for p in &packets[..r.a1] {
             if p.kind == rt::abi::port_packet::USER {
                 match p.payload[0] {
-                    // SAFETY: the watchdog's: a thread it left stopped for this one, so its block is alive.
-                    OP_DELIVER => {
-                        crate::reactor::catch_up();
-                        deliver(unsafe { &*(p.payload[1] as usize as *const SignalState) })
-                    }
                     // SAFETY: the test hook asked for this thread to fault.
                     OP_CRASH => {
                         // (with the table's lock, where most of this thread's work is done)
                         let _table = (p.payload[1] != 0).then(crate::sig::table);
                         unsafe { core::arch::asm!("unimp") }
                     }
-                    OP_REFUSE => refuse_me(),
+                    OP_REFUSE => refuse_me(p.payload[1] != 0),
                     _ => {}
                 }
             } else if p.key & crate::ptimer::KEY_TIMER != 0 {
@@ -798,12 +881,21 @@ struct Pending {
 /// Every message the exception channel holds.
 fn faults() {
     let ch = CHANNEL.load(Ordering::Acquire);
+    if ch == 0 {
+        return;
+    }
     loop {
+        // (asked first, which is never refused: a read may be refused before it looks at the queue, and only one with a message waiting says
+        // anything. Nobody else takes from it)
+        let level = sys::object_signals(ch);
+        if level.status != 0 || level.a1 as u32 & sg::READABLE == 0 {
+            return;
+        }
         let mut m = [0u64; 5];
         let mut hs = [0u64; 2];
         let r = sys::channel_read(ch, m.as_mut_ptr().cast(), 40, hs.as_mut_ptr(), 2);
         if r.status != 0 {
-            return;
+            return unreadable(ch);
         }
         if r.a2 != 2 {
             continue;
@@ -815,6 +907,18 @@ fn faults() {
             wait_for_park(&m, thread, exception);
         }
     }
+}
+
+/// The message cannot be taken (its handles need memory, T417): no handler can be reached, so the fault ends the process by its signal, as Linux
+/// does when it cannot set up a handler's frame. Nothing here needs memory: closing the channel drops the message, and with it the exception,
+/// which goes on as one nobody took (a supervisor's channel, or the end of the process). No going round until memory returns.
+fn unreadable(ch: u64) {
+    // (best effort: the write itself can be refused, and no write that a program has is never refused)
+    crate::fd::try_stderr(b"libc: a fault cannot be handed to its handler (no memory)\n");
+    // (kept where a `fork` that copied the handle before this, and the memory after, still finds it: a copy left open would keep the message)
+    RETIRED.store(ch, Ordering::SeqCst);
+    CHANNEL.store(0, Ordering::SeqCst);
+    sys::handle_close(ch);
 }
 
 /// Whether the thread of an exception has reached its stop.
@@ -1021,9 +1125,23 @@ fn bind_stop(area: *mut Area) -> bool {
 fn new_area(target: &SignalState, thread: u64) -> Option<*mut Area> {
     let me = crate::compat::my_process()?;
     let len = (HEADER + sigframe::frame_size(vlenb())).next_multiple_of(PAGE);
-    let area = map(me, len)? as *mut Area;
+    let free = FREE.load(Ordering::Relaxed) as *mut Area;
+    let area = if free.is_null() {
+        map(me, len)? as *mut Area
+    } else {
+        // SAFETY: an area of an ended thread, this call's alone under the table's lock.
+        unsafe {
+            FREE.store((*free).next, Ordering::Relaxed);
+            (*free).prev = 0;
+            (*free).busy.store(0, Ordering::Relaxed);
+            (*free).wait.store(0, Ordering::Relaxed);
+            (*free).deliver.store(0, Ordering::Relaxed);
+            (*free).expect.store(0, Ordering::Relaxed);
+        }
+        free
+    };
     let head = AREAS.load(Ordering::Relaxed);
-    // SAFETY: a new mapping of `len` zeroed bytes; the list changes under the table's lock.
+    // SAFETY: a mapping of `len` bytes that is on no list; the list changes under the table's lock.
     unsafe {
         (*area).len = len;
         (*area).target = core::ptr::from_ref(target);
@@ -1040,6 +1158,7 @@ fn new_area(target: &SignalState, thread: u64) -> Option<*mut Area> {
     AREAS.store(area as usize, Ordering::Release);
     target.save.store(area as usize, Ordering::Release);
     bind_stop(area);
+    bind_watch(area);
     Some(area)
 }
 
@@ -1051,8 +1170,9 @@ pub(crate) fn prepare(_table: &mut crate::sig::Held<'_>, t: &SignalState) {
     }
     let area = t.save.load(Ordering::Acquire) as *mut Area;
     if !area.is_null() {
-        // (a `fork` child's own area: the port is new, and BAD: the key is bound already is no harm)
+        // (a `fork` child's own area: the ports are new; a key that is bound already is no harm)
         bind_stop(area);
+        bind_watch(area);
         return;
     }
     let handle = t.handle.load(Ordering::SeqCst);
@@ -1270,7 +1390,8 @@ fn stopped(area: *mut Area) {
     sys::thread_resume_flags(thread, rt::abi::suspend_flags::AT_USER);
 }
 
-/// The thread of `t` ends (the calling one, or one that never ran): its area goes. Under the table's lock, and nothing here can be refused.
+/// The thread of `t` ends (the calling one, or one that never ran): its area is kept for another thread, never unmapped. Under the table's
+/// lock, and nothing here can be refused.
 pub(crate) fn drop_area(_table: &mut crate::sig::Held<'_>, t: &SignalState) {
     let area = t.save.swap(0, Ordering::AcqRel) as *mut Area;
     if area.is_null() {
@@ -1280,13 +1401,18 @@ pub(crate) fn drop_area(_table: &mut crate::sig::Held<'_>, t: &SignalState) {
     if port != 0 {
         sys::port_unbind(port, area as u64);
     }
+    let watch = WATCH_PORT.load(Ordering::Acquire);
+    if watch != 0 {
+        sys::port_unbind(watch, stop_key(area));
+    }
     // SAFETY: the thread's area, on the list.
-    let (next, prev, len, thread) = unsafe {
+    let (next, prev, thread) = unsafe {
+        // (a report already taken by the watchdog names a generation that is over from here)
+        waitcore::sigpoke::retire_stop(&(*area).stop);
         (
             (*area).next,
             (*area).prev,
-            (*area).len,
-            (*area).thread.load(Ordering::Acquire),
+            (*area).thread.swap(0, Ordering::AcqRel),
         )
     };
     // SAFETY: the neighbours are live areas; the list changes under the table's lock.
@@ -1303,9 +1429,9 @@ pub(crate) fn drop_area(_table: &mut crate::sig::Held<'_>, t: &SignalState) {
     if thread != 0 {
         sys::handle_close(thread);
     }
-    if let Some(process) = crate::compat::my_process() {
-        sys::process_unmap_range(process, area as u64, len as u64);
-    }
+    // SAFETY: off the list, this call's alone under the table's lock.
+    unsafe { (*area).next = FREE.load(Ordering::Relaxed) };
+    FREE.store(area as usize, Ordering::Relaxed);
 }
 
 // ---- the stub and the restorer ----
@@ -1393,7 +1519,15 @@ extern "C" fn restore(frame: *const u8) -> ! {
 
 /// In a `fork` child, before it makes a handle of its own: close the copies of the parent's (the same values).
 pub(crate) fn fork_child_close() {
-    for h in [&THREAD, &WATCH, &CHANNEL, &PORT, &WATCH_PORT, &EVENT] {
+    for h in [
+        &THREAD,
+        &WATCH,
+        &CHANNEL,
+        &RETIRED,
+        &PORT,
+        &WATCH_PORT,
+        &EVENT,
+    ] {
         let h = h.swap(0, Ordering::AcqRel);
         if h != 0 {
             sys::handle_close(h);
@@ -1411,13 +1545,22 @@ pub(crate) fn fork_child_close() {
     }
 }
 
+/// Test hook (T417): the next `fork` child finds every allocation of the kernel's for it refused when it starts its signal thread (a
+/// `fault-alloc` kernel; nothing on any other).
+static CHILD_REFUSED: AtomicU32 = AtomicU32::new(0);
+
+#[no_mangle]
+pub extern "C" fn __os_test_refuse_fork_child(on: c_int) {
+    CHILD_REFUSED.store(u32::from(on != 0), Ordering::SeqCst);
+}
+
 /// In a `fork` child, its heap and thread list made its own: drop the parent's thread's memory but the calling thread's area, and start a thread of
-/// the child's own if one is needed now (a live frame to return from, or a fault that is caught).
-pub(crate) fn fork_child(caught_fault: bool, caught_any: bool) {
+/// the child's own if one is needed now (a live frame to return from, or a handler that is caught). False if one is needed and cannot be had.
+pub(crate) fn fork_child(caught_fault: bool, caught_any: bool) -> bool {
     let me = crate::sig::me();
     let own = me.save.load(Ordering::Acquire);
     let Some(process) = crate::compat::my_process() else {
-        return;
+        return false;
     };
     let mut at = AREAS.swap(0, Ordering::AcqRel);
     while at != 0 {
@@ -1453,6 +1596,7 @@ pub(crate) fn fork_child(caught_fault: bool, caught_any: bool) {
             (*area).target = core::ptr::from_ref(me);
             (*area).deliver.store(0, Ordering::Relaxed);
             (*area).expect.store(0, Ordering::Relaxed);
+            waitcore::sigpoke::retire_stop(&(*area).stop);
         }
         AREAS.store(own, Ordering::Release);
         let h = sys::thread_self();
@@ -1464,9 +1608,13 @@ pub(crate) fn fork_child(caught_fault: bool, caught_any: bool) {
         }
     }
     if live || caught_fault || caught_any {
-        // (refused, a handler's return ends the child, its `port_queue` finding no port, and its faults end it as they did)
-        let _ = need(caught_fault);
+        if CHILD_REFUSED.load(Ordering::SeqCst) != 0 {
+            sys::debug_stat2(447, 1);
+            sys::debug_stat2(208, 1);
+        }
+        return need(caught_fault).is_ok();
     }
+    true
 }
 
 // ---- what `ctest faults` asks ----

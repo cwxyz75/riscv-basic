@@ -435,10 +435,14 @@ fn close_kernel(s: &mut ksys::ProcCx<'_>, h: Handle) {
 fn drain_slice(process: &Process) -> Option<u64> {
     super::call::with_section(|s| {
         // (this slice's own `HT`: the table is locked for the slice alone, a handle another hart makes in it meanwhile shades its object: SW1)
-        let done = process
-            .handles
-            .lock()
-            .drain_some(&mut s.objs(), TEARDOWN_HANDLES);
+        // (no more handles than there is room to note, less the kernel's ends closed after the last: a section made with the heap refusing has
+        // less than a whole slice's)
+        let budget = s
+            .sec
+            .note_room()
+            .saturating_sub(3)
+            .clamp(1, TEARDOWN_HANDLES);
+        let done = process.handles.lock().drain_some(&mut s.objs(), budget);
         if done {
             close_ends(s, process);
             return Some(s.objs().sweep_epoch());
