@@ -272,11 +272,14 @@ def sec_basics(s):
     # D39: it lasts as long as anything the program started. `ctest chaintmp` ends at once and leaves a `fork` child, a spawned program and one that
     # `exec`s; they use the directory 2, 3 and 4 seconds later. The shell looks for it at once, and again when they have all ended
     # (`/tmp` of the shell's own holds the programs' directories; `ls` would be a program with its own)
-    expect_re(s, b"ctest chaintmp; print /tmp/j*/first; busybox sleep 7\n",
-              [b"$ ctest chaintmp; print /tmp/j*/first; busybox sleep 7", b"chaintmp: left three running", re.compile(rb".*/tmp/j[0-9]+/first.*"),
-               b"chaintmp forked: /tmp is there", b"chaintmp spawned: /tmp is there", b"chaintmp execd: /tmp is there"],
-              "a program's /tmp lasts while anything it started does")
-    expect_re(s, b"print /tmp/j*/first\n", [b"$ print /tmp/j*/first", re.compile(rb".*no match for /tmp/j\*/first.*")], "and goes with the last")
+    # (`/tmp/j*/*`, which looks in each directory: a literal last part would name a file in every one of them, and the writer the step on
+    # redirected output leaves behind still has its own, empty one)
+    got = expect_re(s, b"ctest chaintmp; print /tmp/j*/*; busybox sleep 7\n",
+                    [b"$ ctest chaintmp; print /tmp/j*/*; busybox sleep 7", b"chaintmp: left three running", re.compile(rb'\["/tmp/j[0-9]+/first"\]'),
+                     b"chaintmp forked: /tmp is there", b"chaintmp spawned: /tmp is there", b"chaintmp execd: /tmp is there"],
+                    "a program's /tmp lasts while anything it started does")
+    gone = got[2].split(b'"')[1].rsplit(b"/", 1)[0]
+    expect_re(s, b"print /tmp/*\n", [b"$ print /tmp/*", re.compile(rb'(?!.*"' + gone + rb'").*"/tmp/left\.txt".*')], "and goes with the last")
     # (D39) and so does what the shell serves it: what hush leaves running forks no more from a live program, and still starts programs, which have its
     # /tmp too (`> /tmp/late` is the shell's own file: what the programs left behind write is in it)
     cmd = "busybox hush -c 'busybox echo early; busybox echo late > /tmp/a; busybox sleep 1 && busybox cat /tmp/a &' > /tmp/late"
