@@ -7,9 +7,11 @@
  * program built for the host prints the same transcript, which is compared (the method of `signals.c`, OD119). Without the sources the cases are
  * missing and the program says so and exits 99. */
 #include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -145,6 +147,104 @@ static int run_forked(const struct pts_case *c) {
     return wait_forked(c, start_forked(c));
 }
 
+/* The process-shared group's cases that mostly sleep run first, up to `ASIDE` at once, each with its standard output in a file of its own in
+ * `/tmp`; the group is then gone through in the list's order, where such a case's output and verdict are said and every other case runs alone.
+ * Listed by name: a case belongs here if its second or more is a sleep or a timed wait and it shares nothing with another case. What is not here,
+ * and runs in sequence: the `sem_*` directories (semaphores and shared memory by name, which a case unlinks and counts on being gone); the
+ * `pthread_cond_*` cases that fork as many children as the machine allows (`broadcast/2-3`, `destroy/2-1`, `signal/1-2`, `timedwait/2-4`, `2-7`,
+ * `4-2`, `wait/2-2`) or ask `sysconf` what to try (`timedwait/2-5`, `2-6`, `wait/2-3`); those that send signals as fast as they can, and need a
+ * quiet machine (`broadcast/4-2`, `signal/4-1`, `4-2`, `timedwait/4-3`, `wait/4-1`); and every case that takes under a second. None of the
+ * group reads the terminal.
+ * Each case aside is a copy of this program, in the 512 MiB of the shell test's machine: `ASIDE` bounds them. */
+#define ASIDE 6
+#define ASIDE_SECONDS 60 /* (the longest takes about ten: one that does not end is killed, and its verdict line says so) */
+static int sleeps(const char *name) {
+    static const char *const names[] = {
+        "pthread_rwlock_init/1-1",        "pthread_rwlock_init/2-1",        "pthread_rwlock_rdlock/1-1",      "pthread_rwlock_rdlock/4-1",
+        "pthread_rwlock_timedrdlock/1-1", "pthread_rwlock_timedrdlock/2-1", "pthread_rwlock_timedrdlock/3-1", "pthread_rwlock_timedrdlock/5-1",
+        "pthread_rwlock_timedrdlock/6-1", "pthread_rwlock_timedwrlock/1-1", "pthread_rwlock_timedwrlock/2-1", "pthread_rwlock_timedwrlock/3-1",
+        "pthread_rwlock_timedwrlock/5-1", "pthread_rwlock_timedwrlock/6-1", "pthread_rwlock_tryrdlock/1-1",   "pthread_rwlock_trywrlock/1-1",
+        "pthread_rwlock_unlock/1-1",      "pthread_rwlock_unlock/2-1",      "pthread_rwlock_wrlock/1-1",      "pthread_rwlock_wrlock/2-1",
+        "pthread_cond_broadcast/1-1",     "pthread_cond_broadcast/2-1",     "pthread_cond_broadcast/2-2",     "pthread_cond_broadcast/4-1",
+        "pthread_cond_signal/1-1",        "pthread_cond_signal/2-1",        "pthread_cond_signal/2-2",        "pthread_cond_timedwait/1-1",
+        "pthread_cond_timedwait/2-1",     "pthread_cond_timedwait/2-2",     "pthread_cond_timedwait/3-1",     "pthread_cond_timedwait/4-1",
+        "pthread_cond_wait/1-1",          "pthread_cond_wait/2-1",          "pthread_cond_wait/3-1",
+    };
+    for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++)
+        if (strcmp(name, names[i]) == 0) return 1;
+    return 0;
+}
+
+struct aside {
+    pid_t pid; /* 0: not started */
+    int st;
+    time_t began;
+    char out[40];
+};
+
+static pid_t start_aside(const char *self, const char *name, const char *out) {
+    char *argv[] = {(char *)self, "pts", "one", (char *)name, NULL};
+    posix_spawn_file_actions_t files;
+    pid_t pid = -1;
+    if (posix_spawn_file_actions_init(&files) != 0) return -1;
+    if (posix_spawn_file_actions_addopen(&files, 1, out, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0600) != 0
+        || posix_spawn_file_actions_addopen(&files, 2, "/dev/null", O_WRONLY, 0) != 0
+        || posix_spawn(&pid, self, &files, NULL, argv, environ) != 0)
+        pid = -1;
+    posix_spawn_file_actions_destroy(&files);
+    return pid;
+}
+
+static void run_aside(const char *self, struct aside *a) {
+    int running[ASIDE], n = 0, next = 0;
+    for (;;) {
+        for (; n < ASIDE && next < pts_ncases; next++) {
+            const char *name = pts_cases[next].name;
+            if (group_of(name) != G_PSHARED || !sleeps(name)) continue;
+            snprintf(a[next].out, sizeof a[next].out, "/tmp/pts-%d-%d.out", (int)getpid(), next);
+            a[next].pid = start_aside(self, name, a[next].out);
+            a[next].began = time(NULL);
+            if (a[next].pid > 0) running[n++] = next;
+        }
+        if (n == 0) return;
+        int st = 0, ended = 0;
+        pid_t pid = waitpid(-1, &st, WNOHANG);
+        for (int i = 0; i < n; i++) {
+            struct aside *c = &a[running[i]];
+            if (c->pid == pid) {
+                c->st = st;
+                running[i] = running[--n];
+                ended = 1;
+                break;
+            }
+            if (time(NULL) - c->began > ASIDE_SECONDS) kill(c->pid, SIGKILL);
+        }
+        if (!ended) {
+            struct timespec t = {0, 20 * 1000 * 1000};
+            nanosleep(&t, NULL);
+        }
+    }
+}
+
+/* What the case printed aside, then its verdict line, as `run_one` says them. */
+static int say_aside(const struct pts_case *c, const struct aside *a) {
+    if (a->pid <= 0) {
+        printf("%s: spawn failed\n", c->name);
+        return -1;
+    }
+    FILE *f = fopen(a->out, "r");
+    if (f) {
+        char buf[512];
+        size_t got;
+        while ((got = fread(buf, 1, sizeof buf, f)) > 0) fwrite(buf, 1, got, stdout);
+        fclose(f);
+        unlink(a->out);
+    } else {
+        printf("%s: its output is lost, errno %d\n", c->name, errno);
+    }
+    return report(c, a->pid, a->st);
+}
+
 /* The timer and clock group (SGN5): its cases mostly sleep, so the suite runs it in four parts at once, each a program of its own.
  * `wide` is the cases that can run side by side, up to `TOGETHER` of them at once. `gettime` is those that hold a time left to tens of
  * milliseconds (`timer_gettime`), one at a time. `set-a` and `set-b` are those that set the clock (`clock_settime`), one at a time and every
@@ -257,11 +357,19 @@ int pts_test(int argc, char **argv) {
     int passed = 0, ran = 0;
     if (timers) run_timers(argc > 3 ? argv[3] : "wide", &passed, &ran);
     if (signals) run_signals(argc > 4 ? atoi(argv[3]) : 0, argc > 4 ? atoi(argv[4]) : 1, &passed, &ran);
-    for (int i = 0; i < pts_ncases && !timers && !signals; i++) {
-        if (group_of(pts_cases[i].name) != want) continue;
-        ran++;
-        if ((forks ? run_forked(&pts_cases[i]) : run_one(argv[0], pts_cases[i].name)) == 0) passed++;
+    struct aside *aside = NULL;
+    if (want == G_PSHARED && !timers && !signals) {
+        aside = calloc((size_t)pts_ncases, sizeof *aside);
+        if (aside) run_aside(argv[0], aside); /* (without the memory for the table they run in sequence) */
     }
+    for (int i = 0; i < pts_ncases && !timers && !signals; i++) {
+        const struct pts_case *c = &pts_cases[i];
+        if (group_of(c->name) != want) continue;
+        ran++;
+        int code = forks ? run_forked(c) : aside && sleeps(c->name) ? say_aside(c, &aside[i]) : run_one(argv[0], c->name);
+        if (code == 0) passed++;
+    }
+    free(aside);
     printf("pts: %d of %d passed\n", passed, ran);
     return 0;
 }
