@@ -52,7 +52,8 @@ static int run_one(const char *self, const char *name) {
 enum { G_MAIN, G_FORK, G_PSHARED, G_SIGNALS, G_TIMERS };
 
 static int group_of(const char *name) {
-    if (strncmp(name, "pthread_kill/", 13) == 0 || strncmp(name, "pthread_cancel/", 15) == 0 || strncmp(name, "sigsuspend/", 11) == 0)
+    if (strncmp(name, "pthread_kill/", 13) == 0 || strncmp(name, "pthread_cancel/", 15) == 0 || strncmp(name, "sigsuspend/", 11) == 0
+        || strncmp(name, "sigqueue/", 9) == 0 || strncmp(name, "sigwaitinfo/", 12) == 0 || strncmp(name, "sigtimedwait/", 13) == 0)
         return G_SIGNALS;
     if (strncmp(name, "timer_", 6) == 0 || strncmp(name, "clock", 5) == 0 || strncmp(name, "nanosleep/", 10) == 0 || strncmp(name, "time/", 5) == 0)
         return G_TIMERS;

@@ -71969,7 +71969,7 @@ fn ctest_case_bundle(
     }
     // (who is at the other end of a socket is the process server's to say: SGN7)
     let pids = match args.get(1) {
-        Some(&b"scm") | Some(&b"exec") => Some(PidRig::start()?),
+        Some(&b"scm") | Some(&b"exec") | Some(&b"sigrt") => Some(PidRig::start()?),
         _ => None,
     };
     let mut reservation = match &pids {
@@ -75483,7 +75483,7 @@ fn open_posix_signal_cases_pass() -> Outcome {
             failed = true;
         }
     }
-    let all = got.lines().any(|l| l == "pts: 43 of 43 passed");
+    let all = got.lines().any(|l| l == "pts: 40 of 40 passed");
     if failed || !all {
         for line in got.lines() {
             println!("{line}");

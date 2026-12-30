@@ -174,8 +174,7 @@ static void from_a_child(void) {
         for (int i = 0; i < 100; i++) {
             union sigval v;
             v.sival_int = i;
-            if (sigqueue(getppid(), R(0), v) != 0)
-                _exit(1);
+            CHECK(sigqueue(getppid(), R(0), v) == 0);
         }
         _exit(0);
     }
@@ -250,8 +249,7 @@ static void many(void) {
         for (int i = 0; i < 10000; i++) {
             union sigval v;
             v.sival_int = i;
-            if (sigqueue(getppid(), R(0), v) != 0)
-                _exit(1);
+            CHECK(sigqueue(getppid(), R(0), v) == 0);
         }
         _exit(0);
     }
