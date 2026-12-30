@@ -3550,6 +3550,17 @@ impl Host for Os {
 
     fn kill(&mut self, pid: Pid) {
         if let Some(&h) = self.procs.get(&pid.0) {
+            // (the job is its process group, SGN10: what its programs started is in it and ends with it (J6); never the shell's own group)
+            if self.job_control() {
+                if let (Ok(group), Ok(own)) = (
+                    rt::pid::getpg(self.pidd, pid.0),
+                    rt::pid::getpg(self.pidd, self.pid),
+                ) {
+                    if group.0 != own.0 {
+                        rt::pid::kill(self.pidd, -(group.0 as i32), 9).ok();
+                    }
+                }
+            }
             sys::process_kill(h, -1);
             if self.execs.contains_key(&pid.0) {
                 rt::pid::kill(self.pidd, pid.0 as i32, 9).ok();

@@ -147,8 +147,9 @@ def main():
     s.step(b"cat nope\n", [b"cat: nope: not found"], "a missing file")
     s.step(b"cat ../etc/trusted\n", [b"cat: ../etc/trusted: bad path"], "a path with ..")
     s.step(b"ls tmp\n", [b"note"], "the writable directory")
-    # the boot image handle is read-only
-    s.step(b"rights\n", [b"rights: write=-3 mapw=-3 mapr=0 mapx=-3 dup_all=-3 dup_same=0 "
+    # the boot image handle is read-only. It carries EXECUTE (DL3, OD423: the boot image's VMO holds code, and EXECUTE is given where a VMO is
+    # made), so it maps readable and executable, never writable
+    s.step(b"rights\n", [b"rights: write=-3 mapw=-3 mapr=0 mapx=0 dup_all=-3 dup_same=0 "
                          b"write_dup=-3"], "the boot image rights")
     # an unterminated program line must not swallow the kernel's verdict
     s.step(b"quitx\n", [b"bye-no-newline",
