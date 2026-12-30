@@ -1494,8 +1494,18 @@ fn proc_strings(args: &[Vec<u8>], env: &[Vec<u8>]) -> Option<rt::pid::Strings> {
         block.extend_from_slice(&(s.len() as u32).to_le_bytes());
         block.extend_from_slice(s);
     }
+    // (the server keeps it, to show it: with the rights a new VMO has)
+    let v = sys::vmo_create_bytes(len as u64, 0, 0);
+    if v.status != 0 {
+        return None;
+    }
+    let vmo = v.a1 as u64;
+    if sys::vmo_write_all(vmo, 0, &block) != 0 {
+        sys::handle_close(vmo);
+        return None;
+    }
     Some(rt::pid::Strings {
-        vmo: strings_vmo(&block).ok()?,
+        vmo,
         argc: args.len() as u32,
         envc: env.len() as u32,
         len: len as u64,

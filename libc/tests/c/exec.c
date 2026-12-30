@@ -268,6 +268,14 @@ static void rust(void) {
     say("rust: a Rust program takes the C program's place", code_of(c) == 2);
 }
 
+/* (the suite alone: a shell's job itself execs. The program in its place speaks late, so a shell that took the old one's end for the job's
+ * runs its next command first) */
+static int late(void) {
+    usleep(300000);
+    printf("job: the new program ran to its end\n");
+    return 0;
+}
+
 int
 #ifdef STANDALONE
 main(int argc, char **argv)
@@ -287,6 +295,11 @@ exec_test(int argc, char **argv)
     if (!strcmp(mode, "sig")) return sig_stage();
     if (!strcmp(mode, "holds")) return holds(argc, argv);
     if (!strcmp(mode, "hop")) return hop(argc, argv);
+    if (!strcmp(mode, "late")) return late();
+    if (!strcmp(mode, "job")) {
+        again("late", 0, NULL);
+        return 1;
+    }
     alarm(120);
     static const struct {
         const char *name;

@@ -23491,6 +23491,84 @@ fn a_job_in_the_default_confined_namespace_is_in_the_shells_scope() -> Outcome {
     Ok(())
 }
 
+/// SGN9: through a real shell and its launcher, whose job execs: the program takes the job's place (the launcher starts it in the job's own
+/// job), and the shell's next command waits for it, not for the process that exec'd. Its own forked children exec too, with record locks.
+fn a_shell_job_that_execs_is_waited_for_to_its_end() -> Outcome {
+    let rig = start_launcher_rig()?;
+    let (_mp, root, bi) = start_memfsd()?;
+    let (off, len) = image_entry(bi, b"bin/sh")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let rj = root_job()?;
+    let sj = job(rj, u64::MAX, u64::MAX, u64::MAX)?;
+    sys::handle_close(rj);
+    let _jobs = (KillOnDrop(sj), KillOnDrop(rig.programs));
+    let (tty, tty_theirs) = socket()?;
+    let mut shell = rig.shell_pid()?;
+    let s = Startup::with(
+        &[b"sh"],
+        &[],
+        &[],
+        &[
+            (Role::Tty, 0),
+            (Role::ServiceFs, 1),
+            (Role::ServiceLaunch, 2),
+            (Role::Process, 3),
+        ],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image
+        .spawn_in(
+            &bytes,
+            &[tty_theirs, root.ch, rig.ch, shell.take_conn()],
+            sj,
+        )
+        .map(track)
+        .map_err(|_| detail("spawn sh"))?;
+    rig.bind(shell, p)?;
+    let script = b"ctest exec job\necho after\nctest exec chain\n";
+    ensure_eq!(
+        sys::socket_write(tty, script.as_ptr(), script.len()).status,
+        0,
+        "the script"
+    );
+    ensure_eq!(
+        sys::socket_shutdown(tty, abi::socket_shutdown_how::WRITE).status,
+        0,
+        "the end of the input"
+    );
+    // (bounded: what the shell has said so far is in the failure)
+    let mut said = Vec::new();
+    let mut buf = [0u8; 256];
+    let until = sys::clock_get() + 120_000;
+    loop {
+        let r = sys::socket_read(tty, buf.as_mut_ptr(), buf.len());
+        match st(r) {
+            Some(S::Ok) => said.extend_from_slice(&buf[..r.a1]),
+            Some(S::ShouldWait)
+                if sys::object_wait(tty, sig::READABLE | sig::PEER_CLOSED, until).status == 0 => {}
+            _ => break,
+        }
+    }
+    let said = String::from_utf8_lossy(&said);
+    let at = |line: &str| said.find(line);
+    let ok = matches!(
+        (at("job: the new program ran to its end"), at("after")),
+        (Some(job), Some(after)) if job < after
+    ) && at("chain: 100 execs, one pid: 1").is_some()
+        && at("chain: the parent waits once: 1").is_some();
+    if !ok {
+        // (the end of it: a failure's line is short)
+        let tail = &said[said.find("after").unwrap_or(0)..];
+        return Err(detail(&format!("the shell said ...{tail:?}")));
+    }
+    Ok(())
+}
+
 /// SGN6 (OD441): 32 scopes nest, a 33rd is refused and leaves nothing.
 fn a_new_scope_past_depth_32_is_refused() -> Outcome {
     let pids = PidRig::start()?;
@@ -82961,6 +83039,10 @@ pub fn app_main() -> i32 {
         (
             "a_chain_of_100_execs_holds_one_process",
             a_chain_of_100_execs_holds_one_process,
+        ),
+        (
+            "a_shell_job_that_execs_is_waited_for_to_its_end",
+            a_shell_job_that_execs_is_waited_for_to_its_end,
         ),
         (
             "a_job_in_the_default_confined_namespace_is_in_the_shells_scope",
