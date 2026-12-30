@@ -531,9 +531,13 @@ pub fn report(test: &str, hart: usize, late_us: u64) {
     say(hart, late_us);
 }
 
-/// Print hart `hart`'s record of the interrupt `late_us` late (test kernels).
+/// Print hart `hart`'s record of the interrupt `late_us` late (test kernels): a `##LATEIRQ` line, which the harness knows.
 pub fn say(hart: usize, late_us: u64) {
     if cfg!(feature = "test-knobs") {
-        let _ = writeln!(crate::console::Console, "## {}", late_line(hart, late_us));
+        let _ = writeln!(
+            crate::console::Console,
+            "##LATEIRQ {}",
+            late_line(hart, late_us)
+        );
     }
 }

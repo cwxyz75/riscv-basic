@@ -133,7 +133,7 @@ to say nothing about whether that happened. Two tools now say it:
   executed nothing (`kcore::pause::stopped_for`). A failure that names "a timer interrupt ... late on hart N alone (not taken for a pause
   of the host ...)" is one whose lateness no such stop explains. While a test measures, every hart keeps a deadline
   at most 1 ms ahead (the heartbeat, `pause::watch`, `debug_stat` 218). A test kernel also keeps what each interrupt 2 ms or more late
-  interrupted (pc, `ra`, thread) and prints a `## late-irq:` line with a verdict, host or kernel; the harness names the addresses
+  interrupted (pc, `ra`, thread) and prints a `##LATEIRQ` line with a verdict, host or kernel; the harness names the addresses
   (`work/T284.md`, "Reading a late-irq line"), and after taking a timer interrupt a hart arms a 1 ms sentinel
   until its handler arms the next event, so a stopped hart is late for something wherever the stop lands (without these, stalls were
   seen to land between a taken interrupt and the re-arm, unseen). A hart that is late **now**, its armed interrupt overdue and not taken

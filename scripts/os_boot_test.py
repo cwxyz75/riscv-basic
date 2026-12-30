@@ -2211,6 +2211,8 @@ def parse(lines):
             panics.append(line[8:])
         elif HOSTSTALL.match(line):
             LAST_HOSTSTALLS.append(float(HOSTSTALL.match(line)[2]))
+        elif line.startswith("##LATEIRQ late-irq: "):
+            pass  # (T284: what a late timer interrupt interrupted; a diagnostic, never a verdict)
         elif PAUSE.match(line):
             pass  # (T284: a window of a timing test that a pause of the host covered, re-sampled; it stays in the serial log)
         elif line.startswith("##SCHED "):
