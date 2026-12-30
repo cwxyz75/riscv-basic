@@ -11,6 +11,8 @@ use core::ptr::{read_volatile, write_volatile};
 ///   not even within an aligned word that lies partly in a range. A word is read or written only where it lies inside whole.
 /// * **Volatile**, as the word accesses of `PhysMem` are: each access is made as written, so the compiler turns none into a call of
 ///   `memcpy` (which may read around its source) and none into vector code. Each is aligned, so none can trap for that.
+/// * **No word goes whole for sure**: a word of either side may be copied byte by byte. What must not tear is read and written with
+///   `PhysMem::read_u64` and `write_u64`.
 /// * **Overlap** is not allowed. Ranges that do overlap get unspecified bytes in `[dst, dst + len)`; no access leaves the ranges.
 ///
 /// # Safety
