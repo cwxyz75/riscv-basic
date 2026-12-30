@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: L
 epic: signals
-blocked_by: [WN5, WN6, WN7, SGN4]
+blocked_by: []
 refs: [Q-FA9, SGN0, SGN3, SGN4, T354, OD422, FA13]
 ---
 
@@ -40,3 +40,6 @@ The four tests pass at both hart counts; each of tests 1 to 3 fails on the commi
 is green once with them. `make docs-check` passes. Default review.
 
 The spec text for the owner's approval is `docs/records/spec-draft-2026-12-29-wait-guarantee.md`.
+
+**2026-12-30: built and merged (#1618, #1624, #1626, #1628); open for one line of its acceptance.** "The soak tier is green once" has not been
+met: the soak runs only when the owner orders it (OD142). The three tests run in the smoke (`os-ktest-heap-refusal`).
