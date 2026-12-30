@@ -422,8 +422,33 @@ pub(crate) fn stop(t: &SignalState, handle: u64) {
         core::ptr::from_ref(t) as u64 | KEY_STOP,
         rt::abi::port_flags::ONESHOT,
     );
-    if b.status != 0 && waitcore::sigpoke::release_stop(&t.stop) {
-        // (no room: the thread delivers at its next call)
+    if b.status != 0 {
+        resolve_here(t, handle);
+    }
+}
+
+/// How long a sender whose stop binding was refused waits for the stop, in milliseconds.
+const STOP_WAIT: u64 = 1000;
+
+/// The binding was refused (T417): the sender waits for the stop itself (a wait is never refused for memory) and resolves it as the watchdog
+/// would, which makes nothing: a thread that can run the handler is left stopped and handed to the signal thread. It is the sender and not the
+/// signal thread that looks: a thread stopped inside the library may hold a lock the signal thread waits for. The caller holds the table's lock,
+/// so the thread does not end meanwhile.
+fn resolve_here(t: &SignalState, handle: u64) {
+    // (a wait it entered again since the sender's first interrupt: with the suspend in force, the end of this one stops it)
+    sys::thread_interrupt(handle);
+    let deadline = sys::clock_get() + STOP_WAIT;
+    loop {
+        let r = sys::object_wait(handle, crate::sigsend::STOPPED | sg::TERMINATED, deadline);
+        match r.status() {
+            Some(rt::abi::status::Status::Ok) => return resolve(t),
+            // (a signal of the sender's own)
+            Some(rt::abi::status::Status::Interrupted) if sys::clock_get() < deadline => {}
+            _ => break,
+        }
+    }
+    if waitcore::sigpoke::release_stop(&t.stop) {
+        // (it did not stop in time, stopped by job control, say: it delivers at its next call)
         sys::thread_resume_flags(handle, rt::abi::suspend_flags::AT_USER);
     }
 }
@@ -792,12 +817,19 @@ struct Pending {
 /// Every message the exception channel holds.
 fn faults() {
     let ch = CHANNEL.load(Ordering::Acquire);
+    if ch == 0 {
+        return;
+    }
     loop {
         let mut m = [0u64; 5];
         let mut hs = [0u64; 2];
         let r = sys::channel_read(ch, m.as_mut_ptr().cast(), 40, hs.as_mut_ptr(), 2);
-        if r.status != 0 {
-            return;
+        match r.status() {
+            Some(rt::abi::status::Status::Ok) => {}
+            Some(rt::abi::status::Status::ShouldWait | rt::abi::status::Status::PeerClosed) => {
+                return
+            }
+            _ => return unreadable(ch),
         }
         if r.a2 != 2 {
             continue;
@@ -809,6 +841,15 @@ fn faults() {
             wait_for_park(&m, thread, exception);
         }
     }
+}
+
+/// The message cannot be taken (its handles need memory, T417): no handler can be reached, so the fault ends the process by its signal, as Linux
+/// does when it cannot set up a handler's frame. Nothing here needs memory: closing the channel drops the message, and with it the exception,
+/// which goes on as one nobody took (a supervisor's channel, or the end of the process). No going round until memory returns.
+fn unreadable(ch: u64) {
+    crate::fd::try_stderr(b"libc: a fault cannot be handed to its handler (no memory)\n");
+    CHANNEL.store(0, Ordering::Release);
+    sys::handle_close(ch);
 }
 
 /// Whether the thread of an exception has reached its stop.

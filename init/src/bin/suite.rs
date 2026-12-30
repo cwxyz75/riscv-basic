@@ -7525,8 +7525,29 @@ fn a_supervisor_loop_survives_a_refusing_heap() -> Outcome {
 fn a_signal_is_delivered_with_the_heap_refusing() -> Outcome {
     wn8_ctest(
         &[b"ctest", b"sigasync", b"refused"],
-        "refused the signal thread: ran 200\nrefused the watchdog: ran 200\nrefused the target: ran 200\n",
+        "refused the signal thread: ran 200\nrefused the watchdog: ran 200\nrefused the target: ran 200\nrefused the sender: ran 200\n",
     )
+}
+
+/// T417 (acceptance): a caught fault whose message the signal thread is refused ends the process by its signal (only a kernel that can refuse).
+fn a_caught_fault_with_the_signal_thread_refused_ends_the_process() -> Outcome {
+    if sweep_stat(203, 0) == 0 {
+        return Ok(());
+    }
+    let (code, out) = ctest_case_out(
+        &[b"ctest", b"faults", b"refused"],
+        u64::MAX,
+        None,
+        true,
+        true,
+    )?;
+    print_lines(&out);
+    ensure_eq!(code, 0, "ctest faults refused");
+    ensure!(
+        out.ends_with(b"refused fault: ended 1, by signal 11\n"),
+        "the fault did not end the process by its signal"
+    );
+    Ok(())
 }
 
 /// WN8 (acceptance): a call ended by a handler is restarted with the heap refusing: one request at the server, the reply taken by the resume.
@@ -82550,6 +82571,10 @@ pub fn app_main() -> i32 {
         (
             "a_signal_is_delivered_with_the_heap_refusing",
             a_signal_is_delivered_with_the_heap_refusing,
+        ),
+        (
+            "a_caught_fault_with_the_signal_thread_refused_ends_the_process",
+            a_caught_fault_with_the_signal_thread_refused_ends_the_process,
         ),
         (
             "an_interrupted_call_is_restarted_with_the_heap_refusing",

@@ -571,6 +571,38 @@ static int crash(int locked) {
     for (;;) pause();
 }
 
+/* ---- a caught fault with the signal thread refused (T417) ---- */
+
+extern uint64_t __os_test_debug_stat(uint64_t which, uint64_t arg);
+extern int __os_test_refuse_library_thread(int watchdog);
+
+// A `fault-alloc` kernel only: the exception message cannot be read (its handles need memory), so no handler can be reached and the fault ends
+// the process by its signal, as Linux does when it cannot set up a handler's frame.
+static int refused_fault(void) {
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        CHECK(on(SIGSEGV, map_it, 0) == 0);
+        handled_fault();
+        __os_test_debug_stat(444, 1);
+        CHECK(__os_test_refuse_library_thread(0) == 0);
+        volatile char *q = hole();
+        (void)q[0];
+        _exit(93);
+    }
+    CHECK(p > 0);
+    // (bounded: a signal thread that goes round on the message would keep the child for ever)
+    int st = 0, done = 0;
+    for (int i = 0; i < 5000 && !done; i++) {
+        done = waitpid(p, &st, WNOHANG) == p;
+        if (!done) usleep(1000);
+    }
+    if (!done) kill(p, SIGKILL);
+    printf("refused fault: ended %d, by signal %d\n", done, done && WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+    __os_test_debug_stat(201, 0);
+    return 0;
+}
+
 /* ---- a full disk (STR10): the suite has filled it ---- */
 
 static int disk_store(const char *dir, int catches) {
@@ -607,6 +639,7 @@ int faults_test(const char *which, const char *arg) {
     if (!strcmp(which, "forkinside")) return fork_inside();
     if (!strcmp(which, "second")) return second();
     if (!strcmp(which, "nothing")) return nothing();
+    if (!strcmp(which, "refused")) return refused_fault();
     if (!strcmp(which, "crash")) return crash(0);
     if (!strcmp(which, "crashlocked")) return crash(1);
     if (!strcmp(which, "diskcaught")) return disk_store(arg, 1);
