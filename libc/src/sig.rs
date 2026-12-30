@@ -215,7 +215,12 @@ impl Held<'_> {
         let sig = open.trailing_zeros() as c_int + 1;
         let from = if own & bit(sig) != 0 {
             target.pending.fetch_and(!bit(sig), Ordering::SeqCst);
-            Some(crate::sigsend::tid_of(self, target))
+            // (the walk for the id only when a timer asks for it)
+            Some(if crate::ptimer::any_waiting(sig) {
+                crate::sigsend::tid_of(self, target)
+            } else {
+                0
+            })
         } else {
             self.pending &= !bit(sig);
             None
@@ -2047,6 +2052,37 @@ fn discard_and_rearm(t: &mut Held<'_>, sig: c_int) {
     if had.1 && me().pending.load(Ordering::SeqCst) & bit(sig) == 0 {
         crate::ptimer::taken_in(t.timers(), sig, Some(crate::thread::my_tid()));
     }
+    // (a timer's signal can be pending, ignored, on a thread other than this one: it was discarded when it came)
+    let ignored = match t.handler[sig as usize] {
+        SIG_IGN => true,
+        SIG_DFL => matches!(
+            cfmt::sigtab::default_action(sig),
+            cfmt::sigtab::Action::Ignore | cfmt::sigtab::Action::Continue
+        ),
+        _ => false,
+    };
+    if !ignored || !crate::ptimer::any_waiting(sig) {
+        return;
+    }
+    for i in 0..t.timers().count() {
+        let Some(tid) = t.timers().waiting_on_thread(i, sig) else {
+            continue;
+        };
+        let Some(target) = crate::sigsend::by_tid(t, tid) else {
+            continue;
+        };
+        if target.mask.load(Ordering::SeqCst) & bit(sig) == 0 {
+            target.pending.fetch_and(!bit(sig), Ordering::SeqCst);
+            crate::ptimer::taken_in(t.timers(), sig, Some(tid));
+        }
+    }
+}
+
+/// A signal still pending for the process after its disposition changed (the caller blocks it) goes to a thread that does not.
+fn offer_again(t: &mut Held<'_>, sig: c_int) {
+    if t.pending & bit(sig) != 0 {
+        crate::sigsend::route(t, sig);
+    }
 }
 
 /// The children that have ended are recorded under the disposition of `SIGCHLD` they ended under, before it changes.
@@ -2092,6 +2128,7 @@ pub unsafe extern "C" fn sigaction(
         t.handler[sig as usize] = handler;
         t.mask[sig as usize] = mask;
         t.flags[sig as usize] = flags;
+        offer_again(&mut t, sig);
     }
     let now = (
         t.handler[sig as usize],
@@ -2146,6 +2183,7 @@ pub extern "C" fn signal(sig: c_int, h: Handler) -> Handler {
     t.handler[sig as usize] = h;
     t.mask[sig as usize] = 0;
     t.flags[sig as usize] = SA_RESTART;
+    offer_again(&mut t, sig);
     drop(t);
     if !told_of(sig, (h, 0, SA_RESTART), was) {
         errno::set(12);

@@ -126,6 +126,18 @@ impl Timers {
         }
     }
 
+    pub(crate) fn count(&self) -> usize {
+        self.list.len()
+    }
+
+    /// The thread the `i`th timer's signal waits on, if it is `sig` sent to one thread and not yet taken.
+    pub(crate) fn waiting_on_thread(&self, i: usize, sig: c_int) -> Option<u64> {
+        self.list.get(i).and_then(|t| match t.notify {
+            Notify::ThreadId(s, tid) if s == sig && t.waiting => Some(tid),
+            _ => None,
+        })
+    }
+
     fn at(&mut self, id: u64) -> Option<&mut Timer> {
         self.list.iter_mut().find(|t| t.id == id)
     }
@@ -467,6 +479,11 @@ fn rearm(handle: u64, old: &Params, new: &Params) {
 }
 
 // ---- the taking of a signal ----
+
+/// A timer waits for the taking of `sig`.
+pub(crate) fn any_waiting(sig: c_int) -> bool {
+    WAITING.load(Ordering::SeqCst) & bit(sig) != 0
+}
 
 /// `sig` has been taken from a pending set (by a handler, a wait or a `signalfd`, or dropped): take the expirations of the timers that raised it
 /// there, the process's set (`from`: `None`) or a thread's alone (its id). The first one's value, for `siginfo_t`. The caller holds the table's lock,

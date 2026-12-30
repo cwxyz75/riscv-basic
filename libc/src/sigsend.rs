@@ -286,7 +286,9 @@ pub(crate) fn send_thread(h: &mut Held<'_>, t: &SignalState, sig: c_int, timer: 
             SIG_IGN => return false,
             SIG_DFL => match cfmt::sigtab::default_action(sig) {
                 Action::Terminate | Action::Abort => crate::sig::terminate(sig),
-                Action::Stop => return true,
+                Action::Stop if !timer => return true,
+                // (a timer's is made pending: the thread's delivery takes it, which arms the report again, and stops)
+                Action::Stop => {}
                 Action::Ignore | Action::Continue if timer => ignored = true,
                 Action::Ignore | Action::Continue => return false,
             },

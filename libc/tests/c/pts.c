@@ -6,6 +6,7 @@
  * `ctest pts` starts each test as a process (`ctest pts one NAME`), reads what it printed and prints `NAME: exit CODE` and the output; the same
  * program built for the host prints the same transcript, which is compared (the method of `signals.c`, OD119). Without the sources the cases are
  * missing and the program says so and exits 99. */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,7 +67,7 @@ static pid_t start_forked(const struct pts_case *c) {
     fflush(stdout);
     pid_t pid = fork();
     if (pid < 0) {
-        printf("%s: fork failed\n", c->name);
+        printf("%s: fork failed, errno %d\n", c->name, errno);
         return -1;
     }
     if (pid == 0) {
@@ -103,7 +104,7 @@ static int run_forked(const struct pts_case *c) {
  * milliseconds (`timer_gettime`), one at a time. `set-a` and `set-b` are those that set the clock (`clock_settime`), one at a time and every
  * other one: each of the two has a clock of its own, so that no case sees another's setting. A case's name is said as it starts, for a run
  * that stops there. */
-#define TOGETHER 32
+#define TOGETHER 10 /* (each is a copy of this program: the machine's memory holds a score or so) */
 /* 0: `wide`; 1: `gettime`; 2: `set-a` and `set-b`. */
 static int kind_of(const char *name) {
     if (strncmp(name, "clock_settime/", 14) == 0) return 2;
