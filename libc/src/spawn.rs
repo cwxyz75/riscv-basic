@@ -848,9 +848,16 @@ pub fn adopt_child(pid: c_int, h: u64) -> (c_int, u64) {
     (pid, serial)
 }
 
-/// A `fork` that failed after its child was taken.
-pub fn forget_child(serial: u64) {
-    CHILDREN.lock().remove(serial);
+/// A `fork` that failed after its child was taken: the child is off the table and its process handle is the caller's again, to end
+/// it with (0: it is over already, and the handle closed).
+pub(crate) fn take_back_child(serial: u64) -> u64 {
+    let mut g = CHILDREN.lock();
+    let h = g
+        .all
+        .get_mut(&serial)
+        .map_or(0, |c| core::mem::take(&mut c.h));
+    g.remove(serial);
+    h
 }
 
 /// The children waited for that the server could not be told of (it refused the write and the call), to be told with the next: each a
@@ -869,7 +876,7 @@ fn unreaped(pid: u32, koid: u64) -> u64 {
 }
 
 /// A child has been waited for (or will not be): the process server lets go of its entry.
-fn forget_pid(pid: c_int, koid: u64) {
+pub(crate) fn forget_pid(pid: c_int, koid: u64) {
     let pidd = crate::pids::conn();
     if pidd == 0 {
         return;
@@ -1318,12 +1325,15 @@ fn start(
             }
         }
     }
-    // (a program that does not start leaves no entry: one never bound goes when its token closes, one bound and ended is reaped here)
+    // (a program that does not start leaves no entry and nothing running: one never bound goes when its token closes; one bound is reaped
+    // and killed here, for a failure that was not the shell's answer (a reply there was no memory to take) can leave it running)
     let gone = move || {
         if reserved != 0 {
             expect_not(reserved as c_int);
             // (just reserved, by this thread: the number is still its own)
             rt::pid::reap(pidd, reserved, 0);
+            // (kept for a program still being loaded, and acted on as it is bound)
+            let _ = rt::pid::signal(pidd, reserved, 9);
         }
     };
     let e: Vec<&[u8]> = env2.iter().map(|v| v.as_slice()).collect();
@@ -1791,7 +1801,7 @@ unsafe fn exec_in_place(
             for sig in (1..=64).filter(|s| pending & (1 << (s - 1)) != 0) {
                 crate::sig::post(sig);
             }
-            // (the program that was started hears its `HELLO` fail as the connection closes, and ends)
+            // (the program that was started hears its `HELLO` fail as the connection closes, and ends: its handle went with the call)
             failed(pid_errno(e))
         }
     }
