@@ -81,10 +81,13 @@ pub fn look() {
     }
 }
 
-/// What there is to hear, for a call that asks: unless the signal thread hears it.
+/// What there is to hear, for a call that asks: unless the signal thread hears it. With no process server, the children are looked at.
 pub fn check() {
     if crate::pids::conn() == 0 {
-        crate::spawn::scan_if_caught();
+        // (with a handler or without: a `SIGCHLD` that is blocked must be seen pending)
+        if !crate::spawn::in_vfork_child() {
+            crate::spawn::scan_all();
+        }
     } else if !crate::sigthread::running() {
         drain();
     }

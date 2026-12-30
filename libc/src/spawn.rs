@@ -1098,6 +1098,7 @@ pub fn kill_pid(pid: c_int, sig: c_int) -> c_int {
 fn kill_errno(e: i32) -> c_int {
     match e {
         proto::pid::status::NO_PROCESS => 3,
+        proto::pid::status::PERMISSION => 1,
         proto::pid::status::NO_MEMORY => 12,
         _ => 22,
     }

@@ -68075,7 +68075,7 @@ fn image_footprint(image: rt::spawn::ImageRef) -> Result<u64, Detail> {
     Ok(pages)
 }
 
-/// The shell's part of the spawn protocol, as much as `ctest children` needs: every request starts `image` (`hello`, standing for the
+/// The shell's part of the spawn protocol, as much as `ctest children` needs: every request starts `image` (for `ctest children`, `spin`, standing for the
 /// program itself: see its `children` mode) with the arguments and the three streams asked for, in job `j`, and answers with its process. Ends when the program has.
 fn serve_spawns(
     ch: u64,
@@ -68143,8 +68143,14 @@ fn serve_spawns(
         let mut give: Vec<u64> = hs[..nhs].to_vec();
         let mut token = None;
         if req.pid {
-            roles.push((Role::Process, next as u32));
             token = Some(give.remove(next + 1));
+            // (the 200 of `ctest children` make no call of the process server's: the connection is let go, for the room two hundred of them
+            // would take; each is bound all the same, so its end is told by events)
+            if req.args.clone().nth(1) == Some(b"children".as_slice()) {
+                sys::handle_close(give.remove(next));
+            } else {
+                roles.push((Role::Process, next as u32));
+            }
         }
         let s = startup_of_vecs(
             req.args.clone().map(|a| a.to_vec()).collect(),
@@ -69154,7 +69160,13 @@ fn a_c_program_polls_1000_pipes_at_a_constant_cost() -> Outcome {
 /// Run `ctest` with `args` in a job of its own that may hold `objects` kernel objects, serving its spawn requests in another: it
 /// must print `want`, exit 0 and have started `starts` programs.
 fn children_run(args: &[&[u8]], objects: u64, want: &str, starts: u32) -> Outcome {
-    started_run(args, objects, want, starts, b"bin/hello")
+    // (`spin`, the smallest program there is: what `ctest children` starts two hundred of)
+    let kid: &[u8] = if args.get(1) == Some(&&b"children"[..]) {
+        b"bin/spin"
+    } else {
+        b"bin/hello"
+    };
+    started_run(args, objects, want, starts, kid)
 }
 
 /// [`children_run`] with the image the program's starts get.
@@ -70424,7 +70436,7 @@ fn ctest_case_bundle(
     let mut give = vec![slash.ch, dot.ch, tmp.ch];
     // (`/run`, where an abstract AF_UNIX name's node is made: the program that binds one, SKT7, has it)
     let mut names: Vec<(&[u8], u32)> = vec![(b"/", 0), (b".", 1), (b"/tmp", 2)];
-    if args.get(1) == Some(&b"unix".as_slice()) {
+    if matches!(args.get(1), Some(&b"unix") | Some(&b"scm")) {
         let run = fsroot
             .open(b"run", pfl::DIRECTORY, RW_DIR)
             .map_err(|e| msg_e(e, line!()))?;
@@ -70453,6 +70465,19 @@ fn ctest_case_bundle(
         roles.push((Role::Descriptors, give.len() as u32));
         give.push(b);
     }
+    // (who is at the other end of a socket is the process server's to say: SGN7)
+    let pids = match args.get(1) {
+        Some(&b"scm") => Some(PidRig::start()?),
+        _ => None,
+    };
+    let mut reservation = match &pids {
+        Some(r) => Some(rt::pid::reserve(r.conn, 0).map_err(|e| pid_err(e, line!()))?),
+        None => None,
+    };
+    if let Some(r) = reservation.as_mut() {
+        roles.push((Role::Process, give.len() as u32));
+        give.push(r.take_conn());
+    }
     let s = Startup::with(args, &[], &names, &roles).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn_in(&bytes, &give, j).map_err(|e| {
@@ -70460,6 +70485,9 @@ fn ctest_case_bundle(
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
         d
     })?;
+    if let (Some(rig), Some(r)) = (&pids, reservation.as_mut()) {
+        rt::pid::bind(rig.conn, r.take_token(), p, None).map_err(|e| pid_err(e, line!()))?;
+    }
     if !spawns {
         sys::handle_close(spawn_theirs);
     }
@@ -70468,7 +70496,7 @@ fn ctest_case_bundle(
     }
     if spawns {
         // (the started programs are `ctest` again, in the program's own job: they end with it)
-        serve_spawns(spawn_mine, image, j, None)?;
+        serve_spawns(spawn_mine, image, j, pids.as_ref().map(|r| r.conn))?;
     }
     sys::handle_close(spawn_mine);
     if let Err(e) = wait_ended(p, 60_000) {
@@ -70520,6 +70548,8 @@ fn ctest_case_bundle(
             wait_ended(p, 20_000)?;
         }
     }
+    // (the process server ends first: it holds a handle on each process, which the job's counts are read after)
+    drop(pids);
     // (a child that was left behind is ended with its parent: the job is empty, and every charge is back)
     job_settled(j, R::Processes, 0)?;
     job_is(j, R::Threads, 0)?;
@@ -73719,19 +73749,27 @@ fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
     let (shell, theirs) = channel()?;
     // (a start passes the three standard streams)
     let (mine, stream) = socket()?;
+    let (errs_mine, errs) = socket()?;
     let s = Startup::with(
         &[b"ctest", b"fork", b"shellwait"],
         &[],
         &[],
-        &[(Role::ServiceSpawn, 0), (Role::Stdin, 1), (Role::Stdout, 1)],
+        &[
+            (Role::ServiceSpawn, 0),
+            (Role::Stdin, 1),
+            (Role::Stdout, 2),
+            (Role::Stderr, 3),
+        ],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let p = image.spawn_in(&bytes, &[theirs, stream], j).map_err(|e| {
-        let mut d = Detail::new();
-        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
-        d
-    })?;
+    let p = image
+        .spawn_in(&bytes, &[theirs, stream, mine, errs], j)
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+            d
+        })?;
     let r = (|| -> Outcome {
         let w = sys::object_wait(
             shell,
@@ -73783,7 +73821,7 @@ fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
     }
     sys::handle_close(p);
     sys::handle_close(shell);
-    sys::handle_close(mine);
+    sys::handle_close(errs_mine);
     let _ = job_settled_within(j, R::Processes, 0, 30_000);
     sys::handle_close(j);
     sys::handle_close(root);
@@ -73847,14 +73885,38 @@ fn run_pts(group: &[u8]) -> Result<Vec<u8>, Detail> {
         &[(Role::Stdout, 0)],
     )
     .unwrap();
+    // (the signal cases signal the children they fork: by a process server of the test's own, SGN7)
+    let pids = match group {
+        b"signals" => Some(PidRig::start()?),
+        _ => None,
+    };
+    let mut reservation = match &pids {
+        Some(r) => Some(rt::pid::reserve(r.conn, 0).map_err(|e| pid_err(e, line!()))?),
+        None => None,
+    };
+    let mut give = vec![out_theirs, slash.ch, dot.ch];
+    let s = match reservation.as_mut() {
+        Some(r) => {
+            give.push(r.take_conn());
+            Startup::with(
+                &[b"ctest", b"pts", group],
+                &[],
+                &[(b"/", 1), (b".", 2)],
+                &[(Role::Stdout, 0), (Role::Process, 3)],
+            )
+            .unwrap()
+        }
+        None => s,
+    };
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let p = image
-        .spawn_in(&bytes, &[out_theirs, slash.ch, dot.ch], j)
-        .map_err(|e| {
-            let mut d = Detail::new();
-            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
-            d
-        })?;
+    let p = image.spawn_in(&bytes, &give, j).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
+    if let (Some(rig), Some(r)) = (&pids, reservation.as_mut()) {
+        rt::pid::bind(rig.conn, r.take_token(), p, None).map_err(|e| pid_err(e, line!()))?;
+    }
     let mut got = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
@@ -73867,6 +73929,7 @@ fn run_pts(group: &[u8]) -> Result<Vec<u8>, Detail> {
     let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
     sys::handle_close(out_mine);
+    drop(pids);
     job_settled(j, R::Processes, 0)?;
     job_is(j, R::Pages, 0)?;
     sys::handle_close(j);
@@ -79949,6 +80012,8 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
 /// this list and fails a boot whose log has one of them after a test that consumes the machine (the swap tests and `the_object_cap_is_reached_without_a_kernel_panic`: `MACHINE_CONSUMERS` of the harness, `fresh_machine_problems`).
 /// A test added here needs no other change; a test that a test of this list needs first (an image) is not one of them.
 const FRESH_MACHINE: &[&str] = &[
+    // (200 live children: the room is what the machine has at the start, less the process server's)
+    "a_c_program_waits_for_200_children_by_events",
     "a_large_vmo_maps_with_no_level_zero_tables",
     "a_jobs_large_page_limit_refuses_one_more",
     "vmo_create_takes_windows_in_slices",
