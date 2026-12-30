@@ -79431,17 +79431,22 @@ fn a_call_that_waited_for_a_page_is_refused_only_with_nothing_done() -> Outcome 
 
 static BLOCKED_PAGER_CH: AtomicU64 = AtomicU64::new(0);
 static BLOCKED_PAGER_FROM: AtomicU64 = AtomicU64::new(0);
+/// The writers whose write ended with the pager's failure: each was asleep on the page when it came.
+static BLOCKED_PAGER_FAILED: AtomicU64 = AtomicU64::new(0);
 
 /// A `channel_write` of 16 bytes from a page its own pager never supplies: the thread waits in the call until the pager fails the page.
 extern "C" fn blocked_on_own_pager(_arg: u64, _tid: u64) -> ! {
     let from = BLOCKED_PAGER_FROM.load(Ordering::SeqCst) as *const u8;
-    let _ = sys::channel_write(
+    let r = sys::channel_write(
         BLOCKED_PAGER_CH.load(Ordering::SeqCst),
         from,
         16,
         core::ptr::null(),
         0,
     );
+    if r.status as i32 == S::PeerClosed as i32 {
+        BLOCKED_PAGER_FAILED.fetch_add(1, Ordering::SeqCst);
+    }
     sys::thread_exit(0)
 }
 
@@ -79475,6 +79480,7 @@ fn a_call_asleep_on_its_pager_holds_nothing_that_grows_with_the_threads() -> Out
     let (a, b) = channel()?;
     BLOCKED_PAGER_CH.store(a, Ordering::SeqCst);
     BLOCKED_PAGER_FROM.store(PF_FAULT_MAP, Ordering::SeqCst);
+    BLOCKED_PAGER_FAILED.store(0, Ordering::SeqCst);
     let mut ts: Vec<u64> = Vec::new();
     ts.try_reserve(ALL as usize).map_err(|_| msg_at(line!()))?;
     let spawn = |ts: &mut Vec<u64>, count: u64, entry: u64| {
@@ -79536,6 +79542,11 @@ fn a_call_asleep_on_its_pager_holds_nothing_that_grows_with_the_threads() -> Out
     }
     ensure_eq!(made, ALL, "threads spawned");
     ensure_eq!(failed.status, 0, "pager_fail");
+    ensure_eq!(
+        BLOCKED_PAGER_FAILED.load(Ordering::SeqCst),
+        BLOCKED,
+        "writers that were asleep on the page"
+    );
     let (sleeping, asleep_on_pager) = (
         waiting.saturating_sub(before),
         blocked.saturating_sub(waiting),

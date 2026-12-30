@@ -131,7 +131,9 @@ impl ksys::pager::Env for KernelEnv {
     }
 
     fn fence_wait(&mut self, need: kcore::aspace::PagerNeed) {
-        super::fence::wait_for_the_walk(need)
+        // (a request's read meets a fence only for a page staged by a shallow SNAPSHOT, so this is the end of a kernel walk, bounded (KW1). The calls that
+        // step a request give their section back first; a section's own end, which may end a wait too, cannot, and keeps what it holds)
+        crate::thread::bounded_sleep(|| super::fence::wait_for_the_walk(need))
     }
 
     // (X7: a preemption point, but a switch point on a page fault's path: a fault's own flush may meet a closed peer and end a batch of waiters)

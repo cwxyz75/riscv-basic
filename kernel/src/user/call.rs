@@ -91,7 +91,7 @@ impl CallCx {
             return;
         };
         if let Some(sec) = self.sec.take() {
-            end_section(sec);
+            end_section(sec, self.pid == 0);
         }
         self.sec = Some(begin_section(own));
         self.room = kcore::object::RoomWait::default();
@@ -143,7 +143,7 @@ impl CallCx {
             return Err(kcore::fmap::NoMem);
         }
         if let Some(own) = self.sec.take() {
-            end_section(own);
+            end_section(own, false);
         }
         self.sec = Some(begin_section(sec));
         thread::hold_hart_section(true);
@@ -472,14 +472,15 @@ pub(super) fn with_section<R>(f: impl FnOnce(&mut ksys::ProcCx<'_>) -> R) -> R {
 /// point is passed. Gives the section back to the hart.
 #[inline(never)]
 pub(super) fn call_end(mut cx: CallCx) {
+    let kernel = cx.pid == 0;
     if let Some(sec) = cx.sec.take() {
-        end_section(sec);
+        end_section(sec, kernel);
     }
 }
 
 /// [`call_end`]'s work on the call's section (a frame of its own: KT13).
 #[inline(never)]
-fn end_section(mut sec: FBox<Section>) {
+fn end_section(mut sec: FBox<Section>, kernel: bool) {
     if let Some(reg) = registry() {
         settle(reg, &mut sec);
         // (`wait-audit`: on a one-hart boot, at the end of every full call, no registered observer has a true predicate. Nothing
@@ -498,7 +499,8 @@ fn end_section(mut sec: FBox<Section>) {
         super::collector::kick();
     }
     let _ = pay(&mut sec, false);
-    let harts = !sec.own_of_thread();
+    // (a kernel context never set the flag, and must not clear the one of the call it runs inside)
+    let harts = !sec.own_of_thread() && !kernel;
     // (KLIM1: a destruction that freed a job's record left its slot for the collector's unlink; the setter cannot kick, so the end of the payment does)
     if super::collector::unlinks_pending() {
         super::collector::kick();

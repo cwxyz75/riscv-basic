@@ -590,6 +590,8 @@ fn vmo_range_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply 
         Err(e) => return bad(e),
     };
     let r = range_batches(n, call);
+    // (the waits the end of the call ends may step a read request, which waits for a walk's fence)
+    let _ = cx.park();
     // (T317: a pager's VMO kept its dirty pages: the clean ones went, and the call says BAD_STATE)
     let kept = range_finish_call(call, r.is_ok());
     match r {
@@ -1779,6 +1781,8 @@ pub(super) fn vmo_read_async_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> 
         ksys::aread::create_in(&mut c.objs, (handles, c.job), &mut *c.mem, who, &a)
     })
     .map_err(|e| (e, None, None))?;
+    // (the step may wait for a walk's fence, and collects nothing into the call's section)
+    let _ = cx.park();
     super::pagers::read_request_first_step(made.addr);
     Ok((Some(made.handle.0), None))
 }
@@ -2186,7 +2190,8 @@ pub(super) fn pager_fail_call(cx: &mut super::call::CallCx, mut a: [u64; 6], kin
         ksys::pager::pager_fail_check(caller, &mut **mem, a)
     })
     .map_err(|e| (e, None, None))?;
-    // (OMM1: the waits end under the pager's `OBJ` alone, after the call's section)
+    // (OMM1: the waits end under the pager's `OBJ` alone, after the call's section; a read request's step may wait for a walk's fence)
+    let _ = cx.park();
     if let Some(mut env) = super::pagers::KernelEnv::new() {
         ksys::pager::end_waits(&mut env, &e);
         // (STR10, B3: the faults a refusal left waiting are asked for again, on the channel before this call returns)
@@ -2252,6 +2257,7 @@ fn pager_grant_step(cx: &mut super::call::CallCx, a: [u64; 6]) -> Result<(u64, b
         let caller = pager_caller(objs, *handles)?;
         ksys::pager::pager_grant_in(caller, &mut **mem, a)
     })?;
+    let _ = cx.park();
     end_grant_waits(&e);
     Ok((value, stepped))
 }
@@ -2276,6 +2282,7 @@ pub(super) fn pager_writeback_fail_call(cx: &mut super::call::CallCx, a: [u64; 6
         ksys::pager::pager_writeback_fail_in(caller, &mut **mem, a)
     })
     .map_err(|e| (e, None, None))?;
+    let _ = cx.park();
     end_grant_waits(&e);
     Ok((Some(n), None))
 }
@@ -2338,6 +2345,8 @@ pub(super) fn swap_done_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply
             .and_then(|caller| ksys::swap::swap_done_check(caller, a))
     };
     let (pager, idx, status) = checked.map_err(|e| (e, None, None))?;
+    // (the waits the answer ends may step a read request, which waits for a walk's fence)
+    let _ = cx.park();
     // (OMM1: the answer under the area's `OBJ` (the page's family under it), the waits ended and the area flushed after it; no `OBJ0`)
     super::pagers::swap_answer(pager, idx, status).map_err(|e| (e, None, None))?;
     Ok((None, None))
