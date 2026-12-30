@@ -147,6 +147,10 @@ fn a_clean_consoled_exit_is_the_shell_ending() {
     assert_eq!(session_end(KEY_CONSOLED, Some(0)), SessionEnd::ShellEnded);
     assert_eq!(session_end(KEY_CONSOLED, Some(5)), SessionEnd::ServiceDied);
     assert_eq!(session_end(KEY_CONSOLED, None), SessionEnd::ServiceDied);
-    assert_eq!(session_end(2, Some(0)), SessionEnd::ServiceDied);
-    assert_eq!(session_end(3, Some(0)), SessionEnd::ServiceDied);
+    // T418: a server that left cleanly before the shell was reported: the shell ending
+    for key in [KEY_LAUNCHER, KEY_MEMFSD] {
+        assert_eq!(session_end(key, Some(0)), SessionEnd::ShellEnded);
+        assert_eq!(session_end(key, Some(5)), SessionEnd::ServiceDied);
+        assert_eq!(session_end(key, None), SessionEnd::ServiceDied);
+    }
 }
