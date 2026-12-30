@@ -153,11 +153,11 @@ static int run_forked(const struct pts_case *c) {
  * and runs in sequence: the `sem_*` directories (semaphores and shared memory by name, which a case unlinks and counts on being gone); the
  * `pthread_cond_*` cases that fork as many children as the machine allows (`broadcast/2-3`, `destroy/2-1`, `signal/1-2`, `timedwait/2-4`, `2-7`,
  * `4-2`, `wait/2-2`) or ask `sysconf` what to try (`timedwait/2-5`, `2-6`, `wait/2-3`); those that send signals as fast as they can, and need a
- * quiet machine (`broadcast/4-2`, `signal/4-1`, `4-2`, `timedwait/4-3`, `wait/4-1`); and every case that takes under a second. None of the
- * group reads the terminal.
+ * quiet machine (`broadcast/4-2`, `signal/4-1`, `4-2`, `timedwait/4-3`, `wait/4-1`); those that give their threads one second to have woken, no
+ * more (`broadcast/1-1`, `2-1`, `2-2`, `4-1`, `signal/1-1`); and every case that takes under a second. None of the group reads the terminal.
  * Each case aside is a copy of this program, in the 512 MiB of the shell test's machine: `ASIDE` bounds them. */
 #define ASIDE 6
-#define ASIDE_SECONDS 60 /* (the longest takes about ten: one that does not end is killed, and its verdict line says so) */
+#define ASIDE_SECONDS 30 /* (the longest takes about ten: one that does not end is killed, and said, inside the shell test's 90 s for a line) */
 static int sleeps(const char *name) {
     static const char *const names[] = {
         "pthread_rwlock_init/1-1",        "pthread_rwlock_init/2-1",        "pthread_rwlock_rdlock/1-1",      "pthread_rwlock_rdlock/4-1",
@@ -165,10 +165,9 @@ static int sleeps(const char *name) {
         "pthread_rwlock_timedrdlock/6-1", "pthread_rwlock_timedwrlock/1-1", "pthread_rwlock_timedwrlock/2-1", "pthread_rwlock_timedwrlock/3-1",
         "pthread_rwlock_timedwrlock/5-1", "pthread_rwlock_timedwrlock/6-1", "pthread_rwlock_tryrdlock/1-1",   "pthread_rwlock_trywrlock/1-1",
         "pthread_rwlock_unlock/1-1",      "pthread_rwlock_unlock/2-1",      "pthread_rwlock_wrlock/1-1",      "pthread_rwlock_wrlock/2-1",
-        "pthread_cond_broadcast/1-1",     "pthread_cond_broadcast/2-1",     "pthread_cond_broadcast/2-2",     "pthread_cond_broadcast/4-1",
-        "pthread_cond_signal/1-1",        "pthread_cond_signal/2-1",        "pthread_cond_signal/2-2",        "pthread_cond_timedwait/1-1",
-        "pthread_cond_timedwait/2-1",     "pthread_cond_timedwait/2-2",     "pthread_cond_timedwait/3-1",     "pthread_cond_timedwait/4-1",
-        "pthread_cond_wait/1-1",          "pthread_cond_wait/2-1",          "pthread_cond_wait/3-1",
+        "pthread_cond_signal/2-1",        "pthread_cond_signal/2-2",        "pthread_cond_timedwait/1-1",     "pthread_cond_timedwait/2-1",
+        "pthread_cond_timedwait/2-2",     "pthread_cond_timedwait/3-1",     "pthread_cond_timedwait/4-1",     "pthread_cond_wait/1-1",
+        "pthread_cond_wait/2-1",          "pthread_cond_wait/3-1",
     };
     for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++)
         if (strcmp(name, names[i]) == 0) return 1;
@@ -176,7 +175,7 @@ static int sleeps(const char *name) {
 }
 
 struct aside {
-    pid_t pid; /* 0: not started */
+    pid_t pid; /* -1: not started; -2: started, and the wait for it failed */
     int st;
     time_t began;
     char out[40];
@@ -188,7 +187,7 @@ static pid_t start_aside(const char *self, const char *name, const char *out) {
     pid_t pid = -1;
     if (posix_spawn_file_actions_init(&files) != 0) return -1;
     if (posix_spawn_file_actions_addopen(&files, 1, out, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0600) != 0
-        || posix_spawn_file_actions_addopen(&files, 2, "/dev/null", O_WRONLY, 0) != 0
+        || posix_spawn_file_actions_adddup2(&files, 1, 2) != 0 /* (what a passing case says there is nothing) */
         || posix_spawn(&pid, self, &files, NULL, argv, environ) != 0)
         pid = -1;
     posix_spawn_file_actions_destroy(&files);
@@ -209,6 +208,10 @@ static void run_aside(const char *self, struct aside *a) {
         if (n == 0) return;
         int st = 0, ended = 0;
         pid_t pid = waitpid(-1, &st, WNOHANG);
+        if (pid < 0 && errno != EINTR) {
+            while (n > 0) a[running[--n]].pid = -2;
+            continue;
+        }
         for (int i = 0; i < n; i++) {
             struct aside *c = &a[running[i]];
             if (c->pid == pid) {
@@ -229,7 +232,8 @@ static void run_aside(const char *self, struct aside *a) {
 /* What the case printed aside, then its verdict line, as `run_one` says them. */
 static int say_aside(const struct pts_case *c, const struct aside *a) {
     if (a->pid <= 0) {
-        printf("%s: spawn failed\n", c->name);
+        unlink(a->out);
+        printf("%s: %s failed\n", c->name, a->pid == -2 ? "wait" : "spawn");
         return -1;
     }
     FILE *f = fopen(a->out, "r");
