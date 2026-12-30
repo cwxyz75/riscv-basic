@@ -27,11 +27,21 @@ extern const int pts_ncases __attribute__((weak));
 
 /* The case `name`, as a program's `main`: it is given the path of this program (a case that `exec`s itself uses it), and says its name in the
  * environment, which is how the program it `exec`s knows which case it still is. */
+/* The stack a case's `main` will have is zeroed first: `sem_unlink/4-1` unlinks a name it never wrote, and what the runner left there is not to
+ * decide its verdict (zeroes are no name: ENOENT, here as in glibc). */
+static __attribute__((noinline)) void clear_stack(void) {
+    volatile char below[8192];
+    for (unsigned i = 0; i < sizeof below; i++) below[i] = 0;
+}
+
 static int call_case(const struct pts_case *c, int argc, char **argv) {
     static char self[] = "/bin/ctest";
     static char *alone[] = {self, NULL};
     setenv("PTS_CASE", c->name, 1);
-    return ((int (*)(int, char **))c->fn)(argc ? argc : 1, argc ? argv : alone);
+    clear_stack();
+    /* (not a tail call: the case's frame is to lie below this one, in what was zeroed) */
+    volatile int rc = ((int (*)(int, char **))c->fn)(argc ? argc : 1, argc ? argv : alone);
+    return rc;
 }
 
 static int run_one(const char *self, const char *name) {
@@ -72,6 +82,27 @@ static int group_of(const char *name) {
     if (strncmp(name, "fork/", 5) == 0 || strncmp(name, "pthread_atfork/", 15) == 0) return G_FORK;
     if (strncmp(name, "pthread_", 8) == 0 || strncmp(name, "sem_", 4) == 0) return G_PSHARED;
     return G_MAIN;
+}
+
+/* The process-shared cases whose standard output cannot be compared with a Linux host's, though their verdict can (T334): their output goes nowhere,
+ * on the host as here, and the transcript holds the verdict line alone. Why, by case:
+ *  - `sem_unlink/2-2` `exec`s `ls`, whose listing is the host's own directory;
+ *  - `sem_init/7-1` prints the path of its source file;
+ *  - `pthread_cond_{broadcast/4-2,signal/4-2,timedwait/4-3,wait/4-1}` print how many signals were sent and waits ended, which differ per run;
+ *  - the other `pthread_cond_*` ones below print what `sysconf` answers (`ctest limits` checks that) and then fork with it still in the stream's
+ *    buffer, so every child prints it again: hundreds of lines, as many as there were children, which in `broadcast/2-3` and its kin is the
+ *    machine's to say (a fork refused for memory ends the count);
+ *  - `pthread_rwlock_destroy/3-1` notes what a destroy of a held lock answered, which POSIX leaves open (EBUSY here, 0 in glibc). */
+static int verdict_only(const char *name) {
+    static const char *const names[] = {
+        "sem_unlink/2-2",             "sem_init/7-1",               "pthread_rwlock_destroy/3-1", "pthread_cond_broadcast/4-2",
+        "pthread_cond_signal/4-2",    "pthread_cond_timedwait/4-3", "pthread_cond_wait/4-1",      "pthread_cond_broadcast/2-3",
+        "pthread_cond_destroy/2-1",   "pthread_cond_signal/1-2",    "pthread_cond_timedwait/2-4",
+        "pthread_cond_timedwait/2-7", "pthread_cond_wait/2-2",
+    };
+    for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++)
+        if (strcmp(name, names[i]) == 0) return 1;
+    return 0;
 }
 
 /* A case of the fork group is run in a forked child (no `posix_spawn`: the suite has no shell to ask), which is `fork`'s own use: it ends with the
@@ -196,10 +227,12 @@ int pts_test(int argc, char **argv) {
         setvbuf(stdout, buf, _IOFBF, sizeof buf);
         /* (the condition-variable cases narrate on standard error, in the order their threads happen to run: the host's transcript is standard
          * output alone, so their standard error goes nowhere here too) */
-        if (strncmp(argv[3], "pthread_cond_", 13) == 0) {
+        int cond = strncmp(argv[3], "pthread_cond_", 13) == 0, quiet = verdict_only(argv[3]);
+        if (cond || quiet) {
             int null = open("/dev/null", O_WRONLY);
             if (null >= 0) {
-                dup2(null, 2);
+                if (cond) dup2(null, 2);
+                if (quiet) dup2(null, 1);
                 close(null);
             }
         }

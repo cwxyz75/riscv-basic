@@ -9,7 +9,9 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
+#include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -373,6 +375,22 @@ static void sysconfs(void) {
     CHECK(FD_SETSIZE == 1024, "FD_SETSIZE is 1024");
 }
 
+/* the names the Open POSIX cases ask `sysconf` for, and the account database, of which every system has the calling user (T334) */
+static void options_and_accounts(void) {
+    CHECK(sysconf(_SC_THREAD_PROCESS_SHARED) == 200809L && sysconf(_SC_CLOCK_SELECTION) == 200809L && sysconf(_SC_MAPPED_FILES) == 200809L,
+          "process-shared objects, clock selection and mapped files are POSIX.1-2008's");
+    CHECK(sysconf(_SC_THREAD_STACK_MIN) == PTHREAD_STACK_MIN, "the smallest thread stack is PTHREAD_STACK_MIN");
+    int seen[2] = {0, 0};
+    for (int round = 0; round < 2; round++) {
+        setpwent();
+        struct passwd *pw;
+        while ((pw = getpwent()) != NULL)
+            if (pw->pw_uid == getuid()) seen[round] = 1;
+        endpwent();
+    }
+    CHECK(seen[0] && seen[1], "getpwent finds the calling user, and again after setpwent");
+}
+
 int limits_test(int argc, char **argv) {
     (void)argc;
     (void)argv;
@@ -389,6 +407,7 @@ int limits_test(int argc, char **argv) {
     selects();
     popens();
     sysconfs();
+    options_and_accounts();
     descriptions();
     descriptors();
     stack();

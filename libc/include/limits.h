@@ -2,6 +2,7 @@
 #define _OS_LIMITS_H
 #include_next <limits.h>
 #define PATH_MAX 4096
+#define PTHREAD_STACK_MIN 16384
 #define NAME_MAX 255
 #define PIPE_BUF 4096
 #define ARG_MAX 2097152

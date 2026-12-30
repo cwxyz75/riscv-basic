@@ -277,8 +277,9 @@ fn build_pts(dir: &str) -> Option<PathBuf> {
             format!(
                 "{exec}#include <time.h>\n#define localtime(t) ((struct tm *)0)\n#define tst_process_state_wait3 pts_wait3_{i}\n#define main pts_main_{i}\n#include \"{}\"\n#undef main\n",
                 src.display(),
-                // (`timer_create/9-1` `exec`s `/bin/sleep`: here the applets are BusyBox's, which takes its name from `argv[0]`)
-                exec = if n == "timer_create/9-1" {
+                // (`timer_create/9-1` `exec`s `/bin/sleep`, `sem_unlink/2-2` `/bin/ls`: here the applets are BusyBox's, which takes its name from
+                // `argv[0]`. The system's own `ls` is no C program, and takes no `/dev/null` for its output, which is where `pts.c` puts this case's)
+                exec = if n == "timer_create/9-1" || n == "sem_unlink/2-2" {
                     "#include <unistd.h>\n#define execl(path, ...) execl(\"/bin/busybox\", __VA_ARGS__)\n"
                 } else {
                     ""

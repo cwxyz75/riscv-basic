@@ -19,6 +19,9 @@ ok: _SC_STREAM_MAX is at least 8
 ok: _SC_THREAD_KEYS_MAX is no limit or at least 1024
 ok: there is a processor
 ok: FD_SETSIZE is 1024
+ok: process-shared objects, clock selection and mapped files are POSIX.1-2008's
+ok: the smallest thread stack is PTHREAD_STACK_MIN
+ok: getpwent finds the calling user, and again after setpwent
 ok: 300 pipes make 600 open descriptions, all different: a byte written to one end is read at its own other end only
 ok: the table counts the 600 as open
 ok: and 300 fewer once the write ends are closed

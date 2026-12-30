@@ -481,6 +481,8 @@ pub extern "C" fn sysconf(name: c_int) -> core::ffi::c_long {
         34 => -1, // _SC_SIGQUEUE_MAX: no fixed count, a queued signal is memory of its sender's
         74 => -1, // _SC_THREAD_KEYS_MAX: no limit (-1 with errno untouched)
         83 | 84 => rt::library::page().map_or(1, |p| p.harts_online.max(1)) as core::ffi::c_long, // _SC_NPROCESSORS_CONF, _ONLN
+        16 | 82 | 137 => 200809, // _SC_MAPPED_FILES, _SC_THREAD_PROCESS_SHARED, _SC_CLOCK_SELECTION (T334)
+        75 => 16 * 1024, // _SC_THREAD_STACK_MIN: PTHREAD_STACK_MIN, `pthread_create`'s floor
         _ => {
             crate::errno::set(22);
             -1
@@ -2425,6 +2427,27 @@ pub unsafe extern "C" fn getpwnam(name: *const c_char) -> *mut Passwd {
     } else {
         core::ptr::null_mut()
     }
+}
+
+/// The database is the session's one entry, so an enumeration gives it once (`setpwent` starts again).
+static PW_READ: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[no_mangle]
+pub extern "C" fn setpwent() {
+    PW_READ.store(false, core::sync::atomic::Ordering::Relaxed);
+}
+
+#[no_mangle]
+pub extern "C" fn endpwent() {
+    PW_READ.store(false, core::sync::atomic::Ordering::Relaxed);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn getpwent() -> *mut Passwd {
+    if PW_READ.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        return core::ptr::null_mut();
+    }
+    session_passwd()
 }
 
 unsafe fn session_group() -> *mut Group {

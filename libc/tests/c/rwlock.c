@@ -317,6 +317,14 @@ static void refusals(void) {
     int out[4] = {0};
     init_default(&lock);
     pthread_rwlock_wrlock(&lock);
+    struct timespec ts;
+    deadline_in(&ts, 20);
+    CHECK(pthread_rwlock_wrlock(&lock) == EDEADLK && pthread_rwlock_rdlock(&lock) == EDEADLK && pthread_rwlock_timedwrlock(&lock, &ts) == EDEADLK,
+          "the writer's own second lock of either kind is EDEADLK");
+    CHECK(pthread_rwlock_trywrlock(&lock) == EBUSY && pthread_rwlock_tryrdlock(&lock) == EBUSY, "and its try is EBUSY");
+    struct timespec bad = {0, 1000000000};
+    CHECK(pthread_rwlock_timedwrlock(&lock, &bad) == EINVAL && pthread_rwlock_timedrdlock(&lock, &bad) == EINVAL,
+          "a timed lock with too many nanoseconds is EINVAL");
     pthread_create(&t, NULL, refusals_from_outside, out);
     pthread_join(t, NULL);
     CHECK(out[0] == EBUSY && out[1] == EBUSY, "a written lock refuses a try of either kind");
