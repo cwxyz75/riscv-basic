@@ -184,7 +184,9 @@ pub mod owner {
     pub const ESCAPE: u32 = 1 << 25;
     /// The backend is gone (hung up, or the serial line closed).
     pub const HANGUP: u32 = 1 << 26;
-    pub const ALL: u32 = INTERRUPT | ESCAPE | HANGUP;
+    /// The `INTERRUPT` set with this was not echoed (`ECHO` off): an owner that reports the key is the one to show `^C`.
+    pub const SILENT: u32 = 1 << 27;
+    pub const ALL: u32 = INTERRUPT | ESCAPE | HANGUP | SILENT;
 }
 
 /// What the terminal writes to its owner on the control channel, unasked.

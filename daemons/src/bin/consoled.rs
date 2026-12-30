@@ -252,6 +252,9 @@ impl Console {
         let mut told = 0;
         if keys & ttysig::INT != 0 {
             told |= owner::INTERRUPT;
+            if self.tty.mode() & ctl::mode::ECHO == 0 {
+                told |= owner::SILENT;
+            }
         }
         if keys & ttysig::KILL != 0 {
             told |= owner::ESCAPE;

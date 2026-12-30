@@ -142,6 +142,8 @@ struct Os {
     /// Ctrl-C was typed as the foreground job was being started: the programs of `fg_members` from this index on have not had it,
     /// and get SIGINT when all of the job is there.
     early_int: Option<usize>,
+    /// A Ctrl-C was typed that the console server did not echo: the shell shows it if it reports it.
+    unechoed: bool,
     /// The stages of the foreground pipeline are being started.
     starting: bool,
     /// How deep the shell's own code is in consuming the output of the foreground job (`Host::consuming`).
@@ -555,10 +557,6 @@ impl Os {
         if self.interactive && self.raw {
             self.control(Control::SetMode(ctl::mode::COOKED), &[]);
             self.raw = false;
-            // (a Ctrl-C from while the terminal was raw was not echoed: it is heard as the shell's, which says `^C`. One from
-            // here on is echoed by the console server)
-            let news = self.owner_news();
-            self.hear(news);
         }
     }
 
@@ -573,6 +571,7 @@ impl Os {
         }
         // (kept whoever looked: it is said once)
         self.hung |= bits & ctl::owner::HANGUP != 0;
+        self.unechoed |= bits & ctl::owner::SILENT != 0;
         bits
     }
 
@@ -3007,6 +3006,8 @@ impl Host for Os {
                 // to the terminal socket ahead of it)
                 self.read_ahead();
                 if self.inbuf.is_empty() {
+                    // (the editor shows it)
+                    self.unechoed = false;
                     return TermIn::Interrupt;
                 }
                 // (`interrupt` is what a command that runs now sees, so a Ctrl-C typed with the command still ends it)
@@ -3076,14 +3077,13 @@ impl Host for Os {
         self.poll_ctl();
         self.starting = false;
         let typed = self.early_int.take();
+        let all = self.interrupt;
         // (the hang-up came while it was being started: the terminal's SIGHUP may have found the shell's group only)
         if self.hung {
             self.signal_job(self.fg_group, &self.fg_members, 1);
             self.signal_job(self.fg_group, &self.fg_members, 18);
             self.interrupt = false;
-        } else if self.interrupt {
-            // (in raw mode the console server does not echo it)
-            self.say(b"^C\r\n");
+        } else if all {
             self.interrupt = false;
             if self.fg_group != 0 {
                 rt::pid::kill(self.pidd, -(self.fg_group as i32), 2).ok();
@@ -3092,6 +3092,10 @@ impl Host for Os {
             for &p in self.fg_members.iter().skip(from) {
                 rt::pid::kill(self.pidd, p as i32, 2).ok();
             }
+        }
+        // (once, whichever way it was heard: only one that nobody has shown)
+        if core::mem::take(&mut self.unechoed) && !self.hung && (all || typed.is_some()) {
+            self.say(b"^C\r\n");
         }
         true
     }
@@ -3176,7 +3180,7 @@ impl Host for Os {
             .iter()
             .map(|p| (Pid(*p), self.cmdlines.get(p).cloned().unwrap_or_default()))
             .collect();
-        (self.starting, self.early_int) = (false, None);
+        (self.starting, self.early_int, self.unechoed) = (false, None, false);
         if foreground {
             // the terminal is the job's again. The group it was filed under may hold none of it any more (its first stage ended, and
             // the rest took groups of their own): then it is one that a running program of the job is in
@@ -3221,7 +3225,7 @@ impl Host for Os {
 
     fn finished(&mut self) {
         self.resumed_job = None;
-        (self.starting, self.early_int) = (false, None);
+        (self.starting, self.early_int, self.unechoed) = (false, None, false);
         // a program's redirected output arrives a moment after it ends: let the files be stored before the next command
         let until = sys::clock_get() + 2000;
         while self.has_pumps() && sys::clock_get() < until {
@@ -3516,6 +3520,7 @@ pub fn app_main() -> i32 {
         stage_group: 0,
         stage_fg: false,
         early_int: None,
+        unechoed: false,
         starting: false,
         consuming: 0,
         hung: false,
