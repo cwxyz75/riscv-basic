@@ -270,8 +270,7 @@ impl Console {
     }
 
     /// The process server rang the foreground group's generation on the terminal's channel (SGN11): the bit is set on the clients' end of the
-    /// terminal socket, where a reader that looked at the terminal's page before this waits for it and looks again. The binding is for one
-    /// packet, of the bits that are not up now (they are on this end, which only the server's side can lower).
+    /// terminal socket, where a reader that looked at the terminal's page before this waits for it and looks again.
     fn on_gen(&self) {
         use proto::pid::ttygen;
         let Some(k) = self.keys else {
@@ -281,11 +280,6 @@ impl Console {
         if now != 0 {
             sys::object_signal_peer(self.tty_sock, ttygen::ALL, now);
         }
-        self.watch_gen(k, ttygen::ALL & !now);
-    }
-
-    fn watch_gen(&self, keys: u64, mask: u32) {
-        sys::port_bind_flags(self.port, keys, mask, K_GEN, rt::abi::port_flags::ONESHOT);
     }
 
     /// Have the process server signal the foreground group (`proto::pid::ttysig`). The bits are kept until it takes them: nothing
@@ -567,7 +561,19 @@ pub fn app_main() -> i32 {
         c.bind(K_TERM, t, signals::READABLE | signals::PEER_CLOSED);
     }
     if let Some(k) = c.keys {
-        c.watch_gen(k, proto::pid::ttygen::ALL);
+        // (one edge-triggered binding for good: each ring is reported, whichever bits were up before it)
+        let bound = sys::port_bind_flags(
+            c.port,
+            k,
+            proto::pid::ttygen::ALL,
+            K_GEN,
+            rt::abi::port_flags::EDGE,
+        );
+        if bound.status != 0 {
+            return 1;
+        }
+        // (a ring before the binding)
+        c.on_gen();
     }
     loop {
         let mut deadline = u64::MAX;
