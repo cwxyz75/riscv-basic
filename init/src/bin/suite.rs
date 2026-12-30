@@ -71165,7 +71165,8 @@ fn started_run_in(
     // test's own; the others run as a program no one registered)
     let registered = args.get(1) == Some(&&b"fdkinds"[..])
         || args.get(1) == Some(&&b"groups"[..])
-        || args.get(1) == Some(&&b"children"[..]) && args.get(2) != Some(&&b"samepid"[..]);
+        || args.get(1) == Some(&&b"children"[..]) && args.get(2) != Some(&&b"samepid"[..])
+        || args.get(3) == Some(&&b"registered"[..]);
     let pids = if registered {
         Some(PidRig::start()?)
     } else {
@@ -72718,10 +72719,22 @@ fn an_epoll_set_hears_a_child_end_through_its_pidfd() -> Outcome {
 }
 
 /// DSC5: a pidfd crosses the bundle (`ctest pidfd spawn`): the started program holds its parent's pidfd of a child that is not its own, sees it not ready while the child waits and ready when the
-/// child has ended, signals it with signal 0, and gets `ECHILD` from `waitid(P_PIDFD)`; the parent's own `waitid` still finds the child and reaps it afterwards.
+/// child has ended, signals it (signal 0, `SIGSTOP`, `SIGCONT`), and gets `ECHILD` from `waitid(P_PIDFD)`; the parent's own `waitid` still finds the child and reaps it afterwards.
+/// Here no program has a process server, so the signals act through the handle the pidfd holds.
 fn a_pidfd_passed_to_a_started_program_works_there() -> Outcome {
     started_run(
         &[b"ctest", b"pidfd", b"spawn"],
+        u64::MAX,
+        "",
+        1,
+        b"bin/ctest",
+    )
+}
+
+/// SGN7: [`a_pidfd_passed_to_a_started_program_works_there`] with a process server, as programs run in a session: the signals of the started program, whose child it is not, go through `pidd`.
+fn a_pidfd_passed_to_a_registered_program_signals_through_the_process_server() -> Outcome {
+    started_run(
+        &[b"ctest", b"pidfd", b"spawn", b"registered"],
         u64::MAX,
         "",
         1,
@@ -83761,6 +83774,10 @@ pub fn app_main() -> i32 {
             a_pidfd_passed_to_a_started_program_works_there,
         ),
         (
+            "a_pidfd_passed_to_a_registered_program_signals_through_the_process_server",
+            a_pidfd_passed_to_a_registered_program_signals_through_the_process_server,
+        ),
+        (
             "a_c_program_uses_memfd_and_its_seals_as_linux_does",
             a_c_program_uses_memfd_and_its_seals_as_linux_does,
         ),
@@ -86288,7 +86305,7 @@ pub fn app_main() -> i32 {
     // boot of `a` (58 of its 125 s on a developer's machine). None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts, the I/O faults,
     // the volume manager, the file server, the clock service, the PCI tests), one that makes the IOMMU fault on purpose, one that needs a fresh machine or takes it down, a user of the hello,
     // conformance and fuzzer images, or one about what the whole run left behind. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_J: [&str; 343] = [
+    const SHARD_J: [&str; 344] = [
         "handle_calls_take_no_memory_lock",
         "object_calls_take_no_global_lock",
         "object_create_and_close_take_no_global_lock",
@@ -86471,6 +86488,7 @@ pub fn app_main() -> i32 {
         "a_c_program_uses_pidfd_and_waitid_as_linux_does",
         "an_epoll_set_hears_a_child_end_through_its_pidfd",
         "a_pidfd_passed_to_a_started_program_works_there",
+        "a_pidfd_passed_to_a_registered_program_signals_through_the_process_server",
         "a_c_program_uses_memfd_and_its_seals_as_linux_does",
         "a_nonblocking_pipe_write_is_all_or_eagain",
         "unixd_commits_whole_and_a_killed_holder_leaves_a_consistent_record",

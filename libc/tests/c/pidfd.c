@@ -8,7 +8,7 @@
  *
  *   pidfd run              the transcript
  *   pidfd epoll            a pidfd in an epoll set reports the child's end (the suite's `an_epoll_set_hears_a_child_end_through_its_pidfd`); ends 0 or the number of the step
- *   pidfd spawn            a pidfd passed to a started program works there (`a_pidfd_passed_to_a_started_program_works_there`); ends 0 or the number of the step
+ *   pidfd spawn            a pidfd passed to a started program works there (`a_pidfd_passed_to_a_started_program_works_there`; a fourth argument `registered` is the suite's for the run with a process server); ends 0 or the number of the step
  *   pidfd holder           (the program `spawn` starts) */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -235,6 +235,7 @@ static int holder_test(void) {
     if (wait_pid(P_PIDFD, 10, WEXITED | WNOHANG) != -1 || errno != ECHILD) STEP(3); /* (not our child) */
     if (pfd_signal(10, 0, NULL, 0) != 0) STEP(4);
     if (ready(10, 0) != 0) STEP(5); /* (the child is held at the gate) */
+    if (pfd_signal(10, SIGSTOP, NULL, 0) != 0 || pfd_signal(10, SIGCONT, NULL, 0) != 0) STEP(9); /* (the handle carries more than a look) */
     if (write(1, "r", 1) != 1) STEP(6); /* (the parent lets the child go) */
     if (read(0, &c, 1) != 1) STEP(7); /* (and says that it did) */
     if (ready(10, 20000) != 1) STEP(8);

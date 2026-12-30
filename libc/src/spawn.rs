@@ -1481,7 +1481,7 @@ fn over_already(pid: c_int) -> bool {
         .is_some_and(|c| c.done.is_some())
 }
 
-/// No process server: only a child can be signalled, through its handle. A signal whose default is to end the process ends it.
+/// No process server: of the processes there are numbers for, only a child can be signalled, through its handle.
 fn kill_child(pid: c_int, sig: c_int) -> c_int {
     // (the handle of a child is used under the lock: it is closed, under it, as soon as the child's end is heard of)
     let g = CHILDREN.lock();
@@ -1490,25 +1490,30 @@ fn kill_child(pid: c_int, sig: c_int) -> c_int {
         return -1;
     };
     if c.done.is_none() {
-        match sig {
-            19..=22 => {
-                sys::process_suspend(c.h);
-            }
-            18 => {
-                sys::process_resume(c.h);
-            }
-            0 | 17 | 23 | 28 => {}
-            _ => {
-                let code = if sig == 9 {
-                    -1
-                } else {
-                    crate::sig::SIGNALED_BASE - sig
-                };
-                sys::process_kill(c.h, code);
-            }
-        }
+        // (a child's handle is this program's own, with every right: nothing to refuse)
+        signal_handle(c.h, sig);
     }
     0
+}
+
+/// No process server: `sig` (0: ask only) to the live process of the handle `h`. A signal whose default is to end the process ends it.
+/// False if the handle does not have the right for it.
+fn signal_handle(h: u64, sig: c_int) -> bool {
+    let status = match sig {
+        19..=22 => sys::process_suspend(h).status,
+        18 => sys::process_resume(h).status,
+        0 | 17 | 23 | 28 => 0,
+        _ => {
+            let code = if sig == 9 {
+                -1
+            } else {
+                crate::sig::SIGNALED_BASE - sig
+            };
+            sys::process_kill(h, code).status
+        }
+    };
+    // (`BadState`: it ended, or was killed, since it was looked at; anything else did nothing: no right, or a handle that is no process's)
+    status == 0 || status == rt::abi::status::Status::BadState.code()
 }
 
 /// Ask the shell about the terminal (it answers a program of the foreground job): the answer (`proto::spawn::TERM_*`), or an `errno`
@@ -2514,9 +2519,14 @@ pub fn pid_signal(p: &PidRef, sig: c_int) -> c_int {
         }
         return match child_pid {
             Some(pid) => kill_child(pid, sig),
+            // (another's child, by a pidfd this program was given: the handle in it is what it may do)
             None => {
-                errno::set(1);
-                -1
+                if signal_handle(p.handle, sig) {
+                    0
+                } else {
+                    errno::set(1);
+                    -1
+                }
             }
         };
     }
