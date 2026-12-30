@@ -306,8 +306,11 @@ impl Tty {
         let mut input = Input::default();
         let mark = deliver.len();
         let mut sink = Sink::new(deliver);
-        for &c in self.editor.line() {
-            sink.push(c);
+        // (the editor still shows a line that has been delivered: only one still being typed is moved)
+        if !self.fresh {
+            for &c in self.editor.line() {
+                sink.push(c);
+            }
         }
         sink.finish(mark, &mut input);
         self.editor = LineEditorN::new();
@@ -963,6 +966,10 @@ mod tests {
         assert_eq!(switch(&mut t, mode::RAW), b"ec");
         assert_eq!(feed(&mut t, b"ho").deliver, b"ho");
         // and nothing of it comes out again
+        assert_eq!(switch(&mut t, mode::COOKED), b"");
+        // a line already delivered is not moved again (the editor keeps it until the next key)
+        assert_eq!(feed(&mut t, b"done\r").deliver, b"done\n");
+        assert_eq!(switch(&mut t, mode::RAW), b"");
         assert_eq!(switch(&mut t, mode::COOKED), b"");
         assert_eq!(feed(&mut t, b"ok\r").deliver, b"ok\n");
         // a change that stays canonical keeps the line being edited

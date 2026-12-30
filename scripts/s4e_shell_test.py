@@ -789,6 +789,37 @@ def sec_basics(s):
     step(b"r = wait $k\n", [b"$ r = wait $k"], "the killed job's result")
     step(b"print $r.status\n", [b"$ print $r.status", b"-1"], "the killed job's status")
     step(b"echo done\n", [b"$ echo done", b"done"], "the shell after the jobs")
+    # SGN11: Ctrl-Z is SIGTSTP, so a vi-like program's handler puts the screen back before it stops, and draws it again on `fg`
+    step(b"ctest signals vi\n", [b"$ ctest signals vi", b"screen up"], "a full-screen program")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    s.p.stdin.write(b"\x1a")
+    s.p.stdin.flush()
+    for want in (b"^Z", b"screen restored", re.compile(rb"\[\d+\]\+  Stopped  ctest signals vi")):
+        line = s.next_line("Ctrl-Z to the full-screen program")
+        if not (line == want if isinstance(want, bytes) else want.fullmatch(line)):
+            fail(s, f"vi: expected {want!r}, got {line!r}")
+    s.wait_for_prompt = True
+    step(b"fg\n", [b"$ fg", b"ctest signals vi", b"screen redrawn"], "fg draws the screen again")
+    s.wait_for_prompt = False
+    step(b"q\n", [b"q", b"vi read q"], "and it reads on")
+    s.wait_for_prompt = True
+    # SGN11: a job that ended behind is told once, at the next prompt
+    step(b"busybox sleep 2\n", [b"$ busybox sleep 2"], "a job to send behind")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    s.p.stdin.write(b"\x1a")
+    s.p.stdin.flush()
+    for want in (b"^Z", re.compile(rb"\[\d+\]\+  Stopped  busybox sleep 2")):
+        line = s.next_line("Ctrl-Z to sleep")
+        if not (line == want if isinstance(want, bytes) else want.fullmatch(line)):
+            fail(s, f"sleep: expected {want!r}, got {line!r}")
+    s.wait_for_prompt = True
+    expect_re(s, b"bg\n", [b"$ bg", re.compile(rb"\[\d+\]\+  busybox sleep 2 &")], "bg lets it end behind")
+    time.sleep(3)
+    expect_re(s, b"\n", [b"$ "], "an empty line, after which the job is told of")
+    expect_re(s, b"\n", [re.compile(rb"\[\d+\]\+  Done  busybox sleep 2"), b"$ "], "told at the next prompt")
+    step(b"echo once\n", [b"$ echo once", b"once"], "and only once")
 
 
 def sec_busybox(s):
