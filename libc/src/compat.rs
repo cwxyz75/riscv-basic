@@ -1687,6 +1687,7 @@ pub unsafe extern "C" fn regexec(
     pmatch: *mut RegMatch,
     eflags: c_int,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     let re = &*((*preg).private as *const pregex::Regex);
     let text = core::ffi::CStr::from_ptr(string).to_bytes();
     match re.exec(text, eflags & 1 != 0, eflags & 2 != 0) {
@@ -2499,6 +2500,7 @@ impl ArgSlots {
 /// pointers in the argument slots, in order.
 #[no_mangle]
 pub unsafe extern "C" fn vsscanf(s: *const c_char, fmt: *const c_char, ap: *const u64) -> c_int {
+    let _entry = crate::sig::enter();
     let input = core::ffi::CStr::from_ptr(s).to_bytes();
     let f = core::ffi::CStr::from_ptr(fmt).to_bytes();
     let r = cfmt::scan::scan(input, f);

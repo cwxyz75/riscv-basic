@@ -602,6 +602,42 @@ static void fork_from_alarm(int sig) {
     errno = was;
 }
 
+// A child that is stopped, or ends, before it has told its parent whether it has its signal thread: in a process of its own, so that a `fork`
+// that never returns fails the test and no more.
+static int unheard_child(const char *name, int mode) {
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        __os_test_refuse_fork_child(mode);
+        pid_t q = fork();
+        if (q == 0) _exit(41);
+        __os_test_refuse_fork_child(0);
+        __os_test_debug_stat(201, 0);
+        int st = 0, stopped = 0;
+        if (q > 0 && (mode & 4)) {
+            stopped = waitpid(q, &st, WUNTRACED) == q && WIFSTOPPED(st);
+            kill(q, SIGCONT);
+        }
+        int got = q > 0 && waitpid(q, &st, 0) == q;
+        printf("%s: made %d, stopped %d, exited %d, by signal %d\n", name, q > 0, stopped,
+               got && WIFEXITED(st) ? WEXITSTATUS(st) : -1, got && WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+        fflush(stdout);
+        _exit(0);
+    }
+    CHECK(p > 0);
+    int done = 0;
+    for (int i = 0; i < 10000 && !done; i++) {
+        done = waitpid(p, 0, WNOHANG) == p;
+        if (!done) usleep(1000);
+    }
+    if (!done) {
+        printf("%s: hung\n", name);
+        kill(p, SIGKILL);
+        waitpid(p, 0, 0);
+    }
+    return 0;
+}
+
 // A `fault-alloc` kernel only. An ordinary delivery with the signal thread refused leaves fault handling in place (no message waits, so
 // nothing is lost). A fault whose message it cannot read (its handles need memory) reaches no handler and ends the process by its signal, as
 // Linux does when it cannot set up a handler's frame: an illegal instruction here, so that the signal thread's own death would not pass.
@@ -635,6 +671,10 @@ static int refused_fault(void) {
     usleep(50000);
     printf("refused fork in a handler: failed %d, ENOMEM %d, children left %d, SIGCHLD %d\n", atomic_load(&in_handler_failed),
            atomic_load(&in_handler_errno) == ENOMEM, left, atomic_load(&chld_ran));
+    CHECK(signal(SIGALRM, SIG_DFL) != SIG_ERR);
+    CHECK(unheard_child("stopped in fork", 4) == 0);
+    CHECK(unheard_child("stopped and refused in fork", 5) == 0);
+    CHECK(unheard_child("dead in fork", 8) == 0);
     CHECK(signal(SIGCHLD, SIG_DFL) != SIG_ERR);
     fflush(stdout);
     pid_t p = fork();
