@@ -680,3 +680,26 @@ memory they cause, the larger of an eighth of the memory and 1 MiB for each proc
 **This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-30** ("The other spec drafts are all approved.", on the drafts in `docs/records/spec-drafts-2026-12-30-signals.md`, draft 9). The approval covers this amendment and no other. An agent may not amend a spec without it.
 
 Q12 gains, after "(`null`, `zero`, `urandom`, `tty`)": "Each is mounted with the right to write unless the place is itself read-only or the program's starter may not write there (S4-SPEC, amendment of 2026-12-30 (fifth))."
+
+## Amendment 2026-12-30 (fourth): every program inherits its working directory in the bundle — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-30**: asked "Do you approve the six redirection amendments as written?", with the dead end's two choices put to them (a write dropped, or refused with an error), the owner answered "Approve as written", on the drafts in `docs/records/spec-drafts-2026-12-30-streams.md` (draft 5). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes item 6 of the amendment of 2026-12-20 and adds to Q12.
+
+1. **The working directory is inherited one way.** Item 6's sentence becomes: "inherited: every program gets its starter's current
+   directory, after any `chdir`, as the working-directory record of its bundle: the directory's connection and its path". The startup
+   message has no `.` entry. `PWD` is an ordinary environment variable that says the path, and carries nothing.
+
+2. **It is an open directory, not a name.** The working directory is a thing the starter holds open and hands on, like a descriptor. It
+   need not be reachable by name in the new program's namespace, and it gives the program that directory's subtree with the rights of
+   the connection and nothing above it (`..` does not climb out of a directory handle, OS-ARCHITECTURE section 10).
+
+3. **Its rights, and who pays.** A program the shell starts itself gets a fresh connection with the rights of S4-SPEC's amendment of
+   2026-12-30 (fifth), opened from the program's own account, so what it makes there is charged to it. A program started by another
+   program gets a duplicate of the starter's own connection: no more rights than the starter has, and charged where the starter's is.
+   A program started with no bundle has no working directory, and a relative path fails with `ENOENT`.
+
+4. **Q12.** "standard input, output and error" in Q12 are descriptors 0, 1 and 2 as the starter gave them. An open file or directory a
+   program inherits may lie outside what its namespace can name: the starter, who could reach it, opened it and gave that one open thing
+   (item 7 of the amendment of 2026-12-20). The namespace bounds what a program can open by name; it does not bound what it is handed.
