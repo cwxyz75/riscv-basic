@@ -90,6 +90,8 @@ pub(crate) fn check(h: u64, write: bool) -> Result<u32, c_int> {
         // pass over, or a group that says to ask)
         let seen = sys::object_signals(h).a1 as u32 & ttygen::ALL;
         let wake = ttygen::wake(word(p, ttypage::GEN), seen);
+        // (a group another process gave this one is heard before the two are compared: a stale group must not pass for the foreground)
+        crate::reactor::check();
         if word(p, ttypage::FG) == crate::pids::pgrp() || (write && word(p, ttypage::TOSTOP) == 0) {
             return Ok(wake);
         }
