@@ -6758,6 +6758,158 @@ fn a_wait_is_never_refused_for_memory() -> Outcome {
     Ok(())
 }
 
+/// WN6's caller: the channel end it calls on, what its call and its resume answered, and how many handles the resume took.
+static WN6_CH: AtomicU64 = AtomicU64::new(0);
+static WN6_STATUS: AtomicU64 = AtomicU64::new(u64::MAX);
+static WN6_ID: AtomicU64 = AtomicU64::new(0);
+static WN6_RESUMED: AtomicU64 = AtomicU64::new(u64::MAX);
+static WN6_HANDLES: AtomicU64 = AtomicU64::new(0);
+
+/// Answers the caller's first call with no handle: a new channel's first call takes the full path, which makes its end's room for calls, so that
+/// the next one can be hot.
+fn wn6_warm_up(server: u64) -> Outcome {
+    wait_signal(server, sig::READABLE, 5000, "the first request arrives")?;
+    let mut buf = [0u8; 8];
+    let request = sys::channel_read(server, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+    ensure_eq!(st(request), Some(S::Ok), "the first request");
+    let replied = sys::channel_reply(
+        server,
+        request.a3 as u64,
+        b"yes!".as_ptr(),
+        4,
+        core::ptr::null(),
+        0,
+    );
+    ensure_eq!(st(replied), Some(S::Ok), "the first reply");
+    Ok(())
+}
+
+/// WN6's server: reads the request, waits until the caller is asleep, answers with two events. The request's reply id.
+fn wn6_serve(server: u64) -> Result<u64, Detail> {
+    wait_signal(server, sig::READABLE, 5000, "the request arrives")?;
+    let mut buf = [0u8; 8];
+    let request = sys::channel_read(server, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+    ensure_eq!(st(request), Some(S::Ok), "the request");
+    let id = request.a3 as u64;
+    nap_ticks(8);
+    let events = [event()?, event()?];
+    let replied = sys::channel_reply(server, id, b"yes!".as_ptr(), 4, events.as_ptr(), 2);
+    ensure_eq!(st(replied), Some(S::Ok), "the reply");
+    Ok(id)
+}
+
+/// One WN6 call and what it must come to. `cold`: the hot path, sent to the full path's reply half by a reply buffer that cannot be written.
+fn wn6_round(cold: bool) -> Outcome {
+    let (client, server) = channel()?;
+    WN6_CH.store(client, Ordering::SeqCst);
+    WN6_STATUS.store(u64::MAX, Ordering::SeqCst);
+    WN6_RESUMED.store(u64::MAX, Ordering::SeqCst);
+    WN6_ID.store(0, Ordering::SeqCst);
+    let refusing = sweep_stat(203, 0) != 0;
+    let t = new_thread(wn6_caller, usize::from(cold))?;
+    if cold {
+        wn6_warm_up(server)?;
+    }
+    let id = wn6_serve(server)?;
+    let ended = wait_signal(
+        t,
+        sig::TERMINATED,
+        3000,
+        "the call returns with the heap refusing",
+    );
+    // (a caller that did not return is let go: it waits for memory)
+    sweep_stat(201, 0);
+    ended?;
+    let status = WN6_STATUS.load(Ordering::SeqCst) as i64;
+    if refusing || cold {
+        let want = if refusing {
+            S::NoMemory
+        } else {
+            S::InvalidArgs
+        };
+        ensure_eq!(status, i64::from(want.code()), "the call");
+        ensure_eq!(WN6_ID.load(Ordering::SeqCst), id, "the call is kept");
+        ensure_eq!(WN6_RESUMED.load(Ordering::SeqCst), 0, "the resume");
+    } else {
+        ensure_eq!(status, 0, "the call");
+    }
+    ensure_eq!(WN6_HANDLES.load(Ordering::SeqCst), 2, "both handles");
+    let mut buf = [0u8; 8];
+    let second = sys::channel_read(server, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+    ensure_eq!(
+        st(second),
+        Some(S::ShouldWait),
+        "the server saw one request"
+    );
+    sys::handle_close(t);
+    sys::handle_close(client);
+    sys::handle_close(server);
+    Ok(())
+}
+
+/// WN6 (acceptance): a call never waits for memory after its reply came: refused what it needs to take the reply, it returns NO_MEMORY with the
+/// call's id at once, and the resume takes the reply whole. The server sees one request. Twice: on the full path with every allocation of the
+/// caller refused from its wake on, and on the hot path's cold end, on the thread's own section with none to be had for the take. (Without
+/// `fault-alloc`, the same two calls unarmed.)
+fn a_call_never_waits_for_memory_after_its_reply_came() -> Outcome {
+    wn6_round(false)?;
+    wn6_round(true)?;
+    if sweep_stat(203, 0) != 0 {
+        println!("suite: a call was woken with the heap refusing");
+    }
+    Ok(())
+}
+
+/// One `channel_call`, refused from its wake on (a `fault-alloc` kernel; `cold`: see `wn6_round`); a call that is kept is resumed with memory.
+extern "C" fn wn6_caller(cold: usize) -> ! {
+    let client = WN6_CH.load(Ordering::SeqCst);
+    let req = 6u32.to_le_bytes();
+    let mut reply = [0u8; 8];
+    let mut got = [0u64; 2];
+    let mut args = CallArgs {
+        req_bytes: req.as_ptr() as u64,
+        req_handles: 0,
+        req_nbytes: 4,
+        req_nhandles: 0,
+        rep_bytes: reply.as_mut_ptr() as u64,
+        rep_handles: got.as_mut_ptr() as u64,
+        rep_max_bytes: 8,
+        rep_max_handles: 2,
+        deadline: sys::clock_get() + 5000,
+    };
+    if cold != 0 {
+        sys::channel_call(client, &args);
+        args.deadline = sys::clock_get() + 5000;
+        args.rep_bytes = 16;
+    }
+    if sweep_stat(203, 0) != 0 {
+        if cold != 0 {
+            sweep_stat(447, 1);
+        } else {
+            sweep_stat(444, 1);
+            sweep_stat(449, 0);
+        }
+    }
+    let r = sys::channel_call(client, &args);
+    sweep_stat(201, 0);
+    WN6_STATUS.store(r.status as i64 as u64, Ordering::SeqCst);
+    let mut taken = r.a2;
+    if r.status != S::Ok.code() && r.a3 != 0 {
+        WN6_ID.store(r.a3 as u64, Ordering::SeqCst);
+        args.rep_bytes = reply.as_mut_ptr() as u64;
+        let again = sys::channel_call_resume(client, r.a3 as u64, &args);
+        WN6_RESUMED.store(again.status as i64 as u64, Ordering::SeqCst);
+        taken = again.a2;
+    }
+    WN6_HANDLES.store(taken as u64, Ordering::SeqCst);
+    for h in got {
+        if h != 0 {
+            sys::handle_close(h);
+        }
+    }
+    sys::thread_exit(0)
+}
+
 /// A thread whose allocations are counted from the wake: armed never to fail, paused until the waker lets the count go.
 extern "C" fn wn3_counted_waiter(case: usize) -> ! {
     core::hint::black_box([0u8; 1024]);
@@ -81269,6 +81421,10 @@ pub fn app_main() -> i32 {
         (
             "a_wait_is_never_refused_for_memory",
             a_wait_is_never_refused_for_memory,
+        ),
+        (
+            "a_call_never_waits_for_memory_after_its_reply_came",
+            a_call_never_waits_for_memory_after_its_reply_came,
         ),
         (
             "a_woken_wait_makes_no_allocation",

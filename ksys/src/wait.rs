@@ -1506,7 +1506,7 @@ pub fn channel_call_end<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     c: &Call,
 ) {
-    ipc::call_end(&mut objs.view(), c.end, c.id, mem.ledger());
+    ipc::call_end_owed(objs, c.end, c.id, mem.ledger());
     objs.release_noted();
 }
 
@@ -1777,6 +1777,11 @@ fn call_interrupted<M: PhysMem>(
 /// the reply stays staged in the call's record and the call is parked (CALL3), its id in `a3`, for `channel_call_resume` to take with buffers that work. Any other
 /// answer passes.
 pub fn channel_call_keep_failed(objs: &mut kcore::ipc::Kobjs, c: &Call, r: Reply) -> Reply {
+    // (WN6: a take refused for the section's room is no failure yet: the kernel makes the room once and takes again, or keeps the call then,
+    // `channel_call_unroomed`)
+    if objs.answer().take_refused() {
+        return r;
+    }
     if let Err((
         Status::InvalidArgs | Status::Quota | Status::NoMemory | Status::BufferTooSmall,
         ..,
@@ -1798,6 +1803,18 @@ pub fn channel_call_park(objs: &mut kcore::ipc::Kobjs, c: &Call) -> bool {
         return true;
     }
     false
+}
+
+/// The room for a reply that was found could not be made (WN6: [`kcore::observe::Answer::take_refused`], and one refit refused). A killed caller's call
+/// ends, as any call of a thread on its way out. Else the call is **kept** with its reply (CALL3): NO_MEMORY, and its id is answered in `a3` for
+/// `channel_call_resume`. `None`: the reply cannot be kept because another read of the end holds it (or it has gone meanwhile): the caller waits for
+/// that again, as for a take that found nothing.
+pub fn channel_call_unroomed(
+    objs: &mut kcore::ipc::Kobjs,
+    c: &Call,
+    killed: bool,
+) -> Option<Reply> {
+    (killed || channel_call_park(objs, c)).then(|| fail(Status::NoMemory))
 }
 
 /// `channel_call_reply_deferred`'s read of the reply (take, copy, commit, OD161: a copy that fails leaves the reply queued, and the call reports the copy's

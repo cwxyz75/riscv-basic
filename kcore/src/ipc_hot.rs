@@ -402,16 +402,41 @@ fn read_take(
     if reply.is_none() {
         return queue_take(v, me, max, room);
     }
+    reply_hold(v, me, reply, max, room)
+}
+
+/// A reply's take under the caller's end's lock (a frame of its own: KT13). The reply is found and, in the same take, held only if the answer has room
+/// for the notes its handles can make (WN6): NO_MEMORY with [`Answer::take_refused`] set otherwise, and nothing changed.
+#[inline(never)]
+fn reply_hold(
+    v: &mut View<'_, KObj>,
+    me: ObjId,
+    reply: Option<u64>,
+    max: (usize, usize),
+    room: usize,
+) -> Result<HeldRead, HotError> {
     // (a call's reply is staged in its record, not in the queue: holding it changes no signal word)
     let shared = v.shared();
-    v.with_obj(me, |o| {
-        let KObj::Channel(c) = o else {
-            return Err(Status::WrongType.into());
-        };
-        let src = read_pick(c, reply, max, (room, &|| shared.lent_wanted(me)))?;
-        hold(c, me, src)
-    })
-    .ok_or(Status::BadHandle)?
+    let answer_room = v.answer().reply_room();
+    let mut refused = false;
+    let out = v
+        .with_obj(me, |o| {
+            let KObj::Channel(c) = o else {
+                return Err(Status::WrongType.into());
+            };
+            let src = read_pick(c, reply, max, (room, &|| shared.lent_wanted(me)))?;
+            let handles = c.msg_at(src).map_or(0, |m| m.handles.len());
+            if !answer_room.takes(handles) {
+                refused = true;
+                return Err(Status::NoMemory.into());
+            }
+            hold(c, me, src)
+        })
+        .ok_or(Status::BadHandle)?;
+    if refused {
+        v.answer().note_refused();
+    }
+    out
 }
 
 /// The take of the oldest takeable queued message, in one take of the end's and its peer's locks (the peer by the hint, checked under the lock): the message
