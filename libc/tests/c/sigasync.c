@@ -371,20 +371,26 @@ static void *armed_spinner(void *arg) {
 
 // WN8: `pthread_kill` of a thread that only computes runs its handler with every allocation the kernel makes for one of the delivery's threads
 // refused (a `fault-alloc` kernel; on any other the same three deliveries run with memory): the signal thread, the watchdog, then the target
-// itself, whose handler must also return: 200 deliveries each, the first of them a thread's first (what it needs was made with it).
+// itself, whose handler must also return, then the sender (T417): 200 deliveries each, the first of them a thread's first (what it needs was made
+// with it).
 static void refused(void) {
-    static const char *const who[] = {"the signal thread", "the watchdog", "the target"};
+    static const char *const who[] = {"the signal thread", "the watchdog", "the target", "the sender"};
     int faults = __os_test_debug_stat(203, 0) != 0;
     catch(SIGUSR1, 0);
     if (faults)
         __os_test_debug_stat(444, 1);
-    for (int actor = 0; actor < 3; actor++) {
+    for (int actor = 0; actor < 4; actor++) {
         atomic_store(&stop_spinning, 0);
         int before = atomic_load(&usr1s);
         pthread_t t = start(armed_spinner, (void *)(long)(faults && actor == 2));
         nap(20);
         if (faults && actor < 2)
             CHECK(__os_test_refuse_library_thread(actor) == 0);
+        /* (the sender is this thread: its own calls find nothing until it disarms) */
+        if (faults && actor == 3) {
+            __os_test_debug_stat(447, 1);
+            __os_test_debug_stat(208, 1);
+        }
         /* 200 deliveries to the one thread, each handler run and returned from before the next (a signal not yet taken would merge) */
         int ran = 0;
         for (int round = 0; round < 200 && ran == round; round++) {
@@ -396,6 +402,8 @@ static void refused(void) {
         // (back in its loop: the last handler has returned)
         nap(20);
         __os_test_debug_stat(201, 0);
+        if (faults && actor == 3)
+            __os_test_debug_stat(447, 0);
         atomic_store(&stop_spinning, 1);
         printf("refused %s: ran %d\n", who[actor], ran);
         CHECK(ran == 200);

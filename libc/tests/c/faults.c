@@ -12,6 +12,7 @@
 #include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -571,6 +572,79 @@ static int crash(int locked) {
     for (;;) pause();
 }
 
+/* ---- a caught fault with the signal thread refused (T417) ---- */
+
+extern uint64_t __os_test_debug_stat(uint64_t which, uint64_t arg);
+extern int __os_test_refuse_library_thread(int watchdog);
+extern void __os_test_refuse_fork_child(int on);
+
+static atomic_int usr1_ran, spin_stop;
+
+static void count_usr1(int sig) { (void)sig; atomic_fetch_add(&usr1_ran, 1); }
+static atomic_int chld_ran;
+static void count_chld(int sig) { (void)sig; atomic_fetch_add(&chld_ran, 1); }
+
+static void *spin_until_told(void *arg) {
+    while (!atomic_load(&spin_stop))
+        ;
+    return arg;
+}
+
+// A `fault-alloc` kernel only. An ordinary delivery with the signal thread refused leaves fault handling in place (no message waits, so
+// nothing is lost). A fault whose message it cannot read (its handles need memory) reaches no handler and ends the process by its signal, as
+// Linux does when it cannot set up a handler's frame: an illegal instruction here, so that the signal thread's own death would not pass.
+static int refused_fault(void) {
+    // a `fork` whose child cannot start the signal thread its handlers need fails in the parent, and leaves no child
+    CHECK(signal(SIGUSR1, count_usr1) != SIG_ERR);
+    CHECK(signal(SIGCHLD, count_chld) != SIG_ERR);
+    fflush(stdout);
+    __os_test_debug_stat(444, 1);
+    __os_test_refuse_fork_child(1);
+    pid_t q = fork();
+    if (q == 0) _exit(0);
+    int e = q < 0 ? errno : 0;
+    __os_test_refuse_fork_child(0);
+    __os_test_debug_stat(201, 0);
+    if (q > 0) waitpid(q, 0, 0);
+    int left = !(waitpid(-1, 0, WNOHANG) == -1 && errno == ECHILD);
+    usleep(50000);
+    printf("refused fork: failed %d, ENOMEM %d, children left %d, SIGCHLD %d\n", q < 0, e == ENOMEM, left, atomic_load(&chld_ran));
+    CHECK(signal(SIGCHLD, SIG_DFL) != SIG_ERR);
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        CHECK(on(SIGSEGV, map_it, 0) == 0);
+        CHECK(on(SIGILL, skip, 0) == 0);
+        CHECK(signal(SIGUSR1, count_usr1) != SIG_ERR);
+        handled_fault();
+        pthread_t t;
+        CHECK(pthread_create(&t, 0, spin_until_told, 0) == 0);
+        __os_test_debug_stat(444, 1);
+        CHECK(__os_test_refuse_library_thread(0) == 0);
+        CHECK(pthread_kill(t, SIGUSR1) == 0);
+        for (int i = 0; i < 5000 && !atomic_load(&usr1_ran); i++)
+            usleep(1000);
+        CHECK(atomic_load(&usr1_ran) == 1);
+        CHECK(__os_test_refuse_library_thread(2) == 0);
+        handled_fault();
+        CHECK(__os_test_refuse_library_thread(0) == 0);
+        __asm__ volatile("unimp");
+        _exit(93);
+    }
+    CHECK(p > 0);
+    // (bounded: a signal thread that goes round on the message would keep the child for ever)
+    int st = 0, done = 0;
+    for (int i = 0; i < 10000 && !done; i++) {
+        done = waitpid(p, &st, WNOHANG) == p;
+        if (!done) usleep(1000);
+    }
+    if (!done) kill(p, SIGKILL);
+    __os_test_debug_stat(201, 0);
+    printf("refused fault: ended %d, by signal %d, exit %d\n", done, done && WIFSIGNALED(st) ? WTERMSIG(st) : 0,
+           done && WIFEXITED(st) ? WEXITSTATUS(st) : 0);
+    return 0;
+}
+
 /* ---- a full disk (STR10): the suite has filled it ---- */
 
 static int disk_store(const char *dir, int catches) {
@@ -607,6 +681,7 @@ int faults_test(const char *which, const char *arg) {
     if (!strcmp(which, "forkinside")) return fork_inside();
     if (!strcmp(which, "second")) return second();
     if (!strcmp(which, "nothing")) return nothing();
+    if (!strcmp(which, "refused")) return refused_fault();
     if (!strcmp(which, "crash")) return crash(0);
     if (!strcmp(which, "crashlocked")) return crash(1);
     if (!strcmp(which, "diskcaught")) return disk_store(arg, 1);

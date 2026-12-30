@@ -95,8 +95,6 @@ pub struct SignalState {
     pub calling: AtomicU32,
     /// A thread of the C library's own (the signal thread, its watchdog).
     pub library: AtomicU32,
-    /// A stop of this thread has been asked for and not resolved (`sigpoke::PENDING`).
-    pub stop: AtomicU32,
     /// The thread has ended its part: a signal for it is dropped.
     pub gone: AtomicU32,
     /// A handle to the thread (MANAGE, WAIT) by which it is interrupted and stopped; 0 for none.
@@ -151,7 +149,6 @@ impl SignalState {
             calling: AtomicU32::new(0),
             library: AtomicU32::new(0),
             realwait: AtomicU32::new(0),
-            stop: AtomicU32::new(0),
             gone: AtomicU32::new(0),
             handle: AtomicU64::new(0),
             awaiting: AtomicU64::new(0),
