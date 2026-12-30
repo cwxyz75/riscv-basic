@@ -90,6 +90,25 @@ impl CallCx {
         self.room = kcore::object::RoomWait::default();
     }
 
+    /// The call leaves its thread's own section for one with the rooms a reply's take needs (WN6: up to `MAX_MSG_HANDLES` notes, where the own
+    /// section has four): the new one is in hand and fitted before the own section is ended as [`call_end`] ends a call. `Err`: there is none to
+    /// be had, and the call is still on its own section. No wait and no second try.
+    #[inline(never)]
+    pub(super) fn go_to_full(&mut self) -> Result<(), kcore::fmap::NoMem> {
+        let reg = registry().ok_or(kcore::fmap::NoMem)?;
+        let mut sec = take_section().ok_or(kcore::fmap::NoMem)?;
+        if sec.fit_call(reg.shared()).is_err() {
+            give_section(sec);
+            return Err(kcore::fmap::NoMem);
+        }
+        if let Some(own) = self.sec.take() {
+            end_section(own);
+        }
+        self.sec = Some(begin_section(sec));
+        self.room = kcore::object::RoomWait::default();
+        Ok(())
+    }
+
     /// The context for the end of something that has happened (a fault to deliver, a call to finish, WN5) when [`CallCx::new`] was refused: the
     /// thread's own section ([`CallCx::own`]) at once, [`CallCx::new_patient`]'s wait only for a thread with none to give. The caller calls
     /// `new` itself first: it is deep (KT13).
@@ -97,7 +116,7 @@ impl CallCx {
         CallCx::own().map_or_else(CallCx::new_patient, Ok)
     }
 
-    /// `new` for the end of a call that has been answered (a hot call the full path finishes, a queued request's reply half): what it owes cannot be dropped for want
+    /// `new` for the end of a call that has been answered (a hot call the full path finishes): what it owes cannot be dropped for want
     /// of memory (a note dropped is a reference leaked, a registration left), so a refusal for memory is tried again until it succeeds: first after a preemption
     /// point (256 times; other threads free memory meanwhile: a pass of the collector, a teardown), then after a sleep of a millisecond. A call whose process is being
     /// killed stops waiting (a teardown waits for its threads, so a thread that waited on would hold up the memory that would free it): the caller then gives up its

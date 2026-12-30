@@ -3434,6 +3434,13 @@ pub fn call_end(v: &mut View<'_, KObj>, end: ObjId, id: u64, jobs: &mut dyn Jobs
     }
 }
 
+/// [`call_end`] for a caller on the registry's own view (WN6): a freed reply's references go straight on the call's dying list, so no note is made and
+/// the end needs no room, whatever the section has (a call ended after its refit was refused, the fifth kept call ending the oldest).
+pub fn call_end_owed(reg: &mut Kobjs, end: ObjId, id: u64, jobs: &mut dyn JobsAt) {
+    let owed = call_end_take(&mut reg.view(), end, id, jobs, false);
+    release_each(reg, owed);
+}
+
 /// The references of `owed` (a freed reply's handles) given up: each destruction begins if the reference was the last, and what it frees waits on
 /// the call's dying list for its payer, so no note room is needed and nothing is paid here (a frame of its own: KT13).
 fn release_each(reg: &mut Kobjs, owed: Vec<Entry>) {

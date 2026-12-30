@@ -2289,21 +2289,22 @@ fn call_wait_reply(
 #[cold]
 #[inline(never)]
 fn call_cold(call: &ksys::Call) -> Reply {
-    let r = match super::call::CallCx::new_patient() {
-        Ok(mut cx) => {
-            let r = super::waits::call_reply(&mut cx, call);
-            // (the call is over, whichever way: its record leaves the caller's end, CALL2; or it is kept, parked, for a resume, CALL3)
-            super::waits::call_finish(&mut cx, call);
-            super::call::call_end(cx);
-            r
-        }
-        // (the caller's process is being killed while the heap has no room for the call's section: the call ends with the status; its record leaves the caller's
-        // end here, over the hart's own answer, as the hot path's end does (CALL2 review), and the slots its request held go with the table's teardown)
-        Err(e) => {
-            end_without_cx(call);
-            notify();
-            fail(e)
-        }
+    // (WN6: the wait runs on the thread's own section, which nothing can refuse; `waits::call_reply` leaves it for a full one only to take a reply,
+    // and keeps the call if there is none to be had)
+    let r = if let Some(mut cx) = super::call::CallCx::own() {
+        let r = super::waits::call_reply(&mut cx, call);
+        // (the call is over, whichever way: its record leaves the caller's end, CALL2; or it is kept, parked, for a resume, CALL3)
+        super::waits::call_finish(&mut cx, call);
+        super::call::call_end(cx);
+        r
+    } else {
+        // (not reached: a user thread is made with its section, and a hot call holds none. No memory is waited for: the call ends, its record
+        // leaving the caller's end over the hart's own answer, as the hot path's end does, and the slots its request held go with the table's
+        // teardown)
+        debug_assert!(false, "a user thread in a call has its own section");
+        end_without_cx(call);
+        notify();
+        fail(Status::BadState)
     };
     call_end(thread::current());
     r
@@ -2323,8 +2324,7 @@ fn end_without_cx(call: &ksys::Call) {
     {
         let _pin = klock::kdomain::pin();
         let mut v = View::new(shared, timers, &mut ans);
-        // (IPK5: this is reached only for a caller that is being killed or torn down (`CallCx::new_patient` retries for any other), which takes back a request the
-        // server has not read, as with a context: with no table to put the handles back in (it goes with the process) they are released, and the slots held for
+        // (IPK5: as for a killed caller, which takes back a request the server has not read, as with a context: with no table to put the handles back in (it goes with the process) they are released, and the slots held for
         // them are the table's teardown's)
         ipc::call_interrupt(
             &mut v,

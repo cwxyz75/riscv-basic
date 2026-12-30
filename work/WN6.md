@@ -67,23 +67,13 @@ Do not hold reply rooms across the sleep. Do not retry the refit. Do not end a c
 
 The spec text for the owner's approval is `docs/records/spec-draft-2026-12-29-wait-guarantee.md`.
 
-## Blocker (2026-12-30): the stop condition is met; no code is written
+## Decision on the blocker (manager, 2026-12-30)
 
-Found by reading `epic/signals` at d22796e9.
+The ticket's step 2 and step 5 did not cover two things found in the code, and these replace them (inside OD474's words):
 
-1. **`call_finish`'s kept arm makes references.** A fifth kept call ends the oldest (`waits.rs`, `call_finish`: `thread::park_call`, then
-   `ipc::call_end`). `ipc::call_end` puts each handle of the oldest call's unread reply (up to `MAX_MSG_HANDLES`) on `Answer::release`
-   (`ipc.rs`, `call_end`), then `release_noted` gives them up. After a refused refit the section has no room for them (`Section::idle`
-   freed it), so the references would be lost. `channel_call_park` itself makes none.
-   *Proposed:* end the evicted call with a `call_end` over `Kobjs` that uses `release_each` (`ipc.rs`, as `abandon_through` does):
-   `release_later` for each entry, on the call's dying list, with no note room.
-2. **`channel_call_park` keeps only a call whose reply is staged** (`call_keep`: state `Replied`, not held). Step 2 assumes the wake is the
-   reply's. It may also be an interrupt, the deadline, the peer closing, or another read holding the reply. Step 5 is the same, and more so:
-   `call_cold` takes its context before the wait (`CallCold` is reached on an interrupt, a mark or the deadline, with no reply), so a
-   refusal there has nothing `channel_call_park` can keep.
-   *Proposed:* refit only when there is a reply to take. Ends with no reply (PEER_CLOSED, NOT_DELIVERED, INTERRUPTED with the id,
-   TIMED_OUT) make no note and need no refit, except the end of a timed-out call that a reply reaches late (`call_end` frees it:
-   the route of 1). `call_cold` waits on the thread's own section (`CallCx::own`), which nothing refuses, and takes a section with rooms
-   only for the take; refused, it keeps the call as in step 2.
-3. Smaller: `awake` has a third caller the ticket does not name, the kernel end's wait (`kobjects.rs`, a kernel thread on
-   `CallCx::kernel`). It takes no reply; it can ignore the result.
+- A fifth kept call still ends the oldest, through `ipc::call_end_owed`: its unread reply's references go on the call's dying list, which needs no
+  room for a note.
+- The refit is made only when there is a reply to take: the take itself refuses a reply its section has no room for. An end with no reply needs none.
+- `call_cold` waits on the thread's own section and leaves it only to take a reply.
+- The kernel end's wait (`kobjects.rs`) takes no reply and no longer waits for memory.
+- libc resumes a NO_MEMORY with a kept id once.

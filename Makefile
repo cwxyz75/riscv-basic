@@ -1121,9 +1121,9 @@ os-ktest-window-neg: os-user
 	OS_SHARD=k OS_SMP=2 python3 scripts/os_boot_test.py --expect-panic "read with interrupts on" $(OS_WINDOW_ELF)
 
 # WN4, WN2, WN3: the suite's heap-refusal tests (`port_wait_many`'s delivery; a thread's first wait; a call kept at its park; the waits) alone, on a `fault-alloc`
-# kernel at two and four harts, and WN3's negative control (`fault-wait-on-hart-section`: a wait on the hart's section must fail) and WN5's (`fault-nothing-entry-refuses`: a call that makes nothing refused at entry must fail) (the suite built for those tests; the last line puts the ordinary user programs back).
+# kernel at two and four harts, and the negative controls: WN3's (`fault-wait-on-hart-section`: a wait on the hart's section must fail), WN5's (`fault-nothing-entry-refuses`: a call that makes nothing refused at entry must fail) and WN6's (`fault-wake-waits-for-room`: a woken `channel_call` that waits for memory must fail) (the suite built for those tests; the last line puts the ordinary user programs back).
 HEAP_REFUSAL_ELF := target/os-fault-alloc/$(KERNEL_TARGET)/debug/kernel
-HEAP_REFUSAL_TESTS := fetch_the_program_image,port_wait_takes_packets_with_the_heap_refusing,a_threads_first_wait_admits_nothing,a_kept_call_is_kept_with_the_heap_refusing,a_wait_is_never_refused_for_memory,a_woken_wait_makes_no_allocation,a_hart_keeps_its_spare_while_a_thread_sleeps,calls_that_make_nothing_are_never_refused,a_stopped_thread_can_be_resumed_with_the_heap_refusing,a_binding_ends_with_a_handle_sent_by_reply_wait,a_binding_ends_with_a_handle_sent_by_channel_call
+HEAP_REFUSAL_TESTS := fetch_the_program_image,port_wait_takes_packets_with_the_heap_refusing,a_threads_first_wait_admits_nothing,a_kept_call_is_kept_with_the_heap_refusing,a_wait_is_never_refused_for_memory,a_call_never_waits_for_memory_after_its_reply_came,a_woken_wait_makes_no_allocation,a_hart_keeps_its_spare_while_a_thread_sleeps,calls_that_make_nothing_are_never_refused,a_stopped_thread_can_be_resumed_with_the_heap_refusing,a_binding_ends_with_a_handle_sent_by_reply_wait,a_binding_ends_with_a_handle_sent_by_channel_call
 os-ktest-heap-refusal: os-user
 	OS_SUITE_ONLY=$(HEAP_REFUSAL_TESTS) scripts/user_cargo.sh build
 	touch target/user/riscv64gc-unknown-riscv-os/debug/suite
@@ -1131,6 +1131,8 @@ os-ktest-heap-refusal: os-user
 	for n in 2 4; do OS_REQUIRE_LINE="port polls ran with the heap refusing" OS_SMP=$$n python3 scripts/os_boot_test.py --one $(HEAP_REFUSAL_ELF) $(HEAP_REFUSAL_TESTS) || exit 1; done
 	cd kernel && cargo build --features fault-alloc,fault-wait-on-hart-section --target-dir ../target/os-fault-alloc
 	OS_SMP=2 python3 scripts/os_boot_test.py --one-fails $(HEAP_REFUSAL_ELF) a_wait_is_never_refused_for_memory
+	cd kernel && cargo build --features fault-alloc,fault-wake-waits-for-room --target-dir ../target/os-fault-alloc
+	OS_SMP=2 python3 scripts/os_boot_test.py --one-fails $(HEAP_REFUSAL_ELF) a_call_never_waits_for_memory_after_its_reply_came
 	cd kernel && cargo build --features fault-alloc,fault-nothing-entry-refuses --target-dir ../target/os-fault-alloc
 	OS_SMP=2 python3 scripts/os_boot_test.py --one-fails $(HEAP_REFUSAL_ELF) calls_that_make_nothing_are_never_refused
 	scripts/user_cargo.sh build

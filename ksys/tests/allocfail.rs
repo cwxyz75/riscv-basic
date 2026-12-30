@@ -3016,3 +3016,191 @@ fn nuchild(name: &str, n: usize, persist: bool) {
     );
     failalloc::report_count();
 }
+
+/// What one run of `channel_call` with an armed heap came to.
+#[derive(Debug, PartialEq)]
+enum Called {
+    Replied,
+    /// Refused before the request was sent.
+    NotSent,
+    /// Kept: resumed with the heap back.
+    Kept,
+}
+
+/// Process 1's call over `us`, through `f` with what a reply half takes.
+fn call_take(w: &mut UW, call: &ksys::Call) -> ksys::Reply {
+    let mut own = ksys::Spaces::one(&w.us.shared.procs, 1);
+    let ksys::UserState { shared, sec, .. } = &mut w.us;
+    let ksys::Shared { reg, procs, .. } = &**shared;
+    let mut objs = kcore::ipc::Kobjs::new(reg, sec);
+    let p = procs.get(&1).expect("process 1");
+    let mut handles = ksys::Handles::new(&p.handles);
+    ksys::channel_call_reply(
+        &mut objs,
+        &mut handles,
+        (
+            &mut own.of(1),
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        ),
+        call,
+        (|| false, || false, || false),
+    )
+}
+
+/// The kernel's `call_reply` (`waits.rs`) from the wake on: a take refused for the section's room is followed by **one** refit, then the call is kept.
+fn call_woken(w: &mut UW, call: &ksys::Call) -> ksys::Reply {
+    loop {
+        let r = call_take(w, call);
+        if !w.us.sec.answer().take_refused() {
+            return r;
+        }
+        w.us.sec.answer().clear_refused();
+        if w.us.sec.fit_call(w.us.shared.reg.shared()).is_ok() {
+            continue;
+        }
+        let objs = &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec);
+        return ksys::channel_call_unroomed(objs, call, false)
+            .expect("nothing else reads the reply");
+    }
+}
+
+/// One `channel_call` whose caller's every allocation from the `n`-th on (`persist`; else the `n`-th alone) fails, from the send to the reply taken,
+/// with the server reading and answering (two handles) with memory. Whether the failure was reached, and what the call came to.
+fn call_with_the_nth_failing(n: usize, persist: bool) -> (bool, Called) {
+    let mut w = uworld(false);
+    let p = w.us.shared.procs.get(&1).unwrap();
+    let (client, server) = kcore::ipc::channel_create_in(
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        p.handles.held_mut(),
+        &mut PW::quota(&mut w.jobs),
+    )
+    .unwrap();
+    let events: Vec<abi::Handle> = (0..2)
+        .map(|_| {
+            kcore::ipc::event_create_in(
+                &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+                p.handles.held_mut(),
+                &mut PW::quota(&mut w.jobs),
+            )
+            .unwrap()
+        })
+        .collect();
+    // (the record: eight bytes of request, the reply's bytes and handles beside it)
+    w.record(&[
+        REC + 0x100,
+        0,
+        8,
+        REC + 0x200,
+        REC + 0x300,
+        64 | (4 << 32),
+        1_000,
+    ]);
+    let a = [client.0, REC, 0, 0, 0, 0];
+    let read = |w: &mut UW| {
+        let p = w.us.shared.procs.get(&1).unwrap();
+        kcore::ipc::channel_read_in(
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            p.handles.held_mut(),
+            server,
+            64,
+            4,
+            &mut w.jobs,
+        )
+    };
+
+    failalloc::set_persist(persist);
+    start(n);
+    arm();
+    let sent = {
+        let mut own = ksys::Spaces::one(&w.us.shared.procs, 1);
+        let ksys::UserState { shared, sec, .. } = &mut w.us;
+        let ksys::Shared { reg, procs, .. } = &**shared;
+        let mut objs = kcore::ipc::Kobjs::new(reg, sec);
+        let p = procs.get(&1).unwrap();
+        let mut handles = ksys::Handles::new(&p.handles);
+        ksys::channel_call_send(
+            &mut objs,
+            &mut handles,
+            (
+                &mut own.of(1),
+                &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            ),
+            (1, 1, None),
+            a,
+            || false,
+        )
+    };
+    let made = disarm();
+    let call = match sent {
+        Ok(call) => call,
+        Err(e) => {
+            failalloc::set_persist(false);
+            assert_eq!(e, abi::status::Status::NoMemory, "n={n}");
+            assert!(read(&mut w).is_err(), "n={n}: the server saw nothing");
+            return (made >= n, Called::NotSent);
+        }
+    };
+    read(&mut w).expect("the server reads the one request");
+    let p = w.us.shared.procs.get(&1).unwrap();
+    kcore::ipc::channel_reply_in(
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        p.handles.held_mut(),
+        server,
+        call.id,
+        b"yes!",
+        &events,
+        &mut w.jobs,
+        &mut |_, _| {},
+    )
+    .unwrap();
+    // (the caller slept: its section gave its room back)
+    w.us.sec.idle();
+    arm();
+    let r = call_woken(&mut w, &call);
+    let made = disarm();
+    failalloc::set_persist(false);
+    assert!(read(&mut w).is_err(), "n={n}: never a second request");
+    w.us.sec.fit_call(w.us.shared.reg.shared()).unwrap();
+    let out = match r {
+        Ok(r) => {
+            assert_eq!(r, (Some(4), Some(2)), "n={n}");
+            Called::Replied
+        }
+        Err((st, ..)) => {
+            assert_eq!(st, abi::status::Status::NoMemory, "n={n}");
+            assert!(call.kept.get(), "n={n}: a sent request is never lost");
+            assert_eq!(
+                call_take(&mut w, &call),
+                Ok((Some(4), Some(2))),
+                "n={n}: resumed"
+            );
+            Called::Kept
+        }
+    };
+    (made >= n, out)
+}
+
+/// WN6 (acceptance): at every N a `channel_call` answers OK, or NO_MEMORY before its send, or NO_MEMORY with the call kept, whose reply is then
+/// taken whole: never a lost request, never a second one.
+#[test]
+fn a_channel_call_short_of_memory_never_loses_or_repeats_its_request() {
+    for persist in [true, false] {
+        let mut seen = Vec::new();
+        for n in 1.. {
+            assert!(n < 500, "a call makes a bounded number of allocations");
+            let (reached, out) = call_with_the_nth_failing(n, persist);
+            if !reached {
+                assert_eq!(out, Called::Replied);
+                break;
+            }
+            seen.push(out);
+        }
+        assert!(
+            seen.contains(&Called::NotSent),
+            "persist {persist}: {seen:?}"
+        );
+        if persist {
+            assert!(seen.contains(&Called::Kept), "{seen:?}");
+        }
+    }
+}

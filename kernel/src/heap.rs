@@ -1031,6 +1031,25 @@ pub mod faultalloc {
         FULL_PATH.load(Relaxed)
     }
 
+    static AT_CALL_WAKE: AtomicU64 = AtomicU64::new(0); // the thread to arm when its `channel_call` next wakes, plus one
+
+    /// Arm persistently, when the calling thread's `channel_call` next wakes from its wait for the reply (WN6: its entry and its send may be
+    /// refused, what the test is about is what follows the reply).
+    pub fn arm_at_call_wake() {
+        AT_CALL_WAKE.store(crate::thread::current().saturating_add(1), Relaxed);
+    }
+
+    /// The calling thread's `channel_call` has woken.
+    pub fn at_call_wake() {
+        let me = crate::thread::current().saturating_add(1);
+        if AT_CALL_WAKE
+            .compare_exchange(me, 0, Relaxed, Relaxed)
+            .is_ok()
+        {
+            arm_persist(1);
+        }
+    }
+
     static AT_WAIT_HALF: AtomicU64 = AtomicU64::new(0); // the thread to arm at its next `channel_reply_wait` wait half, plus one
 
     /// Arm persistently, at the calling thread's next `channel_reply_wait` wait half (WN3: its write half may be refused, its wait may not).
@@ -1087,6 +1106,7 @@ pub mod faultalloc {
         ARMED.store(0, Relaxed);
         AT_PARK.store(0, Relaxed);
         AT_WAIT_HALF.store(0, Relaxed);
+        AT_CALL_WAKE.store(0, Relaxed);
         PAUSED.store(false, Relaxed);
         PERSIST.store(false, Relaxed);
         FULL_PATH.store(false, Relaxed);
