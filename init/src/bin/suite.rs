@@ -7028,26 +7028,30 @@ fn a_binding_ends_with_a_handle_sent_by_channel_call() -> Outcome {
     if selectable {
         sweep_stat(444, 1);
     }
-    let t = new_thread(wn5_caller, a as usize)?;
-    wait_signal(b, sig::READABLE, 1000, "the request arrives")?;
-    let mut request = [0u8; 8];
-    let mut got = [0u64; 1];
-    let r = ok(
-        sys::channel_read(b, request.as_mut_ptr(), 8, got.as_mut_ptr(), 1),
-        "read the request",
-    )?;
-    // (the request is read and not answered: the caller is inside its call)
-    let gone = wn5_binding_gone(p, other, "channel_call");
+    // (selector 444 is cleared whatever fails here)
+    let served = (|| -> Result<_, Detail> {
+        let t = new_thread(wn5_caller, a as usize)?;
+        wait_signal(b, sig::READABLE, 1000, "the request arrives")?;
+        let mut request = [0u8; 8];
+        let mut got = [0u64; 1];
+        let r = ok(
+            sys::channel_read(b, request.as_mut_ptr(), 8, got.as_mut_ptr(), 1),
+            "read the request",
+        )?;
+        // (the request is read and not answered: the caller is inside its call)
+        Ok((t, got[0], r.a3, wn5_binding_gone(p, other, "channel_call")))
+    })();
     if selectable {
         sweep_stat(444, 0);
     }
+    let (t, got, id, gone) = served?;
     ok(
-        sys::channel_reply(b, r.a3 as u64, b"r".as_ptr(), 1, core::ptr::null(), 0),
+        sys::channel_reply(b, id as u64, b"r".as_ptr(), 1, core::ptr::null(), 0),
         "reply",
     )?;
     wait_signal(t, sig::TERMINATED, 3000, "the caller ends")?;
     gone?;
-    for h in [p, other, got[0], t, a, b] {
+    for h in [p, other, got, t, a, b] {
         sys::handle_close(h);
     }
     Ok(())

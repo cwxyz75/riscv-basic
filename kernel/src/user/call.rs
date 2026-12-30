@@ -211,6 +211,8 @@ impl CallCx {
         let sec = self.sec.as_mut().expect("the call's section");
         settle(reg, sec);
         pay(sec, false);
+        // (what the payment's destructions left to be reaped, as at a section's end: no call leaves it through a sleep)
+        notify();
     }
 
     /// The registry with the call's section: what the calls over objects take.
