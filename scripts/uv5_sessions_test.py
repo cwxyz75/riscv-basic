@@ -56,13 +56,17 @@ def check_quota_session(s):
     if text.count(b"survived") != 1:
         fail(s, "the shell did not survive the hog")
     ipc = re.findall(rb'"ipchog: queued (\d+) KiB in messages","ipchog: queued (\d+) KiB in sockets","ipchog: made (\d+) events"', text)
-    # The message figure is exact, and close to its limit (the limit is what stopped it). The other two are what was left of the session's kernel bytes, and
-    # that moves in steps of 4096 bytes from run to run (T388, unexplained): two such steps are 8 KiB of socket data, or about 16 events at ~512 bytes each.
-    # A leak between the runs of more than ~8 KiB still fails.
-    if len(ipc) != 2 or ipc[0][0] != ipc[1][0] or not 3072 <= int(ipc[0][0]) <= 4096 \
-            or abs(int(ipc[0][1]) - int(ipc[1][1])) > 8 or not 1 <= int(ipc[0][1]) <= 16384 \
-            or abs(int(ipc[0][2]) - int(ipc[1][2])) > 16:
-        fail(s, f"ipchog: wanted the same figures twice (messages at 3072 to 4096 KiB, sockets at no more than 16384 KiB within 8, events within 16), got {ipc}")
+    # The message figure is exact. The socket and event figures share what was left of the session's kernel bytes. That moves by 4096-byte steps from run to run
+    # (cause not known), and near the point where one more socket pair (about 20 KiB before its data) is just afforded or not, what the pair would have held
+    # goes to events (two a KiB) instead: so the two are compared together, and a leak between the runs of more than 32 KiB fails. The socket bounds are what
+    # alice's 16 MiB can hold: about 10 MiB of data, its pages at 4364 bytes each and each pair's two ends and objects.
+    ok = len(ipc) == 2
+    if ok:
+        (m1, s1, e1), (m2, s2, e2) = [tuple(map(int, r)) for r in ipc]
+        ok = m1 == m2 and 3072 <= m1 <= 4096 and all(6144 <= s <= 11264 for s in (s1, s2)) and abs((s1 + e1 // 2) - (s2 + e2 // 2)) <= 32
+    if not ok:
+        fail(s, f"ipchog: wanted (messages KiB, socket KiB, events) with messages the same twice at 3072 to 4096, sockets at 6144 to 11264, and socket KiB plus half the events within 32 of each other, got {ipc}")
+    print(f"quota session: ipchog {ipc}", flush=True)
     pf = re.findall(rb'procfd: refused at (\d+) \S+: Disk quota exceeded', text)
     if len(pf) != 1 or not 2 <= int(pf[0]) <= 300:
         fail(s, f"procfd: wanted one program refused by its /proc account with the quota message at 2 to 300 files, got {pf} in {text[-400:]!r}")
