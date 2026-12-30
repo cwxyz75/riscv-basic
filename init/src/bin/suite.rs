@@ -68804,12 +68804,29 @@ fn started_run_in(
         l.extend_from_slice(&line[..line.len().min(200)]);
         sys::debug_write(&l);
     }
-    ensure!(
-        got == want.as_bytes(),
-        "ctest printed something other than the host (the c| lines)"
-    );
+    if got != want.as_bytes() {
+        // (the failure names the first line that differs, so the step that failed is in the FAIL line itself)
+        let mut theirs = want.as_bytes().split(|&b| b == b'\n');
+        let mut ours = got.split(|&b| b == b'\n');
+        for n in 1.. {
+            let (w, g) = (theirs.next(), ours.next());
+            if w == g && w.is_some() {
+                continue;
+            }
+            fn text(l: Option<&[u8]>) -> &str {
+                let l = l.unwrap_or(b"(no line)");
+                core::str::from_utf8(&l[..l.len().min(70)]).unwrap_or("(not text)")
+            }
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(
+                &mut d,
+                format_args!("line {n} is '{}', want '{}'", text(g), text(w)),
+            );
+            return Err(d);
+        }
+    }
     ensure_eq!(spawned, starts, "the programs ctest started");
-    ensure_eq!(code, 0, "ctest children exits 0");
+    ensure_eq!(code, 0, "the program's exit code");
     Ok(())
 }
 

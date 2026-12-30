@@ -167,16 +167,12 @@ static int same_pid(const char *self) {
  * a wait that must hear signals beside its object is refused, one for signals alone sleeps on the channel, and a child that cannot
  * be watched is not started */
 static int no_room(const char *self) {
-    int quiet[2], p[2], st = 0, n = 0;
+    int quiet[2], st = 0, n = 0;
     static int made[400][2];
     char c;
     catch(SIGALRM, on_alarm);
     if (mkpipe(quiet)) return 1;
-    while (n < 400 && pipe(p) == 0) {
-        made[n][0] = p[0];
-        made[n][1] = p[1];
-        n++;
-    }
+    while (n < 400 && mkpipe(made[n]) == 0) n++;
     printf("out of objects: %d\n", n < 400);
     int r = (int)read(quiet[0], &c, 1);
     printf("a read that must hear signals too is refused: %d\n", r == -1 && errno == ENOMEM);
@@ -184,18 +180,21 @@ static int no_room(const char *self) {
     r = pause();
     printf("a wait for a signal alone sleeps until the alarm: %d\n", r == -1 && errno == EINTR && alarms == 1);
     /* (a start needs objects for the descriptors it passes before it needs one for the child's watch: with none left it is refused there, ENOMEM, and the child is
-     * not started either. Pipes are given back one at a time until the descriptors fit and the watch does not) */
+     * not started either. Pipe ends are given back one at a time until the descriptors fit and the watch does not. The pipes are close-on-exec, so a start
+     * passes none of them: what it needs does not change with what is given back, and no step is larger than the watch's need, so none passes over that point,
+     * wherever what else the process holds (SGN3's signal thread) puts it) */
     pid_t k = -1;
-    int seen = 0;
-    for (int i = 0; i < n && !seen; i++) {
+    int seen = 0, given = 0;
+    for (; given < 2 * n && !seen; given++) {
         k = spawn_child(self, "stay", 0, quiet[0], -1);
         if (k != -1 || errno == EAGAIN) seen = 1;
         else {
-            close(made[i][0]);
-            close(made[i][1]);
+            close(made[given / 2][given % 2]);
         }
     }
-    printf("a child that cannot be watched is not started: %d\n", k == -1 && errno == EAGAIN);
+    int refused = k == -1 && errno == EAGAIN;
+    if (!refused) printf("DEBUG after %d pipe ends given back: pid %d, errno %d\n", given, (int)k, errno);
+    printf("a child that cannot be watched is not started: %d\n", refused);
     printf("and is no child: %d\n", waitpid(-1, &st, WNOHANG) == -1 && errno == ECHILD);
     return 0;
 }
@@ -378,6 +377,7 @@ int children_test(int argc, char **argv) {
         pid_t q = fork();
         if (q == 0) _exit(0);
         if (q < 0 || waitpid(q, &st, 0) != q) _exit(1);
+        blocked_read(quiet[0]); /* (as in the parent: the first one makes what a process makes once, such as the signal thread its `alarm` starts, whose own calls the count would take in) */
         unsigned long n = blocked_read(quiet[0]);
         if (n != none) printf("DEBUG calls: %lu in the fork child, %lu before\n", n, none);
         fflush(stdout);
