@@ -3,6 +3,16 @@
 //! across the call). `jmp_buf` is 30 doublewords in the header: after the registers, the signal state of the frame (`sig::__os_setjmp_mark`: the parked
 //! calls and the library depth, SGN2), which `longjmp` puts back, and whether `sigsetjmp` saved the mask, and the mask (SGN3).
 
+/// The words of a `jmp_buf` (`setjmp.h` says the same): every buffer of the library's that `setjmp` writes is a [`JmpBuf`].
+pub(crate) const JMP_BUF_WORDS: usize = 30;
+pub(crate) type JmpBuf = [u64; JMP_BUF_WORDS];
+/// The words that follow the registers.
+pub(crate) const PARKED_WORD: usize = 26;
+pub(crate) const DEPTH_WORD: usize = 27;
+pub(crate) const MASK_SAVED_WORD: usize = 28;
+pub(crate) const MASK_WORD: usize = 29;
+const _: () = assert!(MASK_WORD + 1 == JMP_BUF_WORDS);
+
 core::arch::global_asm!(
     r#"
     .section .text.setjmp,"ax",@progbits
@@ -12,7 +22,7 @@ core::arch::global_asm!(
     .globl siglongjmp
 setjmp:
 _setjmp:
-    sd zero, 224(a0)
+    sd zero, {mask_saved}(a0)
 __os_setjmp_keep:
     sd ra,   0(a0)
     sd sp,   8(a0)
@@ -83,5 +93,6 @@ _longjmp:
     li a0, 1
 1:
     ret
-"#
+"#,
+    mask_saved = const MASK_SAVED_WORD * 8,
 );

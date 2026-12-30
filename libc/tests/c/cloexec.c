@@ -300,12 +300,31 @@ static int spawn_without_stdout(void) {
     return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : 26;
 }
 
+/* a `vfork` whose child only ends: the parent goes on with the mask it had */
+static int vfork_keeps_the_mask(void) {
+    sigset_t mine, after, was;
+    sigemptyset(&mine);
+    sigaddset(&mine, SIGHUP);
+    sigaddset(&mine, SIGUSR2);
+    if (sigprocmask(SIG_SETMASK, &mine, &was) != 0) return 1;
+    pid_t p = vfork();
+    if (p == 0) _exit(0);
+    if (p < 0) return 2;
+    if (sigprocmask(SIG_SETMASK, &was, &after) != 0) return 3;
+    for (int s = 1; s <= 64; s++)
+        if (sigismember(&after, s) != sigismember(&mine, s)) return 4;
+    int st = 0;
+    return waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : 5;
+}
+
 static int exec_test(void) {
     fill_standard_streams();
     int r = run_exec(0);
     if (r) return r;
     r = run_exec(1);
     if (r) return 30 + r;
+    r = vfork_keeps_the_mask();
+    if (r) return 70 + r;
     r = spawn_without_stdout();
     return r ? 60 + r : 0;
 }

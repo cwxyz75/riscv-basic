@@ -1378,3 +1378,21 @@ fn a_threads_own_section_has_its_rooms_and_keeps_them() {
         s.clear_call();
     }
 }
+
+/// WN3: a thread's own section is what a wait that sleeps runs on: asleep it keeps its two rooms (`idle` gives nothing back), and it has no room for
+/// thread ids and makes none, so every wake it collects goes on its chain.
+#[test]
+fn a_threads_own_section_keeps_its_rooms_asleep_and_chains_every_wake() {
+    use kcore::observe::{Section, OWN_NOTES};
+    let (mut w, h, _) = chain_world(2);
+    let mut s = Section::new_own().expect("memory");
+    s.idle();
+    let a = s.answer();
+    assert!(a.gone().capacity() >= OWN_NOTES && a.release().capacity() >= OWN_NOTES);
+    chain_fire(&mut w, h, a);
+    assert_eq!((a.threads().capacity(), a.ports().capacity()), (0, 0));
+    assert_eq!(drain(&w, a), vec![1, 2]);
+    s.clear_call();
+    let a = s.answer();
+    assert!(a.gone().capacity() >= OWN_NOTES && a.release().capacity() >= OWN_NOTES);
+}

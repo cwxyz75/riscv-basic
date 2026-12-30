@@ -614,7 +614,8 @@ fn parked(thread: u64) -> bool {
 
 fn answer(m: &[u64; 5], thread: u64, exception: u64) {
     let (how, kept) = fault_of(m, thread);
-    // (a process that is ending discards its exceptions: nothing to do about a refusal)
+    // (a process that is ending discards its exceptions: nothing to do about a refusal. An exception's handle has no DUPLICATE, so a `fork` in the
+    // handler this starts gets no copy of it)
     sys::exception_resume(exception, how);
     sys::handle_close(exception);
     if !kept {
@@ -644,6 +645,9 @@ fn wait_for_park(m: &[u64; 5], thread: u64, exception: u64) {
         );
         if b.status == 0 {
             return;
+        }
+        if let Some(me) = crate::compat::my_process() {
+            sys::process_unmap_range(me, page as u64, PAGE as u64);
         }
     }
     sys::exception_resume(exception, rt::abi::exception::NEXT);

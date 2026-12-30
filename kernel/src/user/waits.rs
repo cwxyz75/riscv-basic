@@ -4,7 +4,7 @@ use super::*;
 use kcore::observe::{ObsKind, Via};
 use kcore::pifutex::Owner;
 
-/// The call is awake: the room its section gave back for the sleep is made again, and the call waits for the memory when the heap has none (garbage may hold it: the
+/// The call is awake: the room its section gave back for the sleep is made again (nothing for a thread's own section, which gave none: WN3), and the call waits for the memory when the heap has none (garbage may hold it: the
 /// collector is asked, then a preemption point, then 1 ms sleeps), because a removed-handle note the rest of the call makes must find its room (K22). A killed
 /// process stops waiting: its teardown ends the bindings of the handles it still holds. No lock is held here.
 pub(super) fn awake(objs: &mut ipc::Kobjs) {
@@ -1113,7 +1113,10 @@ fn port_poll_admitted(
     (port, granted): (Option<kcore::object::ObjId>, bool),
 ) -> Result<usize, ReplyErr> {
     let Some(port) = port else {
-        return port_poll_free(cx, h, shape);
+        // (a poll that met a port the look did not: what it woke is made before anything can wait, a chain crosses no preemption point)
+        let r = port_poll_free(cx, h, shape);
+        cx.wake_now();
+        return r;
     };
     let admitted = cx
         .objs()
@@ -1206,6 +1209,8 @@ pub(super) fn channel_reply_wait(cx: &mut super::call::CallCx, a: [u64; 6]) -> R
     // (the message is queued and this thread waits next: whoever it woke runs on this hart, L24)
     super::wake::ask_sync_wake();
     cx.wake_now();
+    // (WN3: the write half, which may have moved handles, ends here; the wait, which moves none, runs on the thread's own section)
+    cx.go_to_own();
     reply_wait_wait(cx, wait)
 }
 
@@ -1255,6 +1260,8 @@ fn reply_wait_read(cx: &mut super::call::CallCx, a: [u64; 6]) -> Result<ksys::Re
 /// a refusal (the call would be made again and the message sent twice): a page of the packet buffer that a pager has not supplied, or that a walk holds off,
 /// is waited for **here** and the wait made again.
 pub(super) fn reply_wait_wait(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    #[cfg(feature = "fault-alloc")]
+    crate::heap::faultalloc::at_wait_half();
     let r = loop {
         let r = port_wait_many(cx, a);
         if !refused_with_need(&r) {
