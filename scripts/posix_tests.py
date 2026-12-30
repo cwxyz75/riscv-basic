@@ -58,6 +58,9 @@ PSHARED_LIST = os.path.join(ROOT, "libc", "tests", "c", "pts.pshared.list")
 PSHARED_SKIPPED = os.path.join(ROOT, "libc", "tests", "c", "pts.pshared.skipped")
 PSHARED_EXPECTED = os.path.join(ROOT, "libc", "tests", "c", "pts.pshared.expected")
 RUNNER = os.path.join(ROOT, "libc", "tests", "c", "pts.c")
+# How the host compiles the Open POSIX sources. They were written before C23 (`bool` as a name, `void f()` for any arguments), and a
+# Linux host's gcc takes C23 by default, so the standard is named; `gnu` keeps the headers' feature macros as they were.
+CASE_CC = ["cc", "-std=gnu17", "-O1", "-w", "-DSTANDALONE"]
 
 
 def cases():
@@ -128,7 +131,7 @@ def host_transcript(forks=False, pshared=False):
     with tempfile.TemporaryDirectory() as d:
         files = write_sources(d, names)
         exe = os.path.join(d, "pts_host")
-        cmd = ["cc", "-O1", "-w", "-DSTANDALONE", "-I", os.path.join(SRC, "include"), "-o", exe, RUNNER] + files + ["-lpthread"]
+        cmd = CASE_CC + ["-I", os.path.join(SRC, "include"), "-o", exe, RUNNER] + files + ["-lpthread"]
         cc = subprocess.run(cmd, capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host oracle: " + cc.stderr[-600:])
@@ -567,7 +570,17 @@ def pshared_c_expected_shape():
     return want and want[-1] == "pshared: 0 failures" and all(l.startswith("ok: ") for l in want[:-1])
 
 
+def case_cc_self_test():
+    """C from before C23, as some cases are written, compiles as the cases are compiled. The standard must be named: a host whose compiler
+    takes an older one by default (an Apple host) would otherwise pass what a Linux host refuses."""
+    assert any(a.startswith("-std=") for a in CASE_CC), "the cases are compiled with the host compiler's own C standard"
+    old = "static int bool; static void any(); void (*handler)(int) = any; static void any() { bool = 1; }\n"
+    cc = subprocess.run(CASE_CC + ["-fsyntax-only", "-x", "c", "-"], input=old, capture_output=True, text=True)
+    assert cc.returncode == 0, "C from before C23 does not compile as the cases are compiled: " + cc.stderr[-600:]
+
+
 def self_test():
+    case_cc_self_test()
     group_self_test()
     assert cases(), "no cases"
     assert len(set(cases())) == len(cases()), "a case twice"
