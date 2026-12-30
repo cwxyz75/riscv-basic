@@ -2,37 +2,38 @@
 //! discipline (`proto::tty`, over `console::LineEditor`) and serves one terminal session.
 //!
 //! Terminal modes, the window size and events (USER-VIEW-SPEC section 9, step UV4): the owner on the control channel
-//! sets the mode and size and gets `Interrupt`, `Hangup` and `Resize` events pushed to it (`proto::console`).
+//! sets the mode and size, is told of `Resize` by a message and of `INTERRUPT`, `ESCAPE` and `HANGUP` by signal bits
+//! (`proto::console::owner`, never lost).
 //!
 //! Handles: `Serial` (the serial socket), `Tty` (the session's socket: the client's bytes go
-//! to the serial line, lines come back), `ServiceConsole` (the control channel on which the
-//! shell registers the foreground job). Authority beyond the three: `KILL|WAIT|TRANSFER`
-//! duplicates of the foreground job's processes, nothing else.
+//! to the serial line, lines come back), `ServiceConsole` (the control channel to the owner) and `Terminal`.
+//!
+//! **Authority** (SGN10): no process handle. The `Terminal` channel's end can only set signal bits (`proto::pid::ttysig`),
+//! which the process server turns into signals to the foreground group of this terminal's session and no other: the server
+//! names no process or group. A hang-up also reaches the session's leader. The escape key is given at start and nothing
+//! the owner or a program asks changes it (OD436).
 //!
 //! Fully event-driven on one port, never blocking in a write: output the serial line cannot
 //! take yet waits in `Tty`'s bounded queue (oldest dropped and counted); a line the client
 //! cannot take yet waits in a bounded buffer. The session ends (exit 0) when the client closes
-//! its terminal socket or the serial line goes away.
+//! its terminal socket, when the serial line goes away with no owner, or, after a hang-up, when the owner lets go.
 //!
-//! All the room bytes wait in is reserved at startup (`proto::tty`'s rings): no byte of input or output asks for memory. The one thing that does
-//! is the list of the foreground job's processes, and a refusal there is the shell's `NO_MEMORY` reply.
+//! All the room bytes wait in is reserved at startup (`proto::tty`'s rings): no byte of input or output asks for memory, and
+//! neither does a signal.
 #![no_std]
 #![no_main]
 
-use falloc::{FVec, OrAbort, Reserved};
-use proto::console::{self as ctl, Control};
+use falloc::OrAbort;
+use proto::console::{self as ctl, owner, Control};
+use proto::pid::ttysig;
 use proto::startup::Role;
-use proto::tty::{Ring, Tty};
+use proto::tty::{Ring, Tty, ESCAPE};
 use rt::abi::signals;
 use rt::abi::status::Status;
 use rt::service;
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 
-/// Exit code given to a job killed by Ctrl-C (128 + SIGINT).
-const KILLED: i32 = -130;
-/// What Ctrl-\\ ends a job with: killed by SIGQUIT (`-2000 - 3`, as the C library's default action does).
-const QUIT_KILLED: i32 = -2003;
 /// Bytes held for the serial line, and for the client.
 const OUT_CAP: usize = 16 * 1024;
 const DELIVER_CAP: usize = 4 * 1024;
@@ -46,8 +47,6 @@ const K_TTY: u64 = 3;
 const K_TTY_W: u64 = 4;
 const K_CTL: u64 = 5;
 const K_TERM: u64 = 6;
-/// A foreground process's `TERMINATED` after a hangup: the key is `K_FG + the index in `jobs``.
-const K_FG: u64 = 0x100;
 /// What the terminal remembers of its recent output, to show a backend that attaches later.
 const SCROLL_CAP: usize = 8 * 1024;
 
@@ -67,15 +66,12 @@ struct Console {
     /// Lines (and 0x03/0x04) waiting for the client's socket.
     deliver: Ring,
     lost_input: u64,
-    jobs: FVec<u64>,
-    /// A foreground job is declared (`SetForeground` or `HoldForeground`): Ctrl-C is reported to the owner as `JobInterrupt`.
-    fg_active: bool,
     serial_w_bound: bool,
     tty_w_bound: bool,
-    /// A hangup was reported to the owner (the shell) and the foreground processes it names have yet to end: the session ends when the last
-    /// of them has (`fg_left` counts those still running), or when the owner lets go of the control channel (it has nothing more to wait for).
+    /// The terminal's channel to the process server (none where there is no process server: keys then signal nothing).
+    keys: Option<u64>,
+    /// The hang-up was reported: the session ends when the owner lets go of the control channel.
     hanging: bool,
-    fg_left: usize,
     /// When the pending size query gives up.
     query_deadline: Option<u64>,
 }
@@ -87,25 +83,6 @@ impl Console {
 
     fn unbind(&self, key: u64) {
         sys::port_unbind(self.port, key);
-    }
-
-    fn clear_jobs(&mut self) {
-        // (the list is taken whole: a set that was large does not keep its room)
-        for h in core::mem::take(&mut self.jobs) {
-            sys::handle_close(h);
-        }
-        self.fg_left = 0;
-    }
-
-    fn kill_jobs(&self) {
-        self.kill_jobs_with(KILLED);
-    }
-
-    fn kill_jobs_with(&self, code: i32) {
-        // no IPC: this works with the shared IPC budget exhausted; BAD_STATE (already dead) is fine
-        for &h in &self.jobs {
-            sys::process_kill(h, code);
-        }
     }
 
     /// Push queued output to the backend. Returns false when the backend is gone and cannot be detached.
@@ -247,8 +224,8 @@ impl Console {
             Some(Status::Ok) => {
                 let input = self.tty.serial_in(&buf[..r.a1], &mut self.deliver);
                 self.lost_input += input.lost as u64;
-                // the bytes typed before a Ctrl-C reach the client before the event does (the shell, in raw mode, echoes what it
-                // reads: an event that overtook the byte before it printed `^C` ahead of that byte)
+                // the bytes typed before a Ctrl-C reach the client before the owner is told of it (the shell, in raw mode, echoes
+                // what it reads: news that overtook the byte before it printed `^C` ahead of that byte)
                 self.pump_tty();
                 self.after_input(&input);
                 true
@@ -260,41 +237,62 @@ impl Console {
                 true
             }
             _ => {
-                // the serial line is gone (PEER_CLOSED) or broken: the owner is told before the session ends
-                self.event(ctl::Event::Hangup);
-                false
+                // the serial line is gone (PEER_CLOSED) or broken: a hang-up
+                self.detach();
+                self.hang_up();
+                // (with no owner there is nothing to wait for)
+                self.ctl_ch.is_some()
             }
         }
     }
 
-    /// What a chunk of input asks of the jobs and the owner.
+    /// What a chunk of input asks of the process server and the owner.
     fn after_input(&mut self, input: &proto::tty::Input) {
-        if input.kill {
-            self.kill_jobs();
-            if !input.interrupt && self.fg_active {
-                // canonical mode, a job running: the shell passes SIGINT on to the programs it kept off the list (they handle it)
-                self.event(ctl::Event::JobInterrupt);
+        let keys = input.signals;
+        let mut told = 0;
+        if keys & ttysig::INT != 0 {
+            told |= owner::INTERRUPT;
+            if self.tty.mode() & (ctl::mode::ECHO | ctl::mode::ICANON) == 0 {
+                told |= owner::SILENT;
             }
         }
-        if input.interrupt {
-            self.event(ctl::Event::Interrupt);
+        if keys & ttysig::KILL != 0 {
+            told |= owner::ESCAPE;
         }
-        if input.quit && self.fg_active {
-            // Ctrl-\\: the jobs it was given end; the shell ends the rest of the foreground job (it does not ask the program)
-            self.kill_jobs_with(QUIT_KILLED);
-            self.event(ctl::Event::JobQuit);
-        }
-        if input.stop && self.fg_active {
-            // Ctrl-Z: the shell stops the job (it holds the handles of everything it started); nothing is ended here
-            self.event(ctl::Event::JobStop);
-        }
+        // (the owner first: its news is there before any job can have ended of the signal)
+        self.tell(told);
+        self.signal(keys);
         if let Some((cols, rows)) = input.resized {
             self.query_deadline = None;
             self.event(ctl::Event::Resize { cols, rows });
         }
     }
 
-    /// Push an event to the owner (best effort: a full or dead channel loses it).
+    /// Have the process server signal the foreground group (`proto::pid::ttysig`). The bits are kept until it takes them: nothing
+    /// is queued, so nothing can be full or refused for memory.
+    fn signal(&self, bits: u32) {
+        if let Some(k) = self.keys.filter(|_| bits != 0) {
+            sys::object_signal_peer(k, 0, bits);
+        }
+    }
+
+    /// The owner's news (`proto::console::owner`), kept until it looks.
+    fn tell(&self, bits: u32) {
+        if let Some(ch) = self.ctl_ch.filter(|_| bits != 0) {
+            sys::object_signal_peer(ch, 0, bits);
+        }
+    }
+
+    /// The backend is gone or its user hung up: SIGHUP to the session's leader and the foreground group, and the owner is told.
+    fn hang_up(&mut self) {
+        if !self.hanging {
+            self.hanging = true;
+            self.tell(owner::HANGUP);
+            self.signal(ttysig::HUP);
+        }
+    }
+
+    /// Push an event to the owner (best effort: a full or dead channel loses it, and only the window size goes this way).
     fn event(&self, e: ctl::Event) {
         if let Some(ch) = self.ctl_ch {
             let bytes = ctl::event_bytes(e);
@@ -351,7 +349,7 @@ impl Console {
             Some(Status::Ok) => {}
             Some(Status::ShouldWait) => return,
             _ => {
-                // closed, or a message too big for the protocol: stop listening, forget the job
+                // closed, or a message too big for the protocol: stop listening
                 self.drop_ctl();
                 return;
             }
@@ -359,51 +357,6 @@ impl Console {
         let (nb, nh, rid) = (r.a1, r.a2, r.a3 as u64);
         let hs = &handles[..nh];
         match ctl::decode(&bytes[..nb], nh) {
-            Ok((txid, Control::SetForeground)) => {
-                self.clear_jobs();
-                self.fg_active = true;
-                // (no room to hold the handles: they are closed and the shell told, and the foreground is declared with nothing to end)
-                let st = if self.jobs.try_reserve(hs.len()).is_ok() {
-                    self.jobs.try_extend_from_slice(hs).reserved();
-                    0
-                } else {
-                    for &h in hs {
-                        sys::handle_close(h);
-                    }
-                    Status::NoMemory.code()
-                };
-                self.reply(ch, rid, txid, st);
-            }
-            Ok((txid, Control::AddForeground)) => {
-                // (the set a `SetForeground` began: there is none to add to, or no room to hold the handles: they are closed and the shell told)
-                let refusal = if !self.fg_active {
-                    Some(Status::BadState)
-                } else if self.jobs.try_reserve(hs.len()).is_err() {
-                    Some(Status::NoMemory)
-                } else {
-                    None
-                };
-                match refusal {
-                    None => self.jobs.try_extend_from_slice(hs).reserved(),
-                    Some(_) => {
-                        for &h in hs {
-                            sys::handle_close(h);
-                        }
-                    }
-                }
-                let st = refusal.map_or(0, |s| s.code());
-                self.reply(ch, rid, txid, st);
-            }
-            Ok((txid, Control::ClearForeground)) => {
-                self.clear_jobs();
-                self.fg_active = false;
-                self.reply(ch, rid, txid, 0);
-            }
-            Ok((txid, Control::HoldForeground)) => {
-                self.clear_jobs();
-                self.fg_active = true;
-                self.reply(ch, rid, txid, 0);
-            }
             Ok((txid, Control::SetMode(m))) => {
                 self.tty.set_mode(m);
                 self.reply(ch, rid, txid, 0);
@@ -473,29 +426,10 @@ impl Console {
             }
             Some((txid, _hangup)) => {
                 self.reply(ch, rid, txid, 0);
-                self.event(ctl::Event::Hangup);
-                // SIGHUP reaches the programs through the shell (it has just been told): the session ends when the foreground processes
-                // have ended (each one's TERMINATED is an event of this loop), or when the owner lets go of the control channel (then
-                // nothing is waiting for them and what is left is killed). No timer ends the wait: a program that ignores the hangup
-                // is the owner's to end, and its end is the event.
-                if self.hanging {
-                    return true; // (a second hangup: the wait is already under way)
-                }
-                self.hanging = true;
-                self.fg_left = 0;
-                for (i, &h) in self.jobs.iter().enumerate() {
-                    let b = sys::port_bind_flags(
-                        self.port,
-                        h,
-                        signals::TERMINATED,
-                        K_FG + i as u64,
-                        rt::abi::port_flags::ONESHOT,
-                    );
-                    if b.status == 0 {
-                        self.fg_left += 1;
-                    }
-                }
-                true
+                // the session ends when the owner lets go of the control channel: it waits for what it has in the foreground. No
+                // timer ends the wait: a program that ignores the hang-up is the owner's to end.
+                self.hang_up();
+                self.ctl_ch.is_some()
             }
             None => {
                 for &h in &handles[..nh] {
@@ -509,15 +443,10 @@ impl Console {
     }
 
     fn drop_ctl(&mut self) {
-        if self.hanging {
-            self.kill_jobs();
-        }
         if let Some(ch) = self.ctl_ch.take() {
             self.unbind(K_CTL);
             sys::handle_close(ch);
         }
-        self.clear_jobs();
-        self.fg_active = false;
         // nobody owns the terminal any more: back to the plain line discipline
         self.tty.set_mode(proto::console::mode::COOKED);
     }
@@ -573,6 +502,14 @@ pub fn app_main() -> i32 {
     if p.status != 0 {
         return 4;
     }
+    // the escape key (OD436), from whoever starts the session: a key's code, or 0 for none
+    let escape = match env.var(b"ESCAPE_KEY") {
+        None => Some(ESCAPE),
+        Some(v) => core::str::from_utf8(v)
+            .ok()
+            .and_then(|v| v.parse::<u8>().ok())
+            .map_or(Some(ESCAPE), |k| (k != 0).then_some(k)),
+    };
     let mut c = Console {
         port: p.a1 as u64,
         serial: Some(serial),
@@ -581,17 +518,19 @@ pub fn app_main() -> i32 {
         scroll: Ring::try_new(SCROLL_CAP).or_abort("the scroll ring"),
         tty_sock,
         ctl_ch: Some(ctl_ch),
-        tty: Tty::new(OUT_CAP).or_abort("the line discipline"),
+        tty: {
+            let mut t = Tty::new(OUT_CAP).or_abort("the line discipline");
+            t.set_escape(escape);
+            t
+        },
         // (room for the whole scroll, which an attaching backend is shown)
         serial_buf: Ring::try_new(SCROLL_CAP).or_abort("the serial ring"),
         deliver: Ring::try_new(DELIVER_CAP).or_abort("the delivery ring"),
         lost_input: 0,
-        jobs: FVec::new(),
-        fg_active: false,
         serial_w_bound: false,
         tty_w_bound: false,
+        keys: env.handle(Role::Terminal),
         hanging: false,
-        fg_left: 0,
         query_deadline: None,
     };
     c.bind(K_SERIAL, serial, signals::READABLE | signals::PEER_CLOSED);
@@ -616,14 +555,9 @@ pub fn app_main() -> i32 {
                     K_CTL => {
                         if observed & signals::READABLE != 0 {
                             c.on_ctl();
-                            true
                         } else {
-                            c.drop_ctl(); // (after a hangup the owner's letting go is the end of the wait for the programs: it kills what is left)
-                            true
+                            c.drop_ctl();
                         }
-                    }
-                    k if k >= K_FG => {
-                        c.fg_left = c.fg_left.saturating_sub(1);
                         true
                     }
                     K_SERIAL_W if c.detachable => {
@@ -644,27 +578,18 @@ pub fn app_main() -> i32 {
             }
             _ => return 5,
         };
-        // (a hangup was reported and the foreground processes have ended, or none is left to wait for: the session is over)
-        let hung_up = c.hanging && c.fg_left == 0;
-        if hung_up {
-            c.kill_jobs();
-        }
-        if !alive || hung_up {
-            if c.hanging {
-                c.kill_jobs();
-            }
+        // (after a hang-up the owner's letting go is the end of the session)
+        if !alive || c.hanging && c.ctl_ch.is_none() {
             c.flush_at_end();
-            c.clear_jobs();
             return 0;
         }
         let tty_ok = c.pump_tty();
         let serial_ok = c.pump_serial();
         if !serial_ok || !tty_ok {
-            if c.hanging {
-                c.kill_jobs();
+            if !serial_ok {
+                c.hang_up();
             }
             c.flush_at_end();
-            c.clear_jobs();
             return 0;
         }
     }

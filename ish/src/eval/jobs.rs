@@ -210,6 +210,7 @@ impl<H: Host> Shell<H> {
             let last_out = self.sink_stream(&out_sink, &mut drains, &mut to_close)?;
             let err = self.sink_stream(&err_sink, &mut drains, &mut to_close)?;
             let stdin = self.io.stdin;
+            self.host.pipeline(false);
             let started = self.start_ext(&resolved, stdin, last_out, err);
             self.close_all(&to_close);
             let pids = match started {
@@ -425,7 +426,9 @@ impl<H: Host> Shell<H> {
                 which.push(i);
             }
         }
-        let (k, st) = self.host.wait_any(&pids);
+        let Some((k, st)) = self.host.wait_any(&pids) else {
+            return Err(self.interrupt_failure());
+        };
         let jref = &jobs[which[k]];
         {
             let mut s = jref.borrow_mut();

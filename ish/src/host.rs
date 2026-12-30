@@ -107,11 +107,19 @@ pub trait Host {
         io: ProcIo,
     ) -> Result<Pid, HostError>;
     /// Wait for the program to end; its exit status.
+    /// The stages of an external pipeline are about to be spawned: of the foreground one (the terminal is theirs), or of a job
+    /// behind it. A host with job control puts them in a process group of their own.
+    fn pipeline(&mut self, _foreground: bool) {}
+    /// The shell's own code is (`on`) or is no longer consuming the output of the pipeline being run: while it is, the job cannot
+    /// be left stopped, since nothing would read it on.
+    fn consuming(&mut self, _on: bool) {}
+
     fn wait(&mut self, pid: Pid) -> i32;
     /// The status of a program that has ended (and forget it), `None` while it runs.
     fn try_wait(&mut self, pid: Pid) -> Option<i32>;
-    /// Wait for the first of the programs to end: its index in `pids` and its status (which is forgotten).
-    fn wait_any(&mut self, pids: &[Pid]) -> (usize, i32);
+    /// Wait for the first of the programs to end: its index in `pids` and its status (which is forgotten). `None`: an interrupt or a
+    /// hang-up ended the wait, and every program is as it was.
+    fn wait_any(&mut self, pids: &[Pid]) -> Option<(usize, i32)>;
     /// Wait at most `ms` milliseconds; an interrupt ends the wait early.
     fn wait_timeout(&mut self, pid: Pid, ms: u64) -> WaitOutcome;
 

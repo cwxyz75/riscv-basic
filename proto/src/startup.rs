@@ -177,6 +177,9 @@ pub enum Role {
     /// A `Process` connection of a program that an `exec` started (SGN9): `rt::startup` makes the `HELLO` on it, which is answered when
     /// the exec is committed, before anything else is done with the program, and then knows it as [`Role::Process`].
     ProcessExec = 69,
+    /// The console server's end of its terminal's channel to the process server (SGN10, `proto::pid::ttysig`): it may set the
+    /// signal bits there and nothing else.
+    Terminal = 70,
 }
 
 /// The queues a driver's startup message can name an interrupt for: MSI-X's 2048 table entries less the configuration entry (hardware,
@@ -261,6 +264,7 @@ impl Role {
             Role::Clock => 67,
             Role::ClockStep => 68,
             Role::ProcessExec => 69,
+            Role::Terminal => 70,
             Role::DeviceIrqQueue(n) => DEVICE_IRQ_QUEUE_BASE + u32::from(n),
         }
     }
@@ -327,6 +331,7 @@ impl Role {
             67 => Role::Clock,
             68 => Role::ClockStep,
             69 => Role::ProcessExec,
+            70 => Role::Terminal,
             _ => return None,
         })
     }

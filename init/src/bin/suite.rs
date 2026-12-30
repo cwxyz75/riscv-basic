@@ -23118,6 +23118,81 @@ fn pid_signal(from: u64, pid: u32, sig: u32) -> Result<u32, i32> {
     rt::pid::signal(from, pid, sig)
 }
 
+/// SGN10: `tcsetpgrp` takes a group of the caller's own session with a terminal, and nothing else; a background group that asks is sent
+/// SIGTTOU; only a service of the system can give a session a terminal; and the terminal goes with its channel.
+fn tcsetpgrp_refuses_a_group_of_another_session() -> Outcome {
+    use proto::pid::{reserve, status};
+    let pids = PidRig::start()?;
+    let session = || pids.child(pids.conn, reserve::NEW_SESSION, None);
+    let (a, b) = (session()?, session()?);
+    ensure_eq!(
+        rt::pid::tcgetpgrp(a.conn),
+        Err(status::NO_TERMINAL),
+        "a session with no terminal"
+    );
+    let keys_a = rt::pid::terminal(pids.conn, a.pid).map_err(|e| pid_err(e, line!()))?;
+    let keys_b = rt::pid::terminal(pids.conn, b.pid).map_err(|e| pid_err(e, line!()))?;
+    let job = |of: &Registered| -> Result<Registered, Detail> {
+        let j = pids.child(of.conn, 0, None)?;
+        rt::pid::setpgid(j.conn, 0, 0).map_err(|e| pid_err(e, line!()))?;
+        Ok(j)
+    };
+    let (mine, behind, theirs) = (job(&a)?, job(&a)?, job(&b)?);
+    ensure_eq!(
+        rt::pid::tcgetpgrp(mine.conn),
+        Ok(a.pid),
+        "the leader's group first"
+    );
+    ensure_eq!(
+        rt::pid::tcsetpgrp(a.conn, mine.pid, false),
+        Ok(()),
+        "a group of the session"
+    );
+    for other in [b.pid, theirs.pid, 1, 100_000] {
+        ensure_eq!(
+            rt::pid::tcsetpgrp(mine.conn, other, false),
+            Err(status::PERMISSION),
+            "a group of another session, or none"
+        );
+    }
+    ensure_eq!(
+        rt::pid::tcgetpgrp(a.conn),
+        Ok(mine.pid),
+        "and it is unchanged"
+    );
+    ensure_eq!(
+        rt::pid::tcgetpgrp(theirs.conn),
+        Ok(b.pid),
+        "the other's is its own"
+    );
+    ensure_eq!(
+        rt::pid::tcsetpgrp(behind.conn, behind.pid, false),
+        Err(status::BACKGROUND),
+        "a background group is sent SIGTTOU"
+    );
+    ensure_eq!(
+        rt::pid::tcgetpgrp(a.conn),
+        Ok(mine.pid),
+        "and nothing changes"
+    );
+    // (a session in a scope of its own is no service: it gets no terminal of its own making)
+    let c = pids.child(pids.conn, reserve::NEW_SESSION | reserve::NEW_SCOPE, None)?;
+    ensure_eq!(
+        rt::pid::terminal(c.conn, c.pid),
+        Err(status::DENIED),
+        "only a system service sets a terminal up"
+    );
+    sys::handle_close(keys_a);
+    ensure!(
+        memd_until(5000, || Ok(
+            rt::pid::tcgetpgrp(a.conn) == Err(status::NO_TERMINAL)
+        ))?,
+        "the terminal goes with its channel"
+    );
+    sys::handle_close(keys_b);
+    Ok(())
+}
+
 /// SV2: a `fork` whose parent is killed before it starts the child, which the process server holds by then, leaves no child. (A program it has a
 /// launcher start is not its `fork`'s: it is left.)
 fn a_fork_child_never_started_ends_with_its_parent() -> Outcome {
@@ -24907,145 +24982,6 @@ fn many_open_proc_files_meet_the_openers_account() -> Outcome {
     Ok(())
 }
 
-/// QDEF3: a foreground set of more than one message's handles (the shell sends the first `MAX_MSG_HANDLES` with `SetForeground` and the rest with
-/// `AddForeground`) is ended by Ctrl-C **whole**. Twenty spinning children: `SetForeground` carries 253 handles (duplicates of children 1 to 15,
-/// round robin) and `AddForeground` ten more (duplicates of children 16 to 20 only, so those five are named by `AddForeground` alone). A `0x03` on the
-/// serial line must end all twenty. (Mutation, by hand: `consoled` replaces the set on `AddForeground` instead of appending: children 1 to 15 then
-/// survive and the test fails.)
-fn a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c() -> Outcome {
-    use proto::console as pc;
-    let bi = boot_image_vmo()?;
-    let spawn_named = |name: &[u8], roles: Vec<(Role, u32)>, hs: &[u64]| -> Result<u64, Detail> {
-        let mut path = b"bin/".to_vec();
-        path.extend_from_slice(name);
-        let (off, len) = image_entry(bi, &path)?;
-        let image = rt::spawn::ImageRef {
-            vmo: bi,
-            offset: off,
-            len,
-        };
-        let s = Startup::with(&[name], &[], &[], &roles).unwrap();
-        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-        image.spawn(&bytes, hs).map_err(|e| {
-            let mut d = Detail::new();
-            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn: {e:?}"));
-            d
-        })
-    };
-    let mut procs = KillProcsOnDrop(Vec::new());
-    let (serial_ours, serial_theirs) = socket()?;
-    let (_tty_ours, tty_theirs) = socket()?;
-    let (ctl, ctl_theirs) = channel()?;
-    let (term, term_theirs) = channel()?;
-    let consoled = spawn_named(
-        b"consoled",
-        vec![
-            (Role::Serial, 0),
-            (Role::Tty, 1),
-            (Role::ServiceConsole, 2),
-            (Role::ServiceTerm, 3),
-        ],
-        &[serial_theirs, tty_theirs, ctl_theirs, term_theirs],
-    )?;
-    procs.0.push(consoled);
-    let mut children = Vec::new();
-    for _ in 0..20 {
-        let c = spawn_named(b"spin", vec![], &[])?;
-        procs.0.push(c);
-        children.push(c);
-    }
-    let rights = ProcessRights::KILL.bits() | Rights::WAIT.0 | Rights::TRANSFER.0;
-    let mut txid = 9000u32;
-    let mut call = |what: pc::Control, of: &[u64]| -> Result<i32, Detail> {
-        txid += 1;
-        let mut hs = Vec::new();
-        for &i in of {
-            hs.push(weaker(children[i as usize], rights)?);
-        }
-        let req = pc::encode(txid, what).unwrap();
-        ensure_eq!(
-            st(sys::channel_write(
-                ctl,
-                req.as_ptr(),
-                req.len(),
-                hs.as_ptr(),
-                hs.len()
-            )),
-            Some(S::Ok),
-            "a control message"
-        );
-        // (the channel also carries the console server's events, which are read past)
-        let until = sys::clock_get() + 5000;
-        for _ in 0..16 {
-            let w = sys::object_wait(ctl, sig::READABLE | sig::PEER_CLOSED, until);
-            ensure!(w.status == 0, "consoled answers within 5 s");
-            let mut buf = [0u8; 16];
-            let r = sys::channel_read(ctl, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
-            ensure!(r.status == 0, "a reply is read");
-            if let Some((t, status)) = pc::decode_reply(&buf[..r.a1]) {
-                if t == txid {
-                    return Ok(status);
-                }
-            }
-        }
-        ensure!(false, "no reply to request {txid} among 16 messages");
-        Ok(0)
-    };
-    // 253 handles: children 0 to 14, round robin
-    let first: Vec<u64> = (0..MAX_MSG_HANDLES as u64).map(|i| i % 15).collect();
-    ensure_eq!(
-        call(pc::Control::SetForeground, &first)?,
-        0,
-        "SetForeground carries a message's worth of handles (it was 16)"
-    );
-    // ten more, naming children 15 to 19 only
-    let more: Vec<u64> = (0..10u64).map(|i| 15 + i % 5).collect();
-    ensure_eq!(
-        call(pc::Control::AddForeground, &more)?,
-        0,
-        "AddForeground adds to the set"
-    );
-    // Ctrl-C on the serial line
-    ensure_eq!(
-        st(sys::socket_write(serial_ours, [0x03u8].as_ptr(), 1)),
-        Some(S::Ok),
-        "Ctrl-C is typed"
-    );
-    for (i, &c) in children.iter().enumerate() {
-        let r = wait_signal(
-            c,
-            sig::TERMINATED,
-            2000,
-            "a child of the foreground set ended",
-        );
-        ensure!(
-            r.is_ok(),
-            "child {} ({}) is ended by Ctrl-C",
-            i + 1,
-            if i < 15 {
-                "SetForeground"
-            } else {
-                "AddForeground only"
-            }
-        );
-    }
-    // with no foreground set an add is refused (BAD_STATE), not taken
-    ensure_eq!(
-        call(pc::Control::ClearForeground, &[])?,
-        0,
-        "the set is cleared"
-    );
-    ensure_eq!(
-        call(pc::Control::AddForeground, &[0])?,
-        S::BadState.code(),
-        "an add with no set is BAD_STATE"
-    );
-    for h in [serial_ours, ctl, term] {
-        sys::handle_close(h);
-    }
-    Ok(())
-}
-
 /// Start the boot image's program `name` with `roles` and `hs` (consoled and its foreground processes, in the NR15 tests).
 fn spawn_boot_program(name: &[u8], roles: Vec<(Role, u32)>, hs: &[u64]) -> Result<u64, Detail> {
     let bi = boot_image_vmo()?;
@@ -25236,20 +25172,28 @@ fn consoled_loses_no_output_to_a_spent_quota() -> Outcome {
     Ok(())
 }
 
-/// NR15 (OD420): after a hangup the console server ends when the foreground processes have ended, on that event, and not after a grace of 500 ms: its
-/// owner is told (`Hangup`), the two spinning foreground processes are still there 800 ms later (the grace would have killed them at 500), the first one's
-/// end leaves the server running, the second one's ends it (exit 0) at once. A second server, hung up with a process that ignores the hangup, ends when its
-/// owner lets go of the control channel, and kills what is left then.
-fn a_hangup_ends_the_console_when_the_foreground_has_ended() -> Outcome {
-    use proto::console as pc;
-    let rights = ProcessRights::KILL.bits() | Rights::WAIT.0 | Rights::TRANSFER.0;
-    let mut procs = KillProcsOnDrop(Vec::new());
-    let start = |procs: &mut KillProcsOnDrop,
-                 n: usize|
-     -> Result<(u64, u64, u64, Vec<u64>), Detail> {
-        // (our ends stay open for the test's life: closing the terminal's would end the session)
-        let (_serial_ours, serial_theirs) = socket()?;
-        let (_tty_ours, tty_theirs) = socket()?;
+/// A session of the process server with a terminal of its own, a console server on that terminal, and the programs of its jobs (SGN10).
+struct Terminal {
+    pids: PidRig,
+    /// The session's leader: the shell's place (never started; the test speaks on its connection).
+    leader: Registered,
+    consoled: u64,
+    serial: u64,
+    _tty: u64,
+    ctl: u64,
+    term: u64,
+    _procs: KillProcsOnDrop,
+}
+
+impl Terminal {
+    fn start() -> Result<Terminal, Detail> {
+        let pids = PidRig::start()?;
+        let leader = pids.child(pids.conn, proto::pid::reserve::NEW_SESSION, None)?;
+        // (as a shell: it takes the terminal back from a job's group while it is in the background)
+        rt::pid::sets(leader.conn, 0, 1 << (22 - 1), 0).map_err(|e| pid_err(e, line!()))?;
+        let keys = rt::pid::terminal(pids.conn, leader.pid).map_err(|e| pid_err(e, line!()))?;
+        let (serial, serial_theirs) = socket()?;
+        let (tty, tty_theirs) = socket()?;
         let (ctl, ctl_theirs) = channel()?;
         let (term, term_theirs) = channel()?;
         let consoled = spawn_boot_program(
@@ -25259,116 +25203,197 @@ fn a_hangup_ends_the_console_when_the_foreground_has_ended() -> Outcome {
                 (Role::Tty, 1),
                 (Role::ServiceConsole, 2),
                 (Role::ServiceTerm, 3),
+                (Role::Terminal, 4),
             ],
-            &[serial_theirs, tty_theirs, ctl_theirs, term_theirs],
+            &[serial_theirs, tty_theirs, ctl_theirs, term_theirs, keys],
         )?;
-        procs.0.push(consoled);
-        let mut kids = Vec::new();
+        Ok(Terminal {
+            pids,
+            leader,
+            consoled,
+            serial,
+            _tty: tty,
+            ctl,
+            term,
+            _procs: KillProcsOnDrop(vec![consoled]),
+        })
+    }
+
+    /// A job of `n` spinning programs in a group of its own, the first leading it.
+    fn job(&self, n: usize) -> Result<Vec<Registered>, Detail> {
+        let mut v: Vec<Registered> = Vec::new();
         for _ in 0..n {
-            let c = spawn_boot_program(b"spin", vec![], &[])?;
-            procs.0.push(c);
-            kids.push(c);
+            let process = spawn_boot_program(b"spin", vec![], &[])?;
+            let r = self.pids.register(self.leader.conn, 0, None, process)?;
+            let group = v.first().map_or(r.pid, |f| f.pid);
+            rt::pid::setpgid(r.conn, 0, group).map_err(|e| pid_err(e, line!()))?;
+            v.push(r);
         }
-        let req = pc::encode(7000, pc::Control::SetForeground).unwrap();
-        let hs: Vec<u64> = kids
-            .iter()
-            .map(|&k| weaker(k, rights))
-            .collect::<Result<_, _>>()?;
+        Ok(v)
+    }
+
+    fn foreground(&self, job: &[Registered]) -> Outcome {
+        rt::pid::tcsetpgrp(self.leader.conn, job[0].pid, false).map_err(|e| pid_err(e, line!()))?;
+        Ok(())
+    }
+
+    fn type_byte(&self, b: u8) -> Outcome {
+        ensure_eq!(
+            st(sys::socket_write(self.serial, &b, 1)),
+            Some(S::Ok),
+            "a key is typed"
+        );
+        Ok(())
+    }
+
+    /// The owner's news has `bit` within five seconds; it is taken.
+    fn told(&self, bit: u32) -> Outcome {
+        wait_signal(self.ctl, bit, 5000, "the owner is told")?;
+        ensure_eq!(
+            st(sys::object_signal(self.ctl, bit, 0)),
+            Some(S::Ok),
+            "taken"
+        );
+        Ok(())
+    }
+}
+
+fn ends_with(job: &[Registered], code: i64) -> Outcome {
+    for p in job {
+        wait_signal(
+            p.process,
+            sig::TERMINATED,
+            5000,
+            "a program of the job ended",
+        )?;
+        ensure_eq!(
+            sys::process_exit_code(p.process).a1 as i64,
+            code,
+            "ended by the terminal's signal"
+        );
+    }
+    Ok(())
+}
+
+fn alive(job: &[Registered]) -> bool {
+    job.iter()
+        .all(|p| sys::object_wait(p.process, sig::TERMINATED, 0).status != 0)
+}
+
+/// SGN10: the console server holds no process handle and needs none. Whatever handle a message brings it is closed, the retired foreground-set
+/// operations included; and its keys end the foreground group all the same, through the process server: INTR with SIGINT, the escape key with
+/// SIGKILL. A group behind it is not touched.
+fn consoled_holds_no_process_handle() -> Outcome {
+    use proto::console::owner;
+    let t = Terminal::start()?;
+    // (operations 1, 2, 8 and 9 were the foreground set; 3 and 4 take no handle)
+    for (i, op) in [1u8, 2, 8, 9, 3, 4].into_iter().enumerate() {
+        let (ours, theirs) = channel()?;
+        let msg = [i as u8 + 1, 0, 0, 0, op, 0, 0, 0];
         ensure_eq!(
             st(sys::channel_write(
-                ctl,
-                req.as_ptr(),
-                req.len(),
-                hs.as_ptr(),
-                hs.len()
+                t.ctl,
+                msg.as_ptr(),
+                msg.len(),
+                &theirs,
+                1
             )),
             Some(S::Ok),
-            "SetForeground"
+            "a control message with a handle"
         );
-        let w = sys::object_wait(ctl, sig::READABLE, sys::clock_get() + 5000);
-        ensure_eq!(w.status, 0, "consoled answers");
-        let mut buf = [0u8; 16];
-        ensure!(
-            sys::channel_read(ctl, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0).status
-                == 0,
-            "the answer is read"
+        wait_signal(t.ctl, sig::READABLE, 5000, "it is answered")?;
+        let mut b = [0u8; 16];
+        let r = sys::channel_read(t.ctl, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+        ensure_eq!(
+            proto::console::decode_reply(&b[..r.a1]).map(|(_, st)| st),
+            Some(proto::file::status::BAD_REQUEST),
+            "a message with a handle is refused"
         );
-        Ok((consoled, ctl, term, kids))
-    };
-    let hangup = |term: u64| -> Outcome {
-        let m = pc::term::encode(7001, pc::term::OP_HANGUP).unwrap();
+        wait_signal(ours, sig::PEER_CLOSED, 5000, "the handle is not kept")?;
+        sys::handle_close(ours);
+    }
+    let behind = t.job(1)?;
+    let job = t.job(3)?;
+    t.foreground(&job)?;
+    t.type_byte(0x03)?;
+    ends_with(&job, -2002)?;
+    t.told(owner::INTERRUPT)?;
+    ensure!(
+        alive(&behind),
+        "a group behind the foreground is not signalled"
+    );
+    let job = t.job(2)?;
+    t.foreground(&behind)?;
+    t.foreground(&job)?;
+    t.type_byte(0x1d)?;
+    ends_with(&job, -1)?;
+    t.told(owner::ESCAPE)?;
+    ensure!(alive(&behind), "nor by the escape key");
+    for h in [t.serial, t.ctl, t.term] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// SGN10: a hang-up (the backend's, or the serial line closing) is SIGHUP to the foreground group and the session's leader, and the owner is told;
+/// the console server ends when the owner lets go of the control channel, not before and on no timer.
+fn a_hangup_signals_the_foreground_and_the_console_waits_for_its_owner() -> Outcome {
+    use proto::console as pc;
+    for by_serial_line in [false, true] {
+        let t = Terminal::start()?;
+        let behind = t.job(1)?;
+        let job = t.job(2)?;
+        t.foreground(&job)?;
+        if by_serial_line {
+            // (the line's end closing: a terminal with no backend provider would end here, this one only detaches)
+            let m = pc::term::encode(7001, pc::term::OP_DETACH).unwrap();
+            ensure_eq!(
+                st(sys::channel_write(
+                    t.term,
+                    m.as_ptr(),
+                    m.len(),
+                    core::ptr::null(),
+                    0
+                )),
+                Some(S::Ok),
+                "a detach"
+            );
+            nap(200)?;
+            ensure!(alive(&job), "a detach is no hang-up");
+        }
+        let m = pc::term::encode(7002, pc::term::OP_HANGUP).unwrap();
         ensure_eq!(
             st(sys::channel_write(
-                term,
+                t.term,
                 m.as_ptr(),
                 m.len(),
                 core::ptr::null(),
                 0
             )),
             Some(S::Ok),
-            "the hangup"
+            "the hang-up"
         );
-        Ok(())
-    };
-    // the foreground ends on its own
-    let (consoled, ctl, term, kids) = start(&mut procs, 2)?;
-    hangup(term)?;
-    nap(800)?;
-    for &k in &kids {
+        ends_with(&job, -2001)?;
+        t.told(pc::owner::HANGUP)?;
         ensure!(
-            sys::object_wait(k, sig::TERMINATED, 0).status != 0,
-            "a foreground process is not ended by a timer of the server"
+            alive(&behind),
+            "a group behind the foreground is not hung up"
         );
-    }
-    ensure!(
-        sys::object_wait(consoled, sig::TERMINATED, 0).status != 0,
-        "the server waits for the foreground processes"
-    );
-    sys::process_kill(kids[0], -1);
-    wait_signal(kids[0], sig::TERMINATED, 2000, "the first process ended")?;
-    nap(200)?;
-    ensure!(
-        sys::object_wait(consoled, sig::TERMINATED, 0).status != 0,
-        "one foreground process is still running"
-    );
-    sys::process_kill(kids[1], -1);
-    wait_signal(
-        consoled,
-        sig::TERMINATED,
-        3000,
-        "the server ended with the last",
-    )?;
-    ensure_eq!(
-        sys::process_exit_code(consoled).a1 as i64,
-        0,
-        "it ends cleanly"
-    );
-    for &h in &kids {
-        procs.done(h);
-        sys::handle_close(h);
-    }
-    procs.done(consoled);
-    for h in [consoled, ctl, term] {
-        sys::handle_close(h);
-    }
-    // the owner lets go: what is left is killed and the server ends
-    let (consoled, ctl, term, kids) = start(&mut procs, 1)?;
-    hangup(term)?;
-    nap(300)?;
-    ensure!(
-        sys::object_wait(consoled, sig::TERMINATED, 0).status != 0,
-        "the server waits for its owner and the process"
-    );
-    sys::handle_close(ctl);
-    wait_signal(consoled, sig::TERMINATED, 3000, "the server ended")?;
-    wait_signal(kids[0], sig::TERMINATED, 3000, "what was left was killed")?;
-    for &h in &kids {
-        procs.done(h);
-        sys::handle_close(h);
-    }
-    procs.done(consoled);
-    for h in [consoled, term] {
-        sys::handle_close(h);
+        nap(800)?;
+        ensure!(
+            sys::object_wait(t.consoled, sig::TERMINATED, 0).status != 0,
+            "the server waits for its owner"
+        );
+        sys::handle_close(t.ctl);
+        wait_signal(t.consoled, sig::TERMINATED, 3000, "the server ended")?;
+        ensure_eq!(
+            sys::process_exit_code(t.consoled).a1 as i64,
+            0,
+            "it ends cleanly"
+        );
+        for h in [t.serial, t.term] {
+            sys::handle_close(h);
+        }
     }
     Ok(())
 }
@@ -45463,114 +45488,6 @@ fn authd_out_of_memory() -> Outcome {
     Ok(())
 }
 
-/// `consoled`: a foreground set it cannot remember is NO_MEMORY, the terminal goes on, and a set is taken again. (Its rings are reserved at startup,
-/// so lines and output pass with no memory at all.)
-fn consoled_out_of_memory() -> Outcome {
-    use proto::console as pc;
-    let j = server_job()?;
-    let (serial, serial_theirs) = socket()?;
-    let (tty, tty_theirs) = socket()?;
-    let (ctl, ctl_theirs) = channel()?;
-    let s = Startup::with(
-        &[b"consoled"],
-        &[],
-        &[],
-        &[(Role::Serial, 0), (Role::Tty, 1), (Role::ServiceConsole, 2)],
-    )
-    .unwrap();
-    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let p = spawn_in_job(
-        b"consoled",
-        &bytes,
-        &[serial_theirs, tty_theirs, ctl_theirs],
-        j,
-    )?;
-    let mut procs = KillProcsOnDrop(vec![p]);
-    let ev = event()?;
-    let ask = |txid: u32, c: pc::Control, handles: usize| -> Result<i32, Detail> {
-        let mut hs = Vec::new();
-        for _ in 0..handles {
-            hs.push(ok(sys::handle_duplicate(ev, Rights::SAME.0), "dup")?.a1 as u64);
-        }
-        let req = pc::encode(txid, c).map_err(|_| msg_at(line!()))?;
-        ensure_eq!(
-            st(sys::channel_write(
-                ctl,
-                req.as_ptr(),
-                req.len(),
-                hs.as_ptr(),
-                hs.len()
-            )),
-            Some(S::Ok),
-            "a control request"
-        );
-        ensure_eq!(
-            st(sys::object_wait(
-                ctl,
-                sig::READABLE,
-                sys::clock_get() + 5000
-            )),
-            Some(S::Ok),
-            "consoled answers"
-        );
-        let mut b = [0u8; 16];
-        let r = sys::channel_read(ctl, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
-        let (t, status) = pc::decode_reply(&b[..r.a1]).ok_or_else(|| msg_at(line!()))?;
-        ensure_eq!(t, txid, "the reply answers the request");
-        Ok(status)
-    };
-    let line = |typed: &[u8], want: &[u8]| -> Outcome {
-        ensure_eq!(
-            sys::socket_write(serial, typed.as_ptr(), typed.len()).status,
-            0,
-            "type a line"
-        );
-        let mut got = Vec::new();
-        let until = sys::clock_get() + 5000;
-        while got.len() < want.len() {
-            ensure!(sys::clock_get() < until, "the line arrives");
-            let mut b = [0u8; 64];
-            let r = sys::socket_read(tty, b.as_mut_ptr(), b.len());
-            if r.status == 0 {
-                got.extend_from_slice(&b[..r.a1]);
-            } else {
-                nap(5)?;
-            }
-        }
-        ensure_eq!(got, want.to_vec(), "the line");
-        Ok(())
-    };
-    ensure_eq!(
-        ask(1, pc::Control::SetForeground, 1)?,
-        0,
-        "a foreground set"
-    );
-    line(b"one\r", b"one\n")?;
-    cap_pages(j, 0)?;
-    let mut n = 0u32;
-    let last = loop {
-        ensure!(n < 2_000, "consoled never ran out of memory");
-        let st = ask(2 + n, pc::Control::AddForeground, MAX_MSG_HANDLES)?;
-        if st != 0 {
-            break st;
-        }
-        n += 1;
-    };
-    ensure_eq!(last, S::NoMemory.code(), "consoled: a refusal for memory");
-    line(b"two\r", b"two\n")?;
-    ensure_eq!(ask(5000, pc::Control::ClearForeground, 0)?, 0, "cleared");
-    ensure_eq!(ask(5001, pc::Control::SetForeground, 4)?, 0, "a set again");
-    uncap_pages(j)?;
-    println!("consoled: refused after {n} messages of handles, then served again");
-    procs.done(p);
-    kill_process_and_wait(p, -1);
-    sys::handle_close(p);
-    for h in [serial, tty, ctl, ev, j] {
-        sys::handle_close(h);
-    }
-    Ok(())
-}
-
 /// `bin/hello` with a second note segment of 1 MiB of empty notes (in place of its `PT_GNU_STACK` header): a program the loader must hold a megabyte of
 /// to read, so starting it needs that much of the launcher's heap. Returns the VMO that holds it and its length.
 fn program_with_long_notes() -> Result<(u64, u64), Detail> {
@@ -45695,7 +45612,7 @@ type Case = (&'static str, fn() -> Outcome);
 /// and serves again; none ends.
 fn request_daemons_out_of_memory_refuse_and_live() -> Outcome {
     // (each daemon is tried whatever the others did: one run says everything that is wrong)
-    let cases: [Case; 10] = [
+    let cases: [Case; 9] = [
         ("registryd", registryd_out_of_memory),
         ("devd and procd", devd_and_procd_out_of_memory),
         ("devmgr", devmgr_out_of_memory),
@@ -45703,7 +45620,6 @@ fn request_daemons_out_of_memory_refuse_and_live() -> Outcome {
         ("clockd and rngd", clockd_and_rngd_out_of_memory),
         ("memd", memd_out_of_memory),
         ("authd", authd_out_of_memory),
-        ("consoled", consoled_out_of_memory),
         ("launcher", launcher_out_of_memory),
         ("blkd", blkd_out_of_memory),
     ];
@@ -84014,6 +83930,10 @@ pub fn app_main() -> i32 {
             a_program_can_signal_what_it_started,
         ),
         (
+            "tcsetpgrp_refuses_a_group_of_another_session",
+            tcsetpgrp_refuses_a_group_of_another_session,
+        ),
+        (
             "a_confined_program_sees_only_its_own",
             a_confined_program_sees_only_its_own,
         ),
@@ -84191,8 +84111,8 @@ pub fn app_main() -> i32 {
             a_parked_meminfo_open_survives_its_client_and_memd,
         ),
         (
-            "a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c",
-            a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c,
+            "consoled_holds_no_process_handle",
+            consoled_holds_no_process_handle,
         ),
         (
             "a_two_gib_sparse_vmo_is_mapped_touched_and_given_back",
@@ -84756,8 +84676,8 @@ pub fn app_main() -> i32 {
             consoled_loses_no_output_to_a_spent_quota,
         ),
         (
-            "a_hangup_ends_the_console_when_the_foreground_has_ended",
-            a_hangup_ends_the_console_when_the_foreground_has_ended,
+            "a_hangup_signals_the_foreground_and_the_console_waits_for_its_owner",
+            a_hangup_signals_the_foreground_and_the_console_waits_for_its_owner,
         ),
         (
             "sh_reports_no_memory_when_it_cannot_watch_a_pipe",
@@ -86273,7 +86193,7 @@ pub fn app_main() -> i32 {
         "stat_of_proc_renders_nothing",
         "many_open_proc_files_meet_the_openers_account",
         "a_parked_meminfo_open_survives_its_client_and_memd",
-        "a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c",
+        "consoled_holds_no_process_handle",
         "a_parent_handler_can_kill_a_child_that_took_an_illegal_instruction",
         "a_fault_is_delivered_while_the_job_is_at_its_kernel_byte_limit",
         "next_reaches_the_job_channel_and_closing_the_handle_is_next",
@@ -86467,7 +86387,7 @@ pub fn app_main() -> i32 {
         "a_kill_storm_on_a_channel_loses_no_message",
         "consoled_holds_a_stalled_clients_lines_until_it_reads",
         "consoled_loses_no_output_to_a_spent_quota",
-        "a_hangup_ends_the_console_when_the_foreground_has_ended",
+        "a_hangup_signals_the_foreground_and_the_console_waits_for_its_owner",
         "sh_reports_no_memory_when_it_cannot_watch_a_pipe",
         "a_net_call_with_no_deadline_waits_for_the_stack",
         "thousands_of_threads_come_and_go",

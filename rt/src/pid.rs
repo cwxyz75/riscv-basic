@@ -27,7 +27,8 @@ pub fn kernel_status(e: i32) -> i32 {
         pid::status::NO_MEMORY => Status::NoMemory.code(),
         pid::status::DENIED | pid::status::BAD_REQUEST => Status::AccessDenied.code(),
         pid::status::PERMISSION | pid::status::ACCESS => Status::AccessDenied.code(),
-        pid::status::NO_PROCESS => Status::InvalidArgs.code(),
+        pid::status::NO_PROCESS | pid::status::NO_TERMINAL => Status::InvalidArgs.code(),
+        pid::status::BACKGROUND | pid::status::ORPHANED => Status::AccessDenied.code(),
         pid::status::TOO_DEEP | pid::status::FULL => Status::Quota.code(),
         e => e,
     }
@@ -335,6 +336,48 @@ pub fn setsid(ch: u64) -> Result<u32, i32> {
     plain(ch, &Request::new(op::SETSID), &[]).map(|r| r.a)
 }
 
+/// The controlling terminal of the session `leader` leads (`TIOCSCTTY`, SGN10): the end of a channel whose signals `pidd` turns into
+/// signals to the terminal's foreground group (`proto::pid::ttysig`). The end can do nothing but set them: it is what `consoled` gets.
+pub fn terminal(ch: u64, leader: u32) -> Result<u64, i32> {
+    let (ours, theirs) = pair()?;
+    let req = Request {
+        a: leader,
+        ..Request::new(op::TERMINAL)
+    };
+    if let Err(e) = plain(ch, &req, &[theirs]) {
+        sys::handle_close(ours);
+        return Err(e);
+    }
+    let d = sys::handle_duplicate(
+        ours,
+        Rights::SIGNAL_PEER.0 | Rights::WAIT.0 | Rights::TRANSFER.0,
+    );
+    sys::handle_close(ours);
+    if d.status != 0 {
+        return Err(d.status);
+    }
+    Ok(d.a1 as u64)
+}
+
+/// Make group `pgid` the foreground group of the caller's terminal. `BACKGROUND`: SIGTTOU was sent to the caller's group and nothing changed.
+pub fn tcsetpgrp(ch: u64, pgid: u32, blocks_ttou: bool) -> Result<(), i32> {
+    let req = Request {
+        a: pgid,
+        flags: if blocks_ttou {
+            pid::tcset::BLOCKS_TTOU
+        } else {
+            0
+        },
+        ..Request::new(op::TCSETPGRP)
+    };
+    plain(ch, &req, &[]).map(|_| ())
+}
+
+/// The foreground group of the caller's terminal.
+pub fn tcgetpgrp(ch: u64) -> Result<u32, i32> {
+    plain(ch, &Request::new(op::TCGETPGRP), &[]).map(|r| r.a)
+}
+
 /// `(group, session)` of `pid_of` (0: the caller).
 pub fn getpg(ch: u64, pid_of: u32) -> Result<(u32, u32), i32> {
     let req = Request {
@@ -529,10 +572,6 @@ pub enum Push {
     Gone {
         child: u32,
     },
-    Int {
-        child: u32,
-        handled: bool,
-    },
     Moved {
         child: u32,
         pgrp: u32,
@@ -623,10 +662,6 @@ fn push_of(
             turn: koid[0],
         },
         p::GONE => Push::Gone { child: a },
-        p::INT => Push::Int {
-            child: a,
-            handled: b != 0,
-        },
         p::MOVED => Push::Moved { child: a, pgrp: b },
         _ => return None,
     })

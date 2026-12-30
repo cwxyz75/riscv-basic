@@ -24,8 +24,8 @@
 
 use falloc::{FDeque, FMap, FSet, FVec, OrAbort, Reserved};
 use pidtable::{
-    flags, Act, Child, ChildState, Disposition, Error, Message, Pid, Record, ScopeId, Sent, State,
-    Table, Target, INIT, ROOT_SCOPE, SI_QUEUE, SI_USER,
+    flags, Act, Child, ChildState, Disposition, Error, Key, Message, Pid, Record, ScopeId, Sent,
+    State, Table, Target, Tcset, TermId, INIT, ROOT_SCOPE, SI_QUEUE, SI_USER,
 };
 use proto::pid::{self, child, disposition, op, push, status, Reply, Request};
 use proto::startup::Role;
@@ -45,6 +45,8 @@ const TOKEN_KEY: u64 = 1 << 63 | 1 << 62;
 const STOP_KEY: u64 = 1 << 63 | 1 << 61;
 const ROOM_KEY: u64 = 1 << 63 | 1 << 60;
 const TICKET_KEY: u64 = 1 << 63 | 1 << 59;
+/// A terminal's channel (the low bits its number).
+const TTY_KEY: u64 = 1 << 63 | 1 << 62 | 1 << 61;
 /// The end a listener keeps (the low bits its number).
 const LISTEN_KEY: u64 = 1 << 63 | 1 << 60 | 1 << 59;
 const KIND: u64 = 0x1f << 59;
@@ -199,6 +201,8 @@ struct Pidd {
     tickets: FMap<u64, Ticket>,
     ticket_numbers: FMap<u64, u64>,
     next_ticket: u64,
+    /// Our end of each terminal's channel (`proto::pid::ttysig`), by the terminal, and its koid.
+    terminals: FMap<TermId, (u64, u64)>,
     /// Who listens, by the koid of the channel end listened on, and that koid by the record's number (from `next_ticket`'s).
     listeners: FMap<u64, Listener>,
     listener_numbers: FMap<u64, u64>,
@@ -307,6 +311,8 @@ fn status_of(e: Error) -> i32 {
         Error::BadArgument => status::BAD_REQUEST,
         Error::Permission => status::PERMISSION,
         Error::Access => status::ACCESS,
+        Error::NoTerminal => status::NO_TERMINAL,
+        Error::Orphaned => status::ORPHANED,
     }
 }
 
@@ -334,7 +340,7 @@ fn handles_of(r: &Request) -> Option<usize> {
     match r.op {
         op::RESERVE | op::LISTEN => Some(2),
         op::BIND => Some(if r.x[0] > 0 { 3 } else { 2 }),
-        op::BINDER | op::VIEWER | op::TICKET | op::WHO | op::EXEC_PREPARE => Some(1),
+        op::BINDER | op::VIEWER | op::TICKET | op::WHO | op::TERMINAL | op::EXEC_PREPARE => Some(1),
         op::EXEC_COMMIT => Some(1 + usize::from(r.flags & pid::exec::STRINGS != 0)),
         op::QUEUE => Some(if r.flags & pid::queue::STASH != 0 {
             2
@@ -360,7 +366,9 @@ fn handles_of(r: &Request) -> Option<usize> {
         | op::PAGE
         | op::SUMMARY
         | op::INFO
-        | op::SCOPE => Some(0),
+        | op::SCOPE
+        | op::TCSETPGRP
+        | op::TCGETPGRP => Some(0),
         _ => None,
     }
 }
@@ -861,7 +869,6 @@ impl Pidd {
                 (push::CONTINUED, child, 0, false, u64::from(turn))
             }
             Message::Gone { child } => (push::GONE, child, 0, false, 0),
-            Message::Int { child, handled } => (push::INT, child, u32::from(handled), false, 0),
             Message::Moved { child, pgrp } => (push::MOVED, child, pgrp, false, 0),
             // (never written)
             Message::Ask => (0, 0, 0, false, 0),
@@ -1207,6 +1214,55 @@ impl Pidd {
         Some((t.pid, t.serial, t.at))
     }
 
+    /// `TERMINAL`: the session `leader` leads gets a terminal, whose signals arrive on `ch` (consumed).
+    fn terminal(&mut self, from: Pid, leader: Pid, ch: u64) -> Result<(), i32> {
+        let fail = |e: i32| {
+            sys::handle_close(ch);
+            Err(e)
+        };
+        // (whoever holds the other end signals the session's foreground: the system's own services alone set one up)
+        if self.table.info(from).map(|i| i.scope) != Some(ROOT_SCOPE) {
+            return fail(status::DENIED);
+        }
+        let Some((end_koid, peer)) = self.free_end(ch) else {
+            return fail(status::BAD_REQUEST);
+        };
+        // (the server clears the bits on its own end, and hears of the other end's closing)
+        let Ok(basic) = sys::handle_basic(ch) else {
+            return fail(status::BAD_REQUEST);
+        };
+        let needed = u64::from(Rights::SIGNAL.0 | Rights::WAIT.0);
+        if basic.kind != kind::CHANNEL || basic.rights & needed != needed || peer == 0 {
+            return fail(status::BAD_REQUEST);
+        }
+        if self.terminals.reserve(1).is_err() || self.ends.try_insert(end_koid).is_err() {
+            return fail(status::NO_MEMORY);
+        }
+        let term = match self.table.open_terminal(leader) {
+            Ok(t) => t,
+            Err(e) => {
+                self.ends.remove(&end_koid);
+                return fail(status_of(e));
+            }
+        };
+        let b = sys::port_bind(
+            self.core.port(),
+            ch,
+            proto::pid::ttysig::ALL | signals::PEER_CLOSED,
+            TTY_KEY | term,
+        );
+        if b.status != 0 {
+            self.table.close_terminal(term);
+            self.ends.remove(&end_koid);
+            return fail(status::NO_MEMORY);
+        }
+        self.terminals
+            .insert_reserved(term, (ch, end_koid))
+            .map(drop)
+            .reserved();
+        Ok(())
+    }
+
     /// `LISTEN`: both handles are consumed.
     fn listen(&mut self, me: Pid, held: u64, life: u64) -> Result<(), i32> {
         let ids = sys::koids(held);
@@ -1267,6 +1323,53 @@ impl Pidd {
             .map(drop)
             .reserved();
         Ok(())
+    }
+
+    /// The terminal's channel has something to say: the keys pressed on it, a hang-up, or its end.
+    fn terminal_signals(&mut self, term: TermId) {
+        use proto::pid::ttysig;
+        let Some(&(ch, end_koid)) = self.terminals.get(&term) else {
+            return;
+        };
+        let seen = sys::object_signals(ch).a1 as u32;
+        let asked = seen & ttysig::ALL;
+        if asked != 0 {
+            // (cleared before it is acted on: what is set from here on is another packet)
+            sys::object_signal(ch, asked, 0);
+        }
+        // (the escape key first: it is what gets a user out of the rest)
+        for (bit, key) in [
+            (ttysig::KILL, Key::Kill),
+            (ttysig::INT, Key::Int),
+            (ttysig::QUIT, Key::Quit),
+            (ttysig::TSTP, Key::Tstp),
+        ] {
+            if asked & bit != 0 {
+                self.table.tty_signal(term, key);
+            }
+        }
+        if asked & ttysig::HUP != 0 {
+            if let Some((leader, act)) = self.table.tty_hangup(term) {
+                self.act(leader, act);
+            }
+        }
+        if seen & signals::PEER_CLOSED != 0 {
+            sys::port_unbind(self.core.port(), TTY_KEY | term);
+            sys::handle_close(ch);
+            self.ends.remove(&end_koid);
+            self.terminals.remove(&term);
+            self.table.close_terminal(term);
+        }
+    }
+
+    /// One slice of what the table has queued for groups: the terminal's signals and those of orphaned groups.
+    fn signal_groups(&mut self) {
+        for _ in 0..MEMBERS_A_TURN {
+            let Some((pid, act)) = self.table.tty_step() else {
+                return;
+            };
+            self.act(pid, act);
+        }
     }
 
     /// Forget who listens on the end of koid `koid`.
@@ -1727,6 +1830,39 @@ impl Pidd {
                 };
                 done(self, res);
             }
+            op::TERMINAL => {
+                let res = self.terminal(me, r.a, hs[0]);
+                done(self, res);
+            }
+            op::TCSETPGRP => {
+                match self
+                    .table
+                    .tcsetpgrp(me, r.a, r.flags & pid::tcset::BLOCKS_TTOU != 0)
+                {
+                    Ok(Tcset::Set(_)) => done(self, Ok(())),
+                    Ok(Tcset::Background) => {
+                        // (before the answer: a caller that SIGTTOU stops parks as its call returns, and one that catches it finds it there)
+                        self.signal_groups();
+                        self.pump();
+                        done(self, Err(status::BACKGROUND));
+                    }
+                    Err(e) => done(self, Err(status_of(e))),
+                }
+            }
+            op::TCGETPGRP => {
+                let res = self.table.tcgetpgrp(me).map_err(status_of);
+                let st = res.err().unwrap_or(status::OK);
+                let a = res.unwrap_or(0);
+                self.reply(
+                    rq,
+                    txid,
+                    st,
+                    Answer {
+                        a,
+                        ..Answer::default()
+                    },
+                );
+            }
             _ => denied(self),
         }
     }
@@ -1894,6 +2030,7 @@ impl Service for Pidd {
                 sys::port_unbind(self.core.port(), key);
                 self.table.writable(pid);
             }
+            k if k == TTY_KEY & KIND => self.terminal_signals(key & !KIND),
             k if k == LISTEN_KEY & KIND => {
                 if let Some(&koid) = self.listener_numbers.get(&(key & !KIND)) {
                     self.unlisten(koid);
@@ -1910,7 +2047,11 @@ impl Service for Pidd {
     }
 
     fn next_deadline(&mut self) -> Option<u64> {
-        if self.table.busy() || self.table.owed() || !self.walks.is_empty() {
+        if self.table.busy()
+            || self.table.owed()
+            || self.table.signalling()
+            || !self.walks.is_empty()
+        {
             Some(0)
         } else {
             None
@@ -1921,6 +2062,7 @@ impl Service for Pidd {
         if self.table.busy() {
             with_table(self, |t, gone| t.step(ORPHANS_A_TURN, gone));
         }
+        self.signal_groups();
         self.walk();
         self.pump();
     }
@@ -1963,6 +2105,7 @@ pub fn app_main() -> i32 {
         tickets: FMap::new(),
         ticket_numbers: FMap::new(),
         next_ticket: 1,
+        terminals: FMap::new(),
         listeners: FMap::new(),
         listener_numbers: FMap::new(),
     };

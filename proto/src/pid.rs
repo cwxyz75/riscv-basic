@@ -31,6 +31,9 @@
 //! | `PIDFD` | a process | | `a`: PID | handle: the process (INSPECT, WAIT, TRANSFER, DUPLICATE); `x[0]`, `x[1]`: the PID's koid, low and high (below) |
 //! | `TICKET` | a process | the server's end of a ticket | `x[0]`: the koid of the end the ticket is to arrive at | |
 //! | `WHO` | a process | the ticket | `x[0]`: the koid of the end it arrived at | `a`: the PID that asked for it, if it was for that end, it still lives and the caller's view holds it |
+//! | `TERMINAL` | a root-scope process (`sessiond`) | the server's end of the terminal's channel ([`ttysig`]) | `a`: the PID of a session leader: its session gets the terminal (`TIOCSCTTY`), its group the foreground | |
+//! | `TCSETPGRP` | a process | | `a`: a group of the caller's session: it is the terminal's foreground group; flags [`tcset`] | |
+//! | `TCGETPGRP` | a process | | | `a`: the foreground group (0: not in view) |
 //! | `EXEC_PREPARE` | a process | the server's end of the new program's connection | | |
 //! | `EXEC_COMMIT` | a process | the new process (with `BIND`'s rights), then its strings' VMO with [`exec::STRINGS`] | `flags`; `a`: argc, `b`: envc, `x[0]`: the new program's blocked set, `x[1]`: the signals the caller had taken and not delivered, `x[2]`: the strings' bytes | |
 //! | `EXEC_ABORT` | a process | | | |
@@ -126,6 +129,23 @@ pub mod op {
     /// `x[0]` a real-time signal, `x[1]` how many records of the batch of it that was written here were taken: the batch is given
     /// back (before `EXEC_COMMIT`). Written and not answered.
     pub const RETURN: u16 = 31;
+    pub const TERMINAL: u16 = 32;
+    pub const TCSETPGRP: u16 = 33;
+    pub const TCGETPGRP: u16 = 34;
+}
+
+/// **The terminal's channel** (SGN10): one end is `consoled`'s, the other `pidd`'s ([`op::TERMINAL`]). No message is written on it. `consoled`
+/// sets these user bits on `pidd`'s end (`object_signal_peer`, which is never refused and never full, so a key's signal is never lost) and
+/// `pidd` clears them and sends the signal to the terminal's foreground process group. A bit set twice before `pidd` looks is one signal.
+pub mod ttysig {
+    /// The terminal hung up: SIGHUP to the session's leader and the foreground group, then SIGCONT to their stopped members.
+    pub const HUP: u32 = 1 << 24;
+    pub const INT: u32 = 1 << 25;
+    pub const QUIT: u32 = 1 << 26;
+    pub const TSTP: u32 = 1 << 27;
+    /// The escape key: SIGKILL to the foreground group, never to the session leader's.
+    pub const KILL: u32 = 1 << 28;
+    pub const ALL: u32 = HUP | INT | QUIT | TSTP | KILL;
 }
 
 /// The flags of `REAP`.
@@ -244,9 +264,8 @@ pub mod push {
     pub const STOPPED: i32 = 5;
     /// `a`: the child.
     pub const CONTINUED: i32 = 6;
-    /// `a`: the child (reserved with [`super::reserve::WATCH_INT`]), `b`: 1 if it now handles or ignores SIGINT.
-    pub const INT: i32 = 7;
     /// `a`: the child, `b`: its process group now.
+    /// (7 was the report of a child that handles SIGINT, retired by SGN10.)
     pub const MOVED: i32 = 8;
     /// `a`: a reservation `CHILDREN` told of that was not used: there is no such child.
     pub const GONE: i32 = 9;
@@ -259,7 +278,7 @@ pub mod push {
 pub mod hello {
     /// The request carries the caller's signal sets: a program's start is one call.
     pub const SETS: u16 = 1;
-    /// The caller reads no events of its children (it waits on their handles): it is written none but [`super::push::INT`].
+    /// The caller reads no events of its children (it waits on their handles): it is written none.
     pub const NO_EVENTS: u16 = 2;
 }
 
@@ -274,8 +293,8 @@ pub mod reserve {
     pub const NEW_SESSION: u16 = 4;
     /// The server reaps it when it ends.
     pub const AUTOREAP: u16 = 8;
-    /// Tell the parent when the child starts or stops handling SIGINT.
-    pub const WATCH_INT: u16 = 16;
+    /// The new process ignores and blocks nothing, whatever its parent does.
+    pub const DEFAULTS: u16 = 16;
 }
 
 /// Statuses (0 is success).
@@ -299,6 +318,18 @@ pub mod status {
     pub const NEED_STASH: i32 = 9;
     /// `QUEUE`: the sender cannot pay for one more queued signal (EAGAIN).
     pub const LIMIT: i32 = 10;
+    /// The caller's session has no controlling terminal (ENOTTY).
+    pub const NO_TERMINAL: i32 = 11;
+    /// `TCSETPGRP` from a background group: SIGTTOU was sent to it; ask again once it goes on (EINTR where it is caught).
+    pub const BACKGROUND: i32 = 12;
+    /// `TCSETPGRP` from an orphaned background group, which no signal could ever set going again (EIO).
+    pub const ORPHANED: i32 = 13;
+}
+
+/// Flags of [`op::TCSETPGRP`].
+pub mod tcset {
+    /// The calling thread blocks SIGTTOU: from the background the call is let through and no signal is sent.
+    pub const BLOCKS_TTOU: u16 = 1;
 }
 
 pub mod disposition {

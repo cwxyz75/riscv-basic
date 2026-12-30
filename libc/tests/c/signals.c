@@ -315,6 +315,46 @@ int signals_test(int argc, char **argv) {
         write(1, "survived\n", 9);
         return 0;
     }
+    /* the foreground group is this program's (SGN10): tcsetpgrp by the shell, read back through tcgetpgrp */
+    if (argc > 2 && strcmp(argv[2], "foreground") == 0) {
+        int g = -1;
+        printf("foreground %d %d\n", tcgetpgrp(0) == getpgrp(), ioctl(0, TIOCGPGRP, &g) == 0 && g == getpgrp());
+        printf("own group %d\n", tcsetpgrp(0, getpgrp()));
+        printf("no such group %d\n", tcsetpgrp(0, 999999) == -1 && errno == EPERM);
+        return 0;
+    }
+    /* a program in raw mode that blocks every signal: only the escape key ends it (SGN10, OD436) */
+    if (argc > 2 && strcmp(argv[2], "deaf") == 0) {
+        struct termios t;
+        sigset_t all;
+        sigfillset(&all);
+        sigprocmask(SIG_BLOCK, &all, NULL);
+        tcgetattr(0, &t);
+        t.c_lflag &= ~(ICANON | ECHO | ISIG);
+        t.c_cc[VMIN] = 1;
+        tcsetattr(0, TCSANOW, &t);
+        write(1, "deaf\n", 5);
+        for (;;) {
+            char c;
+            if (read(0, &c, 1) == 1) printf("byte %d\n", c);
+            fflush(stdout);
+        }
+    }
+    /* a program and its child, both in the job's group: Ctrl-C ends both */
+    if (argc > 2 && strcmp(argv[2], "with-child") == 0) {
+        pid_t c = fork();
+        if (c < 0) return 1;
+        if (c > 0) write(2, "ready\n", 6);
+        for (;;) pause();
+    }
+    /* a program that leaves the job's group for one of its own and takes the terminal with it (SGN10): `fg` still finds it */
+    if (argc > 2 && strcmp(argv[2], "own-group") == 0) {
+        signal(SIGTTOU, SIG_IGN);
+        if (setpgid(0, 0) != 0) { fprintf(stderr, "setpgid %d\n", errno); return 1; }
+        if (tcsetpgrp(2, getpgrp()) != 0) { fprintf(stderr, "tcsetpgrp %d\n", errno); return 1; }
+        write(2, "own\n", 4);
+        for (;;) pause();
+    }
     /* a program that ignores SIGINT and never waits: Ctrl-C cannot end it, Ctrl-\\ does (T149) */
     if (argc > 2 && strcmp(argv[2], "int-hold") == 0) {
         signal(SIGINT, SIG_IGN);

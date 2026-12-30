@@ -8,8 +8,8 @@ EXACT output with expectations derived by hand from S4-SPEC.md section 8 (not fr
 - echo happens in the console server, line by line, before the client sees the line;
 - backspace and Ctrl-U erase on the terminal (`BS SP BS` per erased character);
 - the client's `\\n` becomes `\\r\\n` on the wire (the harness strips the CR of CRLF);
-- Ctrl-C echoes `^C`, kills the registered job (exit code -130), and wakes the client even
-  when no job runs; Ctrl-C mid-line abandons the line;
+- Ctrl-C echoes `^C`, is no byte, and tells the owner of the terminal; Ctrl-C mid-line abandons the line
+  (what the key does to the foreground group is `s4e_shell_test.py`'s);
 - Ctrl-D mid-line is ignored; Ctrl-D on an empty line is end of input for the client;
 - output beyond the queue bound drops the oldest bytes and says so, with exact accounting;
 - the session ends cleanly and the kernel's verdict lines follow.
@@ -56,14 +56,6 @@ def main():
     # Ctrl-C in the middle of a line abandons it
     s.step(b"partial\x03", [b"partial^C", b"interrupt"], "Ctrl-C mid-line")
     s.step(b"after\n", [b"after", b"got: after"], "the editor is clean after Ctrl-C")
-    # a foreground job: registered, then killed by Ctrl-C with exit code -130
-    s.step(b"spin\n", [b"spin", b"spin: started"], "starting and registering a job")
-    s.step(b"\x03", [b"^C", b"interrupt", b"job: exit -130"], "Ctrl-C kills the job")
-    # the job is gone and the console still works
-    s.step(b"again\n", [b"again", b"got: again"], "the console after a kill")
-    # a second job, killed the same way (the registration slot is reusable)
-    s.step(b"spin\n", [b"spin", b"spin: started"], "a second job")
-    s.step(b"\x03", [b"^C", b"interrupt", b"job: exit -130"], "Ctrl-C kills the second job")
     # output flood: far more than the queue, the socket and the serial line's pace can take (the
     # bridge moves 256 bytes a tick, so some bytes are dropped on any host speed); every byte is either shown or counted as dropped
     s.p.stdin.write(b"flood\n")

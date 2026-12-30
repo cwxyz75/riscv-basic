@@ -33,7 +33,9 @@ pub const PID_LIMIT: Pid = 1 << 22;
 pub const MAX_DEPTH: usize = 32;
 /// The first process: `init`, in the root scope.
 pub const INIT: Pid = 1;
+const SIGHUP: u32 = 1;
 const SIGINT: u32 = 2;
+const SIGQUIT: u32 = 3;
 const SIGCHLD: u32 = 17;
 const SIGKILL: u32 = 9;
 const SIGCONT: u32 = 18;
@@ -60,8 +62,8 @@ pub mod flags {
     pub const NEW_SESSION: u16 = 4;
     /// Nobody will reap it: it goes when it ends.
     pub const AUTOREAP: u16 = 8;
-    /// The parent is told when the process starts or stops handling SIGINT (a shell, which keeps such a program off the console's kill list).
-    pub const WATCH_INT: u16 = 16;
+    /// The new process ignores and blocks nothing, whatever its parent does (a shell's programs, for what an interactive shell ignores).
+    pub const DEFAULTS: u16 = 16;
     pub const ALL: u16 = 31;
 }
 
@@ -79,7 +81,54 @@ pub enum Error {
     Permission,
     /// `setpgid` of a child that runs its own image (EACCES).
     Access,
+    /// The caller's session has no controlling terminal (ENOTTY).
+    NoTerminal,
+    /// `tcsetpgrp` from a background group that is orphaned: no SIGTTOU may stop it (EIO).
+    Orphaned,
 }
+
+/// A terminal's number (never 0, never used again).
+pub type TermId = u64;
+
+/// A key of the terminal, or what else it does to the foreground group ([`Table::tty_signal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    /// INTR: SIGINT.
+    Int,
+    /// SIGQUIT.
+    Quit,
+    /// SUSP: SIGTSTP.
+    Tstp,
+    /// The escape key (OD436): SIGKILL, never to the session leader's group.
+    Kill,
+}
+
+/// What [`Table::tcsetpgrp`] came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tcset {
+    /// The group is the terminal's foreground group.
+    Set(TermId),
+    /// The caller is in the background: SIGTTOU is queued for its group ([`Table::tty_step`]) and nothing changed.
+    Background,
+}
+
+/// What is queued for a group's members (`Group::due`).
+mod due {
+    /// SIGHUP, then SIGCONT to a stopped member (a hang-up).
+    pub const HUP: u8 = 1;
+    pub const INT: u8 = 2;
+    pub const QUIT: u8 = 4;
+    pub const TSTP: u8 = 8;
+    pub const KILL: u8 = 16;
+    pub const TTOU: u8 = 32;
+    /// Look for a member that keeps the group from being orphaned.
+    pub const CHECK: u8 = 64;
+    /// It is orphaned with stopped members: SIGHUP, then SIGCONT, to every member.
+    pub const ORPHAN: u8 = 128;
+}
+
+/// The most members [`Table::tcsetpgrp`] looks at to see whether the caller's group is orphaned.
+const ORPHAN_LOOK: usize = 256;
 
 impl From<NoMemory> for Error {
     fn from(_: NoMemory) -> Error {
@@ -156,11 +205,6 @@ pub enum Message {
         child: Pid,
         turn: u32,
     },
-    /// A child of a `WATCH_INT` reservation now handles (or ignores) SIGINT, or no longer does.
-    Int {
-        child: Pid,
-        handled: bool,
-    },
     /// A child is in this process group now.
     Moved {
         child: Pid,
@@ -192,7 +236,6 @@ mod news {
     pub const EXIT: u8 = 1;
     pub const STOP: u8 = 2;
     pub const CONT: u8 = 4;
-    pub const INT: u8 = 8;
     pub const MOVED: u8 = 16;
     pub const GONE: u8 = 32;
 }
@@ -270,7 +313,6 @@ struct Entry<T> {
     news_tail: Pid,
     /// What it has to be told (`tell`).
     tell: u8,
-    watch_int: bool,
     /// Between [`Table::exec_prepare`] and the end of that `exec`: nothing is written to a connection of it.
     execing: bool,
     /// An act that ends it has been answered: no `exec` is committed for it any more.
@@ -308,6 +350,32 @@ struct Group {
     members: FSet<Pid>,
     /// The session's other groups.
     link: Link<Pid>,
+    /// How many of its members are stopped.
+    stopped: u32,
+    /// The signals queued for its members ([`due`]) and those being given now, the last member served, and its place on the queue of
+    /// groups with something due (`Table::due_head`).
+    due: u8,
+    doing: u8,
+    cursor: Pid,
+    on_queue: bool,
+    queue: Link<Pid>,
+}
+
+impl Group {
+    fn new(sid: Pid, scope: ScopeId, members: FSet<Pid>, link: Link<Pid>) -> Group {
+        Group {
+            sid,
+            scope,
+            members,
+            link,
+            stopped: 0,
+            due: 0,
+            doing: 0,
+            cursor: 0,
+            on_queue: false,
+            queue: Link::default(),
+        }
+    }
 }
 
 struct Session {
@@ -316,6 +384,9 @@ struct Session {
     /// ([`Entry::serial`]: a number let go and given again is another process).
     starter: Pid,
     starter_serial: u64,
+    /// Its controlling terminal (0: none) and the terminal's foreground group.
+    term: TermId,
+    fg: Pid,
 }
 
 struct Scope {
@@ -364,6 +435,12 @@ pub struct Table<T, Q = NoStash> {
     work: Cell<u64>,
     ready_head: Pid,
     ready_tail: Pid,
+    /// The terminals, each with its session.
+    terminals: FMap<TermId, Pid>,
+    next_term: TermId,
+    /// The groups with signals to give.
+    due_head: Pid,
+    due_tail: Pid,
 }
 
 fn bit(sig: u32) -> u64 {
@@ -411,6 +488,10 @@ impl<T, Q: Stash> Table<T, Q> {
             work: Cell::new(0),
             ready_head: 0,
             ready_tail: 0,
+            terminals: FMap::new(),
+            next_term: 1,
+            due_head: 0,
+            due_tail: 0,
         };
         t.entries.reserve(1)?;
         t.groups.reserve(1)?;
@@ -440,19 +521,15 @@ impl<T, Q: Stash> Table<T, Q> {
                 group_head: INIT,
                 starter: INIT,
                 starter_serial: 0,
+                term: 0,
+                fg: 0,
             },
         );
         let mut members = FSet::new();
         members.try_insert(INIT)?;
-        let _ = t.groups.insert_reserved(
-            INIT,
-            Group {
-                sid: INIT,
-                scope: ROOT_SCOPE,
-                members,
-                link: Link::default(),
-            },
-        );
+        let _ = t
+            .groups
+            .insert_reserved(INIT, Group::new(INIT, ROOT_SCOPE, members, Link::default()));
         let _ = t.entries.insert_reserved(
             INIT,
             Entry {
@@ -490,7 +567,6 @@ impl<T, Q: Stash> Table<T, Q> {
                 news_head: 0,
                 news_tail: 0,
                 tell: 0,
-                watch_int: false,
                 execing: false,
                 killed: false,
                 no_events: true,
@@ -631,7 +707,9 @@ impl<T, Q: Stash> Table<T, Q> {
         }
         let (mut pgid, mut sid, pscope) = (p.pgid, p.sid, p.scope);
         let fork = fl & flags::FORK != 0;
-        let (caught, ignored, blocked) = (if fork { p.caught } else { 0 }, p.ignored, p.blocked);
+        let keep = fl & flags::DEFAULTS == 0;
+        let caught = if fork && keep { p.caught } else { 0 };
+        let (ignored, blocked) = if keep { (p.ignored, p.blocked) } else { (0, 0) };
         let s = self.scope(pscope).ok_or(Error::NoProcess)?;
         let (depth, mut ancestors) = (s.depth as usize, s.ancestors);
         let new_scope = fl & flags::NEW_SCOPE != 0;
@@ -711,17 +789,13 @@ impl<T, Q: Stash> Table<T, Q> {
                     group_head: pid,
                     starter: parent,
                     starter_serial,
+                    term: 0,
+                    fg: 0,
                 },
             );
-            let _ = self.groups.insert_reserved(
-                pid,
-                Group {
-                    sid: pid,
-                    scope,
-                    members: new_members,
-                    link: Link::default(),
-                },
-            );
+            let _ = self
+                .groups
+                .insert_reserved(pid, Group::new(pid, scope, new_members, Link::default()));
         }
         let _ = self.entries.insert_reserved(
             pid,
@@ -760,7 +834,6 @@ impl<T, Q: Stash> Table<T, Q> {
                 news_head: 0,
                 news_tail: 0,
                 tell: 0,
-                watch_int: fl & flags::WATCH_INT != 0,
                 execing: false,
                 killed: false,
                 no_events: false,
@@ -785,6 +858,7 @@ impl<T, Q: Stash> Table<T, Q> {
         if let Some(g) = self.groups.get_mut(&pgid) {
             let _ = g.members.insert_reserved(pid);
         }
+        self.linked(pid);
         let mut head = self.scopes.get(&scope).map_or(0, |s| s.member_head);
         push_front!(self.entries, head, pid, member);
         if let Some(s) = self.scopes.get_mut(&scope) {
@@ -871,9 +945,16 @@ impl<T, Q: Stash> Table<T, Q> {
         else {
             return false;
         };
-        (e.state, e.code, e.bound) = (State::Exited(code), code, true);
-        let scope = e.scope;
+        let (scope, pgid) = (e.scope, e.pgid);
+        // (a reservation is a link of its group to its parent's, as a process is)
+        let was_link = self.links(pid);
+        if let Some(e) = self.entry_mut(pid) {
+            (e.state, e.code, e.bound) = (State::Exited(code), code, true);
+        }
         self.count(scope, 1, 0, pid);
+        if was_link {
+            self.check_orphaned(pgid);
+        }
         true
     }
 
@@ -973,6 +1054,15 @@ impl<T, Q: Stash> Table<T, Q> {
             return;
         };
         let was_running = e.state == State::Running;
+        let (was_stopped, pgid, sid) = (e.stopped, e.pgid, e.sid);
+        let parent = e.ppid;
+        // (was it what kept its group from being orphaned?)
+        let was_link = self.entry(parent).is_some_and(|p| {
+            !matches!(p.state, State::Exited(_)) && p.sid == sid && p.pgid != pgid
+        });
+        let Some(e) = self.entry_mut(pid) else {
+            return;
+        };
         e.state = State::Exited(code.unwrap_or(0));
         e.code = code.unwrap_or(0);
         e.stopped = false;
@@ -991,6 +1081,14 @@ impl<T, Q: Stash> Table<T, Q> {
             let _ = self.queues.push_purge(item);
         }
         self.unready(pid);
+        if was_stopped {
+            if let Some(g) = self.groups.get_mut(&pgid) {
+                g.stopped = g.stopped.saturating_sub(1);
+            }
+        }
+        if was_link {
+            self.check_orphaned(pgid);
+        }
         if was_running {
             self.count(scope, 0, -1, 0);
         }
@@ -1088,9 +1186,14 @@ impl<T, Q: Stash> Table<T, Q> {
         if !empty {
             return;
         }
+        self.unqueue(pgid);
         let Some(g) = self.groups.remove(&pgid) else {
             return;
         };
+        // (the number is free again: a terminal that still held it would reach whatever group, of whatever session, gets it next)
+        if let Some(s) = self.sessions.get_mut(&g.sid).filter(|s| s.fg == pgid) {
+            s.fg = 0;
+        }
         if g.link.prev != 0 {
             if let Some(x) = self.groups.get_mut(&g.link.prev) {
                 x.link.next = g.link.next;
@@ -1104,7 +1207,9 @@ impl<T, Q: Stash> Table<T, Q> {
             }
         }
         if self.sessions.get(&g.sid).is_some_and(|s| s.group_head == 0) {
-            self.sessions.remove(&g.sid);
+            if let Some(s) = self.sessions.remove(&g.sid) {
+                self.terminals.remove(&s.term);
+            }
         }
     }
 
@@ -1158,6 +1263,7 @@ impl<T, Q: Stash> Table<T, Q> {
                 break;
             };
             let (child, sid, doomed, next) = (d.child_head, d.sid, d.doomed, d.orphaning);
+            let dead_group = d.pgid;
             if child == 0 {
                 self.orphaning = next;
                 if next == 0 {
@@ -1184,13 +1290,16 @@ impl<T, Q: Stash> Table<T, Q> {
                 break;
             };
             let (link, exited) = (c.sibling, matches!(c.state, State::Exited(_)));
+            let lost = (!exited && c.sid == sid && c.pgid != dead_group).then_some(c.pgid);
             c.ppid = heir;
             // (an heir that hears of no children reaps none)
             c.autoreap |= unwanted;
-            c.watch_int = false;
             c.tell |= tell::PPID;
             self.unlink_child(dead, link);
             self.link_child(heir, child);
+            if let Some(g) = lost {
+                self.check_orphaned(g);
+            }
             if unused {
                 self.end(child, None, released);
             } else if exited {
@@ -1229,7 +1338,6 @@ impl<T, Q: Stash> Table<T, Q> {
     ) -> Result<(), Error> {
         let never = bit(SIGKILL) | bit(SIGSTOP);
         let e = self.entry_mut(pid).ok_or(Error::NoProcess)?;
-        let was = (e.caught | e.ignored) & bit(SIGINT) != 0;
         // (POSIX: a signal that is now ignored and was not is discarded, blocked or not)
         let newly = ignored & !never & !e.ignored;
         e.pending &= !(newly & !RT_BITS);
@@ -1237,11 +1345,6 @@ impl<T, Q: Stash> Table<T, Q> {
         e.caught = caught & !never;
         e.ignored = ignored & !never;
         e.blocked = blocked & !never;
-        let is = (e.caught | e.ignored) & bit(SIGINT) != 0;
-        let (watch, ppid) = (e.watch_int, e.ppid);
-        if watch && was != is {
-            self.add_news(ppid, pid, news::INT);
-        }
         // (the queued ones; and what was kept for a mask that no longer blocks it)
         let gone = (newly | ignored & !blocked) & RT_BITS;
         self.discard(pid, gone);
@@ -1385,7 +1488,6 @@ impl<T, Q: Stash> Table<T, Q> {
         let never = bit(SIGKILL) | bit(SIGSTOP);
         let before = self.next_serial;
         let e = self.entry_mut(pid).ok_or(Error::NoProcess)?;
-        let was = (e.caught | e.ignored) & bit(SIGINT) != 0;
         e.caught = 0;
         e.blocked = blocked & !never;
         e.pending |= pending & !never;
@@ -1398,11 +1500,6 @@ impl<T, Q: Stash> Table<T, Q> {
         e.image = true;
         e.execing = false;
         e.before = before;
-        let is = e.ignored & bit(SIGINT) != 0;
-        let (watch, ppid) = (e.watch_int, e.ppid);
-        if watch && was != is {
-            self.add_news(ppid, pid, news::INT);
-        }
         self.batches_unwritten(pid);
         self.mark_ready(pid);
         Ok(())
@@ -1574,7 +1671,14 @@ impl<T, Q: Stash> Table<T, Q> {
         e.stopped = stopped;
         e.stop_sig = sig as u8;
         (e.turn, e.took) = (e.turn.wrapping_add(1), false);
-        let ppid = e.ppid;
+        let (ppid, pgid) = (e.ppid, e.pgid);
+        if let Some(g) = self.groups.get_mut(&pgid) {
+            g.stopped = if stopped {
+                g.stopped + 1
+            } else {
+                g.stopped.saturating_sub(1)
+            };
+        }
         self.add_news(ppid, pid, if stopped { news::STOP } else { news::CONT });
         true
     }
@@ -1635,6 +1739,7 @@ impl<T, Q: Stash> Table<T, Q> {
             _ => return Err(Error::Permission),
         }
         // (the new group is made first: leaving the old one may end the session's last other group, not the session)
+        self.move_stopped(pid, old, pgid);
         self.leave_group(pid, old);
         if let Some(e) = self.entry_mut(pid) {
             e.pgid = pgid;
@@ -1642,6 +1747,7 @@ impl<T, Q: Stash> Table<T, Q> {
                 e.tell |= tell::PGRP;
             }
         }
+        self.linked(pid);
         self.moved(pid);
         self.mark_ready(pid);
         Ok(())
@@ -1700,15 +1806,9 @@ impl<T, Q: Stash> Table<T, Q> {
         let mut members = FSet::new();
         members.try_insert(pid)?;
         let next = self.sessions.get(&sid).map_or(0, |s| s.group_head);
-        let _ = self.groups.insert_reserved(
-            pid,
-            Group {
-                sid,
-                scope,
-                members,
-                link: Link { prev: 0, next },
-            },
-        );
+        let _ = self
+            .groups
+            .insert_reserved(pid, Group::new(sid, scope, members, Link { prev: 0, next }));
         if next != 0 {
             if let Some(g) = self.groups.get_mut(&next) {
                 g.link.prev = pid;
@@ -1737,6 +1837,10 @@ impl<T, Q: Stash> Table<T, Q> {
         let mut members = FSet::new();
         members.try_insert(pid)?;
         let scope = self.entry(pid).ok_or(Error::NoProcess)?.scope;
+        let stopped = self.entry(pid).is_some_and(|e| e.stopped);
+        if let Some(g) = self.groups.get_mut(&old) {
+            g.stopped = g.stopped.saturating_sub(u32::from(stopped));
+        }
         self.leave_group(pid, old);
         let _ = self.sessions.insert_reserved(
             pid,
@@ -1744,17 +1848,16 @@ impl<T, Q: Stash> Table<T, Q> {
                 group_head: pid,
                 starter,
                 starter_serial,
+                term: 0,
+                fg: 0,
             },
         );
-        let _ = self.groups.insert_reserved(
-            pid,
-            Group {
-                sid: pid,
-                scope,
-                members,
-                link: Link::default(),
-            },
-        );
+        let _ = self
+            .groups
+            .insert_reserved(pid, Group::new(pid, scope, members, Link::default()));
+        if let Some(g) = self.groups.get_mut(&pid) {
+            g.stopped = u32::from(stopped);
+        }
         if let Some(e) = self.entry_mut(pid) {
             (e.pgid, e.sid) = (pid, pid);
         }
@@ -1789,6 +1892,317 @@ impl<T, Q: Stash> Table<T, Q> {
             f(p);
         }
         None
+    }
+
+    // ---- the controlling terminal (POSIX's job control) and orphaned process groups ----
+
+    /// The session `leader` leads gets a terminal (`TIOCSCTTY`), with the leader's group in the foreground.
+    pub fn open_terminal(&mut self, leader: Pid) -> Result<TermId, Error> {
+        let e = self.entry(leader).ok_or(Error::NoProcess)?;
+        if e.sid != leader || matches!(e.state, State::Exited(_)) {
+            return Err(Error::Permission);
+        }
+        if self.sessions.get(&leader).is_none_or(|s| s.term != 0) {
+            return Err(Error::Permission);
+        }
+        self.terminals.reserve(1)?;
+        let term = self.next_term;
+        self.next_term += 1;
+        let _ = self.terminals.insert_reserved(term, leader);
+        if let Some(s) = self.sessions.get_mut(&leader) {
+            (s.term, s.fg) = (term, leader);
+        }
+        Ok(term)
+    }
+
+    /// The terminal is gone: its session has none.
+    pub fn close_terminal(&mut self, term: TermId) {
+        if let Some(sid) = self.terminals.remove(&term) {
+            if let Some(s) = self.sessions.get_mut(&sid) {
+                (s.term, s.fg) = (0, 0);
+            }
+        }
+    }
+
+    /// The terminal's session and foreground group.
+    pub fn terminal(&self, term: TermId) -> Option<(Pid, Pid)> {
+        let sid = *self.terminals.get(&term)?;
+        self.sessions.get(&sid).map(|s| (sid, s.fg))
+    }
+
+    /// The caller's terminal and its foreground group (0: one the caller does not see; [`PID_LIMIT`], a number no group has, when
+    /// the foreground group is gone).
+    pub fn tcgetpgrp(&self, caller: Pid) -> Result<Pid, Error> {
+        let sid = self.entry(caller).ok_or(Error::NoProcess)?.sid;
+        let s = self.sessions.get(&sid).filter(|s| s.term != 0);
+        let fg = s.ok_or(Error::NoTerminal)?.fg;
+        if fg == 0 {
+            return Ok(PID_LIMIT);
+        }
+        let hidden = self
+            .groups
+            .get(&fg)
+            .is_some_and(|g| !self.group_sees(caller, g));
+        Ok(if hidden { 0 } else { fg })
+    }
+
+    /// `caller` makes `pgrp` the foreground group of its session's terminal. From the background it gets SIGTTOU unless it ignores or
+    /// blocks that signal (POSIX). `blocks`: the calling thread blocks it, which the sets alone do not say (a caught signal is never
+    /// reported blocked, and `blocked` is what every thread blocks).
+    pub fn tcsetpgrp(&mut self, caller: Pid, pgrp: Pid, blocks: bool) -> Result<Tcset, Error> {
+        let e = self.entry(caller).ok_or(Error::NoProcess)?;
+        let quiet = blocks || (e.ignored | e.blocked) & bit(SIGTTOU) != 0;
+        let (sid, own) = (e.sid, e.pgid);
+        let s = self.sessions.get(&sid).filter(|s| s.term != 0);
+        let (term, fg) = s.map(|s| (s.term, s.fg)).ok_or(Error::NoTerminal)?;
+        if pgrp == 0 || pgrp >= PID_LIMIT {
+            return Err(Error::BadArgument);
+        }
+        // (a group of this session that the caller sees)
+        if self
+            .groups
+            .get(&pgrp)
+            .is_none_or(|g| g.sid != sid || !self.group_sees(caller, g))
+        {
+            return Err(Error::Permission);
+        }
+        if own != fg && !quiet {
+            if self.orphaned(caller, own) {
+                return Err(Error::Orphaned);
+            }
+            // (one that is on its way is not sent again, or the group would stop anew just after it went on)
+            if self
+                .groups
+                .get(&own)
+                .is_some_and(|g| (g.due | g.doing) & due::TTOU == 0)
+            {
+                self.queue_due(own, due::TTOU);
+            }
+            return Ok(Tcset::Background);
+        }
+        if let Some(s) = self.sessions.get_mut(&sid) {
+            s.fg = pgrp;
+        }
+        Ok(Tcset::Set(term))
+    }
+
+    /// A key of the terminal: its signal is queued for the foreground group. The escape key never reaches the session leader's group.
+    pub fn tty_signal(&mut self, term: TermId, key: Key) {
+        let Some((sid, fg)) = self.terminal(term) else {
+            return;
+        };
+        let what = match key {
+            Key::Int => due::INT,
+            Key::Quit => due::QUIT,
+            Key::Tstp => due::TSTP,
+            Key::Kill if fg == sid => return,
+            Key::Kill => due::KILL,
+        };
+        self.queue_due(fg, what);
+    }
+
+    /// The terminal hung up: SIGHUP to the session's leader and the foreground group, then SIGCONT to those of them that are stopped. The
+    /// group's is queued; what is to be done to a leader outside it is answered.
+    pub fn tty_hangup(&mut self, term: TermId) -> Option<(Pid, Act)> {
+        let (sid, fg) = self.terminal(term)?;
+        self.queue_due(fg, due::HUP);
+        if self.entry(sid).is_none_or(|e| e.pgid == fg) {
+            return None;
+        }
+        Some((sid, self.hup_cont(sid)))
+    }
+
+    /// SIGHUP, then SIGCONT if it is stopped.
+    fn hup_cont(&mut self, pid: Pid) -> Act {
+        let stopped = self.entry(pid).is_some_and(|e| e.stopped);
+        let hup = self.raise(pid, SIGHUP);
+        if !stopped {
+            return hup;
+        }
+        self.raise(pid, SIGCONT)
+    }
+
+    /// Does `pid` keep its group from being orphaned: a live process whose live parent is in its session and another group.
+    fn links(&self, pid: Pid) -> bool {
+        let Some(e) = self.entry(pid) else {
+            return false;
+        };
+        !matches!(e.state, State::Exited(_))
+            && self.entry(e.ppid).is_some_and(|p| {
+                !matches!(p.state, State::Exited(_)) && p.sid == e.sid && p.pgid != e.pgid
+            })
+    }
+
+    /// `pid` has joined its group: a check of that group for being orphaned is moot if it links it.
+    fn linked(&mut self, pid: Pid) {
+        let Some(pgid) = self.entry(pid).map(|e| e.pgid) else {
+            return;
+        };
+        if self
+            .groups
+            .get(&pgid)
+            .is_some_and(|g| (g.due | g.doing) & due::CHECK != 0)
+            && self.links(pid)
+        {
+            if let Some(g) = self.groups.get_mut(&pgid) {
+                g.due &= !due::CHECK;
+                g.doing &= !due::CHECK;
+            }
+        }
+    }
+
+    /// Whether `caller`'s group `pgid` is orphaned, as far as the caller and the first [`ORPHAN_LOOK`] members show (a longer group is
+    /// taken not to be).
+    fn orphaned(&self, caller: Pid, pgid: Pid) -> bool {
+        if self.links(caller) {
+            return false;
+        }
+        let Some(g) = self.groups.get(&pgid) else {
+            return false;
+        };
+        g.members.len() <= ORPHAN_LOOK && !g.members.iter().any(|&m| self.links(m))
+    }
+
+    /// An exit took a link of group `pgid` away: if it has stopped members, it is looked at.
+    fn check_orphaned(&mut self, pgid: Pid) {
+        if self.groups.get(&pgid).is_some_and(|g| g.stopped > 0) {
+            self.queue_due(pgid, due::CHECK);
+        }
+    }
+
+    fn move_stopped(&mut self, pid: Pid, from: Pid, to: Pid) {
+        if !self.entry(pid).is_some_and(|e| e.stopped) {
+            return;
+        }
+        if let Some(g) = self.groups.get_mut(&from) {
+            g.stopped = g.stopped.saturating_sub(1);
+        }
+        if let Some(g) = self.groups.get_mut(&to) {
+            g.stopped += 1;
+        }
+    }
+
+    fn queue_due(&mut self, pgid: Pid, what: u8) {
+        let tail = self.due_tail;
+        let Some(g) = self.groups.get_mut(&pgid) else {
+            return;
+        };
+        g.due |= what;
+        if g.on_queue {
+            return;
+        }
+        g.on_queue = true;
+        g.queue = Link {
+            prev: tail,
+            next: 0,
+        };
+        if let Some(t) = self.groups.get_mut(&tail) {
+            t.queue.next = pgid;
+        } else {
+            self.due_head = pgid;
+        }
+        self.due_tail = pgid;
+    }
+
+    fn unqueue(&mut self, pgid: Pid) {
+        let Some(g) = self.groups.get_mut(&pgid).filter(|g| g.on_queue) else {
+            return;
+        };
+        g.on_queue = false;
+        (g.due, g.doing) = (0, 0);
+        let link = g.queue;
+        if let Some(x) = self.groups.get_mut(&link.prev) {
+            x.queue.next = link.next;
+        } else {
+            self.due_head = link.next;
+        }
+        if let Some(x) = self.groups.get_mut(&link.next) {
+            x.queue.prev = link.prev;
+        } else {
+            self.due_tail = link.prev;
+        }
+    }
+
+    /// Whether any group has signals to be given ([`Table::tty_step`]).
+    pub fn signalling(&self) -> bool {
+        self.due_head != 0
+    }
+
+    /// Give one member of one group what is queued for the group, and answer what is to be done to it. `None`: nothing is queued.
+    /// Nothing is allocated, and a signal queued again while its group is being served is served again after.
+    pub fn tty_step(&mut self) -> Option<(Pid, Act)> {
+        loop {
+            let pgid = self.due_head;
+            if pgid == 0 {
+                return None;
+            }
+            let g = self.groups.get_mut(&pgid)?;
+            if g.doing == 0 {
+                // (nothing left: a check that found its link ends here)
+                if g.due == 0 {
+                    self.unqueue(pgid);
+                    continue;
+                }
+                (g.doing, g.due, g.cursor) = (g.due, 0, 0);
+            }
+            let next = g
+                .members
+                .range((
+                    core::ops::Bound::Excluded(g.cursor),
+                    core::ops::Bound::Unbounded,
+                ))
+                .next()
+                .copied();
+            let (doing, stopped) = (g.doing, g.stopped);
+            let Some(pid) = next else {
+                // (every member has been served; a look that found no link signals them all)
+                g.doing = 0;
+                let orphaned = doing & due::CHECK != 0 && stopped > 0;
+                if orphaned {
+                    g.due |= due::ORPHAN;
+                }
+                // (to the back of the queue if more came meanwhile)
+                let more = g.due;
+                self.unqueue(pgid);
+                if more != 0 {
+                    self.queue_due(pgid, more);
+                }
+                continue;
+            };
+            g.cursor = pid;
+            self.touch();
+            if doing & due::CHECK != 0 && self.links(pid) {
+                if let Some(g) = self.groups.get_mut(&pgid) {
+                    g.doing &= !due::CHECK;
+                }
+            }
+            return Some((pid, self.serve(pid, doing)));
+        }
+    }
+
+    /// The signals of `doing` for one member: an end of the process wins over a stop or a going on.
+    fn serve(&mut self, pid: Pid, doing: u8) -> Act {
+        let mut act = Act::Nothing;
+        let mut take = |a: Act| {
+            if !matches!(act, Act::Kill(_)) && a != Act::Nothing {
+                act = a;
+            }
+        };
+        if doing & (due::HUP | due::ORPHAN) != 0 {
+            take(self.hup_cont(pid));
+        }
+        for (b, sig) in [
+            (due::INT, SIGINT),
+            (due::QUIT, SIGQUIT),
+            (due::TSTP, SIGTSTP),
+            (due::TTOU, SIGTTOU),
+            (due::KILL, SIGKILL),
+        ] {
+            if doing & b != 0 {
+                take(self.raise(pid, sig));
+            }
+        }
+        act
     }
 
     // ---- what is owed to the connections ----
@@ -1846,9 +2260,7 @@ impl<T, Q: Stash> Table<T, Q> {
         let Some(tail) = self.entry(parent).map(|p| p.news_tail) else {
             return;
         };
-        let wanted = self
-            .entry(parent)
-            .is_some_and(|p| !p.no_events || what == news::INT);
+        let wanted = self.entry(parent).is_some_and(|p| !p.no_events);
         let Some(c) = self.entry_mut(child).filter(|_| wanted) else {
             return;
         };
@@ -1970,11 +2382,6 @@ impl<T, Q: Stash> Table<T, Q> {
                 child,
                 pgrp: c.pgid,
             }
-        } else if c.news & news::INT != 0 {
-            Message::Int {
-                child,
-                handled: (c.caught | c.ignored) & bit(SIGINT) != 0,
-            }
         } else if c.news & news::EXIT != 0 {
             Message::Exited {
                 child,
@@ -2080,10 +2487,8 @@ impl<T, Q: Stash> Table<T, Q> {
             }
             Message::Stopped { child, .. }
             | Message::Continued { child, .. }
-            | Message::Int { child, .. }
             | Message::Moved { child, .. } => {
                 let what = match m {
-                    Message::Int { .. } => news::INT,
                     Message::Moved { .. } => news::MOVED,
                     _ => news::STOP | news::CONT,
                 };

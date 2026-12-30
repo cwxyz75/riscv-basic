@@ -413,7 +413,7 @@ def sec_basics(s):
     # Ctrl-C
     step(b"spin\n", [b"$ spin", b"spinning"], "a running job")
     s.wait_for_prompt = False  # a job is running: there is no prompt until it is gone
-    step(b"\x03", [b"^C", b"[exit -130]"], "Ctrl-C kills the job")
+    step(b"\x03", [b"^C", b"[exit -2002]"], "Ctrl-C kills the job")
     s.wait_for_prompt = True
     step(b"echo after\n", [b"$ echo after", b"after"], "one prompt after the kill (no extra prompt)")
     step(b"\x03", [b"$ ^C"], "Ctrl-C at an idle prompt")
@@ -647,7 +647,7 @@ def sec_basics(s):
     step(b"fg\n", [b"$ fg", b"spin"], "fg again")
     s.wait_for_prompt = False
     time.sleep(0.5)
-    step(b"\x03", [b"^C", b"[exit -130]"], "Ctrl-C ends the foreground job")
+    step(b"\x03", [b"^C", b"[exit -2002]"], "Ctrl-C ends the foreground job")
     s.wait_for_prompt = True
     step(b"print (len (jobs))\n", [b"$ print (len (jobs))", b"0"], "the table is empty again")
     # a Ctrl-C typed together with the command, before the job is even registered, still ends it
@@ -664,15 +664,107 @@ def sec_basics(s):
     line = s.next_line("the early Ctrl-C report")
     if line == b"spinning":  # (printed between the echo and the report)
         line = s.next_line("the early Ctrl-C report")
-    if line != b"[exit -130]":
-        fail(s, f"early Ctrl-C: expected [exit -130], got {line!r}")
+    if line != b"[exit -2002]":
+        fail(s, f"early Ctrl-C: expected [exit -2002], got {line!r}")
     s.wait_for_prompt = True
     step(b"echo calm\n", [b"$ echo calm", b"calm"], "one prompt after an early Ctrl-C")
     step(b"spin | cat\n", [b"$ spin | cat", b"spinning"], "a running pipeline")
     s.wait_for_prompt = False
-    step(b"\x03", [b"^C", b"[exit -130]", b"[exit -130]"], "Ctrl-C kills every stage")
+    step(b"\x03", [b"^C", b"[exit -2002]", b"[exit -2002]"], "Ctrl-C kills every stage")
     s.wait_for_prompt = True
     step(b"echo again\n", [b"$ echo again", b"again"], "the shell after a pipeline kill")
+
+    # SGN10: a job is one process group, the terminal's foreground group: a pipeline of three with a program's child in it
+    piped = b"ctest signals with-child | busybox cat | busybox cat"
+    name = b"[2]+  Stopped  " + piped
+    step(piped + b"\n", [b"$ " + piped, b"ready"], "a three-process pipeline with a grandchild")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    step(b"\x1a", [b"^Z", name], "Ctrl-Z stops the whole job")
+    s.wait_for_prompt = True
+    step(b"fg\n", [b"$ fg", piped], "fg gives it the terminal again")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    step(b"\x03", [b"^C"] + [b"[exit -2002]"] * 3, "Ctrl-C ends the three stages and not the shell")
+    s.wait_for_prompt = True
+    expect_re(s, b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R ps")], "the grandchild is ended too")
+    # a job whose own output the shell is reading cannot be left stopped (nothing would read it on): Ctrl-Z does not wedge the shell,
+    # neither for a captured command nor for a command run for each line of one
+    step(b"print (busybox sleep 100)\n", [b"$ print (busybox sleep 100)"], "a captured command")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    step(b"\x1a", [b"^Z"], "Ctrl-Z does not stop it for good")
+    time.sleep(0.5)
+    step(b"\x03", [b"^C", b"[exit -2002]"], "and Ctrl-C ends it")
+    s.wait_for_prompt = True
+    step(b"spin | each @ l do busybox sleep 2 end\n", [b"$ spin | each @ l do busybox sleep 2 end"], "a command for each line")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    step(b"\x1a", [], "Ctrl-Z while the inner command runs")
+    time.sleep(0.5)
+    step(b"\x03", [], "Ctrl-C ends the pipeline")
+    for _ in range(4):
+        line = s.next_line("the end of the pipeline")
+        if line not in (b"^Z", b"^C"):
+            break
+    if line != b"[exit -2002]":
+        fail(s, f"each under Ctrl-Z: expected [exit -2002], got {line!r}")
+    s.wait_for_prompt = True
+    step(b"echo not wedged\n", [b"$ echo not wedged", b"not wedged"], "the shell reads on")
+    # the group a job was filed under is gone (its first stage ended) and the other stage has made one of its own: `fg` still finds it
+    step(b"busybox echo x | ctest signals own-group\n", [b"$ busybox echo x | ctest signals own-group", b"own"], "a program that takes the terminal for a group of its own")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    expect_stopped = re.compile(rb"\[\d+\]\+  Stopped  ctest signals own-group")
+    s.p.stdin.write(b"\x1a")
+    s.p.stdin.flush()
+    for want in (b"^Z", expect_stopped):
+        line = s.next_line("Ctrl-Z stops it")
+        if not (line == want if isinstance(want, bytes) else want.fullmatch(line)):
+            fail(s, f"own-group: expected {want!r}, got {line!r}")
+    s.wait_for_prompt = True
+    step(b"fg\n", [b"$ fg", b"ctest signals own-group"], "fg gives it the terminal")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    step(b"\x03", [b"^C", b"[exit -2002]"], "and Ctrl-C reaches it")
+    s.wait_for_prompt = True
+    # Ctrl-C while the shell's own command reads the terminal ends that command, and nothing that is started after it
+    s.p.stdin.write(b"lines\n")
+    s.p.stdin.flush()
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    s.p.stdin.write(b"\x03")
+    s.p.stdin.flush()
+    for want in (b"$ lines", b"^C"):
+        line = s.next_line("Ctrl-C ends the builtin's read")
+        if line != want:
+            fail(s, f"an interrupted read: expected {want!r}, got {line!r}")
+    s.wait_for_prompt = True
+    s.prompt()
+    step(b"busybox echo after\n", [b"$ busybox echo after", b"after"], "a program after an interrupted read runs")
+    # the key typed with the command: it is pending when the read starts
+    s.prompt()
+    s.wait_for_prompt = False
+    s.p.stdin.write(b"lines\n\x03")
+    s.p.stdin.flush()
+    s.wait_for_prompt = False
+    for want in (b"$ lines", b"^C"):
+        line = s.next_line("a Ctrl-C typed with the command ends its read")
+        if line != want:
+            fail(s, f"a read with the key already typed: expected {want!r}, got {line!r}")
+    s.wait_for_prompt = True
+    s.prompt()
+    step(b"busybox echo after\n", [b"$ busybox echo after", b"after"], "and the next program runs")
+    step(b"ctest signals foreground\n", [b"$ ctest signals foreground", b"foreground 1 1", b"own group 0", b"no such group 1"], "tcgetpgrp and tcsetpgrp of a C program")
+    # SGN10 (OD436): the escape key ends a program that turned ISIG off and blocked every signal; at the prompt it does nothing
+    step(b"ctest signals deaf\n", [b"$ ctest signals deaf", b"deaf"], "a program in raw mode that blocks every signal")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    step(b"\x03", [b"byte 3"], "Ctrl-C is a byte to it")
+    step(b"\x1d", [b"[exit -1]"], "the escape key ends it")
+    s.wait_for_prompt = True
+    step(b"\x1d", [], "the escape key at the prompt")
+    step(b"echo still here\n", [b"$ echo still here", b"still here"], "leaves the shell alone")
 
     # jobs (SHELL-SPEC J1-J9, SH4b): spawn returns at once, poll sees it running, a bounded wait times out and leaves it
     # running, kill ends it, and Ctrl-C during a wait is an `interrupted` failure that try can catch and defer survives
@@ -767,7 +859,7 @@ def sec_busybox(s):
     twenty = b" | ".join([b"busybox sleep 100000"] + [b"busybox cat"] * 19)
     step(twenty + b"\n", [b"$ " + twenty], "a 20-stage pipeline")
     s.wait_for_prompt = False
-    step(b"\x03", [b"^C"] + [b"[exit -130]"] * 20, "Ctrl-C ends every one of the twenty stages")
+    step(b"\x03", [b"^C"] + [b"[exit -2002]"] * 20, "Ctrl-C ends every one of the twenty stages")
     s.wait_for_prompt = True
     step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R ps")], "none of the twenty is left")
     # a 1000-byte line typed to a program in canonical mode comes back whole
@@ -775,7 +867,7 @@ def sec_busybox(s):
     s.wait_for_prompt = False
     line = b"x" * 1000
     step(line + b"\n", [line, line], "a 1000-byte line is echoed and read by cat whole")
-    step(b"\x03", [b"^C", b"[exit -130]"], "Ctrl-C ends cat")
+    step(b"\x03", [b"^C", b"[exit -2002]"], "Ctrl-C ends cat")
     s.wait_for_prompt = True
     step(b"busybox --list | busybox grep -x xargs\n", [b"$ busybox --list | busybox grep -x xargs", b"xargs"], "busybox --list names the applets")
     step_re(b"busybox --list | busybox wc -l\n", [b"$ busybox --list | busybox wc -l", re.compile(rb"8[0-9]|9[0-9]|1[0-9][0-9]")], "... the configured applets (the count follows scripts/busybox_configure.sh)")
@@ -1064,7 +1156,7 @@ def sec_env_proc(s):
     step(b"busybox env busybox sleep 100\n", [b"$ busybox env busybox sleep 100"], "a program that has started a program")
     s.wait_for_prompt = False
     time.sleep(0.5)
-    step(b"\x03", [b"^C", b"[exit -130]"], "Ctrl-C ends it")
+    step(b"\x03", [b"^C", b"[exit -2002]"], "Ctrl-C ends it")
     s.wait_for_prompt = True
     step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R ps")], "nothing it started is left running")
     # a background job asks for a program while the shell sits at its prompt: it is served, and the job ends

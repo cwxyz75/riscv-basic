@@ -788,6 +788,11 @@ pub(crate) fn quietly<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Whether the calling thread blocks signal `s`.
+pub(crate) fn thread_blocks(s: u32) -> bool {
+    me().mask.load(Ordering::SeqCst) & bit(s as _) != 0
+}
+
 /// The signals that are caught, ignored and blocked (bit `n - 1` for signal `n`), as the process server is told them.
 pub fn sets() -> (u64, u64, u64) {
     let t = TABLE.lock();

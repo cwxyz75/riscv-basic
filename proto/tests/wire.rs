@@ -1016,39 +1016,24 @@ fn launch_golden_and_errors() {
 #[test]
 fn console_control_golden_and_errors() {
     assert_eq!(
-        console::encode(5, Control::SetForeground).unwrap(),
-        hex("05 00 00 00 01 00 00 00")
+        console::encode(5, Control::GetMode).unwrap(),
+        hex("05 00 00 00 04 00 00 00")
     );
+    let get = hex("05 00 00 00 04 00 00 00");
+    assert_eq!(console::decode(&get, 0), Ok((5, Control::GetMode)));
+    assert_eq!(console::decode(&get, 1), Err(ControlError::BadHandles));
+    assert_eq!(console::decode(&get[..7], 0), Err(ControlError::TooShort));
+    // the retired foreground-set operations (SGN10) and an unknown one
+    for op in [
+        "05 00 00 00 01 00 00 00",
+        "05 00 00 00 02 00 00 00",
+        "05 00 00 00 09 00 00 00",
+        "05 00 00 00 0a 00 00 00",
+    ] {
+        assert_eq!(console::decode(&hex(op), 0), Err(ControlError::BadOp));
+    }
     assert_eq!(
-        console::encode(5, Control::ClearForeground).unwrap(),
-        hex("05 00 00 00 02 00 00 00")
-    );
-    let set = hex("05 00 00 00 01 00 00 00");
-    let clear = hex("05 00 00 00 02 00 00 00");
-    assert_eq!(console::decode(&set, 1), Ok((5, Control::SetForeground)));
-    assert_eq!(console::decode(&set, 253), Ok((5, Control::SetForeground)));
-    assert_eq!(console::decode(&set, 0), Err(ControlError::BadHandles));
-    assert_eq!(console::decode(&set, 254), Err(ControlError::BadHandles));
-    assert_eq!(
-        console::decode(&clear, 0),
-        Ok((5, Control::ClearForeground))
-    );
-    assert_eq!(console::decode(&clear, 1), Err(ControlError::BadHandles));
-    assert_eq!(console::decode(&set[..7], 1), Err(ControlError::TooShort));
-    assert_eq!(
-        console::encode(5, Control::AddForeground).unwrap(),
-        hex("05 00 00 00 09 00 00 00")
-    );
-    assert_eq!(
-        console::decode(&hex("05 00 00 00 09 00 00 00"), 1),
-        Ok((5, Control::AddForeground))
-    );
-    assert_eq!(
-        console::decode(&hex("05 00 00 00 0a 00 00 00"), 1),
-        Err(ControlError::BadOp)
-    );
-    assert_eq!(
-        console::decode(&hex("05 00 00 00 01 00 01 00"), 1),
+        console::decode(&hex("05 00 00 00 04 00 01 00"), 0),
         Err(ControlError::BadOp)
     );
 }
@@ -2332,7 +2317,9 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
     // SGN9: the `Process` connection of a program an `exec` started
     assert_eq!(Role::from_u32(69), Some(Role::ProcessExec));
     assert_eq!(Role::ProcessExec.to_u32(), 69);
-    for retired in [61, 62, 63, 70] {
+    assert_eq!(Role::from_u32(70), Some(Role::Terminal));
+    assert_eq!(Role::Terminal.to_u32(), 70);
+    for retired in [61, 62, 63, 71] {
         assert_eq!(Role::from_u32(retired), None);
     }
     assert_eq!(
