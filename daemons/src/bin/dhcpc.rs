@@ -80,6 +80,9 @@ fn apply(
     }
 }
 
+/// The exit code for a wait that failed (WN7).
+const EXIT_WAIT: i32 = 9;
+
 /// The next datagram, read into `buf` (nothing is allocated), waiting until `deadline`.
 fn recv_into(udp: &Udp, buf: &mut [u8], deadline: u64) -> Result<usize, NetError> {
     loop {
@@ -138,8 +141,12 @@ pub fn app_main() -> i32 {
             Ok(_) => {
                 let gate = sys::event_create();
                 if gate.status == 0 {
-                    sys::object_wait(gate.a1 as u64, 1 << 24, sys::clock_get() + 50);
+                    let w = sys::object_wait(gate.a1 as u64, 1 << 24, sys::clock_get() + 50);
                     sys::handle_close(gate.a1 as u64);
+                    if let Err(status) = supervise::wait::woken(w.status) {
+                        rt::println!("dhcpc: a wait failed: status {status}");
+                        return EXIT_WAIT;
+                    }
                 }
             }
             Err(_) => return 7,

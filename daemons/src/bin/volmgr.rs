@@ -115,6 +115,19 @@ fn open_block(dm: u64, txid: u32, index: u16) -> Result<Option<Opened>, Fail> {
 
 type Opened = (devmgr::Status, Option<u64>);
 
+/// The exit code for a wait that failed (WN7).
+const EXIT_WAIT: i32 = 7;
+
+/// Let `ms` pass between two tries: a timed wait on a user signal of `dm` that nobody raises. A wait that fails is a defect that would make the tries
+/// follow each other with no pause, so it ends the manager.
+fn nap(dm: u64, ms: u64) {
+    let w = sys::object_wait(dm, 1 << 24, sys::clock_get() + ms);
+    if let Err(status) = supervise::wait::woken(w.status) {
+        say!("volmgr: a wait failed: status {status}");
+        sys::exit(EXIT_WAIT);
+    }
+}
+
 /// OpenBlock, retrying while the previous driver for the device winds down (`Busy`, up to `discovery::BUSY_MS`).
 fn open_block_retry(dm: u64, txid: &mut u32, index: u16) -> Result<Option<Opened>, Fail> {
     let mut d = discovery::Device::new(sys::clock_get());
@@ -132,7 +145,7 @@ fn open_block_retry(dm: u64, txid: &mut u32, index: u16) -> Result<Option<Opened
         if let Some(h) = h {
             sys::handle_close(h);
         }
-        let _ = sys::object_wait(dm, 1 << 24, sys::clock_get() + 20);
+        nap(dm, 20);
     }
 }
 
@@ -190,7 +203,7 @@ fn discover(dm: u64, txid: &mut u32, index: u16) -> Discovered {
                         sys::clock_get()
                     );
                 }
-                let _ = sys::object_wait(dm, 1 << 24, sys::clock_get() + 20);
+                nap(dm, 20);
                 continue;
             }
             discovery::Next::End => return Discovered::End,
@@ -243,7 +256,7 @@ fn discover(dm: u64, txid: &mut u32, index: u16) -> Discovered {
                     );
                 }
                 sys::handle_close(ch);
-                let _ = sys::object_wait(dm, 1 << 24, sys::clock_get() + 20);
+                nap(dm, 20);
             }
             (_, p) => {
                 let what = if matches!(p, fsfmt::Probe::Unreadable) {
@@ -422,7 +435,7 @@ fn restart(
     s: &mut Serve,
 ) -> Result<(), Fail> {
     // let the registry notice the old listeners closed, so that the names are stale and can be published again
-    let _ = sys::object_wait(dm, 1 << 24, sys::clock_get() + 200);
+    nap(dm, 200);
     let ch = match open_block_retry(dm, txid, v.device)? {
         Some((devmgr::Status::Ok, Some(ch))) => ch,
         Some((devmgr::Status::NoMemory, _)) => return Err(Fail::Room),
@@ -687,6 +700,7 @@ pub fn app_main() -> i32 {
     }
     loop {
         let r = sys::port_wait(port, u64::MAX);
+        // (not a refusal for room: the wait cannot be refused (WN3))
         if r.status != 0 {
             return 6;
         }

@@ -547,8 +547,16 @@ struct Pci {
     port: u64,
 }
 
+/// The exit code for a wait that failed (WN7).
+const EXIT_WAIT: i32 = 8;
+
+/// A timed wait on an event nobody signals. A wait that fails is a defect that would make the loops it paces spin, so it ends the manager.
 fn sleep(nap: u64, ms: u64) {
-    let _ = sys::object_wait(nap, 1 << 24, sys::clock_get() + ms);
+    let w = sys::object_wait(nap, 1 << 24, sys::clock_get() + ms);
+    if let Err(status) = supervise::wait::woken(w.status) {
+        rt::println!("devmgr: a wait failed: status {status}");
+        sys::exit(EXIT_WAIT);
+    }
 }
 
 /// Enumerate bus 0 (see the header comment). `None` if the tree names no PCI host or its windows cannot be mapped.
