@@ -23060,9 +23060,8 @@ extern "C" fn turns_kill(_arg: usize) -> ! {
 }
 
 /// SGN7: a signal to a group of several hundred is done in turns, with other clients' requests served between. The server is stopped
-/// while the signal and, behind more connections than one wait takes, a request that moves two members out of the group are queued: the
-/// request is then served after the first turn (the lowest member, moved, had been signalled) and before the last (the highest, moved,
-/// never is).
+/// while the signal and, behind it, requests that move the lowest and the highest member out of the group are queued: the lowest is
+/// moved after the first turn (and has been signalled), the highest before the last (and never is).
 fn others_are_served_between_the_turns_of_a_groups_signal() -> Outcome {
     use proto::pid::{op, reserve::FORK, Request};
     const MEMBERS: usize = 600;
@@ -23090,7 +23089,7 @@ fn others_are_served_between_the_turns_of_a_groups_signal() -> Outcome {
     let pidd = pids._procs.0[0];
     ok(sys::process_suspend(pidd), "pidd stopped")?;
     ok(
-        sys::object_wait(pidd, signals::SUSPENDED, sys::clock_get() + 5000),
+        sys::object_wait(pidd, signals::STOPPED, sys::clock_get() + 5000),
         "pidd is stopped",
     )?;
     let thread = new_thread(turns_kill, 0)?;
@@ -23102,18 +23101,15 @@ fn others_are_served_between_the_turns_of_a_groups_signal() -> Outcome {
             "a request",
         )
     };
-    // (more connections than one wait takes, so that the request behind them is served on the next)
-    for m in members.iter().take(24) {
+    // (a wait takes 16. The server was stopped in one, which the signal's request ends: it may be taken alone, or with what follows.
+    // With 15 requests ahead the moves are behind the first turn in the one case and still before the last in the other)
+    for m in members.iter().take(15) {
         write(m.conn, Request::new(op::GETPG))?;
     }
-    for pid in [first.pid, last.pid] {
-        write(
-            parent.conn,
-            Request {
-                a: pid,
-                ..Request::new(op::SETPGID)
-            },
-        )?;
+    // (each moves itself, on its own connection: the parent's fills with the ends of 600 children it never reads, and the server takes no
+    // further request from a connection whose answer it cannot write)
+    for m in [&first, &last] {
+        write(m.conn, Request::new(op::SETPGID))?;
     }
     ok(sys::process_resume(pidd), "pidd goes on")?;
     ok(

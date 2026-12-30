@@ -189,6 +189,12 @@ static void in_a_handler(void) {
 
 /* `sigsuspend` under a mask of its own: a signal it lets in whose default ends the program does, and one it blocks waits until it is
  * over, though the mask before let it in */
+static int said_to;
+static void say_heard(int sig) {
+    (void)sig;
+    if (write(said_to, "h", 1) != 1) _exit(1);
+}
+
 static void suspended(void) {
     int fds[2], st = 0;
     struct timespec pause = {0, 100000000};
@@ -210,11 +216,11 @@ static void suspended(void) {
     if (pipe(fds)) return;
     c = fork();
     if (c == 0) {
-        handle(SIGUSR1, on_usr1);
+        said_to = fds[1];
+        handle(SIGUSR1, say_heard);
         sigprocmask(SIG_BLOCK, &usr1, NULL);
         if (write(fds[1], "r", 1) != 1) _exit(1);
-        sigsuspend(&term); /* (lets SIGUSR1 in and keeps SIGTERM out) */
-        if (heard == 1 && write(fds[1], "h", 1) != 1) _exit(1);
+        sigsuspend(&term); /* (lets SIGUSR1 in and keeps SIGTERM out; the mask put back lets SIGTERM end the program) */
         for (;;) pause.tv_sec = 0, nanosleep(&pause, NULL);
     }
     char b = 0;

@@ -1655,7 +1655,11 @@ impl<T> Table<T> {
             return (last, count);
         }
         // (a connection that is written to is handed nothing here: what was written to it before the ask must be taken first)
-        let Some(m) = self.owed_of(pid).filter(|_| held) else {
+        if !held {
+            // (what it is owed stays listed to be written)
+            return (None, count);
+        }
+        let Some(m) = self.owed_of(pid) else {
             self.unready(pid);
             if let Some(e) = self.entry_mut(pid) {
                 e.held = false;
