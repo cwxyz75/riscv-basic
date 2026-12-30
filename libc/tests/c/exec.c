@@ -325,7 +325,7 @@ static void reap_any(int s) {
     errno = e;
 }
 
-/* A handler that calls back into what a start holds, while programs are started, and an `exec` after. */
+/* A plain check (no race is forced): a handler that reaps while programs are started, and an `exec` after. */
 static void handlers(void) {
     pid_t c = fork();
     if (c == 0) {

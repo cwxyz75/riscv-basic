@@ -1889,10 +1889,12 @@ unsafe fn spawn_impl(
         Err(e) => return e,
     };
     let env = string_array(envp);
-    let _gate = children_held();
+    let gate = children_held();
     match start(&name, &args, &env, passing, Unsent(0)) {
         Ok((h, spid)) => {
             let (p, _) = adopt_child(spid, h);
+            // (let go of before the program's memory is written)
+            drop(gate);
             if !pid.is_null() {
                 *pid = p;
             }
