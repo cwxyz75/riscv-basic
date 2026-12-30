@@ -89,6 +89,32 @@ def kcore_test_files():
     return bad
 
 
+def compile_test_parts(makefile):
+    """The feature gate builds the host tests in two halves (`compile-tests-kcore` in `host`, `compile-tests-rest` in `build (release)`): together they are
+    the crates `test` runs, none in both; `make compile-tests` is both; and ci.yml runs each once, in a step of the feature gate."""
+    bad = []
+    variables = make_vars(makefile)
+    packages = lambda text: re.findall(r"-p (\S+)", text)
+    halves = [packages(variables.get(v, "")) for v in ("COMPILE_PKGS_KCORE", "COMPILE_PKGS_REST")]
+    both = halves[0] + halves[1]
+    m = re.search(r"^test:\n\tcargo test ([^\n]*)$", makefile, re.M)
+    run = set(packages(m.group(1))) if m else set()
+    for p in sorted(run | set(both)):
+        if p not in run or both.count(p) != 1:
+            bad.append(f"compile-tests: {p} is {'in' if p in run else 'not in'} `test` and {both.count(p)} times in the two COMPILE_PKGS lists")
+    m = re.search(r"^compile-tests:(.*)$", makefile, re.M)
+    if not m or m.group(1).split() != ["compile-tests-kcore", "compile-tests-rest"]:
+        bad.append("Makefile: `compile-tests` must be exactly `compile-tests-kcore compile-tests-rest`")
+    ci = open(os.path.join(ROOT, ".github/workflows/ci.yml")).read()
+    for half, var in (("compile-tests-kcore", "COMPILE_PKGS_KCORE"), ("compile-tests-rest", "COMPILE_PKGS_REST")):
+        if not re.search(rf"^{half}:\n\tcargo test --no-run \$\({var}\)$", makefile, re.M):
+            bad.append(f"Makefile: `{half}` must be `cargo test --no-run $({var})`")
+        steps = [s for s in re.split(r"^      - ", ci, flags=re.M) if re.search(rf"run: make {half}$", s, re.M)]
+        if len(steps) != 1 or "if: ${{ needs.changes.outputs.smoke != 'true' }}" not in steps[0]:
+            bad.append(f"ci.yml: `make {half}` must run in exactly one step, on the feature gate (`smoke != 'true'`)")
+    return bad
+
+
 def main():
     sys.path.insert(0, os.path.join(ROOT, "scripts"))
     os.environ["OS_SHARD"] = ""
@@ -102,7 +128,7 @@ def main():
         for target in targets:
             for env, elf in boots_of(target, makefile, variables):
                 runs.append((job, target, env, elf, tests_of_boot(env)))
-    bad = kcore_test_files()
+    bad = kcore_test_files() + compile_test_parts(makefile)
     who = {n: [] for n in suite}
     for job, _, _, _, tests in runs:
         for n in tests:
