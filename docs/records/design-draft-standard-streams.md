@@ -344,3 +344,11 @@ singleton: ... the namespace and descriptor tables"), DL8 ("every program but in
 `sessiond` and `pidd` were not read beyond their roles in the paths above; nothing in the recommendation changes them
 **[inferred]**. How Fuchsia carries its working directory was not confirmed. The Docker and Flatpak statements are from
 general knowledge.
+
+## Note, 2026-12-30 (later the same day): adopted, and the open questions answered
+
+The owner adopted this design ("Yes, adopt it"; OD498). Questions 1, 2, 4 and 6 of section 9 follow from that. Question 3: native commands
+run on the C library's start. **Question 5 is answered, and not as section 4, item 4 left it:** a program never starts with descriptor 0, 1 or
+2 empty; its runtime puts a dead end there at every start, which behaves as `/dev/null` (the owner: "follow Fuchsia here and put in a 'dead
+end'"; a write is dropped). The approved spec text is in `docs/records/spec-drafts-2026-12-30-streams.md`, and the work is the epic
+`one-table` (`work/OT0.md`).

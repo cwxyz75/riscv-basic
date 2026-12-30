@@ -1,9 +1,11 @@
-# Draft spec amendments of 2026-12-30: one descriptor table, handed over as the bundle, for every program
+# Spec amendments of 2026-12-30, approved: one descriptor table, handed over as the bundle, for every program
 
-**Not in any spec yet.** These are drafts for the owner's review. No spec file changes until the owner approves the text; then each goes
-to the end of its spec, word for word, with an approval paragraph. The design is `docs/records/design-draft-standard-streams.md`, which the owner
-adopted on 2026-12-30 ("Yes, adopt it"); that adopted the design, not this wording. Specs and code were read on `origin/epic/signals` (8ac666e93).
-Nothing was run.
+**Approved by the owner on 2026-12-30.** Asked "Do you approve the six redirection amendments as written?", with the dead end's two choices put
+to them (a write dropped, or refused with an error), the owner answered "Approve as written": the six texts below, with answer A (a write to a
+dead end is dropped). Each goes to the end of its spec word for word, with an approval paragraph in place of the placeholder line; the only
+other change is an ordinal (draft 6 is SHELL-SPEC's second amendment of the day, not its third, since one signals draft for that spec was not
+an amendment). The design is `docs/records/design-draft-standard-streams.md`, adopted the same day ("Yes, adopt it"); the decision is OD498.
+Specs and code were read on `origin/epic/signals` (8ac666e93). Nothing was run.
 
 In each draft, a block quote under "Today" is the spec's own sentence, and the text between the lines is the proposed amendment.
 
@@ -16,9 +18,9 @@ In each draft, a block quote under "Today" is the spec's own sentence, and the t
 | 5 | USER-VIEW-SPEC | The working directory is inherited one way; what the default namespace's "standard input, output and error" are |
 | 6 | SHELL-SPEC | A redirection is the open file |
 
-The amendment numbers ("(sixth)", "(fourth)") assume the drafts of `spec-drafts-2026-12-30-signals.md` land first; they are renumbered if not.
+The amendment numbers follow the amendments of `spec-drafts-2026-12-30-signals.md`, which landed first (#1658).
 
-## One question for the owner
+## The one question that was put to the owner (answered: A)
 
 **What does a write to a dead end do (draft 3, item 2)?** The owner said to follow Fuchsia. Fuchsia's dead end **accepts a write and drops
 it, silently**. That differs from the owner's usual preference for loud errors, so it is put here and not chosen quietly.
@@ -360,7 +362,7 @@ in a sandbox because the shell opened `secret` and handed over that one file.
 
 ---
 
-### Amendment 2026-12-30 (third): what a redirection gives a program — **user-approved**
+### Amendment 2026-12-30 (second): what a redirection gives a program — **user-approved**
 
 *(The approval paragraph is written when the owner approves.)*
 
@@ -383,6 +385,6 @@ in the spec's words. Nothing here relies on a namespace per job, on `fork` copyi
 would have to be taken back when those are built: a mount handed down by a starter would be one more kind of record beside the
 working directory's.
 
-## Draft decision row (for `docs/records/decisions.md`; the number is given when it lands)
+## The decision row (in `docs/records/decisions.md` as OD498)
 
-| OD*n* | **One descriptor table for every program, handed over as the bundle; the stream roles, the tty markers and the shell's pump go** (owner, 2026-12-30: "Yes, adopt it"; design in `docs/records/design-draft-standard-streams.md`, spec text in `docs/records/spec-drafts-2026-12-30-streams.md`; extends OD428 to every program and replaces its "the roles stay, for programs without the C library"). Standard input, output and error are descriptors 0, 1 and 2 of the one table, whatever a program's language, and every starter, the shell included, writes a bundle. A shell redirection hands over the open file. The working directory travels only as the bundle's record. A program never starts with 0, 1 or 2 empty: its runtime puts a dead end there at start, which behaves as `/dev/null` and holds no handle (owner, the same day: "follow Fuchsia here and put in a 'dead end'"); a running program that closes one still gets that number from its next `open`. Native commands run on the C library's start until DL8 makes that every program's. Built as the epic `one-table`, before `dynlink`, so that `LIBOS_1` has no standard stream by role. No kernel ABI change. Rejected: keeping both with a translator (some intermediary would have to open bundles); `rt` reading the bundle with the roles kept (a second reader, and the pump stays); descriptor entries inside the startup message (OD428's reasons hold); one kernel stream object for pipes, files and the terminal (an ABI change that removes nothing above the kernel); leaving an ungiven 0 to 2 closed as Linux does (the next `open` becomes standard output). | Decided |
+| OD498 | **One descriptor table for every program, handed over as the bundle; the stream roles, the tty markers and the shell's pump go** (owner, 2026-12-30: "Yes, adopt it"; design in `docs/records/design-draft-standard-streams.md`, spec text in `docs/records/spec-drafts-2026-12-30-streams.md`; extends OD428 to every program and replaces its "the roles stay, for programs without the C library"). Standard input, output and error are descriptors 0, 1 and 2 of the one table, whatever a program's language, and every starter, the shell included, writes a bundle. A shell redirection hands over the open file. The working directory travels only as the bundle's record. A program never starts with 0, 1 or 2 empty: its runtime puts a dead end there at start, which behaves as `/dev/null` and holds no handle (owner, the same day: "follow Fuchsia here and put in a 'dead end'"); a running program that closes one still gets that number from its next `open`. Native commands run on the C library's start until DL8 makes that every program's. Built as the epic `one-table`, before `dynlink`, so that `LIBOS_1` has no standard stream by role. No kernel ABI change. Rejected: keeping both with a translator (some intermediary would have to open bundles); `rt` reading the bundle with the roles kept (a second reader, and the pump stays); descriptor entries inside the startup message (OD428's reasons hold); one kernel stream object for pipes, files and the terminal (an ABI change that removes nothing above the kernel); leaving an ungiven 0 to 2 closed as Linux does (the next `open` becomes standard output). | Decided |
