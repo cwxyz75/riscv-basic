@@ -177,4 +177,5 @@ read-write lock's write side (and EINVAL for a timed lock's bad nanoseconds). 32
 
 Found and not changed. A program of the system's own (`/bin/ls`, not BusyBox's applet) that a C program `exec`s with its standard output redirected to a file or
 `/dev/null` ends 1: only a C library program takes a descriptor. `pthread_setschedparam` and `sched_get_priority_min` are not built (SCHED-SMP-SPEC 5.9 maps the
-first to `thread_set_sched`); the four cases that call them have no Linux verdict to hold this system to.
+first to `thread_set_sched`); of the four cases that call them,
+three have no passing Linux verdict and the fourth (`rdlock/2-3`) passes there only by reader preference.
