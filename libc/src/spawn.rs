@@ -2123,7 +2123,7 @@ fn wait_for(ask: Ask) -> Result<Option<(c_int, c_int)>, c_int> {
             let mut g = CHILDREN.lock();
             // (no child is taken while the list is incomplete: a walk that is asked again would bring back one that was)
             if children_owed() {
-                return Look::Wait;
+                return None;
             }
             g.purge();
             let found = g.look(ask, true);
@@ -2141,7 +2141,7 @@ fn wait_for(ask: Ask) -> Result<Option<(c_int, c_int)>, c_int> {
         if let Some((serial, pid, turn)) = marked {
             mark_taken(serial, pid, turn);
         }
-        found
+        Some(found)
     };
     loop {
         if crate::pids::conn() == 0 {
@@ -2150,10 +2150,12 @@ fn wait_for(ask: Ask) -> Result<Option<(c_int, c_int)>, c_int> {
             crate::reactor::list_children();
             crate::reactor::drain();
         }
-        match look() {
+        // (`None`: the server has not given the children yet)
+        let Some(found) = look() else {
+            return Err(12);
+        };
+        match found {
             Look::Found(p, st) => return Ok(Some((p, st))),
-            // (the server has not given the children yet)
-            Look::None | Look::Wait if children_owed() => return Err(12),
             Look::None => return Err(10), // ECHILD
             // (what the server holds of the children cannot be had: the call says so)
             Look::Wait if crate::reactor::refused() => return Err(12),
@@ -2163,7 +2165,7 @@ fn wait_for(ask: Ask) -> Result<Option<(c_int, c_int)>, c_int> {
         if let crate::sig::Wait::Interrupted = sleep_for_a_child(ask)? {
             // (the signal may be the news of this child's end: it is then reported, as the call's answer comes first)
             return match look() {
-                Look::Found(p, st) => Ok(Some((p, st))),
+                Some(Look::Found(p, st)) => Ok(Some((p, st))),
                 _ => Err(4), // EINTR
             };
         }
