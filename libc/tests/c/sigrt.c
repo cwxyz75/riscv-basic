@@ -139,7 +139,19 @@ static void kill_and_raise(void) {
     take("kill", 2, 0);
     CHECK(raise(R(1)) == 0);
     CHECK(raise(R(1)) == 0);
-    take("raise", 2, 0);
+    // (glibc's `sigwaitinfo` gives a raised signal's SI_TKILL as SI_USER, so what it took is not told; a `signalfd` gives the code as it is)
+    sigset_t s = the_set();
+    siginfo_t info;
+    int sig = sigwaitinfo(&s, &info);
+    CHECK(sig > 0 && info.si_signo == sig);
+    CHECK(info.si_code == SI_TKILL || info.si_code == SI_USER);
+    printf("raise: %s self %d\n", name(sig), info.si_pid == getpid());
+    int fd = signalfd(-1, &s, SFD_NONBLOCK);
+    CHECK(fd >= 0);
+    struct signalfd_siginfo si[2];
+    CHECK(read(fd, si, sizeof si) == (ssize_t)sizeof si[0]);
+    printf("raise: %s code %d self %d\n", name(si[0].ssi_signo), si[0].ssi_code, si[0].ssi_pid == (unsigned)getpid());
+    CHECK(close(fd) == 0);
     none_left("raise");
 }
 

@@ -330,15 +330,24 @@ def host_wait_c_transcript(name, *args):
         return run.stdout.splitlines()
 
 
+# While `wait_self_test` runs: the programs that did not build or print their transcript, said together at its end.
+UNMET = None
+
+
 def wait_c_expected(name, *args, expected=None):
     """`<name>.expected` (or `expected`), which the suite compares `ctest <name> <args>` with and which a Linux host's run (CI) must still agree with
     (another host has no epoll, or answers a closed pipe's other end differently)."""
     expected = expected or name + ".expected"
     want = committed(expected)
     if linux():
-        live = host_wait_c_transcript(name, *args)
-        if live != want:
-            raise SystemExit(f"{expected} is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
+        try:
+            live = host_wait_c_transcript(name, *args)
+            if live != want:
+                raise SystemExit(f"{expected} is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
+        except SystemExit as e:
+            if UNMET is None:
+                raise
+            UNMET.append(str(e))
     return want
 
 
@@ -347,6 +356,9 @@ PREFORK_MODES = ("finish", "leave", "serve", "inetd", "echo", "udp", "udppeer", 
 
 def wait_self_test():
     """The C programs of the waiting calls (EPL1, EPL2), which a Linux host builds and runs in seconds: the feature gate's part of `--self-test`."""
+    # (one that differs does not hide the ones after it: each would cost a run of the gate to find)
+    global UNMET
+    UNMET = []
     wait_c_expected("epoll")
     # SGN2: every blocking call a handler ends, with and without SA_RESTART (the host is the oracle)
     wait_c_expected("eintr")
@@ -395,6 +407,9 @@ def wait_self_test():
     children_c_expected()
     groups_c_expected()
     exec_c_expected()
+    unmet, UNMET = UNMET, None
+    if unmet:
+        raise SystemExit("\n".join(unmet))
 
 
 def host_rwlock_c_transcript():

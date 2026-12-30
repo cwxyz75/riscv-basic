@@ -132,7 +132,9 @@ static void child_nested(void) {
     touch_a_hole();
 }
 
-static char altstack[4 * SIGSTKSZ];
+/* (not `4 * SIGSTKSZ`: glibc's is no constant under `_GNU_SOURCE`, and this is at file scope; ours is 16 KiB, so the same size) */
+#define ALT_BYTES (64 * 1024)
+static char altstack[ALT_BYTES];
 static sigjmp_buf back;
 static volatile sig_atomic_t on_alt, alt_flags, change_refused;
 
@@ -325,7 +327,7 @@ static void change(int sig, siginfo_t *si, void *ucv) {
 }
 
 static int regs(void) {
-    stack_t wraps = {.ss_sp = (void *)~(uintptr_t)0xfff, .ss_flags = 0, .ss_size = 4 * SIGSTKSZ};
+    stack_t wraps = {.ss_sp = (void *)~(uintptr_t)0xfff, .ss_flags = 0, .ss_size = ALT_BYTES};
     CHECK(sigaltstack(&wraps, NULL) == -1 && errno == ENOMEM);
     CHECK(on(SIGILL, change, 0) == 0);
     unsigned long f8;
