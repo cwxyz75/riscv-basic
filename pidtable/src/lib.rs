@@ -37,6 +37,8 @@ const SIGTTIN: u32 = 21;
 const SIGTTOU: u32 = 22;
 const SIGURG: u32 = 23;
 const SIGWINCH: u32 = 28;
+/// The longest chain of processes standing for their children that a signal follows.
+const FORWARDS: usize = 64;
 /// The exit code of a process a signal's default action ends is `SIGNALED_BASE - signal` (OD122); SIGKILL's is -1.
 pub const SIGNALED_BASE: i32 = -2000;
 
@@ -126,6 +128,11 @@ pub enum Message {
         child: Pid,
         handled: bool,
     },
+    /// A child is in this process group now.
+    Moved {
+        child: Pid,
+        pgrp: Pid,
+    },
 }
 
 /// What a walk goes over (`Table::walk`).
@@ -141,6 +148,7 @@ mod news {
     pub const STOP: u8 = 2;
     pub const CONT: u8 = 4;
     pub const INT: u8 = 8;
+    pub const MOVED: u8 = 16;
 }
 
 mod tell {
@@ -195,6 +203,8 @@ struct Entry<T> {
     /// What it has to be told (`tell`).
     tell: u8,
     watch_int: bool,
+    /// The child that signals to this process go to (it waits for that program as its `exec`, until SGN9 makes that the process itself).
+    stands_for: Pid,
     /// It wants no events of its children (they go as they end): `init`, `sessiond` and the shell, which watch by handles or not at all.
     no_events: bool,
     /// Its place on the queue of connections with something to be written, whether it is on it, and whether its connection is full.
@@ -381,6 +391,7 @@ impl<T> Table<T> {
                 news_tail: 0,
                 tell: 0,
                 watch_int: false,
+                stands_for: 0,
                 no_events: true,
                 ready: Link::default(),
                 queued_ready: false,
@@ -632,6 +643,7 @@ impl<T> Table<T> {
                 news_tail: 0,
                 tell: 0,
                 watch_int: fl & flags::WATCH_INT != 0,
+                stands_for: 0,
                 no_events: false,
                 ready: Link::default(),
                 queued_ready: false,
@@ -1013,6 +1025,7 @@ impl<T> Table<T> {
         if !self.sees(caller, target) {
             return Err(Error::NoProcess);
         }
+        let target = self.destination(target);
         let e = self.entry(target).ok_or(Error::NoProcess)?;
         if sig == 0 {
             return Ok((Disposition::Exists, Act::Nothing));
@@ -1030,10 +1043,41 @@ impl<T> Table<T> {
         Ok((told, self.raise(target, sig)))
     }
 
+    /// The child that signals to `pid` are for, if it stands for one that has not ended.
+    pub fn stands_for(&self, pid: Pid) -> Option<Pid> {
+        let to = self.entry(pid)?.stands_for;
+        let c = self.entry(to)?;
+        (c.ppid == pid && !matches!(c.state, State::Exited(_))).then_some(to)
+    }
+
+    /// `caller` waits for its child `child` in its own place: signals to it are the child's from now on.
+    pub fn forward(&mut self, caller: Pid, child: Pid) -> Result<(), Error> {
+        if self.entry(child).is_none_or(|c| c.ppid != caller) {
+            return Err(Error::NoProcess);
+        }
+        if let Some(e) = self.entry_mut(caller) {
+            e.stands_for = child;
+        }
+        Ok(())
+    }
+
+    /// Where a signal for `target` goes: along the children stood for.
+    pub fn destination(&self, target: Pid) -> Pid {
+        let mut at = target;
+        for _ in 0..FORWARDS {
+            let Some(next) = self.stands_for(at) else {
+                break;
+            };
+            self.touch();
+            at = next;
+        }
+        at
+    }
+
     /// Signal `sig` (1 to 64) for `target`, whoever sent it: POSIX's actions for the sets the process told. A caught or blocked signal is
     /// pending until the connection's holder acknowledges it ([`Table::next_message`], [`Table::ack`]).
     pub fn raise(&mut self, target: Pid, sig: u32) -> Act {
-        if sig == 0 || sig > 64 || target == INIT {
+        if sig == 0 || sig > 64 || target == INIT || self.stands_for(target).is_some() {
             return Act::Nothing;
         }
         let Some(e) = self.entry_mut(target) else {
@@ -1205,8 +1249,26 @@ impl<T> Table<T> {
                 e.tell |= tell::PGRP;
             }
         }
+        self.moved(pid);
         self.mark_ready(pid);
         Ok(())
+    }
+
+    /// Tell `pid`'s parent its group has changed (a parent that waits for a group's children).
+    fn moved(&mut self, pid: Pid) {
+        if let Some(ppid) = self.entry(pid).map(|e| e.ppid) {
+            self.add_news(ppid, pid, news::MOVED);
+        }
+    }
+
+    /// The default action of `sig` for a process that has taken the signal itself and found no handler.
+    pub fn raise_default(&mut self, pid: Pid, sig: u32) -> Act {
+        match sig {
+            SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU if self.set_stopped(pid, true, sig) => {
+                Act::Suspend
+            }
+            _ => Act::Nothing,
+        }
     }
 
     /// A new group `pid` of session `sid`, with `pid` in it.
@@ -1270,6 +1332,7 @@ impl<T> Table<T> {
         if let Some(e) = self.entry_mut(pid) {
             (e.pgid, e.sid) = (pid, pid);
         }
+        self.moved(pid);
         Ok(pid)
     }
 
@@ -1449,7 +1512,13 @@ impl<T> Table<T> {
         }
         let ignores = e.ignored & bit(SIGCHLD) != 0;
         let c = self.entry(child)?;
-        Some(if c.news & news::INT != 0 {
+        Some(if c.news & news::MOVED != 0 {
+            // (before its end, which says nothing of the group)
+            Message::Moved {
+                child,
+                pgrp: c.pgid,
+            }
+        } else if c.news & news::INT != 0 {
             Message::Int {
                 child,
                 handled: (c.caught | c.ignored) & bit(SIGINT) != 0,
@@ -1500,9 +1569,11 @@ impl<T> Table<T> {
             }
             Message::Stopped { child, .. }
             | Message::Continued { child }
-            | Message::Int { child, .. } => {
+            | Message::Int { child, .. }
+            | Message::Moved { child, .. } => {
                 let what = match m {
                     Message::Int { .. } => news::INT,
+                    Message::Moved { .. } => news::MOVED,
                     _ => news::STOP | news::CONT,
                 };
                 let left = self.entry(child).map_or(0, |c| c.news & !what);

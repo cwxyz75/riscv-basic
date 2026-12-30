@@ -14,7 +14,7 @@
 //! | `BIND` | a process or a binder | the token, a process handle with KILL, then the strings' VMO if `x[0] > 0` | `a`: argc, `b`: envc, `x[0]`: the strings' bytes | `a`: PID |
 //! | `HELLO` | a process | | `flags`; with [`hello::SETS`], `x`: caught, ignored, blocked (as `SETS`, before the answer) | `a`: PID, `b`: parent; `x`: group, session, depth |
 //! | `SETS` | a process | | `x`: caught, ignored, blocked | |
-//! | `SIGNAL` | a process | | `a`: the target as `kill` takes it (a PID, 0: the caller's group, -1: everyone in view but the caller, -g: group g), `b`: signal (0: ask only); with [`signal::KOID`], `x[0]`: the process's koid | `a`: [`disposition`] (one PID's) |
+//! | `SIGNAL` | a process | | `a`: the target as `kill` takes it (a PID, 0: the caller's group, -1: everyone in view but the caller, -g: group g), `b`: signal (0: ask only); with [`signal::KOID`], `x[0]`: the process's koid, and `a` is not read | `a`: [`disposition`] (one PID's) |
 //! | `REAP` | a process | | `a`: PID | none |
 //! | `BINDER` | a process | the server's end of a binder's connection | | |
 //! | `VIEWER` | a process | the server's end of a viewer's connection | `a`: the PID whose scope it sees | |
@@ -29,6 +29,7 @@
 //! | `PIDFD` | a process | | `a`: PID | handle: the process (INSPECT, WAIT) |
 //! | `TICKET` | a process | the server's end of a ticket | | |
 //! | `WHO` | a process | the ticket | | `a`: the PID that asked for it, if the caller's view holds it |
+//! | `FORWARD` | a process | | `a`: a child's PID: signals to the caller are the child's from now on | |
 //!
 //! **What the server writes to a process's connection** unasked (the replies to its calls are never in the queue, so whatever is there to
 //! read is one of these): a [`Reply`] with `txid` 0 and `status` a [`push`] code. A signal stays pending until the process says `ACK`; if
@@ -72,12 +73,15 @@ pub mod op {
     pub const PIDFD: u16 = 17;
     pub const TICKET: u16 = 18;
     pub const WHO: u16 = 19;
+    pub const FORWARD: u16 = 20;
 }
 
 /// The flags of `SIGNAL`.
 pub mod signal {
     /// Only if the PID is still the process with this koid (a `pidfd`).
     pub const KOID: u16 = 1;
+    /// The caller's own PID only: take the default action of `b` (a stop signal the caller has taken itself and does not catch).
+    pub const DEFAULT: u16 = 2;
 }
 
 /// The `status` of what the server writes unasked.
@@ -96,6 +100,8 @@ pub mod push {
     pub const CONTINUED: i32 = 6;
     /// `a`: the child (reserved with [`super::reserve::WATCH_INT`]), `b`: 1 if it now handles or ignores SIGINT.
     pub const INT: i32 = 7;
+    /// `a`: the child, `b`: its process group now.
+    pub const MOVED: i32 = 8;
 }
 
 /// The flags of `HELLO`.

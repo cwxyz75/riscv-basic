@@ -70006,10 +70006,7 @@ fn a_signal_between_the_check_and_the_sleep_is_not_lost() -> Outcome {
 
 /// SGN4: a sleeping `read` and a contended `pthread_mutex_lock` take no lock of the list of the process's waiters.
 fn a_sleeping_read_and_a_contended_mutex_take_no_sleep_list() -> Outcome {
-    sigasync_case(
-        b"count",
-        "a sleeping read and a contended lock take no list: 1, slept 1\n",
-    )
+    sigasync_case(b"count", "a sleeping read and a contended lock slept: 1\n")
 }
 
 /// SGN4: `pthread_kill`, `tgkill`, process signals, `sigsuspend`, `ppoll`, `pselect`, `alarm` and `signalfd` as on Linux (`sigasync.expected`).

@@ -131,6 +131,10 @@ pub(crate) fn register(t: &SignalState, handle: u64, tid: u64) -> Result<(), c_i
     }
     t.handle.store(handle, Ordering::SeqCst);
     list(&mut h, t);
+    drop(h);
+    if crate::sig::recount(t) {
+        crate::pids::publish();
+    }
     Ok(())
 }
 
@@ -174,6 +178,10 @@ pub(crate) fn unregister(t: &SignalState, tid: u64) {
     }
     // (what was routed here goes to another thread)
     reroute(&mut h, u64::MAX);
+    drop(h);
+    if crate::sig::recount(t) {
+        crate::pids::publish();
+    }
 }
 
 /// In a `fork` child: the first thread is the only one, and its handle is the parent's.
@@ -217,12 +225,6 @@ pub(crate) fn route(h: &mut Held<'_>, sig: c_int) {
         return;
     }
     let first = crate::sig::initial();
-    if crate::spawn::FORWARD_TO.load(Ordering::SeqCst) != 0 {
-        if let Some(t) = first {
-            send_process(h, t, sig);
-        }
-        return;
-    }
     let open = |t: &SignalState| {
         t.gone.load(Ordering::SeqCst) == 0 && t.mask.load(Ordering::SeqCst) & bit(sig) == 0
     };

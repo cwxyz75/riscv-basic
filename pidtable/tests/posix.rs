@@ -103,7 +103,14 @@ fn setpgid_as_posix_says() {
     let c = run(&mut t, leader, flags::FORK);
     messages(&mut t);
     t.setpgid(leader, c, 0).unwrap();
-    assert_eq!(messages(&mut t), [(c, Message::Pgrp(c))]);
+    // (and the parent of either, which waits for groups)
+    assert_eq!(
+        messages(&mut t),
+        [
+            (leader, Message::Moved { child: c, pgrp: c }),
+            (c, Message::Pgrp(c))
+        ]
+    );
 }
 
 /// POSIX.1 `setsid`: EPERM for a process group leader, or while a group or session has the number.
@@ -307,6 +314,27 @@ fn signals_to_a_reservation_are_not_dropped() {
         assert_eq!(t.held(q), Some(act));
         assert_eq!(t.held(q), None);
     }
+}
+
+/// A process that waits for a child as its `exec` hands on what is sent to it, `SIGKILL` too, down a chain; only for its own child.
+#[test]
+fn signals_to_a_stand_in_reach_the_child() {
+    let mut t = Table::new(()).unwrap();
+    let p = run(&mut t, INIT, 0);
+    let a = run(&mut t, p, flags::FORK);
+    let b = run(&mut t, a, 0);
+    let c = run(&mut t, b, 0);
+    assert_eq!(t.forward(p, b), Err(Error::NoProcess));
+    t.forward(a, b).unwrap();
+    t.forward(b, c).unwrap();
+    assert_eq!(t.destination(a), c);
+    assert_eq!(t.signal(p, a, KILL).unwrap().1, Act::Kill(-1));
+    assert_eq!(
+        (t.raise(a, KILL), t.raise(b, TERM)),
+        (Act::Nothing, Act::Nothing)
+    );
+    t.exit(c, 0, &mut |_, _| {});
+    assert_eq!(t.destination(a), b);
 }
 
 /// A signal stays pending until the holder of the connection says it has it; one sent again meanwhile is delivered again; a full

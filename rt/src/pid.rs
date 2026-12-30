@@ -245,16 +245,34 @@ pub fn kill(ch: u64, to: i32, sig: u32) -> Result<u32, i32> {
     signal(ch, to as u32, sig)
 }
 
-/// [`signal`] to `pid` only if it is still the process whose koid is `koid` (a `pidfd`).
-pub fn signal_koid(ch: u64, pid: u32, sig: u32, koid: u64) -> Result<u32, i32> {
+/// [`signal`] to the process whose koid is `koid`, whatever its number (a `pidfd`).
+pub fn signal_koid(ch: u64, sig: u32, koid: u64) -> Result<u32, i32> {
     let req = Request {
         flags: pid::signal::KOID,
-        a: pid,
         b: sig,
         x: [koid, 0, 0],
         ..Request::new(op::SIGNAL)
     };
     plain(ch, &req, &[]).map(|r| r.a)
+}
+
+/// The default action of the stop signal `sig`, for the caller itself, which has taken it and does not catch it.
+pub fn stop_myself(ch: u64, sig: u32) -> Result<(), i32> {
+    let req = Request {
+        flags: pid::signal::DEFAULT,
+        b: sig,
+        ..Request::new(op::SIGNAL)
+    };
+    plain(ch, &req, &[]).map(|_| ())
+}
+
+/// Signals to the caller are its child `child`'s from now on (the wait of an `exec`).
+pub fn forward(ch: u64, child: u32) -> Result<(), i32> {
+    let req = Request {
+        a: child,
+        ..Request::new(op::FORWARD)
+    };
+    plain(ch, &req, &[]).map(|_| ())
 }
 
 pub fn setpgid(ch: u64, pid_of: u32, pgid: u32) -> Result<(), i32> {
@@ -344,6 +362,10 @@ pub enum Push {
         child: u32,
         handled: bool,
     },
+    Moved {
+        child: u32,
+        pgrp: u32,
+    },
 }
 
 /// The next thing the server wrote to the connection `ch`, if there is one. Never blocks.
@@ -375,6 +397,10 @@ pub fn pushed(ch: u64) -> Option<Push> {
             p::INT => Push::Int {
                 child: m.a,
                 handled: m.b != 0,
+            },
+            p::MOVED => Push::Moved {
+                child: m.a,
+                pgrp: m.b,
             },
             _ => continue,
         });

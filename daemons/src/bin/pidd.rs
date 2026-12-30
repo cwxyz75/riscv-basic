@@ -207,6 +207,7 @@ fn handles_of(r: &Request) -> Option<usize> {
         | op::GETPG
         | op::ACK
         | op::PIDFD
+        | op::FORWARD
         | op::HELLO
         | op::SETS
         | op::SIGNAL
@@ -520,6 +521,7 @@ impl Pidd {
                 Message::Stopped { child, sig } => (push::STOPPED, child, sig, 0),
                 Message::Continued { child } => (push::CONTINUED, child, 0, 0),
                 Message::Int { child, handled } => (push::INT, child, u32::from(handled), 0),
+                Message::Moved { child, pgrp } => (push::MOVED, child, pgrp, 0),
             };
             let bytes = Reply {
                 txid: 0,
@@ -579,9 +581,11 @@ impl Pidd {
                 n += 1;
             });
         for &p in &members[..n] {
-            // (everyone is everyone but the sender; a group's member out of the sender's view is not there for it)
+            // (everyone is not the sender; a member out of its view is not there for it; one that stands for a child is left to the child,
+            // which is in the walk itself)
             if matches!(w.target, Target::Scope(_)) && (p == w.caller || p == INIT)
                 || !self.table.sees(w.caller, p)
+                || self.table.stands_for(p).is_some()
             {
                 continue;
             }
@@ -619,15 +623,25 @@ impl Pidd {
             return fail(self, status::BAD_REQUEST);
         }
         let to = r.a as i32;
-        if to > 0 {
-            if r.flags & pid::signal::KOID != 0
-                && self.table.data(to as Pid).map(|d| d.koid) != Some(r.x[0])
-            {
-                return fail(self, status::NO_PROCESS);
+        if r.flags & pid::signal::DEFAULT != 0 {
+            let a = self.table.raise_default(me, r.b);
+            self.pump();
+            self.reply(rq, txid, status::OK, Answer::default());
+            // (after the answer: the caller parks as its call returns)
+            return self.act(me, a);
+        }
+        let one = if r.flags & pid::signal::KOID != 0 {
+            match self.procs.get(&r.x[0]) {
+                Some(&p) => Some(p),
+                None => return fail(self, status::NO_PROCESS),
             }
-            return match self.table.signal(me, to as Pid, r.b) {
+        } else {
+            (to > 0).then_some(to as Pid)
+        };
+        if let Some(to) = one {
+            return match self.table.signal(me, to, r.b) {
                 Ok((d, a)) => {
-                    self.act(to as Pid, a);
+                    self.act(self.table.destination(to), a);
                     self.pump();
                     let a = match d {
                         Disposition::Exists => disposition::EXISTS,
@@ -987,6 +1001,10 @@ impl Pidd {
                     return done(self, Err(status::NO_MEMORY));
                 }
                 self.reply_with(rq, txid, Answer::default(), &[], &[d.a1 as u64]);
+            }
+            op::FORWARD => {
+                let res = self.table.forward(me, r.a);
+                done(self, res.map_err(status_of));
             }
             op::TICKET => {
                 let res = self.ticket(me, hs[0]);
