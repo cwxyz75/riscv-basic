@@ -374,7 +374,8 @@ pub(super) fn ending_section() -> FBox<Section> {
     });
     if let Some(reg) = registry() {
         if sec.fit_call(reg.shared()).is_err() {
-            // (the work cannot be refused, and closes handles that ports may bind through: their notes' room comes from the class-N reserve, T417)
+            // (the work cannot be refused, and closes handles that ports may bind through: room for some notes comes from the class-N reserve,
+            // and a teardown's slice is no bigger than that, T417)
             let _ = crate::heap::nofail(|| sec.fit_notes());
         }
     }

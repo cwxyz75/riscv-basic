@@ -576,6 +576,7 @@ static int crash(int locked) {
 
 extern uint64_t __os_test_debug_stat(uint64_t which, uint64_t arg);
 extern int __os_test_refuse_library_thread(int watchdog);
+extern void __os_test_refuse_fork_child(int on);
 
 static atomic_int usr1_ran, spin_stop;
 
@@ -591,6 +592,19 @@ static void *spin_until_told(void *arg) {
 // nothing is lost). A fault whose message it cannot read (its handles need memory) reaches no handler and ends the process by its signal, as
 // Linux does when it cannot set up a handler's frame: an illegal instruction here, so that the signal thread's own death would not pass.
 static int refused_fault(void) {
+    // a `fork` whose child cannot start the signal thread its handlers need fails in the parent, and leaves no child
+    CHECK(signal(SIGUSR1, count_usr1) != SIG_ERR);
+    fflush(stdout);
+    __os_test_debug_stat(444, 1);
+    __os_test_refuse_fork_child(1);
+    pid_t q = fork();
+    if (q == 0) _exit(0);
+    int e = q < 0 ? errno : 0;
+    __os_test_refuse_fork_child(0);
+    __os_test_debug_stat(201, 0);
+    if (q > 0) waitpid(q, 0, 0);
+    int left = !(waitpid(-1, 0, WNOHANG) == -1 && errno == ECHILD);
+    printf("refused fork: failed %d, ENOMEM %d, children left %d\n", q < 0, e == ENOMEM, left);
     fflush(stdout);
     pid_t p = fork();
     if (p == 0) {

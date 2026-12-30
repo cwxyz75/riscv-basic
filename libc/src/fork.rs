@@ -382,6 +382,93 @@ unsafe fn fork_inner(ctx: *mut Ctx) -> c_int {
     }
 }
 
+/// What the child of a `fork` that needs a signal thread says of it (T417): the event it signals, and the port on which the parent hears
+/// that or the child's end. Made before the child's handles are cloned and its memory copied, so that the child has both; closed by each.
+struct Report {
+    event: u64,
+    port: u64,
+}
+
+/// The event's handle, and the port's: the child's copies are how it answers.
+static REPORT_EVENT: AtomicU64 = AtomicU64::new(0);
+static REPORT_PORT: AtomicU64 = AtomicU64::new(0);
+const CHILD_READY: u32 = 1 << 24;
+const CHILD_FAILED: u32 = 1 << 25;
+
+impl Report {
+    /// `ENOMEM`: there is no room to hear from the child, which is found out before there is one.
+    fn new(child: u64) -> Result<Report, c_int> {
+        let mut r = Report { event: 0, port: 0 };
+        let ev = sys::event_create();
+        if ev.status != 0 {
+            return Err(12);
+        }
+        r.event = ev.a1 as u64;
+        let port = sys::port_create();
+        if port.status != 0 {
+            return Err(12);
+        }
+        r.port = port.a1 as u64;
+        let bound = |object: u64, mask: u32, key: u64| {
+            sys::port_bind_flags(r.port, object, mask, key, 0).status == 0
+        };
+        if !bound(r.event, CHILD_READY | CHILD_FAILED, 1)
+            || !bound(child, rt::abi::signals::TERMINATED, 2)
+        {
+            return Err(12);
+        }
+        REPORT_EVENT.store(r.event, Ordering::SeqCst);
+        REPORT_PORT.store(r.port, Ordering::SeqCst);
+        Ok(r)
+    }
+
+    /// Wait for the child's answer or its end, one of which is certain; true if it has its thread. (A wait is never refused for memory.)
+    fn ready(&self) -> bool {
+        loop {
+            let mut packets = [rt::PortPacket::default(); 2];
+            let r = sys::port_wait_many(self.port, &mut packets, u64::MAX);
+            match r.status() {
+                Some(rt::abi::status::Status::Ok) => break,
+                // (a signal of the parent's own, which it takes when the call is done)
+                Some(rt::abi::status::Status::Interrupted) => {}
+                _ => return false,
+            }
+        }
+        let said = sys::object_signals(self.event);
+        said.status == 0 && said.a1 as u32 & CHILD_READY != 0
+    }
+}
+
+impl Drop for Report {
+    fn drop(&mut self) {
+        REPORT_EVENT.store(0, Ordering::SeqCst);
+        REPORT_PORT.store(0, Ordering::SeqCst);
+        for h in [self.event, self.port] {
+            if h != 0 {
+                sys::handle_close(h);
+            }
+        }
+    }
+}
+
+/// In the child: tell a parent that waits whether the signal thread is there, and end here if it is not.
+fn report(ready: bool) {
+    let (event, port) = (
+        REPORT_EVENT.swap(0, Ordering::SeqCst),
+        REPORT_PORT.swap(0, Ordering::SeqCst),
+    );
+    if event == 0 {
+        return;
+    }
+    let said = if ready { CHILD_READY } else { CHILD_FAILED };
+    sys::object_signal(event, 0, said);
+    sys::handle_close(event);
+    sys::handle_close(port);
+    if !ready {
+        sys::exit(1);
+    }
+}
+
 /// Everything from the plan to the child's start; the child's pid. `made` holds the VMOs made for it (closed by the caller either way).
 unsafe fn build(
     me: u64,
@@ -405,6 +492,15 @@ unsafe fn build(
     let drain = crate::reactor::fork_lock();
     let children = crate::spawn::fork_lock();
     let quiet = crate::sig::table();
+    // (T417: a child with a handler to run needs its signal thread; it says whether it has one, and with none there is no child)
+    let report = if crate::sig::fork_needs_thread(&quiet) {
+        match Report::new(child) {
+            Ok(r) => Some(r),
+            Err(e) => return Err(aborted(e)),
+        }
+    } else {
+        None
+    };
     let pieces = crate::compat::pieces_for_fork();
     // the anonymous private VMOs: the child's own, one for each of the parent's handles (`made`, sorted by the parent's VMO, which the lookups
     // below and the child's `fork_child_fix` search)
@@ -484,6 +580,10 @@ unsafe fn build(
     drop(drain);
     drop(told);
     crate::fd::fork_release();
+    // (nothing is held while waiting)
+    if report.is_some_and(|r| !r.ready()) {
+        return Err(12);
+    }
     Ok(pid)
 }
 
@@ -538,7 +638,7 @@ unsafe extern "C" fn os_fork_child_main(ctx: *mut Ctx, _a1: usize, lib: usize) -
     crate::spawn::fork_child();
     // (before the pending signals are cleared: a signalfd's event is shared with the parent until this)
     crate::sig::renew_signalfds();
-    crate::sig::fork_child();
+    report(crate::sig::fork_child());
     // (the server gave this process what it had been told of its parent; a fork from a handler has another mask)
     crate::pids::publish();
     crate::fd::fork_child();

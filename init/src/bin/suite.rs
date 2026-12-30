@@ -7529,7 +7529,8 @@ fn a_signal_is_delivered_with_the_heap_refusing() -> Outcome {
     )
 }
 
-/// T417 (acceptance): a caught fault whose message the signal thread is refused ends the process by its signal (only a kernel that can refuse).
+/// T417 (acceptance): a `fork` whose child cannot start its signal thread fails; and a caught fault whose message the signal thread is refused
+/// ends the process by its signal (only a kernel that can refuse). Its line on standard error is best effort: `socket_write` can be refused.
 fn a_caught_fault_with_the_signal_thread_refused_ends_the_process() -> Outcome {
     if sweep_stat(203, 0) == 0 {
         return Ok(());
@@ -7543,8 +7544,13 @@ fn a_caught_fault_with_the_signal_thread_refused_ends_the_process() -> Outcome {
     )?;
     print_lines(&out);
     ensure_eq!(code, 0, "ctest faults refused");
+    let has = |line: &[u8]| out.windows(line.len()).any(|w| w == line);
     ensure!(
-        out.ends_with(b"refused fault: ended 1, by signal 4, exit 0\n"),
+        has(b"refused fork: failed 1, ENOMEM 1, children left 0\n"),
+        "a fork whose child cannot take signals did not fail"
+    );
+    ensure!(
+        has(b"refused fault: ended 1, by signal 4, exit 0\n"),
         "the fault did not end the process by its signal"
     );
     Ok(())

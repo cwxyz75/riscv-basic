@@ -1026,6 +1026,9 @@ impl Answer {
 /// The removed-handle notes a section's answer has room for: the handles one slice of a teardown closes (`TEARDOWN_HANDLES`, SCHED-SMP-SPEC X4).
 pub const SECTION_GONE: usize = 256;
 
+/// The notes [`Section::fit_notes`] makes room for: under one frame of them (a request of the reserve's is at most that).
+pub const RESERVE_NOTES: usize = 64;
+
 /// The answer of the full path's sections (ORG1, LA3 K22): their wakes, their removed-handle notes and the references they could not give back,
 /// collected in one answer and the emptied spares `take_notify` hands out in turn (so that a section that starts while another's answer is still being acted
 /// on has room). One per holder of the full path's state, owned by the user state (or by a test's world), never by the registry: a converted call (ORG4) brings its own
@@ -1148,17 +1151,26 @@ impl Section {
         Ok(())
     }
 
-    /// The part of [`fit_call`](Self::fit_call) that nothing can do without: room for the removed-handle notes and the references owed of a teardown's
-    /// slice. A wake with no room goes on a chain; a note with none is lost. Allocates only to grow.
+    /// Room for [`RESERVE_NOTES`] removed-handle notes and the references owed, in one frame or less: what a section that cannot be refused takes
+    /// from the reserve when [`fit_call`](Self::fit_call) is refused. A wake with no room goes on a chain; a note with none is lost, so who closes
+    /// handles in such a section closes no more than [`note_room`](Self::note_room) of them. Allocates only to grow.
     ///
     /// # Errors
     /// `NoMem` when the heap has no room.
     pub fn fit_notes(&mut self) -> Result<(), NoMem> {
-        self.fit_gone()?;
+        self.ans
+            .gone
+            .try_reserve(RESERVE_NOTES.saturating_sub(self.ans.gone.len()))
+            .map_err(|_| NoMem)?;
         self.ans
             .release
             .try_reserve(MAX_MSG_HANDLES.saturating_sub(self.ans.release.len()))
             .map_err(|_| NoMem)
+    }
+
+    /// The removed-handle notes there is room for now.
+    pub fn note_room(&self) -> usize {
+        self.ans.gone.capacity().saturating_sub(self.ans.gone.len())
     }
 
     /// Whether the section gave its room back for a sleep and has not been fitted since (WN6).
