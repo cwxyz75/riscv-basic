@@ -182,6 +182,8 @@ struct Os {
     /// A PID that asked for an `exec` (SGN9), to the chain id its new program is held under and a handle to that program: when the old
     /// process ends and the process server's PID is that program, the handle is the PID's from then on.
     execs: BTreeMap<u32, (u32, u64)>,
+    /// The process group each program of a job behind the foreground was started in (`kill_job`); gone when it is reaped.
+    job_groups: BTreeMap<u32, u32>,
     /// The chain ids of those new programs, to the PIDs.
     exec_ids: BTreeMap<u32, u32>,
     /// The next number for what is known by no PID (an `exec`'s program, the channel of a program that has ended): above every PID,
@@ -780,6 +782,12 @@ impl Os {
                 }
             }
         }
+        // (only a job behind the foreground is remembered: a foreground stage may share its group with an outer pipeline's)
+        if self.stage_fg {
+            self.job_groups.remove(&pid);
+        } else {
+            self.job_groups.insert(pid, self.stage_group);
+        }
         if self.stage_fg && self.fg_group != 0 {
             // (a Ctrl-C heard here went to the programs before this one; this one may have had it too, if it was typed since it joined)
             let news = self.owner_news();
@@ -1176,6 +1184,7 @@ impl Os {
 
     /// A program has ended: its exit code, its handle closed. Its `/tmp` goes when the last process of its chain has (D39).
     fn reap(&mut self, pid: u32, h: u64) -> i32 {
+        self.job_groups.remove(&pid);
         let code = if sys::object_wait(h, signals::TERMINATED, 0).status == 0 {
             // (the one value `wait` keeps for "stopped" is no program's: `_exit(INT_MIN)`, or an end with no recorded code)
             (sys::process_exit_code(h).a1 as i64 as i32).max(STOPPED_STATUS + 1)
@@ -3886,6 +3895,22 @@ impl Host for Os {
         self.drop_lone_eof();
     }
 
+    fn kill_job(&mut self, pids: &[Pid]) {
+        // (what the job's programs started is in its group and ends with it, J6. The group is the one the job was given, not the one a
+        // program is in now: it may have moved itself into another job's)
+        for p in pids {
+            if let Some(group) = self.job_groups.remove(&p.0) {
+                // (never 0: that is the shell's own)
+                if group != 0 {
+                    rt::pid::kill(self.pidd, -(group as i32), 9).ok();
+                }
+            }
+        }
+        for &p in pids {
+            self.kill(p);
+        }
+    }
+
     fn kill(&mut self, pid: Pid) {
         if let Some(&h) = self.procs.get(&pid.0) {
             sys::process_kill(h, -1);
@@ -4200,6 +4225,7 @@ pub fn app_main() -> i32 {
         chains: shell_core::chains::Chains::new(),
         pending_broker: None,
         execs: BTreeMap::new(),
+        job_groups: BTreeMap::new(),
         exec_ids: BTreeMap::new(),
         next_exec: proto::pid::PID_LIMIT,
     };

@@ -469,9 +469,7 @@ impl<H: Host> Shell<H> {
 
     pub(crate) fn kill_job(&mut self, j: &Rc<RefCell<JobState>>) {
         let pids: Vec<Pid> = j.borrow().pids.iter().map(|(p, _)| *p).collect();
-        for p in pids {
-            self.host.kill(p);
-        }
+        self.host.kill_job(&pids);
     }
 
     /// When a script ends, for any reason, its unfinished jobs are killed unless detached (J8).

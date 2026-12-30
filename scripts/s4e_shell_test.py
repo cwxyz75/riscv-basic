@@ -14,6 +14,7 @@ Three parts, each a boot of its own (`S4_PART=N` is the same as `--part N`; the 
 # 8 s was 2.7 times the healthy 3 s, and 11 keeps that margin while the old 12.9 s regression (ratio about 18) still fails.
 RATIO_BOUND = 11.0
 import os
+import queue
 import re
 import sys
 import time
@@ -903,15 +904,33 @@ def sec_busybox(s):
     step(b"busybox nosuchapplet\n", [b"$ busybox nosuchapplet", b"nosuchapplet: applet not found", b"[exit 127]"], "an unknown applet")
 
     # a pipeline has no count of stages (it was refused above 16: "too many commands in pipeline"), and a canonical line may be 4095 bytes
-    # (it was cut at 255): twenty stages, every one of them the foreground job's, are ended by one Ctrl-C and none is left
-    # (the first stage reads nothing from the terminal: a Ctrl-C that comes while the stages are still being started, as it does on a slow machine, is then left
-    # on the terminal for the shell to find when the job is registered (T31), and is not read by a stage that is already running as input. The stages after it read
-    # a pipe. So the Ctrl-C is typed at once, with no wait for the stages: whichever of the two things it meets, the job's registration or the shell's look at the
-    # terminal after it, it ends all twenty)
-    twenty = b" | ".join([b"busybox sleep 100000"] + [b"busybox cat"] * 19)
-    step(twenty + b"\n", [b"$ " + twenty], "a 20-stage pipeline")
+    # (it was cut at 255): twenty stages, every one of them the foreground job's, are ended by one Ctrl-C and none is left.
+    # The first stage says a line and then waits for the terminal, so the line comes out of the last one when all twenty run: then the key is the
+    # terminal's SIGINT to the foreground group, and each of the twenty says it ended by it.
+    twenty = b" | ".join([b"busybox cat hello.txt -"] + [b"busybox cat"] * 19)
+    step(twenty + b"\n", [b"$ " + twenty, hello.strip()], "a 20-stage pipeline")
     s.wait_for_prompt = False
     step(b"\x03", [b"^C"] + [b"[exit -2002]"] * 20, "Ctrl-C ends every one of the twenty stages")
+    s.wait_for_prompt = True
+    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R ps")], "none of the twenty is left")
+    # the same key typed at once, while the stages are still being started (T31). Since SGN10 (OD486) a key is a signal at the moment it is typed and
+    # not a byte the shell finds later: the line may not be started at all, or some stages end by the signal and one started after it ends by the end of
+    # its input (status 0, which says nothing). So the count is not fixed; nothing but those statuses is said, and none of the twenty is left.
+    step(twenty.replace(b" hello.txt -", b" -") + b"\n", [b"$ " + twenty.replace(b" hello.txt -", b" -")], "a 20-stage pipeline, interrupted at once")
+    s.wait_for_prompt = False
+    step(b"\x03", [b"^C"], "Ctrl-C while the stages are being started")
+    ended = 0
+    deadline = time.time() + base.TIMEOUT
+    while not (s.partial == b"$ " and s.lines.empty()):
+        if time.time() > deadline:
+            fail(s, "no prompt after a Ctrl-C during the start of a pipeline")
+        try:
+            line = s.lines.get(timeout=1)
+        except queue.Empty:
+            continue
+        ended += 1
+        if line != b"[exit -2002]" or ended > 20:
+            fail(s, f"Ctrl-C during the start of a pipeline: {line!r} ({ended})")
     s.wait_for_prompt = True
     step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R ps")], "none of the twenty is left")
     # a 1000-byte line typed to a program in canonical mode comes back whole
@@ -1212,18 +1231,24 @@ def sec_env_proc(s):
     s.wait_for_prompt = True
     step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R ps")], "nothing it started is left running")
     # a background job asks for a program while the shell sits at its prompt: it is served, and the job ends
+    # (the job's PID ends as the program `env` became: since SGN9 an `exec` is true, and `ps` shows the new program's arguments, as on Linux)
     step(b'bg = spawn { "out": "discard" } busybox env busybox echo hi\n', [b'$ bg = spawn { "out": "discard" } busybox env busybox echo hi'], "a background job that starts a program")
     time.sleep(1.0)
-    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ Z busybox env busybox echo hi"), re.compile(rb"\d+ R ps")], "it was served while the shell was idle")
+    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ Z busybox echo hi"), re.compile(rb"\d+ R ps")], "it was served while the shell was idle")
     step(b"set r = wait $bg\n", [b"$ set r = wait $bg"], "wait for it")
-    # a program may signal only the programs of its own chain: a job the shell started on its own is out of reach
+    # a program may signal what its scope holds, or a scope nested in it (OD441 (1), INVARIANTS SV2; since SGN7 signals go by scope and not by chain). The shell's
+    # own programs are one scope; what `confine` runs is in a new one, and from there the job is not there
     step(b'j2 = spawn { "out": "discard" } spin\n', [b'$ j2 = spawn { "out": "discard" } spin'], "another background job")
     time.sleep(0.5)
     rows = step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R spin"), re.compile(rb"\d+ R ps")], "its pid")
     spid = rows[3].split()[0]
-    step_re(b"busybox kill -TERM " + spid + b"\n", [b"$ busybox kill -TERM " + spid, re.compile(rb"kill: can't kill pid \d+: No such process"), b"[exit 1]"], "a program cannot signal one outside its chain")
-    step(b"kill $j2\n", [b"$ kill $j2"], "end it")
+    confined = b'confine { "/home": "r" } do busybox kill -TERM ' + spid + b" end"
+    step_re(confined + b"\n", [b"$ " + confined, re.compile(rb"kill: can't kill pid \d+: No such process"), b"[exit 1]"], "a program cannot signal one outside its scope")
+    step(b"busybox kill -TERM " + spid + b"\n", [b"$ busybox kill -TERM " + spid], "a program of the same scope ends it")
     step(b"set r = wait $j2\n", [b"$ set r = wait $j2"], "wait for it")
+    # a pipeline that fails to start inside a foreground pipeline shares its group: only the stages of its own that started are ended
+    outer = b"busybox hush -c 'echo a; sleep 2; echo b' | each @ l do try do busybox sleep 1 | nosuch end catch e do print $l end end"
+    step(outer + b"\n", [b"$ " + outer, b"a", b"b"], "the outer pipeline lives through an inner one that could not start")
 
     # /proc (UV6): each file read by a real program (`ps`, `free`, `nproc`, `cat`); only this session's programs are listed
     cpus = os.environ.get("OS_SMP", "1").encode()

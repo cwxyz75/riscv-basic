@@ -53,6 +53,8 @@ const OP_CRASH: u64 = 3;
 const OP_REFUSE: u64 = 5;
 /// Test hook: the word [`__os_test_refuse_library_thread`] waits on.
 static REFUSING: AtomicU32 = AtomicU32::new(0);
+/// The clock page's generation when the signal thread started, or at the last step it acted on.
+static STEPPED: AtomicU64 = AtomicU64::new(0);
 /// The key of the wall clock's step event (an area's address has bit 62 clear, and a timer's key has bit 63).
 const KEY_STEP: u64 = 1 << 62;
 /// On the watchdog's port: the signal thread stopped.
@@ -248,6 +250,7 @@ fn start() -> Result<(), c_int> {
     }
     // (the wall clock's steps: what is armed or asleep for a wall-clock time is turned again)
     let step = crate::wallclock::step_event();
+    STEPPED.store(crate::wallclock::params().generation, Ordering::Relaxed);
     if step != 0
         && sys::port_bind_flags(
             port,
@@ -757,7 +760,12 @@ extern "C" fn main(_arg: usize, _tid: usize) -> ! {
             } else if p.key & crate::ptimer::KEY_TIMER != 0 {
                 crate::ptimer::fired(p.key);
             } else if p.key == KEY_STEP {
-                crate::sig::stepped();
+                // (the event stays signalled from the last step, so binding it says one that may be long past: only a new generation of
+                // the clock page is a step, or the start of this thread would end a wait that nothing should)
+                let now = crate::wallclock::params().generation;
+                if STEPPED.swap(now, Ordering::Relaxed) != now {
+                    crate::sig::stepped();
+                }
             } else if p.key == KEY_EXC {
                 faults();
             } else if p.key == KEY_CHAN {
