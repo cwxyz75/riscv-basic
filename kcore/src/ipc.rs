@@ -740,7 +740,7 @@ pub struct VectorRef {
 /// * `alive`: false from the moment the pager is found dead or is destroyed; every path checks it first, under the lock (P15).
 /// * `waiters`: the index of the threads waiting for its pages, by `(VMO uid, page)` (`klock::waitlist::WaitIndex`, nodes on the waiters' stacks; the rules are `kcore::pager`'s, AVR1).
 /// * `area`: the swap area this pager is, once `swap_attach` made it one (T324).
-/// * `own`: the object's own id, set by its creator once it is made (the destruction, which gets the body by value, unlists it by this).
+/// * `own`: the object's own id, set by its creator once it is made (the destruction, which is handed the body, unlists it by this).
 pub struct PagerObj {
     pub id: u64,
     pub own: Option<ObjId>,
