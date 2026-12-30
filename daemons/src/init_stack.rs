@@ -382,6 +382,7 @@ fn serve(
         return 55;
     }
     loop {
+        // (not a refusal for room: the wait cannot be refused (WN3))
         let waited = sys::port_wait(port, aid.wake()).status;
         if waited == 0 {
             break;

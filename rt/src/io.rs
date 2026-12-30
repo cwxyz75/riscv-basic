@@ -29,7 +29,8 @@ fn wait(h: u64, mask: u32, deadline: u64) -> Result<(), IoError> {
 }
 
 /// Read up to `buf.len()` bytes; `Ok(0)` is end of stream (the peer closed after the data
-/// drained). Blocks until at least one byte or the end.
+/// drained). Blocks until at least one byte or the end. A call that fails is `Err(IoError::Other)`, apart from the end of the stream; it is never
+/// NO_MEMORY (WN5).
 pub fn read(h: u64, buf: &mut [u8]) -> Result<usize, IoError> {
     if buf.is_empty() {
         return Ok(0);

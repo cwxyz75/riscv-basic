@@ -1026,6 +1026,11 @@ impl Section {
         Ok(s)
     }
 
+    /// Notes of removed handles and references owed that found no room in this section ([`Answer::gone_short`]).
+    pub fn gone_short(&self) -> u32 {
+        self.ans.gone_short()
+    }
+
     /// Whether the section is a thread's own ([`Section::new_own`]).
     pub fn own_of_thread(&self) -> bool {
         self.own_of_thread
@@ -3244,8 +3249,8 @@ impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
         if self.sec.ans.release.is_empty() {
             return;
         }
-        let list = core::mem::take(&mut self.sec.ans.release);
-        for &o in list.iter() {
+        // (one at a time, so that the list keeps its room: a thread's own section cannot make it again, WN5)
+        while let Some(o) = self.sec.ans.pop_release() {
             self.release(o);
         }
     }

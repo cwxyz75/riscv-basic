@@ -45,6 +45,7 @@ use rt::abi::status::Status as Sys;
 use rt::ring;
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
+use supervise::wait::{woken, Woken};
 use virtio::Transport;
 
 /// Where the BAR, the queue memory and the ring VMO are mapped in this process.
@@ -85,6 +86,8 @@ const EXIT_QUEUE: i32 = 23;
 const EXIT_RESET: i32 = 24;
 const EXIT_VIOLATION: i32 = 30;
 const EXIT_CTL: i32 = 31;
+/// A wait failed (WN7): a defect. `netsup` restarts the driver with new handles.
+const EXIT_WAIT: i32 = 32;
 
 /// The safety poll (5.5): the loops re-poll at least this often (ticks of 1 ms).
 const POLL_TICKS: u64 = 10;
@@ -456,8 +459,9 @@ impl Drv {
         }
     }
 
-    /// Sleep until the stack signals, the device interrupts, the control channel moves, or the safety poll is due.
-    fn sleep(&mut self) {
+    /// Sleep until the stack signals, the device interrupts, the control channel moves, or the safety poll is due. `Err` is the status of a wait
+    /// that failed: the next would too.
+    fn sleep(&mut self) -> Result<(), i32> {
         // announce, fence, re-check everything that could have moved (5.5); only then sleep
         let may_sleep = ring::announce(&self.shm, ctl::DRV_WAITING, || {
             self.ring(RingId::RxFree).is_empty()
@@ -467,12 +471,12 @@ impl Drv {
         });
         if !may_sleep {
             ring::withdraw(&self.shm, ctl::DRV_WAITING);
-            return;
+            return Ok(());
         }
         let r = sys::port_wait(self.port, sys::clock_get() + POLL_TICKS);
         ring::withdraw(&self.shm, ctl::DRV_WAITING);
-        match r.status() {
-            Some(Sys::Ok) => match r.a1 as u64 {
+        match woken(r.status)? {
+            Woken::Ready => match r.a1 as u64 {
                 // (the doorbell: an edge, nothing to lower; the work loop reads the rings next)
                 1 => {}
                 // a vector fired: acknowledge it (an MSI-X vector needs nothing quietened on the device); the work loop reads the
@@ -484,7 +488,7 @@ impl Drv {
                 }
                 _ => {}
             },
-            Some(Sys::TimedOut) => {
+            Woken::TimedOut => {
                 // the safety poll: device work no vector announced is counted (a quiet run must find none)
                 fence();
                 let rx_moved = q16(qbase(0) + USED + 2) != self.rx_seen;
@@ -494,16 +498,16 @@ impl Drv {
                 // grace of 10 ms (a working one arrives within microseconds) before the work counts as found only by the poll
                 for (moved, i) in [(rx_moved, IRQ_RX), (tx_moved, IRQ_TX)] {
                     let irq = self.irqs[i];
-                    if moved
-                        && sys::object_wait(irq, signals::INTERRUPT, sys::clock_get() + 10).status
-                            != 0
-                    {
-                        self.shm.count(stat::POLL_FOUND);
+                    if moved {
+                        let w = sys::object_wait(irq, signals::INTERRUPT, sys::clock_get() + 10);
+                        if woken(w.status)? == Woken::TimedOut {
+                            self.shm.count(stat::POLL_FOUND);
+                        }
                     }
                 }
             }
-            _ => {}
         }
+        Ok(())
     }
 }
 
@@ -837,7 +841,12 @@ fn run(
         }
         match d.work() {
             Ok(true) => continue,
-            Ok(false) => d.sleep(),
+            Ok(false) => {
+                if let Err(status) = d.sleep() {
+                    rt::println!("netdrv: a wait failed: status {status}");
+                    return EXIT_WAIT;
+                }
+            }
             Err(code) => return code,
         }
     }
