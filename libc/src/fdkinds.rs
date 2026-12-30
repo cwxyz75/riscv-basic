@@ -188,9 +188,47 @@ pub(crate) enum View {
 
 /// A pidfd (DSC5): a duplicate of a child's process handle, and the pid and koid `waitid(P_PIDFD)` and `pidfd_send_signal` find the child by.
 pub struct PidFd {
-    handle: u64,
+    /// The process under the PID when last looked ([`PidFd::process`]).
+    handle: AtomicU64,
+    /// The handles of the processes it had before (an `exec`'s): closed with the descriptor, as a wait may be bound to one.
+    retired: Mutex<Vec<u64>>,
     pid: c_int,
+    /// Names the PID whatever `exec`s it makes.
     koid: u64,
+}
+
+impl PidFd {
+    /// The process that has the PID: the handle held, or, once that process has ended, the one that took its place by `exec` (SGN9; the
+    /// server ends the old one only when the PID is the new one's). 0: the descriptor was made with none, the PID being over.
+    fn process(&self) -> u64 {
+        let ended = |h: u64| sys::object_signals(h).a1 as u32 & sg::TERMINATED != 0;
+        let h = self.handle.load(Ordering::SeqCst);
+        let pidd = crate::pids::conn();
+        // (a descriptor from another program over a socket has no PID to ask by)
+        if h == 0 || self.pid == 0 || pidd == 0 || !ended(h) {
+            return h;
+        }
+        let Ok((new, koid)) = rt::pid::pidfd_named(pidd, self.pid as u32) else {
+            return h;
+        };
+        if koid != self.koid || ended(new) {
+            sys::handle_close(new);
+            return h;
+        }
+        let mut retired = self.retired.lock();
+        let kept = retired.try_reserve(1).is_ok();
+        if !kept
+            || self
+                .handle
+                .compare_exchange(h, new, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+        {
+            sys::handle_close(new);
+            return self.handle.load(Ordering::SeqCst);
+        }
+        retired.push(h);
+        new
+    }
 }
 
 pub enum Kind {
@@ -222,8 +260,11 @@ impl Drop for Special {
             }
             Kind::Signal(s) => crate::sig::unwatch_signals(s),
             Kind::Pid(p) => {
-                if p.handle != 0 {
-                    sys::handle_close(p.handle);
+                let h = p.handle.load(Ordering::SeqCst);
+                for &h in p.retired.lock().iter().chain([&h]) {
+                    if h != 0 {
+                        sys::handle_close(h);
+                    }
                 }
             }
         }
@@ -284,7 +325,7 @@ impl Special {
                 mask: s.mask.load(Ordering::SeqCst),
             },
             Kind::Pid(p) => View::Pid {
-                handle: p.handle,
+                handle: p.process(),
                 pid: p.pid,
                 koid: p.koid,
             },
@@ -362,7 +403,8 @@ impl Special {
             }
             Kind::Pid(p) => {
                 // (`sockshim`'s table: TERMINATED is POLLIN. One that was over when it was made has no handle and is always ready)
-                if p.handle == 0 {
+                let h = p.process();
+                if h == 0 {
                     POLLIN
                 } else {
                     let mask = sockshim::signals_to_watch(
@@ -373,14 +415,14 @@ impl Special {
                     );
                     if mask != 0 {
                         watch.push(Watch {
-                            object: p.handle,
+                            object: h,
                             mask,
                             edge: false,
                         });
                     }
                     sockshim::events(
                         sockshim::Kind::Process,
-                        sys::object_signals(p.handle).a1 as u32,
+                        sys::object_signals(h).a1 as u32,
                         sockshim::Local::default(),
                     )
                 }
@@ -882,7 +924,13 @@ const PIDFD_NONBLOCK: c_int = O_NONBLOCK;
 
 /// A pidfd made from the handle a starter held (`handle` 0: the process was over), as a started program is told of it.
 pub(crate) fn from_pid(handle: u64, pid: c_int, koid: u64, nonblock: bool) -> Arc<Special> {
-    Special::new(Kind::Pid(PidFd { handle, pid, koid }), nonblock)
+    let p = PidFd {
+        handle: AtomicU64::new(handle),
+        retired: Mutex::new(Vec::new()),
+        pid,
+        koid,
+    };
+    Special::new(Kind::Pid(p), nonblock)
 }
 
 /// What `waitid(P_PIDFD)` needs of the descriptor `fd`: `EBADF` if it is not open, `EINVAL` if it is not a pidfd.
@@ -944,7 +992,7 @@ pub extern "C" fn pidfd_send_signal(
     };
     crate::spawn::pid_signal(
         &crate::spawn::PidRef {
-            handle: p.handle,
+            handle: p.process(),
             pid: p.pid,
             koid: p.koid,
         },

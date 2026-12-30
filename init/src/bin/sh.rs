@@ -16,8 +16,10 @@ extern crate alloc;
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use ish::host::{
     Host, HostError, JobLine, JobRun, OpenMode, Pid, ProcIo, Stream, TermIn, WaitOutcome,
     STOPPED_STATUS,
@@ -153,6 +155,8 @@ struct Os {
     execs: BTreeMap<u32, (u32, u64)>,
     /// The chain ids of those new programs, to the PIDs.
     exec_ids: BTreeMap<u32, u32>,
+    /// The programs stopped through the process server, which is then what lets them go on.
+    pid_stopped: BTreeSet<u32>,
     /// The next chain id of an `exec`: above every PID, so that it is none.
     next_exec: u32,
 }
@@ -356,12 +360,22 @@ struct Broker {
     tmp: Option<Vec<u8>>,
     /// The program's spawn request whose strings a read request (charged to the program's job, no thread) is reading from its VMO (T377, AVR5): the channel is not read again until it is answered.
     pending: Option<PendingSpawn>,
-    /// The broker `job` went to with an `exec` (0: none), and the one this broker's `job` came from: it goes back if the new program ends.
-    job_at: u32,
-    job_from: u32,
     /// The program's job (AVR4: the launcher's answer gave it, with MANAGE and TRANSFER only), the payer of what the shell reads on the program's behalf. 0 until the
-    /// start has been answered. Closed with the broker, which is when the program is reaped.
-    job: u64,
+    /// start has been answered. Shared with the programs an `exec` of the program, or of a `fork` child of it, started in it (SGN9);
+    /// closed with the last of their brokers.
+    job: Rc<Job>,
+}
+
+/// A program's job, by the handle the launcher gave (0: none yet).
+#[derive(Default)]
+struct Job(Cell<u64>);
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        if self.0.get() != 0 {
+            sys::handle_close(self.0.get());
+        }
+    }
 }
 
 /// A spawn request waiting for its strings (T377, AVR5). The VMO is the program's, and its pager (or its own page that went to swap) may take as long as it likes, so the
@@ -405,9 +419,6 @@ impl Broker {
         // (a pending request is dropped first: its read request is charged to the job, which is closed after)
         self.pending = None;
         close_all(&[self.ch]);
-        if self.job != 0 {
-            sys::handle_close(self.job);
-        }
         self.accts.close();
     }
 }
@@ -636,6 +647,10 @@ impl Os {
         }
         for p in &pids {
             sys::process_suspend(self.procs[p]);
+            // (one that is replacing itself by `exec`: whichever process has the PID)
+            if self.execs.contains_key(p) && rt::pid::kill(self.pidd, *p as i32, 19).is_ok() {
+                self.pid_stopped.insert(*p);
+            }
         }
         // the program's terminal mode goes with the job: `fg` puts it back
         let mode = self
@@ -906,6 +921,7 @@ impl Os {
         self.drop_broker(pid);
         self.cleanup_tmp(pid);
         self.forget_exec(pid);
+        self.pid_stopped.remove(&pid);
         // (waited for: the process server lets its entry go; one the shell did not start is its starter's to reap)
         if self.pidd != 0 {
             rt::pid::reap(self.pidd, pid);
@@ -947,12 +963,8 @@ impl Os {
 
     /// A program is gone: its spawn channel closes (and with its handles, the bindings).
     fn drop_broker(&mut self, pid: u32) {
-        if let Some(mut b) = self.chains.remove_broker(pid) {
+        if let Some(b) = self.chains.remove_broker(pid) {
             self.unwatch(KEY_TASK | u64::from(pid));
-            // (an `exec`'s: the caller's job goes back to it, which goes on if the exec failed)
-            if let Some(from) = self.chains.broker_mut(b.job_from).filter(|f| f.job == 0) {
-                from.job = core::mem::take(&mut b.job);
-            }
             b.close();
         }
     }
@@ -1018,6 +1030,31 @@ impl Os {
         );
         if self.interactive && self.fg_pids.contains(&pid) {
             self.register_foreground();
+        }
+        true
+    }
+
+    /// [`Os::adopt`] for a program a program started: its handle and its end's watch are the new process's.
+    fn adopt_desc(&mut self, id: u32) -> bool {
+        let Some(new) = self.adopt(id) else {
+            return false;
+        };
+        let key = KEY_DESC | u64::from(id);
+        self.unwatch(key);
+        let Some(old) = self.chains.forget_desc(id) else {
+            sys::handle_close(new);
+            return true;
+        };
+        sys::handle_close(old);
+        let root = self.chains.broker(id).map_or(0, |b| b.root);
+        // (no room to record or watch it: it runs on, unknown to the shell)
+        match self.chains.insert_desc(id, root, new) {
+            Ok(()) => {
+                let _ = self.watch(new, signals::TERMINATED, key);
+            }
+            Err((_, h)) => {
+                sys::handle_close(h);
+            }
         }
         true
     }
@@ -1123,29 +1160,11 @@ impl Os {
             KEY_BROKER => self.serve_broker(id),
             KEY_TASK => self.advance_pending(id),
             KEY_SIG => self.read_pushes(),
-            KEY_DESC if observed & signals::TERMINATED != 0 => match self.adopt(id) {
-                Some(new) => {
-                    self.unwatch(key);
-                    let root = self.chains.forget_desc(id).map(|old| {
-                        sys::handle_close(old);
-                        self.chains.broker(id).map_or(0, |b| b.root)
-                    });
-                    // (no room to record or watch it: it runs on, unknown to the shell)
-                    if let Some(root) = root {
-                        match self.chains.insert_desc(id, root, new) {
-                            Ok(()) => {
-                                let _ = self.watch(new, signals::TERMINATED, key);
-                            }
-                            Err((_, h)) => {
-                                sys::handle_close(h);
-                            }
-                        }
-                    } else {
-                        sys::handle_close(new);
-                    }
+            KEY_DESC if observed & signals::TERMINATED != 0 => {
+                if !self.adopt_desc(id) {
+                    self.forget_desc(id);
                 }
-                None => self.forget_desc(id),
-            },
+            }
             // (the root of a chain has ended, whether or not the shell has waited for it yet)
             KEY_PROC if observed & signals::TERMINATED != 0 => {
                 if !self.adopt_job(id) && self.chains.has_chain(id) {
@@ -1326,10 +1345,7 @@ impl Os {
                         let streams = hs[..hs.len() - 1].to_vec();
                         let len = head.strings_len;
                         let key = u64::from(asker);
-                        let payer = self.chains.broker(asker).map_or(0, |b| match b.job {
-                            0 => self.chains.broker(b.job_at).map_or(0, |to| to.job),
-                            j => j,
-                        });
+                        let payer = self.chains.broker(asker).map_or(0, |b| b.job.0.get());
                         let refuse = |st: i32, keep: bool| {
                             sys::handle_close(vmo);
                             close_all(&streams);
@@ -1499,9 +1515,12 @@ impl Os {
             (true, Some(r)) => match rt::pid::exec_who(self.pidd, r.conn) {
                 Ok(p) => Some(p),
                 Err(_) => {
-                    // (the other handles are the start's to close: a refusal here is a bad request)
+                    // (the connection and the token are among `hs`: closed once)
+                    if let Some(mut r) = registration {
+                        r.take_conn();
+                        r.take_token();
+                    }
                     close_all(hs);
-                    drop(registration);
                     if let Err((_, b)) = self.chains.insert_broker(asker, b) {
                         b.close();
                         return false;
@@ -1570,11 +1589,9 @@ impl Os {
                 sys::port_rearm(self.port, KEY_PROC | u64::from(root));
                 self.attach_broker(id, root);
                 if exec_of.is_some() {
-                    if let Some(from) = self.chains.broker_mut(asker) {
-                        from.job_at = id;
-                    }
-                    if let Some(to) = self.chains.broker_mut(id) {
-                        to.job_from = asker;
+                    let job = self.chains.broker(asker).map(|b| b.job.clone());
+                    if let (Some(job), Some(to)) = (job, self.chains.broker_mut(id)) {
+                        to.job = job;
                     }
                 }
                 if let Some(t) = tmp {
@@ -1604,6 +1621,10 @@ impl Os {
                     let Some(h) = dup(ph, Rights::SAME.0) else {
                         return false;
                     };
+                    // (an `exec` before this one that has not been taken up yet is, now: only the last is kept by PID)
+                    if !self.adopt_job(p) {
+                        self.adopt_desc(p);
+                    }
                     self.forget_exec(p);
                     self.execs.insert(p, (id, h));
                     self.exec_ids.insert(id, p);
@@ -2618,9 +2639,7 @@ impl Os {
                 confined: confined.clone(),
                 tmp: chain_tmp.clone(),
                 pending: None,
-                job: 0,
-                job_at: 0,
-                job_from: 0,
+                job: Rc::new(Job::default()),
             });
         }
         // the program's PID (SGN6): the requester's own reservation, or one of the shell's, with a scope of its own for what `confine` runs (the
@@ -2681,19 +2700,11 @@ impl Os {
                     .find(|(path, _)| path[..] == *b"/proc")
                     .and_then(|&(_, i)| forward.get(i as usize))
                     .map_or(0, |&h| rt::pid::tag(h, p));
-                let own = parent
-                    .as_deref_mut()
-                    .map_or(0, |b| match core::mem::take(&mut b.job) {
-                        0 => self
-                            .chains
-                            .broker_mut(b.job_at)
-                            .map_or(0, |to| core::mem::take(&mut to.job)),
-                        j => j,
-                    });
+                // (lent to the call, which gives it back; the shell is in it until then)
+                let job = parent.as_deref().map(|b| b.job.clone()).unwrap_or_default();
+                let own = job.0.take();
                 if tagged != 0 || own == 0 {
-                    if let Some(b) = parent.as_deref_mut() {
-                        b.job = own;
-                    }
+                    job.0.set(own);
                     Err(Status::NoMemory.code())
                 } else {
                     rt::launch::spawn_in_job(
@@ -2707,10 +2718,11 @@ impl Os {
                         processes.unwrap_or(0),
                         own,
                     )
-                    .map_err(|(e, job)| {
-                        if let Some(b) = parent.as_deref_mut() {
-                            b.job = job;
-                        }
+                    .inspect(|l| {
+                        job.0.set(l.job);
+                    })
+                    .map_err(|(e, back)| {
+                        job.0.set(back);
                         e
                     })
                 }
@@ -2721,14 +2733,12 @@ impl Os {
             Ok(l) => {
                 // (the program's job: kept in its broker, to pay for what the shell reads for it; a program with no spawn channel asks for nothing)
                 match self.pending_broker.as_mut() {
-                    Some(b) => b.job = l.job,
-                    // (an `exec`'s job is its caller's, and stays with the caller)
-                    None => match parent.filter(|_| exec_of.is_some()) {
-                        Some(b) => b.job = l.job,
-                        None => {
-                            sys::handle_close(l.job);
-                        }
-                    },
+                    // (an `exec`'s job is its caller's: the broker is given the caller's share of it once it is in the table)
+                    Some(b) if exec_of.is_none() => b.job.0.set(l.job),
+                    None if exec_of.is_none() => {
+                        sys::handle_close(l.job);
+                    }
+                    _ => {}
                 }
                 Ok((l.proc, l.pid))
             }
@@ -3350,6 +3360,9 @@ impl Host for Os {
             if let Some(&h) = self.procs.get(p) {
                 sys::process_resume(h);
             }
+            if self.pid_stopped.remove(p) {
+                rt::pid::kill(self.pidd, *p as i32, 18).ok();
+            }
         }
         let stages: Vec<(Pid, String)> = self.job_table[at]
             .pids
@@ -3680,6 +3693,7 @@ pub fn app_main() -> i32 {
         pending_broker: None,
         execs: BTreeMap::new(),
         exec_ids: BTreeMap::new(),
+        pid_stopped: BTreeSet::new(),
         next_exec: proto::pid::PID_LIMIT,
     };
     let mut os = os;

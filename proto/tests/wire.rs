@@ -931,8 +931,12 @@ fn launch_golden_and_errors() {
         launch::decode_spawn(&want[..29]),
         Err(LaunchError::BadLength)
     );
+    // SGN9: op 3 is a program in the job the request carries
+    let mut in_job = want.clone();
+    in_job[4] = 3;
+    assert_eq!(launch::decode_spawn(&in_job).map(|s| s.in_job), Ok(true));
     let mut bad_op = want.clone();
-    bad_op[4] = 3;
+    bad_op[4] = 4;
     assert_eq!(launch::decode_spawn(&bad_op), Err(LaunchError::BadOp));
     // OD247: the two bytes that were reserved carry the program's process allowance (0: the default, 256)
     let with = Spawn {

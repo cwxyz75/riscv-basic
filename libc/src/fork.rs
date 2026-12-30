@@ -309,6 +309,8 @@ unsafe fn fork_inner(ctx: *mut Ctx) -> c_int {
             }
         }
     }
+    // (to the end of the parent's part: an `exec` of another thread hands the child over whole)
+    let _gate = crate::spawn::children_held();
     let created = sys::process_create();
     if created.status != 0 {
         // (QUOTA, the job's process limit, is EAGAIN; no memory is ENOMEM)

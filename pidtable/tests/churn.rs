@@ -1,4 +1,4 @@
-//! SGN7: groups, sessions, stand-ins and signals under random operations. After each: a group's members are those that say they are in it,
+//! SGN7: groups, sessions, `exec`s and signals under random operations. After each: a group's members are those that say they are in it,
 //! a caller reaches only what it sees, what cannot be caught acts on the process named, and nothing is kept that nobody will act on.
 
 use pidtable::{flags, Pid, State, Table, Target, INIT};
@@ -50,7 +50,7 @@ fn check(t: &mut Table<()>, live: &BTreeSet<Pid>) {
 }
 
 #[test]
-fn groups_sessions_stand_ins_and_signals_under_churn() {
+fn groups_sessions_execs_and_signals_under_churn() {
     for seed in 1..=60u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let mut t = Table::new(()).unwrap();
@@ -104,7 +104,13 @@ fn groups_sessions_stand_ins_and_signals_under_churn() {
                         let _ = t.exec_prepare(a);
                     }
                     1 => {
-                        let _ = t.exec_commit(a, sig.into(), 0);
+                        let may = t.may_commit(a);
+                        assert_eq!(
+                            t.exec_commit(a, sig.into(), 0).is_ok(),
+                            may,
+                            "seed {seed} step {step}: a commit"
+                        );
+                        assert!(!t.may_commit(a), "seed {seed} step {step}: committed twice");
                     }
                     _ => t.exec_abort(a),
                 },

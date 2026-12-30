@@ -56,7 +56,8 @@ pub fn spawn_via(
 }
 
 /// [`spawn_via`] into the job `job` (MANAGE and TRANSFER; SGN9, an `exec`): no job is made and the program is bound to no PID. The job
-/// handle is given away and answered back: in [`Launched::job`], or beside the refusal (0 if it was lost with the call).
+/// handle is given away and answered back: in [`Launched::job`], or beside the refusal (where the call did not give it back, the value
+/// names nothing, and closing it is harmless).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_in_job(
     ch: u64,
@@ -81,7 +82,7 @@ pub fn spawn_in_job(
 enum Extra<'a> {
     None,
     Token(u64),
-    /// Taken (0) when it goes, and put back if it comes back.
+    /// Replaced by the one that comes back with a refusal.
     Job(&'a mut u64),
 }
 
@@ -149,10 +150,6 @@ fn send(
             return Err(Status::NoMemory.code());
         }
     };
-    // (from here the job goes with the call)
-    if let Extra::Job(j) = &mut extra {
-        **j = 0;
-    }
     // One call, once (OD421), with no deadline (OD420): the launcher is a service on this machine, so the call waits for its answer or for PEER_CLOSED.
     let mut buf = [0u8; 16];
     let mut h = [0u64; launch::REPLY_HANDLES];

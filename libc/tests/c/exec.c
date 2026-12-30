@@ -3,6 +3,8 @@
  * what `exec.expected` holds. Each line begins with its case. */
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +13,9 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifndef STANDALONE
+long syscall(long, ...);
+#endif
 
 static const char *self;
 
@@ -227,8 +232,118 @@ static void locks(void) {
 static int holds(int argc, char **argv) {
     char b;
     if (argc < 5 || write(atoi(argv[3]), "r", 1) != 1) return 1;
-    return read(atoi(argv[4]), &b, 1) == 0 ? 0 : 1;
+    if (read(atoi(argv[4]), &b, 1) != 0) return 1;
+    if (argc > 5) { /* (and then execs again) */
+        int nums[] = {1, getpid(), 1};
+        again("hop", 3, nums);
+        return 127;
+    }
+    return 0;
 }
+
+/* Two forked children that exec, the first of them again after the second has: each has what the program they came from had. */
+static void twice(void) {
+    int ready[2], go[2];
+    if (pipe(ready) || pipe(go)) return;
+    pid_t a = fork();
+    if (a == 0) {
+        close(ready[0]);
+        close(go[1]);
+        int nums[] = {ready[1], go[0], 1};
+        again("holds", 3, nums);
+        _exit(127);
+    }
+    close(ready[1]);
+    close(go[0]);
+    char x;
+    if (read(ready[0], &x, 1) != 1) return;
+    pid_t b = fork();
+    if (b == 0) {
+        close(go[1]);
+        int nums[] = {1, getpid(), 1};
+        again("hop", 3, nums);
+        _exit(127);
+    }
+    int second = code_of(b);
+    close(go[1]);
+    say("twice: two forked children exec, and the first again", second == 0 && code_of(a) == 0);
+    close(ready[0]);
+}
+
+static void *exec_six(void *arg) {
+    int nums[] = {6};
+    (void)arg;
+    again("exit", 1, nums);
+    _exit(127); /* (an `exec` that fails takes the process with it) */
+}
+
+static void threads(void) {
+    int good = 0;
+    for (int i = 0; i < 4; i++) {
+        pid_t c = fork();
+        if (c == 0) {
+            pthread_t t[2];
+            if (pthread_create(&t[0], NULL, exec_six, NULL) || pthread_create(&t[1], NULL, exec_six, NULL)) _exit(1);
+            pthread_join(t[0], NULL);
+            _exit(2);
+        }
+        good += code_of(c) == 6;
+    }
+    say("threads: two that exec at once make one program", good == 4);
+}
+
+static void alarms(void) {
+    pid_t c = fork();
+    if (c == 0) {
+        sigset_t alrm = only(SIGALRM);
+        char *none[] = {"nothing", NULL};
+        sigprocmask(SIG_BLOCK, &alrm, NULL);
+        alarm(30);
+        execv("/bin/nosuch", none);
+        int kept = alarm(1) > 0;
+        again("alarmed", 1, &kept);
+        _exit(127);
+    }
+    say("alarm: kept by a failed exec, and the new program's, once", code_of(c) == 0);
+}
+
+static int alarmed(int argc, char **argv) {
+    sigset_t alrm = only(SIGALRM), pending;
+    int got = 0;
+    if (argc < 4 || atoi(argv[3]) != 1) return 1;
+    if (sigwait(&alrm, &got) || got != SIGALRM) return 2;
+    sigpending(&pending);
+    return alarm(0) == 0 && !sigismember(&pending, SIGALRM) ? 0 : 3;
+}
+
+#ifndef STANDALONE
+/* (the suite alone: a pidfd names the PID, whichever process has it) */
+static void pidfds(void) {
+    int ready[2], go[2];
+    if (pipe(ready) || pipe(go)) return;
+    pid_t c = fork();
+    if (c == 0) {
+        close(ready[0]);
+        close(go[1]);
+        int nums[] = {ready[1], go[0]};
+        again("holds", 2, nums);
+        _exit(127);
+    }
+    close(ready[1]);
+    close(go[0]);
+    struct pollfd p = {(int)syscall(434, c, 0), POLLIN, 0};
+    char x;
+    if (p.fd < 0 || read(ready[0], &x, 1) != 1) return;
+    int running = poll(&p, 1, 200) == 0;
+    int sent = syscall(424, p.fd, SIGTERM, NULL, 0) == 0;
+    int st = 0;
+    int ended = waitpid(c, &st, 0) == c && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM;
+    say("pidfd: it follows the pid over an exec", running && sent && ended && poll(&p, 1, -1) == 1);
+    close(p.fd);
+    close(go[1]);
+    close(ready[0]);
+}
+#endif
 
 static void chain(void) {
     pid_t c = fork();
@@ -244,10 +359,11 @@ static int hop(int argc, char **argv) {
     if (argc < 5) return 1;
     int n = atoi(argv[3]), pid = atoi(argv[4]);
     if (n > 0) {
-        int nums[] = {n - 1, pid};
-        again("hop", 2, nums);
+        int nums[] = {n - 1, pid, argc > 5};
+        again("hop", argc > 5 ? 3 : 2, nums);
         return 127;
     }
+    if (argc > 5) return getpid() == pid ? 0 : 1; /* (quiet) */
     say("chain: 100 execs, one pid", getpid() == pid);
     return 0;
 }
@@ -296,7 +412,12 @@ exec_test(int argc, char **argv)
     if (!strcmp(mode, "holds")) return holds(argc, argv);
     if (!strcmp(mode, "hop")) return hop(argc, argv);
     if (!strcmp(mode, "late")) return late();
+    if (!strcmp(mode, "alarmed")) return alarmed(argc, argv);
     if (!strcmp(mode, "job")) {
+        again("job2", 0, NULL);
+        return 1;
+    }
+    if (!strcmp(mode, "job2")) {
         again("late", 0, NULL);
         return 1;
     }
@@ -304,9 +425,13 @@ exec_test(int argc, char **argv)
     static const struct {
         const char *name;
         void (*run)(void);
-    } cases[] = {{"keeps", keeps}, {"failed", failed}, {"vfork", vforked}, {"signal", signalled}, {"locks", locks}, {"chain", chain}};
+    } cases[] = {{"keeps", keeps}, {"failed", failed}, {"vfork", vforked}, {"signal", signalled}, {"locks", locks}, {"chain", chain},
+                 {"twice", twice}, {"threads", threads}, {"alarm", alarms}};
     for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++)
         if (!strcmp(mode, "all") || !strcmp(mode, cases[i].name)) cases[i].run();
     if (!strcmp(mode, "rust")) rust();
+#ifndef STANDALONE
+    if (!strcmp(mode, "pidfd")) pidfds();
+#endif
     return 0;
 }

@@ -274,8 +274,8 @@ impl Start {
         let token = if bound && token_at == 1 { hs[1] } else { 0 };
         let job = if in_job && token_at == 1 { hs[1] } else { 0 };
         let Ok(fwd) = FVec::try_from_slice(hs.get(1 + token_at..).unwrap_or(&[])) else {
-            close_all(hs);
-            return Err((no_memory, 0));
+            close_all_but_job(hs, job);
+            return Err((no_memory, job));
         };
         let mut st = Start {
             rq,
@@ -580,6 +580,15 @@ impl Start {
     }
 }
 
+/// [`close_all`], sparing the asker's job (0: none), which is sent back to it.
+fn close_all_but_job(hs: &[u64], job: u64) {
+    for &h in hs {
+        if h != job {
+            sys::handle_close(h);
+        }
+    }
+}
+
 impl Launcher {
     fn reply(&mut self, rq: Req, txid: u32, status: i32) {
         let _ = self
@@ -613,8 +622,10 @@ impl Launcher {
         let txid = proto::file::peek_txid(msg).unwrap_or(0);
         // (the map's room is made before anything else is: the insert below cannot fail)
         if self.pending.reserve(1).is_err() {
-            close_all(hs);
-            return self.reply(rq, txid, abi::status::Status::NoMemory.code());
+            let in_job = launch::decode_spawn(msg).is_ok_and(|r| r.in_job);
+            let job = hs.get(1).copied().filter(|_| in_job).unwrap_or(0);
+            close_all_but_job(hs, job);
+            return self.refuse(rq, txid, abi::status::Status::NoMemory.code(), job);
         }
         let (start, next) = match Start::begin(self.jobs, self.pidd, self.clock, rq, txid, msg, hs)
         {
@@ -737,7 +748,7 @@ impl Launcher {
             // (nobody will have its handle: it is ended, not only closed, as the process server holds one too; its job goes with it)
             sys::process_kill(proc, -1);
             sys::handle_close(proc);
-            if job.status == 0 {
+            if job.status == 0 && borrowed == 0 {
                 sys::handle_close(job.a1 as u64);
             }
             if kill.status == 0 {
@@ -750,7 +761,7 @@ impl Launcher {
             } else {
                 no_memory
             };
-            return self.reply(rq, txid, s);
+            return self.refuse(rq, txid, s, borrowed);
         };
         hv.try_push(proc).reserved();
         hv.try_push(job.a1 as u64).reserved();

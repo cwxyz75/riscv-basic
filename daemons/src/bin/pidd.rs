@@ -109,6 +109,8 @@ struct Pidd {
     next_exec: u64,
     /// The old connection of an `exec` just committed: closed once the caller is answered.
     close_after: u64,
+    /// The process an `exec` has replaced, to be ended once its caller is answered (0: none).
+    kill_after: u64,
     /// The signals to a group or a scope that are not done: one for each call that waits (never more than its callers' threads).
     walks: FDeque<Walk>,
     /// The tickets not asked about, by the koid of the end the client holds, and that koid by the ticket's number.
@@ -605,13 +607,20 @@ impl Pidd {
         sys::port_unbind(port, STOP_KEY | u64::from(me));
         sys::port_unbind(port, PROC_KEY | u64::from(me));
         if !self.watch(me, proc) {
-            self.watch(me, old);
+            if !self.watch(me, old) {
+                // (none rather than one whose end nobody would see)
+                sys::process_kill(old, -2009);
+                self.drop_exec(me);
+                with_table(self, |t, gone| t.exit(me, -2009, gone));
+            }
             return fail(status::NO_MEMORY);
         }
-        if self.table.exec_commit(me, r.x[0], r.x[1]).is_err() {
-            return fail(status::DENIED);
-        }
-        let Some(d) = self.table.data_mut(me) else {
+        // (cannot be refused: `may_commit` was asked above, and nothing has been served since)
+        let committed = self.table.exec_commit(me, r.x[0], r.x[1]).is_ok();
+        let Some(d) = self.table.data_mut(me).filter(|_| committed) else {
+            sys::port_unbind(port, STOP_KEY | u64::from(me));
+            sys::port_unbind(port, PROC_KEY | u64::from(me));
+            self.watch(me, old);
             return fail(status::DENIED);
         };
         if d.koid != d.ident {
@@ -627,7 +636,8 @@ impl Pidd {
         if let Some(x) = &exec {
             d.conn = x.key;
         }
-        sys::handle_close(old);
+        // (the server ends it, once it is answered: one live process whatever became of it meanwhile, stopped or not answered)
+        self.kill_after = old;
         self.procs
             .insert_reserved(basic.koid, me)
             .map(drop)
@@ -1251,6 +1261,11 @@ impl Pidd {
             op::EXEC_COMMIT => {
                 let res = self.exec_commit(me, &r, hs);
                 done(self, res);
+                let replaced = core::mem::take(&mut self.kill_after);
+                if replaced != 0 {
+                    sys::process_kill(replaced, 0);
+                    sys::handle_close(replaced);
+                }
                 let old = core::mem::take(&mut self.close_after);
                 if old != 0 {
                     self.core.close_conn(old);
@@ -1487,6 +1502,7 @@ pub fn app_main() -> i32 {
         execs: FMap::new(),
         next_exec: 1,
         close_after: 0,
+        kill_after: 0,
         walks: FDeque::new(),
         tickets: FMap::new(),
         ticket_numbers: FMap::new(),

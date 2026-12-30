@@ -10,10 +10,15 @@
 
 use crate::errno;
 use crate::fd::{Entry, Passing, Spawned};
+use crate::psync::{
+    pthread_rwlock_init, pthread_rwlock_rdlock, pthread_rwlock_unlock, pthread_rwlock_wrlock,
+    RwLock,
+};
 use crate::setjmp::{JmpBuf, JMP_BUF_WORDS};
 use crate::sync::Mutex;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_void, CStr};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use proto::file::status as ps;
@@ -470,6 +475,70 @@ pub(crate) fn fork_lock() -> impl Sized {
 pub(crate) fn fork_child_unlock() {
     // SAFETY: the calling thread is the copy of the one that holds it (its guard is the parent's and is never dropped here).
     unsafe { CHILDREN.force_unlock() };
+    // (the parent's `fork` held the gate, and another of its threads may have been waiting at it: the child's starts open)
+    GATE_OWNER.store(0, Ordering::Release);
+    // SAFETY: the static lock, in a process with one thread.
+    unsafe { pthread_rwlock_init(GATE.0.get(), core::ptr::null()) };
+}
+
+/// The gate between an `exec` in place and what makes or takes a child (SGN9): a start holds it for reading until the child is in the
+/// table, `waitpid` while it takes one, and an `exec` for writing from before the children are handed over until it fails or the
+/// process ends, so that what is handed over is whole and a second `exec` waits for the first.
+struct Gate(UnsafeCell<RwLock>);
+// SAFETY: the lock is used only through the `pthread_rwlock_*` calls, which are made for any thread.
+unsafe impl Sync for Gate {}
+static GATE: Gate = Gate(UnsafeCell::new(RwLock::new()));
+/// The thread that holds it for writing (its signal block's address; 0: none). What that thread itself does meanwhile (a signal
+/// handler's) is not stopped by it.
+static GATE_OWNER: AtomicUsize = AtomicUsize::new(0);
+
+/// The gate, held (`false`: not taken, the caller's own `exec` holds it).
+pub(crate) struct Held(bool);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: the static lock, held by this guard.
+            unsafe { pthread_rwlock_unlock(GATE.0.get()) };
+        }
+    }
+}
+
+fn this_thread() -> usize {
+    crate::sig::me() as *const _ as usize
+}
+
+/// Held by what makes or takes a child.
+pub(crate) fn children_held() -> Held {
+    if GATE_OWNER.load(Ordering::Acquire) == this_thread() {
+        return Held(false);
+    }
+    // SAFETY: the static lock.
+    Held(unsafe { pthread_rwlock_rdlock(GATE.0.get()) } == 0)
+}
+
+/// Held by an `exec` in place. `None`: this thread holds it already (an `exec` from a handler that interrupted an `exec`).
+struct ExecGate {
+    _held: Held,
+}
+
+impl ExecGate {
+    fn take() -> Option<ExecGate> {
+        if GATE_OWNER.load(Ordering::Acquire) == this_thread() {
+            return None;
+        }
+        // SAFETY: the static lock.
+        let held = unsafe { pthread_rwlock_wrlock(GATE.0.get()) } == 0;
+        GATE_OWNER.store(this_thread(), Ordering::Release);
+        Some(ExecGate { _held: Held(held) })
+    }
+}
+
+impl Drop for ExecGate {
+    fn drop(&mut self) {
+        // (before the lock is let go of, which the field's drop does)
+        GATE_OWNER.store(0, Ordering::Release);
+    }
 }
 
 /// The number the next child will have.
@@ -677,7 +746,7 @@ pub(crate) fn pass_children(
         s = g.next(On::Done, s);
     }
     for c in g.all.values().filter(|c| !c.gone && c.done.is_none()) {
-        // (one another thread is starting has no handle yet: it dies with this program's threads)
+        // (none is being started: a start holds the gate. One with no handle never ran)
         if c.h == 0 {
             continue;
         }
@@ -1531,6 +1600,10 @@ unsafe fn exec_in_place(
     if file.is_null() || argv.is_null() {
         return 14;
     }
+    // (another thread's `exec` waits here until this one has failed; if it succeeds, the process ends)
+    let Some(_gate) = ExecGate::take() else {
+        return 11;
+    };
     let planned = || -> Result<_, c_int> {
         let (name, args) = plan(CStr::from_ptr(file).to_bytes(), string_array(argv), 0)?;
         let env = match envp {
@@ -1823,6 +1896,7 @@ unsafe fn spawn_impl(
         Ok(p) => p,
         Err(e) => return e,
     };
+    let _gate = children_held();
     match start(&name, &args, &string_array(envp), passing, Unsent(0)) {
         Ok((h, spid)) => {
             let (p, _) = adopt_child(spid, h);
@@ -1911,6 +1985,8 @@ struct Ask {
 fn wait_for(ask: Ask) -> Result<Option<(c_int, c_int)>, c_int> {
     // (a child taken may leave another for a waiter asleep)
     let look = || {
+        // (not while an `exec` hands the children over: the program would be told of one this call reports)
+        let _gate = children_held();
         let mut g = CHILDREN.lock();
         g.purge();
         let found = g.look(ask, true);
@@ -2145,7 +2221,8 @@ const SIGINFO_BYTES: usize = 128;
 
 // ---- pidfd (DSC5) ----
 
-/// What a `pidfd` is made of: the process handle (a duplicate, 0 if the child was over and its handle gone when it was made), the pid and the koid.
+/// What a `pidfd` is made of: the process handle (a duplicate, 0 if the child was over and its handle gone when it was made), the pid and the
+/// koid that names the PID whatever `exec`s it makes (its first process's).
 pub struct PidRef {
     pub handle: u64,
     pub pid: c_int,
@@ -2189,8 +2266,7 @@ pub fn pid_open(pid: c_int) -> Result<PidRef, c_int> {
     if pidd == 0 {
         return Err(3);
     }
-    let handle = rt::pid::pidfd(pidd, pid as u32).map_err(kill_errno)?;
-    let koid = sys::koids(handle).a1 as u64;
+    let (handle, koid) = rt::pid::pidfd_named(pidd, pid as u32).map_err(kill_errno)?;
     Ok(PidRef { handle, pid, koid })
 }
 
@@ -2210,18 +2286,18 @@ pub fn pid_signal(p: &PidRef, sig: c_int) -> c_int {
         errno::set(22);
         return -1;
     }
+    // (the handle's process may have ended by an `exec`, so only the server says whether the PID has: without one, the handle does)
     let over = p.handle == 0 || sys::object_signals(p.handle).a1 as u32 & signals::TERMINATED != 0;
-    if over {
-        // (not yet waited for, by us or by its parent: a signal to it does nothing)
-        let pidd = crate::pids::conn();
-        if child_pid.is_some() || pidd != 0 && rt::pid::signal_koid(pidd, 0, p.koid).is_ok() {
-            return 0;
-        }
-        errno::set(3);
-        return -1;
-    }
     let pidd = crate::pids::conn();
     if pidd == 0 {
+        if over {
+            // (a child not yet waited for: a signal to it does nothing)
+            if child_pid.is_some() {
+                return 0;
+            }
+            errno::set(3);
+            return -1;
+        }
         return match child_pid {
             Some(pid) => kill_child(pid, sig),
             None => {
@@ -2232,6 +2308,8 @@ pub fn pid_signal(p: &PidRef, sig: c_int) -> c_int {
     }
     match rt::pid::signal_koid(pidd, sig as u32, p.koid) {
         Ok(_) => 0,
+        // (over, and not yet waited for by this process: the server may have let it go)
+        Err(_) if over && child_pid.is_some() => 0,
         Err(e) => {
             errno::set(kill_errno(e));
             -1
@@ -2296,9 +2374,11 @@ pub unsafe extern "C" fn system(cmd: *const c_char) -> c_int {
     if cmd.is_null() {
         return c_int::from(SPAWN_CH.load(Ordering::Relaxed) != 0);
     }
+    let gate = children_held();
     match start_shell(cmd, &[]) {
         Ok((h, pid)) => {
             let (pid, _) = adopt_child(pid, h);
+            drop(gate);
             let mut status = 0;
             if waitpid(pid, &mut status, 0) < 0 {
                 return -1;
@@ -2341,6 +2421,7 @@ pub unsafe extern "C" fn popen(cmd: *const c_char, mode: *const c_char) -> *mut 
     if theirs != target {
         actions.push(Action::Close(theirs));
     }
+    let _gate = children_held();
     let started = start_shell(cmd, &actions);
     crate::fd::close(theirs);
     match started {

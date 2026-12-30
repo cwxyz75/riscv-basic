@@ -23296,6 +23296,22 @@ fn a_chain_of_100_execs_holds_one_process() -> Outcome {
     exec_case("chain")
 }
 
+fn two_forked_children_exec_and_one_again() -> Outcome {
+    exec_case("twice")
+}
+
+fn two_threads_that_exec_make_one_program() -> Outcome {
+    exec_case("threads")
+}
+
+fn alarm_is_the_pids_over_an_exec() -> Outcome {
+    exec_case("alarm")
+}
+
+fn a_pidfd_follows_its_pid_over_an_exec() -> Outcome {
+    exec_run("pidfd", b"pidfd: it follows the pid over an exec: 1\n")
+}
+
 fn a_c_program_execs_a_rust_one() -> Outcome {
     exec_run(
         "rust",
@@ -23309,42 +23325,57 @@ fn pid_next_push(conn: u64) -> Option<rt::pid::Push> {
     (w.status == 0).then(|| rt::pid::pushed(conn)).flatten()
 }
 
-/// SGN9: from `EXEC_PREPARE` the server keeps a PID's signals and pushes none; the commit gives them to the new program's connection, once. The
-/// old process's end is then not the PID's.
+/// SGN9: from `EXEC_PREPARE` the server keeps a PID's signals and pushes none; the commit gives them, with one pushed and not acknowledged and
+/// one the old image had taken, to the new program's connection, once. The server then ends the old process, stopped here as it may be, and the
+/// PID is the new one's.
 fn a_signal_between_prepare_and_commit_is_delivered_once() -> Outcome {
     use proto::pid::disposition as d;
-    let usr1 = 1u64 << 9;
+    let (hup, usr1, usr2) = (1u64, 1u64 << 9, 1u64 << 11);
     let pids = PidRig::start()?;
     let sender = pids.child(pids.conn, 0, None)?;
     let old = pids.child(sender.conn, 0, None)?;
-    rt::pid::sets(old.conn, usr1, 0, 0).map_err(|e| pid_err(e, line!()))?;
+    rt::pid::sets(old.conn, usr1 | usr2, 0, 0).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(pid_signal(sender.conn, old.pid, 12), Ok(d::KEPT), "sent");
+    ensure!(
+        matches!(pid_next_push(old.conn), Some(rt::pid::Push::Signal(12))),
+        "pushed, and not acknowledged"
+    );
     let fresh = rt::pid::exec_prepare(old.conn).map_err(|e| pid_err(e, line!()))?;
     ensure_eq!(pid_signal(sender.conn, old.pid, 10), Ok(d::KEPT), "kept");
     ensure!(
         rt::pid::pushed(old.conn).is_none(),
         "the old connection was told after PREPARE"
     );
+    // (a stop meanwhile suspends the old process, which then cannot end itself)
+    pid_signal(sender.conn, old.pid, 19).map_err(|e| pid_err(e, line!()))?;
     let new = never_started()?;
     let kept = ok(
         sys::handle_duplicate(new, rt::abi::rights::Rights::SAME.0),
         "duplicate",
     )?
     .a1 as u64;
-    // (the new program starts with it blocked, as an `exec` keeps the mask: its action would otherwise end it)
-    rt::pid::exec_commit(old.conn, new, usr1, 0, None).map_err(|e| pid_err(e, line!()))?;
-    ensure!(
-        matches!(pid_next_push(fresh), Some(rt::pid::Push::Signal(10))),
-        "the new program's connection has the signal"
-    );
-    ensure!(rt::pid::pushed(fresh).is_none(), "and has it once");
-    sys::process_kill(old.process, 0);
+    // (the new program starts with them blocked, as an `exec` keeps the mask: their action would otherwise end it)
+    rt::pid::exec_commit(old.conn, new, hup | usr1 | usr2, hup, None)
+        .map_err(|e| pid_err(e, line!()))?;
+    let mut got = Vec::new();
+    for _ in 0..3 {
+        match pid_next_push(fresh) {
+            Some(rt::pid::Push::Signal(s)) => got.push(s),
+            _ => return Err(msg_at(line!())),
+        }
+    }
+    got.sort_unstable();
+    ensure!(got == [1, 10, 12], "the new program's connection has each");
+    wait_ended(old.process, 5000)?;
+    let now = rt::pid::pidfd(sender.conn, old.pid).map_err(|e| pid_err(e, line!()))?;
     ensure_eq!(
-        pid_signal(sender.conn, old.pid, 0),
-        Ok(d::EXISTS),
+        sys::koids(now).a1,
+        sys::koids(kept).a1,
         "the PID is the new process's"
     );
+    ensure!(rt::pid::pushed(fresh).is_none(), "and has each once");
     sys::process_kill(kept, 0);
-    for h in [kept, fresh, old.conn, old.process] {
+    for h in [now, kept, fresh, old.conn, old.process] {
         sys::handle_close(h);
     }
     Ok(())
@@ -23492,7 +23523,8 @@ fn a_job_in_the_default_confined_namespace_is_in_the_shells_scope() -> Outcome {
 }
 
 /// SGN9: through a real shell and its launcher, whose job execs: the program takes the job's place (the launcher starts it in the job's own
-/// job), and the shell's next command waits for it, not for the process that exec'd. Its own forked children exec too, with record locks.
+/// job), and the shell's next command waits for it, not for the process that exec'd: a job that execs twice, a program whose forked children
+/// exec (and one of them again, in the same job), and a chain.
 fn a_shell_job_that_execs_is_waited_for_to_its_end() -> Outcome {
     let rig = start_launcher_rig()?;
     let (_mp, root, bi) = start_memfsd()?;
@@ -23530,7 +23562,7 @@ fn a_shell_job_that_execs_is_waited_for_to_its_end() -> Outcome {
         .map(track)
         .map_err(|_| detail("spawn sh"))?;
     rig.bind(shell, p)?;
-    let script = b"ctest exec job\necho after\nctest exec chain\n";
+    let script = b"ctest exec job\necho after\nctest exec twice\nctest exec chain\n";
     ensure_eq!(
         sys::socket_write(tty, script.as_ptr(), script.len()).status,
         0,
@@ -83264,6 +83296,19 @@ pub fn app_main() -> i32 {
         (
             "a_vfork_child_that_execs_leaves_its_parent_running",
             a_vfork_child_that_execs_leaves_its_parent_running,
+        ),
+        (
+            "two_forked_children_exec_and_one_again",
+            two_forked_children_exec_and_one_again,
+        ),
+        (
+            "two_threads_that_exec_make_one_program",
+            two_threads_that_exec_make_one_program,
+        ),
+        ("alarm_is_the_pids_over_an_exec", alarm_is_the_pids_over_an_exec),
+        (
+            "a_pidfd_follows_its_pid_over_an_exec",
+            a_pidfd_follows_its_pid_over_an_exec,
         ),
         (
             "a_signal_between_prepare_and_commit_is_delivered_once",
