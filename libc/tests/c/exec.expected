@@ -23,5 +23,6 @@ listener: its peers learn the same pid after two execs: 1
 children: an ended one and a vfork one that ended are waited for: 1
 children: a stop not yet waited for is reported: 1
 children: one that was waited for is not reported again: 1
-children: the running ones are waited for, and there are no others: 1
+children: the running ones and those that ended meanwhile are waited for, each once: 1
+children: and there are no others: 1
 children: the new program ran to its own end: 1

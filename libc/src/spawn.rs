@@ -320,15 +320,16 @@ impl Children {
             sys::handle_close(c.h);
             c.h = 0;
         }
-        let (pid, koid) = (c.pid, c.koid);
-        let status = wait_status(code);
-        let (why, status) = if status & 0x7f == 0 {
-            (CLD_EXITED, status >> 8)
-        } else {
-            (CLD_KILLED, status & 0x7f)
-        };
-        let from = child_sender(pid, why, status as u8);
+        let from = exit_sender(c.pid, code);
         self.push(On::Done, serial);
+        self.ended_unwaited(serial, from, released);
+    }
+
+    /// Raise `SIGCHLD` for child `serial`, on the list of those over: one that nothing is to wait for is let go.
+    fn ended_unwaited(&mut self, serial: u64, from: crate::sig::Sender, released: bool) {
+        let Some((pid, koid)) = self.all.get(&serial).map(|c| (c.pid, c.koid)) else {
+            return;
+        };
         if !crate::sig::child_ended(from) {
             self.unlink(On::Done, serial);
             if let Some(c) = self.all.get_mut(&serial) {
@@ -510,11 +511,14 @@ pub(crate) fn children_owed() -> bool {
 }
 
 /// Have the children from the server, if they are owed: a page a call, each repeatable. False: refused, and they are still owed. Under
-/// `reactor`'s `DRAIN`.
+/// `reactor`'s `DRAIN`, on a thread of the program's (it uses the heap). The server lists those made before the `exec`, so no start of
+/// this program's meets the walk.
 pub(crate) fn take_children(pidd: u64) -> bool {
     if !children_owed() {
         return true;
     }
+    // (a child waited for whose `REAP` was refused would be listed again: told first, and left out if it still is not)
+    flush_unreaped(pidd);
     let mut cursor = 0;
     loop {
         match rt::pid::children(pidd, cursor, &mut |r| listed_child(&mut CHILDREN.lock(), r)) {
@@ -532,7 +536,11 @@ pub(crate) fn take_children(pidd: u64) -> bool {
 fn listed_child(g: &mut Children, r: proto::pid::child::Record) {
     use proto::pid::child;
     let pid = r.pid as c_int;
-    if g.with(pid).any(|s| g.all.get(&s).is_some_and(|c| !c.local)) {
+    let waited = |s: &AtomicU64| {
+        let word = s.load(Ordering::SeqCst);
+        word != 0 && word as u32 & (proto::pid::PID_LIMIT - 1) == r.pid
+    };
+    if UNREAPED.iter().any(waited) || g.with(pid).any(|s| g.all.get(&s).is_some_and(|c| !c.local)) {
         return;
     }
     let done = (r.state == child::ENDED).then_some(r.code);
@@ -597,13 +605,18 @@ pub fn child_exited(pid: u32, code: i32, released: bool, koid: u64) {
                 .find(|s| g.all.get(s).is_some_and(|c| c.unheard && c.done.is_some()));
             match listed {
                 Some(serial) => {
-                    g.over(serial, code, released);
                     if let Some(c) = g.all.get_mut(&serial) {
                         c.unheard = false;
                     }
+                    // (it is on the list of those over already)
+                    g.ended_unwaited(serial, exit_sender(pid, code), released);
                     g.wake();
                 }
-                None if !released && !children_owed() => forget_pid(pid, koid),
+                // (perhaps one the list has not given yet: its `SIGCHLD` is now or never)
+                None if children_owed() => {
+                    crate::sig::child_ended(exit_sender(pid, code));
+                }
+                None if !released => forget_pid(pid, koid),
                 None => {}
             }
         }
@@ -632,7 +645,7 @@ fn heard_stop(g: &mut Children, serial: u64, sig: Option<u8>, turn: u32) {
         // (a number gone by: it went on and was stopped again, and only the stop was written)
         (Some(sig), Stop::Stopped { .. }) if turn != 0 => Stop::Stopped { sig, told: false },
         (None, Stop::Stopped { .. }) => Stop::Continued,
-        (None, Stop::Running) if turn != 0 => Stop::Continued,
+        (None, Stop::Running | Stop::Continued) if turn != 0 => Stop::Continued,
         _ => return,
     };
     (c.turn, c.unheard, c.untold_mark) = (turn, false, false);
@@ -644,16 +657,25 @@ fn heard_stop(g: &mut Children, serial: u64, sig: Option<u8>, turn: u32) {
 /// The server says child `pid` was stopped by `sig`.
 pub fn child_stopped(pid: u32, sig: u8, turn: u32) {
     let mut g = CHILDREN.lock();
-    if let Some(serial) = g.living(pid as c_int) {
-        heard_stop(&mut g, serial, Some(sig), turn);
+    match g.living(pid as c_int) {
+        Some(serial) => heard_stop(&mut g, serial, Some(sig), turn),
+        None if children_owed() => {
+            crate::sig::child_stopped_or_continued(child_sender(pid as c_int, CLD_STOPPED, sig));
+        }
+        None => {}
     }
 }
 
 /// And that it has gone on.
 pub fn child_continued(pid: u32, turn: u32) {
     let mut g = CHILDREN.lock();
-    if let Some(serial) = g.living(pid as c_int) {
-        heard_stop(&mut g, serial, None, turn);
+    match g.living(pid as c_int) {
+        Some(serial) => heard_stop(&mut g, serial, None, turn),
+        None if children_owed() => {
+            let from = child_sender(pid as c_int, CLD_CONTINUED, SIGCONT);
+            crate::sig::child_stopped_or_continued(from);
+        }
+        None => {}
     }
 }
 
@@ -748,6 +770,17 @@ const CLD_KILLED: i8 = 2;
 const CLD_STOPPED: i8 = 5;
 const CLD_CONTINUED: i8 = 6;
 const SIGCONT: u8 = 18;
+
+/// What `SIGCHLD` says of the child `pid` that ended with `code`.
+fn exit_sender(pid: c_int, code: i32) -> crate::sig::Sender {
+    let status = wait_status(code);
+    let (why, status) = if status & 0x7f == 0 {
+        (CLD_EXITED, status >> 8)
+    } else {
+        (CLD_KILLED, status & 0x7f)
+    };
+    child_sender(pid, why, status as u8)
+}
 
 /// What `SIGCHLD` says of the child `pid`.
 fn child_sender(pid: c_int, code: i8, status: u8) -> crate::sig::Sender {
@@ -875,7 +908,12 @@ fn tell_untold(pidd: u64) -> bool {
     let mut marks = Vec::new();
     {
         let g = CHILDREN.lock();
-        for (&serial, c) in g.all.iter().filter(|(_, c)| c.untold_mark || c.local) {
+        // (one let go is nobody's to wait for: there is nothing to tell of it)
+        for (&serial, c) in g
+            .all
+            .iter()
+            .filter(|(_, c)| !c.gone && (c.untold_mark || c.local))
+        {
             if marks.try_reserve(1).is_err() {
                 return false;
             }
@@ -889,14 +927,21 @@ fn tell_untold(pidd: u64) -> bool {
             Some(code) => held != 0 && rt::pid::ended(pidd, pid, code).is_ok(),
             None => rt::pid::took(pidd, pid, turn),
         };
+        let mut g = CHILDREN.lock();
+        let Some(c) = g.all.get_mut(&serial) else {
+            // (a wait took it meanwhile: its `REAP` may have met the entry still reserved, so it is told again)
+            drop(g);
+            if told && code.is_some() {
+                tell_reaped(pidd, unreaped(pid, 0));
+            }
+            continue;
+        };
         if !told {
             return false;
         }
-        if let Some(c) = CHILDREN.lock().all.get_mut(&serial) {
-            (c.untold_mark, c.local) = (false, false);
-            if c.held != 0 {
-                sys::handle_close(core::mem::take(&mut c.held));
-            }
+        (c.untold_mark, c.local) = (false, false);
+        if c.held != 0 {
+            sys::handle_close(core::mem::take(&mut c.held));
         }
     }
     true
@@ -2096,6 +2141,7 @@ fn wait_for(ask: Ask) -> Result<Option<(c_int, c_int)>, c_int> {
         if crate::pids::conn() == 0 {
             scan_all();
         } else {
+            crate::reactor::list_children();
             crate::reactor::drain();
         }
         match look() {

@@ -391,6 +391,13 @@ static void children(void) {
         int st = 0;
         if (waitpid(k[3], &st, WUNTRACED) != k[3] || !WIFSTOPPED(st)) _exit(1);
         close(go[0]);
+        /* (and four that end while the `exec` is under way, or about it) */
+        for (int i = 0; i < 4; i++) {
+            if (fork() == 0) {
+                usleep(i * 20000);
+                _exit(6);
+            }
+        }
         int nums[] = {k[0], k[1], k[2], k[3], k[4], go[1]};
         again("kids", 6, nums);
         _exit(127);
@@ -408,8 +415,16 @@ static int kids(int argc, char **argv) {
     say("children: one that was waited for is not reported again", waitpid(k[3], &st, WUNTRACED | WNOHANG) == 0);
     int ok = kill(k[2], SIGCONT) == 0 && kill(k[3], SIGCONT) == 0;
     close(go);
-    ok = ok && code_of(k[0]) == 5 && code_of(k[2]) == 5 && code_of(k[3]) == 5;
-    say("children: the running ones are waited for, and there are no others", ok && waitpid(-1, &st, 0) == -1 && errno == ECHILD);
+    /* (by group, which looks through all that have ended) */
+    int running = 0, late = 0;
+    for (int i = 0; i < 16; i++) {
+        pid_t p = waitpid(0, &st, 0);
+        if (p < 0) break;
+        if (WIFEXITED(st) && WEXITSTATUS(st) == 5 && (p == k[0] || p == k[2] || p == k[3])) running++;
+        if (WIFEXITED(st) && WEXITSTATUS(st) == 6) late++;
+    }
+    say("children: the running ones and those that ended meanwhile are waited for, each once", ok && running == 3 && late == 4);
+    say("children: and there are no others", waitpid(-1, &st, 0) == -1 && errno == ECHILD);
     return 0;
 }
 

@@ -304,7 +304,7 @@ impl Parent {
     fn write(&mut self, t: &mut Table<()>) {
         if let Some((to, m)) = t.next_message() {
             let turn = match m {
-                Message::Stopped { child, .. } | Message::Continued { child } => t.turn(child),
+                Message::Stopped { turn, .. } | Message::Continued { turn, .. } => turn,
                 _ => 0,
             };
             if to == self.pid {
@@ -341,7 +341,7 @@ impl Parent {
                 }
             }
             // (only a newer stop or going on changes anything: the list may have been ahead of what was written)
-            Message::Stopped { child, .. } | Message::Continued { child } => {
+            Message::Stopped { child, .. } | Message::Continued { child, .. } => {
                 let Some(v) = view.get_mut(&child) else {
                     return;
                 };
@@ -572,6 +572,8 @@ fn children_over_exec_at_random_moments() {
             assert!(turns < 1000);
         }
         // every child the server holds is known to the image, as it is; and no other is
+        t.exec_prepare(pid).unwrap();
+        t.exec_commit(pid, 0, 0).unwrap();
         let mut held = BTreeMap::new();
         let mut cursor = 0;
         loop {

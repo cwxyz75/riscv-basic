@@ -69710,10 +69710,10 @@ fn serve_spawns(
         // bound: the caller commits it)
         if req.exec {
             // (nothing is left of the programs before it: the first, one that forked, the new one and one that is just ending. The
-            // children case has its children alive across its `exec`: up to five more)
+            // children case has its children alive across its `exec`: up to nine more)
             let (processes, _) = job_use(j, R::Processes)?;
             let most = match req.args.clone().nth(2) {
-                Some(a) if a == b"kids" => 9,
+                Some(a) if a == b"kids" => 13,
                 _ => 4,
             };
             ensure!(processes <= most, "processes left behind by exec");

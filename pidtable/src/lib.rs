@@ -143,9 +143,12 @@ pub enum Message {
     Stopped {
         child: Pid,
         sig: u32,
+        /// Which of its stops and goings on this is ([`Table::turn`]).
+        turn: u32,
     },
     Continued {
         child: Pid,
+        turn: u32,
     },
     /// A child of a `WATCH_INT` reservation now handles (or ignores) SIGINT, or no longer does.
     Int {
@@ -229,6 +232,9 @@ struct Entry<T> {
     /// Counts its stops and goings on, and whether its parent has taken the last one (`Table::took`).
     turn: u32,
     took: bool,
+    /// The entries below this [`Entry::serial`] were made before its last `exec`: its children among them are what
+    /// [`Table::children_page`] answers.
+    before: u64,
     /// Listed to its parent while reserved: an unused one is then told of.
     listed: bool,
     code: i32,
@@ -433,6 +439,7 @@ impl<T> Table<T> {
                 stop_sig: 0,
                 turn: 0,
                 took: false,
+                before: 0,
                 listed: false,
                 code: 0,
                 news: 0,
@@ -693,6 +700,7 @@ impl<T> Table<T> {
                 stop_sig: 0,
                 turn: 0,
                 took: false,
+                before: 0,
                 listed: false,
                 code: 0,
                 news: 0,
@@ -843,7 +851,7 @@ impl<T> Table<T> {
         self.entry(pid).map_or(0, |e| e.turn)
     }
 
-    /// The children of `parent`, at most `max` a call, from the one `cursor` names (0, or a number that is no child of it any more: from
+    /// The children `parent` had at its last [`Table::exec_commit`] (none it has made since), at most `max` a call, from the one `cursor` names (0, or a number that is no child of it any more: from
     /// the first, and the caller may be given some again): each as it is now. The answer is the cursor to go on from (0: no more). No
     /// child is made between the calls of one walk (its parent is single-threaded), so none is missed.
     pub fn children_page(
@@ -856,7 +864,7 @@ impl<T> Table<T> {
         let Some(p) = self.entry(parent) else {
             return 0;
         };
-        let (head, ignores) = (p.child_head, p.ignored & bit(SIGCHLD) != 0);
+        let (head, ignores, before) = (p.child_head, p.ignored & bit(SIGCHLD) != 0, p.before);
         let mut at = match self.entry(cursor) {
             Some(c) if cursor != 0 && c.ppid == parent => cursor,
             _ => head,
@@ -868,6 +876,7 @@ impl<T> Table<T> {
             };
             let next = c.sibling.next;
             let state = match c.state {
+                _ if c.serial >= before => None,
                 State::Reserved if c.news & news::GONE != 0 => None,
                 State::Reserved => {
                     c.listed = true;
@@ -1247,6 +1256,7 @@ impl<T> Table<T> {
             return Err(Error::Permission);
         }
         let never = bit(SIGKILL) | bit(SIGSTOP);
+        let before = self.next_serial;
         let e = self.entry_mut(pid).ok_or(Error::NoProcess)?;
         let was = (e.caught | e.ignored) & bit(SIGINT) != 0;
         e.caught = 0;
@@ -1258,6 +1268,7 @@ impl<T> Table<T> {
         (e.held, e.full, e.fetched, e.last_fetched) = (false, false, 0, None);
         e.image = true;
         e.execing = false;
+        e.before = before;
         let is = e.ignored & bit(SIGINT) != 0;
         let (watch, ppid) = (e.watch_int, e.ppid);
         if watch && was != is {
@@ -1793,9 +1804,13 @@ impl<T> Table<T> {
             Message::Stopped {
                 child,
                 sig: u32::from(c.stop_sig),
+                turn: c.turn,
             }
         } else {
-            Message::Continued { child }
+            Message::Continued {
+                child,
+                turn: c.turn,
+            }
         })
     }
 
@@ -1876,7 +1891,7 @@ impl<T> Table<T> {
                 }
             }
             Message::Stopped { child, .. }
-            | Message::Continued { child }
+            | Message::Continued { child, .. }
             | Message::Int { child, .. }
             | Message::Moved { child, .. } => {
                 let what = match m {

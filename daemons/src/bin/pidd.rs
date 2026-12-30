@@ -749,20 +749,12 @@ impl Pidd {
                 (push::EXITED, child, code as u32, released, koid)
             }
             // (in the place of a koid: the number of the stop or going on)
-            Message::Stopped { child, sig } => (
-                push::STOPPED,
-                child,
-                sig,
-                false,
-                u64::from(self.table.turn(child)),
-            ),
-            Message::Continued { child } => (
-                push::CONTINUED,
-                child,
-                0,
-                false,
-                u64::from(self.table.turn(child)),
-            ),
+            Message::Stopped { child, sig, turn } => {
+                (push::STOPPED, child, sig, false, u64::from(turn))
+            }
+            Message::Continued { child, turn } => {
+                (push::CONTINUED, child, 0, false, u64::from(turn))
+            }
             Message::Gone { child } => (push::GONE, child, 0, false, 0),
             Message::Int { child, handled } => (push::INT, child, u32::from(handled), false, 0),
             Message::Moved { child, pgrp } => (push::MOVED, child, pgrp, false, 0),

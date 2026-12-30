@@ -116,6 +116,7 @@ pub fn run_main() -> i32 {
     crate::pids::init(env.handle(Role::Process).unwrap_or(0));
     // (an `exec`'s program: its PID's children, before `main`)
     if crate::spawn::children_owed() {
+        crate::reactor::list_children();
         crate::reactor::drain();
     }
     if let Some(v) = env.var(crate::fd::LIMITS_ENV.as_bytes()) {

@@ -16,7 +16,7 @@
 //! **Locks.** `DRAIN` (one reader of the connection at a time, so that what it says is recorded in the order it was written). The order is
 //! `DRAIN`, then `spawn`'s `CHILDREN`, then `sig`'s `VFORK_SAVED`, then `sig`'s `TABLE` (each may be taken with those before it held, none
 //! with one after it). Nothing that holds `CHILDREN` or `TABLE` calls into this module, but for [`refused`], one load. Nothing under `DRAIN` waits for a client or for time: the
-//! one call made under it (an `ACK` whose write was refused) is answered at once.
+//! calls made under it (an `ACK` whose write was refused, and `CHILDREN`'s pages) are answered at once.
 
 use crate::sync::Mutex;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -43,6 +43,21 @@ pub(crate) fn fork_child_unlock() {
     unsafe { DRAIN.force_unlock() };
 }
 
+/// Ask for the children an `exec`'s program is owed (`spawn::take_children`): under `DRAIN`, so that one walk is made at a time and
+/// nothing is read meanwhile. On a thread of the program's only: it uses the heap. Refused, they are asked for again at the next wait.
+pub fn list_children() {
+    let conn = crate::pids::conn();
+    if conn == 0 || !crate::spawn::children_owed() || crate::spawn::in_vfork_child() {
+        return;
+    }
+    crate::sig::quietly(|| {
+        let _one = DRAIN.lock();
+        if !crate::spawn::take_children(conn) {
+            crate::spawn::refused();
+        }
+    });
+}
+
 /// Take what the server has written: true if it wrote anything. Never blocks. (A `vfork` child leaves it: it is its parent's.)
 pub fn drain() -> bool {
     let conn = crate::pids::conn();
@@ -51,9 +66,7 @@ pub fn drain() -> bool {
     }
     crate::sig::quietly(|| {
         let _one = DRAIN.lock();
-        // (an `exec`'s program has its children before it reads anything of them)
-        let listed = crate::spawn::take_children(conn);
-        let (mut any, mut taken) = (!listed, 0u64);
+        let (mut any, mut taken) = (false, 0u64);
         let asked = rt::pid::take(conn, &ASKED, &mut |p| {
             use rt::pid::Push;
             any = true;
@@ -81,7 +94,7 @@ pub fn drain() -> bool {
                 Push::Int { .. } => {}
             }
         });
-        if asked.is_err() || !listed {
+        if asked.is_err() {
             crate::spawn::refused();
             any = true;
         }
