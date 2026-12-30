@@ -179,6 +179,45 @@ impl<T> BoxCell<T> {
     }
 }
 
+/// A hart's spare answer room (`kcore::observe::Room`): what a hot call that sleeps gave up, for the next answer that collects on the hart.
+/// Touched only by its own hart with interrupts off.
+pub struct RoomCell(core::cell::UnsafeCell<Option<kcore::observe::Room>>);
+
+// SAFETY: only the owning hart reads or writes it, with interrupts off, so there is never a concurrent access; the buffers are of plain ids, made on one
+// hart and freed on any.
+unsafe impl Sync for RoomCell {}
+
+impl RoomCell {
+    const fn new() -> RoomCell {
+        RoomCell(core::cell::UnsafeCell::new(None))
+    }
+
+    /// Take this hart's room out. Interrupts must be off (checked).
+    pub fn take(&self) -> Option<kcore::observe::Room> {
+        debug_assert!(
+            !crate::arch::irq::enabled(),
+            "a hart's spare room is used with interrupts on"
+        );
+        // SAFETY: see the `Sync` impl: one hart, interrupts off, no re-entry.
+        unsafe { (*self.0.get()).take() }
+    }
+
+    /// Put a room here if the hart has none; otherwise it is given back to the caller (to drop with no lock held).
+    pub fn put(&self, r: kcore::observe::Room) -> Option<kcore::observe::Room> {
+        debug_assert!(
+            !crate::arch::irq::enabled(),
+            "a hart's spare room is used with interrupts on"
+        );
+        // SAFETY: see the `Sync` impl: one hart, interrupts off, no re-entry.
+        let slot = unsafe { &mut *self.0.get() };
+        if slot.is_some() {
+            return Some(r);
+        }
+        *slot = Some(r);
+        None
+    }
+}
+
 /// The running thread's record (`OwedCell`) and its id, with interrupts off **before** the hart is read, so the thread cannot move between the read and
 /// the use (the closure takes no lock and does not switch).
 pub fn owed<R>(f: impl FnOnce(u64, &mut kcore::cowsync::Owed) -> R) -> R {
@@ -293,8 +332,11 @@ pub struct PerHart {
     /// Set by `hot::hot_syscall_inner` as it returns false, read by the trap handler's full path and taken at the start of the call (`user::user_syscall`).
     pub quiet_moved: AtomicBool,
     /// The answer the hot calls on this hart collect into (OSP4 part 3, `user::hot`): taken out by a call before its locks and put back after (a call
-    /// that sleeps keeps it, and the next call here makes another), so a call never shares one.
+    /// that sleeps keeps it, without its room, and the next call here makes another), so a call never shares one.
     pub hot_ans: AnswerCell,
+    /// The room of a hot call that sleeps (`hot::give_room`): the next answer collected into on this hart takes it, so the heap holds a room a hart,
+    /// not one a sleeper.
+    pub hot_room: RoomCell,
     /// The answer the external-interrupt path collects its wakes into (OSP5 item 4, `user::irq_fired`): made at boot with a fixed room (`user::fresh_state`)
     /// and never fitted again, so an interrupt allocates nothing (X8). Taken out for a fire and put back with what it collected; its wakes are made after the
     /// interrupt's locks (`wake::deliver_irq_wakes`), which empty it.
@@ -580,6 +622,7 @@ impl PerHart {
             cur_ht: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             quiet_moved: AtomicBool::new(false),
             hot_ans: AnswerCell::new(),
+            hot_room: RoomCell::new(),
             irq_ans: AnswerCell::new(),
             cold_sec: BoxCell::new(),
             obj_hold_max: AtomicU64::new(0),

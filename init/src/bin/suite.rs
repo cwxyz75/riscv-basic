@@ -6640,6 +6640,9 @@ extern "C" fn wn3_refused_waiter(case: usize) -> ! {
             sweep_stat(446, 0);
         } else {
             sweep_stat(208, 1);
+            // (and no section for a context on the hart: a spare with room enough would let a wait that takes one pass with nothing allocated; a wait
+            // on its thread's own section asks for none)
+            sweep_stat(447, 1);
         }
     }
     let (status, a) = wn3_wait(case, deadline);
@@ -58381,10 +58384,20 @@ fn ctests_with_clocks(
     };
     let (fsd, mut fsroot, _bi) = start_memfsd()?;
     procs.push(fsd);
-    // (the Open POSIX cases signal the children they fork: by a process server of the test's own, SGN7)
+    // (the Open POSIX cases signal the children they fork: by a process server of the test's own, SGN7. `timers stepexec` execs as a program
+    // of a session does: it has a process server and a spawn channel, and what is started for it is given the clock as a launcher gives it)
+    let execs = programs.first().and_then(|p| p.0.get(2)) == Some(&&b"stepexec"[..]);
     let pids = match programs.first().and_then(|p| p.0.get(1)) {
         Some(&b"pts") => Some(PidRig::start()?),
+        _ if execs => Some(PidRig::start()?),
         _ => None,
+    };
+    let mut spawns = None;
+    // (a job of its own for them, so that what an `exec` leaves behind can be counted)
+    let pj = if execs {
+        job(mj, u64::MAX, u64::MAX, u64::MAX)?
+    } else {
+        mj
     };
     let port = ok(sys::port_create(), "port_create")?.a1 as u64;
     let mut running = Vec::new();
@@ -58418,13 +58431,19 @@ fn ctests_with_clocks(
         };
         let mut give = vec![view.ch, out_theirs, page_view, step_view, slash.ch, dot.ch];
         let mut roles = vec![(Role::Stdout, 1), (Role::Clock, 2), (Role::ClockStep, 3)];
+        if execs {
+            let (mine, theirs) = channel()?;
+            roles.push((Role::ServiceSpawn, give.len() as u32));
+            give.push(theirs);
+            spawns = Some((mine, page, step));
+        }
         if let Some(r) = reservation.as_mut() {
             roles.push((Role::Process, give.len() as u32));
             give.push(r.take_conn());
         }
         let s = Startup::with(args, &[], &[(b"/svc", 0), (b"/", 4), (b".", 5)], &roles).unwrap();
         let p = image
-            .spawn_in(&s.encode_inline().map_err(|_| msg_at(line!()))?, &give, mj)
+            .spawn_in(&s.encode_inline().map_err(|_| msg_at(line!()))?, &give, pj)
             .map_err(|_| msg_at(line!()))?;
         if let (Some(rig), Some(r)) = (&pids, reservation.as_mut()) {
             rt::pid::bind(rig.conn, r.take_token(), p, None).map_err(|e| pid_err(e, line!()))?;
@@ -58434,6 +58453,24 @@ fn ctests_with_clocks(
             "port_bind",
         )?;
         running.push((p, out_mine, Vec::new(), String::new()));
+    }
+    // (the programs `stepexec` starts are served first: what they print is little, and the socket holds it)
+    if let Some((mine, page, step)) = spawns {
+        let clock = [
+            (
+                Role::Clock,
+                page,
+                Rights::READ.0 | VmoRights::MAP.bits() | Rights::TRANSFER.0,
+            ),
+            (
+                Role::ClockStep,
+                step,
+                Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
+            ),
+        ];
+        let served = serve_spawns(mine, image, pj, pids.as_ref().map(|r| r.conn), &clock);
+        sys::handle_close(mine);
+        served?;
     }
     // (what they print is read as they run: a socket holds less than a group's transcript; programs all silent for `ms` are stuck, and what
     // they had said is printed)
@@ -58478,11 +58515,20 @@ fn ctests_with_clocks(
         sys::handle_close(p);
         ensure!(
             code != 99,
-            "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+            "{}",
+            // (the Open POSIX cases exit 99 for want of their sources as well as of a compiler)
+            if programs.first().and_then(|p| p.0.get(1)) == Some(&&b"pts"[..]) {
+                pts_stub()
+            } else {
+                "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+            }
         );
         done.push((code, printed));
     }
     drop(pids);
+    if execs {
+        sys::handle_close(pj);
+    }
     for h in procs {
         sys::process_kill(h, 0);
         wait_ended(h, 20_000)?;
@@ -58582,6 +58628,13 @@ fn a_step_of_the_clock_wakes_an_absolute_sleeper_on_time() -> Outcome {
          a step backwards holds an absolute sleeper\n\
          a step forwards fires a realtime timer\n\
          a step cancels a timerfd that asked\n",
+    )?;
+    // a timerfd that lives through an `exec` is still turned at a step
+    timers_check(
+        timers_with_a_clock(b"stepexec", true)?,
+        0,
+        "a step after exec fires the inherited realtime timerfd\n\
+         a step after exec cancels the inherited timerfd that asked\n",
     )
 }
 
@@ -69942,6 +69995,8 @@ fn serve_spawns(
     j: u64,
     // (the process server's starter connection, for a program that was given one: what it starts is bound there, as the launcher binds)
     pidd: Option<u64>,
+    // (what a launcher gives every program it starts, the clock's two, each duplicated with these rights)
+    given: &[(Role, u64, u32)],
 ) -> Result<u32, Detail> {
     let mut buf = vec![0u8; proto::spawn::MAX_BYTES];
     let mut served = 0;
@@ -70066,6 +70121,10 @@ fn serve_spawns(
         if req.pid {
             token = Some(give.remove(next + 1));
             roles.push((Role::Process, next as u32));
+        }
+        for &(role, h, rights) in given {
+            roles.push((role, give.len() as u32));
+            give.push(ok(sys::handle_duplicate(h, rights), "a handle for the program")?.a1 as u64);
         }
         let s = startup_of_vecs(
             req.args.clone().map(|a| a.to_vec()).collect(),
@@ -71201,7 +71260,7 @@ fn started_run_in(
             rt::pid::bind(rig.conn, r.take_token(), p, None).map_err(|e| pid_err(e, line!()))?;
         }
         // (its output is a few kilobytes at most, which the socket holds while the spawns are served)
-        let spawned = serve_spawns(spawn_mine, kid, kids, pids.as_ref().map(|r| r.conn));
+        let spawned = serve_spawns(spawn_mine, kid, kids, pids.as_ref().map(|r| r.conn), &[]);
         sys::handle_close(spawn_mine);
         let spawned = spawned?;
         let got = read_to_end(out_mine)?;
@@ -72473,7 +72532,7 @@ fn ctest_case_bundle(
     }
     if spawns {
         // (the started programs are `ctest` again, in the program's own job: they end with it)
-        serve_spawns(spawn_mine, image, j, pids.as_ref().map(|r| r.conn))?;
+        serve_spawns(spawn_mine, image, j, pids.as_ref().map(|r| r.conn), &[])?;
     }
     sys::handle_close(spawn_mine);
     if let Err(e) = wait_ended(p, 60_000) {
@@ -75399,6 +75458,15 @@ fn two_sqlite_writers_keep_the_database_whole() -> Outcome {
         &[b"sqlite3", b"/tmp/w.db", b"create table t(w int, n int);"],
     )?;
     let (code, out) = finish_in_scratch_fs(p0, o0, i_p0, 120_000)?;
+    ensure!(
+        code != 99 || cfg!(have_sqlite),
+        "{}",
+        if cfg!(have_c) {
+            "sqlite3 is a stub: the build did not have the SQLite sources (make suite-sources, then build again)"
+        } else {
+            "sqlite3 is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+        }
+    );
     if code != 0 || !out.is_empty() {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(
@@ -75972,13 +76040,21 @@ fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
     job_is(j, R::Pages, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
-    // (the sources are fetched by `make fetch-third-party`; without them `ctest pts` says so and exits 99, which is no pass)
-    ensure_eq!(
-        code,
-        0,
-        "ctest pts exits 0 (99: the stub or the sources are not fetched)"
-    );
+    // (without a compiler or the fetched sources `ctest pts` exits 99, which is no pass)
+    ensure!(code != 99, "{}", pts_stub());
+    ensure_eq!(code, 0, "ctest pts exits 0");
     Ok(got)
+}
+
+/// Why `ctest pts` exited 99: which of the two things it is built from the build did not have.
+fn pts_stub() -> &'static str {
+    if !cfg!(have_c) {
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    } else if !cfg!(have_pts) {
+        "ctest pts has no cases: the build did not have the Open POSIX sources (make suite-sources, then build again)"
+    } else {
+        "ctest pts exits 99 though it was built with the compiler and the sources"
+    }
 }
 
 /// S11-FORK: the Open POSIX Test Suite's `fork` and `pthread_atfork` conformance tests (`ctest pts fork`, `libc/tests/c/pts.c`: each case is run in a
@@ -86147,7 +86223,10 @@ pub fn app_main() -> i32 {
     // Shard `d` (8) is the next slowest of what was left of shard `a` (the epic gate of run 50431842414: smoke a took 570 of its 600 seconds, 405 of them the boot). The list is in
     // `scripts/os_boot_test.py` too. None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts).
     // (the second round, 2026-12-27: twelve of them, the swap tests and the heavier of the rest, went to shard `i`)
-    const SHARD_D: [&str; 17] = [
+    const SHARD_D: [&str; 19] = [
+        // (SGN's signal tests, moved from shard a on 2026-12-30: smoke a was cancelled at its 10 minutes on the signals gate, run 52770927033)
+        "a_refused_fork_ends_the_child_the_process_server_holds",
+        "a_thousand_signals_to_a_stopped_program_are_not_lost_as_a_set",
         "a_c_program_passes_linux_sized_arguments",
         "fenced_writers_wake_at_the_walks_end_on_four_harts",
         "channel_call_takes_two_sections",
@@ -86266,7 +86345,9 @@ pub fn app_main() -> i32 {
     ];
     // Shard `h` (11) is half of what shard `c` ran (the same gate: `kernel (smoke c)` was cut at its 10 minutes in two of its last three runs; 305 s of guest time in 32 tests, 13 of them
     // here, by the runner's time). `a_fork_with_100000_handles_works` stays in `c`: it failed in `h`. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_H: [&str; 14] = [
+    const SHARD_H: [&str; 15] = [
+        // (SGN9's chain of execs, moved from shard a on 2026-12-30: run 52770927033)
+        "a_chain_of_100_execs_holds_one_process",
         // (from shard f: smoke f took 561 of its 600 s on the sockets epic's gate, run 52423673952, this test 83 s of its 134 s of guest time; smoke h took 285 s)
         "memfsd_tmp_is_sized_from_the_ram_of_the_machine",
         "launcher_gives_each_program_its_own_account_on_fsd",
@@ -86305,7 +86386,12 @@ pub fn app_main() -> i32 {
     // boot of `a` (58 of its 125 s on a developer's machine). None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts, the I/O faults,
     // the volume manager, the file server, the clock service, the PCI tests), one that makes the IOMMU fault on purpose, one that needs a fresh machine or takes it down, a user of the hello,
     // conformance and fuzzer images, or one about what the whole run left behind. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_J: [&str; 344] = [
+    const SHARD_J: [&str; 347] = [
+        // (from shard m: smoke m took 512 s without its Open POSIX cases, run 52770927033; this test 69 s of it)
+        "fsd_out_of_memory_refuses_and_lives",
+        // (SGN's signal and exec tests, moved from shard a on 2026-12-30: run 52770927033)
+        "a_shell_job_that_execs_is_waited_for_to_its_end",
+        "ten_thousand_queued_signals_arrive_in_order",
         "handle_calls_take_no_memory_lock",
         "object_calls_take_no_global_lock",
         "object_create_and_close_take_no_global_lock",
@@ -86671,7 +86757,7 @@ pub fn app_main() -> i32 {
     ];
     // Shard `m` (15) is the tests of what was shard `f` that run after its longest, all but the first 16 s of them (the sockets epic's gate, 2026-12-28: smoke f ran 587 of its 600 s).
     // The list is in `scripts/os_boot_test.py` too.
-    const SHARD_M: [&str; 99] = [
+    const SHARD_M: [&str; 98] = [
         "a_spinning_thread_runs_a_handler",
         "two_threads_signalling_a_third_lose_nothing",
         "a_signal_between_the_check_and_the_sleep_is_not_lost",
@@ -86729,7 +86815,6 @@ pub fn app_main() -> i32 {
         "a_read_only_open_cannot_write",
         "fsd_cache_stays_within_its_limit",
         "fsd_cache_is_bounded_by_its_job",
-        "fsd_out_of_memory_refuses_and_lives",
         "a_write_larger_than_the_dirty_budget_is_written_whole",
         "a_fast_writer_waits_for_the_disk_and_finishes",
         "two_writers_over_the_limit_both_finish",

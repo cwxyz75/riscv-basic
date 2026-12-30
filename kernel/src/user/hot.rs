@@ -412,11 +412,34 @@ fn take_answer(shared: &kcore::object::Shared<ipc::KObj>) -> Option<kcore::fbox:
         None => new_answer()?,
     };
     a.clear();
-    if a.fit(shared).is_err() {
+    take_room_back(&mut a);
+    if a.refit(shared).is_err() {
         give_answer(a);
         return None;
     }
     Some(a)
+}
+
+/// This hart's spare room into `a`, if `a` has none. Allocates nothing.
+fn take_room_back(a: &mut Answer) {
+    let cell = &crate::percpu::this().hot_room;
+    if let Some(r) = cell.take() {
+        if let Some(r) = a.put_room(r) {
+            drop(cell.put(r));
+        }
+    }
+}
+
+/// The answer's room to this hart for a sleep: a sleeper holds no buffer (the wake vector has a place for every thread, and a sleeper that
+/// kept it made the heap grow with the square of the threads). A second room on the hart is freed.
+fn give_room(a: &mut Answer) {
+    debug_assert!(
+        a.threads().is_empty() && !a.needs_full_after(),
+        "a call sleeps with its wakes or notes not acted on"
+    );
+    if let Some(r) = a.take_room() {
+        drop(crate::percpu::this().hot_room.put(r));
+    }
 }
 
 /// A hart's first answer (once per hart: kept after).
@@ -1451,12 +1474,15 @@ fn sleep_registered(cx: &mut Ctx, ans: &mut Answer, rec: u32, deadline: u64) -> 
 /// [`sleep_registered`]'s sleep alone: the registration is the caller's to end.
 fn sleep_unlisted(cx: &mut Ctx, ans: &mut Answer, rec: u32, deadline: u64) {
     cx.moved = true;
+    // (a woken wait makes nothing: what it wakes later goes on the answer's chain, and the room it gets back below is one a hart has spare)
+    give_room(ans);
     {
         let v = View::new(cx.shared, cx.timers, ans);
         let c: &Ctx = cx;
         // (the look takes no lock, IPF1: the thread prepared to block first, so whoever unlinks the record after the look finds it prepared)
         thread::wait_deadline_futex_quiet(|| c.disturbed() || !v.listed_now(rec), deadline);
     }
+    take_room_back(ans);
 }
 
 /// The signals the state of the object `h` names derives, in one pin (`None`: `h` names nothing live).
@@ -2243,6 +2269,11 @@ fn call_wait_reply(
     let cold = |call: &mut ksys::Call| Out::CallCold(call.handed());
     loop {
         if registered && sleep_registered(cx, ans, rec, call.deadline) {
+            return cold(call);
+        }
+        // (a reply's take may need the room for its handles' notes: made if the hart had none spare. Refused, the full path's reply half takes the
+        // reply or keeps the call, WN6; no wait for memory)
+        if ans.refit(cx.shared).is_err() {
             return cold(call);
         }
         let mut fallback = false;

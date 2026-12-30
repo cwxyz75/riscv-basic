@@ -801,6 +801,15 @@ impl ReplyRoom {
     }
 }
 
+/// An answer's buffers apart from it: what a call that sleeps over a caller's answer hands to whoever collects next on the hart
+/// ([`Answer::take_room`]). The wake vector has a place for every thread of the system, so a sleeper that kept it would make the heap
+/// grow with the square of the threads.
+pub struct Room {
+    notify: Notify,
+    gone: ChunkVec<(ObjId, u64, u64)>,
+    release: ChunkVec<ObjId>,
+}
+
 impl Default for Answer {
     fn default() -> Self {
         Answer::new()
@@ -864,6 +873,55 @@ impl Answer {
             .try_reserve(MAX_MSG_HANDLES.saturating_sub(self.gone.len()))?;
         self.release
             .try_reserve(MAX_MSG_HANDLES.saturating_sub(self.release.len()))?;
+        Ok(())
+    }
+
+    /// Has the answer any buffer?
+    fn has_room(&self) -> bool {
+        self.notify.threads.capacity() != 0
+            || self.notify.ports.capacity() != 0
+            || self.gone.capacity() != 0
+            || self.release.capacity() != 0
+    }
+
+    /// The answer's buffers, taken out for the call's sleep: the answer that is left holds no heap, and what it collects goes on the chain. `None`
+    /// when there is none, or there is something collected to act on. A reply with handles is not taken on what is left ([`ReplyRoom::Given`])
+    /// until a [`refit`](Self::refit). The ports named are a hint and are dropped. Allocates nothing.
+    pub fn take_room(&mut self) -> Option<Room> {
+        if !self.has_room()
+            || !self.notify.threads.is_empty()
+            || !self.gone.is_empty()
+            || !self.release.is_empty()
+        {
+            return None;
+        }
+        self.notify.ports.clear();
+        self.room = ReplyRoom::Given;
+        Some(Room {
+            notify: core::mem::take(&mut self.notify),
+            gone: core::mem::take(&mut self.gone),
+            release: core::mem::take(&mut self.release),
+        })
+    }
+
+    /// Buffers [`take_room`](Self::take_room) took, given to an answer that has none; one that has its own gives them back. Allocates nothing.
+    pub fn put_room(&mut self, r: Room) -> Option<Room> {
+        if self.has_room() {
+            return Some(r);
+        }
+        self.notify = r.notify;
+        self.gone = r.gone;
+        self.release = r.release;
+        None
+    }
+
+    /// [`fit`](Self::fit) for a caller's answer that may have given its room: it takes replies with handles again.
+    ///
+    /// # Errors
+    /// `NoMem` when the heap has no room.
+    pub fn refit<T: Object>(&mut self, shared: &Shared<T>) -> Result<(), NoMem> {
+        self.fit(shared)?;
+        self.room = ReplyRoom::Made;
         Ok(())
     }
 

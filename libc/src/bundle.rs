@@ -400,6 +400,19 @@ pub(crate) fn send(p: &mut Passing) -> Result<u64, c_int> {
         if let Some((value, period)) = p.alarm {
             w.alarm(value, period).map_err(error)?;
         }
+        for (at, f) in &p.walls {
+            let body = Body::TimerWall {
+                at: *at,
+                generation: f.under.generation,
+                offset: f.under.offset,
+                ppb: f.under.ppb,
+                period: f.period,
+                cancel_on_set: f.cancel_on_set,
+                cancelled: f.cancelled,
+                next: f.next.map_or(0, |n| n.max(1)),
+            };
+            w.process(&body, &[]).map_err(error)?;
+        }
         Ok(())
     })();
     if let Err(e) = built {
@@ -510,6 +523,8 @@ enum Later {
     Cwd(Vec<u8>, u64),
     Alarm(u64, u64),
     Listening(u32, u64),
+    /// What turns the timerfd at a number; its handle is filled in once that is installed.
+    Wall(u32, crate::ptimer::Fd),
 }
 
 /// Where a bundle's descriptions go: a started program's own table at the numbers the records name, or (SCM_RIGHTS, SKT8) a table of the receive's own, whose numbers are the
@@ -617,13 +632,38 @@ fn drain(h: u64, rights: bool, sink: &mut dyn Sink, later: &mut Vec<Later>, have
     sys::handle_close(h);
 }
 
+/// The timers an `exec` hands over, which [`Timers::start`] makes the program's once the process server has heard of it. They start the signal
+/// thread, which listens to the server only if the connection is known when it starts.
+#[derive(Default)]
+pub(crate) struct Timers(Vec<Later>);
+
+impl Timers {
+    pub(crate) fn start(self) {
+        for l in self.0 {
+            match l {
+                Later::Alarm(value, period) => crate::ptimer::alarm_inherit(value, period),
+                Later::Wall(at, mut f) => {
+                    if let Some(Entry::Special(sp)) = fd::lookup_raw(at as c_int) {
+                        if let Some(handle) = crate::fdkinds::timer_handle(&sp) {
+                            f.handle = handle;
+                            crate::ptimer::fd_adopt(f);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Read the bundle `h` to its end and make what it holds the program's descriptors. Closes `h`. Returns whether the bundle gave the working directory (which
-/// the startup message's own, if any, is then not).
-pub(crate) fn receive(h: u64) -> bool {
+/// the startup message's own, if any, is then not), and the timers it gave.
+pub(crate) fn receive(h: u64) -> (bool, Timers) {
     let mut later: Vec<Later> = Vec::new();
     let mut have_cwd = false;
     drain(h, false, &mut Inherit, &mut later, &mut have_cwd);
     let mut cwd = false;
+    let mut timers = Timers::default();
     for l in later {
         match l {
             Later::Regs(set, regs) => {
@@ -642,7 +682,12 @@ pub(crate) fn receive(h: u64) -> bool {
                 fd::adopt_cwd(h, &path);
                 cwd = true;
             }
-            Later::Alarm(value, period) => crate::ptimer::alarm_inherit(value, period),
+            // (with no room to keep it, it is not armed: as when its arming is refused)
+            t @ (Later::Alarm(..) | Later::Wall(..)) => {
+                if timers.0.try_reserve(1).is_ok() {
+                    timers.0.push(t);
+                }
+            }
             Later::Listening(at, life) => match fd::unix_of(at as c_int) {
                 Some(u) => u.adopt_life(life),
                 None => {
@@ -651,7 +696,7 @@ pub(crate) fn receive(h: u64) -> bool {
             },
         }
     }
-    cwd
+    (cwd, timers)
 }
 
 /// The descriptors of a bundle that came over a socket (`SCM_RIGHTS`, SKT8), installed at the lowest free numbers in the order they were sent, close-on-exec if `cloexec`
@@ -891,6 +936,39 @@ fn take(
                 return Err(());
             }
             fd::locks::inherit_token(e.handles[0]);
+            return Ok(());
+        }
+        Body::TimerWall {
+            at,
+            generation,
+            offset,
+            ppb,
+            period,
+            cancel_on_set,
+            cancelled,
+            next,
+        } => {
+            // (from a starter alone, as the alarm)
+            if !sink.inherits() {
+                return Err(());
+            }
+            later.try_reserve(1).map_err(|_| ())?;
+            later.push(Later::Wall(
+                *at,
+                crate::ptimer::Fd {
+                    handle: 0,
+                    under: clockmodel::page::Params {
+                        generation: *generation,
+                        offset: *offset,
+                        ppb: *ppb,
+                    },
+                    period: *period,
+                    cancel_on_set: *cancel_on_set,
+                    cancelled: *cancelled,
+                    next: Some(*next).filter(|&n| n != 0),
+                    handed: false,
+                },
+            ));
             return Ok(());
         }
         Body::Alarm { value, period } => {

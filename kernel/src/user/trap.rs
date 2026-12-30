@@ -2514,7 +2514,7 @@ fn dispatch_and_retry(
 /// makes nothing runs there when the heap has no other. A frame of its own (KT13).
 #[inline(never)]
 fn begin_cx(n: usize, a: &[u64; 6], cx: &mut Option<super::call::CallCx>) -> Result<(), Status> {
-    // (negative control `fault-wait-on-hart-section`: a wait takes the hart's section as any call does, is refused for memory and waits for it to wake)
+    // (negative control `fault-wait-on-hart-section`: a wait takes the hart's section as any call does, and is refused at its entry when there is none)
     if ksys::entry(n, a) == ksys::Entry::Waits && !cfg!(feature = "fault-wait-on-hart-section") {
         *cx = super::call::CallCx::own();
         if cx.is_some() {

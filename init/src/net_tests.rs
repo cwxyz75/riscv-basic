@@ -3945,7 +3945,7 @@ fn prefork_over_the_stack(mode: &str, want: &str) -> Outcome {
                 let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
                 d
             })?;
-        serve_spawns(spawn_mine, image, j, None)?;
+        serve_spawns(spawn_mine, image, j, None, &[])?;
         sys::handle_close(spawn_mine);
         if let Err(e) = wait_ended(p, 60_000) {
             sys::process_kill(p, 0);

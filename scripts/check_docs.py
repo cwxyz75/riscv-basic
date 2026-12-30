@@ -44,6 +44,9 @@ BOOTS_RE = re.compile(r"qemu-system|\$\(QEMU\)|os_boot_test\.py|os_repeat\.py|ch
 SMOKE_IF = "needs.changes.outputs.smoke == 'true'"
 
 
+TARGET_VAR_RE = re.compile(r"(?:(?:export|override|private)\s+)*[A-Za-z_]\w*\s*(?::{0,2}|\?|\+)=")
+
+
 def make_var(makefile, name):
     m = re.search(rf"^{name}\s*:?=\s*(.*)$", makefile, re.M)
     out = []
@@ -58,6 +61,8 @@ def make_rules(makefile):
     rules, cur = {}, None
     for line in makefile.splitlines():
         m = re.match(r"^([A-Za-z0-9_-]+):(?!=)\s*(.*)$", line)
+        if m and TARGET_VAR_RE.match(m.group(2)):
+            continue  # (a target-specific variable: not a rule)
         if m:
             cur = m.group(1)
             rules[cur] = ([d for d in m.group(2).split() if re.fullmatch(r"[A-Za-z0-9_-]+", d)], "")
@@ -125,6 +130,66 @@ def check_suite_sources(wf, text):
         fetches = "uses: ./.github/actions/fetch-posixtest" in job or re.search(r'FETCH_ONLY="[^"]*\bposixtest\b[^"]*" make fetch-third-party', job)
         if boots_here and not fetches:
             out.append(f"{wf}: job {name} boots but does not fetch the Open POSIX Test Suite (the fetch-posixtest action)")
+    return out
+
+
+# The tests that need the sources `make suite-sources` fetches (the Open POSIX Test Suite, SQLite): the boot image has a stub without them.
+SOURCE_TEST_RE = re.compile(r'"(open_posix_\w+|two_sqlite_writers_keep_the_database_whole)"')
+# A recipe line that boots the suite's own tests: not a negative control, an expected panic, one failing test or a broken expectation.
+SUITE_BOOT_RE = re.compile(r"(os_boot_test|s4e_shell_test|os_repeat|chaos)\.py(?![^\n]*(--neg|--expect-panic|--one-fails|--break-expectation|--selftest))")
+
+
+def shards_without_sources(boot_script):
+    """The values of `OS_SHARD` whose boot runs no test that needs the fetched sources, from the shard lists of `scripts/os_boot_test.py`."""
+    lists = {m.group(1).lower(): set(SOURCE_TEST_RE.findall(m.group(2))) for m in re.finditer(r"^SHARD_([A-Z])_TESTS = \[(.*?)\]", boot_script, re.M | re.S)}
+    listed = set().union(*lists.values()) if lists else set()
+    # (`a` is what is left, and `b` the network tests; `e` and `x` run one test of their own)
+    without = {s for s, tests in lists.items() if not tests} | {"b", "e", "x"}
+    needed = set(SOURCE_TEST_RE.findall(boot_script))
+    return without | ({"a"} if needed <= listed else set())
+
+
+def runs_source_tests(recipe, without):
+    for line in recipe.splitlines():
+        shard = re.search(r"\bOS_SHARD=(\w)", line)
+        if SUITE_BOOT_RE.search(line) and not (shard and shard.group(1) in without):
+            return True
+    return False
+
+
+def check_suite_source_targets(makefile, boot_script, ci):
+    """A make target that boots a test needing the fetched sources has them first (`suite-sources`, before anything that builds the boot image),
+    and a job of ci.yml that runs such a target restores them from the cache (the fetch-posixtest action)."""
+    rules, without, out = make_rules(makefile), shards_without_sources(boot_script), []
+    for m in re.finditer(r"^([A-Za-z0-9_-]+):(?!=)[ \t]*(.*)$", makefile, re.M):
+        if TARGET_VAR_RE.match(m.group(2)):
+            continue
+        deps, recipe = rules.get(m.group(1), ([], ""))
+        refs = [d for w in re.findall(r"\$\((\w+)\)", m.group(2)) for d in make_var(makefile, w)]
+        rules[m.group(1)] = (deps + refs, recipe)
+
+    def order(target, seen):
+        """The targets in the order make builds them."""
+        if target in seen or target not in rules:
+            return []
+        seen.add(target)
+        return [t for d in rules[target][0] for t in order(d, seen)] + [target]
+
+    for target, (_, recipe) in rules.items():
+        built = order(target, set())
+        if runs_source_tests(recipe, without) and "suite-sources" not in built:
+            out.append(f"Makefile: {target} boots a test that needs the fetched sources but does not depend on `suite-sources`")
+        if "suite-sources" in built:
+            early = [t for t in built[:built.index("suite-sources")] if "user_cargo.sh" in rules[t][1]]
+            if early:
+                out.append(f"Makefile: {target} builds the boot image ({early[0]}) before `suite-sources`: put it first among the prerequisites")
+    for job in re.split(r"^  (?=[a-z][\w-]*:\s*$)", ci.split("\njobs:\n", 1)[-1], flags=re.M):
+        name = job.split(":", 1)[0].strip()
+        targets = re.findall(r"^\s*(?:- )?(?:run: )?(?:[A-Z_]+=\S+ )*make ([a-z][\w-]*)", job, re.M)
+        fetches = "uses: ./.github/actions/fetch-posixtest" in job or re.search(r'FETCH_ONLY="[^"]*\bposixtest\b[^"]*" make fetch-third-party', job)
+        for t in targets:
+            if "suite-sources" in order(t, set()) and not fetches:
+                out.append(f"ci.yml: job {name} runs `make {t}`, which needs the fetched sources, without the fetch-posixtest action")
     return out
 
 
@@ -376,6 +441,17 @@ jobs:
         assert len(found) == 1 and f"job {job} " in found[0], f"not refused: {job} without the sources: {found}"
     makefile = read("Makefile")
     assert check_pieces(makefile, make_rules(makefile)) == [], check_pieces(makefile, make_rules(makefile))
+    assert "os-user" in make_rules(makefile)["os-ktest-window-neg"][0], "a target-specific variable is read as a rule"
+    # a boot that needs the fetched sources has them, in the Makefile and in CI: the tree passes, and each of the two omissions is refused
+    boot, ci = read("scripts/os_boot_test.py"), read(".github/workflows/ci.yml")
+    assert check_suite_source_targets(makefile, boot, ci) == [], check_suite_source_targets(makefile, boot, ci)
+    for what, mk, yml, needle in (
+            ("a boot without the sources", makefile.replace("os-boot-test-smoke-f: suite-sources ", "os-boot-test-smoke-f: "), ci, "os-boot-test-smoke-f boots"),
+            ("the sources after the build", makefile.replace("os-boot-test-smoke-f: suite-sources kernel-main", "os-boot-test-smoke-f: kernel-main suite-sources"), ci, "before `suite-sources`"),
+            ("a CI job without the cache", makefile, ci.replace("uses: ./.github/actions/fetch-posixtest", "uses: ./nothing"), "job kernel-f runs")):
+        assert (mk, yml) != (makefile, ci), what
+        found = check_suite_source_targets(mk, boot, yml)
+        assert any(needle in f for f in found), f"not refused: {what}: {found}"
     planted = makefile.replace("SOAK_PIECES := $(SOAK_TARGETS)", "SOAK_PIECES := os-ktest-4 $(SOAK_TARGETS)")
     assert any("outside its tier" in p for p in check_pieces(planted, make_rules(planted))), "a smoke target among the soak pieces"
     unchecked = makefile.replace('\tpython3 scripts/tier.py piece "$$PIECE" $(OVERNIGHT_TARGETS)\n', "")
@@ -509,6 +585,7 @@ def check_tiers():
             out += check_dispatch(name, text)
             out += check_suite_sources(name, text)
         out += check_pieces(makefile, rules)
+        out += check_suite_source_targets(makefile, read("scripts/os_boot_test.py"), ci)
     if not os.path.exists(os.path.join(ROOT, "docs", "reference", "TESTING.md")):
         out.append("docs/reference/TESTING.md is missing")
     return out
