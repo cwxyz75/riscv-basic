@@ -17,7 +17,7 @@
 //! `DRAIN`, then `spawn`'s `CHILDREN`, then `sig`'s `VFORK_SAVED`, then `sig`'s `TABLE` (each may be taken with those before it held, none
 //! with one after it). Nothing that holds `CHILDREN` or `TABLE` calls into this module, but for [`refused`], one load, and
 //! [`acknowledge`], one write that waits for nothing. Nothing under `DRAIN` waits for a client or for time: the
-//! one call made under it (an `ACK` whose write was refused) is answered at once.
+//! calls made under it (an `ACK` whose write was refused, and `CHILDREN`'s pages) are answered at once.
 
 use crate::sync::Mutex;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -42,6 +42,21 @@ pub(crate) fn fork_lock() -> crate::sync::MutexGuard<'static, ()> {
 pub(crate) fn fork_child_unlock() {
     // SAFETY: the calling thread is the copy of the one that holds it (its guard is the parent's and is never dropped here).
     unsafe { DRAIN.force_unlock() };
+}
+
+/// Ask for the children an `exec`'s program is owed (`spawn::take_children`): under `DRAIN`, so that one walk is made at a time and
+/// nothing is read meanwhile. On a thread of the program's only: it uses the heap. Refused, they are asked for again at the next wait.
+pub fn list_children() {
+    let conn = crate::pids::conn();
+    if conn == 0 || !crate::spawn::children_owed() || crate::spawn::in_vfork_child() {
+        return;
+    }
+    crate::sig::quietly(|| {
+        let _one = DRAIN.lock();
+        if !crate::spawn::take_children(conn) {
+            crate::spawn::refused();
+        }
+    });
 }
 
 /// Take what the server has written: true if it wrote anything. Never blocks. (A `vfork` child leaves it: it is its parent's.)
@@ -101,8 +116,11 @@ pub fn drain() -> bool {
                     released,
                     koid,
                 } => crate::spawn::child_exited(child, code, released, koid),
-                Push::Stopped { child, sig } => crate::spawn::child_stopped(child, sig as u8),
-                Push::Continued { child } => crate::spawn::child_continued(child),
+                Push::Stopped { child, sig, turn } => {
+                    crate::spawn::child_stopped(child, sig as u8, turn)
+                }
+                Push::Continued { child, turn } => crate::spawn::child_continued(child, turn),
+                Push::Gone { child } => crate::spawn::child_gone(child),
                 Push::Moved { child, pgrp } => crate::spawn::child_moved(child, pgrp),
                 Push::Int { .. } => {}
             }

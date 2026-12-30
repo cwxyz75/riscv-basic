@@ -2,8 +2,8 @@
 //! the one an `exec` has made and not yet committed. It is held to: **one live process per PID**, **a parent sees one end**, nothing is
 //! written to a connection between `exec_prepare` and the end of the `exec`, and a signal sent is delivered to one image, once.
 
-use pidtable::{flags, Act, Message, Pid, State, Table, INIT};
-use std::collections::BTreeMap;
+use pidtable::{flags, Act, ChildState, Message, Pid, State, Table, INIT};
+use std::collections::{BTreeMap, VecDeque};
 
 const KILL: u32 = 9;
 const USR1: u32 = 10;
@@ -266,4 +266,343 @@ fn a_held_connection_is_handed_nothing_during_an_exec_and_the_new_one_is_written
     assert!(t.next_message().is_none());
     t.exec_commit(p, bit(USR1), 0).unwrap();
     assert_eq!(t.next_message(), Some((p, Message::Signal(USR1))));
+}
+
+// ---- the children over an `exec`: the server is the truth about them ----
+
+/// What an image knows of a child, as the C library keeps it: from `posix_spawn`, from the list it asked for, or from what was pushed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// Started (or listed), not known to have ended or stopped.
+    Running,
+    Stopped {
+        told: bool,
+    },
+    Continued,
+    Ended(i32),
+}
+
+/// What a child is in the image's table: what it knows, and the last stop or going on it has heard of.
+#[derive(Debug, Clone, Copy)]
+struct Kept {
+    seen: Seen,
+    turn: u32,
+}
+
+/// What is in the image's connection, written and not read: the message, and the child's `turn` as it was written.
+type Wire = VecDeque<(Message, u32)>;
+
+struct Parent {
+    pid: Pid,
+    /// The image's table of children: `None` from a commit until the list is had (nothing is read meanwhile).
+    view: Option<BTreeMap<Pid, Kept>>,
+    wire: Wire,
+}
+
+impl Parent {
+    /// `pidd` writes what it owes to whoever is next: the parent's goes into its connection.
+    fn write(&mut self, t: &mut Table<()>) {
+        if let Some((to, m)) = t.next_message() {
+            let turn = match m {
+                Message::Stopped { turn, .. } | Message::Continued { turn, .. } => turn,
+                _ => 0,
+            };
+            if to == self.pid {
+                self.wire.push_back((m, turn));
+            }
+            t.written(to, m, &mut |_, _| {});
+        }
+    }
+
+    /// The image reads one, as `spawn.rs` does.
+    fn read(&mut self, waited: &[Pid], seed: u64) {
+        let Some(view) = self.view.as_mut() else {
+            return;
+        };
+        let Some((m, turn)) = self.wire.pop_front() else {
+            return;
+        };
+        match m {
+            Message::Exited {
+                child,
+                code,
+                released,
+            } => {
+                if released {
+                    view.remove(&child);
+                } else if let Some(v) = view.get_mut(&child) {
+                    v.seen = Seen::Ended(code);
+                } else {
+                    // (listed as ended, and waited for, before this was read)
+                    assert!(
+                        waited.contains(&child),
+                        "seed {seed}: the end of child {child}, which the image does not know"
+                    );
+                }
+            }
+            // (only a newer stop or going on changes anything: the list may have been ahead of what was written)
+            Message::Stopped { child, .. } | Message::Continued { child, .. } => {
+                let Some(v) = view.get_mut(&child) else {
+                    return;
+                };
+                if turn <= v.turn || matches!(v.seen, Seen::Ended(_)) {
+                    return;
+                }
+                v.turn = turn;
+                v.seen = if matches!(m, Message::Stopped { .. }) {
+                    Seen::Stopped { told: false }
+                } else {
+                    // (also one whose stop was never heard: of a stop and a going on only the later is written)
+                    Seen::Continued
+                };
+            }
+            // (one cancelled before the list was made is not on it)
+            Message::Gone { child } => {
+                view.remove(&child);
+            }
+            _ => {}
+        }
+    }
+
+    fn state(state: ChildState) -> Seen {
+        match state {
+            ChildState::Reserved | ChildState::Running => Seen::Running,
+            ChildState::Stopped { told, .. } => Seen::Stopped { told },
+            ChildState::Continued => Seen::Continued,
+            ChildState::Ended(code) => Seen::Ended(code),
+        }
+    }
+
+    /// The new image asks for its children, `page` at a time.
+    fn list(&mut self, t: &mut Table<()>, page: usize) {
+        let mut view = BTreeMap::new();
+        let (mut cursor, mut calls) = (0, 0);
+        loop {
+            cursor = t.children_page(self.pid, cursor, page, &mut |c| {
+                let kept = Kept {
+                    seen: Self::state(c.state),
+                    turn: c.turn,
+                };
+                view.insert(c.pid, kept);
+            });
+            calls += 1;
+            assert!(calls < 100, "the walk ends");
+            if cursor == 0 {
+                break;
+            }
+        }
+        self.view = Some(view);
+    }
+}
+
+#[test]
+fn children_over_exec_at_random_moments() {
+    let (mut execs, mut waits, mut gone, mut vfork_ends) = (0, 0, 0, 0);
+    for seed in 1..3000u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1);
+        let mut t: Table<()> = Table::new(()).unwrap();
+        let shell = t.reserve(INIT, 0, ()).unwrap();
+        t.bind(shell).unwrap();
+        let pid = t.reserve(shell, 0, ()).unwrap();
+        t.bind(pid).unwrap();
+        let ignores = rng.next(5) == 0;
+        if ignores {
+            t.set_sets(pid, 0, bit(17), 0).unwrap();
+        }
+        let mut p = Parent {
+            pid,
+            view: Some(BTreeMap::new()),
+            wire: Wire::new(),
+        };
+        // the children made, those still reserved, and those a wait has answered for
+        let (mut made, mut reserved, mut waited) = (vec![], vec![], vec![]);
+        let mut execing = false;
+        // (the reservations the image running made itself: its start's failure is the only end of one it hears of by itself)
+        let mut mine = vec![];
+        for _step in 0..80 {
+            let any = |rng: &mut Rng, v: &[Pid]| {
+                (!v.is_empty()).then(|| v[rng.next(v.len() as u64) as usize])
+            };
+            match rng.next(13) {
+                // a start (another thread's `posix_spawn`): the reservation first
+                0 => {
+                    if let Some(view) = p.view.as_mut() {
+                        let c = t.reserve(pid, 0, ()).unwrap();
+                        view.insert(
+                            c,
+                            Kept {
+                                seen: Seen::Running,
+                                turn: 0,
+                            },
+                        );
+                        made.push(c);
+                        reserved.push(c);
+                        mine.push(c);
+                    }
+                }
+                // the launcher binds it, gives up, or it was a `vfork` child that ended
+                1..=3 => {
+                    if let Some(c) = any(&mut rng, &reserved) {
+                        reserved.retain(|&x| x != c);
+                        match rng.next(3) {
+                            0 => {
+                                t.cancel(c, &mut |_, _| {});
+                                gone += 1;
+                                // (an image that reserved it itself forgets it itself)
+                                if let Some(view) = p.view.as_mut().filter(|_| mine.contains(&c)) {
+                                    view.remove(&c);
+                                }
+                            }
+                            1 if p.view.is_some() && !execing => {
+                                assert!(t.end_reserved(pid, c, 127 << 8));
+                                vfork_ends += 1;
+                                let view = p.view.as_mut().unwrap();
+                                if ignores {
+                                    view.remove(&c);
+                                    assert!(t.reap(pid, c, &mut |_, _| {}));
+                                } else {
+                                    view.insert(
+                                        c,
+                                        Kept {
+                                            seen: Seen::Ended(127 << 8),
+                                            turn: 0,
+                                        },
+                                    );
+                                }
+                            }
+                            _ => t.bind(c).unwrap(),
+                        }
+                    }
+                }
+                4 => {
+                    if let Some(c) = any(&mut rng, &made) {
+                        t.exit(c, 7, &mut |_, _| {});
+                    }
+                }
+                5 => {
+                    if let Some(c) = any(&mut rng, &made) {
+                        let stop = !t.is_stopped(c);
+                        t.stopped(c, stop);
+                    }
+                }
+                // a wait takes what the image knows
+                6 | 7 => {
+                    let Some(view) = p.view.as_mut() else {
+                        continue;
+                    };
+                    let found = view.iter().find_map(|(&c, &k)| match k.seen {
+                        Seen::Ended(_) | Seen::Stopped { told: false } | Seen::Continued => {
+                            Some((c, k))
+                        }
+                        _ => None,
+                    });
+                    let Some((c, k)) = found else {
+                        continue;
+                    };
+                    match k.seen {
+                        Seen::Ended(_) => {
+                            assert!(
+                                !waited.contains(&c),
+                                "seed {seed}: child {c} waited for twice"
+                            );
+                            waited.push(c);
+                            view.remove(&c);
+                            made.retain(|&x| x != c);
+                            t.reap(pid, c, &mut |_, _| {});
+                            waits += 1;
+                        }
+                        seen => {
+                            let after = match seen {
+                                Seen::Continued => Seen::Running,
+                                _ => Seen::Stopped { told: true },
+                            };
+                            view.insert(c, Kept { seen: after, ..k });
+                            t.took(pid, c, k.turn);
+                        }
+                    }
+                }
+                8 => {
+                    if !execing && p.view.is_some() {
+                        t.exec_prepare(pid).unwrap();
+                        execing = true;
+                    }
+                }
+                9 => {
+                    if execing {
+                        if rng.next(4) == 0 {
+                            t.exec_abort(pid);
+                        } else {
+                            t.exec_commit(pid, 0, 0).unwrap();
+                            (p.view, p.wire) = (None, Wire::new());
+                            mine.clear();
+                            execs += 1;
+                        }
+                        execing = false;
+                    }
+                }
+                10 => {
+                    if p.view.is_none() {
+                        p.list(&mut t, 1 + rng.next(3) as usize);
+                    }
+                }
+                11 => p.write(&mut t),
+                _ => p.read(&waited, seed),
+            }
+        }
+        // what is in flight comes to its end, and the image reads all
+        if execing {
+            t.exec_commit(pid, 0, 0).unwrap();
+            (p.view, p.wire) = (None, Wire::new());
+            mine.clear();
+        }
+        if p.view.is_none() {
+            p.list(&mut t, 2);
+        }
+        for c in reserved.drain(..) {
+            t.cancel(c, &mut |_, _| {});
+            if mine.contains(&c) {
+                p.view.as_mut().unwrap().remove(&c);
+            }
+        }
+        let mut turns = 0;
+        while t.owed() || !p.wire.is_empty() {
+            p.write(&mut t);
+            p.read(&waited, seed);
+            turns += 1;
+            assert!(turns < 1000);
+        }
+        // every child the server holds is known to the image, as it is; and no other is
+        t.exec_prepare(pid).unwrap();
+        t.exec_commit(pid, 0, 0).unwrap();
+        let mut held = BTreeMap::new();
+        let mut cursor = 0;
+        loop {
+            cursor = t.children_page(pid, cursor, 64, &mut |c| {
+                held.insert(c.pid, c.state);
+            });
+            if cursor == 0 {
+                break;
+            }
+        }
+        let view = p.view.take().unwrap();
+        for (c, s) in &held {
+            let seen = view
+                .get(c)
+                .unwrap_or_else(|| panic!("seed {seed}: child {c} ({s:?}) unknown to its parent"));
+            assert_ne!(
+                *s,
+                ChildState::Reserved,
+                "seed {seed}: child {c} still reserved"
+            );
+            // (a going on whose stop was never heard is written and changes nothing: Linux's `SIGCHLD` is all there is to it)
+            assert_eq!(seen.seen, Parent::state(*s), "seed {seed} child {c}");
+        }
+        for c in view.keys() {
+            assert!(held.contains_key(c), "seed {seed}: a phantom child {c}");
+        }
+    }
+    assert!(
+        execs > 500 && waits > 500 && gone > 500 && vfork_ends > 100,
+        "{execs} {waits} {gone} {vfork_ends}"
+    );
 }

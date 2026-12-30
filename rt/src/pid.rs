@@ -515,8 +515,14 @@ pub enum Push {
     Stopped {
         child: u32,
         sig: u32,
+        /// The number of this stop or going on (`proto::pid`).
+        turn: u32,
     },
     Continued {
+        child: u32,
+        turn: u32,
+    },
+    Gone {
         child: u32,
     },
     Int {
@@ -603,8 +609,16 @@ fn push_of(
             released,
             koid: u64::from(koid[0]) | u64::from(koid[1]) << 32,
         },
-        p::STOPPED => Push::Stopped { child: a, sig: b },
-        p::CONTINUED => Push::Continued { child: a },
+        p::STOPPED => Push::Stopped {
+            child: a,
+            sig: b,
+            turn: koid[0],
+        },
+        p::CONTINUED => Push::Continued {
+            child: a,
+            turn: koid[0],
+        },
+        p::GONE => Push::Gone { child: a },
         p::INT => Push::Int {
             child: a,
             handled: b != 0,
@@ -726,6 +740,51 @@ pub fn reap(ch: u64, pid: u32, koid: u64) -> bool {
             ..Request::new(op::REAP)
         },
     )
+}
+
+/// The stop or going on `turn` of the child `pid` has been waited for: written and not answered, as [`reap`].
+pub fn took(ch: u64, pid: u32, turn: u32) -> bool {
+    oneway(
+        ch,
+        &Request {
+            flags: pid::reap::TOOK,
+            a: pid,
+            x: [0, u64::from(turn), 0],
+            ..Request::new(op::REAP)
+        },
+    )
+}
+
+/// The caller's children from `cursor` (0: the first), each given to `f`; the cursor to go on from (0: done).
+pub fn children(ch: u64, cursor: u32, f: &mut dyn FnMut(pid::child::Record)) -> Result<u32, i32> {
+    let mut rep = [0u8; pid::MAX_REPLY_BYTES];
+    let req = Request {
+        a: cursor,
+        ..Request::new(op::CHILDREN)
+    };
+    let (r, _, len) = call(ch, &req, &[], &mut [], &mut rep)?;
+    let payload = &rep[pid::REPLY_BYTES..pid::REPLY_BYTES + len];
+    for b in payload
+        .as_chunks::<{ pid::child::BYTES }>()
+        .0
+        .iter()
+        .take(r.a as usize)
+    {
+        if let Some(c) = pid::child::Record::decode(b) {
+            f(c);
+        }
+    }
+    Ok(r.x[0])
+}
+
+/// The child the reserved number `pid` stands for ended with `code` and was never a process.
+pub fn ended(ch: u64, pid: u32, code: i32) -> Result<(), i32> {
+    let req = Request {
+        a: pid,
+        b: code as u32,
+        ..Request::new(op::ENDED)
+    };
+    plain(ch, &req, &[]).map(drop)
 }
 
 fn connection(ch: u64, req: &Request) -> Result<u64, i32> {
