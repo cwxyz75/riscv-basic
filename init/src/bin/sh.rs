@@ -97,7 +97,8 @@ struct Os {
     trusted: Vec<Trust>,
     /// A read connection to the service registry (volumes are opened as `vol-<name>`), if the session has one.
     registry: Option<Fs>,
-    /// A writable connection to `/tmp`, where each program gets a private directory for the length of its run, and a
+    /// A writable connection to `/tmp`, where each program the shell starts gets a private directory that lasts as long as
+    /// anything it started (D39), and a
     /// connection to the `/dev` server (UV2).
     tmp: Option<Fs>,
     dev: Option<Fs>,
@@ -107,11 +108,11 @@ struct Os {
     pidd: u64,
     /// What it keeps of asking the process server for what it could not write.
     asked: rt::pid::Asked,
+    /// The number of the last program's directory made (`j<n>`, never used again), and of its chain at the process server.
     jobs: u64,
-    /// The private directory just made for the program being started (taken by `spawn`).
+    /// The private directory just made for the program being started, until the process server has the chain that says when it
+    /// goes ([`Os::read_pushes`]): a start that fails before that removes it.
     new_tmp: Option<Vec<u8>>,
-    /// Each running program's private directory, removed when it is reaped.
-    tmp_of: BTreeMap<u32, Vec<u8>>,
     txid: u32,
     inbuf: Vec<u8>,
     objs: BTreeMap<u32, Obj>,
@@ -185,7 +186,8 @@ struct Os {
     job_groups: BTreeMap<u32, u32>,
     /// The chain ids of those new programs, to the PIDs.
     exec_ids: BTreeMap<u32, u32>,
-    /// The next chain id of an `exec`: above every PID, so that it is none.
+    /// The next number for what is known by no PID (an `exec`'s program, the channel of a program that has ended): above every PID,
+    /// so that it is none.
     next_exec: u32,
 }
 
@@ -372,9 +374,9 @@ impl Accts {
 /// The shell's end of the spawn channel of one running program (OD118): what the program holds (so a child never holds more),
 /// where it was started from.
 struct Broker {
-    /// The program this channel belongs to (a shell pid, or a descendant's).
+    /// The program this channel belongs to (a shell pid, or a descendant's; a number of its own once that program has ended).
     pid: u32,
-    /// The program the shell's command line started, the root of this chain.
+    /// The program the shell's command line started, the root of this chain (0: that one has ended).
     root: u32,
     ch: u64,
     /// How many processes the program's job may hold (OD247): the profile's count for it, no more than its asker's; none is no limit of its own. What it
@@ -561,6 +563,13 @@ fn remove_tree(parent: &mut Fs, name: &[u8], depth: u32) {
         }
     }
     let _ = parent.unlink(name);
+}
+
+/// Remove the private directory of the chain numbered `chain` (D39).
+fn remove_chain_tmp(tmp: &mut Option<Fs>, chain: u64) {
+    if let Some(t) = tmp.as_mut() {
+        remove_tree(t, format!("j{chain}").as_bytes(), 0);
+    }
 }
 
 fn say(tty: u64, bytes: &[u8]) {
@@ -906,14 +915,17 @@ impl Os {
     }
 
     /// What the process server has said (never blocks): the stops and goings on of the shell's programs. Their ends are heard from their
-    /// handles.
+    /// handles. And the ends of chains, whose directories go (D39).
     fn read_pushes(&mut self) {
         use rt::pid::Push;
         let mut heard: Vec<(u32, u32)> = Vec::new();
+        let tmp = &mut self.tmp;
         // (an ask refused for room is made again at the next word of the server's)
         let _ = rt::pid::take(self.pidd, &self.asked, &mut |p| match p {
             Push::Stopped { child, sig, .. } => heard.push((child, sig)),
             Push::Continued { child, .. } => heard.push((child, 0)),
+            // (D39: no process of the program's chain lives: its directory goes, with all in it)
+            Push::ChainEnded { chain } => remove_chain_tmp(tmp, chain),
             _ => {}
         });
         for (child, sig) in heard {
@@ -1170,16 +1182,7 @@ impl Os {
         }
     }
 
-    /// Remove the private `/tmp` directory of a program that has been reaped.
-    fn cleanup_tmp(&mut self, pid: u32) {
-        if let Some(n) = self.tmp_of.remove(&pid) {
-            if let Some(t) = self.tmp.as_mut() {
-                remove_tree(t, &n, 0);
-            }
-        }
-    }
-
-    /// A program has ended: its exit code, its handle closed and its `/tmp` removed.
+    /// A program has ended: its exit code, its handle closed. Its `/tmp` goes when the last process of its chain has (D39).
     fn reap(&mut self, pid: u32, h: u64) -> i32 {
         self.job_groups.remove(&pid);
         let code = if sys::object_wait(h, signals::TERMINATED, 0).status == 0 {
@@ -1191,12 +1194,15 @@ impl Os {
         let koid = sys::koids(h).a1 as u64;
         sys::handle_close(h);
         self.orphan_chain(pid);
-        self.drop_broker(pid);
-        self.cleanup_tmp(pid);
+        self.release_broker(pid);
         self.forget_exec(pid);
         // (waited for: the process server lets its entry go; one the shell did not start is its starter's to reap)
         if self.pidd != 0 {
             rt::pid::reap(self.pidd, pid, koid);
+            // (D39: where this was the last of its chain, the directory is gone before the next command: the process server has
+            // heard of the end before it answers this, and has written the news)
+            rt::pid::sync(self.pidd, 0);
+            self.read_pushes();
         }
         code
     }
@@ -1233,7 +1239,55 @@ impl Os {
         }
     }
 
-    /// A program is gone: its spawn channel closes (and with its handles, the bindings).
+    /// A number for what the shell knows by no PID (never given again).
+    fn new_id(&mut self) -> u32 {
+        let id = self.next_exec;
+        self.next_exec = self
+            .next_exec
+            .checked_add(1)
+            .unwrap_or(proto::pid::PID_LIMIT);
+        id
+    }
+
+    /// A program has ended. What the shell serves it (its spawn channel, with its accounts and mounts) is its `fork` children's too
+    /// (D39): while any of them holds the channel, it is kept, under a number of its own (the PID may be given again) and belonging
+    /// to no job, until the channel says that the last holder has gone ([`Os::serve_broker`] drops it then).
+    fn release_broker(&mut self, pid: u32) {
+        let Some(ch) = self.chains.broker(pid).map(|b| b.ch) else {
+            return;
+        };
+        if sys::object_wait(ch, signals::PEER_CLOSED, 0).status == 0 {
+            return self.drop_broker(pid);
+        }
+        let id = self.new_id();
+        let Some(mut b) = self.chains.remove_broker(pid) else {
+            return;
+        };
+        self.unwatch(KEY_BROKER | u64::from(pid));
+        self.unwatch(KEY_TASK | u64::from(pid));
+        (b.pid, b.root) = (id, 0);
+        // (a request that waits for its strings is a child's: its read goes on under the new number)
+        let watched = match b.pending.as_ref().and_then(|p| p.reader.as_ref()) {
+            Some(r) => {
+                rt::aread::bind(self.port, r, KEY_TASK | u64::from(id))
+                    && self.watch(ch, signals::PEER_CLOSED, KEY_BROKER | u64::from(id))
+            }
+            None => self.watch(
+                ch,
+                signals::READABLE | signals::PEER_CLOSED,
+                KEY_BROKER | u64::from(id),
+            ),
+        };
+        if !watched {
+            // (no room to watch it: closed, as at its start)
+            self.unwatch(KEY_TASK | u64::from(id));
+            b.close();
+        } else if let Err((_, b)) = self.chains.insert_broker(id, b) {
+            b.close();
+        }
+    }
+
+    /// The spawn channel of `pid` closes (and with its handles, the bindings).
     fn drop_broker(&mut self, pid: u32) {
         if let Some(b) = self.chains.remove_broker(pid) {
             self.unwatch(KEY_TASK | u64::from(pid));
@@ -1241,18 +1295,12 @@ impl Os {
         }
     }
 
-    /// Whatever else a program that has ended or been ended leaves: its `/tmp` and its spawn channel.
-    fn forget_program(&mut self, id: u32) {
-        self.cleanup_tmp(id);
-        self.drop_broker(id);
-    }
-
     /// A program a program started is gone (or ended): forget it everywhere.
     fn forget_desc(&mut self, id: u32) {
         if let Some(h) = self.chains.forget_desc(id) {
             sys::handle_close(h);
         }
-        self.forget_program(id);
+        self.release_broker(id);
         // (a PID the shell holds nothing of, a forked child, has no old process for the shell to see end)
         if let Some(p) = self.exec_ids.remove(&id) {
             if !self.procs.contains_key(&p) && self.chains.desc(p).is_none() {
@@ -1345,9 +1393,13 @@ impl Os {
     /// terminal are the jobs').
     fn orphan_chain(&mut self, root: u32) {
         while let Some((id, h)) = self.chains.pop_chain(root) {
+            // (nor is what it asks for from here on)
+            if let Some(b) = self.chains.broker_mut(id) {
+                b.root = 0;
+            }
             if let Err((_, h)) = self.chains.insert_desc(id, 0, h) {
                 sys::handle_close(h); // (no room to keep it: it runs on, unknown to the shell)
-                self.forget_program(id);
+                self.drop_broker(id);
             }
         }
     }
@@ -1774,7 +1826,6 @@ impl Os {
             reply(proto::file::status::UNAVAILABLE, 0, None);
             return false;
         };
-        self.new_tmp = None;
         // (SGN6: the asker's own reservation of the new program's PID: its connection to the process server and the bind token. Made after
         // the last refusal that closes the handles itself, as it closes them when dropped)
         let registration = (req.pid || req.exec).then(|| rt::pid::Reservation {
@@ -1821,14 +1872,8 @@ impl Os {
             b.close();
             gone.set(true);
         }
-        let tmp = self.new_tmp.take();
         match started {
             Err(e) => {
-                if let Some(t) = tmp {
-                    if let Some(tf) = self.tmp.as_mut() {
-                        remove_tree(tf, &t, 0);
-                    }
-                }
                 let st = match e {
                     HostError::NotFound => proto::file::status::NOT_FOUND,
                     // (no memory is the requester's ENOMEM, a limit its EAGAIN, as `posix_spawn` says on Linux; anything else is EIO: the status is a field)
@@ -1839,11 +1884,7 @@ impl Os {
             }
             Ok((ph, mut id)) => {
                 if exec_of.is_some() {
-                    id = self.next_exec;
-                    self.next_exec = self
-                        .next_exec
-                        .checked_add(1)
-                        .unwrap_or(proto::pid::PID_LIMIT);
+                    id = self.new_id();
                 }
                 if let Err((_, ph)) = self.chains.insert_desc(id, root, ph) {
                     // (no room to record the program: it is ended and refused, as a start the machine has no room for)
@@ -1852,12 +1893,7 @@ impl Os {
                     }
                     sys::process_kill(ph, -1);
                     sys::handle_close(ph);
-                    self.forget_program(id);
-                    if let Some(t) = tmp {
-                        if let Some(tf) = self.tmp.as_mut() {
-                            remove_tree(tf, &t, 0);
-                        }
-                    }
+                    self.drop_broker(id);
                     reply(Status::NoMemory.code(), 0, None);
                     return true;
                 }
@@ -1869,9 +1905,6 @@ impl Os {
                     if let (Some(job), Some(to)) = (job, self.chains.broker_mut(id)) {
                         to.job = job;
                     }
-                }
-                if let Some(t) = tmp {
-                    self.tmp_of.insert(id, t);
                 }
                 // (no room to watch the program: it is ended and refused, as a start the machine has no room for)
                 let give = self
@@ -2709,6 +2742,8 @@ impl Os {
             }
         }
         let mut chain_tmp: Option<Vec<u8>> = parent.as_ref().and_then(|p| p.tmp.clone());
+        // (D39: the number of the chain to reserve the program's PID in, when a directory is made for it)
+        let mut chain: Option<u64> = None;
         let shared = chain_tmp.is_some();
         // A program started with a new scope has a `/run` of its own (SKT6, OD442 (9)): a directory `run` of its private `/tmp` directory, made with it, so that it goes when
         // that does. The sandboxing command that starts a new scope is `confine` (its programs are reserved with `NEW_SCOPE`, below). Every other program uses its session's `/run`, below.
@@ -2753,7 +2788,11 @@ impl Os {
                     refuse_room!("a namespace entry", Status::NoMemory.code());
                 }
             }
-        } else if self.tmp.is_some() && may_pass_on(allow.as_deref(), b"/tmp", b"", true) {
+        } else if parent.is_none()
+            && self.tmp.is_some()
+            && may_pass_on(allow.as_deref(), b"/tmp", b"", true)
+        {
+            // (only a program of the shell's own gets one: what a program starts is in its chain, or has no `/tmp`)
             self.jobs += 1;
             let name = format!("j{}", self.jobs).into_bytes();
             let made = match self.tmp.as_mut().map(|t| t.mkdir(&name)) {
@@ -2820,6 +2859,7 @@ impl Os {
                     refuse_room!("a namespace entry", Status::NoMemory.code());
                 }
                 chain_tmp = Some(name.clone());
+                chain = Some(self.jobs);
                 self.new_tmp = Some(name);
             }
         }
@@ -2997,8 +3037,19 @@ impl Os {
                 if parent.is_none() {
                     flags |= proto::pid::reserve::DEFAULTS;
                 }
-                match rt::pid::reserve(self.pidd, flags) {
-                    Ok(r) => r,
+                // (D39: with a directory, the PID starts a chain: the process server then says when the last of it has ended,
+                // a start that fails from here on included, and the directory is its to have removed)
+                let reserved = match chain {
+                    Some(n) => rt::pid::reserve_chain(self.pidd, flags, n),
+                    None => rt::pid::reserve(self.pidd, flags),
+                };
+                match reserved {
+                    Ok(r) => {
+                        if chain.is_some() {
+                            self.new_tmp = None;
+                        }
+                        r
+                    }
                     Err(e) => refuse_room!("a PID", rt::pid::kernel_status(e)),
                 }
             }
@@ -3131,6 +3182,7 @@ impl Host for Os {
         self.go_cooked();
         self.new_tmp = None;
         let started = self.start(argv, env, io);
+        // (still the shell's only if the start failed before the process server had its chain)
         let tmp = self.new_tmp.take();
         let (h, id) = match started {
             Ok(x) => x,
@@ -3161,17 +3213,11 @@ impl Host for Os {
             if let Some(b) = self.pending_broker.take() {
                 b.close();
             }
-            if let (Some(n), Some(t)) = (tmp, self.tmp.as_mut()) {
-                remove_tree(t, &n, 0);
-            }
             return Err(refused("watching the program", Status::NoMemory.code()));
         }
         self.procs.insert(id, h);
         self.cmdlines.insert(id, argv.join(" "));
         self.attach_broker(id, id);
-        if let Some(n) = tmp {
-            self.tmp_of.insert(id, n);
-        }
         Ok(Pid(id))
     }
 
@@ -3647,10 +3693,20 @@ impl Host for Os {
     fn list_dir(&mut self, path: &str) -> Result<Vec<(String, bool)>, HostError> {
         let rel = self.rel_path(path)?;
         let want = rights::READ | rights::ENUMERATE;
+        // (`/tmp` is the shell's own scratch directory, as for `read_file`: the programs' private ones are its entries)
+        let under = match rel.strip_prefix(b"tmp") {
+            Some(b"") => Some(&b""[..]),
+            Some(rest) => rest.strip_prefix(b"/"),
+            None => None,
+        };
+        let (dir, rel) = match under {
+            Some(u) => (self.tmp.as_mut().ok_or(HostError::NotFound)?, u),
+            None => (&mut self.root, &rel[..]),
+        };
         let mut d = if rel.is_empty() {
-            self.root.clone_conn(want)
+            dir.clone_conn(want)
         } else {
-            self.root.open(&rel, flags::DIRECTORY, want)
+            dir.open(rel, flags::DIRECTORY, want)
         }
         .map_err(host_err)?;
         let list = d.read_dir();
@@ -4133,7 +4189,6 @@ pub fn app_main() -> i32 {
         asked: rt::pid::Asked::new(),
         jobs: 0,
         new_tmp: None,
-        tmp_of: BTreeMap::new(),
         txid: 0,
         inbuf: Vec::new(),
         objs: BTreeMap::new(),

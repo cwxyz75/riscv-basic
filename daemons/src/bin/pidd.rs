@@ -451,7 +451,14 @@ impl Pidd {
     }
 
     /// `RESERVE`: a child of `parent`. The handles are consumed.
-    fn reserve(&mut self, parent: Pid, fl: u16, conn: u64, token: u64) -> Result<Pid, i32> {
+    fn reserve(
+        &mut self,
+        parent: Pid,
+        fl: u16,
+        chain: u64,
+        conn: u64,
+        token: u64,
+    ) -> Result<Pid, i32> {
         let fail = |e: i32| {
             close_all(&[conn, token]);
             Err(e)
@@ -487,7 +494,7 @@ impl Pidd {
             }
         }
         let strings = data.strings;
-        let pid = match self.table.reserve(parent, fl, data) {
+        let pid = match self.table.reserve_chain(parent, fl, chain, data) {
             Ok(p) => p,
             Err(e) => {
                 self.ends.remove(&token_end);
@@ -882,6 +889,8 @@ impl Pidd {
                 (push::CONTINUED, child, 0, false, u64::from(turn))
             }
             Message::Gone { child } => (push::GONE, child, 0, false, 0),
+            // (in the place of a koid: the chain's number)
+            Message::ChainEnded { tag } => (push::CHAIN_ENDED, 0, 0, false, tag),
             Message::Moved { child, pgrp } => (push::MOVED, child, pgrp, false, 0),
             // (never written)
             Message::Ask => (0, 0, 0, false, 0),
@@ -1621,7 +1630,7 @@ impl Pidd {
         };
         match r.op {
             op::RESERVE => {
-                let res = self.reserve(me, r.flags, hs[0], hs[1]);
+                let res = self.reserve(me, r.flags, r.x[0], hs[0], hs[1]);
                 let (st, a) = match res {
                     Ok(p) => (status::OK, p),
                     Err(e) => (e, 0),

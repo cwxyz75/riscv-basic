@@ -795,3 +795,53 @@ int fork_test(const char *which, const char *dir) {
     if (!strcmp(which, "pipefill")) return pipefill();
     return 90;
 }
+
+/* `ctest chaintmp` (D39): a program's private /tmp lasts as long as anything it started. This one writes a file there, leaves three programs running
+ * (a `fork` child, a spawned program, and a spawned one that `exec`s another) and ends; each of them, seconds later, reads that file and writes and
+ * reads one of its own. */
+static int chaintmp_file(const char *path, const char *text, int make) {
+    int fd = open(path, make ? O_RDWR | O_CREAT | O_TRUNC : O_RDONLY, 0644);
+    if (fd < 0) return errno ? errno : -1;
+    char got[32] = {0};
+    int bad = 0;
+    if (make && (write(fd, text, strlen(text)) != (ssize_t)strlen(text) || lseek(fd, 0, SEEK_SET) != 0)) bad = errno ? errno : -1;
+    if (!bad && (read(fd, got, sizeof got - 1) != (ssize_t)strlen(text) || strcmp(got, text) != 0)) bad = -1;
+    close(fd);
+    return bad;
+}
+static int chaintmp_later(const char *who, unsigned secs) {
+    sleep(secs);
+    char mine[64];
+    snprintf(mine, sizeof mine, "/tmp/%s", who);
+    int e = chaintmp_file("/tmp/first", "from the first", 0);
+    if (!e) e = chaintmp_file(mine, who, 1);
+    if (e)
+        printf("chaintmp %s: no /tmp (%d)\n", who, e);
+    else
+        printf("chaintmp %s: /tmp is there\n", who);
+    fflush(stdout);
+    return 0;
+}
+static int chaintmp_spawn(const char *what) {
+    char *av[] = {"ctest", "chaintmp", (char *)what, NULL};
+    pid_t p;
+    return posix_spawn(&p, "/bin/ctest", NULL, NULL, av, environ);
+}
+int chaintmp_test(int argc, char **argv) {
+    const char *what = argc > 2 ? argv[2] : "";
+    if (!strcmp(what, "spawned")) return chaintmp_later("spawned", 3);
+    if (!strcmp(what, "execd")) return chaintmp_later("execd", 4);
+    if (!strcmp(what, "exec")) {
+        char *av[] = {"ctest", "chaintmp", "execd", NULL};
+        execv("/bin/ctest", av);
+        return 1;
+    }
+    if (chaintmp_file("/tmp/first", "from the first", 1)) return 2;
+    fflush(stdout);
+    pid_t p = fork();
+    if (p < 0) return 3;
+    if (p == 0) _exit(chaintmp_later("forked", 2));
+    if (chaintmp_spawn("spawned") || chaintmp_spawn("exec")) return 4;
+    printf("chaintmp: left three running\n");
+    return 0;
+}
