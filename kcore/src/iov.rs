@@ -45,6 +45,17 @@ pub fn parse_args(rec: &[u8], size: u64) -> Result<VecArgs, Status> {
     })
 }
 
+/// One entry of the vector from its `IOV_BYTES`: INVALID_ARGS for a buffer that runs past the address space.
+pub fn parse_entry(e: &[u8; IOV_BYTES]) -> Result<Iov, Status> {
+    let (p, l) = e.split_at(8);
+    let ptr = u64::from_le_bytes(p.try_into().unwrap_or([0; 8]));
+    let len = u64::from_le_bytes(l.try_into().unwrap_or([0; 8]));
+    if ptr.checked_add(len).is_none() {
+        return Err(Status::InvalidArgs);
+    }
+    Ok(Iov { ptr, len })
+}
+
 /// The vector's entries from the bytes the caller's memory held (`IOV_BYTES` each), and the total of their lengths. A buffer that runs past the address space
 /// is INVALID_ARGS; a total over `max_total` is TOO_BIG (the one `socket_write` and `socket_read` give for a length over `SOCKET_IO_MAX`). `out` has the
 /// room (made before any lock by the caller: `count` entries).
@@ -52,16 +63,10 @@ pub fn parse_iov(raw: &[u8], max_total: usize, out: &mut Vec<Iov>) -> Result<usi
     let mut total = 0usize;
     let mut too_big = false;
     for e in raw.as_chunks::<IOV_BYTES>().0 {
-        let (p, l) = e.split_at(8);
-        let ptr = u64::from_le_bytes(p.try_into().unwrap_or([0; 8]));
-        let len = u64::from_le_bytes(l.try_into().unwrap_or([0; 8]));
-        if ptr.checked_add(len).is_none() {
-            return Err(Status::InvalidArgs);
-        }
-        let n = usize::try_from(len).unwrap_or(usize::MAX);
-        total = total.saturating_add(n);
+        let e = parse_entry(e)?;
+        total = total.saturating_add(usize::try_from(e.len).unwrap_or(usize::MAX));
         too_big |= total > max_total;
-        out.push(Iov { ptr, len });
+        out.push(e);
     }
     if too_big {
         return Err(Status::TooBig);

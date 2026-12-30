@@ -314,6 +314,38 @@ pub fn copy_from_user_append_in<M: PhysMem>(
     r
 }
 
+/// [`copy_from_user_in`] into room the caller already has (a buffer on its stack): nothing is allocated.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: check_range proved va + len does not overflow; done < len in the loop, n <= len - done
+pub fn copy_from_user_into_in<M: PhysMem>(
+    aspace: &mut dyn SpaceAt,
+    mem: &mut dyn crate::vmofam::MemAccess<M>,
+    va: u64,
+    dst: &mut [u8],
+) -> Result<(), Status> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    check_range(va, dst.len())?;
+    mem.end(); // (AS before the memory locks, as `copy_from_user_in`)
+    let space = aspace.space();
+    let (len, mut done, mut r) = (dst.len(), 0, Ok(()));
+    while done < len {
+        let at = va + done as u64;
+        let n = ((PAGE_SIZE - (at & (PAGE_SIZE - 1))) as usize).min(len - done);
+        match resolve(space, mem, at, Access::Read) {
+            Ok(pa) => mem.mm().mem.read_bytes(pa, &mut dst[done..done + n]),
+            Err(e) => {
+                r = Err(e);
+                break;
+            }
+        }
+        done += n;
+    }
+    mem.end();
+    aspace.let_go();
+    r
+}
+
 /// `copy_from_user`, each page faulted in under the family of its region's VMO (T305 B).
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: check_range proved va + len does not overflow and stays below the user limit; done < len bounds every slice and sum
 fn copy_from_user_in_sec<M: PhysMem>(

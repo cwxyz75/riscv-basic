@@ -317,7 +317,7 @@ fn wait_cold_end(
     growth: Option<&kcore::handle::Growth>,
 ) {
     // (WN3: the wait runs on the thread's own section, which nothing can refuse; `new_patient` only should the thread have none)
-    let r = match super::call::CallCx::own().map_or_else(super::call::CallCx::new_patient, Ok) {
+    let r = match super::call::CallCx::own_or_patient() {
         Ok(mut cx) => {
             let r = super::waits::reply_wait_wait(&mut cx, wait);
             super::call::call_end(cx);
@@ -511,7 +511,15 @@ fn finish_without_cx(ans: &mut Answer, woken: bool) {
 #[cold]
 #[inline(never)]
 fn finish_full(ans: &mut Answer) {
-    match super::call::CallCx::new_patient() {
+    // (the thread's own section when the heap has no other, WN5, if its room takes the removed handles' notes: a hot write leaves one for each
+    // handle it moved. Else wait for a section)
+    let fits = ans.gone().len() <= kcore::observe::OWN_NOTES;
+    let made = if fits {
+        super::call::CallCx::new().or_else(|_| super::call::CallCx::own_or_patient())
+    } else {
+        super::call::CallCx::new_patient()
+    };
+    match made {
         Ok(mut cx) => {
             // (the notes move to the call's own answer, which stays the registry's own kind: the hart's section is kept for the next call)
             let gone = ans.take_gone();

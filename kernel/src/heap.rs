@@ -1001,6 +1001,25 @@ pub mod faultalloc {
     /// Every hot call takes the full path (WN3, `debug_stat` 444): the hot path's fallbacks are the only way a wait that sleeps reaches it, and a test
     /// cannot make them at will.
     static FULL_PATH: AtomicBool = AtomicBool::new(false);
+    /// The thread whose calls find no section for their context at entry, plus one (WN5, `debug_stat` 447): as a hart with no spare and a heap that
+    /// refuses one, which a test cannot bring about at will.
+    static NO_SECTION: AtomicU64 = AtomicU64::new(0);
+
+    pub fn set_no_section(on: bool) {
+        NO_SECTION.store(
+            if on {
+                crate::thread::current().saturating_add(1)
+            } else {
+                0
+            },
+            Relaxed,
+        );
+    }
+
+    pub fn no_section() -> bool {
+        NO_SECTION.load(Relaxed) == crate::thread::current().saturating_add(1)
+    }
+
     /// Sections made since boot because a hart had no spare (`debug_stat` 445, WN3).
     pub static SECTIONS_MADE: AtomicU64 = AtomicU64::new(0);
 
@@ -1071,6 +1090,7 @@ pub mod faultalloc {
         PAUSED.store(false, Relaxed);
         PERSIST.store(false, Relaxed);
         FULL_PATH.store(false, Relaxed);
+        NO_SECTION.store(0, Relaxed);
         FIRED.load(Relaxed)
     }
 

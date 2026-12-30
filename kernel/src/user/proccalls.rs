@@ -163,6 +163,7 @@ fn exception_resume(cx: &mut CallCx, a: [u64; 6]) -> Reply {
         ksys::exception::exception_resume(&mut us, &mut kmem::lazy_jobs(), me, a[0], a[1])
     })
     .map_err(|e| (e, None, None))?;
+    cx.wake_before_waiting();
     calls::act_on_resolution(Some(r));
     Ok((None, None))
 }
@@ -822,6 +823,9 @@ fn stop(cx: &mut CallCx, a: [u64; 6], stop: bool) -> Reply {
     })
     .map_err(|e| (e, None, None))?;
     if !stop {
+        // (the wakes of RESUMED's waiters first: on the thread's own section they are on the answer's chain, and waking the threads takes preemption
+        // points)
+        cx.wake_before_waiting();
         wake_threads_of(tpid);
     }
     Ok((None, None))

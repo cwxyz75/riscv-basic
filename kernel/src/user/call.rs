@@ -67,6 +67,14 @@ impl CallCx {
         Some(caller.with(thread::own_sec_take()?))
     }
 
+    /// The wakes a call on the thread's own section has collected are made now: its section has no room for thread ids, so they wait on the
+    /// answer's chain (WN3), and the call is about to sleep, take a preemption point or be made again.
+    pub(super) fn wake_before_waiting(&mut self) {
+        if self.sec().own_of_thread() {
+            self.wake_now();
+        }
+    }
+
     /// The call goes on over the calling thread's own section (WN3: `channel_reply_wait`'s wait half): the section it has been on is ended first, as
     /// [`call_end`] ends a call (what it owes is paid before the sleep, not after it), and the caller's process is the one already found, so nothing can
     /// refuse. A thread with no own section to give (a defect) keeps the one it has.
@@ -80,6 +88,13 @@ impl CallCx {
         }
         self.sec = Some(begin_section(own));
         self.room = kcore::object::RoomWait::default();
+    }
+
+    /// The context for the end of something that has happened (a fault to deliver, a call to finish, WN5) when [`CallCx::new`] was refused: the
+    /// thread's own section ([`CallCx::own`]) at once, [`CallCx::new_patient`]'s wait only for a thread with none to give. The caller calls
+    /// `new` itself first: it is deep (KT13).
+    pub(super) fn own_or_patient() -> Result<CallCx, Status> {
+        CallCx::own().map_or_else(CallCx::new_patient, Ok)
     }
 
     /// `new` for the end of a call that has been answered (a hot call the full path finishes, a queued request's reply half): what it owes cannot be dropped for want
@@ -173,11 +188,31 @@ impl CallCx {
     }
 
     /// Make the wakes the call has collected now (a `channel_call` wakes the server before it sleeps for the reply): every woken thread is runnable before any of
-    /// them runs; the call's end finds the answer empty.
+    /// them runs; the call's end finds the answer empty. With notes of removed handles or references owed in it, the wakes alone are made and those
+    /// stay for the section's end (`settle`), which ends what was made through those handles.
     #[allow(clippy::expect_used)] // INVARIANT: `CallCx::new` found the registry
     pub(super) fn wake_now(&mut self) {
         let reg = registry().expect("the registry");
-        wake_answer(reg, self.objs().answer());
+        let mut objs = self.objs();
+        let ans = objs.answer();
+        if ans.gone().is_empty() && ans.release().is_empty() {
+            wake_answer(reg, ans);
+        } else {
+            wake_threads(reg, ans);
+        }
+    }
+
+    /// The send half of a call that goes on to sleep on this section ends: what was made through the handles it sent ends now (at the send, as for
+    /// a `channel_write`), what that owes is paid, and the wakes are made, with no room for them kept through the sleep. A frame of its own (KT13).
+    #[inline(never)]
+    #[allow(clippy::expect_used)] // INVARIANT: `CallCx::new` found the registry, and the section is taken out only by `call_end`
+    pub(super) fn end_send(&mut self) {
+        let reg = registry().expect("the registry");
+        let sec = self.sec.as_mut().expect("the call's section");
+        settle(reg, sec);
+        pay(sec, false);
+        // (what the payment's destructions left to be reaped, as at a section's end: no call leaves it through a sleep)
+        notify();
     }
 
     /// The registry with the call's section: what the calls over objects take.
