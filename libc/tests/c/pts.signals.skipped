@@ -1,0 +1,4 @@
+# Cases of `pts.signals.list` that do not run, and why (the first word of a line is the case).
+sigsuspend/1-1 the parent signals a forked child that catches it: `kill` of another process is SGN7's
+sigsuspend/4-1 as 1-1
+sigsuspend/6-1 as 1-1

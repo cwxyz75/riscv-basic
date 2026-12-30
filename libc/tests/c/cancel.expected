@@ -1,0 +1,14 @@
+sleep: canceled 1, ran bad
+read: canceled 1, ran bad
+sem_wait: canceled 1, ran bad
+pause: canceled 1, ran bad
+cond_wait: canceled 1, ran ubad
+testcancel: canceled 1, ran bad
+the mutex of a cancelled wait is free: 1
+join: canceled 1, ran 
+its target is still joinable: 1
+disabled: canceled 1, ran se
+asynchronous, spinning: canceled 1, ran a
+self: canceled 1, ran s
+pthread_exit: 1, ran cbad
+a destructor that leaves a value is run 4 times: 1

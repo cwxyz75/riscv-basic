@@ -468,6 +468,11 @@ unsafe fn sem_take(s: *mut Sem, wait: Wait) -> c_int {
         let r = wait_on((*s).futex(), 0, deadline, flags);
         (*s).word.fetch_sub(SEM_WAITER, Ordering::SeqCst);
         if crate::cancel::interrupts() {
+            // (a post's wake may have been this thread's, which takes nothing: it is passed on)
+            let w = (*s).word.load(Ordering::SeqCst);
+            if w as u32 != 0 && w >= SEM_WAITER {
+                wake_on((*s).futex(), 1, flags);
+            }
             errno::set(4);
             return -1; // (the thread ends as `sem_wait` returns)
         }

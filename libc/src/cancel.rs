@@ -24,6 +24,9 @@ pub(crate) const ASYNC: u32 = 4;
 pub(crate) const ACTING: u32 = 8;
 /// The thread is inside a cancellation point.
 pub(crate) const POINT: u32 = 16;
+/// The call has taken or given data: it returns what it did, and the request waits for the next point (POSIX: a cancellation that loses
+/// data is none).
+pub(crate) const MOVED: u32 = 32;
 
 const CANCELED: *mut c_void = usize::MAX as *mut c_void;
 const EINVAL: c_int = 22;
@@ -55,6 +58,26 @@ pub(crate) fn interrupts() -> bool {
     false
 }
 
+/// The current call has had an effect that its caller must hear of (bytes moved, a connection taken).
+pub(crate) fn moved() {
+    word().fetch_or(MOVED, Ordering::Relaxed);
+}
+
+/// The outermost of the library's calls, or the point, is ending and a wait of it ended for the request: the thread ends, unless the call has
+/// moved data, which it then returns.
+pub(crate) fn settle() {
+    let w = word();
+    let c = w.load(Ordering::SeqCst);
+    if c & (ACTING | DISABLED) != ACTING || !outside() {
+        return;
+    }
+    if c & MOVED != 0 {
+        w.fetch_and(!ACTING, Ordering::SeqCst);
+        return;
+    }
+    act()
+}
+
 /// Whether the calling thread is outside every library entry and lock: the only place it can end.
 fn outside() -> bool {
     let me = crate::sig::me();
@@ -78,8 +101,11 @@ pub(crate) struct Point {
 
 pub(crate) fn point() -> Point {
     let c = word().load(Ordering::SeqCst);
-    if c & (ASKED | DISABLED) == ASKED && outside() {
-        act();
+    if outside() {
+        if c & (ASKED | DISABLED) == ASKED {
+            act();
+        }
+        word().fetch_and(!MOVED, Ordering::Relaxed);
     }
     let was = word().fetch_or(POINT, Ordering::SeqCst);
     Point {
@@ -92,10 +118,8 @@ impl Drop for Point {
         if self.outer {
             return;
         }
-        let was = word().fetch_and(!POINT, Ordering::SeqCst);
-        if was & (ACTING | DISABLED) == ACTING && outside() {
-            act();
-        }
+        word().fetch_and(!POINT, Ordering::SeqCst);
+        settle();
     }
 }
 

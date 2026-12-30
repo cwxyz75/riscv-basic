@@ -2329,6 +2329,8 @@ pub fn vfork_leave() {
 /// defaults.
 #[no_mangle]
 pub extern "C" fn fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
+    // F_SETLKW is a cancellation point (POSIX).
+    let _point = (cmd == 7).then(crate::cancel::point);
     let _entry = crate::sig::enter();
     // F_GETLK, F_SETLK, F_SETLKW (STR13): record locks held through the file's server (`locks.rs`); `arg` is the pointer to the `struct flock`.
     if (5..=7).contains(&cmd) {

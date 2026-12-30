@@ -908,7 +908,8 @@ unsafe fn pi_lock(m: *mut Mutex_, wait: Wait) -> c_int {
             Wait::Forever => u64::MAX,
         };
         let before = w.load(Ordering::SeqCst);
-        let r = rt::sys::futex_lock_pi_flags(w.as_ptr(), deadline, flags);
+        // (through the cancellable stub: a signal posted since the thread last looked is not slept past)
+        let r = rt::sys::futex_lock_pi_c(crate::sig::poke(), w.as_ptr(), deadline, flags);
         match r.status() {
             Some(Status::Ok) => return pi_acquired(m, tid, false),
             Some(Status::TimedOut) => {

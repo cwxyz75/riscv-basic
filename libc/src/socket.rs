@@ -1331,6 +1331,9 @@ pub fn sock_recvv(
                 match st.try_readv(part, fl.peek) {
                     Ok(n) => {
                         done += n;
+                        if n != 0 && !fl.peek {
+                            crate::cancel::moved();
+                        }
                         if n == 0 || !all || done >= total {
                             return done as isize;
                         }
@@ -1524,6 +1527,9 @@ pub fn sock_sendv(
                 match st.try_writev(part) {
                     Ok(n) => {
                         done += n;
+                        if n != 0 {
+                            crate::cancel::moved();
+                        }
                         // (the mode is asked only when there is more to send: what a nonblocking send takes is what fits)
                         if done < total && nonblock() {
                             break;

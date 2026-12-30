@@ -3127,3 +3127,196 @@ fn a_wal_database_fits_a_one_mib_volume() {
     let r = app_write(&mut g, &mut k, &mut c, &mut f, w, 0, &page);
     assert_eq!(r, Ok(()), "the database's own page");
 }
+
+/// Take promises until not one page more fits.
+fn fill_promises(f: &mut Fs<MemDevice>) -> Vec<Reservation> {
+    let mut v = Vec::new();
+    for n in [64u64, 32, 16, 8, 4, 2, 1] {
+        while let Ok(r) = f.reserve_pages(n) {
+            v.push(r);
+        }
+    }
+    v
+}
+
+/// A fault takes the file's own spares back, one with a dirty page too: it is written before a grant is made over its window (B1), or its writeback would fail for ever and the data be lost.
+#[test]
+fn a_faults_take_back_of_its_own_records_leaves_no_grant_over_a_revoked_window() {
+    let page = vec![1u8; PAGE as usize];
+    let mut f = fs(3000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(10_000));
+    g.set_lazy(true);
+    let a = open_file(&mut c, &mut k, &mut f, "a");
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, a, 10 * PAGE, PAGE, true),
+        Answer::Granted(64)
+    );
+    assert!(k.write(a, 10 * PAGE, &page));
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, a, 1000 * PAGE, PAGE, true),
+        Answer::Granted(64)
+    );
+    let fill = fill_promises(&mut f);
+    let ans = g.request(&mut k, &mut c, &mut f, 0, a, 0, PAGE, true);
+    if let Answer::Granted(n) = ans {
+        for p in 0..n {
+            assert!(k.write(a, p * PAGE, &page));
+        }
+    }
+    for r in fill {
+        f.release_promise(r).unwrap();
+    }
+    for n in 0..4 {
+        let steps = pass(&mut g, &mut k, &mut c, &mut f);
+        assert!(
+            steps.iter().all(|s| matches!(s, Step::Done(..))),
+            "pass {n}: {steps:?}"
+        );
+    }
+    assert!(
+        k.dirty_pages(a).is_empty(),
+        "left dirty: {:?}",
+        k.dirty_pages(a)
+    );
+}
+
+/// A range abandoned by an interrupted write makes the grant answer BUDGET; with a writeback that always fails the room still ends.
+#[test]
+fn a_room_on_a_failing_disk_ends_though_the_writer_holds_an_abandoned_range() {
+    let page = vec![1u8; PAGE as usize];
+    let mut f = failing_fs(3000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(10_000));
+    let d = open_file(&mut c, &mut k, &mut f, "d");
+    let w = open_file(&mut c, &mut k, &mut f, "w");
+    let Answer::Granted(n) = g.request(&mut k, &mut c, &mut f, 0, d, 0, 64 * PAGE, false) else {
+        panic!()
+    };
+    for p in 0..n {
+        assert!(k.write(d, p * PAGE, &page));
+    }
+    // an interrupted write of w, never made again
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, w, 1000 * PAGE, PAGE, false),
+        Answer::Granted(64)
+    );
+    let _fill = fill_promises(&mut f);
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, w, 0, PAGE, false),
+        Answer::Refused(status::BUDGET)
+    );
+    g.make_room(
+        &mut k,
+        &mut c,
+        &mut f,
+        0,
+        1,
+        w,
+        (Some(0), PAGE),
+        Why::Budget,
+    )
+    .unwrap();
+    for _ in 0..3 {
+        let _ = pass(&mut g, &mut k, &mut c, &mut f);
+        g.serve_held(&mut k, &mut c, &mut f, 0);
+    }
+    assert_eq!(g.rooms(), 0, "the room is not parked for ever");
+    let done = take_done(&mut g);
+    assert!(
+        matches!(&done[..], [d] if matches!(d.result, Ok((n, _)) if n == PAGE)),
+        "at the end of the pass the writer's own abandoned range is the room: {:?}",
+        done.iter().map(|d| d.result).collect::<Vec<_>>()
+    );
+}
+
+/// The other way to a BUDGET refusal at the end of a pass: the request's bound leaves a record unwritten. The room ends with the disk's error and does not wait for the record.
+#[test]
+fn a_room_at_the_end_of_a_failing_pass_does_not_wait_for_a_record_the_bound_left() {
+    let page = vec![1u8; PAGE as usize];
+    let mut f = failing_fs(3000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(10_000));
+    g.set_promise_writes(0);
+    let d = open_file(&mut c, &mut k, &mut f, "d");
+    let w = open_file(&mut c, &mut k, &mut f, "w");
+    let Answer::Granted(n) = g.request(&mut k, &mut c, &mut f, 0, d, 0, 64 * PAGE, false) else {
+        panic!("a grant was expected")
+    };
+    for p in 0..n {
+        assert!(k.write(d, p * PAGE, &page));
+    }
+    let _fill = fill_promises(&mut f);
+    g.make_room(
+        &mut k,
+        &mut c,
+        &mut f,
+        0,
+        1,
+        w,
+        (Some(0), PAGE),
+        Why::Budget,
+    )
+    .unwrap();
+    for _ in 0..3 {
+        let _ = pass(&mut g, &mut k, &mut c, &mut f);
+        g.serve_held(&mut k, &mut c, &mut f, 0);
+    }
+    assert_eq!(g.rooms(), 0, "the room is not parked for ever");
+    let done = take_done(&mut g);
+    assert!(
+        matches!(&done[..], [d] if matches!(d.result, Err(RoomError::Op(_)))),
+        "{:?}",
+        done.iter().map(|d| d.result).collect::<Vec<_>>()
+    );
+}
+
+/// The room's own grant meets the writer's record that cannot be written: the room ends with the writeback's error, not with `NO_SPACE`.
+#[test]
+fn a_room_that_meets_its_own_unwritable_record_ends_with_the_disks_error() {
+    let page = vec![1u8; PAGE as usize];
+    let mut f = failing_fs(6000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    g.set_lazy(true);
+    let w = open_file(&mut c, &mut k, &mut f, "w");
+    let d = open_file(&mut c, &mut k, &mut f, "d");
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, w, 0, PAGE, false),
+        Answer::Granted(64)
+    );
+    for p in 0..10 {
+        assert!(k.write(w, p * PAGE, &page));
+    }
+    let _ = pass(&mut g, &mut k, &mut c, &mut f);
+    let Answer::Granted(n) = g.request(&mut k, &mut c, &mut f, 0, d, 0, 64 * PAGE, false) else {
+        panic!("a grant was expected")
+    };
+    for p in 0..n {
+        assert!(k.write(d, p * PAGE, &page));
+    }
+    // (an interrupted write of w, never made again: it takes the rest of the limit)
+    let a = g.request(&mut k, &mut c, &mut f, 0, w, 1000 * PAGE, PAGE, false);
+    assert!(matches!(a, Answer::Granted(_)), "{a:?}");
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, w, 10 * PAGE, PAGE, false),
+        Answer::Refused(status::BUDGET)
+    );
+    g.make_room(
+        &mut k,
+        &mut c,
+        &mut f,
+        0,
+        1,
+        w,
+        (Some(10 * PAGE), PAGE),
+        Why::Budget,
+    )
+    .unwrap();
+    for _ in 0..3 {
+        let _ = pass(&mut g, &mut k, &mut c, &mut f);
+        g.serve_held(&mut k, &mut c, &mut f, 0);
+    }
+    let done = take_done(&mut g);
+    assert!(
+        matches!(&done[..], [d] if matches!(d.result, Err(RoomError::Op(_)))),
+        "{:?}",
+        done.iter().map(|d| d.result).collect::<Vec<_>>()
+    );
+}

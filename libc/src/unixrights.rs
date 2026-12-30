@@ -264,6 +264,9 @@ pub(crate) fn recv(
         match r {
             Ok(g) => {
                 done += g.n;
+                if !peek && (g.n != 0 || g.rights.is_some()) {
+                    crate::cancel::moved();
+                }
                 let go_on = waitall && streamrights::waitall_continues(done, total, &g, peek);
                 got.cut |= g.ctrunc;
                 if let Some((b, _)) = g.rights {

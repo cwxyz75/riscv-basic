@@ -71,10 +71,13 @@ static int run_forked(const struct pts_case *c) {
 
 /* The cases of `fork` and `pthread_atfork` run in the suite (a program the launcher starts has a job of one process, so it cannot fork: S4-SPEC 4.5b),
  * with `ctest pts fork`; the shell test runs the others with `ctest pts`, and the process-shared group (OF5: the `pthread_*` and `sem_*` directories named by
- * `pts.pshared.list`) with `ctest pts pshared`. */
-enum { G_MAIN, G_FORK, G_PSHARED };
+ * `pts.pshared.list`) with `ctest pts pshared`. The signal and cancellation group (SGN4: the directories `pts.signals.list` names) runs in the suite too,
+ * with `ctest pts signals`; its oracle is each case's own verdict, what a case prints being in part a time. */
+enum { G_MAIN, G_FORK, G_PSHARED, G_SIGNALS };
 
 static int group_of(const char *name) {
+    if (strncmp(name, "pthread_kill/", 13) == 0 || strncmp(name, "pthread_cancel/", 15) == 0 || strncmp(name, "sigsuspend/", 11) == 0)
+        return G_SIGNALS;
     if (strncmp(name, "fork/", 5) == 0 || strncmp(name, "pthread_atfork/", 15) == 0) return G_FORK;
     if (strncmp(name, "pthread_", 8) == 0 || strncmp(name, "sem_", 4) == 0) return G_PSHARED;
     return G_MAIN;
@@ -105,12 +108,14 @@ int pts_test(int argc, char **argv) {
         return 3;
     }
     int forks = argc > 2 && strcmp(argv[2], "fork") == 0;
-    int want = forks ? G_FORK : argc > 2 && strcmp(argv[2], "pshared") == 0 ? G_PSHARED : G_MAIN;
+    /* (the signal group runs in forked children too: the suite has no shell to ask) */
+    int signals = argc > 2 && strcmp(argv[2], "signals") == 0;
+    int want = forks ? G_FORK : signals ? G_SIGNALS : argc > 2 && strcmp(argv[2], "pshared") == 0 ? G_PSHARED : G_MAIN;
     int passed = 0, ran = 0;
     for (int i = 0; i < pts_ncases; i++) {
         if (group_of(pts_cases[i].name) != want) continue;
         ran++;
-        if ((forks ? run_forked(&pts_cases[i]) : run_one(argv[0], pts_cases[i].name)) == 0) passed++;
+        if ((forks || signals ? run_forked(&pts_cases[i]) : run_one(argv[0], pts_cases[i].name)) == 0) passed++;
     }
     printf("pts: %d of %d passed\n", passed, ran);
     return 0;

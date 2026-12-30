@@ -386,6 +386,9 @@ os-models-loom-waits:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test ticket_concurrency --target-dir target/loom
 	# EPL2: the C library's eventfd (`waitcore::evcount`: a counter and the two bits that follow it)
 	RUSTFLAGS="--cfg loom" cargo test -p waitcore --release --test evcount_loom --target-dir target/loom
+	# SGN4: a signal against a thread's check before it sleeps, its depth, a mask change and its end, and the negative control of the stub's check
+	RUSTFLAGS="--cfg loom" cargo test -p waitcore --release --test sigpoke_loom --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'a sleep without the stub check was not caught by sigpoke_loom' cargo test -p waitcore --release --test sigpoke_loom --target-dir target/neg-loom -- --ignored --exact neg_a_sleep_without_the_stub_check_loses_a_signal
 	# DSC3: the flags of an open description that its holders share (`waitcore::shared`), and the negative control of each rule
 	RUSTFLAGS="--cfg loom" cargo test -p waitcore --release --test shared_loom --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'a set after the publish was not caught by shared_loom' cargo test -p waitcore --release --test shared_loom --target-dir target/neg-loom -- --ignored --exact neg_a_set_made_after_the_publish_without_a_swap_is_lost
@@ -1450,11 +1453,13 @@ os-serial-test: os-interactive
 	python3 scripts/uv5_sessions_test.py $(OS_REPL_ELF)
 	$(MAKE) os-auth-test
 	python3 scripts/uv7_detach_test.py $(OS_REPL_ELF)
+	python3 scripts/sgn6_pidd_restart_test.py $(OS_REPL_ELF)
 	@# the harness must be able to fail: a wrong expectation has to be reported
 	@if S4_TIMEOUT=15 python3 scripts/s4a_serial_test.py $(OS_REPL_ELF) --break-expectation >/dev/null 2>&1; then echo "the serial test passed a broken expectation"; exit 1; fi
 	@if S4_TIMEOUT=15 python3 scripts/s4d_console_test.py $(OS_REPL_ELF) --break-expectation >/dev/null 2>&1; then echo "the console test passed a broken expectation"; exit 1; fi
 	@if S4_TIMEOUT=15 python3 scripts/uv5_sessions_test.py $(OS_REPL_ELF) --break-expectation >/dev/null 2>&1; then echo "the sessions test passed a broken expectation"; exit 1; fi
 	@if python3 scripts/uv7_detach_test.py $(OS_REPL_ELF) --break-expectation >/dev/null 2>&1; then echo "the detach test passed a broken expectation"; exit 1; fi
+	@if S4_TIMEOUT=15 python3 scripts/sgn6_pidd_restart_test.py $(OS_REPL_ELF) --break-expectation >/dev/null 2>&1; then echo "the pidd restart test passed a broken expectation"; exit 1; fi
 	@if S4_TIMEOUT=15 python3 scripts/s4e_shell_test.py $(OS_INTERACTIVE_ELF) --break-expectation >/dev/null 2>&1; then echo "the shell test passed a broken expectation"; exit 1; fi
 
 # PL4c: the image loaded at other physical addresses boots the kernel-only shard: 6 MiB above the default (the same gigabyte, a different

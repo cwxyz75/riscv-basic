@@ -28,8 +28,10 @@ pub(crate) struct Threads {
     choose: Choose,
     /// By kernel thread id (`tgkill`): the first thread and every thread `pthread_create` made.
     tids: FMap<u64, usize>,
-    /// The threads asleep in a blocking read of a signalfd: (the set, the thread).
-    readers: FMap<(usize, usize), ()>,
+    /// The threads asleep in a blocking read of a signalfd: (the set, the thread) and how many reads deep (a handler may read the set the
+    /// read it interrupted reads), and the same pairs the other way round, so that a thread that ends finds its own.
+    readers: FMap<(usize, usize), u32>,
+    reading: FMap<(usize, usize), ()>,
 }
 
 impl Threads {
@@ -38,6 +40,7 @@ impl Threads {
             choose: Choose::new(),
             tids: FMap::new(),
             readers: FMap::new(),
+            reading: FMap::new(),
         }
     }
 }
@@ -140,13 +143,14 @@ pub(crate) fn unregister(t: &SignalState, tid: u64) {
     let threads = h.threads();
     threads.choose.unregister(at, listed);
     threads.tids.remove(&tid);
-    // (rare: a `longjmp` out of a signalfd read leaves an entry, and a thread ends)
+    // (a `longjmp` out of a signalfd read leaves its entry: this thread's alone are looked at)
     while let Some(set) = threads
-        .readers
-        .iter()
-        .find(|(k, _)| k.1 == at)
-        .map(|(k, _)| k.0)
+        .reading
+        .range((at, 0)..=(at, usize::MAX))
+        .next()
+        .map(|(k, _)| k.1)
     {
+        threads.reading.remove(&(at, set));
         threads.readers.remove(&(set, at));
     }
     // (a stop asked for and not yet taken up is this thread's to undo: it is running)
@@ -280,14 +284,32 @@ pub(crate) fn by_tid<'a>(h: &mut Held<'_>, tid: u64) -> Option<&'a SignalState> 
 
 /// A blocking read of the signalfd set at `set` begins (`on`) or ends on the calling thread. False: no room.
 pub(crate) fn reading(set: usize, on: bool) -> bool {
-    let key = (set, name(crate::sig::me()));
+    let at = name(crate::sig::me());
     let mut h = crate::sig::table();
-    if on {
-        h.threads().readers.try_insert(key, ()).is_ok()
-    } else {
-        h.threads().readers.remove(&key);
-        true
+    let threads = h.threads();
+    if let Some(deep) = threads.readers.get_mut(&(set, at)) {
+        if on {
+            *deep += 1;
+            return true;
+        }
+        *deep -= 1;
+        if *deep == 0 {
+            threads.readers.remove(&(set, at));
+            threads.reading.remove(&(at, set));
+        }
+        return true;
     }
+    if !on {
+        return true;
+    }
+    if threads.reading.try_insert((at, set), ()).is_err() {
+        return false;
+    }
+    if threads.readers.try_insert((set, at), 1).is_err() {
+        threads.reading.remove(&(at, set));
+        return false;
+    }
+    true
 }
 
 /// The mask of the set at `set` changed: its readers look again (a signal sent to one of them alone may be in the mask now).

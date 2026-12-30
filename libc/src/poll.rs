@@ -1690,9 +1690,22 @@ pub unsafe extern "C" fn epoll_pwait(
     if sigmask.is_null() {
         return epoll_wait(epfd, events, maxevents, timeout_ms);
     }
-    let old = crate::sig::swap_blocked(*sigmask);
-    let r = epoll_wait(epfd, events, maxevents, timeout_ms);
-    crate::sig::swap_blocked(old);
+    with_mask(sigmask, || epoll_wait(epfd, events, maxevents, timeout_ms))
+}
+
+/// `wait` under the signal mask `*sigmask` (null: the mask as it is). A signal that only this mask lets in is delivered before the old one is
+/// back: one that found nothing ready and had no sleep to interrupt (a time of zero, a deadline that passed) is `EINTR` here.
+unsafe fn with_mask(sigmask: *const u64, wait: impl FnOnce() -> c_int) -> c_int {
+    if sigmask.is_null() {
+        return wait();
+    }
+    // SAFETY: the caller's set.
+    let old = crate::sig::swap_blocked(unsafe { *sigmask });
+    let mut r = wait();
+    if r == 0 && crate::sig::deliver().ran {
+        r = fail(EINTR);
+    }
+    crate::sig::restore_blocked(old);
     r
 }
 
@@ -1728,14 +1741,7 @@ pub unsafe extern "C" fn ppoll(
             Ok(ms) => ms,
             Err(e) => return fail(e),
         };
-        let old = (!sigmask.is_null()).then(|| crate::sig::swap_blocked(*sigmask));
-        let r = poll(fds, nfds, ms);
-        if let Some(old) = old {
-            let e = errno::get();
-            crate::sig::swap_blocked(old);
-            errno::set(e);
-        }
-        r
+        with_mask(sigmask, || poll(fds, nfds, ms))
     }
 }
 
@@ -1758,13 +1764,7 @@ pub unsafe extern "C" fn pselect(
             Err(x) => return fail(x),
         };
         let tv = [i64::from(ms / 1000), i64::from(ms % 1000) * 1000];
-        let old = (!sigmask.is_null()).then(|| crate::sig::swap_blocked(*sigmask));
-        let ready = select(n, r, w, e, if ms < 0 { core::ptr::null() } else { &tv });
-        if let Some(old) = old {
-            let x = errno::get();
-            crate::sig::swap_blocked(old);
-            errno::set(x);
-        }
-        ready
+        let tv = if ms < 0 { core::ptr::null() } else { &tv };
+        with_mask(sigmask, || select(n, r, w, e, tv))
     }
 }

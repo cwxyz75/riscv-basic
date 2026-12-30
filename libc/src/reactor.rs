@@ -25,6 +25,13 @@ const KICKED: u32 = 1 << 24; // (a user bit of the event)
 /// `waitcore`'s count of changes and its flag of a take under way: words of their own, read with no lock.
 static CHANGES: AtomicU64 = AtomicU64::new(0);
 static TAKING: AtomicBool = AtomicBool::new(false);
+/// How often the waiters' lock has been taken: a test's evidence that a wait took none.
+static TAKES: AtomicU64 = AtomicU64::new(0);
+
+#[no_mangle]
+pub extern "C" fn __os_sleep_list_takes() -> u64 {
+    TAKES.load(Ordering::Relaxed)
+}
 
 struct Libc {
     port: u64,
@@ -92,7 +99,10 @@ impl waitcore::Env for Libc {
     type Waker = usize;
 
     fn locked<R>(&self, f: impl FnOnce(&mut State<usize>) -> R) -> R {
-        f(&mut STATE.lock())
+        let mut state = STATE.lock();
+        // (counted under the lock, which already orders the writers)
+        TAKES.store(TAKES.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+        f(&mut state)
     }
 
     fn bind(&self, key: u64, object: u64, mask: u32) -> Bound {

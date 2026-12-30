@@ -1,0 +1,12 @@
+a spinning thread runs a handler: on it 1, once 1
+two threads signalling a third lose nothing: 200 200
+a process signal goes to the thread that has it unblocked: 1
+tgkill reaches it: 1
+blocked by all it is pending 1 1, and unblocking delivers it 1
+sigsuspend: -1 EINTR 1, ran 1, the mask is back 1
+ppoll: -1 EINTR 1, ran 1
+pselect: -1 EINTR 1, ran 1
+pthread_kill of the caller runs before it returns: 1
+an unknown signal is EINVAL: 1
+an alarm reaches a spinning thread: 1
+a wider signalfd mask wakes its reader: 1

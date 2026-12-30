@@ -243,6 +243,12 @@ fn build_pts(dir: &str) -> Option<PathBuf> {
     if committed.exists() {
         names.extend(pts_group(&root, &group, &skipped));
     }
+    // SGN4: the signal and cancellation group, by the same rule: `ctest pts signals`
+    let signals = Path::new(dir).join("../libc/tests/c/pts.signals.list");
+    let signals_skipped = Path::new(dir).join("../libc/tests/c/pts.signals.skipped");
+    watch(&signals);
+    watch(&signals_skipped);
+    names.extend(pts_group(&root, &signals, &signals_skipped));
     let out = PathBuf::from(std::env::var("OUT_DIR").ok()?).join("pts_src");
     std::fs::create_dir_all(&out).ok()?;
     let mut files = Vec::new();

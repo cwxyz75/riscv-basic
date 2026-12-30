@@ -114,6 +114,8 @@ pub(crate) fn need(faults: bool) -> Result<(), c_int> {
     if crate::spawn::in_vfork_child() {
         return Ok(());
     }
+    // (the first thread's handle: without it a signal for the process cannot reach that thread while it runs)
+    crate::sigsend::first_thread();
     if WATCH_PORT.load(Ordering::Acquire) != 0 && (!faults || CHANNEL.load(Ordering::Acquire) != 0)
     {
         return Ok(());
@@ -850,6 +852,9 @@ fn push(
     if !sigframe::write(frame, base, info, &context, g, f, v, vlenb(), &trailer) {
         return None;
     }
+    if table.flags[sig as usize] & crate::sig::SA_RESETHAND != 0 {
+        crate::sig::reset_by_delivery(target, sig);
+    }
     target.mask.store(blocked, Ordering::Relaxed);
     target.depth.store(0, Ordering::Relaxed);
     target.effect.store(0, Ordering::Relaxed);
@@ -1039,7 +1044,7 @@ core::arch::global_asm!(
 );
 
 /// The handler returned: give the frame back to the area, ask the signal thread for the state, and sleep until it has taken the thread away. No heap
-/// and no lock: the thread may have faulted anywhere.
+/// and, where the thread held a library lock when it faulted, no lock: it may have faulted anywhere.
 extern "C" fn restore(frame: *const u8) -> ! {
     let area = crate::sig::me().save.load(Ordering::Acquire) as *mut Area;
     if area.is_null() {
@@ -1049,6 +1054,14 @@ extern "C" fn restore(frame: *const u8) -> ! {
     let a = unsafe { &*area };
     // (inside the library from here: no stop delivers into the restorer. The state put back has the depth of the interrupted code)
     crate::sig::me().depth.fetch_add(1, Ordering::SeqCst);
+    // SAFETY: the frame is on this thread's stack, whole, where the stub put it (`uc_sigmask` as the handler left it).
+    let mask = unsafe {
+        frame
+            .add(sigframe::UC + sigframe::UC_SIGMASK)
+            .cast::<u64>()
+            .read_unaligned()
+    };
+    crate::sig::frame_returns(mask);
     a.busy.store(1, Ordering::Release);
     // SAFETY: the frame is on this thread's stack, where the stub put it (a handler that moved it gets the fault, with the area busy); the area holds
     // as many bytes.
