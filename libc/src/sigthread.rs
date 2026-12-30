@@ -7,9 +7,10 @@
 //! [`__os_sigreturn`], which copies it back, queues a packet and sleeps. So a stack that cannot be written, or whose pager never answers, stops
 //! that thread alone, and the signal thread waits for no one thread: every wait of its is on its port.
 //!
-//! Its timers' and the wall clock's work is `ptimer`'s and `sig::stepped`; a `SIGEV_THREAD` expiry makes a thread.
+//! Its timers' and the wall clock's work is `ptimer`'s and `sig::stepped`; a `SIGEV_THREAD` expiry only wakes the notifier, a thread of the
+//! library's that makes the program's thread.
 //!
-//! It takes no lock but the action table's (and, to make a `SIGEV_THREAD` thread, those a thread's start takes) and otherwise uses no heap. It blocks every signal. A thread is stopped only at its return to user code
+//! It takes no lock but the action table's and uses no heap. It blocks every signal. A thread is stopped only at its return to user code
 //! (`abi::suspend_flags::AT_USER`), never in a call.
 //!
 //! **The watchdog**, a second thread with a port of its own, takes no lock at all. It resolves every stop a sender asked for: a thread inside
@@ -62,6 +63,9 @@ static WATCH_PORT: AtomicU64 = AtomicU64::new(0);
 static CHANNEL: AtomicU64 = AtomicU64::new(0);
 static BLOCK: AtomicUsize = AtomicUsize::new(0);
 static WATCH_BLOCK: AtomicUsize = AtomicUsize::new(0);
+/// The timers' notifier (`ptimer`): its block, and its stack's mapping (a guard page under it).
+static NOTE_BLOCK: AtomicUsize = AtomicUsize::new(0);
+static NOTE_MEM: AtomicUsize = AtomicUsize::new(0);
 /// The one mapping of the two stacks and the vector scratch.
 static MEM: AtomicUsize = AtomicUsize::new(0);
 static MEM_LEN: AtomicUsize = AtomicUsize::new(0);
@@ -232,6 +236,54 @@ fn start() -> Result<(), c_int> {
     TID.store(tid, Ordering::Relaxed);
     PORT.store(port, Ordering::Release);
     sys::thread_resume(thread);
+    Ok(())
+}
+
+/// Start the timers' notifier, once: a third library thread, with every signal blocked, which `fork` drops as it does the other two.
+pub(crate) fn need_notifier(entry: extern "C" fn(usize, usize) -> !) -> Result<(), c_int> {
+    if NOTE_BLOCK.load(Ordering::Acquire) != 0 {
+        return Ok(());
+    }
+    if crate::spawn::in_vfork_child() {
+        return Err(EAGAIN);
+    }
+    let _one = START.lock();
+    if NOTE_BLOCK.load(Ordering::Acquire) != 0 {
+        return Ok(());
+    }
+    let me = crate::compat::my_process().ok_or(EAGAIN)?;
+    let Ok(t) = rt::tls::new_thread() else {
+        return Err(EAGAIN);
+    };
+    let len = PAGE + STACK;
+    let fail = |mem: usize| {
+        if mem != 0 {
+            sys::process_unmap_range(me, mem as u64, len as u64);
+        }
+        // SAFETY: the block was made above and no thread ran with it.
+        unsafe { rt::tls::free_thread(t) };
+        Err(EAGAIN)
+    };
+    let Some(mem) = map(me, len) else {
+        return fail(0);
+    };
+    if sys::process_protect(me, mem as u64, PAGE as u64, 0).status != 0 {
+        return fail(mem);
+    }
+    // SAFETY: the block is new and no thread runs with it yet.
+    unsafe { (*t).signal.mask.store(u64::MAX, Ordering::Relaxed) };
+    let Some((thread, _)) = spawn(
+        me,
+        entry as *const () as usize,
+        mem + len,
+        rt::tls::tp_of(t),
+    ) else {
+        return fail(mem);
+    };
+    NOTE_MEM.store(mem, Ordering::Relaxed);
+    NOTE_BLOCK.store(t as usize, Ordering::Release);
+    sys::thread_resume(thread);
+    sys::handle_close(thread);
     Ok(())
 }
 
@@ -1183,7 +1235,11 @@ pub(crate) fn fork_child(caught_fault: bool, caught_any: bool) {
     if mem != 0 {
         sys::process_unmap_range(process, mem as u64, MEM_LEN.load(Ordering::Relaxed) as u64);
     }
-    for block in [&BLOCK, &WATCH_BLOCK] {
+    let note = NOTE_MEM.swap(0, Ordering::AcqRel);
+    if note != 0 {
+        sys::process_unmap_range(process, note as u64, (PAGE + STACK) as u64);
+    }
+    for block in [&BLOCK, &WATCH_BLOCK, &NOTE_BLOCK] {
         let t = block.swap(0, Ordering::AcqRel) as *mut Tcb;
         if !t.is_null() {
             // SAFETY: the block of a thread of the parent's, which no thread here uses.

@@ -320,6 +320,17 @@ static int step_test(void) {
     uint64_t n;
     CHECK(read(fd, &n, sizeof n) == -1 && errno == ECANCELED);
     CHECK(close(fd) == 0);
+    /* (a one-shot that has expired and been read does not expire again after a cancel) */
+    fd = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK);
+    struct itimerspec due = {{0, 0}, ts(ns_on(CLOCK_REALTIME))};
+    CHECK(fd >= 0 && timerfd_settime(fd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &due, 0) == 0);
+    nap(20);
+    CHECK(read(fd, &n, sizeof n) == sizeof n && n == 1);
+    set_clock(ns_on(CLOCK_REALTIME) + 5 * SEC);
+    nap(100);
+    CHECK(read(fd, &n, sizeof n) == -1 && errno == ECANCELED);
+    CHECK(read(fd, &n, sizeof n) == -1 && errno == EAGAIN);
+    CHECK(close(fd) == 0);
     printf("a step cancels a timerfd that asked\n");
     return 0;
 }

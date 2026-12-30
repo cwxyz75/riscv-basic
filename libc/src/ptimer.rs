@@ -9,7 +9,7 @@
 
 use alloc::vec::Vec;
 use core::ffi::{c_int, c_void};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use clockmodel::page::{reconvert, Params};
 use rt::abi::signals as sg;
@@ -101,11 +101,12 @@ struct Fd {
     handle: u64,
     /// The next expiry on the monotonic clock is read from the timer; this is the page it was turned under.
     under: Params,
-    /// The absolute wall time asked for and the period, to arm it again after a cancel.
-    wall: u64,
+    /// The period, to arm it again after a cancel.
     period: u64,
     cancel_on_set: bool,
     cancelled: bool,
+    /// Cancelled: its next expiry on the monotonic clock, to arm it with after the read (`None`: it had none left).
+    next: Option<u64>,
 }
 
 pub(crate) struct Timers {
@@ -132,8 +133,7 @@ impl Timers {
 static WAITING: AtomicU64 = AtomicU64::new(0);
 /// How many timerfds the table holds (`Timers::fds`): a timerfd's read and close look before they take the table's lock.
 static TRACKED: AtomicUsize = AtomicUsize::new(0);
-/// The notifier thread of `SIGEV_THREAD` exists, and the word it sleeps on.
-static NOTIFIER: AtomicBool = AtomicBool::new(false);
+/// The word the notifier thread of `SIGEV_THREAD` sleeps on.
 static NOTIFY: AtomicU32 = AtomicU32::new(0);
 /// Held by the notifier while it works (it may hold the heap's or a thread start's lock then), and by `fork` over the copy. **Lock order: before
 /// the table's lock, the heap's and a thread start's; taken by these two alone.**
@@ -284,9 +284,9 @@ fn spawn_notify(f: extern "C" fn(usize), value: usize, stack: u64) {
     }
 }
 
-/// The thread that makes the `SIGEV_THREAD` ones: the signal thread only marks the timer and wakes it, and so takes no lock of the heap or of a
-/// thread's start, which a thread that faulted may hold.
-extern "C" fn notifier(_: *mut c_void) -> *mut c_void {
+/// The thread that makes the `SIGEV_THREAD` ones, a library thread as the signal thread is: that one only marks the timer and wakes it, and so takes
+/// no lock of the heap or of a thread's start, which a thread that faulted may hold.
+extern "C" fn notifier(_arg: usize, _tid: usize) -> ! {
     loop {
         // (read before the look: a mark made after it changes the word, and the sleep returns)
         let seen = NOTIFY.load(Ordering::SeqCst);
@@ -311,23 +311,6 @@ extern "C" fn notifier(_: *mut c_void) -> *mut c_void {
             }
         }
     }
-}
-
-/// Start the notifier, once (two that race start two, which is harmless: each takes what is due under the table's lock). False if there is no room.
-fn need_notifier() -> bool {
-    if NOTIFIER.load(Ordering::SeqCst) {
-        return true;
-    }
-    // (every signal blocked in it from its first instruction)
-    let mask = crate::sig::swap_blocked(u64::MAX);
-    let ok = crate::thread::start_detached(notifier, core::ptr::null_mut(), 0);
-    crate::sig::swap_blocked(mask);
-    if ok {
-        // (the library's own, as the signal thread is: a process with it alone beside the main thread may still `fork`)
-        crate::thread::not_the_programs();
-        NOTIFIER.store(true, Ordering::SeqCst);
-    }
-    ok
 }
 
 /// Mark that `id`'s signal is pending with its expirations to be taken (the table's lock is held).
@@ -381,7 +364,13 @@ pub(crate) fn fired(key: u64) {
         Notify::Thread(..) => {
             let n = sys::timer_take(handle).a1 as u64;
             if let Some(t) = h.timers().at(id) {
-                t.overrun = n.saturating_sub(1).min(DELAYTIMER_MAX) as c_int;
+                // (the notifier has not made the last one's thread: these are that call's overrun too)
+                let over = if t.due {
+                    (t.overrun as u64).saturating_add(n)
+                } else {
+                    n.saturating_sub(1)
+                };
+                t.overrun = over.min(DELAYTIMER_MAX) as c_int;
                 t.due = true;
             }
             drop(h);
@@ -415,6 +404,14 @@ pub(crate) fn stepped() {
             continue;
         }
         if f.cancel_on_set {
+            f.next = if f.cancelled {
+                f.next.map(|n| reconvert(n, &old, &new))
+            } else {
+                sys::timer_record(f.handle)
+                    .ok()
+                    .filter(|r| r.armed != 0)
+                    .map(|r| reconvert(r.deadline, &old, &new))
+            };
             f.cancelled = true;
             // (readable now: the read says ECANCELED)
             sys::timer_set(f.handle, 1, 0, rt::abi::timer::SLACK_KEEP);
@@ -577,7 +574,8 @@ pub(crate) fn alarm_take() -> Option<(u64, u64)> {
     let mut h = crate::sig::table();
     let t = h.timers().at(ITIMER_REAL)?;
     let r = sys::timer_record(t.handle).ok()?;
-    if r.armed == 0 {
+    // (one that expired and was not yet told of is passed on: its past time fires at once in the program)
+    if r.armed == 0 && (t.waiting || r.expirations == 0) {
         return None;
     }
     let mut next = r.deadline;
@@ -818,7 +816,9 @@ pub unsafe extern "C" fn timer_create(
         t.next
     };
     let value = ev.map_or(id as usize, |e| e.value);
-    let made = if matches!(notify, Notify::Thread(..)) && !need_notifier() {
+    let made = if matches!(notify, Notify::Thread(..))
+        && crate::sigthread::need_notifier(notifier).is_err()
+    {
         Err(EAGAIN)
     } else {
         make(id, clock, notify, value)
@@ -969,10 +969,10 @@ pub(crate) fn fd_arm(handle: u64, real: Option<(u64, u64, bool)>) -> Result<(), 
     fds.push(Fd {
         handle,
         under,
-        wall,
         period,
         cancel_on_set,
         cancelled: false,
+        next: None,
     });
     TRACKED.store(fds.len(), Ordering::SeqCst);
     Ok(())
@@ -1000,8 +1000,9 @@ pub(crate) fn fd_left(handle: u64) -> Option<(u64, u64)> {
         .fds
         .iter()
         .find(|f| f.handle == handle && f.cancelled)?;
-    let left = f.under.mono_of(f.wall).saturating_sub(sys::clock_ns());
-    Some((left.max(1), f.period))
+    Some(f.next.map_or((0, 0), |n| {
+        (n.saturating_sub(sys::clock_ns()).max(1), f.period)
+    }))
 }
 
 /// A read of the timerfd: whether a step has cancelled it since (the read is then `ECANCELED`, and the timer is armed as it was asked again).
@@ -1016,11 +1017,13 @@ pub(crate) fn fd_cancelled(handle: u64) -> bool {
     if !core::mem::take(&mut f.cancelled) {
         return false;
     }
-    let due = f.under.mono_of(f.wall).max(1);
+    let next = f.next.take();
     sys::timer_cancel(handle);
     sys::timer_take(handle);
-    // (one whose time the step passed expires at once, as Linux's: the read after this one has it)
-    sys::timer_set(handle, due, f.period, rt::abi::timer::SLACK_KEEP);
+    // (one whose time the step passed expires at once, as Linux's; one that had expired stays so)
+    if let Some(next) = next {
+        sys::timer_set(handle, next.max(1), f.period, rt::abi::timer::SLACK_KEEP);
+    }
     true
 }
 
@@ -1034,7 +1037,6 @@ pub(crate) fn fork_child(t: &mut Timers) {
     }
     t.fds.clear();
     TRACKED.store(0, Ordering::SeqCst);
-    NOTIFIER.store(false, Ordering::SeqCst);
     // SAFETY: the calling thread is the copy of the one that holds it over the `fork` (its guard is the parent's and is never dropped here).
     unsafe { NOTIFYING.force_unlock() };
     WAITING.store(0, Ordering::SeqCst);

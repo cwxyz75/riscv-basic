@@ -20,8 +20,11 @@ const NS_PER_MS: u64 = 1_000_000;
 
 /// The page, mapped (0: none).
 static PAGE: AtomicUsize = AtomicUsize::new(0);
-/// The last reading of each generation, for a reader that finds the writer in the middle: a copy of the page, written by one thread at a time.
-static SEEN: Page = Page::new();
+/// The last reading of each generation, for a reader that finds the writer in the middle: copies of the page, the one not in use written by one
+/// thread at a time.
+static SEEN: [Page; 2] = [Page::new(), Page::new()];
+/// The one of the two that holds a whole reading.
+static SEEN_AT: AtomicUsize = AtomicUsize::new(0);
 static SEEING: AtomicBool = AtomicBool::new(false);
 /// The step event (0: none).
 static STEP: AtomicU64 = AtomicU64::new(0);
@@ -63,18 +66,23 @@ pub(crate) fn params() -> Params {
         }
         core::hint::spin_loop();
     }
-    SEEN.try_read().unwrap_or_default()
+    last().unwrap_or_default()
+}
+
+/// The last reading kept (`None` before the first).
+fn last() -> Option<Params> {
+    // (the slot in use is rewritten only after the other has taken its place, so a few looks find a whole one)
+    (0..100).find_map(|_| SEEN[SEEN_AT.load(Ordering::Acquire)].try_read())
 }
 
 fn keep(p: Params) {
-    if SEEN
-        .try_read()
-        .is_some_and(|s| s.generation == p.generation)
-        || SEEING.swap(true, Ordering::Acquire)
+    if last().is_some_and(|s| s.generation == p.generation) || SEEING.swap(true, Ordering::Acquire)
     {
         return;
     }
-    SEEN.write(p);
+    let other = 1 - SEEN_AT.load(Ordering::Relaxed);
+    SEEN[other].write(p);
+    SEEN_AT.store(other, Ordering::Release);
     SEEING.store(false, Ordering::Release);
 }
 
@@ -96,11 +104,14 @@ pub(crate) fn real_deadline(sec: i64, nsec: i64) -> u64 {
 pub(crate) struct Watch {
     deadline: u64,
     real: bool,
+    /// This watch counted itself in the thread's `realwait`.
+    marked: bool,
 }
 
 pub(crate) fn watch(deadline: u64) -> Watch {
     let real = deadline != u64::MAX && deadline & REAL != 0;
-    if real && step_event() != 0 {
+    let marked = real && step_event() != 0;
+    if marked {
         // (the signal thread hears the step; a program with none starts it here. A refusal leaves the sleep to end at the old time)
         if !crate::sigthread::running() {
             let _ = crate::sigthread::need(false);
@@ -108,7 +119,11 @@ pub(crate) fn watch(deadline: u64) -> Watch {
         // (said before the page is read: a step after the read finds the mark)
         crate::sig::me().realwait.fetch_add(1, Ordering::SeqCst);
     }
-    Watch { deadline, real }
+    Watch {
+        deadline,
+        real,
+        marked,
+    }
 }
 
 impl Watch {
@@ -129,7 +144,7 @@ impl Watch {
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        if self.real {
+        if self.marked {
             crate::sig::me().realwait.fetch_sub(1, Ordering::SeqCst);
         }
     }

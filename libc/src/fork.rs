@@ -278,6 +278,8 @@ unsafe extern "C" fn os_fork_parent(ctx: *mut Ctx) -> c_int {
     // (the timers' notifier holds no lock over the copy; a thread it made before this is a second thread after all)
     let quiet = crate::ptimer::quiet_notifier();
     let r = if crate::thread::single_threaded() {
+        // (one the notifier made and that has ended since the wait above)
+        crate::thread::wait_exited();
         fork_inner(ctx)
     } else {
         errno::set(38);

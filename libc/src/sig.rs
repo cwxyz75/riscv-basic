@@ -974,13 +974,14 @@ pub(crate) fn take_pending(mask: u64) -> Option<(c_int, Sender, Option<crate::pt
     let sig = m.trailing_zeros() as c_int + 1;
     take_one(&mut t, sig);
     let packed = SENDERS[sig as usize - 1].load(Ordering::Relaxed);
+    // (under the same hold as the taking: an expiry that comes after pends the signal again, with its own timer's mark)
+    let timer = crate::ptimer::taken_in(t.timers(), sig);
     drop(t);
     let mut from = Sender {
         pid: packed as u32,
         code: (packed >> 32) as u8 as i8,
         status: (packed >> 40) as u8,
     };
-    let timer = crate::ptimer::taken(sig);
     if timer.is_some() {
         from = Sender {
             code: SI_TIMER,
@@ -1109,7 +1110,11 @@ fn deliver_from(mut look: bool) -> Delivered {
             let (mut own, mut blocked) = (mine, mask | excluded);
             let ready = t.take_ready(&mut own, &mut blocked, SA_NODEFER, SA_RESETHAND);
             me.pending.fetch_and(!(mine & !own), Ordering::SeqCst);
-            ready.map(|r| (r, blocked))
+            // (a timer's signal is being taken: what gathered meanwhile is its overrun, and it may raise the signal again. Under the same hold)
+            ready.map(|r| {
+                let timer = crate::ptimer::taken_in(t.timers(), r.sig);
+                (r, blocked, timer)
+            })
         };
         let Some((
             cfmt::sigtab::Ready {
@@ -1119,12 +1124,11 @@ fn deliver_from(mut look: bool) -> Delivered {
                 old_blocked: _,
             },
             blocked,
+            timer,
         )) = taken
         else {
             return out;
         };
-        // (a timer's signal is being taken: what gathered meanwhile is its overrun, and it may raise the signal again)
-        let timer = crate::ptimer::taken(sig);
         if flags & SA_RESETHAND != 0 {
             child_sets(sig); // (a `vfork` child that took it has reset the disposition)
             crate::pids::publish(); // (it is not caught any more, from before the handler runs)
@@ -2244,11 +2248,11 @@ fn wait_for(set: u64, deadline: u64) -> Result<(c_int, Option<usize>), bool> {
             (ready != 0).then(|| {
                 let n = ready.trailing_zeros() as c_int + 1;
                 take_one(&mut t, n);
-                n
+                (n, crate::ptimer::taken_in(t.timers(), n).map(|t| t.value))
             })
         };
-        if let Some(n) = got {
-            return Ok((n, crate::ptimer::taken(n).map(|t| t.value)));
+        if let Some(got) = got {
+            return Ok(got);
         }
         let now = rt::sys::clock_get();
         if now >= deadline {
