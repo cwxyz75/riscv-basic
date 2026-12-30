@@ -268,6 +268,20 @@ def sec_basics(s):
                            b"lrwxrwxrwx 6 lib -> ../lib", b"lrwxrwxrwx 8 share -> ../share"],
          "ls -l shows links and their targets")
     step(b"ls /tmp\n", [b"$ ls /tmp"], "the program's private /tmp is gone with it")
+    # D39: it lasts as long as anything the program started. `ctest chaintmp` ends at once and leaves a `fork` child, a spawned program and one that
+    # `exec`s; they use the directory 2, 3 and 4 seconds later. The shell looks for it at once, and again when they have all ended
+    # (`/tmp` of the shell's own holds the programs' directories; `ls` would be a program with its own)
+    expect_re(s, b"ctest chaintmp; print /tmp/j*/first; busybox sleep 7\n",
+              [b"$ ctest chaintmp; print /tmp/j*/first; busybox sleep 7", b"chaintmp: left three running", re.compile(rb".*/tmp/j[0-9]+/first.*"),
+               b"chaintmp forked: /tmp is there", b"chaintmp spawned: /tmp is there", b"chaintmp execd: /tmp is there"],
+              "a program's /tmp lasts while anything it started does")
+    expect_re(s, b"print /tmp/j*/first\n", [b"$ print /tmp/j*/first", re.compile(rb".*no match for /tmp/j\*/first.*")], "and goes with the last")
+    # (D39) and so does what the shell serves it: what hush leaves running forks no more from a live program, and still starts programs, which have its
+    # /tmp too (`> /tmp/late` is the shell's own file: what the programs left behind write is in it)
+    cmd = "busybox hush -c 'busybox echo early; busybox echo late > /tmp/a; busybox sleep 1 && busybox cat /tmp/a &' > /tmp/late"
+    step(cmd.encode() + b"\n", [b"$ " + cmd.encode()], "a program leaves a shell running that starts programs")
+    step(b"busybox sleep 4; print (to-json (read-file /tmp/late))\n",
+         [b"$ busybox sleep 4; print (to-json (read-file /tmp/late))", b'"early\\nlate\\n"'], "it starts them after its parent ended")
     step(b"cat /mnt/store/kept\n", [b"$ cat /mnt/store/kept", b"kept across sessions"], "cat reads inside the volume")
     step(b"echo hi | cat /mnt/store/kept\n", [b"$ echo hi | cat /mnt/store/kept", b"kept across sessions"],
          "a pipeline with a volume path")
