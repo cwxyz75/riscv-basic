@@ -117,8 +117,6 @@ static pid_t start_forked(const struct pts_case *c) {
         return -1;
     }
     if (pid == 0) {
-        static char buf[1 << 14];
-        setvbuf(stdout, buf, _IOFBF, sizeof buf);
         /* (a group of its own: a case that signals its group reaches itself and its children, not the runner or the cases beside it) */
         setpgid(0, 0);
         exit(call_case(c, 0, NULL));
@@ -265,7 +263,6 @@ static int kind_of(const char *name) {
  * their own children, and mostly sleep. */
 static void wait_one(const struct pts_case **cases, pid_t *pids, int *n, int *passed);
 static void run_signals(int part, int parts, int *passed, int *ran) {
-    setvbuf(stdout, NULL, _IOLBF, 0); /* (a line of the runner's is one write) */
     const struct pts_case *cases[TOGETHER];
     pid_t pids[TOGETHER];
     int n = 0, at = 0;
@@ -298,7 +295,6 @@ static void wait_one(const struct pts_case **cases, pid_t *pids, int *n, int *pa
 }
 
 static void run_timers(const char *part, int *passed, int *ran) {
-    setvbuf(stdout, NULL, _IONBF, 0);
     int kind = strcmp(part, "wide") == 0 ? 0 : strcmp(part, "gettime") == 0 ? 1 : 2;
     int half = strcmp(part, "set-b") == 0, sets = 0;
     const struct pts_case *cases[TOGETHER];
@@ -357,6 +353,14 @@ int pts_test(int argc, char **argv) {
     /* (the signal group runs in forked children too: the suite has no shell to ask) */
     int signals = argc > 2 && strcmp(argv[2], "signals") == 0;
     int timers = argc > 2 && strcmp(argv[2], "timers") == 0;
+    if (forks || signals || timers) {
+        /* (the cases of these groups run in children forked from this program and inherit its stream. Its buffering is set here, before anything
+         * is written: `setvbuf` on a stream already written to is undefined, and after it glibc writes the next line at once, so a line a case
+         * printed before its own `fork` came out once where the buffer's copy comes out twice. The runner flushes before every fork and after
+         * every verdict.) */
+        static char buf[1 << 14];
+        setvbuf(stdout, buf, _IOFBF, sizeof buf);
+    }
     int want = forks ? G_FORK : argc > 2 && strcmp(argv[2], "pshared") == 0 ? G_PSHARED : argc > 2 && strcmp(argv[2], "programs") == 0 ? G_PROGRAMS : G_MAIN;
     int passed = 0, ran = 0;
     if (timers) run_timers(argc > 3 ? argv[3] : "wide", &passed, &ran);
