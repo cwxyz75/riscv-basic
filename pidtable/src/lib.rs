@@ -27,9 +27,19 @@ pub const PID_LIMIT: Pid = 1 << 22;
 pub const MAX_DEPTH: usize = 32;
 /// The first process: `init`, in the root scope.
 pub const INIT: Pid = 1;
+const SIGINT: u32 = 2;
 const SIGCHLD: u32 = 17;
 const SIGKILL: u32 = 9;
+const SIGCONT: u32 = 18;
 const SIGSTOP: u32 = 19;
+const SIGTSTP: u32 = 20;
+const SIGTTIN: u32 = 21;
+const SIGTTOU: u32 = 22;
+const SIGURG: u32 = 23;
+const SIGWINCH: u32 = 28;
+/// The longest chain of processes standing for their children that a signal follows.
+/// The exit code of a process a signal's default action ends is `SIGNALED_BASE - signal` (OD122); SIGKILL's is -1.
+pub const SIGNALED_BASE: i32 = -2000;
 
 /// A scope's number: never used again.
 pub type ScopeId = u64;
@@ -45,7 +55,9 @@ pub mod flags {
     pub const NEW_SESSION: u16 = 4;
     /// Nobody will reap it: it goes when it ends.
     pub const AUTOREAP: u16 = 8;
-    pub const ALL: u16 = 15;
+    /// The parent is told when the process starts or stops handling SIGINT (a shell, which keeps such a program off the console's kill list).
+    pub const WATCH_INT: u16 = 16;
+    pub const ALL: u16 = 31;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +70,10 @@ pub enum Error {
     /// No PID is free.
     Full,
     BadArgument,
+    /// POSIX's EPERM.
+    Permission,
+    /// `setpgid` of a child that runs its own image (EACCES).
+    Access,
 }
 
 impl From<NoMemory> for Error {
@@ -73,7 +89,73 @@ pub enum State {
     Exited(i32),
 }
 
-/// What a signal sent to a process comes to (SGN7 applies them).
+/// What the caller of [`Table::raise`] is to do to the process with its handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+    Nothing,
+    /// End it with this exit code.
+    Kill(i32),
+    Suspend,
+    Resume,
+}
+
+/// What is owed to a process's connection (`Table::next_message`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Message {
+    /// A caught or blocked signal. It stays pending until [`Table::ack`].
+    Signal(u32),
+    /// Its parent is this now.
+    Ppid(Pid),
+    /// Its process group is this now (another set it).
+    Pgrp(Pid),
+    /// A child ended with `code`. `released`: its entry is gone as this is sent (the parent ignores SIGCHLD), and there is nothing to reap.
+    Exited {
+        child: Pid,
+        code: i32,
+        released: bool,
+    },
+    /// A child stopped by signal `sig`, or went on.
+    Stopped {
+        child: Pid,
+        sig: u32,
+    },
+    Continued {
+        child: Pid,
+    },
+    /// A child of a `WATCH_INT` reservation now handles (or ignores) SIGINT, or no longer does.
+    Int {
+        child: Pid,
+        handled: bool,
+    },
+    /// A child is in this process group now.
+    Moved {
+        child: Pid,
+        pgrp: Pid,
+    },
+}
+
+/// What a walk goes over (`Table::walk`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Group(Pid),
+    /// Everyone in the scope and the scopes nested in it.
+    Scope(ScopeId),
+}
+
+mod news {
+    pub const EXIT: u8 = 1;
+    pub const STOP: u8 = 2;
+    pub const CONT: u8 = 4;
+    pub const INT: u8 = 8;
+    pub const MOVED: u8 = 16;
+}
+
+mod tell {
+    pub const PPID: u8 = 1;
+    pub const PGRP: u8 = 2;
+}
+
+/// What a signal sent to a process comes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Disposition {
     /// Signal 0: it exists and is in view.
@@ -104,12 +186,35 @@ struct Entry<T> {
     ignored: u64,
     blocked: u64,
     pending: u64,
+    /// Of the pending ones, those written to the connection and not acknowledged, and those sent again since.
+    sent: u64,
+    again: u64,
+    /// It runs an image of its own (it was not made by a `fork`): its parent cannot move it to another group.
+    image: bool,
+    stopped: bool,
+    stop_sig: u8,
+    code: i32,
+    /// What it has to tell its parent (`news`), and its place on the parent's list of such children.
+    news: u8,
+    news_link: Link<Pid>,
+    news_head: Pid,
+    news_tail: Pid,
+    /// What it has to be told (`tell`).
+    tell: u8,
+    watch_int: bool,
+    /// The child that signals to this process go to (it waits for that program as its `exec`, until SGN9 makes that the process itself).
+    stands_for: Pid,
+    /// It wants no events of its children (they go as they end): `init`, `sessiond` and the shell, which watch by handles or not at all.
+    no_events: bool,
+    /// Its place on the queue of connections with something to be written, whether it is on it, and whether its connection is full.
+    ready: Link<Pid>,
+    queued_ready: bool,
+    full: bool,
     autoreap: bool,
     /// Reaped (or to be) while its children were still being moved: it goes when they are.
     doomed: bool,
     child_head: Pid,
     sibling: Link<Pid>,
-    group: Link<Pid>,
     member: Link<Pid>,
     /// The next entry whose children wait to be moved (`Table::orphaning`), and whether this one is on that queue.
     orphaning: Pid,
@@ -121,7 +226,10 @@ struct Entry<T> {
 
 struct Group {
     sid: Pid,
-    head: Pid,
+    /// The scope it was made in (its leader's): a process that does not see that scope does not see the group.
+    scope: ScopeId,
+    /// In order of PID, so that a walk that is sliced goes on from a number whatever has left or joined meanwhile.
+    members: FSet<Pid>,
     /// The session's other groups.
     link: Link<Pid>,
 }
@@ -147,6 +255,11 @@ struct Scope {
     total: u32,
     running: u32,
     last: Pid,
+}
+
+/// `SIGKILL`, `SIGSTOP` and `SIGCONT`: what they do to a process no program can prevent.
+pub fn unblockable(sig: u32) -> bool {
+    matches!(sig, SIGKILL | SIGSTOP | SIGCONT)
 }
 
 /// The snapshot of an entry.
@@ -177,6 +290,8 @@ pub struct Table<T> {
     /// The next [`Entry::serial`].
     next_serial: u64,
     work: Cell<u64>,
+    ready_head: Pid,
+    ready_tail: Pid,
 }
 
 fn bit(sig: u32) -> u64 {
@@ -214,6 +329,8 @@ impl<T> Table<T> {
             orphaning_tail: 0,
             next_serial: 1,
             work: Cell::new(0),
+            ready_head: 0,
+            ready_tail: 0,
         };
         t.entries.reserve(1)?;
         t.groups.reserve(1)?;
@@ -245,11 +362,14 @@ impl<T> Table<T> {
                 starter_serial: 0,
             },
         );
+        let mut members = FSet::new();
+        members.try_insert(INIT)?;
         let _ = t.groups.insert_reserved(
             INIT,
             Group {
                 sid: INIT,
-                head: INIT,
+                scope: ROOT_SCOPE,
+                members,
                 link: Link::default(),
             },
         );
@@ -266,11 +386,27 @@ impl<T> Table<T> {
                 ignored: 0,
                 blocked: 0,
                 pending: 0,
+                sent: 0,
+                again: 0,
+                image: true,
+                stopped: false,
+                stop_sig: 0,
+                code: 0,
+                news: 0,
+                news_link: Link::default(),
+                news_head: 0,
+                news_tail: 0,
+                tell: 0,
+                watch_int: false,
+                stands_for: 0,
+                no_events: true,
+                ready: Link::default(),
+                queued_ready: false,
+                full: false,
                 autoreap: false,
                 doomed: false,
                 child_head: 0,
                 sibling: Link::default(),
-                group: Link::default(),
                 member: Link::default(),
                 orphaning: 0,
                 queued: false,
@@ -408,9 +544,17 @@ impl<T> Table<T> {
         let pid = self.free_pid()?;
         // every allocation, before anything is changed
         self.entries.reserve(1)?;
+        let mut new_members = FSet::new();
         if fl & flags::NEW_SESSION != 0 {
             self.sessions.reserve(1)?;
             self.groups.reserve(1)?;
+            new_members.reserve(1)?;
+        } else {
+            self.groups
+                .get_mut(&pgid)
+                .ok_or(Error::NoProcess)?
+                .members
+                .reserve(1)?;
         }
         for &a in &ancestors[..=depth] {
             self.scopes
@@ -476,7 +620,8 @@ impl<T> Table<T> {
                 pid,
                 Group {
                     sid: pid,
-                    head: 0,
+                    scope,
+                    members: new_members,
                     link: Link::default(),
                 },
             );
@@ -494,11 +639,27 @@ impl<T> Table<T> {
                 ignored,
                 blocked,
                 pending: 0,
+                sent: 0,
+                again: 0,
+                image: !fork,
+                stopped: false,
+                stop_sig: 0,
+                code: 0,
+                news: 0,
+                news_link: Link::default(),
+                news_head: 0,
+                news_tail: 0,
+                tell: 0,
+                watch_int: fl & flags::WATCH_INT != 0,
+                stands_for: 0,
+                no_events: false,
+                ready: Link::default(),
+                queued_ready: false,
+                full: false,
                 autoreap: fl & flags::AUTOREAP != 0,
                 doomed: false,
                 child_head: 0,
                 sibling: Link::default(),
-                group: Link::default(),
                 member: Link::default(),
                 orphaning: 0,
                 queued: false,
@@ -507,10 +668,8 @@ impl<T> Table<T> {
             },
         );
         self.link_child(parent, pid);
-        let mut head = self.groups.get(&pgid).map_or(0, |g| g.head);
-        push_front!(self.entries, head, pid, group);
         if let Some(g) = self.groups.get_mut(&pgid) {
-            g.head = head;
+            let _ = g.members.insert_reserved(pid);
         }
         let mut head = self.scopes.get(&scope).map_or(0, |s| s.member_head);
         push_front!(self.entries, head, pid, member);
@@ -544,7 +703,7 @@ impl<T> Table<T> {
         }
     }
 
-    /// The new process is made: the reservation is a running process.
+    /// The new process is made: the reservation is a running process. What was sent to it meanwhile is applied by [`Table::held`].
     pub fn bind(&mut self, pid: Pid) -> Result<(), Error> {
         let e = self.entry_mut(pid).ok_or(Error::NoProcess)?;
         if e.state != State::Reserved {
@@ -554,6 +713,7 @@ impl<T> Table<T> {
         e.bound = true;
         let scope = e.scope;
         self.count(scope, 1, 1, pid);
+        self.mark_ready(pid);
         Ok(())
     }
 
@@ -598,8 +758,15 @@ impl<T> Table<T> {
         };
         let was_running = e.state == State::Running;
         e.state = State::Exited(code.unwrap_or(0));
+        e.code = code.unwrap_or(0);
+        e.stopped = false;
+        e.pending = 0;
+        e.sent = 0;
+        e.again = 0;
+        e.tell = 0;
         let (scope, ppid, autoreap, has_children) =
             (e.scope, e.ppid, e.autoreap, e.child_head != 0);
+        self.unready(pid);
         if was_running {
             self.count(scope, 0, -1, 0);
         }
@@ -617,12 +784,16 @@ impl<T> Table<T> {
             }
             self.orphaning_tail = pid;
         }
-        let ignored = self
-            .entry(ppid)
-            .is_some_and(|p| p.ignored & bit(SIGCHLD) != 0);
-        // (an unused reservation is nobody's zombie)
-        if code.is_none() || autoreap || ignored {
+        // (nothing to wait for: an unused reservation is nobody's zombie, and a parent that ignores SIGCHLD and hears nothing has no waiter)
+        let dropped = self.entry(ppid).is_none_or(|p| {
+            p.ignored & bit(SIGCHLD) != 0 && (p.no_events || p.state != State::Running)
+        });
+        if code.is_none() || autoreap || dropped {
             self.release(pid, released);
+        } else {
+            // (a parent that ignores SIGCHLD and does hear is told all the same, and the entry goes as it is told: its waiter learns that
+            // the child is over)
+            self.add_news(ppid, pid, news::EXIT);
         }
     }
 
@@ -657,42 +828,13 @@ impl<T> Table<T> {
             e.doomed = true;
             return;
         }
+        self.drop_news(pid);
+        self.unready(pid);
         let Some(e) = self.entries.remove(&pid) else {
             return;
         };
         self.unlink_child(e.ppid, e.sibling);
-        // its group, and with the last member the group, and with the last group the session
-        if e.group.prev != 0 {
-            if let Some(x) = self.entry_mut(e.group.prev) {
-                x.group.next = e.group.next;
-            }
-        } else if let Some(g) = self.groups.get_mut(&e.pgid) {
-            g.head = e.group.next;
-        }
-        if e.group.next != 0 {
-            if let Some(x) = self.entry_mut(e.group.next) {
-                x.group.prev = e.group.prev;
-            }
-        }
-        if self.groups.get(&e.pgid).is_some_and(|g| g.head == 0) {
-            if let Some(g) = self.groups.remove(&e.pgid) {
-                if g.link.prev != 0 {
-                    if let Some(x) = self.groups.get_mut(&g.link.prev) {
-                        x.link.next = g.link.next;
-                    }
-                } else if let Some(s) = self.sessions.get_mut(&g.sid) {
-                    s.group_head = g.link.next;
-                }
-                if g.link.next != 0 {
-                    if let Some(x) = self.groups.get_mut(&g.link.next) {
-                        x.link.prev = g.link.prev;
-                    }
-                }
-                if self.sessions.get(&g.sid).is_some_and(|s| s.group_head == 0) {
-                    self.sessions.remove(&g.sid);
-                }
-            }
-        }
+        self.leave_group(pid, e.pgid);
         // its scope
         if e.member.prev != 0 {
             if let Some(x) = self.entry_mut(e.member.prev) {
@@ -711,6 +853,35 @@ impl<T> Table<T> {
         }
         self.drop_member(e.scope, pid);
         released(pid, e.data);
+    }
+
+    /// Take `pid` out of group `pgid`, and with the last member the group goes, and with the last group the session.
+    fn leave_group(&mut self, pid: Pid, pgid: Pid) {
+        let empty = self.groups.get_mut(&pgid).is_some_and(|g| {
+            g.members.remove(&pid);
+            g.members.is_empty()
+        });
+        if !empty {
+            return;
+        }
+        let Some(g) = self.groups.remove(&pgid) else {
+            return;
+        };
+        if g.link.prev != 0 {
+            if let Some(x) = self.groups.get_mut(&g.link.prev) {
+                x.link.next = g.link.next;
+            }
+        } else if let Some(s) = self.sessions.get_mut(&g.sid) {
+            s.group_head = g.link.next;
+        }
+        if g.link.next != 0 {
+            if let Some(x) = self.groups.get_mut(&g.link.next) {
+                x.link.prev = g.link.prev;
+            }
+        }
+        if self.sessions.get(&g.sid).is_some_and(|s| s.group_head == 0) {
+            self.sessions.remove(&g.sid);
+        }
     }
 
     /// Take `pid` out of the ordered sets, and free the scopes that are left with nothing.
@@ -779,17 +950,29 @@ impl<T> Table<T> {
             }
             left -= 1;
             let heir = self.heir(sid, dead);
+            self.drop_news(child);
+            let unwanted = self.entry(heir).is_none_or(|h| {
+                h.no_events || h.state != State::Running && h.ignored & bit(SIGCHLD) != 0
+            });
             let Some(c) = self.entry_mut(child) else {
                 break;
             };
             let (link, exited) = (c.sibling, matches!(c.state, State::Exited(_)));
             c.ppid = heir;
-            c.autoreap = true;
+            // (an heir that hears of no children reaps none)
+            c.autoreap |= unwanted;
+            c.watch_int = false;
+            c.tell |= tell::PPID;
             self.unlink_child(dead, link);
             self.link_child(heir, child);
-            // (nobody waits for an orphan until SGN7: one that has ended goes now)
             if exited {
-                self.release(child, released);
+                if unwanted {
+                    self.release(child, released);
+                } else {
+                    self.add_news(heir, child, news::EXIT);
+                }
+            } else {
+                self.mark_ready(child);
             }
         }
         self.orphaning != 0
@@ -817,42 +1000,676 @@ impl<T> Table<T> {
     ) -> Result<(), Error> {
         let never = bit(SIGKILL) | bit(SIGSTOP);
         let e = self.entry_mut(pid).ok_or(Error::NoProcess)?;
+        let was = (e.caught | e.ignored) & bit(SIGINT) != 0;
         e.caught = caught & !never;
         e.ignored = ignored & !never;
         e.blocked = blocked & !never;
+        let is = (e.caught | e.ignored) & bit(SIGINT) != 0;
+        let (watch, ppid) = (e.watch_int, e.ppid);
+        if watch && was != is {
+            self.add_news(ppid, pid, news::INT);
+        }
+        self.mark_ready(pid);
         Ok(())
     }
 
-    /// `caller` sends `sig` (0: only asks) to `target`.
-    pub fn signal(&mut self, caller: Pid, target: Pid, sig: u32) -> Result<Disposition, Error> {
+    /// The process wants no events of its children from now on.
+    pub fn no_events(&mut self, pid: Pid) {
+        if let Some(e) = self.entry_mut(pid) {
+            e.no_events = true;
+        }
+    }
+
+    /// `caller` sends `sig` (0: only asks) to `target`: what it comes to, and what is to be done to the process with its handle.
+    pub fn signal(
+        &mut self,
+        caller: Pid,
+        target: Pid,
+        sig: u32,
+    ) -> Result<(Disposition, Act), Error> {
         if sig > 64 {
             return Err(Error::BadArgument);
         }
         if !self.sees(caller, target) {
             return Err(Error::NoProcess);
         }
-        let e = self.entry_mut(target).ok_or(Error::NoProcess)?;
+        let target = self.destination(target);
+        let e = self.entry(target).ok_or(Error::NoProcess)?;
         if sig == 0 {
-            return Ok(Disposition::Exists);
+            return Ok((Disposition::Exists, Act::Nothing));
         }
         let b = bit(sig);
-        // (not bound yet: nothing is there to act on, so whatever is not ignored is kept for it, SIGKILL too)
-        if e.state == State::Reserved && e.ignored & b == 0 {
-            e.pending |= b;
-            return Ok(Disposition::Kept);
+        let told = if e.ignored & b != 0 && e.blocked & b == 0 {
+            Disposition::Ignored
+        } else if e.state == State::Reserved
+            || (e.caught | e.blocked) & b != 0 && sig != SIGKILL && sig != SIGSTOP
+        {
+            Disposition::Kept
+        } else {
+            Disposition::Default
+        };
+        Ok((told, self.raise(target, sig)))
+    }
+
+    /// The child that signals to `pid` are for, if it stands for one that has not ended.
+    pub fn stands_for(&self, pid: Pid) -> Option<Pid> {
+        let to = self.entry(pid)?.stands_for;
+        let c = self.entry(to)?;
+        (c.ppid == pid && !matches!(c.state, State::Exited(_))).then_some(to)
+    }
+
+    /// `caller` waits for its child `child` in its own place: signals to it are the child's from now on.
+    /// The answer is what was pending and not yet given to the caller, which stays pending over an `exec`: the sender of this raises it on
+    /// [`Table::destination`] of `child`. What was written to the caller it passes on itself.
+    pub fn forward(&mut self, caller: Pid, child: Pid) -> Result<u64, Error> {
+        if self.entry(child).is_none_or(|c| c.ppid != caller) {
+            return Err(Error::NoProcess);
         }
-        Ok(
-            if sig == SIGKILL || sig == SIGSTOP || matches!(e.state, State::Exited(_)) {
-                Disposition::Default
-            } else if (e.caught | e.blocked) & b != 0 {
-                e.pending |= b;
-                Disposition::Kept
-            } else if e.ignored & b != 0 {
-                Disposition::Ignored
+        let mut moved = 0;
+        if let Some(e) = self.entry_mut(caller) {
+            e.stands_for = child;
+            moved = ((e.pending & !e.sent) | e.again) & !bit(SIGCHLD);
+            e.pending &= !(moved & !e.sent);
+            e.again &= !moved;
+        }
+        Ok(moved)
+    }
+
+    /// Where a signal for `target` goes: along the children stood for. (Each step is a live process its own `exec` made, so the chain is as
+    /// long as the program's memory paid for; a step is from a parent to its child, so there is no cycle.)
+    pub fn destination(&self, target: Pid) -> Pid {
+        let mut at = target;
+        for _ in 0..self.entries.len() {
+            let Some(next) = self.stands_for(at) else {
+                break;
+            };
+            self.touch();
+            at = next;
+        }
+        at
+    }
+
+    /// Which entry of all that ever had its number `pid` is (0: none).
+    pub fn serial(&self, pid: Pid) -> u64 {
+        self.entry(pid).map_or(0, |e| e.serial)
+    }
+
+    /// Signal `sig` (1 to 64) for `target`, whoever sent it: POSIX's actions for the sets the process told. A caught or blocked signal is
+    /// pending until the connection's holder acknowledges it ([`Table::next_message`], [`Table::ack`]).
+    pub fn raise(&mut self, target: Pid, sig: u32) -> Act {
+        // (what cannot be caught or blocked is never passed on in place of the process named: it cannot be made immune by `forward`)
+        let stands_in = self.stands_for(target).is_some();
+        if sig == 0 || sig > 64 || target == INIT || stands_in && !unblockable(sig) {
+            return Act::Nothing;
+        }
+        let Some(e) = self.entry_mut(target) else {
+            return Act::Nothing;
+        };
+        let b = bit(sig);
+        match e.state {
+            State::Exited(_) => return Act::Nothing,
+            // (not bound yet: nothing is there to act on, so whatever is not ignored is kept for it, SIGKILL too)
+            State::Reserved => {
+                if e.ignored & b == 0 || e.blocked & b != 0 {
+                    e.pending |= b;
+                }
+                return Act::Nothing;
+            }
+            State::Running => {}
+        }
+        let stops = bit(SIGSTOP) | bit(SIGTSTP) | bit(SIGTTIN) | bit(SIGTTOU);
+        if sig == SIGCONT {
+            e.pending &= !(stops & !e.sent);
+            e.again &= !stops;
+        } else if stops & b != 0 {
+            e.pending &= !(bit(SIGCONT) & !e.sent);
+            e.again &= !bit(SIGCONT);
+        }
+        // (the process named for one that stands in for it only does what none can prevent: the signal itself is the child's)
+        let handled =
+            !stands_in && (e.caught | e.blocked) & b != 0 && sig != SIGKILL && sig != SIGSTOP;
+        if handled {
+            if e.sent & b != 0 {
+                e.again |= b;
+            }
+            e.pending |= b;
+        }
+        let (ignored, stopped) = (e.ignored & b != 0, e.stopped);
+        if sig == SIGCONT {
+            // (the going on happens whatever the process does with the signal)
+            let act = self.set_stopped(target, false, 0);
+            self.mark_ready(target);
+            return if act { Act::Resume } else { Act::Nothing };
+        }
+        if handled {
+            self.mark_ready(target);
+            return Act::Nothing;
+        }
+        if sig == SIGKILL {
+            return Act::Kill(-1);
+        }
+        if sig != SIGSTOP && (ignored || matches!(sig, SIGCHLD | SIGURG | SIGWINCH)) {
+            return Act::Nothing;
+        }
+        if matches!(sig, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU) {
+            return if self.set_stopped(target, true, sig) {
+                Act::Suspend
             } else {
-                Disposition::Default
-            },
+                Act::Nothing
+            };
+        }
+        if stopped {
+            // (POSIX: a stopped process acts on nothing but SIGKILL until it goes on)
+            if let Some(e) = self.entry_mut(target) {
+                e.pending |= b;
+            }
+            return Act::Nothing;
+        }
+        Act::Kill(SIGNALED_BASE - sig as i32)
+    }
+
+    /// What was kept for a process that could not act (not bound, or stopped) and is not for its connection: the lowest such signal is
+    /// taken and applied. Call until it answers `None`.
+    pub fn held(&mut self, pid: Pid) -> Option<Act> {
+        let e = self.entry_mut(pid)?;
+        if e.state != State::Running {
+            return None;
+        }
+        let mut open = e.pending & !e.sent & !(e.caught | e.blocked);
+        // (SIGKILL and SIGSTOP kept for a reservation are in no set; a stopped process takes only SIGKILL)
+        if e.stopped {
+            open &= bit(SIGKILL);
+        }
+        if open == 0 {
+            return None;
+        }
+        let sig = if open & bit(SIGKILL) != 0 {
+            SIGKILL
+        } else {
+            open.trailing_zeros() + 1
+        };
+        e.pending &= !bit(sig);
+        Some(self.raise(pid, sig))
+    }
+
+    /// The connection's holder has taken the signals of `mask`.
+    pub fn ack(&mut self, pid: Pid, mask: u64) {
+        let Some(e) = self.entry_mut(pid) else {
+            return;
+        };
+        let taken = mask & e.sent;
+        e.sent &= !taken;
+        e.pending &= !(taken & !e.again);
+        e.again &= !taken;
+        self.mark_ready(pid);
+    }
+
+    /// The process is stopped or not (`sig`: what stopped it). Whether that is news.
+    fn set_stopped(&mut self, pid: Pid, stopped: bool, sig: u32) -> bool {
+        let Some(e) = self.entry_mut(pid) else {
+            return false;
+        };
+        if e.state != State::Running || e.stopped == stopped {
+            return false;
+        }
+        e.stopped = stopped;
+        e.stop_sig = sig as u8;
+        let ppid = e.ppid;
+        self.add_news(ppid, pid, if stopped { news::STOP } else { news::CONT });
+        true
+    }
+
+    /// The kernel says the process has stopped or gone on (someone with its handle did it).
+    pub fn stopped(&mut self, pid: Pid, stopped: bool) {
+        self.set_stopped(pid, stopped, if stopped { SIGSTOP } else { 0 });
+    }
+
+    pub fn is_stopped(&self, pid: Pid) -> bool {
+        self.entry(pid).is_some_and(|e| e.stopped)
+    }
+
+    // ---- groups and sessions (POSIX's `setpgid`, `setsid`, `getpgid`, `getsid`) ----
+
+    /// `caller` puts `pid` (0: itself) into group `pgid` (0: `pid`'s own number).
+    pub fn setpgid(&mut self, caller: Pid, pid: Pid, pgid: Pid) -> Result<(), Error> {
+        let pid = if pid == 0 { caller } else { pid };
+        let pgid = if pgid == 0 { pid } else { pgid };
+        if pgid >= PID_LIMIT {
+            return Err(Error::BadArgument);
+        }
+        let my_sid = self.entry(caller).ok_or(Error::NoProcess)?.sid;
+        let e = self.entry(pid).ok_or(Error::NoProcess)?;
+        if pid != caller && (e.ppid != caller || matches!(e.state, State::Exited(_))) {
+            return Err(Error::NoProcess);
+        }
+        let (state, image, sid, old) = (e.state, e.image, e.sid, e.pgid);
+        if pid != caller && image && state == State::Running {
+            return Err(Error::Access);
+        }
+        // (a session leader, and a child in another session, stay where they are)
+        if sid != my_sid || sid == pid {
+            return Err(Error::Permission);
+        }
+        // (a group made in a scope the caller does not see is not there for it)
+        let exists = self
+            .groups
+            .get(&pgid)
+            .filter(|g| pgid == pid || self.group_sees(caller, g))
+            .map(|g| g.sid);
+        if old == pgid {
+            return if pgid == pid || exists.is_some() {
+                Ok(())
+            } else {
+                Err(Error::Permission)
+            };
+        }
+        match exists {
+            Some(s) if s == sid => {
+                self.groups
+                    .get_mut(&pgid)
+                    .ok_or(Error::NoProcess)?
+                    .members
+                    .try_insert(pid)?;
+            }
+            None if pgid == pid => self.new_group(pid, sid)?,
+            _ => return Err(Error::Permission),
+        }
+        // (the new group is made first: leaving the old one may end the session's last other group, not the session)
+        self.leave_group(pid, old);
+        if let Some(e) = self.entry_mut(pid) {
+            e.pgid = pgid;
+            if pid != caller {
+                e.tell |= tell::PGRP;
+            }
+        }
+        self.moved(pid);
+        self.mark_ready(pid);
+        Ok(())
+    }
+
+    fn group_sees(&self, caller: Pid, group: &Group) -> bool {
+        self.entry(caller)
+            .is_some_and(|e| self.scope_in_view(e.scope, group.scope))
+    }
+
+    /// Whether `caller` sees the group `pgid` (one made in its scope or one nested in it).
+    pub fn sees_group(&self, caller: Pid, pgid: Pid) -> bool {
+        self.groups
+            .get(&pgid)
+            .is_some_and(|g| self.group_sees(caller, g))
+    }
+
+    /// `pid`'s group and session as `caller` may know them: 0 for one made in a scope it does not see.
+    pub fn groups_of(&self, caller: Pid, pid: Pid) -> (Pid, Pid) {
+        let Some(e) = self.entry(pid) else {
+            return (0, 0);
+        };
+        let seen = |g: Pid| {
+            self.groups
+                .get(&g)
+                .is_some_and(|g| self.group_sees(caller, g))
+        };
+        // (a session is as visible as its leader's group)
+        (
+            if seen(e.pgid) { e.pgid } else { 0 },
+            if seen(e.sid) { e.sid } else { 0 },
         )
+    }
+
+    /// Tell `pid`'s parent its group has changed (a parent that waits for a group's children).
+    fn moved(&mut self, pid: Pid) {
+        if let Some(ppid) = self.entry(pid).map(|e| e.ppid) {
+            self.add_news(ppid, pid, news::MOVED);
+        }
+    }
+
+    /// The default action of `sig` for a process that has taken the signal itself and found no handler.
+    pub fn raise_default(&mut self, pid: Pid, sig: u32) -> Act {
+        match sig {
+            SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU if self.set_stopped(pid, true, sig) => {
+                Act::Suspend
+            }
+            _ => Act::Nothing,
+        }
+    }
+
+    /// A new group `pid` of session `sid`, with `pid` in it.
+    fn new_group(&mut self, pid: Pid, sid: Pid) -> Result<(), Error> {
+        let scope = self.entry(pid).ok_or(Error::NoProcess)?.scope;
+        self.groups.reserve(1)?;
+        let mut members = FSet::new();
+        members.try_insert(pid)?;
+        let next = self.sessions.get(&sid).map_or(0, |s| s.group_head);
+        let _ = self.groups.insert_reserved(
+            pid,
+            Group {
+                sid,
+                scope,
+                members,
+                link: Link { prev: 0, next },
+            },
+        );
+        if next != 0 {
+            if let Some(g) = self.groups.get_mut(&next) {
+                g.link.prev = pid;
+            }
+        }
+        if let Some(s) = self.sessions.get_mut(&sid) {
+            s.group_head = pid;
+        }
+        Ok(())
+    }
+
+    /// A new session and group led by `pid`. Its orphans go where the old session's went.
+    pub fn setsid(&mut self, pid: Pid) -> Result<Pid, Error> {
+        let e = self.entry(pid).ok_or(Error::NoProcess)?;
+        let (sid, old) = (e.sid, e.pgid);
+        // (a group's leader, or a number a group still has)
+        if old == pid || self.groups.contains_key(&pid) || self.sessions.contains_key(&pid) {
+            return Err(Error::Permission);
+        }
+        let (starter, starter_serial) = self
+            .sessions
+            .get(&sid)
+            .map_or((INIT, 0), |s| (s.starter, s.starter_serial));
+        self.sessions.reserve(1)?;
+        self.groups.reserve(1)?;
+        let mut members = FSet::new();
+        members.try_insert(pid)?;
+        let scope = self.entry(pid).ok_or(Error::NoProcess)?.scope;
+        self.leave_group(pid, old);
+        let _ = self.sessions.insert_reserved(
+            pid,
+            Session {
+                group_head: pid,
+                starter,
+                starter_serial,
+            },
+        );
+        let _ = self.groups.insert_reserved(
+            pid,
+            Group {
+                sid: pid,
+                scope,
+                members,
+                link: Link::default(),
+            },
+        );
+        if let Some(e) = self.entry_mut(pid) {
+            (e.pgid, e.sid) = (pid, pid);
+        }
+        self.moved(pid);
+        Ok(pid)
+    }
+
+    /// Up to `max` members of `target` above `after` (in PID order): `Some(cursor)` if more may follow. A walk that is sliced goes on from the
+    /// cursor, whatever has left or joined meanwhile.
+    pub fn walk(
+        &self,
+        target: Target,
+        after: Pid,
+        max: usize,
+        f: &mut dyn FnMut(Pid),
+    ) -> Option<Pid> {
+        let set = match target {
+            Target::Group(g) => &self.groups.get(&g)?.members,
+            Target::Scope(s) => &self.scope(s)?.subtree,
+        };
+        let mut last = after;
+        let range = set.range((
+            core::ops::Bound::Excluded(after),
+            core::ops::Bound::Unbounded,
+        ));
+        for (n, &p) in range.enumerate() {
+            if n == max {
+                return Some(last);
+            }
+            last = p;
+            self.touch();
+            f(p);
+        }
+        None
+    }
+
+    // ---- what is owed to the connections ----
+
+    fn mark_ready(&mut self, pid: Pid) {
+        let tail = self.ready_tail;
+        let Some(e) = self.entry_mut(pid) else {
+            return;
+        };
+        if e.queued_ready || e.full || e.state != State::Running || pid == INIT {
+            return;
+        }
+        e.queued_ready = true;
+        e.ready = Link {
+            prev: tail,
+            next: 0,
+        };
+        if tail != 0 {
+            if let Some(t) = self.entry_mut(tail) {
+                t.ready.next = pid;
+            }
+        } else {
+            self.ready_head = pid;
+        }
+        self.ready_tail = pid;
+    }
+
+    fn unready(&mut self, pid: Pid) {
+        let Some(e) = self.entry_mut(pid) else {
+            return;
+        };
+        if !e.queued_ready {
+            return;
+        }
+        e.queued_ready = false;
+        let link = e.ready;
+        if link.prev != 0 {
+            if let Some(x) = self.entry_mut(link.prev) {
+                x.ready.next = link.next;
+            }
+        } else {
+            self.ready_head = link.next;
+        }
+        if link.next != 0 {
+            if let Some(x) = self.entry_mut(link.next) {
+                x.ready.prev = link.prev;
+            }
+        } else {
+            self.ready_tail = link.prev;
+        }
+    }
+
+    /// Put `child` on `parent`'s list of children with something to say.
+    fn add_news(&mut self, parent: Pid, child: Pid, what: u8) {
+        let Some(tail) = self.entry(parent).map(|p| p.news_tail) else {
+            return;
+        };
+        let wanted = self
+            .entry(parent)
+            .is_some_and(|p| !p.no_events || what == news::INT);
+        let Some(c) = self.entry_mut(child).filter(|_| wanted) else {
+            return;
+        };
+        let listed = c.news != 0;
+        // (of a stop and a going on only the later is told)
+        if what & (news::STOP | news::CONT) != 0 {
+            c.news &= !(news::STOP | news::CONT);
+        }
+        c.news |= what;
+        if !listed {
+            c.news_link = Link {
+                prev: tail,
+                next: 0,
+            };
+            if tail != 0 {
+                if let Some(t) = self.entry_mut(tail) {
+                    t.news_link.next = child;
+                }
+            }
+            if let Some(p) = self.entry_mut(parent) {
+                if tail == 0 {
+                    p.news_head = child;
+                }
+                p.news_tail = child;
+            }
+        }
+        self.mark_ready(parent);
+    }
+
+    /// Take `child` off its parent's list.
+    fn drop_news(&mut self, child: Pid) {
+        let Some(c) = self.entry_mut(child) else {
+            return;
+        };
+        if c.news == 0 {
+            return;
+        }
+        c.news = 0;
+        let (link, parent) = (c.news_link, c.ppid);
+        if link.prev != 0 {
+            if let Some(x) = self.entry_mut(link.prev) {
+                x.news_link.next = link.next;
+            }
+        } else if let Some(p) = self.entry_mut(parent) {
+            p.news_head = link.next;
+        }
+        if link.next != 0 {
+            if let Some(x) = self.entry_mut(link.next) {
+                x.news_link.prev = link.prev;
+            }
+        } else if let Some(p) = self.entry_mut(parent) {
+            p.news_tail = link.prev;
+        }
+    }
+
+    /// The next thing to write to a connection, and whose. Whoever writes it says [`Table::written`], or [`Table::blocked`] if the
+    /// connection has no room. Nothing is allocated.
+    pub fn next_message(&mut self) -> Option<(Pid, Message)> {
+        loop {
+            let pid = self.ready_head;
+            if pid == 0 {
+                return None;
+            }
+            match self.message_of(pid) {
+                Some(m) => return Some((pid, m)),
+                None => self.unready(pid),
+            }
+        }
+    }
+
+    fn message_of(&self, pid: Pid) -> Option<Message> {
+        let e = self.entry(pid)?;
+        let open = e.pending & !e.sent & (e.caught | e.blocked);
+        if open != 0 {
+            return Some(Message::Signal(open.trailing_zeros() + 1));
+        }
+        if e.tell & tell::PPID != 0 {
+            let seen = self.in_view(e.scope, e.ppid);
+            return Some(Message::Ppid(if seen { e.ppid } else { 0 }));
+        }
+        if e.tell & tell::PGRP != 0 {
+            return Some(Message::Pgrp(self.groups_of(pid, pid).0));
+        }
+        let child = e.news_head;
+        if child == 0 {
+            return None;
+        }
+        let ignores = e.ignored & bit(SIGCHLD) != 0;
+        let c = self.entry(child)?;
+        Some(if c.news & news::MOVED != 0 {
+            // (before its end, which says nothing of the group)
+            Message::Moved {
+                child,
+                pgrp: c.pgid,
+            }
+        } else if c.news & news::INT != 0 {
+            Message::Int {
+                child,
+                handled: (c.caught | c.ignored) & bit(SIGINT) != 0,
+            }
+        } else if c.news & news::EXIT != 0 {
+            Message::Exited {
+                child,
+                code: c.code,
+                released: ignores,
+            }
+        } else if c.news & news::STOP != 0 {
+            Message::Stopped {
+                child,
+                sig: u32::from(c.stop_sig),
+            }
+        } else {
+            Message::Continued { child }
+        })
+    }
+
+    /// `m` of [`Table::next_message`] was written.
+    pub fn written(&mut self, pid: Pid, m: Message, released: &mut dyn FnMut(Pid, T)) {
+        match m {
+            Message::Signal(s) => {
+                if let Some(e) = self.entry_mut(pid) {
+                    e.sent |= bit(s);
+                }
+            }
+            Message::Ppid(_) | Message::Pgrp(_) => {
+                let what = if matches!(m, Message::Ppid(_)) {
+                    tell::PPID
+                } else {
+                    tell::PGRP
+                };
+                if let Some(e) = self.entry_mut(pid) {
+                    e.tell &= !what;
+                }
+            }
+            Message::Exited {
+                child,
+                released: gone,
+                ..
+            } => {
+                self.drop_news(child);
+                if gone {
+                    self.release(child, released);
+                }
+            }
+            Message::Stopped { child, .. }
+            | Message::Continued { child }
+            | Message::Int { child, .. }
+            | Message::Moved { child, .. } => {
+                let what = match m {
+                    Message::Int { .. } => news::INT,
+                    Message::Moved { .. } => news::MOVED,
+                    _ => news::STOP | news::CONT,
+                };
+                let left = self.entry(child).map_or(0, |c| c.news & !what);
+                if left == 0 {
+                    self.drop_news(child);
+                } else if let Some(c) = self.entry_mut(child) {
+                    c.news = left;
+                }
+            }
+        }
+    }
+
+    /// Whether any connection is owed something.
+    pub fn owed(&self) -> bool {
+        self.ready_head != 0
+    }
+
+    /// The connection of `pid` has no room: nothing more is offered for it until [`Table::writable`].
+    pub fn blocked(&mut self, pid: Pid) {
+        self.unready(pid);
+        if let Some(e) = self.entry_mut(pid) {
+            e.full = true;
+        }
+    }
+
+    pub fn writable(&mut self, pid: Pid) {
+        if let Some(e) = self.entry_mut(pid) {
+            e.full = false;
+        }
+        self.mark_ready(pid);
     }
 
     /// The PIDs above `after` that the scope sees (bound ones), at most `max` entries looked at: `Some(cursor)` if more may follow.
@@ -900,10 +1717,8 @@ impl<T> Table<T> {
     }
 
     pub fn group_members(&self, pgid: Pid, f: &mut dyn FnMut(Pid)) {
-        let mut at = self.groups.get(&pgid).map_or(0, |g| g.head);
-        while at != 0 {
-            f(at);
-            at = self.entry(at).map_or(0, |e| e.group.next);
+        if let Some(g) = self.groups.get(&pgid) {
+            g.members.iter().copied().for_each(f);
         }
     }
 

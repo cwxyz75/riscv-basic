@@ -210,7 +210,12 @@ fn a_datagram_round_trips_with_its_sender() {
 fn a_datagram_message_that_no_sender_would_make_is_refused() {
     assert_eq!(decode_dgram(&[]), None);
     assert_eq!(decode_dgram(&[DGRAM_VERSION, 0, 0]), None);
-    assert_eq!(decode_dgram(&[DGRAM_VERSION + 1, 0, 0, 0]), None, "version");
+    assert_eq!(decode_dgram(&[DGRAM_VERSION + 2, 0, 0, 0]), None, "version");
+    // (the version that says a ticket rides with the message has the same layout: SGN7)
+    assert_eq!(
+        decode_dgram(&[DGRAM_WITH_TICKET, 0, 0, 0]),
+        Some((Addr::Unnamed, 4))
+    );
     assert_eq!(decode_dgram(&[DGRAM_VERSION, 9, 0, 0]), None, "kind");
     assert_eq!(
         decode_dgram(&[DGRAM_VERSION, 1, 5, 0, b'a']),

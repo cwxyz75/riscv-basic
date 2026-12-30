@@ -306,11 +306,11 @@ unsafe fn fork_inner(ctx: *mut Ctx) -> c_int {
         return -1;
     }
     let child = created.a1 as u64;
-    // the child is bound to the signal port before it runs, and before the memory it is a copy of is taken
+    // the child is in the table before it runs (what the server then says of it finds it), and before the memory it is a copy of is taken
     let number = reserved.as_ref().map(|r| r.pid).or_else(|| pid_of(child));
     let watched = number
         .ok_or(22)
-        .and_then(|pid| crate::spawn::adopt_child(pid as c_int, child));
+        .map(|pid| crate::spawn::adopt_child(pid as c_int, child));
     let mut made: Vec<(u64, u64)> = Vec::new();
     // (bound before the handles are cloned: the token is used up and is not the child's)
     let bound = match reserved.as_mut() {
@@ -389,6 +389,10 @@ unsafe fn build(
         e
     };
     // the signal thread is quiet from here to the child's start: it changes no memory of the process without the table's lock, and it uses no heap (SGN3)
+    // (the connection's reader and the table of children are let go of too: the signal thread takes all three)
+    let told = crate::pids::fork_lock();
+    let drain = crate::reactor::fork_lock();
+    let children = crate::spawn::fork_lock();
     let quiet = crate::sig::table();
     let pieces = crate::compat::pieces_for_fork();
     // the anonymous private VMOs: the child's own, one for each of the parent's handles (`made`, sorted by the parent's VMO, which the lookups
@@ -465,6 +469,9 @@ unsafe fn build(
         return Err(aborted(mem_errno(r.status)));
     }
     drop(quiet);
+    drop(children);
+    drop(drain);
+    drop(told);
     crate::fd::fork_release();
     Ok(pid)
 }
@@ -490,6 +497,9 @@ unsafe extern "C" fn os_fork_child_main(ctx: *mut Ctx, _a1: usize, lib: usize) -
     // (before anything makes a handle: the signal thread's were copied; and the lock the parent held over the copy)
     crate::sigthread::fork_child_close();
     crate::sig::fork_child_unlock_table();
+    crate::spawn::fork_child_unlock();
+    crate::reactor::fork_child_unlock();
+    crate::pids::fork_child_unlock();
     IN_FORK.store(false, Ordering::SeqCst);
     let (pid, ppid) = (
         CHILD_PID.load(Ordering::SeqCst),
@@ -510,14 +520,16 @@ unsafe extern "C" fn os_fork_child_main(ctx: *mut Ctx, _a1: usize, lib: usize) -
     // (the thread control block is the parent's copy, with the parent's thread's kernel id in it)
     crate::thread::forget_tid();
     crate::compat::fork_child_fix(remap);
+    // (this process's own connection, no children and no bell of the parent's, before anything reads a connection: `sig::fork_child`
+    // may start the signal thread)
+    crate::pids::fork_child(CHILD_CONN.load(Ordering::SeqCst), pid, ppid);
+    crate::reactor::fork_child();
+    crate::spawn::fork_child();
     // (before the pending signals are cleared: a signalfd's event is shared with the parent until this)
     crate::sig::renew_signalfds();
     crate::sig::fork_child();
-    crate::pids::fork_child(CHILD_CONN.load(Ordering::SeqCst), pid, ppid);
     // (the server gave this process what it had been told of its parent; a fork from a handler has another mask)
     crate::pids::publish();
-    crate::reactor::fork_child();
-    crate::spawn::fork_child();
     crate::fd::fork_child();
     // (`/proc` is the parent's connection, tagged as the parent: one of its own, tagged as this process)
     crate::fd::retag_proc(pid);

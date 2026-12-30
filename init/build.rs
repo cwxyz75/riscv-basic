@@ -196,6 +196,7 @@ fn build_c_tests(dir: &str) -> Option<PathBuf> {
             Path::new(dir).join("../libc/tests/c/prefork.c"),
             Path::new(dir).join("../libc/tests/c/pidfd.c"),
             Path::new(dir).join("../libc/tests/c/pids.c"),
+            Path::new(dir).join("../libc/tests/c/groups.c"),
             Path::new(dir).join("../libc/tests/c/memfd.c"),
             Path::new(dir).join("../libc/tests/c/paths.c"),
             Path::new(dir).join("../libc/tests/c/msgs.c"),

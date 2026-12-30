@@ -2240,8 +2240,6 @@ unsupported! {
     fstatvfs(a: c_int, b: *mut c_void) -> c_int = -1;
     utimes(a: *const c_char, b: *const c_void) -> c_int = -1;
     utime(a: *const c_char, b: *const c_void) -> c_int = -1;
-    setsid() -> c_int = -1;
-    getsid(a: c_int) -> c_int = -1;
 }
 
 /// `getrusage`: the process's CPU time (AB6) as `ru_utime` (the kernel does not split user from system time); everything else zero.

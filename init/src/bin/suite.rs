@@ -22759,15 +22759,15 @@ fn a_program_can_signal_what_it_started() -> Outcome {
         (&c, &shell),
     ] {
         ensure_eq!(
-            pid_signal(from.conn, to.pid, 15),
+            pid_signal(from.conn, to.pid, 28),
             Ok(d::DEFAULT),
             "a signal between programs of one scope"
         );
     }
-    rt::pid::sets(c.conn, 1 << 14, 0, 0).map_err(|e| pid_err(e, line!()))?;
-    ensure_eq!(pid_signal(shell.conn, c.pid, 15), Ok(d::KEPT), "caught");
-    rt::pid::sets(c.conn, 0, 1 << 14, 0).map_err(|e| pid_err(e, line!()))?;
-    ensure_eq!(pid_signal(shell.conn, c.pid, 15), Ok(d::IGNORED), "ignored");
+    rt::pid::sets(c.conn, 1 << 27, 0, 0).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(pid_signal(shell.conn, c.pid, 28), Ok(d::KEPT), "caught");
+    rt::pid::sets(c.conn, 0, 1 << 27, 0).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(pid_signal(shell.conn, c.pid, 28), Ok(d::IGNORED), "ignored");
     ensure_eq!(pid_signal(shell.conn, c.pid, 0), Ok(d::EXISTS), "asked");
     ensure_eq!(
         pid_signal(shell.conn, 4000, 0),
@@ -22779,7 +22779,7 @@ fn a_program_can_signal_what_it_started() -> Outcome {
     // (a program's start tells its sets in the one call, in place of what the server had: the library's start)
     rt::pid::hello_with_sets(c.conn, 0, 0, 0).map_err(|e| pid_err(e, line!()))?;
     ensure_eq!(
-        pid_signal(shell.conn, c.pid, 15),
+        pid_signal(shell.conn, c.pid, 28),
         Ok(d::DEFAULT),
         "not ignored"
     );
@@ -22816,6 +22816,281 @@ fn a_confined_program_sees_only_its_own() -> Outcome {
     Ok(())
 }
 
+/// Whether `p` has ended with exit code `code` (waiting a moment for it).
+fn pid_ended_with(p: &Registered, code: i64) -> Result<bool, Detail> {
+    let w = sys::object_wait(p.process, signals::TERMINATED, sys::clock_get() + 5000);
+    Ok(w.status == 0 && sys::process_exit_code(p.process).a1 as i64 == code)
+}
+
+/// SGN7: `kill` of a process group, by its leader's PID negated, reaches every member and no other process.
+fn kill_of_a_group_reaches_every_member() -> Outcome {
+    let pids = PidRig::start()?;
+    let shell = pids.child(pids.conn, 0, None)?;
+    // (made by `fork`: their parent may still move them)
+    let fork = proto::pid::reserve::FORK;
+    let a = pids.child(shell.conn, fork, None)?;
+    let b = pids.child(shell.conn, fork, None)?;
+    let c = pids.child(shell.conn, fork, None)?;
+    let other = pids.child(shell.conn, fork, None)?;
+    for p in [&a, &b, &c] {
+        rt::pid::setpgid(shell.conn, p.pid, a.pid).map_err(|e| pid_err(e, line!()))?;
+    }
+    rt::pid::kill(shell.conn, -(a.pid as i32), 15).map_err(|e| pid_err(e, line!()))?;
+    for p in [&a, &b, &c] {
+        ensure!(
+            pid_ended_with(p, -2015)?,
+            "a member of the group is ended by SIGTERM"
+        );
+    }
+    ensure_eq!(
+        sys::object_signals(other.process).a1 as u32 & signals::TERMINATED,
+        0,
+        "one outside the group runs on"
+    );
+    ensure_eq!(
+        rt::pid::kill(shell.conn, -(other.pid as i32), 15),
+        Err(proto::pid::status::NO_PROCESS),
+        "a PID that leads no group"
+    );
+    Ok(())
+}
+
+/// SGN7: signals sent to a program that is stopped and reads nothing are all there when it looks: the set is what is kept, not the
+/// messages, and a full connection loses none.
+fn a_thousand_signals_to_a_stopped_program_are_not_lost_as_a_set() -> Outcome {
+    let pids = PidRig::start()?;
+    let shell = pids.child(pids.conn, 0, None)?;
+    let p = pids.child(shell.conn, 0, None)?;
+    // (all it can catch but those that stop or continue)
+    let sent: u64 = (1..=31u32)
+        .filter(|s| ![9, 18, 19, 20, 21, 22].contains(s))
+        .fold(0, |m, s| m | 1 << (s - 1));
+    rt::pid::sets(p.conn, sent, 0, 0).map_err(|e| pid_err(e, line!()))?;
+    pid_signal(shell.conn, p.pid, 19).map_err(|e| pid_err(e, line!()))?;
+    let numbers: Vec<u32> = (1..=31).filter(|s| sent & 1 << (s - 1) != 0).collect();
+    for i in 0..1000 {
+        pid_signal(shell.conn, p.pid, numbers[i % numbers.len()])
+            .map_err(|e| pid_err(e, line!()))?;
+    }
+    pid_signal(shell.conn, p.pid, 18).map_err(|e| pid_err(e, line!()))?;
+    let mut got = 0u64;
+    let until = sys::clock_get() + 5000;
+    // (bounded: a server that wrote for ever fails here)
+    for _ in 0..10_000 {
+        match rt::pid::pushed(p.conn) {
+            Some(rt::pid::Push::Signal(s)) => got |= 1 << (s - 1),
+            Some(_) => {}
+            None if got & sent == sent || sys::clock_get() >= until => break,
+            None => {
+                sys::object_wait(p.conn, signals::READABLE, until);
+            }
+        }
+    }
+    ensure_eq!(got & sent, sent, "every signal sent is told of");
+    rt::pid::ack(p.conn, got);
+
+    // A connection that is full (the least capacity, filled by signals acknowledged and never read): what does not fit is written when
+    // there is room, and what is unblocked before it was written is acted on.
+    let q = pids.child(shell.conn, 0, None)?;
+    ensure_eq!(
+        sys::channel_set_capacity(q.conn, 74_344).status,
+        0,
+        "the least capacity"
+    );
+    let (usr1, usr2, term) = (1u64 << 9, 1u64 << 11, 1u64 << 14);
+    rt::pid::sets(q.conn, usr1 | usr2, 0, term).map_err(|e| pid_err(e, line!()))?;
+    let fill = || -> Result<(), Detail> {
+        for _ in 0..2000 {
+            pid_signal(shell.conn, q.pid, 10).map_err(|e| pid_err(e, line!()))?;
+            rt::pid::ack(q.conn, usr1);
+        }
+        Ok(())
+    };
+    fill()?;
+    pid_signal(shell.conn, q.pid, 12).map_err(|e| pid_err(e, line!()))?;
+    let (mut n, mut late) = (0u32, false);
+    let until = sys::clock_get() + 5000;
+    for _ in 0..10_000 {
+        match rt::pid::pushed(q.conn) {
+            Some(rt::pid::Push::Signal(s)) => {
+                n += 1;
+                late |= s == 12;
+            }
+            Some(_) => {}
+            None if late || sys::clock_get() >= until => break,
+            None => {
+                sys::object_wait(q.conn, signals::READABLE, until);
+            }
+        }
+    }
+    ensure!(late, "what a full connection refused was never written");
+    ensure!(n < 2000, "the connection never filled: {n} messages");
+    // (full again: the blocked signal cannot be written, so the unblocking finds it still the server's)
+    rt::pid::ack(q.conn, usr2);
+    fill()?;
+    pid_signal(shell.conn, q.pid, 15).map_err(|e| pid_err(e, line!()))?;
+    rt::pid::sets(q.conn, usr1 | usr2, 0, 0).map_err(|e| pid_err(e, line!()))?;
+    ensure!(
+        pid_ended_with(&q, -2015)?,
+        "a signal kept while blocked is acted on once it is not"
+    );
+
+    // Stops and goings on close together leave the server knowing what the process is: it can still be ended.
+    let r = pids.child(shell.conn, 0, None)?;
+    for _ in 0..50 {
+        pid_signal(shell.conn, r.pid, 19).map_err(|e| pid_err(e, line!()))?;
+        pid_signal(shell.conn, r.pid, 18).map_err(|e| pid_err(e, line!()))?;
+    }
+    nap(20)?;
+    pid_signal(shell.conn, r.pid, 15).map_err(|e| pid_err(e, line!()))?;
+    ensure!(
+        pid_ended_with(&r, -2015)?,
+        "the server took a running process for stopped"
+    );
+    Ok(())
+}
+
+/// What `conn` is next told of a child's end: the child and whether there is nothing to reap.
+fn pid_end_told(conn: u64) -> Result<(u32, bool), Detail> {
+    let until = sys::clock_get() + 5000;
+    for _ in 0..1000 {
+        match rt::pid::pushed(conn) {
+            Some(rt::pid::Push::Exited {
+                child, released, ..
+            }) => return Ok((child, released)),
+            Some(_) => {}
+            None if sys::clock_get() >= until => break,
+            None => {
+                sys::object_wait(conn, signals::READABLE, until);
+            }
+        }
+    }
+    Err(detail("no child's end was told"))
+}
+
+/// SGN7: a program whose parent ends becomes the child of its session's starter, which is told when it ends and reaps it.
+fn an_orphan_is_reaped() -> Outcome {
+    let pids = PidRig::start()?;
+    // (as `sessiond`: it starts a session's leader, and hears of the orphans)
+    let starter = pids.child(pids.conn, 0, None)?;
+    let leader = pids.child(starter.conn, proto::pid::reserve::NEW_SESSION, None)?;
+    let middle = pids.child(leader.conn, 0, None)?;
+    let grandchild = pids.child(middle.conn, 0, None)?;
+    sys::process_kill(middle.process, -1);
+    ensure_eq!(
+        pid_end_told(leader.conn)?,
+        (middle.pid, false),
+        "a parent is told of its child"
+    );
+    rt::pid::reap(leader.conn, middle.pid);
+    let until = sys::clock_get() + 5000;
+    loop {
+        let h = rt::pid::hello(grandchild.conn).map_err(|e| pid_err(e, line!()))?;
+        if h.ppid == starter.pid {
+            break;
+        }
+        ensure!(
+            sys::clock_get() < until,
+            "the orphan was given no new parent"
+        );
+        nap(5)?;
+    }
+    sys::process_kill(grandchild.process, -1);
+    ensure_eq!(
+        pid_end_told(starter.conn)?,
+        (grandchild.pid, false),
+        "the starter is told of the orphan's end"
+    );
+    rt::pid::reap(starter.conn, grandchild.pid);
+    ensure_eq!(
+        pid_signal(starter.conn, grandchild.pid, 0),
+        Err(proto::pid::status::NO_PROCESS),
+        "reaped"
+    );
+    Ok(())
+}
+
+/// SGN7: a program signals, opens and identifies only what is in its scope or in one nested inside it, by whatever name.
+fn a_program_out_of_scope_cannot_be_signalled() -> Outcome {
+    use proto::pid::status::NO_PROCESS;
+    let pids = PidRig::start()?;
+    let new = proto::pid::reserve::NEW_SCOPE;
+    let a = pids.child(pids.conn, new, None)?;
+    let b = pids.child(pids.conn, new, None)?;
+    let fork = proto::pid::reserve::FORK;
+    let inner = pids.child(a.conn, fork, None)?;
+    rt::pid::setpgid(a.conn, inner.pid, inner.pid).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(pid_signal(b.conn, a.pid, 9), Err(NO_PROCESS), "by PID");
+    ensure_eq!(
+        rt::pid::kill(b.conn, -(inner.pid as i32), 9),
+        Err(NO_PROCESS),
+        "by group"
+    );
+    let koid = sys::koids(a.process).a1 as u64;
+    ensure_eq!(
+        rt::pid::signal_koid(b.conn, 9, koid),
+        Err(NO_PROCESS),
+        "by koid"
+    );
+    ensure_eq!(rt::pid::pidfd(b.conn, a.pid), Err(NO_PROCESS), "opened");
+    // (everyone in view is not those outside it)
+    let _ = rt::pid::kill(b.conn, -1, 9);
+    nap(20)?;
+    for p in [&a, &inner] {
+        ensure_eq!(
+            sys::object_signals(p.process).a1 as u32 & signals::TERMINATED,
+            0,
+            "nothing outside the sender's view was ended"
+        );
+    }
+    // (and into a scope nested in one's own it may)
+    pid_signal(a.conn, inner.pid, 9).map_err(|e| pid_err(e, line!()))?;
+    ensure!(
+        pid_ended_with(&inner, -1)?,
+        "a nested scope's program is ended"
+    );
+    // A group made outside the scope is neither joined nor named.
+    rt::pid::setpgid(a.conn, 0, 0).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(
+        rt::pid::setpgid(b.conn, 0, a.pid),
+        Err(proto::pid::status::PERMISSION),
+        "joined"
+    );
+    // A ticket names its maker to who receives it at the end it was made for, and to nobody else.
+    let at = sys::koids(b.conn).a1 as u64;
+    for (end, want) in [(at, Ok(a.pid)), (at + 1, Err(NO_PROCESS))] {
+        let t = rt::pid::ticket(a.conn, at).map_err(|e| pid_err(e, line!()))?;
+        ensure_eq!(rt::pid::who(pids.conn, t, end), want, "who a ticket names");
+    }
+    // A process that handed its signals on is still ended by what none can catch.
+    let parent = pids.child(a.conn, 0, None)?;
+    let decoy = pids.child(parent.conn, 0, None)?;
+    rt::pid::forward(parent.conn, decoy.pid).map_err(|e| pid_err(e, line!()))?;
+    pid_signal(a.conn, parent.pid, 9).map_err(|e| pid_err(e, line!()))?;
+    ensure!(
+        pid_ended_with(&parent, -1)? && pid_ended_with(&decoy, -1)?,
+        "made immune by handing its signals on"
+    );
+    Ok(())
+}
+
+/// SGN7: process groups, sessions, waits and orphans as a C program sees them (`ctest groups`, `libc/tests/c/groups.c`): its
+/// transcript is the host's (`groups.expected`, held to the host's own run by `posix_tests.py`).
+fn process_groups_sessions_and_waits_as_the_host() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/groups.expected");
+    children_run(&[b"ctest", b"groups"], u64::MAX, WANT, 0)
+}
+
+/// SGN7: two threads in `waitpid(-1)` are given one child each (`ctest groups two`).
+fn two_threads_in_waitpid_get_one_child_each() -> Outcome {
+    children_run(
+        &[b"ctest", b"groups", b"two"],
+        u64::MAX,
+        "two threads in waitpid get one child each: 1\nthen ECHILD: 1\n",
+        0,
+    )
+}
+
 /// SGN6: the scope a starter made is nested in its own: it sees and signals into it.
 fn a_starter_sees_and_signals_into_the_scope_it_made() -> Outcome {
     let pids = PidRig::start()?;
@@ -22824,7 +23099,7 @@ fn a_starter_sees_and_signals_into_the_scope_it_made() -> Outcome {
     let own = pids.child(confined.conn, 0, None)?;
     for target in [confined.pid, own.pid] {
         ensure_eq!(
-            pid_signal(starter.conn, target, 15),
+            pid_signal(starter.conn, target, 28),
             Ok(proto::pid::disposition::DEFAULT),
             "into the scope"
         );
@@ -68170,14 +68445,14 @@ fn image_footprint(image: rt::spawn::ImageRef) -> Result<u64, Detail> {
     Ok(pages)
 }
 
-/// The shell's part of the spawn protocol, as much as `ctest children` needs: every request starts `image` (`hello`, standing for the
+/// The shell's part of the spawn protocol, as much as `ctest children` needs: every request starts `image` (for `ctest children`, `spin`, standing for the
 /// program itself: see its `children` mode) with the arguments and the three streams asked for, in job `j`, and answers with its process. Ends when the program has.
 fn serve_spawns(
     ch: u64,
     image: rt::spawn::ImageRef,
     j: u64,
-    // (a `Signal` request is passed on there, as a shell passes one to its program; with none it is NOT_FOUND)
-    signals_to: Option<u64>,
+    // (the process server's starter connection, for a program that was given one: what it starts is bound there, as the launcher binds)
+    pidd: Option<u64>,
 ) -> Result<u32, Detail> {
     let mut buf = vec![0u8; proto::spawn::MAX_BYTES];
     let mut served = 0;
@@ -68220,29 +68495,6 @@ fn serve_spawns(
                 block = b;
                 head.with_strings(&block).map_err(|_| msg_at(line!()))?
             }
-            // (`kill(SIGCONT)` of a child also asks the shell to run its handler: none here has one)
-            Ok(proto::spawn::Message::Signal { txid, sig, .. }) => {
-                let status = match signals_to {
-                    None => proto::file::status::NOT_FOUND,
-                    Some(to) => {
-                        let b = [sig as u8];
-                        ensure_eq!(
-                            sys::channel_write(to, b.as_ptr(), 1, core::ptr::null(), 0).status,
-                            0,
-                            "the signal passed on"
-                        );
-                        0
-                    }
-                };
-                let m = proto::spawn::encode_reply(txid, status, 0).unwrap();
-                // (the program calls: its reply goes to its call by the reply id the read gave, CALL2)
-                ensure_eq!(
-                    rt::service::answer(ch, r.a3 as u64, &m, &[]).status,
-                    0,
-                    "the signal reply"
-                );
-                continue;
-            }
             _ => return Err(msg_at(line!())),
         };
         let nhs = req.handle_count();
@@ -68252,10 +68504,23 @@ fn serve_spawns(
             "three streams and the bundle"
         );
         let mut roles = vec![(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)];
-        let next = proto::spawn::HANDLES as u32;
-        // (the bundle of descriptors follows the three, then the strings: passed on unread, DSC2)
+        let mut next = proto::spawn::HANDLES;
+        // (the bundle of descriptors follows the three, then the registration's two, then the strings: passed on unread, DSC2)
         if req.bundle {
-            roles.push((Role::Descriptors, next));
+            roles.push((Role::Descriptors, next as u32));
+            next += 1;
+        }
+        let mut give: Vec<u64> = hs[..nhs].to_vec();
+        let mut token = None;
+        if req.pid {
+            token = Some(give.remove(next + 1));
+            // (the 200 of `ctest children` make no call of the process server's: the connection is let go, for the room two hundred of them
+            // would take; each is bound all the same, so its end is told by events)
+            if req.args.clone().nth(1) == Some(b"children".as_slice()) {
+                sys::handle_close(give.remove(next));
+            } else {
+                roles.push((Role::Process, next as u32));
+            }
         }
         let s = startup_of_vecs(
             req.args.clone().map(|a| a.to_vec()).collect(),
@@ -68264,17 +68529,26 @@ fn serve_spawns(
             roles,
         );
         // (strings over the inline limit go in a VMO charged to the child's job, as the shell does)
-        let (bytes, give) =
-            rt::startup::pack(&s, fv64(&hs[..nhs]), j).map_err(|_| msg_at(line!()))?;
+        let (bytes, give) = rt::startup::pack(&s, fv64(&give), j).map_err(|_| msg_at(line!()))?;
         let p = image.spawn_in(&bytes, &give, j).map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn {served}: {e:?}"));
             d
         })?;
+        let registered = match (token, pidd) {
+            (Some(token), Some(conn)) => {
+                Some(rt::pid::bind(conn, token, p, None).map_err(|e| pid_err(e, line!()))?)
+            }
+            (Some(token), None) => {
+                sys::handle_close(token);
+                None
+            }
+            _ => None,
+        };
         // (`exitsame` children all get one pid: two number spaces, a shell's and `fork`'s, can give the same)
         let pid = match req.args.clone().nth(2) {
             Some(a) if a == b"exitsame" => 77,
-            _ => sys::koids(p).a1 as u32,
+            _ => registered.unwrap_or(sys::koids(p).a1 as u32),
         };
         let m = proto::spawn::encode_reply(req.txid, 0, pid).unwrap();
         ensure_eq!(
@@ -68301,11 +68575,11 @@ fn a_c_program_waits_for_200_children_by_events() -> Outcome {
         "two children with one pid: 1\nkill goes to the one still running: 1\nboth are waited for: exited 1, killed 1\nthen ECHILD: 1\n",
         2,
     )?;
-    // no object left for the signal port: a wait that needs it is refused, and a child that cannot be watched is not started
+    // no object left for a port: a wait that needs one is refused, and a child that cannot be started is refused
     children_run(
         &[b"ctest", b"children", b"nomem"],
         100,
-        "out of objects: 1\na wait on two that must hear signals too is refused: 1\na read of one needs no object for its signals, and the alarm ends it: 1\na wait for a signal alone sleeps until the alarm: 1\na child that cannot be watched is not started: 1\nand is no child: 1\n",
+        "out of objects: 1\na wait on two that must hear signals too is refused: 1\na read of one needs no object for its signals, and the alarm ends it: 1\na wait for a signal alone sleeps until the alarm: 1\na child that cannot be started is refused, and is no child: 1\nit starts once its descriptors fit, and is waited for: 1\n",
         1,
     )
 }
@@ -69256,7 +69530,13 @@ fn a_c_program_polls_1000_pipes_at_a_constant_cost() -> Outcome {
 /// Run `ctest` with `args` in a job of its own that may hold `objects` kernel objects, serving its spawn requests in another: it
 /// must print `want`, exit 0 and have started `starts` programs.
 fn children_run(args: &[&[u8]], objects: u64, want: &str, starts: u32) -> Outcome {
-    started_run(args, objects, want, starts, b"bin/hello")
+    // (`spin`, the smallest program there is: what `ctest children` starts two hundred of)
+    let kid: &[u8] = if args.get(1) == Some(&&b"children"[..]) {
+        b"bin/spin"
+    } else {
+        b"bin/hello"
+    };
+    started_run(args, objects, want, starts, kid)
 }
 
 /// [`children_run`] with the image the program's starts get.
@@ -69299,16 +69579,25 @@ fn started_run_in(
     let kids = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let (out_mine, out_theirs) = socket()?;
     let (spawn_mine, spawn_theirs) = channel()?;
-    // (the signal channel a shell gives its programs; only `fdkinds`' children have something sent on it)
-    let (sig_mine, sig_theirs) = channel()?;
     let mut roles = vec![(Role::Stdout, 0), (Role::ServiceSpawn, 1)];
     let mut give = vec![out_theirs, spawn_theirs];
-    let fdkinds = args.get(1) == Some(&&b"fdkinds"[..]);
-    if fdkinds || args.last() == Some(&&b"nomem"[..]) {
-        roles.push((Role::SignalChannel, 2));
-        give.push(sig_theirs);
+    // (the tests whose programs signal what they did not start, or are waited for by events, are given a PID by a process server of the
+    // test's own; the others run as a program no one registered)
+    let registered = args.get(1) == Some(&&b"fdkinds"[..])
+        || args.get(1) == Some(&&b"groups"[..])
+        || args.get(1) == Some(&&b"children"[..]) && args.get(2) != Some(&&b"samepid"[..]);
+    let pids = if registered {
+        Some(PidRig::start()?)
     } else {
-        sys::handle_close(sig_theirs);
+        None
+    };
+    let mut reservation = match &pids {
+        Some(r) => Some(rt::pid::reserve(r.conn, 0).map_err(|e| pid_err(e, line!()))?),
+        None => None,
+    };
+    if let Some(r) = reservation.as_mut() {
+        roles.push((Role::Process, 2));
+        give.push(r.take_conn());
     }
     let s = startup_of_vecs(
         args.iter().map(|a| a.to_vec()).collect(),
@@ -69327,19 +69616,24 @@ fn started_run_in(
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
             d
         })?;
+        if let (Some(rig), Some(r)) = (&pids, reservation.as_mut()) {
+            rt::pid::bind(rig.conn, r.take_token(), p, None).map_err(|e| pid_err(e, line!()))?;
+        }
         // (its output is a few kilobytes at most, which the socket holds while the spawns are served)
-        let spawned = serve_spawns(spawn_mine, kid, kids, fdkinds.then_some(sig_mine));
+        let spawned = serve_spawns(spawn_mine, kid, kids, pids.as_ref().map(|r| r.conn));
         sys::handle_close(spawn_mine);
         let spawned = spawned?;
         let got = read_to_end(out_mine)?;
         wait_ended(p, 30_000_000_000)?;
-        sys::handle_close(sig_mine);
         let code = sys::process_exit_code(p).a1 as i64;
         sys::handle_close(p);
         sys::handle_close(out_mine);
         Ok((spawned, got, code))
     };
-    let (spawned, got, code) = match run() {
+    let ran = run();
+    // (the server ends first: it holds a handle on each process, which the jobs' counts are read after)
+    drop(pids);
+    let (spawned, got, code) = match ran {
         Ok(r) => r,
         Err(e) => {
             sys::job_kill(j, -1);
@@ -69349,7 +69643,6 @@ fn started_run_in(
                 sys::handle_close(p);
             }
             sys::handle_close(out_mine);
-            sys::handle_close(sig_mine);
             let _ = job_settled_within(j, R::Processes, 0, 30_000);
             let _ = job_settled_within(kids, R::Processes, 0, 30_000);
             sys::handle_close(j);
@@ -70295,10 +70588,7 @@ fn a_signal_between_the_check_and_the_sleep_is_not_lost() -> Outcome {
 
 /// SGN4: a sleeping `read` and a contended `pthread_mutex_lock` take no lock of the list of the process's waiters.
 fn a_sleeping_read_and_a_contended_mutex_take_no_sleep_list() -> Outcome {
-    sigasync_case(
-        b"count",
-        "a sleeping read and a contended lock take no list: 1, slept 1\n",
-    )
+    sigasync_case(b"count", "a sleeping read and a contended lock slept: 1\n")
 }
 
 /// SGN4: `pthread_kill`, `tgkill`, process signals, `sigsuspend`, `ppoll`, `pselect`, `alarm` and `signalfd` as on Linux (`sigasync.expected`).
@@ -70516,7 +70806,7 @@ fn ctest_case_bundle(
     let mut give = vec![slash.ch, dot.ch, tmp.ch];
     // (`/run`, where an abstract AF_UNIX name's node is made: the program that binds one, SKT7, has it)
     let mut names: Vec<(&[u8], u32)> = vec![(b"/", 0), (b".", 1), (b"/tmp", 2)];
-    if args.get(1) == Some(&b"unix".as_slice()) {
+    if matches!(args.get(1), Some(&b"unix") | Some(&b"scm")) {
         let run = fsroot
             .open(b"run", pfl::DIRECTORY, RW_DIR)
             .map_err(|e| msg_e(e, line!()))?;
@@ -70545,6 +70835,19 @@ fn ctest_case_bundle(
         roles.push((Role::Descriptors, give.len() as u32));
         give.push(b);
     }
+    // (who is at the other end of a socket is the process server's to say: SGN7)
+    let pids = match args.get(1) {
+        Some(&b"scm") => Some(PidRig::start()?),
+        _ => None,
+    };
+    let mut reservation = match &pids {
+        Some(r) => Some(rt::pid::reserve(r.conn, 0).map_err(|e| pid_err(e, line!()))?),
+        None => None,
+    };
+    if let Some(r) = reservation.as_mut() {
+        roles.push((Role::Process, give.len() as u32));
+        give.push(r.take_conn());
+    }
     let s = Startup::with(args, &[], &names, &roles).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn_in(&bytes, &give, j).map_err(|e| {
@@ -70552,6 +70855,9 @@ fn ctest_case_bundle(
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
         d
     })?;
+    if let (Some(rig), Some(r)) = (&pids, reservation.as_mut()) {
+        rt::pid::bind(rig.conn, r.take_token(), p, None).map_err(|e| pid_err(e, line!()))?;
+    }
     if !spawns {
         sys::handle_close(spawn_theirs);
     }
@@ -70560,7 +70866,7 @@ fn ctest_case_bundle(
     }
     if spawns {
         // (the started programs are `ctest` again, in the program's own job: they end with it)
-        serve_spawns(spawn_mine, image, j, None)?;
+        serve_spawns(spawn_mine, image, j, pids.as_ref().map(|r| r.conn))?;
     }
     sys::handle_close(spawn_mine);
     if let Err(e) = wait_ended(p, 60_000) {
@@ -70612,6 +70918,8 @@ fn ctest_case_bundle(
             wait_ended(p, 20_000)?;
         }
     }
+    // (the process server ends first: it holds a handle on each process, which the job's counts are read after)
+    drop(pids);
     // (a child that was left behind is ended with its parent: the job is empty, and every charge is back)
     job_settled(j, R::Processes, 0)?;
     job_is(j, R::Threads, 0)?;
@@ -73796,8 +74104,8 @@ fn sigwait_waits_for_the_raise_with_no_tick() -> Outcome {
     Ok(())
 }
 
-/// NR13 (8): a call to the shell waits for its reply, with no deadline of the library's own: `kill` of a pid that is no child goes to the shell, which here answers
-/// after 31 s (the library used to give up at 30 s with ETIMEDOUT). The program is still waiting when the reply is sent, and `kill` then succeeds.
+/// NR13 (8): a call to the shell waits for its reply, with no deadline of the library's own: `posix_spawn` asks the shell, which here answers
+/// after 31 s that there is no such program (the library used to give up at 30 s with ETIMEDOUT). The program is still waiting when the reply is sent, and its `posix_spawn` then says ENOENT.
 fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
@@ -73809,19 +74117,29 @@ fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let (shell, theirs) = channel()?;
+    // (a start passes the three standard streams)
+    let (mine, stream) = socket()?;
+    let (errs_mine, errs) = socket()?;
     let s = Startup::with(
         &[b"ctest", b"fork", b"shellwait"],
         &[],
         &[],
-        &[(Role::ServiceSpawn, 0)],
+        &[
+            (Role::ServiceSpawn, 0),
+            (Role::Stdin, 1),
+            (Role::Stdout, 2),
+            (Role::Stderr, 3),
+        ],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let p = image.spawn_in(&bytes, &[theirs], j).map_err(|e| {
-        let mut d = Detail::new();
-        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
-        d
-    })?;
+    let p = image
+        .spawn_in(&bytes, &[theirs, stream, mine, errs], j)
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+            d
+        })?;
     let r = (|| -> Outcome {
         let w = sys::object_wait(
             shell,
@@ -73830,13 +74148,23 @@ fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
         );
         ensure_eq!(w.status, 0, "the program's request");
         let mut buf = vec![0u8; proto::spawn::MAX_BYTES];
-        let rd = sys::channel_read(shell, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+        let mut hs = [0u64; proto::spawn::MAX_HANDLES];
+        let rd = sys::channel_read(
+            shell,
+            buf.as_mut_ptr(),
+            buf.len(),
+            hs.as_mut_ptr(),
+            hs.len(),
+        );
         ensure_eq!(rd.status, 0, "the request is read");
-        let Ok(proto::spawn::Message::Signal { txid, .. }) =
-            proto::spawn::decode_message(&buf[..rd.a1])
+        for &h in &hs[..rd.a2] {
+            sys::handle_close(h);
+        }
+        let Ok(proto::spawn::Message::Spawn(req)) = proto::spawn::decode_message(&buf[..rd.a1])
         else {
             return Err(msg_at(line!()));
         };
+        let txid = req.txid;
         // (past the 30 s the library used to wait: the program is still there, waiting)
         nap(31_000)?;
         let alive = sys::object_signals(p).a1 as u32 & signals::TERMINATED == 0;
@@ -73844,7 +74172,7 @@ fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
             alive,
             "the program gave up its call before the shell answered"
         );
-        let m = proto::spawn::encode_reply(txid, 0, 0).unwrap();
+        let m = proto::spawn::encode_reply(txid, proto::file::status::NOT_FOUND, 0).unwrap();
         ensure_eq!(
             rt::service::answer(shell, rd.a3 as u64, &m, &[]).status,
             0,
@@ -73854,7 +74182,7 @@ fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
         ensure_eq!(
             sys::process_exit_code(p).a1 as i64,
             0,
-            "kill succeeded: the call was answered"
+            "posix_spawn was answered: ENOENT"
         );
         Ok(())
     })();
@@ -73863,6 +74191,7 @@ fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
     }
     sys::handle_close(p);
     sys::handle_close(shell);
+    sys::handle_close(errs_mine);
     let _ = job_settled_within(j, R::Processes, 0, 30_000);
     sys::handle_close(j);
     sys::handle_close(root);
@@ -73926,14 +74255,38 @@ fn run_pts(group: &[u8]) -> Result<Vec<u8>, Detail> {
         &[(Role::Stdout, 0)],
     )
     .unwrap();
+    // (the signal cases signal the children they fork: by a process server of the test's own, SGN7)
+    let pids = match group {
+        b"signals" => Some(PidRig::start()?),
+        _ => None,
+    };
+    let mut reservation = match &pids {
+        Some(r) => Some(rt::pid::reserve(r.conn, 0).map_err(|e| pid_err(e, line!()))?),
+        None => None,
+    };
+    let mut give = vec![out_theirs, slash.ch, dot.ch];
+    let s = match reservation.as_mut() {
+        Some(r) => {
+            give.push(r.take_conn());
+            Startup::with(
+                &[b"ctest", b"pts", group],
+                &[],
+                &[(b"/", 1), (b".", 2)],
+                &[(Role::Stdout, 0), (Role::Process, 3)],
+            )
+            .unwrap()
+        }
+        None => s,
+    };
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let p = image
-        .spawn_in(&bytes, &[out_theirs, slash.ch, dot.ch], j)
-        .map_err(|e| {
-            let mut d = Detail::new();
-            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
-            d
-        })?;
+    let p = image.spawn_in(&bytes, &give, j).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
+    if let (Some(rig), Some(r)) = (&pids, reservation.as_mut()) {
+        rt::pid::bind(rig.conn, r.take_token(), p, None).map_err(|e| pid_err(e, line!()))?;
+    }
     let mut got = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
@@ -73946,6 +74299,7 @@ fn run_pts(group: &[u8]) -> Result<Vec<u8>, Detail> {
     let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
     sys::handle_close(out_mine);
+    drop(pids);
     job_settled(j, R::Processes, 0)?;
     job_is(j, R::Pages, 0)?;
     sys::handle_close(j);
@@ -73997,7 +74351,7 @@ fn open_posix_signal_cases_pass() -> Outcome {
             failed = true;
         }
     }
-    let all = got.lines().any(|l| l == "pts: 16 of 16 passed");
+    let all = got.lines().any(|l| l == "pts: 19 of 19 passed");
     if failed || !all {
         for line in got.lines() {
             println!("{line}");
@@ -80028,6 +80382,8 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
 /// this list and fails a boot whose log has one of them after a test that consumes the machine (the swap tests and `the_object_cap_is_reached_without_a_kernel_panic`: `MACHINE_CONSUMERS` of the harness, `fresh_machine_problems`).
 /// A test added here needs no other change; a test that a test of this list needs first (an image) is not one of them.
 const FRESH_MACHINE: &[&str] = &[
+    // (200 live children: the room is what the machine has at the start, less the process server's)
+    "a_c_program_waits_for_200_children_by_events",
     "a_large_vmo_maps_with_no_level_zero_tables",
     "a_jobs_large_page_limit_refuses_one_more",
     "vmo_create_takes_windows_in_slices",
@@ -82169,6 +82525,30 @@ pub fn app_main() -> i32 {
         (
             "a_starter_sees_and_signals_into_the_scope_it_made",
             a_starter_sees_and_signals_into_the_scope_it_made,
+        ),
+        (
+            "kill_of_a_group_reaches_every_member",
+            kill_of_a_group_reaches_every_member,
+        ),
+        (
+            "a_thousand_signals_to_a_stopped_program_are_not_lost_as_a_set",
+            a_thousand_signals_to_a_stopped_program_are_not_lost_as_a_set,
+        ),
+        (
+            "an_orphan_is_reaped",
+            an_orphan_is_reaped,
+        ),
+        (
+            "a_program_out_of_scope_cannot_be_signalled",
+            a_program_out_of_scope_cannot_be_signalled,
+        ),
+        (
+            "process_groups_sessions_and_waits_as_the_host",
+            process_groups_sessions_and_waits_as_the_host,
+        ),
+        (
+            "two_threads_in_waitpid_get_one_child_each",
+            two_threads_in_waitpid_get_one_child_each,
         ),
         (
             "a_job_in_the_default_confined_namespace_is_in_the_shells_scope",

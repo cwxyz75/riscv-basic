@@ -312,7 +312,6 @@ static void *gapped(void *arg) {
 }
 
 extern unsigned long __os_sleeps(void);
-extern unsigned long __os_sleep_list_takes(void);
 static pthread_mutex_t held = PTHREAD_MUTEX_INITIALIZER;
 static void *pipe_reader(void *arg) {
     (void)arg;
@@ -329,19 +328,18 @@ static void *locker(void *arg) {
     return 0;
 }
 
-// A sleeping `read` and a contended `pthread_mutex_lock` take no lock of the process's waiters.
+// A sleeping `read` and a contended `pthread_mutex_lock` sleep on their own objects (the library keeps no list of its sleepers, SGN7).
 static void count(void) {
     catch(SIGUSR1, 0);
     CHECK(pipe(fds) == 0);
     CHECK(pthread_mutex_lock(&held) == 0);
-    unsigned long sleeps = __os_sleeps(), takes = __os_sleep_list_takes();
+    unsigned long sleeps = __os_sleeps();
     pthread_t a = start(pipe_reader, 0), b = start(locker, 0);
     nap(30);
     CHECK(write(fds[1], "x", 1) == 1);
     CHECK(pthread_mutex_unlock(&held) == 0);
     CHECK(pthread_join(a, 0) == 0 && pthread_join(b, 0) == 0);
-    printf("a sleeping read and a contended lock take no list: %d, slept %d\n", __os_sleep_list_takes() == takes,
-           __os_sleeps() > sleeps);
+    printf("a sleeping read and a contended lock slept: %d\n", __os_sleeps() > sleeps);
 }
 
 static void gap(void) {

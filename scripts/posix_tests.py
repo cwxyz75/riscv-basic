@@ -390,6 +390,7 @@ def wait_self_test():
     wait_c_expected("args", "args", "env", expected="args_env.expected")
     # (`ctest children` has its stop and continue lines: the host's run of it is the oracle there too)
     children_c_expected()
+    groups_c_expected()
 
 
 def host_rwlock_c_transcript():
@@ -459,6 +460,28 @@ def children_c_expected():
     if live != want:
         raise SystemExit("children.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
     return want
+
+
+def groups_c_expected():
+    """`groups.expected`, which the suite compares `ctest groups` with and which the host's run must still agree with (SGN7)."""
+    want = committed("groups.expected")
+    live = host_c_transcript("groups.c")
+    if live != want:
+        raise SystemExit("groups.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
+    return want
+
+
+def host_c_transcript(name):
+    """A C file of `libc/tests/c` built and run on the host: what its program prints."""
+    with tempfile.TemporaryDirectory() as d:
+        exe = os.path.join(d, "host")
+        cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", name), "-lpthread"], capture_output=True, text=True)
+        if cc.returncode != 0:
+            raise SystemExit("could not build the host program: " + cc.stderr[-600:])
+        run = subprocess.run([exe], capture_output=True, text=True, timeout=120, cwd=d)
+        if run.returncode != 0:
+            raise SystemExit(f"the host program exited {run.returncode}: {run.stdout[-600:]}")
+        return run.stdout.splitlines()
 
 
 def pshared_expected():

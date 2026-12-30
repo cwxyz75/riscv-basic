@@ -22,9 +22,9 @@
 //! `State::due` and `State::always` only as many are taken, in turn, as there is room to report ([`Turn`];
 //! `__os_epoll_looked` counts them, `ctest pollmany`).
 //!
-//! **Signals.** A set's port also binds, edge-triggered, what the process's own port hears from (the signal channel, the children) and
-//! a bell for `alarm` set by another thread: a thread asleep on its set is woken, records what happened as a reader of the process's
-//! port would ([`crate::reactor::hear_child`]) and runs the handler.
+//! **Signals.** A set's port also binds, edge-triggered, what there is to hear beside its descriptors (the process server's connection when
+//! there is no signal thread; with no server, the children) and a bell for `alarm` set by another thread: a thread asleep on its set is
+//! woken, records what happened and runs the handler.
 //!
 //! **Locks.** `Set::state`, one per set: the registrations and bindings; held over binds and looks, never over a wait, a handler or a
 //! request to a server. Taken before it: nothing. Taken while it is held: a socket's `shared` lock and its stream's notes,
@@ -630,7 +630,9 @@ impl Set {
     /// Bind what a sleeping thread must hear of beside its descriptors, if it is not bound yet. Costs no system call once it is.
     fn bind_sources(&self) -> Result<(), c_int> {
         let port = self.port();
-        let channel = crate::sig::channel();
+        // (what the server says is the signal thread's to read, if it runs; with no server, the children are asked themselves)
+        let conn = crate::pids::conn();
+        let channel = if crate::sigthread::running() { 0 } else { conn };
         let edge = |object: u64, mask: u32, key: u64| match bound(
             sys::port_bind_flags(port, object, mask, key, port_flags::EDGE).status(),
         ) {
@@ -649,7 +651,7 @@ impl Set {
             st.bell = true;
         }
         let next = crate::spawn::next_child();
-        if st.children < next {
+        if conn == 0 && st.children < next {
             let mut result = Ok(());
             crate::spawn::running_children(st.children, |child, h| {
                 if result.is_ok() {
@@ -690,7 +692,7 @@ impl Set {
         let mut keys: Vec<u64> = Vec::new();
         let mut seen: BTreeSet<u64> = BTreeSet::new();
         let mut signals = false;
-        let mut children: Vec<(u64, u64)> = Vec::new();
+        let mut children: Vec<u64> = Vec::new();
         loop {
             let mut packets = [rt::PortPacket::default(); rt::abi::limits::PORT_PACKETS_MAX];
             let cap = max.saturating_sub(keys.len()).min(packets.len()).max(1);
@@ -716,19 +718,7 @@ impl Set {
                     k if (KEY_WATCH..KEY_WATCH + 8).contains(&k) => {
                         sys::port_unbind(port, k);
                     }
-                    k if k & KEY_CHILD != 0 => {
-                        let kind = if p.observed & sg::TERMINATED != 0 {
-                            waitcore::KIND_CHILD_END
-                        } else {
-                            waitcore::KIND_CHILD_STOP
-                        };
-                        let heard = if kind == waitcore::KIND_CHILD_STOP {
-                            waitcore::STOP_HEARD
-                        } else {
-                            0
-                        };
-                        children.push((kind, k & !KEY_CHILD | heard));
-                    }
+                    k if k & KEY_CHILD != 0 => children.push(k & !KEY_CHILD),
                     k => {
                         if seen.insert(k) {
                             keys.push(k);
@@ -742,12 +732,12 @@ impl Set {
                 break;
             }
         }
-        // (with no lock of the set's: recording takes the reactor's)
+        // (with no lock of the set's: recording takes the library's)
         if signals {
-            crate::reactor::hear_signals();
+            crate::reactor::drain();
         }
-        for (kind, child) in children {
-            crate::reactor::hear_child(kind, child);
+        for child in children {
+            crate::spawn::scan_child(child);
         }
         let mut st = self.state.lock();
         let r = self.report(&mut st, (&own, &keys), max, &mut found);
