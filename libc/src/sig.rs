@@ -2061,7 +2061,16 @@ fn discard_and_rearm(t: &mut Held<'_>, sig: c_int) {
         ),
         _ => false,
     };
-    if !ignored || !crate::ptimer::any_waiting(sig) {
+    // (a `vfork` child's dispositions are its own, and the threads and timers it would look at are its parent's)
+    if !ignored || crate::spawn::in_vfork_child() {
+        return;
+    }
+    // (and for the process, with the caller blocking it: if another thread did not, it was discarded too)
+    if t.pending & bit(sig) != 0 && crate::sigsend::open_thread(t, sig).is_some() {
+        t.pending &= !bit(sig);
+        crate::ptimer::taken_in(t.timers(), sig, None);
+    }
+    if !crate::ptimer::any_waiting(sig) {
         return;
     }
     for i in 0..t.timers().count() {
@@ -2075,13 +2084,6 @@ fn discard_and_rearm(t: &mut Held<'_>, sig: c_int) {
             target.pending.fetch_and(!bit(sig), Ordering::SeqCst);
             crate::ptimer::taken_in(t.timers(), sig, Some(tid));
         }
-    }
-}
-
-/// A signal still pending for the process after its disposition changed (the caller blocks it) goes to a thread that does not.
-fn offer_again(t: &mut Held<'_>, sig: c_int) {
-    if t.pending & bit(sig) != 0 {
-        crate::sigsend::route(t, sig);
     }
 }
 
@@ -2128,7 +2130,6 @@ pub unsafe extern "C" fn sigaction(
         t.handler[sig as usize] = handler;
         t.mask[sig as usize] = mask;
         t.flags[sig as usize] = flags;
-        offer_again(&mut t, sig);
     }
     let now = (
         t.handler[sig as usize],
@@ -2183,7 +2184,6 @@ pub extern "C" fn signal(sig: c_int, h: Handler) -> Handler {
     t.handler[sig as usize] = h;
     t.mask[sig as usize] = 0;
     t.flags[sig as usize] = SA_RESTART;
-    offer_again(&mut t, sig);
     drop(t);
     if !told_of(sig, (h, 0, SA_RESTART), was) {
         errno::set(12);
@@ -2644,6 +2644,11 @@ fn send_other(mut h: Held<'_>, target: &SignalState, sig: c_int, timer: bool) {
         );
     }
     let stop = crate::sigsend::send_thread(&mut h, target, sig, timer);
+    // (a timer's signal that stops is taken by the stopping: its report is armed again)
+    if stop && timer {
+        let tid = crate::sigsend::tid_of(&mut h, target);
+        crate::ptimer::taken_in(h.timers(), sig, Some(tid));
+    }
     drop(h);
     if stop {
         crate::spawn::stop_self(sig);

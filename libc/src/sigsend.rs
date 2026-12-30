@@ -218,17 +218,13 @@ fn send_process(h: &mut Held<'_>, t: &SignalState, sig: c_int) {
     kick(t, h.handler[sig as usize] > SIG_IGN);
 }
 
-/// `sig` is pending for the process: give it to a thread that can take it. With none it stays pending, and the call that unblocks it takes it (or
-/// `sigwait`, which the change bell wakes).
-pub(crate) fn route(h: &mut Held<'_>, sig: c_int) {
-    if h.pending & bit(sig) == 0 || rt::tls::current().is_none() || crate::spawn::in_vfork_child() {
-        return;
-    }
+/// A thread that does not block `sig`, if there is one: the first thread if it can, else one of those listed as having it unblocked.
+pub(crate) fn open_thread<'a>(h: &mut Held<'_>, sig: c_int) -> Option<&'a SignalState> {
     let first = crate::sig::initial();
     let open = |t: &SignalState| {
         t.gone.load(Ordering::SeqCst) == 0 && t.mask.load(Ordering::SeqCst) & bit(sig) == 0
     };
-    let target = match first {
+    match first {
         Some(t) if open(t) => Some(t),
         _ => h
             .threads()
@@ -250,8 +246,16 @@ pub(crate) fn route(h: &mut Held<'_>, sig: c_int) {
             })
             // SAFETY: as above.
             .map(|at| unsafe { state(at) }),
-    };
-    let Some(t) = target else {
+    }
+}
+
+/// `sig` is pending for the process: give it to a thread that can take it. With none it stays pending, and the call that unblocks it takes it (or
+/// `sigwait`, which the change bell wakes).
+pub(crate) fn route(h: &mut Held<'_>, sig: c_int) {
+    if h.pending & bit(sig) == 0 || rt::tls::current().is_none() || crate::spawn::in_vfork_child() {
+        return;
+    }
+    let Some(t) = open_thread(h, sig) else {
         return;
     };
     let mine = name(t) == name(crate::sig::me());
@@ -286,9 +290,7 @@ pub(crate) fn send_thread(h: &mut Held<'_>, t: &SignalState, sig: c_int, timer: 
             SIG_IGN => return false,
             SIG_DFL => match cfmt::sigtab::default_action(sig) {
                 Action::Terminate | Action::Abort => crate::sig::terminate(sig),
-                Action::Stop if !timer => return true,
-                // (a timer's is made pending: the thread's delivery takes it, which arms the report again, and stops)
-                Action::Stop => {}
+                Action::Stop => return true,
                 Action::Ignore | Action::Continue if timer => ignored = true,
                 Action::Ignore | Action::Continue => return false,
             },

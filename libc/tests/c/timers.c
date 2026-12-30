@@ -137,6 +137,7 @@ static void ignored_then_caught(void) {
     arm(t, 0, 10 * MS, 10 * MS);
     nap(100);
     CHECK(signal(SIGRTMIN, parked_handler) != SIG_ERR);
+    until(&parked_heard, 3); /* (the timer still runs, so a `pause` begun after the third is woken too) */
     CHECK(pthread_join(th, 0) == 0);
     CHECK(timer_delete(t) == 0);
     CHECK(signal(SIGRTMIN, SIG_IGN) != SIG_ERR);
