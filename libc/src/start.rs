@@ -103,9 +103,12 @@ pub fn run_main() -> i32 {
     // the descriptors the starting program gave (DSC2): read to the end of the bundle before `main`. They replace the standard streams the startup
     // message named, which a C starter's bundle repeats: descriptor 0 to 2 is what the starter had there, closed if it had nothing. The working
     // directory the bundle names is the program's, not the startup message's `.`.
+    let mut timers = crate::bundle::Timers::default();
     if let Some(b) = env.handle(Role::Descriptors) {
         crate::fd::clear_std();
-        if crate::bundle::receive(b) {
+        let cwd;
+        (cwd, timers) = crate::bundle::receive(b);
+        if cwd {
             if let Some(old) = env.namespace(b".") {
                 rt::sys::handle_close(old);
             }
@@ -114,6 +117,7 @@ pub fn run_main() -> i32 {
     // (after the bundle: what an `exec` kept, the mask and the ignored signals among it, is in place before the server hears of them and before
     // anything it kept for this program is delivered)
     crate::pids::init(env.handle(Role::Process).unwrap_or(0));
+    timers.start();
     // (an `exec`'s program: its PID's children, before `main`)
     if crate::spawn::children_owed() {
         crate::reactor::list_children();
