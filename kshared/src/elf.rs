@@ -713,6 +713,14 @@ fn table_in_file(index: &[FileRange], table: u64, size: u64) -> Result<u64, ElfE
 
 /// Sort the relocations by offset, in place (a heapsort over the vector's own `get` and `swap`: no memory of its own, and no more than `n log n` steps).
 fn sort_relocs(v: &mut ChunkVec<Reloc>) {
+    // (a list from `DT_RELR` alone, which is what our programs have, is already in order, and a heapsort of an ordered list moves every
+    // element: a fifth of a program's start in the launcher was that)
+    if v.iter()
+        .zip(v.iter().skip(1))
+        .all(|(a, b)| a.offset <= b.offset)
+    {
+        return;
+    }
     let key = |v: &ChunkVec<Reloc>, i: usize| v.get(i).map_or(0, |r| r.offset);
     // the sift of the element at `root` down in the heap of the first `n`
     let sift = |v: &mut ChunkVec<Reloc>, mut root: usize, n: usize| loop {
