@@ -23529,6 +23529,10 @@ fn a_listener_is_named_after_an_exec() -> Outcome {
     exec_case("listener")
 }
 
+fn an_execs_program_waits_for_the_children_from_before() -> Outcome {
+    exec_case("children")
+}
+
 fn a_pidfd_follows_its_pid_over_an_exec() -> Outcome {
     exec_run("pidfd", b"pidfd: it follows the pid over an exec: 1\n")
 }
@@ -83615,6 +83619,10 @@ pub fn app_main() -> i32 {
         (
             "a_listener_is_named_after_an_exec",
             a_listener_is_named_after_an_exec,
+        ),
+        (
+            "an_execs_program_waits_for_the_children_from_before",
+            an_execs_program_waits_for_the_children_from_before,
         ),
         (
             "a_pidfd_follows_its_pid_over_an_exec",

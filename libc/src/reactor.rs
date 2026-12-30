@@ -51,7 +51,9 @@ pub fn drain() -> bool {
     }
     crate::sig::quietly(|| {
         let _one = DRAIN.lock();
-        let (mut any, mut taken) = (false, 0u64);
+        // (an `exec`'s program has its children before it reads anything of them)
+        let listed = crate::spawn::take_children(conn);
+        let (mut any, mut taken) = (!listed, 0u64);
         let asked = rt::pid::take(conn, &ASKED, &mut |p| {
             use rt::pid::Push;
             any = true;
@@ -70,13 +72,16 @@ pub fn drain() -> bool {
                     released,
                     koid,
                 } => crate::spawn::child_exited(child, code, released, koid),
-                Push::Stopped { child, sig } => crate::spawn::child_stopped(child, sig as u8),
-                Push::Continued { child } => crate::spawn::child_continued(child),
+                Push::Stopped { child, sig, turn } => {
+                    crate::spawn::child_stopped(child, sig as u8, turn)
+                }
+                Push::Continued { child, turn } => crate::spawn::child_continued(child, turn),
+                Push::Gone { child } => crate::spawn::child_gone(child),
                 Push::Moved { child, pgrp } => crate::spawn::child_moved(child, pgrp),
                 Push::Int { .. } => {}
             }
         });
-        if asked.is_err() {
+        if asked.is_err() || !listed {
             crate::spawn::refused();
             any = true;
         }

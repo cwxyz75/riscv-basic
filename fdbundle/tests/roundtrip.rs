@@ -42,11 +42,7 @@ fn name(b: &Body<'_>) -> String {
         Body::EpollRegs { set, regs } => format!("regs {set} {}", regs.len()),
         Body::Alias { of } => format!("alias {of}"),
         Body::Cwd { path } => format!("cwd {}", String::from_utf8_lossy(path)),
-        Body::Kept { .. }
-        | Body::LockOwner { .. }
-        | Body::LockToken
-        | Body::Listening { .. }
-        | Body::Child { .. } => {
+        Body::Kept { .. } | Body::LockOwner { .. } | Body::LockToken | Body::Listening { .. } => {
             format!("{b:?}")
         }
         Body::Alarm { value, period } => format!("alarm {value} {period}"),
@@ -1018,7 +1014,6 @@ fn a_message_without_the_records_whose_handles_were_skipped() {
 
 #[test]
 fn the_records_an_exec_keeps_go_round() {
-    use fdbundle::child;
     let kept = [
         (
             Body::Kept {
@@ -1039,26 +1034,6 @@ fn the_records_an_exec_keeps_go_round() {
         ),
         (Body::LockToken, vec![21]),
         (Body::Listening { at: 5 }, vec![23]),
-        (
-            Body::Child {
-                pid: 9,
-                pgrp: 4,
-                koid: 77,
-                state: child::STOPPED,
-                value: 19,
-            },
-            vec![22],
-        ),
-        (
-            Body::Child {
-                pid: 10,
-                pgrp: 4,
-                koid: 78,
-                state: child::ENDED,
-                value: -2009,
-            },
-            vec![],
-        ),
     ];
     let mut w = Writer::new();
     for (body, hs) in &kept {
@@ -1082,24 +1057,4 @@ fn the_records_an_exec_keeps_go_round() {
         .map(|(b, h)| (format!("{b:?}"), h.clone()))
         .collect();
     assert_eq!(got, want);
-    // a running child with no process handle, and an ended one with one, are refused
-    for (state, hs) in [(child::RUNNING, vec![]), (child::ENDED, vec![30])] {
-        let mut w = Writer::new();
-        let body = Body::Child {
-            pid: 1,
-            pgrp: 1,
-            koid: 1,
-            state,
-            value: 0,
-        };
-        w.process(&body, &hs).unwrap();
-        for m in w.finish().unwrap() {
-            Decoder::new().message(
-                &m.bytes,
-                &m.handles,
-                &mut |_| panic!("accepted"),
-                &mut |_| {},
-            );
-        }
-    }
 }

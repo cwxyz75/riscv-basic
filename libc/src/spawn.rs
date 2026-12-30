@@ -10,17 +10,13 @@
 
 use crate::errno;
 use crate::fd::{Entry, Passing, Spawned};
-use crate::psync::{
-    pthread_rwlock_init, pthread_rwlock_rdlock, pthread_rwlock_tryrdlock, pthread_rwlock_unlock,
-    pthread_rwlock_wrlock, RwLock,
-};
 use crate::setjmp::{JmpBuf, JMP_BUF_WORDS};
 use crate::sync::Mutex;
+use crate::thread::PiLock;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_void, CStr};
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use proto::file::status as ps;
 use rt::abi::rights::Rights;
 use rt::abi::signals;
@@ -89,6 +85,13 @@ struct Child {
     /// gives the number to no other process meanwhile.
     held: u64,
     stop: Stop,
+    /// The number of the last stop or going on heard of (the server's count; 0: none).
+    turn: u32,
+    /// Had from the server's list (an `exec`'s program): what is then read of the same is its news.
+    unheard: bool,
+    /// What the server has not been told of it: a stop or going on waited for, or that it ended without ever being a process.
+    untold_mark: bool,
+    local: bool,
     /// On the list of those over, or of those let go.
     over: Link,
     /// On the list of those with a stop or a going on to tell.
@@ -157,6 +160,10 @@ impl Children {
                 done,
                 held,
                 stop: Stop::Running,
+                turn: 0,
+                unheard: false,
+                untold_mark: false,
+                local: false,
                 over: Link::default(),
                 told: Link::default(),
                 listed: false,
@@ -484,59 +491,74 @@ pub(crate) fn fork_lock() -> impl Sized {
 pub(crate) fn fork_child_unlock() {
     // SAFETY: the calling thread is the copy of the one that holds it (its guard is the parent's and is never dropped here).
     unsafe { CHILDREN.force_unlock() };
-    // (the parent's `fork` held the gate, and another of its threads may have been waiting at it: the child's starts open)
-    crate::sync::given();
-    // SAFETY: the static lock, in a process with one thread.
-    unsafe { pthread_rwlock_init(GATE.0.get(), core::ptr::null()) };
 }
 
-/// The gate between an `exec` in place and what makes or takes a child (SGN9). It protects the set of children an `exec` hands over: a
-/// start holds it for reading until the child is in the table (`posix_spawn`, `system`, `popen`, `fork`, a `vfork` child's `exec`),
-/// `waitpid` while it takes one, and an `exec` for writing from before the children are handed over until it fails or the process ends,
-/// so that what is handed over is whole and a second `exec` waits for the first. Order: before `reactor`'s `DRAIN`, [`CHILDREN`] and
-/// `sig`'s locks; never taken with one of them held, nor twice by a thread. A thread that holds it or waits for it runs no handler, as
-/// with the library's other locks, so none calls in again or jumps out. One per process, taken once per start, wait look and `exec`.
-struct Gate(UnsafeCell<RwLock>);
-// SAFETY: the lock is used only through the `pthread_rwlock_*` calls, which are made for any thread.
-unsafe impl Sync for Gate {}
-static GATE: Gate = Gate(UnsafeCell::new(RwLock::new()));
+/// An `exec` in place: a second thread's waits for it to fail (the process ends if it succeeds). Lent the waiter's priority. Only
+/// `exec_in_place` takes it, with no other lock of the library held, and holds it while it takes `reactor`'s `DRAIN` and
+/// [`CHILDREN`]. One per process, taken once per `exec`.
+static EXECS: PiLock = PiLock::new();
 
-/// The gate, held for reading or writing.
-pub(crate) struct Held;
+/// This process is an `exec`'s program and has yet to have its PID's children of the server.
+static OWED: AtomicBool = AtomicBool::new(false);
 
-impl Drop for Held {
-    fn drop(&mut self) {
-        // SAFETY: the static lock, held by this guard.
-        unsafe { pthread_rwlock_unlock(GATE.0.get()) };
-        crate::sync::given();
+pub(crate) fn owe_children() {
+    OWED.store(true, Ordering::SeqCst);
+}
+
+pub(crate) fn children_owed() -> bool {
+    OWED.load(Ordering::SeqCst)
+}
+
+/// Have the children from the server, if they are owed: a page a call, each repeatable. False: refused, and they are still owed. Under
+/// `reactor`'s `DRAIN`.
+pub(crate) fn take_children(pidd: u64) -> bool {
+    if !children_owed() {
+        return true;
     }
-}
-
-/// Held by what makes or takes a child.
-pub(crate) fn children_held() -> Held {
-    crate::sync::taken();
-    // SAFETY: the static lock. (It fails only past 2^29 readers, which there are no threads for.)
-    unsafe { pthread_rwlock_rdlock(GATE.0.get()) };
-    Held
-}
-
-/// [`children_held`] if no `exec` holds or waits for the gate: what a call that must not block takes.
-fn children_try_held() -> Option<Held> {
-    crate::sync::taken();
-    // SAFETY: the static lock.
-    if unsafe { pthread_rwlock_tryrdlock(GATE.0.get()) } == 0 {
-        return Some(Held);
+    let mut cursor = 0;
+    loop {
+        match rt::pid::children(pidd, cursor, &mut |r| listed_child(&mut CHILDREN.lock(), r)) {
+            Ok(0) => break,
+            Ok(next) => cursor = next,
+            Err(_) => return false,
+        }
     }
-    crate::sync::given();
-    None
+    OWED.store(false, Ordering::SeqCst);
+    crate::reactor::ring();
+    true
 }
 
-/// Held by an `exec` in place.
-fn exec_held() -> Held {
-    crate::sync::taken();
-    // SAFETY: the static lock.
-    unsafe { pthread_rwlock_wrlock(GATE.0.get()) };
-    Held
+/// A child of the server's list. (One already known was had by a walk that was refused part way, or was answered twice.)
+fn listed_child(g: &mut Children, r: proto::pid::child::Record) {
+    use proto::pid::child;
+    let pid = r.pid as c_int;
+    if g.with(pid).any(|s| g.all.get(&s).is_some_and(|c| !c.local)) {
+        return;
+    }
+    let done = (r.state == child::ENDED).then_some(r.code);
+    let serial = g.insert(pid, 0, r.koid, done, 0);
+    let pgrp = r.pgrp as c_int;
+    let was = g.all.get_mut(&serial).map(|c| {
+        (c.turn, c.unheard) = (r.turn, true);
+        c.stop = match r.state {
+            child::STOPPED => Stop::Stopped {
+                sig: r.sig,
+                told: r.told,
+            },
+            child::CONTINUED => Stop::Continued,
+            _ => Stop::Running,
+        };
+        core::mem::replace(&mut c.pgrp, pgrp)
+    });
+    if let Some(was) = was {
+        g.by_group.remove(&(was, serial));
+        g.by_group.insert((pgrp, serial));
+    }
+    match r.state {
+        child::ENDED => g.push(On::Done, serial),
+        child::STOPPED | child::CONTINUED => g.tell(serial),
+        _ => {}
+    }
 }
 
 /// The number the next child will have.
@@ -562,49 +584,88 @@ pub fn has_children() -> bool {
 /// The server says child `pid` has ended. One this process does not know is an orphan it has adopted: nothing waits for it here.
 pub fn child_exited(pid: u32, code: i32, released: bool, koid: u64) {
     let mut g = CHILDREN.lock();
-    match g.living(pid as c_int) {
+    let pid = pid as c_int;
+    match g.living(pid) {
         Some(serial) => {
             g.over(serial, code, released);
             g.wake();
         }
-        None if !released => forget_pid(pid as c_int, koid),
-        None => {}
+        None => {
+            // (one the list said had ended, before this was read: its `SIGCHLD` is still to be raised)
+            let listed = g
+                .with(pid)
+                .find(|s| g.all.get(s).is_some_and(|c| c.unheard && c.done.is_some()));
+            match listed {
+                Some(serial) => {
+                    g.over(serial, code, released);
+                    if let Some(c) = g.all.get_mut(&serial) {
+                        c.unheard = false;
+                    }
+                    g.wake();
+                }
+                None if !released && !children_owed() => forget_pid(pid, koid),
+                None => {}
+            }
+        }
     }
 }
 
-fn heard_stop(g: &mut Children, serial: u64, sig: Option<u8>) {
+/// A stop (`Some(sig)`) or a going on of child `serial`, number `turn` of its (0: no server numbers them).
+fn heard_stop(g: &mut Children, serial: u64, sig: Option<u8>, turn: u32) {
     let Some(c) = g.all.get_mut(&serial) else {
         return;
     };
-    let (pid, why, status) = match (sig, c.stop) {
-        (Some(sig), Stop::Running | Stop::Continued) => {
-            c.stop = Stop::Stopped { sig, told: false };
-            (c.pid, CLD_STOPPED, sig)
+    let pid = c.pid;
+    let raise = |sig: Option<u8>| {
+        let (why, status) = sig.map_or((CLD_CONTINUED, SIGCONT), |s| (CLD_STOPPED, s));
+        crate::sig::child_stopped_or_continued(child_sender(pid, why, status));
+    };
+    if turn != 0 && turn <= c.turn {
+        // (the list was as new as this, or newer)
+        if turn == c.turn && core::mem::take(&mut c.unheard) {
+            raise(sig);
         }
-        (None, Stop::Stopped { .. }) => {
-            c.stop = Stop::Continued;
-            (c.pid, CLD_CONTINUED, SIGCONT)
-        }
+        return;
+    }
+    c.stop = match (sig, c.stop) {
+        (Some(sig), Stop::Running | Stop::Continued) => Stop::Stopped { sig, told: false },
+        // (a number gone by: it went on and was stopped again, and only the stop was written)
+        (Some(sig), Stop::Stopped { .. }) if turn != 0 => Stop::Stopped { sig, told: false },
+        (None, Stop::Stopped { .. }) => Stop::Continued,
+        (None, Stop::Running) if turn != 0 => Stop::Continued,
         _ => return,
     };
+    (c.turn, c.unheard, c.untold_mark) = (turn, false, false);
     g.tell(serial);
-    crate::sig::child_stopped_or_continued(child_sender(pid, why, status));
+    raise(sig);
     g.wake();
 }
 
 /// The server says child `pid` was stopped by `sig`.
-pub fn child_stopped(pid: u32, sig: u8) {
+pub fn child_stopped(pid: u32, sig: u8, turn: u32) {
     let mut g = CHILDREN.lock();
     if let Some(serial) = g.living(pid as c_int) {
-        heard_stop(&mut g, serial, Some(sig));
+        heard_stop(&mut g, serial, Some(sig), turn);
     }
 }
 
 /// And that it has gone on.
-pub fn child_continued(pid: u32) {
+pub fn child_continued(pid: u32, turn: u32) {
     let mut g = CHILDREN.lock();
     if let Some(serial) = g.living(pid as c_int) {
-        heard_stop(&mut g, serial, None);
+        heard_stop(&mut g, serial, None, turn);
+    }
+}
+
+/// And that a child the list said was to be made was not: there is none.
+pub fn child_gone(pid: u32) {
+    let mut g = CHILDREN.lock();
+    if let Some(serial) = g
+        .living(pid as c_int)
+        .filter(|s| g.all.get(s).is_some_and(|c| c.h == 0 && c.koid == 0))
+    {
+        g.remove(serial);
+        g.wake();
     }
 }
 
@@ -636,9 +697,9 @@ fn look_at(g: &mut Children, serial: u64) -> bool {
         g.over(serial, code, true);
         g.wake();
     } else if word & signals::STOPPED != 0 && !stopped {
-        heard_stop(g, serial, Some(crate::sig::SIGSTOP as u8));
+        heard_stop(g, serial, Some(crate::sig::SIGSTOP as u8), 0);
     } else if word & signals::RESUMED != 0 && stopped {
-        heard_stop(g, serial, None);
+        heard_stop(g, serial, None, 0);
     } else {
         return false;
     }
@@ -714,77 +775,6 @@ fn expect_not(pid: c_int) {
     {
         g.remove(serial);
         g.wake();
-    }
-}
-
-/// The children an `exec` in place hands to the new program (they are the PID's): each that has not been waited for. `dup` makes the handle
-/// that goes with one that runs.
-pub(crate) fn pass_children(
-    dup: &mut dyn FnMut(u64) -> Result<u64, c_int>,
-    w: &mut fdbundle::Writer,
-) -> Result<(), c_int> {
-    use fdbundle::child;
-    let g = CHILDREN.lock();
-    let mut one = |c: &Child, state: u8, value: i32, hs: &[u64]| {
-        let body = fdbundle::Body::Child {
-            pid: c.pid as u32,
-            pgrp: c.pgrp as u32,
-            koid: c.koid,
-            state,
-            value,
-        };
-        w.process(&body, hs).map_err(|_| 12 as c_int)
-    };
-    // (the ended ones in the order they ended, which `waitpid` answers in)
-    let mut s = g.done.head;
-    while s != 0 {
-        if let Some(c) = g.all.get(&s).filter(|c| !c.gone) {
-            one(c, child::ENDED, c.done.unwrap_or(0), &[])?;
-        }
-        s = g.next(On::Done, s);
-    }
-    for c in g.all.values().filter(|c| !c.gone && c.done.is_none()) {
-        // (none is being started: a start holds the gate. One with no handle never ran)
-        if c.h == 0 {
-            continue;
-        }
-        let (state, value) = match c.stop {
-            Stop::Running => (child::RUNNING, 0),
-            Stop::Stopped { sig, told: false } => (child::STOPPED, i32::from(sig)),
-            Stop::Stopped { sig, told: true } => (child::STOPPED_TOLD, i32::from(sig)),
-            Stop::Continued => (child::CONTINUED, 0),
-        };
-        one(c, state, value, &[dup(c.h)?])?;
-    }
-    Ok(())
-}
-
-/// One of them, in the new program; `h` is its from here on (0 for one that has ended).
-pub(crate) fn inherit_child(pid: u32, pgrp: u32, koid: u64, h: u64, state: u8, value: i32) {
-    use fdbundle::child;
-    let mut g = CHILDREN.lock();
-    let done = (state == child::ENDED).then_some(value);
-    let serial = g.insert(pid as c_int, h, koid, done, 0);
-    let pgrp = pgrp as c_int;
-    let was = g.all.get_mut(&serial).map(|c| {
-        c.stop = match state {
-            child::STOPPED | child::STOPPED_TOLD => Stop::Stopped {
-                sig: value as u8,
-                told: state == child::STOPPED_TOLD,
-            },
-            child::CONTINUED => Stop::Continued,
-            _ => Stop::Running,
-        };
-        core::mem::replace(&mut c.pgrp, pgrp)
-    });
-    if let Some(was) = was {
-        g.by_group.remove(&(was, serial));
-        g.by_group.insert((pgrp, serial));
-    }
-    match state {
-        child::ENDED => g.push(On::Done, serial),
-        child::STOPPED | child::CONTINUED => g.tell(serial),
-        _ => {}
     }
 }
 
@@ -878,6 +868,56 @@ fn keep_unreaped(word: u64) {
     });
 }
 
+/// The server is told what it has not been told of the children, so that the next program has it of the server: stops and goings on
+/// waited for, and children that ended without ever being a process. False: it refuses, and this program keeps them.
+fn tell_untold(pidd: u64) -> bool {
+    // (a list made under the lock and told outside it)
+    let mut marks = Vec::new();
+    {
+        let g = CHILDREN.lock();
+        for (&serial, c) in g.all.iter().filter(|(_, c)| c.untold_mark || c.local) {
+            if marks.try_reserve(1).is_err() {
+                return false;
+            }
+            let code = c.local.then(|| c.done.unwrap_or(0));
+            marks.push((serial, c.pid as u32, c.turn, code, c.held));
+        }
+    }
+    for (serial, pid, turn, code, held) in marks {
+        let told = match code {
+            // (with no reservation the server has no such number to put it under)
+            Some(code) => held != 0 && rt::pid::ended(pidd, pid, code).is_ok(),
+            None => rt::pid::took(pidd, pid, turn),
+        };
+        if !told {
+            return false;
+        }
+        if let Some(c) = CHILDREN.lock().all.get_mut(&serial) {
+            (c.untold_mark, c.local) = (false, false);
+            if c.held != 0 {
+                sys::handle_close(core::mem::take(&mut c.held));
+            }
+        }
+    }
+    true
+}
+
+/// A wait has taken the stop or going on of the child `serial`: the server is told, or told at the next `exec`.
+fn mark_taken(serial: u64, pid: c_int, turn: u32) {
+    let pidd = crate::pids::conn();
+    if pidd == 0 || turn == 0 || rt::pid::took(pidd, pid as u32, turn) {
+        return;
+    }
+    if let Some(c) = CHILDREN
+        .lock()
+        .all
+        .get_mut(&serial)
+        .filter(|c| c.turn == turn)
+    {
+        c.untold_mark = true;
+    }
+}
+
 /// The number of a child that never ran, and what holds it (0: nothing): a reservation of the process server's, so that no other
 /// process has it while the child is known.
 fn pseudo_pid() -> (c_int, u64) {
@@ -893,12 +933,21 @@ fn pseudo_pid() -> (c_int, u64) {
 
 /// A child that was over before it began (a `vfork` child that ended without starting a program): its pid.
 fn ended_child(code: i32) -> c_int {
-    let (pid, held) = pseudo_pid();
+    let (pid, mut held) = pseudo_pid();
+    // (the server is told, so that an `exec`'s program has it too; refused: the reservation keeps the number)
+    let pidd = crate::pids::conn();
+    let told = pidd != 0 && held != 0 && rt::pid::ended(pidd, pid as u32, code).is_ok();
+    if told {
+        sys::handle_close(core::mem::take(&mut held));
+    }
     {
         let mut g = CHILDREN.lock();
         g.purge();
         let serial = g.insert(pid, 0, 0, None, held);
-        g.over(serial, code, true);
+        if let Some(c) = g.all.get_mut(&serial) {
+            c.local = pidd != 0 && !told;
+        }
+        g.over(serial, code, !told);
         g.wake();
     }
     crate::reactor::changed();
@@ -916,6 +965,7 @@ pub fn fork_child() {
     for slot in &UNREAPED {
         slot.store(0, Ordering::SeqCst);
     }
+    OWED.store(false, Ordering::SeqCst);
     for c in old.all.values() {
         for h in [c.h, c.held] {
             if h != 0 {
@@ -1556,7 +1606,7 @@ unsafe fn exec_start(
     file: *const c_char,
     argv: *const *const c_char,
     envp: Option<*const *const c_char>,
-) -> Result<(u64, c_int, Option<Held>), c_int> {
+) -> Result<(u64, c_int), c_int> {
     if file.is_null() || argv.is_null() {
         return Err(14);
     }
@@ -1575,13 +1625,11 @@ unsafe fn exec_start(
         crate::ptimer::alarm_take()
     };
     passing.alarm = alarm;
-    // (a `vfork` child's program is its parent's child: held from the start until it is in the table)
-    let gate = in_vfork_child().then(children_held);
     let started = start(&name, &args, &env, passing, Unsent(0));
     if let (Err(_), Some((deadline, period))) = (&started, alarm) {
         crate::ptimer::alarm_inherit(deadline, period);
     }
-    started.map(|(h, pid)| (h, pid, gate))
+    started
 }
 
 /// The program's strings for `/proc`: each argument and then each environment string, its length before it.
@@ -1640,17 +1688,22 @@ unsafe fn exec_in_place(
     };
     // (another thread's `exec` waits here until this one has failed; if it succeeds, the process ends. Taken once the program's
     // memory has been read)
-    let _gate = exec_held();
+    let _one = match EXECS.lock() {
+        Ok(g) => g,
+        Err(e) => return e,
+    };
     let conn = match rt::pid::exec_prepare(pidd) {
         Ok(c) => Unsent(c),
         Err(e) => return pid_errno(e),
     };
-    // (from here the server pushes nothing: what it had pushed is taken now, so that the signals and the children passed on are whole)
+    // (from here the server pushes nothing: what it had pushed is taken now, so that the signals passed on are whole)
     crate::reactor::drain();
-    // (children waited for that the server was not told of: told now, as the list goes with this image)
+    // (the server is what the new program learns of the children from: what it was not told is told now)
     flush_unreaped(pidd);
+    let told = tell_untold(pidd);
     // (what the server holds and could not be asked for, and what it could not be told, would go with this image: a plain failure)
-    if crate::reactor::refused()
+    if !told
+        || crate::reactor::refused()
         || crate::reactor::unacked()
         || UNREAPED.iter().any(|s| s.load(Ordering::SeqCst) != 0)
     {
@@ -1713,11 +1766,9 @@ unsafe fn exec_with(
             errno::set(e);
             -1
         }
-        Ok((h, pid, gate)) => {
+        Ok((h, pid)) => {
             if in_vfork_child() {
                 let (pid, _) = adopt_child(pid, h);
-                // (let go of before the jump)
-                drop(gate);
                 vfork_return(Ok(pid))
             }
             // **No process server** (a test's program): there is no PID to move, so this process waits for the program and ends with its
@@ -1932,12 +1983,9 @@ unsafe fn spawn_impl(
         Err(e) => return e,
     };
     let env = string_array(envp);
-    let gate = children_held();
     match start(&name, &args, &env, passing, Unsent(0)) {
         Ok((h, spid)) => {
             let (p, _) = adopt_child(spid, h);
-            // (let go of before the program's memory is written)
-            drop(gate);
             if !pid.is_null() {
                 *pid = p;
             }
@@ -2023,21 +2071,24 @@ struct Ask {
 fn wait_for(ask: Ask) -> Result<Option<(c_int, c_int)>, c_int> {
     // (a child taken may leave another for a waiter asleep)
     let look = || {
-        // (not while an `exec` hands the children over: the program would be told of one this call reports. A call that must not
-        // block finds nothing to report meanwhile)
-        let _gate = if ask.options & WNOHANG != 0 {
-            match children_try_held() {
-                Some(gate) => gate,
-                None => return Look::Wait,
+        let mut marked = None;
+        let found = {
+            let mut g = CHILDREN.lock();
+            g.purge();
+            let found = g.look(ask, true);
+            if let Look::Found(pid, status) = found {
+                // (a stop or a going on that was taken: the server is told which)
+                if !ask.nowait && (status & 0xff == 0x7f || status == 0xffff) {
+                    marked = g
+                        .living(pid)
+                        .and_then(|s| g.all.get(&s).map(|c| (s, pid, c.turn)));
+                }
+                g.wake();
             }
-        } else {
-            children_held()
+            found
         };
-        let mut g = CHILDREN.lock();
-        g.purge();
-        let found = g.look(ask, true);
-        if let Look::Found(..) = found {
-            g.wake();
+        if let Some((serial, pid, turn)) = marked {
+            mark_taken(serial, pid, turn);
         }
         found
     };
@@ -2049,6 +2100,8 @@ fn wait_for(ask: Ask) -> Result<Option<(c_int, c_int)>, c_int> {
         }
         match look() {
             Look::Found(p, st) => return Ok(Some((p, st))),
+            // (the server has not given the children yet)
+            Look::None | Look::Wait if children_owed() => return Err(12),
             Look::None => return Err(10), // ECHILD
             // (what the server holds of the children cannot be had: the call says so)
             Look::Wait if crate::reactor::refused() => return Err(12),
@@ -2288,7 +2341,12 @@ pub fn pid_open(pid: c_int) -> Result<PidRef, c_int> {
     }
     {
         let g = CHILDREN.lock();
-        if let Some(c) = g.of(pid).and_then(|s| g.all.get(&s)) {
+        // (one had from the server's list has no handle here while it runs: the server gives one, below)
+        if let Some(c) = g
+            .of(pid)
+            .and_then(|s| g.all.get(&s))
+            .filter(|c| c.h != 0 || c.done.is_some() || crate::pids::conn() == 0)
+        {
             if c.h == 0 {
                 // (over, and its handle was let go when its end was heard of: the pidfd is ready, and holds nothing)
                 return Ok(PidRef {
@@ -2319,6 +2377,14 @@ pub fn pid_open(pid: c_int) -> Result<PidRef, c_int> {
         return Err(3);
     }
     let (handle, koid) = rt::pid::pidfd_named(pidd, pid as u32).map_err(kill_errno)?;
+    // (a child listed before it was a process is found by the koid from now on)
+    let mut g = CHILDREN.lock();
+    if let Some(serial) = g.living(pid) {
+        if let Some(c) = g.all.get_mut(&serial).filter(|c| c.koid == 0) {
+            c.koid = koid;
+            g.by_koid.insert(koid, serial);
+        }
+    }
     Ok(PidRef { handle, pid, koid })
 }
 
@@ -2409,17 +2475,14 @@ pub extern "C" fn kill(pid: c_int, sig: c_int) -> c_int {
 // ---- system and popen: the command goes to the compat shell (BusyBox `hush`, work item T139) ----
 
 /// Start `busybox hush -c cmd` with the descriptors `actions` makes of the caller's (as `posix_spawn` with those file actions would).
-/// With the gate, which the caller holds until the child is in the table: taken after the program's memory is read, so that a bad
-/// pointer faults with it free.
-unsafe fn start_shell(cmd: *const c_char, actions: &[Action]) -> Result<(u64, c_int, Held), c_int> {
+unsafe fn start_shell(cmd: *const c_char, actions: &[Action]) -> Result<(u64, c_int), c_int> {
     let line = CStr::from_ptr(cmd).to_bytes().to_vec();
     let argv: Vec<Vec<u8>> =
         alloc::vec![b"busybox".to_vec(), b"hush".to_vec(), b"-c".to_vec(), line];
     let passing = passing_for(Some(actions))?;
     let env = current_env();
-    let gate = children_held();
     let (h, pid) = start(b"busybox", &argv, &env, passing, Unsent(0))?;
-    Ok((h, pid, gate))
+    Ok((h, pid))
 }
 
 /// `system`: run the command with `hush` and wait; a null command asks whether there is a shell (there is, if this program may
@@ -2432,9 +2495,8 @@ pub unsafe extern "C" fn system(cmd: *const c_char) -> c_int {
         return c_int::from(SPAWN_CH.load(Ordering::Relaxed) != 0);
     }
     match start_shell(cmd, &[]) {
-        Ok((h, pid, gate)) => {
+        Ok((h, pid)) => {
             let (pid, _) = adopt_child(pid, h);
-            drop(gate);
             let mut status = 0;
             if waitpid(pid, &mut status, 0) < 0 {
                 return -1;
@@ -2480,9 +2542,8 @@ pub unsafe extern "C" fn popen(cmd: *const c_char, mode: *const c_char) -> *mut 
     let started = start_shell(cmd, &actions);
     crate::fd::close(theirs);
     match started {
-        Ok((h, pid, gate)) => {
+        Ok((h, pid)) => {
             let (pid, _) = adopt_child(pid, h);
-            drop(gate);
             let f = crate::file::fdopen(mine, mode);
             if f.is_null() {
                 crate::fd::close(mine);
