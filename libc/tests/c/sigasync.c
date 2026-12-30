@@ -18,6 +18,7 @@
 
 #ifndef STANDALONE
 extern void __os_sleep_gap(volatile int *entered, int ms);
+extern void __os_leave_gap(volatile int *entered, int ms, int sig);
 extern uint64_t __os_test_debug_stat(uint64_t which, uint64_t arg);
 extern int __os_test_refuse_library_thread(int watchdog);
 #endif
@@ -361,6 +362,36 @@ static void gap(void) {
     }
 }
 
+static atomic_int left_done, left_given_up, left_saw;
+
+// Has SIGUSR1 delivered as the library is left, and then calls nothing: a signal sent during that delivery must still come.
+static void *leaver(void *arg) {
+    (void)arg;
+    int before = atomic_load(&usr2s);
+    atomic_store(&ready, 1);
+    __os_leave_gap(&in_gap, 200, SIGUSR1);
+    while (atomic_load(&usr2s) == before && !atomic_load(&left_given_up)) {
+    }
+    atomic_store(&left_saw, atomic_load(&usr2s) != before);
+    atomic_store(&left_done, 1);
+    return 0;
+}
+
+static void leaving_gap(void) {
+    catch(SIGUSR1, 0);
+    catch(SIGUSR2, 0);
+    in_gap = 0;
+    pthread_t t = start(leaver, 0);
+    while (!in_gap)
+        sched_yield();
+    CHECK(pthread_kill(t, SIGUSR2) == 0);
+    for (int i = 0; i < 500 && !atomic_load(&left_done); i++)
+        nap(10);
+    atomic_store(&left_given_up, 1);
+    CHECK(pthread_join(t, 0) == 0);
+    printf("sent as the library was left: ran %d\n", atomic_load(&left_saw));
+}
+
 static void *armed_spinner(void *arg) {
     if (arg) {
         __os_test_debug_stat(447, 1);
@@ -423,6 +454,7 @@ int sigasync_test(const char *what) {
 #ifndef STANDALONE
     } else if (!strcmp(what, "gap")) {
         gap();
+        leaving_gap();
     } else if (!strcmp(what, "count")) {
         count();
     } else if (!strcmp(what, "refused")) {

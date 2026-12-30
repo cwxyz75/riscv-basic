@@ -43,6 +43,15 @@ pub unsafe extern "C" fn __os_sleep_gap(entered: *mut c_int, ms: c_int) {
     crate::sig::set_sleep_gap(entered, ms as u64);
 }
 
+/// `sig` is delivered to the calling thread as the library is left, and that delivery sleeps `ms` after its last look for signals, with `entered` set.
+///
+/// # Safety
+/// `entered` stays writable until then.
+#[no_mangle]
+pub unsafe extern "C" fn __os_leave_gap(entered: *mut c_int, ms: c_int, sig: c_int) {
+    crate::sig::leave_gap(entered, ms as u64, sig);
+}
+
 /// `debug_stat` `which` with `arg` for the calling thread (WN8: a `fault-alloc` kernel's controls, the program having the debug resource its parent
 /// passed on). 0 where the kernel has no such selector.
 #[no_mangle]
