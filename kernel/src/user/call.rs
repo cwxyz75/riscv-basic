@@ -3,7 +3,10 @@
 //! A call over the registry takes `&Registry` (kept for good, [`registry`]), the caller's handle table through the header the process table publishes
 //! ([`proc_head`], found with no lock in an epoch read section: the caller is a thread of the process, so the process lives for the call), and a section
 //! of its own for what it collects: its wakes, the notes of the handles it removed, the references it could not give back, its list of destructions
-//! (`kcore::observe::Section`). The section is a hart's spare, taken at the call's start and put back at its end ([`CallCx::new`], [`call_end`]).
+//! (`kcore::observe::Section`). The section is a hart's spare, taken at the call's start and put back at its end ([`CallCx::new`], [`call_end`]). **A wait
+//! that can sleep runs on its thread's own section instead** ([`CallCx::own`], WN3): made with the thread, so the call is never refused for memory, holds
+//! nothing of the hart's while it sleeps and makes nothing when it wakes. It has room for four removed-handle notes and references and none for thread ids
+//! (every wake it collects goes on its chain), so no call that moves a handle runs on it.
 //!
 //! **There is one `CallCx` per system call** (`trap::syscall` makes it): `dispatch_call` passes it to every route the call takes, across the retries
 //! (a reclaim pass, a fence, a wait for room). [`call_end`] is the call's one end: the bindings of the handles it removed end, the wakes are made after
@@ -46,26 +49,37 @@ impl CallCx {
     /// torn down: it makes no more calls); `NoMemory`: no memory for the call's section.
     #[inline(never)]
     pub(super) fn new() -> Result<CallCx, Status> {
-        let pid = own_pid().ok_or(Status::BadState)?;
+        let caller = Caller::find()?;
         let reg = registry().ok_or(Status::BadState)?;
-        let aspace = proc_space(pid).ok_or(Status::BadState)?;
-        let (ht, job) = own_cell(pid).ok_or(Status::BadState)?;
         let mut sec = take_section().ok_or(Status::NoMemory)?;
         if sec.fit_call(reg.shared()).is_err() {
             give_section(sec);
             return Err(Status::NoMemory);
         }
-        // (the thread's own list of destructions is the call's: the section holds it for the call, and `call_end` pays it)
-        sec.put_dying(thread::dying_get());
-        thread::dying_put(kcore::dying::Dying::new());
-        Ok(CallCx {
-            pid,
-            ht,
-            aspace: Some(aspace),
-            job,
-            sec: Some(sec),
-            room: kcore::object::RoomWait::default(),
-        })
+        Ok(caller.with(sec))
+    }
+
+    /// The context of a wait that can sleep, over the calling thread's own section (WN3): nothing is made and nothing can be refused. `None`: a kernel
+    /// thread, or the section is out already (a call on it is under way).
+    #[inline(never)]
+    pub(super) fn own() -> Option<CallCx> {
+        let caller = Caller::find().ok()?;
+        Some(caller.with(thread::own_sec_take()?))
+    }
+
+    /// The call goes on over the calling thread's own section (WN3: `channel_reply_wait`'s wait half): the section it has been on is ended first, as
+    /// [`call_end`] ends a call (what it owes is paid before the sleep, not after it), and the caller's process is the one already found, so nothing can
+    /// refuse. A thread with no own section to give (a defect) keeps the one it has.
+    pub(super) fn go_to_own(&mut self) {
+        let Some(own) = thread::own_sec_take() else {
+            debug_assert!(false, "a user thread in a wait has its own section");
+            return;
+        };
+        if let Some(sec) = self.sec.take() {
+            end_section(sec);
+        }
+        self.sec = Some(begin_section(own));
+        self.room = kcore::object::RoomWait::default();
     }
 
     /// `new` for the end of a call that has been answered (a hot call the full path finishes, a queued request's reply half): what it owes cannot be dropped for want
@@ -173,6 +187,48 @@ impl CallCx {
     }
 }
 
+/// The calling thread's process, as a context holds it: the part of a context made before its section is in hand.
+struct Caller {
+    pid: u64,
+    ht: *const klock::htcell::HtCell,
+    aspace: alloc::sync::Arc<klock::aslock::AsCell>,
+    job: JobId,
+}
+
+impl Caller {
+    /// `BadState`: a kernel thread, or a process the table does not hold.
+    fn find() -> Result<Caller, Status> {
+        let pid = own_pid().ok_or(Status::BadState)?;
+        let aspace = proc_space(pid).ok_or(Status::BadState)?;
+        let (ht, job) = own_cell(pid).ok_or(Status::BadState)?;
+        Ok(Caller {
+            pid,
+            ht,
+            aspace,
+            job,
+        })
+    }
+
+    fn with(self, sec: FBox<Section>) -> CallCx {
+        let sec = begin_section(sec);
+        CallCx {
+            pid: self.pid,
+            ht: self.ht,
+            aspace: Some(self.aspace),
+            job: self.job,
+            sec: Some(sec),
+            room: kcore::object::RoomWait::default(),
+        }
+    }
+}
+
+/// A call's section at its beginning: the thread's own list of destructions is the call's, held by the section, and the call's end pays it.
+fn begin_section(mut sec: FBox<Section>) -> FBox<Section> {
+    sec.put_dying(thread::dying_get());
+    thread::dying_put(kcore::dying::Dying::new());
+    sec
+}
+
 /// The call's context as the device-domain layer sees it (ODV3: `arch::iommu::CallEnv`): the registry with the call's section, the caller's table cell and job. A
 /// wrapper so that the context itself stays private to the user layer.
 pub(crate) struct DevCx<'a>(&'a mut CallCx);
@@ -205,6 +261,8 @@ fn take_section() -> Option<FBox<Section>> {
 #[cold]
 #[inline(never)]
 fn new_section() -> Option<FBox<Section>> {
+    #[cfg(feature = "fault-alloc")]
+    crate::heap::faultalloc::SECTIONS_MADE.fetch_add(1, Ordering::Relaxed);
     FBox::try_new_with(Section::new).ok()
 }
 
@@ -261,9 +319,14 @@ pub(super) fn ending_section() -> FBox<Section> {
     sec
 }
 
-/// The section back to this hart (the hart's own if it has none; another is dropped, with no lock held).
+/// The section back where it came from: a thread's own to its thread (the caller's: a context lives on one thread), its rooms kept; else to this hart
+/// (the hart's own if it has none; another is dropped, with no lock held).
 pub(super) fn give_section(mut s: FBox<Section>) {
     s.clear_call();
+    if s.own_of_thread() {
+        thread::own_sec_put(s);
+        return;
+    }
     drop(irq::off(|| crate::percpu::this().cold_sec.put(s)));
 }
 
@@ -301,9 +364,14 @@ pub(super) fn with_section<R>(f: impl FnOnce(&mut ksys::ProcCx<'_>) -> R) -> R {
 /// point is passed. Gives the section back to the hart.
 #[inline(never)]
 pub(super) fn call_end(mut cx: CallCx) {
-    let Some(mut sec) = cx.sec.take() else {
-        return;
-    };
+    if let Some(sec) = cx.sec.take() {
+        end_section(sec);
+    }
+}
+
+/// [`call_end`]'s work on the call's section (a frame of its own: KT13).
+#[inline(never)]
+fn end_section(mut sec: FBox<Section>) {
     if let Some(reg) = registry() {
         settle(reg, &mut sec);
         // (`wait-audit`: on a one-hart boot, at the end of every full call, no registered observer has a true predicate. Nothing

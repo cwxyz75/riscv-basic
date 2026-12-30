@@ -6550,25 +6550,22 @@ static FIRST_WAIT_STATUS: AtomicU64 = AtomicU64::new(u64::MAX);
 static FIRST_WAIT_AFTER: AtomicU64 = AtomicU64::new(0);
 
 /// WN2 (acceptance): a user thread is made with its wait record, so its first wait admits nothing: a new thread has its record, its own section and its set of
-/// kept calls before its first blocking call, and has the same after it. Under `fault-alloc` that wait is made with every allocation refused: the
-/// only refusal it may meet is the call's entry (NO_MEMORY, which WN3 removes).
+/// kept calls before its first blocking call, and has the same after it. Under `fault-alloc` that wait, which sleeps, is made with every allocation
+/// refused and is not refused (WN3).
 fn a_threads_first_wait_admits_nothing() -> Outcome {
     /// A thread that has made no blocking call: it asks what it has, then makes its first wait on the event `arg`.
     extern "C" fn first_wait_thread(arg: usize) -> ! {
         FIRST_WAIT_STATE.store(sys::debug_stat(WAIT_STATE), Ordering::SeqCst);
-        // (under `fault-alloc` every allocation of this thread is refused. The deadline has passed, so the thread does not sleep: a thread that slept would make its
-        // section's rooms again when it woke and wait for the memory until WN3 runs the wait on the thread's own section.)
+        // (under `fault-alloc` every allocation of this thread is refused)
         let faults = sys::debug_stat(203) != 0;
         if faults {
             sys::debug_stat2(208, 1);
         }
-        let r = sys::object_wait(arg as u64, sig::SIGNALED, sys::clock_get());
+        let r = sys::object_wait(arg as u64, sig::SIGNALED, sys::clock_get() + 1);
         if faults {
             sys::debug_stat(201);
         }
         FIRST_WAIT_STATUS.store(r.status as u64, Ordering::SeqCst);
-        // (a wait that does sleep, unarmed)
-        sys::object_wait(arg as u64, sig::SIGNALED, sys::clock_get() + 1);
         FIRST_WAIT_AFTER.store(sys::debug_stat(WAIT_STATE), Ordering::SeqCst);
         sys::thread_exit(0)
     }
@@ -6582,9 +6579,10 @@ fn a_threads_first_wait_admits_nothing() -> Outcome {
         "record, own section and parked set before the first wait"
     );
     let status = FIRST_WAIT_STATUS.load(Ordering::SeqCst);
-    ensure!(
-        status == S::TimedOut as u64 || status == S::NoMemory as u64,
-        "the first wait said {status}"
+    ensure_eq!(
+        status,
+        S::TimedOut.code() as i64 as u64,
+        "the first wait said"
     );
     ensure_eq!(
         FIRST_WAIT_AFTER.load(Ordering::SeqCst),
@@ -6594,6 +6592,295 @@ fn a_threads_first_wait_admits_nothing() -> Outcome {
     sys::handle_close(t);
     sys::handle_close(e);
     Ok(())
+}
+
+/// WN3's waits, each made by a new thread with every allocation of its own refused (`fault-alloc`).
+/// The user signal the event waits are for.
+const WN3_BIT: u32 = 1 << 24;
+const WN3_WAITS: [&str; 6] = [
+    "object_wait that times out",
+    "object_wait ended by a signal",
+    "object_wait_bytes",
+    "port_wait_many on an empty port",
+    "port_wait_many woken by port_queue",
+    "channel_reply_wait whose wait times out",
+];
+static WN3_H: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static WN3_STATUS: AtomicU64 = AtomicU64::new(u64::MAX);
+static WN3_A: AtomicU64 = AtomicU64::new(0);
+static WN3_ALLOCS: AtomicU64 = AtomicU64::new(0);
+static WN3_ASLEEP: AtomicU64 = AtomicU64::new(0);
+
+/// The wait `case` of [`WN3_WAITS`] over the handles in [`WN3_H`] (the event or socket end or port; the server end; the reply id): its status and the
+/// register that says what it delivered (`a1`, or `a2` for `channel_reply_wait`).
+fn wn3_wait(case: usize, deadline: u64) -> (u64, u64) {
+    let [h, server, id] = [0, 1, 2].map(|i| WN3_H[i].load(Ordering::SeqCst));
+    let mut packets = [rt::PortPacket::default(); 4];
+    let r = match case {
+        0 => sys::object_wait(h, WN3_BIT, deadline),
+        1 => sys::object_wait(h, WN3_BIT, deadline + 5000),
+        2 => sys::object_wait_bytes(h, sig::READABLE, 4, 0, deadline),
+        3 => sys::port_wait_many(h, &mut packets, deadline),
+        4 => sys::port_wait_many(h, &mut packets, deadline + 5000),
+        _ => sys::channel_reply_wait_id(server, id, b"re", &[], h, &mut packets, deadline),
+    };
+    let a = if case == 5 { r.a2 } else { r.a1 };
+    (r.status as u64, a as u64)
+}
+
+/// A thread that makes wait `arg` with every class-R allocation of its own refused.
+extern "C" fn wn3_refused_waiter(case: usize) -> ! {
+    let refusing = sweep_stat(203, 0) != 0;
+    // (the buffers' pages are there before the arming: a buffer's page is the caller's, not the wait's)
+    core::hint::black_box([0u8; 1024]);
+    let deadline = sys::clock_get() + 20;
+    if refusing {
+        // (`channel_reply_wait`'s write half may be refused: its arming is at the wait half)
+        if case == 5 {
+            sweep_stat(446, 0);
+        } else {
+            sweep_stat(208, 1);
+        }
+    }
+    let (status, a) = wn3_wait(case, deadline);
+    if refusing {
+        sweep_stat(201, 0);
+    }
+    WN3_STATUS.store(status, Ordering::SeqCst);
+    WN3_A.store(a, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The caller of `channel_reply_wait`'s case: one call, which the reply ends.
+extern "C" fn wn3_caller(client: usize) -> ! {
+    let req = 5u32.to_le_bytes();
+    let mut reply = [0u8; 8];
+    let args = CallArgs {
+        req_bytes: req.as_ptr() as u64,
+        req_handles: 0,
+        req_nbytes: 4,
+        req_nhandles: 0,
+        rep_bytes: reply.as_mut_ptr() as u64,
+        rep_handles: 0,
+        rep_max_bytes: 8,
+        rep_max_handles: 0,
+        deadline: sys::clock_get() + 5000,
+    };
+    sys::channel_call(client as u64, &args);
+    sys::thread_exit(0)
+}
+
+/// The handles one case waits over, made; what to close after it.
+fn wn3_setup(case: usize) -> Result<Vec<u64>, Detail> {
+    let mut made = Vec::new();
+    let (h, server, id) = match case {
+        0 | 1 => (event()?, 0, 0),
+        2 => {
+            let (a, b) = socket()?;
+            made.push(a);
+            (b, 0, 0)
+        }
+        3 | 4 => (port()?, 0, 0),
+        _ => {
+            let (client, server) = channel()?;
+            let t = new_thread(wn3_caller, client as usize)?;
+            wait_signal(server, sig::READABLE, 5000, "the request arrives")?;
+            let mut buf = [0u8; 8];
+            let r = sys::channel_read(server, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+            ensure_eq!(st(r), Some(S::Ok), "the request");
+            made.extend([client, server, t]);
+            (port()?, server, r.a3 as u64)
+        }
+    };
+    made.push(h);
+    for (slot, v) in WN3_H.iter().zip([h, server, id]) {
+        slot.store(v, Ordering::SeqCst);
+    }
+    Ok(made)
+}
+
+/// One case of `a_wait_is_never_refused_for_memory`.
+fn wn3_refused_case(case: usize, path: &str) -> Outcome {
+    let what = WN3_WAITS[case];
+    let made = wn3_setup(case)?;
+    WN3_STATUS.store(u64::MAX, Ordering::SeqCst);
+    let t = new_thread(wn3_refused_waiter, case)?;
+    nap_ticks(8);
+    if case == 1 {
+        ensure_eq!(
+            st(sys::object_signal(made[made.len() - 1], 0, WN3_BIT)),
+            Some(S::Ok),
+            "signal"
+        );
+    } else if case == 4 {
+        sys::port_queue(made[made.len() - 1], 1, [0; 4]);
+    }
+    let ended = wait_signal(t, sig::TERMINATED, 3000, what);
+    // (a waiter that did not end is let go: it waits for memory)
+    sweep_stat(201, 0);
+    ended?;
+    let status = WN3_STATUS.load(Ordering::SeqCst);
+    let want = match case {
+        1 | 4 => S::Ok,
+        _ => S::TimedOut,
+    };
+    ensure_eq!(status, want.code() as i64 as u64, "{} ({})", what, path);
+    if case == 4 || case == 5 {
+        ensure_eq!(
+            WN3_A.load(Ordering::SeqCst),
+            1,
+            "{} ({}): delivered",
+            what,
+            path
+        );
+    }
+    sys::handle_close(t);
+    for h in made {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// WN3 (acceptance): a wait is never refused for memory: with every class-R allocation of the waiting thread refused (a `fault-alloc` kernel; without
+/// one the same waits run unarmed), each wait that sleeps ends as it says, on the hot path and on the full one.
+fn a_wait_is_never_refused_for_memory() -> Outcome {
+    for path in ["hot", "full"] {
+        for case in 0..WN3_WAITS.len() {
+            sweep_stat(444, u64::from(path == "full"));
+            let r = wn3_refused_case(case, path);
+            sweep_stat(201, 0);
+            r?;
+        }
+    }
+    if sweep_stat(203, 0) != 0 {
+        println!("suite: waits ran with the heap refusing");
+    }
+    Ok(())
+}
+
+/// A thread whose allocations are counted from the wake: armed never to fail, paused until the waker lets the count go.
+extern "C" fn wn3_counted_waiter(case: usize) -> ! {
+    core::hint::black_box([0u8; 1024]);
+    let deadline = sys::clock_get() + 20;
+    sweep_stat(208, u64::MAX);
+    sweep_stat(207, 1);
+    WN3_ASLEEP.store(1, Ordering::SeqCst);
+    let (status, _) = wn3_wait(case, deadline);
+    WN3_ALLOCS.store(sweep_stat(202, 0), Ordering::SeqCst);
+    sweep_stat(201, 0);
+    WN3_STATUS.store(status, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// WN3 (acceptance): a woken wait makes nothing: no allocation from the wake to the return (`object_wait` and `port_wait_many` on the full path).
+fn a_woken_wait_makes_no_allocation() -> Outcome {
+    if sweep_stat(203, 0) == 0 {
+        return Ok(());
+    }
+    for case in [1, 4] {
+        let made = wn3_setup(case)?;
+        WN3_STATUS.store(u64::MAX, Ordering::SeqCst);
+        WN3_ASLEEP.store(0, Ordering::SeqCst);
+        sweep_stat(444, 1);
+        let t = new_thread(wn3_counted_waiter, case)?;
+        while WN3_ASLEEP.load(Ordering::SeqCst) == 0 {
+            sys::thread_yield();
+        }
+        nap_ticks(15);
+        sweep_stat(207, 0);
+        if case == 1 {
+            ensure_eq!(
+                st(sys::object_signal(made[made.len() - 1], 0, WN3_BIT)),
+                Some(S::Ok),
+                "signal"
+            );
+        } else {
+            sys::port_queue(made[made.len() - 1], 1, [0; 4]);
+        }
+        let ended = wait_signal(t, sig::TERMINATED, 3000, WN3_WAITS[case]);
+        sweep_stat(201, 0);
+        ended?;
+        ensure_eq!(WN3_STATUS.load(Ordering::SeqCst), 0, "{}", WN3_WAITS[case]);
+        ensure_eq!(
+            WN3_ALLOCS.load(Ordering::SeqCst),
+            0,
+            "{}: allocations from the wake to the return",
+            WN3_WAITS[case]
+        );
+        sys::handle_close(t);
+        for h in made {
+            sys::handle_close(h);
+        }
+    }
+    Ok(())
+}
+
+static WN3_GO: AtomicU64 = AtomicU64::new(0);
+
+/// A thread that sleeps in `object_wait` on the event `arg` once it is told to.
+extern "C" fn wn3_sleeper(arg: usize) -> ! {
+    while WN3_GO.load(Ordering::SeqCst) == 0 {
+        sys::thread_yield();
+    }
+    WN3_ASLEEP.store(1, Ordering::SeqCst);
+    sys::object_wait(arg as u64, WN3_BIT, sys::clock_get() + 5000);
+    sys::thread_exit(0)
+}
+
+/// Yield until `ticks` have passed (no system call that takes a section).
+fn wn3_yield_for(ticks: u64) {
+    let until = sys::clock_get() + ticks;
+    while sys::clock_get() < until {
+        sys::thread_yield();
+    }
+}
+
+/// The one-hart body of `a_hart_keeps_its_spare_while_a_thread_sleeps`.
+fn wn3_spare_body() -> Outcome {
+    let e = event()?;
+    let spare = event()?;
+    WN3_GO.store(0, Ordering::SeqCst);
+    WN3_ASLEEP.store(0, Ordering::SeqCst);
+    let t = new_thread(wn3_sleeper, e as usize)?;
+    sweep_stat(444, 1);
+    // (this read leaves the hart with its spare)
+    let before = sweep_stat(445, 0);
+    WN3_GO.store(1, Ordering::SeqCst);
+    while WN3_ASLEEP.load(Ordering::SeqCst) == 0 {
+        sys::thread_yield();
+    }
+    wn3_yield_for(20);
+    sys::handle_close(spare);
+    let after = sweep_stat(445, 0);
+    sweep_stat(201, 0);
+    ensure_eq!(st(sys::object_signal(e, 0, WN3_BIT)), Some(S::Ok), "signal");
+    wait_signal(t, sig::TERMINATED, 3000, "the sleeper ends")?;
+    ensure_eq!(after, before, "a call after a thread slept made a section");
+    sys::handle_close(t);
+    sys::handle_close(e);
+    Ok(())
+}
+
+/// WN3 (acceptance): a thread asleep in a wait holds nothing of its hart's: the next call on the hart finds the spare section (on one hart, the
+/// others offline).
+fn a_hart_keeps_its_spare_while_a_thread_sleeps() -> Outcome {
+    if sweep_stat(203, 0) == 0 {
+        return Ok(());
+    }
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let mut n = 0;
+    while st(sys::hart_info(res, n)) == Some(S::Ok) {
+        n += 1;
+    }
+    for i in 1..n {
+        ensure_eq!(st(sys::hart_set_online(res, i, 0)), Some(S::Ok), "offline");
+    }
+    let r = wn3_spare_body();
+    sweep_stat(201, 0);
+    for i in 1..n {
+        sys::hart_set_online(res, i, 1);
+    }
+    r
 }
 
 /// IPF1 (acceptance): a read takes nothing until its copy has succeeded, also when the message was taken whole with its handles. A `channel_call`
@@ -35322,29 +35609,22 @@ fn port_wait_takes_packets_with_the_heap_refusing() -> Outcome {
             Some(S::TimedOut),
             "nothing on the empty port ({path})"
         );
-        // (on the full path the call's entry may still be refused for its own room, until WN3: nothing is taken then, so the call is made again,
-        // after one that makes the room; a refusal of the poll itself would come every time)
-        for _ in 0..4 {
-            let _ = sys::port_wait_many(empty, &mut buf, 0);
-            if refusing {
-                sweep_stat(208, 1);
-            }
-            r = sys::port_wait_many(p, &mut buf, 0);
-            let allocated = if refusing {
-                sweep_stat(201, 0);
-                sweep_stat(202, 0)
-            } else {
-                0
-            };
-            // (the hot path allocates nothing at all: not its copy either, so it does not leave for the full path for want of memory)
-            ensure!(
-                full || allocated == 0,
-                "the hot poll allocated {allocated} times"
-            );
-            if r.status == 0 {
-                break;
-            }
+        let _ = sys::port_wait_many(empty, &mut buf, 0);
+        if refusing {
+            sweep_stat(208, 1);
         }
+        r = sys::port_wait_many(p, &mut buf, 0);
+        let allocated = if refusing {
+            sweep_stat(201, 0);
+            sweep_stat(202, 0)
+        } else {
+            0
+        };
+        // (the hot path allocates nothing at all: not its copy either, so it does not leave for the full path for want of memory)
+        ensure!(
+            full || allocated == 0,
+            "the hot poll allocated {allocated} times"
+        );
         ensure_eq!((r.status, r.a1), (0, 20), "twenty packets ({path})");
         for (i, rec) in buf.iter().take(20).enumerate() {
             ensure_eq!(
@@ -80237,6 +80517,18 @@ pub fn app_main() -> i32 {
         (
             "port_wait_takes_packets_with_the_heap_refusing",
             port_wait_takes_packets_with_the_heap_refusing,
+        ),
+        (
+            "a_wait_is_never_refused_for_memory",
+            a_wait_is_never_refused_for_memory,
+        ),
+        (
+            "a_woken_wait_makes_no_allocation",
+            a_woken_wait_makes_no_allocation,
+        ),
+        (
+            "a_hart_keeps_its_spare_while_a_thread_sleeps",
+            a_hart_keeps_its_spare_while_a_thread_sleeps,
         ),
         (
             "port_wait_many_takes_a_batch_in_order",

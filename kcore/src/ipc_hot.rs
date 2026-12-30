@@ -1636,16 +1636,7 @@ fn port_hot(
     port: Handle,
     need: Rights,
 ) -> Result<ObjId, HotError> {
-    let id = resolve_in(
-        v.cells(),
-        table,
-        port,
-        Some(abi::info::kind::PORT),
-        need,
-        |_, _| (),
-    )?
-    .0
-    .id;
+    let id = port_named(v, table, port, need)?;
     let dead = v
         .with_q(id, |q| q.port.as_ref().map(|p| p.dead != NIL))
         .flatten()
@@ -1654,6 +1645,25 @@ fn port_hot(
         return Err(HotError::Full(Full::Prune));
     }
     Ok(id)
+}
+
+/// The port `port` names (with `need`).
+fn port_named(
+    v: &View<'_, KObj>,
+    table: &dyn Lookup,
+    port: Handle,
+    need: Rights,
+) -> Result<ObjId, HotError> {
+    Ok(resolve_in(
+        v.cells(),
+        table,
+        port,
+        Some(abi::info::kind::PORT),
+        need,
+        |_, _| (),
+    )?
+    .0
+    .id)
 }
 
 /// The items one round of a poll takes (WN4): a poll of more is several rounds, each taken, copied and committed (or put back) before the next, and each
@@ -1667,6 +1677,9 @@ pub struct PollRound {
     n: usize,
     /// How many items the ready list held when the round began.
     listed: usize,
+    /// The poll is the registry's own path's, which has pruned a slice of the port's dead bindings: those left do not refuse it (they are on no list it
+    /// takes from, and later calls prune them). A hot call's poll refuses any (`Full(Prune)`).
+    pub(crate) pruned: bool,
     /// This call's number on the port (`PortObj::polls`, 0 until its first round): kept from round to round.
     stamp: u32,
 }
@@ -1681,6 +1694,7 @@ impl PollRound {
         undo: [Undo::Packet(NIL); POLL_ROUND],
         n: 0,
         listed: 0,
+        pruned: false,
         stamp: 0,
     };
 
@@ -1805,7 +1819,11 @@ fn poll_prepare(
     max: usize,
     round: &mut PollRound,
 ) -> Result<(ObjId, usize), HotError> {
-    let port_obj = port_hot(v, table, port, Rights::WAIT)?;
+    let port_obj = if round.pruned {
+        port_named(v, table, port, Rights::WAIT)?
+    } else {
+        port_hot(v, table, port, Rights::WAIT)?
+    };
     let stamp = round.stamp;
     let (listed, stamp) = v
         .with_q(port_obj, |q| {

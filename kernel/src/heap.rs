@@ -998,6 +998,38 @@ pub mod faultalloc {
 
     static AT_PARK: AtomicU64 = AtomicU64::new(0); // the thread to arm at its next park, plus one
 
+    /// Every hot call takes the full path (WN3, `debug_stat` 444): the hot path's fallbacks are the only way a wait that sleeps reaches it, and a test
+    /// cannot make them at will.
+    static FULL_PATH: AtomicBool = AtomicBool::new(false);
+    /// Sections made since boot because a hart had no spare (`debug_stat` 445, WN3).
+    pub static SECTIONS_MADE: AtomicU64 = AtomicU64::new(0);
+
+    pub fn set_full_path(on: bool) {
+        FULL_PATH.store(on, Relaxed);
+    }
+
+    pub fn full_path() -> bool {
+        FULL_PATH.load(Relaxed)
+    }
+
+    static AT_WAIT_HALF: AtomicU64 = AtomicU64::new(0); // the thread to arm at its next `channel_reply_wait` wait half, plus one
+
+    /// Arm persistently, at the calling thread's next `channel_reply_wait` wait half (WN3: its write half may be refused, its wait may not).
+    pub fn arm_at_wait_half() {
+        AT_WAIT_HALF.store(crate::thread::current().saturating_add(1), Relaxed);
+    }
+
+    /// The calling thread's `channel_reply_wait` has sent its message and waits now.
+    pub fn at_wait_half() {
+        let me = crate::thread::current().saturating_add(1);
+        if AT_WAIT_HALF
+            .compare_exchange(me, 0, Relaxed, Relaxed)
+            .is_ok()
+        {
+            arm_persist(1);
+        }
+    }
+
     /// Arm persistently, at the calling thread's next park of a call (WN2: a call sleeps before it is parked, and a sleeper makes its rooms again when it
     /// wakes, waiting for the memory).
     pub fn arm_at_park() {
@@ -1035,8 +1067,10 @@ pub mod faultalloc {
     pub fn disarm() -> bool {
         ARMED.store(0, Relaxed);
         AT_PARK.store(0, Relaxed);
+        AT_WAIT_HALF.store(0, Relaxed);
         PAUSED.store(false, Relaxed);
         PERSIST.store(false, Relaxed);
+        FULL_PATH.store(false, Relaxed);
         FIRED.load(Relaxed)
     }
 

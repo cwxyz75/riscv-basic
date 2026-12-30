@@ -991,7 +991,7 @@ pub struct Section {
     /// KSC6, K25: a creation of this call was refused for want of room that garbage may hold (set where the refusal is made, read by the call's `room_decide`).
     pub(crate) short: bool,
     spares: ChunkVec<Notify>,
-    /// The section is a thread's own, made with the thread for its waits (WN2; WN3 is the first to run a call on one).
+    /// The section is a thread's own, made with the thread for its waits (WN2): a wait that can sleep runs on it (WN3).
     own_of_thread: bool,
 }
 
@@ -1011,7 +1011,8 @@ impl Section {
     }
 
     /// A thread's own section (WN2), made in its box (KT13: a section is built on no caller's frame): room for [`OWN_NOTES`] removed-handle notes and
-    /// references owed, reserved once; none for thread ids or ports.
+    /// references owed, reserved once; none for thread ids or ports, and it makes none (`own` false, WN3: its answer allocates nothing, so every wake
+    /// it collects goes on its chain, [`Answer::drain_wakes`]). Its view may not allocate under a lock ([`View::may_grow`]).
     ///
     /// # Errors
     /// `NoMem` when the heap has no room for the box or the two rooms.
@@ -1019,6 +1020,7 @@ impl Section {
     pub fn new_own() -> Result<crate::fbox::FBox<Section>, NoMem> {
         let mut s = crate::fbox::FBox::try_new_with(Section::new).map_err(|_| NoMem)?;
         s.own_of_thread = true;
+        s.ans.own = false;
         s.ans.gone.try_reserve(OWN_NOTES).map_err(|_| NoMem)?;
         s.ans.release.try_reserve(OWN_NOTES).map_err(|_| NoMem)?;
         Ok(s)
@@ -1088,9 +1090,12 @@ impl Section {
         self.fit_gone()
     }
 
-    /// The call is about to sleep: its room for wakes goes back to the heap until it wakes (`Answer::shrink_room`).
+    /// The call is about to sleep: its room for wakes goes back to the heap until it wakes (`Answer::shrink_room`). A thread's own section keeps what
+    /// it has (WN3): it is the thread's for its life, and a woken wait makes nothing.
     pub fn idle(&mut self) {
-        self.ans.shrink_room();
+        if !self.own_of_thread {
+            self.ans.shrink_room();
+        }
     }
 
     /// Empty the section for the next call (its room stays): what a finished call leaves is none of the next call's.
@@ -3346,6 +3351,10 @@ impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
     /// # Errors
     /// `NoMem` when the heap has no room for the section's buffers.
     pub fn obs_awake(&mut self) -> Result<(), NoMem> {
+        // (a thread's own section gave nothing back, and is never fitted: WN3)
+        if self.sec.own_of_thread {
+            return Ok(());
+        }
         self.sec.fit_call(&self.reg.shared)
     }
 

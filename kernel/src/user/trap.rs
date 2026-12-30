@@ -1533,6 +1533,21 @@ fn fault_alloc_stat(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
         }
         201 => return Some(u64::from(crate::heap::faultalloc::disarm())),
         202 => return Some(crate::heap::faultalloc::count()),
+        // (WN3) 444: every hot call takes the full path (`a2` = 1) until 201 or 444 with 0; 445: the sections made since boot
+        444 => {
+            crate::heap::faultalloc::set_full_path(a[2] != 0);
+            return Some(0);
+        }
+        // (WN3) 446: every class-R allocation is refused from the calling thread's next `channel_reply_wait` wait half on
+        446 => {
+            crate::heap::faultalloc::arm_at_wait_half();
+            return Some(0);
+        }
+        445 => {
+            return Some(
+                crate::heap::faultalloc::SECTIONS_MADE.load(core::sync::atomic::Ordering::Relaxed),
+            )
+        }
         // (WN2) 443: every class-R allocation is refused from the calling thread's next park of a call on
         443 => {
             crate::heap::faultalloc::arm_at_park();
@@ -2451,9 +2466,21 @@ fn dispatch_and_retry(
 }
 
 /// The context of a call that runs with no `OBJ0` (ORG4), made into `cx`; the call is refused (a process that is being torn down, no memory for its section) with the
-/// status. A frame of its own (KT13).
+/// status. A wait that can sleep and moves no handle runs on its thread's own section and is not refused (WN3). A frame of its own (KT13).
 #[inline(never)]
 fn begin_cx(n: usize, a: &[u64; 6], cx: &mut Option<super::call::CallCx>) -> Result<(), Status> {
+    // (negative control `fault-wait-on-hart-section`: a wait takes the hart's section as any call does, is refused for memory and waits for it to wake)
+    if matches!(
+        n,
+        nr::OBJECT_WAIT | nr::OBJECT_WAIT_BYTES | nr::PORT_WAIT_MANY
+    ) && !cfg!(feature = "fault-wait-on-hart-section")
+    {
+        *cx = super::call::CallCx::own();
+        if cx.is_some() {
+            return Ok(());
+        }
+        debug_assert!(false, "a user thread in a wait has its own section");
+    }
     if free_of_obj0(n, a) || mem_route(n, a) {
         *cx = Some(super::call::CallCx::new()?);
     }
