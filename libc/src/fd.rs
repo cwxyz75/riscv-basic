@@ -1511,9 +1511,16 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
                 errno::set(9);
                 return -1;
             }
-            let h = s.h;
+            let (h, tty) = (s.h, s.tty);
             let gate = s.flags.gate();
             drop(s); // (as in `read`)
+                     // (SGN11: a background write under `TOSTOP` is SIGTTOU)
+            if tty {
+                if let Err(e) = crate::jobctl::check(h, true) {
+                    errno::set(e);
+                    return -1;
+                }
+            }
             write_stream(h, data, false, gate)
         }
         Entry::Socket(s) => crate::socket::send_signalling(s, data, false, None, false),
@@ -1685,9 +1692,16 @@ pub(crate) fn writev_entry(fd: c_int, iov: &[[u64; 2]]) -> Option<isize> {
                 errno::set(9);
                 return Some(-1);
             }
-            let h = s.h;
+            let (h, tty) = (s.h, s.tty);
             let gate = s.flags.gate();
             drop(s); // (as in `read`)
+                     // (SGN11, as `write`)
+            if tty {
+                if let Err(e) = crate::jobctl::check(h, true) {
+                    errno::set(e);
+                    return Some(-1);
+                }
+            }
             Some(write_streamv(h, iov, false, gate))
         }
         Entry::Socket(s) => Some(crate::socket::send_signallingv(s, iov, false, None, false)),
@@ -3319,8 +3333,7 @@ unsafe fn read_stream(
     gate: crate::descflags::Gate,
     pair: bool,
 ) -> isize {
-    let tty = fd == 0 && is_tty(0);
-    if !tty {
+    if !is_tty(fd) {
         // (nothing to look at: straight into the caller's buffer, so that a pipe read allocates nothing)
         let out = core::slice::from_raw_parts_mut(buf, n.min(CHUNK));
         return match crate::sig::stream_read(h, out, gate, pair) {
@@ -3345,41 +3358,49 @@ unsafe fn read_stream(
     // (VTIME is counted from the call, not from each retry after a lost race)
     let vtime_deadline =
         rt::sys::clock_get() + u64::from(crate::term::TERM_VTIME.load(Ordering::Relaxed)) * 100;
+    let iov = [[seen.as_mut_ptr() as u64, want as u64]];
+    const ENDS: u32 =
+        rt::abi::signals::READABLE | rt::abi::signals::PEER_CLOSED | rt::abi::signals::WRITE_CLOSED;
     loop {
-        // a terminal in non-canonical mode with VMIN = 0: the read gives up after VTIME tenths of a second (at once for 0)
-        if crate::term::TERM_RAWISH.load(Ordering::Relaxed) != 0
-            && crate::term::TERM_VMIN.load(Ordering::Relaxed) == 0
-            && gate.flags() & NONBLOCK == 0
-        {
-            match crate::sig::wait_any(
-                &[(
-                    h,
-                    rt::abi::signals::READABLE | rt::abi::signals::PEER_CLOSED,
-                )],
-                vtime_deadline,
-                true,
-            ) {
-                crate::sig::Wait::Timeout => return 0,
-                crate::sig::Wait::Interrupted => {
-                    errno::set(4);
-                    return -1;
-                }
-                crate::sig::Wait::NoRoom => {
-                    errno::set(12);
-                    return -1;
-                }
-                crate::sig::Wait::Ready(_) => {}
-            }
-        }
-        // the wait: a peek that blocks as a read does (nothing is taken), for something to be there
-        let iov = [[seen.as_mut_ptr() as u64, want as u64]];
-        match crate::sig::stream_readv(h, &iov, true, false, gate, false) {
-            Err(e) if e == 4 || e == 11 || e == 12 => {
-                errno::set(e); // EINTR, EAGAIN or ENOMEM
+        // (SGN11: from the background the read is SIGTTIN, or EIO; it is looked at again after every wait, and before the take)
+        let wake = match crate::jobctl::check(h, false) {
+            Ok(w) => w,
+            Err(e) => {
+                errno::set(e);
                 return -1;
             }
-            Ok(0) | Err(_) => return 0,
-            Ok(_) => {}
+        };
+        // is something there: a peek that does not wait (nothing is taken)
+        let there = rt::sys::socket_xferv(h, false, &iov, rt::abi::socket_read_flags::PEEK);
+        match there.status() {
+            Some(Status::Ok) if there.a1 != 0 => {}
+            Some(Status::ShouldWait) => {
+                if gate.flags() & NONBLOCK != 0 {
+                    errno::set(11); // EAGAIN
+                    return -1;
+                }
+                // (a terminal in non-canonical mode with VMIN = 0: the read gives up after VTIME tenths of a second, at once for 0)
+                let timed = crate::term::TERM_RAWISH.load(Ordering::Relaxed) != 0
+                    && crate::term::TERM_VMIN.load(Ordering::Relaxed) == 0;
+                let deadline = if timed { vtime_deadline } else { u64::MAX };
+                match crate::sig::wait_any(&[(h, ENDS | wake)], deadline, true) {
+                    crate::sig::Wait::Timeout => return 0,
+                    crate::sig::Wait::Interrupted => {
+                        errno::set(4);
+                        return -1;
+                    }
+                    crate::sig::Wait::NoRoom => {
+                        errno::set(12);
+                        return -1;
+                    }
+                    crate::sig::Wait::Ready(_) => continue,
+                }
+            }
+            Some(Status::InvalidArgs) => {
+                errno::set(14);
+                return -1;
+            }
+            _ => return 0,
         }
         // the take: look again and take up to the cut, with no wait, one reader of this process at a time
         let _one = TTY_READ.lock();

@@ -34,6 +34,9 @@
 //! | `TERMINAL` | a root-scope process (`sessiond`) | the server's end of the terminal's channel ([`ttysig`]) | `a`: the PID of a session leader: its session gets the terminal (`TIOCSCTTY`), its group the foreground | |
 //! | `TCSETPGRP` | a process | | `a`: a group of the caller's session: it is the terminal's foreground group; flags [`tcset`] | |
 //! | `TCGETPGRP` | a process | | | `a`: the foreground group (0: not in view) |
+//! | `TTYPAGE` | a process | | | the reply's handle: the terminal's page ([`ttypage`]), to map and read |
+//! | `TTYCHECK` | a process | | flags [`ttycheck`] | status [`status::BACKGROUND`]: SIGTTIN or SIGTTOU was sent to the caller's group |
+//! | `TTYSET` | a process | | `a`: `TOSTOP`, 0 or 1 | |
 //! | `EXEC_PREPARE` | a process | the server's end of the new program's connection | | |
 //! | `EXEC_COMMIT` | a process | the new process (with `BIND`'s rights), then its strings' VMO with [`exec::STRINGS`] | `flags`; `a`: argc, `b`: envc, `x[0]`: the new program's blocked set, `x[1]`: the signals the caller had taken and not delivered, `x[2]`: the strings' bytes | |
 //! | `EXEC_ABORT` | a process | | | |
@@ -132,6 +135,12 @@ pub mod op {
     pub const TERMINAL: u16 = 32;
     pub const TCSETPGRP: u16 = 33;
     pub const TCGETPGRP: u16 = 34;
+    /// The terminal's page (SGN11).
+    pub const TTYPAGE: u16 = 35;
+    /// May a background caller read or write the terminal (SGN11)?
+    pub const TTYCHECK: u16 = 36;
+    /// Set the terminal's `TOSTOP` flag (SGN11).
+    pub const TTYSET: u16 = 37;
 }
 
 /// **The terminal's channel** (SGN10): one end is `consoled`'s, the other `pidd`'s ([`op::TERMINAL`]). No message is written on it. `consoled`
@@ -324,6 +333,44 @@ pub mod status {
     pub const BACKGROUND: i32 = 12;
     /// `TCSETPGRP` from an orphaned background group, which no signal could ever set going again (EIO).
     pub const ORPHANED: i32 = 13;
+}
+
+/// **The terminal's page** (SGN11): 32-bit words `pidd` writes and every process of the terminal's session may map and read. A terminal client
+/// compares [`ttypage::FG`] with its own group before a read (and a write under [`ttypage::TOSTOP`]): an agreement, as job control is, not a lock.
+pub mod ttypage {
+    /// The foreground group (0: none).
+    pub const FG: usize = 0;
+    /// Counts the changes of [`FG`]: written after it, read before it.
+    pub const GEN: usize = 4;
+    /// Whether a background write stops the job.
+    pub const TOSTOP: usize = 8;
+    pub const BYTES: usize = 12;
+}
+
+/// **The terminal's generation bits** (SGN11): `pidd` sets the one of [`ttygen::bit`] (clearing the rest) on `consoled`'s end of the terminal's
+/// channel after each change of the foreground group, and `consoled` mirrors it on the clients' end of the terminal socket. A reader asleep on the
+/// socket waits also for [`ttygen::wake`], and so looks at the page again.
+pub mod ttygen {
+    /// Every user bit of a channel or socket.
+    pub const ALL: u32 = 0xff00_0000;
+
+    /// The bit of generation `gen`.
+    pub const fn bit(gen: u32) -> u32 {
+        1 << (24 + gen % 8)
+    }
+
+    /// What a reader that read generation `gen` and saw `seen` of the bits on its end before that waits for: a bit that neither names.
+    pub const fn wake(gen: u32, seen: u32) -> u32 {
+        ALL & !bit(gen) & !seen
+    }
+}
+
+/// Flags of [`op::TTYCHECK`].
+pub mod ttycheck {
+    /// A write (SIGTTOU, only under `TOSTOP`); without it a read (SIGTTIN).
+    pub const WRITE: u16 = 1;
+    /// The calling thread blocks the signal: a read is then refused and a write let through.
+    pub const BLOCKS: u16 = 2;
 }
 
 /// Flags of [`op::TCSETPGRP`].

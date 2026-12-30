@@ -47,6 +47,7 @@ const K_TTY: u64 = 3;
 const K_TTY_W: u64 = 4;
 const K_CTL: u64 = 5;
 const K_TERM: u64 = 6;
+const K_GEN: u64 = 7;
 /// What the terminal remembers of its recent output, to show a backend that attaches later.
 const SCROLL_CAP: usize = 8 * 1024;
 
@@ -266,6 +267,25 @@ impl Console {
             self.query_deadline = None;
             self.event(ctl::Event::Resize { cols, rows });
         }
+    }
+
+    /// The process server rang the foreground group's generation on the terminal's channel (SGN11): the bit is set on the clients' end of the
+    /// terminal socket, where a reader that looked at the terminal's page before this waits for it and looks again. The binding is for one
+    /// packet, of the bits that are not up now (they are on this end, which only the server's side can lower).
+    fn on_gen(&self) {
+        use proto::pid::ttygen;
+        let Some(k) = self.keys else {
+            return;
+        };
+        let now = sys::object_signals(k).a1 as u32 & ttygen::ALL;
+        if now != 0 {
+            sys::object_signal_peer(self.tty_sock, ttygen::ALL, now);
+        }
+        self.watch_gen(k, ttygen::ALL & !now);
+    }
+
+    fn watch_gen(&self, keys: u64, mask: u32) {
+        sys::port_bind_flags(self.port, keys, mask, K_GEN, rt::abi::port_flags::ONESHOT);
     }
 
     /// Have the process server signal the foreground group (`proto::pid::ttysig`). The bits are kept until it takes them: nothing
@@ -546,6 +566,9 @@ pub fn app_main() -> i32 {
     if let Some(t) = c.term_ch {
         c.bind(K_TERM, t, signals::READABLE | signals::PEER_CLOSED);
     }
+    if let Some(k) = c.keys {
+        c.watch_gen(k, proto::pid::ttygen::ALL);
+    }
     loop {
         let mut deadline = u64::MAX;
         if let Some(q) = c.query_deadline {
@@ -559,6 +582,10 @@ pub fn app_main() -> i32 {
                     K_SERIAL => c.on_serial(),
                     K_TTY => c.on_tty(),
                     K_TERM => c.on_term(),
+                    K_GEN => {
+                        c.on_gen();
+                        true
+                    }
                     K_CTL => {
                         if observed & signals::READABLE != 0 {
                             c.on_ctl();

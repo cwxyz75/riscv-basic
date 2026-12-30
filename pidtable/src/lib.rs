@@ -18,7 +18,7 @@
 #![forbid(unsafe_code)]
 
 use core::cell::Cell;
-use falloc::{FMap, FSet, NoMemory};
+use falloc::{FMap, FSet, FVec, NoMemory, Reserved};
 
 mod queue;
 use queue::RT_COUNT;
@@ -115,16 +115,17 @@ pub enum Tcset {
 /// What is queued for a group's members (`Group::due`).
 mod due {
     /// SIGHUP, then SIGCONT to a stopped member (a hang-up).
-    pub const HUP: u8 = 1;
-    pub const INT: u8 = 2;
-    pub const QUIT: u8 = 4;
-    pub const TSTP: u8 = 8;
-    pub const KILL: u8 = 16;
-    pub const TTOU: u8 = 32;
+    pub const HUP: u16 = 1;
+    pub const INT: u16 = 2;
+    pub const QUIT: u16 = 4;
+    pub const TSTP: u16 = 8;
+    pub const KILL: u16 = 16;
+    pub const TTOU: u16 = 32;
     /// Look for a member that keeps the group from being orphaned.
-    pub const CHECK: u8 = 64;
+    pub const CHECK: u16 = 64;
     /// It is orphaned with stopped members: SIGHUP, then SIGCONT, to every member.
-    pub const ORPHAN: u8 = 128;
+    pub const ORPHAN: u16 = 128;
+    pub const TTIN: u16 = 256;
 }
 
 /// The most members [`Table::tcsetpgrp`] looks at to see whether the caller's group is orphaned.
@@ -354,8 +355,8 @@ struct Group {
     stopped: u32,
     /// The signals queued for its members ([`due`]) and those being given now, the last member served, and its place on the queue of
     /// groups with something due (`Table::due_head`).
-    due: u8,
-    doing: u8,
+    due: u16,
+    doing: u16,
     cursor: Pid,
     on_queue: bool,
     queue: Link<Pid>,
@@ -387,6 +388,10 @@ struct Session {
     /// Its controlling terminal (0: none) and the terminal's foreground group.
     term: TermId,
     fg: Pid,
+    /// Whether a background write to the terminal stops the job.
+    tostop: bool,
+    /// The terminal is in [`Table::changed`].
+    noted: bool,
 }
 
 struct Scope {
@@ -438,6 +443,8 @@ pub struct Table<T, Q = NoStash> {
     /// The terminals, each with its session.
     terminals: FMap<TermId, Pid>,
     next_term: TermId,
+    /// The terminals whose foreground group or `TOSTOP` changed since [`Table::take_changed`] last named them (room for each is made with it).
+    changed: FVec<TermId>,
     /// The groups with signals to give.
     due_head: Pid,
     due_tail: Pid,
@@ -490,6 +497,7 @@ impl<T, Q: Stash> Table<T, Q> {
             ready_tail: 0,
             terminals: FMap::new(),
             next_term: 1,
+            changed: FVec::new(),
             due_head: 0,
             due_tail: 0,
         };
@@ -523,6 +531,8 @@ impl<T, Q: Stash> Table<T, Q> {
                 starter_serial: 0,
                 term: 0,
                 fg: 0,
+                tostop: false,
+                noted: false,
             },
         );
         let mut members = FSet::new();
@@ -791,6 +801,8 @@ impl<T, Q: Stash> Table<T, Q> {
                     starter_serial,
                     term: 0,
                     fg: 0,
+                    tostop: false,
+                    noted: false,
                 },
             );
             let _ = self
@@ -1196,8 +1208,8 @@ impl<T, Q: Stash> Table<T, Q> {
             return;
         };
         // (the number is free again: a terminal that still held it would reach whatever group, of whatever session, gets it next)
-        if let Some(s) = self.sessions.get_mut(&g.sid).filter(|s| s.fg == pgid) {
-            s.fg = 0;
+        if self.sessions.get(&g.sid).is_some_and(|s| s.fg == pgid) {
+            self.set_fg(g.sid, 0);
         }
         if g.link.prev != 0 {
             if let Some(x) = self.groups.get_mut(&g.link.prev) {
@@ -1855,6 +1867,8 @@ impl<T, Q: Stash> Table<T, Q> {
                 starter_serial,
                 term: 0,
                 fg: 0,
+                tostop: false,
+                noted: false,
             },
         );
         let _ = self
@@ -1911,12 +1925,14 @@ impl<T, Q: Stash> Table<T, Q> {
             return Err(Error::Permission);
         }
         self.terminals.reserve(1)?;
+        self.changed.try_reserve(self.terminals.len() + 1)?;
         let term = self.next_term;
         self.next_term += 1;
         let _ = self.terminals.insert_reserved(term, leader);
         if let Some(s) = self.sessions.get_mut(&leader) {
-            (s.term, s.fg) = (term, leader);
+            (s.term, s.fg, s.tostop, s.noted) = (term, leader, false, false);
         }
+        self.note_tty(leader);
         Ok(term)
     }
 
@@ -1935,9 +1951,104 @@ impl<T, Q: Stash> Table<T, Q> {
             return;
         };
         let (term, fg) = (s.term, s.fg);
-        (s.term, s.fg) = (0, 0);
+        self.note_tty(sid);
+        if let Some(s) = self.sessions.get_mut(&sid) {
+            (s.term, s.fg) = (0, 0);
+        }
         self.terminals.remove(&term);
         self.queue_due(fg, due::HUP);
+    }
+
+    /// The terminal of `sid` is to be named by [`Table::take_changed`].
+    fn note_tty(&mut self, sid: Pid) {
+        let Some(s) = self
+            .sessions
+            .get_mut(&sid)
+            .filter(|s| s.term != 0 && !s.noted)
+        else {
+            return;
+        };
+        s.noted = true;
+        let term = s.term;
+        // (room was made as the terminal was)
+        self.changed.try_push(term).reserved();
+    }
+
+    fn set_fg(&mut self, sid: Pid, fg: Pid) {
+        let Some(s) = self.sessions.get_mut(&sid).filter(|s| s.fg != fg) else {
+            return;
+        };
+        s.fg = fg;
+        self.note_tty(sid);
+    }
+
+    /// A terminal whose foreground group or `TOSTOP` has changed (or that its session has lost) since it was last named.
+    pub fn take_changed(&mut self) -> Option<TermId> {
+        let term = self.changed.pop()?;
+        if let Some(&sid) = self.terminals.get(&term) {
+            if let Some(s) = self.sessions.get_mut(&sid) {
+                s.noted = false;
+            }
+        }
+        Some(term)
+    }
+
+    /// The terminal's foreground group (0: none) and `TOSTOP`; both 0 for a terminal no session has.
+    pub fn tty_state(&self, term: TermId) -> (Pid, bool) {
+        self.terminals
+            .get(&term)
+            .and_then(|sid| self.sessions.get(sid))
+            .map_or((0, false), |s| (s.fg, s.tostop))
+    }
+
+    /// The caller's controlling terminal.
+    pub fn tty_of(&self, caller: Pid) -> Result<TermId, Error> {
+        let sid = self.entry(caller).ok_or(Error::NoProcess)?.sid;
+        let s = self.sessions.get(&sid).filter(|s| s.term != 0);
+        s.map(|s| s.term).ok_or(Error::NoTerminal)
+    }
+
+    /// `caller` sets its terminal's `TOSTOP`.
+    pub fn set_tostop(&mut self, caller: Pid, on: bool) -> Result<(), Error> {
+        let sid = self.entry(caller).ok_or(Error::NoProcess)?.sid;
+        let s = self.sessions.get_mut(&sid).filter(|s| s.term != 0);
+        let s = s.ok_or(Error::NoTerminal)?;
+        if s.tostop != on {
+            s.tostop = on;
+            self.note_tty(sid);
+        }
+        Ok(())
+    }
+
+    /// May `caller` read (or `write`) its terminal (POSIX)? `Ok(false)`: yes. `Ok(true)`: it is in the background, SIGTTIN (SIGTTOU) is queued for
+    /// its group and it asks again once it goes on. `Orphaned`: it is refused (EIO), its group being orphaned, or a read with SIGTTIN ignored or
+    /// blocked (`blocks`, as [`Table::tcsetpgrp`]'s). A write needs `TOSTOP` to be stopped, and ignoring or blocking SIGTTOU lets it through.
+    pub fn tty_check(&mut self, caller: Pid, write: bool, blocks: bool) -> Result<bool, Error> {
+        let e = self.entry(caller).ok_or(Error::NoProcess)?;
+        let (sig, what) = if write {
+            (SIGTTOU, due::TTOU)
+        } else {
+            (SIGTTIN, due::TTIN)
+        };
+        let quiet = blocks || (e.ignored | e.blocked) & bit(sig) != 0;
+        let (sid, own) = (e.sid, e.pgid);
+        let s = self.sessions.get(&sid).filter(|s| s.term != 0);
+        let (fg, tostop) = s.map(|s| (s.fg, s.tostop)).ok_or(Error::NoTerminal)?;
+        if own == fg || (write && (!tostop || quiet)) {
+            return Ok(false);
+        }
+        if quiet || self.orphaned(caller, own) {
+            return Err(Error::Orphaned);
+        }
+        // (one that is on its way is not sent again, or the group would stop anew just after it went on)
+        if self
+            .groups
+            .get(&own)
+            .is_some_and(|g| (g.due | g.doing) & what == 0)
+        {
+            self.queue_due(own, what);
+        }
+        Ok(true)
     }
 
     /// The terminal's session and foreground group.
@@ -1996,9 +2107,7 @@ impl<T, Q: Stash> Table<T, Q> {
             }
             return Ok(Tcset::Background);
         }
-        if let Some(s) = self.sessions.get_mut(&sid) {
-            s.fg = pgrp;
-        }
+        self.set_fg(sid, pgrp);
         Ok(Tcset::Set(term))
     }
 
@@ -2098,7 +2207,7 @@ impl<T, Q: Stash> Table<T, Q> {
         }
     }
 
-    fn queue_due(&mut self, pgid: Pid, what: u8) {
+    fn queue_due(&mut self, pgid: Pid, what: u16) {
         let tail = self.due_tail;
         let Some(g) = self.groups.get_mut(&pgid) else {
             return;
@@ -2197,7 +2306,7 @@ impl<T, Q: Stash> Table<T, Q> {
     }
 
     /// The signals of `doing` for one member: an end of the process wins over a stop or a going on.
-    fn serve(&mut self, pid: Pid, doing: u8) -> Act {
+    fn serve(&mut self, pid: Pid, doing: u16) -> Act {
         let mut act = Act::Nothing;
         let mut take = |a: Act| {
             if !matches!(act, Act::Kill(_)) && a != Act::Nothing {
@@ -2211,6 +2320,7 @@ impl<T, Q: Stash> Table<T, Q> {
             (due::INT, SIGINT),
             (due::QUIT, SIGQUIT),
             (due::TSTP, SIGTSTP),
+            (due::TTIN, SIGTTIN),
             (due::TTOU, SIGTTOU),
             (due::KILL, SIGKILL),
         ] {

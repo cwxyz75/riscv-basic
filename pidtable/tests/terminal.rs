@@ -377,3 +377,77 @@ fn a_reservation_ended_unused_can_leave_a_stopped_group_orphaned() {
     assert!(t.end_reserved(held, r, 1));
     assert!(!drain(&mut t).is_empty(), "SIGHUP and SIGCONT to the group");
 }
+
+#[test]
+fn a_background_read_is_sigttin_and_a_write_only_under_tostop() {
+    let mut t = Table::new(()).unwrap();
+    let (starter, sh, term) = shell(&mut t);
+    let a = job(&mut t, sh, 2);
+    // (the leader's group is in front)
+    assert_eq!(t.tty_check(sh, false, false), Ok(false));
+    assert_eq!(t.tty_check(starter, false, false), Err(Error::NoTerminal));
+    assert_eq!(t.tty_check(a[0], false, false), Ok(true));
+    // (asked twice before it is served: one signal each)
+    assert_eq!(t.tty_check(a[1], false, false), Ok(true));
+    assert_eq!(drain(&mut t), [(a[0], Act::Suspend), (a[1], Act::Suspend)]);
+    for &p in &a {
+        t.signal(sh, p, CONT).unwrap();
+    }
+    drain(&mut t);
+    // (a write goes through without `TOSTOP`)
+    assert_eq!(t.tty_check(a[0], true, false), Ok(false));
+    while t.take_changed().is_some() {}
+    t.set_tostop(sh, true).unwrap();
+    assert_eq!(t.take_changed(), Some(term));
+    assert_eq!(t.tty_state(term), (sh, true));
+    assert_eq!(t.tty_check(a[0], true, false), Ok(true));
+    assert_eq!(drain(&mut t).len(), 2);
+    // (ignored or blocked: a read is refused, a write goes through)
+    assert_eq!(t.tty_check(a[0], false, true), Err(Error::Orphaned));
+    assert_eq!(t.tty_check(a[0], true, true), Ok(false));
+    t.set_sets(a[0], 0, bit(21) | bit(TTOU), 0).unwrap();
+    assert_eq!(t.tty_check(a[0], false, false), Err(Error::Orphaned));
+    assert_eq!(t.tty_check(a[0], true, false), Ok(false));
+    // (in front, nothing is asked)
+    t.tcsetpgrp(sh, a[0], false).unwrap();
+    assert_eq!(t.tty_check(a[0], false, false), Ok(false));
+}
+
+#[test]
+fn a_read_from_an_orphaned_background_group_is_refused() {
+    let mut t = Table::new(()).unwrap();
+    let (_, sh, _) = shell(&mut t);
+    let sub = job(&mut t, sh, 1)[0];
+    let kid = run(&mut t, sub, flags::FORK);
+    t.setpgid(sub, kid, 0).unwrap();
+    assert_eq!(t.tty_check(kid, false, false), Ok(true));
+    drain(&mut t);
+    t.exit(sub, 0, &mut |_, _| {});
+    settle(&mut t);
+    assert_eq!(t.tty_check(kid, false, false), Err(Error::Orphaned));
+}
+
+#[test]
+fn each_change_of_the_foreground_is_named_once_until_it_is_taken() {
+    let mut t = Table::new(()).unwrap();
+    let (_, sh, term) = shell(&mut t);
+    assert_eq!(t.take_changed(), Some(term));
+    assert_eq!(t.take_changed(), None);
+    let a = job(&mut t, sh, 1)[0];
+    t.tcsetpgrp(sh, a, false).unwrap();
+    t.tcsetpgrp(sh, sh, false).unwrap_or(Tcset::Set(term));
+    t.tcsetpgrp(sh, a, false).unwrap_or(Tcset::Set(term));
+    assert_eq!(t.take_changed(), Some(term));
+    assert_eq!(t.take_changed(), None);
+    // (the same group again is no change)
+    t.tcsetpgrp(a, a, false).unwrap();
+    assert_eq!(t.take_changed(), None);
+    // (the foreground group goes, and with the leader the terminal)
+    t.exit(a, 0, &mut |_, _| {});
+    t.reap(sh, a, &mut |_, _| {});
+    assert_eq!(t.take_changed(), Some(term));
+    assert_eq!(t.tty_state(term), (0, false));
+    t.exit(sh, 0, &mut |_, _| {});
+    assert_eq!(t.take_changed(), Some(term));
+    assert_eq!(t.tty_state(term), (0, false));
+}
