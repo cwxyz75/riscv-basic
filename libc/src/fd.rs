@@ -2098,6 +2098,8 @@ pub(crate) struct Passing {
     pub(crate) cwd: Option<(Vec<u8>, u64)>,
     /// `exec` only: `alarm`'s next expiry on the monotonic clock and its interval, which the program takes over (ns).
     pub(crate) alarm: Option<(u64, u64)>,
+    /// `exec` only: what turns the wall-clock timerfds that cross, each with a number of its descriptor.
+    pub(crate) walls: Vec<(u32, crate::ptimer::Fd)>,
 }
 
 impl Drop for Passing {
@@ -2237,6 +2239,7 @@ impl Spawned {
             cwd: None,
             keep: None,
             alarm: None,
+            walls: Vec::new(),
         };
         let own = self.cwd.as_ref().map(|(c, h)| (c.clone(), *h));
         let (comps, h) = match own {

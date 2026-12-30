@@ -42,7 +42,11 @@ fn name(b: &Body<'_>) -> String {
         Body::EpollRegs { set, regs } => format!("regs {set} {}", regs.len()),
         Body::Alias { of } => format!("alias {of}"),
         Body::Cwd { path } => format!("cwd {}", String::from_utf8_lossy(path)),
-        Body::Kept { .. } | Body::LockOwner { .. } | Body::LockToken | Body::Listening { .. } => {
+        Body::Kept { .. }
+        | Body::LockOwner { .. }
+        | Body::LockToken
+        | Body::Listening { .. }
+        | Body::TimerWall { .. } => {
             format!("{b:?}")
         }
         Body::Alarm { value, period } => format!("alarm {value} {period}"),
@@ -250,6 +254,37 @@ fn the_alarm_left_reads_back_and_a_short_one_is_refused() {
             &mut |_| panic!("a record with no time left"),
             &mut |_| {},
         );
+    }
+}
+
+#[test]
+fn a_wall_clock_timer_reads_back_as_written() {
+    let body = |cancel_on_set, cancelled| Body::TimerWall {
+        at: 7,
+        generation: 3,
+        offset: -5,
+        ppb: -400,
+        period: 1_000_000,
+        cancel_on_set,
+        cancelled,
+        next: u64::MAX - 1,
+    };
+    for (on_set, done) in [(false, false), (true, false), (true, true)] {
+        let mut w = Writer::new();
+        w.process(&body(on_set, done), &[]).unwrap();
+        let mut got = Vec::new();
+        for m in &w.finish().unwrap() {
+            Decoder::new().message(
+                &m.bytes,
+                &m.handles,
+                &mut |e| {
+                    got.push(format!("{:?}", e.body));
+                    Ok(())
+                },
+                &mut |_| panic!("nothing to close"),
+            );
+        }
+        assert_eq!(got, [format!("{:?}", body(on_set, done))]);
     }
 }
 

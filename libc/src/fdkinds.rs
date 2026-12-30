@@ -783,6 +783,14 @@ fn timer_of(fd: c_int) -> Result<(Arc<Special>, u64), c_int> {
     }
 }
 
+/// The handle of the timer of a timerfd.
+pub(crate) fn timer_handle(f: &Special) -> Option<u64> {
+    match f.kind {
+        Kind::Timer(h) => Some(h),
+        _ => None,
+    }
+}
+
 /// What is left of the timer and its period.
 fn setting(h: u64) -> Itimerspec {
     let mut s = Itimerspec {

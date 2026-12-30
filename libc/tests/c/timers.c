@@ -2,6 +2,7 @@
 // reads what it prints. `step` sets the clock, so it runs with a clock service of the test's own.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <signal.h>
@@ -435,6 +436,57 @@ static int step_test(void) {
     return 0;
 }
 
+/* Two absolute wall-clock timerfds live through a failed `exec` and then one that succeeds; then the clock is stepped, by a child forked before. As Linux: the
+ * one fires at its time by the new clock, and the one that asked is cancelled. */
+static int stepexec_test(const char *self) {
+    int go[2];
+    CHECK(pipe(go) == 0);
+    long long at = ns_on(CLOCK_REALTIME) + 600 * SEC;
+    pid_t p = fork();
+    CHECK(p >= 0);
+    if (p == 0) {
+        char c;
+        close(go[1]);
+        CHECK(read(go[0], &c, 1) == 1);
+        set_clock(at - 200 * MS);
+        _exit(0);
+    }
+    struct itimerspec s = {{0, 0}, ts(at)};
+    int a = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK), b = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK);
+    CHECK(a >= 0 && timerfd_settime(a, TFD_TIMER_ABSTIME, &s, 0) == 0);
+    CHECK(b >= 0 && timerfd_settime(b, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &s, 0) == 0);
+    CHECK(dup2(a, 20) == 20 && dup2(b, 21) == 21 && dup2(go[1], 22) == 22);
+    CHECK(close(a) == 0 && close(b) == 0 && close(go[0]) == 0 && close(go[1]) == 0);
+    char when[32], child[16];
+    snprintf(when, sizeof when, "%lld", at);
+    snprintf(child, sizeof child, "%d", (int)p);
+    char *none[] = {(char *)"nothing", 0};
+    execv("/bin/nosuch", none);
+    /* (the alarm goes to the program too: with it and the timerfds, the program still hears the process server, as its `waitpid` shows) */
+    alarm(50);
+    char *av[] = {(char *)"ctest", (char *)"timers", (char *)"stepexeced", when, child, 0};
+    execv(self, av);
+    CHECK(0);
+    return 1;
+}
+static int stepexeced_test(long long at, pid_t setter) {
+    uint64_t n;
+    int status;
+    struct pollfd a = {20, POLLIN, 0}, b = {21, POLLIN, 0};
+    CHECK(read(20, &n, sizeof n) == -1 && errno == EAGAIN);
+    CHECK(write(22, "g", 1) == 1);
+    CHECK(waitpid(setter, &status, 0) == setter && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    /* (ten minutes off before the step: the bound only tells a wake at the step from no wake) */
+    CHECK(poll(&a, 1, 20000) == 1);
+    CHECK(read(20, &n, sizeof n) == sizeof n && n == 1);
+    CHECK(ns_on(CLOCK_REALTIME) >= at);
+    printf("a step after exec fires the inherited realtime timerfd\n");
+    CHECK(poll(&b, 1, 20000) == 1);
+    CHECK(read(21, &n, sizeof n) == -1 && errno == ECANCELED);
+    printf("a step after exec cancels the inherited timerfd that asked\n");
+    return 0;
+}
+
 static int nocall_test(void) {
     struct timespec a;
     struct timeval v;
@@ -480,6 +532,10 @@ int timers_test(int argc, char **argv) {
         return execed_test();
     if (strcmp(what, "step") == 0)
         return step_test();
+    if (strcmp(what, "stepexec") == 0)
+        return stepexec_test(argv[0]);
+    if (strcmp(what, "stepexeced") == 0 && argc > 4)
+        return stepexeced_test(atol(argv[3]), (pid_t)atoi(argv[4]));
     if (strcmp(what, "nocall") == 0)
         return nocall_test();
     if (strcmp(what, "date") == 0)

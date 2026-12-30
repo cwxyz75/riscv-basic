@@ -58384,10 +58384,20 @@ fn ctests_with_clocks(
     };
     let (fsd, mut fsroot, _bi) = start_memfsd()?;
     procs.push(fsd);
-    // (the Open POSIX cases signal the children they fork: by a process server of the test's own, SGN7)
+    // (the Open POSIX cases signal the children they fork: by a process server of the test's own, SGN7. `timers stepexec` execs as a program
+    // of a session does: it has a process server and a spawn channel, and what is started for it is given the clock as a launcher gives it)
+    let execs = programs.first().and_then(|p| p.0.get(2)) == Some(&&b"stepexec"[..]);
     let pids = match programs.first().and_then(|p| p.0.get(1)) {
         Some(&b"pts") => Some(PidRig::start()?),
+        _ if execs => Some(PidRig::start()?),
         _ => None,
+    };
+    let mut spawns = None;
+    // (a job of its own for them, so that what an `exec` leaves behind can be counted)
+    let pj = if execs {
+        job(mj, u64::MAX, u64::MAX, u64::MAX)?
+    } else {
+        mj
     };
     let port = ok(sys::port_create(), "port_create")?.a1 as u64;
     let mut running = Vec::new();
@@ -58421,13 +58431,19 @@ fn ctests_with_clocks(
         };
         let mut give = vec![view.ch, out_theirs, page_view, step_view, slash.ch, dot.ch];
         let mut roles = vec![(Role::Stdout, 1), (Role::Clock, 2), (Role::ClockStep, 3)];
+        if execs {
+            let (mine, theirs) = channel()?;
+            roles.push((Role::ServiceSpawn, give.len() as u32));
+            give.push(theirs);
+            spawns = Some((mine, page, step));
+        }
         if let Some(r) = reservation.as_mut() {
             roles.push((Role::Process, give.len() as u32));
             give.push(r.take_conn());
         }
         let s = Startup::with(args, &[], &[(b"/svc", 0), (b"/", 4), (b".", 5)], &roles).unwrap();
         let p = image
-            .spawn_in(&s.encode_inline().map_err(|_| msg_at(line!()))?, &give, mj)
+            .spawn_in(&s.encode_inline().map_err(|_| msg_at(line!()))?, &give, pj)
             .map_err(|_| msg_at(line!()))?;
         if let (Some(rig), Some(r)) = (&pids, reservation.as_mut()) {
             rt::pid::bind(rig.conn, r.take_token(), p, None).map_err(|e| pid_err(e, line!()))?;
@@ -58437,6 +58453,24 @@ fn ctests_with_clocks(
             "port_bind",
         )?;
         running.push((p, out_mine, Vec::new(), String::new()));
+    }
+    // (the programs `stepexec` starts are served first: what they print is little, and the socket holds it)
+    if let Some((mine, page, step)) = spawns {
+        let clock = [
+            (
+                Role::Clock,
+                page,
+                Rights::READ.0 | VmoRights::MAP.bits() | Rights::TRANSFER.0,
+            ),
+            (
+                Role::ClockStep,
+                step,
+                Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
+            ),
+        ];
+        let served = serve_spawns(mine, image, pj, pids.as_ref().map(|r| r.conn), &clock);
+        sys::handle_close(mine);
+        served?;
     }
     // (what they print is read as they run: a socket holds less than a group's transcript; programs all silent for `ms` are stuck, and what
     // they had said is printed)
@@ -58492,6 +58526,9 @@ fn ctests_with_clocks(
         done.push((code, printed));
     }
     drop(pids);
+    if execs {
+        sys::handle_close(pj);
+    }
     for h in procs {
         sys::process_kill(h, 0);
         wait_ended(h, 20_000)?;
@@ -58591,6 +58628,13 @@ fn a_step_of_the_clock_wakes_an_absolute_sleeper_on_time() -> Outcome {
          a step backwards holds an absolute sleeper\n\
          a step forwards fires a realtime timer\n\
          a step cancels a timerfd that asked\n",
+    )?;
+    // a timerfd that lives through an `exec` is still turned at a step
+    timers_check(
+        timers_with_a_clock(b"stepexec", true)?,
+        0,
+        "a step after exec fires the inherited realtime timerfd\n\
+         a step after exec cancels the inherited timerfd that asked\n",
     )
 }
 
@@ -69951,6 +69995,8 @@ fn serve_spawns(
     j: u64,
     // (the process server's starter connection, for a program that was given one: what it starts is bound there, as the launcher binds)
     pidd: Option<u64>,
+    // (what a launcher gives every program it starts, the clock's two, each duplicated with these rights)
+    given: &[(Role, u64, u32)],
 ) -> Result<u32, Detail> {
     let mut buf = vec![0u8; proto::spawn::MAX_BYTES];
     let mut served = 0;
@@ -70075,6 +70121,10 @@ fn serve_spawns(
         if req.pid {
             token = Some(give.remove(next + 1));
             roles.push((Role::Process, next as u32));
+        }
+        for &(role, h, rights) in given {
+            roles.push((role, give.len() as u32));
+            give.push(ok(sys::handle_duplicate(h, rights), "a handle for the program")?.a1 as u64);
         }
         let s = startup_of_vecs(
             req.args.clone().map(|a| a.to_vec()).collect(),
@@ -71210,7 +71260,7 @@ fn started_run_in(
             rt::pid::bind(rig.conn, r.take_token(), p, None).map_err(|e| pid_err(e, line!()))?;
         }
         // (its output is a few kilobytes at most, which the socket holds while the spawns are served)
-        let spawned = serve_spawns(spawn_mine, kid, kids, pids.as_ref().map(|r| r.conn));
+        let spawned = serve_spawns(spawn_mine, kid, kids, pids.as_ref().map(|r| r.conn), &[]);
         sys::handle_close(spawn_mine);
         let spawned = spawned?;
         let got = read_to_end(out_mine)?;
@@ -72482,7 +72532,7 @@ fn ctest_case_bundle(
     }
     if spawns {
         // (the started programs are `ctest` again, in the program's own job: they end with it)
-        serve_spawns(spawn_mine, image, j, pids.as_ref().map(|r| r.conn))?;
+        serve_spawns(spawn_mine, image, j, pids.as_ref().map(|r| r.conn), &[])?;
     }
     sys::handle_close(spawn_mine);
     if let Err(e) = wait_ended(p, 60_000) {
