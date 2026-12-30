@@ -5,13 +5,14 @@ edition = "2021"
 description = "OS track: the pure part of the C library's waiting (LSC5, OD280): one port per process, shared by every waiting thread, over an `Env` trait (the lock, the port, the parking of a thread). Pure, no_std, checked under shuttle; `oslibc` supplies the machine."
 
 [dependencies]
+falloc = { path = "../falloc" }
 
 [dev-dependencies]
 # (every wait ends whatever order the threads run in, `tests/schedules.rs`; in the ordinary host tests, a few seconds)
 shuttle = "0.8"
 
 [target.'cfg(loom)'.dependencies]
-# (`evcount`'s protocol, `tests/evcount_loom.rs`)
+# (`evcount`'s protocol, `tests/evcount_loom.rs`; `sigpoke`'s, `tests/sigpoke_loom.rs`)
 loom = "0.7"
 
 [lints.rust]

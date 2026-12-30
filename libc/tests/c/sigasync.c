@@ -1,0 +1,337 @@
+// SGN4: a signal reaches a thread wherever it is. `run` prints a transcript that a Linux host prints too (`scripts/posix_tests.py
+// --sigasync-c`, `sigasync.expected`); `spin`, `two` and `gap` are the suite's (`gap` widens, with a hook of this library's, the time between a
+// thread's look for signals and its sleep).
+#define _GNU_SOURCE
+#include <errno.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/select.h>
+#include <sys/signalfd.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef STANDALONE
+extern void __os_sleep_gap(volatile int *entered, int ms);
+#endif
+
+#define CHECK(x)                                                                \
+    do {                                                                        \
+        if (!(x)) {                                                             \
+            printf("FAIL line %d: %s (errno %d)\n", __LINE__, #x, errno);       \
+            fflush(stdout);                                                     \
+            _exit(1);                                                           \
+        }                                                                       \
+    } while (0)
+
+static atomic_int runs, usr1s, usr2s, ready, stop_spinning;
+static pthread_t ran_on;
+
+static void handler(int sig) {
+    ran_on = pthread_self();
+    if (sig == SIGUSR1)
+        atomic_fetch_add(&usr1s, 1);
+    if (sig == SIGUSR2)
+        atomic_fetch_add(&usr2s, 1);
+    atomic_fetch_add(&runs, 1);
+}
+
+static void catch(int sig, int flags) {
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_handler = handler;
+    a.sa_flags = flags;
+    sigemptyset(&a.sa_mask);
+    CHECK(sigaction(sig, &a, 0) == 0);
+}
+
+static void block(int how, int sig) {
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, sig);
+    CHECK(pthread_sigmask(how, &s, 0) == 0);
+}
+
+static void nap(int ms) {
+    struct timespec t = {ms / 1000, (ms % 1000) * 1000000L};
+    while (nanosleep(&t, &t) != 0 && errno == EINTR) {
+    }
+}
+
+// A thread that computes and calls nothing until it is told.
+static void *spinner(void *arg) {
+    (void)arg;
+    atomic_store(&ready, 1);
+    while (!atomic_load(&stop_spinning)) {
+    }
+    return 0;
+}
+
+static pthread_t start(void *(*f)(void *), void *arg) {
+    pthread_t t;
+    atomic_store(&ready, 0);
+    CHECK(pthread_create(&t, 0, f, arg) == 0);
+    while (!atomic_load(&ready))
+        sched_yield();
+    return t;
+}
+
+static void spin(void) {
+    catch(SIGUSR1, 0);
+    atomic_store(&stop_spinning, 0);
+    int before = atomic_load(&usr1s);
+    pthread_t t = start(spinner, 0);
+    nap(20);
+    CHECK(pthread_kill(t, SIGUSR1) == 0);
+    while (atomic_load(&usr1s) == before)
+        nap(1);
+    int on_it = pthread_equal(ran_on, t);
+    atomic_store(&stop_spinning, 1);
+    CHECK(pthread_join(t, 0) == 0);
+    printf("a spinning thread runs a handler: on it %d, once %d\n", on_it, atomic_load(&usr1s) == before + 1);
+}
+
+#define ROUNDS 200
+static pthread_t target;
+static atomic_int seen1, seen2;
+
+static void counting(int sig) {
+    if (sig == SIGUSR1)
+        atomic_fetch_add(&seen1, 1);
+    else
+        atomic_fetch_add(&seen2, 1);
+}
+
+// Each sender sends its own signal and waits for the handler of it: nothing may be lost.
+static void *sender(void *arg) {
+    int sig = (int)(long)arg;
+    atomic_int *seen = sig == SIGUSR1 ? &seen1 : &seen2;
+    for (int i = 0; i < ROUNDS; i++) {
+        CHECK(pthread_kill(target, sig) == 0);
+        while (atomic_load(seen) <= i)
+            sched_yield();
+    }
+    return 0;
+}
+
+static atomic_long work;
+static void *worker(void *arg) {
+    (void)arg;
+    static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    atomic_store(&ready, 1);
+    while (!atomic_load(&stop_spinning)) {
+        // (in and out of the library, and in the program's own code)
+        pthread_mutex_lock(&m);
+        atomic_fetch_add(&work, 1);
+        pthread_mutex_unlock(&m);
+        void *p = malloc(64);
+        free(p);
+        for (volatile int i = 0; i < 100; i++) {
+        }
+    }
+    return 0;
+}
+
+static void two(void) {
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_handler = counting;
+    sigemptyset(&a.sa_mask);
+    CHECK(sigaction(SIGUSR1, &a, 0) == 0 && sigaction(SIGUSR2, &a, 0) == 0);
+    atomic_store(&stop_spinning, 0);
+    atomic_store(&seen1, 0);
+    atomic_store(&seen2, 0);
+    target = start(worker, 0);
+    pthread_t s1, s2;
+    CHECK(pthread_create(&s1, 0, sender, (void *)(long)SIGUSR1) == 0);
+    CHECK(pthread_create(&s2, 0, sender, (void *)(long)SIGUSR2) == 0);
+    CHECK(pthread_join(s1, 0) == 0 && pthread_join(s2, 0) == 0);
+    atomic_store(&stop_spinning, 1);
+    CHECK(pthread_join(target, 0) == 0);
+    printf("two threads signalling a third lose nothing: %d %d\n", atomic_load(&seen1), atomic_load(&seen2));
+}
+
+static atomic_int result, err, tid_of;
+static void *unblocked_waiter(void *arg) {
+    (void)arg;
+    block(SIG_UNBLOCK, SIGUSR1);
+    atomic_store(&tid_of, (int)gettid());
+    atomic_store(&ready, 1);
+    while (!atomic_load(&stop_spinning)) {
+    }
+    return 0;
+}
+
+static void process_signal(void) {
+    catch(SIGUSR1, 0);
+    block(SIG_BLOCK, SIGUSR1);
+    atomic_store(&stop_spinning, 0);
+    int before = atomic_load(&usr1s);
+    pthread_t t = start(unblocked_waiter, 0);
+    CHECK(kill(getpid(), SIGUSR1) == 0);
+    while (atomic_load(&usr1s) == before)
+        nap(1);
+    printf("a process signal goes to the thread that has it unblocked: %d\n", pthread_equal(ran_on, t) != 0);
+    before = atomic_load(&usr1s);
+    CHECK(tgkill(getpid(), atomic_load(&tid_of), SIGUSR1) == 0);
+    while (atomic_load(&usr1s) == before)
+        nap(1);
+    printf("tgkill reaches it: %d\n", pthread_equal(ran_on, t) != 0);
+    atomic_store(&stop_spinning, 1);
+    CHECK(pthread_join(t, 0) == 0);
+    // with every thread blocking it the signal stays pending, and the call that unblocks it takes it
+    before = atomic_load(&usr1s);
+    CHECK(kill(getpid(), SIGUSR1) == 0);
+    nap(10);
+    sigset_t p;
+    CHECK(sigpending(&p) == 0);
+    int pending = sigismember(&p, SIGUSR1);
+    int held = atomic_load(&usr1s) == before;
+    block(SIG_UNBLOCK, SIGUSR1);
+    printf("blocked by all it is pending %d %d, and unblocking delivers it %d\n", pending, held, atomic_load(&usr1s) == before + 1);
+}
+
+static void *suspender(void *arg) {
+    (void)arg;
+    sigset_t none;
+    sigemptyset(&none);
+    block(SIG_BLOCK, SIGUSR1);
+    atomic_store(&ready, 1);
+    int r = sigsuspend(&none);
+    atomic_store(&err, errno);
+    atomic_store(&result, r);
+    sigset_t now;
+    CHECK(pthread_sigmask(SIG_BLOCK, 0, &now) == 0);
+    return (void *)(long)sigismember(&now, SIGUSR1);
+}
+
+static void masks(void) {
+    catch(SIGUSR1, 0);
+    int before = atomic_load(&usr1s);
+    pthread_t t = start(suspender, 0);
+    CHECK(pthread_kill(t, SIGUSR1) == 0);
+    void *back;
+    CHECK(pthread_join(t, &back) == 0);
+    printf("sigsuspend: %d EINTR %d, ran %d, the mask is back %d\n", atomic_load(&result), atomic_load(&err) == EINTR,
+           atomic_load(&usr1s) == before + 1, (int)(long)back);
+    block(SIG_BLOCK, SIGUSR1);
+    CHECK(raise(SIGUSR1) == 0);
+    sigset_t none;
+    sigemptyset(&none);
+    struct timespec ts = {5, 0};
+    before = atomic_load(&usr1s);
+    int r = ppoll(0, 0, &ts, &none);
+    printf("ppoll: %d EINTR %d, ran %d\n", r, errno == EINTR, atomic_load(&usr1s) == before + 1);
+    CHECK(raise(SIGUSR1) == 0);
+    before = atomic_load(&usr1s);
+    r = pselect(0, 0, 0, 0, &ts, &none);
+    printf("pselect: %d EINTR %d, ran %d\n", r, errno == EINTR, atomic_load(&usr1s) == before + 1);
+    block(SIG_UNBLOCK, SIGUSR1);
+}
+
+static void own_and_alarm(void) {
+    catch(SIGUSR1, 0);
+    int before = atomic_load(&usr1s);
+    CHECK(pthread_kill(pthread_self(), 0) == 0);
+    CHECK(pthread_kill(pthread_self(), SIGUSR1) == 0);
+    printf("pthread_kill of the caller runs before it returns: %d\n", atomic_load(&usr1s) == before + 1);
+    printf("an unknown signal is EINVAL: %d\n", pthread_kill(pthread_self(), 200) == EINVAL);
+    catch(SIGALRM, 0);
+    int r0 = atomic_load(&runs);
+    alarm(1);
+    while (atomic_load(&runs) == r0) {
+    }
+    printf("an alarm reaches a spinning thread: 1\n");
+}
+
+static int sfd;
+static void *signalfd_reader(void *arg) {
+    (void)arg;
+    struct signalfd_siginfo si;
+    atomic_store(&ready, 1);
+    ssize_t n = read(sfd, &si, sizeof si);
+    atomic_store(&result, n == sizeof si ? (int)si.ssi_signo : -1);
+    return 0;
+}
+
+static void widened(void) {
+    block(SIG_BLOCK, SIGUSR1);
+    block(SIG_BLOCK, SIGUSR2);
+    sigset_t one;
+    sigemptyset(&one);
+    sigaddset(&one, SIGUSR2);
+    sfd = signalfd(-1, &one, 0);
+    CHECK(sfd >= 0);
+    pthread_t t = start(signalfd_reader, 0);
+    CHECK(pthread_kill(t, SIGUSR1) == 0);
+    nap(30);
+    sigaddset(&one, SIGUSR1);
+    CHECK(signalfd(sfd, &one, 0) == sfd);
+    CHECK(pthread_join(t, 0) == 0);
+    printf("a wider signalfd mask wakes its reader: %d\n", atomic_load(&result) == SIGUSR1);
+    CHECK(close(sfd) == 0);
+}
+
+#ifndef STANDALONE
+static volatile int in_gap;
+static int fds[2];
+static void *gapped(void *arg) {
+    long how = (long)arg;
+    sigset_t none;
+    sigemptyset(&none);
+    char c;
+    atomic_store(&ready, 1);
+    __os_sleep_gap(&in_gap, 100);
+    int r = how == 0 ? pause() : how == 1 ? (int)read(fds[0], &c, 1) : sigsuspend(&none);
+    atomic_store(&result, r);
+    atomic_store(&err, errno);
+    return 0;
+}
+
+static void gap(void) {
+    catch(SIGUSR1, 0);
+    CHECK(pipe(fds) == 0);
+    for (long how = 0; how < 3; how++) {
+        in_gap = 0;
+        int before = atomic_load(&usr1s);
+        pthread_t t = start(gapped, (void *)how);
+        while (!in_gap)
+            sched_yield();
+        CHECK(pthread_kill(t, SIGUSR1) == 0);
+        CHECK(pthread_join(t, 0) == 0);
+        printf("sent between the check and the sleep, wait %ld: %d EINTR %d, ran %d\n", how, atomic_load(&result),
+               atomic_load(&err) == EINTR, atomic_load(&usr1s) == before + 1);
+    }
+}
+#endif
+
+int sigasync_test(const char *what) {
+    setvbuf(stdout, 0, _IONBF, 0);
+    if (!strcmp(what, "spin")) {
+        spin();
+    } else if (!strcmp(what, "two")) {
+        two();
+#ifndef STANDALONE
+    } else if (!strcmp(what, "gap")) {
+        gap();
+#endif
+    } else {
+        spin();
+        two();
+        process_signal();
+        masks();
+        own_and_alarm();
+        widened();
+    }
+    return 0;
+}
+
+#ifdef STANDALONE
+int main(int argc, char **argv) {
+    return sigasync_test(argc > 1 ? argv[1] : "run");
+}
+#endif

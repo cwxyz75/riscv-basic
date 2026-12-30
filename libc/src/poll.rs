@@ -553,6 +553,9 @@ impl Set {
                     Err(EINTR)
                 };
             }
+            if crate::cancel::interrupts() {
+                return Err(EINTR);
+            }
             // SAFETY: no handler ran, so no fork gave the set up.
             let this = unsafe { &*this };
             let alarm = crate::sig::alarm_deadline();
@@ -562,7 +565,7 @@ impl Set {
                 deadline
             };
             let mut packets = [rt::PortPacket::default(); 8];
-            let r = sys::port_wait_many(this.port(), &mut packets, until);
+            let r = sys::port_wait_many_c(crate::sig::poke(), this.port(), &mut packets, until);
             match r.status() {
                 Some(Status::Ok) => {
                     if packets[..r.a1]
@@ -691,7 +694,8 @@ impl Set {
         loop {
             let mut packets = [rt::PortPacket::default(); rt::abi::limits::PORT_PACKETS_MAX];
             let cap = max.saturating_sub(keys.len()).min(packets.len()).max(1);
-            let r = sys::port_wait_many(port, &mut packets[..cap], wait_until);
+            let r =
+                sys::port_wait_many_c(crate::sig::poke(), port, &mut packets[..cap], wait_until);
             match r.status() {
                 Some(Status::Ok) => {}
                 Some(Status::TimedOut | Status::Interrupted) => break,
@@ -910,7 +914,7 @@ impl Set {
         loop {
             // SAFETY: alive here (see above); the reference ends before `deliver`.
             unsafe { &*this }.bind_sources()?;
-            if crate::sig::deliver().ran {
+            if crate::sig::deliver().ran || crate::cancel::interrupts() {
                 return Err(EINTR);
             }
             // SAFETY: no handler ran, so no fork gave the set up.
@@ -1331,6 +1335,7 @@ fn poll_list(list: &mut [PollFd], timeout_ms: c_int) -> Result<c_int, c_int> {
 /// changed costs a few system calls whatever their number.
 #[no_mangle]
 pub unsafe extern "C" fn poll(fds: *mut PollFd, nfds: u64, timeout_ms: c_int) -> c_int {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     if fds.is_null() && nfds > 0 {
         return fail(EFAULT);
@@ -1365,6 +1370,7 @@ pub unsafe extern "C" fn select(
     e: *mut FdSet,
     tv: *const [i64; 2],
 ) -> c_int {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     // (`n` over the soft limit, or over FD_SETSIZE if that is larger, is refused: Linux clamps instead, the OS tells; sets are read as
     // `n.div_ceil(64)` words)
@@ -1632,6 +1638,7 @@ pub unsafe extern "C" fn epoll_wait(
     maxevents: c_int,
     timeout_ms: c_int,
 ) -> c_int {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     if maxevents <= 0 {
         return fail(EINVAL);
@@ -1678,6 +1685,7 @@ pub unsafe extern "C" fn epoll_pwait(
     timeout_ms: c_int,
     sigmask: *const u64,
 ) -> c_int {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     if sigmask.is_null() {
         return epoll_wait(epfd, events, maxevents, timeout_ms);
@@ -1686,4 +1694,77 @@ pub unsafe extern "C" fn epoll_pwait(
     let r = epoll_wait(epfd, events, maxevents, timeout_ms);
     crate::sig::swap_blocked(old);
     r
+}
+
+/// The timeout of `ppoll` in `poll`'s milliseconds, rounded up (null: none). `Err`: not a time.
+unsafe fn ms_of(timeout: *const [i64; 2]) -> Result<c_int, c_int> {
+    if timeout.is_null() {
+        return Ok(-1);
+    }
+    // SAFETY: the caller's `timespec`.
+    let [s, ns] = unsafe { *timeout };
+    if s < 0 || !(0..1_000_000_000).contains(&ns) {
+        return Err(EINVAL);
+    }
+    Ok(s.saturating_mul(1000)
+        .saturating_add((ns + 999_999) / 1_000_000)
+        .min(i64::from(i32::MAX)) as c_int)
+}
+
+/// `poll` with the signal mask `sigmask` for the length of the call: a signal it lets in between the change of the mask and the sleep is not
+/// slept past (SGN4: the sender pokes the thread, and the sleep's stub looks).
+#[no_mangle]
+pub unsafe extern "C" fn ppoll(
+    fds: *mut PollFd,
+    nfds: u64,
+    timeout: *const [i64; 2],
+    sigmask: *const u64,
+) -> c_int {
+    let _point = crate::cancel::point();
+    let _entry = crate::sig::enter();
+    // SAFETY: the caller's pointers.
+    unsafe {
+        let ms = match ms_of(timeout) {
+            Ok(ms) => ms,
+            Err(e) => return fail(e),
+        };
+        let old = (!sigmask.is_null()).then(|| crate::sig::swap_blocked(*sigmask));
+        let r = poll(fds, nfds, ms);
+        if let Some(old) = old {
+            let e = errno::get();
+            crate::sig::swap_blocked(old);
+            errno::set(e);
+        }
+        r
+    }
+}
+
+/// `select` with the signal mask `sigmask` for the length of the call, and a `timespec` it does not change.
+#[no_mangle]
+pub unsafe extern "C" fn pselect(
+    n: c_int,
+    r: *mut FdSet,
+    w: *mut FdSet,
+    e: *mut FdSet,
+    timeout: *const [i64; 2],
+    sigmask: *const u64,
+) -> c_int {
+    let _point = crate::cancel::point();
+    let _entry = crate::sig::enter();
+    // SAFETY: the caller's pointers.
+    unsafe {
+        let ms = match ms_of(timeout) {
+            Ok(ms) => ms,
+            Err(x) => return fail(x),
+        };
+        let tv = [i64::from(ms / 1000), i64::from(ms % 1000) * 1000];
+        let old = (!sigmask.is_null()).then(|| crate::sig::swap_blocked(*sigmask));
+        let ready = select(n, r, w, e, if ms < 0 { core::ptr::null() } else { &tv });
+        if let Some(old) = old {
+            let x = errno::get();
+            crate::sig::swap_blocked(old);
+            errno::set(x);
+        }
+        ready
+    }
 }

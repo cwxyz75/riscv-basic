@@ -167,6 +167,16 @@ pub fn syscall(number: usize, args: [usize; 6]) -> Ret {
     call(library::entry(number), number, args)
 }
 
+/// [`syscall`] through the call's cancellable wrapper (SGN4): nothing is asked of the kernel if the word at `poke` is not zero, and the answer
+/// is that of a call interrupted before it began. Only a call of `libsys::CANCELLABLE`.
+pub fn syscall_c(number: usize, poke: *const u32, args: [usize; 6]) -> Ret {
+    if COUNTING.load(Ordering::Relaxed) {
+        SYSCALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    // (`a6` is the word's address: the wrapper reads it, and the kernel ignores it)
+    call(library::cancellable(number), poke as usize, args)
+}
+
 static COUNTING: AtomicBool = AtomicBool::new(false);
 static SYSCALLS: AtomicU64 = AtomicU64::new(0);
 
@@ -222,6 +232,13 @@ pub mod library {
     /// The library's own functions, which have no kernel number (`sys_clock_get`, `sys_port_wait`).
     static CLOCK_GET: AtomicUsize = AtomicUsize::new(0);
     static PORT_WAIT: AtomicUsize = AtomicUsize::new(0);
+    /// The cancellable wrappers (`sys_<name>_c`, SGN4), by number; 0 where there is none.
+    #[allow(clippy::declare_interior_mutable_const)]
+    static CANCELLABLE: [AtomicUsize; abi::syscall::LIMIT] = {
+        const NONE: AtomicUsize = AtomicUsize::new(0);
+        [NONE; abi::syscall::LIMIT]
+    };
+    static CANCEL_TABLE: AtomicUsize = AtomicUsize::new(0);
     /// `sys_abi_version` (AC1b): the data page's major and minor, no kernel entry.
     static ABI_VERSION: AtomicUsize = AtomicUsize::new(0);
     /// The base the kernel mapped the library at, and the data page's address.
@@ -256,6 +273,15 @@ pub mod library {
                 PORT_WAIT.store(at, Ordering::Relaxed);
             } else if sym.name == "sys_abi_version" {
                 ABI_VERSION.store(at, Ordering::Relaxed);
+            } else if sym.name == "sys_cancel_table" {
+                CANCEL_TABLE.store(at, Ordering::Relaxed);
+            } else if let Some(plain) = sym.name.strip_suffix("_c") {
+                if let Some(&(_, n)) = abi::syscall::TABLE
+                    .iter()
+                    .find(|&&(c, _)| libsys::is_wrapper_of(plain, c))
+                {
+                    CANCELLABLE[n].store(at, Ordering::Relaxed);
+                }
             } else if sym.name.starts_with("sys_") {
                 if let Some(&(_, n)) = abi::syscall::TABLE
                     .iter()
@@ -282,6 +308,30 @@ pub mod library {
             unsafe { core::arch::asm!("unimp", options(noreturn)) }
         }
         f
+    }
+
+    /// The cancellable wrapper of `number`: the program stops if there is none.
+    pub fn cancellable(number: usize) -> usize {
+        nonzero(
+            CANCELLABLE
+                .get(number)
+                .map_or(0, |e| e.load(Ordering::Relaxed)),
+        )
+    }
+
+    /// The stubs' ranges (`sys_cancel_table`): where `pc` is to go if it lies between a stub's check and its `ecall`. It reads the library's
+    /// mapped table with no lock.
+    pub fn cancel_exit(pc: usize) -> Option<usize> {
+        let t = CANCEL_TABLE.load(Ordering::Relaxed);
+        if t == 0 {
+            return None;
+        }
+        // SAFETY: the table lies in the library's mapped code segment: a count, then three words a stub.
+        let word = |i: usize| unsafe { core::ptr::read_volatile((t + 4 * i) as *const u32) } as i32;
+        (0..word(0) as usize).find_map(|i| {
+            let at = |k: usize| t.wrapping_add_signed(word(1 + 3 * i + k) as isize);
+            (at(0) <= pc && pc <= at(1)).then(|| at(2))
+        })
     }
 
     /// A library function's address, or the stop `entry` makes when there is no library (`unimp`).
@@ -820,6 +870,43 @@ pub mod sys {
             ],
         )
     }
+    /// [`object_wait`] through the cancellable wrapper (SGN4, [`super::syscall_c`]).
+    pub fn object_wait_c(poke: *const u32, h: u64, mask: u32, deadline: u64) -> Ret {
+        super::syscall_c(
+            OBJECT_WAIT,
+            poke,
+            [
+                h as usize,
+                mask as usize,
+                deadline_ns(deadline) as usize,
+                0,
+                0,
+                0,
+            ],
+        )
+    }
+    /// [`object_wait_bytes`] through the cancellable wrapper.
+    pub fn object_wait_bytes_c(
+        poke: *const u32,
+        h: u64,
+        mask: u32,
+        bytes: u32,
+        flags: u64,
+        deadline: u64,
+    ) -> Ret {
+        super::syscall_c(
+            OBJECT_WAIT_BYTES,
+            poke,
+            [
+                h as usize,
+                mask as usize,
+                deadline_ns(deadline) as usize,
+                bytes as usize,
+                flags as usize,
+                0,
+            ],
+        )
+    }
     /// `object_get_info(handle, topic, buffer, size)` (AC5): `a1` the bytes written (`actual`), `a2` the record's size (`avail`).
     pub fn object_get_info(h: u64, topic: u64, buf: &mut [u8]) -> Ret {
         object_get_info_raw(h, topic, buf.as_mut_ptr() as usize, buf.len())
@@ -1307,6 +1394,28 @@ pub mod sys {
             [addr as usize, expected as usize, deadline as usize, 0, 0, 0],
         )
     }
+    /// [`futex_wait`] (with flags 0 and bitset 0) or [`futex_wait_ext`] through the cancellable wrapper (SGN4).
+    pub fn futex_wait_c(
+        poke: *const u32,
+        addr: *const u32,
+        expected: u32,
+        deadline: u64,
+        flags: u64,
+        bitset: u32,
+    ) -> Ret {
+        super::syscall_c(
+            FUTEX_WAIT,
+            poke,
+            [
+                addr as usize,
+                expected as usize,
+                deadline_ns(deadline) as usize,
+                flags as usize,
+                bitset as usize,
+                0,
+            ],
+        )
+    }
     /// `futex_wait` with the flags word (`abi::futex_flags`: SHARED, BITSET) and the bitset (used with BITSET; else 0). The deadline is in milliseconds as
     /// `futex_wait`'s (OF4).
     pub fn futex_wait_ext(
@@ -1398,6 +1507,21 @@ pub mod sys {
     pub fn futex_lock_pi_flags(addr: *const u64, deadline: u64, flags: u64) -> Ret {
         syscall(
             FUTEX_LOCK_PI,
+            [
+                addr as usize,
+                deadline_ns(deadline) as usize,
+                flags as usize,
+                0,
+                0,
+                0,
+            ],
+        )
+    }
+    /// [`futex_lock_pi_flags`] through the cancellable wrapper (SGN4).
+    pub fn futex_lock_pi_c(poke: *const u32, addr: *const u64, deadline: u64, flags: u64) -> Ret {
+        super::syscall_c(
+            FUTEX_LOCK_PI,
+            poke,
             [
                 addr as usize,
                 deadline_ns(deadline) as usize,
@@ -1921,6 +2045,26 @@ pub mod sys {
             ],
         )
     }
+    /// [`port_wait_many`] through the cancellable wrapper (SGN4).
+    pub fn port_wait_many_c(
+        poke: *const u32,
+        port: u64,
+        buf: &mut [super::PortPacket],
+        deadline: u64,
+    ) -> Ret {
+        super::syscall_c(
+            PORT_WAIT_MANY,
+            poke,
+            [
+                port as usize,
+                buf.as_mut_ptr() as usize,
+                buf.len(),
+                deadline_ns(deadline) as usize,
+                core::mem::size_of::<super::PortPacket>(),
+                0,
+            ],
+        )
+    }
     /// `channel_reply_wait` (IPF1): write `bytes` and `handles` to channel `ch`, then wait on `port` for up to `buf.len()` packets as
     /// `port_wait_many` does (`deadline` as for it). The write's errors come first and nothing is waited for. `a1` is how many packets were written,
     /// `a2` 1 when the message was sent (the status is then the wait's) and 0 when it was not.
@@ -2379,6 +2523,27 @@ pub mod sys {
             deadline: deadline_ns(args.deadline),
         };
         channel_call_resume_ns(ch, id, &ns)
+    }
+    /// [`channel_call`] (`id` none) or [`channel_call_resume`] through the cancellable wrapper (SGN4).
+    pub fn channel_call_c(
+        poke: *const u32,
+        ch: u64,
+        id: Option<u64>,
+        args: &super::CallArgs,
+    ) -> Ret {
+        let ns = super::CallArgs {
+            deadline: deadline_ns(args.deadline),
+            ..*args
+        };
+        let at = &ns as *const super::CallArgs as usize;
+        match id {
+            None => super::syscall_c(CHANNEL_CALL, poke, [ch as usize, at, 0, 0, 0, 0]),
+            Some(id) => super::syscall_c(
+                CHANNEL_CALL_RESUME,
+                poke,
+                [ch as usize, id as usize, at, 0, 0, 0],
+            ),
+        }
     }
     /// `channel_call_resume` with `args.deadline` in nanoseconds (the ABI's own unit).
     pub fn channel_call_resume_ns(ch: u64, id: u64, args: &super::CallArgs) -> Ret {

@@ -1419,6 +1419,7 @@ fn undo_commits(maps: &mut Table, fresh: &[Piece]) {
 /// `MS_ASYNC`). `MS_INVALIDATE` is accepted and does nothing: a mapping here is never a stale copy of the file.
 #[no_mangle]
 pub extern "C" fn msync(addr: *mut c_void, len: usize, flags: c_int) -> c_int {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     const MS_ASYNC: c_int = 1;
     const MS_INVALIDATE: c_int = 2;

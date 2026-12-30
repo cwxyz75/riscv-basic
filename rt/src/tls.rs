@@ -85,6 +85,23 @@ pub struct SignalState {
     pub held: AtomicU32,
     /// A request of the current library call has been answered, so a later one is never given up for a signal.
     pub effect: AtomicU32,
+    /// Set by whoever posts a signal or a cancellation to this thread, cleared by the thread as it looks (SGN4, `waitcore::sigpoke`): the
+    /// cancellable stubs make no call while it is set, and a wait with nothing else to wait for sleeps on it.
+    pub poke: AtomicU32,
+    /// `pthread_cancel`'s word (SGN4): the C library's bits (asked, disabled, asynchronous, acting).
+    pub cancel: AtomicU32,
+    /// A stop of this thread has been asked for and not resolved (`sigpoke::PENDING`).
+    pub stop: AtomicU32,
+    /// The thread has ended its part: a signal for it is dropped.
+    pub gone: AtomicU32,
+    /// A handle to the thread (MANAGE, WAIT) by which it is interrupted and stopped; 0 for none.
+    pub handle: AtomicU64,
+    /// The signals a `sigwait` of this thread is waiting for: it takes them although its mask holds them.
+    pub awaiting: AtomicU64,
+    /// The signals this thread is listed for in the C library's choice of a thread (written under its table's lock).
+    pub listed: AtomicU64,
+    /// The thread's cleanup handlers, the newest first (`pthread_cleanup_push`; the records lie on the thread's stack).
+    pub cleanup: AtomicUsize,
     /// The ids of the calls the thread keeps parked (at most four), and how many.
     pub parked: [AtomicU64; PARKED],
     pub nparked: AtomicU32,
@@ -110,6 +127,14 @@ impl SignalState {
             effect: AtomicU32::new(0),
             parked: [const { AtomicU64::new(0) }; PARKED],
             nparked: AtomicU32::new(0),
+            poke: AtomicU32::new(0),
+            cancel: AtomicU32::new(0),
+            stop: AtomicU32::new(0),
+            gone: AtomicU32::new(0),
+            handle: AtomicU64::new(0),
+            awaiting: AtomicU64::new(0),
+            listed: AtomicU64::new(0),
+            cleanup: AtomicUsize::new(0),
         }
     }
 }

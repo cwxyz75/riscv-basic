@@ -1440,6 +1440,7 @@ fn wait_for(ask: Ask) -> Result<Option<(c_int, c_int)>, c_int> {
 
 #[no_mangle]
 pub unsafe extern "C" fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     let give = |found: c_int, st: c_int| {
         if !status.is_null() {
@@ -1477,6 +1478,7 @@ const SIGCHLD: i32 = 17;
 /// A report is a `siginfo_t` (`si_signo` SIGCHLD, `si_code` CLD_*, `si_pid`, `si_uid`, `si_status`); with nothing to report under `WNOHANG` it is all zeros and the call returns 0.
 #[no_mangle]
 pub unsafe extern "C" fn waitid(idtype: c_int, id: u32, info: *mut u8, options: c_int) -> c_int {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     const KNOWN: c_int = WNOHANG | WEXITED | WUNTRACED | WCONTINUED | WNOWAIT;
     if options & !KNOWN != 0 || options & (WEXITED | WUNTRACED | WCONTINUED) == 0 {
@@ -1705,6 +1707,7 @@ pub unsafe extern "C" fn wait3(status: *mut c_int, options: c_int, ru: *mut c_vo
 
 #[no_mangle]
 pub unsafe extern "C" fn wait(status: *mut c_int) -> c_int {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     waitpid(-1, status, 0)
 }
@@ -1730,6 +1733,7 @@ unsafe fn start_shell(cmd: *const c_char, actions: &[Action]) -> Result<(u64, c_
 /// start programs).
 #[no_mangle]
 pub unsafe extern "C" fn system(cmd: *const c_char) -> c_int {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     if cmd.is_null() {
         return c_int::from(SPAWN_CH.load(Ordering::Relaxed) != 0);

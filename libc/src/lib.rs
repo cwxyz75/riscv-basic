@@ -20,6 +20,7 @@
 extern crate alloc;
 
 mod bundle;
+mod cancel;
 mod compat;
 mod ctype;
 mod descflags;
@@ -43,6 +44,7 @@ mod reactor;
 mod search;
 mod setjmp;
 mod sig;
+mod sigsend;
 mod sigthread;
 mod socket;
 mod spawn;

@@ -1,16 +1,20 @@
-//! The signal thread (SGN3): the library's own thread that delivers a fault's signal to the thread that faulted, on a frame of Linux's layout
-//! (`sigframe`), and puts the state back when the handler returns. Only a program that asks for it has one.
+//! The signal thread (SGN3, SGN4): the library's own thread that delivers a signal to a thread wherever it runs, on a frame of Linux's layout
+//! (`sigframe`), and puts the state back when the handler returns: a fault's to the thread that faulted, any other to a thread stopped at its
+//! return to user code. Only a program that asks for it has one.
 //!
 //! It owns a port, a stack and one **save area** for each thread it has delivered to. It **never touches a target's stack** (OD454): it writes a
 //! frame into the area and points the thread at [`__os_sigstub`], which copies it to the stack and calls the handler; the handler's return goes to
 //! [`__os_sigreturn`], which copies it back, queues a packet and sleeps. So a stack that cannot be written, or whose pager never answers, stops
 //! that thread alone, and the signal thread waits for no one thread: every wait of its is on its port.
 //!
-//! It takes no lock but the action table's and uses no heap. It blocks every signal. A thread is stopped by it only at its return to user code
-//! (`abi::suspend_flags::AT_USER`), in the restorer, where it holds nothing.
+//! It takes no lock but the action table's and uses no heap. It blocks every signal. A thread is stopped only at its return to user code
+//! (`abi::suspend_flags::AT_USER`), never in a call.
 //!
-//! **Its own faults** would wait on the exception channel it reads. A second thread, which does nothing but wait for its SUSPENDED signal, ends the
-//! process with a line on the standard error that names the fault.
+//! **The watchdog**, a second thread with a port of its own, takes no lock at all. It resolves every stop a sender asked for: a thread inside
+//! the library is resumed (it delivers as it leaves), one that runs the program's code is handed to the signal thread, which may then take the
+//! table's lock: whoever holds that lock is inside the library, and so is resumed here. It also waits for the signal thread's SUSPENDED signal
+//! and, on a fault of that thread's (which would wait on the exception channel it reads itself), ends the process with a line on the standard
+//! error that names the fault.
 
 use core::ffi::{c_int, c_void};
 use core::fmt::Write as _;
@@ -34,8 +38,16 @@ const HEADER: usize = 64;
 
 /// The key of the exception channel's binding (every other binding's key is an area's address).
 const KEY_EXC: u64 = 1;
+/// The key of the shell's signal channel's binding.
+const KEY_CHAN: u64 = 3;
 const OP_RETURN: u64 = 1;
+const OP_DELIVER: u64 = 2;
 const OP_CRASH: u64 = 3;
+const OP_ALARM: u64 = 4;
+/// On the watchdog's port: the signal thread stopped.
+const KEY_CRASH: u64 = 1;
+/// On the watchdog's port: a thread's stop, the address of its `SignalState` with this bit.
+const KEY_STOP: u64 = 4;
 /// [`Area::wait`] while the restorer sleeps.
 const WAITING: u32 = 1;
 
@@ -43,6 +55,7 @@ static PORT: AtomicU64 = AtomicU64::new(0);
 static THREAD: AtomicU64 = AtomicU64::new(0);
 static TID: AtomicU64 = AtomicU64::new(0);
 static WATCH: AtomicU64 = AtomicU64::new(0);
+static WATCH_PORT: AtomicU64 = AtomicU64::new(0);
 static CHANNEL: AtomicU64 = AtomicU64::new(0);
 static BLOCK: AtomicUsize = AtomicUsize::new(0);
 static WATCH_BLOCK: AtomicUsize = AtomicUsize::new(0);
@@ -101,12 +114,16 @@ pub(crate) fn need(faults: bool) -> Result<(), c_int> {
     if crate::spawn::in_vfork_child() {
         return Ok(());
     }
-    if running() && (!faults || CHANNEL.load(Ordering::Acquire) != 0) {
+    if WATCH_PORT.load(Ordering::Acquire) != 0 && (!faults || CHANNEL.load(Ordering::Acquire) != 0)
+    {
         return Ok(());
     }
     let _one = START.lock();
     if !running() {
         start()?;
+    }
+    if WATCH_PORT.load(Ordering::Acquire) == 0 {
+        watcher()?;
     }
     if faults && CHANNEL.load(Ordering::Acquire) == 0 {
         install()?;
@@ -180,6 +197,10 @@ fn start() -> Result<(), c_int> {
     let top = mem + PAGE + WATCH_STACK + PAGE + STACK;
     // SAFETY: the block is new and no thread runs with it yet.
     unsafe { (*t).signal.mask.store(u64::MAX, Ordering::Relaxed) };
+    let chan = crate::sig::channel();
+    if chan != 0 && sys::port_bind(port, chan, sg::READABLE, KEY_CHAN).status != 0 {
+        return fail(mem);
+    }
     let Some((thread, tid)) = spawn(me, main as *const () as usize, top, rt::tls::tp_of(t)) else {
         return fail(mem);
     };
@@ -194,6 +215,52 @@ fn start() -> Result<(), c_int> {
     Ok(())
 }
 
+/// Start the watchdog (the signal thread runs).
+fn watcher() -> Result<(), c_int> {
+    let me = crate::compat::my_process().ok_or(EAGAIN)?;
+    let port = sys::port_create();
+    if port.status != 0 {
+        return Err(EAGAIN);
+    }
+    let port = port.a1 as u64;
+    let fail = || {
+        sys::handle_close(port);
+        Err(EAGAIN)
+    };
+    if !watch_the_signal_thread(port) {
+        return fail();
+    }
+    // (a block of its own: it looks at the descriptor table for its line)
+    let Ok(t) = rt::tls::new_thread() else {
+        return fail();
+    };
+    // SAFETY: the block is new and no thread runs with it yet.
+    unsafe { (*t).signal.mask.store(u64::MAX, Ordering::Relaxed) };
+    let top = MEM.load(Ordering::Relaxed) + PAGE + WATCH_STACK;
+    let Some((w, _)) = spawn(me, watch as *const () as usize, top, rt::tls::tp_of(t)) else {
+        // SAFETY: no thread ran with the block.
+        unsafe { rt::tls::free_thread(t) };
+        return fail();
+    };
+    WATCH_BLOCK.store(t as usize, Ordering::Relaxed);
+    WATCH.store(w, Ordering::Relaxed);
+    WATCH_PORT.store(port, Ordering::Release);
+    sys::thread_resume(w);
+    Ok(())
+}
+
+fn watch_the_signal_thread(port: u64) -> bool {
+    sys::port_bind_flags(
+        port,
+        THREAD.load(Ordering::Acquire),
+        sg::SUSPENDED | sg::TERMINATED,
+        KEY_CRASH,
+        rt::abi::port_flags::ONESHOT,
+    )
+    .status
+        == 0
+}
+
 /// Take the process's faults. Another holder of them (`BAD_STATE`: a supervisor's channel), or a job that allows no channel, keeps them: faults then
 /// end the program as they did.
 fn install() -> Result<(), c_int> {
@@ -206,28 +273,7 @@ fn install() -> Result<(), c_int> {
         _ => return Err(12),
     }
     let ch = r.a1 as u64;
-    if WATCH.load(Ordering::Acquire) == 0 {
-        let top = MEM.load(Ordering::Relaxed) + PAGE + WATCH_STACK;
-        // (a block of its own: it looks at the descriptor table for its line)
-        let Ok(t) = rt::tls::new_thread() else {
-            sys::handle_close(ch);
-            return Err(EAGAIN);
-        };
-        // SAFETY: the block is new and no thread runs with it yet.
-        unsafe { (*t).signal.mask.store(u64::MAX, Ordering::Relaxed) };
-        let Some((w, _)) = spawn(me, watch as *const () as usize, top, rt::tls::tp_of(t)) else {
-            // SAFETY: as above.
-            unsafe { rt::tls::free_thread(t) };
-            sys::handle_close(ch);
-            return Err(EAGAIN);
-        };
-        WATCH_BLOCK.store(t as usize, Ordering::Relaxed);
-        WATCH.store(w, Ordering::Release);
-        CHANNEL.store(ch, Ordering::Release);
-        sys::thread_resume(w);
-    } else {
-        CHANNEL.store(ch, Ordering::Release);
-    }
+    CHANNEL.store(ch, Ordering::Release);
     let b = sys::port_bind_flags(PORT.load(Ordering::Acquire), ch, sg::READABLE, KEY_EXC, 0);
     if b.status != 0 {
         CHANNEL.store(0, Ordering::Release);
@@ -244,15 +290,111 @@ fn die(sig: c_int) -> ! {
 
 const SIGSEGV: c_int = 11;
 
-/// The watchdog: nothing but a wait for the signal thread to stop, which only a fault of its own does.
+/// Ask the thread of `t` (not the caller) to stop at its return to user code; the watchdog resolves it. One stop at a time: whoever resolves it
+/// sees what was posted before this.
+pub(crate) fn stop(t: &SignalState, handle: u64) {
+    let port = WATCH_PORT.load(Ordering::Acquire);
+    if port == 0 || !waitcore::sigpoke::claim_stop(&t.stop) {
+        return;
+    }
+    if sys::thread_suspend_flags(handle, rt::abi::suspend_flags::AT_USER).status != 0 {
+        // (it has ended)
+        waitcore::sigpoke::release_stop(&t.stop);
+        return;
+    }
+    let b = sys::port_bind_flags(
+        port,
+        handle,
+        crate::sigsend::STOPPED,
+        core::ptr::from_ref(t) as u64 | KEY_STOP,
+        rt::abi::port_flags::ONESHOT,
+    );
+    if b.status != 0 && waitcore::sigpoke::release_stop(&t.stop) {
+        // (no room: the thread delivers at its next call)
+        sys::thread_resume_flags(handle, rt::abi::suspend_flags::AT_USER);
+    }
+}
+
+/// The thread of `t` ends with a stop unresolved: drop its binding.
+pub(crate) fn unbind_stop(t: &SignalState) {
+    sys::port_unbind(
+        WATCH_PORT.load(Ordering::Acquire),
+        core::ptr::from_ref(t) as u64 | KEY_STOP,
+    );
+}
+
+/// The thread of `t` has stopped. Takes no lock: it may be the holder of any.
+fn resolve(t: &SignalState) {
+    use waitcore::sigpoke::{at_stop, release_stop, Resolve};
+    unbind_stop(t);
+    // (let go of first and read after: a sender that found the stop pending had posted before)
+    if !release_stop(&t.stop) {
+        return;
+    }
+    let handle = t.handle.load(Ordering::SeqCst);
+    let resume = || {
+        sys::thread_resume_flags(handle, rt::abi::suspend_flags::AT_USER);
+    };
+    let mut g: sigframe::General = [0; 32];
+    let (at, len) = general_bytes(&mut g);
+    if !read_state(handle, ts::GENERAL, at, len) {
+        return resume();
+    }
+    // (between a stub's look at the poke word and its `ecall`: the signal that set the word since would be slept past)
+    if let Some(exit) = rt::library::cancel_exit(g[31] as usize) {
+        g[31] = exit as u64;
+        write_state(handle, ts::GENERAL, g.as_ptr().cast(), len);
+    }
+    let other = t.held.load(Ordering::SeqCst)
+        | t.table.load(Ordering::SeqCst)
+        | u32::from(t.nparked.load(Ordering::SeqCst) as usize >= rt::tls::PARKED)
+        | t.gone.load(Ordering::SeqCst);
+    if at_stop(t.depth.load(Ordering::SeqCst), other) == Resolve::Resume {
+        return resume();
+    }
+    let q = sys::port_queue(
+        PORT.load(Ordering::Acquire),
+        0,
+        [OP_DELIVER, core::ptr::from_ref(t) as u64, 0, 0],
+    );
+    if q.status != 0 {
+        resume();
+    }
+}
+
+/// The watchdog.
 extern "C" fn watch(_arg: usize, _tid: usize) -> ! {
-    let thread = THREAD.load(Ordering::Acquire);
+    let port = WATCH_PORT.load(Ordering::Acquire);
     loop {
-        let r = sys::object_wait(thread, sg::SUSPENDED | sg::TERMINATED, u64::MAX);
-        if r.status() != Some(rt::abi::status::Status::Interrupted) {
-            break;
+        let mut packets = [rt::PortPacket::default(); 4];
+        let r = sys::port_wait_many(port, &mut packets, u64::MAX);
+        if r.status != 0 {
+            if r.status() == Some(rt::abi::status::Status::Interrupted) {
+                continue;
+            }
+            die(SIGSEGV);
+        }
+        for p in &packets[..r.a1] {
+            if p.key == KEY_CRASH {
+                // (a stop of the whole process, job control's, raises SUSPENDED too, and is over when this runs: a fault is not)
+                let t = sys::object_signals(THREAD.load(Ordering::Acquire));
+                if t.status == 0 && t.a1 as u32 & (sg::SUSPENDED | sg::TERMINATED) == 0 {
+                    if !watch_the_signal_thread(port) {
+                        die(SIGSEGV);
+                    }
+                    continue;
+                }
+                crashed();
+            } else if p.key & KEY_STOP != 0 {
+                // SAFETY: the packet says the thread is stopped at its return, and it stays so until this resumes it: its block is alive.
+                resolve(unsafe { &*((p.key & !KEY_STOP) as usize as *const SignalState) });
+            }
         }
     }
+}
+
+/// The signal thread has stopped, which only a fault of its own does.
+fn crashed() -> ! {
     let ch = CHANNEL.load(Ordering::Acquire);
     let tid = TID.load(Ordering::Acquire);
     loop {
@@ -285,23 +427,43 @@ extern "C" fn watch(_arg: usize, _tid: usize) -> ! {
     die(SIGSEGV)
 }
 
+/// An alarm was set or cleared: the signal thread waits for it too.
+pub(crate) fn alarm_changed() {
+    let port = PORT.load(Ordering::Acquire);
+    if port != 0 {
+        sys::port_queue(port, 0, [OP_ALARM, 0, 0, 0]);
+    }
+}
+
 /// The signal thread.
 extern "C" fn main(_arg: usize, _tid: usize) -> ! {
     let port = PORT.load(Ordering::Acquire);
     loop {
         let mut packets = [rt::PortPacket::default(); 8];
-        let r = sys::port_wait_many(port, &mut packets, u64::MAX);
+        let alarm = crate::sig::alarm_deadline();
+        let r = sys::port_wait_many(
+            port,
+            &mut packets,
+            if alarm == 0 { u64::MAX } else { alarm },
+        );
         if r.status != 0 {
-            if r.status() == Some(rt::abi::status::Status::Interrupted) {
-                continue;
+            match r.status() {
+                Some(rt::abi::status::Status::Interrupted) => continue,
+                Some(rt::abi::status::Status::TimedOut) => {
+                    crate::sig::check_alarm();
+                    continue;
+                }
+                _ => die(SIGSEGV),
             }
-            die(SIGSEGV);
         }
         for p in &packets[..r.a1] {
             if p.kind == rt::abi::port_packet::USER {
-                let area = p.payload[1] as usize as *mut Area;
                 match p.payload[0] {
-                    OP_RETURN => returning(area),
+                    OP_RETURN => returning(p.payload[1] as usize as *mut Area),
+                    // SAFETY: the watchdog's: a thread it left stopped for this one, so its block is alive.
+                    OP_DELIVER => {
+                        deliver(unsafe { &*(p.payload[1] as usize as *const SignalState) })
+                    }
                     // SAFETY: the test hook asked for this thread to fault.
                     OP_CRASH => {
                         // (with the table's lock, where most of this thread's work is done)
@@ -312,12 +474,99 @@ extern "C" fn main(_arg: usize, _tid: usize) -> ! {
                 }
             } else if p.key == KEY_EXC {
                 faults();
+            } else if p.key == KEY_CHAN {
+                if crate::sig::drain_channel() {
+                    crate::reactor::changed();
+                }
             } else if p.key & PENDING_KEY != 0 {
                 parked_now(p.key);
             } else {
                 stopped(p.key as usize as *mut Area);
             }
         }
+    }
+}
+
+/// The thread of `t` is stopped in the program's own code with something for it: an asynchronous cancellation, or a handler to run.
+fn deliver(t: &SignalState) {
+    // (a fault it took before it stopped is in the channel already, and goes first: its registers are the fault's)
+    faults();
+    let handle = t.handle.load(Ordering::SeqCst);
+    let resume = || {
+        sys::thread_resume_flags(handle, rt::abi::suspend_flags::AT_USER);
+    };
+    let mut g: sigframe::General = [0; 32];
+    let mut f: sigframe::Float = [0; 33];
+    let v = scratch();
+    let (at, len) = general_bytes(&mut g);
+    let (fp, flen) = float_bytes(&mut f);
+    if !read_state(handle, ts::GENERAL, at, len)
+        || !read_state(handle, ts::FP, fp, flen)
+        || !read_state(handle, ts::VECTOR, v.as_mut_ptr(), v.len())
+    {
+        return resume();
+    }
+    let mut table = crate::sig::table();
+    if crate::cancel::async_due(t.cancel.load(Ordering::SeqCst))
+        && t.depth.load(Ordering::SeqCst) == 0
+    {
+        t.cancel.fetch_or(crate::cancel::DISABLED, Ordering::SeqCst);
+        // (it never returns: what lies below its `sp` is left alone, and no more)
+        g[1] = (g[1] - 1024) & !15;
+        g[31] = crate::cancel::__os_cancel_now as *const () as u64;
+        write_state(handle, ts::GENERAL, g.as_ptr().cast(), len);
+        drop(table);
+        return resume();
+    }
+    let area = t.save.load(Ordering::Acquire) as *mut Area;
+    // SAFETY: a thread's area is live while the thread is. (Busy: a frame is on its way, and the stub or the restorer looks again when it is
+    // done.)
+    if !area.is_null() && unsafe { (*area).busy.load(Ordering::Acquire) } != 0 {
+        drop(table);
+        return resume();
+    }
+    // (made before the signal is taken: refused, it stays pending)
+    let area = if area.is_null() {
+        let dup = sys::handle_duplicate(handle, rt::abi::rights::Rights::SAME.0);
+        match (dup.status == 0).then(|| area_for(t, dup.a1 as u64)) {
+            Some(Some((area, _))) => area,
+            _ => {
+                if dup.status == 0 {
+                    sys::handle_close(dup.a1 as u64);
+                }
+                drop(table);
+                return resume();
+            }
+        }
+    } else {
+        area
+    };
+    if let Some(sig) = table.due(t) {
+        let info = sigframe::Info {
+            signo: sig,
+            errno: 0,
+            code: 0,
+            value: 0,
+        };
+        let mark = mark_of(&table, sig);
+        let Some(mut regs) = push(area, t, &mut table, &info, &g, &f, v, mark) else {
+            die(SIGSEGV);
+        };
+        let (at, len) = general_bytes(&mut regs);
+        if !write_state(handle, ts::GENERAL, at, len) {
+            die(SIGSEGV);
+        }
+    }
+    drop(table);
+    resume();
+}
+
+/// What a handler's run makes of the call it interrupts (`SignalState::ran`).
+fn mark_of(table: &crate::sig::Held<'_>, sig: c_int) -> u32 {
+    if table.flags[sig as usize] & crate::sig::SA_RESTART != 0 {
+        1
+    } else {
+        3
     }
 }
 
@@ -497,7 +746,7 @@ fn fault_of(m: &[u64; 5], thread: u64) -> (u64, bool) {
         code,
         value,
     };
-    let Some(mut regs) = push(area, target, &mut table, &info, &g, &f, v) else {
+    let Some(mut regs) = push(area, target, &mut table, &info, &g, &f, v, 0) else {
         die(SIGSEGV);
     };
     let (at, len) = general_bytes(&mut regs);
@@ -549,6 +798,7 @@ const SS_DISABLE: i32 = 2;
 
 /// Write the frame of `info.signo` into the area over the state `g`, `f`, `v`, change what the target's block says, and return the registers it is to
 /// run the stub with. `None`: the alternate stack has no room for it. The caller holds the table's lock and `info.signo` is caught.
+#[allow(clippy::too_many_arguments)]
 fn push(
     area: *mut Area,
     target: &SignalState,
@@ -557,6 +807,7 @@ fn push(
     g: &sigframe::General,
     f: &sigframe::Float,
     v: &[u8],
+    mark: u32,
 ) -> Option<sigframe::General> {
     let sig = info.signo;
     // (x2 is sp)
@@ -591,7 +842,7 @@ fn push(
     };
     let trailer = sigframe::Trailer {
         depth: target.depth.load(Ordering::Relaxed),
-        ran: target.ran.load(Ordering::Relaxed),
+        ran: target.ran.load(Ordering::Relaxed) | mark,
         effect: target.effect.load(Ordering::Relaxed),
     };
     // SAFETY: the area is live, and the target is stopped: nothing else reads the frame.
@@ -678,6 +929,8 @@ fn stopped(area: *mut Area) {
         context.stack_flags,
     );
     a.busy.store(0, Ordering::Release);
+    // (the frame's mask is back: what it lets in may have been given up on while the handler ran)
+    crate::sigsend::list(&mut table, target);
     if let Some(sig) = table.due(target) {
         let info = sigframe::Info {
             signo: sig,
@@ -685,7 +938,8 @@ fn stopped(area: *mut Area) {
             code: 0,
             value: 0,
         };
-        let Some(regs) = push(area, target, &mut table, &info, &g, &f, v) else {
+        let mark = mark_of(&table, sig);
+        let Some(regs) = push(area, target, &mut table, &info, &g, &f, v, mark) else {
             die(SIGSEGV);
         };
         g = regs;
@@ -765,6 +1019,12 @@ core::arch::global_asm!(
     "  bne t0, sp, 1b",
     "  fence rw, w",
     "  sw zero, 0(a4)",
+    // (what was sent while the frame was on its way: the area is free for it now)
+    "  mv s1, a0",
+    "  mv s2, a3",
+    "  call {flush}",
+    "  mv a0, s1",
+    "  mv a3, s2",
     "  mv a1, sp",
     "  addi a2, sp, 128",
     "  la ra, __os_sigreturn",
@@ -775,6 +1035,7 @@ core::arch::global_asm!(
     "  call {restore}",
     "  unimp",
     restore = sym restore,
+    flush = sym crate::sig::flush,
 );
 
 /// The handler returned: give the frame back to the area, ask the signal thread for the state, and sleep until it has taken the thread away. No heap
@@ -786,6 +1047,8 @@ extern "C" fn restore(frame: *const u8) -> ! {
     }
     // SAFETY: the calling thread's area.
     let a = unsafe { &*area };
+    // (inside the library from here: no stop delivers into the restorer. The state put back has the depth of the interrupted code)
+    crate::sig::me().depth.fetch_add(1, Ordering::SeqCst);
     a.busy.store(1, Ordering::Release);
     // SAFETY: the frame is on this thread's stack, where the stub put it (a handler that moved it gets the fault, with the area busy); the area holds
     // as many bytes.
@@ -815,7 +1078,7 @@ extern "C" fn restore(frame: *const u8) -> ! {
 
 /// In a `fork` child, before it makes a handle of its own: close the copies of the parent's (the same values).
 pub(crate) fn fork_child_close() {
-    for h in [&THREAD, &WATCH, &CHANNEL, &PORT] {
+    for h in [&THREAD, &WATCH, &CHANNEL, &PORT, &WATCH_PORT] {
         let h = h.swap(0, Ordering::AcqRel);
         if h != 0 {
             sys::handle_close(h);
@@ -835,7 +1098,7 @@ pub(crate) fn fork_child_close() {
 
 /// In a `fork` child, its heap and thread list made its own: drop the parent's thread's memory but the calling thread's area, and start a thread of
 /// the child's own if one is needed now (a live frame to return from, or a fault that is caught).
-pub(crate) fn fork_child(caught_fault: bool) {
+pub(crate) fn fork_child(caught_fault: bool, caught_any: bool) {
     let me = crate::sig::me();
     let own = me.save.load(Ordering::Acquire);
     let Some(process) = crate::compat::my_process() else {
@@ -879,7 +1142,7 @@ pub(crate) fn fork_child(caught_fault: bool) {
             die(SIGSEGV); // (a handler of this thread could never return)
         }
     }
-    if live || caught_fault {
+    if live || caught_fault || caught_any {
         // (refused, a handler's return ends the child, its `port_queue` finding no port, and its faults end it as they did)
         let _ = need(caught_fault);
     }

@@ -306,6 +306,7 @@ fn refusing() -> bool {
 // asked; memory is mapped before it is handed out. The host model checks both.
 unsafe impl GlobalAlloc for UserHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _inside = inside();
         if refusing() {
             return core::ptr::null_mut();
         }
@@ -313,12 +314,14 @@ unsafe impl GlobalAlloc for UserHeap {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let _inside = inside();
         if !ptr.is_null() {
             heapcore::free(self, cache(), ptr as usize, layout.size(), layout.align());
         }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let _inside = inside();
         if heapcore::same_block(layout.size(), layout.align(), new_size) {
             return ptr;
         }
@@ -333,6 +336,53 @@ unsafe impl GlobalAlloc for UserHeap {
             unsafe { self.dealloc(ptr, layout) };
         }
         new
+    }
+}
+
+/// What runs as a thread that was poked while it was in the heap comes out of it ([`set_poked`]).
+static POKED: core::sync::atomic::AtomicPtr<()> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Install what a thread calls as it leaves the heap with its poke word set (the C library, at start-up: a signal that was sent while the thread
+/// was inside is delivered now).
+pub fn set_poked(f: fn()) {
+    POKED.store(f as *mut (), Ordering::Release);
+}
+
+/// The calling thread is in the heap: its count of things it holds is raised (`SignalState::held`), so that no signal handler, which might
+/// allocate, is set up over a cache half changed. Plain loads and stores: the word is the thread's own, and whoever stops the thread reads it
+/// with the thread stopped.
+struct Inside(Option<core::ptr::NonNull<crate::tls::Tcb>>);
+
+fn inside() -> Inside {
+    let t = crate::tls::current();
+    if let Some(t) = t {
+        // SAFETY: the calling thread's block.
+        let held = unsafe { &(*t.as_ptr()).signal.held };
+        held.store(held.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
+    Inside(t)
+}
+
+impl Drop for Inside {
+    fn drop(&mut self) {
+        let Some(t) = self.0 else {
+            return;
+        };
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        // SAFETY: as in `inside`.
+        let signal = unsafe { &(*t.as_ptr()).signal };
+        let held = signal.held.load(Ordering::Relaxed) - 1;
+        signal.held.store(held, Ordering::Relaxed);
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        if held == 0 && signal.poke.load(Ordering::Relaxed) != 0 {
+            let f = POKED.load(Ordering::Acquire);
+            if !f.is_null() {
+                // SAFETY: the only value stored is a `fn()` (`set_poked`).
+                unsafe { core::mem::transmute::<*mut (), fn()>(f)() };
+            }
+        }
     }
 }
 
