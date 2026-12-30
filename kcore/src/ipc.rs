@@ -3434,11 +3434,11 @@ pub fn call_end(v: &mut View<'_, KObj>, end: ObjId, id: u64, jobs: &mut dyn Jobs
     }
 }
 
-/// The references of `owed` (a freed reply's handles) released one at a time (a frame of its own: KT13).
+/// The references of `owed` (a freed reply's handles) given up: each destruction begins if the reference was the last, and what it frees waits on
+/// the call's dying list for its payer, so no note room is needed and nothing is paid here (a frame of its own: KT13).
 fn release_each(reg: &mut Kobjs, owed: Vec<Entry>) {
     for e in owed {
-        reg.answer().push_release(e.obj);
-        reg.release_noted();
+        reg.release_later(e.obj);
     }
 }
 

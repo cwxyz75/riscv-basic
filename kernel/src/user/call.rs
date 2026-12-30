@@ -188,11 +188,12 @@ impl CallCx {
     }
 
     /// Make the wakes the call has collected now (a `channel_call` wakes the server before it sleeps for the reply): every woken thread is runnable before any of
-    /// them runs; the call's end finds the answer empty.
+    /// them runs. The wakes alone: the notes of removed handles and the references owed stay for the section's end (`settle`), which ends what was
+    /// made through those handles.
     #[allow(clippy::expect_used)] // INVARIANT: `CallCx::new` found the registry
     pub(super) fn wake_now(&mut self) {
         let reg = registry().expect("the registry");
-        wake_answer(reg, self.objs().answer());
+        wake_threads(reg, self.objs().answer());
     }
 
     /// The registry with the call's section: what the calls over objects take.

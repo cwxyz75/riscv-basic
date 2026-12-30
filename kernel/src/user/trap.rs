@@ -3429,6 +3429,8 @@ pub(super) fn dispatch_free(
         let Some(d) = deferred else {
             break result;
         };
+        // (the claim's wakes, before the yield a chaos kernel makes here and the preemption points of the copy)
+        cx.wake_before_waiting();
         crate::chaos::point(crate::chaos::Point::CopyOut);
         if let Some(r) = finish_read_free(cx, d, lent) {
             break r;

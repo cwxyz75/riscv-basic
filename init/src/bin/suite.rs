@@ -6941,6 +6941,59 @@ fn wn5_object_calls(full: bool) -> Outcome {
     Ok(())
 }
 
+/// A binding made through a handle ends with the handle (L21c): signalling the object through a second handle then queues nothing on the port.
+fn wn5_binding_gone(p: u64, other: u64, what: &str) -> Outcome {
+    ensure_eq!(
+        st(sys::object_signal(other, 0, WN3_BIT)),
+        Some(S::Ok),
+        "signal"
+    );
+    let mut packets = [rt::PortPacket::default(); 1];
+    let r = sys::port_wait_many(p, &mut packets, 0);
+    ensure_eq!(
+        st(r),
+        Some(S::TimedOut),
+        "{}: the binding outlived its handle",
+        what
+    );
+    Ok(())
+}
+
+/// A close on the thread's own section still ends what was made through the handle (the note it takes is kept until the call ends).
+fn wn5_close_ends_its_bindings(full: bool) -> Outcome {
+    let (p, e) = (port()?, event()?);
+    let other = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+    ensure_eq!(st(sys::port_bind(p, e, WN3_BIT, 7)), Some(S::Ok), "bind");
+    wn5_ok("handle_close of a bound handle", full, || {
+        sys::handle_close(e)
+    })?;
+    wn5_binding_gone(p, other, "handle_close")?;
+    for h in [p, other] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A handle that leaves the table in the send half of `channel_reply_wait` ends the bindings made through it, as one a `channel_write` sends does.
+fn a_binding_ends_with_a_handle_sent_by_reply_wait() -> Outcome {
+    let (p, idle, e) = (port()?, port()?, event()?);
+    let other = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+    ensure_eq!(st(sys::port_bind(p, e, WN3_BIT, 7)), Some(S::Ok), "bind");
+    let (a, b) = channel()?;
+    let mut packets = [rt::PortPacket::default(); 1];
+    let r = sys::channel_reply_wait(a, b"x", &[e], idle, &mut packets, 0);
+    ensure_eq!(
+        (st(r), r.a2),
+        (Some(S::TimedOut), 1),
+        "sent, nothing waited for"
+    );
+    wn5_binding_gone(p, other, "channel_reply_wait")?;
+    for h in [p, idle, other, a, b] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 /// The socket calls that make nothing: a read, a read into a vector (one that the hot path leaves to the full one for its size), and a shutdown.
 fn wn5_socket_calls(full: bool) -> Outcome {
     let (a, b) = socket()?;
@@ -7009,6 +7062,7 @@ fn wn5_task_calls(full: bool) -> Outcome {
 fn calls_that_make_nothing_are_never_refused() -> Outcome {
     for full in [true, false] {
         wn5_object_calls(full)?;
+        wn5_close_ends_its_bindings(full)?;
         wn5_socket_calls(full)?;
         wn5_task_calls(full)?;
         with_rtc(|res| {
@@ -80705,6 +80759,10 @@ pub fn app_main() -> i32 {
         (
             "calls_that_make_nothing_are_never_refused",
             calls_that_make_nothing_are_never_refused,
+        ),
+        (
+            "a_binding_ends_with_a_handle_sent_by_reply_wait",
+            a_binding_ends_with_a_handle_sent_by_reply_wait,
         ),
         (
             "a_stopped_thread_can_be_resumed_with_the_heap_refusing",
