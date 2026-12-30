@@ -848,9 +848,15 @@ pub fn adopt_child(pid: c_int, h: u64) -> (c_int, u64) {
     (pid, serial)
 }
 
-/// A `fork` that failed after its child was taken.
-pub fn forget_child(serial: u64) {
-    CHILDREN.lock().remove(serial);
+/// A `fork` that failed after its child was taken: the child ends and is let go of under one hold of the table, so that no look at it finds it
+/// ended (no `SIGCHLD`, nothing to wait for), and who waits for a child is woken to see that it is gone.
+pub fn end_child(serial: u64) {
+    let mut g = CHILDREN.lock();
+    if let Some(c) = g.all.get(&serial) {
+        sys::process_kill(c.h, -1);
+    }
+    g.remove(serial);
+    g.wake();
 }
 
 /// The children waited for that the server could not be told of (it refused the write and the call), to be told with the next: each a

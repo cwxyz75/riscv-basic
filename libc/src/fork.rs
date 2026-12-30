@@ -363,10 +363,10 @@ unsafe fn fork_inner(
             if let Some(r) = &reserved {
                 rt::pid::reap(pidd, r.pid, koid);
             }
-            sys::process_kill(child, -1);
             match watched {
-                Ok((_, serial)) => crate::spawn::forget_child(serial),
+                Ok((_, serial)) => crate::spawn::end_child(serial),
                 Err(_) => {
+                    sys::process_kill(child, -1);
                     sys::handle_close(child);
                 }
             }
@@ -486,7 +486,10 @@ fn report(ready: bool) {
     let said = if ready { CHILD_READY } else { CHILD_FAILED };
     sys::object_signal_peer(theirs, 0, said);
     if !ready {
-        sys::object_wait(theirs, rt::abi::signals::PEER_CLOSED, u64::MAX);
+        // (a signal thread that did start may interrupt the wait)
+        while sys::object_wait(theirs, rt::abi::signals::PEER_CLOSED, u64::MAX).status()
+            == Some(rt::abi::status::Status::Interrupted)
+        {}
         sys::exit(1);
     }
     sys::handle_close(theirs);
