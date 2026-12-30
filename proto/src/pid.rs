@@ -15,7 +15,9 @@
 //! | `HELLO` | a process | | `flags`; with [`hello::SETS`], `x`: caught, ignored, blocked (as `SETS`, before the answer) | `a`: PID, `b`: parent; `x`: group, session, depth |
 //! | `SETS` | a process | | `x`: caught, ignored, blocked | |
 //! | `SIGNAL` | a process | | `a`: the target as `kill` takes it (a PID, 0: the caller's group, -1: everyone in view but the caller, -g: group g), `b`: signal (0: ask only); with [`signal::KOID`], `x[0]`: the process's koid, and `a` is not read | `a`: [`disposition`] (one PID's) |
-//! | `REAP` | a process | | `a`: PID | none |
+//! | `REAP` | a process | | `a`: PID, `x[0]`: its process's koid (0: any); with [`reap::TOOK`], `x[1]`: the number of the stop or going on waited for, and nothing is reaped | none |
+//! | `CHILDREN` | a process | | `a`: from this child (0: the first) | `a`: how many [`child`] records follow (at most [`child::PER_REPLY`]), `x[0]`: go on from this one (0: done) |
+//! | `ENDED` | a process | | `a`: a PID the caller reserved, `b`: the exit code of the child it stands for, which was never a process | |
 //! | `BINDER` | a process | the server's end of a binder's connection | | |
 //! | `VIEWER` | a process | the server's end of a viewer's connection | `a`: the PID whose scope it sees | |
 //! | `PAGE` | a viewer or a process | | `b`: after this PID, `x[0]`: as scope | `a`: how many; `x[0]`: go on after this (0: done) |
@@ -42,6 +44,12 @@
 //! `EXEC_COMMIT`, and that connection serves nothing else before. `EXEC_COMMIT` puts the new process under the PID: the caller's
 //! connection is closed after the reply, caught signals are at their default, and the new program is answered. A caller that ends first,
 //! an `EXEC_ABORT`, or a commit that is refused and followed by one, closes the new connection: its `HELLO` fails and it ends.
+//!
+//! **The server is the truth about a PID's children** (SGN9): an `exec`'s new program asks for them (`CHILDREN`) and is told of each as it
+//! is now. A reservation it is told of that is then not used is [`push::GONE`]. A stop or a going on has a number, the one after the last
+//! (in the push's `x[1]` and the record); what is written with an older number than a process has heard of is stale. One it has waited
+//! for it says so ([`reap::TOOK`]), and no later program is told of that one again. A walk may answer a child twice (a `CHILDREN` from a
+//! cursor that is gone starts over); it misses none, for those answered are the ones made before the `exec`.
 //!
 //! **The PID's koid** is the koid of the first process bound to it: it names the PID for as long as the entry lives, whatever `exec`s
 //! it makes (`SIGNAL` with [`signal::KOID`]).
@@ -103,9 +111,13 @@ pub mod op {
     pub const EXEC_COMMIT: u16 = 25;
     pub const EXEC_ABORT: u16 = 26;
     pub const EXEC_WHO: u16 = 27;
-    pub const TERMINAL: u16 = 28;
-    pub const TCSETPGRP: u16 = 29;
-    pub const TCGETPGRP: u16 = 30;
+    /// The caller's children, a page at a time ([`super::child`]).
+    pub const CHILDREN: u16 = 28;
+    /// A child that ended without ever being a process, under the PID the caller reserved for it.
+    pub const ENDED: u16 = 29;
+    pub const TERMINAL: u16 = 30;
+    pub const TCSETPGRP: u16 = 31;
+    pub const TCGETPGRP: u16 = 32;
 }
 
 /// **The terminal's channel** (SGN10): one end is `consoled`'s, the other `pidd`'s ([`op::TERMINAL`]). No message is written on it. `consoled`
@@ -120,6 +132,76 @@ pub mod ttysig {
     /// The escape key: SIGKILL to the foreground group, never to the session leader's.
     pub const KILL: u32 = 1 << 28;
     pub const ALL: u32 = HUP | INT | QUIT | TSTP | KILL;
+}
+
+/// The flags of `REAP`.
+pub mod reap {
+    /// The stop or going on `x[1]` was waited for; the child stays.
+    pub const TOOK: u16 = 1;
+}
+
+/// A record of `CHILDREN`.
+pub mod child {
+    pub const RUNNING: u32 = 1;
+    /// `sig` and `told` say which signal, and whether it has been waited for.
+    pub const STOPPED: u32 = 2;
+    /// It went on, and that has not been waited for.
+    pub const CONTINUED: u32 = 3;
+    /// `code` is its exit code.
+    pub const ENDED: u32 = 4;
+
+    /// Its bytes: seven `u32`.
+    pub const BYTES: usize = 28;
+    pub const PER_REPLY: usize = (super::MAX_REPLY_BYTES - super::REPLY_BYTES) / BYTES;
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct Record {
+        pub pid: u32,
+        pub pgrp: u32,
+        /// Of the last stop or going on (0: none).
+        pub turn: u32,
+        pub state: u32,
+        pub sig: u8,
+        pub told: bool,
+        pub code: i32,
+        /// The PID's koid (0: it has no process, or none yet).
+        pub koid: u64,
+    }
+
+    impl Record {
+        pub fn to_bytes(&self) -> [u8; BYTES] {
+            let state = self.state | u32::from(self.sig) << 8 | u32::from(self.told) << 16;
+            let words = [
+                self.pid,
+                self.pgrp,
+                self.turn,
+                state,
+                self.code as u32,
+                self.koid as u32,
+                (self.koid >> 32) as u32,
+            ];
+            let mut out = [0u8; BYTES];
+            for (at, w) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+                *at = w.to_le_bytes();
+            }
+            out
+        }
+
+        pub fn decode(b: &[u8]) -> Option<Record> {
+            let word = |n: usize| crate::rd_u32(b, 4 * n);
+            let state = word(3)?;
+            Some(Record {
+                pid: word(0)?,
+                pgrp: word(1)?,
+                turn: word(2)?,
+                state: state & 0xff,
+                sig: (state >> 8) as u8,
+                told: state >> 16 & 1 != 0,
+                code: word(4)? as i32,
+                koid: u64::from(word(5)?) | u64::from(word(6)?) << 32,
+            })
+        }
+    }
 }
 
 /// The flags of `EXEC_COMMIT`.
@@ -159,6 +241,8 @@ pub mod push {
     /// `a`: the child, `b`: its process group now.
     /// (7 was the report of a child that handles SIGINT, retired by SGN10.)
     pub const MOVED: i32 = 8;
+    /// `a`: a reservation `CHILDREN` told of that was not used: there is no such child.
+    pub const GONE: i32 = 9;
 }
 
 /// The flags of `HELLO`.

@@ -194,10 +194,12 @@ fn a_childs_ends_stops_and_goings_on_are_told_to_its_parent() {
                 p,
                 Message::Stopped {
                     child: a,
-                    sig: STOP
+                    sig: STOP,
+                    turn: 1
                 }
             ),
-            (p, Message::Continued { child: b })
+            // (its second change: the stop was never written)
+            (p, Message::Continued { child: b, turn: 2 })
         ]
     );
     // (stopped already: no second news; SIGKILL ends it, and the end is the news)

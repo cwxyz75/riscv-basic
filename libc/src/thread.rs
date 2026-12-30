@@ -134,7 +134,6 @@ unsafe fn exit_thread(t: *mut Tcb, ret: *mut c_void) -> ! {
     let _entry = crate::sig::enter();
     crate::spawn::abandon_waits();
     crate::sigsend::unregister(&(*t).signal, crate::thread::my_tid());
-    crate::sigthread::thread_ends();
     crate::poll::retire_thread();
     // The thread leaves the list and gives back its slots of added modules (DL5), its cached blocks go back (LSC1), and `tp` lets go of the block before
     // anyone else may free it (a detacher or a joiner, once EXITED is set).
@@ -904,6 +903,46 @@ enum Wait {
     Never,
     /// Until this time in milliseconds (`pthread_mutex_timedlock`: `ETIMEDOUT`).
     Until(u64),
+}
+
+/// A lock of the library's own that lends a waiter's priority to the holder (a priority-inheritance word, as `PTHREAD_PRIO_INHERIT`'s).
+/// Its holder and its waiters run no handler (`sync::taken`).
+pub(crate) struct PiLock(core::cell::UnsafeCell<Mutex_>);
+// SAFETY: the mutex is used only through the `pthread_mutex_*` calls, which are made for any thread.
+unsafe impl Sync for PiLock {}
+
+pub(crate) struct PiGuard(&'static PiLock);
+
+impl PiLock {
+    pub(crate) const fn new() -> PiLock {
+        PiLock(core::cell::UnsafeCell::new(Mutex_ {
+            state: AtomicU64::new(0),
+            kind: AtomicU32::new(K_PI),
+            count: 0,
+            owner: AtomicUsize::new(0),
+        }))
+    }
+
+    /// Or the `errno` (the kernel cannot make the word's page).
+    pub(crate) fn lock(&'static self) -> Result<PiGuard, c_int> {
+        crate::sync::taken();
+        // SAFETY: the static mutex, initialised as a PI one.
+        match unsafe { pthread_mutex_lock(self.0.get()) } {
+            0 => Ok(PiGuard(self)),
+            e => {
+                crate::sync::given();
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Drop for PiGuard {
+    fn drop(&mut self) {
+        // SAFETY: the static mutex, held by this thread.
+        unsafe { pthread_mutex_unlock(self.0 .0.get()) };
+        crate::sync::given();
+    }
 }
 
 /// The lock of a priority-inheritance word (a robust mutex, or `PTHREAD_PRIO_INHERIT`): user mode takes a free word by compare-and-swap of 0 to the thread id; the kernel does the

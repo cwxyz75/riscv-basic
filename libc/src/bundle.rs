@@ -396,7 +396,6 @@ pub(crate) fn send(p: &mut Passing) -> Result<u64, c_int> {
             };
             w.process(&body, &[]).map_err(error)?;
             fd::locks::pass(&k.release, &mut |h| made.dup(h, Rights::SAME.0), &mut w)?;
-            crate::spawn::pass_children(&mut |h| made.dup(h, Rights::SAME.0), &mut w)?;
         }
         if let Some((value, period)) = p.alarm {
             w.alarm(value, period).map_err(error)?;
@@ -862,6 +861,8 @@ fn take(
                 return Err(());
             }
             crate::sig::inherit(*blocked, *ignored);
+            // (only an `exec` in place keeps these: the PID's children are asked of the server)
+            crate::spawn::owe_children();
             fd::UMASK.store(*umask & 0o777, core::sync::atomic::Ordering::Relaxed);
             return Ok(());
         }
@@ -890,20 +891,6 @@ fn take(
                 return Err(());
             }
             fd::locks::inherit_token(e.handles[0]);
-            return Ok(());
-        }
-        Body::Child {
-            pid,
-            pgrp,
-            koid,
-            state,
-            value,
-        } => {
-            if !sink.inherits() {
-                return Err(());
-            }
-            let h = e.handles.first().copied().unwrap_or(0);
-            crate::spawn::inherit_child(*pid, *pgrp, *koid, h, *state, *value);
             return Ok(());
         }
         Body::Alarm { value, period } => {

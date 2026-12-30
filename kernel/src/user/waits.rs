@@ -1626,8 +1626,8 @@ enum Unroomed {
     Over(Reply),
 }
 
-/// The one refit for a reply found (WN6): a section that gave its room back for the sleep makes it again, and a thread's own section, which never
-/// takes a reply, is left for one that may. Refused, the call is kept with its reply (`ksys::channel_call_unroomed`). A frame of its own (KT13).
+/// The one refit for a reply found (WN6): a section that gave its room back for the sleep makes it again, and a thread's own section, which takes
+/// no reply with a handle, is left for one that may. Refused, the call is kept with its reply (`ksys::channel_call_unroomed`). A frame of its own (KT13).
 #[inline(never)]
 fn call_unroomed(cx: &mut super::call::CallCx, call: &ksys::Call) -> Unroomed {
     cx.sec().answer().clear_refused();
