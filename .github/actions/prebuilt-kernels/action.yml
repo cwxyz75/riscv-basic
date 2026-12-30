@@ -1,0 +1,30 @@
+name: Prebuilt kernels
+description: >-
+  Take the kernel images a `kernel (build...)` job of this run made, instead of building them again (Makefile, OS_PREBUILT). The job fails
+  here if that job did not succeed: a boot job is never skipped for it, so a broken build cannot pass as a skipped check.
+  `scripts/check_job_coverage.py` holds the jobs that use it to that.
+inputs:
+  name:
+    description: "kernels-debug, kernels-release or kernels-abi"
+    required: true
+  result:
+    description: "needs.<the build job>.result"
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: The build job succeeded
+      shell: bash
+      env:
+        RESULT: ${{ inputs.result }}
+      run: python3 scripts/prebuilt_kernels.py result "$RESULT"
+    - name: The images of this run (download-artifact takes no other run's unless it is told to)
+      uses: actions/download-artifact@v4
+      with:
+        name: ${{ inputs.name }}
+    - name: They are this commit's, unchanged, and nothing is built from here on
+      shell: bash
+      run: |
+        python3 scripts/prebuilt_kernels.py unpack kernels.tar
+        rm kernels.tar
+        echo "OS_PREBUILT=1" >> "$GITHUB_ENV"

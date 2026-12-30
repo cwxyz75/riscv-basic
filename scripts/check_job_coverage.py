@@ -11,6 +11,8 @@ This reads what CI runs (`.github/workflows/ci.yml`: the jobs and their `make` t
   * kernel-only boots (`OS_SHARD=k`): the jobs of one kernel and machine (the same kernel binary, harts, RAM, `kfast`, release content) are the
     parts of one boot (its `OS_KPART` halves and `OS_KSLICE` slices): together they run every Kernel test that boot runs, each in exactly one of them.
 
+The kernel images are built once, by the `kernel (build...)` jobs, and booted by the jobs that need them (`prebuilt_jobs`).
+
 It also checks the feature gate's build of the host tests, which is in two halves in two jobs (`compile_test_parts`).
 
 `--list` prints every test of the suite with the jobs that run it. Exit status 1 on any violation.
@@ -150,6 +152,124 @@ def compile_test_self_test():
     assert compile_test_steps(moved), "not refused: the step in another job"
 
 
+def make_rules(makefile):
+    """{target: (prerequisites, recipe lines)} of the Makefile's rules."""
+    out = {}
+    for m in re.finditer(r"^([\w.-]+):(?!=)([^\n]*)\n((?:\t[^\n]*\n|#[^\n]*\n)*)", makefile, re.M):
+        pre, recipe = out.get(m.group(1), ([], []))
+        out[m.group(1)] = (pre + m.group(2).split("#")[0].split(), recipe + [x[1:] for x in m.group(3).split("\n") if x.startswith("\t")])
+    return out
+
+
+def booted_without_building(target, rules, variables, done):
+    """(recipe lines that would compile with OS_PREBUILT set, kernel ELFs the recipes use) of `target` and its prerequisites."""
+    if target in done or target not in rules or target == "home-kernel":
+        return [], set()
+    done.add(target)
+    pre, recipe = rules[target]
+    builds, elves = [], set()
+    for p in pre:
+        b, e = booted_without_building(p, rules, variables, done)
+        builds, elves = builds + b, elves | e
+    for line in recipe:
+        if re.search(r"\bcargo\b.*\bbuild\b|user_cargo\.sh\b.*\bbuild\b", line):
+            if not line.startswith("$(UNLESS_PREBUILT) "):
+                builds.append(f"{target}: {line}")
+            continue
+        for _ in range(3):
+            line = re.sub(r"\$\((\w+)\)", lambda x: variables.get(x.group(1), x.group(0)), line)
+        elves |= set(re.findall(r"\btarget/\S*/kernel\b", line))
+    return builds, elves
+
+
+def prebuilt_jobs(ci, makefile, action):
+    """The jobs that boot kernels another job built (`.github/actions/prebuilt-kernels`). Each fails, and is not skipped, when its build job did not
+    succeed (GitHub reports a skipped job as successful, so a required check would pass); takes that job's artifact; compiles nothing; and boots only
+    what that job packed."""
+    bad = []
+    blocks = {m.group(1): m.group(0) for m in re.finditer(r"^  ([a-z0-9-]+):\n(?:(?:    .*|  #.*)?\n)+", ci, re.M)}
+    rules, variables = make_rules(makefile), make_vars(makefile)
+    first = re.search(r"steps:\n((?:    .*\n|\n)*?)    - (?:name: [^\n]*\n      )?uses: actions/download-artifact", action)
+    if not first or 'prebuilt_kernels.py result "$RESULT"' not in first.group(1) or "RESULT: ${{ inputs.result }}" not in first.group(1):
+        bad.append("prebuilt-kernels: the first step must check the build job's result")
+    if re.search(r"^\s*(?:- )?(?:if|continue-on-error):", action, re.M) or "prebuilt_kernels.py unpack kernels.tar" not in action or "run-id" in re.sub(r"(?m)^\s*(?:- )?(?:name|description):.*$", "", action):
+        bad.append("prebuilt-kernels: no step may be conditional or forgiven, the archive is verified, and only this run's artifact is taken")
+    for jid, block in blocks.items():
+        name = re.search(r"^    name: (.*)$", block, re.M)
+        name = name.group(1) if name else jid
+        body = re.sub(r"(?m)^\s*#.*\n", "", block)
+        needs = re.search(r"^    needs: (.*)$", body, re.M)
+        needs = re.findall(r"[\w-]+", needs.group(1)) if needs else []
+        steps = re.split(r"(?m)^(?=      - )", body[body.find("    steps:"):])
+        users = [i for i, x in enumerate(steps) if "uses: ./.github/actions/prebuilt-kernels" in x]
+        if not users:
+            if any(n.startswith("kernel-build") for n in needs) or "OS_PREBUILT" in body:
+                bad.append(f"ci.yml: {name} needs a build job or sets OS_PREBUILT without the prebuilt-kernels step")
+            continue
+        step = steps[users[0]]
+        art = re.search(r"name: kernels-([\w-]+)$", step, re.M)
+        dep = re.search(r"result: \$\{\{ needs\.([\w-]+)\.result \}\}$", step, re.M)
+        if len(users) != 1 or not art or not dep:
+            bad.append(f"ci.yml: {name}: one prebuilt-kernels step, with `name: kernels-...` and `result: ${{{{ needs.<job>.result }}}}`")
+            continue
+        art, dep = art.group(1), dep.group(1)
+        cond = re.search(r"^    if: (.*)$", body, re.M)
+        cond = cond.group(1) if cond else ""
+        if dep not in needs or not cond.startswith("${{ !cancelled() && ") or dep in cond or "continue-on-error" in body:
+            bad.append(f"ci.yml: {name}: it must `need` {dep}, and run (`!cancelled() &&`, without a condition on {dep}) so that it fails rather than being skipped")
+        build = re.sub(r"(?m)^\s*#.*\n", "", blocks.get(dep, ""))
+        pack = re.search(r"prebuilt_kernels\.py pack kernels\.tar (.*)$", build, re.M)
+        if not pack or f"name: kernels-{art}\n" not in build or "needs: changes\n" not in build or "needs.changes.outputs.home == 'true'" not in build:
+            bad.append(f"ci.yml: {name}: {dep} must pack and upload kernels-{art}, and run for every change one of its boot jobs runs for")
+            continue
+        packed = {"target/" + x for x in pack.group(1).split()}
+        sid = re.search(r"^      - id: ([\w-]+)$", step, re.M)
+        conditional = re.search(r"^(?:      - |        )if:", step, re.M)
+        booted = 0
+        for later in steps[users[0] + 1:]:
+            run = re.search(r"^(?:      - |        )run: make ([\w-]+)$", later, re.M)
+            if not run:
+                continue
+            booted += 1
+            when = re.search(r"^(?:      - |        )if: (.*)$", later, re.M)
+            if conditional:
+                if not (sid and when and f"steps.{sid.group(1)}.conclusion == 'success'" in when.group(1) and "||" not in when.group(1).split("(")[0]):
+                    bad.append(f"ci.yml: {name}: `make {run.group(1)}` must run only when the prebuilt-kernels step succeeded")
+            elif when:
+                bad.append(f"ci.yml: {name}: `make {run.group(1)}` must not run after the prebuilt-kernels step failed")
+            builds, elves = booted_without_building(run.group(1), rules, variables, set())
+            bad += [f"Makefile: compiles in {name}, which boots prebuilt kernels: {b}" for b in builds]
+            if elves - packed:
+                bad.append(f"ci.yml: {name}: `make {run.group(1)}` boots {sorted(elves - packed)}, which {dep} does not pack")
+        if not booted:
+            bad.append(f"ci.yml: {name}: no `make` step after the prebuilt-kernels step")
+    return bad
+
+
+def prebuilt_self_test(ci, makefile, action):
+    """Negative controls of `prebuilt_jobs`, and of the script the action runs."""
+    end = ci.index("run: make os-boot-test-smoke-b\n")
+    job = ci[ci.rindex("\n    name: kernel (smoke b)\n", 0, end):end]
+    def in_job(old, new):
+        assert old in job, old
+        return ci.replace(job, job.replace(old, new, 1))
+    cases = {
+        "not needing the build job": (in_job(", kernel-build]", "]"), makefile, action),
+        "skipped when the build fails": (in_job("needs.qemu.result == 'success' && (", "needs.qemu.result == 'success' && needs.kernel-build.result == 'success' && ("), makefile, action),
+        "the implicit success()": (in_job("if: ${{ !cancelled() && ", "if: ${{ "), makefile, action),
+        "no result handed to the action": (in_job("result: ${{ needs.kernel-build.result }}", ""), makefile, action),
+        "another job's artifact": (in_job("name: kernels-debug", "name: kernels-abi"), makefile, action),
+        "a build in the boot job": (ci, makefile.replace("$(UNLESS_PREBUILT) (cd kernel && cargo build)", "cd kernel && cargo build"), action),
+        "a kernel that is not packed": (ci.replace(" os-kbig/riscv64gc-unknown-none-elf/debug/kernel", ""), makefile, action),
+        "a result nobody checks": (ci, makefile, action.replace('prebuilt_kernels.py result "$RESULT"', "true")),
+        "a forgiven step": (ci, makefile, action + "      continue-on-error: true\n"),
+    }
+    for why, (c, m, a) in cases.items():
+        assert (c, m, a) != (ci, makefile, action) and prebuilt_jobs(c, m, a), f"not refused: {why}"
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts/prebuilt_kernels.py"), "--self-test"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+
+
 def main():
     sys.path.insert(0, os.path.join(ROOT, "scripts"))
     os.environ["OS_SHARD"] = ""
@@ -164,7 +284,10 @@ def main():
             for env, elf in boots_of(target, makefile, variables):
                 runs.append((job, target, env, elf, tests_of_boot(env)))
     compile_test_self_test()
-    bad = kcore_test_files() + compile_test_parts(makefile)
+    ci = open(os.path.join(ROOT, ".github/workflows/ci.yml")).read()
+    action = open(os.path.join(ROOT, ".github/actions/prebuilt-kernels/action.yml")).read()
+    prebuilt_self_test(ci, makefile, action)
+    bad = kcore_test_files() + compile_test_parts(makefile) + prebuilt_jobs(ci, makefile, action)
     who = {n: [] for n in suite}
     for job, _, _, _, tests in runs:
         for n in tests:

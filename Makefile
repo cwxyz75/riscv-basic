@@ -14,7 +14,7 @@ DISK          := disk.img
 DISK_FLAGS    := -global virtio-mmio.force-legacy=false -drive file=$(DISK),if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0
 
 
-.PHONY: os-boot-test-sbi-console os-boot-test-entropy os-boot-test-loadaddr os-latency os-bench os-boot-test-overflow fetch-third-party suite-sources libc-gap
+.PHONY: os-prebuild os-prebuild-release os-prebuild-abi os-boot-test-sbi-console os-boot-test-entropy os-boot-test-loadaddr os-latency os-bench os-boot-test-overflow fetch-third-party suite-sources libc-gap
 .PHONY: compile-tests compile-tests-kcore compile-tests-rest os-ktest-heap-refusal os-models-pager-swap-2 os-models-objects-holds-2 os-count-2 os-ktest-shuffle-3 os-ktest-shuffle-4 os-boot-test-smoke-m os-boot-test-fail-demo-2 os-boot-test-fail-demo-3 os-models-fence-hview os-models-loom-core os-models-loom-waits os-models-loom-waits-2 os-models-loom-observers os-count-neg os-models-ledger os-models-ledger-2 os-models-machine os-models-jobs-swap os-models-objects os-models-objects-slots os-models-objects-slots-2 os-models-objects-ptab os-models-objects-ptab-2 os-models-objects-inflight os-models-objects-sweep os-ktest-window-neg os-boot-neg-avr6 os-boot-avr2 os-boot-avr3 os-boot-avr45 os-ktest-loader-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-shuttle-controls os-models-host-controls os-models-host-controls-rest os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex os-models-futex-model os-models-futex-requeue os-models-aread os-models-pager-swap os-models-pager-swap-2 os-models-port-waits os-models-shuttle-controls-2 os-models-host-controls-2 os-models-futex-requeue-2 os-models-aread-host os-models-loom-observers-controls os-models-objects-ttab os-models-objects-holds os-models-objects-holds-2 feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main kernel-fail lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-2 os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c os-boot-test-smoke-g os-boot-test-smoke-h os-boot-test-smoke-i os-boot-test-smoke-j os-boot-test-smoke-l docs-check alloc-check alloc-check-strict os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-shell-image os-repl-image os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check os-boot-test-smoke-d os-boot-test-smoke-f os-ktest-4-2 os-ktest-4-swap-2 os-ktest-4-swap-3 os-ktest-4-swap-4 os-ktest-4-swap-3 os-ktest-4-swap-4 os-ktest-4-3 os-ktest-4-4 os-ktest-release-2 os-ktest-release-3 os-ktest-release-4 os-ktest-release-content-2 os-ktest-release-content-3 os-ktest-release-content-4 os-ktest-shuffle-2 os-ktest-small-2
 
 help:
@@ -160,16 +160,34 @@ OS_EARLYREAP_ELF := target/os-fault-earlyreap/$(KERNEL_TARGET)/debug/kernel
 OS_RTLATE_ELF := target/os-fault-rtlate/$(KERNEL_TARGET)/debug/kernel
 OS_RTLATE_IRQOFF_ELF := target/os-fault-rtlate-irqoff/$(KERNEL_TARGET)/debug/kernel
 
+# CI builds each kernel image once (the jobs `kernel (build)`, `kernel (build, release)` and `kernel (build, abi)` run the three targets
+# below) and the boot jobs take it from there: with OS_PREBUILT=1 (set by `.github/actions/prebuilt-kernels`) the targets those jobs run
+# compile nothing and boot what is under target/. Each boot job had spent about four of its ten minutes building the same image
+# (TESTING.md, Budgets). `check_job_coverage.py` holds the boot jobs to it. Unset, every target builds what it boots, as ever.
+UNLESS_PREBUILT := test -n "$(OS_PREBUILT)" ||
+
+os-prebuild: suite-sources kernel-main
+	cd kernel && cargo build --features latency-trace --target-dir ../target/os-kbig
+
+os-prebuild-release: suite-sources
+	scripts/user_cargo.sh build --release
+	cd kernel && OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-krelease
+	cd kernel && OS_USER_PROFILE=release cargo build --release --no-default-features --features release-suite,test-knobs --target-dir ../target/os-krc
+
+os-prebuild-abi: suite-sources
+	ABI_SHUFFLE_SEED=ab8-seed scripts/user_cargo.sh build --release
+	cd kernel && ABI_SHUFFLE_SEED=ab8-seed OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-shuffle
+
 # The OS kernel, plus a build with `fail-demo` (one test fails on purpose) that the
 # boot test uses to prove it can see a failure.
 # The user programs (init, crash) are built for the no-FPU user target and embedded in the
 # kernel image, so they must exist before the kernel is built.
 os-user:
-	scripts/user_cargo.sh build
+	$(UNLESS_PREBUILT) scripts/user_cargo.sh build
 
 # Only the normal kernel (what the smoke boot needs); `kernel` adds the fail-demo and round-robin builds.
 kernel-main: os-user
-	cd kernel && cargo build
+	$(UNLESS_PREBUILT) (cd kernel && cargo build)
 
 kernel-fail: os-user
 	cd kernel && cargo build --features fail-demo --target-dir ../target/os-fail
@@ -1019,35 +1037,35 @@ os-ktest-4-swap-4: suite-sources kernel-main
 # 2 GiB VMO whole, unmaps, decommits and kills its last holder, and fails when an interrupts-off span (debug_stat 14) is over B1's smoke bound (20 ms): a call whose chunks no longer have a window between them.
 OS_KBIG_ELF := target/os-kbig/$(KERNEL_TARGET)/debug/kernel
 os-ktest-big: suite-sources os-user
-	cd kernel && cargo build --features latency-trace --target-dir ../target/os-kbig
+	$(UNLESS_PREBUILT) (cd kernel && cargo build --features latency-trace --target-dir ../target/os-kbig)
 	OS_KPART=rest OS_RAM=4G OS_KFAST=1 OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=300 python3 scripts/os_boot_test.py $(OS_KBIG_ELF)
 
 # The other half of the 4 GiB boot (it outgrew 300 s as one): the one test that makes 33,000 threads, alone, after the kernel's own tests. A separate CI job.
 os-ktest-big-threads: suite-sources os-user
-	cd kernel && cargo build --features latency-trace --target-dir ../target/os-kbig
+	$(UNLESS_PREBUILT) (cd kernel && cargo build --features latency-trace --target-dir ../target/os-kbig)
 	OS_KPART=threads OS_RAM=4G OS_KFAST=1 OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=300 python3 scripts/os_boot_test.py $(OS_KBIG_ELF)
 
 OS_KREL_ELF := target/os-krelease/$(KERNEL_TARGET)/release/kernel
 # (in four slices, `OS_KSLICE=0/4` here, `1/4` in `os-ktest-release-2`, `2/4` in `os-ktest-release-3` and `3/4` in `os-ktest-release-4`: two slices were cancelled at 10 minutes, run 50497388016,
 # and again on the sockets epic's gate, runs 52096017343 to 52105621746; TESTING.md, Budgets)
 os-ktest-release: suite-sources
-	scripts/user_cargo.sh build --release
-	cd kernel && OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-krelease
+	$(UNLESS_PREBUILT) scripts/user_cargo.sh build --release
+	$(UNLESS_PREBUILT) (cd kernel && OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-krelease)
 	OS_KSLICE=0/4 OS_SHARD=k OS_SMP=4 python3 scripts/os_boot_test.py $(OS_KREL_ELF)
 
 os-ktest-release-2: suite-sources
-	scripts/user_cargo.sh build --release
-	cd kernel && OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-krelease
+	$(UNLESS_PREBUILT) scripts/user_cargo.sh build --release
+	$(UNLESS_PREBUILT) (cd kernel && OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-krelease)
 	OS_KSLICE=1/4 OS_SHARD=k OS_SMP=4 python3 scripts/os_boot_test.py $(OS_KREL_ELF)
 
 os-ktest-release-3: suite-sources
-	scripts/user_cargo.sh build --release
-	cd kernel && OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-krelease
+	$(UNLESS_PREBUILT) scripts/user_cargo.sh build --release
+	$(UNLESS_PREBUILT) (cd kernel && OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-krelease)
 	OS_KSLICE=2/4 OS_SHARD=k OS_SMP=4 python3 scripts/os_boot_test.py $(OS_KREL_ELF)
 
 os-ktest-release-4: suite-sources
-	scripts/user_cargo.sh build --release
-	cd kernel && OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-krelease
+	$(UNLESS_PREBUILT) scripts/user_cargo.sh build --release
+	$(UNLESS_PREBUILT) (cd kernel && OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-krelease)
 	OS_KSLICE=3/4 OS_SHARD=k OS_SMP=4 python3 scripts/os_boot_test.py $(OS_KREL_ELF)
 
 # HD4 part 3: the Kernel tests on a kernel with the release content (no boot self-tests, no scheduler or SMP tests, no `fault-*` features: the `release-suite` feature),
@@ -1066,16 +1084,16 @@ os-ktest-release-content: suite-sources
 	OS_RELEASE_SUITE=1 OS_KSLICE=0/4 OS_SHARD=k OS_SMP=4 python3 scripts/os_boot_test.py $(OS_KRC_ELF)
 
 os-ktest-release-content-2: suite-sources
-	scripts/user_cargo.sh build --release
-	cd kernel && OS_USER_PROFILE=release cargo build --release --no-default-features --features release-suite,test-knobs --target-dir ../target/os-krc
+	$(UNLESS_PREBUILT) scripts/user_cargo.sh build --release
+	$(UNLESS_PREBUILT) (cd kernel && OS_USER_PROFILE=release cargo build --release --no-default-features --features release-suite,test-knobs --target-dir ../target/os-krc)
 	OS_RELEASE_SUITE=1 OS_KSLICE=1/4 OS_SHARD=k OS_SMP=4 python3 scripts/os_boot_test.py $(OS_KRC_ELF)
 os-ktest-release-content-3: suite-sources
-	scripts/user_cargo.sh build --release
-	cd kernel && OS_USER_PROFILE=release cargo build --release --no-default-features --features release-suite,test-knobs --target-dir ../target/os-krc
+	$(UNLESS_PREBUILT) scripts/user_cargo.sh build --release
+	$(UNLESS_PREBUILT) (cd kernel && OS_USER_PROFILE=release cargo build --release --no-default-features --features release-suite,test-knobs --target-dir ../target/os-krc)
 	OS_RELEASE_SUITE=1 OS_KSLICE=2/4 OS_SHARD=k OS_SMP=4 python3 scripts/os_boot_test.py $(OS_KRC_ELF)
 os-ktest-release-content-4: suite-sources
-	scripts/user_cargo.sh build --release
-	cd kernel && OS_USER_PROFILE=release cargo build --release --no-default-features --features release-suite,test-knobs --target-dir ../target/os-krc
+	$(UNLESS_PREBUILT) scripts/user_cargo.sh build --release
+	$(UNLESS_PREBUILT) (cd kernel && OS_USER_PROFILE=release cargo build --release --no-default-features --features release-suite,test-knobs --target-dir ../target/os-krc)
 	OS_RELEASE_SUITE=1 OS_KSLICE=3/4 OS_SHARD=k OS_SMP=4 python3 scripts/os_boot_test.py $(OS_KRC_ELF)
 
 # AB8: the kernel-only suite on a build whose syscall numbers are shuffled (`ABI_SHUFFLE_SEED`, `abi::syscall::number`): code that writes a number of its own
@@ -1085,20 +1103,20 @@ OS_SHUF_ELF := target/os-shuffle/$(KERNEL_TARGET)/release/kernel
 OS_NOENTRY_ELF := target/os-fault-entry/$(KERNEL_TARGET)/debug/kernel
 # (in four slices, `OS_KSLICE=0/4` here to `3/4` in `os-ktest-shuffle-4`: two slices took up to 584 s of the jobs' 600 on the sockets epic's gate, 2026-12-28; TESTING.md, Budgets)
 os-ktest-shuffle: suite-sources
-	ABI_SHUFFLE_SEED=ab8-seed scripts/user_cargo.sh build --release
-	cd kernel && ABI_SHUFFLE_SEED=ab8-seed OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-shuffle
+	$(UNLESS_PREBUILT) ABI_SHUFFLE_SEED=ab8-seed scripts/user_cargo.sh build --release
+	$(UNLESS_PREBUILT) (cd kernel && ABI_SHUFFLE_SEED=ab8-seed OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-shuffle)
 	OS_KSLICE=0/4 OS_SHARD=k OS_SMP=2 python3 scripts/os_boot_test.py $(OS_SHUF_ELF)
 os-ktest-shuffle-2: suite-sources
-	ABI_SHUFFLE_SEED=ab8-seed scripts/user_cargo.sh build --release
-	cd kernel && ABI_SHUFFLE_SEED=ab8-seed OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-shuffle
+	$(UNLESS_PREBUILT) ABI_SHUFFLE_SEED=ab8-seed scripts/user_cargo.sh build --release
+	$(UNLESS_PREBUILT) (cd kernel && ABI_SHUFFLE_SEED=ab8-seed OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-shuffle)
 	OS_KSLICE=1/4 OS_SHARD=k OS_SMP=2 python3 scripts/os_boot_test.py $(OS_SHUF_ELF)
 os-ktest-shuffle-3: suite-sources
-	ABI_SHUFFLE_SEED=ab8-seed scripts/user_cargo.sh build --release
-	cd kernel && ABI_SHUFFLE_SEED=ab8-seed OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-shuffle
+	$(UNLESS_PREBUILT) ABI_SHUFFLE_SEED=ab8-seed scripts/user_cargo.sh build --release
+	$(UNLESS_PREBUILT) (cd kernel && ABI_SHUFFLE_SEED=ab8-seed OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-shuffle)
 	OS_KSLICE=2/4 OS_SHARD=k OS_SMP=2 python3 scripts/os_boot_test.py $(OS_SHUF_ELF)
 os-ktest-shuffle-4: suite-sources
-	ABI_SHUFFLE_SEED=ab8-seed scripts/user_cargo.sh build --release
-	cd kernel && ABI_SHUFFLE_SEED=ab8-seed OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-shuffle
+	$(UNLESS_PREBUILT) ABI_SHUFFLE_SEED=ab8-seed scripts/user_cargo.sh build --release
+	$(UNLESS_PREBUILT) (cd kernel && ABI_SHUFFLE_SEED=ab8-seed OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-shuffle)
 	OS_KSLICE=3/4 OS_SHARD=k OS_SMP=2 python3 scripts/os_boot_test.py $(OS_SHUF_ELF)
 os-ktest-entry-neg:
 	scripts/user_cargo.sh build
