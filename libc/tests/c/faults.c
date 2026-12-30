@@ -590,6 +590,18 @@ static void *spin_until_told(void *arg) {
     return arg;
 }
 
+static atomic_int in_handler_failed, in_handler_errno, in_handler_done;
+static void fork_from_alarm(int sig) {
+    (void)sig;
+    int was = errno;
+    pid_t q = fork();
+    if (q == 0) _exit(0);
+    atomic_store(&in_handler_failed, q < 0);
+    atomic_store(&in_handler_errno, q < 0 ? errno : 0);
+    atomic_store(&in_handler_done, 1);
+    errno = was;
+}
+
 // A `fault-alloc` kernel only. An ordinary delivery with the signal thread refused leaves fault handling in place (no message waits, so
 // nothing is lost). A fault whose message it cannot read (its handles need memory) reaches no handler and ends the process by its signal, as
 // Linux does when it cannot set up a handler's frame: an illegal instruction here, so that the signal thread's own death would not pass.
@@ -609,6 +621,20 @@ static int refused_fault(void) {
     int left = !(waitpid(-1, 0, WNOHANG) == -1 && errno == ECHILD);
     usleep(50000);
     printf("refused fork: failed %d, ENOMEM %d, children left %d, SIGCHLD %d\n", q < 0, e == ENOMEM, left, atomic_load(&chld_ran));
+    // the same from inside a handler, whose child must have its first thread's handle before it can return from it
+    // (delivered to a thread that only computes, so that there is a signal frame to return from)
+    CHECK(signal(SIGALRM, fork_from_alarm) != SIG_ERR);
+    __os_test_refuse_fork_child(2);
+    alarm(1);
+    for (long i = 0; i < 4000000000L && !atomic_load(&in_handler_done); i++) {
+    }
+    CHECK(atomic_load(&in_handler_done) == 1);
+    __os_test_refuse_fork_child(0);
+    __os_test_debug_stat(201, 0);
+    left = !(waitpid(-1, 0, WNOHANG) == -1 && errno == ECHILD);
+    usleep(50000);
+    printf("refused fork in a handler: failed %d, ENOMEM %d, children left %d, SIGCHLD %d\n", atomic_load(&in_handler_failed),
+           atomic_load(&in_handler_errno) == ENOMEM, left, atomic_load(&chld_ran));
     CHECK(signal(SIGCHLD, SIG_DFL) != SIG_ERR);
     fflush(stdout);
     pid_t p = fork();

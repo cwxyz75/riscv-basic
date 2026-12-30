@@ -335,14 +335,18 @@ unsafe fn fork_inner(
         None => Ok(()),
     };
     CHILD_CONN.store(reserved.as_ref().map_or(0, |r| r.conn), Ordering::SeqCst);
+    // (this call's, not `build`'s: closing it lets a child that has no signal thread end by itself, so it is closed only once nothing of
+    // such a child is left to be told of)
+    let mut report = None;
     let built = match watched.and_then(|w| bound.map(|()| w)) {
-        Ok((pid, _)) => build(me, child, pid as u32, ctx, &mut made, notifier),
+        Ok((pid, _)) => build(me, child, pid as u32, ctx, &mut made, notifier, &mut report),
         Err(e) => Err(e),
     };
     // (the child's connection is the child's: ours is closed when the reservation is dropped, below)
     CHILD_CONN.store(0, Ordering::SeqCst);
     match built {
         Ok(pid) => {
+            drop(report);
             // (the child holds its own handles to what it was given; ours are closed)
             for &(_, new) in &made {
                 sys::handle_close(new);
@@ -358,6 +362,7 @@ unsafe fn fork_inner(
             pid as c_int
         }
         Err(e) => {
+            crate::sigthread::hold_for_a_refused_child(child);
             // Nothing of the child is left (SV2): a bound one is held by the process server, so closing our handle would not end it,
             // and it holds every handle of ours. It is killed while the handle is still ours.
             let h = watched.map_or(child, |(_, serial)| crate::spawn::take_back_child(serial));
@@ -370,6 +375,7 @@ unsafe fn fork_inner(
                 sys::process_kill(h, -1);
                 sys::handle_close(h);
             }
+            drop(report);
             for &(_, new) in &made {
                 sys::handle_close(new);
             }
@@ -503,6 +509,7 @@ unsafe fn build(
     ctx: *mut Ctx,
     made: &mut Vec<(u64, u64)>,
     notifier: &mut Option<crate::sync::MutexGuard<'static, ()>>,
+    report: &mut Option<Report>,
 ) -> Result<u32, c_int> {
     let ppid = crate::sig::getpid() as u32;
 
@@ -520,14 +527,12 @@ unsafe fn build(
     let children = crate::spawn::fork_lock();
     let quiet = crate::sig::table();
     // (T417: a child with a handler to run needs its signal thread; it says whether it has one, and with none there is no child)
-    let report = if crate::sig::fork_needs_thread(&quiet) {
+    if crate::sig::fork_needs_thread(&quiet) {
         match Report::new(child) {
-            Ok(r) => Some(r),
+            Ok(r) => *report = Some(r),
             Err(e) => return Err(aborted(e)),
         }
-    } else {
-        None
-    };
+    }
     let pieces = crate::compat::pieces_for_fork();
     // the anonymous private VMOs: the child's own, one for each of the parent's handles (`made`, sorted by the parent's VMO, which the lookups
     // below and the child's `fork_child_fix` search)
@@ -609,7 +614,7 @@ unsafe fn build(
     crate::fd::fork_release();
     // (no lock of the library's is held while waiting)
     notifier.take();
-    if report.is_some_and(|mut r| !r.ready()) {
+    if report.as_mut().is_some_and(|r| !r.ready()) {
         return Err(12);
     }
     Ok(pid)
