@@ -349,15 +349,83 @@ static void listens(void) {
     socklen_t n = sizeof u;
     ok = ok && getsockopt(s, SOL_SOCKET, SO_PEERCRED, &u, &n) == 0 && u.pid == c;
 #endif
-    say("listener: its peers learn the same pid after an exec", ok && code_of(c) == 0);
+    say("listener: its peers learn the same pid after two execs", ok && code_of(c) == 0);
     close(s);
     close(ready[0]);
     unlink(a.sun_path);
 }
 
 static int accepts(int argc, char **argv) {
-    if (argc < 5 || write(atoi(argv[3]), "r", 1) != 1) return 1;
+    if (argc < 5) return 1;
+    if (argc == 5) { /* (and execs once more first: two in a row) */
+        int nums[] = {atoi(argv[3]), atoi(argv[4]), 1};
+        again("accepts", 3, nums);
+        return 127;
+    }
+    if (write(atoi(argv[3]), "r", 1) != 1) return 1;
     return accept(atoi(argv[4]), NULL, NULL) >= 0 ? 0 : 1;
+}
+
+/* Every kind of child there is, over an `exec`: the new program waits for each as the old one would have. */
+static void children(void) {
+    pid_t c = fork();
+    if (c == 0) {
+        int go[2];
+        siginfo_t si;
+        if (pipe(go)) _exit(1);
+        pid_t k[5];
+        for (int i = 0; i < 4; i++) {
+            k[i] = fork();
+            if (k[i] == 0) {
+                char b;
+                close(go[1]);
+                if (i == 1) _exit(3);
+                if (i >= 2) raise(SIGSTOP);
+                _exit(read(go[0], &b, 1) == 0 ? 5 : 1);
+            }
+        }
+        k[4] = vfork();
+        if (k[4] == 0) _exit(4);
+        /* (the ended one is known to have ended and the stopped ones to have stopped; the last one's stop is taken) */
+        if (waitid(P_PID, k[1], &si, WEXITED | WNOWAIT) || waitid(P_PID, k[2], &si, WSTOPPED | WNOWAIT)) _exit(1);
+        int st = 0;
+        if (waitpid(k[3], &st, WUNTRACED) != k[3] || !WIFSTOPPED(st)) _exit(1);
+        close(go[0]);
+        /* (and four that end while the `exec` is under way, or about it) */
+        for (int i = 0; i < 4; i++) {
+            if (fork() == 0) {
+                usleep(i * 20000);
+                _exit(6);
+            }
+        }
+        int nums[] = {k[0], k[1], k[2], k[3], k[4], go[1]};
+        again("kids", 6, nums);
+        _exit(127);
+    }
+    say("children: the new program ran to its own end", code_of(c) == 0);
+}
+
+static int kids(int argc, char **argv) {
+    if (argc < 9) return 1;
+    pid_t k[5];
+    for (int i = 0; i < 5; i++) k[i] = atoi(argv[3 + i]);
+    int go = atoi(argv[8]), st = 0;
+    say("children: an ended one and a vfork one that ended are waited for", code_of(k[1]) == 3 && code_of(k[4]) == 4);
+    say("children: a stop not yet waited for is reported", waitpid(k[2], &st, WUNTRACED) == k[2] && WIFSTOPPED(st));
+    say("children: one that was waited for is not reported again", waitpid(k[3], &st, WUNTRACED | WNOHANG) == 0);
+    int ok = kill(k[2], SIGCONT) == 0 && kill(k[3], SIGCONT) == 0;
+    close(go);
+    /* (by group, which looks through all that have ended) */
+    int running = 0, late = 0;
+    for (int i = 0; i < 16; i++) {
+        pid_t p = waitpid(0, &st, 0);
+        if (p < 0) break;
+        if (WIFEXITED(st) && WEXITSTATUS(st) == 5 && (p == k[0] || p == k[2] || p == k[3])) running++;
+        if (WIFEXITED(st) && WEXITSTATUS(st) == 6) late++;
+    }
+    say("children: the running ones and those that ended meanwhile are waited for, each once", ok && running == 3 && late == 4);
+    say("children: and there are no others", waitpid(-1, &st, 0) == -1 && errno == ECHILD);
+    return 0;
 }
 
 static void reap_any(int s) {
@@ -515,6 +583,7 @@ exec_test(int argc, char **argv)
     if (!strcmp(mode, "late")) return late();
     if (!strcmp(mode, "alarmed")) return alarmed(argc, argv);
     if (!strcmp(mode, "accepts")) return accepts(argc, argv);
+    if (!strcmp(mode, "kids")) return kids(argc, argv);
     if (!strcmp(mode, "job")) {
         again("job2", 0, NULL);
         return 1;
@@ -528,7 +597,8 @@ exec_test(int argc, char **argv)
         const char *name;
         void (*run)(void);
     } cases[] = {{"keeps", keeps}, {"failed", failed}, {"vfork", vforked}, {"signal", signalled}, {"locks", locks}, {"chain", chain},
-                 {"twice", twice}, {"threads", threads}, {"alarm", alarms}, {"handlers", handlers}, {"listener", listens}};
+                 {"twice", twice}, {"threads", threads}, {"alarm", alarms}, {"handlers", handlers}, {"listener", listens},
+                 {"children", children}};
     for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++)
         if (!strcmp(mode, "all") || !strcmp(mode, cases[i].name)) cases[i].run();
     if (!strcmp(mode, "rust")) rust();
