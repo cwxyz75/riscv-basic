@@ -1599,6 +1599,8 @@ pub(super) fn call_reply(cx: &mut super::call::CallCx, call: &ksys::Call) -> Rep
         if refused_with_need(&r) {
             // (the server has replied: its lend from this call ends here, so that the wait below lends to whoever it waits for, a walker, OD284)
             thread::pi_call_end(me);
+            // (the buffer's page is a pager's to supply: the call waits on its own section, and takes the reply there as after the sleep for it)
+            let _ = cx.park();
             match need_wait_in_call() {
                 Ok(()) => continue,
                 // (the reply is staged: the call is parked for `channel_call_resume`, as for a copy that failed, so the request that was run is not lost, NR1)
@@ -1653,6 +1655,12 @@ fn call_sleep(cx: &mut super::call::CallCx, call: &ksys::Call, me: Tid) {
     let Some(reg) = super::registry() else {
         return;
     };
+    // (the reply is the server's to make: no section of the hart's is held through the sleep, or through a suspension at its head. A reply with no handle
+    // is taken on the own section; one with handles finds no room there and `call_unroomed` makes a full one, WN6. The negative control keeps the
+    // hart's, which its wait for room after the wake is about)
+    if !cfg!(feature = "fault-wake-waits-for-room") {
+        let _ = cx.park();
+    }
     let (mut objs, caller) = cx.split();
     let handles = ksys::Handles::new(caller.handles);
     let (cell, aspace) = (caller.handles, caller.aspace);

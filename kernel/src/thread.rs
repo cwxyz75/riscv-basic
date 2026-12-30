@@ -182,6 +182,10 @@ pub struct ThreadRec {
     /// The thread's own section (WN2; `Section::new_own`), for its waits: made with a user thread, `None` for a kernel thread. **Taken and put back only by the thread
     /// itself** (`own_sec_take`, `own_sec_put`, interrupts off), as `user`; dropped with the record.
     own_sec: UnsafeCell<Option<kcore::fbox::FBox<kcore::observe::Section>>>,
+    /// Debug builds: the thread's call holds a section of its hart's (`CallCx`), so it may not sleep for something a program controls. Written and read
+    /// by the thread itself.
+    #[cfg(debug_assertions)]
+    hart_section: core::sync::atomic::AtomicBool,
     /// The list of destructions the thread's call has begun and not finished (ORG1, `kcore::dying::Dying`: head, ready, mask), kept between its sections: **the thread's
     /// own**, read and written only by the thread itself (a section installs it into the registry when it opens and takes it out when it ends, `user::call::with_section`),
     /// so no hart reads another thread's list. `Relaxed`: the switch orders one hart's write before the next hart's read.
@@ -277,6 +281,8 @@ impl ThreadRec {
             user_pid: AtomicU64::new(0),
             obs_rec: AtomicU32::new(u32::MAX),
             own_sec: UnsafeCell::new(None),
+            #[cfg(debug_assertions)]
+            hart_section: core::sync::atomic::AtomicBool::new(false),
             paying: core::sync::atomic::AtomicBool::new(false),
             dying: [
                 AtomicU32::new(kcore::object::NIL),
@@ -1368,7 +1374,8 @@ fn hart_change(
             return Err(Status::TimedOut);
         }
         crate::smp::send_ipi(v, crate::percpu::IPI_RESCHED);
-        sleep_ns(100_000);
+        // (the hart leaves by the scheduler's own work)
+        bounded_sleep(|| sleep_ns(100_000));
     }
     if !online {
         // (ODV1, defensive: an offline hart stays in its idle loop and keeps arming and serving the starvation bound itself, so nothing is lost here; the other online
@@ -1459,7 +1466,7 @@ pub fn spawn_boot(
     arg: usize,
 ) -> Tid {
     let thread = new_boot_kthread(kind, name, entry, arg);
-    register_kthread(thread, prio, default_affinity(), 0, DEFAULT_SLACK)
+    register_kthread(boxed(thread), prio, default_affinity(), 0, DEFAULT_SLACK)
 }
 
 /// `spawn_boot` for a thread born with its process's CPU clock (OF2): the first thread of a program the boot loader starts, with what a user thread is
@@ -1479,7 +1486,7 @@ pub fn spawn_boot_clocked(
         USER_PARTS.fetch_add(1, Ordering::AcqRel);
     }
     thread.part = part;
-    register_kthread(thread, prio, None, clock, DEFAULT_SLACK)
+    register_kthread(boxed(thread), prio, None, clock, DEFAULT_SLACK)
 }
 
 /// (self-test; the boot's kernel threads come through `spawn_boot`) Create a thread that may run on any hart, whatever the default is.
@@ -1498,7 +1505,7 @@ pub fn spawn_free_clocked(
     clock: kcore::cpuclock::ClockTag,
 ) -> Tid {
     let thread = new_kthread(name, entry, arg, false);
-    register_kthread(thread, prio, None, clock, DEFAULT_SLACK)
+    register_kthread(boxed(thread), prio, None, clock, DEFAULT_SLACK)
 }
 
 /// (self-test) Create a thread that runs only on hart `hart`.
@@ -1532,12 +1539,19 @@ fn spawn_with_affinity(
     affinity: Option<usize>,
 ) -> Tid {
     let thread = new_kthread(name, entry, arg, detached);
-    register_kthread(thread, prio, affinity, 0, DEFAULT_SLACK)
+    register_kthread(boxed(thread), prio, affinity, 0, DEFAULT_SLACK)
+}
+
+/// A thread's record in its table node. **A record goes down the spawn path as this, never by value:** the path is the deepest the
+/// kernel has (the scheduler's maps grow and split under it, KT13), and each frame a record passed through by value held a copy of it.
+#[inline(never)]
+fn boxed(thread: ThreadRec) -> NodeBox<ThreadRec> {
+    heap::nofail(|| NodeBox::new(thread))
 }
 
 #[allow(clippy::expect_used)] // INVARIANT: the priority passed by kernel code is valid (it was chosen in this crate)
 fn register_kthread(
-    thread: ThreadRec,
+    thread: NodeBox<ThreadRec>,
     prio: Prio,
     affinity: Option<usize>,
     clock: kcore::cpuclock::ClockTag,
@@ -1551,7 +1565,7 @@ fn register_kthread(
 }
 
 fn register_kthread_inner(
-    thread: ThreadRec,
+    thread: NodeBox<ThreadRec>,
     prio: Prio,
     affinity: Option<usize>,
     clock: kcore::cpuclock::ClockTag,
@@ -1561,8 +1575,9 @@ fn register_kthread_inner(
         heap::nofail(|| {
             // (the record's room is made here, before any lock: nothing is allocated under the shard's lock, KT9; the thread's own cell is the one its record
             // holds, which the scheduler's record shares)
-            let home = thread.home.clone();
-            let mut node = Some(NodeBox::new(thread));
+            let mut thread = thread;
+            let home = thread.value_mut().home.clone();
+            let mut node = Some(thread);
             let table = tab();
             // (P6 of LA6, TTB1: the record goes into the table **before the thread can run**: `spawn_published` calls the first closure after it chose the id and
             // before it made the scheduler's record and queued it, so a hart that pulls or wakes the new thread finds its record, and the insert moved from the
@@ -1644,7 +1659,7 @@ pub fn start_pin_probe(h: usize) -> bool {
     }
     PIN_PROBE_END.store(false, Ordering::SeqCst);
     let thread = new_kthread("pin_probe", pin_probe, 0, false);
-    match register_kthread_inner(thread, 20, Some(h), 0, DEFAULT_SLACK) {
+    match register_kthread_inner(boxed(thread), 20, Some(h), 0, DEFAULT_SLACK) {
         Some(tid) => {
             PIN_PROBE.store(tid, Ordering::SeqCst);
             true
@@ -1704,6 +1719,58 @@ pub fn own_sec_take() -> Option<kcore::fbox::FBox<kcore::observe::Section>> {
     })
 }
 
+/// Note that the calling thread's call holds (`true`) or no longer holds a section of its hart's (`call::CallCx`). Debug builds only.
+pub fn hold_hart_section(held: bool) {
+    #[cfg(debug_assertions)]
+    crate::irq::off(|| {
+        running_rec()
+            .hart_section
+            .store(held, core::sync::atomic::Ordering::Relaxed)
+    });
+    #[cfg(not(debug_assertions))]
+    let _ = held;
+}
+
+/// **No call sleeps holding a section of its hart's** (`CallCx::park`): such a section has room for a wake of every thread there is, and a program decides
+/// how long the sleep is and how many threads are in it. Asked at every point a thread blocks.
+#[track_caller]
+fn assert_no_hart_section() {
+    // (two negative controls keep the hart's section through a sleep on purpose, for their own test to catch)
+    #[cfg(debug_assertions)]
+    if !cfg!(any(
+        feature = "fault-wait-on-hart-section",
+        feature = "fault-wake-waits-for-room"
+    )) {
+        let held = crate::irq::off(|| {
+            running_rec()
+                .hart_section
+                .load(core::sync::atomic::Ordering::Relaxed)
+        });
+        assert!(!held, "a call sleeps holding a section of its hart's");
+    }
+}
+
+/// Run `f`, whose sleeps end by the kernel's own work or the machine's (a deferred worker's completion, a device's answer) and not when a program
+/// likes: a call holding a section of its hart's may make them.
+pub fn bounded_sleep<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(debug_assertions)]
+    let held = crate::irq::off(|| {
+        running_rec()
+            .hart_section
+            .swap(false, core::sync::atomic::Ordering::Relaxed)
+    });
+    let r = f();
+    #[cfg(debug_assertions)]
+    hold_hart_section(held);
+    r
+}
+
+/// Run `f`, a sleep whose length a program controls, made by code that may hold a section of its hart's and cannot give it back: a hold that is
+/// known and not fixed (D42). [`bounded_sleep`]'s effect on the assertion, under a name that claims nothing.
+pub fn sleep_keeping_section<R>(f: impl FnOnce() -> R) -> R {
+    bounded_sleep(f)
+}
+
 /// The section [`own_sec_take`] gave goes back to the calling thread's record.
 pub fn own_sec_put(s: kcore::fbox::FBox<kcore::observe::Section>) {
     let old = irq::off(|| {
@@ -1753,26 +1820,40 @@ pub fn spawn_prepared(
 ) -> Tid {
     // (class N from here: the stack and the register-state records were the room that could be refused)
     heap::nofail(|| {
-        let Prepared {
-            stack,
-            spares,
-            wait,
-        } = p.0.into_inner();
-        // (before the record is published, nobody else can see the part: the spares go in with no lock)
-        if let Some(part) = part.as_deref_mut() {
-            part.set_spares(spares.fp, spares.vec);
-        }
-        let mut thread = kthread_on(stack, name, entry, arg, true);
-        wait.give(&mut thread, part.as_deref_mut());
-        // (TTB3, P6: the user part goes into the record **before** it is published, complete: the record is in the table with it before the thread can run)
-        if part.is_some() {
-            USER_PARTS.fetch_add(1, Ordering::AcqRel);
-        }
-        thread.part = part;
+        // (the record is built in a frame of its own, which is gone before the spawn goes down: KT13, [`boxed`])
+        let thread = user_record(p, name, entry, arg, part.take());
         // (a thread made by another has its creator's timer slack, as Linux's; the creator is the thread running here, in `thread_spawn` or `process_start`)
         let slack = irq::off(|| sched().timer_slack_of(running_here())).unwrap_or(DEFAULT_SLACK);
         register_kthread(thread, prio, pin, clock, slack)
     })
+}
+
+/// The record of the user thread [`spawn_prepared`] spawns, complete, in its table node.
+#[inline(never)]
+fn user_record(
+    p: PreparedThread,
+    name: &'static str,
+    entry: fn(usize),
+    arg: usize,
+    mut part: Option<kcore::fbox::FBox<ksys::UserPart>>,
+) -> NodeBox<ThreadRec> {
+    let Prepared {
+        stack,
+        spares,
+        wait,
+    } = p.0.into_inner();
+    // (before the record is published, nobody else can see the part: the spares go in with no lock)
+    if let Some(part) = part.as_deref_mut() {
+        part.set_spares(spares.fp, spares.vec);
+    }
+    let mut thread = kthread_on(stack, name, entry, arg, true);
+    wait.give(&mut thread, part.as_deref_mut());
+    // (TTB3, P6: the user part goes into the record **before** it is published, complete: the record is in the table with it before the thread can run)
+    if part.is_some() {
+        USER_PARTS.fetch_add(1, Ordering::AcqRel);
+    }
+    thread.part = part;
+    boxed(thread)
 }
 
 /// Where the timers of `tids` sit, for a failure message (T287, T49: a stopped vCPU shows every deadline on an online hart that has
@@ -2682,6 +2763,7 @@ pub fn park_state(tid: Tid) -> Option<kcore::park::ParkState> {
 /// the wake had already arrived (a test reads it, `wake_before_block_is_not_lost`: a fact about the call, not about the clock).
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn block() -> bool {
+    assert_no_hart_section();
     // (MM8) a page the call made visible or replaced may be shown stale through other mappings until the call ends; a thread that sleeps
     // inside it would leave them so for as long as it sleeps
     crate::user::cow_sync();
@@ -2717,6 +2799,7 @@ pub fn wake_counted(tid: Tid) -> bool {
 /// end before its deadline.
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 fn sleep_until(deadline: u64) {
+    assert_no_hart_section();
     loop {
         let done = irq::off(|| {
             if now_ns() >= deadline {
@@ -3291,6 +3374,7 @@ pub enum Registered {
 /// with no suspend state and no copy-on-write sync pending, and `ready` says when something else has happened: the running process's attention word moved).
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn wait_deadline_futex_quiet(mut ready: impl FnMut() -> bool, deadline: u64) -> bool {
+    assert_no_hart_section();
     let mut slept = false;
     loop {
         let _ = sched().prepare_block_on(hart());
@@ -3373,6 +3457,7 @@ fn wait_at(
     mut register: impl FnMut() -> Registered,
     deadline: u64,
 ) -> Waited {
+    assert_no_hart_section();
     let mut slept = false;
     let mut met_run = 0u32;
     loop {

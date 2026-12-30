@@ -79356,6 +79356,271 @@ extern "C" fn spawn_wait_event_forever(arg: u64, _tid: u64) -> ! {
     sys::thread_exit(0)
 }
 
+static PARKED_HANDLE: AtomicU64 = AtomicU64::new(0);
+static PARKED_FROM: AtomicU64 = AtomicU64::new(0);
+static PARKED_STATUS: AtomicU64 = AtomicU64::new(0);
+
+/// A `channel_write` from a page of its own pager, with no section for this thread's calls from the wait on (`debug_stat` 450, a `fault-alloc` kernel).
+extern "C" fn remade_writer(_arg: usize) -> ! {
+    sweep_stat(450, 0);
+    let r = sys::channel_write(
+        PARKED_HANDLE.load(Ordering::SeqCst),
+        PARKED_FROM.load(Ordering::SeqCst) as *const u8,
+        16,
+        core::ptr::null(),
+        0,
+    );
+    PARKED_STATUS.store(u64::from(r.status as u32), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The same for `socket_readv`, a call that makes nothing, its argument record in the page.
+extern "C" fn remade_reader(_arg: usize) -> ! {
+    sweep_stat(450, 0);
+    let r = sys::socket_readv(
+        PARKED_HANDLE.load(Ordering::SeqCst),
+        PARKED_FROM.load(Ordering::SeqCst) as *const u64,
+        32,
+    );
+    PARKED_STATUS.store(u64::from(r.status as u32), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The write made again and what it sent (apart from the calls that set the test up).
+fn remade_verdict(refusing: bool, wrote: u64, sent: Option<S>) -> Outcome {
+    if refusing {
+        ensure_eq!(
+            wrote,
+            u64::from(S::NoMemory as i32 as u32),
+            "the write made again"
+        );
+        ensure_eq!(sent, Some(S::ShouldWait), "nothing was sent");
+        println!("suite: a call that waited was refused its section");
+    } else {
+        ensure_eq!(wrote, 0, "the write made again");
+        ensure_eq!(sent, Some(S::Ok), "the message");
+    }
+    Ok(())
+}
+
+/// A call that waits for a page gives its hart's section back and takes one again to be made again. Refused then, it has had no effect and answers
+/// NO_MEMORY (a `fault-alloc` kernel; on any other the call just goes through), and a call that makes nothing is never refused: it stays on its thread's
+/// own section (`need_restart`, OD474).
+fn a_call_that_waited_for_a_page_is_refused_only_with_nothing_done() -> Outcome {
+    let me = me()?;
+    let refusing = sweep_stat(203, 0) != 0;
+    let p = sys::pager_create();
+    ensure_eq!(p.status, 0, "pager_create");
+    let (pager, requests) = (p.a1 as u64, p.a2 as u64);
+    let pv = sys::pager_create_vmo(pager, 78, 2 * 4096, 0);
+    ensure_eq!(pv.status, 0, "pager_create_vmo");
+    let pv = pv.a1 as u64;
+    ok(
+        sys::process_map(me, pv, PF_FAULT_MAP, 0, 2 * 4096, PF_R | PF_W | MW),
+        "map the pager's VMO",
+    )?;
+    let (a, b) = channel()?;
+    let s = sys::socket_create();
+    ensure_eq!(s.status, 0, "socket_create");
+    let (near, far) = (s.a1 as u64, s.a2 as u64);
+    ensure_eq!(
+        sys::socket_write(near, [7u8; 8].as_ptr(), 8).status,
+        0,
+        "socket_write"
+    );
+    // (what the second page holds: the read's record, over a buffer of this thread's)
+    let mut into = [0u8; 8];
+    let iov = [into.as_mut_ptr() as u64, 8u64];
+    let record = [rt::abi::socket_vec::ARGS_V1, iov.as_ptr() as u64, 1, 0];
+    let source = vmo(1)?;
+    ok(
+        sys::vmo_write(source, 0, record.as_ptr().cast(), 32),
+        "fill the source",
+    )?;
+    // (the thread starts, gives its section back and asks for the page; it is supplied then, and the thread joined)
+    let run = |f: extern "C" fn(usize) -> !, handle: u64, page: u64| -> Result<u64, Detail> {
+        PARKED_HANDLE.store(handle, Ordering::SeqCst);
+        PARKED_FROM.store(PF_FAULT_MAP + page * 4096, Ordering::SeqCst);
+        PARKED_STATUS.store(u64::MAX, Ordering::SeqCst);
+        let t = new_thread(f, 0)?;
+        ok(
+            sys::object_wait(requests, sig::READABLE, sys::clock_get() + SLOW_MS),
+            "the page's request",
+        )?;
+        let mut request = [0u8; 40];
+        ok(
+            sys::channel_read(requests, request.as_mut_ptr(), 40, core::ptr::null_mut(), 0),
+            "read the request",
+        )?;
+        let supplied = sys::pager_supply(pager, pv, page * 4096, 4096, source, 0).status;
+        let ended = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + SLOW_MS).status;
+        sys::debug_stat(201);
+        sys::handle_close(t);
+        ensure_eq!(supplied, 0, "pager_supply");
+        ensure_eq!(ended, 0, "join");
+        Ok(PARKED_STATUS.load(Ordering::SeqCst))
+    };
+    let wrote = run(remade_writer, a, 0)?;
+    let mut got = [0u8; 16];
+    let sent = st(sys::channel_read(
+        b,
+        got.as_mut_ptr(),
+        16,
+        core::ptr::null_mut(),
+        0,
+    ));
+    // (the source's page went to the first: the second wants its own)
+    ok(
+        sys::vmo_write(source, 0, record.as_ptr().cast(), 32),
+        "fill the source again",
+    )?;
+    let read = run(remade_reader, far, 1)?;
+    ok(
+        sys::process_unmap(me, PF_FAULT_MAP),
+        "unmap the pager's pages",
+    )?;
+    for h in [a, b, near, far, source, pv, requests, pager] {
+        sys::handle_close(h);
+    }
+    remade_verdict(refusing, wrote, sent)?;
+    ensure_eq!(read, 0, "a call that makes nothing is not refused");
+    ensure_eq!(into, [7u8; 8], "the bytes read");
+    Ok(())
+}
+
+static BLOCKED_PAGER_CH: AtomicU64 = AtomicU64::new(0);
+static BLOCKED_PAGER_FROM: AtomicU64 = AtomicU64::new(0);
+/// The writers whose write ended with the pager's failure: each was asleep on the page when it came.
+static BLOCKED_PAGER_FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// A `channel_write` of 16 bytes from a page its own pager never supplies: the thread waits in the call until the pager fails the page.
+extern "C" fn blocked_on_own_pager(_arg: u64, _tid: u64) -> ! {
+    let from = BLOCKED_PAGER_FROM.load(Ordering::SeqCst) as *const u8;
+    let r = sys::channel_write(
+        BLOCKED_PAGER_CH.load(Ordering::SeqCst),
+        from,
+        16,
+        core::ptr::null(),
+        0,
+    );
+    if r.status as i32 == S::PeerClosed as i32 {
+        BLOCKED_PAGER_FAILED.fetch_add(1, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+/// A thread asleep in a call on its own pager costs the kernel what a thread asleep in a wait does, however many threads there are: the call gives its
+/// hart's section back before the sleep (`CallCx::park`), and that section has room for a wake of every thread of the machine. 2,000 threads asleep on an
+/// event make such a section about 26 KiB; 128 writers asleep on a page that never comes may hold no more heap than 128 more sleepers do, but for two frames
+/// each.
+fn a_call_asleep_on_its_pager_holds_nothing_that_grows_with_the_threads() -> Outcome {
+    const SLEEPERS: u64 = 2000;
+    const BLOCKED: u64 = 128;
+    const STACK: u64 = 4 * 4096;
+    const ALL: u64 = SLEEPERS + 2 * BLOCKED;
+    let me = me()?;
+    let v = vmo(ALL * STACK / 4096)?;
+    let base = ok(
+        sys::process_map_anywhere(me, v, 0, ALL * STACK, PF_R | PF_W),
+        "map the threads' stacks",
+    )?
+    .a1 as u64;
+    let ev = event()?;
+    let p = sys::pager_create();
+    ensure_eq!(p.status, 0, "pager_create");
+    let (pager, requests) = (p.a1 as u64, p.a2 as u64);
+    let pv = sys::pager_create_vmo(pager, 77, 4096, 0);
+    ensure_eq!(pv.status, 0, "pager_create_vmo");
+    let pv = pv.a1 as u64;
+    ok(
+        sys::process_map(me, pv, PF_FAULT_MAP, 0, 4096, PF_R | PF_W | MW),
+        "map the pager's VMO",
+    )?;
+    let (a, b) = channel()?;
+    BLOCKED_PAGER_CH.store(a, Ordering::SeqCst);
+    BLOCKED_PAGER_FROM.store(PF_FAULT_MAP, Ordering::SeqCst);
+    BLOCKED_PAGER_FAILED.store(0, Ordering::SeqCst);
+    let mut ts: Vec<u64> = Vec::new();
+    ts.try_reserve(ALL as usize).map_err(|_| msg_at(line!()))?;
+    let spawn = |ts: &mut Vec<u64>, count: u64, entry: u64| {
+        for _ in 0..count {
+            let i = ts.len() as u64;
+            let rec = rt::SpawnArgs {
+                entry,
+                arg: ev,
+                flags: rt::abi::spawn::CALLER_STACK,
+                sp: base + (i + 1) * STACK,
+                ..rt::SpawnArgs::default()
+            };
+            let r = sys::thread_spawn(me, &rec);
+            if r.status != 0 {
+                return;
+            }
+            ts.push(r.a1 as u64);
+        }
+    };
+    let waiter = spawn_wait_event_forever as *const () as usize as u64;
+    let writer = blocked_on_own_pager as *const () as usize as u64;
+    // (the frames the heap holds once every thread spawned has run to its sleep)
+    let settled = || -> Result<u64, Detail> {
+        let mut last = sys::debug_stat(239);
+        for _ in 0..200 {
+            nap(20)?;
+            let now = sys::debug_stat(239);
+            if now == last {
+                break;
+            }
+            last = now;
+        }
+        Ok(last)
+    };
+    spawn(&mut ts, SLEEPERS, waiter);
+    let before = settled()?;
+    spawn(&mut ts, BLOCKED, waiter);
+    let waiting = settled()?;
+    spawn(&mut ts, BLOCKED, writer);
+    let blocked = settled()?;
+    let made = ts.len() as u64;
+    // (released whatever came out: the threads run on this process's stacks)
+    let _ = sys::object_signal(ev, 0, 1 << 24);
+    let failed = sys::pager_fail(pager, pv, 0, 4096, S::PeerClosed as i32);
+    for &t in &ts {
+        ok(
+            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + SLOW_MS),
+            "join",
+        )?;
+        sys::handle_close(t);
+    }
+    ok(
+        sys::process_unmap(me, PF_FAULT_MAP),
+        "unmap the pager's page",
+    )?;
+    ok(sys::process_unmap(me, base), "unmap the stacks")?;
+    for h in [a, b, ev, pv, requests, pager, v] {
+        sys::handle_close(h);
+    }
+    ensure_eq!(made, ALL, "threads spawned");
+    ensure_eq!(failed.status, 0, "pager_fail");
+    ensure_eq!(
+        BLOCKED_PAGER_FAILED.load(Ordering::SeqCst),
+        BLOCKED,
+        "writers that were asleep on the page"
+    );
+    let (sleeping, asleep_on_pager) = (
+        waiting.saturating_sub(before),
+        blocked.saturating_sub(waiting),
+    );
+    println!(
+        "suite: frames for {BLOCKED} more threads asleep in a wait {sleeping}, asleep on their pager {asleep_on_pager}"
+    );
+    ensure_eq!(
+        asleep_on_pager <= sleeping + 2 * BLOCKED,
+        true,
+        "a thread asleep on its pager holds more than two frames over a thread asleep in a wait"
+    );
+    Ok(())
+}
+
 /// OD289, OD293 (as-scale-2, ASF2; KERNEL-V1-SPEC 2.5 as amended on 2026-12-04): the kernel-stack window is sized at boot to hold a slot for every user
 /// thread the backstop allows (RAM / 64 KiB), so the backstop is the only limit: 65,536 threads on the 4 GiB machine, where the window was once a fixed
 /// 1 GiB of 32,768 slots. Past that old size, 33,000 threads live at once (each blocked on an event, on a stack of its own slice of one mapping, so the
@@ -85444,6 +85709,14 @@ pub fn app_main() -> i32 {
             thread_spawn_stacks_are_bounded_by_the_commit_and_reused,
         ),
         ("two_thousand_threads_live", two_thousand_threads_live),
+        (
+            "a_call_that_waited_for_a_page_is_refused_only_with_nothing_done",
+            a_call_that_waited_for_a_page_is_refused_only_with_nothing_done,
+        ),
+        (
+            "a_call_asleep_on_its_pager_holds_nothing_that_grows_with_the_threads",
+            a_call_asleep_on_its_pager_holds_nothing_that_grows_with_the_threads,
+        ),
         (
             "more_threads_than_the_old_stack_window_held",
             more_threads_than_the_old_stack_window_held,

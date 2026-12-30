@@ -1565,6 +1565,11 @@ fn fault_alloc_stat(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
             crate::thread::own_sec_put(own);
             return Some(u64::from(short));
         }
+        // 450: the calling thread's calls find no section (447) from the next wait a call gives its hart's section back for
+        450 => {
+            crate::heap::faultalloc::arm_at_parked_wait();
+            return Some(0);
+        }
         // (WN6) 449: every class-R allocation is refused from the calling thread's next `channel_call` wake on
         449 => {
             crate::heap::faultalloc::arm_at_call_wake();
@@ -2473,7 +2478,9 @@ fn dispatch_and_retry(
     // (T321, OD153: a commit the machine refused is tried once more after one reclaim pass, with nothing held; T324: with swap attached, and the commit
     // refused for want of frames, again for each write that completes, until the commit is made or nothing more can be written out)
     let mut tries = 0u32;
-    while tries < super::calls::SWAP_RETRIES && retry_after_reclaim(frame, n, a, tries) {
+    while tries < super::calls::SWAP_RETRIES
+        && retry_after_reclaim(frame, n, &a, tries, cx.as_deref_mut())
+    {
         tries = tries.saturating_add(1);
         // (KW1: a preemption point between two tries, whatever the room-making in between waited for)
         crate::irq::window();
@@ -2488,13 +2495,17 @@ fn dispatch_and_retry(
     // (KSC6: a creating call refused for want of room that garbage may hold waits for a pass that began after the refusal, a bounded slice a round, and is made
     // again, so the caller sees QUOTA or NO_MEMORY only when such a pass freed nothing. It is in this loop, so that a call made again for room that then meets a need
     // is made again for that too)
+    // (by the number alone, with a zero array: the arguments' own address taken costs the trap handler's frame 48 bytes, KT13)
+    let makes_nothing = ksys::entry(n, &[0; 6]) == ksys::Entry::Nothing;
     loop {
-        if need_restart(frame) {
+        if need_restart(frame, makes_nothing, cx.as_deref_mut()) {
             dispatch_call(frame, n, a, cx.as_deref_mut());
             wake_own(cx.as_deref_mut());
             // (a call made again goes through the reclaim retries again too)
             let mut tries = 0u32;
-            while tries < super::calls::SWAP_RETRIES && retry_after_reclaim(frame, n, a, tries) {
+            while tries < super::calls::SWAP_RETRIES
+                && retry_after_reclaim(frame, n, &a, tries, cx.as_deref_mut())
+            {
                 tries = tries.saturating_add(1);
                 crate::irq::window();
                 dispatch_call(frame, n, a, cx.as_deref_mut());
@@ -2665,8 +2676,16 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame, after_quiet_sleep: boo
 /// the need names (a walk's end, the pager's supply or failure, a preemption point, the call's end) and say whether to make the call again. The pager's failure
 /// (PEER_CLOSED for a dead pager, the status the pager failed the page with) and an interrupt (INTERRUPTED, the flag taken) are the call's answer, with nothing of
 /// it done; a kill ends the thread. A frame of its own (KT13).
+///
+/// A wait for a page, a walk or a REPLACE is as long as a program makes it, so the call gives its hart's section back first (`CallCx::park`: what it
+/// collected is settled) and takes one again to be made again; refused it, the call, which has had no effect (NR1), answers NO_MEMORY. A call that
+/// makes nothing stays on its thread's own section and is never refused (WN5).
 #[inline(never)]
-fn need_restart(frame: &mut crate::trap::TrapFrame) -> bool {
+fn need_restart(
+    frame: &mut crate::trap::TrapFrame,
+    makes_nothing: bool,
+    cx: Option<&mut super::call::CallCx>,
+) -> bool {
     if !crate::vmofam::need_pending() {
         return false;
     }
@@ -2682,6 +2701,33 @@ fn need_restart(frame: &mut crate::trap::TrapFrame) -> bool {
         );
         return false;
     }
+    let sleeps = matches!(
+        need.kind(),
+        kcore::aspace::NeedKind::Page
+            | kcore::aspace::NeedKind::Fence
+            | kcore::aspace::NeedKind::SpaceOp { .. }
+    );
+    match cx {
+        Some(cx) if sleeps => {
+            let parked = cx.park();
+            let again = wait_need_of_refused(frame, need);
+            if again && !makes_nothing && cx.unpark(parked).is_err() {
+                status_ret(frame, Status::NoMemory);
+                return false;
+            }
+            again
+        }
+        _ => wait_need_of_refused(frame, need),
+    }
+}
+
+/// The wait [`need_restart`] makes for `need`: whether to make the call again (else its answer is in the frame, or the thread is ending).
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn wait_need_of_refused(
+    frame: &mut crate::trap::TrapFrame,
+    need: kcore::aspace::PagerNeed,
+) -> bool {
     match need.kind() {
         // (NR7, NR9: a PI call's step found the word changing under every try: a preemption point, then the call again, until it settles; a kill ends the thread, an
         // interrupt answers INTERRUPTED and the deadline TIMED_OUT, each checked before the call is made again)
@@ -2901,11 +2947,17 @@ fn help_after_refusal(frame: &crate::trap::TrapFrame, n: usize, a: [u64; 6]) -> 
 /// caller tries the call once more (`tries`: the retries so far; with swap attached and the refusal for want of frames, later ones wait for a write each).
 /// Nothing is held here. A frame of its own (KT13).
 #[inline(never)]
-fn retry_after_reclaim(frame: &crate::trap::TrapFrame, n: usize, a: [u64; 6], tries: u32) -> bool {
+fn retry_after_reclaim(
+    frame: &crate::trap::TrapFrame,
+    n: usize,
+    a: &[u64; 6],
+    tries: u32,
+    cx: Option<&mut super::call::CallCx>,
+) -> bool {
     if frame.arg(10) as i64 != i64::from(Status::NoMemory.code()) {
         return false;
     }
-    let Some(pages) = commit_pages(n, a) else {
+    let Some(pages) = commit_pages(n, *a) else {
         return false;
     };
     // (what the machine lacks, as the pressure cell last saw it: the request less the memory available, and a little over it for the leaves of the page
@@ -2931,7 +2983,14 @@ fn retry_after_reclaim(frame: &crate::trap::TrapFrame, n: usize, a: [u64; 6], tr
     if !kcore::swap::on() || crate::ledger::PRESSURE.room() < pages {
         return false;
     }
-    super::calls::swap_make_room(want, true)
+    // (the write is the swap pager's to complete: as long as it likes, so the call holds no section of its hart's through it. Refused one after, the
+    // call's own refusal for memory stands)
+    let Some(cx) = cx else {
+        return super::calls::swap_make_room(want, true);
+    };
+    let parked = cx.park();
+    let again = super::calls::swap_make_room(want, true);
+    again && cx.unpark(parked).is_ok()
 }
 
 /// The six argument registers of a system call.

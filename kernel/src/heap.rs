@@ -1082,6 +1082,21 @@ pub mod faultalloc {
         }
     }
 
+    static AT_PARKED: AtomicU64 = AtomicU64::new(0); // the thread that finds no section after its next parked wait, plus one
+
+    /// The calling thread finds no section (`set_no_section`) from the next time one of its calls gives the hart's back to sleep (`CallCx::park`).
+    pub fn arm_at_parked_wait() {
+        AT_PARKED.store(crate::thread::current().saturating_add(1), Relaxed);
+    }
+
+    /// The calling thread's call has given its section back and is about to wait.
+    pub fn at_parked_wait() {
+        let me = crate::thread::current().saturating_add(1);
+        if AT_PARKED.compare_exchange(me, 0, Relaxed, Relaxed).is_ok() {
+            set_no_section(true);
+        }
+    }
+
     /// `arm`, persistent.
     pub fn arm_persist(n: u64) {
         arm(n);
@@ -1107,6 +1122,7 @@ pub mod faultalloc {
         AT_PARK.store(0, Relaxed);
         AT_WAIT_HALF.store(0, Relaxed);
         AT_CALL_WAKE.store(0, Relaxed);
+        AT_PARKED.store(0, Relaxed);
         PAUSED.store(false, Relaxed);
         PERSIST.store(false, Relaxed);
         FULL_PATH.store(false, Relaxed);

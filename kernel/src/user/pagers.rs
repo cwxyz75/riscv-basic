@@ -131,7 +131,9 @@ impl ksys::pager::Env for KernelEnv {
     }
 
     fn fence_wait(&mut self, need: kcore::aspace::PagerNeed) {
-        super::fence::wait_for_the_walk(need)
+        // (a request's read meets a fence only for a page staged by a shallow SNAPSHOT, so this is the end of a kernel walk, bounded (KW1). The calls that
+        // step a request give their section back first; a section's own end, which may end a wait too, cannot, and keeps what it holds)
+        crate::thread::bounded_sleep(|| super::fence::wait_for_the_walk(need))
     }
 
     // (X7: a preemption point, but a switch point on a page fault's path: a fault's own flush may meet a closed peer and end a batch of waiters)
@@ -300,7 +302,8 @@ fn close_kernel_end(h: Handle) {
                 // (a close on a page fault's path (a pager's death found there): a switch point, X7)
                 super::calls::slice_point();
             }
-            Err(_) => thread::sleep_ns(1_000_000),
+            // (until memory comes back, which programs decide; the call that destroyed the pager may still hold its section: D42)
+            Err(_) => thread::sleep_keeping_section(|| thread::sleep_ns(1_000_000)),
         }
     };
     // (no preemption point between the close and the delivery of its wakes, on a kernel thread either: `Answer::drain_wakes`)
@@ -716,8 +719,9 @@ pub(super) fn swap_answer(
 /// The last handle to a pager went (`wake::destroyed`'s arm, M45): `ksys::pager::pager_destroyed` with no `OBJ0`. A frame of its own (KT13: the body is
 /// large).
 #[inline(never)]
-pub(super) fn pager_destroyed(o: ipc::KObj) {
-    let ipc::KObj::Pager(p) = o else { return };
+pub(super) fn pager_destroyed(mut o: ipc::KObj) {
+    // (by reference from here: a copy of the pager's body is one more in this frame, which the deepest destructions are under, KT13)
+    let ipc::KObj::Pager(p) = &mut o else { return };
     if let Some(mut env) = KernelEnv::new() {
         let mut mem = crate::vmofam::Session::local();
         ksys::pager::pager_destroyed(&mut env, &mut mem, p);
