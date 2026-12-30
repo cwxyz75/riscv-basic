@@ -154,7 +154,7 @@ struct Os {
     consuming: u32,
     /// The terminal hung up: no more is read from it, and the shell ends when its foreground job has.
     hung: bool,
-    /// [`Host::interrupted`] has said the hang-up.
+    /// [`Os::take_interrupt`] has said the hang-up.
     hung_said: bool,
     /// Programs may start programs (OD118): the default; each program's channel is below.
     spawn_grant: bool,
@@ -789,7 +789,6 @@ impl Os {
         }
     }
 
-    /// Whether the terminal has stopped the foreground job (SIG2): none of it runs and some of it is stopped.
     /// Take the pending interrupt. A hang-up is one, said here once, so that a second look while cleaning up does not take it for a
     /// second one (J9); the waits and reads look at `hung` themselves.
     fn take_interrupt(&mut self) -> bool {
@@ -797,6 +796,7 @@ impl Os {
         core::mem::take(&mut self.interrupt) || hang_up
     }
 
+    /// Whether the terminal has stopped the foreground job (SIG2): none of it runs and some of it is stopped.
     fn job_stopped(&mut self) -> bool {
         let mut any = false;
         for p in self.fg_members.clone() {
