@@ -357,7 +357,8 @@ pub enum LateKind {
     Running,
     /// It was never taken: the hart, interrupts off, programmed a new deadline over one already long past.
     Rearmed,
-    /// It was already due when the last trap began, and was taken where that trap returned to: an earlier trap or section held it.
+    /// It was already due when the last trap began, and was taken where that trap returned to: that trap's handler, or an earlier
+    /// trap or section, held it.
     HeldBefore,
 }
 
@@ -371,9 +372,9 @@ pub const fn sets_sie(insn: u32) -> bool {
 
 /// The rule. A halt comes first (the interrupt that ends it is taken at the instruction that turns interrupts on, after it), but
 /// only if it was taken soon after: the idle loop's own work after the halt is the kernel's. Then an interrupt already due when the
-/// hart last returned from a trap, taken where it returned to: the trap's handler if it fell due inside it, else what came before
-/// (the section that ends there, or an earlier trap: another interrupt was taken first). Never the host's: the kernel had not
-/// let the interrupt in since it fell due.
+/// hart last returned from a trap, taken where it returned to: the trap's handler if it fell due inside it, else that handler or
+/// what came before it (the section that ends there, or an earlier trap: another interrupt was taken first). Never called the
+/// host's: nothing shows that the kernel had let the interrupt in since it fell due.
 pub fn late_kind(f: &LateFacts) -> LateKind {
     if f.due >= f.halt_in && f.due <= f.halt_out && f.taken.saturating_sub(f.halt_out) <= f.slack {
         LateKind::Halted

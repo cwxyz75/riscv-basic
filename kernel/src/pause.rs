@@ -349,9 +349,11 @@ fn verdict_said(s: &mut String, l: &Late) {
             trap_said(s, l);
             s.push_str(", taken at the first instruction after its return (or the host stopped the hart inside it)");
         }
-        LateKind::HeldBefore => s.push_str(
-            "KERNEL suspected: already due when the last trap began and taken where it returned to, so an earlier trap or section held it off (or the host stopped the hart there)",
-        ),
+        LateKind::HeldBefore => {
+            s.push_str("KERNEL suspected: already due when the last trap (");
+            trap_said(s, l);
+            s.push_str(") began and taken where it returned to, so that handler, or an earlier trap or section, held it off (or the host stopped the hart there)");
+        }
         LateKind::Rearmed => {
             s.push_str("KERNEL suspected: never taken, re-armed over with interrupts off (or the host stopped the hart there); the last return from a trap was from ");
             trap_said(s, l);
