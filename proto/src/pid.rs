@@ -12,7 +12,7 @@
 //! |---|---|---|---|---|
 //! | `RESERVE` | a process | the server's ends of the child's connection and of the bind token | `flags` | `a`: PID |
 //! | `BIND` | a process or a binder | the token, a process handle with KILL, then the strings' VMO if `x[0] > 0` | `a`: argc, `b`: envc, `x[0]`: the strings' bytes | `a`: PID |
-//! | `HELLO` | a process | | | `a`: PID, `b`: parent; `x`: group, session, depth |
+//! | `HELLO` | a process | | `flags`; with [`hello::SETS`], `x`: caught, ignored, blocked (as `SETS`, before the answer) | `a`: PID, `b`: parent; `x`: group, session, depth |
 //! | `SETS` | a process | | `x`: caught, ignored, blocked | |
 //! | `SIGNAL` | a process | | `a`: PID, `b`: signal | `a`: [`disposition`] |
 //! | `REAP` | a process | | `a`: PID | none |
@@ -54,6 +54,12 @@ pub mod op {
     pub const SUMMARY: u16 = 10;
     pub const INFO: u16 = 11;
     pub const SCOPE: u16 = 12;
+}
+
+/// The flags of `HELLO`.
+pub mod hello {
+    /// The request carries the caller's signal sets: a program's start is one call.
+    pub const SETS: u16 = 1;
 }
 
 /// The flags of `RESERVE` (those of `pidtable`).

@@ -3,13 +3,16 @@
  *
  *   ctest pids same <pid>     getpid() is the pid the starter was given, a fork child's getppid() is it, and the child's getpid() is what fork answered
  *   ctest pids proc <pid>     a forked child's child is listed in /proc with the right parent, and /proc/self is each process's own
- *   ctest pids sigterm <pid>  a forked child with its parent's SIGTERM handler survives kill(child, SIGTERM); one that set the default does not */
+ *   ctest pids sigterm <pid>  a forked child with its parent's SIGTERM handler survives kill(child, SIGTERM); one that set the default does not. What a
+ *                             handler or a vfork child said of its own mask is not the process's afterwards */
 #include <dirent.h>
 #include <fcntl.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -121,12 +124,142 @@ static int term_child(int reset) {
     return waitpid(c, &status, 0) == c ? status : -1;
 }
 
+/* A handler that runs with everything blocked, and sets its mask to what it was. */
+static void masking(int sig) {
+    sigset_t all, old;
+    (void)sig;
+    sigfillset(&all);
+    sigprocmask(SIG_BLOCK, &all, &old);
+    sigprocmask(SIG_SETMASK, &old, 0);
+}
+
+static void after_a_handler(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = masking;
+    sigfillset(&sa.sa_mask);
+    sigaction(SIGUSR1, &sa, 0);
+    raise(SIGUSR1);
+}
+
+static void *volatile page;
+
+/* As `masking`, for a fault: it gives the page its access back, so the load runs again. */
+static void masking_fault(int sig, siginfo_t *info, void *uc) {
+    (void)info;
+    (void)uc;
+    masking(sig);
+    mprotect(page, 4096, PROT_READ | PROT_WRITE);
+}
+
+static void after_a_fault_handler(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = masking_fault;
+    sa.sa_flags = SA_SIGINFO;
+    sigfillset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, 0);
+    page = mmap(0, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED || *(volatile char *)page != 0)
+        _exit(6);
+}
+
+static jmp_buf out;
+
+static void leaving(int sig) {
+    (void)sig;
+    longjmp(out, 1);
+}
+
+/* A plain longjmp out of a handler leaves the handler's mask, SIGTERM with it, in force. */
+static void after_a_longjmp(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = leaving;
+    sigfillset(&sa.sa_mask);
+    sigaction(SIGUSR1, &sa, 0);
+    if (!setjmp(out))
+        raise(SIGUSR1);
+}
+
+static void ending(int sig) {
+    (void)sig;
+    _exit(0);
+}
+
+/* A vfork child that faults and ends in its handler leaves neither the handler's mask nor its reset behind. */
+static void after_a_fault_in_a_vfork(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = ending;
+    sa.sa_flags = SA_RESETHAND;
+    sigfillset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, 0);
+    pid_t v = vfork();
+    if (v == 0) {
+        *(volatile int *)0 = 1;
+        _exit(1);
+    }
+    waitpid(v, 0, 0);
+    struct sigaction now;
+    sigset_t mask;
+    sigaction(SIGSEGV, 0, &now);
+    sigprocmask(SIG_BLOCK, 0, &mask);
+    if (now.sa_handler != ending || sigismember(&mask, SIGTERM))
+        _exit(7);
+    signal(SIGUSR2, on_term);
+}
+
+/* SIGTERM blocked, then a vfork child that unblocks everything and ends; a disposition set afterwards makes the server be told again. */
+static void after_a_vfork(void) {
+    sigset_t term, none;
+    sigemptyset(&term);
+    sigaddset(&term, SIGTERM);
+    sigemptyset(&none);
+    sigprocmask(SIG_BLOCK, &term, 0);
+    pid_t v = vfork();
+    if (v == 0) {
+        sigprocmask(SIG_SETMASK, &none, 0);
+        _exit(0);
+    }
+    waitpid(v, 0, 0);
+    signal(SIGUSR2, on_term);
+}
+
+/* Fork a child with SIGTERM at its default that does `setup`, send it SIGTERM and let it go on to exit 5. Its wait status, or -1. */
+static int term_after(void (*setup)(void)) {
+    int up[2], go[2], status = 0;
+    if (pipe(up) || pipe(go))
+        return -1;
+    pid_t c = fork();
+    if (c == 0) {
+        signal(SIGTERM, SIG_DFL);
+        setup();
+        put(up[1], 1);
+        get(go[0]);
+        _exit(5);
+    }
+    if (c < 0 || get(up[0]) != 1 || kill(c, SIGTERM) != 0 || !put(go[1], 1))
+        return -1;
+    return waitpid(c, &status, 0) == c ? status : -1;
+}
+
 static int sigterm(void) {
     CHECK(1, signal(SIGTERM, on_term) != SIG_ERR);
     int s = term_child(0);
     CHECK(2, s >= 0 && WIFEXITED(s) && WEXITSTATUS(s) == 5);
     s = term_child(1);
     CHECK(3, s >= 0 && WIFSIGNALED(s));
+    s = term_after(after_a_handler);
+    CHECK(4, s >= 0 && WIFSIGNALED(s));
+    s = term_after(after_a_vfork);
+    CHECK(5, s >= 0 && WIFEXITED(s) && WEXITSTATUS(s) == 5);
+    s = term_after(after_a_fault_handler);
+    CHECK(6, s >= 0 && WIFSIGNALED(s));
+    s = term_after(after_a_longjmp);
+    CHECK(7, s >= 0 && WIFEXITED(s) && WEXITSTATUS(s) == 5);
+    s = term_after(after_a_fault_in_a_vfork);
+    CHECK(8, s >= 0 && WIFSIGNALED(s));
     return 0;
 }
 

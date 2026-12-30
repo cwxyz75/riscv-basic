@@ -1684,6 +1684,6 @@ pub unsafe extern "C" fn epoll_pwait(
     }
     let old = crate::sig::swap_blocked(*sigmask);
     let r = epoll_wait(epfd, events, maxevents, timeout_ms);
-    crate::sig::swap_blocked(old);
+    crate::sig::restore_blocked(old);
     r
 }

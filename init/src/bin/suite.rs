@@ -22487,6 +22487,13 @@ fn a_program_can_signal_what_it_started() -> Outcome {
     );
     let hello = rt::pid::hello(c.conn).map_err(|e| pid_err(e, line!()))?;
     ensure_eq!((hello.pid, hello.ppid), (c.pid, a.pid), "who c is");
+    // (a program's start tells its sets in the one call, in place of what the server had: the library's start)
+    rt::pid::hello_with_sets(c.conn, 0, 0, 0).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(
+        pid_signal(shell.conn, c.pid, 15),
+        Ok(d::DEFAULT),
+        "not ignored"
+    );
     Ok(())
 }
 
