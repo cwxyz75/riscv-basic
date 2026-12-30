@@ -287,8 +287,9 @@ unsafe extern "C" fn os_fork_parent(ctx: *mut Ctx) -> c_int {
         -1
     };
     drop(quiet);
-    run(hs.iter().map(|h| h.1));
+    // (the plan is done with: a signal delivered in a handler below may fork, or jump out of this `fork` for good)
     IN_FORK.store(false, Ordering::SeqCst);
+    run(hs.iter().map(|h| h.1));
     r
 }
 

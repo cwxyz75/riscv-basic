@@ -325,7 +325,8 @@ pub(crate) fn callback<R>(f: impl FnOnce() -> R) -> R {
     callback_after(0, f)
 }
 
-/// [`callback`], where a delivery has seen the signals of `seen` pending and leaves them for later.
+/// [`callback`], where a delivery has seen the signals of `seen` pending and leaves them for later, to keep their order: they run after the handler,
+/// also when it waits for one of them. Only what was sent since brings a delivery here, which then takes all that is open, those too.
 fn callback_after<R>(seen: u64, f: impl FnOnce() -> R) -> R {
     let me = me();
     let depth = me.depth.swap(0, Ordering::SeqCst);
