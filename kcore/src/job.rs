@@ -128,7 +128,7 @@ pub enum Resource {
     /// Kernel objects (channels, events, sockets, ports, VMOs, processes, threads, jobs) alive that
     /// were created by processes of this job.
     Objects,
-    /// Bytes of the messages and packets queued in this job's channel ends and ports. A socket's data is not here: its pages are its maker's
+    /// Bytes of the messages and packets queued in this job's channel ends and ports, and the buffers of its asynchronous read requests. A socket's data is not here: its pages are its maker's
     /// `KernelBytes` (OD429).
     IpcBytes,
     /// Kernel memory the job causes beyond pages it maps (MM5, KERNEL-V1-SPEC 4.7): kernel stacks and page tables (OD152, charged with

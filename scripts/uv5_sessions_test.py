@@ -57,9 +57,10 @@ def check_quota_session(s):
         fail(s, "the shell did not survive the hog")
     ipc = re.findall(rb'"ipchog: queued (\d+) KiB in messages","ipchog: queued (\d+) KiB in sockets","ipchog: made (\d+) events"', text)
     # The message figure is exact. The socket and event figures share what was left of the session's kernel bytes. That moves by 4096-byte steps from run to run
-    # (cause not known), and near the point where one more socket pair (about 20 KiB before its data) is just afforded or not, what the pair would have held
-    # goes to events (two a KiB) instead: so the two are compared together, and a leak between the runs of more than 32 KiB fails. The socket bounds are what
-    # alice's 16 MiB can hold: about 10 MiB of data, its pages at 4364 bytes each and each pair's two ends and objects.
+    # (cause not known), and near the point where one more socket pair (about 28 KiB before its data) is just afforded or not, what the pair would have held
+    # goes to events (two a KiB) instead: so the two are compared together. A KiB of queued data costs about two of kernel bytes, so what this is sure to
+    # catch is a leak between the runs of more than about 62 KiB. The socket bounds are about what alice's 16 MiB holds (some 8 MiB of data, its pages at
+    # 4364 bytes each and each pair's two ends and objects).
     ok = len(ipc) == 2
     if ok:
         (m1, s1, e1), (m2, s2, e2) = [tuple(map(int, r)) for r in ipc]
