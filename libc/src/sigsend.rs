@@ -141,8 +141,13 @@ pub(crate) fn unregister(t: &SignalState, tid: u64) {
     let listed = t.listed.swap(0, Ordering::SeqCst);
     let at = name(t);
     let threads = h.threads();
-    threads.choose.unregister(at, listed);
-    threads.tids.remove(&tid);
+    // (the first thread was never registered for the lists, nor one whose registration was refused: neither gives up room it did not take)
+    if !crate::sig::is_initial(t) && threads.tids.get(&tid) == Some(&at) {
+        threads.choose.unregister(at, listed);
+    }
+    if threads.tids.get(&tid) == Some(&at) {
+        threads.tids.remove(&tid);
+    }
     // (a `longjmp` out of a signalfd read leaves its entry: this thread's alone are looked at)
     while let Some(set) = threads
         .reading
@@ -153,11 +158,14 @@ pub(crate) fn unregister(t: &SignalState, tid: u64) {
         threads.reading.remove(&(at, set));
         threads.readers.remove(&(set, at));
     }
-    // (a stop asked for and not yet taken up is this thread's to undo: it is running)
+    // A stop asked for and not yet resolved (no other can be asked: the lock is held): taken back first, while the watchdog still
+    // resolves it, so that a thread that parks on the way here is resumed by one of the two; then the word and the binding.
     let handle = t.handle.swap(0, Ordering::SeqCst);
-    if sigpoke::release_stop(&t.stop) {
-        crate::sigthread::unbind_stop(t);
+    if t.stop.load(Ordering::SeqCst) == sigpoke::PENDING {
         sys::thread_resume_flags(handle, rt::abi::suspend_flags::AT_USER);
+        if sigpoke::release_stop(&t.stop) {
+            crate::sigthread::unbind_stop(t);
+        }
     }
     if handle != 0 {
         sys::handle_close(handle);
@@ -224,9 +232,15 @@ pub(crate) fn route(h: &mut Held<'_>, sig: c_int) {
             .pick(sig as u32, |at| {
                 // SAFETY: a thread on a list is alive under the lock.
                 let t = unsafe { state(at) };
+                if open(t) {
+                    return true;
+                }
+                // (unmarked first, the mask read again after: a thread that unblocks meanwhile finds itself unlisted and lists itself,
+                // or is seen here and kept)
+                t.listed.fetch_and(!bit(sig), Ordering::SeqCst);
                 let ok = open(t);
-                if !ok {
-                    t.listed.fetch_and(!bit(sig), Ordering::SeqCst);
+                if ok {
+                    t.listed.fetch_or(bit(sig), Ordering::SeqCst);
                 }
                 ok
             })

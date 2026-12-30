@@ -142,6 +142,18 @@ static void *asynchronous(void *arg) {
     return 0;
 }
 
+// Asynchronous while inside the library, in a `read` that never ends.
+static void *asynchronous_read(void *arg) {
+    (void)arg;
+    char c;
+    pthread_cleanup_push(note, "a");
+    CHECK(pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, 0) == 0);
+    atomic_store(&ready, 1);
+    CHECK(read(fds[0], &c, 1) == 1);
+    pthread_cleanup_pop(0);
+    return 0;
+}
+
 static void *self(void *arg) {
     (void)arg;
     atomic_store(&ready, 1);
@@ -207,6 +219,7 @@ int cancel_test(void) {
 
     atomic_store(&go, 0);
     end("asynchronous, spinning", start(asynchronous, 0));
+    end("asynchronous, in a read", start(asynchronous_read, 0));
 
     t = start(self, 0);
     CHECK(pthread_join(t, &r) == 0);

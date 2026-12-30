@@ -199,7 +199,13 @@ impl waitcore::Env for Libc {
     }
 
     fn wait_port(&self, deadline: u64) {
-        self.slept(sys::object_wait(self.port, sg::READABLE, deadline));
+        // (through the stub: a signal or a cancellation posted since the thread looked is not slept past, whatever took the interrupt)
+        self.slept(sys::object_wait_c(
+            crate::sig::poke(),
+            self.port,
+            sg::READABLE,
+            deadline,
+        ));
     }
 
     fn interrupted(&self) -> bool {
@@ -211,7 +217,14 @@ impl waitcore::Env for Libc {
     }
 
     fn park(&self, w: usize, deadline: u64) {
-        self.slept(sys::futex_wait(word(w).as_ptr(), 0, deadline));
+        self.slept(sys::futex_wait_c(
+            crate::sig::poke(),
+            word(w).as_ptr(),
+            0,
+            deadline,
+            0,
+            0,
+        ));
     }
 
     fn unpark(&self, w: usize) {

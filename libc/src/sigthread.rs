@@ -509,21 +509,22 @@ fn deliver(t: &SignalState) {
         return resume();
     }
     let mut table = crate::sig::table();
+    let area = t.save.load(Ordering::Acquire) as *mut Area;
+    // SAFETY: a thread's area is live while the thread is. (Busy: a frame is on its way, and the stub or the restorer looks again when it is
+    // done.)
+    if !area.is_null() && unsafe { (*area).busy.load(Ordering::Acquire) } != 0 {
+        drop(table);
+        return resume();
+    }
     if crate::cancel::async_due(t.cancel.load(Ordering::SeqCst))
         && t.depth.load(Ordering::SeqCst) == 0
+        && t.calling.load(Ordering::SeqCst) == 0
     {
         t.cancel.fetch_or(crate::cancel::DISABLED, Ordering::SeqCst);
         // (it never returns: what lies below its `sp` is left alone, and no more)
         g[1] = (g[1] - 1024) & !15;
         g[31] = crate::cancel::__os_cancel_now as *const () as u64;
         write_state(handle, ts::GENERAL, g.as_ptr().cast(), len);
-        drop(table);
-        return resume();
-    }
-    let area = t.save.load(Ordering::Acquire) as *mut Area;
-    // SAFETY: a thread's area is live while the thread is. (Busy: a frame is on its way, and the stub or the restorer looks again when it is
-    // done.)
-    if !area.is_null() && unsafe { (*area).busy.load(Ordering::Acquire) } != 0 {
         drop(table);
         return resume();
     }
@@ -859,7 +860,9 @@ fn push(
     if table.flags[sig as usize] & crate::sig::SA_RESETHAND != 0 {
         crate::sig::reset_by_delivery(target, sig);
     }
-    target.mask.store(blocked, Ordering::Relaxed);
+    target.mask.store(blocked, Ordering::SeqCst);
+    // (what the handler's mask newly blocks and was pending for the process goes to another thread)
+    crate::sigsend::reroute(table, blocked & !old);
     target.depth.store(0, Ordering::Relaxed);
     target.effect.store(0, Ordering::Relaxed);
     target.frames.fetch_add(1, Ordering::Relaxed);

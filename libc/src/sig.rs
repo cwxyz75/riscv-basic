@@ -359,6 +359,9 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
         me.nparked.store(parked, Ordering::Relaxed);
     }
     me.depth.store(depth, Ordering::Relaxed);
+    // (a jump out of a handler that interrupted a cancellation point or a server call has left both)
+    me.calling.store(0, Ordering::SeqCst);
+    me.cancel.fetch_and(!crate::cancel::POINT, Ordering::SeqCst);
     // (a jump out of a handler leaves its mask in force where the frame saved none, and a fault's handler that is jumped out of does not
     // return: the server is told what is so)
     let mask = me.mask.load(Ordering::Relaxed);
@@ -432,11 +435,14 @@ fn block_on(
         if reserved {
             me.nparked.store(n + 1, Ordering::SeqCst);
         }
+        let calling = me.calling.load(Ordering::Relaxed);
         if open {
+            me.calling.store(1, Ordering::SeqCst);
             me.depth.store(0, Ordering::SeqCst);
         }
         let r = attempt(kept);
         me.depth.store(depth, Ordering::SeqCst);
+        me.calling.store(calling, Ordering::SeqCst);
         if reserved {
             me.nparked.store(n, Ordering::SeqCst);
         }
@@ -768,6 +774,8 @@ fn make_pending(t: &mut Held<'_>, sig: c_int, from: Sender) {
         SENDERS[sig as usize - 1].store(packed, Ordering::Relaxed);
     }
     t.pending |= bit(sig);
+    // (published before a thread's mask is read to route it: a thread that blocks it meanwhile then sees it pending, and reroutes)
+    PENDING.store(t.pending, Ordering::SeqCst);
 }
 
 /// The process's pending set, as the last change of the table left it.
@@ -1509,7 +1517,7 @@ fn wait_from(
                 let ch = channel();
                 match items {
                     [] if ch != 0 => {
-                        sys::object_wait(ch, sg::READABLE, until);
+                        sys::object_wait_c(poke(), ch, sg::READABLE, until);
                     }
                     [] => {
                         sys::futex_wait_c(poke(), poke(), 0, until, 0, 0);

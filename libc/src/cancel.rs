@@ -81,7 +81,9 @@ pub(crate) fn settle() {
 /// Whether the calling thread is outside every library entry and lock: the only place it can end.
 fn outside() -> bool {
     let me = crate::sig::me();
-    me.depth.load(Ordering::SeqCst) == 0 && me.held.load(Ordering::SeqCst) == 0
+    me.depth.load(Ordering::SeqCst) == 0
+        && me.held.load(Ordering::SeqCst) == 0
+        && me.calling.load(Ordering::SeqCst) == 0
 }
 
 /// End the calling thread as cancelled. Only [`outside`] the library.

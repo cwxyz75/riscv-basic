@@ -124,7 +124,10 @@ static void *worker(void *arg) {
     static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
     atomic_store(&ready, 1);
     while (!atomic_load(&stop_spinning)) {
-        // (in and out of the library, and in the program's own code)
+        // (in and out of the library, and for stretches in the program's own code alone, where only a stop reaches it)
+        if (atomic_load(&seen1) % 2) {
+            continue;
+        }
         pthread_mutex_lock(&m);
         atomic_fetch_add(&work, 1);
         pthread_mutex_unlock(&m);
@@ -209,6 +212,15 @@ static void *suspender(void *arg) {
     return (void *)(long)sigismember(&now, SIGUSR1);
 }
 
+static pthread_t sleeper;
+static void *later(void *arg) {
+    (void)arg;
+    atomic_store(&ready, 1);
+    nap(30);
+    CHECK(pthread_kill(sleeper, SIGUSR1) == 0);
+    return 0;
+}
+
 static void masks(void) {
     catch(SIGUSR1, 0);
     int before = atomic_load(&usr1s);
@@ -230,6 +242,13 @@ static void masks(void) {
     before = atomic_load(&usr1s);
     r = pselect(0, 0, 0, 0, &ts, &none);
     printf("pselect: %d EINTR %d, ran %d\n", r, errno == EINTR, atomic_load(&usr1s) == before + 1);
+    // and one that is sent while the call sleeps
+    sleeper = pthread_self();
+    before = atomic_load(&usr1s);
+    t = start(later, 0);
+    r = ppoll(0, 0, &ts, &none);
+    printf("ppoll asleep: %d EINTR %d, ran %d\n", r, errno == EINTR, atomic_load(&usr1s) == before + 1);
+    CHECK(pthread_join(t, 0) == 0);
     block(SIG_UNBLOCK, SIGUSR1);
 }
 

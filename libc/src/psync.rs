@@ -451,6 +451,8 @@ unsafe fn sem_take(s: *mut Sem, wait: Wait) -> c_int {
                 .compare_exchange(w, w - 1, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
+                // (taken: a cancellation that came meanwhile waits for the next point)
+                crate::cancel::moved();
                 return 0;
             }
             continue;

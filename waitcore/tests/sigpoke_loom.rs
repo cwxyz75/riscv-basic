@@ -178,6 +178,36 @@ fn a_stop_against_the_depth_delivers_once() {
     });
 }
 
+/// Two sends to a stopped-for thread: one claims the stop and resolves it, the other finds it pending. The resolver lets go of the stop
+/// before it looks, so what the other posted is seen, or the other claims a stop of its own.
+#[test]
+fn a_send_that_finds_the_stop_pending_is_seen() {
+    model(|| {
+        let stop = Arc::new(AtomicU32::new(sigpoke::IDLE));
+        let t = Target::new();
+        // (a thread is stopped once: its resolvers follow one another)
+        let cpu = Arc::new(Mutex::new(()));
+        let senders: Vec<_> = [A, B]
+            .into_iter()
+            .map(|sig| {
+                let (t, stop, cpu) = (t.clone(), stop.clone(), cpu.clone());
+                thread::spawn(move || {
+                    sigpoke::post(&t.pending, &t.poke, sig);
+                    if sigpoke::claim_stop(&stop) {
+                        let _stopped = cpu.lock().unwrap();
+                        assert!(sigpoke::release_stop(&stop));
+                        t.deliver();
+                    }
+                })
+            })
+            .collect();
+        for s in senders {
+            s.join().unwrap();
+        }
+        assert_eq!(t.taken.load(Ordering::SeqCst), A | B);
+    });
+}
+
 /// A thread that ends while a signal for the process is on its way to it: the signal is taken by it, or stays pending for the process.
 #[test]
 fn an_exit_leaves_the_signal_pending() {

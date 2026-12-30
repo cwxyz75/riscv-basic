@@ -1416,8 +1416,36 @@ pub unsafe extern "C" fn pthread_once(once: *mut AtomicU32, f: extern "C" fn()) 
 /// The keys made, as an id allocator behind one mutex taken only by `pthread_key_create` and `_delete` (never on a per-call path of
 /// `setspecific` or `getspecific`).
 static KEY_USED: Mutex<fdtable::Ids> = Mutex::new(fdtable::Ids::new());
-/// The destructors of the keys that have one (taken after `KEY_USED` where both are).
-static KEY_DTORS: Mutex<falloc::FMap<u32, usize>> = Mutex::new(falloc::FMap::new());
+/// The destructors of the keys, by key: a tree of four levels of 256, made as keys are (under `KEY_USED`'s lock) and never freed, so that a
+/// thread that ends reads its keys' destructors with no lock (0: none).
+static KEY_DTORS: Level = [const { AtomicUsize::new(0) }; 256];
+type Level = [AtomicUsize; 256];
+
+/// The word of `key`'s destructor. With `make` the levels on the way are made; `None`: there is none, or no memory for it.
+fn dtor_slot(key: u32, make: bool) -> Option<&'static AtomicUsize> {
+    let [a, b, c, d] = key.to_be_bytes();
+    let mut at: &'static Level = &KEY_DTORS;
+    for i in [a, b, c] {
+        let slot = &at[i as usize];
+        let mut next = slot.load(Ordering::Acquire);
+        if next == 0 {
+            if !make {
+                return None;
+            }
+            let layout = core::alloc::Layout::new::<Level>();
+            // SAFETY: the layout has a size; zeroed memory is a level of empty words.
+            next = unsafe { alloc::alloc::alloc_zeroed(layout) } as usize;
+            if next == 0 {
+                return None;
+            }
+            // (one maker at a time: the caller holds `KEY_USED`)
+            slot.store(next, Ordering::Release);
+        }
+        // SAFETY: a level, made above by this call or an earlier one, and never freed.
+        at = unsafe { &*(next as *const Level) };
+    }
+    Some(&at[d as usize])
+}
 /// `PTHREAD_DESTRUCTOR_ITERATIONS`.
 const DESTRUCTOR_ROUNDS: usize = 4;
 
@@ -1439,10 +1467,9 @@ unsafe fn destroy_specifics(t: *mut Tcb) {
             };
             let value = *slot;
             if !value.is_null() {
-                let dtor = {
-                    let _entry = crate::sig::enter();
-                    KEY_DTORS.lock().get(&(key as u32)).copied()
-                };
+                let dtor = dtor_slot(key as u32, false)
+                    .map(|d| d.load(Ordering::Acquire))
+                    .filter(|&d| d != 0);
                 if let Some(d) = dtor {
                     *slot = core::ptr::null_mut();
                     // SAFETY: the function the program registered with `pthread_key_create`.
@@ -1471,7 +1498,9 @@ pub unsafe extern "C" fn pthread_key_create(key: *mut u32, destructor: *const c_
             return EAGAIN;
         };
         KEYS_MADE.store(ids.issued(), Ordering::Release);
-        if !destructor.is_null() && KEY_DTORS.lock().try_insert(i, destructor as usize).is_err() {
+        if let Some(d) = dtor_slot(i, !destructor.is_null()) {
+            d.store(destructor as usize, Ordering::Release);
+        } else if !destructor.is_null() {
             ids.give(i);
             return EAGAIN;
         }
@@ -1498,7 +1527,9 @@ pub unsafe extern "C" fn pthread_key_create(key: *mut u32, destructor: *const c_
 pub extern "C" fn pthread_key_delete(key: u32) -> c_int {
     let _entry = crate::sig::enter();
     let mut ids = KEY_USED.lock();
-    KEY_DTORS.lock().remove(&key);
+    if let Some(d) = dtor_slot(key, false) {
+        d.store(0, Ordering::Release);
+    }
     if ids.give(key) {
         0
     } else {
