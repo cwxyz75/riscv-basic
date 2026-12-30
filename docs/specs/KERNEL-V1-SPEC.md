@@ -1375,3 +1375,25 @@ It adds to sections 3.6 and 4.7.
 2. After READ, this end reads what is queued and then end of stream; the other end's writes are refused as after its own shutdown.
 3. An end whose write side is shut, by either call, shows a signal for it to every holder.
 4. The change and the pair's settle are one take of the pair's locks (K1-ORDER).
+
+## Amendment 2026-12-29: a call that makes nothing is never refused for memory; a thread is made with what it needs to wait (Q-FA9, OD474) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-29** (the text of `docs/records/spec-draft-2026-12-29-wait-guarantee.md`, approved as written; these are its items 1 to 3). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+1. **Section 3.6** gains, after the table:
+
+   "A thread is made with everything it needs to wait: its wait record, a section for the call it sleeps in, and room to keep four
+   calls. These are charged to the job that pays for the thread, and `thread_spawn` and `process_start` answer NO_MEMORY or QUOTA
+   when they cannot be had. A wait (`object_wait`, `object_wait_bytes`, `port_wait_many`, the wait of `channel_reply_wait`, the futex
+   waits) is never refused for memory, needs none to be woken, and needs none to deliver what it waited for."
+
+2. **Section 4.2, the last bullet**, "Allocation failure on a path a process can drive returns NO_MEMORY and never panics (T-SPEC
+   decision 5, kept).", becomes:
+
+   "Allocation failure on a path a process can drive returns NO_MEMORY and never panics (T-SPEC decision 5, kept). **A call that
+   makes nothing never answers NO_MEMORY.** To make is to create an object, put a handle in a table, queue a message or a packet,
+   make a binding or a mapping, or arm a timer. Closing, signalling, reading bytes, cancelling, suspending, resuming, interrupting
+   and waiting make nothing. `SYSCALLS.md` names the calls; a call not named there may be refused."
+
+3. **Section 3.1's API design principles** (the amendment of 2026-12-03) gain one line: "NO_MEMORY and QUOTA are answers to a
+   request to make something. A program that is refused can always close, signal and wait."

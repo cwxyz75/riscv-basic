@@ -1437,7 +1437,7 @@ fn channel_call_inner(
     let call = made.insert(call_send_free(cx, a, staged)?);
     // (the request is queued and this thread blocks next: the server it wakes, made now, runs on this hart, L24)
     super::wake::ask_sync_wake();
-    cx.wake_now();
+    cx.end_send();
     // Wait for the reply to this call (or the peer closing, or the deadline).
     call_reply(cx, call)
 }

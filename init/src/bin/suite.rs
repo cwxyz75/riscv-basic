@@ -6883,6 +6883,295 @@ fn a_hart_keeps_its_spare_while_a_thread_sleeps() -> Outcome {
     r
 }
 
+/// Run `call` with no section to be had at its entry and every class-R allocation of this thread refused (a `fault-alloc` kernel; without one the
+/// call runs unarmed). Its result is not NO_MEMORY, whatever else it is, and no note of a removed handle found the thread's section full.
+fn wn5_refused(what: &str, full: bool, call: impl FnOnce() -> Ret) -> Result<Ret, Detail> {
+    let refusing = sweep_stat(203, 0) != 0;
+    if refusing {
+        sweep_stat(444, u64::from(full));
+        sweep_stat(447, 1);
+        sweep_stat(208, 1);
+    }
+    let r = call();
+    if refusing {
+        sweep_stat(201, 0);
+        ensure_eq!(sweep_stat(448, 0), 0, "{}: a note found no room", what);
+    }
+    ensure!(
+        st(r) != Some(S::NoMemory),
+        "{} answered NO_MEMORY (full path: {full})",
+        what
+    );
+    Ok(r)
+}
+
+/// [`wn5_refused`] of a call that succeeds.
+fn wn5_ok(what: &str, full: bool, call: impl FnOnce() -> Ret) -> Outcome {
+    let r = wn5_refused(what, full, call)?;
+    ensure_eq!(st(r), Some(S::Ok), "{}", what);
+    Ok(())
+}
+
+/// The calls on objects of the caller's own that make nothing.
+fn wn5_object_calls(full: bool) -> Outcome {
+    let p = port()?;
+    let (e, gone) = (event()?, event()?);
+    for (key, h) in [(1, e), (2, gone)] {
+        ensure_eq!(st(sys::port_bind(p, h, WN3_BIT, key)), Some(S::Ok), "bind");
+    }
+    wn5_ok("object_signals", full, || sys::object_signals(e))?;
+    wn5_ok("object_signal", full, || sys::object_signal(e, 0, WN3_BIT))?;
+    wn5_ok("port_unbind", full, || sys::port_unbind(p, 1))?;
+    wn5_ok("handle_close", full, || sys::handle_close(gone))?;
+    let (a, b) = channel()?;
+    ensure_eq!(st(sys::port_bind(p, b, WN3_BIT, 3)), Some(S::Ok), "bind");
+    wn5_ok("object_signal_peer", full, || {
+        sys::object_signal_peer(a, 0, WN3_BIT)
+    })?;
+    wn5_ok("handle_close of a channel end", full, || {
+        sys::handle_close(b)
+    })?;
+    let t = ok(sys::timer_create(), "timer_create")?.a1 as u64;
+    let armed = [0, sys::clock_get() + 100_000, 0, u64::MAX, 0, 0];
+    ensure_eq!(st(sys::timer_set_record(t, &armed)), Some(S::Ok), "arm");
+    wn5_ok("timer_cancel", full, || sys::timer_cancel(t))?;
+    for h in [p, e, a, t] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A binding made through a handle ends with the handle (L21c): signalling the object through a second handle then queues nothing on the port.
+fn wn5_binding_gone(p: u64, other: u64, what: &str) -> Outcome {
+    ensure_eq!(
+        st(sys::object_signal(other, 0, WN3_BIT)),
+        Some(S::Ok),
+        "signal"
+    );
+    let mut packets = [rt::PortPacket::default(); 1];
+    let r = sys::port_wait_many(p, &mut packets, 0);
+    ensure_eq!(
+        st(r),
+        Some(S::TimedOut),
+        "{}: the binding outlived its handle",
+        what
+    );
+    Ok(())
+}
+
+/// A close on the thread's own section still ends what was made through the handle (the note it takes is kept until the call ends).
+fn wn5_close_ends_its_bindings(full: bool) -> Outcome {
+    let (p, e) = (port()?, event()?);
+    let other = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+    ensure_eq!(st(sys::port_bind(p, e, WN3_BIT, 7)), Some(S::Ok), "bind");
+    wn5_ok("handle_close of a bound handle", full, || {
+        sys::handle_close(e)
+    })?;
+    wn5_binding_gone(p, other, "handle_close")?;
+    for h in [p, other] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A handle that leaves the table in the send half of `channel_reply_wait` ends the bindings made through it, as one a `channel_write` sends does.
+fn a_binding_ends_with_a_handle_sent_by_reply_wait() -> Outcome {
+    let (p, idle, e) = (port()?, port()?, event()?);
+    let other = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+    ensure_eq!(st(sys::port_bind(p, e, WN3_BIT, 7)), Some(S::Ok), "bind");
+    let (a, b) = channel()?;
+    let mut packets = [rt::PortPacket::default(); 1];
+    let r = sys::channel_reply_wait(a, b"x", &[e], idle, &mut packets, 0);
+    ensure_eq!(
+        (st(r), r.a2),
+        (Some(S::TimedOut), 1),
+        "sent, nothing waited for"
+    );
+    wn5_binding_gone(p, other, "channel_reply_wait")?;
+    for h in [p, idle, other, a, b] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+static WN5_SENT: AtomicU64 = AtomicU64::new(0);
+
+/// The client of [`a_binding_ends_with_a_handle_sent_by_channel_call`]: one `channel_call` on `channel` that sends [`WN5_SENT`].
+extern "C" fn wn5_caller(channel: usize) -> ! {
+    let sent = [WN5_SENT.load(Ordering::SeqCst)];
+    let mut reply = [0u8; 8];
+    let mut got = [0u64; 1];
+    let args = CallArgs {
+        req_bytes: b"c".as_ptr() as u64,
+        req_handles: sent.as_ptr() as u64,
+        req_nbytes: 1,
+        req_nhandles: 1,
+        rep_bytes: reply.as_mut_ptr() as u64,
+        rep_handles: got.as_mut_ptr() as u64,
+        rep_max_bytes: 8,
+        rep_max_handles: 1,
+        deadline: sys::clock_get() + 3000,
+    };
+    let r = sys::channel_call(channel as u64, &args);
+    sys::thread_exit(i32::from(r.status != 0))
+}
+
+/// A handle sent by a `channel_call` on the full path ends the bindings made through it at the send, not when the reply ends the call.
+fn a_binding_ends_with_a_handle_sent_by_channel_call() -> Outcome {
+    let (p, e) = (port()?, event()?);
+    let other = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+    ensure_eq!(st(sys::port_bind(p, e, WN3_BIT, 7)), Some(S::Ok), "bind");
+    let (a, b) = channel()?;
+    WN5_SENT.store(e, Ordering::SeqCst);
+    // (a `fault-alloc` kernel: the call takes the full path; any other kernel runs whichever path it takes)
+    let selectable = sweep_stat(203, 0) != 0;
+    if selectable {
+        sweep_stat(444, 1);
+    }
+    // (selector 444 is cleared whatever fails here)
+    let served = (|| -> Result<_, Detail> {
+        let t = new_thread(wn5_caller, a as usize)?;
+        wait_signal(b, sig::READABLE, 1000, "the request arrives")?;
+        let mut request = [0u8; 8];
+        let mut got = [0u64; 1];
+        let r = ok(
+            sys::channel_read(b, request.as_mut_ptr(), 8, got.as_mut_ptr(), 1),
+            "read the request",
+        )?;
+        // (the request is read and not answered: the caller is inside its call)
+        Ok((t, got[0], r.a3, wn5_binding_gone(p, other, "channel_call")))
+    })();
+    if selectable {
+        sweep_stat(444, 0);
+    }
+    let (t, got, id, gone) = served?;
+    ok(
+        sys::channel_reply(b, id as u64, b"r".as_ptr(), 1, core::ptr::null(), 0),
+        "reply",
+    )?;
+    wait_signal(t, sig::TERMINATED, 3000, "the caller ends")?;
+    gone?;
+    for h in [p, other, got, t, a, b] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// The socket calls that make nothing: a read, a read into a vector (one that the hot path leaves to the full one for its size), and a shutdown.
+fn wn5_socket_calls(full: bool) -> Outcome {
+    let (a, b) = socket()?;
+    let data = [7u8; 3000];
+    let mut into = [0u8; 3000];
+    let sent = sys::socket_write(a, data.as_ptr(), data.len());
+    ensure_eq!((st(sent), sent.a1), (Some(S::Ok), 3000), "socket_write");
+    let r = wn5_refused("socket_read", full, || {
+        sys::socket_read(b, into.as_mut_ptr(), 100)
+    })?;
+    ensure_eq!((st(r), r.a1), (Some(S::Ok), 100), "socket_read");
+    let iov = [into.as_mut_ptr() as u64, 2000u64];
+    let record = [rt::abi::socket_vec::ARGS_V1, iov.as_ptr() as u64, 1, 0];
+    let r = wn5_refused("socket_readv", full, || {
+        sys::socket_readv(b, record.as_ptr(), core::mem::size_of_val(&record))
+    })?;
+    ensure_eq!(st(r), Some(S::Ok), "socket_readv");
+    // (the heap refusing its vector's room, the read is a short one)
+    ensure!(r.a1 > 0 && r.a1 <= 2000, "socket_readv read {}", r.a1);
+    ensure!(into[..r.a1].iter().all(|&x| x == 7), "the bytes read");
+    wn5_ok("socket_shutdown", full, || {
+        sys::socket_shutdown(a, rt::abi::socket_shutdown_how::WRITE)
+    })?;
+    sys::handle_close(a);
+    sys::handle_close(b);
+    Ok(())
+}
+
+/// The calls on threads, processes, jobs and exceptions that make nothing.
+fn wn5_task_calls(full: bool) -> Outcome {
+    let e = event()?;
+    WN3_GO.store(1, Ordering::SeqCst);
+    let t = new_thread(wn3_sleeper, e as usize)?;
+    nap(2)?;
+    wn5_ok("thread_suspend", full, || sys::thread_suspend(t))?;
+    wn5_ok("thread_resume", full, || sys::thread_resume(t))?;
+    wn5_ok("thread_interrupt", full, || sys::thread_interrupt(t))?;
+    wait_signal(t, sig::TERMINATED, 3000, "the interrupted sleeper ends")?;
+    let (p, mine) = launch(71)?;
+    ensure!(reports_arrive(mine, 500), "the child counts");
+    wn5_ok("process_suspend", full, || sys::process_suspend(p))?;
+    wn5_ok("process_resume", full, || sys::process_resume(p))?;
+    let j = ok(sys::job_create(root_job()?, &OPEN_LIMITS), "job_create")?.a1 as u64;
+    wn5_ok("job_kill", full, || sys::job_kill(j, 0))?;
+    sys::process_kill(p, 0);
+    wait_ended(p, 2000)?;
+    let ch = core::cell::Cell::new(0u64);
+    let (q, m) = launch_image_with(IMAGE.load(Ordering::Relaxed), 156, 0, &|q| {
+        ch.set(ok(sys::process_exception_channel(q), "the child's channel")?.a1 as u64);
+        Ok(())
+    })?;
+    let eh = ex2_message(ch.get())?.6;
+    // (no level is left to pass it to: the child ends)
+    wn5_ok("exception_resume", full, || {
+        sys::exception_resume(eh, rt::abi::exception::NEXT)
+    })?;
+    wait_ended(q, 2000)?;
+    for h in [e, t, p, mine, j, q, m, eh, ch.get()] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// WN5 (acceptance): a call that makes nothing is never refused for memory, on the hot path or the full one. (On a `fault-alloc` kernel; without one
+/// the same calls run unarmed.)
+fn calls_that_make_nothing_are_never_refused() -> Outcome {
+    for full in [true, false] {
+        wn5_object_calls(full)?;
+        wn5_close_ends_its_bindings(full)?;
+        wn5_socket_calls(full)?;
+        wn5_task_calls(full)?;
+        with_rtc(|res| {
+            let Some(irq) = rtc_object(res)? else {
+                return Ok(());
+            };
+            // (nothing is pending: BAD_STATE, from the call's own body)
+            let r = wn5_refused("interrupt_ack", full, || sys::interrupt_ack(irq));
+            sys::handle_close(irq);
+            r.map(|_| ())
+        })?;
+    }
+    if sweep_stat(203, 0) != 0 {
+        println!("suite: calls that make nothing ran with the heap refusing");
+    }
+    Ok(())
+}
+
+/// WN5 (acceptance): a thread stopped at its return to user code can be suspended, resumed and interrupted out of a wait with the heap refusing.
+fn a_stopped_thread_can_be_resumed_with_the_heap_refusing() -> Outcome {
+    use rt::abi::suspend_flags::AT_USER;
+    let e = event()?;
+    WN3_GO.store(1, Ordering::SeqCst);
+    let t = new_thread(wn3_sleeper, e as usize)?;
+    nap(2)?;
+    wn5_ok("thread_suspend AT_USER", true, || {
+        sys::thread_suspend_flags(t, AT_USER)
+    })?;
+    wn5_ok("thread_resume AT_USER", true, || {
+        sys::thread_resume_flags(t, AT_USER)
+    })?;
+    wn5_ok("thread_suspend AT_USER", true, || {
+        sys::thread_suspend_flags(t, AT_USER)
+    })?;
+    // (the interrupt ends the wait; the thread stays stopped at its return until it is resumed)
+    wn5_ok("thread_interrupt", true, || sys::thread_interrupt(t))?;
+    wait_signal(t, sig::STOPPED_AT_USER, 3000, "stopped at its return")?;
+    wn5_ok("thread_resume AT_USER", true, || {
+        sys::thread_resume_flags(t, AT_USER)
+    })?;
+    wait_signal(t, sig::TERMINATED, 3000, "the resumed thread ends")?;
+    sys::handle_close(t);
+    sys::handle_close(e);
+    Ok(())
+}
+
 /// IPF1 (acceptance): a read takes nothing until its copy has succeeded, also when the message was taken whole with its handles. A `channel_call`
 /// whose reply buffer for the bytes or for the handles is not writable answers INVALID_ARGS, and the reply is still there, with its handle; the same
 /// for a server's `channel_read` of a call request.
@@ -80632,6 +80921,22 @@ pub fn app_main() -> i32 {
         (
             "a_hart_keeps_its_spare_while_a_thread_sleeps",
             a_hart_keeps_its_spare_while_a_thread_sleeps,
+        ),
+        (
+            "calls_that_make_nothing_are_never_refused",
+            calls_that_make_nothing_are_never_refused,
+        ),
+        (
+            "a_binding_ends_with_a_handle_sent_by_reply_wait",
+            a_binding_ends_with_a_handle_sent_by_reply_wait,
+        ),
+        (
+            "a_binding_ends_with_a_handle_sent_by_channel_call",
+            a_binding_ends_with_a_handle_sent_by_channel_call,
+        ),
+        (
+            "a_stopped_thread_can_be_resumed_with_the_heap_refusing",
+            a_stopped_thread_can_be_resumed_with_the_heap_refusing,
         ),
         (
             "port_wait_many_takes_a_batch_in_order",
