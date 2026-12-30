@@ -271,8 +271,14 @@ fn build_pts(dir: &str) -> Option<PathBuf> {
         std::fs::write(
             &w,
             format!(
-                "#include <time.h>\n#define localtime(t) ((struct tm *)0)\n#define tst_process_state_wait3 pts_wait3_{i}\n#define main pts_main_{i}\n#include \"{}\"\n#undef main\n",
-                src.display()
+                "{exec}#include <time.h>\n#define localtime(t) ((struct tm *)0)\n#define tst_process_state_wait3 pts_wait3_{i}\n#define main pts_main_{i}\n#include \"{}\"\n#undef main\n",
+                src.display(),
+                // (`timer_create/9-1` `exec`s `/bin/sleep`: here the applets are BusyBox's, which takes its name from `argv[0]`)
+                exec = if n == "timer_create/9-1" {
+                    "#include <unistd.h>\n#define execl(path, ...) execl(\"/bin/busybox\", __VA_ARGS__)\n"
+                } else {
+                    ""
+                }
             ),
         )
         .ok()?;

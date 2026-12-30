@@ -1,4 +1,9 @@
 [??:??:??]
+Test passed
+fork/1-1: exit 0
+PASSED: Child locked file already locked by parent
+fork/11-1: exit 0
+[??:??:??]
 SIGUSR1 and SIGUSR2 are pending, we can fork
 [??:??:??]
 SIGUSR1 and SIGUSR2 are blocked in child
@@ -18,7 +23,15 @@ Test passed
 fork/13-1: exit 0
 [??:??:??]
 Test passed
+fork/14-1: exit 0
+[??:??:??]
+Test passed
+fork/16-1: exit 0
+[??:??:??]
+Test passed
 fork/18-1: exit 0
+Test PASSED
+fork/2-1: exit 0
 [??:??:??]
 Test passed
 fork/3-1: exit 0
@@ -32,4 +45,4 @@ Test PASSED
 pthread_atfork/1-1: exit 0
 Test PASSED
 pthread_atfork/2-1: exit 0
-pts: 8 of 8 passed
+pts: 13 of 13 passed

@@ -1314,6 +1314,7 @@ SHARD_D_TESTS = [
 # so the shard's checks are the plain ones, as shard c's and d's. The tests carry `fetch_the_program_image` with them.
 SHARD_F_TESTS = [
     "open_posix_timer_and_clock_cases_pass",
+    "open_posix_signal_cases_pass_second_half",  # (SGN12: half of the signal group; the other half is in shard m)
     "a_net_request_lends_its_priority_to_the_stack",
     "servers_a_test_leaves_do_not_use_up_the_cells", "two_shells_append_to_one_log",
     "a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker", "a_file_mapped_by_another_job_can_be_truncated", "timer_slack_is_not_capped", "a_launched_program_inherits_its_parents_limits",

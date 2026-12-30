@@ -42,6 +42,7 @@ pub const SIG_ERR: Handler = usize::MAX;
 pub const SIGKILL: c_int = 9;
 pub const SIGSTOP: c_int = 19;
 const SA_NOCLDSTOP: c_int = 1;
+const SA_NOCLDWAIT: c_int = 2;
 const SA_SIGINFO: c_int = 4;
 pub(crate) const SA_RESTART: c_int = 0x1000_0000;
 pub(crate) const SA_NODEFER: c_int = 0x4000_0000;
@@ -1794,13 +1795,14 @@ fn needs_thread(sig: c_int, handler: Handler) -> Result<(), c_int> {
 
 const SIGCHLD: c_int = 17;
 
-/// A child ended. False when `SIGCHLD` is ignored: no signal, and the child is not kept for `waitpid` (POSIX).
+/// A child ended. False when it is not to be kept for `waitpid` (POSIX): `SIGCHLD` is ignored (no signal either) or has `SA_NOCLDWAIT`
+/// (the signal is still raised, as Linux raises it).
 pub fn child_ended(from: Sender) -> bool {
-    let ignored = sigchld_action().0 == SIG_IGN;
-    if !ignored {
+    let (handler, flags) = sigchld_action();
+    if handler != SIG_IGN {
         post_from(SIGCHLD, from); // (its default is to do nothing; hush's `wait` and `sigsuspend` callers wait for it)
     }
-    !ignored
+    handler != SIG_IGN && flags & SA_NOCLDWAIT == 0
 }
 
 /// A child stopped or went on.
@@ -2592,7 +2594,9 @@ pub unsafe extern "C" fn sigaction(
     let new = if act.is_null() {
         None
     } else {
-        Some(((*act).handler, (*act).mask, (*act).flags))
+        // (`SIGKILL` and `SIGSTOP` cannot be blocked: a handler's mask is kept without them, as Linux keeps it)
+        let mask = (*act).mask & !(bit(SIGKILL) | bit(SIGSTOP));
+        Some(((*act).handler, mask, (*act).flags))
     };
     if let Some((h, ..)) = new {
         if let Err(e) = needs_thread(sig, h) {
