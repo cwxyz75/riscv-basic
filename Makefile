@@ -1407,7 +1407,7 @@ os-count-2: suite-sources kernel-main
 	python3 scripts/bench_compare.py --provenance > target/count.tsv
 	OS_KSLICE=0/2 OS_SHARD=k OS_KFAST=1 OS_SMP=1 OS_DISK=0 OS_ICOUNT="shift=0,sleep=off" OS_BENCH=target/count.tsv OS_BENCH_FULL=1 python3 scripts/os_boot_test.py $(OS_ELF)
 
-# The negative control of the counts row `futex_sleepers_elsewhere` (not part of CI: a local check of the row's measurement, which `os-count` runs): a kernel
+# The negative control of the counts row `futex_sleepers_elsewhere` (not part of CI: a local check of the row's measurement, which `os-count-2` runs): a kernel
 # whose futex sleeper walks every sleeper of every bucket when it leaves must fail `cost_does_not_grow_with_the_number_of_objects` on that row.
 OS_FUTEXWALK_ELF := target/os-fault-futexwalk/$(KERNEL_TARGET)/debug/kernel
 os-count-neg: os-user

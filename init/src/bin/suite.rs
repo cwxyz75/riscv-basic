@@ -81353,7 +81353,7 @@ fn scale_futex_shared_row(n: u64) -> Result<Figures, Detail> {
 /// The sleepers of its own that the victim of `scale_futex_sleepers_elsewhere` has (the figure is its end's instructions over these).
 const OWN_SLEEPERS: u64 = 64;
 /// How many times the end is measured where the counter is exact (the median is taken), and where it is not (the row is not judged there).
-const OWN_SLEEPER_ENDS: (usize, usize) = (41, 3);
+const OWN_SLEEPER_ENDS: (usize, usize) = (81, 3);
 /// Ends that warm the paths before the measured ones.
 const OWN_SLEEPER_WARM: usize = 2;
 
@@ -82494,7 +82494,7 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
         "futex_sleepers_elsewhere",
         (16, elsewhere_big),
         scale_futex_sleepers_elsewhere,
-        // (160 for each of the 64 sleepers is 10,240 instructions on the whole end: a walk made once for each end is seen from about there)
+        // (160 for each of the 64 sleepers is 10,240 instructions on the whole end: a walk of more than that made once for each end is seen)
         |x, y| y > x + 160,
         exact,
         &mut bad,
