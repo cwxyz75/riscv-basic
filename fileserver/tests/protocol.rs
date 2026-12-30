@@ -1056,6 +1056,57 @@ fn a_connection_account_limits_what_is_opened_through_it() {
     assert!(f.srv.link.closed_handles.contains(&ch2));
 }
 
+/// S4-SPEC section 4: `Clone` binds a fresh connection to the same node with **equal or fewer** rights. A connection with rights the
+/// node itself would not grant to an `Open` (an account's root on a read-only node: its rights are nominal) is cloned with them
+/// too: the shell shares a program's accounts with what it `exec`s this way, and their `/tmp` is writable through them.
+#[test]
+fn a_clone_of_a_read_only_directory_keeps_the_rights_of_the_connection() {
+    let mut f = Fixture::new();
+    f.srv.backend.fs.set_readonly(memfs::ROOT).unwrap();
+    let all = pr::READ | pr::WRITE | pr::ENUMERATE | pr::CREATE;
+    let ch = f.channel();
+    let r = f
+        .call(f.root, op::ACCOUNT, 0, all, 8, 0, b"", Some(ch))
+        .unwrap();
+    assert_eq!(r.status, 0);
+    let acct = f.srv.link.last_key;
+    let ch = f.channel();
+    let r = f
+        .call(acct, op::CLONE, 0, all, 0, 0, b"", Some(ch))
+        .unwrap();
+    assert_eq!(r.status, 0, "an equal-rights clone");
+    let clone = f.srv.link.last_key;
+    // what was made writable below stays so through the clone, and the node itself stays read-only
+    f.open(clone, "dir/inner", 0, pr::WRITE).unwrap();
+    assert_eq!(
+        f.open(clone, "new", fl::CREATE, pr::WRITE),
+        Err(Status::AccessDenied.code())
+    );
+    for (what, o, a, payload) in [
+        ("mkdir", op::MKDIR, 0, &b"new"[..]),
+        ("unlink", op::UNLINK, 0, b"file"),
+        ("rename", op::RENAME, 4, b"filenew"),
+        ("symlink", op::SYMLINK, 3, b"newfile"),
+    ] {
+        let r = f.call(clone, o, 0, 0, a, 0, payload, None).unwrap();
+        assert_eq!(r.status, Status::AccessDenied.code(), "{what}");
+    }
+    // an `Open` with an empty path is a clone too
+    f.open(acct, "", fl::DIRECTORY, pr::WRITE).unwrap();
+    // and more rights than the connection has are refused as ever
+    let ch = f.channel();
+    let narrow = f
+        .call(acct, op::CLONE, 0, pr::READ, 0, 0, b"", Some(ch))
+        .unwrap();
+    assert_eq!(narrow.status, 0);
+    let narrow = f.srv.link.last_key;
+    let ch = f.channel();
+    let r = f
+        .call(narrow, op::CLONE, 0, all, 0, 0, b"", Some(ch))
+        .unwrap();
+    assert_eq!(r.status, Status::AccessDenied.code());
+}
+
 #[test]
 fn a_request_that_is_not_a_request() {
     let mut f = Fixture::new();

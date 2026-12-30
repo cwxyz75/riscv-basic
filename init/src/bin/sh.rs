@@ -3669,7 +3669,8 @@ impl Host for Os {
 
 impl Os {
     /// A connection for a `confine` grant: a path under `/mnt/<volume>` is that volume (from the registry), anything else a
-    /// directory of the shell's own root, with the rights asked for (a read-only root cannot give write access).
+    /// directory of the shell's own root, with the rights asked for (what may be written is what the table the grant is checked against
+    /// says, and a read-only node refuses every write).
     fn open_grant(&mut self, path: &str, rw: &str) -> Result<Fs, HostError> {
         self.open_grant_in(&mut Accts::none(), None, path, rw)
     }
