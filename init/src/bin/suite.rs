@@ -58478,7 +58478,13 @@ fn ctests_with_clocks(
         sys::handle_close(p);
         ensure!(
             code != 99,
-            "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+            "{}",
+            // (the Open POSIX cases exit 99 for want of their sources as well as of a compiler)
+            if programs.first().and_then(|p| p.0.get(1)) == Some(&&b"pts"[..]) {
+                pts_stub()
+            } else {
+                "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+            }
         );
         done.push((code, printed));
     }
@@ -75399,6 +75405,15 @@ fn two_sqlite_writers_keep_the_database_whole() -> Outcome {
         &[b"sqlite3", b"/tmp/w.db", b"create table t(w int, n int);"],
     )?;
     let (code, out) = finish_in_scratch_fs(p0, o0, i_p0, 120_000)?;
+    ensure!(
+        code != 99 || cfg!(have_sqlite),
+        "{}",
+        if cfg!(have_c) {
+            "sqlite3 is a stub: the build did not have the SQLite sources (make suite-sources, then build again)"
+        } else {
+            "sqlite3 is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+        }
+    );
     if code != 0 || !out.is_empty() {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(
@@ -75972,13 +75987,21 @@ fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
     job_is(j, R::Pages, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
-    // (the sources are fetched by `make fetch-third-party`; without them `ctest pts` says so and exits 99, which is no pass)
-    ensure_eq!(
-        code,
-        0,
-        "ctest pts exits 0 (99: the stub or the sources are not fetched)"
-    );
+    // (without a compiler or the fetched sources `ctest pts` exits 99, which is no pass)
+    ensure!(code != 99, "{}", pts_stub());
+    ensure_eq!(code, 0, "ctest pts exits 0");
     Ok(got)
+}
+
+/// Why `ctest pts` exited 99: which of the two things it is built from the build did not have.
+fn pts_stub() -> &'static str {
+    if !cfg!(have_c) {
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    } else if !cfg!(have_pts) {
+        "ctest pts has no cases: the build did not have the Open POSIX sources (make suite-sources, then build again)"
+    } else {
+        "ctest pts exits 99 though it was built with the compiler and the sources"
+    }
 }
 
 /// S11-FORK: the Open POSIX Test Suite's `fork` and `pthread_atfork` conformance tests (`ctest pts fork`, `libc/tests/c/pts.c`: each case is run in a
@@ -86147,7 +86170,10 @@ pub fn app_main() -> i32 {
     // Shard `d` (8) is the next slowest of what was left of shard `a` (the epic gate of run 50431842414: smoke a took 570 of its 600 seconds, 405 of them the boot). The list is in
     // `scripts/os_boot_test.py` too. None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts).
     // (the second round, 2026-12-27: twelve of them, the swap tests and the heavier of the rest, went to shard `i`)
-    const SHARD_D: [&str; 17] = [
+    const SHARD_D: [&str; 19] = [
+        // (SGN's signal tests, moved from shard a on 2026-12-30: smoke a was cancelled at its 10 minutes on the signals gate, run 52770927033)
+        "a_refused_fork_ends_the_child_the_process_server_holds",
+        "a_thousand_signals_to_a_stopped_program_are_not_lost_as_a_set",
         "a_c_program_passes_linux_sized_arguments",
         "fenced_writers_wake_at_the_walks_end_on_four_harts",
         "channel_call_takes_two_sections",
@@ -86266,7 +86292,9 @@ pub fn app_main() -> i32 {
     ];
     // Shard `h` (11) is half of what shard `c` ran (the same gate: `kernel (smoke c)` was cut at its 10 minutes in two of its last three runs; 305 s of guest time in 32 tests, 13 of them
     // here, by the runner's time). `a_fork_with_100000_handles_works` stays in `c`: it failed in `h`. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_H: [&str; 14] = [
+    const SHARD_H: [&str; 15] = [
+        // (SGN9's chain of execs, moved from shard a on 2026-12-30: run 52770927033)
+        "a_chain_of_100_execs_holds_one_process",
         // (from shard f: smoke f took 561 of its 600 s on the sockets epic's gate, run 52423673952, this test 83 s of its 134 s of guest time; smoke h took 285 s)
         "memfsd_tmp_is_sized_from_the_ram_of_the_machine",
         "launcher_gives_each_program_its_own_account_on_fsd",
@@ -86305,7 +86333,12 @@ pub fn app_main() -> i32 {
     // boot of `a` (58 of its 125 s on a developer's machine). None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts, the I/O faults,
     // the volume manager, the file server, the clock service, the PCI tests), one that makes the IOMMU fault on purpose, one that needs a fresh machine or takes it down, a user of the hello,
     // conformance and fuzzer images, or one about what the whole run left behind. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_J: [&str; 344] = [
+    const SHARD_J: [&str; 347] = [
+        // (from shard m: smoke m took 512 s without its Open POSIX cases, run 52770927033; this test 69 s of it)
+        "fsd_out_of_memory_refuses_and_lives",
+        // (SGN's signal and exec tests, moved from shard a on 2026-12-30: run 52770927033)
+        "a_shell_job_that_execs_is_waited_for_to_its_end",
+        "ten_thousand_queued_signals_arrive_in_order",
         "handle_calls_take_no_memory_lock",
         "object_calls_take_no_global_lock",
         "object_create_and_close_take_no_global_lock",
@@ -86671,7 +86704,7 @@ pub fn app_main() -> i32 {
     ];
     // Shard `m` (15) is the tests of what was shard `f` that run after its longest, all but the first 16 s of them (the sockets epic's gate, 2026-12-28: smoke f ran 587 of its 600 s).
     // The list is in `scripts/os_boot_test.py` too.
-    const SHARD_M: [&str; 99] = [
+    const SHARD_M: [&str; 98] = [
         "a_spinning_thread_runs_a_handler",
         "two_threads_signalling_a_third_lose_nothing",
         "a_signal_between_the_check_and_the_sleep_is_not_lost",
@@ -86729,7 +86762,6 @@ pub fn app_main() -> i32 {
         "a_read_only_open_cannot_write",
         "fsd_cache_stays_within_its_limit",
         "fsd_cache_is_bounded_by_its_job",
-        "fsd_out_of_memory_refuses_and_lives",
         "a_write_larger_than_the_dirty_budget_is_written_whole",
         "a_fast_writer_waits_for_the_disk_and_finishes",
         "two_writers_over_the_limit_both_finish",

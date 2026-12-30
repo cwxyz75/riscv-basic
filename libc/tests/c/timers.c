@@ -31,7 +31,8 @@ unsigned long __os_syscall_count(void);
 #define MS 1000000LL
 #define SEC 1000000000LL
 
-static atomic_int alarms, profs, rts, calls, overrun_seen;
+static atomic_int alarms, profs, rts, calls, overrun_seen, counting;
+static timer_t counted; /* while `counting`: the timer whose first signal's overrun the handler reads */
 static volatile long spin;
 
 static long long ns_on(clockid_t c) {
@@ -65,8 +66,11 @@ static void handler(int sig, siginfo_t *si, void *uc) {
     else if (sig == SIGPROF)
         atomic_fetch_add(&profs, 1);
     else {
-        if (si->si_code == SI_TIMER && si->si_value.sival_int == 77)
+        if (si->si_code == SI_TIMER && si->si_value.sival_int == 77) {
+            if (atomic_exchange(&counting, 0))
+                atomic_store(&overrun_seen, timer_getoverrun(counted));
             atomic_fetch_add(&rts, 1);
+        }
     }
 }
 static void catch(int sig) {
@@ -216,14 +220,16 @@ static int alarm_test(void) {
     sigemptyset(&set);
     sigaddset(&set, SIGRTMIN);
     CHECK(pthread_sigmask(SIG_BLOCK, &set, 0) == 0);
+    counted = t;
+    atomic_store(&counting, 1);
     arm(t, 0, 10 * MS, 10 * MS);
     nap(105);
     CHECK(pthread_sigmask(SIG_UNBLOCK, &set, 0) == 0);
     until(&rts, 1);
-    int over = timer_getoverrun(t);
     CHECK(timer_delete(t) == 0);
     CHECK(timer_delete(t) == -1 && errno == EINVAL);
-    CHECK(over >= 8);
+    /* (read in the handler, where the signal is blocked: the overrun is the last signal's, and the next, a period later, replaces it) */
+    CHECK(atomic_load(&overrun_seen) >= 8);
     printf("timer_create: one signal for many expirations, the rest counted\n");
 
     /* a blocked signal taken by sigwait: nothing interrupts the thread, the wait hears of the post */

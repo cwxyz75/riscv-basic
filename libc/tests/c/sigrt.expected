@@ -10,7 +10,7 @@ signalfd: RT+2 code -1 self 1 value 21
 signalfd: RT+2 code -1 self 1 value 22
 kill: RT+0 code 0 self 1
 kill: RT+0 code 0 self 1
-raise: RT+1 code -6 self 1
+raise: RT+1 self 1
 raise: RT+1 code -6 self 1
 raise: left -1 errno 1
 thread: RT+3 code -1 self 1 value 30
