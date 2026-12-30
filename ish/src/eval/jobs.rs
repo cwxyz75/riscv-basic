@@ -357,8 +357,8 @@ impl<H: Host> Shell<H> {
                         WaitOutcome::Interrupted => return Err(self.interrupt_failure()),
                     },
                     None => loop {
-                        // slices, so an interrupt can end the wait
-                        match self.host.wait_timeout(main, 100) {
+                        // (no limit: an interrupt ends the wait)
+                        match self.host.wait_timeout(main, u64::MAX) {
                             WaitOutcome::Done(st) => {
                                 j.borrow_mut().statuses[idx] = Some(st);
                                 break;
@@ -452,9 +452,63 @@ impl<H: Host> Shell<H> {
             .map_err(|m| error(&format!("{label}: {m}")))?;
         if foreground {
             self.begin_job(&stages)?;
-            let waited = self.wait_all(&stages, false);
+            let waited = match self.spawned_job(&stages) {
+                Some(j) => self.wait_spawned(&j, &stages),
+                None => self.wait_all(&stages, false),
+            };
             self.host.finished();
             waited?;
+        }
+        Ok(Val::Null)
+    }
+
+    /// The `spawn`ed job that has one of these programs, if it has not been collected.
+    fn spawned_job(&self, stages: &[(Pid, String)]) -> Option<Rc<RefCell<JobState>>> {
+        self.jobs
+            .iter()
+            .find(|j| {
+                let s = j.borrow();
+                s.result.is_none()
+                    && s.pids
+                        .iter()
+                        .any(|(p, _)| stages.iter().any(|(q, _)| p == q))
+            })
+            .cloned()
+    }
+
+    /// `fg` of a `spawn`ed job: its statuses stay its own, for a `wait` of it later. One whose output is captured is collected at
+    /// once, its output drained while it runs.
+    fn wait_spawned(&mut self, j: &Rc<RefCell<JobState>>, stages: &[(Pid, String)]) -> Res<()> {
+        if !j.borrow().drains.is_empty() {
+            self.host.consuming(true);
+            let r = self.finish_job(j);
+            self.host.consuming(false);
+            return r.map(drop);
+        }
+        for (pid, _) in stages {
+            let st = self.host.wait(*pid);
+            if st == crate::host::STOPPED_STATUS {
+                return Ok(());
+            }
+            let mut s = j.borrow_mut();
+            if let Some(i) = s.pids.iter().position(|(p, _)| p == pid) {
+                s.statuses[i] = Some(st);
+            }
+        }
+        Ok(())
+    }
+
+    /// `disown`: the shell forgets the job, and leaves it running when it ends.
+    pub(crate) fn disown_job(&mut self, id: Option<u32>) -> Res<Val> {
+        let pids = self
+            .host
+            .job_disown(id)
+            .map_err(|m| error(&format!("disown: {m}")))?;
+        for j in &self.jobs {
+            let mut s = j.borrow_mut();
+            if s.pids.iter().any(|(p, _)| pids.contains(p)) {
+                s.detach = true;
+            }
         }
         Ok(Val::Null)
     }

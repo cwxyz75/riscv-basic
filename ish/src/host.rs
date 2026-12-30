@@ -161,6 +161,14 @@ pub trait Host {
     fn job_list(&mut self) -> Vec<JobLine> {
         Vec::new()
     }
+    /// The shell is about to prompt: say what has happened to jobs behind since it last did (a job that ended is said once and
+    /// forgotten).
+    fn notices(&mut self) {}
+    /// Forget job `id` (the newest if `None`): it is no longer listed or told of. Its programs are answered, for the caller to
+    /// leave running when the shell ends.
+    fn job_disown(&mut self, _id: Option<u32>) -> Result<Vec<Pid>, String> {
+        Err(String::from("no job control here"))
+    }
     /// Let job `id` (the newest if `None`) go on. For the foreground the host takes the terminal back for it and returns its
     /// stages: the shell waits for them. For the background it returns them too, and does not wait.
     fn job_continue(

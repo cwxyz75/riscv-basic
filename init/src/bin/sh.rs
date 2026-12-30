@@ -57,6 +57,8 @@ enum Obj {
 /// A program's standard output redirected to a file: the shell holds the read end of a socket the program writes to and stores
 /// what arrives when the program (every writer) is gone (UV8 follow-up, T126 item 2).
 struct PumpOut {
+    /// The program it was made for (0 until it has started).
+    owner: u32,
     rd: u64,
     path: String,
     append: bool,
@@ -156,6 +158,17 @@ struct Os {
     hung: bool,
     /// [`Os::take_interrupt`] has said the hang-up.
     hung_said: bool,
+    /// The terminal's news taken off its channel and not yet acted on (`ctl::owner`).
+    news: u32,
+    /// The programs of the shell's that are stopped, and by which signal: what the process server's child events say.
+    stops: BTreeMap<u32, u32>,
+    /// The jobs something happened to since the last prompt (by number).
+    job_news: Vec<u32>,
+    /// The statuses of background programs reaped for their notice, for a `wait` that asks later.
+    done: BTreeMap<u32, i32>,
+    /// The programs being started are a background pipeline's, and its job once one of them is running.
+    background: bool,
+    background_job: Option<u32>,
     /// Programs may start programs (OD118): the default; each program's channel is below.
     spawn_grant: bool,
     /// The spawn channel of each running program, by pid, and the programs started by programs (the handle of each, by pid, indexed by the chain's root).
@@ -227,6 +240,8 @@ const KEY_PUMP_OUT: u64 = 6 << KEY_SHIFT;
 const KEY_PUMP_IN: u64 = 7 << KEY_SHIFT;
 /// The read request that reads a pending spawn request's strings (READABLE, `ONESHOT`): `advance` the broker's `PendingSpawn` (AVR5).
 const KEY_TASK: u64 = 8 << KEY_SHIFT;
+/// The terminal's control channel, bound for the shell's life: its news (`ctl::owner`) and its events wake whatever the shell waits in.
+const KEY_CTL: u64 = 9 << KEY_SHIFT;
 /// The most packets one look at the port takes (the first may wait; the rest are what is ready now).
 const PACKETS_PER_PUMP: usize = 64;
 /// `port_bind`'s ONESHOT flag: reported once, then disarmed until `port_rearm`.
@@ -579,6 +594,8 @@ struct JobEntry {
     running: bool,
     /// The terminal mode the program had set when it was stopped.
     mode: Option<u8>,
+    /// Its stop has been said.
+    told: bool,
 }
 
 impl Os {
@@ -603,10 +620,10 @@ impl Os {
         }
     }
 
-    /// The terminal's news (`proto::console::owner`), taken.
-    fn owner_news(&mut self) -> u32 {
+    /// Take the news off the terminal's channel, and its events: what woke the port on [`KEY_CTL`], or what is there now.
+    fn collect_ctl(&mut self) {
         if !self.interactive {
-            return 0;
+            return;
         }
         let bits = sys::object_signals(self.ctl).a1 as u32 & ctl::owner::ALL;
         if bits != 0 {
@@ -618,7 +635,34 @@ impl Os {
         if bits & ctl::owner::INTERRUPT != 0 {
             self.unechoed = bits & ctl::owner::SILENT != 0;
         }
-        bits
+        self.news |= bits;
+        // (the window's size is asked for when it is wanted: what says it changed is only read off the channel)
+        let mut rb = [0u8; 16];
+        loop {
+            let r = sys::channel_read(
+                self.ctl,
+                rb.as_mut_ptr(),
+                rb.len(),
+                core::ptr::null_mut(),
+                0,
+            );
+            if r.status == 0 {
+                continue;
+            }
+            // (the console server is gone: the terminal is too)
+            if !matches!(r.status(), Some(Status::ShouldWait)) {
+                self.unwatch(KEY_CTL);
+                self.hung = true;
+                self.news |= ctl::owner::HANGUP;
+            }
+            return;
+        }
+    }
+
+    /// The terminal's news (`proto::console::owner`), taken.
+    fn owner_news(&mut self) -> u32 {
+        self.collect_ctl();
+        core::mem::take(&mut self.news)
     }
 
     /// Act on the terminal's news while something runs.
@@ -644,23 +688,8 @@ impl Os {
 
     /// Look at the terminal without waiting.
     fn poll_ctl(&mut self) {
-        if !self.interactive {
-            return;
-        }
         let news = self.owner_news();
         self.hear(news);
-        // (the window's size is asked for when it is wanted: what says it changed is only read off the channel)
-        let mut rb = [0u8; 16];
-        while sys::channel_read(
-            self.ctl,
-            rb.as_mut_ptr(),
-            rb.len(),
-            core::ptr::null_mut(),
-            0,
-        )
-        .status
-            == 0
-        {}
     }
 
     /// Whether programs get process groups of their own and the terminal.
@@ -675,9 +704,7 @@ impl Os {
     }
 
     fn stopped(&self, pid: u32) -> bool {
-        self.procs
-            .get(&pid)
-            .is_some_and(|&h| sys::object_signals(h).a1 as u32 & signals::STOPPED != 0)
+        self.stops.contains_key(&pid)
     }
 
     fn foreground_runs(&mut self) -> bool {
@@ -760,6 +787,11 @@ impl Os {
 
     /// `sig` to a job: its group, and each of its programs, which may have left it or outlived it.
     fn signal_job(&mut self, pgrp: u32, pids: &[u32], sig: u32) {
+        const SIGCONT: u32 = 18;
+        // (what the server said before now is heard before the job goes on: a stop from before is not taken for a new one)
+        if sig == SIGCONT {
+            self.read_pushes();
+        }
         if pgrp != 0 {
             rt::pid::kill(self.pidd, -(pgrp as i32), sig).ok();
         }
@@ -768,6 +800,11 @@ impl Os {
             let had = pgrp != 0 && rt::pid::getpg(self.pidd, p).is_ok_and(|g| g.0 == pgrp);
             if !had && self.runs(p) {
                 rt::pid::kill(self.pidd, p as i32, sig).ok();
+            }
+        }
+        if sig == SIGCONT {
+            for p in pids {
+                self.stops.remove(p);
             }
         }
     }
@@ -834,6 +871,7 @@ impl Os {
             pgrp: self.fg_group,
             running: false,
             mode,
+            told: true,
         });
         self.take_terminal();
     }
@@ -846,10 +884,154 @@ impl Os {
         names.join(" | ")
     }
 
-    /// What the process server has said (never blocks). The shell watches its programs by their handles, so nothing of it is kept.
+    /// What the process server has said (never blocks): the stops and goings on of the shell's programs. Their ends are heard from their
+    /// handles.
     fn read_pushes(&mut self) {
+        use rt::pid::Push;
+        let mut heard: Vec<(u32, u32)> = Vec::new();
         // (an ask refused for room is made again at the next word of the server's)
-        let _ = rt::pid::take(self.pidd, &self.asked, &mut |_| {});
+        let _ = rt::pid::take(self.pidd, &self.asked, &mut |p| match p {
+            Push::Stopped { child, sig, .. } => heard.push((child, sig)),
+            Push::Continued { child, .. } => heard.push((child, 0)),
+            _ => {}
+        });
+        for (child, sig) in heard {
+            if sig != 0 {
+                self.stops.insert(child, sig);
+            } else {
+                self.stops.remove(&child);
+            }
+            self.job_changed(child);
+        }
+    }
+
+    /// Something happened to program `pid`: the job it is in may have stopped, gone on or ended.
+    fn job_changed(&mut self, pid: u32) {
+        let Some(at) = self.job_table.iter().position(|e| e.pids.contains(&pid)) else {
+            return;
+        };
+        let pids = self.job_table[at].pids.clone();
+        let stopped = self.all_stopped(&pids);
+        let e = &mut self.job_table[at];
+        e.running = !stopped;
+        e.told &= stopped;
+        self.job_news.push(e.id);
+    }
+
+    /// Whether none of `pids` runs and some of them is stopped.
+    fn all_stopped(&mut self, pids: &[u32]) -> bool {
+        let mut any = false;
+        for &p in pids {
+            if self.runs(p) {
+                if !self.stopped(p) {
+                    return false;
+                }
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// The status of a program the shell no longer holds (a background one reaped for its notice; -1: not one).
+    fn gone_status(&mut self, pid: u32) -> i32 {
+        self.done.remove(&pid).unwrap_or(-1)
+    }
+
+    /// Program `pid` of a background pipeline has started: it is a job of the table's (the first of the pipeline makes it).
+    fn join_background(&mut self, pid: u32) {
+        if !self.background || !self.job_control() {
+            return;
+        }
+        let running = self
+            .background_job
+            .and_then(|id| self.job_table.iter_mut().find(|e| e.id == id));
+        if let Some(e) = running {
+            e.pids.push(pid);
+            return;
+        }
+        let id = self.next_job;
+        self.next_job += 1;
+        self.background_job = Some(id);
+        self.job_table.push(JobEntry {
+            id,
+            pids: alloc::vec![pid],
+            pgrp: self.stage_group,
+            running: true,
+            mode: None,
+            told: false,
+        });
+    }
+
+    /// Program `pid` has been waited for: it leaves its job, and an empty job goes.
+    fn leave_job(&mut self, pid: u32) {
+        self.stops.remove(&pid);
+        for e in &mut self.job_table {
+            e.pids.retain(|&p| p != pid);
+        }
+        self.job_table.retain(|e| !e.pids.is_empty());
+    }
+
+    /// Say what has happened to jobs behind: one that ended (and reap it) or stopped, once each. Only the jobs with news are looked at.
+    fn tell_jobs(&mut self) {
+        for id in core::mem::take(&mut self.job_news) {
+            let Some(at) = self.job_table.iter().position(|e| e.id == id) else {
+                continue;
+            };
+            let pids = self.job_table[at].pids.clone();
+            let ended = pids
+                .iter()
+                .all(|&p| !self.procs.contains_key(&p) || self.ended(p).is_some());
+            let name = self.job_name(&pids);
+            if ended {
+                let status = self.reap_job(&pids);
+                self.job_table.remove(at);
+                let state = match status {
+                    0 => String::from("Done"),
+                    n => format!("Done {n}"),
+                };
+                self.say(format!("[{id}]+  {state}  {name}\r\n").as_bytes());
+            } else if !self.job_table[at].running && !self.job_table[at].told {
+                self.job_table[at].told = true;
+                self.say(format!("[{id}]+  Stopped  {name}\r\n").as_bytes());
+            }
+        }
+    }
+
+    /// Reap every program of an ended job, keeping each status for a later `wait`; the job's is its last program's.
+    fn reap_job(&mut self, pids: &[u32]) -> i32 {
+        let mut status = 0;
+        for &p in pids {
+            self.stops.remove(&p);
+            if let Some(h) = self.procs.remove(&p) {
+                status = self.reap(p, h);
+                self.done.insert(p, status);
+            }
+        }
+        status
+    }
+
+    /// Wait until the output of program `pid` that the shell is storing in a file has all been stored: the end of its stream says
+    /// every writer of it is gone. An interrupt or a hang-up gives the wait up; the pump stays served.
+    fn drain_pumps(&mut self, pid: u32) {
+        while self.pumps_out.values().any(|p| p.owner == pid) {
+            self.poll_ctl();
+            if self.interrupt || self.hung {
+                return;
+            }
+            self.idle(&[], u64::MAX);
+        }
+    }
+
+    /// A lone Ctrl-D typed while a job ran, which the job did not read, is not the shell's end (T34). Anything typed with it is kept as
+    /// it is: it is type-ahead.
+    fn drop_lone_eof(&mut self) {
+        if !self.interactive {
+            return;
+        }
+        self.read_ahead();
+        if self.inbuf.iter().all(|&b| b == proto::tty::EOF_BYTE) {
+            self.inbuf.clear();
+        }
     }
 
     /// Take whatever the terminal has for us right now, without waiting.
@@ -874,18 +1056,11 @@ impl Os {
     }
 
     /// One request to the console server and its reply, a `channel_call` made once (OD421): the console's events share this channel and stay queued for the
-    /// shell's own read, and the kernel gives the reply to this call by its reply id. `None`: the call failed (the outcome of one that timed out is unknown),
+    /// shell's own read, and the kernel gives the reply to this call by its reply id. It waits for the reply or the channel's PEER_CLOSED. `None`: the call failed,
     /// with the handles closed unless the request left with them.
     fn control_call(&mut self, msg: &[u8], handles: &[u64]) -> Option<([u8; 16], usize)> {
         let mut rb = [0u8; 16];
-        match rt::rpc::call(
-            self.ctl,
-            msg,
-            handles,
-            &mut rb,
-            &mut [],
-            sys::clock_get() + 2000,
-        ) {
+        match rt::rpc::call(self.ctl, msg, handles, &mut rb, &mut [], u64::MAX) {
             Ok((n, _)) => Some((rb, n)),
             Err(_) => {
                 // (a refused request left them ours, a sent one left values that name nothing: closing is right in both cases)
@@ -1220,10 +1395,14 @@ impl Os {
             }
             // (the root of a chain has ended, whether or not the shell has waited for it yet)
             KEY_PROC if observed & signals::TERMINATED != 0 => {
-                if !self.adopt_job(id) && self.chains.has_chain(id) {
-                    self.orphan_chain(id);
+                if !self.adopt_job(id) {
+                    if self.chains.has_chain(id) {
+                        self.orphan_chain(id);
+                    }
+                    self.job_changed(id);
                 }
             }
+            KEY_CTL => self.collect_ctl(),
             KEY_PUMP_OUT => self.service_pump_out(id),
             KEY_PUMP_IN => self.service_pump_in(id),
             _ => {}
@@ -1235,14 +1414,14 @@ impl Os {
         self.pump(0);
     }
 
-    /// Wait on `h` for `mask` (or a few milliseconds) while serving; the shell never sits in a blocking read or write while a
+    /// Wait on `h` for `mask`, or anything else the shell serves, and serve it; the shell never sits in a blocking read or write while a
     /// program of its own is waiting for it. `false`: the binding was refused for room, and nothing was waited for (no event would say that the
     /// room is back: the caller fails its I/O, NR15).
     fn serve_wait(&mut self, h: u64, mask: u32) -> bool {
         if !self.watch(h, mask, KEY_WAIT | 0xffff_ffff) {
             return false;
         }
-        self.pump(sys::clock_get() + 20);
+        self.pump(self.sleep_until(u64::MAX));
         self.unwatch(KEY_WAIT | 0xffff_ffff);
         true
     }
@@ -1699,17 +1878,25 @@ impl Os {
         true
     }
 
-    /// Sleep until something the shell serves happens: a program ends (`extra`, and the ones programs started), a program sends a spawn request, a pump
-    /// has news, or `deadline` (capped, so that what the shell does not watch, the console server's events, is looked at too); what is ready is served.
+    /// How long a wait that has looked at the terminal's news may sleep: not at all if some was taken off its channel meanwhile.
+    fn sleep_until(&self, deadline: u64) -> u64 {
+        if self.news != 0 {
+            0
+        } else {
+            deadline
+        }
+    }
+
+    /// Sleep until something the shell serves happens: one of `extra`, a program's end, stop or going on, a spawn request, a pump's
+    /// stream, the terminal's news, or `deadline`; what is ready is served.
     fn idle(&mut self, extra: &[(u64, u32)], deadline: u64) {
-        let until = deadline.min(sys::clock_get() + 100);
         let mut bound = 0;
         for (i, &(h, mask)) in extra.iter().enumerate() {
             if self.watch(h, mask, KEY_WAIT | i as u64) {
                 bound = i + 1;
             }
         }
-        self.pump(until);
+        self.pump(self.sleep_until(deadline));
         for i in 0..bound {
             self.unwatch(KEY_WAIT | i as u64);
         }
@@ -1718,18 +1905,10 @@ impl Os {
     /// Wait for the program of `h`, the rest of its job (an end, a stop, a going on), the terminal's news or what there is to serve.
     fn idle_on_job(&mut self, h: u64) {
         let mut on = alloc::vec![(h, signals::TERMINATED)];
-        if self.interactive {
-            on.push((self.ctl, ctl::owner::ALL));
-        }
         for p in self.fg_members.clone() {
             let runs = self.runs(p);
-            if let Some(&m) = self.procs.get(&p).filter(|_| runs) {
-                let next = if self.stopped(p) {
-                    signals::RESUMED
-                } else {
-                    signals::STOPPED
-                };
-                on.push((m, signals::TERMINATED | next));
+            if let Some(&m) = self.procs.get(&p).filter(|&&m| runs && m != h) {
+                on.push((m, signals::TERMINATED));
             }
         }
         self.idle(&on, u64::MAX);
@@ -1796,6 +1975,7 @@ impl Os {
             return None;
         };
         let out = PumpOut {
+            owner: 0,
             rd: mine,
             path: path.clone(),
             append: *append,
@@ -1930,10 +2110,6 @@ impl Os {
         if let Err(e) = self.store(path, bytes, append) {
             self.say(format!("sh: {path}: {}\r\n", e.message()).as_bytes());
         }
-    }
-
-    fn has_pumps(&self) -> bool {
-        !self.pumps_out.is_empty() || !self.pumps_in.is_empty()
     }
 
     /// The path as a root-relative path (no leading slash), resolved lexically against the working directory.
@@ -2865,6 +3041,7 @@ impl Host for Os {
         // programs read the terminal through the console server's line editor
         self.go_cooked();
         self.new_tmp = None;
+        let first_pump = self.next_pump;
         let started = self.start(argv, env, io);
         let tmp = self.new_tmp.take();
         let (h, id) = match started {
@@ -2903,6 +3080,10 @@ impl Host for Os {
         }
         self.procs.insert(id, h);
         self.cmdlines.insert(id, argv.join(" "));
+        for (_, p) in self.pumps_out.range_mut(first_pump..) {
+            p.owner = id;
+        }
+        self.join_background(id);
         self.attach_broker(id, id);
         if let Some(n) = tmp {
             self.tmp_of.insert(id, n);
@@ -2913,7 +3094,7 @@ impl Host for Os {
     fn wait(&mut self, pid: Pid) -> i32 {
         // (the pid stays in `procs` until the program is reaped: a program of its chain may still ask the shell to end it)
         if !self.procs.contains_key(&pid.0) {
-            return -1;
+            return self.gone_status(pid.0);
         }
         let h = loop {
             self.serve();
@@ -2935,25 +3116,33 @@ impl Host for Os {
         };
         self.service_pumps();
         self.procs.remove(&pid.0);
-        self.reap(pid.0, h)
+        self.leave_job(pid.0);
+        let code = self.reap(pid.0, h);
+        self.drain_pumps(pid.0);
+        code
     }
 
     fn try_wait(&mut self, pid: Pid) -> Option<i32> {
         self.serve();
         self.poll_ctl();
+        if !self.procs.contains_key(&pid.0) {
+            return self.done.remove(&pid.0);
+        }
         let h = self.ended(pid.0)?;
+        self.service_pumps();
         self.procs.remove(&pid.0);
+        self.leave_job(pid.0);
         Some(self.reap(pid.0, h))
     }
 
     fn wait_any(&mut self, pids: &[Pid]) -> Option<(usize, i32)> {
-        // there is no wait-for-many call yet (work/): look at each, then sleep a little
         loop {
             for (i, p) in pids.iter().enumerate() {
                 if !self.procs.contains_key(&p.0) {
-                    return Some((i, -1));
+                    return Some((i, self.gone_status(p.0)));
                 }
                 if let Some(st) = self.try_wait(*p) {
+                    self.drain_pumps(p.0);
                     return Some((i, st));
                 }
             }
@@ -2961,35 +3150,77 @@ impl Host for Os {
             if self.take_interrupt() || self.hung {
                 return None;
             }
-            io::nap(2);
+            // (every one of them, and what else the shell serves: an end, a stop, the terminal)
+            let on: Vec<(u64, u32)> = pids
+                .iter()
+                .filter_map(|p| self.procs.get(&p.0))
+                .map(|&h| (h, signals::TERMINATED))
+                .collect();
+            self.tell_jobs();
+            self.idle(&on, u64::MAX);
         }
     }
 
     fn wait_timeout(&mut self, pid: Pid, ms: u64) -> WaitOutcome {
         if !self.procs.contains_key(&pid.0) {
-            return WaitOutcome::Done(-1);
+            return WaitOutcome::Done(self.gone_status(pid.0));
         }
-        let deadline = sys::clock_get() + ms;
+        // (the user's own time; `u64::MAX` is no limit)
+        let deadline = sys::clock_get().saturating_add(ms);
         loop {
             self.serve();
             self.poll_ctl();
             if self.take_interrupt() || self.hung {
                 return WaitOutcome::Interrupted;
             }
-            let now = sys::clock_get();
-            let slice = deadline.min(now + 20);
-            let Some(&now_h) = self.procs.get(&pid.0) else {
-                return WaitOutcome::Done(-1);
-            };
-            sys::object_wait(now_h, signals::TERMINATED, slice);
+            if !self.procs.contains_key(&pid.0) {
+                return WaitOutcome::Done(self.gone_status(pid.0));
+            }
             if let Some(h) = self.ended(pid.0) {
+                self.service_pumps();
                 self.procs.remove(&pid.0);
-                return WaitOutcome::Done(self.reap(pid.0, h));
+                self.leave_job(pid.0);
+                let code = self.reap(pid.0, h);
+                self.drain_pumps(pid.0);
+                return WaitOutcome::Done(code);
             }
             if sys::clock_get() >= deadline {
                 return WaitOutcome::Timeout;
             }
+            let Some(&h) = self.procs.get(&pid.0) else {
+                continue;
+            };
+            // (one that the terminal has stopped is waited for all the same, and said so)
+            self.tell_jobs();
+            self.idle(&[(h, signals::TERMINATED)], deadline);
         }
+    }
+
+    fn notices(&mut self) {
+        if self.job_control() {
+            self.serve();
+            self.tell_jobs();
+        }
+    }
+
+    fn job_disown(&mut self, id: Option<u32>) -> Result<Vec<Pid>, String> {
+        let at = match id {
+            Some(i) => self.job_table.iter().position(|e| e.id == i),
+            None => self.job_table.len().checked_sub(1),
+        };
+        let Some(at) = at else {
+            return Err(match id {
+                Some(i) => format!("{i}: no such job"),
+                None => String::from("no jobs"),
+            });
+        };
+        Ok(self
+            .job_table
+            .remove(at)
+            .pids
+            .into_iter()
+            .map(Pid)
+            .collect())
     }
 
     fn pipe(&mut self) -> Result<(Stream, Stream), HostError> {
@@ -3042,11 +3273,7 @@ impl Host for Os {
                         if self.hung || self.interrupt {
                             return Ok(0);
                         }
-                        let mut on = alloc::vec![(h, signals::READABLE | signals::PEER_CLOSED)];
-                        if self.interactive {
-                            on.push((self.ctl, ctl::owner::ALL));
-                        }
-                        self.idle(&on, u64::MAX);
+                        self.idle(&[(h, signals::READABLE | signals::PEER_CLOSED)], u64::MAX);
                     }
                     Some(Status::PeerClosed) => return Ok(0),
                     _ => return Err(HostError::Other(String::from("read failed"))),
@@ -3115,7 +3342,7 @@ impl Host for Os {
                 return Err(no_memory());
             }
             self.keep_going();
-            self.pump(sys::clock_get() + 20);
+            self.pump(self.sleep_until(u64::MAX));
             for i in 0..bound {
                 self.unwatch(KEY_WAIT | i as u64);
             }
@@ -3280,32 +3507,10 @@ impl Host for Os {
             return TermIn::Interrupt;
         }
         loop {
-            if !self.watch(
-                self.tty,
-                signals::READABLE | signals::PEER_CLOSED,
-                KEY_WAIT | 1,
-            ) {
-                return TermIn::Gone;
-            }
-            let ctl_watched = self.watch(
-                self.ctl,
-                signals::READABLE | signals::PEER_CLOSED | ctl::owner::ALL,
-                KEY_WAIT | 2,
-            );
-            // (a background job may ask for a program, or write a redirected file, while the shell waits for a key: they are on the port too, and
-            // served as they come)
-            let w = self.pump(u64::MAX);
-            self.unwatch(KEY_WAIT | 1);
-            if ctl_watched {
-                self.unwatch(KEY_WAIT | 2);
-            }
-            if w != 0 && w != Status::TimedOut.code() {
-                return TermIn::Gone;
-            }
             // the terminal's news first: an interrupt is not typed text. (At the prompt the escape key is nothing: the shell's group is
             // never its target, and there is no job.)
             let news = self.owner_news();
-            if news & ctl::owner::HANGUP != 0 {
+            if self.hung || news & ctl::owner::HANGUP != 0 {
                 self.hung = true;
                 return TermIn::Gone;
             }
@@ -3323,23 +3528,26 @@ impl Host for Os {
                 self.late_interrupt = true;
                 return TermIn::Bytes(core::mem::take(&mut self.inbuf));
             }
-            let mut rb = [0u8; 16];
-            let c = sys::channel_read(
-                self.ctl,
-                rb.as_mut_ptr(),
-                rb.len(),
-                core::ptr::null_mut(),
-                0,
-            );
-            if c.status != 0 && !matches!(c.status(), Some(Status::ShouldWait)) {
-                return TermIn::Gone; // the console server closed the channel
-            }
             let mut buf = [0u8; 256];
             let r = sys::socket_read(self.tty, buf.as_mut_ptr(), buf.len());
             match r.status() {
                 Some(Status::Ok) if r.a1 > 0 => return TermIn::Bytes(buf[..r.a1].to_vec()),
                 Some(Status::Ok) | Some(Status::ShouldWait) => {}
                 _ => return TermIn::Gone,
+            }
+            if !self.watch(
+                self.tty,
+                signals::READABLE | signals::PEER_CLOSED,
+                KEY_WAIT | 1,
+            ) {
+                return TermIn::Gone;
+            }
+            // (a background job may ask for a program, or write a redirected file, while the shell waits for a key: they are on the
+            // port too, as is the terminal's news, and served as they come)
+            let w = self.pump(self.sleep_until(u64::MAX));
+            self.unwatch(KEY_WAIT | 1);
+            if w != 0 && w != Status::TimedOut.code() {
+                return TermIn::Gone;
             }
         }
     }
@@ -3368,6 +3576,7 @@ impl Host for Os {
     }
 
     fn pipeline(&mut self, foreground: bool) {
+        (self.background, self.background_job) = (!foreground, None);
         if self.job_control() {
             self.settle_terminal();
             self.stage_fg = foreground;
@@ -3416,6 +3625,7 @@ impl Host for Os {
     }
 
     fn job_list(&mut self) -> Vec<JobLine> {
+        self.serve();
         let mut out = Vec::new();
         let mut keep = Vec::new();
         for e in core::mem::take(&mut self.job_table) {
@@ -3435,12 +3645,7 @@ impl Host for Os {
                 .iter()
                 .all(|&p| !self.procs.contains_key(&p) || self.ended(p).is_some());
             if ended {
-                let mut status = 0;
-                for p in &e.pids {
-                    if let Some(h) = self.procs.remove(p) {
-                        status = self.reap(*p, h);
-                    }
-                }
+                let status = self.reap_job(&e.pids);
                 out.push(JobLine {
                     id: e.id,
                     run: JobRun::Done(status),
@@ -3533,19 +3738,12 @@ impl Host for Os {
     fn finished(&mut self) {
         self.resumed_job = None;
         (self.starting, self.early_int, self.unechoed) = (false, None, false);
-        // a program's redirected output arrives a moment after it ends: let the files be stored before the next command
-        let until = sys::clock_get() + 2000;
-        while self.has_pumps() && sys::clock_get() < until {
-            self.service_pumps();
-            if self.has_pumps() {
-                io::nap(2);
-            }
-        }
         self.settle_terminal();
         // (a Ctrl-C that reached the job is not the next command's)
         self.owner_news();
         self.interrupt = self.hung && !self.hung_said;
         self.go_raw();
+        self.drop_lone_eof();
     }
 
     fn kill(&mut self, pid: Pid) {
@@ -3559,8 +3757,10 @@ impl Host for Os {
 
     fn halt(&mut self) {
         // ask init to end the session, then wait to be stopped
-        sys::channel_write(self.init_ch, b"halt".as_ptr(), 4, core::ptr::null(), 0);
-        io::nap(5000);
+        if sys::channel_write(self.init_ch, b"halt".as_ptr(), 4, core::ptr::null(), 0).status == 0 {
+            // (the session is stopped, this shell with it, or whoever was asked lets go of the channel)
+            sys::object_wait(self.init_ch, signals::PEER_CLOSED, u64::MAX);
+        }
     }
 
     fn table(&self) -> Vec<(String, String)> {
@@ -3765,12 +3965,18 @@ pub fn app_main() -> i32 {
     let Ok(cwd) = root.open(b"home", flags::DIRECTORY, rights::READ | rights::ENUMERATE) else {
         return 4;
     };
-    // the process server: the shell waits for its programs by their handles, so it is told of no child's end; an interactive one is
+    // the process server: the shell waits for its programs' ends by their handles; an interactive one is
     // not ended by what is sent to its group (Ctrl-C's signals are its jobs' to take)
     let pidd = env.handle(Role::Process).unwrap_or(0);
     let mut own_pid = 0;
     if pidd != 0 {
-        let Ok(me) = rt::pid::hello_no_events(pidd) else {
+        // (an interactive shell is told of its programs' stops and goings on; a script's waits on their handles alone)
+        let hello = if ctl_ch.is_some() {
+            rt::pid::hello(pidd)
+        } else {
+            rt::pid::hello_no_events(pidd)
+        };
+        let Ok(me) = hello else {
             return 6;
         };
         own_pid = me.pid;
@@ -3782,6 +3988,13 @@ pub fn app_main() -> i32 {
             rt::pid::sets(pidd, 0, ignored, 0).ok();
         }
         if sys::port_bind(port, pidd, signals::READABLE | proto::pid::ASK, KEY_SIG).status != 0 {
+            return 5;
+        }
+    }
+    // (the terminal's news and events, for the shell's whole life)
+    if let Some(ctl) = ctl_ch {
+        let mask = signals::READABLE | signals::PEER_CLOSED | ctl::owner::ALL;
+        if sys::port_bind(port, ctl, mask, KEY_CTL).status != 0 {
             return 5;
         }
     }
@@ -3836,6 +4049,12 @@ pub fn app_main() -> i32 {
         consuming: 0,
         hung: false,
         hung_said: false,
+        news: 0,
+        stops: BTreeMap::new(),
+        job_news: Vec::new(),
+        done: BTreeMap::new(),
+        background: false,
+        background_job: None,
         spawn_grant: true,
         chains: shell_core::chains::Chains::new(),
         pending_broker: None,
