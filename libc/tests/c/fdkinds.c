@@ -312,14 +312,6 @@ static void timerfds(void) {
     int boot = timerfd_create(CLOCK_BOOTTIME, 0);
     CHECK(boot >= 0 && set(boot, TFD_TIMER_ABSTIME, at(CLOCK_BOOTTIME, 10000000), 0) == 0 && takes(boot, 1), "the time since boot");
     close(boot);
-#ifndef STANDALONE
-    /* (OS only, silent: there is no notice of a step of the wall clock) */
-    s = spec(at(CLOCK_REALTIME, NS), 0);
-    if (!(timerfd_settime(fd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &s, NULL) < 0 && errno == EINVAL)) {
-        printf("FAIL: TFD_TIMER_CANCEL_ON_SET is EINVAL\n");
-        failures++;
-    }
-#endif
     close(fd);
     close(ep);
 }

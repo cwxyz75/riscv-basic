@@ -6758,6 +6758,158 @@ fn a_wait_is_never_refused_for_memory() -> Outcome {
     Ok(())
 }
 
+/// WN6's caller: the channel end it calls on, what its call and its resume answered, and how many handles the resume took.
+static WN6_CH: AtomicU64 = AtomicU64::new(0);
+static WN6_STATUS: AtomicU64 = AtomicU64::new(u64::MAX);
+static WN6_ID: AtomicU64 = AtomicU64::new(0);
+static WN6_RESUMED: AtomicU64 = AtomicU64::new(u64::MAX);
+static WN6_HANDLES: AtomicU64 = AtomicU64::new(0);
+
+/// Answers the caller's first call with no handle: a new channel's first call takes the full path, which makes its end's room for calls, so that
+/// the next one can be hot.
+fn wn6_warm_up(server: u64) -> Outcome {
+    wait_signal(server, sig::READABLE, 5000, "the first request arrives")?;
+    let mut buf = [0u8; 8];
+    let request = sys::channel_read(server, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+    ensure_eq!(st(request), Some(S::Ok), "the first request");
+    let replied = sys::channel_reply(
+        server,
+        request.a3 as u64,
+        b"yes!".as_ptr(),
+        4,
+        core::ptr::null(),
+        0,
+    );
+    ensure_eq!(st(replied), Some(S::Ok), "the first reply");
+    Ok(())
+}
+
+/// WN6's server: reads the request, waits until the caller is asleep, answers with two events. The request's reply id.
+fn wn6_serve(server: u64) -> Result<u64, Detail> {
+    wait_signal(server, sig::READABLE, 5000, "the request arrives")?;
+    let mut buf = [0u8; 8];
+    let request = sys::channel_read(server, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+    ensure_eq!(st(request), Some(S::Ok), "the request");
+    let id = request.a3 as u64;
+    nap_ticks(8);
+    let events = [event()?, event()?];
+    let replied = sys::channel_reply(server, id, b"yes!".as_ptr(), 4, events.as_ptr(), 2);
+    ensure_eq!(st(replied), Some(S::Ok), "the reply");
+    Ok(id)
+}
+
+/// One WN6 call and what it must come to. `cold`: the hot path, sent to the full path's reply half by a reply buffer that cannot be written.
+fn wn6_round(cold: bool) -> Outcome {
+    let (client, server) = channel()?;
+    WN6_CH.store(client, Ordering::SeqCst);
+    WN6_STATUS.store(u64::MAX, Ordering::SeqCst);
+    WN6_RESUMED.store(u64::MAX, Ordering::SeqCst);
+    WN6_ID.store(0, Ordering::SeqCst);
+    let refusing = sweep_stat(203, 0) != 0;
+    let t = new_thread(wn6_caller, usize::from(cold))?;
+    if cold {
+        wn6_warm_up(server)?;
+    }
+    let id = wn6_serve(server)?;
+    let ended = wait_signal(
+        t,
+        sig::TERMINATED,
+        3000,
+        "the call returns with the heap refusing",
+    );
+    // (a caller that did not return is let go: it waits for memory)
+    sweep_stat(201, 0);
+    ended?;
+    let status = WN6_STATUS.load(Ordering::SeqCst) as i64;
+    if refusing || cold {
+        let want = if refusing {
+            S::NoMemory
+        } else {
+            S::InvalidArgs
+        };
+        ensure_eq!(status, i64::from(want.code()), "the call");
+        ensure_eq!(WN6_ID.load(Ordering::SeqCst), id, "the call is kept");
+        ensure_eq!(WN6_RESUMED.load(Ordering::SeqCst), 0, "the resume");
+    } else {
+        ensure_eq!(status, 0, "the call");
+    }
+    ensure_eq!(WN6_HANDLES.load(Ordering::SeqCst), 2, "both handles");
+    let mut buf = [0u8; 8];
+    let second = sys::channel_read(server, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+    ensure_eq!(
+        st(second),
+        Some(S::ShouldWait),
+        "the server saw one request"
+    );
+    sys::handle_close(t);
+    sys::handle_close(client);
+    sys::handle_close(server);
+    Ok(())
+}
+
+/// WN6 (acceptance): a call never waits for memory after its reply came: refused what it needs to take the reply, it returns NO_MEMORY with the
+/// call's id at once, and the resume takes the reply whole. The server sees one request. Twice: on the full path with every allocation of the
+/// caller refused from its wake on, and on the hot path's cold end, on the thread's own section with none to be had for the take. (Without
+/// `fault-alloc`, the same two calls unarmed.)
+fn a_call_never_waits_for_memory_after_its_reply_came() -> Outcome {
+    wn6_round(false)?;
+    wn6_round(true)?;
+    if sweep_stat(203, 0) != 0 {
+        println!("suite: a call was woken with the heap refusing");
+    }
+    Ok(())
+}
+
+/// One `channel_call`, refused from its wake on (a `fault-alloc` kernel; `cold`: see `wn6_round`); a call that is kept is resumed with memory.
+extern "C" fn wn6_caller(cold: usize) -> ! {
+    let client = WN6_CH.load(Ordering::SeqCst);
+    let req = 6u32.to_le_bytes();
+    let mut reply = [0u8; 8];
+    let mut got = [0u64; 2];
+    let mut args = CallArgs {
+        req_bytes: req.as_ptr() as u64,
+        req_handles: 0,
+        req_nbytes: 4,
+        req_nhandles: 0,
+        rep_bytes: reply.as_mut_ptr() as u64,
+        rep_handles: got.as_mut_ptr() as u64,
+        rep_max_bytes: 8,
+        rep_max_handles: 2,
+        deadline: sys::clock_get() + 5000,
+    };
+    if cold != 0 {
+        sys::channel_call(client, &args);
+        args.deadline = sys::clock_get() + 5000;
+        args.rep_bytes = 16;
+    }
+    if sweep_stat(203, 0) != 0 {
+        if cold != 0 {
+            sweep_stat(447, 1);
+        } else {
+            sweep_stat(444, 1);
+            sweep_stat(449, 0);
+        }
+    }
+    let r = sys::channel_call(client, &args);
+    sweep_stat(201, 0);
+    WN6_STATUS.store(r.status as i64 as u64, Ordering::SeqCst);
+    let mut taken = r.a2;
+    if r.status != S::Ok.code() && r.a3 != 0 {
+        WN6_ID.store(r.a3 as u64, Ordering::SeqCst);
+        args.rep_bytes = reply.as_mut_ptr() as u64;
+        let again = sys::channel_call_resume(client, r.a3 as u64, &args);
+        WN6_RESUMED.store(again.status as i64 as u64, Ordering::SeqCst);
+        taken = again.a2;
+    }
+    WN6_HANDLES.store(taken as u64, Ordering::SeqCst);
+    for h in got {
+        if h != 0 {
+            sys::handle_close(h);
+        }
+    }
+    sys::thread_exit(0)
+}
+
 /// A thread whose allocations are counted from the wake: armed never to fail, paused until the waker lets the count go.
 extern "C" fn wn3_counted_waiter(case: usize) -> ! {
     core::hint::black_box([0u8; 1024]);
@@ -42639,7 +42791,7 @@ extern "C" fn worker_toy_clock(arg: usize) -> ! {
             break;
         }
         TOY_REQS.fetch_add(1, Ordering::SeqCst);
-        let Ok(txid) = proto::clock::decode_request(&buf[..r.a1]) else {
+        let Ok((txid, _)) = proto::clock::decode_request(&buf[..r.a1]) else {
             break;
         };
         let rep = proto::clock::encode_reply(txid, 0, 42, proto::clock::quality::SYNCED).unwrap();
@@ -57245,6 +57397,17 @@ const RTC_BASE_NS: u64 = 1_907_755_200 * 1_000_000_000;
 
 /// A registry, a connection that can publish, and a clock service on `devmgr_ch`: (the view of `clock`, the processes).
 fn start_clockd(bi: u64, job_h: u64, devmgr_ch: u64) -> Result<(Fs, Vec<u64>), Detail> {
+    start_clockd_with(bi, job_h, devmgr_ch, None, prt::READ)
+}
+
+/// [`start_clockd`], with the clock page and the step event the service keeps, and a view with `rights` (`WRITE`: it may set the clock).
+fn start_clockd_with(
+    bi: u64,
+    job_h: u64,
+    devmgr_ch: u64,
+    clock: Option<(u64, u64)>,
+    rights: u32,
+) -> Result<(Fs, Vec<u64>), Detail> {
     let (off, len) = image_entry(bi, b"bin/registryd")?;
     let image = rt::spawn::ImageRef {
         vmo: bi,
@@ -57268,25 +57431,258 @@ fn start_clockd(bi: u64, job_h: u64, devmgr_ch: u64) -> Result<(Fs, Vec<u64>), D
         offset: off,
         len,
     };
-    let s = Startup::with(
-        &[b"clockd"],
-        &[],
-        &[],
-        &[(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
-    )
-    .unwrap();
+    let mut roles = vec![(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)];
+    let mut give = vec![devmgr_ch, publish.ch];
+    if let Some((page, step)) = clock {
+        roles.push((Role::Clock, 2));
+        roles.push((Role::ClockStep, 3));
+        for h in [page, step] {
+            give.push(ok(sys::handle_duplicate(h, Rights::SAME.0), "duplicate")?.a1 as u64);
+        }
+    }
+    let s = Startup::with(&[b"clockd"], &[], &[], &roles).unwrap();
     let clockd = image
         .spawn_in(
             &s.encode_inline().map_err(|_| msg_at(line!()))?,
-            &[devmgr_ch, publish.ch],
+            &give,
             job_h,
         )
         .map_err(|_| msg_at(line!()))?;
     let view = root
-        .view(&[b"clock"], prt::READ)
+        .view(&[b"clock"], rights)
         .map_err(|e| msg_e(e, line!()))?;
     root.close();
     Ok((view, vec![reg, clockd]))
+}
+
+/// SGN5: `ctest timers <case>` with a clock of its own: a device manager, a clock service that reads the RTC and keeps the clock page, and
+/// the program with the read-only page, the step event and `/svc/clock` (which it may set the clock through only if `may_set`).
+fn timers_with_a_clock(case: &[u8], may_set: bool) -> Result<(i64, Vec<u8>), Detail> {
+    ctest_with_a_clock(&[b"ctest", b"timers", case], may_set, 60_000)
+}
+
+/// [`timers_with_a_clock`], for any `ctest` command, with `/` (read-only) and `.` (`/tmp`) too and `ms` to end in.
+fn ctest_with_a_clock(args: &[&[u8]], may_set: bool, ms: u64) -> Result<(i64, Vec<u8>), Detail> {
+    use rt::clock::Clock;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let bi = boot_image_vmo()?;
+    let root_j = root_job()?;
+    let mj = job(root_j, u64::MAX, u64::MAX, u64::MAX)?;
+    sys::handle_close(root_j);
+    let (dm_mine, dm_theirs) = channel()?;
+    let mgr = spawn_devmgr(res, bi, dm_theirs, mj, mj)?;
+    let page = vmo(1)?;
+    let step = ok(sys::event_create(), "event_create")?.a1 as u64;
+    let rights = if may_set {
+        prt::READ | proto::file::rights::WRITE
+    } else {
+        prt::READ
+    };
+    let (mut view, mut procs) = start_clockd_with(bi, mj, dm_mine, Some((page, step)), rights)?;
+    procs.push(mgr);
+    // (the clock service has read the RTC and written the page once it answers)
+    let mut probe = view.clone_conn(rights).map_err(|e| msg_e(e, line!()))?;
+    let mut c = Clock::connect(&mut probe).map_err(|_| msg_at(line!()))?;
+    c.now(sys::clock_get() + 8000)
+        .map_err(|_| msg_at(line!()))?;
+    drop(c);
+    let page_view = ok(
+        sys::handle_duplicate(
+            page,
+            Rights::READ.0 | VmoRights::MAP.bits() | Rights::TRANSFER.0,
+        ),
+        "the read-only view",
+    )?
+    .a1 as u64;
+    let step_view = ok(
+        sys::handle_duplicate(
+            step,
+            Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
+        ),
+        "the event",
+    )?
+    .a1 as u64;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let (out_mine, out_theirs) = socket()?;
+    let (fsd, mut fsroot, _bi) = start_memfsd()?;
+    let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let dot = fsroot
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    // (the Open POSIX cases signal the children they fork: by a process server of the test's own, SGN7)
+    let pids = match args.get(1) {
+        Some(&b"pts") => Some(PidRig::start()?),
+        _ => None,
+    };
+    let mut reservation = match &pids {
+        Some(r) => Some(rt::pid::reserve(r.conn, 0).map_err(|e| pid_err(e, line!()))?),
+        None => None,
+    };
+    let mut give = vec![view.ch, out_theirs, page_view, step_view, slash.ch, dot.ch];
+    let mut roles = vec![(Role::Stdout, 1), (Role::Clock, 2), (Role::ClockStep, 3)];
+    if let Some(r) = reservation.as_mut() {
+        roles.push((Role::Process, give.len() as u32));
+        give.push(r.take_conn());
+    }
+    let s = Startup::with(args, &[], &[(b"/svc", 0), (b"/", 4), (b".", 5)], &roles).unwrap();
+    let p = image
+        .spawn_in(&s.encode_inline().map_err(|_| msg_at(line!()))?, &give, mj)
+        .map_err(|_| msg_at(line!()))?;
+    if let (Some(rig), Some(r)) = (&pids, reservation.as_mut()) {
+        rt::pid::bind(rig.conn, r.take_token(), p, None).map_err(|e| pid_err(e, line!()))?;
+    }
+    // (what it prints is read as it runs: the socket holds less than a group's transcript; a program silent for `ms` is stuck, and what it
+    // had said is printed)
+    let mut printed = Vec::new();
+    let mut said = String::new();
+    let mut buf = [0u8; 512];
+    loop {
+        let r = sys::socket_read(out_mine, buf.as_mut_ptr(), buf.len());
+        match st(r) {
+            Some(S::Ok) => {
+                printed.extend_from_slice(&buf[..r.a1]);
+                // (said as it comes: a long quiet run is not the boot's harness's stall, and a stuck one shows where)
+                said += &String::from_utf8_lossy(&buf[..r.a1]);
+                while let Some(at) = said.find('\n') {
+                    println!("{}", &said[..at]);
+                    said.drain(..=at);
+                }
+            }
+            Some(S::PeerClosed) => break,
+            Some(S::ShouldWait) => {
+                let w = sys::object_wait(
+                    out_mine,
+                    sig::READABLE | sig::PEER_CLOSED,
+                    sys::clock_get() + ms,
+                );
+                if w.status != 0 {
+                    sys::process_kill(p, 0);
+                    return Err(detail("the program stopped talking"));
+                }
+            }
+            other => ensure!(false, "read: {other:?}"),
+        }
+    }
+    wait_ended(p, ms)?;
+    procs.push(fsd);
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    sys::handle_close(out_mine);
+    drop(pids);
+    for h in procs {
+        sys::process_kill(h, 0);
+        wait_ended(h, 20_000)?;
+    }
+    sys::handle_close(mj);
+    sys::handle_close(res);
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    Ok((code, printed))
+}
+
+/// SGN5: the Open POSIX Test Suite's timer and clock cases (`pts.timers.list`), each in a forked child, with a clock of its own to set: every
+/// one passes, by its own verdict.
+fn open_posix_timer_and_clock_cases_pass() -> Outcome {
+    let (code, out) = ctest_with_a_clock(&[b"ctest", b"pts", b"timers"], true, 120_000)?;
+    let got = core::str::from_utf8(&out).map_err(|_| msg_at(line!()))?;
+    let mut failed = false;
+    for line in got.lines() {
+        let verdict = line.contains(": exit ") || line.contains(": ended ");
+        if verdict && !line.ends_with(": exit 0") {
+            failed = true;
+        }
+    }
+    let all = got.lines().any(|l| l == "pts: 93 of 93 passed");
+    ensure_eq!(code, 0, "ctest pts timers");
+    ensure!(!failed && all, "every case passes");
+    Ok(())
+}
+
+fn timers_check(got: (i64, Vec<u8>), code: i64, want: &str) -> Outcome {
+    if got.0 != code || got.1 != want.as_bytes() {
+        print_lines(&got.1);
+    }
+    ensure_eq!(got.0, code, "ctest timers");
+    ensure!(got.1 == want.as_bytes(), "the transcript");
+    Ok(())
+}
+
+/// SGN5: `alarm` ends a loop that makes no call (the default action, and a handler); the interval timers, `timer_create` in each way of
+/// being told; `fork` copies no timer and `exec` keeps the time left on `alarm`.
+fn alarm_stops_a_loop() -> Outcome {
+    let out = ctest_case_out(
+        &[b"ctest", b"timers", b"alarmloop"],
+        u64::MAX,
+        None,
+        true,
+        true,
+    )?;
+    // (-2000 - SIGALRM: the default action)
+    timers_check(out, -2014, "")?;
+    let out = ctest_case_out(&[b"ctest", b"timers", b"alarm"], u64::MAX, None, true, true)?;
+    timers_check(
+        out,
+        0,
+        "alarm: a loop with no call heard it\n\
+         setitimer: it repeats\n\
+         setitimer: ITIMER_PROF counts processor time\n\
+         timer_create: one signal for many expirations, the rest counted\n\
+         sigwait 0\n\
+         sigwait 1\n\
+         sigwait 2\n\
+         timer_create: sigwait takes it\n\
+         timer_create: a CPU-time clock runs with the processor\n\
+         timer_create: SIGEV_THREAD runs the function\n\
+         timer_create: SIGEV_NONE counts down\n\
+         timer_create: a thread's end fires nothing\n\
+         signalfd: a timer's signal and its value\n",
+    )?;
+    let out = ctest_case_out(&[b"ctest", b"timers", b"exec"], u64::MAX, None, true, true)?;
+    timers_check(
+        out,
+        0,
+        "fork: the child has no alarm\nexec: the program has the time left\n",
+    )
+}
+
+/// SGN5: a step of the wall clock wakes what sleeps until an absolute time, forwards and back.
+fn a_step_of_the_clock_wakes_an_absolute_sleeper_on_time() -> Outcome {
+    timers_check(
+        timers_with_a_clock(b"step", true)?,
+        0,
+        "a step forwards wakes clock_nanosleep\n\
+         a step forwards wakes sem_timedwait\n\
+         a step forwards wakes pthread_cond_timedwait\n\
+         a step forwards wakes timerfd\n\
+         a step backwards holds an absolute sleeper\n\
+         a step forwards fires a realtime timer\n\
+         a step cancels a timerfd that asked\n",
+    )
+}
+
+/// SGN5: `clock_gettime(CLOCK_REALTIME)`, `gettimeofday` and `time` read the clock page.
+fn the_wall_clock_costs_no_system_call() -> Outcome {
+    timers_check(
+        timers_with_a_clock(b"nocall", false)?,
+        0,
+        "the wall clock costs no system call: year 2030\n",
+    )
+}
+
+/// SGN5: the date is the host's (the harness's RTC), and a program whose view of `/svc/clock` is read-only may not set it.
+fn date_prints_the_hosts_day() -> Outcome {
+    timers_check(
+        timers_with_a_clock(b"date", false)?,
+        0,
+        "2030-06-15\nand it may not be set\n",
+    )
 }
 
 fn clock_service_reports_the_rtc() -> Outcome {
@@ -81440,6 +81836,10 @@ pub fn app_main() -> i32 {
             a_wait_is_never_refused_for_memory,
         ),
         (
+            "a_call_never_waits_for_memory_after_its_reply_came",
+            a_call_never_waits_for_memory_after_its_reply_came,
+        ),
+        (
             "a_woken_wait_makes_no_allocation",
             a_woken_wait_makes_no_allocation,
         ),
@@ -82535,6 +82935,11 @@ pub fn app_main() -> i32 {
         ("a_program_that_catches_nothing_has_no_signal_thread", a_program_that_catches_nothing_has_no_signal_thread),
         ("a_fault_in_the_signal_thread_ends_the_process", a_fault_in_the_signal_thread_ends_the_process),
         ("a_c_programs_fault_handlers_are_as_the_hosts", a_c_programs_fault_handlers_are_as_the_hosts),
+        ("open_posix_timer_and_clock_cases_pass", open_posix_timer_and_clock_cases_pass),
+        ("alarm_stops_a_loop", alarm_stops_a_loop),
+        ("a_step_of_the_clock_wakes_an_absolute_sleeper_on_time", a_step_of_the_clock_wakes_an_absolute_sleeper_on_time),
+        ("the_wall_clock_costs_no_system_call", the_wall_clock_costs_no_system_call),
+        ("date_prints_the_hosts_day", date_prints_the_hosts_day),
         ("a_spinning_thread_runs_a_handler", a_spinning_thread_runs_a_handler),
         ("two_threads_signalling_a_third_lose_nothing", two_threads_signalling_a_third_lose_nothing),
         ("a_signal_between_the_check_and_the_sleep_is_not_lost", a_signal_between_the_check_and_the_sleep_is_not_lost),
@@ -84516,7 +84921,8 @@ pub fn app_main() -> i32 {
     ];
     // Shard `f` (9) was 86 mid-sized tests (about a third stay; the rest are shard `m`) of what was left of shard `a` (the streams epic's gate, run 51744664572: smoke a was cancelled at its 10 minutes; 91 of a's 249 s on a developer's machine).
     // The list is in `scripts/os_boot_test.py` too. None of them is a test whose marker the boot script looks for in shard `a`.
-    const SHARD_F: [&str; 27] = [
+    const SHARD_F: [&str; 28] = [
+        "open_posix_timer_and_clock_cases_pass",
         "a_net_request_lends_its_priority_to_the_stack",
         "servers_a_test_leaves_do_not_use_up_the_cells",
         "two_shells_append_to_one_log",
@@ -85015,7 +85421,7 @@ pub fn app_main() -> i32 {
     ];
     // Shard `m` (15) is the tests of what was shard `f` that run after its longest, all but the first 16 s of them (the sockets epic's gate, 2026-12-28: smoke f ran 587 of its 600 s).
     // The list is in `scripts/os_boot_test.py` too.
-    const SHARD_M: [&str; 91] = [
+    const SHARD_M: [&str; 95] = [
         "a_spinning_thread_runs_a_handler",
         "two_threads_signalling_a_third_lose_nothing",
         "a_signal_between_the_check_and_the_sleep_is_not_lost",
@@ -85107,6 +85513,10 @@ pub fn app_main() -> i32 {
         "a_program_that_catches_nothing_has_no_signal_thread",
         "a_fault_in_the_signal_thread_ends_the_process",
         "a_c_programs_fault_handlers_are_as_the_hosts",
+        "alarm_stops_a_loop",
+        "a_step_of_the_clock_wakes_an_absolute_sleeper_on_time",
+        "the_wall_clock_costs_no_system_call",
+        "date_prints_the_hosts_day",
     ];
     /// The names of the Kernel tests, one per line (comments start with `#`); the harness reads the same file.
     const KERNEL_TESTS: &str = include_str!("../../ktests.txt");

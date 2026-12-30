@@ -155,7 +155,7 @@ pub fn sleep(word: &AtomicU32, seen: u32, until: u64) {
     }
 }
 
-/// The event that says what a set's port binds has changed (a child was started, an alarm was set): each set of a process with
+/// The event that says what a set's port binds has changed (a child was started): each set of a process with
 /// threads binds it, edge-triggered. 0: not made.
 static BELL_EVENT: AtomicU64 = AtomicU64::new(0);
 pub const BELL: u32 = 1 << 24; // (a user bit of the event)

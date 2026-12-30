@@ -774,6 +774,32 @@ pub struct Answer {
     /// The thread that makes this call's reads (CALL3): a read that takes a `channel_call` request records it in the call's record (`CallState::Read`), so that a
     /// resumed call lends its priority to it again. Set by the call's entry for a `channel_read`; 0 (the default) means no thread is known.
     reader: Tid,
+    /// Whether there is room for the notes a `channel_call`'s reply take can make (WN6).
+    room: ReplyRoom,
+    /// A reply's take was refused for that room (WN6): [`Answer::take_refused`] reads it.
+    refused: bool,
+}
+
+/// What an answer has for the notes of a reply's take (WN6): up to `MAX_MSG_HANDLES` removed handles and references.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplyRoom {
+    /// The room is there, or is made as it is needed (a caller's own answer, a section fitted for its call).
+    Made,
+    /// The section gave its room back for a sleep ([`Section::idle`]) and has not been fitted since: only a reply with no handle is taken.
+    Given,
+    /// A thread's own section: room for four notes, so no reply is ever taken on it.
+    Own,
+}
+
+impl ReplyRoom {
+    /// Whether a reply with `handles` handles may be taken: a take can make a note and a reference for each, and no note may find no room.
+    pub(crate) fn takes(self, handles: usize) -> bool {
+        match self {
+            ReplyRoom::Made => true,
+            ReplyRoom::Given => handles == 0,
+            ReplyRoom::Own => false,
+        }
+    }
 }
 
 impl Default for Answer {
@@ -796,6 +822,8 @@ impl Answer {
             call_registered: false,
             call_id: 0,
             release: ChunkVec::new(),
+            room: ReplyRoom::Made,
+            refused: false,
             flush: 0,
             reader: 0,
         }
@@ -848,6 +876,27 @@ impl Answer {
     /// The pager to flush now (its slot plus one; 0: none), taken: the caller flushes it with no lock held.
     pub fn take_flush(&mut self) -> u32 {
         core::mem::take(&mut self.flush)
+    }
+
+    /// The room a reply's take finds here (WN6).
+    pub(crate) fn reply_room(&self) -> ReplyRoom {
+        self.room
+    }
+
+    /// A reply's take was refused for want of room (WN6).
+    pub(crate) fn note_refused(&mut self) {
+        self.refused = true;
+    }
+
+    /// Whether a reply's take was refused for want of room since [`Answer::clear_refused`] (WN6): the call is not to be kept for it yet, the kernel
+    /// makes the room once first.
+    pub fn take_refused(&self) -> bool {
+        self.refused
+    }
+
+    /// The refusal is acted on.
+    pub fn clear_refused(&mut self) {
+        self.refused = false;
     }
 
     /// The references the call could not give back, for the full path to release (`Registry::release`).
@@ -947,7 +996,7 @@ impl Answer {
         if self.notify.is_empty() {
             self.notify = Notify::default();
         }
-        // (the room for removed-handle notes and references owed, which a section's call refits when it wakes (`Section::fit_call`): a sleeper holds only the section itself)
+        // (the room for removed-handle notes and references owed, which a section's call refits when it has a reply to take, WN6, `Section::fit_call`: a sleeper holds only the section itself)
         if self.gone.is_empty() {
             self.gone = ChunkVec::default();
         }
@@ -1021,6 +1070,7 @@ impl Section {
         let mut s = crate::fbox::FBox::try_new_with(Section::new).map_err(|_| NoMem)?;
         s.own_of_thread = true;
         s.ans.own = false;
+        s.ans.room = ReplyRoom::Own;
         s.ans.gone.try_reserve(OWN_NOTES).map_err(|_| NoMem)?;
         s.ans.release.try_reserve(OWN_NOTES).map_err(|_| NoMem)?;
         Ok(s)
@@ -1092,7 +1142,16 @@ impl Section {
     /// notes of the biggest section. Allocates only to grow; `Err`: no memory (the call takes the legacy path).
     pub fn fit_call<T: Object>(&mut self, shared: &Shared<T>) -> Result<(), NoMem> {
         self.ans.fit(shared)?;
-        self.fit_gone()
+        self.fit_gone()?;
+        if !self.own_of_thread {
+            self.ans.room = ReplyRoom::Made;
+        }
+        Ok(())
+    }
+
+    /// Whether the section gave its room back for a sleep and has not been fitted since (WN6).
+    pub fn room_given(&self) -> bool {
+        self.ans.room == ReplyRoom::Given
     }
 
     /// The call is about to sleep: its room for wakes goes back to the heap until it wakes (`Answer::shrink_room`). A thread's own section keeps what
@@ -1100,12 +1159,14 @@ impl Section {
     pub fn idle(&mut self) {
         if !self.own_of_thread {
             self.ans.shrink_room();
+            self.ans.room = ReplyRoom::Given;
         }
     }
 
     /// Empty the section for the next call (its room stays): what a finished call leaves is none of the next call's.
     pub fn clear_call(&mut self) {
         self.ans.clear();
+        self.ans.refused = false;
         self.dying = crate::dying::Dying::new();
         self.short = false;
     }
@@ -3345,13 +3406,18 @@ impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
         self.obs_register_rec(rec, obj, kind, via)
     }
 
+    /// Whether the call is on a thread's own section ([`Section::new_own`]).
+    pub fn on_own_section(&self) -> bool {
+        self.sec.own_of_thread
+    }
+
     /// The call is about to sleep (a registered waiter): the room its section holds for wakes goes back (`Section::idle`), so that the threads asleep in calls hold none.
     pub fn obs_idle(&mut self) {
         self.sec.idle();
     }
 
-    /// The call is awake: the room for the wakes it may make is made again. `Err`: the heap has none now; the kernel's caller waits for the memory and tries again (no lock is
-    /// held across the sleep), so a removed-handle note the rest of the call makes always has its room (K22).
+    /// The call is awake: the room for the wakes and notes it may make is made again, once (WN6; no lock is held). `Err`: the heap has none now, and
+    /// a reply that needs the room is not taken ([`Answer::take_refused`]), so a removed-handle note the rest of the call makes always has its room (K22).
     ///
     /// # Errors
     /// `NoMem` when the heap has no room for the section's buffers.
