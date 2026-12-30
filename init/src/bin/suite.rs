@@ -67887,8 +67887,8 @@ fn serve_spawns(
     ch: u64,
     image: rt::spawn::ImageRef,
     j: u64,
-    // (a `Signal` request is passed on there, as a shell passes one to its program; with none it is NOT_FOUND)
-    signals_to: Option<u64>,
+    // (the process server's starter connection, for a program that was given one: what it starts is bound there, as the launcher binds)
+    pidd: Option<u64>,
 ) -> Result<u32, Detail> {
     let mut buf = vec![0u8; proto::spawn::MAX_BYTES];
     let mut served = 0;
@@ -67931,29 +67931,6 @@ fn serve_spawns(
                 block = b;
                 head.with_strings(&block).map_err(|_| msg_at(line!()))?
             }
-            // (`kill(SIGCONT)` of a child also asks the shell to run its handler: none here has one)
-            Ok(proto::spawn::Message::Signal { txid, sig, .. }) => {
-                let status = match signals_to {
-                    None => proto::file::status::NOT_FOUND,
-                    Some(to) => {
-                        let b = [sig as u8];
-                        ensure_eq!(
-                            sys::channel_write(to, b.as_ptr(), 1, core::ptr::null(), 0).status,
-                            0,
-                            "the signal passed on"
-                        );
-                        0
-                    }
-                };
-                let m = proto::spawn::encode_reply(txid, status, 0).unwrap();
-                // (the program calls: its reply goes to its call by the reply id the read gave, CALL2)
-                ensure_eq!(
-                    rt::service::answer(ch, r.a3 as u64, &m, &[]).status,
-                    0,
-                    "the signal reply"
-                );
-                continue;
-            }
             _ => return Err(msg_at(line!())),
         };
         let nhs = req.handle_count();
@@ -67963,10 +67940,17 @@ fn serve_spawns(
             "three streams and the bundle"
         );
         let mut roles = vec![(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)];
-        let next = proto::spawn::HANDLES as u32;
-        // (the bundle of descriptors follows the three, then the strings: passed on unread, DSC2)
+        let mut next = proto::spawn::HANDLES;
+        // (the bundle of descriptors follows the three, then the registration's two, then the strings: passed on unread, DSC2)
         if req.bundle {
-            roles.push((Role::Descriptors, next));
+            roles.push((Role::Descriptors, next as u32));
+            next += 1;
+        }
+        let mut give: Vec<u64> = hs[..nhs].to_vec();
+        let mut token = None;
+        if req.pid {
+            roles.push((Role::Process, next as u32));
+            token = Some(give.remove(next + 1));
         }
         let s = startup_of_vecs(
             req.args.clone().map(|a| a.to_vec()).collect(),
@@ -67975,17 +67959,26 @@ fn serve_spawns(
             roles,
         );
         // (strings over the inline limit go in a VMO charged to the child's job, as the shell does)
-        let (bytes, give) =
-            rt::startup::pack(&s, fv64(&hs[..nhs]), j).map_err(|_| msg_at(line!()))?;
+        let (bytes, give) = rt::startup::pack(&s, fv64(&give), j).map_err(|_| msg_at(line!()))?;
         let p = image.spawn_in(&bytes, &give, j).map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn {served}: {e:?}"));
             d
         })?;
+        let registered = match (token, pidd) {
+            (Some(token), Some(conn)) => {
+                Some(rt::pid::bind(conn, token, p, None).map_err(|e| pid_err(e, line!()))?)
+            }
+            (Some(token), None) => {
+                sys::handle_close(token);
+                None
+            }
+            _ => None,
+        };
         // (`exitsame` children all get one pid: two number spaces, a shell's and `fork`'s, can give the same)
         let pid = match req.args.clone().nth(2) {
             Some(a) if a == b"exitsame" => 77,
-            _ => sys::koids(p).a1 as u32,
+            _ => registered.unwrap_or(sys::koids(p).a1 as u32),
         };
         let m = proto::spawn::encode_reply(req.txid, 0, pid).unwrap();
         ensure_eq!(
@@ -68012,11 +68005,11 @@ fn a_c_program_waits_for_200_children_by_events() -> Outcome {
         "two children with one pid: 1\nkill goes to the one still running: 1\nboth are waited for: exited 1, killed 1\nthen ECHILD: 1\n",
         2,
     )?;
-    // no object left for the signal port: a wait that needs it is refused, and a child that cannot be watched is not started
+    // no object left for a port: a wait that needs one is refused, and a child that cannot be started is refused
     children_run(
         &[b"ctest", b"children", b"nomem"],
         100,
-        "out of objects: 1\na wait on two that must hear signals too is refused: 1\na read of one needs no object for its signals, and the alarm ends it: 1\na wait for a signal alone sleeps until the alarm: 1\na child that cannot be watched is not started: 1\nand is no child: 1\n",
+        "out of objects: 1\na wait on two that must hear signals too is refused: 1\na read of one needs no object for its signals, and the alarm ends it: 1\na wait for a signal alone sleeps until the alarm: 1\na child that cannot be started is refused, and is no child: 1\nit starts once its descriptors fit, and is waited for: 1\n",
         1,
     )
 }
@@ -69010,16 +69003,24 @@ fn started_run_in(
     let kids = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let (out_mine, out_theirs) = socket()?;
     let (spawn_mine, spawn_theirs) = channel()?;
-    // (the signal channel a shell gives its programs; only `fdkinds`' children have something sent on it)
-    let (sig_mine, sig_theirs) = channel()?;
     let mut roles = vec![(Role::Stdout, 0), (Role::ServiceSpawn, 1)];
     let mut give = vec![out_theirs, spawn_theirs];
-    let fdkinds = args.get(1) == Some(&&b"fdkinds"[..]);
-    if fdkinds || args.last() == Some(&&b"nomem"[..]) {
-        roles.push((Role::SignalChannel, 2));
-        give.push(sig_theirs);
+    // (the tests whose programs signal what they did not start, or are waited for by events, are given a PID by a process server of the
+    // test's own; the others run as a program no one registered)
+    let registered = args.get(1) == Some(&&b"fdkinds"[..])
+        || args.get(1) == Some(&&b"children"[..]) && args.get(2) != Some(&&b"samepid"[..]);
+    let pids = if registered {
+        Some(PidRig::start()?)
     } else {
-        sys::handle_close(sig_theirs);
+        None
+    };
+    let mut reservation = match &pids {
+        Some(r) => Some(rt::pid::reserve(r.conn, 0).map_err(|e| pid_err(e, line!()))?),
+        None => None,
+    };
+    if let Some(r) = reservation.as_mut() {
+        roles.push((Role::Process, 2));
+        give.push(r.take_conn());
     }
     let s = startup_of_vecs(
         args.iter().map(|a| a.to_vec()).collect(),
@@ -69038,19 +69039,24 @@ fn started_run_in(
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
             d
         })?;
+        if let (Some(rig), Some(r)) = (&pids, reservation.as_mut()) {
+            rt::pid::bind(rig.conn, r.take_token(), p, None).map_err(|e| pid_err(e, line!()))?;
+        }
         // (its output is a few kilobytes at most, which the socket holds while the spawns are served)
-        let spawned = serve_spawns(spawn_mine, kid, kids, fdkinds.then_some(sig_mine));
+        let spawned = serve_spawns(spawn_mine, kid, kids, pids.as_ref().map(|r| r.conn));
         sys::handle_close(spawn_mine);
         let spawned = spawned?;
         let got = read_to_end(out_mine)?;
         wait_ended(p, 30_000_000_000)?;
-        sys::handle_close(sig_mine);
         let code = sys::process_exit_code(p).a1 as i64;
         sys::handle_close(p);
         sys::handle_close(out_mine);
         Ok((spawned, got, code))
     };
-    let (spawned, got, code) = match run() {
+    let ran = run();
+    // (the server ends first: it holds a handle on each process, which the jobs' counts are read after)
+    drop(pids);
+    let (spawned, got, code) = match ran {
         Ok(r) => r,
         Err(e) => {
             sys::job_kill(j, -1);
@@ -69060,7 +69066,6 @@ fn started_run_in(
                 sys::handle_close(p);
             }
             sys::handle_close(out_mine);
-            sys::handle_close(sig_mine);
             let _ = job_settled_within(j, R::Processes, 0, 30_000);
             let _ = job_settled_within(kids, R::Processes, 0, 30_000);
             sys::handle_close(j);
@@ -73504,8 +73509,8 @@ fn sigwait_waits_for_the_raise_with_no_tick() -> Outcome {
     Ok(())
 }
 
-/// NR13 (8): a call to the shell waits for its reply, with no deadline of the library's own: `kill` of a pid that is no child goes to the shell, which here answers
-/// after 31 s (the library used to give up at 30 s with ETIMEDOUT). The program is still waiting when the reply is sent, and `kill` then succeeds.
+/// NR13 (8): a call to the shell waits for its reply, with no deadline of the library's own: `posix_spawn` asks the shell, which here answers
+/// after 31 s that there is no such program (the library used to give up at 30 s with ETIMEDOUT). The program is still waiting when the reply is sent, and its `posix_spawn` then says ENOENT.
 fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
@@ -73517,15 +73522,17 @@ fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let (shell, theirs) = channel()?;
+    // (a start passes the three standard streams)
+    let (mine, stream) = socket()?;
     let s = Startup::with(
         &[b"ctest", b"fork", b"shellwait"],
         &[],
         &[],
-        &[(Role::ServiceSpawn, 0)],
+        &[(Role::ServiceSpawn, 0), (Role::Stdin, 1), (Role::Stdout, 1)],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let p = image.spawn_in(&bytes, &[theirs], j).map_err(|e| {
+    let p = image.spawn_in(&bytes, &[theirs, stream], j).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
         d
@@ -73538,13 +73545,23 @@ fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
         );
         ensure_eq!(w.status, 0, "the program's request");
         let mut buf = vec![0u8; proto::spawn::MAX_BYTES];
-        let rd = sys::channel_read(shell, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+        let mut hs = [0u64; proto::spawn::MAX_HANDLES];
+        let rd = sys::channel_read(
+            shell,
+            buf.as_mut_ptr(),
+            buf.len(),
+            hs.as_mut_ptr(),
+            hs.len(),
+        );
         ensure_eq!(rd.status, 0, "the request is read");
-        let Ok(proto::spawn::Message::Signal { txid, .. }) =
-            proto::spawn::decode_message(&buf[..rd.a1])
+        for &h in &hs[..rd.a2] {
+            sys::handle_close(h);
+        }
+        let Ok(proto::spawn::Message::Spawn(req)) = proto::spawn::decode_message(&buf[..rd.a1])
         else {
             return Err(msg_at(line!()));
         };
+        let txid = req.txid;
         // (past the 30 s the library used to wait: the program is still there, waiting)
         nap(31_000)?;
         let alive = sys::object_signals(p).a1 as u32 & signals::TERMINATED == 0;
@@ -73552,7 +73569,7 @@ fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
             alive,
             "the program gave up its call before the shell answered"
         );
-        let m = proto::spawn::encode_reply(txid, 0, 0).unwrap();
+        let m = proto::spawn::encode_reply(txid, proto::file::status::NOT_FOUND, 0).unwrap();
         ensure_eq!(
             rt::service::answer(shell, rd.a3 as u64, &m, &[]).status,
             0,
@@ -73562,7 +73579,7 @@ fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
         ensure_eq!(
             sys::process_exit_code(p).a1 as i64,
             0,
-            "kill succeeded: the call was answered"
+            "posix_spawn was answered: ENOENT"
         );
         Ok(())
     })();
@@ -73571,6 +73588,7 @@ fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
     }
     sys::handle_close(p);
     sys::handle_close(shell);
+    sys::handle_close(mine);
     let _ = job_settled_within(j, R::Processes, 0, 30_000);
     sys::handle_close(j);
     sys::handle_close(root);
