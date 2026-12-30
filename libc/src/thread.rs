@@ -426,6 +426,7 @@ pub unsafe extern "C" fn pthread_join(th: PthreadT, retval: *mut *mut c_void) ->
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_detach(th: PthreadT) -> c_int {
+    let _entry = crate::sig::enter();
     let t = th as *mut Tcb;
     // (the thread's stack is the kernel's to free; its TCB is freed by whoever comes second: see `exit_thread`)
     let old = (*t).posix.state.fetch_or(DETACHED, Ordering::SeqCst);
@@ -1604,6 +1605,7 @@ pub extern "C" fn pthread_key_delete(key: u32) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_setspecific(key: u32, value: *const c_void) -> c_int {
+    let _entry = crate::sig::enter();
     let t = tcb();
     if t.is_null() {
         return EINVAL;

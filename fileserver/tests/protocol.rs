@@ -1082,6 +1082,15 @@ fn a_clone_of_a_read_only_directory_keeps_the_rights_of_the_connection() {
         f.open(clone, "new", fl::CREATE, pr::WRITE),
         Err(Status::AccessDenied.code())
     );
+    for (what, o, a, payload) in [
+        ("mkdir", op::MKDIR, 0, &b"new"[..]),
+        ("unlink", op::UNLINK, 0, b"file"),
+        ("rename", op::RENAME, 4, b"filenew"),
+        ("symlink", op::SYMLINK, 3, b"newfile"),
+    ] {
+        let r = f.call(clone, o, 0, 0, a, 0, payload, None).unwrap();
+        assert_eq!(r.status, Status::AccessDenied.code(), "{what}");
+    }
     // an `Open` with an empty path is a clone too
     f.open(acct, "", fl::DIRECTORY, pr::WRITE).unwrap();
     // and more rights than the connection has are refused as ever

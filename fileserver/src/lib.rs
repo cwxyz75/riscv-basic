@@ -2041,7 +2041,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         }
         // Asking to write something read-only is refused (rights only shrink, and a read-only node never grants WRITE or CREATE).
         // A clone of a directory connection (an empty path) asks the node nothing: it is the same node with equal or fewer rights
-        // (S4-SPEC section 4), and the rights of the connection it comes from may be an account root's, which are nominal (below).
+        // (S4-SPEC section 4), and the rights of the connection it comes from may be an account root's, which are nominal (see `ACCOUNT`).
         let same_rights = same_rights || (path.is_empty() && is_dir);
         let readonly = match self.backend.is_readonly(target) {
             Ok(r) => r,
