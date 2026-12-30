@@ -1439,7 +1439,9 @@ def check_records_append_only():
     try:
         base = subprocess.run(["git", "merge-base", "HEAD", "origin/main"], cwd=ROOT, capture_output=True, text=True,
                               check=True).stdout.strip()
-        diff = subprocess.run(["git", "diff", "--no-renames", "--diff-filter=MD", "-U0", base, "--", "docs/records"],
+        # (`done.md-e` is no record: a stray backup of `sed -i -e` that was committed by mistake in #905, so that deleting it is allowed)
+        diff = subprocess.run(["git", "diff", "--no-renames", "--diff-filter=MD", "-U0", base, "--", "docs/records",
+                               ":(exclude)docs/records/done.md-e"],
                               cwd=ROOT, capture_output=True, text=True, check=True).stdout
     except (subprocess.CalledProcessError, FileNotFoundError):
         return []  # no git or no origin/main (a shallow CI checkout): nothing to compare with

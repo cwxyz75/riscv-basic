@@ -35,6 +35,7 @@ pub unsafe extern "C" fn fstatat(
 
 #[no_mangle]
 pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, _flags: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     // (`AT_REMOVEDIR` or not: `rmdir` is `unlink` here, the server tells a directory from a file)
     at(dirfd, path, fd::unlink_b)
 }
