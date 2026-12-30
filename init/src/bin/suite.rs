@@ -308,6 +308,27 @@ impl LockTakes {
         Ok((raw.hart == own.hart).then_some((own, raw)))
     }
 
+    /// As `bracket`, for one class alone, over `f` and then `hold`: `(the takes the readings cost by themselves, the raw takes around the two)`. A few
+    /// calls of its own against `bracket`'s hundreds, so it is short against a time slice. A reading between the two says that `f` ran on the hart of
+    /// the outer ones, however long `hold` is; its own section is in both figures.
+    fn bracket_one(
+        class: usize,
+        f: &mut dyn FnMut() -> Outcome,
+        hold: &mut dyn FnMut(),
+    ) -> Result<Option<(u64, u64)>, Detail> {
+        let read = || Self::read(310, class);
+        let a = read();
+        let b = read();
+        let c = read();
+        f()?;
+        let d = read();
+        hold();
+        let e = read();
+        let hart = |v: u64| v >> 48;
+        let same = [b, c, d, e].iter().all(|v| hart(*v) == hart(a));
+        Ok((same && e != u64::MAX).then(|| (2 * (b - a), e - c)))
+    }
+
     /// The element-wise least of two deltas: extra takes from the hart's other work (a tick, a tail, another thread) only add, to the bracket and to
     /// its calibration alike, so the least of each over several attempts converges on the true value.
     fn least(self, other: &LockTakes) -> LockTakes {
@@ -35875,51 +35896,87 @@ fn a_reply_wakes_only_its_caller() -> Outcome {
 /// runs the path), so a wake adds no section; the answer of the section is taken at its end, in the section itself.
 fn waking_a_waiter_takes_no_object_section_of_its_own() -> Outcome {
     let ev = event()?;
-    ANOTHER_STATUS.store(99, Ordering::SeqCst);
-    let mut least: [Option<(LockTakes, LockTakes)>; 2] = [None, None];
+    let mine = ok(sys::thread_sched(0), "the THREAD topic")?.a1 as u32 & 0xff;
+    ensure!(mine > 1, "the suite runs above the lowest priority");
+    // The count is the hart's, so the woken waiter must not run inside the bracket (T413: at one hart its thread end is three takes of `OBJ`). It is
+    // made below this thread's priority. Under the round-robin class priority orders nothing: there the bracket is made at the start of a fresh
+    // slice, and is short.
+    let rr = sys::debug_stat(127) == 1;
+    let mut signal = || {
+        ok(sys::object_signal(ev, 0, 1 << 24), "signal")?;
+        ok(sys::object_signal(ev, 1 << 24, 0), "clear")?;
+        Ok(())
+    };
+    // After the signal, where priority holds the waiter off: more than a time slice on the hart (25 ms, the slice is 10), so that a waiter that
+    // could take the hart would do so in every attempt, and not only on a slow host.
+    let mut hold = || {
+        let from = sys::clock_ns();
+        while !rr && sys::clock_ns() < from + 25_000_000 {
+            core::hint::spin_loop();
+        }
+    };
+    let mut counted = || -> Result<Option<(u64, u64)>, Detail> {
+        if rr {
+            nap(1)?;
+        }
+        LockTakes::bracket_one(LockTakes::OBJ, &mut signal, &mut hold)
+    };
+    let mut least: [Option<(u64, u64)>; 2] = [None, None];
     for _ in 0..8 {
         // a signal and a clear that wake nobody
-        let none = LockTakes::bracket(&mut || {
-            ok(sys::object_signal(ev, 0, 1 << 24), "signal")?;
-            ok(sys::object_signal(ev, 1 << 24, 0), "clear")?;
-            Ok(())
-        })?;
+        let none = counted()?;
         // the same with a waiter asleep on it (it is woken by the signal and ends)
         ANOTHER_STATUS.store(99, Ordering::SeqCst);
-        let t = new_thread(waiter_through_one_handle, ev as usize)?;
-        nap_ticks(3);
-        let one = LockTakes::bracket(&mut || {
-            ok(sys::object_signal(ev, 0, 1 << 24), "signal")?;
-            ok(sys::object_signal(ev, 1 << 24, 0), "clear")?;
-            Ok(())
-        })?;
+        let rec = rt::SpawnArgs {
+            entry: waiter_through_one_handle as *const () as usize as u64,
+            flags: rt::abi::spawn::CALLER_STACK,
+            sp: own_stack()?,
+            arg: ev,
+            priority: mine - 1,
+            ..rt::SpawnArgs::default()
+        };
+        let t = ok(sys::thread_spawn(me()?, &rec), "thread_spawn")?.a1 as u64;
+        // (asleep on this object before the signal; a nap lets it run, which a yield does not)
+        let until = sys::clock_get() + 5_000;
+        while sys::debug_stat2(441, ev) != 1 {
+            ensure!(
+                sys::clock_get() < until,
+                "the waiter is asleep on the event"
+            );
+            nap_ticks(1);
+        }
+        let one = counted()?;
         nap_ticks(2);
         sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 500);
         sys::handle_close(t);
+        ensure_eq!(
+            ANOTHER_STATUS.load(Ordering::SeqCst),
+            0,
+            "the signal woke the waiter"
+        );
         for (slot, got) in least.iter_mut().zip([none, one]) {
             let Some((own, raw)) = got else { continue };
             *slot = Some(match *slot {
-                Some((o, r)) => (o.least(&own), r.least(&raw)),
+                Some((o, r)) => (o.min(own), r.min(raw)),
                 None => (own, raw),
             });
         }
-        let net = |k: usize| least[k].map(|(o, r)| LockTakes::net(&r, &o).takes(LockTakes::OBJ));
+        let net = |k: usize| least[k].map(|(o, r)| r.saturating_sub(o));
         if net(0).is_some() && net(0) == net(1) {
             break;
         }
     }
-    let [Some(none), Some(one)] = least.map(|l| l.map(|(o, r)| LockTakes::net(&r, &o))) else {
+    let [Some(none), Some(one)] = least.map(|l| l.map(|(o, r)| r.saturating_sub(o))) else {
         return Err(detail("no attempt stayed on one hart"));
     };
-    let line = alloc::format!(
-        "wob2: object_signal pair: {} OBJ takes with no waiter, {} with one",
-        none.takes(LockTakes::OBJ),
-        one.takes(LockTakes::OBJ)
-    );
+    // (the signal itself is counted: nothing against nothing would prove nothing)
+    ensure!(none > 0, "no take of OBJ counted for a signal");
+    let line =
+        alloc::format!("wob2: object_signal pair: {none} OBJ takes with no waiter, {one} with one");
     sys::debug_write(line.as_bytes());
     ensure_eq!(
-        one.takes(LockTakes::OBJ),
-        none.takes(LockTakes::OBJ),
+        one,
+        none,
         "OBJ takes of a signal that wakes a waiter and of one that wakes nobody"
     );
     sys::handle_close(ev);
