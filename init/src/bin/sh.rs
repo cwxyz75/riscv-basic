@@ -3269,6 +3269,9 @@ impl Host for Os {
     }
 
     fn notices(&mut self) {
+        // (before the prompt: a line typed once the prompt is out must not meet the console server's line editor, which would echo it
+        // and then the shell again. A command that failed to start has left the terminal cooked)
+        self.go_raw();
         if self.job_control() {
             self.serve();
             self.tell_jobs();
