@@ -966,6 +966,7 @@ fn take(
                     cancel_on_set: *cancel_on_set,
                     cancelled: *cancelled,
                     next: Some(*next).filter(|&n| n != 0),
+                    handed: false,
                 },
             ));
             return Ok(());

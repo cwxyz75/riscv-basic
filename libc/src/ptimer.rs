@@ -104,7 +104,7 @@ pub(crate) struct Taken {
 }
 
 /// A timerfd armed with an absolute wall-clock time, or one to be told of a step (`TFD_TIMER_CANCEL_ON_SET`). One process turns it: the one
-/// that armed it, through its `exec`s ([`fds_take`], [`fd_adopt`]).
+/// that armed it, through its `exec`s ([`walls_take`], [`fd_adopt`]).
 #[derive(Clone, Copy)]
 pub(crate) struct Fd {
     pub(crate) handle: u64,
@@ -116,6 +116,9 @@ pub(crate) struct Fd {
     pub(crate) cancelled: bool,
     /// Cancelled: its next expiry on the monotonic clock, to arm it with after the read (`None`: it had none left).
     pub(crate) next: Option<u64>,
+    /// An `exec` under way has handed it on: no step turns it here. The calls on the descriptor still find it, so that one that arms or
+    /// closes it meanwhile replaces or drops it, and there is nothing to give back.
+    pub(crate) handed: bool,
 }
 
 pub(crate) struct Timers {
@@ -456,6 +459,9 @@ pub(crate) fn stepped() {
 
 /// A timerfd under the clock as it is `new`: nothing for one already turned to it.
 fn turn(f: &mut Fd, new: &Params) {
+    if f.handed {
+        return;
+    }
     let old = core::mem::replace(&mut f.under, *new);
     if old.generation == new.generation {
         return;
@@ -1070,6 +1076,7 @@ pub(crate) fn fd_arm(handle: u64, real: Option<(u64, u64, bool)>) -> Result<(), 
         cancel_on_set,
         cancelled: false,
         next: None,
+        handed: false,
     });
     TRACKED.store(fds.len(), Ordering::SeqCst);
     Ok(())
@@ -1125,22 +1132,41 @@ pub(crate) fn fd_cancelled(handle: u64) -> bool {
 }
 
 /// What `exec` takes of the timerfd `handle` for the program it starts: this process turns it no more, so that no step turns it twice.
-/// [`fd_adopt`] gives it back if the start fails.
-pub(crate) fn fd_take(handle: u64) -> Option<Fd> {
+/// [`fd_back`] has it turned here again if the start fails.
+fn fd_take(handle: u64) -> Option<Fd> {
     if TRACKED.load(Ordering::SeqCst) == 0 {
         return None;
     }
     let mut h = crate::sig::table();
-    let fds = &mut h.timers().fds;
-    let at = fds.iter().position(|f| f.handle == handle)?;
-    let f = fds.swap_remove(at);
-    TRACKED.store(fds.len(), Ordering::SeqCst);
-    Some(f)
+    let f = h
+        .timers()
+        .fds
+        .iter_mut()
+        .find(|f| f.handle == handle && !f.handed)?;
+    let taken = *f;
+    f.handed = true;
+    Some(taken)
+}
+
+/// The start failed. A record still marked is as it was taken (but for a read's taking of a cancel), and a step since is acted on now; one
+/// that a thread has armed or closed meanwhile is not marked.
+fn fd_back(handle: u64) {
+    let mut h = crate::sig::table();
+    let new = wallclock::params();
+    if let Some(f) = h
+        .timers()
+        .fds
+        .iter_mut()
+        .find(|f| f.handle == handle && f.handed)
+    {
+        f.handed = false;
+        turn(f, &new);
+    }
 }
 
 /// The wall-clock timerfds that an `exec` under way hands on. Dropped, the start having failed, they are this process's again.
 #[derive(Default)]
-pub(crate) struct Walls(Vec<(Arc<Special>, Fd)>);
+pub(crate) struct Walls(Vec<(Arc<Special>, u64)>);
 
 impl Walls {
     /// The program has them.
@@ -1151,9 +1177,9 @@ impl Walls {
 
 impl Drop for Walls {
     fn drop(&mut self) {
-        // (the description is held until its timer is this process's again, so its handle is the same timer's)
-        for (_held, f) in self.0.drain(..) {
-            fd_adopt(f);
+        // (the description is held until its record is this process's again, so its handle is the same timer's)
+        for (_held, handle) in self.0.drain(..) {
+            fd_back(handle);
         }
     }
 }
@@ -1176,17 +1202,18 @@ pub(crate) fn walls_take(p: &mut Passing) -> Result<Walls, c_int> {
         }
         // (a description at a second number has been taken)
         if let Some(f) = fd_take(handle) {
-            held.0.push((sp.clone(), f));
+            held.0.push((sp.clone(), handle));
             p.walls.push((number, f));
         }
     }
     Ok(held)
 }
 
-/// This process turns `f` from now on (the program an `exec` started, at its start-up; or the one whose `exec` failed). A step since its
-/// reading is acted on here: the signal thread tells of those that follow.
+/// This process turns `f` from now on (the program an `exec` started, at its start-up). A step since its reading is acted on here: the signal
+/// thread tells of those that follow.
 pub(crate) fn fd_adopt(mut f: Fd) {
-    // (refused for room, as `alarm` at a start: the timer stands as it is armed, and a read still says what a step did to it)
+    // (refused for room, as `alarm` at a start: the steps before now are acted on, and no later one is until a step heard by a thread
+    // started since)
     let _ = crate::sigthread::need(false);
     let mut h = crate::sig::table();
     turn(&mut f, &wallclock::params());
