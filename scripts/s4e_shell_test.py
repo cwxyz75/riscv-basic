@@ -207,6 +207,11 @@ def sec_basics(s):
     step(b"cat nope | cat\n", [b"$ cat nope | cat", b"cat: nope: not found", b"[exit 1]"],
          "a failing first stage is reported")
 
+    # SGN11: a program that leaves a writer of its redirected output behind: the shell does not wait for it, and what was written is there
+    left = b"busybox hush -c 'busybox echo early; busybox sleep 20 &' > /tmp/left.txt"
+    step(left + b"\n", [b"$ " + left], "a program that leaves a writer of its redirected output behind")
+    step(b"print (to-json (read-file /tmp/left.txt))\n", [b"$ print (to-json (read-file /tmp/left.txt))", b'"early\\n"'], "what it wrote is in the file")
+
     # cd and pwd are lexical
     step(b"cd sub\n", [b"$ cd sub"], "cd")
     step(b"pwd\n", [b"$ pwd", b"/home/sub"], "pwd after cd")

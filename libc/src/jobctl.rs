@@ -12,6 +12,7 @@
 use core::ffi::c_int;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use proto::pid::{status, ttygen, ttypage};
+use rt::abi::status::Status;
 use rt::sys;
 
 /// Where the page is mapped (0: not yet; [`NONE`]: there is no controlling terminal, and a program gets none later).
@@ -24,26 +25,34 @@ const EINTR: c_int = 4;
 const EIO: c_int = 5;
 const ENOMEM: c_int = 12;
 
-/// The page's address, mapping it now if it is not yet. `Ok(None)`: there is none (no process server, or no controlling terminal):
-/// nothing is checked. `Err(ENOMEM)`: it could not be had, and the call is refused rather than go unchecked.
-fn page() -> Result<Option<u64>, c_int> {
-    let at = PAGE.load(Ordering::Acquire);
-    if at != 0 {
-        return Ok((at != NONE).then_some(at));
+/// The terminal's page, as this process has it.
+enum Page {
+    At(u64),
+    /// No process server, or no controlling terminal: nothing is checked.
+    Absent,
+    /// It could not be had, for want of memory: the server is asked instead.
+    Unmapped,
+}
+
+/// The page, mapping it now if it is not yet.
+fn page() -> Page {
+    match PAGE.load(Ordering::Acquire) {
+        0 => {}
+        NONE => return Page::Absent,
+        at => return Page::At(at),
     }
     let conn = crate::pids::conn();
     // (a `vfork` child's mappings are its parent's: it reads nothing before its `exec`)
     if conn == 0 || crate::spawn::in_vfork_child() {
-        return Ok(None);
+        return Page::Absent;
     }
     let vmo = match crate::sig::quietly(|| rt::pid::ttypage(conn)) {
         Ok(vmo) => vmo,
         Err(status::NO_TERMINAL) => {
             PAGE.store(NONE, Ordering::Release);
-            return Ok(None);
+            return Page::Absent;
         }
-        Err(status::NO_MEMORY) => return Err(ENOMEM),
-        Err(_) => return Ok(None),
+        Err(_) => return Page::Unmapped,
     };
     let me = crate::compat::my_process();
     let at = me.and_then(|me| {
@@ -51,17 +60,24 @@ fn page() -> Result<Option<u64>, c_int> {
         (r.status == 0).then_some(r.a1 as u64)
     });
     sys::handle_close(vmo);
-    let at = at.ok_or(ENOMEM)?;
+    let Some(at) = at else {
+        return Page::Unmapped;
+    };
     // (two threads that mapped it at once: one mapping is kept)
     match PAGE.compare_exchange(0, at, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => Ok(Some(at)),
+        Ok(_) => Page::At(at),
         Err(first) => {
             if let Some(me) = me {
                 sys::process_unmap_range(me, at, 4096);
             }
-            Ok(Some(first))
+            Page::At(first)
         }
     }
+}
+
+/// A refusal for want of room: the server's, or the kernel's of the call itself.
+fn no_room(e: i32) -> bool {
+    e == status::NO_MEMORY || e == Status::NoMemory.code() || e == Status::Quota.code()
 }
 
 fn word(page: u64, at: usize) -> u32 {
@@ -71,19 +87,24 @@ fn word(page: u64, at: usize) -> u32 {
 }
 
 /// Whether the terminal's `TOSTOP` is set.
-pub(crate) fn tostop() -> bool {
-    matches!(page(), Ok(Some(p)) if word(p, ttypage::TOSTOP) != 0)
+pub(crate) fn tostop() -> Result<bool, c_int> {
+    match page() {
+        Page::At(p) => Ok(word(p, ttypage::TOSTOP) != 0),
+        Page::Absent => Ok(false),
+        Page::Unmapped => Err(ENOMEM),
+    }
 }
 
 /// Set the terminal's `TOSTOP`; `Err(errno)`.
 pub(crate) fn set_tostop(on: bool) -> Result<(), c_int> {
     let conn = crate::pids::conn();
-    if conn == 0 || on == tostop() {
+    // (with no page to compare with, the server is told either way)
+    if conn == 0 || tostop() == Ok(on) {
         return Ok(());
     }
     match crate::sig::quietly(|| rt::pid::tostop(conn, on)) {
         Ok(()) | Err(status::NO_TERMINAL) => Ok(()),
-        Err(status::NO_MEMORY) => Err(ENOMEM),
+        Err(e) if no_room(e) => Err(ENOMEM),
         Err(_) => Err(EIO),
     }
 }
@@ -91,15 +112,19 @@ pub(crate) fn set_tostop(on: bool) -> Result<(), c_int> {
 /// May this process read (or `write`) the terminal whose socket is `h`? `Ok(wake)`: yes; a read that then sleeps on the socket waits for the
 /// bits of `wake` as well, and asks again. `Err(errno)`: `EIO`, or `EINTR` where a handler ran without `SA_RESTART`.
 pub(crate) fn check(h: u64, write: bool) -> Result<u32, c_int> {
-    let Some(p) = page()? else {
-        return Ok(0);
+    let p = match page() {
+        Page::At(p) => Some(p),
+        Page::Absent => return Ok(0),
+        Page::Unmapped => None,
     };
     loop {
         // (the bits before the group: a change after this look shows as bits that were not up, or as a group that says to ask)
         let wake = ttygen::wake(sys::object_signals(h).a1 as u32 & ttygen::ALL);
         // (a group another process gave this one is heard before the two are compared: a stale group must not pass for the foreground)
         crate::reactor::check();
-        if word(p, ttypage::FG) == crate::pids::pgrp() || (write && word(p, ttypage::TOSTOP) == 0) {
+        if p.is_some_and(|p| {
+            word(p, ttypage::FG) == crate::pids::pgrp() || (write && word(p, ttypage::TOSTOP) == 0)
+        }) {
             return Ok(wake);
         }
         let sig = if write { SIGTTOU } else { SIGTTIN };
@@ -121,7 +146,7 @@ pub(crate) fn check(h: u64, write: bool) -> Result<u32, c_int> {
                 }
             }
             Err(status::ORPHANED) => return Err(EIO),
-            Err(status::NO_MEMORY) => return Err(ENOMEM),
+            Err(e) if no_room(e) => return Err(ENOMEM),
             // (not this process's controlling terminal: a session of its own since the page was mapped)
             Err(_) => return Ok(wake),
         }

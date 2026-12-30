@@ -68,6 +68,13 @@ pub unsafe extern "C" fn tcgetattr(fd: c_int, t: *mut Termios) -> c_int {
             return -1;
         }
     };
+    let tostop = match crate::jobctl::tostop() {
+        Ok(on) => on,
+        Err(e) => {
+            errno::set(e);
+            return -1;
+        }
+    };
     let mut cc = [0u8; 32];
     cc[0] = 3; // VINTR ^C
     cc[1] = 0x1c; // VQUIT
@@ -85,7 +92,7 @@ pub unsafe extern "C" fn tcgetattr(fd: c_int, t: *mut Termios) -> c_int {
         c_cflag: 0o60 | 0o200,   // CS8 | CREAD
         c_lflag: (if m & mode::ISIG != 0 { ISIG } else { 0 })
             | (if m & mode::ICANON != 0 { ICANON } else { 0 })
-            | (if crate::jobctl::tostop() { TOSTOP } else { 0 })
+            | (if tostop { TOSTOP } else { 0 })
             | (if m & mode::ECHO != 0 { ECHO } else { 0 }),
         c_line: 0,
         c_cc: cc,

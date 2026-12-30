@@ -226,6 +226,8 @@ fn drop_stdio(stdio: Stdio) {
 /// once, when it is made, and unbound when it goes; `KEY_WAIT` is the one-shot binding of what a caller waits for.
 const KEY_SHIFT: u32 = 60;
 const KEY_WAIT: u64 = 1 << KEY_SHIFT;
+/// The stop watches, apart from the waits' own indices.
+const KEY_STOP: u64 = KEY_WAIT | 0x8000_0000;
 /// A program's spawn channel (READABLE, PEER_CLOSED; PEER_CLOSED only while a request waits for its strings).
 const KEY_BROKER: u64 = 2 << KEY_SHIFT;
 /// The connection to the process server (READABLE): what it says of the shell's programs.
@@ -811,7 +813,7 @@ impl Os {
         }
         if sig == SIGCONT {
             for p in pids {
-                self.stops.remove(p);
+                self.forget_stop(*p);
             }
         }
     }
@@ -907,8 +909,7 @@ impl Os {
             if sig != 0 && self.procs.contains_key(&child) {
                 self.stops.insert(child, sig);
             } else {
-                self.stops.remove(&child);
-                self.said_stopped.remove(&child);
+                self.forget_stop(child);
             }
             self.job_changed(child);
         }
@@ -935,7 +936,7 @@ impl Os {
     fn reap_disowned(&mut self, pid: u32) {
         if self.ended(pid).is_some() {
             self.disowned.remove(&pid);
-            self.stops.remove(&pid);
+            self.forget_stop(pid);
             if let Some(h) = self.procs.remove(&pid) {
                 self.reap(pid, h);
             }
@@ -982,6 +983,43 @@ impl Os {
         }
     }
 
+    fn forget_stop(&mut self, pid: u32) {
+        self.stops.remove(&pid);
+        self.said_stopped.remove(&pid);
+    }
+
+    /// While an ask for the process server's word was refused it tells of no further stop: every running program's handle is
+    /// watched for stopping (or going on) instead. `None`: one could not be, and none is left bound.
+    fn watch_stops(&mut self) -> Option<usize> {
+        if !self.asked.refused() {
+            return Some(0);
+        }
+        let mut bound = 0;
+        let procs: Vec<(u32, u64)> = self.procs.iter().map(|(&p, &h)| (p, h)).collect();
+        for (pid, h) in procs {
+            if !self.runs(pid) {
+                continue;
+            }
+            let next = if self.stopped(pid) {
+                signals::RESUMED
+            } else {
+                signals::STOPPED
+            };
+            if !self.watch(h, next, KEY_STOP | bound as u64) {
+                self.unwatch_stops(bound);
+                return None;
+            }
+            bound += 1;
+        }
+        Some(bound)
+    }
+
+    fn unwatch_stops(&self, bound: usize) {
+        for i in 0..bound {
+            self.unwatch(KEY_STOP | i as u64);
+        }
+    }
+
     /// A program that is being waited for and is in no job of the table's (a `spawn`ed one) has been stopped: said once, or its
     /// wait would be silent.
     fn say_stopped(&mut self, pid: u32) {
@@ -998,7 +1036,7 @@ impl Os {
     fn reap_job(&mut self, pids: &[u32]) -> i32 {
         let mut status = 0;
         for &p in pids {
-            self.stops.remove(&p);
+            self.forget_stop(p);
             if let Some(h) = self.procs.remove(&p) {
                 status = self.reap(p, h);
             }
@@ -1127,7 +1165,8 @@ impl Os {
     /// A program has ended: its exit code, its handle closed and its `/tmp` removed.
     fn reap(&mut self, pid: u32, h: u64) -> i32 {
         let code = if sys::object_wait(h, signals::TERMINATED, 0).status == 0 {
-            sys::process_exit_code(h).a1 as i64 as i32
+            // (the one value `wait` keeps for "stopped" is no program's: `_exit(INT_MIN)`, or an end with no recorded code)
+            (sys::process_exit_code(h).a1 as i64 as i32).max(STOPPED_STATUS + 1)
         } else {
             -1
         };
@@ -1402,12 +1441,16 @@ impl Os {
     /// program of its own is waiting for it. `false`: the binding was refused for room, and nothing was waited for (no event would say that the
     /// room is back: the caller fails its I/O, NR15).
     fn serve_wait(&mut self, h: u64, mask: u32) -> bool {
-        if !self.watch(h, mask, KEY_WAIT | 0xffff_ffff) {
+        let Some(stops) = self.watch_stops() else {
             return false;
+        };
+        let bound = self.watch(h, mask, KEY_WAIT | 0xffff_ffff);
+        if bound {
+            self.pump(self.sleep_until(u64::MAX));
+            self.unwatch(KEY_WAIT | 0xffff_ffff);
         }
-        self.pump(self.sleep_until(u64::MAX));
-        self.unwatch(KEY_WAIT | 0xffff_ffff);
-        true
+        self.unwatch_stops(stops);
+        bound
     }
 
     /// One request of a program, `rid` the reply id its call came with (0: a plain write).
@@ -1880,39 +1923,27 @@ impl Os {
                 bound = i + 1;
             }
         }
+        // (not to be watched for want of room: as with the others, the wait goes on for what is watched)
+        let stops = self.watch_stops().unwrap_or(0);
         self.pump(self.sleep_until(deadline));
+        self.unwatch_stops(stops);
         for i in 0..bound {
             self.unwatch(KEY_WAIT | i as u64);
         }
     }
 
-    /// [`Os::idle`] on one input alone: `false`, having slept not at all, if it cannot be watched.
+    /// [`Os::serve_wait`] on an input: `false`, having slept not at all, if it cannot be watched.
     fn idle_input(&mut self, h: u64) -> bool {
-        if !self.watch(h, signals::READABLE | signals::PEER_CLOSED, KEY_WAIT) {
-            return false;
-        }
-        self.pump(self.sleep_until(u64::MAX));
-        self.unwatch(KEY_WAIT);
-        true
+        self.serve_wait(h, signals::READABLE | signals::PEER_CLOSED)
     }
 
     /// Wait for the program of `h`, the rest of its job (an end, a stop, a going on), the terminal's news or what there is to serve.
     fn idle_on_job(&mut self, h: u64) {
         let mut on = alloc::vec![(h, signals::TERMINATED)];
-        let refused = self.asked.refused();
         for p in self.fg_members.clone() {
             let runs = self.runs(p);
-            let Some(&m) = self.procs.get(&p).filter(|_| runs) else {
-                continue;
-            };
-            // (with the server's word not had, a stop or going on is waited for on the handle)
-            let next = match (refused, self.stopped(p)) {
-                (false, _) => 0,
-                (true, true) => signals::RESUMED,
-                (true, false) => signals::STOPPED,
-            };
-            if m != h || next != 0 {
-                on.push((m, signals::TERMINATED | next));
+            if let Some(&m) = self.procs.get(&p).filter(|&&m| runs && m != h) {
+                on.push((m, signals::TERMINATED));
             }
         }
         self.idle(&on, u64::MAX);
@@ -2070,6 +2101,23 @@ impl Os {
             if let Some(p) = self.pumps_out.remove(&n) {
                 sys::handle_close(p.rd);
                 self.store_reporting(&p.path, &p.buf, p.append);
+            }
+        }
+    }
+
+    /// A program has ended: what has arrived of the redirected output is stored now, and what a writer it left behind sends later
+    /// is added when that one closes (or the shell ends). Nothing is waited for.
+    fn settle_pumps(&mut self) {
+        self.service_pumps();
+        for n in self.pumps_out.keys().copied().collect::<Vec<_>>() {
+            let Some(p) = self.pumps_out.get_mut(&n) else {
+                continue;
+            };
+            let bytes = core::mem::take(&mut p.buf);
+            let append = core::mem::replace(&mut p.append, true);
+            if !append || !bytes.is_empty() {
+                let path = p.path.clone();
+                self.store_reporting(&path, &bytes, append);
             }
         }
     }
@@ -3112,9 +3160,9 @@ impl Host for Os {
             };
             self.idle_on_job(now);
         };
-        self.service_pumps();
+        self.settle_pumps();
         self.procs.remove(&pid.0);
-        self.stops.remove(&pid.0);
+        self.forget_stop(pid.0);
         self.reap(pid.0, h)
     }
 
@@ -3122,9 +3170,9 @@ impl Host for Os {
         self.serve();
         self.poll_ctl();
         let h = self.ended(pid.0)?;
-        self.service_pumps();
+        self.settle_pumps();
         self.procs.remove(&pid.0);
-        self.stops.remove(&pid.0);
+        self.forget_stop(pid.0);
         Some(self.reap(pid.0, h))
     }
 
@@ -3172,9 +3220,9 @@ impl Host for Os {
                 return WaitOutcome::Done(-1);
             }
             if let Some(h) = self.ended(pid.0) {
-                self.service_pumps();
+                self.settle_pumps();
                 self.procs.remove(&pid.0);
-                self.stops.remove(&pid.0);
+                self.forget_stop(pid.0);
                 let code = self.reap(pid.0, h);
                 return WaitOutcome::Done(code);
             }
@@ -3338,9 +3386,16 @@ impl Host for Os {
                 return Err(no_memory());
             }
             self.keep_going();
-            self.pump(self.sleep_until(u64::MAX));
+            let stops = self.watch_stops();
+            if stops.is_some() {
+                self.pump(self.sleep_until(u64::MAX));
+            }
+            self.unwatch_stops(stops.unwrap_or(0));
             for i in 0..bound {
                 self.unwatch(KEY_WAIT | i as u64);
+            }
+            if stops.is_none() {
+                return Err(no_memory());
             }
         }
     }
@@ -4072,7 +4127,9 @@ pub fn app_main() -> i32 {
     sh.name = String::from("sh");
     if !sh.host.interactive {
         // not on a terminal: the standard messages, no prompt, no echo
-        return ish::repl::run_batch(&mut sh);
+        let code = ish::repl::run_batch(&mut sh);
+        sh.host.settle_pumps();
+        return code;
     }
     sh.legacy = true;
     sh.help = String::from(HELP);
