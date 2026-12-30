@@ -113,4 +113,5 @@ int tcsetpgrp(int fd, pid_t pgrp);
 pid_t tcgetpgrp(int fd);
 int setpgid(pid_t pid, pid_t pgid);
 pid_t getpgrp(void);
+pid_t getpgid(pid_t pid);
 #endif

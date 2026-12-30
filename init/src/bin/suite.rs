@@ -22527,6 +22527,200 @@ fn a_confined_program_sees_only_its_own() -> Outcome {
     Ok(())
 }
 
+/// Whether `p` has ended with exit code `code` (waiting a moment for it).
+fn pid_ended_with(p: &Registered, code: i64) -> Result<bool, Detail> {
+    let w = sys::object_wait(p.process, signals::TERMINATED, sys::clock_get() + 5000);
+    Ok(w.status == 0 && sys::process_exit_code(p.process).a1 as i64 == code)
+}
+
+/// SGN7: `kill` of a process group, by its leader's PID negated, reaches every member and no other process.
+fn kill_of_a_group_reaches_every_member() -> Outcome {
+    let pids = PidRig::start()?;
+    let shell = pids.child(pids.conn, 0, None)?;
+    // (made by `fork`: their parent may still move them)
+    let fork = proto::pid::reserve::FORK;
+    let a = pids.child(shell.conn, fork, None)?;
+    let b = pids.child(shell.conn, fork, None)?;
+    let c = pids.child(shell.conn, fork, None)?;
+    let other = pids.child(shell.conn, fork, None)?;
+    for p in [&a, &b, &c] {
+        rt::pid::setpgid(shell.conn, p.pid, a.pid).map_err(|e| pid_err(e, line!()))?;
+    }
+    rt::pid::kill(shell.conn, -(a.pid as i32), 15).map_err(|e| pid_err(e, line!()))?;
+    for p in [&a, &b, &c] {
+        ensure!(
+            pid_ended_with(p, -2015)?,
+            "a member of the group is ended by SIGTERM"
+        );
+    }
+    ensure_eq!(
+        sys::object_signals(other.process).a1 as u32 & signals::TERMINATED,
+        0,
+        "one outside the group runs on"
+    );
+    ensure_eq!(
+        rt::pid::kill(shell.conn, -(other.pid as i32), 15),
+        Err(proto::pid::status::NO_PROCESS),
+        "a PID that leads no group"
+    );
+    Ok(())
+}
+
+/// SGN7: signals sent to a program that is stopped and reads nothing are all there when it looks: the set is what is kept, not the
+/// messages, and a full connection loses none.
+fn a_thousand_signals_to_a_stopped_program_are_not_lost_as_a_set() -> Outcome {
+    let pids = PidRig::start()?;
+    let shell = pids.child(pids.conn, 0, None)?;
+    let p = pids.child(shell.conn, 0, None)?;
+    // (all it can catch but those that stop or continue)
+    let sent: u64 = (1..=31u32)
+        .filter(|s| ![9, 18, 19, 20, 21, 22].contains(s))
+        .fold(0, |m, s| m | 1 << (s - 1));
+    rt::pid::sets(p.conn, sent, 0, 0).map_err(|e| pid_err(e, line!()))?;
+    pid_signal(shell.conn, p.pid, 19).map_err(|e| pid_err(e, line!()))?;
+    let numbers: Vec<u32> = (1..=31).filter(|s| sent & 1 << (s - 1) != 0).collect();
+    for i in 0..1000 {
+        pid_signal(shell.conn, p.pid, numbers[i % numbers.len()])
+            .map_err(|e| pid_err(e, line!()))?;
+    }
+    pid_signal(shell.conn, p.pid, 18).map_err(|e| pid_err(e, line!()))?;
+    let mut got = 0u64;
+    let until = sys::clock_get() + 5000;
+    // (bounded: a server that wrote for ever fails here)
+    for _ in 0..10_000 {
+        match rt::pid::pushed(p.conn) {
+            Some(rt::pid::Push::Signal(s)) => got |= 1 << (s - 1),
+            Some(_) => {}
+            None if got & sent == sent || sys::clock_get() >= until => break,
+            None => {
+                sys::object_wait(p.conn, signals::READABLE, until);
+            }
+        }
+    }
+    ensure_eq!(got & sent, sent, "every signal sent is told of");
+    rt::pid::ack(p.conn, got);
+    Ok(())
+}
+
+/// What `conn` is next told of a child's end: the child and whether there is nothing to reap.
+fn pid_end_told(conn: u64) -> Result<(u32, bool), Detail> {
+    let until = sys::clock_get() + 5000;
+    for _ in 0..1000 {
+        match rt::pid::pushed(conn) {
+            Some(rt::pid::Push::Exited {
+                child, released, ..
+            }) => return Ok((child, released)),
+            Some(_) => {}
+            None if sys::clock_get() >= until => break,
+            None => {
+                sys::object_wait(conn, signals::READABLE, until);
+            }
+        }
+    }
+    Err(detail("no child's end was told"))
+}
+
+/// SGN7: a program whose parent ends becomes the child of its session's starter, which is told when it ends and reaps it.
+fn an_orphan_is_reaped() -> Outcome {
+    let pids = PidRig::start()?;
+    // (as `sessiond`: it starts a session's leader, and hears of the orphans)
+    let starter = pids.child(pids.conn, 0, None)?;
+    let leader = pids.child(starter.conn, proto::pid::reserve::NEW_SESSION, None)?;
+    let middle = pids.child(leader.conn, 0, None)?;
+    let grandchild = pids.child(middle.conn, 0, None)?;
+    sys::process_kill(middle.process, -1);
+    ensure_eq!(
+        pid_end_told(leader.conn)?,
+        (middle.pid, false),
+        "a parent is told of its child"
+    );
+    rt::pid::reap(leader.conn, middle.pid);
+    let until = sys::clock_get() + 5000;
+    loop {
+        let h = rt::pid::hello(grandchild.conn).map_err(|e| pid_err(e, line!()))?;
+        if h.ppid == starter.pid {
+            break;
+        }
+        ensure!(
+            sys::clock_get() < until,
+            "the orphan was given no new parent"
+        );
+        nap(5)?;
+    }
+    sys::process_kill(grandchild.process, -1);
+    ensure_eq!(
+        pid_end_told(starter.conn)?,
+        (grandchild.pid, false),
+        "the starter is told of the orphan's end"
+    );
+    rt::pid::reap(starter.conn, grandchild.pid);
+    ensure_eq!(
+        pid_signal(starter.conn, grandchild.pid, 0),
+        Err(proto::pid::status::NO_PROCESS),
+        "reaped"
+    );
+    Ok(())
+}
+
+/// SGN7: a program signals, opens and identifies only what is in its scope or in one nested inside it, by whatever name.
+fn a_program_out_of_scope_cannot_be_signalled() -> Outcome {
+    use proto::pid::status::NO_PROCESS;
+    let pids = PidRig::start()?;
+    let new = proto::pid::reserve::NEW_SCOPE;
+    let a = pids.child(pids.conn, new, None)?;
+    let b = pids.child(pids.conn, new, None)?;
+    let fork = proto::pid::reserve::FORK;
+    let inner = pids.child(a.conn, fork, None)?;
+    rt::pid::setpgid(a.conn, inner.pid, inner.pid).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(pid_signal(b.conn, a.pid, 9), Err(NO_PROCESS), "by PID");
+    ensure_eq!(
+        rt::pid::kill(b.conn, -(inner.pid as i32), 9),
+        Err(NO_PROCESS),
+        "by group"
+    );
+    let koid = sys::koids(a.process).a1 as u64;
+    ensure_eq!(
+        rt::pid::signal_koid(b.conn, 9, koid),
+        Err(NO_PROCESS),
+        "by koid"
+    );
+    ensure_eq!(rt::pid::pidfd(b.conn, a.pid), Err(NO_PROCESS), "opened");
+    // (everyone in view is not those outside it)
+    let _ = rt::pid::kill(b.conn, -1, 9);
+    nap(20)?;
+    for p in [&a, &inner] {
+        ensure_eq!(
+            sys::object_signals(p.process).a1 as u32 & signals::TERMINATED,
+            0,
+            "nothing outside the sender's view was ended"
+        );
+    }
+    // (and into a scope nested in one's own it may)
+    pid_signal(a.conn, inner.pid, 9).map_err(|e| pid_err(e, line!()))?;
+    ensure!(
+        pid_ended_with(&inner, -1)?,
+        "a nested scope's program is ended"
+    );
+    Ok(())
+}
+
+/// SGN7: process groups, sessions, waits and orphans as a C program sees them (`ctest groups`, `libc/tests/c/groups.c`): its
+/// transcript is the host's (`groups.expected`, held to the host's own run by `posix_tests.py`).
+fn process_groups_sessions_and_waits_as_the_host() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/groups.expected");
+    children_run(&[b"ctest", b"groups"], u64::MAX, WANT, 0)
+}
+
+/// SGN7: two threads in `waitpid(-1)` are given one child each (`ctest groups two`).
+fn two_threads_in_waitpid_get_one_child_each() -> Outcome {
+    children_run(
+        &[b"ctest", b"groups", b"two"],
+        u64::MAX,
+        "two threads in waitpid get one child each: 1\nthen ECHILD: 1\n",
+        0,
+    )
+}
+
 /// SGN6: the scope a starter made is nested in its own: it sees and signals into it.
 fn a_starter_sees_and_signals_into_the_scope_it_made() -> Outcome {
     let pids = PidRig::start()?;
@@ -69008,6 +69202,7 @@ fn started_run_in(
     // (the tests whose programs signal what they did not start, or are waited for by events, are given a PID by a process server of the
     // test's own; the others run as a program no one registered)
     let registered = args.get(1) == Some(&&b"fdkinds"[..])
+        || args.get(1) == Some(&&b"groups"[..])
         || args.get(1) == Some(&&b"children"[..]) && args.get(2) != Some(&&b"samepid"[..]);
     let pids = if registered {
         Some(PidRig::start()?)
@@ -73723,7 +73918,7 @@ fn open_posix_signal_cases_pass() -> Outcome {
             failed = true;
         }
     }
-    let all = got.lines().any(|l| l == "pts: 16 of 16 passed");
+    let all = got.lines().any(|l| l == "pts: 19 of 19 passed");
     if failed || !all {
         for line in got.lines() {
             println!("{line}");
@@ -81879,6 +82074,30 @@ pub fn app_main() -> i32 {
         (
             "a_starter_sees_and_signals_into_the_scope_it_made",
             a_starter_sees_and_signals_into_the_scope_it_made,
+        ),
+        (
+            "kill_of_a_group_reaches_every_member",
+            kill_of_a_group_reaches_every_member,
+        ),
+        (
+            "a_thousand_signals_to_a_stopped_program_are_not_lost_as_a_set",
+            a_thousand_signals_to_a_stopped_program_are_not_lost_as_a_set,
+        ),
+        (
+            "an_orphan_is_reaped",
+            an_orphan_is_reaped,
+        ),
+        (
+            "a_program_out_of_scope_cannot_be_signalled",
+            a_program_out_of_scope_cannot_be_signalled,
+        ),
+        (
+            "process_groups_sessions_and_waits_as_the_host",
+            process_groups_sessions_and_waits_as_the_host,
+        ),
+        (
+            "two_threads_in_waitpid_get_one_child_each",
+            two_threads_in_waitpid_get_one_child_each,
         ),
         (
             "a_job_in_the_default_confined_namespace_is_in_the_shells_scope",

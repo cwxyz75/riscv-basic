@@ -2305,7 +2305,7 @@ pub extern "C" fn getppid() -> c_int {
     }
 }
 
-/// The process group: the session leader's until `setpgid` (SGN7) makes others.
+/// The process's group.
 #[no_mangle]
 pub extern "C" fn getpgrp() -> c_int {
     crate::reactor::check();
@@ -2313,6 +2313,107 @@ pub extern "C" fn getpgrp() -> c_int {
         0 => 1,
         p => p as c_int,
     }
+}
+
+/// The errno of a refusal of the process server's.
+fn group_errno(e: i32) -> c_int {
+    use proto::pid::status;
+    match e {
+        status::NO_PROCESS => 3, // ESRCH
+        status::PERMISSION => 1, // EPERM
+        status::ACCESS => 13,    // EACCES
+        status::NO_MEMORY => 12, // ENOMEM
+        _ => 22,                 // EINVAL
+    }
+}
+
+fn group_fail(e: c_int) -> c_int {
+    errno::set(e);
+    -1
+}
+
+/// `setpgid`: the process server's rules (POSIX's). A `vfork` child has no group of its own to set.
+#[no_mangle]
+pub extern "C" fn setpgid(pid: c_int, pgid: c_int) -> c_int {
+    let _entry = crate::sig::enter();
+    if pgid < 0 || pid < 0 {
+        return group_fail(22);
+    }
+    let pidd = crate::pids::conn();
+    if pidd == 0 || crate::spawn::in_vfork_child() {
+        return 0;
+    }
+    match rt::pid::setpgid(pidd, pid as u32, pgid as u32) {
+        Ok(()) => {
+            let me = getpid();
+            let of = if pid == 0 { me } else { pid };
+            let group = if pgid == 0 { of } else { pgid };
+            if of == me {
+                crate::pids::set_pgrp(group as u32);
+            } else {
+                // (a wait for the group finds the child in it from now, not from the server's next word)
+                crate::spawn::child_moved(of as u32, group as u32);
+            }
+            0
+        }
+        Err(e) => group_fail(group_errno(e)),
+    }
+}
+
+/// `setsid`: a new session and group of the caller's own.
+#[no_mangle]
+pub extern "C" fn setsid() -> c_int {
+    let _entry = crate::sig::enter();
+    let pidd = crate::pids::conn();
+    if pidd == 0 || crate::spawn::in_vfork_child() {
+        return group_fail(1);
+    }
+    match rt::pid::setsid(pidd) {
+        Ok(sid) => {
+            crate::pids::set_pgrp(sid);
+            sid as c_int
+        }
+        Err(e) => group_fail(group_errno(e)),
+    }
+}
+
+/// The group and session of `pid` (0: the caller), as the server has them.
+fn group_and_session(pid: c_int) -> Result<(u32, u32), c_int> {
+    if pid < 0 {
+        return Err(3);
+    }
+    let pidd = crate::pids::conn();
+    if pidd == 0 {
+        return if pid == 0 || pid == getpid() {
+            Ok((1, 1))
+        } else {
+            Err(3)
+        };
+    }
+    let of = if pid == getpid() { 0 } else { pid as u32 };
+    rt::pid::getpg(pidd, of).map_err(group_errno)
+}
+
+#[no_mangle]
+pub extern "C" fn getpgid(pid: c_int) -> c_int {
+    let _entry = crate::sig::enter();
+    group_and_session(pid).map_or_else(group_fail, |g| g.0 as c_int)
+}
+
+#[no_mangle]
+pub extern "C" fn getsid(pid: c_int) -> c_int {
+    let _entry = crate::sig::enter();
+    group_and_session(pid).map_or_else(group_fail, |g| g.1 as c_int)
+}
+
+/// `killpg`: the group `pgrp` (0: the caller's).
+#[no_mangle]
+pub extern "C" fn killpg(pgrp: c_int, sig: c_int) -> c_int {
+    let _entry = crate::sig::enter();
+    if pgrp < 0 {
+        return group_fail(22);
+    }
+    crate::spawn::kill_pid(pgrp.saturating_neg(), sig)
 }
 
 /// Take the lowest-numbered pending signal in `set` (they should be blocked), waiting until `deadline` (absolute ms; `u64::MAX`
