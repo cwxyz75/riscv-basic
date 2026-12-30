@@ -22,7 +22,7 @@ runs:
       uses: actions/download-artifact@v4
       with:
         name: ${{ inputs.name }}
-    - name: They are this commit's, unchanged, and nothing is built from here on
+    - name: They are this commit's, unchanged, and no image is built from here on
       shell: bash
       run: |
         python3 scripts/prebuilt_kernels.py unpack kernels.tar

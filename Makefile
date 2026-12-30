@@ -162,7 +162,7 @@ OS_RTLATE_IRQOFF_ELF := target/os-fault-rtlate-irqoff/$(KERNEL_TARGET)/debug/ker
 
 # CI builds each kernel image once (the jobs `kernel (build)`, `kernel (build, release)` and `kernel (build, abi)` run the three targets
 # below) and the boot jobs take it from there: with OS_PREBUILT=1 (set by `.github/actions/prebuilt-kernels`) the targets those jobs run
-# compile nothing and boot what is under target/. Each boot job had spent about four of its ten minutes building the same image
+# build no kernel and no user program and boot what is under target/ (the harness still builds the host's fsck). Each boot job had spent about four of its ten minutes building the same image
 # (TESTING.md, Budgets). `check_job_coverage.py` holds the boot jobs to it. Unset, every target builds what it boots, as ever.
 UNLESS_PREBUILT := test -n "$(OS_PREBUILT)" ||
 

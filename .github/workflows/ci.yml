@@ -150,8 +150,6 @@ jobs:
       - run: cargo test -p kcore --test '[p-z]*'
       # (from `host (rest, 2)`, which was cancelled at its 10 minutes on a slow runner)
       - run: cargo test -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64
-      - name: The transcripts of the C library's waiting programs (ctest epoll, pollmany, children, limits) are what this Linux host prints
-        run: python3 scripts/posix_tests.py --wait-self-test
 
   # The host tests of every crate but kcore, apart from `host` so the two run side by side (TESTING.md, "Budgets"). The epic gate only, like
   # every job that runs a test (OD405): the feature gate builds.
@@ -213,6 +211,8 @@ jobs:
         run: sh scripts/ci_deny_warnings.sh
       - name: Host negative controls from the models jobs (OF3's port and channel models, ODV4's fence look)
         run: make os-models-host-controls-rest
+      - name: The transcripts of the C library's waiting programs (ctest epoll, pollmany, children, limits) are what this Linux host prints
+        run: python3 scripts/posix_tests.py --wait-self-test
 
   # The fence and handle-table loom and shuttle blocks of `models (loom, waits)` (which ran 540 s of its 600, run 50483247698).
   models-fence-hview:

@@ -161,6 +161,20 @@ def make_rules(makefile):
     return out
 
 
+def build_commands(target, rules, done):
+    """The commands that build images in `target` and its prerequisites, in make's order, without the OS_PREBUILT guard."""
+    if target in done or target not in rules or target == "home-kernel":
+        return []
+    done.add(target)
+    pre, recipe = rules[target]
+    out = [c for p in pre for c in build_commands(p, rules, done)]
+    for line in recipe:
+        if re.search(r"\bcargo\b.*\bbuild\b|user_cargo\.sh\b.*\bbuild\b", line):
+            line = line.removeprefix("$(UNLESS_PREBUILT) ")
+            out.append(line[1:-1] if line.startswith("(") and line.endswith(")") else line)
+    return out
+
+
 def booted_without_building(target, rules, variables, done):
     """(recipe lines that would compile with OS_PREBUILT set, kernel ELFs the recipes use) of `target` and its prerequisites."""
     if target in done or target not in rules or target == "home-kernel":
@@ -219,6 +233,10 @@ def prebuilt_jobs(ci, makefile, action):
             bad.append(f"ci.yml: {name}: it must `need` {dep}, and run (`!cancelled() &&`, without a condition on {dep}) so that it fails rather than being skipped")
         build = re.sub(r"(?m)^\s*#.*\n", "", blocks.get(dep, ""))
         pack = re.search(r"prebuilt_kernels\.py pack kernels\.tar (.*)$", build, re.M)
+        made = re.findall(r"^      - run: make ([\w-]+)$", build, re.M)
+        if "continue-on-error" in build or len(made) != 1:
+            bad.append(f"ci.yml: {dep} must run one `make` target, and forgive no step")
+            continue
         if not pack or f"name: kernels-{art}\n" not in build or "needs: changes\n" not in build or "needs.changes.outputs.home == 'true'" not in build:
             bad.append(f"ci.yml: {name}: {dep} must pack and upload kernels-{art}, and run for every change one of its boot jobs runs for")
             continue
@@ -238,6 +256,13 @@ def prebuilt_jobs(ci, makefile, action):
             elif when:
                 bad.append(f"ci.yml: {name}: `make {run.group(1)}` must not run after the prebuilt-kernels step failed")
             builds, elves = booted_without_building(run.group(1), rules, variables, set())
+            # (the build job's commands must hold the target's own, in the same order: the image it boots is the one it would have built here)
+            have = iter(build_commands(made[0], rules, set()))
+            missing = [c for c in build_commands(run.group(1), rules, set()) if c not in have]
+            if missing:
+                bad.append(f"Makefile: `make {run.group(1)}` builds with {missing}, which `make {made[0]}` ({dep}) does not run, in that order")
+            if not elves:
+                bad.append(f"Makefile: `make {run.group(1)}` in {name} names no kernel image")
             bad += [f"Makefile: compiles in {name}, which boots prebuilt kernels: {b}" for b in builds]
             if elves - packed:
                 bad.append(f"ci.yml: {name}: `make {run.group(1)}` boots {sorted(elves - packed)}, which {dep} does not pack")
@@ -262,6 +287,9 @@ def prebuilt_self_test(ci, makefile, action):
         "a build in the boot job": (ci, makefile.replace("$(UNLESS_PREBUILT) (cd kernel && cargo build)", "cd kernel && cargo build"), action),
         "a kernel that is not packed": (ci.replace(" os-kbig/riscv64gc-unknown-none-elf/debug/kernel", ""), makefile, action),
         "a result nobody checks": (ci, makefile, action.replace('prebuilt_kernels.py result "$RESULT"', "true")),
+        "a feature the build job lacks": (ci, makefile.replace("\tcd kernel && cargo build --features latency-trace --target-dir ../target/os-kbig\n", "\ttrue\n", 1), action),
+        "another seed in the build job": (ci, makefile.replace("\tcd kernel && ABI_SHUFFLE_SEED=ab8-seed ", "\tcd kernel && ", 1), action),
+        "a forgiven build job": (ci.replace("    name: kernel (build)\n", "    name: kernel (build)\n    continue-on-error: true\n"), makefile, action),
         "a forgiven step": (ci, makefile, action + "      continue-on-error: true\n"),
     }
     for why, (c, m, a) in cases.items():
