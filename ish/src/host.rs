@@ -154,6 +154,13 @@ pub trait Host {
     fn finished(&mut self) {}
     /// End a started program that is no longer wanted.
     fn kill(&mut self, _pid: Pid) {}
+    /// End a job behind the foreground (J6 to J8): its programs, and on a host with job control whatever else is in the group the
+    /// job was given when it started. Never the group of a program that joined another pipeline's.
+    fn kill_job(&mut self, pids: &[Pid]) {
+        for &p in pids {
+            self.kill(p);
+        }
+    }
     /// The `halt` builtin: ask the system to end the session.
     fn halt(&mut self) {}
 

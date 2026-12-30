@@ -114,6 +114,8 @@ pub(crate) fn watch(deadline: u64) -> Watch {
     if marked {
         // (the signal thread hears the step; a program with none starts it here. A refusal leaves the sleep to end at the old time)
         if !crate::sigthread::running() {
+            // (starting it takes a library lock, and a wait is reached from calls that enter nothing: the pthread ones)
+            let _entry = crate::sig::enter();
             let _ = crate::sigthread::need(false);
         }
         // (said before the page is read: a step after the read finds the mark)
