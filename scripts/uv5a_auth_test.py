@@ -145,6 +145,11 @@ def run_seed(elf, recovery):
         login(s, b"alice", b"alice-pass", "alice")
         s.shell_ready("alice's session")
         s.command(b"print $env.USER $env.UID", [b"alice 1001"], "a session for alice only")
+        # SGN10: alice's profile names its own escape key, Ctrl-X
+        s.command(b"spin", [b"spinning"], "a job to end with the profile's key")
+        time.sleep(0.5)
+        s.say(b"\x18")
+        s.lines_are([b"[exit -1]"], "the escape key the profile names ends it")
     else:
         s.at(b"login: ", "the login")
         s.say(b"!reset\n")
