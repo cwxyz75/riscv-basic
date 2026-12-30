@@ -1000,6 +1000,7 @@ static int prefork_test(int argc, char **argv) { (void)argc; (void)argv; return 
 #define RUN_PREFORK(argc, argv) 0
 static int pidfd_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_PIDFD(argc, argv) 0
+static int groups_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_GROUPS(argc, argv) 0
 static int exec_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_EXEC(argc, argv) 0
