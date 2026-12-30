@@ -1142,7 +1142,7 @@ HEAP_REFUSAL_TESTS := fetch_the_program_image,port_wait_takes_packets_with_the_h
 # (no `os-user` first: the narrowed build below builds all of user space. The ordinary programs are put back only when more targets were
 # asked for in this `make`, which builds `os-user` once: alone, the next `make` that wants them builds them, the variable having changed.)
 # (a hang ends by the harness's stall report well inside the CI job's limit: these few tests are never silent for long)
-os-ktest-heap-refusal: export OS_BOOT_STALL := 90
+os-ktest-heap-refusal: export OS_BOOT_STALL ?= 90
 os-ktest-heap-refusal: suite-sources
 	OS_SUITE_ONLY=$(HEAP_REFUSAL_TESTS) scripts/user_cargo.sh build
 	touch target/user/riscv64gc-unknown-riscv-os/debug/suite

@@ -2542,7 +2542,7 @@ def one_test(kernel, test, must_fail=False):
     STOP_ON_FAIL.clear()
     STOPPED.clear()
     if must_fail:
-        STOP_ON_FAIL.add(test)
+        STOP_ON_FAIL.update(test.split(","))
     lines, status, timed_out, text = run(kernel)
     _, tests, done, panics, _ = parse(lines)
     names = test.split(",")
