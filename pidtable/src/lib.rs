@@ -893,9 +893,16 @@ impl<T> Table<T> {
         else {
             return false;
         };
-        (e.state, e.code, e.bound) = (State::Exited(code), code, true);
-        let scope = e.scope;
+        let (scope, pgid) = (e.scope, e.pgid);
+        // (a reservation is a link of its group to its parent's, as a process is)
+        let was_link = self.links(pid);
+        if let Some(e) = self.entry_mut(pid) {
+            (e.state, e.code, e.bound) = (State::Exited(code), code, true);
+        }
         self.count(scope, 1, 0, pid);
+        if was_link {
+            self.check_orphaned(pgid);
+        }
         true
     }
 

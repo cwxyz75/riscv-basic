@@ -327,3 +327,27 @@ fn tcsetpgrp_of_a_thread_that_blocks_sigttou_goes_through_and_a_sigttou_is_not_s
     }
     assert_eq!(drain(&mut t).len(), 1, "one signal for the two asks");
 }
+
+#[test]
+fn a_reservation_ended_unused_can_leave_a_stopped_group_orphaned() {
+    let mut t = Table::new(()).unwrap();
+    let (_, sh, _) = shell(&mut t);
+    // the job: its leader, whose parent is outside the group, is waited for by the shell
+    let a = job(&mut t, sh, 1);
+    // a process whose parent ended: its new one is outside the session, so it holds no group of it from being orphaned
+    let q = run(&mut t, sh, 0);
+    let m = run(&mut t, q, 0);
+    t.exit(q, 0, &mut |_, _| {});
+    settle(&mut t);
+    // `held` leads a group, puts a reservation of its there and leaves: the reservation's link is all that is left of it
+    let held = run(&mut t, sh, 0);
+    t.setpgid(held, 0, held).unwrap();
+    let r = t.reserve(held, 0, ()).unwrap();
+    t.setpgid(held, r, held).unwrap();
+    t.setpgid(m, 0, held).unwrap();
+    t.stopped(m, true);
+    t.setpgid(held, 0, a[0]).unwrap();
+    assert!(drain(&mut t).is_empty());
+    assert!(t.end_reserved(held, r, 1));
+    assert!(!drain(&mut t).is_empty(), "SIGHUP and SIGCONT to the group");
+}

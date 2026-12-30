@@ -790,6 +790,13 @@ impl Os {
     }
 
     /// Whether the terminal has stopped the foreground job (SIG2): none of it runs and some of it is stopped.
+    /// Take the pending interrupt. A hang-up is one, said here once, so that a second look while cleaning up does not take it for a
+    /// second one (J9); the waits and reads look at `hung` themselves.
+    fn take_interrupt(&mut self) -> bool {
+        let hang_up = self.hung && !core::mem::replace(&mut self.hung_said, true);
+        core::mem::take(&mut self.interrupt) || hang_up
+    }
+
     fn job_stopped(&mut self) -> bool {
         let mut any = false;
         for p in self.fg_members.clone() {
@@ -2950,7 +2957,7 @@ impl Host for Os {
                 }
             }
             self.poll_ctl();
-            if core::mem::take(&mut self.interrupt) || self.hung {
+            if self.take_interrupt() || self.hung {
                 return None;
             }
             io::nap(2);
@@ -2965,7 +2972,7 @@ impl Host for Os {
         loop {
             self.serve();
             self.poll_ctl();
-            if core::mem::take(&mut self.interrupt) || self.hung {
+            if self.take_interrupt() || self.hung {
                 return WaitOutcome::Interrupted;
             }
             let now = sys::clock_get();
@@ -3024,7 +3031,6 @@ impl Host for Os {
         };
         // the terminal: its news is heard meanwhile, and a hang-up is its end
         if s.0 == 0 {
-            let interrupted = self.interrupt;
             loop {
                 let r = sys::socket_read(h, buf.as_mut_ptr(), buf.len());
                 match r.status() {
@@ -3032,7 +3038,7 @@ impl Host for Os {
                     Some(Status::ShouldWait) => {
                         self.poll_ctl();
                         // (a Ctrl-C ends the input, and the command then finds itself interrupted)
-                        if self.hung || (self.interrupt && !interrupted) {
+                        if self.hung || self.interrupt {
                             return Ok(0);
                         }
                         let mut on = alloc::vec![(h, signals::READABLE | signals::PEER_CLOSED)];
@@ -3357,10 +3363,7 @@ impl Host for Os {
 
     fn interrupted(&mut self) -> bool {
         self.poll_ctl();
-        // (a hang-up is one interrupt here, so that a second look while cleaning up does not take it for a second one (J9); the waits
-        // and reads look at `hung` themselves)
-        core::mem::take(&mut self.interrupt)
-            || (self.hung && !core::mem::replace(&mut self.hung_said, true))
+        self.take_interrupt()
     }
 
     fn pipeline(&mut self, foreground: bool) {
@@ -3540,7 +3543,7 @@ impl Host for Os {
         self.settle_terminal();
         // (a Ctrl-C that reached the job is not the next command's)
         self.owner_news();
-        self.interrupt = self.hung;
+        self.interrupt = self.hung && !self.hung_said;
         self.go_raw();
     }
 

@@ -742,6 +742,17 @@ def sec_basics(s):
     s.wait_for_prompt = True
     s.prompt()
     step(b"busybox echo after\n", [b"$ busybox echo after", b"after"], "a program after an interrupted read runs")
+    # the key typed with the command: it is pending when the read starts
+    s.p.stdin.write(b"lines\n\x03")
+    s.p.stdin.flush()
+    s.wait_for_prompt = False
+    for want in (b"$ lines", b"^C"):
+        line = s.next_line("a Ctrl-C typed with the command ends its read")
+        if line != want:
+            fail(s, f"a read with the key already typed: expected {want!r}, got {line!r}")
+    s.wait_for_prompt = True
+    s.prompt()
+    step(b"busybox echo after\n", [b"$ busybox echo after", b"after"], "and the next program runs")
     step(b"ctest signals foreground\n", [b"$ ctest signals foreground", b"foreground 1 1", b"own group 0", b"no such group 1"], "tcgetpgrp and tcsetpgrp of a C program")
     # SGN10 (OD436): the escape key ends a program that turned ISIG off and blocked every signal; at the prompt it does nothing
     step(b"ctest signals deaf\n", [b"$ ctest signals deaf", b"deaf"], "a program in raw mode that blocks every signal")
