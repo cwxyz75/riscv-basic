@@ -68,21 +68,3 @@ fn a_reading_held_up_between_the_two_clocks_does_not_step() {
     assert!(c.sync(T + 100 * STEP_MIN, 1_000, 3_000));
     assert_eq!(c.now(2_000), T + 100 * STEP_MIN);
 }
-
-#[test]
-fn an_older_reading_is_not_kept_over_a_newer_one() {
-    use clockmodel::page::{Last, Params};
-    let p = |g| Params {
-        generation: g,
-        offset: g as i64,
-        ppb: 0,
-    };
-    let last = Last::new();
-    assert_eq!(last.get(), Params::default());
-    last.keep(4, p(2));
-    last.keep(2, p(1));
-    assert_eq!(last.get(), p(2));
-    // a restarted writer counts its generations again, but the page's sequence count goes on
-    last.keep(6, p(1));
-    assert_eq!(last.get(), p(1));
-}

@@ -24,6 +24,8 @@ nothing.
 This parser is deliberately written separately from the Rust code that prints the
 lines (`kcore::testlog`), so the two cannot share a misreading of the format.
 """
+import contextlib
+import io
 import os
 import re
 import shutil
@@ -2513,6 +2515,20 @@ def selftest_k() -> int:
         SLICE = saved
     results.update(results_marker)
     results.update(claims)
+    # (a negative control of one test ends at that test's FAIL line, so that what the mutant does to the tests after it cannot hang the job)
+    global run
+    real, armed = run, []
+    def fake(_kernel):
+        armed.append(set(STOP_ON_FAIL))
+        return ["##TEST t FAIL planted", "##DONE pass=0 fail=1"], 1, False, ""
+    try:
+        run = fake
+        with contextlib.redirect_stdout(io.StringIO()):
+            one_test("kernel", "t", must_fail=True)
+    finally:
+        run = real
+        STOP_ON_FAIL.clear()
+    results["a negative control of one test is stopped at its FAIL line"] = armed == [{"t"}]
     for what, good in results.items():
         print(("ok: " if good else "FAIL: ") + what)
     return 0 if all(results.values()) else 1
@@ -2521,7 +2537,12 @@ def selftest_k() -> int:
 def one_test(kernel, test, must_fail=False):
     """One suite test alone (the kernel's suite built with OS_SUITE_ONLY=TEST, `scripts/netd_oom_boot.sh`): 0 when it ran, passed, and nothing
     else failed or panicked. With `must_fail` (a negative control): 0 only when the test itself reported FAIL; a stall, a panic or a boot
-    that never reached it is not a detection. `test` may be several names with commas between them (a suite built with them all): each must have run."""
+    that never reached it is not a detection. The boot is stopped at that FAIL line: what a mutant does to the tests after it says nothing, and
+    one that loses a wake would hang there. `test` may be several names with commas between them (a suite built with them all): each must have run."""
+    STOP_ON_FAIL.clear()
+    STOPPED.clear()
+    if must_fail:
+        STOP_ON_FAIL.update(test.split(","))
     lines, status, timed_out, text = run(kernel)
     _, tests, done, panics, _ = parse(lines)
     names = test.split(",")
@@ -2541,6 +2562,8 @@ def one_test(kernel, test, must_fail=False):
         print(l)
     what = "negative control not caught" if must_fail else "FAIL"
     summary = f"{test}: {what} ({kernel}; ran {mine}, status {status}, timed out {timed_out}, panics {panics[:1]})"
+    if timed_out:
+        summary += "\n" + TIMEOUT_REASON[0]
     try:
         os.makedirs("target/fail-logs", exist_ok=True)
         with open(f"target/fail-logs/one-{test[:100]}-{int(time.time())}.log", "w") as lf:

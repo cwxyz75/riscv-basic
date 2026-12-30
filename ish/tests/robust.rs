@@ -184,7 +184,7 @@ fn a_hostile_data_expression_is_bounded() {
     assert_eq!(sh.run_script("print (len (range 100000))"), 0);
 }
 
-/// The host sends on what was typed while a job was being started once it is told the job is all there (OD491): it is told for
+/// The host sends on what was typed while a job was being started once it is told the job is all there (OD492): it is told for
 /// every pipeline of programs, one whose output the shell's own stages read included.
 #[test]
 fn every_pipeline_of_programs_is_told_of_as_started() {

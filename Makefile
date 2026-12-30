@@ -899,7 +899,7 @@ os-miri-2:
 	# (the allocation-failure sweep starts child processes of itself, which Miri cannot do; the host run and `os-allocfail` cover it)
 	cargo +$(MIRI_TOOLCHAIN) miri test -p ksys $(addprefix --test ,$(MIRI_KSYS_2)) --target-dir target/miri -- --skip every_failing_allocation_is_reported_as_no_memory_and_leaves_the_state_clean
 os-miri-3:
-	cargo +$(MIRI_TOOLCHAIN) miri test -p abi -p kcore -p kshared --lib --test frame_model --target-dir target/miri
+	cargo +$(MIRI_TOOLCHAIN) miri test -p abi -p kcore -p kshared --lib --test frame_model --test direct_copy --target-dir target/miri
 	cargo +$(MIRI_TOOLCHAIN) miri test -p ksys --lib $(addprefix --test ,$(MIRI_KSYS_3)) --target-dir target/miri
 	cargo +$(MIRI_TOOLCHAIN) miri test -p ksys --doc --target-dir target/miri
 	cargo +$(MIRI_TOOLCHAIN) miri test -p klock --target-dir target/miri
@@ -1141,6 +1141,8 @@ HEAP_REFUSAL_ELF := target/os-fault-alloc/$(KERNEL_TARGET)/debug/kernel
 HEAP_REFUSAL_TESTS := fetch_the_program_image,port_wait_takes_packets_with_the_heap_refusing,a_threads_first_wait_admits_nothing,a_kept_call_is_kept_with_the_heap_refusing,a_wait_is_never_refused_for_memory,a_call_never_waits_for_memory_after_its_reply_came,a_woken_wait_makes_no_allocation,a_hart_keeps_its_spare_while_a_thread_sleeps,calls_that_make_nothing_are_never_refused,a_stopped_thread_can_be_resumed_with_the_heap_refusing,a_binding_ends_with_a_handle_sent_by_reply_wait,a_binding_ends_with_a_handle_sent_by_channel_call,a_supervisor_loop_survives_a_refusing_heap,a_signal_is_delivered_with_the_heap_refusing,a_caught_fault_with_the_signal_thread_refused_ends_the_process,an_interrupted_call_is_restarted_with_the_heap_refusing
 # (no `os-user` first: the narrowed build below builds all of user space. The ordinary programs are put back only when more targets were
 # asked for in this `make`, which builds `os-user` once: alone, the next `make` that wants them builds them, the variable having changed.)
+# (a hang ends by the harness's stall report well inside the CI job's limit: these few tests are never silent for long)
+os-ktest-heap-refusal: export OS_BOOT_STALL ?= 90
 os-ktest-heap-refusal: suite-sources
 	OS_SUITE_ONLY=$(HEAP_REFUSAL_TESTS) scripts/user_cargo.sh build
 	touch target/user/riscv64gc-unknown-riscv-os/debug/suite

@@ -184,6 +184,8 @@ pub fn strftime(fmt: &[u8], tm: &Tm, out: &mut Vec<u8>) -> Result<(), BadConvers
                 if tm.hour >= 12 { "PM" } else { "AM" }
             ),
             b'R' => format!("{:02}:{:02}", tm.hour, tm.min),
+            // (the zone is UTC: what `mktime` would say)
+            b's' => format!("{}", timegm(tm).ok_or(BadConversion)?),
             b'S' => format!("{:02}", tm.sec),
             b't' => "\t".into(),
             b'T' | b'X' => format!("{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec),
