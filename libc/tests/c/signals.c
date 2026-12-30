@@ -346,7 +346,7 @@ int signals_test(int argc, char **argv) {
         return write(1, "written\n", 8) == 8 ? 0 : 1;
     }
     /* a writer of the output is left behind, by `fork` alone: what was written before must not wait for it (SGN11) */
-    if (argc > 1 && strcmp(argv[1], "leaves-writer") == 0) {
+    if (argc > 2 && strcmp(argv[2], "leaves-writer") == 0) {
         if (write(1, "early\n", 6) != 6) return 1;
         pid_t k = fork();
         if (k == 0) {
