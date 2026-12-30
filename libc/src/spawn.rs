@@ -1524,7 +1524,7 @@ unsafe fn exec_start(
     file: *const c_char,
     argv: *const *const c_char,
     envp: Option<*const *const c_char>,
-) -> Result<(u64, c_int), c_int> {
+) -> Result<(u64, c_int, Option<Held>), c_int> {
     if file.is_null() || argv.is_null() {
         return Err(14);
     }
@@ -1543,11 +1543,13 @@ unsafe fn exec_start(
         crate::ptimer::alarm_take()
     };
     passing.alarm = alarm;
+    // (a `vfork` child's program is its parent's child: held from the start until it is in the table)
+    let gate = in_vfork_child().then(children_held);
     let started = start(&name, &args, &env, passing, Unsent(0));
     if let (Err(_), Some((deadline, period))) = (&started, alarm) {
         crate::ptimer::alarm_inherit(deadline, period);
     }
-    started
+    started.map(|(h, pid)| (h, pid, gate))
 }
 
 /// The program's strings for `/proc`: each argument and then each environment string, its length before it.
@@ -1589,8 +1591,6 @@ unsafe fn exec_in_place(
     if file.is_null() || argv.is_null() {
         return 14;
     }
-    // (another thread's `exec` waits here until this one has failed; if it succeeds, the process ends)
-    let _gate = exec_held();
     let planned = || -> Result<_, c_int> {
         let (name, args) = plan(CStr::from_ptr(file).to_bytes(), string_array(argv), 0)?;
         let env = match envp {
@@ -1606,6 +1606,9 @@ unsafe fn exec_in_place(
         Ok(p) => p,
         Err(e) => return e,
     };
+    // (another thread's `exec` waits here until this one has failed; if it succeeds, the process ends. Taken once the program's
+    // memory has been read)
+    let _gate = exec_held();
     let conn = match rt::pid::exec_prepare(pidd) {
         Ok(c) => Unsent(c),
         Err(e) => return pid_errno(e),
@@ -1662,16 +1665,15 @@ unsafe fn exec_with(
         errno::set(exec_in_place(pidd, file, argv, envp));
         return -1;
     }
-    // (a `vfork` child's program is its parent's child: held from the start until it is in the table, and let go of before the jump)
-    let gate = in_vfork_child().then(children_held);
     match exec_start(file, argv, envp) {
         Err(e) => {
             errno::set(e);
             -1
         }
-        Ok((h, pid)) => {
+        Ok((h, pid, gate)) => {
             if in_vfork_child() {
                 let (pid, _) = adopt_child(pid, h);
+                // (let go of before the jump)
                 drop(gate);
                 vfork_return(Ok(pid))
             }
@@ -1886,8 +1888,9 @@ unsafe fn spawn_impl(
         Ok(p) => p,
         Err(e) => return e,
     };
+    let env = string_array(envp);
     let _gate = children_held();
-    match start(&name, &args, &string_array(envp), passing, Unsent(0)) {
+    match start(&name, &args, &env, passing, Unsent(0)) {
         Ok((h, spid)) => {
             let (p, _) = adopt_child(spid, h);
             if !pid.is_null() {
@@ -2355,12 +2358,17 @@ pub extern "C" fn kill(pid: c_int, sig: c_int) -> c_int {
 // ---- system and popen: the command goes to the compat shell (BusyBox `hush`, work item T139) ----
 
 /// Start `busybox hush -c cmd` with the descriptors `actions` makes of the caller's (as `posix_spawn` with those file actions would).
-unsafe fn start_shell(cmd: *const c_char, actions: &[Action]) -> Result<(u64, c_int), c_int> {
+/// With the gate, which the caller holds until the child is in the table: taken after the program's memory is read, so that a bad
+/// pointer faults with it free.
+unsafe fn start_shell(cmd: *const c_char, actions: &[Action]) -> Result<(u64, c_int, Held), c_int> {
     let line = CStr::from_ptr(cmd).to_bytes().to_vec();
     let argv: Vec<Vec<u8>> =
         alloc::vec![b"busybox".to_vec(), b"hush".to_vec(), b"-c".to_vec(), line];
     let passing = passing_for(Some(actions))?;
-    start(b"busybox", &argv, &current_env(), passing, Unsent(0))
+    let env = current_env();
+    let gate = children_held();
+    let (h, pid) = start(b"busybox", &argv, &env, passing, Unsent(0))?;
+    Ok((h, pid, gate))
 }
 
 /// `system`: run the command with `hush` and wait; a null command asks whether there is a shell (there is, if this program may
@@ -2372,9 +2380,8 @@ pub unsafe extern "C" fn system(cmd: *const c_char) -> c_int {
     if cmd.is_null() {
         return c_int::from(SPAWN_CH.load(Ordering::Relaxed) != 0);
     }
-    let gate = children_held();
     match start_shell(cmd, &[]) {
-        Ok((h, pid)) => {
+        Ok((h, pid, gate)) => {
             let (pid, _) = adopt_child(pid, h);
             drop(gate);
             let mut status = 0;
@@ -2419,12 +2426,12 @@ pub unsafe extern "C" fn popen(cmd: *const c_char, mode: *const c_char) -> *mut 
     if theirs != target {
         actions.push(Action::Close(theirs));
     }
-    let _gate = children_held();
     let started = start_shell(cmd, &actions);
     crate::fd::close(theirs);
     match started {
-        Ok((h, pid)) => {
+        Ok((h, pid, gate)) => {
             let (pid, _) = adopt_child(pid, h);
+            drop(gate);
             let f = crate::file::fdopen(mine, mode);
             if f.is_null() {
                 crate::fd::close(mine);

@@ -318,6 +318,30 @@ static void threads(void) {
     say("threads: one that execs while another starts and waits for programs", good == 4);
 }
 
+static void reap_any(int s) {
+    (void)s;
+    int e = errno;
+    while (waitpid(-1, NULL, WNOHANG) > 0) heard++;
+    errno = e;
+}
+
+/* A handler that calls back into what a start holds, while programs are started, and an `exec` after. */
+static void handlers(void) {
+    pid_t c = fork();
+    if (c == 0) {
+        char *av[] = {(char *)self, "exec", "exit", "0", NULL};
+        handle(SIGCHLD, reap_any);
+        for (int i = 0; i < 2; i++) {
+            pid_t k;
+            if (posix_spawn(&k, self, NULL, NULL, av, environ)) _exit(1);
+        }
+        int nums[] = {6};
+        again("exit", 1, nums);
+        _exit(2);
+    }
+    say("handlers: programs are reaped by a handler while others start, and the exec after goes on", code_of(c) == 6);
+}
+
 static void alarms(void) {
     pid_t c = fork();
     if (c == 0) {
@@ -461,7 +485,7 @@ exec_test(int argc, char **argv)
         const char *name;
         void (*run)(void);
     } cases[] = {{"keeps", keeps}, {"failed", failed}, {"vfork", vforked}, {"signal", signalled}, {"locks", locks}, {"chain", chain},
-                 {"twice", twice}, {"threads", threads}, {"alarm", alarms}};
+                 {"twice", twice}, {"threads", threads}, {"alarm", alarms}, {"handlers", handlers}};
     for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++)
         if (!strcmp(mode, "all") || !strcmp(mode, cases[i].name)) cases[i].run();
     if (!strcmp(mode, "rust")) rust();

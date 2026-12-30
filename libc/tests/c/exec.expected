@@ -18,3 +18,4 @@ twice: two forked children exec, and the first again: 1
 threads: two that exec at once make one program: 1
 threads: one that execs while another starts and waits for programs: 1
 alarm: kept by a failed exec, and the new program's, once: 1
+handlers: programs are reaped by a handler while others start, and the exec after goes on: 1

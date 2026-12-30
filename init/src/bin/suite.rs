@@ -23308,6 +23308,10 @@ fn alarm_is_the_pids_over_an_exec() -> Outcome {
     exec_case("alarm")
 }
 
+fn a_handler_that_waits_does_not_stop_a_start_or_an_exec() -> Outcome {
+    exec_case("handlers")
+}
+
 fn a_pidfd_follows_its_pid_over_an_exec() -> Outcome {
     exec_run("pidfd", b"pidfd: it follows the pid over an exec: 1\n")
 }
@@ -83306,6 +83310,10 @@ pub fn app_main() -> i32 {
             two_threads_that_exec_make_one_program,
         ),
         ("alarm_is_the_pids_over_an_exec", alarm_is_the_pids_over_an_exec),
+        (
+            "a_handler_that_waits_does_not_stop_a_start_or_an_exec",
+            a_handler_that_waits_does_not_stop_a_start_or_an_exec,
+        ),
         (
             "a_pidfd_follows_its_pid_over_an_exec",
             a_pidfd_follows_its_pid_over_an_exec,
