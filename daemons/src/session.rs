@@ -874,24 +874,20 @@ pub fn start_stack(
         // the clock service is a second client of the device manager
         let (cd_mine, cd_theirs) = chan(b)?;
         let req = proto::devmgr::encode_connect(1)?;
-        let w = sys::channel_write(dm_mine, req.as_ptr(), req.len(), &cd_theirs, 1);
-        if w.status != 0 {
-            return Err(refused(w.status, 30));
-        }
-        b.give(cd_theirs);
-        let w = sys::object_wait(dm_mine, rt::abi::signals::READABLE, sys::clock_get() + 3000);
-        if w.status != 0 {
-            return Err(refused(w.status, 30));
-        }
+        // (a call: the device manager answers or dies, so there is no deadline, which would cost the session its clock on a slow machine)
         let mut rb = [0u8; 16];
-        let r = sys::channel_read(dm_mine, rb.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
-        if r.status != 0 {
-            return Err(refused(r.status, 30));
+        let answer = rt::rpc::call(dm_mine, &req, &[cd_theirs], &mut rb, &mut [], u64::MAX);
+        if !answer.is_err_and(|e| e.not_sent()) {
+            b.give(cd_theirs);
         }
+        let n = match answer {
+            Ok((n, _)) => n,
+            Err(e) => return Err(refused(e.status(), 30)),
+        };
         // (refused for room, the device manager closed the clock's end: the login fails rather than go without a clock unsaid)
         use proto::devmgr::Status as Dm;
         if matches!(
-            proto::devmgr::decode_reply(&rb[..r.a1]),
+            proto::devmgr::decode_reply(&rb[..n]),
             Some((_, Dm::NoMemory | Dm::Quota))
         ) {
             return Err(StartError::Memory);
@@ -900,7 +896,7 @@ pub fn start_stack(
             .clone_conn(proto::file::rights::ALL)
             .map_err(fs_failed)?;
         b.hold(clock_pub.ch);
-        // (what `clockd` says, once, when the clock page holds the time)
+        // (the channel the session calls `clockd` on, to hear that the clock page holds the time)
         let (ready_mine, ready_theirs) = chan(b)?;
         keep(services.start(
             b,
@@ -915,16 +911,24 @@ pub fn start_stack(
             &[cd_mine, clock_pub.ch, clock_page, clock_step, ready_theirs],
             &[],
         )?);
-        // no program of the session is to run before the clock is set (the shell is started below): wait for the first publication, or for the end of
-        // a `clockd` that will never make it (its end of the channel closes with it)
-        let w = sys::object_wait(
+        // no program of the session is to run before the clock is set (the shell is started below): a call that `clockd` answers once the page
+        // holds the time. A call, so that `clockd` runs at our priority meanwhile; no deadline, as it answers or ends (PEER_CLOSED)
+        let mut heard = [0u8; 4];
+        let said = rt::rpc::call(
             ready_mine,
-            rt::abi::signals::READABLE | rt::abi::signals::PEER_CLOSED,
+            &1u32.to_le_bytes(),
+            &[],
+            &mut heard,
+            &mut [],
             u64::MAX,
         );
         b.close(ready_mine);
-        if w.status != 0 {
-            return Err(refused(w.status, 30));
+        match said {
+            Ok(_) => {}
+            Err(e) if e.status() == rt::abi::status::Status::PeerClosed.code() => {
+                rt::println!("sessiond: clockd did not set the clock");
+            }
+            Err(e) => return Err(refused(e.status(), 30)),
         }
         if !with_volumes {
             // (the services end when their first client goes: held as long as the session, and closed with it)
