@@ -12,6 +12,7 @@
 #include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -576,30 +577,52 @@ static int crash(int locked) {
 extern uint64_t __os_test_debug_stat(uint64_t which, uint64_t arg);
 extern int __os_test_refuse_library_thread(int watchdog);
 
-// A `fault-alloc` kernel only: the exception message cannot be read (its handles need memory), so no handler can be reached and the fault ends
-// the process by its signal, as Linux does when it cannot set up a handler's frame.
+static atomic_int usr1_ran, spin_stop;
+
+static void count_usr1(int sig) { (void)sig; atomic_fetch_add(&usr1_ran, 1); }
+
+static void *spin_until_told(void *arg) {
+    while (!atomic_load(&spin_stop))
+        ;
+    return arg;
+}
+
+// A `fault-alloc` kernel only. An ordinary delivery with the signal thread refused leaves fault handling in place (no message waits, so
+// nothing is lost). A fault whose message it cannot read (its handles need memory) reaches no handler and ends the process by its signal, as
+// Linux does when it cannot set up a handler's frame: an illegal instruction here, so that the signal thread's own death would not pass.
 static int refused_fault(void) {
     fflush(stdout);
     pid_t p = fork();
     if (p == 0) {
         CHECK(on(SIGSEGV, map_it, 0) == 0);
+        CHECK(on(SIGILL, skip, 0) == 0);
+        CHECK(signal(SIGUSR1, count_usr1) != SIG_ERR);
         handled_fault();
+        pthread_t t;
+        CHECK(pthread_create(&t, 0, spin_until_told, 0) == 0);
         __os_test_debug_stat(444, 1);
         CHECK(__os_test_refuse_library_thread(0) == 0);
-        volatile char *q = hole();
-        (void)q[0];
+        CHECK(pthread_kill(t, SIGUSR1) == 0);
+        for (int i = 0; i < 5000 && !atomic_load(&usr1_ran); i++)
+            usleep(1000);
+        CHECK(atomic_load(&usr1_ran) == 1);
+        CHECK(__os_test_refuse_library_thread(2) == 0);
+        handled_fault();
+        CHECK(__os_test_refuse_library_thread(0) == 0);
+        __asm__ volatile("unimp");
         _exit(93);
     }
     CHECK(p > 0);
     // (bounded: a signal thread that goes round on the message would keep the child for ever)
     int st = 0, done = 0;
-    for (int i = 0; i < 5000 && !done; i++) {
+    for (int i = 0; i < 10000 && !done; i++) {
         done = waitpid(p, &st, WNOHANG) == p;
         if (!done) usleep(1000);
     }
     if (!done) kill(p, SIGKILL);
-    printf("refused fault: ended %d, by signal %d\n", done, done && WIFSIGNALED(st) ? WTERMSIG(st) : 0);
     __os_test_debug_stat(201, 0);
+    printf("refused fault: ended %d, by signal %d, exit %d\n", done, done && WIFSIGNALED(st) ? WTERMSIG(st) : 0,
+           done && WIFEXITED(st) ? WEXITSTATUS(st) : 0);
     return 0;
 }
 

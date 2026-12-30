@@ -18,7 +18,8 @@
 //!
 //! **The watchdog**, a second thread with a port of its own, takes no lock at all. It resolves every stop a sender asked for: a thread inside
 //! the library is resumed (it delivers as it leaves), one that runs the program's code is handed to the signal thread, which may then take the
-//! table's lock: whoever holds that lock is inside the library, and so is resumed here. It also waits for the signal thread's SUSPENDED signal
+//! table's lock: whoever holds that lock is inside the library, and so is resumed here. (A sender whose stop binding is refused resolves its own
+//! stop the same way, after waiting for it: `resolve_here`.) It also waits for the signal thread's SUSPENDED signal
 //! and, on a fault of that thread's (which would wait on the exception channel it reads itself), ends the process with a line on the standard
 //! error that names the fault.
 
@@ -71,6 +72,8 @@ static TID: AtomicU64 = AtomicU64::new(0);
 static WATCH: AtomicU64 = AtomicU64::new(0);
 static WATCH_PORT: AtomicU64 = AtomicU64::new(0);
 static CHANNEL: AtomicU64 = AtomicU64::new(0);
+/// The exception channel `unreadable` closed, for a `fork` child to close its copy (a handle value is not reused).
+static RETIRED: AtomicU64 = AtomicU64::new(0);
 static EVENT: AtomicU64 = AtomicU64::new(0);
 static BLOCK: AtomicUsize = AtomicUsize::new(0);
 static WATCH_BLOCK: AtomicUsize = AtomicUsize::new(0);
@@ -570,7 +573,7 @@ extern "C" fn watch(_arg: usize, _tid: usize) -> ! {
         }
         for p in &packets[..r.a1] {
             if p.kind == rt::abi::port_packet::USER && p.payload[0] == OP_REFUSE {
-                refuse_me();
+                refuse_me(false);
             } else if p.key == KEY_CRASH {
                 // (a stop of the whole process, job control's, raises SUSPENDED too, and is over when this runs: a fault is not)
                 let t = sys::object_signals(THREAD.load(Ordering::Acquire));
@@ -639,20 +642,25 @@ pub(crate) fn rearm_timer(key: u64) {
 
 /// Test hook (WN8): every class-R allocation the kernel makes for the calling thread fails from here on (a `fault-alloc` kernel; nothing on any
 /// other), until some thread's `debug_stat` 201.
-fn refuse_me() {
+fn refuse_me(back: bool) {
     // (and no section at entry: a call is what it says it is, or it is refused, WN5)
-    sys::debug_stat2(447, 1);
-    sys::debug_stat2(208, 1);
+    sys::debug_stat2(447, u64::from(!back));
+    sys::debug_stat2(if back { 201 } else { 208 }, 1);
     REFUSING.store(1, Ordering::SeqCst);
     sys::futex_wake(REFUSING.as_ptr(), 1);
 }
 
-/// Test hook (WN8): [`refuse_me`] on the signal thread, or with `watchdog` on the watchdog; returns once it is armed.
+/// Test hook (WN8): [`refuse_me`] on the signal thread (`who` 0) or the watchdog (1), or take it back on the signal thread (2); returns once
+/// that is done.
 #[no_mangle]
-pub extern "C" fn __os_test_refuse_library_thread(watchdog: c_int) -> c_int {
-    let port = if watchdog != 0 { &WATCH_PORT } else { &PORT };
+pub extern "C" fn __os_test_refuse_library_thread(who: c_int) -> c_int {
+    let port = if who == 1 { &WATCH_PORT } else { &PORT };
     REFUSING.store(0, Ordering::SeqCst);
-    let q = sys::port_queue(port.load(Ordering::Acquire), 0, [OP_REFUSE, 0, 0, 0]);
+    let q = sys::port_queue(
+        port.load(Ordering::Acquire),
+        0,
+        [OP_REFUSE, u64::from(who == 2), 0, 0],
+    );
     for _ in 0..100 {
         if q.status != 0 || REFUSING.load(Ordering::SeqCst) != 0 {
             return q.status;
@@ -691,7 +699,7 @@ extern "C" fn main(_arg: usize, _tid: usize) -> ! {
                         let _table = (p.payload[1] != 0).then(crate::sig::table);
                         unsafe { core::arch::asm!("unimp") }
                     }
-                    OP_REFUSE => refuse_me(),
+                    OP_REFUSE => refuse_me(p.payload[1] != 0),
                     _ => {}
                 }
             } else if p.key & crate::ptimer::KEY_TIMER != 0 {
@@ -821,15 +829,17 @@ fn faults() {
         return;
     }
     loop {
+        // (asked first, which is never refused: a read may be refused before it looks at the queue, and only one with a message waiting says
+        // anything. Nobody else takes from it)
+        let level = sys::object_signals(ch);
+        if level.status != 0 || level.a1 as u32 & sg::READABLE == 0 {
+            return;
+        }
         let mut m = [0u64; 5];
         let mut hs = [0u64; 2];
         let r = sys::channel_read(ch, m.as_mut_ptr().cast(), 40, hs.as_mut_ptr(), 2);
-        match r.status() {
-            Some(rt::abi::status::Status::Ok) => {}
-            Some(rt::abi::status::Status::ShouldWait | rt::abi::status::Status::PeerClosed) => {
-                return
-            }
-            _ => return unreadable(ch),
+        if r.status != 0 {
+            return unreadable(ch);
         }
         if r.a2 != 2 {
             continue;
@@ -848,7 +858,9 @@ fn faults() {
 /// which goes on as one nobody took (a supervisor's channel, or the end of the process). No going round until memory returns.
 fn unreadable(ch: u64) {
     crate::fd::try_stderr(b"libc: a fault cannot be handed to its handler (no memory)\n");
-    CHANNEL.store(0, Ordering::Release);
+    // (kept where a `fork` that copied the handle before this, and the memory after, still finds it: a copy left open would keep the message)
+    RETIRED.store(ch, Ordering::SeqCst);
+    CHANNEL.store(0, Ordering::SeqCst);
     sys::handle_close(ch);
 }
 
@@ -1435,7 +1447,15 @@ extern "C" fn restore(frame: *const u8) -> ! {
 
 /// In a `fork` child, before it makes a handle of its own: close the copies of the parent's (the same values).
 pub(crate) fn fork_child_close() {
-    for h in [&THREAD, &WATCH, &CHANNEL, &PORT, &WATCH_PORT, &EVENT] {
+    for h in [
+        &THREAD,
+        &WATCH,
+        &CHANNEL,
+        &RETIRED,
+        &PORT,
+        &WATCH_PORT,
+        &EVENT,
+    ] {
         let h = h.swap(0, Ordering::AcqRel);
         if h != 0 {
             sys::handle_close(h);
