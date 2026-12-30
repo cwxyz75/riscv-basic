@@ -261,7 +261,7 @@ static int threaded(void) {
 }
 
 /* At the job's page limit a fork fails with nothing left behind (NR13: the job's QUOTA is EAGAIN, as POSIX says of a resource limit; NO_MEMORY is ENOMEM), and works again once the memory is given back. The suite runs it in a job of the
- * program's own pages and 2048 more. */
+ * program's own pages, as many again (the child's copy) and 1024 more. */
 static int limit(void) {
     enum { PAGES = 1300 };
     char *m = mmap(NULL, PAGES * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

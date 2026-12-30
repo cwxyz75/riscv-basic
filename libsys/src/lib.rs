@@ -18,6 +18,17 @@ pub mod page;
 
 pub use image::Image;
 
+/// The calls that have a second wrapper, `sys_<name>_c`, which looks at a word before it enters the kernel (SGN4; `build.rs`).
+pub const CANCELLABLE: &[&str] = &[
+    "OBJECT_WAIT",
+    "OBJECT_WAIT_BYTES",
+    "PORT_WAIT_MANY",
+    "FUTEX_WAIT",
+    "FUTEX_LOCK_PI",
+    "CHANNEL_CALL",
+    "CHANNEL_CALL_RESUME",
+];
+
 /// Is `symbol` the wrapper of the call `constant` names (`abi::syscall::TABLE`'s name): `sys_` and the constant in lower case. No allocation.
 pub fn is_wrapper_of(symbol: &str, constant: &str) -> bool {
     symbol.strip_prefix("sys_").is_some_and(|rest| {

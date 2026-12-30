@@ -42,6 +42,7 @@ pid_t getpid(void);
 long syscall(long number, ...);
 int pause(void);
 pid_t getppid(void);
+pid_t gettid(void);
 uid_t getuid(void);
 uid_t geteuid(void);
 gid_t getgid(void);

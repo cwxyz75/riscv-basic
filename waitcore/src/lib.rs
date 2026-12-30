@@ -28,9 +28,11 @@
 extern crate alloc;
 
 pub mod bindset;
+pub mod choose;
 pub mod evcount;
 pub mod shared;
 pub mod sigfd;
+pub mod sigpoke;
 pub mod stops;
 
 use alloc::vec::Vec;

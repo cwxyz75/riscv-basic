@@ -451,6 +451,8 @@ unsafe fn sem_take(s: *mut Sem, wait: Wait) -> c_int {
                 .compare_exchange(w, w - 1, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
+                // (taken: a cancellation that came meanwhile waits for the next point)
+                crate::cancel::moved();
                 return 0;
             }
             continue;
@@ -467,6 +469,15 @@ unsafe fn sem_take(s: *mut Sem, wait: Wait) -> c_int {
         crate::sig::clear_ran();
         let r = wait_on((*s).futex(), 0, deadline, flags);
         (*s).word.fetch_sub(SEM_WAITER, Ordering::SeqCst);
+        if crate::cancel::interrupts() {
+            // (a post's wake may have been this thread's, which takes nothing: it is passed on)
+            let w = (*s).word.load(Ordering::SeqCst);
+            if w as u32 != 0 && w >= SEM_WAITER {
+                wake_on((*s).futex(), 1, flags);
+            }
+            errno::set(4);
+            return -1; // (the thread ends as `sem_wait` returns)
+        }
         match crate::thread::wait_result(r) {
             Ok(Status::TimedOut) => {
                 errno::set(ETIMEDOUT);
@@ -488,6 +499,7 @@ unsafe fn sem_take(s: *mut Sem, wait: Wait) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn sem_wait(s: *mut Sem) -> c_int {
+    let _point = crate::cancel::point();
     sem_take(s, Wait::Forever)
 }
 
@@ -498,6 +510,7 @@ pub unsafe extern "C" fn sem_trywait(s: *mut Sem) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn sem_timedwait(s: *mut Sem, abs: *const Timespec) -> c_int {
+    let _point = crate::cancel::point();
     if (*abs).tv_nsec < 0 || (*abs).tv_nsec >= 1_000_000_000 {
         // (a value that can be had without waiting is still had, but a time that is not one is refused)
         if (*s).word.load(Ordering::SeqCst) as u32 == 0 {

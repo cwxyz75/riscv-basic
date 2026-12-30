@@ -835,6 +835,10 @@ int limits_test(int argc, char **argv);
 int tls_test(int argc, char **argv);
 #define RUN_TLS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "tls") == 0)
 int eintr_test(int argc, char **argv);
+int sigasync_test(const char *what);
+#define RUN_SIGASYNC(argc, argv) ((argc) > 2 && strcmp((argv)[1], "sigasync") == 0)
+int cancel_test(void);
+#define RUN_CANCEL(argc, argv) ((argc) > 1 && strcmp((argv)[1], "cancel") == 0)
 int faults_test(const char *which, const char *arg);
 #define RUN_FAULTS(argc, argv) ((argc) > 2 && strcmp((argv)[1], "faults") == 0)
 int sigrestart_test(const char *which, const char *dir);
@@ -938,6 +942,10 @@ static int sigrestart_test(const char *which, const char *dir) { (void)which; (v
 static int eintr_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 static int faults_test(const char *which, const char *arg) { (void)which; (void)arg; return 0; }
 #define RUN_FAULTS(argc, argv) 0
+static int sigasync_test(const char *what) { (void)what; return 0; }
+#define RUN_SIGASYNC(argc, argv) 0
+static int cancel_test(void) { return 0; }
+#define RUN_CANCEL(argc, argv) 0
 #define RUN_EINTR(argc, argv) 0
 static int rwlock_test(void) { return 0; }
 #define RUN_RWLOCK(argc, argv) 0
@@ -1067,6 +1075,8 @@ int main(int argc, char **argv) {
     if (RUN_FAULTS(argc, argv)) return faults_test(argv[2], argc > 3 ? argv[3] : "/tmp");
     if (RUN_SIGRESTART(argc, argv)) return sigrestart_test(argv[2], argc > 3 ? argv[3] : "/tmp");
     if (RUN_EINTR(argc, argv)) return eintr_test(argc, argv);
+    if (RUN_SIGASYNC(argc, argv)) return sigasync_test(argv[2]);
+    if (RUN_CANCEL(argc, argv)) return cancel_test();
     if (RUN_RWLOCK(argc, argv)) return rwlock_test();
     if (RUN_FILES(argc, argv)) return files_test(argc > 2 ? argv[2] : "/tmp");
     if (RUN_LOCKS(argc, argv)) return locks_test(argv[2], argc > 3 ? argv[3] : "/tmp");

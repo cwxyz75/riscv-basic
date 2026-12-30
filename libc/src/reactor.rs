@@ -25,6 +25,13 @@ const KICKED: u32 = 1 << 24; // (a user bit of the event)
 /// `waitcore`'s count of changes and its flag of a take under way: words of their own, read with no lock.
 static CHANGES: AtomicU64 = AtomicU64::new(0);
 static TAKING: AtomicBool = AtomicBool::new(false);
+/// How often the waiters' lock has been taken: a test's evidence that a wait took none.
+static TAKES: AtomicU64 = AtomicU64::new(0);
+
+#[no_mangle]
+pub extern "C" fn __os_sleep_list_takes() -> u64 {
+    TAKES.load(Ordering::Relaxed)
+}
 
 struct Libc {
     port: u64,
@@ -92,7 +99,10 @@ impl waitcore::Env for Libc {
     type Waker = usize;
 
     fn locked<R>(&self, f: impl FnOnce(&mut State<usize>) -> R) -> R {
-        f(&mut STATE.lock())
+        let mut state = STATE.lock();
+        // (counted under the lock, which already orders the writers)
+        TAKES.store(TAKES.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+        f(&mut state)
     }
 
     fn bind(&self, key: u64, object: u64, mask: u32) -> Bound {
@@ -189,7 +199,13 @@ impl waitcore::Env for Libc {
     }
 
     fn wait_port(&self, deadline: u64) {
-        self.slept(sys::object_wait(self.port, sg::READABLE, deadline));
+        // (through the stub: a signal or a cancellation posted since the thread looked is not slept past, whatever took the interrupt)
+        self.slept(sys::object_wait_c(
+            crate::sig::poke(),
+            self.port,
+            sg::READABLE,
+            deadline,
+        ));
     }
 
     fn interrupted(&self) -> bool {
@@ -201,7 +217,14 @@ impl waitcore::Env for Libc {
     }
 
     fn park(&self, w: usize, deadline: u64) {
-        self.slept(sys::futex_wait(word(w).as_ptr(), 0, deadline));
+        self.slept(sys::futex_wait_c(
+            crate::sig::poke(),
+            word(w).as_ptr(),
+            0,
+            deadline,
+            0,
+            0,
+        ));
     }
 
     fn unpark(&self, w: usize) {

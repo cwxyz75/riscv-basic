@@ -68016,7 +68016,7 @@ fn a_c_program_waits_for_200_children_by_events() -> Outcome {
     children_run(
         &[b"ctest", b"children", b"nomem"],
         100,
-        "out of objects: 1\na read that must hear signals too is refused: 1\na wait for a signal alone sleeps until the alarm: 1\na child that cannot be watched is not started: 1\nand is no child: 1\n",
+        "out of objects: 1\na wait on two that must hear signals too is refused: 1\na read of one needs no object for its signals, and the alarm ends it: 1\na wait for a signal alone sleeps until the alarm: 1\na child that cannot be watched is not started: 1\nand is no child: 1\n",
         1,
     )
 }
@@ -69963,6 +69963,72 @@ fn a_c_programs_blocking_calls_end_as_the_hosts_under_a_handler() -> Outcome {
         println!("{}", String::from_utf8_lossy(&out));
     }
     ensure_eq!(code, 0, "ctest eintr");
+    ensure!(out == WANT.as_bytes(), "the host's transcript");
+    Ok(())
+}
+
+/// SGN4: one case of `libc/tests/c/sigasync.c`, which prints exactly `want`.
+fn sigasync_case(case: &[u8], want: &str) -> Outcome {
+    let (code, out) = ctest_case_out(&[b"ctest", b"sigasync", case], u64::MAX, None, true, true)?;
+    if code != 0 || out != want.as_bytes() {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "ctest sigasync");
+    ensure!(out == want.as_bytes(), "the transcript");
+    Ok(())
+}
+
+/// SGN4: `pthread_kill` of a thread that never enters the library runs the handler on it.
+fn a_spinning_thread_runs_a_handler() -> Outcome {
+    sigasync_case(
+        b"spin",
+        "a spinning thread runs a handler: on it 1, once 1\n",
+    )
+}
+
+/// SGN4: two threads send a third 200 signals each while it goes in and out of the library, and each runs its handler.
+fn two_threads_signalling_a_third_lose_nothing() -> Outcome {
+    sigasync_case(
+        b"two",
+        "two threads signalling a third lose nothing: 200 200\n",
+    )
+}
+
+/// SGN4: a signal sent between a thread's look for signals and its sleep (a hook widens the gap) ends the sleep: `pause`, `read`, `sigsuspend`.
+fn a_signal_between_the_check_and_the_sleep_is_not_lost() -> Outcome {
+    sigasync_case(
+        b"gap",
+        "sent between the check and the sleep, wait 0: -1 EINTR 1, ran 1\n\
+         sent between the check and the sleep, wait 1: -1 EINTR 1, ran 1\n\
+         sent between the check and the sleep, wait 2: -1 EINTR 1, ran 1\n",
+    )
+}
+
+/// SGN4: a sleeping `read` and a contended `pthread_mutex_lock` take no lock of the list of the process's waiters.
+fn a_sleeping_read_and_a_contended_mutex_take_no_sleep_list() -> Outcome {
+    sigasync_case(
+        b"count",
+        "a sleeping read and a contended lock take no list: 1, slept 1\n",
+    )
+}
+
+/// SGN4: `pthread_kill`, `tgkill`, process signals, `sigsuspend`, `ppoll`, `pselect`, `alarm` and `signalfd` as on Linux (`sigasync.expected`).
+fn a_c_programs_asynchronous_signals_are_as_the_hosts() -> Outcome {
+    sigasync_case(
+        b"run",
+        include_str!("../../../libc/tests/c/sigasync.expected"),
+    )
+}
+
+/// SGN4 (T56): cancellation at blocking calls, deferred and asynchronous: the cleanup handlers and key destructors run, as on Linux
+/// (`cancel.expected`).
+fn a_cancelled_thread_runs_its_cleanups() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/cancel.expected");
+    let (code, out) = ctest_case_out(&[b"ctest", b"cancel"], u64::MAX, None, true, true)?;
+    if code != 0 || out != WANT.as_bytes() {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "ctest cancel");
     ensure!(out == WANT.as_bytes(), "the host's transcript");
     Ok(())
 }
@@ -73529,7 +73595,16 @@ fn two_processes_opening_one_new_named_semaphore_both_see_it_whole() -> Outcome 
 /// S11-FORK, COW2: a fork the job cannot pay for is `ENOMEM`, three times in a row, with the parent's memory intact and nothing left behind; once the
 /// memory is given back the fork works.
 fn a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing() -> Outcome {
-    let code = ctest_fork_case(b"limit", 2048)?;
+    // (the child's copy of the image is charged whole, its code included, so the room beyond the program's own pages grows with the image)
+    let bi = boot_image_vmo()?;
+    let (offset, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset,
+        len,
+    };
+    let pages = image_footprint(image)?;
+    let code = ctest_fork_case(b"limit", pages + 1024)?;
     ensure_eq!(
         code,
         0,
@@ -73538,11 +73613,8 @@ fn a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing() -> Outcome {
     Ok(())
 }
 
-/// S11-FORK: the Open POSIX Test Suite's `fork` and `pthread_atfork` conformance tests (`ctest pts fork`, `libc/tests/c/pts.c`: each case is run in a
-/// forked child of the runner) print the transcript the same program prints on a Linux host (`pts.fork.expected`: the independent oracle). They run
-/// here and not in the shell test: each case is a forked child of the runner, in a job with no limits (a launcher program has 256 processes, OD247, and
-/// its own object quota, which the many children of this run would reach). The cases that are not run, and why, are in `libc/tests/c/pts.skipped`.
-fn open_posix_fork_cases_match_the_host() -> Outcome {
+/// `ctest pts GROUP` in a job with no limits: what it printed.
+fn run_pts(group: &[u8]) -> Result<Vec<u8>, Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
     let image = rt::spawn::ImageRef {
@@ -73559,7 +73631,7 @@ fn open_posix_fork_cases_match_the_host() -> Outcome {
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
     let s = Startup::with(
-        &[b"ctest", b"pts", b"fork"],
+        &[b"ctest", b"pts", group],
         &[],
         &[(b"/", 1), (b".", 2)],
         &[(Role::Stdout, 0)],
@@ -73593,8 +73665,17 @@ fn open_posix_fork_cases_match_the_host() -> Outcome {
     ensure_eq!(
         code,
         0,
-        "ctest pts fork exits 0 (99: the stub or the sources are not fetched)"
+        "ctest pts exits 0 (99: the stub or the sources are not fetched)"
     );
+    Ok(got)
+}
+
+/// S11-FORK: the Open POSIX Test Suite's `fork` and `pthread_atfork` conformance tests (`ctest pts fork`, `libc/tests/c/pts.c`: each case is run in a
+/// forked child of the runner) print the transcript the same program prints on a Linux host (`pts.fork.expected`: the independent oracle). They run
+/// here and not in the shell test: each case is a forked child of the runner, in a job with no limits (a launcher program has 256 processes, OD247, and
+/// its own object quota, which the many children of this run would reach). The cases that are not run, and why, are in `libc/tests/c/pts.skipped`.
+fn open_posix_fork_cases_match_the_host() -> Outcome {
+    let got = run_pts(b"fork")?;
     let want = include_str!("../../../libc/tests/c/pts.fork.expected");
     let got = core::str::from_utf8(&got).map_err(|_| msg_at(line!()))?;
     for (n, (g, w)) in got.lines().zip(want.lines()).enumerate() {
@@ -73612,6 +73693,28 @@ fn open_posix_fork_cases_match_the_host() -> Outcome {
         want.lines().count(),
         "the transcript has the host's number of lines"
     );
+    Ok(())
+}
+
+/// SGN4: the Open POSIX Test Suite's `pthread_kill`, `pthread_cancel` and `sigsuspend` cases (`pts.signals.list`), each in a forked child: every
+/// one passes, by its own verdict.
+fn open_posix_signal_cases_pass() -> Outcome {
+    let got = run_pts(b"signals")?;
+    let got = core::str::from_utf8(&got).map_err(|_| msg_at(line!()))?;
+    let mut failed = false;
+    for line in got.lines() {
+        let verdict = line.contains(": exit ") || line.contains(": ended ");
+        if verdict && !line.ends_with(": exit 0") {
+            failed = true;
+        }
+    }
+    let all = got.lines().any(|l| l == "pts: 16 of 16 passed");
+    if failed || !all {
+        for line in got.lines() {
+            println!("{line}");
+        }
+    }
+    ensure!(!failed && all, "every case of the group passes");
     Ok(())
 }
 
@@ -81602,6 +81705,13 @@ pub fn app_main() -> i32 {
         ("a_program_that_catches_nothing_has_no_signal_thread", a_program_that_catches_nothing_has_no_signal_thread),
         ("a_fault_in_the_signal_thread_ends_the_process", a_fault_in_the_signal_thread_ends_the_process),
         ("a_c_programs_fault_handlers_are_as_the_hosts", a_c_programs_fault_handlers_are_as_the_hosts),
+        ("a_spinning_thread_runs_a_handler", a_spinning_thread_runs_a_handler),
+        ("two_threads_signalling_a_third_lose_nothing", two_threads_signalling_a_third_lose_nothing),
+        ("a_signal_between_the_check_and_the_sleep_is_not_lost", a_signal_between_the_check_and_the_sleep_is_not_lost),
+        ("a_sleeping_read_and_a_contended_mutex_take_no_sleep_list", a_sleeping_read_and_a_contended_mutex_take_no_sleep_list),
+        ("a_c_programs_asynchronous_signals_are_as_the_hosts", a_c_programs_asynchronous_signals_are_as_the_hosts),
+        ("a_cancelled_thread_runs_its_cleanups", a_cancelled_thread_runs_its_cleanups),
+        ("open_posix_signal_cases_pass", open_posix_signal_cases_pass),
         (
             "pthread_create_under_a_refused_tls_allocation_fails_with_eagain",
             pthread_create_under_a_refused_tls_allocation_fails_with_eagain,
@@ -84043,7 +84153,14 @@ pub fn app_main() -> i32 {
     ];
     // Shard `m` (15) is the tests of what was shard `f` that run after its longest, all but the first 16 s of them (the sockets epic's gate, 2026-12-28: smoke f ran 587 of its 600 s).
     // The list is in `scripts/os_boot_test.py` too.
-    const SHARD_M: [&str; 84] = [
+    const SHARD_M: [&str; 91] = [
+        "a_spinning_thread_runs_a_handler",
+        "two_threads_signalling_a_third_lose_nothing",
+        "a_signal_between_the_check_and_the_sleep_is_not_lost",
+        "a_sleeping_read_and_a_contended_mutex_take_no_sleep_list",
+        "a_c_programs_asynchronous_signals_are_as_the_hosts",
+        "a_cancelled_thread_runs_its_cleanups",
+        "open_posix_signal_cases_pass",
         "killed_fence_sleeper_leaves_the_family_list",
         "a_kernel_copy_into_a_range_being_replaced_waits_for_the_replace",
         "a_replacer_runs_at_the_priority_of_the_faulter_that_waits_for_it",

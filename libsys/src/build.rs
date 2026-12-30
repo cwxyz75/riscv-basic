@@ -64,10 +64,53 @@ pub fn source() -> String {
         off = page::ABI_VERSION * 8,
         minor = page::ABI_MINOR_WORD * 8,
     ));
+    cancel_stubs(&mut s);
     // the raw entry: the number in a6, for a call this table does not name (the boot-time suite's bad-number tests)
     s.push_str("    .globl sys_raw\n    .type sys_raw,@function\nsys_raw:\n    mv a7, a6\n    ecall\n    ret\n    .size sys_raw, .-sys_raw\n");
     s.push_str("\"#);\n");
     s
+}
+
+/// The blocking calls a signal or a cancellation must not miss (SGN4; USER-VIEW-SPEC, "a signal that comes between a check and a sleep is not lost"):
+/// `sys_<name>_c` takes a pointer to a word in `a6` and makes the call only if the word is zero; else it answers as a call that was interrupted
+/// before it did anything. `sys_cancel_table` says where each stub's check and `ecall` lie, so that whoever stops a thread between them can send it
+/// to the stub's other exit: a `u32` count, then per stub three `u32`s, offsets from the table: the check, the `ecall` (inclusive) and the exit.
+fn cancel_stubs(s: &mut String) {
+    let interrupted = abi::status::Status::Interrupted.code();
+    let not_delivered = abi::status::Status::NotDelivered.code();
+    let calls = crate::CANCELLABLE;
+    for &name in calls {
+        let number = abi::syscall::TABLE
+            .iter()
+            .find(|&&(c, _)| c == name)
+            .map(|&(_, n)| n)
+            .expect("a cancellable call is a call");
+        let sym = symbol_name(name);
+        let exit = match name {
+            // (nothing was sent: a call that may be made again, with no id)
+            "CHANNEL_CALL" => std::format!("li a0, {not_delivered}\n    li a3, 0"),
+            // (the call is still kept, under the id in a1)
+            "CHANNEL_CALL_RESUME" => std::format!("mv a3, a1\n    li a0, {interrupted}"),
+            _ => std::format!("li a0, {interrupted}"),
+        };
+        s.push_str(&std::format!(
+            "    .globl {sym}_c\n    .type {sym}_c,@function\n{sym}_c:\n    li a7, {number}\n.Lcb_{sym}:\n    lw t0, 0(a6)\n    bnez t0, .Lcx_{sym}\n.Lce_{sym}:\n    ecall\n    ret\n.Lcx_{sym}:\n    {exit}\n    ret\n    .size {sym}_c, .-{sym}_c\n"
+        ));
+    }
+    s.push_str(&std::format!(
+        "    .balign 4\n    .globl sys_cancel_table\n    .type sys_cancel_table,@object\nsys_cancel_table:\n    .word {}\n",
+        calls.len()
+    ));
+    for &name in calls {
+        let sym = symbol_name(name);
+        s.push_str(&std::format!(
+            "    .word .Lcb_{sym} - sys_cancel_table, .Lce_{sym} - sys_cancel_table, .Lcx_{sym} - sys_cancel_table\n"
+        ));
+    }
+    s.push_str(&std::format!(
+        "    .size sys_cancel_table, {}\n",
+        4 + 12 * calls.len()
+    ));
 }
 
 /// Build the library in `dir` with `rustc` (the `RUSTC` environment variable, else `rustc`) and return the object's bytes, checked.
@@ -166,6 +209,13 @@ pub fn check(bytes: &[u8]) -> Result<(), String> {
             return Err(std::format!("{sym} enters the kernel"));
         }
     }
+    for &name in crate::CANCELLABLE {
+        let sym = std::format!("{}_c", symbol_name(name));
+        img.lookup(&sym)
+            .ok_or_else(|| std::format!("no symbol {sym}"))?;
+    }
+    img.lookup("sys_cancel_table")
+        .ok_or("no symbol sys_cancel_table")?;
     img.lookup("sys_raw").ok_or("no symbol sys_raw")?;
     img.lookup("sys_abi_version")
         .ok_or("no symbol sys_abi_version")?;

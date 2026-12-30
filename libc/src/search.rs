@@ -357,6 +357,7 @@ unsafe fn iovs<'a>(iov: *const IoVec, n: c_int) -> &'a [[u64; 2]] {
 
 #[no_mangle]
 pub unsafe extern "C" fn writev(fd: c_int, iov: *const IoVec, n: c_int) -> isize {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     if !(0..=1024).contains(&n) || (n > 0 && iov.is_null()) {
         errno::set(EINVAL);
@@ -398,6 +399,7 @@ pub unsafe extern "C" fn writev(fd: c_int, iov: *const IoVec, n: c_int) -> isize
 
 #[no_mangle]
 pub unsafe extern "C" fn readv(fd: c_int, iov: *const IoVec, n: c_int) -> isize {
+    let _point = crate::cancel::point();
     let _entry = crate::sig::enter();
     if !(0..=1024).contains(&n) || (n > 0 && iov.is_null()) {
         errno::set(EINVAL);

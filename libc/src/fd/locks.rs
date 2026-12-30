@@ -214,6 +214,10 @@ fn take(fs: &mut Fs, shared: bool, start: u64, end: u64, wait: bool) -> Result<(
         }
     };
     rt::sys::handle_close(mine);
+    // (a lock granted as the thread was cancelled is held: the call says so, and the request waits for the next point)
+    if r.is_ok() {
+        crate::cancel::moved();
+    }
     r
 }
 

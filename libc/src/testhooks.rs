@@ -19,7 +19,7 @@ use crate::errno;
 pub unsafe extern "C" fn __os_signal_thread(t: usize, sig: c_int) -> c_int {
     let t = t as *mut Tcb;
     let _entry = crate::sig::enter();
-    crate::sig::send(&(*t).signal, sig);
+    crate::sig::send_quiet(&(*t).signal, sig);
     sys::thread_interrupt((*t).posix.handle.load(Ordering::SeqCst)).status
 }
 
@@ -30,7 +30,17 @@ pub unsafe extern "C" fn __os_signal_thread(t: usize, sig: c_int) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn __os_post_thread(t: usize, sig: c_int) {
     let _entry = crate::sig::enter();
-    crate::sig::send(&(*(t as *mut Tcb)).signal, sig);
+    crate::sig::send_quiet(&(*(t as *mut Tcb)).signal, sig);
+}
+
+/// The next wait of the calling thread that sleeps first sets `*entered` and waits `ms` more, taking whatever interrupt comes meanwhile: the
+/// gap between its look for signals and its sleep, as wide as a sender needs (`sig::sleep_gap`).
+///
+/// # Safety
+/// `entered` stays writable until that wait.
+#[no_mangle]
+pub unsafe extern "C" fn __os_sleep_gap(entered: *mut c_int, ms: c_int) {
+    crate::sig::set_sleep_gap(entered, ms as u64);
 }
 
 /// The calling thread's library depth: 0 in the program's own code.
