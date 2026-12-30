@@ -1474,7 +1474,7 @@ SHARD_J_TESTS = [
     "stack_growth_past_the_quota_ends_the_process", "a_program_with_a_64_mib_data_segment_runs", "prot_none_is_a_guard_page", "partial_munmap_gives_the_pages_back",
     "two_servers_never_name_a_file_alike", "fork_children_see_a_snapshot_and_write_privately", "fork_keeps_200_children_alive", "fork_while_writing_sees_one_instant",
     "a_chain_of_1000_snapshots_reads_its_root", "a_shared_anonymous_mapping_is_shared_after_fork", "fork_shares_file_offsets", "a_failed_exec_keeps_every_descriptor",
-    "a_c_program_uses_pidfd_and_waitid_as_linux_does", "an_epoll_set_hears_a_child_end_through_its_pidfd", "a_pidfd_passed_to_a_started_program_works_there",
+    "a_c_program_uses_pidfd_and_waitid_as_linux_does", "an_epoll_set_hears_a_child_end_through_its_pidfd", "a_pidfd_passed_to_a_started_program_works_there", "a_pidfd_passed_to_a_registered_program_signals_through_the_process_server",
     "a_c_program_uses_memfd_and_its_seals_as_linux_does", "a_nonblocking_pipe_write_is_all_or_eagain",
     "unixd_commits_whole_and_a_killed_holder_leaves_a_consistent_record", "a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server",
     "a_launcher_never_reads_a_bundle", "a_program_that_dies_before_reading_its_bundle_leaks_nothing", "a_spawned_childs_output_continues_the_parents_offset",
