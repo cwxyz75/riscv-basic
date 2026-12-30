@@ -7546,7 +7546,7 @@ fn a_caught_fault_with_the_signal_thread_refused_ends_the_process() -> Outcome {
     ensure_eq!(code, 0, "ctest faults refused");
     let has = |line: &[u8]| out.windows(line.len()).any(|w| w == line);
     ensure!(
-        has(b"refused fork: failed 1, ENOMEM 1, children left 0\n"),
+        has(b"refused fork: failed 1, ENOMEM 1, children left 0, SIGCHLD 0\n"),
         "a fork whose child cannot take signals did not fail"
     );
     ensure!(

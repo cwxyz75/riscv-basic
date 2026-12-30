@@ -581,6 +581,8 @@ extern void __os_test_refuse_fork_child(int on);
 static atomic_int usr1_ran, spin_stop;
 
 static void count_usr1(int sig) { (void)sig; atomic_fetch_add(&usr1_ran, 1); }
+static atomic_int chld_ran;
+static void count_chld(int sig) { (void)sig; atomic_fetch_add(&chld_ran, 1); }
 
 static void *spin_until_told(void *arg) {
     while (!atomic_load(&spin_stop))
@@ -594,6 +596,7 @@ static void *spin_until_told(void *arg) {
 static int refused_fault(void) {
     // a `fork` whose child cannot start the signal thread its handlers need fails in the parent, and leaves no child
     CHECK(signal(SIGUSR1, count_usr1) != SIG_ERR);
+    CHECK(signal(SIGCHLD, count_chld) != SIG_ERR);
     fflush(stdout);
     __os_test_debug_stat(444, 1);
     __os_test_refuse_fork_child(1);
@@ -604,7 +607,9 @@ static int refused_fault(void) {
     __os_test_debug_stat(201, 0);
     if (q > 0) waitpid(q, 0, 0);
     int left = !(waitpid(-1, 0, WNOHANG) == -1 && errno == ECHILD);
-    printf("refused fork: failed %d, ENOMEM %d, children left %d\n", q < 0, e == ENOMEM, left);
+    usleep(50000);
+    printf("refused fork: failed %d, ENOMEM %d, children left %d, SIGCHLD %d\n", q < 0, e == ENOMEM, left, atomic_load(&chld_ran));
+    CHECK(signal(SIGCHLD, SIG_DFL) != SIG_ERR);
     fflush(stdout);
     pid_t p = fork();
     if (p == 0) {
