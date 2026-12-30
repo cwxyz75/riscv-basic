@@ -80,6 +80,11 @@ fn apply(
     }
 }
 
+/// The exit code for a wait that failed (WN7).
+const EXIT_WAIT: i32 = 9;
+/// The exit code for no event to pace the wait for the link with: refused at start-up.
+const EXIT_NO_GATE: i32 = 10;
+
 /// The next datagram, read into `buf` (nothing is allocated), waiting until `deadline`.
 fn recv_into(udp: &Udp, buf: &mut [u8], deadline: u64) -> Result<usize, NetError> {
     loop {
@@ -131,20 +136,27 @@ pub fn app_main() -> i32 {
     ) else {
         return 6;
     };
-    // wait for the link (the driver attaches a moment after the stack starts)
+    // wait for the link (the driver attaches a moment after the stack starts), paced by waits on an event nobody signals: made once, because a
+    // loop that asked for one each time and was refused would ask the stack without a pause
+    let gate = sys::event_create();
+    if gate.status != 0 {
+        return EXIT_NO_GATE;
+    }
+    let gate = gate.a1 as u64;
     let mac = loop {
         match cfg.info(sys::clock_get() + 3000) {
             Ok(i) if i.link => break i.mac,
             Ok(_) => {
-                let gate = sys::event_create();
-                if gate.status == 0 {
-                    sys::object_wait(gate.a1 as u64, 1 << 24, sys::clock_get() + 50);
-                    sys::handle_close(gate.a1 as u64);
+                let w = sys::object_wait(gate, 1 << 24, sys::clock_get() + 50);
+                if let Err(status) = supervise::wait::woken(w.status) {
+                    rt::println!("dhcpc: a wait failed: status {status}");
+                    return EXIT_WAIT;
                 }
             }
             Err(_) => return 7,
         }
     };
+    sys::handle_close(gate);
     let mut client = Client::new(mac, sys::clock_get() ^ 0x5eed);
     let mut acquired_ns = now_ns();
     let mut acts = Actions::new();
@@ -199,6 +211,11 @@ pub fn app_main() -> i32 {
                 );
             }
             Err(NetError::TimedOut) => {}
+            // (the wait itself failed (WN7): not the stack's death, which the supervisor would answer by starting us again at once, without limit)
+            Err(NetError::Sys(status)) => {
+                rt::println!("dhcpc: a wait failed: status {status}");
+                return EXIT_WAIT;
+            }
             Err(_) => return 8, // the stack went away: exit and let the supervisor restart us
         }
         client.on_timer(now_ns(), &mut acts);
