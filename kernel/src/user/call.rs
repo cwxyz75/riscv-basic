@@ -67,6 +67,21 @@ impl CallCx {
         Some(caller.with(thread::own_sec_take()?))
     }
 
+    /// The call goes on over the calling thread's own section (WN3: `channel_reply_wait`'s wait half): the section it has been on is ended first, as
+    /// [`call_end`] ends a call (what it owes is paid before the sleep, not after it), and the caller's process is the one already found, so nothing can
+    /// refuse. A thread with no own section to give (a defect) keeps the one it has.
+    pub(super) fn go_to_own(&mut self) {
+        let Some(own) = thread::own_sec_take() else {
+            debug_assert!(false, "a user thread in a wait has its own section");
+            return;
+        };
+        if let Some(sec) = self.sec.take() {
+            end_section(sec);
+        }
+        self.sec = Some(begin_section(own));
+        self.room = kcore::object::RoomWait::default();
+    }
+
     /// `new` for the end of a call that has been answered (a hot call the full path finishes, a queued request's reply half): what it owes cannot be dropped for want
     /// of memory (a note dropped is a reference leaked, a registration left), so a refusal for memory is tried again until it succeeds: first after a preemption
     /// point (256 times; other threads free memory meanwhile: a pass of the collector, a teardown), then after a sleep of a millisecond. A call whose process is being
@@ -194,10 +209,8 @@ impl Caller {
         })
     }
 
-    fn with(self, mut sec: FBox<Section>) -> CallCx {
-        // (the thread's own list of destructions is the call's: the section holds it for the call, and `call_end` pays it)
-        sec.put_dying(thread::dying_get());
-        thread::dying_put(kcore::dying::Dying::new());
+    fn with(self, sec: FBox<Section>) -> CallCx {
+        let sec = begin_section(sec);
         CallCx {
             pid: self.pid,
             ht: self.ht,
@@ -207,6 +220,13 @@ impl Caller {
             room: kcore::object::RoomWait::default(),
         }
     }
+}
+
+/// A call's section at its beginning: the thread's own list of destructions is the call's, held by the section, and the call's end pays it.
+fn begin_section(mut sec: FBox<Section>) -> FBox<Section> {
+    sec.put_dying(thread::dying_get());
+    thread::dying_put(kcore::dying::Dying::new());
+    sec
 }
 
 /// The call's context as the device-domain layer sees it (ODV3: `arch::iommu::CallEnv`): the registry with the call's section, the caller's table cell and job. A
@@ -344,9 +364,14 @@ pub(super) fn with_section<R>(f: impl FnOnce(&mut ksys::ProcCx<'_>) -> R) -> R {
 /// point is passed. Gives the section back to the hart.
 #[inline(never)]
 pub(super) fn call_end(mut cx: CallCx) {
-    let Some(mut sec) = cx.sec.take() else {
-        return;
-    };
+    if let Some(sec) = cx.sec.take() {
+        end_section(sec);
+    }
+}
+
+/// [`call_end`]'s work on the call's section (a frame of its own: KT13).
+#[inline(never)]
+fn end_section(mut sec: FBox<Section>) {
     if let Some(reg) = registry() {
         settle(reg, &mut sec);
         // (`wait-audit`: on a one-hart boot, at the end of every full call, no registered observer has a true predicate. Nothing

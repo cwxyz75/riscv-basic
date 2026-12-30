@@ -4,17 +4,6 @@ use super::*;
 use kcore::observe::{ObsKind, Via};
 use kcore::pifutex::Owner;
 
-/// The wait half of a `channel_reply_wait` goes on the thread's own section (WN3): the write half's context, which may have moved handles, ends here,
-/// and the wait, which moves none, cannot be refused and holds nothing while it sleeps. A frame of its own (KT13).
-#[inline(never)]
-fn end_write_half(cx: &mut super::call::CallCx) {
-    let Some(own) = super::call::CallCx::own() else {
-        debug_assert!(false, "a user thread in a wait has its own section");
-        return;
-    };
-    super::call::call_end(core::mem::replace(cx, own));
-}
-
 /// The call is awake: the room its section gave back for the sleep is made again (nothing for a thread's own section, which gave none: WN3), and the call waits for the memory when the heap has none (garbage may hold it: the
 /// collector is asked, then a preemption point, then 1 ms sleeps), because a removed-handle note the rest of the call makes must find its room (K22). A killed
 /// process stops waiting: its teardown ends the bindings of the handles it still holds. No lock is held here.
@@ -1220,7 +1209,8 @@ pub(super) fn channel_reply_wait(cx: &mut super::call::CallCx, a: [u64; 6]) -> R
     // (the message is queued and this thread waits next: whoever it woke runs on this hart, L24)
     super::wake::ask_sync_wake();
     cx.wake_now();
-    end_write_half(cx);
+    // (WN3: the write half, which may have moved handles, ends here; the wait, which moves none, runs on the thread's own section)
+    cx.go_to_own();
     reply_wait_wait(cx, wait)
 }
 
