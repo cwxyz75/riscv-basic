@@ -1081,6 +1081,11 @@ impl<T, Q: Stash> Table<T, Q> {
             let _ = self.queues.push_purge(item);
         }
         self.unready(pid);
+        // (the controlling process of a terminal ended: SIGHUP, then SIGCONT, to the foreground group, and the session has no terminal
+        // any more (POSIX))
+        if was_running && pid == sid {
+            self.lose_terminal(sid);
+        }
         if was_stopped {
             if let Some(g) = self.groups.get_mut(&pgid) {
                 g.stopped = g.stopped.saturating_sub(1);
@@ -1922,6 +1927,17 @@ impl<T, Q: Stash> Table<T, Q> {
                 (s.term, s.fg) = (0, 0);
             }
         }
+    }
+
+    /// Session `sid`'s leader ended: its terminal's foreground group gets SIGHUP and the session loses the terminal.
+    fn lose_terminal(&mut self, sid: Pid) {
+        let Some(s) = self.sessions.get_mut(&sid).filter(|s| s.term != 0) else {
+            return;
+        };
+        let (term, fg) = (s.term, s.fg);
+        (s.term, s.fg) = (0, 0);
+        self.terminals.remove(&term);
+        self.queue_due(fg, due::HUP);
     }
 
     /// The terminal's session and foreground group.

@@ -225,6 +225,32 @@ fn a_hangup_signals_the_leader_and_the_foreground_group_and_continues_the_stoppe
 }
 
 #[test]
+fn the_end_of_the_controlling_process_hangs_up_the_foreground_group_and_takes_the_terminal() {
+    let mut t = Table::new(()).unwrap();
+    let (_, sh, term) = shell(&mut t);
+    let a = job(&mut t, sh, 2);
+    let behind = job(&mut t, sh, 1);
+    t.tcsetpgrp(sh, a[0], false).unwrap();
+    t.stopped(a[1], true);
+    t.exit(sh, 0, &mut |_, _| {});
+    // (the stopped one is set going; what it was sent is kept for it and applied by `held`)
+    assert_eq!(drain(&mut t), [(a[0], ends(HUP)), (a[1], Act::Resume)]);
+    assert_eq!(t.held(a[1]), Some(ends(HUP)));
+    assert_eq!(t.info(behind[0]).unwrap().pending, 0);
+    assert_eq!(t.terminal(term), None);
+    assert_eq!(t.tcgetpgrp(a[0]), Err(Error::NoTerminal));
+    assert_eq!(t.tty_hangup(term), None);
+    settle(&mut t);
+    // (another member of the session that ends takes nothing with it)
+    let (_, sh, term) = shell(&mut t);
+    let b = job(&mut t, sh, 1);
+    t.tcsetpgrp(sh, b[0], false).unwrap();
+    t.exit(b[0], 0, &mut |_, _| {});
+    assert!(drain(&mut t).is_empty());
+    assert_eq!(t.terminal(term).map(|x| x.0), Some(sh));
+}
+
+#[test]
 fn a_group_orphaned_with_stopped_members_gets_sighup_then_sigcont() {
     let mut t = Table::new(()).unwrap();
     let (_, sh, _) = shell(&mut t);
