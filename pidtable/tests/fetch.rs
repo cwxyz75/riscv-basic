@@ -42,6 +42,9 @@ struct World {
     ends: Vec<Pid>,
     told_ends: Vec<Pid>,
     step: u64,
+    /// Whether each child is stopped, and what the client last heard of it.
+    stopped: [bool; 64],
+    heard: [bool; 64],
 }
 
 impl World {
@@ -61,6 +64,8 @@ impl World {
             ends: Vec::new(),
             told_ends: Vec::new(),
             step: 0,
+            stopped: [false; 64],
+            heard: [false; 64],
         }
     }
 
@@ -97,6 +102,8 @@ impl World {
                 self.told_ends.push(child);
             }
             Message::Ask => panic!("Ask is never a message"),
+            Message::Stopped { child, .. } => self.heard[child as usize % 64] = true,
+            Message::Continued { child } => self.heard[child as usize % 64] = false,
             _ => {}
         }
     }
@@ -128,6 +135,10 @@ impl World {
             Some(m) => {
                 assert_eq!(n, self.c.have.wrapping_add(1), "one at a time");
                 self.c.have = n;
+                // (what is in the queue was written before the server held this)
+                while let Some(q) = self.c.queue.pop_front() {
+                    self.handle(q);
+                }
                 self.handle(m);
             }
             None => (self.c.refused, self.c.asking) = (false, false),
@@ -135,7 +146,15 @@ impl World {
     }
 
     fn event(&mut self, r: &mut Rng) {
-        match r.below(4) {
+        match r.below(6) {
+            4 | 5 => {
+                if !self.children.is_empty() {
+                    let c = self.children[r.below(self.children.len() as u64) as usize];
+                    let to = !self.stopped[c as usize % 64];
+                    self.stopped[c as usize % 64] = to;
+                    self.t.stopped(c, to);
+                }
+            }
             0 | 1 => {
                 let s = if r.below(2) == 0 { USR1 } else { USR2 };
                 self.raised[s as usize] = self.step;
@@ -185,6 +204,14 @@ fn nothing_is_lost_when_writes_and_fetches_are_refused() {
                 "seed {seed}: signal {s} raised at {} and last received at {}",
                 w.raised[s as usize],
                 w.got[s as usize]
+            );
+        }
+        // (heard in the order it was told: the last word of each child still there is what it is)
+        for c in &w.children {
+            assert_eq!(
+                w.heard[*c as usize % 64],
+                w.stopped[*c as usize % 64],
+                "seed {seed}: what was last heard of {c}"
             );
         }
         for c in &w.ends {

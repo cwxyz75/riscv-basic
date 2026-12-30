@@ -23283,6 +23283,44 @@ fn others_are_served_between_the_turns_of_a_groups_signal() -> Outcome {
     Ok(())
 }
 
+/// SGN7: `LISTEN` keeps a record until the end its maker holds closes: it takes a channel end that can close, once.
+fn a_listen_needs_a_life_of_its_own() -> Outcome {
+    use proto::pid::{op, status, Reply, Request};
+    let pids = PidRig::start()?;
+    let p = pids.child(pids.conn, 0, None)?;
+    let listen = |life: u64| -> Result<i32, Detail> {
+        let (rx, _other) = channel()?;
+        let req = Request::new(op::LISTEN).to_bytes();
+        let mut rep = [0u8; proto::pid::REPLY_BYTES];
+        let mut hs = [0u64; 1];
+        let (n, _) = rt::rpc::call(
+            p.conn,
+            &req,
+            &[dup_of(rx)?, life],
+            &mut rep,
+            &mut hs,
+            sys::clock_get() + 5000,
+        )
+        .map_err(|_| msg_at(line!()))?;
+        sys::handle_close(rx);
+        sys::handle_close(_other);
+        Ok(Reply::decode(&rep[..n])
+            .ok_or_else(|| detail("a reply"))?
+            .status)
+    };
+    ensure_eq!(
+        listen(event()?)?,
+        status::BAD_REQUEST,
+        "an event never says it is closed"
+    );
+    let (keep, life) = channel()?;
+    let again = dup_of(life)?;
+    ensure_eq!(listen(life)?, status::OK, "a channel end");
+    ensure_eq!(listen(again)?, status::BAD_REQUEST, "the same end twice");
+    sys::handle_close(keep);
+    Ok(())
+}
+
 /// SGN7: a program whose parent ends becomes the child of its session's starter, which is told when it ends and reaps it.
 fn an_orphan_is_reaped() -> Outcome {
     let pids = PidRig::start()?;
@@ -83111,6 +83149,10 @@ pub fn app_main() -> i32 {
         (
             "a_push_refused_for_room_is_asked_for",
             a_push_refused_for_room_is_asked_for,
+        ),
+        (
+            "a_listen_needs_a_life_of_its_own",
+            a_listen_needs_a_life_of_its_own,
         ),
         (
             "others_are_served_between_the_turns_of_a_groups_signal",

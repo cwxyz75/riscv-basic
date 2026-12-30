@@ -1748,7 +1748,6 @@ fn wait_for(ask: Ask) -> Result<Option<(c_int, c_int)>, c_int> {
         }
         found
     };
-    let refusals = crate::reactor::refusals();
     loop {
         if crate::pids::conn() == 0 {
             scan_all();
@@ -1759,7 +1758,7 @@ fn wait_for(ask: Ask) -> Result<Option<(c_int, c_int)>, c_int> {
             Look::Found(p, st) => return Ok(Some((p, st))),
             Look::None => return Err(10), // ECHILD
             // (what the server holds of the children cannot be had: the call says so)
-            Look::Wait if crate::reactor::refusals() != refusals => return Err(12),
+            Look::Wait if crate::reactor::refused() => return Err(12),
             Look::Wait if ask.options & WNOHANG != 0 => return Ok(None),
             Look::Wait => {}
         }

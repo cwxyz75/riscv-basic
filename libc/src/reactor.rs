@@ -8,7 +8,7 @@
 //!
 //! **What the server cannot write** for want of memory or quota it holds, and raises [`proto::pid::ASK`] on this end: whoever reads the
 //! connection asks for it (`rt::pid::take`: the bit is cleared, then it asks), so every wait on the connection waits for the bit too. An
-//! ask that is itself refused is counted ([`refusals`]): a call that waits for what the server holds answers `ENOMEM`, and the next look
+//! ask that is itself refused stays noted ([`refused`]): a call that waits for what the server holds answers `ENOMEM`, and the next look
 //! asks again. Nothing is asked again by time.
 //!
 //! **No process server** (a kernel test's program): there is no connection; a child is heard of by its process handle (`spawn::scan_all`).
@@ -26,7 +26,6 @@ static DRAIN: Mutex<()> = Mutex::new(());
 /// What is kept of asking for what the server holds.
 static ASKED: rt::pid::Asked = rt::pid::Asked::new();
 /// The asks that were refused for room.
-static REFUSALS: AtomicU32 = AtomicU32::new(0);
 /// What a wait on the connection wakes for.
 pub const HEARS: u32 = rt::abi::signals::READABLE | proto::pid::ASK;
 /// The signals taken that the server has not been told of (it refused the write).
@@ -79,7 +78,6 @@ pub fn drain() -> bool {
             }
         });
         if asked.is_err() {
-            REFUSALS.fetch_add(1, Ordering::SeqCst);
             crate::spawn::refused();
             any = true;
         }
@@ -96,10 +94,10 @@ pub fn drain() -> bool {
     })
 }
 
-/// A count of the asks refused for room: a wait for what the server holds reads it before it looks, and one that finds it moved on
-/// answers `ENOMEM`.
-pub fn refusals() -> u32 {
-    REFUSALS.load(Ordering::SeqCst)
+/// Whether an ask is refused and not yet made good: a wait for what the server holds calls [`check`], which asks again, and if it is still
+/// so answers `ENOMEM`.
+pub fn refused() -> bool {
+    ASKED.refused()
 }
 
 /// A look for signals: with no process server, at the children (only with a handler of `SIGCHLD` to run).
@@ -112,7 +110,8 @@ pub fn look() {
 /// What there is to hear, for a call that asks: unless the signal thread hears it. With no process server, the children are looked at.
 pub fn check() {
     // (a signal the server was not told is taken is not sent again until it is: told now, whoever reads the connection)
-    if UNACKED.load(Ordering::SeqCst) != 0 {
+    // (and an ask that was refused is made again at any look, the signal thread's to read or not: no bit says so)
+    if UNACKED.load(Ordering::SeqCst) != 0 || ASKED.refused() {
         drain();
     }
     if crate::pids::conn() == 0 {

@@ -493,6 +493,11 @@ impl Asked {
         }
     }
 
+    /// Whether an ask that was refused has not been made good: the server still holds something.
+    pub fn refused(&self) -> bool {
+        self.refused.load(Ordering::SeqCst)
+    }
+
     /// For a connection of its own (a `fork` child's).
     pub fn reset(&self) {
         self.have.store(0, Ordering::SeqCst);
@@ -529,6 +534,10 @@ pub fn take(ch: u64, asked: &Asked, f: &mut dyn FnMut(Push)) -> Result<(), i32> 
             match fetch(ch, asked.have.load(Ordering::SeqCst)) {
                 Ok(Some((p, have))) => {
                     asked.have.store(have, Ordering::SeqCst);
+                    // (what is in the queue was written before the server held this: an earlier bit may have had us ask before reading it)
+                    while let Some(q) = pushed(ch) {
+                        f(q);
+                    }
                     f(p);
                 }
                 Ok(None) => {

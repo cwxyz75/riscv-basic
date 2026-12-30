@@ -1534,6 +1534,8 @@ fn connect_stream(u: &UnixRef, a: &Addr, w: u64) -> Result<(), c_int> {
                 (c.a1 as u64, 0)
             }
         };
+        // (the peer is the listener: asked before the hello is sent, as a server may accept it and stop listening at once)
+        let peer = crate::peercred::listener(w);
         // the ticket that names this process to who accepts
         let mut n = kind.handles();
         if let Some(t) = crate::peercred::ticket(w) {
@@ -1608,8 +1610,7 @@ fn connect_stream(u: &UnixRef, a: &Addr, w: u64) -> Result<(), c_int> {
             }
         }
         drop(g);
-        // (the peer is the listener, from now on: asked now, as it may be gone later)
-        *u.cred.lock() = match crate::peercred::listener(w) {
+        *u.cred.lock() = match peer {
             0 => Cred::Unknown,
             p => Cred::Known(p),
         };

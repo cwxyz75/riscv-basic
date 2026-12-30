@@ -357,6 +357,15 @@ extern "C" fn __os_setjmp_mark(env: *mut u64) -> c_int {
 /// the depth is the frame's.
 #[no_mangle]
 extern "C" fn __os_longjmp_mark(env: *const u64) {
+    // (a jump to a frame no deeper than where a wait under a mask of its own began leaves that wait for good, whether or not the mask is
+    // saved; one inside a handler the wait ran does not)
+    // SAFETY: a `jmp_buf` is `JMP_BUF_WORDS` words.
+    if (unsafe { env.add(PARKED_WORD).read() } >> 32) as u32
+        <= me().masked_at.load(Ordering::Relaxed)
+        && me().masked_was.swap(0, Ordering::SeqCst) != 0
+    {
+        mask_changed();
+    }
     // SAFETY: a `jmp_buf` is `JMP_BUF_WORDS` words.
     if unsafe { env.add(MASK_SAVED_WORD).read() } != 0 {
         // (the entry is left before the jump: a signal the mask lets in is delivered first, as with glibc)
@@ -748,8 +757,6 @@ static OWED: AtomicBool = AtomicBool::new(false);
 pub fn restore_blocked(old: u64) {
     // (telling the process server is a call of its own: the errno of the call the mask was for stays)
     let e = errno::get();
-    // (a jump out of a wait under a mask of its own leaves it for good)
-    me().masked_was.store(0, Ordering::SeqCst);
     swap_blocked(old);
     errno::set(e);
 }
@@ -1089,6 +1096,10 @@ pub fn mask_for_wait(mask: u64) -> Result<WaitMask, c_int> {
         crate::sigthread::need(false).map_err(|_| 12)?;
     }
     let was = me.masked_was.fetch_or(old, Ordering::SeqCst);
+    if was == 0 {
+        me.masked_at
+            .store(me.frames.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
     me.mask.store(temp, Ordering::SeqCst);
     crate::sigsend::masks_changed(old);
     let held = WaitMask { old, temp, was };
@@ -2302,11 +2313,11 @@ pub extern "C" fn pause() -> c_int {
 
 /// `pause` and `sigsuspend`: until a handler has run (`EINTR`), or what the server holds for this process cannot be asked for (`ENOMEM`).
 fn wait_for_a_handler() -> c_int {
-    let refusals = crate::reactor::refusals();
     loop {
-        // (read before the refusals are: one counted after this ends the wait below)
+        // (read before the look: what it, or another thread's, brings after this ends the wait below)
         let change = crate::reactor::changes();
-        if crate::reactor::refusals() != refusals {
+        crate::reactor::check();
+        if crate::reactor::refused() {
             return 12;
         }
         if matches!(wait_change(change, u64::MAX, false), Wait::Interrupted) {
@@ -2503,7 +2514,6 @@ pub extern "C" fn killpg(pgrp: c_int, sig: c_int) -> c_int {
 /// (the time passed first), `ENOMEM` (what the server holds cannot be asked for).
 fn wait_for(set: u64, deadline: u64) -> Result<(c_int, Option<usize>), c_int> {
     let wanted = set & !(bit(SIGKILL) | bit(SIGSTOP));
-    let refusals = crate::reactor::refusals();
     loop {
         // (read before the pending set is looked at: a signal posted after this ends the wait below)
         let change = crate::reactor::changes();
@@ -2520,7 +2530,7 @@ fn wait_for(set: u64, deadline: u64) -> Result<(c_int, Option<usize>), c_int> {
         if let Some(got) = got {
             return Ok(got);
         }
-        if crate::reactor::refusals() != refusals {
+        if crate::reactor::refused() {
             return Err(12);
         }
         let now = rt::sys::clock_get();

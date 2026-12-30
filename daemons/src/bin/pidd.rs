@@ -775,7 +775,8 @@ impl Pidd {
     /// `LISTEN`: both handles are consumed.
     fn listen(&mut self, me: Pid, held: u64, life: u64) -> Result<(), i32> {
         let ids = sys::koids(held);
-        let channel = sys::handle_basic(held).is_ok_and(|b| b.kind == kind::CHANNEL);
+        let is_channel = |h| sys::handle_basic(h).is_ok_and(|b| b.kind == kind::CHANNEL);
+        let channel = is_channel(held);
         // (what shows that the caller holds the end; the server keeps none of it, or the channel would never be seen to close)
         sys::handle_close(held);
         let fail = |e: i32| {
@@ -786,10 +787,18 @@ impl Pidd {
         let Some((end_koid, peer)) = self.free_end(life) else {
             return fail(status::BAD_REQUEST);
         };
-        if ids.status != 0 || !channel || koid == 0 || peer == koid {
+        // (the life is a channel end whose other the caller keeps, and an end is kept once: else the record would never go, or one object
+        // of the caller's would pay for any number)
+        if ids.status != 0
+            || !channel
+            || koid == 0
+            || peer == koid
+            || peer == 0
+            || !is_channel(life)
+            || self.ends.contains(&end_koid)
+        {
             return fail(status::BAD_REQUEST);
         }
-        self.unlisten(koid);
         if self.listeners.reserve(1).is_err()
             || self.listener_numbers.reserve(1).is_err()
             || self.ends.try_insert(end_koid).is_err()
@@ -808,6 +817,8 @@ impl Pidd {
             self.ends.remove(&end_koid);
             return fail(status::NO_MEMORY);
         }
+        // (the registration before is dropped only once this one cannot fail)
+        self.unlisten(koid);
         let l = Listener {
             end: life,
             end_koid,
