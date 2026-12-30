@@ -206,6 +206,10 @@ fn ask(always: bool) {
         let was = EXPECTING.swap(0, Ordering::SeqCst);
         ASKING.fetch_or(was, Ordering::SeqCst);
         if was != 0 || always {
+            // (read first: a batch already here clears what need not be said of it, and said again it would take that one)
+            if UNACKED.load(Ordering::SeqCst) != 0 {
+                take_in(conn);
+            }
             // (with what the server could not be told, or it sends nothing more of those)
             let taken = UNACKED.swap(0, Ordering::SeqCst);
             if !rt::pid::sync(conn, taken) {
