@@ -45,6 +45,7 @@ every case with `main` renamed, runs it, and prints the transcript the OS's `cte
     posix_tests.py --tls-c            print the host's transcript of `libc/tests/c/tls.c` (`ctest tls`, DL5; a Linux host's or macOS's: `tls.expected`)
     posix_tests.py --self-test
 """
+import difflib
 import os
 import re
 import subprocess
@@ -164,14 +165,22 @@ def committed(name):
         return f.read().splitlines()
 
 
+def must_print(name, want, live, hint="\n(regenerate it from the host's output)"):
+    """The host's run `live` must be the committed `name` (`want`), line for line. What differs is shown as a unified diff, so that a line missing,
+    repeated or out of order is seen (the lines only one side has would show none of the three)."""
+    if live == want:
+        return
+    diff = difflib.unified_diff(want, live, fromfile=f"committed libc/tests/c/{name}", tofile="what this host prints", lineterm="")
+    raise SystemExit(f"{name} is not what the host prints:\n" + "\n".join(diff) + hint)
+
+
 def mmap_expected():
     """What `ctest mmap` must print. On a Linux host (CI) the program is built and run there, and must agree with the committed `mmap.expected`
     (so the file cannot go stale); on any other host (an Apple host has other page sizes and other errors) the committed file is the transcript."""
     want = committed("mmap.expected")
     if linux():
         live = host_mmap_transcript()
-        if live != want:
-            raise SystemExit("mmap.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
+        must_print("mmap.expected", want, live)
     return want
 
 
@@ -183,8 +192,7 @@ def pts_expected(forks=False):
     want = committed(name)
     if linux():
         live = host_transcript(forks)
-        if live != want:
-            raise SystemExit(name + " is not what the host prints:\n" + "\n".join(l for l in live if l not in want))
+        must_print(name, want, live, hint="")
     return want
 
 
@@ -207,8 +215,7 @@ def pshared_c_expected():
     want = committed("pshared.expected")
     if linux():
         live = host_pshared_c_transcript()
-        if live != want:
-            raise SystemExit("pshared.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
+        must_print("pshared.expected", want, live)
     return want
 
 
@@ -229,8 +236,7 @@ def malloc_c_expected():
     """What `ctest malloc` must print: `malloc.expected`, which the host's run must still agree with."""
     want = committed("malloc.expected")
     live = host_malloc_c_transcript()
-    if live != want:
-        raise SystemExit("malloc.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
+    must_print("malloc.expected", want, live)
     return want
 
 
@@ -251,8 +257,7 @@ def fdthreads_c_expected():
     """What `ctest fdthreads` must print: `fdthreads.expected`, which the host's run must still agree with."""
     want = committed("fdthreads.expected")
     live = host_fdthreads_c_transcript()
-    if live != want:
-        raise SystemExit("fdthreads.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
+    must_print("fdthreads.expected", want, live)
     return want
 
 
@@ -287,8 +292,7 @@ def files_c_expected():
     """What `ctest files` must print: `files.expected`, which the host's run must still agree with."""
     want = committed("files.expected")
     live = host_files_c_transcript()
-    if live != want:
-        raise SystemExit("files.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
+    must_print("files.expected", want, live)
     return want
 
 
@@ -309,8 +313,7 @@ def sockets_c_expected():
     """`sockets_threads.expected`, which the suite compares `ctest sockets` with and which the host's run must still agree with."""
     want = committed("sockets_threads.expected")
     live = host_sockets_c_transcript()
-    if live != want:
-        raise SystemExit("sockets_threads.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
+    must_print("sockets_threads.expected", want, live)
     return want
 
 
@@ -340,9 +343,17 @@ def wait_c_expected(name, *args, expected=None):
     want = committed(expected)
     if linux():
         live = host_wait_c_transcript(name, *args)
-        if live != want:
-            raise SystemExit(f"{expected} is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
+        must_print(expected, want, live)
     return want
+
+
+def attempt(unmet, check, *args, **kwargs):
+    """`check`, its failure kept in `unmet` instead of raised: a transcript that differs, or a program that does not build or end, does not hide
+    the ones after it (each would cost a run of the gate to find)."""
+    try:
+        check(*args, **kwargs)
+    except (SystemExit, subprocess.TimeoutExpired, AssertionError) as e:
+        unmet.append(str(e))
 
 
 PREFORK_MODES = ("finish", "leave", "serve", "inetd", "echo", "udp", "udppeer", "cost", "shutrd", "udpexec")
@@ -350,63 +361,55 @@ PREFORK_MODES = ("finish", "leave", "serve", "inetd", "echo", "udp", "udppeer", 
 
 def wait_self_test():
     """The C programs of the waiting calls (EPL1, EPL2), which a Linux host builds and runs in seconds: the feature gate's part of `--self-test`."""
-    # (one that differs, does not build or does not end does not hide the ones after it: each would cost a run of the gate to find)
     unmet = []
-
-    def attempt(check, *args, **kwargs):
-        try:
-            check(*args, **kwargs)
-        except (SystemExit, subprocess.TimeoutExpired) as e:
-            unmet.append(str(e))
-
-    attempt(wait_c_expected, "epoll")
+    attempt(unmet, wait_c_expected, "epoll")
     # SGN2: every blocking call a handler ends, with and without SA_RESTART (the host is the oracle)
-    attempt(wait_c_expected, "eintr")
+    attempt(unmet, wait_c_expected, "eintr")
     # SGN3: what a fault's handler is given and may do (Linux is the oracle; it is not run on another host)
-    attempt(wait_c_expected, "faults")
+    attempt(unmet, wait_c_expected, "faults")
     # SGN4: asynchronous delivery and cancellation (Linux is the oracle)
-    attempt(wait_c_expected, "sigasync", "run")
+    attempt(unmet, wait_c_expected, "sigasync", "run")
     # SGN8: queued real-time signals and `sigqueue` (Linux is the oracle)
-    attempt(wait_c_expected, "sigrt", "run")
-    attempt(wait_c_expected, "cancel")
+    attempt(unmet, wait_c_expected, "sigrt", "run")
+    attempt(unmet, wait_c_expected, "cancel")
     # SKT5: connected UDP, peek, truncation and the refusal of a closed port (Linux is the oracle)
-    attempt(wait_c_expected, "udp")
-    attempt(wait_c_expected, "pollmany")
-    attempt(wait_c_expected, "pollmany", "spawnin", expected="pipein.expected")
-    attempt(wait_c_expected, "fdkinds")
+    attempt(unmet, wait_c_expected, "udp")
+    attempt(unmet, wait_c_expected, "pollmany")
+    attempt(unmet, wait_c_expected, "pollmany", "spawnin", expected="pipein.expected")
+    attempt(unmet, wait_c_expected, "fdkinds")
     # DSC1: close-on-exec on every call that makes a descriptor (the host is the oracle of the bit)
-    attempt(wait_c_expected, "cloexec", "flags", ".")
+    attempt(unmet, wait_c_expected, "cloexec", "flags", ".")
     # DSC2: a started program's descriptors and file actions (the host is the oracle of what a child inherits)
-    attempt(wait_c_expected, "inherit", "run", "/tmp")
+    attempt(unmet, wait_c_expected, "inherit", "run", "/tmp")
     # DSC3: status flags shared between processes (the host is the oracle)
-    attempt(wait_c_expected, "shareflags", "run")
+    attempt(unmet, wait_c_expected, "shareflags", "run")
     # SKT3: sockets across fork, exec and posix_spawn (the host is the oracle; the datagram receive counts system calls only on the OS)
     for mode in PREFORK_MODES:
-        attempt(wait_c_expected, "prefork", mode, expected=f"prefork_{mode}.expected")
-    attempt(wait_c_expected, "inherit", "actions", "/tmp", expected="inherit_actions.expected")
+        attempt(unmet, wait_c_expected, "prefork", mode, expected=f"prefork_{mode}.expected")
+    attempt(unmet, wait_c_expected, "inherit", "actions", "/tmp", expected="inherit_actions.expected")
     # DSC5: pidfd_open, waitid and memfd with its seals (Linux is the oracle; the transcripts were written without a Linux host and this is where they meet one)
-    attempt(wait_c_expected, "pidfd", "run")
-    attempt(wait_c_expected, "memfd", "run")
+    attempt(unmet, wait_c_expected, "pidfd", "run")
+    attempt(unmet, wait_c_expected, "memfd", "run")
     # SKT4: vectors, messages, peek, FIONREAD and SHUT_RD of a socketpair, UDP and TCP over loopback; pipes (atomic writes, F_SETPIPE_SZ). Linux is the oracle
-    attempt(wait_c_expected, "msgs", "run")
-    attempt(wait_c_expected, "msgs", "msgs", "rcvbuf", expected="msgs_rcvbuf.expected")
-    attempt(wait_c_expected, "pipes", "run")
+    attempt(unmet, wait_c_expected, "msgs", "run")
+    attempt(unmet, wait_c_expected, "msgs", "msgs", "rcvbuf", expected="msgs_rcvbuf.expected")
+    attempt(unmet, wait_c_expected, "pipes", "run")
     # SKT7: AF_UNIX streams, datagrams and sequenced packets by path, abstract name and socketpair (Linux is the oracle; run in /tmp)
-    attempt(wait_c_expected, "unix", "run", "/tmp")
+    attempt(unmet, wait_c_expected, "unix", "run", "/tmp")
     # SKT8: SCM_RIGHTS over AF_UNIX streams, datagrams and sequenced packets (Linux is the oracle; run in /tmp)
-    attempt(wait_c_expected, "scm", "run", "/tmp")
-    attempt(wait_c_expected, "limits")
+    attempt(unmet, wait_c_expected, "scm", "run", "/tmp")
+    attempt(unmet, wait_c_expected, "limits")
     # STR13: the locks program on the host is the oracle of the OS's locks: it must pass there
-    attempt(host_locks_c_transcript)
+    attempt(unmet, host_locks_c_transcript)
     # IOL1: paths are Linux's (the host's own PATH_MAX is the oracle)
-    attempt(wait_c_expected, "paths", "paths")
+    attempt(unmet, wait_c_expected, "paths", "paths")
     # LLIM3: the arguments and the environment at Linux's size (the host is Linux: its own ARG_MAX is the transcript's oracle)
-    attempt(wait_c_expected, "args", "args")
-    attempt(wait_c_expected, "args", "args", "env", expected="args_env.expected")
+    attempt(unmet, wait_c_expected, "args", "args")
+    attempt(unmet, wait_c_expected, "args", "args", "env", expected="args_env.expected")
     # (`ctest children` has its stop and continue lines: the host's run of it is the oracle there too)
-    attempt(children_c_expected)
-    attempt(groups_c_expected)
-    attempt(exec_c_expected)
+    attempt(unmet, children_c_expected)
+    attempt(unmet, groups_c_expected)
+    attempt(unmet, exec_c_expected)
     if unmet:
         raise SystemExit("\n".join(unmet))
 
@@ -430,8 +433,7 @@ def rwlock_c_expected():
     want = committed("rwlock.expected")
     if linux():
         live = host_rwlock_c_transcript()
-        if live != want:
-            raise SystemExit("rwlock.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
+        must_print("rwlock.expected", want, live)
     return want
 
 
@@ -453,8 +455,7 @@ def tls_c_expected():
     want = committed("tls.expected")
     if linux():
         live = host_tls_c_transcript()
-        if live != want:
-            raise SystemExit("tls.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
+        must_print("tls.expected", want, live)
     return want
 
 
@@ -475,8 +476,7 @@ def children_c_expected():
     """`children.expected`, which the suite compares `ctest children` with and which the host's run must still agree with."""
     want = committed("children.expected")
     live = host_children_c_transcript()
-    if live != want:
-        raise SystemExit("children.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
+    must_print("children.expected", want, live)
     return want
 
 
@@ -484,8 +484,7 @@ def groups_c_expected():
     """`groups.expected`, which the suite compares `ctest groups` with and which the host's run must still agree with (SGN7)."""
     want = committed("groups.expected")
     live = host_c_transcript("groups.c")
-    if live != want:
-        raise SystemExit("groups.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
+    must_print("groups.expected", want, live)
     return want
 
 
@@ -493,8 +492,7 @@ def exec_c_expected():
     """`exec.expected`, which the suite compares each `ctest exec` case with and which the host's run must still agree with (SGN9)."""
     want = committed("exec.expected")
     live = host_c_transcript("exec.c")
-    if live != want:
-        raise SystemExit("exec.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
+    must_print("exec.expected", want, live)
 
 
 def host_c_transcript(name):
@@ -518,8 +516,7 @@ def pshared_expected():
     want = committed("pts.pshared.expected")
     if linux():
         live = host_transcript(pshared=True)
-        if live != want:
-            raise SystemExit("pts.pshared.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want))
+        must_print("pts.pshared.expected", want, live, hint="")
     return want
 
 
@@ -579,7 +576,20 @@ def case_cc_self_test():
     assert cc.returncode == 0, "C from before C23 does not compile as the cases are compiled: " + cc.stderr[-600:]
 
 
+def must_print_self_test():
+    """A missing, a repeated and a reordered line each show in what `must_print` says."""
+    must_print("x.expected", ["a", "b"], ["a", "b"])
+    for live, line in ((["a", "c"], "-b"), (["a", "b", "b", "c"], "+b"), (["b", "a", "c"], "+b")):
+        try:
+            must_print("x.expected", ["a", "b", "c"], live)
+        except SystemExit as e:
+            assert line in str(e).splitlines(), (live, str(e))
+        else:
+            raise AssertionError(f"{live} passed for a, b, c")
+
+
 def self_test():
+    must_print_self_test()
     case_cc_self_test()
     group_self_test()
     assert cases(), "no cases"
@@ -587,16 +597,15 @@ def self_test():
     for n in cases():
         k, _, t = n.partition("/")
         assert k in ("mmap", "munmap", "fork", "pthread_atfork") and t, n
-    malloc_c_expected()
-    fdthreads_c_expected()
-    files_c_expected()
-    sockets_c_expected()
-    rwlock_c_expected()
-    tls_c_expected()
-    wait_self_test()
+    # (from here every transcript is compared before any failure is said)
+    unmet = []
+    for check in (malloc_c_expected, fdthreads_c_expected, files_c_expected, sockets_c_expected, rwlock_c_expected, tls_c_expected, wait_self_test):
+        attempt(unmet, check)
     if linux():
-        pshared_c_expected()
+        attempt(unmet, pshared_c_expected)
     if not fetched():
+        if unmet:
+            raise SystemExit("\n".join(unmet))
         print("posix_tests: sources not fetched; list only")
         return
     for n in cases():
@@ -606,10 +615,12 @@ def self_test():
         for n in pshared_cases():
             assert os.path.isfile(os.path.join(SRC, "conformance", "interfaces", n + ".c")), n
     if linux():
-        pts_expected()
-        pts_expected(True)
-        mmap_expected()
-        pshared_expected()
+        attempt(unmet, pts_expected)
+        attempt(unmet, pts_expected, True)
+        attempt(unmet, mmap_expected)
+        attempt(unmet, pshared_expected)
+    if unmet:
+        raise SystemExit("\n".join(unmet))
     t = host_transcript()
     assert t and t[-1].startswith("pts: "), t[-3:]
     bad = [l for l in t if ": exit " in l and not l.endswith((" 0", " 4"))]
