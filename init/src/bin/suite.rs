@@ -7550,6 +7550,10 @@ fn a_caught_fault_with_the_signal_thread_refused_ends_the_process() -> Outcome {
         "a fork whose child cannot take signals did not fail"
     );
     ensure!(
+        has(b"refused fork in a handler: failed 1, ENOMEM 1, children left 0, SIGCHLD 0\n"),
+        "a fork in a handler whose child cannot take signals did not fail"
+    );
+    ensure!(
         has(b"refused fault: ended 1, by signal 4, exit 0\n"),
         "the fault did not end the process by its signal"
     );
