@@ -358,3 +358,26 @@ Section 7's list of servers gains one, beside `clockd`: **`unixd`**, on `rt::ser
 **This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("You may change the specs as you've described", on the one-queue plan whose amendment text is in `docs/records/onequeue-plan-2026-12-26.md`). The approval covers this amendment and no other. An agent may not amend a spec without it.
 
 In section 7's list, `unixd` "keeps a record for each AF_UNIX description that two processes hold" gains: the record is state only; the handles are in the record's channel.
+
+## Amendment 2026-12-30: `clockd` sets the kernel's clock object, which turns the timers (D41) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-30** ("The other spec drafts are all approved.", on the drafts in `docs/records/spec-drafts-2026-12-30-signals.md`, draft 2). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes section 7 and the amendment of 2026-12-20 (second).
+
+1. **Section 7.** After "**wall time is a service, not a kernel feature.**" comes: "`clockd` decides the time and answers for it. The kernel keeps only the setting
+   `clockd` gives its clock object, to turn the timers armed on it (KERNEL-V1-SPEC, amendment of 2026-12-30)."
+
+2. **The step event is the clock object.** Item 2's "`clockd` raises an event at each step of the clock, a `Set` among them." becomes: "`clockd` alone holds the
+   clock object with SET. At each change it writes the page and then calls `clock_set`, with `STEP` when the time jumped, a `Set` among them. The object's signal
+   is the step event." The rest of item 2 stands.
+
+3. **Timers.** Item 3's "A timer or a timed wait on `CLOCK_REALTIME` turns the absolute time into a monotonic one and binds the step event to turn it again.
+   `TFD_TIMER_CANCEL_ON_SET` is that event." becomes: "An absolute timer on `CLOCK_REALTIME`, a timerfd or a POSIX timer, is armed on the clock object, and the kernel turns it.
+   `TFD_TIMER_CANCEL_ON_SET` is `timer_set`'s `CANCEL_ON_SET`. A timed wait on `CLOCK_REALTIME` turns its own absolute time into a monotonic one and binds the step
+   event to turn it again. A timer for a length of time is a monotonic timer."
+
+4. **A timer follows the clock it was armed on.** One passed to another session keeps following the clock of the session that armed it, until it is set again.
+
+5. **Checked by**, in addition to item 5 there: a timerfd shared by `fork`, by starting a program and over a socket, whose arming process has ended, across a step
+   forwards and a step backwards, with and without `TFD_TIMER_CANCEL_ON_SET`.

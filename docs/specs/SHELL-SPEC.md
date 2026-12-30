@@ -556,3 +556,21 @@ It changes section 9 (its paragraph "Terminal") and the amendment of 2026-11-18 
 4. **The shell follows its jobs by events.** A job's end, stop and continue come to the shell as the process server's child events. A background job that finished is told once, at the next prompt.
 
 5. **A background job that touches the terminal stops.** A read from the terminal by a background job, and a write under `TOSTOP`, stops the job with SIGTTIN or SIGTTOU (USER-VIEW-SPEC 9, as amended today). `jobs` shows it as stopped.
+
+## Amendment 2026-12-30: the job table and the jobs a script holds (OD488) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-30** ("The other spec drafts are all approved.", on the drafts in `docs/records/spec-drafts-2026-12-30-signals.md`, drafts 7 and 8, option A). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+1. **There are two kinds of job.** A job of the **table** is a command that was stopped at the terminal, or that `bg` set going; it has a number. A `spawn` job is a value; it has no number, and `jobs` does not list it. Each has a process group of its own.
+
+2. In item 3 of the amendment of 2026-12-20, "`jobs`, `fg`, `bg`, `wait` and `disown` act on a job's process group." becomes "`fg` and `bg` take a job of the table by its number, or a `spawn` job; `disown` takes a job of the table by its number, and `wait` and `kill` take a `spawn` job. `fg`, `bg` and `kill`
+   act on the job's whole process group."
+
+3. In item 4 there, "A background job that finished" becomes "A job of the table that finished".
+
+4. In item 5 there, "`jobs` shows it as stopped." becomes "`jobs` shows a job of the table as stopped. For a `spawn` job, a `wait` that finds it stopped says so once, `sh: NAME: stopped`, and goes on waiting."
+
+5. J6 becomes: "`kill $job` ends the job: SIGKILL to every program in its process group."
+
+6. **`fg` and `bg` take a `spawn` job as well as a number.** `bg $job` lets a stopped job run on. `fg $job` also gives it the terminal and waits for it; `wait $job` gives its result afterwards. Each is an error that says why when it cannot be done: the job has ended, `bg` of a job
+   that is running, or `fg` in a shell that has no terminal.
