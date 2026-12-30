@@ -10,8 +10,9 @@ Usage: s4e_shell_test.py INTERACTIVE_KERNEL_ELF [--part N] [--break-expectation]
 Four parts, each a boot of its own (`S4_PART=N` is the same as `--part N`; the default runs all four one after the other).
 `S4_TRACE=1` prints when each step began and how long it took.
 """
-# 100 spawns may take at most this many times the calibration step below. A healthy kernel measures 4.1 to 4.2 (locally); the old bound of
-# 8 s was 2.7 times the healthy 3 s, and 11 keeps that margin while the old 12.9 s regression (ratio about 18) still fails.
+# 100 spawns may take at most this many times the calibration step below. `main` measures 8.0 to 8.2 (2026-12-30, a quiet Mac, four harts); the bound was set
+# at 2.7 times the healthy time of an earlier kernel (ratio 4.1 to 4.2), and the old 12.9 s regression (ratio about 18) still fails it. The ratio does not see
+# what makes both halves slower alike (the C library's stdio did: its per-byte cost is `count_c_stdio_*` of `make os-count`).
 RATIO_BOUND = 11.0
 import os
 import queue
@@ -1008,8 +1009,8 @@ def sec_busybox(s):
     m = re.fullmatch(rb"real\t(\d+)m ([\d.]+)s", got[1])
     secs = int(m.group(1)) * 60 + float(m.group(2))
     print(f"spawn rate: 100 programs in {secs:.2f} s of guest time ({100 / max(secs, 0.01):.0f} per second); calibration {cal_secs:.2f} s, ratio {secs / cal_secs:.1f}", flush=True)
-    # (12.9 s when the shell watched only the first program's spawn channel: a request from any other waited for a 100 ms timeout; a healthy
-    # kernel is at about 4.2 times the calibration)
+    # (12.9 s when the shell watched only the first program's spawn channel: a request from any other waited for a 100 ms timeout; what a
+    # healthy kernel measures: at `RATIO_BOUND`)
     if secs > RATIO_BOUND * cal_secs:
         fail(s, f"100 spawns took {secs:.1f} s, {secs / cal_secs:.1f} times the calibration ({cal_secs:.2f} s); the bound is {RATIO_BOUND}")
     # the compat shell (SH7): BusyBox hush, which has a mode for systems that cannot fork. Each script's expected output is what the

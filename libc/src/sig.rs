@@ -23,7 +23,7 @@
 use crate::errno;
 use crate::setjmp::{DEPTH_WORD, MASK_SAVED_WORD, MASK_WORD, PARKED_WORD};
 use core::ffi::c_int;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use rt::abi::signals as sg;
 use rt::abi::status::Status;
 use rt::rpc::CallError;
@@ -327,6 +327,29 @@ pub(crate) fn callback<R>(f: impl FnOnce() -> R) -> R {
     let r = f();
     me.depth.store(depth, Ordering::Relaxed);
     me.effect.store(effect, Ordering::Relaxed);
+    r
+}
+
+/// Run `op`, which takes no lock, allocates nothing, calls nothing and only moves a few words of the program's, so that no handler and no
+/// asynchronous cancellation sees it half done. Not an entry ([`enter`]): a thread is counted as holding something, as the heap counts it
+/// (`rt::heap`), with plain loads and stores of its own word, and what was sent meanwhile is delivered on the way out. For a path run once a byte.
+#[inline]
+pub(crate) fn unseen<R>(op: impl FnOnce() -> R) -> R {
+    let Some(t) = rt::tls::current() else {
+        return op();
+    };
+    // SAFETY: the calling thread's own block.
+    let me = unsafe { &*core::ptr::addr_of!((*t.as_ptr()).signal) };
+    let n = me.held.load(Ordering::Relaxed);
+    me.held.store(n + 1, Ordering::Relaxed);
+    compiler_fence(Ordering::SeqCst);
+    let r = op();
+    compiler_fence(Ordering::SeqCst);
+    me.held.store(n, Ordering::Relaxed);
+    compiler_fence(Ordering::SeqCst);
+    if n == 0 && me.poke.load(Ordering::Relaxed) != 0 {
+        flush();
+    }
     r
 }
 
