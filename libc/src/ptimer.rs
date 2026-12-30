@@ -179,9 +179,7 @@ fn make(id: u64, clock: Clock, notify: Notify, value: usize) -> Result<Timer, c_
         return Err(EAGAIN);
     }
     let handle = r.a1 as u64;
-    if !matches!(notify, Notify::Quiet)
-        && !crate::sigthread::watch_object(handle, sg::SIGNALED, key(id))
-    {
+    if !matches!(notify, Notify::Quiet) && !crate::sigthread::watch_timer(handle, key(id)) {
         sys::handle_close(handle);
         return Err(EAGAIN);
     }
@@ -220,6 +218,13 @@ fn left(t: &Timer) -> (u64, u64) {
 
 /// Arm (`value` 0: disarm) with a time that is absolute on the timer's clock if `abs`. False if the kernel refused.
 fn arm(t: &mut Timer, abs: bool, value: u64, period: u64) -> bool {
+    let done = set(t, abs, value, period);
+    // (after the set, which lowers the signal of the setting before)
+    crate::sigthread::rearm_timer(key(t.id));
+    done
+}
+
+fn set(t: &mut Timer, abs: bool, value: u64, period: u64) -> bool {
     t.waiting = false;
     t.due = false;
     t.overrun = 0;
@@ -321,9 +326,18 @@ fn wait_to_be_taken(timers: &mut Timers, id: u64, sig: c_int) {
     }
 }
 
+/// The reports of a timer the signal thread has had: what a test reads to say that a blocked periodic signal costs no wake at each period.
+static REPORTS: AtomicU64 = AtomicU64::new(0);
+
+#[no_mangle]
+pub extern "C" fn __os_timer_reports() -> u64 {
+    REPORTS.load(Ordering::Relaxed)
+}
+
 /// The signal thread was told that the timer of `key` has expirations. The signal is made pending under the same hold of the lock as the mark that it
 /// waits to be taken, so no taking falls between.
 pub(crate) fn fired(key: u64) {
+    REPORTS.fetch_add(1, Ordering::Relaxed);
     let id = key & !KEY_TIMER;
     let mut h = crate::sig::table();
     let Some(t) = h.timers().at(id) else {
@@ -335,6 +349,7 @@ pub(crate) fn fired(key: u64) {
     };
     // (a report of a setting that is gone: there is nothing to take)
     if r.expirations == 0 {
+        crate::sigthread::rearm_timer(key);
         return;
     }
     // (the kernel fires the timers on a thread that ends, whatever their time; POSIX's are simply gone. A real expiry is never before its time)
@@ -342,6 +357,7 @@ pub(crate) fn fired(key: u64) {
         let cpu = sys::thread_cpu_ns(th);
         if cpu.status != 0 || (cpu.a1 as u64) < r.deadline {
             sys::timer_take(handle);
+            crate::sigthread::rearm_timer(key);
             return;
         }
     }
@@ -359,10 +375,12 @@ pub(crate) fn fired(key: u64) {
             } else {
                 // (the thread has ended: its signal is nobody's)
                 sys::timer_take(handle);
+                crate::sigthread::rearm_timer(key);
             }
         }
         Notify::Thread(..) => {
             let n = sys::timer_take(handle).a1 as u64;
+            crate::sigthread::rearm_timer(key);
             if let Some(t) = h.timers().at(id) {
                 // (the notifier has not made the last one's thread: these are that call's overrun too)
                 let over = if t.due {
@@ -463,6 +481,8 @@ pub(crate) fn taken_in(timers: &mut Timers, sig: c_int) -> Option<Taken> {
         }
         t.waiting = false;
         let n = sys::timer_take(t.handle).a1 as u64;
+        // (after the taking: the next expiry raises the signal again)
+        crate::sigthread::rearm_timer(key(t.id));
         if n != 0 {
             t.overrun = (n - 1).min(DELAYTIMER_MAX) as c_int;
             // (`alarm` and `setitimer` have no value to tell)

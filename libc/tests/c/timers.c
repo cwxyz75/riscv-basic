@@ -108,6 +108,36 @@ static void *arms_and_ends(void *out) {
     return 0;
 }
 
+extern unsigned long __os_timer_reports(void);
+
+/* A periodic timer whose signal is blocked, or ignored, costs no wake at each period, and is heard again once the signal is taken or caught. */
+static void blocked_and_ignored(void) {
+    timer_t t = make(CLOCK_MONOTONIC, SIGEV_SIGNAL, SIGRTMIN, 77);
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGRTMIN);
+    CHECK(pthread_sigmask(SIG_BLOCK, &set, 0) == 0);
+    unsigned long before = __os_timer_reports();
+    arm(t, 0, 10 * MS, 10 * MS);
+    nap(300);
+    CHECK(__os_timer_reports() - before <= 2);
+    siginfo_t si;
+    struct timespec bound = {5, 0};
+    CHECK(sigtimedwait(&set, &si, &bound) == SIGRTMIN && si.si_code == SI_TIMER);
+    CHECK(timer_getoverrun(t) >= 10);
+    CHECK(sigtimedwait(&set, &si, &bound) == SIGRTMIN && si.si_code == SI_TIMER);
+    CHECK(signal(SIGRTMIN, SIG_IGN) != SIG_ERR);
+    CHECK(pthread_sigmask(SIG_UNBLOCK, &set, 0) == 0);
+    nap(50);
+    before = __os_timer_reports();
+    nap(200);
+    CHECK(__os_timer_reports() - before <= 2);
+    int heard = atomic_load(&rts);
+    catch(SIGRTMIN);
+    until(&rts, heard + 3);
+    CHECK(timer_delete(t) == 0);
+}
+
 static int alarm_test(void) {
     catch(SIGALRM);
     CHECK(alarm(1) == 0);
@@ -207,6 +237,7 @@ static int alarm_test(void) {
     CHECK(close(fd) == 0 && timer_delete(t) == 0);
     CHECK(pthread_sigmask(SIG_UNBLOCK, &set, 0) == 0);
     printf("signalfd: a timer's signal and its value\n");
+    blocked_and_ignored();
 
     struct timespec soon = ts(MS);
     CHECK(clock_nanosleep(CLOCK_REALTIME_COARSE, TIMER_ABSTIME, &soon, 0) == ENOTSUP);

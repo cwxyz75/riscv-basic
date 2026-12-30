@@ -98,6 +98,10 @@ impl Clock {
         loop {
             let wait =
                 sys::object_wait(self.ch, signals::READABLE | signals::PEER_CLOSED, deadline);
+            // (the request has left: an interrupt of the thread does not take the reply from it)
+            if wait.status == Status::Interrupted.code() {
+                continue;
+            }
             if wait.status != 0 {
                 return Err(ClockError::TimedOut);
             }

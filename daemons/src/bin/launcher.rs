@@ -24,6 +24,7 @@ use core::task::Poll;
 use falloc::{FMap, FVec, Reserved};
 use proto::file::status;
 use proto::launch;
+use proto::startup::RoleRefused;
 use proto::startup::{Head, Role, Startup, StartupError};
 use rt::abi;
 use rt::abi::signals;
@@ -426,8 +427,7 @@ impl Start {
             });
             rt::pid::Gate::new(b.pidd, core::mem::take(&mut b.token), strings, b.proc_ns)
         });
-        // (every program holds the clock page and its step event, from here: SGN5. A handle that cannot be duplicated leaves the program without,
-        // and its wall clock is then the monotonic one)
+        // (every program holds the clock page and its step event, from here: SGN5. One that cannot be given them is not started)
         let (fwd, startup) = self.with_clock(fwd)?;
         match Load::start(self.image, &startup, &fwd, self.job, gate) {
             Ok(l) => {
@@ -449,15 +449,20 @@ impl Start {
             if own == 0 {
                 continue;
             }
-            let made = proto::startup::with_role_handle(&startup, &fwd, role, || {
+            let made = proto::startup::with_required_role(&startup, &fwd, role, || {
                 let d = sys::handle_duplicate(own, rt::abi::rights::Rights::SAME.0);
                 (d.status == 0).then_some(d.a1 as u64)
             });
             match made {
                 Ok((bytes, hs)) => (startup, fwd) = (bytes, hs),
-                Err(_) => {
+                Err(e) => {
                     close_all(&fwd);
-                    return Err(abi::status::Status::NoMemory.code());
+                    return Err(match e {
+                        RoleRefused::NoRoom => status::ARG_TOO_BIG,
+                        RoleRefused::NoMemory | RoleRefused::NoHandle => {
+                            abi::status::Status::NoMemory.code()
+                        }
+                    });
                 }
             }
         }
