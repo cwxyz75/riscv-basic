@@ -1067,6 +1067,40 @@ static void held_under_a_handler(void) {
     }
     jumped("a stream under a handler", p);
 }
+// A frame made for a blocked thread on the smallest alternate stack writes nothing under it.
+static volatile int small_ran;
+static char below_small[1024 + 4096] __attribute__((aligned(16)));
+static void on_small(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si, (void)p;
+    small_ran = 1;
+}
+static void *waits_with_a_small_stack(void *a) {
+    stack_t ss = {.ss_sp = below_small + 1024, .ss_flags = 0, .ss_size = 4096};
+    CHECK(sigaltstack(&ss, 0) == 0);
+    sem_wait(&never_posted);
+    return a;
+}
+static void smallest_stack(void) {
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        memset(below_small, 0x5a, 1024);
+        CHECK(sem_init(&never_posted, 0, 0) == 0);
+        set_for(SIGUSR1, on_small, SA_ONSTACK);
+        pthread_t t;
+        CHECK(pthread_create(&t, 0, waits_with_a_small_stack, 0) == 0);
+        usleep(30000);
+        CHECK(pthread_kill(t, SIGUSR1) == 0);
+        CHECK(until(&small_ran, 1));
+        usleep(30000);
+        int intact = 1;
+        for (int i = 0; i < 1024; i++)
+            intact &= below_small[i] == 0x5a;
+        printf("the smallest alternate stack: nothing written under it %d\n", intact);
+        _exit(0);
+    }
+    jumped("the smallest alternate stack", p);
+}
 static int gaps(void) {
     static const struct {
         const char *name;
@@ -1087,6 +1121,7 @@ static int gaps(void) {
     }
     load_outer();
     held_under_a_handler();
+    smallest_stack();
     return 0;
 }
 

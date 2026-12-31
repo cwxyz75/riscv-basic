@@ -18,7 +18,7 @@
 //!    looks whether the call was left.
 //! 4. **A `longjmp`** puts back the words `setjmp` found.
 //! 5. **A jump that nobody saw** (the program's own assembly) leaves a handler's words in force. [`heal`], at the start of an
-//!    outermost library entry and as the signal thread looks at a stopped thread, pops the records below the running stack pointer on
+//!    outermost library entry, pops the records below the running stack pointer on
 //!    the thread's own stack, and those on the alternate stack while the code is not. A record on the chain that is no longer there
 //!    to read was written over: it is gone, and so is what it said lay under it.
 //!
@@ -356,7 +356,8 @@ pub fn gone(at: u64, on: Stack, stack: Stack, sp: u64, fault: Fault) -> bool {
     below || off
 }
 
-/// Rule 5: the program's code runs at `sp` on `stack`.
+/// Rule 5: the program's code runs at `sp` on `stack`. (The library calls it at an outermost entry only: the signal thread reads no
+/// thread's stack.)
 pub fn heal(records: &impl Records, now: &mut Words, stack: Stack, sp: u64, fault: Fault) {
     if fault == Fault::NoHeal {
         return;

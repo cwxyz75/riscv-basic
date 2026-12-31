@@ -403,21 +403,37 @@ pub(crate) fn pushed(
     r
 }
 
-/// Fill in the record `id` of a frame of the calling thread's, which lies whole on its stack: the wait it was taken in, looking
-/// through a handler under it that has not begun. Done again, or by a handler that interrupts it, it writes the same.
-pub(crate) fn finish(t: &SignalState, id: u64) {
-    let Some(r) = believed(t, id).filter(|r| r[PENDING] != 0) else {
-        return;
-    };
+/// [`finish`] with a handler under the frame, which may have to be looked through.
+#[inline(never)]
+fn finish_over(t: &SignalState, id: u64, mut under: Words, full: &mut Record) {
     let records = Stacks { t };
-    let mut under = unpack(&r[SAVED..SAVED + PACKED]);
     let wait = wait_of(&records, &under);
     let new = Handler {
         serial: id,
         ..Handler::default()
     };
     let h = levels::deliver(&records, &mut under, wait, new, Fault::None);
-    let full = encode(&h);
+    *full = encode(&h);
+}
+
+/// Fill in the record `id` of a frame of the calling thread's, which lies whole on its stack: the wait it was taken in, looking
+/// through a handler under it that has not begun. Done again, or by a handler that interrupts it, it writes the same.
+pub(crate) fn finish(t: &SignalState, id: u64) {
+    let Some(r) = believed(t, id).filter(|r| r[PENDING] != 0) else {
+        return;
+    };
+    let under = unpack(&r[SAVED..SAVED + PACKED]);
+    let mut full: Record = [0; sigframe::TRAILER_WORDS];
+    if under.top == 0 {
+        // (no handler under it, so the wait is the one the words name. This is the whole of it on a handler's own stack, which may
+        // be a small alternate one: little is used)
+        if let Some(w) = wait_at(under.place.wait) {
+            (full[IN_WAIT], full[IN_CALL]) = (under.place.wait, w.call);
+            full[IF_LEFT..IF_LEFT + PACKED].copy_from_slice(&pack(&Words::default()));
+        }
+    } else {
+        finish_over(t, id, under, &mut full);
+    }
     let at = address_of(id) as *mut u64;
     // SAFETY: the record, just read, on the calling thread's stack.
     unsafe {
@@ -493,4 +509,17 @@ pub(crate) fn heal(t: &SignalState, sp: u64) {
     levels::heal(&Stacks { t }, &mut now, stack, sp, Fault::None);
     t.holds.store(now.under.holds as usize, Ordering::Relaxed);
     write_under(t, &now);
+}
+
+/// Where the frame that the signal thread is about to make on `t`'s stack may end, `sp` being where it would: below the innermost
+/// record if that lies within `bytes` under `sp`. A jump nobody saw leaves a record there, which says what lies under it and is read
+/// before it is popped (the address alone is looked at here).
+pub(crate) fn clear_of_record(t: &SignalState, sp: u64, bytes: u64) -> u64 {
+    let id = t.top.load(Ordering::SeqCst);
+    let at = address_of(id);
+    if id != 0 && at < sp && sp - at <= bytes {
+        at & !15
+    } else {
+        sp
+    }
 }

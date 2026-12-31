@@ -37,7 +37,9 @@ pub const END_MAGIC: u32 = 0;
 /// `sizeof(struct rt_sigframe)`.
 pub const FIXED_SIZE: usize = SIGINFO_SIZE + UC_SIZE;
 /// The trailer's room.
-pub const TRAILER_SIZE: usize = 8 + 8 * TRAILER_WORDS;
+/// The last 16 bytes are nothing: a handler that writes just under the `sp` of the code it interrupted (an injected call's two
+/// words) writes over the top of its own frame.
+pub const TRAILER_SIZE: usize = 8 + 8 * TRAILER_WORDS + 16;
 /// The words of the trailer, which are the C library's.
 pub const TRAILER_WORDS: usize = 24;
 const TRAILER_MAGIC: u64 = 0x6d61_7266_6769_7373;

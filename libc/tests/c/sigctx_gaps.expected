@@ -49,3 +49,4 @@ pause at 0 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
 a nested handler loads the context under it: 10000 of 10000, records 0
 the outer context: ended 0
 a stream call under a handler moved within its run: held 1
+the smallest alternate stack: nothing written under it 1

@@ -1282,7 +1282,7 @@ fn push(
     let switch = table.flags[sig as usize] & SA_ONSTACK != 0 && size != 0 && !on;
     let top = if switch { ss + size } else { sp };
     let bytes = sigframe::frame_size(vlenb()) as u64;
-    let base = top.checked_sub(bytes)? & !15;
+    let base = crate::words::clear_of_record(target, top, bytes + 16).checked_sub(bytes)? & !15;
     if (on || switch) && base < ss {
         return None;
     }
@@ -1408,12 +1408,13 @@ fn stopped(area: *mut Area) {
     target
         .mask
         .store(context.sigmask & blockable, Ordering::SeqCst);
-    crate::sig::recount_for(target);
     // (the restorer, or the thread as it left a handler for another `pc`, has worked the words out: `words.rs`)
     let Some(words) = crate::words::of_direct(&trailer) else {
         die(SIGSEGV);
     };
     crate::words::write(target, &words);
+    // (counted with the words put back: what its calls still have masked)
+    crate::sig::recount_for(target);
     // (checked as `sigaltstack` checks it; a bad one is ignored, as on Linux)
     crate::sig::set_alternate(
         target,
@@ -1579,7 +1580,7 @@ extern "C" fn restore(frame: *const u8) -> ! {
             .add(sigframe::UC + sigframe::UC_SIGMASK)
             .cast::<u64>()
             .read_unaligned()
-    };
+    } & !((1u64 << (crate::sig::SIGKILL - 1)) | (1u64 << (crate::sig::SIGSTOP - 1)));
     // SAFETY: as above, the whole frame.
     let whole = unsafe { core::slice::from_raw_parts(frame, sigframe::frame_size(vlenb())) };
     // (what the words are to be, worked out here: the calls that the context leaves are marked, and their locks let go. A frame
@@ -1598,6 +1599,10 @@ extern "C" fn restore(frame: *const u8) -> ! {
             if now.place.put_back.is_some() {
                 mask = trailer[crate::words::MASK_THEN];
             }
+            // (what the server is told is counted with what the calls still have masked)
+            crate::sig::me()
+                .masked_was
+                .store(now.under.masked, Ordering::SeqCst);
             words = Some(crate::words::direct(&now));
         }
     }

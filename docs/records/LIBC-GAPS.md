@@ -213,3 +213,9 @@ A handler's record and each `jmp_buf` hold the thread's signal words whole, and 
 * **A step inside a library function**: a handler that moves the `pc` of a context taken inside a library function (a fault in `memcpy`) ahead by at most 16
   bytes, `sp` unchanged, stays in the function. A larger or backward move leaves it.
 * A lock record of a stream call that a jump nobody saw left stays held: its record on the stack given up cannot be trusted.
+* **A jump nobody saw into code that never calls the library** leaves the handler's words standing: an asynchronous cancellation waits as it did in that
+  handler, until the thread makes a library call above the handler's record. The signal thread cannot look: it never reads a thread's stack (OD454).
+* **A record that such a jump left, then written over by the program's own stack use** before the next library call: what lay under it is forgotten
+  (the handlers further down count as not there). A frame of the signal thread's is made below it, not over it.
+* **A nested handler that loads the context of an outer handler taken in a wait under a mask of its own** goes on in that wait with its own mask, not
+  the wait's temporary one, until the wait ends; its edit of `uc_sigmask` in that switch is dropped.
