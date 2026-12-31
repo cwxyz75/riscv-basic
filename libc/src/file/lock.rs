@@ -169,6 +169,18 @@ unsafe fn pop() {
     }
 }
 
+/// In a `fork` child: [`super::fork_child`] for the streams the calls under way hold.
+pub(super) fn after_fork_held(old: u64, new: u64) {
+    let mut rec = crate::sig::me().holds.load(Ordering::Relaxed) as *const Hold;
+    while !rec.is_null() {
+        // SAFETY: the records of this thread's calls under way; a stream's record is never freed.
+        unsafe {
+            lock_of((*rec).file).after_fork(old, new);
+            rec = (*rec).prev as *const Hold;
+        }
+    }
+}
+
 /// Let go of the streams of the calls made at `level` handlers or deeper (`sig::level`; 0: of all): the calls that a `siglongjmp`, a
 /// handler's changed `pc`, `pthread_exit` or `exit` leaves for good. This is the one place where a call that is left gives its holds up.
 pub(crate) fn leave_holds(level: u32) {
@@ -181,7 +193,7 @@ pub(crate) fn leave_holds(level: u32) {
     if !due() {
         return;
     }
-    // (no handler runs between the releases)
+    // (no handler runs between the releases: a release never delivers, and at this depth nothing else does)
     me.depth.fetch_add(1, Ordering::Relaxed);
     while due() {
         // SAFETY: the depth is raised.
@@ -191,12 +203,13 @@ pub(crate) fn leave_holds(level: u32) {
 }
 
 /// The call that holds `f` is about to wait for input: the walk may skip the stream. What [`waited`] puts back; `None` for a call that
-/// holds nothing (`*_unlocked`).
+/// holds nothing (`*_unlocked`), and for one inside such a wait of the same record (a handler's unlocked read over it): the outer wait's
+/// hint stands, and what is saved is its own.
 pub(super) unsafe fn waiting(f: *mut File) -> Option<bool> {
     let rec = crate::sig::me().holds.load(Ordering::Relaxed) as *mut Hold;
     // SAFETY: the newest record of this thread.
     unsafe {
-        if rec.is_null() || (*rec).file != f {
+        if rec.is_null() || (*rec).file != f || (*rec).input != NOT_SET {
             return None;
         }
         let was = reading_of(f).swap(true, Ordering::Release);

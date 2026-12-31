@@ -583,6 +583,8 @@ pub(crate) fn fork_child(old: u64, new: u64) {
         // SAFETY: the static streams.
         unsafe { lock_of(std_stream(i)).after_fork(old, new) };
     }
+    // (a stream closed by a handler over one of its calls is on neither list, and is held by a record)
+    lock::after_fork_held(old, new);
     let list = OPEN.lock();
     for mut f in [list.head, list.free] {
         while !f.is_null() {
@@ -978,7 +980,13 @@ unsafe fn get_byte(f: *mut File) -> c_int {
         return get_byte_threaded(f);
     }
     core::ptr::read_volatile(core::ptr::addr_of!((*f).flags));
-    if let Some(c) = crate::sig::unseen(|| File::take_buffered(f)) {
+    // (looked at again with handlers off: one may have made a second thread since; the entry takes the stream)
+    if let Some(c) = crate::sig::unseen(|| {
+        if crate::thread::threaded() {
+            return None;
+        }
+        File::take_buffered(f)
+    }) {
         return c;
     }
     get_byte_entry(f)
@@ -1008,7 +1016,13 @@ unsafe fn put_byte(c: c_int, f: *mut File) -> c_int {
         return put_byte_threaded(c, f);
     }
     core::ptr::read_volatile(core::ptr::addr_of!((*f).flags));
-    if let Some(c) = crate::sig::unseen(|| File::put_buffered(f, c as u8)) {
+    // (as [`get_byte`])
+    if let Some(c) = crate::sig::unseen(|| {
+        if crate::thread::threaded() {
+            return None;
+        }
+        File::put_buffered(f, c as u8)
+    }) {
         return c;
     }
     put_byte_entry(c, f)

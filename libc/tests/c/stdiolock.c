@@ -16,6 +16,7 @@
 #include <ucontext.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 
 #define CHECK(x)                                                                \
@@ -330,6 +331,7 @@ static void fork_holding(void) {
 // ---- this OS only: what glibc does not say, or does not survive ----
 
 static sigjmp_buf out;
+static pthread_t main_thread;
 static void jump_out(int sig) {
     (void)sig;
     siglongjmp(out, 1);
@@ -453,6 +455,191 @@ static void changed_pc_out_of_a_blocked_flush(int other) {
     unstick(shared);
 }
 
+// A handler over a blocked flush of one stream leaves a blocked flush of a second one, back into itself: the second stream is free, and
+// the first is still its interrupted call's.
+static sigjmp_buf inner;
+static FILE *first, *second;
+static int first_from, second_from;
+static atomic_int nested_done, by_pc;
+
+static void the_second_is_left(void) {
+    shared = second;
+    CHECK(other_gets() == 1);
+    shared = first;
+    CHECK(other_gets() == 0);
+}
+
+static void after_the_inner_leave(void) {
+    the_second_is_left();
+    siglongjmp(inner, 1);
+}
+
+static void leave_the_inner(int sig, siginfo_t *i, void *c) {
+    (void)sig, (void)i;
+    if (atomic_load(&by_pc))
+        ((ucontext_t *)c)->uc_mcontext.__gregs[0] = (uintptr_t)after_the_inner_leave;
+    else
+        siglongjmp(inner, 1);
+}
+
+static void block_inside(int sig) {
+    (void)sig;
+    if (sigsetjmp(inner, 1) == 0) {
+        fflush(second);
+        CHECK(!"the inner flush was to block");
+    }
+    the_second_is_left();
+    atomic_store(&nested_done, 1);
+}
+
+// SIGUSR1, and later SIGUSR2, to the main thread.
+static void interrupt_twice(void) {
+    nap(100);
+    CHECK(pthread_kill(main_thread, SIGUSR1) == 0);
+    nap(200);
+    CHECK(pthread_kill(main_thread, SIGUSR2) == 0);
+}
+
+static void *interrupt_twice_then_drain(void *arg) {
+    (void)arg;
+    interrupt_twice();
+    for (int i = 0; i < 1000 && !atomic_load(&nested_done); i++)
+        nap(10);
+    CHECK(atomic_load(&nested_done));
+    char b[4096];
+    for (long turn = 0; turn < 100000 && read(first_from, b, sizeof b) > 0; turn++) {
+    }
+    return 0;
+}
+
+static void a_leave_inside_a_handler(int changed_pc) {
+    first = stuck();
+    first_from = stuck_pipe[0];
+    second = stuck();
+    second_from = stuck_pipe[0];
+    atomic_store(&nested_done, 0);
+    atomic_store(&by_pc, changed_pc);
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_handler = block_inside;
+    a.sa_flags = SA_RESTART;
+    CHECK(sigaction(SIGUSR1, &a, 0) == 0);
+    a.sa_sigaction = leave_the_inner;
+    a.sa_flags = SA_SIGINFO;
+    CHECK(sigaction(SIGUSR2, &a, 0) == 0);
+    main_thread = pthread_self();
+    pthread_t t = start(interrupt_twice_then_drain, 0);
+    CHECK(fflush(first) == 0);
+    CHECK(atomic_load(&nested_done));
+    CHECK(fclose(first) == 0);
+    join(t);
+    CHECK(close(first_from) == 0);
+    stuck_pipe[0] = second_from;
+    unstick(second);
+}
+
+// A stream on one end of a socket pair, read and written; `peer` is the other.
+static int peer;
+static FILE *talk(void) {
+    int s[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, s) == 0);
+    peer = s[1];
+    FILE *f = fdopen(s[0], "r+");
+    CHECK(f != 0);
+    return f;
+}
+
+// A walk passes a stream that has output (a handler's) while its owner waits for input, which may never come.
+static atomic_int reader_in, handler_wrote;
+
+static void write_from_a_handler(int sig) {
+    (void)sig;
+    CHECK(fputs("x", shared) >= 0);
+    atomic_store(&handler_wrote, 1);
+}
+
+static void *wait_for_a_line(void *arg) {
+    (void)arg;
+    char b[16];
+    atomic_store(&reader_in, 1);
+    CHECK(fgets(b, sizeof b, shared) != 0);
+    return 0;
+}
+
+static void a_walk_passes_a_waiting_reader(void) {
+    shared = talk();
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_handler = write_from_a_handler;
+    a.sa_flags = SA_RESTART;
+    CHECK(sigaction(SIGUSR1, &a, 0) == 0);
+    atomic_store(&reader_in, 0);
+    pthread_t t = start(wait_for_a_line, 0);
+    while (!atomic_load(&reader_in))
+        nap(1);
+    nap(100);
+    CHECK(pthread_kill(t, SIGUSR1) == 0);
+    while (!atomic_load(&handler_wrote))
+        nap(1);
+    nap(50);
+    // (bounded: a walk that waits here would wait for ever)
+    signal(SIGALRM, SIG_DFL);
+    alarm(10);
+    CHECK(fflush(0) == 0);
+    alarm(0);
+    CHECK(write(peer, "go\n", 3) == 3);
+    join(t);
+    CHECK(fclose(shared) == 0 && close(peer) == 0);
+}
+
+// A handler over an input wait reads the same stream without the lock, waits there too, and is jumped out of: the stream is not left
+// marked as waiting for input, and a walk waits for its next user.
+static void read_more(int sig) {
+    (void)sig;
+    getc_unlocked(shared);
+}
+
+static atomic_int holding;
+
+static void *hold_with_output(void *arg) {
+    (void)arg;
+    flockfile(shared);
+    CHECK(fputs("y", shared) >= 0);
+    atomic_store(&holding, 1);
+    nap(300);
+    funlockfile(shared);
+    return 0;
+}
+
+static void *interrupt_twice_thread(void *arg) {
+    (void)arg;
+    interrupt_twice();
+    return 0;
+}
+
+static void a_reader_left_from_a_nested_read(void) {
+    shared = talk();
+    catch_with(SIGUSR1, read_more);
+    catch_with(SIGUSR2, jump_out);
+    main_thread = pthread_self();
+    pthread_t t = start(interrupt_twice_thread, 0);
+    if (sigsetjmp(out, 1) == 0) {
+        char b[16];
+        fgets(b, sizeof b, shared);
+        CHECK(!"the read was to block");
+    }
+    join(t);
+    atomic_store(&holding, 0);
+    pthread_t h = start(hold_with_output, 0);
+    while (!atomic_load(&holding))
+        nap(1);
+    CHECK(fflush(0) == 0);
+    char got = 0;
+    CHECK(recv(peer, &got, 1, MSG_DONTWAIT) == 1 && got == 'y');
+    join(h);
+    CHECK(fclose(shared) == 0 && close(peer) == 0);
+}
+
 static void *take_and_end(void *arg) {
     (void)arg;
     flockfile(shared);
@@ -518,7 +705,6 @@ static void close_from_the_holder(void) {
 #define FULL (UINT64_MAX - 1)
 
 static atomic_int swapped_done;
-static pthread_t main_thread;
 static int efd_a, efd_b, efd_fd;
 
 static void swap_in(int sig) {
@@ -674,6 +860,10 @@ static int stdiolock_test(void) {
     jumped_out_of_a_blocked_flush();
     changed_pc_out_of_a_blocked_flush(0);
     changed_pc_out_of_a_blocked_flush(1);
+    a_leave_inside_a_handler(0);
+    a_leave_inside_a_handler(1);
+    a_walk_passes_a_waiting_reader();
+    a_reader_left_from_a_nested_read();
     thread_ended_in_a_blocked_flush(0);
     thread_ended_in_a_blocked_flush(1);
     a_cycle();

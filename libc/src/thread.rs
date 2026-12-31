@@ -1231,7 +1231,7 @@ impl StreamLock {
     pub(crate) unsafe fn hand_over(&self) {
         let m = self.0.get();
         // SAFETY: the lock is the caller's.
-        unsafe { pi_release(m, (*m).kind.load(Ordering::Relaxed), my_tid()) }
+        unsafe { stream_release(m, my_tid()) }
     }
 
     /// Take it (again), waiting unless `wait` is false. Handlers run while it waits; the wait is no cancellation point. `EBUSY` (not
@@ -1291,7 +1291,7 @@ impl StreamLock {
             last();
             (*m).count = 0;
             if !self.release_free(tid) {
-                pi_release(m, (*m).kind.load(Ordering::Relaxed), tid);
+                stream_release(m, tid);
             }
         }
     }
@@ -1304,6 +1304,15 @@ impl StreamLock {
             // SAFETY: one thread.
             unsafe { (*self.0.get()).owner.store(new as usize, Ordering::Relaxed) };
         }
+    }
+}
+
+/// A stream's hand-over never runs a handler in place: a call that is being left releases its streams where none may run (the restorer,
+/// `file::leave_holds`). What is owed is looked for here and runs as the outermost entry is left.
+unsafe fn stream_release(m: *mut Mutex_, tid: u64) {
+    // SAFETY: the caller's.
+    if unsafe { pi_hand_over(m, (*m).kind.load(Ordering::Relaxed), tid) } {
+        crate::sig::due();
     }
 }
 
@@ -1409,6 +1418,13 @@ unsafe fn pi_acquired(m: *mut Mutex_, tid: u64, owner_died: bool) -> c_int {
 
 /// Let go of a PI word the caller owns: compare-and-swap of its id to 0, or the kernel's hand-over when waiters have marked it.
 unsafe fn pi_release(m: *mut Mutex_, kind: u32, tid: u64) {
+    if pi_hand_over(m, kind, tid) {
+        crate::sig::deliver_as_left();
+    }
+}
+
+/// [`pi_release`] without the delivery. True: a `thread_interrupt` came meanwhile, and the handlers are owed.
+unsafe fn pi_hand_over(m: *mut Mutex_, kind: u32, tid: u64) -> bool {
     let w = &(*m).state;
     if w.compare_exchange(tid, 0, Ordering::Release, Ordering::Relaxed)
         .is_err()
@@ -1431,10 +1447,9 @@ unsafe fn pi_release(m: *mut Mutex_, kind: u32, tid: u64) {
                 _ => break,
             }
         }
-        if interrupted {
-            crate::sig::deliver_as_left();
-        }
+        return interrupted;
     }
+    false
 }
 
 /// The lock calls' common body: `contended` is a lock taken to come back from a condition wait, which marks the word as having sleepers (a broadcast may have moved sleepers
