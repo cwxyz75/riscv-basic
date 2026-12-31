@@ -1876,6 +1876,8 @@ fn run_caught(
             let after = crate::sigctx::call(capture, f, &info, put_back, &stacks);
             said = after.context.sigmask;
             (changed, jumps) = (after.changed, after.jumps);
+            // (in a wait, another delivery's context with the same `pc` leaves this one too)
+            jumps |= left.is_some() && after.switched;
             // (checked as `sigaltstack` checks it; a bad one is ignored, as on Linux)
             set_alternate(
                 me,
@@ -1941,6 +1943,12 @@ fn run_caught(
     if let Some(left) = left {
         left.set(true);
         left_by_context();
+    } else {
+        // (the call that ends here was a cancellation point, if it was one: the code gone to is not in it)
+        me.cancel.fetch_and(
+            !(crate::cancel::POINT | crate::cancel::ACTING),
+            Ordering::SeqCst,
+        );
     }
     context.sigmask = now;
     // (the trailer's depth, 0, is what the thread goes on with: at a call's end the delivery's is still raised here, and the return
@@ -1952,6 +1960,7 @@ fn run_caught(
         ran: me.ran.load(Ordering::Relaxed),
         effect: 0,
         call: 0,
+        base: me.handler_base.load(Ordering::Relaxed),
         pc: 0,
     };
     crate::sigctx::leave_for(capture, &info, &context, &trailer)
@@ -1968,8 +1977,9 @@ fn left_by_context() {
     let parked = (base & 0xff).min(me.nparked.load(Ordering::Relaxed));
     let mut env: crate::setjmp::JmpBuf = [0; crate::setjmp::JMP_BUF_WORDS];
     env[PARKED_WORD] = u64::from(parked) | u64::from(base) << 16 | u64::from(frames) << 32;
-    // (depth 0 and at no cancellation point; the mask is as the context said)
-    env[DEPTH_WORD] = u64::from(base >> 8) << 32 | u64::from(nest) << 34;
+    // (at no cancellation point; the mask is as the context said. Depth 1 and not 0: no other signal is delivered before the changed
+    // `pc` is gone to, where the return delivers the next one, so that what its handler's context says is not written over)
+    env[DEPTH_WORD] = 1 | u64::from(base >> 8) << 32 | u64::from(nest) << 34;
     __os_longjmp_mark(env.as_ptr());
 }
 
@@ -2900,7 +2910,10 @@ pub fn abort_signal() -> ! {
 /// `MSG_NOSIGNAL`). Its default action ends the program; when it is caught, blocked or ignored the write fails with `EPIPE`.
 pub fn sigpipe() {
     post_thread(13, SI_USER);
-    deliver();
+    // (the write is over: the handler runs as the outermost entry is left, however many the write made)
+    if me().depth.load(Ordering::Relaxed) == 0 {
+        deliver_as_left();
+    }
 }
 
 // ---- the C interface ----

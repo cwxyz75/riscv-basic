@@ -1069,7 +1069,7 @@ unsafe fn pi_release(m: *mut Mutex_, kind: u32, tid: u64) {
             }
         }
         if interrupted {
-            crate::sig::deliver();
+            crate::sig::deliver_as_left();
         }
     }
 }

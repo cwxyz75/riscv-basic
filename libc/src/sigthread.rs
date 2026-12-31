@@ -1265,6 +1265,7 @@ fn push(
         effect: target.effect.load(Ordering::Relaxed),
         // (the handler is in no server call: a frame taken in it says nothing of this one)
         call: target.in_call.swap(0, Ordering::SeqCst) as u64,
+        base: target.handler_base.load(Ordering::Relaxed),
         pc: g[31],
     };
     // SAFETY: the area is live, and the target is stopped: nothing else reads the frame.
@@ -1282,6 +1283,11 @@ fn push(
     target.depth.store(0, Ordering::Relaxed);
     target.effect.store(0, Ordering::Relaxed);
     target.frames.fetch_add(1, Ordering::Relaxed);
+    // (what lies under the handler, which a jump out of one further in leaves standing: `sig.rs`)
+    target.handler_base.store(
+        target.nparked.load(Ordering::Relaxed) | target.calling.load(Ordering::Relaxed) << 8,
+        Ordering::Relaxed,
+    );
     // (a wait that a handler runs in ends, run by a frame or by the thread itself: `poll.rs`)
     target.handled.fetch_add(1, Ordering::Relaxed);
     // SAFETY: as above.
@@ -1373,6 +1379,7 @@ fn stopped(area: *mut Area) {
     target.effect.store(trailer.effect, Ordering::Relaxed);
     let back = if g[31] == trailer.pc { trailer.call } else { 0 };
     target.in_call.store(back as usize, Ordering::SeqCst);
+    target.handler_base.store(trailer.base, Ordering::Relaxed);
     // (checked as `sigaltstack` checks it; a bad one is ignored, as on Linux)
     crate::sig::set_alternate(
         target,

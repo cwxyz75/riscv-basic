@@ -97,6 +97,8 @@ pub struct Trailer {
     pub effect: u32,
     /// The record of the server call the frame was taken in (0: none), and the `pc` it was taken at.
     pub call: u64,
+    /// The library's record of what lay under the handler around this one.
+    pub base: u32,
     pub pc: u64,
 }
 
@@ -186,6 +188,7 @@ pub fn write(
     put32(f, t + 8, trailer.depth);
     put32(f, t + 12, trailer.ran);
     put32(f, t + 16, trailer.effect);
+    put32(f, t + 20, trailer.base);
     put(f, t + 24, trailer.call);
     put(f, t + 32, trailer.pc);
     true
@@ -205,6 +208,7 @@ fn trailer_of(f: &[u8], t: usize) -> Trailer {
         depth: get32(f, t + 8),
         ran: get32(f, t + 12),
         effect: get32(f, t + 16),
+        base: get32(f, t + 20),
         call: get(f, t + 24),
         pc: get(f, t + 32),
     }

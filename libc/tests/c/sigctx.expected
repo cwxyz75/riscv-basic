@@ -22,6 +22,7 @@ a changed pc in a vfork child: ended -11
 after it the parent: context 1 blocked 0
 a function called and returned: the call went on 1
 an injected call 2000 times: ran 1, blocked 0, a later signal reached a loop 1
+an injected call at other calls' ends: pthread_sigmask 1, write 1
 sent elsewhere with registers: t5 1 t6 1
 registers: ended 0
 out of pause: left 5 times 1, a signal reached a loop 1

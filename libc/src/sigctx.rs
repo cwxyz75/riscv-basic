@@ -224,6 +224,8 @@ pub(crate) struct Left {
     pub context: sigframe::Context,
     /// The handler changed a general register.
     pub changed: bool,
+    /// The handler changed `s0`, the frame the return point returns through: the context is another delivery's.
+    pub switched: bool,
     /// The handler changed the `pc`: the capture is to be gone to ([`leave_for`]).
     pub jumps: bool,
 }
@@ -244,6 +246,7 @@ pub(crate) fn call(
         stacks: &'a Stacks,
         context: sigframe::Context,
         changed: bool,
+        switched: bool,
         jumps: bool,
     }
     extern "C" fn on_frame(arg: *mut c_void, base: *mut u8) {
@@ -288,6 +291,8 @@ pub(crate) fn call(
             None => crate::sig::terminate(11),
         }
         state.changed = *general != taken;
+        // (x8: every delivery's return point is the same `pc`, and its frame tells them apart)
+        state.switched = general[7] != taken[7];
         state.jumps = general[31] != point;
     }
     let mut state = State {
@@ -308,6 +313,7 @@ pub(crate) fn call(
             sigmask,
         },
         changed: false,
+        switched: false,
         jumps: false,
     };
     let top = if stacks.switch {
@@ -327,6 +333,7 @@ pub(crate) fn call(
     Left {
         context: state.context,
         changed: state.changed,
+        switched: state.switched,
         jumps: state.jumps,
     }
 }

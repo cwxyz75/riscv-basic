@@ -2578,7 +2578,7 @@ pub unsafe extern "C" fn wait4(
     options: c_int,
     ru: *mut c_void,
 ) -> c_int {
-    let _entry = crate::sig::enter();
+    // (no entry of its own, here and in `wait3` and `wait`: `waitpid`'s end is the call's)
     let r = waitpid(pid, status, options);
     if r > 0 && !ru.is_null() {
         core::ptr::write_bytes(ru as *mut u8, 0, RUSAGE_BYTES);
@@ -2588,14 +2588,11 @@ pub unsafe extern "C" fn wait4(
 
 #[no_mangle]
 pub unsafe extern "C" fn wait3(status: *mut c_int, options: c_int, ru: *mut c_void) -> c_int {
-    let _entry = crate::sig::enter();
     wait4(-1, status, options, ru)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn wait(status: *mut c_int) -> c_int {
-    let _point = crate::cancel::point();
-    let _entry = crate::sig::enter();
     waitpid(-1, status, 0)
 }
 

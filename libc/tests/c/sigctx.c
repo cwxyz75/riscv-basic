@@ -174,6 +174,8 @@ static void under_a_wait(void) {
 static char alt[16384 + 64];
 
 static void stacks(void) {
+    stack_t none = {.ss_flags = SS_DISABLE}; // (a parent's flags come through `exec` on Linux)
+    CHECK(sigaltstack(&none, 0) == 0);
     CHECK(raise(SIGUSR1) == 0);
     printf("no alternate stack: disabled %d\n", got.stack_flags == SS_DISABLE);
     char *stack = alt + 64;
@@ -376,7 +378,7 @@ static void changed_pc(void) {
 // Registers changed with the pc left alone: those a call does not keep are dead where the signal was taken.
 static void scribble(int sig, siginfo_t *si, void *p) {
     (void)sig, (void)si, (void)p;
-#ifdef __riscv
+#ifdef OS_ONLY
     ucontext_t *u = p;
     static const int dead[] = {5, 6, 7, 12, 13, 14, 15, 16, 17, 28, 29, 30, 31};
     for (unsigned i = 0; i < sizeof dead / sizeof *dead; i++)
@@ -499,6 +501,32 @@ static void comes_back(void) {
     while (!later) {
     }
     printf("an injected call 2000 times: ran %d, blocked %d, a later signal reached a loop 1\n", runs, blocked(SIGUSR1));
+    // (and at the end of other calls: an unblocking `pthread_sigmask`, a write to a pipe nobody reads)
+    int masked = 1, piped = 1;
+#ifdef __riscv
+    sigset_t one, none;
+    sigemptyset(&none);
+    sigemptyset(&one);
+    sigaddset(&one, SIGUSR1);
+    set_handler(inject);
+    injections = 0;
+    CHECK(pthread_sigmask(SIG_BLOCK, &one, 0) == 0);
+    CHECK(raise(SIGUSR1) == 0);
+    CHECK(pthread_sigmask(SIG_SETMASK, &none, 0) == 0);
+    masked = injections == 1;
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_sigaction = inject;
+    a.sa_flags = SA_SIGINFO;
+    CHECK(sigaction(SIGPIPE, &a, 0) == 0);
+    int fds[2];
+    CHECK(pipe(fds) == 0 && close(fds[0]) == 0);
+    errno = 0;
+    piped = write(fds[1], "x", 1) == -1 && errno == EPIPE && injections == 2;
+    close(fds[1]);
+    CHECK(signal(SIGPIPE, SIG_DFL) != SIG_ERR);
+#endif
+    printf("an injected call at other calls' ends: pthread_sigmask %d, write %d\n", masked, piped);
     install(SIGUSR1, 0);
 #ifdef __riscv
     fflush(stdout);
@@ -656,7 +684,60 @@ static void call_with_ra_alone(int sig, siginfo_t *si, void *p) {
     (void)sig, (void)si;
     UC_PC((ucontext_t *)p) = (uintptr_t)detour;
 }
+// Two contexts switched by signals, one taken at a call's end and one in a wait: both of one `pc`.
+static mcontext_t at_end_of_a_call, in_a_pause;
+static char other_stack[65536] __attribute__((aligned(16)));
+static volatile int step;
+static void second(void) {
+    struct itimerval in = {{0, 0}, {0, 30000}};
+    CHECK(setitimer(ITIMER_REAL, &in, 0) == 0);
+    pause();
+    _exit(8);
+}
+static void switcher(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si;
+    ucontext_t *u = p;
+    switch (step++) {
+    case 0:
+        at_end_of_a_call = u->uc_mcontext;
+        UC_PC(u) = (uintptr_t)second;
+        UC_SP(u) = (uintptr_t)(other_stack + sizeof other_stack);
+        break;
+    case 1:
+        in_a_pause = u->uc_mcontext;
+        u->uc_mcontext = at_end_of_a_call;
+        break;
+    default:
+        u->uc_mcontext = in_a_pause;
+    }
+}
+static void switched(void) {
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        struct sigaction a;
+        memset(&a, 0, sizeof a);
+        a.sa_sigaction = switcher;
+        a.sa_flags = SA_SIGINFO;
+        CHECK(sigaction(SIGUSR1, &a, 0) == 0);
+        CHECK(sigaction(SIGALRM, &a, 0) == 0);
+        CHECK(raise(SIGUSR1) == 0);
+        later = 0;
+        struct itimerval in = {{0, 0}, {0, 30000}};
+        CHECK(signal(SIGALRM, on_later) != SIG_ERR);
+        CHECK(setitimer(ITIMER_REAL, &in, 0) == 0);
+        while (!later) {
+        }
+        printf("switched out of a wait, and a signal reached a loop\n");
+        fflush(stdout);
+        raise(SIGUSR1);
+        _exit(0);
+    }
+    jumped("came back to a wait switched out of", p);
+}
+
 static int come_back(void) {
+    switched();
     void (*handlers[2])(int, siginfo_t *, void *) = {inject, call_with_ra_alone};
     for (int i = 0; i < 2; i++) {
         fflush(stdout);

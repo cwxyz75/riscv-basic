@@ -164,6 +164,7 @@ fn random_states_survive_a_write_and_a_read() {
             ran: next(&mut s) as u32,
             effect: next(&mut s) as u32,
             call: next(&mut s),
+            base: next(&mut s) as u32,
             pc: next(&mut s),
         };
         let mut f = vec![0xffu8; frame_size(vlenb) + 3];
