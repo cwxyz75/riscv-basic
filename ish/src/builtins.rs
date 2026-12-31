@@ -896,7 +896,10 @@ impl<H: Host> Shell<H> {
                 self.host
                     .confine(&grants)
                     .map_err(|e| error(&format!("confine: {}", e.message())))?;
+                // (what the block defines with `fn` ends with it: it cannot stand in for one of the script's afterwards)
+                let fns = self.fns.clone();
                 let r = self.call_fn(&a[1], vec![]);
+                self.fns = fns;
                 self.host.unconfine();
                 r
             }
@@ -1184,7 +1187,10 @@ impl<H: Host> Shell<H> {
     }
 
     fn import(&mut self, path: &str) -> Res<Val> {
-        if let Some(v) = self.imports.get(path) {
+        // (inside a `confine` block nothing is taken from, or left in, what has been imported: the file is read again, under
+        // the block's check, and what it defines there ends with the block)
+        let confined = self.host.block() != 0;
+        if let Some(v) = self.imports.get(path).filter(|_| !confined) {
             return Ok(v.clone());
         }
         if self.importing.iter().any(|p| p == path) {
@@ -1221,7 +1227,9 @@ impl<H: Host> Shell<H> {
             m.set(&k, v);
         }
         let v = Val::map(m);
-        self.imports.insert(String::from(path), v.clone());
+        if !confined {
+            self.imports.insert(String::from(path), v.clone());
+        }
         Ok(v)
     }
 }
