@@ -143,26 +143,34 @@ pub(crate) fn running() -> bool {
 
 /// A thread of the program has had a real-time policy.
 static REALTIME: AtomicBool = AtomicBool::new(false);
+/// The library's threads that existed then have been moved.
+static MOVED: AtomicBool = AtomicBool::new(false);
+/// The handle of the timers' notifier (0: none).
+static NOTE_THREAD: AtomicU64 = AtomicU64::new(0);
 /// The highest level of the normal band.
 const NORMAL_TOP: u8 = 31;
 
-// Once a program has a real-time thread, the signal thread and the watchdog run at the top of the normal band, and are never real-time themselves.
-// The kernel's throttle gives that band its share of a hart however busy the real-time band is, so they are never starved; a real-time level of
-// their own would have to stay above every program thread through concurrent raises and the job's limit, and one below a FIFO thread never runs.
+// Once a program uses a real-time policy, the signal thread, the watchdog and the timers' notifier run at the top of the normal band, and are
+// never real-time themselves. The kernel's throttle gives that band its share of a hart however busy the real-time band is, and a real-time
+// thread demoted for its job's budget takes turns with its equals there, so they are never starved. A real-time level of their own would have
+// to stay above every program thread through concurrent raises and the job's limit, and one below a FIFO thread never runs.
 
-/// A thread of the program has been given a real-time priority (`sched.rs`).
-pub(crate) fn realtime_used() {
-    if !REALTIME.swap(true, Ordering::SeqCst) {
-        for h in [&THREAD, &WATCH] {
-            to_normal(h.load(Ordering::SeqCst), NORMAL_TOP);
+/// A thread of the program is about to be given a real-time priority (`sched.rs`): the library's threads move first, for that thread may preempt
+/// this one the moment it is raised. Two threads here both move them, to the same place.
+pub(crate) fn before_realtime() {
+    REALTIME.store(true, Ordering::SeqCst);
+    if !MOVED.load(Ordering::SeqCst) {
+        for h in [&THREAD, &WATCH, &NOTE_THREAD] {
+            to_normal(h.load(Ordering::SeqCst));
         }
+        MOVED.store(true, Ordering::SeqCst);
     }
 }
 
-/// A service thread just made (its handle stored), which has its maker's priority: with real time in use, it goes to `level` of the normal band.
-fn to_normal(h: u64, level: u8) {
+/// A service thread (its handle stored), which has its maker's priority: with real time in use, it goes to the top of the normal band.
+fn to_normal(h: u64) {
     if h != 0 && REALTIME.load(Ordering::SeqCst) {
-        sys::thread_set_sched(h, level, 0);
+        sys::thread_set_sched(h, NORMAL_TOP, 0);
     }
 }
 
@@ -323,7 +331,7 @@ fn start() -> Result<(), c_int> {
     SCRATCH.store(top, Ordering::Relaxed);
     BLOCK.store(t as usize, Ordering::Relaxed);
     THREAD.store(thread, Ordering::SeqCst);
-    to_normal(thread, NORMAL_TOP);
+    to_normal(thread);
     TID.store(tid, Ordering::Relaxed);
     PORT.store(port, Ordering::Release);
     sys::thread_resume(thread);
@@ -383,10 +391,10 @@ pub(crate) fn need_notifier(entry: extern "C" fn(usize, usize) -> !) -> Result<(
     };
     NOTE_MEM.store(mem, Ordering::Relaxed);
     NOTE_BLOCK.store(t as usize, Ordering::Release);
-    // (the notifier makes the `SIGEV_THREAD` threads, which take its priority: the default one, not its maker's real-time one)
-    to_normal(thread, crate::sched::NORMAL);
+    // (the `SIGEV_THREAD` threads it makes take its priority, and so are not real-time either)
+    NOTE_THREAD.store(thread, Ordering::SeqCst);
+    to_normal(thread);
     sys::thread_resume(thread);
-    sys::handle_close(thread);
     Ok(())
 }
 
@@ -419,7 +427,7 @@ fn watcher() -> Result<(), c_int> {
     };
     WATCH_BLOCK.store(t as usize, Ordering::Relaxed);
     WATCH.store(w, Ordering::SeqCst);
-    to_normal(w, NORMAL_TOP);
+    to_normal(w);
     WATCH_PORT.store(port, Ordering::Release);
     sys::thread_resume(w);
     // (the areas made before the port: an area made from here on binds itself)
@@ -1583,6 +1591,7 @@ pub(crate) fn fork_child_close() {
     for h in [
         &THREAD,
         &WATCH,
+        &NOTE_THREAD,
         &CHANNEL,
         &RETIRED,
         &PORT,
@@ -1596,6 +1605,7 @@ pub(crate) fn fork_child_close() {
     }
     // (the child's own threads say whether it uses real time)
     REALTIME.store(false, Ordering::SeqCst);
+    MOVED.store(false, Ordering::SeqCst);
     let mut at = AREAS.load(Ordering::Acquire) as *mut Area;
     while !at.is_null() {
         // SAFETY: the areas are copies of the parent's, mapped here.

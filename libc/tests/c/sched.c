@@ -209,11 +209,51 @@ static int not_the_lent_priority(int policy, int priority) {
     return ok;
 }
 
+static volatile sig_atomic_t rang, expired_too, in_time;
+static time_t spin_until;
+static void on_alarm(int s) { (void)s; rang = 1; }
+static void on_heard(union sigval v) { (void)v; expired_too = 1; }
+static void *spins(void *arg) {
+    struct timespec now;
+    do clock_gettime(CLOCK_MONOTONIC, &now);
+    while (!(rang && expired_too) && now.tv_sec < spin_until);
+    if (rang && expired_too) in_time = 1;
+    return arg;
+}
+
+/* A FIFO thread computing on every hart, raised by a normal thread after the library's threads were made, holds off neither a signal nor a
+ * `SIGEV_THREAD` expiry. */
+static void heard_over_fifo_threads(int priority) {
+    long harts = sysconf(_SC_NPROCESSORS_ONLN);
+    int n = harts > 8 ? 8 : (int)harts, made = 0;
+    pthread_t t[8];
+    struct timespec now;
+    struct sigevent ev = {0};
+    struct itimerspec in = {{0, 0}, {1, 0}};
+    timer_t timer;
+    ev.sigev_notify = SIGEV_THREAD;
+    ev.sigev_notify_function = on_heard;
+    rang = expired_too = in_time = 0;
+    signal(SIGALRM, on_alarm);
+    check("a timer that calls a function is made", timer_create(CLOCK_MONOTONIC, &ev, &timer) == 0);
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    spin_until = now.tv_sec + 8;
+    alarm(1);
+    timer_settime(timer, 0, &in, NULL);
+    while (made < n && pthread_create(&t[made], NULL, spins, NULL) == 0) made++;
+    check("a thread is made for every hart", made == n);
+    for (int i = 0; i < made; i++) set(t[i], SCHED_FIFO, priority);
+    for (int i = 0; i < made; i++) pthread_join(t[i], NULL);
+    check("a signal and a timer's function come while FIFO threads compute on every hart", in_time == 1);
+    timer_delete(timer);
+}
+
 /* In a job whose highest priority is `max`: FIFO up to `max - 31` and no higher, which holds the policy's priorities to the kernel's levels. */
 static void on_usr1(int s) { (void)s; }
 
 static void edge(int max) {
     int top = max - 31;
+    if (top >= 1) heard_over_fifo_threads(top);
     if (top >= 1)
         check("the highest real-time priority of the job is had", set(pthread_self(), SCHED_FIFO, top) == 0 && runs_as(pthread_self(), SCHED_FIFO, top));
     check("and the next is EPERM", set(pthread_self(), SCHED_FIFO, top < 0 ? 1 : top + 1) == EPERM);
@@ -302,6 +342,7 @@ static void full(void) {
     check("nor to a normal one", not_the_lent_priority(SCHED_OTHER, 0));
     check("a normal parent's fork child is normal", forked(SCHED_OTHER, 0));
     library_threads();
+    heard_over_fifo_threads(20);
 }
 
 int sched_test(int argc, char **argv) {
