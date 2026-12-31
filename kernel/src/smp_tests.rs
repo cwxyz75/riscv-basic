@@ -1923,9 +1923,26 @@ fn a_payer_of_a_dying_list_keeps_the_collector_busy() -> Result<(), String> {
     Ok(())
 }
 
+/// How many 1 ms sleeps `user_threads_run_in_parallel` waits for the overlap before it gives up (a failure, not a hang).
+const PARALLEL_WAIT_TICKS: u32 = 2_000;
+
+/// The most harts seen in user mode at once, waiting up to `PARALLEL_WAIT_TICKS` sleeps for two (a frame of its own).
+#[inline(never)]
+fn wait_for_two_harts_in_user_mode() -> usize {
+    for _ in 0..PARALLEL_WAIT_TICKS {
+        if crate::user::max_harts_in_user_mode() >= 2 {
+            break;
+        }
+        thread::sleep_ns(MS);
+    }
+    crate::user::max_harts_in_user_mode()
+}
+
 /// Two user processes, free to run anywhere, spin in user mode: at some moment two harts were in
 /// user mode at the same time (the kernel counts the harts in user mode; recorded hart ids would
-/// only show migration).
+/// only show migration). The test waits for that moment, not a set time: before its spin a process
+/// demand-faults its start-up pages, and on a loaded host that took more than the 80 ms once waited
+/// (T284: `a` still in one page fault 58 ms after taking it when the window ended).
 fn user_threads_run_in_parallel() -> Result<(), String> {
     use crate::user;
     let n = smp::started();
@@ -1939,8 +1956,7 @@ fn user_threads_run_in_parallel() -> Result<(), String> {
         a.map_err(|e| format!("{e:?}"))?,
         b.map_err(|e| format!("{e:?}"))?,
     );
-    thread::sleep_ns(80 * MS);
-    let high = user::max_harts_in_user_mode();
+    let high = wait_for_two_harts_in_user_mode();
     for (pid, tid) in [a, b] {
         user::end_process(pid, -7);
         user::finish(pid, tid);
