@@ -946,7 +946,12 @@ impl Set {
         let forks = FORKS.load(Ordering::Relaxed);
         // (a call that does not wait looks all the same after a handler, unless this is its `fork`'s child, which has no such set: what is
         // ready is answered)
-        let ends = |ran: bool| ran && (deadline != 0 || FORKS.load(Ordering::Relaxed) != forks);
+        // (and is `EINTR` if that look finds nothing, as a handler of its own delivery would make it)
+        let heard = core::cell::Cell::new(false);
+        let ends = |ran: bool| {
+            heard.set(heard.get() || ran);
+            ran && (deadline != 0 || FORKS.load(Ordering::Relaxed) != forks)
+        };
         loop {
             // (before anything that may sleep: from here a post sets the word the sleep looks at, or is seen by one of the two looks)
             let until = if !delivered && crate::sig::due() {
@@ -985,7 +990,7 @@ impl Set {
                 return Ok(found);
             }
             delivered = true;
-            if crate::sig::deliver().ran || crate::cancel::interrupts() {
+            if crate::sig::deliver().ran || heard.get() || crate::cancel::interrupts() {
                 return Err(EINTR);
             }
             if !again && (deadline == 0 || (deadline != NEVER && sys::clock_get() >= deadline)) {
@@ -1379,7 +1384,8 @@ fn poll_list(list: &mut [PollFd], timeout_ms: c_int) -> Result<c_int, c_int> {
         }
     }
     // (a last close may linger, and a signal that only this call's mask lets in is handled there)
-    if between_looks(|| drop(asks)).1 && at_once == 0 && deadline != 0 {
+    let heard = between_looks(|| drop(asks)).1;
+    if heard && at_once == 0 && deadline != 0 {
         return Err(EINTR);
     }
     let set = mine()?;
@@ -1414,6 +1420,10 @@ fn poll_list(list: &mut [PollFd], timeout_ms: c_int) -> Result<c_int, c_int> {
         }
     }
     let ready = list.iter().filter(|p| p.revents != 0).count();
+    // (a handler that ran in the drop above, in a call that does not wait and found nothing)
+    if heard && ready == 0 {
+        return Err(EINTR);
+    }
     Ok(ready as c_int)
 }
 

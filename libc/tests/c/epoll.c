@@ -787,11 +787,13 @@ static void edge_network(void) {
 }
 
 #ifndef STANDALONE
-/* (OS only, silent) A lingering close that falls to the thread waiting in `epoll_wait`, its socket's last reference dropped there: a handler
- * run in it ends the wait, and a cancellation heard in it discards no event that the call then tells. The hook makes the drop fall there. */
-extern void __os_linger_in_next_look(int fd);
+/* (OS only, silent) A lingering close that falls to a thread waiting in `epoll_wait` or `ppoll`, its socket's last reference dropped there:
+ * a handler run in it ends the wait, a `ppoll` that does not wait included, and a cancellation heard in it discards no event that the call
+ * then tells. The hook makes the drop fall there. */
+extern void __os_linger_in_next_look(int fd, int *entered);
 struct lingerer {
-    int ep, c;
+    int ep, c, how, fd;
+    int entered;
     volatile int armed, go, n, err;
 };
 static volatile int linger_usr1s;
@@ -799,12 +801,16 @@ static void on_linger_usr1(int s) { (void)s; linger_usr1s++; }
 
 static void *linger_waiter(void *arg) {
     struct lingerer *w = arg;
-    __os_linger_in_next_look(w->c);
+    __os_linger_in_next_look(w->c, &w->entered);
     w->armed = 1;
     while (!w->go)
         sched_yield();
     struct epoll_event e;
-    w->n = epoll_wait(w->ep, &e, 1, 3000);
+    struct pollfd p = {w->fd, POLLIN, 0};
+    struct timespec none = {0, 0};
+    sigset_t all_in;
+    sigemptyset(&all_in);
+    w->n = w->how == 2 ? ppoll(&p, 1, &none, &all_in) : epoll_wait(w->ep, &e, 1, 3000);
     w->err = errno;
     pthread_testcancel();
     return 0;
@@ -845,11 +851,14 @@ static void lingering_looks(void) {
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_linger_usr1;
     sigaction(SIGUSR1, &sa, NULL);
-    for (int cancel = 0; cancel < 2; cancel++) {
+    /* (0: a signal in `epoll_wait`; 1: a cancellation in it; 2: a signal in a `ppoll` that does not wait) */
+    for (int how = 0; how < 3; how++) {
+        int cancel = how == 1;
         int q[2], peer = -1;
         if (pipe(q) != 0)
             return;
-        struct lingerer w = {epoll_create1(0), will_linger(l, &a, &peer), 0, 0, -2, 0};
+        struct lingerer w = {epoll_create1(0), will_linger(l, &a, &peer), how, q[0], 0, 0, 0, -2, 0};
+        linger_usr1s = 0;
         struct epoll_event ev = {EPOLLIN | EPOLLONESHOT, {.u64 = 1}};
         epoll_ctl(w.ep, EPOLL_CTL_ADD, q[0], &ev);
         /* (for the cancellation the pipe is ready before the call: what the call takes, it has to tell) */
@@ -861,12 +870,14 @@ static void lingering_looks(void) {
             sched_yield();
         close(w.c);
         w.go = 1;
-        usleep(300000);
+        for (int i = 0; i < 500 && !*(volatile int *)&w.entered; i++)
+            usleep(10000);
+        usleep(100000);
         int sent = cancel ? pthread_cancel(t) : pthread_kill(t, SIGUSR1);
         void *back = 0;
         pthread_join(t, &back);
         if (!cancel && !(sent == 0 && w.n == -1 && w.err == EINTR && linger_usr1s == 1)) {
-            printf("FAIL: a handler in a lingering close inside epoll_wait ends it: %d errno %d, ran %d\n", w.n, w.err, linger_usr1s);
+            printf("FAIL: a handler in a lingering close inside a wait (%d) ends it: %d errno %d, ran %d\n", how, w.n, w.err, linger_usr1s);
             failures++;
         }
         if (cancel && !(sent == 0 && w.n == 1 && back == PTHREAD_CANCELED)) {

@@ -233,16 +233,21 @@ pub extern "C" fn __os_test_reply_accept(server: u64, id: u64) -> c_int {
 
 /// The thread whose next server call between a look and a sleep drops the socket held in `LINGERING`, and that socket.
 static LINGER_OF: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static LINGER_ENTERED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static LINGERING: crate::sync::Mutex<Option<crate::socket::SockRef>> =
     crate::sync::Mutex::new(None);
 
 /// The calling thread's next wait on a set drops, between its look and its sleep, the reference to the socket `fd` taken here: the last one,
-/// once `fd` is closed, so that a socket with `SO_LINGER` lingers there.
+/// once `fd` is closed, so that a socket with `SO_LINGER` lingers there. `*entered` is set as the drop begins.
+///
+/// # Safety
+/// `entered` is writable until then.
 #[no_mangle]
-pub extern "C" fn __os_linger_in_next_look(fd: c_int) {
+pub unsafe extern "C" fn __os_linger_in_next_look(fd: c_int, entered: *mut c_int) {
     let _entry = crate::sig::enter();
     if let Ok(Some(s)) = crate::fd::socket_of(fd) {
         *LINGERING.lock() = Some(s);
+        LINGER_ENTERED.store(entered as usize, Ordering::SeqCst);
         LINGER_OF.store(
             crate::sig::me() as *const rt::tls::SignalState as usize,
             Ordering::SeqCst,
@@ -257,5 +262,7 @@ pub(crate) fn linger_now() {
     }
     LINGER_OF.store(0, Ordering::SeqCst);
     let held = LINGERING.lock().take();
+    // SAFETY: the hook's caller keeps it writable.
+    unsafe { (LINGER_ENTERED.load(Ordering::SeqCst) as *mut c_int).write_volatile(1) };
     drop(held);
 }
