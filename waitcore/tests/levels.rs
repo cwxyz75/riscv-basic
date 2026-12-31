@@ -1,9 +1,9 @@
 //! The rules of `levels` against a reference that keeps what is really running, over every sequence of events to a bounded depth and
 //! over long random ones.
 //!
-//! The reference is a proper stack of activations: the library functions, the waits and the handlers that are there. The rules have
-//! their table, which a jump nothing saw leaves stale. After every event the two must agree on where the code that runs is, what its
-//! call has been through, and what a stop of the thread would find under it.
+//! The reference is a proper stack of activations: the library functions, the waits and the handlers that are there, from which what
+//! the thread's words ought to say is worked out. The records are memory: one stays believed until something is put over it. After
+//! every event the words, healed as a stop of the thread would heal them, must say what the reference says.
 
 use waitcore::levels::*;
 
@@ -11,7 +11,7 @@ use waitcore::levels::*;
 enum WaitKind {
     /// A server call of a cancellation point, its place to be parked in taken.
     Server,
-    /// A mutex's or a condition variable's.
+    /// A condition variable's, for a time of the real-time clock.
     Library,
     /// `sigsuspend`'s, under a mask of its own.
     Masked,
@@ -23,13 +23,15 @@ enum What {
     Entry,
     Wait(WaitKind, Wait),
     Handler(Handler),
-    /// The program's code that a handler's changed `pc` went to, at the `sp` the context had.
+    /// The program's code that a handler's changed `pc` went to.
     Detoured,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Act {
     what: What,
+    /// The words as this activation was made: what `setjmp` in the code under it found, or what a wait found.
+    below: Words,
     /// The history of the call, if this is library code (a call's history is kept by its first activation).
     history: History,
     /// Where its code runs.
@@ -39,43 +41,19 @@ struct Act {
 
 #[derive(Clone)]
 struct World {
-    table: Vec<Level>,
+    /// The handlers' records that are still in memory.
+    memory: Vec<Handler>,
     /// The calls said to be left, by the serial of their outermost wait.
     left: Vec<u64>,
-    now: Marks,
+    now: Words,
     /// What is really running, the oldest first.
     truth: Vec<Act>,
     serial: u64,
 }
 
-impl Table for World {
-    fn len(&self) -> usize {
-        self.table.len()
-    }
-    fn get(&self, i: usize) -> Level {
-        match self.table[i] {
-            // (`started` is the master's; a handler no longer there has run)
-            Level::Handler(h) => {
-                let master = self.truth.iter().find_map(|a| match a.what {
-                    What::Handler(m) if m.serial == h.serial => Some(m.started),
-                    _ => None,
-                });
-                Level::Handler(Handler {
-                    started: master.unwrap_or(true),
-                    ..h
-                })
-            }
-            l => l,
-        }
-    }
-    fn set(&mut self, i: usize, level: Level) {
-        self.table[i] = level;
-    }
-    fn truncate(&mut self, n: usize) {
-        self.table.truncate(n);
-    }
-    fn push(&mut self, level: Level) {
-        self.table.push(level);
+impl Records for World {
+    fn handler(&self, serial: u64) -> Option<Handler> {
+        self.memory.iter().find(|h| h.serial == serial).copied()
     }
     fn leave(&mut self, call: u64) {
         self.left.push(call);
@@ -100,7 +78,7 @@ enum Event {
     },
     Starts,
     Returns,
-    /// A changed `pc`, to code that never comes back: the program's code at this many activations.
+    /// A changed `pc` and `sp`, to code that never comes back: the program's code at this many activations.
     Gone(usize),
     /// A changed `pc` at the same `sp`, far off: the way out to a recovery point.
     Detour,
@@ -109,21 +87,20 @@ enum Event {
     /// Loads the context of the handler at this place.
     Loads(usize),
     Longjmp(usize),
+    /// A jump in the program's own assembly, which the library does not see.
+    AsmJump(usize),
 }
 
-const OWN: Stack = Stack(1);
-/// Above the thread's own stack, so that a rule that looks at addresses alone takes the own stack's levels for gone.
-const OTHER: Stack = Stack(2);
-const MAIN: (Stack, u64) = (OWN, 1_000_000);
+const MAIN: (Stack, u64) = (Stack::Own, 1_000_000);
 const ALTERNATE_TOP: u64 = 500_000;
 const OTHER_TOP: u64 = 2_000_000;
 
 impl World {
     fn new() -> Self {
         World {
-            table: Vec::new(),
+            memory: Vec::new(),
             left: Vec::new(),
-            now: Marks::default(),
+            now: Words::default(),
             truth: Vec::new(),
             serial: 0,
         }
@@ -146,16 +123,67 @@ impl World {
             || matches!(self.truth[n - 1].what, What::Detoured)
     }
 
+    /// A new activation, over whatever was in that memory.
+    fn push(&mut self, what: What, stack: Stack, sp: u64, below: Words) {
+        self.truth.push(Act {
+            what,
+            below,
+            history: History::default(),
+            stack,
+            sp,
+        });
+    }
+
+    fn overwrite(&mut self, stack: Stack, from: u64) {
+        self.memory.retain(|h| h.stack != stack || h.at >= from);
+    }
+
     fn place(&self) -> Place {
         match self.truth.last().map(|a| a.what) {
             Some(What::Entry) => Place {
                 depth: 1,
-                point: false,
-                wait: 0,
+                ..Place::default()
             },
-            Some(What::Wait(_, w)) => w.own,
+            Some(What::Wait(kind, w)) => Place {
+                depth: 1,
+                point: kind == WaitKind::Server,
+                wait: w.serial,
+                put_back: self.masked_at(self.truth.len()),
+            },
             _ => Place::default(),
         }
+    }
+
+    /// The mask that the wait at `n` activations puts back.
+    fn masked_at(&self, n: usize) -> Option<u64> {
+        match self.truth[n - 1].what {
+            What::Wait(WaitKind::Masked, w) => Some(1 << (w.serial % 60)),
+            What::Wait(..) if self.same_call(n - 1) => self.masked_at(n - 1),
+            _ => None,
+        }
+    }
+
+    fn under(&self) -> Under {
+        let mut u = Under::default();
+        for (i, a) in self.truth.iter().enumerate() {
+            match a.what {
+                What::Wait(kind, w) => {
+                    u.calling |= kind == WaitKind::Server;
+                    u.slots += u32::from(kind == WaitKind::Server);
+                    u.clocks += u32::from(kind == WaitKind::Library);
+                    if kind == WaitKind::Masked {
+                        u.masked |= 1 << (w.serial % 60);
+                    }
+                }
+                // (a handler over a library function's frames)
+                What::Handler(h) => {
+                    let _ = i;
+                    u.calling |= h.saved.place.depth > 0;
+                }
+                _ => {}
+            }
+        }
+        u
     }
 
     /// Whether activations `a` and `a - 1` are one public call's.
@@ -179,12 +207,32 @@ impl World {
         i
     }
 
-    /// The outermost wait's serial of the call that activation `i`, a wait, is of.
-    fn call_of(&self, i: usize) -> u64 {
-        let What::Wait(_, w) = self.truth[i].what else {
-            unreachable!("a wait");
-        };
-        w.call
+    /// The outermost wait's serial of the call whose wait is at `n` activations (0: not a wait).
+    fn call_at(&self, n: usize) -> u64 {
+        match n.checked_sub(1).map(|i| self.truth[i].what) {
+            Some(What::Wait(_, w)) => w.call,
+            _ => 0,
+        }
+    }
+
+    /// The call whose wait a context taken at `n` activations is in, past handlers that have not started.
+    fn context_in(&self, n: usize) -> u64 {
+        let mut i = n;
+        while i > 0 && matches!(self.truth[i - 1].what, What::Handler(h) if !h.started) {
+            i -= 1;
+        }
+        match self.call_at(i) {
+            0 => self.call_at(n),
+            call => call,
+        }
+    }
+
+    /// Whether the program may jump to the code at `k` activations where nothing restores the words: what is left behind is on the
+    /// thread's own stack or the alternate one, where it is found by its address.
+    fn unseen_from(&self, k: usize) -> bool {
+        self.code_at(k).0 != Stack::Other
+            && self.code_at(self.truth.len()).0 != Stack::Other
+            && self.truth[k..].iter().all(|a| a.stack != Stack::Other)
     }
 
     fn events(&self) -> Vec<Event> {
@@ -197,11 +245,23 @@ impl World {
                 Event::Wait(WaitKind::Server),
                 Event::Wait(WaitKind::Library),
                 Event::Wait(WaitKind::Masked),
-                Event::Deeper,
             ]);
-            if n > 0 && self.code_at(n).0 == OWN {
-                e.push(Event::Elsewhere);
+            // (after an unseen jump the words are healed only from above the records left, on the same stack: code that first goes
+            // further down, or to another stack, keeps them until it is back)
+            let mut healed = self.clone();
+            healed.heal(Fault::None);
+            if healed.now == self.now {
+                e.push(Event::Deeper);
+                if n > 0 && self.code_at(n).0 == Stack::Own {
+                    e.push(Event::Elsewhere);
+                }
             }
+            e.extend((0..n).filter(|&k| self.is_program(k)).map(Event::Longjmp));
+            e.extend(
+                (0..n)
+                    .filter(|&k| self.is_program(k) && self.unseen_from(k))
+                    .map(Event::AsmJump),
+            );
         }
         match top {
             Some(What::Entry) => e.extend([
@@ -222,19 +282,13 @@ impl World {
         }
         e.push(Event::Signal { alternate: false });
         e.push(Event::Signal { alternate: true });
-        if matches!(top, Some(What::Detoured)) {
-            e.extend((0..n).filter(|&k| self.may_abandon(k)).map(Event::Longjmp));
-        }
-        if n > 0 && self.is_program(n) && matches!(top, Some(What::Handler(_))) {
-            e.push(Event::Returns);
-            e.push(Event::Detour);
-            e.push(Event::Step);
-            for k in 0..n {
-                if self.may_abandon(k) {
-                    e.push(Event::Longjmp(k));
-                    e.push(Event::Gone(k));
-                }
-            }
+        if matches!(top, Some(What::Handler(h)) if h.started) {
+            e.extend([Event::Returns, Event::Detour, Event::Step]);
+            e.extend(
+                (0..n)
+                    .filter(|&k| self.is_program(k) && self.unseen_from(k))
+                    .map(Event::Gone),
+            );
             for (j, a) in self.truth.iter().enumerate().take(n - 1) {
                 if matches!(a.what, What::Handler(h) if h.started) {
                     e.push(Event::Loads(j));
@@ -242,43 +296,6 @@ impl World {
             }
         }
         e
-    }
-
-    /// Whether the program may leave for the code at `k` activations for good: what stays behind on a stack of the program's own
-    /// making may be resumed, so only levels on the destination's stack or the alternate one may be abandoned.
-    fn may_abandon(&self, k: usize) -> bool {
-        if !self.is_program(k) {
-            return false;
-        }
-        let (to, _) = self.code_at(k);
-        self.truth[k..].iter().all(|a| {
-            let at = match a.what {
-                What::Wait(_, w) => w.stack,
-                What::Handler(h) => h.stack,
-                _ => return true,
-            };
-            at == to || at == Stack::ALTERNATE || at == OWN && to == OWN
-        })
-    }
-
-    /// The call whose wait the context of the handler on top was taken in, past handlers that had not started.
-    fn taken_in(&self) -> u64 {
-        let top = self.truth.len() - 1;
-        let call_at = |i: usize| {
-            if i > 0 && matches!(self.truth[i - 1].what, What::Wait(..)) {
-                self.call_of(i - 1)
-            } else {
-                0
-            }
-        };
-        let mut i = top;
-        while i > 0 && matches!(self.truth[i - 1].what, What::Handler(h) if !h.started) {
-            i -= 1;
-        }
-        match call_at(i) {
-            0 => call_at(top),
-            call => call,
-        }
     }
 
     /// The history of the call whose code runs at `n` activations gets `ran`.
@@ -289,20 +306,6 @@ impl World {
         }
     }
 
-    /// The activations from `n` up are gone: the calls with a wait among them must have been told (those of a jump on a stack that
-    /// is not the thread's need not be).
-    fn drop_told(&mut self, n: usize, jumped: bool) -> Result<(), String> {
-        for a in self.truth.iter().skip(n) {
-            if let What::Wait(_, w) = a.what {
-                if !self.left.contains(&w.call) && !(jumped && w.stack == OTHER) {
-                    return Err(format!("the call {} is left and not told", w.call));
-                }
-            }
-        }
-        self.truth.truncate(n);
-        Ok(())
-    }
-
     fn master(&self) -> Option<Wait> {
         self.truth.iter().rev().find_map(|a| match a.what {
             What::Wait(_, w) if w.serial == self.now.place.wait => Some(w),
@@ -310,66 +313,80 @@ impl World {
         })
     }
 
-    /// Do `event`. `Err`: what the rules got wrong. `Ok(false)`: nothing follows (the process ends, as it must).
+    fn heal(&mut self, fault: Fault) {
+        let (stack, sp) = self.code_at(self.truth.len());
+        let mut now = self.now;
+        heal(self, &mut now, stack, sp, fault);
+        self.now = now;
+    }
+
+    /// Do `event`. `Err`: what the rules got wrong. `Ok(false)`: nothing follows.
     fn step(&mut self, event: Event, fault: Fault) -> Result<bool, String> {
         let n = self.truth.len();
         let (stack, sp) = self.code_at(n);
         match event {
             Event::Enter => {
+                // (an outermost entry)
+                self.heal(fault);
+                let below = self.now;
                 self.now.place.depth = 1;
                 self.now.history = History::default();
-                self.truth.push(Act {
-                    what: What::Entry,
-                    history: History::default(),
-                    stack,
-                    sp: sp - 5,
-                });
+                self.overwrite(stack, sp);
+                self.push(What::Entry, stack, sp - 5, below);
             }
             Event::Exit => {
                 self.truth.pop();
-                self.now = Marks::default();
+                self.now.place = Place::default();
+                self.now.history = History::default();
             }
             Event::Wait(kind) => {
-                self.serial += 1;
-                let serial = self.serial;
                 let outer = match self.truth.last().map(|a| a.what) {
                     Some(What::Wait(_, o)) => Some(o),
                     _ => None,
                 };
-                if outer.is_none() && self.is_program(n) {
+                if self.is_program(n) {
+                    self.heal(fault);
                     self.now.history = History::default();
                 }
-                let own = Place {
-                    depth: 1,
-                    point: kind == WaitKind::Server,
-                    wait: serial,
-                };
+                self.serial += 1;
+                let serial = self.serial;
+                let before = self.now;
+                let if_left = outer.map_or(
+                    Words {
+                        place: Place::default(),
+                        history: History::default(),
+                        ..before
+                    },
+                    |o| o.if_left,
+                );
                 let w = Wait {
                     serial,
                     call: outer.map_or(serial, |o| o.call),
-                    holds_frames: kind == WaitKind::Server,
-                    slot: kind == WaitKind::Server,
-                    put_back: outer
-                        .and_then(|o| o.put_back)
-                        .or((kind == WaitKind::Masked).then_some(1 << (serial % 60))),
-                    own,
-                    stack,
-                    at: sp - 2,
+                    if_left,
                 };
-                self.now.place = own;
-                self.truth.push(Act {
-                    what: What::Wait(kind, w),
-                    history: History::default(),
-                    stack,
-                    sp: sp - 5,
-                });
+                self.now.place = Place {
+                    depth: 1,
+                    point: kind == WaitKind::Server,
+                    wait: serial,
+                    put_back: before
+                        .place
+                        .put_back
+                        .or((kind == WaitKind::Masked).then_some(1 << (serial % 60))),
+                };
+                self.now.under.calling |= kind == WaitKind::Server;
+                self.now.under.slots += u32::from(kind == WaitKind::Server);
+                self.now.under.clocks += u32::from(kind == WaitKind::Library);
+                if kind == WaitKind::Masked {
+                    self.now.under.masked |= 1 << (serial % 60);
+                }
+                self.overwrite(stack, sp);
+                self.push(What::Wait(kind, w), stack, sp - 5, before);
             }
             Event::WaitReturns => {
-                self.truth.pop();
-                // (the caller's own code says where it is)
-                self.now.place = self.place();
+                let a = self.truth.pop().unwrap();
+                wait_returns(&mut self.now, a.below, fault);
                 if self.is_program(self.truth.len()) {
-                    self.now = Marks::default();
+                    self.now.history = History::default();
                 }
             }
             Event::Progress => {
@@ -384,13 +401,13 @@ impl World {
                 self.truth[n - 1].sp -= 3;
             }
             Event::Elsewhere => {
-                // (deeper than anything already there)
-                self.truth[n - 1].stack = OTHER;
+                self.truth[n - 1].stack = Stack::Other;
                 self.truth[n - 1].sp = OTHER_TOP - 100 * n as u64;
             }
             Event::Signal { alternate } => {
-                let (to, at) = if alternate && stack != Stack::ALTERNATE {
-                    (Stack::ALTERNATE, ALTERNATE_TOP)
+                self.heal(fault);
+                let (to, at) = if alternate && stack != Stack::Alternate {
+                    (Stack::Alternate, ALTERNATE_TOP)
                 } else {
                     (stack, sp - 10)
                 };
@@ -413,47 +430,47 @@ impl World {
                     ..Handler::default()
                 };
                 let master = self.master();
+                let below = self.now;
                 let mut now = self.now;
-                let h = deliver(self, &mut now, master, stack, sp, OWN, new, fault);
+                let h = deliver(self, &mut now, master, new, fault);
                 self.now = now;
-                self.truth.push(Act {
-                    what: What::Handler(h),
-                    history: History::default(),
-                    stack: to,
-                    sp: at - 5,
-                });
-                if self.table.len() > 2 * self.truth.len() {
-                    return Err(format!(
-                        "{} levels for {} activations",
-                        self.table.len(),
-                        self.truth.len()
-                    ));
+                if to == Stack::Alternate && stack != Stack::Alternate {
+                    self.overwrite(to, u64::MAX);
+                } else {
+                    self.overwrite(to, sp);
                 }
+                self.memory.push(h);
+                self.push(What::Handler(h), to, at - 5, below);
             }
             Event::Starts => {
                 let What::Handler(h) = &mut self.truth[n - 1].what else {
                     unreachable!()
                 };
                 h.started = true;
+                let serial = h.serial;
+                for m in &mut self.memory {
+                    if m.serial == serial {
+                        m.started = true;
+                    }
+                }
             }
             Event::Returns | Event::Detour | Event::Step => {
                 let What::Handler(h) = self.truth[n - 1].what else {
                     unreachable!()
                 };
-                let taken_in = self.taken_in();
+                let taken_in = self.context_in(n - 1);
                 let (to, under) = self.code_at(n - 1);
                 let pc = match event {
                     Event::Returns => h.pc,
                     Event::Step => h.pc + 4,
                     _ => 99,
                 };
-                let at = if matches!(event, Event::Returns) {
-                    h.sp
-                } else {
-                    under
-                };
-                self.now = handler_returns(self, &h, pc, at, to, OWN, fault);
+                let at = if pc == h.pc { h.sp } else { under };
+                let mut now = self.now;
+                handler_returns(self, &mut now, &h, pc, at, fault);
+                self.now = now;
                 self.truth.pop();
+                let below = self.truth.last().map(|a| a.what);
                 if pc != h.pc && taken_in != 0 {
                     if !self.left.contains(&taken_in) {
                         return Err("a call left is not told".into());
@@ -466,27 +483,18 @@ impl World {
                         .unwrap();
                     let k = self.call_start(low);
                     self.truth.truncate(k);
-                    self.truth.push(Act {
-                        what: What::Detoured,
-                        history: History::default(),
-                        stack: to,
-                        sp: under,
-                    });
+                    let now = self.now;
+                    self.push(What::Detoured, to, under, now);
                 } else if pc != h.pc
-                    && (matches!(self.truth.last().map(|a| a.what), Some(What::Handler(u)) if !u.started)
-                        || matches!(event, Event::Detour)
-                            && matches!(self.truth.last().map(|a| a.what), Some(What::Entry)))
+                    && (matches!(below, Some(What::Handler(u)) if !u.started)
+                        || matches!(event, Event::Detour) && matches!(below, Some(What::Entry)))
                 {
                     // (a far changed `pc` out of a library function leaves it)
-                    if matches!(self.truth.last().map(|a| a.what), Some(What::Entry)) {
+                    if matches!(below, Some(What::Entry)) {
                         self.truth.pop();
                     }
-                    self.truth.push(Act {
-                        what: What::Detoured,
-                        history: History::default(),
-                        stack: to,
-                        sp: under,
-                    });
+                    let now = self.now;
+                    self.push(What::Detoured, to, under, now);
                 } else {
                     self.ran(n - 1, h.mark);
                 }
@@ -495,36 +503,27 @@ impl World {
                 let What::Handler(h) = self.truth[n - 1].what else {
                     unreachable!()
                 };
-                let taken_in = self.taken_in();
+                let taken_in = self.context_in(n - 1);
                 // (out of a wait, or out of a library function: past the whole call)
-                let k = match self.truth[..n - 1].iter().rposition(
+                let k = match self.truth[..n - 1].iter().position(
                     |a| matches!(a.what, What::Wait(_, w) if taken_in != 0 && w.call == taken_in),
                 ) {
-                    Some(i) => self.call_start(i),
+                    Some(i) => k.min(self.call_start(i)),
                     None if n >= 2 && matches!(self.truth[n - 2].what, What::Entry) => k.min(n - 2),
                     None => k,
                 };
                 if !self.is_program(k) {
                     return Ok(false);
                 }
-                let (to, dest) = self.code_at(k);
-                if dest == h.sp && to == self.code_at(n - 1).0 {
+                let (_, dest) = self.code_at(k);
+                if dest == h.sp {
                     return Ok(false);
                 }
-                self.now = handler_returns(self, &h, 99, dest, to, OWN, fault);
-                // (a jump from a context not taken in a wait leaves no call: the waits it passes are not told)
-                if taken_in != 0 {
-                    let low = self.truth[..n - 1]
-                        .iter()
-                        .position(|a| matches!(a.what, What::Wait(_, w) if w.call == taken_in))
-                        .unwrap_or(k);
-                    if self.truth[low..n - 1]
-                        .iter()
-                        .any(|a| matches!(a.what, What::Wait(_, w) if w.call == taken_in))
-                        && !self.left.contains(&taken_in)
-                    {
-                        return Err("a call left is not told".into());
-                    }
+                let mut now = self.now;
+                handler_returns(self, &mut now, &h, 99, dest, fault);
+                self.now = now;
+                if taken_in != 0 && !self.left.contains(&taken_in) {
+                    return Err("a call left is not told".into());
                 }
                 self.truth.truncate(k);
             }
@@ -535,17 +534,30 @@ impl World {
                 let What::Handler(h) = self.truth[n - 1].what else {
                     unreachable!()
                 };
-                let (stack, _) = self.code_at(j);
-                self.now = handler_returns(self, &h, to.pc, to.sp, stack, OWN, fault);
-                self.drop_told(j, false)?;
+                let mut now = self.now;
+                handler_returns(self, &mut now, &h, to.pc, to.sp, fault);
+                self.now = now;
+                // (the calls that the context loaded is in go on; the others above it are left)
+                let goes_on = to.in_call.call;
+                if self.truth.iter().skip(j).any(
+                    |a| matches!(a.what, What::Wait(_, w) if w.call != goes_on && !self.left.contains(&w.call)),
+                ) {
+                    return Err("a call is left and not told".into());
+                }
+                self.truth.truncate(j);
                 // (both handlers' runs are part of the interrupted call's history)
                 self.ran(j, h.mark | to.mark);
             }
             Event::Longjmp(k) => {
-                let (to, dest) = self.code_at(k);
-                let now = jump(self, to, dest, OWN, Marks::default(), fault);
-                self.now = now;
-                self.drop_told(k, true)?;
+                let saved = if k < n { self.truth[k].below } else { self.now };
+                jump(&mut self.now, saved, fault);
+                self.truth.truncate(k);
+            }
+            Event::AsmJump(k) => {
+                // (the words stay the handler's, but the code is the program's: at depth 0)
+                self.truth.truncate(k);
+                self.now.place = Place::default();
+                self.now.history = History::default();
             }
         }
         // (the code of a wait that goes on looks whether its call was left)
@@ -560,16 +572,6 @@ impl World {
 
     fn check(&self, fault: Fault) -> Result<(), String> {
         let n = self.truth.len();
-        let (stack, sp) = self.code_at(n);
-        if self.now.place != self.place() {
-            return Err(format!("at {:?}, not {:?}", self.now.place, self.place()));
-        }
-        if !self.is_program(n) && matches!(self.truth[n - 1].what, What::Entry | What::Wait(..)) {
-            let history = self.truth[self.call_start(n - 1)].history;
-            if self.now.history != history {
-                return Err(format!("history {:?}, not {history:?}", self.now.history));
-            }
-        }
         for a in &self.truth {
             if let What::Wait(_, w) = a.what {
                 if self.left.contains(&w.call) {
@@ -577,58 +579,43 @@ impl World {
                 }
             }
         }
-        // (what a stop of the thread would find: the table, and the wait that runs)
+        // (what a stop of the thread finds)
         let mut seen = self.clone();
-        prune(&mut seen, stack, sp, None, Some(OWN), fault);
-        let current = match self.truth.last().map(|a| a.what) {
-            Some(What::Wait(_, w)) => Some(w),
-            _ => None,
-        };
-        let waits = || {
-            self.truth.iter().filter_map(|a| match a.what {
-                What::Wait(_, w) => Some(w),
-                _ => None,
-            })
-        };
-        let holds = holds_frames(&seen) || current.is_some_and(|w| w.holds_frames);
-        if holds != waits().any(|w| w.holds_frames) {
-            return Err(format!("frames held: {holds}"));
+        seen.heal(fault);
+        if seen.now.place != self.place() {
+            return Err(format!("at {:?}, not {:?}", seen.now.place, self.place()));
         }
-        let counted = |w: &Wait| w.slot && counts(w.stack, OWN, Fault::None);
-        let taken = slots(&seen, OWN, fault) + usize::from(current.is_some_and(|w| counted(&w)));
-        if taken != waits().filter(counted).count() {
-            return Err(format!("{taken} slots"));
+        if seen.now.under != self.under() {
+            return Err(format!(
+                "under {:?}, not {:?}",
+                seen.now.under,
+                self.under()
+            ));
         }
-        let mask = masked(&seen) | current.and_then(|w| w.put_back).unwrap_or(0);
-        if mask != waits().filter_map(|w| w.put_back).fold(0, |a, m| a | m) {
-            return Err(format!("masks {mask:#x}"));
+        if !self.is_program(n) && matches!(self.truth[n - 1].what, What::Entry | What::Wait(..)) {
+            let history = self.truth[self.call_start(n - 1)].history;
+            if seen.now.history != history {
+                return Err(format!("history {:?}, not {history:?}", seen.now.history));
+            }
+        }
+        if let Some(h) = seen.handler(seen.now.top) {
+            let live = self
+                .truth
+                .iter()
+                .any(|a| matches!(a.what, What::Handler(l) if l.serial == h.serial));
+            if !live {
+                return Err(format!("the handler {} is gone and on the chain", h.serial));
+            }
         }
         // (and the next signal's context is in the call it is really in)
-        let master = self.master();
+        let master = seen.master();
         let mut now = seen.now;
         let new = Handler {
             serial: u64::MAX,
-            sp,
-            stack,
-            at: sp - 10,
             ..Handler::default()
         };
-        let got = deliver(&mut seen, &mut now, master, stack, sp, OWN, new, fault).in_call;
-        let mut i = n;
-        while i > 0 && matches!(self.truth[i - 1].what, What::Handler(h) if !h.started) {
-            i -= 1;
-        }
-        let call_at = |i: usize| {
-            if i > 0 && matches!(self.truth[i - 1].what, What::Wait(..)) {
-                self.call_of(i - 1)
-            } else {
-                0
-            }
-        };
-        let in_call = match call_at(i) {
-            0 => call_at(n),
-            call => call,
-        };
+        let got = deliver(&seen, &mut now, master, new, fault).in_call.call;
+        let in_call = self.context_in(n);
         if got != in_call {
             return Err(format!("taken in the call {got}, not {in_call}"));
         }
@@ -717,24 +704,29 @@ fn long_random_runs_agree() {
 #[test]
 fn each_planted_fault_is_caught() {
     for fault in [
-        Fault::KeepsTheWait,
+        Fault::KeepsDepth,
+        Fault::KeepsPoint,
+        Fault::KeepsWait,
+        Fault::KeepsPutBack,
+        Fault::KeepsHistory,
+        Fault::KeepsCalling,
+        Fault::KeepsSlots,
+        Fault::KeepsMasked,
+        Fault::KeepsClocks,
+        Fault::KeepsTop,
+        Fault::StaysInTheWait,
         Fault::DoesNotTell,
         Fault::SeesUnstarted,
+        Fault::MissesWaitOverUnstarted,
         Fault::NoSwitch,
         Fault::PcOnly,
-        Fault::NoPrune,
-        Fault::KeepsAlternate,
-        Fault::AlternateOnlyForOwn,
-        Fault::OtherAsOwn,
-        Fault::PrunesLate,
-        Fault::DropsHistory,
-        Fault::KeepsReturnedWait,
-        Fault::MissesWaitOverUnstarted,
         Fault::SwitchForgets,
-        Fault::JumpDoesNotTell,
         Fault::StepLeaves,
         Fault::FarStays,
-        Fault::CountsOtherStacks,
+        Fault::NoHeal,
+        Fault::KeepsAlternate,
+        Fault::NoMark,
+        Fault::WaitForgets,
     ] {
         match random(fault, 100_000) {
             Some(e) => println!("{fault:?}: {e}"),
@@ -743,23 +735,11 @@ fn each_planted_fault_is_caught() {
     }
 }
 
-/// A program that jumps out of handlers for ever does not grow the table.
+/// A program that jumps out of handlers for ever, by each way there is, has its words as it began with every time.
 #[test]
-fn jumps_for_ever_leave_the_table_as_it_was() {
+fn jumps_for_ever_leave_the_words_as_they_were() {
     let mut world = World::new();
-    let mut longest = 0;
-    // (half the runs on a stack of the program's own making)
     for i in 0..100_000 {
-        let elsewhere = i % 4 < 2;
-        if elsewhere {
-            for event in [
-                Event::Signal { alternate: false },
-                Event::Starts,
-                Event::Elsewhere,
-            ] {
-                world.step(event, Fault::None).unwrap();
-            }
-        }
         for event in [
             Event::Wait(WaitKind::Server),
             Event::Signal {
@@ -768,154 +748,37 @@ fn jumps_for_ever_leave_the_table_as_it_was() {
             Event::Starts,
             Event::Signal { alternate: false },
             Event::Starts,
-            // (to the program, past everything)
-            if elsewhere {
-                Event::Longjmp(1)
-            } else if i % 3 == 0 {
-                Event::Longjmp(0)
-            } else {
-                Event::Gone(0)
+            match i % 3 {
+                0 => Event::Longjmp(0),
+                1 => Event::Gone(0),
+                _ => Event::AsmJump(0),
             },
         ] {
             world.step(event, Fault::None).unwrap();
-            longest = longest.max(world.table.len());
         }
-        if !world.truth.is_empty() {
-            world.truth.clear();
-            world.now = Marks::default();
-        }
-    }
-    assert!(longest <= 6, "{longest}");
-}
-
-struct Plain {
-    table: Vec<Level>,
-    left: Vec<u64>,
-}
-
-impl Table for Plain {
-    fn len(&self) -> usize {
-        self.table.len()
-    }
-    fn get(&self, i: usize) -> Level {
-        self.table[i]
-    }
-    fn set(&mut self, i: usize, level: Level) {
-        self.table[i] = level;
-    }
-    fn truncate(&mut self, n: usize) {
-        self.table.truncate(n);
-    }
-    fn push(&mut self, level: Level) {
-        self.table.push(level);
-    }
-    fn leave(&mut self, call: u64) {
-        self.left.push(call);
+        world.heal(Fault::None);
+        world.truth.clear();
+        assert_eq!(world.now, Words::default(), "round {i}");
     }
 }
 
-/// Two of the program's stacks in one mapping: a jump on the upper one tells the lower one's call nothing, and its handler still
-/// returns by its master.
+/// Two of the program's stacks in one mapping: running on the upper one finds nothing of the lower one gone.
 #[test]
-fn a_jump_between_stacks_of_one_mapping_leaves_no_call() {
-    let mut t = Plain {
-        table: Vec::new(),
-        left: Vec::new(),
-    };
-    let own = Place {
-        depth: 1,
-        point: true,
-        wait: 1,
-    };
-    let w = Wait {
+fn nothing_is_found_gone_on_a_stack_of_the_programs_own() {
+    let h = Handler {
         serial: 1,
-        call: 1,
-        slot: true,
-        own,
-        stack: OTHER,
-        at: 900,
-        ..Wait::default()
-    };
-    let mut now = Marks {
-        place: own,
-        history: History::default(),
-    };
-    let new = Handler {
-        serial: 2,
-        pc: 1,
-        sp: 890,
-        stack: OTHER,
+        stack: Stack::Other,
         at: 800,
         ..Handler::default()
     };
-    let h = deliver(&mut t, &mut now, Some(w), OTHER, 890, OWN, new, Fault::None);
-    jump(&mut t, OTHER, 5000, OWN, Marks::default(), Fault::None);
-    assert!(t.left.is_empty());
-    let back = handler_returns(&mut t, &h, 1, 890, OTHER, OWN, Fault::None);
-    assert_eq!(back.place, own);
-}
-
-/// Two of the program's stacks outside the thread's, each switching to the other from a handler over a wait, 10,000 times: the table
-/// stays as long as two stacks need, and no kept call's place is ever counted.
-#[test]
-fn switches_for_ever_stay_bounded() {
-    let mut t = Plain {
-        table: Vec::new(),
-        left: Vec::new(),
+    let mut world = World::new();
+    world.memory.push(h);
+    let mut now = Words {
+        top: 1,
+        ..Words::default()
     };
-    let stacks = [Stack(7), Stack(8)];
-    let mut suspended: [Option<Handler>; 2] = [None, None];
-    let mut serial = 0;
-    let mut longest = 0;
-    for i in 0..10_000 {
-        let k = i % 2;
-        // (stack `k` runs: its handler, if it was suspended in one, returns)
-        if let Some(h) = suspended[k].take() {
-            handler_returns(&mut t, &h, h.pc, h.sp, stacks[k], OWN, Fault::None);
-        }
-        // (one in seven is given up for good and a new user thread begins on the same memory)
-        if i % 7 == 0 {
-            suspended[k] = None;
-        }
-        serial += 2;
-        let own = Place {
-            depth: 1,
-            point: true,
-            wait: serial,
-        };
-        let w = Wait {
-            serial,
-            call: serial,
-            slot: true,
-            own,
-            stack: stacks[k],
-            at: 900,
-            ..Wait::default()
-        };
-        let mut now = Marks {
-            place: own,
-            history: History::default(),
-        };
-        let new = Handler {
-            serial: serial + 1,
-            pc: 1,
-            sp: 890,
-            stack: stacks[k],
-            at: 800,
-            ..Handler::default()
-        };
-        suspended[k] = Some(deliver(
-            &mut t,
-            &mut now,
-            Some(w),
-            stacks[k],
-            890,
-            OWN,
-            new,
-            Fault::None,
-        ));
-        longest = longest.max(t.len());
-        assert_eq!(slots(&t, OWN, Fault::None), 0);
-    }
-    assert!(longest <= 4, "{longest}");
+    heal(&world, &mut now, Stack::Other, 5000, Fault::None);
+    assert_eq!(now.top, 1);
+    heal(&world, &mut now, Stack::Other, 5000, Fault::HealsAnyStack);
+    assert_eq!(now.top, 0);
 }
