@@ -1422,6 +1422,23 @@ fn pause_stat(a: [u64; 6]) -> u64 {
                 _ => 0,
             },
             217 => crate::pause::paused_in(a[2], now),
+            451 => {
+                if a[2] == 0 {
+                    crate::pause::ran_unbroken();
+                } else {
+                    crate::pause::unstamp();
+                }
+                (crate::percpu::this().index.load(Ordering::Relaxed) as u64).wrapping_add(1)
+            }
+            452 => {
+                let h = a[2] as usize;
+                if h >= crate::smp::started() {
+                    return 0;
+                }
+                crate::smp::LATE_PLANT_NS.store(a[3].min(20_000_000), Ordering::SeqCst);
+                crate::smp::send_ipi(h, crate::percpu::IPI_LATE_PLANT);
+                1
+            }
             _ => {
                 crate::pause::watch(a[2].min(60_000).saturating_mul(1_000_000));
                 0
@@ -1458,7 +1475,9 @@ fn debug_stat_value(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> u64 {
     // summed over the harts, counting samples at least 2 ms late (microseconds). 218 (the one selector with an effect, bounded: the
     // debug resource is the trusted suite's, HD4): for the next `a2` milliseconds (at most 60 s, so a test that dies with it on does
     // not leave it on for long; 0 stops it) every hart keeps a timer deadline at most 1 ms ahead.
-    if a[1] == 216 || a[1] == 217 || a[1] == 218 {
+    // 451 and 452 (T284, the same kernels): 451 stamps the calling thread's hart for the witness (OD469), or with `a2` 1 takes the
+    // hart's stamp back (a stamping thread that ends), and answers the hart plus one; 452 holds hart `a2` for `a3` nanoseconds (at most 20 ms) with interrupts off, the planted delay of the check's control.
+    if matches!(a[1], 216 | 217 | 218 | 451 | 452) {
         return pause_stat(a);
     }
     // 219 (T226, OD160; test kernels and the release-suite kernel, like 216 to 218; a release kernel answers 0 and does nothing): the next

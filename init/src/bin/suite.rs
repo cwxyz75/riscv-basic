@@ -66933,6 +66933,60 @@ extern "C" fn rt_hog(_: usize) -> ! {
     sys::thread_exit(0)
 }
 
+/// The latency probe's load (T284, OD469): it spins and stamps its hart (`debug_stat` 451), so that a hart the host did not run is
+/// shown to have been stopped. It makes no other call.
+extern "C" fn rt_hog_stamping(_: usize) -> ! {
+    while RT_STOP.load(Ordering::Relaxed) == 0 {
+        for _ in 0..1000 {
+            core::hint::spin_loop();
+        }
+        stamp_hart(0);
+    }
+    // (it leaves the hart with no interrupt: a stamp left behind would read the idle time up to the next one as a stop)
+    stamp_hart(1);
+    sys::thread_exit(0)
+}
+
+/// `debug_stat` 451: the calling thread is running on its hart now (`end` 1: it takes its stamp back); the hart plus one (0: the
+/// kernel does not answer).
+fn stamp_hart(end: usize) -> u64 {
+    let r = rt::syscall(
+        nr_debug_stat(),
+        [rt::debug::handle() as usize, 451, end, 0, 0, 0],
+    );
+    if r.status == 0 {
+        r.a1 as u64
+    } else {
+        0
+    }
+}
+
+/// The control's planted kernel delay: hart `RT_PROBE_HART - 1` (the probe is pinned there) held for 10 ms with interrupts off,
+/// every 14 ms (`debug_stat` 452). One hart alone, running kernel code: nothing the pause detector may excuse.
+extern "C" fn rt_planter(_: usize) -> ! {
+    let gate = sys::event_create().a1 as u64;
+    while RT_STOP.load(Ordering::Relaxed) == 0 {
+        sys::object_wait(gate, 1 << 24, sys::clock_get() + 14);
+        let h = RT_PROBE_HART.load(Ordering::SeqCst);
+        if h != 0 {
+            rt::syscall(
+                nr_debug_stat(),
+                [
+                    rt::debug::handle() as usize,
+                    452,
+                    h as usize - 1,
+                    10_000_000,
+                    0,
+                    0,
+                ],
+            );
+        }
+    }
+    sys::handle_close(gate);
+    sys::thread_exit(0)
+}
+static RT_PROBE_HART: AtomicU64 = AtomicU64::new(0);
+
 /// T284: windows of the probe taken again because a pause of the host covered them, the worst such pause (as `debug_stat` 216 packs
 /// it), and the pause that covered the third window in a row when the probe gave up (0: it did not).
 static RT_RETAKEN: AtomicU64 = AtomicU64::new(0);
@@ -67029,6 +67083,9 @@ fn pause_line(test: &str, hart: u64, late_us: u64) {
 
 extern "C" fn rt_probe(_: usize) -> ! {
     sys::thread_set_sched(0, RT_PROBE_PRIO.load(Ordering::SeqCst) as u8, 0);
+    // (which hart it is on, and no stamp of its own stays: it blocks)
+    RT_PROBE_HART.store(stamp_hart(0), Ordering::SeqCst);
+    stamp_hart(1);
     let gate = sys::event_create().a1 as u64;
     let (mut worst, mut second) = (0u64, 0u64);
     let (mut kept, mut in_a_row, mut retaken, mut worst_pause) = (0, 0, 0u64, 0u64);
@@ -67068,6 +67125,14 @@ extern "C" fn rt_probe(_: usize) -> ! {
         }
         in_a_row = 0;
         kept += 1;
+        if late > bound && !control {
+            // (what the record of late interrupts does not show: the harts' time without their timers inside this window, stops
+            // shorter than the bound included)
+            println!(
+                "##RTLATE woke {late} us late; {} us of late timer interrupts in the window",
+                host_paused_us_since(start)
+            );
+        }
         if late > worst {
             second = worst;
             worst = late;
@@ -67101,7 +67166,7 @@ fn rt_pauses_said() -> alloc::string::String {
 }
 
 /// The probe's worst and second-worst lateness (microseconds) at `prio` with a hog on every hart.
-fn worst_lateness_us(prio: u32) -> Result<(u64, u64), Detail> {
+fn worst_lateness_us(prio: u32, plant: bool) -> Result<(u64, u64), Detail> {
     let harts = job_use(root_job()?, R::Processors)?.0;
     RT_STOP.store(0, Ordering::SeqCst);
     RT_PROBE_PRIO.store(prio, Ordering::SeqCst);
@@ -67116,14 +67181,23 @@ fn worst_lateness_us(prio: u32) -> Result<(u64, u64), Detail> {
     );
     let mut hogs = Vec::new();
     for _ in 0..harts {
-        hogs.push(new_thread(rt_hog, 0)?);
+        hogs.push(new_thread(rt_hog_stamping, 0)?);
     }
     nap_ticks(5); // the hogs are running, one per hart
+    RT_PROBE_HART.store(0, Ordering::SeqCst);
+    let planter = if plant {
+        let p = new_thread(rt_planter, 0)?;
+        // (the probe stays on the hart it is made on, so the planter knows which to hold)
+        sys::debug_stat(219);
+        Some(p)
+    } else {
+        None
+    };
     let probe = new_thread(rt_probe, 0)?;
     let w = sys::object_wait(probe, sig::TERMINATED, sys::clock_get() + 20_000);
     drop(watch);
     RT_STOP.store(1, Ordering::SeqCst);
-    for h in hogs {
+    for h in hogs.into_iter().chain(planter) {
         sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 20_000);
         sys::handle_close(h);
     }
@@ -67143,7 +67217,7 @@ fn worst_lateness_us(prio: u32) -> Result<(u64, u64), Detail> {
 }
 
 fn a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not() -> Outcome {
-    let (rt, second) = worst_lateness_us(40)?;
+    let (rt, second) = worst_lateness_us(40, false)?;
     println!("##BENCH rt_user_latency_max_us {rt} us");
     // (QEMU on a loaded host delivers a timer interrupt up to a few ms late, and a pause of the host delays one wake: the bound is on the second-worst of
     // the 30 samples, which a scheduler that delays every wake still fails, and the worst only has to stay within a hundredth of a second: T219)
@@ -67153,13 +67227,40 @@ fn a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not(
         rt_pauses_said()
     );
     // the negative control: at the hogs' priority the wake waits for a slice to end
-    let (normal, _) = worst_lateness_us(10)?;
+    let (normal, _) = worst_lateness_us(10, false)?;
     ensure!(
         normal > RT_CONTROL_BOUND_US,
         "an equal-priority probe was only {normal} us late: the hogs are not loading the harts{}",
         rt_pauses_said()
     );
     Ok(())
+}
+
+/// The control of the pause detector's side of the check above: the kernel holding the probe's hart, again and again, fails the bound
+/// with no window excused. A try that a real pause of the host touched is made again, at most five times.
+fn the_real_time_latency_check_fails_when_the_kernel_is_late() -> Outcome {
+    // (with one hart the detector counts that hart alone as a pause, and there is no other to send the hold from; a kernel that
+    // does not answer 451 has no planted delay)
+    if job_use(root_job()?, R::Processors)?.0 < 2 || stamp_hart(1) == 0 {
+        return Ok(());
+    }
+    let mut last = (0, 0, 0);
+    for _ in 0..5 {
+        match worst_lateness_us(40, true) {
+            Ok((_, second)) => {
+                let retaken = RT_RETAKEN.load(Ordering::SeqCst);
+                if second > RT_BOUND_US && retaken == 0 {
+                    return Ok(());
+                }
+                last = (second, retaken, 0);
+            }
+            Err(_) => last.2 += 1,
+        }
+    }
+    let (second, retaken, gave_up) = last;
+    Err(detail(&alloc::format!(
+        "a hart held 10 ms in every 14 by the kernel never failed the latency bound with no window excused (last: second worst {second} us, {retaken} windows taken again; {gave_up} tries ended early)"
+    )))
 }
 
 // --- Timer slack has no maximum, and a thread sets its own (T363, VID6, OD406) ---------------------------------------------------------
@@ -84082,6 +84183,10 @@ pub fn app_main() -> i32 {
             a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not,
         ),
         (
+            "the_real_time_latency_check_fails_when_the_kernel_is_late",
+            the_real_time_latency_check_fails_when_the_kernel_is_late,
+        ),
+        (
             "a_launcher_started_program_may_fork_and_its_children_end_with_it",
             a_launcher_started_program_may_fork_and_its_children_end_with_it,
         ),
@@ -86946,7 +87051,7 @@ pub fn app_main() -> i32 {
     // boot of `a` (58 of its 125 s on a developer's machine). None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts, the I/O faults,
     // the volume manager, the file server, the clock service, the PCI tests), one that makes the IOMMU fault on purpose, one that needs a fresh machine or takes it down, a user of the hello,
     // conformance and fuzzer images, or one about what the whole run left behind. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_J: [&str; 347] = [
+    const SHARD_J: [&str; 348] = [
         // (from shard m: smoke m took 512 s without its Open POSIX cases, run 52770927033; this test 69 s of it)
         "fsd_out_of_memory_refuses_and_lives",
         // (SGN's signal and exec tests, moved from shard a on 2026-12-30: run 52770927033)
@@ -87099,6 +87204,7 @@ pub fn app_main() -> i32 {
         "job_syscalls_check_handles_rights_and_arguments",
         "object_get_info_topics",
         "a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not",
+        "the_real_time_latency_check_fails_when_the_kernel_is_late",
         "a_program_lowered_to_one_process_gets_eagain_from_fork",
         "a_c_programs_mmap_is_enomem_at_its_jobs_limit",
         "job_limits_stop_a_process_bomb_and_usage_comes_back",

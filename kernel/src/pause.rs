@@ -183,7 +183,7 @@ fn stamp() -> Option<(u64, u64)> {
 /// what fell due meanwhile, so by the next interrupt the thread has stamped again and `interrupted` sees no stop. **No** interrupt
 /// between two stamps means no kernel code ran on the hart between them (it enters only by one), so a gap of `PAUSED_MIN_US` or more
 /// between them is time the hart executed nothing (or firmware in machine mode, which no count sees). Kept like `interrupted`'s stops.
-#[cfg(not(feature = "release"))]
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
 pub fn ran_unbroken() {
     let was = crate::irq::save_and_disable();
     if let (Some((before, now)), Some(stopped)) = (stamp(), STOPPED.try_get(hart())) {
@@ -393,6 +393,12 @@ fn verdict_said(s: &mut String, l: &Late) {
             s.push_str("KERNEL suspected: already due when the last trap (");
             trap_said(s, l);
             s.push_str(") began and taken where it returned to, so that handler, or an earlier trap or section, held it off (or the host stopped the hart there)");
+        }
+        // (T284: the switch path was 69 us of instructions at most on one hart; on more harts the count was not clean. So this names
+        // the shape and what is likely, and no window is excused by it)
+        LateKind::Rearmed if l.from != 0 => {
+            s.push_str("SWITCH PATH: never taken, re-armed over across a thread switch: likely the host stopped the hart there (on one hart the path was measured at 69 us of instructions at most), not proven by this record; the last return from a trap was from ");
+            trap_said(s, l);
         }
         LateKind::Rearmed => {
             s.push_str("KERNEL suspected: never taken, re-armed over with interrupts off (or the host stopped the hart there); the last return from a trap was from ");
