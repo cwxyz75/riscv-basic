@@ -26,7 +26,7 @@
 
 use core::ffi::{c_int, c_void};
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use rt::abi::arch::fault;
 use rt::abi::signals as sg;
@@ -143,35 +143,67 @@ pub(crate) fn running() -> bool {
 
 /// The handle of the timers' notifier (0: none).
 static NOTE_THREAD: AtomicU64 = AtomicU64::new(0);
-/// The highest real-time base priority any thread of the program has been given (0: none). The library's own threads (the signal thread, the
-/// watchdog, the timers' notifier) are kept above it: at the priority they were started with, a FIFO thread that computes would hold off every
-/// signal and timer of the process for as long as the kernel's throttle let it.
+/// The highest real-time base priority a thread of the program has been given, with the library's threads already moved for it (0: none).
 static PROGRAM_PRIO: AtomicU8 = AtomicU8::new(0);
+/// A program thread has been at the job's highest priority: the library's threads stay first in the normal band from then on.
+static CAPPED: AtomicBool = AtomicBool::new(false);
+/// The highest level of the normal band.
+const NORMAL_TOP: u8 = 31;
 
-/// A thread of the program has been given the real-time base priority `base` (`sched.rs`).
-pub(crate) fn raise_services(base: u8) {
-    if PROGRAM_PRIO.fetch_max(base, Ordering::SeqCst) >= base {
-        return;
-    }
-    for h in [&THREAD, &WATCH, &NOTE_THREAD] {
-        keep_above(h.load(Ordering::SeqCst));
+// The library's own threads (the signal thread, the watchdog, the timers' notifier) are kept one level above the program's highest real-time
+// thread: at the priority they were started with, a FIFO thread that computes would hold off every signal and timer of the process. Where there is
+// no level above (the program is at the job's highest), they cannot be level with it, for a FIFO thread is not preempted by its equal: they go to
+// the top of the normal band, which the kernel's throttle gives its share however busy the real-time band is.
+
+/// A thread of the program is about to be given the real-time base priority `base` (`sched.rs`): the library's threads move first, for that
+/// thread may preempt this one the moment it is raised. A `base` the job does not allow moves nothing.
+pub(crate) fn before_raise(base: u8) {
+    if PROGRAM_PRIO.load(Ordering::SeqCst) < base {
+        for h in [&THREAD, &WATCH, &NOTE_THREAD] {
+            cover(h.load(Ordering::SeqCst), base);
+        }
     }
 }
 
-/// Put the service thread `h` (0: none) one above the program's highest, so that it preempts a FIFO thread there; at it where that is as high as
-/// the job allows.
+/// It was given it.
+pub(crate) fn raised(base: u8) {
+    if PROGRAM_PRIO.fetch_max(base, Ordering::SeqCst) < base {
+        // (one started since `before_raise`)
+        for h in [&THREAD, &WATCH, &NOTE_THREAD] {
+            cover(h.load(Ordering::SeqCst), base);
+        }
+    }
+}
+
+/// Move the service thread `h` (0: none) to where a program thread at `base` does not starve it; never down but to the normal band. False: the job
+/// does not allow `base`.
+fn cover(h: u64, base: u8) -> bool {
+    if h == 0 {
+        return true;
+    }
+    if !CAPPED.load(Ordering::SeqCst) {
+        if (sys::thread_sched(h).a1 & 0xff) as u8 > base {
+            return true;
+        }
+        if base < 63 && sys::thread_set_sched(h, base + 1, 0).status == 0 {
+            return true;
+        }
+        // (`base` is the job's highest, or above it)
+        if sys::thread_set_sched(h, base, 0).status != 0 {
+            return false;
+        }
+        CAPPED.store(true, Ordering::SeqCst);
+    }
+    sys::thread_set_sched(h, NORMAL_TOP, 0);
+    true
+}
+
+/// A service thread just made, its handle stored: put it where the program's threads say.
 fn keep_above(h: u64) {
-    let mut p = PROGRAM_PRIO.load(Ordering::SeqCst);
-    while h != 0 && p != 0 {
-        if sys::thread_set_sched(h, (p + 1).min(63), 0).status != 0 {
-            sys::thread_set_sched(h, p, 0);
-        }
-        // (raised meanwhile: a priority only goes up, so this ends)
-        let now = PROGRAM_PRIO.load(Ordering::SeqCst);
-        if now == p {
-            break;
-        }
-        p = now;
+    let p = PROGRAM_PRIO.load(Ordering::SeqCst);
+    // (the job's highest may have been lowered since)
+    if p != 0 && !cover(h, p) {
+        sys::thread_set_sched(h, NORMAL_TOP, 0);
     }
 }
 
@@ -1605,6 +1637,7 @@ pub(crate) fn fork_child_close() {
     }
     // (the child's own threads say what its services are to be above)
     PROGRAM_PRIO.store(0, Ordering::SeqCst);
+    CAPPED.store(false, Ordering::SeqCst);
     let mut at = AREAS.load(Ordering::Acquire) as *mut Area;
     while !at.is_null() {
         // SAFETY: the areas are copies of the parent's, mapped here.

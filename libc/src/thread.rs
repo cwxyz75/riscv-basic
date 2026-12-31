@@ -422,7 +422,11 @@ unsafe fn end_refused(t: *mut Tcb, handle: u64) {
                 break;
             }
             if w.status() != Some(Status::Interrupted) {
-                // (the wait is refused: the thread may still be using its record, which is left to the process)
+                // (the wait is refused: the thread may still be using its record, which it frees itself as a detached one, unless it is past that)
+                if (*t).posix.state.fetch_or(DETACHED, Ordering::SeqCst) & EXITED != 0 {
+                    break;
+                }
+                rt::sys::handle_close(handle);
                 return;
             }
         }

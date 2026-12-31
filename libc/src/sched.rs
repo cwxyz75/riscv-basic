@@ -96,10 +96,13 @@ fn write(h: u64, base: u8, rr: bool) -> Result<(), c_int> {
     } else {
         0
     };
+    if base > NORMAL_MAX {
+        crate::sigthread::before_raise(base);
+    }
     match rt::sys::thread_set_sched(h, base, flags).status {
         0 => {
             if base > NORMAL_MAX {
-                crate::sigthread::raise_services(base);
+                crate::sigthread::raised(base);
             }
             Ok(())
         }

@@ -201,12 +201,46 @@ static int not_the_lent_priority(int policy, int priority) {
     sem_wait(&back);
     /* (the waiter is above this thread, so it has reached the lock and lent its priority before this thread goes on; the sleep is for the other harts) */
     struct timespec nap = {0, 20000000};
-    nanosleep(&nap, NULL);
+    for (int i = 0; i < 250 && __os_test_sched_effective() != 31 + 20; i++) nanosleep(&nap, NULL);
     /* (the waiter's FIFO 20 is lent, and is not what is reported) */
     int ok = __os_test_sched_effective() == 31 + 20 && runs_as(pthread_self(), policy, priority);
     pthread_mutex_unlock(&lent);
     pthread_join(t, NULL);
     return ok;
+}
+
+static volatile sig_atomic_t rang;
+static void on_alarm(int s) { (void)s; rang = 1; }
+static time_t spin_until;
+static void *spins(void *arg) {
+    (void)arg;
+    struct timespec now;
+    do clock_gettime(CLOCK_MONOTONIC, &now);
+    while (!rang && now.tv_sec < spin_until);
+    return NULL;
+}
+
+/* A FIFO thread on every hart at the job's highest priority does not hold off the process's signals. */
+static void signalled_at_the_top(int top) {
+    long harts = sysconf(_SC_NPROCESSORS_ONLN);
+    pthread_t t[8];
+    pthread_attr_t a;
+    struct timespec now;
+    signal(SIGALRM, on_alarm);
+    set(pthread_self(), SCHED_FIFO, top);
+    check("at the job's highest priority the signal threads are in the normal band", __os_test_service_prio() == 31);
+    pthread_attr_init(&a);
+    pthread_attr_setinheritsched(&a, PTHREAD_INHERIT_SCHED);
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    spin_until = now.tv_sec + 6;
+    alarm(1);
+    int n = harts > 8 ? 8 : (int)harts - 1;
+    for (int i = 0; i < n; i++)
+        if (pthread_create(&t[i], &a, spins, NULL) != 0) n = i;
+    spins(NULL);
+    check("a signal comes while every hart computes at that priority", rang == 1);
+    for (int i = 0; i < n; i++) pthread_join(t[i], NULL);
+    set(pthread_self(), SCHED_OTHER, 0);
 }
 
 /* In a job whose highest priority is `max`: FIFO up to `max - 31` and no higher, which holds the policy's priorities to the kernel's levels. */
@@ -215,6 +249,7 @@ static void edge(int max) {
     if (top >= 1)
         check("the highest real-time priority of the job is had", set(pthread_self(), SCHED_FIFO, top) == 0 && runs_as(pthread_self(), SCHED_FIFO, top));
     check("and the next is EPERM", set(pthread_self(), SCHED_FIFO, top < 0 ? 1 : top + 1) == EPERM);
+    if (top >= 1) signalled_at_the_top(top);
 }
 
 static void on_usr1(int s) { (void)s; }
