@@ -72392,7 +72392,9 @@ fn a_sleeping_read_and_a_contended_mutex_take_no_sleep_list() -> Outcome {
          a sigwait with no signal thread heard a kill of its own process, before it slept: 1\n\
          a second sigwait with no signal thread stays asleep: 1\n\
          a sigwait with no signal thread heard a kill of its own process, asleep: 1\n\
-         a sigwait heard the last thread's kill as it ended: 1\n",
+         a sigwait heard the last thread's kill as it ended: 1\n\
+         a poll of a signalfd with no signal thread heard a kill of its own process: 1\n\
+         no handler is caught with the signal thread refused: 1\n",
     )
 }
 

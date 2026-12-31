@@ -389,6 +389,17 @@ static void *deaf_leaver(void *arg) {
     return 0;
 }
 
+// A `poll` of a signalfd with no signal thread hears the same `kill`: its set holds the signalfd's event, which the library raises itself.
+static void *deaf_poller(void *arg) {
+    struct pollfd p = {(int)(long)arg, POLLIN, 0};
+    struct timespec t0, t1;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
+    atomic_store(&ready, 1);
+    int n = poll(&p, 1, 10000);
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &t1) == 0);
+    return (void *)(long)(n == 1 && t1.tv_sec - t0.tv_sec < 5);
+}
+
 static void deaf(void) {
     sigset_t set;
     sigemptyset(&set);
@@ -427,6 +438,22 @@ static void deaf(void) {
     int got = sigtimedwait(&set, 0, &limit);
     CHECK(clock_gettime(CLOCK_MONOTONIC, &t1) == 0);
     printf("a sigwait heard the last thread's kill as it ended: %d\n", got == SIGUSR1 && t1.tv_sec - t0.tv_sec < 5);
+    int sfd = signalfd(-1, &set, 0);
+    CHECK(sfd >= 0);
+    pthread_t poller = start(deaf_poller, (void *)(long)sfd);
+    nap(100);
+    CHECK(!__os_sig_thread_running());
+    CHECK(kill(getpid(), SIGUSR1) == 0);
+    void *polled = 0;
+    CHECK(pthread_join(poller, &polled) == 0);
+    printf("a poll of a signalfd with no signal thread heard a kill of its own process: %d\n", polled != 0);
+    // (what else ends `poll`, `ppoll`, `pselect`, `epoll_pwait`, `pause` and `sigsuspend` is a handler, which pokes its own thread; and none is
+    // caught with no signal thread)
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = SIG_DFL + 2;
+    int r = sigaction(SIGUSR2, &sa, 0);
+    printf("no handler is caught with the signal thread refused: %d\n", r == -1 && errno == EAGAIN);
     __os_test_refuse_signal_thread(0);
 }
 #endif
