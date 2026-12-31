@@ -986,6 +986,22 @@ pub fn app_main() -> i32 {
             }
             return code;
         }
+        178 => {
+            // HR2: this thread's handle goes to the parent, with 2,000 events left in the table: the process's teardown closes its channel to the parent
+            // in its first slice and has many to go before this thread is TERMINATED.
+            for _ in 0..2_000 {
+                if rt::sys::event_create().status != 0 {
+                    return 1;
+                }
+            }
+            let me = rt::sys::thread_self();
+            if me.status != 0 {
+                return 2;
+            }
+            let h = [me.a1 as u64];
+            let w = rt::sys::channel_write(rt::BOOTSTRAP, b"r".as_ptr(), 1, h.as_ptr(), 1);
+            return i32::from(w.status != 0) * 3;
+        }
         177 => {
             // HR2: at a job that allows one thread beside this one, a thread is made, waited for and made again. The wait ends only when the thread's
             // charge is back, so none is refused. 0, or the round that was (plus 1).

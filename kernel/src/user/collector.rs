@@ -552,7 +552,12 @@ fn sync_pressure() -> bool {
 /// Does the collector thread have work: a pass or a sweep runs or is asked for, the pressure level moved, or dead jobs wait for the unlink (atomics: the look of
 /// the prepare-first sleep).
 fn ready() -> bool {
-    obj_shared().is_some_and(|sh| sh.sweep_active() || sh.pass_wanted() || sh.orphans_pending())
+    work() || obj_shared().is_some_and(|sh| sh.orphans_pending())
+}
+
+/// [`ready`] but for the lists handed over (HR2), which a unit does not serve: what says that an idle unit had something it could not do.
+fn work() -> bool {
+    obj_shared().is_some_and(|sh| sh.sweep_active() || sh.pass_wanted())
         || crate::ledger::PRESSURE.moved()
         || unlinks_pending()
 }
@@ -623,23 +628,23 @@ fn main(_: usize) {
             Ordering::Relaxed,
         );
         count(u, false);
-        // (HR2: what ending threads had left to pay once their charge was given back is paid here, with the unit's own list)
-        if let Some(sh) = obj_shared() {
-            let mut list = thread::dying_get();
-            list.adopt(sh);
-            thread::dying_put(list);
-        }
         UNITS_UNCOUNTED.fetch_sub(1, Ordering::SeqCst);
         // (KLIM1: the jobs that died since the last round leave their parents' lists, a slice of them, before the unit's own preemption point)
         unlink_jobs();
         reap_swap();
-        if !synced || u == ksys::Unit::Idle && ready() && !unlinks_pending() {
+        if !synced || u == ksys::Unit::Idle && work() && !unlinks_pending() {
             // (no memory for an answer: sleep a while, not a busy loop, and try again; the wait ends early at once for nothing: `ready` is not asked)
             let _ = thread::wait_prepared(
                 || false,
                 || thread::Registered::Yes,
                 thread::now_ns().saturating_add(10_000_000),
             );
+        }
+        // (HR2: what ending threads had left to pay once their charge was given back is paid here, with the unit's own list)
+        if let Some(sh) = obj_shared() {
+            let mut list = thread::dying_get();
+            list.adopt(sh);
+            thread::dying_put(list);
         }
         // (ORG1: what the unit destroyed is on the collector's own dying list: its references paid in slices, the cleanups (the pages of a VMO, a process whose
         // last handle was in a cycle) done with no lock held, the reaps of the peers it closed; the answer the observers gave is taken at the end of the call)

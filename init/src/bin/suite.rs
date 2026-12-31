@@ -70517,6 +70517,33 @@ fn threads_that_end_together_are_uncharged_one_a_hart_at_most() -> Outcome {
     Ok(())
 }
 
+/// HR2 (OF2, the subject-gone rule): a thread is gone for its CPU clock from before its end pays and tears down, though it is TERMINATED only after: a
+/// timer set on it meanwhile fires in the call, not never.
+fn a_cpu_timer_set_on_an_ending_thread_fires() -> Outcome {
+    use rt::abi::timer::CLOCK_THREAD_CPU;
+    let (p, mine) = launch(178)?;
+    wait_signal(mine, sig::READABLE, SLOW_MS, "the child's thread handle")?;
+    let mut word = [0u8; 1];
+    let mut th = [0u64; 1];
+    let read = sys::channel_read(mine, word.as_mut_ptr(), 1, th.as_mut_ptr(), 1);
+    ensure_eq!(read.status, 0, "read the child's handle");
+    // (the child's end of this channel closes in the teardown's first slice)
+    wait_signal(mine, sig::PEER_CLOSED, SLOW_MS, "the teardown has begun")?;
+    let far = thread_cpu(th[0])? + 3_600_000_000_000;
+    let t = cpu_timer(CLOCK_THREAD_CPU, th[0], far)?;
+    wait_signal(
+        t,
+        sig::SIGNALED,
+        20_000,
+        "a timer on an ending thread's CPU clock fired",
+    )?;
+    wait_ended(p, SLOW_MS)?;
+    for h in [t, th[0], p, mine] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 fn job_limits_stop_a_thread_bomb() -> Outcome {
     let root = root_job()?;
     let j = job(root, u64::MAX, 2, u64::MAX)?;
@@ -85028,6 +85055,10 @@ pub fn app_main() -> i32 {
             threads_that_end_together_are_uncharged_one_a_hart_at_most,
         ),
         (
+            "a_cpu_timer_set_on_an_ending_thread_fires",
+            a_cpu_timer_set_on_an_ending_thread_fires,
+        ),
+        (
             "a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass",
             a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass,
         ),
@@ -87936,7 +87967,7 @@ pub fn app_main() -> i32 {
     // boot of `a` (58 of its 125 s on a developer's machine). None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts, the I/O faults,
     // the volume manager, the file server, the clock service, the PCI tests), one that makes the IOMMU fault on purpose, one that needs a fresh machine or takes it down, a user of the hello,
     // conformance and fuzzer images, or one about what the whole run left behind. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_J: [&str; 353] = [
+    const SHARD_J: [&str; 354] = [
         // (from shard m: smoke m took 512 s without its Open POSIX cases, run 52770927033; this test 69 s of it)
         "fsd_out_of_memory_refuses_and_lives",
         // (SGN's signal and exec tests, moved from shard a on 2026-12-30: run 52770927033)
@@ -88091,6 +88122,7 @@ pub fn app_main() -> i32 {
         "a_call_that_reaps_as_it_takes_its_reply_takes_no_second_section",
         "a_thread_joined_at_its_jobs_limit_can_be_made_again",
         "threads_that_end_together_are_uncharged_one_a_hart_at_most",
+        "a_cpu_timer_set_on_an_ending_thread_fires",
         "job_syscalls_check_handles_rights_and_arguments",
         "object_get_info_topics",
         "a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not",
