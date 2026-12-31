@@ -666,7 +666,7 @@ interrupt it arms a sentinel 1 ms ahead until the handler arms its next event.
 - 452 (T284, OD501): holds hart `a2` in its interrupt handler, interrupts off, for `a3` nanoseconds (at most 20 ms): the planted
   kernel delay of the latency check's negative control. `a3` 0 puts the delay's length back. Returns 1, or 0 for a hart that has
   not started and in a kernel built without `test-knobs`.
-- 454 (T284, OD508): when (nanoseconds on the `clock_ns` clock) the last hold that ran was due to end (its start plus its length,
+- 454 (T284, OD509): when (nanoseconds on the `clock_ns` clock) the last hold that ran was due to end (its start plus its length,
   however much later the handler left), or 0 if none has run. The control counts a late wake only when this says the hold kept it.
 
 - 219 is not part of the detector but sits beside it (T226, OD160; the same kernels as 216 to 218, a release kernel answers 0 and does nothing): a **test-only pin**. The next user

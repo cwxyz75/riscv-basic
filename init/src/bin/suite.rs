@@ -67703,7 +67703,7 @@ fn a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not(
 
 /// The control of the pause detector's side of the check above: the kernel holding the probe's hart, again and again, fails the bound
 /// in windows that the detector keeps. It judges windows one by one (a covered one is no evidence either way) until two kept windows,
-/// no more than 30 kept ones apart, were made late by the hold itself (OD508).
+/// no more than 30 kept ones apart, were made late by the hold itself (OD509).
 fn the_real_time_latency_check_fails_when_the_kernel_is_late() -> Outcome {
     // (with one hart the detector counts that hart alone as a pause, and there is no other to send the hold from; a kernel that
     // plants nothing has no control)

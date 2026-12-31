@@ -35,12 +35,14 @@ smp1	count_page_fault_fresh_page	20049	instr
 smp1	count_thread_create_join	207199	instr
 smp1	count_futex_wake_no_waiter	1116	instr
 smp1	count_channel_call_round_trip	142911	instr
+# 2026-12-31 (OD508): `fputs` 751 -> 306 with one thread (a write that only fills the buffer records nothing) and 751 -> 815 threaded (the hold record also
+# lifts and restores the mark of a holder that waits for input).
 smp1	count_c_stdio_getc	80	instr
 smp1	count_c_stdio_putc	108	instr
 smp1	count_c_stdio_getc_locking	85	instr
 smp1	count_c_stdio_putc_locking	116	instr
-smp1	count_c_stdio_fputs	751	instr
+smp1	count_c_stdio_fputs	306	instr
 smp1	count_c_stdio_getc_threaded	231	instr
 smp1	count_c_stdio_putc_threaded	258	instr
-smp1	count_c_stdio_fputs_threaded	751	instr
+smp1	count_c_stdio_fputs_threaded	815	instr
 smp1	count_vmo_write_read_64k	506853	instr
