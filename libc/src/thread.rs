@@ -1270,6 +1270,11 @@ impl StreamLock {
                     Ok(())
                 }
                 EBUSY => Err(EBUSY),
+                // (a handler run in the wait took it and returned holding it: one take more)
+                EDEADLK if self.mine(my_tid()) => {
+                    (*m).count = (*m).count.saturating_add(1);
+                    Ok(())
+                }
                 EDEADLK | EINVAL => Err(EDEADLK),
                 e => Err(e),
             }
@@ -1292,6 +1297,10 @@ impl StreamLock {
                     Ok(true)
                 }
                 GAVE_UP => Ok(false),
+                EDEADLK if self.mine(my_tid()) => {
+                    (*m).count = (*m).count.saturating_add(1);
+                    Ok(true)
+                }
                 EDEADLK | EINVAL => Err(EDEADLK),
                 e => Err(e),
             }

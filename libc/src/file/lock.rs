@@ -76,7 +76,8 @@ impl Drop for Taken<'_> {
             // SAFETY: this call's record, the newest; inside the call's entry, which was made before the record and ends after this.
             unsafe {
                 // (what a handler's call wrote to a stream its thread was reading is written before the wait goes on)
-                let tried = (*rec).was && matches!((*rec).kind, LOCKED | UNLOCKED);
+                // (as is what a handler left buffered when a read inside the wait ends and the wait around it goes on)
+                let tried = (*rec).was && matches!((*rec).kind, LOCKED | UNLOCKED | INPUT);
                 if tried {
                     write_out((*rec).file);
                 }
@@ -93,7 +94,7 @@ unsafe fn write_out(f: *mut File) {
     // SAFETY: the caller's.
     unsafe {
         if (*f).wlen != 0 {
-            super::flush(f);
+            super::drain(f);
         }
     }
 }
@@ -210,6 +211,23 @@ impl Hold {
                 Err(e) => return Err(e),
             }
             Ok(Some(self.push(f, LOCKED)))
+        }
+    }
+
+    /// An `*_unlocked` write by the thread over its own input wait on `f` (a handler's) lifts the mark as a take does, and what it wrote
+    /// is written out before the mark is set again. `None`: there is no such wait.
+    ///
+    /// # Safety
+    /// As [`take`](Self::take).
+    pub(super) unsafe fn over_wait(&mut self, f: *mut File) -> Option<Taken<'_>> {
+        // SAFETY: the caller's.
+        unsafe {
+            if !reading_of(f).load(Ordering::Relaxed)
+                || (crate::thread::threaded() && !lock_of(f).mine(crate::thread::my_tid()))
+            {
+                return None;
+            }
+            Some(self.push(f, UNLOCKED))
         }
     }
 
@@ -346,8 +364,8 @@ pub(crate) fn materialize() {
         // SAFETY: the records of this thread's calls under way.
         unsafe {
             if (*rec).kind == UNLOCKED {
-                // (free, or `flockfile`'s already: no other thread to have it)
-                if lock_of((*rec).file).lock(false).is_ok() {
+                // (free, `flockfile`'s already, or left by a thread that ended holding it: nobody to wait for)
+                if lock_of((*rec).file).lock(true).is_ok() {
                     (*rec).kind = LOCKED;
                 }
             }
@@ -400,13 +418,38 @@ fn recorded(f: *mut File) -> bool {
     false
 }
 
-/// An input wait is over: the stream is marked as it was before.
+/// An input wait is over: the stream is marked as it was before (a walk queued meanwhile is told), by `pop`'s rule for `written`.
 #[inline(never)]
-unsafe fn end_input(was: bool, lifted: u32, f: *mut File) {
+unsafe fn end_input(was: bool, lifted: u32, written: bool, f: *mut File) {
     // SAFETY: the caller holds the stream.
     unsafe {
         (*f).lifted = lifted;
-        reading_of(f).store(was, Ordering::Release);
+        if was && (written || (*f).wlen == 0) {
+            mark(f);
+        } else {
+            reading_of(f).store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// A `funlockfile` over an input wait whose mark it did not lift: the take it gives back is one a handler made over the wait around this
+/// one, which is then owed its mark as this one ends. (A balanced `flockfile` pair made under a call that lifted the mark comes here
+/// too and may give the count back early: the stream is then marked while `flockfile` holds it, its holder only waiting, and every
+/// write to a marked stream is written out, so nothing is lost.)
+unsafe fn give_back_around(f: *mut File) {
+    let mut rec = crate::sig::me().holds.load(Ordering::Relaxed) as *mut Hold;
+    while !rec.is_null() {
+        // SAFETY: the records of this thread's calls under way.
+        unsafe {
+            if (*rec).file == f && (*rec).kind == INPUT && (*rec).lifted != 0 {
+                (*rec).lifted -= 1;
+                if (*rec).lifted == 0 {
+                    (*rec).was = true;
+                }
+                return;
+            }
+            rec = (*rec).prev as *mut Hold;
+        }
     }
 }
 
@@ -427,7 +470,7 @@ unsafe fn pop(written: bool) {
         let f = (*rec).file;
         match (*rec).kind {
             QUEUED => unqueue(rec.cast()),
-            INPUT => end_input((*rec).was, (*rec).lifted, f),
+            INPUT => end_input((*rec).was, (*rec).lifted, written, f),
             kind => {
                 if (*rec).was && (written || (*f).wlen == 0) {
                     mark(f);
@@ -509,11 +552,19 @@ pub unsafe extern "C" fn funlockfile(f: *mut File) {
     let _entry = crate::sig::enter();
     // SAFETY: the program's stream; `lifted` is the holder's.
     unsafe {
-        if (*f).lifted != 0 && lock_of(f).mine(crate::thread::my_tid()) {
-            (*f).lifted -= 1;
-            if (*f).lifted == 0 {
-                write_out(f);
-                mark(f);
+        if lock_of(f).mine(crate::thread::my_tid()) {
+            match (*f).lifted {
+                0 => give_back_around(f),
+                // (written out while the mark is still lifted: a handler may jump out of the write, and the stream is still held)
+                1 => {
+                    write_out(f);
+                    // (a handler in the write may have taken the stream and kept it)
+                    (*f).lifted -= 1;
+                    if (*f).lifted == 0 {
+                        mark(f);
+                    }
+                }
+                _ => (*f).lifted -= 1,
             }
         }
         release(f);

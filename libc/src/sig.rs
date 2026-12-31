@@ -545,7 +545,7 @@ pub(crate) fn in_library_wait<R>(wait: impl FnOnce() -> R) -> R {
 }
 
 /// A handler's frame taken in the server call recorded at `call` goes back with another `pc`: the call is left for good, and its marks with
-/// it. No heap, no lock. No such call is made under a wait's own mask (`under_at`, `masked_was`) or in a wait for a child: one that was
+/// it. No heap. No such call is made under a wait's own mask (`under_at`, `masked_was`) or in a wait for a child: one that was
 /// would have to let those go here too, as [`__os_longjmp_mark`] does.
 pub(crate) fn leave_server_call(call: usize, base: u32) {
     let me = me();

@@ -5,3 +5,10 @@ edition = "2021"
 description = "OS track: the loops of the C library's stream buffers (T52), over a descriptor that moves bytes in single transfers and waits apart, so that the stream's record is exact wherever a signal's handler can run. Pure, no_std, host-tested."
 
 [dependencies]
+
+[target.'cfg(shuttle)'.dependencies]
+# (the model of the stream lock with `exit`'s walk, `tests/walk_shuttle.rs`)
+shuttle = "0.8"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(shuttle)'] }

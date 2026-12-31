@@ -695,9 +695,11 @@ static FILE *talk(void) {
 // A walk passes a stream that has output (a handler's) while its owner waits for input, which may never come.
 static atomic_int reader_in, handler_wrote;
 
+static int handler_unlocked;
+
 static void write_from_a_handler(int sig) {
     (void)sig;
-    CHECK(fputs("x", shared) >= 0);
+    CHECK((handler_unlocked ? fputs_unlocked("x", shared) : fputs("x", shared)) >= 0);
     atomic_store(&handler_wrote, 1);
 }
 
@@ -709,7 +711,9 @@ static void *wait_for_a_line(void *arg) {
     return 0;
 }
 
-static void a_walk_passes_a_waiting_reader(void) {
+static void a_walk_passes_a_waiting_reader(int unlocked) {
+    handler_unlocked = unlocked;
+    atomic_store(&handler_wrote, 0);
     shared = talk();
     struct sigaction a;
     memset(&a, 0, sizeof a);
@@ -1177,6 +1181,34 @@ static void a_fork_under_a_wait_for_a_stream(void) {
     CHECK(free_now && fclose(shared) == 0);
 }
 
+// A handler run in a wait for a stream takes it, waiting itself, and returns holding it: the wait ends with one take more.
+static void take_it_in_a_handler(int sig) {
+    (void)sig;
+    atomic_store(&let_go, 1);
+    flockfile(shared);
+}
+
+static void a_handler_returns_holding_the_stream_waited_for(void) {
+    shared = scratch();
+    atomic_store(&holding, 0);
+    atomic_store(&let_go, 0);
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_handler = take_it_in_a_handler;
+    a.sa_flags = SA_RESTART;
+    CHECK(sigaction(SIGALRM, &a, 0) == 0);
+    pthread_t t = start(hold_until_told, 0);
+    while (!atomic_load(&holding))
+        nap(1);
+    alarm(1);
+    CHECK(fputs("after", shared) >= 0);
+    join(t);
+    CHECK(atomic_load(&let_go) && other_gets() == 0);
+    funlockfile(shared);
+    CHECK(other_gets() == 1);
+    CHECK(fclose(shared) == 0);
+}
+
 static void *take_and_end(void *arg) {
     (void)arg;
     flockfile(shared);
@@ -1402,9 +1434,11 @@ static int stdiolock_test(void) {
     changed_pc_out_of_a_flush_on_a_pushed_frame();
     a_release_on_the_way_out_runs_no_handler();
     a_fork_under_a_wait_for_a_stream();
+    a_handler_returns_holding_the_stream_waited_for();
     a_leave_inside_a_handler(0);
     a_leave_inside_a_handler(1);
-    a_walk_passes_a_waiting_reader();
+    a_walk_passes_a_waiting_reader(0);
+    a_walk_passes_a_waiting_reader(1);
     a_queued_walk_is_woken(0);
     a_queued_walk_is_woken(1);
     a_walk_waits_for_a_handler_that_holds();

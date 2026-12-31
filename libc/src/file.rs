@@ -290,11 +290,25 @@ unsafe fn flush(f: *mut File) -> bool {
     }
 }
 
+/// [`flush`], and what a handler's calls add while it waits: nothing is left behind unless a write fails.
+///
+/// # Safety
+/// As [`flush`].
+unsafe fn drain(f: *mut File) {
+    let mut io = Io::new(f);
+    if let Err(e) = stdiocore::drain(&mut io) {
+        broke(f, io.seq, e);
+    }
+}
+
 /// Put `data` in the stream: how many bytes it took (written, or in its buffer to be).
 ///
 /// # Safety
 /// As [`flush`].
 unsafe fn put(f: *mut File, data: &[u8]) -> usize {
+    let mut rec = Hold::new();
+    // (dropped, and so written out, as this returns: a handler's `*_unlocked` write over its thread's input wait)
+    let _over = rec.over_wait(f);
     if (*f).flags & F_READ != 0 && (*f).flags & F_WRITE == 0 {
         errno::set(EBADF);
         (*f).flags |= F_ERR;
