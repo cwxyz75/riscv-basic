@@ -253,6 +253,7 @@ pub fn look() {
 
 /// What there is to hear, for a call that asks: unless the signal thread hears it. With no process server, the children are looked at.
 pub fn check() {
+    crate::ptimer::catch_up();
     // (a signal the server was not told is taken is not sent again until it is: told now, whoever reads the connection)
     // (and an ask that was refused is made again at any look, the signal thread's to read or not: no bit says so)
     if UNACKED.load(Ordering::SeqCst) != 0 || ASKED.refused() {

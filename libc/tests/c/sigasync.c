@@ -13,15 +13,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/select.h>
 #include <sys/signalfd.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/wait.h>
+#include <sys/resource.h>
 
 #ifndef STANDALONE
 extern void __os_sleep_gap(volatile int *entered, int ms);
 extern void __os_leave_gap(volatile int *entered, int ms, int sig);
 extern void __os_pend_quietly(int sig);
+extern void __os_timer_hold(unsigned long long ms);
 extern void tdestroy(void *root, void (*free_node)(void *));
 extern uint64_t __os_test_debug_stat(uint64_t which, uint64_t arg);
 extern int __os_test_refuse_library_thread(int watchdog);
@@ -425,6 +429,176 @@ static void unlooked(void) {
     printf("left pending: after a jump ran %d, in a callback ran %d\n", jumped, node_saw);
 }
 
+static timer_t short_timer;
+
+// (a one-shot of 2 ms, slept past)
+static void expire_one(void) {
+    struct itimerspec its = {{0, 0}, {0, 2000000}};
+    CHECK(timer_settime(short_timer, 0, &its, 0) == 0);
+    nap(3);
+}
+
+// A due timer's signal must not hide what is ready from a `poll` that does not wait: one the program catches, and a blocked one for this thread.
+static void due_beside_a_ready_pipe(void) {
+    int p[2], answered[2];
+    CHECK(pipe(p) == 0 && write(p[1], "x", 1) == 1);
+    for (int i = 0; i < 2; i++) {
+        catch(SIGUSR2, 0);
+        block(i ? SIG_BLOCK : SIG_UNBLOCK, SIGUSR2);
+        struct sigevent ev = {0};
+        ev.sigev_notify = i ? SIGEV_THREAD_ID : SIGEV_SIGNAL;
+        ev.sigev_signo = SIGUSR2;
+        ev.sigev_notify_thread_id = gettid();
+        CHECK(timer_create(CLOCK_MONOTONIC, &ev, &short_timer) == 0);
+        __os_timer_hold(500);
+        struct pollfd f = {p[0], POLLIN, 0};
+        CHECK(poll(&f, 1, 0) == 1);
+        expire_one();
+        answered[i] = poll(&f, 1, 0) == 1;
+        CHECK(timer_delete(short_timer) == 0);
+        __os_timer_hold(0);
+    }
+    block(SIG_UNBLOCK, SIGUSR2);
+    CHECK(close(p[0]) == 0 && close(p[1]) == 0);
+    printf("beside a ready pipe: with a caught one %d, with a blocked one of this thread %d\n", answered[0], answered[1]);
+}
+
+// The same to a `poll` and an `epoll_wait` of a signalfd, and before the signal is ignored.
+static void due_elsewhere(void) {
+    catch(SIGUSR2, 0);
+    block(SIG_BLOCK, SIGUSR2);
+    struct sigevent ev = {0};
+    ev.sigev_notify = SIGEV_SIGNAL;
+    ev.sigev_signo = SIGUSR2;
+    CHECK(timer_create(CLOCK_MONOTONIC, &ev, &short_timer) == 0);
+    __os_timer_hold(500);
+    sigset_t one;
+    sigemptyset(&one);
+    sigaddset(&one, SIGUSR2);
+    int fd = signalfd(-1, &one, 0);
+    CHECK(fd >= 0);
+    int ep = epoll_create1(0);
+    struct epoll_event ev_in = {.events = EPOLLIN}, got;
+    CHECK(ep >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev_in) == 0);
+    // (each asks once before the expiry: it is the second look that must hear of it)
+    struct pollfd p = {fd, POLLIN, 0};
+    struct signalfd_siginfo si;
+    CHECK(poll(&p, 1, 0) == 0);
+    expire_one();
+    int polled = poll(&p, 1, 0) == 1;
+    if (polled)
+        CHECK(read(fd, &si, sizeof si) == sizeof si);
+    CHECK(epoll_wait(ep, &got, 1, 0) == 0);
+    expire_one();
+    int epolled = epoll_wait(ep, &got, 1, 0) == 1;
+    if (epolled)
+        CHECK(read(fd, &si, sizeof si) == sizeof si);
+    CHECK(close(ep) == 0);
+    CHECK(close(fd) == 0);
+
+    expire_one();
+    CHECK(signal(SIGUSR2, SIG_IGN) != SIG_ERR);
+    catch(SIGUSR2, 0);
+    int before = atomic_load(&usr2s);
+    block(SIG_UNBLOCK, SIGUSR2);
+    int discarded = atomic_load(&usr2s) == before;
+
+    CHECK(timer_delete(short_timer) == 0);
+    __os_timer_hold(0);
+    printf("and: to a poll of a signalfd %d, to an epoll_wait %d, an ignored one is discarded %d\n", polled, epolled, discarded);
+    due_beside_a_ready_pipe();
+}
+
+// An expired timer's signal is pending although the signal thread has not heard of it (a hook holds it): to `sigpending`, to an unblocking, and to a
+// `sigtimedwait` that does not wait. The first two are open_posix `timer_getoverrun/2-2`'s shape.
+static void due_timer(void) {
+    catch(SIGUSR2, 0);
+    block(SIG_BLOCK, SIGUSR2);
+    struct sigevent ev = {0};
+    ev.sigev_notify = SIGEV_SIGNAL;
+    ev.sigev_signo = SIGUSR2;
+    timer_t tid;
+    CHECK(timer_create(CLOCK_MONOTONIC, &ev, &tid) == 0);
+    struct itimerspec its = {{0, 1}, {0, 2000000}};
+    __os_timer_hold(500);
+    int before = atomic_load(&usr2s);
+    CHECK(timer_settime(tid, 0, &its, 0) == 0);
+    nap(3);
+    sigset_t set;
+    CHECK(sigpending(&set) == 0);
+    int pending = sigismember(&set, SIGUSR2);
+    block(SIG_UNBLOCK, SIGUSR2);
+    int ran = atomic_load(&usr2s) != before;
+    int overran = timer_getoverrun(tid) > 0;
+    block(SIG_BLOCK, SIGUSR2);
+    its.it_interval.tv_nsec = 0;
+    CHECK(timer_settime(tid, 0, &its, 0) == 0);
+    nap(3);
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR2);
+    struct timespec none = {0, 0};
+    int waited = sigtimedwait(&set, 0, &none) == SIGUSR2;
+    CHECK(timer_delete(tid) == 0);
+    __os_timer_hold(0);
+    block(SIG_UNBLOCK, SIGUSR2);
+    printf("a timer that is due: sigpending %d, ran %d, overran %d, sigtimedwait %d\n", pending, ran, overran, waited);
+    due_elsewhere();
+}
+
+// A `fork` child's and a `vfork` parent's signals left pending with no look to come, `setrlimit` with one, and a `fork` from an atfork parent handler.
+static int in_fork_child, forked_again;
+
+static void child_pends(void) {
+    if (in_fork_child)
+        __os_pend_quietly(SIGUSR2);
+}
+
+static void parent_forks(void) {
+    if (forked_again++ == 0) {
+        pid_t p = fork();
+        if (p == 0)
+            _exit(0);
+        forked_again = 1 + (p > 0 && waitpid(p, 0, 0) == p);
+    }
+}
+
+static void unlooked_more(void) {
+    int before = atomic_load(&usr2s);
+    CHECK(pthread_atfork(0, 0, child_pends) == 0);
+    in_fork_child = 1;
+    pid_t p = fork();
+    if (p == 0)
+        _exit(atomic_load(&usr2s) != before ? 0 : 1);
+    in_fork_child = 0;
+    int status = -1;
+    CHECK(p > 0 && waitpid(p, &status, 0) == p);
+    int child = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+
+    before = atomic_load(&usr2s);
+    pid_t v = vfork();
+    if (v == 0) {
+        __os_pend_quietly(SIGUSR2);
+        _exit(0);
+    }
+    int parent = atomic_load(&usr2s) != before;
+    CHECK(v > 0 && waitpid(v, 0, 0) == v);
+
+    struct rlimit cpu;
+    CHECK(getrlimit(RLIMIT_CPU, &cpu) == 0);
+    before = atomic_load(&usr2s);
+    __os_pend_quietly(SIGUSR2);
+    CHECK(setrlimit(RLIMIT_CPU, &cpu) == 0);
+    int limit = atomic_load(&usr2s) != before;
+
+    CHECK(pthread_atfork(0, parent_forks, 0) == 0);
+    pid_t q = fork();
+    if (q == 0)
+        _exit(0);
+    CHECK(q > 0 && waitpid(q, 0, 0) == q);
+    printf("also: a fork child ran %d, a vfork parent ran %d, setrlimit ran %d, fork from an atfork handler %d\n", child, parent, limit,
+           forked_again == 2);
+}
+
 static void *armed_spinner(void *arg) {
     if (arg) {
         __os_test_debug_stat(447, 1);
@@ -489,6 +663,8 @@ int sigasync_test(const char *what) {
         gap();
         leaving_gap();
         unlooked();
+        due_timer();
+        unlooked_more();
     } else if (!strcmp(what, "count")) {
         count();
     } else if (!strcmp(what, "refused")) {

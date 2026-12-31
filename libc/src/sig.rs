@@ -2650,6 +2650,8 @@ fn offer_to_handler(t: &mut Held<'_>, sig: c_int) {
 
 /// The children that have ended are recorded under the disposition of `SIGCHLD` they ended under, before it changes.
 fn before_disposition(sig: c_int) {
+    // (a timer's signal that is due is made pending before the change, so that one that ignores drops it)
+    crate::ptimer::catch_up();
     if sig == SIGCHLD {
         crate::reactor::check();
     }
@@ -2680,7 +2682,9 @@ pub unsafe extern "C" fn sigaction(
             return -1;
         }
     }
-    before_disposition(sig);
+    if new.is_some() {
+        before_disposition(sig);
+    }
     let mut t = TABLE.lock();
     let was = SigAction {
         handler: t.handler[sig as usize],
