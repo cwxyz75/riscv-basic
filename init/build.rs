@@ -160,6 +160,9 @@ fn build_c_archive(name: &str, sources: &[PathBuf], extra: &[String]) -> Option<
                     "-nostdlibinc",
                     "-fPIE",
                     "-fno-stack-protector",
+                    // (frame records, so that a walk names the callers: `rt/src/trace.rs`)
+                    "-fno-omit-frame-pointer",
+                    "-momit-leaf-frame-pointer",
                     "-O2",
                 ])
                 .args(extra)
@@ -240,6 +243,7 @@ fn build_c_tests(dir: &str) -> Option<PathBuf> {
             Path::new(dir).join("../libc/tests/c/limits.c"),
             Path::new(dir).join("../libc/tests/c/rwlock.c"),
             Path::new(dir).join("../libc/tests/c/sched.c"),
+            Path::new(dir).join("../libc/tests/c/trace.c"),
             Path::new(dir).join("../libc/tests/c/tls.c"),
             Path::new(dir).join("../libc/tests/c/args.c"),
             Path::new(dir).join("../libc/tests/c/children.c"),
@@ -616,6 +620,7 @@ fn main() {
     // (no symbol tables either: the image is held in several copies, so each program's 1 MiB of symbols cost several; on CI's machine
     // the tables were twice the size and the hog test found 26 MiB of heap left instead of 120)
     println!("cargo:rustc-link-arg=--strip-all");
+    link_maps();
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CC_RISCV");
     println!("cargo:rerun-if-changed=../libc/include");
@@ -690,6 +695,26 @@ fn main() {
     } else {
         println!(
             "cargo:warning=no RISC-V C compiler found (set CC_RISCV): `ctest` and `lua` are stubs"
+        );
+    }
+}
+
+/// A linker map beside each program (`<profile>/<name>.map`): the programs have no symbol tables, and `kernel/build.rs` takes from the maps the
+/// names that a `##TRACE` line is resolved with.
+fn link_maps() {
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    // (`<target>/<triple>/<profile>/build/...`: how deep is cargo's to choose)
+    let profile = out
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "build"))
+        .and_then(|p| p.parent())
+        .unwrap();
+    for entry in std::fs::read_dir("src/bin").unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_stem().unwrap().to_str().unwrap();
+        println!(
+            "cargo:rustc-link-arg-bin={name}=-Map={}",
+            profile.join(format!("{name}.map")).display()
         );
     }
 }

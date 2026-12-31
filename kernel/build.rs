@@ -53,6 +53,7 @@ fn main() {
         "../target/user/riscv64gc-unknown-riscv-os/{profile}"
     ));
     let mut image_files: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut symbols = String::new();
     for name in [
         "suite",
         "abi_conformance",
@@ -111,6 +112,10 @@ fn main() {
         let src = built.join(name);
         println!("cargo:rerun-if-changed={}", src.display());
         let bytes = std::fs::read(&src).unwrap_or_default();
+        if !bytes.is_empty() {
+            let map = std::fs::read_to_string(built.join(format!("{name}.map")));
+            add_symbols(&mut symbols, name, &map.unwrap_or_default());
+        }
         // AC1b (P10): a program that lost its ABI note, or carries another pair than this build's, fails the build (a missing program is an empty
         // entry, so that a bare `cargo clippy` still builds). The loaders refuse such a program at run time; this is the same check made before any boot.
         if !bytes.is_empty() {
@@ -128,6 +133,14 @@ fn main() {
         }
         std::fs::write(out.join(format!("{name}.elf")), bytes).expect("write the embedded program");
     }
+    // The names of the programs' functions, beside this kernel (`<target>/<triple>/<profile>/kernel.syms`): the programs have no symbol
+    // tables, and `scripts/os_boot_test.py` resolves their `##TRACE` lines with this.
+    let beside = out
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "build"))
+        .and_then(|p| p.parent())
+        .expect("OUT_DIR is under a `build` directory");
+    std::fs::write(beside.join("kernel.syms"), symbols).expect("write the programs' symbols");
     // The boot image: every program (not the test suite) plus the fixture files. A missing
     // program is an empty entry, so a bare `cargo clippy` still builds.
     let fixtures = PathBuf::from(&dir).join("../bootfs");
@@ -205,4 +218,41 @@ fn main() {
         .collect();
     let image = proto::bootimg::build(&refs).expect("build the boot image");
     std::fs::write(out.join("bootimg.bin"), image).expect("write the boot image");
+}
+
+/// The functions of one program from its linker map: `= <program> <rt_start> <app_main>`, then `<address> <size> <name>` for each symbol of
+/// `.text`. The map's columns are VMA, LMA, Size and Align (49 characters), and a symbol is indented 16 more; an output section not at all.
+fn add_symbols(out: &mut String, program: &str, map: &str) {
+    use std::fmt::Write;
+    let (mut text, mut rows) = (false, String::new());
+    let (mut start, mut main) = (None, None);
+    for line in map.lines() {
+        let Some((columns, name)) = line.split_at_checked(49) else {
+            continue;
+        };
+        if !name.starts_with(' ') {
+            text = name == ".text";
+            continue;
+        }
+        let Some(symbol) = name.strip_prefix("                ") else {
+            continue;
+        };
+        let mut c = columns.split_whitespace();
+        let (Some(at), Some(_), Some(size)) = (c.next(), c.next(), c.next()) else {
+            continue;
+        };
+        // (a symbol of no size is a local label, of which there are hundreds of thousands)
+        if !text || size == "0" || symbol.starts_with(' ') {
+            continue;
+        }
+        match symbol {
+            "rt_start" => start = Some(at),
+            "app_main" => main = Some(at),
+            _ => {}
+        }
+        writeln!(rows, "{at} {size} {symbol}").unwrap();
+    }
+    if let (Some(start), Some(main)) = (start, main) {
+        write!(out, "= {program} {start} {main}\n{rows}").unwrap();
+    }
 }

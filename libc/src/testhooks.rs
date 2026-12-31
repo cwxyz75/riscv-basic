@@ -347,6 +347,28 @@ pub(crate) fn linger_now() {
     drop(held);
 }
 
+/// The return addresses of a walk (`rt::trace`) from the record at `s0`, of code whose `ra` was that (0: none held), into `out`. How many.
+///
+/// # Safety
+/// `out` has room for `max` words.
+#[no_mangle]
+pub unsafe extern "C" fn __os_test_walk(
+    ra: usize,
+    s0: usize,
+    out: *mut usize,
+    max: c_int,
+) -> c_int {
+    let mut n = 0;
+    rt::trace::walk_from(ra, s0, &mut |a| {
+        if n < max {
+            // SAFETY: the caller's.
+            unsafe { *out.add(n as usize) = a };
+            n += 1;
+        }
+    });
+    n
+}
+
 static WALK_ENTERED: AtomicUsize = AtomicUsize::new(0);
 static WALK_GO: AtomicUsize = AtomicUsize::new(0);
 static WALK_QUEUED: AtomicUsize = AtomicUsize::new(0);

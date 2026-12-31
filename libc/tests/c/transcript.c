@@ -860,6 +860,8 @@ int sigrestart_test(const char *which, const char *dir);
 #define RUN_EINTR(argc, argv) ((argc) > 1 && strcmp((argv)[1], "eintr") == 0)
 int rwlock_test(void);
 #define RUN_RWLOCK(argc, argv) ((argc) > 1 && strcmp((argv)[1], "rwlock") == 0)
+int trace_test(void);
+#define RUN_TRACE(argc, argv) ((argc) > 1 && strcmp((argv)[1], "trace") == 0)
 int sched_test(int argc, char **argv);
 #define RUN_SCHED(argc, argv) ((argc) > 2 && strcmp((argv)[1], "sched") == 0)
 int files_test(const char *dir);
@@ -983,6 +985,8 @@ static int rwlock_test(void) { return 0; }
 #define RUN_RWLOCK(argc, argv) 0
 static int sched_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_SCHED(argc, argv) 0
+static int trace_test(void) { return 0; }
+#define RUN_TRACE(argc, argv) 0
 static int tls_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_TLS(argc, argv) 0
 static int stdiocost_test(const char *what) { (void)what; return 0; }
@@ -1126,6 +1130,7 @@ int main(int argc, char **argv) {
     if (RUN_TIMERS(argc, argv)) return timers_test(argc, argv);
     if (RUN_RWLOCK(argc, argv)) return rwlock_test();
     if (RUN_SCHED(argc, argv)) return sched_test(argc, argv);
+    if (RUN_TRACE(argc, argv)) return trace_test();
     if (RUN_FILES(argc, argv)) return files_test(argc > 2 ? argv[2] : "/tmp");
     if (RUN_LOCKS(argc, argv)) return locks_test(argv[2], argc > 3 ? argv[3] : "/tmp");
     if (RUN_ONECALL(argc, argv)) return onecall_test(argv[2]);

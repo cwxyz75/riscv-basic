@@ -1415,6 +1415,9 @@ fn make_frame(
     regs[11] = frame.as_ptr() as u64; // a2: where they are
     regs[12] = handler as u64; // a3
     regs[13] = busy as u64; // a4
+                            // (a walk of the handler's frames goes on into the interrupted code's: `rt::trace`)
+    rt::trace::SIGNAL_REGS.store(sigframe::UC + sigframe::UC_REGS, Ordering::Relaxed);
+    rt::trace::SIGNAL_RETURN.store(__os_sigreturn as *const () as usize, Ordering::Relaxed);
     regs[31] = __os_sigstub as *const () as u64; // pc
     Some(regs)
 }
@@ -1592,6 +1595,7 @@ pub(crate) fn drop_area(_table: &mut crate::sig::Held<'_>, t: &SignalState) {
 
 extern "C" {
     fn __os_sigstub();
+    fn __os_sigreturn();
 }
 
 // The stub: `a0` the signal, `a1` the frame's bytes, `a2` the frame, `a3` the handler, `a4` the area's busy word, `sp` the frame's place. It copies
