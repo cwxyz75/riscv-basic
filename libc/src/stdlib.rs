@@ -356,6 +356,8 @@ pub extern "C" fn exit(code: c_int) -> ! {
     let _entry = crate::sig::enter();
     run_atexit();
     crate::file::flush_all();
+    // (what the flush raised, a `SIGPIPE`, is acted on: this entry is never left)
+    crate::sig::deliver();
     rt::sys::exit(code)
 }
 
