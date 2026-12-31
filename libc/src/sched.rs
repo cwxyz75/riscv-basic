@@ -87,7 +87,7 @@ fn read(h: u64) -> Result<(u8, bool), c_int> {
     Ok((base, rr))
 }
 
-fn write(h: u64, base: u8, rr: bool) -> Result<(), c_int> {
+pub(crate) fn write(h: u64, base: u8, rr: bool) -> Result<(), c_int> {
     if rr {
         RR_USED.store(true, Ordering::Relaxed);
     }
@@ -141,6 +141,20 @@ pub(crate) fn set(h: u64, s: Sched) -> Result<(), c_int> {
 }
 
 /// The spawn flags that give a new thread its creator's round robin (its priority it inherits from the kernel).
+/// The base priority and round-robin bit of a thread that is to run as `s` says, or as its caller does (`None`): what a `SIGEV_THREAD` timer
+/// keeps for the threads another thread makes for it.
+pub(crate) fn for_a_thread(s: Option<Sched>) -> Result<(u8, bool), c_int> {
+    let (base, rr) = read(0)?;
+    let Some(s) = s else {
+        return Ok((base, rr));
+    };
+    s.check()?;
+    Ok(match s.policy {
+        SCHED_OTHER => (if base <= NORMAL_MAX { base } else { NORMAL }, false),
+        policy => (NORMAL_MAX + s.priority as u8, policy == SCHED_RR),
+    })
+}
+
 pub(crate) fn inherited_flags() -> u32 {
     if RR_USED.load(Ordering::Relaxed) && matches!(get(0), Ok(s) if s.policy == SCHED_RR) {
         rt::abi::spawn::ROUND_ROBIN

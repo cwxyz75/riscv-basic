@@ -239,12 +239,20 @@ static void heard_over_fifo_threads(int priority) {
     struct itimerspec in = {{0, 0}, {1, 0}};
     timer_t timer;
     sigset_t alrm, old;
+    pthread_attr_t a;
+    struct sched_param sp = {priority};
+    int spinning = priority > 1 ? priority - 1 : priority;
+    pthread_attr_init(&a);
+    pthread_attr_setinheritsched(&a, PTHREAD_EXPLICIT_SCHED);
+    pthread_attr_setschedpolicy(&a, SCHED_FIFO);
+    pthread_attr_setschedparam(&a, &sp);
+    ev.sigev_notify_attributes = &a;
     ev.sigev_notify = SIGEV_THREAD;
     ev.sigev_notify_function = on_heard;
     rang = expired_too = in_time = go_spin = refused = 0;
     signal(SIGALRM, on_alarm);
     check("a timer that calls a function is made", timer_create(CLOCK_MONOTONIC, &ev, &timer) == 0);
-    while (made < n && pthread_create(&t[made], NULL, spins, &priority) == 0) made++;
+    while (made < n && pthread_create(&t[made], NULL, spins, &spinning) == 0) made++;
     check("a thread is made for every hart", made == n);
     sigemptyset(&alrm);
     sigaddset(&alrm, SIGALRM);
@@ -259,6 +267,47 @@ static void heard_over_fifo_threads(int priority) {
     check("every spinning thread was raised", !refused);
     check("a signal and a timer's function come while FIFO threads compute on every hart", in_time == 1);
     timer_delete(timer);
+}
+
+static volatile sig_atomic_t alarmed, killed;
+static void on_alrm2(int sig) { (void)sig; alarmed = 1; }
+static void on_usr2(int sig) { (void)sig; killed = 1; }
+static long ms_since(const struct timespec *from) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - from->tv_sec) * 1000 + (now.tv_nsec - from->tv_nsec) / 1000000;
+}
+
+/* A FIFO thread that never sleeps, in a process of its own, hears its `alarm` and then a `kill` from outside. On one hart the library's signal
+ * thread runs in the normal band's share of it (NM1), so each comes within some 100 ms; the bounds here are far above that. */
+static void a_looping_thread_is_signalled(void) {
+    int ready[2], st = 0;
+    char c = 0;
+    if (pipe(ready) != 0) return;
+    pid_t child = fork();
+    if (child == 0) {
+        struct timespec from;
+        signal(SIGALRM, on_alrm2);
+        signal(SIGUSR2, on_usr2);
+        clock_gettime(CLOCK_MONOTONIC, &from);
+        alarm(1);
+        if (set(pthread_self(), SCHED_FIFO, 5) != 0 || write(ready[1], "r", 1) != 1) _exit(2);
+        while (!alarmed && ms_since(&from) < 8000);
+        long late = ms_since(&from) - 1000;
+        while (!killed && ms_since(&from) < 8000);
+        _exit(!alarmed || late > 1000 ? 3 : !killed ? 4 : 0);
+    }
+    check("the looping child starts", child > 0 && read(ready[0], &c, 1) == 1);
+    struct timespec nap = {1, 500000000}, sent;
+    nanosleep(&nap, NULL);
+    clock_gettime(CLOCK_MONOTONIC, &sent);
+    int posted = kill(child, SIGUSR2) == 0;
+    int ended = waitpid(child, &st, 0) == child;
+    long took = ms_since(&sent);
+    printf("sched: a looping FIFO thread ended %ld ms after the kill (status %d)\n", took, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    check("alarm and another process's kill reach it", posted && ended && WIFEXITED(st) && WEXITSTATUS(st) == 0 && took < 2000);
+    close(ready[0]);
+    close(ready[1]);
 }
 
 /* In a job whose highest priority is `max`: FIFO up to `max - 31` and no higher, which holds the policy's priorities to the kernel's levels. */
@@ -278,14 +327,37 @@ static void edge(int max) {
 }
 
 static sem_t expired;
-static volatile int expired_policy = -1;
+static volatile int expired_policy, expired_priority, expired_level;
 static void on_expiry(union sigval v) {
     (void)v;
-    expired_policy = sched_getscheduler(0);
+    struct sched_param sp;
+    int policy = -1;
+    pthread_getschedparam(pthread_self(), &policy, &sp);
+    expired_policy = policy;
+    expired_priority = sp.sched_priority;
+    expired_level = __os_test_sched_effective();
     sem_post(&expired);
 }
 
-/* The library's signal threads are never starved by a real-time thread, and a timer's thread is not made real-time by that. */
+/* A `SIGEV_THREAD` timer made by the calling thread, with `attr` (NULL: none), runs its function at `level`, in `policy` at `priority`. */
+static int function_runs_as(pthread_attr_t *attr, int level, int policy, int priority) {
+    struct sigevent ev;
+    timer_t tm;
+    struct itimerspec it = {{0, 0}, {0, 1000000}};
+    struct timespec limit;
+    memset(&ev, 0, sizeof ev);
+    ev.sigev_notify = SIGEV_THREAD;
+    ev.sigev_notify_function = on_expiry;
+    ev.sigev_notify_attributes = attr;
+    sem_init(&expired, 0, 0);
+    int armed = timer_create(CLOCK_MONOTONIC, &ev, &tm) == 0 && timer_settime(tm, 0, &it, NULL) == 0;
+    clock_gettime(CLOCK_REALTIME, &limit);
+    limit.tv_sec += 5;
+    int ran = armed && sem_timedwait(&expired, &limit) == 0;
+    timer_delete(tm);
+    return ran && expired_level == level && expired_policy == policy && expired_priority == priority;
+}
+
 static void library_threads(void) {
     signal(SIGUSR1, on_usr1); /* (starts them) */
     set(pthread_self(), SCHED_FIFO, 9);
@@ -294,20 +366,16 @@ static void library_threads(void) {
     if (c == 0) _exit(__os_test_service_prio() == 31 ? 0 : 1);
     int st = 0;
     check("in its fork child too", c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
-    struct sigevent ev;
-    memset(&ev, 0, sizeof ev);
-    ev.sigev_notify = SIGEV_THREAD;
-    ev.sigev_notify_function = on_expiry;
-    timer_t tm;
-    struct itimerspec it = {{0, 0}, {0, 1000000}};
-    struct timespec limit;
-    sem_init(&expired, 0, 0);
-    int armed = timer_create(CLOCK_MONOTONIC, &ev, &tm) == 0 && timer_settime(tm, 0, &it, NULL) == 0;
-    clock_gettime(CLOCK_REALTIME, &limit);
-    limit.tv_sec += 5;
-    check("a timer's thread is of the normal policy", armed && sem_timedwait(&expired, &limit) == 0 && expired_policy == SCHED_OTHER);
-    timer_delete(tm);
+    pthread_attr_t a;
+    struct sched_param sp = {3};
+    check("a timer's function runs as the thread that made the timer: FIFO", function_runs_as(NULL, 31 + 9, SCHED_FIFO, 9));
     set(pthread_self(), SCHED_OTHER, 0);
+    check("and a normal thread's at its own priority, not the library's", function_runs_as(NULL, 10, SCHED_OTHER, 0));
+    pthread_attr_init(&a);
+    pthread_attr_setinheritsched(&a, PTHREAD_EXPLICIT_SCHED);
+    pthread_attr_setschedpolicy(&a, SCHED_FIFO);
+    pthread_attr_setschedparam(&a, &sp);
+    check("or as the timer's attributes say", function_runs_as(&a, 31 + 3, SCHED_FIFO, 3));
 }
 
 static void full(void) {
@@ -356,6 +424,7 @@ static void full(void) {
     check("a normal parent's fork child is normal", forked(SCHED_OTHER, 0));
     library_threads();
     heard_over_fifo_threads(20);
+    a_looping_thread_is_signalled();
 }
 
 int sched_test(int argc, char **argv) {

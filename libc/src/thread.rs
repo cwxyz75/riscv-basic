@@ -204,6 +204,7 @@ pub(crate) fn start_detached(
     f: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     arg: *mut c_void,
     stack: u64,
+    sched: (u8, bool),
 ) -> bool {
     let attr = Attr {
         stacksize: stack,
@@ -214,7 +215,20 @@ pub(crate) fn start_detached(
     };
     let mut t: PthreadT = 0;
     // SAFETY: a local `pthread_t` and attribute object.
-    unsafe { pthread_create(&mut t, &attr, f, arg) == 0 }
+    unsafe { create(&mut t, &attr, f, arg, Some(sched)) == 0 }
+}
+
+/// The policy and priority an attribute object asks for explicitly (`None`: the creator's, or no object).
+///
+/// # Safety
+/// `a` is null or an initialised `pthread_attr_t`.
+pub(crate) unsafe fn explicit_sched_of(a: *const Attr) -> Option<crate::sched::Sched> {
+    // SAFETY: the caller's.
+    let a = unsafe { a.as_ref() }?;
+    (a.inherit == EXPLICIT_SCHED).then_some(crate::sched::Sched {
+        policy: a.policy,
+        priority: a.priority,
+    })
 }
 
 /// The stack size an attribute object asks for (0: none, or no object).
@@ -236,6 +250,17 @@ pub unsafe extern "C" fn pthread_create(
     attr: *const Attr,
     start: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     arg: *mut c_void,
+) -> c_int {
+    create(out, attr, start, arg, None)
+}
+
+/// [`pthread_create`], with the base priority and round-robin bit to make the thread with (`None`: what the attribute object says).
+unsafe fn create(
+    out: *mut PthreadT,
+    attr: *const Attr,
+    start: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    arg: *mut c_void,
+    sched: Option<(u8, bool)>,
 ) -> c_int {
     let _entry = crate::sig::enter();
     let (detached, size) = if attr.is_null() {
@@ -322,7 +347,11 @@ pub unsafe extern "C" fn pthread_create(
     }
     let handle = r.a1 as u64;
     // (asked for and refused, the thread never runs a line of the program: `EPERM` for a priority its job does not allow)
-    if let Some(Err(e)) = explicit.map(|s| crate::sched::set(handle, s)) {
+    let refused = match sched {
+        Some((base, rr)) => crate::sched::write(handle, base, rr).err(),
+        None => explicit.and_then(|s| crate::sched::set(handle, s).err()),
+    };
+    if let Some(e) = refused {
         end_refused(t, handle);
         *out = 0;
         return e;
