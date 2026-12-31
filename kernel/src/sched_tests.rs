@@ -390,7 +390,8 @@ static WBB_WOKEN: AtomicBool = AtomicBool::new(false);
 const WBB_RESCUE_TICKS: u64 = 2_000;
 /// The second half's bound from the wake that counted to the woken thread running: the slack the old bound of `12 + LATE_TICKS`
 /// ticks over the whole window had beyond the waker's 3 ms sleep. The sleep itself is not judged here (`sleep_wakes_on_time`):
-/// its timer interrupt on a halted hart can be any amount late when the host does not run that hart's thread, and one hart alone
+/// A host that stops hart 0 alone for longer than this between the wake call and the woken thread running still fails the test
+/// (a few hundred microseconds of a running hart, not a halted one). Its timer interrupt on a halted hart can be any amount late when the host does not run that hart's thread, and one hart alone
 /// being late is not a pause the detector excuses (T284: 3 ms asleep took 13 to 78 ms under load, hart 0 alone late).
 const WBB_RESUME_NS: u64 = (9 + LATE_TICKS) * MS;
 /// When the waker of the second half made its last wake call, and whether one counted.
@@ -500,10 +501,16 @@ fn wbb_a_real_block_is_woken(me: kcore::sched::Tid) -> Outcome {
             |me| {
                 thread::sleep_ns(3 * MS);
                 while !WBB_WOKEN.load(SeqCst) {
+                    // (read before the call: only our wake ends the block, so a wake refused to a thread seen blocked is lost)
+                    let blocked = thread::is_blocked(me as u64);
                     // (stamped before the call: the woken thread may run before it returns)
                     WBB_WAKE_NS.store(thread::now_ns(), SeqCst);
                     if thread::wake_counted(me as u64) {
                         WBB_COUNTED.store(true, SeqCst);
+                        break;
+                    }
+                    if blocked {
+                        WBB_LOST.store(true, SeqCst);
                         break;
                     }
                     thread::sleep_ns(MS);
@@ -551,7 +558,7 @@ fn wbb_a_real_block_is_woken(me: kcore::sched::Tid) -> Outcome {
 fn wbb_judge_block(resumed_after: u64) -> Outcome {
     ensure(
         !WBB_LOST.load(SeqCst),
-        "a wake to a blocked thread was lost (it stayed blocked after a wake that counted)",
+        "a wake to a blocked thread was lost (refused, or counted and the thread stayed blocked)",
     )?;
     ensure(
         WBB_COUNTED.load(SeqCst),

@@ -668,6 +668,7 @@ interrupt it arms a sentinel 1 ms ahead until the handler arms its next event.
   not started and in a kernel built without `test-knobs`.
 - 454 (T284, OD509): when (nanoseconds on the `clock_ns` clock) the last hold that ran was due to end (its start plus its length,
   however much later the handler left), or 0 if none has run. The control counts a late wake only when this says the hold kept it.
+- 455 (T284, OD511): a test program says it has reached its spin loop; the kernel counts it (`user_threads_run_in_parallel` waits for two) and answers 0.
 
 - 219 is not part of the detector but sits beside it (T226, OD160; the same kernels as 216 to 218, a release kernel answers 0 and does nothing): a **test-only pin**. The next user
   thread the calling thread creates (`thread_spawn`, `process_start`) is placed only on the hart it is created on, instead of anywhere;
