@@ -199,6 +199,15 @@ pub trait Host {
     }
     /// End the innermost `confine`.
     fn unconfine(&mut self) {}
+    /// The innermost `confine` block in force, by a number no other block is given (0: none). A function remembers the one it
+    /// was made in.
+    fn block(&self) -> u64 {
+        0
+    }
+    /// Is that block still in force? A function made in one that has ended is not run: its caller's table is wider.
+    fn in_force(&self, block: u64) -> bool {
+        block == 0
+    }
 
     /// Wait for the terminal (interactive hosts only).
     fn term_read(&mut self) -> TermIn {

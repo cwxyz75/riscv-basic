@@ -67,6 +67,9 @@ pub struct FakeHost {
     /// The programs of each pipeline that was made the foreground job ([`Host::started`]).
     pub jobs_started: Vec<Vec<u32>>,
     confined: Vec<Vec<(String, String)>>,
+    /// The number of each block in force, and the last one given.
+    blocks: Vec<u64>,
+    last_block: u64,
     /// What the terminal will give, in order (then it is gone).
     pub term_in: VecDeque<TermIn>,
     /// `interrupted()` answers true on this many polls from now (0 = never).
@@ -116,6 +119,8 @@ impl FakeHost {
             log: Vec::new(),
             jobs_started: Vec::new(),
             confined: Vec::new(),
+            blocks: Vec::new(),
+            last_block: 0,
             term_in: VecDeque::new(),
             interrupt_after_polls: 0,
             cmdlines: BTreeMap::new(),
@@ -567,11 +572,22 @@ impl Host for FakeHost {
             }
         }
         self.confined.push(view);
+        self.last_block += 1;
+        self.blocks.push(self.last_block);
         Ok(())
     }
 
     fn unconfine(&mut self) {
         self.confined.pop();
+        self.blocks.pop();
+    }
+
+    fn block(&self) -> u64 {
+        self.blocks.last().copied().unwrap_or(0)
+    }
+
+    fn in_force(&self, block: u64) -> bool {
+        block == 0 || self.blocks.contains(&block)
     }
 
     fn started(&mut self, pids: &[Pid]) -> bool {

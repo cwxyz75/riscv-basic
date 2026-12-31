@@ -48,6 +48,8 @@ enum Obj {
     },
     FileW {
         path: String,
+        /// The working directory `path` was given in, at the open: a `cd` afterwards does not move the file.
+        dir: Vec<u8>,
         buf: Vec<u8>,
         append: bool,
         /// A program writes it through a socket the shell drains (`pumps_out`): the file is stored when that ends.
@@ -135,6 +137,10 @@ struct Os {
     /// `confine` grants, innermost last: while set, programs get exactly these (and `.`, `/dev`, `/tmp`). Paths are as
     /// [`shell_core::grant_path`] keeps them.
     confined: Vec<Vec<(String, String)>>,
+    /// Of each of those blocks: its number (`Host::block`) and the working directory it was entered in (resolved), which it
+    /// reaches and which is returned to when it ends. `last_block`: the last number given.
+    entered: Vec<(u64, Vec<u8>)>,
+    last_block: u64,
     /// The terminal is in raw mode (the shell is editing a line); programs run with it cooked.
     raw: bool,
     /// Ctrl-C was reported while the shell was not looking (an event on the control channel).
@@ -2063,6 +2069,7 @@ impl Os {
         let n = self.next_pump;
         let Some(Obj::FileW {
             path,
+            dir,
             append,
             piped,
             ..
@@ -2074,7 +2081,7 @@ impl Os {
         let out = PumpOut {
             rd: mine,
             path: path.clone(),
-            dir: self.cwd_path.clone(),
+            dir: dir.clone(),
             append: *append,
             stored: false,
             buf: Vec::new(),
@@ -2425,15 +2432,26 @@ impl Os {
         opened.map(Fs::close).is_ok()
     }
 
-    /// Do the `confine` blocks in force leave the working directory as writable as it is?
-    fn grants_leave_cwd_writable(&self, cwd: &[u8]) -> bool {
-        shell_core::grants_leave_cwd_writable(
-            self.confined
-                .iter()
-                .flatten()
-                .map(|(p, r)| (p.as_bytes(), r.as_bytes())),
-            cwd,
-        )
+    /// What the `confine` blocks in force let the shell do by name at `path` (absolute): every one of them must reach it, and
+    /// each must give it for a write. Outside every block, anything (the file server says the rest). **The one check of the
+    /// shell's own actions; it goes, with its callers, when per-job namespaces exist (`work/S10-MANIFEST.md`).**
+    fn reach(&self, path: &[u8]) -> Option<bool> {
+        let mut write = true;
+        for (grants, (_, entry)) in self.confined.iter().zip(&self.entered) {
+            let grants = grants.iter().map(|(p, r)| (p.as_bytes(), r.as_bytes()));
+            write &= shell_core::block_reach(entry, grants, path)?;
+        }
+        Some(write)
+    }
+
+    /// May the shell use `path` by name, to write it if `write`? Refused as a program would be.
+    fn reached(&self, path: &str, write: bool) -> Result<(), HostError> {
+        let abs = shell_core::resolve(&self.cwd_path, path.as_bytes()).map_err(|_| no_memory())?;
+        match self.reach(&abs) {
+            None => Err(HostError::NotFound),
+            Some(false) if write => Err(HostError::Denied),
+            Some(_) => Ok(()),
+        }
     }
 
     /// A connection to `rel` (a path from the root; empty for the root itself) on the memory filesystem, in the program's account.
@@ -2674,7 +2692,7 @@ impl Os {
         // (OD495: a program's program may write where its starter may; one of the shell's, where no `confine` block says otherwise)
         let ask_write = match allow.as_deref() {
             Some(held) => held.iter().any(|m| m.name[..] == *b"." && m.writable),
-            None => self.grants_leave_cwd_writable(&cwd_path),
+            None => self.reach(&cwd_path) == Some(true),
         };
         let cwd = self.cwd_conn(accts, &cwd_path[1..], ask_write);
         let root = if trusted {
@@ -3607,10 +3625,15 @@ impl Host for Os {
             // (a file a program writes is stored when its pump ends, not here)
             Some(Obj::FileW {
                 path,
+                mut dir,
                 buf,
                 append,
                 piped: false,
-            }) => self.store_reporting(&path, &buf, append),
+            }) => {
+                core::mem::swap(&mut self.cwd_path, &mut dir);
+                self.store_reporting(&path, &buf, append);
+                core::mem::swap(&mut self.cwd_path, &mut dir);
+            }
             _ => {}
         }
     }
@@ -3621,22 +3644,22 @@ impl Host for Os {
                 let data = self.read_file(path)?;
                 Ok(self.add_obj(Obj::FileR { data, pos: 0 }))
             }
-            OpenMode::Write => Ok(self.add_obj(Obj::FileW {
-                path: String::from(path),
-                buf: Vec::new(),
-                append: false,
-                piped: false,
-            })),
-            OpenMode::Append => Ok(self.add_obj(Obj::FileW {
-                path: String::from(path),
-                buf: Vec::new(),
-                append: true,
-                piped: false,
-            })),
+            // (checked at the open: the bytes are stored later, perhaps when the block has ended)
+            OpenMode::Write | OpenMode::Append => {
+                self.reached(path, true)?;
+                Ok(self.add_obj(Obj::FileW {
+                    path: String::from(path),
+                    dir: self.cwd_path.clone(),
+                    buf: Vec::new(),
+                    append: matches!(mode, OpenMode::Append),
+                    piped: false,
+                }))
+            }
         }
     }
 
     fn read_file(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+        self.reached(path, false)?;
         let rel = self.rel_path(path)?;
         // `/tmp/...` is the shell's own scratch directory (the parent of the programs' private ones), not part of the image
         let mut f = match rel.strip_prefix(b"tmp/") {
@@ -3652,6 +3675,7 @@ impl Host for Os {
     }
 
     fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), HostError> {
+        self.reached(path, true)?;
         self.store(path, bytes, false)
     }
 
@@ -3764,6 +3788,7 @@ impl Host for Os {
     }
 
     fn list_dir(&mut self, path: &str) -> Result<Vec<(String, bool)>, HostError> {
+        self.reached(path, false)?;
         let rel = self.rel_path(path)?;
         let want = rights::READ | rights::ENUMERATE;
         // (`/tmp` is the shell's own scratch directory, as for `read_file`: the programs' private ones are its entries)
@@ -4022,7 +4047,7 @@ impl Host for Os {
     }
 
     fn table(&self) -> Vec<(String, String)> {
-        let dot = if self.cwd_writable && self.grants_leave_cwd_writable(&self.cwd_path) {
+        let dot = if self.cwd_writable && self.reach(&self.cwd_path) == Some(true) {
             "rw"
         } else {
             "r"
@@ -4064,7 +4089,7 @@ impl Host for Os {
 
     fn confine(&mut self, grants: &[(String, String)]) -> Result<(), HostError> {
         let now = self.table();
-        let cwd_writable = self.cwd_writable && self.grants_leave_cwd_writable(&self.cwd_path);
+        let cwd_writable = self.cwd_writable && self.reach(&self.cwd_path) == Some(true);
         let mut kept: Vec<(String, String)> = Vec::new();
         for (path, rw) in grants {
             let Some(abs) =
@@ -4081,17 +4106,25 @@ impl Host for Os {
             let is_volume = abs.starts_with("/mnt/") && self.registry.is_some();
             // (inside a block only a volume grant of it covers a volume: an entry `/` or `/mnt` is of the memory filesystem, where
             // `/mnt` holds no volume)
-            let free = is_volume && self.confined.is_empty();
-            let inside = free
-                || now.iter().any(|(e, r)| {
-                    (!is_volume || e.starts_with("/mnt/"))
-                        && (e == "/"
+            // (inside a block, what its blocks reach: the table's `/tmp` and `/run` are each program's own and cover nothing)
+            let inside = if !self.confined.is_empty() {
+                let at = if abs == "." {
+                    &self.cwd_path[..]
+                } else {
+                    abs.as_bytes()
+                };
+                self.reach(at).is_some_and(|w| w || rw == "r")
+            } else {
+                is_volume
+                    || now.iter().any(|(e, r)| {
+                        (e == "/"
                             || abs == *e
                             || abs
                                 .strip_prefix(e.as_str())
                                 .is_some_and(|x| x.starts_with('/')))
-                        && (r == "rw" || rw == "r")
-                });
+                            && (r == "rw" || rw == "r")
+                    })
+            };
             let covered = if abs == "." {
                 rw == "r" || cwd_writable
             } else if shell_core::names_cwd(abs.as_bytes(), &self.cwd_path) {
@@ -4115,12 +4148,32 @@ impl Host for Os {
             f.close();
             kept.push((abs, rw.clone()));
         }
+        self.last_block += 1;
+        self.entered.push((self.last_block, self.cwd_path.clone()));
         self.confined.push(kept);
         Ok(())
     }
 
     fn unconfine(&mut self) {
         self.confined.pop();
+        // (a `cd` made in the block ends with it. Should the directory be gone, the shell stays where it is, which the blocks
+        // still in force reach)
+        if let Some((_, entry)) = self.entered.pop() {
+            if entry != self.cwd_path {
+                let entry = String::from_utf8_lossy(&entry);
+                if self.chdir(&entry).is_err() {
+                    self.say(format!("sh: confine: could not return to {entry}\r\n").as_bytes());
+                }
+            }
+        }
+    }
+
+    fn block(&self) -> u64 {
+        self.entered.last().map_or(0, |(n, _)| *n)
+    }
+
+    fn in_force(&self, block: u64) -> bool {
+        block == 0 || self.entered.iter().any(|(n, _)| *n == block)
     }
 
     fn environ(&self) -> Vec<(String, String)> {
@@ -4136,6 +4189,9 @@ impl Host for Os {
 
     fn chdir(&mut self, path: &str) -> Result<(), HostError> {
         let abs = shell_core::resolve(&self.cwd_path, path.as_bytes()).map_err(|_| no_memory())?;
+        if self.reach(&abs).is_none() {
+            return Err(HostError::NotFound);
+        }
         let rel: &[u8] = &abs[1..]; // without the leading slash
         let want = rights::READ | rights::ENUMERATE;
         let opened = if rel.is_empty() {
@@ -4334,6 +4390,8 @@ pub fn app_main() -> i32 {
         resumed_job: None,
         session_env: Vec::new(),
         confined: Vec::new(),
+        entered: Vec::new(),
+        last_block: 0,
         raw: false,
         interrupt: false,
         late_interrupt: false,
