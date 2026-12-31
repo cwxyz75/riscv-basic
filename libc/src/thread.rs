@@ -1208,6 +1208,11 @@ impl StreamLock {
         unsafe { &*core::ptr::addr_of!((*self.0.get()).state) }
     }
 
+    /// The id the word names (0: free).
+    pub(crate) fn owner(&self) -> u64 {
+        self.word().load(Ordering::Relaxed) & OWNER_MASK
+    }
+
     /// Whether the thread `tid` holds it.
     #[inline]
     pub(crate) fn mine(&self, tid: u64) -> bool {

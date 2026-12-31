@@ -547,6 +547,14 @@ pub unsafe extern "C" fn ftrylockfile(f: *mut File) -> c_int {
     }
 }
 
+/// Test hook: the id the stream's lock word names (0: free). A word left naming a thread of another process is taken from it as from a
+/// dead owner, so no call shows it.
+#[no_mangle]
+unsafe extern "C" fn __os_stream_owner(f: *mut File) -> u64 {
+    // SAFETY: the program's stream.
+    unsafe { lock_of(f).owner() }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn funlockfile(f: *mut File) {
     let _entry = crate::sig::enter();
