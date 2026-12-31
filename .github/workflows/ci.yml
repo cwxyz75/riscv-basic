@@ -2242,6 +2242,8 @@ jobs:
         run: |
           OS_SMP=2 python3 scripts/s4e_shell_test.py target/os-interactive/riscv64gc-unknown-none-elf/debug/kernel --part 4
           OS_SMP=4 python3 scripts/s4e_shell_test.py target/os-interactive/riscv64gc-unknown-none-elf/debug/kernel --part 4
+      - name: The terminal session scripts, each with its control (the repl image; TESTING.md, "Budgets")
+        run: make os-session-scripts
 
   # If the harness itself changed (scripts/os_boot_test.py or the Makefile), prove it still sees a failure: a kernel built with a
   # deliberate fault must fail the boot test. Its own job, so its minutes do not come out of the smoke job's budget.

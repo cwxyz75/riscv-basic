@@ -1420,6 +1420,10 @@ def sec_cwd(s):
     run("busybox mkdir n0", *refused("n0"), what="nothing is made at the root")
     run("busybox mkdir tmp/t18-root", what="and what lies under it in /tmp is written")
     run("busybox rm -r tmp/t18-root", what="and removed")
+    run('confine { "/mnt/store": "r" } do confine { "/mnt/store": "rw" } do ls end end', "sh: confine: permission denied", what="nor a volume an outer block granted read-only")
+    run('confine { "/mnt": "r" } do confine { "/mnt/store": "r" } do ls end end', "sh: confine: permission denied", what="nor a volume through `/mnt`, which holds none")
+    run('confine { "/": "r" } do confine { "/mnt/store": "r" } do ls end end', "sh: confine: permission denied", what="... nor through `/`")
+    run('confine { "/mnt/store": "rw" } do confine { "/mnt/store": "r" } do echo narrowed end end', "narrowed", what="and a volume may still be narrowed")
     # `/home` is part of the boot image: refused to all
     run("cd /home", what="cd to /home")
     run("ns", rights("r"), what="ns: a read-only place is mounted read-only")
