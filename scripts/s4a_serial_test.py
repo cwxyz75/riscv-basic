@@ -99,9 +99,20 @@ class Session:
                            f"got {got[:120]!r} ({len(got)} bytes)")
 
 
+def print_failures(session):
+    """Every verdict that failed and every panic seen so far, each with the lines before it: a failing test reports long before the
+    script looks at `##DONE`, so the last lines do not name it (T424)."""
+    seen = session.seen
+    for i, line in enumerate(seen):
+        if (line.startswith(b"##TEST ") and b" FAIL" in line) or line.startswith(b"##PANIC"):
+            for l in seen[max(0, i - 5):i + 1]:
+                print(f"  seen: {l[:300]}")
+
+
 def fail(session, msg):
     print(f"s4a serial test FAILED: {msg}")
     print(f"last lines: {[l[:80] for l in session.seen[-8:]]}")
+    print_failures(session)
     session.p.kill()
     sys.exit(1)
 

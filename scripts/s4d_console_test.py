@@ -26,6 +26,7 @@ import s4a_serial_test as base  # noqa: E402
 def fail(session, msg):
     print(f"s4d console test FAILED: {msg}")
     print(f"last lines: {[l[:80] for l in session.seen[-8:]]}")
+    base.print_failures(session)
     session.p.kill()
     sys.exit(1)
 
