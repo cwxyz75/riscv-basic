@@ -1,97 +1,120 @@
-//! What a thread has on its stacks that a signal handler can leave: one chain of **levels**, the waits and the handlers, and the rules
-//! that say what the thread's marks are wherever control goes. The library keeps each record on the stack of the code that makes it
-//! and links it here; every mark is put back as a whole value that a level carries, never counted up and down.
+//! What a thread has on its stacks that a signal handler can leave, the **levels**: the waits and the handlers. The library keeps the
+//! record of each in the frame of the code that makes it (its **master** copy), and enters a copy in the thread's **table** only when
+//! a handler is about to run over it. Every mark is put back as a whole value that a level carries, never counted up and down. The
+//! table is only for looking at what lies below; nothing that a return needs is only there.
 //!
 //! The rules:
-//! 1. **A handler returns to its context** ([`handler_returns`], `same`): the marks are those the context was taken with, and the
-//!    chain is what it was then.
-//! 2. **A handler returns elsewhere** (not `same`): where it goes is, in this order: a live handler's own context (a switch to an outer
-//!    one: that context's state, nothing under it left); else, if the context was taken in a wait, past that wait, which is left for
-//!    good; else the context's own state (the code gone to is at that level, and may come back).
-//! 3. **A wait says what the thread is whenever its own code runs** ([`wait_runs`]), and finds there whether it was left.
+//! 1. **A handler returns to its context** ([`handler_returns`], `pc` and `sp` as taken): the marks are those the context was taken
+//!    with, plus the handler's own mark in the call's history.
+//! 2. **A handler returns elsewhere**: where it goes is, in this order: another live handler's context (a switch to an outer one:
+//!    that context's state); else, if the context was taken in a wait, past that call, which is left for good; else, if it was taken
+//!    inside a library function and `sp` is unchanged, on in that function (a fault's handler that steps over an instruction); else
+//!    the program's own code.
+//! 3. **A wait's code, however control came to it**, looks whether its call was left, and if not takes its level out of the table
+//!    ([`wait_runs`]). Its words are already its own: rules 1 and 2 put them back whole.
 //! 4. **A level below the running stack pointer, on the same stack, is gone** ([`prune`]), and so is one on the alternate stack while
-//!    the code is not: the one cure for a jump for good that nothing saw.
+//!    the code is not. A level gone leaves the table; a handler of it that returns after all still returns by its master.
 //!
-//! A `longjmp` is [`jump`]: the waits above where it goes are left.
+//! A `longjmp` is [`jump`]: it prunes, and the calls whose waits go are left.
 //!
-//! **A handler whose first instruction has not run** (`started` false) is looked through by rule 2: a context taken then was, to the
-//! program, taken where that handler's was.
+//! **A handler whose first instruction has not run** is looked through: a context taken then was, to the program, taken where that
+//! handler's was ([`deliver`]).
 
-/// No level.
-pub const NONE: usize = 0;
-
-/// What the thread's words say of the code that runs.
+/// What says where the code that runs is. Put back whole.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct Marks {
+pub struct Place {
     /// How many library entries the code is inside.
     pub depth: u32,
-    /// The library call has had an effect.
-    pub effect: u32,
-    /// What handlers have run, for the call that is interrupted.
-    pub ran: u32,
-    /// The cancellation bits that belong to a call (at a point, acting, has moved data).
-    pub call: u32,
+    /// It is in a cancellation point.
+    pub point: bool,
+    /// The wait whose code runs (its serial; 0: none).
+    pub wait: u64,
 }
 
-/// Which stack a record or a stack pointer is on. [`Stack::Other`] is one the library cannot tell: nothing on it is ever found gone.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// What a library call has been through: it grows while the call goes on, and no rule but a return to a context sets it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct History {
+    /// What handlers have run.
+    pub ran: u32,
+    /// The call has had an effect.
+    pub effect: u32,
+    /// The cancellation bits of the call that are history: acting, has moved data.
+    pub cancel: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Marks {
+    pub place: Place,
+    pub history: History,
+}
+
+/// Which stack a record or a stack pointer is on. [`Stack::Other`] is one the library cannot tell.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Stack {
+    #[default]
     Own,
     Alternate,
     Other,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum Kind {
-    Wait {
-        /// Frames of the library that a cancellation must not skip are under whatever runs above this wait.
-        holds_frames: bool,
-        /// A kept call's place is taken.
-        slot: bool,
-        /// A wait under a mask of its own: the mask it puts back.
-        put_back: Option<u64>,
-        /// The marks while the wait's own code runs.
-        own: Marks,
-        /// The marks of the code at the level under, if this wait is left for good.
-        before: Marks,
-    },
-    Handler {
-        /// Its first instruction has run.
-        started: bool,
-        /// The marks when its context was taken.
-        taken: Marks,
-        /// The context's `pc` and `sp`, which tell it from every other live one.
-        pc: u64,
-        sp: u64,
-    },
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Level {
-    pub kind: Kind,
-    /// The level this one was linked over ([`NONE`]: none).
-    pub under: usize,
+/// A wait: a server call's, a library lock's or condition's, a sleep's.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Wait {
+    /// Unique in the thread, never used again (never 0).
+    pub serial: u64,
+    /// The serial of the outermost wait of the same public call (its own, if it is that one): left together.
+    pub call: u64,
+    /// Frames of the library that a cancellation must not skip are under whatever runs above this wait.
+    pub holds_frames: bool,
+    /// A kept call's place is taken.
+    pub slot: bool,
+    /// The call waits under a mask of its own: the mask it puts back.
+    pub put_back: Option<u64>,
+    /// Where the wait's own code is.
+    pub own: Place,
     /// Where the record lies.
     pub stack: Stack,
     pub at: u64,
 }
 
-/// The records, wherever they are kept. **They must stay readable after the code that made them is gone**: a jump nothing saw leaves
-/// records in the chain whose stack has been written over since, so a record cannot live only on the stack it speaks of.
-pub trait Chain {
-    fn level(&self, id: usize) -> Level;
-    /// The wait `id` is left for good: its code must not go on.
-    fn leave(&mut self, id: usize);
-    /// Rule 4 found `id` gone (`true`), or its code runs after all (`false`). A level gone is passed over by every look.
-    fn set_gone(&mut self, id: usize, gone: bool);
-    fn gone(&self, id: usize) -> bool;
+/// A handler that runs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Handler {
+    pub serial: u64,
+    /// Its first instruction has run.
+    pub started: bool,
+    /// The marks when its context was taken.
+    pub taken: Marks,
+    /// The call whose wait the context was taken in (0: none).
+    pub in_call: u64,
+    /// The context's `pc` and `sp`, which tell it from every other live one.
+    pub pc: u64,
+    pub sp: u64,
+    /// Where the record lies.
+    pub stack: Stack,
+    pub at: u64,
 }
 
-/// Where the thread is after a transfer: the level on top and what its words say.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct State {
-    pub top: usize,
-    pub marks: Marks,
+#[derive(Clone, Copy, Debug)]
+pub enum Level {
+    Wait(Wait),
+    Handler(Handler),
+}
+
+/// The thread's table: the levels that have a handler running over them, the handlers included, the oldest first.
+pub trait Table {
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn get(&self, i: usize) -> Level;
+    fn set(&mut self, i: usize, level: Level);
+    /// Keep the first `n`.
+    fn truncate(&mut self, n: usize);
+    /// The table has room ([`deliver`] is called only with room for two).
+    fn push(&mut self, level: Level);
+    /// The call whose outermost wait is `call` is left for good: its code must not go on. (Said in its master record.)
+    fn leave(&mut self, call: u64);
 }
 
 /// A fault planted by the model's test, to see that it is caught. The library passes [`Fault::None`].
@@ -99,14 +122,12 @@ pub struct State {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fault {
     None,
-    /// A changed `pc` takes the context's marks and level, though it was taken in a wait.
+    /// A changed `pc` goes on in the wait its context was taken in.
     KeepsTheWait,
-    /// The wait is left but not told.
+    /// The call is left but not told.
     DoesNotTell,
     /// A handler that has not started is not looked through.
     SeesUnstarted,
-    /// Only one unstarted handler is looked through.
-    LooksThroughOne,
     /// A switch to an outer context is not recognised.
     NoSwitch,
     /// Contexts are told apart by their `pc` alone.
@@ -115,211 +136,213 @@ pub enum Fault {
     NoPrune,
     /// Levels on the alternate stack stay though the code is off it.
     KeepsAlternate,
-    /// Leaving a wait keeps the marks the wait had.
-    KeepsOwnMarks,
-    /// Of a call's waits, one over another, only the upper is left.
-    LeavesOneWait,
-    /// A jump does not tell the waits it passes.
+    /// Only a stop or a new level prunes, not the transfer itself.
+    PrunesLate,
+    /// A return to the context drops the call's history.
+    DropsHistory,
+    /// A wait's code leaves its level in the table.
+    WaitKeepsEntry,
+    /// A jump does not leave the calls whose waits go.
     JumpDoesNotTell,
+    /// A step over an instruction inside a library function leaves the function.
+    StepLeaves,
 }
 
-/// Rule 4: the code that runs is at `sp` on `stack`. Every level below it on that stack is gone, and, where the code is not on the
-/// alternate stack, so is every level on that one (the next signal for it starts at its top). Each level goes by itself: what was
-/// linked over a level gone may be live (a record left on the alternate stack lies under a call made since on the thread's own).
-pub fn prune(c: &mut impl Chain, top: usize, stack: Stack, sp: u64, fault: Fault) {
-    if stack == Stack::Other || fault == Fault::NoPrune {
+fn is_gone(at: u64, on: Stack, stack: Stack, sp: u64, fault: Fault) -> bool {
+    (on == stack && stack != Stack::Other && at < sp)
+        || (on == Stack::Alternate && stack != Stack::Alternate && fault != Fault::KeepsAlternate)
+}
+
+/// Rule 4: the code that runs is at `sp` on `stack`: the levels gone leave the table. `leaving`: their calls are left (a jump).
+pub fn prune(t: &mut impl Table, stack: Stack, sp: u64, leaving: bool, fault: Fault) {
+    if fault == Fault::NoPrune {
         return;
     }
-    let mut id = top;
-    while id != NONE {
-        let l = c.level(id);
-        let off_alternate =
-            stack == Stack::Own && l.stack == Stack::Alternate && fault != Fault::KeepsAlternate;
-        if (l.stack == stack && l.at < sp) || off_alternate {
-            c.set_gone(id, true);
-        }
-        id = l.under;
-    }
-}
-
-/// The level a context taken with `top` on top was, to the program, taken at.
-pub fn seen_from(c: &impl Chain, top: usize, fault: Fault) -> usize {
-    let mut id = top;
-    let mut looked = false;
-    while id != NONE {
-        let l = c.level(id);
-        if !c.gone(id) {
-            match l.kind {
-                Kind::Handler { started: false, .. }
-                    if fault != Fault::SeesUnstarted
-                        && !(looked && fault == Fault::LooksThroughOne) =>
-                {
-                    looked = true
-                }
-                _ => break,
+    let mut kept = 0;
+    for i in 0..t.len() {
+        let l = t.get(i);
+        let (at, on) = match l {
+            Level::Wait(w) => (w.at, w.stack),
+            Level::Handler(h) => (h.at, h.stack),
+        };
+        if is_gone(at, on, stack, sp, fault) {
+            if let (true, Level::Wait(w)) = (leaving, l) {
+                t.leave(w.call);
             }
-        }
-        id = l.under;
-    }
-    id
-}
-
-/// The waits from `from` down to `to`, which stays, are left.
-fn leave_above(c: &mut impl Chain, from: usize, to: usize) {
-    let mut id = from;
-    while id != NONE && id != to {
-        let l = c.level(id);
-        if matches!(l.kind, Kind::Wait { .. }) {
-            c.leave(id);
-        }
-        id = l.under;
-    }
-}
-
-/// Rules 1 and 2: the handler of the level `h` has returned, and its context's `pc` and `sp` are these. `h` need not be linked still
-/// (a record that was pruned returns as any does).
-pub fn handler_returns(c: &mut impl Chain, h: usize, pc: u64, sp: u64, fault: Fault) -> State {
-    let l = c.level(h);
-    let Kind::Handler {
-        taken,
-        pc: was_pc,
-        sp: was_sp,
-        ..
-    } = l.kind
-    else {
-        unreachable!("a handler's return");
-    };
-    let same = |a: u64, b: u64| pc == a && (sp == b || fault == Fault::PcOnly);
-    let as_taken = State {
-        top: l.under,
-        marks: taken,
-    };
-    if same(was_pc, was_sp) {
-        return as_taken;
-    }
-    // (a live handler's context: a switch to it)
-    let mut id = l.under;
-    while id != NONE && fault != Fault::NoSwitch {
-        let o = c.level(id);
-        if let Kind::Handler {
-            taken,
-            pc: a,
-            sp: b,
-            ..
-        } = o.kind
-        {
-            if same(a, b) && !c.gone(id) {
-                if fault != Fault::DoesNotTell {
-                    leave_above(c, l.under, o.under);
-                }
-                return State {
-                    top: o.under,
-                    marks: taken,
-                };
-            }
-        }
-        id = o.under;
-    }
-    let w = seen_from(c, l.under, fault);
-    if w == NONE || fault == Fault::KeepsTheWait {
-        return as_taken;
-    }
-    let mut o = c.level(w);
-    if !matches!(o.kind, Kind::Wait { .. }) {
-        return as_taken;
-    }
-    // (waits linked one over another are one call's: it is left whole)
-    while o.under != NONE
-        && fault != Fault::LeavesOneWait
-        && matches!(c.level(o.under).kind, Kind::Wait { .. })
-    {
-        o = c.level(o.under);
-    }
-    let Kind::Wait { own, before, .. } = o.kind else {
-        unreachable!("the levels of a call's waits");
-    };
-    if fault != Fault::DoesNotTell {
-        leave_above(c, l.under, o.under);
-    }
-    State {
-        top: o.under,
-        marks: if fault == Fault::KeepsOwnMarks {
-            own
         } else {
-            before
-        },
+            t.set(kept, l);
+            kept += 1;
+        }
     }
+    t.truncate(kept);
 }
 
-/// Rule 3: the code of the wait `w` runs, however control came back to it. The answer is what the thread is; the caller first looks
-/// whether the wait was left.
-pub fn wait_runs(c: &mut impl Chain, w: usize) -> State {
-    let Kind::Wait { own, .. } = c.level(w).kind else {
-        unreachable!("a wait's code");
+fn find(t: &impl Table, serial: u64) -> Option<usize> {
+    (0..t.len()).rev().find(|&i| match t.get(i) {
+        Level::Wait(w) => w.serial == serial,
+        Level::Handler(h) => h.serial == serial,
+    })
+}
+
+/// A handler is to run over the code at `sp` on `stack`, whose words are `now`; `wait` is the record of the wait `now.place.wait`
+/// names. `new` has its `serial`, `pc`, `sp`, `stack` and `at`. The answer is its record, entered in the table with what it needs
+/// there; the handler's code starts with clean words.
+pub fn deliver(
+    t: &mut impl Table,
+    now: &mut Marks,
+    wait: Option<Wait>,
+    stack: Stack,
+    sp: u64,
+    mut new: Handler,
+    fault: Fault,
+) -> Handler {
+    prune(t, stack, sp, false, fault);
+    // (a context taken before a handler's first instruction was, to the program, taken where that handler's was: what each
+    // unstarted one says is inherited, so the top one says it for all)
+    let unstarted = match t.len().checked_sub(1).map(|i| t.get(i)) {
+        Some(Level::Handler(h)) if !h.started && fault != Fault::SeesUnstarted => Some(h.in_call),
+        _ => None,
     };
-    c.set_gone(w, false);
-    State { top: w, marks: own }
+    let in_call = unstarted.unwrap_or_else(|| match wait {
+        Some(w) if w.serial == now.place.wait => {
+            if find(t, w.serial).is_none() {
+                t.push(Level::Wait(w));
+            }
+            w.call
+        }
+        _ => 0,
+    });
+    new.started = false;
+    new.taken = *now;
+    new.in_call = in_call;
+    t.push(Level::Handler(new));
+    *now = Marks::default();
+    new
 }
 
-/// A `longjmp` to code that ran with `to` on top and these marks: the waits passed are left. (A chain that does not hold `to`, the
-/// jump of a program's own threads between their stacks, leaves nothing.)
-pub fn jump(c: &mut impl Chain, top: usize, to: usize, marks: Marks, fault: Fault) -> State {
-    let mut id = top;
-    while id != NONE && id != to {
-        id = c.level(id).under;
+/// The first instruction of the handler `serial` runs.
+pub fn starts(t: &mut impl Table, serial: u64) {
+    if let Some(i) = find(t, serial) {
+        if let Level::Handler(mut h) = t.get(i) {
+            h.started = true;
+            t.set(i, Level::Handler(h));
+        }
     }
-    if id == to && fault != Fault::JumpDoesNotTell {
-        leave_above(c, top, to);
+}
+
+/// Leave the call `call`: it is told, and its waits and all over the lowest of them leave the table.
+fn leave_call(t: &mut impl Table, call: u64, fault: Fault) {
+    if fault != Fault::DoesNotTell {
+        t.leave(call);
     }
-    State { top: to, marks }
+    let lowest = (0..t.len()).find(|&i| matches!(t.get(i), Level::Wait(w) if w.call == call));
+    if let Some(i) = lowest {
+        t.truncate(i);
+    }
+}
+
+/// Rules 1 and 2: the handler `h` (its master record) has returned, and its context's `pc`, `sp` (on `stack`) are these. `mark` is
+/// what its run adds to the history of the call it interrupted. The answer is the thread's words.
+#[allow(clippy::too_many_arguments)]
+pub fn handler_returns(
+    t: &mut impl Table,
+    h: &Handler,
+    pc: u64,
+    sp: u64,
+    stack: Stack,
+    mark: u32,
+    fault: Fault,
+) -> Marks {
+    let same = |a: u64, b: u64| pc == a && (sp == b || fault == Fault::PcOnly);
+    let taken = || {
+        let mut m = h.taken;
+        if fault == Fault::DropsHistory {
+            m.history = History::default();
+        }
+        m.history.ran |= mark;
+        m
+    };
+    // (what is over this handler is stale)
+    if let Some(i) = find(t, h.serial) {
+        t.truncate(i);
+    }
+    let marks = 'to: {
+        if same(h.pc, h.sp) {
+            break 'to taken();
+        }
+        // (a live handler's context: a switch to it)
+        if fault != Fault::NoSwitch {
+            for i in (0..t.len()).rev() {
+                let Level::Handler(o) = t.get(i) else {
+                    continue;
+                };
+                if same(o.pc, o.sp) {
+                    for j in i + 1..t.len() {
+                        if let Level::Wait(w) = t.get(j) {
+                            if fault != Fault::DoesNotTell {
+                                t.leave(w.call);
+                            }
+                        }
+                    }
+                    t.truncate(i);
+                    break 'to o.taken;
+                }
+            }
+        }
+        if h.in_call != 0 {
+            if fault == Fault::KeepsTheWait {
+                break 'to taken();
+            }
+            leave_call(t, h.in_call, fault);
+            break 'to Marks::default();
+        }
+        if h.taken.place.depth > 0 && sp == h.sp && fault != Fault::StepLeaves {
+            break 'to taken();
+        }
+        Marks::default()
+    };
+    // (the code gone to says what is gone, before it can go further down)
+    if fault != Fault::PrunesLate {
+        prune(t, stack, sp, false, fault);
+    }
+    marks
+}
+
+/// Rule 3: the code of the wait `w` runs, its call not left (the caller looks first). Nothing is over it any more.
+pub fn wait_runs(t: &mut impl Table, now: &Marks, w: &Wait, fault: Fault) {
+    debug_assert!(fault != Fault::None || now.place == w.own, "a wait's words");
+    if fault == Fault::WaitKeepsEntry {
+        return;
+    }
+    if let Some(i) = find(t, w.serial) {
+        t.truncate(i);
+    }
+}
+
+/// A `longjmp` to code at `sp` on `stack` that ran with these words: the levels gone go, and their calls are left.
+pub fn jump(t: &mut impl Table, stack: Stack, sp: u64, marks: Marks, fault: Fault) -> Marks {
+    prune(t, stack, sp, fault != Fault::JumpDoesNotTell, fault);
+    marks
+}
+
+fn waits(t: &impl Table) -> impl Iterator<Item = Wait> + '_ {
+    (0..t.len()).filter_map(|i| match t.get(i) {
+        Level::Wait(w) => Some(w),
+        Level::Handler(_) => None,
+    })
 }
 
 /// Whether a wait whose frames a cancellation must not skip lies under what runs.
-pub fn holds_frames(c: &impl Chain, top: usize) -> bool {
-    walk(c, top).any(|l| {
-        matches!(
-            l.kind,
-            Kind::Wait {
-                holds_frames: true,
-                ..
-            }
-        )
-    })
+pub fn holds_frames(t: &impl Table) -> bool {
+    waits(t).any(|w| w.holds_frames)
 }
 
 /// The kept calls' places taken.
-pub fn slots(c: &impl Chain, top: usize) -> usize {
-    walk(c, top)
-        .filter(|l| matches!(l.kind, Kind::Wait { slot: true, .. }))
-        .count()
+pub fn slots(t: &impl Table) -> usize {
+    waits(t).filter(|w| w.slot).count()
 }
 
-/// The mask a context taken with `top` on top says is to be put back: that of the nearest wait under a mask of its own, with no
-/// started handler in between.
-pub fn put_back(c: &impl Chain, top: usize, fault: Fault) -> Option<u64> {
-    for l in walk(c, seen_from(c, top, fault)) {
-        match l.kind {
-            Kind::Wait {
-                put_back: Some(m), ..
-            } => return Some(m),
-            Kind::Wait { .. } => {}
-            Kind::Handler { .. } => break,
-        }
-    }
-    None
-}
-
-/// The levels from `top` down that are not gone.
-fn walk<'a>(c: &'a impl Chain, top: usize) -> impl Iterator<Item = Level> + 'a {
-    let mut id = top;
-    core::iter::from_fn(move || {
-        while id != NONE {
-            let (here, l) = (id, c.level(id));
-            id = l.under;
-            if !c.gone(here) {
-                return Some(l);
-            }
-        }
-        None
-    })
+/// The masks that the calls under what runs will put back, together.
+pub fn masked(t: &impl Table) -> u64 {
+    waits(t).filter_map(|w| w.put_back).fold(0, |a, m| a | m)
 }
