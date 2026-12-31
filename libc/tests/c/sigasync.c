@@ -1055,10 +1055,31 @@ static void walk_jumped_out_of(void) {
 }
 #endif
 
+// The message of `getopt` to a standard error whose pipe is full: the same, under the parser's own lock.
+static void getopt_blocked(void) {
+    int p[2], filled = full_pipe(p), was = dup(2);
+    CHECK(was >= 0 && dup2(p[1], 2) == 2 && close(p[1]) == 0);
+    catch_heard(SA_RESTART);
+    atomic_store(&heard, 0);
+    flusher = pthread_self();
+    drain_fd = p[0];
+    drain_filled = filled;
+    pthread_t t;
+    CHECK(pthread_create(&t, 0, signal_then_drain, 0) == 0);
+    char a0[] = "prog", a1[] = "-q", *argv[] = {a0, a1, 0};
+    int got = getopt(2, argv, "a");
+    CHECK(dup2(was, 2) == 2 && close(was) == 0);
+    CHECK(pthread_join(t, 0) == 0);
+    CHECK(close(p[0]) == 0);
+    printf("getopt's message to a full standard error, a handler with SA_RESTART: ran while blocked %d, answered %c, said %d\n",
+           ran_blocked, got, drain_after > 0);
+}
+
 static void fflush_cases(void) {
     flush_blocked(SA_RESTART);
     flush_blocked(0);
     exit_blocked();
+    getopt_blocked();
 #ifndef STANDALONE
     walk_changes();
     walk_jumped_out_of();

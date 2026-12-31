@@ -281,6 +281,8 @@ pub unsafe extern "C" fn getopt(
             None => None,
         };
         if let Some(m) = msg {
+            // (nobody may be reading: no lock of the library's is held while it is written)
+            drop(st);
             write(2, m.as_ptr() as *const c_void, m.len());
         }
     }
@@ -395,6 +397,8 @@ pub unsafe extern "C" fn getopt_long(
         };
         if let Some(m) = msg {
             let full = alloc::format!("{}: {m}\n", alloc::string::String::from_utf8_lossy(prog));
+            // (nobody may be reading: no lock of the library's is held while it is written)
+            drop(st);
             write(2, full.as_ptr() as *const c_void, full.len());
         }
     }

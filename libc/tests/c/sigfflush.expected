@@ -1,3 +1,4 @@
 fflush(NULL) on a full pipe, a handler with SA_RESTART: ran while blocked 1, answered 0, EINTR 0, arrived 1000, in order 1
 fflush(NULL) on a full pipe, a handler without SA_RESTART: ran while blocked 1, answered -1, EINTR 1, arrived 0, in order 1
 exit on a full pipe, a handler with SA_RESTART: ran while blocked 1, ended 1, arrived 1000, in order 1
+getopt's message to a full standard error, a handler with SA_RESTART: ran while blocked 1, answered ?, said 1
