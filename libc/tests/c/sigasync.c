@@ -855,6 +855,7 @@ static FILE *full_stream(int p[2], int *filled) {
 }
 
 // Reads `fd` to its end: the bytes after the `filled` zeros, and whether they are the payload's in order.
+static char drain_tail[4];
 static int drain_payload(int fd, int filled, int *whole) {
     char in[4096];
     int got = 0, after = 0;
@@ -863,6 +864,8 @@ static int drain_payload(int fd, int filled, int *whole) {
         for (ssize_t i = 0; i < n; i++, got++) {
             if (got < filled)
                 continue;
+            memmove(drain_tail, drain_tail + 1, 2);
+            drain_tail[2] = in[i];
             if (in[i] != payload_byte(got - filled))
                 *whole = 0;
             after++;
@@ -1009,6 +1012,37 @@ static void walk_changes(void) {
     CHECK(close(p[0]) == 0 && close(older[0]) == 0 && close(gone_pipe[0]) == 0);
 }
 
+// A handler writes the stream out itself, and adds to it, while the walk is writing a copy of it: the walk takes nothing out of what is new.
+static FILE *refilled;
+static void on_refill(int sig) {
+    (void)sig;
+    atomic_store(&heard, 1);
+    CHECK(fflush(refilled) == 0);
+    CHECK(fputs("xyz", refilled) >= 0);
+}
+
+static void walk_refilled(void) {
+    int p[2], filled;
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_handler = on_refill;
+    a.sa_flags = SA_RESTART;
+    CHECK(sigaction(SIGUSR1, &a, 0) == 0);
+    refilled = full_stream(p, &filled);
+    atomic_store(&heard, 0);
+    flusher = pthread_self();
+    drain_fd = p[0];
+    drain_filled = filled;
+    pthread_t t;
+    CHECK(pthread_create(&t, 0, signal_then_drain, 0) == 0);
+    CHECK(fflush(0) == 0);
+    CHECK(fclose(refilled) == 0);
+    CHECK(pthread_join(t, 0) == 0);
+    // (what the handler added arrives, after the rest)
+    CHECK(drain_after >= PAYLOAD + 3 && strcmp(drain_tail, "xyz") == 0);
+    CHECK(close(p[0]) == 0);
+}
+
 static sigjmp_buf out_of_flush;
 static void on_jump(int sig) {
     (void)sig;
@@ -1083,6 +1117,7 @@ static void fflush_cases(void) {
 #ifndef STANDALONE
     walk_changes();
     walk_jumped_out_of();
+    walk_refilled();
 #endif
 }
 

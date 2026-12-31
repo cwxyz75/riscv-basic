@@ -39,6 +39,8 @@ pub struct File {
     /// Which opening of this record this is (heap streams, from 1, never twice); 0 once closed, and for the static ones. A record is never
     /// given back to the heap, only to [`OpenList::free`]: whoever holds a pointer and a number can tell whether the stream is still there.
     seq: u64,
+    /// How many times bytes have left the output buffer: a walk that was writing a copy takes them out only if nothing else has.
+    taken: u64,
 }
 
 impl File {
@@ -56,6 +58,7 @@ impl File {
             next: core::ptr::null_mut(),
             popen_pid: 0,
             seq: 0,
+            taken: 0,
         }
     }
 
@@ -95,11 +98,13 @@ impl File {
             if n <= 0 {
                 self.flags |= F_ERR;
                 self.wlen = 0;
+                self.taken += 1;
                 return false;
             }
             done += n as usize;
         }
         self.wlen = 0;
+        self.taken += 1;
         true
     }
 
@@ -389,7 +394,7 @@ unsafe fn flush_apart(f: *mut File, seq: u64) -> bool {
     // the bytes that were there at the first look: what is added after is not this flush's, or a busy writer would keep it for ever
     let mut left = usize::MAX;
     loop {
-        let (fd, n) = {
+        let (fd, n, taken) = {
             let _list = OPEN.lock();
             if (*f).seq != seq {
                 return true;
@@ -400,15 +405,17 @@ unsafe fn flush_apart(f: *mut File, seq: u64) -> bool {
                 return true;
             }
             core::ptr::copy_nonoverlapping((*f).buf, copy, n);
-            ((*f).fd, n)
+            ((*f).fd, n, (*f).taken)
         };
         let done = fd::write(fd, copy as *const c_void, n);
         let _list = OPEN.lock();
-        let open = (*f).seq == seq;
+        // (closed, or written out by another thread or a handler meanwhile: what is in the buffer now is not what was copied)
+        let open = (*f).seq == seq && (*f).taken == taken;
         if done <= 0 {
             if open {
                 (*f).flags |= F_ERR;
                 (*f).wlen = 0;
+                (*f).taken += 1;
             }
             return false;
         }
@@ -421,6 +428,7 @@ unsafe fn flush_apart(f: *mut File, seq: u64) -> bool {
             core::ptr::copy((*f).buf.add(done), (*f).buf, kept);
         }
         (*f).wlen = kept;
+        (*f).taken += 1;
         left -= done;
     }
 }
@@ -549,6 +557,7 @@ fn adopt(n: c_int, fl: u32) -> *mut File {
             next: list.head,
             popen_pid: 0,
             seq: list.seq,
+            taken: 0,
         });
         if !list.head.is_null() {
             (*list.head).prev = p;
