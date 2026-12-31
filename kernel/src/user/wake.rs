@@ -321,7 +321,9 @@ pub fn max_harts_in_user_mode() -> usize {
 }
 
 pub fn reset_user_mode_high_water() {
-    USER_MAX.store(USER_NOW.load(Ordering::SeqCst), Ordering::SeqCst);
+    // (cleared first, then raised: a hart that enters between a load of `USER_NOW` and a plain store of it would have its count overwritten)
+    USER_MAX.store(0, Ordering::SeqCst);
+    USER_MAX.fetch_max(USER_NOW.load(Ordering::SeqCst), Ordering::SeqCst);
 }
 
 /// The `time` counter when a whole process last began to end (the kill-latency test).
