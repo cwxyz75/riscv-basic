@@ -71,9 +71,9 @@ static void take(int sig, siginfo_t *si, void *p) {
     got.ss_size = u->uc_stack.ss_size;
     got.record = 1;
 #ifdef OS_ONLY
-    // (s0 is a frame record at the point the context is of: the return address below it is the context's `ra`)
+    // (the point the context is of is a return point of the library's: `ra` says so too, and `s0` is a frame record above `sp`)
     uintptr_t s0 = u->uc_mcontext.__gregs[8];
-    got.record = s0 > got.sp && s0 - got.sp < 65536 && ((uintptr_t *)s0)[-1] == u->uc_mcontext.__gregs[1];
+    got.record = s0 > got.sp && s0 - got.sp < 65536 && u->uc_mcontext.__gregs[1] == u->uc_mcontext.__gregs[0];
 #endif
     if (edit_mask) {
         edit_mask = 0;
@@ -305,7 +305,18 @@ static void send_out_of_the_wait(int sig, siginfo_t *si, void *p) {
 
 static void jumped(const char *what, pid_t p) {
     int status = 0;
-    CHECK(p > 0 && waitpid(p, &status, 0) == p);
+    pid_t got_it = 0;
+    CHECK(p > 0);
+    // (a child that hangs is ended and named: nothing here is to wait for ever)
+    for (int i = 0; i < 10000 && !(got_it = waitpid(p, &status, WNOHANG)); i++)
+        usleep(1000);
+    if (!got_it) {
+        printf("%s: hung\n", what);
+        kill(p, SIGKILL);
+        CHECK(waitpid(p, &status, 0) == p);
+        return;
+    }
+    CHECK(got_it == p);
     printf("%s: ended %d\n", what, WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status));
 }
 
@@ -541,11 +552,12 @@ static int until(volatile int *word, int value) {
     return *word >= value;
 }
 // `at_server`: wait until the call the thread is to be interrupted in is where it blocks.
-static void left_for_good(const char *what, void (*call)(void), void (*at_server)(void)) {
+static void left_for_good(const char *what, void (*setup)(void), void (*call)(void), void (*at_server)(void)) {
     fflush(stdout);
     pid_t p = fork();
     if (p == 0) {
         pthread_t t;
+        setup();
         set_handler(go_away);
         CHECK(signal(SIGUSR2, on_reach) != SIG_ERR);
         away_left = AWAY;
@@ -574,6 +586,7 @@ static void left_for_good(const char *what, void (*call)(void), void (*at_server
     }
     jumped(what, p);
 }
+static void nothing(void) {}
 static void in_pause(void) { pause(); }
 static void asleep(void) { usleep(30000); }
 
@@ -638,19 +651,13 @@ static void *call_the_server(void *a) {
     return a;
 }
 static void detour(void) {}
-static void call_and_come_back(int sig, siginfo_t *si, void *p) {
-    (void)sig, (void)si;
-    ucontext_t *u = p;
-    u->uc_mcontext.__gregs[1] = UC_PC(u); // (`detour` returns to where the signal was taken)
-    UC_PC(u) = (uintptr_t)detour;
-}
-// (and one that leaves `ra` alone, whose function returns where that points)
+// An injected call (`inject`), and one that leaves `ra` alone, whose function returns where that points.
 static void call_with_ra_alone(int sig, siginfo_t *si, void *p) {
     (void)sig, (void)si;
     UC_PC((ucontext_t *)p) = (uintptr_t)detour;
 }
 static int come_back(void) {
-    void (*handlers[2])(int, siginfo_t *, void *) = {call_and_come_back, call_with_ra_alone};
+    void (*handlers[2])(int, siginfo_t *, void *) = {inject, call_with_ra_alone};
     for (int i = 0; i < 2; i++) {
         fflush(stdout);
         pid_t p = fork();
@@ -668,7 +675,6 @@ static int come_back(void) {
         jumped("came back into a wait", p);
     }
     // (and into a call a server has, where the signal thread's frame may be what the handler was given)
-    CHECK(__os_test_channel(ends) == 0);
     for (int i = 0; i < 2; i++) {
         fflush(stdout);
         pid_t p = fork();
@@ -678,6 +684,7 @@ static int come_back(void) {
             a.sa_sigaction = handlers[i];
             a.sa_flags = SA_SIGINFO;
             CHECK(sigaction(SIGUSR1, &a, 0) == 0);
+            CHECK(__os_test_channel(ends) == 0);
             pthread_t t;
             CHECK(pthread_create(&t, 0, call_the_server, 0) == 0);
             has_the_call();
@@ -690,9 +697,9 @@ static int come_back(void) {
     return 0;
 }
 
+static void make_channel(void) { CHECK(__os_test_channel(ends) == 0); }
 static int away(void) {
-    CHECK(__os_test_channel(ends) == 0);
-    left_for_good("out of a server call", server_call, has_the_call);
+    left_for_good("out of a server call", make_channel, server_call, has_the_call);
     return 0;
 }
 #else
@@ -719,7 +726,7 @@ int sigctx_test(const char *what) {
     forked();
     changed_pc();
     comes_back();
-    left_for_good("out of pause", in_pause, asleep);
+    left_for_good("out of pause", nothing, in_pause, asleep);
     return 0;
 }
 
