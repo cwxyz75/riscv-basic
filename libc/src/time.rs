@@ -143,7 +143,11 @@ pub unsafe extern "C" fn strftime(
     let _entry = crate::sig::enter();
     let mut out = alloc::vec::Vec::new();
     let f = core::ffi::CStr::from_ptr(fmt).to_bytes();
-    if cfmt::time::strftime(f, &from_c(&*tm), &mut out).is_err() || out.len() + 1 > max {
+    // (`max` counts the NUL; a result that does not fit with it is 0)
+    let Some(room) = max.checked_sub(1) else {
+        return 0;
+    };
+    if cfmt::time::strftime(f, &from_c(&*tm), room, &mut out).is_err() {
         return 0;
     }
     core::ptr::copy_nonoverlapping(out.as_ptr(), buf as *mut u8, out.len());
