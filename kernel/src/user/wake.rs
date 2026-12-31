@@ -208,11 +208,11 @@ fn pay_dying_in(force: bool) -> u64 {
 /// What the destruction of one object calls for, **with no lock held** (the kernel's half of destroying: the registry cannot reach the frame database, the
 /// process table or the controllers). A frame of its own: the object is by value, and a registry object is large (KT13).
 #[inline(never)]
-pub(super) fn destroyed(obj: ipc::KObj) {
+pub(super) fn destroyed(obj: ipc::KObj, sec: &mut kcore::fbox::FBox<kcore::observe::Section>) {
     // the last handle to a pager: every wait for its pages fails, and the kernel's end of its channel goes (MM9; OMM1, M45: no `OBJ0`; the body is the
     // caller's, its waiters ended and woken, a swap area's I/O undone, the kernel's end closed under the kernel table's `HT`)
     if matches!(obj, ipc::KObj::Pager(_)) {
-        super::pagers::pager_destroyed(obj);
+        super::pagers::pager_destroyed(obj, sec);
         return;
     }
     destroyed_other(obj);

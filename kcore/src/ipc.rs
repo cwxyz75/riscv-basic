@@ -754,9 +754,6 @@ pub struct PagerObj {
     pub grants: u32,
     pub waiters: crate::pager::PagerIndex,
     pub area: Option<alloc::boxed::Box<crate::swap::Area>>,
-    /// What the close of the kernel's end needs when it cannot be made at once (HR1, `PagerClose`): set before anything can destroy the pager.
-    /// Boxed: the object's body, and so every object's cell, does not grow by it.
-    pub close: Option<crate::fbox::FBox<PagerClose>>,
 }
 
 impl core::fmt::Debug for PagerObj {
@@ -784,7 +781,6 @@ impl PagerObj {
             grants: 0,
             waiters: crate::pager::PagerIndex::new(),
             area: None,
-            close: None,
         }
     }
 }
@@ -9943,24 +9939,6 @@ pub fn payer_of(
 ) -> Result<JobId, Status> {
     crate::ipc_dev::payer_of_cells(&**reg.cells(), table, own, value)
 }
-
-/// A close of a pager's kernel end left to a kernel thread (HR1): made with the pager, so that leaving it allocates nothing and cannot fail.
-pub trait DeferredClose: Send + Sync {
-    /// Queue the close of the kernel's handle `end`; once it has run, `job` is given back what [`PagerClose::paid`] charged (`credit`).
-    fn queue(self: alloc::boxed::Box<Self>, end: Handle, job: JobId, paid: bool);
-}
-
-/// What a pager keeps for the close of its kernel end.
-#[derive(Default)]
-pub struct PagerClose {
-    /// The queued close's room (the kernel's; `None` in a host world, whose close always has its context).
-    pub later: Option<alloc::boxed::Box<dyn DeferredClose>>,
-    /// `PAGER_CLOSE_BYTES` and a use of the pager's job are held for this close, and go back when it has been made.
-    pub paid: bool,
-}
-
-/// What a pager's job pays in kernel bytes for [`PagerClose`], from the pager's creation until its kernel end is closed.
-pub const PAGER_CLOSE_BYTES: u64 = 96;
 
 /// A pager object (MM9) for pager `id`, whose request channel's kernel end is `end` (a handle in the kernel's table, which the object keeps: OSP5 item
 /// 4; its object `end_obj`), paid for by `job`, with a handle in `table`, charged to `q`.

@@ -1020,26 +1020,10 @@ pub mod faultalloc {
         NO_SECTION.load(Relaxed) == crate::thread::current().saturating_add(1)
     }
 
-    /// The memory worker does not run a queued pager close while this is set (HR1, `debug_stat` 453): a test cannot otherwise look at a close that is
-    /// queued and not yet made.
-    static CLOSES_HELD: AtomicBool = AtomicBool::new(false);
-
-    /// `debug_stat` 453 (HR1): 1 holds the queued closes back, 0 lets them run; a larger value is a handle, which arms [`take_spawn_stale`].
+    /// `debug_stat` 453 (HR1): 0 disarms [`take_spawn_stale`]; a handle arms it for the calling thread.
     pub fn test_knob(value: u64) {
-        match value {
-            0 | 1 => {
-                CLOSES_HELD.store(value != 0, Relaxed);
-                SPAWN_STALE.store(0, Relaxed);
-            }
-            _ => {
-                SPAWN_STALE_BY.store(crate::thread::current().saturating_add(1), Relaxed);
-                SPAWN_STALE.store(value, Relaxed);
-            }
-        }
-    }
-
-    pub fn closes_held() -> bool {
-        CLOSES_HELD.load(Relaxed)
+        SPAWN_STALE_BY.store(crate::thread::current().saturating_add(1), Relaxed);
+        SPAWN_STALE.store(value, Relaxed);
     }
 
     /// The handle a stale round closes, or 0, and the thread that armed it (HR1).

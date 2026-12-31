@@ -1843,12 +1843,6 @@ pub(super) fn stream_word_call(cx: &mut super::call::CallCx, seek: bool, a: [u64
 /// pager's object made the hot way.
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn pager_create_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
-    // (HR1: the room to leave the close of the kernel's end to the memory worker, made while a refusal is still a plain failure)
-    let mut close = crate::deferred::PagerCloseNode::try_new()
-        .and_then(|node| ksys::pager::close_room(Some(node)).ok().flatten());
-    if close.is_none() {
-        return Err((Status::NoMemory, None, None));
-    }
     let was = irq::save_and_disable();
     let r = {
         let (mut objs, caller) = cx.split();
@@ -1858,7 +1852,7 @@ pub(super) fn pager_create_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Re
             (caller.handles, caller.job),
             super::ktable(),
             &mut kmem::lazy_jobs(),
-            (a, &mut close),
+            a,
         )
     };
     irq::restore(was);

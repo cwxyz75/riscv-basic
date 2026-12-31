@@ -1379,3 +1379,36 @@ fn a_threads_own_section_keeps_its_rooms_asleep_and_chains_every_wake() {
     let a = s.answer();
     assert!(a.gone().capacity() >= OWN_NOTES && a.release().capacity() >= OWN_NOTES);
 }
+
+/// HR2: the close of a channel end needs no room in the section it runs on. Closed on a thread's own section (room for `OWN_NOTES` notes and no thread id),
+/// with far more threads waiting on the peer than that: every one is on the answer's chain, and the close leaves no note and no reference behind. This is
+/// what lets a destroyed pager's kernel end be closed on the payment's section, whatever section that is.
+#[test]
+fn a_close_on_a_threads_own_section_wakes_more_waiters_than_it_has_room_for() {
+    use kcore::observe::{Section, OWN_NOTES};
+    // (the host registry has 64 wait records)
+    const WAITERS: u64 = 60;
+    let mut w = World::new(true);
+    let (a, b) = channel_create(&mut w.reg.cx(), &mut w.tables[0]).unwrap();
+    let obj = w.tables[0].get(a).unwrap().obj;
+    let via = Via {
+        table: w.tables[0].id(),
+        handle: a.0,
+    };
+    for t in 1..=WAITERS {
+        w.reg.cx().obs_admit(t).unwrap();
+        assert!(w
+            .reg
+            .cx()
+            .obs_register(t, obj, ObsKind::Mask(signals::PEER_CLOSED), via)
+            .unwrap());
+    }
+    let mut own = Section::new_own().expect("memory");
+    w.tables[0]
+        .close(&mut Kobjs::new(&w.reg.reg, &mut own), b)
+        .unwrap();
+    assert!(WAITERS > OWN_NOTES as u64);
+    assert!(own.answer().gone().is_empty() && own.answer().release().is_empty());
+    assert_eq!(own.answer().gone_short(), 0);
+    assert_eq!(drain(&w, own.answer()), (1..=WAITERS).collect::<Vec<_>>());
+}
