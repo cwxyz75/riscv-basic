@@ -36,6 +36,9 @@ pub struct File {
     next: *mut File,
     /// The shell's pid when `popen` made this stream, else 0.
     pub(crate) popen_pid: c_int,
+    /// Which opening of this record this is (heap streams, from 1, never twice); 0 once closed, and for the static ones. A record is never
+    /// given back to the heap, only to [`OpenList::free`]: whoever holds a pointer and a number can tell whether the stream is still there.
+    seq: u64,
 }
 
 impl File {
@@ -52,6 +55,7 @@ impl File {
             prev: core::ptr::null_mut(),
             next: core::ptr::null_mut(),
             popen_pid: 0,
+            seq: 0,
         }
     }
 
@@ -318,26 +322,106 @@ pub fn init_std_buffering() {
 }
 
 /// Every stream `fopen` made (the standard ones are static): the head of an intrusive doubly linked list through
-/// `File::prev` and `next`, as musl's. No count (OD406): a stream is linked and unlinked in O(1).
-struct OpenList(*mut File);
+/// `File::prev` and `next`, as musl's, newest first, so that `seq` falls along it. No count (OD406): a stream is linked and unlinked in O(1).
+/// The lock is never held across a write: a write waits for whoever reads, and no handler runs under a lock of the library's.
+struct OpenList {
+    head: *mut File,
+    /// The records of closed streams, through `next`, for the next openings.
+    free: *mut File,
+    /// The last number given to an opening.
+    seq: u64,
+}
 // SAFETY: guarded by the mutex; the pointers are FILEs this module allocated.
 unsafe impl Send for OpenList {}
-static OPEN: Mutex<OpenList> = Mutex::new(OpenList(core::ptr::null_mut()));
+static OPEN: Mutex<OpenList> = Mutex::new(OpenList {
+    head: core::ptr::null_mut(),
+    free: core::ptr::null_mut(),
+    seq: 0,
+});
 
-/// Flush every output stream (`fflush(NULL)`, and at exit).
-pub fn flush_all() {
+/// Flush every output stream (`fflush(NULL)`, and at exit): the standard ones, then every one that was open at the start and is still, newest
+/// first. False: a write failed. Nothing is held while a stream is written ([`flush_apart`]), so handlers run, streams open and close, and a
+/// handler may leave by `siglongjmp` with nothing to undo.
+pub fn flush_all() -> bool {
+    let mut ok = true;
     for i in 0..3 {
         // SAFETY: the static streams.
-        unsafe { (*std_stream(i)).flush() };
+        ok &= unsafe { flush_apart(std_stream(i), 0) };
     }
-    let list = OPEN.lock();
-    let mut f = list.0;
-    while !f.is_null() {
-        // SAFETY: a registered live FILE (linked and unlinked only under the lock we hold).
-        unsafe {
-            (*f).flush();
-            f = (*f).next;
+    // where the walk is: the record it last wrote, and that stream's number (every one still to see has a smaller one)
+    let mut at: *mut File = core::ptr::null_mut();
+    let mut below = u64::MAX;
+    loop {
+        let (f, seq) = {
+            let list = OPEN.lock();
+            // SAFETY: a record is never freed; a linked one's `next` is linked or null (changed only under the lock).
+            unsafe {
+                // (from there, if that stream is still open; else from the newest, passing those already seen)
+                let mut f = if !at.is_null() && (*at).seq == below {
+                    (*at).next
+                } else {
+                    list.head
+                };
+                while !f.is_null() && ((*f).seq >= below || (*f).wlen == 0) {
+                    f = (*f).next;
+                }
+                if f.is_null() {
+                    return ok;
+                }
+                (f, (*f).seq)
+            }
+        };
+        // SAFETY: a record, and the number it had a moment ago.
+        ok &= unsafe { flush_apart(f, seq) };
+        (at, below) = (f, seq);
+    }
+}
+
+/// Write out what stream `seq` of record `f` holds now, from a copy and with no lock held while writing: the stream may be written to, or
+/// closed, meanwhile. What has been written leaves its buffer; what has not stays there. False: a write failed, and the buffer is dropped.
+///
+/// # Safety
+/// `f` is a static stream (`seq` 0) or a record [`adopt`] made.
+#[inline(never)]
+unsafe fn flush_apart(f: *mut File, seq: u64) -> bool {
+    let mut copy = core::mem::MaybeUninit::<[u8; BUFSIZ]>::uninit();
+    let copy = copy.as_mut_ptr() as *mut u8;
+    // the bytes that were there at the first look: what is added after is not this flush's, or a busy writer would keep it for ever
+    let mut left = usize::MAX;
+    loop {
+        let (fd, n) = {
+            let _list = OPEN.lock();
+            if (*f).seq != seq {
+                return true;
+            }
+            left = left.min((*f).wlen);
+            let n = left.min((*f).wlen).min(BUFSIZ);
+            if n == 0 {
+                return true;
+            }
+            core::ptr::copy_nonoverlapping((*f).buf, copy, n);
+            ((*f).fd, n)
+        };
+        let done = fd::write(fd, copy as *const c_void, n);
+        let _list = OPEN.lock();
+        let open = (*f).seq == seq;
+        if done <= 0 {
+            if open {
+                (*f).flags |= F_ERR;
+                (*f).wlen = 0;
+            }
+            return false;
         }
+        if !open {
+            return true;
+        }
+        let done = done as usize;
+        let kept = (*f).wlen.saturating_sub(done);
+        if kept != 0 {
+            core::ptr::copy((*f).buf.add(done), (*f).buf, kept);
+        }
+        (*f).wlen = kept;
+        left -= done;
     }
 }
 
@@ -361,7 +445,7 @@ pub fn release_for_exec() {
         release(std_stream(i));
     }
     let list = OPEN.lock();
-    let mut f = list.0;
+    let mut f = list.head;
     while !f.is_null() {
         release(f);
         // SAFETY: a registered live FILE.
@@ -429,12 +513,28 @@ pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut File {
 
 /// Wrap an open fd in a new heap `FILE` (closing the fd if that fails).
 fn adopt(n: c_int, fl: u32) -> *mut File {
-    let p = crate::stdlib::malloc(core::mem::size_of::<File>()) as *mut File;
+    let spare = {
+        let mut list = OPEN.lock();
+        let p = list.free;
+        if !p.is_null() {
+            // SAFETY: a record on the free list, which is changed only under the lock.
+            list.free = unsafe { (*p).next };
+        }
+        p
+    };
+    let p = if spare.is_null() {
+        crate::stdlib::malloc(core::mem::size_of::<File>()) as *mut File
+    } else {
+        spare
+    };
     if p.is_null() {
         fd::close(n);
         return p;
     }
-    // SAFETY: `p` is fresh memory of the right size and alignment.
+    let mut list = OPEN.lock();
+    list.seq += 1;
+    // SAFETY: `p` is ours, fresh or off the free list, of the right size and alignment (a walk that still holds it reads its `seq` under the
+    // lock); the old head is a live registered FILE (changed only under the lock).
     unsafe {
         p.write(File {
             fd: n,
@@ -446,19 +546,15 @@ fn adopt(n: c_int, fl: u32) -> *mut File {
             wlen: 0,
             ungot: -1,
             prev: core::ptr::null_mut(),
-            next: core::ptr::null_mut(),
+            next: list.head,
             popen_pid: 0,
+            seq: list.seq,
         });
-    }
-    let mut list = OPEN.lock();
-    // SAFETY: `p` is ours; the old head is a live registered FILE (changed only under the lock).
-    unsafe {
-        (*p).next = list.0;
-        if !list.0.is_null() {
-            (*list.0).prev = p;
+        if !list.head.is_null() {
+            (*list.head).prev = p;
         }
     }
-    list.0 = p;
+    list.head = p;
     p
 }
 
@@ -499,23 +595,37 @@ pub unsafe extern "C" fn freopen(
 #[no_mangle]
 pub unsafe extern "C" fn fclose(f: *mut File) -> c_int {
     let _entry = crate::sig::enter();
+    // (closed already: its record is on the free list, and its descriptor's number may be another's)
+    if (*f).flags & F_HEAP != 0 && (*f).seq == 0 {
+        errno::set(9);
+        return EOF;
+    }
     let ok = (*f).flush();
     fd::close((*f).fd);
     if (*f).flags & F_HEAP != 0 {
-        {
+        let buf = {
             let mut list = OPEN.lock();
-            let (prev, next) = ((*f).prev, (*f).next);
-            if prev.is_null() {
-                list.0 = next;
+            // (a handler run in the flush or the close may have closed it first)
+            if (*f).seq == 0 {
+                core::ptr::null_mut()
             } else {
-                (*prev).next = next;
+                let (prev, next) = ((*f).prev, (*f).next);
+                if prev.is_null() {
+                    list.head = next;
+                } else {
+                    (*prev).next = next;
+                }
+                if !next.is_null() {
+                    (*next).prev = prev;
+                }
+                (*f).seq = 0;
+                (*f).wlen = 0;
+                (*f).next = list.free;
+                list.free = f;
+                core::mem::replace(&mut (*f).buf, core::ptr::null_mut())
             }
-            if !next.is_null() {
-                (*next).prev = prev;
-            }
-        }
-        crate::stdlib::free((*f).buf as *mut c_void);
-        crate::stdlib::free(f as *mut c_void);
+        };
+        crate::stdlib::free(buf as *mut c_void);
     }
     if ok {
         0
@@ -528,8 +638,7 @@ pub unsafe extern "C" fn fclose(f: *mut File) -> c_int {
 pub unsafe extern "C" fn fflush(f: *mut File) -> c_int {
     let _entry = crate::sig::enter();
     if f.is_null() {
-        flush_all();
-        return 0;
+        return if flush_all() { 0 } else { EOF };
     }
     if (*f).flush() {
         0

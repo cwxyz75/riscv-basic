@@ -72513,6 +72513,13 @@ fn a_c_programs_asynchronous_signals_are_as_the_hosts() -> Outcome {
         b"run",
         include_str!("../../../libc/tests/c/sigasync.expected"),
     )?;
+    // (with a process server, for its `fork`)
+    children_run(
+        &[b"ctest", b"sigasync", b"fflush", b"registered"],
+        u64::MAX,
+        include_str!("../../../libc/tests/c/sigfflush.expected"),
+        0,
+    )?;
     // (no host oracle: a handler that uses its thread's stream is not async-signal-safe there; here it runs between two calls, never inside)
     ensure_eq!(
         c_stdio_exit(b"handlers")?,

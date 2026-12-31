@@ -5,6 +5,7 @@
 #include <search.h>
 #include <setjmp.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -824,12 +825,254 @@ static void refused(void) {
 }
 #endif
 
+// `fflush(NULL)` and `exit` waiting on a stream whose pipe is full (`sigfflush.expected`): a handler runs all the same, and no lock of the
+// stream list is held meanwhile.
+static int full_pipe(int p[2]) {
+    CHECK(pipe(p) == 0);
+    CHECK(fcntl(p[1], F_SETFL, O_NONBLOCK) == 0);
+    static char zeros[4096];
+    int filled = 0;
+    for (ssize_t n; (n = write(p[1], zeros, sizeof zeros)) > 0;)
+        filled += (int)n;
+    while (write(p[1], zeros, 1) == 1)
+        filled++;
+    CHECK(fcntl(p[1], F_SETFL, 0) == 0);
+    return filled;
+}
+
+#define PAYLOAD 1000
+static char payload_byte(int i) {
+    return (char)('a' + i % 26);
+}
+
+static FILE *full_stream(int p[2], int *filled) {
+    *filled = full_pipe(p);
+    FILE *f = fdopen(p[1], "w");
+    CHECK(f != 0);
+    for (int i = 0; i < PAYLOAD; i++)
+        CHECK(fputc(payload_byte(i), f) == payload_byte(i));
+    return f;
+}
+
+// Reads `fd` to its end: the bytes after the `filled` zeros, and whether they are the payload's in order.
+static int drain_payload(int fd, int filled, int *whole) {
+    char in[4096];
+    int got = 0, after = 0;
+    *whole = 1;
+    for (ssize_t n; (n = read(fd, in, sizeof in)) > 0;)
+        for (ssize_t i = 0; i < n; i++, got++) {
+            if (got < filled)
+                continue;
+            if (in[i] != payload_byte(got - filled))
+                *whole = 0;
+            after++;
+        }
+    return after;
+}
+
+static atomic_int heard;
+static void on_heard(int sig) {
+    (void)sig;
+    atomic_store(&heard, 1);
+}
+
+static pthread_t flusher;
+static int drain_fd, drain_filled, drain_after, drain_whole, ran_blocked;
+static void (*meanwhile)(void);
+
+// Signals the thread that flushes once it is (by every sign: it has had 100 ms) blocked, waits up to two seconds for the handler, then
+// drains the pipe.
+static void *signal_then_drain(void *arg) {
+    (void)arg;
+    nap(100);
+    CHECK(pthread_kill(flusher, SIGUSR1) == 0);
+    for (int i = 0; i < 200 && !atomic_load(&heard); i++)
+        nap(10);
+    ran_blocked = atomic_load(&heard);
+    if (meanwhile)
+        meanwhile();
+    drain_after = drain_payload(drain_fd, drain_filled, &drain_whole);
+    return 0;
+}
+
+static void catch_heard(int flags) {
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_handler = on_heard;
+    a.sa_flags = flags;
+    CHECK(sigaction(SIGUSR1, &a, 0) == 0);
+}
+
+static void flush_blocked(int flags) {
+    int p[2], filled;
+    catch_heard(flags);
+    FILE *f = full_stream(p, &filled);
+    atomic_store(&heard, 0);
+    flusher = pthread_self();
+    drain_fd = p[0];
+    drain_filled = filled;
+    pthread_t t;
+    CHECK(pthread_create(&t, 0, signal_then_drain, 0) == 0);
+    errno = 0;
+    int r = fflush(0);
+    int e = errno;
+    CHECK(fclose(f) == 0);
+    CHECK(pthread_join(t, 0) == 0);
+    CHECK(close(p[0]) == 0);
+    printf("fflush(NULL) on a full pipe, a handler %s SA_RESTART: ran while blocked %d, answered %d, EINTR %d, arrived %d, in order %d\n",
+           flags ? "with" : "without", ran_blocked, r, r != 0 && e == EINTR, drain_after, drain_whole);
+}
+
+static int heard_fd;
+static void on_heard_telling(int sig) {
+    (void)sig;
+    CHECK(write(heard_fd, "h", 1) == 1);
+}
+
+static void exit_blocked(void) {
+    int p[2], told[2];
+    int filled = full_pipe(p);
+    CHECK(pipe(told) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        close(p[0]);
+        close(told[0]);
+        heard_fd = told[1];
+        struct sigaction a;
+        memset(&a, 0, sizeof a);
+        a.sa_handler = on_heard_telling;
+        a.sa_flags = SA_RESTART;
+        CHECK(sigaction(SIGUSR1, &a, 0) == 0);
+        FILE *f = fdopen(p[1], "w");
+        CHECK(f != 0);
+        for (int i = 0; i < PAYLOAD; i++)
+            fputc(payload_byte(i), f);
+        CHECK(write(told[1], "r", 1) == 1);
+        exit(0);
+    }
+    CHECK(close(p[1]) == 0 && close(told[1]) == 0);
+    char c = 0;
+    CHECK(read(told[0], &c, 1) == 1 && c == 'r');
+    nap(100);
+    CHECK(kill(child, SIGUSR1) == 0);
+    struct pollfd w = {told[0], POLLIN, 0};
+    int ran = poll(&w, 1, 2000) == 1 && read(told[0], &c, 1) == 1 && c == 'h';
+    int whole, after = drain_payload(p[0], filled, &whole), status = -1;
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(close(p[0]) == 0 && close(told[0]) == 0);
+    printf("exit on a full pipe, a handler with SA_RESTART: ran while blocked %d, ended %d, arrived %d, in order %d\n", ran,
+           WIFEXITED(status) && WEXITSTATUS(status) == 0, after, whole);
+}
+
+#ifndef STANDALONE
+// (OS only, silent. glibc holds its stream list's lock through `fflush(NULL)`, and so does not say what follows)
+static FILE *gone, *stuck;
+static int gone_pipe[2], made_pipe[2], stuck_drain;
+
+// While the walk is out writing the stream in the middle: the stream it would take next is closed, and another is opened and closed.
+static void close_the_next_one(void) {
+    CHECK(fclose(gone) == 0);
+    CHECK(pipe(made_pipe) == 0);
+    FILE *m = fdopen(made_pipe[1], "w");
+    CHECK(m != 0 && fputc('m', m) == 'm' && fclose(m) == 0);
+    CHECK(close(made_pipe[0]) == 0);
+}
+
+static void walk_changes(void) {
+    int p[2], older[2], filled;
+    catch_heard(SA_RESTART);
+    // (the walk goes from the newest: the stuck one, then `gone`, then `last`, which is open throughout and must be flushed)
+    CHECK(pipe(older) == 0 && pipe(gone_pipe) == 0);
+    FILE *last = fdopen(older[1], "w");
+    CHECK(last != 0 && fputc('L', last) == 'L');
+    gone = fdopen(gone_pipe[1], "w");
+    CHECK(gone != 0 && fputc('G', gone) == 'G');
+    stuck = full_stream(p, &filled);
+    atomic_store(&heard, 0);
+    flusher = pthread_self();
+    drain_fd = p[0];
+    drain_filled = filled;
+    meanwhile = close_the_next_one;
+    pthread_t t;
+    CHECK(pthread_create(&t, 0, signal_then_drain, 0) == 0);
+    int r = fflush(0);
+    char c = 0;
+    CHECK(fcntl(older[0], F_SETFL, O_NONBLOCK) == 0);
+    int got = (int)read(older[0], &c, 1);
+    CHECK(fclose(stuck) == 0);
+    CHECK(pthread_join(t, 0) == 0);
+    meanwhile = 0;
+    CHECK(r == 0 && ran_blocked && drain_after == PAYLOAD && drain_whole);
+    CHECK(got == 1 && c == 'L');
+    CHECK(fclose(last) == 0 && fclose(last) == EOF && errno == EBADF);
+    CHECK(close(p[0]) == 0 && close(older[0]) == 0 && close(gone_pipe[0]) == 0);
+}
+
+static sigjmp_buf out_of_flush;
+static void on_jump(int sig) {
+    (void)sig;
+    siglongjmp(out_of_flush, 1);
+}
+
+static void *signal_once(void *arg) {
+    (void)arg;
+    nap(100);
+    CHECK(pthread_kill(flusher, SIGUSR1) == 0);
+    return 0;
+}
+
+// A handler leaves the walk by `siglongjmp`: the stream keeps what was not written, and the list is free.
+static void walk_jumped_out_of(void) {
+    int p[2], filled;
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_handler = on_jump;
+    CHECK(sigaction(SIGUSR1, &a, 0) == 0);
+    FILE *f = full_stream(p, &filled);
+    flusher = pthread_self();
+    pthread_t t;
+    CHECK(pthread_create(&t, 0, signal_once, 0) == 0);
+    if (!sigsetjmp(out_of_flush, 1)) {
+        fflush(0);
+        CHECK(!"returned");
+    }
+    CHECK(pthread_join(t, 0) == 0);
+    int made[2];
+    CHECK(pipe(made) == 0);
+    FILE *m = fdopen(made[1], "w");
+    CHECK(m != 0 && fclose(m) == 0 && close(made[0]) == 0);
+    atomic_store(&heard, 1);
+    drain_fd = p[0];
+    drain_filled = filled;
+    flusher = pthread_self();
+    catch_heard(SA_RESTART);
+    CHECK(pthread_create(&t, 0, signal_then_drain, 0) == 0);
+    CHECK(fflush(f) == 0 && fclose(f) == 0);
+    CHECK(pthread_join(t, 0) == 0);
+    CHECK(drain_after == PAYLOAD && drain_whole);
+    CHECK(close(p[0]) == 0);
+}
+#endif
+
+static void fflush_cases(void) {
+    flush_blocked(SA_RESTART);
+    flush_blocked(0);
+    exit_blocked();
+#ifndef STANDALONE
+    walk_changes();
+    walk_jumped_out_of();
+#endif
+}
+
 int sigasync_test(const char *what) {
     setvbuf(stdout, 0, _IONBF, 0);
     if (!strcmp(what, "spin")) {
         spin();
     } else if (!strcmp(what, "two")) {
         two();
+    } else if (!strcmp(what, "fflush")) {
+        fflush_cases();
 #ifndef STANDALONE
     } else if (!strcmp(what, "askgap")) { // (with a process server: the ask that is made again is a call to it)
         ask_gap();
