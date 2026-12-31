@@ -186,6 +186,12 @@ pub struct ThreadRec {
     /// by the thread itself.
     #[cfg(debug_assertions)]
     hart_section: core::sync::atomic::AtomicBool,
+    /// Debug builds: what the thread has in hand of what a thread is charged for once (HR2, `holding`): the full sections it has taken and not given
+    /// back, and whether it holds a hot answer's buffers. Written and read by the thread itself.
+    #[cfg(debug_assertions)]
+    full_sections: core::sync::atomic::AtomicU8,
+    #[cfg(debug_assertions)]
+    note_bufs: core::sync::atomic::AtomicBool,
     /// The list of destructions the thread's call has begun and not finished (ORG1, `kcore::dying::Dying`: head, ready, mask), kept between its sections: **the thread's
     /// own**, read and written only by the thread itself (a section installs it into the registry when it opens and takes it out when it ends, `user::call::with_section`),
     /// so no hart reads another thread's list. `Relaxed`: the switch orders one hart's write before the next hart's read.
@@ -283,6 +289,10 @@ impl ThreadRec {
             own_sec: UnsafeCell::new(None),
             #[cfg(debug_assertions)]
             hart_section: core::sync::atomic::AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            full_sections: core::sync::atomic::AtomicU8::new(0),
+            #[cfg(debug_assertions)]
+            note_bufs: core::sync::atomic::AtomicBool::new(false),
             paying: core::sync::atomic::AtomicBool::new(false),
             dying: [
                 AtomicU32::new(kcore::object::NIL),
@@ -1733,10 +1743,57 @@ pub fn hold_hart_section(held: bool) {
     let _ = held;
 }
 
+/// Note that the calling thread took (`true`) or gave back a full section (not its own). Debug builds only.
+pub fn note_full_section(taken: bool) {
+    #[cfg(debug_assertions)]
+    crate::irq::off(|| {
+        if let Some(r) = running_rec_opt() {
+            let n = r.full_sections.load(Ordering::Relaxed);
+            let n = if taken {
+                n.saturating_add(1)
+            } else {
+                n.saturating_sub(1)
+            };
+            r.full_sections.store(n, Ordering::Relaxed);
+        }
+    });
+    let _ = taken;
+}
+
+/// Note that the calling thread holds (`true`) or no longer holds the buffers of a hot call's answer. Debug builds only.
+pub fn note_hot_bufs(held: bool) {
+    #[cfg(debug_assertions)]
+    crate::irq::off(|| {
+        if let Some(r) = running_rec_opt() {
+            r.note_bufs.store(held, Ordering::Relaxed);
+        }
+    });
+    let _ = held;
+}
+
+/// **A thread has one full section or one set of a hot answer's buffers, never two of these, wherever it can leave its hart** (HR2): what lets the
+/// charge made at its creation be for one section. Asked at every preemption point, window and block of a debug kernel. Interrupts off.
+#[cfg(debug_assertions)]
+#[track_caller]
+#[allow(clippy::panic)] // INVARIANT: a debug kernel's check of a rule the thread's charge stands on
+fn assert_holds_one(what: &str) {
+    let Some(r) = running_rec_opt() else { return };
+    let sections = r.full_sections.load(Ordering::Relaxed);
+    let bufs = r.note_bufs.load(Ordering::Relaxed);
+    if sections > 1 || (sections == 1 && bufs) {
+        // (cleared before the panic, whose own path turns interrupts on and switches)
+        r.full_sections.store(0, Ordering::Relaxed);
+        r.note_bufs.store(false, Ordering::Relaxed);
+        panic!("{sections} full sections and {bufs} hot buffers held at {what}");
+    }
+}
+
 /// **No call sleeps holding a section of its hart's** (`CallCx::park`): such a section has room for a wake of every thread there is, and a program decides
 /// how long the sleep is and how many threads are in it. Asked at every point a thread blocks.
 #[track_caller]
 fn assert_no_hart_section() {
+    #[cfg(debug_assertions)]
+    crate::irq::off(|| assert_holds_one("a block"));
     // (two negative controls keep the hart's section through a sleep on purpose, for their own test to catch)
     #[cfg(debug_assertions)]
     if !cfg!(any(
@@ -2128,6 +2185,7 @@ pub fn preempt_point() {
         let was = irq::save_and_disable();
         crate::percpu::check_switch_allowed("thread::preempt_point");
         crate::percpu::check_no_owed_wakes("thread::preempt_point");
+        assert_holds_one("thread::preempt_point");
         irq::restore(was);
     }
     let me = crate::percpu::this();

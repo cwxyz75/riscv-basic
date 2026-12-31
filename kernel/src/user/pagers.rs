@@ -180,13 +180,13 @@ fn with_answer(f: impl FnOnce(&mut kcore::observe::View<'_, ipc::KObj>)) {
     let (Some(shared), Some(timers)) = (obj_shared(), super::hot::hot_timers()) else {
         return;
     };
-    // (the wakes go on the answer's chain and are made by `deliver_wakes` below: the answer's room is for removed handles alone)
+    // (the wakes go on the answer's chain and are made by `deliver_wakes` below. The answer is given no room: nothing here removes a handle or takes a
+    // reply, and its caller may hold a section (HR2))
     let Ok(mut ans) = crate::heap::nofail(|| {
         kcore::fbox::FBox::try_new_with(kcore::observe::Answer::new).map_err(|_| Status::NoMemory)
     }) else {
         return;
     };
-    let _ = ans.fit();
     // (an epoch read section is entered with preemption disabled, which is interrupts off here: a caller that runs a process's teardown or a pager's death on a kernel thread (`user::finish`, the
     // teardown worker) has them on, red epic gate 51705648662)
     // (the wakes in the same section: an answer with wakes on its chain owns them, so nothing may preempt it between the match and the delivery)
@@ -257,8 +257,8 @@ fn kernel_write(end: ObjId, msg: &[u8]) -> Result<(), Status> {
         return Err(Status::BadState);
     };
     // (AVR1: the request's staging is the kernel's own, from the class-N reserve (KT9): a refusal of the write is for a full queue or a closed peer only, so a
-    // request is never left unsent for want of 40 bytes of heap, with no tick to try it again. The answer's room for wakes is best effort: a wake past it
-    // goes on the answer's chain and is made by `drain_wakes` below, none is lost)
+    // request is never left unsent for want of 40 bytes of heap, with no tick to try it again. The wakes go on the answer's chain and are made by
+    // `deliver_wakes` below; the answer is given no room, as `with_answer`'s)
     let (data, mut ans) = crate::heap::nofail(|| -> Result<_, Status> {
         let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         data.try_reserve_exact(msg.len())
@@ -268,7 +268,6 @@ fn kernel_write(end: ObjId, msg: &[u8]) -> Result<(), Status> {
             .map_err(|_| Status::NoMemory)?;
         Ok((data, ans))
     })?;
-    let _ = ans.fit();
     // (interrupts off for the section and its wakes, as `with_answer`)
     let r = irq::off(|| {
         let r = {

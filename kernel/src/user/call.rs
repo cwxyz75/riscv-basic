@@ -164,15 +164,33 @@ impl CallCx {
         CallCx::own().map_or_else(CallCx::new_patient, Ok)
     }
 
+    /// [`CallCx::new`] and then `hand_over`, in one stretch with interrupts off: for a caller that holds a hot answer's buffers and gives them up in
+    /// `hand_over`, so that no thread leaves its hart with those and a section (HR2).
+    pub(super) fn new_with(hand_over: &mut dyn FnMut(&mut CallCx)) -> Result<CallCx, Status> {
+        irq::off(|| {
+            CallCx::new().map(|mut cx| {
+                hand_over(&mut cx);
+                cx
+            })
+        })
+    }
+
     /// `new` for the end of a call that has been answered (a hot call the full path finishes): what it owes cannot be dropped for want
     /// of memory (a note dropped is a reference leaked, a registration left), so a refusal for memory is tried again until it succeeds: first after a preemption
     /// point (256 times; other threads free memory meanwhile: a pass of the collector, a teardown), then after a sleep of a millisecond. A call whose process is being
     /// killed stops waiting (a teardown waits for its threads, so a thread that waited on would hold up the memory that would free it): the caller then gives up its
     /// notes by the means that need no section (`finish_without_cx`). `Err` is only that, or `BadState` (a kernel thread).
     pub(super) fn new_patient() -> Result<CallCx, Status> {
+        CallCx::new_patient_with(&mut |_| {})
+    }
+
+    /// [`CallCx::new_patient`] with [`CallCx::new_with`]'s `hand_over`, run once, on the section the wait ended with.
+    pub(super) fn new_patient_with(
+        hand_over: &mut dyn FnMut(&mut CallCx),
+    ) -> Result<CallCx, Status> {
         let mut tries = 0u32;
         loop {
-            match CallCx::new() {
+            match CallCx::new_with(hand_over) {
                 Err(Status::NoMemory) => {
                     if super::lifecycle::killed_now().is_some() {
                         return Err(Status::NoMemory);
@@ -355,10 +373,12 @@ impl<'a> DevCx<'a> {
 
 /// This hart's spare section, or a new one (a hart's first call: kept after).
 fn take_section() -> Option<FBox<Section>> {
-    if let Some(s) = irq::off(|| crate::percpu::this().cold_sec.take()) {
-        return Some(s);
+    let spare = irq::off(|| crate::percpu::this().cold_sec.take());
+    let sec = spare.or_else(new_section);
+    if sec.is_some() {
+        thread::note_full_section(true);
     }
-    new_section()
+    sec
 }
 
 #[cold]
@@ -414,7 +434,9 @@ fn settle_section(reg: &kcore::object::Registry<ipc::KObj>, sec: &mut FBox<Secti
 #[allow(clippy::expect_used)] // INVARIANT: a section is small, and the class-N reserve is there for what cannot be refused (KT9)
 pub(super) fn ending_section() -> FBox<Section> {
     let mut sec = take_section().unwrap_or_else(|| {
-        crate::heap::nofail(|| FBox::try_new_with(Section::new).ok()).expect("a section")
+        let sec = crate::heap::nofail(|| FBox::try_new_with(Section::new).ok()).expect("a section");
+        thread::note_full_section(true);
+        sec
     });
     if sec.fit_call().is_err() {
         // (the work cannot be refused, and closes handles that ports may bind through: room for some notes comes from the class-N reserve,
@@ -432,6 +454,7 @@ pub(super) fn give_section(mut s: FBox<Section>) {
         thread::own_sec_put(s);
         return;
     }
+    thread::note_full_section(false);
     // (WN6: a call that slept and had no reply to take made no refit. The spare is made whole again if there is memory for it at once, so that a
     // thread's end or a teardown that takes it has its notes' room)
     if s.room_given() {
