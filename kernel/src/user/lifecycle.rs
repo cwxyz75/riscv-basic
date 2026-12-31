@@ -404,7 +404,7 @@ pub(super) fn teardown_take(pid: u64) -> Option<ksys::RemovedProc> {
 
 /// The handles one slice of a teardown closes (T206: SCHED-SMP-SPEC X4, no section proportional to what the process held); the section answer's room for the
 /// removed-handle notes of such a slice (K22).
-const TEARDOWN_HANDLES: usize = kcore::observe::SECTION_GONE;
+const TEARDOWN_HANDLES: usize = kcore::observe::SECTION_GONE - kcore::observe::TEARDOWN_ENDS;
 
 /// `drain_slice`'s last step, once the table is empty: the kernel's ends of a torn-down process are closed. A frame of its own (KT13).
 #[inline(never)]
@@ -444,7 +444,7 @@ fn drain_slice(process: &Process) -> Option<u64> {
         let budget = s
             .sec
             .note_room()
-            .saturating_sub(3)
+            .saturating_sub(kcore::observe::TEARDOWN_ENDS)
             .clamp(1, TEARDOWN_HANDLES);
         let done = process.handles.lock().drain_some(&mut s.objs(), budget);
         if done {

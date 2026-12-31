@@ -347,8 +347,6 @@ const _: () = assert!(
         + kcore::job::charged_bytes(
             (core::mem::size_of::<Home>() + 2 * core::mem::size_of::<usize>()) as u64
         )
-        // (ORG4: the section of the call the thread sleeps in, its room for wakes given back while it sleeps: one per thread, as a thread is in one call)
-        + kcore::job::charged_bytes(core::mem::size_of::<kcore::observe::Section>() as u64)
         // (WN2: what is made with the thread: its own section, the two rooms of `OWN_NOTES` entries, and its set of kept calls)
         + kcore::job::charged_bytes(core::mem::size_of::<kcore::observe::Section>() as u64)
         + kcore::job::charged_bytes(
@@ -360,6 +358,12 @@ const _: () = assert!(
         )
         + kcore::job::charged_bytes(core::mem::size_of::<kcore::parkedset::ParkedSet>() as u64)
         <= kcore::job::KERNEL_THREAD_BYTES
+);
+// (HR2: the section of the call a thread is in, with its room, or a hot call's buffers, which are no bigger: one or the other wherever the thread can
+// leave its hart (`assert_holds_one`), charged apart from the records; `kcore/tests/section_size.rs` measures its heap)
+const _: () = assert!(
+    kcore::job::charged_bytes(core::mem::size_of::<kcore::observe::Section>() as u64)
+        <= kcore::job::THREAD_SECTION_BYTES
 );
 
 /// The thread table, set once by `init` (a leaked box: the table lives for good).

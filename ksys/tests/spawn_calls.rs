@@ -1572,3 +1572,37 @@ fn a_record_that_lost_its_stack_since_the_plan_leaves_no_handle_and_no_charge() 
     assert_eq!(r.err(), Some(ksys::SpawnErr::Stale));
     assert_eq!((room(&w), w.threads_charged(JobId::ROOT)), before);
 }
+
+/// HR2 (acceptance): a thread is charged, when it is made, for the section its calls can hold. A job whose kernel-bytes limit admitted eight threads by
+/// the record and stack alone admits fewer, the refusal is the limit's (QUOTA), and when the threads are gone the job has all its bytes back.
+#[test]
+fn a_threads_section_is_charged_when_it_is_made() {
+    use kcore::job::{Jobs, Payer};
+    let mut jobs = Jobs::new();
+    let without = kcore::job::THREAD_BASE_BYTES + ksys::KSTACK_PAGES * 4096;
+    let j = jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                kernel_bytes: 8 * without,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    let mut admitted = 0u64;
+    let refusal = loop {
+        match ksys::charge_thread(&mut jobs, Payer::unpoliced(j)) {
+            Ok(()) => admitted += 1,
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(refusal, kcore::job::JobError::Exceeded, "the job's limit");
+    assert!(
+        admitted < 8,
+        "{admitted} threads: the section is not paid for"
+    );
+    for _ in 0..admitted {
+        ksys::credit_thread(&mut jobs, j);
+    }
+    assert_eq!(jobs.usage(j).unwrap().get(Resource::KernelBytes), 0);
+}

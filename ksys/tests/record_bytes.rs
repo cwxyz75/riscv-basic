@@ -218,7 +218,8 @@ fn a_threads_record_pays_for_what_it_holds() {
             .held_mut()
             .settle_growth(|b| jobs.charge(JobId::ROOT, Resource::KernelBytes, b).is_ok());
         let heap = held() - h0 + (n * KERNEL_THREAD_BYTES) as i64;
-        let paid = heap_charged(&jobs) - c0;
+        // (less the sections, HR2: none is held here, and their charge is `kcore/tests/section_size.rs`'s to hold against its own heap)
+        let paid = heap_charged(&jobs) - c0 - (n * kcore::job::THREAD_SECTION_BYTES) as i64;
         if !measured {
             continue;
         }

@@ -77360,7 +77360,10 @@ fn kernel_records_are_charged_for_what_they_hold() -> Outcome {
             "{what}: the child ended on its own (exit code {})",
             sys::process_exit_code(p).a1 as i64
         );
-        let paid = kb - frames * 4096;
+        // (less the sections of its threads, HR2: charged when a thread is made and held only while it is preempted in a call; counted against the heap they
+        // would hide a record that pays too little. `kcore/tests/section_size.rs` holds their size against their own heap)
+        let sections = job_use(j, R::Threads)?.0 * kcore::job::THREAD_SECTION_BYTES;
+        let paid = kb - frames * 4096 - sections as i64;
         if mode == 108 {
             base = (held, paid);
             room = (last.1, last.0);
