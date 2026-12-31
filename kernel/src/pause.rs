@@ -28,7 +28,7 @@
 use crate::percpu::Table;
 use alloc::string::String;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kcore::pause::{HartRing, Late, LateFacts, LateKind, LateRing};
 
 /// What each hart's late timer interrupts found (test kernels).
@@ -73,6 +73,8 @@ pub fn size_for(harts: usize) {
 /// that the host stops is late for an interrupt whatever it was doing: without it a hart that runs a thread with nothing else armed
 /// (tickless, L13) has no deadline that a pause could make late.
 static WATCH_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// The watch in force arms no heartbeat (`witness`).
+static NO_HEARTBEAT: AtomicBool = AtomicBool::new(false);
 const HEARTBEAT_NS: u64 = 1_000_000;
 /// How far ahead the sentinel is that `timer_taken` arms until the handler arms the real next event.
 const SENTINEL_NS: u64 = 1_000_000;
@@ -143,28 +145,66 @@ pub fn interrupted() {
     }
 }
 
-/// The calling thread is running on its hart now. Only for a thread that is pinned to its hart and spins without blocking while a
-/// timing test watches (the latency test's load): see `kcore::pause::stopped_for`.
+/// The calling thread is running on its hart now. Only for a thread that spins without blocking while a timing test watches (the
+/// latency test's load; `ran_unbroken` for the CPU timers' spinners): see `kcore::pause::stopped_for`. A thread that may end while
+/// a test watches calls `unstamp` first.
 pub fn ran() {
+    stamp();
+}
+
+/// Stamp this hart, and say when it was stamped last and when now, if no interrupt was taken between the two. The counter is read
+/// once: a hart stopped after the read leaves the earlier time in the stamp, so the next call still sees the whole stop.
+fn stamp() -> Option<(u64, u64)> {
     let h = hart();
-    if let (Some(n), Some(prev), Some(at), Some(stamped)) = (
+    let (Some(n), Some(prev), Some(at), Some(stamped)) = (
         IRQS.try_get(h),
         RAN_PREV.try_get(h),
         RAN_AT.try_get(h),
         RAN_IRQS.try_get(h),
-    ) {
-        // (the count before the time: an interrupt taken between the two leaves the stamp with a count that no later one follows.
-        // `SeqCst`, so that the compiler keeps the order the handler relies on)
-        let count = n.load(Ordering::SeqCst);
-        let before = if stamped.load(Ordering::SeqCst) == count {
-            at.load(Ordering::SeqCst)
-        } else {
-            u64::MAX
-        };
-        prev.store(before, Ordering::SeqCst);
-        at.store(crate::timer::now(), Ordering::SeqCst);
-        stamped.store(count, Ordering::SeqCst);
+    ) else {
+        return None;
+    };
+    // (the count before the time: an interrupt taken between the two leaves the stamp with a count that no later one follows.
+    // `SeqCst`, so that the compiler keeps the order the handler relies on)
+    let count = n.load(Ordering::SeqCst);
+    let before = if stamped.load(Ordering::SeqCst) == count {
+        at.load(Ordering::SeqCst)
+    } else {
+        u64::MAX
+    };
+    prev.store(before, Ordering::SeqCst);
+    let now = crate::timer::now();
+    at.store(now, Ordering::SeqCst);
+    stamped.store(count, Ordering::SeqCst);
+    (before != u64::MAX).then_some((before, now))
+}
+
+/// `ran`, for a thread whose timer the host may hold back past its own resuming: the emulator runs a resumed hart before it delivers
+/// what fell due meanwhile, so by the next interrupt the thread has stamped again and `interrupted` sees no stop. **No** interrupt
+/// between two stamps means no kernel code ran on the hart between them (it enters only by one), so a gap of `PAUSED_MIN_US` or more
+/// between them is time the hart executed nothing (or firmware in machine mode, which no count sees). Kept like `interrupted`'s stops.
+#[cfg(not(feature = "release"))]
+pub fn ran_unbroken() {
+    let was = crate::irq::save_and_disable();
+    if let (Some((before, now)), Some(stopped)) = (stamp(), STOPPED.try_get(hart())) {
+        let gap = now.saturating_sub(before);
+        if WATCH_UNTIL.load(Ordering::Relaxed) != 0
+            && crate::timer::ns_from_cycles(gap) / 1000 >= PAUSED_MIN_US
+        {
+            record_in(stopped, now, gap);
+        }
     }
+    crate::irq::restore(was);
+}
+
+/// The spinning thread of this hart is ending: it leaves the hart with no interrupt, so its stamp would read the idle time up to
+/// the next one as a stop.
+pub fn unstamp() {
+    let was = crate::irq::save_and_disable();
+    if let Some(stamped) = RAN_IRQS.try_get(hart()) {
+        stamped.store(u64::MAX, Ordering::SeqCst);
+    }
+    crate::irq::restore(was);
 }
 
 /// This hart has just taken its timer interrupt (called first in the trap handler's timer branch, before any lock is taken: a wait
@@ -408,6 +448,23 @@ fn unmatched_line(hart: usize, late_us: u64) -> String {
 /// lone thread with nothing armed, or idles with nothing armed, would otherwise not re-arm until something else woke it. This hart
 /// re-arms at its next switch or interrupt.
 pub fn watch(ns: u64) {
+    NO_HEARTBEAT.store(false, Ordering::Relaxed);
+    watch_for(ns);
+    if ns != 0 {
+        crate::smp::kick_others();
+    }
+}
+
+/// `watch` with no heartbeat, for a test of when a timer fires: a heartbeat would have every hart look at its CPU clocks each
+/// millisecond and hide an alarm that the kernel armed late. Only the stamps of spinning threads (`ran`) are then evidence
+/// beyond the interrupts that were armed anyway.
+#[cfg(not(feature = "release"))]
+pub fn witness(ns: u64) {
+    NO_HEARTBEAT.store(true, Ordering::Relaxed);
+    watch_for(ns);
+}
+
+fn watch_for(ns: u64) {
     if ns != 0 {
         // (a stamp of an earlier measurement proves nothing about this one)
         for stamped in RAN_IRQS.iter() {
@@ -422,15 +479,12 @@ pub fn watch(ns: u64) {
         },
         Ordering::Relaxed,
     );
-    if ns != 0 {
-        crate::smp::kick_others();
-    }
 }
 
 /// The event a hart arms (`thread::program_timer`): `ev`, or at most a heartbeat ahead while a test watches.
 pub fn cap(ev: Option<u64>) -> Option<u64> {
     let until = WATCH_UNTIL.load(Ordering::Relaxed);
-    if until == 0 {
+    if until == 0 || NO_HEARTBEAT.load(Ordering::Relaxed) {
         return ev; // (no test watches: no clock read on the common path)
     }
     let now = crate::timer::now_ns();
