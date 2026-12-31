@@ -23,8 +23,6 @@ const NOT_SET: u8 = 2;
 pub(crate) struct Hold {
     prev: usize,
     file: *mut File,
-    /// The handlers running as the take was made (`sig::level`).
-    level: u32,
     /// What the stream's `reading` was before the wait this call set it for.
     input: u8,
 }
@@ -62,7 +60,6 @@ impl Hold {
         Hold {
             prev: 0,
             file: core::ptr::null_mut(),
-            level: 0,
             input: NOT_SET,
         }
     }
@@ -70,7 +67,6 @@ impl Hold {
     unsafe fn push(&mut self, f: *mut File) -> Taken<'_> {
         let me = crate::sig::me();
         self.file = f;
-        self.level = crate::sig::level(me);
         self.input = NOT_SET;
         self.prev = me.holds.load(Ordering::Relaxed);
         let rec = self as *mut Hold as usize;
@@ -181,14 +177,13 @@ pub(super) fn after_fork_held(old: u64, new: u64) {
     }
 }
 
-/// Let go of the streams of the calls made at `level` handlers or deeper (`sig::level`; 0: of all): the calls that a `siglongjmp`, a
-/// handler's changed `pc`, `pthread_exit` or `exit` leaves for good. This is the one place where a call that is left gives its holds up.
-pub(crate) fn leave_holds(level: u32) {
+/// Let go of the streams held by the records newer than `to` (0: of all): the calls that a `siglongjmp`, a handler's changed `pc`,
+/// `pthread_exit` or `exit` leaves for good. Called from `words::put`, `pthread_exit` and `exit`.
+pub(crate) fn leave_holds(to: usize) {
     let me = crate::sig::me();
     let due = || {
-        let rec = me.holds.load(Ordering::Relaxed) as *const Hold;
-        // SAFETY: the newest record, of a call under way or being left.
-        !rec.is_null() && unsafe { (*rec).level } >= level
+        let rec = me.holds.load(Ordering::Relaxed);
+        rec != 0 && rec != to
     };
     if !due() {
         return;

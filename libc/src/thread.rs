@@ -124,6 +124,7 @@ pub fn init_main_thread() {
     }
     // SAFETY: the calling thread's own block.
     unsafe { (*t).posix.main = true };
+    note_stack();
 }
 
 // ---- thread creation ----
@@ -145,6 +146,7 @@ const SCOPE_PROCESS: c_int = 1;
 pub type PthreadT = usize;
 
 extern "C" fn thread_main(tcb_addr: usize, tid: usize) -> ! {
+    note_stack();
     let t = tcb_addr as *mut Tcb;
     // SAFETY: `t` was filled by `pthread_create` before the thread started, and the kernel set `tp` past it from the spawn record. (A new thread's `a1` is
     // its kernel thread id.)
@@ -2193,4 +2195,12 @@ pub extern "C" fn usleep(us: u32) -> c_int {
         return -1;
     }
     0
+}
+
+/// Note where the calling thread's own stack is: its mapping is looked up when first needed (`words.rs`).
+pub(crate) fn note_stack() {
+    let here = 0u8;
+    crate::sig::me()
+        .own_lo
+        .store(core::ptr::addr_of!(here) as usize, Ordering::Relaxed);
 }

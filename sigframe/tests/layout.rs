@@ -85,7 +85,7 @@ fn every_field_is_where_linux_reads_it() {
         &float,
         &vector,
         vlenb,
-        &Trailer::default()
+        &[0u64; sigframe::TRAILER_WORDS]
     ));
     let at = |o: usize| u64::from_le_bytes(f[o..o + 8].try_into().unwrap());
     let at32 = |o: usize| u32::from_le_bytes(f[o..o + 4].try_into().unwrap());
@@ -159,15 +159,7 @@ fn random_states_survive_a_write_and_a_read() {
             stack_size: next(&mut s),
             sigmask: next(&mut s),
         };
-        let trailer = Trailer {
-            depth: next(&mut s) as u32,
-            ran: next(&mut s) as u32,
-            effect: next(&mut s) as u32,
-            call: next(&mut s),
-            base: next(&mut s) as u32,
-            arriving: next(&mut s),
-            pc: next(&mut s),
-        };
+        let trailer: Trailer = core::array::from_fn(|_| next(&mut s));
         let mut f = vec![0xffu8; frame_size(vlenb) + 3];
         assert!(write(
             &mut f,
@@ -192,7 +184,11 @@ fn a_broken_record_is_refused_and_short_buffers_are() {
     let mut f = vec![0u8; frame_size(16)];
     let v = vec![0u8; vector_state_len(16)];
     let (g, fl) = ([0; 32], [0; 33]);
-    let d = (Info::default(), Context::default(), Trailer::default());
+    let d = (
+        Info::default(),
+        Context::default(),
+        [0u64; sigframe::TRAILER_WORDS],
+    );
     assert!(write(&mut f, 0, &d.0, &d.1, &g, &fl, &v, 16, &d.2));
     let read_it = |f: &[u8]| {
         let (mut g, mut fl, mut v) = ([0; 32], [0; 33], vec![0u8; vector_state_len(16)]);

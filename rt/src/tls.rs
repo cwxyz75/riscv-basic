@@ -73,8 +73,13 @@ pub struct SignalState {
     pub altstack_size: AtomicUsize,
     /// The save area the C library's signal thread made for this thread's frames (0: none; SGN3).
     pub save: AtomicUsize,
-    /// The signal frames live on the thread's stacks (SGN3).
-    pub frames: AtomicU32,
+    /// The innermost handler's record, on the thread's chain of them (0: none; `libc`'s `words.rs`).
+    pub top: AtomicU64,
+    /// Records made so far, which tells two made at one place apart.
+    pub records: AtomicU32,
+    /// The mapping of the stack the thread began on: until `own_hi` is set, `own_lo` is an address on it.
+    pub own_lo: AtomicUsize,
+    pub own_hi: AtomicUsize,
     /// The thread holds the lock of the C library's table of actions (SGN3): the signal thread then does not take it for a fault of this one.
     pub table: AtomicU32,
     /// How many C library entries the thread is inside (0: the program's own code, or a sleep): no handler runs on the way out of an inner one.
@@ -117,23 +122,12 @@ pub struct SignalState {
     /// Inside a call that waits under a mask of its own (`sigsuspend`, `ppoll`): the mask that was. The process server is told as
     /// blocked what both block, so that it is never told of less than the mask the call puts back.
     pub masked_was: AtomicU64,
-    /// The handlers running when the outermost such wait began (`frames` and `nest` together): a `longjmp` to as few leaves it.
-    pub masked_at: AtomicU32,
-    /// The mask that the innermost such wait puts back (a handler's `ucontext` says it, and may change it), and the handlers (frames and
-    /// nest) that ran when the wait began, plus one (0: no wait).
+    /// The mask that the wait whose code runs puts back (a handler's `ucontext` says it, and may change it), and whether there is
+    /// such a wait (1).
     pub under_mask: AtomicU64,
     pub under_at: AtomicU32,
-    /// What lies under the innermost handler the thread runs itself, which a jump out of a handler further in leaves standing: the calls
-    /// parked (low byte), whether a call's frames are there (bit 8), and whether that call is a cancellation point (bit 9). 0 outside a handler.
-    pub handler_base: AtomicU32,
-    /// The record of the server call the thread is making with handlers let in (`libc`'s `ServerCall`), 0 in the program's own code and
-    /// in every handler.
+    /// The record of the wait whose code runs (`libc`'s `WaitRecord`), 0 in the program's own code and in every handler.
     pub in_call: AtomicUsize,
-    /// The signal thread's frame whose handler is about to run, over a call left in its record: a signal delivered first is as one in
-    /// that call's wait. 0 otherwise.
-    pub arriving: AtomicUsize,
-    /// The handlers the library itself has called and not had back.
-    pub nest: AtomicU32,
     /// The signals the C library counts this thread as not blocking, in its count of who could take each (SGN7).
     pub counted: AtomicU64,
     /// The ids of the calls the thread keeps parked (at most four), and how many.
@@ -156,7 +150,10 @@ impl SignalState {
             altstack_sp: AtomicUsize::new(0),
             altstack_size: AtomicUsize::new(0),
             save: AtomicUsize::new(0),
-            frames: AtomicU32::new(0),
+            top: AtomicU64::new(0),
+            records: AtomicU32::new(0),
+            own_lo: AtomicUsize::new(0),
+            own_hi: AtomicUsize::new(0),
             table: AtomicU32::new(0),
             depth: AtomicU32::new(0),
             ran: AtomicU32::new(0),
@@ -181,13 +178,9 @@ impl SignalState {
             child_word: AtomicU32::new(0),
             child_waits: AtomicU32::new(0),
             masked_was: AtomicU64::new(0),
-            masked_at: AtomicU32::new(0),
             under_mask: AtomicU64::new(0),
             under_at: AtomicU32::new(0),
-            handler_base: AtomicU32::new(0),
             in_call: AtomicUsize::new(0),
-            arriving: AtomicUsize::new(0),
-            nest: AtomicU32::new(0),
         }
     }
 }

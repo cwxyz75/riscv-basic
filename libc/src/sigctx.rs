@@ -12,7 +12,7 @@
 //! **Coming back.** All of the library's bookkeeping is done before the registers are loaded. At a call's end, code that was sent elsewhere
 //! and comes back to the old `pc` goes on with the call's return. In a wait, a changed `pc` leaves the call for good (as `siglongjmp`
 //! does), and coming back ends the process ([`came_back`]); the same for a frame of the signal thread's taken inside a server call
-//! (`sig::leave_server_call`). What says so is a flag in the left call's own frame, set before any register is loaded: a come-back after
+//! (`words.rs`). What says so is a flag in the left call's own frame, set before any register is loaded: a come-back after
 //! the program has used that stack again returns through overwritten frames, with or without the flag, as on Linux.
 
 use core::ffi::{c_int, c_void};
@@ -233,6 +233,16 @@ pub(crate) struct Left {
     pub switched: bool,
     /// The handler changed the `pc`: the capture is to be gone to ([`leave_for`]).
     pub jumps: bool,
+    /// Where the context says to go on.
+    pub pc: u64,
+    pub sp: u64,
+}
+
+/// The `pc` and `sp` of the context that [`call`] writes of `capture`.
+pub(crate) fn taken(capture: *mut u8) -> (u64, u64) {
+    // SAFETY: the capture's general registers, `x2` second.
+    let sp = unsafe { capture.cast::<u64>().add(1).read() };
+    (__os_context_resume as *const () as u64, sp)
 }
 
 /// Write the frame of `info` on the handler's stack from `capture`, call `handler` with it, and read it back into `capture`. A frame that
@@ -253,6 +263,8 @@ pub(crate) fn call(
         changed: bool,
         switched: bool,
         jumps: bool,
+        pc: u64,
+        sp: u64,
     }
     extern "C" fn on_frame(arg: *mut c_void, base: *mut u8) {
         // SAFETY: the pointer `call` made of its own local.
@@ -270,7 +282,7 @@ pub(crate) fn call(
         let point = __os_context_resume as *const () as u64;
         (general[0], general[31]) = (point, point);
         let taken = *general;
-        let trailer = sigframe::Trailer::default();
+        let trailer = [0; sigframe::TRAILER_WORDS];
         if !sigframe::write(
             frame,
             base as u64,
@@ -299,6 +311,7 @@ pub(crate) fn call(
         // (x8: every delivery's return point is the same `pc`, and its frame tells them apart)
         state.switched = general[7] != taken[7];
         state.jumps = general[31] != point;
+        (state.pc, state.sp) = (general[31], general[1]);
     }
     let mut state = State {
         capture,
@@ -320,6 +333,8 @@ pub(crate) fn call(
         changed: false,
         switched: false,
         jumps: false,
+        pc: 0,
+        sp: 0,
     };
     let top = if stacks.switch {
         stacks.ss + stacks.size
@@ -340,6 +355,8 @@ pub(crate) fn call(
         changed: state.changed,
         switched: state.switched,
         jumps: state.jumps,
+        pc: state.pc,
+        sp: state.sp,
     }
 }
 

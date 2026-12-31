@@ -67,5 +67,6 @@ mod unixrec;
 mod unixrights;
 mod wallclock;
 mod wchar;
+mod words;
 
 pub use start::run_main;

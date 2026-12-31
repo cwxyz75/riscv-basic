@@ -67,6 +67,8 @@ pub struct Under {
     pub masked: u64,
     /// Waits for a time of the real-time clock.
     pub clocks: u32,
+    /// The newest record of the locks that the library calls under way hold (the library's: it lets go of those a return leaves).
+    pub holds: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -176,6 +178,20 @@ pub enum Fault {
     HealsLate,
     /// A record that was written over stops the healing.
     KeepsUnread,
+}
+
+/// The words of the program's code that runs over the chain `top`: what the innermost handler began with. (A wait's `if_left`.)
+pub fn program(records: &impl Records, top: u64) -> Words {
+    let under = records.handler(top).map_or_else(Under::default, |h| {
+        let mut u = h.saved.under;
+        u.calling |= h.saved.place.depth > 0;
+        u
+    });
+    Words {
+        under,
+        top,
+        ..Words::default()
+    }
 }
 
 /// Rule 3: a wait that found the words `before` returns.
@@ -316,10 +332,21 @@ pub fn handler_returns(
     let mut w = h.saved;
     w.place = Place::default();
     w.history = History::default();
+    w.under.holds = holds_of_program(records, h);
     put_back_all(now, w, fault);
     if fault != Fault::HealsLate {
         heal(records, now, stack, sp, fault);
     }
+}
+
+/// What is held under the program's code that `h` interrupted or was over: a library function left for good gives up what it took.
+fn holds_of_program(records: &impl Records, h: &Handler) -> u64 {
+    if h.saved.place.depth == 0 {
+        return h.saved.under.holds;
+    }
+    records
+        .handler(h.saved.top)
+        .map_or(0, |o| o.saved.under.holds)
 }
 
 /// Whether what lies at `at` on `on` is gone while the code runs at `sp` on `stack`.
@@ -350,7 +377,9 @@ pub fn heal(records: &impl Records, now: &mut Words, stack: Stack, sp: u64, faul
         let under = if h.in_call.call != 0 {
             h.in_call.if_left
         } else {
-            h.saved
+            let mut w = h.saved;
+            w.under.holds = holds_of_program(records, &h);
+            w
         };
         now.under = under.under;
         now.top = under.top;

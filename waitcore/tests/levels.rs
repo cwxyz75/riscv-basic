@@ -34,6 +34,8 @@ struct Act {
     below: Words,
     /// The history of the call, if this is library code (a call's history is kept by its first activation).
     history: History,
+    /// The lock this function took (0: not one).
+    hold: u64,
     /// The mask that this wait puts back.
     put_back: Option<u64>,
     /// Where its code runs.
@@ -135,6 +137,7 @@ impl World {
         self.truth.push(Act {
             what,
             below,
+            hold: 0,
             history: History::default(),
             put_back: self.now.place.put_back,
             stack,
@@ -163,7 +166,16 @@ impl World {
     }
 
     fn under(&self) -> Under {
-        let mut u = Under::default();
+        // (a function's lock is taken as it is entered, and given back as it is left)
+        let holds = self
+            .truth
+            .iter()
+            .rev()
+            .find_map(|a| (a.hold != 0).then_some(a.hold));
+        let mut u = Under {
+            holds: holds.unwrap_or(0),
+            ..Under::default()
+        };
         for (i, a) in self.truth.iter().enumerate() {
             match a.what {
                 What::Wait(kind, w) => {
@@ -330,11 +342,15 @@ impl World {
                 let below = self.now;
                 self.now.place.depth = 1;
                 self.now.history = History::default();
+                self.serial += 1;
+                self.now.under.holds = self.serial;
                 self.overwrite(stack, sp);
                 self.push(What::Entry, stack, sp - 5, below);
+                self.truth.last_mut().unwrap().hold = self.serial;
             }
             Event::Exit => {
-                self.truth.pop();
+                let a = self.truth.pop().unwrap();
+                self.now.under.holds = a.below.under.holds;
                 self.now.place = Place::default();
                 self.now.history = History::default();
             }
@@ -350,14 +366,8 @@ impl World {
                 self.serial += 1;
                 let serial = self.serial;
                 let before = self.now;
-                let if_left = outer.map_or(
-                    Words {
-                        place: Place::default(),
-                        history: History::default(),
-                        ..before
-                    },
-                    |o| o.if_left,
-                );
+                let if_left = program(self, before.top);
+                let _ = outer.map(|o| debug_assert_eq!(o.if_left.top, if_left.top));
                 let w = Wait {
                     serial,
                     call: outer.map_or(serial, |o| o.call),
