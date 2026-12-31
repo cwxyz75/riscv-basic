@@ -3,9 +3,11 @@
 
 use kcore::handle::HandleTable;
 use kcore::ipc::*;
-use kcore::observe::Section;
+use kcore::observe::{ObsKind, Section, Via};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+
+const MASK: u32 = 1 << 24;
 
 thread_local! {
     static LIVE: Cell<isize> = const { Cell::new(0) };
@@ -30,32 +32,49 @@ unsafe impl GlobalAlloc for Bytes {
 #[global_allocator]
 static A: Bytes = Bytes;
 
-/// The heap bytes a section holds after it is fitted for a call, on a registry with `threads` admitted threads and `ports` live ports.
+/// The heap bytes a call's section holds after it is fitted and has signalled an event that every thread waits on, on a registry with `threads` waiting
+/// threads and `ports` live ports.
 fn held_by_a_section(threads: u64, ports: usize) -> isize {
     let mut registry = kcore::object::Registry::<KObj>::new();
     registry.set_obs_capacity(16_384).unwrap();
     let mut own = kcore::ipc::KOwned::with(registry);
-    let mut reg = own.cx();
     let mut t = HandleTable::new(4096);
-    for _ in 0..ports {
-        port_create(&mut reg, &mut t).unwrap();
-    }
-    for th in 1..=threads {
-        reg.obs_admit(th).unwrap();
-    }
+    let event = {
+        let mut reg = own.cx();
+        for _ in 0..ports {
+            port_create(&mut reg, &mut t).unwrap();
+        }
+        let event = event_create(&mut reg, &mut t).unwrap();
+        let obj = t.get(event).unwrap().obj;
+        let via = Via {
+            table: t.id(),
+            handle: event.0,
+        };
+        for th in 1..=threads {
+            reg.obs_admit(th).unwrap();
+            assert!(reg.obs_register(th, obj, ObsKind::Mask(MASK), via).unwrap());
+        }
+        event
+    };
     let before = LIVE.with(Cell::get);
     let mut section = Section::new();
-    section.fit_call().unwrap();
+    fit(&mut section, &own.reg);
+    object_signal(&mut Kobjs::new(&own.reg, &mut section), &t, event, 0, MASK).unwrap();
     let held = LIVE.with(Cell::get) - before;
     drop(section);
     held
+}
+
+/// (the one line that differs with the code before HR1, where the room was fitted to the registry: `section.fit(reg.shared())`)
+fn fit(section: &mut Section, _reg: &kcore::object::Registry<KObj>) {
+    section.fit_call().unwrap();
 }
 
 #[test]
 fn a_held_section_does_not_grow_with_the_threads_or_the_ports() {
     let small = held_by_a_section(10, 8);
     let large = held_by_a_section(10_000, 1_000);
-    println!("a fitted section holds {small} bytes with 10 threads and 8 ports, {large} with 10000 and 1000");
+    println!("a fitted section holds {small} bytes with 10 waiting threads and 8 ports, {large} with 10000 and 1000");
     assert_eq!(small, large);
 }
 

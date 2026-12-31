@@ -441,12 +441,12 @@ fn socket_bytes_move_in_and_a_failed_copy_takes_nothing() {
         Ok(6)
     );
     assert_eq!(
-        hot::socket_read(&mut v, &t, b, 4, &mut jobs, |_| Err(Status::InvalidArgs)),
+        hot::socket_read(&mut v, &t, b, 4, &mut jobs, |_, _| Err(Status::InvalidArgs)),
         Err(HotError::Status(Status::InvalidArgs))
     );
     let mut got = Vec::new();
     assert_eq!(
-        hot::socket_read(&mut v, &t, b, 4, &mut jobs, |c| {
+        hot::socket_read(&mut v, &t, b, 4, &mut jobs, |_, c| {
             for s in c.slices() {
                 got.extend_from_slice(s);
             }

@@ -1024,12 +1024,25 @@ pub mod faultalloc {
     /// queued and not yet made.
     static CLOSES_HELD: AtomicBool = AtomicBool::new(false);
 
-    pub fn hold_closes(on: bool) {
-        CLOSES_HELD.store(on, Relaxed);
+    /// `debug_stat` 453 (HR1): 1 holds the queued closes back, 0 lets them run; a larger value is a handle, which arms [`take_spawn_stale`].
+    pub fn test_knob(value: u64) {
+        match value {
+            0 | 1 => CLOSES_HELD.store(value != 0, Relaxed),
+            _ => SPAWN_STALE.store(value, Relaxed),
+        }
     }
 
     pub fn closes_held() -> bool {
         CLOSES_HELD.load(Relaxed)
+    }
+
+    /// The handle the next `thread_spawn` closes before it says its tables are stale (HR1, `debug_stat` 454), or 0.
+    static SPAWN_STALE: AtomicU64 = AtomicU64::new(0);
+
+    /// The next `thread_spawn` with no large stack closes `handle` through its own section, as the undo of a refused spawn closes the handle it made, and
+    /// makes another round: the two-hart race it stands for (a waiter on the new handle before the undo) cannot be steered.
+    pub fn take_spawn_stale() -> u64 {
+        SPAWN_STALE.swap(0, Relaxed)
     }
 
     /// Sections made since boot because a hart had no spare (`debug_stat` 445, WN3).

@@ -218,15 +218,15 @@ pub fn pager_create_in(
     let mut new = NewPager { payer, id, close };
     let (ph, ch, obj) =
         ktable.with_table_mut(|kt| pager_make_in(objs, (handles, kt), jobs, &mut new))?;
-    if pager_list(jobs, payer.job(), obj).is_err()
-        || close_charge(objs, jobs, payer.job(), obj).is_err()
-    {
+    let listed = pager_list(jobs, payer.job(), obj)
+        .and_then(|()| close_charge(objs, jobs, payer.job(), obj));
+    if let Err(e) = listed {
         // (no room in the job's list after all: the pager goes again through its handles, under the same `HT`; its destruction gives back the use of the job
         // `pager_list` took and closes the kernel's end)
         let t = handles.held_mut();
         let _ = t.close(objs, Handle(ph));
         let _ = t.close(objs, Handle(ch));
-        return Err(Status::NoMemory);
+        return Err(e);
     }
     Ok((ph, ch))
 }
@@ -247,7 +247,7 @@ fn close_charge(objs: &Kobjs, jobs: &mut dyn JobsAt, job: JobId, obj: ObjId) -> 
         j.retain(job);
         Ok::<(), JobError>(())
     })
-    .map_err(|_| Status::NoMemory)?;
+    .map_err(crate::job_status)?;
     ipc::with_pager(objs.registry(), obj, |p| {
         if let Some(close) = p.close.as_mut() {
             close.paid = true;

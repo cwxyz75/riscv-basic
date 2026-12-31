@@ -3063,7 +3063,12 @@ impl<T: Object> Registry<T> {
     /// The debug kernel's check of the wake chains ([`crate::obsrec::ChainWatch`]), installed at boot while the registry is the only owner of its shared
     /// part; a no-op when it is not.
     pub fn set_chain_watch(&mut self, w: &'static dyn crate::obsrec::ChainWatch) {
-        if let Some(s) = alloc::sync::Arc::get_mut(&mut self.shared) {
+        let owner = alloc::sync::Arc::get_mut(&mut self.shared);
+        debug_assert!(
+            owner.is_some(),
+            "the wake check is installed before the registry is shared"
+        );
+        if let Some(s) = owner {
             s.recs.set_chain_watch(w);
         }
     }

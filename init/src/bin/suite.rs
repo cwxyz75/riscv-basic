@@ -7368,6 +7368,63 @@ fn calls_that_make_nothing_are_never_refused() -> Outcome {
     Ok(())
 }
 
+/// A user signal the test's second thread is let go by.
+const SPAWN_WAKE_BIT: u32 = 1 << 24;
+static SPAWN_WAKE_WAITING: AtomicU64 = AtomicU64::new(0);
+static SPAWN_WAKE_ANSWER: AtomicU64 = AtomicU64::new(0);
+
+/// Waits on the handle it was given until that handle is closed.
+extern "C" fn spawn_wake_waiter(handle: usize) -> ! {
+    SPAWN_WAKE_WAITING.store(1, Ordering::SeqCst);
+    let r = sys::object_wait(handle as u64, SPAWN_WAKE_BIT, sys::clock_get() + 10_000);
+    SPAWN_WAKE_ANSWER.store(
+        st(r).map_or(0, |s| s.code() as i64 as u64),
+        Ordering::SeqCst,
+    );
+    sys::thread_exit(0)
+}
+
+/// HR1 (INVARIANTS C3b): a spawn's round that closes a handle somebody waits through, and finds its tables stale, makes the wake before the preemption
+/// point between its rounds. (`debug_stat` 453 with the handle makes the round: the race that does it unaided, a waiter on the new thread's handle before a refused
+/// spawn closes it, needs two harts in one window.) A debug kernel stops at a preemption point with a wake owed.
+fn a_spawn_round_makes_its_wakes_before_its_preemption_point() -> Outcome {
+    let ev = event()?;
+    let dup = ok(sys::handle_duplicate(ev, Rights::SAME.0), "duplicate")?.a1 as u64;
+    SPAWN_WAKE_WAITING.store(0, Ordering::SeqCst);
+    SPAWN_WAKE_ANSWER.store(0, Ordering::SeqCst);
+    let spawn = |entry: extern "C" fn(usize) -> !, arg: u64| -> Result<u64, Detail> {
+        let rec = rt::SpawnArgs {
+            entry: entry as *const () as usize as u64,
+            flags: rt::abi::spawn::CALLER_STACK,
+            sp: own_stack()?,
+            arg,
+            ..rt::SpawnArgs::default()
+        };
+        Ok(ok(sys::thread_spawn(me()?, &rec), "thread_spawn")?.a1 as u64)
+    };
+    let waiter = spawn(spawn_wake_waiter, dup)?;
+    let until = sys::clock_get() + 5_000;
+    while SPAWN_WAKE_WAITING.load(Ordering::SeqCst) == 0 && sys::clock_get() < until {
+        nap_ticks(1);
+    }
+    nap_ticks(5); // it blocks
+    sweep_stat(453, dup);
+    let second = spawn(spawn_wake_waiter, ev)?;
+    let w = sys::object_wait(waiter, sig::TERMINATED, sys::clock_get() + 20_000);
+    ensure_eq!(w.status, 0, "the waiter was woken and ended");
+    ensure!(
+        SPAWN_WAKE_ANSWER.load(Ordering::SeqCst) != 0,
+        "its wait ended by the close of its handle"
+    );
+    ok(sys::object_signal(ev, 0, SPAWN_WAKE_BIT), "signal")?;
+    let w = sys::object_wait(second, sig::TERMINATED, sys::clock_get() + 20_000);
+    ensure_eq!(w.status, 0, "the spawn after the stale round was made");
+    sys::handle_close(waiter);
+    sys::handle_close(second);
+    sys::handle_close(ev);
+    Ok(())
+}
+
 /// HR1 (acceptance): a call that destroys a pager when no section can be had for the close of its channel's kernel end, the heap full, returns: the close
 /// is left to the memory worker and nothing is waited for. Many closes queued at once, each made once; a new pager and the end of the job that paid for
 /// the queued ones while they are queued. (On a `fault-alloc` kernel; without one the closes are made at once.)
@@ -7380,7 +7437,17 @@ fn a_pager_close_with_no_section_is_left_to_the_memory_worker() -> Outcome {
         let r = ok(sys::pager_create_in(j), "pager_create_in")?;
         *p = (r.a1 as u64, r.a2 as u64);
     }
-    // (453: the queued closes are held, so that what follows happens with every one of them still queued)
+    // (453: the queued closes are held, so that what follows happens with every one of them still queued; the knobs are let go on every way out, or the
+    // memory worker would wait for the rest of the boot)
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            sweep_stat(447, 0);
+            sweep_stat(201, 0);
+            sweep_stat(453, 0);
+        }
+    }
+    let _release = Release;
     sweep_stat(453, 1);
     sweep_stat(447, 1);
     sweep_stat(208, 1);
@@ -7392,7 +7459,11 @@ fn a_pager_close_with_no_section_is_left_to_the_memory_worker() -> Outcome {
     if refusing {
         for &(_, chan) in &pagers {
             let r = sys::object_wait(chan, sig::PEER_CLOSED, sys::clock_get());
-            ensure!(r.status != 0, "a queued close is not made yet");
+            ensure_eq!(
+                r.status(),
+                Some(S::TimedOut),
+                "a queued close is not made yet"
+            );
         }
     }
     // (another pager beside the queued ones, closed with its context in hand)
@@ -83818,6 +83889,10 @@ pub fn app_main() -> i32 {
         (
             "a_pager_close_with_no_section_is_left_to_the_memory_worker",
             a_pager_close_with_no_section_is_left_to_the_memory_worker,
+        ),
+        (
+            "a_spawn_round_makes_its_wakes_before_its_preemption_point",
+            a_spawn_round_makes_its_wakes_before_its_preemption_point,
         ),
         (
             "a_stopped_thread_can_be_resumed_with_the_heap_refusing",

@@ -373,7 +373,7 @@ fn armed_cleanup(w: &mut World) {
             _ => {}
         }
     }
-    w.objs.cx().take_wakes();
+    w.objs.cx().drop_wakes();
     // (KLIM1: the collector's unlink of the jobs that died: their slots leave their parents' lists and the parents' uses go)
     w.jobs.unlink_pending(usize::MAX);
 }
@@ -618,7 +618,7 @@ impl PW {
                 break;
             }
         }
-        self.objs.cx().take_wakes();
+        self.objs.cx().drop_wakes();
     }
 }
 
@@ -992,7 +992,7 @@ impl UW {
         }
         // (a thread's own section has no spare answer: its wakes go on its chain)
         if !self.us.sec.own_of_thread() {
-            self.us.objs().take_wakes();
+            self.us.objs().drop_wakes();
         }
     }
     /// A channel end in process 1 (both ends its own).

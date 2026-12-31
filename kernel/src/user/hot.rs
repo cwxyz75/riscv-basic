@@ -1004,7 +1004,7 @@ fn once_finish(
 ) -> Result<Counts, HotError> {
     // (the take may have woken a writer, and a long copy has preemption points: the wakes are made first)
     if read.data().len() > super::trap::COPY_CHUNK {
-        crate::heap::nofail(|| thread::wake_chain_quiet(ans, cx.shared.recs(), false));
+        wake_before_copy(cx, ans);
     }
     if copy_out_chunked(cx, bytes_at, read.data()).is_err()
         || copy_handles_out(cx, handles_at, read.handles()).is_err()
@@ -1075,6 +1075,10 @@ fn read_held(
     if held.handles() > 0 && cx.ht.with_table(|t| t.room()) < held.handles() {
         read_abort(cx, ans, held);
         return Err(Status::Quota.into());
+    }
+    // (the take may have woken a writer, and a long copy has preemption points: the wakes are made first)
+    if held.data().len() > super::trap::COPY_CHUNK {
+        wake_before_copy(cx, ans);
     }
     if copy_out_chunked(cx, bytes_at, held.data()).is_err() || cx.disturbed() {
         *fallback = true;
@@ -1192,6 +1196,12 @@ fn copy_out_pieces(cx: &Ctx, ptr: u64, bytes: &[u8]) -> (Result<(), Status>, boo
         }
     }
     (Ok(()), moved)
+}
+
+/// The wakes a hot call's take collected, made before its copy out: the copy has preemption points, and a wake crosses none. A frame of its own (KT13).
+#[inline(never)]
+fn wake_before_copy(cx: &Ctx, ans: &mut Answer) {
+    crate::heap::nofail(|| thread::wake_chain_quiet(ans, cx.shared.recs(), false));
 }
 
 /// The record of `socket_readv` or `socket_writev` and its vector, copied in before any lock: the flags, the buffers and their total. `None` for anything the full path
@@ -1363,8 +1373,12 @@ fn socket_read_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6], vectored: bool) 
             Handle(a[0]),
             max,
             &mut kmem::lazy_jobs(),
-            |claim| {
+            |v, claim| {
                 drop(pin.take());
+                // (the take may have woken a writer, and a long copy has preemption points: the wakes are made first)
+                if claim.n() > super::trap::COPY_CHUNK {
+                    wake_before_copy(cx, v.answer());
+                }
                 // (in `COPY_CHUNK` pieces with a window between, as the channel read's copy: a 64 KiB read is not one stretch with interrupts off)
                 let res = hot_scatter(cx, claim, segs, &mut moved);
                 if res.is_err() {

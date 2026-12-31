@@ -76,6 +76,14 @@ impl CallCx {
         self.wake_now();
     }
 
+    /// The call's preemption point (`irq::window()`): the wakes collected so far are made first, so that no wake waits while the thread is off its hart.
+    /// **Every window of a function that holds a call's context goes through here** (`scripts/check_docs.py`, WINDOWS): a raw `irq::window()` is for code
+    /// that can have no answer with wakes on it, or whose caller has delivered them.
+    pub(super) fn window(&mut self) {
+        self.wake_before_waiting();
+        crate::irq::window();
+    }
+
     /// The call goes on over the calling thread's own section (WN3: `channel_reply_wait`'s wait half): the section it has been on is ended first, as
     /// [`call_end`] ends a call (what it owes is paid before the sleep, not after it), and the caller's process is the one already found, so nothing can
     /// refuse. A thread with no own section to give (a defect) keeps the one it has.

@@ -349,8 +349,8 @@ pub struct PerHart {
     /// The answer the hot calls on this hart collect into (OSP4 part 3, `user::hot`): taken out by a call before its locks and put back after (a call
     /// that sleeps keeps it, without its buffers, and the next call here makes another), so a call never shares one.
     pub hot_ans: AnswerCell,
-    /// The room of a hot call that sleeps (`hot::give_room`): the next answer collected into on this hart takes it, so the heap holds a room a hart,
-    /// not one a sleeper.
+    /// The buffers of a hot call that sleeps (`hot::give_bufs`): the next answer collected into on this hart takes them, so the heap holds one set a
+    /// hart, not one a sleeper.
     pub hot_bufs: BufsCell,
     /// The answer the external-interrupt path collects its wakes into (OSP5 item 4, `user::irq_fired`): made at boot with a fixed room (`user::fresh_state`)
     /// and never fitted again, so an interrupt allocates nothing (X8). Taken out for a fire and put back with what it collected; its wakes are made after the

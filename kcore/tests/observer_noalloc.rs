@@ -192,7 +192,8 @@ fn a_mutation_that_wakes_observers_and_lists_a_binding_allocates_nothing() {
     // one cycle first: the answer's room and the tables settle at their sizes
     register(&mut r, dup);
     object_signal(&mut r.reg.cx(), &r.t, r.event, 0, MASK).unwrap();
-    r.reg.cx().take_wakes();
+    let (_, a) = count(|| r.reg.cx().drop_wakes());
+    assert_eq!(a, 0, "draining the chain of four waiters allocated");
     object_signal(&mut r.reg.cx(), &r.t, r.event, MASK, 0).unwrap();
     // (poll the binding off the port's list and clear the answer, as the first cycle left them)
     let _ = port_poll(&mut r.reg.cx(), &r.t, r.port);
