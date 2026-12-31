@@ -390,16 +390,18 @@ static WBB_WOKEN: AtomicBool = AtomicBool::new(false);
 const WBB_RESCUE_TICKS: u64 = 2_000;
 /// The second half's bound from the wake that counted to the woken thread running: the slack the old bound of `12 + LATE_TICKS`
 /// ticks over the whole window had beyond the waker's 3 ms sleep. The sleep itself is not judged here (`sleep_wakes_on_time`):
-/// A host that stops hart 0 alone for longer than this between the wake call and the woken thread running still fails the test
-/// (a few hundred microseconds of a running hart, not a halted one). Its timer interrupt on a halted hart can be any amount late when the host does not run that hart's thread, and one hart alone
-/// being late is not a pause the detector excuses (T284: 3 ms asleep took 13 to 78 ms under load, hart 0 alone late).
+/// its timer interrupt on a halted hart can be any amount late when the host does not run that hart's thread, and one hart alone
+/// being late is not a pause the detector excuses (T284: 3 ms asleep took 13 to 78 ms under load, hart 0 alone late). A host that
+/// stops hart 0 alone for longer than the bound between the wake call and the woken thread running (a few hundred microseconds of
+/// a running hart, not a halted one) still fails the test.
 const WBB_RESUME_NS: u64 = (9 + LATE_TICKS) * MS;
 /// When the waker of the second half made its last wake call, and whether one counted.
 static WBB_WAKE_NS: AtomicU64 = AtomicU64::new(0);
 static WBB_COUNTED: AtomicBool = AtomicBool::new(false);
 /// A pause of the host later than this inside the second half's window has the window taken again.
 const WBB_PAUSE_US: u64 = 5_000;
-/// The second half's waker found its counted wake lost: the thread stayed blocked for `WBB_RESCUE_TICKS` after it.
+/// The second half's waker found a wake lost: refused to a thread it had seen blocked, or counted and the thread stayed blocked
+/// for `WBB_RESCUE_TICKS` after it.
 static WBB_LOST: AtomicBool = AtomicBool::new(false);
 
 fn wake_before_block_is_not_lost() -> Outcome {
@@ -484,7 +486,7 @@ fn wbb_judge(
 fn wbb_a_real_block_is_woken(me: kcore::sched::Tid) -> Outcome {
     // Nothing is left over: now block for real, woken by a thread that wakes us after 3 ticks. A wake that finds us not yet blocked
     // (a pause of the host before our `block`) does not count and is not remembered, so the waker repeats it each tick until one
-    // counts; after a counted wake it waits for us to say we are awake, and if we do not within `WBB_RESCUE_TICKS` it records the wake
+    // counts (one refused although it saw us blocked is recorded as lost); after a counted wake it waits for us to say we are awake, and if we do not within `WBB_RESCUE_TICKS` it records the wake
     // as lost and wakes us again (a failure, not a hang). Judged: a wake counted (`block` did not return by itself), and we ran within
     // `WBB_RESUME_NS` of the call that made it. A window that a pause of the host covered (T284: two harts' timer interrupts more than `WBB_PAUSE_US` late
     // inside it) is taken again, at most three in a row.

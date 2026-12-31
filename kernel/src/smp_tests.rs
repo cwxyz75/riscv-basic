@@ -1950,7 +1950,7 @@ fn user_threads_run_in_parallel() -> Result<(), String> {
         return Ok(());
     }
     let before = smp::SPINNERS_READY.load(Ordering::SeqCst);
-    let spinners = [start_spinner()?, start_spinner()?];
+    let spinners = start_two_spinners()?;
     let ready = wait_for_two_spinners(before);
     user::reset_user_mode_high_water();
     thread::sleep_ns(80 * MS);
@@ -1966,6 +1966,20 @@ fn user_threads_run_in_parallel() -> Result<(), String> {
 #[inline(never)]
 fn start_spinner() -> Result<(u64, kcore::sched::Tid, crate::user::KernelEnd), String> {
     crate::user::start_with_roots(crate::user::CRASH_ELF, 3100).map_err(|e| format!("{e:?}"))
+}
+
+/// Both spinners; if the second cannot start, the first is ended.
+#[inline(never)]
+fn start_two_spinners() -> Result<[(u64, kcore::sched::Tid, crate::user::KernelEnd); 2], String> {
+    let first = start_spinner()?;
+    match start_spinner() {
+        Ok(second) => Ok([first, second]),
+        Err(e) => {
+            crate::user::end_process(first.0, -7);
+            crate::user::finish(first.0, first.1);
+            Err(e)
+        }
+    }
 }
 
 /// The verdict of `user_threads_run_in_parallel` (a frame of its own).
