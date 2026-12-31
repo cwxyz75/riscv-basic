@@ -8,6 +8,7 @@
   "dynamic-linking": true,
   "eh-frame-header": false,
   "emit-debug-gdb-scripts": false,
+  "frame-pointer": "non-leaf",
   "features": "+m,+a,+f,+d,+c,+zicsr,+zifencei,+zba,+zbb,+zbs,+zicond,+zcb,+zicbom,+zicboz,+zihintpause,+zkt,+zimop,+zcmop,+zawrs,+v,+zvbb,+zfa",
   "has-thread-local": true,
   "linker": "rust-lld",

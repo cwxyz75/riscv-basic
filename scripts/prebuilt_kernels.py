@@ -34,6 +34,8 @@ def result(value):
 
 
 def pack(tar, paths, commit, target="target"):
+    # (the names of the user programs' functions go with each kernel that has them: `kernel/build.rs`)
+    paths = paths + [p + ".syms" for p in paths if os.path.exists(os.path.join(target, p + ".syms"))]
     files = {p: digest(os.path.join(target, p)) for p in paths}
     manifest = json.dumps({"commit": commit, "files": files}).encode()
     with tarfile.open(tar, "w") as t:

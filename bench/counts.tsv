@@ -26,23 +26,26 @@
 # 2026-12-31: each stream has a lock (OD506). The one-byte rows of a one-thread program are no dearer than before (`getc` and `putc` were 89 and 116,
 # locking or not); once a second thread has existed the locking byte calls are 231 and 258. A whole call takes and records the lock: `fputs` of one byte
 # was 449 (453 threaded). Counted as the rows of 2026-12-30.
+# 2026-12-31 (OD510): user programs have frame pointers. The stdio rows are as counted (`putc` 108 -> 113, `getc` 80 -> 76: one register fewer, and a
+# record set up where a path calls). The suite that measures the other rows is a user program too: the two that moved by over 3 % are carried on
+# by one laptop's ratio (futex_wake_no_waiter 1281 -> 1152, event_signal_wait 10335 -> 9952); the rest moved under 3 % and are kept.
 #@ machine: Linux x86_64 AMD EPYC 7763 64-Core Processor
 #@ qemu: 11.1.3
 smp1	count_handle_dup_close	11738	instr
 smp1	count_channel_write_read_64	22616	instr
-smp1	count_event_signal_wait	10137	instr
+smp1	count_event_signal_wait	9761	instr
 smp1	count_page_fault_fresh_page	20049	instr
 smp1	count_thread_create_join	207199	instr
-smp1	count_futex_wake_no_waiter	1116	instr
+smp1	count_futex_wake_no_waiter	1004	instr
 smp1	count_channel_call_round_trip	142911	instr
 # 2026-12-31 (OD508): `fputs` 751 -> 306 with one thread (a write that only fills the buffer records nothing) and 751 -> 815 threaded (the hold record also
 # lifts and restores the mark of a holder that waits for input).
-smp1	count_c_stdio_getc	80	instr
-smp1	count_c_stdio_putc	108	instr
-smp1	count_c_stdio_getc_locking	85	instr
-smp1	count_c_stdio_putc_locking	116	instr
-smp1	count_c_stdio_fputs	306	instr
-smp1	count_c_stdio_getc_threaded	231	instr
-smp1	count_c_stdio_putc_threaded	258	instr
-smp1	count_c_stdio_fputs_threaded	815	instr
+smp1	count_c_stdio_getc	76	instr
+smp1	count_c_stdio_putc	113	instr
+smp1	count_c_stdio_getc_locking	81	instr
+smp1	count_c_stdio_putc_locking	121	instr
+smp1	count_c_stdio_fputs	286	instr
+smp1	count_c_stdio_getc_threaded	223	instr
+smp1	count_c_stdio_putc_threaded	264	instr
+smp1	count_c_stdio_fputs_threaded	839	instr
 smp1	count_vmo_write_read_64k	506853	instr
