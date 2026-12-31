@@ -9412,7 +9412,18 @@ fn timer_set_cpu_arm(
 ) -> Result<(ObjId, bool), Status> {
     let obj = timer_of(reg, table, h, abi::rights::TimerRights::SET)?;
     let sub = cpu_subject_of(reg, table, spec.clock, Handle(subject))?;
-    Ok((obj, timer_set_cpu(reg, obj, spec, sub)?))
+    let changed = timer_set_cpu(reg, obj, spec, sub)?;
+    // (HR2: the thread was read before the timer was listed, and the sweep that ends it may have run between: read again. It is marked gone before that
+    // sweep, so either the sweep found the record or this finds the mark. Threads only: a thread id is not used again, a process's clock is.)
+    if let crate::timer::CpuSubject::Thread(tid) = sub {
+        if matches!(
+            cpu_subject_of(reg, table, spec.clock, Handle(subject)),
+            Ok(crate::timer::CpuSubject::Gone)
+        ) {
+            cpu_subject_gone(reg, crate::timer::Subject::Thread(tid));
+        }
+    }
+    Ok((obj, changed))
 }
 
 /// `timer_set` (OF1, OF2): the record's fields were read by the caller (`timer_set_check` first). INVALID_ARGS for a clock the kernel does not have, or a `subject`
