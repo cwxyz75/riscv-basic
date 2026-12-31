@@ -1206,6 +1206,10 @@ static void *read_later(void *arg) {
 }
 
 // A stream's write to a full eventfd waits for a read: with no writer ever stuck on it before, and after one has been.
+static long ms_between(const struct timespec *a, const struct timespec *b) {
+    return (b->tv_sec - a->tv_sec) * 1000 + (b->tv_nsec - a->tv_nsec) / 1000000;
+}
+
 static void eventfd_full(void) {
     int e = eventfd(0, 0);
     CHECK(e >= 0);
@@ -1216,7 +1220,12 @@ static void eventfd_full(void) {
     for (int again = 0; again < 2; again++) {
         CHECK(write(e, &full, sizeof full) == (ssize_t)sizeof full);
         CHECK(pthread_create(&t, 0, read_later, &e) == 0);
+        // (and it sleeps: a wait that spins uses the processor for as long as it lasts)
+        struct timespec c0, c1, w0, w1;
+        CHECK(clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &c0) == 0 && clock_gettime(CLOCK_MONOTONIC, &w0) == 0);
         CHECK(fwrite(&one, 1, sizeof one, f) == sizeof one && fflush(f) == 0);
+        CHECK(clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &c1) == 0 && clock_gettime(CLOCK_MONOTONIC, &w1) == 0);
+        CHECK(ms_between(&c0, &c1) < ms_between(&w0, &w1) / 2 + 20);
         CHECK(pthread_join(t, 0) == 0);
         CHECK(read(e, &v, sizeof v) == (ssize_t)sizeof v && v == 1);
     }

@@ -993,6 +993,10 @@ pub unsafe extern "C" fn timer_create(
         t.next
     };
     let value = ev.map_or(id as usize, |e| e.value);
+    // (the notifier creates threads at times of its own: the streams are locked from here, on the program's thread)
+    if matches!(notify, Notify::Thread(..)) {
+        crate::thread::set_threaded(true);
+    }
     let made = if matches!(notify, Notify::Thread(..))
         && crate::sigthread::need_notifier(notifier).is_err()
     {

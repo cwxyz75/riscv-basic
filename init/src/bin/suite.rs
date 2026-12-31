@@ -72979,6 +72979,13 @@ fn a_c_programs_asynchronous_signals_are_as_the_hosts() -> Outcome {
         include_str!("../../../libc/tests/c/sigfflush.expected"),
         0,
     )?;
+    // (T52: one stream used by several threads)
+    children_run(
+        &[b"ctest", b"stdiolock", b"run", b"registered"],
+        u64::MAX,
+        include_str!("../../../libc/tests/c/stdiolock.expected"),
+        0,
+    )?;
     // (no host oracle: a handler that uses its thread's stream is not async-signal-safe there; here it runs between two calls, never inside)
     ensure_eq!(
         c_stdio_exit(b"handlers")?,
@@ -81486,7 +81493,16 @@ fn instruction_counts_report() -> Outcome {
 /// What the C library's `getc_unlocked` and `putc_unlocked` cost a byte that the buffer has or has room for: `ctest stdiocost` measures itself
 /// (libc/tests/c/stdiocost.c) and exits with the figure.
 fn count_c_stdio() -> Outcome {
-    for (name, what) in [("c_stdio_getc", &b"getc"[..]), ("c_stdio_putc", b"putc")] {
+    for (name, what) in [
+        ("c_stdio_getc", &b"getc"[..]),
+        ("c_stdio_putc", b"putc"),
+        ("c_stdio_getc_locking", b"lgetc"),
+        ("c_stdio_putc_locking", b"lputc"),
+        ("c_stdio_fputs", b"fputs"),
+        ("c_stdio_getc_threaded", b"lgetc+t"),
+        ("c_stdio_putc_threaded", b"lputc+t"),
+        ("c_stdio_fputs_threaded", b"fputs+t"),
+    ] {
         let per = c_stdio_exit(what)?;
         ensure!(per > 0, "ctest stdiocost failed: exit {per}");
         count_line(name, per as u64, 1);

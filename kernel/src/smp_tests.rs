@@ -1067,7 +1067,7 @@ const PASSED_AT_ARMING_MAX: u32 = 3;
 /// The emulator keys its translated code on the hart's vector configuration (`vtype`, `vill`, whether `vl` is the maximum), with the
 /// vector unit off or on, and a hart keeps what was last set on it. The first pass of the expiry under a configuration the emulator
 /// has not seen translates the whole path anew, 1 to 3 ms on a loaded host, which the spinner's CPU clock is charged, with no hart
-/// stopped and no interrupt late for any witness to see (T284, OD506). Hardware has no such cost.
+/// stopped and no interrupt late for any witness to see (T284, OD507). Hardware has no such cost.
 fn vector_config_reset(_: usize) {
     crate::fp::reset_vector_config();
 }

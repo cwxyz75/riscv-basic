@@ -2,7 +2,9 @@
  *
  * `ctest stdiocost getc` and `... putc` exit with the retired instructions of one `getc_unlocked` or `putc_unlocked` whose byte the buffer
  * has or has room for (the loop around it included): the suite's `instruction_counts_report` reports them, and `make os-count` compares them
- * with bench/counts.tsv. The counter is exact only under `-icount`; elsewhere the figure is printed and means nothing.
+ * with bench/counts.tsv. `lgetc`, `lputc` and `fputs` (of one byte) are the locking calls; each with `+t` after it is measured once the
+ * process has had a second thread (T52: the stream's lock is then taken). The counter is exact only under `-icount`; elsewhere the figure is
+ * printed and means nothing.
  *
  * `ctest stdiocost handlers` exits 1 if a handler that writes to the stream its thread is writing to (not async-signal-safe in POSIX; this
  * library runs it between two calls, never inside one) loses no byte of either and doubles none, and an asynchronous cancellation of a thread
@@ -150,6 +152,8 @@ static int handlers(void) {
     return e.b == 0 && e.other == 0 ? 1 : 25;
 }
 
+static void *nothing(void *p) { return p; }
+
 /* The least of the windows: a timer interrupt inside one only adds to it. */
 int stdiocost_test(const char *what) {
     if (strcmp(what, "handlers") == 0) return handlers();
@@ -157,7 +161,19 @@ int stdiocost_test(const char *what) {
     int p[2];
     memset(bytes, 'x', sizeof bytes);
     if (pipe(p) != 0) return 0;
-    int put = strcmp(what, "putc") == 0;
+    /* (which call: the first letters of `what`, up to a `+t`) */
+    size_t len = strcspn(what, "+");
+    enum { GETC, PUTC, LGETC, LPUTC, FPUTS } call;
+    if (len == 4 && memcmp(what, "getc", 4) == 0) call = GETC;
+    else if (len == 4 && memcmp(what, "putc", 4) == 0) call = PUTC;
+    else if (len == 5 && memcmp(what, "lgetc", 5) == 0) call = LGETC;
+    else if (len == 5 && memcmp(what, "lputc", 5) == 0) call = LPUTC;
+    else call = FPUTS;
+    int put = call == PUTC || call == LPUTC || call == FPUTS;
+    if (what[len] == '+') {
+        pthread_t t;
+        if (pthread_create(&t, 0, nothing, 0) != 0 || pthread_join(t, 0) != 0) return 0;
+    }
     FILE *f = fdopen(p[put], put ? "w" : "r");
     if (!f) return 0;
     uint64_t least = UINT64_MAX;
@@ -170,10 +186,23 @@ int stdiocost_test(const char *what) {
         }
         int ok = 1;
         uint64_t t0 = instret();
-        if (put)
-            for (int i = 0; i < BYTES; i++) ok &= putc_unlocked('x', f) == 'x';
-        else
+        switch (call) {
+        case GETC:
             for (int i = 0; i < BYTES; i++) ok &= getc_unlocked(f) == 'x';
+            break;
+        case PUTC:
+            for (int i = 0; i < BYTES; i++) ok &= putc_unlocked('x', f) == 'x';
+            break;
+        case LGETC:
+            for (int i = 0; i < BYTES; i++) ok &= getc(f) == 'x';
+            break;
+        case LPUTC:
+            for (int i = 0; i < BYTES; i++) ok &= putc('x', f) == 'x';
+            break;
+        case FPUTS:
+            for (int i = 0; i < BYTES; i++) ok &= fputs("x", f) >= 0;
+            break;
+        }
         uint64_t t = instret() - t0;
         if (!ok) return 0;
         if (t < least) least = t;

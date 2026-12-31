@@ -1,20 +1,11 @@
 //! The small POSIX and GNU functions BusyBox and other ported software call that are thin glue over what the library already
-//! has (UV8): the `*_unlocked` stdio names (a stream has no lock of its own, so they are the plain ones), `dprintf`,
+//! has (UV8): `dprintf`,
 //! `vasprintf`, `getopt`, `dirname`, a few string functions and `dup2` for the standard streams.
 
 use core::ffi::{c_char, c_int, c_void};
 use mapcore::{Gone, Kind, Piece, Release, Table};
 
 extern "C" {
-    fn getc(f: *mut c_void) -> c_int;
-    fn getchar() -> c_int;
-    fn putc(c: c_int, f: *mut c_void) -> c_int;
-    fn putchar(c: c_int) -> c_int;
-    fn fputs(s: *const c_char, f: *mut c_void) -> c_int;
-    fn fgets(s: *mut c_char, n: c_int, f: *mut c_void) -> *mut c_char;
-    fn ferror(f: *mut c_void) -> c_int;
-    fn feof(f: *mut c_void) -> c_int;
-    fn fileno(f: *mut c_void) -> c_int;
     fn vsnprintf(buf: *mut c_char, n: usize, fmt: *const c_char, ap: *mut c_void) -> c_int;
     fn malloc(n: usize) -> *mut c_void;
     fn write(fd: c_int, buf: *const c_void, n: usize) -> isize;
@@ -23,47 +14,6 @@ extern "C" {
     fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize;
     fn close(fd: c_int) -> c_int;
     fn fseek(f: *mut c_void, off: i64, whence: c_int) -> c_int;
-}
-
-// ---- stdio names ----
-
-// (each only forwards: the function it calls enters the library if it needs to)
-
-#[no_mangle]
-pub unsafe extern "C" fn getc_unlocked(f: *mut c_void) -> c_int {
-    getc(f)
-}
-#[no_mangle]
-pub unsafe extern "C" fn getchar_unlocked() -> c_int {
-    getchar()
-}
-#[no_mangle]
-pub unsafe extern "C" fn putc_unlocked(c: c_int, f: *mut c_void) -> c_int {
-    putc(c, f)
-}
-#[no_mangle]
-pub unsafe extern "C" fn putchar_unlocked(c: c_int) -> c_int {
-    putchar(c)
-}
-#[no_mangle]
-pub unsafe extern "C" fn fputs_unlocked(s: *const c_char, f: *mut c_void) -> c_int {
-    fputs(s, f)
-}
-#[no_mangle]
-pub unsafe extern "C" fn fgets_unlocked(s: *mut c_char, n: c_int, f: *mut c_void) -> *mut c_char {
-    fgets(s, n, f)
-}
-#[no_mangle]
-pub unsafe extern "C" fn feof_unlocked(f: *mut c_void) -> c_int {
-    feof(f)
-}
-#[no_mangle]
-pub unsafe extern "C" fn ferror_unlocked(f: *mut c_void) -> c_int {
-    ferror(f)
-}
-#[no_mangle]
-pub unsafe extern "C" fn fileno_unlocked(f: *mut c_void) -> c_int {
-    fileno(f)
 }
 
 /// `vasprintf`: format into a fresh `malloc`ed string (null on failure).
@@ -1814,7 +1764,6 @@ pub extern "C" fn endmntent(_f: *mut c_void) -> c_int {
 
 extern "C" {
     static mut environ: *mut *mut c_char;
-    fn fgetc(f: *mut c_void) -> c_int;
     fn realloc(p: *mut c_void, n: usize) -> *mut c_void;
     fn clock_gettime(clock: c_int, ts: *mut i64) -> c_int;
     fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char;
@@ -2042,8 +1991,18 @@ pub unsafe extern "C" fn getline(line: *mut *mut c_char, cap: *mut usize, f: *mu
         }
     }
     let mut n = 0usize;
+    // (one line under one hold of the stream)
+    let file = f as *mut crate::file::File;
+    let mut rec = crate::file::Hold::new();
+    let _held = match rec.take(file) {
+        Ok(h) => h,
+        Err(e) => {
+            crate::errno::set(e);
+            return -1;
+        }
+    };
     loop {
-        let c = fgetc(f);
+        let c = crate::file::getc_unlocked(file);
         if c < 0 {
             break;
         }
