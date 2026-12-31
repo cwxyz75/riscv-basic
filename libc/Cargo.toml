@@ -23,6 +23,7 @@ sockshim = { path = "../sockshim" }
 unixshim = { path = "../unixshim" }
 pathres = { path = "../pathres" }
 mapcore = { path = "../mapcore" }
+stdiocore = { path = "../stdiocore" }
 fdtable = { path = "../fdtable" }
 fdbundle = { path = "../fdbundle" }
 pregex = { path = "../pregex" }
