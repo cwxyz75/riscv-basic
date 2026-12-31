@@ -474,7 +474,22 @@ unsafe fn over(f: *mut File) -> (bool, bool) {
 pub(super) unsafe fn amiss(f: *mut File) -> bool {
     // SAFETY: the caller's.
     let (held, marked) = unsafe { over(f) };
-    held || marked
+    // SAFETY: the caller's.
+    held || marked || unsafe { unrecorded(f) }
+}
+
+/// Whether `f` was closed under a call that took no lock of it, and nothing records that call any more.
+///
+/// # Safety
+/// As [`lock_of`].
+unsafe fn unrecorded(f: *mut File) -> bool {
+    // SAFETY: the caller's.
+    unsafe {
+        !crate::thread::threaded()
+            && (*f).dead
+            && !recorded(f)
+            && !lock_of(f).mine(crate::thread::my_tid())
+    }
 }
 
 /// Give back what `f` is held or marked for that nothing left of this thread says: a take of its lock, or the mark that the holder
@@ -494,7 +509,21 @@ pub(super) unsafe fn mend(f: *mut File) -> bool {
         if held {
             release(f);
         }
-        held || marked
+        let done = unrecorded(f);
+        if done {
+            (*f).dead = false;
+            super::retire(f);
+        }
+        held || marked || done
+    }
+}
+
+/// The calling thread is ending: it is queued as a walk no more, whatever its records say (one on a stack of the program's own
+/// making is never found gone).
+pub(crate) fn leave_queue() {
+    if crate::sig::me().walker.linked.load(Ordering::Relaxed) {
+        // SAFETY: inside an entry, with `OPEN` let go.
+        unsafe { unqueue() };
     }
 }
 

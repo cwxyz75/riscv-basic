@@ -220,3 +220,5 @@ A handler's record and each `jmp_buf` hold the thread's signal words whole, and 
   is forgotten, so the calls under the handlers further down count as not there (a stream they hold loses its lock, and a cancellation
   may act over them). `siglongjmp` is always seen: use it. (The block names the record under the innermost and the outermost one; naming
   every one would be the list off the stack that OD511 rejects.)
+- A call left by a jump the library does not see, which had lifted the mark of an input wait around it (a handler's stream call over
+  that wait), leaves the mark lifted: `exit` and `fflush(NULL)` then wait for that input, as after a `siglongjmp` out of such a call.

@@ -1389,6 +1389,136 @@ static void unseen_then_setjmp(void) {
     int under = ftrylockfile(held_stream) != 0;
     printf(": held %d, the left one %d\n", under, ftrylockfile(second_stream) != 0);
 }
+static volatile int read_on;
+// What a jump nobody saw left is let go by a handler's own return too, before the return's calls lie over it.
+__attribute__((noinline)) static void scrawl(void) {
+    volatile char fill[32 * 1024];
+    for (unsigned i = 0; i < sizeof fill; i++)
+        fill[i] = (char)0xa5;
+}
+static void returns_after_a_jump(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si, (void)p;
+    char line[8];
+    if (!quiet_set(quiet_to)) {
+        fgets(line, sizeof line, second_stream);
+        _exit(7);
+    }
+    scrawl();
+    settled = 2;
+}
+static int b_end[2];
+static void *reads_then_looks(void *a) {
+    char line[8];
+    read_on = fgets(line, sizeof line, held_stream) != 0;
+    return a;
+}
+static void unseen_then_returns(void) {
+    int a[2];
+    CHECK(pipe(a) == 0 && pipe(b_end) == 0);
+    held_stream = fdopen(a[0], "r");
+    second_stream = fdopen(b_end[0], "r");
+    CHECK(held_stream != 0 && second_stream != 0);
+    set_for(SIGUSR1, returns_after_a_jump, SA_RESTART);
+    set_for(SIGUSR2, reads_from, 0);
+    read_on = 0;
+    pthread_t t;
+    CHECK(pthread_create(&t, 0, reads_then_looks, 0) == 0);
+    usleep(30000);
+    CHECK(pthread_kill(t, SIGUSR1) == 0);
+    usleep(30000);
+    CHECK(pthread_kill(t, SIGUSR2) == 0);
+    CHECK(until(&settled, 2));
+    usleep(30000);
+    CHECK(write(a[1], "x\n", 2) == 2);
+    CHECK(pthread_join(t, 0) == 0);
+    int first = ftrylockfile(held_stream) != 0;
+    printf(": read %d, held %d, the left one %d\n", read_on, first, ftrylockfile(second_stream) != 0);
+}
+// Three handlers over two stream calls, the top one on a frame of the signal thread's: it jumps back into the one under it, which
+// writes over its record and goes on. The call that one is in stays held.
+static void on_the_frame(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si, (void)p;
+    quiet_jump(quiet_to);
+}
+static void computes_then_reads(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si, (void)p;
+    if (!quiet_set(quiet_to)) {
+        settled = 1;
+        for (;;)
+            ;
+    }
+    scrawl();
+    getpid();
+    settled = 2;
+    for (;;)
+        pause();
+}
+static void reads_the_second(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si, (void)p;
+    char line[8];
+    fgets(line, sizeof line, second_stream);
+}
+static void unseen_from_a_frame(void) {
+    int a[2], b[2];
+    CHECK(pipe(a) == 0 && pipe(b) == 0);
+    held_stream = fdopen(a[0], "r");
+    second_stream = fdopen(b[0], "r");
+    CHECK(held_stream != 0 && second_stream != 0);
+    set_for(SIGUSR1, reads_the_second, 0);
+    set_for(SIGUSR2, computes_then_reads, 0);
+    set_for(SIGHUP, on_the_frame, 0);
+    pthread_t t;
+    CHECK(pthread_create(&t, 0, reads_a_line_slowly, 0) == 0);
+    usleep(30000);
+    CHECK(pthread_kill(t, SIGUSR1) == 0);
+    usleep(30000);
+    CHECK(pthread_kill(t, SIGUSR2) == 0);
+    CHECK(until(&settled, 1));
+    usleep(30000);
+    CHECK(pthread_kill(t, SIGHUP) == 0);
+    CHECK(until(&settled, 2));
+    int under = ftrylockfile(held_stream) != 0;
+    printf(": held %d, %d\n", under, ftrylockfile(second_stream) != 0);
+}
+// A stream closed by a handler over its read, which is then left by such a jump, is let go: a thread waiting for it goes on.
+static void closes_and_leaves(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si, (void)p;
+    CHECK(fclose(held_stream) == 0);
+    quiet_jump(quiet_to);
+}
+static void *closes_under_a_read(void *a) {
+    char line[8];
+    if (!quiet_set(quiet_to)) {
+        fgets(line, sizeof line, held_stream);
+        _exit(7);
+    }
+    getpid();
+    settled = 2;
+    for (;;)
+        pause();
+}
+static void *waits_for_it(void *a) {
+    flockfile(held_stream);
+    funlockfile(held_stream);
+    read_on = 1;
+    return a;
+}
+static void unseen_after_close(void) {
+    int fds[2];
+    CHECK(pipe(fds) == 0);
+    held_stream = fdopen(fds[0], "r");
+    CHECK(held_stream != 0);
+    set_for(SIGUSR1, closes_and_leaves, 0);
+    read_on = 0;
+    pthread_t t, w;
+    CHECK(pthread_create(&t, 0, closes_under_a_read, 0) == 0);
+    usleep(30000);
+    CHECK(pthread_create(&w, 0, waits_for_it, 0) == 0);
+    usleep(30000);
+    CHECK(pthread_kill(t, SIGUSR1) == 0);
+    CHECK(until(&settled, 2));
+    printf(": the waiter went on %d\n", until(&read_on, 1));
+}
 static void unseen(const char *what, void (*run)(void)) {
     fflush(stdout);
     pid_t p = fork();
@@ -1411,9 +1541,9 @@ static void unseen(const char *what, void (*run)(void)) {
 }
 // A stream call is under a handler that waits, and a second handler moves the `pc` within that handler's run: the call under the
 // first is not left, and its stream stays held.
-static volatile int looked, stream_free = -1;
+static volatile int read_on, stream_free = -1;
 static void look_at_the_stream(void) {
-    looked = 1;
+    read_on = 1;
     for (;;)
         pause();
 }
@@ -1449,7 +1579,7 @@ static void held_under_a_handler(void) {
         CHECK(pthread_kill(t, SIGUSR1) == 0);
         usleep(30000);
         CHECK(pthread_kill(t, SIGUSR2) == 0);
-        CHECK(until(&looked, 1));
+        CHECK(until(&read_on, 1));
         stream_free = ftrylockfile(held_stream) == 0;
         printf("a stream call under a handler moved within its run: held %d\n", !stream_free);
         _exit(0);
@@ -1565,6 +1695,9 @@ static int gaps(void) {
     unseen("an unseen jump out of a stream call", unseen_stream_free);
     unseen("an unseen jump out of a stream call under flockfile", unseen_stream_flocked);
     unseen("an unseen jump, then setjmp and longjmp", unseen_then_setjmp);
+    unseen("an unseen jump, then the handler returns", unseen_then_returns);
+    unseen("an unseen jump from a frame's handler, over two streams", unseen_from_a_frame);
+    unseen("an unseen jump out of a read whose stream a handler closed", unseen_after_close);
     return 0;
 }
 

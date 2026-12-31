@@ -544,7 +544,10 @@ impl World {
                 let mut now = self.now;
                 let h = deliver(self, &mut now, master, new, fault);
                 self.now = now;
-                self.kept.began(&h);
+                // (the signal thread names only the outermost: the thread names the rest as the frame's record is filled in)
+                if h.saved.top == 0 {
+                    self.kept.first = h.serial;
+                }
                 self.addresses.push((h.serial, to, at));
                 self.mask |= 1 << (self.serial % 30);
                 if to == Stack::Alternate && stack != Stack::Alternate {
@@ -561,6 +564,8 @@ impl World {
                 };
                 h.started = true;
                 let serial = h.serial;
+                let under = self.handler(serial).map_or(0, |h| h.saved.top);
+                self.kept.at(serial, under);
                 for m in &mut self.memory {
                     if m.serial == serial {
                         m.started = true;

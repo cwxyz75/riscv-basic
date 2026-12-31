@@ -259,9 +259,14 @@ pub(crate) struct Entry(());
 
 /// The program's code calls in: what a jump nobody saw left below it goes, before anything is done by what the thread's words say.
 pub(crate) fn heal_here() {
+    heal_from(stack_pointer() as u64);
+}
+
+/// The program's code runs, or is about to be returned to, at `sp`: what was recorded below it is gone.
+pub(crate) fn heal_from(sp: u64) {
     let me = me();
     if me.depth.load(Ordering::Relaxed) == 0 && me.top.load(Ordering::Relaxed) != 0 {
-        words::heal(me, stack_pointer() as u64);
+        words::heal(me, sp);
     }
 }
 
@@ -1856,6 +1861,8 @@ fn run_caught(c: &Caught, capture: Option<*mut u8>, depth: Option<Depth>) -> boo
         };
         // What the context says as the handler returns: the words that are to be.
         let end = |pc: u64, sp: u64, mask: u64| {
+            // (the handler may have left calls by a jump nobody saw: their records go before this frame's own calls lie over them)
+            heal_from(at as u64);
             me.depth.fetch_add(1, Ordering::SeqCst);
             // SAFETY: the record written above.
             let record = unsafe { at.read_volatile() };

@@ -1638,7 +1638,9 @@ core::arch::global_asm!(
 extern "C" fn arrive() {
     crate::testhooks::trap_gap(1);
     let me = crate::sig::me();
-    crate::words::finish(me, me.top.load(Ordering::SeqCst), true);
+    let top = me.top.load(Ordering::SeqCst);
+    crate::words::finish(me, top, true);
+    crate::words::kept_under(top);
     crate::sig::flush();
     crate::words::started(crate::sig::me());
     // (a stop that found the depth raised for that write has left what it brought pending)
@@ -1655,6 +1657,8 @@ extern "C" fn restore(frame: *const u8) -> ! {
     }
     // SAFETY: the calling thread's area.
     let a = unsafe { &*area };
+    // (what the handler left by a jump nobody saw is below its frame, and goes first)
+    crate::sig::heal_from(frame as u64);
     // (inside the library from here: no stop delivers into the restorer. The state put back has the depth of the interrupted code)
     crate::sig::me().depth.fetch_add(1, Ordering::SeqCst);
     // SAFETY: the frame is on this thread's stack, whole, where the stub put it (`uc_sigmask` as the handler left it).

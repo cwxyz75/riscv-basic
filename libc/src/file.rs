@@ -12,7 +12,7 @@ use core::sync::atomic::AtomicBool;
 
 mod lock;
 use lock::lock_of;
-pub(crate) use lock::{leave_holds, materialize, Hold};
+pub(crate) use lock::{leave_holds, leave_queue, materialize, Hold};
 
 pub const BUFSIZ: usize = 4096;
 const EOF: c_int = -1;
@@ -556,6 +556,9 @@ struct OpenList {
     free: *mut File,
     /// The walks queued for busy streams ([`lock`]).
     walkers: *const rt::tls::SignalState,
+    /// Closed streams still held (`fclose` from a handler over a call of theirs), through `next`: they are on no other list, and a
+    /// heal must still find them.
+    held: *mut File,
     /// The last number given to an opening.
     seq: u64,
 }
@@ -565,6 +568,7 @@ static OPEN: Mutex<OpenList> = Mutex::new(OpenList {
     head: core::ptr::null_mut(),
     free: core::ptr::null_mut(),
     walkers: core::ptr::null(),
+    held: core::ptr::null_mut(),
     seq: 0,
 });
 
@@ -640,7 +644,7 @@ pub(crate) fn fork_child(old: u64, new: u64) {
     lock::after_fork_held(old, new);
     let mut list = OPEN.lock();
     lock::after_fork_walkers(&mut list);
-    for mut f in [list.head, list.free] {
+    for mut f in [list.head, list.free, list.held] {
         while !f.is_null() {
             // SAFETY: a record, open or closed: none is ever freed.
             unsafe {
@@ -664,11 +668,17 @@ pub(crate) fn give_back_dropped() {
     loop {
         let found = {
             let list = OPEN.lock();
-            let mut f = list.head;
-            // SAFETY: a record is never freed; a linked one's `next` is linked or null (changed only under the lock).
-            unsafe {
-                while !f.is_null() && !lock::amiss(f) {
-                    f = (*f).next;
+            let mut f = core::ptr::null_mut();
+            for head in [list.head, list.held] {
+                f = head;
+                // SAFETY: a record is never freed; a linked one's `next` is linked or null (changed only under the lock).
+                unsafe {
+                    while !f.is_null() && !lock::amiss(f) {
+                        f = (*f).next;
+                    }
+                }
+                if !f.is_null() {
+                    break;
                 }
             }
             (!f.is_null()).then_some(f)
@@ -687,8 +697,18 @@ pub(crate) fn give_back_dropped() {
 /// `f` is a closed record on neither list; inside an entry.
 unsafe fn retire(f: *mut File) {
     let mut list = OPEN.lock();
-    // SAFETY: the caller's.
-    unsafe { (*f).next = list.free };
+    // SAFETY: the caller's; the records on `held` are linked through `next`, under the lock.
+    unsafe {
+        let mut at = core::ptr::addr_of_mut!(list.held);
+        while !(*at).is_null() {
+            if *at == f {
+                *at = (*f).next;
+                break;
+            }
+            at = core::ptr::addr_of_mut!((**at).next);
+        }
+        (*f).next = list.free;
+    }
     list.free = f;
 }
 
@@ -925,6 +945,8 @@ pub unsafe extern "C" fn fclose(f: *mut File) -> c_int {
                 (*next).prev = prev;
             }
             (*f).seq = 0;
+            (*f).next = list.held;
+            list.held = f;
         }
         (*f).wlen = 0;
         // (the record keeps its buffer, and is retired by the last take given back)

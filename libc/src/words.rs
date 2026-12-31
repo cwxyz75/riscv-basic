@@ -503,7 +503,9 @@ fn finish_over(
     }
     let parent = under.top;
     let innermost = arriving && t.top.load(Ordering::SeqCst) == id;
+    // (as in `heal`: from the first store until what was dropped is given back)
     if innermost {
+        t.depth.fetch_add(1, Ordering::SeqCst);
         let mut now = read(t);
         now.under = under.under;
         now.under.calling |= under.place.depth > 0;
@@ -525,8 +527,11 @@ fn finish_over(
     let healed = encode(&h);
     full[IN_WAIT..PENDING].copy_from_slice(&healed[IN_WAIT..PENDING]);
     full[SAVED..SAVED + PACKED].copy_from_slice(&pack(&saved));
-    if innermost && saved.under.holds != held {
-        crate::file::give_back_dropped();
+    if innermost {
+        if saved.under.holds != held {
+            crate::file::give_back_dropped();
+        }
+        t.depth.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -667,12 +672,20 @@ pub(crate) fn heal(t: &SignalState, sp: u64) {
     }
     let mut now = read(t);
     let held = now.under.holds;
+    // (no handler runs until what the dropped records stood for is given back: one that jumped away would leave that undone, and
+    // one delivered meanwhile would record a chain that says nothing is owed)
+    t.depth.fetch_add(1, Ordering::SeqCst);
     levels::heal(&Stacks { t }, &mut now, stack, sp, Fault::None);
     t.holds.store(now.under.holds as usize, Ordering::Relaxed);
     write_under(t, &now);
     keep(t, now.top);
     if now.under.holds != held {
         crate::file::give_back_dropped();
+    }
+    t.depth.fetch_sub(1, Ordering::SeqCst);
+    // (what was sent meanwhile)
+    if crate::sig::due() {
+        crate::sig::flush();
     }
 }
 
