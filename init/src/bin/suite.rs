@@ -16541,6 +16541,7 @@ fn a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker() -> Outcome 
     const PAGES: u64 = 8192;
     let harts = job_use(root_job()?, R::Processors)?.0;
     let v = vmo(PAGES)?;
+    commit_all(v, PAGES)?;
     let me = me()?;
     let at = map_anywhere(me, v, 4096, PF_R | PF_W, "map the first page here")?;
     let mut peers = Vec::new();
@@ -16607,6 +16608,22 @@ fn a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker() -> Outcome 
     Ok(())
 }
 
+/// Commit every page of `v` (of `pages`) now, in calls that nothing waits on with a deadline, so that a peer's touch of the whole VMO, which is answered under a
+/// wait's deadline, only maps. **Under QEMU's TCG the first write of a frame that held a program's code costs some twenty times the next one** (the emulator drops
+/// the blocks it translated from it, T315; the guest runs no more instructions): after `a_c_program_waits_for_200_children_by_events` a commit cost 125 us a page
+/// the first time over the frames and 8 us the second, and the first peer's touch of 64 MiB went from 0.9 s to as much as 6.6 s.
+fn commit_all(v: u64, pages: u64) -> Outcome {
+    for at in (0..pages).step_by(1024) {
+        let n = (pages - at).min(1024);
+        ensure_eq!(
+            sys::vmo_commit(v, at * 4096, n * 4096).status,
+            0,
+            "commit the fenced VMO"
+        );
+    }
+    Ok(())
+}
+
 /// OMM2: the walker of `fenced_writers_wake_at_the_walks_end_on_four_harts` (and of the kill test): at priority `FW_PRIO` (0: as it is) a SNAPSHOT of the
 /// first page of `FW_VMO` (whose walk goes over the source's every mapping), the time it made the call in `FW_BEGAN` and the time it returned in `FW_DONE`
 /// it waits for `FW_RELEASE` before it ends, so main can read its priorities after the call.
@@ -16668,6 +16685,7 @@ fn fenced_writers_wake_at_the_walks_end_on_four_harts() -> Outcome {
     const WRITERS: u32 = 4;
     const MAPPERS: u32 = 8;
     let v = vmo(PAGES)?;
+    commit_all(v, PAGES)?;
     let mut writers = Vec::new();
     let mut mappers = Vec::new();
     let (mut joined, mut runs) = (0, 0);
@@ -16810,6 +16828,7 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
     const PAGES: u64 = 8192;
     const RUNS: usize = 3;
     let v = vmo(PAGES)?;
+    commit_all(v, PAGES)?;
     let mut writers: Vec<Option<FPeer>> = Vec::new();
     let mut mappers = Vec::new();
     let (mut seen, mut runs) = (false, 0);
@@ -72365,7 +72384,16 @@ fn a_signal_between_the_check_and_the_sleep_is_not_lost() -> Outcome {
 
 /// SGN4: a sleeping `read` and a contended `pthread_mutex_lock` take no lock of the list of the process's waiters.
 fn a_sleeping_read_and_a_contended_mutex_take_no_sleep_list() -> Outcome {
-    sigasync_case(b"count", "a sleeping read and a contended lock slept: 1\n")
+    sigasync_case(b"count", "a sleeping read and a contended lock slept: 1\n")?;
+    // (a `sigwait` whose signal thread is refused hears a `kill` of its own process)
+    sigasync_case(
+        b"deaf",
+        "a sigwait with no signal thread heard a kill of its own process, asleep: 1\n\
+         a sigwait with no signal thread heard a kill of its own process, before it slept: 1\n\
+         a second sigwait with no signal thread stays asleep: 1\n\
+         a sigwait with no signal thread heard a kill of its own process, asleep: 1\n\
+         a sigwait heard the last thread's kill as it ended: 1\n",
+    )
 }
 
 /// SGN4: `pthread_kill`, `tgkill`, process signals, `sigsuspend`, `ppoll`, `pselect`, `alarm` and `signalfd` as on Linux (`sigasync.expected`).
@@ -72622,7 +72650,7 @@ fn ctest_case_bundle(
     // (who is at the other end of a socket is the process server's to say: SGN7)
     let pids = match (args.get(1), args.get(2)) {
         (Some(&b"scm") | Some(&b"exec") | Some(&b"sigrt"), _)
-        | (_, Some(&b"abandoned") | Some(&b"lostspawn")) => Some(PidRig::start()?),
+        | (_, Some(&b"abandoned") | Some(&b"lostspawn") | Some(&b"deaf")) => Some(PidRig::start()?),
         _ => None,
     };
     let mut reservation = match &pids {

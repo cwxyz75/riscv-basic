@@ -96,7 +96,7 @@ pub fn ipi_interrupt() -> u32 {
         crate::quiesce::park();
     }
     if cfg!(feature = "test-knobs") && reasons & percpu::IPI_LATE_PLANT != 0 {
-        let until = crate::timer::now_ns().saturating_add(6_000_000);
+        let until = crate::timer::now_ns().saturating_add(LATE_PLANT_NS.load(Ordering::Relaxed));
         while crate::timer::now_ns() < until {
             core::hint::spin_loop();
         }
@@ -107,6 +107,10 @@ pub fn ipi_interrupt() -> u32 {
     me.ipis.fetch_add(1, Ordering::SeqCst);
     reasons
 }
+
+/// How long `IPI_LATE_PLANT` holds its handler (6 ms unless a test says otherwise).
+pub static LATE_PLANT_NS: AtomicU64 = AtomicU64::new(LATE_PLANT_DEFAULT_NS);
+pub const LATE_PLANT_DEFAULT_NS: u64 = 6_000_000;
 
 /// Send `reason` to hart `index` (a message to its IMSIC file).
 pub fn send_ipi(index: usize, reason: u32) {
