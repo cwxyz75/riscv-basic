@@ -72374,7 +72374,7 @@ fn a_signal_between_the_check_and_the_sleep_is_not_lost() -> Outcome {
     children_run(
         &[b"ctest", b"sigasync", b"askgap", b"registered"],
         u64::MAX,
-        "sent as a refused ask was made again, poll: -1 EINTR 1, ran 1\n\
+        "sent as a refused ask was made again, poll: -1 EINTR 1, ran 1, at once 1\n\
          and a blocked one, poll of a signalfd: 1, at once 1\n\
          and a blocked one, read of a signalfd: 1, at once 1\n\
          and a cancellation: cancelled 1, at once 1\n",

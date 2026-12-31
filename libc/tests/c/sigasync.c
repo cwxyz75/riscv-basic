@@ -528,8 +528,8 @@ static void ask_gap(void) {
         CHECK(pthread_join(t, &back) == 0);
         int soon = since_ms(&from) < 2000;
         if (how == 0)
-            printf("sent as a refused ask was made again, poll: %d EINTR %d, ran %d\n", atomic_load(&result),
-                   atomic_load(&err) == EINTR, atomic_load(&usr1s) == before + 1);
+            printf("sent as a refused ask was made again, poll: %d EINTR %d, ran %d, at once %d\n", atomic_load(&result),
+                   atomic_load(&err) == EINTR, atomic_load(&usr1s) == before + 1, soon);
         else if (how == 1)
             printf("and a blocked one, poll of a signalfd: %d, at once %d\n", atomic_load(&result), soon);
         else if (how == 2)

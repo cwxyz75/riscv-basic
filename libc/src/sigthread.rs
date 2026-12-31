@@ -1270,6 +1270,8 @@ fn push(
     target.depth.store(0, Ordering::Relaxed);
     target.effect.store(0, Ordering::Relaxed);
     target.frames.fetch_add(1, Ordering::Relaxed);
+    // (a wait that a handler runs in ends, run by a frame or by the thread itself: `poll.rs`)
+    target.handled.fetch_add(1, Ordering::Relaxed);
     // SAFETY: as above.
     let busy = unsafe {
         (*area).busy.store(1, Ordering::Release);

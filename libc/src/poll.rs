@@ -674,7 +674,12 @@ impl Set {
     /// One sleep, until `deadline` at the latest, and one look: what has something to report (at most `max` of them), each with what
     /// is true of it. `ONESHOT` registrations reported are disarmed. Empty: nothing, or what woke it was not a descriptor. The
     /// flags: a report was left to a binding the look made, which the port holds by now; a handler ran in the look ([`between_looks`]).
-    fn collect(&self, deadline: u64, max: usize) -> Result<Collected, c_int> {
+    fn collect(
+        &self,
+        deadline: u64,
+        max: usize,
+        ends: &dyn Fn(bool) -> bool,
+    ) -> Result<Collected, c_int> {
         let port = self.port();
         let mut wait_until = deadline;
         let mut found = Vec::new();
@@ -694,7 +699,7 @@ impl Set {
             let ran = between_looks(|| drop(garbage)).1;
             r?;
             // (nothing of the set is used after a handler: it may have forked)
-            if ran {
+            if ends(ran) {
                 return Ok((found, false, true));
             }
         }
@@ -770,7 +775,7 @@ impl Set {
         let ran = between_looks(|| drop(garbage)).1;
         match r {
             Ok(false) if cannot && found.is_empty() => Err(ENOMEM),
-            r => r.map(|again| (found, again, ran)),
+            r => r.map(|again| (found, again, ends(ran))),
         }
     }
 
@@ -938,6 +943,10 @@ impl Set {
         // (until handlers have been run once, a signal may be due that no wake-up will come for: the call's mask let it in)
         let mut delivered = false;
         let mut left = 0;
+        let forks = FORKS.load(Ordering::Relaxed);
+        // (a call that does not wait looks all the same after a handler, unless this is its `fork`'s child, which has no such set: what is
+        // ready is answered)
+        let ends = |ran: bool| ran && (deadline != 0 || FORKS.load(Ordering::Relaxed) != forks);
         loop {
             // (before anything that may sleep: from here a post sets the word the sleep looks at, or is seen by one of the two looks)
             let until = if !delivered && crate::sig::due() {
@@ -955,11 +964,11 @@ impl Set {
                 interest(set)
             });
             // (a handler that ran there ends the wait, and nothing of the set is used after it)
-            if ran {
+            if ends(ran) {
                 return ended_by_handler(Vec::new(), ready || (epoll && deadline == 0));
             }
             asked?;
-            let (found, again, ran) = set.collect(until, max)?;
+            let (found, again, ran) = set.collect(until, max, &ends)?;
             if ran {
                 return ended_by_handler(found, ready || (epoll && deadline == 0));
             }
@@ -1280,7 +1289,10 @@ fn sort_out(list: &mut [PollFd]) -> Result<Sorted, c_int> {
 /// it answers, and whether a handler ran in it (a lingering close hears signals).
 fn between_looks<R>(f: impl FnOnce() -> R) -> (R, bool) {
     let before = crate::sig::handled();
-    let r = crate::sig::keeping_the_word(f);
+    let r = crate::sig::keeping_the_word(|| {
+        crate::testhooks::linger_now();
+        f()
+    });
     (r, crate::sig::handled() != before)
 }
 
@@ -1367,7 +1379,7 @@ fn poll_list(list: &mut [PollFd], timeout_ms: c_int) -> Result<c_int, c_int> {
         }
     }
     // (a last close may linger, and a signal that only this call's mask lets in is handled there)
-    if between_looks(|| drop(asks)).1 && at_once == 0 {
+    if between_looks(|| drop(asks)).1 && at_once == 0 && deadline != 0 {
         return Err(EINTR);
     }
     let set = mine()?;
@@ -1739,6 +1751,11 @@ pub unsafe extern "C" fn epoll_wait(
     };
     match found {
         Ok(found) => {
+            // (what is told is consumed, an edge or a one-shot: a cancellation that a lingering close in the call heard waits for the next
+            // point)
+            if !found.is_empty() {
+                crate::cancel::moved();
+            }
             for (i, &(data, told)) in found.iter().enumerate() {
                 events.add(i).write(EpollEvent {
                     events: u32::from(told as u16),
