@@ -67342,7 +67342,26 @@ extern "C" fn rt_hog(_: usize) -> ! {
 
 /// The latency probe's load (T284, OD469): it spins and stamps its hart (`debug_stat` 451), so that a hart the host did not run is
 /// shown to have been stopped. It makes no other call.
+/// (T284, OD507) The real-time check's own threads (probe, hogs, planter) each set this one vector configuration as they start, so a hart
+/// that runs any of them carries the same `vtype`: the emulator keys translated code on it, and a wake path under a configuration new to it
+/// is translated again inside one wake. Real hardware has no such cost.
+fn rt_one_vector_config() {
+    #[cfg(target_arch = "riscv64")]
+    // SAFETY: sets this thread's own `vl` and `vtype`; no vector register is read or written, and without `preserves_flags` the compiler
+    // takes the vector state to be clobbered.
+    unsafe {
+        core::arch::asm!(
+            ".option push",
+            ".option arch, +v",
+            "vsetivli zero, 1, e8, m1, ta, ma",
+            ".option pop",
+            options(nomem, nostack)
+        );
+    }
+}
+
 extern "C" fn rt_hog_stamping(_: usize) -> ! {
+    rt_one_vector_config();
     while RT_STOP.load(Ordering::Relaxed) == 0 {
         for _ in 0..1000 {
             core::hint::spin_loop();
@@ -67384,6 +67403,7 @@ fn plant_delay(hart: usize, ns: usize) -> u64 {
 /// The control's planted kernel delay: hart `RT_PROBE_HART - 1` (the probe is pinned there) held for 10 ms with interrupts off,
 /// every 14 ms. One hart alone, running kernel code: nothing the pause detector may excuse.
 extern "C" fn rt_planter(_: usize) -> ! {
+    rt_one_vector_config();
     let gate = sys::event_create().a1 as u64;
     loop {
         sys::object_wait(gate, 1 << 24, sys::clock_get() + 14);
@@ -67496,6 +67516,7 @@ fn pause_line(test: &str, hart: u64, late_us: u64) {
 }
 
 extern "C" fn rt_probe(_: usize) -> ! {
+    rt_one_vector_config();
     sys::thread_set_sched(0, RT_PROBE_PRIO.load(Ordering::SeqCst) as u8, 0);
     // (which hart it is on, and no stamp of its own stays: it blocks)
     RT_PROBE_HART.store(stamp_hart(0), Ordering::SeqCst);
