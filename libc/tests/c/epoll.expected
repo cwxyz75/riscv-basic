@@ -74,6 +74,22 @@ ok: a signal interrupts a wait with no timeout
 ok: a blocked signal does not interrupt
 ok: epoll_pwait lets it in
 ok: and puts the mask back
+ok: a ready pipe, a quiet one, and SIGUSR1 blocked
+ok: and pending
+ok: ppoll answers the ready pipe and runs no handler
+ok: and with no time to wait
+ok: and a descriptor that is not open
+ok: and the same beside a quiet pipe
+ok: pselect answers it too
+ok: epoll_pwait answers it
+ok: and again, with no timeout
+ok: edge: a new registration's event is answered
+ok: edge: and a new write's
+ok: epoll_pwait that does not wait finds nothing and says so, the signal left pending
+ok: ppoll that does not wait and finds nothing is EINTR
+ok: pselect with nothing ready is EINTR
+ok: epoll_pwait with nothing ready is EINTR
+ok: the mask and the action as they were
 ok: a listener
 ok: no connection yet
 ok: a socket that does not block

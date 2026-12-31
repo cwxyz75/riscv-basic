@@ -1507,6 +1507,19 @@ pub fn deliver() -> Delivered {
     deliver_from(true)
 }
 
+/// Look for signals as `deliver` does and run nothing: whether one is pending and not blocked.
+pub(crate) fn due() -> bool {
+    let me = me();
+    let _depth = Depth::raise();
+    // (the look, as `deliver_pass`: clear, then read. The caller looks for a cancellation after this)
+    me.poke.swap(0, Ordering::SeqCst);
+    crate::reactor::look();
+    if me.held.load(Ordering::Relaxed) == 0 {
+        crate::reactor::catch_up();
+    }
+    pending() & !me.mask.load(Ordering::Relaxed) != 0
+}
+
 /// Whether the calling thread holds a lock of the library's, under which no handler runs.
 pub(crate) fn lock_held() -> bool {
     me().held.load(Ordering::Relaxed) != 0

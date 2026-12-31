@@ -908,7 +908,12 @@ impl Set {
     }
 
     /// Wait until something is to be told, a handler has run (`EINTR`) or `deadline` passes (0: look once). `interest` is run before
-    /// each look, after the signals' handlers (which may use this set themselves).
+    /// each look. (A handler may use this set itself: one that runs here ends the call, so nothing is looked at after it.)
+    ///
+    /// The order is Linux's: what is ready is answered, with no handler run first (it runs as the call returns, or not at all where the
+    /// call's mask is put back first and blocks it); else a handler that is due ends the call (`EINTR`); else the deadline does.
+    /// `ready`: the caller has something to answer already, whatever this finds. `epoll`: a wait of `epoll_wait`'s, which with a
+    /// deadline of 0 never says `EINTR`.
     ///
     /// Takes the set by pointer: a handler that forks leaves the **child** with the thread's set given up (`fork_child`), so no reference to it is held across `deliver`, and after a
     /// handler has run (`EINTR`) nothing of it is used.
@@ -919,23 +924,45 @@ impl Set {
         this: *const Set,
         deadline: u64,
         max: usize,
+        ready: bool,
+        epoll: bool,
         mut interest: impl FnMut(&Set) -> Result<(), c_int>,
     ) -> Result<Vec<(u64, i16)>, c_int> {
+        // (until handlers have been run once, a signal may be due that no wake-up will come for: the call's mask let it in)
+        let mut delivered = false;
+        let mut left = 0;
         loop {
+            // (before anything that may sleep: from here a post sets the word the sleep looks at, or is seen by one of the two looks)
+            let until = if !delivered && crate::sig::due() {
+                0
+            } else {
+                deadline
+            };
+            if crate::cancel::interrupts() {
+                return Err(EINTR);
+            }
             // SAFETY: alive here (see above); the reference ends before `deliver`.
-            unsafe { &*this }.bind_sources()?;
+            let set = unsafe { &*this };
+            set.bind_sources()?;
+            interest(set)?;
+            let (found, again) = set.collect(until, max)?;
+            if !found.is_empty() {
+                return Ok(found);
+            }
+            // (a report was left to a binding the look made: it is taken before any handler is, a few times at most)
+            if again && left < 3 {
+                left += 1;
+                continue;
+            }
+            // (neither a wait with an answer nor an `epoll_wait` that does not sleep says `EINTR`)
+            if ready || (epoll && deadline == 0) {
+                return Ok(found);
+            }
+            delivered = true;
             if crate::sig::deliver().ran || crate::cancel::interrupts() {
                 return Err(EINTR);
             }
-            // SAFETY: no handler ran, so no fork gave the set up.
-            let this = unsafe { &*this };
-            interest(this)?;
-            let until = deadline;
-            let (found, again) = this.collect(until, max)?;
-            if !found.is_empty()
-                || (!again
-                    && (deadline == 0 || (deadline != NEVER && sys::clock_get() >= deadline)))
-            {
+            if !again && (deadline == 0 || (deadline != NEVER && sys::clock_get() >= deadline)) {
                 return Ok(found);
             }
         }
@@ -1289,10 +1316,14 @@ fn poll_list(list: &mut [PollFd], timeout_ms: c_int) -> Result<c_int, c_int> {
     if asks.is_empty() {
         // nothing to watch: what is known, or a plain timed wait that a signal ends
         loop {
+            // (what is ready is answered, handler or none: it runs as the call returns)
+            if at_once > 0 {
+                return Ok(at_once as c_int);
+            }
             if crate::sig::deliver().ran {
                 return Err(EINTR);
             }
-            if at_once > 0 || deadline == 0 || (deadline != NEVER && now_ms() >= deadline) {
+            if deadline == 0 || (deadline != NEVER && now_ms() >= deadline) {
                 return Ok(at_once as c_int);
             }
             match crate::sig::wait_any(&[], deadline, false) {
@@ -1316,6 +1347,8 @@ fn poll_list(list: &mut [PollFd], timeout_ms: c_int) -> Result<c_int, c_int> {
                 Arc::as_ptr(&set),
                 if at_once > 0 { 0 } else { deadline },
                 usize::MAX,
+                at_once > 0,
+                false,
                 move |set| {
                     let sorted = sort_out(list)?;
                     *uids = sorted.uids;
@@ -1663,6 +1696,8 @@ pub unsafe extern "C" fn epoll_wait(
             Arc::as_ptr(&set),
             deadline_of(timeout_ms),
             maxevents as usize,
+            false,
+            true,
             |_| Ok(()),
         )
     };
@@ -1695,12 +1730,16 @@ pub unsafe extern "C" fn epoll_pwait(
     if sigmask.is_null() {
         return epoll_wait(epfd, events, maxevents, timeout_ms);
     }
-    with_mask(sigmask, || epoll_wait(epfd, events, maxevents, timeout_ms))
+    // (Linux's `epoll_pwait` that times out answers 0, whatever the mask let in: `Set::wait` has said `EINTR` where Linux does)
+    with_mask(sigmask, false, || {
+        epoll_wait(epfd, events, maxevents, timeout_ms)
+    })
 }
 
-/// `wait` under the signal mask `*sigmask` (null: the mask as it is). A signal that only this mask lets in is delivered before the old one is
-/// back: one that found nothing ready and had no sleep to interrupt (a time of zero, a deadline that passed) is `EINTR` here.
-unsafe fn with_mask(sigmask: *const u64, wait: impl FnOnce() -> c_int) -> c_int {
+/// `wait` under the signal mask `*sigmask` (null: the mask as it is). With something ready the old mask is put back before any handler runs,
+/// so a signal it blocks stays pending, as on Linux. With `late` (`ppoll`, `pselect`), a signal that found nothing ready and had no sleep
+/// to interrupt (a time of zero, a deadline that passed) is delivered before the old mask is back, and is `EINTR`.
+unsafe fn with_mask(sigmask: *const u64, late: bool, wait: impl FnOnce() -> c_int) -> c_int {
     if sigmask.is_null() {
         return wait();
     }
@@ -1710,7 +1749,7 @@ unsafe fn with_mask(sigmask: *const u64, wait: impl FnOnce() -> c_int) -> c_int 
         Err(e) => return fail(e),
     };
     let mut r = wait();
-    if r == 0 && crate::sig::deliver().ran {
+    if r == 0 && late && crate::sig::deliver().ran {
         r = fail(EINTR);
     }
     crate::sig::mask_after_wait(held);
@@ -1749,7 +1788,7 @@ pub unsafe extern "C" fn ppoll(
             Ok(ms) => ms,
             Err(e) => return fail(e),
         };
-        with_mask(sigmask, || poll(fds, nfds, ms))
+        with_mask(sigmask, true, || poll(fds, nfds, ms))
     }
 }
 
@@ -1773,6 +1812,6 @@ pub unsafe extern "C" fn pselect(
         };
         let tv = [i64::from(ms / 1000), i64::from(ms % 1000) * 1000];
         let tv = if ms < 0 { core::ptr::null() } else { &tv };
-        with_mask(sigmask, || select(n, r, w, e, tv))
+        with_mask(sigmask, true, || select(n, r, w, e, tv))
     }
 }

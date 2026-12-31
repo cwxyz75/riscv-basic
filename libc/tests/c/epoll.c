@@ -20,6 +20,7 @@
 #include <netinet/in.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/select.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -545,6 +546,75 @@ static void timers(void) {
     close(ep);
 }
 
+/* ---- a signal that only the call's mask lets in, with and without something ready ---- */
+
+static volatile sig_atomic_t usr1s;
+static void on_usr1(int s) { (void)s; usr1s++; }
+
+static int usr1_pending(void) {
+    sigset_t p;
+    return sigpending(&p) == 0 && sigismember(&p, SIGUSR1) == 1;
+}
+
+/* Something ready is answered, and no handler runs: the old mask is back first and blocks the signal. */
+static int kept(void) { return usr1s == 0 && usr1_pending(); }
+
+static void ready_and_signalled(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_usr1;
+    sigemptyset(&sa.sa_mask);
+    sigset_t block, old, open_mask;
+    sigemptyset(&block);
+    sigaddset(&block, SIGUSR1);
+    sigemptyset(&open_mask);
+    int p[2], q[2];
+    struct timespec five = {5, 0}, now = {0, 0};
+    struct epoll_event ev;
+    CHECK(sigaction(SIGUSR1, &sa, NULL) == 0 && sigprocmask(SIG_BLOCK, &block, &old) == 0 && pipe(p) == 0 && pipe(q) == 0 &&
+              write(p[1], "x", 1) == 1,
+          "a ready pipe, a quiet one, and SIGUSR1 blocked");
+    CHECK(raise(SIGUSR1) == 0, "and pending");
+    struct pollfd in = {p[0], POLLIN, 0};
+    CHECK(ppoll(&in, 1, &five, &open_mask) == 1 && in.revents == POLLIN && kept(), "ppoll answers the ready pipe and runs no handler");
+    in.revents = 0;
+    CHECK(ppoll(&in, 1, &now, &open_mask) == 1 && kept(), "and with no time to wait");
+    struct pollfd bad = {1000, POLLIN, 0};
+    CHECK(ppoll(&bad, 1, &five, &open_mask) == 1 && bad.revents == POLLNVAL && kept(), "and a descriptor that is not open");
+    struct pollfd both[2] = {{q[0], POLLIN, 0}, {1000, POLLIN, 0}};
+    CHECK(ppoll(both, 2, &five, &open_mask) == 1 && kept(), "and the same beside a quiet pipe");
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(p[0], &set);
+    CHECK(pselect(p[0] + 1, &set, NULL, NULL, &five, &open_mask) == 1 && FD_ISSET(p[0], &set) && kept(), "pselect answers it too");
+    int level = epoll_create1(0), edge = epoll_create1(0), quiet = epoll_create1(0);
+    CHECK(ADD(level, p[0], EPOLLIN, 1) == 0 && epoll_pwait(level, &ev, 1, 5000, &open_mask) == 1 && ev.events == EPOLLIN && kept(),
+          "epoll_pwait answers it");
+    CHECK(epoll_pwait(level, &ev, 1, -1, &open_mask) == 1 && kept(), "and again, with no timeout");
+    CHECK(ADD(edge, p[0], EPOLLIN | EPOLLET, 2) == 0 && epoll_pwait(edge, &ev, 1, 5000, &open_mask) == 1 && ev.events == EPOLLIN && kept(),
+          "edge: a new registration's event is answered");
+    CHECK(write(p[1], "y", 1) == 1 && epoll_pwait(edge, &ev, 1, 5000, &open_mask) == 1 && kept(), "edge: and a new write's");
+    CHECK(ADD(quiet, q[0], EPOLLIN, 3) == 0 && epoll_pwait(quiet, &ev, 1, 0, &open_mask) == 0 && kept(),
+          "epoll_pwait that does not wait finds nothing and says so, the signal left pending");
+    FD_ZERO(&set);
+    FD_SET(q[0], &set);
+    struct pollfd none_in = {q[0], POLLIN, 0};
+    CHECK(ppoll(&none_in, 1, &now, &open_mask) < 0 && errno == EINTR && usr1s == 1 && !usr1_pending(),
+          "ppoll that does not wait and finds nothing is EINTR");
+    CHECK(raise(SIGUSR1) == 0 && pselect(q[0] + 1, &set, NULL, NULL, &five, &open_mask) < 0 && errno == EINTR && usr1s == 2,
+          "pselect with nothing ready is EINTR");
+    CHECK(raise(SIGUSR1) == 0 && epoll_pwait(quiet, &ev, 1, 5000, &open_mask) < 0 && errno == EINTR && usr1s == 3,
+          "epoll_pwait with nothing ready is EINTR");
+    CHECK(sigprocmask(SIG_SETMASK, &old, NULL) == 0 && signal(SIGUSR1, SIG_DFL) != SIG_ERR, "the mask and the action as they were");
+    close(level);
+    close(edge);
+    close(quiet);
+    close(p[0]);
+    close(p[1]);
+    close(q[0]);
+    close(q[1]);
+}
+
 /* ---- the network, over loopback ---- */
 
 #define PORT 7420
@@ -724,6 +794,7 @@ int epoll_test(int argc, char **argv) {
     socketpairs();
     threads();
     timers();
+    ready_and_signalled();
     tcp();
     edge_pipes();
     edge_socketpairs();
