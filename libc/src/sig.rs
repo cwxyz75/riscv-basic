@@ -2650,6 +2650,8 @@ fn offer_to_handler(t: &mut Held<'_>, sig: c_int) {
 
 /// The children that have ended are recorded under the disposition of `SIGCHLD` they ended under, before it changes.
 fn before_disposition(sig: c_int) {
+    // (a timer's signal that was due under the old disposition is that one's)
+    crate::ptimer::catch_up();
     if sig == SIGCHLD {
         crate::reactor::check();
     }

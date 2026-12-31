@@ -86,6 +86,8 @@ struct Timer {
     /// The clock page an absolute wall-clock time was turned under (`None`: nothing for a step to do).
     real: Option<Params>,
     overrun: c_int,
+    /// Set with a time (a one-shot that has fired stays so).
+    armed: bool,
     /// Its signal is pending and its expirations not yet taken.
     waiting: bool,
     /// The arrival's number of that (`sig::sent_now`): a real-time signal's instances are taken in order of arrival.
@@ -223,6 +225,7 @@ fn make_on_port(id: u64, clock: Clock, notify: Notify, value: usize) -> Result<T
         value,
         real: None,
         overrun: 0,
+        armed: false,
         waiting: false,
         since: 0,
         carry: 0,
@@ -263,6 +266,7 @@ fn set(t: &mut Timer, abs: bool, value: u64, period: u64) -> bool {
     t.carry = 0;
     t.due = false;
     t.overrun = 0;
+    t.armed = value != 0;
     t.real = None;
     if value == 0 {
         return sys::timer_cancel(t.handle).status == 0;
@@ -399,8 +403,8 @@ pub(crate) fn reported(key: u64) {
 }
 
 /// An expired timer's signal is pending from its expiry, whether or not the signal thread has had its turn: called by what asks which signals are
-/// pending (an unblocking, `sigpending`, a wait), which would otherwise miss one that is due. One record call for each timer that raises a signal and
-/// is not pending already.
+/// pending (an unblocking, `sigpending`, a wait, a change of disposition), which would otherwise miss one that is due. One record call for each armed
+/// timer that raises a signal and is not pending already.
 pub(crate) fn catch_up() {
     if !SIGNALS.load(Ordering::SeqCst) || crate::spawn::in_vfork_child() {
         return;
@@ -408,19 +412,24 @@ pub(crate) fn catch_up() {
     // (one at a time: `fired` takes the lock itself, and may let go of it to interrupt a thread)
     let mut after = 0;
     loop {
-        let due = crate::sig::table()
-            .timers()
-            .list
-            .iter()
-            .filter(|t| t.id > after && !t.waiting && signal_of(t.notify).is_some())
-            .filter(|t| sys::timer_record(t.handle).is_ok_and(|r| r.expirations != 0))
-            .map(|t| t.id)
-            .min();
-        let Some(id) = due else {
-            return;
+        let (id, due) = {
+            let mut h = crate::sig::table();
+            let next = h
+                .timers()
+                .list
+                .iter()
+                .filter(|t| t.id > after && t.armed && !t.waiting && signal_of(t.notify).is_some())
+                .min_by_key(|t| t.id);
+            let Some(t) = next else {
+                return;
+            };
+            let due = sys::timer_record(t.handle).is_ok_and(|r| r.expirations != 0);
+            (t.id, due)
         };
         after = id;
-        fired(key(id));
+        if due {
+            fired(key(id));
+        }
     }
 }
 

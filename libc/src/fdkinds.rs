@@ -405,6 +405,7 @@ impl Special {
                         edge: false,
                     });
                 }
+                crate::ptimer::catch_up();
                 if crate::sig::pending() & s.mask.load(Ordering::SeqCst) != 0 {
                     POLLIN
                 } else {

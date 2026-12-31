@@ -428,6 +428,49 @@ static void unlooked(void) {
     printf("left pending: after a jump ran %d, in a callback ran %d\n", jumped, node_saw);
 }
 
+static timer_t short_timer;
+
+// (a one-shot of 2 ms, slept past)
+static void expire_one(void) {
+    struct itimerspec its = {{0, 0}, {0, 2000000}};
+    CHECK(timer_settime(short_timer, 0, &its, 0) == 0);
+    nap(3);
+}
+
+// The same to a `poll` of a signalfd, and before the signal is ignored.
+static void due_elsewhere(void) {
+    catch(SIGUSR2, 0);
+    block(SIG_BLOCK, SIGUSR2);
+    struct sigevent ev = {0};
+    ev.sigev_notify = SIGEV_SIGNAL;
+    ev.sigev_signo = SIGUSR2;
+    CHECK(timer_create(CLOCK_MONOTONIC, &ev, &short_timer) == 0);
+    __os_timer_hold(500);
+    sigset_t one;
+    sigemptyset(&one);
+    sigaddset(&one, SIGUSR2);
+    int fd = signalfd(-1, &one, 0);
+    CHECK(fd >= 0);
+    expire_one();
+    struct pollfd p = {fd, POLLIN, 0};
+    int polled = poll(&p, 1, 0) == 1;
+    struct signalfd_siginfo si;
+    if (polled)
+        CHECK(read(fd, &si, sizeof si) == sizeof si);
+    CHECK(close(fd) == 0);
+
+    expire_one();
+    CHECK(signal(SIGUSR2, SIG_IGN) != SIG_ERR);
+    catch(SIGUSR2, 0);
+    int before = atomic_load(&usr2s);
+    block(SIG_UNBLOCK, SIGUSR2);
+    int discarded = atomic_load(&usr2s) == before;
+
+    CHECK(timer_delete(short_timer) == 0);
+    __os_timer_hold(0);
+    printf("and: to a poll of a signalfd %d, an ignored one is discarded %d\n", polled, discarded);
+}
+
 // An expired timer's signal is pending although the signal thread has not heard of it (a hook holds it): to `sigpending`, to an unblocking, and to a
 // `sigtimedwait` that does not wait. The first two are open_posix `timer_getoverrun/2-2`'s shape.
 static void due_timer(void) {
@@ -461,6 +504,7 @@ static void due_timer(void) {
     __os_timer_hold(0);
     block(SIG_UNBLOCK, SIGUSR2);
     printf("a timer that is due: sigpending %d, ran %d, overran %d, sigtimedwait %d\n", pending, ran, overran, waited);
+    due_elsewhere();
 }
 
 // A `fork` child's and a `vfork` parent's signals left pending with no look to come, `setrlimit` with one, and a `fork` from an atfork parent handler.
