@@ -438,7 +438,7 @@ impl SockObj {
         crate::poll::tell(sets, self.uid, true);
     }
 
-    fn nonblocking(&self) -> bool {
+    pub(crate) fn nonblocking(&self) -> bool {
         self.flags.get(NONBLOCK)
     }
 
@@ -1109,6 +1109,21 @@ pub unsafe extern "C" fn accept4(
 }
 
 // ---------------------------------------------------------------------------------------------------- data
+
+/// What a `stdio` stream's transfer over `sock` waits on: the object, its bits and the deadline (`SO_SNDTIMEO`, `SO_RCVTIMEO`); `None` for the
+/// kinds that have no one object (the caller asks `poll`).
+pub(crate) fn stream_wait(sock: &SockRef, write: bool) -> Option<(u64, u32, u64)> {
+    let (ep, _, ms) = SockObj::half(if write { &sock.tx } else { &sock.rx });
+    let Some(Ep::Stream(st)) = ep.as_deref() else {
+        return None;
+    };
+    let (object, mask) = match st.link() {
+        Link::Connecting => st.connect_wait(),
+        _ if write => st.write_wait(),
+        _ => st.read_wait(),
+    };
+    Some((object, mask, deadline_of(ms)))
+}
 
 /// A data call on a stream whose connect may still be under way: a blocking call waits for its outcome (a bit of the socket), a nonblocking one does
 /// not. A connect that failed is its error, taken once (the call does not know a connection that never was).

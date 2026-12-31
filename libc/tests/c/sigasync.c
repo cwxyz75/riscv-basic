@@ -922,8 +922,14 @@ static void flush_blocked(int flags) {
     CHECK(fclose(f) == 0);
     CHECK(pthread_join(t, 0) == 0);
     CHECK(close(p[0]) == 0);
-    printf("fflush(NULL) on a full pipe, a handler %s SA_RESTART: ran while blocked %d, answered %d, EINTR %d, arrived %d, in order %d\n",
-           flags ? "with" : "without", ran_blocked, r, r != 0 && e == EINTR, drain_after, drain_whole);
+    printf("fflush(NULL) on a full pipe, a handler %s SA_RESTART: ran while blocked %d, answered %d, EINTR %d, in order %d\n",
+           flags ? "with" : "without", ran_blocked, r, r != 0 && e == EINTR, drain_whole);
+    if (flags)
+        printf("and all of it arrived: %d\n", drain_after);
+#ifndef STANDALONE
+    // (glibc drops what an interrupted write did not take; this library keeps it, and `fclose` writes it)
+    CHECK(flags || drain_after == PAYLOAD);
+#endif
 }
 
 static int heard_fd;
@@ -1038,9 +1044,80 @@ static void walk_refilled(void) {
     CHECK(fflush(0) == 0);
     CHECK(fclose(refilled) == 0);
     CHECK(pthread_join(t, 0) == 0);
-    // (what the handler added arrives, after the rest)
-    CHECK(drain_after >= PAYLOAD + 3 && strcmp(drain_tail, "xyz") == 0);
+    // (the payload once, then what the handler added: the handler's own flush took the payload, and the walk found it written)
+    CHECK(drain_after == PAYLOAD + 3 && drain_whole == 0 && strcmp(drain_tail, "xyz") == 0);
     CHECK(close(p[0]) == 0);
+}
+
+// A writer of more than the buffer holds to a reader that takes a few bytes at a time, the handler writing the same stream: every byte of
+// the writer's arrives once and in order, and the handler's once. Each byte of the writer's says where it belongs.
+enum { LONG = 20000 };
+static FILE *busy;
+static int busy_fd, busy_filled;
+static char busy_got[LONG + 64];
+static int busy_n;
+
+static void on_add(int sig) {
+    (void)sig;
+    atomic_store(&heard, 1);
+    CHECK(fputs("XYZ", busy) >= 0);
+}
+
+static void *take_slowly(void *arg) {
+    (void)arg;
+    nap(100);
+    CHECK(pthread_kill(flusher, SIGUSR1) == 0);
+    for (int i = 0; i < 200 && !atomic_load(&heard); i++)
+        nap(10);
+    char in[1000];
+    int got = 0;
+    for (ssize_t n; (n = read(busy_fd, in, sizeof in)) > 0;)
+        for (ssize_t i = 0; i < n; i++, got++)
+            if (got >= busy_filled && busy_n < (int)sizeof busy_got)
+                busy_got[busy_n++] = in[i];
+    return 0;
+}
+
+static void write_under_a_writing_handler(int flags) {
+    static char out[LONG];
+    int p[2];
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_handler = on_add;
+    a.sa_flags = flags;
+    CHECK(sigaction(SIGUSR1, &a, 0) == 0);
+    busy_filled = full_pipe(p);
+    busy = fdopen(p[1], "w");
+    CHECK(busy != 0);
+    for (int i = 0; i < LONG; i++)
+        out[i] = (char)('a' + (i * 7 + i / 26) % 26);
+    atomic_store(&heard, 0);
+    flusher = pthread_self();
+    busy_fd = p[0];
+    busy_n = 0;
+    pthread_t t;
+    CHECK(pthread_create(&t, 0, take_slowly, 0) == 0);
+    size_t done = 0;
+    for (int tries = 0; done < LONG && tries < 8; tries++) {
+        done += fwrite(out + done, 1, LONG - done, busy);
+        if (done < LONG)
+            clearerr(busy);
+    }
+    CHECK(done == LONG);
+    CHECK(fclose(busy) == 0);
+    CHECK(pthread_join(t, 0) == 0);
+    CHECK(close(p[0]) == 0);
+    int at = 0, added = 0;
+    for (int i = 0; i < busy_n; i++) {
+        if (i + 3 <= busy_n && memcmp(busy_got + i, "XYZ", 3) == 0) {
+            added++;
+            i += 2;
+            continue;
+        }
+        CHECK(at < LONG && busy_got[i] == out[at]);
+        at++;
+    }
+    CHECK(at == LONG && added == 1);
 }
 
 static sigjmp_buf out_of_flush;
@@ -1118,6 +1195,8 @@ static void fflush_cases(void) {
     walk_changes();
     walk_jumped_out_of();
     walk_refilled();
+    write_under_a_writing_handler(SA_RESTART);
+    write_under_a_writing_handler(0);
 #endif
 }
 

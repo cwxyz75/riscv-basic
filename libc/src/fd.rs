@@ -23,6 +23,7 @@
 //! An append (`O_APPEND`) asks the server for the file's size and writes there.
 
 pub(crate) mod locks;
+pub(crate) mod step;
 
 use crate::descflags::{Shared, NONBLOCK};
 use crate::errno;

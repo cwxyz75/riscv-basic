@@ -245,7 +245,7 @@ impl UnixObj {
         matches!(self.st.lock().state, State::Stream(_))
     }
 
-    fn nonblocking(&self) -> bool {
+    pub(crate) fn nonblocking(&self) -> bool {
         self.flags.get(NONBLOCK)
     }
 
