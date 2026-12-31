@@ -2599,14 +2599,60 @@ def selftest_k() -> int:
         run = real
         STOP_ON_FAIL.clear()
     results["a negative control of one test is stopped at its FAIL line"] = armed == [{"t"}]
+    results.update(selftest_one())
     for what, good in results.items():
         print(("ok: " if good else "FAIL: ") + what)
     return 0 if all(results.values()) else 1
 
 
-def one_test(kernel, test, must_fail=False):
+def selftest_one() -> dict:
+    """`--one` and `--one-fails` over made-up boots: every failure is named, however far above the tail it is, and only the named test's own
+    FAIL catches a negative control."""
+    global run
+    filler = [f"##TEST k{i} PASS" for i in range(100)]
+    def boot(*tests):
+        lines = [*tests, *filler]
+        fails = sum(" FAIL" in l for l in lines)
+        return lines, 1 if fails else 0, False, ""
+    def outcome(lines, must_fail, timed_out=False):
+        out, err = io.StringIO(), io.StringIO()
+        global run
+        run = lambda _kernel: (*boot(*lines)[:2], timed_out, "")
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = one_test("kernel", "t", must_fail=must_fail, keep_log=False)
+        return rc, out.getvalue() + err.getvalue()
+    real, want = run, os.environ.pop("OS_REQUIRE_LINE", None)
+    other, mine, ok = "##TEST other FAIL planted elsewhere", "##TEST t FAIL planted here", "##TEST t PASS"
+    try:
+        passed = outcome([other, ok, "##DONE pass=101 fail=1"], False)
+        caught_not = outcome([other, ok, "##DONE pass=101 fail=1"], True)
+        absent = outcome([other, "##DONE pass=100 fail=1"], True)
+        caught = outcome([other, mine, "##DONE pass=100 fail=2"], True)
+        clean = outcome([ok, "##DONE pass=101 fail=0"], False)
+        failed = outcome([mine, "##DONE pass=100 fail=1"], False)
+        hung = [outcome([other], m, timed_out=True) for m in (False, True)]
+        panicked = [outcome(["##PANIC planted panic"], m) for m in (False, True)]
+    finally:
+        run = real
+        STOP_ON_FAIL.clear()
+        if want is not None:
+            os.environ["OS_REQUIRE_LINE"] = want
+    return {
+        "--one fails on another test's failure and prints its line": passed[0] == 1 and other in passed[1] and "'other'" in passed[1],
+        "a negative control is not caught by another test's failure": caught_not[0] == 1 and other in caught_not[1],
+        "a negative control whose test never ran is not caught": absent[0] == 1 and other in absent[1],
+        "a caught negative control names the other failures too": caught[0] == 0 and other in caught[1] and "also failed" in caught[1],
+        "--one passes a clean boot": clean[0] == 0 and "FAIL" not in clean[1],
+        "the named test's own FAIL line is printed, failing or caught": failed[0] == 1 and mine in failed[1] and mine in caught[1],
+        "a boot that hung before the test is neither a pass nor a catch": all(rc == 1 for rc, _ in hung),
+        "a panic before the test is neither a pass nor a catch, and is printed": all(rc == 1 and "##PANIC planted panic" in o for rc, o in panicked),
+    }
+
+
+def one_test(kernel, test, must_fail=False, keep_log=True):
     """One suite test alone (the kernel's suite built with OS_SUITE_ONLY=TEST, `scripts/netd_oom_boot.sh`): 0 when it ran, passed, and nothing
-    else failed or panicked. With `must_fail` (a negative control): 0 only when the test itself reported FAIL; a stall, a panic or a boot
+    else failed or panicked. Every `##TEST ... FAIL` line of the boot is printed, a named test's or not (the kernel's own tests run first),
+    also when a negative control is caught: its verdict is by the named test's own FAIL line, and another test's failure never makes it. With `must_fail` (a negative control): 0 only when the test itself reported FAIL; a stall, a panic or a boot
     that never reached it is not a detection. The boot is stopped at that FAIL line: what a mutant does to the tests after it says nothing, and
     one that loses a wake would hang there. `test` may be several names with commas between them (a suite built with them all): each must have run."""
     STOP_ON_FAIL.clear()
@@ -2625,19 +2671,36 @@ def one_test(kernel, test, must_fail=False):
         ran = sorted(n for n, _, _ in tests if n in names)
         good = ran == sorted(names) and all(ok for ok, _ in mine) and done is not None and not timed_out and not panics and all(ok for _, ok, _ in tests)
         good = good and (not want or want in text)
+    # (whole, and first: a failure can be far above the last lines printed)
+    failures = [(n, detail) for n, ok, detail in tests if not ok]
+    others = [n for n, _ in failures if n not in names]
+    for n, detail in failures:
+        print(f"##TEST {n} FAIL {detail}".rstrip())
     if good:
-        print(f"{test}: {'FAILED, as the negative control requires' if must_fail else 'PASS'} ({kernel})")
+        also = f"; also failed, not part of the verdict: {others}" if others else ""
+        print(f"{test}: {'FAILED, as the negative control requires' if must_fail else 'PASS'} ({kernel}{also})")
         return 0
+    for p in panics:
+        print(f"##PANIC {p}")
+    print("--- the last of the serial output ---")
     for l in lines[-60:]:
         print(l)
     what = "negative control not caught" if must_fail else "FAIL"
-    summary = f"{test}: {what} ({kernel}; ran {mine}, status {status}, timed out {timed_out}, panics {panics[:1]})"
+    summary = (f"{test}: {what} ({kernel}; ran {mine}, failing tests {[n for n, _ in failures]}, ##DONE {done}, status {status}, "
+               f"timed out {timed_out}, panics {panics[:1]})")
+    if not must_fail:
+        missing = sorted(set(names) - {n for n, _, _ in tests})
+        if missing:
+            summary += f"\nnot reported: {missing}"
+        if want and want not in text:
+            summary += f"\nthe boot did not print the required line: {want!r}"
     if timed_out:
         summary += "\n" + TIMEOUT_REASON[0]
     try:
-        os.makedirs("target/fail-logs", exist_ok=True)
-        with open(f"target/fail-logs/one-{test[:100]}-{int(time.time())}.log", "w") as lf:
-            lf.write(summary + "\n--- serial output ---\n" + text)
+        if keep_log:
+            os.makedirs("target/fail-logs", exist_ok=True)
+            with open(f"target/fail-logs/one-{test[:100]}-{int(time.time())}.log", "w") as lf:
+                lf.write(summary + "\n--- serial output ---\n" + text)
     except OSError:
         pass
     print(summary, file=sys.stderr)
