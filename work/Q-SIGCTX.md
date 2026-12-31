@@ -15,7 +15,9 @@ library, not the program's at its call as on Linux. So:
 - code that a changed `pc` sent elsewhere and that comes back to the old `pc` ends the process (what it left is gone);
 - a backtrace does not cross the library (no unwind tables, no frame pointers in user space).
 
-Signals that reach the program's own code, and faults, go through the signal thread and are not affected.
+Signals that reach a thread in the program's own code, and faults, go through the signal thread and are not affected. One that arrives
+while the thread is inside any library call, or while the frame of an earlier signal is on its way, is delivered by the thread itself and
+so is affected.
 
 Question: accept this (and amend the spec to say it), or ask for the program's registers at its call to be captured at every library
 entry that can run a handler (an assembly stub on each such entry, or frame pointers in all of user space)?

@@ -1008,6 +1008,7 @@ fn strftime_reads_flags_as_glibc_does() {
         ("%+", "%+"),
         ("%Q|%-5Q|%Ea|%^q", "%Q| %-5Q|%Ea|%^Q"),
         ("%Ey|%Od|%Ed", "25|05|%Ed"),
+        ("%#Eb|%#Eh|%#EB", "%#EB|%#EH|%#EB"),
         ("a%", "a%"),
         ("%5", "   %5"),
         ("%3%|%5n", "  %|    \n"),

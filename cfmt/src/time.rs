@@ -250,7 +250,13 @@ pub fn strftime(fmt: &[u8], tm: &Tm, limit: usize, out: &mut Vec<u8>) -> Result<
         if !convert(&mut sink, c, modifier, spec, tm)? {
             // (from the nearest `%`, as glibc looks for it)
             let start = fmt[..end].iter().rposition(|&b| b == b'%').unwrap_or(0);
-            let case = if spec.upper { Case::Upper } else { Case::Keep };
+            // (glibc's `%b` and `%h` read `#` before they refuse `E`, so it upper-cases their copy too)
+            let month = modifier == Some(b'E') && matches!(c, Some(b'b' | b'h'));
+            let case = if spec.upper || (spec.swap && month) {
+                Case::Upper
+            } else {
+                Case::Keep
+            };
             sink.add(&fmt[start..end], spec, case)?;
         }
     }

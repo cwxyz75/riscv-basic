@@ -123,6 +123,9 @@ pub struct SignalState {
     /// nest) that ran when the wait began, plus one (0: no wait).
     pub under_mask: AtomicU64,
     pub under_at: AtomicU32,
+    /// What lies under the innermost handler the thread runs itself, which a jump out of a handler further in leaves standing: the calls
+    /// parked (low byte), and whether a call's frames are there (bit 8). 0 outside a handler.
+    pub handler_base: AtomicU32,
     /// The handlers the library itself has called and not had back.
     pub nest: AtomicU32,
     /// The signals the C library counts this thread as not blocking, in its count of who could take each (SGN7).
@@ -171,6 +174,7 @@ impl SignalState {
             masked_at: AtomicU32::new(0),
             under_mask: AtomicU64::new(0),
             under_at: AtomicU32::new(0),
+            handler_base: AtomicU32::new(0),
             nest: AtomicU32::new(0),
         }
     }

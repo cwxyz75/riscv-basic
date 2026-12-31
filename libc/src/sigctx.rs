@@ -48,15 +48,23 @@ core::arch::global_asm!(
     ".option arch, +v",
     ".globl __os_context_call",
     "__os_context_call:",
-    "  addi sp, sp, -32",
-    "  sd ra, 24(sp)",
-    "  sd s0, 16(sp)",
-    "  sd s1, 8(sp)",
-    "  addi s0, sp, 32",
+    "  addi sp, sp, -16",
+    "  sd ra, 8(sp)",
+    "  sd s0, 0(sp)",
+    "  addi s0, sp, 16",
     "  csrr t0, vlenb",
     "  slli t0, t0, 5",
     "  addi t0, t0, 575", // (the record's head at 528, 32 registers, rounded up to 16)
     "  andi t0, t0, -16",
+    // (a page at a time, so that a guard page is met: the vector registers can make this longer than one)
+    "  li t1, 4096",
+    "2:",
+    "  bltu t0, t1, 3f",
+    "  sub sp, sp, t1",
+    "  sd zero, 0(sp)",
+    "  sub t0, t0, t1",
+    "  j 2b",
+    "3:",
     "  sub sp, sp, t0",
     ".irp n,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
     "  sd x\\n, (\\n*8-8)(sp)",
@@ -91,7 +99,6 @@ core::arch::global_asm!(
     "  ld t0, 512(sp)",
     "  fscsr t0",
     "  ld ra, -8(s0)",
-    "  ld s1, -24(s0)",
     "  ld t0, -16(s0)",
     "  mv sp, s0",
     "  mv s0, t0",
@@ -142,6 +149,15 @@ core::arch::global_asm!(
     "1:",
     "  sub a0, a0, a1",
     "  andi a0, a0, -16",
+    // (the frame is written from its low end: touch its pages from the top first, so that a guard page is met)
+    "  add t0, a0, a1",
+    "  li t1, 4096",
+    "2:",
+    "  sub t0, t0, t1",
+    "  bleu t0, a0, 3f",
+    "  sd zero, 0(t0)",
+    "  j 2b",
+    "3:",
     "  addi t0, a0, -16",
     "  sd ra, 0(t0)",
     "  sd sp, 8(t0)",
@@ -220,6 +236,7 @@ pub(crate) fn call(
                 ),
             )
         };
+        let (ra, point) = (general[0], __os_context_point as *const () as u64);
         let trailer = sigframe::Trailer::default();
         if !sigframe::write(
             frame,
@@ -244,6 +261,11 @@ pub(crate) fn call(
         match sigframe::read(frame, general, float, vector, vlenb) {
             Some((context, _)) => state.context = context,
             None => crate::sig::terminate(11),
+        }
+        // (a jump with `ra` left alone: a function jumped to would return into the middle of the library. It returns to the point
+        // that ends the process instead)
+        if general[31] != point && general[0] == ra {
+            general[0] = point;
         }
     }
     let mut state = State {

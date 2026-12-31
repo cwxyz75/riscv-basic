@@ -72433,6 +72433,8 @@ fn a_handler_is_given_the_interrupted_calls_context() -> Outcome {
             b"comeback",
             // (the line the library says on the standard error comes with what was printed)
             "libc: code that a signal handler sent elsewhere came back to the old pc: the process ends\n\
+             came back to the old pc: ended -11\n\
+             libc: code that a signal handler sent elsewhere came back to the old pc: the process ends\n\
              came back to the old pc: ended -11\n",
         ),
     ] {

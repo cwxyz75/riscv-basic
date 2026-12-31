@@ -291,6 +291,18 @@ static void send_elsewhere(int sig, siginfo_t *si, void *p) {
 #endif
 }
 
+// The same out of a wait under a mask of its own: what the context says (the caller's mask) is in force where the handler sent the thread.
+static void after_the_wait(long arg) {
+    printf("sent elsewhere out of a wait: argument %d, usr1 %d term %d\n", arg == 42, blocked(SIGUSR1), blocked(SIGTERM));
+    fflush(stdout);
+    _exit(0);
+}
+
+static void send_out_of_the_wait(int sig, siginfo_t *si, void *p) {
+    send_elsewhere(sig, si, p);
+    UC_PC((ucontext_t *)p) = (uintptr_t)after_the_wait;
+}
+
 static void jumped(const char *what, pid_t p) {
     int status = 0;
     CHECK(p > 0 && waitpid(p, &status, 0) == p);
@@ -310,6 +322,24 @@ static void changed_pc(void) {
         _exit(9);
     }
     jumped("a changed pc", p);
+    p = fork();
+    if (p == 0) {
+        struct sigaction a;
+        memset(&a, 0, sizeof a);
+        a.sa_sigaction = send_out_of_the_wait;
+        a.sa_flags = SA_SIGINFO;
+        CHECK(sigaction(SIGUSR1, &a, 0) == 0);
+        sigset_t own, under;
+        sigemptyset(&own);
+        sigaddset(&own, SIGUSR1);
+        sigemptyset(&under);
+        sigaddset(&under, SIGTERM);
+        CHECK(sigprocmask(SIG_SETMASK, &own, 0) == 0);
+        raise(SIGUSR1);
+        sigsuspend(&under);
+        _exit(9);
+    }
+    jumped("a changed pc out of a wait", p);
 }
 
 // Registers changed with the pc left alone. (Linux would load them into the program; here the point is inside the library and they are not loaded.)
@@ -388,19 +418,27 @@ static void call_and_come_back(int sig, siginfo_t *si, void *p) {
     u->uc_mcontext.__gregs[1] = UC_PC(u); // (as a runtime that injects a call does: `detour` returns to where the signal was taken)
     UC_PC(u) = (uintptr_t)detour;
 }
+// (and one that leaves `ra` alone, whose function returns where that points)
+static void call_with_ra_alone(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si;
+    UC_PC((ucontext_t *)p) = (uintptr_t)detour;
+}
 static int come_back(void) {
-    fflush(stdout);
-    pid_t p = fork();
-    if (p == 0) {
-        struct sigaction a;
-        memset(&a, 0, sizeof a);
-        a.sa_sigaction = call_and_come_back;
-        a.sa_flags = SA_SIGINFO;
-        CHECK(sigaction(SIGUSR1, &a, 0) == 0);
-        raise(SIGUSR1);
-        _exit(0);
+    void (*handlers[2])(int, siginfo_t *, void *) = {call_and_come_back, call_with_ra_alone};
+    for (int i = 0; i < 2; i++) {
+        fflush(stdout);
+        pid_t p = fork();
+        if (p == 0) {
+            struct sigaction a;
+            memset(&a, 0, sizeof a);
+            a.sa_sigaction = handlers[i];
+            a.sa_flags = SA_SIGINFO;
+            CHECK(sigaction(SIGUSR1, &a, 0) == 0);
+            raise(SIGUSR1);
+            _exit(0);
+        }
+        jumped("came back to the old pc", p);
     }
-    jumped("came back to the old pc", p);
     return 0;
 }
 #else

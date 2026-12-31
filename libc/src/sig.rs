@@ -390,6 +390,7 @@ extern "C" fn __os_setjmp_mark(env: *mut u64) -> c_int {
         // (and the signal frames live below: a `siglongjmp` out of a handler drops its frame)
         env.add(PARKED_WORD).write(
             u64::from(me.nparked.load(Ordering::Relaxed))
+                | u64::from(me.handler_base.load(Ordering::Relaxed)) << 16
                 | u64::from(me.frames.load(Ordering::Relaxed)) << 32,
         );
         env.add(DEPTH_WORD).write(
@@ -435,7 +436,8 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
     // SAFETY: as in [`__os_setjmp_mark`].
     let (word, inside) = unsafe { (env.add(PARKED_WORD).read(), env.add(DEPTH_WORD).read()) };
     let depth = inside as u32;
-    let (parked, frames) = (word as u32, (word >> 32) as u32);
+    let (parked, frames) = (word as u32 & 0xffff, (word >> 32) as u32);
+    me.handler_base.store(word as u32 >> 16, Ordering::Relaxed);
     let dropped = frames < me.frames.load(Ordering::Relaxed);
     if dropped {
         me.frames.store(frames, Ordering::Relaxed);
@@ -1758,6 +1760,11 @@ fn run_caught(c: &Caught, capture: Option<*mut u8>) -> bool {
     }
     // (the handler is the program's code: depth 0, and what it calls is an entry of its own)
     me.nest.fetch_add(1, Ordering::Relaxed);
+    let base = me.handler_base.load(Ordering::Relaxed);
+    me.handler_base.store(
+        me.nparked.load(Ordering::Relaxed) | me.calling.load(Ordering::Relaxed) << 8,
+        Ordering::Relaxed,
+    );
     let mut said = put_back;
     let mut jumps = false;
     callback_after(seen, || match capture {
@@ -1788,14 +1795,18 @@ fn run_caught(c: &Caught, capture: Option<*mut u8>) -> bool {
         }
     });
     me.nest.fetch_sub(1, Ordering::Relaxed);
+    me.handler_base.store(base, Ordering::Relaxed);
     me.calling.store(calling, Ordering::SeqCst);
     // (what the handler's own calls left is not the interrupted function's)
     me.cancel.fetch_and(!of_call, Ordering::SeqCst);
     me.cancel.fetch_or(point, Ordering::SeqCst);
     // (what the context says is what is put back: now, or as the wait under its own mask ends)
     said &= !(bit(SIGKILL) | bit(SIGSTOP));
-    let now = if waiting {
+    // (a jump out leaves the wait for good: what the context says is in force at once)
+    let now = if waiting && !jumps {
         me.under_mask.store(said, Ordering::Relaxed);
+        // (a jump back into this handler out of a wait inside it has let go of this wait's record)
+        me.under_at.store(level + 1, Ordering::Relaxed);
         mask
     } else {
         said
@@ -1823,16 +1834,13 @@ fn left_by_context() {
     let me = me();
     let frames = me.frames.load(Ordering::Relaxed);
     let nest = me.nest.load(Ordering::Relaxed);
-    // (a call parked under a frame or a handler that is not left stays)
-    let parked = if frames + nest == 0 {
-        0
-    } else {
-        me.nparked.load(Ordering::Relaxed)
-    };
+    // (what is under a handler that is not left stays: its parked calls, and the frames of the call it interrupted)
+    let base = me.handler_base.load(Ordering::Relaxed);
+    let parked = (base & 0xff).min(me.nparked.load(Ordering::Relaxed));
     let mut env: crate::setjmp::JmpBuf = [0; crate::setjmp::JMP_BUF_WORDS];
-    env[PARKED_WORD] = u64::from(parked) | u64::from(frames) << 32;
-    // (depth 0, in no call and at no cancellation point; the mask is as the context said)
-    env[DEPTH_WORD] = u64::from(nest) << 34;
+    env[PARKED_WORD] = u64::from(parked) | u64::from(base) << 16 | u64::from(frames) << 32;
+    // (depth 0 and at no cancellation point; the mask is as the context said)
+    env[DEPTH_WORD] = u64::from(base >> 8) << 32 | u64::from(nest) << 34;
     __os_longjmp_mark(env.as_ptr());
 }
 
