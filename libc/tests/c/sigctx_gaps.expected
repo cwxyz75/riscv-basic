@@ -1,0 +1,50 @@
+a server call at 1 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
+a server call at 1 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
+a server call at 2 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
+a server call at 2 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
+a server call at 3 for good: point 0, there 1, a signal reached a loop 1, cancelled 1
+a server call at 3 and on: point 0, there 1, a signal reached a loop 1, cancelled 1
+a server call at 4 for good: point 0, there 1, a signal reached a loop 1, cancelled 1
+a server call at 4 and on: point 0, there 1, a signal reached a loop 1, cancelled 1
+a server call at 5 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
+a server call at 5 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
+a server call at 0 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
+a server call at 0 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
+a condition wait at 1 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
+a condition wait at 1 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
+a condition wait at 2 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
+a condition wait at 2 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
+a condition wait at 3 for good: point 0, there 1, a signal reached a loop 1, cancelled 1
+a condition wait at 3 and on: point 0, there 1, a signal reached a loop 1, cancelled 1
+a condition wait at 4 for good: point 0, there 1, a signal reached a loop 1, cancelled 1
+a condition wait at 4 and on: point 0, there 1, a signal reached a loop 1, cancelled 1
+a condition wait at 5 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
+a condition wait at 5 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
+a condition wait at 0 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
+a condition wait at 0 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
+a semaphore wait at 1 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
+a semaphore wait at 1 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
+a semaphore wait at 2 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
+a semaphore wait at 2 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
+a semaphore wait at 3 for good: point 0, there 1, a signal reached a loop 1, cancelled 1
+a semaphore wait at 3 and on: point 0, there 1, a signal reached a loop 1, cancelled 1
+a semaphore wait at 4 for good: point 0, there 1, a signal reached a loop 1, cancelled 1
+a semaphore wait at 4 and on: point 0, there 1, a signal reached a loop 1, cancelled 1
+a semaphore wait at 5 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
+a semaphore wait at 5 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
+a semaphore wait at 0 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
+a semaphore wait at 0 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
+pause at 1 for good: point 0, there 1, a signal reached a loop 1, cancelled 1
+pause at 1 and on: point 0, there 1, a signal reached a loop 1, cancelled 1
+pause at 2 for good: point 0, there 1, a signal reached a loop 1, cancelled 1
+pause at 2 and on: point 0, there 1, a signal reached a loop 1, cancelled 1
+pause at 3 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
+pause at 3 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
+pause at 4 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
+pause at 4 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
+pause at 5 for good: point 0, there 1, a signal reached a loop 1, cancelled 1
+pause at 5 and on: point 0, there 1, a signal reached a loop 1, cancelled 1
+pause at 0 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
+pause at 0 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
+a nested handler loads the context under it: 10000 of 10000, records 0
+the outer context: ended 0

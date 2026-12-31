@@ -893,6 +893,8 @@ static void first_handler(int sig, siginfo_t *si, void *p) {
 // Near the top of the thread's stack: a jump to here is above every record a delivery left on it.
 static volatile uintptr_t gap_base;
 static void go_above(int sig, siginfo_t *si, void *p) {
+    // (a point this thread never reached is not to be met later, in the loop)
+    __os_trap_gap(0);
     go_away(sig, si, p);
     UC_SP((ucontext_t *)p) = gap_base;
 }
@@ -939,7 +941,7 @@ static void second_at(const char *what, int at, int leaves, int flags, void (*se
         away_target = t;
         at_server();
         CHECK(pthread_kill(t, SIGUSR1) == 0);
-        for (int i = 0; i < 300 && !(leaves ? away_in : at ? gap_hit : first_runs); i++)
+        for (int i = 0; i < 300 && !(leaves ? away_in : gap_hit); i++)
             usleep(1000);
         int hit = gap_hit, left = away_in;
         if (!left) {
@@ -1000,12 +1002,12 @@ static void load_outer(void) {
         sigaddset(&one, SIGUSR1);
         CHECK(pthread_sigmask(SIG_BLOCK, &one, 0) == 0);
         int good = 0;
-        for (int i = 0; i < 1000; i++) {
+        for (int i = 0; i < 10000; i++) {
             CHECK(raise(SIGUSR1) == 0);
             errno = 0;
             good += sigsuspend(&none) == -1 && errno == EINTR && blocked(SIGUSR1) && !blocked(SIGUSR2);
         }
-        printf("a nested handler loads the context under it: %d of 1000, records %d\n", good, __os_thread_frames(pthread_self()));
+        printf("a nested handler loads the context under it: %d of 10000, records %d\n", good, __os_thread_frames(pthread_self()));
         _exit(0);
     }
     jumped("the outer context", p);

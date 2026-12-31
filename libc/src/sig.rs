@@ -412,8 +412,11 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
         // SAFETY: as above.
         restore_blocked(unsafe { env.add(MASK_WORD).read() });
     }
-    // (a jump out of a handler may leave a wait for a child behind)
-    crate::spawn::abandon_waits();
+    {
+        // (a jump out of a handler may leave a wait for a child behind)
+        let _entry = enter();
+        crate::spawn::abandon_waits();
+    }
     let me = me();
     let mut now = words::read(me);
     // (a handler left behind: its mask stays in force where the frame saved none, and a fault's handler that is jumped out of does
@@ -1736,9 +1739,13 @@ fn deliver_pass(mut look: bool, inner: bool, at_end: bool, out: &mut Delivered) 
                         me.in_call
                             .store(record.address() as usize, Ordering::SeqCst);
                     }
+                    let entered = me.depth.load(Ordering::Relaxed);
                     crate::sigctx::with_capture(&mut |capture| {
                         run_caught(&handler, Some(capture), None)
                     });
+                    // (rule 3: this code says for itself what it runs under, however control came to it: a nested handler may have
+                    // loaded the context, whose record says the program's depth)
+                    me.depth.store(entered, Ordering::SeqCst);
                     me.in_call.store(around, Ordering::SeqCst);
                     if around == 0 && !record.goes_on() {
                         crate::sigctx::came_back();
