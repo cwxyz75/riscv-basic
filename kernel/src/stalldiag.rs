@@ -1,10 +1,12 @@
 //! The stall report (`stalldump` on the kernel line; the boot harness always passes it). A hang leaves the harness only the harts' registers: every hart in
 //! the firmware's suspend or in `wfi` (a thread waiting for a wake that never came, or one that polls a timer forever), or every hart in the scheduler's
-//! idle path (a loop that finds work and does not run it). This prints what waits for what.
+//! idle path (a loop that finds work and does not run it). This prints what waits for what. A hang with a hart that spins or wakes all the time is
+//! reported too, after `BUSY_QUIET_NS`, by a hart that does pass its idle loop (none does: no report; and one that spins holding a lock the report
+//! takes cuts it short after the harts' counters).
 //!
 //! An idle hart checks, on every pass of its idle loop and before it halts, whether the console has printed nothing for `QUIET_NS` while every hart is idle
 //! (halted, or passing through its idle loop a moment ago): nothing runs and nothing is being said, which is a hang (a test that is merely slow keeps a hart
-//! busy; a printing boot keeps the counter moving). It reports once per silence: each hart's counters (no lock), the scheduler's record of every thread, the
+//! busy, short of `BUSY_QUIET_NS`; a printing boot keeps the counter moving). It reports once per silence: each hart's counters (no lock), the scheduler's record of every thread, the
 //! pager waits, the object waits with the object's signals now, and the processes. A hart that idles with nothing armed arms a heartbeat `BEAT_NS` ahead,
 //! so the check runs even when no timer would ever fire. A boot without the argument arms nothing and checks nothing.
 
@@ -14,6 +16,9 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 const BEAT_NS: u64 = 20_000_000_000;
 /// No output for this long with every hart idle is a hang (nanoseconds).
 const QUIET_NS: u64 = 30_000_000_000;
+/// No output for this long is a hang even with a hart busy (nanoseconds): one that spins is never idle, and the boot harness gives up after 180 s
+/// of silence.
+const BUSY_QUIET_NS: u64 = 90_000_000_000;
 /// Every hart idle must hold for this long, at looks that agree, before a report (nanoseconds): a slow test whose threads block for a moment is not a hang.
 const HOLD_NS: u64 = 5_000_000_000;
 /// A hart that passed through its idle loop this recently is idle (nanoseconds).
@@ -70,7 +75,8 @@ pub fn before_halt(h: usize, now: u64, ev: Option<u64>) {
     if !enabled() {
         return;
     }
-    if ev.is_none() {
+    // (a timer far ahead is as good as none: with every hart asleep until it, no hart looks, and a hang says nothing)
+    if ev.is_none_or(|e| e > now.saturating_add(BEAT_NS)) {
         BEAT.store(now.saturating_add(BEAT_NS), Ordering::Relaxed);
         crate::timer::program(Some(now.saturating_add(BEAT_NS)));
     } else {
@@ -114,6 +120,18 @@ fn check(h: usize, now: u64) {
         return;
     }
     let started = crate::smp::started();
+    let long = now.saturating_sub(SEEN_AT.load(Ordering::Relaxed)) >= BUSY_QUIET_NS;
+    if !long && !idle_and_held(h, started, now) {
+        return;
+    }
+    if REPORTED_TAKES.swap(takes, Ordering::SeqCst) != takes {
+        report(started, now, long);
+        REPORTED_TAKES.store(crate::console::output_takes(), Ordering::SeqCst);
+    }
+}
+
+/// Every hart but `h` is idle, and has been at every look for `HOLD_NS`.
+fn idle_and_held(h: usize, started: usize, now: u64) -> bool {
     let all_idle = (0..started).all(|x| {
         x == h
             || HALTED.try_get(x).is_some_and(|a| a.load(Ordering::SeqCst))
@@ -123,33 +141,42 @@ fn check(h: usize, now: u64) {
     });
     if !all_idle {
         ALL_IDLE_SINCE.store(0, Ordering::Relaxed);
-        return;
+        return false;
     }
     let since = ALL_IDLE_SINCE.load(Ordering::Relaxed);
     if since == 0 {
         ALL_IDLE_SINCE.store(now.max(1), Ordering::Relaxed);
-        return;
+        return false;
     }
-    if now.saturating_sub(since) >= HOLD_NS && REPORTED_TAKES.swap(takes, Ordering::SeqCst) != takes
-    {
-        report(started, now);
-        REPORTED_TAKES.store(crate::console::output_takes(), Ordering::SeqCst);
-    }
+    now.saturating_sub(since) >= HOLD_NS
 }
 
 #[inline(never)]
 #[cold]
-fn report(started: usize, now: u64) {
+fn report(started: usize, now: u64, long: bool) {
     use core::fmt::Write as _;
     let mut out = crate::console::Console;
+    let (quiet, harts) = if long {
+        (BUSY_QUIET_NS, "whatever the harts do")
+    } else {
+        (QUIET_NS, "every hart idle")
+    };
     let _ = writeln!(
         out,
-        "stalldiag: no output for {} s and every one of {started} harts idle (now {} ms)",
-        QUIET_NS / 1_000_000_000,
+        "stalldiag: no output for {} s, {harts}, of {started} (now {} ms)",
+        quiet / 1_000_000_000,
         now / 1_000_000
     );
     for h in 0..started {
         hart_line(h, now);
+    }
+    // (the lines below allocate, and an allocation that fails panics: beside busy harts with frames tight, a quiet test must not be ended by its report)
+    if long && crate::kmem::frames_tight() {
+        let _ = writeln!(
+            out,
+            "stalldiag: frames are tight: threads and processes not listed"
+        );
+        return;
     }
     for line in crate::thread::stall_lines(started) {
         let _ = writeln!(out, "stalldiag: {line}");

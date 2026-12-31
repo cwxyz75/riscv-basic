@@ -909,6 +909,11 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         q.next_event()
     }
 
+    /// The next event of `hart`'s queue as it stands, for a report: nothing is charged and no hit is moved, so it can be asked beside running harts.
+    pub fn peek_event_on(&self, hart: usize) -> Option<Time> {
+        self.lq(hart).next_event()
+    }
+
     /// Take every online hart's hit (a charge found a CPU clock at its alarm): whether there was one.
     fn take_all_cpu_hits(&self) -> crate::cpuclock::CpuHits {
         let mut any = crate::cpuclock::CpuHits::NONE;
