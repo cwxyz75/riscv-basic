@@ -1090,7 +1090,7 @@ fn warm_the_cpu_expiry() -> Result<(), String> {
 
 /// Round one of the CPU timers' check, on hart `h`: a thread pinned to it spins and a timer on its CPU clock must fire within the bound.
 /// `plant`: the hart's inter-hart interrupt handler is held that long (ns) with interrupts off as the timer is armed, so that the kernel is late.
-/// `judged`: whether the lateness is held to the bound (`false`: the warm-up, which only asks that the timer fires).
+/// `judged`: whether the lateness is held to the bound (`false`: the warm-up, which only asks that the timer fires, and not early).
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn thread_cpu_timer_round(h: usize, plant: Option<u64>, judged: bool) -> Result<(), String> {
     use crate::user::timers::probe;
@@ -1144,10 +1144,10 @@ fn thread_cpu_timer_round(h: usize, plant: Option<u64>, judged: bool) -> Result<
                 crate::pause::overdue_now()
             ));
         }
-        if !judged {
-            break;
-        }
         let at = seen_here.load(Ordering::SeqCst);
+        if !judged && at >= deadline {
+            break; // (an early timer falls through: it fails in the warm-up too)
+        }
         // (T345: the spinner is charged the time the host did not run its hart, so what its own hart was paused inside the window comes off the lateness; a
         // hart taken late by the host once, 4.4 ms of 5.65 ms late, is not two harts, which is all the retake below excuses)
         let own_pause_ns = crate::pause::paused_on(h, n0, n1) * 1000;
