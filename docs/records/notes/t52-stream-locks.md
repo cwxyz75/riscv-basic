@@ -230,3 +230,11 @@ Approved ("Yes, build it"). The decision entry is OD503.
 - Files with no kernel stream keep handlers off during their bounded server call.
 
 The sentence of USER-VIEW-SPEC line 579 (section 0) is left as it is; a clarifying amendment is the owner's to choose.
+
+## Correction (2026-12-31, as built)
+
+The plan's "`__os_setjmp_mark` saves the count in the spare bits 8-31 of `PARKED_WORD`" is out of date and was not built. #1683
+uses bits 16-25 of that word for `handler_base`, and no count is needed: each hold record carries the handler level
+(`sig::level`: signal-thread frames plus handlers the thread runs itself) at which it was taken, and `file::leave_holds(level)`
+gives up every hold at that level or deeper. `siglongjmp` passes the destination's level, a handler's changed `pc` the left
+call's, `pthread_exit` and `exit` pass 0. `jmp_buf`'s layout is untouched, and there is no `nholds`.

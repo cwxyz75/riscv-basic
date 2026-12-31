@@ -5,6 +5,7 @@ use crate::sync::Mutex;
 use alloc::alloc::{alloc, dealloc, realloc as rust_realloc, Layout};
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_long, c_longlong, c_ulong, c_ulonglong, c_void};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Every block carries, in the 16 bytes below the pointer handed out, the size asked for and the alignment (16 unless
 /// `posix_memalign` and its kin asked for more), so `free` and `realloc` need nothing else. The block itself is `rt`'s allocator's
@@ -303,24 +304,23 @@ pub unsafe extern "C" fn bsearch(
     core::ptr::null_mut()
 }
 
-static mut RAND_STATE: u64 = 1;
+static RAND_STATE: AtomicU64 = AtomicU64::new(1);
 
 #[no_mangle]
 pub extern "C" fn srand(seed: u32) {
-    // SAFETY: a plain store (one thread until pthreads; rand is not required to be thread safe).
-    unsafe { RAND_STATE = u64::from(seed) }
+    RAND_STATE.store(u64::from(seed), Ordering::Relaxed);
 }
 
-/// A 64-bit LCG (Knuth's MMIX constants); the high bits are returned, 31 of them.
+/// A 64-bit LCG (Knuth's MMIX constants); the high bits are returned, 31 of them. The load and the store are no one step: two threads may get
+/// the same number, which POSIX allows of `rand`.
 #[no_mangle]
 pub extern "C" fn rand() -> c_int {
-    // SAFETY: as in `srand`.
-    unsafe {
-        RAND_STATE = RAND_STATE
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        (RAND_STATE >> 33) as c_int
-    }
+    let s = RAND_STATE
+        .load(Ordering::Relaxed)
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    RAND_STATE.store(s, Ordering::Relaxed);
+    (s >> 33) as c_int
 }
 
 /// The handlers, in registration order. Taken only to push or pop (never across a handler's call), so it is a leaf lock.
@@ -354,6 +354,8 @@ pub fn run_atexit() {
 #[no_mangle]
 pub extern "C" fn exit(code: c_int) -> ! {
     let _entry = crate::sig::enter();
+    // (an `exit` from a handler leaves the stream calls under it for good: their locks are let go)
+    crate::file::leave_holds(0);
     run_atexit();
     crate::file::flush_all();
     // (what the flush raised, a `SIGPIPE`, is acted on: this entry is never left)
@@ -404,6 +406,6 @@ pub unsafe extern "C" fn __assert_fail(expr: *const c_char, file: *const c_char,
     msg.extend_from_slice(text(file));
     msg.extend_from_slice(b", line ");
     msg.extend_from_slice(alloc::format!("{line}\n").as_bytes());
-    crate::file::write_stderr(&msg);
+    crate::file::write_stderr_now(&msg);
     abort()
 }

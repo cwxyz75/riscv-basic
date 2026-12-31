@@ -1,0 +1,6 @@
+fork under flockfile: the child's thread holds it 1, and can give it back 1
+exit while another thread writes a stream out: ended 1, arrived 3000 of 3000
+lines from 8 threads: 3200 of 3200, torn or out of order 0
+two threads flushing one stream: 3000 of 3000 records, wrong 0
+ftrylockfile from another thread: held twice 0, held once 0, free 1
+fclose while another thread writes: closed 0, the write whole 1, arrived 200000
