@@ -80877,6 +80877,28 @@ fn scaling_row(
     exact: bool,
     bad: &mut Vec<String>,
 ) -> Result<(), Detail> {
+    // (an operation on a count may not grow by more than a quarter, and by more than a few instructions for each object added: a tree's depth
+    // and the cache of a longer table stay under both, a scan or a list walk (10 instructions or more an element, a third of the cost or more
+    // at these sizes) does not; a figure that is already per object (a kill's cost per thread) may not double)
+    let grew = |x: u64, y: u64| {
+        if per_object {
+            y > 2 * x + 300
+        } else {
+            y > x + x / 4 && y - x > MAX_GROWTH_PER_OBJECT * (big - small) + 300
+        }
+    };
+    scaling_judged(name, (small, big), row, grew, exact, bad)
+}
+
+/// `scaling_row` with the row's own judgement of what growth is (`grew`, of the figure at `small` and at `big`).
+fn scaling_judged(
+    name: &str,
+    (small, big): (u64, u64),
+    row: fn(u64) -> Result<Figures, Detail>,
+    grew: impl Fn(u64, u64) -> bool,
+    exact: bool,
+    bad: &mut Vec<String>,
+) -> Result<(), Detail> {
     let a = row(small)?;
     let b = row(big)?;
     ensure_eq!(
@@ -80887,15 +80909,7 @@ fn scaling_row(
     for (&(op, x), &(_, y)) in a.iter().zip(b.iter()) {
         println!("##BENCH scale_{name}_{op}_{small} {x} instr");
         println!("##BENCH scale_{name}_{op}_{big} {y} instr");
-        // (an operation on a count may not grow by more than a quarter, and by more than a few instructions for each object added: a tree's depth
-        // and the cache of a longer table stay under both, a scan or a list walk (10 instructions or more an element, a third of the cost or more
-        // at these sizes) does not; a figure that is already per object (a kill's cost per thread) may not double)
-        let grew = if per_object {
-            y > 2 * x + 300
-        } else {
-            y > x + x / 4 && y - x > MAX_GROWTH_PER_OBJECT * (big - small) + 300
-        };
-        if exact && grew {
+        if exact && grew(x, y) {
             bad.push(format!(
                 "{name}/{op}: {x} instructions at n = {small}, {y} at n = {big} ({}.{} times)",
                 y / x.max(1),
@@ -81336,16 +81350,86 @@ fn scale_futex_shared_row(n: u64) -> Result<Figures, Detail> {
     scale_futex(n, true)
 }
 
-/// The instructions of the kill and the end of one process started in mode `arg`: the child says `r` on its channel when it is about to sleep (`ready`),
-/// or is given a moment to start.
-fn kill_and_end_once(arg: u64, ready: bool) -> Result<u64, Detail> {
-    let (p, m) = launch(arg)?;
-    let r = (|| -> Result<u64, Detail> {
-        if ready {
-            let up = sys::object_wait(m, sig::READABLE, sys::clock_get() + SLOW_MS);
-            ensure_eq!(up.status, 0, "the victim says it is about to sleep");
+/// The sleepers of its own that the victim of `scale_futex_sleepers_elsewhere` has (the figure is its end's instructions over these).
+const OWN_SLEEPERS: u64 = 64;
+/// How many times the end is measured where the counter is exact (the median is taken), and where it is not (the row is not judged there).
+const OWN_SLEEPER_ENDS: (usize, usize) = (81, 3);
+/// Ends that warm the paths before the measured ones.
+const OWN_SLEEPER_WARM: usize = 2;
+
+/// Wait until `want` more threads sleep on futexes than `before` did (`debug_stat` 412).
+fn wait_asleep(before: u64, want: u64, what: &str) -> Outcome {
+    let until = sys::clock_get() + SLOW_MS;
+    loop {
+        let asleep = sys::debug_stat(412).saturating_sub(before);
+        if asleep >= want {
+            return Ok(());
         }
-        nap(4)?; // (it enters its sleep)
+        ensure!(
+            sys::clock_get() < until,
+            "{what}: {asleep} of {want} threads fell asleep"
+        );
+        nap(1)?;
+    }
+}
+
+/// The threads of the helper process of `scale_futex_sleepers_elsewhere`, at both sizes: the big size, set by the row's caller, which alone decides
+/// whether the counter is exact.
+static FUTEX_ELSEWHERE_THREADS: AtomicU64 = AtomicU64::new(0);
+
+/// Wait until the hart has nothing to run: a nap costs next to nothing. Only where the counter is exact (one hart): elsewhere it says nothing about the
+/// other harts, and the row is not judged.
+fn wait_idle() -> Outcome {
+    let until = sys::clock_get() + SLOW_MS;
+    loop {
+        let i0 = instret();
+        nap(5)?;
+        let ran = instret() - i0;
+        if ran < 200_000 {
+            return Ok(());
+        }
+        ensure!(
+            sys::clock_get() < until,
+            "the machine does not go idle: {ran} instructions in a nap"
+        );
+    }
+}
+
+/// Spawn threads into `process` (a child in mode 16, started), thread `i` in mode `arg(i)`.
+fn spawn_into(
+    process: u64,
+    threads: u64,
+    arg: impl Fn(u64) -> u64,
+    handles: &mut Vec<u64>,
+) -> Outcome {
+    nap(2)?;
+    let entry = child_entry(process)?;
+    for i in 0..threads {
+        let rec = rt::SpawnArgs {
+            entry,
+            arg: arg(i),
+            stack_bytes: 16 * 1024,
+            ..Default::default()
+        };
+        let r = sys::thread_spawn(process, &rec);
+        ensure!(
+            r.status == 0,
+            "thread_spawn in a child: status {} after {i} threads",
+            r.status
+        );
+        handles.push(r.a1 as u64);
+    }
+    Ok(())
+}
+
+/// The instructions of the kill and the end of one process with `OWN_SLEEPERS` threads of its own, each asleep on a private futex word of its own.
+fn end_with_sleepers_once() -> Result<u64, Detail> {
+    let (p, m) = launch(16)?;
+    let mut ts = Vec::new();
+    let r = (|| -> Result<u64, Detail> {
+        let before = sys::debug_stat(412);
+        spawn_into(p, OWN_SLEEPERS, |_| 152, &mut ts)?;
+        wait_asleep(before, OWN_SLEEPERS, "the victim's sleepers")?;
         let i0 = instret();
         ensure_eq!(st(sys::process_kill(p, 3)), Some(S::Ok), "kill it");
         wait_ended(p, 60_000)?;
@@ -81355,65 +81439,59 @@ fn kill_and_end_once(arg: u64, ready: bool) -> Result<u64, Detail> {
         sys::process_kill(p, 9);
         sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 5000);
     }
+    for t in ts {
+        sys::handle_close(t);
+    }
     sys::handle_close(p);
     sys::handle_close(m);
     r
 }
 
-/// Pairs of ends measured for `own_sleeper_adds`, after `OWN_SLEEPER_WARM` that warm the paths.
-const OWN_SLEEPER_PAIRS: usize = 21;
-const OWN_SLEEPER_WARM: usize = 2;
-
-/// What a victim's own futex sleeper adds to the end of a process: the **median** of `OWN_SLEEPER_PAIRS` differences, each the end of a victim with one
-/// sleeper of its own (mode 151) less the end of one without (mode 16) measured right after it. One end varies by a few thousand instructions from run to
-/// run even under `-icount` (what lands in its window: the amortised work of the teardown, a tick), as much as the figure itself; the least of six of
-/// each, subtracted, was decided by one unlucky draw and failed the 2x check now and then with nothing grown (red counts of gate runs 47867517144 and
-/// 47917062471). The pairs alternate, so a drift over the row cancels, and the median of their differences moves by a fraction of that. Returns the
-/// median and the least and the most difference (the spread, printed).
-fn own_sleeper_adds() -> Result<(u64, i64, i64), Detail> {
-    let mut d: Vec<i64> = Vec::with_capacity(OWN_SLEEPER_PAIRS);
-    for i in 0..OWN_SLEEPER_WARM + OWN_SLEEPER_PAIRS {
-        let with = kill_and_end_once(151, true)?;
-        let without = kill_and_end_once(16, false)?;
-        if i >= OWN_SLEEPER_WARM {
-            d.push(with as i64 - without as i64);
-        }
-    }
-    d.sort_unstable();
-    let median = d[d.len() / 2].max(0) as u64;
-    Ok((median, d[0], d[d.len() - 1]))
-}
-
-/// KSC3 (F4, `futex_sleepers_elsewhere`): the end of a process that sleeps on a futex costs the same whatever the other processes' sleepers are. `n`
-/// threads of a helper process each sleep on a private word of their own (`crash` mode 152), so the helper has sleepers in every bucket. The end of any process costs more with more threads in the system (the
-/// reclaim sweep of its teardown looks at every object, a thread's among them), so the figure is what the victim's own sleeper adds: the end of a victim with
-/// one sleeper of its own (mode 151) less the end of one without (mode 16), the median of pairs (`own_sleeper_adds`). A teardown that looked in every bucket, or through every sleeper, for the
-/// victim's would add to it with the helper's.
+/// KSC3 (F4, `futex_sleepers_elsewhere`): the end of a process costs the same for each of its futex sleepers whatever the other processes' sleepers
+/// are. A victim with `OWN_SLEEPERS` sleepers is killed, and the figure is the instructions of its end over that number (the median of several ends).
+/// A helper process holds the same number of threads at both sizes (`total`): `n` of them asleep on a private word of their own each (`crash` mode 152,
+/// spread over every bucket) and the rest parked in `object_wait` (mode 16). So the sizes differ in the futex sleepers and in nothing else: not in the
+/// threads of the system, whose number every lookup of a thread by id grows with (T344). A leave that looked through every sleeper adds to each
+/// of the victim's; a walk of one bucket's keys made once more for each does too.
+///
+/// (T344: the row used to be the difference of the ends of two victims with one thread each, one asleep on a futex and one in `object_wait`: near zero,
+/// inside the thousands of instructions by which ASLR moves one end, and judged by a ratio to itself.)
 fn scale_futex_sleepers_elsewhere(n: u64) -> Result<Figures, Detail> {
+    let total = FUTEX_ELSEWHERE_THREADS.load(Ordering::Relaxed);
+    let exact = total > 128;
+    ensure!(n <= total, "{n} sleepers among {total} threads");
+    let ends = if exact {
+        OWN_SLEEPER_ENDS.0
+    } else {
+        OWN_SLEEPER_ENDS.1
+    };
     let (h, hm) = launch(16)?;
     let mut ts = Vec::new();
     let r = (|| -> Result<Figures, Detail> {
-        nap(2)?;
-        let entry = child_entry(h)?;
-        let rec = rt::SpawnArgs {
-            entry,
-            arg: 152,
-            stack_bytes: 16 * 1024,
-            ..Default::default()
-        };
-        for i in 0..n {
-            let r = sys::thread_spawn(h, &rec);
-            ensure!(
-                r.status == 0,
-                "thread_spawn in the helper: status {} after {i} threads",
-                r.status
-            );
-            ts.push(r.a1 as u64);
+        let before = sys::debug_stat(412);
+        spawn_into(h, total, |i| if i < n { 152 } else { 16 }, &mut ts)?;
+        wait_asleep(before, n, "the helper's sleepers")?;
+        // (the parked ones start and wait: a thread still on its way there would be counted in the first ends)
+        nap(20)?;
+        if exact {
+            wait_idle()?;
         }
-        nap(20)?; // (the sleepers start and sleep)
-        let (adds, least, most) = own_sleeper_adds()?;
-        println!("scale_futex_sleepers_elsewhere: {n} sleepers elsewhere: a sleeper of its own adds {adds} to the end of a process (the median of {OWN_SLEEPER_PAIRS} pairs; from {least} to {most})");
-        Ok(vec![("own_sleeper_adds", adds)])
+        let mut d: Vec<u64> = Vec::with_capacity(ends);
+        for i in 0..OWN_SLEEPER_WARM + ends {
+            let e = end_with_sleepers_once()?;
+            if i >= OWN_SLEEPER_WARM {
+                d.push(e / OWN_SLEEPERS);
+            }
+        }
+        // (a helper whose threads had ended would be an empty system at both sizes)
+        ensure!(
+            sys::object_signals(h).a1 as u32 & sig::TERMINATED == 0,
+            "the helper lives through the measurement"
+        );
+        d.sort_unstable();
+        let per = d[d.len() / 2];
+        println!("scale_futex_sleepers_elsewhere: {n} sleepers elsewhere: the end of a process with {OWN_SLEEPERS} sleepers costs {per} instructions for each (the median of {ends} ends; from {} to {})", d[0], d[d.len() - 1]);
+        Ok(vec![("per_own_sleeper", per)])
     })();
     sys::process_kill(h, 9);
     sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 20_000);
@@ -82408,12 +82486,16 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
     // only where the counter is exact: elsewhere they run at 128, enough to check what they do and cheap enough for the 4 GiB shard's budget)
     let elsewhere_big = if exact { 1024 } else { 128 };
     // (KSC3: the end of a process with a sleeper, and of a thread that owns a PI futex with a waiter, find their own sleepers and keys by index)
-    // (the figures are what a futex or a lock adds to a baseline that grows with the number of threads, by the depth of the tables: they may not double)
-    scaling_row(
+    // (the figure of the first row is the whole end of a process for each of its sleepers, over a system with as many threads at both sizes: it may
+    // grow by 160 instructions and no more. The figures of the others are what a lock adds to a baseline that grows with the number of threads, by
+    // the depth of the tables: they may not double)
+    FUTEX_ELSEWHERE_THREADS.store(elsewhere_big, Ordering::Relaxed);
+    scaling_judged(
         "futex_sleepers_elsewhere",
         (16, elsewhere_big),
         scale_futex_sleepers_elsewhere,
-        true,
+        // (160 for each of the 64 sleepers is 10,240 instructions on the whole end: a walk of more than that made once for each end is seen)
+        |x, y| y > x + 160,
         exact,
         &mut bad,
     )?;
