@@ -1354,6 +1354,41 @@ static void unseen_stream(int flocked) {
 }
 static void unseen_stream_free(void) { unseen_stream(0); }
 static void unseen_stream_flocked(void) { unseen_stream(1); }
+// A `jmp_buf` made straight after such a jump, before any library call, says nothing of the call the jump left: a jump to it
+// lets go of nothing that a call still under way holds.
+static FILE *second_stream;
+static jmp_buf after_unseen;
+static void outer_over_a_read(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si, (void)p;
+    char line[8];
+    if (!quiet_set(quiet_to)) {
+        fgets(line, sizeof line, second_stream);
+        _exit(7);
+    }
+    if (!setjmp(after_unseen))
+        longjmp(after_unseen, 1);
+    settled = 2;
+    for (;;)
+        pause();
+}
+static void unseen_then_setjmp(void) {
+    int a[2], b[2];
+    CHECK(pipe(a) == 0 && pipe(b) == 0);
+    held_stream = fdopen(a[0], "r");
+    second_stream = fdopen(b[0], "r");
+    CHECK(held_stream != 0 && second_stream != 0);
+    set_for(SIGUSR1, outer_over_a_read, 0);
+    set_for(SIGUSR2, reads_from, 0);
+    pthread_t t;
+    CHECK(pthread_create(&t, 0, reads_a_line_slowly, 0) == 0);
+    usleep(30000);
+    CHECK(pthread_kill(t, SIGUSR1) == 0);
+    usleep(30000);
+    CHECK(pthread_kill(t, SIGUSR2) == 0);
+    CHECK(until(&settled, 2));
+    int under = ftrylockfile(held_stream) != 0;
+    printf(": held %d, the left one %d\n", under, ftrylockfile(second_stream) != 0);
+}
 static void unseen(const char *what, void (*run)(void)) {
     fflush(stdout);
     pid_t p = fork();
@@ -1529,6 +1564,7 @@ static int gaps(void) {
     unseen("an unseen jump, a signal, and a cancellation in its handler", unseen_then_handler);
     unseen("an unseen jump out of a stream call", unseen_stream_free);
     unseen("an unseen jump out of a stream call under flockfile", unseen_stream_flocked);
+    unseen("an unseen jump, then setjmp and longjmp", unseen_then_setjmp);
     return 0;
 }
 

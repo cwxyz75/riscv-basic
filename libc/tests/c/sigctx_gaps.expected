@@ -83,3 +83,4 @@ an unseen jump back into the handler under it, then a signal: held 1
 an unseen jump, a signal, and a cancellation in its handler: cancelled 1
 an unseen jump out of a stream call: held 0
 an unseen jump out of a stream call under flockfile: held 1
+an unseen jump, then setjmp and longjmp: held 1, the left one 0

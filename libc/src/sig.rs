@@ -394,6 +394,8 @@ pub(crate) fn fork_child_depth(depth: u32) {
 /// What `setjmp` records beside the registers: the frame's signal words.
 #[no_mangle]
 extern "C" fn __os_setjmp_mark(env: *mut u64) -> c_int {
+    // (what a jump nobody saw left named is not recorded: a jump to this frame would put it back)
+    heal_here();
     let w = words::pack(&words::read(me()));
     // SAFETY: the words of the caller's `jmp_buf` that follow the registers (`setjmp.rs`).
     unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), env.add(WORDS_AT), w.len()) };
