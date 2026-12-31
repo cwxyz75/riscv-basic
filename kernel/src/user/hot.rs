@@ -557,7 +557,8 @@ fn finish_full(ans: &mut Answer) {
             super::call::call_end(cx);
             // (the call may go on over its answer: its room again, which the section's end gave back to the hart or a new one)
             take_bufs_back(ans);
-            // (refused only when the reserve has none: a later note or reference of this call then finds no room, as before HR2)
+            // (refused only when the emergency reserve has none. A reference this call had to give back after that would find no room: a debug panic, one
+            // reference leaked in release. A reply that was taken leaves the call's record none; a later reply goes to the full path, by its own refit)
             let _ = crate::heap::nofail(|| ans.refit());
             thread::note_hot_bufs(ans.has_bufs());
         }
@@ -2297,6 +2298,7 @@ fn call_wait_reply(
         if ans.refit().is_err() {
             return cold(call);
         }
+        thread::note_hot_bufs(ans.has_bufs());
         let mut fallback = false;
         let r = read_message(
             cx,

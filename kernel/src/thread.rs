@@ -1766,7 +1766,8 @@ pub fn note_full_section(taken: bool) {
 }
 
 /// A take beside what the thread holds (HR2), by a caller that keeps interrupts off from the take to the give back: no window and no block is in between
-/// (`call::with_section`, `CallCx::new_with`). Debug builds only.
+/// (`call::with_section`, `CallCx::new_with`). One closure opens a window inside it, `lifecycle::cpu_subject_gone`, on paths where the thread holds nothing
+/// else; the check at the window is what would catch another. Debug builds only.
 #[track_caller]
 pub fn note_section_beside() {
     #[cfg(debug_assertions)]

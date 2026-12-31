@@ -1090,22 +1090,23 @@ def check_windows():
 # reason it cannot be a second. A debug kernel asks it at each take; the count per file makes a new take be looked at. (A count of names, as WINDOWS.)
 TAKE_RE = re.compile(
     r"(?<!fn )\b(?:take_section|take_section_beside|ending_section|ending_section_beside|reserve_section|take_answer|take_bufs_back"
-    r"|with_section|notify|pay_dying|reap_dead_peers|kernel_call|ktable_close)\("
+    r"|spare_section|new_section|with_section|notify|pay_dying|pay_dying_in|pay_dying_for_test|reap_dead_peers|kernel_call|ktable_close)\("
     r"|CallCx::(?:new|new_with|new_patient|new_patient_with|patient|own_or_patient|kernel|over)\b|\.go_to_full\(|\bcx\.unpark\("
-    r"|\b(?:cold_sec|hot_ans|hot_bufs)\.take\(|Section::new\b(?!_)")
+    r"|\b(?:cold_sec|hot_ans)\.take\(|\bcell\.take\(|\.refit\(|Section::new\b(?!_)")
 SECTION_TAKES = {
     "kernel/src/interactive.rs": (2, "a kernel thread's closes (`ktable_close`), with no call of its own"),
+    "kernel/src/smp_tests.rs": (1, "a kernel test's payment (`pay_dying_for_test`), holding none"),
     "kernel/src/user_tests.rs": (1, "a kernel test thread's close, with no call of its own"),
-    "kernel/src/user/call.rs": (19, "the takes themselves (`take_section`, `ending_section`, their `_beside` forms, the spare and the reserve) and the constructors over them: `new` and `kernel` at a call's start, holding none; `go_to_full` and `unpark` from the thread's own section; `new_with` beside a hot answer's buffers, interrupts off to their give back; `with_section`, beside whatever the thread holds, interrupts off from take to give back; `own_or_patient` and `new_patient` through the strict `new`; `end_section`'s `notify` after it gave its section back (`go_to_full` passes the new one and gets `notify_on`)"),
+    "kernel/src/user/call.rs": (21, "the takes themselves (`take_section`, `ending_section`, their `_beside` forms, `spare_section` and `new_section` under them, the reserve) and the constructors over them: `new` and `kernel` at a call's start, holding none; `go_to_full` and `unpark` from the thread's own section; `new_with` beside a hot answer's buffers, interrupts off to their give back; `with_section`, beside whatever the thread holds, interrupts off from take to give back unless its closure opens a window (`cpu_subject_gone`, reached only with nothing held); `own_or_patient` and `new_patient` through the strict `new`; `end_section`'s `notify` after it gave its section back (`go_to_full` passes the new one and gets `notify_on`)"),
     "kernel/src/user/collector.rs": (3, "the collector thread's payment and `notify` between units, holding none; a sweep's `with_section` (a `debug_stat`), irq off throughout. A helping call uses `help` on its own section"),
-    "kernel/src/user/hot.rs": (12, "`take_answer` at a hot call's start and in `end_without_cx`, and `take_bufs_back` after a sleep or after `finish_full`'s call has ended: no section; `finish_full`'s `new_with` and `new_patient_with` hand the buffers over with the take; `own_or_patient` after a wait, and the two `notify`, with no context held"),
+    "kernel/src/user/hot.rs": (16, "`take_answer` at a hot call's start and in `end_without_cx`, and `take_bufs_back` after a sleep or after `finish_full`'s call has ended: no section; `finish_full`'s `new_with` and `new_patient_with` hand the buffers over with the take; `own_or_patient` after a wait, and the two `notify`, with no context held; `refit` of an answer (taken, after a sleep, after `finish_full`) holding no full section, noted to the debug kernel"),
     "kernel/src/user/kobjects.rs": (15, "a kernel thread's operations on the kernel's table: `kernel_call` and `CallCx::kernel` at their start, `ktable_close` and its `with_section` and `notify` with no context held"),
-    "kernel/src/user/lifecycle.rs": (13, "a thread's end and a teardown: no call context; `with_section` sections are one at a time, irq off; `pay_dying`, `reap_dead_peers` and `notify` between them"),
+    "kernel/src/user/lifecycle.rs": (13, "a thread's end and a teardown: no call context; `with_section` sections are one at a time, irq off but for `cpu_subject_gone`'s window between batches of timers (`leave`, `teardown_take`), where the one section is all the thread holds; `pay_dying`, `reap_dead_peers` and `notify` between them"),
     "kernel/src/user/loader.rs": (1, "the loader's kernel call, at its start"),
     "kernel/src/user/timers.rs": (5, "the kernel's own timer operations (`kernel_call`, `ktable_close`), from a kernel thread with no context"),
     "kernel/src/user/trap.rs": (9, "a system call's and a fault's entry before the call has anything; `unpark` from the own section; `pay_dying` and `notify` only after `call_end`, or with no context (`!memory`)"),
     "kernel/src/user/waits.rs": (1, "a wait on its thread's own section that found a reply with handles (`call_unroomed`)"),
-    "kernel/src/user/wake.rs": (8, "`notify` and `reap_dead_peers`: **no caller holds a section** (one that does uses `notify_on` or `pay_on`); the reaps' and a cleanup's `with_section` are beside, irq off; `pay_dying_in`'s `ending_section`, holding none"),
+    "kernel/src/user/wake.rs": (10, "`notify` and `reap_dead_peers`: **no caller holds a section** (one that does uses `notify_on` or `pay_on`); the reaps' and a cleanup's `with_section` are beside, irq off; `pay_dying_in` and `pay_dying_for_test`, and their `ending_section`, holding none"),
 }
 
 
