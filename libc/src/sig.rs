@@ -1673,6 +1673,13 @@ pub(crate) fn due() -> bool {
     pending() & !me.mask.load(Ordering::Relaxed) != 0
 }
 
+/// [`due`] by a path that goes on inside the library: what it found stays posted, so that no sleep of the same entry begins over it.
+pub(crate) fn owed() {
+    if due() {
+        me().poke.swap(1, Ordering::SeqCst);
+    }
+}
+
 /// Whether the calling thread holds a lock of the library's, under which no handler runs.
 pub(crate) fn lock_held() -> bool {
     me().held.load(Ordering::Relaxed) != 0

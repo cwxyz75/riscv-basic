@@ -238,3 +238,11 @@ uses bits 16-25 of that word for `handler_base`, and no count is needed: each ho
 (`sig::level`: signal-thread frames plus handlers the thread runs itself) at which it was taken, and `file::leave_holds(level)`
 gives up every hold at that level or deeper. `siglongjmp` passes the destination's level, a handler's changed `pc` the left
 call's, `pthread_exit` and `exit` pass 0. `jmp_buf`'s layout is untouched, and there is no `nholds`.
+
+## Addendum, 2026-12-31: the walk and a holder that starts to wait (OD507)
+
+The walk as first built skipped a stream only if its holder was already waiting for input when the walk looked; a holder that began
+to wait afterwards, or that held the stream by `flockfile`, left `exit` waiting for the input. Now the walk queues (`lock.rs`,
+`queue_for`) and the holder wakes it (`tell`). Each side stores and then loads, both `SeqCst`: the walk links itself and then reads
+the mark, the holder sets the mark and then reads the count of walks. The mark is a record on the hold chain, so that a jump,
+`pthread_exit` and `exit` take it back.

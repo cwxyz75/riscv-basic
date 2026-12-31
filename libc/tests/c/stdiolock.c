@@ -410,8 +410,14 @@ static void after_the_leave(void) {
     siglongjmp(out, 1);
 }
 
+// How the handler that changed the `pc` was delivered (`__os_handler_path`).
+extern int __os_handler_path(void);
+static atomic_int left_by;
+enum { BY_ITSELF = 1, ON_A_FRAME = 256 };
+
 static void change_pc(int sig, siginfo_t *i, void *c) {
     (void)sig, (void)i;
+    atomic_store(&left_by, __os_handler_path());
     ((ucontext_t *)c)->uc_mcontext.__gregs[0] = (uintptr_t)after_the_leave;
 }
 
@@ -451,8 +457,145 @@ static void changed_pc_out_of_a_blocked_flush(int other) {
         fflush(shared);
         CHECK(!"the flush was to block");
     }
+    // (by the thread itself, in the flush's wait: no frame is pushed over a stream call)
+    CHECK(atomic_load(&left_by) == BY_ITSELF);
     is_free();
     unstick(shared);
+}
+
+// The same under a handler on a pushed frame: the thread runs the program's code as the first signal comes, the handler's flush blocks,
+// and the second leaves it.
+static atomic_int spinning, flushed_on;
+
+static void flush_in_a_handler(int sig) {
+    (void)sig;
+    atomic_store(&flushed_on, __os_handler_path());
+    fflush(shared);
+    CHECK(!"the flush was to block");
+}
+
+static void *spin_in_the_program(void *arg) {
+    (void)arg;
+    if (sigsetjmp(out, 1) == 0) {
+        atomic_store(&spinning, 1);
+        // (no call into the library, for a bounded time)
+        for (volatile long i = 0; i < 2000000000L; i++) {
+        }
+        CHECK(!"no signal came");
+    }
+    return 0;
+}
+
+static void changed_pc_out_of_a_flush_on_a_pushed_frame(void) {
+    shared = stuck();
+    catch_with(SIGUSR2, flush_in_a_handler);
+    catch_with_context(SIGUSR1);
+    atomic_store(&spinning, 0);
+    pthread_t t = start(spin_in_the_program, 0);
+    while (!atomic_load(&spinning))
+        nap(1);
+    nap(50);
+    CHECK(pthread_kill(t, SIGUSR2) == 0);
+    nap(200);
+    CHECK(pthread_kill(t, SIGUSR1) == 0);
+    join(t);
+    CHECK(atomic_load(&flushed_on) == ON_A_FRAME);
+    CHECK(atomic_load(&left_by) == ON_A_FRAME + BY_ITSELF);
+    is_free();
+    unstick(shared);
+}
+
+// A lock given back as a call is left runs no handler there, even as the kernel's call is interrupted: the signal's handler runs where
+// the changed `pc` has arrived, not inside the library's way out.
+extern void __os_hand_over_signal(int sig);
+static atomic_uintptr_t found_at;
+
+static void just_leave(void) { siglongjmp(out, 1); }
+
+static void change_pc_only(int sig, siginfo_t *i, void *c) {
+    (void)sig, (void)i;
+    ((ucontext_t *)c)->uc_mcontext.__gregs[0] = (uintptr_t)just_leave;
+}
+
+static void note_where(int sig, siginfo_t *i, void *c) {
+    (void)sig, (void)i;
+    atomic_store(&found_at, ((ucontext_t *)c)->uc_mcontext.__gregs[0]);
+}
+
+static void *queue_for_it(void *arg) {
+    (void)arg;
+    nap(100);
+    CHECK(fputs("more\n", shared) >= 0);
+    return 0;
+}
+
+static void a_release_on_the_way_out_runs_no_handler(void) {
+    shared = stuck();
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_flags = SA_SIGINFO;
+    a.sa_sigaction = change_pc_only;
+    CHECK(sigaction(SIGALRM, &a, 0) == 0);
+    a.sa_sigaction = note_where;
+    CHECK(sigaction(SIGUSR2, &a, 0) == 0);
+    atomic_store(&found_at, 0);
+    pthread_t t = start(queue_for_it, 0);
+    if (sigsetjmp(out, 1) == 0) {
+        __os_hand_over_signal(SIGUSR2);
+        alarm(1);
+        fflush(shared);
+        CHECK(!"the flush was to block");
+    }
+    for (int i = 0; i < 1000 && !atomic_load(&found_at); i++)
+        nap(1);
+    CHECK(atomic_load(&found_at) == (uintptr_t)just_leave);
+    // (the other thread has the stream, blocked in the full pipe: read it dry)
+    CHECK(fcntl(stuck_pipe[0], F_SETFL, O_NONBLOCK) == 0);
+    char b[4096];
+    for (int i = 0; i < 2000 && ftrylockfile(shared) != 0; i++) {
+        if (read(stuck_pipe[0], b, sizeof b) <= 0)
+            nap(1);
+    }
+    funlockfile(shared);
+    join(t);
+    unstick(shared);
+}
+
+// A handler over a blocked flush closes the stream and forks: the child's thread holds the closed record, and gives it to the next
+// opening as the flush is over.
+static int closed_from, forked_as;
+
+static void close_and_fork(int sig) {
+    (void)sig;
+    CHECK(fcntl(closed_from, F_SETFL, O_NONBLOCK) == 0);
+    char b[4096];
+    while (read(closed_from, b, sizeof b) > 0) {
+    }
+    CHECK(fclose(shared) == 0);
+    forked_as = fork();
+}
+
+static void a_fork_under_a_closed_stream(void) {
+    FILE *f = stuck();
+    shared = f;
+    closed_from = stuck_pipe[0];
+    forked_as = -2;
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_handler = close_and_fork;
+    a.sa_flags = SA_RESTART;
+    CHECK(sigaction(SIGALRM, &a, 0) == 0);
+    alarm(1);
+    fflush(f);
+    CHECK(forked_as >= 0);
+    int again = scratch() == f;
+    if (forked_as == 0)
+        _exit(again ? 0 : 1);
+    int status = -1;
+    CHECK(waitpid(forked_as, &status, 0) == forked_as);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(again);
+    CHECK(close(closed_from) == 0);
 }
 
 // A handler over a blocked flush of one stream leaves a blocked flush of a second one, back into itself: the second stream is free, and
@@ -582,6 +725,9 @@ static void a_walk_passes_a_waiting_reader(void) {
     while (!atomic_load(&handler_wrote))
         nap(1);
     nap(50);
+    // (what the handler wrote does not wait for the input)
+    char x = 0;
+    CHECK(recv(peer, &x, 1, MSG_DONTWAIT) == 1 && x == 'x');
     // (bounded: a walk that waits here would wait for ever)
     signal(SIGALRM, SIG_DFL);
     alarm(10);
@@ -638,6 +784,397 @@ static void a_reader_left_from_a_nested_read(void) {
     CHECK(recv(peer, &got, 1, MSG_DONTWAIT) == 1 && got == 'y');
     join(h);
     CHECK(fclose(shared) == 0 && close(peer) == 0);
+}
+
+// ---- a walk that found the stream busy before its holder waited for input ----
+
+extern void __os_walk_hold(int *entered, const int *go, int queued);
+extern void __os_drain_signal(int sig);
+extern int __os_take_interrupt(void);
+
+static atomic_int read_now, drain_caught;
+
+static void count_it(int sig) {
+    (void)sig;
+    atomic_fetch_add(&drain_caught, 1);
+}
+
+// Holds the stream by `flockfile` and writes to it, and only later waits for a line: by `fgets`, or by `getc_unlocked`.
+static void *hold_then_read(void *arg) {
+    int unlocked = (int)(long)arg;
+    flockfile(shared);
+    CHECK(fputs("o", shared) >= 0);
+    atomic_store(&reader_in, 1);
+    for (int i = 0; i < 3000 && !atomic_load(&read_now); i++)
+        nap(1);
+    char b[16];
+    if (unlocked)
+        CHECK(getc_unlocked(shared) == 'g');
+    else
+        CHECK(fgets(b, sizeof b, shared) != 0);
+    funlockfile(shared);
+    return 0;
+}
+
+static pthread_t start_holder(int unlocked) {
+    shared = talk();
+    atomic_store(&reader_in, 0);
+    atomic_store(&read_now, 0);
+    pthread_t t = start(hold_then_read, (void *)(long)unlocked);
+    while (!atomic_load(&reader_in))
+        nap(1);
+    return t;
+}
+
+// The walk has passed the stream: what its holder wrote is out, and the holder still waits.
+static void passed_then_end(pthread_t t) {
+    char o = 0;
+    CHECK(recv(peer, &o, 1, MSG_DONTWAIT) == 1 && o == 'o');
+    CHECK(write(peer, "go\n", 3) == 3);
+    join(t);
+    CHECK(fclose(shared) == 0 && close(peer) == 0);
+}
+
+static void *let_it_read(void *arg) {
+    (void)arg;
+    // (the walk is asleep on the stream by now)
+    nap(200);
+    atomic_store(&read_now, 1);
+    return 0;
+}
+
+static void a_queued_walk_is_woken(int unlocked) {
+    pthread_t t = start_holder(unlocked), l = start(let_it_read, 0);
+    signal(SIGALRM, SIG_DFL);
+    alarm(10);
+    CHECK(fflush(0) == 0);
+    alarm(0);
+    join(l);
+    passed_then_end(t);
+}
+
+static int walk_entered, walk_go, walk_left_interrupted;
+
+static void *walk_it(void *arg) {
+    (void)arg;
+    CHECK(fflush(0) == 0);
+    walk_left_interrupted = __os_take_interrupt();
+    return 0;
+}
+
+// The holder starts to wait while the walk is stopped, before it has queued or just after. With `sig`, a signal reaches the walk's
+// thread as the walk takes off the interrupt the holder sent it.
+static void the_holder_waits_under_a_walk(int queued, int sig) {
+    pthread_t t = start_holder(0);
+    walk_entered = walk_go = 0;
+    atomic_store(&drain_caught, 0);
+    catch_with(SIGUSR2, count_it);
+    __os_walk_hold(&walk_entered, &walk_go, queued);
+    signal(SIGALRM, SIG_DFL);
+    alarm(10);
+    __os_drain_signal(sig);
+    pthread_t w = start(walk_it, 0);
+    while (!*(volatile int *)&walk_entered)
+        nap(1);
+    atomic_store(&read_now, 1);
+    nap(200);
+    *(volatile int *)&walk_go = 1;
+    join(w);
+    alarm(0);
+    CHECK(walk_left_interrupted == 0);
+    CHECK(atomic_load(&drain_caught) == (sig != 0));
+    __os_drain_signal(0);
+    passed_then_end(t);
+}
+
+// A handler over an input wait takes the stream by `flockfile` and writes: a walk waits for it to give the stream back.
+static void hold_in_a_handler(int sig) {
+    (void)sig;
+    flockfile(shared);
+    CHECK(fputs("h", shared) >= 0);
+    atomic_store(&handler_wrote, 1);
+    nap(300);
+    funlockfile(shared);
+}
+
+static void a_walk_waits_for_a_handler_that_holds(void) {
+    shared = talk();
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_handler = hold_in_a_handler;
+    a.sa_flags = SA_RESTART;
+    CHECK(sigaction(SIGUSR1, &a, 0) == 0);
+    atomic_store(&reader_in, 0);
+    atomic_store(&handler_wrote, 0);
+    pthread_t t = start(wait_for_a_line, 0);
+    while (!atomic_load(&reader_in))
+        nap(1);
+    nap(100);
+    CHECK(pthread_kill(t, SIGUSR1) == 0);
+    while (!atomic_load(&handler_wrote))
+        nap(1);
+    signal(SIGALRM, SIG_DFL);
+    alarm(10);
+    CHECK(fflush(0) == 0);
+    alarm(0);
+    char h = 0;
+    CHECK(recv(peer, &h, 1, MSG_DONTWAIT) == 1 && h == 'h');
+    CHECK(write(peer, "go\n", 3) == 3);
+    join(t);
+    CHECK(fclose(shared) == 0 && close(peer) == 0);
+}
+
+// `exit` queued for a stream whose holder only then waits for input: the process ends.
+static void exit_before_the_read(void) {
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        // (nobody writes to the other end)
+        int both[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, both) == 0);
+        shared = fdopen(both[0], "r+");
+        CHECK(shared != 0);
+        atomic_store(&reader_in, 0);
+        atomic_store(&read_now, 0);
+        start(hold_then_read, 0);
+        while (!atomic_load(&reader_in))
+            nap(1);
+        start(let_it_read, 0);
+        signal(SIGALRM, SIG_DFL);
+        alarm(10);
+        exit(7);
+    }
+    int status = -1;
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 7);
+}
+
+// A key made again with a deleted one's number shows no thread its value, inline or past the inline ones, and its destructor is not given it.
+enum { KEYS_HERE = 40 };
+static pthread_key_t key_of[KEYS_HERE];
+static atomic_int key_step, destroyed;
+
+static void destroy_it(void *v) {
+    (void)v;
+    atomic_fetch_add(&destroyed, 1);
+}
+
+static void *hold_values(void *arg) {
+    (void)arg;
+    for (int i = 0; i < KEYS_HERE; i++)
+        CHECK(pthread_setspecific(key_of[i], "old") == 0);
+    atomic_store(&key_step, 1);
+    for (int i = 0; i < 3000 && atomic_load(&key_step) != 2; i++)
+        nap(1);
+    for (int i = 0; i < KEYS_HERE; i++)
+        CHECK(pthread_getspecific(key_of[i]) == 0);
+    return 0;
+}
+
+static void a_key_made_again(void) {
+    for (int i = 0; i < KEYS_HERE; i++)
+        CHECK(pthread_key_create(&key_of[i], 0) == 0);
+    atomic_store(&key_step, 0);
+    pthread_t t = start(hold_values, 0);
+    while (atomic_load(&key_step) != 1)
+        nap(1);
+    for (int i = 0; i < KEYS_HERE; i++)
+        CHECK(pthread_key_delete(key_of[i]) == 0);
+    for (int i = 0; i < KEYS_HERE; i++)
+        CHECK(pthread_key_create(&key_of[i], destroy_it) == 0);
+    atomic_store(&key_step, 2);
+    join(t);
+    CHECK(atomic_load(&destroyed) == 0);
+    for (int i = 0; i < KEYS_HERE; i++)
+        CHECK(pthread_key_delete(key_of[i]) == 0);
+}
+
+// A walk queued for one stream, woken, gets a signal as it takes off the holder's interrupt: the next stream it sleeps for is not slept
+// for past the signal, whose handler its holder waits for.
+static FILE *older;
+
+static void *hold_until_caught(void *arg) {
+    (void)arg;
+    flockfile(older);
+    CHECK(fputs("o", older) >= 0);
+    atomic_store(&holding, 1);
+    for (int i = 0; i < 1000 && !atomic_load(&drain_caught); i++)
+        nap(10);
+    CHECK(atomic_load(&drain_caught));
+    funlockfile(older);
+    return 0;
+}
+
+static void a_woken_walk_loses_no_signal(void) {
+    // (the walk takes the newest stream first)
+    older = scratch();
+    pthread_t t = start_holder(0);
+    atomic_store(&holding, 0);
+    atomic_store(&drain_caught, 0);
+    pthread_t o = start(hold_until_caught, 0);
+    while (!atomic_load(&holding))
+        nap(1);
+    catch_with(SIGUSR2, count_it);
+    walk_entered = walk_go = 0;
+    __os_walk_hold(&walk_entered, &walk_go, 1);
+    __os_drain_signal(SIGUSR2);
+    signal(SIGALRM, SIG_DFL);
+    alarm(20);
+    pthread_t w = start(walk_it, 0);
+    while (!*(volatile int *)&walk_entered)
+        nap(1);
+    atomic_store(&read_now, 1);
+    nap(200);
+    *(volatile int *)&walk_go = 1;
+    join(w);
+    alarm(0);
+    join(o);
+    __os_drain_signal(0);
+    passed_then_end(t);
+    CHECK(fclose(older) == 0);
+}
+
+// A handler over an input wait holds the stream, reads more (waiting inside) and writes: the walk passes once the handler has given the
+// stream back and only the input wait is left.
+static atomic_int nested_read_in;
+
+static void read_and_write_in_a_handler(int sig) {
+    (void)sig;
+    flockfile(shared);
+    char b[16];
+    atomic_store(&nested_read_in, 1);
+    CHECK(fgets(b, sizeof b, shared) != 0);
+    CHECK(fputs("reply", shared) >= 0);
+    atomic_store(&handler_wrote, 1);
+    funlockfile(shared);
+}
+
+static void a_walk_passes_after_a_handler_that_read(void) {
+    shared = talk();
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_handler = read_and_write_in_a_handler;
+    a.sa_flags = SA_RESTART;
+    CHECK(sigaction(SIGUSR1, &a, 0) == 0);
+    atomic_store(&reader_in, 0);
+    atomic_store(&nested_read_in, 0);
+    atomic_store(&handler_wrote, 0);
+    pthread_t t = start(wait_for_a_line, 0);
+    while (!atomic_load(&reader_in))
+        nap(1);
+    nap(100);
+    CHECK(pthread_kill(t, SIGUSR1) == 0);
+    while (!atomic_load(&nested_read_in))
+        nap(1);
+    nap(100);
+    CHECK(write(peer, "1\n", 2) == 2);
+    while (!atomic_load(&handler_wrote))
+        nap(1);
+    nap(100);
+    signal(SIGALRM, SIG_DFL);
+    alarm(10);
+    CHECK(fflush(0) == 0);
+    alarm(0);
+    char b[8];
+    CHECK(recv(peer, b, sizeof b, MSG_DONTWAIT) == 5 && memcmp(b, "reply", 5) == 0);
+    CHECK(write(peer, "go\n", 3) == 3);
+    join(t);
+    CHECK(fclose(shared) == 0 && close(peer) == 0);
+}
+
+// A handler's write to the stream its thread reads is blocked as it is given back: a walk waits for it, and passes the reader once it is
+// out.
+static int reader_end;
+
+static void write_a_z(int sig) {
+    (void)sig;
+    CHECK(fputs("z", shared) >= 0);
+}
+
+static void *drain_to_z(void *arg) {
+    (void)arg;
+    nap(200);
+    char b[512];
+    for (long turn = 0; turn < 1000000; turn++) {
+        ssize_t n = read(peer, b, sizeof b);
+        CHECK(n > 0);
+        if (b[n - 1] == 'z')
+            break;
+    }
+    return 0;
+}
+
+static void a_walk_passes_once_a_handlers_write_is_out(void) {
+    shared = talk();
+    reader_end = fileno(shared);
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_handler = write_a_z;
+    a.sa_flags = SA_RESTART;
+    CHECK(sigaction(SIGUSR1, &a, 0) == 0);
+    atomic_store(&reader_in, 0);
+    pthread_t t = start(wait_for_a_line, 0);
+    while (!atomic_load(&reader_in))
+        nap(1);
+    nap(100);
+    fill_pipe(reader_end);
+    CHECK(pthread_kill(t, SIGUSR1) == 0);
+    nap(100);
+    pthread_t d = start(drain_to_z, 0);
+    signal(SIGALRM, SIG_DFL);
+    alarm(10);
+    CHECK(fflush(0) == 0);
+    alarm(0);
+    join(d);
+    CHECK(write(peer, "go\n", 3) == 3);
+    join(t);
+    CHECK(fclose(shared) == 0 && close(peer) == 0);
+}
+
+// A handler over a wait for a stream forks once the holder has given it back and ended: the child's call takes the stream as the child's.
+static atomic_int let_go;
+static pthread_t the_holder;
+
+static void *hold_until_told(void *arg) {
+    (void)arg;
+    flockfile(shared);
+    atomic_store(&holding, 1);
+    for (int i = 0; i < 1000 && !atomic_load(&let_go); i++)
+        nap(10);
+    funlockfile(shared);
+    return 0;
+}
+
+static void end_the_holder_and_fork(int sig) {
+    (void)sig;
+    atomic_store(&let_go, 1);
+    join(the_holder);
+    forked_as = fork();
+}
+
+static void a_fork_under_a_wait_for_a_stream(void) {
+    shared = scratch();
+    atomic_store(&holding, 0);
+    atomic_store(&let_go, 0);
+    forked_as = -2;
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_handler = end_the_holder_and_fork;
+    a.sa_flags = SA_RESTART;
+    CHECK(sigaction(SIGALRM, &a, 0) == 0);
+    the_holder = start(hold_until_told, 0);
+    while (!atomic_load(&holding))
+        nap(1);
+    alarm(1);
+    CHECK(fputs("after", shared) >= 0);
+    CHECK(forked_as >= 0);
+    int free_now = other_gets() == 1;
+    if (forked_as == 0)
+        _exit(free_now ? 0 : 1);
+    int status = -1;
+    CHECK(waitpid(forked_as, &status, 0) == forked_as);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(free_now && fclose(shared) == 0);
 }
 
 static void *take_and_end(void *arg) {
@@ -847,7 +1384,9 @@ static int stdiolock_test(void) {
 #ifndef STANDALONE
     fork_under_an_eventfd_write(1);
     fork_under_an_eventfd_write(0);
+    a_fork_under_a_closed_stream();
     exit_while_reading();
+    exit_before_the_read();
 #endif
     lines();
     two_flushers();
@@ -860,13 +1399,26 @@ static int stdiolock_test(void) {
     jumped_out_of_a_blocked_flush();
     changed_pc_out_of_a_blocked_flush(0);
     changed_pc_out_of_a_blocked_flush(1);
+    changed_pc_out_of_a_flush_on_a_pushed_frame();
+    a_release_on_the_way_out_runs_no_handler();
+    a_fork_under_a_wait_for_a_stream();
     a_leave_inside_a_handler(0);
     a_leave_inside_a_handler(1);
     a_walk_passes_a_waiting_reader();
+    a_queued_walk_is_woken(0);
+    a_queued_walk_is_woken(1);
+    a_walk_waits_for_a_handler_that_holds();
+    the_holder_waits_under_a_walk(0, 0);
+    the_holder_waits_under_a_walk(1, 0);
+    the_holder_waits_under_a_walk(1, SIGUSR2);
+    a_woken_walk_loses_no_signal();
+    a_walk_passes_after_a_handler_that_read();
+    a_walk_passes_once_a_handlers_write_is_out();
     a_reader_left_from_a_nested_read();
     thread_ended_in_a_blocked_flush(0);
     thread_ended_in_a_blocked_flush(1);
     a_cycle();
+    a_key_made_again();
 #endif
     return 0;
 }
