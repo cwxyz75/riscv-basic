@@ -1450,6 +1450,7 @@ SHARD_F_TESTS = [
 # shard a looks for (the disks, the interrupt object, the transcripts, the I/O faults, the volume manager and the file server), a lock-census test, a fresh-machine test, or a user of the images of the
 # hello, conformance and fuzzer programs, so the shard's checks are the plain ones, as shard f's. The tests carry `fetch_the_program_image` with them.
 SHARD_G_TESTS = [
+    "scheduling_calls_obey_the_jobs_priority_limit", "open_posix_scheduling_cases_pass",
     "two_sqlite_writers_keep_the_database_whole", "open_posix_fork_cases_match_the_host", "what_a_holder_does_to_a_socket_after_fork_is_seen_by_the_other",
     "a_started_program_uses_every_descriptor_it_inherits", "a_c_program_shares_status_flags_between_processes", "unixd_keeps_handles_and_refuses_what_is_not_theirs",
     "a_start_refused_for_the_bundle_leaks_no_handle", "random_service_gives_seeded_distinct_bytes", "a_c_program_uses_unix_sockets_as_linux_does",

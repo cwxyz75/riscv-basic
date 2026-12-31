@@ -79,12 +79,17 @@ def _lines(path):
 
 def group_cases(root, entries, skipped):
     """The cases of a group of directories (OF5): `entries` is the lines of `pts.pshared.list` (a directory of `root`'s `conformance/interfaces`; `?DIR` is optional) and
-    `skipped` the lines of `pts.pshared.skipped` (the first word of each is a case). A case is `DIR/NAME` for each `NAME.c` in a directory, sorted, that is not skipped.
+    `skipped` the lines of `pts.pshared.skipped` (the first word of each is a case). A case is `DIR/NAME` for each `NAME.c` in a directory, sorted, that is not skipped;
+    an entry with a `/` is that one case.
     `init/build.rs`'s `pts_group` is the same rule. A required directory that is not there is an error."""
     skip = {l.split()[0] for l in skipped}
     out = []
     for e in entries:
         d = e.lstrip("?")
+        if "/" in d:
+            if d not in skip and os.path.isfile(os.path.join(root, "conformance", "interfaces", d + ".c")):
+                out.append(d)
+            continue
         path = os.path.join(root, "conformance", "interfaces", d)
         if not os.path.isdir(path):
             if e.startswith("?"):
@@ -535,6 +540,7 @@ def group_self_test():
         got = group_cases(d, ["a_dir", "?absent", "b_dir"], ["a_dir/1-1  the reason", "other/1-1  another"])
         assert got == ["a_dir/1-10", "a_dir/2-1", "b_dir/1-1"], got
         assert group_cases(d, ["empty", "?absent"], []) == []
+        assert group_cases(d, ["b_dir/1-1", "a_dir/2-1", "a_dir/9-9", "a_dir/1-1"], ["a_dir/1-1  why"]) == ["b_dir/1-1", "a_dir/2-1"]
         try:
             group_cases(d, ["absent"], [])
         except SystemExit:
@@ -550,13 +556,13 @@ def group_self_test():
         assert l.split()[0].split("/")[0] in {e.lstrip("?") for e in entries}, f"a skipped case of a directory that is not listed: {l}"
     # SGN12: the signal and timer groups' lists, which `ctest pts signals` and `ctest pts timers` run by their verdicts: every case left out says why, and no
     # reason is that it waits for later work; T334: the process-shared group's list by the same rule
-    for name in ("signals", "timers", "pshared"):
+    for name in ("signals", "timers", "pshared", "sched"):
         entries = _lines(os.path.join(ROOT, "libc", "tests", "c", f"pts.{name}.list"))
         assert entries and len(set(entries)) == len(entries), f"pts.{name}.list is empty or names a directory twice"
         for l in _lines(os.path.join(ROOT, "libc", "tests", "c", f"pts.{name}.skipped")):
             assert len(l.split(None, 1)) == 2, f"a skipped case without its reason: {l}"
             assert not re.search(r"\b(later|deferred|not yet|todo)\b", l, re.I), f"a reason that is \"later\": {l}"
-            assert l.split()[0].split("/")[0] in {e.lstrip("?") for e in entries}, f"a skipped case of a directory that is not listed: {l}"
+            assert l.split()[0].split("/")[0] in {e.lstrip("?").split("/")[0] for e in entries}, f"a skipped case of a directory that is not listed: {l}"
     # T334: a case whose verdict alone is compared (`pts.c`, `verdict_only`) is a case that runs
     with open(RUNNER) as f:
         names = re.findall(r'"([a-z_0-9]+/[0-9-]+)"', f.read().split("static int verdict_only", 1)[1].split("\n}", 1)[0])

@@ -239,6 +239,7 @@ fn build_c_tests(dir: &str) -> Option<PathBuf> {
             Path::new(dir).join("../libc/tests/c/fdthreads.c"),
             Path::new(dir).join("../libc/tests/c/limits.c"),
             Path::new(dir).join("../libc/tests/c/rwlock.c"),
+            Path::new(dir).join("../libc/tests/c/sched.c"),
             Path::new(dir).join("../libc/tests/c/tls.c"),
             Path::new(dir).join("../libc/tests/c/args.c"),
             Path::new(dir).join("../libc/tests/c/children.c"),
@@ -319,6 +320,12 @@ fn build_pts(dir: &str) -> Option<PathBuf> {
     watch(&timers);
     watch(&timers_skipped);
     names.extend(pts_group(&root, &timers, &timers_skipped));
+    // the scheduling group: `ctest pts sched`
+    let sched = Path::new(dir).join("../libc/tests/c/pts.sched.list");
+    let sched_skipped = Path::new(dir).join("../libc/tests/c/pts.sched.skipped");
+    watch(&sched);
+    watch(&sched_skipped);
+    names.extend(pts_group(&root, &sched, &sched_skipped));
     let out = PathBuf::from(std::env::var("OUT_DIR").ok()?).join("pts_src");
     std::fs::create_dir_all(&out).ok()?;
     let mut files = Vec::new();
@@ -387,6 +394,18 @@ fn pts_group(root: &Path, list: &Path, skipped: &Path) -> Vec<String> {
     let mut out = Vec::new();
     for entry in lines(list) {
         let d = entry.trim_start_matches('?');
+        // (an entry with a `/` is one case)
+        if d.contains('/') {
+            if !skip.iter().any(|s| s == d)
+                && root
+                    .join("conformance/interfaces")
+                    .join(format!("{d}.c"))
+                    .exists()
+            {
+                out.push(d.to_string());
+            }
+            continue;
+        }
         let Ok(rd) = std::fs::read_dir(root.join("conformance/interfaces").join(d)) else {
             continue;
         };

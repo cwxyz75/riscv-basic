@@ -2,7 +2,7 @@
 //! calls, so that a signal lands exactly between a server's read of a request and its answer. Not an interface of the library.
 
 use core::ffi::c_int;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use proto::net as pn;
 use rt::abi::signals as sg;
@@ -67,6 +67,55 @@ pub unsafe extern "C" fn __os_word_gap(entered: *mut c_int, ms: c_int) {
 #[no_mangle]
 pub unsafe extern "C" fn __os_leave_gap(entered: *mut c_int, ms: c_int, sig: c_int) {
     crate::sig::leave_gap(entered, ms as u64, sig);
+}
+
+static EXEC_ENTERED: AtomicUsize = AtomicUsize::new(0);
+static EXEC_GO: AtomicUsize = AtomicUsize::new(0);
+
+/// The next `exec` of the process sets `*entered` and waits for `*go` before it starts the program (and after the process server, where there is
+/// one, has stopped writing to this image), for 10 s at most.
+///
+/// # Safety
+/// Both stay valid until that `exec` has gone on.
+#[no_mangle]
+pub unsafe extern "C" fn __os_exec_hold(entered: *mut c_int, go: *const c_int) {
+    EXEC_GO.store(go as usize, Ordering::SeqCst);
+    EXEC_ENTERED.store(entered as usize, Ordering::SeqCst);
+}
+
+pub(crate) fn exec_hold() {
+    let entered = EXEC_ENTERED.swap(0, Ordering::SeqCst) as *mut c_int;
+    if entered.is_null() {
+        return;
+    }
+    let go = EXEC_GO.load(Ordering::SeqCst) as *const c_int;
+    // SAFETY: the hook's caller keeps both valid.
+    unsafe { entered.write_volatile(1) };
+    let until = sys::clock_get() + 10_000;
+    let never = core::sync::atomic::AtomicU32::new(0);
+    // SAFETY: as above.
+    while unsafe { go.read_volatile() } == 0 {
+        if sys::clock_get() >= until {
+            // (said, so that a test whose hold lapsed does not pass)
+            // SAFETY: as above.
+            unsafe { entered.write_volatile(2) };
+            return;
+        }
+        // (a test's hold: the word is another thread's plain store, looked at each millisecond)
+        sys::futex_wait(never.as_ptr(), 0, sys::clock_get() + 1);
+    }
+}
+
+/// The calling thread's effective priority, a lent one included.
+#[no_mangle]
+pub extern "C" fn __os_test_sched_effective() -> c_int {
+    ((sys::thread_sched(0).a1 >> 16) & 0xff) as c_int
+}
+
+/// The lowest base priority of the signal thread and the watchdog (0: not running).
+#[no_mangle]
+pub extern "C" fn __os_test_service_prio() -> c_int {
+    crate::sigthread::service_prio()
 }
 
 /// `debug_stat` `which` with `arg` for the calling thread (WN8: a `fault-alloc` kernel's controls, the program having the debug resource its parent

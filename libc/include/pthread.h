@@ -4,7 +4,7 @@
 #include <time.h>
 #include <sched.h>
 typedef unsigned long pthread_t;
-typedef struct { unsigned long stacksize; int detached; } pthread_attr_t;
+typedef struct { unsigned long stacksize; int detached; int inheritsched, schedpolicy, schedpriority; } pthread_attr_t;
 /* `state`: a plain mutex's 0/1/2 word is its low 32 bits; a priority-inheritance mutex's is the 64-bit PI lock word (owner tid in bits 0-61, owner-died bit 62, waiters bit 63) */
 typedef struct { unsigned long state; unsigned kind, count; unsigned long owner; } pthread_mutex_t;
 typedef struct { unsigned kind; } pthread_mutexattr_t;
@@ -43,6 +43,11 @@ typedef unsigned pthread_key_t;
 #define PTHREAD_BARRIER_SERIAL_THREAD (-1)
 #define PTHREAD_CREATE_JOINABLE 0
 #define PTHREAD_CREATE_DETACHED 1
+#define PTHREAD_INHERIT_SCHED 0
+#define PTHREAD_EXPLICIT_SCHED 1
+/* Every thread competes with every other: PTHREAD_SCOPE_PROCESS is ENOTSUP. */
+#define PTHREAD_SCOPE_SYSTEM 0
+#define PTHREAD_SCOPE_PROCESS 1
 int pthread_create(pthread_t *t, const pthread_attr_t *attr, void *(*start)(void *), void *arg);
 int pthread_join(pthread_t t, void **retval);
 int pthread_detach(pthread_t t);
@@ -56,6 +61,18 @@ int pthread_attr_init(pthread_attr_t *a);
 int pthread_attr_destroy(pthread_attr_t *a);
 int pthread_attr_setstacksize(pthread_attr_t *a, size_t size);
 int pthread_attr_setdetachstate(pthread_attr_t *a, int state);
+int pthread_attr_setinheritsched(pthread_attr_t *a, int inherit);
+int pthread_attr_getinheritsched(const pthread_attr_t *a, int *inherit);
+int pthread_attr_setschedpolicy(pthread_attr_t *a, int policy);
+int pthread_attr_getschedpolicy(const pthread_attr_t *a, int *policy);
+int pthread_attr_setschedparam(pthread_attr_t *a, const struct sched_param *param);
+int pthread_attr_getschedparam(const pthread_attr_t *a, struct sched_param *param);
+int pthread_attr_setscope(pthread_attr_t *a, int scope);
+int pthread_attr_getscope(const pthread_attr_t *a, int *scope);
+/* The thread's scheduling (sched.h's policies). What is read is what was set, not a priority lent to it while it holds a lock. */
+int pthread_setschedparam(pthread_t thread, int policy, const struct sched_param *param);
+int pthread_getschedparam(pthread_t thread, int *policy, struct sched_param *param);
+int pthread_setschedprio(pthread_t thread, int priority);
 int pthread_mutexattr_init(pthread_mutexattr_t *a);
 int pthread_mutexattr_destroy(pthread_mutexattr_t *a);
 int pthread_mutexattr_settype(pthread_mutexattr_t *a, int kind);
