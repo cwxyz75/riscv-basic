@@ -102,8 +102,10 @@ enum Event {
     Returns,
     /// A changed `pc`, to code that never comes back: the program's code at this many activations.
     Gone(usize),
-    /// A changed `pc` at the same `sp`: a call that comes back, or a step over an instruction.
+    /// A changed `pc` at the same `sp`, far off: the way out to a recovery point.
     Detour,
+    /// A changed `pc` at the same `sp`, one instruction on.
+    Step,
     /// Loads the context of the handler at this place.
     Loads(usize),
     Longjmp(usize),
@@ -226,6 +228,7 @@ impl World {
         if n > 0 && self.is_program(n) && matches!(top, Some(What::Handler(_))) {
             e.push(Event::Returns);
             e.push(Event::Detour);
+            e.push(Event::Step);
             for k in 0..n {
                 if self.may_abandon(k) {
                     e.push(Event::Longjmp(k));
@@ -433,16 +436,16 @@ impl World {
                 };
                 h.started = true;
             }
-            Event::Returns | Event::Detour => {
+            Event::Returns | Event::Detour | Event::Step => {
                 let What::Handler(h) = self.truth[n - 1].what else {
                     unreachable!()
                 };
                 let taken_in = self.taken_in();
                 let (to, under) = self.code_at(n - 1);
-                let pc = if matches!(event, Event::Returns) {
-                    h.pc
-                } else {
-                    99
+                let pc = match event {
+                    Event::Returns => h.pc,
+                    Event::Step => h.pc + 4,
+                    _ => 99,
                 };
                 let at = if matches!(event, Event::Returns) {
                     h.sp
@@ -470,8 +473,14 @@ impl World {
                         sp: under,
                     });
                 } else if pc != h.pc
-                    && matches!(self.truth.last().map(|a| a.what), Some(What::Handler(u)) if !u.started)
+                    && (matches!(self.truth.last().map(|a| a.what), Some(What::Handler(u)) if !u.started)
+                        || matches!(event, Event::Detour)
+                            && matches!(self.truth.last().map(|a| a.what), Some(What::Entry)))
                 {
+                    // (a far changed `pc` out of a library function leaves it)
+                    if matches!(self.truth.last().map(|a| a.what), Some(What::Entry)) {
+                        self.truth.pop();
+                    }
                     self.truth.push(Act {
                         what: What::Detoured,
                         history: History::default(),
@@ -585,8 +594,9 @@ impl World {
         if holds != waits().any(|w| w.holds_frames) {
             return Err(format!("frames held: {holds}"));
         }
-        let taken = slots(&seen) + usize::from(current.is_some_and(|w| w.slot));
-        if taken != waits().filter(|w| w.slot).count() {
+        let counted = |w: &Wait| w.slot && counts(w.stack, OWN, Fault::None);
+        let taken = slots(&seen, OWN, fault) + usize::from(current.is_some_and(|w| counted(&w)));
+        if taken != waits().filter(counted).count() {
             return Err(format!("{taken} slots"));
         }
         let mask = masked(&seen) | current.and_then(|w| w.put_back).unwrap_or(0);
@@ -723,6 +733,8 @@ fn each_planted_fault_is_caught() {
         Fault::SwitchForgets,
         Fault::JumpDoesNotTell,
         Fault::StepLeaves,
+        Fault::FarStays,
+        Fault::CountsOtherStacks,
     ] {
         match random(fault, 100_000) {
             Some(e) => println!("{fault:?}: {e}"),
@@ -841,4 +853,69 @@ fn a_jump_between_stacks_of_one_mapping_leaves_no_call() {
     assert!(t.left.is_empty());
     let back = handler_returns(&mut t, &h, 1, 890, OTHER, OWN, Fault::None);
     assert_eq!(back.place, own);
+}
+
+/// Two of the program's stacks outside the thread's, each switching to the other from a handler over a wait, 10,000 times: the table
+/// stays as long as two stacks need, and no kept call's place is ever counted.
+#[test]
+fn switches_for_ever_stay_bounded() {
+    let mut t = Plain {
+        table: Vec::new(),
+        left: Vec::new(),
+    };
+    let stacks = [Stack(7), Stack(8)];
+    let mut suspended: [Option<Handler>; 2] = [None, None];
+    let mut serial = 0;
+    let mut longest = 0;
+    for i in 0..10_000 {
+        let k = i % 2;
+        // (stack `k` runs: its handler, if it was suspended in one, returns)
+        if let Some(h) = suspended[k].take() {
+            handler_returns(&mut t, &h, h.pc, h.sp, stacks[k], OWN, Fault::None);
+        }
+        // (one in seven is given up for good and a new user thread begins on the same memory)
+        if i % 7 == 0 {
+            suspended[k] = None;
+        }
+        serial += 2;
+        let own = Place {
+            depth: 1,
+            point: true,
+            wait: serial,
+        };
+        let w = Wait {
+            serial,
+            call: serial,
+            slot: true,
+            own,
+            stack: stacks[k],
+            at: 900,
+            ..Wait::default()
+        };
+        let mut now = Marks {
+            place: own,
+            history: History::default(),
+        };
+        let new = Handler {
+            serial: serial + 1,
+            pc: 1,
+            sp: 890,
+            stack: stacks[k],
+            at: 800,
+            ..Handler::default()
+        };
+        suspended[k] = Some(deliver(
+            &mut t,
+            &mut now,
+            Some(w),
+            stacks[k],
+            890,
+            OWN,
+            new,
+            Fault::None,
+        ));
+        longest = longest.max(t.len());
+        assert_eq!(slots(&t, OWN, Fault::None), 0);
+    }
+    assert!(longest <= 4, "{longest}");
 }

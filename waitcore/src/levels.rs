@@ -8,8 +8,8 @@
 //!    with, plus the handler's own mark in the call's history.
 //! 2. **A handler returns elsewhere**: where it goes is, in this order: another live handler's context (a switch to an outer one:
 //!    that context's state, with both handlers' marks); else, if the context was taken in a wait, past that call, which is left for
-//!    good; else, if it was taken inside a library function and `sp` is unchanged, on in that function (a fault's handler that steps
-//!    over an instruction); else the program's own code.
+//!    good; else, if it was taken inside a library function, `sp` is unchanged and the new `pc` is at most [`STEP`] bytes ahead, on in
+//!    that function (a fault's handler that steps over an instruction); else the program's own code.
 //! 3. **A wait's code, however control came to it**, looks whether its call was left before it goes on. A wait returned into is no
 //!    longer in the table: the table holds only what lies *under* the code that runs.
 //! 4. **A level below the running stack pointer, on the same stack, is gone** ([`prune`]), and so is one on the alternate stack while
@@ -52,6 +52,9 @@ pub struct Marks {
     pub place: Place,
     pub history: History,
 }
+
+/// How far ahead a changed `pc` may be for it to be a step over an instruction and not a way out.
+pub const STEP: u64 = 16;
 
 /// Which stack a record or a stack pointer is on: the identity of its mapping (the alternate stack's is [`Stack::ALTERNATE`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -160,6 +163,10 @@ pub enum Fault {
     JumpDoesNotTell,
     /// A step over an instruction inside a library function leaves the function.
     StepLeaves,
+    /// Any changed `pc` with `sp` unchanged stays in the library function.
+    FarStays,
+    /// The kept calls' places are counted on every stack.
+    CountsOtherStacks,
 }
 
 fn is_gone(at: u64, on: Stack, stack: Stack, sp: u64, own: Option<Stack>, fault: Fault) -> bool {
@@ -326,7 +333,8 @@ pub fn handler_returns(
             leave_call(t, h.in_call, fault);
             break 'to Marks::default();
         }
-        if h.taken.place.depth > 0 && sp == h.sp && fault != Fault::StepLeaves {
+        let near = pc.wrapping_sub(h.pc).wrapping_sub(1) < STEP || fault == Fault::FarStays;
+        if h.taken.place.depth > 0 && sp == h.sp && near && fault != Fault::StepLeaves {
             break 'to taken();
         }
         Marks::default()
@@ -370,9 +378,17 @@ pub fn holds_frames(t: &impl Table) -> bool {
     waits(t).any(|w| w.holds_frames)
 }
 
-/// The kept calls' places taken.
-pub fn slots(t: &impl Table) -> usize {
-    waits(t).filter(|w| w.slot).count()
+/// The kept calls' places taken, of those that are counted: the waits on the thread's own stack and the alternate one. (An entry left
+/// on a stack of the program's own making may be dead; it must never keep signals from the thread.)
+pub fn slots(t: &impl Table, own: Stack, fault: Fault) -> usize {
+    waits(t)
+        .filter(|w| w.slot && counts(w.stack, own, fault))
+        .count()
+}
+
+/// Whether a wait on `stack` counts against the kept calls' limit.
+pub fn counts(stack: Stack, own: Stack, fault: Fault) -> bool {
+    stack == own || stack == Stack::ALTERNATE || fault == Fault::CountsOtherStacks
 }
 
 /// The masks that the calls under what runs will put back, together.
