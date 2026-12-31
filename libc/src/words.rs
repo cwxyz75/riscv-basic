@@ -20,6 +20,7 @@ pub(crate) type Record = sigframe::Trailer;
 /// The words a [`Words`] packs into.
 pub(crate) const PACKED: usize = 7;
 
+use waitcore::giveback;
 use waitcore::record::{self, CHECK, ID, MAGIC, RECORD};
 
 /// Low half: `started`; high half: the mark.
@@ -495,7 +496,6 @@ fn finish_over(
     arriving: bool,
 ) {
     let records = Stacks { t };
-    let held = under.under.holds;
     levels::heal(&records, &mut under, stack_of(t, sp), sp, Fault::None);
     // (over a frame that has not begun, what that one was made over is healed by now, and this one's is the same)
     if under.place.depth == 0 && records.handler(under.top).is_some_and(|o| !o.started) {
@@ -528,9 +528,8 @@ fn finish_over(
     full[IN_WAIT..PENDING].copy_from_slice(&healed[IN_WAIT..PENDING]);
     full[SAVED..SAVED + PACKED].copy_from_slice(&pack(&saved));
     if innermost {
-        if saved.under.holds != held {
-            crate::file::give_back_dropped();
-        }
+        crate::file::mend_queue();
+        crate::file::mend_streams();
         t.depth.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -670,22 +669,44 @@ pub(crate) fn heal(t: &SignalState, sp: u64) {
     if !levels::gone(at, stack_of(t, at), stack, sp, Fault::None) {
         return;
     }
-    let mut now = read(t);
-    let held = now.under.holds;
-    // (no handler runs until what the dropped records stood for is given back: one that jumped away would leave that undone, and
-    // one delivered meanwhile would record a chain that says nothing is owed)
-    t.depth.fetch_add(1, Ordering::SeqCst);
-    levels::heal(&Stacks { t }, &mut now, stack, sp, Fault::None);
-    t.holds.store(now.under.holds as usize, Ordering::Relaxed);
-    write_under(t, &now);
-    keep(t, now.top);
-    if now.under.holds != held {
-        crate::file::give_back_dropped();
-    }
-    t.depth.fetch_sub(1, Ordering::SeqCst);
+    giveback::heal(&mut Healed { t, stack, sp }, giveback::Fault::None);
     // (what was sent meanwhile)
     if crate::sig::due() {
         crate::sig::flush();
+    }
+}
+
+/// The calling thread, whose program's code runs at `sp`, as `waitcore::giveback` heals it.
+struct Healed<'a> {
+    t: &'a SignalState,
+    stack: Stack,
+    sp: u64,
+}
+
+impl giveback::Healing for Healed<'_> {
+    fn handlers_off(&mut self, off: bool) {
+        if off {
+            self.t.depth.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.t.depth.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn drop_records(&mut self) {
+        let t = self.t;
+        let mut now = read(t);
+        levels::heal(&Stacks { t }, &mut now, self.stack, self.sp, Fault::None);
+        t.holds.store(now.under.holds as usize, Ordering::Relaxed);
+        write_under(t, &now);
+        keep(t, now.top);
+    }
+
+    fn mend_queue(&mut self, _fault: giveback::Fault) {
+        crate::file::mend_queue();
+    }
+
+    fn mend_streams(&mut self, _fault: giveback::Fault) {
+        crate::file::mend_streams();
     }
 }
 

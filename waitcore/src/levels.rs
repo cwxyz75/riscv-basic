@@ -220,6 +220,8 @@ pub enum Fault {
     WrongWaitMask,
     /// A `fork` child is given back the parked calls that its parent's records count.
     PutsBackParentsSlots,
+    /// A frame's record is not named as the one under the innermost.
+    NeverNamed,
 }
 
 /// The words of the program's code that runs over the chain `top`: what the innermost handler began with. (A wait's `if_left`.)

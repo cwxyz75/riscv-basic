@@ -10,6 +10,7 @@ extern crate alloc;
 pub mod bindset;
 pub mod choose;
 pub mod evcount;
+pub mod giveback;
 pub mod levels;
 pub mod record;
 pub mod shared;

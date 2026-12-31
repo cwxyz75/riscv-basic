@@ -27,6 +27,7 @@ use core::ffi::c_int;
 use core::marker::PhantomData;
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicUsize, Ordering};
 use rt::sys;
+use waitcore::giveback::{self, Kind, Said};
 
 /// [`Hold::kind`]: a call's take of the stream that holds its lock, one made while the process had one thread (no lock), the holder's mark
 /// that it waits for input, and a walk queued for the stream ([`Queued`]).
@@ -425,26 +426,24 @@ fn recorded(f: *mut File) -> bool {
     false
 }
 
-/// The takes of `f`'s lock that the records of this thread's calls name, whether one of them waits for input, and (of any stream)
-/// whether one is a walk queued.
-fn surviving(f: *mut File) -> (u32, bool, bool) {
+/// What the records of this thread's calls say of `f`, and of its walks.
+fn surviving(f: *mut File) -> Said {
     let mut rec = crate::sig::me().holds.load(Ordering::Relaxed) as *const Hold;
-    let (mut takes, mut input, mut queued) = (0, false, false);
+    let mut said = Said::default();
     while !rec.is_null() {
         // SAFETY: the records of this thread's calls under way.
         unsafe {
-            match (*rec).kind {
-                QUEUED => queued = true,
-                kind if (*rec).file == f => {
-                    takes += u32::from(kind == LOCKED);
-                    input |= kind == INPUT;
-                }
-                _ => {}
-            }
+            let kind = match (*rec).kind {
+                LOCKED => Kind::Take,
+                UNLOCKED => Kind::Unlocked,
+                INPUT => Kind::Input,
+                _ => Kind::Queued,
+            };
+            said.record(kind, (*rec).file == f);
             rec = (*rec).prev as *const Hold;
         }
     }
-    (takes, input, queued)
+    said
 }
 
 /// Whether the calling thread holds `f`'s lock more often than anything left of it says, or `f` is marked as waited on by a wait
@@ -458,11 +457,13 @@ unsafe fn over(f: *mut File) -> (bool, bool) {
         if crate::thread::threaded() && !lock_of(f).mine(crate::thread::my_tid()) {
             return (false, false);
         }
-        let (takes, input, _) = surviving(f);
-        let held = lock_of(f).takes();
-        (
-            held != 0 && held > (*f).flocked.saturating_add(takes),
-            !input && (reading_of(f).load(Ordering::Relaxed) || (*f).lifted != 0),
+        let marked = reading_of(f).load(Ordering::Relaxed) || (*f).lifted != 0;
+        giveback::owed(
+            lock_of(f).takes(),
+            (*f).flocked,
+            marked,
+            surviving(f),
+            giveback::Fault::None,
         )
     }
 }
@@ -528,9 +529,9 @@ pub(crate) fn leave_queue() {
 }
 
 /// The calling thread's walk is queued no more, if the record that said it was has gone.
-pub(super) fn mend_queue() {
+pub(crate) fn mend_queue() {
     let me = crate::sig::me();
-    if me.walker.linked.load(Ordering::Relaxed) && !surviving(core::ptr::null_mut()).2 {
+    if me.walker.linked.load(Ordering::Relaxed) && !surviving(core::ptr::null_mut()).queued {
         // SAFETY: inside an entry, with `OPEN` let go.
         unsafe { unqueue() };
     }

@@ -290,10 +290,12 @@ impl World {
             healed.heal(Fault::None);
             // (unless the innermost handler left is one the block names: a record further down that is written over is found again
             // by it)
+            // (by what the block is to name, not by what it does: the one under the innermost record, and the outermost)
+            let under = self.handler(self.now.top).map(|h| h.saved.top);
             let named = self
                 .handlers()
                 .next()
-                .is_none_or(|s| s == self.kept.parent || s == self.kept.first);
+                .is_none_or(|s| Some(s) == under || s == self.kept.first);
             if !self.unseen || healed.now == self.now || named {
                 e.push(Event::Deeper);
             }
@@ -564,8 +566,10 @@ impl World {
                 };
                 h.started = true;
                 let serial = h.serial;
-                let under = self.handler(serial).map_or(0, |h| h.saved.top);
-                self.kept.at(serial, under);
+                if fault != Fault::NeverNamed {
+                    let under = self.handler(serial).map_or(0, |h| h.saved.top);
+                    self.kept.at(serial, under);
+                }
                 for m in &mut self.memory {
                     if m.serial == serial {
                         m.started = true;
@@ -902,6 +906,7 @@ fn each_planted_fault_is_caught() {
         Fault::NeverLooks,
         Fault::WrongWaitMask,
         Fault::PutsBackParentsSlots,
+        Fault::NeverNamed,
     ] {
         match random(fault, 100_000) {
             Some(e) => println!("{fault:?}: {e}"),

@@ -12,7 +12,7 @@ use core::sync::atomic::AtomicBool;
 
 mod lock;
 use lock::lock_of;
-pub(crate) use lock::{leave_holds, leave_queue, materialize, Hold};
+pub(crate) use lock::{leave_holds, leave_queue, materialize, mend_queue, Hold};
 
 pub const BUFSIZ: usize = 4096;
 const EOF: c_int = -1;
@@ -656,11 +656,9 @@ pub(crate) fn fork_child(old: u64, new: u64) {
 }
 
 /// The calls of this thread that a jump nobody saw left for good have left records that cannot be read, and what they stood for is
-/// told from the other side: a stream is held only as often as `flockfile` and the records of the calls still under way say, is marked
-/// as waiting for input only if one of those says so, and the thread is queued as a walk only if one does.
-pub(crate) fn give_back_dropped() {
+/// told from the other side (`waitcore::giveback`): every stream is looked at, against the records of the calls still under way.
+pub(crate) fn mend_streams() {
     let _entry = crate::sig::enter();
-    lock::mend_queue();
     for i in 0..3 {
         // SAFETY: the static streams; inside an entry.
         while unsafe { lock::mend(std_stream(i)) } {}
