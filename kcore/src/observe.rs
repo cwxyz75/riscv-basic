@@ -975,12 +975,9 @@ impl Answer {
     }
 }
 
-/// The removed-handle notes a section's answer has room for: the handles one slice of a teardown closes (SCHED-SMP-SPEC X4) and the [`TEARDOWN_ENDS`] of the
-/// kernel's ends it may close after the last. 256 entries of 32 bytes are one run of two frames; a few more would take four, and a thread is charged for
-/// what its section holds (HR2, `job::THREAD_SECTION_BYTES`).
+/// The removed-handle notes a section's answer has room for: the handles one slice of a teardown closes (SCHED-SMP-SPEC X4). 256 entries of 32 bytes are one
+/// run of two frames; a few more would take four, and a thread is charged for what its section holds (HR2, `job::THREAD_SECTION_BYTES`).
 pub const SECTION_GONE: usize = 256;
-/// The kernel's ends a teardown closes after its handle table is drained: its own channel, its hold on the process's object and the exception channel.
-pub const TEARDOWN_ENDS: usize = 3;
 
 /// The notes [`Section::fit_notes`] makes room for: under one frame of them (a request of the reserve's is at most that).
 pub const RESERVE_NOTES: usize = 64;
@@ -1041,7 +1038,7 @@ impl Section {
         self.own_of_thread
     }
 
-    /// Room for the removed-handle notes of the biggest section there is: [`SECTION_GONE`], a teardown's slice and the ends closed after its last (K22: the
+    /// Room for the removed-handle notes of the biggest section there is: [`SECTION_GONE`], a teardown's slice (K22: the
     /// answer of such a section is fitted for them, before any lock, so no note of a close is lost for want of room).
     fn fit_gone(&mut self) -> Result<(), NoMem> {
         self.ans

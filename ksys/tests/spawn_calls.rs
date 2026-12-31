@@ -1597,10 +1597,10 @@ fn a_threads_section_is_charged_when_it_is_made() {
         }
     };
     assert_eq!(refusal, kcore::job::JobError::Exceeded, "the job's limit");
-    assert!(
-        admitted < 8,
-        "{admitted} threads: the section is not paid for"
-    );
+    // (fewer, by what the section adds: as many as the limit holds of a thread's whole cost)
+    let cost = without + kcore::job::THREAD_SECTION_BYTES;
+    assert_eq!(admitted, 8 * without / cost, "the section is paid for");
+    assert!(admitted < 8);
     for _ in 0..admitted {
         ksys::credit_thread(&mut jobs, j);
     }

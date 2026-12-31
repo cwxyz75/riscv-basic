@@ -50794,7 +50794,31 @@ fn collector_phases(before: u64) -> Outcome {
         rounds >= 1 && after <= before + 48,
         "{rounds} rounds of cycles left {after} live objects after the collector's pass, from {before} before"
     );
-    // B: no room, garbage in it. (A pass that ends while the garbage is made, on another hart, frees it: the attempt is made again, a few times)
+    // B: no room, garbage in it
+    short_of_room_with_garbage(before)?;
+    // C: live objects fill the cap
+    let mut held = Closing(Vec::new());
+    while let Ok(e) = event() {
+        held.0.push(e);
+    }
+    let (p0, e0) = (sys::debug_stat(321), sys::debug_stat(324));
+    let r = sys::channel_create();
+    ensure!(
+        r.status == S::NoMemory.code() || r.status == S::Quota.code(),
+        "a creation at a cap full of live objects answered {}",
+        r.status
+    );
+    ensure!(
+        sys::debug_stat(324) - e0 <= 6 && sys::debug_stat(321) - p0 <= 6,
+        "a refusal took {} passes",
+        sys::debug_stat(324) - e0
+    );
+    Ok(())
+}
+
+/// Fill the object cap (`before` + 600) with cycles of channels and make a creation that is short of room: it lends a slice of the collector's pass and is
+/// served. (A pass that ends while the garbage is made, on another hart, frees it: the attempt is made again, a few times)
+fn short_of_room_with_garbage(before: u64) -> Outcome {
     let mut attempts = 0;
     let (live, c321, c323, c324, made) = loop {
         attempts += 1;
@@ -50853,24 +50877,111 @@ fn collector_phases(before: u64) -> Outcome {
         "the garbage {made} rounds made was not freed ({} live from {live})",
         sys::debug_stat(325)
     );
-    // C: live objects fill the cap
-    let mut held = Closing(Vec::new());
-    while let Ok(e) = event() {
-        held.0.push(e);
-    }
-    let (p0, e0) = (sys::debug_stat(321), sys::debug_stat(324));
-    let r = sys::channel_create();
+    Ok(())
+}
+
+/// HR2 (OD506): a creation that is short of room lends a slice of the collector's work and pays what the slice destroyed **on its own section**. A thread
+/// is charged for one: a debug kernel stops at a take of a second.
+fn a_creation_short_of_room_takes_no_second_section() -> Outcome {
+    settle_collector()?;
+    let old_cap = sys::debug_stat2(327, 0);
+    let before = sys::debug_stat(325);
     ensure!(
-        r.status == S::NoMemory.code() || r.status == S::Quota.code(),
-        "a creation at a cap full of live objects answered {}",
-        r.status
+        sys::debug_stat2(327, before + 600) == old_cap,
+        "the object cap was not lowered"
     );
+    // (323: the slices the creations ran. The collector's thread may do a round's work first: several rounds)
+    let slices = sys::debug_stat(323);
+    let mut r = Ok(());
+    for _ in 0..8 {
+        r = short_of_room_with_garbage(before);
+        if r.is_err() {
+            break;
+        }
+    }
+    sys::debug_stat2(327, old_cap);
+    r?;
     ensure!(
-        sys::debug_stat(324) - e0 <= 6 && sys::debug_stat(321) - p0 <= 6,
-        "a refusal took {} passes",
-        sys::debug_stat(324) - e0
+        sys::debug_stat(323) > slices,
+        "no creation ran a slice of the pass itself"
     );
     Ok(())
+}
+
+static HR2_SERVED: AtomicU32 = AtomicU32::new(0);
+
+/// Answers one request on the channel end `arg` with an event, after the caller has gone to sleep.
+extern "C" fn hr2_reply_server(arg: usize) -> ! {
+    let ch = arg as u64;
+    let mut buf = [0u8; 8];
+    if sys::object_wait(ch, sig::READABLE, u64::MAX).status == 0 {
+        let request = sys::channel_read(ch, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+        nap_ticks(8);
+        if let Ok(e) = event() {
+            if sys::channel_reply(ch, request.a3 as u64, b"yes!".as_ptr(), 4, &e, 1).status == 0 {
+                HR2_SERVED.store(1, Ordering::SeqCst);
+            }
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// HR2 (OD506): a `channel_call` pays, on the section it holds, what the reap of a dead peer leaves (a job's exception channel whose user end closed,
+/// with a VMO's handle queued at its kernel end, which the reap releases). `nth` 1: the reap is met where the request has been sent, on the section of the send.
+/// `nth` 2: it is left there and met where the reply, which carries a handle, moves the call from its thread's own section to a full one. A thread is
+/// charged for one section: a debug kernel stops at a take of a second. (`debug_stat` 454 leaves the reap to that place, `fault-alloc` kernels; 444 sends
+/// the call by the full path.)
+fn call_meets_a_reap(nth: u64) -> Outcome {
+    let j = ok(sys::job_create(root_job()?, &OPEN_LIMITS), "job_create")?.a1 as u64;
+    let (client, server) = channel()?;
+    HR2_SERVED.store(0, Ordering::SeqCst);
+    let t = new_thread(hr2_reply_server, server as usize)?;
+    let exc = ok(sys::job_exception_channel(j), "the job's channel")?.a1 as u64;
+    // (a VMO's only handle: its release leaves the reaping thread something to pay, as an event's does not)
+    let held = vmo(1)?;
+    ensure_eq!(
+        st(sys::channel_write(exc, b"q".as_ptr(), 1, &held, 1)),
+        Some(S::Ok),
+        "a handle queued at the kernel's end"
+    );
+    let full_path = sys::debug_stat2(444, 1) == 0;
+    let armed = sys::debug_stat2(454, nth);
+    sys::handle_close(exc);
+    let mut reply = [0u8; 8];
+    let mut got = [0u64; 1];
+    let args = CallArgs {
+        req_bytes: b"ping".as_ptr() as u64,
+        req_handles: 0,
+        req_nbytes: 4,
+        req_nhandles: 0,
+        rep_bytes: reply.as_mut_ptr() as u64,
+        rep_handles: got.as_mut_ptr() as u64,
+        rep_max_bytes: 8,
+        rep_max_handles: 1,
+        deadline: sys::clock_get() + 5_000_000_000,
+    };
+    let r = sys::channel_call(client, &args);
+    let made = sys::debug_stat2(454, 0);
+    sys::debug_stat2(444, 0);
+    ensure_eq!(st(r), Some(S::Ok), "the call");
+    wait_signal(t, sig::TERMINATED, SLOW_MS, "the server ended")?;
+    ensure_eq!(HR2_SERVED.load(Ordering::SeqCst), 1, "the reply was sent");
+    // (on a kernel with no `fault-alloc` the knobs do nothing)
+    if full_path && armed != u64::MAX {
+        ensure_eq!(made, 1, "the call met the reap while it held a section");
+    }
+    for h in [t, got[0], client, server, j] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+fn a_call_that_reaps_at_its_send_takes_no_second_section() -> Outcome {
+    call_meets_a_reap(1)
+}
+
+fn a_call_that_reaps_as_it_takes_its_reply_takes_no_second_section() -> Outcome {
+    call_meets_a_reap(2)
 }
 
 /// Wait (bounded) for the collector to have no pass running or asked for and for the dying lists to owe nothing: the leak oracle of ORG1 (`debug_stat` 326, the
@@ -77103,7 +77214,7 @@ fn a_confined_program_cannot_hold_much_uncharged_kernel_memory() -> Outcome {
     const SLACK: i64 = 64 * 1024;
     let root = root_job()?;
     // 192 pages (the crash image is about 73 pages since it reads its startup message, AC1: 128 no longer held the image and its stack), and
-    // 192 KiB of kernel bytes: the launch's own (its kernel stack, page tables and records, about 70 KiB since T254) and room for the child's
+    // 192 KiB of kernel bytes: the launch's own (its kernel stack, page tables and records, about 82 KiB since HR2) and room for the child's
     // objects beyond them
     let j = job_kb(root, u64::MAX, u64::MAX, 192, 192 * 1024)?;
     let before = sys::debug_stat(109);
@@ -77139,8 +77250,10 @@ fn a_confined_program_cannot_hold_much_uncharged_kernel_memory() -> Outcome {
     );
     ensure!(used <= limit + 4096, "and not past it ({used} of {limit})");
     let held = before.wrapping_sub(sys::debug_stat(109)) as i64;
+    // (less the sections of its threads, HR2: charged, and held only while a thread is preempted in a call)
+    let sections = job_use(j, R::Threads)?.0 * kcore::job::THREAD_SECTION_BYTES;
     ensure!(
-        held <= used as i64 + SLACK,
+        held <= (used - sections.min(used)) as i64 + SLACK,
         "the child holds {held} heap bytes for {used} charged: more than {SLACK} uncharged"
     );
     sys::process_kill(p, 1);
@@ -84831,6 +84944,18 @@ pub fn app_main() -> i32 {
         ("syscall_layer_bounds", syscall_layer_bounds),
         ("cycles_do_not_grow_memory", cycles_do_not_grow_memory),
         (
+            "a_creation_short_of_room_takes_no_second_section",
+            a_creation_short_of_room_takes_no_second_section,
+        ),
+        (
+            "a_call_that_reaps_at_its_send_takes_no_second_section",
+            a_call_that_reaps_at_its_send_takes_no_second_section,
+        ),
+        (
+            "a_call_that_reaps_as_it_takes_its_reply_takes_no_second_section",
+            a_call_that_reaps_as_it_takes_its_reply_takes_no_second_section,
+        ),
+        (
             "a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass",
             a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass,
         ),
@@ -87739,7 +87864,7 @@ pub fn app_main() -> i32 {
     // boot of `a` (58 of its 125 s on a developer's machine). None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts, the I/O faults,
     // the volume manager, the file server, the clock service, the PCI tests), one that makes the IOMMU fault on purpose, one that needs a fresh machine or takes it down, a user of the hello,
     // conformance and fuzzer images, or one about what the whole run left behind. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_J: [&str; 348] = [
+    const SHARD_J: [&str; 351] = [
         // (from shard m: smoke m took 512 s without its Open POSIX cases, run 52770927033; this test 69 s of it)
         "fsd_out_of_memory_refuses_and_lives",
         // (SGN's signal and exec tests, moved from shard a on 2026-12-30: run 52770927033)
@@ -87889,6 +88014,9 @@ pub fn app_main() -> i32 {
         "memfsd_holds_each_client_account_to_a_file_bytes_quota",
         "memfsd_exits_when_every_client_is_gone",
         "a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass",
+        "a_creation_short_of_room_takes_no_second_section",
+        "a_call_that_reaps_at_its_send_takes_no_second_section",
+        "a_call_that_reaps_as_it_takes_its_reply_takes_no_second_section",
         "job_syscalls_check_handles_rights_and_arguments",
         "object_get_info_topics",
         "a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not",

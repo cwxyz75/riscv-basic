@@ -662,13 +662,21 @@ fn end_wait() {
 
 /// One round of a creating call that is short of room (`trap::room_restart`): begin the pass if none runs, or run one slice of it, on this thread with no
 /// registry's section (its `room_step`, asked in the section that refused the call, decides when the call answers). Sets no priority.
-pub fn help() {
+pub(super) fn help(sec: &mut kcore::fbox::FBox<kcore::observe::Section>) {
+    // (what the call has released so far goes with the unit's own list, so that one payment takes both)
+    debug_assert!(
+        thread::dying_get().is_quiet(),
+        "a list would be written over"
+    );
+    thread::dying_put(sec.take_dying());
     UNITS_UNCOUNTED.fetch_add(1, Ordering::SeqCst);
     let u = unit(Role::Helper);
     count(u, true);
     UNITS_UNCOUNTED.fetch_sub(1, Ordering::SeqCst);
-    // (ORG1: what the round destroyed is on this thread's list: paid here, by the caller whose round it was)
-    off_path(super::wake::pay_dying());
+    // (ORG1: what the round destroyed is on this thread's list: paid here, by the caller whose round it was, on the call's section, HR2)
+    sec.put_dying(thread::dying_get());
+    thread::dying_put(kcore::dying::Dying::new());
+    off_path(super::call::pay(sec, false));
     // (the collector is asked as well: on another hart it runs the pass beside the call)
     kick();
 }

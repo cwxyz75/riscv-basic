@@ -52,9 +52,14 @@ impl CallCx {
     /// torn down: it makes no more calls); `NoMemory`: no memory for the call's section.
     #[inline(never)]
     pub(super) fn new() -> Result<CallCx, Status> {
+        CallCx::over(take_section)
+    }
+
+    #[inline(never)]
+    fn over(take: fn() -> Option<FBox<Section>>) -> Result<CallCx, Status> {
         let caller = Caller::find()?;
         registry().ok_or(Status::BadState)?;
-        let mut sec = take_section().ok_or(Status::NoMemory)?;
+        let mut sec = take().ok_or(Status::NoMemory)?;
         if sec.fit_call().is_err() {
             give_section(sec);
             return Err(Status::NoMemory);
@@ -97,7 +102,7 @@ impl CallCx {
             return;
         };
         if let Some(sec) = self.sec.take() {
-            end_section(sec, self.pid == 0);
+            end_section(sec, self.pid == 0, None);
         }
         self.sec = Some(begin_section(own));
         self.room = kcore::object::RoomWait::default();
@@ -148,8 +153,9 @@ impl CallCx {
             give_section(sec);
             return Err(kcore::fmap::NoMem);
         }
+        // (the new section is in hand: what the own one's end has to reap and pay is paid on it, not on a third)
         if let Some(own) = self.sec.take() {
-            end_section(own, false);
+            end_section(own, false, Some(&mut sec));
         }
         self.sec = Some(begin_section(sec));
         thread::hold_hart_section(true);
@@ -168,7 +174,8 @@ impl CallCx {
     /// `hand_over`, so that no thread leaves its hart with those and a section (HR2).
     pub(super) fn new_with(hand_over: &mut dyn FnMut(&mut CallCx)) -> Result<CallCx, Status> {
         irq::off(|| {
-            CallCx::new().map(|mut cx| {
+            // (beside the buffers `hand_over` gives up: interrupts off from the take to their give back)
+            CallCx::over(take_section_beside).map(|mut cx| {
                 hand_over(&mut cx);
                 cx
             })
@@ -181,16 +188,21 @@ impl CallCx {
     /// killed stops waiting (a teardown waits for its threads, so a thread that waited on would hold up the memory that would free it): the caller then gives up its
     /// notes by the means that need no section (`finish_without_cx`). `Err` is only that, or `BadState` (a kernel thread).
     pub(super) fn new_patient() -> Result<CallCx, Status> {
-        CallCx::new_patient_with(&mut |_| {})
+        CallCx::patient(&mut CallCx::new)
     }
 
     /// [`CallCx::new_patient`] with [`CallCx::new_with`]'s `hand_over`, run once, on the section the wait ended with.
     pub(super) fn new_patient_with(
         hand_over: &mut dyn FnMut(&mut CallCx),
     ) -> Result<CallCx, Status> {
+        CallCx::patient(&mut || CallCx::new_with(hand_over))
+    }
+
+    /// The wait of [`CallCx::new_patient`] around `make`.
+    fn patient(make: &mut dyn FnMut() -> Result<CallCx, Status>) -> Result<CallCx, Status> {
         let mut tries = 0u32;
         loop {
-            match CallCx::new_with(hand_over) {
+            match make() {
                 Err(Status::NoMemory) => {
                     if super::lifecycle::killed_now().is_some() {
                         return Err(Status::NoMemory);
@@ -297,7 +309,19 @@ impl CallCx {
         settle(reg, sec);
         pay(sec, false);
         // (what the payment's destructions left to be reaped, as at a section's end: no call leaves it through a sleep)
-        notify();
+        super::wake::notify_on(sec);
+    }
+
+    /// One round of the collector's work lent by a creating call that is short of room, and what it left to pay, on the call's own section (HR2): the
+    /// thread takes no second one. A frame of its own (KT13).
+    #[inline(never)]
+    #[allow(clippy::expect_used)] // INVARIANT: taken out only by `call_end`, which consumes the context
+    pub(super) fn help_collector(&mut self) {
+        let sec = self.sec.as_mut().expect("the call's section");
+        super::collector::help(sec);
+        super::wake::notify_on(sec);
+        // (the decision this round serves is in `room`; a shortage noted while paying is not the next try's)
+        let _ = sec.take_short();
     }
 
     /// The registry with the call's section: what the calls over objects take.
@@ -371,14 +395,29 @@ impl<'a> DevCx<'a> {
     }
 }
 
-/// This hart's spare section, or a new one (a hart's first call: kept after).
+/// This hart's spare section, or a new one (a hart's first call: kept after). The thread holds no other full section (`thread::note_full_section`).
+#[track_caller]
 fn take_section() -> Option<FBox<Section>> {
-    let spare = irq::off(|| crate::percpu::this().cold_sec.take());
-    let sec = spare.or_else(new_section);
+    let sec = spare_section();
     if sec.is_some() {
         thread::note_full_section(true);
     }
     sec
+}
+
+/// [`take_section`] beside what the thread holds, for a caller that keeps interrupts off until it has given one back (`thread::note_section_beside`).
+#[track_caller]
+fn take_section_beside() -> Option<FBox<Section>> {
+    let sec = spare_section();
+    if sec.is_some() {
+        thread::note_section_beside();
+    }
+    sec
+}
+
+fn spare_section() -> Option<FBox<Section>> {
+    let spare = irq::off(|| crate::percpu::this().cold_sec.take());
+    spare.or_else(new_section)
 }
 
 #[cold]
@@ -430,14 +469,35 @@ fn settle_section(reg: &kcore::object::Registry<ipc::KObj>, sec: &mut FBox<Secti
 }
 
 /// A section for work that cannot be refused (a thread's end, a teardown, a cleanup, a payment): the hart's spare, or a new one from the class-N
-/// reserve. Its room for removed-handle notes is made if there is memory for it.
-#[allow(clippy::expect_used)] // INVARIANT: a section is small, and the class-N reserve is there for what cannot be refused (KT9)
+/// reserve. Its room for removed-handle notes is made if there is memory for it. The thread holds no other full section.
+#[track_caller]
 pub(super) fn ending_section() -> FBox<Section> {
-    let mut sec = take_section().unwrap_or_else(|| {
-        let sec = crate::heap::nofail(|| FBox::try_new_with(Section::new).ok()).expect("a section");
+    let sec = take_section().unwrap_or_else(|| {
+        let sec = reserve_section();
         thread::note_full_section(true);
         sec
     });
+    fit_ending(sec)
+}
+
+/// [`ending_section`] beside what the thread holds: [`with_section`]'s, which keeps interrupts off until it has given it back.
+#[track_caller]
+fn ending_section_beside() -> FBox<Section> {
+    let sec = take_section_beside().unwrap_or_else(|| {
+        let sec = reserve_section();
+        thread::note_section_beside();
+        sec
+    });
+    fit_ending(sec)
+}
+
+#[allow(clippy::expect_used)] // INVARIANT: a section is small, and the class-N reserve is there for what cannot be refused (KT9)
+fn reserve_section() -> FBox<Section> {
+    crate::heap::nofail(|| FBox::try_new_with(Section::new).ok()).expect("a section")
+}
+
+#[allow(clippy::expect_used)] // INVARIANT: as `reserve_section`
+fn fit_ending(mut sec: FBox<Section>) -> FBox<Section> {
     if sec.fit_call().is_err() {
         // (the work cannot be refused, and closes handles that ports may bind through: room for some notes comes from the class-N reserve,
         // and a teardown's slice is no bigger than that, T417)
@@ -455,6 +515,8 @@ pub(super) fn give_section(mut s: FBox<Section>) {
         return;
     }
     thread::note_full_section(false);
+    // (HR2: nothing grew it past what its thread is charged for)
+    debug_assert!(s.note_room() <= kcore::observe::SECTION_GONE);
     // (WN6: a call that slept and had no reply to take made no refit. The spare is made whole again if there is memory for it at once, so that a
     // thread's end or a teardown that takes it has its notes' room)
     if s.room_given() {
@@ -472,7 +534,7 @@ pub(super) fn give_section(mut s: FBox<Section>) {
 pub(super) fn with_section<R>(f: impl FnOnce(&mut ksys::ProcCx<'_>) -> R) -> R {
     let reg = registry().expect("the registry");
     let r = irq::off(|| {
-        let mut sec = ending_section();
+        let mut sec = ending_section_beside();
         sec.put_dying(thread::dying_get());
         thread::dying_put(kcore::dying::Dying::new());
         let r = f(&mut ksys::ProcCx {
@@ -499,13 +561,13 @@ pub(super) fn with_section<R>(f: impl FnOnce(&mut ksys::ProcCx<'_>) -> R) -> R {
 pub(super) fn call_end(mut cx: CallCx) {
     let kernel = cx.pid == 0;
     if let Some(sec) = cx.sec.take() {
-        end_section(sec, kernel);
+        end_section(sec, kernel, None);
     }
 }
 
 /// [`call_end`]'s work on the call's section (a frame of its own: KT13).
 #[inline(never)]
-fn end_section(mut sec: FBox<Section>, kernel: bool) {
+fn end_section(mut sec: FBox<Section>, kernel: bool, beside: Option<&mut FBox<Section>>) {
     if let Some(reg) = registry() {
         settle(reg, &mut sec);
         // (`wait-audit`: on a one-hart boot, at the end of every full call, no registered observer has a true predicate. Nothing
@@ -538,7 +600,10 @@ fn end_section(mut sec: FBox<Section>, kernel: bool) {
     // page fault's path (OMM3, X7: a pager wait's tick that closed a dead pager's end): that work takes windows and locks, and is left to the next call's
     // tail)
     if !super::calls::on_fault_path() {
-        notify();
+        match beside {
+            Some(held) => super::wake::notify_on(held),
+            None => notify(),
+        }
     }
     epoch_safe_point();
 }

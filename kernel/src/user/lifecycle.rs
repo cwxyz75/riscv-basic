@@ -404,7 +404,7 @@ pub(super) fn teardown_take(pid: u64) -> Option<ksys::RemovedProc> {
 
 /// The handles one slice of a teardown closes (T206: SCHED-SMP-SPEC X4, no section proportional to what the process held); the section answer's room for the
 /// removed-handle notes of such a slice (K22).
-const TEARDOWN_HANDLES: usize = kcore::observe::SECTION_GONE - kcore::observe::TEARDOWN_ENDS;
+const TEARDOWN_HANDLES: usize = kcore::observe::SECTION_GONE;
 
 /// `drain_slice`'s last step, once the table is empty: the kernel's ends of a torn-down process are closed. A frame of its own (KT13).
 #[inline(never)]
@@ -437,22 +437,20 @@ fn close_kernel(s: &mut ksys::ProcCx<'_>, h: Handle) {
 /// `Some(mark)` when the table is drained, with the sweep number read in the section that finished it.
 #[inline(never)]
 fn drain_slice(process: &Process) -> Option<u64> {
-    super::call::with_section(|s| {
+    let done = super::call::with_section(|s| {
         // (this slice's own `HT`: the table is locked for the slice alone, a handle another hart makes in it meanwhile shades its object: SW1)
-        // (no more handles than there is room to note, less the kernel's ends closed after the last: a section made with the heap refusing has
-        // less than a whole slice's)
-        let budget = s
-            .sec
-            .note_room()
-            .saturating_sub(kcore::observe::TEARDOWN_ENDS)
-            .clamp(1, TEARDOWN_HANDLES);
-        let done = process.handles.lock().drain_some(&mut s.objs(), budget);
-        if done {
-            close_ends(s, process);
-            return Some(s.objs().sweep_epoch());
-        }
-        None
-    })
+        // (no more handles than there is room to note: a section made with the heap refusing has less than a whole slice's)
+        let budget = s.sec.note_room().clamp(1, TEARDOWN_HANDLES);
+        process.handles.lock().drain_some(&mut s.objs(), budget)
+    });
+    if !done {
+        return None;
+    }
+    // (the kernel's ends in a section of their own, HR2: their notes have no room beside a whole slice's in what a thread is charged for)
+    Some(super::call::with_section(|s| {
+        close_ends(s, process);
+        s.objs().sweep_epoch()
+    }))
 }
 
 /// The preemption points between two slices of a teardown's handle drain since boot (`debug_stat` 379, OLF3: a teardown is not the call that asked for

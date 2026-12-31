@@ -1605,6 +1605,11 @@ fn fault_alloc_stat(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
             crate::heap::faultalloc::test_knob(a[2]);
             return Some(0);
         }
+        // (HR2) 454: `a2` = n leaves a pending reap to the calling thread's nth meeting of it with a section held; 0 disarms, 1 if it was made
+        // (`faultalloc::set_reap`)
+        454 => {
+            return Some(u64::from(crate::heap::faultalloc::set_reap(a[2])));
+        }
         // (WN6) 449: every class-R allocation is refused from the calling thread's next `channel_call` wake on
         449 => {
             crate::heap::faultalloc::arm_at_call_wake();
@@ -3247,9 +3252,8 @@ fn room_restart(
     if !core::mem::take(&mut cx.room.wait) {
         return false;
     }
-    super::collector::help();
-    // (what the slice destroyed: the pages of a VMO, a peer's waiters)
-    notify();
+    // (what the slice destroyed, the pages of a VMO and a peer's waiters, is paid on the call's own section, HR2)
+    cx.help_collector();
     // (KW1: a preemption point between two rounds; a thread that was killed meanwhile does not make the call again)
     crate::irq::window();
     super::lifecycle::killed_now().is_none()

@@ -1747,31 +1747,95 @@ pub fn hold_hart_section(held: bool) {
     let _ = held;
 }
 
-/// Note that the calling thread took (`true`) or gave back a full section (not its own). Debug builds only.
+/// Note that the calling thread took (`true`) or gave back a full section (not its own). **A take is wrong in a thread that already holds one, or a hot
+/// answer's buffers**, whether or not a switch follows: the takes that are legal beside another say so ([`note_section_beside`]). Debug builds only.
+#[track_caller]
 pub fn note_full_section(taken: bool) {
     #[cfg(debug_assertions)]
-    crate::irq::off(|| {
-        if let Some(r) = running_rec_opt() {
-            let n = r.full_sections.load(Ordering::Relaxed);
-            let n = if taken {
-                n.saturating_add(1)
-            } else {
-                n.saturating_sub(1)
-            };
-            r.full_sections.store(n, Ordering::Relaxed);
+    let held = count_section(taken);
+    #[cfg(debug_assertions)]
+    #[allow(clippy::panic)]
+    // INVARIANT: a debug kernel's check of a rule the thread's charge stands on
+    if let (true, Some((sections, bufs))) = (taken, held) {
+        if sections > 0 || bufs {
+            forget_holdings();
+            panic!("a full section taken by a thread that holds {sections} full sections and {bufs} hot buffers");
         }
-    });
+    }
     let _ = taken;
 }
 
-/// Note that the calling thread holds (`true`) or no longer holds the buffers of a hot call's answer. Debug builds only.
-pub fn note_hot_bufs(held: bool) {
+/// A take beside what the thread holds (HR2), by a caller that keeps interrupts off from the take to the give back: no window and no block is in between
+/// (`call::with_section`, `CallCx::new_with`). Debug builds only.
+#[track_caller]
+pub fn note_section_beside() {
     #[cfg(debug_assertions)]
+    {
+        debug_assert!(
+            !irq::enabled(),
+            "a section taken beside another with interrupts on"
+        );
+        let _ = count_section(true);
+    }
+}
+
+/// Count a full section in or out: what the thread held before.
+#[cfg(debug_assertions)]
+fn count_section(taken: bool) -> Option<(u8, bool)> {
+    crate::irq::off(|| {
+        running_rec_opt().map(|r| {
+            let was = r.full_sections.load(Ordering::Relaxed);
+            let n = if taken {
+                was.saturating_add(1)
+            } else {
+                was.saturating_sub(1)
+            };
+            r.full_sections.store(n, Ordering::Relaxed);
+            (was, r.note_bufs.load(Ordering::Relaxed))
+        })
+    })
+}
+
+/// Clear the counts before a failed check's panic, whose own path turns interrupts on and switches.
+#[cfg(debug_assertions)]
+fn forget_holdings() {
     crate::irq::off(|| {
         if let Some(r) = running_rec_opt() {
-            r.note_bufs.store(held, Ordering::Relaxed);
+            r.full_sections.store(0, Ordering::Relaxed);
+            r.note_bufs.store(false, Ordering::Relaxed);
         }
     });
+}
+
+/// Does the calling thread hold a full section? Debug builds know; a release `fault-alloc` kernel answers yes (`faultalloc::reap_left`).
+#[cfg(feature = "fault-alloc")]
+pub fn holds_full_section() -> bool {
+    #[cfg(debug_assertions)]
+    return crate::irq::off(|| {
+        running_rec_opt().is_some_and(|r| r.full_sections.load(Ordering::Relaxed) > 0)
+    });
+    #[cfg(not(debug_assertions))]
+    true
+}
+
+/// Note that the calling thread holds (`true`) or no longer holds the buffers of a hot call's answer; taken while it holds a section is wrong, as
+/// [`note_full_section`]. Debug builds only.
+#[track_caller]
+pub fn note_hot_bufs(held: bool) {
+    #[cfg(debug_assertions)]
+    {
+        let sections = crate::irq::off(|| {
+            running_rec_opt().map_or(0, |r| {
+                r.note_bufs.store(held, Ordering::Relaxed);
+                r.full_sections.load(Ordering::Relaxed)
+            })
+        });
+        #[allow(clippy::panic)] // INVARIANT: as `note_full_section`'s
+        if held && sections > 0 {
+            forget_holdings();
+            panic!("a hot answer's buffers taken by a thread that holds {sections} full sections");
+        }
+    }
     let _ = held;
 }
 

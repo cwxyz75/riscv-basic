@@ -557,8 +557,9 @@ fn finish_full(ans: &mut Answer) {
             super::call::call_end(cx);
             // (the call may go on over its answer: its room again, which the section's end gave back to the hart or a new one)
             take_bufs_back(ans);
-            let room = crate::heap::nofail(|| ans.refit());
-            debug_assert!(room.is_ok(), "the reserve has room for an answer");
+            // (refused only when the reserve has none: a later note or reference of this call then finds no room, as before HR2)
+            let _ = crate::heap::nofail(|| ans.refit());
+            thread::note_hot_bufs(ans.has_bufs());
         }
         Err(_) => finish_without_cx(ans),
     }
