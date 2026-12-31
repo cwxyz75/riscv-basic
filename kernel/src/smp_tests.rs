@@ -1063,6 +1063,12 @@ fn say_passed_at_arming(passed: u32) {
 const PASSED_AT_ARMING_MAX: u32 = 3;
 
 /// Round one of the CPU timers' check, on hart `h`: a thread pinned to it spins and a timer on its CPU clock must fire within the bound.
+///
+/// The first window of each case is taken and **not judged for lateness** (it must still fire, and not early). The emulator keys its
+/// translated code on the hart's vector configuration (`vtype`, `vl`), with the vector unit off or on: the first pass of the expiry
+/// under a configuration it has not seen there translates the whole path anew, 2 to 3 ms on a loaded host, which the spinner's CPU
+/// clock is charged, with no hart stopped and no interrupt late for any witness to see (T284, OD504). The window that is judged runs
+/// on the same hart, with the same configuration, over code already translated. Hardware has no such cost.
 /// `plant`: the hart's inter-hart interrupt handler is held that long (ns) with interrupts off as the timer is armed, so that the kernel is late.
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn thread_cpu_timer_round(h: usize, plant: Option<u64>) -> Result<(), String> {
@@ -1076,6 +1082,7 @@ fn thread_cpu_timer_round(h: usize, plant: Option<u64>) -> Result<(), String> {
     // as `harts_go_offline_and_come_back`; or one hart shown not to have run by the spinner's stamps, OD500); no heartbeat, which would arm every hart 1 ms ahead and hide a CPU alarm that a hart took late on its own.)
     let mut rs = kcore::pause::Resampler::new();
     let mut passed = 0;
+    let mut translated = false;
     loop {
         let t = probe::make().map_err(|e| format!("timer_create: {e:?}"))?;
         CPU_STOP.store(false, Ordering::SeqCst);
@@ -1118,6 +1125,10 @@ fn thread_cpu_timer_round(h: usize, plant: Option<u64>) -> Result<(), String> {
             ));
         }
         let at = seen_here.load(Ordering::SeqCst);
+        if !translated && at >= deadline {
+            translated = true;
+            continue;
+        }
         // (T345: the spinner is charged the time the host did not run its hart, so what its own hart was paused inside the window comes off the lateness; a
         // hart taken late by the host once, 4.4 ms of 5.65 ms late, is not two harts, which is all the retake below excuses)
         let own_pause_ns = crate::pause::paused_on(h, n0, n1) * 1000;
@@ -1260,6 +1271,7 @@ fn cpu_timer_rounds() -> Result<(), String> {
             ));
         }
         let mut passed = 0;
+        let mut translated = false; // (as in the thread round: the process clock's expiry is a path of its own)
         loop {
             let t = probe::make().map_err(|e| format!("timer_create: {e:?}"))?;
             CPU_WATCH.store(false, Ordering::SeqCst);
@@ -1297,6 +1309,10 @@ fn cpu_timer_rounds() -> Result<(), String> {
                 ));
             }
             let total: u64 = (0..n).map(|h| CPU_SEEN[h].load(Ordering::SeqCst)).sum();
+            if !translated && total >= deadline {
+                translated = true;
+                continue;
+            }
             // (the threads read their figures one after another, each after the expiry: the sum is never below the deadline)
             // (T345: each thread is charged what the host did not run its hart for, so the pauses of the harts come off the lateness)
             let paused_ns = crate::pause::paused_in(n0, n1) * 1000;
