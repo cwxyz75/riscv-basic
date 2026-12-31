@@ -950,6 +950,10 @@ static void second_at(const char *what, int at, int leaves, int flags, void (*se
         for (int i = 0; i < 300 && !(leaves ? away_in : gap_hit); i++)
             usleep(1000);
         int hit = gap_hit, left = away_in;
+        // (at point 1 going past the breakpoint ends the process once the first handler has returned, which takes as long as it
+        // takes: nothing is sent meanwhile, since a signal that moved the thread first would keep it from the old `pc`)
+        if (at == 1 && !leaves && setup != nothing)
+            sleep(30);
         if (!left) {
             usleep(30000);
             CHECK(pthread_kill(t, SIGURG) == 0);

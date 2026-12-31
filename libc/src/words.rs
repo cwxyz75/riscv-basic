@@ -658,7 +658,7 @@ pub(crate) fn started(t: &SignalState) {
 
 /// The program's code of `t` runs at `sp`: the records gone below it are popped, and what they said lay under them. One load when
 /// no handler is on the chain. The records of the locks of the calls given up cannot be trusted: the streams are told from their
-/// own side what they are still held for (`file::give_back_dropped`).
+/// own side what they are still held for (`file::mend_streams`).
 pub(crate) fn heal(t: &SignalState, sp: u64) {
     let id = t.top.load(Ordering::Relaxed);
     if id == 0 {

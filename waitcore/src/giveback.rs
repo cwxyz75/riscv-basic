@@ -1,4 +1,4 @@
-//! What a heal gives back (OD511). A jump nobody saw leaves calls whose records may be written over before the thread next looks,
+//! What a heal gives back (OD512). A jump nobody saw leaves calls whose records may be written over before the thread next looks,
 //! so nothing is undone record by record: the records gone are dropped unread, and what the thread holds or is marked for is worked
 //! out again from what is still there to say so.
 //!

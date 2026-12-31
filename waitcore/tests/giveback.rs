@@ -1,4 +1,4 @@
-//! The heal's giving back (`waitcore::giveback`, OD511), over a thread's streams, its records and its place among the walks, against
+//! The heal's giving back (`waitcore::giveback`, OD512), over a thread's streams, its records and its place among the walks, against
 //! what its calls that are still there hold. Every sequence of events to a depth is run; each planted fault must be caught.
 //!
 //! The thread runs at a handler level. A call makes a record at its level; a jump nobody saw leaves the records above the level it

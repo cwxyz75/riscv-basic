@@ -640,7 +640,7 @@ pub(crate) fn fork_child(old: u64, new: u64) {
         // SAFETY: the static streams.
         unsafe { lock_of(std_stream(i)).after_fork(old, new) };
     }
-    // (a stream closed by a handler over one of its calls is on neither list, and is held by a record)
+    // (a stream closed by a handler over one of its calls is on the list of those still held, and is held by a record)
     lock::after_fork_held(old, new);
     let mut list = OPEN.lock();
     lock::after_fork_walkers(&mut list);
@@ -692,7 +692,7 @@ pub(crate) fn mend_streams() {
 /// Give a closed record to the next opening.
 ///
 /// # Safety
-/// `f` is a closed record on neither list; inside an entry.
+/// `f` is a closed record that no one holds; inside an entry.
 unsafe fn retire(f: *mut File) {
     let mut list = OPEN.lock();
     // SAFETY: the caller's; the records on `held` are linked through `next`, under the lock.
