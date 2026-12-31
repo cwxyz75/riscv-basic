@@ -394,12 +394,16 @@ static void stream_of_an_unnamed_datagram(int connected) {
     socklen_t al = abstract_addr(&a, "skt7-unnamed");
     CHECKQ(s >= 0 && server >= 0 && bind(server, (struct sockaddr *)&a, al) == 0, "a server for the unnamed socket");
     if (connected) CHECKQ(connect(s, (struct sockaddr *)&a, al) == 0, "connect with no name of one's own");
-    struct timeval soon = {0, 100000};
+    struct timeval soon = {0, 500000};
     CHECKQ(setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &soon, sizeof soon) == 0, "SO_RCVTIMEO");
     FILE *f = fdopen(s, "r");
     char line[16];
+    struct timespec c0, c1;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &c0);
     errno = 0;
     CHECKQ(f && fgets(line, sizeof line, f) == 0 && errno == EAGAIN && ferror(f), "a stream of an unnamed datagram socket times out");
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &c1);
+    CHECKQ((c1.tv_sec - c0.tv_sec) * 1000 + (c1.tv_nsec - c0.tv_nsec) / 1000000 < 250, "and sleeps while it waits");
     if (f) fclose(f);
     close(server);
 }
