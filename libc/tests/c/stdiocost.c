@@ -58,19 +58,25 @@ static void *drain(void *p) {
 static FILE *volatile shared;
 static volatile sig_atomic_t hits, stop;
 static pthread_t writer;
+/* The bytes the writing thread has put itself, so far. */
+static volatile long put_by_writer;
 
 static void on_usr1(int sig) {
     (void)sig;
     if (putc_unlocked('b', shared) == 'b') hits++;
 }
 
-/* One signal at a time: the next when the handler has run. */
+/* One signal at a time: the next when the handler has run and the thread it interrupted has put a byte of its own since. Waiting for the
+ * handler alone is not enough: a signal that is pending as a handler returns is delivered before the interrupted code goes on (here and on
+ * Linux), so a sender on another processor that is faster than a delivery keeps the writer in handlers, with no byte put, for minutes. */
 static void *send(void *p) {
     (void)p;
     while (!stop) {
         int seen = hits;
         if (pthread_kill(writer, SIGUSR1) != 0) break;
         while (!stop && hits == seen) sched_yield();
+        long put = put_by_writer;
+        while (!stop && put_by_writer == put) sched_yield();
     }
     return 0;
 }
@@ -119,6 +125,7 @@ static int handlers(void) {
     long n = 0;
     while (hits < 100 && n < 256 * BATCH) {
         if (putc_unlocked('a', f) != 'a') return 13;
+        put_by_writer++;
         if (++n % BATCH == 0 && !catch_up(f, &d, n)) return 18;
     }
     stop = 1;
