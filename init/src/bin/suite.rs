@@ -7388,6 +7388,17 @@ extern "C" fn spawn_wake_waiter(handle: usize) -> ! {
 /// point between its rounds. (`debug_stat` 453 with the handle makes the round: the race that does it unaided, a waiter on the new thread's handle before a refused
 /// spawn closes it, needs two harts in one window.) A debug kernel stops at a preemption point with a wake owed.
 fn a_spawn_round_makes_its_wakes_before_its_preemption_point() -> Outcome {
+    if sweep_stat(203, 0) == 0 {
+        println!("suite: skipped, no stale spawn round without a fault-alloc kernel");
+        return Ok(());
+    }
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            sweep_stat(453, 0);
+        }
+    }
+    let _release = Release;
     let ev = event()?;
     let dup = ok(sys::handle_duplicate(ev, Rights::SAME.0), "duplicate")?.a1 as u64;
     SPAWN_WAKE_WAITING.store(0, Ordering::SeqCst);
@@ -7412,8 +7423,9 @@ fn a_spawn_round_makes_its_wakes_before_its_preemption_point() -> Outcome {
     let second = spawn(spawn_wake_waiter, ev)?;
     let w = sys::object_wait(waiter, sig::TERMINATED, sys::clock_get() + 20_000);
     ensure_eq!(w.status, 0, "the waiter was woken and ended");
-    ensure!(
-        SPAWN_WAKE_ANSWER.load(Ordering::SeqCst) != 0,
+    ensure_eq!(
+        SPAWN_WAKE_ANSWER.load(Ordering::SeqCst),
+        S::BadHandle.code() as i64 as u64,
         "its wait ended by the close of its handle"
     );
     ok(sys::object_signal(ev, 0, SPAWN_WAKE_BIT), "signal")?;
