@@ -198,3 +198,18 @@ Also (found in review): a thread that leaves a real-time policy for `SCHED_OTHER
 (the child runs in its parent's thread, and `exec` carries no scheduling). From a program's first attempt at a real-time policy its signal thread, watchdog and timers' notifier run at the top of the normal band (31), in a job whose maximum is 31 or more. A real-time thread that computes for ever does not stop a signal, but delays it: on the one hart it has, the signal thread runs in the normal band's share (NM1, at least 20 ms of each 100 ms window; a job's default budget is the whole window), so a signal waits up to some 80 ms, at worst about 160 ms, where on Linux it is at once; with a smaller budget the thread is demoted to 31 when it is spent and takes 10 ms turns with the library's threads. That is for the library's threads: the handler runs on the thread the signal goes to, and an ordinary thread (10) under real-time threads demoted to 31 waits as long as they compute. **A library lock has no priority inheritance** (signal table, timers' notifier, heap, thread start): a thread below 31 preempted in one, and then starved so by the program's real-time threads, holds off signal delivery and timers' functions for as long (work item T425). A `SIGEV_THREAD` function runs at the priority of the thread that made the timer, or its attributes' (glibc: the priority of the thread that made the process's first such timer). A priority the job no longer allows, or attributes that ask for one above it, lose the expiry's notification with no error.
 
 Correction to the record above that `sem_wait` never returns `EINTR`: it does, after any handler, `SA_RESTART` or not (USER-VIEW-SPEC; Linux restarts it).
+
+## Signal handlers left for good (handler-levels, OD508)
+
+A handler's record and each `jmp_buf` hold the thread's signal words whole, and a return, a changed `pc` or a `siglongjmp` puts them back. What is left:
+
+* **A jump out of a handler that stays below it on its stack** (a changed `pc` or a jump of the program's own assembly to code that runs deeper on the same
+  stack than the handler it leaves). The thread counts as still inside that handler, as far as its stack says so: an asynchronous cancellation waits as
+  inside that handler, and a kept call's slot under it stays taken. It heals at the next library call or stop made above the handler. A `siglongjmp` is always seen.
+* **A jump of the program's own assembly out of a handler** (no `longjmp`, no changed `pc`): healed at the start of the next library call, or as the
+  signal thread next looks, made above the handler's record; until then the handler's words stand.
+* **Stacks of the program's own making** (user-level threads): a record on one is never found gone by its address. An alternate stack's records go as soon
+  as the code is off it.
+* **A step inside a library function**: a handler that moves the `pc` of a context taken inside a library function (a fault in `memcpy`) ahead by at most 16
+  bytes, `sp` unchanged, stays in the function. A larger or backward move leaves it.
+* A lock record of a stream call that a jump nobody saw left stays held: its record on the stack given up cannot be trusted.
