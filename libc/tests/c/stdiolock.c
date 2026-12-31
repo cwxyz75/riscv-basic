@@ -1181,6 +1181,47 @@ static void a_fork_under_a_wait_for_a_stream(void) {
     CHECK(free_now && fclose(shared) == 0);
 }
 
+// The same wait is a priority-inheritance mutex's: the child's lock is in the child's name, or it could not be given back.
+static pthread_mutex_t inherited;
+
+static void *hold_the_mutex(void *arg) {
+    (void)arg;
+    CHECK(pthread_mutex_lock(&inherited) == 0);
+    atomic_store(&holding, 1);
+    for (int i = 0; i < 1000 && !atomic_load(&let_go); i++)
+        nap(10);
+    CHECK(pthread_mutex_unlock(&inherited) == 0);
+    return 0;
+}
+
+static void a_fork_under_a_wait_for_a_mutex(void) {
+    pthread_mutexattr_t m;
+    CHECK(pthread_mutexattr_init(&m) == 0);
+    CHECK(pthread_mutexattr_setprotocol(&m, PTHREAD_PRIO_INHERIT) == 0);
+    CHECK(pthread_mutex_init(&inherited, &m) == 0);
+    atomic_store(&holding, 0);
+    atomic_store(&let_go, 0);
+    forked_as = -2;
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_handler = end_the_holder_and_fork;
+    a.sa_flags = SA_RESTART;
+    CHECK(sigaction(SIGALRM, &a, 0) == 0);
+    the_holder = start(hold_the_mutex, 0);
+    while (!atomic_load(&holding))
+        nap(1);
+    alarm(1);
+    CHECK(pthread_mutex_lock(&inherited) == 0);
+    CHECK(forked_as >= 0);
+    int given_back = pthread_mutex_unlock(&inherited) == 0;
+    if (forked_as == 0)
+        _exit(given_back ? 0 : 1);
+    int status = -1;
+    CHECK(waitpid(forked_as, &status, 0) == forked_as);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(given_back && pthread_mutex_destroy(&inherited) == 0);
+}
+
 // A handler run in a wait for a stream takes it, waiting itself, and returns holding it: the wait ends with one take more.
 static void take_it_in_a_handler(int sig) {
     (void)sig;
@@ -1434,6 +1475,7 @@ static int stdiolock_test(void) {
     changed_pc_out_of_a_flush_on_a_pushed_frame();
     a_release_on_the_way_out_runs_no_handler();
     a_fork_under_a_wait_for_a_stream();
+    a_fork_under_a_wait_for_a_mutex();
     a_handler_returns_holding_the_stream_waited_for();
     a_leave_inside_a_handler(0);
     a_leave_inside_a_handler(1);
