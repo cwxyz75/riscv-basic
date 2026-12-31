@@ -112,6 +112,26 @@ pub fn ipi_interrupt() -> u32 {
 pub static LATE_PLANT_NS: AtomicU64 = AtomicU64::new(LATE_PLANT_DEFAULT_NS);
 pub const LATE_PLANT_DEFAULT_NS: u64 = 6_000_000;
 
+/// The planted delay in a system call's tail (`debug_stat` 452, mode 1): the hart plus one whose next slow tail holds it, or 0.
+pub static TAIL_PLANT_HART: AtomicU64 = AtomicU64::new(0);
+
+/// Is this hart's planted tail delay due? Takes it.
+pub fn tail_plant_due() -> bool {
+    let me = (percpu::this().index.load(Ordering::Relaxed) as u64).wrapping_add(1);
+    TAIL_PLANT_HART.load(Ordering::Relaxed) == me
+        && TAIL_PLANT_HART
+            .compare_exchange(me, 0, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+}
+
+/// Hold this hart for `LATE_PLANT_NS`, interrupts off.
+pub fn tail_plant() {
+    let until = crate::timer::now_ns().saturating_add(LATE_PLANT_NS.load(Ordering::Relaxed));
+    while crate::timer::now_ns() < until {
+        core::hint::spin_loop();
+    }
+}
+
 /// Send `reason` to hart `index` (a message to its IMSIC file).
 pub fn send_ipi(index: usize, reason: u32) {
     crate::chaos::point(crate::chaos::Point::BeforeIpi);

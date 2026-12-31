@@ -1432,11 +1432,21 @@ fn pause_stat(a: [u64; 6]) -> u64 {
             }
             452 => {
                 let h = a[2] as usize;
-                if h >= crate::smp::started() {
+                if !cfg!(feature = "test-knobs") || h >= crate::smp::started() {
                     return 0;
                 }
+                if a[3] == 0 {
+                    crate::smp::TAIL_PLANT_HART.store(0, Ordering::SeqCst);
+                    crate::smp::LATE_PLANT_NS
+                        .store(crate::smp::LATE_PLANT_DEFAULT_NS, Ordering::SeqCst);
+                    return 1;
+                }
                 crate::smp::LATE_PLANT_NS.store(a[3].min(20_000_000), Ordering::SeqCst);
-                crate::smp::send_ipi(h, crate::percpu::IPI_LATE_PLANT);
+                if a[4] == 1 {
+                    crate::smp::TAIL_PLANT_HART.store(a[2].wrapping_add(1), Ordering::SeqCst);
+                } else {
+                    crate::smp::send_ipi(h, crate::percpu::IPI_LATE_PLANT);
+                }
                 1
             }
             _ => {

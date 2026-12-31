@@ -639,6 +639,10 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
     //
     let cause = frame.scause;
     let ready = crate::thread::scheduler_ready();
+    // (T284, OD501: an exception from user mode, a page fault, is the kernel's time as well)
+    if cfg!(feature = "test-knobs") && from_user && ready && cause != 8 && cause >> 63 == 0 {
+        crate::pause::unstamp();
+    }
     if !from_user
         && ready
         && (cause == (1 << 63) | 5 || cause == (1 << 63) | 9)
@@ -726,10 +730,19 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         // The tail takes the lock only when there is something to do under it: a switch a wake asked for, the heap below its mark, or a return that is
         // not quiet (a kill, a stop or a suspend recorded, the thread's space not installed on this hart). What the call touched was committed to the
         // waiters at the end of the call (`call::call_end`), so there is nothing to commit here.
-        if crate::thread::need_resched_pending()
+        let plant = cfg!(feature = "test-knobs") && crate::smp::tail_plant_due();
+        if plant
+            || crate::thread::need_resched_pending()
             || crate::heap::needs_service()
             || !crate::user::return_to_user_is_quiet(entry_epoch)
         {
+            // (T284, OD501: what the tail does is the kernel's time, and no thread's stamp may span it)
+            if cfg!(feature = "test-knobs") {
+                crate::pause::unstamp();
+                if plant {
+                    crate::smp::tail_plant();
+                }
+            }
             crate::user::return_tail(frame);
         }
     } else if from_user && ready && matches!(cause, 12 | 13 | 15) {

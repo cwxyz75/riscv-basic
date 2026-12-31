@@ -427,6 +427,10 @@ pub fn entry_save(frame: &mut TrapFrame) {
     }
     if !light_save(frame) {
         SLOW_SAVES.fetch_add(1, Ordering::Relaxed);
+        // (T284, OD501: the slow save waits for a lock, so no thread's stamp may span it)
+        if cfg!(feature = "test-knobs") {
+            crate::pause::unstamp();
+        }
         // (ORG5: the slow save is the trap's work on the unit, not the call's: what it takes is on the path `fp_slow`)
         let was = crate::census::enter_off(crate::census::path::FP_SLOW);
         // (the negative-control kernel forgets to save: the test that guards the save must then fail)
