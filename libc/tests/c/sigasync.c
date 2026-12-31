@@ -21,6 +21,9 @@
 #include <unistd.h>
 #include <sys/wait.h>
 #include <sys/resource.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/timerfd.h>
 
 #ifndef STANDALONE
 extern void __os_sleep_gap(volatile int *entered, int ms);
@@ -1186,7 +1189,51 @@ static void getopt_blocked(void) {
            ran_blocked, got, drain_after > 0);
 }
 
+static void *signal_then_datagram(void *arg) {
+    nap(100);
+    CHECK(pthread_kill(flusher, SIGUSR1) == 0);
+    nap(100);
+    CHECK(write(*(int *)arg, "hi\n", 3) == 3);
+    return 0;
+}
+
+// Streams on the kinds that are not a pipe or a file fail, wait and restart as `read` and `write` of the kind do (checks alone: no line).
+static void other_kinds(void) {
+    int m = memfd_create("sealed", MFD_ALLOW_SEALING);
+    CHECK(m >= 0 && ftruncate(m, 4096) == 0 && fcntl(m, F_ADD_SEALS, F_SEAL_WRITE) == 0);
+    FILE *f = fdopen(m, "w");
+    CHECK(f != 0 && fputs("x", f) != EOF);
+    errno = 0;
+    CHECK(fflush(f) == EOF && errno == EPERM);
+    fclose(f);
+    int t = timerfd_create(CLOCK_MONOTONIC, 0);
+    f = fdopen(t, "w");
+    CHECK(f != 0 && fputs("12345678", f) != EOF);
+    errno = 0;
+    CHECK(fflush(f) == EOF && errno == EINVAL);
+    fclose(f);
+    int d[2];
+    char line[16];
+    CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, d) == 0);
+    f = fdopen(d[0], "r");
+    CHECK(f != 0);
+    catch(SIGUSR1, SA_RESTART);
+    int before = atomic_load(&usr1s);
+    flusher = pthread_self();
+    pthread_t th;
+    CHECK(pthread_create(&th, 0, signal_then_datagram, &d[1]) == 0);
+    CHECK(fgets(line, sizeof line, f) == line && strcmp(line, "hi\n") == 0);
+    CHECK(atomic_load(&usr1s) == before + 1);
+    CHECK(pthread_join(th, 0) == 0);
+    struct timeval soon = {0, 100000};
+    CHECK(setsockopt(d[0], SOL_SOCKET, SO_RCVTIMEO, &soon, sizeof soon) == 0);
+    errno = 0;
+    CHECK(fgets(line, sizeof line, f) == 0 && errno == EAGAIN && ferror(f));
+    CHECK(fclose(f) == 0 && close(d[1]) == 0);
+}
+
 static void fflush_cases(void) {
+    other_kinds();
     flush_blocked(SA_RESTART);
     flush_blocked(0);
     exit_blocked();

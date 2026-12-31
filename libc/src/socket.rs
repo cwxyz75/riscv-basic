@@ -1110,19 +1110,31 @@ pub unsafe extern "C" fn accept4(
 
 // ---------------------------------------------------------------------------------------------------- data
 
-/// What a `stdio` stream's transfer over `sock` waits on: the object, its bits and the deadline (`SO_SNDTIMEO`, `SO_RCVTIMEO`); `None` for the
-/// kinds that have no one object (the caller asks `poll`).
-pub(crate) fn stream_wait(sock: &SockRef, write: bool) -> Option<(u64, u32, u64)> {
+/// The objects and bits a stream's transfer waits on, how many of the two count, and the deadline.
+pub(crate) type StreamWait = ([(u64, u32); 2], usize, u64);
+
+/// What a `stdio` stream's transfer over `sock` waits on: the objects and their bits (how many of the two count) and the deadline
+/// (`SO_SNDTIMEO`, `SO_RCVTIMEO`), as the socket's own blocking calls; `None` where there is nothing to wait for.
+pub(crate) fn stream_wait(sock: &SockRef, write: bool) -> Option<StreamWait> {
     let (ep, _, ms) = SockObj::half(if write { &sock.tx } else { &sock.rx });
-    let Some(Ep::Stream(st)) = ep.as_deref() else {
-        return None;
+    let (own, shut) = match ep.as_deref() {
+        Some(Ep::Stream(st)) => (
+            match st.link() {
+                Link::Connecting => st.connect_wait(),
+                _ if write => st.write_wait(),
+                _ => st.read_wait(),
+            },
+            None,
+        ),
+        // (a datagram is sent by one call to the stack, which does not wait)
+        Some(Ep::Udp(u)) if !write => (
+            u.recv_wait_with_error(),
+            sock.flags.gate().shut_rd_binding(),
+        ),
+        _ => return None,
     };
-    let (object, mask) = match st.link() {
-        Link::Connecting => st.connect_wait(),
-        _ if write => st.write_wait(),
-        _ => st.read_wait(),
-    };
-    Some((object, mask, deadline_of(ms)))
+    let count = 1 + usize::from(shut.is_some());
+    Some(([own, shut.unwrap_or((0, 0))], count, deadline_of(ms)))
 }
 
 /// A data call on a stream whose connect may still be under way: a blocking call waits for its outcome (a bit of the socket), a nonblocking one does

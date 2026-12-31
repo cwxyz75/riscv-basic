@@ -2514,6 +2514,35 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
     }
 }
 
+/// What a `stdio` stream's transfer over a datagram or sequenced-packet socket waits on, as [`send_msg`] and [`recvv`] do; `Ok(None)`: it has no
+/// end yet.
+pub(crate) fn stream_wait(
+    u: &UnixRef,
+    write: bool,
+) -> Result<Option<crate::socket::StreamWait>, c_int> {
+    let State::Msg(m) = u.state() else {
+        return Ok(None);
+    };
+    let (own, shut, ms) = if write {
+        if m.tx == 0 {
+            return Ok(None);
+        }
+        let mask = sig::WRITABLE | sig::PEER_CLOSED | bits::PEER_SHUT_RD;
+        ((m.tx, mask), None, u.snd_ms.load(Ordering::Relaxed))
+    } else {
+        u.share()?;
+        let mask = sig::READABLE | rx_trusted(&m, u.ty, sig::PEER_CLOSED | bits::PEER_SHUT_WR);
+        let shut = u.flags.gate().shut_rd_binding();
+        ((m.rx, mask), shut, u.rcv_ms.load(Ordering::Relaxed))
+    };
+    let count = 1 + usize::from(shut.is_some());
+    Ok(Some((
+        [own, shut.unwrap_or((0, 0))],
+        count,
+        deadline_of(ms),
+    )))
+}
+
 /// The signals of a message socket's read end that mean something about its peer. On a socket that is not one of a pair (a bound datagram socket) the end's `PEER_CLOSED`
 /// is only the node's holders going away and its user bits are set by any connector, so neither is the end of the messages; on a datagram pair a closed peer is not an end
 /// either (Linux blocks), an explicit `shutdown` of the peer is.

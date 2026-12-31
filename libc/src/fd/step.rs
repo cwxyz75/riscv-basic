@@ -1,7 +1,7 @@
 //! A stream's transfers (T52, `docs/records/notes/t52-stream-locks.md`): [`transfer`] moves what a descriptor will take or give **now** and
 //! runs no handler between the bytes moving and its return; [`wait`] is where handlers run. The caller records the count before it waits.
 
-use alloc::vec::Vec;
+use alloc::sync::Arc;
 use core::ffi::{c_int, c_void};
 
 use stdiocore::Step;
@@ -10,18 +10,31 @@ use super::*;
 
 /// What a transfer that moved nothing waits for.
 pub(crate) enum Wait {
-    /// One object's signals, until a deadline (`u64::MAX`: none).
+    /// Objects' signals, until a deadline (`u64::MAX`: none).
     On {
-        object: u64,
-        mask: u32,
+        items: [(u64, u32); 2],
+        count: usize,
         deadline: u64,
         /// The deadline is a terminal's `VTIME`, whose end is the next transfer's to answer, not an error.
         vtime: bool,
     },
-    /// `poll` of the descriptor: the kinds with no one object to wait on.
+    /// A signalfd's, timerfd's or eventfd's read.
+    Special(Arc<crate::fdkinds::Special>),
+    /// Room in an eventfd's counter.
+    Edge(crate::poll::EdgeWait),
+    /// `poll` of the descriptor: a datagram socket not yet bound.
     Poll { fd: c_int, events: i16 },
     /// A file stream's call was interrupted with nothing moved: the handlers are run.
     Interrupted,
+}
+
+fn on(object: u64, mask: u32, deadline: u64) -> Wait {
+    Wait::On {
+        items: [(object, mask), (0, 0)],
+        count: 1,
+        deadline,
+        vtime: false,
+    }
 }
 
 /// What one stream call keeps of its descriptor between transfers.
@@ -31,12 +44,15 @@ pub(crate) struct State {
     wake: u32,
     /// `VTIME`'s end, counted from the call's first transfer.
     vtime: Option<u64>,
+    /// `SO_SNDTIMEO`'s or `SO_RCVTIMEO`'s end: one for the waits between two transfers that move something, as for one `write` or `read`.
+    deadline: Option<u64>,
 }
 
 const POLLIN: i16 = 1;
 const POLLOUT: i16 = 4;
 const EBADF: c_int = 9;
 const EINTR: c_int = 4;
+const EINVAL: c_int = 22;
 const EIO: c_int = 5;
 const EAGAIN: c_int = 11;
 const ENOTCONN: c_int = 107;
@@ -72,13 +88,30 @@ pub(crate) unsafe fn transfer(
     len: usize,
     st: &mut State,
 ) -> Step<Wait, c_int> {
+    match transfer_once(fd, write, data, len, st) {
+        // (a write that takes none of what it was given and says nothing would be made again for ever)
+        Step::Moved(0) if write && len != 0 => Step::Fail(EIO),
+        r @ Step::Moved(_) => {
+            st.deadline = None;
+            r
+        }
+        r => r,
+    }
+}
+
+///
+/// # Safety
+/// `data` is writable for `len` bytes (a read) or readable (a write).
+unsafe fn transfer_once(
+    fd: c_int,
+    write: bool,
+    data: *mut u8,
+    len: usize,
+    st: &mut State,
+) -> Step<Wait, c_int> {
     let _point = crate::cancel::point();
     let Some(entry) = lookup(fd) else {
         return Step::Fail(EBADF);
-    };
-    let poll = Wait::Poll {
-        fd,
-        events: if write { POLLOUT } else { POLLIN },
     };
     match entry {
         Entry::Stream(s) => {
@@ -97,25 +130,26 @@ pub(crate) unsafe fn transfer(
                 let iov = [[data as u64, len as u64]];
                 match held(|| crate::sig::stream_writev(h, &iov, true, gate.dontwait(true))) {
                     Ok(n) => Step::Moved(n),
-                    Err(EAGAIN) if gate.flags() & NONBLOCK == 0 => Step::Would(Wait::On {
-                        object: h,
-                        mask: rt::abi::signals::WRITABLE
+                    Err(EAGAIN) if gate.flags() & NONBLOCK == 0 => Step::Would(on(
+                        h,
+                        rt::abi::signals::WRITABLE
                             | rt::abi::signals::PEER_CLOSED
                             | rt::abi::signals::WRITE_SHUT,
-                        deadline: gate.snd_deadline(),
-                        vtime: false,
-                    }),
+                        *st.deadline.get_or_insert_with(|| gate.snd_deadline()),
+                    )),
                     Err(e) => Step::Fail(e),
                 }
             } else {
                 let timed = tty
                     && crate::term::TERM_RAWISH.load(Ordering::Relaxed) != 0
                     && crate::term::TERM_VMIN.load(Ordering::Relaxed) == 0;
-                let vtime = *st.vtime.get_or_insert_with(|| {
-                    rt::sys::clock_get()
-                        + u64::from(crate::term::TERM_VTIME.load(Ordering::Relaxed)) * 100
+                let vtime = timed.then(|| {
+                    *st.vtime.get_or_insert_with(|| {
+                        rt::sys::clock_get()
+                            + u64::from(crate::term::TERM_VTIME.load(Ordering::Relaxed)) * 100
+                    })
                 });
-                let r = held(|| read_stream(fd, h, data, len, gate.dontwait(true), pair));
+                let r = held(|| read_stream(fd, h, data, len, gate.dontwait(true), pair, true));
                 if r >= 0 {
                     return Step::Moved(r as usize);
                 }
@@ -123,16 +157,23 @@ pub(crate) unsafe fn transfer(
                 if e != EAGAIN || gate.flags() & NONBLOCK != 0 {
                     return Step::Fail(e);
                 }
-                if timed && rt::sys::clock_get() >= vtime {
+                if vtime.is_some_and(|end| rt::sys::clock_get() >= end) {
                     return Step::Moved(0);
                 }
                 Step::Would(Wait::On {
-                    object: h,
-                    mask: rt::abi::signals::READABLE
-                        | rt::abi::signals::PEER_CLOSED
-                        | rt::abi::signals::WRITE_CLOSED
-                        | st.wake,
-                    deadline: if timed { vtime } else { gate.rcv_deadline() },
+                    items: [
+                        (
+                            h,
+                            rt::abi::signals::READABLE
+                                | rt::abi::signals::PEER_CLOSED
+                                | rt::abi::signals::WRITE_CLOSED
+                                | st.wake,
+                        ),
+                        (0, 0),
+                    ],
+                    count: 1,
+                    deadline: vtime
+                        .unwrap_or_else(|| *st.deadline.get_or_insert_with(|| gate.rcv_deadline())),
                     vtime: timed,
                 })
             }
@@ -156,14 +197,13 @@ pub(crate) unsafe fn transfer(
                 return Step::Fail(e);
             }
             match crate::socket::stream_wait(&s, write) {
-                Some((object, mask, deadline)) => Step::Would(Wait::On {
-                    object,
-                    mask,
-                    deadline,
+                Some((items, count, deadline)) => Step::Would(Wait::On {
+                    items,
+                    count,
+                    deadline: *st.deadline.get_or_insert(deadline),
                     vtime: false,
                 }),
-                None if e == ENOTCONN => Step::Fail(e),
-                None => Step::Would(poll),
+                None => Step::Fail(e),
             }
         }
         Entry::Unix(u) => {
@@ -181,7 +221,19 @@ pub(crate) unsafe fn transfer(
             if r >= 0 {
                 Step::Moved(r as usize)
             } else if crate::errno::get() == EAGAIN && !u.nonblocking() {
-                Step::Would(poll)
+                match crate::unix::stream_wait(&u, write) {
+                    Ok(Some((items, count, deadline))) => Step::Would(Wait::On {
+                        items,
+                        count,
+                        deadline: *st.deadline.get_or_insert(deadline),
+                        vtime: false,
+                    }),
+                    Ok(None) => Step::Would(Wait::Poll {
+                        fd,
+                        events: if write { POLLOUT } else { POLLIN },
+                    }),
+                    Err(e) => Step::Fail(e),
+                }
             } else {
                 Step::Fail(crate::errno::get())
             }
@@ -207,47 +259,45 @@ pub(crate) unsafe fn transfer(
             }
             held(|| f.stream_once(write, data, len))
         }
-        Entry::Special(_) | Entry::Epoll(_) => {
-            // (an eventfd and its like move whole records or nothing: asked first, so that the call does not wait; a copy, so that a
-            // wait another reader makes it has nothing of the caller's in flight)
-            let mut p = crate::poll::PollFd {
-                fd,
-                events: if write { POLLOUT } else { POLLIN },
-                revents: 0,
+        Entry::Special(s) => {
+            // (whole records or nothing, asked for without a wait)
+            let once = || {
+                held(|| {
+                    if write {
+                        s.write_with(core::slice::from_raw_parts(data, len), true)
+                    } else {
+                        s.read_with(data, len, true)
+                    }
+                })
             };
-            let ready = held(|| crate::poll::poll(&mut p, 1, 0));
-            if ready == 0 {
-                return if special_nonblocking(fd) {
-                    Step::Fail(EAGAIN)
-                } else {
-                    Step::Would(poll)
-                };
+            let r = once();
+            if r >= 0 {
+                return Step::Moved(r as usize);
             }
-            let mut copy = Vec::new();
-            if copy.try_reserve_exact(len).is_err() {
-                return Step::Fail(12);
-            }
-            copy.extend_from_slice(core::slice::from_raw_parts(data, len));
-            let r = held(|| {
-                if write {
-                    super::write(fd, copy.as_ptr() as *const c_void, len)
-                } else {
-                    super::read(fd, copy.as_mut_ptr() as *mut c_void, len)
-                }
-            });
-            if r < 0 {
-                return Step::Fail(crate::errno::get());
+            let e = crate::errno::get();
+            if e != EAGAIN || s.nonblock() {
+                return Step::Fail(e);
             }
             if !write {
-                core::ptr::copy_nonoverlapping(copy.as_ptr(), data, (r as usize).min(len));
+                return Step::Would(Wait::Special(s));
             }
-            Step::Moved(r as usize)
+            // (made before the next try, so that no room made since is missed)
+            let room = match s.room_wait() {
+                Ok(w) => w,
+                Err(e) => return Step::Fail(e),
+            };
+            let r = once();
+            if r >= 0 {
+                Step::Moved(r as usize)
+            } else if crate::errno::get() == EAGAIN {
+                Step::Would(Wait::Edge(room))
+            } else {
+                Step::Fail(crate::errno::get())
+            }
         }
+        // (an epoll descriptor is neither read nor written)
+        Entry::Epoll(_) => Step::Fail(EINVAL),
     }
-}
-
-fn special_nonblocking(fd: c_int) -> bool {
-    matches!(lookup(fd), Some(Entry::Special(s)) if s.nonblock())
 }
 
 /// Wait for what a transfer asked for. **Handlers run here.**
@@ -255,11 +305,11 @@ pub(crate) fn wait(on: Wait) -> Result<(), c_int> {
     let _point = crate::cancel::point();
     match on {
         Wait::On {
-            object,
-            mask,
+            items,
+            count,
             deadline,
             vtime,
-        } => match crate::sig::wait_any(&[(object, mask)], deadline, deadline == u64::MAX) {
+        } => match crate::sig::wait_any(&items[..count], deadline, vtime || deadline == u64::MAX) {
             crate::sig::Wait::Ready(_) => Ok(()),
             crate::sig::Wait::Interrupted => Err(EINTR),
             crate::sig::Wait::NoRoom => Err(12),
@@ -267,6 +317,8 @@ pub(crate) fn wait(on: Wait) -> Result<(), c_int> {
             // (the call's own `SO_SNDTIMEO` or `SO_RCVTIMEO` ran out)
             crate::sig::Wait::Timeout => Err(EAGAIN),
         },
+        Wait::Special(s) => s.wait_readable(),
+        Wait::Edge(w) => w.next(),
         Wait::Poll { fd, events } => {
             let mut p = crate::poll::PollFd {
                 fd,
@@ -308,16 +360,19 @@ impl File {
                     match room.after(self.ch, self.stream, r.status, r.a2, at, len) {
                         Ok(true) => continue,
                         Ok(false) => {}
-                        Err(e) => return Step::Fail(stream_err(e.status())),
+                        Err(e) => return Step::Fail(errno_of(stream_err(e.status()))),
                     }
-                    return Step::Fail(self.write_err(r.status));
+                    return Step::Fail(errno_of(self.write_err(r.status)));
                 }
-                return Step::Fail(stream_err(r.status));
+                return Step::Fail(errno_of(stream_err(r.status)));
             }
             let k = r.a1.min(len);
             return if write && k == 0 {
                 Step::Fail(EIO)
             } else {
+                if !write {
+                    super::read_probe();
+                }
                 Step::Moved(k)
             };
         }

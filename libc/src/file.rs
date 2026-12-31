@@ -342,6 +342,8 @@ unsafe fn getc_in(f: *mut File) -> c_int {
 /// As [`flush`].
 pub(crate) unsafe fn scan_stream(f: *mut File, fmt: &[u8]) -> cfmt::scan::Scanned {
     let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    // (a handler run in a read's wait may close the stream: it is not looked at again)
+    let seq = (*f).seq;
     if (*f).ungot >= 0 {
         data.push((*f).ungot as u8);
         (*f).ungot = -1;
@@ -350,6 +352,9 @@ pub(crate) unsafe fn scan_stream(f: *mut File, fmt: &[u8]) -> cfmt::scan::Scanne
         let c = getc_in(f);
         if c != EOF {
             data.push(c as u8);
+        }
+        if (*f).seq != seq {
+            return cfmt::scan::scan(&data, fmt);
         }
     }
     if (*f).rpos < (*f).rlen {
@@ -365,6 +370,12 @@ pub(crate) unsafe fn scan_stream(f: *mut File, fmt: &[u8]) -> cfmt::scan::Scanne
     if r.consumed == data.len() && (*f).flags & F_EOF == 0 && data.len() < 4096 {
         loop {
             let c = getc_in(f);
+            if (*f).seq != seq {
+                if c != EOF {
+                    data.push(c as u8);
+                }
+                return cfmt::scan::scan(&data, fmt);
+            }
             if c == EOF {
                 break;
             }
@@ -591,13 +602,18 @@ fn adopt(n: c_int, fl: u32) -> *mut File {
     let mut list = OPEN.lock();
     list.seq += 1;
     // SAFETY: `p` is ours, fresh or off the free list, of the right size and alignment (a walk that still holds it reads its `seq` under the
-    // lock); the old head is a live registered FILE (changed only under the lock).
+    // lock); a record off the list has its buffer, or none; the old head is a live registered FILE (changed only under the lock).
     unsafe {
+        let (buf, cap) = if spare.is_null() {
+            (core::ptr::null_mut(), 0)
+        } else {
+            ((*p).buf, (*p).cap)
+        };
         p.write(File {
             fd: n,
             flags: fl | F_HEAP,
-            buf: core::ptr::null_mut(),
-            cap: 0,
+            buf,
+            cap,
             rpos: 0,
             rlen: 0,
             wlen: 0,
@@ -674,7 +690,8 @@ pub unsafe extern "C" fn fclose(f: *mut File) -> c_int {
     }
     let n = (*f).fd;
     if (*f).flags & F_HEAP != 0 {
-        let buf = {
+        // (the record keeps its buffer: `fflush(NULL)` or `exit` in another thread may be writing from it)
+        {
             let mut list = OPEN.lock();
             let (prev, next) = ((*f).prev, (*f).next);
             if prev.is_null() {
@@ -689,9 +706,7 @@ pub unsafe extern "C" fn fclose(f: *mut File) -> c_int {
             (*f).wlen = 0;
             (*f).next = list.free;
             list.free = f;
-            core::mem::replace(&mut (*f).buf, core::ptr::null_mut())
-        };
-        crate::stdlib::free(buf as *mut c_void);
+        }
     }
     // (last, with the record closed: a handler may run in the close, and may leave from it)
     fd::close(n);
