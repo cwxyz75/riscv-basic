@@ -76876,6 +76876,42 @@ fn scheduling_calls_obey_the_jobs_priority_limit() -> Outcome {
     Ok(())
 }
 
+/// Frame pointers (`libc/tests/c/trace.c`): a walk from a handler's context, raised and interrupting a loop, names the callers; a chain that
+/// leads nowhere ends the walk.
+fn a_walk_of_frame_records_names_the_callers() -> Outcome {
+    let (code, out) = ctest_case_out(&[b"ctest", b"trace"], u64::MAX, None, true, true)?;
+    if code != 0 || !out.ends_with(b"\ntrace: 0 failures\n") {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "ctest trace");
+    Ok(())
+}
+
+/// A panic three calls deep in a user program: its exit code here, and its `##TRACE` line, which `scripts/os_boot_test.py` names and checks (and
+/// without which it fails the boot).
+fn a_panic_prints_a_backtrace() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let image =
+        rt::spawn::read_bytes(bi, off, len).ok_or_else(|| detail("read the hello image"))?;
+    let startup = Startup::with(&[b"hello", b"trace"], &[], &[], &[])
+        .unwrap()
+        .encode_inline()
+        .map_err(|_| msg_at(line!()))?;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let p = rt::spawn::spawn_in(&image, &startup, &[], j).map_err(|_| msg_at(line!()))?;
+    wait_ended(p, 30_000)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        101,
+        "the panic's exit code"
+    );
+    sys::handle_close(p);
+    sys::handle_close(j);
+    Ok(())
+}
+
 /// SGN4, SGN8, SGN12: the Open POSIX Test Suite's signal cases (`pts.signals.list`), each in a forked child: every one passes, by its own
 /// verdict. They run in two halves (every other case), each a test of its own in its own boot (TESTING.md, Budgets); `ran` is the number of
 /// cases of the half, so that a case lost from the list or the build fails.
@@ -85380,6 +85416,8 @@ pub fn app_main() -> i32 {
             scheduling_calls_obey_the_jobs_priority_limit,
         ),
         ("open_posix_scheduling_cases_pass", open_posix_scheduling_cases_pass),
+        ("a_walk_of_frame_records_names_the_callers", a_walk_of_frame_records_names_the_callers),
+        ("a_panic_prints_a_backtrace", a_panic_prints_a_backtrace),
         ("alarm_stops_a_loop", alarm_stops_a_loop),
         ("a_step_of_the_clock_wakes_an_absolute_sleeper_on_time", a_step_of_the_clock_wakes_an_absolute_sleeper_on_time),
         ("the_wall_clock_costs_no_system_call", the_wall_clock_costs_no_system_call),
