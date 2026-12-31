@@ -72355,7 +72355,13 @@ fn a_signal_between_the_check_and_the_sleep_is_not_lost() -> Outcome {
 
 /// SGN4: a sleeping `read` and a contended `pthread_mutex_lock` take no lock of the list of the process's waiters.
 fn a_sleeping_read_and_a_contended_mutex_take_no_sleep_list() -> Outcome {
-    sigasync_case(b"count", "a sleeping read and a contended lock slept: 1\n")
+    sigasync_case(b"count", "a sleeping read and a contended lock slept: 1\n")?;
+    // (a `sigwait` whose signal thread is refused hears a `kill` of its own process)
+    sigasync_case(
+        b"deaf",
+        "a sigwait with no signal thread heard a kill of its own process, asleep: 1\n\
+         a sigwait with no signal thread heard a kill of its own process, before it slept: 1\n",
+    )
 }
 
 /// SGN4: `pthread_kill`, `tgkill`, process signals, `sigsuspend`, `ppoll`, `pselect`, `alarm` and `signalfd` as on Linux (`sigasync.expected`).
@@ -72612,7 +72618,7 @@ fn ctest_case_bundle(
     // (who is at the other end of a socket is the process server's to say: SGN7)
     let pids = match (args.get(1), args.get(2)) {
         (Some(&b"scm") | Some(&b"exec") | Some(&b"sigrt"), _)
-        | (_, Some(&b"abandoned") | Some(&b"lostspawn")) => Some(PidRig::start()?),
+        | (_, Some(&b"abandoned") | Some(&b"lostspawn") | Some(&b"deaf")) => Some(PidRig::start()?),
         _ => None,
     };
     let mut reservation = match &pids {
