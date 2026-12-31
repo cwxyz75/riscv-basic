@@ -1049,6 +1049,29 @@ fn cpu_spinner(arg: usize) {
 /// the emulator arrives within a few hundred microseconds of the programmed time; this is several times that, for a loaded host.
 const CPU_TIMER_LATE_MAX: u64 = 4 * MS;
 
+/// What the first window of a case may be late beyond the bound: the emulator's translation of the path (over twice the largest seen).
+const CPU_TIMER_TRANSLATE_MAX: u64 = 8 * MS;
+
+/// The lateness a case's window may have: the bound, and in its first window the translation on top.
+fn cpu_window_max(bound: u64, translated: bool) -> u64 {
+    if translated {
+        bound
+    } else {
+        bound + CPU_TIMER_TRANSLATE_MAX
+    }
+}
+
+/// Say that a case's first window was over the bound, so that what it was excused is in the log.
+fn say_first_window(late: u64, bound: u64, gap_us: u64, paused_us: u64) {
+    use core::fmt::Write as _;
+    if late > bound {
+        let _ = writeln!(
+            crate::console::Console,
+            "cpu timers: a first window (translation, OD505) was {late} ns late; longest gap {gap_us} us, host paused {paused_us} us"
+        );
+    }
+}
+
 /// Say that a window is taken again because its clock had passed the deadline at the arming (test kernels' serial line).
 fn say_passed_at_arming(passed: u32) {
     use core::fmt::Write as _;
@@ -1064,11 +1087,12 @@ const PASSED_AT_ARMING_MAX: u32 = 3;
 
 /// Round one of the CPU timers' check, on hart `h`: a thread pinned to it spins and a timer on its CPU clock must fire within the bound.
 ///
-/// The first window of each case is taken and **not judged for lateness** (it must still fire, and not early). The emulator keys its
-/// translated code on the hart's vector configuration (`vtype`, `vl`), with the vector unit off or on: the first pass of the expiry
-/// under a configuration it has not seen there translates the whole path anew, 2 to 3 ms on a loaded host, which the spinner's CPU
-/// clock is charged, with no hart stopped and no interrupt late for any witness to see (T284, OD504). The window that is judged runs
-/// on the same hart, with the same configuration, over code already translated. Hardware has no such cost.
+/// The first window of each case is **not held to the bound** (it must still fire, and not early). The emulator keys its translated
+/// code on the hart's vector configuration (`vtype`, `vill`, whether `vl` is the maximum), with the vector unit off or on: the first
+/// pass of the expiry under a configuration it has not seen there translates the whole path anew, 2 to 3.6 ms on a loaded host, which
+/// the spinner's CPU clock is charged, with no hart stopped and no interrupt late for any witness to see (T284, OD505). It is held
+/// to `CPU_TIMER_TRANSLATE_MAX` more than the bound, and says so when it is over the bound. The window after it, on the same
+/// hart and configuration, over code already translated, is held to the bound. Hardware has no such cost.
 /// `plant`: the hart's inter-hart interrupt handler is held that long (ns) with interrupts off as the timer is armed, so that the kernel is late.
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn thread_cpu_timer_round(h: usize, plant: Option<u64>) -> Result<(), String> {
@@ -1125,15 +1149,12 @@ fn thread_cpu_timer_round(h: usize, plant: Option<u64>) -> Result<(), String> {
             ));
         }
         let at = seen_here.load(Ordering::SeqCst);
-        if !translated && at >= deadline {
-            translated = true;
-            continue;
-        }
         // (T345: the spinner is charged the time the host did not run its hart, so what its own hart was paused inside the window comes off the lateness; a
         // hart taken late by the host once, 4.4 ms of 5.65 ms late, is not two harts, which is all the retake below excuses)
         let own_pause_ns = crate::pause::paused_on(h, n0, n1) * 1000;
-        let bad =
-            at < deadline || at - deadline - own_pause_ns.min(at - deadline) > CPU_TIMER_LATE_MAX;
+        let late = at.saturating_sub(deadline);
+        let bad = at < deadline
+            || late - own_pause_ns.min(late) > cpu_window_max(CPU_TIMER_LATE_MAX, translated);
         let pause = match crate::pause::covering(n0, n1, CPU_TIMER_LATE_MAX / 1000) {
             kcore::pause::Cover::Pause { hart, late_us } => Some((hart, late_us)),
             _ => None,
@@ -1176,6 +1197,17 @@ fn thread_cpu_timer_round(h: usize, plant: Option<u64>) -> Result<(), String> {
                 n1.saturating_sub(n0) / 1000,
                 CPU_GAP[h].load(Ordering::SeqCst) / 1000
             ));
+        }
+        if !translated {
+            translated = true;
+            passed = 0;
+            say_first_window(
+                late,
+                CPU_TIMER_LATE_MAX,
+                CPU_GAP[h].load(Ordering::SeqCst) / 1000,
+                own_pause_ns / 1000,
+            );
+            continue;
         }
         break;
     }
@@ -1271,7 +1303,7 @@ fn cpu_timer_rounds() -> Result<(), String> {
             ));
         }
         let mut passed = 0;
-        let mut translated = false; // (as in the thread round: the process clock's expiry is a path of its own)
+        let mut translated = false; // (the process clock's expiry is a path of its own; its spinners are not pinned)
         loop {
             let t = probe::make().map_err(|e| format!("timer_create: {e:?}"))?;
             CPU_WATCH.store(false, Ordering::SeqCst);
@@ -1309,16 +1341,13 @@ fn cpu_timer_rounds() -> Result<(), String> {
                 ));
             }
             let total: u64 = (0..n).map(|h| CPU_SEEN[h].load(Ordering::SeqCst)).sum();
-            if !translated && total >= deadline {
-                translated = true;
-                continue;
-            }
             // (the threads read their figures one after another, each after the expiry: the sum is never below the deadline)
             // (T345: each thread is charged what the host did not run its hart for, so the pauses of the harts come off the lateness)
             let paused_ns = crate::pause::paused_in(n0, n1) * 1000;
             let bound = n as u64 * CPU_TIMER_LATE_MAX;
+            let late = total.saturating_sub(deadline);
             let bad =
-                total < deadline || total - deadline - paused_ns.min(total - deadline) > bound;
+                total < deadline || late - paused_ns.min(late) > cpu_window_max(bound, translated);
             let pause = match crate::pause::covering(n0, n1, CPU_TIMER_LATE_MAX / 1000) {
                 kcore::pause::Cover::Pause { hart, late_us } => Some((hart, late_us)),
                 _ => None,
@@ -1365,6 +1394,13 @@ fn cpu_timer_rounds() -> Result<(), String> {
                     (0..n).map(|h| crate::pause::paused_on(h, n0, n1)).collect::<alloc::vec::Vec<_>>(),
                     (0..n).map(|h| CPU_SEEN_AT[h].load(Ordering::SeqCst).saturating_sub(n0) / 1000).collect::<alloc::vec::Vec<_>>()
                 ));
+            }
+            if !translated {
+                translated = true;
+                passed = 0;
+                let gap = (0..n).map(|h| CPU_GAP[h].load(Ordering::SeqCst)).max();
+                say_first_window(late, bound, gap.unwrap_or(0) / 1000, paused_ns / 1000);
+                continue;
             }
             return Ok(());
         }
