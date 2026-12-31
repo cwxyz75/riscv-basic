@@ -703,3 +703,11 @@ It changes item 6 of the amendment of 2026-12-20 and adds to Q12.
 4. **Q12.** "standard input, output and error" in Q12 are descriptors 0, 1 and 2 as the starter gave them. An open file or directory a
    program inherits may lie outside what its namespace can name: the starter, who could reach it, opened it and gave that one open thing
    (item 7 of the amendment of 2026-12-20). The namespace bounds what a program can open by name; it does not bound what it is handed.
+
+## Amendment 2026-12-31: a signal handler's context inside a C library call — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-31**: shown the paragraph below, with the one remaining difference from Linux explained (code that a handler sent elsewhere out of a waiting call cannot come back to that call), and asked to approve it, the owner answered "The USER-VIEW-SPEC paragraph change is approved." The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It adds to "Delivery is in user space" in item 1 of the amendment of 2026-12-20 (third), after "and changes the handler made to its `ucontext` count.":
+
+> A signal that finds its thread inside a C library call is delivered by that thread, at the call's end or in its wait, and its context is then of a point inside the library, as on Linux for a signal that interrupts a system call. Every change the handler makes to it counts. A handler that changes the `pc` of a context taken in a wait leaves that call for good, as `siglongjmp` does; resuming that context later ends the process with a named line.
