@@ -44,6 +44,7 @@ mod psync;
 mod ptimer;
 mod random;
 mod reactor;
+mod sched;
 mod search;
 mod setjmp;
 mod sig;

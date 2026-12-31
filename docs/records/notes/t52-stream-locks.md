@@ -219,7 +219,7 @@ With the lock:
 
 ## The owner's decisions
 
-Approved ("Yes, build it"). The decision entry is OD502.
+Approved ("Yes, build it"). The decision entry is OD503.
 
 - One recursive lock per `FILE` (CONCURRENCY rule 5).
 - At `exit` and `fflush(NULL)` a stream whose owner only waits for input is skipped; otherwise the walk waits.

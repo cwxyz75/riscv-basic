@@ -69,8 +69,9 @@ enum Clock {
 enum Notify {
     Signal(c_int),
     ThreadId(c_int, u64),
-    /// `SIGEV_THREAD`: the function, and the new thread's stack size (0: the default).
-    Thread(extern "C" fn(usize), u64),
+    /// `SIGEV_THREAD`: the function, the new thread's stack size (0: the default), and its base priority and round-robin bit: the attribute
+    /// object's where it asks for its own, else those of the thread that made the timer.
+    Thread(extern "C" fn(usize), u64, (u8, bool)),
     /// `SIGEV_NONE`.
     Quiet,
     /// The hard CPU limit: the process is killed.
@@ -319,9 +320,9 @@ extern "C" fn notify_thread(arg: *mut c_void) -> *mut c_void {
 }
 
 /// Run `f(value)` on a thread made for it (detached, every signal blocked: the notifier's mask, which it inherits).
-fn spawn_notify(f: extern "C" fn(usize), value: usize, stack: u64) {
+fn spawn_notify(f: extern "C" fn(usize), value: usize, stack: u64, sched: (u8, bool)) {
     let arg = alloc::boxed::Box::into_raw(alloc::boxed::Box::new((f, value)));
-    if !crate::thread::start_detached(notify_thread, arg.cast(), stack) {
+    if !crate::thread::start_detached(notify_thread, arg.cast(), stack, sched) {
         // (no room for a thread: this expiry's notification is lost, as on Linux)
         // SAFETY: no thread took the box.
         drop(unsafe { alloc::boxed::Box::from_raw(arg) });
@@ -341,13 +342,13 @@ extern "C" fn notifier(_arg: usize, _tid: usize) -> ! {
             .list
             .iter_mut()
             .find_map(|t| match t.notify {
-                Notify::Thread(f, stack) if core::mem::take(&mut t.due) => {
-                    Some((f, t.value, stack))
+                Notify::Thread(f, stack, sched) if core::mem::take(&mut t.due) => {
+                    Some((f, t.value, stack, sched))
                 }
                 _ => None,
             });
         match next {
-            Some((f, value, stack)) => spawn_notify(f, value, stack),
+            Some((f, value, stack, sched)) => spawn_notify(f, value, stack, sched),
             None => {
                 drop(quiet);
                 drop(entry);
@@ -962,7 +963,12 @@ pub unsafe extern "C" fn timer_create(
                 let attr = e.un[1] as *const crate::thread::Attr;
                 // SAFETY: the caller's attribute object, or null.
                 let stack = unsafe { crate::thread::stack_size_of(attr) };
-                Notify::Thread(f, stack)
+                // SAFETY: as above.
+                let explicit = unsafe { crate::thread::explicit_sched_of(attr) };
+                match crate::sched::for_a_thread(explicit) {
+                    Ok(sched) => Notify::Thread(f, stack, sched),
+                    Err(e) => return fail(e),
+                }
             }
             _ => return fail(EINVAL),
         },

@@ -70,10 +70,15 @@ static int run_one(const char *self, const char *name) {
  * with `ctest pts fork`; the shell test runs the others with `ctest pts`, and the process-shared group (OF5: the `pthread_*` and `sem_*` directories named by
  * `pts.pshared.list`) with `ctest pts pshared`. The signal and cancellation group (SGN4, SGN12: the directories `pts.signals.list` names) runs in the suite too,
  * with `ctest pts signals I N` (part I of N); its oracle is each case's own verdict, what a case prints being in part a time. The cases that `exec`
- * another program run in the shell test, which has programs to run, with `ctest pts programs`. */
-enum { G_MAIN, G_FORK, G_PSHARED, G_SIGNALS, G_TIMERS, G_PROGRAMS };
+ * another program run in the shell test, which has programs to run, with `ctest pts programs`. The scheduling group (`pts.sched.list`) runs in the
+ * suite, in a job that may set any priority, with `ctest pts sched`; its oracle too is each case's own verdict. */
+enum { G_MAIN, G_FORK, G_PSHARED, G_SIGNALS, G_TIMERS, G_PROGRAMS, G_SCHED };
 
 static int group_of(const char *name) {
+    /* (the scheduling group, `pts.sched.list`, some of whose cases are of directories of other groups) */
+    if (strncmp(name, "sched_", 6) == 0 || strstr(name, "schedp") != NULL || strncmp(name, "pthread_attr_", 13) == 0 || strcmp(name, "fork/17-1") == 0
+        || strcmp(name, "pthread_rwlock_rdlock/2-1") == 0 || strcmp(name, "pthread_rwlock_rdlock/2-2") == 0)
+        return G_SCHED;
     if (strcmp(name, "sigaltstack/9-1") == 0 || strcmp(name, "timer_create/9-1") == 0) return G_PROGRAMS;
     /* (`sig*`: `signal`, `sigaction`, `sigaltstack`, `sigpending`, `sigprocmask`, `sigqueue`, `sigsuspend`, `sigtimedwait`, `sigwait`, `sigwaitinfo`) */
     if (strncmp(name, "sig", 3) == 0 || strncmp(name, "kill", 4) == 0 || strncmp(name, "pthread_kill/", 13) == 0
@@ -264,20 +269,23 @@ static int kind_of(const char *name) {
 /* The signal group (SGN4, SGN12): part `part` of `parts` (every `parts`th case), up to `TOGETHER` at once: its cases signal themselves and
  * their own children, and mostly sleep. */
 static void wait_one(const struct pts_case **cases, pid_t *pids, int *n, int *passed);
-static void run_signals(int part, int parts, int *passed, int *ran) {
+static void run_signals(int group, int part, int parts, int *passed, int *ran) {
     const struct pts_case *cases[TOGETHER];
     pid_t pids[TOGETHER];
     int n = 0, at = 0;
     for (int i = 0; i < pts_ncases; i++) {
         const struct pts_case *c = &pts_cases[i];
-        if (group_of(c->name) != G_SIGNALS || at++ % parts != part) continue;
-        while (n == TOGETHER) wait_one(cases, pids, &n, passed);
+        if (group_of(c->name) != group || at++ % parts != part) continue;
+        /* (these fork a spinning real-time child for every hart: nothing else of the group runs beside them) */
+        int alone = strcmp(c->name, "sched_setparam/2-1") == 0 || strcmp(c->name, "sched_setparam/2-2") == 0;
+        while (n == TOGETHER || (alone && n > 0)) wait_one(cases, pids, &n, passed);
         printf("%s: start\n", c->name);
         (*ran)++;
         pid_t pid = start_forked(c);
         if (pid < 0) continue;
         cases[n] = c;
         pids[n++] = pid;
+        while (alone && n > 0) wait_one(cases, pids, &n, passed);
     }
     while (n > 0) wait_one(cases, pids, &n, passed);
 }
@@ -355,7 +363,9 @@ int pts_test(int argc, char **argv) {
     /* (the signal group runs in forked children too: the suite has no shell to ask) */
     int signals = argc > 2 && strcmp(argv[2], "signals") == 0;
     int timers = argc > 2 && strcmp(argv[2], "timers") == 0;
-    if (forks || signals || timers) {
+    /* (the scheduling group runs as the signal group does: forked children, up to ten at once, one part) */
+    int sched = argc > 2 && strcmp(argv[2], "sched") == 0;
+    if (forks || signals || timers || sched) {
         /* (the cases of these groups run in children forked from this program and inherit its stream. Its buffering is set here, before anything
          * is written: `setvbuf` on a stream already written to is undefined, and after it glibc wrote a case's first line out early, so one
          * printed before its own `fork` came out once where the buffer's copy comes out twice. The runner flushes before every fork and after
@@ -366,13 +376,14 @@ int pts_test(int argc, char **argv) {
     int want = forks ? G_FORK : argc > 2 && strcmp(argv[2], "pshared") == 0 ? G_PSHARED : argc > 2 && strcmp(argv[2], "programs") == 0 ? G_PROGRAMS : G_MAIN;
     int passed = 0, ran = 0;
     if (timers) run_timers(argc > 3 ? argv[3] : "wide", &passed, &ran);
-    if (signals) run_signals(argc > 4 ? atoi(argv[3]) : 0, argc > 4 ? atoi(argv[4]) : 1, &passed, &ran);
+    if (signals) run_signals(G_SIGNALS, argc > 4 ? atoi(argv[3]) : 0, argc > 4 ? atoi(argv[4]) : 1, &passed, &ran);
+    if (sched) run_signals(G_SCHED, 0, 1, &passed, &ran);
     struct aside *aside = NULL;
-    if (want == G_PSHARED && !timers && !signals) {
+    if (want == G_PSHARED && !timers && !signals && !sched) {
         aside = calloc((size_t)pts_ncases, sizeof *aside);
         if (aside) run_aside(argv[0], aside); /* (without the memory for the table they run in sequence) */
     }
-    for (int i = 0; i < pts_ncases && !timers && !signals; i++) {
+    for (int i = 0; i < pts_ncases && !timers && !signals && !sched; i++) {
         const struct pts_case *c = &pts_cases[i];
         if (group_of(c->name) != want) continue;
         ran++;
