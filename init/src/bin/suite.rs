@@ -8631,7 +8631,11 @@ fn killing_one_process_leaves_other_harts_quiet() -> Outcome {
         }
     }
     nap(10)?; // (the spinners are running)
-    process_started_and_blocked(p)?;
+    if let Err(e) = process_started_and_blocked(p) {
+        disband(&mut spinners); // (they would hold the other harts for the rest of the suite)
+        sys::process_kill(p, -7);
+        return Err(e);
+    }
     let (k0, f0) = (all(316, harts), all(317, harts));
     let r = (|| -> Outcome {
         ensure_eq!(st(sys::process_suspend(p)), Some(S::Ok), "stop P");
@@ -14342,7 +14346,7 @@ fn started_and_blocked(t: u64) -> Outcome {
     settled(|| sys::thread_cpu_ns(t).a1 as u64, "the thread")
 }
 
-/// Every thread of process `p` has run and is blocked, as `started_and_blocked` says of one thread.
+/// Process `p` has run and none of its threads is running, as `started_and_blocked` says of one thread (the callers' processes have one).
 fn process_started_and_blocked(p: u64) -> Outcome {
     settled(|| sys::process_cpu_ns(p).a1 as u64, "the process")
 }
