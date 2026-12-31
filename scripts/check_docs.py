@@ -1030,15 +1030,17 @@ def check_scope_imports():
 
 
 # HR1 (OD499, INVARIANTS C3b): a wake that was collected is made before the next preemption point. A function that holds a call's context takes it with
-# `cx.window()`, which makes them first. A raw `irq::window()` or `slice_point()` in kernel/src/user is for code where no answer with wakes on it can be live, or
-# whose caller made them: the count per file is the audited one, so a new one is looked at.
+# `cx.window()`, which makes them first. A raw `irq::window()` or `slice_point()` in kernel/src is for code where no answer with wakes on it can be live, or
+# whose caller made them: the count per file is the audited one, so a new one is looked at. It is a count of those two names, not a proof: a renamed import, a
+# swap inside one file and the other points a thread stops at (`switch_point`, `preempt_point`, a sleep) pass it; the debug kernel's check covers those on the
+# paths a test drives.
 WINDOW_RE = re.compile(r"\birq::window\b|(?<!fn )\bslice_point\b(?=\()")
 WINDOWS = {
-    "kernel/src/arch/riscv64/iommu.rs": (1, "`DevCx::relax`: a domain's end settles nothing before it (by reading)"),
+    "kernel/src/arch/riscv64/iommu.rs": (1, "the IOMMU builder's `relax`: a domain's create, map, grant and end collect no wake before it (by reading)"),
     "kernel/src/deferred.rs": (3, "the deferred workers, between two units; no call's answer"),
     "kernel/src/kmem.rs": (1, "`LazyJobs::step_point`: the ledger's long walks (swap maps, job walks); the one caller after a wake drains first (`ipc.rs` `before_step`)"),
     "kernel/src/ledger.rs": (1, "`debug_stat` 230's wait for a still moment"),
-    "kernel/src/vmofam.rs": (2, "the family drain (`help_drain`, the memory worker): run after a refused call's end, or with no call"),
+    "kernel/src/vmofam.rs": (2, "the family drain (`help_drain`, the memory worker): run after the call's wakes are made (`wake_own`), or with no call"),
     "kernel/src/user/call.rs": (3, "`CallCx::window` itself; a section taken before the call collected anything; `pay`'s slice, whose step made its wakes"),
     "kernel/src/user/calls.rs": (7, "the range walks, which run over a session with no call answer; `slice_point` itself"),
     "kernel/src/user/collector.rs": (2, "the collector: every unit's wakes are made in its own section"),

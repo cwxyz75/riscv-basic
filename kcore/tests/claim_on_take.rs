@@ -1,5 +1,5 @@
-//! HR1 (INVARIANTS C3b): what a read that copies with no lock held has claimed when its copy starts. A writer waiting on the end is claimed at the read's
-//! **commit**, after the copy. A **port's** waiter can be claimed at the **take**: the take changes the end's word, a port bound to the end is told, and
+//! HR1 (INVARIANTS C3b): what a read that copies with no lock held has claimed when its copy starts. For a read that copies first and commits after (the held channel read, the socket read), a writer waiting on the end is claimed
+//! at the **commit**, after the copy. A **port's** waiter can be claimed at the **take**: the take changes the end's word, a port bound to the end is told, and
 //! its rule wakes a waiter it owed one (a woken waiter that has left and not polled yet). The copy has preemption points, so the kernel makes what the take
 //! collected first (`kernel/src/user/hot.rs` `wake_before_copy`).
 
