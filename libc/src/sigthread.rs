@@ -1285,7 +1285,10 @@ fn push(
     target.frames.fetch_add(1, Ordering::Relaxed);
     // (what lies under the handler, which a jump out of one further in leaves standing: `sig.rs`)
     target.handler_base.store(
-        target.nparked.load(Ordering::Relaxed) | target.calling.load(Ordering::Relaxed) << 8,
+        crate::sig::under_handler(
+            target,
+            target.cancel.load(Ordering::SeqCst) & crate::cancel::POINT != 0,
+        ),
         Ordering::Relaxed,
     );
     // (a wait that a handler runs in ends, run by a frame or by the thread itself: `poll.rs`)
@@ -1540,7 +1543,7 @@ extern "C" fn restore(frame: *const u8) -> ! {
     let whole = unsafe { core::slice::from_raw_parts(frame, sigframe::frame_size(vlenb())) };
     if let Some((trailer, pc)) = sigframe::left_at(whole, vlenb()) {
         if trailer.call != 0 && pc != trailer.pc {
-            crate::sig::leave_server_call(trailer.call as usize);
+            crate::sig::leave_server_call(trailer.call as usize, trailer.base);
         }
     }
     a.busy.store(1, Ordering::Release);

@@ -487,6 +487,29 @@ extern "C" fn __os_sigsetjmp_mask(env: *mut u64, save: c_int) -> *mut u64 {
 
 // ---- blocking calls ----
 
+/// In `SignalState::handler_base`: a cancellation point's call lies under the handler.
+const UNDER_POINT: u32 = 1 << 9;
+
+/// `handler_base` for a handler that is about to run: the calls parked, whether a call's frames are there, and whether that call is a
+/// cancellation point (`point`).
+pub(crate) fn under_handler(me: &SignalState, point: bool) -> u32 {
+    me.nparked.load(Ordering::Relaxed)
+        | me.calling.load(Ordering::Relaxed) << 8
+        | if point { UNDER_POINT } else { 0 }
+}
+
+/// A handler's changed `pc` has left a call for good: its cancellation marks go, and the one of the call under the handler around it
+/// (`base`, as `handler_base`) stands.
+fn unmark(me: &SignalState, base: u32) {
+    me.cancel.fetch_and(
+        !(crate::cancel::POINT | crate::cancel::ACTING),
+        Ordering::SeqCst,
+    );
+    if base & UNDER_POINT != 0 {
+        me.cancel.fetch_or(crate::cancel::POINT, Ordering::SeqCst);
+    }
+}
+
 /// A server call that a handler's frame of the signal thread may be taken in: what is under it, and whether a handler's changed `pc`
 /// left it. In the frame of [`block_on`], and set by the thread itself before its registers go anywhere: code that comes back into the call
 /// after the stack was used again finds garbage in every frame it returns through, as on Linux.
@@ -498,19 +521,14 @@ pub(crate) struct ServerCall {
 
 /// A handler's frame taken in the server call recorded at `call` goes back with another `pc`: the call is left for good, and its marks with
 /// it. No heap, no lock.
-pub(crate) fn leave_server_call(call: usize) {
+pub(crate) fn leave_server_call(call: usize, base: u32) {
     let me = me();
     // SAFETY: the address of a `ServerCall` in a frame of this thread's `block_on`, which the handler's frame was taken in.
     let call = unsafe { &*(call as *const ServerCall) };
     call.left.store(true, Ordering::SeqCst);
     me.nparked.fetch_min(call.nparked, Ordering::SeqCst);
     me.calling.store(call.calling, Ordering::SeqCst);
-    let gone = if call.calling == 0 {
-        crate::cancel::POINT | crate::cancel::ACTING
-    } else {
-        crate::cancel::ACTING
-    };
-    me.cancel.fetch_and(!gone, Ordering::SeqCst);
+    unmark(me, base);
 }
 
 fn ran_of(me: &SignalState) -> Ran {
@@ -1865,7 +1883,7 @@ fn run_caught(
     let in_call = me.in_call.swap(0, Ordering::SeqCst);
     let base = me.handler_base.load(Ordering::Relaxed);
     me.handler_base.store(
-        me.nparked.load(Ordering::Relaxed) | me.calling.load(Ordering::Relaxed) << 8,
+        under_handler(me, point & crate::cancel::POINT != 0),
         Ordering::Relaxed,
     );
     let mut said = put_back;
@@ -1945,13 +1963,9 @@ fn run_caught(
     if let Some(left) = left {
         left.set(true);
         left_by_context();
-    } else if calling == 0 {
-        // (the call that ends here was a cancellation point, if it was one: the code gone to is not in it. With a server call under a
-        // handler's frame the mark may be that call's, which goes on as the handler returns)
-        me.cancel.fetch_and(
-            !(crate::cancel::POINT | crate::cancel::ACTING),
-            Ordering::SeqCst,
-        );
+    } else {
+        // (the call that ends here is not where the thread goes: the mark left is that of what lies under)
+        unmark(me, base);
     }
     // (the return through the signal thread delivers what has a handler; what ends the program by default is acted on here)
     end_if_due(now);
@@ -1982,12 +1996,12 @@ fn left_by_context() {
     let parked = (base & 0xff).min(me.nparked.load(Ordering::Relaxed));
     let mut env: crate::setjmp::JmpBuf = [0; crate::setjmp::JMP_BUF_WORDS];
     env[PARKED_WORD] = u64::from(parked) | u64::from(base) << 16 | u64::from(frames) << 32;
-    // (at no cancellation point; the mask is as the context said. Depth 1 and not 0: no other signal is delivered before the changed
+    // (the cancellation point of a call under an outer handler stays; the mask is as the context said. Depth 1 and not 0: no other signal is delivered before the changed
     // `pc` is gone to, where the return delivers the next one, so that what its handler's context says is not written over)
-    // (a server call under an outer handler's frame goes on: its cancellation point stays)
-    let point = base >> 8 != 0 && me.cancel.load(Ordering::SeqCst) & crate::cancel::POINT != 0;
-    env[DEPTH_WORD] =
-        1 | u64::from(base >> 8) << 32 | u64::from(point) << 33 | u64::from(nest) << 34;
+    env[DEPTH_WORD] = 1
+        | u64::from(base >> 8 & 1) << 32
+        | u64::from(base & UNDER_POINT != 0) << 33
+        | u64::from(nest) << 34;
     __os_longjmp_mark(env.as_ptr());
 }
 
