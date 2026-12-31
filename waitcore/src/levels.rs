@@ -6,18 +6,21 @@
 //!
 //! The rules:
 //! 1. **A handler returns to its context** (`pc` and `sp` as taken): the words are those the context was taken with, plus the
-//!    handler's mark in the call's history.
+//!    handler's mark in the call's history, and with the mask its context now says, if the code under it is in a wait that puts
+//!    one back.
 //! 2. **A handler returns elsewhere** ([`handler_returns`]), in this order: to the context of a handler further down the chain (a
 //!    switch: that context's words, with both handlers' marks, and the calls passed are left); else, if the context was taken in a
 //!    wait, past that call, which is left for good, with the words its record holds; else, if it was taken inside a library function,
 //!    `sp` is unchanged and the new `pc` is at most [`STEP`] bytes ahead, on in that function; else the program's code, with what was
-//!    under the context.
+//!    under the context. Where it goes past a call or to the program's code, what is gone below is healed at once, while the records
+//!    are all there to read.
 //! 3. **A wait that returns** puts back the words it found, but the call's history; its code, however control came to it, first
 //!    looks whether the call was left.
 //! 4. **A `longjmp`** puts back the words `setjmp` found.
 //! 5. **A jump that nobody saw** (the program's own assembly) leaves a handler's words in force. [`heal`], at the start of an
 //!    outermost library entry and as the signal thread looks at a stopped thread, pops the records below the running stack pointer on
-//!    the thread's own stack, and those on the alternate stack while the code is not.
+//!    the thread's own stack, and those on the alternate stack while the code is not. A record on the chain that is no longer there
+//!    to read was written over: it is gone, and so is what it said lay under it.
 //!
 //! **A handler whose first instruction has not run** is looked through: a context taken then was, to the program, taken where that
 //! handler's was ([`deliver`]).
@@ -167,14 +170,24 @@ pub enum Fault {
     NoMark,
     /// A wait that returns leaves what it added under the code.
     WaitForgets,
+    /// A handler's change to the mask a wait puts back is lost: as it returns, or as a wait inside that call does.
+    LosesEdit,
+    /// What a changed `pc` leaves behind is healed only later.
+    HealsLate,
+    /// A record that was written over stops the healing.
+    KeepsUnread,
 }
 
 /// Rule 3: a wait that found the words `before` returns.
 pub fn wait_returns(now: &mut Words, before: Words, fault: Fault) {
-    let history = now.history;
+    let (history, put_back) = (now.history, now.place.put_back);
     if fault != Fault::WaitForgets {
         put_back_all(now, before, fault);
         now.history = history;
+        // (a wait inside one that puts a mask back: what a handler said of that mask stands)
+        if before.place.put_back.is_some() && fault != Fault::LosesEdit {
+            now.place.put_back = put_back;
+        }
     }
 }
 
@@ -231,13 +244,16 @@ pub fn deliver(
     new
 }
 
-/// Rules 1 and 2: the handler `h` has returned, and its context's `pc` and `sp` are these.
+/// Rules 1 and 2: the handler `h` has returned, and its context's `pc`, `sp` (on `stack`) and `mask` are these.
+#[allow(clippy::too_many_arguments)]
 pub fn handler_returns(
     records: &mut impl Records,
     now: &mut Words,
     h: &Handler,
     pc: u64,
     sp: u64,
+    stack: Stack,
+    mask: u64,
     fault: Fault,
 ) {
     let same = |a: u64, b: u64| pc == a && (sp == b || fault == Fault::PcOnly);
@@ -245,6 +261,9 @@ pub fn handler_returns(
         let mut w = h.saved;
         if fault != Fault::NoMark {
             w.history.ran |= mark;
+        }
+        if w.place.put_back.is_some() && fault != Fault::LosesEdit {
+            w.place.put_back = Some(mask);
         }
         w
     };
@@ -283,7 +302,11 @@ pub fn handler_returns(
         if fault != Fault::DoesNotTell {
             records.leave(h.in_call.call);
         }
-        return put_back_all(now, h.in_call.if_left, fault);
+        put_back_all(now, h.in_call.if_left, fault);
+        if fault != Fault::HealsLate {
+            heal(records, now, stack, sp, fault);
+        }
+        return;
     }
     let near = pc.wrapping_sub(h.pc).wrapping_sub(1) < STEP || fault == Fault::FarStays;
     if h.saved.place.depth > 0 && sp == h.sp && near && fault != Fault::StepLeaves {
@@ -294,6 +317,9 @@ pub fn handler_returns(
     w.place = Place::default();
     w.history = History::default();
     put_back_all(now, w, fault);
+    if fault != Fault::HealsLate {
+        heal(records, now, stack, sp, fault);
+    }
 }
 
 /// Whether what lies at `at` on `on` is gone while the code runs at `sp` on `stack`.
@@ -308,7 +334,14 @@ pub fn heal(records: &impl Records, now: &mut Words, stack: Stack, sp: u64, faul
     if fault == Fault::NoHeal {
         return;
     }
-    while let Some(h) = records.handler(now.top) {
+    while now.top != 0 {
+        let Some(h) = records.handler(now.top) else {
+            if fault != Fault::KeepsUnread {
+                now.under = Under::default();
+                now.top = 0;
+            }
+            break;
+        };
         if !gone(h.at, h.stack, stack, sp, fault) {
             break;
         }

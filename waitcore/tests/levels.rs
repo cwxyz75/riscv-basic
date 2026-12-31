@@ -34,6 +34,8 @@ struct Act {
     below: Words,
     /// The history of the call, if this is library code (a call's history is kept by its first activation).
     history: History,
+    /// The mask that this wait puts back.
+    put_back: Option<u64>,
     /// Where its code runs.
     stack: Stack,
     sp: u64,
@@ -49,6 +51,8 @@ struct World {
     /// What is really running, the oldest first.
     truth: Vec<Act>,
     serial: u64,
+    /// The program has jumped where nothing saw it.
+    unseen: bool,
 }
 
 impl Records for World {
@@ -78,6 +82,8 @@ enum Event {
     },
     Starts,
     Returns,
+    /// ... with another mask in its context.
+    Edits,
     /// A changed `pc` and `sp`, to code that never comes back: the program's code at this many activations.
     Gone(usize),
     /// A changed `pc` at the same `sp`, far off: the way out to a recovery point.
@@ -103,6 +109,7 @@ impl World {
             now: Words::default(),
             truth: Vec::new(),
             serial: 0,
+            unseen: false,
         }
     }
 
@@ -129,6 +136,7 @@ impl World {
             what,
             below,
             history: History::default(),
+            put_back: self.now.place.put_back,
             stack,
             sp,
         });
@@ -148,18 +156,9 @@ impl World {
                 depth: 1,
                 point: kind == WaitKind::Server,
                 wait: w.serial,
-                put_back: self.masked_at(self.truth.len()),
+                put_back: self.truth.last().unwrap().put_back,
             },
             _ => Place::default(),
-        }
-    }
-
-    /// The mask that the wait at `n` activations puts back.
-    fn masked_at(&self, n: usize) -> Option<u64> {
-        match self.truth[n - 1].what {
-            What::Wait(WaitKind::Masked, w) => Some(1 << (w.serial % 60)),
-            What::Wait(..) if self.same_call(n - 1) => self.masked_at(n - 1),
-            _ => None,
         }
     }
 
@@ -250,7 +249,7 @@ impl World {
             // further down, or to another stack, keeps them until it is back)
             let mut healed = self.clone();
             healed.heal(Fault::None);
-            if healed.now == self.now {
+            if !self.unseen || healed.now == self.now {
                 e.push(Event::Deeper);
                 if n > 0 && self.code_at(n).0 == Stack::Own {
                     e.push(Event::Elsewhere);
@@ -283,7 +282,7 @@ impl World {
         e.push(Event::Signal { alternate: false });
         e.push(Event::Signal { alternate: true });
         if matches!(top, Some(What::Handler(h)) if h.started) {
-            e.extend([Event::Returns, Event::Detour, Event::Step]);
+            e.extend([Event::Returns, Event::Edits, Event::Detour, Event::Step]);
             e.extend(
                 (0..n)
                     .filter(|&k| self.is_program(k) && self.unseen_from(k))
@@ -385,6 +384,12 @@ impl World {
             Event::WaitReturns => {
                 let a = self.truth.pop().unwrap();
                 wait_returns(&mut self.now, a.below, fault);
+                // (a mask said of the call's wait inside stands for the one around it)
+                if let Some(o) = self.truth.last_mut() {
+                    if o.put_back.is_some() && a.below.place.put_back.is_some() {
+                        o.put_back = a.put_back;
+                    }
+                }
                 if self.is_program(self.truth.len()) {
                     self.now.history = History::default();
                 }
@@ -398,6 +403,8 @@ impl World {
                 if n == 0 {
                     return Ok(false);
                 }
+                // (what is called writes over what was there)
+                self.overwrite(stack, sp);
                 self.truth[n - 1].sp -= 3;
             }
             Event::Elsewhere => {
@@ -454,22 +461,37 @@ impl World {
                     }
                 }
             }
-            Event::Returns | Event::Detour | Event::Step => {
+            Event::Returns | Event::Edits | Event::Detour | Event::Step => {
                 let What::Handler(h) = self.truth[n - 1].what else {
                     unreachable!()
                 };
                 let taken_in = self.context_in(n - 1);
                 let (to, under) = self.code_at(n - 1);
                 let pc = match event {
-                    Event::Returns => h.pc,
+                    Event::Returns | Event::Edits => h.pc,
                     Event::Step => h.pc + 4,
                     _ => 99,
                 };
                 let at = if pc == h.pc { h.sp } else { under };
+                // (the context's mask: as it was, or changed)
+                let was = h.saved.place.put_back.unwrap_or(0);
+                let mask = if matches!(event, Event::Edits) {
+                    was ^ 1 << 63
+                } else {
+                    was
+                };
                 let mut now = self.now;
-                handler_returns(self, &mut now, &h, pc, at, fault);
+                handler_returns(self, &mut now, &h, pc, at, to, mask, fault);
                 self.now = now;
                 self.truth.pop();
+                // (the wait the context was taken in puts back what the context now says)
+                if pc == h.pc && h.saved.place.put_back.is_some() {
+                    if let Some(a) = self.truth.iter_mut().rev().find(
+                        |a| matches!(a.what, What::Wait(_, w) if w.serial == h.saved.place.wait),
+                    ) {
+                        a.put_back = Some(mask);
+                    }
+                }
                 let below = self.truth.last().map(|a| a.what);
                 if pc != h.pc && taken_in != 0 {
                     if !self.left.contains(&taken_in) {
@@ -519,8 +541,9 @@ impl World {
                 if dest == h.sp {
                     return Ok(false);
                 }
+                let (to, _) = self.code_at(k);
                 let mut now = self.now;
-                handler_returns(self, &mut now, &h, 99, dest, fault);
+                handler_returns(self, &mut now, &h, 99, dest, to, 0, fault);
                 self.now = now;
                 if taken_in != 0 && !self.left.contains(&taken_in) {
                     return Err("a call left is not told".into());
@@ -534,8 +557,10 @@ impl World {
                 let What::Handler(h) = self.truth[n - 1].what else {
                     unreachable!()
                 };
+                let (stack, _) = self.code_at(j);
+                let mask = to.saved.place.put_back.unwrap_or(0);
                 let mut now = self.now;
-                handler_returns(self, &mut now, &h, to.pc, to.sp, fault);
+                handler_returns(self, &mut now, &h, to.pc, to.sp, stack, mask, fault);
                 self.now = now;
                 // (the calls that the context loaded is in go on; the others above it are left)
                 let goes_on = to.in_call.call;
@@ -554,6 +579,7 @@ impl World {
                 self.truth.truncate(k);
             }
             Event::AsmJump(k) => {
+                self.unseen = true;
                 // (the words stay the handler's, but the code is the program's: at depth 0)
                 self.truth.truncate(k);
                 self.now.place = Place::default();
@@ -727,6 +753,8 @@ fn each_planted_fault_is_caught() {
         Fault::KeepsAlternate,
         Fault::NoMark,
         Fault::WaitForgets,
+        Fault::LosesEdit,
+        Fault::HealsLate,
     ] {
         match random(fault, 100_000) {
             Some(e) => println!("{fault:?}: {e}"),
@@ -781,4 +809,50 @@ fn nothing_is_found_gone_on_a_stack_of_the_programs_own() {
     assert_eq!(now.top, 1);
     heal(&world, &mut now, Stack::Other, 5000, Fault::HealsAnyStack);
     assert_eq!(now.top, 0);
+}
+
+/// A handler's exit that is seen heals at once, so that code which then goes far down and writes over the records leaves nothing
+/// stale; and a record written over before an unseen jump is healed stops nothing.
+#[test]
+fn exits_then_running_deep_leave_nothing() {
+    for event in [Event::Gone(0), Event::AsmJump(0)] {
+        let mut world = World::new();
+        for round in 0..5 {
+            for e in [
+                Event::Wait(WaitKind::Server),
+                Event::Signal { alternate: false },
+                Event::Starts,
+                Event::Signal { alternate: false },
+                Event::Starts,
+                event,
+            ] {
+                world.step(e, Fault::None).unwrap();
+            }
+            // (deeper than everything, over the records)
+            world.memory.clear();
+            world.heal(Fault::None);
+            assert_eq!(world.now, Words::default(), "{event:?}, round {round}");
+        }
+    }
+}
+
+/// A record written over before the words were healed: what it said lay under it is gone with it.
+#[test]
+fn a_record_written_over_stops_no_healing() {
+    let world = World::new();
+    let stale = Words {
+        under: Under {
+            calling: true,
+            slots: 1,
+            ..Under::default()
+        },
+        top: 1,
+        ..Words::default()
+    };
+    let mut now = stale;
+    heal(&world, &mut now, Stack::Own, 5000, Fault::None);
+    assert_eq!(now, Words::default());
+    now = stale;
+    heal(&world, &mut now, Stack::Own, 5000, Fault::KeepsUnread);
+    assert_eq!(now, stale);
 }
