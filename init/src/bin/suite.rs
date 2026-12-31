@@ -46395,6 +46395,200 @@ fn a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in
     Ok(())
 }
 
+/// The byte of `ctest stdiojump`'s files at `i`.
+fn jump_at(i: usize) -> u8 {
+    (i * 7 + i / 251) as u8
+}
+
+/// T52: a stream call left by `siglongjmp` while it waits at a file server's pager, part of it moved: what was written is not written again,
+/// and what was read into the stream's buffer is not lost (`ctest stdiojump`). The suite is the server: it gives the first page, and the second
+/// only once the program says it has jumped.
+fn a_stream_jumped_out_of_at_a_pager_writes_and_reads_each_byte_once() -> Outcome {
+    for reading in [false, true] {
+        let (_p, _root, bi) = start_memfsd()?;
+        let r = ok(sys::pager_create(), "pager_create")?;
+        let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+        let src = ok(sys::vmo_create_flags(1, 0, 0), "vmo_create")?.a1 as u64;
+        let (v, way, fdnum) = if reading {
+            let v = ok(
+                sys::pager_create_vmo(pager, 0x2727, 2 * 4096, 0),
+                "pager_create_vmo",
+            )?
+            .a1 as u64;
+            (v, fdbundle::flags::FILE_READ, 3u32)
+        } else {
+            let v = ok(
+                sys::vmo_create_flags(16, 0, rt::abi::vmo_flags::RESIZABLE),
+                "vmo_create",
+            )?
+            .a1 as u64;
+            ok(sys::vmo_set_content_size(v, 0), "the content size")?;
+            ok(sys::pager_attach_grants(pager, v, 0x2727), "attach")?;
+            (v, fdbundle::flags::FILE_WRITE, 2u32)
+        };
+        // (the source of the pages the pager supplies to a reader)
+        let supply = |page: usize| -> Result<(), Detail> {
+            let mut b = [0u8; 4096];
+            for (i, x) in b.iter_mut().enumerate() {
+                *x = jump_at(page * 4096 + i);
+            }
+            ok(sys::vmo_write(src, 0, b.as_ptr(), 4096), "the source")?;
+            ok(
+                sys::pager_supply(pager, v, (page * 4096) as u64, 4096, src, 0),
+                "supply",
+            )?;
+            Ok(())
+        };
+        if reading {
+            supply(0)?;
+        }
+        let f = ok(
+            sys::file_create(v, u64::from(Rights::SAME.0), 0),
+            "file_create",
+        )?
+        .a1 as u64;
+        let sflags = if reading {
+            rt::abi::stream::READ
+        } else {
+            rt::abi::stream::WRITE
+        };
+        let client = ok(sys::stream_create(f, sflags, 0, 0), "stream_create")?.a1 as u64;
+        sys::handle_close(f);
+        let dummy = ok(sys::channel_create(), "channel_create")?;
+        let (out_mine, out_theirs) = socket()?;
+        let (off, len) = image_entry(bi, b"bin/ctest")?;
+        let image = rt::spawn::ImageRef {
+            vmo: bi,
+            offset: off,
+            len,
+        };
+        let mut w = fdbundle::Writer::new();
+        w.description(
+            0,
+            &[1],
+            &fdbundle::Body::Pipe {
+                way: fdbundle::Way::Duplex,
+            },
+            &[out_theirs],
+        )
+        .map_err(|_| msg_at(line!()))?;
+        w.description(
+            way,
+            &[fdnum],
+            &fdbundle::Body::File { off: 0, path: None },
+            &[dummy.a1 as u64, client],
+        )
+        .map_err(|_| msg_at(line!()))?;
+        let bundle = bundle_channel(w)?;
+        let what: &[u8] = if reading { b"read" } else { b"write" };
+        let s = Startup::with(
+            &[b"ctest", b"stdiojump", what],
+            &[],
+            &[],
+            &[(Role::Descriptors, 0)],
+        )
+        .unwrap();
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        let child = image
+            .spawn(&bytes, &[bundle])
+            .map(track)
+            .map_err(|_| msg_at(line!()))?;
+        // (a writer's first page is asked for by the write before the stream's)
+        if !reading {
+            ensure!(
+                sys::object_wait(ch, sig::READABLE, sys::clock_get() + 5000).status == 0,
+                "the first request"
+            );
+            let (_, o, _, _) = pager_request(ch)?;
+            ensure_eq!(o, 0, "for the first page");
+            ok(sys::pager_grant(pager, v, 0, 4096), "the first page")?;
+            // (the flush: the second page given, the third refused, so that its first call ends short with 192 bytes moved, as
+            // `ctest bigwrite2`'s does; the call after it waits for an answer)
+            for part in 0..2 {
+                ensure!(
+                    sys::object_wait(ch, sig::READABLE, sys::clock_get() + 5000).status == 0,
+                    "the flush's request"
+                );
+                let (_, o, l, _) = pager_request(ch)?;
+                if part == 0 {
+                    ok(sys::pager_grant(pager, v, 4096, 4096), "the second page")?;
+                } else {
+                    ensure_eq!(o, 8192, "then the third");
+                    ok(
+                        sys::pager_fail_grant(pager, v, o, l, S::Quota as i32),
+                        "refused",
+                    )?;
+                }
+            }
+        }
+        // (the second page is owed until the program has jumped out of its wait for it)
+        let mut jumped = [0u8; 1];
+        ensure!(
+            sys::object_wait(out_mine, sig::READABLE, sys::clock_get() + 10_000).status == 0,
+            "the program says it jumped"
+        );
+        ensure_eq!(
+            rt::io::read(out_mine, &mut jumped).ok(),
+            Some(1),
+            "one byte"
+        );
+        ensure_eq!(jumped[0], b'j', "the jump");
+        if reading {
+            supply(1)?;
+        } else {
+            ok(sys::pager_grant(pager, v, 8192, 4096), "the third page")?;
+        }
+        wait_ended(child, 30_000)?;
+        let code = sys::process_exit_code(child).a1 as i64;
+        sys::handle_close(child);
+        ensure_eq!(code, 0, "ctest stdiojump");
+        if !reading {
+            let rd = ok(
+                sys::stream_create(v, rt::abi::stream::READ, 0, 0),
+                "a reader",
+            )?
+            .a1 as u64;
+            let end = ok(
+                sys::stream_seek(rd, rt::abi::stream::SEEK_END, 0),
+                "its end",
+            )?
+            .a1;
+            ensure_eq!(end, 9000, "each byte of the file written once");
+            ok(
+                sys::stream_seek(rd, rt::abi::stream::SEEK_SET, 0),
+                "its start",
+            )?;
+            let mut got = vec![0u8; 9000];
+            let mut n = 0;
+            while n < got.len() {
+                let r = rt::rpc::stream_xfer(
+                    rd,
+                    false,
+                    got[n..].as_mut_ptr(),
+                    got.len() - n,
+                    rt::abi::stream::AT_SEEK,
+                );
+                ensure!(r.status == 0 && r.a1 != 0, "the file is read back");
+                n += r.a1;
+            }
+            ensure!(
+                got.iter().enumerate().all(|(i, &b)| b
+                    == if (4000..8000).contains(&i) {
+                        0
+                    } else {
+                        jump_at(i)
+                    }),
+                "every byte in its place"
+            );
+            sys::handle_close(rd);
+        }
+        for h in [out_mine, v, src, pager, ch] {
+            sys::handle_close(h);
+        }
+    }
+    Ok(())
+}
+
 /// STR9: a write to a file of `/tmp` is one system call at any offset (a stream's write: the VMO is the file, and a write past what the file was allowed to hold asks the
 /// server's pager inside the same call, so the caller sees no second call and no message), whatever the gap before it; a file read back with the same calls has the bytes, the
 /// connection's `READ`, `WRITE` and `APPEND` are refused (a server that gave a stream refuses them), and the length memfsd answers is the one the writes made.
@@ -72648,6 +72842,13 @@ fn a_c_programs_asynchronous_signals_are_as_the_hosts() -> Outcome {
         b"run",
         include_str!("../../../libc/tests/c/sigasync.expected"),
     )?;
+    // (with a process server, for its `fork`)
+    children_run(
+        &[b"ctest", b"sigasync", b"fflush", b"registered"],
+        u64::MAX,
+        include_str!("../../../libc/tests/c/sigfflush.expected"),
+        0,
+    )?;
     // (no host oracle: a handler that uses its thread's stream is not async-signal-safe there; here it runs between two calls, never inside)
     ensure_eq!(
         c_stdio_exit(b"handlers")?,
@@ -84210,6 +84411,10 @@ pub fn app_main() -> i32 {
         (
             "a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in_part",
             a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in_part,
+        ),
+        (
+            "a_stream_jumped_out_of_at_a_pager_writes_and_reads_each_byte_once",
+            a_stream_jumped_out_of_at_a_pager_writes_and_reads_each_byte_once,
         ),
         (
             "a_write_to_tmp_is_one_system_call_at_any_offset",

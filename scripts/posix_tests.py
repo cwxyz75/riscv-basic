@@ -375,6 +375,8 @@ def wait_self_test():
     attempt(unmet, wait_c_expected, "faults")
     # SGN4: asynchronous delivery and cancellation (Linux is the oracle)
     attempt(unmet, wait_c_expected, "sigasync", "run")
+    # `fflush(NULL)` and `exit` blocked on a full pipe, a handler run meanwhile (Linux is the oracle)
+    attempt(unmet, wait_c_expected, "sigasync", "fflush", expected="sigfflush.expected")
     # SGN8: queued real-time signals and `sigqueue` (Linux is the oracle)
     attempt(unmet, wait_c_expected, "sigrt", "run")
     # the context of a handler that its own thread runs (Linux is the oracle)

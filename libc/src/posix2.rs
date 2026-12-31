@@ -373,7 +373,7 @@ pub unsafe extern "C" fn vfscanf(
 ) -> c_int {
     let _entry = crate::sig::enter();
     let fmt = core::ffi::CStr::from_ptr(fmt).to_bytes();
-    let r = (*f).scan_stream(fmt);
+    let r = crate::file::scan_stream(f, fmt);
     crate::compat::store_scanned(&r, ap);
     r.ret
 }
