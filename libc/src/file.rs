@@ -206,7 +206,7 @@ impl stdiocore::Stream for Io {
     }
 
     fn wait(&mut self, on: fd::step::Wait) -> Result<(), c_int> {
-        fd::step::wait(on)
+        fd::step::wait(on, &mut self.fd)
     }
 
     fn keeps(e: &c_int) -> bool {
@@ -513,11 +513,13 @@ pub fn release_for_exec() {
         release(std_stream(i));
     }
     let list = OPEN.lock();
-    let mut f = list.head;
-    while !f.is_null() {
-        release(f);
-        // SAFETY: a registered live FILE.
-        f = unsafe { (*f).next };
+    // (closed records keep their buffers too)
+    for mut f in [list.head, list.free] {
+        while !f.is_null() {
+            release(f);
+            // SAFETY: a record, open or closed: none is ever freed.
+            f = unsafe { (*f).next };
+        }
     }
 }
 
@@ -690,7 +692,8 @@ pub unsafe extern "C" fn fclose(f: *mut File) -> c_int {
     }
     let n = (*f).fd;
     if (*f).flags & F_HEAP != 0 {
-        // (the record keeps its buffer: `fflush(NULL)` or `exit` in another thread may be writing from it)
+        // (the record keeps its buffer: `fflush(NULL)` or `exit` in another thread may be writing from it. Its counts are still raced
+        // until the stream has a lock of its own, T52 step 2)
         {
             let mut list = OPEN.lock();
             let (prev, next) = ((*f).prev, (*f).next);

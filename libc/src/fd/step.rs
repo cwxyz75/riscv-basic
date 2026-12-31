@@ -20,10 +20,10 @@ pub(crate) enum Wait {
     },
     /// A signalfd's, timerfd's or eventfd's read.
     Special(Arc<crate::fdkinds::Special>),
-    /// Room in an eventfd's counter.
-    Edge(crate::poll::EdgeWait),
-    /// `poll` of the descriptor: a datagram socket not yet bound.
-    Poll { fd: c_int, events: i16 },
+    /// Room in an eventfd's counter ([`State::room`]).
+    Room,
+    /// A datagram socket with no name to read from yet, until the deadline.
+    Named(crate::unix::UnixRef, u64),
     /// A file stream's call was interrupted with nothing moved: the handlers are run.
     Interrupted,
 }
@@ -46,10 +46,10 @@ pub(crate) struct State {
     vtime: Option<u64>,
     /// `SO_SNDTIMEO`'s or `SO_RCVTIMEO`'s end: one for the waits between two transfers that move something, as for one `write` or `read`.
     deadline: Option<u64>,
+    /// An eventfd write's wait for room, kept across the call's tries: one binding, and counted as stuck so that a read pulses.
+    room: Option<crate::fdkinds::Room>,
 }
 
-const POLLIN: i16 = 1;
-const POLLOUT: i16 = 4;
 const EBADF: c_int = 9;
 const EINTR: c_int = 4;
 const EINVAL: c_int = 22;
@@ -93,6 +93,7 @@ pub(crate) unsafe fn transfer(
         Step::Moved(0) if write && len != 0 => Step::Fail(EIO),
         r @ Step::Moved(_) => {
             st.deadline = None;
+            st.room = None;
             r
         }
         r => r,
@@ -228,10 +229,14 @@ unsafe fn transfer_once(
                         deadline: *st.deadline.get_or_insert(deadline),
                         vtime: false,
                     }),
-                    Ok(None) => Step::Would(Wait::Poll {
-                        fd,
-                        events: if write { POLLOUT } else { POLLIN },
-                    }),
+                    // (a write with no peer is refused above, not asked to wait)
+                    Ok(None) if !write => {
+                        let end = *st
+                            .deadline
+                            .get_or_insert_with(|| crate::unix::name_deadline(&u));
+                        Step::Would(Wait::Named(u, end))
+                    }
+                    Ok(None) => Step::Fail(ENOTCONN),
                     Err(e) => Step::Fail(e),
                 }
             } else {
@@ -281,19 +286,21 @@ unsafe fn transfer_once(
             if !write {
                 return Step::Would(Wait::Special(s));
             }
-            // (made before the next try, so that no room made since is missed)
-            let room = match s.room_wait() {
-                Ok(w) => w,
-                Err(e) => return Step::Fail(e),
-            };
-            let r = once();
-            if r >= 0 {
-                Step::Moved(r as usize)
-            } else if crate::errno::get() == EAGAIN {
-                Step::Would(Wait::Edge(room))
-            } else {
-                Step::Fail(crate::errno::get())
+            if st.room.is_none() {
+                // (made before the next try, so that no room made since is missed)
+                st.room = match crate::fdkinds::Room::new(&s) {
+                    Ok(w) => Some(w),
+                    Err(e) => return Step::Fail(e),
+                };
+                let r = once();
+                if r >= 0 {
+                    return Step::Moved(r as usize);
+                }
+                if crate::errno::get() != EAGAIN {
+                    return Step::Fail(crate::errno::get());
+                }
             }
+            Step::Would(Wait::Room)
         }
         // (an epoll descriptor is neither read nor written)
         Entry::Epoll(_) => Step::Fail(EINVAL),
@@ -301,7 +308,7 @@ unsafe fn transfer_once(
 }
 
 /// Wait for what a transfer asked for. **Handlers run here.**
-pub(crate) fn wait(on: Wait) -> Result<(), c_int> {
+pub(crate) fn wait(on: Wait, st: &mut State) -> Result<(), c_int> {
     let _point = crate::cancel::point();
     match on {
         Wait::On {
@@ -318,20 +325,8 @@ pub(crate) fn wait(on: Wait) -> Result<(), c_int> {
             crate::sig::Wait::Timeout => Err(EAGAIN),
         },
         Wait::Special(s) => s.wait_readable(),
-        Wait::Edge(w) => w.next(),
-        Wait::Poll { fd, events } => {
-            let mut p = crate::poll::PollFd {
-                fd,
-                events,
-                revents: 0,
-            };
-            // SAFETY: one `PollFd`.
-            if unsafe { crate::poll::poll(&mut p, 1, -1) } < 0 {
-                Err(crate::errno::get())
-            } else {
-                Ok(())
-            }
-        }
+        Wait::Room => st.room.as_ref().map_or(Ok(()), |r| r.next()),
+        Wait::Named(u, deadline) => crate::unix::wait_named(&u, deadline),
         Wait::Interrupted => {
             if rt::rpc::ran_handlers(rt::abi::status::Status::Interrupted.code()) {
                 Ok(())

@@ -2410,39 +2410,7 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
             if nonblock {
                 return failn(EAGAIN);
             }
-            // (the description's event is made first, the state looked at again, and only then waited on: a bind that was not told of the event wrote the state before it looked for the event,
-            // and one that was is heard)
-            if let Err(e) = u.share() {
-                return failn(e);
-            }
-            // (the arming protocol, in the order its table says: on the thread's sleep port, **bind** MOVED (and never lower it), the event's levels and what `R` says; then **look**, and a look
-            // that fails fails the call: its error is not "nothing new", the packet that woke this pass is taken)
-            if armed.is_none() {
-                match crate::poll::NameWait::new() {
-                    Ok(w) => armed = Some(w),
-                    Err(e) => return failn(e),
-                }
-            }
-            let w = armed.as_ref().unwrap();
-            let Some(b) = u.flags.gate().shut_rd_or_bound_binding() else {
-                return failn(EMFILE);
-            };
-            if w.set(2, u.flags.moved_watch().map(|(ev, bit)| (ev, bit, true)))
-                .is_err()
-                || w.set(0, Some((b.0, b.1, false))).is_err()
-                || w.set(1, u.change_watch().map(|(r, m)| (r, m, true)))
-                    .is_err()
-            {
-                return failn(ENOMEM);
-            }
-            match u.state_strict() {
-                Ok(st) if !st.is_unbound() => continue,
-                Ok(_) => {}
-                Err(e) => return failn(e),
-            }
-            let waited = w.sleep(deadline, ms == 0);
-            NAME_WAKES.fetch_add(1, Ordering::SeqCst);
-            if let Err(e) = waited {
+            if let Err(e) = name_pass(u, &mut armed, deadline, ms) {
                 return failn(e);
             }
             continue;
@@ -2514,6 +2482,59 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
     }
 }
 
+/// One pass of a receive's wait for a socket that has no name to read from yet: armed, looked again, slept.
+fn name_pass(
+    u: &UnixRef,
+    armed: &mut Option<crate::poll::NameWait>,
+    deadline: u64,
+    ms: u64,
+) -> Result<(), c_int> {
+    // (the description's event is made first, the state looked at again, and only then waited on: a bind that was not told of the event wrote the state before it looked for the event,
+    // and one that was is heard)
+    u.share()?;
+    // (the arming protocol, in the order its table says: on the thread's sleep port, **bind** MOVED (and never lower it), the event's levels and what `R` says; then **look**, and a look
+    // that fails fails the call: its error is not "nothing new", the packet that woke this pass is taken)
+    if armed.is_none() {
+        *armed = Some(crate::poll::NameWait::new()?);
+    }
+    let w = armed.as_ref().unwrap();
+    let Some(b) = u.flags.gate().shut_rd_or_bound_binding() else {
+        return Err(EMFILE);
+    };
+    if w.set(2, u.flags.moved_watch().map(|(ev, bit)| (ev, bit, true)))
+        .is_err()
+        || w.set(0, Some((b.0, b.1, false))).is_err()
+        || w.set(1, u.change_watch().map(|(r, m)| (r, m, true)))
+            .is_err()
+    {
+        return Err(ENOMEM);
+    }
+    match u.state_strict() {
+        Ok(st) if !st.is_unbound() => return Ok(()),
+        Ok(_) => {}
+        Err(e) => return Err(e),
+    }
+    let waited = w.sleep(deadline, ms == 0);
+    NAME_WAKES.fetch_add(1, Ordering::SeqCst);
+    waited?;
+    Ok(())
+}
+
+/// A `stdio` read's wait for such a socket to be given one, as [`recvv`] waits (`SO_RCVTIMEO`, `SA_RESTART`).
+pub(crate) fn wait_named(u: &UnixRef, deadline: u64) -> Result<(), c_int> {
+    let ms = u.rcv_ms.load(Ordering::Relaxed);
+    let mut armed = None;
+    while !u.flags.get(SHUT_RD) && u.state().is_unbound() {
+        name_pass(u, &mut armed, deadline, ms)?;
+    }
+    Ok(())
+}
+
+/// The deadline of a `stdio` read's wait for a name.
+pub(crate) fn name_deadline(u: &UnixRef) -> u64 {
+    deadline_of(u.rcv_ms.load(Ordering::Relaxed))
+}
+
 /// What a `stdio` stream's transfer over a datagram or sequenced-packet socket waits on, as [`send_msg`] and [`recvv`] do; `Ok(None)`: it has no
 /// end yet.
 pub(crate) fn stream_wait(
@@ -2530,6 +2551,9 @@ pub(crate) fn stream_wait(
         let mask = sig::WRITABLE | sig::PEER_CLOSED | bits::PEER_SHUT_RD;
         ((m.tx, mask), None, u.snd_ms.load(Ordering::Relaxed))
     } else {
+        if m.rx == 0 {
+            return Ok(None);
+        }
         u.share()?;
         let mask = sig::READABLE | rx_trusted(&m, u.ty, sig::PEER_CLOSED | bits::PEER_SHUT_WR);
         let shut = u.flags.gate().shut_rd_binding();
