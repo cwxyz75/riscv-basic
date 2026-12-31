@@ -2030,7 +2030,7 @@ fn refit_refused(w: &mut W, call: &ksys::Call, killed: bool) -> Option<ksys::Rep
 
 /// The section's room is made again, as a refit does.
 fn refit(w: &mut W) {
-    w.us.sec.fit_call(w.us.shared.reg.shared()).unwrap();
+    w.us.sec.fit_call().unwrap();
 }
 
 /// The call's end, as the kernel's (`call_end_free`, a fifth keep's abandon).

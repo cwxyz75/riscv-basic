@@ -810,13 +810,8 @@ fn memory_pressure_create_needs_the_resource_and_the_object_shows_the_level() {
         .unwrap());
     sync(&mut w, cell);
     assert_eq!(sig(&w, h), abi::signals::PRESSURE_LOW);
-    let n = w.objs.cx().take_notify();
-    assert_eq!(
-        n.threads.try_to_vec().unwrap(),
-        vec![77],
-        "the change woke the observer of the object"
-    );
-    w.objs.cx().recycle_notify(n);
+    let n = w.objs.cx().take_wakes();
+    assert_eq!(n, vec![77], "the change woke the observer of the object");
     assert!(w
         .objs
         .cx()
@@ -829,7 +824,7 @@ fn memory_pressure_create_needs_the_resource_and_the_object_shows_the_level() {
         .unwrap());
     sync(&mut w, cell);
     assert!(
-        !w.objs.cx().notify_pending(),
+        w.objs.cx().take_wakes().is_empty(),
         "no change, no wake: a waiter wakes once per change"
     );
     // an object the caller's job cannot pay for is QUOTA, and nothing is made

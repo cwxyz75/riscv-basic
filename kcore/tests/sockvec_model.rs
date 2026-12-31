@@ -120,7 +120,7 @@ fn readv(
     let max: usize = iov.iter().map(|e| e.len as usize).sum();
     let mut cx = reg.cx();
     let mut v = cx.view();
-    hot::socket_read(&mut v, t, h, max, jobs, |claim| {
+    hot::socket_read(&mut v, t, h, max, jobs, |_, claim| {
         let mut cur = Cursor::new(iov);
         let mut at = 0u64;
         for part in claim.slices() {

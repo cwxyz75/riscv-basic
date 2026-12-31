@@ -451,9 +451,6 @@ fn begin_unpublish<T: Object>(env: &mut DyEnv<'_, T>, id: ObjId, obj: &mut T, ge
     if !(port && T::q_units(&q) > INLINE_PORT_SLOTS && obj.adopt_q(id, &mut q)) {
         T::q_for_each_watched(&q, &mut |o, slot| bound_remove_in(cells, o, id, slot));
     }
-    if port {
-        shared.obs_counters().port_gone();
-    }
     charged
 }
 

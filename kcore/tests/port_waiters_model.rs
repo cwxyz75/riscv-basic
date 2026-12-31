@@ -213,11 +213,8 @@ impl World {
 
     /// The end of a section: the answer's wakes.
     fn commit(&mut self) {
-        let n = self.reg.cx().take_notify();
-        for sl in n.threads.slices() {
-            self.woken.extend(sl.iter().copied());
-        }
-        self.reg.cx().recycle_notify(n);
+        let n = self.reg.cx().take_wakes();
+        self.woken.extend(n);
     }
 
     /// What the scheduler's hooks marked is drained (after the switch, no lock held).

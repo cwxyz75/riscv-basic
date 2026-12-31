@@ -1581,7 +1581,7 @@ fn random_reply_and_wait_agrees_with_the_reference() {
                 1 => {
                     let full = (m.to_client.len() + 1) * kcore::ipc::message_cost(data.len(), 0)
                         > CHANNEL_CAPACITY_DEFAULT;
-                    ans.fit(own.reg.shared()).unwrap();
+                    ans.fit().unwrap();
                     let hot_write = {
                         let mut v = View::new(own.reg.shared(), &own.reg.timers, &mut ans);
                         hot::channel_write(&mut v, &mut t, server, data.clone(), &[], &mut jobs)
@@ -1628,7 +1628,7 @@ fn random_reply_and_wait_agrees_with_the_reference() {
                         m.to_server.front().copied()
                     };
                     let fail = rng.chance(25);
-                    ans.fit(own.reg.shared()).unwrap();
+                    ans.fit().unwrap();
                     let mut v = View::new(own.reg.shared(), &own.reg.timers, &mut ans);
                     let ask = hot::OnceAsk {
                         reply: None,

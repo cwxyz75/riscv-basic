@@ -184,9 +184,8 @@ fn each_waiter_is_woken_at_its_own_count() {
                 _ => {}
             }
             // the answer of the step: the threads it woke
-            let note = w.reg.cx().take_notify();
-            let woken: Vec<u64> = note.threads.iter().copied().collect();
-            w.reg.cx().recycle_notify(note);
+            let note = w.reg.cx().take_wakes();
+            let woken: Vec<u64> = note.to_vec();
             for t in &woken {
                 let (we, n) = blocked.remove(t).expect("a woken thread was blocked");
                 let ended = closed[1 - we] || shut[1 - we];
@@ -551,9 +550,8 @@ fn two_waiters_with_different_counts_are_woken_one_at_a_time() {
         assert!(w.reg.cx().obs_register(tid, obj, kind, v).unwrap());
     }
     let woken = |w: &mut World| {
-        let note = w.reg.cx().take_notify();
-        let mut t: Vec<u64> = note.threads.iter().copied().collect();
-        w.reg.cx().recycle_notify(note);
+        let note = w.reg.cx().take_wakes();
+        let mut t: Vec<u64> = note.to_vec();
         t.sort_unstable();
         t
     };
@@ -611,9 +609,8 @@ fn a_count_above_what_the_queue_holds_is_met_when_the_writer_is_stuck() {
             Err(e) => panic!("{e:?}"),
         }
         assert!(sent < 1 << 20, "the queue never filled");
-        let note = w.reg.cx().take_notify();
-        let woke = note.threads.iter().count();
-        w.reg.cx().recycle_notify(note);
+        let note = w.reg.cx().take_wakes();
+        let woke = note.len();
         if woke > 0 {
             woken = true;
             // woken by the write that left the writer stuck, never before
@@ -656,9 +653,8 @@ fn a_capped_count_is_judged_against_the_mark_as_it_stands() {
             .unwrap());
     }
     let woken = |w: &mut World| {
-        let note = w.reg.cx().take_notify();
-        let mut t: Vec<u64> = note.threads.iter().copied().collect();
-        w.reg.cx().recycle_notify(note);
+        let note = w.reg.cx().take_wakes();
+        let mut t: Vec<u64> = note.to_vec();
         t.sort_unstable();
         t
     };
