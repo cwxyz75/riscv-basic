@@ -16,6 +16,7 @@ pub mod record;
 pub mod shared;
 pub mod sigfd;
 pub mod sigpoke;
+pub mod table;
 pub mod wake;
 
 /// How binding an object to the port went.

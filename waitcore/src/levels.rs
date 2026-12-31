@@ -82,7 +82,7 @@ pub struct Words {
     pub top: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum Stack {
     #[default]
     Own,
