@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/select.h>
 #include <sys/signalfd.h>
 #include <time.h>
@@ -437,7 +438,7 @@ static void expire_one(void) {
     nap(3);
 }
 
-// The same to a `poll` of a signalfd, and before the signal is ignored.
+// The same to a `poll` and an `epoll_wait` of a signalfd, and before the signal is ignored.
 static void due_elsewhere(void) {
     catch(SIGUSR2, 0);
     block(SIG_BLOCK, SIGUSR2);
@@ -451,12 +452,23 @@ static void due_elsewhere(void) {
     sigaddset(&one, SIGUSR2);
     int fd = signalfd(-1, &one, 0);
     CHECK(fd >= 0);
-    expire_one();
+    int ep = epoll_create1(0);
+    struct epoll_event ev_in = {.events = EPOLLIN}, got;
+    CHECK(ep >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev_in) == 0);
+    // (each asks once before the expiry: it is the second look that must hear of it)
     struct pollfd p = {fd, POLLIN, 0};
-    int polled = poll(&p, 1, 0) == 1;
     struct signalfd_siginfo si;
+    CHECK(poll(&p, 1, 0) == 0);
+    expire_one();
+    int polled = poll(&p, 1, 0) == 1;
     if (polled)
         CHECK(read(fd, &si, sizeof si) == sizeof si);
+    CHECK(epoll_wait(ep, &got, 1, 0) == 0);
+    expire_one();
+    int epolled = epoll_wait(ep, &got, 1, 0) == 1;
+    if (epolled)
+        CHECK(read(fd, &si, sizeof si) == sizeof si);
+    CHECK(close(ep) == 0);
     CHECK(close(fd) == 0);
 
     expire_one();
@@ -468,7 +480,7 @@ static void due_elsewhere(void) {
 
     CHECK(timer_delete(short_timer) == 0);
     __os_timer_hold(0);
-    printf("and: to a poll of a signalfd %d, an ignored one is discarded %d\n", polled, discarded);
+    printf("and: to a poll of a signalfd %d, to an epoll_wait %d, an ignored one is discarded %d\n", polled, epolled, discarded);
 }
 
 // An expired timer's signal is pending although the signal thread has not heard of it (a hook holds it): to `sigpending`, to an unblocking, and to a

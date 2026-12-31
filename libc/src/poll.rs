@@ -676,6 +676,9 @@ impl Set {
         let mut wait_until = deadline;
         let mut found = Vec::new();
         let own;
+        // (each look, not only a description's first: a signalfd is heard of through its event, which a due timer's signal has not raised yet. With
+        // no lock of the set's)
+        crate::ptimer::catch_up();
         {
             let mut st = self.state.lock();
             let r = self.take_marks(&mut st);

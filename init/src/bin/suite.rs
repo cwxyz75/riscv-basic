@@ -72329,7 +72329,7 @@ fn a_signal_between_the_check_and_the_sleep_is_not_lost() -> Outcome {
          sent as the library was left: ran 1\n\
          left pending: after a jump ran 1, in a callback ran 1\n\
          a timer that is due: sigpending 1, ran 1, overran 1, sigtimedwait 1\n\
-         and: to a poll of a signalfd 1, an ignored one is discarded 1\n\
+         and: to a poll of a signalfd 1, to an epoll_wait 1, an ignored one is discarded 1\n\
          also: a fork child ran 1, a vfork parent ran 1, setrlimit ran 1, fork from an atfork handler 1\n",
     )
 }
