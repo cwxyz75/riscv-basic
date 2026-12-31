@@ -87,3 +87,10 @@ an unseen jump, then setjmp and longjmp: held 1, the left one 0
 an unseen jump, then the handler returns: read 1, held 0, the left one 0
 an unseen jump from a frame's handler, over two streams: held 1, 1
 an unseen jump out of a read whose stream a handler closed: the waiter went on 1
+byte calls after an unseen jump, plain then plain: right in 8 of 8
+byte calls after an unseen jump, siginfo then siginfo: right in 8 of 8
+byte calls after an unseen jump, plain then siginfo: right in 8 of 8
+three handlers, a jump over one: right in 8 of 8
+deep use after an unseen jump: right in 8 of 8
+zeros over what an unseen jump left: right in 8 of 8
+a pattern over what an unseen jump left: right in 8 of 8

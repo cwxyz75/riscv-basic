@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <semaphore.h>
 #include <setjmp.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1543,6 +1544,230 @@ static void unseen(const char *what, void (*run)(void)) {
     if (st != 0)
         printf("\n%s: ended %d\n", what, WIFSIGNALED(st) ? -WTERMSIG(st) : WEXITSTATUS(st));
 }
+// What a jump nobody saw left, judged by position (OD512's open faults). Each scenario is run in eight children; all must be right.
+static sigjmp_buf left_to;
+static int left_kind, next_kind, fill_byte;
+static FILE *busy;
+static void leaves_info(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si, (void)p;
+    quiet_jump(quiet_to);
+}
+static void leaves_plain(int sig) {
+    (void)sig;
+    quiet_jump(quiet_to);
+}
+static void jumps_back_info(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si, (void)p;
+    siglongjmp(left_to, 1);
+}
+static void jumps_back_plain(int sig) {
+    (void)sig;
+    siglongjmp(left_to, 1);
+}
+static void set_kind(int sig, int with_info, void (*info)(int, siginfo_t *, void *), void (*plain)(int)) {
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    if (with_info) {
+        a.sa_sigaction = info;
+        a.sa_flags = SA_SIGINFO;
+    } else {
+        a.sa_handler = plain;
+    }
+    CHECK(sigaction(sig, &a, 0) == 0);
+}
+__attribute__((noinline)) static void fill_and_jump(void) {
+    volatile char fill[32 * 1024];
+    for (unsigned i = 0; i < sizeof fill; i++)
+        fill[i] = (char)fill_byte;
+    siglongjmp(left_to, 1);
+}
+__attribute__((noinline)) static void go_down(int n) {
+    volatile long here[8];
+    for (int i = 0; i < 8; i++)
+        here[i] = n + i;
+    if (n)
+        go_down(n - 1);
+    else
+        siglongjmp(left_to, 1);
+    here[0] = here[1];
+}
+// The thread reads; a handler leaves the read by the jump nobody sees; `then` says what the thread does before it jumps to where
+// it holds nothing.
+static void *leaves_then(void *then) {
+    char line[8];
+    CHECK(getc(busy) != EOF);
+    if (sigsetjmp(left_to, 1)) {
+        settled = 2;
+        for (;;)
+            pause();
+    }
+    if (!quiet_set(quiet_to)) {
+        fgets(line, sizeof line, held_stream);
+        _exit(7);
+    }
+    settled = 1;
+    ((void (*)(void))then)();
+    _exit(8);
+}
+// The byte calls are made further down than the read was: the frame that takes the thread there writes over the calls the jump
+// left (their records of the stream), and, being no deeper than this, not over the left handler's own record. (The depth that
+// shows the fault depends on the library's frames, so each round takes another.)
+static int round_no;
+__attribute__((noinline)) static void byte_loop(void) {
+    for (;;)
+        CHECK(ungetc(getc(busy), busy) != EOF);
+}
+__attribute__((noinline)) static void byte_calls(void) {
+    volatile char pad[1500 + 400 * round_no];
+    for (unsigned i = 0; i < sizeof pad; i++)
+        pad[i] = (char)0xa5;
+    // (nothing but calls on bytes the buffer has: no entry to the library)
+    byte_loop();
+    pad[0] = 0;
+}
+static void descends(void) { go_down(400); }
+static int read_end_is_free(void (*then)(void), int signalled) {
+    int fds[2], b[2];
+    CHECK(pipe(fds) == 0 && pipe(b) == 0);
+    held_stream = fdopen(fds[0], "r");
+    busy = fdopen(b[0], "r");
+    CHECK(held_stream != 0 && busy != 0);
+    CHECK(write(b[1], "abcdefgh", 8) == 8);
+    set_kind(SIGUSR1, left_kind, leaves_info, leaves_plain);
+    set_kind(SIGUSR2, next_kind, jumps_back_info, jumps_back_plain);
+    settled = 0;
+    pthread_t t;
+    CHECK(pthread_create(&t, 0, leaves_then, (void *)then) == 0);
+    usleep(30000);
+    CHECK(pthread_kill(t, SIGUSR1) == 0);
+    CHECK(until(&settled, 1));
+    if (signalled) {
+        usleep(10000);
+        CHECK(pthread_kill(t, SIGUSR2) == 0);
+    }
+    CHECK(until(&settled, 2));
+    return ftrylockfile(held_stream) == 0;
+}
+static int byte_plain_plain(void) {
+    left_kind = 0, next_kind = 0;
+    return read_end_is_free(byte_calls, 1);
+}
+static int byte_info_info(void) {
+    left_kind = 1, next_kind = 1;
+    return read_end_is_free(byte_calls, 1);
+}
+static int byte_plain_info(void) {
+    left_kind = 0, next_kind = 1;
+    return read_end_is_free(byte_calls, 1);
+}
+static int goes_down(void) {
+    left_kind = 1;
+    return read_end_is_free(descends, 0);
+}
+static int zeros_over_it(void) {
+    left_kind = 1, fill_byte = 0;
+    return read_end_is_free(fill_and_jump, 0);
+}
+static int pattern_over_it(void) {
+    left_kind = 1, fill_byte = 0xa5;
+    return read_end_is_free(fill_and_jump, 0);
+}
+static FILE *full_stream;
+// Three handlers over two reads. The third, on a frame of the signal thread's, jumps back into the second, which calls the
+// library and is signalled again. Both reads are still under way, so both streams stay held.
+static void third_of_three(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si, (void)p;
+    quiet_jump(quiet_to);
+}
+static void fourth(int sig, siginfo_t *si, void *p) { (void)sig, (void)si, (void)p; }
+static void second_of_three(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si, (void)p;
+    if (!quiet_set(quiet_to)) {
+        settled = 1;
+        for (;;)
+            __asm__ volatile("");
+    }
+    // (the first library call after the jump, and it waits: the fourth handler runs inside it)
+    fprintf(full_stream, "x");
+    settled = 2;
+}
+static void first_of_three(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si, (void)p;
+    char line[8];
+    fgets(line, sizeof line, second_stream);
+    _exit(7);
+}
+static int middle_is_kept(void) {
+    int a[2], b[2];
+    CHECK(pipe(a) == 0 && pipe(b) == 0);
+    held_stream = fdopen(a[0], "r");
+    second_stream = fdopen(b[0], "r");
+    CHECK(held_stream != 0 && second_stream != 0);
+    int full[2];
+    char block[512];
+    memset(block, 'f', sizeof block);
+    CHECK(pipe(full) == 0 && fcntl(full[1], F_SETFL, O_NONBLOCK) == 0);
+    while (write(full[1], block, sizeof block) > 0)
+        ;
+    while (write(full[1], block, 1) == 1)
+        ;
+    CHECK(fcntl(full[1], F_SETFL, 0) == 0);
+    full_stream = fdopen(full[1], "w");
+    CHECK(full_stream != 0 && setvbuf(full_stream, 0, _IONBF, 0) == 0);
+    set_for(SIGUSR1, first_of_three, SA_RESTART);
+    set_for(SIGUSR2, second_of_three, SA_RESTART);
+    set_for(SIGHUP, third_of_three, SA_RESTART);
+    set_for(SIGWINCH, fourth, SA_RESTART);
+    settled = 0;
+    pthread_t t;
+    CHECK(pthread_create(&t, 0, reads_a_line_slowly, 0) == 0);
+    usleep(30000);
+    CHECK(pthread_kill(t, SIGUSR1) == 0);
+    usleep(30000);
+    CHECK(pthread_kill(t, SIGUSR2) == 0);
+    CHECK(until(&settled, 1));
+    usleep(30000);
+    CHECK(pthread_kill(t, SIGHUP) == 0);
+    usleep(30000);
+    CHECK(pthread_kill(t, SIGWINCH) == 0);
+    usleep(30000);
+    CHECK(fcntl(full[0], F_SETFL, O_NONBLOCK) == 0);
+    for (int i = 0; i < 300 && settled != 2; i++) {
+        while (read(full[0], block, sizeof block) > 0)
+            ;
+        usleep(1000);
+    }
+    CHECK(until(&settled, 2));
+    usleep(30000);
+    int under = ftrylockfile(held_stream) != 0;
+    return under && ftrylockfile(second_stream) != 0;
+}
+static void eight_rounds(const char *what, int (*run)(void)) {
+    int right = 0, first = 0;
+    for (int r = 0; r < 8; r++) {
+        fflush(stdout);
+        round_no = r;
+        pid_t p = fork();
+        if (p == 0) {
+            CHECK(pipe(quiet_pipe) == 0);
+            _exit(run() ? 0 : 1);
+        }
+        int st = 0;
+        pid_t ended = 0;
+        for (int i = 0; i < 300 && (ended = waitpid(p, &st, WNOHANG)) == 0; i++)
+            usleep(10000);
+        if (ended == 0)
+            CHECK(kill(p, SIGKILL) == 0 && waitpid(p, &st, 0) == p);
+        right += st == 0;
+        if (st != 0 && first == 0)
+            first = WIFSIGNALED(st) ? -WTERMSIG(st) : WEXITSTATUS(st);
+    }
+    printf("%s: right in %d of 8", what, right);
+    // (a wrong answer is 1, a hang -9)
+    if (first)
+        printf(", the first wrong one ended %d", first);
+    printf("\n");
+}
 // A stream call is under a handler that waits, and a second handler moves the `pc` within that handler's run: the call under the
 // first is not left, and its stream stays held.
 static volatile int read_on, stream_free = -1;
@@ -1702,6 +1927,13 @@ static int gaps(void) {
     unseen("an unseen jump, then the handler returns", unseen_then_returns);
     unseen("an unseen jump from a frame's handler, over two streams", unseen_from_a_frame);
     unseen("an unseen jump out of a read whose stream a handler closed", unseen_after_close);
+    eight_rounds("byte calls after an unseen jump, plain then plain", byte_plain_plain);
+    eight_rounds("byte calls after an unseen jump, siginfo then siginfo", byte_info_info);
+    eight_rounds("byte calls after an unseen jump, plain then siginfo", byte_plain_info);
+    eight_rounds("three handlers, a jump over one", middle_is_kept);
+    eight_rounds("deep use after an unseen jump", goes_down);
+    eight_rounds("zeros over what an unseen jump left", zeros_over_it);
+    eight_rounds("a pattern over what an unseen jump left", pattern_over_it);
     return 0;
 }
 
