@@ -681,13 +681,12 @@ fn replace_wakes_the_waiters_of_the_old_handle_unless_the_negative_control_is_on
             .obs_register(9, obj, kcore::observe::ObsKind::Mask(SIG0 as u32), via)
             .unwrap());
         w.ok(nr::HANDLE_REPLACE, [ev, SAME, 0, 0, 0, 0]);
-        let n = w.objs.cx().take_notify();
+        let n = w.objs.cx().take_wakes();
         assert_eq!(
-            n.threads.try_to_vec().unwrap(),
+            n,
             if skip { vec![] } else { vec![9] },
             "skip_forced_touch = {skip}"
         );
-        w.objs.cx().recycle_notify(n);
     }
 }
 

@@ -110,7 +110,7 @@ impl W {
     fn write(&mut self, end: ObjId) -> Result<(), HotError> {
         let data = vec![7u8; KERNEL_MSG_BYTES];
         let mut ans = Answer::new();
-        ans.fit(self.own.reg.shared()).unwrap();
+        ans.fit().unwrap();
         let mut v = View::new(self.own.reg.shared(), &self.own.reg.timers, &mut ans);
         arm(usize::MAX);
         let r = hot::kernel_write(&mut v, end, data, &mut self.jobs);

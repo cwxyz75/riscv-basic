@@ -28,7 +28,7 @@ struct W {
 }
 
 fn view<'a>(reg: &'a kcore::object::Registry<KObj>, ans: &'a mut Answer) -> View<'a, KObj> {
-    ans.fit(reg.shared()).unwrap();
+    ans.fit().unwrap();
     View::new(reg.shared(), &reg.timers, ans)
 }
 

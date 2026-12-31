@@ -396,7 +396,27 @@ fn spawn_tail<M: PhysMem>(
     (target, inner): (&Process, &mut ProcInner),
 ) -> Result<Spawn, SpawnErr> {
     let placed = spawn_stack_or_back(us, spaces, mem, (me, args, pre), made, (target, inner));
+    if args.place.is_none() && matches!(placed, Err(SpawnErr::Stale)) {
+        undo_stale_spawn(us, spaces, mem, (me, args.tjob), made);
+    }
     spawn_finish(us, spaces, mem, args, (made, image, target), placed)
+}
+
+/// A stale refusal of a call that places no stack (`no_stack`'s, which undid nothing; a refused room or stack has undone its own): the handle to the
+/// thread's object and the thread's charge go, after the sections have ended (OBJ comes first). A frame of its own (KT13).
+#[inline(never)]
+fn undo_stale_spawn<M: PhysMem>(
+    us: &mut ProcCx<'_>,
+    spaces: &mut crate::Spaces,
+    mem: &mut dyn MemAccess<M>,
+    (me, tjob): (u64, JobId),
+    made: Option<(Handle, ObjId)>,
+) {
+    mem.end();
+    spaces.release();
+    let shared = us.shared;
+    let objs = &mut kcore::ipc::Kobjs::new(&shared.reg, &mut *us.sec);
+    undo_spawn(made, &shared.procs, objs, mem.ledger(), (me, tjob));
 }
 
 /// `spawn_tail`'s last step: with the stack placed (a refusal is the answer), the sections end and the thread is registered. A frame of its own (KT13).
@@ -416,8 +436,9 @@ fn spawn_finish<M: PhysMem>(
         SpawnErr,
     >,
 ) -> Result<Spawn, SpawnErr> {
+    // (the stack's section and the target's space end before the registration takes the thread's object, or a refusal closes the handle to it: OBJ
+    // comes first)
     let (stack, room) = placed?;
-    // (the stack's section and the target's space end before the registration takes the thread's object: OBJ comes first)
     mem.end();
     spaces.release();
     spawn_register(us, args, (made, stack), image, room, target)

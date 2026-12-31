@@ -134,13 +134,6 @@ pub(crate) fn irq_owners() -> Option<&'static kcore::irqown::IrqOwners> {
     unsafe { p.as_ref() }
 }
 
-/// The room of each hart's interrupt answer (`PerHart::irq_ans`): the wakes one external interrupt's fires collect before they are made. A device's
-/// interrupt object is waited on by its driver's thread or bound to one port, so a fire wakes one or two threads; past this room a wake goes on the
-/// answer's chain and is made all the same (`Answer::drain_wakes`), so the bound costs only speed.
-const IRQ_WAKES: usize = 32;
-/// The ports one external interrupt's fires may name (a hint).
-const IRQ_PORTS: usize = 8;
-
 /// The process table's shared index (OSP5 item 3), kept for good once `fresh_state` made the table: what a path that holds no `UserState` reads a process's
 /// header through ([`proc_head`]).
 static PROCS_SHARED: core::sync::atomic::AtomicPtr<ksys::ProcShared> =
@@ -376,6 +369,7 @@ fn fresh_state() {
     {
         panic!("the observer records");
     }
+    s.reg_boot().set_chain_watch(&crate::percpu::CHAIN_OWED);
     let shared = alloc::sync::Arc::clone(s.objs().shared());
     OBJ_SHARED.store(
         alloc::sync::Arc::into_raw(shared).cast_mut(),
@@ -393,10 +387,8 @@ fn fresh_state() {
         core::sync::atomic::Ordering::Release,
     );
     for h in 0..crate::percpu::count() {
-        let Ok(room) = kcore::observe::Answer::with_room(IRQ_WAKES, IRQ_PORTS) else {
-            panic!("the interrupt answers");
-        };
-        let Ok(a) = kcore::fbox::FBox::try_new_with(move || room) else {
+        // (a fire's wakes go on the answer's chain: it holds no buffer, so an interrupt allocates nothing, X8)
+        let Ok(a) = kcore::fbox::FBox::try_new_with(kcore::observe::Answer::new) else {
             panic!("the interrupt answers");
         };
         irq::off(|| drop(crate::percpu::hart(h).irq_ans.put(a)));

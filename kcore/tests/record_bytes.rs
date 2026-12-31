@@ -769,7 +769,7 @@ fn a_queue_drained_by_hot_reads_gives_its_room_back() {
                  ans: &mut Answer,
                  n: u64| {
         for _ in 0..n {
-            ans.fit(own.reg.shared()).unwrap();
+            ans.fit().unwrap();
             let mut v = View::new(own.reg.shared(), &own.reg.timers, ans);
             let at = hot::once_end(&v, t, b).unwrap();
             let ask = hot::OnceAsk {

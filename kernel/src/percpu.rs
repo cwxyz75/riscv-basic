@@ -181,34 +181,34 @@ impl<T> BoxCell<T> {
     }
 }
 
-/// A hart's spare answer room (`kcore::observe::Room`): what a hot call that sleeps gave up, for the next answer that collects on the hart.
+/// A hart's spare answer buffers (`kcore::observe::NoteBufs`): what a hot call that sleeps gave up, for the next answer that collects on the hart.
 /// Touched only by its own hart with interrupts off.
-pub struct RoomCell(core::cell::UnsafeCell<Option<kcore::observe::Room>>);
+pub struct BufsCell(core::cell::UnsafeCell<Option<kcore::observe::NoteBufs>>);
 
 // SAFETY: only the owning hart reads or writes it, with interrupts off, so there is never a concurrent access; the buffers are of plain ids, made on one
 // hart and freed on any.
-unsafe impl Sync for RoomCell {}
+unsafe impl Sync for BufsCell {}
 
-impl RoomCell {
-    const fn new() -> RoomCell {
-        RoomCell(core::cell::UnsafeCell::new(None))
+impl BufsCell {
+    const fn new() -> BufsCell {
+        BufsCell(core::cell::UnsafeCell::new(None))
     }
 
-    /// Take this hart's room out. Interrupts must be off (checked).
-    pub fn take(&self) -> Option<kcore::observe::Room> {
+    /// Take this hart's buffers out. Interrupts must be off (checked).
+    pub fn take(&self) -> Option<kcore::observe::NoteBufs> {
         debug_assert!(
             !crate::arch::irq::enabled(),
-            "a hart's spare room is used with interrupts on"
+            "a hart's spare buffers are used with interrupts on"
         );
         // SAFETY: see the `Sync` impl: one hart, interrupts off, no re-entry.
         unsafe { (*self.0.get()).take() }
     }
 
-    /// Put a room here if the hart has none; otherwise it is given back to the caller (to drop with no lock held).
-    pub fn put(&self, r: kcore::observe::Room) -> Option<kcore::observe::Room> {
+    /// Put buffers here if the hart has none; otherwise it is given back to the caller (to drop with no lock held).
+    pub fn put(&self, r: kcore::observe::NoteBufs) -> Option<kcore::observe::NoteBufs> {
         debug_assert!(
             !crate::arch::irq::enabled(),
-            "a hart's spare room is used with interrupts on"
+            "a hart's spare buffers are used with interrupts on"
         );
         // SAFETY: see the `Sync` impl: one hart, interrupts off, no re-entry.
         let slot = unsafe { &mut *self.0.get() };
@@ -347,11 +347,11 @@ pub struct PerHart {
     /// Set by `hot::hot_syscall_inner` as it returns false, read by the trap handler's full path and taken at the start of the call (`user::user_syscall`).
     pub quiet_moved: AtomicBool,
     /// The answer the hot calls on this hart collect into (OSP4 part 3, `user::hot`): taken out by a call before its locks and put back after (a call
-    /// that sleeps keeps it, without its room, and the next call here makes another), so a call never shares one.
+    /// that sleeps keeps it, without its buffers, and the next call here makes another), so a call never shares one.
     pub hot_ans: AnswerCell,
-    /// The room of a hot call that sleeps (`hot::give_room`): the next answer collected into on this hart takes it, so the heap holds a room a hart,
-    /// not one a sleeper.
-    pub hot_room: RoomCell,
+    /// The buffers of a hot call that sleeps (`hot::give_bufs`): the next answer collected into on this hart takes them, so the heap holds one set a
+    /// hart, not one a sleeper.
+    pub hot_bufs: BufsCell,
     /// The answer the external-interrupt path collects its wakes into (OSP5 item 4, `user::irq_fired`): made at boot with a fixed room (`user::fresh_state`)
     /// and never fitted again, so an interrupt allocates nothing (X8). Taken out for a fire and put back with what it collected; its wakes are made after the
     /// interrupt's locks (`wake::deliver_irq_wakes`), which empty it.
@@ -454,6 +454,10 @@ pub struct PerHart {
     /// Whether the wakes a call of this hart is about to make are a direct hand-off to this hart (a `channel_call` that queued its request and blocks next,
     /// L24): set by the call that decided it, read and cleared where its wakes are made (`user::call::wake_answer`).
     pub wake_sync: AtomicBool,
+    /// Debug: the wakes this hart has claimed for an answer's chain and not yet made (`kcore::observe::Answer::drain_wakes`: none may be owed where the
+    /// hart can be switched, take a preemption point or turn its interrupts on).
+    #[cfg(debug_assertions)]
+    pub chain_owed: core::sync::atomic::AtomicUsize,
     /// The slices of dying lists this hart's payers paid (`user::wake::pay_dying`, ORG1: a slice is at most `RELEASE_UNITS` references), and the part of them paid
     /// by the collector and the creating calls' rounds: plain words written by their own hart, summed at the read (`debug_stat` 333, 334).
     pub slices_paid: AtomicU64,
@@ -646,7 +650,7 @@ impl PerHart {
             cur_ht: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             quiet_moved: AtomicBool::new(false),
             hot_ans: AnswerCell::new(),
-            hot_room: RoomCell::new(),
+            hot_bufs: BufsCell::new(),
             irq_ans: AnswerCell::new(),
             cold_sec: BoxCell::new(),
             obj_hold_max: AtomicU64::new(0),
@@ -682,6 +686,8 @@ impl PerHart {
             owed: OwedCell::new(),
             uids: UidCell::new(),
             wake_sync: AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            chain_owed: core::sync::atomic::AtomicUsize::new(0),
             slices_paid: AtomicU64::new(0),
             slices_off_path: AtomicU64::new(0),
             attention_seen: AtomicU64::new(0),
@@ -796,4 +802,52 @@ pub fn check_switch_allowed(what: &str) {
         !this().no_switch.load(Ordering::Relaxed),
         "a switch point inside a reclaim drop's stretch: {what}"
     );
+}
+
+/// The debug kernel's count of the wakes a hart owes ([`kcore::obsrec::ChainWatch`]): a claim and a drain are both made on the hart that owes the wake,
+/// with interrupts off.
+pub struct ChainOwed;
+
+/// Installed in the object registry at boot.
+pub static CHAIN_OWED: ChainOwed = ChainOwed;
+
+impl kcore::obsrec::ChainWatch for ChainOwed {
+    fn claimed(&self) {
+        #[cfg(debug_assertions)]
+        this().chain_owed.fetch_add(1, Ordering::Relaxed);
+    }
+    fn drained(&self) {
+        #[cfg(debug_assertions)]
+        this().chain_owed.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// This hart's count of owed wakes, by one load through `tp`: the check is at every end of an `irq::off`, so it costs a load and a branch and no more
+/// (`this()` and an atomic are calls in a debug kernel). Read with interrupts on, it may be another hart's: a caller then looks at `sstatus` next.
+#[cfg(debug_assertions)]
+#[inline(always)]
+pub fn owed_wakes_here() -> usize {
+    // SAFETY: `tp` holds `&PerHart` in kernel code (`bind`, as `this()` reads it), so `tp + offset` is that record's counter, an aligned word that
+    // lives for ever.
+    unsafe { crate::arch::word_at_thread_pointer(core::mem::offset_of!(PerHart, chain_owed)) }
+}
+
+/// A debug kernel stops here when this hart owes a wake: `what` is a preemption point, a switch or interrupts turned on. Interrupts off.
+#[inline(always)]
+#[track_caller]
+pub fn check_no_owed_wakes(what: &str) {
+    #[cfg(debug_assertions)]
+    if owed_wakes_here() != 0 {
+        owed_wakes_at(what);
+    }
+    let _ = what;
+}
+
+#[cfg(debug_assertions)]
+#[inline(never)]
+#[track_caller]
+fn owed_wakes_at(what: &str) {
+    // (read and cleared before the panic, whose own path turns interrupts on and switches)
+    let owed = this().chain_owed.swap(0, Ordering::Relaxed);
+    assert!(owed == 0, "{owed} wakes are on an answer's chain at {what}");
 }

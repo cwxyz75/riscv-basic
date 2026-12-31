@@ -282,7 +282,11 @@ pub fn wait_for_teardowns(done: impl FnMut() -> bool, deadline: u64) -> bool {
 #[inline(never)]
 fn cpu_subject_gone(objs: &mut kcore::ipc::Kobjs, subject: kcore::timer::Subject) {
     // (a subject can have as many timers as its job's memory pays for: a preemption point between the batches of 16, KW1)
-    ipc::cpu_subject_gone_with(objs, subject, &mut || {
+    ipc::cpu_subject_gone_with(objs, subject, &mut |objs| {
+        // (the batch's wakes before the preemption point: an answer's chain crosses none)
+        if let Some(reg) = super::registry() {
+            super::call::wake_threads(reg, objs.answer());
+        }
         crate::irq::window();
         true
     });
@@ -1068,7 +1072,7 @@ fn account_leave(
     ipc::thread_cpu_final(objs, tobj, p.obj(), cpu);
     // (OF2: see `teardown_take`; one batch only: this is inside the epoch pin of `leave_record`, where no switch point may come, and the rest are fired by
     // the thread's exit once the pin is released)
-    ipc::cpu_subject_gone_with(objs, kcore::timer::Subject::Thread(tid), &mut || false);
+    ipc::cpu_subject_gone_with(objs, kcore::timer::Subject::Thread(tid), &mut |_| false);
     shared.clocks.thread_ended(p.clock);
     credit_thread(&mut kmem::lazy_jobs(), p.job);
     if whole {

@@ -1,6 +1,5 @@
-//! A call that sleeps over a caller's answer holds none of the room that grows with the threads of the system (`Answer::take_room`). Every
-//! sleeper that kept it held a wake vector for every thread: the heap grew with the square of the threads (`more_threads_than_the_old_stack_window_held`
-//! on 4 GiB refused a spawn at 23,354 of 33,000 threads). A counting allocator says what is held.
+//! A call that sleeps over a caller's answer holds none of its buffers (`Answer::take_bufs`: the removed-handle notes and the references owed, some
+//! 12 KiB, which no job pays for). A counting allocator says what is held.
 
 use kcore::observe::Answer;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -36,36 +35,39 @@ fn held() -> i64 {
 }
 
 #[test]
-fn a_sleeping_calls_answer_holds_no_room_that_grows_with_the_threads() {
-    const THREADS: usize = 33_000;
+fn a_sleeping_calls_answer_holds_no_buffer() {
     let before = held();
-    let mut a = Answer::with_room(THREADS, 64).unwrap();
-    assert!(held() - before >= (THREADS * 8) as i64, "the room is made");
-    let room = a.take_room().expect("an empty answer gives its room");
-    let at = held();
-    drop(room);
-    assert!(
-        at - held() >= (THREADS * 8) as i64,
-        "the room is the wake vector"
+    let mut a = Answer::new();
+    a.fit().unwrap();
+    let fitted = held() - before;
+    assert!(fitted > 0, "the buffers are made");
+    let bufs = a.take_bufs().expect("an empty answer gives its buffers");
+    assert_eq!(
+        held() - before,
+        fitted,
+        "they are held by whoever has them now"
     );
+    assert!(a.take_bufs().is_none(), "there is nothing to take twice");
+    drop(bufs);
     assert_eq!(held() - before, 0, "what the sleeper keeps holds no heap");
-    assert!(a.take_room().is_none(), "there is no room to take twice");
 }
 
 #[test]
-fn a_room_goes_back_without_an_allocation() {
-    let mut a = Answer::with_room(1000, 8).unwrap();
+fn buffers_go_back_without_an_allocation() {
+    let mut a = Answer::new();
     let mut b = Answer::new();
-    let room = a.take_room().unwrap();
+    a.fit().unwrap();
+    let bufs = a.take_bufs().unwrap();
     let before = held();
     assert!(
-        b.put_room(room).is_none(),
-        "an answer with no room takes one"
+        b.put_bufs(bufs).is_none(),
+        "an answer with no buffer takes them"
     );
     assert_eq!(held(), before);
-    // (an answer that has its room gives a second one back)
-    let other = Answer::with_room(10, 1).unwrap().take_room().unwrap();
-    assert!(b.put_room(other).is_some());
+    // (an answer that has its buffers gives a second set back)
+    let mut c = Answer::new();
+    c.fit().unwrap();
+    assert!(b.put_bufs(c.take_bufs().unwrap()).is_some());
 }
 
 /// What a thread asleep on the hot path keeps of the heap for its call: the answer itself. The thread's record pays for a section for the call it

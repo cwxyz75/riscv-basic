@@ -180,7 +180,7 @@ pub(super) fn job_kill(cx: &mut CallCx, a: [u64; 6]) -> Reply {
         // (each kill allocates nothing: T257)
         request_kill(pid, code);
         // (KW1, AC7: a preemption point between two victims; a kill is a mark set once and wakes, so a victim seen twice is killed once, J1, J2)
-        irq::window();
+        cx.window();
     }
     if me_inside {
         // (the mark ends this thread on its way out of the call, with the kill's code, after the call has given its context back)
