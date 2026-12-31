@@ -109,7 +109,7 @@ impl File {
     }
 
     /// The next byte, if all that [`getc_in`] would do is take it from the buffer.
-    #[inline]
+    #[inline(always)]
     unsafe fn take_buffered(f: *mut File) -> Option<c_int> {
         if (*f).ungot >= 0 || (*f).wlen != 0 || (*f).rpos >= (*f).rlen {
             return None;
@@ -122,7 +122,7 @@ impl File {
 
     /// Put `c` in the buffer, if that is all [`put`] would do with it: the stream is writing already, the buffer is not filled by it, and
     /// its buffering asks for no write. `None`: nothing was done.
-    #[inline]
+    #[inline(always)]
     unsafe fn put_buffered(f: *mut File, c: u8) -> Option<c_int> {
         let mode = File::mode(f);
         // (`wlen != 0`: there is a buffer and the stream may be written; the rest is what `put` looks at before it copies)
@@ -967,13 +967,34 @@ unsafe fn at_once<R>(f: *mut File, op: impl FnOnce(*mut File) -> Option<R>) -> O
     r
 }
 
+// In the two that follow only the one-thread path is inline: it is `getc_unlocked`'s, and costs no more (a single thread has no lock to
+// take; `rdinstret` rows `c_stdio_*_locking`).
+
 /// # Safety
 /// `f` is a live stream.
-#[inline]
+#[inline(always)]
 unsafe fn get_byte(f: *mut File) -> c_int {
+    if crate::thread::threaded() {
+        return get_byte_threaded(f);
+    }
+    core::ptr::read_volatile(core::ptr::addr_of!((*f).flags));
+    if let Some(c) = crate::sig::unseen(|| File::take_buffered(f)) {
+        return c;
+    }
+    get_byte_entry(f)
+}
+
+#[inline(never)]
+unsafe fn get_byte_threaded(f: *mut File) -> c_int {
     if let Some(c) = at_once(f, |f| File::take_buffered(f)) {
         return c;
     }
+    get_byte_entry(f)
+}
+
+/// [`get_byte`] for a byte the buffer does not have, or a lock that is not free.
+#[inline(never)]
+unsafe fn get_byte_entry(f: *mut File) -> c_int {
     let _entry = crate::sig::enter();
     take!(f, _held, EOF);
     getc_in(f)
@@ -981,11 +1002,29 @@ unsafe fn get_byte(f: *mut File) -> c_int {
 
 /// # Safety
 /// `f` is a live stream.
-#[inline]
+#[inline(always)]
 unsafe fn put_byte(c: c_int, f: *mut File) -> c_int {
+    if crate::thread::threaded() {
+        return put_byte_threaded(c, f);
+    }
+    core::ptr::read_volatile(core::ptr::addr_of!((*f).flags));
+    if let Some(c) = crate::sig::unseen(|| File::put_buffered(f, c as u8)) {
+        return c;
+    }
+    put_byte_entry(c, f)
+}
+
+#[inline(never)]
+unsafe fn put_byte_threaded(c: c_int, f: *mut File) -> c_int {
     if let Some(c) = at_once(f, |f| File::put_buffered(f, c as u8)) {
         return c;
     }
+    put_byte_entry(c, f)
+}
+
+/// As [`get_byte_entry`].
+#[inline(never)]
+unsafe fn put_byte_entry(c: c_int, f: *mut File) -> c_int {
     let _entry = crate::sig::enter();
     take!(f, _held, EOF);
     if put_all(f, &[c as u8]) {

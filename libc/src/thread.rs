@@ -1244,7 +1244,13 @@ impl StreamLock {
         let m = self.0.get();
         // SAFETY: `count` is the holder's, which is this thread.
         unsafe {
-            if self.mine(my_tid()) {
+            let tid = my_tid();
+            // (a free lock: the word is all that says who holds it, and `count` how often)
+            if tid != 0 && self.try_free(tid) {
+                (*m).count = 1;
+                return Ok(());
+            }
+            if self.mine(tid) {
                 (*m).count = (*m).count.saturating_add(1);
                 return Ok(());
             }
@@ -1266,20 +1272,11 @@ impl StreamLock {
         }
     }
 
-    /// Whether the next [`unlock`](Self::unlock) lets go of it.
-    ///
-    /// # Safety
-    /// The caller holds it.
-    pub(crate) unsafe fn last(&self) -> bool {
-        // SAFETY: the holder's field.
-        unsafe { (*self.0.get()).count <= 1 }
-    }
-
-    /// Give back one take; nothing if the calling thread does not hold it.
+    /// Give back one take; nothing if the calling thread does not hold it. `last` runs before the take that lets go of it does so.
     ///
     /// # Safety
     /// Inside an entry.
-    pub(crate) unsafe fn unlock(&self) {
+    pub(crate) unsafe fn unlock(&self, last: impl FnOnce()) {
         let m = self.0.get();
         let tid = my_tid();
         if !self.mine(tid) {
@@ -1291,9 +1288,11 @@ impl StreamLock {
                 (*m).count -= 1;
                 return;
             }
+            last();
             (*m).count = 0;
-            (*m).owner.store(0, Ordering::Relaxed);
-            pi_release(m, (*m).kind.load(Ordering::Relaxed), tid);
+            if !self.release_free(tid) {
+                pi_release(m, (*m).kind.load(Ordering::Relaxed), tid);
+            }
         }
     }
 

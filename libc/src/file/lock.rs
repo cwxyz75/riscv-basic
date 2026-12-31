@@ -140,13 +140,13 @@ impl Hold {
 unsafe fn release(f: *mut File) {
     // SAFETY: the caller's; `dead` is looked at only by the holder.
     unsafe {
-        let lock = lock_of(f);
-        if lock.mine(crate::thread::my_tid()) && lock.last() && (*f).dead {
-            // (still held: an opening that takes the record now writes none of what the lock keeps)
-            (*f).dead = false;
-            super::retire(f);
-        }
-        lock.unlock();
+        lock_of(f).unlock(|| {
+            if (*f).dead {
+                // (still held: an opening that takes the record now writes none of what the lock keeps)
+                (*f).dead = false;
+                super::retire(f);
+            }
+        });
     }
 }
 

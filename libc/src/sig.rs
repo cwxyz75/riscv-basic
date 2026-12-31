@@ -345,7 +345,7 @@ fn callback_after<R>(seen: u64, f: impl FnOnce() -> R) -> R {
 /// Run `op`, which takes no lock, allocates nothing, calls nothing and only moves a few words of the program's, so that no handler and no
 /// asynchronous cancellation sees it half done. Not an entry ([`enter`]): a thread is counted as holding something, as the heap counts it
 /// (`rt::heap`), with plain loads and stores of its own word, and what was sent meanwhile is delivered on the way out. For a path run once a byte.
-#[inline]
+#[inline(always)]
 pub(crate) fn unseen<R>(op: impl FnOnce() -> R) -> R {
     let Some(t) = rt::tls::current() else {
         return op();
