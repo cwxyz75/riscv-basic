@@ -976,20 +976,13 @@ unsafe fn at_once<R>(f: *mut File, op: impl FnOnce(*mut File) -> Option<R>) -> O
 /// `f` is a live stream.
 #[inline(always)]
 unsafe fn get_byte(f: *mut File) -> c_int {
-    if crate::thread::threaded() {
-        return get_byte_threaded(f);
-    }
     core::ptr::read_volatile(core::ptr::addr_of!((*f).flags));
-    // (looked at again with handlers off: one may have made a second thread since; the entry takes the stream)
-    if let Some(c) = crate::sig::unseen(|| {
-        if crate::thread::threaded() {
-            return None;
-        }
-        File::take_buffered(f)
-    }) {
-        return c;
+    // (the thread count is read with handlers off: one could make a second thread between a look and the byte)
+    match crate::sig::unseen(|| (!crate::thread::threaded()).then(|| File::take_buffered(f))) {
+        Some(Some(c)) => c,
+        Some(None) => get_byte_entry(f),
+        None => get_byte_threaded(f),
     }
-    get_byte_entry(f)
 }
 
 #[inline(never)]
@@ -1012,20 +1005,15 @@ unsafe fn get_byte_entry(f: *mut File) -> c_int {
 /// `f` is a live stream.
 #[inline(always)]
 unsafe fn put_byte(c: c_int, f: *mut File) -> c_int {
-    if crate::thread::threaded() {
-        return put_byte_threaded(c, f);
-    }
     core::ptr::read_volatile(core::ptr::addr_of!((*f).flags));
     // (as [`get_byte`])
-    if let Some(c) = crate::sig::unseen(|| {
-        if crate::thread::threaded() {
-            return None;
-        }
-        File::put_buffered(f, c as u8)
+    match crate::sig::unseen(|| {
+        (!crate::thread::threaded()).then(|| File::put_buffered(f, c as u8))
     }) {
-        return c;
+        Some(Some(c)) => c,
+        Some(None) => put_byte_entry(c, f),
+        None => put_byte_threaded(c, f),
     }
-    put_byte_entry(c, f)
 }
 
 #[inline(never)]
