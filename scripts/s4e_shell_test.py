@@ -320,6 +320,8 @@ def sec_basics(s):
     step(b"busybox chmod 600 /run/a.sock\n", [b"$ busybox chmod 600 /run/a.sock"], "chmod reaches a socket node")
     step(b"ls -l /run\n", [b"$ ls -l /run", b"srw------- 0 a.sock"], "and ls -l shows the new mode")
     step(b"busybox find /run -type f\n", [b"$ busybox find /run -type f"], "and it is no regular file")
+    # (`%-d` is a flag of glibc's, which the C library's `strftime` reads: the day of the month with no padding)
+    expect_re(s, b"busybox date '+%-d'\n", [b"$ busybox date '+%-d'", re.compile(rb"[1-9]|[12][0-9]|3[01]")], "date +%-d prints the day unpadded")
     # the node outlived the program that made it, as on Unix, and every other job of the session uses the session's /run
     step(b"ls /run\n", [b"$ ls /run", b"a.sock"], "a job of the default namespace uses the session's /run: the node is still there when its owner is gone")
     # a program started with a new scope has a /run of its own (today a `confine` block is the sandboxing command): it cannot see the session's, and what it binds goes with it
