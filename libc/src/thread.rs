@@ -205,11 +205,10 @@ pub(crate) fn start_detached(
     arg: *mut c_void,
     stack: u64,
 ) -> bool {
-    // (explicitly of the normal policy: the notifier that makes a `SIGEV_THREAD` thread is kept above the program's real-time threads)
     let attr = Attr {
         stacksize: stack,
         detached: 1,
-        inherit: 1,
+        inherit: 0,
         policy: 0,
         priority: 0,
     };

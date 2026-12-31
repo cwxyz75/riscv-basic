@@ -32,7 +32,7 @@ const NORMAL_MAX: u8 = 31;
 /// The real-time priorities a policy has (POSIX asks for at least 32).
 const RT_LEVELS: c_int = 32;
 /// The normal priority a thread that leaves the real-time band gets: what a process's first thread starts with.
-const NORMAL: u8 = 10;
+pub(crate) const NORMAL: u8 = 10;
 
 /// Whether this process has set round robin on a thread: only then does `pthread_create` look at its creator's bit.
 static RR_USED: AtomicBool = AtomicBool::new(false);
@@ -96,13 +96,10 @@ fn write(h: u64, base: u8, rr: bool) -> Result<(), c_int> {
     } else {
         0
     };
-    if base > NORMAL_MAX {
-        crate::sigthread::before_raise(base);
-    }
     match rt::sys::thread_set_sched(h, base, flags).status {
         0 => {
             if base > NORMAL_MAX {
-                crate::sigthread::raised(base);
+                crate::sigthread::realtime_used();
             }
             Ok(())
         }

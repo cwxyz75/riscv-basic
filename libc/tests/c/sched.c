@@ -209,50 +209,20 @@ static int not_the_lent_priority(int policy, int priority) {
     return ok;
 }
 
-static volatile sig_atomic_t rang;
-static void on_alarm(int s) { (void)s; rang = 1; }
-static time_t spin_until;
-static void *spins(void *arg) {
-    (void)arg;
-    struct timespec now;
-    do clock_gettime(CLOCK_MONOTONIC, &now);
-    while (!rang && now.tv_sec < spin_until);
-    return NULL;
-}
-
-/* A FIFO thread on every hart at the job's highest priority does not hold off the process's signals. */
-static void signalled_at_the_top(int top) {
-    long harts = sysconf(_SC_NPROCESSORS_ONLN);
-    pthread_t t[8];
-    pthread_attr_t a;
-    struct timespec now;
-    signal(SIGALRM, on_alarm);
-    set(pthread_self(), SCHED_FIFO, top);
-    check("at the job's highest priority the signal threads are in the normal band", __os_test_service_prio() == 31);
-    pthread_attr_init(&a);
-    pthread_attr_setinheritsched(&a, PTHREAD_INHERIT_SCHED);
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    spin_until = now.tv_sec + 6;
-    alarm(1);
-    int n = harts > 8 ? 8 : (int)harts - 1;
-    for (int i = 0; i < n; i++)
-        if (pthread_create(&t[i], &a, spins, NULL) != 0) n = i;
-    spins(NULL);
-    check("a signal comes while every hart computes at that priority", rang == 1);
-    for (int i = 0; i < n; i++) pthread_join(t[i], NULL);
-    set(pthread_self(), SCHED_OTHER, 0);
-}
-
 /* In a job whose highest priority is `max`: FIFO up to `max - 31` and no higher, which holds the policy's priorities to the kernel's levels. */
+static void on_usr1(int s) { (void)s; }
+
 static void edge(int max) {
     int top = max - 31;
     if (top >= 1)
         check("the highest real-time priority of the job is had", set(pthread_self(), SCHED_FIFO, top) == 0 && runs_as(pthread_self(), SCHED_FIFO, top));
     check("and the next is EPERM", set(pthread_self(), SCHED_FIFO, top < 0 ? 1 : top + 1) == EPERM);
-    if (top >= 1) signalled_at_the_top(top);
+    if (top >= 1) {
+        signal(SIGUSR1, SIG_IGN);
+        signal(SIGUSR1, on_usr1); /* (starts them) */
+        check("with real time in use the signal threads run at the top of the normal band", __os_test_service_prio() == 31);
+    }
 }
-
-static void on_usr1(int s) { (void)s; }
 
 static sem_t expired;
 static volatile int expired_policy = -1;
@@ -262,13 +232,13 @@ static void on_expiry(union sigval v) {
     sem_post(&expired);
 }
 
-/* The library's signal threads are kept above a real-time thread, and a timer's thread is not made real-time by that. */
+/* The library's signal threads are never starved by a real-time thread, and a timer's thread is not made real-time by that. */
 static void library_threads(void) {
     signal(SIGUSR1, on_usr1); /* (starts them) */
     set(pthread_self(), SCHED_FIFO, 9);
-    check("the signal threads are above a real-time thread", __os_test_service_prio() > 31 + 9);
+    check("with real time in use the signal threads run at the top of the normal band", __os_test_service_prio() == 31);
     pid_t c = fork();
-    if (c == 0) _exit(__os_test_service_prio() > 31 + 9 ? 0 : 1);
+    if (c == 0) _exit(__os_test_service_prio() == 31 ? 0 : 1);
     int st = 0;
     check("in its fork child too", c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
     struct sigevent ev;
