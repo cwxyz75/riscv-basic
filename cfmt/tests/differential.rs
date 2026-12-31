@@ -670,7 +670,7 @@ fn timegm_normalises_like_the_host() {
 
 #[test]
 fn strftime_matches_the_host() {
-    // `%s` goes through the host's `mktime`, which reads the zone: ours has UTC only. (No other test here reads TZ.)
+    // `%s` goes through the host's `mktime`, which reads the zone: ours has UTC only. (The other test that sets TZ sets the same.)
     std::env::set_var("TZ", "UTC0");
     let mut r = Rng(0xabcd_ef01_2345_6789);
     let convs = b"aAbBcCdDeFgGhHIjmMnprRsStTuUVwWxXyYz%";
@@ -686,7 +686,7 @@ fn strftime_matches_the_host() {
             // `%s` is the time the fields came from; the host is asked from the epoch on (before it, hosts' `mktime` differ)
             if c == b's' {
                 let mut got = Vec::new();
-                cfmt::time::strftime(b"%s", &o, &mut got).expect("%s is a conversion");
+                cfmt::time::strftime(b"%s", &o, 127, &mut got).expect("it fits");
                 assert_eq!(String::from_utf8_lossy(&got), t.to_string(), "%s");
                 if t < 0 {
                     continue;
@@ -700,22 +700,94 @@ fn strftime_matches_the_host() {
             };
             buf.truncate(n);
             let mut got = Vec::new();
-            cfmt::time::strftime(&[b'%', c], &o, &mut got).unwrap();
+            cfmt::time::strftime(&[b'%', c], &o, 127, &mut got).unwrap();
             assert_eq!(got, buf, "%{} at t = {t}", c as char);
         }
     }
-    // an unknown conversion is an error
-    assert!(cfmt::time::strftime(b"%Q", &cfmt::time::gmtime(0).unwrap(), &mut Vec::new()).is_err());
     // a mixed format
     let mut v = Vec::new();
     cfmt::time::strftime(
         b"%Y-%m-%d %H:%M:%S|%a %b %e|%j|%%",
         &cfmt::time::gmtime(1_700_000_000).unwrap(),
+        127,
         &mut v,
     )
     .unwrap();
     assert_eq!(
         String::from_utf8(v).unwrap(),
         "2023-11-14 22:13:20|Tue Nov 14|318|%"
+    );
+}
+
+/// glibc's flags, widths and modifiers, and what it does with what it does not know: every combination, against a glibc host alone
+/// (Apple's `strftime` has none of this). The portable test has the fixed cases.
+#[cfg(target_os = "linux")]
+#[test]
+fn strftime_flags_match_glibc() {
+    std::env::set_var("TZ", "UTC0");
+    let flags = ["", "-", "_", "0", "^", "#", "^#", "-^", "_0", "0-", "0_"];
+    let widths = ["", "1", "2", "3", "6", "12", "30"];
+    let modifiers = ["", "E", "O"];
+    let convs = "aAbBcCdDeFgGhHIjklmMnpPrRsStTuUVwWxXyYzZ%Q+Ji?";
+    let times = [
+        0i64,
+        86_399,
+        1_700_000_000,
+        1_709_164_800 + 12 * 3600 + 5,
+        253_402_300_800,
+        -30_000_000_000,
+        -62_198_755_200,
+        -70_000_000_000,
+    ];
+    let mut bad = Vec::new();
+    let mut compare = |fmt: &str, t: i64| {
+        let mut h = host_tm(t);
+        h.zone = c"UTC".as_ptr();
+        let f = CString::new(fmt).unwrap();
+        for max in [256usize, 8] {
+            let mut buf = vec![0u8; 256];
+            // SAFETY: `buf` has room for `max` bytes; `f` is NUL-terminated; `h` is a filled tm.
+            let n = unsafe {
+                host_time::strftime(buf.as_mut_ptr() as *mut c_char, max, f.as_ptr(), &h)
+            };
+            buf.truncate(n);
+            let mut got = Vec::new();
+            if cfmt::time::strftime(fmt.as_bytes(), &ours_tm(&h), max - 1, &mut got).is_err() {
+                got.clear();
+            }
+            if got != buf {
+                bad.push(format!(
+                    "{fmt:?} at {t}, room {max}: ours {:?}, glibc {:?}",
+                    String::from_utf8_lossy(&got),
+                    String::from_utf8_lossy(&buf)
+                ));
+            }
+        }
+    };
+    for t in times {
+        for c in convs.chars() {
+            for flag in flags {
+                for width in widths {
+                    for m in modifiers {
+                        // (`%s` asks the host's `mktime`, which differs before the epoch)
+                        if c == 's' && t < 0 {
+                            continue;
+                        }
+                        compare(&format!("<%{flag}{width}{m}{c}>"), t);
+                    }
+                }
+            }
+        }
+        for fmt in [
+            "%", "a%", "%5", "%-", "%E", "%_10", "%^ab", "x%!y", "%%%", "%E%",
+        ] {
+            compare(fmt, t);
+        }
+    }
+    bad.truncate(40);
+    assert!(
+        bad.is_empty(),
+        "strftime differs from glibc:\n{}",
+        bad.join("\n")
     );
 }
