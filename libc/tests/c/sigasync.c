@@ -357,7 +357,7 @@ static void count(void) {
 #ifndef STANDALONE
 extern void __os_test_refuse_signal_thread(int on);
 extern int __os_sig_thread_running(void);
-static atomic_int deaf_returned, deaf_in_gap[2];
+static atomic_int deaf_returned, deaf_in_gap[3];
 
 // A `sigwait` with no signal thread (its start refused) sleeps on the server's connection, and a `kill` of the process by another thread of its own
 // must be heard all the same: one waiter is asleep when it is sent, the other between its look and its sleep.
@@ -369,8 +369,8 @@ static void *deaf_waiter(void *arg) {
     struct timespec limit = {10, 0}, t0, t1;
     CHECK(clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
     atomic_store(&ready, 1);
-    if (who == 1)
-        __os_sleep_gap((int *)&deaf_in_gap[who], 100);
+    // (the flag says the wait has looked and is on its way to sleep; the second waiter is held there while the signal is sent)
+    __os_sleep_gap((int *)&deaf_in_gap[who], who == 1 ? 100 : 1);
     int got = sigtimedwait(&set, 0, &limit);
     CHECK(clock_gettime(CLOCK_MONOTONIC, &t1) == 0);
     atomic_store(&deaf_returned, 1);
@@ -396,19 +396,13 @@ static void deaf(void) {
     // (the third wait comes after the bell has rung: it sleeps, and does not spin)
     for (long who = 0; who < 3; who++) {
         atomic_store(&deaf_returned, 0);
-        unsigned long sleeps = __os_sleeps();
         pthread_t t = start(deaf_waiter, (void *)who);
-        if (who != 1) {
-            // (bounded: a waiter that never sleeps is a failure that says so, not a hang)
-            for (int i = 0; i < 5000 && __os_sleeps() == sleeps; i++)
-                nap(1);
-            CHECK(__os_sleeps() != sleeps);
+        // (bounded: a waiter that never gets there is a failure that says so, not a hang)
+        for (int i = 0; i < 5000 && !atomic_load(&deaf_in_gap[who]); i++)
+            nap(1);
+        CHECK(atomic_load(&deaf_in_gap[who]));
+        if (who != 1)
             nap(30);
-        } else {
-            for (int i = 0; i < 5000 && !atomic_load(&deaf_in_gap[who]); i++)
-                nap(1);
-            CHECK(atomic_load(&deaf_in_gap[who]));
-        }
         if (who == 2) {
             unsigned long before = __os_sleeps();
             nap(100);

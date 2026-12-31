@@ -948,6 +948,8 @@ pub(crate) fn take_all_pending(pidd: u64) -> Result<u64, c_int> {
         }
     }
     if let Some(e) = refused {
+        // (what was held back is pending again: a `sigwait` that looked meanwhile looks again)
+        crate::reactor::changed();
         return Err(e);
     }
     let mut t = TABLE.lock();
