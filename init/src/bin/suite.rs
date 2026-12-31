@@ -72422,6 +72422,30 @@ fn sigasync_case(case: &[u8], want: &str) -> Outcome {
     Ok(())
 }
 
+/// The `ucontext` of a handler that its own thread runs (`libc/tests/c/sigctx.c`; `sigctx.expected` is what Linux prints too): with no
+/// process server and with one. And code that a handler sent elsewhere and that comes back ends the process.
+fn a_handler_is_given_the_interrupted_calls_context() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/sigctx.expected");
+    for (case, want) in [
+        (&b"run"[..], WANT),
+        (b"server", WANT),
+        (
+            b"comeback",
+            // (the line the library says on the standard error comes with what was printed)
+            "libc: code that a signal handler sent elsewhere came back to the old pc: the process ends\n\
+             came back to the old pc: ended -11\n",
+        ),
+    ] {
+        let (code, out) = ctest_case_out(&[b"ctest", b"sigctx", case], u64::MAX, None, true, true)?;
+        if code != 0 || out != want.as_bytes() {
+            print_lines(&out);
+        }
+        ensure_eq!(code, 0, "ctest sigctx");
+        ensure!(out == want.as_bytes(), "the transcript");
+    }
+    Ok(())
+}
+
 /// SGN8: one case of `libc/tests/c/sigrt.c`, which prints exactly `want`.
 fn sigrt_case(case: &[u8], want: &str) -> Outcome {
     let (code, out) = ctest_case_out(&[b"ctest", b"sigrt", case], u64::MAX, None, true, true)?;
@@ -72761,6 +72785,7 @@ fn ctest_case_bundle(
     // (who is at the other end of a socket is the process server's to say: SGN7)
     let pids = match (args.get(1), args.get(2)) {
         (Some(&b"scm") | Some(&b"exec") | Some(&b"sigrt"), _)
+        | (Some(&b"sigctx"), Some(&b"server"))
         | (_, Some(&b"abandoned") | Some(&b"lostspawn") | Some(&b"deaf")) => Some(PidRig::start()?),
         _ => None,
     };
@@ -84833,6 +84858,10 @@ pub fn app_main() -> i32 {
         ("the_wall_clock_costs_no_system_call", the_wall_clock_costs_no_system_call),
         ("date_prints_the_hosts_day", date_prints_the_hosts_day),
         ("a_spinning_thread_runs_a_handler", a_spinning_thread_runs_a_handler),
+        (
+            "a_handler_is_given_the_interrupted_calls_context",
+            a_handler_is_given_the_interrupted_calls_context,
+        ),
         ("two_threads_signalling_a_third_lose_nothing", two_threads_signalling_a_third_lose_nothing),
         ("a_signal_between_the_check_and_the_sleep_is_not_lost", a_signal_between_the_check_and_the_sleep_is_not_lost),
         ("a_sleeping_read_and_a_contended_mutex_take_no_sleep_list", a_sleeping_read_and_a_contended_mutex_take_no_sleep_list),
@@ -87443,7 +87472,8 @@ pub fn app_main() -> i32 {
     ];
     // Shard `m` (15) is the tests of what was shard `f` that run after its longest, all but the first 16 s of them (the sockets epic's gate, 2026-12-28: smoke f ran 587 of its 600 s).
     // The list is in `scripts/os_boot_test.py` too.
-    const SHARD_M: [&str; 98] = [
+    const SHARD_M: [&str; 99] = [
+        "a_handler_is_given_the_interrupted_calls_context",
         "a_spinning_thread_runs_a_handler",
         "two_threads_signalling_a_third_lose_nothing",
         "a_signal_between_the_check_and_the_sleep_is_not_lost",

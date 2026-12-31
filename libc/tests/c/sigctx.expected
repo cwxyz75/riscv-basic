@@ -1,0 +1,18 @@
+raise: context 1 pc 1 sp in the call 1 record 1 signo 1
+pause: -1 EINTR 1 context 1 sp in the call 1
+nanosleep: -1 context 1 sp in the call 1
+mask in the context: usr2 1 usr1 0 hup 0
+mask after it was changed: usr2 0 usr1 0 hup 1
+sigsuspend: context 1 usr1 1 term 0; after: usr1 1 hup 1 term 0
+pselect: -1 context 1 term 0; after: term 0
+no alternate stack: disabled 1
+alternate stack: said 1 handler on it 1 sp off it 1 sp below the caller 1 below it untouched 1
+nested: runs 2 inner below outer 1
+queued: context 1 value 77
+rounding: put back after a plain handler 1, after one with a context 1, changed in the context 1
+registers changed without the pc: went on 1
+siglongjmp out 2000 times: blocked 0, the next has a context 1
+a fork child: ended 0
+a vfork child: ended 0
+sent elsewhere: argument 1, a later signal reached a loop 1
+a changed pc: ended 0

@@ -841,6 +841,8 @@ int stdiocost_test(const char *what);
 int eintr_test(int argc, char **argv);
 int sigrt_test(const char *what, const char *path);
 #define RUN_SIGRT(argc, argv) ((argc) > 2 && strcmp((argv)[1], "sigrt") == 0)
+int sigctx_test(const char *what);
+#define RUN_SIGCTX(argc, argv) ((argc) > 2 && strcmp((argv)[1], "sigctx") == 0)
 int sigasync_test(const char *what);
 #define RUN_SIGASYNC(argc, argv) ((argc) > 2 && strcmp((argv)[1], "sigasync") == 0)
 int timers_test(int argc, char **argv);
@@ -956,6 +958,8 @@ static int sigrestart_test(const char *which, const char *dir) { (void)which; (v
 static int eintr_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 static int faults_test(const char *which, const char *arg) { (void)which; (void)arg; return 0; }
 #define RUN_FAULTS(argc, argv) 0
+static int sigctx_test(const char *what) { (void)what; return 0; }
+#define RUN_SIGCTX(argc, argv) 0
 static int sigasync_test(const char *what) { (void)what; return 0; }
 static int sigrt_test(const char *what, const char *path) { (void)what; (void)path; return 0; }
 #define RUN_SIGRT(argc, argv) 0
@@ -1101,6 +1105,7 @@ int main(int argc, char **argv) {
     if (RUN_FAULTS(argc, argv)) return faults_test(argv[2], argc > 3 ? argv[3] : "/tmp");
     if (RUN_SIGRESTART(argc, argv)) return sigrestart_test(argv[2], argc > 3 ? argv[3] : "/tmp");
     if (RUN_EINTR(argc, argv)) return eintr_test(argc, argv);
+    if (RUN_SIGCTX(argc, argv)) return sigctx_test(argv[2]);
     if (RUN_SIGASYNC(argc, argv)) return sigasync_test(argv[2]);
     if (RUN_SIGRT(argc, argv)) return sigrt_test(argv[2], "/bin/ctest");
     if (RUN_CANCEL(argc, argv)) return cancel_test();

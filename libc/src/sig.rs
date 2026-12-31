@@ -49,7 +49,7 @@ pub(crate) const SA_NODEFER: c_int = 0x4000_0000;
 pub(crate) const SA_RESETHAND: c_int = 0x8000_0000u32 as c_int;
 pub(crate) const SA_ONSTACK: c_int = 0x0800_0000;
 const SS_ONSTACK: c_int = 1;
-const SS_DISABLE: c_int = 2;
+pub(crate) const SS_DISABLE: c_int = 2;
 const MINSIGSTKSZ: usize = 4096;
 const SIG_BLOCK: c_int = 0;
 const SIG_UNBLOCK: c_int = 1;
@@ -417,6 +417,9 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
     };
     if frames + nest <= me().masked_at.load(Ordering::Relaxed) {
         me().masked_was.store(0, Ordering::SeqCst);
+    }
+    if frames + nest < me().under_at.load(Ordering::Relaxed) {
+        me().under_at.store(0, Ordering::Relaxed);
     }
     me().nest.store(nest, Ordering::Relaxed);
     // SAFETY: a `jmp_buf` is `JMP_BUF_WORDS` words.
@@ -1442,6 +1445,8 @@ pub struct WaitMask {
     old: u64,
     temp: u64,
     was: u64,
+    /// `under_mask` and `under_at` of the wait around this one.
+    under: (u64, u32),
 }
 
 /// Block exactly `mask` for a call that waits (`sigsuspend`, `ppoll` and the like). **The server is never told of less than the mask that
@@ -1464,9 +1469,23 @@ pub fn mask_for_wait(mask: u64) -> Result<WaitMask, c_int> {
             Ordering::Relaxed,
         );
     }
+    let under = (
+        me.under_mask.load(Ordering::Relaxed),
+        me.under_at.load(Ordering::Relaxed),
+    );
+    me.under_mask.store(old, Ordering::Relaxed);
+    me.under_at.store(
+        me.frames.load(Ordering::Relaxed) + me.nest.load(Ordering::Relaxed) + 1,
+        Ordering::Relaxed,
+    );
     me.mask.store(temp, Ordering::SeqCst);
     crate::sigsend::masks_changed(old);
-    let held = WaitMask { old, temp, was };
+    let held = WaitMask {
+        old,
+        temp,
+        was,
+        under,
+    };
     if recount(me) && !crate::pids::publish() {
         mask_after_wait(held);
         return Err(12);
@@ -1481,11 +1500,20 @@ pub fn mask_for_wait(mask: u64) -> Result<WaitMask, c_int> {
 pub fn mask_after_wait(held: WaitMask) {
     let e = errno::get();
     let me = me();
-    me.mask.store(held.old, Ordering::SeqCst);
+    // (the mask found, unless a handler's context changed what is to be put back)
+    let level = me.frames.load(Ordering::Relaxed) + me.nest.load(Ordering::Relaxed);
+    let old = if me.under_at.load(Ordering::Relaxed) == level + 1 {
+        me.under_mask.load(Ordering::Relaxed)
+    } else {
+        held.old
+    };
+    me.under_mask.store(held.under.0, Ordering::Relaxed);
+    me.under_at.store(held.under.1, Ordering::Relaxed);
+    me.mask.store(old, Ordering::SeqCst);
     me.masked_was.store(held.was, Ordering::SeqCst);
     crate::sigsend::masks_changed(held.temp);
     mask_changed();
-    if held.temp & !held.old != 0 {
+    if held.temp & !old != 0 {
         crate::reactor::check();
     }
     errno::set(e);
@@ -1653,61 +1681,187 @@ fn deliver_pass(mut look: bool, inner: bool, out: &mut Delivered) -> u64 {
                 }
             }
             f => {
-                // (a wait for a child that this thread is inside is not looking while the handler runs: what it was woken for is another's)
-                crate::spawn::abandon_waits();
-                me.mask.store(blocked, Ordering::SeqCst);
-                crate::sigsend::masks_changed(mask);
-                mask_changed();
-                // (the handler's own waits are not the interrupted function's cancellation points, and its calls end nothing of that function's)
-                let of_call = crate::cancel::POINT | crate::cancel::ACTING | crate::cancel::MOVED;
-                let point = me.cancel.fetch_and(!of_call, Ordering::SeqCst) & of_call;
-                // (what the handlers before it made of the call, whatever this one does inside: a wait of its own clears the marks)
-                let heard = me.ran.load(Ordering::Relaxed);
-                // (no asynchronous cancellation acts in the handler over a call's frames: it waits for them to be left)
-                let calling = me.calling.load(Ordering::SeqCst);
-                if inner {
-                    me.calling.store(1, Ordering::SeqCst);
+                let handler = Caught {
+                    sig,
+                    handler: f,
+                    flags,
+                    got,
+                    mask,
+                    blocked,
+                    seen,
+                    inner,
+                };
+                if flags & SA_SIGINFO != 0 {
+                    crate::sigctx::with_capture(&mut |capture| run_caught(&handler, Some(capture)));
+                } else {
+                    run_caught(&handler, None);
                 }
-                // (the handler is the program's code: depth 0, and what it calls is an entry of its own)
-                me.nest.fetch_add(1, Ordering::Relaxed);
-                callback_after(seen, || {
-                    let mut call = || {
-                        if flags & SA_SIGINFO != 0 {
-                            // SAFETY: a function pointer the program registered with `sigaction` and `SA_SIGINFO`: three arguments.
-                            let f: extern "C" fn(c_int, *const SigInfo, *const core::ffi::c_void) =
-                                unsafe { core::mem::transmute(f) };
-                            f(sig, &SigInfo::of(sig, &got), core::ptr::null());
-                        } else {
-                            // SAFETY: a function pointer the program registered with `signal` or `sigaction`.
-                            let f: extern "C" fn(c_int) = unsafe { core::mem::transmute(f) };
-                            f(sig);
-                        }
-                    };
-                    match alternate_stack(flags) {
-                        Some(top) => on_stack(top, &mut call),
-                        None => call(),
-                    }
-                });
-                me.nest.fetch_sub(1, Ordering::Relaxed);
-                me.calling.store(calling, Ordering::SeqCst);
-                // (what the handler's own calls left is not the interrupted function's)
-                me.cancel.fetch_and(!of_call, Ordering::SeqCst);
-                me.cancel.fetch_or(point, Ordering::SeqCst);
-                me.mask.store(mask, Ordering::SeqCst);
-                crate::sigsend::masks_changed(blocked);
-                mask_changed();
                 out.ran = true;
-                me.handled.fetch_add(1, Ordering::Relaxed);
                 if flags & SA_RESTART == 0 {
                     out.restart = false;
                 }
-                me.ran.store(
-                    heard | if flags & SA_RESTART == 0 { 3 } else { 1 },
-                    Ordering::Relaxed,
-                );
             }
         }
     }
+}
+
+/// A signal that has been taken and is to run its handler.
+struct Caught {
+    sig: c_int,
+    handler: usize,
+    flags: c_int,
+    got: Instance,
+    /// The thread's mask before, and while the handler runs.
+    mask: u64,
+    blocked: u64,
+    /// The signals the delivery saw and leaves for later.
+    seen: u64,
+    inner: bool,
+}
+
+/// Run the handler of `c`, with a context if `capture` holds the registers. True: the handler changed the context's `pc`, and the capture
+/// is to be resumed (the library's state is then already that of the program's own code).
+fn run_caught(c: &Caught, capture: Option<*mut u8>) -> bool {
+    let me = me();
+    let Caught {
+        sig,
+        handler: f,
+        flags,
+        ref got,
+        mask,
+        blocked,
+        seen,
+        inner,
+    } = *c;
+    // (a wait for a child that this thread is inside is not looking while the handler runs: what it was woken for is another's)
+    crate::spawn::abandon_waits();
+    // (in a wait under a mask of its own, the mask the context says is the one the wait puts back)
+    let level = me.frames.load(Ordering::Relaxed) + me.nest.load(Ordering::Relaxed);
+    let waiting = me.under_at.load(Ordering::Relaxed) == level + 1;
+    let put_back = if waiting {
+        me.under_mask.load(Ordering::Relaxed)
+    } else {
+        mask
+    };
+    me.mask.store(blocked, Ordering::SeqCst);
+    crate::sigsend::masks_changed(mask);
+    mask_changed();
+    // (the handler's own waits are not the interrupted function's cancellation points, and its calls end nothing of that function's)
+    let of_call = crate::cancel::POINT | crate::cancel::ACTING | crate::cancel::MOVED;
+    let point = me.cancel.fetch_and(!of_call, Ordering::SeqCst) & of_call;
+    // (what the handlers before it made of the call, whatever this one does inside: a wait of its own clears the marks)
+    let heard = me.ran.load(Ordering::Relaxed);
+    // (no asynchronous cancellation acts in the handler over a call's frames: it waits for them to be left)
+    let calling = me.calling.load(Ordering::SeqCst);
+    if inner {
+        me.calling.store(1, Ordering::SeqCst);
+    }
+    // (the handler is the program's code: depth 0, and what it calls is an entry of its own)
+    me.nest.fetch_add(1, Ordering::Relaxed);
+    let mut said = put_back;
+    let mut jumps = false;
+    callback_after(seen, || match capture {
+        Some(capture) => {
+            let stacks = handler_stacks(flags);
+            let info = crate::sigthread::info_of(sig, got);
+            let left = crate::sigctx::call(capture, f, &info, put_back, &stacks);
+            said = left.context.sigmask;
+            jumps = left.jumps;
+            // (checked as `sigaltstack` checks it; a bad one is ignored, as on Linux)
+            set_alternate(
+                me,
+                left.context.stack_sp as usize,
+                left.context.stack_size as usize,
+                left.context.stack_flags,
+            );
+        }
+        None => {
+            // SAFETY: a function pointer the program registered with `signal` or `sigaction`.
+            let f: extern "C" fn(c_int) = unsafe { core::mem::transmute(f) };
+            // (the rounding mode and the flags are the interrupted code's, as after a handler on Linux)
+            let rounding = fcsr();
+            match alternate_stack(flags) {
+                Some(top) => on_stack(top, &mut || f(sig)),
+                None => f(sig),
+            }
+            set_fcsr(rounding);
+        }
+    });
+    me.nest.fetch_sub(1, Ordering::Relaxed);
+    me.calling.store(calling, Ordering::SeqCst);
+    // (what the handler's own calls left is not the interrupted function's)
+    me.cancel.fetch_and(!of_call, Ordering::SeqCst);
+    me.cancel.fetch_or(point, Ordering::SeqCst);
+    // (what the context says is what is put back: now, or as the wait under its own mask ends)
+    said &= !(bit(SIGKILL) | bit(SIGSTOP));
+    let now = if waiting {
+        me.under_mask.store(said, Ordering::Relaxed);
+        mask
+    } else {
+        said
+    };
+    me.mask.store(now, Ordering::SeqCst);
+    crate::sigsend::masks_changed(blocked);
+    mask_changed();
+    // (what the context unblocked may be at the server's connection)
+    if mask & !now != 0 {
+        crate::reactor::check();
+    }
+    me.handled.fetch_add(1, Ordering::Relaxed);
+    me.ran.store(
+        heard | if flags & SA_RESTART == 0 { 3 } else { 1 },
+        Ordering::Relaxed,
+    );
+    if jumps {
+        left_by_context();
+    }
+    jumps
+}
+
+/// A handler's changed `pc` leaves it for good: what `siglongjmp` to the program's own code would leave behind is let go.
+fn left_by_context() {
+    let me = me();
+    let frames = me.frames.load(Ordering::Relaxed);
+    let nest = me.nest.load(Ordering::Relaxed);
+    // (a call parked under a frame or a handler that is not left stays)
+    let parked = if frames + nest == 0 {
+        0
+    } else {
+        me.nparked.load(Ordering::Relaxed)
+    };
+    let mut env: crate::setjmp::JmpBuf = [0; crate::setjmp::JMP_BUF_WORDS];
+    env[PARKED_WORD] = u64::from(parked) | u64::from(frames) << 32;
+    // (depth 0, in no call and at no cancellation point; the mask is as the context said)
+    env[DEPTH_WORD] = u64::from(nest) << 34;
+    __os_longjmp_mark(env.as_ptr());
+}
+
+fn fcsr() -> usize {
+    let v: usize;
+    // SAFETY: a read of the floating-point control and status register.
+    unsafe { core::arch::asm!("frcsr {}", out(reg) v, options(nomem, nostack)) };
+    v
+}
+
+fn set_fcsr(v: usize) {
+    // SAFETY: a value `fcsr` gave.
+    unsafe { core::arch::asm!("fscsr {}", in(reg) v, options(nomem, nostack)) };
+}
+
+/// Where a handler with `flags` is to run, and its frame.
+fn handler_stacks(flags: c_int) -> crate::sigctx::Stacks {
+    let me = me();
+    crate::sigctx::Stacks {
+        ss: me.altstack_sp.load(Ordering::Relaxed),
+        size: me.altstack_size.load(Ordering::Relaxed),
+        switch: alternate_stack(flags).is_some(),
+        on: on_alternate(stack_pointer()),
+    }
+}
+
+/// For `sigctx`: nothing of the library's runs on this thread again.
+pub(crate) fn hold_for_exit() {
+    core::mem::forget(Depth::raise());
 }
 
 // ---- the alternate stack ----

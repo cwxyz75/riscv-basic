@@ -1489,6 +1489,7 @@ SHARD_H_TESTS = [
 # Shard m (the sockets epic's gate, 2026-12-28: smoke f ran 587 of its 600 s): the tests of what was shard f that run after its longest (`memfsd_tmp_is_sized_from_the_ram_of_the_machine`), all but the first
 # 16 s of them, 66 of f's 145 s of guest time on a developer's machine (the same list is in `init/src/bin/suite.rs`). None of them is a test whose marker a boot of shard a looks for, as f's.
 SHARD_M_TESTS = [
+    "a_handler_is_given_the_interrupted_calls_context",
     "a_spinning_thread_runs_a_handler", "two_threads_signalling_a_third_lose_nothing", "a_signal_between_the_check_and_the_sleep_is_not_lost", "a_sleeping_read_and_a_contended_mutex_take_no_sleep_list", "a_c_programs_asynchronous_signals_are_as_the_hosts", "a_cancelled_thread_runs_its_cleanups", "open_posix_signal_cases_pass",
     "a_signal_onto_a_stack_whose_pager_is_silent_stops_only_that_thread", "fp_and_vector_registers_survive_a_handler", "a_fault_in_one_thread_leaves_the_others_running", "fork_works_with_a_signal_thread",
     "a_fork_inside_a_handler_returns_in_both", "a_second_signal_during_the_return_is_handled", "a_program_that_catches_nothing_has_no_signal_thread", "a_fault_in_the_signal_thread_ends_the_process", "a_c_programs_fault_handlers_are_as_the_hosts", "alarm_stops_a_loop", "a_step_of_the_clock_wakes_an_absolute_sleeper_on_time", "the_wall_clock_costs_no_system_call", "date_prints_the_hosts_day",

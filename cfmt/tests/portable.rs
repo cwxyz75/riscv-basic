@@ -986,3 +986,53 @@ fn sscanf_reports_how_much_it_used() {
     assert_eq!(scan(b"7,8", b"%d,%d").consumed, 3);
     assert_eq!(scan(b"abc", b"%2c").consumed, 2);
 }
+
+/// `strftime` with glibc's flags, widths and unknown conversions, on any host (Apple's has none of these): the outputs are glibc 2.39's,
+/// which `differential.rs` compares in full on a Linux host.
+#[test]
+fn strftime_reads_flags_as_glibc_does() {
+    // Sunday 5 January 2025, 03:04:09
+    let tm = cfmt::time::gmtime(1_736_046_249).unwrap();
+    let cases = [
+        ("%-d", "5"),
+        ("%-m/%-d %-H:%-M:%-S", "1/5 3:4:9"),
+        ("%_d|%0e|%-e|%e", " 5|05|5| 5"),
+        ("%k|%l|%P|%p|%#p", " 3| 3|am|AM|am"),
+        ("%^a %^B %#b %^P", "SUN JANUARY JAN am"),
+        ("%5d|%_5d|%-5d|%05d", "00005|    5|    5|00005"),
+        ("%10a|%010a", "       Sun|0000000Sun"),
+        ("%-j|%_j|%j", "5|  5|005"),
+        ("%12F|%^c", "  2025-01-05|SUN JAN  5 03:04:09 2025"),
+        ("%6z", "     +000000"),
+        ("%z|%-z|%Z|%#Z", "+0000|+0|UTC|utc"),
+        ("%+", "%+"),
+        ("%Q|%-5Q|%Ea|%^q", "%Q| %-5Q|%Ea|%^Q"),
+        ("%Ey|%Od|%Ed", "25|05|%Ed"),
+        ("a%", "a%"),
+        ("%5", "   %5"),
+        ("%3%|%5n", "  %|    \n"),
+        ("%s", "1736046249"),
+        ("%C %y %G %g %V %u %U %W %h", "20 25 2025 25 01 7 01 00 Jan"),
+    ];
+    for (fmt, want) in cases {
+        let mut got = Vec::new();
+        cfmt::time::strftime(fmt.as_bytes(), &tm, 255, &mut got).unwrap();
+        assert_eq!(String::from_utf8_lossy(&got), want, "{fmt}");
+    }
+    // the one failure: too long, however it got long
+    for (fmt, limit) in [
+        ("%Y", 3),
+        ("abcd", 3),
+        ("%10d", 9),
+        ("%2000000000d", 64),
+        ("%99999999999999999999a", 64),
+    ] {
+        let mut got = Vec::new();
+        assert_eq!(
+            cfmt::time::strftime(fmt.as_bytes(), &tm, limit, &mut got),
+            Err(cfmt::time::TooLong),
+            "{fmt}"
+        );
+        assert!(got.len() <= limit);
+    }
+}

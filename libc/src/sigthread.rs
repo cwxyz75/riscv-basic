@@ -866,7 +866,7 @@ fn deliver(t: &SignalState) {
 }
 
 /// The `siginfo` of a taken instance: at offset 16 the sender's `si_pid` (`si_uid` 0), at 24 `si_value` (`SIGCHLD`'s `si_status`).
-fn info_of(sig: c_int, got: &crate::sig::Instance) -> sigframe::Info {
+pub(crate) fn info_of(sig: c_int, got: &crate::sig::Instance) -> sigframe::Info {
     sigframe::Info {
         signo: sig,
         errno: 0,
