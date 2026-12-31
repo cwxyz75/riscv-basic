@@ -257,13 +257,18 @@ impl Drop for Depth {
 #[must_use]
 pub(crate) struct Entry(());
 
-/// Enter the library. As the outermost entry is left, the signals that became deliverable inside it are delivered.
-pub(crate) fn enter() -> Entry {
+/// The program's code calls in: what a jump nobody saw left below it goes, before anything is done by what the thread's words say.
+pub(crate) fn heal_here() {
     let me = me();
     if me.depth.load(Ordering::Relaxed) == 0 && me.top.load(Ordering::Relaxed) != 0 {
-        // (the program's code calls in: what a jump nobody saw left below it goes)
         words::heal(me, stack_pointer() as u64);
     }
+}
+
+/// Enter the library. As the outermost entry is left, the signals that became deliverable inside it are delivered.
+pub(crate) fn enter() -> Entry {
+    heal_here();
+    let me = me();
     if me.depth.fetch_add(1, Ordering::Relaxed) == 0 {
         me.effect.store(0, Ordering::Relaxed);
         // (what a call that is no cancellation point moved is over)
@@ -403,6 +408,7 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
     // SAFETY: a `jmp_buf` is `JMP_BUF_WORDS` words.
     unsafe { core::ptr::copy_nonoverlapping(env.add(WORDS_AT), saved.as_mut_ptr(), saved.len()) };
     let mut to = words::unpack(&saved);
+    heal_here();
     // (the stream calls the jump leaves give up their locks, before a delivery below can run anything)
     crate::file::leave_holds(to.under.holds as usize);
     // SAFETY: as above.
@@ -983,6 +989,10 @@ pub fn fork_child() -> bool {
     let me = me();
     me.pending.store(0, Ordering::SeqCst);
     me.nparked.store(0, Ordering::Relaxed);
+    // (a record made before this says places of the parent's: `levels::places`)
+    let forks = me.forks.load(Ordering::Relaxed);
+    me.forks
+        .store((forks + 1) & crate::words::GENERATIONS, Ordering::Relaxed);
     me.poke.store(0, Ordering::SeqCst);
     me.cancel.fetch_and(
         crate::cancel::DISABLED | crate::cancel::ASYNC,
@@ -1824,7 +1834,7 @@ fn run_caught(c: &Caught, capture: Option<*mut u8>, depth: Option<Depth>) -> boo
             let mut now = words::read(me);
             now.place.depth = u32::from(inner);
             now.under.calling = calling != 0;
-            let record = words::deliver(&mut now, at as u64, (pc, sp), mark);
+            let record = words::deliver(&mut now, at as u64, (pc, sp), (mark, mask));
             // SAFETY: this frame's own record.
             unsafe { at.write_volatile(record) };
             words::write(me, &now);
@@ -1840,9 +1850,9 @@ fn run_caught(c: &Caught, capture: Option<*mut u8>, depth: Option<Depth>) -> boo
             me.depth.fetch_add(1, Ordering::SeqCst);
             // SAFETY: the record written above.
             let record = unsafe { at.read_volatile() };
-            let now = words::returns(&record, pc, sp, mask);
+            let (now, then) = words::returns(&record, pc, sp, mask);
             words::put(&now);
-            now
+            (now, then)
         };
         match capture {
             Some(capture) => {
@@ -1888,13 +1898,8 @@ fn run_caught(c: &Caught, capture: Option<*mut u8>, depth: Option<Depth>) -> boo
             }
         }
     });
-    // (what the context says is what is put back: now, or as the wait under its own mask ends. A jump out of a wait leaves it for
-    // good: what the context says is in force at once)
-    let now = if !goes && to.is_some_and(|w| w.place.put_back.is_some()) {
-        mask
-    } else {
-        said
-    };
+    // (what the context says, or the mask of the wait that goes on, which puts that back as it ends: `words::returns`)
+    let now = to.map_or(said, |(_, then)| then);
     me.mask.store(now, Ordering::SeqCst);
     crate::sigsend::masks_changed(blocked);
     mask_changed();
@@ -1903,7 +1908,7 @@ fn run_caught(c: &Caught, capture: Option<*mut u8>, depth: Option<Depth>) -> boo
         crate::reactor::check();
     }
     me.handled.fetch_add(1, Ordering::Relaxed);
-    let (Some((capture, info, mut context)), Some(to)) = (frame.filter(|_| goes), to) else {
+    let (Some((capture, info, mut context)), Some((to, _))) = (frame.filter(|_| goes), to) else {
         drop(depth);
         return changed;
     };
@@ -1975,7 +1980,7 @@ pub(crate) fn hold_for_exit() {
 
 // ---- the alternate stack ----
 
-fn stack_pointer() -> usize {
+pub(crate) fn stack_pointer() -> usize {
     let sp: usize;
     // SAFETY: a read of a register.
     unsafe { core::arch::asm!("mv {}, sp", out(reg) sp, options(nomem, nostack)) };

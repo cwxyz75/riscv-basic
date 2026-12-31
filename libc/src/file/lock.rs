@@ -137,12 +137,57 @@ unsafe fn release(f: *mut File) {
     // SAFETY: the caller's; `dead` is looked at only by the holder.
     unsafe {
         lock_of(f).unlock(|| {
+            (*f).flocked = 0;
             if (*f).dead {
                 // (still held: an opening that takes the record now writes none of what the lock keeps)
                 (*f).dead = false;
                 super::retire(f);
             }
         });
+    }
+}
+
+/// The takes of `f` that the records of this thread's calls name, and whether one of them waits for input.
+unsafe fn recorded_takes(f: *mut File) -> (u32, bool) {
+    let mut rec = crate::sig::me().holds.load(Ordering::Relaxed) as *const Hold;
+    let (mut n, mut input) = (0, false);
+    while !rec.is_null() {
+        // SAFETY: the records of this thread's calls under way.
+        unsafe {
+            if (*rec).file == f {
+                n += 1;
+                input |= (*rec).input != NOT_SET;
+            }
+            rec = (*rec).prev as *const Hold;
+        }
+    }
+    (n, input)
+}
+
+/// Whether this thread holds `f` more often than anything left says.
+///
+/// # Safety
+/// As [`lock_of`].
+pub(super) unsafe fn held_over(f: *mut File) -> bool {
+    // SAFETY: the caller's; `flocked` is the holder's, which is this thread when the count is not 0.
+    unsafe {
+        let takes = lock_of(f).takes();
+        takes != 0 && takes > (*f).flocked.saturating_add(recorded_takes(f).0)
+    }
+}
+
+/// Give back one take of `f` that nothing names.
+///
+/// # Safety
+/// [`held_over`] said so; inside an entry.
+pub(super) unsafe fn give_back(f: *mut File) {
+    // SAFETY: the caller's.
+    unsafe {
+        // (the wait for input that the hint was for went with the record)
+        if !recorded_takes(f).1 {
+            reading_of(f).store(false, Ordering::Release);
+        }
+        release(f);
     }
 }
 
@@ -231,6 +276,8 @@ pub unsafe extern "C" fn flockfile(f: *mut File) {
         rt::println!("##ABORT flockfile: the stream's lock was refused (errno {e})");
         rt::sys::exit(134);
     }
+    // SAFETY: held by this thread.
+    unsafe { (*f).flocked = (*f).flocked.saturating_add(1) };
 }
 
 #[no_mangle]
@@ -238,7 +285,11 @@ pub unsafe extern "C" fn ftrylockfile(f: *mut File) -> c_int {
     let _entry = crate::sig::enter();
     // SAFETY: the program's stream.
     match unsafe { lock_of(f).lock(false) } {
-        Ok(()) => 0,
+        Ok(()) => {
+            // SAFETY: held by this thread.
+            unsafe { (*f).flocked = (*f).flocked.saturating_add(1) };
+            0
+        }
         Err(e) => {
             errno::set(e);
             -1
@@ -249,6 +300,11 @@ pub unsafe extern "C" fn ftrylockfile(f: *mut File) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn funlockfile(f: *mut File) {
     let _entry = crate::sig::enter();
-    // SAFETY: the program's stream.
-    unsafe { release(f) };
+    // SAFETY: the program's stream, whose `flocked` is the holder's.
+    unsafe {
+        if lock_of(f).takes() != 0 {
+            (*f).flocked = (*f).flocked.saturating_sub(1);
+        }
+        release(f);
+    }
 }

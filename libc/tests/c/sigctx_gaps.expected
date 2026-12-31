@@ -1,5 +1,6 @@
 a server call at 1 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
-a server call at 1 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
+libc: code that a signal handler sent elsewhere came back to the old pc: the process ends
+a server call at 1: ended -11
 a server call at 2 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
 a server call at 2 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
 a server call at 3 for good: point 0, there 1, a signal reached a loop 1, cancelled 1
@@ -11,7 +12,8 @@ a server call at 5 and on: point 1, there 1, a signal reached a loop 1, cancelle
 a server call at 0 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
 a server call at 0 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
 a condition wait at 1 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
-a condition wait at 1 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
+libc: code that a signal handler sent elsewhere came back to the old pc: the process ends
+a condition wait at 1: ended -11
 a condition wait at 2 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
 a condition wait at 2 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
 a condition wait at 3 for good: point 0, there 1, a signal reached a loop 1, cancelled 1
@@ -23,7 +25,8 @@ a condition wait at 5 and on: point 1, there 1, a signal reached a loop 1, cance
 a condition wait at 0 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
 a condition wait at 0 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
 a semaphore wait at 1 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
-a semaphore wait at 1 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
+libc: code that a signal handler sent elsewhere came back to the old pc: the process ends
+a semaphore wait at 1: ended -11
 a semaphore wait at 2 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
 a semaphore wait at 2 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
 a semaphore wait at 3 for good: point 0, there 1, a signal reached a loop 1, cancelled 1
@@ -46,7 +49,34 @@ pause at 5 for good: point 0, there 1, a signal reached a loop 1, cancelled 1
 pause at 5 and on: point 0, there 1, a signal reached a loop 1, cancelled 1
 pause at 0 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
 pause at 0 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
+computing at 1 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
+computing at 1 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
+computing at 2 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
+computing at 2 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
+computing at 5 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
+computing at 5 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
+computing at 0 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
+computing at 0 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
 a nested handler loads the context under it: 10000 of 10000, records 0
 the outer context: ended 0
+a nested handler loads a frame's context: goes on 1, records 0
+a frame's context: ended 0
+a frame's handler over sigsuspend: blocked SIGHUP 1 SIGUSR1 0 SIGKILL 0 SIGSTOP 0
+a frame over a masked wait: ended 0
+a frame's handler over sigsuspend fills the mask: blocked SIGHUP 1 SIGUSR1 1 SIGKILL 0 SIGSTOP 0
+a frame over a masked wait: ended 0
+a signal unblocked by a context that goes elsewhere gets through: 1
 a stream call under a handler moved within its run: held 1
+a stream under a handler: ended 0
 the smallest alternate stack: nothing written under it 1
+the smallest alternate stack: ended 0
+the smallest alternate stack, inside a handler: nothing written under it 1
+the smallest alternate stack, nested: ended 0
+a plain handler over a read left 40 times, then cancelled 1
+a plain handler left: ended 0
+an unseen jump, then an asynchronous cancellation: cancelled 1
+an unseen jump back into the handler under it, then deep stack: held 1
+an unseen jump back into the handler under it, then a signal: held 1
+an unseen jump, a signal, and a cancellation in its handler: cancelled 1
+an unseen jump out of a stream call: held 0
+an unseen jump out of a stream call under flockfile: held 1

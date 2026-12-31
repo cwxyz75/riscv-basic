@@ -611,6 +611,7 @@ pub unsafe extern "C" fn pthread_exit(ret: *mut c_void) -> ! {
         .cancel
         .fetch_or(crate::cancel::DISABLED, Ordering::SeqCst);
     // (the streams the calls under this one hold are let go first: a cleanup handler may use them; `flockfile`'s stay)
+    crate::sig::heal_here();
     crate::file::leave_holds(0);
     crate::cancel::run_cleanups();
     let t = tcb();
@@ -1210,6 +1211,19 @@ impl StreamLock {
     #[inline]
     pub(crate) fn mine(&self, tid: u64) -> bool {
         self.word().load(Ordering::Relaxed) & OWNER_MASK == tid
+    }
+
+    /// How often the calling thread holds it (0: it does not).
+    ///
+    /// # Safety
+    /// Inside an entry, or with nothing else of this thread's running.
+    pub(crate) unsafe fn takes(&self) -> u32 {
+        let tid = my_tid();
+        if tid == 0 || !self.mine(tid) {
+            return 0;
+        }
+        // SAFETY: `count` is the holder's, which is this thread.
+        unsafe { (*self.0.get()).count }
     }
 
     /// Take a free lock for a few words' work under `sig::unseen`: no count, no nested take.

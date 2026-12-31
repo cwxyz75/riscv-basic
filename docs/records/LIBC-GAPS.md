@@ -206,16 +206,17 @@ A handler's record and each `jmp_buf` hold the thread's signal words whole, and 
 * **A jump out of a handler that stays below it on its stack** (a changed `pc` or a jump of the program's own assembly to code that runs deeper on the same
   stack than the handler it leaves). The thread counts as still inside that handler, as far as its stack says so: an asynchronous cancellation waits as
   inside that handler, and a kept call's slot under it stays taken. It heals at the next library call or stop made above the handler. A `siglongjmp` is always seen.
-* **A jump of the program's own assembly out of a handler** (no `longjmp`, no changed `pc`): healed at the start of the next library call, or as the
-  signal thread next looks, made above the handler's record; until then the handler's words stand.
+* **A jump of the program's own assembly out of a handler** (no `longjmp`, no changed `pc`): healed at the start of the next library call made above
+  the handler's record, and by a frame of the signal thread's when a signal or an asynchronous cancellation finds the thread above it; until then the
+  handler's words stand.
 * **Stacks of the program's own making** (user-level threads): a record on one is never found gone by its address. An alternate stack's records go as soon
-  as the code is off it.
+  as the code is off it. Stacks carved out of a thread's first stack (a local array) are not told from it, and are compared by address.
 * **A step inside a library function**: a handler that moves the `pc` of a context taken inside a library function (a fault in `memcpy`) ahead by at most 16
   bytes, `sp` unchanged, stays in the function. A larger or backward move leaves it.
-* A lock record of a stream call that a jump nobody saw left stays held: its record on the stack given up cannot be trusted.
-* **A jump nobody saw into code that never calls the library** leaves the handler's words standing: an asynchronous cancellation waits as it did in that
-  handler, until the thread makes a library call above the handler's record. The signal thread cannot look: it never reads a thread's stack (OD454).
-* **A record that such a jump left, then written over by the program's own stack use** before the next library call: what lay under it is forgotten
-  (the handlers further down count as not there). A frame of the signal thread's is made below it, not over it.
-* **A nested handler that loads the context of an outer handler taken in a wait under a mask of its own** goes on in that wait with its own mask, not
-  the wait's temporary one, until the wait ends; its edit of `uc_sigmask` in that switch is dropped.
+* A stream call that a jump nobody saw left gives its stream back at the next library call: the stream is held as often as `flockfile` and
+  the calls still under way say.
+* **A jump the library cannot see over two or more handlers**, into one that is neither the one directly under the handler it left nor the
+  first handler, followed by deep stack use that writes over the record it left before the next library call: what lay under that record
+  is forgotten, so the calls under the handlers further down count as not there (a stream they hold loses its lock, and a cancellation
+  may act over them). `siglongjmp` is always seen: use it. (The block names the record under the innermost and the outermost one; naming
+  every one would be the list off the stack that OD508 rejects.)

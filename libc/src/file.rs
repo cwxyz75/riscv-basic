@@ -49,6 +49,8 @@ pub struct File {
     lock: StreamLock,
     /// The holder waits for input: a hint for the walk of `exit`, read with no lock.
     reading: AtomicBool,
+    /// How many of the holder's takes are `flockfile`'s, which no record of a call names.
+    flocked: u32,
     /// Closed, and held still (`fclose` from a handler over a call of this stream): the last take given back retires the record.
     dead: bool,
 }
@@ -70,6 +72,7 @@ impl File {
             seq: 0,
             lock: StreamLock::new(),
             reading: AtomicBool::new(false),
+            flocked: 0,
             dead: false,
         }
     }
@@ -594,6 +597,32 @@ pub(crate) fn fork_child(old: u64, new: u64) {
                 f = (*f).next;
             }
         }
+    }
+}
+
+/// The calls of this thread that a jump nobody saw left for good have left records that cannot be read: every stream it holds is
+/// held again only as often as `flockfile` and the records of the calls still under way say.
+pub(crate) fn give_back_dropped() {
+    let _entry = crate::sig::enter();
+    loop {
+        let found = (0..3)
+            .map(std_stream)
+            // SAFETY: the static streams.
+            .find(|&f| unsafe { lock::held_over(f) });
+        let found = found.or_else(|| {
+            let list = OPEN.lock();
+            let mut f = list.head;
+            // SAFETY: a record is never freed; a linked one's `next` is linked or null (changed only under the lock).
+            unsafe {
+                while !f.is_null() && !lock::held_over(f) {
+                    f = (*f).next;
+                }
+            }
+            (!f.is_null()).then_some(f)
+        });
+        let Some(f) = found else { return };
+        // SAFETY: a stream this thread holds; inside an entry, and `OPEN` is let go (a release may retire the record).
+        unsafe { lock::give_back(f) };
     }
 }
 

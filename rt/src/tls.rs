@@ -75,6 +75,12 @@ pub struct SignalState {
     pub save: AtomicUsize,
     /// The innermost handler's record, on the thread's chain of them (0: none; `libc`'s `words.rs`).
     pub top: AtomicU64,
+    /// Two records further down the chain, for a heal that finds the innermost written over: the one under it, and the outermost
+    /// (`waitcore`'s `Kept`).
+    pub parent: AtomicU64,
+    pub first: AtomicU64,
+    /// Which `fork` child the process is, which tells its parked places from its parent's.
+    pub forks: AtomicU32,
     /// Records made so far, which tells two made at one place apart.
     pub records: AtomicU32,
     /// The mapping of the stack the thread began on: until `own_hi` is set, `own_lo` is an address on it.
@@ -151,6 +157,9 @@ impl SignalState {
             altstack_size: AtomicUsize::new(0),
             save: AtomicUsize::new(0),
             top: AtomicU64::new(0),
+            parent: AtomicU64::new(0),
+            first: AtomicU64::new(0),
+            forks: AtomicU32::new(0),
             records: AtomicU32::new(0),
             own_lo: AtomicUsize::new(0),
             own_hi: AtomicUsize::new(0),

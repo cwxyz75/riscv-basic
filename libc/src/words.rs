@@ -7,10 +7,12 @@
 //! A frame it makes carries a record with what is in the thread's block alone ([`pushed`]); what has to be read off the stack is
 //! filled in by the thread, before the frame's handler runs and at any earlier look at the record ([`finish`]).
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use rt::sys;
 use rt::tls::SignalState;
-use waitcore::levels::{self, Fault, Handler, History, Place, Records, Stack, Under, Wait, Words};
+use waitcore::levels::{
+    self, Fault, Handler, History, Kept, Place, Records, Stack, Under, Wait, Words,
+};
 
 /// The words of a handler's record, which is the frame's trailer ([`sigframe::Trailer`]).
 pub(crate) type Record = sigframe::Trailer;
@@ -18,8 +20,8 @@ pub(crate) type Record = sigframe::Trailer;
 /// The words a [`Words`] packs into.
 pub(crate) const PACKED: usize = 7;
 
-const MAGIC: usize = 0;
-const ID: usize = 1;
+use waitcore::record::{self, CHECK, ID, MAGIC, RECORD};
+
 /// Low half: `started`; high half: the mark.
 const FLAGS: usize = 2;
 const PC: usize = 3;
@@ -32,10 +34,10 @@ const IF_LEFT: usize = IN_CALL + 1;
 const PENDING: usize = IF_LEFT + PACKED;
 /// The thread's mask as the frame was made, which in a wait under a mask of its own is not the one the context says.
 pub(crate) const MASK_THEN: usize = PENDING + 1;
-/// The words in `SAVED` are to be put back as they are: a return that the thread itself has already worked out.
-const DIRECT: usize = MASK_THEN + 1;
-const _: () = assert!(DIRECT < sigframe::TRAILER_WORDS);
-const RECORD: u64 = 0x6472_6f63_6572_6c68;
+const _: () = assert!(MASK_THEN < CHECK && sigframe::TRAILER_WORDS == record::WORDS);
+/// The mark of a trailer whose words in `SAVED` are to be put back as they are: a return that the thread itself has already worked
+/// out. It is no record, and lies on no chain.
+const DIRECT: u64 = 0x6472_6f63_6572_6964;
 
 /// A record's name (`top`): its address (a multiple of 8, under 2^38) below a count, so that another record later made at the same
 /// place is told from it.
@@ -100,6 +102,9 @@ fn wait_at(at: u64) -> Option<&'static WaitRecord> {
     (w.magic == WAIT).then_some(w)
 }
 
+/// How many `fork` children deep a count of parked places is told apart.
+pub(crate) const GENERATIONS: u32 = 0x7ff;
+
 pub(crate) fn pack(w: &Words) -> [u64; PACKED] {
     let flags = u64::from(w.under.calling)
         | u64::from(w.place.point) << 1
@@ -110,7 +115,8 @@ pub(crate) fn pack(w: &Words) -> [u64; PACKED] {
         u64::from(w.place.depth)
             | u64::from(w.under.slots & 0xff) << 32
             | u64::from(w.under.clocks & 0xff) << 40
-            | flags << 48,
+            | flags << 48
+            | u64::from(w.under.slots >> 16 & GENERATIONS) << 53,
         u64::from(w.history.ran) | u64::from(w.history.effect) << 32,
         w.under.masked,
         w.place.put_back.unwrap_or(0),
@@ -137,7 +143,7 @@ pub(crate) fn unpack(p: &[u64]) -> Words {
         },
         under: Under {
             calling: flags & 1 != 0,
-            slots: (p[0] >> 32) as u32 & 0xff,
+            slots: (p[0] >> 32) as u32 & 0xff | ((p[0] >> 53) as u32) << 16,
             masked: p[2],
             clocks: (p[0] >> 40) as u32 & 0xff,
             holds: p[6],
@@ -164,7 +170,7 @@ pub(crate) fn read(t: &SignalState) -> Words {
         },
         under: Under {
             calling: t.calling.load(Ordering::SeqCst) != 0,
-            slots: t.nparked.load(Ordering::Relaxed),
+            slots: t.nparked.load(Ordering::Relaxed) | t.forks.load(Ordering::Relaxed) << 16,
             masked: t.masked_was.load(Ordering::SeqCst),
             clocks: t.realwait.load(Ordering::SeqCst),
             holds: t.holds.load(Ordering::Relaxed) as u64,
@@ -177,7 +183,12 @@ pub(crate) fn read(t: &SignalState) -> Words {
 fn write_under(t: &SignalState, w: &Words) {
     t.calling
         .store(u32::from(w.under.calling), Ordering::SeqCst);
-    t.nparked.store(w.under.slots, Ordering::SeqCst);
+    // (a place to be parked in is the process's: a `fork` child has none of its parent's, whatever a record says)
+    let now = t.nparked.load(Ordering::Relaxed) | t.forks.load(Ordering::Relaxed) << 16;
+    t.nparked.store(
+        levels::places(w.under.slots, now) & 0xffff,
+        Ordering::SeqCst,
+    );
     t.masked_was.store(w.under.masked, Ordering::SeqCst);
     t.realwait.store(w.under.clocks, Ordering::SeqCst);
     t.top.store(w.top, Ordering::SeqCst);
@@ -215,6 +226,7 @@ pub(crate) fn put(w: &Words) {
     me.depth.fetch_add(1, Ordering::SeqCst);
     crate::file::leave_holds(w.under.holds as usize);
     write(me, w);
+    keep(me, w.top);
 }
 
 /// The mapping of the stack `t` began on: asked once, when it is first needed. (0, 0): not known, and nothing is found gone on it.
@@ -284,9 +296,24 @@ fn decode(t: &SignalState, r: &Record) -> Handler {
         },
         pc: r[PC],
         sp: r[SP],
+        then: r[MASK_THEN],
         stack: stack_of(t, at),
         at,
     }
+}
+
+/// Keep what the block names beside `t`'s innermost record, which is now `top`.
+fn keep(t: &SignalState, top: u64) {
+    // (the record's words alone are read: a frame's handler on a small alternate stack returns through here)
+    let under = believed(t, top).map_or(0, |r| unpack(&r[SAVED..SAVED + PACKED]).top);
+    let mut kept = Stacks { t }.kept();
+    kept.at(top, under);
+    store(t, kept);
+}
+
+fn store(t: &SignalState, kept: Kept) {
+    t.parent.store(kept.parent, Ordering::Relaxed);
+    t.first.store(kept.first, Ordering::Relaxed);
 }
 
 /// The record that `id` names, if it is still there to be read.
@@ -301,21 +328,56 @@ fn believed(t: &SignalState, id: u64) -> Option<Record> {
     }
     // SAFETY: mapped (the thread's own stack and its alternate one are).
     let r = unsafe { core::ptr::read_volatile(at as *const Record) };
-    (r[MAGIC] == RECORD && r[ID] == id).then_some(r)
+    record::believed(at, id, &r, record::Fault::None).then_some(r)
+}
+
+/// Whether the record at `at` lies below the code that runs, on its stack or off the alternate one: what is there is read, for it
+/// may still say what lay under it, but nothing is written into it.
+fn given_up(t: &SignalState, at: u64) -> bool {
+    let sp = crate::sig::stack_pointer() as u64;
+    levels::gone(at, stack_of(t, at), stack_of(t, sp), sp, Fault::None)
+}
+
+/// The record named `id`, which was read as `old`, is to say `new`. No handler runs while it is half changed, so none finds a
+/// record that is there wanting (`waitcore::record`).
+fn change(t: &SignalState, id: u64, old: &Record, new: &Record) {
+    let at = address_of(id);
+    if given_up(t, at) {
+        return;
+    }
+    record::update(at, old, new, record::Fault::None, |step| match step {
+        record::Step::Off => {
+            t.depth.fetch_add(1, Ordering::SeqCst);
+        }
+        // SAFETY: the record, believed just now, above the code that runs.
+        record::Step::Store(i, w) => unsafe { (at as *mut u64).add(i).write_volatile(w) },
+        record::Step::On => {
+            t.depth.fetch_sub(1, Ordering::SeqCst);
+        }
+    });
 }
 
 impl Records for Stacks<'_> {
     fn handler(&self, serial: u64) -> Option<Handler> {
         let mut r = believed(self.t, serial)?;
         if r[PENDING] != 0 {
-            finish(self.t, serial);
-            r = believed(self.t, serial)?;
+            r = finish(self.t, serial, false)?;
         }
         Some(decode(self.t, &r))
     }
 
+    fn kept(&self) -> Kept {
+        Kept {
+            parent: self.t.parent.load(Ordering::Relaxed),
+            first: self.t.first.load(Ordering::Relaxed),
+        }
+    }
+
     fn leave(&mut self, call: u64) {
         if stack_of(self.t, call) == Stack::Other && !mapped(call, size_of::<WaitRecord>()) {
+            return;
+        }
+        if given_up(self.t, call) {
             return;
         }
         if let Some(w) = wait_at(call) {
@@ -331,6 +393,7 @@ fn encode(h: &Handler) -> Record {
     r[ID] = h.serial;
     r[FLAGS] = u64::from(h.started) | u64::from(h.mark) << 32;
     (r[PC], r[SP]) = (h.pc, h.sp);
+    r[MASK_THEN] = h.then;
     r[SAVED..SAVED + PACKED].copy_from_slice(&pack(&h.saved));
     (r[IN_WAIT], r[IN_CALL]) = (h.in_call.serial, h.in_call.call);
     r[IF_LEFT..IF_LEFT + PACKED].copy_from_slice(&pack(&h.in_call.if_left));
@@ -355,11 +418,12 @@ fn handler_of(
     wait: Option<Wait>,
     at: u64,
     (pc, sp): (u64, u64),
-    mark: u32,
+    (mark, then): (u32, u64),
 ) -> Handler {
     let new = Handler {
         serial: name(t, at),
         mark,
+        then,
         pc,
         sp,
         at,
@@ -369,13 +433,18 @@ fn handler_of(
 }
 
 /// The calling thread runs a handler itself: the record to put at `at`, the handler having begun.
-pub(crate) fn deliver(now: &mut Words, at: u64, taken: (u64, u64), mark: u32) -> Record {
+pub(crate) fn deliver(now: &mut Words, at: u64, taken: (u64, u64), run: (u32, u64)) -> Record {
     let t = crate::sig::me();
     let records = Stacks { t };
     let wait = wait_of(&records, now);
-    let mut h = handler_of(&records, t, now, wait, at, taken, mark);
+    let mut h = handler_of(&records, t, now, wait, at, taken, run);
     h.started = true;
-    encode(&h)
+    let mut kept = records.kept();
+    kept.began(&h);
+    store(t, kept);
+    let mut r = encode(&h);
+    record::seal(at, &mut r);
+    r
 }
 
 /// Nothing is read for the signal thread: what a record would say is filled in by the thread ([`finish`]).
@@ -386,6 +455,9 @@ impl Records for Unread {
         None
     }
     fn leave(&mut self, _call: u64) {}
+    fn kept(&self) -> Kept {
+        Kept::default()
+    }
 }
 
 /// The signal thread makes a frame for `t`, which is stopped: the record it carries, to lie at `at` on `t`'s stack.
@@ -397,62 +469,126 @@ pub(crate) fn pushed(
     mark: u32,
     mask: u64,
 ) -> Record {
-    let mut r = encode(&handler_of(&Unread, t, now, None, at, taken, mark));
+    let h = handler_of(&Unread, t, now, None, at, taken, (mark, mask));
+    // (the record under this one is named by the thread as it fills this one in)
+    if h.saved.top == 0 {
+        t.first.store(h.serial, Ordering::Relaxed);
+    }
+    let mut r = encode(&h);
     r[PENDING] = 1;
-    r[MASK_THEN] = mask;
+    record::seal(at, &mut r);
     r
 }
 
-/// [`finish`] with a handler under the frame, which may have to be looked through.
+/// [`finish`] with a handler under the frame, which may have to be looked through, or may be one that a jump nobody saw has left:
+/// the signal thread made this frame over words that it could not heal, so they are healed here, for the code the frame
+/// interrupted at `sp`. `arriving`: the frame is the innermost and about to run, and the block's words are healed with it.
 #[inline(never)]
-fn finish_over(t: &SignalState, id: u64, mut under: Words, full: &mut Record) {
+fn finish_over(
+    t: &SignalState,
+    id: u64,
+    mut under: Words,
+    (sp, full): (u64, &mut Record),
+    arriving: bool,
+) {
     let records = Stacks { t };
+    let held = under.under.holds;
+    levels::heal(&records, &mut under, stack_of(t, sp), sp, Fault::None);
+    // (over a frame that has not begun, what that one was made over is healed by now, and this one's is the same)
+    if under.place.depth == 0 && records.handler(under.top).is_some_and(|o| !o.started) {
+        under.under = levels::program(&records, under.top).under;
+    }
+    let parent = under.top;
+    let innermost = arriving && t.top.load(Ordering::SeqCst) == id;
+    if innermost {
+        let mut now = read(t);
+        now.under = under.under;
+        now.under.calling |= under.place.depth > 0;
+        t.holds.store(now.under.holds as usize, Ordering::Relaxed);
+        write_under(t, &now);
+        t.top.store(id, Ordering::SeqCst);
+        t.parent.store(parent, Ordering::Relaxed);
+        if parent == 0 {
+            t.first.store(id, Ordering::Relaxed);
+        }
+    }
+    let saved = under;
     let wait = wait_of(&records, &under);
     let new = Handler {
         serial: id,
         ..Handler::default()
     };
     let h = levels::deliver(&records, &mut under, wait, new, Fault::None);
-    *full = encode(&h);
+    let healed = encode(&h);
+    full[IN_WAIT..PENDING].copy_from_slice(&healed[IN_WAIT..PENDING]);
+    full[SAVED..SAVED + PACKED].copy_from_slice(&pack(&saved));
+    if innermost && saved.under.holds != held {
+        crate::file::give_back_dropped();
+    }
 }
 
-/// Fill in the record `id` of a frame of the calling thread's, which lies whole on its stack: the wait it was taken in, looking
-/// through a handler under it that has not begun. Done again, or by a handler that interrupts it, it writes the same.
-pub(crate) fn finish(t: &SignalState, id: u64) {
-    let Some(r) = believed(t, id).filter(|r| r[PENDING] != 0) else {
-        return;
-    };
+/// Whether there is nothing to heal or to look through in what lies under a frame that interrupted the code at `sp`, the innermost
+/// record there being `top`: the words that record was made over, if there is one.
+fn plain_under(t: &SignalState, top: u64, sp: u64) -> Option<Option<Words>> {
+    if top == 0 {
+        return Some(None);
+    }
+    let at = address_of(top);
+    if levels::gone(at, stack_of(t, at), stack_of(t, sp), sp, Fault::None) {
+        return None;
+    }
+    let r = believed(t, top).filter(|r| r[FLAGS] as u32 != 0 && r[PENDING] == 0)?;
+    Some(Some(unpack(&r[SAVED..SAVED + PACKED])))
+}
+
+/// Fill in the record `id` of a frame of the calling thread's: the wait it was taken in, looking through a handler under it that
+/// has not begun. Done again, or by a handler that interrupts it, it says the same. The record as it then says (written back unless
+/// its stack has been given up).
+pub(crate) fn finish(t: &SignalState, id: u64, arriving: bool) -> Option<Record> {
+    let r = believed(t, id)?;
+    if r[PENDING] == 0 {
+        return Some(r);
+    }
     let under = unpack(&r[SAVED..SAVED + PACKED]);
-    let mut full: Record = [0; sigframe::TRAILER_WORDS];
-    if under.top == 0 {
-        // (no handler under it, so the wait is the one the words name. This is the whole of it on a handler's own stack, which may
-        // be a small alternate one: little is used)
-        if let Some(w) = wait_at(under.place.wait) {
-            (full[IN_WAIT], full[IN_CALL]) = (under.place.wait, w.call);
-            full[IF_LEFT..IF_LEFT + PACKED].copy_from_slice(&pack(&Words::default()));
+    let mut full = r;
+    full[PENDING] = 0;
+    // (no handler under it, or one that has begun and is not below the code interrupted: the wait is the one the words name. This
+    // is the whole of it on a handler's own stack, which may be a small alternate one: little is used)
+    match plain_under(t, under.top, r[SP]) {
+        Some(below) => {
+            if let Some(w) = wait_at(under.place.wait) {
+                (full[IN_WAIT], full[IN_CALL]) = (under.place.wait, w.call);
+                let if_left = levels::over(below, under.top);
+                full[IF_LEFT..IF_LEFT + PACKED].copy_from_slice(&pack(&if_left));
+            }
         }
-    } else {
-        finish_over(t, id, under, &mut full);
+        None => finish_over(t, id, under, (r[SP], &mut full), arriving),
     }
-    let at = address_of(id) as *mut u64;
-    // SAFETY: the record, just read, on the calling thread's stack.
-    unsafe {
-        for (i, &word) in full.iter().enumerate().take(PENDING).skip(IN_WAIT) {
-            at.add(i).write_volatile(word);
-        }
-        core::sync::atomic::compiler_fence(Ordering::SeqCst);
-        at.add(PENDING).write_volatile(0);
-    }
+    full[CHECK] = record::check(address_of(id), &full, record::Fault::None);
+    change(t, id, &r, &full);
+    Some(full)
 }
 
 /// The handler of the calling thread's record `r` has returned, its context saying `pc`, `sp` and `mask`: what its words are to
-/// be. A call left for good is marked so here.
-pub(crate) fn returns(r: &Record, pc: u64, sp: u64, mask: u64) -> Words {
+/// be, and the mask the thread goes on with. A call left for good is marked so here.
+pub(crate) fn returns(r: &Record, pc: u64, sp: u64, mask: u64) -> (Words, u64) {
+    // (the usual way, which reads the record alone: a frame's handler may be on a small alternate stack)
+    if same(r, pc, sp) {
+        let saved = unpack(&r[SAVED..SAVED + PACKED]);
+        let mark = (r[FLAGS] >> 32) as u32;
+        return levels::resumes(saved, mark, r[MASK_THEN], mask, Fault::None);
+    }
+    elsewhere(r, pc, sp, mask)
+}
+
+/// [`returns`] for a context that says somewhere else.
+#[inline(never)]
+fn elsewhere(r: &Record, pc: u64, sp: u64, mask: u64) -> (Words, u64) {
     let t = crate::sig::me();
     let h = decode(t, r);
     let stack = stack_of(t, sp);
     let mut now = read(t);
-    levels::handler_returns(
+    let then = levels::handler_returns(
         &mut Stacks { t },
         &mut now,
         &h,
@@ -462,7 +598,12 @@ pub(crate) fn returns(r: &Record, pc: u64, sp: u64, mask: u64) -> Words {
         mask,
         Fault::None,
     );
-    now
+    (now, then)
+}
+
+/// The innermost handler is now `top`, which the calling thread is about to put in force: what its block names beside it.
+pub(crate) fn kept_under(top: u64) {
+    keep(crate::sig::me(), top);
 }
 
 /// Whether the context of `r` still says where it was taken.
@@ -474,27 +615,28 @@ pub(crate) fn same(r: &Record, pc: u64, sp: u64) -> bool {
 pub(crate) fn direct(w: &Words) -> Record {
     let mut r: Record = [0; sigframe::TRAILER_WORDS];
     r[SAVED..SAVED + PACKED].copy_from_slice(&pack(w));
-    r[DIRECT] = 1;
+    r[MAGIC] = DIRECT;
     r
 }
 
 /// The words of a record that [`direct`] made.
 pub(crate) fn of_direct(r: &Record) -> Option<Words> {
-    (r[DIRECT] != 0).then(|| unpack(&r[SAVED..SAVED + PACKED]))
+    (r[MAGIC] == DIRECT).then(|| unpack(&r[SAVED..SAVED + PACKED]))
 }
 
-/// The handler of the calling thread's innermost record has begun: one store, to the record on its stack.
+/// The handler of the calling thread's innermost record has begun.
 pub(crate) fn started(t: &SignalState) {
     let id = t.top.load(Ordering::SeqCst);
-    if believed(t, id).is_some() {
-        let at = address_of(id) as usize + 8 * FLAGS;
-        // SAFETY: the record, just read; `started` is its own word (the low half).
-        unsafe { &*(at as *const AtomicU32) }.store(1, Ordering::SeqCst);
+    if let Some(r) = believed(t, id) {
+        let mut new = r;
+        new[FLAGS] |= 1;
+        change(t, id, &r, &new);
     }
 }
 
 /// The program's code of `t` runs at `sp`: the records gone below it are popped, and what they said lay under them. One load when
-/// no handler is on the chain. A lock whose record was on the stack given up stays held: its record cannot be trusted.
+/// no handler is on the chain. The records of the locks of the calls given up cannot be trusted: the streams are told from their
+/// own side what they are still held for (`file::give_back_dropped`).
 pub(crate) fn heal(t: &SignalState, sp: u64) {
     let id = t.top.load(Ordering::Relaxed);
     if id == 0 {
@@ -506,9 +648,14 @@ pub(crate) fn heal(t: &SignalState, sp: u64) {
         return;
     }
     let mut now = read(t);
+    let held = now.under.holds;
     levels::heal(&Stacks { t }, &mut now, stack, sp, Fault::None);
     t.holds.store(now.under.holds as usize, Ordering::Relaxed);
     write_under(t, &now);
+    keep(t, now.top);
+    if now.under.holds != held {
+        crate::file::give_back_dropped();
+    }
 }
 
 /// Where the frame that the signal thread is about to make on `t`'s stack may end, `sp` being where it would: below the innermost
@@ -517,9 +664,24 @@ pub(crate) fn heal(t: &SignalState, sp: u64) {
 pub(crate) fn clear_of_record(t: &SignalState, sp: u64, bytes: u64) -> u64 {
     let id = t.top.load(Ordering::SeqCst);
     let at = address_of(id);
-    if id != 0 && at < sp && sp - at <= bytes {
+    if id != 0 && at < sp && sp - at <= bytes + size_of::<Record>() as u64 {
         at & !15
     } else {
         sp
     }
+}
+
+/// Whether `t`, stopped at `sp`, runs below the reach of its innermost record, which only its address says: the signal thread
+/// reads no record. What the block says of the thread is then not to be acted on until the thread has healed.
+pub(crate) fn looks(t: &SignalState, sp: u64) -> bool {
+    let id = t.top.load(Ordering::SeqCst);
+    let at = address_of(id);
+    levels::looks(
+        &read(t),
+        at,
+        stack_of(t, at),
+        stack_of(t, sp),
+        sp,
+        Fault::None,
+    )
 }

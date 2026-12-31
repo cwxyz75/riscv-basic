@@ -873,10 +873,9 @@ fn deliver(t: &SignalState) {
         drop(table);
         return resume();
     }
-    if crate::cancel::async_due(t.cancel.load(Ordering::SeqCst))
-        && t.depth.load(Ordering::SeqCst) == 0
-        && t.calling.load(Ordering::SeqCst) == 0
-    {
+    let due = crate::cancel::async_due(t.cancel.load(Ordering::SeqCst))
+        && t.depth.load(Ordering::SeqCst) == 0;
+    if due && t.calling.load(Ordering::SeqCst) == 0 {
         t.cancel.fetch_or(crate::cancel::DISABLED, Ordering::SeqCst);
         // (it never returns: what lies below its `sp` is left alone, and no more)
         g[1] = (g[1] - 1024) & !15;
@@ -901,7 +900,18 @@ fn deliver(t: &SignalState) {
     } else {
         area
     };
-    if let Some((sig, from)) = table.due(t) {
+    // (a cancellation that waits for calls which may be those of a handler that a jump nobody saw has left: the thread heals in
+    // a frame of its own, and the return looks again)
+    if due && crate::words::looks(t, g[1]) {
+        let Some(mut regs) = push_heal(area, t, &g, &f, v) else {
+            drop(table);
+            return resume();
+        };
+        let (at, len) = general_bytes(&mut regs);
+        if !write_state(handle, ts::GENERAL, at, len) {
+            die(SIGSEGV);
+        }
+    } else if let Some((sig, from)) = table.due(t) {
         // (the instance is taken here as in `deliver_from`: a timer's count is read, and either may raise the signal again)
         let info = info_of(sig, &crate::sig::instance(&mut table, sig, from, t));
         let mark = mark_of(&table, sig);
@@ -1307,15 +1317,14 @@ fn push(
             old
         },
     };
-    // (the record lies in the trailer, where the stub will copy it; the handler has not started until `arrive` says so)
-    let at = base + sigframe::trailer_words_at(vlenb()) as u64;
-    let mut now = crate::words::read(target);
-    let trailer = crate::words::pushed(target, &mut now, at, (g[31], sp), mark, old);
-    // SAFETY: the area is live, and the target is stopped: nothing else reads the frame.
-    let frame = unsafe { frame_of(area) };
-    if !sigframe::write(frame, base, info, &context, g, f, v, vlenb(), &trailer) {
-        return None;
-    }
+    let regs = make_frame(
+        area,
+        target,
+        (info, &context),
+        (g, f, v),
+        base,
+        (ready.handler, mark, old),
+    )?;
     if table.flags[sig as usize] & crate::sig::SA_RESETHAND != 0 {
         crate::sig::reset_by_delivery(target, sig);
     }
@@ -1323,9 +1332,77 @@ fn push(
     crate::sig::recount_for(target);
     // (what the handler's mask newly blocks and was pending for the process goes to another thread)
     crate::sigsend::reroute(table, blocked & !old);
-    crate::words::write(target, &now);
     // (a wait that a handler runs in ends, run by a frame or by the thread itself: `poll.rs`)
     target.handled.fetch_add(1, Ordering::Relaxed);
+    Some(regs)
+}
+
+/// A handler that does nothing.
+extern "C" fn nothing(_: c_int, _: *mut c_void, _: *mut c_void) {}
+
+/// A frame on `g`'s stack that runs no handler of the program's: the thread fills in its record, which heals its words
+/// (`words::finish`), and returns. `None`: no room.
+fn push_heal(
+    area: *mut Area,
+    target: &SignalState,
+    g: &sigframe::General,
+    f: &sigframe::Float,
+    v: &[u8],
+) -> Option<sigframe::General> {
+    let bytes = sigframe::frame_size(vlenb()) as u64;
+    let base = crate::words::clear_of_record(target, g[1], bytes + 16).checked_sub(bytes)? & !15;
+    let mask = target.mask.load(Ordering::Relaxed);
+    let context = sigframe::Context {
+        flags: 0,
+        link: 0,
+        stack_sp: target.altstack_sp.load(Ordering::Relaxed) as u64,
+        stack_flags: 0,
+        stack_size: target.altstack_size.load(Ordering::Relaxed) as u64,
+        sigmask: if target.under_at.load(Ordering::Relaxed) != 0 {
+            target.under_mask.load(Ordering::Relaxed)
+        } else {
+            mask
+        },
+    };
+    let info = sigframe::Info {
+        signo: 0,
+        errno: 0,
+        code: 0,
+        value: 0,
+        sigval: 0,
+    };
+    let handler = nothing as extern "C" fn(c_int, *mut c_void, *mut c_void) as usize;
+    make_frame(
+        area,
+        target,
+        (&info, &context),
+        (g, f, v),
+        base,
+        (handler, 0, mask),
+    )
+}
+
+/// Write the frame at `base` of `target`'s stack into its area over the state `g`, `f`, `v`, with its record, and return the
+/// registers that run the stub with `handler`; `old` is the mask the thread has had.
+fn make_frame(
+    area: *mut Area,
+    target: &SignalState,
+    (info, context): (&sigframe::Info, &sigframe::Context),
+    (g, f, v): (&sigframe::General, &sigframe::Float, &[u8]),
+    base: u64,
+    (handler, mark, old): (usize, u32, u64),
+) -> Option<sigframe::General> {
+    // (the record lies in the trailer, where the stub will copy it; the handler has not started until `arrive` says so)
+    let at = base + sigframe::trailer_words_at(vlenb()) as u64;
+    let mut now = crate::words::read(target);
+    let trailer = crate::words::pushed(target, &mut now, at, (g[31], g[1]), mark, old);
+    // SAFETY: the area is live, and the target is stopped: nothing else reads the frame.
+    let frame = unsafe { frame_of(area) };
+    let bytes = sigframe::frame_size(vlenb()) as u64;
+    if !sigframe::write(frame, base, info, context, g, f, v, vlenb(), &trailer) {
+        return None;
+    }
+    crate::words::write(target, &now);
     // SAFETY: as above.
     let busy = unsafe {
         (*area).busy.store(1, Ordering::Release);
@@ -1333,10 +1410,10 @@ fn push(
     };
     let mut regs = *g;
     regs[1] = base; // sp
-    regs[9] = sig as u64; // a0: the signal
+    regs[9] = info.signo as u64; // a0: the signal
     regs[10] = bytes; // a1: the frame's bytes
     regs[11] = frame.as_ptr() as u64; // a2: where they are
-    regs[12] = ready.handler as u64; // a3
+    regs[12] = handler as u64; // a3
     regs[13] = busy as u64; // a4
     regs[31] = __os_sigstub as *const () as u64; // pc
     Some(regs)
@@ -1557,9 +1634,11 @@ core::arch::global_asm!(
 extern "C" fn arrive() {
     crate::testhooks::trap_gap(1);
     let me = crate::sig::me();
-    crate::words::finish(me, me.top.load(Ordering::SeqCst));
+    crate::words::finish(me, me.top.load(Ordering::SeqCst), true);
     crate::sig::flush();
     crate::words::started(crate::sig::me());
+    // (a stop that found the depth raised for that write has left what it brought pending)
+    crate::sig::flush();
     crate::testhooks::trap_gap(2);
 }
 
@@ -1592,13 +1671,12 @@ extern "C" fn restore(frame: *const u8) -> ! {
                 // (a wait for a child that a jump leaves behind)
                 crate::spawn::abandon_waits();
             }
-            let now = crate::words::returns(&trailer, pc, sp, mask);
+            // (the thread goes on in a wait under a mask of its own with that wait's mask: what the context says is put back as
+            // the wait ends)
+            let (now, then) = crate::words::returns(&trailer, pc, sp, mask);
+            mask = then;
             crate::file::leave_holds(now.under.holds as usize);
-            // (the thread goes on in a wait under a mask of its own: what the context says is put back as the wait ends, and
-            // until then the thread has the mask it had)
-            if now.place.put_back.is_some() {
-                mask = trailer[crate::words::MASK_THEN];
-            }
+            crate::words::kept_under(now.top);
             // (what the server is told is counted with what the calls still have masked)
             crate::sig::me()
                 .masked_was

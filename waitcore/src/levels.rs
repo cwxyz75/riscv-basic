@@ -20,7 +20,9 @@
 //! 5. **A jump that nobody saw** (the program's own assembly) leaves a handler's words in force. [`heal`], at the start of an
 //!    outermost library entry, pops the records below the running stack pointer on
 //!    the thread's own stack, and those on the alternate stack while the code is not. A record on the chain that is no longer there
-//!    to read was written over: it is gone, and so is what it said lay under it.
+//!    to read was written over: it is gone. The thread's block names two records further down ([`Kept`]), and the heal goes on
+//!    from one of them that is still there; with neither, what lay under the lost record is forgotten. The signal thread reads no
+//!    record: it knows the innermost one is gone by its address ([`looks`]) and has the thread heal.
 //!
 //! **A handler whose first instruction has not run** is looked through: a context taken then was, to the program, taken where that
 //! handler's was ([`deliver`]).
@@ -61,7 +63,7 @@ pub struct History {
 pub struct Under {
     /// Frames of the library are there that a cancellation must not skip.
     pub calling: bool,
-    /// Kept calls' places taken.
+    /// Kept calls' places taken (the low 16 bits), and above them which `fork` child's they are: a place is the process's.
     pub slots: u32,
     /// The masks that those calls will put back, together.
     pub masked: u64,
@@ -115,6 +117,8 @@ pub struct Handler {
     /// The context's `pc` and `sp`, which tell it from every other live one.
     pub pc: u64,
     pub sp: u64,
+    /// The thread's mask when the context was taken (in a wait under a mask of its own, that wait's).
+    pub then: u64,
     /// Where the record lies.
     pub stack: Stack,
     pub at: u64,
@@ -126,6 +130,36 @@ pub trait Records {
     fn handler(&self, serial: u64) -> Option<Handler>;
     /// The call whose outermost wait is `call` is left for good: its code must not go on.
     fn leave(&mut self, call: u64);
+    /// What [`Kept`] holds.
+    fn kept(&self) -> Kept;
+}
+
+/// Two records that the thread's block names beside the innermost, for a heal that finds the innermost written over: the one
+/// under it, and the outermost. Neither is believed for being named: a record is read, by its serial, or it is not there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Kept {
+    pub parent: u64,
+    pub first: u64,
+}
+
+impl Kept {
+    /// The handler `h` begins.
+    pub fn began(&mut self, h: &Handler) {
+        self.parent = h.saved.top;
+        if h.saved.top == 0 {
+            self.first = h.serial;
+        }
+    }
+
+    /// The innermost handler is now `top`: a handler has ended, or the program has jumped.
+    /// `under` is the record under that one (0: none, or it cannot be read).
+    pub fn at(&mut self, top: u64, under: u64) {
+        if top == 0 {
+            *self = Kept::default();
+        } else {
+            self.parent = under;
+        }
+    }
 }
 
 /// A fault planted by the model's test, to see that it is caught. The library passes [`Fault::None`].
@@ -178,13 +212,26 @@ pub enum Fault {
     HealsLate,
     /// A record that was written over stops the healing.
     KeepsUnread,
+    /// The records that the block names are not looked for.
+    LosesChain,
+    /// The signal thread does not see that the innermost record is gone.
+    NeverLooks,
+    /// A switch to a context taken in a wait under a mask of its own goes on under the mask of the handler that switched.
+    WrongWaitMask,
+    /// A `fork` child is given back the parked calls that its parent's records count.
+    PutsBackParentsSlots,
 }
 
 /// The words of the program's code that runs over the chain `top`: what the innermost handler began with. (A wait's `if_left`.)
 pub fn program(records: &impl Records, top: u64) -> Words {
-    let under = records.handler(top).map_or_else(Under::default, |h| {
-        let mut u = h.saved.under;
-        u.calling |= h.saved.place.depth > 0;
+    over(records.handler(top).map(|h| h.saved), top)
+}
+
+/// [`program`], told the words that the handler `top` was made over (`None`: no record).
+pub fn over(saved: Option<Words>, top: u64) -> Words {
+    let under = saved.map_or_else(Under::default, |w| {
+        let mut u = w.under;
+        u.calling |= w.place.depth > 0;
         u
     });
     Words {
@@ -212,10 +259,23 @@ pub fn jump(now: &mut Words, saved: Words, fault: Fault) {
     put_back_all(now, saved, fault);
 }
 
+/// The places taken that a return to words saying `saved` puts in force where the block says `now`: none of a parent's are given
+/// back to a `fork` child.
+pub fn places(saved: u32, now: u32) -> u32 {
+    if saved >> 16 == now >> 16 {
+        saved
+    } else {
+        now & !0xffff
+    }
+}
+
 /// Put back `from`, a whole set of words.
 fn put_back_all(now: &mut Words, from: Words, fault: Fault) {
     let kept = *now;
     *now = from;
+    if fault != Fault::PutsBackParentsSlots {
+        now.under.slots = places(from.under.slots, kept.under.slots);
+    }
     match fault {
         Fault::KeepsDepth => now.place.depth = kept.place.depth,
         Fault::KeepsPoint => now.place.point = kept.place.point,
@@ -260,7 +320,29 @@ pub fn deliver(
     new
 }
 
-/// Rules 1 and 2: the handler `h` has returned, and its context's `pc`, `sp` (on `stack`) and `mask` are these.
+/// Rule 1: a handler whose context still says where it was taken, or a step on from there inside a library function, returns: the
+/// words `saved`, with what its run adds (`mark`), and the mask the context says where it is the one a wait puts back. The second
+/// answer is the mask the thread goes on with: `then` in that wait, the context's anywhere else.
+pub fn resumes(saved: Words, mark: u32, then: u64, mask: u64, fault: Fault) -> (Words, u64) {
+    let mut w = saved;
+    if fault != Fault::NoMark {
+        w.history.ran |= mark;
+    }
+    if w.place.put_back.is_some() && fault != Fault::LosesEdit {
+        w.place.put_back = Some(mask);
+    }
+    (
+        w,
+        if w.place.put_back.is_some() {
+            then
+        } else {
+            mask
+        },
+    )
+}
+
+/// Rules 1 and 2: the handler `h` has returned, and its context's `pc`, `sp` (on `stack`) and `mask` are these. The answer is
+/// the mask the thread goes on with.
 #[allow(clippy::too_many_arguments)]
 pub fn handler_returns(
     records: &mut impl Records,
@@ -271,20 +353,21 @@ pub fn handler_returns(
     stack: Stack,
     mask: u64,
     fault: Fault,
-) {
+) -> u64 {
     let same = |a: u64, b: u64| pc == a && (sp == b || fault == Fault::PcOnly);
-    let taken = |mark: u32| {
-        let mut w = h.saved;
-        if fault != Fault::NoMark {
-            w.history.ran |= mark;
+    let taken = || resumes(h.saved, h.mark, h.then, mask, fault);
+    // (the context's mask is the thread's from here, or the one that the wait it is in puts back, the thread keeping the wait's)
+    let under_wait = |w: &Words, then: u64| {
+        if w.place.put_back.is_some() {
+            then
+        } else {
+            mask
         }
-        if w.place.put_back.is_some() && fault != Fault::LosesEdit {
-            w.place.put_back = Some(mask);
-        }
-        w
     };
     if same(h.pc, h.sp) {
-        return put_back_all(now, taken(h.mark), fault);
+        let (w, then) = taken();
+        put_back_all(now, w, fault);
+        return then;
     }
     // (the context of a handler further down: a switch to it, past the calls of those between)
     let mut below = h.saved.top;
@@ -303,7 +386,16 @@ pub fn handler_returns(
             if fault != Fault::SwitchForgets {
                 w.history.ran |= h.mark | o.mark;
             }
-            return put_back_all(now, w, fault);
+            if w.place.put_back.is_some() && fault != Fault::LosesEdit {
+                w.place.put_back = Some(mask);
+            }
+            put_back_all(now, w, fault);
+            let then = if fault == Fault::WrongWaitMask {
+                h.then
+            } else {
+                o.then
+            };
+            return under_wait(&w, then);
         }
         below = o.saved.top;
         steps += 1;
@@ -313,7 +405,8 @@ pub fn handler_returns(
     }
     if h.in_call.call != 0 {
         if fault == Fault::StaysInTheWait {
-            return put_back_all(now, taken(h.mark), fault);
+            put_back_all(now, taken().0, fault);
+            return mask;
         }
         if fault != Fault::DoesNotTell {
             records.leave(h.in_call.call);
@@ -322,31 +415,27 @@ pub fn handler_returns(
         if fault != Fault::HealsLate {
             heal(records, now, stack, sp, fault);
         }
-        return;
+        return mask;
     }
     let near = pc.wrapping_sub(h.pc).wrapping_sub(1) < STEP || fault == Fault::FarStays;
     if h.saved.place.depth > 0 && sp == h.sp && near && fault != Fault::StepLeaves {
-        return put_back_all(now, taken(h.mark), fault);
+        let (w, then) = taken();
+        put_back_all(now, w, fault);
+        return then;
     }
     // (the program's code: what was under the context stays)
     let mut w = h.saved;
     w.place = Place::default();
     w.history = History::default();
-    w.under.holds = holds_of_program(records, h);
+    // (a library function left for good gives up what it had put under the code)
+    if h.saved.place.depth > 0 {
+        w.under = program(records, h.saved.top).under;
+    }
     put_back_all(now, w, fault);
     if fault != Fault::HealsLate {
         heal(records, now, stack, sp, fault);
     }
-}
-
-/// What is held under the program's code that `h` interrupted or was over: a library function left for good gives up what it took.
-fn holds_of_program(records: &impl Records, h: &Handler) -> u64 {
-    if h.saved.place.depth == 0 {
-        return h.saved.under.holds;
-    }
-    records
-        .handler(h.saved.top)
-        .map_or(0, |o| o.saved.under.holds)
+    mask
 }
 
 /// Whether what lies at `at` on `on` is gone while the code runs at `sp` on `stack`.
@@ -356,19 +445,51 @@ pub fn gone(at: u64, on: Stack, stack: Stack, sp: u64, fault: Fault) -> bool {
     below || off
 }
 
+/// What the signal thread can tell without reading a record: the innermost one, at `at` on `on`, is gone while the thread runs at
+/// `sp` on `stack`, and the thread must heal before its words are acted on.
+pub fn looks(now: &Words, at: u64, on: Stack, stack: Stack, sp: u64, fault: Fault) -> bool {
+    now.top != 0 && fault != Fault::NeverLooks && gone(at, on, stack, sp, fault)
+}
+
 /// Rule 5: the program's code runs at `sp` on `stack`. (The library calls it at an outermost entry only: the signal thread reads no
 /// thread's stack.)
 pub fn heal(records: &impl Records, now: &mut Words, stack: Stack, sp: u64, fault: Fault) {
     if fault == Fault::NoHeal {
         return;
     }
+    // (each of the two is gone on from once at most: one of them may lie above the record that is written over, and lead back)
+    let kept = records.kept();
+    let mut further = [kept.parent, kept.first];
     while now.top != 0 {
         let Some(h) = records.handler(now.top) else {
-            if fault != Fault::KeepsUnread {
-                now.under = Under::default();
-                now.top = 0;
+            if fault == Fault::KeepsUnread {
+                break;
             }
-            break;
+            let next = further.iter_mut().find(|id| {
+                **id != 0
+                    && **id != now.top
+                    && fault != Fault::LosesChain
+                    && records.handler(**id).is_some()
+            });
+            match next.map(core::mem::take) {
+                // (what the program's code runs over, over that record)
+                Some(id) => {
+                    let w = program(records, id);
+                    let slots = now.under.slots;
+                    (now.under, now.top) = (w.under, w.top);
+                    now.under.slots = places(w.under.slots, slots);
+                    continue;
+                }
+                None => {
+                    let slots = places(0, now.under.slots);
+                    now.under = Under {
+                        slots,
+                        ..Under::default()
+                    };
+                    now.top = 0;
+                    break;
+                }
+            }
         };
         if !gone(h.at, h.stack, stack, sp, fault) {
             break;
@@ -379,10 +500,16 @@ pub fn heal(records: &impl Records, now: &mut Words, stack: Stack, sp: u64, faul
             h.in_call.if_left
         } else {
             let mut w = h.saved;
-            w.under.holds = holds_of_program(records, &h);
+            if h.saved.place.depth > 0 {
+                w.under = program(records, h.saved.top).under;
+            }
             w
         };
+        let slots = now.under.slots;
         now.under = under.under;
+        if fault != Fault::PutsBackParentsSlots {
+            now.under.slots = places(under.under.slots, slots);
+        }
         now.top = under.top;
     }
 }
