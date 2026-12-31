@@ -78543,8 +78543,7 @@ fn threads_until_the_commit_runs_out_get_no_memory() -> Outcome {
     };
     // (written now: no page of these is touched for the first time while the frames are out)
     let mut threads = vec![0u64; MOST];
-    // (VMOs of 32 MiB, enough for the machine's RAM and a few more: the 4 GiB kernel-only boot runs this test too)
-    let mut vmos = vec![0u64; (sys::debug_stat(102) / 8192 + 4 + 32 + 256) as usize];
+    let mut vmos = commit_drain_array();
     let (mut nt, mut nv) = (0usize, 0usize);
     let mut refused: Option<(usize, Option<S>)> = None;
     let mut started = None;
@@ -78680,6 +78679,14 @@ fn threads_until_the_commit_runs_out_get_no_memory() -> Outcome {
     ended
 }
 
+/// The array a test drains the commit into: **a place for a VMO of every page of the machine**, which no drain can outrun, since each VMO takes at least a page
+/// of the ledger. It may not be sized from what the ledger holds when the drain starts: memory comes back while a drain runs (the idle harts trim the kernel
+/// stacks of threads that ended, so after a test with thousands of threads more than a thousand pages return during the drain), and the last stage then fills
+/// every place without a refusal. Written here (not zeroes), so that no page of it is touched for the first time while the frames are out.
+fn commit_drain_array() -> Vec<u64> {
+    vec![u64::MAX; sys::debug_stat(102) as usize + 64]
+}
+
 /// The commit drained: VMOs of 32 MiB, then of a megabyte, then of a page, made in job `j` until the machine's commit ledger has no page left to promise
 /// (`threads_until_the_commit_runs_out_get_no_memory`'s step 2). `vmos` is made before the drain (no page of the suite's own is touched for the first time
 /// while the frames are out); the count made, or the odd status that ended it.
@@ -78738,7 +78745,7 @@ fn futex_wait_never_answers_no_memory() -> Outcome {
         r.store(0, Ordering::SeqCst);
     }
     let mut ts = Vec::new();
-    let mut vmos = vec![0u64; (sys::debug_stat(102) / 8192 + 4 + 32 + 256) as usize];
+    let mut vmos = commit_drain_array();
     let mut nv = 0usize;
     let mut asleep = 0u64;
     let mut early = 0usize;
@@ -78848,7 +78855,7 @@ fn a_mutex_under_memory_pressure_sleeps() -> Outcome {
     NM_GATE.store(gate, Ordering::SeqCst);
     NM_PARKED.store(0, Ordering::SeqCst);
     let mut ts = Vec::new();
-    let mut vmos = vec![0u64; (sys::debug_stat(102) / 8192 + 4 + 32 + 256) as usize];
+    let mut vmos = commit_drain_array();
     let mut nv = 0usize;
     let mut asleep = 0u64;
     let mut drained: Result<usize, Option<S>> = Ok(0);
@@ -78954,8 +78961,8 @@ fn user_memory_is_refused_before_the_kernel_runs_dry() -> Outcome {
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let reserve = rt::abi::vmo_flags::RESERVE;
     // (written now: no page of these is touched for the first time while the commit is full)
-    let mut vmos = vec![0u64; (sys::debug_stat(102) / 8192 + 4 + 32 + 256 + 64) as usize];
-    let mut sizes = vec![0u64; vmos.len()];
+    let mut vmos = commit_drain_array();
+    let mut sizes = vec![u64::MAX; vmos.len()];
     // (the object backstop bounds the records: 1 per 4 KiB of RAM, PL8)
     let mut records = vec![0u64; sys::debug_stat(120) as usize + 16];
     let mut events = vec![0u64; sys::debug_stat(120) as usize + 16];
