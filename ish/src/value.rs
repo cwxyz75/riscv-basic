@@ -16,6 +16,8 @@ pub struct Closure {
     pub env: BTreeMap<String, Val>,
     /// The module (an imported file) the function was defined in: its sibling functions are found first.
     pub module: Option<Rc<str>>,
+    /// The `confine` block it was made in (`Host::block`; 0: none).
+    pub block: u64,
 }
 
 #[derive(Debug, Clone)]

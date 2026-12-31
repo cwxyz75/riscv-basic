@@ -164,16 +164,39 @@ pub fn names_cwd(path: &[u8], cwd: &[u8]) -> bool {
     path == b"." || path == cwd
 }
 
-/// Do the `confine` grants in force, each a kept path and its rights, leave the working directory `cwd` as writable as it is? A grant that names it
-/// keeps the rights it names, whichever block it is in: one without `w` makes it read-only. Grants of other places say nothing about it, one of a
-/// directory above it included (`confine` does not decide what may be written).
-pub fn grants_leave_cwd_writable<'a>(
+/// What one `confine` block lets the shell do by name at `path` (absolute, resolved): `None`, it does not reach it; `Some(w)`, it
+/// reaches it and may write there if `w`. The block reaches what its `grants` name (`.` is `entry`, the working directory it was
+/// entered in), `entry` itself, `/dev` and `/proc`; the most specific of these speaks, and of two that name one place the
+/// narrower. A volume (`/mnt/<name>`) is reached only by a grant of a volume. **Goes when per-job namespaces exist
+/// (`work/S10-MANIFEST.md`).**
+pub fn block_reach<'a>(
+    entry: &[u8],
     grants: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
-    cwd: &[u8],
-) -> bool {
-    grants
-        .into_iter()
-        .all(|(path, rights)| !names_cwd(path, cwd) || rights.contains(&b'w'))
+    path: &[u8],
+) -> Option<bool> {
+    let volume = path.starts_with(b"/mnt/");
+    let mut best: Option<(usize, bool)> = None;
+    let mut see = |at: &[u8], write: bool| {
+        let under = at == b"/"
+            || path
+                .strip_prefix(at)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"));
+        if !under || (volume && !at.starts_with(b"/mnt/")) {
+            return;
+        }
+        best = Some(match best {
+            Some((len, w)) if len > at.len() => (len, w),
+            Some((len, w)) if len == at.len() => (len, w && write),
+            _ => (at.len(), write),
+        });
+    };
+    for (at, rights) in grants {
+        see(if at == b"." { entry } else { at }, rights.contains(&b'w'));
+    }
+    see(entry, true);
+    see(b"/dev", true);
+    see(b"/proc", false);
+    best.map(|(_, w)| w)
 }
 
 /// A command name the shell will look up in `/bin`: non-empty, no `/`.
@@ -618,24 +641,53 @@ mod tests {
     }
 
     #[test]
-    fn only_a_grant_that_names_the_working_directory_makes_it_read_only() {
-        let left = |g: &[(&str, &str)], cwd: &str| {
-            grants_leave_cwd_writable(
+    fn a_block_reaches_what_it_names_and_the_directory_it_was_entered_in() {
+        let at = |entry: &str, g: &[(&str, &str)], path: &str| {
+            block_reach(
+                entry.as_bytes(),
                 g.iter().map(|(p, r)| (p.as_bytes(), r.as_bytes())),
-                cwd.as_bytes(),
+                path.as_bytes(),
             )
         };
-        assert!(left(&[], "/tmp/w"));
-        assert!(!left(&[(".", "r")], "/tmp/w"));
-        assert!(!left(&[("/tmp/w", "r")], "/tmp/w"));
-        assert!(left(&[(".", "rw"), ("/tmp/w", "rw")], "/tmp/w"));
-        // (a block inside, or the same block: any one that names it read-only holds)
-        assert!(!left(&[(".", "r"), (".", "rw")], "/tmp/w"));
-        assert!(!left(&[(".", "rw"), ("/tmp/w", "r")], "/tmp/w"));
-        // (other places say nothing, an ancestor or a descendant included)
-        assert!(left(
-            &[("/", "r"), ("/tmp", "r"), ("/tmp/w/x", "r")],
-            "/tmp/w"
-        ));
+        // the directory it was entered in, and below; not above or beside it
+        assert_eq!(at("/tmp/w", &[], "/tmp/w"), Some(true));
+        assert_eq!(at("/tmp/w", &[], "/tmp/w/x"), Some(true));
+        for gone in [
+            "/tmp",
+            "/tmp/wx",
+            "/tmp/other",
+            "/run",
+            "/run/s",
+            "/etc/trusted",
+            "/",
+        ] {
+            assert_eq!(at("/tmp/w", &[], gone), None, "{gone}");
+        }
+        // a grant that names it narrows it, as `.` or in full
+        assert_eq!(at("/tmp/w", &[(".", "r")], "/tmp/w/x"), Some(false));
+        assert_eq!(at("/tmp/w", &[("/tmp/w", "r")], "/tmp/w"), Some(false));
+        assert_eq!(
+            at("/tmp/w", &[(".", "rw"), ("/tmp/w", "r")], "/tmp/w"),
+            Some(false)
+        );
+        // a grant elsewhere is what it says; the most specific speaks
+        let g = [("/tmp", "r"), ("/tmp/o/in", "rw")];
+        assert_eq!(at("/home", &g, "/tmp/o"), Some(false));
+        assert_eq!(at("/home", &g, "/tmp/o/in/f"), Some(true));
+        assert_eq!(
+            at("/tmp/w/sub", &[("/tmp/w", "r")], "/tmp/w/f"),
+            Some(false)
+        );
+        assert_eq!(
+            at("/tmp/w/sub", &[("/tmp/w", "r")], "/tmp/w/sub/f"),
+            Some(true)
+        );
+        assert_eq!(at("/home", &[], "/dev/null"), Some(true));
+        assert_eq!(at("/home", &[], "/proc/self"), Some(false));
+        // a volume is reached only by a grant of a volume
+        for (entry, grant) in [("/", "/"), ("/mnt", "/mnt")] {
+            assert_eq!(at(entry, &[(grant, "rw")], "/mnt/store"), None, "{grant}");
+        }
+        assert_eq!(at("/", &[("/mnt/store", "r")], "/mnt/store/f"), Some(false));
     }
 }
