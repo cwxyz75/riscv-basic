@@ -209,19 +209,26 @@ static int not_the_lent_priority(int policy, int priority) {
     return ok;
 }
 
-static volatile sig_atomic_t rang, expired_too, in_time;
+static volatile sig_atomic_t rang, expired_too, in_time, go_spin, refused;
 static time_t spin_until;
 static void on_alarm(int s) { (void)s; rang = 1; }
 static void on_heard(union sigval v) { (void)v; expired_too = 1; }
+/* Waits at the normal priority, then raises itself and computes: it takes the signal, which its starter blocks. */
 static void *spins(void *arg) {
-    struct timespec now;
+    struct timespec now, nap = {0, 1000000};
+    sigset_t alrm;
+    sigemptyset(&alrm);
+    sigaddset(&alrm, SIGALRM);
+    pthread_sigmask(SIG_UNBLOCK, &alrm, NULL);
+    while (!go_spin) nanosleep(&nap, NULL);
+    if (set(pthread_self(), SCHED_FIFO, *(int *)arg) != 0) refused = 1;
     do clock_gettime(CLOCK_MONOTONIC, &now);
     while (!(rang && expired_too) && now.tv_sec < spin_until);
     if (rang && expired_too) in_time = 1;
-    return arg;
+    return NULL;
 }
 
-/* A FIFO thread computing on every hart, raised by a normal thread after the library's threads were made, holds off neither a signal nor a
+/* A FIFO thread computing on every hart, raised from a normal one after the library's threads were made, holds off neither a signal nor a
  * `SIGEV_THREAD` expiry. */
 static void heard_over_fifo_threads(int priority) {
     long harts = sysconf(_SC_NPROCESSORS_ONLN);
@@ -231,19 +238,25 @@ static void heard_over_fifo_threads(int priority) {
     struct sigevent ev = {0};
     struct itimerspec in = {{0, 0}, {1, 0}};
     timer_t timer;
+    sigset_t alrm, old;
     ev.sigev_notify = SIGEV_THREAD;
     ev.sigev_notify_function = on_heard;
-    rang = expired_too = in_time = 0;
+    rang = expired_too = in_time = go_spin = refused = 0;
     signal(SIGALRM, on_alarm);
     check("a timer that calls a function is made", timer_create(CLOCK_MONOTONIC, &ev, &timer) == 0);
+    while (made < n && pthread_create(&t[made], NULL, spins, &priority) == 0) made++;
+    check("a thread is made for every hart", made == n);
+    sigemptyset(&alrm);
+    sigaddset(&alrm, SIGALRM);
+    pthread_sigmask(SIG_BLOCK, &alrm, &old);
     clock_gettime(CLOCK_MONOTONIC, &now);
     spin_until = now.tv_sec + 8;
     alarm(1);
     timer_settime(timer, 0, &in, NULL);
-    while (made < n && pthread_create(&t[made], NULL, spins, NULL) == 0) made++;
-    check("a thread is made for every hart", made == n);
-    for (int i = 0; i < made; i++) set(t[i], SCHED_FIFO, priority);
+    go_spin = 1;
     for (int i = 0; i < made; i++) pthread_join(t[i], NULL);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    check("every spinning thread was raised", !refused);
     check("a signal and a timer's function come while FIFO threads compute on every hart", in_time == 1);
     timer_delete(timer);
 }

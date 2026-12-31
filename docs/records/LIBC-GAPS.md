@@ -196,6 +196,6 @@ it). `exec` and `posix_spawn` start a program at its job's ordinary priority, no
 Also (found in review): a thread that leaves a real-time policy for `SCHED_OTHER` is at the normal band's default (10), not where it was before;
 `sched_rr_get_interval` answers 10 ms for `SCHED_RR`, which does not rotate; in a `vfork` child the calls that set scheduling succeed and do nothing
 (the child runs in its parent's thread, and `exec` carries no scheduling). Once a program has a real-time thread its signal thread, watchdog and timers' notifier run at the top of the normal band: where real-time threads compute on every
-hart, a signal comes in the normal band's share of the time (the throttle's, up to some 80 ms later), not at once as on Linux. A `SIGEV_THREAD` thread of a real-time program is of the normal policy, at the top of the normal band.
+hart, a signal comes in the normal band's share of the time (the throttle's, up to some 80 ms later), not at once as on Linux. That is for the library's threads: the handler runs on the thread the signal goes to, and an ordinary thread (10) under real-time threads that have spent their job's budget, so that they run at 31, waits as long as they compute. A `SIGEV_THREAD` thread of a real-time program is of the normal policy, at the top of the normal band.
 
 Correction to the record above that `sem_wait` never returns `EINTR`: it does, after any handler, `SA_RESTART` or not (USER-VIEW-SPEC; Linux restarts it).

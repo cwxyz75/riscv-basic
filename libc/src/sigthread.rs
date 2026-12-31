@@ -160,18 +160,20 @@ const NORMAL_TOP: u8 = 31;
 pub(crate) fn before_realtime() {
     REALTIME.store(true, Ordering::SeqCst);
     if !MOVED.load(Ordering::SeqCst) {
+        let mut all = true;
         for h in [&THREAD, &WATCH, &NOTE_THREAD] {
-            to_normal(h.load(Ordering::SeqCst));
+            all &= to_normal(h.load(Ordering::SeqCst));
         }
-        MOVED.store(true, Ordering::SeqCst);
+        // (a refused move, in a job capped below 31, is tried again at the next raise)
+        MOVED.store(all, Ordering::SeqCst);
     }
 }
 
 /// A service thread (its handle stored), which has its maker's priority: with real time in use, it goes to the top of the normal band.
-fn to_normal(h: u64) {
-    if h != 0 && REALTIME.load(Ordering::SeqCst) {
-        sys::thread_set_sched(h, NORMAL_TOP, 0);
-    }
+fn to_normal(h: u64) -> bool {
+    h == 0
+        || !REALTIME.load(Ordering::SeqCst)
+        || sys::thread_set_sched(h, NORMAL_TOP, 0).status == 0
 }
 
 /// The lowest base priority of the signal thread and the watchdog (0: they are not running): for a test.
