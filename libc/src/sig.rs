@@ -1987,10 +1987,9 @@ fn run_caught(
     // (a frame whose handler had not started, over a wait, is left with it)
     if arriving != 0 {
         me.arriving.store(0, Ordering::SeqCst);
-        if let Some(under) = crate::sigthread::arriving_record(arriving) {
-            me.frames.fetch_sub(1, Ordering::Relaxed);
-            me.handler_base.store(under.base, Ordering::Relaxed);
-            base = under.base;
+        if let Some(under) = crate::sigthread::leave_arriving(arriving) {
+            me.handler_base.store(under, Ordering::Relaxed);
+            base = under;
         }
     }
     if let Some(left) = left {

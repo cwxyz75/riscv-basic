@@ -38,6 +38,7 @@ pub const END_MAGIC: u32 = 0;
 pub const FIXED_SIZE: usize = SIGINFO_SIZE + UC_SIZE;
 /// The trailer's room.
 pub const TRAILER_SIZE: usize = 48;
+const TRAILER_BASE: usize = 20;
 const TRAILER_MAGIC: u64 = 0x6d61_7266_6769_7373;
 
 /// Where the signal stack's ucontext is, from the frame's start: `a2` of a handler.
@@ -190,11 +191,16 @@ pub fn write(
     put32(f, t + 8, trailer.depth);
     put32(f, t + 12, trailer.ran);
     put32(f, t + 16, trailer.effect);
-    put32(f, t + 20, trailer.base);
+    put32(f, t + TRAILER_BASE, trailer.base);
     put(f, t + 24, trailer.call);
     put(f, t + 32, trailer.pc);
     put(f, t + 40, trailer.arriving);
     true
+}
+
+/// Change [`Trailer::base`] in a frame that [`write`] made.
+pub fn set_base(frame: &mut [u8], vlenb: usize, base: u32) {
+    put32(frame, trailer_at(vlenb) + TRAILER_BASE, base);
 }
 
 /// The trailer of a frame and the `pc` its context now says, or `None` if `frame` is short or its trailer is not one.
@@ -211,7 +217,7 @@ fn trailer_of(f: &[u8], t: usize) -> Trailer {
         depth: get32(f, t + 8),
         ran: get32(f, t + 12),
         effect: get32(f, t + 16),
-        base: get32(f, t + 20),
+        base: get32(f, t + TRAILER_BASE),
         call: get(f, t + 24),
         pc: get(f, t + 32),
         arriving: get(f, t + 40),

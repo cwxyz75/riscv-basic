@@ -1305,10 +1305,15 @@ fn push(
     // (the handler is in no server call: a frame taken in it says nothing of this one. Over a call, this frame is "arriving" until its
     // handler starts: a signal found meanwhile is one of that call's wait, also one for which a frame is pushed over this one)
     let call = target.in_call.swap(0, Ordering::SeqCst) as u64;
-    let arriving = target
-        .arriving
-        .swap(if call != 0 { base as usize } else { 0 }, Ordering::SeqCst)
-        as u64;
+    // (one pushed over an arriving frame is arriving too, and its trailer leads to the frame under it)
+    let under = target.arriving.load(Ordering::SeqCst);
+    let now = if call != 0 || under != 0 {
+        base as usize
+    } else {
+        0
+    };
+    target.arriving.store(now, Ordering::SeqCst);
+    let arriving = under as u64;
     let trailer = sigframe::Trailer {
         arriving,
         depth: target.depth.load(Ordering::Relaxed),
@@ -1432,17 +1437,12 @@ fn stopped(area: *mut Area) {
     target.effect.store(trailer.effect, Ordering::Relaxed);
     let same = g[31] == trailer.pc;
     let back = if same { trailer.call } else { 0 };
-    // (what lay under a frame that is left with this one lies under the handler around both)
-    let mut base = trailer.base;
-    if !same && trailer.arriving != 0 {
-        base = arriving_record(trailer.arriving as usize).map_or(base, |under| under.base);
-    }
     target.arriving.store(
         if same { trailer.arriving as usize } else { 0 },
         Ordering::SeqCst,
     );
     target.in_call.store(back as usize, Ordering::SeqCst);
-    target.handler_base.store(base, Ordering::Relaxed);
+    target.handler_base.store(trailer.base, Ordering::Relaxed);
     // (checked as `sigaltstack` checks it; a bad one is ignored, as on Linux)
     crate::sig::set_alternate(
         target,
@@ -1588,12 +1588,27 @@ extern "C" fn arrive() {
     crate::sig::me().arriving.store(0, Ordering::SeqCst);
 }
 
-/// The library's record in the frame at `frame`, an "arriving" one.
-pub(crate) fn arriving_record(frame: usize) -> Option<sigframe::Trailer> {
-    // SAFETY: the frame is on the thread's stack until its handler returns, which has not run.
-    let whole =
-        unsafe { core::slice::from_raw_parts(frame as *const u8, sigframe::frame_size(vlenb())) };
-    sigframe::left_at(whole, vlenb()).map(|(t, _)| t)
+/// The frames under a delivery that goes elsewhere whose handlers have not started, from the one at `frame` down, are left with it: each
+/// one's count is taken back, and the call under the first of them is left. Answers what lay under them all, as `handler_base`. The
+/// calling thread's own frames.
+pub(crate) fn leave_arriving(mut frame: usize) -> Option<u32> {
+    let mut base = None;
+    while frame != 0 {
+        // SAFETY: the frame is on this thread's stack until its handler returns, which has not run.
+        let whole = unsafe {
+            core::slice::from_raw_parts(frame as *const u8, sigframe::frame_size(vlenb()))
+        };
+        let Some((under, _)) = sigframe::left_at(whole, vlenb()) else {
+            break;
+        };
+        crate::sig::me().frames.fetch_sub(1, Ordering::Relaxed);
+        if under.call != 0 {
+            crate::sig::leave_server_call(under.call as usize, under.base);
+        }
+        base = Some(under.base);
+        frame = under.arriving as usize;
+    }
+    base
 }
 
 /// The handler returned: give the frame back to the area, ask the signal thread for the state, and sleep until it has taken the thread away. No heap
@@ -1617,18 +1632,14 @@ extern "C" fn restore(frame: *const u8) -> ! {
     crate::sig::frame_returns(mask);
     // SAFETY: as above, the whole frame.
     let whole = unsafe { core::slice::from_raw_parts(frame, sigframe::frame_size(vlenb())) };
+    let mut under = None;
     if let Some((trailer, pc)) = sigframe::left_at(whole, vlenb()) {
         if trailer.call != 0 && pc != trailer.pc {
             crate::sig::leave_server_call(trailer.call as usize, trailer.base);
         }
-        // (and so is the frame under this one, whose handler had not started)
-        if trailer.arriving != 0 && pc != trailer.pc {
-            if let Some(under) = arriving_record(trailer.arriving as usize) {
-                crate::sig::me().frames.fetch_sub(1, Ordering::Relaxed);
-                if under.call != 0 {
-                    crate::sig::leave_server_call(under.call as usize, under.base);
-                }
-            }
+        // (and so are the frames under this one whose handlers had not started)
+        if pc != trailer.pc {
+            under = leave_arriving(trailer.arriving as usize);
         }
     }
     a.busy.store(1, Ordering::Release);
@@ -1640,6 +1651,14 @@ extern "C" fn restore(frame: *const u8) -> ! {
             area.cast::<u8>().add(HEADER),
             sigframe::frame_size(vlenb()),
         );
+        // (the signal thread reads the copy: what lay under the frames left with this one lies under the handler around them all)
+        if let Some(base) = under {
+            let copy = core::slice::from_raw_parts_mut(
+                area.cast::<u8>().add(HEADER),
+                sigframe::frame_size(vlenb()),
+            );
+            sigframe::set_base(copy, vlenb(), base);
+        }
     }
     a.wait.store(WAITING, Ordering::Release);
     // (`object_signal` makes nothing: a handler's return is never refused for memory, WN8)
