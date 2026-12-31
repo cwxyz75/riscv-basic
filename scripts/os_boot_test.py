@@ -2614,12 +2614,12 @@ def selftest_one() -> dict:
         lines = [*tests, *filler]
         fails = sum(" FAIL" in l for l in lines)
         return lines, 1 if fails else 0, False, ""
-    def outcome(lines, must_fail):
+    def outcome(lines, must_fail, timed_out=False):
         out, err = io.StringIO(), io.StringIO()
         global run
-        run = lambda _kernel: boot(*lines)
+        run = lambda _kernel: (*boot(*lines)[:2], timed_out, "")
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            rc = one_test("kernel", "t", must_fail=must_fail)
+            rc = one_test("kernel", "t", must_fail=must_fail, keep_log=False)
         return rc, out.getvalue() + err.getvalue()
     real, want = run, os.environ.pop("OS_REQUIRE_LINE", None)
     other, mine, ok = "##TEST other FAIL planted elsewhere", "##TEST t FAIL planted here", "##TEST t PASS"
@@ -2629,6 +2629,9 @@ def selftest_one() -> dict:
         absent = outcome([other, "##DONE pass=100 fail=1"], True)
         caught = outcome([other, mine, "##DONE pass=100 fail=2"], True)
         clean = outcome([ok, "##DONE pass=101 fail=0"], False)
+        failed = outcome([mine, "##DONE pass=100 fail=1"], False)
+        hung = [outcome([other], m, timed_out=True) for m in (False, True)]
+        panicked = [outcome(["##PANIC planted panic"], m) for m in (False, True)]
     finally:
         run = real
         STOP_ON_FAIL.clear()
@@ -2640,10 +2643,13 @@ def selftest_one() -> dict:
         "a negative control whose test never ran is not caught": absent[0] == 1 and other in absent[1],
         "a caught negative control names the other failures too": caught[0] == 0 and other in caught[1] and "also failed" in caught[1],
         "--one passes a clean boot": clean[0] == 0 and "FAIL" not in clean[1],
+        "the named test's own FAIL line is printed, failing or caught": failed[0] == 1 and mine in failed[1] and mine in caught[1],
+        "a boot that hung before the test is neither a pass nor a catch": all(rc == 1 for rc, _ in hung),
+        "a panic before the test is neither a pass nor a catch, and is printed": all(rc == 1 and "##PANIC planted panic" in o for rc, o in panicked),
     }
 
 
-def one_test(kernel, test, must_fail=False):
+def one_test(kernel, test, must_fail=False, keep_log=True):
     """One suite test alone (the kernel's suite built with OS_SUITE_ONLY=TEST, `scripts/netd_oom_boot.sh`): 0 when it ran, passed, and nothing
     else failed or panicked. Every `##TEST ... FAIL` line of the boot is printed, a named test's or not (the kernel's own tests run first),
     also when a negative control is caught: its verdict is by the named test's own FAIL line, and another test's failure never makes it. With `must_fail` (a negative control): 0 only when the test itself reported FAIL; a stall, a panic or a boot
@@ -2669,8 +2675,7 @@ def one_test(kernel, test, must_fail=False):
     failures = [(n, detail) for n, ok, detail in tests if not ok]
     others = [n for n, _ in failures if n not in names]
     for n, detail in failures:
-        if not good or n in others:
-            print(f"##TEST {n} FAIL {detail}".rstrip())
+        print(f"##TEST {n} FAIL {detail}".rstrip())
     if good:
         also = f"; also failed, not part of the verdict: {others}" if others else ""
         print(f"{test}: {'FAILED, as the negative control requires' if must_fail else 'PASS'} ({kernel}{also})")
@@ -2692,11 +2697,10 @@ def one_test(kernel, test, must_fail=False):
     if timed_out:
         summary += "\n" + TIMEOUT_REASON[0]
     try:
-        if not text:  # (no boot: the self-test)
-            raise OSError
-        os.makedirs("target/fail-logs", exist_ok=True)
-        with open(f"target/fail-logs/one-{test[:100]}-{int(time.time())}.log", "w") as lf:
-            lf.write(summary + "\n--- serial output ---\n" + text)
+        if keep_log:
+            os.makedirs("target/fail-logs", exist_ok=True)
+            with open(f"target/fail-logs/one-{test[:100]}-{int(time.time())}.log", "w") as lf:
+                lf.write(summary + "\n--- serial output ---\n" + text)
     except OSError:
         pass
     print(summary, file=sys.stderr)
