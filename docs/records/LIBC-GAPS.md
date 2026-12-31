@@ -199,7 +199,7 @@ Also (found in review): a thread that leaves a real-time policy for `SCHED_OTHER
 
 Correction to the record above that `sem_wait` never returns `EINTR`: it does, after any handler, `SA_RESTART` or not (USER-VIEW-SPEC; Linux restarts it).
 
-## Signal handlers left for good (handler-levels, OD508)
+## Signal handlers left for good (handler-levels, OD510)
 
 A handler's record and each `jmp_buf` hold the thread's signal words whole, and a return, a changed `pc` or a `siglongjmp` puts them back. What is left:
 
@@ -219,4 +219,4 @@ A handler's record and each `jmp_buf` hold the thread's signal words whole, and 
   first handler, followed by deep stack use that writes over the record it left before the next library call: what lay under that record
   is forgotten, so the calls under the handlers further down count as not there (a stream they hold loses its lock, and a cancellation
   may act over them). `siglongjmp` is always seen: use it. (The block names the record under the innermost and the outermost one; naming
-  every one would be the list off the stack that OD508 rejects.)
+  every one would be the list off the stack that OD510 rejects.)

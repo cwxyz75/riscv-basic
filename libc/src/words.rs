@@ -24,6 +24,8 @@ use waitcore::record::{self, CHECK, ID, MAGIC, RECORD};
 
 /// Low half: `started`; high half: the mark.
 const FLAGS: usize = 2;
+/// In `FLAGS`, bit 0: the handler has begun. This bit: the signal thread made its frame. The top half: the thread's mark.
+const ON_FRAME: u64 = 2;
 const PC: usize = 3;
 const SP: usize = 4;
 const SAVED: usize = 5;
@@ -286,7 +288,7 @@ fn decode(t: &SignalState, r: &Record) -> Handler {
     let at = address_of(r[ID]);
     Handler {
         serial: r[ID],
-        started: r[FLAGS] as u32 != 0,
+        started: r[FLAGS] & 1 != 0,
         mark: (r[FLAGS] >> 32) as u32,
         saved: unpack(&r[SAVED..SAVED + PACKED]),
         in_call: Wait {
@@ -476,6 +478,7 @@ pub(crate) fn pushed(
     }
     let mut r = encode(&h);
     r[PENDING] = 1;
+    r[FLAGS] |= ON_FRAME;
     record::seal(at, &mut r);
     r
 }
@@ -537,7 +540,7 @@ fn plain_under(t: &SignalState, top: u64, sp: u64) -> Option<Option<Words>> {
     if levels::gone(at, stack_of(t, at), stack_of(t, sp), sp, Fault::None) {
         return None;
     }
-    let r = believed(t, top).filter(|r| r[FLAGS] as u32 != 0 && r[PENDING] == 0)?;
+    let r = believed(t, top).filter(|r| r[FLAGS] & 1 != 0 && r[PENDING] == 0)?;
     Some(Some(unpack(&r[SAVED..SAVED + PACKED])))
 }
 
@@ -622,6 +625,21 @@ pub(crate) fn direct(w: &Words) -> Record {
 /// The words of a record that [`direct`] made.
 pub(crate) fn of_direct(r: &Record) -> Option<Words> {
     (r[MAGIC] == DIRECT).then(|| unpack(&r[SAVED..SAVED + PACKED]))
+}
+
+/// The calling thread's handlers: how many run on frames the signal thread made, and how many the thread runs itself (a test hook).
+pub(crate) fn paths() -> (u32, u32) {
+    let t = crate::sig::me();
+    let (mut id, mut pushed, mut own) = (t.top.load(Ordering::SeqCst), 0, 0);
+    while let Some(r) = believed(t, id) {
+        if r[FLAGS] & ON_FRAME != 0 {
+            pushed += 1;
+        } else {
+            own += 1;
+        }
+        id = unpack(&r[SAVED..SAVED + PACKED]).top;
+    }
+    (pushed, own)
 }
 
 /// The handler of the calling thread's innermost record has begun.

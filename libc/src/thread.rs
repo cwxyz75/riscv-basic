@@ -38,7 +38,11 @@ pub(crate) fn threaded() -> bool {
 }
 
 pub(crate) fn set_threaded(on: bool) {
-    THREADED.store(on, Ordering::Relaxed);
+    let was = THREADED.swap(on, Ordering::Relaxed);
+    if on && !was {
+        // (the stream calls under way, this thread's alone, took no lock)
+        crate::file::materialize();
+    }
 }
 
 /// The kernel id this thread has cached (0: none asked for yet, so it holds no stream): a `fork` child reads its parent's here before
@@ -1207,6 +1211,11 @@ impl StreamLock {
         unsafe { &*core::ptr::addr_of!((*self.0.get()).state) }
     }
 
+    /// The id the word names (0: free).
+    pub(crate) fn owner(&self) -> u64 {
+        self.word().load(Ordering::Relaxed) & OWNER_MASK
+    }
+
     /// Whether the thread `tid` holds it.
     #[inline]
     pub(crate) fn mine(&self, tid: u64) -> bool {
@@ -1282,6 +1291,37 @@ impl StreamLock {
                     Ok(())
                 }
                 EBUSY => Err(EBUSY),
+                // (a handler run in the wait took it and returned holding it: one take more)
+                EDEADLK if self.mine(my_tid()) => {
+                    (*m).count = (*m).count.saturating_add(1);
+                    Ok(())
+                }
+                EDEADLK | EINVAL => Err(EDEADLK),
+                e => Err(e),
+            }
+        }
+    }
+
+    /// Take it, waiting, unless `give_up` says to stop: it is asked before each sleep, and whoever makes it true interrupts the sleep.
+    /// False: gave up, nothing taken. The errors are [`lock`](Self::lock)'s.
+    ///
+    /// # Safety
+    /// Inside an entry, by a thread that does not hold it.
+    pub(crate) unsafe fn lock_unless(&self, give_up: impl Fn() -> bool) -> Result<bool, c_int> {
+        let m = self.0.get();
+        // SAFETY: the caller's.
+        unsafe {
+            match pi_lock_unless(m, Wait::Forever, Some(&give_up)) {
+                0 => Ok(true),
+                EOWNERDEAD => {
+                    (*m).kind.fetch_and(!K_INCONSISTENT, Ordering::Relaxed);
+                    Ok(true)
+                }
+                GAVE_UP => Ok(false),
+                EDEADLK if self.mine(my_tid()) => {
+                    (*m).count = (*m).count.saturating_add(1);
+                    Ok(true)
+                }
                 EDEADLK | EINVAL => Err(EDEADLK),
                 e => Err(e),
             }
@@ -1328,13 +1368,22 @@ impl StreamLock {
 unsafe fn stream_release(m: *mut Mutex_, tid: u64) {
     // SAFETY: the caller's.
     if unsafe { pi_hand_over(m, (*m).kind.load(Ordering::Relaxed), tid) } {
-        crate::sig::due();
+        crate::sig::owed();
     }
 }
 
 /// The lock of a priority-inheritance word (a robust mutex, or `PTHREAD_PRIO_INHERIT`): user mode takes a free word by compare-and-swap of 0 to the thread id; the kernel does the
 /// rest. 0, or `EOWNERDEAD` (a robust mutex whose owner died: the caller holds it and must make it consistent), `ENOTRECOVERABLE`, `EBUSY`, `ETIMEDOUT`, `EDEADLK`.
 unsafe fn pi_lock(m: *mut Mutex_, wait: Wait) -> c_int {
+    // SAFETY: the caller's.
+    unsafe { pi_lock_unless(m, wait, None) }
+}
+
+/// [`pi_lock_unless`] stopped because it was asked to.
+const GAVE_UP: c_int = -1;
+
+/// [`pi_lock`], which `give_up` may end: it is asked before each sleep.
+unsafe fn pi_lock_unless(m: *mut Mutex_, wait: Wait, give_up: Option<&dyn Fn() -> bool>) -> c_int {
     let kind = (*m).kind.load(Ordering::Relaxed);
     if kind & K_NOTRECOVERABLE != 0 {
         return ENOTRECOVERABLE;
@@ -1346,6 +1395,8 @@ unsafe fn pi_lock(m: *mut Mutex_, wait: Wait) -> c_int {
     }
     let w = &(*m).state;
     loop {
+        // (read each time: a handler run in the wait may have forked, and the child has another id)
+        let tid = my_tid();
         if w.compare_exchange(0, tid, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
@@ -1356,6 +1407,9 @@ unsafe fn pi_lock(m: *mut Mutex_, wait: Wait) -> c_int {
             Wait::Until(ms) => ms,
             Wait::Forever => u64::MAX,
         };
+        if give_up.is_some_and(|g| g()) {
+            return GAVE_UP;
+        }
         let before = w.load(Ordering::SeqCst);
         // (through the cancellable stub: a signal posted since the thread last looked is not slept past)
         let watch = crate::wallclock::watch(deadline);
@@ -1447,7 +1501,7 @@ unsafe fn pi_hand_over(m: *mut Mutex_, kind: u32, tid: u64) -> bool {
     {
         // (INTERRUPTED: a `thread_interrupt` ended the call before it handed over, with nothing changed; the interrupt is taken, so the call is made again, or
         // the waiters are never woken; the handlers run once the lock has been handed over)
-        let mut interrupted = false;
+        let mut interrupted = crate::testhooks::at_hand_over();
         loop {
             let s = Status::from_code(
                 rt::sys::futex_unlock_pi_flags(w.as_ptr(), futex_flags_of(kind)).status,
@@ -1936,12 +1990,26 @@ static KEY_USED: Mutex<fdtable::Ids> = Mutex::new(fdtable::Ids::new());
 /// The destructors of the keys, by key: a tree of four levels of 256, made as keys are (under `KEY_USED`'s lock) and never freed, so that a
 /// thread that ends reads its keys' destructors with no lock (0: none).
 static KEY_DTORS: Level = [const { AtomicUsize::new(0) }; 256];
+/// The generations of the keys past the inline ones, in a tree of the same shape, made as the keys are.
+static MORE_GENERATIONS: Level = [const { AtomicUsize::new(0) }; 256];
+/// The generations of the first keys: how many times each has been deleted (under `KEY_USED`; read with no lock).
+static GENERATIONS: [AtomicUsize; KEYS] = [const { AtomicUsize::new(0) }; KEYS];
 type Level = [AtomicUsize; 256];
 
-/// The word of `key`'s destructor. With `make` the levels on the way are made; `None`: there is none, or no memory for it.
-fn dtor_slot(key: u32, make: bool) -> Option<&'static AtomicUsize> {
+/// The generation of `key` now: a value set under an earlier one is the deleted key's, which the key made again with its number does not show.
+#[inline(always)]
+fn generation(key: usize) -> u32 {
+    match GENERATIONS.get(key) {
+        Some(g) => g.load(Ordering::Relaxed) as u32,
+        None => key_slot(&MORE_GENERATIONS, key as u32, false)
+            .map_or(0, |g| g.load(Ordering::Relaxed) as u32),
+    }
+}
+
+/// The word of `key` in the tree at `root`. With `make` the levels on the way are made; `None`: there is none, or no memory for it.
+fn key_slot(root: &'static Level, key: u32, make: bool) -> Option<&'static AtomicUsize> {
     let [a, b, c, d] = key.to_be_bytes();
-    let mut at: &'static Level = &KEY_DTORS;
+    let mut at = root;
     for i in [a, b, c] {
         let slot = &at[i as usize];
         let mut next = slot.load(Ordering::Acquire);
@@ -1977,16 +2045,18 @@ unsafe fn destroy_specifics(t: *mut Tcb) {
             if key >= KEYS + more.len() {
                 break;
             }
-            let slot = if key < KEYS {
-                &mut (*t).posix.keys[key]
+            let (slot, made) = if key < KEYS {
+                (&mut (*t).posix.keys[key], (*t).posix.generations[key])
             } else {
-                &mut more[key - KEYS]
+                let (v, g) = &mut more[key - KEYS];
+                (v, *g)
             };
             let value = *slot;
             if !value.is_null() {
-                let dtor = dtor_slot(key as u32, false)
+                // (the destructor first, then the generation: a key made again meanwhile has raised it before its destructor is seen)
+                let dtor = key_slot(&KEY_DTORS, key as u32, false)
                     .map(|d| d.load(Ordering::Acquire))
-                    .filter(|&d| d != 0);
+                    .filter(|&d| d != 0 && made == generation(key));
                 if let Some(d) = dtor {
                     *slot = core::ptr::null_mut();
                     // SAFETY: the function the program registered with `pthread_key_create`.
@@ -2015,28 +2085,18 @@ pub unsafe extern "C" fn pthread_key_create(key: *mut u32, destructor: *const c_
             return EAGAIN;
         };
         KEYS_MADE.store(ids.issued(), Ordering::Release);
-        if let Some(d) = dtor_slot(i, !destructor.is_null()) {
-            d.store(destructor as usize, Ordering::Release);
-        } else if !destructor.is_null() {
+        let made = i as usize >= KEYS && key_slot(&MORE_GENERATIONS, i, true).is_none();
+        let slot = key_slot(&KEY_DTORS, i, !destructor.is_null());
+        if made || (slot.is_none() && !destructor.is_null()) {
             ids.give(i);
             return EAGAIN;
+        }
+        if let Some(d) = slot {
+            d.store(destructor as usize, Ordering::Release);
         }
         i
     };
     *key = i;
-    // a re-used index must not show the old key's value (in this thread; others: T52)
-    let t = tcb();
-    if !t.is_null() {
-        let i = i as usize;
-        if i < KEYS {
-            (*t).posix.keys[i] = core::ptr::null_mut();
-        } else {
-            let more = &mut *core::ptr::addr_of_mut!((*t).posix.more);
-            if let Some(v) = more.get_mut(i - KEYS) {
-                *v = core::ptr::null_mut();
-            }
-        }
-    }
     0
 }
 
@@ -2044,14 +2104,20 @@ pub unsafe extern "C" fn pthread_key_create(key: *mut u32, destructor: *const c_
 pub extern "C" fn pthread_key_delete(key: u32) -> c_int {
     let _entry = crate::sig::enter();
     let mut ids = KEY_USED.lock();
-    if let Some(d) = dtor_slot(key, false) {
+    if let Some(d) = key_slot(&KEY_DTORS, key, false) {
         d.store(0, Ordering::Release);
     }
-    if ids.give(key) {
-        0
-    } else {
-        EINVAL
+    if !ids.give(key) {
+        return EINVAL;
     }
+    // (no thread's value of this key is one of the next key of its number)
+    let slot = GENERATIONS
+        .get(key as usize)
+        .or_else(|| key_slot(&MORE_GENERATIONS, key, false));
+    if let Some(g) = slot {
+        g.fetch_add(1, Ordering::Relaxed);
+    }
+    0
 }
 
 #[no_mangle]
@@ -2064,6 +2130,7 @@ pub unsafe extern "C" fn pthread_setspecific(key: u32, value: *const c_void) -> 
     let i = key as usize;
     if i < KEYS {
         (*t).posix.keys[i] = value as *mut c_void;
+        (*t).posix.generations[i] = generation(i);
         return 0;
     }
     // (a key never made is refused before anything grows)
@@ -2072,10 +2139,10 @@ pub unsafe extern "C" fn pthread_setspecific(key: u32, value: *const c_void) -> 
     }
     let more = &mut *core::ptr::addr_of_mut!((*t).posix.more);
     let at = i - KEYS;
-    if more.len() <= at && more.try_resize(at + 1, core::ptr::null_mut()).is_err() {
+    if more.len() <= at && more.try_resize(at + 1, (core::ptr::null_mut(), 0)).is_err() {
         return ENOMEM;
     }
-    more[at] = value as *mut c_void;
+    more[at] = (value as *mut c_void, generation(i));
     0
 }
 
@@ -2086,11 +2153,20 @@ pub unsafe extern "C" fn pthread_getspecific(key: u32) -> *mut c_void {
         return core::ptr::null_mut();
     }
     let i = key as usize;
-    if i < KEYS {
-        return (*t).posix.keys[i];
+    let (value, made) = if i < KEYS {
+        ((*t).posix.keys[i], (*t).posix.generations[i])
+    } else {
+        let more = &*core::ptr::addr_of!((*t).posix.more);
+        match more.get(i - KEYS) {
+            Some(&v) => v,
+            None => return core::ptr::null_mut(),
+        }
+    };
+    if value.is_null() || made == generation(i) {
+        value
+    } else {
+        core::ptr::null_mut()
     }
-    let more = &*core::ptr::addr_of!((*t).posix.more);
-    more.get(i - KEYS).copied().unwrap_or(core::ptr::null_mut())
 }
 
 // ---- time and scheduling helpers ----

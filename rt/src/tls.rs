@@ -18,7 +18,7 @@
 use crate::{set_thread_pointer, sys, thread_pointer};
 #[cfg(feature = "heap")]
 use core::alloc::GlobalAlloc as _;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use kshared::tls::{self, Module, ThreadLayout};
 
 /// The thread-specific values a [`Tcb`] keeps inline (the C library's `pthread_key_t` hot path); keys past these are in [`Posix::more`].
@@ -47,9 +47,11 @@ pub struct Posix {
     pub start: Option<unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void>,
     pub arg: *mut core::ffi::c_void,
     pub keys: [*mut core::ffi::c_void; KEYS],
-    /// The values of keys `KEYS..`, grown by `pthread_setspecific`.
+    /// The generation of the key each value in `keys` was set under: a value whose key has been deleted since is none.
+    pub generations: [u32; KEYS],
+    /// The values of keys `KEYS..`, each with its generation, grown by `pthread_setspecific`.
     #[cfg(feature = "heap")]
-    pub more: falloc::FVec<*mut core::ffi::c_void>,
+    pub more: falloc::FVec<(*mut core::ffi::c_void, u32)>,
     /// The program's main thread.
     pub main: bool,
     /// The thread's `poll` set (0: none yet).
@@ -58,10 +60,20 @@ pub struct Posix {
     pub sleep: usize,
 }
 
+/// A thread's place in the list of the walks of `exit` and `fflush(NULL)` that wait for a busy stream.
+pub struct Walker {
+    pub next: AtomicUsize,
+    pub linked: AtomicBool,
+    /// A holder has interrupted the thread for it.
+    pub woken: AtomicBool,
+}
+
 /// The per-thread signal state (SGN2): the C library's (`libc/src/sig.rs`). All zero is a thread that blocks and has nothing. Atomics because a signal
 /// handler runs on the thread in the middle of the code that uses them, and SGN4 writes `pending` from other threads.
 #[repr(C)]
 pub struct SignalState {
+    /// The thread's place among the walks queued for busy streams (`libc`'s `file/lock.rs`, under its list's lock).
+    pub walker: Walker,
     /// The blocked set.
     pub mask: AtomicU64,
     /// The signals sent to this thread.
@@ -161,6 +173,11 @@ impl SignalState {
             first: AtomicU64::new(0),
             forks: AtomicU32::new(0),
             records: AtomicU32::new(0),
+            walker: Walker {
+                next: AtomicUsize::new(0),
+                linked: AtomicBool::new(false),
+                woken: AtomicBool::new(false),
+            },
             own_lo: AtomicUsize::new(0),
             own_hi: AtomicUsize::new(0),
             table: AtomicU32::new(0),
