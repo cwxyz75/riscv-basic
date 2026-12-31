@@ -1419,11 +1419,143 @@ static void exit_while_reading(void) {
 }
 #endif
 
+/* The end of the main thread alone: the others go on, and the last one to end ends the process as `exit(0)` does. Each case is a
+ * child that says what happened down a pipe. */
+static int told[2];
+static pthread_t first_thread;
+static atomic_int usr1_seen;
+static FILE *told_stream;
+
+static void tell(const char *s) { CHECK(write(told[1], s, strlen(s)) == (ssize_t)strlen(s)); }
+static void on_usr1(int sig) {
+    (void)sig;
+    atomic_fetch_add(&usr1_seen, 1);
+}
+static void at_the_end(void) { tell("x"); }
+static void main_cleanup(void *arg) {
+    (void)arg;
+    tell("c");
+}
+static void main_specific(void *arg) {
+    (void)arg;
+    tell("d");
+}
+
+static void *outlives_main(void *arg) {
+    (void)arg;
+    void *ret = 0;
+    CHECK(pthread_join(first_thread, &ret) == 0);
+    CHECK(ret == (void *)42);
+#ifndef STANDALONE
+    /* the stream it held passed on as it ended (glibc keeps it locked) */
+    CHECK(ftrylockfile(told_stream) == 0);
+    funlockfile(told_stream);
+#endif
+    CHECK(kill(getpid(), SIGUSR1) == 0);
+    for (int i = 0; i < 2000 && !atomic_load(&usr1_seen); i++)
+        nap(1);
+    CHECK(atomic_load(&usr1_seen) == 1);
+    /* left in the stream for the end of the process to write out */
+    CHECK(fputs("f", told_stream) >= 0);
+    tell("w");
+    return 0;
+}
+
+static void *outlives_longer(void *arg) {
+    nap((long)(intptr_t)arg);
+    tell("t");
+    return 0;
+}
+
+static void main_leaves(int how) {
+    pthread_key_t key;
+    pthread_t t;
+    signal(SIGUSR1, on_usr1);
+    told_stream = fdopen(dup(told[1]), "w");
+    CHECK(told_stream != 0);
+    CHECK(atexit(at_the_end) == 0);
+    CHECK(pthread_key_create(&key, main_specific) == 0);
+    CHECK(pthread_setspecific(key, &key) == 0);
+    first_thread = pthread_self();
+    if (how == 0) {
+        CHECK(pthread_create(&t, 0, outlives_main, 0) == 0);
+#ifndef STANDALONE
+        flockfile(told_stream);
+#endif
+    } else if (how == 1) {
+        for (int i = 0; i < 2; i++) {
+            CHECK(pthread_create(&t, 0, outlives_longer, (void *)(intptr_t)(50 + 100 * i)) == 0);
+            CHECK(pthread_detach(t) == 0);
+        }
+    }
+    pthread_cleanup_push(main_cleanup, 0);
+    pthread_exit((void *)42);
+    pthread_cleanup_pop(0);
+}
+
+static void the_main_thread_ends(int how, const char *want) {
+    CHECK(pipe(told) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        close(told[0]);
+        main_leaves(how);
+        _exit(2);
+    }
+    close(told[1]);
+    char got[32] = {0};
+    size_t n = 0;
+    ssize_t r;
+    while (n < sizeof got - 1 && (r = read(told[0], got + n, sizeof got - 1 - n)) > 0)
+        n += (size_t)r;
+    int status = -1;
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    if (strcmp(got, want) != 0)
+        printf("got %s, not %s\n", got, want);
+    CHECK(strcmp(got, want) == 0);
+    close(told[0]);
+}
+
+/* A thread on a stack of the program's own, which is the program's again once it is joined. */
+static void *where_am_i(void *arg) {
+    volatile char here[2000];
+    here[0] = here[1999] = 1;
+    *(uintptr_t *)arg = (uintptr_t)&here[0];
+    return 0;
+}
+
+static void a_stack_of_the_programs(void) {
+    size_t size = 256 * 1024, got_size = 0;
+    void *stack = 0, *got = 0;
+    pthread_attr_t a;
+    CHECK(posix_memalign(&stack, 65536, size) == 0);
+    CHECK(pthread_attr_init(&a) == 0);
+    CHECK(pthread_attr_setstack(&a, stack, 100) == EINVAL);
+    CHECK(pthread_attr_setstack(&a, stack, size) == 0);
+    CHECK(pthread_attr_getstack(&a, &got, &got_size) == 0);
+    CHECK(got == stack && got_size == size);
+    for (int i = 0; i < 3; i++) {
+        uintptr_t at = 0;
+        pthread_t t;
+        memset(stack, 0, size);
+        CHECK(pthread_create(&t, &a, where_am_i, &at) == 0);
+        CHECK(pthread_join(t, 0) == 0);
+        CHECK(at >= (uintptr_t)stack && at < (uintptr_t)stack + size);
+    }
+    CHECK(pthread_attr_destroy(&a) == 0);
+    free(stack);
+}
+
 static int stdiolock_test(void) {
     setvbuf(stdout, 0, _IOLBF, 0);
     // (the forks first: this OS refuses one while a second thread lives)
     fork_holding();
     exit_while_writing();
+    the_main_thread_ends(0, "cdwxf");
+    the_main_thread_ends(1, "cdttx");
+    the_main_thread_ends(2, "cdx");
+    a_stack_of_the_programs();
 #ifndef STANDALONE
     fork_under_an_eventfd_write(1);
     fork_under_an_eventfd_write(0);

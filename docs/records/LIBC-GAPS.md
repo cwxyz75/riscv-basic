@@ -198,3 +198,12 @@ Also (found in review): a thread that leaves a real-time policy for `SCHED_OTHER
 (the child runs in its parent's thread, and `exec` carries no scheduling). From a program's first attempt at a real-time policy its signal thread, watchdog and timers' notifier run at the top of the normal band (31), in a job whose maximum is 31 or more. A real-time thread that computes for ever does not stop a signal, but delays it: on the one hart it has, the signal thread runs in the normal band's share (NM1, at least 20 ms of each 100 ms window; a job's default budget is the whole window), so a signal waits up to some 80 ms, at worst about 160 ms, where on Linux it is at once; with a smaller budget the thread is demoted to 31 when it is spent and takes 10 ms turns with the library's threads. That is for the library's threads: the handler runs on the thread the signal goes to, and an ordinary thread (10) under real-time threads demoted to 31 waits as long as they compute. **A library lock has no priority inheritance** (signal table, timers' notifier, heap, thread start): a thread below 31 preempted in one, and then starved so by the program's real-time threads, holds off signal delivery and timers' functions for as long (work item T425). A `SIGEV_THREAD` function runs at the priority of the thread that made the timer, or its attributes' (glibc: the priority of the thread that made the process's first such timer). A priority the job no longer allows, or attributes that ask for one above it, lose the expiry's notification with no error.
 
 Correction to the record above that `sem_wait` never returns `EINTR`: it does, after any handler, `SA_RESTART` or not (USER-VIEW-SPEC; Linux restarts it).
+
+## The main thread's end and a program's own stack (T52)
+
+* `pthread_exit` from the main thread ends that thread alone; the last of the program's threads to end calls `exit(0)`. The
+  library's own threads are not counted; a `SIGEV_THREAD` notification that is running is a thread of the program's, an armed
+  timer with none running is not, so it does not keep the process alive (glibc's helper thread does).
+* A thread on a stack given with `pthread_attr_setstack` has no guard below it, and the signal frames of its handlers go on it.
+  `pthread_create` with a `SIGEV_THREAD` attribute takes its stack size only.
+* The default stack stays 256 KiB (owner).
