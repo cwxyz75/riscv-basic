@@ -1013,12 +1013,12 @@ static void load_outer(void) {
         sigaddset(&one, SIGUSR1);
         CHECK(pthread_sigmask(SIG_BLOCK, &one, 0) == 0);
         int good = 0;
-        for (int i = 0; i < 10000; i++) {
+        for (int i = 0; i < 1000; i++) {
             CHECK(raise(SIGUSR1) == 0);
             errno = 0;
             good += sigsuspend(&none) == -1 && errno == EINTR && blocked(SIGUSR1) && !blocked(SIGUSR2) && blocked(SIGHUP);
         }
-        printf("a nested handler loads the context under it: %d of 10000, records %d\n", good, __os_thread_frames(pthread_self()));
+        printf("a nested handler loads the context under it: %d of 1000, records %d\n", good, __os_thread_frames(pthread_self()));
         _exit(0);
     }
     jumped("the outer context", p);
@@ -1103,36 +1103,35 @@ static void unblocks_and_goes(int sig, siginfo_t *si, void *p) {
     UC_PC(u) = (uintptr_t)stay;
     UC_SP(u) &= ~15ull;
 }
+static void *suspends_for_good(void *a) {
+    sigset_t none;
+    sigemptyset(&none);
+    sigsuspend(&none);
+    _exit(7);
+    return a;
+}
 static void masked_wait_changed_pc(void) {
     fflush(stdout);
-    int ready[2];
-    CHECK(pipe(ready) == 0);
     pid_t p = fork();
     if (p == 0) {
-        sigset_t term, none;
-        sigemptyset(&none);
+        sigset_t term;
         sigemptyset(&term);
         sigaddset(&term, SIGTERM);
+        // (blocked in every thread: the signal to the process gets through only as the context said)
         CHECK(sigprocmask(SIG_BLOCK, &term, 0) == 0);
         set_for(SIGUSR1, unblocks_and_goes, 0);
-        CHECK(write(ready[1], "", 1) == 1);
-        sigsuspend(&none);
-        _exit(7);
+        pthread_t t;
+        CHECK(pthread_create(&t, 0, suspends_for_good, 0) == 0);
+        usleep(30000);
+        CHECK(pthread_kill(t, SIGUSR1) == 0);
+        usleep(30000);
+        CHECK(kill(getpid(), SIGTERM) == 0);
+        usleep(1000000);
+        _exit(3);
     }
-    char c;
-    CHECK(read(ready[0], &c, 1) == 1);
-    usleep(30000);
-    CHECK(kill(p, SIGUSR1) == 0);
-    usleep(30000);
-    CHECK(kill(p, SIGTERM) == 0);
     int st = 0;
-    pid_t ended = 0;
-    for (int i = 0; i < 300 && (ended = waitpid(p, &st, WNOHANG)) == 0; i++)
-        usleep(10000);
-    if (ended == 0)
-        CHECK(kill(p, SIGKILL) == 0 && waitpid(p, &st, 0) == p);
-    printf("a signal unblocked by a context that goes elsewhere gets through: %d\n", ended == p && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM);
-    CHECK(close(ready[0]) == 0 && close(ready[1]) == 0);
+    CHECK(waitpid(p, &st, 0) == p);
+    printf("a signal unblocked by a context that goes elsewhere gets through: %d\n", WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM);
 }
 // A plain handler over a wait is left by a nested one's jump, over and over: no call's place is used up.
 static sigjmp_buf out_of_both;

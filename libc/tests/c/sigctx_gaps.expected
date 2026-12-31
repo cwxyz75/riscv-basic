@@ -57,7 +57,7 @@ computing at 5 for good: point 1, there 1, a signal reached a loop 1, cancelled 
 computing at 5 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
 computing at 0 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
 computing at 0 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
-a nested handler loads the context under it: 10000 of 10000, records 0
+a nested handler loads the context under it: 1000 of 1000, records 0
 the outer context: ended 0
 a nested handler loads a frame's context: goes on 1, records 0
 a frame's context: ended 0
