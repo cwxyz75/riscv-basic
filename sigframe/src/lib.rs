@@ -37,7 +37,8 @@ pub const END_MAGIC: u32 = 0;
 /// `sizeof(struct rt_sigframe)`.
 pub const FIXED_SIZE: usize = SIGINFO_SIZE + UC_SIZE;
 /// The trailer's room.
-pub const TRAILER_SIZE: usize = 32;
+pub const TRAILER_SIZE: usize = 48;
+const TRAILER_BASE: usize = 20;
 const TRAILER_MAGIC: u64 = 0x6d61_7266_6769_7373;
 
 /// Where the signal stack's ucontext is, from the frame's start: `a2` of a handler.
@@ -95,6 +96,13 @@ pub struct Trailer {
     pub depth: u32,
     pub ran: u32,
     pub effect: u32,
+    /// The record of the server call the frame was taken in (0: none), and the `pc` it was taken at.
+    pub call: u64,
+    /// The library's record of what lay under the handler around this one.
+    pub base: u32,
+    pub pc: u64,
+    /// The library's record of a frame under this one whose handler has not started (0: none).
+    pub arriving: u64,
 }
 
 /// The registers, in `thread_read_state`'s layouts: GENERAL is x1 to x31 then pc, FP is f0 to f31 then fcsr.
@@ -183,7 +191,37 @@ pub fn write(
     put32(f, t + 8, trailer.depth);
     put32(f, t + 12, trailer.ran);
     put32(f, t + 16, trailer.effect);
+    put32(f, t + TRAILER_BASE, trailer.base);
+    put(f, t + 24, trailer.call);
+    put(f, t + 32, trailer.pc);
+    put(f, t + 40, trailer.arriving);
     true
+}
+
+/// Change [`Trailer::base`] in a frame that [`write`] made.
+pub fn set_base(frame: &mut [u8], vlenb: usize, base: u32) {
+    put32(frame, trailer_at(vlenb) + TRAILER_BASE, base);
+}
+
+/// The trailer of a frame and the `pc` its context now says, or `None` if `frame` is short or its trailer is not one.
+pub fn left_at(frame: &[u8], vlenb: usize) -> Option<(Trailer, u64)> {
+    let t = trailer_at(vlenb);
+    if frame.len() < frame_size(vlenb) || get(frame, t) != TRAILER_MAGIC {
+        return None;
+    }
+    Some((trailer_of(frame, t), get(frame, UC + UC_REGS)))
+}
+
+fn trailer_of(f: &[u8], t: usize) -> Trailer {
+    Trailer {
+        depth: get32(f, t + 8),
+        ran: get32(f, t + 12),
+        effect: get32(f, t + 16),
+        base: get32(f, t + TRAILER_BASE),
+        call: get(f, t + 24),
+        pc: get(f, t + 32),
+        arriving: get(f, t + 40),
+    }
 }
 
 /// Read a frame back, with whatever a handler changed in it: the registers into `general`, `float` and `vector` (as [`write`] takes them),
@@ -241,10 +279,5 @@ pub fn read(
         stack_size: get(f, UC + UC_STACK + 16),
         sigmask: get(f, UC + UC_SIGMASK),
     };
-    let trailer = Trailer {
-        depth: get32(f, t + 8),
-        ran: get32(f, t + 12),
-        effect: get32(f, t + 16),
-    };
-    Some((context, trailer))
+    Some((context, trailer_of(f, t)))
 }

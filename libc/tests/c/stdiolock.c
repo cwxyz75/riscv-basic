@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <time.h>
 #include <unistd.h>
+#include <ucontext.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -400,6 +401,58 @@ static void thread_ended_in_a_blocked_flush(int cancel) {
     unstick(shared);
 }
 
+// A handler that sends the `pc` elsewhere leaves the blocked call for good, as `siglongjmp` does: the stream is free before anything
+// else is done. (The target never returns into the library.)
+static void after_the_leave(void) {
+    is_free();
+    siglongjmp(out, 1);
+}
+
+static void change_pc(int sig, siginfo_t *i, void *c) {
+    (void)sig, (void)i;
+    ((ucontext_t *)c)->uc_mcontext.__gregs[0] = (uintptr_t)after_the_leave;
+}
+
+static void catch_with_context(int sig) {
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_sigaction = change_pc;
+    a.sa_flags = SA_SIGINFO;
+    CHECK(sigaction(sig, &a, 0) == 0);
+}
+
+static void *left_writer(void *arg) {
+    (void)arg;
+    if (sigsetjmp(out, 0) == 0) {
+        atomic_store(&writing, 1);
+        fflush(shared);
+        CHECK(!"the flush was to block");
+    }
+    return 0;
+}
+
+// Once from the thread's own alarm, once from another thread's signal.
+static void changed_pc_out_of_a_blocked_flush(int other) {
+    shared = stuck();
+    catch_with_context(SIGUSR1);
+    catch_with_context(SIGALRM);
+    if (other) {
+        atomic_store(&writing, 0);
+        pthread_t t = start(left_writer, 0);
+        while (!atomic_load(&writing))
+            nap(1);
+        nap(100);
+        CHECK(pthread_kill(t, SIGUSR1) == 0);
+        join(t);
+    } else if (sigsetjmp(out, 1) == 0) {
+        alarm(1);
+        fflush(shared);
+        CHECK(!"the flush was to block");
+    }
+    is_free();
+    unstick(shared);
+}
+
 static void *take_and_end(void *arg) {
     (void)arg;
     flockfile(shared);
@@ -619,6 +672,8 @@ static int stdiolock_test(void) {
     close_from_the_holder();
     a_thread_ends_holding();
     jumped_out_of_a_blocked_flush();
+    changed_pc_out_of_a_blocked_flush(0);
+    changed_pc_out_of_a_blocked_flush(1);
     thread_ended_in_a_blocked_flush(0);
     thread_ended_in_a_blocked_flush(1);
     a_cycle();

@@ -5,8 +5,8 @@
 //! `try` (the flush of standard output before a terminal read). Every stream call that is an entry takes it; the one-byte calls take it only
 //! once there may be a second thread ([`crate::thread::threaded`]).
 //!
-//! A call's take is recorded on its stack ([`Hold`]), chained from the thread's block: a `siglongjmp`, `pthread_exit` or `exit` that
-//! leaves the call lets go of it ([`pop_holds`]). `flockfile`'s takes are not recorded: they are the program's to give back, and a thread
+//! A call's take is recorded on its stack ([`Hold`]), chained from the thread's block: a `siglongjmp`, a handler's changed `pc`, `pthread_exit` or `exit` that
+//! leaves the call lets go of it ([`leave_holds`]). `flockfile`'s takes are not recorded: they are the program's to give back, and a thread
 //! that ends holding one passes the stream on.
 
 use super::File;
@@ -23,6 +23,8 @@ const NOT_SET: u8 = 2;
 pub(crate) struct Hold {
     prev: usize,
     file: *mut File,
+    /// The handlers running as the take was made (`sig::level`).
+    level: u32,
     /// What the stream's `reading` was before the wait this call set it for.
     input: u8,
 }
@@ -60,6 +62,7 @@ impl Hold {
         Hold {
             prev: 0,
             file: core::ptr::null_mut(),
+            level: 0,
             input: NOT_SET,
         }
     }
@@ -67,11 +70,11 @@ impl Hold {
     unsafe fn push(&mut self, f: *mut File) -> Taken<'_> {
         let me = crate::sig::me();
         self.file = f;
+        self.level = crate::sig::level(me);
         self.input = NOT_SET;
         self.prev = me.holds.load(Ordering::Relaxed);
         let rec = self as *mut Hold as usize;
         me.holds.store(rec, Ordering::Relaxed);
-        me.nholds.fetch_add(1, Ordering::Relaxed);
         Taken {
             rec,
             _hold: PhantomData,
@@ -158,7 +161,6 @@ unsafe fn pop() {
     unsafe {
         // (unlinked first: a handler run by the release may jump, and finds it gone)
         me.holds.store((*rec).prev, Ordering::Relaxed);
-        me.nholds.fetch_sub(1, Ordering::Relaxed);
         let f = (*rec).file;
         if (*rec).input != NOT_SET {
             reading_of(f).store((*rec).input != 0, Ordering::Release);
@@ -167,19 +169,25 @@ unsafe fn pop() {
     }
 }
 
-/// Let go of the streams of the calls above the first `keep`: the ones a jump or an ending leaves. Inside an entry, or with the depth
-/// raised.
-pub(crate) fn pop_holds(keep: u32) {
-    while crate::sig::me().nholds.load(Ordering::Relaxed) > keep {
-        // SAFETY: as said.
+/// Let go of the streams of the calls made at `level` handlers or deeper (`sig::level`; 0: of all): the calls that a `siglongjmp`, a
+/// handler's changed `pc`, `pthread_exit` or `exit` leaves for good. This is the one place where a call that is left gives its holds up.
+pub(crate) fn leave_holds(level: u32) {
+    let me = crate::sig::me();
+    let due = || {
+        let rec = me.holds.load(Ordering::Relaxed) as *const Hold;
+        // SAFETY: the newest record, of a call under way or being left.
+        !rec.is_null() && unsafe { (*rec).level } >= level
+    };
+    if !due() {
+        return;
+    }
+    // (no handler runs between the releases)
+    me.depth.fetch_add(1, Ordering::Relaxed);
+    while due() {
+        // SAFETY: the depth is raised.
         unsafe { pop() };
     }
-}
-
-/// [`pop_holds`] of all of them (`exit`, `pthread_exit`).
-pub(crate) fn drop_holds() {
-    let _entry = crate::sig::enter();
-    pop_holds(0);
+    me.depth.fetch_sub(1, Ordering::SeqCst);
 }
 
 /// The call that holds `f` is about to wait for input: the walk may skip the stream. What [`waited`] puts back; `None` for a call that

@@ -12,7 +12,7 @@ use core::sync::atomic::AtomicBool;
 
 mod lock;
 use lock::lock_of;
-pub(crate) use lock::{drop_holds, pop_holds, Hold};
+pub(crate) use lock::{leave_holds, Hold};
 
 pub const BUFSIZ: usize = 4096;
 const EOF: c_int = -1;

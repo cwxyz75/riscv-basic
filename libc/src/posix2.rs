@@ -325,7 +325,7 @@ pub unsafe extern "C" fn mkostemp(tmpl: *mut c_char, flags: c_int) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_sigmask(how: c_int, set: *const u64, old: *mut u64) -> c_int {
-    let _entry = crate::sig::enter();
+    // (no entry of its own: `sigprocmask`'s is the call's end, where a handler it lets in runs)
     let was = crate::errno::get();
     if crate::sig::sigprocmask(how, set, old) == 0 {
         return 0;

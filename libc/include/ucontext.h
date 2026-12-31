@@ -2,8 +2,11 @@
 #define _OS_UCONTEXT_H
 #include <signal.h>
 /* The context a signal handler of three arguments is given (SGN3): Linux riscv64's layout, so that ported software finds its registers where it
- * expects them. What a handler changes here is what its thread goes on with. `__gregs[0]` is the pc and `__gregs[n]` is xn. A vector record
- * follows the context (Linux's `__riscv_extra_ext_header`). */
+ * expects them. `__gregs[0]` is the pc and `__gregs[n]` is xn. A vector record follows the context (Linux's `__riscv_extra_ext_header`).
+ * For a signal that reaches the program's own code, or a fault, what a handler changes here is what its thread goes on with. For one delivered
+ * while its thread is inside the library (`raise`, a blocking call, one that arrives as another is being delivered), the registers are those
+ * of a point inside the library, and every change still counts. In a wait, a changed pc leaves the call for good, as `siglongjmp` does:
+ * code that later comes back to the old pc ends the process. */
 #define REG_PC 0
 #define REG_RA 1
 #define REG_SP 2

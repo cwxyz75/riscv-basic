@@ -609,7 +609,7 @@ pub unsafe extern "C" fn pthread_exit(ret: *mut c_void) -> ! {
         .cancel
         .fetch_or(crate::cancel::DISABLED, Ordering::SeqCst);
     // (the streams the calls under this one hold are let go first: a cleanup handler may use them; `flockfile`'s stay)
-    crate::file::drop_holds();
+    crate::file::leave_holds(0);
     crate::cancel::run_cleanups();
     let t = tcb();
     if t.is_null() || (*t).posix.main {
@@ -912,10 +912,14 @@ pub(crate) fn wait_flags(
     let poke = crate::sig::poke();
     let watch = crate::wallclock::watch(deadline);
     let until = watch.mono();
-    let mut r = rt::sys::futex_wait_c(poke, w.as_ptr(), expected, until, flags | bitset, bits);
+    let mut r = crate::sig::in_library_wait(|| {
+        rt::sys::futex_wait_c(poke, w.as_ptr(), expected, until, flags | bitset, bits)
+    });
     if shared && r.status() == Some(Status::BadState) {
         SHARED_REFUSED.store(true, Ordering::SeqCst);
-        r = rt::sys::futex_wait_c(poke, w.as_ptr(), expected, until, bitset, bits);
+        r = crate::sig::in_library_wait(|| {
+            rt::sys::futex_wait_c(poke, w.as_ptr(), expected, until, bitset, bits)
+        });
     }
     if r.status() == Some(Status::TimedOut) && !watch.reached() {
         r.status = Status::Interrupted.code(); // (the clock was set back meanwhile: the caller looks again)
@@ -1331,7 +1335,9 @@ unsafe fn pi_lock(m: *mut Mutex_, wait: Wait) -> c_int {
         let before = w.load(Ordering::SeqCst);
         // (through the cancellable stub: a signal posted since the thread last looked is not slept past)
         let watch = crate::wallclock::watch(deadline);
-        let r = rt::sys::futex_lock_pi_c(crate::sig::poke(), w.as_ptr(), watch.mono(), flags);
+        let r = crate::sig::in_library_wait(|| {
+            rt::sys::futex_lock_pi_c(crate::sig::poke(), w.as_ptr(), watch.mono(), flags)
+        });
         let early = r.status() == Some(Status::TimedOut) && !watch.reached();
         drop(watch);
         if early {
@@ -1427,7 +1433,7 @@ unsafe fn pi_release(m: *mut Mutex_, kind: u32, tid: u64) {
             }
         }
         if interrupted {
-            crate::sig::deliver();
+            crate::sig::deliver_as_left();
         }
     }
 }
@@ -1699,6 +1705,7 @@ unsafe fn cond_wait(c: *mut Cond, m: *mut Mutex_, deadline: u64) -> c_int {
     let depth = (*m).count;
     (*m).count = 1;
     pthread_mutex_unlock(m);
+    crate::cancel::mark_point();
     let flags = cond_flags(state);
     // (a cancellation that is there already is not slept past: the word is looked at by the stub)
     let r = if crate::cancel::interrupts() {

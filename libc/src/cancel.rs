@@ -113,6 +113,11 @@ pub(crate) struct Point {
     outer: bool,
 }
 
+/// The caller's cancellation point stands again, after a handler that left an inner call for good may have dropped the mark.
+pub(crate) fn mark_point() {
+    word().fetch_or(POINT, Ordering::SeqCst);
+}
+
 pub(crate) fn point() -> Point {
     let c = word().load(Ordering::SeqCst);
     if outside() {
