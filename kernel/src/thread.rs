@@ -2490,7 +2490,7 @@ fn hart_states_text(started: usize) -> alloc::string::String {
                 sc.queued_on(i),
                 sc.resched_pending(i),
                 sc.in_transit(i),
-                sc.next_event_on(i),
+                sc.peek_event_on(i),
             )
         })
         .collect();

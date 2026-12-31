@@ -1765,7 +1765,7 @@ fn futex_wait_enter(
 }
 
 /// The sleep of `futex_wait_quiet` and the leave that ends it: `None` when the thread is still on the futex it queued on (the deadline or an event ended
-/// the wait and nothing was reported: the full path does the call again); otherwise the call's status. A wake took it out: OK. A requeue had moved it to
+/// the wait and nothing was reported: the full path does the call again, unless the process was killed, when there is nothing to report to: T344); otherwise the call's status. A wake took it out: OK. A requeue had moved it to
 /// another futex and an event or the deadline ended the sleep: the call is not started again (that would put it back on the word it was moved from), it
 /// reports as the full path's sleep does (INTERRUPTED if an interrupt is pending for the thread, TIMED_OUT if the deadline has passed) and otherwise ends as a
 /// spurious wake, OK, which the contract allows (the caller checks its word and asks again with the same deadline; the return sees any kill or stop).
@@ -1787,7 +1787,9 @@ fn quiet_sleep(
         deadline,
     );
     match futex_table().leave_at(key, node) {
-        kcore::futex::Left::Home => None,
+        // (T344: a killed thread's call is not made again: the full path would queue it once more, a walk of the bucket's keys that grows with the other
+        // processes' sleepers, only for it to leave; the return to user mode sees the kill)
+        kcore::futex::Left::Home => super::lifecycle::killed_now().map(|_| Status::Ok),
         kcore::futex::Left::Gone => Some(Status::Ok),
         kcore::futex::Left::Moved => {
             // (rare: the thread's own interrupt flag, no lock, TTB3)
@@ -1813,7 +1815,8 @@ fn quiet_sleep(
 /// comes before them). The sleep holds nothing. It ends in the table (a wake took the thread out: the call succeeded) or with the thread still in
 /// it: the deadline, or the process's attention word moved (a kill, a stop, a suspend, an interrupt): the thread leaves the table (a leave that finds it
 /// gone was a wake after all; one that finds it on another futex, where a requeue sent it, reports as the full path does, or ends as a spurious wake: `quiet_sleep`) and
-/// otherwise **the call starts again on the full path**, which reports TIMED_OUT, INTERRUPTED or the kill as it always has.
+/// otherwise **the call starts again on the full path**, which reports TIMED_OUT or INTERRUPTED as it always has. A thread whose process was killed does
+/// not start it again: it ends at the return.
 pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
     let a = [
         frame.arg(10),

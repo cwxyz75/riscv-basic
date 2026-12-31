@@ -758,7 +758,7 @@ extern "C" fn main(_arg: usize, _tid: usize) -> ! {
                     _ => {}
                 }
             } else if p.key & crate::ptimer::KEY_TIMER != 0 {
-                crate::ptimer::fired(p.key);
+                crate::ptimer::reported(p.key);
             } else if p.key == KEY_STEP {
                 // (the event stays signalled from the last step, so binding it says one that may be long past: only a new generation of
                 // the clock page is a step, or the start of this thread would end a wait that nothing should)
