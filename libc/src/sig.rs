@@ -2029,6 +2029,12 @@ fn wait_from(
         let children = crate::pids::conn() == 0
             && (CHILD_CAUGHT.load(Ordering::SeqCst) || change.is_some() || own.is_some())
             && crate::spawn::has_children();
+        // (read once. With no other thread left, what the last one did before it ended is seen by a look made after this: it rang no
+        // bell for a sleeper that had bound none, and nobody else is left to wake this one)
+        let single = crate::thread::single_threaded();
+        if change.is_some_and(|(word, seen)| word.load(Ordering::SeqCst) != seen) {
+            return Wait::Ready(0);
+        }
         match (change, items) {
             (None, []) if !reads && !children => {
                 sys::futex_wait_c(poke(), poke(), 0, until, 0, 0);
@@ -2039,9 +2045,7 @@ fn wait_from(
                 }
             }
             // (a sleep on the connection does not hear the futex: a `sigwait` of a program with threads takes the arm below)
-            (Some((word, seen)), [])
-                if !children && !(local && reads && !crate::thread::single_threaded()) =>
-            {
+            (Some((word, seen)), []) if !children && !(local && reads && !single) => {
                 crate::reactor::sleep(word, seen, until)
             }
             _ => match sleep_on_several(
@@ -2049,7 +2053,7 @@ fn wait_from(
                 bytes,
                 reads,
                 children,
-                change.filter(|_| local && !crate::thread::single_threaded()),
+                change.filter(|_| local && !single),
                 until,
             ) {
                 Some(Wait::Ready(i)) => return Wait::Ready(i),
@@ -2112,6 +2116,9 @@ fn sleep_on_several(
             let Some(bell) = crate::reactor::bell() else {
                 break 'wait Some(Wait::NoRoom);
             };
+            // (a binding reports the bits already up as it is made: the last ring's is lowered first, or every wait returns at once.
+            // What another waiter's binding has heard stays heard)
+            sys::object_signal(bell, crate::reactor::BELL, 0);
             let flags = rt::abi::port_flags::EDGE;
             if sys::port_bind_flags(port, bell, crate::reactor::BELL, BELL_KEY, flags).status != 0 {
                 break 'wait Some(Wait::NoRoom);
@@ -2128,10 +2135,6 @@ fn sleep_on_several(
         let key = packet[0].key;
         if key < items.len() as u64 {
             break 'wait Some(Wait::Ready(key as usize));
-        }
-        // (as `reactor::sleep`: what the server wrote is taken in, or the connection stays ready and the wait goes round without sleeping)
-        if change.is_some() && reads {
-            crate::reactor::drain();
         }
         None
     };

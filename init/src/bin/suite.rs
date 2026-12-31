@@ -72360,7 +72360,10 @@ fn a_sleeping_read_and_a_contended_mutex_take_no_sleep_list() -> Outcome {
     sigasync_case(
         b"deaf",
         "a sigwait with no signal thread heard a kill of its own process, asleep: 1\n\
-         a sigwait with no signal thread heard a kill of its own process, before it slept: 1\n",
+         a sigwait with no signal thread heard a kill of its own process, before it slept: 1\n\
+         a second sigwait with no signal thread stays asleep: 1\n\
+         a sigwait with no signal thread heard a kill of its own process, asleep: 1\n\
+         a sigwait heard the last thread's kill as it ended: 1\n",
     )
 }
 
