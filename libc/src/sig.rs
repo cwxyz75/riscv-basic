@@ -1726,10 +1726,10 @@ fn deliver_pass(mut look: bool, inner: bool, at_end: bool, out: &mut Delivered) 
                     seen,
                     inner,
                 };
-                if flags & SA_SIGINFO == 0 {
-                    run_caught(&handler, None, None);
-                } else if at_end {
+                if at_end && flags & SA_SIGINFO != 0 {
                     return Pass::Run(handler, depth);
+                } else if at_end {
+                    run_caught(&handler, None, None);
                 } else {
                     // (the delivery is in a call: a wait of this function's own, where none is recorded, which the handler's changed
                     // `pc` leaves for good)
@@ -1740,9 +1740,13 @@ fn deliver_pass(mut look: bool, inner: bool, at_end: bool, out: &mut Delivered) 
                             .store(record.address() as usize, Ordering::SeqCst);
                     }
                     let entered = me.depth.load(Ordering::Relaxed);
-                    crate::sigctx::with_capture(&mut |capture| {
-                        run_caught(&handler, Some(capture), None)
-                    });
+                    if flags & SA_SIGINFO == 0 {
+                        run_caught(&handler, None, None);
+                    } else {
+                        crate::sigctx::with_capture(&mut |capture| {
+                            run_caught(&handler, Some(capture), None)
+                        });
+                    }
                     // (rule 3: this code says for itself what it runs under, however control came to it: a nested handler may have
                     // loaded the context, whose record says the program's depth)
                     me.depth.store(entered, Ordering::SeqCst);
@@ -1808,13 +1812,19 @@ fn run_caught(c: &Caught, capture: Option<*mut u8>, depth: Option<Depth>) -> boo
     let (mut changed, mut goes) = (false, false);
     let mut frame = None;
     let mut to = None;
+    // (from here to the handler the thread's depth is the program's: over a call's frames it is one in a call)
+    let calling = me.calling.load(Ordering::SeqCst);
+    if inner {
+        me.calling.store(1, Ordering::SeqCst);
+    }
     callback_after(seen, || {
         // The handler's record is made and put on the chain: from here to the call it is as a handler that has begun.
         let begin = |pc: u64, sp: u64| {
             me.depth.fetch_add(1, Ordering::SeqCst);
             let mut now = words::read(me);
             now.place.depth = u32::from(inner);
-            let record = words::deliver(me, &mut now, at as u64, (pc, sp), mark, true);
+            now.under.calling = calling != 0;
+            let record = words::deliver(&mut now, at as u64, (pc, sp), mark);
             // SAFETY: this frame's own record.
             unsafe { at.write_volatile(record) };
             words::write(me, &now);

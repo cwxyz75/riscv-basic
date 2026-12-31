@@ -964,7 +964,13 @@ static void second_at(const char *what, int at, int leaves, int flags, void (*se
         _exit(0);
     }
     int st = 0;
-    CHECK(waitpid(p, &st, 0) == p);
+    // (a thread that a case leaves stuck is said, not waited for)
+    pid_t ended = 0;
+    for (int i = 0; i < 1000 && (ended = waitpid(p, &st, WNOHANG)) == 0; i++)
+        usleep(10000);
+    if (ended == 0) {
+        CHECK(kill(p, SIGKILL) == 0 && waitpid(p, &st, 0) == p);
+    }
     if (st != 0)
         printf("\n%s at %d: ended %d\n", what, at, WIFSIGNALED(st) ? -WTERMSIG(st) : WEXITSTATUS(st));
 }
@@ -1012,6 +1018,55 @@ static void load_outer(void) {
     }
     jumped("the outer context", p);
 }
+// A stream call is under a handler that waits, and a second handler moves the `pc` within that handler's run: the call under the
+// first is not left, and its stream stays held.
+static FILE *held_stream;
+static int quiet_pipe[2];
+static volatile int looked, stream_free = -1;
+static void look_at_the_stream(void) {
+    looked = 1;
+    for (;;)
+        pause();
+}
+static void waits_in_a_handler(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si, (void)p;
+    char c;
+    read(quiet_pipe[0], &c, 1);
+    _exit(7);
+}
+static void moved_within(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si;
+    UC_PC((ucontext_t *)p) = (uintptr_t)look_at_the_stream;
+    UC_SP((ucontext_t *)p) &= ~15ull;
+}
+static void *reads_a_line(void *a) {
+    char line[8];
+    fgets(line, sizeof line, held_stream);
+    return a;
+}
+static void held_under_a_handler(void) {
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        int fds[2];
+        CHECK(pipe(fds) == 0 && pipe(quiet_pipe) == 0);
+        held_stream = fdopen(fds[0], "r");
+        CHECK(held_stream != 0);
+        set_for(SIGUSR1, waits_in_a_handler, 0);
+        set_for(SIGUSR2, moved_within, 0);
+        pthread_t t;
+        CHECK(pthread_create(&t, 0, reads_a_line, 0) == 0);
+        usleep(30000);
+        CHECK(pthread_kill(t, SIGUSR1) == 0);
+        usleep(30000);
+        CHECK(pthread_kill(t, SIGUSR2) == 0);
+        CHECK(until(&looked, 1));
+        stream_free = ftrylockfile(held_stream) == 0;
+        printf("a stream call under a handler moved within its run: held %d\n", !stream_free);
+        _exit(0);
+    }
+    jumped("a stream under a handler", p);
+}
 static int gaps(void) {
     static const struct {
         const char *name;
@@ -1031,6 +1086,7 @@ static int gaps(void) {
             second_at(waits[w].name, 0, leaves, 0, waits[w].setup, waits[w].call, waits[w].at_server, raise_again);
     }
     load_outer();
+    held_under_a_handler();
     return 0;
 }
 

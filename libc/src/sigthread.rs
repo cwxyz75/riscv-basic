@@ -865,10 +865,6 @@ fn deliver(t: &SignalState) {
     {
         return resume();
     }
-    // (what a jump nobody saw left below the program's code goes, before the words are looked at)
-    if t.depth.load(Ordering::SeqCst) == 0 {
-        crate::words::heal(t, g[1]);
-    }
     let mut table = crate::sig::table();
     let area = t.save.load(Ordering::Acquire) as *mut Area;
     // SAFETY: a thread's area is live while the thread is. (Busy: a frame is on its way, and the stub or the restorer looks again when it is
@@ -1304,12 +1300,17 @@ fn push(
         stack_sp: ss,
         stack_flags: if size == 0 { SS_DISABLE } else { 0 },
         stack_size: size,
-        sigmask: old,
+        // (in a wait under a mask of its own, the context says the mask the wait puts back)
+        sigmask: if target.under_at.load(Ordering::Relaxed) != 0 {
+            target.under_mask.load(Ordering::Relaxed)
+        } else {
+            old
+        },
     };
     // (the record lies in the trailer, where the stub will copy it; the handler has not started until `arrive` says so)
     let at = base + sigframe::trailer_words_at(vlenb()) as u64;
     let mut now = crate::words::read(target);
-    let trailer = crate::words::deliver(target, &mut now, at, (g[31], sp), mark, false);
+    let trailer = crate::words::pushed(target, &mut now, at, (g[31], sp), mark, old);
     // SAFETY: the area is live, and the target is stopped: nothing else reads the frame.
     let frame = unsafe { frame_of(area) };
     if !sigframe::write(frame, base, info, &context, g, f, v, vlenb(), &trailer) {
@@ -1554,6 +1555,8 @@ core::arch::global_asm!(
 /// frame interrupted: its record says the handler has not started (`words.rs`).
 extern "C" fn arrive() {
     crate::testhooks::trap_gap(1);
+    let me = crate::sig::me();
+    crate::words::finish(me, me.top.load(Ordering::SeqCst));
     crate::sig::flush();
     crate::words::started(crate::sig::me());
     crate::testhooks::trap_gap(2);
@@ -1571,13 +1574,12 @@ extern "C" fn restore(frame: *const u8) -> ! {
     // (inside the library from here: no stop delivers into the restorer. The state put back has the depth of the interrupted code)
     crate::sig::me().depth.fetch_add(1, Ordering::SeqCst);
     // SAFETY: the frame is on this thread's stack, whole, where the stub put it (`uc_sigmask` as the handler left it).
-    let mask = unsafe {
+    let mut mask = unsafe {
         frame
             .add(sigframe::UC + sigframe::UC_SIGMASK)
             .cast::<u64>()
             .read_unaligned()
     };
-    crate::sig::frame_returns(mask);
     // SAFETY: as above, the whole frame.
     let whole = unsafe { core::slice::from_raw_parts(frame, sigframe::frame_size(vlenb())) };
     // (what the words are to be, worked out here: the calls that the context leaves are marked, and their locks let go. A frame
@@ -1591,9 +1593,15 @@ extern "C" fn restore(frame: *const u8) -> ! {
             }
             let now = crate::words::returns(&trailer, pc, sp, mask);
             crate::file::leave_holds(now.under.holds as usize);
+            // (the thread goes on in a wait under a mask of its own: what the context says is put back as the wait ends, and
+            // until then the thread has the mask it had)
+            if now.place.put_back.is_some() {
+                mask = trailer[crate::words::MASK_THEN];
+            }
             words = Some(crate::words::direct(&now));
         }
     }
+    crate::sig::frame_returns(mask);
     crate::testhooks::trap_gap(5);
     a.busy.store(1, Ordering::Release);
     // SAFETY: the frame is on this thread's stack, where the stub put it (a handler that moved it gets the fault, with the area busy); the area holds
@@ -1610,6 +1618,7 @@ extern "C" fn restore(frame: *const u8) -> ! {
                 sigframe::frame_size(vlenb()),
             );
             sigframe::set_trailer(copy, vlenb(), &words);
+            copy[sigframe::UC + sigframe::UC_SIGMASK..][..8].copy_from_slice(&mask.to_le_bytes());
         }
     }
     a.wait.store(WAITING, Ordering::Release);
@@ -1804,14 +1813,16 @@ pub extern "C" fn __os_sig_areas() -> c_int {
     n
 }
 
-/// The handlers whose records are on the chain of the thread `t`.
+/// Whether a handler's record is on the chain of the thread `t` (its block alone is read: its stack may be a pager's that never
+/// answers).
 ///
 /// # Safety
-/// `t` is a live thread's `pthread_t`.
+/// `t` is a thread that has not ended.
 #[no_mangle]
 pub unsafe extern "C" fn __os_thread_frames(t: usize) -> c_int {
     // SAFETY: the caller's.
-    crate::words::chain_length(unsafe { &(*(t as *const Tcb)).signal }) as c_int
+    let signal = unsafe { &(*(t as *const Tcb)).signal };
+    c_int::from(signal.top.load(Ordering::Acquire) != 0)
 }
 
 /// Memory whose pager never answers: any touch of it waits for ever.

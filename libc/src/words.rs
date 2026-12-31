@@ -2,6 +2,10 @@
 //! record (the trailer of a frame of the signal thread's, or a local of `sig::run_caught`) and each `jmp_buf` hold whole values, which
 //! are put back. A record names the one under it, so a thread's chain of them lies on its stacks; `SignalState::top` names the
 //! innermost.
+//!
+//! **Only the thread itself reads or writes a record or a wait's record**: the signal thread never touches a target's stack (OD454).
+//! A frame it makes carries a record with what is in the thread's block alone ([`pushed`]); what has to be read off the stack is
+//! filled in by the thread, before the frame's handler runs and at any earlier look at the record ([`finish`]).
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use rt::sys;
@@ -24,22 +28,26 @@ const SAVED: usize = 5;
 const IN_WAIT: usize = SAVED + PACKED;
 const IN_CALL: usize = IN_WAIT + 1;
 const IF_LEFT: usize = IN_CALL + 1;
+/// The frame's own record is still to be filled in ([`finish`]).
+const PENDING: usize = IF_LEFT + PACKED;
+/// The thread's mask as the frame was made, which in a wait under a mask of its own is not the one the context says.
+pub(crate) const MASK_THEN: usize = PENDING + 1;
 /// The words in `SAVED` are to be put back as they are: a return that the thread itself has already worked out.
-const DIRECT: usize = IF_LEFT + PACKED;
+const DIRECT: usize = MASK_THEN + 1;
 const _: () = assert!(DIRECT < sigframe::TRAILER_WORDS);
 const RECORD: u64 = 0x6472_6f63_6572_6c68;
 
-/// A record's name (`top`): its address (a multiple of 16, under 2^38) below a count, so that another record later made at the same
+/// A record's name (`top`): its address (a multiple of 8, under 2^38) below a count, so that another record later made at the same
 /// place is told from it.
-const ADDRESS_BITS: u32 = 34;
+const ADDRESS_BITS: u32 = 35;
 
 fn address_of(id: u64) -> u64 {
-    (id & ((1 << ADDRESS_BITS) - 1)) << 4
+    (id & ((1 << ADDRESS_BITS) - 1)) << 3
 }
 
 fn name(t: &SignalState, at: u64) -> u64 {
     let n = u64::from(t.records.fetch_add(1, Ordering::Relaxed)).wrapping_add(1);
-    at >> 4 | n << ADDRESS_BITS
+    at >> 3 | n << ADDRESS_BITS
 }
 
 /// The record of a wait: a server call's, a library wait's, or a delivery's inside a call. In the frame of the code that waits.
@@ -298,7 +306,12 @@ fn believed(t: &SignalState, id: u64) -> Option<Record> {
 
 impl Records for Stacks<'_> {
     fn handler(&self, serial: u64) -> Option<Handler> {
-        believed(self.t, serial).map(|r| decode(self.t, &r))
+        let mut r = believed(self.t, serial)?;
+        if r[PENDING] != 0 {
+            finish(self.t, serial);
+            r = believed(self.t, serial)?;
+        }
+        Some(decode(self.t, &r))
     }
 
     fn leave(&mut self, call: u64) {
@@ -311,41 +324,109 @@ impl Records for Stacks<'_> {
     }
 }
 
-/// A handler of `t` is to run, over the code whose words are `now`, taken at `pc` and `sp`; its record will lie at `at`. Answers the
-/// record to put there and makes `now` the words the handler starts with.
-pub(crate) fn deliver(
+/// The words of a record.
+fn encode(h: &Handler) -> Record {
+    let mut r: Record = [0; sigframe::TRAILER_WORDS];
+    r[MAGIC] = RECORD;
+    r[ID] = h.serial;
+    r[FLAGS] = u64::from(h.started) | u64::from(h.mark) << 32;
+    (r[PC], r[SP]) = (h.pc, h.sp);
+    r[SAVED..SAVED + PACKED].copy_from_slice(&pack(&h.saved));
+    (r[IN_WAIT], r[IN_CALL]) = (h.in_call.serial, h.in_call.call);
+    r[IF_LEFT..IF_LEFT + PACKED].copy_from_slice(&pack(&h.in_call.if_left));
+    r
+}
+
+/// The wait that code with the words `now` runs in, read off the calling thread's stack.
+fn wait_of(records: &Stacks<'_>, now: &Words) -> Option<Wait> {
+    wait_at(now.place.wait).map(|w| Wait {
+        serial: now.place.wait,
+        call: w.call,
+        if_left: levels::program(records, now.top),
+    })
+}
+
+/// A handler is to run over the code whose words are `now`, taken at `pc` and `sp`; its record will lie at `at`. Makes `now` the
+/// words the handler starts with.
+fn handler_of(
+    records: &impl Records,
     t: &SignalState,
     now: &mut Words,
+    wait: Option<Wait>,
     at: u64,
     (pc, sp): (u64, u64),
     mark: u32,
-    started: bool,
-) -> Record {
-    let records = Stacks { t };
-    let wait = wait_at(now.place.wait).map(|w| Wait {
-        serial: now.place.wait,
-        call: w.call,
-        if_left: levels::program(&records, now.top),
-    });
+) -> Handler {
     let new = Handler {
         serial: name(t, at),
         mark,
         pc,
         sp,
-        stack: stack_of(t, at),
         at,
         ..Handler::default()
     };
-    let h = levels::deliver(&records, now, wait, new, Fault::None);
-    let mut r: Record = [0; sigframe::TRAILER_WORDS];
-    r[MAGIC] = RECORD;
-    r[ID] = h.serial;
-    r[FLAGS] = u64::from(started) | u64::from(mark) << 32;
-    (r[PC], r[SP]) = (pc, sp);
-    r[SAVED..SAVED + PACKED].copy_from_slice(&pack(&h.saved));
-    (r[IN_WAIT], r[IN_CALL]) = (h.in_call.serial, h.in_call.call);
-    r[IF_LEFT..IF_LEFT + PACKED].copy_from_slice(&pack(&h.in_call.if_left));
+    levels::deliver(records, now, wait, new, Fault::None)
+}
+
+/// The calling thread runs a handler itself: the record to put at `at`, the handler having begun.
+pub(crate) fn deliver(now: &mut Words, at: u64, taken: (u64, u64), mark: u32) -> Record {
+    let t = crate::sig::me();
+    let records = Stacks { t };
+    let wait = wait_of(&records, now);
+    let mut h = handler_of(&records, t, now, wait, at, taken, mark);
+    h.started = true;
+    encode(&h)
+}
+
+/// Nothing is read for the signal thread: what a record would say is filled in by the thread ([`finish`]).
+struct Unread;
+
+impl Records for Unread {
+    fn handler(&self, _serial: u64) -> Option<Handler> {
+        None
+    }
+    fn leave(&mut self, _call: u64) {}
+}
+
+/// The signal thread makes a frame for `t`, which is stopped: the record it carries, to lie at `at` on `t`'s stack.
+pub(crate) fn pushed(
+    t: &SignalState,
+    now: &mut Words,
+    at: u64,
+    taken: (u64, u64),
+    mark: u32,
+    mask: u64,
+) -> Record {
+    let mut r = encode(&handler_of(&Unread, t, now, None, at, taken, mark));
+    r[PENDING] = 1;
+    r[MASK_THEN] = mask;
     r
+}
+
+/// Fill in the record `id` of a frame of the calling thread's, which lies whole on its stack: the wait it was taken in, looking
+/// through a handler under it that has not begun. Done again, or by a handler that interrupts it, it writes the same.
+pub(crate) fn finish(t: &SignalState, id: u64) {
+    let Some(r) = believed(t, id).filter(|r| r[PENDING] != 0) else {
+        return;
+    };
+    let records = Stacks { t };
+    let mut under = unpack(&r[SAVED..SAVED + PACKED]);
+    let wait = wait_of(&records, &under);
+    let new = Handler {
+        serial: id,
+        ..Handler::default()
+    };
+    let h = levels::deliver(&records, &mut under, wait, new, Fault::None);
+    let full = encode(&h);
+    let at = address_of(id) as *mut u64;
+    // SAFETY: the record, just read, on the calling thread's stack.
+    unsafe {
+        for (i, &word) in full.iter().enumerate().take(PENDING).skip(IN_WAIT) {
+            at.add(i).write_volatile(word);
+        }
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        at.add(PENDING).write_volatile(0);
+    }
 }
 
 /// The handler of the calling thread's record `r` has returned, its context saying `pc`, `sp` and `mask`: what its words are to
@@ -412,19 +493,4 @@ pub(crate) fn heal(t: &SignalState, sp: u64) {
     levels::heal(&Stacks { t }, &mut now, stack, sp, Fault::None);
     t.holds.store(now.under.holds as usize, Ordering::Relaxed);
     write_under(t, &now);
-}
-
-/// The handler records on `t`'s chain.
-pub(crate) fn chain_length(t: &SignalState) -> usize {
-    let records = Stacks { t };
-    let mut id = t.top.load(Ordering::SeqCst);
-    let mut n = 0;
-    while let Some(h) = records.handler(id) {
-        n += 1;
-        id = h.saved.top;
-        if n > 64 {
-            break;
-        }
-    }
-    n
 }
