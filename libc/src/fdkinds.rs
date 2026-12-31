@@ -566,7 +566,12 @@ impl Special {
             Ok(w) => w,
             Err(e) => return fail(e),
         };
-        let r = evcount::add_waiting(c, v, || wait.next());
+        let mut counted = crate::poll::forks();
+        let r = evcount::add_waiting(c, v, || {
+            let r = wait.next();
+            count_the_child(c, &mut counted);
+            r
+        });
         match r {
             Ok(()) => 8,
             Err(e) => fail(e),
@@ -574,10 +579,22 @@ impl Special {
     }
 }
 
+/// The count of stuck writers is in memory a `fork` child shares, and a handler run in a writer's wait may fork: the child's writer goes
+/// on waiting, and gives its count back as the parent's does, so it is counted again. `counted`: [`crate::poll::forks`] when this process
+/// last counted the writer.
+fn count_the_child(c: &impl evcount::Counter, counted: &mut u64) {
+    let now = crate::poll::forks();
+    if now != *counted {
+        evcount::Counter::stuck_add(c);
+        *counted = now;
+    }
+}
+
 /// A `stdio` write's wait for room in an eventfd: `evcount::add_waiting`'s, held apart so that the write is tried between the sleeps.
 pub(crate) struct Room {
     s: Arc<Special>,
     wait: crate::poll::EdgeWait,
+    counted: core::cell::Cell<u64>,
 }
 
 impl Room {
@@ -588,11 +605,26 @@ impl Room {
         let wait = crate::poll::EdgeWait::new(c.event, DRAINED)?;
         // (counted before the next try: a read that makes room after it pulses)
         evcount::Counter::stuck_add(c);
-        Ok(Room { s: s.clone(), wait })
+        Ok(Room {
+            s: s.clone(),
+            wait,
+            counted: core::cell::Cell::new(crate::poll::forks()),
+        })
+    }
+
+    /// Whether this waits on `s`: a `dup2` run by a handler may have put another on the descriptor.
+    pub(crate) fn waits_on(&self, s: &Arc<Special>) -> bool {
+        Arc::ptr_eq(&self.s, s)
     }
 
     pub(crate) fn next(&self) -> Result<(), c_int> {
-        self.wait.next()
+        let r = self.wait.next();
+        if let Kind::Event(c) = &self.s.kind {
+            let mut counted = self.counted.get();
+            count_the_child(c, &mut counted);
+            self.counted.set(counted);
+        }
+        r
     }
 }
 

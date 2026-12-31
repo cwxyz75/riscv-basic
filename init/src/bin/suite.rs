@@ -50880,7 +50880,7 @@ fn short_of_room_with_garbage(before: u64) -> Outcome {
     Ok(())
 }
 
-/// HR2 (OD506): a creation that is short of room lends a slice of the collector's work and pays what the slice destroyed **on its own section**. A thread
+/// HR2 (OD508): a creation that is short of room lends a slice of the collector's work and pays what the slice destroyed **on its own section**. A thread
 /// is charged for one: a debug kernel stops at a take of a second.
 fn a_creation_short_of_room_takes_no_second_section() -> Outcome {
     settle_collector()?;
@@ -50926,7 +50926,7 @@ extern "C" fn hr2_reply_server(arg: usize) -> ! {
     sys::thread_exit(0)
 }
 
-/// HR2 (OD506): a `channel_call` pays, on the section it holds, what the reap of a dead peer leaves (a job's exception channel whose user end closed,
+/// HR2 (OD508): a `channel_call` pays, on the section it holds, what the reap of a dead peer leaves (a job's exception channel whose user end closed,
 /// with a VMO's handle queued at its kernel end, which the reap releases). `nth` 1: the reap is met where the request has been sent, on the section of the send.
 /// `nth` 2: it is left there and met where the reply, which carries a handle, moves the call from its thread's own section to a full one. A thread is
 /// charged for one section: a debug kernel stops at a take of a second. (`debug_stat` 454 leaves the reap to that place, `fault-alloc` kernels; 444 sends
@@ -73181,6 +73181,13 @@ fn a_c_programs_asynchronous_signals_are_as_the_hosts() -> Outcome {
         include_str!("../../../libc/tests/c/sigfflush.expected"),
         0,
     )?;
+    // (T52: one stream used by several threads)
+    children_run(
+        &[b"ctest", b"stdiolock", b"run", b"registered"],
+        u64::MAX,
+        include_str!("../../../libc/tests/c/stdiolock.expected"),
+        0,
+    )?;
     // (no host oracle: a handler that uses its thread's stream is not async-signal-safe there; here it runs between two calls, never inside)
     ensure_eq!(
         c_stdio_exit(b"handlers")?,
@@ -81693,7 +81700,16 @@ fn instruction_counts_report() -> Outcome {
 /// What the C library's `getc_unlocked` and `putc_unlocked` cost a byte that the buffer has or has room for: `ctest stdiocost` measures itself
 /// (libc/tests/c/stdiocost.c) and exits with the figure.
 fn count_c_stdio() -> Outcome {
-    for (name, what) in [("c_stdio_getc", &b"getc"[..]), ("c_stdio_putc", b"putc")] {
+    for (name, what) in [
+        ("c_stdio_getc", &b"getc"[..]),
+        ("c_stdio_putc", b"putc"),
+        ("c_stdio_getc_locking", b"lgetc"),
+        ("c_stdio_putc_locking", b"lputc"),
+        ("c_stdio_fputs", b"fputs"),
+        ("c_stdio_getc_threaded", b"lgetc+t"),
+        ("c_stdio_putc_threaded", b"lputc+t"),
+        ("c_stdio_fputs_threaded", b"fputs+t"),
+    ] {
         let per = c_stdio_exit(what)?;
         ensure!(per > 0, "ctest stdiocost failed: exit {per}");
         count_line(name, per as u64, 1);

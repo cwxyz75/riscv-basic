@@ -1086,7 +1086,7 @@ def check_windows():
     return window_problems(files, WINDOWS)
 
 
-# HR2 (OD506, INVARIANTS J15): a thread is charged for one section, so every place that takes a full one, or a hot answer's buffers, is listed with the
+# HR2 (OD508, INVARIANTS J15): a thread is charged for one section, so every place that takes a full one, or a hot answer's buffers, is listed with the
 # reason it cannot be a second. A debug kernel asks it at each take; the count per file makes a new take be looked at. (A count of names, as WINDOWS.)
 TAKE_RE = re.compile(
     r"(?<!fn )\b(?:take_section|take_section_beside|ending_section|ending_section_beside|reserve_section|take_answer|take_bufs_back"

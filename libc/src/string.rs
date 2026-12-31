@@ -1,6 +1,7 @@
 //! `<string.h>`.
 
 use core::ffi::{c_char, c_int, c_void};
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 unsafe fn len(s: *const c_char) -> usize {
     let mut n = 0;
@@ -265,12 +266,15 @@ pub unsafe extern "C" fn strtok_r(
     start
 }
 
-static mut STRTOK_SAVE: *mut c_char = core::ptr::null_mut();
+static STRTOK_SAVE: AtomicPtr<c_char> = AtomicPtr::new(core::ptr::null_mut());
 
 /// `strtok` keeps its place in one static, as the standard says (not for two threads at once: `strtok_r` is for that).
 #[no_mangle]
 pub unsafe extern "C" fn strtok(s: *mut c_char, delim: *const c_char) -> *mut c_char {
-    strtok_r(s, delim, core::ptr::addr_of_mut!(STRTOK_SAVE))
+    let mut save = STRTOK_SAVE.load(Ordering::Relaxed);
+    let r = strtok_r(s, delim, &mut save);
+    STRTOK_SAVE.store(save, Ordering::Relaxed);
+    r
 }
 
 /// `strsignal`: Linux's names for the signals the library has; any other is "Unknown signal N".

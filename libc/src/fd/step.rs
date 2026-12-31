@@ -286,7 +286,7 @@ unsafe fn transfer_once(
             if !write {
                 return Step::Would(Wait::Special(s));
             }
-            if st.room.is_none() {
+            if !st.room.as_ref().is_some_and(|r| r.waits_on(&s)) {
                 // (made before the next try, so that no room made since is missed)
                 st.room = match crate::fdkinds::Room::new(&s) {
                     Ok(w) => Some(w),

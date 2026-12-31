@@ -345,7 +345,7 @@ fn callback_after<R>(seen: u64, f: impl FnOnce() -> R) -> R {
 /// Run `op`, which takes no lock, allocates nothing, calls nothing and only moves a few words of the program's, so that no handler and no
 /// asynchronous cancellation sees it half done. Not an entry ([`enter`]): a thread is counted as holding something, as the heap counts it
 /// (`rt::heap`), with plain loads and stores of its own word, and what was sent meanwhile is delivered on the way out. For a path run once a byte.
-#[inline]
+#[inline(always)]
 pub(crate) fn unseen<R>(op: impl FnOnce() -> R) -> R {
     let Some(t) = rt::tls::current() else {
         return op();
@@ -417,6 +417,8 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
             (env.add(DEPTH_WORD).read() >> 34) as u32,
         )
     };
+    // (the stream calls the jump leaves give up their locks, before a delivery below can run anything)
+    crate::file::leave_holds(frames + nest);
     if frames + nest <= me().masked_at.load(Ordering::Relaxed) {
         me().masked_was.store(0, Ordering::SeqCst);
     }
@@ -517,6 +519,8 @@ pub(crate) struct ServerCall {
     left: AtomicBool,
     nparked: u32,
     calling: u32,
+    /// The handlers running as the call was made ([`level`]): the stream holds of that level are the call's.
+    level: u32,
 }
 
 /// A wait of the library's own that holds no lock (a mutex's, a condition variable's, a semaphore's): as a server call, it is one a
@@ -527,6 +531,7 @@ pub(crate) fn in_library_wait<R>(wait: impl FnOnce() -> R) -> R {
         left: AtomicBool::new(false),
         nparked: me.nparked.load(Ordering::Relaxed),
         calling: me.calling.load(Ordering::Relaxed),
+        level: level(me),
     };
     let around = me
         .in_call
@@ -549,7 +554,14 @@ pub(crate) fn leave_server_call(call: usize, base: u32) {
     call.left.store(true, Ordering::SeqCst);
     me.nparked.fetch_min(call.nparked, Ordering::SeqCst);
     me.calling.store(call.calling, Ordering::SeqCst);
+    // (a stream call that waited here is left with it: its stream is let go, as by `siglongjmp`)
+    crate::file::leave_holds(call.level);
     unmark(me, base);
+}
+
+/// How many handlers the calling thread is inside, of both kinds.
+pub(crate) fn level(me: &SignalState) -> u32 {
+    me.frames.load(Ordering::Relaxed) + me.nest.load(Ordering::Relaxed)
 }
 
 fn ran_of(me: &SignalState) -> Ran {
@@ -610,6 +622,7 @@ fn block_on(
             left: AtomicBool::new(false),
             nparked: slot.map_or(n, |i| i as u32),
             calling,
+            level: level(me),
         };
         let around = me.in_call.load(Ordering::Relaxed);
         if open {
@@ -1881,7 +1894,7 @@ fn run_caught(
     // (a wait for a child that this thread is inside is not looking while the handler runs: what it was woken for is another's)
     crate::spawn::abandon_waits();
     // (in a wait under a mask of its own, the mask the context says is the one the wait puts back)
-    let level = me.frames.load(Ordering::Relaxed) + me.nest.load(Ordering::Relaxed);
+    let level = level(me);
     let waiting = me.under_at.load(Ordering::Relaxed) == level + 1;
     let put_back = if waiting {
         me.under_mask.load(Ordering::Relaxed)

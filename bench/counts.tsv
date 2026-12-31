@@ -23,6 +23,9 @@
 # 2026-12-30: `count_vmo_write_read_64k` added, 64 KiB written into a VMO and read back: what the kernel's copies between its memory and
 # frames cost (`kernel/src/copy.rs`). 1549981 with the word accesses of `PhysMem` it replaced, 506853 with it. Counted on a laptop with
 # `-icount`, where the other rows' counts came within 3 % of these figures' machine.
+# 2026-12-31: each stream has a lock (OD506). The one-byte rows of a one-thread program are no dearer than before (`getc` and `putc` were 89 and 116,
+# locking or not); once a second thread has existed the locking byte calls are 231 and 258. A whole call takes and records the lock: `fputs` of one byte
+# was 449 (453 threaded). Counted as the rows of 2026-12-30.
 #@ machine: Linux x86_64 AMD EPYC 7763 64-Core Processor
 #@ qemu: 11.1.3
 smp1	count_handle_dup_close	11738	instr
@@ -32,6 +35,12 @@ smp1	count_page_fault_fresh_page	20049	instr
 smp1	count_thread_create_join	207199	instr
 smp1	count_futex_wake_no_waiter	1116	instr
 smp1	count_channel_call_round_trip	142911	instr
-smp1	count_c_stdio_getc	89	instr
-smp1	count_c_stdio_putc	116	instr
+smp1	count_c_stdio_getc	80	instr
+smp1	count_c_stdio_putc	108	instr
+smp1	count_c_stdio_getc_locking	85	instr
+smp1	count_c_stdio_putc_locking	116	instr
+smp1	count_c_stdio_fputs	751	instr
+smp1	count_c_stdio_getc_threaded	231	instr
+smp1	count_c_stdio_putc_threaded	258	instr
+smp1	count_c_stdio_fputs_threaded	751	instr
 smp1	count_vmo_write_read_64k	506853	instr
