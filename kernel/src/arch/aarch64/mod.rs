@@ -213,6 +213,10 @@ pub mod fp {
     pub fn thread_gone(tid: u64) {
         unimplemented!()
     }
+    #[cfg(not(feature = "release"))]
+    pub fn reset_vector_config() {
+        unimplemented!()
+    }
     pub struct Spares {
         pub fp: kcore::fbox::FBox<kcore::fp::FpThread>,
         pub vec: kcore::fbox::FBox<kcore::fp::VecThread>,
