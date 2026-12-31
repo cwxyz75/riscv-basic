@@ -351,7 +351,7 @@ pub fn app_main() -> i32 {
     lines.push(format!("open /etc/trusted: {r}\n"));
     let r = code(dir.open(b"../x", 0, rights::READ).map(Fs::close));
     lines.push(format!("open ../x: {r}\n"));
-    // the directory is read-only: creating a file needs rights the connection does not have
+    // creating a file needs rights a read-only working directory's connection does not have (0 where it may be written, OD495)
     let r = code(
         dir.open(b"f", flags::CREATE, rights::READ | rights::WRITE)
             .map(Fs::close),
