@@ -1548,6 +1548,7 @@ fn call_send_held(
 /// and the call parked. A frame of its own (KT13).
 #[inline(never)]
 fn call_copied(cx: &mut super::call::CallCx, call: &ksys::Call, d: ksys::Deferred) -> Reply {
+    cx.wake_before_waiting(); // (before the yield a chaos kernel makes here)
     crate::chaos::point(crate::chaos::Point::CopyOut);
     let r = super::trap::finish_read_free(cx, d, &mut None).unwrap_or(Err((
         Status::BadState,

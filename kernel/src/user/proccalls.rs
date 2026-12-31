@@ -109,7 +109,7 @@ fn cover(cx: &mut CallCx, install: &mut ksys::exception::Install) -> Result<(), 
         match pinned(|| install_step(cx, install)) {
             // (a caller that was killed stops between two rounds: a target that keeps making threads must not hold its end off)
             Ok(true) if super::lifecycle::killed_now().is_some() => return Err(Status::BadState),
-            Ok(true) => irq::window(),
+            Ok(true) => cx.window(),
             Ok(false) => return Ok(()),
             Err(e) => return Err(e),
         }
@@ -143,11 +143,8 @@ fn refuse_install(cx: &mut CallCx, install: &mut ksys::exception::Install) {
         };
         ksys::exception::uncover_step(&mut us, &mut kmem::lazy_jobs(), install)
     }) {
-        // (the step's closes may have woken: made before the preemption point, `Answer::drain_wakes`)
-        if let Some(reg) = super::registry() {
-            super::call::wake_threads(reg, cx.objs().answer());
-        }
-        irq::window();
+        // (the step's closes may have woken: `cx.window` makes the wakes first)
+        cx.window();
     }
 }
 
@@ -549,6 +546,17 @@ impl ksys::SpawnOps<Reply> for KSpawn<'_> {
         spawn_once(self.cx, (me, a), (&mut self.prepared, pin), plan)
     }
     fn plain(&mut self) -> Result<Reply, ksys::Stale> {
+        // (HR1, a test: a round that closes a handle and is stale, `debug_stat` 453)
+        #[cfg(feature = "fault-alloc")]
+        match crate::heap::faultalloc::take_spawn_stale() {
+            0 => {}
+            h => {
+                if let Some(p) = super::shared().procs.get(&self.me) {
+                    let _ = p.handles.lock().close(&mut self.cx.objs(), Handle(h));
+                }
+                return Err(ksys::Stale);
+            }
+        }
         let (me, a, pin) = (self.me, self.a, self.pin);
         spawn_plain(self.cx, (me, a), (&mut self.prepared, pin))
     }
@@ -559,8 +567,8 @@ impl ksys::SpawnOps<Reply> for KSpawn<'_> {
         super::calls::map_undo(self.cx, plan);
     }
     fn window(&mut self) {
-        // (the switch point between two rounds: nothing is held, no pin or epoch section is open)
-        irq::window();
+        // (the switch point between two rounds: nothing is held, no pin or epoch section is open; the spawn's undo may have woken, `cx.window`)
+        self.cx.window();
     }
 }
 
@@ -855,7 +863,7 @@ fn clone_handles(cx: &mut CallCx, a: [u64; 6]) -> Reply {
                 pinned(|| clone_cancel_section(cx, me, &a, &run));
                 return Err((Status::BadState, None, None));
             }
-            Ok(false) => irq::window(),
+            Ok(false) => cx.window(),
             Err(e) => return Err((e, None, None)),
         }
     }

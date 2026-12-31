@@ -9,7 +9,7 @@
 use crate::errno::ERANGE;
 use crate::sync::Mutex;
 use core::ffi::{c_char, c_int, c_long, c_void};
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use rt::abi::signals;
 use rt::abi::status::Status;
 use rt::tls::{Tcb, KEYS};
@@ -27,6 +27,31 @@ pub const ETIMEDOUT: c_int = 110;
 const STACK_BYTES: u64 = 256 * 1024;
 /// Threads this library made that have not ended (the main thread is not counted): a `fork` is refused while there is one.
 static OTHER_THREADS: AtomicU32 = AtomicU32::new(0);
+/// Set before the process can have a second thread, and never cleared but in a `fork` child: from then on the one-byte stream calls take the
+/// stream's lock. Set on the program's only thread (`pthread_create`, and where the timers' notifier is made, which later creates threads of its
+/// own), which is then between stream calls or in one that holds the lock: no unlocked operation is under way when a second thread starts.
+static THREADED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub(crate) fn threaded() -> bool {
+    THREADED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_threaded(on: bool) {
+    THREADED.store(on, Ordering::Relaxed);
+}
+
+/// The kernel id this thread has cached (0: none asked for yet, so it holds no stream): a `fork` child reads its parent's here before
+/// [`forget_tid`].
+pub(crate) fn cached_tid() -> u64 {
+    let t = tcb();
+    if t.is_null() {
+        0
+    } else {
+        // SAFETY: as in `my_tid`.
+        unsafe { (*t).posix.tid.load(Ordering::Relaxed) }
+    }
+}
 
 /// The handles of threads that have called `exit_thread` and were not yet seen ended (TERMINATED: the kernel frees a thread's stack as it ends, after
 /// the library stopped counting it). `fork` waits for each, so that the regions it lists are the ones that will be there when it clones them.
@@ -336,6 +361,9 @@ unsafe fn create(
         }
         OTHER_THREADS.fetch_add(1, Ordering::SeqCst);
     }
+    // (a library thread that creates one was made after the flag was set, or it could be set under a byte call that runs unlocked)
+    debug_assert!(crate::sig::me().library.load(Ordering::Relaxed) == 0 || threaded());
+    set_threaded(true);
     let me = rt::sys::process_self().a1 as u64;
     let r = rt::sys::thread_spawn(me, &rec);
     rt::sys::handle_close(me);
@@ -580,6 +608,8 @@ pub unsafe extern "C" fn pthread_exit(ret: *mut c_void) -> ! {
     crate::sig::me()
         .cancel
         .fetch_or(crate::cancel::DISABLED, Ordering::SeqCst);
+    // (the streams the calls under this one hold are let go first: a cleanup handler may use them; `flockfile`'s stay)
+    crate::file::leave_holds(0);
     crate::cancel::run_cleanups();
     let t = tcb();
     if t.is_null() || (*t).posix.main {
@@ -1151,6 +1181,141 @@ impl Drop for PiGuard {
     }
 }
 
+/// A stream's lock (`stdio`, T52): recursive, priority-inheriting and robust (a thread that ends holding it passes it on). It is **not** one
+/// of the library's counted locks (`sync::taken`): handlers run while it is held, and use the stream. Every change of it is made with no
+/// handler able to run in between (inside `sig::enter` or `sig::unseen`); recursion is told by the word, which changes hands at once.
+pub(crate) struct StreamLock(core::cell::UnsafeCell<Mutex_>);
+// SAFETY: the word is atomic, and `count` and `owner` are the holder's.
+unsafe impl Sync for StreamLock {}
+
+impl StreamLock {
+    pub(crate) const fn new() -> StreamLock {
+        StreamLock(core::cell::UnsafeCell::new(Mutex_ {
+            state: AtomicU64::new(0),
+            kind: AtomicU32::new(K_PI | K_ROBUST | 1),
+            count: 0,
+            owner: AtomicUsize::new(0),
+        }))
+    }
+
+    #[inline]
+    fn word(&self) -> &AtomicU64 {
+        // SAFETY: an atomic, always shared.
+        unsafe { &*core::ptr::addr_of!((*self.0.get()).state) }
+    }
+
+    /// Whether the thread `tid` holds it.
+    #[inline]
+    pub(crate) fn mine(&self, tid: u64) -> bool {
+        self.word().load(Ordering::Relaxed) & OWNER_MASK == tid
+    }
+
+    /// Take a free lock for a few words' work under `sig::unseen`: no count, no nested take.
+    #[inline]
+    pub(crate) fn try_free(&self, tid: u64) -> bool {
+        self.word()
+            .compare_exchange(0, tid, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    /// Undo [`try_free`](Self::try_free). False: threads wait, and [`hand_over`](Self::hand_over) is owed, inside an entry.
+    #[inline]
+    pub(crate) fn release_free(&self, tid: u64) -> bool {
+        self.word()
+            .compare_exchange(tid, 0, Ordering::Release, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    /// # Safety
+    /// The caller holds the word, by [`try_free`](Self::try_free), and is inside an entry.
+    pub(crate) unsafe fn hand_over(&self) {
+        let m = self.0.get();
+        // SAFETY: the lock is the caller's.
+        unsafe { stream_release(m, my_tid()) }
+    }
+
+    /// Take it (again), waiting unless `wait` is false. Handlers run while it waits; the wait is no cancellation point. `EBUSY` (not
+    /// waiting), `ENOMEM` (the kernel cannot make the word's page) or `EDEADLK` (the wait would close a cycle, or a chain too deep): nothing
+    /// is taken.
+    ///
+    /// # Safety
+    /// Inside an entry.
+    pub(crate) unsafe fn lock(&self, wait: bool) -> Result<(), c_int> {
+        let m = self.0.get();
+        // SAFETY: `count` is the holder's, which is this thread.
+        unsafe {
+            let tid = my_tid();
+            // (a free lock: the word is all that says who holds it, and `count` how often)
+            if tid != 0 && self.try_free(tid) {
+                (*m).count = 1;
+                return Ok(());
+            }
+            if self.mine(tid) {
+                (*m).count = (*m).count.saturating_add(1);
+                return Ok(());
+            }
+            debug_assert!(
+                !wait || !crate::sig::lock_held(),
+                "a stream is waited for under a library lock"
+            );
+            match pi_lock(m, if wait { Wait::Forever } else { Wait::Never }) {
+                0 => Ok(()),
+                // (the owner ended holding it: the stream is as its last call left it, the library's own holds being let go at thread end)
+                EOWNERDEAD => {
+                    (*m).kind.fetch_and(!K_INCONSISTENT, Ordering::Relaxed);
+                    Ok(())
+                }
+                EBUSY => Err(EBUSY),
+                EDEADLK | EINVAL => Err(EDEADLK),
+                e => Err(e),
+            }
+        }
+    }
+
+    /// Give back one take; nothing if the calling thread does not hold it. `last` runs before the take that lets go of it does so.
+    ///
+    /// # Safety
+    /// Inside an entry.
+    pub(crate) unsafe fn unlock(&self, last: impl FnOnce()) {
+        let m = self.0.get();
+        let tid = my_tid();
+        if !self.mine(tid) {
+            return;
+        }
+        // SAFETY: held by this thread.
+        unsafe {
+            if (*m).count > 1 {
+                (*m).count -= 1;
+                return;
+            }
+            last();
+            (*m).count = 0;
+            if !self.release_free(tid) {
+                stream_release(m, tid);
+            }
+        }
+    }
+
+    /// In a `fork` child: what the forking thread (`old`, its parent's id) held, the child's thread holds. A word that names a thread that
+    /// had ended holding it stays, and is taken over as before.
+    pub(crate) fn after_fork(&self, old: u64, new: u64) {
+        if old != 0 && self.mine(old) {
+            self.word().store(new, Ordering::Relaxed);
+            // SAFETY: one thread.
+            unsafe { (*self.0.get()).owner.store(new as usize, Ordering::Relaxed) };
+        }
+    }
+}
+
+/// A stream's hand-over never runs a handler in place: a call that is being left releases its streams where none may run (the restorer,
+/// `file::leave_holds`). What is owed is looked for here and runs as the outermost entry is left.
+unsafe fn stream_release(m: *mut Mutex_, tid: u64) {
+    // SAFETY: the caller's.
+    if unsafe { pi_hand_over(m, (*m).kind.load(Ordering::Relaxed), tid) } {
+        crate::sig::due();
+    }
+}
+
 /// The lock of a priority-inheritance word (a robust mutex, or `PTHREAD_PRIO_INHERIT`): user mode takes a free word by compare-and-swap of 0 to the thread id; the kernel does the
 /// rest. 0, or `EOWNERDEAD` (a robust mutex whose owner died: the caller holds it and must make it consistent), `ENOTRECOVERABLE`, `EBUSY`, `ETIMEDOUT`, `EDEADLK`.
 unsafe fn pi_lock(m: *mut Mutex_, wait: Wait) -> c_int {
@@ -1253,6 +1418,13 @@ unsafe fn pi_acquired(m: *mut Mutex_, tid: u64, owner_died: bool) -> c_int {
 
 /// Let go of a PI word the caller owns: compare-and-swap of its id to 0, or the kernel's hand-over when waiters have marked it.
 unsafe fn pi_release(m: *mut Mutex_, kind: u32, tid: u64) {
+    if pi_hand_over(m, kind, tid) {
+        crate::sig::deliver_as_left();
+    }
+}
+
+/// [`pi_release`] without the delivery. True: a `thread_interrupt` came meanwhile, and the handlers are owed.
+unsafe fn pi_hand_over(m: *mut Mutex_, kind: u32, tid: u64) -> bool {
     let w = &(*m).state;
     if w.compare_exchange(tid, 0, Ordering::Release, Ordering::Relaxed)
         .is_err()
@@ -1275,10 +1447,9 @@ unsafe fn pi_release(m: *mut Mutex_, kind: u32, tid: u64) {
                 _ => break,
             }
         }
-        if interrupted {
-            crate::sig::deliver_as_left();
-        }
+        return interrupted;
     }
+    false
 }
 
 /// The lock calls' common body: `contended` is a lock taken to come back from a condition wait, which marks the word as having sleepers (a broadcast may have moved sleepers

@@ -53,9 +53,9 @@ impl CallCx {
     #[inline(never)]
     pub(super) fn new() -> Result<CallCx, Status> {
         let caller = Caller::find()?;
-        let reg = registry().ok_or(Status::BadState)?;
+        registry().ok_or(Status::BadState)?;
         let mut sec = take_section().ok_or(Status::NoMemory)?;
-        if sec.fit_call(reg.shared()).is_err() {
+        if sec.fit_call().is_err() {
             give_section(sec);
             return Err(Status::NoMemory);
         }
@@ -70,12 +70,18 @@ impl CallCx {
         Some(caller.with(thread::own_sec_take()?))
     }
 
-    /// The wakes a call on the thread's own section has collected are made now: its section has no room for thread ids, so they wait on the
-    /// answer's chain (WN3), and the call is about to sleep, take a preemption point or be made again.
+    /// The wakes the call has collected are made now: they wait on the answer's chain, which crosses no sleep and no preemption point (WN3), and the
+    /// call is about to sleep, take a preemption point or be made again.
     pub(super) fn wake_before_waiting(&mut self) {
-        if self.sec().own_of_thread() {
-            self.wake_now();
-        }
+        self.wake_now();
+    }
+
+    /// The call's preemption point (`irq::window()`): the wakes collected so far are made first, so that no wake waits while the thread is off its hart.
+    /// **Every window of a function that holds a call's context goes through here** (`scripts/check_docs.py`, WINDOWS): a raw `irq::window()` is for code
+    /// that can have no answer with wakes on it, or whose caller has delivered them.
+    pub(super) fn window(&mut self) {
+        self.wake_before_waiting();
+        crate::irq::window();
     }
 
     /// The call goes on over the calling thread's own section (WN3: `channel_reply_wait`'s wait half): the section it has been on is ended first, as
@@ -136,9 +142,9 @@ impl CallCx {
         if crate::heap::faultalloc::no_section() {
             return Err(kcore::fmap::NoMem);
         }
-        let reg = registry().ok_or(kcore::fmap::NoMem)?;
+        registry().ok_or(kcore::fmap::NoMem)?;
         let mut sec = take_section().ok_or(kcore::fmap::NoMem)?;
-        if sec.fit_call(reg.shared()).is_err() {
+        if sec.fit_call().is_err() {
             give_section(sec);
             return Err(kcore::fmap::NoMem);
         }
@@ -201,22 +207,32 @@ impl CallCx {
     /// The context of a kernel thread's operation on the kernel's own handle table (E1 to E15, U1): the table is the kernel's `HT` (the last instance), there is
     /// no process and no space, and the objects it makes are the root job's. `NoMemory`: no memory for the section.
     pub(super) fn kernel() -> Result<CallCx, Status> {
-        let reg = registry().ok_or(Status::BadState)?;
+        // (`debug_stat` 447, a `fault-alloc` kernel's test: the calling thread finds no section here either, HR1)
+        #[cfg(feature = "fault-alloc")]
+        if crate::heap::faultalloc::no_section() {
+            return Err(Status::NoMemory);
+        }
+        registry().ok_or(Status::BadState)?;
         let mut sec = take_section().ok_or(Status::NoMemory)?;
-        if sec.fit_call(reg.shared()).is_err() {
+        if sec.fit_call().is_err() {
             give_section(sec);
             return Err(Status::NoMemory);
         }
+        Ok(CallCx::kernel_on(sec))
+    }
+
+    /// [`CallCx::kernel`] on a section already in hand and fitted (the memory worker's own, for a queued pager close: HR1). Allocates nothing.
+    pub(super) fn kernel_on(mut sec: FBox<Section>) -> CallCx {
         sec.put_dying(thread::dying_get());
         thread::dying_put(kcore::dying::Dying::new());
-        Ok(CallCx {
+        CallCx {
             pid: 0,
             ht: ktable() as *const klock::htcell::HtCell,
             aspace: None,
             job: JobId::ROOT,
             sec: Some(sec),
             room: kcore::object::RoomWait::default(),
-        })
+        }
     }
 
     /// The registry with the call's section, and the caller apart from it (split borrows).
@@ -404,18 +420,16 @@ fn settle_section(reg: &kcore::object::Registry<ipc::KObj>, sec: &mut FBox<Secti
 }
 
 /// A section for work that cannot be refused (a thread's end, a teardown, a cleanup, a payment): the hart's spare, or a new one from the class-N
-/// reserve. Its room for wakes is made if there is memory for it: a wake past the room goes on the answer's chain (`wake_answer`).
+/// reserve. Its room for removed-handle notes is made if there is memory for it.
 #[allow(clippy::expect_used)] // INVARIANT: a section is small, and the class-N reserve is there for what cannot be refused (KT9)
 pub(super) fn ending_section() -> FBox<Section> {
     let mut sec = take_section().unwrap_or_else(|| {
         crate::heap::nofail(|| FBox::try_new_with(Section::new).ok()).expect("a section")
     });
-    if let Some(reg) = registry() {
-        if sec.fit_call(reg.shared()).is_err() {
-            // (the work cannot be refused, and closes handles that ports may bind through: room for some notes comes from the class-N reserve,
-            // and a teardown's slice is no bigger than that, T417)
-            crate::heap::nofail(|| sec.fit_notes()).expect("room for a few notes");
-        }
+    if sec.fit_call().is_err() {
+        // (the work cannot be refused, and closes handles that ports may bind through: room for some notes comes from the class-N reserve,
+        // and a teardown's slice is no bigger than that, T417)
+        crate::heap::nofail(|| sec.fit_notes()).expect("room for a few notes");
     }
     sec
 }
@@ -431,9 +445,7 @@ pub(super) fn give_section(mut s: FBox<Section>) {
     // (WN6: a call that slept and had no reply to take made no refit. The spare is made whole again if there is memory for it at once, so that a
     // thread's end or a teardown that takes it has its notes' room)
     if s.room_given() {
-        if let Some(reg) = registry() {
-            let _ = s.fit_call(reg.shared());
-        }
+        let _ = s.fit_call();
     }
     drop(irq::off(|| crate::percpu::this().cold_sec.put(s)));
 }
@@ -478,18 +490,39 @@ pub(super) fn call_end(mut cx: CallCx) {
     }
 }
 
+/// [`call_end`] of a kernel context whose section its owner keeps ([`CallCx::kernel_on`]): the section comes back empty and still fitted.
+#[allow(clippy::expect_used)] // INVARIANT: the section is taken out only by the call's end, which consumes the context
+pub(super) fn call_end_keeping(mut cx: CallCx) -> FBox<Section> {
+    let mut sec = cx.sec.take().expect("the call's section");
+    finish_section(&mut sec, true);
+    sec.clear_call();
+    section_ended(false);
+    sec
+}
+
 /// [`call_end`]'s work on the call's section (a frame of its own: KT13).
 #[inline(never)]
 fn end_section(mut sec: FBox<Section>, kernel: bool) {
+    finish_section(&mut sec, kernel);
+    // (a kernel context never set the flag, and must not clear the one of the call it runs inside)
+    let harts = !sec.own_of_thread() && !kernel;
+    give_section(sec);
+    section_ended(harts);
+}
+
+/// What a section's end does with the section still in hand: the settle and the payment. A frame of its own (KT13).
+#[inline(never)]
+fn finish_section(sec: &mut FBox<Section>, kernel: bool) {
+    let _ = kernel; // (read by the `wait-audit` build alone)
     if let Some(reg) = registry() {
-        settle(reg, &mut sec);
+        settle(reg, sec);
         // (`wait-audit`: on a one-hart boot, at the end of every full call, no registered observer has a true predicate. Nothing
         // keeps another hart from being half way through a change while the audit walks the registry, so it is not made then)
         #[cfg(feature = "wait-audit")]
         #[allow(clippy::panic)]
         // INVARIANT: a debug feature (wait-audit): a wait with no observer is a defect
         if crate::smp::started() == 1 {
-            let audit = crate::irq::off(|| ipc::Kobjs::new(reg, &mut sec).obs_audit_waiting());
+            let audit = crate::irq::off(|| ipc::Kobjs::new(reg, sec).obs_audit_waiting());
             if let Err(e) = audit {
                 panic!("wait-audit: {e}");
             }
@@ -498,14 +531,16 @@ fn end_section(mut sec: FBox<Section>, kernel: bool) {
     if crate::ledger::PRESSURE.moved() {
         super::collector::kick();
     }
-    let _ = pay(&mut sec, false);
-    // (a kernel context never set the flag, and must not clear the one of the call it runs inside)
-    let harts = !sec.own_of_thread() && !kernel;
+    let _ = pay(sec, false);
+}
+
+/// What a section's end does after the section is put away. A frame of its own (KT13).
+#[inline(never)]
+fn section_ended(harts: bool) {
     // (KLIM1: a destruction that freed a job's record left its slot for the collector's unlink; the setter cannot kick, so the end of the payment does)
     if super::collector::unlinks_pending() {
         super::collector::kick();
     }
-    give_section(sec);
     if harts {
         thread::hold_hart_section(false);
     }
@@ -538,23 +573,7 @@ pub(super) fn wake_threads(
         let sync = crate::percpu::this()
             .wake_sync
             .swap(false, Ordering::Relaxed);
-        crate::heap::nofail(|| {
-            for s in ans.threads().slices() {
-                if sync {
-                    thread::wake_many_sync(s);
-                } else {
-                    thread::wake_many(s);
-                }
-            }
-            ans.drain_wakes(reg.shared().recs(), &mut |t| {
-                if sync {
-                    thread::wake_many_sync(&[t]);
-                } else {
-                    thread::wake_many(&[t]);
-                }
-            });
-        });
-        ans.clear_threads();
+        crate::heap::nofail(|| thread::wake_chain_quiet(ans, reg.shared().recs(), sync));
     });
 }
 

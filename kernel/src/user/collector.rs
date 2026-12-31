@@ -366,7 +366,7 @@ fn unit_answer(
     };
     let fitted = match made {
         Some(mut a) => {
-            if a.fit(shared).is_ok() {
+            if a.fit().is_ok() {
                 return Some(a);
             }
             Some(a)
@@ -389,8 +389,7 @@ fn unit_answer(
 /// The threads an answer of the collector's names, woken: the vector's, then the chain's. Interrupts off.
 fn wake_collected(shared: &kcore::object::Shared<ipc::KObj>, ans: &mut kcore::observe::Answer) {
     crate::heap::nofail(|| {
-        ans.threads().slices().for_each(thread::wake_many);
-        ans.drain_wakes(shared.recs(), &mut |t| thread::wake_many(&[t]));
+        thread::wake_chain(ans, shared.recs());
     });
 }
 
@@ -524,7 +523,7 @@ fn sync_pressure() -> bool {
     let Some(mut ans) = kcore::fbox::FBox::try_new_with(kcore::observe::Answer::new).ok() else {
         return false;
     };
-    if ans.fit(shared).is_err() {
+    if ans.fit().is_err() {
         return false;
     }
     // (one section from the walk to its wakes, as `run_unit`'s)
@@ -534,7 +533,6 @@ fn sync_pressure() -> bool {
             ipc::sync_pressure_view(&mut v, &mut kmem::lazy_jobs(), level, &mut |a| {
                 if !a.is_empty() {
                     wake_collected(shared, a);
-                    a.clear_threads();
                 }
             });
         }

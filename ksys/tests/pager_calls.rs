@@ -133,6 +133,11 @@ impl W {
                 Handle(pager),
             )
             .unwrap();
+        self.bury()
+    }
+
+    /// What the kernel does with the objects a destruction left: each destroyed pager's body goes to `pager_destroyed`.
+    fn bury(&mut self) -> Vec<(u64, Handle)> {
         let mut bodies = Vec::new();
         for obj in self.us.objs().take_cleanups() {
             if let ipc::KObj::Pager(b) = obj {
@@ -1291,8 +1296,8 @@ impl Env for CountEnv<'_> {
     fn write(&mut self, end: ObjId, msg: &[u8]) -> Result<(), Status> {
         self.inner.write(end, msg)
     }
-    fn close_kernel_end(&mut self, h: Handle) {
-        self.inner.close_kernel_end(h)
+    fn close_kernel_end(&mut self, h: Handle, job: kcore::job::JobId, c: kcore::ipc::PagerClose) {
+        self.inner.close_kernel_end(h, job, c)
     }
     fn wake(&mut self, tids: &[u64]) {
         self.inner.wake(tids)
@@ -1383,8 +1388,8 @@ impl Env for AliveAtWake<'_> {
     fn write(&mut self, end: ObjId, msg: &[u8]) -> Result<(), Status> {
         self.inner.write(end, msg)
     }
-    fn close_kernel_end(&mut self, h: Handle) {
-        self.inner.close_kernel_end(h)
+    fn close_kernel_end(&mut self, h: Handle, job: kcore::job::JobId, c: kcore::ipc::PagerClose) {
+        self.inner.close_kernel_end(h, job, c)
     }
     fn wake(&mut self, tids: &[u64]) {
         if self.seen.is_none() {
@@ -2210,4 +2215,31 @@ fn a_busy_answer_and_the_end_of_the_call_lose_no_wake_in_every_order() {
         },
         2000,
     );
+}
+
+/// HR1: `pager_create` charges the job [`ipc::PAGER_CLOSE_BYTES`] for the queued close of its kernel end, last; a job with one byte less room than a pager
+/// takes is told QUOTA, and is left holding nothing.
+#[test]
+fn a_pagers_close_is_paid_for_at_its_creation_and_refused_as_quota() {
+    let mut w = world();
+    let held = |w: &W| w.jobs.usage(JobId::ROOT).unwrap().kernel_bytes;
+    let before = held(&w);
+    pager_create(&mut w.us, &mut w.jobs, 1, [0; 6]).unwrap();
+    let one = held(&w) - before;
+    assert!(one >= ipc::PAGER_CLOSE_BYTES, "the close is charged");
+    w.jobs
+        .set_limits(
+            JobId::ROOT,
+            Limits {
+                kernel_bytes: before + 2 * one - 1,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        pager_create(&mut w.us, &mut w.jobs, 1, [0; 6]),
+        Err(Status::Quota)
+    );
+    assert_eq!(w.bury().len(), 1, "the refused pager goes again");
+    assert_eq!(held(&w), before + one, "a refused pager holds nothing");
 }

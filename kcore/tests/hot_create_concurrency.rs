@@ -91,7 +91,7 @@ struct Made {
 }
 
 fn view<'a>(shared: &'a Shared<KObj>, timers: &'a TimerSet, ans: &'a mut Answer) -> View<'a, KObj> {
-    ans.fit(shared).unwrap();
+    ans.fit().unwrap();
     View::new(shared, timers, ans)
 }
 
