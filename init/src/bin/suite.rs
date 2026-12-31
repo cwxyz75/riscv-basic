@@ -7486,15 +7486,27 @@ fn a_pager_close_needs_no_memory() -> Outcome {
         waiters.push(new_thread(hr2_channel_waiter, chan as usize)?);
     }
     nap_ticks(10); // they block
+                   // (messages nobody reads at the kernel's end, a handle in each: they go with the end, on the same payment)
+    for _ in 0..4 {
+        let held = event()?;
+        ensure_eq!(
+            st(sys::channel_write(chan, b"q".as_ptr(), 1, &held, 1)),
+            Some(S::Ok),
+            "a message queued at the kernel's end"
+        );
+    }
     struct Release;
     impl Drop for Release {
         fn drop(&mut self) {
             sweep_stat(447, 0);
             sweep_stat(201, 0);
+            sweep_stat(444, 0);
         }
     }
     {
         let _release = Release;
+        // (444: the call takes the full path, where 447 finds it no section: it runs, and pays, on the thread's own, which has room for four notes)
+        sweep_stat(444, 1);
         sweep_stat(447, 1);
         sweep_stat(208, 1);
         sys::handle_close(pager);
@@ -7505,6 +7517,7 @@ fn a_pager_close_needs_no_memory() -> Outcome {
         0,
         "the kernel's end is closed when the call returns"
     );
+    ensure_eq!(sweep_stat(448, 0), 0, "no note found no room");
     for t in waiters.into_iter().chain([page_waiter]) {
         let w = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
         ensure_eq!(w.status, 0, "a waiter ended");

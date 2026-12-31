@@ -302,7 +302,10 @@ fn close_kernel_end(sec: &mut FBox<Section>, h: Handle) {
             let mut objs = ipc::Kobjs::new(reg, sec);
             {
                 let mut t = ktable().lock();
-                let _ = t.close(&mut objs, h);
+                // (nothing is paid here: what the end held, the messages queued at it and all they carry, is the payment loop's, a slice at a time)
+                if let Ok(entry) = t.close_entry(&mut objs, h) {
+                    objs.release_later(entry.obj);
+                }
             }
             // (the wakes alone: what else the payment has in its answer is its own `settle`'s)
             debug_assert!(
