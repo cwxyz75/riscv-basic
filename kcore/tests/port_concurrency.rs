@@ -53,14 +53,11 @@ struct Dom {
 impl Dom {
     /// The end of every critical section: the kernel takes the answer (the observers a mutation of the section satisfied) and wakes them.
     fn commit(&mut self) {
-        let n = self.reg.cx().take_notify();
-        for sl in n.threads.slices() {
-            for &t in sl {
-                self.parked[t as usize - 1] = false;
-                self.owes[t as usize - 1] = true;
-            }
+        let n = self.reg.cx().take_wakes();
+        for t in n {
+            self.parked[t as usize - 1] = false;
+            self.owes[t as usize - 1] = true;
         }
-        self.reg.cx().recycle_notify(n);
         let readable =
             ipc::signals_of(&self.reg, &self.table, self.port).unwrap() & signals::READABLE != 0;
         let po = self.table.get(self.port).unwrap().obj;
@@ -353,7 +350,7 @@ fn view_run<R>(
     let timers = TimerSet::new();
     let mut jobs = Jobs::new();
     let mut ans = Answer::new();
-    ans.fit(shared).unwrap();
+    ans.fit().unwrap();
     let mut view = View::new(shared, &timers, &mut ans);
     f(&mut view, &mut jobs)
 }
@@ -504,8 +501,7 @@ fn bind_unbind_rearm_prune() {
             let mut g = reg.lock().unwrap();
             let mut t = table.lock().unwrap();
             t.close(&mut g.cx(), doomed).unwrap();
-            let n = g.cx().take_notify();
-            g.cx().recycle_notify(n);
+            g.cx().take_wakes();
         }));
     }
     {
@@ -645,7 +641,7 @@ fn a_port_dies_under(dead: bool, end: fn(&mut View<'_, ipc::KObj>, &mut Jobs, &R
         thread::spawn(move || {
             let timers = TimerSet::new();
             let mut ans = Answer::new();
-            ans.fit(&shared).unwrap();
+            ans.fit().unwrap();
             let mut view = View::new(&shared, &timers, &mut ans);
             end(&mut view, &mut jobs, &resolved, po);
         })
@@ -789,7 +785,7 @@ fn a_call_ends_as_its_end_dies() {
         thread::spawn(move || {
             let timers = TimerSet::new();
             let mut ans = Answer::new();
-            ans.fit(&shared).unwrap();
+            ans.fit().unwrap();
             let mut view = View::new(&shared, &timers, &mut ans);
             ipc::call_end(&mut view, end, id, &mut jobs);
         })

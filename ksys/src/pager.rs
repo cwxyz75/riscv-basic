@@ -23,12 +23,14 @@ use crate::UserState;
 use abi::rights::Rights;
 use abi::status::Status;
 use abi::Handle;
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use kcore::aspace::{PagerNeed, VmoError};
+use kcore::fbox::FBox;
 use kcore::handle::HandleTable;
 use kcore::ipc::{self, KObj, Kobjs, Quota};
 #[allow(unused_imports)]
-use kcore::job::JobsAt;
+use kcore::job::{JobError, JobId, JobsAt, Resource};
 use kcore::object::{ObjId, Registry};
 use kcore::pager::{Outcome, PagerIndex, WaitNode, Woken, BATCH, GRANT_KEY};
 use kcore::pagetable::PhysMem;
@@ -61,7 +63,9 @@ pub trait Env {
     /// lock.
     fn write(&mut self, end: ObjId, msg: &[u8]) -> Result<(), Status>;
     /// Close the kernel's handle `h` in its own table (a pager's request-channel end, at its destruction).
-    fn close_kernel_end(&mut self, h: Handle);
+    /// Close the kernel's end of a dead pager's channel and give `job` back what `close` holds ([`close_paid`]). A kernel that has no context for it
+    /// now leaves it to a kernel thread (`close.later`) and does not wait (HR1).
+    fn close_kernel_end(&mut self, h: Handle, job: JobId, close: ipc::PagerClose);
     /// Wake `tids` (no lock held).
     fn wake(&mut self, tids: &[Tid]);
     /// Run the next step of each read request whose address is in `reqs` (AVR2): the waits that ended were theirs, and the thread that ended them runs the steps, with
@@ -194,7 +198,7 @@ pub fn pager_create(
         (&caller.handles, caller.job),
         ktable,
         jobs,
-        a,
+        (a, &mut close_room(None)?),
     )
 }
 
@@ -204,24 +208,60 @@ pub fn pager_create(
 /// under the caller's `HT` and a pin, or on the full path when the hot one cannot.
 pub fn pager_create_in(
     objs: &mut Kobjs,
-    (handles, job): (&klock::htcell::HtCell, kcore::job::JobId),
+    (handles, job): (&klock::htcell::HtCell, JobId),
     ktable: &klock::htcell::HtCell,
     jobs: &mut dyn JobsAt,
-    a: [u64; 6],
+    (a, close): ([u64; 6], &mut Option<FBox<ipc::PagerClose>>),
 ) -> Result<(u64, u64), Status> {
     let payer = pager_room(objs, (handles, job), jobs, a[0])?;
     let id = next_pager()?;
+    let mut new = NewPager { payer, id, close };
     let (ph, ch, obj) =
-        ktable.with_table_mut(|kt| pager_make_in(objs, (handles, kt), jobs, (payer, id)))?;
-    if pager_list(jobs, payer.job(), obj).is_err() {
+        ktable.with_table_mut(|kt| pager_make_in(objs, (handles, kt), jobs, &mut new))?;
+    let listed = pager_list(jobs, payer.job(), obj)
+        .and_then(|()| close_charge(objs, jobs, payer.job(), obj));
+    if let Err(e) = listed {
         // (no room in the job's list after all: the pager goes again through its handles, under the same `HT`; its destruction gives back the use of the job
         // `pager_list` took and closes the kernel's end)
         let t = handles.held_mut();
         let _ = t.close(objs, Handle(ph));
         let _ = t.close(objs, Handle(ch));
-        return Err(Status::NoMemory);
+        return Err(e);
     }
     Ok((ph, ch))
+}
+
+/// What a pager keeps for the close of its kernel end (`ipc::PagerClose`), with the room `later` for leaving it to a kernel thread.
+pub fn close_room(
+    later: Option<Box<dyn ipc::DeferredClose>>,
+) -> Result<Option<FBox<ipc::PagerClose>>, Status> {
+    let close = ipc::PagerClose { later, paid: false };
+    Ok(Some(FBox::try_new(close).map_err(|_| Status::NoMemory)?))
+}
+
+/// The new pager's job pays for the queued close of its kernel end (HR1): the bytes and a use of its record, held until the close has been made
+/// ([`close_paid`]), so a job cannot queue closes it has not paid for.
+fn close_charge(objs: &Kobjs, jobs: &mut dyn JobsAt, job: JobId, obj: ObjId) -> Result<(), Status> {
+    jobs.at(|j| {
+        j.charge(job, Resource::KernelBytes, ipc::PAGER_CLOSE_BYTES)?;
+        j.retain(job);
+        Ok::<(), JobError>(())
+    })
+    .map_err(crate::job_status)?;
+    ipc::with_pager(objs.registry(), obj, |p| {
+        if let Some(close) = p.close.as_mut() {
+            close.paid = true;
+        }
+    })
+    .ok_or(Status::BadState)
+}
+
+/// The close of a pager's kernel end has been made: its job gets back what [`close_charge`] took.
+pub fn close_paid(jobs: &mut dyn JobsAt, job: JobId) {
+    jobs.at(|j| {
+        j.credit(job, Resource::KernelBytes, ipc::PAGER_CLOSE_BYTES);
+        j.release(job);
+    });
 }
 
 /// `pager_create`'s room, before anything changes: the job `value` names (0: the caller's own; a job handle with MANAGE; AC4) and its creation policy (a pager and its
@@ -230,7 +270,7 @@ pub fn pager_create_in(
 #[inline(never)]
 fn pager_room(
     objs: &Kobjs,
-    (handles, job): (&klock::htcell::HtCell, kcore::job::JobId),
+    (handles, job): (&klock::htcell::HtCell, JobId),
     jobs: &mut dyn JobsAt,
     value: u64,
 ) -> Result<kcore::job::Payer, Status> {
@@ -266,21 +306,29 @@ fn pager_channel(
     request_channel(objs, kt, &mut q)
 }
 
+/// What a pager being made is made of, carried by reference through the frames that make it (KT13).
+struct NewPager<'a> {
+    payer: kcore::job::Payer,
+    id: u64,
+    close: &'a mut Option<FBox<ipc::PagerClose>>,
+}
+
 /// `pager_create`'s channel, handles and object, under the kernel's table `kt` (held) and the caller's (`HT` held by the caller). A frame of its own (KT13).
 #[inline(never)]
 fn pager_make_in(
     objs: &mut Kobjs,
     (handles, kt): (&klock::htcell::HtCell, &mut HandleTable),
     jobs: &mut dyn JobsAt,
-    (payer, id): (kcore::job::Payer, u64),
+    new: &mut NewPager<'_>,
 ) -> Result<(u64, u64, ObjId), Status> {
+    let payer = new.payer;
     let (kernel_end, user_end, (end_obj, user_obj)) = pager_channel(objs, kt, jobs, payer)?;
     let ch = pager_user_end(objs, (handles.held_mut(), kt), (kernel_end, user_end))?;
     let (ph, obj) = pager_object_watched(
         objs,
         (handles, kt),
         jobs,
-        (id, end_obj, payer),
+        (end_obj, new),
         (ch, kernel_end, user_obj),
     )?;
     Ok((ph, ch.0, obj))
@@ -293,16 +341,19 @@ fn pager_object_watched(
     objs: &mut Kobjs,
     (handles, kt): (&klock::htcell::HtCell, &mut HandleTable),
     jobs: &mut dyn JobsAt,
-    (id, end_obj, payer): (u64, ObjId, kcore::job::Payer),
+    (end_obj, new): (ObjId, &mut NewPager<'_>),
     (ch, kernel_end, user_obj): (Handle, Handle, ObjId),
 ) -> Result<(u64, ObjId), Status> {
     let (ph, obj) = pager_object(
         objs,
         (handles, kt),
         jobs,
-        (id, end_obj, payer),
+        (new.id, end_obj, new.payer),
         (ch, kernel_end),
     )?;
+    let close = &mut new.close;
+    // (before anything can destroy the pager: the close of its kernel end then has its room, HR1)
+    ipc::with_pager(objs.registry(), obj, |p| p.close = close.take()).ok_or(Status::BadState)?;
     if let Err(e) = pager_watch(objs, (handles, kt), (obj, user_obj), kernel_end) {
         let t = handles.held_mut();
         let _ = t.close(objs, Handle(ph));
@@ -338,7 +389,7 @@ fn pager_watch(
 /// is not refused in practice). `Err`: no memory for the entry (the use is taken all the same, and the pager's destruction gives it back). A frame of its own
 /// (KT13).
 #[inline(never)]
-fn pager_list(jobs: &mut dyn JobsAt, job: kcore::job::JobId, obj: ObjId) -> Result<(), Status> {
+fn pager_list(jobs: &mut dyn JobsAt, job: JobId, obj: ObjId) -> Result<(), Status> {
     jobs.at(|j| {
         j.retain(job);
         j.pager_reserve_add(job, obj)
@@ -878,7 +929,7 @@ fn supply_sides<M: PhysMem>(
 fn supply_code_mark<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     vmo: kcore::aspace::VmoRef,
-    (src, src_job): (kcore::aspace::VmoRef, kcore::job::JobId),
+    (src, src_job): (kcore::aspace::VmoRef, JobId),
 ) -> Result<(), Status> {
     let covered = !mem.ledger().at(|j| j.may_make_exec(src_job));
     if !covered && !mem.fam(src).vmos.code_written(src.id) {
@@ -994,7 +1045,11 @@ pub fn pager_destroyed<M: PhysMem, E: Env + ?Sized>(
             j.release(job);
         });
     }
-    env.close_kernel_end(p.end);
+    env.close_kernel_end(
+        p.end,
+        p.job,
+        p.close.take().map(FBox::into_inner).unwrap_or_default(),
+    );
     settle(env, mem, had_area);
 }
 
@@ -3128,6 +3183,7 @@ impl Env for HostEnv {
         let mut objs = Kobjs::new(&self.reg, &mut self.sec);
         let mut jobs = self.jobs.clone();
         let r = ipc::hot::kernel_write(&mut objs.view(), end, data, &mut jobs);
+        objs.drop_wakes();
         objs.answer().clear();
         r.map_err(|e| match e {
             ipc::HotError::Status(s) => s,
@@ -3135,11 +3191,15 @@ impl Env for HostEnv {
         })
     }
 
-    fn close_kernel_end(&mut self, h: Handle) {
+    fn close_kernel_end(&mut self, h: Handle, job: JobId, close: ipc::PagerClose) {
         let mut objs = Kobjs::new(&self.reg, &mut self.sec);
         let _ = self.ktable.lock().close(&mut objs, h);
         while objs.take_cleanup().is_some() {}
+        objs.drop_wakes();
         objs.answer().clear();
+        if close.paid {
+            close_paid(&mut self.jobs, job);
+        }
     }
 
     fn wake(&mut self, tids: &[Tid]) {
@@ -3159,12 +3219,14 @@ impl Env for HostEnv {
     fn raise_readable(&mut self, obj: ObjId) {
         let mut objs = Kobjs::new(&self.reg, &mut self.sec);
         ipc::read_request_done(&mut objs.view(), obj);
+        objs.drop_wakes();
         objs.answer().clear();
     }
 
     fn settle_flags(&mut self, obj: ObjId, f: &mut dyn FnMut(&mut u8) -> bool) {
         let mut objs = Kobjs::new(&self.reg, &mut self.sec);
         ipc::vmo_flags_settled(&mut objs.view(), obj, |fl| f(fl));
+        objs.drop_wakes();
         objs.answer().clear();
     }
 

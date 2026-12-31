@@ -136,7 +136,7 @@ impl PhysMem64 for YieldMem<'_> {
 fn lockfree<T>(k: &Kernel, f: impl FnOnce(&mut View<'_, KObj>, &YieldMem<'_>) -> T) -> T {
     let timers = TimerSet::new();
     let mut ans = Answer::new();
-    ans.fit(&k.shared).unwrap();
+    ans.fit().unwrap();
     let mut v = View::new(&k.shared, &timers, &mut ans);
     f(&mut v, &YieldMem(k.mem))
 }

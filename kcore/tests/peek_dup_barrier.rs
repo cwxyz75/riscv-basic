@@ -55,7 +55,7 @@ fn a_peek_duplicate_made_while_a_pass_frees_its_object() {
     };
     let mut dying = Dying::new();
     let mut ans = Answer::new();
-    ans.fit(&shared).unwrap();
+    ans.fit().unwrap();
     let mut cx = Cx {
         reach: &reach,
         dying: &mut dying,

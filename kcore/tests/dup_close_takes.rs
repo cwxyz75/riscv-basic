@@ -65,7 +65,7 @@ fn a_hot_close_looks_at_the_object_as_often_as_the_full_one() {
     let ev = event_create(&mut reg, &mut t).unwrap();
     let d = t.duplicate(&mut reg, ev, Rights::SAME).unwrap();
     let mut ans = kcore::observe::Answer::new();
-    ans.fit(reg.shared()).unwrap();
+    ans.fit().unwrap();
     let mut v = kcore::observe::View::new(reg.shared(), &reg.timers, &mut ans);
     let (r, n) = takes(|| {
         let mut c = hot::Closed::default();

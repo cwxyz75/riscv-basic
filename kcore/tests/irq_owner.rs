@@ -1,6 +1,6 @@
 //! OSP5 item 4 (OD316, SCHED-SMP-SPEC amendment 2026-12-06 (e)): an interrupt object's state is under its own lock, and the external-interrupt path
 //! reaches it with no `&mut Kobjs` (no `OBJ0`): the owner of a source is a word read with no lock (`kcore::irqown`), and the fire is one take of the
-//! object's lock through a view whose answer has a fixed room (`Answer::with_room`, made once per hart at boot), so a fire allocates nothing (X8). The
+//! object's lock through a view over the hart's own answer (made once per hart at boot), so a fire allocates nothing (X8). The
 //! word is a hint and the object's own state the authority: a word left naming a slot whose object went, or that holds another object, fires nothing.
 
 use abi::signals;
@@ -107,12 +107,12 @@ fn a_fire_reaches_the_owner_through_its_word_and_allocates_nothing() {
     let mut r = rig();
     let (h, obj) = r.create();
     r.wait(1, h);
-    let mut ans = Answer::with_room(4, 2).unwrap();
+    let mut ans = Answer::new();
     let (first, a) = count(|| r.fire(&mut ans, IRQ));
     assert!(first, "the first fire is the one that raises it");
     assert_eq!(a, 0, "a fire allocated {a} times");
     assert_eq!(
-        ans.threads().iter().copied().collect::<Vec<_>>(),
+        ans.take_wakes(r.reg.reg.shared().recs()),
         vec![1],
         "the waiter's wake is in the interrupt's answer"
     );
@@ -132,13 +132,13 @@ fn a_fire_reaches_the_owner_through_its_word_and_allocates_nothing() {
 }
 
 #[test]
-fn a_wake_past_the_fixed_room_is_chained_not_lost() {
+fn every_wake_of_a_fire_is_chained_not_lost() {
     let mut r = rig();
     let (h, _) = r.create();
     r.wait(1, h);
     r.wait(2, h);
-    // (an answer with no room at all: both wakes go on the answer's chain)
-    let mut ans = Answer::with_room(0, 0).unwrap();
+    // (both wakes go on the answer's chain)
+    let mut ans = Answer::new();
     let (first, a) = count(|| r.fire(&mut ans, IRQ));
     assert!(first);
     assert_eq!(a, 0);
@@ -156,7 +156,7 @@ fn a_destroyed_owner_s_word_is_cleared_and_fires_nothing_and_a_newer_owner_is_ke
     r.t.close(&mut r.reg.cx(), h).unwrap();
     assert!(!interrupt_owns(&r.reg.reg, obj, IRQ), "the object went");
     // (the word still names the slot until the cleanup: a fire there finds no interrupt object of the source)
-    let mut ans = Answer::with_room(4, 2).unwrap();
+    let mut ans = Answer::new();
     assert!(!r.fire(&mut ans, IRQ), "a stale word fires nothing");
     // a newer owner made before the old one's cleanup ran: the cleanup keeps the word and the source
     let (h2, obj2) = r.create();

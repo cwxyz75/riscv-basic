@@ -247,7 +247,7 @@ fn pair_worker(
     let timers = TimerSet::new();
     let mut jobs = Jobs::new();
     let mut own = Answer::new();
-    own.fit(&shared).unwrap();
+    own.fit().unwrap();
     let run = |ans: &mut Answer, table: &mut HandleTable, jobs: &mut Jobs| {
         let mut view = View::new(&shared, &timers, ans);
         hot::channel_write(&mut view, table, w, b"hi".to_vec(), &[], jobs).unwrap();
@@ -300,7 +300,7 @@ fn pairs_model(v: Pairs) {
     cells.forget_setup();
     let shared = reg.shared().clone();
     let common = Arc::new(Mutex::new(Answer::new()));
-    common.lock().unwrap().fit(&shared).unwrap();
+    common.lock().unwrap().fit().unwrap();
     let mut ts = Vec::new();
     let mut slots = Vec::new();
     for (i, (t, a, b, ids)) in ends.into_iter().enumerate() {
@@ -386,8 +386,7 @@ fn wake(w: &World, ids: &[u64]) {
 
 /// The wakes of a hot call's answer: the threads it names, and those on its chain (`Answer::drain_wakes`).
 fn act(w: &World, ans: &mut Answer) {
-    let mut ids: Vec<u64> = ans.threads().iter().copied().collect();
-    ans.drain_wakes(w.shared.recs(), &mut |t| ids.push(t));
+    let ids = ans.take_wakes(w.shared.recs());
     wake(w, &ids);
 }
 
@@ -401,7 +400,7 @@ fn waiter(w: Arc<World>) {
     let timers = TimerSet::new();
     loop {
         let mut ans = Answer::new();
-        ans.fit(&w.shared).unwrap();
+        ans.fit().unwrap();
         // prepare, then look and register in one take of the reader end's lock (PK1 per object)
         if w.v != Race::PrepareAfterTheRegistration {
             w.park.prepare();
@@ -452,7 +451,7 @@ fn waiter(w: Arc<World>) {
 fn writer(w: Arc<World>, mut jobs: Jobs) {
     let timers = TimerSet::new();
     let mut ans = Answer::new();
-    ans.fit(&w.shared).unwrap();
+    ans.fit().unwrap();
     {
         // (the writer's table, `HT`, and no registry lock)
         let mut t = w.wtable.lock().unwrap();
@@ -478,11 +477,10 @@ fn closer(w: Arc<World>) {
         let mut reg = w.reg.lock().unwrap();
         let mut t = w.wtable.lock().unwrap();
         t.close(&mut reg.cx(), w.w).unwrap();
-        reg.cx().take_notify()
+        reg.cx().take_wakes()
     };
-    let ids: Vec<u64> = n.threads.iter().copied().collect();
+    let ids: Vec<u64> = n.to_vec();
     wake(&w, &ids);
-    w.reg.lock().unwrap().cx().recycle_notify(n);
     finished(&w);
 }
 
@@ -595,7 +593,7 @@ fn hot_run<R>(shared: &Shared<KObj>, f: impl FnOnce(&mut View<'_, KObj>, &mut Jo
     let timers = TimerSet::new();
     let mut jobs = Jobs::new();
     let mut ans = Answer::new();
-    ans.fit(shared).unwrap();
+    ans.fit().unwrap();
     let mut view = View::new(shared, &timers, &mut ans);
     f(&mut view, &mut jobs)
 }
@@ -608,7 +606,7 @@ fn hot_run_with<R>(
 ) -> R {
     let timers = TimerSet::new();
     let mut ans = Answer::new();
-    ans.fit(shared).unwrap();
+    ans.fit().unwrap();
     let mut view = View::new(shared, &timers, &mut ans);
     f(&mut view, &mut jobs)
 }
@@ -617,8 +615,7 @@ fn hot_run_with<R>(
 fn full_run<R>(reg: &Mutex<kcore::ipc::KOwned>, f: impl FnOnce(&mut Kobjs) -> R) -> R {
     let mut g = reg.lock().unwrap();
     let out = f(&mut g.cx());
-    let n = g.cx().take_notify();
-    g.cx().recycle_notify(n);
+    g.cx().take_wakes();
     out
 }
 
@@ -784,8 +781,7 @@ fn rearm_model(from: Rearm) {
             );
             channel_read(&mut g.cx(), &mut btable, r, 64, 0).unwrap();
         }
-        let n = g.cx().take_notify();
-        g.cx().recycle_notify(n);
+        g.cx().take_wakes();
     }
     let reg2 = reg.clone();
     let (btable, _) = both(
@@ -842,8 +838,7 @@ fn unbind_model() {
         let got =
             port_poll_many_in(&mut g.cx(), &qtable, qport, &mut Jobs::new(), 4, true).unwrap();
         assert_eq!(got.len(), 2, "the two packets taken");
-        let n = g.cx().take_notify();
-        g.cx().recycle_notify(n);
+        g.cx().take_wakes();
     }
     let reg2 = reg.clone();
     let (btable, _) = both(
@@ -974,7 +969,7 @@ fn reply_race_model(interrupt: bool) {
         let timers = TimerSet::new();
         let mut jobs = jobs_r;
         let mut ans = Answer::new();
-        ans.fit(&s1).unwrap();
+        ans.fit().unwrap();
         let r = {
             let mut v = View::new(&s1, &timers, &mut ans);
             hot::channel_reply(
@@ -988,7 +983,7 @@ fn reply_race_model(interrupt: bool) {
                 &mut |_, _| {},
             )
         };
-        let woke = ans.threads().contains(&CALLER_TID);
+        let woke = ans.take_wakes(s1.recs()).contains(&CALLER_TID);
         (r, woke, wtable)
     });
     // (the timeout's own take is an interrupt of the call: it was read, so it is parked, or it finds the reply staged and leaves it to the take, or the call
@@ -1380,8 +1375,7 @@ fn put_back_model() {
         let d = btable.duplicate(&mut g.cx(), r, Rights::SAME).unwrap();
         let e = btable.remove_for_transfer(&mut *g, d).unwrap();
         let r2 = rtable.insert(&mut *g, e.obj, e.rights).unwrap();
-        let n = g.cx().take_notify();
-        g.cx().recycle_notify(n);
+        g.cx().take_wakes();
         r2
     };
     let shared2 = shared.clone();
@@ -1395,7 +1389,7 @@ fn put_back_model() {
             }
             let timers = TimerSet::new();
             let mut ans = Answer::new();
-            ans.fit(&shared2).unwrap();
+            ans.fit().unwrap();
             let mut round = hot::PollRound::EMPTY;
             let mut cx = Cx {
                 shared: &shared2,
@@ -1416,7 +1410,7 @@ fn put_back_model() {
                     // (the end drained: its oldest message read on the hot path, then the copy fails)
                     let timers = TimerSet::new();
                     let mut ans = Answer::new();
-                    ans.fit(cx.shared).unwrap();
+                    ans.fit().unwrap();
                     let mut rv = View::new(cx.shared, &timers, &mut ans);
                     hot::channel_read(
                         &mut rv,

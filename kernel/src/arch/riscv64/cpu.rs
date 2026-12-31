@@ -269,6 +269,26 @@ pub fn thread_pointer() -> usize {
     p
 }
 
+/// The word at `tp + offset`, by one load and no call: for a check made so often that reading `tp`, adding and loading through calls shows.
+///
+/// # Safety
+/// `tp + offset` must be an aligned word that may be read.
+#[inline(always)]
+pub unsafe fn word_at_thread_pointer(offset: usize) -> usize {
+    let n: usize;
+    // SAFETY: the caller's: an aligned readable word, loaded once (a relaxed atomic load).
+    unsafe {
+        asm!(
+            "add {n}, tp, {offset}",
+            "ld {n}, 0({n})",
+            offset = in(reg) offset,
+            n = out(reg) n,
+            options(nostack, readonly, preserves_flags),
+        );
+    }
+    n
+}
+
 /// Set the per-hart pointer register.
 ///
 /// # Safety

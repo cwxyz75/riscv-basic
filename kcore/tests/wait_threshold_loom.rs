@@ -52,10 +52,10 @@ const COUNTS: [u64; 2] = [300, 1000 | kcore::object::CAPPED];
 
 /// What a thread of the walk is told of the step it took: the threads its section woke, delivered after it, as the kernel's commit does.
 fn deliver(w: &World, g: &mut Objects) {
-    let n = g.reg.cx().take_notify();
+    let n = g.reg.cx().take_wakes();
     let queued = ipc::socket_info(&g.reg.reg, g.reader).unwrap().queued as usize;
     let mark = ipc::socket_info(&g.reg.reg, g.reader).unwrap().watermark as usize;
-    for &t in n.threads.iter() {
+    for &t in n.iter() {
         // (the section that woke it is this one, under the same lock: its own count, capped at the mark as it stands, is queued; a wake below it is a spurious wake)
         let need = COUNTS[t as usize - 1];
         let min = need as u32 as usize;
@@ -71,12 +71,6 @@ fn deliver(w: &World, g: &mut Objects) {
         );
         g.woken[t as usize - 1] = true;
     }
-    g.reg.cx().recycle_notify(n);
-    assert_eq!(
-        g.reg.reg.obs_lost(),
-        0,
-        "a wake found no room in the answer"
-    );
     w.told.notify_all();
 }
 
