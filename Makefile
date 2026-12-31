@@ -801,6 +801,8 @@ os-models-host-controls-2:
 
 # The first part of the shuttle runs, with the controls of IOMMU7, OSP2's epoch scheme, OSP5's slot pool and process table and OSP3's handle table (about 4 minutes on CI)
 os-models-shuttle-runs:
+	# T52 (OD508): a stream's lock against the walk of exit and fflush(NULL); the test also fails unless the model catches each fault it plants
+	RUSTFLAGS="--cfg shuttle" cargo test -p stdiocore --release --test walk_shuttle --target-dir target/shuttle
 	# IOMMU7's negative control on the host: basic-translate MSI entries (the device's data word reaches the hart) must fail the vector model
 	@scripts/neg_control.sh 'fault-iommu-msi-basic was not caught by iodomain_vectors_model' cargo test -p kcore --features fault-iommu-msi-basic --test iodomain_vectors_model --target-dir target/neg-msi
 	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test spin_concurrency --test epoch_concurrency --target-dir target/shuttle

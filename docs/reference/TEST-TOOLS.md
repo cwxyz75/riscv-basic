@@ -31,6 +31,12 @@ young either: a window on the RTC or on the clock since boot has to be wide.
 
 Every failing boot leaves its serial log in `target/fail-logs/`.
 
+**Where a user program panicked from.** After `##PANIC user program: …`, `rt`'s panic handler prints `##TRACE rt_start=0x… app_main=0x… 0x… …`:
+the return addresses of a walk of the frame records (`rt::trace`; user space is built with frame pointers), all as offsets in the image.
+`os_boot_test.py` writes each one's function after it, from `kernel.syms` beside the booted kernel (`kernel/build.rs` makes it from the linker maps
+of the programs, which have no symbol tables; `prebuilt_kernels.py` packs it with the kernel). The suite's `a_panic_prints_a_backtrace` panics three
+calls deep on purpose, and the boot fails unless its line names them.
+
 ## The suite and its shards
 
 The suite is `init/src/bin/suite.rs`, run by the guest at boot. The guest filters by the `shard=` kernel argument and

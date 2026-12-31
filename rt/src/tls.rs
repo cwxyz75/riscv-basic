@@ -47,9 +47,11 @@ pub struct Posix {
     pub start: Option<unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void>,
     pub arg: *mut core::ffi::c_void,
     pub keys: [*mut core::ffi::c_void; KEYS],
-    /// The values of keys `KEYS..`, grown by `pthread_setspecific`.
+    /// The generation of the key each value in `keys` was set under: a value whose key has been deleted since is none.
+    pub generations: [u32; KEYS],
+    /// The values of keys `KEYS..`, each with its generation, grown by `pthread_setspecific`.
     #[cfg(feature = "heap")]
-    pub more: falloc::FVec<*mut core::ffi::c_void>,
+    pub more: falloc::FVec<(*mut core::ffi::c_void, u32)>,
     /// The program's main thread.
     pub main: bool,
     /// The thread's `poll` set (0: none yet).

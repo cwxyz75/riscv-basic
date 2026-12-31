@@ -1021,6 +1021,63 @@ def demangle(name):
     return "::".join(p for p in parts if p) or name
 
 
+def user_programs(path):
+    """The programs of a `kernel.syms` file (`kernel/build.rs`): {(rt_start, app_main): sorted (address, size, name)}, a pair that two programs
+    have being no program's."""
+    found, twice, table = {}, set(), None
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                words = line.rstrip("\n").split(" ", 2 if not line.startswith("=") else 3)
+                if words[0] == "=":
+                    key = (int(words[2], 16), int(words[3], 16))
+                    if key in found:
+                        twice.add(key)
+                    table = found[key] = []
+                else:
+                    table.append((int(words[0], 16), int(words[1], 16), words[2]))
+    except (OSError, ValueError, IndexError, AttributeError):
+        return {}
+    return {k: sorted(t) for k, t in found.items() if k not in twice}
+
+
+def function_at(table, addr):
+    """The name of the function of `table` that `addr` is in (None: none)."""
+    i = bisect.bisect_right(table, (addr, float("inf"), "")) - 1
+    if i < 0 or addr >= table[i][0] + max(table[i][1], 1):
+        return None
+    return demangle(table[i][2])
+
+
+def name_trace(raw, kernel):
+    """A user program's `##TRACE` line (`rt`'s panic handler) with each return address followed by `<function>`. The program is the one of the
+    booted kernel's `kernel.syms` that has `rt_start` and `app_main` where the line says."""
+    m = re.search(rb"##TRACE rt_start=(0x[0-9a-f]+) app_main=(0x[0-9a-f]+)((?: 0x[0-9a-f]+)*)", raw)
+    if not m:
+        return raw
+    table = user_programs(kernel + ".syms").get((int(m.group(1), 16), int(m.group(2), 16)))
+    if table is None:
+        return raw
+    words = []
+    for word in m.group(3).split():
+        # (a return address is after its call: the byte before it is in the caller, though the call may end the function)
+        name = function_at(table, int(word, 16) - 1)
+        words.append(word + (f" <{name}>".encode() if name else b""))
+    return raw[:m.start(3)] + b" " + b" ".join(words) + raw[m.end(3):]
+
+
+# The suite test whose program panics on purpose, and what its `##TRACE` line must name, in order.
+TRACE_TEST = "a_panic_prints_a_backtrace"
+TRACE_CHAIN = re.compile(r"^user: ##TRACE .*<hello::trace_three>.*<hello::trace_two>.*<hello::trace_one>.*<app_main>")
+
+
+def trace_problems(lines, tests):
+    """The program that panics on purpose (`TRACE_TEST`): the walk in its `##TRACE` line names the three calls down to the panic."""
+    if not any(n == TRACE_TEST for n, _, _ in tests) or any(TRACE_CHAIN.match(l) for l in lines):
+        return []
+    return [f"{TRACE_TEST}: no ##TRACE line names trace_three, trace_two, trace_one and app_main: {[l for l in lines if '##TRACE ' in l]}"]
+
+
 def symbolizer(kernel):
     """A function that adds `<name+offset>` after each `kernel:0x` address of a serial line, from the ELF's symbol table."""
     table = []
@@ -1057,6 +1114,8 @@ def symbolizer(kernel):
         return m.group(0) + f" <{demangle(table[i][2])}+{addr - table[i][0]:#x}>".encode()
 
     def annotate(raw):
+        if b"##TRACE " in raw:
+            return name_trace(raw, kernel)
         if b"late-irq" not in raw:
             return raw
         try:
@@ -2220,7 +2279,7 @@ def run_with(kernel, extra, fixtures):
         GUEST_MONITOR[0] = None
     text = out.decode("utf-8", errors="replace").replace("\r\n", "\n")
     # (the kernel's `##` lines, and `devmgr`'s, which reach the console behind the kernel's `user: ` prefix: DEVMGR_PCI)
-    return [l for l in text.split("\n") if l.startswith("##") or l.startswith("user: ## devmgr: ") or l.startswith("latency: window:")], status, timed_out, text
+    return [l for l in text.split("\n") if l.startswith("##") or l.startswith(("user: ## devmgr: ", "user: ##TRACE ")) or l.startswith("latency: window:")], status, timed_out, text
 
 
 def parse(lines):
@@ -2255,6 +2314,8 @@ def parse(lines):
             LAST_BENCH.append(m.groups())
         elif line.startswith("##PANIC "):
             panics.append(line[8:])
+        elif line.startswith(("##TRACE ", "user: ##TRACE ")):
+            pass  # (checked by `trace_problems` for the program that panics on purpose)
         elif HOSTSTALL.match(line):
             LAST_HOSTSTALLS.append(float(HOSTSTALL.match(line)[2]))
         elif line.startswith("##LATEIRQ late-irq: "):
@@ -2296,6 +2357,7 @@ def problems(lines, status, timed_out, expect_fail: bool, required=None):
             found.append("the boot arguments carry ff= but the kernel reported no ##FF line (the counters did not start where the run asked)")
         elif any(" error " in l for l in LAST_FF):
             found.append(f"ff= was not understood: {LAST_FF}")
+    found += trace_problems(lines, tests)
     if panics:
         found.append(f"panic: {panics}")
     if LAST_IOMMU_FENCES:
@@ -2716,7 +2778,8 @@ def one_test(kernel, test, must_fail=False, keep_log=True):
     else:
         ran = sorted(n for n, _, _ in tests if n in names)
         good = ran == sorted(names) and all(ok for ok, _ in mine) and done is not None and not timed_out and not panics and all(ok for _, ok, _ in tests)
-        good = good and (not want or want in text)
+        untraced = trace_problems(lines, tests)
+        good = good and (not want or want in text) and not untraced
     # (whole, and first: a failure can be far above the last lines printed)
     failures = [(n, detail) for n, ok, detail in tests if not ok]
     others = [n for n, _ in failures if n not in names]
@@ -2738,6 +2801,7 @@ def one_test(kernel, test, must_fail=False, keep_log=True):
         missing = sorted(set(names) - {n for n, _, _ in tests})
         if missing:
             summary += f"\nnot reported: {missing}"
+        summary += "".join(f"\n{p}" for p in trace_problems(lines, tests))
         if want and want not in text:
             summary += f"\nthe boot did not print the required line: {want!r}"
     if timed_out:

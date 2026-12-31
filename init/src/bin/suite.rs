@@ -50880,7 +50880,7 @@ fn short_of_room_with_garbage(before: u64) -> Outcome {
     Ok(())
 }
 
-/// HR2 (OD508): a creation that is short of room lends a slice of the collector's work and pays what the slice destroyed **on its own section**. A thread
+/// HR2 (OD511): a creation that is short of room lends a slice of the collector's work and pays what the slice destroyed **on its own section**. A thread
 /// is charged for one: a debug kernel stops at a take of a second.
 fn a_creation_short_of_room_takes_no_second_section() -> Outcome {
     settle_collector()?;
@@ -50926,7 +50926,7 @@ extern "C" fn hr2_reply_server(arg: usize) -> ! {
     sys::thread_exit(0)
 }
 
-/// HR2 (OD508): a `channel_call` pays, on the section it holds, what the reap of a dead peer leaves (a job's exception channel whose user end closed,
+/// HR2 (OD511): a `channel_call` pays, on the section it holds, what the reap of a dead peer leaves (a job's exception channel whose user end closed,
 /// with a VMO's handle queued at its kernel end, which the reap releases). `nth` 1: the reap is met where the request has been sent, on the section of the send.
 /// `nth` 2: it is left there and met where the reply, which carries a handle, moves the call from its thread's own section to a full one. A thread is
 /// charged for one section: a debug kernel stops at a take of a second. (`debug_stat` 454 leaves the reap to that place, `fault-alloc` kernels; 444 sends
@@ -67616,6 +67616,29 @@ const RT_BOUND_US: u64 = 4_000;
 /// The negative control's own bound (an equal-priority probe must be later than this): its windows are covered only by a pause later
 /// than it, as the kernel twin's (`the_latency_test_can_fail`).
 const RT_CONTROL_BOUND_US: u64 = 6_000;
+/// The most windows the probe looks at when it is looking for one thing to happen (the two negative controls).
+const RT_CONTROL_WINDOWS: u32 = 200;
+/// The planted control's probe (T284): it judges windows until this many kept ones were made late by the kernel's hold, as many as
+/// the check's bound needs (the second worst), no further apart than the check's own window of kept samples.
+const RT_PLANTED_WANTED: u32 = 2;
+const RT_SAMPLES: u32 = 30;
+static RT_PLANTED: AtomicU32 = AtomicU32::new(0);
+/// What the planted probe found: the kept windows the hold made late, and the windows judged.
+static RT_HELD_LATE: AtomicU32 = AtomicU32::new(0);
+static RT_KEPT: AtomicU32 = AtomicU32::new(0);
+
+/// When the kernel's last planted hold ended (`debug_stat` 454, the `clock_ns` clock; 0: none).
+fn plant_ended_ns() -> u64 {
+    let r = rt::syscall(
+        nr_debug_stat(),
+        [rt::debug::handle() as usize, 454, 0, 0, 0, 0],
+    );
+    if r.status == 0 {
+        r.a1 as u64
+    } else {
+        0
+    }
+}
 
 /// The pause detector (T284, `debug_stat` 216): whether a pause of the host covered the window since `since_ns` (the `clock_ns` clock) for
 /// a test whose bound is `bound_us` (two harts took a timer interrupt more than that late inside it), as (hart, microseconds late) of the
@@ -67715,15 +67738,26 @@ extern "C" fn rt_probe(_: usize) -> ! {
     // by a slice: a covered window is no evidence either way and three in a row only that the host was busy, so the control keeps
     // looking, for at most 200 windows, and stops at the first kept window past its bound, as the kernel twin does)
     let control = RT_PROBE_PRIO.load(Ordering::SeqCst) != 40;
+    // (T284: the planted control asks only whether the detector keeps a window that the kernel's hold made late. A covered window
+    // is no evidence either way, as for the control above; and only a hold that the kernel says ended more than the bound after
+    // the deadline counts, so no lateness of the host's own can satisfy it)
+    let planted = RT_PLANTED.load(Ordering::SeqCst) != 0;
+    let mut held_late = 0;
+    let mut last_held_at = 0; // the kept window, counted from 1, that the hold last made late
     let mut windows = 0;
-    while kept < 30 {
+    while if planted {
+        held_late < RT_PLANTED_WANTED && windows < RT_CONTROL_WINDOWS
+    } else {
+        kept < RT_SAMPLES
+    } {
         windows += 1;
         let start = sys::clock_ns();
         let target = sys::clock_get() + 3; // milliseconds: the wait's own unit
         sys::object_wait(gate, 1 << 24, target);
         // (the same clock before and after, in nanoseconds: the time counter has another origin, the firmware's start)
-        let late = sys::clock_ns().saturating_sub(target * 1_000_000);
-        let late = late / 1000; // microseconds
+        let end = sys::clock_ns();
+        let target_ns = target * 1_000_000;
+        let late = end.saturating_sub(target_ns) / 1000; // microseconds
         let bound = if control {
             RT_CONTROL_BOUND_US
         } else {
@@ -67735,7 +67769,8 @@ extern "C" fn rt_probe(_: usize) -> ! {
             if worst_pause & ((1 << 48) - 1) < us {
                 worst_pause = (h << 48) | us;
             }
-            if in_a_row >= 3 && !(control && windows < 200) {
+            // (the planted control never gives up: the loop's own limit ends it, and its message says what it saw)
+            if in_a_row >= 3 && !planted && !(control && windows < RT_CONTROL_WINDOWS) {
                 RT_GAVE_UP.store((h << 48) | us, Ordering::SeqCst);
                 break;
             }
@@ -67744,6 +67779,19 @@ extern "C" fn rt_probe(_: usize) -> ! {
         }
         in_a_row = 0;
         kept += 1;
+        if planted {
+            // (the probe is pinned to the held hart: a hold that ended this long after the deadline kept the wake from it)
+            let ended = plant_ended_ns();
+            if ended >= target_ns + bound * 1000 && ended <= end && late > bound {
+                // (two that the check itself would have seen: both among 30 kept samples)
+                held_late = if last_held_at != 0 && kept - last_held_at < RT_SAMPLES {
+                    RT_PLANTED_WANTED
+                } else {
+                    1
+                };
+                last_held_at = kept;
+            }
+        }
         if late > bound && !control {
             // (what the record of late interrupts does not show: the harts' time without their timers inside this window, stops
             // shorter than the bound included)
@@ -67762,6 +67810,8 @@ extern "C" fn rt_probe(_: usize) -> ! {
             break;
         }
     }
+    RT_HELD_LATE.store(held_late, Ordering::SeqCst);
+    RT_KEPT.store(kept, Ordering::SeqCst);
     RT_RETAKEN.store(retaken, Ordering::SeqCst);
     RT_WORST_PAUSE.store(worst_pause, Ordering::SeqCst);
     RT_SECOND_LATE_US.store(second, Ordering::SeqCst);
@@ -67789,6 +67839,7 @@ fn worst_lateness_us(prio: u32, plant: bool) -> Result<(u64, u64), Detail> {
     let harts = job_use(root_job()?, R::Processors)?.0;
     RT_STOP.store(0, Ordering::SeqCst);
     RT_PROBE_PRIO.store(prio, Ordering::SeqCst);
+    RT_PLANTED.store(u32::from(plant), Ordering::SeqCst);
     RT_WORST_LATE_US.store(u64::MAX, Ordering::SeqCst);
     RT_GAVE_UP.store(0, Ordering::SeqCst);
     // (T284: every hart keeps a timer deadline near while the probe measures, so a pause of the host makes one late wherever it lands;
@@ -67825,7 +67876,7 @@ fn worst_lateness_us(prio: u32, plant: bool) -> Result<(u64, u64), Detail> {
     let gave_up = RT_GAVE_UP.load(Ordering::SeqCst);
     ensure!(
         gave_up == 0,
-        "host pause: three windows in a row were covered by a pause (the last: a timer interrupt {} us late on hart {}), so the probe could not measure the scheduler",
+        "not judged: host pause: three windows in a row were covered by a pause (the last: a timer interrupt {} us late on hart {}), so the probe could not measure the scheduler",
         gave_up & ((1 << 48) - 1),
         gave_up >> 48
     );
@@ -67856,31 +67907,35 @@ fn a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not(
 }
 
 /// The control of the pause detector's side of the check above: the kernel holding the probe's hart, again and again, fails the bound
-/// with no window excused. A try that a real pause of the host touched is made again, at most five times.
+/// in windows that the detector keeps. It judges windows one by one (a covered one is no evidence either way) until two kept windows,
+/// no more than 30 kept ones apart, were made late by the hold itself (OD509).
 fn the_real_time_latency_check_fails_when_the_kernel_is_late() -> Outcome {
     // (with one hart the detector counts that hart alone as a pause, and there is no other to send the hold from; a kernel that
     // plants nothing has no control)
     if job_use(root_job()?, R::Processors)?.0 < 2 || plant_delay(0, 0) == 0 {
         return Ok(());
     }
-    let mut last = (0, 0);
-    let mut gave_up = 0;
-    for _ in 0..5 {
-        match worst_lateness_us(40, true) {
-            Ok((_, second)) => {
-                let retaken = RT_RETAKEN.load(Ordering::SeqCst);
-                if second > RT_BOUND_US && retaken == 0 {
-                    return Ok(());
-                }
-                last = (second, retaken);
-            }
-            Err(_) => gave_up += 1,
-        }
-    }
-    let (second, retaken) = last;
-    Err(detail(&alloc::format!(
-        "a hart held 10 ms in every 14 by the kernel never failed the latency bound with no window excused (last: second worst {second} us, {retaken} windows taken again; {gave_up} tries ended early)"
-    )))
+    let (_, second) = worst_lateness_us(40, true)?;
+    let held = RT_HELD_LATE.load(Ordering::SeqCst);
+    // (said on a pass too: a detector that came to excuse more would show in the windows judged)
+    println!(
+        "planted control: {} windows kept, {} taken again",
+        RT_KEPT.load(Ordering::SeqCst),
+        RT_RETAKEN.load(Ordering::SeqCst)
+    );
+    ensure!(
+        held >= RT_PLANTED_WANTED && second > RT_BOUND_US,
+        "{}a hart held 10 ms in every 14 by the kernel did not fail the latency bound: {held} of the {RT_PLANTED_WANTED} windows wanted were made late by the hold and kept, of {} kept (second worst {second} us){}",
+        // (too few windows for the check itself to have said anything: not a verdict on the kernel or the detector)
+        if RT_KEPT.load(Ordering::SeqCst) < RT_SAMPLES {
+            "not judged: "
+        } else {
+            ""
+        },
+        RT_KEPT.load(Ordering::SeqCst),
+        rt_pauses_said()
+    );
+    Ok(())
 }
 
 // --- Timer slack has no maximum, and a thread sets its own (T363, VID6, OD406) ---------------------------------------------------------
@@ -77160,6 +77215,42 @@ fn scheduling_calls_obey_the_jobs_priority_limit() -> Outcome {
     Ok(())
 }
 
+/// Frame pointers (`libc/tests/c/trace.c`): a walk from a handler's context, raised and interrupting a loop, names the callers; a chain that
+/// leads nowhere ends the walk.
+fn a_walk_of_frame_records_names_the_callers() -> Outcome {
+    let (code, out) = ctest_case_out(&[b"ctest", b"trace"], u64::MAX, None, true, true)?;
+    if code != 0 || !out.ends_with(b"\ntrace: 0 failures\n") {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "ctest trace");
+    Ok(())
+}
+
+/// A panic three calls deep in a user program: its exit code here, and its `##TRACE` line, which `scripts/os_boot_test.py` names and checks (and
+/// without which it fails the boot).
+fn a_panic_prints_a_backtrace() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let image =
+        rt::spawn::read_bytes(bi, off, len).ok_or_else(|| detail("read the hello image"))?;
+    let startup = Startup::with(&[b"hello", b"trace"], &[], &[], &[])
+        .unwrap()
+        .encode_inline()
+        .map_err(|_| msg_at(line!()))?;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let p = rt::spawn::spawn_in(&image, &startup, &[], j).map_err(|_| msg_at(line!()))?;
+    wait_ended(p, 30_000)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        101,
+        "the panic's exit code"
+    );
+    sys::handle_close(p);
+    sys::handle_close(j);
+    Ok(())
+}
+
 /// SGN4, SGN8, SGN12: the Open POSIX Test Suite's signal cases (`pts.signals.list`), each in a forked child: every one passes, by its own
 /// verdict. They run in two halves (every other case), each a test of its own in its own boot (TESTING.md, Budgets); `ran` is the number of
 /// cases of the half, so that a case lost from the list or the build fails.
@@ -85706,6 +85797,8 @@ pub fn app_main() -> i32 {
             scheduling_calls_obey_the_jobs_priority_limit,
         ),
         ("open_posix_scheduling_cases_pass", open_posix_scheduling_cases_pass),
+        ("a_walk_of_frame_records_names_the_callers", a_walk_of_frame_records_names_the_callers),
+        ("a_panic_prints_a_backtrace", a_panic_prints_a_backtrace),
         ("alarm_stops_a_loop", alarm_stops_a_loop),
         ("a_step_of_the_clock_wakes_an_absolute_sleeper_on_time", a_step_of_the_clock_wakes_an_absolute_sleeper_on_time),
         ("the_wall_clock_costs_no_system_call", the_wall_clock_costs_no_system_call),

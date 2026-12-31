@@ -46,6 +46,8 @@ pub mod spawn;
 pub mod startup;
 pub mod svc;
 pub mod tls;
+/// A backtrace by frame pointers.
+pub mod trace;
 
 /// The debug resource this process holds (HD4): `sys::debug_write` and `sys::debug_stat` use it. A program gets it from its startup message
 /// (`Role::Debug`), and the kernel's `init` and test harness are started with one in theirs (AC1); without one the two calls are refused and print nothing.
@@ -2706,9 +2708,9 @@ global_asm!(
     .section .text._start
     .globl _start
 _start:
-    call rt_start
-1:
-    j 1b
+    li s0, 0            # (the end of every walk of frame records, `trace.rs`)
+    li ra, 0
+    tail rt_start
 "#
 );
 
@@ -2784,8 +2786,34 @@ pub fn start_arg() -> usize {
     tls::current().map_or(0, |t| unsafe { (*t.as_ptr()).start_arg })
 }
 
+/// `##TRACE`: the return addresses from here out, as addresses in the program's file. `start` and `main` say which file it is
+/// (`scripts/os_boot_test.py` names the functions from it).
+fn print_trace() {
+    use core::fmt::Write as _;
+    extern "C" {
+        static __ehdr_start: u8;
+    }
+    let base = core::ptr::addr_of!(__ehdr_start) as usize;
+    let mut line = Buf::<{ 32 * 20 }>::new();
+    let _ = write!(
+        line,
+        "##TRACE rt_start={:#x} app_main={:#x}",
+        (rt_start as *const () as usize).wrapping_sub(base),
+        (app_main as *const () as usize).wrapping_sub(base)
+    );
+    let mut n = 0;
+    trace::walk(trace::frame_pointer(), &mut |ra| {
+        if n < 24 {
+            let _ = write!(line, " {:#x}", ra.wrapping_sub(base));
+            n += 1;
+        }
+    });
+    println!("{}", core::str::from_utf8(line.as_bytes()).unwrap_or(""));
+}
+
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     println!("##PANIC user program: {}", info);
+    print_trace();
     sys::exit(101)
 }

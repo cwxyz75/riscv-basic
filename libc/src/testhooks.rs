@@ -315,3 +315,122 @@ pub(crate) fn linger_now() {
     unsafe { (LINGER_ENTERED.load(Ordering::SeqCst) as *mut c_int).write_volatile(1) };
     drop(held);
 }
+
+/// The return addresses of a walk (`rt::trace`) from the record at `s0`, of code whose `ra` was that (0: none held), into `out`. How many.
+///
+/// # Safety
+/// `out` has room for `max` words.
+#[no_mangle]
+pub unsafe extern "C" fn __os_test_walk(
+    ra: usize,
+    s0: usize,
+    out: *mut usize,
+    max: c_int,
+) -> c_int {
+    let mut n = 0;
+    rt::trace::walk_from(ra, s0, &mut |a| {
+        if n < max {
+            // SAFETY: the caller's.
+            unsafe { *out.add(n as usize) = a };
+            n += 1;
+        }
+    });
+    n
+}
+
+static WALK_ENTERED: AtomicUsize = AtomicUsize::new(0);
+static WALK_GO: AtomicUsize = AtomicUsize::new(0);
+static WALK_QUEUED: AtomicUsize = AtomicUsize::new(0);
+
+/// The next walk (`exit`, `fflush(NULL)`) that finds a stream busy sets `*entered` and waits for `*go`, before it queues or (`queued`)
+/// after it has and before it sleeps, for 10 s at most. It spins: a sleep would take the interrupt a holder sends.
+///
+/// # Safety
+/// Both stay valid until then.
+#[no_mangle]
+pub unsafe extern "C" fn __os_walk_hold(entered: *mut c_int, go: *const c_int, queued: c_int) {
+    WALK_QUEUED.store(queued as usize, Ordering::SeqCst);
+    WALK_GO.store(go as usize, Ordering::SeqCst);
+    WALK_ENTERED.store(entered as usize, Ordering::SeqCst);
+}
+
+pub(crate) fn at_walk_queue(queued: bool) {
+    if WALK_QUEUED.load(Ordering::SeqCst) != usize::from(queued) {
+        return;
+    }
+    let entered = WALK_ENTERED.swap(0, Ordering::SeqCst) as *mut c_int;
+    if entered.is_null() {
+        return;
+    }
+    let go = WALK_GO.load(Ordering::SeqCst) as *const c_int;
+    // SAFETY: the hook's caller keeps both valid.
+    unsafe { entered.write_volatile(1) };
+    let until = sys::clock_get() + 10_000;
+    // SAFETY: as above.
+    while unsafe { go.read_volatile() } == 0 && sys::clock_get() < until {
+        core::hint::spin_loop();
+    }
+}
+
+static DRAIN_SIGNAL: AtomicUsize = AtomicUsize::new(0);
+
+/// The next walk that was woken gets `sig` for its thread, with an interrupt, just before it takes the pending interrupt off.
+#[no_mangle]
+pub extern "C" fn __os_drain_signal(sig: c_int) {
+    DRAIN_SIGNAL.store(sig as usize, Ordering::SeqCst);
+}
+
+pub(crate) fn at_drain() {
+    let sig = DRAIN_SIGNAL.swap(0, Ordering::SeqCst) as c_int;
+    if sig != 0 {
+        interrupt_self(sig);
+    }
+}
+
+fn interrupt_self(sig: c_int) {
+    let me = crate::sig::me();
+    crate::sig::send_quiet(me, sig);
+    me.poke.swap(1, Ordering::SeqCst);
+    sys::thread_interrupt(me.handle.load(Ordering::SeqCst));
+}
+
+/// Whether an interrupt is pending for the calling thread (it is taken).
+#[no_mangle]
+pub extern "C" fn __os_take_interrupt() -> c_int {
+    let never = core::sync::atomic::AtomicU32::new(0);
+    let r = sys::futex_wait(never.as_ptr(), 0, 1);
+    c_int::from(r.status() == Some(rt::abi::status::Status::Interrupted))
+}
+
+/// How the calling thread's handlers reached it: how many run on frames the signal thread pushed (times 256) and how many the thread runs
+/// itself, in a wait or on its way out of the library.
+#[no_mangle]
+pub extern "C" fn __os_handler_path() -> c_int {
+    let me = crate::sig::me();
+    (me.frames.load(Ordering::Relaxed) * 256 + me.nest.load(Ordering::Relaxed)) as c_int
+}
+
+static HAND_OVER_OF: AtomicUsize = AtomicUsize::new(0);
+static HAND_OVER_SIGNAL: AtomicUsize = AtomicUsize::new(0);
+
+/// The calling thread's next hand-over of a priority-inheritance lock that has a sleeper finds `sig` sent to the thread and goes on as
+/// after a kernel call that answered INTERRUPTED (which takes sixteen lost swaps of the word to happen for real).
+#[no_mangle]
+pub extern "C" fn __os_hand_over_signal(sig: c_int) {
+    HAND_OVER_SIGNAL.store(sig as usize, Ordering::SeqCst);
+    HAND_OVER_OF.store(crate::sig::me() as *const _ as usize, Ordering::SeqCst);
+}
+
+pub(crate) fn at_hand_over() -> bool {
+    let mine = crate::sig::me() as *const _ as usize;
+    let hit = HAND_OVER_OF
+        .compare_exchange(mine, 0, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok();
+    if hit {
+        crate::sig::send_quiet(
+            crate::sig::me(),
+            HAND_OVER_SIGNAL.load(Ordering::SeqCst) as c_int,
+        );
+    }
+    hit
+}
