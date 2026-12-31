@@ -114,6 +114,9 @@ pub fn ipi_interrupt() -> u32 {
 /// counts only a wake that the hold itself kept from its thread.
 pub static LATE_PLANT_ENDED_NS: AtomicU64 = AtomicU64::new(0);
 
+/// How many spinners have said they reached their spin (`debug_stat` 455; only ever counts up).
+pub static SPINNERS_READY: AtomicU64 = AtomicU64::new(0);
+
 /// How long `IPI_LATE_PLANT` holds its handler (6 ms unless a test says otherwise).
 pub static LATE_PLANT_NS: AtomicU64 = AtomicU64::new(LATE_PLANT_DEFAULT_NS);
 pub const LATE_PLANT_DEFAULT_NS: u64 = 6_000_000;

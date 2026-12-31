@@ -1923,27 +1923,70 @@ fn a_payer_of_a_dying_list_keeps_the_collector_busy() -> Result<(), String> {
     Ok(())
 }
 
+/// How many 1 ms sleeps `user_threads_run_in_parallel` waits for both spinners to reach their spin (a failure, not a hang).
+const SPINNER_WAIT_TICKS: u32 = 2_000;
+
+/// Wait until two more spinners than `before` have said they reached their spin (a frame of its own).
+#[inline(never)]
+fn wait_for_two_spinners(before: u64) -> bool {
+    for _ in 0..SPINNER_WAIT_TICKS {
+        if smp::SPINNERS_READY.load(Ordering::SeqCst) >= before + 2 {
+            return true;
+        }
+        thread::sleep_ns(MS);
+    }
+    false
+}
+
 /// Two user processes, free to run anywhere, spin in user mode: at some moment two harts were in
 /// user mode at the same time (the kernel counts the harts in user mode; recorded hart ids would
-/// only show migration).
+/// only show migration). The window starts when both have said they are at their spin (`debug_stat`
+/// 455): before it a process demand-faults its start-up pages, and on a loaded host that took more
+/// than the whole window (T284: `a` still in one page fault 58 ms after taking it).
 fn user_threads_run_in_parallel() -> Result<(), String> {
     use crate::user;
     let n = smp::started();
     if n < 2 {
         return Ok(());
     }
+    let before = smp::SPINNERS_READY.load(Ordering::SeqCst);
+    let spinners = start_two_spinners()?;
+    let ready = wait_for_two_spinners(before);
     user::reset_user_mode_high_water();
-    let a = user::start(user::CRASH_ELF, 15);
-    let b = user::start(user::CRASH_ELF, 15);
-    let (a, b) = (
-        a.map_err(|e| format!("{e:?}"))?,
-        b.map_err(|e| format!("{e:?}"))?,
-    );
     thread::sleep_ns(80 * MS);
     let high = user::max_harts_in_user_mode();
-    for (pid, tid) in [a, b] {
+    for (pid, tid, _end) in spinners {
         user::end_process(pid, -7);
         user::finish(pid, tid);
+    }
+    judge_parallel(ready, high)
+}
+
+/// One spinner of `user_threads_run_in_parallel` (a frame of its own), with the kernel's end of its startup channel, which lives as long as it does.
+#[inline(never)]
+fn start_spinner() -> Result<(u64, kcore::sched::Tid, crate::user::KernelEnd), String> {
+    crate::user::start_with_roots(crate::user::CRASH_ELF, 3100).map_err(|e| format!("{e:?}"))
+}
+
+/// Both spinners; if the second cannot start, the first is ended.
+#[inline(never)]
+fn start_two_spinners() -> Result<[(u64, kcore::sched::Tid, crate::user::KernelEnd); 2], String> {
+    let first = start_spinner()?;
+    match start_spinner() {
+        Ok(second) => Ok([first, second]),
+        Err(e) => {
+            crate::user::end_process(first.0, -7);
+            crate::user::finish(first.0, first.1);
+            Err(e)
+        }
+    }
+}
+
+/// The verdict of `user_threads_run_in_parallel` (a frame of its own).
+#[inline(never)]
+fn judge_parallel(ready: bool, high: usize) -> Result<(), String> {
+    if !ready {
+        return Err("a spinner never reached its spin".into());
     }
     if high < 2 {
         return Err(format!("never more than {high} hart in user mode at once"));

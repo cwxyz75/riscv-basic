@@ -1864,7 +1864,7 @@ fn assert_holds_one(what: &str) {
     }
 }
 
-/// The threads between giving their charge back and ending, and the most there have been at once (debug builds; `debug_stat` 455).
+/// The threads between giving their charge back and ending, and the most there have been at once (debug builds; `debug_stat` 457).
 #[cfg(debug_assertions)]
 static UNCHARGED: AtomicU64 = AtomicU64::new(0);
 #[cfg(debug_assertions)]

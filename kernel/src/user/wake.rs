@@ -135,7 +135,7 @@ fn reap_dead_peers_with(held: Option<&mut FBox<Section>>) {
     if shared.dead_peers_pending(kcore::object::CLOSE_JOB_EXC) == 0 {
         return;
     }
-    // (`debug_stat` 454, a `fault-alloc` kernel's test: the reap is left for a later call of the armed thread's)
+    // (`debug_stat` 456, a `fault-alloc` kernel's test: the reap is left for a later call of the armed thread's)
     #[cfg(feature = "fault-alloc")]
     if crate::heap::faultalloc::reap_left() {
         return;
@@ -356,7 +356,9 @@ pub fn max_harts_in_user_mode() -> usize {
 }
 
 pub fn reset_user_mode_high_water() {
-    USER_MAX.store(USER_NOW.load(Ordering::SeqCst), Ordering::SeqCst);
+    // (cleared first, then raised: a hart that enters between a load of `USER_NOW` and a plain store of it would have its count overwritten)
+    USER_MAX.store(0, Ordering::SeqCst);
+    USER_MAX.fetch_max(USER_NOW.load(Ordering::SeqCst), Ordering::SeqCst);
 }
 
 /// The `time` counter when a whole process last began to end (the kill-latency test).

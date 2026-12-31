@@ -1020,7 +1020,7 @@ pub mod faultalloc {
         NO_SECTION.load(Relaxed) == crate::thread::current().saturating_add(1)
     }
 
-    /// `debug_stat` 454 (HR2), `nth` above 0: a pending reap of a dead peer is left by every call until the calling thread's `nth` meeting of it while it
+    /// `debug_stat` 456 (HR2), `nth` above 0: a pending reap of a dead peer is left by every call until the calling thread's `nth` meeting of it while it
     /// holds a full section, which makes it and disarms. 0 disarms. Whether a reap has been made since the arming. So that a test can have the reaps
     /// met where a thread must not take a second section.
     pub fn set_reap(nth: u64) -> bool {

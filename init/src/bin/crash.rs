@@ -297,6 +297,16 @@ pub fn app_main() -> i32 {
             rt::sys::channel_write(rt::BOOTSTRAP, buf.as_ptr(), r.a1, core::ptr::null(), 0);
             return 3;
         }
+        3100 => {
+            // T284 (`user_threads_run_in_parallel`): say that the spin is reached (`debug_stat` 455), then spin as 15 does
+            if let Ok(env) = rt::startup::read() {
+                rt::roots::take_from(&env);
+            }
+            rt::sys::debug_stat(455);
+            loop {
+                core::hint::spin_loop();
+            }
+        }
         15 => {
             // spin forever in user mode (only a kill ends this)
             loop {

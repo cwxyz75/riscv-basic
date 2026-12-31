@@ -50888,7 +50888,7 @@ fn short_of_room_with_garbage(before: u64) -> Outcome {
     Ok(())
 }
 
-/// HR2 (OD511): a creation that is short of room lends a slice of the collector's work and pays what the slice destroyed **on its own section**. A thread
+/// HR2 (OD512): a creation that is short of room lends a slice of the collector's work and pays what the slice destroyed **on its own section**. A thread
 /// is charged for one: a debug kernel stops at a take of a second.
 fn a_creation_short_of_room_takes_no_second_section() -> Outcome {
     settle_collector()?;
@@ -50934,10 +50934,10 @@ extern "C" fn hr2_reply_server(arg: usize) -> ! {
     sys::thread_exit(0)
 }
 
-/// HR2 (OD511): a `channel_call` pays, on the section it holds, what the reap of a dead peer leaves (a job's exception channel whose user end closed,
+/// HR2 (OD512): a `channel_call` pays, on the section it holds, what the reap of a dead peer leaves (a job's exception channel whose user end closed,
 /// with a VMO's handle queued at its kernel end, which the reap releases). `nth` 1: the reap is met where the request has been sent, on the section of the send.
 /// `nth` 2: it is left there and met where the reply, which carries a handle, moves the call from its thread's own section to a full one. A thread is
-/// charged for one section: a debug kernel stops at a take of a second. (`debug_stat` 454 leaves the reap to that place, `fault-alloc` kernels; 444 sends
+/// charged for one section: a debug kernel stops at a take of a second. (`debug_stat` 456 leaves the reap to that place, `fault-alloc` kernels; 444 sends
 /// the call by the full path.)
 fn call_meets_a_reap(nth: u64) -> Outcome {
     if sweep_stat(203, 0) == 0 {
@@ -50957,7 +50957,7 @@ fn call_meets_a_reap(nth: u64) -> Outcome {
         "a handle queued at the kernel's end"
     );
     let full_path = sys::debug_stat2(444, 1) == 0;
-    let armed = sys::debug_stat2(454, nth);
+    let armed = sys::debug_stat2(456, nth);
     sys::handle_close(exc);
     let mut reply = [0u8; 8];
     let mut got = [0u64; 1];
@@ -50973,7 +50973,7 @@ fn call_meets_a_reap(nth: u64) -> Outcome {
         deadline: sys::clock_get() + 5_000_000_000,
     };
     let r = sys::channel_call(client, &args);
-    let made = sys::debug_stat2(454, 0);
+    let made = sys::debug_stat2(456, 0);
     sys::debug_stat2(444, 0);
     ensure_eq!(st(r), Some(S::Ok), "the call");
     wait_signal(t, sig::TERMINATED, SLOW_MS, "the server ended")?;
@@ -70555,7 +70555,7 @@ fn a_thread_joined_at_its_jobs_limit_can_be_made_again() -> Outcome {
 }
 
 /// HR2 (INVARIANTS J15): the threads that have given their charge back and not ended are at most one a hart, however many end at once (a debug kernel
-/// also stops if one is switched out; `debug_stat` 455 is the most there have been).
+/// also stops if one is switched out; `debug_stat` 457 is the most there have been).
 fn threads_that_end_together_are_uncharged_one_a_hart_at_most() -> Outcome {
     const N: usize = 64;
     let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
@@ -70571,7 +70571,7 @@ fn threads_that_end_together_are_uncharged_one_a_hart_at_most() -> Outcome {
         sys::handle_close(t);
     }
     sys::handle_close(gate);
-    let peak = sys::debug_stat(455);
+    let peak = sys::debug_stat(457);
     if peak == 0 {
         println!("suite: skipped, no count of uncharged threads in a release kernel");
         return Ok(());

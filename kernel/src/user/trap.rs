@@ -1264,8 +1264,8 @@ fn view_counter(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
         406 => Some(kcore::swap::entry_state()),
         // (OLF3) the preemption points between two slices of the teardowns' handle drains since boot
         379 => Some(super::lifecycle::DRAIN_POINTS.load(Ordering::Relaxed)),
-        // (HR2) 455: the most threads there have been at once with their charge given back and not ended (debug builds; else 0)
-        455 => Some(crate::thread::uncharged_peak()),
+        // (HR2) 457: the most threads there have been at once with their charge given back and not ended (debug builds; else 0)
+        457 => Some(crate::thread::uncharged_peak()),
         // (STR14) 413: the hold nodes of the donation graph made and not retired (a file's append hold, a stream's seek hold: one each, made with the record and retired after it)
         413 => Some(crate::thread::hold_nodes_live() as u64),
         // (KLIM8, T278) 387: the processes on their way out that the leak report lists now (one line each)
@@ -1476,6 +1476,11 @@ fn debug_stat_value(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> u64 {
         let at = crate::iommu::vector_route(objs, p.handles, a[2]);
         return at.unwrap_or(u64::MAX);
     }
+    // 455 (T284): a test's spinner says it has reached its spin; counts up and answers 0.
+    if a[1] == 455 {
+        crate::smp::SPINNERS_READY.fetch_add(1, Ordering::SeqCst);
+        return 0;
+    }
     // 216 to 218 (T284, test kernels and the release-suite kernel; a release kernel answers 0 and does nothing). 216: whether a pause of
     // the host covered the window from `a2` (nanoseconds on the clock `clock_ns` reads) to now for a test whose bound is `a3`
     // microseconds (two harts took a timer interrupt more than `a3` late inside it, `kcore::pause::covering`, or one hart was shown not to
@@ -1609,9 +1614,9 @@ fn fault_alloc_stat(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
             crate::heap::faultalloc::test_knob(a[2]);
             return Some(0);
         }
-        // (HR2) 454: `a2` = n leaves a pending reap to the calling thread's nth meeting of it with a section held; 0 disarms, 1 if it was made
+        // (HR2) 456: `a2` = n leaves a pending reap to the calling thread's nth meeting of it with a section held; 0 disarms, 1 if it was made
         // (`faultalloc::set_reap`)
-        454 => {
+        456 => {
             return Some(u64::from(crate::heap::faultalloc::set_reap(a[2])));
         }
         // (WN6) 449: every class-R allocation is refused from the calling thread's next `channel_call` wake on
