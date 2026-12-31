@@ -1,0 +1,260 @@
+/* `ctest sched full|capped` (SCHED-SMP-SPEC 5.9): the scheduling calls of the C library. `full` runs in a job with no limit on priority, `capped` in one
+ * whose highest priority is 20, as every program the launcher starts is: there every real-time policy is EPERM. What the calls report is what
+ * `object_get_info` reads of the thread, so a call that did not reach the kernel fails a line. The Open POSIX cases of the same calls run with
+ * `ctest pts sched`; what is here is what they do not look at. */
+#include <errno.h>
+#include <pthread.h>
+#include <sched.h>
+#include <semaphore.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+int sched_test(int argc, char **argv);
+
+static int failures;
+static void check(const char *what, int ok) {
+    if (!ok) failures++;
+    printf("%s: %s\n", ok ? "ok" : "FAIL", what);
+    fflush(stdout);
+}
+
+/* The calling thread runs as `policy` at `priority`, by the thread's own call and by the process's. */
+static int runs_as(pthread_t t, int policy, int priority) {
+    int p = -1;
+    struct sched_param sp = {-1};
+    return pthread_getschedparam(t, &p, &sp) == 0 && p == policy && sp.sched_priority == priority;
+}
+
+static int set(pthread_t t, int policy, int priority) {
+    struct sched_param sp = {priority};
+    return pthread_setschedparam(t, policy, &sp);
+}
+
+static int fails_with(int r, int e) { return r == -1 && errno == e; }
+
+static void arguments(void) {
+    struct sched_param sp = {0};
+    struct timespec ts;
+    check("the ranges of the policies",
+          sched_get_priority_min(SCHED_OTHER) == 0 && sched_get_priority_max(SCHED_OTHER) == 0 && sched_get_priority_min(SCHED_FIFO) == 1
+              && sched_get_priority_max(SCHED_FIFO) == 32 && sched_get_priority_min(SCHED_RR) == 1 && sched_get_priority_max(SCHED_RR) == 32);
+    check("no range for a policy that is not one", fails_with(sched_get_priority_min(99), EINVAL) && fails_with(sched_get_priority_max(-1), EINVAL));
+    check("a program starts in the normal policy", runs_as(pthread_self(), SCHED_OTHER, 0) && sched_getscheduler(0) == SCHED_OTHER
+              && sched_getscheduler(getpid()) == SCHED_OTHER && sched_getparam(0, &sp) == 0 && sp.sched_priority == 0);
+    check("the normal policy can always be set", set(pthread_self(), SCHED_OTHER, 0) == 0 && pthread_setschedprio(pthread_self(), 0) == 0);
+    check("a priority that is not the policy's is EINVAL",
+          set(pthread_self(), SCHED_OTHER, 1) == EINVAL && set(pthread_self(), SCHED_FIFO, 0) == EINVAL && set(pthread_self(), SCHED_RR, 33) == EINVAL
+              && set(pthread_self(), 99, 1) == EINVAL && pthread_setschedprio(pthread_self(), 1) == EINVAL);
+    sp.sched_priority = 1;
+    check("a negative pid is EINVAL", fails_with(sched_setscheduler(-1, SCHED_FIFO, &sp), EINVAL) && fails_with(sched_getscheduler(-1), EINVAL));
+    check("a pid of no process is ESRCH", fails_with(sched_setscheduler(99999, SCHED_FIFO, &sp), ESRCH) && fails_with(sched_getparam(99999, &sp), ESRCH));
+    check("the slice of a normal thread is 10 ms", sched_rr_get_interval(0, &ts) == 0 && ts.tv_sec == 0 && ts.tv_nsec == 10000000);
+    check("sysconf has the options", sysconf(_SC_PRIORITY_SCHEDULING) == 200809L && sysconf(_SC_THREAD_PRIORITY_SCHEDULING) == 200809L);
+}
+
+static void attributes(void) {
+    pthread_attr_t a;
+    int inherit = -1, policy = -1, scope = -1;
+    struct sched_param sp = {-1};
+    pthread_attr_init(&a);
+    check("an attribute object inherits, in the normal policy",
+          pthread_attr_getinheritsched(&a, &inherit) == 0 && inherit == PTHREAD_INHERIT_SCHED && pthread_attr_getschedpolicy(&a, &policy) == 0
+              && policy == SCHED_OTHER && pthread_attr_getschedparam(&a, &sp) == 0 && sp.sched_priority == 0
+              && pthread_attr_getscope(&a, &scope) == 0 && scope == PTHREAD_SCOPE_SYSTEM);
+    sp.sched_priority = 3;
+    check("a priority is checked against the object's policy", pthread_attr_setschedparam(&a, &sp) == EINVAL);
+    check("policy, priority and inheritance are kept",
+          pthread_attr_setschedpolicy(&a, SCHED_RR) == 0 && pthread_attr_setschedparam(&a, &sp) == 0
+              && pthread_attr_setinheritsched(&a, PTHREAD_EXPLICIT_SCHED) == 0 && pthread_attr_getschedpolicy(&a, &policy) == 0 && policy == SCHED_RR
+              && (sp.sched_priority = 0, pthread_attr_getschedparam(&a, &sp) == 0) && sp.sched_priority == 3
+              && pthread_attr_getinheritsched(&a, &inherit) == 0 && inherit == PTHREAD_EXPLICIT_SCHED);
+    check("what is not a policy, an inheritance or a scope is refused",
+          pthread_attr_setschedpolicy(&a, 99) == EINVAL && pthread_attr_setinheritsched(&a, 99) == EINVAL && pthread_attr_setscope(&a, 99) == EINVAL
+              && pthread_attr_setscope(&a, PTHREAD_SCOPE_PROCESS) == ENOTSUP && pthread_attr_setscope(&a, PTHREAD_SCOPE_SYSTEM) == 0);
+    pthread_attr_destroy(&a);
+}
+
+static volatile int ran;
+static void *mark(void *arg) {
+    (void)arg;
+    ran = 1;
+    return NULL;
+}
+
+/* A thread made with `policy` at `priority` (explicit), or inheriting (`policy` -1): what it says it runs as is `want_policy`, `want_priority`. */
+struct report {
+    int policy, priority;
+    sem_t done;
+};
+static void *report(void *arg) {
+    struct report *r = arg;
+    struct sched_param sp = {-1};
+    pthread_getschedparam(pthread_self(), &r->policy, &sp);
+    r->priority = sp.sched_priority;
+    sem_post(&r->done);
+    return NULL;
+}
+
+static int made(int policy, int priority, int want_policy, int want_priority) {
+    pthread_attr_t a;
+    pthread_t t;
+    struct report r = {.policy = -1};
+    pthread_attr_init(&a);
+    if (policy >= 0) {
+        struct sched_param sp = {priority};
+        pthread_attr_setinheritsched(&a, PTHREAD_EXPLICIT_SCHED);
+        pthread_attr_setschedpolicy(&a, policy);
+        pthread_attr_setschedparam(&a, &sp);
+    }
+    sem_init(&r.done, 0, 0);
+    if (pthread_create(&t, &a, report, &r) != 0) return 0;
+    sem_wait(&r.done);
+    pthread_join(t, NULL);
+    return r.policy == want_policy && r.priority == want_priority;
+}
+
+/* What a forked child runs as, and that it cannot set its parent's. */
+static int forked(int want_policy, int want_priority) {
+    fflush(stdout);
+    pid_t parent = getpid();
+    pid_t pid = fork();
+    if (pid == 0) {
+        struct sched_param sp = {1};
+        int ok = runs_as(pthread_self(), want_policy, want_priority) && fails_with(sched_setscheduler(parent, SCHED_OTHER, &sp), EINVAL)
+                 && (sp.sched_priority = 0, fails_with(sched_setscheduler(parent, SCHED_OTHER, &sp), EPERM))
+                 && fails_with(sched_getscheduler(parent), EPERM);
+        _exit(ok ? 0 : 1);
+    }
+    int st = 0;
+    return pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+static void capped(void) {
+    struct sched_param sp = {1};
+    check("a real-time policy the job does not allow is EPERM", set(pthread_self(), SCHED_FIFO, 1) == EPERM && set(pthread_self(), SCHED_RR, 32) == EPERM);
+    check("by the process's calls too", fails_with(sched_setscheduler(0, SCHED_FIFO, &sp), EPERM) && fails_with(sched_setscheduler(getpid(), SCHED_RR, &sp), EPERM));
+    check("and the thread is as it was", runs_as(pthread_self(), SCHED_OTHER, 0));
+    pthread_attr_t a;
+    pthread_t t = 1;
+    pthread_attr_init(&a);
+    pthread_attr_setinheritsched(&a, PTHREAD_EXPLICIT_SCHED);
+    pthread_attr_setschedpolicy(&a, SCHED_FIFO);
+    pthread_attr_setschedparam(&a, &sp);
+    check("a thread asked for at a real-time priority is not made", pthread_create(&t, &a, mark, NULL) == EPERM);
+    /* (at once: the refused thread is gone when the call returns, so the process has one thread and may fork) */
+    check("and leaves the process able to fork", forked(SCHED_OTHER, 0));
+    check("and never ran a line", ran == 0);
+    pthread_attr_setschedpolicy(&a, SCHED_OTHER);
+    check("a priority that is not the attribute's policy's is EINVAL", pthread_create(&t, &a, mark, NULL) == EINVAL);
+    check("a thread of the normal policy is made", made(SCHED_OTHER, 0, SCHED_OTHER, 0));
+}
+
+static sem_t go, back;
+static pthread_t first;
+static void *changes_the_first(void *arg) {
+    struct sched_param sp = {0};
+    int *ok = arg;
+    *ok = set(first, SCHED_FIFO, 6) == 0 && runs_as(first, SCHED_FIFO, 6) && sched_getparam(getpid(), &sp) == 0 && sp.sched_priority == 6
+          && (sp.sched_priority = 7, sched_setparam(getpid(), &sp) == 0) && runs_as(first, SCHED_FIFO, 7);
+    return NULL;
+}
+
+static void *waits_to_be_told(void *arg) {
+    int *ok = arg;
+    sem_wait(&go);
+    *ok = runs_as(pthread_self(), SCHED_RR, 4);
+    sem_post(&back);
+    return NULL;
+}
+
+static pthread_mutex_t lent = PTHREAD_MUTEX_INITIALIZER;
+static void *borrows_its_way_in(void *arg) {
+    (void)arg;
+    sem_post(&back);
+    pthread_mutex_lock(&lent);
+    pthread_mutex_unlock(&lent);
+    return NULL;
+}
+
+/* A thread's scheduling does not report what a waiter on its lock lends it. */
+static int not_the_lent_priority(int policy, int priority) {
+    pthread_attr_t a;
+    pthread_t t;
+    struct sched_param sp = {20};
+    pthread_attr_init(&a);
+    pthread_attr_setinheritsched(&a, PTHREAD_EXPLICIT_SCHED);
+    pthread_attr_setschedpolicy(&a, SCHED_FIFO);
+    pthread_attr_setschedparam(&a, &sp);
+    pthread_mutex_lock(&lent);
+    if (pthread_create(&t, &a, borrows_its_way_in, NULL) != 0) return 0;
+    sem_wait(&back);
+    /* (the waiter is above this thread, so it has reached the lock and lent its priority before this thread goes on; the sleep is for the other harts) */
+    struct timespec nap = {0, 20000000};
+    nanosleep(&nap, NULL);
+    int ok = runs_as(pthread_self(), policy, priority);
+    pthread_mutex_unlock(&lent);
+    pthread_join(t, NULL);
+    return ok;
+}
+
+static void full(void) {
+    struct sched_param sp = {0};
+    struct timespec ts;
+    check("FIFO is set and read back", set(pthread_self(), SCHED_FIFO, 1) == 0 && runs_as(pthread_self(), SCHED_FIFO, 1) && sched_getscheduler(0) == SCHED_FIFO);
+    check("a FIFO thread has no slice", sched_rr_get_interval(0, &ts) == 0 && ts.tv_sec == 0 && ts.tv_nsec == 0);
+    check("RR is set and read back", set(pthread_self(), SCHED_RR, 32) == 0 && runs_as(pthread_self(), SCHED_RR, 32) && sched_getscheduler(getpid()) == SCHED_RR);
+    check("the priority alone keeps the policy", pthread_setschedprio(pthread_self(), 5) == 0 && runs_as(pthread_self(), SCHED_RR, 5));
+    check("back to the normal policy", set(pthread_self(), SCHED_OTHER, 0) == 0 && runs_as(pthread_self(), SCHED_OTHER, 0));
+    sp.sched_priority = 2;
+    check("sched_setscheduler answers 0", sched_setscheduler(0, SCHED_FIFO, &sp) == 0 && runs_as(pthread_self(), SCHED_FIFO, 2));
+    sp.sched_priority = 3;
+    check("sched_setparam keeps the policy", sched_setparam(0, &sp) == 0 && runs_as(pthread_self(), SCHED_FIFO, 3));
+    set(pthread_self(), SCHED_OTHER, 0);
+
+    int ok = 0;
+    pthread_t t;
+    first = pthread_self();
+    pthread_create(&t, NULL, changes_the_first, &ok);
+    pthread_join(t, NULL);
+    check("another thread sets the first thread's, by pthread_t and by pid", ok && runs_as(pthread_self(), SCHED_FIFO, 7));
+    set(pthread_self(), SCHED_OTHER, 0);
+
+    sem_init(&go, 0, 0);
+    sem_init(&back, 0, 0);
+    ok = 0;
+    pthread_create(&t, NULL, waits_to_be_told, &ok);
+    pthread_detach(t);
+    int r = set(t, SCHED_RR, 4);
+    int read = runs_as(t, SCHED_RR, 4);
+    sem_post(&go);
+    sem_wait(&back);
+    check("a detached thread's is set and read by another", r == 0 && read && ok);
+
+    check("a thread is made at the priority asked for", made(SCHED_FIFO, 7, SCHED_FIFO, 7) && made(SCHED_RR, 8, SCHED_RR, 8));
+    set(pthread_self(), SCHED_RR, 9);
+    check("a thread inherits its creator's policy and priority", made(-1, 0, SCHED_RR, 9));
+    check("an explicit normal policy is not inherited from a real-time creator", made(SCHED_OTHER, 0, SCHED_OTHER, 0));
+    check("a fork child is scheduled as its parent", forked(SCHED_RR, 9));
+    set(pthread_self(), SCHED_FIFO, 9);
+    check("a FIFO thread's child thread is FIFO", made(-1, 0, SCHED_FIFO, 9));
+    check("a lent priority is not reported to a real-time thread", not_the_lent_priority(SCHED_FIFO, 9));
+    set(pthread_self(), SCHED_OTHER, 0);
+    check("nor to a normal one", not_the_lent_priority(SCHED_OTHER, 0));
+    check("a normal parent's fork child is normal", forked(SCHED_OTHER, 0));
+}
+
+int sched_test(int argc, char **argv) {
+    int all = argc > 2 && strcmp(argv[2], "full") == 0;
+    arguments();
+    attributes();
+    if (all)
+        full();
+    else
+        capped();
+    printf("sched: %d failures\n", failures);
+    return failures != 0;
+}

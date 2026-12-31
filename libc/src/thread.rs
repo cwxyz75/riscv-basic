@@ -18,6 +18,7 @@ pub const EAGAIN: c_int = 11;
 pub const ENOMEM: c_int = 12;
 pub const EBUSY: c_int = 16;
 pub const EINVAL: c_int = 22;
+const ENOTSUP: c_int = 95;
 pub const EDEADLK: c_int = 35;
 pub const EPERM: c_int = 1;
 pub const ETIMEDOUT: c_int = 110;
@@ -106,7 +107,15 @@ pub fn init_main_thread() {
 pub struct Attr {
     stacksize: u64,
     detached: c_int,
+    /// `PTHREAD_INHERIT_SCHED` (0: the creator's scheduling) or `PTHREAD_EXPLICIT_SCHED` (1: `policy` and `priority`).
+    inherit: c_int,
+    policy: c_int,
+    priority: c_int,
 }
+
+const EXPLICIT_SCHED: c_int = 1;
+const SCOPE_SYSTEM: c_int = 0;
+const SCOPE_PROCESS: c_int = 1;
 
 pub type PthreadT = usize;
 
@@ -199,6 +208,9 @@ pub(crate) fn start_detached(
     let attr = Attr {
         stacksize: stack,
         detached: 1,
+        inherit: 0,
+        policy: 0,
+        priority: 0,
     };
     let mut t: PthreadT = 0;
     // SAFETY: a local `pthread_t` and attribute object.
@@ -238,6 +250,19 @@ pub unsafe extern "C" fn pthread_create(
             },
         )
     };
+    // (scheduling the attribute object asks for: a policy and priority that do not go together are refused before anything is made)
+    let explicit = if attr.is_null() || (*attr).inherit != EXPLICIT_SCHED {
+        None
+    } else {
+        let s = crate::sched::Sched {
+            policy: (*attr).policy,
+            priority: (*attr).priority,
+        };
+        if let Err(e) = s.check() {
+            return e;
+        }
+        Some(s)
+    };
     // (KLIM4, OD407 (4): a thread's stack has no maximum but the stack arena's size, and what it costs is the job's quota)
     if size as u64 > rt::abi::user::STACK_ARENA_END - rt::abi::user::STACK_ARENA_BASE {
         return EINVAL;
@@ -269,7 +294,8 @@ pub unsafe extern "C" fn pthread_create(
         arg: t as u64,
         tp: rt::tls::tp_of(t) as u64,
         stack_bytes: size,
-        flags: rt::abi::spawn::SUSPENDED,
+        // (the kernel gives the new thread its creator's priority; the round-robin bit is the library's to pass on)
+        flags: rt::abi::spawn::SUSPENDED | crate::sched::inherited_flags(),
         ..Default::default()
     };
     // room for the thread's entry on `EXITING` (the entries and every thread that will still push), made before it exists
@@ -295,22 +321,21 @@ pub unsafe extern "C" fn pthread_create(
         return EAGAIN;
     }
     let handle = r.a1 as u64;
+    // (asked for and refused, the thread never runs a line of the program: `EPERM` for a priority its job does not allow)
+    if let Some(Err(e)) = explicit.map(|s| crate::sched::set(handle, s)) {
+        (*t).posix.fork_handle = handle;
+        end_unstarted(t, handle);
+        *out = 0;
+        return e;
+    }
     if detached {
         (*t).posix.fork_handle = handle;
     } else {
         let dup = rt::sys::handle_duplicate(handle, rt::abi::rights::Rights::SAME.0);
         if dup.status != 0 {
-            // (the thread exists, suspended, and has to end: it is given an entry that returns, and is left detached to free its own record)
-            (*t).posix.start = Some(abandoned);
-            (*t).posix.state.store(DETACHED, Ordering::SeqCst);
             (*t).posix.fork_handle = handle;
+            end_unstarted(t, handle);
             *out = 0;
-            if rt::sys::thread_resume(handle).status != 0 {
-                // (it ended without running a line: its process is being killed; nothing else holds `t`)
-                OTHER_THREADS.fetch_sub(1, Ordering::SeqCst);
-                rt::sys::handle_close(handle);
-                rt::tls::free_thread(t);
-            }
             return EAGAIN;
         }
         (*t).posix.fork_handle = dup.a1 as u64;
@@ -365,6 +390,59 @@ pub unsafe extern "C" fn pthread_create(
         "pthread_create: thread_resume refused ({resumed})"
     );
     0
+}
+
+/// A thread made SUSPENDED whose creation is given up: it has to end. It is given an entry that returns, and is left detached to free its own
+/// record; `t`'s `fork_handle` is `handle`.
+unsafe fn end_unstarted(t: *mut Tcb, handle: u64) {
+    (*t).posix.start = Some(abandoned);
+    (*t).posix.state.store(DETACHED, Ordering::SeqCst);
+    if rt::sys::thread_resume(handle).status != 0 {
+        // (it ended without running a line: its process is being killed; nothing else holds `t`)
+        OTHER_THREADS.fetch_sub(1, Ordering::SeqCst);
+        rt::sys::handle_close(handle);
+        rt::tls::free_thread(t);
+    }
+}
+
+/// The first thread's handle, for a call from another thread (made when the first thread was: `sigsend::first_thread`); 0 from the first thread.
+pub(crate) fn first_thread_handle() -> Option<u64> {
+    let first = crate::sig::initial()?;
+    if core::ptr::eq(first, crate::sig::me()) {
+        return Some(0);
+    }
+    match first.handle.load(Ordering::SeqCst) {
+        0 => None,
+        h => Some(h),
+    }
+}
+
+/// The handle to read or set the scheduling of thread `th` by: 0 for the caller, else the thread object's, the first thread's and a detached
+/// thread's included (a detached thread's is the one `fork` waits for, its own until it ends). `None`: `ESRCH`.
+///
+/// # Safety
+/// `th` is 0 or a `pthread_t` whose thread has not been joined, and is not detached and ended.
+pub(crate) unsafe fn sched_handle(th: PthreadT) -> Option<u64> {
+    let t = th as *mut Tcb;
+    if t.is_null() {
+        return None;
+    }
+    if t == tcb() {
+        return Some(0);
+    }
+    if (*t).posix.main {
+        return first_thread_handle();
+    }
+    let state = (*t).posix.state.load(Ordering::SeqCst);
+    if state & EXITED != 0 {
+        return None;
+    }
+    let h = if state & DETACHED != 0 {
+        (*t).posix.fork_handle
+    } else {
+        (*t).posix.handle.load(Ordering::SeqCst)
+    };
+    (h != 0).then_some(h)
 }
 
 /// The thread object's handle: in the TCB before the thread first runs (`pthread_create` resumes it only then), so whoever holds a joinable
@@ -545,7 +623,78 @@ pub unsafe extern "C" fn pthread_attr_init(a: *mut Attr) -> c_int {
     *a = Attr {
         stacksize: 0,
         detached: 0,
+        inherit: 0,
+        policy: 0,
+        priority: 0,
     };
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_setinheritsched(a: *mut Attr, inherit: c_int) -> c_int {
+    if inherit != 0 && inherit != EXPLICIT_SCHED {
+        return EINVAL;
+    }
+    (*a).inherit = inherit;
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_getinheritsched(
+    a: *const Attr,
+    inherit: *mut c_int,
+) -> c_int {
+    *inherit = (*a).inherit;
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_setschedpolicy(a: *mut Attr, policy: c_int) -> c_int {
+    if !(crate::sched::SCHED_OTHER..=crate::sched::SCHED_RR).contains(&policy) {
+        return EINVAL;
+    }
+    (*a).policy = policy;
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_getschedpolicy(a: *const Attr, policy: *mut c_int) -> c_int {
+    *policy = (*a).policy;
+    0
+}
+/// The priority is checked against the object's policy, as glibc's: set the policy first.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_setschedparam(
+    a: *mut Attr,
+    param: *const crate::sched::SchedParam,
+) -> c_int {
+    let s = crate::sched::Sched {
+        policy: (*a).policy,
+        priority: (*param).sched_priority,
+    };
+    if let Err(e) = s.check() {
+        return e;
+    }
+    (*a).priority = s.priority;
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_getschedparam(
+    a: *const Attr,
+    param: *mut crate::sched::SchedParam,
+) -> c_int {
+    (*param).sched_priority = (*a).priority;
+    0
+}
+/// Every thread competes with every other on the machine: `PTHREAD_SCOPE_PROCESS` is `ENOTSUP`, as Linux's.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_setscope(_a: *mut Attr, scope: c_int) -> c_int {
+    match scope {
+        SCOPE_SYSTEM => 0,
+        SCOPE_PROCESS => ENOTSUP,
+        _ => EINVAL,
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_getscope(_a: *const Attr, scope: *mut c_int) -> c_int {
+    *scope = SCOPE_SYSTEM;
     0
 }
 #[no_mangle]
@@ -603,7 +752,6 @@ const OWNER_MASK: u64 = (1 << 62) - 1;
 
 const EOWNERDEAD: c_int = 130;
 const ENOTRECOVERABLE: c_int = 131;
-const ENOTSUP: c_int = 95;
 
 /// A plain (non-PI) mutex's futex word: the low half of its state word (a futex word is 32 bits).
 unsafe fn plain<'a>(m: *mut Mutex_) -> &'a AtomicU32 {

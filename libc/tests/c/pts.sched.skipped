@@ -1,0 +1,13 @@
+# The cases of `pts.sched.list` that `ctest pts sched` does not run, and why: `DIR/NAME` and the reason.
+#
+# test        why
+sched_setparam/25-2 does not compile without the sporadic server option (`#error`), which POSIX makes optional and Linux does not have either
+sched_setparam/25-3 does not compile without the sporadic server option (`#error`)
+sched_setparam/25-4 does not compile without the sporadic server option (`#error`)
+sched_setparam/9-1 needs System V shared memory (`sys/ipc.h`), which the C library does not have
+sched_getparam/6-1 drops to another user to be refused: there is one user here and no `setuid` (access is by capability; the refusal by the job's maximum is `ctest sched capped`'s)
+sched_getscheduler/7-1 drops to another user to be refused: there is one user here and no `setuid` (access is by capability; the refusal by the job's maximum is `ctest sched capped`'s)
+sched_setparam/23-6 drops to another user to be refused: there is one user here and no `setuid` (access is by capability; the refusal by the job's maximum is `ctest sched capped`'s)
+sched_setparam/26-1 drops to another user to be refused: there is one user here and no `setuid` (access is by capability; the refusal by the job's maximum is `ctest sched capped`'s)
+sched_setscheduler/17-6 drops to another user to be refused: there is one user here and no `setuid` (access is by capability; the refusal by the job's maximum is `ctest sched capped`'s)
+sched_setscheduler/20-1 drops to another user to be refused: there is one user here and no `setuid` (access is by capability; the refusal by the job's maximum is `ctest sched capped`'s)

@@ -179,3 +179,16 @@ Found and not changed. A program of the system's own (`/bin/ls`, not BusyBox's a
 `/dev/null` ends 1: only a C library program takes a descriptor. `pthread_setschedparam` and `sched_get_priority_min` are not built (SCHED-SMP-SPEC 5.9 maps the
 first to `thread_set_sched`); of the four cases that call them,
 three have no passing Linux verdict and the fourth (`rdlock/2-3`) passes there only by reader preference.
+
+## 2026-12-31: thread scheduling (SCHED-SMP-SPEC 5.9)
+
+Built: `pthread_setschedparam`, `pthread_getschedparam`, `pthread_setschedprio`, `pthread_attr_{set,get}{inheritsched,schedpolicy,schedparam,scope}`,
+`sched_setscheduler`, `sched_getscheduler`, `sched_setparam`, `sched_getparam`, `sched_get_priority_min`, `sched_get_priority_max`, `sched_rr_get_interval`, and a
+`fork` child runs as its parent's thread did. `SCHED_FIFO` and `SCHED_RR` priority 1 to 32 are base priority 32 to 63; `SCHED_OTHER` is the normal band. A
+priority above the job's maximum is `EPERM`. What is reported is the base priority, not a lent one.
+
+Differences from Linux, and what is not built. `SCHED_RR` does not rotate in the real-time band (the kernel stores the bit: T268, T107). Waiters of a plain
+mutex, a condition variable, a semaphore and a read-write lock are not granted by priority (`pthread_rwlock_rdlock/2-3` and `pthread_rwlock_unlock/3-1` fail for
+it). `exec` and `posix_spawn` start a program at its job's ordinary priority, not its caller's. A `sched_*` call naming another process, or a thread id, is
+`EPERM` or `ESRCH`: a process holds no handle to another's thread. The priorities are 1 to 32, not Linux's 1 to 99. There is no `SCHED_BATCH`, `SCHED_IDLE`,
+`SCHED_RESET_ON_FORK`, `nice`, `setpriority`, `posix_spawnattr_setschedparam` or priority-ceiling mutex.
