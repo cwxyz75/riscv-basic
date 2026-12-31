@@ -19,6 +19,10 @@ static volatile sig_atomic_t got;
 static volatile sig_atomic_t order[8];
 static volatile int norder;
 
+static void note_int(int s) {
+    (void)s;
+}
+
 static void on_sig(int s) {
     got = s;
     if (norder < 8) order[norder++] = s;
@@ -403,6 +407,36 @@ int signals_test(int argc, char **argv) {
             if (read(0, &c, 1) == 1) printf("byte %d\n", c);
             fflush(stdout);
         }
+    }
+    /* a process whose parent has ended, in a group of its own with nobody else left (the suite types at its terminal) */
+    if (argc > 3 && strcmp(argv[2], "orphan") == 0) {
+        signal(SIGTTOU, SIG_IGN);
+        if (setpgid(0, 0) != 0) return 1;
+        pid_t middle = fork();
+        if (middle == 0) {
+            pid_t parent = getpid();
+            if (fork() == 0) {
+                sigset_t blocked, old;
+                sigemptyset(&blocked);
+                sigaddset(&blocked, SIGINT);
+                sigprocmask(SIG_BLOCK, &blocked, &old);
+                struct sigaction sa;
+                memset(&sa, 0, sizeof sa);
+                sa.sa_handler = note_int;
+                sigaction(SIGINT, &sa, NULL);
+                while (getppid() == parent) usleep(1000);
+                printf("%s orphan %d ready\n", argv[3], (int)getpid());
+                fflush(stdout);
+                for (;;) {
+                    sigsuspend(&old);
+                    printf("%s orphan got INT\n", argv[3]);
+                    fflush(stdout);
+                }
+            }
+            _exit(0);
+        }
+        waitpid(middle, NULL, 0);
+        _exit(0);
     }
     /* a program and its child, both in the job's group: Ctrl-C ends both */
     if (argc > 2 && strcmp(argv[2], "with-child") == 0) {

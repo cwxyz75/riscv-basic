@@ -13,6 +13,8 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <signal.h>
+#include <time.h>
+#include <setjmp.h>
 #include <unistd.h>
 #include <wchar.h>
 #include <wctype.h>
@@ -527,6 +529,73 @@ int bigwrite_test(void) {
 /* STR26 (item 6): `ctest bigwrite2` writes 1.25 MiB to its standard error, which the suite made a File over a stream of a file the suite serves itself: it gives the leave in part (128 KiB), refuses the rest of the
    first request, and gives all of it to the next. The kernel ends the first call short, with the part; the C library goes on, so `write` returns the whole. With the library's continuation removed the
    count is 128 KiB. */
+int bigwrite2_test(void);
+
+/* T52: `ctest stdiojump` leaves a stream call by `siglongjmp` while it waits for the server's pager, after the kernel has moved part of it: nothing is
+   written twice, and nothing read is lost. The suite serves the file: descriptor 2 to write, 3 to read, and hears on 1 that the jump was made. */
+static sigjmp_buf jump_out;
+static pthread_t jump_of;
+
+static void jump_handler(int sig) {
+    (void)sig;
+    siglongjmp(jump_out, 1);
+}
+
+static void *jumper(void *arg) {
+    (void)arg;
+    struct timespec t = {0, 500000000};
+    nanosleep(&t, 0);
+    pthread_kill(jump_of, SIGUSR1);
+    return 0;
+}
+
+static unsigned char jump_at(long i) { return (unsigned char)(i * 7 + i / 251); }
+
+int stdiojump_test(int reading) {
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_handler = jump_handler;
+    sigaction(SIGUSR1, &a, 0);
+    pthread_t t;
+    jump_of = pthread_self();
+    if (!reading) {
+        /* 4000 bytes at the file's start, then 1000 in the stream's buffer for offset 8000, across two pages the server has not given */
+        static unsigned char head_out[4000], out[1000];
+        for (long i = 0; i < 4000; i++) head_out[i] = jump_at(i);
+        for (long i = 0; i < 1000; i++) out[i] = jump_at(8000 + i);
+        if (write(2, head_out, sizeof head_out) != (ssize_t)sizeof head_out) return 2;
+        if (lseek(2, 8000, SEEK_SET) != 8000) return 15;
+        FILE *f = fdopen(2, "w");
+        if (!f) return 3;
+        if (fwrite(out, 1, sizeof out, f) != sizeof out) return 4;
+        if (pthread_create(&t, 0, jumper, 0)) return 5;
+        if (!sigsetjmp(jump_out, 1)) {
+            fflush(f);
+            return 6;
+        }
+        pthread_join(t, 0);
+        if (write(1, "j", 1) != 1) return 7;
+        return fflush(f) == 0 ? 0 : 8;
+    }
+    unsigned char head[100];
+    if (read(3, head, sizeof head) != (ssize_t)sizeof head) return 9;
+    FILE *r = fdopen(3, "r");
+    if (!r) return 10;
+    volatile long i = sizeof head;
+    volatile int jumped = 0;
+    if (pthread_create(&t, 0, jumper, 0)) return 11;
+    if (sigsetjmp(jump_out, 1)) {
+        jumped = 1;
+        pthread_join(t, 0);
+        if (write(1, "j", 1) != 1) return 12;
+    }
+    while (i < 8192) {
+        if (getc(r) != jump_at(i)) return 13;
+        i++;
+    }
+    return jumped ? 0 : 14;
+}
+
 int bigwrite2_test(void) {
     enum { N = 1280 * 1024 };
     unsigned char *out = malloc(N);

@@ -170,7 +170,7 @@ jobs:
         run: python3 scripts/refused_devices.py --self-test
       - name: The boot harness refuses more harts in flight than the host has cores, and chaos packs its boots to fit (OD183)
         run: python3 scripts/host_cores.py --self-test
-      - run: cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p kshared -p sockshim -p unixshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc
+      - run: cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p kshared -p sockshim -p stdiocore -p unixshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc
       - name: falloc's release-build contract (an insert outside its reserve is an Err, not a panic; FA1)
         run: cargo test -p falloc --release --test insert_reserved
 
@@ -2242,6 +2242,8 @@ jobs:
         run: |
           OS_SMP=2 python3 scripts/s4e_shell_test.py target/os-interactive/riscv64gc-unknown-none-elf/debug/kernel --part 4
           OS_SMP=4 python3 scripts/s4e_shell_test.py target/os-interactive/riscv64gc-unknown-none-elf/debug/kernel --part 4
+      - name: The terminal session scripts, each with its control (the repl image; TESTING.md, "Budgets")
+        run: make os-session-scripts
 
   # If the harness itself changed (scripts/os_boot_test.py or the Makefile), prove it still sees a failure: a kernel built with a
   # deliberate fault must fail the boot test. Its own job, so its minutes do not come out of the smoke job's budget.

@@ -1,0 +1,27 @@
+# The Open POSIX Test Suite's scheduling cases, which `ctest pts sched` runs in the suite (SCHED-SMP-SPEC 5.9), in a job that may set any priority: each
+# passes by its own verdict (an unprivileged Linux host refuses the real-time policies, so it is no oracle). A directory of `conformance/interfaces` a line
+# (every `.c` in it, except those `pts.sched.skipped` names), or one case `DIR/NAME`. Read as `pts.pshared.list` is (`init/build.rs`'s `pts_group`).
+sched_get_priority_max
+sched_get_priority_min
+sched_getparam
+sched_getscheduler
+sched_rr_get_interval
+sched_setparam
+sched_setscheduler
+sched_yield
+pthread_setschedparam
+pthread_getschedparam
+pthread_setschedprio
+pthread_attr_getinheritsched
+pthread_attr_getschedparam
+pthread_attr_getschedpolicy
+pthread_attr_setinheritsched
+pthread_attr_setschedparam
+pthread_attr_setschedpolicy
+pthread_attr_setscope
+# (a `fork` child is scheduled as its parent)
+fork/17-1
+# (the read-write lock cases that need priorities and that writer preference, OD375, answers: LSC3; 2-3 and `pthread_rwlock_unlock/3-1` need a lock that
+# grants by priority, which this one does not)
+pthread_rwlock_rdlock/2-1
+pthread_rwlock_rdlock/2-2

@@ -24169,6 +24169,22 @@ fn a_failed_exec_changes_nothing() -> Outcome {
     exec_case("failed")
 }
 
+/// SGN9: a child that ends while its parent is in an `exec` that fails is reported once, to a sleeping `waitpid` and as one `SIGCHLD`.
+fn a_child_that_ends_during_a_failed_exec_is_reported_once() -> Outcome {
+    exec_case("ending")
+}
+
+/// And with no process server.
+fn a_child_that_ends_during_a_failed_exec_is_reported_once_with_no_process_server() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/exec.expected");
+    let mut want = Vec::new();
+    for line in WANT.lines().filter(|l| l.starts_with("ending:")) {
+        want.extend_from_slice(line.as_bytes());
+        want.push(b'\n');
+    }
+    exec_run("ending-bare", &want)
+}
+
 fn a_vfork_child_that_execs_leaves_its_parent_running() -> Outcome {
     exec_case("vfork")
 }
@@ -25528,6 +25544,73 @@ fn ends_with(job: &[Registered], code: i64) -> Outcome {
 fn alive(job: &[Registered]) -> bool {
     job.iter()
         .all(|p| sys::object_wait(p.process, sig::TERMINATED, 0).status != 0)
+}
+
+/// USER-VIEW-SPEC job control (and Linux): the terminal's signals go to every process of the foreground group, one whose parent has ended among
+/// them, and to none of a group behind it.
+fn the_terminals_signals_reach_a_process_whose_parent_has_ended() -> Outcome {
+    let t = Terminal::start()?;
+    let mut said = Vec::new();
+    let mut orphan = |name: &[u8]| -> Result<(u32, u32), Detail> {
+        let leader = t.program(&[b"orphan", name])?;
+        wait_signal(leader.process, sig::TERMINATED, 5000, "the leader ended")?;
+        let mut want = name.to_vec();
+        want.extend_from_slice(b" orphan ");
+        t.hears(&mut said, &want)?;
+        t.hears(&mut said, b"ready\r\n")?;
+        let at = said
+            .windows(want.len())
+            .position(|w| w == want)
+            .unwrap_or(0)
+            + want.len();
+        let pid = said[at..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .fold(0, |n, b| n * 10 + u32::from(b - b'0'));
+        said.clear();
+        Ok((leader.pid, pid))
+    };
+    let (_, behind) = orphan(b"behind")?;
+    let (group, front) = orphan(b"front")?;
+    // (the hang-up signals the session's leader too: it ignores it, or nothing is left to ask about the orphans with)
+    rt::pid::sets(t.leader.conn, 0, 1 << (22 - 1) | 1, 0).map_err(|e| pid_err(e, line!()))?;
+    let there = |pid| rt::pid::signal(t.leader.conn, pid, 0).is_ok();
+    ensure!(there(behind) && there(front), "both orphans run");
+    rt::pid::tcsetpgrp(t.leader.conn, group, false).map_err(|e| pid_err(e, line!()))?;
+    let mut said = Vec::new();
+    t.type_byte(0x03)?;
+    t.hears(&mut said, b"front orphan got INT")?;
+    let m = proto::console::term::encode(7002, proto::console::term::OP_HANGUP).unwrap();
+    ensure_eq!(
+        st(sys::channel_write(
+            t.term,
+            m.as_ptr(),
+            m.len(),
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "the hang-up"
+    );
+    let until = sys::clock_get() + 5000;
+    while there(front) && sys::clock_get() < until {
+        nap(20)?;
+    }
+    ensure!(
+        !there(front),
+        "the hang-up ended the orphan in the foreground"
+    );
+    nap(200)?;
+    ensure!(there(behind), "and not the one behind");
+    ensure!(
+        !said.windows(6).any(|w| w == b"behind"),
+        "which heard nothing"
+    );
+    rt::pid::signal(t.leader.conn, behind, 9).map_err(|e| pid_err(e, line!()))?;
+    for h in [t.serial, t.ctl, t.term] {
+        sys::handle_close(h);
+    }
+    Ok(())
 }
 
 /// SGN10: the console server holds no process handle and needs none. Whatever handle a message brings it is closed, the retired foreground-set
@@ -46436,6 +46519,200 @@ fn a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in
         ensure_eq!(end, n, "the file is the whole write");
         sys::handle_close(rd);
         for h in [out_mine, v, pager, ch] {
+            sys::handle_close(h);
+        }
+    }
+    Ok(())
+}
+
+/// The byte of `ctest stdiojump`'s files at `i`.
+fn jump_at(i: usize) -> u8 {
+    (i * 7 + i / 251) as u8
+}
+
+/// T52: a stream call left by `siglongjmp` while it waits at a file server's pager, part of it moved: what was written is not written again,
+/// and what was read into the stream's buffer is not lost (`ctest stdiojump`). The suite is the server: it gives the first page, and the second
+/// only once the program says it has jumped.
+fn a_stream_jumped_out_of_at_a_pager_writes_and_reads_each_byte_once() -> Outcome {
+    for reading in [false, true] {
+        let (_p, _root, bi) = start_memfsd()?;
+        let r = ok(sys::pager_create(), "pager_create")?;
+        let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+        let src = ok(sys::vmo_create_flags(1, 0, 0), "vmo_create")?.a1 as u64;
+        let (v, way, fdnum) = if reading {
+            let v = ok(
+                sys::pager_create_vmo(pager, 0x2727, 2 * 4096, 0),
+                "pager_create_vmo",
+            )?
+            .a1 as u64;
+            (v, fdbundle::flags::FILE_READ, 3u32)
+        } else {
+            let v = ok(
+                sys::vmo_create_flags(16, 0, rt::abi::vmo_flags::RESIZABLE),
+                "vmo_create",
+            )?
+            .a1 as u64;
+            ok(sys::vmo_set_content_size(v, 0), "the content size")?;
+            ok(sys::pager_attach_grants(pager, v, 0x2727), "attach")?;
+            (v, fdbundle::flags::FILE_WRITE, 2u32)
+        };
+        // (the source of the pages the pager supplies to a reader)
+        let supply = |page: usize| -> Result<(), Detail> {
+            let mut b = [0u8; 4096];
+            for (i, x) in b.iter_mut().enumerate() {
+                *x = jump_at(page * 4096 + i);
+            }
+            ok(sys::vmo_write(src, 0, b.as_ptr(), 4096), "the source")?;
+            ok(
+                sys::pager_supply(pager, v, (page * 4096) as u64, 4096, src, 0),
+                "supply",
+            )?;
+            Ok(())
+        };
+        if reading {
+            supply(0)?;
+        }
+        let f = ok(
+            sys::file_create(v, u64::from(Rights::SAME.0), 0),
+            "file_create",
+        )?
+        .a1 as u64;
+        let sflags = if reading {
+            rt::abi::stream::READ
+        } else {
+            rt::abi::stream::WRITE
+        };
+        let client = ok(sys::stream_create(f, sflags, 0, 0), "stream_create")?.a1 as u64;
+        sys::handle_close(f);
+        let dummy = ok(sys::channel_create(), "channel_create")?;
+        let (out_mine, out_theirs) = socket()?;
+        let (off, len) = image_entry(bi, b"bin/ctest")?;
+        let image = rt::spawn::ImageRef {
+            vmo: bi,
+            offset: off,
+            len,
+        };
+        let mut w = fdbundle::Writer::new();
+        w.description(
+            0,
+            &[1],
+            &fdbundle::Body::Pipe {
+                way: fdbundle::Way::Duplex,
+            },
+            &[out_theirs],
+        )
+        .map_err(|_| msg_at(line!()))?;
+        w.description(
+            way,
+            &[fdnum],
+            &fdbundle::Body::File { off: 0, path: None },
+            &[dummy.a1 as u64, client],
+        )
+        .map_err(|_| msg_at(line!()))?;
+        let bundle = bundle_channel(w)?;
+        let what: &[u8] = if reading { b"read" } else { b"write" };
+        let s = Startup::with(
+            &[b"ctest", b"stdiojump", what],
+            &[],
+            &[],
+            &[(Role::Descriptors, 0)],
+        )
+        .unwrap();
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        let child = image
+            .spawn(&bytes, &[bundle])
+            .map(track)
+            .map_err(|_| msg_at(line!()))?;
+        // (a writer's first page is asked for by the write before the stream's)
+        if !reading {
+            ensure!(
+                sys::object_wait(ch, sig::READABLE, sys::clock_get() + 5000).status == 0,
+                "the first request"
+            );
+            let (_, o, _, _) = pager_request(ch)?;
+            ensure_eq!(o, 0, "for the first page");
+            ok(sys::pager_grant(pager, v, 0, 4096), "the first page")?;
+            // (the flush: the second page given, the third refused, so that its first call ends short with 192 bytes moved, as
+            // `ctest bigwrite2`'s does; the call after it waits for an answer)
+            for part in 0..2 {
+                ensure!(
+                    sys::object_wait(ch, sig::READABLE, sys::clock_get() + 5000).status == 0,
+                    "the flush's request"
+                );
+                let (_, o, l, _) = pager_request(ch)?;
+                if part == 0 {
+                    ok(sys::pager_grant(pager, v, 4096, 4096), "the second page")?;
+                } else {
+                    ensure_eq!(o, 8192, "then the third");
+                    ok(
+                        sys::pager_fail_grant(pager, v, o, l, S::Quota as i32),
+                        "refused",
+                    )?;
+                }
+            }
+        }
+        // (the second page is owed until the program has jumped out of its wait for it)
+        let mut jumped = [0u8; 1];
+        ensure!(
+            sys::object_wait(out_mine, sig::READABLE, sys::clock_get() + 10_000).status == 0,
+            "the program says it jumped"
+        );
+        ensure_eq!(
+            rt::io::read(out_mine, &mut jumped).ok(),
+            Some(1),
+            "one byte"
+        );
+        ensure_eq!(jumped[0], b'j', "the jump");
+        if reading {
+            supply(1)?;
+        } else {
+            ok(sys::pager_grant(pager, v, 8192, 4096), "the third page")?;
+        }
+        wait_ended(child, 30_000)?;
+        let code = sys::process_exit_code(child).a1 as i64;
+        sys::handle_close(child);
+        ensure_eq!(code, 0, "ctest stdiojump");
+        if !reading {
+            let rd = ok(
+                sys::stream_create(v, rt::abi::stream::READ, 0, 0),
+                "a reader",
+            )?
+            .a1 as u64;
+            let end = ok(
+                sys::stream_seek(rd, rt::abi::stream::SEEK_END, 0),
+                "its end",
+            )?
+            .a1;
+            ensure_eq!(end, 9000, "each byte of the file written once");
+            ok(
+                sys::stream_seek(rd, rt::abi::stream::SEEK_SET, 0),
+                "its start",
+            )?;
+            let mut got = vec![0u8; 9000];
+            let mut n = 0;
+            while n < got.len() {
+                let r = rt::rpc::stream_xfer(
+                    rd,
+                    false,
+                    got[n..].as_mut_ptr(),
+                    got.len() - n,
+                    rt::abi::stream::AT_SEEK,
+                );
+                ensure!(r.status == 0 && r.a1 != 0, "the file is read back");
+                n += r.a1;
+            }
+            ensure!(
+                got.iter().enumerate().all(|(i, &b)| b
+                    == if (4000..8000).contains(&i) {
+                        0
+                    } else {
+                        jump_at(i)
+                    }),
+                "every byte in its place"
+            );
+            sys::handle_close(rd);
+        }
+        for h in [out_mine, v, src, pager, ch] {
             sys::handle_close(h);
         }
     }
@@ -72643,6 +72920,13 @@ fn a_c_programs_asynchronous_signals_are_as_the_hosts() -> Outcome {
         b"run",
         include_str!("../../../libc/tests/c/sigasync.expected"),
     )?;
+    // (with a process server, for its `fork`)
+    children_run(
+        &[b"ctest", b"sigasync", b"fflush", b"registered"],
+        u64::MAX,
+        include_str!("../../../libc/tests/c/sigfflush.expected"),
+        0,
+    )?;
     // (no host oracle: a handler that uses its thread's stream is not async-signal-safe there; here it runs between two calls, never inside)
     ensure_eq!(
         c_stdio_exit(b"handlers")?,
@@ -72890,6 +73174,7 @@ fn ctest_case_bundle(
     }
     // (who is at the other end of a socket is the process server's to say: SGN7)
     let pids = match (args.get(1), args.get(2)) {
+        (Some(&b"exec"), Some(&b"ending-bare")) => None,
         (Some(&b"scm") | Some(&b"exec") | Some(&b"sigrt"), _)
         | (_, Some(&b"abandoned") | Some(&b"lostspawn") | Some(&b"deaf")) => Some(PidRig::start()?),
         _ => None,
@@ -76340,6 +76625,15 @@ fn a_failed_spawn_ends_the_program_the_process_server_holds() -> Outcome {
 
 /// `ctest pts GROUP` in a job with no limits: what it printed.
 fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
+    let mut argv: Vec<&[u8]> = vec![b"ctest", b"pts"];
+    argv.extend_from_slice(group);
+    let (code, got) = run_ctest_printed(&argv, None)?;
+    ensure_eq!(code, 0, "ctest pts exits 0");
+    Ok(got)
+}
+
+/// `ctest` with `argv` in a job with no limits, but for `max_prio` when one is given: its exit code and what it printed.
+fn run_ctest_printed(argv: &[&[u8]], max_prio: Option<u8>) -> Result<(i64, Vec<u8>), Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
     let image = rt::spawn::ImageRef {
@@ -76349,6 +76643,18 @@ fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
     };
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    if let Some(max) = max_prio {
+        ok(
+            sys::job_set_sched(j, max, 0, 1024),
+            "the job's highest priority",
+        )?;
+    }
+    // (the group of `ctest pts`, or what `ctest` was asked to run)
+    let group = match argv {
+        [_, b"pts", rest @ ..] => rest,
+        [_, rest @ ..] => rest,
+        [] => argv,
+    };
     let (out_mine, out_theirs) = socket()?;
     let (_fsd, mut fsroot, _bi) = start_memfsd()?;
     let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
@@ -76359,10 +76665,8 @@ fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
     let tmp = fsroot
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
-    let mut argv: Vec<&[u8]> = vec![b"ctest", b"pts"];
-    argv.extend_from_slice(group);
     let s = Startup::with(
-        &argv,
+        argv,
         &[],
         &[(b"/", 1), (b".", 2), (b"/tmp", 3)],
         &[(Role::Stdout, 0)],
@@ -76370,7 +76674,7 @@ fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
     .unwrap();
     // (the signal cases signal the children they fork: by a process server of the test's own, SGN7)
     let pids = match group.first() {
-        Some(&b"signals") => Some(PidRig::start()?),
+        Some(&b"signals") | Some(&b"sched") => Some(PidRig::start()?),
         _ => None,
     };
     let mut reservation = match &pids {
@@ -76382,7 +76686,7 @@ fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
         Some(r) => {
             give.push(r.take_conn());
             Startup::with(
-                &argv,
+                argv,
                 &[],
                 &[(b"/", 1), (b".", 2), (b"/tmp", 3)],
                 &[(Role::Stdout, 0), (Role::Process, 4)],
@@ -76404,7 +76708,7 @@ fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
     let mut buf = [0u8; 4096];
     // (the groups that run cases side by side say as each starts and ends: said on the console as it comes, so that a case that hangs the
     // run is named by the log; the cases' own output stays out of it)
-    let named = group.first() == Some(&b"signals".as_slice());
+    let named = matches!(group.first(), Some(&b"signals") | Some(&b"sched"));
     let mut said = 0;
     loop {
         match rt::io::read(out_mine, &mut buf) {
@@ -76430,8 +76734,7 @@ fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
     sys::handle_close(root);
     // (without a compiler or the fetched sources `ctest pts` exits 99, which is no pass)
     ensure!(code != 99, "{}", pts_stub());
-    ensure_eq!(code, 0, "ctest pts exits 0");
-    Ok(got)
+    Ok((code, got))
 }
 
 /// Why `ctest pts` exited 99: which of the two things it is built from the build did not have.
@@ -76468,6 +76771,55 @@ fn open_posix_fork_cases_match_the_host() -> Outcome {
         want.lines().count(),
         "the transcript has the host's number of lines"
     );
+    Ok(())
+}
+
+/// SCHED-SMP-SPEC 5.9: the Open POSIX Test Suite's scheduling cases (`pts.sched.list`), each in a forked child, in a job that may set any priority:
+/// every one passes, by its own verdict.
+fn open_posix_scheduling_cases_pass() -> Outcome {
+    let got = run_pts(&[b"sched"])?;
+    let got = core::str::from_utf8(&got).map_err(|_| msg_at(line!()))?;
+    let (mut passed, mut failed) = (0, false);
+    for line in got.lines() {
+        let verdict = line.contains(": exit ") || line.contains(": ended ");
+        failed |= verdict && !line.ends_with(": exit 0");
+        passed += usize::from(verdict);
+    }
+    if failed || passed != SCHED_CASES {
+        for line in got.lines() {
+            println!("{line}");
+        }
+    }
+    ensure!(!failed, "every case passes");
+    ensure_eq!(passed, SCHED_CASES, "every case ran");
+    Ok(())
+}
+
+/// How many cases `pts.sched.list` has, less those `pts.sched.skipped` names.
+const SCHED_CASES: usize = 69;
+
+/// SCHED-SMP-SPEC 5.9: the C library's scheduling calls (`ctest sched`, `libc/tests/c/sched.c`), in a job that may set any priority and in one capped
+/// at 20 as a program the launcher starts is, where a real-time policy is EPERM.
+fn scheduling_calls_obey_the_jobs_priority_limit() -> Outcome {
+    let mut good = true;
+    // (the capped edges are the kernel's word on which levels the policy's priorities are)
+    for (mode, max) in [
+        (b"full".as_slice(), None),
+        (b"capped", Some(20)),
+        (b"cap31", Some(31)),
+        (b"cap32", Some(32)),
+        (b"cap40", Some(40)),
+    ] {
+        let (_, got) = run_ctest_printed(&[b"ctest", b"sched", mode], max)?;
+        let got = core::str::from_utf8(&got).map_err(|_| msg_at(line!()))?;
+        if !got.ends_with("\nsched: 0 failures\n") {
+            good = false;
+            for line in got.lines() {
+                println!("{line}");
+            }
+        }
+    }
+    ensure!(good, "no check fails");
     Ok(())
 }
 
@@ -84199,6 +84551,10 @@ pub fn app_main() -> i32 {
             a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in_part,
         ),
         (
+            "a_stream_jumped_out_of_at_a_pager_writes_and_reads_each_byte_once",
+            a_stream_jumped_out_of_at_a_pager_writes_and_reads_each_byte_once,
+        ),
+        (
             "a_write_to_tmp_is_one_system_call_at_any_offset",
             a_write_to_tmp_is_one_system_call_at_any_offset,
         ),
@@ -85019,6 +85375,11 @@ pub fn app_main() -> i32 {
         ("a_fault_in_the_signal_thread_ends_the_process", a_fault_in_the_signal_thread_ends_the_process),
         ("a_c_programs_fault_handlers_are_as_the_hosts", a_c_programs_fault_handlers_are_as_the_hosts),
         ("open_posix_timer_and_clock_cases_pass", open_posix_timer_and_clock_cases_pass),
+        (
+            "scheduling_calls_obey_the_jobs_priority_limit",
+            scheduling_calls_obey_the_jobs_priority_limit,
+        ),
+        ("open_posix_scheduling_cases_pass", open_posix_scheduling_cases_pass),
         ("alarm_stops_a_loop", alarm_stops_a_loop),
         ("a_step_of_the_clock_wakes_an_absolute_sleeper_on_time", a_step_of_the_clock_wakes_an_absolute_sleeper_on_time),
         ("the_wall_clock_costs_no_system_call", the_wall_clock_costs_no_system_call),
@@ -85248,6 +85609,14 @@ pub fn app_main() -> i32 {
             a_failed_exec_changes_nothing,
         ),
         (
+            "a_child_that_ends_during_a_failed_exec_is_reported_once",
+            a_child_that_ends_during_a_failed_exec_is_reported_once,
+        ),
+        (
+            "a_child_that_ends_during_a_failed_exec_is_reported_once_with_no_process_server",
+            a_child_that_ends_during_a_failed_exec_is_reported_once_with_no_process_server,
+        ),
+        (
             "a_vfork_child_that_execs_leaves_its_parent_running",
             a_vfork_child_that_execs_leaves_its_parent_running,
         ),
@@ -85367,6 +85736,10 @@ pub fn app_main() -> i32 {
         (
             "consoled_holds_no_process_handle",
             consoled_holds_no_process_handle,
+        ),
+        (
+            "the_terminals_signals_reach_a_process_whose_parent_has_ended",
+            the_terminals_signals_reach_a_process_whose_parent_has_ended,
         ),
         (
             "a_two_gib_sparse_vmo_is_mapped_touched_and_given_back",
@@ -87161,7 +87534,9 @@ pub fn app_main() -> i32 {
     // them swap tests that need no machine before them), and the two tests that need the fetched sources (`two_sqlite_writers_keep_the_database_whole` 19 to 22 s on the runner,
     // `open_posix_fork_cases_match_the_host`). The list is in `scripts/os_boot_test.py` too. None of them is a test whose marker the boot script looks for in shard `a`, a lock-census test,
     // a fresh-machine test, or a user of the hello, conformance and fuzzer images.
-    const SHARD_G: [&str; 56] = [
+    const SHARD_G: [&str; 58] = [
+        "scheduling_calls_obey_the_jobs_priority_limit",
+        "open_posix_scheduling_cases_pass",
         "two_sqlite_writers_keep_the_database_whole",
         "open_posix_fork_cases_match_the_host",
         "what_a_holder_does_to_a_socket_after_fork_is_seen_by_the_other",

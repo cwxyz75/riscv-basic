@@ -281,6 +281,8 @@ pub unsafe extern "C" fn getopt(
             None => None,
         };
         if let Some(m) = msg {
+            // (nobody may be reading: no lock of the library's is held while it is written)
+            drop(st);
             write(2, m.as_ptr() as *const c_void, m.len());
         }
     }
@@ -395,6 +397,8 @@ pub unsafe extern "C" fn getopt_long(
         };
         if let Some(m) = msg {
             let full = alloc::format!("{}: {m}\n", alloc::string::String::from_utf8_lossy(prog));
+            // (nobody may be reading: no lock of the library's is held while it is written)
+            drop(st);
             write(2, full.as_ptr() as *const c_void, full.len());
         }
     }
@@ -478,6 +482,7 @@ pub extern "C" fn sysconf(name: c_int) -> core::ffi::c_long {
         74 => -1, // _SC_THREAD_KEYS_MAX: no limit (-1 with errno untouched)
         83 | 84 => rt::library::page().map_or(1, |p| p.harts_online.max(1)) as core::ffi::c_long, // _SC_NPROCESSORS_CONF, _ONLN
         16 | 82 | 137 => 200809, // _SC_MAPPED_FILES, _SC_THREAD_PROCESS_SHARED, _SC_CLOCK_SELECTION (T334)
+        10 | 79 => 200809,       // _SC_PRIORITY_SCHEDULING, _SC_THREAD_PRIORITY_SCHEDULING
         75 => 16 * 1024, // _SC_THREAD_STACK_MIN: PTHREAD_STACK_MIN, `pthread_create`'s floor
         _ => {
             crate::errno::set(22);

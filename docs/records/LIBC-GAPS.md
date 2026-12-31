@@ -179,3 +179,22 @@ Found and not changed. A program of the system's own (`/bin/ls`, not BusyBox's a
 `/dev/null` ends 1: only a C library program takes a descriptor. `pthread_setschedparam` and `sched_get_priority_min` are not built (SCHED-SMP-SPEC 5.9 maps the
 first to `thread_set_sched`); of the four cases that call them,
 three have no passing Linux verdict and the fourth (`rdlock/2-3`) passes there only by reader preference.
+
+## 2026-12-31: thread scheduling (SCHED-SMP-SPEC 5.9)
+
+Built: `pthread_setschedparam`, `pthread_getschedparam`, `pthread_setschedprio`, `pthread_attr_{set,get}{inheritsched,schedpolicy,schedparam,scope}`,
+`sched_setscheduler`, `sched_getscheduler`, `sched_setparam`, `sched_getparam`, `sched_get_priority_min`, `sched_get_priority_max`, `sched_rr_get_interval`, and a
+`fork` child runs as its parent's thread did. `SCHED_FIFO` and `SCHED_RR` priority 1 to 32 are base priority 32 to 63; `SCHED_OTHER` is the normal band. A
+priority above the job's maximum is `EPERM`. What is reported is the base priority, not a lent one.
+
+Differences from Linux, and what is not built. `SCHED_RR` does not rotate in the real-time band (the kernel stores the bit: T268, T107). Waiters of a plain
+mutex, a condition variable, a semaphore and a read-write lock are not granted by priority (`pthread_rwlock_rdlock/2-3` and `pthread_rwlock_unlock/3-1` fail for
+it). `exec` and `posix_spawn` start a program at its job's ordinary priority, not its caller's. A `sched_*` call naming another process, or a thread id, is
+`EPERM` or `ESRCH`: a process holds no handle to another's thread. The priorities are 1 to 32, not Linux's 1 to 99. There is no `SCHED_BATCH`, `SCHED_IDLE`,
+`SCHED_RESET_ON_FORK`, `nice`, `setpriority`, `posix_spawnattr_setschedparam` or priority-ceiling mutex.
+
+Also (found in review): a thread that leaves a real-time policy for `SCHED_OTHER` is at the normal band's default (10), not where it was before;
+`sched_rr_get_interval` answers 10 ms for `SCHED_RR`, which does not rotate; in a `vfork` child the calls that set scheduling succeed and do nothing
+(the child runs in its parent's thread, and `exec` carries no scheduling). From a program's first attempt at a real-time policy its signal thread, watchdog and timers' notifier run at the top of the normal band (31), in a job whose maximum is 31 or more. A real-time thread that computes for ever does not stop a signal, but delays it: on the one hart it has, the signal thread runs in the normal band's share (NM1, at least 20 ms of each 100 ms window; a job's default budget is the whole window), so a signal waits up to some 80 ms, at worst about 160 ms, where on Linux it is at once; with a smaller budget the thread is demoted to 31 when it is spent and takes 10 ms turns with the library's threads. That is for the library's threads: the handler runs on the thread the signal goes to, and an ordinary thread (10) under real-time threads demoted to 31 waits as long as they compute. **A library lock has no priority inheritance** (signal table, timers' notifier, heap, thread start): a thread below 31 preempted in one, and then starved so by the program's real-time threads, holds off signal delivery and timers' functions for as long (work item T425). A `SIGEV_THREAD` function runs at the priority of the thread that made the timer, or its attributes' (glibc: the priority of the thread that made the process's first such timer). A priority the job no longer allows, or attributes that ask for one above it, lose the expiry's notification with no error.
+
+Correction to the record above that `sem_wait` never returns `EINTR`: it does, after any handler, `SA_RESTART` or not (USER-VIEW-SPEC; Linux restarts it).

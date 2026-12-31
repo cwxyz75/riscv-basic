@@ -147,6 +147,35 @@ pub fn resolve(cwd: &[u8], arg: &[u8]) -> Result<FVec<u8>, NoMemory> {
     Ok(out)
 }
 
+/// How a `confine` grant's path is kept (OD495): an absolute path in its canonical form; `.` for a relative spelling of the working directory
+/// `cwd`; `None` for any other relative path, which names nothing a program's namespace can hold.
+pub fn grant_path(path: &[u8], cwd: &[u8]) -> Result<Option<FVec<u8>>, NoMemory> {
+    if path.first() == Some(&b'/') {
+        return resolve(b"/", path).map(Some);
+    }
+    if path.is_empty() || resolve(cwd, path)?[..] != *cwd {
+        return Ok(None);
+    }
+    FVec::try_from_slice(b".").map(Some)
+}
+
+/// Is the grant kept as `path` ([`grant_path`]) one that names the working directory `cwd`: `.`, or its full path?
+pub fn names_cwd(path: &[u8], cwd: &[u8]) -> bool {
+    path == b"." || path == cwd
+}
+
+/// Do the `confine` grants in force, each a kept path and its rights, leave the working directory `cwd` as writable as it is? A grant that names it
+/// keeps the rights it names, whichever block it is in: one without `w` makes it read-only. Grants of other places say nothing about it, one of a
+/// directory above it included (`confine` does not decide what may be written).
+pub fn grants_leave_cwd_writable<'a>(
+    grants: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+    cwd: &[u8],
+) -> bool {
+    grants
+        .into_iter()
+        .all(|(path, rights)| !names_cwd(path, cwd) || rights.contains(&b'w'))
+}
+
 /// A command name the shell will look up in `/bin`: non-empty, no `/`.
 pub fn valid_command_name(name: &[u8]) -> bool {
     !name.is_empty() && !name.contains(&b'/')
@@ -565,5 +594,48 @@ mod tests {
         // never more rights than the asker has, and nothing the asker lacks
         assert!(!may_pass_on(Some(&a), b"/mnt/ro", b"vol-r", true));
         assert!(!may_pass_on(Some(&a), b"/mnt/other", b"vol-x", false));
+    }
+
+    #[test]
+    fn a_grant_path_is_kept_canonical_and_the_working_directory_is_dot() {
+        let kept = |p: &str| {
+            grant_path(p.as_bytes(), b"/tmp/w")
+                .unwrap()
+                .map(|v| v.to_vec())
+        };
+        for dot in [".", "./", "../w", "sub/.."] {
+            assert_eq!(kept(dot), Some(b".".to_vec()), "{dot}");
+        }
+        assert_eq!(kept("/tmp/w/"), Some(b"/tmp/w".to_vec()));
+        assert_eq!(kept("/tmp/x/../w"), Some(b"/tmp/w".to_vec()));
+        for other in ["", "sub", "..", "tmp/w"] {
+            assert_eq!(kept(other), None, "{other:?}");
+        }
+        assert_eq!(
+            grant_path(b".", b"/").unwrap().map(|v| v.to_vec()),
+            Some(b".".to_vec())
+        );
+    }
+
+    #[test]
+    fn only_a_grant_that_names_the_working_directory_makes_it_read_only() {
+        let left = |g: &[(&str, &str)], cwd: &str| {
+            grants_leave_cwd_writable(
+                g.iter().map(|(p, r)| (p.as_bytes(), r.as_bytes())),
+                cwd.as_bytes(),
+            )
+        };
+        assert!(left(&[], "/tmp/w"));
+        assert!(!left(&[(".", "r")], "/tmp/w"));
+        assert!(!left(&[("/tmp/w", "r")], "/tmp/w"));
+        assert!(left(&[(".", "rw"), ("/tmp/w", "rw")], "/tmp/w"));
+        // (a block inside, or the same block: any one that names it read-only holds)
+        assert!(!left(&[(".", "r"), (".", "rw")], "/tmp/w"));
+        assert!(!left(&[(".", "rw"), ("/tmp/w", "r")], "/tmp/w"));
+        // (other places say nothing, an ancestor or a descendant included)
+        assert!(left(
+            &[("/", "r"), ("/tmp", "r"), ("/tmp/w/x", "r")],
+            "/tmp/w"
+        ));
     }
 }

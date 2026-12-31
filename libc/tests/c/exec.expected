@@ -26,3 +26,8 @@ children: one that was waited for is not reported again: 1
 children: the running ones and those that ended meanwhile are waited for, each once: 1
 children: and there are no others: 1
 children: the new program ran to its own end: 1
+ending: a thread asleep in waitpid is given the child of a failed exec: 1
+ending: and there is nothing more to wait for: 1
+ending: SIGCHLD comes once: 1
+ending: and waitpid gives the child once: 1
+ending: the parent ran to its end: 1
