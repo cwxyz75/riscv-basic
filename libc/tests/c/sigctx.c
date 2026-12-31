@@ -340,30 +340,242 @@ static void changed_pc(void) {
         _exit(9);
     }
     jumped("a changed pc out of a wait", p);
-}
-
-// Registers changed with the pc left alone. (Linux would load them into the program; here the point is inside the library and they are not loaded.)
-static void scribble(int sig, siginfo_t *si, void *p) {
-    (void)sig, (void)si, (void)p;
 #ifdef OS_ONLY
-    ucontext_t *u = p;
-    for (int i = 1; i < 32; i++)
-        u->uc_mcontext.__gregs[i] = 0x5151515151515150ul;
+    // (a `vfork` child has no signal thread to go there by: it ends, and it alone)
+    p = vfork();
+    if (p == 0) {
+        struct sigaction a;
+        memset(&a, 0, sizeof a);
+        a.sa_sigaction = send_elsewhere;
+        a.sa_flags = SA_SIGINFO;
+        sigaction(SIGUSR1, &a, 0);
+        raise(SIGUSR1);
+        _exit(9);
+    }
+    jumped("a changed pc in a vfork child", p);
+#else
+    printf("a changed pc in a vfork child: ended -11\n");
 #endif
-}
-
-static void registers_alone(void) {
-    struct sigaction a;
-    memset(&a, 0, sizeof a);
-    a.sa_sigaction = scribble;
-    a.sa_flags = SA_SIGINFO;
-    CHECK(sigaction(SIGUSR1, &a, 0) == 0);
-    CHECK(raise(SIGUSR1) == 0);
     install(SIGUSR1, 0);
     got.context = 0;
     CHECK(raise(SIGUSR1) == 0);
-    printf("registers changed without the pc: went on %d\n", got.context);
+    printf("after it the parent: context %d blocked %d\n", got.context, blocked(SIGUSR1));
 }
+
+// Registers changed with the pc left alone: those a call does not keep are dead where the signal was taken.
+static void scribble(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si, (void)p;
+#ifdef __riscv
+    ucontext_t *u = p;
+    static const int dead[] = {5, 6, 7, 12, 13, 14, 15, 16, 17, 28, 29, 30, 31};
+    for (unsigned i = 0; i < sizeof dead / sizeof *dead; i++)
+        u->uc_mcontext.__gregs[dead[i]] = 0x5151515151515150ul;
+#endif
+}
+
+#ifdef __riscv
+static volatile int saved_shown;
+// (whether `s11` is the program's in the context is the library's build: an edit counts if it is)
+static void edit_saved(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si;
+    ucontext_t *u = p;
+    if (u->uc_mcontext.__gregs[27] == 0x1111) { // (s11)
+        saved_shown = 1;
+        u->uc_mcontext.__gregs[27] = 0x2222;
+    }
+}
+// `raise` with a value in `s11`: what is there when it returns.
+__attribute__((noinline)) static long raise_over_s11(long v) {
+    long out;
+    __asm__ volatile("mv s11, %1\n li a0, 10\n call raise\n mv %0, s11"
+                     : "=r"(out)
+                     : "r"(v)
+                     : "s11", "ra", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "ft0",
+                       "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7", "ft8", "ft9", "ft10", "ft11", "fa0", "fa1", "fa2", "fa3",
+                       "fa4", "fa5", "fa6", "fa7", "memory");
+    return out;
+}
+#endif
+
+static void set_handler(void (*f)(int, siginfo_t *, void *)) {
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_sigaction = f;
+    a.sa_flags = SA_SIGINFO;
+    CHECK(sigaction(SIGUSR1, &a, 0) == 0);
+}
+
+static void registers_alone(void) {
+    set_handler(scribble);
+    CHECK(raise(SIGUSR1) == 0);
+    int took = 1;
+#ifdef __riscv
+    set_handler(edit_saved);
+    long after = raise_over_s11(0x1111);
+    took = after == (saved_shown ? 0x2222 : 0x1111);
+#endif
+    install(SIGUSR1, 0);
+    got.context = 0;
+    CHECK(raise(SIGUSR1) == 0);
+    printf("registers changed without the pc: went on %d, a kept one is the program's %d\n", got.context, took);
+}
+
+// ---- a changed pc that comes back, at a call's end ----
+
+#ifdef __riscv
+// A runtime's injected call: the handler leaves the old `ra` and `pc` on the stack, and this puts them back.
+void injected(void);
+__asm__(".text\n .globl injected\n injected:\n ld ra, 0(sp)\n ld t6, 8(sp)\n addi sp, sp, 16\n jr t6\n");
+static volatile int injections;
+static void inject(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si;
+    ucontext_t *u = p;
+    unsigned long *g = u->uc_mcontext.__gregs, *sp = (unsigned long *)(g[2] - 16);
+    sp[0] = g[1];
+    sp[1] = g[0];
+    g[2] = (unsigned long)sp;
+    g[1] = g[0];
+    g[0] = (unsigned long)injected;
+    injections++;
+}
+#endif
+#ifdef OS_ONLY
+// (`ra` left alone: where the signal was taken is what it holds, so the function's return goes on from there)
+static volatile int returned_from;
+static void returns(void) { returned_from++; }
+static void call_it(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si;
+    UC_PC((ucontext_t *)p) = (uintptr_t)returns;
+}
+#endif
+#ifdef __riscv
+// Sent elsewhere with values in registers a call does not keep, `t5` and `t6` among them: each is as the context said.
+__attribute__((used)) void registers_there(unsigned long a, unsigned long b, unsigned long c) {
+    printf("sent elsewhere with registers: t5 %d t6 %d\n", a == 0x5555 && c == 1, b == 0x6666);
+    fflush(stdout);
+    _exit(0);
+}
+void read_registers(void);
+__asm__(".text\n .globl read_registers\n read_registers:\n mv a0, t5\n mv a1, t6\n li a2, 1\n tail registers_there\n");
+static void send_with_registers(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si;
+    ucontext_t *u = p;
+    u->uc_mcontext.__gregs[30] = 0x5555;
+    u->uc_mcontext.__gregs[31] = 0x6666;
+    UC_SP(u) &= ~15ull;
+    UC_PC(u) = (uintptr_t)read_registers;
+}
+#endif
+
+static void comes_back(void) {
+    int calls = 1, runs = 1;
+#ifdef OS_ONLY
+    set_handler(call_it);
+    CHECK(raise(SIGUSR1) == 0);
+    calls = returned_from == 1;
+#endif
+    printf("a function called and returned: the call went on %d\n", calls);
+#ifdef __riscv
+    set_handler(inject);
+    for (int i = 0; i < 2000; i++)
+        CHECK(raise(SIGUSR1) == 0);
+    runs = injections == 2000;
+#endif
+    later = 0;
+    struct itimerval in = {{0, 0}, {0, 30000}};
+    CHECK(signal(SIGALRM, on_later) != SIG_ERR);
+    CHECK(setitimer(ITIMER_REAL, &in, 0) == 0);
+    while (!later) {
+    }
+    printf("an injected call 2000 times: ran %d, blocked %d, a later signal reached a loop 1\n", runs, blocked(SIGUSR1));
+    install(SIGUSR1, 0);
+#ifdef __riscv
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        set_handler(send_with_registers);
+        raise(SIGUSR1);
+        _exit(9);
+    }
+    jumped("registers", p);
+#else
+    printf("sent elsewhere with registers: t5 1 t6 1\nregisters: ended 0\n");
+#endif
+}
+
+// ---- handlers that never come back out of a blocked call ----
+
+#define AWAY 5
+static volatile int away_left, away_in, spinning, reached;
+static void (*volatile blocked_call)(void);
+static void on_reach(int sig) {
+    (void)sig;
+    reached = 1;
+}
+static void again(long left) {
+    if (left) {
+        away_in++;
+        blocked_call();
+        _exit(9);
+    }
+    away_in++;
+    while (!reached) {
+    }
+    pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, 0);
+    spinning = 1;
+    for (;;) {
+    }
+}
+static void go_away(int sig, siginfo_t *si, void *p) {
+    send_elsewhere(sig, si, p);
+    UC_PC((ucontext_t *)p) = (uintptr_t)again;
+    UC_ARG((ucontext_t *)p) = --away_left;
+}
+static void *away_thread(void *a) {
+    again(AWAY);
+    return a;
+}
+static int until(volatile int *word, int value) {
+    for (int i = 0; i < 5000 && *word < value; i++)
+        usleep(1000);
+    return *word >= value;
+}
+// `at_server`: wait until the call the thread is to be interrupted in is where it blocks.
+static void left_for_good(const char *what, void (*call)(void), void (*at_server)(void)) {
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        pthread_t t;
+        set_handler(go_away);
+        CHECK(signal(SIGUSR2, on_reach) != SIG_ERR);
+        away_left = AWAY;
+        blocked_call = call;
+        CHECK(pthread_create(&t, 0, away_thread, 0) == 0);
+        int n = 0;
+        while (n < AWAY && until(&away_in, n + 1)) {
+            at_server();
+            CHECK(pthread_kill(t, SIGUSR1) == 0);
+            n++;
+        }
+        int there = until(&away_in, AWAY + 1);
+        CHECK(pthread_kill(t, SIGUSR2) == 0);
+        int loop = until(&reached, 1);
+        printf("%s: left %d times %d, a signal reached a loop %d\n", what, n, there, loop);
+        fflush(stdout);
+        if (!loop || !until(&spinning, 1))
+            _exit(1);
+        usleep(20000);
+        void *end = 0;
+        CHECK(pthread_cancel(t) == 0);
+        CHECK(pthread_join(t, &end) == 0);
+        printf("%s: cancelled at once %d\n", what, end == PTHREAD_CANCELED);
+        fflush(stdout);
+        _exit(0);
+    }
+    jumped(what, p);
+}
+static void in_pause(void) { pause(); }
+static void asleep(void) { usleep(30000); }
 
 static sigjmp_buf back;
 static void leave(int sig, siginfo_t *si, void *p) {
@@ -408,14 +620,28 @@ static void forked(void) {
     jumped("a vfork child", p);
 }
 
-// ---- the OS's own: code that was sent elsewhere and comes back ----
+// ---- the OS's own: a wait's code that was sent elsewhere and comes back, and calls a server has ----
 
 #ifdef OS_ONLY
+int __os_test_channel(uint64_t ends[2]);
+long long __os_test_call(uint64_t ch);
+uint64_t __os_test_read(uint64_t ch, uint64_t ms, uint32_t *txid);
+static uint64_t ends[2];
+static void server_call(void) { __os_test_call(ends[0]); }
+static void has_the_call(void) {
+    uint32_t tx;
+    CHECK(__os_test_read(ends[1], 5000, &tx) != 0);
+    usleep(20000);
+}
+static void *call_the_server(void *a) {
+    server_call();
+    return a;
+}
 static void detour(void) {}
 static void call_and_come_back(int sig, siginfo_t *si, void *p) {
     (void)sig, (void)si;
     ucontext_t *u = p;
-    u->uc_mcontext.__gregs[1] = UC_PC(u); // (as a runtime that injects a call does: `detour` returns to where the signal was taken)
+    u->uc_mcontext.__gregs[1] = UC_PC(u); // (`detour` returns to where the signal was taken)
     UC_PC(u) = (uintptr_t)detour;
 }
 // (and one that leaves `ra` alone, whose function returns where that points)
@@ -433,22 +659,53 @@ static int come_back(void) {
             memset(&a, 0, sizeof a);
             a.sa_sigaction = handlers[i];
             a.sa_flags = SA_SIGINFO;
-            CHECK(sigaction(SIGUSR1, &a, 0) == 0);
-            raise(SIGUSR1);
+            CHECK(sigaction(SIGALRM, &a, 0) == 0);
+            struct itimerval in = {{0, 0}, {0, 30000}};
+            CHECK(setitimer(ITIMER_REAL, &in, 0) == 0);
+            pause();
             _exit(0);
         }
-        jumped("came back to the old pc", p);
+        jumped("came back into a wait", p);
     }
+    // (and into a call a server has, where the signal thread's frame may be what the handler was given)
+    CHECK(__os_test_channel(ends) == 0);
+    for (int i = 0; i < 2; i++) {
+        fflush(stdout);
+        pid_t p = fork();
+        if (p == 0) {
+            struct sigaction a;
+            memset(&a, 0, sizeof a);
+            a.sa_sigaction = handlers[i];
+            a.sa_flags = SA_SIGINFO;
+            CHECK(sigaction(SIGUSR1, &a, 0) == 0);
+            pthread_t t;
+            CHECK(pthread_create(&t, 0, call_the_server, 0) == 0);
+            has_the_call();
+            CHECK(pthread_kill(t, SIGUSR1) == 0);
+            pthread_join(t, 0);
+            _exit(0);
+        }
+        jumped("came back into a server call", p);
+    }
+    return 0;
+}
+
+static int away(void) {
+    CHECK(__os_test_channel(ends) == 0);
+    left_for_good("out of a server call", server_call, has_the_call);
     return 0;
 }
 #else
 static int come_back(void) { return 0; }
+static int away(void) { return 0; }
 #endif
 
 int sigctx_test(const char *what) {
     setvbuf(stdout, 0, _IONBF, 0);
     if (!strcmp(what, "comeback"))
         return come_back();
+    if (!strcmp(what, "away"))
+        return away();
     install(SIGUSR1, 0);
     at_return();
     in_a_wait();
@@ -461,6 +718,8 @@ int sigctx_test(const char *what) {
     jumped_out();
     forked();
     changed_pc();
+    comes_back();
+    left_for_good("out of pause", in_pause, asleep);
     return 0;
 }
 

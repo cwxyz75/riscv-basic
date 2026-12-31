@@ -484,6 +484,15 @@ fn area_of(t: &SignalState) -> *mut Area {
     })
 }
 
+/// Whether the calling thread can send a handler's frame back through the signal thread: the thread runs (started now if need be) and the
+/// caller has its save area.
+pub(crate) fn can_return() -> bool {
+    need(false).is_ok() && {
+        let _table = crate::sig::table();
+        !area_of(crate::sig::me()).is_null()
+    }
+}
+
 /// The bits of an area's generation that its stop binding's key carries, above the address.
 const KEY_GEN_BITS: u32 = 16;
 const KEY_GEN_SHIFT: u32 = 64 - KEY_GEN_BITS;
@@ -1254,6 +1263,9 @@ fn push(
         depth: target.depth.load(Ordering::Relaxed),
         ran: target.ran.load(Ordering::Relaxed) | mark,
         effect: target.effect.load(Ordering::Relaxed),
+        // (the handler is in no server call: a frame taken in it says nothing of this one)
+        call: target.in_call.swap(0, Ordering::SeqCst) as u64,
+        pc: g[31],
     };
     // SAFETY: the area is live, and the target is stopped: nothing else reads the frame.
     let frame = unsafe { frame_of(area) };
@@ -1359,6 +1371,8 @@ fn stopped(area: *mut Area) {
     target.depth.store(trailer.depth, Ordering::Relaxed);
     target.ran.store(trailer.ran, Ordering::Relaxed);
     target.effect.store(trailer.effect, Ordering::Relaxed);
+    let back = if g[31] == trailer.pc { trailer.call } else { 0 };
+    target.in_call.store(back as usize, Ordering::SeqCst);
     // (checked as `sigaltstack` checks it; a bad one is ignored, as on Linux)
     crate::sig::set_alternate(
         target,
@@ -1515,6 +1529,13 @@ extern "C" fn restore(frame: *const u8) -> ! {
             .read_unaligned()
     };
     crate::sig::frame_returns(mask);
+    // SAFETY: as above, the whole frame.
+    let whole = unsafe { core::slice::from_raw_parts(frame, sigframe::frame_size(vlenb())) };
+    if let Some((trailer, pc)) = sigframe::left_at(whole, vlenb()) {
+        if trailer.call != 0 && pc != trailer.pc {
+            crate::sig::leave_server_call(trailer.call as usize);
+        }
+    }
     a.busy.store(1, Ordering::Release);
     // SAFETY: the frame is on this thread's stack, where the stub put it (a handler that moved it gets the fault, with the area busy); the area holds
     // as many bytes.

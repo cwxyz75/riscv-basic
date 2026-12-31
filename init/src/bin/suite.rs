@@ -72423,7 +72423,7 @@ fn sigasync_case(case: &[u8], want: &str) -> Outcome {
 }
 
 /// The `ucontext` of a handler that its own thread runs (`libc/tests/c/sigctx.c`; `sigctx.expected` is what Linux prints too): with no
-/// process server and with one. And code that a handler sent elsewhere and that comes back ends the process.
+/// process server and with one. A wait's code that a handler sent elsewhere and that comes back ends the process.
 fn a_handler_is_given_the_interrupted_calls_context() -> Outcome {
     const WANT: &str = include_str!("../../../libc/tests/c/sigctx.expected");
     for (case, want) in [
@@ -72433,9 +72433,18 @@ fn a_handler_is_given_the_interrupted_calls_context() -> Outcome {
             b"comeback",
             // (the line the library says on the standard error comes with what was printed)
             "libc: code that a signal handler sent elsewhere came back to the old pc: the process ends\n\
-             came back to the old pc: ended -11\n\
+             came back into a wait: ended -11\n\
              libc: code that a signal handler sent elsewhere came back to the old pc: the process ends\n\
-             came back to the old pc: ended -11\n",
+             came back into a wait: ended -11\n\
+             libc: code that a signal handler sent elsewhere came back to the old pc: the process ends\n\
+             came back into a server call: ended -11\n\
+             libc: code that a signal handler sent elsewhere came back to the old pc: the process ends\n\
+             came back into a server call: ended -11\n",
+        ),
+        (
+            b"away",
+            "out of a server call: left 5 times 1, a signal reached a loop 1\n\
+             out of a server call: cancelled at once 1\nout of a server call: ended 0\n",
         ),
     ] {
         let (code, out) = ctest_case_out(&[b"ctest", b"sigctx", case], u64::MAX, None, true, true)?;

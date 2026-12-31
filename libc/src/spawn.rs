@@ -1451,7 +1451,7 @@ pub fn kill_pid(pid: c_int, sig: c_int) -> c_int {
             // (one of the signals may be for this process: it is taken before `kill` returns)
             if pid <= 0 {
                 crate::reactor::drain();
-                crate::sig::deliver();
+                crate::sig::deliver_as_left();
             }
             0
         }
@@ -2327,7 +2327,7 @@ pub unsafe extern "C" fn waitpid(pid: c_int, status: *mut c_int, options: c_int)
         }
         // (a pending signal is delivered as the call returns, as on Linux: the `SIGCHLD` of a child reported here does not
         // wait to interrupt a later call)
-        crate::sig::deliver();
+        crate::sig::deliver_as_left();
         found
     };
     match wait_for(Ask {
@@ -2434,7 +2434,7 @@ pub unsafe extern "C" fn waitid(idtype: c_int, id: u32, info: *mut u8, options: 
                 (info.add(20) as *mut u32).write(crate::compat::getuid());
                 (info.add(24) as *mut i32).write(status);
             }
-            crate::sig::deliver();
+            crate::sig::deliver_as_left();
             0
         }
         Ok(None) if nonblocking => {

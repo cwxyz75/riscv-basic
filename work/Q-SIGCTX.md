@@ -1,23 +1,22 @@
 ---
 id: Q-SIGCTX
 kind: decision
-title: Register edits in the ucontext of a signal delivered inside a library call
+title: A context taken in a wait cannot be resumed once its pc was changed
 area: signals
 horizon: long
 refs: [USER-VIEW-SPEC, OD477]
 ---
-USER-VIEW-SPEC's signals amendment says the changes a handler made to its `ucontext` count. For a handler that its own thread runs
-(at a library call's return or in a blocking call; `libc/src/sigctx.rs`) the registers in the context are those of a point inside the
-library, not the program's at its call as on Linux. So:
+USER-VIEW-SPEC's signals amendment says the changes a handler made to its `ucontext` count. A signal that finds its thread inside a C
+library call is delivered by that thread, and its context is of a point inside the library, as on Linux for a signal that interrupts a
+system call (`libc/src/sigctx.rs`). Every change the handler makes counts, and at a call's end it is Linux's behaviour throughout.
 
-- with the `pc` unchanged, only `uc_sigmask`, `uc_stack` and `fcsr` are applied: the other registers may hold the library's own values,
-  and loading changed ones could leave a mask or a depth wrong;
-- code that a changed `pc` sent elsewhere and that comes back to the old `pc` ends the process (what it left is gone);
-- a backtrace does not cross the library (no unwind tables, no frame pointers in user space).
+The one difference: in a wait (`pause`, `sigsuspend`, a call a server has), a changed `pc` leaves the call for good, as `siglongjmp`
+does, and code that later comes back to the old `pc` ends the process with a named line. Linux would resume the call. A thread that
+was preempted by a handler while blocked in such a call can therefore not be switched away from and back.
 
-Signals that reach a thread in the program's own code, and faults, go through the signal thread and are not affected. One that arrives
-while the thread is inside any library call, or while the frame of an earlier signal is on its way, is delivered by the thread itself and
-so is affected.
+Also short of Linux: a backtrace from such a context does not cross the library (no frame pointers in user space; a separate piece of
+work), and a changed `pc` in a `vfork` child ends the child with `SIGSEGV`.
 
-Question: accept this (and amend the spec to say it), or ask for the program's registers at its call to be captured at every library
-entry that can run a handler (an assembly stub on each such entry, or frame pointers in all of user space)?
+Question: accept the difference in waits, with this sentence for the spec, or ask for the call's state to be held by the kernel:
+"A handler that changes the `pc` of a context taken in a wait leaves that call for good, as `siglongjmp` does; resuming that context
+later ends the process with a named line."

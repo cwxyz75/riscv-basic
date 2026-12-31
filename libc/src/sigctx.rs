@@ -1,14 +1,19 @@
 //! The `ucontext` of a handler that its own thread runs: at a library call's return and in a blocking call (the signal thread makes the
 //! others: `sigthread.rs`). The frame is the same, `sigframe`'s, on the handler's stack.
 //!
-//! **What the context is of.** The thread as it is in [`__os_context_call`], in the library: every register is live there, `s0` is a frame
-//! record over `ra`, and `sp` is below the interrupted call's caller. The registers are the library's at that point, not the program's at
-//! its call.
+//! **What the context is of.** The thread as a call of [`__os_context_call`] leaves it: `pc` and `ra` are its return point, `s0` a frame record
+//! over the call's own return address, `sp` below the interrupted call's caller. Every register a call does not keep is dead there; the
+//! ones it keeps are the program's, or the library's frames' own.
 //!
-//! **What a handler may change.** `uc_sigmask`, `uc_stack` and `fcsr` are applied as the handler returns. With the `pc` left alone no other
-//! register is loaded back: at this point they may hold the library's own values, and a changed one could leave a mask or a depth wrong.
-//! A changed `pc` is a jump out of the handler: the library's state is reset as `siglongjmp` resets it, and the whole context is loaded
-//! (but `t5` and `t6`, which carry the jump). Code that comes back to the old `pc` ends the process: what it left is gone.
+//! **What a handler may change.** Everything counts. `uc_sigmask` and `uc_stack` are applied as the handler returns, the floating-point and
+//! vector registers are loaded from the context. With the `pc` left alone the general registers are loaded here (but `t5` and `t6`, dead at
+//! this point). A changed `pc` leaves for it through the signal thread's return (`__os_sigreturn`), which writes all of them.
+//!
+//! **Coming back.** All of the library's bookkeeping is done before the registers are loaded. At a call's end, code that was sent elsewhere
+//! and comes back to the old `pc` goes on with the call's return. In a wait, a changed `pc` leaves the call for good (as `siglongjmp`
+//! does), and coming back ends the process ([`came_back`]); the same for a frame of the signal thread's taken inside a server call
+//! (`sig::leave_server_call`). What says so is a flag in the left call's own frame, set before any register is loaded: a come-back after
+//! the program has used that stack again returns through overwritten frames, with or without the flag, as on Linux.
 
 use core::ffi::{c_int, c_void};
 
@@ -29,11 +34,11 @@ const FLOAT_AT: usize = 256;
 const VECTOR_AT: usize = 528;
 
 extern "C" {
-    /// Capture the thread's registers on its stack, call `f(arg, capture)`, and go on: as a return if it answers 0 (with the capture's
-    /// `fcsr`), or by loading the whole capture and jumping to its `pc`.
+    /// Capture the thread's registers on its stack, call `f(arg, capture)`, and return: with the floating-point and vector state of the
+    /// capture, and if `f` answered 1, with its general registers too (its `pc` is then [`__os_context_resume`]).
     fn __os_context_call(f: extern "C" fn(*mut c_void, *mut u8) -> u64, arg: *mut c_void);
-    /// The capture's `pc`.
-    fn __os_context_point();
+    /// The capture's `pc` and `ra`: the return out of [`__os_context_call`], which needs `s0` alone.
+    fn __os_context_resume();
     /// `f(arg, base)` with `sp` just under `base`, `size` bytes below `top` (0: below here), aligned to 16.
     fn __os_call_below(
         top: usize,
@@ -69,7 +74,7 @@ core::arch::global_asm!(
     ".irp n,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
     "  sd x\\n, (\\n*8-8)(sp)",
     ".endr",
-    "  la t0, __os_context_point",
+    "  la t0, __os_context_resume",
     "  sd t0, 248(sp)",
     ".irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
     "  fsd f\\n, (256+\\n*8)(sp)",
@@ -95,16 +100,6 @@ core::arch::global_asm!(
     "  mv a0, a1",
     "  mv a1, sp",
     "  jalr t0",
-    "  bnez a0, 1f",
-    "  ld t0, 512(sp)",
-    "  fscsr t0",
-    "  ld ra, -8(s0)",
-    "  ld t0, -16(s0)",
-    "  mv sp, s0",
-    "  mv s0, t0",
-    "  ret",
-    // (the handler changed the pc: everything is loaded from the capture, which is above `sp` until the last instructions)
-    "1:",
     "  csrw vstart, zero",
     "  addi t0, sp, 560",
     "  csrr t1, vlenb",
@@ -125,6 +120,17 @@ core::arch::global_asm!(
     ".irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
     "  fld f\\n, (256+\\n*8)(sp)",
     ".endr",
+    "  bnez a0, 1f",
+    ".globl __os_context_resume",
+    "__os_context_resume:",
+    "  ld ra, -8(s0)",
+    "  ld t0, -16(s0)",
+    "  mv sp, s0",
+    "  mv s0, t0",
+    "  ret",
+    // (the handler changed general registers and left the pc: they are loaded from the capture, which is above `sp` until the last
+    // instructions)
+    "1:",
     "  mv t6, sp",
     ".irp n,1,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29",
     "  ld x\\n, (\\n*8-8)(t6)",
@@ -133,12 +139,7 @@ core::arch::global_asm!(
     "  ld t6, 248(t6)",
     "  mv sp, t5",
     "  jr t6",
-    // (reached by a jump alone)
-    ".globl __os_context_point",
-    "__os_context_point:",
-    "  tail {came_back}",
     ".option pop",
-    came_back = sym came_back,
 );
 
 core::arch::global_asm!(
@@ -171,7 +172,8 @@ core::arch::global_asm!(
     "  ret",
 );
 
-extern "C" fn came_back() -> ! {
+/// Code that a handler in a wait sent elsewhere has come back into the call it left.
+pub(crate) fn came_back() -> ! {
     // (no handler from here: the depth is raised and never lowered)
     crate::sig::hold_for_exit();
     crate::fd::try_stderr(
@@ -180,7 +182,7 @@ extern "C" fn came_back() -> ! {
     crate::sig::terminate(11)
 }
 
-/// Run `f` with a capture of the thread's registers. It answers whether to resume from the capture and not return.
+/// Run `f` with a capture of the thread's registers. It answers whether to load the capture's general registers as this returns.
 pub(crate) fn with_capture(f: &mut dyn FnMut(*mut u8) -> bool) {
     extern "C" fn run(arg: *mut c_void, capture: *mut u8) -> u64 {
         // SAFETY: the pointer `with_capture` made of its own local.
@@ -188,14 +190,41 @@ pub(crate) fn with_capture(f: &mut dyn FnMut(*mut u8) -> bool) {
         u64::from(f(capture))
     }
     let mut f = f;
-    // SAFETY: `f` outlives the call, and the call returns as any does unless `f` answers that the capture names somewhere else to go.
+    // SAFETY: `f` outlives the call, and the call returns as any does.
     unsafe { __os_context_call(run, core::ptr::from_mut(&mut f).cast()) };
+}
+
+/// The parts of a capture, as `sigframe` takes them.
+///
+/// # Safety
+/// `capture` is `__os_context_call`'s, above every frame of this delivery, and no other reference to it is live.
+unsafe fn parts<'a>(
+    capture: *mut u8,
+    vlenb: usize,
+) -> (
+    &'a mut sigframe::General,
+    &'a mut sigframe::Float,
+    &'a mut [u8],
+) {
+    // SAFETY: the caller's; the capture is laid out as these three.
+    unsafe {
+        (
+            &mut *capture.cast::<sigframe::General>(),
+            &mut *capture.add(FLOAT_AT).cast::<sigframe::Float>(),
+            core::slice::from_raw_parts_mut(
+                capture.add(VECTOR_AT),
+                sigframe::vector_state_len(vlenb),
+            ),
+        )
+    }
 }
 
 /// What [`call`] found in the context as the handler left it.
 pub(crate) struct Left {
     pub context: sigframe::Context,
-    /// The handler changed the `pc`: the capture is to be resumed.
+    /// The handler changed a general register.
+    pub changed: bool,
+    /// The handler changed the `pc`: the capture is to be gone to ([`leave_for`]).
     pub jumps: bool,
 }
 
@@ -214,6 +243,8 @@ pub(crate) fn call(
         info: &'a sigframe::Info,
         stacks: &'a Stacks,
         context: sigframe::Context,
+        changed: bool,
+        jumps: bool,
     }
     extern "C" fn on_frame(arg: *mut c_void, base: *mut u8) {
         // SAFETY: the pointer `call` made of its own local.
@@ -225,18 +256,12 @@ pub(crate) fn call(
         let vlenb = crate::sigthread::vlenb();
         // SAFETY: `__os_call_below` left these bytes above this call's `sp`, on the stack the handler is to have.
         let frame = unsafe { core::slice::from_raw_parts_mut(base, sigframe::frame_size(vlenb)) };
-        // SAFETY: `__os_context_call`'s capture, above every frame of this delivery, laid out as these three: this call's alone.
-        let (general, float, vector) = unsafe {
-            (
-                &mut *state.capture.cast::<sigframe::General>(),
-                &mut *state.capture.add(FLOAT_AT).cast::<sigframe::Float>(),
-                core::slice::from_raw_parts_mut(
-                    state.capture.add(VECTOR_AT),
-                    sigframe::vector_state_len(vlenb),
-                ),
-            )
-        };
-        let (ra, point) = (general[0], __os_context_point as *const () as u64);
+        // SAFETY: this delivery's capture, this call's alone.
+        let (general, float, vector) = unsafe { parts(state.capture, vlenb) };
+        // (the context is of the return out of the capture: `ra` is that point too, so that a function jumped to returns there)
+        let point = __os_context_resume as *const () as u64;
+        (general[0], general[31]) = (point, point);
+        let taken = *general;
         let trailer = sigframe::Trailer::default();
         if !sigframe::write(
             frame,
@@ -262,11 +287,8 @@ pub(crate) fn call(
             Some((context, _)) => state.context = context,
             None => crate::sig::terminate(11),
         }
-        // (a jump with `ra` left alone: a function jumped to would return into the middle of the library. It returns to the point
-        // that ends the process instead)
-        if general[31] != point && general[0] == ra {
-            general[0] = point;
-        }
+        state.changed = *general != taken;
+        state.jumps = general[31] != point;
     }
     let mut state = State {
         capture,
@@ -285,6 +307,8 @@ pub(crate) fn call(
             stack_size: stacks.size as u64,
             sigmask,
         },
+        changed: false,
+        jumps: false,
     };
     let top = if stacks.switch {
         stacks.ss + stacks.size
@@ -300,10 +324,73 @@ pub(crate) fn call(
             core::ptr::from_mut(&mut state).cast(),
         )
     };
-    // SAFETY: the capture's pc, the 32nd of its general registers.
-    let pc = unsafe { capture.cast::<u64>().add(31).read() };
     Left {
         context: state.context,
-        jumps: pc != __os_context_point as *const () as u64,
+        changed: state.changed,
+        jumps: state.jumps,
     }
+}
+
+/// Go where the capture says, through the signal thread's return of a handler: a frame of it is made below here and given to
+/// `__os_sigreturn`, which writes every register and does what any handler's return does (the mask, the alternate stack, a cancellation,
+/// the next signal). The caller has counted the frame and seen that the thread has a save area.
+pub(crate) fn leave_for(
+    capture: *mut u8,
+    info: &sigframe::Info,
+    context: &sigframe::Context,
+    trailer: &sigframe::Trailer,
+) -> ! {
+    struct State<'a> {
+        capture: *mut u8,
+        info: &'a sigframe::Info,
+        context: &'a sigframe::Context,
+        trailer: &'a sigframe::Trailer,
+    }
+    extern "C" fn on_frame(arg: *mut c_void, base: *mut u8) {
+        // SAFETY: the pointer `leave_for` made of its own local.
+        let state = unsafe { &*arg.cast::<State>() };
+        let vlenb = crate::sigthread::vlenb();
+        // SAFETY: `__os_call_below` left these bytes above this call's `sp`.
+        let frame = unsafe { core::slice::from_raw_parts_mut(base, sigframe::frame_size(vlenb)) };
+        // SAFETY: this delivery's capture, this call's alone.
+        let (general, float, vector) = unsafe { parts(state.capture, vlenb) };
+        if !sigframe::write(
+            frame,
+            base as u64,
+            state.info,
+            state.context,
+            general,
+            float,
+            vector,
+            vlenb,
+            state.trailer,
+        ) {
+            crate::sig::terminate(11);
+        }
+        // SAFETY: the restorer takes a whole frame at `sp` and never returns; nothing below `base` is used again.
+        unsafe {
+            core::arch::asm!(
+                "mv sp, {base}",
+                "tail __os_sigreturn",
+                base = in(reg) base,
+                options(noreturn)
+            )
+        }
+    }
+    let mut state = State {
+        capture,
+        info,
+        context,
+        trailer,
+    };
+    // SAFETY: the room is below this frame; `on_frame` does not return.
+    unsafe {
+        __os_call_below(
+            0,
+            sigframe::frame_size(crate::sigthread::vlenb()),
+            on_frame,
+            core::ptr::from_mut(&mut state).cast(),
+        )
+    };
+    crate::sig::terminate(11)
 }
