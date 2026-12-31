@@ -1057,7 +1057,36 @@ def symbolizer(kernel):
             return raw  # (the line without names is still the record)
         return LATE_PC.sub(name, raw)
 
+    def of(addr):
+        """` <name+offset>` for a linked address (empty: no function there, or the ELF cannot be read)."""
+        try:
+            if not table:
+                load()
+        except (OSError, ValueError, struct.error, IndexError):
+            return ""
+        i = bisect.bisect_right(table, (addr, float("inf"), "")) - 1
+        if i < 0 or addr >= table[i][0] + max(table[i][1], 1):
+            return ""
+        return f" <{demangle(table[i][2])}+{addr - table[i][0]:#x}>"
+
+    annotate.of = of
     return annotate
+
+
+KASLR_SLID = re.compile(rb"kaslr: image slid (0x[0-9a-f]+) bytes")
+# [the lookup of the booted kernel's symbols, the slide its boot reported]
+KERNEL_NAMES = [None, 0]
+
+
+def kernel_names(line):
+    """A monitor line (`pc`, or the registers' first: `x0/zero ... x1/ra ...`), with the function on a line after it for an address in the kernel's image: a hart that spins in the
+    kernel is named by nothing else (it is not idle, so the kernel's own stall report may never come)."""
+    of, slide = KERNEL_NAMES
+    m = re.search(r"(?:^pc|x1/ra)\s+([0-9a-f]{16})", line)
+    if of is None or not m or int(m.group(1), 16) < 0xFFFFFFFF80000000:
+        return line
+    name = of(int(m.group(1), 16) - slide)
+    return line + ("\n   " + name if name else "")
 
 
 def run_streaming(cmd):
@@ -1070,6 +1099,7 @@ def run_streaming(cmd):
     stall = host_stall.from_env(proc, chunks.append)
     last_out = [time.monotonic()]
     annotate = symbolizer(cmd[cmd.index("-kernel") + 1]) if "-kernel" in cmd else lambda raw: raw
+    KERNEL_NAMES[0], KERNEL_NAMES[1] = getattr(annotate, "of", None), 0
     client = []
     tcp_client = []
     http_client = []
@@ -1077,6 +1107,9 @@ def run_streaming(cmd):
     def pump():
         for raw in proc.stdout:
             raw = annotate(raw)
+            slid = KASLR_SLID.search(raw)
+            if slid:
+                KERNEL_NAMES[1] = int(slid.group(1), 16)
             chunks.append(raw)
             last_out[0] = time.monotonic()
             stop_at_verdict(proc, raw)
@@ -2072,7 +2105,7 @@ def stall_diagnosis():
         except Exception as e:  # (the monitor unreachable or silent)
             return out + f"\n  (the harts could not be asked: {e})"
         keep = [l.strip() for l in text if re.match(r"^\s*(CPU#\d+|priv\b|pc\b|satp\b)", l) or re.match(r"^\s*x\d+/", l)]
-        out += f"\n  look {n + 1}:" + "".join("\n  " + l for l in keep)
+        out += f"\n  look {n + 1}:" + "".join("\n  " + kernel_names(l) for l in keep)
         if n == 0:
             out += user_hart_diagnosis(keep, ask)
         try:
