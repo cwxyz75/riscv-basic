@@ -50,6 +50,8 @@ enum Fault {
     NoWriteOutAtEnd,
     /// A write-out writes only what was there when it looked, and the stream is marked over what a handler added meanwhile.
     WriteOutOnce,
+    /// `funlockfile` counts itself down after its write without looking whether a handler in the write already has.
+    CountNotLookedAgain,
     /// A wait for a lock that the thread's own handler has taken meanwhile is refused.
     RetakeRefused,
 }
@@ -292,6 +294,8 @@ struct Holder<'a> {
     s: usize,
     lifted: usize,
     inputs: Vec<Input>,
+    /// A handler gives a take back inside the next write that `funlockfile` makes.
+    gives_back_in_write: bool,
 }
 
 impl<'a> Holder<'a> {
@@ -301,6 +305,7 @@ impl<'a> Holder<'a> {
             s: 0,
             lifted: 0,
             inputs: Vec::new(),
+            gives_back_in_write: false,
         }
     }
 
@@ -370,9 +375,14 @@ impl<'a> Holder<'a> {
                     return self.funlockfile(false);
                 }
                 w.write_out(s);
-                self.lifted -= 1;
-                if self.lifted == 0 {
-                    w.mark(s);
+                if std::mem::take(&mut self.gives_back_in_write) {
+                    self.funlockfile(false);
+                }
+                if self.lifted != 0 || w.fault == Fault::CountNotLookedAgain {
+                    self.lifted = self.lifted.checked_sub(1).expect("a take is counted twice");
+                    if self.lifted == 0 {
+                        w.mark(s);
+                    }
                 }
             }
             _ => self.lifted -= 1,
@@ -523,6 +533,17 @@ fn a_write_lands_in_a_write_out(h: &mut Holder) {
     });
 }
 
+/// A handler gives back its take, and a handler in that write gives back the program's.
+fn a_take_is_given_back_inside_a_give_back(h: &mut Holder) {
+    h.flockfile();
+    h.input_wait(|h| {
+        h.flockfile();
+        h.put_unlocked();
+        h.gives_back_in_write = true;
+        h.funlockfile(false);
+    });
+}
+
 /// Two streams: a woken walk gets a signal, and the holder of the second stream waits for its handler.
 fn a_signal_at_a_woken_walk(fault: Fault) {
     let w = World::new(fault);
@@ -612,7 +633,8 @@ fn caught(run: impl Fn() + Send + Sync + Clone + 'static) -> bool {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || explore(run))).is_err()
 }
 
-const SCRIPTS: [fn(&mut Holder); 9] = [
+const SCRIPTS: [fn(&mut Holder); 10] = [
+    a_take_is_given_back_inside_a_give_back,
     a_nested_wait_ends_with_output,
     a_write_lands_in_a_write_out,
     holds_then_reads,
@@ -656,6 +678,10 @@ fn every_planted_fault_is_caught() {
         (Fault::UnbalancedNotOwed, taken_and_given_back_by_two),
         (Fault::NoWriteOutAtEnd, a_nested_wait_ends_with_output),
         (Fault::WriteOutOnce, a_write_lands_in_a_write_out),
+        (
+            Fault::CountNotLookedAgain,
+            a_take_is_given_back_inside_a_give_back,
+        ),
     ] {
         assert!(
             caught(move || against_the_walk(fault, script)),

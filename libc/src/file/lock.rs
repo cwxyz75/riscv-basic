@@ -558,10 +558,12 @@ pub unsafe extern "C" fn funlockfile(f: *mut File) {
                 // (written out while the mark is still lifted: a handler may jump out of the write, and the stream is still held)
                 1 => {
                     write_out(f);
-                    // (a handler in the write may have taken the stream and kept it)
-                    (*f).lifted -= 1;
-                    if (*f).lifted == 0 {
-                        mark(f);
+                    // (looked at again: a handler in the write may have taken the stream and kept it, or given this take back itself)
+                    if (*f).lifted != 0 {
+                        (*f).lifted -= 1;
+                        if (*f).lifted == 0 {
+                            mark(f);
+                        }
                     }
                 }
                 _ => (*f).lifted -= 1,
