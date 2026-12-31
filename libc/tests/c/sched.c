@@ -171,7 +171,7 @@ static void *waits_to_be_told(void *arg) {
     return NULL;
 }
 
-static pthread_mutex_t lent = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t lent;
 static void *borrows_its_way_in(void *arg) {
     (void)arg;
     sem_post(&back);
@@ -189,6 +189,10 @@ static int not_the_lent_priority(int policy, int priority) {
     pthread_attr_setinheritsched(&a, PTHREAD_EXPLICIT_SCHED);
     pthread_attr_setschedpolicy(&a, SCHED_FIFO);
     pthread_attr_setschedparam(&a, &sp);
+    pthread_mutexattr_t ma;
+    pthread_mutexattr_init(&ma);
+    pthread_mutexattr_setprotocol(&ma, PTHREAD_PRIO_INHERIT);
+    pthread_mutex_init(&lent, &ma);
     pthread_mutex_lock(&lent);
     if (pthread_create(&t, &a, borrows_its_way_in, NULL) != 0) return 0;
     sem_wait(&back);

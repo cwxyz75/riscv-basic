@@ -11,3 +11,25 @@ sched_setparam/23-6 drops to another user to be refused: there is one user here 
 sched_setparam/26-1 drops to another user to be refused: there is one user here and no `setuid` (access is by capability; the refusal by the job's maximum is `ctest sched capped`'s)
 sched_setscheduler/17-6 drops to another user to be refused: there is one user here and no `setuid` (access is by capability; the refusal by the job's maximum is `ctest sched capped`'s)
 sched_setscheduler/20-1 drops to another user to be refused: there is one user here and no `setuid` (access is by capability; the refusal by the job's maximum is `ctest sched capped`'s)
+sched_get_priority_max/1-3 tests the sporadic server (SCHED_SPORADIC), an option that is not built: it answers UNSUPPORTED
+sched_get_priority_min/1-3 tests the sporadic server (SCHED_SPORADIC), an option that is not built: it answers UNSUPPORTED
+sched_setparam/20-1 needs PTHREAD_SCOPE_PROCESS, an option that is not built: it answers UNSUPPORTED
+sched_setparam/21-1 needs PTHREAD_SCOPE_PROCESS, an option that is not built: it answers UNSUPPORTED
+sched_setparam/21-2 needs PTHREAD_SCOPE_PROCESS, an option that is not built: it answers UNSUPPORTED
+sched_setparam/23-2 tests the sporadic server (SCHED_SPORADIC), an option that is not built: it answers UNSUPPORTED
+sched_setparam/23-3 tests the sporadic server (SCHED_SPORADIC), an option that is not built: it answers UNSUPPORTED
+sched_setparam/23-4 tests the sporadic server (SCHED_SPORADIC), an option that is not built: it answers UNSUPPORTED
+sched_setparam/23-5 tests the sporadic server (SCHED_SPORADIC), an option that is not built: it answers UNSUPPORTED
+sched_setscheduler/15-1 needs PTHREAD_SCOPE_PROCESS, an option that is not built: it answers UNSUPPORTED
+sched_setscheduler/15-2 needs PTHREAD_SCOPE_PROCESS, an option that is not built: it answers UNSUPPORTED
+sched_setscheduler/17-2 tests the sporadic server (SCHED_SPORADIC), an option that is not built: it answers UNSUPPORTED
+sched_setscheduler/17-3 tests the sporadic server (SCHED_SPORADIC), an option that is not built: it answers UNSUPPORTED
+sched_setscheduler/17-4 tests the sporadic server (SCHED_SPORADIC), an option that is not built: it answers UNSUPPORTED
+sched_setscheduler/19-2 tests the sporadic server (SCHED_SPORADIC), an option that is not built: it answers UNSUPPORTED
+sched_setscheduler/19-3 tests the sporadic server (SCHED_SPORADIC), an option that is not built: it answers UNSUPPORTED
+sched_setscheduler/19-4 tests the sporadic server (SCHED_SPORADIC), an option that is not built: it answers UNSUPPORTED
+sched_setscheduler/22-1 needs PTHREAD_SCOPE_PROCESS, an option that is not built: it answers UNSUPPORTED
+sched_setscheduler/22-2 needs PTHREAD_SCOPE_PROCESS, an option that is not built: it answers UNSUPPORTED
+sched_setparam/1-1 sets the priority of another process (its child): EPERM here, a process holds no handle to another's thread
+sched_yield/1-1 needs sched_setaffinity: CPU affinity masks are a non-goal (SCHED-SMP-SPEC section 1)
+pthread_attr_setschedpolicy/2-1 needs sched_setaffinity (as sched_yield/1-1), and waiters granted by priority, which a plain mutex does not do

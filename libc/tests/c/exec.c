@@ -21,6 +21,8 @@
 #include <unistd.h>
 #ifndef STANDALONE
 long syscall(long, ...);
+/* (the next `exec` of the process sets `*entered` and waits for `*go` before it starts the program) */
+void __os_exec_hold(int *entered, const int *go);
 #endif
 
 extern char **environ;
@@ -553,6 +555,99 @@ static void rust(void) {
     }
     say("rust: a Rust program takes the C program's place", code_of(c) == 2);
 }
+/* A child that ends while its parent is in an `exec` that fails is reported once: to a thread asleep in `waitpid`, which is woken, and as one
+ * `SIGCHLD`. On the OS the `exec` is held until the child has ended; a Linux host's end comes about then. */
+static int hold_entered, hold_go, given;
+static pid_t ending_child;
+
+static void *waits_for_it(void *arg) {
+    (void)arg;
+    int st = 0;
+    pid_t p = waitpid(ending_child, &st, 0);
+    __atomic_store_n(&given, p == ending_child && WIFEXITED(st) && WEXITSTATUS(st) == 3 ? 1 : 2, __ATOMIC_SEQ_CST);
+    return NULL;
+}
+
+static void *fails_to_exec(void *arg) {
+    char *none[] = {"nothing", NULL};
+    execv("/bin/nosuch", none);
+    *(int *)arg = errno == ENOENT;
+    return NULL;
+}
+
+/* up to 5 s for `*what` to be set */
+static int came(int *what) {
+    for (int i = 0; i < 500 && !__atomic_load_n(what, __ATOMIC_SEQ_CST); i++) usleep(10000);
+    return __atomic_load_n(what, __ATOMIC_SEQ_CST) != 0;
+}
+
+/* a child that ends when `end[0]` is closed; `end[1]` then reads the end of file. Both close-on-exec: the `exec` under way holds no copy */
+static pid_t child_to_end(int *end) {
+    int go[2], gone[2];
+    if (pipe(go) || pipe(gone) || fcntl(go[1], F_SETFD, FD_CLOEXEC) || fcntl(gone[0], F_SETFD, FD_CLOEXEC)) _exit(9);
+    pid_t k = fork();
+    if (k == 0) {
+        char b;
+        close(go[1]);
+        close(gone[0]);
+        _exit(read(go[0], &b, 1) == 0 ? 3 : 1);
+    }
+    close(go[0]);
+    close(gone[1]);
+    end[0] = go[1];
+    end[1] = gone[0];
+    return k;
+}
+
+/* an `exec` in a thread of its own, during which the child ends: 1 if the `exec` failed as it should */
+static int exec_while_it_ends(const int *end) {
+    char b;
+    pthread_t e;
+    int failed = 0;
+    hold_entered = hold_go = 0;
+#ifndef STANDALONE
+    __os_exec_hold(&hold_entered, &hold_go);
+#endif
+    if (pthread_create(&e, NULL, fails_to_exec, &failed)) _exit(9);
+#ifndef STANDALONE
+    if (!came(&hold_entered)) _exit(9);
+#endif
+    close(end[0]);
+    if (read(end[1], &b, 1) != 0) _exit(9); /* (it has ended, the `exec` still held) */
+    close(end[1]);
+    usleep(100000);
+    __atomic_store_n(&hold_go, 1, __ATOMIC_SEQ_CST);
+    pthread_join(e, NULL);
+    return failed;
+}
+
+static void ending(void) {
+    pid_t c = fork();
+    if (c == 0) {
+        int end[2], st;
+        pthread_t w;
+        /* (no handler: nothing but the sleep itself wakes the thread) */
+        ending_child = child_to_end(end);
+        if (pthread_create(&w, NULL, waits_for_it, NULL)) _exit(9);
+        usleep(100000);
+        int failed = exec_while_it_ends(end);
+        say("ending: a thread asleep in waitpid is given the child of a failed exec", failed && came(&given) && given == 1);
+        if (!given) _exit(1); /* (not joined: it sleeps for ever) */
+        pthread_join(w, NULL);
+        say("ending: and there is nothing more to wait for", waitpid(-1, &st, WNOHANG) == -1 && errno == ECHILD);
+
+        heard = 0;
+        handle(SIGCHLD, on_signal);
+        ending_child = child_to_end(end);
+        failed = exec_while_it_ends(end);
+        for (int i = 0; i < 500 && !heard; i++) usleep(10000);
+        usleep(100000);
+        say("ending: SIGCHLD comes once", failed && heard == 1);
+        say("ending: and waitpid gives the child once", code_of(ending_child) == 3 && waitpid(-1, &st, WNOHANG) == -1 && errno == ECHILD);
+        _exit(0);
+    }
+    say("ending: the parent ran to its end", code_of(c) == 0);
+}
 
 /* (the suite alone: a shell's job itself execs. The program in its place speaks late, so a shell that took the old one's end for the job's
  * runs its next command first) */
@@ -599,10 +694,11 @@ exec_test(int argc, char **argv)
         void (*run)(void);
     } cases[] = {{"keeps", keeps}, {"failed", failed}, {"vfork", vforked}, {"signal", signalled}, {"locks", locks}, {"chain", chain},
                  {"twice", twice}, {"threads", threads}, {"alarm", alarms}, {"handlers", handlers}, {"listener", listens},
-                 {"children", children}};
+                 {"children", children}, {"ending", ending}};
     for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++)
         if (!strcmp(mode, "all") || !strcmp(mode, cases[i].name)) cases[i].run();
     if (!strcmp(mode, "rust")) rust();
+    if (!strcmp(mode, "ending-bare")) ending(); /* (the suite runs it with no process server) */
 #ifndef STANDALONE
     if (!strcmp(mode, "pidfd")) pidfds();
 #endif

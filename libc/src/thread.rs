@@ -323,8 +323,7 @@ pub unsafe extern "C" fn pthread_create(
     let handle = r.a1 as u64;
     // (asked for and refused, the thread never runs a line of the program: `EPERM` for a priority its job does not allow)
     if let Some(Err(e)) = explicit.map(|s| crate::sched::set(handle, s)) {
-        (*t).posix.fork_handle = handle;
-        end_unstarted(t, handle);
+        end_refused(t, handle);
         *out = 0;
         return e;
     }
@@ -403,6 +402,24 @@ unsafe fn end_unstarted(t: *mut Tcb, handle: u64) {
         rt::sys::handle_close(handle);
         rt::tls::free_thread(t);
     }
+}
+
+/// A thread made SUSPENDED whose scheduling was refused: it ends, and is waited for here, so that a refused `pthread_create` leaves the process as it
+/// was (a `fork` right after it finds no thread).
+unsafe fn end_refused(t: *mut Tcb, handle: u64) {
+    (*t).posix.start = Some(abandoned);
+    (*t).posix.state.store(0, Ordering::SeqCst);
+    (*t).posix.fork_handle = 0;
+    if rt::sys::thread_resume(handle).status != 0 {
+        // (it ended without running a line: its process is being killed)
+        OTHER_THREADS.fetch_sub(1, Ordering::SeqCst);
+    } else {
+        while rt::sys::object_wait(handle, signals::TERMINATED, u64::MAX).status()
+            == Some(Status::Interrupted)
+        {}
+    }
+    rt::sys::handle_close(handle);
+    rt::tls::free_thread(t);
 }
 
 /// The first thread's handle, for a call from another thread (made when the first thread was: `sigsend::first_thread`); 0 from the first thread.
