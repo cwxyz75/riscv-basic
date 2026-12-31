@@ -24039,6 +24039,22 @@ fn a_failed_exec_changes_nothing() -> Outcome {
     exec_case("failed")
 }
 
+/// SGN9: a child that ends while its parent is in an `exec` that fails is reported once, to a sleeping `waitpid` and as one `SIGCHLD`.
+fn a_child_that_ends_during_a_failed_exec_is_reported_once() -> Outcome {
+    exec_case("ending")
+}
+
+/// And with no process server.
+fn a_child_that_ends_during_a_failed_exec_is_reported_once_with_no_process_server() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/exec.expected");
+    let mut want = Vec::new();
+    for line in WANT.lines().filter(|l| l.starts_with("ending:")) {
+        want.extend_from_slice(line.as_bytes());
+        want.push(b'\n');
+    }
+    exec_run("ending-bare", &want)
+}
+
 fn a_vfork_child_that_execs_leaves_its_parent_running() -> Outcome {
     exec_case("vfork")
 }
@@ -25398,6 +25414,73 @@ fn ends_with(job: &[Registered], code: i64) -> Outcome {
 fn alive(job: &[Registered]) -> bool {
     job.iter()
         .all(|p| sys::object_wait(p.process, sig::TERMINATED, 0).status != 0)
+}
+
+/// USER-VIEW-SPEC job control (and Linux): the terminal's signals go to every process of the foreground group, one whose parent has ended among
+/// them, and to none of a group behind it.
+fn the_terminals_signals_reach_a_process_whose_parent_has_ended() -> Outcome {
+    let t = Terminal::start()?;
+    let mut said = Vec::new();
+    let mut orphan = |name: &[u8]| -> Result<(u32, u32), Detail> {
+        let leader = t.program(&[b"orphan", name])?;
+        wait_signal(leader.process, sig::TERMINATED, 5000, "the leader ended")?;
+        let mut want = name.to_vec();
+        want.extend_from_slice(b" orphan ");
+        t.hears(&mut said, &want)?;
+        t.hears(&mut said, b"ready\r\n")?;
+        let at = said
+            .windows(want.len())
+            .position(|w| w == want)
+            .unwrap_or(0)
+            + want.len();
+        let pid = said[at..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .fold(0, |n, b| n * 10 + u32::from(b - b'0'));
+        said.clear();
+        Ok((leader.pid, pid))
+    };
+    let (_, behind) = orphan(b"behind")?;
+    let (group, front) = orphan(b"front")?;
+    // (the hang-up signals the session's leader too: it ignores it, or nothing is left to ask about the orphans with)
+    rt::pid::sets(t.leader.conn, 0, 1 << (22 - 1) | 1, 0).map_err(|e| pid_err(e, line!()))?;
+    let there = |pid| rt::pid::signal(t.leader.conn, pid, 0).is_ok();
+    ensure!(there(behind) && there(front), "both orphans run");
+    rt::pid::tcsetpgrp(t.leader.conn, group, false).map_err(|e| pid_err(e, line!()))?;
+    let mut said = Vec::new();
+    t.type_byte(0x03)?;
+    t.hears(&mut said, b"front orphan got INT")?;
+    let m = proto::console::term::encode(7002, proto::console::term::OP_HANGUP).unwrap();
+    ensure_eq!(
+        st(sys::channel_write(
+            t.term,
+            m.as_ptr(),
+            m.len(),
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "the hang-up"
+    );
+    let until = sys::clock_get() + 5000;
+    while there(front) && sys::clock_get() < until {
+        nap(20)?;
+    }
+    ensure!(
+        !there(front),
+        "the hang-up ended the orphan in the foreground"
+    );
+    nap(200)?;
+    ensure!(there(behind), "and not the one behind");
+    ensure!(
+        !said.windows(6).any(|w| w == b"behind"),
+        "which heard nothing"
+    );
+    rt::pid::signal(t.leader.conn, behind, 9).map_err(|e| pid_err(e, line!()))?;
+    for h in [t.serial, t.ctl, t.term] {
+        sys::handle_close(h);
+    }
+    Ok(())
 }
 
 /// SGN10: the console server holds no process handle and needs none. Whatever handle a message brings it is closed, the retired foreground-set
@@ -72760,6 +72843,7 @@ fn ctest_case_bundle(
     }
     // (who is at the other end of a socket is the process server's to say: SGN7)
     let pids = match (args.get(1), args.get(2)) {
+        (Some(&b"exec"), Some(&b"ending-bare")) => None,
         (Some(&b"scm") | Some(&b"exec") | Some(&b"sigrt"), _)
         | (_, Some(&b"abandoned") | Some(&b"lostspawn") | Some(&b"deaf")) => Some(PidRig::start()?),
         _ => None,
@@ -76210,6 +76294,15 @@ fn a_failed_spawn_ends_the_program_the_process_server_holds() -> Outcome {
 
 /// `ctest pts GROUP` in a job with no limits: what it printed.
 fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
+    let mut argv: Vec<&[u8]> = vec![b"ctest", b"pts"];
+    argv.extend_from_slice(group);
+    let (code, got) = run_ctest_printed(&argv, None)?;
+    ensure_eq!(code, 0, "ctest pts exits 0");
+    Ok(got)
+}
+
+/// `ctest` with `argv` in a job with no limits, but for `max_prio` when one is given: its exit code and what it printed.
+fn run_ctest_printed(argv: &[&[u8]], max_prio: Option<u8>) -> Result<(i64, Vec<u8>), Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
     let image = rt::spawn::ImageRef {
@@ -76219,6 +76312,18 @@ fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
     };
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    if let Some(max) = max_prio {
+        ok(
+            sys::job_set_sched(j, max, 0, 1024),
+            "the job's highest priority",
+        )?;
+    }
+    // (the group of `ctest pts`, or what `ctest` was asked to run)
+    let group = match argv {
+        [_, b"pts", rest @ ..] => rest,
+        [_, rest @ ..] => rest,
+        [] => argv,
+    };
     let (out_mine, out_theirs) = socket()?;
     let (_fsd, mut fsroot, _bi) = start_memfsd()?;
     let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
@@ -76229,10 +76334,8 @@ fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
     let tmp = fsroot
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
-    let mut argv: Vec<&[u8]> = vec![b"ctest", b"pts"];
-    argv.extend_from_slice(group);
     let s = Startup::with(
-        &argv,
+        argv,
         &[],
         &[(b"/", 1), (b".", 2), (b"/tmp", 3)],
         &[(Role::Stdout, 0)],
@@ -76240,7 +76343,7 @@ fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
     .unwrap();
     // (the signal cases signal the children they fork: by a process server of the test's own, SGN7)
     let pids = match group.first() {
-        Some(&b"signals") => Some(PidRig::start()?),
+        Some(&b"signals") | Some(&b"sched") => Some(PidRig::start()?),
         _ => None,
     };
     let mut reservation = match &pids {
@@ -76252,7 +76355,7 @@ fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
         Some(r) => {
             give.push(r.take_conn());
             Startup::with(
-                &argv,
+                argv,
                 &[],
                 &[(b"/", 1), (b".", 2), (b"/tmp", 3)],
                 &[(Role::Stdout, 0), (Role::Process, 4)],
@@ -76274,7 +76377,7 @@ fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
     let mut buf = [0u8; 4096];
     // (the groups that run cases side by side say as each starts and ends: said on the console as it comes, so that a case that hangs the
     // run is named by the log; the cases' own output stays out of it)
-    let named = group.first() == Some(&b"signals".as_slice());
+    let named = matches!(group.first(), Some(&b"signals") | Some(&b"sched"));
     let mut said = 0;
     loop {
         match rt::io::read(out_mine, &mut buf) {
@@ -76300,8 +76403,7 @@ fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
     sys::handle_close(root);
     // (without a compiler or the fetched sources `ctest pts` exits 99, which is no pass)
     ensure!(code != 99, "{}", pts_stub());
-    ensure_eq!(code, 0, "ctest pts exits 0");
-    Ok(got)
+    Ok((code, got))
 }
 
 /// Why `ctest pts` exited 99: which of the two things it is built from the build did not have.
@@ -76338,6 +76440,55 @@ fn open_posix_fork_cases_match_the_host() -> Outcome {
         want.lines().count(),
         "the transcript has the host's number of lines"
     );
+    Ok(())
+}
+
+/// SCHED-SMP-SPEC 5.9: the Open POSIX Test Suite's scheduling cases (`pts.sched.list`), each in a forked child, in a job that may set any priority:
+/// every one passes, by its own verdict.
+fn open_posix_scheduling_cases_pass() -> Outcome {
+    let got = run_pts(&[b"sched"])?;
+    let got = core::str::from_utf8(&got).map_err(|_| msg_at(line!()))?;
+    let (mut passed, mut failed) = (0, false);
+    for line in got.lines() {
+        let verdict = line.contains(": exit ") || line.contains(": ended ");
+        failed |= verdict && !line.ends_with(": exit 0");
+        passed += usize::from(verdict);
+    }
+    if failed || passed != SCHED_CASES {
+        for line in got.lines() {
+            println!("{line}");
+        }
+    }
+    ensure!(!failed, "every case passes");
+    ensure_eq!(passed, SCHED_CASES, "every case ran");
+    Ok(())
+}
+
+/// How many cases `pts.sched.list` has, less those `pts.sched.skipped` names.
+const SCHED_CASES: usize = 69;
+
+/// SCHED-SMP-SPEC 5.9: the C library's scheduling calls (`ctest sched`, `libc/tests/c/sched.c`), in a job that may set any priority and in one capped
+/// at 20 as a program the launcher starts is, where a real-time policy is EPERM.
+fn scheduling_calls_obey_the_jobs_priority_limit() -> Outcome {
+    let mut good = true;
+    // (the capped edges are the kernel's word on which levels the policy's priorities are)
+    for (mode, max) in [
+        (b"full".as_slice(), None),
+        (b"capped", Some(20)),
+        (b"cap31", Some(31)),
+        (b"cap32", Some(32)),
+        (b"cap40", Some(40)),
+    ] {
+        let (_, got) = run_ctest_printed(&[b"ctest", b"sched", mode], max)?;
+        let got = core::str::from_utf8(&got).map_err(|_| msg_at(line!()))?;
+        if !got.ends_with("\nsched: 0 failures\n") {
+            good = false;
+            for line in got.lines() {
+                println!("{line}");
+            }
+        }
+    }
+    ensure!(good, "no check fails");
     Ok(())
 }
 
@@ -84828,6 +84979,11 @@ pub fn app_main() -> i32 {
         ("a_fault_in_the_signal_thread_ends_the_process", a_fault_in_the_signal_thread_ends_the_process),
         ("a_c_programs_fault_handlers_are_as_the_hosts", a_c_programs_fault_handlers_are_as_the_hosts),
         ("open_posix_timer_and_clock_cases_pass", open_posix_timer_and_clock_cases_pass),
+        (
+            "scheduling_calls_obey_the_jobs_priority_limit",
+            scheduling_calls_obey_the_jobs_priority_limit,
+        ),
+        ("open_posix_scheduling_cases_pass", open_posix_scheduling_cases_pass),
         ("alarm_stops_a_loop", alarm_stops_a_loop),
         ("a_step_of_the_clock_wakes_an_absolute_sleeper_on_time", a_step_of_the_clock_wakes_an_absolute_sleeper_on_time),
         ("the_wall_clock_costs_no_system_call", the_wall_clock_costs_no_system_call),
@@ -85057,6 +85213,14 @@ pub fn app_main() -> i32 {
             a_failed_exec_changes_nothing,
         ),
         (
+            "a_child_that_ends_during_a_failed_exec_is_reported_once",
+            a_child_that_ends_during_a_failed_exec_is_reported_once,
+        ),
+        (
+            "a_child_that_ends_during_a_failed_exec_is_reported_once_with_no_process_server",
+            a_child_that_ends_during_a_failed_exec_is_reported_once_with_no_process_server,
+        ),
+        (
             "a_vfork_child_that_execs_leaves_its_parent_running",
             a_vfork_child_that_execs_leaves_its_parent_running,
         ),
@@ -85176,6 +85340,10 @@ pub fn app_main() -> i32 {
         (
             "consoled_holds_no_process_handle",
             consoled_holds_no_process_handle,
+        ),
+        (
+            "the_terminals_signals_reach_a_process_whose_parent_has_ended",
+            the_terminals_signals_reach_a_process_whose_parent_has_ended,
         ),
         (
             "a_two_gib_sparse_vmo_is_mapped_touched_and_given_back",
@@ -86970,7 +87138,9 @@ pub fn app_main() -> i32 {
     // them swap tests that need no machine before them), and the two tests that need the fetched sources (`two_sqlite_writers_keep_the_database_whole` 19 to 22 s on the runner,
     // `open_posix_fork_cases_match_the_host`). The list is in `scripts/os_boot_test.py` too. None of them is a test whose marker the boot script looks for in shard `a`, a lock-census test,
     // a fresh-machine test, or a user of the hello, conformance and fuzzer images.
-    const SHARD_G: [&str; 56] = [
+    const SHARD_G: [&str; 58] = [
+        "scheduling_calls_obey_the_jobs_priority_limit",
+        "open_posix_scheduling_cases_pass",
         "two_sqlite_writers_keep_the_database_whole",
         "open_posix_fork_cases_match_the_host",
         "what_a_holder_does_to_a_socket_after_fork_is_seen_by_the_other",

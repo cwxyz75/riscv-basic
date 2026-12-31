@@ -1728,6 +1728,7 @@ unsafe fn exec_start(
         crate::ptimer::alarm_take()
     };
     passing.alarm = alarm;
+    crate::testhooks::exec_hold();
     let started = start(&name, &args, &env, passing, Unsent(0));
     if let (Err(_), Some((deadline, period))) = (&started, alarm) {
         crate::ptimer::alarm_inherit(deadline, period);
@@ -1843,6 +1844,7 @@ unsafe fn exec_in_place(
         Ok(w) => w,
         Err(e) => return failed(e),
     };
+    crate::testhooks::exec_hold();
     let h = match start(&name, &args, &env, passing, conn) {
         Ok((h, _)) => h,
         Err(e) => return failed(e),
