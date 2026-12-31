@@ -332,7 +332,7 @@ mod refile {
     fn on<R>(shared: &Shared<KObj>, f: impl FnOnce(&mut View<'_, KObj>) -> R) -> R {
         let timers = TimerSet::new();
         let mut ans = Answer::new();
-        ans.fit(shared).unwrap();
+        ans.fit().unwrap();
         let mut view = View::new(shared, &timers, &mut ans);
         f(&mut view)
     }
@@ -430,9 +430,8 @@ mod refile {
         filer.join().unwrap();
         changer.join().unwrap();
         ipc::port_queue_in(&mut reg.cx(), &table, port, 0, [0; 32], &mut jobs).unwrap();
-        let n = reg.cx().take_notify();
-        let woken: Vec<u64> = n.threads.slices().flatten().copied().collect();
-        reg.cx().recycle_notify(n);
+        let n = reg.cx().take_wakes();
+        let woken: Vec<u64> = n.to_vec();
         assert_eq!(
             woken,
             [1],

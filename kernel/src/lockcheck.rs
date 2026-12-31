@@ -362,6 +362,7 @@ pub fn switch_point(what: &'static str) {
     // (a pin is entered only with preemption disabled, which here is interrupts off: a hart that reaches a switch point with them on is not inside one, and its
     // record may not be read from a thread that can move)
     if !crate::irq::enabled() {
+        crate::percpu::check_no_owed_wakes(what);
         percpu::this().held.with(|h| h.switch_point(what));
         // (ODL1: nothing carries a lock over a switch any more, so a hart that reaches a switch point holds none)
         debug_assert!(

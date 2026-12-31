@@ -3060,6 +3060,14 @@ impl<T: Object> Registry<T> {
         }
     }
 
+    /// The debug kernel's check of the wake chains ([`crate::obsrec::ChainWatch`]), installed at boot while the registry is the only owner of its shared
+    /// part; a no-op when it is not.
+    pub fn set_chain_watch(&mut self, w: &'static dyn crate::obsrec::ChainWatch) {
+        if let Some(s) = alloc::sync::Arc::get_mut(&mut self.shared) {
+            s.recs.set_chain_watch(w);
+        }
+    }
+
     /// What a collector's unit over this registry reaches: [`Reach`], the caller's dying list and answer (the host's worlds step a pass or a sweep with a
     /// section's, as a call does; the kernel's collector brings its own list and answer, with no registry).
     pub fn collecting<R>(
@@ -3891,9 +3899,6 @@ fn destroy_taken<T: Object>(
     }
     v.destroyed(id, Some(&mut q));
     T::q_for_each_watched(&q, &mut |o, slot| bound_remove_in(cells, o, id, slot));
-    if port {
-        shared.obs_counters().port_gone();
-    }
     let credit = job.map(|j| {
         (
             j,

@@ -1020,6 +1020,18 @@ pub mod faultalloc {
         NO_SECTION.load(Relaxed) == crate::thread::current().saturating_add(1)
     }
 
+    /// The memory worker does not run a queued pager close while this is set (HR1, `debug_stat` 453): a test cannot otherwise look at a close that is
+    /// queued and not yet made.
+    static CLOSES_HELD: AtomicBool = AtomicBool::new(false);
+
+    pub fn hold_closes(on: bool) {
+        CLOSES_HELD.store(on, Relaxed);
+    }
+
+    pub fn closes_held() -> bool {
+        CLOSES_HELD.load(Relaxed)
+    }
+
     /// Sections made since boot because a hart had no spare (`debug_stat` 445, WN3).
     pub static SECTIONS_MADE: AtomicU64 = AtomicU64::new(0);
 

@@ -1767,12 +1767,6 @@ pub fn bounded_sleep<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// Run `f`, a sleep whose length a program controls, made by code that may hold a section of its hart's and cannot give it back: a hold that is
-/// known and not fixed (D42). [`bounded_sleep`]'s effect on the assertion, under a name that claims nothing.
-pub fn sleep_keeping_section<R>(f: impl FnOnce() -> R) -> R {
-    bounded_sleep(f)
-}
-
 /// The section [`own_sec_take`] gave goes back to the calling thread's record.
 pub fn own_sec_put(s: kcore::fbox::FBox<kcore::observe::Section>) {
     let old = irq::off(|| {
@@ -2133,6 +2127,7 @@ pub fn preempt_point() {
     {
         let was = irq::save_and_disable();
         crate::percpu::check_switch_allowed("thread::preempt_point");
+        crate::percpu::check_no_owed_wakes("thread::preempt_point");
         irq::restore(was);
     }
     let me = crate::percpu::this();
@@ -3557,19 +3552,34 @@ pub fn wake_many_quiet(tids: &[Tid]) {
     note_resched();
 }
 
-/// `wake_many` by a thread that is about to block (a `channel_call` that queued its request, L24): each woken thread is placed on this hart with no IPI
-/// and runs here when the caller blocks. The section that queued the request set the hart's `wake_sync` flag, and the delivery that follows the section
-/// (`user::call::wake_answer`, WOB2) calls this instead of `wake_many`; like it, it is made with no lock held (K4).
-pub fn wake_many_sync(tids: &[Tid]) {
-    irq::off(|| {
-        for &tid in tids {
-            if sched().state(tid) == Some(State::Blocked) {
-                WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            }
-            let _ = sched().wake_sync_on(hart(), tid);
+/// The wakes an answer collected ([`kcore::observe::Answer::drain_wakes`]), made as one batch: every woken thread is runnable before the reschedule
+/// they ask for (T62, as `wake_many`). `sync`: by a thread that is about to block (a `channel_call` that queued its request, L24: the section that queued
+/// it set the hart's `wake_sync` flag): each woken thread is placed on this hart with no IPI and runs here when the caller blocks. Interrupts off.
+pub fn wake_chain_quiet(
+    ans: &mut kcore::observe::Answer,
+    recs: &kcore::obsrec::RecArena,
+    sync: bool,
+) {
+    debug_assert!(!irq::enabled(), "a quiet wake needs interrupts off");
+    if !ans.has_wakes() {
+        return;
+    }
+    ans.drain_wakes(recs, |tid| {
+        if sched().state(tid) == Some(State::Blocked) {
+            WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
-        note_resched();
+        let _ = if sync {
+            sched().wake_sync_on(hart(), tid)
+        } else {
+            sched().wake_on(hart(), tid)
+        };
     });
+    note_resched();
+}
+
+/// [`wake_chain_quiet`] with interrupts turned off for it: the caller's collection was made with them off, or they are turned off from the collection on.
+pub fn wake_chain(ans: &mut kcore::observe::Answer, recs: &kcore::obsrec::RecArena) {
+    irq::off(|| wake_chain_quiet(ans, recs, false));
 }
 
 /// Is `tid` blocked right now (a test hook)?

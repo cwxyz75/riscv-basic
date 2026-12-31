@@ -540,6 +540,11 @@ pub mod cpu {
         unimplemented!()
     }
     /// # Safety
+    /// As the riscv64 layer's. (A stub: AR1c.)
+    pub unsafe fn word_at_thread_pointer(offset: usize) -> usize {
+        unimplemented!()
+    }
+    /// # Safety
     /// `p` is the address of this hart's per-CPU record, alive for as long as the hart runs. (A stub: AR1c.)
     pub unsafe fn set_thread_pointer(p: usize) {
         unimplemented!()

@@ -92,8 +92,8 @@ impl ksys::pager::Env for KernelEnv {
         kernel_write(end, msg)
     }
 
-    fn close_kernel_end(&mut self, h: Handle) {
-        close_kernel_end(h);
+    fn close_kernel_end(&mut self, h: Handle, job: JobId, close: ipc::PagerClose) {
+        close_kernel_end(h, job, close);
     }
 
     fn wake(&mut self, tids: &[Tid]) {
@@ -182,13 +182,13 @@ fn with_answer(f: impl FnOnce(&mut kcore::observe::View<'_, ipc::KObj>)) {
     let (Some(shared), Some(timers)) = (obj_shared(), super::hot::hot_timers()) else {
         return;
     };
-    // (the answer's room is the kernel's own, as `kernel_write`'s: a wake past it goes on the answer's chain and is made by `drain_wakes` below)
+    // (the wakes go on the answer's chain and are made by `deliver_wakes` below: the answer's room is for removed handles alone)
     let Ok(mut ans) = crate::heap::nofail(|| {
         kcore::fbox::FBox::try_new_with(kcore::observe::Answer::new).map_err(|_| Status::NoMemory)
     }) else {
         return;
     };
-    let _ = ans.fit(shared);
+    let _ = ans.fit();
     // (an epoch read section is entered with preemption disabled, which is interrupts off here: a caller that runs a process's teardown or a pager's death on a kernel thread (`user::finish`, the
     // teardown worker) has them on, red epic gate 51705648662)
     // (the wakes in the same section: an answer with wakes on its chain owns them, so nothing may preempt it between the match and the delivery)
@@ -206,8 +206,7 @@ fn with_answer(f: impl FnOnce(&mut kcore::observe::View<'_, ipc::KObj>)) {
 fn deliver_wakes(shared: &kcore::object::Shared<ipc::KObj>, ans: &mut kcore::observe::Answer) {
     if !ans.is_empty() {
         crate::heap::nofail(|| {
-            ans.threads().slices().for_each(super::wake::wake_ids);
-            ans.drain_wakes(shared.recs(), &mut |t| super::wake::wake_ids(&[t]));
+            crate::thread::wake_chain(ans, shared.recs());
         });
         ans.clear();
     }
@@ -271,7 +270,7 @@ fn kernel_write(end: ObjId, msg: &[u8]) -> Result<(), Status> {
             .map_err(|_| Status::NoMemory)?;
         Ok((data, ans))
     })?;
-    let _ = ans.fit(shared);
+    let _ = ans.fit();
     // (interrupts off for the section and its wakes, as `with_answer`)
     let r = irq::off(|| {
         let r = {
@@ -289,23 +288,39 @@ fn kernel_write(end: ObjId, msg: &[u8]) -> Result<(), Status> {
 }
 
 /// Close the kernel's handle `h` in its own table (`HT` of the last instance, then the end's `OBJ`), in a kernel context of its own (its wakes and the
-/// destructions it begins paid at its end). Tried again until the context's section can be had: a handle of the kernel's must not leak.
+/// destructions it begins paid at its end), and give the pager's `job` back what the close held. With no memory for the context the close is left to the
+/// memory worker, which has a section of its own for it (`deferred::PagerCloseNode`), and nothing is waited for: the call that destroyed the pager may still
+/// hold its hart's section (HR1, D42).
 #[inline(never)]
-fn close_kernel_end(h: Handle) {
-    let mut tries = 0u32;
-    let mut cx = loop {
-        match super::call::CallCx::kernel() {
-            Ok(cx) => break cx,
-            Err(_) if tries < 256 => {
-                tries = tries.saturating_add(1);
-                super::collector::kick();
-                // (a close on a page fault's path (a pager's death found there): a switch point, X7)
-                super::calls::slice_point();
-            }
-            // (until memory comes back, which programs decide; the call that destroyed the pager may still hold its section: D42)
-            Err(_) => thread::sleep_keeping_section(|| thread::sleep_ns(1_000_000)),
+fn close_kernel_end(h: Handle, job: JobId, mut close: ipc::PagerClose) {
+    match super::call::CallCx::kernel() {
+        Ok(cx) => {
+            super::call::call_end(close_in(cx, h));
+            paid_back(job, close.paid);
         }
-    };
+        Err(_) => match close.later.take() {
+            Some(later) => later.queue(h, job, close.paid),
+            // INVARIANT: every pager the kernel makes has its room (`pager_create_call`)
+            None => debug_assert!(false, "a pager with no room for its close"),
+        },
+    }
+}
+
+/// [`close_kernel_end`] as the memory worker runs it, on the section it keeps for this: the section back, empty and still fitted.
+pub(crate) fn close_queued(
+    h: Handle,
+    job: JobId,
+    paid: bool,
+    sec: kcore::fbox::FBox<kcore::observe::Section>,
+) -> kcore::fbox::FBox<kcore::observe::Section> {
+    let cx = close_in(super::call::CallCx::kernel_on(sec), h);
+    let sec = super::call::call_end_keeping(cx);
+    paid_back(job, paid);
+    sec
+}
+
+/// The close itself, the context back for its end.
+fn close_in(mut cx: super::call::CallCx, h: Handle) -> super::call::CallCx {
     // (no preemption point between the close and the delivery of its wakes, on a kernel thread either: `Answer::drain_wakes`)
     irq::off(|| {
         {
@@ -313,8 +328,15 @@ fn close_kernel_end(h: Handle) {
             let mut t = ktable().lock();
             let _ = t.close(&mut objs, h);
         }
-        super::call::call_end(cx);
+        cx.wake_now();
     });
+    cx
+}
+
+fn paid_back(job: JobId, paid: bool) {
+    if paid {
+        ksys::pager::close_paid(&mut kmem::lazy_jobs(), job);
+    }
 }
 
 /// A thread's wait for a page out on swap, counted while it lasts (`kcore::swap::waiting`: the call that takes a page's slot away asks, after it did, whether any

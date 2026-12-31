@@ -1291,8 +1291,8 @@ impl Env for CountEnv<'_> {
     fn write(&mut self, end: ObjId, msg: &[u8]) -> Result<(), Status> {
         self.inner.write(end, msg)
     }
-    fn close_kernel_end(&mut self, h: Handle) {
-        self.inner.close_kernel_end(h)
+    fn close_kernel_end(&mut self, h: Handle, job: kcore::job::JobId, c: kcore::ipc::PagerClose) {
+        self.inner.close_kernel_end(h, job, c)
     }
     fn wake(&mut self, tids: &[u64]) {
         self.inner.wake(tids)
@@ -1383,8 +1383,8 @@ impl Env for AliveAtWake<'_> {
     fn write(&mut self, end: ObjId, msg: &[u8]) -> Result<(), Status> {
         self.inner.write(end, msg)
     }
-    fn close_kernel_end(&mut self, h: Handle) {
-        self.inner.close_kernel_end(h)
+    fn close_kernel_end(&mut self, h: Handle, job: kcore::job::JobId, c: kcore::ipc::PagerClose) {
+        self.inner.close_kernel_end(h, job, c)
     }
     fn wake(&mut self, tids: &[u64]) {
         if self.seen.is_none() {

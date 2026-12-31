@@ -76,20 +76,17 @@ pub(crate) fn with_irq_view<R>(
     Some(r)
 }
 
-/// Make the wakes this hart's interrupt answer collected (interrupts off, no object lock held, K4), and empty it: the threads as one batch, then the
-/// answer's chain (the wakes past its room). Allocates nothing (the answer keeps its room).
+/// Make the wakes this hart's interrupt answer collected (interrupts off, no object lock held, K4), and empty it: the answer's chain as one batch.
+/// Allocates nothing.
 fn deliver_irq_wakes() {
     let me = crate::percpu::this();
     let Some(mut ans) = me.irq_ans.take() else {
         return;
     };
     if !ans.is_empty() {
-        crate::heap::nofail(|| {
-            ans.threads().slices().for_each(thread::wake_many);
-            if let Some(shared) = obj_shared() {
-                ans.drain_wakes(shared.recs(), &mut |t| thread::wake_many(&[t]));
-            }
-        });
+        if let Some(shared) = obj_shared() {
+            crate::heap::nofail(|| thread::wake_chain(&mut ans, shared.recs()));
+        }
         ans.clear();
     }
     drop(me.irq_ans.put(ans));

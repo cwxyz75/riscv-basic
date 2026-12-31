@@ -7368,6 +7368,53 @@ fn calls_that_make_nothing_are_never_refused() -> Outcome {
     Ok(())
 }
 
+/// HR1 (acceptance): a call that destroys a pager when no section can be had for the close of its channel's kernel end, the heap full, returns: the close
+/// is left to the memory worker and nothing is waited for. Many closes queued at once, each made once; a new pager and the end of the job that paid for
+/// the queued ones while they are queued. (On a `fault-alloc` kernel; without one the closes are made at once.)
+fn a_pager_close_with_no_section_is_left_to_the_memory_worker() -> Outcome {
+    const PAGERS: usize = 16;
+    let refusing = sweep_stat(203, 0) != 0;
+    let j = ok(sys::job_create(root_job()?, &OPEN_LIMITS), "job_create")?.a1 as u64;
+    let mut pagers = [(0u64, 0u64); PAGERS];
+    for p in &mut pagers {
+        let r = ok(sys::pager_create_in(j), "pager_create_in")?;
+        *p = (r.a1 as u64, r.a2 as u64);
+    }
+    // (453: the queued closes are held, so that what follows happens with every one of them still queued)
+    sweep_stat(453, 1);
+    sweep_stat(447, 1);
+    sweep_stat(208, 1);
+    for &(pager, _) in &pagers {
+        sys::handle_close(pager);
+    }
+    sweep_stat(201, 0);
+    sweep_stat(447, 0);
+    if refusing {
+        for &(_, chan) in &pagers {
+            let r = sys::object_wait(chan, sig::PEER_CLOSED, sys::clock_get());
+            ensure!(r.status != 0, "a queued close is not made yet");
+        }
+    }
+    // (another pager beside the queued ones, closed with its context in hand)
+    let r = ok(sys::pager_create(), "pager_create")?;
+    sys::handle_close(r.a1 as u64);
+    let w = sys::object_wait(r.a2 as u64, sig::PEER_CLOSED, sys::clock_get() + 10_000);
+    ensure_eq!(w.status, 0, "a close made at once beside queued ones");
+    sys::handle_close(r.a2 as u64);
+    // (the job goes while its closes are queued: each holds what it paid)
+    sys::handle_close(j);
+    sweep_stat(453, 0);
+    for &(_, chan) in &pagers {
+        let w = sys::object_wait(chan, sig::PEER_CLOSED, sys::clock_get() + 10_000);
+        ensure_eq!(w.status, 0, "the queued close is made");
+        sys::handle_close(chan);
+    }
+    if refusing {
+        println!("suite: pager closes were left to the memory worker");
+    }
+    Ok(())
+}
+
 /// WN5 (acceptance): a thread stopped at its return to user code can be suspended, resumed and interrupted out of a wait with the heap refusing.
 fn a_stopped_thread_can_be_resumed_with_the_heap_refusing() -> Outcome {
     use rt::abi::suspend_flags::AT_USER;
@@ -83714,6 +83761,10 @@ pub fn app_main() -> i32 {
         (
             "a_binding_ends_with_a_handle_sent_by_channel_call",
             a_binding_ends_with_a_handle_sent_by_channel_call,
+        ),
+        (
+            "a_pager_close_with_no_section_is_left_to_the_memory_worker",
+            a_pager_close_with_no_section_is_left_to_the_memory_worker,
         ),
         (
             "a_stopped_thread_can_be_resumed_with_the_heap_refusing",

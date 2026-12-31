@@ -1504,17 +1504,14 @@ fn a_spawned_thread_has_its_wait_record_before_it_runs() {
     let mut w = world();
     let reg = w.us.shared.reg.shared().clone();
     let free = reg.recs().free_len();
-    let admitted = reg.obs_counters().room().0;
     let hold = reg.obs_hold().expect("a free record");
     assert_eq!(reg.recs().free_len(), free - 1);
-    assert_eq!(reg.obs_counters().room().0, admitted, "not yet a thread's");
     let mut s = w.spawn(w.plain()).unwrap();
     let tid = 1000 + w.us.parts.count() as u64;
     let rec = hold.keep();
     reg.obs_bind(rec, tid);
     w.register(&mut s);
     assert_eq!(reg.recs().thread(rec), Some(tid));
-    assert_eq!(reg.obs_counters().room().0, admitted + 1);
     assert_eq!(reg.obs_matched(rec), None);
     assert!(w.us.shared.reg.obs_registration_of(rec).is_none());
     reg.obs_retire(rec);
@@ -1527,7 +1524,6 @@ fn a_refused_spawn_gives_its_wait_record_back() {
     let mut w = world();
     let reg = w.us.shared.reg.shared().clone();
     let free = reg.recs().free_len();
-    let admitted = reg.obs_counters().room().0;
     {
         let _hold = reg.obs_hold().expect("a free record");
         // (an entry that is not executable: refused after the record was taken)
@@ -1536,5 +1532,4 @@ fn a_refused_spawn_gives_its_wait_record_back() {
         assert!(w.spawn(rec).is_err());
     }
     assert_eq!(reg.recs().free_len(), free);
-    assert_eq!(reg.obs_counters().room().0, admitted);
 }

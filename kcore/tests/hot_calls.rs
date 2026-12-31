@@ -27,7 +27,7 @@ fn view<'a>(
     reg: &'a kcore::object::Registry<kcore::ipc::KObj>,
     ans: &'a mut Answer,
 ) -> View<'a, KObj> {
-    ans.fit(reg.shared()).unwrap();
+    ans.fit().unwrap();
     View::new(reg.shared(), &reg.timers, ans)
 }
 
@@ -397,7 +397,7 @@ fn a_later_round_stops_at_a_binding_the_call_reported() {
             port_unbind_in(&mut reg.cx(), &t, port, 8, &mut jobs).unwrap();
         }
         let mut ans = Answer::new();
-        ans.fit(reg.cx().shared()).unwrap();
+        ans.fit().unwrap();
         let mut v = view(&reg.reg, &mut ans);
         hot::port_poll(
             &mut v,
@@ -553,7 +553,7 @@ fn a_reply_is_staged_in_its_calls_record_and_an_aborted_read_puts_it_back() {
         .unwrap();
     }
     assert!(
-        ans.threads().iter().any(|&x| x == CALLER),
+        ans.take_wakes(reg.reg.shared().recs()).contains(&CALLER),
         "the reply woke the call"
     );
     // the caller's first read of it fails to copy: the reply goes back to the record, and the call is woken to read it
@@ -576,7 +576,7 @@ fn a_reply_is_staged_in_its_calls_record_and_an_aborted_read_puts_it_back() {
         held.abort(&mut v);
     }
     // (the caller is the one reader of its reply and is awake: nobody is left to wake)
-    assert!(ans2.threads().is_empty(), "the abort woke nobody");
+    assert!(!ans2.has_wakes(), "the abort woke nobody");
     let got = {
         let mut v = view(&reg.reg, &mut ans);
         hot::read_begin(&mut v, &t, a, Some(id), (64, 0), usize::MAX).unwrap()
@@ -959,7 +959,7 @@ fn poll_failing_after(
     let shared = reg.shared().clone();
     let timers = kcore::timer::TimerSet::new();
     let mut ans = Answer::new();
-    ans.fit(&shared).unwrap();
+    ans.fit().unwrap();
     let mut v = View::new(&shared, &timers, &mut ans);
     let mut round = hot::PollRound::EMPTY;
     let mut seen = Vec::new();
@@ -1172,7 +1172,7 @@ fn a_hot_call_queues_its_request_and_registers_its_wait_in_one_take() {
         .unwrap();
     }
     assert!(
-        ans2.threads().iter().any(|&x| x == CALLER),
+        ans2.take_wakes(reg.reg.shared().recs()).contains(&CALLER),
         "the reply woke the call registered with its request"
     );
     let got = {

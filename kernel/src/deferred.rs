@@ -19,9 +19,14 @@
 //! `census_device_worker_has_its_own_path` and the suite's `device_teardown_is_off_other_calls` and `iodomain_destroy_terminates`.
 
 use crate::thread::{self, Registered};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use alloc::boxed::Box;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use kcore::deferred::{Lift, Unit, KIND_DEVICE, KIND_MEMORY, KIND_TEARDOWN};
+use kcore::fbox::FBox;
+use kcore::ipc::DeferredClose;
+use kcore::job::JobId;
 use kcore::kwindow::BootKthread;
+use kcore::observe::Section;
 use kcore::sched::Prio;
 use klock::workq::{CompletionNode, Item, Queue, Waiters};
 
@@ -168,6 +173,83 @@ pub fn queue_starved(prio: u8) {
     STARVED_LIFTS.fetch_add(1, Ordering::SeqCst);
     MEMORY.apply_lift();
     MEMORY.queue(&STARVED_WORK);
+}
+
+const _: () = assert!(
+    kcore::job::charged_bytes(core::mem::size_of::<PagerCloseNode>() as u64)
+        + kcore::job::charged_bytes(core::mem::size_of::<kcore::ipc::PagerClose>() as u64)
+        <= kcore::ipc::PAGER_CLOSE_BYTES
+);
+
+/// A pager's queued close of its channel's kernel end (HR1): made with the pager, queued on the memory worker when the close's context cannot be had, and
+/// freed by its own run. Once queued it waits for nothing but the worker's turn: the close takes the kernel table's `HT` and the end's object, and the
+/// destructions it begins are paid on the section below.
+pub struct PagerCloseNode {
+    item: Item,
+    end: abi::Handle,
+    job: JobId,
+    paid: bool,
+}
+
+impl PagerCloseNode {
+    /// `None`: no memory.
+    pub fn try_new() -> Option<Box<dyn DeferredClose>> {
+        let node = FBox::try_new(PagerCloseNode {
+            item: Item::new(run_pager_close),
+            end: abi::Handle(0),
+            job: JobId::ROOT,
+            paid: false,
+        })
+        .ok()?;
+        // SAFETY: a `Box<[T; 1]>` and a `Box<T>` have the same allocation (size and alignment of `T`), so the pointer is the one a `Box<T>` frees.
+        let node =
+            unsafe { Box::from_raw(Box::into_raw(node.into_box()).cast::<PagerCloseNode>()) };
+        Some(node)
+    }
+}
+
+impl DeferredClose for PagerCloseNode {
+    fn queue(mut self: Box<Self>, end: abi::Handle, job: JobId, paid: bool) {
+        (self.end, self.job, self.paid) = (end, job, paid);
+        let node = Box::into_raw(self);
+        // SAFETY: the node is alive and in place until the run of its item takes the box back; nothing else has the pointer.
+        unsafe {
+            (*node).item.set_arg(node as usize);
+            MEMORY.queue_record(&(*node).item);
+        }
+    }
+}
+
+/// The section a queued pager close runs on (HR1), made and fitted at boot: **the memory worker's alone**, and one item at a time uses it (the worker runs
+/// its items one after another), so it is there however many closes are queued. Null while an item has it.
+static CLOSE_SECTION: AtomicPtr<[Section; 1]> = AtomicPtr::new(core::ptr::null_mut());
+
+fn put_close_section(sec: FBox<Section>) {
+    CLOSE_SECTION.store(Box::into_raw(sec.into_box()), Ordering::Release);
+}
+
+#[allow(clippy::panic)] // INVARIANT: one thread runs the items, one at a time, and each puts the section back
+fn run_pager_close(item: *const Item) -> Unit {
+    // (a `fault-alloc` kernel's test holds the close back, to look at a queued one)
+    #[cfg(feature = "fault-alloc")]
+    while crate::heap::faultalloc::closes_held() {
+        thread::sleep_ns(1_000_000);
+    }
+    // SAFETY: `run` is given the queued item, alive until this run; its word is the node's own address, set by `queue`, which gave up the box.
+    let node = unsafe { Box::from_raw((*item).arg() as *mut PagerCloseNode) };
+    let sec = CLOSE_SECTION.swap(core::ptr::null_mut(), Ordering::Acquire);
+    if sec.is_null() {
+        panic!("the memory worker's close section is not there");
+    }
+    // SAFETY: a non-null value is the box `put_close_section` gave up, taken back once by the swap.
+    let sec = FBox::from_box(unsafe { Box::from_raw(sec) });
+    let mut sec = crate::user::pagers::close_queued(node.end, node.job, node.paid, sec);
+    debug_assert!(
+        sec.answer().has_bufs() && !sec.answer().has_wakes(),
+        "the close section is empty and fitted"
+    );
+    put_close_section(sec);
+    Unit::Done
 }
 
 /// The unit made progress since the worker last ended a batch (a batch that did nothing is no completion: a waiter woken by it would only queue the unit again).
@@ -525,10 +607,25 @@ fn worker_main(i: usize) {
     }
 }
 
+/// The section of [`CLOSE_SECTION`], made and fitted (boot, before the memory worker).
+#[allow(clippy::panic)] // INVARIANT: boot, with the whole heap free
+fn make_close_section() {
+    let Ok(mut sec) = FBox::try_new_with(Section::new) else {
+        panic!("the memory worker's close section");
+    };
+    if sec.fit_call().is_err() {
+        panic!("the memory worker's close section");
+    }
+    put_close_section(sec);
+}
+
 /// Make the three worker threads (boot, once the scheduler runs and before the first user thread: they live as long as the kernel, so they are part of the
 /// threads' baseline the end-of-suite check compares with). Does nothing the second time.
 pub fn start() {
     klock::workq::set_teardown_hook(run_teardown);
+    if MEMORY.tid.load(Ordering::Acquire) == 0 {
+        make_close_section();
+    }
     let kinds = [
         BootKthread::DeviceWorker,
         BootKthread::MemoryWorker,

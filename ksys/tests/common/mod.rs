@@ -429,9 +429,8 @@ pub fn cleanup(w: &mut World) {
 
 /// The answer a section collected (the threads to wake, the ports that changed), taken and given back: what the kernel does at the end of every section.
 pub fn drain_answer(objs: &mut kcore::ipc::Kobjs) -> Vec<u64> {
-    let n = objs.take_notify();
-    let woken: Vec<u64> = n.threads.iter().copied().collect();
-    objs.recycle_notify(n);
+    let n = objs.take_wakes();
+    let woken: Vec<u64> = n.to_vec();
     woken
 }
 

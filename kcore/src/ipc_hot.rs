@@ -2897,11 +2897,8 @@ pub fn port_create(
     if room.port.is_none() || !room.has(1) {
         return Err(HotError::Full(Full::Refused));
     }
-    if !v.shared().obs_counters().port_made() {
-        return Err(HotError::Full(Full::Refused));
-    }
     let mut port = room.port.take();
-    let r = create_one(
+    create_one(
         v,
         table,
         room,
@@ -2912,11 +2909,7 @@ pub fn port_create(
             Rights::PORT,
         ),
         |v, id| open_port(v, id, payer.job(), &mut port),
-    );
-    if r.is_err() {
-        v.shared().obs_counters().port_gone();
-    }
-    r
+    )
 }
 
 /// A new port's state under its second lock, stamped as this port's (whatever the slot's last port left there is dropped, OSP4 review finding 3),

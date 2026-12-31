@@ -28,6 +28,11 @@ pub fn restore(was_enabled: bool) {
 
 #[track_caller]
 pub fn enable() {
+    // (the count first, a load: `sstatus` is read only when something is owed, a CSR read being dear under emulation)
+    #[cfg(debug_assertions)]
+    if crate::percpu::owed_wakes_here() != 0 && !enabled() {
+        crate::percpu::check_no_owed_wakes("interrupts turned on");
+    }
     crate::latency::interrupts_on();
     // SAFETY: sets sstatus.SIE; callers only do so where a timer interrupt may be taken.
     unsafe { asm!("csrsi sstatus, 2") };

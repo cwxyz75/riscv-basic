@@ -1600,6 +1600,11 @@ fn fault_alloc_stat(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
             crate::heap::faultalloc::arm_at_parked_wait();
             return Some(0);
         }
+        // (HR1) 453: the memory worker holds back the queued pager closes (`a2` = 1) or runs them (0)
+        453 => {
+            crate::heap::faultalloc::hold_closes(a[2] != 0);
+            return Some(0);
+        }
         // (WN6) 449: every class-R allocation is refused from the calling thread's next `channel_call` wake on
         449 => {
             crate::heap::faultalloc::arm_at_call_wake();
