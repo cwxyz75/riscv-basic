@@ -1954,6 +1954,20 @@ pub extern "C" fn __os_sleep_objects() -> u64 {
     SLEEP_OBJECTS.load(Ordering::Relaxed)
 }
 
+/// Run `f`, between a look for signals and the sleep that follows it: `f` may call a server, and such a call uses up the word the sleep
+/// looks at. What the word said before it, and what came in during it, is said again.
+pub(crate) fn keeping_the_word(f: impl FnOnce()) {
+    let me = me();
+    let (word, before) = (me.poke.load(Ordering::SeqCst), pending());
+    f();
+    if word != 0
+        || pending() & !before & !me.mask.load(Ordering::Relaxed) != 0
+        || crate::cancel::interrupts()
+    {
+        me.poke.store(1, Ordering::SeqCst);
+    }
+}
+
 /// The server holds a signal and the ask for it is refused for want of memory: a call that would sleep while the program waits for
 /// signals (a handler, a signalfd) answers `ENOMEM`, as nothing else makes it hear. Asks again first.
 pub(crate) fn cannot_hear() -> bool {
@@ -1961,7 +1975,7 @@ pub(crate) fn cannot_hear() -> bool {
     if !deaf() {
         return false;
     }
-    crate::reactor::check();
+    keeping_the_word(crate::reactor::check);
     deaf() && waits_for_signals(&TABLE.lock())
 }
 

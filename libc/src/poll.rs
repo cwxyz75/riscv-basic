@@ -688,7 +688,8 @@ impl Set {
             }
             let garbage = core::mem::take(&mut st.garbage);
             drop(st);
-            drop(garbage);
+            // (between the look for signals and the sleep)
+            crate::sig::keeping_the_word(|| drop(garbage));
             r?;
         }
         // (with no way to hear of a signal the wait does not sleep: what is ready now, or `ENOMEM`)
