@@ -1441,6 +1441,7 @@ fn pause_stat(a: [u64; 6]) -> u64 {
                 crate::smp::send_ipi(h, crate::percpu::IPI_LATE_PLANT);
                 1
             }
+            454 => crate::smp::LATE_PLANT_ENDED_NS.load(Ordering::SeqCst),
             _ => {
                 crate::pause::STAMPER.store(
                     crate::percpu::this().cur_pid.load(Ordering::SeqCst),
@@ -1482,8 +1483,9 @@ fn debug_stat_value(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> u64 {
     // debug resource is the trusted suite's, HD4): for the next `a2` milliseconds (at most 60 s, so a test that dies with it on does
     // not leave it on for long; 0 stops it) every hart keeps a timer deadline at most 1 ms ahead.
     // 451 and 452 (T284, the same kernels): 451 stamps the calling thread's hart for the witness (OD469), or with `a2` 1 takes the
-    // hart's stamp back (a stamping thread that ends), and answers the hart plus one; 452 holds hart `a2` for `a3` nanoseconds (at most 20 ms) with interrupts off, the planted delay of the check's control.
-    if matches!(a[1], 216 | 217 | 218 | 451 | 452) {
+    // hart's stamp back (a stamping thread that ends), and answers the hart plus one; 452 holds hart `a2` for `a3` nanoseconds (at most 20 ms) with interrupts off, the planted delay of the check's control;
+    // 454 answers when (`clock_ns`) the last such hold was due to end.
+    if matches!(a[1], 216 | 217 | 218 | 451 | 452 | 454) {
         return pause_stat(a);
     }
     // 219 (T226, OD160; test kernels and the release-suite kernel, like 216 to 218; a release kernel answers 0 and does nothing): the next
