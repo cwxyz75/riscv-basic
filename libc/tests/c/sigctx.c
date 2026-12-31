@@ -927,6 +927,8 @@ static void set_for(int sig, void (*f)(int, siginfo_t *, void *), int flags) {
     a.sa_flags = SA_SIGINFO | flags;
     CHECK(sigaction(sig, &a, 0) == 0);
 }
+// (At point 1 the second signal finds the first handler not begun, so its context counts as one taken in the wait: going past the
+// breakpoint there changes its `pc`, which leaves the call, and the first handler's return into it ends the process.)
 // A thread blocked by `call` is sent a signal; `at` is where a second one finds it (0: the first handler raises it itself), which
 // leaves for good or goes on. Then it must still be left, signalled and cancelled as any thread.
 static void second_at(const char *what, int at, int leaves, int flags, void (*setup)(void), void (*call)(void), void (*at_server)(void),

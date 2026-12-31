@@ -1,5 +1,6 @@
 a server call at 1 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
 libc: code that a signal handler sent elsewhere came back to the old pc: the process ends
+
 a server call at 1: ended -11
 a server call at 2 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
 a server call at 2 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
@@ -13,6 +14,7 @@ a server call at 0 for good: point 1, there 1, a signal reached a loop 1, cancel
 a server call at 0 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
 a condition wait at 1 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
 libc: code that a signal handler sent elsewhere came back to the old pc: the process ends
+
 a condition wait at 1: ended -11
 a condition wait at 2 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
 a condition wait at 2 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
@@ -26,6 +28,7 @@ a condition wait at 0 for good: point 1, there 1, a signal reached a loop 1, can
 a condition wait at 0 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
 a semaphore wait at 1 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
 libc: code that a signal handler sent elsewhere came back to the old pc: the process ends
+
 a semaphore wait at 1: ended -11
 a semaphore wait at 2 for good: point 1, there 1, a signal reached a loop 1, cancelled 1
 a semaphore wait at 2 and on: point 1, there 1, a signal reached a loop 1, cancelled 1
