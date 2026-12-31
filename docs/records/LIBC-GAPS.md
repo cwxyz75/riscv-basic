@@ -211,6 +211,10 @@ A handler's record and each `jmp_buf` hold the thread's signal words whole, and 
   handler's words stand.
 * **Stacks of the program's own making** (user-level threads): a record on one is never found gone by its address. An alternate stack's records go as soon
   as the code is off it. Stacks carved out of a thread's first stack (a local array) are not told from it, and are compared by address.
+* **A stream call left on a stack of the program's own making** (a handler over `fgets` on a user-level thread's stack that switches away and never
+  comes back). The call's record stays on the thread's chain: it lies on that stack, and nothing on the stream's side tells that it is stale. If the
+  stack is then used for something else or unmapped, `pthread_exit`, `exit`, a `fork` or a heal that walks the chain reads what is there now, which
+  may fault or let go of the wrong stream. Do not reuse such a stack; `siglongjmp` or return out of the call instead.
 * **A step inside a library function**: a handler that moves the `pc` of a context taken inside a library function (a fault in `memcpy`) ahead by at most 16
   bytes, `sp` unchanged, stays in the function. A larger or backward move leaves it.
 * A stream call that a jump nobody saw left gives its stream back at the next library call: the stream is held as often as `flockfile` and

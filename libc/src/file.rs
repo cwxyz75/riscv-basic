@@ -11,6 +11,7 @@ use core::ffi::{c_char, c_int, c_long, c_void};
 use core::sync::atomic::AtomicBool;
 
 mod lock;
+use crate::words::Chain;
 use lock::lock_of;
 pub(crate) use lock::{leave_holds, leave_queue, materialize, mend_queue, Hold};
 
@@ -641,7 +642,7 @@ pub(crate) fn fork_child(old: u64, new: u64) {
         unsafe { lock_of(std_stream(i)).after_fork(old, new) };
     }
     // (a stream closed by a handler over one of its calls is on the list of those still held, and is held by a record)
-    lock::after_fork_held(old, new);
+    lock::after_fork_held(old, new, &crate::words::healed());
     let mut list = OPEN.lock();
     lock::after_fork_walkers(&mut list);
     for mut f in [list.head, list.free, list.held] {
@@ -657,11 +658,11 @@ pub(crate) fn fork_child(old: u64, new: u64) {
 
 /// The calls of this thread that a jump nobody saw left for good have left records that cannot be read, and what they stood for is
 /// told from the other side (`waitcore::giveback`): every stream is looked at, against the records of the calls still under way.
-pub(crate) fn mend_streams() {
+pub(crate) fn mend_streams(chain: &Chain) {
     let _entry = crate::sig::enter();
     for i in 0..3 {
         // SAFETY: the static streams; inside an entry.
-        while unsafe { lock::mend(std_stream(i)) } {}
+        while unsafe { lock::mend(std_stream(i), chain) } {}
     }
     loop {
         let found = {
@@ -671,7 +672,7 @@ pub(crate) fn mend_streams() {
                 f = head;
                 // SAFETY: a record is never freed; a linked one's `next` is linked or null (changed only under the lock).
                 unsafe {
-                    while !f.is_null() && !lock::amiss(f) {
+                    while !f.is_null() && !lock::amiss(f, chain) {
                         f = (*f).next;
                     }
                 }
@@ -683,7 +684,7 @@ pub(crate) fn mend_streams() {
         };
         let Some(f) = found else { return };
         // SAFETY: inside an entry, and `OPEN` is let go (a release may retire the record).
-        if !unsafe { lock::mend(f) } {
+        if !unsafe { lock::mend(f, chain) } {
             return;
         }
     }

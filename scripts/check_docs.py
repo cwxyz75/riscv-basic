@@ -481,6 +481,7 @@ jobs:
     finally:
         read = orig_read
     # HR1: a raw preemption point with no row is refused; a call's own is not counted.
+    assert chain_problems({"a.rs": "let r = me\n    .holds\n    .load(o);\n"}, {}), "a planted raw read of a chain"
     assert window_problems({"a.rs": "    irq::window();\n"}, {}), "a planted raw window"
     assert window_problems({"a.rs": "    super::calls::slice_point();\n"}, {"a.rs": (2, "")}), "a count that moved"
     assert not window_problems({"a.rs": "    cx.window(); // irq::window()\n"}, {}), "a call's own window"
@@ -1081,6 +1082,43 @@ def check_windows():
             if f.endswith(".rs") and rel != "kernel/src/arch/riscv64/irq.rs":
                 files[rel] = read(rel)
     return window_problems(files, WINDOWS)
+
+
+# OD512: a thread's chains of handler records and of its calls' records are read through `words::Chain`, which only a heal makes, so
+# that a path that does not heal does not compile. The raw reads of the two heads that remain are the audited ones.
+CHAIN_RE = re.compile(r"\.(?:top|holds)\s*\.load\(")
+CHAIN_READS = {
+    "libc/src/sig.rs": (1, "whether any handler's record is on the chain (nothing is followed)"),
+    "libc/src/sigthread.rs": (3, "`arrive` names the frame it completes, which heals; two whether-any reads"),
+    "libc/src/words.rs": (10, "the gate and the heal themselves, the arrival, a delivery (which takes the gate's value) and the reads of the head's name alone"),
+    "libc/src/file/lock.rs": (3, "a call compares the head with its own record, and links a new record to it (nothing is followed)"),
+}
+
+
+def chain_problems(files, table):
+    """`files`: {path: text}."""
+    out = []
+    seen = {}
+    for rel, text in files.items():
+        n = len(CHAIN_RE.findall(re.sub(r"//[^\n]*", "", text)))
+        if n:
+            seen[rel] = n
+    for rel in sorted(set(seen) | set(table)):
+        have, want = seen.get(rel, 0), table.get(rel, (0, ""))[0]
+        if have != want:
+            out.append(f"OD512: {rel} has {have} raw read(s) of a chain's head, the audited count is {want}: take a `words::Chain` "
+                       "(`words::healed()`) and read through it; a raw one needs a row in scripts/check_docs.py CHAIN_READS saying why it follows nothing stale")
+    return out
+
+
+def check_chain_reads():
+    files = {}
+    for d, _, names in os.walk(os.path.join(ROOT, "libc", "src")):
+        for f in names:
+            rel = os.path.relpath(os.path.join(d, f), ROOT)
+            if f.endswith(".rs"):
+                files[rel] = read(rel)
+    return chain_problems(files, CHAIN_READS)
 
 
 def check_nofail():
@@ -1829,7 +1867,7 @@ def main():
     problems += check_layout() + check_links() + check_specs() + check_records_append_only()
 
     problems += ci_changes_problems(read(".github/workflows/ci.yml")) + ci_changes_allowlist_problems() + alloc_strict_problems(read("Makefile"))
-    problems += check_tiers() + check_atomics() + check_nofail() + check_windows() + check_syscall_tests() + check_work_classes() + check_display_names() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals() + negative_control_problems(read("Makefile")) + check_boot_kthreads() + check_obj_access() + check_ht_around() + check_no_retry() + check_may_wait() + check_old_file_paths() + check_shell_waits()
+    problems += check_tiers() + check_atomics() + check_nofail() + check_windows() + check_chain_reads() + check_syscall_tests() + check_work_classes() + check_display_names() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals() + negative_control_problems(read("Makefile")) + check_boot_kthreads() + check_obj_access() + check_ht_around() + check_no_retry() + check_may_wait() + check_old_file_paths() + check_shell_waits()
     if problems:
         print("docs check FAILED:")
         for p in problems:

@@ -264,9 +264,8 @@ pub(crate) fn heal_here() {
 
 /// The program's code runs, or is about to be returned to, at `sp`: what was recorded below it is gone.
 pub(crate) fn heal_from(sp: u64) {
-    let me = me();
-    if me.depth.load(Ordering::Relaxed) == 0 && me.top.load(Ordering::Relaxed) != 0 {
-        words::heal(me, sp);
+    if me().depth.load(Ordering::Relaxed) == 0 {
+        words::healed_at(sp);
     }
 }
 
@@ -415,9 +414,9 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
     // SAFETY: a `jmp_buf` is `JMP_BUF_WORDS` words.
     unsafe { core::ptr::copy_nonoverlapping(env.add(WORDS_AT), saved.as_mut_ptr(), saved.len()) };
     let mut to = words::unpack(&saved);
-    heal_here();
+    let chain = words::healed();
     // (the stream calls the jump leaves give up their locks, before a delivery below can run anything)
-    crate::file::leave_holds(to.under.holds as usize);
+    crate::file::leave_holds(to.under.holds as usize, &chain);
     // SAFETY: as above.
     if unsafe { env.add(MASK_SAVED_WORD).read() } != 0 {
         // (the entry is left before the jump: a signal the mask lets in is delivered first, as with glibc)
@@ -439,7 +438,7 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
     to.history = now.history;
     to.history.cancel &= !crate::cancel::ACTING;
     waitcore::levels::jump(&mut now, to, waitcore::levels::Fault::None);
-    words::put(&now);
+    words::put(&now, &words::healed());
     let mask = me.mask.load(Ordering::Relaxed);
     if dropped || recount(me) {
         frame_returns(mask);
@@ -1844,11 +1843,13 @@ fn run_caught(c: &Caught, capture: Option<*mut u8>, depth: Option<Depth>) -> boo
     callback_after(seen, || {
         // The handler's record is made and put on the chain: from here to the call it is as a handler that has begun.
         let begin = |pc: u64, sp: u64| {
+            // (what a handler run since the delivery was chosen left is gone before a record is put over it)
+            let chain = words::healed();
             me.depth.fetch_add(1, Ordering::SeqCst);
             let mut now = words::read(me);
             now.place.depth = u32::from(inner);
             now.under.calling = calling != 0;
-            let record = words::deliver(&mut now, at as u64, (pc, sp), (mark, mask));
+            let record = words::deliver(chain, &mut now, at as u64, (pc, sp), (mark, mask));
             // SAFETY: this frame's own record.
             unsafe { at.write_volatile(record) };
             words::write(me, &now);
@@ -1862,12 +1863,12 @@ fn run_caught(c: &Caught, capture: Option<*mut u8>, depth: Option<Depth>) -> boo
         // What the context says as the handler returns: the words that are to be.
         let end = |pc: u64, sp: u64, mask: u64| {
             // (the handler may have left calls by a jump nobody saw: their records go before this frame's own calls lie over them)
-            heal_from(at as u64);
+            let chain = words::healed_at(at as u64);
             me.depth.fetch_add(1, Ordering::SeqCst);
             // SAFETY: the record written above.
             let record = unsafe { at.read_volatile() };
             let (now, then) = words::returns(&record, pc, sp, mask);
-            words::put(&now);
+            words::put(&now, &chain);
             (now, then)
         };
         match capture {

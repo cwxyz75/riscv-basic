@@ -5,7 +5,7 @@
 //! goes to, which may then be written over, so that reading one of them is a fault. The library heals before it does anything.
 
 use std::collections::HashSet;
-use waitcore::giveback::{heal, owed, Fault, Healing, Kind, Said};
+use waitcore::giveback::{arrive, heal, owed, Arriving, Fault, Healing, Kind, Said};
 
 /// A fault of the library's own, not of the heal itself.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -22,6 +22,8 @@ enum Slip {
     HeldUnlisted,
     /// An ending thread leaves the walks' queue only as its records say.
     ExitTrustsRecords,
+    /// The library runs a handler without healing first.
+    DeliversWithoutHealing,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -46,6 +48,8 @@ struct Record {
 }
 
 const KINDS: [Kind; 4] = [Kind::Take, Kind::Unlocked, Kind::Input, Kind::Queued];
+/// In place of a call's kind: a handler's record, which lies on the same chain and holds nothing.
+const HANDLER: u8 = 4;
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
 struct Thread {
@@ -72,7 +76,10 @@ enum Event {
     Funlockfile(usize),
     /// `fclose`, from a handler over a call of the stream.
     Close(usize),
-    Handler,
+    /// A signal thread's frame arrives, and its handler runs.
+    Frame,
+    /// The library runs a handler itself, from a byte call that is no entry.
+    Delivery,
     HandlerReturns,
     /// A jump nobody saw, to the level.
     Unseen(u8),
@@ -114,7 +121,7 @@ impl Heal<'_> {
 
 fn said(t: &Thread, stream: usize) -> Said {
     let mut s = Said::default();
-    for r in &t.records {
+    for r in t.records.iter().filter(|r| r.kind != HANDLER) {
         s.record(KINDS[r.kind as usize], r.stream == stream);
     }
     s
@@ -136,7 +143,10 @@ impl Healing for Heal<'_> {
 
     fn drop_records(&mut self) {
         if self.step() {
-            self.t.records.retain(|r| !r.gone);
+            // (from the newest down, to the first that can be read: one under a live record is never found)
+            while self.t.records.last().is_some_and(|r| r.gone) {
+                self.t.records.pop();
+            }
         }
     }
 
@@ -170,9 +180,60 @@ impl Healing for Heal<'_> {
     }
 }
 
+/// The arrival of a frame: a record named and not written is one no handler may find.
+struct Frame<'a> {
+    t: &'a mut Thread,
+    slip: Slip,
+    off: bool,
+    named: bool,
+    found: bool,
+}
+
+impl Frame<'_> {
+    fn look(&mut self) {
+        self.found |= self.named && !self.off;
+    }
+}
+
+impl Arriving for Frame<'_> {
+    fn handlers_off(&mut self, off: bool) {
+        self.off = off;
+        self.look();
+    }
+
+    fn heal_and_name(&mut self) {
+        self.t.healed(self.slip, u8::MAX);
+        self.t.handler_record();
+        self.named = true;
+        self.look();
+    }
+
+    fn mend(&mut self) {
+        self.look();
+    }
+
+    fn write_record(&mut self) {
+        self.named = false;
+    }
+}
+
 impl Thread {
+    /// Whether the newest record is gone, which is all the library sees.
     fn gone(&self) -> bool {
-        self.records.iter().any(|r| r.gone)
+        self.records.last().is_some_and(|r| r.gone)
+    }
+
+    fn handler_record(&mut self) {
+        self.level += 1;
+        self.made += 1;
+        self.records.push(Record {
+            id: self.made,
+            kind: HANDLER,
+            stream: 0,
+            linked_it: false,
+            level: self.level,
+            gone: false,
+        });
     }
 
     /// The library's look before it does anything: a heal, if something is gone. `false`: the handler that came in it jumped away.
@@ -200,6 +261,9 @@ impl Thread {
         let r = self.records.pop().unwrap();
         if r.gone {
             return Err("a record that is gone is read".into());
+        }
+        if r.kind == HANDLER {
+            return Ok(());
         }
         match KINDS[r.kind as usize] {
             Kind::Take => release(self, r.stream),
@@ -234,7 +298,7 @@ impl Thread {
         let here = self
             .records
             .last()
-            .filter(|r| !r.gone && r.level == self.level)
+            .filter(|r| !r.gone && r.level == self.level && r.kind != HANDLER)
             .copied();
         for s in 0..2 {
             let f = self.streams[s];
@@ -255,7 +319,7 @@ impl Thread {
         }
         // (a handler comes while the code at this level waits in a call, or runs on its own)
         if self.level < 2 {
-            e.push(Event::Handler);
+            e.extend([Event::Frame, Event::Delivery]);
         }
         if here.is_some() {
             e.push(Event::Return);
@@ -286,7 +350,8 @@ impl Thread {
         let heals = !matches!(
             event,
             Event::Unseen(_)
-                | Event::Handler
+                | Event::Frame
+                | Event::Delivery
                 | Event::HandlerReturns
                 | Event::Setjmp
                 | Event::Hidden
@@ -324,7 +389,29 @@ impl Thread {
                 // (no call was still under way: the close itself gave back the last take)
                 f.retired |= f.held == 0;
             }
-            Event::Handler => self.level += 1,
+            Event::Frame => {
+                let mut f = Frame {
+                    t: self,
+                    slip,
+                    off: false,
+                    named: false,
+                    found: false,
+                };
+                let fault = match slip {
+                    Slip::Heal(f) => f,
+                    _ => Fault::None,
+                };
+                arrive(&mut f, fault);
+                if f.found {
+                    return Err("a handler finds a record named and not written".into());
+                }
+            }
+            Event::Delivery => {
+                if slip != Slip::DeliversWithoutHealing {
+                    self.healed(slip, u8::MAX);
+                }
+                self.handler_record();
+            }
             Event::HandlerReturns => {
                 // (the handler's end: what it left is gone, and its own frame is about to be)
                 if slip == Slip::ReturnDoesNotHeal {
@@ -333,12 +420,14 @@ impl Thread {
                     }
                 } else {
                     self.healed(slip, u8::MAX);
+                    // (its own record)
+                    self.pop()?;
                 }
                 self.level -= 1;
             }
             Event::Unseen(to) => {
                 for r in &mut self.records {
-                    r.gone |= r.level >= to;
+                    r.gone |= r.level > to || (r.level == to && r.kind != HANDLER);
                 }
                 self.level = to;
             }
@@ -471,6 +560,8 @@ fn each_planted_fault_is_caught() {
         Slip::Heal(Fault::KeepsMark),
         Slip::Heal(Fault::KeepsQueued),
         Slip::Heal(Fault::TakesFlocked),
+        Slip::Heal(Fault::OnBeforeWritten),
+        Slip::DeliversWithoutHealing,
         Slip::ReturnDoesNotHeal,
         Slip::LeavesBeforeHealing,
         Slip::SetjmpDoesNotHeal,

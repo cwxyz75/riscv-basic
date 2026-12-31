@@ -40,6 +40,8 @@ pub enum Fault {
     KeepsQueued,
     /// What `flockfile` took is given back too.
     TakesFlocked,
+    /// A frame's arrival lets handlers come before the record it has named is written.
+    OnBeforeWritten,
 }
 
 /// What the surviving records of a thread say of one stream (`takes`, `input`) and of the thread (`queued`).
@@ -102,5 +104,33 @@ pub fn heal(thread: &mut impl Healing, fault: Fault) {
     }
     if fault != Fault::HandlersOn {
         thread.handlers_off(false);
+    }
+}
+
+/// A frame of the signal thread's whose handler is about to run. Its record is pending: what lies under it is healed, it is named in
+/// the block and then written.
+pub trait Arriving {
+    /// No handler runs from here (`true`), or one may again.
+    fn handlers_off(&mut self, off: bool);
+    /// Heal what lies under the frame, and name the record in the block.
+    fn heal_and_name(&mut self);
+    /// Give back what the heal dropped.
+    fn mend(&mut self);
+    /// Write the record whole.
+    fn write_record(&mut self);
+}
+
+/// Complete an arriving frame's record. Handlers stay off until it is written: one that came between would find a record the block
+/// names and that does not yet say what lies under it, and completing it from there leads back to it without end.
+pub fn arrive(frame: &mut impl Arriving, fault: Fault) {
+    frame.handlers_off(true);
+    frame.heal_and_name();
+    frame.mend();
+    if fault == Fault::OnBeforeWritten {
+        frame.handlers_off(false);
+    }
+    frame.write_record();
+    if fault != Fault::OnBeforeWritten {
+        frame.handlers_off(false);
     }
 }

@@ -1658,7 +1658,7 @@ extern "C" fn restore(frame: *const u8) -> ! {
     // SAFETY: the calling thread's area.
     let a = unsafe { &*area };
     // (what the handler left by a jump nobody saw is below its frame, and goes first)
-    crate::sig::heal_from(frame as u64);
+    let chain = crate::words::healed_at(frame as u64);
     // (inside the library from here: no stop delivers into the restorer. The state put back has the depth of the interrupted code)
     crate::sig::me().depth.fetch_add(1, Ordering::SeqCst);
     // SAFETY: the frame is on this thread's stack, whole, where the stub put it (`uc_sigmask` as the handler left it).
@@ -1683,7 +1683,7 @@ extern "C" fn restore(frame: *const u8) -> ! {
             // the wait ends)
             let (now, then) = crate::words::returns(&trailer, pc, sp, mask);
             mask = then;
-            crate::file::leave_holds(now.under.holds as usize);
+            crate::file::leave_holds(now.under.holds as usize, &chain);
             crate::words::kept_under(now.top);
             // (what the server is told is counted with what the calls still have masked)
             crate::sig::me()

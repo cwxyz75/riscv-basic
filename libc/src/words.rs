@@ -224,10 +224,10 @@ pub(crate) fn write(t: &SignalState, w: &Words) {
 
 /// [`write`] for the calling thread, which first lets go of the locks that the calls it leaves hold: the one place where a call
 /// that is left gives its holds up (`file::leave_holds`).
-pub(crate) fn put(w: &Words) {
+pub(crate) fn put(w: &Words, chain: &Chain) {
     let me = crate::sig::me();
     me.depth.fetch_add(1, Ordering::SeqCst);
-    crate::file::leave_holds(w.under.holds as usize);
+    crate::file::leave_holds(w.under.holds as usize, chain);
     write(me, w);
     keep(me, w.top);
 }
@@ -436,7 +436,13 @@ fn handler_of(
 }
 
 /// The calling thread runs a handler itself: the record to put at `at`, the handler having begun.
-pub(crate) fn deliver(now: &mut Words, at: u64, taken: (u64, u64), run: (u32, u64)) -> Record {
+pub(crate) fn deliver(
+    _: Chain,
+    now: &mut Words,
+    at: u64,
+    taken: (u64, u64),
+    run: (u32, u64),
+) -> Record {
     let t = crate::sig::me();
     let records = Stacks { t };
     let wait = wait_of(&records, now);
@@ -486,7 +492,8 @@ pub(crate) fn pushed(
 
 /// [`finish`] with a handler under the frame, which may have to be looked through, or may be one that a jump nobody saw has left:
 /// the signal thread made this frame over words that it could not heal, so they are healed here, for the code the frame
-/// interrupted at `sp`. `arriving`: the frame is the innermost and about to run, and the block's words are healed with it.
+/// interrupted at `sp`. `arriving`: the frame is the innermost and about to run, and the block's words are healed with it and
+/// name its record; true then, and what was dropped is to be given back before the record is written.
 #[inline(never)]
 fn finish_over(
     t: &SignalState,
@@ -494,7 +501,7 @@ fn finish_over(
     mut under: Words,
     (sp, full): (u64, &mut Record),
     arriving: bool,
-) {
+) -> bool {
     let records = Stacks { t };
     levels::heal(&records, &mut under, stack_of(t, sp), sp, Fault::None);
     // (over a frame that has not begun, what that one was made over is healed by now, and this one's is the same)
@@ -503,9 +510,7 @@ fn finish_over(
     }
     let parent = under.top;
     let innermost = arriving && t.top.load(Ordering::SeqCst) == id;
-    // (as in `heal`: from the first store until what was dropped is given back)
     if innermost {
-        t.depth.fetch_add(1, Ordering::SeqCst);
         let mut now = read(t);
         now.under = under.under;
         now.under.calling |= under.place.depth > 0;
@@ -527,11 +532,7 @@ fn finish_over(
     let healed = encode(&h);
     full[IN_WAIT..PENDING].copy_from_slice(&healed[IN_WAIT..PENDING]);
     full[SAVED..SAVED + PACKED].copy_from_slice(&pack(&saved));
-    if innermost {
-        crate::file::mend_queue();
-        crate::file::mend_streams();
-        t.depth.fetch_sub(1, Ordering::SeqCst);
-    }
+    innermost
 }
 
 /// Whether there is nothing to heal or to look through in what lies under a frame that interrupted the code at `sp`, the innermost
@@ -549,31 +550,84 @@ fn plain_under(t: &SignalState, top: u64, sp: u64) -> Option<Option<Words>> {
 }
 
 /// Fill in the record `id` of a frame of the calling thread's: the wait it was taken in, looking through a handler under it that
-/// has not begun. Done again, or by a handler that interrupts it, it says the same. The record as it then says (written back unless
-/// its stack has been given up).
+/// has not begun. Handlers are off until it is written (`waitcore::giveback::arrive`). The record as it then says (written back
+/// unless its stack has been given up).
 pub(crate) fn finish(t: &SignalState, id: u64, arriving: bool) -> Option<Record> {
     let r = believed(t, id)?;
     if r[PENDING] == 0 {
         return Some(r);
     }
-    let under = unpack(&r[SAVED..SAVED + PACKED]);
-    let mut full = r;
-    full[PENDING] = 0;
-    // (no handler under it, or one that has begun and is not below the code interrupted: the wait is the one the words name. This
-    // is the whole of it on a handler's own stack, which may be a small alternate one: little is used)
-    match plain_under(t, under.top, r[SP]) {
-        Some(below) => {
-            if let Some(w) = wait_at(under.place.wait) {
-                (full[IN_WAIT], full[IN_CALL]) = (under.place.wait, w.call);
-                let if_left = levels::over(below, under.top);
-                full[IF_LEFT..IF_LEFT + PACKED].copy_from_slice(&pack(&if_left));
+    let mut frame = Arrival {
+        t,
+        id,
+        r,
+        full: r,
+        arriving,
+        innermost: false,
+    };
+    giveback::arrive(&mut frame, giveback::Fault::None);
+    Some(frame.full)
+}
+
+/// A pending record of the calling thread's, as `waitcore::giveback` completes it.
+struct Arrival<'a> {
+    t: &'a SignalState,
+    id: u64,
+    r: Record,
+    full: Record,
+    arriving: bool,
+    innermost: bool,
+}
+
+impl giveback::Arriving for Arrival<'_> {
+    fn handlers_off(&mut self, off: bool) {
+        handlers_off(self.t, off);
+    }
+
+    fn heal_and_name(&mut self) {
+        let under = unpack(&self.r[SAVED..SAVED + PACKED]);
+        self.full[PENDING] = 0;
+        // (no handler under it, or one that has begun and is not below the code interrupted: the wait is the one the words name.
+        // This is the whole of it on a handler's own stack, which may be a small alternate one: little is used)
+        match plain_under(self.t, under.top, self.r[SP]) {
+            Some(below) => {
+                if let Some(w) = wait_at(under.place.wait) {
+                    (self.full[IN_WAIT], self.full[IN_CALL]) = (under.place.wait, w.call);
+                    let if_left = levels::over(below, under.top);
+                    self.full[IF_LEFT..IF_LEFT + PACKED].copy_from_slice(&pack(&if_left));
+                }
+            }
+            None => {
+                self.innermost = finish_over(
+                    self.t,
+                    self.id,
+                    under,
+                    (self.r[SP], &mut self.full),
+                    self.arriving,
+                );
             }
         }
-        None => finish_over(t, id, under, (r[SP], &mut full), arriving),
     }
-    full[CHECK] = record::check(address_of(id), &full, record::Fault::None);
-    change(t, id, &r, &full);
-    Some(full)
+
+    fn mend(&mut self) {
+        if self.innermost {
+            crate::file::mend_queue(&Chain(()));
+            crate::file::mend_streams(&Chain(()));
+        }
+    }
+
+    fn write_record(&mut self) {
+        self.full[CHECK] = record::check(address_of(self.id), &self.full, record::Fault::None);
+        change(self.t, self.id, &self.r, &self.full);
+    }
+}
+
+fn handlers_off(t: &SignalState, off: bool) {
+    if off {
+        t.depth.fetch_add(1, Ordering::SeqCst);
+    } else {
+        t.depth.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// The handler of the calling thread's record `r` has returned, its context saying `pc`, `sp` and `mask`: what its words are to
@@ -634,6 +688,7 @@ pub(crate) fn of_direct(r: &Record) -> Option<Words> {
 /// The calling thread's handlers: how many run on frames the signal thread made, and how many the thread runs itself (a test hook).
 pub(crate) fn paths() -> (u32, u32) {
     let t = crate::sig::me();
+    let _chain = healed();
     let (mut id, mut pushed, mut own) = (t.top.load(Ordering::SeqCst), 0, 0);
     while let Some(r) = believed(t, id) {
         if r[FLAGS] & ON_FRAME != 0 {
@@ -656,10 +711,35 @@ pub(crate) fn started(t: &SignalState) {
     }
 }
 
+/// **The one gate to the chains**, the handlers' records and the calls' records of their streams: a value that says they have
+/// been healed for the code that asks, made only here. What delivers a handler or walks a chain takes one, so that a path that
+/// does not heal does not compile. (A frame of the signal thread's goes through [`finish`], which heals as it completes the
+/// record.) The raw reads of the two heads that remain are counted by the docs check (`CHAIN_READS`).
+pub(crate) struct Chain(());
+
+/// The chains, healed for the calling code: what was recorded below where it runs is gone.
+pub(crate) fn healed() -> Chain {
+    healed_at(crate::sig::stack_pointer() as u64)
+}
+
+/// The chains, healed for code that runs, or is about to be returned to, at `sp`.
+pub(crate) fn healed_at(sp: u64) -> Chain {
+    let me = crate::sig::me();
+    if me.top.load(Ordering::Relaxed) != 0 {
+        heal(me, sp);
+    }
+    Chain(())
+}
+
+/// The newest record of the calling thread's calls (`file::Hold`), 0: none.
+pub(crate) fn holds(_: &Chain) -> usize {
+    crate::sig::me().holds.load(Ordering::Relaxed)
+}
+
 /// The program's code of `t` runs at `sp`: the records gone below it are popped, and what they said lay under them. One load when
 /// no handler is on the chain. The records of the locks of the calls given up cannot be trusted: the streams are told from their
 /// own side what they are still held for (`file::mend_streams`).
-pub(crate) fn heal(t: &SignalState, sp: u64) {
+fn heal(t: &SignalState, sp: u64) {
     let id = t.top.load(Ordering::Relaxed);
     if id == 0 {
         return;
@@ -685,11 +765,7 @@ struct Healed<'a> {
 
 impl giveback::Healing for Healed<'_> {
     fn handlers_off(&mut self, off: bool) {
-        if off {
-            self.t.depth.fetch_add(1, Ordering::SeqCst);
-        } else {
-            self.t.depth.fetch_sub(1, Ordering::SeqCst);
-        }
+        handlers_off(self.t, off);
     }
 
     fn drop_records(&mut self) {
@@ -702,11 +778,11 @@ impl giveback::Healing for Healed<'_> {
     }
 
     fn mend_queue(&mut self, _fault: giveback::Fault) {
-        crate::file::mend_queue();
+        crate::file::mend_queue(&Chain(()));
     }
 
     fn mend_streams(&mut self, _fault: giveback::Fault) {
-        crate::file::mend_streams();
+        crate::file::mend_streams(&Chain(()));
     }
 }
 
