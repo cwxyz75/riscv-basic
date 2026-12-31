@@ -80926,6 +80926,58 @@ fn count_channel_call(n: u64) -> Result<u64, Detail> {
     Ok(per)
 }
 
+static WR_EV: AtomicU64 = AtomicU64::new(0);
+static WR_BACK: AtomicU64 = AtomicU64::new(0);
+
+/// (temporary, HR1's before and after) wakes on an event: signalled, clears it and signals back.
+extern "C" fn wr_event(_: usize) -> ! {
+    let (ev, back) = (WR_EV.load(Ordering::SeqCst), WR_BACK.load(Ordering::SeqCst));
+    while sys::object_wait(ev, 1 << 24, u64::MAX).status == 0 {
+        if sys::object_signal(ev, 1 << 24, 0).status != 0 || sys::object_signals(back).status != 0 {
+            break;
+        }
+        sys::object_signal(back, 0, 1 << 24);
+    }
+    sys::thread_exit(0)
+}
+
+/// (temporary) wakes on a port: takes the packet and signals back.
+extern "C" fn wr_port(arg: usize) -> ! {
+    let back = WR_BACK.load(Ordering::SeqCst);
+    let mut pk = [rt::PortPacket::default()];
+    while sys::port_wait_many(arg as u64, &mut pk, u64::MAX).status == 0 {
+        sys::object_signal(back, 0, 1 << 24);
+    }
+    sys::thread_exit(0)
+}
+
+/// (temporary) two wakes an operation, each of one sleeping thread: the waiter's and then ours.
+fn count_wakes(n: u64) -> Outcome {
+    let (ev, back) = (event()?, event()?);
+    WR_EV.store(ev, Ordering::SeqCst);
+    WR_BACK.store(back, Ordering::SeqCst);
+    let t = new_thread(wr_event, 0)?;
+    nap_ticks(3);
+    counted("wake_event_pair", n, || {
+        ok(sys::object_signal(ev, 0, 1 << 24), "signal")?;
+        ok(sys::object_wait(back, 1 << 24, u64::MAX), "wait")?;
+        ok(sys::object_signal(back, 1 << 24, 0), "clear")?;
+        Ok(())
+    })?;
+    sys::handle_close(t);
+    let port = ok(sys::port_create(), "port_create")?.a1 as u64;
+    let t = new_thread(wr_port, port as usize)?;
+    nap_ticks(3);
+    counted("wake_port_pair", n, || {
+        ok(sys::port_queue(port, 1, [0; 4]), "queue")?;
+        ok(sys::object_wait(back, 1 << 24, u64::MAX), "wait")?;
+        ok(sys::object_signal(back, 1 << 24, 0), "clear")?;
+        Ok(())
+    })?;
+    sys::handle_close(t);
+    Ok(())
+}
+
 fn instruction_counts_report() -> Outcome {
     let n: u64 = if sys::debug_stat(7) != 0 { 200 } else { 5 };
     // handle_duplicate + handle_close
@@ -80992,6 +81044,7 @@ fn instruction_counts_report() -> Outcome {
     count_channel_call(n)?;
     count_c_stdio()?;
     count_vmo_copy(n)?;
+    count_wakes(n)?;
     Ok(())
 }
 
