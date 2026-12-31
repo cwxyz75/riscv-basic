@@ -641,8 +641,8 @@ interrupt it arms a sentinel 1 ms ahead until the handler arms its next event.
   took a timer interrupt more than `a3` late whose late span (from its due time to when it was taken) meets the window, as (hart << 48) |
   microseconds late of the worst, or 0. One hart late alone is not a pause: a hart that ran with interrupts off or waited for a lock in
   its timer handler looks the same, and a pause of the emulator stops every vCPU at once. The exception (OD469) is a hart shown not
-  to have run for more than `a3`, which needs a thread of the kernel's own tests stamping it; no user thread does, so it does not
-  arise for a window a program asks about. A hart that is late **now** counts too (T287):
+  to have run for more than `a3`, which needs a thread stamping it: a thread of the kernel's own tests, or a suite thread that
+  calls 451. A hart that is late **now** counts too (T287):
   an online hart other than the caller's whose armed interrupt fell due more than `a3` ago and has not been taken (the window ends now,
   so its span meets it), since a hart the host still has stopped when the window is judged has taken nothing that would record it. Like a
   late sample, an overdue hart may instead be one running with interrupts off (a lock holder and a hart spinning for it): two such
@@ -656,6 +656,16 @@ interrupt it arms a sentinel 1 ms ahead until the handler arms its next event.
   stops it) every hart keeps its timer deadline at most 1 ms ahead (the other harts are told at once by a reschedule
   interrupt), so that a hart the host stops is late for an interrupt whatever it was running. A timing test turns it on while it
   measures, and off after.
+
+- 451 (T284, OD501): the calling thread is running on its hart now. A test's load calls it every few microseconds, so that a gap
+  of 2 ms or more between two calls with no interrupt between them, or an interrupt that is the first since the last call, shows the
+  time the hart executed nothing. `a2` 1 takes the hart's stamp back instead: a stamping thread calls so before it makes another
+  call, blocks or ends. Only a thread of the process that last turned the watch on (218) stamps, and the call then does nothing else
+  (no tail, no heap service), so that no kernel work lies between two stamps; a fault of the thread takes the stamp back. From
+  another process, or with a kill or stop to look at, it takes the hart's stamp back, stamps none and returns 0. Returns the hart plus one otherwise.
+- 452 (T284, OD501): holds hart `a2` in its interrupt handler, interrupts off, for `a3` nanoseconds (at most 20 ms): the planted
+  kernel delay of the latency check's negative control. `a3` 0 puts the delay's length back. Returns 1, or 0 for a hart that has
+  not started and in a kernel built without `test-knobs`.
 
 - 219 is not part of the detector but sits beside it (T226, OD160; the same kernels as 216 to 218, a release kernel answers 0 and does nothing): a **test-only pin**. The next user
   thread the calling thread creates (`thread_spawn`, `process_start`) is placed only on the hart it is created on, instead of anywhere;

@@ -573,6 +573,46 @@ extern "C" fn trap_handler(frame: &mut TrapFrame) {
     crate::latency::off_end(span, core::panic::Location::caller());
 }
 
+/// `debug_stat` 451 as the trap takes it (T284, OD501), ahead of every other way: the stamp and the return, with no section, no
+/// tail and no heap service, so that only the thread's own time and these few instructions lie between two stamps. False: not that
+/// call, or not from the watching process, or the return has something to look at: the full way, which stamps nothing.
+#[cfg(all(
+    feature = "test-knobs",
+    not(all(feature = "release", not(feature = "release-suite")))
+))]
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: sepc + 4 steps past an ecall
+pub fn stamp_call(frame: &mut TrapFrame) -> bool {
+    if frame.arg(17) as usize != abi::syscall::DEBUG_STAT || frame.arg(11) != 451 {
+        return false;
+    }
+    let pid = crate::percpu::this().cur_pid.load(Ordering::Relaxed);
+    if pid == 0
+        || pid != crate::pause::STAMPER.load(Ordering::Relaxed)
+        || !crate::fp::light_save(frame)
+        || !crate::user::user_return_is_quiet_uncounted()
+        || !crate::user::call_from_library(frame.pc())
+    {
+        return false;
+    }
+    if frame.arg(12) == 0 {
+        crate::pause::ran_unbroken();
+    } else {
+        crate::pause::unstamp();
+    }
+    let hart = crate::percpu::this().index.load(Ordering::Relaxed) as u64;
+    frame.sepc += 4;
+    frame.set_return(0, Some(hart.wrapping_add(1)), None);
+    true
+}
+
+#[cfg(not(all(
+    feature = "test-knobs",
+    not(all(feature = "release", not(feature = "release-suite")))
+)))]
+pub fn stamp_call(_: &mut TrapFrame) -> bool {
+    false
+}
+
 /// `thread_yield` (L12c), `futex_wake` (L14) and `futex_wait` (L19) from user mode with no lock over the kernel's state (`clock_get` makes no kernel entry:
 /// the system library computes it, and the kernel answers its old number BAD_SYSCALL, OD158 (3)). False: not one of those, or the return is not
 /// quiet (a kill or stop to look for) or dirty FP or vector registers could not be saved without the lock (`fp::light_save`): the full path.
@@ -652,7 +692,13 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
     let light = cause == (1 << 63) | 5 && !ready;
     // L12c, L14, L19: `thread_yield`, `futex_wake` and `futex_wait` from user mode need no big lock (a yield takes it only to switch), when the return is quiet
     // (no kill or stop recorded) and the user's FP state is not dirty.
-    if from_user && cause == 8 && ready && lock_free_syscall(frame) {
+    // (T284, OD501: an exception from user mode, a page fault, is the kernel's time: no thread's stamp may span it)
+    if cfg!(feature = "test-knobs") && from_user && ready && cause != 8 && cause >> 63 == 0 {
+        crate::pause::unstamp();
+    }
+    if from_user && cause == 8 && ready && stamp_call(frame) {
+        // (a test kernel's stamp, with nothing else between it and the return)
+    } else if from_user && cause == 8 && ready && lock_free_syscall(frame) {
         // handled
     } else if from_user
         && ready
