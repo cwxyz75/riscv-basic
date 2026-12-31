@@ -505,10 +505,12 @@ pub(crate) fn leave_server_call(call: usize) {
     call.left.store(true, Ordering::SeqCst);
     me.nparked.fetch_min(call.nparked, Ordering::SeqCst);
     me.calling.store(call.calling, Ordering::SeqCst);
-    me.cancel.fetch_and(
-        !(crate::cancel::POINT | crate::cancel::ACTING),
-        Ordering::SeqCst,
-    );
+    let gone = if call.calling == 0 {
+        crate::cancel::POINT | crate::cancel::ACTING
+    } else {
+        crate::cancel::ACTING
+    };
+    me.cancel.fetch_and(!gone, Ordering::SeqCst);
 }
 
 fn ran_of(me: &SignalState) -> Ran {
@@ -1943,13 +1945,16 @@ fn run_caught(
     if let Some(left) = left {
         left.set(true);
         left_by_context();
-    } else {
-        // (the call that ends here was a cancellation point, if it was one: the code gone to is not in it)
+    } else if calling == 0 {
+        // (the call that ends here was a cancellation point, if it was one: the code gone to is not in it. With a server call under a
+        // handler's frame the mark may be that call's, which goes on as the handler returns)
         me.cancel.fetch_and(
             !(crate::cancel::POINT | crate::cancel::ACTING),
             Ordering::SeqCst,
         );
     }
+    // (the return through the signal thread delivers what has a handler; what ends the program by default is acted on here)
+    end_if_due(now);
     context.sigmask = now;
     // (the trailer's depth, 0, is what the thread goes on with: at a call's end the delivery's is still raised here, and the return
     // writes over it)
@@ -1979,8 +1984,34 @@ fn left_by_context() {
     env[PARKED_WORD] = u64::from(parked) | u64::from(base) << 16 | u64::from(frames) << 32;
     // (at no cancellation point; the mask is as the context said. Depth 1 and not 0: no other signal is delivered before the changed
     // `pc` is gone to, where the return delivers the next one, so that what its handler's context says is not written over)
-    env[DEPTH_WORD] = 1 | u64::from(base >> 8) << 32 | u64::from(nest) << 34;
+    // (a server call under an outer handler's frame goes on: its cancellation point stays)
+    let point = base >> 8 != 0 && me.cancel.load(Ordering::SeqCst) & crate::cancel::POINT != 0;
+    env[DEPTH_WORD] =
+        1 | u64::from(base >> 8) << 32 | u64::from(point) << 33 | u64::from(nest) << 34;
     __os_longjmp_mark(env.as_ptr());
+}
+
+/// A pending signal that `mask` lets in, neither caught nor ignored, and whose default ends the program, ends it.
+fn end_if_due(mask: u64) {
+    use cfmt::sigtab::Action;
+    let open = pending() & !mask;
+    if open == 0 {
+        return;
+    }
+    let due = {
+        let t = TABLE.lock();
+        (1..=64).find(|&s| {
+            open & bit(s) != 0
+                && t.handler[s as usize] == SIG_DFL
+                && matches!(
+                    cfmt::sigtab::default_action(s),
+                    Action::Terminate | Action::Abort
+                )
+        })
+    };
+    if let Some(sig) = due {
+        terminate(sig);
+    }
 }
 
 fn fcsr() -> usize {

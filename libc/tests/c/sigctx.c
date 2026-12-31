@@ -480,6 +480,21 @@ static void send_with_registers(int sig, siginfo_t *si, void *p) {
 }
 #endif
 
+// Output for a pipe nobody reads, left for `exit` to flush: its `SIGPIPE` is acted on.
+static void closed_at_exit(void) {
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        int fds[2];
+        CHECK(signal(SIGPIPE, SIG_DFL) != SIG_ERR);
+        CHECK(pipe(fds) == 0 && close(fds[0]) == 0);
+        FILE *f = fdopen(fds[1], "w");
+        CHECK(f && fputc('x', f) == 'x');
+        exit(0);
+    }
+    jumped("exit with output for a closed pipe", p);
+}
+
 static void comes_back(void) {
     int calls = 1, runs = 1;
 #ifdef OS_ONLY
@@ -807,6 +822,7 @@ int sigctx_test(const char *what) {
     forked();
     changed_pc();
     comes_back();
+    closed_at_exit();
     left_for_good("out of pause", nothing, in_pause, asleep);
     return 0;
 }

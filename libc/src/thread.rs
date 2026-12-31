@@ -1341,6 +1341,7 @@ unsafe fn cond_wait(c: *mut Cond, m: *mut Mutex_, deadline: u64) -> c_int {
     let depth = (*m).count;
     (*m).count = 1;
     pthread_mutex_unlock(m);
+    crate::cancel::mark_point();
     let flags = cond_flags(state);
     // (a cancellation that is there already is not slept past: the word is looked at by the stub)
     let r = if crate::cancel::interrupts() {

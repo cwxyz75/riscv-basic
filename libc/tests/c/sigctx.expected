@@ -25,6 +25,7 @@ an injected call 2000 times: ran 1, blocked 0, a later signal reached a loop 1
 an injected call at other calls' ends: pthread_sigmask 1, write 1
 sent elsewhere with registers: t5 1 t6 1
 registers: ended 0
+exit with output for a closed pipe: ended -13
 out of pause: left 5 times 1, a signal reached a loop 1
 out of pause: cancelled at once 1
 out of pause: ended 0
