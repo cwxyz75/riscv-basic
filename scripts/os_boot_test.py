@@ -33,6 +33,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import sys
 
@@ -1022,8 +1023,16 @@ def demangle(name):
 def symbolizer(kernel):
     """A function that adds `<name+offset>` after each `kernel:0x` address of a serial line, from the ELF's symbol table."""
     table = []
+    loading = threading.Lock()
 
     def load():
+        with loading:
+            if not table:
+                rows = []
+                read(rows)
+                table.extend(sorted(rows))
+
+    def read(table):
         with open(kernel, "rb") as f:
             data = f.read()
         shoff = struct.unpack_from("<Q", data, 0x28)[0]
@@ -1038,7 +1047,6 @@ def symbolizer(kernel):
                 if st_info & 0xF == 2:  # (STT_FUNC)
                     end = data.index(b"\0", stroff + st_name)
                     table.append((value, st_size, data[stroff + st_name:end].decode("latin-1")))
-        table.sort()
 
     def name(m):
         addr = int(m.group(1), 16)
@@ -1074,8 +1082,8 @@ def symbolizer(kernel):
 
 
 KASLR_SLID = re.compile(rb"kaslr: image slid (0x[0-9a-f]+) bytes")
-# [the lookup of the booted kernel's symbols, the slide its boot reported]
-KERNEL_NAMES = [None, 0]
+# [the lookup of the booted kernel's symbols, the slide its boot reported (None: none, as the release kernel, which slides and says nothing)]
+KERNEL_NAMES = [None, None]
 
 
 def kernel_names(line):
@@ -1083,7 +1091,7 @@ def kernel_names(line):
     kernel is named by nothing else (it is not idle, so the kernel's own stall report may never come)."""
     of, slide = KERNEL_NAMES
     m = re.search(r"(?:^pc|x1/ra)\s+([0-9a-f]{16})", line)
-    if of is None or not m or int(m.group(1), 16) < 0xFFFFFFFF80000000:
+    if of is None or slide is None or not m or int(m.group(1), 16) < 0xFFFFFFFF80000000:
         return line
     name = of(int(m.group(1), 16) - slide)
     return line + ("\n   " + name if name else "")
@@ -1099,7 +1107,7 @@ def run_streaming(cmd):
     stall = host_stall.from_env(proc, chunks.append)
     last_out = [time.monotonic()]
     annotate = symbolizer(cmd[cmd.index("-kernel") + 1]) if "-kernel" in cmd else lambda raw: raw
-    KERNEL_NAMES[0], KERNEL_NAMES[1] = getattr(annotate, "of", None), 0
+    KERNEL_NAMES[0], KERNEL_NAMES[1] = getattr(annotate, "of", None), None
     client = []
     tcp_client = []
     http_client = []
@@ -1111,7 +1119,9 @@ def run_streaming(cmd):
             if slid:
                 KERNEL_NAMES[1] = int(slid.group(1), 16)
             chunks.append(raw)
-            last_out[0] = time.monotonic()
+            # (the guest's own report of a stall is no progress: it must not push back the harness's look and kill. Its hart lines begin with a space)
+            if not raw.lstrip().startswith((b"stalldiag:", b"leak:")):
+                last_out[0] = time.monotonic()
             stop_at_verdict(proc, raw)
             if b"s9: httpd idle checked" in raw and not http_client:
                 tp = forwarded_port("tcp", 7778)
@@ -1178,7 +1188,7 @@ def wait_streaming(proc, started, last_out, chunks):
             if now - started > TIMEOUT:
                 TIMEOUT_REASON[0] = f"timed out after {TIMEOUT} s" + stall_diagnosis()
             elif now - last_out[0] > STALL:
-                guest = [c for c in chunks if not c.startswith((b"##HOSTSTALL ", b"stalldiag:", b"leak:"))]  # (the guest's last line, not the injector's)
+                guest = [c for c in chunks if not c.lstrip().startswith((b"##HOSTSTALL ", b"stalldiag:", b"leak:"))]  # (the guest's last line, not the injector's)
                 TIMEOUT_REASON[0] = f"stalled: no output for {STALL} s (the last line: {b''.join(guest[-1:]).decode(errors='replace').strip()[:100]!r})" + stall_diagnosis()
             else:
                 continue
@@ -2079,7 +2089,7 @@ def stall_diagnosis():
     """What the monitor says about the harts of a stalled guest (empty if it cannot be asked): each hart's privilege mode, program counter, `satp`
     and integer registers (a hart in M-mode is in the firmware's idle: a halted one), and for each hart found in U-mode the instructions around its
     program counter and the words at its stack pointer, read through that hart's own page tables. A program that loops with no system call shows in
-    nothing else: no line is printed, the kernel's stall dump wants every hart idle, and programs are placed at random, so a bare address names no
+    nothing else: no line is printed, the kernel's stall dump needs a hart that passes its idle loop, and programs are placed at random, so a bare address names no
     function (the code and the stack do)."""
     if not GUEST_MONITOR[0]:
         return ""
@@ -2170,7 +2180,7 @@ def run_with(kernel, extra, fixtures):
         # the entropy source are PCI functions, `pci_args`. The wired-interrupt tests use the RTC.)
         *(["-append", " ".join(a for a in ("bench=full" if os.environ.get("OS_BENCH_FULL") == "1" else "",
                                            "net=lossy" if os.environ.get("OS_NET_LOSSY") else "",
-                                           "stalldump",  # (a hang with every hart idle prints what waits for what, after 30 s of silence: `kernel/src/stalldiag.rs`)
+                                           "stalldump",  # (a hang prints what waits for what, after 30 s of silence with every hart idle, 90 s otherwise: `kernel/src/stalldiag.rs`)
                                            f"shard={SHARD}" if SHARD else "",
                                            "kfast" if SHARD == "k" and KFAST else "",
                                            f"kpart={KPART}" if KPART else "",

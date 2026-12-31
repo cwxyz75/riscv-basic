@@ -93,12 +93,13 @@ It needs a clean tree and leaves the bisect open; `git bisect reset` returns to 
 
 **A boot that hangs.** The harness puts `stalldump` on the kernel line. A hart in its idle loop checks whether the console has printed nothing
 for 30 s while every other hart is halted in its idle loop or passing through it (nothing runs and nothing is said: a hang with the harts parked, or one in
-which they spin in the scheduler's idle path); if so the kernel prints, once per silence, lines
+which they spin in the scheduler's idle path), or for 90 s whatever the other harts do; if so the kernel prints, once per silence, lines
 starting `stalldiag:` (`kernel/src/stalldiag.rs`): every hart's current thread, queue and next event, the scheduler's record of every thread
 (state, park word, deadline), the pager table (waits, requests not written, wakes not yet issued), every thread registered on an object with
 the object's signals now (a thread waiting for READABLE on an object that shows it is a lost wake), and the processes. A hart that idles with
-nothing armed arms a heartbeat 10 s ahead so the check runs; a boot without the word arms and checks nothing. The harness separately asks
-QEMU's monitor for each hart's mode, pc, `ra` and `sp` three times, half a second apart, when it declares a stall. (A test that sleeps for 30 s with everything idle, such as the swap tests under
+no timer due within 20 s arms a heartbeat 20 s ahead so the check runs; a boot without the word arms and checks nothing. The harness separately asks
+QEMU's monitor for each hart's mode, pc, `ra` and `sp` three times, half a second apart, when it declares a stall, and names a kernel pc and `ra` from the ELF where the boot said its slide (not the release kernel). The
+report's own lines do not restart the harness's silence clock. (A test that sleeps for 30 s with everything idle, such as the swap tests under
 host stalls, also prints a report: it is a look, not a failure.) (all harts in M-mode at one pc is OpenSBI's retentive suspend, a `wfi`).
 
 **IOMMU faults.** The suite prints `iofaults: <test> <n>` for each test during which the IOMMU counted faults

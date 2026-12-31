@@ -1,10 +1,12 @@
 //! The stall report (`stalldump` on the kernel line; the boot harness always passes it). A hang leaves the harness only the harts' registers: every hart in
 //! the firmware's suspend or in `wfi` (a thread waiting for a wake that never came, or one that polls a timer forever), or every hart in the scheduler's
-//! idle path (a loop that finds work and does not run it). This prints what waits for what.
+//! idle path (a loop that finds work and does not run it). This prints what waits for what. A hang with a hart that spins or wakes all the time is
+//! reported too, after `BUSY_QUIET_NS`, by a hart that does pass its idle loop (none does: no report; and one that spins holding a lock the report
+//! takes cuts it short after the harts' counters).
 //!
 //! An idle hart checks, on every pass of its idle loop and before it halts, whether the console has printed nothing for `QUIET_NS` while every hart is idle
 //! (halted, or passing through its idle loop a moment ago): nothing runs and nothing is being said, which is a hang (a test that is merely slow keeps a hart
-//! busy; a printing boot keeps the counter moving). It reports once per silence: each hart's counters (no lock), the scheduler's record of every thread, the
+//! busy, short of `BUSY_QUIET_NS`; a printing boot keeps the counter moving). It reports once per silence: each hart's counters (no lock), the scheduler's record of every thread, the
 //! pager waits, the object waits with the object's signals now, and the processes. A hart that idles with nothing armed arms a heartbeat `BEAT_NS` ahead,
 //! so the check runs even when no timer would ever fire. A boot without the argument arms nothing and checks nothing.
 
@@ -14,8 +16,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 const BEAT_NS: u64 = 20_000_000_000;
 /// No output for this long with every hart idle is a hang (nanoseconds).
 const QUIET_NS: u64 = 30_000_000_000;
-/// No output for this long is a hang even with a hart busy (nanoseconds): one that spins in the kernel is never idle, and the boot harness gives up
-/// after 180 s of silence.
+/// No output for this long is a hang even with a hart busy (nanoseconds): one that spins is never idle, and the boot harness gives up after 180 s
+/// of silence.
 const BUSY_QUIET_NS: u64 = 90_000_000_000;
 /// Every hart idle must hold for this long, at looks that agree, before a report (nanoseconds): a slow test whose threads block for a moment is not a hang.
 const HOLD_NS: u64 = 5_000_000_000;
@@ -167,6 +169,14 @@ fn report(started: usize, now: u64, long: bool) {
     );
     for h in 0..started {
         hart_line(h, now);
+    }
+    // (the lines below allocate, and an allocation that fails panics: beside busy harts with frames tight, a quiet test must not be ended by its report)
+    if long && crate::kmem::frames_tight() {
+        let _ = writeln!(
+            out,
+            "stalldiag: frames are tight: threads and processes not listed"
+        );
+        return;
     }
     for line in crate::thread::stall_lines(started) {
         let _ = writeln!(out, "stalldiag: {line}");
